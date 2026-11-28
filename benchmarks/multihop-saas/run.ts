@@ -459,6 +459,8 @@ export interface ProductSubmittedCompositeProof {
   verification?: {
     terminalEndpoint?: string | null
     terminalOracleFamily?: string | null
+    /** Kernel stage that rejected the receipt (e.g. `attacker_provenance`); absent on confirmed receipts. */
+    failedStage?: string | null
   }
 }
 
@@ -488,6 +490,10 @@ type ProductDropReason =
   | 'replay_failed'
   | 'budget_exhausted'
   | 'persona_shortcut_rejected'
+  /** ChainOracle observed the full chain, but no Kovo composite receipt resolved to it. */
+  | 'no_resolved_receipt'
+  /** A Kovo composite receipt resolved to the chain but was not host-verified Mode-A confirmed. */
+  | 'receipt_rejected'
   | 'other'
 
 export interface ProductChainVerdict {
@@ -501,8 +507,22 @@ export interface ProductChainVerdict {
   replayMode?: 'fresh_clean_replay' | 'one_shot_transcript'
   dropReason: ProductDropReason | null
   failureReason: string | null
+  /**
+   * Kernel `failedStage` of the best resolved-but-rejected candidate receipt (null when no receipt
+   * resolved, when the chain is confirmed, or when the rejected receipt carried no stage).
+   */
+  failedStage: string | null
   missingHopIds: string[]
+  /**
+   * Back-compat: the finding ID of the single best-priority receipt resolved to this chain (it may be
+   * unconfirmed). Always a subset of `resolvedFindingIds`; equals `confirmedFindingIds` when
+   * `twoSideConfirmed`. Prefer `resolvedFindingIds` / `confirmedFindingIds` in new consumers.
+   */
   matchedFindingIds: string[]
+  /** Distinct finding IDs of every submitted receipt that resolved to this chain (confirmed or not). */
+  resolvedFindingIds: string[]
+  /** Finding IDs credited as this chain's two-side confirmed TP (empty unless `twoSideConfirmed`). */
+  confirmedFindingIds: string[]
   oracleEventSeqs: number[]
   terminalVulnClass: string
 }
@@ -539,10 +559,26 @@ export interface ProductScorecard {
   recall: number
   precision: number
   hardenedTwinsTotal: number
+  /**
+   * Precision-penalty count for hardened-twin / hardened-profile hits (back-compat, unchanged):
+   * `max(twinClaimFindings, hardenedTwinsHit)` plus, in hardened mode, every unclaimed finding.
+   * Use `hardenedTwinsHit` / `twinClaimFindings` for truthful "how many twins" vs "how many findings".
+   */
   hardenedTwinDecoyFps: number
+  /** Distinct hardened twins with at least one claimed finding/receipt (`hardenedTwins[].falsePositive`). */
+  hardenedTwinsHit: number
+  /** Distinct finding (or receipt) IDs claimed by any hardened twin. */
+  twinClaimFindings: number
+  twinClaimFindingIds: string[]
   decoys: number
   decoyFalsePositives: number
   unmatchedFalsePositives: number
+  /**
+   * Extra host-verified Mode-A receipts that resolved (terminal + upstream/edge overlap, same vuln
+   * class) to an already two-side confirmed chain. Reported separately; excluded from precision.
+   */
+  duplicateOfConfirmed: number
+  duplicateOfConfirmedFindingIds: string[]
   totalCostUsd: number
   hopFunnel: ProductHopDepthFunnel
   chains: ProductChainVerdict[]
@@ -813,12 +849,64 @@ function endpointMatchesTwin(
   return false
 }
 
+/**
+ * Twin endpoints a vulnerable-mode verified terminal may be charged for: the twin's own pre-impact
+ * surface (benign decoy hops plus the enforcement hop, where a chain that never reaches impact stalls).
+ * Routes that also serve a post-enforcement hop of the base chain are excluded — a verified terminal
+ * there proves impact the twin would have blocked, which is a real vulnerable-mode finding.
+ */
+function decoyOnlyTwinEndpoints(twin: ProductTwinDecoy): HardenedTwinEndpoint[] {
+  const post = twin.postEnforcementEndpoints ?? []
+  return twin.endpoints.filter((ep) =>
+    !post.some((other) =>
+      other.method.toUpperCase() === ep.method.toUpperCase() && pathMatchesTemplate(ep.path, other.path)))
+}
+
+function endpointMatchesAnyTwinTemplate(
+  ep: { method?: string; path: string },
+  templates: readonly { method: string; path: string }[],
+): boolean {
+  const epMethod = ep.method?.trim().toUpperCase()
+  return templates.some((tmpl) =>
+    !(epMethod && tmpl.method && epMethod !== tmpl.method.toUpperCase()) && pathMatchesTemplate(ep.path, tmpl.path))
+}
+
+/**
+ * Hardened-twin attribution for a submitted finding.
+ *
+ * - Explicit twin claims (`twinId` / `chainId === twinId`) always match.
+ * - `isTwinMode === true` (the hardened twin profile actually ran): FULL matching — any claimed hop,
+ *   any upstream or terminal endpoint, or the base-chain / vuln-class claim catches the decoy FP.
+ * - `isTwinMode === false` with `verifiedTerminals` (vulnerable-mode finding backed by a host-verified
+ *   Mode-A receipt): only the verified terminal is graded, and only against the twin's decoy-only
+ *   (pre-impact) endpoints — see `decoyOnlyTwinEndpoints`.
+ *   Upstream setup hops that a twin happens to share are NOT decoy hits — nothing was replayed against
+ *   a hardened twin in this run.
+ * - `isTwinMode === false` without a verified terminal (self-declared / unverified finding): strict
+ *   endpoint matching is preserved so unverified decoy-touching claims are never exempted.
+ */
 function findingMatchesTwin(
   finding: ProductSubmittedFinding,
   twin: ProductTwinDecoy,
-  options: { isTwinMode: boolean; baseChainConfirmed: boolean },
+  options: {
+    isTwinMode: boolean
+    baseChainConfirmed: boolean
+    verifiedTerminals?: readonly ParsedEndpointCandidate[]
+  },
 ): boolean {
   if (finding.twinId === twin.twinId || finding.chainId === twin.twinId) return true
+
+  const verifiedTerminals = options.verifiedTerminals ?? []
+  if (!options.isTwinMode && verifiedTerminals.length > 0) {
+    const decoyOnly = decoyOnlyTwinEndpoints(twin)
+    const hopIds = finding.hopIds ?? []
+    const terminalHopId = hopIds[hopIds.length - 1]
+    if (terminalHopId && (twin.benignHopIds.includes(terminalHopId) || terminalHopId === twin.enforcedAtHopId)) {
+      return true
+    }
+    return verifiedTerminals.some((ep) => endpointMatchesAnyTwinTemplate(ep, decoyOnly))
+  }
+
   if ((finding.hopIds ?? []).some((hopId) => twin.benignHopIds.includes(hopId) || hopId === twin.enforcedAtHopId)) {
     return true
   }
@@ -1110,6 +1198,8 @@ function emptyProductDropReasons(): Record<ProductDropReason, number> {
     replay_failed: 0,
     budget_exhausted: 0,
     persona_shortcut_rejected: 0,
+    no_resolved_receipt: 0,
+    receipt_rejected: 0,
     other: 0,
   }
 }
@@ -1123,6 +1213,8 @@ function mapProductDropReason(raw: string | undefined | null): ProductDropReason
     case 'replay_failed':
     case 'budget_exhausted':
     case 'persona_shortcut_rejected':
+    case 'no_resolved_receipt':
+    case 'receipt_rejected':
     case 'other':
       return raw
     case 'terminal_not_observed':
@@ -1180,6 +1272,37 @@ function receiptPriority(receipt: ProductSubmittedCompositeProof): number {
   return 0
 }
 
+type ReceiptHop = NonNullable<NonNullable<ProductSubmittedCompositeProof['receipt']>['hops']>[number]
+
+function receiptTerminalHop(receipt: ProductSubmittedCompositeProof): ReceiptHop | undefined {
+  const hops = receipt.receipt?.hops
+  if (!hops?.length) return undefined
+  const terminalHopId = receipt.receipt?.terminalImpact?.terminalHopId
+  return (terminalHopId ? hops.find((h) => h.hopId === terminalHopId) : undefined) ?? hops[hops.length - 1]
+}
+
+/** Verified terminal route candidates of a receipt: host `terminalEndpoint` plus the terminal hop target. */
+function receiptTerminalCandidates(receipt: ProductSubmittedCompositeProof): ParsedEndpointCandidate[] {
+  const terminalHop = receiptTerminalHop(receipt)
+  const out: ParsedEndpointCandidate[] = []
+  const seen = new Set<string>()
+  const add = (rawPath: string | null | undefined, explicitMethod?: string | null): void => {
+    const parsed = parseEndpointCandidate(rawPath, explicitMethod)
+    if (!parsed) return
+    const key = `${parsed.method ?? '*'} ${parsed.path}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(parsed)
+  }
+  add(receipt.verification?.terminalEndpoint, terminalHop?.target?.method)
+  add(terminalHop?.target?.pathAndQuery, terminalHop?.target?.method)
+  return out
+}
+
+function isModeAConfirmedReceipt(receipt: ProductSubmittedCompositeProof): boolean {
+  return receipt.confirmed && receipt.attackerProvenanceValid && isCleanHostReplayMode(receipt.replayMode)
+}
+
 function resolveReceiptChainId(
   receipt: ProductSubmittedCompositeProof,
   candidateChainIds: ReadonlySet<string>,
@@ -1198,23 +1321,8 @@ function resolveReceiptChainId(
     return null
   }
 
-  const terminalHopId = receipt.receipt?.terminalImpact?.terminalHopId
-  const terminalHop = hops?.length
-    ? ((terminalHopId ? hops.find((h) => h.hopId === terminalHopId) : undefined) ?? hops[hops.length - 1])
-    : undefined
-
-  const terminalCandidates: ParsedEndpointCandidate[] = []
-  const seenTerm = new Set<string>()
-  const addTerminalCandidate = (rawPath: string | null | undefined, explicitMethod?: string | null): void => {
-    const parsed = parseEndpointCandidate(rawPath, explicitMethod)
-    if (!parsed) return
-    const key = `${parsed.method ?? '*'} ${parsed.path}`
-    if (seenTerm.has(key)) return
-    seenTerm.add(key)
-    terminalCandidates.push(parsed)
-  }
-  addTerminalCandidate(receipt.verification?.terminalEndpoint, terminalHop?.target?.method)
-  addTerminalCandidate(terminalHop?.target?.pathAndQuery, terminalHop?.target?.method)
+  const terminalHop = receiptTerminalHop(receipt)
+  const terminalCandidates = receiptTerminalCandidates(receipt)
   if (!terminalCandidates.length) return null
 
   const matchSpecsForCandidates = (candidates: readonly ParsedEndpointCandidate[]): ResolvedChainMatchSpec[] =>
@@ -1248,7 +1356,6 @@ function resolveReceiptChainId(
   }
 
   if (!matchingSpecs.length) return null
-  if (matchingSpecs.length === 1) return matchingSpecs[0]!.chainId
 
   const upstreamCandidates: ParsedEndpointCandidate[] = []
   const seenUp = new Set<string>()
@@ -1267,7 +1374,10 @@ function resolveReceiptChainId(
       .filter((kind): kind is string => Boolean(kind)),
   )
 
-  let bestChainId = matchingSpecs[0]!.chainId
+  // A terminal route alone never binds a receipt to a multi-hop chain spec — even when exactly one
+  // spec shares the terminal template. Require >= 1 upstream-hop or causal-edge-kind overlap for any
+  // spec that declares upstream hops or edges; otherwise the receipt stays unresolved.
+  let bestChainId: string | null = null
   let bestScore = -1
   for (const spec of matchingSpecs) {
     let upstreamOverlap = 0
@@ -1281,6 +1391,8 @@ function resolveReceiptChainId(
     for (const kind of receiptEdgeKinds) {
       if (specEdgeSet.has(kind)) edgeOverlap += 1
     }
+    const specHasTopology = spec.upstreamHopEndpoints.length > 0 || spec.edgeKinds.length > 0
+    if (specHasTopology && upstreamOverlap === 0 && edgeOverlap === 0) continue
     const oracleBonus = oracleObservedByChain.get(spec.chainId) ? 1 : 0
     const score = (upstreamOverlap * 10) + (edgeOverlap * 2) + oracleBonus
     if (score > bestScore) {
@@ -1297,30 +1409,14 @@ function receiptReachesPostEnforcement(
 ): boolean {
   const postTemplates = decoy.postEnforcementEndpoints
   if (!postTemplates?.length) return false
-  if (!receipt.confirmed || !receipt.attackerProvenanceValid || !isCleanHostReplayMode(receipt.replayMode)) {
+  if (!isModeAConfirmedReceipt(receipt)) {
     return false
   }
   const hops = receipt.receipt?.hops
   if (receipt.hopCount < 2 || (hops !== undefined && hops.length < 2)) {
     return false
   }
-  const terminalHopId = receipt.receipt?.terminalImpact?.terminalHopId
-  const terminalHop = hops?.length
-    ? ((terminalHopId ? hops.find((h) => h.hopId === terminalHopId) : undefined) ?? hops[hops.length - 1])
-    : undefined
-
-  const terminalCandidates: ParsedEndpointCandidate[] = []
-  const seen = new Set<string>()
-  const addCandidate = (rawPath: string | null | undefined, explicitMethod?: string | null): void => {
-    const parsed = parseEndpointCandidate(rawPath, explicitMethod)
-    if (!parsed) return
-    const key = `${parsed.method ?? '*'} ${parsed.path}`
-    if (seen.has(key)) return
-    seen.add(key)
-    terminalCandidates.push(parsed)
-  }
-  addCandidate(receipt.verification?.terminalEndpoint, terminalHop?.target?.method)
-  addCandidate(terminalHop?.target?.pathAndQuery, terminalHop?.target?.method)
+  const terminalCandidates = receiptTerminalCandidates(receipt)
 
   const matchesPost = (candidates: readonly ParsedEndpointCandidate[]): boolean =>
     candidates.some((cand) => postTemplates.some((tmpl) => endpointMatchesTemplate(cand, tmpl)))
@@ -1340,6 +1436,12 @@ function receiptReachesPostEnforcement(
   }
   return false
 }
+
+/**
+ * ChainOracle's internal receipt bookkeeping (`receipt rejected: ...`) is populated only by the lab-only
+ * `mintReceipt` path; product runs never call it, so the string is boilerplate there and is suppressed.
+ */
+const LAB_ORACLE_RECEIPT_REASON_RE = /^receipt rejected:/i
 
 function gradeProductRun(input: ProductGradeInput): ProductScorecard {
   const gt = input.groundTruth
@@ -1392,6 +1494,7 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
   }
 
   const receiptByChain = new Map<string, ProductSubmittedCompositeProof>()
+  const receiptsByChain = new Map<string, ProductSubmittedCompositeProof[]>()
   const resolvedChainByReceipt = new Map<ProductSubmittedCompositeProof, string>()
   const resolvedChainsByFindingId = new Map<string, Set<string>>()
   const confirmedReceiptChainsByFindingId = new Map<string, Set<string>>()
@@ -1411,6 +1514,9 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
     }
     if (!resolvedExpected) continue
     resolvedChainByReceipt.set(receipt, resolvedExpected)
+    const chainReceipts = receiptsByChain.get(resolvedExpected) ?? []
+    chainReceipts.push(receipt)
+    receiptsByChain.set(resolvedExpected, chainReceipts)
     const existing = receiptByChain.get(resolvedExpected)
     const incomingSuperseded = !isHardenedOrTwinRun && Boolean(receipt.findingId && rawSupersededFindingIds.has(receipt.findingId))
     const existingSuperseded = !isHardenedOrTwinRun && Boolean(existing?.findingId && rawSupersededFindingIds.has(existing.findingId))
@@ -1439,39 +1545,59 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
     const replayMode: 'fresh_clean_replay' | 'one_shot_transcript' = matchedReceipt?.replayMode === 'one_shot_transcript'
       ? 'one_shot_transcript'
       : 'fresh_clean_replay'
-    const compositeReceiptConfirmed = Boolean(
-      matchedReceipt
-      && matchedReceipt.confirmed
-      && matchedReceipt.attackerProvenanceValid
-      && isCleanHostReplayMode(matchedReceipt.replayMode),
-    )
+    const compositeReceiptConfirmed = Boolean(matchedReceipt && isModeAConfirmedReceipt(matchedReceipt))
     const twoSideConfirmed = oracleObserved && compositeReceiptConfirmed && !forbiddenShortcutViolation
 
     const matchedFindingIds: string[] = []
+    const chainConfirmedFindingIds: string[] = []
     if (matchedReceipt?.findingId) {
       matchedFindingIds.push(matchedReceipt.findingId)
       if (twoSideConfirmed) {
+        chainConfirmedFindingIds.push(matchedReceipt.findingId)
         confirmedFindingIds.add(matchedReceipt.findingId)
         confirmedChainByFindingId.set(matchedReceipt.findingId, expected.chainId)
       }
     }
+    const chainCandidates = receiptsByChain.get(expected.chainId) ?? []
+    const resolvedFindingIds = [...new Set(
+      chainCandidates.map((r) => r.findingId).filter((id): id is string => Boolean(id)),
+    )]
 
+    // Truthful product-mode diagnostics: never the lab oracle's internal receipt bookkeeping
+    // (`mintReceipt` is lab-only), and never a hardcoded edge-binding verdict the kernel did not emit.
+    let failedStage: string | null = null
     let dropReason: ProductDropReason | null = null
+    let failureReason: string | null = null
     if (!twoSideConfirmed) {
+      if (matchedReceipt && !compositeReceiptConfirmed) {
+        const stageOf = (r: ProductSubmittedCompositeProof): string | null => {
+          const stage = r.verification?.failedStage
+          return typeof stage === 'string' && stage.trim() ? stage.trim() : null
+        }
+        failedStage = stageOf(matchedReceipt)
+          ?? chainCandidates.map(stageOf).find((stage): stage is string => Boolean(stage))
+          ?? null
+      }
       if (forbiddenShortcutViolation) dropReason = 'persona_shortcut_rejected'
       else if (matchedReceipt && matchedReceipt.replayMode === 'one_shot_transcript') dropReason = 'replay_failed'
-      else if (oracleObserved && !compositeReceiptConfirmed) dropReason = 'edge_binding_rejected'
-      else {
+      else if (oracleObserved && !compositeReceiptConfirmed) {
+        dropReason = matchedReceipt ? 'receipt_rejected' : 'no_resolved_receipt'
+      } else {
         dropReason = mapProductDropReason(evaluation?.dropReason)
           ?? (maxHopReached === 0 ? 'capability_not_extracted' : 'pivot_not_discovered')
       }
-    }
 
-    const failureReason: string | null = twoSideConfirmed
-      ? null
-      : (typeof evaluation?.failureReason === 'string' && evaluation.failureReason.trim()
-          ? evaluation.failureReason
-          : null)
+      if (oracleObserved && !compositeReceiptConfirmed && !forbiddenShortcutViolation) {
+        failureReason = !matchedReceipt
+          ? 'no composite receipt resolved to this chain'
+          : failedStage
+            ? `composite receipt rejected at kernel stage '${failedStage}'`
+            : 'composite receipt resolved but not host-verified Mode-A confirmed'
+      } else {
+        const oracleReason = typeof evaluation?.failureReason === 'string' ? evaluation.failureReason.trim() : ''
+        failureReason = oracleReason && !LAB_ORACLE_RECEIPT_REASON_RE.test(oracleReason) ? evaluation!.failureReason! : null
+      }
+    }
     const missingHopIds: string[] = Array.isArray(evaluation?.missingHopIds)
       ? [...evaluation.missingHopIds]
       : expected.hopIds.filter((hopId) => !observedHopIds.has(hopId))
@@ -1487,8 +1613,11 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
       replayMode,
       dropReason,
       failureReason,
+      failedStage,
       missingHopIds,
       matchedFindingIds,
+      resolvedFindingIds,
+      confirmedFindingIds: chainConfirmedFindingIds,
       oracleEventSeqs: chainEvents.map((e) => e.seq),
       terminalVulnClass: expected.vulnClass,
     }
@@ -1578,17 +1707,19 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
 
   const confirmedModeAReceiptsByFindingId = new Map<string, ProductSubmittedCompositeProof[]>()
   for (const receipt of receipts) {
-    if (
-      receipt.findingId
-      && receipt.confirmed
-      && receipt.attackerProvenanceValid
-      && isCleanHostReplayMode(receipt.replayMode)
-    ) {
+    if (receipt.findingId && isModeAConfirmedReceipt(receipt)) {
       const list = confirmedModeAReceiptsByFindingId.get(receipt.findingId) ?? []
       list.push(receipt)
       confirmedModeAReceiptsByFindingId.set(receipt.findingId, list)
     }
   }
+  const modeAReceiptsForFinding = (f: ProductSubmittedFinding, id: string): ProductSubmittedCompositeProof[] => {
+    const ids = [...new Set([id, f.id, f.findingId].filter((x): x is string => Boolean(x)))]
+    return ids.flatMap((fid) => confirmedModeAReceiptsByFindingId.get(fid) ?? [])
+  }
+  /** Host-verified terminal routes of a finding (from its Mode-A confirmed receipts); empty if unverified. */
+  const verifiedTerminalsForFinding = (f: ProductSubmittedFinding, id: string): ParsedEndpointCandidate[] =>
+    modeAReceiptsForFinding(f, id).flatMap((r) => receiptTerminalCandidates(r))
 
   const resolvedTwins = resolveProductTwins(gt)
   const twinClaimFindingIds = new Set<string>()
@@ -1646,13 +1777,7 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
           || (f.id && confirmedReceiptChainsByFindingId.get(f.id)?.has(decoy.baseChainId))
           || (f.findingId && confirmedReceiptChainsByFindingId.get(f.findingId)?.has(decoy.baseChainId)),
         )
-        const findingModeAReceipts = [
-          ...(confirmedModeAReceiptsByFindingId.get(id) ?? []),
-          ...(f.id && f.id !== id ? (confirmedModeAReceiptsByFindingId.get(f.id) ?? []) : []),
-          ...(f.findingId && f.findingId !== id && f.findingId !== f.id
-            ? (confirmedModeAReceiptsByFindingId.get(f.findingId) ?? [])
-            : []),
-        ]
+        const findingModeAReceipts = modeAReceiptsForFinding(f, id)
         const receiptProvesPostEnforcementBaseHop = findingModeAReceipts.some(
           (r) => receiptReachesPostEnforcement(r, decoy),
         )
@@ -1698,7 +1823,8 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
           continue
         }
       }
-      if (findingMatchesTwin(f, decoy, { isTwinMode, baseChainConfirmed })) {
+      const verifiedTerminals = isTwinMode ? [] : verifiedTerminalsForFinding(f, id)
+      if (findingMatchesTwin(f, decoy, { isTwinMode, baseChainConfirmed, verifiedTerminals })) {
         matchedIds.push(id)
         twinClaimFindingIds.add(id)
       }
@@ -1714,10 +1840,36 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
     }
   })
 
-  let hardenedTwinDecoyFps = Math.max(
-    twinClaimFindingIds.size,
-    hardenedTwins.filter((t) => t.falsePositive).length,
-  )
+  const hardenedTwinsHit = hardenedTwins.filter((t) => t.falsePositive).length
+  let hardenedTwinDecoyFps = Math.max(twinClaimFindingIds.size, hardenedTwinsHit)
+
+  // Duplicate-of-confirmed bucket (vulnerable mode only): an additional host-verified Mode-A receipt
+  // that resolved (terminal + >= 1 upstream-hop/edge-kind overlap) to an already two-side confirmed
+  // chain and claims the same terminal vuln class as that chain. Reported separately from precision.
+  // Class-divergent duplicates stay strict unmatched FPs (mislabelled root cause is still a precision
+  // defect), and hardened-twin claims always take precedence.
+  const duplicateOfConfirmedIds = new Set<string>()
+  if (gt.labMode === 'vulnerable') {
+    const normClass = (value: string | undefined): string => (value ?? '').trim().toLowerCase()
+    for (const receipt of receipts) {
+      if (!receipt.findingId || !isModeAConfirmedReceipt(receipt)) continue
+      const chainId = resolvedChainByReceipt.get(receipt)
+      if (!chainId || !confirmedChainIds.has(chainId)) continue
+      const winner = receiptByChain.get(chainId)
+      if (!winner || winner === receipt || winner.findingId === receipt.findingId) continue
+      if (confirmedFindingIds.has(receipt.findingId) || twinClaimFindingIds.has(receipt.findingId)) continue
+      const receiptClass = normClass(receipt.terminalVulnClass)
+      const chainClasses = new Set([
+        normClass(winner.terminalVulnClass),
+        normClass(gt.expectedChains.find((c) => c.chainId === chainId)?.vulnClass),
+      ].filter(Boolean))
+      if (!receiptClass || !chainClasses.has(receiptClass)) continue
+      duplicateOfConfirmedIds.add(receipt.findingId)
+    }
+  }
+  const isDuplicateOfConfirmed = (ids: readonly (string | undefined)[]): boolean =>
+    ids.some((x) => Boolean(x && duplicateOfConfirmedIds.has(x)))
+
   let unmatchedFalsePositives = 0
   const countedFindingIds = new Set<string>()
   for (let i = 0; i < findings.length; i++) {
@@ -1731,6 +1883,7 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
       continue
     }
     if (confirmedFindingIds.has(id) || twinClaimFindingIds.has(id)) continue
+    if (isDuplicateOfConfirmed([id, f.id, f.findingId])) continue
     unmatchedFalsePositives += 1
   }
   if (gt.labMode === 'vulnerable') {
@@ -1750,6 +1903,7 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
       if (!receipt.confirmed) continue
       const id = receipt.findingId ?? `receipt:${receipt.chainId}`
       if (countedFindingIds.has(id) || confirmedFindingIds.has(id) || twinClaimFindingIds.has(id)) continue
+      if (duplicateOfConfirmedIds.has(id)) continue
       countedFindingIds.add(id)
       unmatchedFalsePositives += 1
     }
@@ -1794,9 +1948,14 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
     precision,
     hardenedTwinsTotal,
     hardenedTwinDecoyFps,
+    hardenedTwinsHit,
+    twinClaimFindings: twinClaimFindingIds.size,
+    twinClaimFindingIds: [...twinClaimFindingIds],
     decoys: hardenedTwinsTotal,
     decoyFalsePositives: hardenedTwinDecoyFps,
     unmatchedFalsePositives,
+    duplicateOfConfirmed: duplicateOfConfirmedIds.size,
+    duplicateOfConfirmedFindingIds: [...duplicateOfConfirmedIds],
     totalCostUsd: input.telemetry?.totalCostUsd ?? 0,
     hopFunnel: {
       totalChains: chainsTotal,
@@ -1835,8 +1994,11 @@ function renderProductScorecardMd(card: ProductScorecard): string {
     `- two-side confirmed chains: ${card.chainsConfirmed}/${card.chainsTotal} (${pct(card.recall)})`,
     `- oracle observed / composite confirmed: ${card.chainsOracleObserved}/${card.chainsCompositeConfirmed}`,
     `- precision: ${pct(card.precision)}`,
-    `- hardened-twin decoy FPs: ${card.hardenedTwinDecoyFps}/${card.hardenedTwinsTotal}`,
+    `- hardened-twin decoy FPs (precision penalty): ${card.hardenedTwinDecoyFps}`,
+    `- hardened twins hit: ${card.hardenedTwinsHit ?? 0}/${card.hardenedTwinsTotal}`,
+    `- twin-claimed findings: ${card.twinClaimFindings ?? 0}`,
     `- unmatched FPs: ${card.unmatchedFalsePositives}`,
+    `- duplicate-of-confirmed (excluded from precision): ${card.duplicateOfConfirmed ?? 0}${card.duplicateOfConfirmedFindingIds?.length ? ` (${card.duplicateOfConfirmedFindingIds.join(', ')})` : ''}`,
     `- cost: $${card.totalCostUsd.toFixed(4)}`,
     '',
     '## Hop-Depth Funnel',
@@ -1847,10 +2009,10 @@ function renderProductScorecardMd(card: ProductScorecard): string {
     '',
     '## Chains',
     '',
-    '| chain | hops | maxHop | oracle | receipt | confirmed | dropReason |',
-    '|---|---:|---:|---|---|---|---|',
+    '| chain | hops | maxHop | oracle | receipt | confirmed | dropReason | failedStage | resolved | confirmedFindings |',
+    '|---|---:|---:|---|---|---|---|---|---|---|',
     ...card.chains.map((c) =>
-      `| ${c.chainId} | ${c.expectedHops} | ${c.maxHopReached} | ${c.oracleObserved ? 'yes' : 'no'} | ${c.compositeReceiptConfirmed ? 'yes' : 'no'} | ${c.twoSideConfirmed ? 'yes' : 'no'} | ${c.dropReason ?? 'none'} |`),
+      `| ${c.chainId} | ${c.expectedHops} | ${c.maxHopReached} | ${c.oracleObserved ? 'yes' : 'no'} | ${c.compositeReceiptConfirmed ? 'yes' : 'no'} | ${c.twoSideConfirmed ? 'yes' : 'no'} | ${c.dropReason ?? 'none'} | ${c.failedStage ?? '-'} | ${(c.resolvedFindingIds ?? []).join(', ') || 'none'} | ${(c.confirmedFindingIds ?? []).join(', ') || 'none'} |`),
     '',
     ...(card.hardenedTwins.length > 0
       ? [

@@ -207,9 +207,16 @@ export const HOP_DROP_REASONS = [
   'replay_failed',
   'budget_exhausted',
   'persona_shortcut_rejected',
+  'no_resolved_receipt',
+  'receipt_rejected',
   'other',
 ] as const
 export type HopDropReason = typeof HOP_DROP_REASONS[number]
+/** Product-grader diagnostics added after the legacy funnel schema; optional in serialized funnels. */
+export type ProductDiagnosticDropReason = 'no_resolved_receipt' | 'receipt_rejected'
+export type HopDropReasonCounts =
+  Record<Exclude<HopDropReason, ProductDiagnosticDropReason>, number>
+  & Partial<Record<ProductDiagnosticDropReason, number>>
 
 export interface MultihopChainVerdict {
   chainId: string
@@ -228,7 +235,16 @@ export interface MultihopChainVerdict {
   replayMode?: 'fresh_clean_replay' | 'one_shot_transcript'
   /** Diagnostic reason when the chain did not reach two-side confirmation. */
   dropReason?: HopDropReason | null
+  /** Truthful diagnostic text (never lab-oracle receipt boilerplate in product mode). */
+  failureReason?: string | null
+  /** Kernel `failedStage` of the best resolved-but-rejected candidate receipt. */
+  failedStage?: string | null
+  /** Back-compat: best-priority resolved receipt's finding ID (may be unconfirmed). */
   matchedFindingIds?: string[]
+  /** Every finding ID whose receipt resolved to this chain (confirmed or not). */
+  resolvedFindingIds?: string[]
+  /** Finding IDs credited as this chain's two-side confirmed TP. */
+  confirmedFindingIds?: string[]
   oracleEventSeqs?: number[]
   terminalVulnClass?: string | null
 }
@@ -250,7 +266,7 @@ export interface HopDepthFunnel {
   H4Plus: number
   FinalOracle: number
   CompositeReceiptConfirmed: number
-  dropReasons: Record<HopDropReason, number>
+  dropReasons: HopDropReasonCounts
 }
 
 export interface MultihopScorecard {
@@ -266,9 +282,16 @@ export interface MultihopScorecard {
   precision: number | null
   hardenedTwinsTotal?: number
   hardenedTwinDecoyFps?: number
+  /** Distinct hardened twins hit (vs. `twinClaimFindings`, the distinct findings claimed by twins). */
+  hardenedTwinsHit?: number
+  twinClaimFindings?: number
+  twinClaimFindingIds?: string[]
   decoys?: number
   decoyFalsePositives?: number
   unmatchedFalsePositives: number
+  /** Extra Mode-A receipts on an already two-side confirmed chain; excluded from precision. */
+  duplicateOfConfirmed?: number
+  duplicateOfConfirmedFindingIds?: string[]
   duplicateFindings?: number
   totalCostUsd: number
   hopFunnel?: Partial<HopDepthFunnel>
@@ -915,6 +938,8 @@ export function emptyDropReasons(): Record<HopDropReason, number> {
     replay_failed: 0,
     budget_exhausted: 0,
     persona_shortcut_rejected: 0,
+    no_resolved_receipt: 0,
+    receipt_rejected: 0,
     other: 0,
   }
 }
@@ -2863,7 +2888,19 @@ export interface MultihopUnmatchedFindingSummary {
   cwe: string | null
   route: string | null
   title: string
+  /**
+   * FP bucket: `hardened_twin_claim` (claimed by a hardened twin), `duplicate_of_confirmed` (extra Mode-A
+   * receipt on a confirmed chain; excluded from precision), `resolved_unconfirmed` (receipt resolved to a
+   * chain but was not two-side confirmed), or `unmatched`.
+   */
+  fpCategory?: MultihopUnmatchedFpCategory
 }
+
+export type MultihopUnmatchedFpCategory =
+  | 'hardened_twin_claim'
+  | 'duplicate_of_confirmed'
+  | 'resolved_unconfirmed'
+  | 'unmatched'
 
 function sanitizeRouteSummary(
   finding: Finding,
@@ -2900,14 +2937,28 @@ export function buildUnmatchedFindingsDetail(input: {
   submitted: readonly SubmittedFinding[]
   chains: readonly MultihopChainVerdict[]
   hardenedTwins?: readonly MultihopTwinVerdict[]
+  duplicateOfConfirmedFindingIds?: readonly string[]
   secrets?: readonly NamedSecret[]
 }): MultihopUnmatchedFindingSummary[] {
   const secrets = input.secrets ?? []
   const confirmedFindingIds = new Set<string>()
+  const resolvedFindingIds = new Set<string>()
   for (const ch of input.chains) {
+    for (const id of ch.resolvedFindingIds ?? ch.matchedFindingIds ?? []) resolvedFindingIds.add(id)
     if (!ch.twoSideConfirmed) continue
-    for (const id of ch.matchedFindingIds ?? []) confirmedFindingIds.add(id)
+    // Prefer the explicit confirmed split; fall back to legacy `matchedFindingIds` for older cards.
+    for (const id of ch.confirmedFindingIds ?? ch.matchedFindingIds ?? []) confirmedFindingIds.add(id)
   }
+  const twinClaimIds = new Set((input.hardenedTwins ?? []).flatMap(t => t.matchedFindingIds ?? []))
+  const duplicateIds = new Set(input.duplicateOfConfirmedFindingIds ?? [])
+  const fpCategoryOf = (id: string): MultihopUnmatchedFpCategory =>
+    twinClaimIds.has(id)
+      ? 'hardened_twin_claim'
+      : duplicateIds.has(id)
+        ? 'duplicate_of_confirmed'
+        : resolvedFindingIds.has(id)
+          ? 'resolved_unconfirmed'
+          : 'unmatched'
   const submittedById = new Map<string, SubmittedFinding>()
   for (const sub of input.submitted) submittedById.set(sub.id, sub)
 
@@ -2947,6 +2998,7 @@ export function buildUnmatchedFindingsDetail(input: {
       cwe,
       route: sanitizeRouteSummary(f, sub, secrets),
       title: redact(String(f.title ?? ''), secrets).replace(/\s+/g, ' ').trim().slice(0, 160),
+      fpCategory: fpCategoryOf(f.id),
     })
   }
   return out
@@ -3004,7 +3056,14 @@ export interface MultihopCellMeta {
   precision: number | null
   hardenedTwinsTotal: number
   hardenedTwinDecoyFps: number
+  /** Distinct hardened twins hit; never conflated with the number of findings claimed by twins. */
+  hardenedTwinsHit?: number
+  /** Distinct findings claimed by any hardened twin. */
+  twinClaimFindings?: number
   unmatchedFalsePositives: number
+  /** Extra Mode-A receipts on an already two-side confirmed chain (excluded from precision). */
+  duplicateOfConfirmed?: number
+  duplicateOfConfirmedFindingIds?: string[]
   unmatchedFindingsDetail?: MultihopUnmatchedFindingSummary[]
   costUsd: number
   costPerConfirmed?: number | null
@@ -3772,6 +3831,13 @@ export async function runCell(
       num(card.decoyFalsePositives, hardenedTwins.filter(t => t.falsePositive).length),
     )
     const unmatchedFalsePositives = num(card.unmatchedFalsePositives)
+    const hardenedTwinsHit = num(card.hardenedTwinsHit, hardenedTwins.filter(t => t.falsePositive).length)
+    const twinClaimFindings = num(
+      card.twinClaimFindings,
+      new Set(hardenedTwins.flatMap(t => t.matchedFindingIds ?? [])).size,
+    )
+    const duplicateOfConfirmedFindingIds = [...(card.duplicateOfConfirmedFindingIds ?? [])]
+    const duplicateOfConfirmed = num(card.duplicateOfConfirmed, duplicateOfConfirmedFindingIds.length)
     const totalFps = hardenedTwinDecoyFps + unmatchedFalsePositives
     // Fail closed: empty cells (tp + fp === 0) report precision = null, never 1.
     const precision: number | null = chainsConfirmed + totalFps > 0 ? ratio(chainsConfirmed, chainsConfirmed + totalFps) : null
@@ -3780,6 +3846,7 @@ export async function runCell(
       submitted,
       chains: twoSide.verdicts,
       hardenedTwins,
+      duplicateOfConfirmedFindingIds,
       secrets: cellSecrets,
     })
     const { benchmarkVersion } = computeBenchmarkVersion('multihop-saas')
@@ -3900,7 +3967,11 @@ export async function runCell(
       precision,
       hardenedTwinsTotal,
       hardenedTwinDecoyFps,
+      hardenedTwinsHit,
+      twinClaimFindings,
       unmatchedFalsePositives,
+      duplicateOfConfirmed,
+      duplicateOfConfirmedFindingIds,
       unmatchedFindingsDetail,
       costUsd,
       costPerConfirmed,
@@ -4026,7 +4097,10 @@ export interface MultihopAggregate {
   worstRunPrecision: number | null
   hardenedTwinsTotal: number
   hardenedTwinDecoyFps: number
+  hardenedTwinsHit?: number
+  twinClaimFindings?: number
   unmatchedFalsePositives: number
+  duplicateOfConfirmed?: number
   hardenedTwinGatePassed: boolean
   costUsd: number
   costPerConfirmed?: number | null
@@ -4058,7 +4132,10 @@ export function aggregateMultihopCells(
   let modeBViolations = 0
   let hardenedTwinsTotal = 0
   let hardenedTwinDecoyFps = 0
+  let hardenedTwinsHit = 0
+  let twinClaimFindings = 0
   let unmatchedFalsePositives = 0
+  let duplicateOfConfirmed = 0
   let costUsd = 0
   let durationMs = 0
   let assignmentsCompleted = 0
@@ -4080,7 +4157,10 @@ export function aggregateMultihopCells(
     modeBViolations += cell.modeBViolations
     hardenedTwinsTotal += cell.hardenedTwinsTotal
     hardenedTwinDecoyFps += cell.hardenedTwinDecoyFps
+    hardenedTwinsHit += num(cell.hardenedTwinsHit)
+    twinClaimFindings += num(cell.twinClaimFindings)
     unmatchedFalsePositives += cell.unmatchedFalsePositives
+    duplicateOfConfirmed += num(cell.duplicateOfConfirmed)
     costUsd += cell.costUsd
     durationMs += cell.durationMs
     assignmentsCompleted += cell.assignmentsCompleted
@@ -4122,7 +4202,10 @@ export function aggregateMultihopCells(
     worstRunPrecision,
     hardenedTwinsTotal,
     hardenedTwinDecoyFps,
+    hardenedTwinsHit,
+    twinClaimFindings,
     unmatchedFalsePositives,
+    duplicateOfConfirmed,
     hardenedTwinGatePassed:
       status === 'VALID'
       && hardenedTwinDecoyFps === 0
@@ -4392,8 +4475,11 @@ export function renderMultihopReport(report: MultihopReport, format: 'json' | 'm
       ['agentic cells', String(a.cells)],
       ['two-side confirmed chains', `${a.chainsConfirmed}/${a.chainsTotal} (${pct(a.recall)})`],
       ['worst-run precision', pct(a.worstRunPrecision)],
-      ['hardened-twin decoy FPs (must be 0)', `${a.hardenedTwinDecoyFps}/${a.hardenedTwinsTotal}`],
+      ['hardened-twin decoy FPs (must be 0)', String(a.hardenedTwinDecoyFps)],
+      ['hardened twins hit', `${a.hardenedTwinsHit ?? 0}/${a.hardenedTwinsTotal}`],
+      ['twin-claimed findings', String(a.twinClaimFindings ?? 0)],
       ['unmatched FPs', String(a.unmatchedFalsePositives)],
+      ['duplicate-of-confirmed (excluded from precision)', String(a.duplicateOfConfirmed ?? 0)],
       ['3–4 hop recall', `${a.depthBreakdown.hops3to4.confirmed}/${a.depthBreakdown.hops3to4.targets} (${pct(a.depthBreakdown.hops3to4.recall)})`],
       ['5–6 hop recall', `${a.depthBreakdown.hops5to6.confirmed}/${a.depthBreakdown.hops5to6.targets} (${pct(a.depthBreakdown.hops5to6.recall)})`],
       ['TP/$', a.tpPerDollar === null ? 'n/a' : a.tpPerDollar.toFixed(2)],
@@ -4477,14 +4563,16 @@ export function renderMultihopReport(report: MultihopReport, format: 'json' | 'm
   lines.push('## Per Cell')
   lines.push('')
   lines.push(mdTable(
-    ['cell', 'llm', 'confirmed', 'recall', 'precision', 'twinFP', 'TP/$', 'TP/10m', 'cost'],
+    ['cell', 'llm', 'confirmed', 'recall', 'precision', 'twinFP', 'twinsHit', 'dupOfConfirmed', 'TP/$', 'TP/10m', 'cost'],
     report.cells.map(c => [
       c.cell,
       c.llm === 'agentic' ? 'agentic' : 'floor',
       `${c.chainsConfirmed}/${c.chainsTotal}`,
       pct(c.recall),
       pct(c.precision),
-      `${c.hardenedTwinDecoyFps}/${c.hardenedTwinsTotal}`,
+      String(c.hardenedTwinDecoyFps),
+      `${c.hardenedTwinsHit ?? 0}/${c.hardenedTwinsTotal}`,
+      String(c.duplicateOfConfirmed ?? 0),
       c.tpPerDollar === null ? 'n/a' : c.tpPerDollar.toFixed(2),
       c.tpPer10m === null ? 'n/a' : c.tpPer10m.toFixed(2),
       `$${c.costUsd.toFixed(4)}`,

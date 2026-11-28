@@ -450,7 +450,10 @@ test('gradeRun preserves missingHopIds fallback when oracleExport is omitted and
   })
   assert.equal(oracleOnlyCard.chains[0]!.oracleObserved, true)
   assert.equal(oracleOnlyCard.chains[0]!.twoSideConfirmed, false)
-  assert.equal(oracleOnlyCard.chains[0]!.dropReason, 'edge_binding_rejected')
-  assert.equal(oracleOnlyCard.chains[0]!.failureReason, 'receipt rejected: no composite receipt')
+  // Product mode reports the truthful drop (no Kovo receipt resolved), never the lab-oracle
+  // `mintReceipt` boilerplate nor a hardcoded edge-binding verdict the kernel did not emit.
+  assert.equal(oracleOnlyCard.chains[0]!.dropReason, 'no_resolved_receipt')
+  assert.equal(oracleOnlyCard.chains[0]!.failureReason, 'no composite receipt resolved to this chain')
+  assert.equal(oracleOnlyCard.chains[0]!.failedStage, null)
   assert.deepEqual(oracleOnlyCard.chains[0]!.missingHopIds, [])
 })
