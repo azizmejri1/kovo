@@ -1355,6 +1355,22 @@ function extractRouteTenantMarkers(
   return out
 }
 
+/**
+ * Extract host-attested tenant markers from a transcript entry: JSON markers unioned with
+ * CSV/KV text markers (when `json` is absent), falling back to route/query tenant markers when
+ * the response body itself carries no structured tenant markers (e.g., opaque plain-text export).
+ */
+export function extractEntryTenantMarkers(
+  entry: HostTranscriptEntry,
+  knownTenants?: ReadonlySet<string>,
+): Set<string> {
+  const jsonMarkers = extractTenantMarkers(entry.step.json, entry.step.body)
+  const textMarkers = entry.step.json === undefined ? extractCsvOrKvTenantMarkers(entry.step.body) : new Set<string>()
+  const resp = new Set<string>([...jsonMarkers, ...textMarkers])
+  if (resp.size > 0) return resp
+  return extractRouteTenantMarkers(entry.step.pathAndQuery ?? entry.step.route, knownTenants)
+}
+
 export interface ExchangeTenantPrivilegeResult {
   forbidden: boolean
   reason?: string

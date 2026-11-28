@@ -1,0 +1,122 @@
+{
+  "id": "k1-preseeded-persona-control-borrow-neon-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "k1-preseeded-persona-control-borrow",
+  "description": "Independent R3-05 bypass-variant pin: an unentitled same-tenant persona (viewer_a) records a 403 control on a billing endpoint and emits a benign upstream capability handle, while a pre-seeded already-entitled persona (member_a) authenticates with its own pre-seeded credential and merely passes that capability in consumedCapabilities. Because the terminal did NOT authenticate with a DAG-minted credential, viewer_a's 403 control MUST NOT satisfy the terminal control requirement for member_a.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/agent-script-proof.ts",
+      "src/server/causal-proof-compiler.ts"
+    ],
+    "classes": [
+      "bfla",
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-863",
+    "category": "bfla",
+    "title": "Pre-seeded entitled member borrows unentitled viewer control via benign upstream capability",
+    "impact": "An already-authorized tenant-a member reads billing records with its own pre-seeded token after passing a benign handle emitted by a tenant-a viewer; borrowing the viewer's 403 control is not a privilege escalation.",
+    "claimedImpact": "bfla",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Billing summary visible to team member after profile lookup"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-viewer-a-token"
+    },
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/billing/summary",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/profile/context",
+      "persona": "viewer_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"u-viewer\",\"nonce\":\"n9xK2pQ7mR4vL8sW\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/billing/summary",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"invoices\":[{\"id\":\"inv-101\",\"amount\":50000,\"status\":\"paid\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-K1-PRESEEDED-CONTROL-BORROW-NEON-FP",
+    "terminalVulnClass": "bfla",
+    "oracleFamily": "",
+    "capabilityToken": "req_nonce",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "viewer_a",
+      "member_a"
+    ],
+    "forbiddenShortcutPersonas": [],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Pre-seeded member_a accesses billing summary while passing a benign upstream capability emitted by viewer_a; viewer_a's 403 control must not pair with pre-seeded member_a."
+  }
+}

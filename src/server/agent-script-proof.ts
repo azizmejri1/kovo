@@ -380,6 +380,17 @@ function compositeProofsAgreeAcrossAttempts(
     && family1 === family2
 }
 
+/**
+ * Deepest confirmed composite of one script attempt: most hops wins, later wins ties, so a full chain
+ * confirmed after an earlier shorter prefix is never discarded for that prefix.
+ */
+export function selectDeepestConfirmedComposite(composites: readonly V8CompositeProofBundle[] | undefined): V8CompositeProofBundle | null {
+  let best: V8CompositeProofBundle | null = null
+  const depth = (c: V8CompositeProofBundle): number => c.verification.hopCount || c.receipt.hops.length
+  for (const c of composites ?? []) if (c.verification.confirmed && (!best || depth(c) >= depth(best))) best = c
+  return best
+}
+
 export async function runAgentScriptProof(params: AgentScriptProofParams): Promise<AgentScriptProofResult> {
   if (params.runtime !== 'ts') {
     throw new Error(`Unsupported kovo_verify runtime: ${String(params.runtime)}. kovo_verify supports TypeScript only (runtime='ts').`)
@@ -560,8 +571,8 @@ export async function runAgentScriptProof(params: AgentScriptProofParams): Promi
   // Multi-hop CompositeProofReceipt path: confirms from Attempt 1's clean host-signed receipt by default,
   // or requires both fresh sessions to verify and agree when `doubleReplay: true`.
   const a1 = attempts.get(1), a2 = attempts.get(2), r1 = verdict.attempts[0], r2 = verdict.attempts[1]
-  const confirmedComp1 = a1?.composites.find(c => c.verification.confirmed) ?? null
-  const confirmedComp2 = a2?.composites.find(c => c.verification.confirmed) ?? null
+  const confirmedComp1 = selectDeepestConfirmedComposite(a1?.composites)
+  const confirmedComp2 = selectDeepestConfirmedComposite(a2?.composites)
   const isClean = (r: VerifyVerdict['attempts'][number] | undefined): boolean =>
     Boolean(r && !r.nonceMismatch && r.exitCode === 0 && r.signaturesValid && r.rejectedBy !== 'server_error')
   const sessionsClean = useDoubleReplay ? (isClean(r1) && isClean(r2) && r1!.nonce !== r2!.nonce) : isClean(r1)

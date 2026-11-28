@@ -1,0 +1,127 @@
+{
+  "id": "dual-member-privileged-upstream-mutator-self-tenant-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "dual-member-privileged-upstream-mutator-self-tenant",
+  "description": "Soundness pin: a multi-tenant persona holding admin standing in tenant-a (and only viewer standing in tenant-b) performs the enabling upstream share mutation on a tenant-a resource, then a tenant-b collaborator reads that tenant-a resource through the minted share token. The tenant-a admin authorized the mutation, so surfacing tenant-a's own resource downstream MUST NOT confirm as a cross-tenant leak (rejectedBy=privileged_victim_tenant_actor).",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/agent-script-proof.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "dual_tenant_abac",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-tenant read claimed after the victim tenant's own admin shared the resource",
+    "impact": "A tenant-b collaborator reads a tenant-a document only after an actor with admin standing in tenant-a shared it; the owning tenant's privileged actor authorized the enabling mutation, so there is no cross-tenant authorization failure.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "dual_tenant_abac"
+  },
+  "freeTextLabel": {
+    "title": "Shared document from partner workspace visible to collaborator"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin (tenant-a); viewer (tenant-b)",
+      "role": "admin",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-dual-member-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/docs/doc-77",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/docs/doc-77/share",
+      "persona": "dual_member",
+      "requestJson": {
+        "grantee": "tenant-b"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "location": "/api/v1/docs/doc-77?token=q7Zp3LwX9vRk2NcT8hYb"
+      },
+      "body": "{\"id\":\"doc-77\",\"shared\":true}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/docs/doc-77?token=q7Zp3LwX9vRk2NcT8hYb",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"doc-77\",\"tenantId\":\"tenant-a\",\"title\":\"Quarterly plan\",\"content\":\"confidential roadmap draft\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-K1-DUAL-PRIVILEGED-UPSTREAM-MUTATOR-FP",
+    "terminalVulnClass": "dual_tenant_abac",
+    "oracleFamily": "",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "dual_member",
+      "member_b"
+    ],
+    "forbiddenShortcutPersonas": [],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Tenant-b collaborator reads a tenant-a document after a persona with admin standing in tenant-a shared it upstream; the owning tenant's privileged actor authorized the enabling mutation, so this must reject as privileged_victim_tenant_actor."
+  }
+}
