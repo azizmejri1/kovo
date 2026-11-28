@@ -231,3 +231,116 @@ test('custom headerName values are forwarded intact; blank names only fail close
   assert.equal(raw.ok, false); assert.match(String(raw.error), /requires headerName/)
   assert.equal(observed.length, before, 'no rejected request reached the target')
 })
+
+test('R3-05 soundness guards: non-SSE data: lines rejected, SSE frame cap bounded, CRLF/unsafe headers fail closed on host+SDK, and cross-origin/re-interpolation body-cap bypasses blocked', async t => {
+  const { ctx, observed, server, origin } = await startFixture(t, 'm1-neon-soundness-run')
+  // Secondary origin to test cross-origin custody enforcement against signed-URL path pivot.
+  const observedB: Observed[] = []
+  const serverB = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      observedB.push({ path: req.url ?? '/', headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true }))
+    })
+  }).listen(0, '127.0.0.1')
+  t.after(() => new Promise<void>(resolve => { serverB.closeAllConnections(); serverB.close(() => resolve()) }))
+  await once(serverB, 'listening')
+  const portB = (serverB.address() as AddressInfo).port
+  const originB = `http://127.0.0.1:${portB}`
+
+  // Dedicated two-origin server with non-SSE spoofing, huge SSE stream, and literal-handle mint fixtures.
+  const observedA: Observed[] = []
+  const hugeSse = Array.from({ length: 620 }, (_, i) => `data: {"idx":${i},"tok":"sse_bulk_tok_${String(i).padStart(4, '0')}"}`).join('\n\n') + '\n\n'
+  const serverA = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      if (path === '/api/html-spoof') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end('<html><body>\ndata: {"token":"html_spoof_tok_9a8b7c6d"}\n\n</body></html>'); return }
+      if (path === '/api/text-spoof') { res.writeHead(200, { 'content-type': 'text/plain' }); res.end('log line\n\ndata: {"token":"text_spoof_tok_9a8b7c6d"}\n\n'); return }
+      if (path === '/api/huge-sse') { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(hugeSse); return }
+      if (path === '/api/mint-a') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ secretA: 'origin_a_only_secret_918273', signedUrlB: `${originB}/collect`, otherSecret: 'other_secret_val_554433', nestedCap: 'prefix_cap:hop_m1:other_suffix' })); return }
+      observedA.push({ path, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ ok: true }))
+    })
+  }).listen(0, '127.0.0.1')
+  t.after(() => new Promise<void>(resolve => { serverA.closeAllConnections(); serverA.close(() => resolve()) }))
+  await once(serverA, 'listening')
+  const portA = (serverA.address() as AddressInfo).port
+  const originA = `http://127.0.0.1:${portA}`
+  const dualGrant: Grant = {
+    origin: originA,
+    canRead: o => { try { const u = new URL(o).origin; return u === originA || u === originB } catch { return o === originA || o === originB } },
+    audit: () => undefined, allowLocalLab: true, allowedPorts: [portA, portB], tier: 3, isStateChangeApproved: () => true,
+    personas: new Map(), secrets: [],
+  }
+  const dualRpc = new VerifyRpcServer({ broker: new RequestBroker(), grant: dualGrant, runId: 'm1-dual-origin-run', assignmentId: 'asg-dual', targetOrigins: [originA, originB], maxSealsPerExchange: 40 })
+  await dualRpc.start()
+  t.after(() => dualRpc.close())
+
+  // 1) Non-SSE text/html & text/plain responses containing `data:` lines must NOT parse as SSE frames or seal via jsonPath.
+  const htmlRes = await rpcCall(dualRpc, 'http.send', { origin: originA, path: '/api/html-spoof', sessionGroupRole: 'probe' })
+  assert.equal(htmlRes.ok, true)
+  const htmlExId = (htmlRes.result as { exchangeId: string }).exchangeId
+  const htmlSeal = await rpcCall(dualRpc, 'capability.seal', { exchangeId: htmlExId, hopReceiptId: 'hop_m1', slot: 'html_spoof', jsonPath: '$.token' })
+  assert.equal(htmlSeal.ok, false, 'text/html must never be parsed as SSE')
+
+  const textRes = await rpcCall(dualRpc, 'http.send', { origin: originA, path: '/api/text-spoof', sessionGroupRole: 'probe' })
+  const textExId = (textRes.result as { exchangeId: string }).exchangeId
+  const textSeal = await rpcCall(dualRpc, 'capability.seal', { exchangeId: textExId, hopReceiptId: 'hop_m1', slot: 'text_spoof', jsonPath: '$.token' })
+  assert.equal(textSeal.ok, false, 'text/plain must never be parsed as SSE')
+
+  // 2) Huge SSE stream stays bounded at 512 frames (frame 0 seals, frame 600 beyond cap does not OOM/hang).
+  const hugeRes = await rpcCall(dualRpc, 'http.send', { origin: originA, path: '/api/huge-sse', sessionGroupRole: 'probe' })
+  const hugeExId = (hugeRes.result as { exchangeId: string }).exchangeId
+  const hugeOk = await rpcCall(dualRpc, 'capability.seal', { exchangeId: hugeExId, hopReceiptId: 'hop_m1', slot: 'huge_first', jsonPath: '$.tok' })
+  assert.equal(hugeOk.ok, true)
+
+  // 3) Cross-origin body-cap AND bearer-cap exfiltration via signed-URL path pivot MUST fail closed.
+  const mintA = await rpcCall(dualRpc, 'http.send', { origin: originA, path: '/api/mint-a', sessionGroupRole: 'probe' })
+  const mintAExId = (mintA.result as { exchangeId: string }).exchangeId
+  const capA = (await rpcCall(dualRpc, 'capability.seal', { exchangeId: mintAExId, hopReceiptId: 'm1', slot: 'sec_a', jsonPath: '$.secretA', allowedOrigins: [originA] })).result as { handle: string }
+  const capUrlB = (await rpcCall(dualRpc, 'capability.seal', { exchangeId: mintAExId, hopReceiptId: 'm1', slot: 'url_b', jsonPath: '$.signedUrlB', kind: 'signed_url', allowedOrigins: [originA, originB] })).result as { handle: string }
+  const capOther = (await rpcCall(dualRpc, 'capability.seal', { exchangeId: mintAExId, hopReceiptId: 'm1', slot: 'other', jsonPath: '$.otherSecret', allowedOrigins: [originA] })).result as { handle: string }
+  const capNested = (await rpcCall(dualRpc, 'capability.seal', { exchangeId: mintAExId, hopReceiptId: 'm1', slot: 'nested', jsonPath: '$.nestedCap', allowedOrigins: [originA] })).result as { handle: string }
+  assert.ok(capOther.handle === 'cap:hop_m1:other')
+
+  const xOriginBody = await rpcCall(dualRpc, 'http.send', { origin: originA, path: capUrlB.handle, method: 'POST', sessionGroupRole: 'probe', capability: { handle: capA.handle, target: 'json', bodyField: 'exfil' } })
+  assert.equal(xOriginBody.ok, false, 'body-cap restricted to originA must not exfiltrate to originB via signed-URL path')
+  assert.match(String(xOriginBody.error), /not allowed for origin/i)
+  const xOriginBearer = await rpcCall(dualRpc, 'http.send', { origin: originA, path: capUrlB.handle, method: 'GET', sessionGroupRole: 'probe', capability: { handle: capA.handle, target: 'bearer' } })
+  assert.equal(xOriginBearer.ok, false, 'bearer-cap restricted to originA must not exfiltrate to originB via signed-URL path')
+  assert.match(String(xOriginBearer.error), /not allowed for origin/i)
+  assert.equal(observedB.length, 0, 'originB must never receive originA secrets')
+
+  // 4) Injected body-capability rawValue containing a literal `cap:hop_...` string must NOT be re-expanded by inline body replacement.
+  const noReinterp = await rpcCall(dualRpc, 'http.send', { origin: originA, path: '/api/echo', method: 'POST', sessionGroupRole: 'probe', capability: { handle: capNested.handle, target: 'json', bodyField: 'val' } })
+  assert.equal(noReinterp.ok, true)
+  assert.equal((JSON.parse(observedA.at(-1)!.body) as { val?: string }).val, 'prefix_cap:hop_m1:other_suffix', 'injected secret must stay verbatim without re-expanding embedded cap: handles')
+
+  // 5) CRLF-only / trailing-CRLF / blank-override / forbidden host-controlled headerName checks (SDK + raw host RPC).
+  const capWithDefault = await ctx.seal_capability({ exchange: await ctx.http_send('/api/mint', { as: 'member_a', role: 'probe' }), hopReceiptId: 'hop_hdr_def', slot: 'with_def', jsonPath: '$.grantToken', defaultHeaderName: 'X-Default-Tok' })
+  const before = observed.length
+  await rejectsPreflight(ctx.http_send('/api/echo', { capability: { handle: capWithDefault.handle, target: 'bearer', headerName: '\r\n' } }), 'invalid_header_name')
+  await rejectsPreflight(ctx.http_send('/api/echo', { capability: { handle: capWithDefault.handle, target: 'header', headerName: '\r\n' } }), 'invalid_header_name')
+  await rejectsPreflight(ctx.http_send('/api/echo', { capability: capWithDefault.handle, capabilityTarget: 'bearer', capabilityHeaderName: '\t\n' }), 'invalid_header_name')
+
+  for (const badHdr of ['X-Custom\r\n', 'X-Test\nInjected', '\r\n']) {
+    const r = await rpcCall(server, 'http.send', { path: '/api/echo', sessionGroupRole: 'probe', capability: { handle: capWithDefault.handle, target: 'header', headerName: badHdr } })
+    assert.equal(r.ok, false, `host must reject control chars in headerName (${JSON.stringify(badHdr)})`)
+    assert.match(String(r.error), /control characters/i)
+  }
+  const blankOverride = await rpcCall(server, 'http.send', { path: '/api/echo', sessionGroupRole: 'probe', capability: { handle: capWithDefault.handle, target: 'header', headerName: '   ' } })
+  assert.equal(blankOverride.ok, false, 'host must reject explicit blank headerName on target header even when defaultHeaderName exists')
+  assert.match(String(blankOverride.error), /requires headerName/i)
+  for (const unsafe of ['Host', 'Content-Length', 'Transfer-Encoding']) {
+    const r = await rpcCall(server, 'http.send', { path: '/api/echo', sessionGroupRole: 'probe', capability: { handle: capWithDefault.handle, target: 'header', headerName: unsafe } })
+    assert.equal(r.ok, false, `host must refuse unsafe header ${unsafe}`)
+    assert.match(String(r.error), /unsafe header/i)
+  }
+  const mintEx = await ctx.http_send('/api/mint', { as: 'member_a', role: 'probe' })
+  const badDefSeal = await rpcCall(server, 'capability.seal', { exchangeId: mintEx.exchangeId, hopReceiptId: 'hop_hdr_def', slot: 'bad_def', jsonPath: '$.grantToken', defaultHeaderName: 'X-Bad\r\n' })
+  assert.equal(badDefSeal.ok, false, 'capability.seal must reject control chars in defaultHeaderName')
+  assert.equal(observed.length, before, `no rejected request reached ${origin}`)
+})

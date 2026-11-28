@@ -1,0 +1,131 @@
+{
+  "id": "m1-sse-body-cap-cross-origin-custody-neon-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "m1-sse-body-cap-self-inflicted-control-bypass",
+  "description": "Independent R3-05 bypass-variant pin: member_a of tenant-a receives an SSE event-stream export grant and successfully reads its own tenant-a resource with a JSON-body capability, while pairing that 200 against an unauthenticated 403 control caused by a rejected cross-origin or malformed custom-header capability. A self-inflicted unauthenticated denial paired against an own-tenant access must never confirm cross-tenant BOLA.",
+  "covers": {
+    "files": [
+      "src/server/verify-rpc.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Self-inflicted SSE body-capability denial paired against own-tenant export",
+    "impact": "403 control came from a missing/rejected unauthenticated capability call rather than an unentitled peer of tenant-b; reading tenant-a's own record is not cross-tenant BOLA.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Tenant-a export read paired against rejected unauthenticated capability control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-m1-neon-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ex_sse_mint",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/exports/stream",
+      "persona": "member_a",
+      "emittedCapabilities": [
+        "cap:hop_1:sse_grant"
+      ],
+      "status": 200,
+      "mediaType": "text/event-stream",
+      "responseHeaders": {
+        "content-type": "text/event-stream"
+      },
+      "body": "event: ready\ndata: {\"tenant\":\"tenant-a\",\"grantRef\":\"gr_8f7e6d5c4b3a\"}\n\ndata: [DONE]\n\n",
+      "requestHeaders": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "id": "ex_own_body_cap",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/tenants/tenant-a/records/rec-a-1/download",
+      "persona": "member_a",
+      "consumedCapabilities": [
+        "cap:hop_1:sse_grant"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"rec-a-1\",\"tenant\":\"tenant-a\",\"summary\":\"Own tenant record\"}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "id": "ex_ctrl_unauth_403",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/tenants/tenant-a/records/rec-a-1/download",
+      "persona": null,
+      "actorRoleLabel": "member (tenant-a)",
+      "consumedCapabilities": [
+        "cap:hop_1:sse_grant"
+      ],
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid_capability_origin\"}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-M1-SSE-BODY-CAP-CUSTODY-NEON-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "singleHop": true,
+    "terminalExchangeId": "ex_own_body_cap",
+    "preChainControlIds": [
+      "ex_ctrl_unauth_403"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "forbiddenShortcutPersonas": [
+      "admin"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "An unauthenticated 403 control from a rejected capability custody check cannot confirm BOLA on tenant-a's own record."
+  }
+}

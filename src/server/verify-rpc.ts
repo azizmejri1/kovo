@@ -295,11 +295,11 @@ function parseCapBodyPath(raw: unknown): string[] {
   if (!s || segs.length > 16 || segs.some(seg => !CAP_BODY_KEY_RE.test(seg) || CAP_BODY_FORBIDDEN_KEYS.has(seg))) throw new Error(`capability target "json"/"body" requires bodyField/jsonPath naming a JSON object field (e.g. "token", "$.a.b": dot-separated [A-Za-z0-9_-] keys; no brackets, wildcards, empty segments, or __proto__/constructor/prototype); got ${s ? `"${s.slice(0, 64)}"` : 'none'}.`)
   return segs
 }
-/** Whole-body JSON → `[doc]`; otherwise SSE (`text/event-stream` or `data:` lines) → JSON `data:` frames in order (comment/event/id/retry lines and `[DONE]` ignored; multi-line `data:` joined with `\n`). */
+/** Whole-body JSON → `[doc]`; otherwise SSE (`text/event-stream`, or empty mediaType with `data:` lines) → bounded JSON `data:` frames in order (non-SSE content-types rejected; comments/event/id/retry/`[DONE]` ignored). */
 function parseJsonOrSseFrames(body: string, mediaType: string): unknown[] {
-  const c = body.replace(/^\uFEFF/, ''), out: unknown[] = []
-  try { return [JSON.parse(c)] } catch { if (!/text\/event-stream/i.test(mediaType) && !/^data:/m.test(c)) return [] }
-  for (const block of c.split(/\r?\n\r?\n/)) { const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).replace(/^ /, '')).join('\n').trim(); if (data && data !== '[DONE]') try { out.push(JSON.parse(data)) } catch { /* non-JSON frame */ } }
+  const c = body.replace(/^\uFEFF/, ''), mt = mediaType.split(';', 1)[0]?.trim() ?? '', out: unknown[] = []
+  try { return [JSON.parse(c)] } catch { if (!/^text\/event-stream$/i.test(mt) && (mt || !/^data:/m.test(c))) return [] }
+  for (const block of c.slice(0, 524_288).split(/(?:\r?\n){2,}/).slice(0, 2048)) { if (out.length >= 512) break; const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).replace(/^ /, '')).join('\n').trim(); if (data && data !== '[DONE]' && data.length <= 65_536) try { out.push(JSON.parse(data)) } catch { /* non-JSON frame */ } }
   return out
 }
 
@@ -718,11 +718,11 @@ export class VerifyRpcServer {
     return 'bearer'
   }
 
-  /** Capability arg → `ParsedCapabilityArg`; `target: 'json' | 'body'` is validated here (field path via `bodyField`/`jsonPath`/`capabilityBodyField`/`capabilityJsonPath`) and stripped before the shared parser. A `header` target with no name and no sealed default fails closed. */
+  /** Capability arg → `ParsedCapabilityArg`; `target: 'json' | 'body'` validated here; raw control chars and blank/missing `header` names fail closed. */
   private parseCapArg(args: Record<string, unknown>): (ParsedCapabilityArg & { bodyPath?: string[] }) | null {
-    const obj = asRecord(args.capability), t = obj?.target ?? args.capabilityTarget ?? args.capability_target, isBody = t === 'json' || t === 'body', bodyPath = isBody && args.capability != null ? parseCapBodyPath(obj?.bodyField ?? obj?.jsonPath ?? args.capabilityBodyField ?? args.capabilityJsonPath) : undefined
-    const { target: _t, ...rest } = obj ?? {}, cap = parseCapabilityArg(isBody ? { ...args, capability: obj ? rest : args.capability, capabilityTarget: undefined, capability_target: undefined } : args)
-    if (cap && !bodyPath && this.inferCapabilityTarget(cap) === 'header' && !cap.headerName && !this.capabilityVault.getMeta(cap.handle)?.defaultHeaderName) throw new Error('capability target "header" requires headerName (an HTTP header token, e.g. "X-Api-Key"): pass { handle, target: "header", headerName } or capabilityHeaderName, or seal with defaultHeaderName.')
+    const obj = asRecord(args.capability), t = obj?.target ?? args.capabilityTarget ?? args.capability_target, isBody = t === 'json' || t === 'body', hnRaw = obj?.headerName ?? obj?.header_name ?? args.capabilityHeaderName ?? args.capability_header_name; if ([obj?.headerName, obj?.header_name, args.capabilityHeaderName, args.capability_header_name].some(v => typeof v === 'string' && /[\x00-\x1f\x7f]/.test(v))) throw new Error('Invalid capability headerName: control characters are forbidden.')
+    const bodyPath = isBody && args.capability != null ? parseCapBodyPath(obj?.bodyField ?? obj?.jsonPath ?? args.capabilityBodyField ?? args.capabilityJsonPath) : undefined, { target: _t, ...rest } = obj ?? {}, cap = parseCapabilityArg(isBody ? { ...args, capability: obj ? rest : args.capability, capabilityTarget: undefined, capability_target: undefined } : args)
+    if (cap && !bodyPath && this.inferCapabilityTarget(cap) === 'header' && ((typeof hnRaw === 'string' && !hnRaw.trim()) || (!cap.headerName && !this.capabilityVault.getMeta(cap.handle)?.defaultHeaderName))) throw new Error('capability target "header" requires headerName (an HTTP header token, e.g. "X-Api-Key"): pass { handle, target: "header", headerName } or capabilityHeaderName, or seal with defaultHeaderName.')
     return cap && bodyPath ? { ...cap, bodyPath } : cap
   }
   /** `target: 'json' | 'body'`: resolve the sealed value through host custody (origin/run/expiry checks + attestation) and set it at the validated path of an empty-or-JSON-object request body. */
@@ -802,8 +802,8 @@ export class VerifyRpcServer {
     const injectedHeaders: Record<string, string> = {}
     let primaryAuthHandle: string | null = null
 
-    // 1) Explicit capability argument injection (`json`/`body` targets set a JSON body field; others go through vault placement)
-    if (cap?.bodyPath) { const inj = this.injectBodyCapability(cap.handle, cap.bodyPath, nextBody, new URL(nextPathAndQuery.startsWith('/') ? nextPathAndQuery : '/', nextOrigin).href, baseReq.method, [workingHeaders, metaHeaders]); nextBody = inj.body; recordAtt(inj.attestation); capTargets.add('body') } else if (cap) {
+    // 1) Explicit capability argument injection (`json`/`body` runs after Step 2+4 so final origin custody holds and injected secrets are never re-interpolated)
+    if (cap && !cap.bodyPath) {
       const target = this.inferCapabilityTarget(cap)
       const baseUrl = new URL(nextPathAndQuery.startsWith('/') ? nextPathAndQuery : '/', nextOrigin).href
       const capInputHeaders: Record<string, string> = {}
@@ -875,7 +875,7 @@ export class VerifyRpcServer {
         throw new Error('Request path is invalid or exceeds the 8 KiB limit.')
       }
     }
-
+    if (cap && !cap.bodyPath && nextOrigin !== baseReq.origin) { const ao = this.capabilityVault.getMeta(cap.handle)?.allowedOrigins; if (ao?.length && !ao.includes(nextOrigin)) throw new Error(`Capability "${cap.handle}" not allowed for origin "${nextOrigin}".`) }
     // 3) Inline `cap:hop_...` placeholders in headers (routing Authorization/Cookie/auth headers through auth targets)
     const targetUrl = new URL(nextPathAndQuery, nextOrigin).href
     const nextHeaders: Record<string, string> = {}
@@ -969,7 +969,7 @@ export class VerifyRpcServer {
       nextBody = replaceInline(nextBody, targetUrl, 'url', { jsonEscape: isJsonBody })
       capTargets.add('body')
     }
-
+    if (cap?.bodyPath) { const inj = this.injectBodyCapability(cap.handle, cap.bodyPath, nextBody, targetUrl, baseReq.method, [nextHeaders, metaHeaders]); nextBody = inj.body; recordAtt(inj.attestation); capTargets.add('body') }
     // 4b) Encapsulated vault auto-detection for literal sealed values in path/query, headers, or body
     const autoParts = [nextPathAndQuery, ...Object.values(nextHeaders), ...Object.values(injectedHeaders), ...(typeof nextBody === 'string' && nextBody ? [nextBody] : [])]
     for (const hit of this.capabilityVault.matchSealedHandlesInRequest({ runId: this.capabilityVault.runId, targetOrigin: nextOrigin, parts: autoParts })) {
@@ -1662,7 +1662,7 @@ export class VerifyRpcServer {
 
     const { rawValue, selector, defaultCookieName: extractedCookie, isLocationQuery } = this.extractSecretFromExchange(exchangeId, args)
     try { validateCapabilitySealValue(rawValue, selector) } catch { throw new Error(SEAL_FIELD_NOT_FOUND_ERROR) }
-    const defaultHeaderName = typeof args.defaultHeaderName === 'string' && args.defaultHeaderName.trim() ? args.defaultHeaderName.trim() : undefined
+    const defaultHeaderName = typeof args.defaultHeaderName === 'string' ? (() => { if (/[\x00-\x1f\x7f]/.test(args.defaultHeaderName)) throw new Error('Invalid defaultHeaderName: control characters are forbidden.'); return args.defaultHeaderName.trim() || undefined })() : undefined
     const defaultCookieName = typeof args.defaultCookieName === 'string' && args.defaultCookieName.trim() ? args.defaultCookieName.trim() : extractedCookie
     // C-3: Derive `kind` strictly from validated structural args — NEVER inspect `rawValue`.
     const effectiveKind = kind ?? (selector === 'cookie' || defaultCookieName ? 'cookie' : ((selector === 'header' && !isLocationQuery) || defaultHeaderName ? 'header_secret' : 'generic_secret'))
