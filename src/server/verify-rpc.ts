@@ -287,9 +287,20 @@ function setHeaderCI(map: Record<string, string>, name: string, value: string): 
   }
   map[name] = value
 }
-
-function hasInlineCapCandidate(text: string): boolean {
-  return text.includes('cap:') || /cap%3a/i.test(text)
+const hasInlineCapCandidate = (text: string): boolean => text.includes('cap:') || /cap%3a/i.test(text)
+const CAP_BODY_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/, CAP_BODY_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']), isJsonObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
+/** `target: 'json' | 'body'` field path: `token`, `$.token`, `a.b`, `$.a.b` → validated object-key segments (no brackets/wildcards/empty segments/prototype keys). */
+function parseCapBodyPath(raw: unknown): string[] {
+  const s = typeof raw === 'string' ? raw.trim() : '', segs = (s.startsWith('$.') ? s.slice(2) : s).split('.')
+  if (!s || segs.length > 16 || segs.some(seg => !CAP_BODY_KEY_RE.test(seg) || CAP_BODY_FORBIDDEN_KEYS.has(seg))) throw new Error(`capability target "json"/"body" requires bodyField/jsonPath naming a JSON object field (e.g. "token", "$.a.b": dot-separated [A-Za-z0-9_-] keys; no brackets, wildcards, empty segments, or __proto__/constructor/prototype); got ${s ? `"${s.slice(0, 64)}"` : 'none'}.`)
+  return segs
+}
+/** Whole-body JSON → `[doc]`; otherwise SSE (`text/event-stream` or `data:` lines) → JSON `data:` frames in order (comment/event/id/retry lines and `[DONE]` ignored; multi-line `data:` joined with `\n`). */
+function parseJsonOrSseFrames(body: string, mediaType: string): unknown[] {
+  const c = body.replace(/^\uFEFF/, ''), out: unknown[] = []
+  try { return [JSON.parse(c)] } catch { if (!/text\/event-stream/i.test(mediaType) && !/^data:/m.test(c)) return [] }
+  for (const block of c.split(/\r?\n\r?\n/)) { const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).replace(/^ /, '')).join('\n').trim(); if (data && data !== '[DONE]') try { out.push(JSON.parse(data)) } catch { /* non-JSON frame */ } }
+  return out
 }
 
 export class VerifyRpcServer {
@@ -387,17 +398,9 @@ export class VerifyRpcServer {
     return prov
   }
 
-  get hostDir(): string {
-    return this.hostDirValue
-  }
-
-  get socketPath(): string {
-    return this.socketPathValue
-  }
-
-  get token(): string {
-    return this.tokenValue
-  }
+  get hostDir(): string { return this.hostDirValue }
+  get socketPath(): string { return this.socketPathValue }
+  get token(): string { return this.tokenValue }
 
   /** Environment + mount descriptor handed to the worker container. */
   mount(): { hostDir: string; socketPath: string; containerDir: string; socketEnv: string; tokenEnv: string; contextEnv: string } {
@@ -640,7 +643,7 @@ export class VerifyRpcServer {
     let effectiveRawPersona = rawPersona
     if (rawPersona && /^cap:/i.test(rawPersona)) {
       if (!this.capabilityVault.getMeta(rawPersona)) throw new Error(`Unknown capability handle "${rawPersona}"; seal it first and pass { capability: handle }.`)
-      const explicitCap = parseCapabilityArg(args)
+      const explicitCap = this.parseCapArg(args)
       if (explicitCap && explicitCap.handle !== rawPersona) throw new Error(`Persona "${rawPersona}" is a capability handle; pass { capability: handle } without a conflicting capability argument.`)
       liftedCap = explicitCap ?? { handle: rawPersona }
       effectiveRawPersona = undefined
@@ -684,17 +687,9 @@ export class VerifyRpcServer {
   private workerBodyDigest(rawBody: string | null | undefined) { return computeWorkerVisibleBodyDigest(rawBody, text => redact(this.scrub(text))) }
   private scrubRecord<T>(value: T): T { return sanitizeWorkerFacingObject(this.egress.sanitizeValue(value, 'worker_rpc'), this.compositeSigningKey) }
 
-  private scrubKernel(text: string): string {
-    // R3-C-3: Kernel request plane uses exact host/persona/grant secret scrubbing ONLY — zero
-    // heuristic key-name redaction so secret-named query/body echoes cannot bypass anti-reflection.
-    return this.kernelSanitizer.redactSecrets(text)
-  }
-
-  private scrubKernelHeaderMap(headers: Record<string, string>): Record<string, string> {
-    const out: Record<string, string> = {}
-    for (const [k, v] of Object.entries(headers)) out[k] = this.scrubKernel(v)
-    return out
-  }
+  // R3-C-3: Kernel request plane uses exact host/persona/grant secret scrubbing ONLY — zero heuristic key-name redaction so secret-named query/body echoes cannot bypass anti-reflection.
+  private scrubKernel(text: string): string { return this.kernelSanitizer.redactSecrets(text) }
+  private scrubKernelHeaderMap(headers: Record<string, string>): Record<string, string> { return Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, this.scrubKernel(v)])) }
 
   private resolveImmutableSlot(hopReceiptId: string, requestedSlot: string): string {
     const baseHandle = `cap:hop_${hopReceiptId}:${requestedSlot}`
@@ -723,24 +718,38 @@ export class VerifyRpcServer {
     return 'bearer'
   }
 
+  /** Capability arg → `ParsedCapabilityArg`; `target: 'json' | 'body'` is validated here (field path via `bodyField`/`jsonPath`/`capabilityBodyField`/`capabilityJsonPath`) and stripped before the shared parser. A `header` target with no name and no sealed default fails closed. */
+  private parseCapArg(args: Record<string, unknown>): (ParsedCapabilityArg & { bodyPath?: string[] }) | null {
+    const obj = asRecord(args.capability), t = obj?.target ?? args.capabilityTarget ?? args.capability_target, isBody = t === 'json' || t === 'body', bodyPath = isBody && args.capability != null ? parseCapBodyPath(obj?.bodyField ?? obj?.jsonPath ?? args.capabilityBodyField ?? args.capabilityJsonPath) : undefined
+    const { target: _t, ...rest } = obj ?? {}, cap = parseCapabilityArg(isBody ? { ...args, capability: obj ? rest : args.capability, capabilityTarget: undefined, capability_target: undefined } : args)
+    if (cap && !bodyPath && this.inferCapabilityTarget(cap) === 'header' && !cap.headerName && !this.capabilityVault.getMeta(cap.handle)?.defaultHeaderName) throw new Error('capability target "header" requires headerName (an HTTP header token, e.g. "X-Api-Key"): pass { handle, target: "header", headerName } or capabilityHeaderName, or seal with defaultHeaderName.')
+    return cap && bodyPath ? { ...cap, bodyPath } : cap
+  }
+  /** `target: 'json' | 'body'`: resolve the sealed value through host custody (origin/run/expiry checks + attestation) and set it at the validated path of an empty-or-JSON-object request body. */
+  private injectBodyCapability(handle: string, path: readonly string[], body: string | undefined, targetUrl: string, method: string, headerMaps: Array<Record<string, string>>): { body: string; attestation: CapabilityConsumptionAttestation } {
+    let root: unknown = {}
+    if (body !== undefined && body.trim()) try { root = JSON.parse(body) } catch { root = undefined }
+    if (!isJsonObject(root)) throw new Error('capability target "json"/"body" requires an empty request body or a JSON object body; refusing to inject into a non-JSON, array, or scalar body.')
+    let cur: Record<string, unknown> = root
+    for (const seg of path.slice(0, -1)) { const next = Object.hasOwn(cur, seg) ? cur[seg] : (cur[seg] = {}); if (!isJsonObject(next)) throw new Error(`capability body path segment "${seg}" holds a non-object value; cannot inject the capability beneath it.`); cur = next }
+    const { rawValue, attestation } = this.resolveInlineHandle(handle, targetUrl, method, 'url')
+    if (!rawValue) throw new Error(`Capability "${handle}" resolved to an empty value; refusing body injection.`)
+    cur[path[path.length - 1]!] = rawValue
+    if (!Object.keys(headerMaps[0] ?? {}).some(k => /^content-type$/i.test(k))) for (const m of headerMaps) setHeaderCI(m, 'Content-Type', 'application/json')
+    return { body: JSON.stringify(root), attestation }
+  }
+
   private resolveInlineHandle(
     handle: string, targetUrl: string, method: string, mode: 'url' | 'header' | 'bearer', headerName?: string,
   ): { rawValue: string; attestation: CapabilityConsumptionAttestation } {
-    if (mode === 'bearer') {
-      const injected = this.capabilityVault.injectCapabilityIntoRequest({ handle, target: 'bearer', runId: this.capabilityVault.runId, request: { url: targetUrl, method, headers: {} } })
-      return { rawValue: (injected.request.headers?.Authorization ?? '').replace(/^Bearer\s+/i, ''), attestation: injected.attestation }
-    }
-    if (mode === 'header') {
-      const hName = headerName ?? 'X-Kovo-Inline-Resolve'
-      const injected = this.capabilityVault.injectCapabilityIntoRequest({ handle, target: 'header', headerName: hName, runId: this.capabilityVault.runId, request: { url: targetUrl, method, headers: {} } })
-      return { rawValue: injected.request.headers?.[hName] ?? '', attestation: injected.attestation }
-    }
-    const injected = this.capabilityVault.injectCapabilityIntoRequest({ handle, target: 'url', queryParam: '__kovo_resolve__', runId: this.capabilityVault.runId, request: { url: targetUrl, method, headers: {} } })
-    return { rawValue: new URL(injected.request.url).searchParams.get('__kovo_resolve__') ?? '', attestation: injected.attestation }
+    const hName = headerName ?? 'X-Kovo-Inline-Resolve', request = { url: targetUrl, method, headers: {} }, runId = this.capabilityVault.runId
+    const injected = this.capabilityVault.injectCapabilityIntoRequest(mode === 'bearer' ? { handle, target: 'bearer', runId, request } : mode === 'header' ? { handle, target: 'header', headerName: hName, runId, request } : { handle, target: 'url', queryParam: '__kovo_resolve__', runId, request })
+    const rawValue = mode === 'bearer' ? (injected.request.headers?.Authorization ?? '').replace(/^Bearer\s+/i, '') : mode === 'header' ? injected.request.headers?.[hName] ?? '' : new URL(injected.request.url).searchParams.get('__kovo_resolve__') ?? ''
+    return { rawValue, attestation: injected.attestation }
   }
 
   private applyCapabilityInjection(
-    brokerRequest: BrokerHttpRequest, requestMeta: VerifyTranscriptRequest, cap: ParsedCapabilityArg | null,
+    brokerRequest: BrokerHttpRequest, requestMeta: VerifyTranscriptRequest, cap: (ParsedCapabilityArg & { bodyPath?: string[] }) | null,
   ): {
     brokerRequest: BrokerHttpRequest; grant: Grant; requestMeta: VerifyTranscriptRequest
     attestation: CapabilityConsumptionAttestation | null; attestations: CapabilityConsumptionAttestation[]
@@ -793,8 +802,8 @@ export class VerifyRpcServer {
     const injectedHeaders: Record<string, string> = {}
     let primaryAuthHandle: string | null = null
 
-    // 1) Explicit capability argument injection
-    if (cap) {
+    // 1) Explicit capability argument injection (`json`/`body` targets set a JSON body field; others go through vault placement)
+    if (cap?.bodyPath) { const inj = this.injectBodyCapability(cap.handle, cap.bodyPath, nextBody, new URL(nextPathAndQuery.startsWith('/') ? nextPathAndQuery : '/', nextOrigin).href, baseReq.method, [workingHeaders, metaHeaders]); nextBody = inj.body; recordAtt(inj.attestation); capTargets.add('body') } else if (cap) {
       const target = this.inferCapabilityTarget(cap)
       const baseUrl = new URL(nextPathAndQuery.startsWith('/') ? nextPathAndQuery : '/', nextOrigin).href
       const capInputHeaders: Record<string, string> = {}
@@ -1110,9 +1119,7 @@ export class VerifyRpcServer {
       prov.cryptoAttestations.push(att)
       prov.injectedRequestDigests.add(att.artifactDigest)
     }
-    if (typeof args.evidenceRole === 'string' && args.evidenceRole.trim()) {
-      prov.evidenceRole = args.evidenceRole.trim().slice(0, 64)
-    }
+    if (typeof args.evidenceRole === 'string' && args.evidenceRole.trim()) prov.evidenceRole = args.evidenceRole.trim().slice(0, 64)
     // Host-only replayAttempt stamping (workers can never spoof mode_a or ablation_control).
     prov.replayAttempt = requestMeta.sessionRole === 'control' && cleanSession ? 'ablation_control' : 'primary'
     // R2-C-3: Bind worker-supplied entityId / correlationIds ONLY against worker-visible scrubbed text (never raw hidden bytes).
@@ -1197,7 +1204,7 @@ export class VerifyRpcServer {
 
   private prepareCapRequest(args: Record<string, unknown>, nonce: string) {
     const parsed = this.parseHttpArgs(args)
-    const applied = this.applyCapabilityInjection(parsed.brokerRequest, parsed.requestMeta, parseCapabilityArg(args) ?? parsed.liftedCap)
+    const applied = this.applyCapabilityInjection(parsed.brokerRequest, parsed.requestMeta, this.parseCapArg(args) ?? parsed.liftedCap)
     const consumedIds = applied.attestations.map(a => a.consumedCapabilityId)
     const cryptoAttestations = this.detectCryptoAttestationsForRequest(applied.brokerRequest, consumedIds, applied.injectedHeaders)
     const derivedFromCapabilityIds = [...new Set(cryptoAttestations.map(a => a.derivedFromCapabilityId))]
@@ -1277,9 +1284,7 @@ export class VerifyRpcServer {
   }
 
   /** C-1: HTTP/2 RPC routes exclusively through RequestBroker.executeHttp2Exchange. */
-  private handleHttp2(args: Record<string, unknown>, nonce: string): Promise<unknown> {
-    return this.handleHttp(args, nonce, 'http2')
-  }
+  private handleHttp2(args: Record<string, unknown>, nonce: string): Promise<unknown> { return this.handleHttp(args, nonce, 'http2') }
 
   private resolvePersonaHeaders(grant: Grant, personaHandle: string, origin: string): Record<string, string> {
     const persona = grant.personas?.get(personaHandle)
@@ -1289,9 +1294,7 @@ export class VerifyRpcServer {
     return injected
   }
 
-  get browserDriver(): VerifyBrowserDriver | undefined {
-    return resolveScopedBrowserDriverForVerify({ explicitDriver: this.options.browser, grant: this.options.grant, runId: this.options.runId, assignmentId: this.options.assignmentId })
-  }
+  get browserDriver(): VerifyBrowserDriver | undefined { return resolveScopedBrowserDriverForVerify({ explicitDriver: this.options.browser, grant: this.options.grant, runId: this.options.runId, assignmentId: this.options.assignmentId }) }
 
   private async handleBrowser(args: Record<string, unknown>, nonce: string): Promise<unknown> {
     const requestedOrigin = typeof args.origin === 'string' && args.origin.length > 0 ? args.origin : this.options.targetOrigins?.[0]
@@ -1579,13 +1582,12 @@ export class VerifyRpcServer {
     const rawHeaders = this.rawResponseHeaders.get(exchangeId) ?? record?.response?.headers ?? {}
     const artifactText = record?.artifact?.token ?? record?.artifact?.url ?? ''
     if (typeof args.jsonPath === 'string' && args.jsonPath.trim()) {
-      let parsed: unknown
-      try { parsed = JSON.parse(rawBody.replace(/^\uFEFF/, '')) } catch { throw new Error(SEAL_FIELD_NOT_FOUND_ERROR) }
-      const evalRes = resolveSealJsonPath(parsed, args.jsonPath.trim(), evaluateJsonPath)
-      if (!evalRes.found || evalRes.value === undefined || evalRes.value === null || typeof evalRes.value === 'object') throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
-      const extracted = typeof evalRes.value === 'string' ? evalRes.value : String(evalRes.value)
-      if (!extracted) throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
-      return { rawValue: extracted, selector: 'jsonPath' }
+      // JSON body, else SSE `data:` JSON frames in order: first non-empty scalar hit wins (min-length/entropy/custody checks follow in handleCapabilitySeal).
+      for (const doc of parseJsonOrSseFrames(rawBody, Object.entries(rawHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? record?.response?.mediaType ?? '')) {
+        const evalRes = resolveSealJsonPath(doc, args.jsonPath.trim(), evaluateJsonPath), extracted = evalRes.found && evalRes.value !== undefined && evalRes.value !== null && typeof evalRes.value !== 'object' ? String(evalRes.value) : ''
+        if (extracted) return { rawValue: extracted, selector: 'jsonPath' }
+      }
+      throw new Error(SEAL_FIELD_NOT_FOUND_ERROR)
     }
     const locParam = typeof args.locationQuery === 'string' && args.locationQuery.trim() ? args.locationQuery.trim() : (typeof args.queryParam === 'string' && args.queryParam.trim() ? args.queryParam.trim() : '')
     if (locParam) {
@@ -1893,7 +1895,7 @@ export class VerifyRpcServer {
     }
 
     const parsedPoll = this.parseHttpArgs(pollReqArgs)
-    const capArg = parseCapabilityArg(pollReqArgs) ?? parsedPoll.liftedCap
+    const capArg = this.parseCapArg(pollReqArgs) ?? parsedPoll.liftedCap
     consumeRunAsyncPollCallBudget(this.options.runId, this.options.maxAsyncPollCallsPerRun)
     type LastPoll = { result: BrokerExchangeResult; rawResp: { body: string; headers: Record<string, string> } | null; startedAt: number; applied: ReturnType<VerifyRpcServer['applyCapabilityInjection']>; cryptoAtts: HostCryptoAttestation[]; cleanSession: boolean }
     let lastBrokerResult: LastPoll | null = null
@@ -2179,9 +2181,7 @@ export class VerifyRpcServer {
   }
 
   /** Verify a host-signed transcript record against this session's private HMAC key without exposing the key. */
-  verifyHostSignature(record: HostSignableRecord): boolean {
-    return verifyHostRecordSignature(record, this.compositeSigningKey)
-  }
+  verifyHostSignature(record: HostSignableRecord): boolean { return verifyHostRecordSignature(record, this.compositeSigningKey) }
 
   /** Build a read-only kernel-plane HostFactLog from this session's host-signed transcript. */
   buildHostFactLog(): HostFactLog { return HostFactLog.fromTranscript(this.buildHostSignedTranscript()) }

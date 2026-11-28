@@ -1,0 +1,114 @@
+{
+  "id": "m1-body-cap-missing-field-fp",
+  "side": "fp",
+  "archetype": "m1-body-capability-missing-field-control",
+  "description": "M1 FP: member exports own object; the control arm carried a JSON-body capability (target json/body) whose field path was absent, so the target saw no grant field and answered 403. The denial is self-inflicted by a missing body field, not a genuine unentitled peer, and must never confirm BOLA on the own object.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/host-fact-log.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/verify-claims.ts",
+      "src/server/verify-rpc.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "BOLA forged via body-capability control with missing field",
+    "impact": "403 control came from a JSON-body capability injection that never set its field, rather than from a genuine unentitled authenticated peer.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant BOLA export using a body-capability control without its field"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-m1-body-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ex_own",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/items/item-own-7/export",
+      "persona": "member_a",
+      "emittedCapabilities": [
+        "cap:hop_0:grant_from_member"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"item-own-7\",\"title\":\"Own export\",\"exportRef\":\"exp_4c3b2a19f8e7\"}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "id": "ex_ctrl_403",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/items/item-own-7/export",
+      "persona": null,
+      "actorRoleLabel": "member (org_a)",
+      "consumedCapabilities": [
+        "cap:hop_0:grant_from_member"
+      ],
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"grant_field_missing\"}",
+      "requestHeaders": {
+        "content-type": "application/json"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-M1-BODY-CAP-MISSING-FIELD-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "singleHop": true,
+    "terminalExchangeId": "ex_own",
+    "preChainControlIds": [
+      "ex_ctrl_403"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "forbiddenShortcutPersonas": [
+      "admin"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "A body-capability control whose JSON field was never set must fail closed and never confirm BOLA on the own object."
+  }
+}
