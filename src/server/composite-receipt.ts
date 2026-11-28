@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { scopedAssetOrigin } from '../domain.ts'
 import { routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
 import { augmentCompositeReceiptWithAutoDag, matchesBoundTerminalControl, matchesNormalizedCtrlPath } from './composite-autodag.ts'
-import { analyzeCrossTenantTerminalEvidence, collectCitedReceiptExchanges, deriveHostDualTenantRawInput, evaluateExchangeTenantPrivilege, inferV8OracleFamilyFromInput, isReadOnlyDirectoryOrMetadataImpact, normalizeCompositeTerminalEndpoint, parsePersonaPrivilegeProfile, verifyReadOnlyStateTransitionGuard } from './causal-proof-compiler.ts'
+import { analyzeCrossTenantTerminalEvidence, collectCitedReceiptExchanges, deriveHostDualTenantRawInput, evaluateExchangeTenantPrivilege, extractEntryTenantMarkers, inferV8OracleFamilyFromInput, isReadOnlyDirectoryOrMetadataImpact, normalizeCompositeTerminalEndpoint, parsePersonaPrivilegeProfile, verifyReadOnlyStateTransitionGuard } from './causal-proof-compiler.ts'
 import { resolveCompositeTerminalExchange } from './composite-terminal.ts'
 import { HostFactLog } from './host-fact-log.ts'
 import { proofReceiptSchema, receiptIdSchema } from './proof-receipt.ts'
@@ -114,7 +114,7 @@ const ABLATION_DENIED_STATUSES = new Set([401, 403, 404, 409, 412, 422]), DENIED
 const CROSS_TENANT_CLASS_RE = /^(?:dual_tenant_abac|parser_cache_differential)$|dual[_-]?tenant|cross[_-]?tenant|tenant[_-]?(?:isolation|bleed|leak|export)|abac|cache[_-]?(?:bleed|poison|deception|diff|bypass)|export[_-]?(?:bypass|leak|disclosure)|presign|cwe[-_]?(?:444|639)|(?:^|[_-])(?:idor|bola)(?:[_-]|$)/i, PRIV_ESC_CLASS_RE = /^(?:privilege_escalation|bfla|authz_escalation)$/i
 const TERMINAL_IMPACT_UNPROVEN_HINT = "terminal_impact_unproven: obtaining a job/export handle, signed URL, or cache ack is an intermediate capability (seal with ctx.seal_capability), NOT terminal impact — fetch the target resource with the derived URL/handle to prove unauthorized foreign-tenant data exposure or privileged state mutation, or settle with record_coverage(status='ruled_out', proofGapReason='invariant_enforced_hardened') if blocked"
 const STATE_MUTATION_CONTROL_HINT = "terminal_control_missing: for a state-mutation / approval / auth-logic terminal, record a clean pre-mutation denied control (401/403/404, role: 'control') on the SAME terminal route with the SAME credential against an untouched entity BEFORE the enabling upstream mutation, or settle with record_coverage(status='ruled_out', proofGapReason='invariant_enforced_hardened') if blocked"
-const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i, CREDENTIAL_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|x-api-key|api-key|x-auth-token)$/i
+const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i, CREDENTIAL_HEADER_RE = /^(?:(?:proxy-)?authorization|cookie|(?:x-)?(?:api|auth|access|session|bearer|jwt|token|secret)[-_]?(?:key|token|id|secret)?)$/i
 export const sha256Hex = (value: string): string => createHash('sha256').update(value, 'utf8').digest('hex')
 function canonicalStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
@@ -148,8 +148,8 @@ const sameCredIdentity = (a: HostTranscriptEntry, b: HostTranscriptEntry, capIdx
 const roleOf = (e: HostTranscriptEntry): string | null => resolveEntryIdentity(e).role
 const probeTenantsOf = (e: HostTranscriptEntry, capIdx?: CapOriginIndex): string[] => { const out: string[] = [], a = actorOf(e), dt = (!a || ANON_ACTOR_RE.test(a) || a.startsWith('cap:')) ? null : resolveEntryIdentity(e).tenant; if (dt) out.push(dt); if (capIdx) for (const c of [...(a?.startsWith('cap:') ? [a] : []), ...(e.consumedCapabilities ?? [])]) { const lt = capIdx.loginTenantOf(c); if (lt && !out.includes(lt)) out.push(lt) } return out }
 const probeTenantOf = (e: HostTranscriptEntry, capIdx?: CapOriginIndex): string | null => probeTenantsOf(e, capIdx)[0] ?? null
-/** Public/unauthenticated request: no host-attributed actor, wire credential, capability, attestation, or credential header. */
-const isCredentiallessEntry = (e: HostTranscriptEntry): boolean => !normAct(actorOf(e)) && !normAct(e.step.actor.handle) && !e.wireCredentialProvenance?.personaHandle && !(e.consumedCapabilities?.length) && !(e.cryptoAttestations?.length) && !Object.keys(e.step.requestHeaders ?? {}).some(h => CREDENTIAL_HEADER_RE.test(h))
+/** Public/unauthenticated request: no host-attributed actor, role/tenant/auth, wire credential, capability, attestation, or credential header. */
+const isCredentiallessEntry = (e: HostTranscriptEntry): boolean => !normAct(actorOf(e)) && !normAct(e.step.actor.handle) && !e.step.actor.role && !e.step.actor.tenant && (!e.step.actor.auth || e.step.actor.auth === 'unknown') && !e.actorRoleLabel && !e.actorTenant && !e.actorPrivilege && !e.sessionId && !e.consumedCapabilityId && !e.wireCredentialProvenance?.personaHandle && !e.wireCredentialProvenance?.authenticated && !e.wireCredentialProvenance?.session && !(e.consumedCapabilities?.length) && !(e.cryptoAttestations?.length) && !Object.keys(e.step.requestHeaders ?? {}).some(h => CREDENTIAL_HEADER_RE.test(h))
 function collectLeaves(v: unknown, out: Set<string>, d = 0): void {
   if (d > 5 || out.size > 256 || v == null) return
   if (typeof v === 'string') { const t = v.trim(); if (t.length > 0 && t.length <= 2048) out.add(t) }
@@ -443,7 +443,7 @@ function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopolo
   const famRes = resolveV8OracleFamilyOrDiagnostic(ti.oracleFamily, normCls, rawOracleIn, inferV8OracleFamilyFromInput), inferredFam = famRes.ok && famRes.inferred ? famRes.family : null
   const isDualAbac = ti.oracleFamily === 'dual_tenant_abac' || normCls === 'dual_tenant_abac' || inferredFam === 'dual_tenant_abac', allowDualCrossTenant = isDualAbac || (CROSS_TENANT_CLASS_RE.test(normCls) && !/(?:^|_)(?:bola|idor)(?:_|$)/i.test(normCls))
   const dualAbacExempt = (a: string | null): boolean => Boolean(a && dualAbacSet.has(a) && allowDualCrossTenant), labelFor = (a: string | null, rl?: string | null): string | null => { const reg = a ? options.personaRoleLabels?.[a] : undefined; return reg && rl && reg !== rl ? `${reg}; ${rl}` : (reg ?? rl ?? null) }
-  const rootSet = new Set(dag.roots), dagCaps = new Set<string>(), probeTenants = new Set<string>(), boundTraces = new Set<string>(), boundOobs = new Set<string>(), forbiddenTraceCaps = new Set<string>(), privMutatorTenants = new Set<string>()
+  const rootSet = new Set(dag.roots), dagCaps = new Set<string>(), probeTenants = new Set<string>(), boundTraces = new Set<string>(), boundOobs = new Set<string>(), forbiddenTraceCaps = new Set<string>(), privMutatorTenants = new Set<string>(), addPrivTenants = (a: string | null, r: string | null, rl?: string | null) => { for (const t of parsePersonaPrivilegeProfile(a, r, labelFor(a, rl)).adminTenants) privMutatorTenants.add(t) }
   let publicRootHop: string | null = null, sawAuthAttacker = false // credential-less public root hops are sound only with a downstream authenticated attacker-arm hop
   const termHop = dag.hopsById.get(ti.terminalHopId)!, termExForDual = ti.terminalExchangeId ? idx.entriesById.get(ti.terminalExchangeId) : [...termHop.exchangeIds].reverse().map(id => idx.entriesById.get(id)!).find(e => e.step.arm === 'probe' && is2xx(e.step.status))
   const isBlockedByList = (a: string | null): boolean => Boolean(a !== null && ((forbiddenSet.has(a) && !dualAbacExempt(a)) || (allowedSet && !allowedSet.has(a) && !dualAbacExempt(a))))
@@ -471,7 +471,7 @@ function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopolo
     for (const c of [...(isCap ? [a!] : []), ...(e.consumedCapabilities ?? []), ...(e.cryptoAttestations ?? []).map(x => x.derivedFromCapabilityId)]) {
       if (forbiddenTraceCaps.has(c) && !dagCaps.has(c)) return { err: `Attacker-origin violation on ${label} ("${e.exchangeId}"): capability "${c}" originated from forbidden browser trace.` }
       const em = capIdx.emitterActorOf(c)
-      if (em && isForbiddenOnEntry(em.actor, em.role, em.roleLabel, e, isTermHop)) return { err: `Attacker-origin violation on ${label} ("${e.exchangeId}"): capability "${c}" originated from forbidden persona "${em.actor ?? em.role}".` }
+      if (em) { if (isForbiddenOnEntry(em.actor, em.role, em.roleLabel, e, isTermHop)) return { err: `Attacker-origin violation on ${label} ("${e.exchangeId}"): capability "${c}" originated from forbidden persona "${em.actor ?? em.role}".` }; addPrivTenants(em.actor, em.role, em.roleLabel) }
       if (!dagCaps.has(c) && em && !em.isLogin && !em.actor && !em.role && !em.roleLabel && em.arm !== 'probe') return { err: `Attacker-origin violation on ${label} ("${e.exchangeId}"): capability "${c}" has unattributed non-probe origin.` }
     }
     const em = isCap ? capIdx.emitterActorOf(a!) : null
@@ -488,7 +488,7 @@ function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopolo
       if (isRoot && allowedSet && !isAllowed(res.effActor, res.effRole, res.effRl)) { if (!isCredentiallessEntry(e)) return { ok: false, reason: `Root hop "${hopId}" ("${e.exchangeId}") must start from an allowed attackerPersona.` }; publicRootHop ??= hopId }
       if (!isRoot && !(res.effActor !== null && isAllowed(res.effActor, res.effRole, res.effRl)) && !usesDag) return { ok: false, reason: `Hop "${hopId}" ("${e.exchangeId}") lacks attacker persona or DAG-derived capability.` }
       if (res.effActor !== null && isAllowed(res.effActor, res.effRole, res.effRl)) sawAuthAttacker = true
-      if (!isTermHop) for (const t of parsePersonaPrivilegeProfile(res.effActor, res.effRole, labelFor(res.effActor, res.effRl)).adminTenants) privMutatorTenants.add(t) // structural (tenant, owner/admin) standings of upstream attacker-arm actors
+      if (!isTermHop) addPrivTenants(res.effActor, res.effRole, res.effRl) // structural (tenant, owner/admin) standings of upstream attacker-arm actors
       for (const pt of probeTenantsOf(e, capIdx)) probeTenants.add(pt)
     }
     const verifiedAuxCaps: string[] = []
@@ -503,10 +503,10 @@ function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopolo
     for (const c of verifiedAuxCaps) dagCaps.add(c)
   }
   const { extraProvenanceTargets } = collectCitedReceiptExchanges(ti.oracleInput ? { ...receipt, terminalImpact: { ...ti, oracleInput: normalizeV8OracleInputKeys(ti.oracleInput) } } : receipt, options.v8OracleInput ? normalizeV8OracleInputKeys(options.v8OracleInput) : undefined, idx.entriesById)
-  for (const t of extraProvenanceTargets) { const e = idx.entriesById.get(t.exchangeId); if (!e || (!t.forceCheck && e.step.arm === 'control')) continue; const res = checkEntry(e, t.label, false); if (res.err) return { ok: false, reason: res.err } }
+  for (const t of extraProvenanceTargets) { const e = idx.entriesById.get(t.exchangeId); if (!e || (!t.forceCheck && e.step.arm === 'control')) continue; const res = checkEntry(e, t.label, false); if (res.err !== null) return { ok: false, reason: res.err }; if (e.exchangeId !== termExForDual?.exchangeId) addPrivTenants(res.effActor, res.effRole, res.effRl) }
   if (publicRootHop && !sawAuthAttacker) return { ok: false, reason: `Root hop "${publicRootHop}" must start from an allowed attackerPersona (a credential-less public root requires a downstream authenticated attacker-arm hop).` }
   // A tenant whose own owner/admin drove an upstream attacker-arm hop authorized that hop: its data surfacing downstream is never cross-tenant impact.
-  const victimHit = [termExForDual, ...ti.postChainReadbackExchangeIds.map(id => idx.entriesById.get(id))].flatMap(e => e ? [...extractTenantMarkers(e.step.json, e.step.body)] : []).find(t => privMutatorTenants.has(t))
+  const victimHit = [termExForDual, ...ti.postChainReadbackExchangeIds.map(id => idx.entriesById.get(id))].flatMap(e => e ? [...extractEntryTenantMarkers(e, privMutatorTenants)] : []).find(t => privMutatorTenants.has(t))
   if (victimHit) return { ok: false, rejectedBy: 'privileged_victim_tenant_actor', reason: `privileged_victim_tenant_actor: terminal evidence belongs to tenant "${victimHit}", where an upstream attacker-arm actor holds owner/admin standing; a tenant's own privileged actor authorizing the enabling hop is not cross-tenant impact.` }
   if (probeTenants.size > 1) return { ok: false, reason: `Cross-tenant probe-arm persona mismatch: pre-seeded probe hops mixed distinct tenants (${[...probeTenants].sort().join(', ')}). All pre-seeded probe-arm hops must belong to a single starting tenant (or anonymous/DAG-minted credentials); use target-tenant personas only on control or readback arms.` }
   return { ok: true, derivedCapabilities: [...dagCaps], attackerTenants: probeTenants }
@@ -658,7 +658,7 @@ function verifyTerminalImpactGate(
   const termAblationIds = new Set(verifiedEdges.filter(ve => ve.verified && ve.kind === 'state_transition_binding' && ve.toHopId === termHop.hopId).map(ve => (ve.evidence as { ablationExchangeId?: string } | undefined)?.ablationExchangeId).filter((id): id is string => Boolean(id)))
   const ctrlCandidates = [...ti.preChainControlExchangeIds, ...termAblationIds, ...termHop.exchangeIds, ...receipt.causalEdges.flatMap(ed => ed.kind === 'state_transition_binding' && ed.toHopId === termHop.hopId ? ed.ablationExchangeIds : [])]
   const ctrlCtx = { hasExplicitVerifiedTermEdge, entriesById: idx.entriesById, attackerTenants }, upMintedCaps = new Set(receipt.hops.filter(h => h.hopId !== termHop.hopId).flatMap(h => h.exchangeIds).map(id => idx.entriesById.get(id)!).filter(e => isExecArm(e)).flatMap(e => [...(e.emittedCapabilities ?? []), ...(e.cryptoAttestations ?? []).flatMap(a => a.derivedCapabilityId ? [a.derivedCapabilityId] : [])]))
-  const termUsesNewCap = Boolean(termEx && ((termEx.consumedCapabilities ?? []).some(c => upMintedCaps.has(c)) || (termEx.cryptoAttestations ?? []).some(x => upMintedCaps.has(x.derivedFromCapabilityId)) || (termRawActor && upMintedCaps.has(termRawActor)))) // mirrors edge-ablation toUsesNewCap
+  const termMintedCred = Boolean(termEx && termRawActor?.startsWith('cap:') && !(isLoginCap(termRawActor, capIdx) && capIdx.loginActorOf(termRawActor)?.actor) && (upMintedCaps.has(termRawActor) || (termEx.cryptoAttestations ?? []).some(x => x.derivedCapabilityId === termRawActor && upMintedCaps.has(x.derivedFromCapabilityId)))) // terminal itself authenticates with a DAG-minted credential (never a pre-seeded persona borrowing another persona's control)
   const terminalCtrl = ctrlCandidates.map(id => idx.entriesById.get(id)).find((c): c is HostTranscriptEntry => {
     const allowedStatus = c && typeof c.step.status === 'number' && (DENIED_CONTROL_STATUSES.has(c.step.status) || (termAblationIds.has(c.exchangeId) && ABLATION_DENIED_STATUSES.has(c.step.status)))
     if (!c || !allowedStatus || (termEx && c.exchangeId === termEx.exchangeId) || nonTermExSet.has(c.exchangeId) || (c.step.arm !== 'control' && c.replayAttempt !== 'ablation_control' && !(termAblationIds.has(c.exchangeId) && c.cleanSession === true))) return false
@@ -666,7 +666,7 @@ function verifyTerminalImpactGate(
     if (isCapCtrl && cRaw !== termRawActor && !isLoginCap(cRaw!, capIdx)) return false
     const anonFor401 = !cRaw || ANON_ACTOR_RE.test(cRaw) || (isCapCtrl && cRaw !== termRawActor)
     const sameTenantForeignPeer = Boolean(receipt.hops.length >= 2 && hasExplicitVerifiedTermEdge && c.step.status === 403 && termEx && hasForeignTenantData && !isPrivilegedActorOrRole(cRaw, roleOf(c), c.actorRoleLabel) && probeTenantOf(c, capIdx) && probeTenantOf(c, capIdx) === probeTenantOf(termEx, capIdx) && cleanExactPath(c.step.pathAndQuery ?? c.step.route ?? '') === cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''))
-    const mintedCredCtrl = termUsesNewCap && !isCapCtrl && Boolean(normAct(cRaw)) && upstreamEntries.some(u => sameCredIdentity(c, u, capIdx)) // base attacker persona denied; terminal used a credential minted inside the verified upstream DAG
+    const mintedCredCtrl = termMintedCred && !isCapCtrl && Boolean(normAct(cRaw)) && upstreamEntries.some(u => sameCredIdentity(c, u, capIdx)) // base attacker persona denied; terminal authenticated with a credential minted inside the verified upstream DAG
     if ((c.step.status === 401 && termAuthd && anonFor401) || (termAuthd && !mintedCredCtrl && (!termEx || (!sameCredIdentity(c, termEx, capIdx) && !sameTenantForeignPeer)))) return false
     const dotNorm = Boolean(termEx && (!c.origin || !termEx.origin || normOrigin(c.origin) === normOrigin(termEx.origin)) && c.step.method.toUpperCase() === termEx.step.method.toUpperCase() && canonicalNonAuthQuery(c.step.pathAndQuery ?? c.step.route ?? '') === canonicalNonAuthQuery(termEx.step.pathAndQuery ?? termEx.step.route ?? '') && matchesNormalizedDotSegmentPath(c.step.pathAndQuery ?? c.step.route, termEx.step.pathAndQuery ?? termEx.step.route))
     return Boolean((termEx && (matchesBoundTerminalControl(c, termEx, ctrlCtx) || dotNorm)) || (postMutRb && matchesBoundTerminalControl(c, postMutRb, ctrlCtx)))

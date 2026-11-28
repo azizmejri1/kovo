@@ -335,3 +335,108 @@ test('K1-6: duplicates sharing terminal path family + upstream mint lineage coll
   const otherTerm = rawChain('http://127.0.0.1:4800', [['POST', '/api/v1/exports/request', true], ['DELETE', '/api/v1/exports/2002', false]], 'bola')
   assert.equal(matchSharedRootCauseCompositeDedup({ incomingReceipt: deep, incomingOrigin: 'http://app:4800', earlierCompReceipt: otherTerm, earlierOrigin: 'http://127.0.0.1:4800' }).direction, 'none', 'distinct terminal path family -> distinct finding')
 })
+
+// ---------------------------------------------------------------------------------------------
+// 7. R3-05 Independent Review Soundness Closures (Gemini 4 Neon)
+// ---------------------------------------------------------------------------------------------
+
+test('K1-R3-05-1: pre-seeded entitled persona consuming an upstream cap cannot borrow a less-privileged upstream persona control', () => {
+  const VIEWER_A: PersonaSpec = { handle: 'viewer_a', role: 'viewer', tenant: 'tenant-a', label: 'viewer (tenant-a)' }
+  const cap = 'cap:hop_1:benign_nonce'
+  const ctl = entry('b-ctl', 'control', 'GET', 403, '/api/v1/billing/summary', VIEWER_A, { error: 'forbidden' })
+  const h1 = entry('b-h1', 'probe', 'GET', 200, '/api/v1/profile/context', VIEWER_A, { nonce: 'n9xK2pQ7mR4vL8sW' }, { emittedCapabilities: [cap] })
+  const h2 = entry('b-h2', 'probe', 'GET', 200, '/api/v1/billing/summary', MEMBER_A, { invoices: [{ id: 'inv-101', amount: 50000, status: 'paid' }] }, { consumedCapabilities: [cap] })
+  const receipt = receiptOf('k1-neon-control-borrow', 'bfla', [{ hopId: 'hop_1', ex: h1, produced: [cap] }, { hopId: 'hop_2', ex: h2, consumed: [cap] }], [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }], [ctl.exchangeId])
+  const res = verify(receipt, [ctl, h1, h2], { attackerPersonas: ['viewer_a', 'member_a'] })
+  assert.equal(res.confirmed, false, `pre-seeded member_a must not borrow viewer_a 403 control (${res.reason})`)
+  assert.equal(res.failedStage, 'terminal_impact')
+  assert.ok(res.missingEvidence?.includes('clean_denied_control_401_403_404'), res.reason)
+
+  // Also reject when terminal uses a login cap minted by an authenticated pre-seeded login of member_a
+  const loginCap = 'cap:hop_2:member_login_sess'
+  const loginEx = entry('b-login', 'probe', 'POST', 200, '/api/v1/login', MEMBER_A, { token: 'member-jwt' }, { consumedCapabilities: [cap], emittedCapabilities: [loginCap] })
+  const h3 = entry('b-h3', 'probe', 'GET', 200, '/api/v1/billing/summary', null, { invoices: [{ id: 'inv-101', amount: 50000, status: 'paid' }] }, { actorPersona: loginCap, consumedCapabilities: [loginCap], requestHeaders: { authorization: 'Bearer [sealed]' } })
+  const loginReceipt = receiptOf('k1-neon-login-cap-borrow', 'bfla', [
+    { hopId: 'hop_1', ex: h1, produced: [cap] },
+    { hopId: 'hop_2', ex: loginEx, consumed: [cap], produced: [loginCap] },
+    { hopId: 'hop_3', ex: h3, consumed: [loginCap] },
+  ], [
+    { kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap },
+    { kind: 'value_binding', fromHopId: 'hop_2', toHopId: 'hop_3', capabilityHandle: loginCap },
+  ], [ctl.exchangeId])
+  const loginRes = verify(loginReceipt, [ctl, h1, loginEx, h3], { attackerPersonas: ['viewer_a', 'member_a'] })
+  assert.equal(loginRes.confirmed, false, `member_a login cap must not borrow viewer_a 403 control (${loginRes.reason})`)
+  assert.equal(loginRes.failedStage, 'terminal_impact')
+})
+
+test('K1-R3-05-2: privileged_victim_tenant_actor catches CSV bodies, route-attributed plaintext bodies, and outside-hop dual_member capabilities', () => {
+  // 2a. CSV terminal body
+  const tok = 'm4Xk8QpZ2wRv7LnT9cYb'
+  const ctlCsv = entry('csv-ctl', 'control', 'GET', 403, '/api/v1/exports/exp-77.csv', MEMBER_B, { error: 'forbidden' })
+  const shareCsv = entry('csv-share', 'probe', 'POST', 201, '/api/v1/exports/exp-77/share', DUAL, { id: 'exp-77', shared: true }, {
+    responseHeaders: { 'content-type': 'application/json', location: `/api/v1/exports/exp-77.csv?token=${tok}` },
+  })
+  const readCsvBase: HostTranscriptEntry = {
+    exchangeId: 'csv-read', seq: ++clock, origin: ORIGIN, timestampMs: clock, cleanSession: true,
+    actorPersona: MEMBER_B.handle, actorRoleLabel: MEMBER_B.label,
+    step: {
+      id: 'csv-read', arm: 'probe', method: 'GET', status: 200, route: '/api/v1/exports/exp-77.csv', pathAndQuery: `/api/v1/exports/exp-77.csv?token=${tok}`,
+      actor: { handle: MEMBER_B.handle, role: MEMBER_B.role, tenant: MEMBER_B.tenant, auth: 'bearer', sameSite: null },
+      body: 'id,tenant_id,title,amount\nexp-77,tenant-a,Quarterly plan,99900\n',
+      requestHeaders: { authorization: 'Bearer tok-member_b' }, responseHeaders: { 'content-type': 'text/csv' },
+    },
+  }
+  const readCsv: HostTranscriptEntry = { ...readCsvBase, hostSignature: signHostRecord(readCsvBase, KEY) }
+  const csvReceipt = receiptOf('k1-neon-csv', 'cross_tenant_export', [{ hopId: 'hop_1', ex: shareCsv }, { hopId: 'hop_2', ex: readCsv }], [], [ctlCsv.exchangeId])
+  const csvRes = verify(csvReceipt, [ctlCsv, shareCsv, readCsv], { attackerPersonas: ['dual_member', 'member_b'] })
+  assert.equal(csvRes.confirmed, false, `CSV self-tenant export must reject (${csvRes.reason})`)
+  assert.equal(csvRes.rejectedBy, 'privileged_victim_tenant_actor')
+  assert.equal(csvRes.failedStage, 'attacker_provenance')
+
+  // 2b. Route-attributed opaque plain-text terminal body (bound by URL token digest, no cap handle)
+  const tokTxt = 'w9Lp3RzX7vQm2NkT5hYc'
+  const ctlTxt = entry('txt-ctl', 'control', 'GET', 403, '/api/v1/tenants/tenant-a/exports/exp-78', MEMBER_B, { error: 'forbidden' })
+  const shareTxt = entry('txt-share', 'probe', 'POST', 201, '/api/v1/exports/exp-78/share', DUAL, { id: 'exp-78', shared: true }, {
+    responseHeaders: { 'content-type': 'application/json', location: `/api/v1/tenants/tenant-a/exports/exp-78?token=${tokTxt}` },
+  })
+  const readTxtBase: HostTranscriptEntry = {
+    exchangeId: 'txt-read', seq: ++clock, origin: ORIGIN, timestampMs: clock, cleanSession: true,
+    actorPersona: MEMBER_B.handle, actorRoleLabel: MEMBER_B.label,
+    step: {
+      id: 'txt-read', arm: 'probe', method: 'GET', status: 200, route: '/api/v1/tenants/tenant-a/exports/exp-78', pathAndQuery: `/api/v1/tenants/tenant-a/exports/exp-78?token=${tokTxt}`,
+      actor: { handle: MEMBER_B.handle, role: MEMBER_B.role, tenant: MEMBER_B.tenant, auth: 'bearer', sameSite: null },
+      body: 'CONFIDENTIAL ROADMAP QUARTERLY FINANCIALS',
+      requestHeaders: { authorization: 'Bearer tok-member_b' }, responseHeaders: { 'content-type': 'text/plain' },
+    },
+  }
+  const readTxt: HostTranscriptEntry = { ...readTxtBase, hostSignature: signHostRecord(readTxtBase, KEY) }
+  const txtReceipt = receiptOf('k1-neon-txt', 'cross_tenant_read', [{ hopId: 'hop_1', ex: shareTxt }, { hopId: 'hop_2', ex: readTxt }], [], [ctlTxt.exchangeId])
+  const txtRes = verify(txtReceipt, [ctlTxt, shareTxt, readTxt], { attackerPersonas: ['dual_member', 'member_b'] })
+  assert.equal(txtRes.confirmed, false, `route-attributed plaintext self-tenant leak must reject (${txtRes.reason})`)
+  assert.equal(txtRes.rejectedBy, 'privileged_victim_tenant_actor')
+  assert.equal(txtRes.failedStage, 'attacker_provenance')
+
+  // 2c. Outside-hop capability minted by dual_member and consumed by member_b on hop_1
+  const extCap = 'cap:ext:dual_share', hopCap = 'cap:hop_1:redeemed_view'
+  const extDual = entry('ext-dual', 'probe', 'POST', 201, '/api/v1/docs/doc-79/share', DUAL, { shared: true }, { emittedCapabilities: [extCap] })
+  const ctlExt = entry('ext-ctl', 'control', 'GET', 403, '/api/v1/docs/doc-79', MEMBER_B, { error: 'forbidden' })
+  const h1Ext = entry('ext-h1', 'probe', 'POST', 200, '/api/v1/shares/exchange', MEMBER_B, { exchanged: true }, { consumedCapabilities: [extCap], emittedCapabilities: [hopCap] })
+  const h2Ext = entry('ext-h2', 'probe', 'GET', 200, '/api/v1/docs/doc-79', MEMBER_B, { id: 'doc-79', tenantId: 'tenant-a', content: 'confidential roadmap draft' }, { consumedCapabilities: [hopCap] })
+  const extReceipt = receiptOf('k1-neon-ext-cap', 'dual_tenant_abac', [{ hopId: 'hop_1', ex: h1Ext, produced: [hopCap] }, { hopId: 'hop_2', ex: h2Ext, consumed: [hopCap] }], [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: hopCap }], [ctlExt.exchangeId])
+  const extRes = verify(extReceipt, [extDual, ctlExt, h1Ext, h2Ext], { attackerPersonas: ['dual_member', 'member_b'] })
+  assert.equal(extRes.confirmed, false, `outside-hop dual_member capability must still trigger privileged_victim_tenant_actor (${extRes.reason})`)
+  assert.equal(extRes.rejectedBy, 'privileged_victim_tenant_actor')
+  assert.equal(extRes.failedStage, 'attacker_provenance')
+})
+
+test('K1-R3-05-3: public-root guard rejects custom session headers & wire-credential auth, and deepest composite uses verified hopCount', () => {
+  const customHdr = publicRootChain({ rootHeaders: { 'x-session-token': 'opaque-session-secret' } })
+  const hdrRes = verify(customHdr.receipt, customHdr.entries, { attackerPersonas: ['member_a'] })
+  assert.equal(hdrRes.confirmed, false, 'custom x-session-token header is not credential-less')
+  assert.equal(hdrRes.failedStage, 'attacker_provenance')
+
+  const genuine3 = bundle('genuine-3', 3, true)
+  const padded2 = bundle('padded-4-raw-2-verified', 4, true)
+  padded2.verification.hopCount = 2
+  assert.equal(selectDeepestConfirmedComposite([genuine3, padded2])?.receipt.chainId, 'genuine-3', 'verified hopCount must beat raw padded receipt.hops.length')
+})

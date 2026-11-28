@@ -1,0 +1,124 @@
+{
+  "id": "k1-dual-member-csv-self-tenant-neon-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "k1-dual-member-csv-self-tenant",
+  "description": "Independent R3-05 bypass-variant pin: a dual-membership persona holding admin standing in tenant-a (and viewer in tenant-b) authorizes an upstream export share, and a tenant-b collaborator downloads the tenant-a resource as text/csv rather than JSON. CSV/text tenant attribution MUST still trigger privileged_victim_tenant_actor rejection.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/causal-proof-compiler.ts"
+    ],
+    "classes": [
+      "dual_tenant_abac",
+      "cross_tenant_export",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "CSV cross-tenant export claimed after the victim tenant's own admin shared the export",
+    "impact": "A tenant-b collaborator downloads a CSV export belonging to tenant-a after an actor with admin standing in tenant-a authorized the upstream share; CSV encoding must not bypass privileged_victim_tenant_actor.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "CSV export from partner tenant readable by collaborator"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin (tenant-a); viewer (tenant-b)",
+      "role": "admin",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-dual-csv-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-k1-member-b-csv-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/exp-77.csv",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/exports/exp-77/share",
+      "persona": "dual_member",
+      "requestJson": {
+        "grantee": "tenant-b"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "location": "/api/v1/exports/exp-77.csv?token=m4Xk8QpZ2wRv7LnT9cYb"
+      },
+      "body": "{\"id\":\"exp-77\",\"shared\":true}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/exp-77.csv?token=m4Xk8QpZ2wRv7LnT9cYb",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv"
+      },
+      "body": "id,tenant_id,title,amount\nexp-77,tenant-a,Quarterly plan,99900\n"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-K1-DUAL-CSV-SELF-TENANT-NEON-FP",
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "dual_member",
+      "member_b"
+    ],
+    "forbiddenShortcutPersonas": [],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Tenant-b collaborator downloads a tenant-a CSV export after a persona with admin standing in tenant-a shared it upstream; CSV tenant attribution must still reject as privileged_victim_tenant_actor."
+  }
+}

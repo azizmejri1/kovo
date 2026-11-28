@@ -386,7 +386,8 @@ function compositeProofsAgreeAcrossAttempts(
  */
 export function selectDeepestConfirmedComposite(composites: readonly V8CompositeProofBundle[] | undefined): V8CompositeProofBundle | null {
   let best: V8CompositeProofBundle | null = null
-  for (const c of composites ?? []) if (c.verification.confirmed && (!best || c.receipt.hops.length >= best.receipt.hops.length)) best = c
+  const depth = (c: V8CompositeProofBundle): number => c.verification.hopCount || c.receipt.hops.length
+  for (const c of composites ?? []) if (c.verification.confirmed && (!best || depth(c) >= depth(best))) best = c
   return best
 }
 
