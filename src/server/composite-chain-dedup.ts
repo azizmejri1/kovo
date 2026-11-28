@@ -75,6 +75,28 @@ export function compositeChainOriginsEquivalent(
   }
 }
 
+const PRIVATE_IPV4_RE = /^(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}$/
+
+/** Local-lab host alias: loopback, single-label (container/service) names, `.localhost`/`.local`/`.internal`, or private IPv4. */
+function isLocalAliasHostname(host: string): boolean {
+  return isLoopbackHostname(host) || /^[a-z0-9-]+$/i.test(host) || /\.(?:localhost|local|internal)$/i.test(host) || PRIVATE_IPV4_RE.test(host)
+}
+
+/**
+ * Host-alias origin equivalence for shared-root-cause dedup: exact/loopback equivalence, or the same scheme +
+ * effective port where both hostnames are local-lab aliases. Distinct ports NEVER alias (distinct apps/twins).
+ */
+export function compositeOriginsHostAliasEquivalent(originA: string | null | undefined, originB: string | null | undefined): boolean {
+  if (compositeChainOriginsEquivalent(originA, originB)) return true
+  try {
+    const uA = new URL(normalizeOrigin(originA ?? '')), uB = new URL(normalizeOrigin(originB ?? ''))
+    return uA.protocol === uB.protocol && effectiveUrlPort(uA) === effectiveUrlPort(uB)
+      && isLocalAliasHostname(uA.hostname.toLowerCase()) && isLocalAliasHostname(uB.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
 export interface CompositeChainDedupSignature {
   chainId: string | null
   hopCount: number
@@ -93,6 +115,7 @@ interface RawCompositeHopLike {
   hopId?: unknown
   target?: { origin?: unknown; method?: unknown; pathAndQuery?: unknown } | null
   exchangeIds?: unknown
+  producedCapabilities?: unknown
 }
 
 interface RawCompositeReceiptLike {
@@ -638,22 +661,79 @@ export function matchSameTerminalCompositeDedup<T extends UpstreamSupersessionEn
     return { direction: 'none', matched: [] }
   }
 
-  const inHops = incomingReceipt.hops.length
-  const exHops = earlierCompReceipt.hops.length
-  if (inHops !== exHops) {
-    return { direction: inHops > exHops ? 'incoming_supersedes_earlier' : 'earlier_supersedes_incoming', matched: [inTerm] }
-  }
+  return { direction: rankCompositeSupersession(incomingReceipt, incomingOracleFamily, earlierCompReceipt, earlierOracleFamily), matched: [inTerm] }
+}
+
+/** Deeper chain wins, then verified v8 oracle family presence, then more causal edges; the earlier finding wins full ties. */
+function rankCompositeSupersession(
+  incoming: RawCompositeReceiptLike, incomingOracleFamily: string | null | undefined,
+  earlier: RawCompositeReceiptLike, earlierOracleFamily: string | null | undefined,
+): 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming' {
+  const inHops = incoming.hops?.length ?? 0
+  const exHops = earlier.hops?.length ?? 0
+  if (inHops !== exHops) return inHops > exHops ? 'incoming_supersedes_earlier' : 'earlier_supersedes_incoming'
   const inHasOracle = Boolean(incomingOracleFamily?.trim())
   const exHasOracle = Boolean(earlierOracleFamily?.trim())
-  if (inHasOracle !== exHasOracle) {
-    return { direction: inHasOracle ? 'incoming_supersedes_earlier' : 'earlier_supersedes_incoming', matched: [inTerm] }
+  if (inHasOracle !== exHasOracle) return inHasOracle ? 'incoming_supersedes_earlier' : 'earlier_supersedes_incoming'
+  const inEdges = Array.isArray(incoming.causalEdges) ? incoming.causalEdges.length : 0
+  const exEdges = Array.isArray(earlier.causalEdges) ? earlier.causalEdges.length : 0
+  if (inEdges !== exEdges) return inEdges > exEdges ? 'incoming_supersedes_earlier' : 'earlier_supersedes_incoming'
+  return 'earlier_supersedes_incoming'
+}
+
+/**
+ * Origin-agnostic upstream capability-mint lineage: `METHOD /template` of every non-generic, non-terminal
+ * hop that mints a capability (declares `producedCapabilities` or sources a capability-carrying causal edge).
+ */
+function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<string> {
+  const out = new Set<string>()
+  if (!Array.isArray(receipt.hops) || receipt.hops.length < 2) return out
+  const termHopId = typeof receipt.terminalImpact?.terminalHopId === 'string' ? receipt.terminalImpact.terminalHopId : null
+  const termHop = (termHopId ? receipt.hops.find(h => h?.hopId === termHopId) : undefined) ?? receipt.hops[receipt.hops.length - 1]
+  const capSourceHopIds = new Set<string>()
+  for (const raw of Array.isArray(receipt.causalEdges) ? receipt.causalEdges : []) {
+    const e = raw as { kind?: unknown; fromHopId?: unknown; capabilityHandle?: unknown; sourceCapabilityId?: unknown } | null
+    if (typeof e?.fromHopId !== 'string') continue
+    if ((e.kind === 'value_binding' && typeof e.capabilityHandle === 'string') || (e.kind === 'derived_crypto_binding' && typeof e.sourceCapabilityId === 'string')) capSourceHopIds.add(e.fromHopId)
   }
-  const inEdges = Array.isArray(incomingReceipt.causalEdges) ? incomingReceipt.causalEdges.length : 0
-  const exEdges = Array.isArray(earlierCompReceipt.causalEdges) ? earlierCompReceipt.causalEdges.length : 0
-  if (inEdges !== exEdges) {
-    return { direction: inEdges > exEdges ? 'incoming_supersedes_earlier' : 'earlier_supersedes_incoming', matched: [inTerm] }
+  for (const hop of receipt.hops) {
+    if (!hop || hop === termHop) continue
+    const mints = (Array.isArray(hop.producedCapabilities) && hop.producedCapabilities.some(c => typeof c === 'string' && c.trim()))
+      || (typeof hop.hopId === 'string' && capSourceHopIds.has(hop.hopId))
+    const parsed = mints ? parseCompositeEndpoint(hop.target?.pathAndQuery) : null
+    const method = parsed ? (parsed.method ?? normalizeCompositeMethod(hop.target?.method)) : null
+    if (!parsed || !method) continue
+    const normalizedEndpoint = normalizeEndpointTemplate(parsed.endpoint)
+    if (!isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint)) out.add(`${method} ${normalizedEndpoint}`)
   }
-  return { direction: 'earlier_supersedes_incoming', matched: [inTerm] }
+  return out
+}
+
+/**
+ * Shared-root-cause composite dedup: two confirmed >=2-hop composites collapse when they share the same
+ * non-generic terminal path family + method on host-alias-equivalent terminal origins AND an upstream
+ * capability-mint lineage, regardless of the finding-row origin alias or worker class label. The deeper
+ * composite supersedes the shallower one; distinct ports never collapse.
+ */
+export function matchSharedRootCauseCompositeDedup<T extends UpstreamSupersessionEndpointLike>(input: {
+  incomingReceipt: RawCompositeReceiptLike
+  incomingOrigin: string
+  incomingTerminalEndpoint?: string | null
+  incomingOracleFamily?: string | null
+  earlierCompReceipt: RawCompositeReceiptLike | undefined
+  earlierOrigin: string
+  earlierTerminalEndpoint?: string | null
+  earlierOracleFamily?: string | null
+}): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[] } {
+  const { incomingReceipt, earlierCompReceipt } = input
+  if (!earlierCompReceipt || (incomingReceipt.hops?.length ?? 0) < 2 || (earlierCompReceipt.hops?.length ?? 0) < 2) return { direction: 'none', matched: [] }
+  const inTerm = extractCompositeTerminalSpec<T>(incomingReceipt, input.incomingOrigin, input.incomingTerminalEndpoint)
+  const exTerm = extractCompositeTerminalSpec<T>(earlierCompReceipt, input.earlierOrigin, input.earlierTerminalEndpoint)
+  if (!inTerm || !exTerm || inTerm.method !== exTerm.method || inTerm.normalizedEndpoint !== exTerm.normalizedEndpoint || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin)) return { direction: 'none', matched: [] }
+  if (isGenericSharedAuthOrUtilityEndpoint(inTerm.normalizedEndpoint)) return { direction: 'none', matched: [] }
+  const exLineage = compositeMintLineageKeys(earlierCompReceipt)
+  if (![...compositeMintLineageKeys(incomingReceipt)].some(k => exLineage.has(k))) return { direction: 'none', matched: [] }
+  return { direction: rankCompositeSupersession(incomingReceipt, input.incomingOracleFamily, earlierCompReceipt, input.earlierOracleFamily), matched: [inTerm] }
 }
 
 /**
@@ -685,6 +765,8 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
     endpointsMatchExact: input.endpointsMatchExact,
   })
   if (sameTerm.direction !== 'none') return { ...sameTerm, sameTerminal: true }
+  const rootCause = matchSharedRootCauseCompositeDedup<T>(input)
+  if (rootCause.direction !== 'none') return { ...rootCause, sameTerminal: true }
 
   const sub = matchSubstantialUpstreamCompositeOverlap({
     earlierCompReceipt: input.earlierCompReceipt,
