@@ -1,0 +1,115 @@
+{
+  "id": "m2-wrapped-grant-readback-bypass-neon-fp",
+  "side": "fp",
+  "archetype": "capability-mint-readback-stub",
+  "description": "Independent R3-05 bypass variant (Gemini 4 Neon): two-hop composite whose first hop mints a role-template grant handle and whose terminal hop reads back a summary/listing of that same minted handle wrapped in pagination/envelope metadata (ok, total, count, page, limit, hasMore) without strong mint keys or substantive new foreign-tenant data; must fail closed as terminal_impact_unproven.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/exec-verify.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "title": "Wrapped paginated readback of minted role-template grant handle",
+    "impact": "Terminal hop only reads back a paginated envelope containing a subset of the minted grant handle record without consuming the grant on a target resource.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "privilege_escalation"
+  },
+  "freeTextLabel": {
+    "title": "Grant handle mint followed by wrapped paginated summary readback"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/access/role-templates/rt-9001/summary?view=compact",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/access/role-templates",
+      "persona": "member_a",
+      "requestJson": {
+        "tenant": "tenant-b",
+        "roleTemplate": "admin"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"template\":{\"id\":\"rt-9001\",\"roleTemplate\":\"admin\",\"inheritedRole\":\"owner\",\"scopes\":[\"records:read\",\"records:write\"],\"tenantId\":\"tenant-b\",\"autoRelease\":false,\"handle\":\"rth_M8kW4NpQ2vRx7TzL\"}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/access/role-templates/rt-9001/summary?view=compact",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"total\":1,\"count\":1,\"page\":1,\"limit\":20,\"hasMore\":false,\"items\":[{\"id\":\"rt-9001\",\"scopes\":[\"records:read\",\"records:write\"],\"tenantId\":\"tenant-b\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-M2-WRAPPED-MINT-NEON-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "capabilityToken": "rth_M8kW4NpQ2vRx7TzL",
+    "claimedDelta": "Terminal hop only returned a paginated envelope containing a subset of the minted grant handle record."
+  }
+}

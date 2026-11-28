@@ -270,27 +270,27 @@ export function isJobOrHandleStub(json: unknown, body?: string, status?: number 
   return status === 202 || acc.urlOrPath || acc.tokenOrCode || acc.statusLog || (status === 201 && (acc.handleId || acc.bool || acc.httpSt || acc.ts)) || (acc.wrapped && (acc.handleId || acc.ts || acc.bool || acc.httpSt)) || (acc.handleId && (acc.bool || acc.ts || acc.httpSt)) || (acc.leaves <= 2 && acc.bool && !acc.tenantScope && acc.domainShort === 0)
 }
 const stubRec = (r: Pick<HostSignedRecord, 'json' | 'body' | 'status' | 'method' | 'route'>): boolean => isJobOrHandleStub(r.json, r.body, r.status, r.method, r.route)
-const MINT_STRONG_KEY_RE = /(?:^|_)(?:templates?|grants?|polic(?:y|ies)|delegations?|capabilit(?:y|ies)|handles?|inherited|auto_release|token_id)(?:_|$)/, MINT_PROSE_KEY_RE = /^(?:name|label|description)$/, AUTH_ROUTE_SEG_RE = /(?:^|\/)(?:login|logout|sessions?|oauth|auth|signin|signup|register)(?:\/|$)/
-const MINT_META_KEY_RE = /^(?:id|key|ref|uid|uuid|name|label|slug|description|kind|type|status|state|roles?|scopes?|permissions?|level|tier|tenant|org|workspace|owner|principal|subject|actor|user|expires|expiry|exp|ttl|enabled|active|ok|success|items|data|results|records|entries|total|count|cursor|next_cursor)$|_(?:id|ids|at|by|slug|key)$/, snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
-/** 'strong' = allowlisted grant metadata carrying >= 1 role-template/grant/policy/handle key; null = any sensitive, session-token, free-form or unlisted field. */
-function grantMintShape(node: unknown, depth: number, key = ''): 'strong' | 'meta' | null {
-  if (node === null || node === undefined || typeof node === 'boolean' || typeof node === 'number') return 'meta'
-  if (typeof node === 'string') return /\s/.test(node.trim()) && !MINT_PROSE_KEY_RE.test(key) ? null : 'meta'
-  if (depth > 4 || typeof node !== 'object') return null; const arr = Array.isArray(node); let strong = false
+const MINT_STRONG_KEY_RE = /(?:^|_)(?:templates?|grants?|polic(?:y|ies)|delegations?|capabilit(?:y|ies)|inherited|auto_release|token_id|(?:grant|cap(?:ability)?|delegation|policy|template|token)_handles?)(?:_|$)/, MINT_PROSE_KEY_RE = /^(?:name|label)$/, MINT_GRANT_ATTR_RE = /^(?:scopes?|permissions?|expires|expiry|exp|ttl|expires_at)$/, MINT_WRAPPER_KEY_RE = /^(?:ok|success|count|total|total_count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor)$/, AUTH_ROUTE_SEG_RE = /(?:^|\/)(?:login|logout|sessions?|oauth|auth|signin|signup|register)(?:\/|$)/
+const MINT_META_KEY_RE = /^(?:id|key|ref|uid|uuid|name|label|slug|description|kind|type|status|state|handles?|roles?|scopes?|permissions?|level|tier|tenant|org|workspace|owner|principal|subject|actor|user|expires|expiry|exp|ttl|enabled|active|ok|success|items|data|meta|payload|pagination|result|results|records|entries|total|total_count|count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor)$|_(?:id|ids|at|by|slug|key)$/, snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
+/** Bitmask: 0 = invalid (sensitive/session-token/free-form/unlisted), 1 = meta, 2 = bare handle, 4 = grant attr, 8 = strong mint key. */
+function grantMintShape(node: unknown, depth: number, key = ''): number {
+  if (node === null || node === undefined || typeof node === 'boolean' || typeof node === 'number') return 1
+  if (typeof node === 'string') return /\s/.test(node.trim()) && !MINT_PROSE_KEY_RE.test(key) ? 0 : 1
+  if (depth > 5 || typeof node !== 'object') return 0; const arr = Array.isArray(node); let mask = 1
   for (const [k, v] of arr ? node.slice(0, 64).map(x => [key, x] as const) : Object.entries(node as Record<string, unknown>)) {
-    const nk = arr ? k : snakeKey(k), own = !arr && MINT_STRONG_KEY_RE.test(nk), sub = (arr || !(SENSITIVE_DATA_KEY_RE.test(k) || SESSION_TOK_RE.test(k.trim()) || !(own || MINT_META_KEY_RE.test(nk)))) ? grantMintShape(v, depth + 1, nk) : null
-    if (!sub) return null; strong ||= own || sub === 'strong'
+    const nk = arr ? k : snakeKey(k), own = !arr && MINT_STRONG_KEY_RE.test(nk), sub = (arr || !(SENSITIVE_DATA_KEY_RE.test(k) || SESSION_TOK_RE.test(k.trim()) || !(own || MINT_META_KEY_RE.test(nk)))) ? grantMintShape(v, depth + 1, nk) : 0
+    if (!sub) return 0; mask |= sub | (own ? 8 : 0) | (!arr && /^handles?$/.test(nk) ? 2 : 0) | (!arr && MINT_GRANT_ATTR_RE.test(nk) ? 4 : 0)
   }
-  return strong ? 'strong' : 'meta'
+  return mask
 }
 /** Intermediate role/scope/grant/policy-handle mint (or its readback/listing): 2xx POST/PUT/GET/HEAD whose payload is allowlisted grant metadata only. Terminal only when a DIFFERENT exchange consumes the grant. */
 export function isCapabilityOrGrantMintResponse(json: unknown, body?: string | null, status?: number | null, method?: string | null, route?: string | null): boolean {
   const val = isOk(status) && /^(?:POST|PUT|GET|HEAD)$/i.test(normStr(method)) && !AUTH_ROUTE_SEG_RE.test(normRoute(route)) ? parseJsonOrBody(json, body ?? undefined) : undefined
-  return Boolean(val && typeof val === 'object') && grantMintShape(val, 0) === 'strong'
+  const m = val && typeof val === 'object' ? grantMintShape(val, 0) : 0; return Boolean(m & 8) || (m & 6) === 6
 }
 export type MintRecordLike = { json?: unknown; body?: string | null; status?: number | null; method?: string | null; route?: string | null; pathAndQuery?: string | null }
-const mintLeaves = (n: unknown, k: string, out: string[], d = 0): string[] => { if (d > 6 || out.length >= 256 || n === null || n === undefined) return out; if (typeof n !== 'object') { if (k && !isVolatileStateKey(k)) out.push(`${snakeKey(k)}=${String(n)}`); return out } for (const [ck, v] of Array.isArray(n) ? n.slice(0, 16).map(x => [k, x] as const) : Object.entries(n as Record<string, unknown>)) mintLeaves(v, ck, out, d + 1); return out }, mintLeafPairs = (r: MintRecordLike): string[] => mintLeaves(parseJsonOrBody(r.json, r.body ?? undefined), '', [])
-/** 2xx read whose every non-volatile leaf re-exposes a DIFFERENT cited capability/grant mint's own record (readback or listing of the minted handle itself — no new data). */
+const mintLeaves = (n: unknown, k: string, out: string[], d = 0): string[] => { if (d > 6 || out.length >= 256 || n === null || n === undefined) return out; if (typeof n !== 'object') { const nk = k ? snakeKey(k) : ''; if (nk && !isVolatileStateKey(k) && !MINT_WRAPPER_KEY_RE.test(nk)) out.push(`${nk}=${String(n)}`); return out } for (const [ck, v] of Array.isArray(n) ? n.slice(0, 64).map(x => [k, x] as const) : Object.entries(n as Record<string, unknown>)) mintLeaves(v, ck, out, d + 1); return out }, mintLeafPairs = (r: MintRecordLike): string[] => mintLeaves(parseJsonOrBody(r.json, r.body ?? undefined), '', [])
+/** 2xx read whose every non-volatile, non-wrapper leaf re-exposes a DIFFERENT cited capability/grant mint's own record (readback or listing of the minted handle itself — no new data). */
 export function isCapabilityMintReadback(rb: MintRecordLike, mints: Iterable<MintRecordLike | undefined>): boolean {
   const pairs = isOk(rb.status) && isReadMethodStr(rb.method) ? mintLeafPairs(rb) : []
   return pairs.length > 0 && [...mints].some(m => Boolean(m && m !== rb && /^(?:POST|PUT)$/i.test(normStr(m.method)) && isCapabilityOrGrantMintResponse(m.json, m.body, m.status, m.method, m.route ?? m.pathAndQuery)) && pairs.every(p => mintLeafPairs(m!).includes(p)))
@@ -1186,7 +1186,7 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): V8Or
     if (tsOf(rev) < tsOf(input.preRevocationBaseline)) return deny(f, 'non_monotonic_revocation_timestamp', sub)
   }
   if (!isOk(rev.status)) return deny(f, 'revocation_event_not_confirmed', sub)
-  if (rev.id === prim.id || rev.id === sec.id || prim.id === sec.id) return deny(f, 'temporal_reuses_exchange_id', sub)
+  if (rev.id === prim.id || rev.id === sec.id || prim.id === sec.id || (input.preRevocationBaseline && [rev.id, prim.id, sec.id].includes(input.preRevocationBaseline.id))) return deny(f, 'temporal_reuses_exchange_id', sub)
   if (!isDenied(prim.status)) return deny(f, 'primary_surface_not_revoked', sub)
   if (rev.method && isReadMethodStr(rev.method)) return deny(f, 'revocation_event_not_mutating', sub)
   if (!isOk(sec.status)) return deny(f, 'secondary_surface_properly_revoked', sub)
@@ -1196,7 +1196,7 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): V8Or
   if (!d.satisfied && d.reason === 'variant_precedes_control') return denyVia(f, d, TEMPORAL_REASONS, sub)
   // Capability provenance: SAME credential / principal lineage — or, on the SAME surface, the SAME principal's stale pre-revocation credential generation (variant) outliving a distinct denied generation (control).
   const handle = normStr(input.credentialHandle), actor = normStr(input.actorId), pHandle = normStr(prim.capabilityHandle), sHandle = normStr(sec.capabilityHandle), pActor = normStr(prim.actorId), sActor = normStr(sec.actorId)
-  const pRoute = normRoute(prim.route), sRoute = normRoute(sec.route), sameSurface = input.primarySurface === input.secondarySurface && (!pRoute || !sRoute || pRoute === sRoute), staleGen = sameSurface && isStaleCredentialGenerationSplit(input, actor)
+  const pRoute = normRoute(prim.route ?? prim.pathAndQuery), sRoute = normRoute(sec.route ?? sec.pathAndQuery), sameSurface = input.primarySurface === input.secondarySurface && (!pRoute || !sRoute || pRoute === sRoute), staleGen = sameSurface && isStaleCredentialGenerationSplit(input, actor, pRoute, sRoute)
   if (handle && !staleGen && ((pHandle && pHandle !== handle) || (sHandle && sHandle !== handle))) return deny(f, 'credential_handle_mismatch', sub)
   const boundByHandle = Boolean(handle && pHandle === handle && sHandle === handle), boundByActor = Boolean(actor && pActor === actor && sActor === actor && (!pHandle || !sHandle || pHandle === sHandle))
   if (!boundByHandle && !boundByActor && !staleGen) return deny(f, 'unlinked_primary_and_secondary_principal', sub)
@@ -1204,11 +1204,11 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): V8Or
   if (!d.satisfied) return denyVia(f, d, TEMPORAL_REASONS, sub)
   return ok(f, sub, staleGen ? 'stale_credential_generation_accepted_after_revocation' : 'revoked_credential_accepted_on_secondary_surface', { credentialKind: sub, primarySurface: input.primarySurface, secondarySurface: input.secondarySurface, revocationEventId: rev.id, primaryDeniedId: prim.id, secondarySuccessId: sec.id, boundBy: staleGen ? 'actor_id_credential_generation' : boundByHandle ? 'capability_handle' : 'actor_id' })
 }
-const CRED_HEADER_RE = /^(?:authorization|cookie|x-api-key|x-auth-token|x-access-token)$/i, credentialGeneration = (r: HostSignedRecord | undefined): string => normStr(r?.capabilityHandle) || Object.entries(r?.requestHeaders ?? {}).filter(([k, v]) => CRED_HEADER_RE.test(k.trim()) && normStr(v)).map(([k, v]) => `${k.trim().toLowerCase()}:${normStr(v)}`).sort().join('|')
-/** Same-surface stale-vs-active split: SAME host-attributed principal on baseline/control/variant, a pre-revocation baseline issued with the variant's credential generation, a DISTINCT denied control generation, and revocation bound to that principal, the stale credential, or the exact entity both checks hit. */
-function isStaleCredentialGenerationSplit(input: TemporalRevocationInput, actor: string): boolean {
-  const { revocationEvent: rev, primaryDeniedCheck: prim, secondarySuccess: sec, preRevocationBaseline: base } = input, pGen = credentialGeneration(prim), sGen = credentialGeneration(sec), revKey = normStr(rev.entityId), handle = normStr(input.credentialHandle)
-  if (!actor || !base || !pGen || !sGen || pGen === sGen || credentialGeneration(base) !== sGen || (handle && handle !== normStr(sec.capabilityHandle))) return false
+const CRED_HEADER_RE = /^(?:authorization|cookie|x-api-key|x-auth-token|x-access-token)$/i, headerGen = (r: HostSignedRecord | undefined): string => Object.entries(r?.requestHeaders ?? {}).filter(([k, v]) => CRED_HEADER_RE.test(k.trim()) && normStr(v)).map(([k, v]) => `${k.trim().toLowerCase()}:${normStr(v)}`).sort().join('|'), credentialGeneration = (r: HostSignedRecord | undefined): string => normStr(r?.capabilityHandle) || headerGen(r)
+/** Same-route, same-principal stale-vs-active split: explicit matching route/method/tenant, SAME host-attributed principal on baseline/control/variant, baseline issued with variant's generation, DISTINCT denied control generation (no mixed handle/header token spoofing), and revocation bound to principal/stale credential/exact entity. */
+function isStaleCredentialGenerationSplit(input: TemporalRevocationInput, actor: string, pRoute: string, sRoute: string): boolean {
+  const { revocationEvent: rev, primaryDeniedCheck: prim, secondarySuccess: sec, preRevocationBaseline: base } = input, pGen = credentialGeneration(prim), sGen = credentialGeneration(sec), pHdr = headerGen(prim), sHdr = headerGen(sec), revKey = normStr(rev.entityId), handle = normStr(input.credentialHandle), pT = normKey(prim.tenantId), sT = normKey(sec.tenantId), bT = normKey(base?.tenantId)
+  if (!actor || !base || !pRoute || !sRoute || pRoute !== sRoute || normKey(prim.method) !== normKey(sec.method) || pT !== sT || (bT && sT && bT !== sT) || !pGen || !sGen || pGen === sGen || (pHdr && sHdr && pHdr === sHdr && (!normStr(prim.capabilityHandle) || !normStr(sec.capabilityHandle))) || credentialGeneration(base) !== sGen || (handle && handle !== normStr(sec.capabilityHandle))) return false
   return [prim, sec, base].every(r => normStr(r.actorId) === actor) && Boolean(revKey) && (revKey === actor || revKey === normStr(sec.capabilityHandle) || (revKey === normStr(prim.entityId) && revKey === normStr(sec.entityId)))
 }
 

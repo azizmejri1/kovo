@@ -416,3 +416,76 @@ test('M2-3c: distinct-surface temporal revocation behavior is unchanged', () => 
   })
   assert.equal(sameCred.reason, 'secondary_surface_not_distinct_from_primary', 'same credential on the same surface stays rejected')
 })
+
+// ---------------------------------------------------------------------------------------------
+// 4. R3-05 Cross-family reviewer adversarial hardening regressions (Gemini 4 Neon)
+// ---------------------------------------------------------------------------------------------
+
+test('M2-4a: wrapped/paginated grant readback bypass fails closed; victim user/policy prose TPs are never rejected as grant stubs', () => {
+  const mint = { json: { template: GRANT_RECORD }, status: 201, method: 'POST', route: '/api/v1/access/role-templates' }
+  const wrappedReadback = { ok: true, total: 1, count: 1, page: 1, limit: 20, hasMore: false, items: [{ id: 'rt-9001', scopes: ['records:read', 'records:write'], tenantId: 'tenant-b' }] }
+  assert.equal(isCapabilityMintReadback({ json: wrappedReadback, status: 200, method: 'GET', route: '/api/v1/access/role-templates/rt-9001/summary' }, [mint]), true, 'paginated/envelope readback of minted handle must be caught')
+  for (const cls of STUB_CLASSES) {
+    const { receipt, entries } = mintThenTerminal(cls, '/api/v1/access/role-templates/rt-9001/summary?view=compact', wrappedReadback)
+    const res = verify(receipt, entries)
+    assert.equal(res.confirmed, false, `${cls}: wrapped paginated readback must fail closed (${res.reason})`)
+    assert.equal(res.rejectedBy, 'terminal_impact_unproven')
+  }
+  // Proof-receipt path rejects the same wrapped readback
+  const prWrapped = proofReceiptMint(wrappedReadback)
+  assert.equal(isPureJobOrHandleStubChain(prWrapped.entries.map(x => x.step)), true)
+  assert.equal(verifyReceipt(prWrapped.receipt, { entries: prWrapped.entries }).confirmed, false)
+
+  // Deeply nested mints and bare handle + scopes mints stay caught
+  assert.equal(isCapabilityOrGrantMintResponse({ meta: { requestId: 'req-1' }, data: { result: { template: GRANT_RECORD } } }, undefined, 201, 'POST', '/api/v1/access/role-templates'), true)
+  assert.equal(isCapabilityOrGrantMintResponse({ id: 'g-1', handle: GRANT_HANDLE, scopes: ['records:read'], tenantId: 'tenant-b' }, undefined, 201, 'POST', '/api/v1/access/grants'), true)
+
+  // Legitimate cross-tenant disclosure TPs must NEVER be misclassified as capability/grant mint stubs
+  const victimAdminUser = { id: 'usr-9', handle: 'alice_ceo', name: 'Alice Executive', role: 'owner', tenantId: 'tenant-b', active: true }
+  const victimPolicyProse = { id: 'pol-7', policy: 'incident_escalation', name: 'Board Policy', description: 'Escalate confidential incidents directly to CFO', tenantId: 'tenant-b' }
+  assert.equal(isCapabilityOrGrantMintResponse(victimAdminUser, undefined, 200, 'GET', '/api/v1/users/usr-9'), false, 'victim admin user record with handle is not a grant mint')
+  assert.equal(isCapabilityOrGrantMintResponse(victimPolicyProse, undefined, 200, 'GET', '/api/v1/orgs/tenant-b/policies/pol-7'), false, 'victim policy with free-form description prose is not a grant mint')
+  assert.equal(isJobOrHandleStub(victimPolicyProse, undefined, 200, 'GET', '/api/v1/orgs/tenant-b/policies/pol-7'), false)
+  const { receipt: policyTpReceipt, entries: policyTpEntries } = mintThenTerminal('bola', '/api/v1/orgs/tenant-b/policies/pol-7', victimPolicyProse)
+  assert.equal(verify(policyTpReceipt, policyTpEntries).confirmed, true, 'downstream disclosure of victim policy prose still confirms')
+})
+
+test('M2-4b: temporal revocation same-route split rejects baseline ID reuse, missing routes, method/tenant mismatches, and mixed handle/header spoofing', () => {
+  const reusedBase = evaluateTemporalRevocation(sameRoute({
+    preRevocationBaseline: rec({ id: 'sec', timestampMs: T0, actorId: 'user_7', capabilityHandle: 'cap:sess_gen1', json: PAGE }),
+    revocationEvent: rec({ id: 'rev', method: 'POST', route: '/api/v1/members/user_7/revoke', timestampMs: T0, entityId: 'user_7', actorId: 'admin_1' }),
+    primaryDeniedCheck: rec({ id: 'prim', status: 403, timestampMs: T0, actorId: 'user_7', capabilityHandle: 'cap:sess_gen2' }),
+    secondarySuccess: rec({ id: 'sec', timestampMs: T0, actorId: 'user_7', capabilityHandle: 'cap:sess_gen1', artifactDigest: 'sha256:records-page', json: PAGE }),
+  }))
+  assert.equal(reusedBase.satisfied, false)
+  assert.equal(reusedBase.reason, 'temporal_reuses_exchange_id')
+
+  const missingRoute = evaluateTemporalRevocation(sameRoute({
+    primaryDeniedCheck: rec({ id: 'prim', status: 403, route: '', timestampMs: T0 + 200, actorId: 'user_7', capabilityHandle: 'cap:sess_gen2' }),
+  }))
+  assert.equal(missingRoute.satisfied, false, 'omitted control route must not trigger same-route staleGen')
+
+  const diffMethod = evaluateTemporalRevocation(sameRoute({
+    primaryDeniedCheck: rec({ id: 'prim', method: 'DELETE', status: 403, timestampMs: T0 + 200, actorId: 'user_7', capabilityHandle: 'cap:sess_gen2' }),
+  }))
+  assert.equal(diffMethod.satisfied, false, 'denied DELETE vs allowed GET must not confirm as revocation split')
+
+  const diffTenant = evaluateTemporalRevocation(sameRoute({
+    preRevocationBaseline: rec({ id: 'pre', actorId: 'user_7', tenantId: 'tenant-a', capabilityHandle: 'cap:sess_gen1', json: PAGE }),
+    primaryDeniedCheck: rec({ id: 'prim', status: 403, timestampMs: T0 + 200, actorId: 'user_7', tenantId: 'tenant-b', capabilityHandle: 'cap:sess_gen2' }),
+    secondarySuccess: rec({ id: 'sec', timestampMs: T0 + 300, actorId: 'user_7', tenantId: 'tenant-a', capabilityHandle: 'cap:sess_gen1', artifactDigest: 'sha256:records-page', json: PAGE }),
+  }))
+  assert.equal(diffTenant.satisfied, false, 'cross-tenant control vs variant must not confirm as same-principal revocation split')
+
+  const mixedHeaderHandle = evaluateTemporalRevocation(sameRoute({
+    preRevocationBaseline: rec({ id: 'pre', actorId: 'user_7', requestHeaders: { authorization: 'Bearer same-wire-token' }, json: PAGE }),
+    primaryDeniedCheck: rec({ id: 'prim', status: 403, timestampMs: T0 + 200, actorId: 'user_7', capabilityHandle: 'cap:wrapper_label', requestHeaders: { authorization: 'Bearer same-wire-token' } }),
+    secondarySuccess: rec({ id: 'sec', timestampMs: T0 + 300, actorId: 'user_7', requestHeaders: { authorization: 'Bearer same-wire-token' }, artifactDigest: 'sha256:records-page', json: PAGE }),
+  }))
+  assert.equal(mixedHeaderHandle.satisfied, false, 'same wire auth header disguised with capabilityHandle on one side must not confirm')
+})
+
+test('M2-4c: shared-mint-root dedup never lets a generic auth/utility mutating terminal supersede a non-generic resource read', () => {
+  const genericMut = chain(ALIAS_A, [MINT, { method: 'POST', path: '/api/v1/auth/login' }], 'privilege_escalation')
+  assert.equal(dedup(genericMut, ALIAS_A, readChain(), ALIAS_B).direction, 'none', 'generic auth mutating terminal must not supersede a real read')
+})

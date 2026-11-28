@@ -806,6 +806,7 @@ export function matchSharedMintRootDownstreamRead<T extends UpstreamSupersession
   const inRoot = rootMintSpec(incomingReceipt), exRoot = rootMintSpec(earlierCompReceipt)
   if (!inRoot || !exRoot || inRoot.key !== exRoot.key) return none
   if (isGenericSharedAuthOrUtilityEndpoint(inRoot.key.slice(inRoot.key.indexOf(' ') + 1))) return none
+  if (isGenericSharedAuthOrUtilityEndpoint((inMut ? inTerm : exTerm).normalizedEndpoint)) return none
   // Value-level identity (equal root entityId or a shared root valueDigest) always qualifies; a shared capabilityHandle LABEL
   // qualifies only when both roots hit the identical concrete target. Distinct root entities never collapse.
   if (inRoot.entityId && exRoot.entityId && inRoot.entityId !== exRoot.entityId) return none
