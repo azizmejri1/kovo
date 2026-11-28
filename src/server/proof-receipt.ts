@@ -83,7 +83,7 @@ import {
 import { evaluateMustBeNonPublicStage } from './proof-kernel/publicness.ts'
 export { normalizeRequestCarrier }
 export type { NormalizedRequestCarrier, RequestCarrierInput }
-import { extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isJobOrHandleStub, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
+import { extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
 import { deriveBooleanRemediationCode, deriveImpactRemediationCode, type OracleFailureCode } from './retry-governor.ts'
 import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './verify-support.ts'
 import {
@@ -4131,7 +4131,7 @@ export function isUnverifiedTargetProbeStub(receipt: Pick<ProofReceipt, 'vulnCla
   const hydrated = new Map(cited.map((e, idx) => [e.exchangeId, { ...e, timestampMs: typeof e.seq === 'number' ? e.seq : idx }]))
   const probeTenants = new Set([target.step.actor.tenant?.toLowerCase(), ...(target.step.actor.tenants ?? []).map(t => t.toLowerCase())].filter((t): t is string => Boolean(t))), ownTenantOnly = (e: ReceiptTranscriptEntry): boolean => { const ts = extractTenantMarkers(e.step.json, e.step.body); return ts.size > 0 && probeTenants.size > 0 && [...ts].every(t => probeTenants.has(t)) }
   const termHyd = hydrated.get(target.exchangeId)!, tf = routeFamily(routeOf(target.step)), sameTree = (e: ReceiptTranscriptEntry): boolean => { const f = routeFamily(routeOf(e.step)); return f !== '' && tf !== '' && (f === tf || f.startsWith(`${tf}/`) || tf.startsWith(`${f}/`)) }
-  const isRbStub = (e: ReceiptTranscriptEntry & { timestampMs: number }): boolean => { if (isJobStub(e)) return true; const pre = [...hydrated.values()].reverse().find(p => p.exchangeId !== e.exchangeId && p.timestampMs < termHyd.timestampMs && is2xxStatus(p.step.status) && !stepMutatesState(p.step) && routeOf(p.step) === routeOf(e.step)), pj = pre ? parseStepJson(pre.step) : undefined, lc = intermediateLifecycleState(parseStepJson(e.step), e.step.status, pj && typeof pj === 'object' ? flattenJson(pj) : new Map()); return Boolean(lc.state && !lc.existingMutated) }
+  const isRbStub = (e: ReceiptTranscriptEntry & { timestampMs: number }): boolean => { if (isJobStub(e) || isCapabilityMintReadback(e.step, cited.map(c => c.step))) return true; const pre = [...hydrated.values()].reverse().find(p => p.exchangeId !== e.exchangeId && p.timestampMs < termHyd.timestampMs && is2xxStatus(p.step.status) && !stepMutatesState(p.step) && routeOf(p.step) === routeOf(e.step)), pj = pre ? parseStepJson(pre.step) : undefined, lc = intermediateLifecycleState(parseStepJson(e.step), e.step.status, pj && typeof pj === 'object' ? flattenJson(pj) : new Map()); return Boolean(lc.state && !lc.existingMutated) }
   const later = [...hydrated.values()].filter(e => e.exchangeId !== target.exchangeId && e.timestampMs > termHyd.timestampMs && (sameTree(e) || hasBracketingBaselineDelta(e, termHyd, hydrated))).map(e => e.exchangeId)
   return !selectVerifiedPostMutationReadback(later, termHyd, hydrated, CROSS_TENANT_LABEL_RE.test(receipt.vulnClass), ownTenantOnly, hasBody, e => hasBody(e) && isRbStub(e)).postMutRb
 }
@@ -4144,7 +4144,7 @@ export function isPureJobOrHandleStubChain(steps: readonly ImpactStep[]): boolea
   }
   if (okProbes.length === 0) return false
   const allProbesStub = okProbes.every(({ step }) =>
-    isJobOrHandleStub(step.json, step.body, step.status, step.method, step.route ?? step.pathAndQuery))
+    isJobOrHandleStub(step.json, step.body, step.status, step.method, step.route ?? step.pathAndQuery) || isCapabilityMintReadback(step, steps))
   if (!allProbesStub) return false
   const firstProbeIdx = okProbes[0]!.idx
   const hasNonStubReadbackAfter = steps.some((step, idx) =>
@@ -4152,7 +4152,7 @@ export function isPureJobOrHandleStubChain(steps: readonly ImpactStep[]): boolea
     step.arm !== 'cleanup' &&
     is2xxStatus(step.status) &&
     /^(?:GET|HEAD|OPTIONS)$/i.test(step.method ?? '') &&
-    !isJobOrHandleStub(step.json, step.body, step.status, step.method, step.route ?? step.pathAndQuery))
+    !isJobOrHandleStub(step.json, step.body, step.status, step.method, step.route ?? step.pathAndQuery) && !isCapabilityMintReadback(step, steps))
   return !hasNonStubReadbackAfter
 }
 

@@ -2956,10 +2956,10 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
           incomingTerminalEndpoint: verification?.terminalEndpoint ?? null, incomingOracleFamily: compositeOracleFamily,
           incomingUpstreamNonGeneric: upstreamNonGeneric, earlierCompReceipt, earlierOrigin: row.finding.origin,
           earlierTerminalEndpoint: earlierMeta.normalizedEndpoint ? `${earlierMeta.method ?? ''} ${earlierMeta.normalizedEndpoint}`.trim() : null,
-          earlierOracleFamily: earlierMeta.terminalOracleFamily, earlierEndpoints, endpointsMatchExact: supersessionEndpointsMatchExact,
+          earlierOracleFamily: earlierMeta.terminalOracleFamily, earlierEndpoints, endpointsMatchExact: supersessionEndpointsMatchExact, earlierCwe: row.finding.cwe,
         })
         if (resSup.direction !== 'none') {
-          supersessionDir = resSup.direction; isSameTerminalMatch = Boolean(resSup.sameTerminal); matchedUpstreamSpecs.push(...resSup.matched)
+          supersessionDir = resSup.direction; isSameTerminalMatch = Boolean(resSup.sameTerminal || resSup.sharedMintRoot); matchedUpstreamSpecs.push(...resSup.matched)
         }
       }
       if (!matchedUpstreamSpecs.length) continue
