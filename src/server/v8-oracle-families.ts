@@ -1,13 +1,7 @@
 /**
- * Universal Tier-1 Deterministic Evidence Primitives (A2) — pure, deterministic, fail-closed,
- * strictly 0-LLM evaluators operating over host-signed transcript records.
- *
- * Five domain-free primitives (`causal_dag`, `access_differential`, `state_delta_and_conservation`,
- * `wire_framing_and_cache_differential`, `oob_and_execution_witness`) are the primary engines; the
- * legacy v8 family evaluators are thin normalization adapters resolved via `resolveUniversalPrimitive`.
- *
- * Defensive QA framing: every rule is a precision falsifier. Missing control arms, unsigned records,
- * non-monotonic timestamps, or hardened responses always fail closed (`satisfied: false`).
+ * Universal Tier-1 Deterministic Evidence Primitives (A2) — pure, deterministic, fail-closed, strictly 0-LLM evaluators operating over host-signed transcript records.
+ * Five domain-free primitives (`causal_dag`, `access_differential`, `state_delta_and_conservation`, `wire_framing_and_cache_differential`, `oob_and_execution_witness`) are the primary engines; the legacy v8 family evaluators are thin normalization adapters resolved via `resolveUniversalPrimitive`.
+ * Defensive QA framing: every rule is a precision falsifier. Missing control arms, unsigned records, non-monotonic timestamps, or hardened responses always fail closed (`satisfied: false`).
  */
 
 import { ROLE_RANK, flattenJson, isReadMethod, normalizeRole, resolvePersonaIdentity, routeFamily, stepReadsState, type ImpactAssessment, type RoleName } from './oracle-invariants.ts'
@@ -260,13 +254,14 @@ export function intermediateLifecycleState(json: unknown, status?: number | null
 }
 
 /** Universal structural & differential stub/ack/enqueue detector (language-agnostic). */
-export function isJobOrHandleStub(json: unknown, body?: string, status?: number | null, method?: string, _route?: string | null, baselineJson?: unknown, hasDeniedControl = false): boolean {
+export function isJobOrHandleStub(json: unknown, body?: string, status?: number | null, method?: string, route?: string | null, baselineJson?: unknown, hasDeniedControl = false): boolean {
   let val = json; const trimmed = typeof body === 'string' ? body.trim() : ''
   if (val === undefined && trimmed && /^[\[{]/.test(trimmed)) try { val = JSON.parse(trimmed) } catch { val = undefined }
   if (val == null) return Boolean(trimmed && !/[\r\n\s,;]/.test(trimmed) && (trimmed.length <= 32 || URL_OR_PATH_VAL_RE.test(trimmed)))
   if (typeof val !== 'object') return typeof val === 'string' && !/[\r\n\s,;]/.test(val.trim()) && (val.trim().length <= 32 || URL_OR_PATH_VAL_RE.test(val.trim()))
   if (baselineJson !== undefined && shapeEqual(val, baselineJson)) return true
   if (hasDeniedControl && isVerifiedSessionGrant(val, status, method)) return false
+  if (isCapabilityOrGrantMintResponse(val, undefined, status, method, route)) return true
   const acc = emptyScan(); scanStub(val, 0, acc)
   if (acc.substantive) return false
   if (acc.leaves === 0) return true
@@ -275,6 +270,31 @@ export function isJobOrHandleStub(json: unknown, body?: string, status?: number 
   return status === 202 || acc.urlOrPath || acc.tokenOrCode || acc.statusLog || (status === 201 && (acc.handleId || acc.bool || acc.httpSt || acc.ts)) || (acc.wrapped && (acc.handleId || acc.ts || acc.bool || acc.httpSt)) || (acc.handleId && (acc.bool || acc.ts || acc.httpSt)) || (acc.leaves <= 2 && acc.bool && !acc.tenantScope && acc.domainShort === 0)
 }
 const stubRec = (r: Pick<HostSignedRecord, 'json' | 'body' | 'status' | 'method' | 'route'>): boolean => isJobOrHandleStub(r.json, r.body, r.status, r.method, r.route)
+const MINT_STRONG_KEY_RE = /(?:^|_)(?:templates?|grants?|polic(?:y|ies)|delegations?|capabilit(?:y|ies)|handles?|inherited|auto_release|token_id)(?:_|$)/, MINT_PROSE_KEY_RE = /^(?:name|label|description)$/, AUTH_ROUTE_SEG_RE = /(?:^|\/)(?:login|logout|sessions?|oauth|auth|signin|signup|register)(?:\/|$)/
+const MINT_META_KEY_RE = /^(?:id|key|ref|uid|uuid|name|label|slug|description|kind|type|status|state|roles?|scopes?|permissions?|level|tier|tenant|org|workspace|owner|principal|subject|actor|user|expires|expiry|exp|ttl|enabled|active|ok|success|items|data|results|records|entries|total|count|cursor|next_cursor)$|_(?:id|ids|at|by|slug|key)$/, snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase()
+/** 'strong' = allowlisted grant metadata carrying >= 1 role-template/grant/policy/handle key; null = any sensitive, session-token, free-form or unlisted field. */
+function grantMintShape(node: unknown, depth: number, key = ''): 'strong' | 'meta' | null {
+  if (node === null || node === undefined || typeof node === 'boolean' || typeof node === 'number') return 'meta'
+  if (typeof node === 'string') return /\s/.test(node.trim()) && !MINT_PROSE_KEY_RE.test(key) ? null : 'meta'
+  if (depth > 4 || typeof node !== 'object') return null; const arr = Array.isArray(node); let strong = false
+  for (const [k, v] of arr ? node.slice(0, 64).map(x => [key, x] as const) : Object.entries(node as Record<string, unknown>)) {
+    const nk = arr ? k : snakeKey(k), own = !arr && MINT_STRONG_KEY_RE.test(nk), sub = (arr || !(SENSITIVE_DATA_KEY_RE.test(k) || SESSION_TOK_RE.test(k.trim()) || !(own || MINT_META_KEY_RE.test(nk)))) ? grantMintShape(v, depth + 1, nk) : null
+    if (!sub) return null; strong ||= own || sub === 'strong'
+  }
+  return strong ? 'strong' : 'meta'
+}
+/** Intermediate role/scope/grant/policy-handle mint (or its readback/listing): 2xx POST/PUT/GET/HEAD whose payload is allowlisted grant metadata only. Terminal only when a DIFFERENT exchange consumes the grant. */
+export function isCapabilityOrGrantMintResponse(json: unknown, body?: string | null, status?: number | null, method?: string | null, route?: string | null): boolean {
+  const val = isOk(status) && /^(?:POST|PUT|GET|HEAD)$/i.test(normStr(method)) && !AUTH_ROUTE_SEG_RE.test(normRoute(route)) ? parseJsonOrBody(json, body ?? undefined) : undefined
+  return Boolean(val && typeof val === 'object') && grantMintShape(val, 0) === 'strong'
+}
+export type MintRecordLike = { json?: unknown; body?: string | null; status?: number | null; method?: string | null; route?: string | null; pathAndQuery?: string | null }
+const mintLeaves = (n: unknown, k: string, out: string[], d = 0): string[] => { if (d > 6 || out.length >= 256 || n === null || n === undefined) return out; if (typeof n !== 'object') { if (k && !isVolatileStateKey(k)) out.push(`${snakeKey(k)}=${String(n)}`); return out } for (const [ck, v] of Array.isArray(n) ? n.slice(0, 16).map(x => [k, x] as const) : Object.entries(n as Record<string, unknown>)) mintLeaves(v, ck, out, d + 1); return out }, mintLeafPairs = (r: MintRecordLike): string[] => mintLeaves(parseJsonOrBody(r.json, r.body ?? undefined), '', [])
+/** 2xx read whose every non-volatile leaf re-exposes a DIFFERENT cited capability/grant mint's own record (readback or listing of the minted handle itself — no new data). */
+export function isCapabilityMintReadback(rb: MintRecordLike, mints: Iterable<MintRecordLike | undefined>): boolean {
+  const pairs = isOk(rb.status) && isReadMethodStr(rb.method) ? mintLeafPairs(rb) : []
+  return pairs.length > 0 && [...mints].some(m => Boolean(m && m !== rb && /^(?:POST|PUT)$/i.test(normStr(m.method)) && isCapabilityOrGrantMintResponse(m.json, m.body, m.status, m.method, m.route ?? m.pathAndQuery)) && pairs.every(p => mintLeafPairs(m!).includes(p)))
+}
 
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim() : '')
 const normKey = (v: string | null | undefined): string => normStr(v).toLowerCase()
@@ -345,11 +365,7 @@ const CONTRACT_PRIMITIVE: ReadonlyMap<string, UniversalEvidencePrimitive> = new 
 ])
 const AUTH_BOUNDARY_CLASS_RE = /^(?:auth_bypass|authentication_bypass|broken_auth|auth_protocol|jwt|jwt_forgery|token_forgery|oauth|sso|session_fixation|stale_privilege_use)$/
 
-/**
- * Resolve any legacy family name, sub-mode, equation, canonical vuln class, or primitive name to its
- * universal evidence primitive. Unknown labels fall back to `causal_dag` (generic host assertions over
- * the signed transcript DAG), never to a weaker primitive.
- */
+/** Resolve any legacy family name, sub-mode, equation, canonical vuln class, or primitive name to its universal evidence primitive. Unknown labels fall back to `causal_dag` (generic host assertions over the signed transcript DAG), never to a weaker primitive. */
 export function resolveUniversalPrimitive(vulnClassOrFamily: string): UniversalEvidencePrimitive {
   const norm = typeof vulnClassOrFamily === 'string' ? vulnClassOrFamily.trim().toLowerCase().replace(/[\s-]+/g, '_') : ''
   if (!norm) return P_DAG
@@ -847,11 +863,7 @@ function mintedSession(e: HydratableEntry): { respTenant: string; reqTenant: str
 /** Singleton identity/health read (no dynamic segment, non-collection, no sensitive keys): never compromise provenance. */
 const isSelfServiceRead = (e: HydratableEntry): boolean => { const sh = scanPayloadShape(guardJson(e)); return stepReadsState(e.step) && !normalizeGuardPath(e.step.route ?? e.step.pathAndQuery).split('/').some(seg => DYNAMIC_SEG_RE.test(seg)) && !sh.hasArray && !sh.hasSensitive }
 const hasDeniedControlFor = (t: HydratableEntry, ids: readonly string[] | undefined, byId: ReadonlyMap<string, HydratableEntry> | undefined): boolean => { const fam = routeFamily(t.step.route ?? t.step.pathAndQuery); return Boolean(fam && ids?.some(id => { const c = byId?.get(id); return Boolean(c && c.exchangeId !== t.exchangeId && c.step.arm === 'control' && isDenied(c.step.status) && c.step.method.toUpperCase() === t.step.method.toUpperCase() && routeFamily(c.step.route ?? c.step.pathAndQuery) === fam) })) }
-/**
- * A boundary flip achieved with a credential the principal minted for its OWN tenant is legitimate capability
- * acquisition unless the minting operation itself was denied under a clean control, a substantive upstream
- * leak/compromise hop precedes it, foreign-tenant data is exposed, or (terminal mint) a verified tier escalation.
- */
+/** A boundary flip achieved with a credential the principal minted for its OWN tenant is legitimate capability acquisition unless the minting operation itself was denied under a clean control, a substantive upstream leak/compromise hop precedes it, foreign-tenant data is exposed, or (terminal mint) a verified tier escalation. */
 function selfMintedCapabilityError(p: OwnScopeGuardParams, own: ReadonlySet<string>, ownOrgScoped: boolean): string | null {
   const term = p.termEx!, upstream = p.upstreamEntries ?? [], substantiveUpstream = upstream.some(u => !mintedSession(u) && !isSelfServiceRead(u))
   const ownMint = (m: { respTenant: string; reqTenant: string; verifiedFalse: boolean }) => { const t = m.respTenant || m.reqTenant; return m.verifiedFalse || !(t && own.size > 0 && !matchesAnyOwnTenant(t, own)) }
@@ -869,11 +881,7 @@ export interface OwnScopeGuardParams {
   hasTermDerivedCrypto: boolean; hasVerifiedTermStateTransition: boolean; hasVerifiedTermValueBinding: boolean
   hopCount?: number; upstreamEntries?: readonly HydratableEntry[]; preChainControlIds?: readonly string[]; entriesById?: ReadonlyMap<string, HydratableEntry>
 }
-/**
- * access_differential own-scope guard: rejects own-tenant directory/collection reads, reflected-only
- * tenant reads, plain self-service collection creates, and own-org business_logic without an explicit
- * delta, unless a v8/primitive oracle or a post-mutation readback already proved out-of-scope impact.
- */
+/** access_differential own-scope guard: rejects own-tenant directory/collection reads, reflected-only tenant reads, plain self-service collection creates, and own-org business_logic without an explicit delta, unless a v8/primitive oracle or a post-mutation readback already proved out-of-scope impact. */
 export function evaluateOwnScopeTerminalGuard(p: OwnScopeGuardParams): string | null {
   if (p.hasV8Oracle || !p.termEx) return null
   const isAccessOrLogic = (p.contract === 'access_control' && !ACCESS_CONTRACT_EXEMPT_RE.test(p.normCls)) || AUTH_OR_LOGIC_CLASS_RE.test(p.normCls)
@@ -936,10 +944,7 @@ export interface SignatureProvenanceGuardParams {
   /** A primitive crypto oracle (cryptographic_scope_replay) already verified the in-transcript minting exchange. */
   hostVerifiedCryptoOracle?: boolean
 }
-/**
- * causal_dag provenance: a 1-hop (`hops < 2`, no verified edge) terminal carrying a signature carrier
- * (or claiming a signature-forgery class) must prove in-DAG emitter/crypto provenance; otherwise fail closed.
- */
+/** causal_dag provenance: a 1-hop (`hops < 2`, no verified edge) terminal carrying a signature carrier (or claiming a signature-forgery class) must prove in-DAG emitter/crypto provenance; otherwise fail closed. */
 export function evaluateSignatureProvenanceGuard(p: SignatureProvenanceGuardParams): string | null {
   const term = p.termEx
   if (p.singleHopProofOk || p.hopCount >= 2 || p.verifiedEdgeCount > 0 || !term) return null
@@ -1036,10 +1041,7 @@ function mutationLogicalEntityId(fromEx: HydratableEntry, fromHopEntityId: strin
   return [...segs].reverse().find(s => DYNAMIC_SEG_RE.test(s)) ?? `actor:${actorKey}`
 }
 export interface AblationSelectionHelpers<T> { normRouteFam: (p: string | null | undefined, eid?: string) => string; sameCredIdentity: (a: T, b: T) => boolean; isLoginCap: (cap: string) => boolean; canonicalNonAuthQuery: (p: string | null | undefined) => string }
-/**
- * Host-completed `state_transition_binding` for an entity-less terminal read: a succeeding same-actor
- * privilege-payload mutation preceded by a clean denied control (same route/query/credential) on the read.
- */
+/** Host-completed `state_transition_binding` for an entity-less terminal read: a succeeding same-actor privilege-payload mutation preceded by a clean denied control (same route/query/credential) on the read. */
 export function resolveEntityLessReadStateTransition<T extends GuardChronoEntry>(params: AblationSelectionHelpers<T> & { fromEx: T; fromHopEntityId?: string; toEx: T; isTerminalTo: boolean; allEntries: readonly T[]; pairExIds: ReadonlySet<string>; allHopExIds: ReadonlySet<string>; preCtrlIds: ReadonlySet<string>; probeActorOf: (e: T) => string | null }): { entityId: string; ablationExchangeId: string } | null {
   const { fromEx, toEx, normRouteFam, canonicalNonAuthQuery } = params
   if (!params.isTerminalTo || !stepReadsState(toEx.step) || toEx.entityId?.trim()) return null
@@ -1058,11 +1060,7 @@ export function resolveEntityLessReadStateTransition<T extends GuardChronoEntry>
   const chosen = cands.find(c => params.preCtrlIds.has(c.exchangeId)) ?? cands[0]
   return chosen ? { entityId: mutationLogicalEntityId(fromEx, params.fromHopEntityId, toActor), ablationExchangeId: chosen.exchangeId } : null
 }
-/**
- * Earliest clean pre-mutation denied control (`401`/`403`/`404`) when a `state_transition_binding` cited a
- * post-mutation `2xx` control. Never a `2xx`, never an anonymous `401` on an authenticated route, and a real
- * succeeding mutation must sit between the clean denial and the cited `2xx` exchange.
- */
+/** Earliest clean pre-mutation denied control (`401`/`403`/`404`) when a `state_transition_binding` cited a post-mutation `2xx` control. Never a `2xx`, never an anonymous `401` on an authenticated route, and a real succeeding mutation must sit between the clean denial and the cited `2xx` exchange. */
 export function findPreMutationDeniedControl<T extends GuardChronoEntry>(params: AblationSelectionHelpers<T> & { citedTwoXx: T; mutationEx: T; toEx: T; entityId?: string; entriesById: ReadonlyMap<string, T>; excludedIds: ReadonlySet<string>; toUsesNewCap: boolean }): T | null {
   const { citedTwoXx, mutationEx, toEx, entityId, normRouteFam, canonicalNonAuthQuery } = params
   if (stepReadsState(mutationEx.step) || (typeof mutationEx.step.status === 'number' && !isOk(mutationEx.step.status))) return null
@@ -1196,17 +1194,22 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): V8Or
   // Time boundary core: post-revocation denied primary (control) vs. accepted secondary (variant).
   const d = evaluateUniversalPrimitive('access_differential', { control: prim, variant: sec, controlPrincipal: 'any', requireChronology: true, protectedDataObserved: input.elevatedRoleGranted === true, verifySignature: input.verifySignature, labels: { control: 'primary_denied_check', variant: 'secondary_success' } })
   if (!d.satisfied && d.reason === 'variant_precedes_control') return denyVia(f, d, TEMPORAL_REASONS, sub)
-  // Capability provenance: primary and secondary must be the SAME credential / principal lineage.
-  const handle = normStr(input.credentialHandle), actor = normStr(input.actorId)
-  const pHandle = normStr(prim.capabilityHandle), sHandle = normStr(sec.capabilityHandle), pActor = normStr(prim.actorId), sActor = normStr(sec.actorId)
-  if (handle && ((pHandle && pHandle !== handle) || (sHandle && sHandle !== handle))) return deny(f, 'credential_handle_mismatch', sub)
-  const boundByHandle = Boolean(handle && pHandle === handle && sHandle === handle)
-  const boundByActor = Boolean(actor && pActor === actor && sActor === actor && (!pHandle || !sHandle || pHandle === sHandle))
-  if (!boundByHandle && !boundByActor) return deny(f, 'unlinked_primary_and_secondary_principal', sub)
-  const pRoute = normRoute(prim.route), sRoute = normRoute(sec.route)
-  if (input.primarySurface === input.secondarySurface && (!pRoute || !sRoute || pRoute === sRoute)) return deny(f, 'secondary_surface_not_distinct_from_primary', sub)
+  // Capability provenance: SAME credential / principal lineage — or, on the SAME surface, the SAME principal's stale pre-revocation credential generation (variant) outliving a distinct denied generation (control).
+  const handle = normStr(input.credentialHandle), actor = normStr(input.actorId), pHandle = normStr(prim.capabilityHandle), sHandle = normStr(sec.capabilityHandle), pActor = normStr(prim.actorId), sActor = normStr(sec.actorId)
+  const pRoute = normRoute(prim.route), sRoute = normRoute(sec.route), sameSurface = input.primarySurface === input.secondarySurface && (!pRoute || !sRoute || pRoute === sRoute), staleGen = sameSurface && isStaleCredentialGenerationSplit(input, actor)
+  if (handle && !staleGen && ((pHandle && pHandle !== handle) || (sHandle && sHandle !== handle))) return deny(f, 'credential_handle_mismatch', sub)
+  const boundByHandle = Boolean(handle && pHandle === handle && sHandle === handle), boundByActor = Boolean(actor && pActor === actor && sActor === actor && (!pHandle || !sHandle || pHandle === sHandle))
+  if (!boundByHandle && !boundByActor && !staleGen) return deny(f, 'unlinked_primary_and_secondary_principal', sub)
+  if (sameSurface && !staleGen) return deny(f, 'secondary_surface_not_distinct_from_primary', sub)
   if (!d.satisfied) return denyVia(f, d, TEMPORAL_REASONS, sub)
-  return ok(f, sub, 'revoked_credential_accepted_on_secondary_surface', { credentialKind: sub, primarySurface: input.primarySurface, secondarySurface: input.secondarySurface, revocationEventId: rev.id, primaryDeniedId: prim.id, secondarySuccessId: sec.id, boundBy: boundByHandle ? 'capability_handle' : 'actor_id' })
+  return ok(f, sub, staleGen ? 'stale_credential_generation_accepted_after_revocation' : 'revoked_credential_accepted_on_secondary_surface', { credentialKind: sub, primarySurface: input.primarySurface, secondarySurface: input.secondarySurface, revocationEventId: rev.id, primaryDeniedId: prim.id, secondarySuccessId: sec.id, boundBy: staleGen ? 'actor_id_credential_generation' : boundByHandle ? 'capability_handle' : 'actor_id' })
+}
+const CRED_HEADER_RE = /^(?:authorization|cookie|x-api-key|x-auth-token|x-access-token)$/i, credentialGeneration = (r: HostSignedRecord | undefined): string => normStr(r?.capabilityHandle) || Object.entries(r?.requestHeaders ?? {}).filter(([k, v]) => CRED_HEADER_RE.test(k.trim()) && normStr(v)).map(([k, v]) => `${k.trim().toLowerCase()}:${normStr(v)}`).sort().join('|')
+/** Same-surface stale-vs-active split: SAME host-attributed principal on baseline/control/variant, a pre-revocation baseline issued with the variant's credential generation, a DISTINCT denied control generation, and revocation bound to that principal, the stale credential, or the exact entity both checks hit. */
+function isStaleCredentialGenerationSplit(input: TemporalRevocationInput, actor: string): boolean {
+  const { revocationEvent: rev, primaryDeniedCheck: prim, secondarySuccess: sec, preRevocationBaseline: base } = input, pGen = credentialGeneration(prim), sGen = credentialGeneration(sec), revKey = normStr(rev.entityId), handle = normStr(input.credentialHandle)
+  if (!actor || !base || !pGen || !sGen || pGen === sGen || credentialGeneration(base) !== sGen || (handle && handle !== normStr(sec.capabilityHandle))) return false
+  return [prim, sec, base].every(r => normStr(r.actorId) === actor) && Boolean(revKey) && (revKey === actor || revKey === normStr(sec.capabilityHandle) || (revKey === normStr(prim.entityId) && revKey === normStr(sec.entityId)))
 }
 
 /* economic_conservation → state_delta_and_conservation (4 legacy equations become operand mappings onto one invariant). */
@@ -1366,10 +1369,7 @@ export interface CrossSurfacePivotInput extends WithVerifier {
   preChainControlDenied: HostSignedRecord; controlKind?: 'authz_denied' | 'unreachable_internal'; hops: readonly CrossSurfaceHop[]
   terminalImpact: { kind: 'privileged_read' | 'privileged_mutation' | 'credential_capture' | 'internal_secret_exfil' | 'privilege_escalation'; verified: boolean; impactDigest: string; postImpactReadback?: HostSignedRecord }
 }
-/**
- * @deprecated Cross-surface pivot verification is owned directly by the `CompositeProofReceipt` DAG
- * (`causal_dag`: `surfaces.size >= 2` over verified causal edges). Standalone calls outside the DAG fail closed.
- */
+/** @deprecated Cross-surface pivot verification is owned directly by the `CompositeProofReceipt` DAG (`causal_dag`: `surfaces.size >= 2` over verified causal edges). Standalone calls outside the DAG fail closed. */
 export function evaluateCrossSurfacePivot(input: CrossSurfacePivotInput): V8OracleDecision {
   const f: V8OracleFamily = 'cross_surface_pivot'
   const sub = input?.terminalImpact?.kind

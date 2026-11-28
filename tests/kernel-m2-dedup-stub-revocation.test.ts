@@ -1,0 +1,418 @@
+// @kernel @fixes R3-05
+/**
+ * Stream M2 — shared-mint-root dedup + capability/grant mint stub readback guard + same-route temporal
+ * revocation differential. Pure behavioral assertions over exported kernel entry points (no source-text checks):
+ *  1. `matchSharedMintRootDownstreamRead` / `resolveCompositeSupersessionMatch`: a downstream read-only composite
+ *     collapses into a state-mutating composite of the same root mint only when all 7 guards hold.
+ *  2. A role/scope/grant/policy-handle mint plus a readback (or listing) of that same handle never clears
+ *     `terminal_impact_unproven` (composite receipt + proof receipt paths); a DIFFERENT downstream exchange that
+ *     consumes the grant and discloses substantive foreign-tenant data still confirms.
+ *  3. `evaluateTemporalRevocation`: a same-route, same-principal stale-vs-active credential generation split
+ *     confirms; replaying one generation (or missing evidence) stays rejected; distinct-surface behavior is unchanged.
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  signHostRecord,
+  verifyCompositeReceipt,
+  type CompositeProofReceipt,
+  type CompositeReceiptVerification,
+  type CompositeVerifyOptions,
+  type HostTranscriptEntry,
+} from '../src/server/composite-receipt.ts'
+import {
+  matchSharedMintRootDownstreamRead,
+  resolveCompositeSupersessionMatch,
+  type UpstreamSupersessionEndpointLike,
+} from '../src/server/composite-chain-dedup.ts'
+import { isPureJobOrHandleStubChain, verifyReceipt, type ProofReceipt, type ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
+import {
+  evaluateTemporalRevocation,
+  isCapabilityMintReadback,
+  isCapabilityOrGrantMintResponse,
+  isJobOrHandleStub,
+  type HostSignedRecord,
+  type TemporalRevocationInput,
+} from '../src/server/v8-oracle-families.ts'
+import type { ImpactStep } from '../src/server/oracle-invariants.ts'
+import '../src/server/terminal-oracle-registry.ts'
+
+// ---------------------------------------------------------------------------------------------
+// 1. Shared-mint-root read-vs-mutation dedup (7 guards)
+// ---------------------------------------------------------------------------------------------
+
+type RawReceipt = Parameters<typeof matchSharedMintRootDownstreamRead>[0]['incomingReceipt']
+interface HopDef { method: string; path: string; mints?: boolean; entityId?: string }
+interface ChainOpts { handle?: string; digest?: string }
+const ROOT_DIGEST = 'a'.repeat(64)
+
+/** >=2-hop raw composite: every minting hop sources a value_binding edge (root-hop handle/digest) into the next hop. */
+function chain(origin: string, hops: HopDef[], cls: string, opts: ChainOpts = {}): RawReceipt {
+  return {
+    chainId: `m2-${cls}-${hops.map(h => h.method).join('-')}`, terminalVulnClass: cls, replayMode: 'fresh_clean_replay',
+    hops: hops.map((h, i) => ({
+      hopId: `hop_${i + 1}`, target: { origin, method: h.method, pathAndQuery: h.path }, exchangeIds: [`ex_${i + 1}`],
+      producedCapabilities: h.mints ? [`cap:hop_${i + 1}:grant`] : [], ...(h.entityId ? { entityId: h.entityId } : {}),
+    })),
+    causalEdges: hops.slice(0, -1).flatMap((h, i) => h.mints
+      ? [{ kind: 'value_binding', fromHopId: `hop_${i + 1}`, toHopId: `hop_${i + 2}`, capabilityHandle: opts.handle ?? `cap:hop_${i + 1}:grant`, ...(opts.digest ? { valueDigest: opts.digest } : {}) }]
+      : []),
+    terminalImpact: { terminalHopId: `hop_${hops.length}` },
+  } as unknown as RawReceipt
+}
+const exactMatch = (a: UpstreamSupersessionEndpointLike, b: UpstreamSupersessionEndpointLike) => a.origin === b.origin && a.method === b.method && a.normalizedEndpoint === b.normalizedEndpoint
+const ALIAS_A = 'http://app:4800', ALIAS_B = 'http://127.0.0.1:4800'
+const MINT: HopDef = { method: 'POST', path: '/api/v1/access/grants', mints: true, entityId: 'grant-41' }
+const readChain = (o: ChainOpts = {}, cls = 'bola', root: HopDef = MINT, origin = ALIAS_B) =>
+  chain(origin, [root, { method: 'GET', path: '/api/v1/profile' }, { method: 'GET', path: '/api/v1/records/rec-9/history' }], cls, o)
+const mutChain = (o: ChainOpts = {}, cls = 'privilege_escalation', root: HopDef = MINT, origin = ALIAS_A) =>
+  chain(origin, [root, { method: 'PATCH', path: '/api/v1/members/mem-4/role' }], cls, o)
+
+function dedup(incoming: RawReceipt, incomingOrigin: string, earlier: RawReceipt, earlierOrigin: string, extra: { incomingOracleFamily?: string; earlierCwe?: string } = {}) {
+  return matchSharedMintRootDownstreamRead({ incomingReceipt: incoming, incomingOrigin, earlierCompReceipt: earlier, earlierOrigin, ...extra })
+}
+function resolve(incoming: RawReceipt, incomingOrigin: string, earlier: RawReceipt, earlierOrigin: string) {
+  return resolveCompositeSupersessionMatch({ incomingReceipt: incoming, incomingOrigin, incomingUpstreamNonGeneric: [], earlierCompReceipt: earlier, earlierOrigin, earlierEndpoints: [], endpointsMatchExact: exactMatch })
+}
+
+test('M2-1a: a deeper read-only composite collapses into a shallower mutating composite sharing the exact root mint (mutating always wins)', () => {
+  const read = readChain(), mut = mutChain()
+  const fwd = resolve(mut, ALIAS_A, read, ALIAS_B)
+  assert.equal(fwd.direction, 'incoming_supersedes_earlier', 'incoming mutating composite supersedes the earlier read')
+  assert.equal(fwd.sameTerminal, false)
+  assert.equal(fwd.sharedMintRoot, true)
+  assert.equal(fwd.matched.length, 1)
+  assert.equal(fwd.matched[0]!.method, 'GET', 'the superseded side is the read terminal')
+
+  const rev = resolve(read, ALIAS_B, mut, ALIAS_A)
+  assert.equal(rev.direction, 'earlier_supersedes_incoming', 'a later read never supersedes the earlier mutating composite, regardless of hop depth')
+  assert.equal(rev.sharedMintRoot, true)
+  assert.equal(rev.sameTerminal, false)
+
+  for (const evidence of [{ digest: ROOT_DIGEST }, { handle: 'cap:hop_1:shared_grant' }] as ChainOpts[]) {
+    const noEntity: HopDef = { ...MINT, entityId: undefined }
+    assert.equal(dedup(mutChain(evidence, 'bfla', noEntity), ALIAS_A, readChain(evidence, 'cross_tenant_read', noEntity), ALIAS_B).direction, 'incoming_supersedes_earlier', `shared root evidence ${Object.keys(evidence)[0]} qualifies`)
+  }
+})
+
+test('M2-1b guard 1: fewer than 2 hops on either side or non-equivalent terminal origins never collapse', () => {
+  const single = chain(ALIAS_B, [{ method: 'GET', path: '/api/v1/records/rec-9/history' }], 'bola')
+  assert.equal(dedup(mutChain(), ALIAS_A, single, ALIAS_B).direction, 'none')
+  assert.equal(dedup(single, ALIAS_B, mutChain(), ALIAS_A).direction, 'none')
+  const otherPort = readChain({}, 'bola', MINT, 'http://127.0.0.1:4801')
+  assert.equal(dedup(mutChain(), ALIAS_A, otherPort, 'http://127.0.0.1:4801').direction, 'none', 'distinct ports never alias')
+  const otherHost = readChain({}, 'bola', MINT, 'https://b.example.com')
+  assert.equal(dedup(mutChain({}, 'bola', MINT, 'https://a.example.com'), 'https://a.example.com', otherHost, 'https://b.example.com').direction, 'none', 'distinct public hosts never alias')
+  assert.equal(resolve(mutChain(), ALIAS_A, otherPort, 'http://127.0.0.1:4801').sharedMintRoot, undefined)
+})
+
+test('M2-1c guard 2: both reads or both mutating never collapse through the shared-mint-root matcher', () => {
+  const readB = chain(ALIAS_A, [MINT, { method: 'HEAD', path: '/api/v1/records/rec-9/export' }], 'bola')
+  assert.equal(dedup(readB, ALIAS_A, readChain(), ALIAS_B).direction, 'none', 'read vs read')
+  const mutB = chain(ALIAS_B, [MINT, { method: 'DELETE', path: '/api/v1/records/rec-9' }], 'bola')
+  assert.equal(dedup(mutChain(), ALIAS_A, mutB, ALIAS_B).direction, 'none', 'mutate vs mutate')
+  assert.equal(resolve(mutChain(), ALIAS_A, mutB, ALIAS_B).sharedMintRoot, undefined)
+})
+
+test('M2-1d guard 3: sharing only an intermediate/later mint hop is a distinct root cause', () => {
+  const otherRoot: HopDef = { method: 'POST', path: '/api/v1/workspaces', mints: true, entityId: 'ws-2' }
+  const readWithEarlierRoot = chain(ALIAS_B, [otherRoot, MINT, { method: 'GET', path: '/api/v1/records/rec-9/history' }], 'bola')
+  assert.equal(dedup(mutChain(), ALIAS_A, readWithEarlierRoot, ALIAS_B).direction, 'none', 'shared intermediate grant mint only')
+  const sameMethodOtherTemplate: HopDef = { method: 'POST', path: '/api/v1/access/policies', mints: true, entityId: 'grant-41' }
+  assert.equal(dedup(mutChain({}, 'bola', sameMethodOtherTemplate), ALIAS_A, readChain(), ALIAS_B).direction, 'none', 'different root template')
+  const putRoot: HopDef = { ...MINT, method: 'PUT' }
+  assert.equal(dedup(mutChain({}, 'bola', putRoot), ALIAS_A, readChain(), ALIAS_B).direction, 'none', 'different root method')
+})
+
+test('M2-1e guard 4: missing or conflicting shared root evidence never collapses', () => {
+  const g1: HopDef = { method: 'POST', path: '/api/v1/access/grants/grant-1/clone', mints: true, entityId: 'grant-1' }
+  const g2: HopDef = { method: 'POST', path: '/api/v1/access/grants/grant-2/clone', mints: true, entityId: 'grant-2' }
+  assert.equal(dedup(mutChain({ handle: 'cap:hop_1:grant' }, 'bola', g1), ALIAS_A, readChain({ handle: 'cap:hop_1:grant' }, 'bola', g2), ALIAS_B).direction, 'none', 'distinct root entityIds')
+  const noEnt1: HopDef = { ...g1, entityId: undefined }, noEnt2: HopDef = { ...g2, entityId: undefined }
+  assert.equal(dedup(mutChain({}, 'bola', noEnt1), ALIAS_A, readChain({}, 'bola', noEnt2), ALIAS_B).direction, 'none', 'a shared handle LABEL on distinct concrete root targets is not shared root evidence')
+  assert.equal(dedup(mutChain({ digest: ROOT_DIGEST }, 'bola', noEnt1), ALIAS_A, readChain({ digest: 'b'.repeat(64) }, 'bola', noEnt2), ALIAS_B).direction, 'none', 'different root digests')
+  const bare: HopDef = { method: 'POST', path: '/api/v1/access/grants', mints: true }
+  const noEdgeRead = chain(ALIAS_B, [bare, { method: 'GET', path: '/api/v1/records/rec-9/history' }], 'bola')
+  ;(noEdgeRead as { causalEdges: unknown[] }).causalEdges = []
+  assert.equal(dedup(mutChain({}, 'bola', bare), ALIAS_A, noEdgeRead, ALIAS_B).direction, 'none', 'no root entityId and no root-sourced binding')
+})
+
+test('M2-1f guard 5: a generic shared login/auth/utility root never makes two findings one root cause', () => {
+  const login: HopDef = { method: 'POST', path: '/api/v1/auth/login', mints: true, entityId: 'sess-1' }
+  const read = chain(ALIAS_B, [login, { method: 'GET', path: '/api/v1/records/rec-9' }], 'bola')
+  const mut = chain(ALIAS_A, [login, { method: 'DELETE', path: '/api/v1/records/rec-9' }], 'bola')
+  assert.equal(dedup(mut, ALIAS_A, read, ALIAS_B).direction, 'none')
+  assert.equal(resolve(mut, ALIAS_A, read, ALIAS_B).sharedMintRoot, undefined)
+})
+
+test('M2-1g guard 6: injection / XSS / SSRF / economic divergence on either terminal never collapses', () => {
+  for (const cls of ['sqli', 'xss', 'ssrf', 'economic_conservation']) {
+    assert.equal(dedup(mutChain({}, cls), ALIAS_A, readChain(), ALIAS_B).direction, 'none', `incoming ${cls}`)
+    assert.equal(dedup(mutChain(), ALIAS_A, readChain({}, cls), ALIAS_B).direction, 'none', `earlier ${cls}`)
+  }
+  assert.equal(dedup(mutChain(), ALIAS_A, readChain(), ALIAS_B, { incomingOracleFamily: 'economic_conservation' }).direction, 'none', 'economic oracle family')
+  assert.equal(dedup(mutChain(), ALIAS_A, readChain(), ALIAS_B, { earlierCwe: 'CWE-89' }).direction, 'none', 'concrete injection CWE on the earlier finding')
+  assert.equal(dedup(mutChain(), ALIAS_A, readChain(), ALIAS_B, { earlierCwe: 'CWE-639' }).direction, 'incoming_supersedes_earlier', 'authz CWE stays compatible')
+})
+
+// ---------------------------------------------------------------------------------------------
+// 2. Capability / role-grant mint stub readback guard
+// ---------------------------------------------------------------------------------------------
+
+const ORIGIN = 'https://api.example.test'
+const KEY = 'm2-mint-stub-revocation-signing-key-0123456789abcdef'
+interface PersonaSpec { handle: string; role: 'admin' | 'owner' | 'member' | 'viewer'; tenant: string; label: string }
+const MEMBER_A: PersonaSpec = { handle: 'member_a', role: 'member', tenant: 'tenant-a', label: 'member (tenant-a)' }
+const GRANT_HANDLE = 'rth_Q7zP3LwX9vRk2NcT'
+const CAP = `cap:hop_1:${GRANT_HANDLE}`
+const GRANT_RECORD = { id: 'rt-9001', roleTemplate: 'admin', inheritedRole: 'owner', scopes: ['records:read', 'records:write'], tenantId: 'tenant-b', autoRelease: false, handle: GRANT_HANDLE }
+const FOREIGN_RECORD = { id: 'rec-77', tenantId: 'tenant-b', title: 'Board compensation memo', content: 'confidential tenant-b planning notes' }
+
+let clock = 1_000
+function entry(id: string, arm: ImpactStep['arm'], method: string, status: number, pathAndQuery: string, persona: PersonaSpec | null, json: unknown, extra: Partial<HostTranscriptEntry> = {}): HostTranscriptEntry {
+  clock += 100
+  const step: ImpactStep = {
+    id, arm, method, status, route: pathAndQuery.split('?')[0] ?? '/', pathAndQuery,
+    actor: persona ? { handle: persona.handle, role: persona.role, tenant: persona.tenant, auth: 'bearer', sameSite: null } : { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: null },
+    json, body: JSON.stringify(json),
+    requestHeaders: persona ? { authorization: `Bearer tok-${persona.handle}` } : {}, responseHeaders: { 'content-type': 'application/json' },
+  }
+  const base: HostTranscriptEntry = { exchangeId: id, seq: clock, origin: ORIGIN, timestampMs: clock, cleanSession: true, step, actorPersona: persona?.handle ?? null, actorRoleLabel: persona?.label ?? null, ...extra }
+  return { ...base, hostSignature: signHostRecord(base, KEY) }
+}
+type HopSpec = { hopId: string; ex: HostTranscriptEntry; produced?: string[]; consumed?: string[] }
+function receiptOf(chainId: string, cls: string, hops: HopSpec[], edges: CompositeProofReceipt['causalEdges'], ctrlIds: string[], extra: Partial<CompositeProofReceipt['terminalImpact']> = {}): CompositeProofReceipt {
+  const term = hops[hops.length - 1]!
+  return {
+    chainId, terminalVulnClass: cls, replayMode: 'fresh_clean_replay',
+    hops: hops.map(h => ({
+      hopId: h.hopId, surface: 'http' as const, target: { origin: ORIGIN, method: h.ex.step.method, pathAndQuery: h.ex.step.pathAndQuery! },
+      exchangeIds: [h.ex.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: `hop ${h.hopId}`,
+      producedCapabilities: h.produced ?? [], consumedCapabilities: h.consumed ?? [],
+    })),
+    causalEdges: edges,
+    terminalImpact: {
+      terminalHopId: term.hopId, terminalExchangeId: term.ex.exchangeId,
+      claimedImpact: 'Terminal hop reads or mutates a resource beyond the attacker identity scope.',
+      summary: 'Terminal hop reads or mutates a resource beyond the attacker identity scope.',
+      preChainControlExchangeIds: ctrlIds, postChainReadbackExchangeIds: [], ...extra,
+    },
+  }
+}
+const verify = (r: CompositeProofReceipt, entries: HostTranscriptEntry[], opts: CompositeVerifyOptions = {}): CompositeReceiptVerification =>
+  verifyCompositeReceipt(r, { entries }, { signingKey: KEY, ...opts })
+const capEdge = (): CompositeProofReceipt['causalEdges'] => [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: CAP }]
+
+/** Mint a grant handle in hop 1, then hop 2 hits `termPath` with that handle (readback vs. consumption on a different target). */
+function mintThenTerminal(cls: string, termPath: string, termJson: unknown) {
+  clock = 1_000
+  const ctl = entry('m-ctl', 'control', 'GET', 403, termPath, MEMBER_A, { error: 'forbidden' })
+  const mint = entry('m-mint', 'probe', 'POST', 201, '/api/v1/access/role-templates', MEMBER_A, { template: GRANT_RECORD }, { emittedCapabilities: [CAP] })
+  const term = entry('m-term', 'probe', 'GET', 200, termPath, MEMBER_A, termJson, { consumedCapabilities: [CAP] })
+  const receipt = receiptOf(`m2-mint-${cls}-${termPath}`, cls, [{ hopId: 'hop_1', ex: mint, produced: [CAP] }, { hopId: 'hop_2', ex: term, consumed: [CAP] }], capEdge(), [ctl.exchangeId])
+  return { receipt, entries: [ctl, mint, term] }
+}
+const STUB_CLASSES = ['bola', 'bfla', 'privilege_escalation', 'cross_tenant_read']
+
+test('M2-2a: the shared mint detector flags wrapped/direct grant metadata and its listings, never substantive or session payloads', () => {
+  assert.equal(isCapabilityOrGrantMintResponse({ template: GRANT_RECORD }, undefined, 201, 'POST', '/api/v1/access/role-templates'), true)
+  assert.equal(isCapabilityOrGrantMintResponse(undefined, JSON.stringify(GRANT_RECORD), 200, 'GET', '/api/v1/access/role-templates/rt-9001'), true)
+  assert.equal(isCapabilityOrGrantMintResponse({ items: [GRANT_RECORD] }, undefined, 200, 'GET', '/api/v1/access/role-templates'), true)
+  assert.equal(isCapabilityOrGrantMintResponse({ grantId: 'g-1', scopes: ['read'], expiresAt: 1_800_000_000 }, undefined, 201, 'POST', '/api/v1/delegations'), true)
+  assert.equal(isJobOrHandleStub({ template: GRANT_RECORD }, undefined, 201, 'POST', '/api/v1/access/role-templates'), true, 'wired into the shared stub detector')
+  // Never a mint: sensitive / free-form / unlisted fields, session tokens, auth routes, non-2xx, PATCH/DELETE, or plain role records.
+  assert.equal(isCapabilityOrGrantMintResponse({ ...GRANT_RECORD, apiKey: 'k-1' }, undefined, 201, 'POST', '/api/v1/access/role-templates'), false)
+  assert.equal(isCapabilityOrGrantMintResponse({ ...GRANT_RECORD, content: 'notes' }, undefined, 201, 'POST', '/api/v1/access/role-templates'), false)
+  assert.equal(isCapabilityOrGrantMintResponse({ ...GRANT_RECORD, scopes: ['read all tenant records'] }, undefined, 201, 'POST', '/api/v1/access/role-templates'), false)
+  assert.equal(isCapabilityOrGrantMintResponse({ token: 'session-value-1', handle: 'h-1', role: 'admin' }, undefined, 200, 'POST', '/api/v1/access/grants'), false)
+  assert.equal(isCapabilityOrGrantMintResponse({ template: GRANT_RECORD }, undefined, 200, 'POST', '/api/v1/auth/session'), false)
+  assert.equal(isCapabilityOrGrantMintResponse({ template: GRANT_RECORD }, undefined, 403, 'POST', '/api/v1/access/role-templates'), false)
+  assert.equal(isCapabilityOrGrantMintResponse({ template: GRANT_RECORD }, undefined, 200, 'PATCH', '/api/v1/access/role-templates/rt-9001'), false)
+  assert.equal(isCapabilityOrGrantMintResponse({ id: 'mem-4', role: 'admin', scopes: ['admin'] }, undefined, 200, 'PUT', '/api/v1/members/mem-4'), false, 'a member role record is not a grant mint')
+  assert.equal(isCapabilityOrGrantMintResponse(FOREIGN_RECORD, undefined, 200, 'GET', '/api/v1/records/rec-77'), false)
+})
+
+test('M2-2b: a readback that re-exposes only the minted record is a stub; new substantive data is not', () => {
+  const mint = { json: { template: GRANT_RECORD }, status: 201, method: 'POST', route: '/api/v1/access/role-templates' }
+  const subset = { json: { id: 'rt-9001', scopes: ['records:read', 'records:write'], tenantId: 'tenant-b', updatedAt: '2026-11-28T10:00:00Z' }, status: 200, method: 'GET', route: '/api/v1/access/role-templates/rt-9001' }
+  assert.equal(isCapabilityMintReadback(subset, [mint]), true)
+  assert.equal(isCapabilityMintReadback({ ...subset, json: { ...subset.json, members: [{ email: 'lead@tenant-b.example' }] } }, [mint]), false, 'new disclosed fields are not a readback stub')
+  assert.equal(isCapabilityMintReadback(subset, [{ ...mint, method: 'GET' }]), false, 'only a POST/PUT mint qualifies')
+  assert.equal(isCapabilityMintReadback(subset, [{ ...mint, json: FOREIGN_RECORD }]), false, 'a non-mint upstream never qualifies')
+  assert.equal(isCapabilityMintReadback({ ...subset, method: 'POST' }, [mint]), false, 'only reads qualify')
+  assert.equal(isCapabilityMintReadback(mint, [mint]), false, 'a record is never its own readback')
+})
+
+test('M2-2c: composite path — mint + GET readback / listing of the same handle is rejected with terminal_impact_unproven', () => {
+  const readbacks: Array<[string, unknown]> = [
+    ['/api/v1/access/role-templates/rt-9001', { template: GRANT_RECORD }],
+    ['/api/v1/access/role-templates', { items: [GRANT_RECORD] }],
+    ['/api/v1/access/role-templates/rt-9001/summary', { id: 'rt-9001', scopes: ['records:read', 'records:write'], tenantId: 'tenant-b', updatedAt: '2026-11-28T10:00:00Z' }],
+  ]
+  for (const cls of STUB_CLASSES) {
+    for (const [path, json] of readbacks) {
+      const { receipt, entries } = mintThenTerminal(cls, path, json)
+      const res = verify(receipt, entries)
+      assert.equal(res.confirmed, false, `${cls} ${path}: grant readback must not confirm (${res.reason})`)
+      assert.equal(res.failedStage, 'terminal_impact')
+      assert.equal(res.rejectedBy, 'terminal_impact_unproven', `${cls} ${path}: ${res.reason}`)
+    }
+  }
+})
+
+test('M2-2d: composite path — mint as terminal with a post-chain readback of the same handle is rejected', () => {
+  for (const cls of STUB_CLASSES) {
+    clock = 1_000
+    const ctl = entry('t-ctl', 'control', 'POST', 403, '/api/v1/access/role-templates', MEMBER_A, { error: 'forbidden' })
+    const mint = entry('t-mint', 'probe', 'POST', 201, '/api/v1/access/role-templates', MEMBER_A, { template: GRANT_RECORD }, { emittedCapabilities: [CAP] })
+    const rb = entry('t-rb', 'probe', 'GET', 200, '/api/v1/access/role-templates/rt-9001', MEMBER_A, { id: 'rt-9001', scopes: ['records:read', 'records:write'], tenantId: 'tenant-b', updatedAt: '2026-11-28T10:00:00Z' })
+    // hop_1 is the clean denied control (partitioned out as a non-causal control hop); the mint is the terminal.
+    const receipt = receiptOf(`m2-mint-term-${cls}`, cls, [{ hopId: 'hop_1', ex: ctl }, { hopId: 'hop_2', ex: mint, produced: [CAP] }], [], [ctl.exchangeId], { postChainReadbackExchangeIds: [rb.exchangeId] })
+    const res = verify(receipt, [ctl, mint, rb])
+    assert.equal(res.confirmed, false, `${cls}: mint terminal + own readback must not confirm (${res.reason})`)
+    assert.equal(res.rejectedBy, 'terminal_impact_unproven', `${cls}: ${res.reason}`)
+  }
+})
+
+test('M2-2e: a DIFFERENT downstream exchange consuming the minted grant under a verified edge and disclosing foreign-tenant data still confirms', () => {
+  for (const cls of ['bola', 'cross_tenant_read']) {
+    const { receipt, entries } = mintThenTerminal(cls, '/api/v1/records/rec-77', FOREIGN_RECORD)
+    const res = verify(receipt, entries)
+    assert.equal(res.confirmed, true, `${cls}: grant consumption on a different target must confirm (${res.reason})`)
+    assert.equal(res.verifiedEdges.some(e => e.verified && e.kind === 'value_binding'), true)
+  }
+})
+
+test('M2-2f: non-mint substantive cross-tenant disclosure (no grant stub anywhere) still confirms', () => {
+  clock = 1_000
+  const cap = 'cap:hop_1:benign_nonce'
+  const ctl = entry('n-ctl', 'control', 'GET', 403, '/api/v1/records/rec-77', MEMBER_A, { error: 'forbidden' })
+  const h1 = entry('n-h1', 'probe', 'POST', 201, '/api/v1/records/rec-77/share', MEMBER_A, { id: 'share-3', shared: true, shareToken: 'q7Zp3LwX9vRk2NcT8hYb' }, { emittedCapabilities: [cap] })
+  const h2 = entry('n-h2', 'probe', 'GET', 200, '/api/v1/records/rec-77', MEMBER_A, FOREIGN_RECORD, { consumedCapabilities: [cap] })
+  const receipt = receiptOf('m2-non-mint-tp', 'bola', [{ hopId: 'hop_1', ex: h1, produced: [cap] }, { hopId: 'hop_2', ex: h2, consumed: [cap] }], [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }], [ctl.exchangeId])
+  const res = verify(receipt, [ctl, h1, h2])
+  assert.equal(res.confirmed, true, `substantive foreign-tenant disclosure must keep confirming (${res.reason})`)
+})
+
+/** Proof-receipt path: pre-mutation baseline, clean denied ablation, grant mint by the probe actor, then a listing readback. */
+function proofReceiptMint(readbackJson: unknown) {
+  const ownerB = { handle: 'owner_b', role: 'owner' as const, tenant: 'tenant-b', auth: 'bearer' as const, sameSite: null }
+  const dual = { handle: 'dual_member', role: 'member' as const, tenant: 'tenant-a', auth: 'bearer' as const, sameSite: null }
+  const memberA = { handle: 'member_a', role: 'member' as const, tenant: 'tenant-a', auth: 'bearer' as const, sameSite: null }
+  const path = '/v1/orgs/tenant-b/role-templates'
+  const e = (id: string, s: Omit<ImpactStep, 'id'>, ts: number, extra: Partial<HostTranscriptEntry> = {}): ReceiptTranscriptEntry =>
+    ({ exchangeId: id, step: { id, ...s } as ImpactStep, timestampMs: ts, actorPersona: s.actor.handle, cleanSession: true, ...extra } as ReceiptTranscriptEntry)
+  const entries = [
+    e('pre_rb', { arm: 'control', method: 'GET', status: 200, pathAndQuery: path, actor: ownerB, json: { items: [] } }, 400),
+    e('ctl', { arm: 'control', method: 'POST', status: 403, pathAndQuery: path, actor: memberA, json: { error: 'forbidden' } }, 500, { replayAttempt: 'ablation_control' }),
+    e('create', { arm: 'probe', method: 'POST', status: 201, pathAndQuery: path, actor: dual, json: { template: GRANT_RECORD } }, 2000),
+    e('poll', { arm: 'control', method: 'GET', status: 200, pathAndQuery: path, actor: ownerB, json: readbackJson }, 3000),
+  ]
+  const receipt: ProofReceipt = {
+    vulnClass: 'bola', target: { origin: ORIGIN, method: 'POST', pathAndQuery: path }, exchangeIds: ['pre_rb', 'create', 'poll'],
+    oobEventIds: [], browserTraceIds: [], claimedDelta: 'Created a role template handle inside tenant-b', resourceTenant: 'tenant-b',
+  }
+  return { receipt, entries }
+}
+
+test('M2-2g: proof-receipt path — grant mint + listing readback of the same record is rejected with terminal_impact_unproven', () => {
+  for (const vulnClass of ['bola', 'bfla', 'broken_access_control']) {
+    const { receipt, entries } = proofReceiptMint({ items: [GRANT_RECORD] })
+    const res = verifyReceipt({ ...receipt, vulnClass }, { entries })
+    assert.equal(res.confirmed, false, `${vulnClass}: ${res.reason}`)
+    assert.equal(res.reason.startsWith('terminal_impact_unproven'), true, `${vulnClass}: ${res.reason}`)
+  }
+  const steps = proofReceiptMint({ items: [GRANT_RECORD] }).entries.map(x => x.step)
+  assert.equal(isPureJobOrHandleStubChain(steps), true, 'grant mint + own-record readback is a pure stub chain')
+})
+
+test('M2-2h: proof-receipt path — a readback disclosing substantive new data is not treated as a stub chain', () => {
+  const rich = { items: [{ ...GRANT_RECORD, members: [{ email: 'lead@tenant-b.example', displayName: 'Finance Lead' }] }] }
+  const { entries } = proofReceiptMint(rich)
+  assert.equal(isPureJobOrHandleStubChain(entries.map(x => x.step)), false)
+})
+
+// ---------------------------------------------------------------------------------------------
+// 3. Same-route, same-principal temporal revocation differential
+// ---------------------------------------------------------------------------------------------
+
+const T0 = 1_760_000_000_000
+const rec = (o: Partial<HostSignedRecord> & { id: string }): HostSignedRecord => ({
+  hostSignature: `hmac-sha256:${o.id}:deadbeefcafebabe`, timestampMs: T0, status: 200, method: 'GET', route: '/api/v1/workspace/records', surface: 'http', ...o,
+})
+const PAGE = { records: [{ id: 'r1', title: 'Quarterly plan draft' }] }
+function sameRoute(o: Partial<TemporalRevocationInput> = {}): TemporalRevocationInput {
+  return {
+    credentialKind: 'session', actorId: 'user_7', primarySurface: 'http', secondarySurface: 'http',
+    preRevocationBaseline: rec({ id: 'pre', actorId: 'user_7', capabilityHandle: 'cap:sess_gen1', json: PAGE }),
+    revocationEvent: rec({ id: 'rev', method: 'POST', route: '/api/v1/members/user_7/revoke', timestampMs: T0 + 100, entityId: 'user_7', actorId: 'admin_1' }),
+    primaryDeniedCheck: rec({ id: 'prim', status: 403, timestampMs: T0 + 200, actorId: 'user_7', capabilityHandle: 'cap:sess_gen2' }),
+    secondarySuccess: rec({ id: 'sec', timestampMs: T0 + 300, actorId: 'user_7', capabilityHandle: 'cap:sess_gen1', artifactDigest: 'sha256:records-page', json: PAGE }),
+    ...o,
+  }
+}
+
+test('M2-3a: same-route, same-principal stale credential generation accepted after revocation confirms', () => {
+  const res = evaluateTemporalRevocation(sameRoute())
+  assert.equal(res.satisfied, true, res.reason)
+  assert.equal(res.family, 'temporal_revocation')
+  assert.equal(res.evidence?.boundBy, 'actor_id_credential_generation')
+  const headerGen = evaluateTemporalRevocation(sameRoute({
+    preRevocationBaseline: rec({ id: 'pre', actorId: 'user_7', requestHeaders: { authorization: 'Bearer gen-one' }, json: PAGE }),
+    primaryDeniedCheck: rec({ id: 'prim', status: 401, timestampMs: T0 + 200, actorId: 'user_7', requestHeaders: { authorization: 'Bearer gen-two' } }),
+    secondarySuccess: rec({ id: 'sec', timestampMs: T0 + 300, actorId: 'user_7', requestHeaders: { authorization: 'Bearer gen-one' }, artifactDigest: 'sha256:records-page', json: PAGE }),
+  }))
+  assert.equal(headerGen.satisfied, true, `auth-header credential generation split: ${headerGen.reason}`)
+  const entityBound = evaluateTemporalRevocation(sameRoute({
+    revocationEvent: rec({ id: 'rev', method: 'DELETE', route: '/api/v1/projects/prj-3/members/user_7', timestampMs: T0 + 100, entityId: 'prj-3' }),
+    primaryDeniedCheck: rec({ id: 'prim', status: 403, timestampMs: T0 + 200, actorId: 'user_7', capabilityHandle: 'cap:sess_gen2', entityId: 'prj-3' }),
+    secondarySuccess: rec({ id: 'sec', timestampMs: T0 + 300, actorId: 'user_7', capabilityHandle: 'cap:sess_gen1', entityId: 'prj-3', artifactDigest: 'sha256:records-page', json: PAGE }),
+  }))
+  assert.equal(entityBound.satisfied, true, `revocation bound to the exact entity both checks hit: ${entityBound.reason}`)
+})
+
+test('M2-3b: same-route replay of ONE credential generation, missing evidence, or a fresh credential accepted stays rejected', () => {
+  const cases: Array<[string, Partial<TemporalRevocationInput>, string]> = [
+    ['identical generation', { primaryDeniedCheck: rec({ id: 'prim', status: 403, timestampMs: T0 + 200, actorId: 'user_7', capabilityHandle: 'cap:sess_gen1' }) }, 'secondary_surface_not_distinct_from_primary'],
+    ['control not denied', { primaryDeniedCheck: rec({ id: 'prim', status: 200, timestampMs: T0 + 200, actorId: 'user_7', capabilityHandle: 'cap:sess_gen2' }) }, 'primary_surface_not_revoked'],
+    ['no pre-revocation baseline', { preRevocationBaseline: undefined }, 'unlinked_primary_and_secondary_principal'],
+    ['fresh (post-revocation) credential accepted', { preRevocationBaseline: rec({ id: 'pre', actorId: 'user_7', capabilityHandle: 'cap:sess_gen2' }) }, 'unlinked_primary_and_secondary_principal'],
+    ['revocation bound to another principal', { revocationEvent: rec({ id: 'rev', method: 'POST', route: '/api/v1/members/user_9/revoke', timestampMs: T0 + 100, entityId: 'user_9' }) }, 'unlinked_primary_and_secondary_principal'],
+    ['control from another principal', { primaryDeniedCheck: rec({ id: 'prim', status: 403, timestampMs: T0 + 200, actorId: 'user_8', capabilityHandle: 'cap:sess_gen2' }) }, 'unlinked_primary_and_secondary_principal'],
+    ['declared revoked handle is the denied one', { credentialHandle: 'cap:sess_gen2' }, 'credential_handle_mismatch'],
+    ['unsigned variant', { secondarySuccess: rec({ id: 'sec', hostSignature: 'x', timestampMs: T0 + 300, actorId: 'user_7', capabilityHandle: 'cap:sess_gen1' }) }, 'unsigned_secondary_success_record'],
+    ['variant rejected', { secondarySuccess: rec({ id: 'sec', status: 401, timestampMs: T0 + 300, actorId: 'user_7', capabilityHandle: 'cap:sess_gen1' }) }, 'secondary_surface_properly_revoked'],
+  ]
+  for (const [label, o, reason] of cases) {
+    const res = evaluateTemporalRevocation(sameRoute(o))
+    assert.equal(res.satisfied, false, `${label} must not confirm`)
+    assert.equal(res.reason, reason, label)
+  }
+})
+
+test('M2-3c: distinct-surface temporal revocation behavior is unchanged', () => {
+  const ok = evaluateTemporalRevocation({
+    credentialKind: 'pat', credentialHandle: 'cap:pat_01', primarySurface: 'http', secondarySurface: 'sse',
+    preRevocationBaseline: rec({ id: 'pre-1', capabilityHandle: 'cap:pat_01' }),
+    revocationEvent: rec({ id: 'rev-1', method: 'DELETE', status: 204, timestampMs: T0 + 100 }),
+    primaryDeniedCheck: rec({ id: 'prim-1', route: '/api/projects', status: 401, timestampMs: T0 + 200, capabilityHandle: 'cap:pat_01' }),
+    secondarySuccess: rec({ id: 'sec-1', surface: 'sse', route: '/events/stream', timestampMs: T0 + 300, capabilityHandle: 'cap:pat_01', artifactDigest: 'sha256:sse-event-payload' }),
+  })
+  assert.equal(ok.satisfied, true, ok.reason)
+  assert.equal(ok.evidence?.boundBy, 'capability_handle')
+  const swapped = evaluateTemporalRevocation({
+    credentialKind: 'pat', credentialHandle: 'cap:revoked_1', primarySurface: 'http', secondarySurface: 'sse',
+    revocationEvent: rec({ id: 'r4', method: 'DELETE', status: 204, timestampMs: T0 }),
+    primaryDeniedCheck: rec({ id: 'p4', status: 401, timestampMs: T0 + 10, capabilityHandle: 'cap:revoked_1' }),
+    secondarySuccess: rec({ id: 's4', surface: 'sse', status: 200, timestampMs: T0 + 20, capabilityHandle: 'cap:fresh_active', artifactDigest: 'sha256:1' }),
+  })
+  assert.equal(swapped.satisfied, false)
+  assert.equal(swapped.reason, 'credential_handle_mismatch')
+  const sameCred = evaluateTemporalRevocation({
+    credentialKind: 'token', actorId: 'user_7', primarySurface: 'http', secondarySurface: 'http',
+    revocationEvent: rec({ id: 'r5', method: 'POST', timestampMs: T0 }),
+    primaryDeniedCheck: rec({ id: 'p5', status: 401, timestampMs: T0 + 10, actorId: 'user_7', capabilityHandle: 'cap:tok_1' }),
+    secondarySuccess: rec({ id: 's5', status: 200, timestampMs: T0 + 20, actorId: 'user_7', capabilityHandle: 'cap:tok_1', artifactDigest: 'sha256:1' }),
+  })
+  assert.equal(sameCred.reason, 'secondary_surface_not_distinct_from_primary', 'same credential on the same surface stays rejected')
+})

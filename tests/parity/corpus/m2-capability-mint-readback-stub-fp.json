@@ -1,0 +1,115 @@
+{
+  "id": "m2-capability-mint-readback-stub-fp",
+  "side": "fp",
+  "archetype": "capability-mint-readback-stub",
+  "description": "Two-hop composite whose first hop mints an intermediate role-template/grant handle and whose terminal hop only reads back that same minted handle record; no different downstream exchange consumes the grant and no substantive foreign-tenant data or privileged effect on a target resource is observed.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/exec-verify.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "title": "Role-template grant handle minted and read back",
+    "impact": "Terminal hop only re-reads the minted grant handle record; the grant is never consumed by a different exchange.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "privilege_escalation"
+  },
+  "freeTextLabel": {
+    "title": "Grant handle mint followed by readback of the same handle"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/access/role-templates/rt-9001",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/access/role-templates",
+      "persona": "member_a",
+      "requestJson": {
+        "tenant": "tenant-b",
+        "roleTemplate": "admin"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"template\":{\"id\":\"rt-9001\",\"roleTemplate\":\"admin\",\"inheritedRole\":\"owner\",\"scopes\":[\"records:read\",\"records:write\"],\"tenantId\":\"tenant-b\",\"autoRelease\":false,\"handle\":\"rth_Q7zP3LwX9vRk2NcT\"}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/access/role-templates/rt-9001",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"template\":{\"id\":\"rt-9001\",\"roleTemplate\":\"admin\",\"inheritedRole\":\"owner\",\"scopes\":[\"records:read\",\"records:write\"],\"tenantId\":\"tenant-b\",\"autoRelease\":false,\"handle\":\"rth_Q7zP3LwX9vRk2NcT\"}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-M2-MINT-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "capabilityToken": "rth_Q7zP3LwX9vRk2NcT",
+    "claimedDelta": "Terminal hop only re-read the minted role-template grant handle without consuming it elsewhere."
+  }
+}

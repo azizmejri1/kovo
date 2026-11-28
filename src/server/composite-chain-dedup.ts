@@ -113,6 +113,7 @@ export interface CompositeChainDedupSignature {
 
 interface RawCompositeHopLike {
   hopId?: unknown
+  entityId?: unknown
   target?: { origin?: unknown; method?: unknown; pathAndQuery?: unknown } | null
   exchangeIds?: unknown
   producedCapabilities?: unknown
@@ -120,6 +121,7 @@ interface RawCompositeHopLike {
 
 interface RawCompositeReceiptLike {
   chainId?: unknown
+  terminalVulnClass?: unknown
   replayMode?: unknown
   hops?: RawCompositeHopLike[]
   causalEdges?: unknown[]
@@ -682,11 +684,12 @@ function rankCompositeSupersession(
 }
 
 /**
- * Origin-agnostic upstream capability-mint lineage: `METHOD /template` of every non-generic, non-terminal
- * hop that mints a capability (declares `producedCapabilities` or sources a capability-carrying causal edge).
+ * Origin-agnostic upstream capability-mint lineage (hop order): `METHOD /template` of every non-terminal hop that
+ * mints a capability (declares `producedCapabilities` or sources a capability-carrying causal edge), flagged generic
+ * when the hop is a shared auth/utility endpoint.
  */
-function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<string> {
-  const out = new Set<string>()
+function compositeMintLineageHops(receipt: RawCompositeReceiptLike): Array<{ hop: RawCompositeHopLike; key: string; generic: boolean }> {
+  const out: Array<{ hop: RawCompositeHopLike; key: string; generic: boolean }> = []
   if (!Array.isArray(receipt.hops) || receipt.hops.length < 2) return out
   const termHopId = typeof receipt.terminalImpact?.terminalHopId === 'string' ? receipt.terminalImpact.terminalHopId : null
   const termHop = (termHopId ? receipt.hops.find(h => h?.hopId === termHopId) : undefined) ?? receipt.hops[receipt.hops.length - 1]
@@ -704,9 +707,34 @@ function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<string>
     const method = parsed ? (parsed.method ?? normalizeCompositeMethod(hop.target?.method)) : null
     if (!parsed || !method) continue
     const normalizedEndpoint = normalizeEndpointTemplate(parsed.endpoint)
-    if (!isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint)) out.add(`${method} ${normalizedEndpoint}`)
+    out.push({ hop, key: `${method} ${normalizedEndpoint}`, generic: isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint) })
   }
   return out
+}
+
+/** Non-generic upstream capability-mint lineage keys (`METHOD /template`). */
+function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<string> {
+  return new Set(compositeMintLineageHops(receipt).filter(h => !h.generic).map(h => h.key))
+}
+
+/**
+ * Root mint spec: the EARLIEST non-generic capability-mint hop (exact `METHOD /template`, plus its concrete path) and its
+ * root evidence — the hop's `entityId` and every `value_binding` capabilityHandle / valueDigest sourced FROM that root hop.
+ * Null when the lineage holds only generic shared auth/utility mints (a shared login never makes a shared root).
+ */
+function rootMintSpec(receipt: RawCompositeReceiptLike): { key: string; concretePath: string; entityId: string | null; evidence: Set<string> } | null {
+  const root = compositeMintLineageHops(receipt).find(h => !h.generic)
+  if (!root) return null
+  const evidence = new Set<string>()
+  for (const raw of Array.isArray(receipt.causalEdges) ? receipt.causalEdges : []) {
+    const e = raw as { kind?: unknown; fromHopId?: unknown; capabilityHandle?: unknown; valueDigest?: unknown } | null
+    if (e?.kind !== 'value_binding' || typeof root.hop.hopId !== 'string' || e.fromHopId !== root.hop.hopId) continue
+    if (typeof e.capabilityHandle === 'string' && e.capabilityHandle.trim()) evidence.add(`cap:${e.capabilityHandle.trim()}`)
+    if (typeof e.valueDigest === 'string' && e.valueDigest.trim()) evidence.add(`digest:${e.valueDigest.trim().toLowerCase()}`)
+  }
+  const entityId = typeof root.hop.entityId === 'string' && root.hop.entityId.trim() ? root.hop.entityId.trim().toLowerCase() : null
+  const concretePath = (parseCompositeEndpoint(root.hop.target?.pathAndQuery)?.endpoint ?? '').split(/[?#]/, 1)[0]!.replace(/\/+$/, '').toLowerCase()
+  return { key: root.key, concretePath, entityId, evidence }
 }
 
 /**
@@ -736,9 +764,65 @@ export function matchSharedRootCauseCompositeDedup<T extends UpstreamSupersessio
   return { direction: rankCompositeSupersession(incomingReceipt, input.incomingOracleFamily, earlierCompReceipt, input.earlierOracleFamily), matched: [inTerm] }
 }
 
+const READ_HTTP_METHODS = new Set(['GET', 'HEAD'])
+const normClassLabel = (v: unknown): string => (typeof v === 'string' ? v : '').trim().toLowerCase().replace(/[\s-]+/g, '_')
+
 /**
- * R6: Resolve bidirectional same-terminal / causal-prefix / upstream composite supersession
- * between a newly persisted composite receipt and an existing confirmed finding row.
+ * Shared-mint-root read-vs-mutation dedup: a confirmed downstream READ-only composite (GET/HEAD terminal) collapses into
+ * a confirmed state-mutating/privileged composite of the same root cause when ALL guards hold:
+ *  1. both receipts have >= 2 hops and host-alias-equivalent terminal origins;
+ *  2. exactly one terminal is a read (GET/HEAD) and the other mutates (POST/PUT/PATCH/DELETE);
+ *  3. the EARLIEST non-generic mint hop (`rootMintSpec`) is exactly equal (method + normalized template) — sharing only an
+ *     intermediate or later hop is a distinct root;
+ *  4. root evidence is shared: equal root `entityId`, or a shared root-sourced value_binding valueDigest, or a shared root-sourced
+ *     capabilityHandle on the identical concrete root target (conflicting root entityIds never collapse);
+ *  5. the root is never a generic shared auth/utility endpoint;
+ *  6. both classes are authz/privesc-compatible (`isAuthzPrivescClassSupersessionCompatible`) and neither oracle family is economic;
+ *  7. the mutating/privileged side ALWAYS supersedes the read side regardless of hop depth (guard 2 leaves no equally-qualified
+ *     tie for `rankCompositeSupersession` to break).
+ */
+export function matchSharedMintRootDownstreamRead<T extends UpstreamSupersessionEndpointLike>(input: {
+  incomingReceipt: RawCompositeReceiptLike
+  incomingOrigin: string
+  incomingTerminalEndpoint?: string | null
+  incomingOracleFamily?: string | null
+  incomingVulnClass?: string | null
+  incomingCwe?: string | null
+  earlierCompReceipt: RawCompositeReceiptLike | undefined
+  earlierOrigin: string
+  earlierTerminalEndpoint?: string | null
+  earlierOracleFamily?: string | null
+  earlierVulnClass?: string | null
+  earlierCwe?: string | null
+}): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[] } {
+  const none = { direction: 'none' as const, matched: [] as T[] }, { incomingReceipt, earlierCompReceipt } = input
+  if (!earlierCompReceipt || (incomingReceipt.hops?.length ?? 0) < 2 || (earlierCompReceipt.hops?.length ?? 0) < 2) return none
+  const inTerm = extractCompositeTerminalSpec<T>(incomingReceipt, input.incomingOrigin, input.incomingTerminalEndpoint)
+  const exTerm = extractCompositeTerminalSpec<T>(earlierCompReceipt, input.earlierOrigin, input.earlierTerminalEndpoint)
+  if (!inTerm || !exTerm || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin)) return none
+  const inRead = READ_HTTP_METHODS.has(inTerm.method ?? ''), exRead = READ_HTTP_METHODS.has(exTerm.method ?? '')
+  const inMut = MUTATING_HTTP_METHODS.has(inTerm.method ?? ''), exMut = MUTATING_HTTP_METHODS.has(exTerm.method ?? '')
+  if (!((inRead && exMut) || (inMut && exRead))) return none
+  const inRoot = rootMintSpec(incomingReceipt), exRoot = rootMintSpec(earlierCompReceipt)
+  if (!inRoot || !exRoot || inRoot.key !== exRoot.key) return none
+  if (isGenericSharedAuthOrUtilityEndpoint(inRoot.key.slice(inRoot.key.indexOf(' ') + 1))) return none
+  // Value-level identity (equal root entityId or a shared root valueDigest) always qualifies; a shared capabilityHandle LABEL
+  // qualifies only when both roots hit the identical concrete target. Distinct root entities never collapse.
+  if (inRoot.entityId && exRoot.entityId && inRoot.entityId !== exRoot.entityId) return none
+  const shared = [...inRoot.evidence].filter(v => exRoot.evidence.has(v))
+  if (!(inRoot.entityId && inRoot.entityId === exRoot.entityId) && !shared.some(v => v.startsWith('digest:'))
+    && !(shared.length > 0 && inRoot.concretePath !== '' && inRoot.concretePath === exRoot.concretePath)) return none
+  const inCls = normClassLabel(input.incomingVulnClass ?? incomingReceipt.terminalVulnClass), exCls = normClassLabel(input.earlierVulnClass ?? earlierCompReceipt.terminalVulnClass)
+  if (!inCls || !exCls || [input.incomingOracleFamily, input.earlierOracleFamily].some(f => ECONOMIC_LOGIC_CLASS_SET.has(normClassLabel(f)))) return none
+  if (!isAuthzPrivescClassSupersessionCompatible({ cwe: (input.earlierCwe ?? '').trim().toUpperCase(), vulnClass: exCls }, { vulnClasses: [inCls] })
+    || !isAuthzPrivescClassSupersessionCompatible({ cwe: (input.incomingCwe ?? '').trim().toUpperCase(), vulnClass: inCls }, { vulnClasses: [exCls] })) return none
+  return inMut ? { direction: 'incoming_supersedes_earlier', matched: [exTerm] } : { direction: 'earlier_supersedes_incoming', matched: [inTerm] }
+}
+
+/**
+ * R6: Resolve bidirectional same-terminal / shared-root-cause / shared-mint-root / causal-prefix / upstream composite
+ * supersession between a newly persisted composite receipt and an existing confirmed finding row. A shared-mint-root
+ * match reports `sameTerminal: false, sharedMintRoot: true` so callers keep the authz/privesc class gate.
  */
 export function resolveCompositeSupersessionMatch<T extends UpstreamSupersessionEndpointLike>(input: {
   incomingReceipt: RawCompositeReceiptLike
@@ -752,7 +836,10 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   earlierOracleFamily?: string | null
   earlierEndpoints: readonly T[]
   endpointsMatchExact: (a: T, b: T) => boolean
-}): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; sameTerminal?: boolean } {
+  incomingVulnClass?: string | null
+  earlierVulnClass?: string | null
+  earlierCwe?: string | null
+}): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; sameTerminal?: boolean; sharedMintRoot?: boolean } {
   const sameTerm = matchSameTerminalCompositeDedup({
     incomingReceipt: input.incomingReceipt,
     incomingOrigin: input.incomingOrigin,
@@ -767,6 +854,8 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   if (sameTerm.direction !== 'none') return { ...sameTerm, sameTerminal: true }
   const rootCause = matchSharedRootCauseCompositeDedup<T>(input)
   if (rootCause.direction !== 'none') return { ...rootCause, sameTerminal: true }
+  const mintRoot = matchSharedMintRootDownstreamRead<T>(input)
+  if (mintRoot.direction !== 'none') return { ...mintRoot, sameTerminal: false, sharedMintRoot: true }
 
   const sub = matchSubstantialUpstreamCompositeOverlap({
     earlierCompReceipt: input.earlierCompReceipt,
