@@ -51,6 +51,8 @@ const STATIC_CHECK_STUBS = [
   'check-empty-catch.ts',
   'check-exhaustive.ts',
   'check-kernel-purity.ts',
+  'check-layer-boundaries.ts',
+  'check-extension-footprint.ts',
   'check-contract-change.ts',
   'check-verdict-flip.ts',
   'check-fix-provenance.ts',

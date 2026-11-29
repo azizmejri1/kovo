@@ -334,6 +334,8 @@ run "security-optional & test-seam boundary ratchet" node scripts/check-security
 run "empty-catch lifecycle settlement ratchet" node scripts/check-empty-catch.ts
 run "exhaustive union switch lint" node scripts/check-exhaustive.ts
 run "kernel purity ratchet" node scripts/check-kernel-purity.ts
+run "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
+run "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
 CONTRACT_BASE="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
 if [[ -n "$CONTRACT_BASE" ]]; then
   run "contract-change trailer lint" node scripts/check-contract-change.ts --base "$CONTRACT_BASE"
