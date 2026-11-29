@@ -39,6 +39,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { expandPathAliases, loadRepoMoveLedger } from './lib/path-aliases.ts'
 
 export type KernelInclusionReason =
   | 'export_signature'
@@ -265,6 +266,10 @@ export function scanKernelExportFiles(rootDir: string = REPO_ROOT): Map<string, 
  */
 export function generateKernelManifest(rootDir: string = REPO_ROOT): KernelManifest {
   const absRoot = resolve(rootDir)
+  // A ledger-moved (`scripts/path-moves.json`) infra boundary module stays a walk stop at its canonical path.
+  const moveLedger = loadRepoMoveLedger(absRoot)
+  const isInfraBoundary = (rel: string): boolean =>
+    expandPathAliases(rel, moveLedger).some(alias => NON_KERNEL_INFRA_BOUNDARY_FILES.has(alias))
   const files = listServerFiles(absRoot)
   const program = ts.createProgram(files, {
     target: ts.ScriptTarget.ESNext,
@@ -344,7 +349,7 @@ export function generateKernelManifest(rootDir: string = REPO_ROOT): KernelManif
             const targetSf = decl.getSourceFile()
             const targetRel = normalizeRelPath(absRoot, targetSf.fileName)
             if (!isServerSource(targetRel)) continue
-            if (NON_KERNEL_INFRA_BOUNDARY_FILES.has(targetRel)) continue
+            if (isInfraBoundary(targetRel)) continue
             ensureFile(targetRel)
             reasonsByFile.get(targetRel)!.add('call_graph_reachable')
             if (!originLabel.startsWith(`${targetRel}::`)) {
@@ -365,7 +370,7 @@ export function generateKernelManifest(rootDir: string = REPO_ROOT): KernelManif
   // Seed 4: Include pure star-re-export kernel barrels (`export * from './x'`) whose targets
   // are confirmation-kernel files (e.g. `src/server/proof-kernel/index.ts`).
   for (const [rel, sf] of sourceByRel) {
-    if (reasonsByFile.has(rel) || NON_KERNEL_INFRA_BOUNDARY_FILES.has(rel)) continue
+    if (reasonsByFile.has(rel) || isInfraBoundary(rel)) continue
     for (const stmt of sf.statements) {
       if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.exportClause || !stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
       const specText = stmt.moduleSpecifier.text
