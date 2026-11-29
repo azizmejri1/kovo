@@ -28,6 +28,7 @@ import { RunOrchestrationStateStore } from '../src/server/exec-dispatch.ts'
 import { ExecWorkerRunner, type ExecWorkerHost } from '../src/server/exec-worker-runner.ts'
 import { defaultRetryGovernor } from '../src/server/runtime/llm/retry-backoff.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
@@ -98,7 +99,7 @@ describe('R3-09 #1: class-field run-scoped Map detection & ExecWorkerRunner disp
     assert.equal(res.ok, true, `live repo check-run-scoped-state failed: ${JSON.stringify(res.newViolations)}`)
     assert.equal(res.newViolations.length, 0)
     assert.equal(
-      res.unregistered.some(f => f.file === 'src/server/exec-worker-runner.ts'),
+      res.unregistered.some(f => f.file === resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(REPO_ROOT))),
       false,
       'exec-worker-runner.ts must have 0 unregistered per-run Maps',
     )
@@ -212,7 +213,7 @@ describe('R3-09 #5: production-entrypoint reachability walker & dead export remo
   })
 
   test('live repo check-unwired passes with resolveProviderStallNoTokenMs removed and valid reachability partition', () => {
-    const dispatchSrc = readFileSync(join(REPO_ROOT, 'src/server/exec-dispatch.ts'), 'utf8')
+    const dispatchSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-dispatch.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
     assert.equal(
       dispatchSrc.includes('resolveProviderStallNoTokenMs'),
       false,

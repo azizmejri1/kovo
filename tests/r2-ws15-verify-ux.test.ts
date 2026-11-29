@@ -38,6 +38,7 @@ import { Store, type ReplaySpecRow } from '../src/server/store.ts'
 import { resolveDoodMountArg, type WorkerBackend } from '../src/server/worker-backend.ts'
 import { normFStatus } from '../src/components/run/meta.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 /** Compile and load `extractReplayInfraFailure` + `ReplayFailureCallout` directly from `queue-read.tsx`. */
 function loadReplayCalloutModule(): {
@@ -817,7 +818,7 @@ test('R2-C-2, warmPoolPolicy & H-11: assertSafeParamName blocks prototype segmen
   assert.deepEqual(new Set(derived.forbiddenShortcutPersonas), new Set(['org_admin', 'owner_a']))
 
   // Wiring verification in exec-worker-runner.ts: warmPoolPolicy forwarded to openSession + assertSafeParamName in probe_differential.
-  const runnerSrc = readFileSync(join(process.cwd(), 'src/server/exec-worker-runner.ts'), 'utf8')
+  const runnerSrc = readFileSync(join(process.cwd(), resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(process.cwd()))), 'utf8')
   assert.match(runnerSrc, /openSession\(\s*job\.assignment\.id,\s*job\.controller\.signal,\s*\{\s*warmPoolPolicy/)
   assert.ok(runnerSrc.includes("assertSafeParamName(args.paramName, 'paramName')"))
 })

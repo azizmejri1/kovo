@@ -111,7 +111,7 @@ test('SPECIALIST_PROFILES slugs and multihop-chains.md Section 1 budget remain i
 
 test('agent-prompts.ts and exec-dispatch.ts avoid hardcoded 4-stage count boilerplate and DeclarativeReplaySpec directives', () => {
   const prompts = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-  const dispatch = readFileSync(join(REPO_ROOT, 'src/server/exec-dispatch.ts'), 'utf8')
+  const dispatch = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-dispatch.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
 
   assert.equal(prompts.includes('Stage 1 -> Stage 2 -> Stage 3 -> Stage 4'), false)
   assert.equal(prompts.includes('Stages 2-4'), false)

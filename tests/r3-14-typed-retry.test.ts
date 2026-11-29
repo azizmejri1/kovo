@@ -1011,7 +1011,7 @@ test('R3-14.6: AST guard bans prose regexes in decision modules, bans wallClockE
   assert.deepEqual(forbiddenCircuitRefs, [], 'evaluateRoleProviderCircuit must read persisted failureKind only')
 
   // 3. exec-worker-runner.ts must have ZERO hardcoded `wallClockExhausted: false` and ZERO local retry maps.
-  const workerSf = parseAst('src/server/exec-worker-runner.ts')
+  const workerSf = parseAst(resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(process.cwd())))
   const hardcodedWallFalse: number[] = []
   const duplicateWorkerMaps: string[] = []
   const visitWorker = (node: ts.Node) => {

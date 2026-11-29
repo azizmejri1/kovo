@@ -63,6 +63,7 @@ import type {
   WorkerSessionOptions,
 } from '../src/server/worker-backend.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -544,7 +545,7 @@ test('H-4: guardConfirmedFindingMutation blocks severity/identity edits, updateP
   assert.equal(afterUpdate.reason, 'Appended detail')
 
   // Verify ExecWorkerRunner source wires guardConfirmedFindingMutation + run.id into warm-pool isolation policy.
-  const runnerSrc = readFileSync(join(process.cwd(), 'src/server/exec-worker-runner.ts'), 'utf8')
+  const runnerSrc = readFileSync(join(process.cwd(), resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(process.cwd()))), 'utf8')
   assert.ok(runnerSrc.includes('guardConfirmedFindingMutation('))
   assert.ok(runnerSrc.includes('stripUntrustedReplayEnvelopes('))
   assert.ok(runnerSrc.includes('buildWarmPoolPolicy('))

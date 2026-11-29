@@ -671,7 +671,7 @@ export const VERDICT_TRIPWIRE_ALLOWLIST: readonly VerdictTripwireAllowEntry[] = 
     justification: 'React hook memoizing the UI run-summary `buildVerdict` view model; browser-only.',
   },
   {
-    file: 'src/server/exec-dispatch.ts',
+    file: 'src/server/orchestration/assignments/exec-dispatch.ts',
     rule: 'verdict-return-type',
     context: 'ReinvestigationGuard>record',
     maxHits: 1,

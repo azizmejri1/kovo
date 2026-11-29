@@ -116,7 +116,7 @@ test('zero benchmark literals or raw secrets exist in multihop-chains.md, skills
   const files = [
     'src/skills/multihop-chains.md',
     resolveCanonicalPath('src/server/skills.ts', loadRepoMoveLedger(REPO_ROOT)),
-    'src/server/assignment-brief.ts',
+    resolveCanonicalPath('src/server/assignment-brief.ts', loadRepoMoveLedger(REPO_ROOT)),
   ]
   for (const rel of files) {
     const content = readFileSync(resolve(REPO_ROOT, rel), 'utf8')

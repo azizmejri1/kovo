@@ -54,6 +54,7 @@ import { hydrateV8OracleInput, resolveEntryIdentity } from '../src/server/v8-ora
 import { TranscriptStore, evaluateClaims } from '../src/server/verify-claims.ts'
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify-rpc.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -407,7 +408,7 @@ test('R2-17: opaque-label ablation produces identical cross-tenant authz confirm
 
 test('R2-17: static & CLI guards confirm single resolver wiring across floor lane, patch workflow, UI, and bench writers', t => {
   // exec-floor-lane uses resolvePersonaIdentity and has no local owner->member privilegeOf bug.
-  const floorLaneSrc = readRepo('src/server/exec-floor-lane.ts')
+  const floorLaneSrc = readRepo(resolveCanonicalPath('src/server/exec-floor-lane.ts', loadRepoMoveLedger(REPO_ROOT)))
   assert.match(floorLaneSrc, /\bresolvePersonaIdentity\s*\(/)
   assert.doesNotMatch(floorLaneSrc, /const\s+privilegeOf\s*=\s*\(roleLabel:\s*string\)/)
   assert.doesNotMatch(floorLaneSrc, /owner\[-_ \]\?admin/)

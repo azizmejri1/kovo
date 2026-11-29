@@ -30,6 +30,7 @@ import type { AssignmentBudget } from '../src/server/exec-dispatch.ts'
 import type { ExecActiveJob } from '../src/server/exec-exchange.ts'
 import type { WorkerBackend } from '../src/server/worker-backend.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -58,7 +59,7 @@ function stubBackend(): WorkerBackend {
 
 test('B2.1: execution.ts <= 4,500 LOC, clean ExecWorkerRunner seam, no circular import, LabRunner singleton intact', () => {
   const execPath = join(REPO_ROOT, 'src/server/execution.ts')
-  const runnerPath = join(REPO_ROOT, 'src/server/exec-worker-runner.ts')
+  const runnerPath = join(REPO_ROOT, resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(REPO_ROOT)))
   assert.equal(existsSync(runnerPath), true, 'src/server/exec-worker-runner.ts must exist')
 
   const execSource = readFileSync(execPath, 'utf8')

@@ -13,6 +13,7 @@ import { Execution } from '../src/server/execution.ts'
 import { Store } from '../src/server/store.ts'
 import type { Assignment, ChainStep, Run } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const origin = 'https://board-exec.example'
 const revokedOrigin = 'https://revoked-board.example'
@@ -272,7 +273,7 @@ test('warm retirement mirrors stop, turn ceilings and scope revocation', async t
 test('deterministic posters are wired into dispatch, verification, circuit, approval, canary and turn-start hooks', () => {
   const root = new URL('..', import.meta.url).pathname
   const source = readFileSync(resolve(root, 'src/server/execution.ts'), 'utf8')
-  const workerRunnerSource = readFileSync(resolve(root, 'src/server/exec-worker-runner.ts'), 'utf8')
+  const workerRunnerSource = readFileSync(resolve(root, resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(root))), 'utf8')
   const verifySource = readFileSync(resolve(root, 'src/server/exec-verify.ts'), 'utf8')
   for (const fragment of [
     'this.postCoordinatorBrief(run, effectiveStep, boardHandle, targetOrigins)',

@@ -43,6 +43,7 @@ import {
   resolveDoodScratchConfig,
   type WorkerBackend,
 } from '../src/server/worker-backend.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)
 const fixturePath = join(repoRoot, 'tests/fixtures/capability-manifest.json')
@@ -130,7 +131,7 @@ function findFirstNode<T extends ts.Node>(root: ts.Node, pred: (n: ts.Node) => n
  * tool handler immediately shows up in the capability manifest diff.
  */
 function discoverProductionHandlerKeys(): { unconditional: string[]; verifyScriptGated: string[] } {
-  const runnerSf = parseSourceFile('src/server/exec-worker-runner.ts')
+  const runnerSf = parseSourceFile(resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(repoRoot)))
   const execSf = parseSourceFile('src/server/execution.ts')
   const transportSf = parseSourceFile('src/server/boundary/transport/exec-brokered-transport.ts')
 

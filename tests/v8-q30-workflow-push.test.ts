@@ -219,7 +219,7 @@ test('Q30.3: directory/identity + state-change suspects become per-suspect multi
   assert.ok(directoryStep.dependsOnFactIds.includes(fStateChange.id))
 
   // Verify no leased source file introduces nonexistent ctx.race( and zero v8 benchmark contamination.
-  for (const relPath of [resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)), 'src/server/exec-dispatch.ts', 'src/skills/multihop-chains.md']) {
+  for (const relPath of [resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)), resolveCanonicalPath('src/server/exec-dispatch.ts', loadRepoMoveLedger(REPO_ROOT)), 'src/skills/multihop-chains.md']) {
     const content = readFileSync(resolve(REPO_ROOT, relPath), 'utf8')
     assert.equal(/\bctx\.race\b/.test(content), false, `${relPath} must not reference nonexistent ctx.race`)
   }

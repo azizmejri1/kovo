@@ -207,7 +207,7 @@ describe('v8 M0/M2/M3 Graph & Orchestrator Wiring', () => {
       'src/server/store.ts',
       'src/server/graph-coordinator.ts',
       'src/server/exec-recon-planner.ts',
-      'src/server/exec-dispatch.ts',
+      resolveCanonicalPath('src/server/exec-dispatch.ts', loadRepoMoveLedger(repoRoot)),
     ]) {
       // W3-B: read the canonical module through the move ledger (legacy paths are pure shims).
       const text = readFileSync(join(repoRoot, resolveCanonicalPath(rel, loadRepoMoveLedger(repoRoot))), 'utf8').toLowerCase()

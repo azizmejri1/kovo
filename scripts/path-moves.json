@@ -458,6 +458,46 @@
       "shimExpiresWave": "W4-D",
       "kind": "move",
       "astFingerprint": "0e1c1018e497e647d373f37baefecee34cb83019d2c56264622c9d16d628a9fb"
+    },
+    {
+      "from": "src/server/exec-dispatch.ts",
+      "to": "src/server/orchestration/assignments/exec-dispatch.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "5948af8eb954ed03ee793de01471f4063259233b249cd0b398ed1d971c5ec13c"
+    },
+    {
+      "from": "src/server/exec-worker-runner.ts",
+      "to": "src/server/orchestration/assignments/exec-worker-runner.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "f149ea1e419aa6dd03cdf0b59f6d0e42690c545f8892c050c63e12005f28827f"
+    },
+    {
+      "from": "src/server/exec-floor-lane.ts",
+      "to": "src/server/orchestration/assignments/exec-floor-lane.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "c2ff7a3e767bdb0887d09cb50e402d5c7a8e4c1ec7d1e8a43dd6bd115c012b64"
+    },
+    {
+      "from": "src/server/assignment-brief.ts",
+      "to": "src/server/orchestration/assignments/assignment-brief.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "8a7935d681a30eed12db63e86b08804cb283c3769d99c05cdefc6a0c41275714"
+    },
+    {
+      "from": "src/server/oob-drain.ts",
+      "to": "src/server/orchestration/assignments/oob-drain.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "05be1879928ec0c3582fc40a4d66eaacc70cbd1fd0cbe0a0584d2f1214498b4f"
     }
   ]
 }

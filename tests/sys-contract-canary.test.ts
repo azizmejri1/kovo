@@ -1627,7 +1627,7 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
   // 7c) Zero schema/store/brief drift: verify live wiring in store-findings.ts, agent-session.ts, and assignment-brief.ts.
   const storeFindingsSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/store-findings.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const agentSessionSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-  const briefSrc = readFileSync(join(REPO_ROOT, 'src/server/assignment-brief.ts'), 'utf8')
+  const briefSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/assignment-brief.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
 
   assert.match(storeFindingsSrc, /\bRECORD_COVERAGE_CONTRACT\b/, 'store-findings.ts must consume RECORD_COVERAGE_CONTRACT')
   assert.match(storeFindingsSrc, /\bvalidateRecordCoverageContractInput\s*\(/, 'store-findings.ts must validate via validateRecordCoverageContractInput')
@@ -1671,7 +1671,7 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
 // ---------------------------------------------------------------------------
 test('Check 8: All terminalVulnClass/vulnClass examples in assignment-brief, agent-prompts, and multihop-chains resolve in TERMINAL_CLASS_CONTRACT', () => {
   const targetFiles = [
-    'src/server/assignment-brief.ts',
+    resolveCanonicalPath('src/server/assignment-brief.ts', loadRepoMoveLedger(REPO_ROOT)),
     resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)),
     'src/skills/multihop-chains.md',
   ] as const
@@ -1738,7 +1738,7 @@ test('Check 8: All terminalVulnClass/vulnClass examples in assignment-brief, age
   )
 
   // Also verify live checkpoint_only pre-Docker hard-block wiring in exec-worker-runner.ts.
-  const runnerSrc = readFileSync(join(REPO_ROOT, 'src/server/exec-worker-runner.ts'), 'utf8')
+  const runnerSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const blockIdx = runnerSrc.indexOf('checkpointOnlyGuard.shouldBlockCheckpointOnlyScript(script)')
   const dockerIdx = runnerSrc.indexOf('this.host.verifier.runAgentScriptProof(')
   assert.ok(blockIdx > 0 && dockerIdx > blockIdx, 'shouldBlockCheckpointOnlyScript must short-circuit before runAgentScriptProof')
