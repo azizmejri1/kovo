@@ -931,7 +931,7 @@ describe('RequestBroker & VerifyRpcServer: migrated to EgressGateway', () => {
  *  - Entries are removed as Wave 2B migrates each module; stale allowlist entries also fail the test.
  */
 const WAVE_2B_RAW_DIALER_ALLOWLIST: Readonly<Record<string, string>> = {
-  'src/server/transport.ts': 'Wave 2B: RequestBroker Layer-1 HTTP/1.1 + HTTP/2 transport plumbing',
+  'src/server/boundary/transport/transport.ts': 'Wave 2B: RequestBroker Layer-1 HTTP/1.1 + HTTP/2 transport plumbing (moved W2-A)',
   'src/server/cve-broker.ts': 'Wave 2B: OSV advisory lookup API client',
   'src/server/github-auth.ts': 'Wave 2B: GitHub OAuth / API client',
   'src/server/github-repo-sync.ts': 'Wave 2B: GitHub repository sync client',
@@ -1079,6 +1079,7 @@ describe('Contract: single canonical EgressGateway dialer across src/server/*.ts
     assert.equal('src/server/scoped-browser.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'scoped-browser.ts must NOT be in raw-dialer allowlist')
     assert.equal('src/server/boundary/browser/scoped-browser.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'boundary/browser/scoped-browser.ts (moved W1-D) must NOT be in raw-dialer allowlist')
     assert.equal('src/server/broker.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'broker.ts must NOT be in raw-dialer allowlist')
+    assert.equal('src/server/boundary/transport/broker.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'boundary/transport/broker.ts (moved W2-A) must NOT be in raw-dialer allowlist')
     assert.equal('src/server/verify-rpc.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'verify-rpc.ts must NOT be in raw-dialer allowlist')
     assert.equal('src/server/provider.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'provider.ts must NOT be in raw-dialer allowlist')
 

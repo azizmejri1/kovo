@@ -50,7 +50,7 @@ import { setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.t
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)
 const executionSource = readFileSync(join(repoRoot, 'src/server/execution.ts'), 'utf8')
-const transportSource = readFileSync(join(repoRoot, 'src/server/exec-brokered-transport.ts'), 'utf8')
+const transportSource = readFileSync(join(repoRoot, 'src/server/boundary/transport/exec-brokered-transport.ts'), 'utf8')
 const fakeOrigin = 'https://app.example.invalid'
 
 function makeStore(t: { after: (fn: () => void) => void }): Store {

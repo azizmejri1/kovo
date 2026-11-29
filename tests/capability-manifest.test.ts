@@ -132,7 +132,7 @@ function findFirstNode<T extends ts.Node>(root: ts.Node, pred: (n: ts.Node) => n
 function discoverProductionHandlerKeys(): { unconditional: string[]; verifyScriptGated: string[] } {
   const runnerSf = parseSourceFile('src/server/exec-worker-runner.ts')
   const execSf = parseSourceFile('src/server/execution.ts')
-  const transportSf = parseSourceFile('src/server/exec-brokered-transport.ts')
+  const transportSf = parseSourceFile('src/server/boundary/transport/exec-brokered-transport.ts')
 
   const keys = new Set<string>()
   const verifyScriptGated = new Set<string>()

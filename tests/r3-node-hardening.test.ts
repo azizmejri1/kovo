@@ -77,7 +77,7 @@ test('R3-C-1: parseRawHeadersNullProto / responseHeadersFromRawHeaders / cloneNu
 
 test('R3-C-1: static guard ensures untrusted HTTP/1 paths in egress-gateway.ts and transport.ts never read IncomingMessage.headers', () => {
   const egressSrc = readFileSync(resolve(REPO_ROOT, 'src/server/egress-gateway.ts'), 'utf8')
-  const transportSrc = readFileSync(resolve(REPO_ROOT, 'src/server/transport.ts'), 'utf8')
+  const transportSrc = readFileSync(resolve(REPO_ROOT, 'src/server/boundary/transport/transport.ts'), 'utf8')
 
   assert.doesNotMatch(egressSrc, /\b(?:res|upRes)\.headers\b/, 'egress-gateway.ts must read rawHeaders into null-proto maps instead of IncomingMessage.headers')
   assert.doesNotMatch(transportSrc, /\bres\.headers\b/, 'transport.ts must read rawHeaders into null-proto maps instead of IncomingMessage.headers')

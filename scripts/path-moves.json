@@ -265,6 +265,48 @@
       "wave": "W2",
       "shimExpiresWave": "W4-D",
       "kind": "move"
+    },
+    {
+      "from": "src/server/broker.ts",
+      "to": "src/server/boundary/transport/broker.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/request-admission.ts",
+      "to": "src/server/boundary/transport/request-admission.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/approval-judge.ts",
+      "to": "src/server/boundary/transport/approval-judge.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/exec-brokered-transport.ts",
+      "to": "src/server/boundary/transport/exec-brokered-transport.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/canary-broker.ts",
+      "to": "src/server/boundary/transport/canary-broker.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/transport.ts",
+      "to": "src/server/boundary/transport/transport.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
     }
   ]
 }
