@@ -28,6 +28,15 @@
  *      Verifies that every security guard family in `SECURITY_GUARD_ENTRY_REGISTRY` has at
  *      least one production-entry test under `tests/security-entry-*.test.ts`.
  *
+ * Move ledger (W0-A2, `scripts/path-moves.json` via `scripts/lib/path-aliases.ts`):
+ *   Baselined `<file>::<container>::<name>` keys match hits through the file's LINEAGE
+ *   (`expandKeyAliases`), ONE-TO-ONE: every baseline key absorbs at most one current hit, so a 1:N
+ *   split that duplicates a baselined optional input into several targets still fails closed on the
+ *   extra copies (allowances never multiply), and sibling split targets never alias each other.
+ *   `--write-baseline` re-keys matched entries onto their current paths (still refusing additions).
+ *   Ledger-recorded `from` paths that are still pure re-export shims are skipped in the server scan.
+ *   Zero-tolerance kinds are never baselined, so they fail closed in moved/split files too.
+ *
  * Usage:
  *   node scripts/check-security-optional.ts
  *   node scripts/check-security-optional.ts --json
@@ -37,6 +46,8 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { expandKeyAliases, isPureReexportShim, loadRepoMoveLedger, resolveCanonicalPath } from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 const EXCLUDED_DIRS = new Set(['node_modules', '.git', 'dist', '.output', '.nitro', '.vinxi', '.tanstack', 'coverage'])
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__)\/|(?:\.test|\.spec)\.[^./\\]+$/i
@@ -171,6 +182,10 @@ export interface SecurityOptionalAuditResult {
   baselinedHitsCount: number
   baselineTotal: number
   resolvedBaselineKeys: string[]
+  /** Current hit key -> baseline key it consumed through a ledger alias (re-keyed moves only). */
+  aliasedBaselineMatches: Record<string, string>
+  /** Ledger-recorded `from` paths still present as pure re-export shims (skipped in the server scan). */
+  ledgerShims: string[]
   entryGuardCoverage: Array<{ id: string; covered: boolean; testFiles: string[] }>
   regressions: string[]
   durationMs: number
@@ -398,17 +413,61 @@ export function loadBaseline(rootDir: string, baselinePath = join(rootDir, BASEL
   return new Set(keys)
 }
 
+/**
+ * One-to-one, lineage-aware baseline matching. Exact keys are consumed first; each remaining hit then
+ * consumes at most one still-unconsumed baseline key among its ledger lineage aliases
+ * (`expandKeyAliases`). Returns hit key -> consumed baseline key. Identity with an empty ledger.
+ */
+export function matchBaselinedKeys(
+  hitKeys: readonly string[],
+  baselineKeys: ReadonlySet<string>,
+  ledger: PathMoveLedger,
+): Map<string, string> {
+  const matched = new Map<string, string>()
+  const consumed = new Set<string>()
+  const ordered = [...new Set(hitKeys)].sort()
+  for (const key of ordered) {
+    if (baselineKeys.has(key)) {
+      matched.set(key, key)
+      consumed.add(key)
+    }
+  }
+  if (ledger.moves.length === 0) return matched
+  for (const key of ordered) {
+    if (matched.has(key)) continue
+    const alias = expandKeyAliases(key, ledger).slice(1).find(k => baselineKeys.has(k) && !consumed.has(k))
+    if (alias === undefined) continue
+    matched.set(key, alias)
+    consumed.add(alias)
+  }
+  return matched
+}
+
+export interface ScanSecurityOptionalOptions {
+  baselinePath?: string
+  skipEntryCoverage?: boolean
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`; fails closed when malformed). */
+  moveLedger?: PathMoveLedger
+}
+
 export function scanSecurityOptional(
   rootDir: string,
-  options: { baselinePath?: string; skipEntryCoverage?: boolean } = {},
+  options: ScanSecurityOptionalOptions = {},
 ): SecurityOptionalAuditResult {
   const t0 = Date.now()
+  const ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  const shimSources = new Set(ledger.moves.map(m => m.from))
+  const ledgerShims: string[] = []
   const serverFiles = collectTsFiles(rootDir, 'src/server', false)
   const hits: SecurityOptionalHit[] = []
 
   for (const rel of serverFiles) {
     const abs = join(rootDir, rel)
     if (!statSync(abs).isFile()) continue
+    if (shimSources.has(rel) && isPureReexportShim(abs)) {
+      ledgerShims.push(rel)
+      continue
+    }
     const src = readFileSync(abs, 'utf8')
     const sf = ts.createSourceFile(abs, src, ts.ScriptTarget.Latest, true)
 
@@ -500,7 +559,7 @@ export function scanSecurityOptional(
       const spec = SECURITY_GUARD_ENTRY_REGISTRY.find(s => s.id === cov.id)!
       hits.push({
         key: `entry-coverage::${cov.id}`,
-        file: spec.file,
+        file: resolveCanonicalPath(spec.file, ledger),
         line: 1,
         kind: 'missing_entry_guard_test',
         name: spec.symbol,
@@ -514,19 +573,24 @@ export function scanSecurityOptional(
   const zeroToleranceHits: SecurityOptionalHit[] = []
   const newBaselinedViolations: SecurityOptionalHit[] = []
   const currentBaselinedSet = new Set<string>()
+  const aliasedBaselineMatches: Record<string, string> = {}
   let baselinedHitsCount = 0
 
+  const isZeroTolerance = (hit: SecurityOptionalHit): boolean =>
+    hit.kind === 'forbidden_test_seam'
+    || hit.kind === 'fail_open_early_return'
+    || hit.kind === 'test_helper_import_in_src'
+    || hit.kind === 'missing_entry_guard_test'
+  const baselineMatches = matchBaselinedKeys(hits.filter(h => !isZeroTolerance(h)).map(h => h.key), baselineKeys, ledger)
+
   for (const hit of hits) {
-    if (
-      hit.kind === 'forbidden_test_seam'
-      || hit.kind === 'fail_open_early_return'
-      || hit.kind === 'test_helper_import_in_src'
-      || hit.kind === 'missing_entry_guard_test'
-    ) {
+    const consumed = baselineMatches.get(hit.key)
+    if (isZeroTolerance(hit)) {
       zeroToleranceHits.push(hit)
-    } else if (baselineKeys.has(hit.key)) {
+    } else if (consumed !== undefined) {
       baselinedHitsCount += 1
-      currentBaselinedSet.add(hit.key)
+      currentBaselinedSet.add(consumed)
+      if (consumed !== hit.key) aliasedBaselineMatches[hit.key] = consumed
     } else {
       newBaselinedViolations.push(hit)
     }
@@ -552,6 +616,8 @@ export function scanSecurityOptional(
     baselinedHitsCount,
     baselineTotal: baselineKeys.size,
     resolvedBaselineKeys,
+    aliasedBaselineMatches,
+    ledgerShims,
     entryGuardCoverage,
     regressions,
     durationMs: Date.now() - t0,
@@ -560,10 +626,11 @@ export function scanSecurityOptional(
 
 export function writeRemovalOnlyBaseline(
   rootDir: string,
-  options: { baselinePath?: string; init?: boolean } = {},
+  options: { baselinePath?: string; init?: boolean; moveLedger?: PathMoveLedger } = {},
 ): { writtenKeys: string[]; prunedCount: number } {
   const baselinePath = options.baselinePath ?? join(rootDir, BASELINE_REL_PATH)
-  const result = scanSecurityOptional(rootDir, { baselinePath, skipEntryCoverage: true })
+  const ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  const result = scanSecurityOptional(rootDir, { baselinePath, skipEntryCoverage: true, moveLedger: ledger })
 
   if (result.zeroToleranceHits.length > 0) {
     throw new Error(
@@ -582,16 +649,17 @@ export function writeRemovalOnlyBaseline(
   if (options.init && !existsSync(baselinePath)) {
     nextKeys = [...new Set(currentBaselinedCandidates)].sort()
   } else {
-    // Strictly removal-only: refuse to add keys not already present in the baseline.
-    const additions = currentBaselinedCandidates.filter(k => !existing.has(k))
+    // Strictly removal-only: refuse to add keys not already present in the baseline (a ledger-aliased
+    // match re-keys its consumed entry onto the current path; allowances never multiply).
+    const matches = matchBaselinedKeys(currentBaselinedCandidates, existing, ledger)
+    const additions = currentBaselinedCandidates.filter(k => !matches.has(k))
     if (additions.length > 0) {
       throw new Error(
         `Refusing to add ${additions.length} new optional security input(s) to removal-only baseline:\n`
         + additions.map(k => `  - ${k}`).join('\n'),
       )
     }
-    const currentSet = new Set(currentBaselinedCandidates)
-    nextKeys = [...existing].filter(k => currentSet.has(k)).sort()
+    nextKeys = [...new Set(currentBaselinedCandidates)].sort()
   }
 
   const prunedCount = Math.max(0, existing.size - nextKeys.length)

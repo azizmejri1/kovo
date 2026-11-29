@@ -19,13 +19,27 @@
  *   - Fails (exit 1) if `src/server/assignment-claim.ts` or `src/server/run-disposers.ts` has >0.
  *   - Exits 0 at or below baseline, printing retired counts so the baseline can tighten downward.
  *
+ * Move ledger (W0-A2, `scripts/path-moves.json` via `scripts/lib/path-aliases.ts`):
+ *   - A ledger-recorded move/split destination of a watched lifecycle file (e.g. a file moved under
+ *     `src/server/lifecycle/`) is watched too (lineage via `expandPathAliases`), so moving a file never
+ *     silently drops it from the scan.
+ *   - Per-file budgets are CONSERVED across each ledger-linked group (`evaluateAliasedCountBaseline`):
+ *     a moved/split file keeps exactly its source budget, never a multiplied one.
+ *   - Ledger-recorded `from` paths that are still pure re-export shims are skipped (never double-counted);
+ *     a watched file that is a pure re-export shim WITHOUT a ledger entry fails closed (an unrecorded
+ *     move would otherwise hide the destination from the scan).
+ *   - A baselined lifecycle file with NO lineage alias in the tree fails closed in the owning checkout
+ *     (unrecorded move or deletion: record the move in the ledger, or drop the baseline entry).
+ *
  * Usage:
  *   node scripts/check-empty-catch.ts [--root <dir>] [--json] [--help]
  */
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { aliasMatches, evaluateAliasedCountBaseline, expandPathAliases, isKovoRepoRoot, isPureReexportShim, ledgerLinkedGroup, loadRepoMoveLedger } from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 /** Total empty catches across watched lifecycle files before R3-07 (`3a552f1` / pre-R3-07 HEAD). */
 export const PRE_R3_07_EMPTY_CATCH_TOTAL = 188
@@ -61,6 +75,13 @@ export interface EmptyCatchHit {
 export interface EmptyCatchAuditOptions {
   rootDir?: string
   baselineByFile?: Readonly<Record<string, number>>
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`; fails closed when malformed). */
+  moveLedger?: PathMoveLedger
+  /**
+   * Fail when a baselined lifecycle file has no lineage alias in the tree (unrecorded move/deletion).
+   * Default: the owning Kovo checkout only (hermetic fixture roots carry partial trees).
+   */
+  requireBaselinedFiles?: boolean
 }
 
 export interface EmptyCatchAuditResult {
@@ -74,6 +95,10 @@ export interface EmptyCatchAuditResult {
   hits: EmptyCatchHit[]
   regressions: string[]
   retiredByFile: Record<string, number>
+  /** Ledger-recorded `from` paths still present as pure re-export shims (skipped, never counted). */
+  ledgerShims: string[]
+  /** Baselined lifecycle files with no lineage alias present in the tree (fail closed). */
+  missingBaselinedFiles: string[]
   durationMs: number
 }
 
@@ -83,16 +108,62 @@ function toPosix(p: string): string {
   return sep === '/' ? p : p.split(sep).join(posix.sep)
 }
 
-function collectWatchedLifecycleFiles(rootDir: string): string[] {
-  const serverDir = join(rootDir, 'src', 'server')
-  if (!existsSync(serverDir)) return []
-  return readdirSync(serverDir, { withFileTypes: true })
-    .filter(entry => entry.isFile() && WATCHED_LIFECYCLE_FILE_RE.test(entry.name) && !entry.name.endsWith('.d.ts'))
-    .map(entry => toPosix(relative(rootDir, join(serverDir, entry.name))))
-    .sort()
+/** Watched-path predicate on a repo-relative path (top-level lifecycle name or explicit baseline key). */
+function isWatchedLifecyclePath(relPath: string, baselineByFile: Readonly<Record<string, number>>): boolean {
+  if (Object.hasOwn(baselineByFile, relPath)) return true
+  const m = /^src\/server\/([^/]+)$/.exec(relPath)
+  return Boolean(m && WATCHED_LIFECYCLE_FILE_RE.test(m[1]!) && !m[1]!.endsWith('.d.ts'))
 }
 
-function scanFileForEmptyCatches(source: string, relFile: string): EmptyCatchHit[] {
+function isExistingFile(abs: string): boolean {
+  try {
+    return statSync(abs).isFile()
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Watched lifecycle files: top-level `src/server/` matches plus every ledger-recorded path (source or
+ * destination) whose lineage includes a watched path. Ledger `from` paths that are pure re-export shims
+ * are reported separately and never scanned.
+ */
+function collectWatchedLifecycleFiles(
+  rootDir: string,
+  baselineByFile: Readonly<Record<string, number>>,
+  ledger: PathMoveLedger,
+): { files: string[]; ledgerShims: string[] } {
+  const serverDir = join(rootDir, 'src', 'server')
+  const candidates = new Set<string>()
+  if (existsSync(serverDir)) {
+    for (const entry of readdirSync(serverDir, { withFileTypes: true })) {
+      if (entry.isFile() && WATCHED_LIFECYCLE_FILE_RE.test(entry.name) && !entry.name.endsWith('.d.ts')) {
+        candidates.add(toPosix(relative(rootDir, join(serverDir, entry.name))))
+      }
+    }
+  }
+  for (const move of ledger.moves) {
+    for (const p of [move.from, move.to]) {
+      if (isExistingFile(join(rootDir, p)) && aliasMatches(p, ledger, a => isWatchedLifecyclePath(a, baselineByFile))) candidates.add(p)
+    }
+  }
+  const shimSources = new Set(ledger.moves.map(m => m.from))
+  const files: string[] = []
+  const ledgerShims: string[] = []
+  for (const rel of [...candidates].sort()) {
+    if (shimSources.has(rel) && isPureReexportShim(join(rootDir, rel))) ledgerShims.push(rel)
+    else files.push(rel)
+  }
+  return { files, ledgerShims }
+}
+
+/** Cheap shape test on an already-parsed file: only directive prologues + `export ... from '...'`. */
+function looksLikeReexportShim(sf: ts.SourceFile): boolean {
+  const stmts = sf.statements.filter(st => !(ts.isExpressionStatement(st) && ts.isStringLiteral(st.expression)))
+  return stmts.length > 0 && stmts.every(st => ts.isExportDeclaration(st) && st.moduleSpecifier !== undefined)
+}
+
+function scanFileForEmptyCatches(source: string, relFile: string): { hits: EmptyCatchHit[]; isShim: boolean } {
   const sf = ts.createSourceFile(relFile, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const lines = source.split(/\r?\n/)
   const hits: EmptyCatchHit[] = []
@@ -110,7 +181,7 @@ function scanFileForEmptyCatches(source: string, relFile: string): EmptyCatchHit
   }
 
   visit(sf)
-  return hits
+  return { hits, isShim: looksLikeReexportShim(sf) }
 }
 
 export function runEmptyCatchCheck(options: EmptyCatchAuditOptions = {}): EmptyCatchAuditResult {
@@ -118,8 +189,11 @@ export function runEmptyCatchCheck(options: EmptyCatchAuditOptions = {}): EmptyC
   const rootDir = resolve(options.rootDir ?? join(fileURLToPath(import.meta.url), '../..'))
   const baselineByFile = options.baselineByFile ?? BASELINE_EMPTY_CATCH_BY_FILE
   const baselineTotal = Object.values(baselineByFile).reduce((sum, n) => sum + n, 0)
+  const ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
 
-  const files = collectWatchedLifecycleFiles(rootDir)
+  const { files, ledgerShims } = collectWatchedLifecycleFiles(rootDir, baselineByFile, ledger)
+  const ledgerSources = new Set(ledger.moves.map(m => m.from))
+  const unrecordedShims: string[] = []
   const countsByFile: Record<string, number> = {}
   const hits: EmptyCatchHit[] = []
   const regressions: string[] = []
@@ -128,20 +202,48 @@ export function runEmptyCatchCheck(options: EmptyCatchAuditOptions = {}): EmptyC
 
   for (const relFile of files) {
     const source = readFileSync(join(rootDir, relFile), 'utf8')
-    const fileHits = scanFileForEmptyCatches(source, relFile)
+    const { hits: fileHits, isShim } = scanFileForEmptyCatches(source, relFile)
+    if (isShim && !ledgerSources.has(relFile)) unrecordedShims.push(relFile)
     countsByFile[relFile] = fileHits.length
     totalEmptyCatches += fileHits.length
     for (const h of fileHits) hits.push(h)
+  }
 
-    const allowed = baselineByFile[relFile] ?? 0
-    if (fileHits.length > allowed) {
-      const sampleLines = fileHits.slice(0, 6).map(h => `L${h.line}`).join(', ')
-      regressions.push(
-        `${relFile}: ${fileHits.length} empty catch(es) exceeds monotone baseline ${allowed} (sample: ${sampleLines})`,
-      )
-    } else if (fileHits.length < allowed) {
-      retiredByFile[relFile] = allowed - fileHits.length
-    }
+  // Conserved-mass per-group ratchet (identical to the classic per-file rule with an empty ledger).
+  for (const v of evaluateAliasedCountBaseline(countsByFile, baselineByFile, ledger)) {
+    const label = v.group.length === 1 ? v.group[0]! : `ledger group [${v.group.join(', ')}]`
+    const sampleLines = hits.filter(h => v.group.includes(h.file)).slice(0, 6).map(h => `${v.group.length === 1 ? '' : `${h.file}:`}L${h.line}`).join(', ')
+    regressions.push(`${label}: ${v.actual} empty catch(es) exceeds monotone baseline ${v.allowed} (sample: ${sampleLines})`)
+  }
+  const seenGroups = new Set<string>()
+  for (const relFile of files) {
+    const group = ledgerLinkedGroup(relFile, ledger)
+    const gk = group.join(' + ')
+    if (seenGroups.has(gk)) continue
+    seenGroups.add(gk)
+    const actual = group.reduce((sum, f) => sum + (countsByFile[f] ?? 0), 0)
+    const allowed = group.reduce((sum, f) => sum + (baselineByFile[f] ?? 0), 0)
+    if (actual < allowed) retiredByFile[group.length === 1 ? relFile : gk] = allowed - actual
+  }
+
+  // Fail closed when a baselined lifecycle file vanished without a ledger-recorded destination.
+  const scanned = new Set([...files, ...ledgerShims])
+  const requireBaselinedFiles = options.requireBaselinedFiles ?? isKovoRepoRoot(rootDir)
+  const missingBaselinedFiles = requireBaselinedFiles
+    ? Object.keys(baselineByFile).filter(f => !expandPathAliases(f, ledger).some(a => scanned.has(a))).sort()
+    : []
+  for (const f of missingBaselinedFiles) {
+    regressions.push(
+      `${f}: baselined lifecycle file not found and no ledger-recorded destination exists `
+      + `(record the move in scripts/path-moves.json, or remove the retired baseline entry)`,
+    )
+  }
+
+  for (const f of unrecordedShims) {
+    regressions.push(
+      `${f}: watched lifecycle file is a pure re-export shim with no scripts/path-moves.json entry `
+      + `(record the move so its destination stays under the empty-catch ratchet)`,
+    )
   }
 
   return {
@@ -155,6 +257,8 @@ export function runEmptyCatchCheck(options: EmptyCatchAuditOptions = {}): EmptyC
     hits,
     regressions,
     retiredByFile,
+    ledgerShims,
+    missingBaselinedFiles,
     durationMs: Date.now() - t0,
   }
 }

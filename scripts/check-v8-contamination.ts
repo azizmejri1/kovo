@@ -12,10 +12,19 @@
  *
  * Pure scan API (`scanSourceTreeForContamination`) is exported so unit tests can assert both
  * clean-repo PASS and synthetic-leak FAIL with exact file/line/token reporting.
+ *
+ * Move ledger (W0-A2, `scripts/path-moves.json` via `scripts/lib/path-aliases.ts`):
+ * `TEMPORARY_STRUCTURAL_ALLOWLIST` membership follows a file's LINEAGE (`expandPathAliases`: the
+ * path, its historical sources, and its moved/split destinations). Sibling split targets are never
+ * aliases of each other, so an allowlist entry never leaks sideways across a split, and an
+ * unrecorded move (no ledger edge) loses the allowance and fails closed. Ledger-recorded `from` paths
+ * that are still pure re-export shims are skipped (reported as `ledgerShims`).
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { EMPTY_MOVE_LEDGER, expandPathAliases, isPureReexportShim, loadRepoMoveLedger } from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 export type ContaminationCategory =
   | 'archetype_name'
@@ -49,6 +58,8 @@ export interface ContaminationScanOptions {
   dirs?: readonly string[]
   /** Override rules (default: V8_CONTAMINATION_RULES). */
   rules?: readonly ContaminationRule[]
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`; fails closed when malformed). */
+  moveLedger?: PathMoveLedger
 }
 
 export interface ContaminationScanResult {
@@ -57,6 +68,8 @@ export interface ContaminationScanResult {
   scannedDirs: string[]
   filesScanned: number
   hits: ContaminationHit[]
+  /** Ledger-recorded `from` paths still present as pure re-export shims (skipped, never scanned). */
+  ledgerShims: string[]
   durationMs: number
 }
 
@@ -194,14 +207,27 @@ function collectFiles(rootDir: string, dirPath: string, out: string[]): void {
   }
 }
 
+/**
+ * Structural allowlist rule ids for `file`, resolved through its move-ledger lineage (identity with an
+ * empty ledger). Never includes sibling split targets' entries.
+ */
+export function allowedStructuralRuleIds(file: string, ledger: PathMoveLedger = EMPTY_MOVE_LEDGER): ReadonlySet<string> | undefined {
+  const sets = expandPathAliases(file, ledger)
+    .map(alias => (Object.hasOwn(TEMPORARY_STRUCTURAL_ALLOWLIST, alias) ? TEMPORARY_STRUCTURAL_ALLOWLIST[alias] : undefined))
+    .filter((set): set is ReadonlySet<string> => set !== undefined)
+  if (sets.length <= 1) return sets[0]
+  return new Set(sets.flatMap(set => [...set]))
+}
+
 /** Scan a single file's text line-by-line for forbidden v8 benchmark tokens. */
 export function scanTextForContamination(
   file: string,
   content: string,
   rules: readonly ContaminationRule[] = V8_CONTAMINATION_RULES,
+  ledger: PathMoveLedger = EMPTY_MOVE_LEDGER,
 ): ContaminationHit[] {
   const hits: ContaminationHit[] = []
-  const allowedRuleIds = TEMPORARY_STRUCTURAL_ALLOWLIST[file]
+  const allowedRuleIds = allowedStructuralRuleIds(file, ledger)
   const lines = content.split(/\r?\n/)
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const lineText = lines[lineIdx]!
@@ -238,6 +264,9 @@ export function scanSourceTreeForContamination(
   const resolvedRoot = resolve(rootDir)
   const dirs = opts.dirs ?? DEFAULT_SCAN_DIRS
   const rules = opts.rules ?? V8_CONTAMINATION_RULES
+  const ledger = opts.moveLedger ?? loadRepoMoveLedger(resolvedRoot)
+  const shimSources = new Set(ledger.moves.map(m => m.from))
+  const ledgerShims: string[] = []
   const scannedDirs: string[] = []
   const files: string[] = []
 
@@ -254,9 +283,13 @@ export function scanSourceTreeForContamination(
     const raw = readFileSync(absFile)
     // Skip binary files cleanly.
     if (raw.includes(0)) continue
-    filesScanned += 1
     const relFile = toPosixRelative(resolvedRoot, absFile)
-    const fileHits = scanTextForContamination(relFile, raw.toString('utf8'), rules)
+    if (shimSources.has(relFile) && isPureReexportShim(absFile)) {
+      ledgerShims.push(relFile)
+      continue
+    }
+    filesScanned += 1
+    const fileHits = scanTextForContamination(relFile, raw.toString('utf8'), rules, ledger)
     for (const hit of fileHits) hits.push(hit)
   }
 
@@ -267,6 +300,7 @@ export function scanSourceTreeForContamination(
     scannedDirs,
     filesScanned,
     hits,
+    ledgerShims,
     durationMs,
   }
 }

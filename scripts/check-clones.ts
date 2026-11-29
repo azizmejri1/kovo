@@ -20,6 +20,15 @@
  *        - Asserts **0** unticketed duplicate definitions of watched safety primitives outside
  *          `src/server/safety-primitives.ts` (any legacy kernel-lane debt must be explicitly
  *          recorded in `ticketedSafetyPrimitiveDebt` and is strictly removal-only).
+ *   5. Move ledger (W0-A2, `scripts/path-moves.json` via `scripts/lib/path-aliases.ts`):
+ *        - Baselined clone-group member files and ticketed safety-primitive debt match current files
+ *          through their LINEAGE (`expandPathAliases` / `expandKeyAliases`), ONE-TO-ONE: each baseline
+ *          file absorbs at most one current file, so a ledger-recorded move is neither an expanded nor
+ *          a shrunk group, while a 1:N split that copies a clone into several targets still expands the
+ *          group (fail closed). Unrecorded moves keep failing closed.
+ *        - The safety-primitive authority file follows its lineage too.
+ *        - Ledger-recorded `from` paths that are still pure re-export shims are skipped.
+ *        - `--write-baseline` re-keys matched entries onto current paths (still removal-only).
  *
  * Usage:
  *   node scripts/check-clones.ts                    # enforce clone & safety-primitive ratchet
@@ -31,6 +40,8 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { EMPTY_MOVE_LEDGER, aliasMatches, expandKeyAliases, expandPathAliases, isPureReexportShim, loadRepoMoveLedger } from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 export const DEFAULT_CLONE_MIN_LINES = 6
 export const DEFAULT_CLONE_BASELINE_FILE = 'scripts/clone-baseline.json'
@@ -96,6 +107,8 @@ export interface CloneCheckOptions {
   writeBaseline?: boolean
   /** Optional default ticketed debt entries used only when bootstrapping a new baseline. */
   bootstrapSafetyDebt?: TicketedSafetyPrimitiveDebt[]
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`; fails closed when malformed). */
+  moveLedger?: PathMoveLedger
 }
 
 export interface CloneCheckReport {
@@ -116,6 +129,8 @@ export interface CloneCheckReport {
   expandedCloneGroups: Array<{ hash: string; addedFiles: string[]; baselineFiles: string[]; actualFiles: string[] }>
   resolvedCloneGroups: CloneBaselineGroup[]
   shrunkCloneGroups: Array<{ hash: string; removedFiles: string[]; baselineFiles: string[]; actualFiles: string[] }>
+  /** Ledger-recorded `from` paths still present as pure re-export shims (skipped, never scanned). */
+  ledgerShims?: string[]
   wroteBaselinePath?: string
   error?: string
   durationMs: number
@@ -285,6 +300,7 @@ function scanSourceForClones(
   source: string,
   fileLabel: string,
   minLines: number,
+  isAuthorityFile: boolean,
 ): {
   totalFunctions: number
   candidates: Array<{ hash: string; member: FunctionBodyCloneMember }>
@@ -315,7 +331,7 @@ function scanSourceForClones(
       const bodyLines = bodyEndLine - bodyStartLine + 1
       const fnLines = endLine - startLine + 1
 
-      if (SAFETY_PRIMITIVE_NAMES.has(name) && fileLabel !== SAFETY_PRIMITIVE_AUTHORITY_FILE) {
+      if (SAFETY_PRIMITIVE_NAMES.has(name) && !isAuthorityFile) {
         safetyPrimitiveDefs.push({ name, file: fileLabel, startLine, endLine, lines: fnLines })
       }
 
@@ -358,6 +374,59 @@ function debtKey(entry: { name: string; file: string }): string {
   return `${entry.file}::${entry.name}`
 }
 
+/**
+ * One-to-one lineage diff of a clone group's baselined files vs its current files: exact paths match
+ * first, then each remaining current file consumes at most one unconsumed baseline file among its
+ * ledger lineage aliases. Identity (plain set difference) with an empty ledger.
+ */
+export function diffCloneGroupFiles(
+  baselineFiles: readonly string[],
+  actualFiles: readonly string[],
+  ledger: PathMoveLedger = EMPTY_MOVE_LEDGER,
+): { addedFiles: string[]; removedFiles: string[] } {
+  const base = new Set(baselineFiles)
+  const consumed = new Set<string>()
+  const unmatched: string[] = []
+  for (const f of actualFiles) {
+    if (base.has(f) && !consumed.has(f)) consumed.add(f)
+    else unmatched.push(f)
+  }
+  const addedFiles: string[] = []
+  for (const f of unmatched) {
+    const alias = ledger.moves.length === 0 ? undefined : expandPathAliases(f, ledger).slice(1).find(a => base.has(a) && !consumed.has(a))
+    if (alias === undefined) addedFiles.push(f)
+    else consumed.add(alias)
+  }
+  return { addedFiles, removedFiles: baselineFiles.filter(f => !consumed.has(f)) }
+}
+
+/** One-to-one lineage match of current safety-primitive duplicates to ticketed debt (dup key -> debt). */
+function matchSafetyDebt(
+  dups: readonly SafetyPrimitiveDuplicate[],
+  debts: readonly TicketedSafetyPrimitiveDebt[],
+  ledger: PathMoveLedger,
+): Map<string, TicketedSafetyPrimitiveDebt> {
+  const byKey = new Map(debts.map(d => [debtKey(d), d]))
+  const consumed = new Set<string>()
+  const matched = new Map<string, TicketedSafetyPrimitiveDebt>()
+  const keys = [...new Set(dups.map(debtKey))].sort()
+  for (const k of keys) {
+    if (byKey.has(k)) {
+      matched.set(k, byKey.get(k)!)
+      consumed.add(k)
+    }
+  }
+  if (ledger.moves.length === 0) return matched
+  for (const k of keys) {
+    if (matched.has(k)) continue
+    const alias = expandKeyAliases(k, ledger).slice(1).find(a => byKey.has(a) && !consumed.has(a))
+    if (alias === undefined) continue
+    matched.set(k, byKey.get(alias)!)
+    consumed.add(alias)
+  }
+  return matched
+}
+
 /** Run the AST clone & safety-primitive guard over `src/server/**`. */
 export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport {
   const t0 = Date.now()
@@ -367,8 +436,17 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
   const minLines = Math.max(1, options.minLines ?? DEFAULT_CLONE_MIN_LINES)
   const baselineAbs = resolve(rootDir, options.baselineFile ?? DEFAULT_CLONE_BASELINE_FILE)
   const baselineRel = relative(rootDir, baselineAbs).replace(/\\/g, '/')
+  const ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  const isAuthorityFile = (rel: string): boolean => aliasMatches(rel, ledger, p => p === SAFETY_PRIMITIVE_AUTHORITY_FILE)
 
-  const files = collectTsFiles(targetDir)
+  const shimSources = new Set(ledger.moves.map(m => m.from))
+  const ledgerShims: string[] = []
+  const files = collectTsFiles(targetDir).filter(abs => {
+    const rel = relative(rootDir, abs).replace(/\\/g, '/')
+    if (!shimSources.has(rel) || !isPureReexportShim(abs)) return true
+    ledgerShims.push(rel)
+    return false
+  })
   let functionsScanned = 0
   let candidateFunctions = 0
   const byHash = new Map<string, FunctionBodyCloneMember[]>()
@@ -378,7 +456,7 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
     if (!statSync(absPath).isFile()) continue
     const rel = relative(rootDir, absPath).replace(/\\/g, '/')
     const source = readFileSync(absPath, 'utf8')
-    const scanned = scanSourceForClones(source, rel, minLines)
+    const scanned = scanSourceForClones(source, rel, minLines, isAuthorityFile(rel))
     functionsScanned += scanned.totalFunctions
     candidateFunctions += scanned.candidates.length
     for (const def of scanned.safetyPrimitiveDefs) safetyPrimitiveDuplicates.push(def)
@@ -397,7 +475,7 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
     if (distinctFiles.length < 2) continue
     members.sort((a, b) => a.file.localeCompare(b.file) || a.startLine - b.startLine)
     const involvesSafetyPrimitive = members.some(
-      m => m.file === SAFETY_PRIMITIVE_AUTHORITY_FILE || SAFETY_PRIMITIVE_NAMES.has(m.name),
+      m => isAuthorityFile(m.file) || SAFETY_PRIMITIVE_NAMES.has(m.name),
     )
     cloneGroups.push({
       hash,
@@ -444,8 +522,7 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
       for (const g of cloneGroups) {
         const base = baseGroupMap.get(g.hash)
         if (!base) continue
-        const baseFileSet = new Set(base.files)
-        const addedFiles = g.files.filter(f => !baseFileSet.has(f))
+        const { addedFiles } = diffCloneGroupFiles(base.files, g.files, ledger)
         if (addedFiles.length > 0) {
           expandedCloneGroups.push({
             hash: g.hash,
@@ -455,8 +532,8 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
           })
         }
       }
-      const existingDebtSet = new Set(existing.ticketedSafetyPrimitiveDebt.map(debtKey))
-      const unticketedSafetyPrimitiveDuplicates = safetyPrimitiveDuplicates.filter(d => !existingDebtSet.has(debtKey(d)))
+      const debtMatches = matchSafetyDebt(safetyPrimitiveDuplicates, existing.ticketedSafetyPrimitiveDebt, ledger)
+      const unticketedSafetyPrimitiveDuplicates = safetyPrimitiveDuplicates.filter(d => !debtMatches.has(debtKey(d)))
 
       if (newCloneGroups.length > 0 || expandedCloneGroups.length > 0 || unticketedSafetyPrimitiveDuplicates.length > 0) {
         return {
@@ -485,7 +562,6 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
         }
       }
 
-      const activeDupKeys = new Set(safetyPrimitiveDuplicates.map(debtKey))
       const nextBaseline: CloneBaseline = {
         version: 1,
         dir: relDir,
@@ -503,8 +579,9 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
             return entry
           })
           .sort((a, b) => a.hash.localeCompare(b.hash)),
-        ticketedSafetyPrimitiveDebt: existing.ticketedSafetyPrimitiveDebt
-          .filter(d => activeDupKeys.has(debtKey(d)))
+        // Matched debt re-keyed onto the duplicate's current (ledger-resolved) file.
+        ticketedSafetyPrimitiveDebt: [...debtMatches.entries()]
+          .map(([key, d]) => ({ ...d, file: key.slice(0, key.length - d.name.length - 2) }))
           .sort((a, b) => a.file.localeCompare(b.file) || a.name.localeCompare(b.name)),
       }
       writeFileSync(baselineAbs, `${JSON.stringify(nextBaseline, null, 2)}\n`, 'utf8')
@@ -636,10 +713,7 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
   for (const base of existing.groups) {
     const actual = actualGroupMap.get(base.hash)
     if (!actual) continue
-    const baseSet = new Set(base.files)
-    const actualSet = new Set(actual.files)
-    const addedFiles = actual.files.filter(f => !baseSet.has(f))
-    const removedFiles = base.files.filter(f => !actualSet.has(f))
+    const { addedFiles, removedFiles } = diffCloneGroupFiles(base.files, actual.files, ledger)
     if (addedFiles.length > 0) {
       expandedCloneGroups.push({ hash: base.hash, addedFiles, baselineFiles: base.files, actualFiles: actual.files })
     }
@@ -648,10 +722,10 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
     }
   }
 
-  const ticketedDebtKeys = new Set(existing.ticketedSafetyPrimitiveDebt.map(debtKey))
-  const activeDupKeys = new Set(safetyPrimitiveDuplicates.map(debtKey))
-  const unticketedSafetyPrimitiveDuplicates = safetyPrimitiveDuplicates.filter(d => !ticketedDebtKeys.has(debtKey(d)))
-  const resolvedSafetyPrimitiveDebt = existing.ticketedSafetyPrimitiveDebt.filter(d => !activeDupKeys.has(debtKey(d)))
+  const debtMatches = matchSafetyDebt(safetyPrimitiveDuplicates, existing.ticketedSafetyPrimitiveDebt, ledger)
+  const consumedDebtKeys = new Set([...debtMatches.values()].map(debtKey))
+  const unticketedSafetyPrimitiveDuplicates = safetyPrimitiveDuplicates.filter(d => !debtMatches.has(debtKey(d)))
+  const resolvedSafetyPrimitiveDebt = existing.ticketedSafetyPrimitiveDebt.filter(d => !consumedDebtKeys.has(debtKey(d)))
 
   const ok =
     safetyPrimitiveAstCloneGroups.length === 0 &&
@@ -680,6 +754,7 @@ export function runCloneCheck(options: CloneCheckOptions = {}): CloneCheckReport
     expandedCloneGroups,
     resolvedCloneGroups,
     shrunkCloneGroups,
+    ledgerShims,
     durationMs: Date.now() - t0,
   }
 }

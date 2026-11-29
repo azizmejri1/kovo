@@ -31,6 +31,13 @@
  *   - `--write-baseline` is strictly removal-only (monotone-shrinking) when a baseline already
  *     exists; it refuses to add new entries or raise existing counts.
  *
+ * Move ledger (W0-A2, `scripts/path-moves.json` via `scripts/lib/path-aliases.ts`):
+ *   Baseline counts are CONSERVED per `(ledger-linked group, category, token)` (`ledgerLinkedGroup`):
+ *   a ledger-recorded move/split keeps exactly its source allowance (re-keyed by `--write-baseline`),
+ *   never a multiplied one, and any count above the group's summed allowance fails closed. With an
+ *   empty ledger every group is a singleton (the classic exact per-key rule), so an unrecorded move
+ *   still fails closed. Ledger-recorded `from` paths that are still pure re-export shims are skipped.
+ *
  * Usage:
  *   node scripts/check-fixture-contamination.ts                    # enforce ratchet
  *   node scripts/check-fixture-contamination.ts --json             # JSON report
@@ -40,6 +47,8 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isPureReexportShim, ledgerLinkedGroup, loadRepoMoveLedger } from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 export type FixtureContaminationCategory = 'canary_grammar' | 'vfs_path' | 'blueprint_route'
 
@@ -112,6 +121,8 @@ export interface FixtureContaminationResult {
   baselineTotal: number
   newEntries: FixtureContaminationDiffEntry[]
   resolvedEntries: FixtureContaminationDiffEntry[]
+  /** Ledger-recorded `from` paths still present as pure re-export shims (skipped, never scanned). */
+  ledgerShims: string[]
   durationMs: number
 }
 
@@ -691,6 +702,55 @@ export interface RunFixtureContaminationOptions {
   baselinePath?: string
   baseline?: FixtureContaminationBaseline
   rules?: DerivedFixtureRules
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`; fails closed when malformed). */
+  moveLedger?: PathMoveLedger
+}
+
+interface AliasedFixtureGroup {
+  actual: FixtureBaselineEntry[]
+  expected: FixtureBaselineEntry[]
+}
+
+/**
+ * Conserved-mass diff of current vs baselined counts per `(ledger-linked group, category, token)`.
+ * With an empty ledger every group is a singleton, i.e. exactly the per-key `(file, category, token)` rule.
+ */
+function diffAliasedFixtureCounts(
+  actualEntries: Iterable<FixtureBaselineEntry>,
+  baselineEntries: readonly FixtureBaselineEntry[],
+  ledger: PathMoveLedger,
+): { newEntries: FixtureContaminationDiffEntry[]; resolvedEntries: FixtureContaminationDiffEntry[] } {
+  const groups = new Map<string, AliasedFixtureGroup>()
+  const groupOf = (e: FixtureBaselineEntry): AliasedFixtureGroup => {
+    const file = e.file ?? e.key.split('::')[0]!
+    const gk = `${ledgerLinkedGroup(file, ledger).join('\u0000')}\u0001${e.category}\u0001${e.token}`
+    let g = groups.get(gk)
+    if (!g) groups.set(gk, (g = { actual: [], expected: [] }))
+    return g
+  }
+  for (const e of actualEntries) groupOf(e).actual.push(e)
+  for (const e of baselineEntries) groupOf(e).expected.push(e)
+
+  const byKey = (a: FixtureBaselineEntry, b: FixtureBaselineEntry): number => a.key.localeCompare(b.key)
+  const toDiff = (rep: FixtureBaselineEntry, expectedCount: number, actualCount: number): FixtureContaminationDiffEntry => ({
+    key: rep.key,
+    file: rep.file,
+    category: rep.category,
+    token: rep.token,
+    expectedCount,
+    actualCount,
+  })
+  const newEntries: FixtureContaminationDiffEntry[] = []
+  const resolvedEntries: FixtureContaminationDiffEntry[] = []
+  for (const g of groups.values()) {
+    const actualCount = g.actual.reduce((sum, e) => sum + e.count, 0)
+    const expectedCount = g.expected.reduce((sum, e) => sum + e.count, 0)
+    if (actualCount > expectedCount) newEntries.push(toDiff([...g.actual].sort(byKey)[0]!, expectedCount, actualCount))
+    else if (actualCount < expectedCount) resolvedEntries.push(toDiff([...g.expected].sort(byKey)[0]!, expectedCount, actualCount))
+  }
+  newEntries.sort((a, b) => a.key.localeCompare(b.key))
+  resolvedEntries.sort((a, b) => a.key.localeCompare(b.key))
+  return { newEntries, resolvedEntries }
 }
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -712,6 +772,9 @@ export function runFixtureContaminationCheck(
   const rules = options.rules ?? deriveFixtureRules(benchmarksRoot)
   const baselinePath = options.baselinePath ?? join(rootDir, DEFAULT_BASELINE_REL)
   const baseline = options.baseline ?? loadFixtureBaseline(baselinePath)
+  const ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  const shimSources = new Set(ledger.moves.map(m => m.from))
+  const ledgerShims: string[] = []
 
   const absFiles: string[] = []
   for (const relDir of dirs) {
@@ -728,49 +791,18 @@ export function runFixtureContaminationCheck(
   for (const absFile of absFiles) {
     const raw = readFileSync(absFile)
     if (raw.includes(0)) continue
-    filesScanned += 1
     const relFile = toPosixRelative(rootDir, absFile)
+    if (shimSources.has(relFile) && isPureReexportShim(absFile)) {
+      ledgerShims.push(relFile)
+      continue
+    }
+    filesScanned += 1
     const fileHits = scanTextForFixtureContamination(relFile, raw.toString('utf8'), rules)
     for (const h of fileHits) hits.push(h)
   }
 
   const actualMap = aggregateHitCounts(hits)
-  const baselineMap = new Map<string, FixtureBaselineEntry>()
-  for (const entry of baseline.entries) {
-    baselineMap.set(entry.key, entry)
-  }
-
-  const newEntries: FixtureContaminationDiffEntry[] = []
-  const resolvedEntries: FixtureContaminationDiffEntry[] = []
-
-  for (const [key, actual] of [...actualMap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const expected = baselineMap.get(key)
-    const expectedCount = expected?.count ?? 0
-    if (actual.count > expectedCount) {
-      newEntries.push({
-        key,
-        file: actual.file,
-        category: actual.category,
-        token: actual.token,
-        expectedCount,
-        actualCount: actual.count,
-      })
-    }
-  }
-
-  for (const [key, expected] of [...baselineMap.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const actualCount = actualMap.get(key)?.count ?? 0
-    if (actualCount < expected.count) {
-      resolvedEntries.push({
-        key,
-        file: expected.file,
-        category: expected.category,
-        token: expected.token,
-        expectedCount: expected.count,
-        actualCount,
-      })
-    }
-  }
+  const { newEntries, resolvedEntries } = diffAliasedFixtureCounts(actualMap.values(), baseline.entries, ledger)
 
   const baselineTotal = baseline.entries.reduce((sum, e) => sum + e.count, 0)
   const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
@@ -790,6 +822,7 @@ export function runFixtureContaminationCheck(
     baselineTotal,
     newEntries,
     resolvedEntries,
+    ledgerShims,
     durationMs,
   }
 }
@@ -816,6 +849,8 @@ export function updateFixtureBaselineMonotone(opts: {
   benchmarksRoot?: string
   baselinePath: string
   allowBootstrap?: boolean
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`). */
+  moveLedger?: PathMoveLedger
 }): UpdateFixtureBaselineResult {
   const baselineExists = existsSync(opts.baselinePath)
   const existing = baselineExists ? loadFixtureBaseline(opts.baselinePath) : { version: 1 as const, entries: [] }
@@ -823,6 +858,7 @@ export function updateFixtureBaselineMonotone(opts: {
     rootDir: opts.rootDir,
     benchmarksRoot: opts.benchmarksRoot,
     baseline: existing,
+    moveLedger: opts.moveLedger,
   })
   const candidate = buildBaselineFromHits(scan.hits)
   const previousTotal = existing.entries.reduce((sum, e) => sum + e.count, 0)

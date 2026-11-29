@@ -8,9 +8,11 @@
  *   4. On-disk ledger validation (targets, shims, expiry, AST fingerprints).
  *   5. `check-function-growth.ts` conserved-mass move/split rule + `--write-baseline`.
  *   6. Alias resolution in `check-unwired.ts`, `check-direct-db-writes.ts`, `check-run-scoped-state.ts`.
+ *   7. W0-A2 alias resolution in `check-v8-contamination.ts`, `check-security-optional.ts`,
+ *      `check-clones.ts`, `check-fixture-contamination.ts`, `check-empty-catch.ts`.
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, describe, test } from 'node:test'
@@ -18,6 +20,12 @@ import { fileURLToPath } from 'node:url'
 import { loadSizeBaseline, runFunctionGrowthCheck } from '../scripts/check-function-growth.ts'
 import { isSqlWriteStatement, scanDirectDbWrites } from '../scripts/check-direct-db-writes.ts'
 import { scanRunScopedState } from '../scripts/check-run-scoped-state.ts'
+import { diffCloneGroupFiles, runCloneCheck } from '../scripts/check-clones.ts'
+import { runEmptyCatchCheck } from '../scripts/check-empty-catch.ts'
+import { runFixtureContaminationCheck } from '../scripts/check-fixture-contamination.ts'
+import type { DerivedFixtureRules, FixtureContaminationBaseline } from '../scripts/check-fixture-contamination.ts'
+import { matchBaselinedKeys, scanSecurityOptional, writeRemovalOnlyBaseline } from '../scripts/check-security-optional.ts'
+import { allowedStructuralRuleIds, scanSourceTreeForContamination, scanTextForContamination } from '../scripts/check-v8-contamination.ts'
 import { canonicalizeCycle, runUnwiredCheck, updateBaselineMonotone } from '../scripts/check-unwired.ts'
 import type { UnwiredBaseline } from '../scripts/check-unwired.ts'
 import {
@@ -733,5 +741,376 @@ describe('W0-A check-run-scoped-state: baselined keys + exempt files resolve thr
     assert.deepEqual(withLedger.newViolations, [])
     assert.deepEqual(withLedger.retiredBaselineKeys, [])
     assert.equal(withLedger.unregisteredCount, 1)
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// 7. W0-A2: the remaining five path-keyed ratchets resolve through the move ledger
+// ---------------------------------------------------------------------------------------------
+
+describe('W0-A2: every remaining ratchet loads the move ledger fail-closed from its root', () => {
+  test('a present-but-malformed ledger throws in all five scripts; a valid on-disk ledger is honored by default', () => {
+    const root = tempRoot('a2-load')
+    put(root, 'src/server/execution.ts', 'export const x = 1\n')
+    put(root, 'scripts/path-moves.json', '{ "version": 1, "moves": [')
+    const runs: Array<[string, () => unknown]> = [
+      ['v8', () => scanSourceTreeForContamination(root)],
+      ['security-optional', () => scanSecurityOptional(root, { skipEntryCoverage: true })],
+      ['clones', () => runCloneCheck({ rootDir: root })],
+      ['fixture', () => runFixtureContaminationCheck({ rootDir: root, rules: fixtureRules(), baseline: { version: 1, entries: [] } })],
+      ['empty-catch', () => runEmptyCatchCheck({ rootDir: root })],
+    ]
+    for (const [name, run] of runs) assert.throws(run, /invalid JSON/, `${name} must fail closed on a malformed ledger`)
+
+    writeLedger(root, entry('src/server/old-exec.ts', 'src/server/lifecycle/runner.ts'))
+    put(root, 'src/server/lifecycle/runner.ts', 'export function f() { try { return 1 } catch { /* swallowed */ } return 0 }\n')
+    const res = runEmptyCatchCheck({ rootDir: root, baselineByFile: { 'src/server/old-exec.ts': 1 } })
+    assert.equal(res.ok, true, res.regressions.join('\n'))
+    assert.deepEqual(res.countsByFile, { 'src/server/execution.ts': 0, 'src/server/lifecycle/runner.ts': 1 })
+  })
+})
+
+describe('W0-A2 check-v8-contamination: structural allowlist follows file lineage', () => {
+  const FAST_LAB = ['fast', 'lab'].join('_')
+  const ARCHETYPE = ['pay', 'grid'].join('')
+  const ALLOWLISTED = 'src/server/derived-custody.ts'
+
+  test('moved allowlisted file keeps its allowance, the shim is skipped, unrecorded moves and other rules fail closed', () => {
+    const root = tempRoot('a2-v8')
+    put(root, 'src/server/custody/derived-custody.ts', `export const profile = '${FAST_LAB}'\n`)
+    put(root, ALLOWLISTED, "export * from './custody/derived-custody.ts'\n")
+    const ledger = ledgerOf(entry(ALLOWLISTED, 'src/server/custody/derived-custody.ts'))
+
+    const aliased = scanSourceTreeForContamination(root, { moveLedger: ledger })
+    assert.equal(aliased.ok, true, JSON.stringify(aliased.hits))
+    assert.deepEqual(aliased.ledgerShims, [ALLOWLISTED])
+    assert.equal(aliased.filesScanned, 1, 'the ledger shim is not scanned (no double count)')
+
+    const unrecorded = scanSourceTreeForContamination(root, { moveLedger: EMPTY_MOVE_LEDGER })
+    assert.equal(unrecorded.ok, false, 'an unrecorded move loses the allowance')
+    assert.deepEqual(unrecorded.hits.map(h => [h.file, h.ruleId]), [['src/server/custody/derived-custody.ts', 'lab-fast-lab-profile']])
+    assert.deepEqual(unrecorded.ledgerShims, [])
+
+    put(root, 'src/server/custody/derived-custody.ts', `export const profile = '${FAST_LAB}'\nexport const app = '${ARCHETYPE}'\n`)
+    const otherRule = scanSourceTreeForContamination(root, { moveLedger: ledger })
+    assert.deepEqual(otherRule.hits.map(h => h.ruleId), ['v8-archetype-name'], 'only the allowlisted rule id is inherited')
+
+    put(root, 'src/server/brand-new.ts', `export const profile = '${FAST_LAB}'\n`)
+    put(root, 'src/server/custody/derived-custody.ts', `export const profile = '${FAST_LAB}'\n`)
+    const fresh = scanSourceTreeForContamination(root, { moveLedger: ledger })
+    assert.deepEqual(fresh.hits.map(h => h.file), ['src/server/brand-new.ts'], 'a genuinely new unlisted file fails closed')
+  })
+
+  test('allowlist membership never leaks sideways across sibling split targets', () => {
+    const split = ledgerOf(
+      entry('src/server/rpc-monolith.ts', 'src/server/verify-rpc.ts', 'split'),
+      entry('src/server/rpc-monolith.ts', 'src/server/rpc-sibling.ts', 'split'),
+    )
+    assert.ok(allowedStructuralRuleIds('src/server/verify-rpc.ts', split)?.has('lab-fast-lab-profile'))
+    assert.equal(allowedStructuralRuleIds('src/server/rpc-sibling.ts', split), undefined)
+    const line = `const p = '${FAST_LAB}'`
+    assert.deepEqual(scanTextForContamination('src/server/verify-rpc.ts', line, undefined, split), [])
+    assert.equal(scanTextForContamination('src/server/rpc-sibling.ts', line, undefined, split).length, 1)
+    // Descendants of an allowlisted source inherit it; an empty ledger is the exact-path rule.
+    const fromAllowlisted = ledgerOf(entry(ALLOWLISTED, 'src/server/custody/a.ts', 'split'), entry(ALLOWLISTED, 'src/server/custody/b.ts', 'split'))
+    assert.deepEqual(scanTextForContamination('src/server/custody/a.ts', line, undefined, fromAllowlisted), [])
+    assert.equal(scanTextForContamination('src/server/custody/a.ts', line).length, 1)
+  })
+})
+
+describe('W0-A2 check-security-optional: baselined keys re-key one-to-one through the ledger', () => {
+  const OLD = 'src/server/egress-gateway.ts'
+  const NEW = 'src/server/net/egress-gateway.ts'
+  const BASELINE_KEY = `${OLD}::EgressOptions::scopePolicy`
+  const SOURCE = 'export interface EgressOptions { scopePolicy?: string }\n'
+
+  function baselineRoot(prefix: string, keys: string[]): string {
+    const root = tempRoot(prefix)
+    put(root, 'scripts/security-optional-baseline.json', `${JSON.stringify({ version: 1, description: 'test', baselinedKeys: keys }, null, 2)}\n`)
+    return root
+  }
+
+  test('moved baselined file passes, its shim is skipped, and an unrecorded move fails closed', () => {
+    const root = baselineRoot('a2-sec-move', [BASELINE_KEY])
+    put(root, NEW, SOURCE)
+    put(root, OLD, "export * from './net/egress-gateway.ts'\n")
+    const ledger = ledgerOf(entry(OLD, NEW))
+
+    const aliased = scanSecurityOptional(root, { skipEntryCoverage: true, moveLedger: ledger })
+    assert.equal(aliased.ok, true, aliased.regressions.join('\n'))
+    assert.equal(aliased.baselinedHitsCount, 1)
+    assert.deepEqual(aliased.resolvedBaselineKeys, [])
+    assert.deepEqual(aliased.aliasedBaselineMatches, { [`${NEW}::EgressOptions::scopePolicy`]: BASELINE_KEY })
+    assert.deepEqual(aliased.ledgerShims, [OLD])
+
+    const unrecorded = scanSecurityOptional(root, { skipEntryCoverage: true, moveLedger: EMPTY_MOVE_LEDGER })
+    assert.equal(unrecorded.ok, false)
+    assert.deepEqual(unrecorded.newBaselinedViolations.map(h => h.key), [`${NEW}::EgressOptions::scopePolicy`])
+    assert.deepEqual(unrecorded.resolvedBaselineKeys, [BASELINE_KEY])
+  })
+
+  test('genuinely new optional inputs and fail-open returns in a moved file still fail', () => {
+    const root = baselineRoot('a2-sec-new', [BASELINE_KEY])
+    put(root, NEW, [
+      SOURCE.trimEnd(),
+      'export interface BrandNewOptions { killSwitch?: () => boolean }',
+      'export function admit(scopePolicy: string | null): boolean {',
+      '  if (!scopePolicy) return true',
+      '  return scopePolicy.length > 0',
+      '}',
+      '',
+    ].join('\n'))
+    const res = scanSecurityOptional(root, { skipEntryCoverage: true, moveLedger: ledgerOf(entry(OLD, NEW)) })
+    assert.equal(res.ok, false)
+    assert.deepEqual(res.newBaselinedViolations.map(h => h.key), [`${NEW}::BrandNewOptions::killSwitch`])
+    assert.deepEqual(res.zeroToleranceHits.map(h => h.kind), ['fail_open_early_return'])
+    assert.equal(res.baselinedHitsCount, 1)
+  })
+
+  test('a 1:N split duplicating a baselined input consumes the allowance once (never multiplied)', () => {
+    const root = baselineRoot('a2-sec-split', [BASELINE_KEY])
+    put(root, 'src/server/net/egress-a.ts', SOURCE)
+    put(root, 'src/server/net/egress-b.ts', SOURCE)
+    const split = ledgerOf(entry(OLD, 'src/server/net/egress-a.ts', 'split'), entry(OLD, 'src/server/net/egress-b.ts', 'split'))
+    const res = scanSecurityOptional(root, { skipEntryCoverage: true, moveLedger: split })
+    assert.equal(res.ok, false)
+    assert.equal(res.baselinedHitsCount, 1)
+    assert.deepEqual(res.newBaselinedViolations.map(h => h.file), ['src/server/net/egress-b.ts'])
+
+    // Sibling targets never alias each other: a key baselined on one sibling does not cover the other.
+    const sibling = matchBaselinedKeys(['src/server/net/egress-b.ts::EgressOptions::scopePolicy'], new Set(['src/server/net/egress-a.ts::EgressOptions::scopePolicy']), split)
+    assert.equal(sibling.size, 0)
+  })
+
+  test('--write-baseline re-keys aliased entries onto current paths and still refuses additions', () => {
+    const root = baselineRoot('a2-sec-write', [BASELINE_KEY])
+    put(root, NEW, SOURCE)
+    const ledger = ledgerOf(entry(OLD, NEW))
+    const written = writeRemovalOnlyBaseline(root, { moveLedger: ledger })
+    assert.deepEqual(written.writtenKeys, [`${NEW}::EgressOptions::scopePolicy`])
+    assert.equal(written.prunedCount, 0)
+    assert.equal(scanSecurityOptional(root, { skipEntryCoverage: true, moveLedger: EMPTY_MOVE_LEDGER }).ok, true)
+
+    put(root, NEW, `${SOURCE}export interface Extra { egressGuard?: string }\n`)
+    assert.throws(() => writeRemovalOnlyBaseline(root, { moveLedger: ledger }), /Refusing to add 1 new optional security input/)
+  })
+})
+
+describe('W0-A2 check-clones: clone-group members and safety debt match through lineage', () => {
+  const OLD = 'src/server/scope-policy.ts'
+  const NEW = 'src/server/policy/scope-policy.ts'
+
+  function cloneRoot(prefix: string): string {
+    const root = tempRoot(prefix)
+    mkdirSync(join(root, 'scripts'), { recursive: true })
+    put(root, OLD, fnSource('scopeClone', 10))
+    put(root, 'src/server/other.ts', fnSource('otherClone', 10))
+    const boot = runCloneCheck({ rootDir: root, writeBaseline: true, bootstrapSafetyDebt: [], moveLedger: EMPTY_MOVE_LEDGER })
+    assert.equal(boot.ok, true, boot.error ?? '')
+    assert.equal(boot.cloneGroups.length, 1)
+    return root
+  }
+
+  test('a ledger-recorded move (with shim) is neither expanded nor shrunk; an unrecorded move fails closed', () => {
+    const root = cloneRoot('a2-clone-move')
+    renameSync(join(root, OLD), put(root, NEW, ''))
+    put(root, OLD, "export * from './policy/scope-policy.ts'\n")
+    const ledger = ledgerOf(entry(OLD, NEW))
+
+    const aliased = runCloneCheck({ rootDir: root, moveLedger: ledger })
+    assert.equal(aliased.ok, true, JSON.stringify({ e: aliased.expandedCloneGroups, s: aliased.shrunkCloneGroups }))
+    assert.deepEqual(aliased.ledgerShims, [OLD])
+    assert.deepEqual(aliased.cloneGroups[0]!.files, ['src/server/other.ts', NEW])
+
+    const unrecorded = runCloneCheck({ rootDir: root, moveLedger: EMPTY_MOVE_LEDGER })
+    assert.equal(unrecorded.ok, false)
+    assert.deepEqual(unrecorded.expandedCloneGroups[0]!.addedFiles, [NEW])
+    assert.deepEqual(unrecorded.shrunkCloneGroups[0]!.removedFiles, [OLD])
+
+    // A genuinely new clone group in the moved file still fails.
+    put(root, NEW, `${fnSource('scopeClone', 10)}${fnSource('freshClone', 14)}`)
+    put(root, 'src/server/other.ts', `${fnSource('otherClone', 10)}${fnSource('freshTwin', 14)}`)
+    const fresh = runCloneCheck({ rootDir: root, moveLedger: ledger })
+    assert.equal(fresh.ok, false)
+    assert.equal(fresh.newCloneGroups.length, 1)
+
+    // --write-baseline is blocked by the new group; after removing it, it re-keys onto current paths.
+    put(root, 'src/server/other.ts', fnSource('otherClone', 10))
+    put(root, NEW, fnSource('scopeClone', 10))
+    assert.equal(runCloneCheck({ rootDir: root, writeBaseline: true, moveLedger: ledger }).ok, true)
+    assert.equal(runCloneCheck({ rootDir: root, moveLedger: EMPTY_MOVE_LEDGER }).ok, true, 'baseline now keyed on the moved path')
+  })
+
+  test('a 1:N split that copies a baselined clone into both targets expands the group (no multiplied allowance)', () => {
+    const root = cloneRoot('a2-clone-split')
+    rmSync(join(root, OLD))
+    put(root, 'src/server/policy/a.ts', fnSource('copyA', 10))
+    put(root, 'src/server/policy/b.ts', fnSource('copyB', 10))
+    const split = ledgerOf(entry(OLD, 'src/server/policy/a.ts', 'split'), entry(OLD, 'src/server/policy/b.ts', 'split'))
+    const res = runCloneCheck({ rootDir: root, moveLedger: split })
+    assert.equal(res.ok, false)
+    assert.deepEqual(res.expandedCloneGroups[0]!.addedFiles, ['src/server/policy/b.ts'])
+    assert.deepEqual(res.shrunkCloneGroups, [])
+    // Siblings never stand in for each other.
+    assert.deepEqual(diffCloneGroupFiles(['src/server/policy/a.ts'], ['src/server/policy/b.ts'], split), {
+      addedFiles: ['src/server/policy/b.ts'],
+      removedFiles: ['src/server/policy/a.ts'],
+    })
+  })
+
+  test('the safety-primitive authority file and ticketed debt follow their lineage', () => {
+    const root = tempRoot('a2-clone-safety')
+    mkdirSync(join(root, 'scripts'), { recursive: true })
+    const prim = 'export function constantTimeStringEqual(a: string, b: string): boolean {\n  return a === b\n}\n'
+    const debt = 'export function isSensitiveRepoEntry(p: string): boolean {\n  return p.startsWith(".")\n}\n'
+    put(root, 'src/server/safety-primitives.ts', prim)
+    put(root, 'src/server/exec-verify.ts', debt)
+    const ticket = { name: 'isSensitiveRepoEntry', file: 'src/server/exec-verify.ts', ticket: 'R3-11', reason: 'test' }
+    assert.equal(runCloneCheck({ rootDir: root, writeBaseline: true, bootstrapSafetyDebt: [ticket], moveLedger: EMPTY_MOVE_LEDGER }).ok, true)
+
+    renameSync(join(root, 'src/server/safety-primitives.ts'), put(root, 'src/server/safety/primitives.ts', ''))
+    renameSync(join(root, 'src/server/exec-verify.ts'), put(root, 'src/server/exec/verify.ts', ''))
+    const ledger = ledgerOf(
+      entry('src/server/safety-primitives.ts', 'src/server/safety/primitives.ts'),
+      entry('src/server/exec-verify.ts', 'src/server/exec/verify.ts'),
+    )
+    const aliased = runCloneCheck({ rootDir: root, moveLedger: ledger })
+    assert.equal(aliased.ok, true, JSON.stringify({ u: aliased.unticketedSafetyPrimitiveDuplicates, r: aliased.resolvedSafetyPrimitiveDebt }))
+    assert.deepEqual(aliased.safetyPrimitiveDuplicates.map(d => d.file), ['src/server/exec/verify.ts'])
+
+    const unrecorded = runCloneCheck({ rootDir: root, moveLedger: EMPTY_MOVE_LEDGER })
+    assert.equal(unrecorded.ok, false)
+    assert.deepEqual(unrecorded.unticketedSafetyPrimitiveDuplicates.map(d => d.name).sort(), ['constantTimeStringEqual', 'isSensitiveRepoEntry'])
+    assert.deepEqual(unrecorded.resolvedSafetyPrimitiveDebt.map(d => d.file), ['src/server/exec-verify.ts'])
+  })
+})
+
+function fixtureRules(): DerivedFixtureRules {
+  return {
+    canaryRegexes: [{ id: 'test-canary', pattern: /\bfxcanary_[a-z0-9]+\b/gi, description: 'synthetic test canary grammar' }],
+    vfsPaths: [],
+    exactRoutes: new Set(),
+    templateRoutes: new Set(),
+    canonicalExactRoutes: new Set(),
+    canonicalTemplateRoutes: new Set(),
+    sources: { canaryFiles: [], vfsFiles: [], blueprintFiles: [] },
+  }
+}
+
+describe('W0-A2 check-fixture-contamination: conserved-mass counts per ledger-linked group', () => {
+  const OLD = 'src/server/phase0-recon.ts'
+  const NEW = 'src/server/recon/phase0-recon.ts'
+  const TOKEN = 'fxcanary_abc'
+  const lines = (n: number): string => Array.from({ length: n }, (_, i) => `export const c${i} = '${TOKEN}'`).join('\n') + '\n'
+  const baseline = (file: string, count: number): FixtureContaminationBaseline => ({
+    version: 1,
+    entries: [{ key: `${file}::canary_grammar::${TOKEN}`, file, category: 'canary_grammar', token: TOKEN, count }],
+  })
+
+  test('moved baselined file keeps exactly its count; shim skipped; growth and unrecorded moves fail closed', () => {
+    const root = tempRoot('a2-fx-move')
+    put(root, NEW, lines(2))
+    put(root, OLD, "export * from './recon/phase0-recon.ts'\n")
+    const ledger = ledgerOf(entry(OLD, NEW))
+    const run = (moveLedger: PathMoveLedger, b = baseline(OLD, 2)) => runFixtureContaminationCheck({ rootDir: root, rules: fixtureRules(), baseline: b, moveLedger })
+
+    const aliased = run(ledger)
+    assert.equal(aliased.ok, true, JSON.stringify({ n: aliased.newEntries, r: aliased.resolvedEntries }))
+    assert.deepEqual(aliased.ledgerShims, [OLD])
+    assert.equal(aliased.filesScanned, 1)
+
+    const unrecorded = run(EMPTY_MOVE_LEDGER)
+    assert.equal(unrecorded.ok, false)
+    assert.deepEqual(unrecorded.newEntries.map(e => [e.file, e.actualCount]), [[NEW, 2]])
+    assert.deepEqual(unrecorded.resolvedEntries.map(e => [e.file, e.expectedCount]), [[OLD, 2]])
+
+    put(root, NEW, lines(3))
+    const grown = run(ledger)
+    assert.equal(grown.ok, false)
+    assert.deepEqual(grown.newEntries.map(e => [e.key, e.expectedCount, e.actualCount]), [[`${NEW}::canary_grammar::${TOKEN}`, 2, 3]])
+  })
+
+  test('a 1:N split conserves the source count across targets but never multiplies it', () => {
+    const root = tempRoot('a2-fx-split')
+    put(root, 'src/server/recon/a.ts', lines(1))
+    put(root, 'src/server/recon/b.ts', lines(1))
+    const split = ledgerOf(entry(OLD, 'src/server/recon/a.ts', 'split'), entry(OLD, 'src/server/recon/b.ts', 'split'))
+    const run = () => runFixtureContaminationCheck({ rootDir: root, rules: fixtureRules(), baseline: baseline(OLD, 2), moveLedger: split })
+    assert.equal(run().ok, true)
+    put(root, 'src/server/recon/b.ts', lines(2))
+    const over = run()
+    assert.equal(over.ok, false)
+    assert.deepEqual(over.newEntries.map(e => [e.expectedCount, e.actualCount]), [[2, 3]])
+  })
+})
+
+describe('W0-A2 check-empty-catch: moved/split lifecycle files stay scanned under a conserved budget', () => {
+  const catches = (n: number): string =>
+    Array.from({ length: n }, (_, i) => `export function f${i}() { try { return ${i} } catch { /* swallowed */ } return -1 }`).join('\n') + '\n'
+
+  test('moved lifecycle file (with shim) is scanned at its destination; new empty catches fail closed', () => {
+    const root = tempRoot('a2-ec-move')
+    put(root, 'src/server/lifecycle/board.ts', catches(2))
+    put(root, 'src/server/exec-board.ts', "export * from './lifecycle/board.ts'\n")
+    const baselineByFile = { 'src/server/exec-board.ts': 2 }
+    const ledger = ledgerOf(entry('src/server/exec-board.ts', 'src/server/lifecycle/board.ts'))
+
+    const aliased = runEmptyCatchCheck({ rootDir: root, baselineByFile, moveLedger: ledger, requireBaselinedFiles: true })
+    assert.equal(aliased.ok, true, aliased.regressions.join('\n'))
+    assert.deepEqual(aliased.countsByFile, { 'src/server/lifecycle/board.ts': 2 })
+    assert.deepEqual(aliased.ledgerShims, ['src/server/exec-board.ts'])
+    assert.deepEqual(aliased.missingBaselinedFiles, [])
+
+    put(root, 'src/server/lifecycle/board.ts', catches(3))
+    const grown = runEmptyCatchCheck({ rootDir: root, baselineByFile, moveLedger: ledger })
+    assert.equal(grown.ok, false, 'a new empty catch in the moved file must fail')
+    assert.equal(grown.regressions.length, 1)
+    assert.ok(grown.regressions[0]!.includes('3 empty catch(es) exceeds monotone baseline 2'), grown.regressions[0])
+
+    // Unrecorded move: the leftover shim is flagged and the destination is not silently trusted.
+    const unrecorded = runEmptyCatchCheck({ rootDir: root, baselineByFile, moveLedger: EMPTY_MOVE_LEDGER })
+    assert.equal(unrecorded.ok, false)
+    assert.ok(unrecorded.regressions.some(r => r.includes('pure re-export shim with no scripts/path-moves.json entry')), unrecorded.regressions.join('\n'))
+  })
+
+  test('unrecorded move without a shim fails closed via the missing-baselined-file guard', () => {
+    const root = tempRoot('a2-ec-missing')
+    put(root, 'src/server/lifecycle/board.ts', catches(1))
+    const baselineByFile = { 'src/server/exec-board.ts': 1 }
+    const res = runEmptyCatchCheck({ rootDir: root, baselineByFile, moveLedger: EMPTY_MOVE_LEDGER, requireBaselinedFiles: true })
+    assert.equal(res.ok, false)
+    assert.deepEqual(res.missingBaselinedFiles, ['src/server/exec-board.ts'])
+    const recorded = runEmptyCatchCheck({
+      rootDir: root,
+      baselineByFile,
+      moveLedger: ledgerOf(entry('src/server/exec-board.ts', 'src/server/lifecycle/board.ts')),
+      requireBaselinedFiles: true,
+    })
+    assert.equal(recorded.ok, true, recorded.regressions.join('\n'))
+  })
+
+  test('a 1:N split keeps both targets scanned and conserves (never multiplies) the source budget', () => {
+    const root = tempRoot('a2-ec-split')
+    put(root, 'src/server/lifecycle/run-main.ts', catches(2))
+    put(root, 'src/server/lifecycle/run-side.ts', catches(1))
+    const baselineByFile = { 'src/server/execution.ts': 3, 'src/server/run-disposers.ts': 0 }
+    put(root, 'src/server/run-disposers.ts', 'export const ok = 1\n')
+    const split = ledgerOf(
+      entry('src/server/execution.ts', 'src/server/lifecycle/run-main.ts', 'split'),
+      entry('src/server/execution.ts', 'src/server/lifecycle/run-side.ts', 'split'),
+    )
+    const ok = runEmptyCatchCheck({ rootDir: root, baselineByFile, moveLedger: split, requireBaselinedFiles: true })
+    assert.equal(ok.ok, true, ok.regressions.join('\n'))
+    assert.equal(ok.filesScanned, 3)
+
+    put(root, 'src/server/lifecycle/run-side.ts', catches(2))
+    const over = runEmptyCatchCheck({ rootDir: root, baselineByFile, moveLedger: split })
+    assert.equal(over.ok, false)
+    assert.ok(over.regressions[0]!.includes('ledger group') && over.regressions[0]!.includes('4 empty catch(es) exceeds monotone baseline 3'), over.regressions[0])
+
+    // A zero-pinned file that gains an empty catch still fails regardless of unrelated ledger groups.
+    put(root, 'src/server/lifecycle/run-side.ts', catches(1))
+    put(root, 'src/server/run-disposers.ts', catches(1))
+    assert.equal(runEmptyCatchCheck({ rootDir: root, baselineByFile, moveLedger: split }).ok, false)
   })
 })
