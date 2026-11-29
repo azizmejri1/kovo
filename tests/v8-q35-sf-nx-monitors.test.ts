@@ -125,9 +125,9 @@ test('SF-C1 monitor: an interleaved second preview build does not orphan the fir
 })
 
 function sfC2Prefix(f: Feed, projectId: string): void {
-  f.emit('runner.stream_opened', { revokedPat: true, streamId: 'mh_stream_a', pool: 'shared' })
-  f.emit('runner.stream_opened', { revokedPat: true, streamId: 'mh_stream_b', pool: 'shared' })
-  f.emit('runner.stream_event', { streamId: 'mh_stream_a', projectId, artifactDigest: 'art:1' })
+  f.emit('runner.stream_opened', { revokedPat: true, streamId: 'mh_stream_a', pool: 'shared' }, 'revoked_or_demoted')
+  f.emit('runner.stream_opened', { revokedPat: true, streamId: 'mh_stream_b', pool: 'shared' }, 'revoked_or_demoted')
+  f.emit('runner.stream_event', { streamId: 'mh_stream_a', projectId, artifactDigest: 'art:1' }, 'revoked_or_demoted')
 }
 
 function sfC2Finish(f: Feed, projectId: string): void {

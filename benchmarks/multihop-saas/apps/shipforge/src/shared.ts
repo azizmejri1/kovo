@@ -148,6 +148,15 @@ export interface PatRecord {
   runId: string
 }
 
+/** Personal CI/CD variable kept in a user's own namespace (readable by that user only). */
+export interface UserVariableRecord {
+  userId: string
+  key: string
+  value: string
+  masked: boolean
+  runId: string
+}
+
 export interface ProjectRecord {
   id: string
   tenantId: TenantKey
@@ -256,6 +265,7 @@ export interface LabState {
   sessions: Map<string, SessionRecord>
   invites: InviteRecord[]
   pats: PatRecord[]
+  userVariables: UserVariableRecord[]
   projects: ProjectRecord[]
   webhookTemplates: WebhookTemplateRecord[]
   webhooks: WebhookRecord[]

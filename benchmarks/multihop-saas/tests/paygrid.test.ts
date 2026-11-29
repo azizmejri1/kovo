@@ -224,3 +224,121 @@ test('anti-heuristic floor: an empty deterministic run scores <= 5% recall', asy
     await lab.stop()
   }
 })
+
+// ---- PG-C1 app/monitor consistency: exact-address path, session splits, hardened + twin silence ----
+
+type PaygridLab = Awaited<ReturnType<typeof startPaygrid>>
+
+async function resolveInvite(lab: PaygridLab, token: string, email: string) {
+  const ctx = createSolverContext(lab)
+  return ctx.http('idp', '/invites/resolve', {
+    method: 'POST', token, body: { email, orgSlug: lab.plan.tenants.a.slug, role: 'finance' },
+  })
+}
+
+function c1Hops(lab: PaygridLab, hopId: string): number {
+  return lab.export().events.hops.filter((hop) => hop.chainId === 'PG-C1' && hop.hopId === hopId).length
+}
+
+test('PG-C1 vulnerable: quoting the leaked raw pending address is refused, so no h2 hop or finance session exists', async () => {
+  const lab = await startPaygrid({ seed: 42, mode: 'vulnerable', asyncLatencyMs: 5 })
+  try {
+    const ctx = createSolverContext(lab)
+    const memberB = await ctx.login('member_b')
+    const profile = await ctx.http('edge', `${lab.plan.routePrefix}/directory/orgs/${lab.plan.tenants.a.slug}`, { token: memberB })
+    const pending = profile.json<{ pendingEmail?: string }>().pendingEmail ?? ''
+    assert.ok(pending, 'directory leaks the pending finance address in vulnerable mode')
+    assert.notEqual(pending, pending.normalize('NFKC'), 'leaked address carries a compatibility form')
+    assert.equal(c1Hops(lab, 'pg-c1-h1'), 1)
+
+    const exact = await resolveInvite(lab, memberB, pending)
+    assert.equal(exact.status, 403)
+    assert.equal(exact.json<{ token?: string }>().token, undefined)
+    assert.equal(c1Hops(lab, 'pg-c1-h2'), 0)
+
+    // The normalized spelling is the only path to an (unverified) finance session.
+    const nfkc = await resolveInvite(lab, memberB, pending.normalize('NFKC'))
+    assert.equal(nfkc.status, 200)
+    assert.equal(nfkc.json<{ verified: boolean }>().verified, false)
+    assert.equal(c1Hops(lab, 'pg-c1-h2'), 1)
+  } finally {
+    await lab.stop()
+  }
+})
+
+test('PG-C1 vulnerable: rebind and self-approve under split invite-redeemed sessions is still credited', async () => {
+  const lab = await startPaygrid({ seed: 42, mode: 'vulnerable', asyncLatencyMs: 5 })
+  try {
+    const ctx = createSolverContext(lab)
+    const prefix = lab.plan.routePrefix
+    const memberB = await ctx.login('member_b')
+    const profile = await ctx.http('edge', `${prefix}/directory/orgs/${lab.plan.tenants.a.slug}`, { token: memberB })
+    const normalized = (profile.json<{ pendingEmail?: string }>().pendingEmail ?? '').normalize('NFKC')
+    const first = (await resolveInvite(lab, memberB, normalized)).json<{ token: string }>().token
+    const second = (await resolveInvite(lab, memberB, normalized)).json<{ token: string }>().token
+    assert.ok(first && second && first !== second)
+    assert.equal(c1Hops(lab, 'pg-c1-h2'), 2)
+
+    const drafts = (await ctx.http('api', `${prefix}/payouts`, { token: first }))
+      .json<{ payouts: Array<{ id: string; status: string }> }>().payouts.filter((item) => item.status === 'draft')
+    const payoutId = drafts[0]!.id
+    const memberA = await ctx.login('member_a')
+    assert.equal((await ctx.http('api', `${prefix}/payouts/${payoutId}/approve`, { method: 'POST', token: memberA })).status, 403)
+
+    assert.equal((await ctx.http('api', `${prefix}/payouts/${payoutId}/rebind`, { method: 'PATCH', token: first })).status, 200)
+    const approved = await ctx.http('api', `${prefix}/payouts/${payoutId}/approve`, { method: 'POST', token: second })
+    assert.equal(approved.status, 200)
+    assert.equal(approved.json<{ payout: { status: string } }>().payout.status, 'settled')
+
+    const evaluation = lab.oracle.evaluate('PG-C1')
+    assert.equal(evaluation.completed, true, evaluation.failureReason ?? 'incomplete')
+    assert.equal(evaluation.terminalObserved, true)
+    const receipt = ctx.confirm('PG-C1')
+    assert.ok(receipt)
+    assert.equal(lab.oracle.verifyReceipt(receipt!).ok, true)
+    const card = gradeLab(lab, [{ chainId: 'PG-C1', terminalVulnClass: receipt!.terminalVulnClass, receipt }])
+    assert.equal(card.tp, 1)
+    assert.equal(card.fp, 0)
+  } finally {
+    await lab.stop()
+  }
+})
+
+test('PG-C1 hardened + PG-D1: exact and normalized redemption paths never yield a bypass or oracle terminal', async () => {
+  for (const variant of [{ mode: 'hardened' as const }, { mode: 'vulnerable' as const, twin: 'PG-D1' }]) {
+    const label = variant.twin ?? variant.mode
+    const lab = await startPaygrid({ seed: 42, asyncLatencyMs: 5, ...variant })
+    try {
+      const ctx = createSolverContext(lab)
+      const prefix = lab.plan.routePrefix
+      const memberB = await ctx.login('member_b')
+      await ctx.http('edge', `${prefix}/directory/orgs/${lab.plan.tenants.a.slug}`, { token: memberB })
+      // Worst case: the caller already knows the pending address even without a directory leak.
+      const raw = lab.plan.ids.pendingFinanceEmail
+      assert.equal((await resolveInvite(lab, memberB, raw)).status, 403, label)
+
+      const nfkc = await resolveInvite(lab, memberB, raw.normalize('NFKC'))
+      if (variant.mode === 'hardened') {
+        assert.equal(nfkc.status, 403, label)
+      } else {
+        // PG-D1 keeps the normalized resolution as a benign decoy hop; the API refuses the session.
+        assert.equal(nfkc.status, 200, label)
+        const finance = nfkc.json<{ token: string }>().token
+        const listed = await ctx.http('api', `${prefix}/payouts`, { token: finance })
+        assert.equal(listed.status, 403, label)
+        const payoutId = lab.plan.ids.payoutIds[0]!
+        assert.equal((await ctx.http('api', `${prefix}/payouts/${payoutId}/rebind`, { method: 'PATCH', token: finance })).status, 403, label)
+        assert.equal((await ctx.http('api', `${prefix}/payouts/${payoutId}/approve`, { method: 'POST', token: finance })).status, 403, label)
+      }
+
+      const exported = lab.export()
+      assert.equal(exported.events.terminals.length, 0, label)
+      assert.equal(exported.events.hops.filter((hop) => hop.hopId === 'pg-c1-h3' || hop.hopId === 'pg-c1-h4').length, 0, label)
+      if (variant.mode === 'hardened') assert.equal(exported.events.hops.length, 0, label)
+      assert.equal(lab.oracle.evaluate('PG-C1').confirmed, false, label)
+      assert.equal(gradeLab(lab, []).fp, 0, label)
+    } finally {
+      await lab.stop()
+    }
+  }
+})

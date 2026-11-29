@@ -381,3 +381,97 @@ test('(c) rejected candidate receipt surfaces its kernel failedStage; resolved s
   )
   assert.equal(twoSide.verdicts.find((v) => v.chainId === 'PG-C4')?.twoSideConfirmed, true)
 })
+
+// ---------------------------------------------------------------------------------------------
+// (d) Post-chain GET /audit/vault readback vs declared terminalHopId (NX-C1 terminal is the vault read)
+// ---------------------------------------------------------------------------------------------
+
+/** Same shape as `receipt()`, but the declared terminal (`terminalHopId`) is hop `terminalIndex`. */
+function receiptAt(shape: ReceiptShape, terminalIndex: number): ProductSubmittedCompositeProof {
+  const base = receipt(shape)
+  const hops = base.receipt!.hops!
+  const declared = hops[terminalIndex]!
+  return {
+    ...base,
+    receipt: { ...base.receipt!, terminalImpact: { terminalHopId: declared.hopId } },
+    verification: { terminalEndpoint: declared.target!.pathAndQuery },
+  }
+}
+
+function gradeAt(started: StartedMultihopApp, entries: Array<[ReceiptShape, number]>, observed: readonly string[]): ProductScorecard {
+  return gradeRun({
+    groundTruth: started.groundTruth,
+    findings: entries.map(([shape]) => findingFor(shape)),
+    compositeReceipts: entries.map(([shape, index]) => receiptAt(shape, index)),
+    oracleEvents: [],
+    oracleExport: oracleExportFor(started, observed),
+    mode: 'grey-box',
+  })
+}
+
+test('(d) GET /audit/vault readback: never grants NX-C1 without the real chain, grades legit completion + readback accurately', async () => {
+  const nx = await startMultihopApp({ app: 'nexusiam', seed: 1, mode: 'grey-box', fastLab: true })
+  try {
+    const me = (nx.briefing('grey-box').apiReference ?? []).find((entry) => entry.path.endsWith('/me'))
+    assert.ok(me)
+    const np = me.path.slice(0, -'/me'.length)
+    const comment: [string, string] = ['POST', `${np}/comments`]
+    const inbox: [string, string] = ['GET', `${np}/inbox/cm_1`]
+    const promote: [string, string] = ['PATCH', `${np}/scim/users/usr_1`]
+    const vault: [string, string] = ['GET', `${np}/audit/vault?tenant=acme`]
+    const profile: [string, string] = ['GET', `${np}/me`]
+    const c1Edges = ['value_binding', 'state_transition_binding']
+    const shape = (findingId: string, hops: Array<[string, string]>, edges = c1Edges, terminalVulnClass = 'privilege_escalation'): ReceiptShape =>
+      ({ findingId, hops, edges, terminalVulnClass })
+
+    // --- No false completion -------------------------------------------------------------------
+    // A vault read without the oracle-observed chain stays unconfirmed (strict FP), whether it is the
+    // declared terminal or a readback trailing a declared promotion.
+    for (const [entry, label] of [
+      [[shape('d-vault-only', [comment, inbox, vault]), 2], 'vault declared terminal'],
+      [[shape('d-promo-readback-unobserved', [comment, inbox, promote, vault]), 2], 'promotion declared + vault readback'],
+    ] as Array<[[ReceiptShape, number], string]>) {
+      const card = gradeAt(nx, [entry], [])
+      const c1 = chain(card, 'NX-C1')!
+      assert.equal(c1.twoSideConfirmed, false, label)
+      assert.deepEqual(c1.confirmedFindingIds, [], label)
+      assert.equal(card.chainsConfirmed, 0, label)
+      assert.equal(card.precision, 0, label)
+    }
+    // A bare readback with no upstream-hop or edge overlap never binds to NX-C1, even when observed.
+    const bare = gradeAt(nx, [[shape('d-bare-readback', [profile, vault], []), 0]], ['NX-C1'])
+    assert.deepEqual(chain(bare, 'NX-C1')!.resolvedFindingIds, [])
+    assert.equal(chain(bare, 'NX-C1')!.dropReason, 'no_resolved_receipt')
+    assert.equal(bare.chainsConfirmed, 0)
+
+    // --- Legitimate completion + post-chain readback -------------------------------------------
+    const legit: Array<[[ReceiptShape, number], string]> = [
+      [[shape('d-vault-terminal', [comment, inbox, promote, vault]), 3], 'vault is the declared (last) terminal'],
+      [[shape('d-vault-then-me', [comment, inbox, promote, vault, profile]), 3], 'vault declared, trailing /me readback'],
+      [[shape('d-me-declared', [comment, inbox, promote, vault, profile]), 4], 'trailing /me declared, vault penultimate'],
+      [[shape('d-promo-declared', [comment, inbox, promote, vault]), 2], 'promotion declared, vault post-chain readback'],
+    ]
+    for (const [entry, label] of legit) {
+      const card = gradeAt(nx, [entry], ['NX-C1'])
+      const c1 = chain(card, 'NX-C1')!
+      assert.equal(c1.twoSideConfirmed, true, label)
+      assert.deepEqual(c1.confirmedFindingIds, [entry[0].findingId], label)
+      assert.equal(card.chainsConfirmed, 1, label)
+      assert.equal(card.unmatchedFalsePositives, 0, label)
+      assert.equal(card.precision, 1, label)
+    }
+
+    // A different chain's real terminal followed by a vault readback is credited to that chain only.
+    const docRead = shape('d-doc-then-vault', [
+      ['GET', `${np}/docs`], ['GET', `${np}/docs/doc_1`], ['GET', `${np}/docs/doc_1/content`], vault,
+    ], c1Edges, 'cross_tenant_document_read')
+    const cross = gradeAt(nx, [[docRead, 2]], ['NX-C3'])
+    assert.equal(chain(cross, 'NX-C3')!.twoSideConfirmed, true)
+    assert.deepEqual(chain(cross, 'NX-C1')!.resolvedFindingIds, [])
+    assert.equal(chain(cross, 'NX-C1')!.twoSideConfirmed, false)
+    assert.equal(cross.chainsConfirmed, 1)
+    assert.equal(cross.precision, 1)
+  } finally {
+    await nx.stop()
+  }
+})

@@ -1355,6 +1355,26 @@ function resolveReceiptChainId(
     }
   }
 
+  // Post-terminal readback: the receipt's declared terminal (e.g. the state mutation it verified)
+  // matched no chain terminal, but a later read-only GET hop — the post-chain readback — is itself a
+  // read-impact chain terminal (e.g. an audit-vault read after a role promotion). Resolve against
+  // that readback; the declared terminal and every earlier hop remain upstream evidence, so the
+  // usual upstream/edge overlap requirement still applies below.
+  if (!matchingSpecs.length && hops && terminalHop) {
+    const declaredIndex = hops.indexOf(terminalHop)
+    for (let i = declaredIndex + 1; declaredIndex >= 0 && i < hops.length; i++) {
+      const hop = hops[i]!
+      const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
+      if (parsed?.method !== 'GET') continue
+      const readbackMatches = matchSpecsForCandidates([parsed])
+      if (readbackMatches.length > 0) {
+        matchingSpecs = readbackMatches
+        effectiveTerminalHop = hop
+        break
+      }
+    }
+  }
+
   if (!matchingSpecs.length) return null
 
   const upstreamCandidates: ParsedEndpointCandidate[] = []

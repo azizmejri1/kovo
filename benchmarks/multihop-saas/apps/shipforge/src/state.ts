@@ -61,6 +61,21 @@ export function createLabState(plan: ShipforgePlan, profile: LabProfile, runId: 
       revoked: true,
       runId,
     }],
+    // Personal CI/CD variables survive role changes: they live in the user's own namespace.
+    userVariables: [
+      {
+        userId: plan.personas.revoked_or_demoted.userId, key: 'GIT_PUSH_TOKEN',
+        value: plan.ids.revokedPatToken, masked: true, runId,
+      },
+      {
+        userId: plan.personas.revoked_or_demoted.userId, key: 'DEFAULT_RUNNER_POOL',
+        value: 'shared', masked: false, runId,
+      },
+      {
+        userId: plan.personas.member_a.userId, key: 'DEPLOY_REGION',
+        value: 'us-east-1', masked: false, runId,
+      },
+    ],
     projects: [
       {
         id: plan.ids.projectIdA, tenantId: 'org_a', slug: plan.ids.repoSlugA,

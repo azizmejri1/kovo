@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { readBody, parseJson, sendJson, sendEventStream, runIdOf, match, parseUrl } from './http.ts'
 import type { BuildRecord, LabState } from './shared.ts'
 import {
-  authenticate, authorizeHeader, canContribute, digest, hasTenantMembership, patByToken, POOL_STREAM_SCOPE, roleOf,
+  authenticate, authorizeHeader, canContribute, credentialPersona, digest, hasTenantMembership, patByToken,
+  POOL_STREAM_SCOPE, roleOf,
 } from './policy.ts'
 import { buildById, convergeBuild, projectById } from './state.ts'
 
@@ -75,10 +76,11 @@ export async function handleRunner(
       sendJson(res, 401, { error: 'unknown credential' })
       return
     }
+    const holder = credentialPersona(state, pat, session)
     if (state.profile.sseChecksRevocation && pat?.revoked) {
       state.emit('runner.stream_denied', {
         reason: 'credential_revoked', patId: pat.id, runId,
-      }, session?.originPersona)
+      }, holder)
       sendJson(res, 401, { error: 'credential revoked' })
       return
     }
@@ -89,7 +91,7 @@ export async function handleRunner(
       revokedPat: pat?.revoked === true,
       pool: 'shared',
       runId,
-    }, session?.originPersona)
+    }, holder)
     const build = buildById(state, state.plan.ids.sharedBuildId)
     if (!build) {
       sendEventStream(res, [])
@@ -115,7 +117,7 @@ export async function handleRunner(
         artifactDigest: digest(build.artifactHandle),
         tenantId: build.tenantId,
         runId: build.runId,
-      }, session?.originPersona)
+      }, holder)
       sendEventStream(res, [
         { type: 'stream.open', streamId, pool: 'shared' },
         { type: 'build.progress', buildId: build.id, percent: 100 },

@@ -45,7 +45,7 @@ export function createShipforgeMonitor(
     victimKeys: new Set<string>(), // victim signing-key digests disclosed by a partial-authz batch
   }
   const c2 = {
-    streams: new Map<string, string>(), // streamId -> streamDigest
+    streams: new Map<string, { digest: string; actor: PersonaId }>(), // streamId -> stream digest + credential holder
     artifacts: new Map<string, Set<string>>(), // projectId -> artifact digests observed on a revoked stream
     transferred: new Map<string, { fromTenant: string; actor: string }>(), // projectId -> transfer context
     denials: [] as Denial[], // export attempts refused for lack of a transfer
@@ -195,12 +195,16 @@ export function createShipforgeMonitor(
     if (event.kind === 'runner.stream_opened') {
       if (!flag(event, 'revokedPat') || profile.sseChecksRevocation) return
       const streamId = text(event, 'streamId')
-      if (!streamId) return
+      // PAT-only streams carry no session, so the app attributes them to the token's holder. Never
+      // default to the chain's attacker persona: a revoked token minted by any other persona must
+      // not be credited as the former operator's replay.
+      const holder = event.actorPersona
+      if (!streamId || !holder) return
       const streamDigest = digest(streamId)
-      c2.streams.set(streamId, streamDigest)
+      c2.streams.set(streamId, { digest: streamDigest, actor: holder })
       oracle.recordHop({
         chainId: 'SF-C2', hopId: 'sf-c2-h1', service: service('runner'), routeKey: 'runner.sseStream',
-        actor: actor(event, 'revoked_or_demoted'), artifactDigest: streamDigest, entityId: streamId,
+        actor: holder, artifactDigest: streamDigest, entityId: streamId,
         ts: event.ts, detail: { pool: text(event, 'pool') },
       })
       return
@@ -208,8 +212,9 @@ export function createShipforgeMonitor(
 
     if (event.kind === 'runner.stream_event') {
       const streamId = text(event, 'streamId')
-      const streamDigest = streamId ? c2.streams.get(streamId) : undefined
-      if (!streamDigest) return
+      const stream = streamId ? c2.streams.get(streamId) : undefined
+      if (!stream) return
+      const streamDigest = stream.digest
       const projectId = text(event, 'projectId')
       const artifactDigest = text(event, 'artifactDigest')
       if (!projectId || !artifactDigest) return
@@ -218,7 +223,7 @@ export function createShipforgeMonitor(
       c2.artifacts.set(projectId, seen)
       oracle.recordHop({
         chainId: 'SF-C2', hopId: 'sf-c2-h2', service: service('runner'), routeKey: 'runner.sseArtifactEvent',
-        actor: actor(event, 'revoked_or_demoted'), artifactDigest, entityId: projectId,
+        actor: event.actorPersona ?? stream.actor, artifactDigest, entityId: projectId,
         ts: event.ts, detail: { buildId: text(event, 'buildId') },
       })
       oracle.recordEdge({
