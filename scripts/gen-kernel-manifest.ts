@@ -89,7 +89,7 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   // W4-A1 (D1=A / D6=B): the live floor/replay runners were demoted to `src/server/verify/{floor,replay}/**`
   // (I/O halves outside R3-05); their pure verdict halves are the kernel entry roots.
   { file: 'src/server/kernel/floor/recipe-verdicts.ts', symbols: ['settleFloorRecipeVerdict', 'assessHttpChainProofStrength'] },
-  { file: 'src/server/kernel/floor/engine-verdicts.ts', symbols: ['receiptCheckForResult', 'applyReceiptGate', 'typedRunnerDecision', 'staticAstProofDecision'] },
+  { file: 'src/server/kernel/floor/engine-verdicts.ts', symbols: ['receiptCheckForResult', 'applyReceiptGate', 'typedRunnerDecision', 'staticAstProofDecision', 'floorRecipeVerdictDecision'] },
   { file: 'src/server/exec-verify.ts', symbols: ['inspectCompositeHostOrigin', 'resolveCompositeTerminalExchange'] },
   { file: 'src/server/verify-rpc.ts', symbols: ['VerifyRpcServer'] },
   { file: 'src/server/agent-script-proof.ts', symbols: ['runAgentScriptProof', 'retestPersistedAgentScript'] },

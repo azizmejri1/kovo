@@ -212,6 +212,14 @@ export type HttpChainAssertionEvidence = 'status_only' | 'unbound_content' | 'co
  * field comparison (a dynamic page differs on every request); `content_bound` compares structured
  * fields, extracted identifiers, canary/canary-fingerprint evidence or secret fingerprints.
  */
+/** Strip jq double-quoted strings and `#` line comments so prose/literals cannot spoof structural tokens. */
+function stripJqCommentsAndStrings(program: string): string {
+  return program.replace(/"(?:[^"\\]|\\.)*"|#[^\n]*/g, ' ')
+}
+
+const TOP_LEVEL_PROOF_RE = /(?:^|[^A-Za-z0-9_$\]])\.(?:proofMatches|extractedVars|secretMatches|canary|cacheProof|uploadProof|cryptographicProofPassed)\b/
+const TOP_LEVEL_CANARY_OR_PROOF_RE = /(?:^|[^A-Za-z0-9_$\]])\.(?:canary|proof)\b(?!\s*(?:==\s*(?:null|false)\b|\|\s*not\b))/
+
 export function classifyHttpChainAssertion(program: string): HttpChainAssertionEvidence {
   const fields = new Set<string>()
   for (const match of program.matchAll(/\.steps\.[A-Za-z0-9_-]+\.([A-Za-z0-9_]+)/g)) {
@@ -219,11 +227,12 @@ export function classifyHttpChainAssertion(program: string): HttpChainAssertionE
   }
   const contentFields = [...fields].filter(field =>
     field !== 'status' && field !== 'statuses' && field !== 'id' && field !== 'role' && field !== 'batchcount')
-  const topLevelProof = /\.(?:proofMatches|extractedVars|secretMatches|canary|cacheProof|uploadProof|cryptographicProofPassed)\b/.test(program)
+  const stripped = stripJqCommentsAndStrings(program)
+  const topLevelProof = TOP_LEVEL_PROOF_RE.test(stripped)
   if (contentFields.length === 0) return topLevelProof ? 'content_bound' : 'status_only'
   if (fields.has('json') || fields.has('secretmatches')) return 'content_bound'
   const identifierBound = topLevelProof ||
-    /\$[A-Za-z_][A-Za-z0-9_]*/.test(program) ||
+    /\$[A-Za-z_][A-Za-z0-9_]*/.test(stripped) ||
     /\.(?:body|bodyPreview)\s*\|\s*(?:index|contains|startswith|endswith|test|match|capture|split|ltrimstr|rtrimstr)\s*\(/.test(program) ||
     /\b(?:index|contains|startswith|endswith)\s*\(\s*(?:"[^"]*"|\$[A-Za-z_])/.test(program)
   if (identifierBound) return 'content_bound'
@@ -357,27 +366,30 @@ function detectHttpChainDifferential(
     }
   }
 
-  // 4. A privileged mutation succeeds and a later read observes the mutated state (or its removal).
+  // 4. A privileged mutation succeeds and a later read on the same route observes the mutated state (or 4xx removal).
   const mutatingProbe = probes.find(step => MUTATING_REPLAY_METHODS.has(step.method) && isSuccessStatus(step.status))
   if (mutatingProbe) {
     const reads = snapshots.filter(step => READ_ONLY_REPLAY_METHODS.has(step.method) && step.index !== mutatingProbe.index)
     const before = [...reads].reverse().find(step => step.index < mutatingProbe.index && isSuccessStatus(step.status) && step.bodyBytes > 0)
-    const after = reads.find(step => step.index > mutatingProbe.index)
-    if (before && after) {
-      if ((after.status !== null && after.status >= 400) || (after.bodyBytes > 0 && after.body !== before.body)) {
+    const after = before ? reads.find(step => step.index > mutatingProbe.index && step.route === before.route && step.route !== '') : undefined
+    if (before && after && after.status !== null && after.status < 500) {
+      if (after.status >= 400 || (isSuccessStatus(after.status) && after.bodyBytes > 0 && after.body !== before.body)) {
         return 'state_delta'
       }
     }
   }
 
-  // 5. Identifier-bound proof: pre-redaction secret fingerprints or an asserted marker observed only
-  //    in the probe response.
+  // 5. Identifier-bound proof: pre-redaction secret fingerprints or an asserted non-echoed marker
+  //    observed only in a 2xx probe response (requires at least one recorded control exchange).
   if (probes.some(step => isSuccessStatus(step.status) && step.secretMatches > 0)) return 'identifier_proof'
-  const controlBodies = controls.map(step => step.body)
-  for (const literal of jqStringLiterals(assertionsJq)) {
-    if (probes.some(step => step.body !== '' && step.body.includes(literal)) &&
-        !controlBodies.some(body => body.includes(literal))) {
-      return 'identifier_proof'
+  const recordedControls = controls.filter(step => step.status !== null)
+  if (recordedControls.length > 0) {
+    const controlBodies = recordedControls.map(step => step.body)
+    for (const literal of jqStringLiterals(assertionsJq)) {
+      if (probes.some(step => isSuccessStatus(step.status) && step.body !== '' && step.body.includes(literal) && !`${step.pathAndQuery}\n${step.requestBody ?? ''}`.includes(literal)) &&
+          !controlBodies.some(body => body.includes(literal))) {
+        return 'identifier_proof'
+      }
     }
   }
 
@@ -442,9 +454,9 @@ export function assessHttpChainProofStrength(
       reason: 'Authorization claim is status-only: a 2xx status (or status equality) is not an access-control differential. Assert a cross-actor resource read, a field/identifier bound to the victim object, or a state delta.',
     }
   }
-  // Canary / cryptographic proof is produced by the verifier itself (distinct control vs probe
-  // tokens, non-destructive math), so it is already an identifier-bound execution differential.
-  if (/\.(?:canary|proof)\b/.test(spec.assertionsJq ?? '')) {
+  // Top-level verifier-minted canary/cryptographic proof (never nested `.json.proof`, comments, strings, or empty runs).
+  if (snapshots.some(step => step.role === 'probe' && step.status !== null) &&
+      TOP_LEVEL_CANARY_OR_PROOF_RE.test(stripJqCommentsAndStrings(spec.assertionsJq ?? ''))) {
     return {
       claim: 'authorization',
       assertionEvidence,

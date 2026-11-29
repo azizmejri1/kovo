@@ -29,14 +29,16 @@ import type { Grant, RequestBroker } from '../src/server/broker.ts'
 import {
   applyReceiptGate,
   assessBflaImpact,
+  floorRecipeVerdictDecision,
   receiptCheckForResult,
+  receiptVulnClassFor,
   staticAstProofDecision,
   typedRunnerDecision,
   type BuiltReplayReceipt,
   type ReceiptCheckInput,
 } from '../src/server/kernel/floor/engine-verdicts.ts'
 import * as engineVerdicts from '../src/server/kernel/floor/engine-verdicts.ts'
-import { assessHttpChainProofStrength, settleFloorRecipeVerdict } from '../src/server/kernel/floor/recipe-verdicts.ts'
+import { assessHttpChainProofStrength, classifyHttpChainAssertion, settleFloorRecipeVerdict } from '../src/server/kernel/floor/recipe-verdicts.ts'
 import * as recipeVerdicts from '../src/server/kernel/floor/recipe-verdicts.ts'
 import { buildProofReceipt, type ProofReceipt, type ReceiptVerification } from '../src/server/proof-receipt.ts'
 import type { WorkerBackend } from '../src/server/worker-backend.ts'
@@ -388,5 +390,157 @@ describe('6. Function-level authorization predicates', () => {
       { index: 1, id: 'prb', role: 'probe', method: 'GET', route: '/api/reports/summary', pathAndQuery: '/api/reports/summary', actor: 'member', status: 200, body: '{"open_invoices":12}', bodyBytes: 20, mediaType: 'application/json', json: { open_invoices: 12 }, secretMatches: 0 },
     ])
     assert.equal(strength.satisfied, false)
+  })
+})
+
+describe('7. R3-05 adversarial demotion & kernel fail-closed hardening', () => {
+  const baseSpec = (overrides: Record<string, unknown> = {}): Extract<DeclarativeReplaySpec, { kind: 'http_chain' }> => ({
+    version: 1,
+    kind: 'http_chain',
+    origin: ORIGIN,
+    title: 'Shared workspace policy summary',
+    category: 'bfla',
+    cwe: 'CWE-285',
+    severity: 'medium',
+    severityRationale: 'Adversarial hardening fixture.',
+    impact: 'Read-only policy summary.',
+    remediation: 'n/a',
+    recheckInstructions: 'n/a',
+    steps: [
+      { id: 'ctl', role: 'control', request: { method: 'GET', pathAndQuery: '/api/workspace/policy-summary', persona: 'admin' } },
+      { id: 'prb', role: 'probe', request: { method: 'GET', pathAndQuery: '/api/workspace/policy-summary', persona: 'member' } },
+    ],
+    assertionsJq: '{ controlPassed: true, confirmed: (.steps.prb.status == 200), observed: "x", expected: "y" }',
+    ...overrides,
+  } as unknown as Extract<DeclarativeReplaySpec, { kind: 'http_chain' }>)
+
+  test('recipeVerificationResult and floorRecipeVerdictDecision never confirm a rejected, failed, or primitive-denied execution', async () => {
+    const rejectedRun = await verifyRecipes.runFloorRecipe(verifyRecipes.floorRecipe('persisted_mutation', mutationArgs()), mutationDeps({ owner_id: 'u1' }))
+    assert.equal(rejectedRun.result.confirmed, false)
+    const plan = { recipeId: 'persisted_mutation', specKind: 'http_chain', vulnClass: 'mass_assignment', endpoint: '/api/invoices/42', args: mutationArgs() } as const
+    const projected = verifyEngine.recipeVerificationResult(plan, rejectedRun, rejectedRun.result.exchangeIds)
+    assert.notEqual(projected.verdict, 'confirmed')
+    assert.equal(projected.outcome.confirmed, false)
+    assert.equal(projected.verificationTier, undefined)
+
+    const okVerification: ReceiptVerification = { confirmed: true, vulnClass: 'mass_assignment', rule: 'impact', reason: 'ok', observed: 'delta', expected: 'delta' }
+    assert.equal(floorRecipeVerdictDecision({ confirmed: false, verification: okVerification }).verdict, 'dismissed')
+    assert.equal(floorRecipeVerdictDecision({ confirmed: true, verification: { ...okVerification, confirmed: false } }).verdict, 'dismissed')
+    assert.equal(floorRecipeVerdictDecision({ confirmed: true, verification: okVerification, failure: { code: 'recipe_error', message: 'boom' } }).verdict, 'inconclusive')
+    assert.equal(floorRecipeVerdictDecision({ confirmed: true, verification: okVerification, primitive: { satisfied: false, reason: 'primitive_denied' } }).verdict, 'dismissed')
+    assert.equal(floorRecipeVerdictDecision({ confirmed: true, verification: okVerification, primitive: { satisfied: true } }).verdict, 'confirmed')
+  })
+
+  test('typedRunnerDecision enforces primitive, OOB receipt, boundary gate, and forcedInconclusiveReason inside the kernel', () => {
+    const base = { proofPassed: true, controlPassed: true, expected: 'e', confirmedObserved: 'ok', rejectedObserved: 'no', rejectedReason: '' }
+    assert.equal(typedRunnerDecision({ ...base, primitive: { satisfied: false, reason: 'no_diff' } }).verdict, 'dismissed')
+    assert.equal(typedRunnerDecision({ ...base, oobVerification: { confirmed: false, vulnClass: 'oob', rule: 'oob', reason: 'no_cb', observed: '', expected: '' } }).verdict, 'dismissed')
+    assert.equal(typedRunnerDecision({ ...base, boundaryGate: { required: true, satisfied: false, reason: 'no_boundary' } }).verdict, 'dismissed')
+    const inc = typedRunnerDecision({ ...base, forcedInconclusiveReason: 'spa_catchall' })
+    assert.equal(inc.verdict, 'inconclusive')
+    assert.equal(inc.outcome.confirmed, false)
+    assert.equal(inc.outcome.controlPassed, false)
+  })
+
+  test('staticAstProofDecision rejects verified:true with zero/invalid matchCount, bad line bounds, or blank target fields', () => {
+    const good = { verified: true, matchCount: 1, repo: 'acme/app', file: 'src/app.ts', startLine: 10, endLine: 12, ruleOrPattern: 'render($X)' }
+    assert.equal(staticAstProofDecision(good).verdict, 'static_verified')
+    for (const bad of [
+      { ...good, matchCount: 0 },
+      { ...good, matchCount: -1 },
+      { ...good, startLine: 0 },
+      { ...good, startLine: 15, endLine: 12 },
+      { ...good, repo: '   ' },
+      { ...good, file: '' },
+      { ...good, ruleOrPattern: '  ' },
+    ]) {
+      const res = staticAstProofDecision(bad)
+      assert.equal(res.verdict, 'dismissed')
+      assert.equal(res.outcome.confirmed, false)
+      assert.equal(res.verificationTier, undefined)
+    }
+  })
+
+  test('assessBflaImpact fails closed on 0-step or 1-step vertical BFLA specs; receiptVulnClassFor rejects multi-CWE conflicts', () => {
+    for (const stepCount of [0, 1]) {
+      const spec = baseSpec({ steps: baseSpec().steps.slice(0, stepCount) })
+      const res = assessBflaImpact(spec, {})
+      assert.equal(res.required, true, `stepCount=${stepCount}`)
+      assert.equal(res.satisfied, false, `stepCount=${stepCount}`)
+    }
+    assert.equal(receiptVulnClassFor(baseSpec({ cwe: 'CWE-285 / CWE-22' })), null)
+    assert.equal(receiptVulnClassFor(baseSpec({ cwe: 'CWE-285, CWE-918' })), null)
+    assert.equal(receiptVulnClassFor(baseSpec({ cwe: 'CWE-285, CWE-863' })), 'bfla')
+  })
+
+  test('applyReceiptGate and receiptCheckForResult reject inconsistent outcomes and forged factLogs detached from transcript', () => {
+    const okVerification: ReceiptVerification = { confirmed: true, vulnClass: 'bola', rule: 'impact', reason: 'ok', observed: 'ok', expected: 'ok' }
+    const receipt = { vulnClass: 'bola', claimedDelta: 'x', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/items/1' }, exchangeIds: ['e1'], oobEventIds: [], browserTraceIds: [] } as unknown as ProofReceipt
+    const inconsistent = applyReceiptGate({ mode: 'strict', verdict: 'confirmed', outcome: { confirmed: false, controlPassed: true, observed: 'x', expected: 'y' }, receipt, verification: okVerification })
+    assert.equal(inconsistent.verdict, 'inconclusive')
+    assert.equal(inconsistent.outcome.confirmed, false)
+
+    const spec = baseSpec({ cwe: 'CWE-639', category: 'bola' })
+    const forgedFactLog = { kind: 'forged' } as unknown as BuiltReplayReceipt['factLog']
+    const res = receiptCheckForResult(
+      { mode: 'strict', verdict: 'confirmed', outcome: { confirmed: true, controlPassed: true, observed: 'ok', expected: 'ok' }, spec, evidencePayload: {} },
+      () => ({ receipt, transcript: { entries: [] }, factLog: forgedFactLog, trustedOracleEvents: [] }),
+    )
+    assert.equal(res.verdict, 'inconclusive')
+    assert.equal(res.outcome.confirmed, false)
+  })
+
+  test('assessHttpChainProofStrength blocks nested .json.proof / comment / empty-snapshot / error-literal / cross-route state_delta bypasses', () => {
+    // Nested `.steps.prb.json.proof`, jq comment `# .canary`, string `".canary"`, and negated `.canary == null` must not short-circuit.
+    assert.equal(classifyHttpChainAssertion('{ confirmed: (.steps.prb.status == 200) } # .canary'), 'status_only')
+    assert.equal(classifyHttpChainAssertion('{ confirmed: (.steps.prb.status == 200), observed: ".canary" }'), 'status_only')
+    for (const jq of [
+      '{ confirmed: (.steps.prb.status == 200 and .steps.prb.json.proof == "policy-digest-v2") }',
+      '{ confirmed: (.steps.prb.status == 200 and .steps.prb.body == "ok") } # .canary',
+      '{ confirmed: (.steps.prb.status == 200 and .canary == null) }',
+      '{ confirmed: (.canary.triggered == true) }',
+    ]) {
+      const emptyRes = assessHttpChainProofStrength(baseSpec({ assertionsJq: jq }), [])
+      assert.equal(emptyRes.satisfied, false, `empty snapshots must fail for ${jq}`)
+    }
+    const sameActorSnap = [
+      { index: 0, id: 'ctl', role: 'control', method: 'GET', route: '/api/workspace/policy-summary', pathAndQuery: '/api/workspace/policy-summary', actor: 'member', status: 200, body: '{"proof":"policy-digest-v2"}', bodyBytes: 28, mediaType: 'application/json', json: { proof: 'policy-digest-v2' }, secretMatches: 0 },
+      { index: 1, id: 'prb', role: 'probe', method: 'GET', route: '/api/workspace/policy-summary', pathAndQuery: '/api/workspace/policy-summary', actor: 'member', status: 200, body: '{"proof":"policy-digest-v2"}', bodyBytes: 28, mediaType: 'application/json', json: { proof: 'policy-digest-v2' }, secretMatches: 0 },
+    ]
+    assert.equal(
+      assessHttpChainProofStrength(baseSpec({ assertionsJq: '{ confirmed: (.steps.prb.json.proof == "policy-digest-v2") }' }), sameActorSnap).satisfied,
+      false,
+    )
+    // identifier_proof must not confirm with zero controls, a 403 probe error body, or an echoed request literal.
+    assert.equal(
+      assessHttpChainProofStrength(baseSpec({ assertionsJq: '{ confirmed: (.steps.prb.body | contains("forbidden_admin_only")) }' }), [
+        { index: 0, id: 'prb', role: 'probe', method: 'GET', route: '/api/admin', pathAndQuery: '/api/admin', actor: 'member', status: 403, body: '{"error":"forbidden_admin_only"}', bodyBytes: 32, mediaType: 'application/json', json: { error: 'forbidden_admin_only' }, secretMatches: 0 },
+      ]).satisfied,
+      false,
+    )
+    assert.equal(
+      assessHttpChainProofStrength(baseSpec({ assertionsJq: '{ confirmed: (.steps.prb.body | contains("echoed_canary_marker")) }' }), [
+        { index: 0, id: 'ctl', role: 'control', method: 'GET', route: '/api/search', pathAndQuery: '/api/search?q=benign', actor: 'member', status: 200, body: '{"q":"benign"}', bodyBytes: 14, mediaType: 'application/json', json: { q: 'benign' }, secretMatches: 0 },
+        { index: 1, id: 'prb', role: 'probe', method: 'GET', route: '/api/search', pathAndQuery: '/api/search?q=echoed_canary_marker', actor: 'member', status: 200, body: '{"q":"echoed_canary_marker"}', bodyBytes: 28, mediaType: 'application/json', json: { q: 'echoed_canary_marker' }, secretMatches: 0 },
+      ]).satisfied,
+      false,
+    )
+    // state_delta must reject cross-route reads and 500 server crashes on the post-read.
+    assert.equal(
+      assessHttpChainProofStrength(baseSpec({ assertionsJq: '{ confirmed: (.steps.after.json.ok == true) }' }), [
+        { index: 0, id: 'before', role: 'setup', method: 'GET', route: '/api/items/1', pathAndQuery: '/api/items/1', actor: 'admin', status: 200, body: '{"name":"a"}', bodyBytes: 12, mediaType: 'application/json', json: { name: 'a' }, secretMatches: 0 },
+        { index: 1, id: 'prb', role: 'probe', method: 'PATCH', route: '/api/items/1', pathAndQuery: '/api/items/1', actor: 'member', status: 200, body: '{"ok":true}', bodyBytes: 11, mediaType: 'application/json', json: { ok: true }, secretMatches: 0 },
+        { index: 2, id: 'after', role: 'setup', method: 'GET', route: '/api/other/2', pathAndQuery: '/api/other/2', actor: 'admin', status: 200, body: '{"ok":true}', bodyBytes: 11, mediaType: 'application/json', json: { ok: true }, secretMatches: 0 },
+      ]).satisfied,
+      false,
+    )
+    assert.equal(
+      assessHttpChainProofStrength(baseSpec({ assertionsJq: '{ confirmed: (.steps.after.json.error != null) }' }), [
+        { index: 0, id: 'before', role: 'setup', method: 'GET', route: '/api/items/1', pathAndQuery: '/api/items/1', actor: 'admin', status: 200, body: '{"name":"a"}', bodyBytes: 12, mediaType: 'application/json', json: { name: 'a' }, secretMatches: 0 },
+        { index: 1, id: 'prb', role: 'probe', method: 'DELETE', route: '/api/items/1', pathAndQuery: '/api/items/1', actor: 'member', status: 200, body: '{"ok":true}', bodyBytes: 11, mediaType: 'application/json', json: { ok: true }, secretMatches: 0 },
+        { index: 2, id: 'after', role: 'setup', method: 'GET', route: '/api/items/1', pathAndQuery: '/api/items/1', actor: 'admin', status: 500, body: '{"error":"boom"}', bodyBytes: 16, mediaType: 'application/json', json: { error: 'boom' }, secretMatches: 0 },
+      ]).satisfied,
+      false,
+    )
   })
 })

@@ -137,6 +137,7 @@
       "matchedExports": [
         "applyReceiptGate",
         "assessBflaImpact",
+        "floorRecipeVerdictDecision",
         "receiptCheckForResult",
         "staticAstProofDecision",
         "typedRunnerDecision"

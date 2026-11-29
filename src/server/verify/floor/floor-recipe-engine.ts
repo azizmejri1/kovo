@@ -70,7 +70,7 @@ import { defaultTerminalOracleRegistry } from '../../terminal-oracle-registry.ts
 import { evaluateUniversalPrimitive, resolveUniversalPrimitive } from '../../v8-oracle-families.ts'
 import type { HostSignedRecord, SignatureVerifier, UniversalEvidencePrimitive, UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'
 import type { ReplayReceiptCheck, ReplayVerdict, ReplayVerificationResult, RetestReplayResult, RetestVerdict } from '../replay/replay-verifier.ts'
-import { CWE_NUMBER_RE, impactStepsFromStepsOut, receiptVulnClassFor, staticAstProofDecision, typedRunnerDecision, vulnClassForImpactClass } from '../../kernel/floor/engine-verdicts.ts'
+import { CWE_NUMBER_RE, floorRecipeVerdictDecision, impactStepsFromStepsOut, receiptVulnClassFor, staticAstProofDecision, typedRunnerDecision, vulnClassForImpactClass } from '../../kernel/floor/engine-verdicts.ts'
 import type { BuiltReplayReceipt } from '../../kernel/floor/engine-verdicts.ts'
 
 // Stable engine surface re-exported from the confirmation kernel (definitions live in `kernel/floor/*`).
@@ -1285,7 +1285,7 @@ export function recipeVerificationResult(
   execution: FloorRecipeExecution,
   exchangeIds: readonly string[],
 ): ReplayVerificationResult {
-  return recipeResult(plan, execution, exchangeIds, true)
+  return recipeResult(plan, execution, exchangeIds)
 }
 
 /** Retest projection: `reproduced` keeps the confirmation shape, a rejected receipt is `dismissed`. */
@@ -1294,7 +1294,7 @@ export function recipeRetestResult(
   execution: FloorRecipeExecution,
   exchangeIds: readonly string[],
 ): ReplayVerificationResult {
-  return recipeResult(plan, execution, exchangeIds, execution.result.confirmed)
+  return recipeResult(plan, execution, exchangeIds)
 }
 
 export { classifyRetestHealth } from '../../retest-health.ts'
@@ -1403,9 +1403,15 @@ function recipeResult(
   plan: FloorRecipePlan,
   execution: FloorRecipeExecution,
   exchangeIds: readonly string[],
-  confirmed: boolean,
 ): ReplayVerificationResult {
   const verification = execution.result.verification
+  // Kernel verdict: never trust a caller-forced boolean; derive confirmation fail-closed from settlement + receipt + primitive.
+  const decision = floorRecipeVerdictDecision({
+    confirmed: execution.result.confirmed,
+    verification,
+    failure: execution.failure,
+    primitive: execution.primitive,
+  })
   const steps = recordSteps(plan.args.origin, execution)
   const burstResults = plan.specKind === 'race_burst'
     ? execution.result.steps
@@ -1420,7 +1426,7 @@ function recipeResult(
     recipe: plan.recipeId,
     tier1Primitive: execution.primitive
       ? { primitive: execution.primitive.primitive, subRule: execution.primitive.subRule, satisfied: execution.primitive.satisfied, reason: execution.primitive.reason }
-      : { primitive: resolveUniversalPrimitive(plan.vulnClass), satisfied: confirmed, rule: verification.rule },
+      : { primitive: resolveUniversalPrimitive(plan.vulnClass), satisfied: decision.confirmed, rule: verification.rule },
     receipt: execution.receipt,
     verification,
     ...(burstResults && burstResults.length > 0 ? { burst: { results: burstResults } } : {}),
@@ -1433,22 +1439,10 @@ function recipeResult(
     exchangeIds: [...execution.result.exchangeIds],
   }
   const evidenceSha256 = createHash('sha256').update(JSON.stringify(evidencePayload)).digest('hex')
-  const isRecipeError = !confirmed && execution.failure?.code === 'recipe_error'
-  const reason = isRecipeError
-    ? (execution.failure?.message ?? verification.reason)
-    : !confirmed && execution.failure?.code === 'precondition_unsatisfied'
-      ? execution.failure.message
-      : verification.reason
   return {
-    verdict: confirmed ? 'confirmed' : isRecipeError ? 'inconclusive' : 'dismissed',
-    ...(confirmed ? { verificationTier: 'runtime_confirmed' as const } : {}),
-    outcome: {
-      confirmed,
-      controlPassed: confirmed,
-      observed: verification.observed.slice(0, 1200),
-      expected: verification.expected.slice(0, 1200),
-      reason: reason.slice(0, 1200),
-    },
+    verdict: decision.verdict,
+    ...(decision.verificationTier ? { verificationTier: decision.verificationTier } : {}),
+    outcome: decision.outcome,
     exchangeIds: [...exchangeIds],
     exchanges: [],
     evidencePayload,
@@ -1904,7 +1898,7 @@ export async function runRceProofRecipe(
     const reason = deterministicProofPassed
       ? `Control step returned unexpected HTTP ${controlEx.status}.`
       : 'Cryptographic non-destructive proof-of-execution check did not pass (possible reflection or unexecuted payload).'
-    const decision = typedRunnerDecision({ proofPassed: deterministicProofPassed, controlPassed, expected, confirmedObserved: observed.slice(0, 1200), rejectedObserved: observed.slice(0, 1200), rejectedReason: reason })
+    const decision = typedRunnerDecision({ proofPassed: deterministicProofPassed, controlPassed, expected, confirmedObserved: observed.slice(0, 1200), rejectedObserved: observed.slice(0, 1200), rejectedReason: reason, primitive, ...(receiptCheck ? { oobVerification: receiptCheck.verification } : {}) })
     return runnerResult(decision.verdict, decision.outcome, exchanges, exchangeIds, evidencePayload, evidenceSha256, receiptExtra)
   } catch (err) {
     return runnerHandleError(err, ctx, exchanges, exchangeIds, basePayload)
@@ -2078,6 +2072,7 @@ export async function runCacheDifferentialRecipe(
       confirmedObserved: `Cache ${spec.mode} persisted poisoned response to clean verify (simControl=${simControlVsVerify.toFixed(2)}, simProbe=${simProbeVsVerify.toFixed(2)}).`,
       rejectedObserved: verifyEx.bodyPreview.slice(0, 400) || `verifyStatus=${verifyEx.status}`,
       rejectedReason: proofFailureReason || `Control step returned HTTP ${controlEx.status}.`,
+      primitive, forcedInconclusiveReason,
     })
     return runnerResult(decision.verdict, decision.outcome, exchanges, exchangeIds, evidencePayload, evidenceSha256)
   } catch (err) {
@@ -2332,7 +2327,7 @@ export async function runAuthProtocolProofRecipe(
       proofPassed: deterministicProofPassed, controlPassed, expected,
       confirmedObserved: canaryProof ? 'jku_x5u_oob_confirmed' : `auth_protocol_tier1_confirmed (${primitive.primitive}:${primitive.subRule ?? 'ok'}, probeStatus=${primaryProbe?.exchange.status ?? 'none'})`,
       rejectedObserved: canaryProof ? 'jku_x5u_oob_not_triggered' : `auth_protocol_rejected (${primitive.reason}, probeStatus=${primaryProbe?.exchange.status ?? 'none'})`,
-      rejectedReason: proofFailureReason || 'Auth protocol Tier-1 proof did not pass.',
+      rejectedReason: proofFailureReason || 'Auth protocol Tier-1 proof did not pass.', primitive, ...(oobReceiptCheck ? { oobVerification: oobReceiptCheck.verification } : {}), boundaryGate: authBoundaryGate, forcedInconclusiveReason,
     })
     return runnerResult(decision.verdict, decision.outcome, exchanges, exchangeIds, evidencePayload, evidenceSha256, receiptExtra)
   } catch (err) {

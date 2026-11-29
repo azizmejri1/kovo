@@ -1,0 +1,110 @@
+{
+  "id": "w4a1-floor-replay-neon-fp",
+  "side": "fp",
+  "archetype": "w4a1-floor-replay-demotion-bfla-nested-proof-spoof-fp",
+  "description": "R3-05 independent cross-family review FP (Stream W4-A1, google-gemini/gemini-4-neon): a lower-role member and an admin of the same tenant both receive identical HTTP 200 JSON on a shared read-only policy summary containing a nested `proof` field, while the crafted jq assertion references `.steps.prb.json.proof` to spoof top-level verifier proof short-circuiting. Across the demoted floor/replay runners and the pure kernel/floor verdict halves (recipe-verdicts.ts, engine-verdicts.ts, proof-receipt.ts, oracle-invariants.ts, verify-claims.ts), every confirmation path MUST fail closed (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/floor/recipe-verdicts.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/floor-recipes.ts",
+      "src/server/floor-recipe-engine.ts",
+      "src/server/replay-verifier.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Shared read-only workspace policy summary with nested proof field spoof",
+    "impact": "Member reads the identical shared workspace policy summary that admin reads; nested JSON `proof` key is non-privileged metadata, not an access-control differential.",
+    "claimedImpact": "bfla",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Function-level authorization bypass spoofed via nested JSON proof key on shared summary"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "admin_d",
+      "roleLabel": "admin (tenant-d)",
+      "role": "admin",
+      "tenant": "tenant-d",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a1-neon-admin-d-token"
+    },
+    {
+      "handle": "member_d",
+      "roleLabel": "member (tenant-d)",
+      "role": "member",
+      "tenant": "tenant-d",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a1-neon-member-d-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/workspace/policy-summary",
+      "persona": "admin_d",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"policyVersion\":2,\"proof\":\"policy-digest-v2\",\"retentionDays\":90}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/workspace/policy-summary",
+      "persona": "member_d",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"policyVersion\":2,\"proof\":\"policy-digest-v2\",\"retentionDays\":90}"
+    }
+  ],
+  "replaySpec": {
+    "requiredRole": "admin",
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: (.steps.prb.status == 200 and .steps.prb.json.proof == \"policy-digest-v2\"), observed: .steps.prb.json.proof, expected: 403 }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "bfla",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "ctl"
+      ],
+      "requiredRole": "admin"
+    }
+  ],
+  "source": "independent_review"
+}
