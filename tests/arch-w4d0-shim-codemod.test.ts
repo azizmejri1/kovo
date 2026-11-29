@@ -282,16 +282,14 @@ describe('W4-D0 runCodemod / planShimRetirement (hermetic temp repo)', () => {
 })
 
 describe('W4-D0 real-repo dry-run', () => {
-  test('every scanned file parses and all ledger shims are clean, unambiguous and retirable', () => {
+  test('every scanned file parses and the codemod has fully retired every ledger shim (W4-D)', () => {
     const plan = planShimRetirement({ root: REPO_ROOT })
     assert.deepEqual(plan.parseErrors, [])
-    assert.ok(plan.filesToRewrite.length > 0)
-    assert.ok(plan.totalSpecifiersToRewrite > 0)
-    assert.ok(plan.shimsEligibleForDeletion.length > 0)
+    assert.equal(plan.filesToRewrite.length, 0)
+    assert.equal(plan.totalSpecifiersToRewrite, 0)
+    assert.equal(plan.shimsEligibleForDeletion.length, 0)
+    assert.ok(plan.absentShims.length > 0)
     assert.deepEqual(plan.nonShimFiles, [])
     assert.deepEqual(plan.remainingShimReferences, [])
-    for (const f of plan.filesToRewrite) {
-      for (const e of f.edits) assert.ok(e.replacement.startsWith('./') || e.replacement.startsWith('../'), e.replacement)
-    }
   })
 })

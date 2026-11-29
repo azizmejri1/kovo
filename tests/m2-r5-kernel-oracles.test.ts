@@ -29,7 +29,7 @@ import {
   matchCausalPrefixPartialChainSupersession,
   resolveCompositeSupersessionMatch,
   type UpstreamSupersessionEndpointLike,
-} from '../src/server/composite-chain-dedup.ts'
+} from '../src/server/core/dedup/composite-chain-dedup.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -37,7 +37,7 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { isFindingClassSupersessionCompatible } from '../src/server/exec-verify.ts'
+import { isFindingClassSupersessionCompatible } from '../src/server/verify/inline/exec-verify.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { resolveCompositeTerminalContract } from '../src/server/oracle-spec.ts'

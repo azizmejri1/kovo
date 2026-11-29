@@ -11,12 +11,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   extractStaticFrameworkRoutes,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 function makeTempDir(t: TestContext, prefix: string): string {

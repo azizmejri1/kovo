@@ -20,14 +20,14 @@ import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { describe, test } from 'node:test'
 import { Execution } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
-import { extractProgramGraph, mapServicesToOrigins } from '../src/server/program-graph.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import { extractProgramGraph, mapServicesToOrigins } from '../src/server/discovery/graph/program-graph.ts'
 import { buildStaticWorkspaceSnapshotInWorker } from '../src/server/static-workspace-snapshot.ts'
 import {
   closeSharedUntrustedComputePool,
   extractProgramGraphInWorker,
-} from '../src/server/untrusted-compute-pool.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
@@ -152,7 +152,7 @@ describe('R3-H-12 static lint: no synchronous extractProgramGraph in server host
     )
 
     // Verify zero dynamic `new RegExp(` in `src/server/program-graph.ts`
-    const graphSrc = readFileSync(join(SERVER_DIR, 'program-graph.ts'), 'utf8')
+    const graphSrc = readFileSync(join(SERVER_DIR, 'discovery', 'graph', 'program-graph.ts'), 'utf8')
     assert.equal(
       /\bnew\s+RegExp\s*\(/.test(graphSrc),
       false,

@@ -17,13 +17,13 @@ import type { IncomingHttpHeaders, ServerHttp2Stream } from 'node:http2'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { GlobalKillSwitch, globalKillSwitch } from '../src/server/kill-switch.ts'
-import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify-rpc.ts'
+import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
-import type { VerifyClaim } from '../src/server/verify-rpc.ts'
+import type { VerifyClaim } from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

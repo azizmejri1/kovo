@@ -18,9 +18,9 @@ import {
   toChainStepInputs,
   type SemanticAuditContext,
   type SemanticAuditSuspect,
-} from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/audit/semantic-audit.ts'
 import type { Run } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function makeWorkspace(t: { after: (fn: () => void) => void }, repo: string, files: Record<string, string>): {
   reposDir: string

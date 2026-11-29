@@ -40,7 +40,7 @@ import {
   parseDerivedHandle,
   scrubDerivedSecrets,
   vaultScrubDescriptors,
-} from '../src/server/derived-custody.ts'
+} from '../src/server/boundary/custody/derived.ts'
 import { redact } from '../src/server/redact.ts'
 
 test('DerivedCapabilityVault seals secrets behind opaque handles without leaking raw bytes', () => {

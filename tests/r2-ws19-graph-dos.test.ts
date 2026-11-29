@@ -17,8 +17,8 @@ import {
   hasPrototypePollutionSegment,
   inferXhrRequestShape,
   isUsefulParamName,
-} from '../src/server/phase0-recon.ts'
-import { extractProgramGraph } from '../src/server/program-graph.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
 import { buildStaticWorkspaceSnapshotInWorker } from '../src/server/static-workspace-snapshot.ts'
 import {
   UntrustedComputeAbortedError,
@@ -27,7 +27,7 @@ import {
   UntrustedComputeWorkerError,
   closeSharedUntrustedComputePool,
   jsHarvestInWorker,
-} from '../src/server/untrusted-compute-pool.ts'
+} from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import {
   exceedsJsAstNestingDepth,
   jsHarvest,

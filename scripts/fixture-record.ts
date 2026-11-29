@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { DEFAULT_PROVIDER } from '../src/domain.ts'
-import type { ProviderCall } from '../src/server/provider.ts'
+import type { ProviderCall } from '../src/server/runtime/llm/provider.ts'
 
 const valueFields = new Set(['prompt_cache_key', 'session_id', 'safety_identifier'])
 const idPattern = /\b(resp|call|fc|msg|toolu|gen|rs)_[A-Za-z0-9_-]{10,}\b/g

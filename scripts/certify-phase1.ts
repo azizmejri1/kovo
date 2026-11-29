@@ -54,7 +54,7 @@ import {
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
-import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify-rpc.ts'
+import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify/rpc/verify-rpc.ts'
 import { MAX_RUN_WORKER_CONCURRENCY } from './benchmark-env.ts'
 import {
   CERTIFYING_MIN_HELDOUT_SEEDS,

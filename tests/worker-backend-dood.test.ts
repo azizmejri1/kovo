@@ -27,7 +27,7 @@ import {
   resolveDoodScratchConfig,
   workerAutoPullEnabled,
   workerContainerCreateArgs,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function withTempDir(t: test.TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))

@@ -28,8 +28,8 @@ import {
   authorizeStateChange,
   buildApprovalRequestFacts,
   type ApprovalLeaseAuthorizer,
-} from '../src/server/approval-judge.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   BrowserSessionRefreshBlockedError,
   isVerifyPathModifiedByRun,
@@ -40,15 +40,15 @@ import {
   type PlaywrightRouteLike,
   type PlaywrightStorageState,
   type RefreshBrowserSessionOptions,
-} from '../src/server/browser-session-auth.ts'
-import { PersonaAuthManager } from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
+import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   assertOriginsWithinProjectScope,
   buildPersonaSecretNeedles,
   createBrowserSessionPersona,
   createProjectPersona,
   resolveRunPersonas,
-} from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
 import {
   HostMintedOracle,
   buildProofReceipt,
@@ -57,14 +57,14 @@ import {
 import {
   sanitizeProviderStream,
   scrubOutboundProviderRequest,
-} from '../src/server/provider-stream.ts'
-import { assignments, brokerExchanges } from '../src/server/schema.ts'
+} from '../src/server/runtime/llm/provider-stream.ts'
+import { assignments, brokerExchanges } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   scanSecurityOptional,
   scanSourceForTestHelperImports,

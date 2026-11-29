@@ -4,7 +4,7 @@ import { assessmentCheckIds, assetOrigin, id, preparedObservation, referrerPolic
 import type { EvidenceSummary } from '../domain.ts'
 import { accessPolicyReviews } from './access-policy-checks.ts'
 import { checkCoverage } from './evidence-checks.ts'
-import type { ReplayVerdict, RetestVerdict } from './replay-verifier.ts'
+import type { ReplayVerdict, RetestVerdict } from './verify/replay/replay-verifier.ts'
 
 const STATIC_ANALYSIS_ORIGIN = 'https://static-analysis.invalid'
 

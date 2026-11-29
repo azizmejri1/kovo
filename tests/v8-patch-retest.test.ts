@@ -32,11 +32,11 @@ import {
   summarizeCompositePatchClosure,
   toPortablePatchRetestProof,
   verifyCompositePatchRetestProofIntegrity,
-} from '../src/server/patch-workflow.ts'
+} from '../src/server/remediation/patch-workflow.ts'
 import type {
   CompositeHopReplayContext,
   CompositePatchReplayRunner,
-} from '../src/server/patch-workflow.ts'
+} from '../src/server/remediation/patch-workflow.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const ORIGIN_API = 'https://api.example.test'

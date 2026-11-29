@@ -1,19 +1,19 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import type { IntentCompletion, WorkerToolHandlers } from '../src/server/agent-prompts.ts'
-import { buildAssignmentBriefPacket, classifyPersonaPrivilege } from '../src/server/assignment-brief.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { publicPersonasFromGrant } from '../src/server/exec-exchange.ts'
-import { sortPersonasLowPrivFirst } from '../src/server/exec-recon-planner.ts'
+import type { IntentCompletion, WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
+import { buildAssignmentBriefPacket, classifyPersonaPrivilege } from '../src/server/orchestration/assignments/assignment-brief.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { publicPersonasFromGrant } from '../src/server/orchestration/exec-exchange.ts'
+import { sortPersonasLowPrivFirst } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
   buildConsolidatedExploiterToolset,
   buildExploiterUserPrompt,
-} from '../src/server/exploiter-tools.ts'
+} from '../src/server/runtime/tools/exploiter-tools.ts'
 import {
   extractSiblingVerbCandidates,
   probeSiblingVerbCandidates,
-} from '../src/server/phase0-sibling-verbs.ts'
+} from '../src/server/discovery/providers/phase0-sibling-verbs.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import {
   makeLabGrant,

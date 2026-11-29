@@ -24,14 +24,14 @@ import {
   verifierRepairFeedback,
   withVerifierRepairFeedback,
   workerSessionInstructions,
-} from '../src/server/agent-session.ts'
-import type { WorkerToolHandlers } from '../src/server/agent-session.ts'
-import { buildAssignmentBrief } from '../src/server/assignment-brief.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { agentProofAttribution } from '../src/server/exec-verify.ts'
-import { buildWorldGraphSnapshot } from '../src/server/world-graph.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
+import { buildAssignmentBrief } from '../src/server/orchestration/assignments/assignment-brief.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
+import { buildWorldGraphSnapshot } from '../src/server/discovery/graph/world-graph.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   buildAgentScriptReceipt,
   defaultHostMintedOracle,
@@ -45,7 +45,7 @@ import {
   createLocalAttemptFactory,
   prepareVerifyScript,
   verifyScript,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

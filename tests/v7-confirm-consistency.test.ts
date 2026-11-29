@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import type { Finding, InlineVerifyFeedback } from '../src/domain.ts'
 import { Store } from '../src/server/store.ts'
-import { events, findings } from '../src/server/schema.ts'
+import { events, findings } from '../src/server/storage/schema.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')

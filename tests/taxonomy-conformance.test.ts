@@ -44,8 +44,8 @@ import {
   isCweConsistentWithReceiptClass,
   isSensitiveRepoEntry as execVerifyIsSensitiveRepoEntry,
   isSensitiveRepoRelativePath as execVerifyIsSensitiveRepoRelativePath,
-} from '../src/server/exec-verify.ts'
-import { CWE_TO_RECEIPT_CLASS, SEVERITY_BY_CLASS, receiptVulnClassFor } from '../src/server/floor-recipe-engine.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
+import { CWE_TO_RECEIPT_CLASS, SEVERITY_BY_CLASS, receiptVulnClassFor } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import {
   IMPACT_CLASS_CWES,
   classifyBoundaryClaim,

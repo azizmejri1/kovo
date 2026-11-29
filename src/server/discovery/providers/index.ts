@@ -8,7 +8,7 @@
  * counts only: it persists nothing and the registered providers issue no network traffic, so the
  * legacy Phase-0 discovery behavior (requests, endpoints, budgets) is unchanged.
  */
-import type { Grant, RequestBroker } from '../../broker.ts'
+import type { Grant, RequestBroker } from '../../boundary/transport/broker.ts'
 import type { BrowserHandle } from '../../boundary/browser/port.ts'
 import type { ProgramGraph } from '../graph/program-graph.ts'
 import { planDetectorHypotheses } from '../detectors/index.ts'

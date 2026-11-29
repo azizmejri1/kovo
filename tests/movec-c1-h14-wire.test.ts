@@ -21,16 +21,16 @@ import {
 } from 'node:http2'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
 import { verifyHostRecordSignature } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

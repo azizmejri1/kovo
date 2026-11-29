@@ -24,16 +24,16 @@ import {
   refreshBrowserSession,
   registerBrowserSessionPersonaFromAction,
   resolveBrowserSessionEgressPolicy,
-} from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
 import type {
   BrowserSessionChromiumLaunchOptions,
   PlaywrightBrowserLike,
   PlaywrightRouteLike,
   PlaywrightStorageState,
   RefreshBrowserSessionOptions,
-} from '../src/server/browser-session-auth.ts'
-import { createEgressSanitizer } from '../src/server/egress-sanitizer.ts'
-import { PersonaAuthManager } from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
+import { createEgressSanitizer } from '../src/server/boundary/egress/sanitizer.ts'
+import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   assertOriginsWithinProjectScope,
   buildPersonaSecretNeedles,
@@ -43,17 +43,17 @@ import {
   extractScrubbableCookieMapNeedles,
   personaSecrets,
   resolveRunPersonas,
-} from '../src/server/persona-vault.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   sanitizeProviderStream,
   sanitizeProviderValue,
   scrubOutboundProviderRequest,
   verifyInboundProviderFrameIntegrity,
-} from '../src/server/provider-stream.ts'
+} from '../src/server/runtime/llm/provider-stream.ts'
 import { redact } from '../src/server/redact.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
-import { assignments, brokerExchanges } from '../src/server/schema.ts'
+import { assignments, brokerExchanges } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 
 function streamFromText(text: string, chunkSize = 11): ReadableStream<Uint8Array> {

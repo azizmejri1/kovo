@@ -2,8 +2,8 @@
 // Extracted from surface-engine.ts without semantic changes so probe families can share them.
 
 import { createHash, randomBytes } from 'node:crypto'
-import { BrokerDenied } from '../broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest } from '../broker.ts'
+import { BrokerDenied } from '../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest } from '../boundary/transport/broker.ts'
 import { universalParamLocations } from '../../replay-spec.ts'
 import type { CsrfBind, UniversalParamLocation } from '../../replay-spec.ts'
 import type { Store } from '../store.ts'

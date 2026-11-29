@@ -30,7 +30,7 @@ import {
   measureDirectoryBytes,
   measureProjectDiskBytes,
   projectReposDir,
-} from '../src/server/github-repo-sync.ts'
+} from '../src/server/remediation/github-repo-sync.ts'
 import {
   DEFAULT_MAX_STAGE_BYTES,
   DEFAULT_MAX_STAGE_DEPTH,
@@ -38,7 +38,7 @@ import {
   RepoStagingQuotaExceededError,
   prepareReposMount,
   stageReadableReposTree,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function makeTempDir(t: test.TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))

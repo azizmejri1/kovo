@@ -15,7 +15,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
 import {
   buildIdentityProfiles,
@@ -23,8 +23,8 @@ import {
   IDENTITY_ASSUMPTION_ROUTE_RE,
   isIdentityAssignmentField,
   withoutIdentityFields,
-} from '../src/server/deterministic-engine.ts'
-import type { EndpointHarvest, EngineEndpoint, EnginePersona } from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
+import type { EndpointHarvest, EngineEndpoint, EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
 
 const ORIGIN = 'http://fixture.invalid'
 const PERSONAS: EnginePersona[] = [

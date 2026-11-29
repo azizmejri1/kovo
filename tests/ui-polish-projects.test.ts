@@ -187,7 +187,7 @@ interface SeedIds {
 
 async function seedMainWorkspace(dataDir: string): Promise<SeedIds> {
   const { Store } = await import('../src/server/store.ts')
-  const { createProjectPersona } = await import('../src/server/persona-vault.ts')
+  const { createProjectPersona } = await import('../src/server/boundary/custody/vault.ts')
   const s = new Store(dataDir)
   const mk = (name: string, seeds: string[]) =>
     s.createProject({ requestId: randomUUID(), name, seeds, environment: 'public', includeSubdomains: false } as never)

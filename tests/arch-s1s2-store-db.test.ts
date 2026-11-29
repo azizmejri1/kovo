@@ -7,13 +7,13 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { newProject, newRun } from '../src/domain.ts'
 import type { Finding } from '../src/domain.ts'
-import { MAX_STORED_OOB_REJECTIONS, OobRelay } from '../src/server/oob-relay.ts'
+import { MAX_STORED_OOB_REJECTIONS, OobRelay } from '../src/server/storage/oob-relay.ts'
 import {
   SQLITE_DEFAULT_BUSY_TIMEOUT_MS,
   SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
   artifactBucket,
   tenantBlobFile,
-} from '../src/server/store-session.ts'
+} from '../src/server/storage/store-session.ts'
 import { Store, TenantIsolationError } from '../src/server/store.ts'
 
 function withTempStore(

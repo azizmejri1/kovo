@@ -101,31 +101,31 @@ export const SECURITY_GUARD_ENTRY_REGISTRY: readonly SecurityGuardEntrySpec[] = 
   {
     id: 'browser-session-refresher',
     symbol: 'refreshBrowserSession',
-    file: 'src/server/browser-session-auth.ts',
+    file: 'src/server/boundary/auth/browser-session-auth.ts',
     entryPoint: 'PersonaAuthManager.authenticatePersona',
   },
   {
     id: 'scope-origin-admission',
     symbol: 'assertOriginsWithinProjectScope',
-    file: 'src/server/persona-vault.ts',
+    file: 'src/server/boundary/custody/vault.ts',
     entryPoint: 'createBrowserSessionPersona / registerBrowserSessionPersonaFromAction',
   },
   {
     id: 'approval-lease-authority',
     symbol: 'authorizeStateChange',
-    file: 'src/server/approval-judge.ts',
+    file: 'src/server/boundary/transport/approval-judge.ts',
     entryPoint: 'authorizeStateChange / evaluateTier3Approval',
   },
   {
     id: 'provider-stream-sanitizer',
     symbol: 'sanitizeProviderStream',
-    file: 'src/server/provider-stream.ts',
+    file: 'src/server/runtime/llm/provider-stream.ts',
     entryPoint: 'sanitizeProviderStream / scrubOutboundProviderRequest',
   },
   {
     id: 'persona-secret-needles',
     symbol: 'buildPersonaSecretNeedles',
-    file: 'src/server/persona-vault.ts',
+    file: 'src/server/boundary/custody/vault.ts',
     entryPoint: 'VerifyRpcServer / createEgressSanitizer',
   },
   {

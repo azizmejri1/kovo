@@ -2,8 +2,8 @@
   "version": 1,
   "entries": [
     {
-      "key": "src/server/phase0-recon.ts::blueprint_route::/api/billing-docs/:param",
-      "file": "src/server/phase0-recon.ts",
+      "key": "src/server/discovery/providers/phase0-recon.ts::blueprint_route::/api/billing-docs/:param",
+      "file": "src/server/discovery/providers/phase0-recon.ts",
       "category": "blueprint_route",
       "token": "/api/billing-docs/:param",
       "count": 1

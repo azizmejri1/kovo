@@ -10,12 +10,12 @@
 import { maxInlineVerifyRetries } from '../domain.ts'
 import type { InlineVerifyFeedback } from '../domain.ts'
 import type { DeclarativeReplaySpec } from '../replay-spec.ts'
-import type { BrokerExchangeResult } from './broker.ts'
-import { personaSecrets } from './persona-vault.ts'
+import type { BrokerExchangeResult } from './boundary/transport/broker.ts'
+import { personaSecrets } from './boundary/custody/vault.ts'
 import { redact, redactJsonValue } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
-import { inconclusiveResult, verifyReplaySpec } from './replay-verifier.ts'
-import type { ReplayVerificationResult, VerifyReplaySpecParams } from './replay-verifier.ts'
+import { inconclusiveResult, verifyReplaySpec } from './verify/replay/replay-verifier.ts'
+import type { ReplayVerificationResult, VerifyReplaySpecParams } from './verify/replay/replay-verifier.ts'
 
 export interface VerifyReplaySpecInlineParams extends VerifyReplaySpecParams {
   findingId?: string

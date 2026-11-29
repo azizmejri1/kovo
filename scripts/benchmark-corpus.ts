@@ -4,7 +4,7 @@
  * formation mines it for realistic baseline values, XML/GraphQL request shapes and seed query
  * strings. Nothing here knows about any benchmark route, challenge id or flag.
  */
-import type { Grant, RequestBroker } from '../src/server/broker.ts'
+import type { Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 
 export interface Corpus {
   /** Concatenated, size-capped text of every fetched body (HTML, JS, JSON). */

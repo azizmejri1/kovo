@@ -67,7 +67,7 @@ import {
   type ResourceHarvestExchange,
   type ResourceSampleRow,
 } from '../../resource-harvest.ts'
-import * as tables from '../../schema.ts'
+import * as tables from '../schema.ts'
 import {
   DEFAULT_EXCHANGE_RETENTION_DAYS,
   InvariantError,
@@ -106,7 +106,7 @@ import {
   type SecondOrderCanaryRow,
   type StoreFootprint,
   type SurfaceProbe,
-} from '../../store-session.ts'
+} from '../store-session.ts'
 
 export {
   operatorTriageStatuses,

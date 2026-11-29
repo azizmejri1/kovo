@@ -17,7 +17,7 @@ import {
   resolveSafeVariantSweepFile,
   resolveSafeVariantSweepLocation,
   VARIANT_SWEEP_MAX_FILE_BYTES,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Store } from '../src/server/store.ts'
 import {
   apexDomainOfHost,
@@ -31,7 +31,7 @@ import {
   type DiscoveredSubdomain,
   type SubdomainDiscoveryResult,
   type SubdomainDnsResolver,
-} from '../src/server/subdomain-discovery.ts'
+} from '../src/server/discovery/surface/subdomain-discovery.ts'
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))

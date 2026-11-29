@@ -21,31 +21,31 @@ import { join } from 'node:path'
 import { describe, test } from 'node:test'
 
 import { runCommand } from '../src/domain.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   MULTI_HOP_CHAIN_DEFAULT_WALL_CLOCK_MS,
   MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS,
   resolveAssignmentBudget,
   type AssignmentBudget,
-} from '../src/server/exec-dispatch.ts'
-import type { ExecActiveJob } from '../src/server/exec-exchange.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecActiveJob } from '../src/server/orchestration/exec-exchange.ts'
 import {
   computeWorkerWallClockPlan,
   resolveWorkerVerifyGrace,
   type ExecWorkerRunner,
-} from '../src/server/exec-worker-runner.ts'
+} from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   defaultFirstEventTimeoutMs,
   defaultIdleTimeoutMs,
   provider,
   type ProviderConfig,
-} from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
-import type { AgentScriptProofResult } from '../src/server/agent-script-proof.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import type { AgentScriptProofResult } from '../src/server/verify/script/agent-script-proof.ts'
 
 const ORIGIN = 'https://r10-throughput.example.test'
 

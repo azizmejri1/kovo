@@ -38,12 +38,12 @@ import {
   isStepOriginUnavailable,
   permanentlyBlockedStepIds,
   reconcileUnavailableOriginSteps,
-} from '../src/server/exec-dispatch.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
 import { resolveRunSafetyBudgets } from '../src/server/run-safety-budgets.ts'
-import { closeSharedUntrustedComputePool } from '../src/server/untrusted-compute-pool.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import { closeSharedUntrustedComputePool } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
@@ -693,9 +693,9 @@ test('R4-H-8 + R4-H-16: execution.ts passes runId to repo-mounting openSession a
   }
 
   // R4-H-16 static guard: exec-recon-planner.ts calls `synthesizeInvariantsInWorker`, never synchronous `synthesizeInvariants(`.
-  // W3-B move (scripts/path-moves.json): legacy `src/server/exec-recon-planner.ts` is a pure shim; specifier is relative to the canonical module.
+  // W3-B move (scripts/path-moves.json) + W4-D shim retirement: the specifier names the canonical runtime/sandbox module.
   const plannerSource = readFileSync(resolve(resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(resolve('.')))), 'utf8')
-  assert.match(plannerSource, /import\s*\{[^}]*\bsynthesizeInvariantsInWorker\b[^}]*\}\s*from\s*['"](?:\.\.\/)*(?:\.\/)?untrusted-compute-pool\.ts['"]/)
+  assert.match(plannerSource, /import\s*\{[^}]*\bsynthesizeInvariantsInWorker\b[^}]*\}\s*from\s*['"](?:\.\.\/)+runtime\/sandbox\/untrusted-compute-pool\.ts['"]/)
   assert.match(plannerSource, /await\s+synthesizeInvariantsInWorker\s*\(/)
   assert.doesNotMatch(plannerSource, /(?<!await\s+)\bsynthesizeInvariants\s*\(\s*\{/, 'exec-recon-planner.ts must not call synchronous synthesizeInvariants on host thread')
 

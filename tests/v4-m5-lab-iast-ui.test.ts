@@ -8,9 +8,9 @@ import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { parseCliArgs } from '../scripts/cli.ts'
 import { createApp } from './app.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { assertLocalLabAllowed, ingestLabTelemetry, LabRunner, parseAndSanitizeComposeYaml } from '../src/server/lab-runner.ts'
-import { listProjectPersonas } from '../src/server/persona-vault.ts'
+import { listProjectPersonas } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 
 const exec = promisify(execFile)

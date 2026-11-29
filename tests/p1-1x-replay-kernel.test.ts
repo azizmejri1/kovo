@@ -33,9 +33,9 @@ import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import test from 'node:test'
 
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
-import { runAgentScriptProof } from '../src/server/agent-script-proof.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -55,8 +55,8 @@ import {
   VerifyRpcServer,
   createLocalAttemptFactory,
   verifyScript,
-} from '../src/server/verify-rpc.ts'
-import type { WorkerBackend, WorkerSession, WorkerSessionOptions, VerifyScriptRequest, VerifyScriptResult } from '../src/server/worker-backend.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
+import type { WorkerBackend, WorkerSession, WorkerSessionOptions, VerifyScriptRequest, VerifyScriptResult } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { gradeRun, type ProductSubmittedCompositeProof } from '../benchmarks/multihop-saas/run.ts'
 import { normalizeCell } from '../scripts/certify-v8.ts'
 

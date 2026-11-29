@@ -4,8 +4,8 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { comparableRequest } from '../scripts/fixture-record.ts'
-import type { ProviderCall } from '../src/server/provider.ts'
-import type { PublicObservation } from '../src/server/broker.ts'
+import type { ProviderCall } from '../src/server/runtime/llm/provider.ts'
+import type { PublicObservation } from '../src/server/boundary/transport/broker.ts'
 import { fixtureCredential, healthy, primary, unavailable } from './scenarios.ts'
 
 type Recording = { scenario: string; protocol: string; calls: ProviderCall[] }

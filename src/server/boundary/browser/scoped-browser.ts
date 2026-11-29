@@ -2,10 +2,10 @@ import { randomBytes } from 'node:crypto'
 import { containsDestructivePayload } from '../../../replay-spec.ts'
 import type { BrowserBuiltinCheck, CsrfBind } from '../../../replay-spec.ts'
 import { constantTimeStringEqual } from '../../safety-primitives.ts'
-import { BrokerDenied, RequestBroker } from '../../broker.ts'
-import type { BrokerExchangeResult, Grant } from '../../broker.ts'
-import { scanSecondOrderMarkers } from '../../canary-broker.ts'
-import type { SecondOrderStore } from '../../canary-broker.ts'
+import { BrokerDenied, RequestBroker } from '../transport/broker.ts'
+import type { BrokerExchangeResult, Grant } from '../transport/broker.ts'
+import { scanSecondOrderMarkers } from '../transport/canary-broker.ts'
+import type { SecondOrderStore } from '../transport/canary-broker.ts'
 import {
   buildChromiumLaunchArgs,
   buildPlaywrightChromiumLaunchOptions,
@@ -15,19 +15,19 @@ import {
   launchPlaywrightChromium,
   type ChromiumPlaywrightLauncher,
   type PlaywrightChromiumLaunchOptions,
-} from '../../chromium-launch.ts'
-import { cookieRecordsFromHeader } from '../../persona-auth.ts'
+} from './launch.ts'
+import { cookieRecordsFromHeader } from '../auth/persona-auth.ts'
 export { formatChromiumSandboxError, isChromiumSandboxFailure, isInsecureNoSandboxEnabled }
 export type { PlaywrightChromiumLaunchOptions }
-import { buildPersonaBrowserAttachment, personaSecrets } from '../../persona-vault.ts'
-import { EgressGateway } from '../../egress-gateway.ts'
-import type { EgressLoopbackProxy, LoopbackProxyContextBinding } from '../../egress-gateway.ts'
-import { createEgressSanitizer } from '../../egress-sanitizer.ts'
+import { buildPersonaBrowserAttachment, personaSecrets } from '../custody/vault.ts'
+import { EgressGateway } from '../egress/gateway.ts'
+import type { EgressLoopbackProxy, LoopbackProxyContextBinding } from '../egress/gateway.ts'
+import { createEgressSanitizer } from '../egress/sanitizer.ts'
 import { isIpLiteralHost } from '../../public-suffix.ts'
 import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
-import { evaluateBrowserScopeRequest, isRouteDenylisted } from '../../scope-policy.ts'
-import type { ScopePolicy } from '../../scope-policy.ts'
+import { evaluateBrowserScopeRequest, isRouteDenylisted } from '../../core/scope/policy.ts'
+import type { ScopePolicy } from '../../core/scope/policy.ts'
 
 export interface BrowserSameSiteFetchRequest {
   origin: string

@@ -12,9 +12,9 @@ import { describe, test } from 'node:test'
 
 import { newProject, newRun, runCommand, type RunStatus } from '../src/domain.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
-import { purgeExpiredArtifacts } from '../src/server/artifact-ttl.ts'
-import type { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { purgeExpiredArtifacts } from '../src/server/storage/artifact-ttl.ts'
+import type { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import { LabRunner } from '../src/server/lab-runner.ts'
 import {
@@ -35,9 +35,9 @@ import {
   isTerminalRunStatus,
   RUN_STATUSES,
 } from '../src/server/run-status.ts'
-import { StorageMaintenanceController } from '../src/server/storage-maintenance.ts'
+import { StorageMaintenanceController } from '../src/server/storage/storage-maintenance.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const ORIGIN = 'https://lifecycle-fuzz.example.test'
 

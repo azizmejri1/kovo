@@ -19,7 +19,7 @@ import {
   AimdLimiter, CellReaper, ModelGate, ResourceGuard, Semaphore, cellLabel, defaultMaxInFlightStreams,
   parseRetryAfter, readMemAvailableBytes, rewriteProfileEndpoints,
 } from '../scripts/benchmark-parallel.ts'
-import { WarmWorkerPool, workerContainerCreateArgs } from '../src/server/worker-backend.ts'
+import { WarmWorkerPool, workerContainerCreateArgs } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   cellChildArgs, cellEnv, parseMatrixArgs, renderParallelStatus, summarizeMatrix,
 } from '../scripts/benchmark-agentic-matrix.ts'

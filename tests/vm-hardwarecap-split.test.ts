@@ -20,19 +20,19 @@ import {
   PhaseBConcurrencyController,
   computeHostPhaseBConcurrencyCap,
   parseEnvPhaseBConcurrencyOverride,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   DOCKER_VERIFY_MAX_CEILING,
   DockerVerifySemaphore,
   LinuxWorkerBackend,
   computeDockerVerifyHardwareCap,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   extractRuntimeSpaRoutesFromJs,
   hasUnexpandedJsTemplateArtifact,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const GiB = 1024 ** 3

@@ -5,10 +5,11 @@
  * for the W2-B moves. Hermetic: fake broker/browser ports, no network, no DNS, no Chromium.
  */
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import type { BrowserHandle } from '../src/server/boundary/browser/port.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { DETECTORS, planDetectorHypotheses } from '../src/server/discovery/detectors/index.ts'
 import { createGraphView } from '../src/server/discovery/graph/view.ts'
 import type { ProgramGraph, ProgramRoute } from '../src/server/discovery/graph/program-graph.ts'
@@ -370,13 +371,12 @@ function w2bLedgerEntries() {
   return loadRepoMoveLedger(REPO_ROOT).moves.filter(m => m.wave === 'W2' && m.to.startsWith('src/server/discovery/'))
 }
 
-test('every W2-B shim re-exports exactly the runtime surface of its target', async () => {
+test('every W2-B shim is retired (W4-D) and its canonical target carries the runtime surface', async () => {
   for (const [from, to] of W2B_MOVES) {
-    assert.ok(isPureReexportShim(resolve(REPO_ROOT, from)), `${from} is a pure re-export shim`)
-    const legacy = await import(resolve(REPO_ROOT, from)) as Record<string, unknown>
+    assert.equal(existsSync(resolve(REPO_ROOT, from)), false, `${from}: D3=A shim must be deleted after W4-D`)
+    assert.equal(isPureReexportShim(resolve(REPO_ROOT, to)), false, `${to} must be the real module`)
     const canonical = await import(resolve(REPO_ROOT, to)) as Record<string, unknown>
-    assert.deepEqual(Object.keys(legacy).sort(), Object.keys(canonical).sort(), `${from} export names`)
-    for (const key of Object.keys(canonical)) assert.equal(legacy[key], canonical[key], `${from}::${key} is the same binding`)
+    assert.ok(Object.keys(canonical).length > 0, `${to} must export its runtime surface`)
   }
 })
 

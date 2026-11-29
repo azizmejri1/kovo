@@ -13,8 +13,8 @@ import { describe, test } from 'node:test'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
-import { normalizeEndpointTemplate } from '../src/server/dedupe.ts'
-import { harvestJsRequestParams, harvestJsRouteTable, harvestRouteMapDocument } from '../src/server/phase0-recon.ts'
+import { normalizeEndpointTemplate } from '../src/server/core/dedup/dedupe.ts'
+import { harvestJsRequestParams, harvestJsRouteTable, harvestRouteMapDocument } from '../src/server/discovery/providers/phase0-recon.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import { synthesizeSpecs } from '../scripts/benchmark-specs.ts'
 import { siblingValue } from '../scripts/benchmark-probes.ts'

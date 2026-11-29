@@ -4,8 +4,8 @@ import {
   authorizeStateChange,
   evaluateTier3Approval,
   MAX_KEYWORD_SCAN_CHARS,
-} from '../src/server/approval-judge.ts'
-import type { Tier3ApprovalInput } from '../src/server/approval-judge.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
+import type { Tier3ApprovalInput } from '../src/server/boundary/transport/approval-judge.ts'
 
 const APP_ORIGIN = 'https://app.example.com'
 

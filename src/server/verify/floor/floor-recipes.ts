@@ -53,7 +53,7 @@
 import { createHash } from 'node:crypto'
 import { matchStrippedInjectionFingerprint } from '../../oracle-invariants.ts'
 import type { AmbientAuth, ImpactStep, InjectionFamily, RoleName } from '../../oracle-invariants.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
 import { buildProofReceipt, defaultHostMintedOracle, exactPathnameOf, verifyReceipt } from '../../proof-receipt.ts'
 import type { BooleanPairStyle, HostMintedRedirectCanary, HostStampedBooleanPair, ProofReceipt, ReceiptBrowserTrace, ReceiptOobEvent, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from '../../proof-receipt.ts'
 import type { UniversalPrimitiveDecision } from '../../v8-oracle-families.ts'

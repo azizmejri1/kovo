@@ -30,8 +30,8 @@ import {
   PTC_RPC_HEADER,
   PtcRpcServer,
   readPtcClientSource,
-} from '../src/server/ptc-rpc.ts'
-import { LinuxWorkerBackend, type DockerRunner } from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/tools/ptc-rpc.ts'
+import { LinuxWorkerBackend, type DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { runPtcScript } from '../worker/bridge.ts'
 import { createKovoClient } from '../worker/ptc_client.ts'
 

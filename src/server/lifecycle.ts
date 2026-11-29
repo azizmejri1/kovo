@@ -15,7 +15,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { RunStatus, WorkerStatus } from '../domain.ts'
 import { STEP_STATUS, type ChainStepStatus } from '../step-status.ts'
-import type { Run } from './store-session.ts'
+import type { Run } from './storage/store-session.ts'
 import { recordQaAnomaly } from './qa-anomalies.ts'
 import {
   assertNever,

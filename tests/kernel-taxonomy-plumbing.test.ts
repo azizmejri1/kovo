@@ -23,9 +23,9 @@ import test from 'node:test'
 import { eq } from 'drizzle-orm'
 
 import type { Finding } from '../src/domain.ts'
-import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/agent-script-proof.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { CompositeProofReceipt, HostSignedTranscript } from '../src/server/composite-receipt.ts'
 import {
   agentProofAttribution,
@@ -36,7 +36,7 @@ import {
   resolveAgentProofPersistenceGate,
   resolveVerifiedProofTerminal,
   type ExecVerifyHost,
-} from '../src/server/exec-verify.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
 import {
   auditOracleTaxonomyClosure,
   citedProofExchangeIds,
@@ -46,9 +46,9 @@ import {
   resolveProofChainShape,
   type OracleSpec,
 } from '../src/server/oracle-spec.ts'
-import { findings, replaySpecs } from '../src/server/schema.ts'
+import { findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { attributionFromTaxonomy, cweFamiliesConflict, lookupVulnTaxonomy } from '../src/vuln-taxonomy.ts'
 import { buildFalsePositiveEvidence, persistedVerifiedTerminal, translateFindings } from '../scripts/benchmark-realistic.ts'
 import { buildUnmatchedFindingsDetail } from '../scripts/benchmark-multihop.ts'

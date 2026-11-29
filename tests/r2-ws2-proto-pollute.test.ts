@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import test from 'node:test'
-import { BrokerDenied } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/broker.ts'
+import { BrokerDenied } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   assertSafeParamName,
   hasForbiddenProtoSegment,

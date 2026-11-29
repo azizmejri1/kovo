@@ -36,7 +36,7 @@ import {
   isMetadataOrLinkLocalAddress,
   isReservedProtoHeaderKey,
   parseRawHeadersNullProto,
-} from '../../egress-gateway.ts'
+} from '../egress/gateway.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
 import { isValidHttpToken, isValidWebsocketSubprotocol } from './request-admission.ts'
 

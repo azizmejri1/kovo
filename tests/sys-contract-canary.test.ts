@@ -57,14 +57,14 @@ import {
   kovoVerifyHelperGuidance,
   workerSessionInstructions,
   type KovoVerifyArgs,
-} from '../src/server/agent-prompts.ts'
-import { buildWorkerTools } from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { buildWorkerTools } from '../src/server/runtime/agent/agent-session.ts'
 import {
   RECORD_COVERAGE_BRIEF_GUIDANCE,
   buildAssignmentBrief,
   renderSettlementSpecDirective,
-} from '../src/server/assignment-brief.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   RECORD_COVERAGE_BASE_FIELDS,
   RECORD_COVERAGE_CONTRACT,
@@ -81,12 +81,12 @@ import {
   consumeRunSealBudget,
   getRunCustodyBudgetUsage,
   resetRunCustodyBudgets,
-} from '../src/server/derived-custody.ts'
+} from '../src/server/boundary/custody/derived.ts'
 import {
   CREDENTIALS_DIR_ENV,
   privateModelProfiles,
   resolveCredentialsDir,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import {
   DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN,
   DEFAULT_MAX_SEAL_ATTEMPTS,
@@ -109,12 +109,12 @@ import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   TERMINAL_CLASS_CONTRACT,
   resolveTerminalContract,
 } from '../src/server/v8-oracle-hydrate.ts'
-import { prepareVerifyScript } from '../src/server/verify-runner.ts'
+import { prepareVerifyScript } from '../src/server/verify/script/verify-runner.ts'
 import {
   acquireCredentialsDirEnv,
   openCellStore,

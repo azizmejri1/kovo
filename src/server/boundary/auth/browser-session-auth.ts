@@ -59,7 +59,7 @@ import type {
   PlaywrightStorageOrigin,
   PlaywrightStorageState,
 } from '../custody/vault.ts'
-import { personas } from '../../schema.ts'
+import { personas } from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
 
 export type {

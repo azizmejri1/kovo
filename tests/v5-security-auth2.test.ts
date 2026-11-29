@@ -17,10 +17,10 @@ import {
   PersonaAuthError,
   PersonaAuthManager,
   registrableDomain,
-} from '../src/server/persona-auth.ts'
-import type { PlaywrightChromiumLaunchOptions, PlaywrightFormBrowserLike } from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
+import type { PlaywrightChromiumLaunchOptions, PlaywrightFormBrowserLike } from '../src/server/boundary/auth/persona-auth.ts'
 import { isCredentialScopeHost, isPublicSuffixHost } from '../src/server/public-suffix.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 
 // Loopback credential targets are a local-lab feature; the store validates seeds against it.

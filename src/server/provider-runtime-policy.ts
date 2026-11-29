@@ -6,8 +6,8 @@ import type {
   ProviderOptions,
   TelemetryCallback,
   UsageCallback,
-} from './provider.ts'
-import type { SecretSource } from './provider-stream.ts'
+} from './runtime/llm/provider.ts'
+import type { SecretSource } from './runtime/llm/provider-stream.ts'
 
 /** Default no-token watchdog window for fast/non-reasoning profiles (ms). */
 export const DEFAULT_NO_TOKEN_WATCHDOG_MS = 28_000

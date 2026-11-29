@@ -34,26 +34,26 @@ import {
   replayStepSchema,
   sqlBooleanDiffReplaySpecSchema,
 } from '../src/replay-spec.ts'
-import { browserSinkEnvelopeFromSteps } from '../src/server/floor-recipes.ts'
-import { AGENTIC_MIN_MAX_TURNS, roleAffinityForScenario } from '../src/server/agent-session.ts'
-import { BrokerApprovalRequired, BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { normalizeEndpointTemplate } from '../src/server/dedupe.ts'
+import { browserSinkEnvelopeFromSteps } from '../src/server/verify/floor/floor-recipes.ts'
+import { AGENTIC_MIN_MAX_TURNS, roleAffinityForScenario } from '../src/server/runtime/agent/agent-session.ts'
+import { BrokerApprovalRequired, BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { normalizeEndpointTemplate } from '../src/server/core/dedup/dedupe.ts'
 import {
   convertCodeAuditSuspectsToChainSteps,
   Execution,
   extractPersonaResourcesFromExchange,
 } from '../src/server/execution.ts'
 import { assertLocalLabAllowed, LabRunner } from '../src/server/lab-runner.ts'
-import { listModelProfiles, privateModelProfiles, saveModelProfile } from '../src/server/model-settings.ts'
-import { orderProfiles } from '../src/server/provider.ts'
-import { verifyReplaySpec } from '../src/server/replay-verifier.ts'
+import { listModelProfiles, privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { orderProfiles } from '../src/server/runtime/llm/provider.ts'
+import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { buildSarifLog } from '../src/server/sarif-export.ts'
-import { ScopedBrowser } from '../src/server/scoped-browser.ts'
-import { extractProjectSecuritySpecAndRules, runValidatedDynamicRulesInWorker } from '../src/server/semantic-audit.ts'
+import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
+import { extractProjectSecuritySpecAndRules, runValidatedDynamicRulesInWorker } from '../src/server/discovery/audit/semantic-audit.ts'
 import { Store } from '../src/server/store.ts'
 import { probeDifferential, runSafeTemplates } from '../src/server/surface-engine.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   loadSafeTemplates,
   parseSafeTemplateYaml,
@@ -121,7 +121,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   // --- Feature 1: Inline verify_replay_spec & propose_chain_finding(verifyNow) ---
 
   test('T1-01a: verifyReplaySpecInline exists and confirms valid http_chain spec with InlineVerifyFeedback', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(params: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -161,7 +161,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-01b: verifyReplaySpecInline rejects invalid Zod spec without returning confirmed', async () => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(params: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -180,7 +180,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-01c: verifyReplaySpecInline attemptCount BVA (1,2,3 allowed; 4 blocked at max 2 repairs)', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(params: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -232,7 +232,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-01d: InlineVerifyFeedback scrubs persona secrets and cookies from jqError and assertionSummary', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(params: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -270,7 +270,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-01e: static_ast_proof verified inline stays static_verified and never confirmed/runtime_confirmed', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(params: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -2214,7 +2214,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   test('T1-20b: Store.insertSecondOrderCanary persists planted record in SQLite', async (t) => {
     const { storage } = makeStore(t)
     const { runId } = await setupApprovedRun(storage)
-    const assignment = storage.db.select().from((await import('../src/server/schema.ts')).assignments).limit(1).get()
+    const assignment = storage.db.select().from((await import('../src/server/storage/schema.ts')).assignments).limit(1).get()
     const aid = assignment?.id ?? randomUUID()
     if (!assignment) {
       storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'investigation', 'running', 1, 0, ?, '[]', '[]', 't', 'o', ?)`)
@@ -2856,7 +2856,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-25c: resolveProfilePoolForRole falls back to single enabled profile for all roles', async (t) => {
-    const mod = await import('../src/server/model-settings.ts') as Record<string, unknown>
+    const mod = await import('../src/server/runtime/llm/model-settings.ts') as Record<string, unknown>
     const resolvePool = requireExport<(role: RoleAffinity, storage?: Store) => Array<{ id: string; model: string }>>(
       mod, 'resolveProfilePoolForRole', 'src/server/model-settings.ts',
     )
@@ -2884,7 +2884,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-25d: resolveProfilePoolForRole orders matching roleAffinity by descending priority', async (t) => {
-    const mod = await import('../src/server/model-settings.ts') as Record<string, unknown>
+    const mod = await import('../src/server/runtime/llm/model-settings.ts') as Record<string, unknown>
     const resolvePool = requireExport<(role: RoleAffinity, storage?: Store) => Array<{ name: string; priority: number }>>(
       mod, 'resolveProfilePoolForRole', 'src/server/model-settings.ts',
     )
@@ -2911,7 +2911,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-25e: resolveProfilePoolForRole skips disabled and open-circuit profiles', async (t) => {
-    const mod = await import('../src/server/model-settings.ts') as Record<string, unknown>
+    const mod = await import('../src/server/runtime/llm/model-settings.ts') as Record<string, unknown>
     const resolvePool = requireExport<(role: RoleAffinity, storage?: Store) => Array<{ id: string; name: string }>>(
       mod, 'resolveProfilePoolForRole', 'src/server/model-settings.ts',
     )
@@ -3201,7 +3201,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
     const aid = randomUUID()
     storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'investigation', 'running', 1, 0, ?, '[]', '[]', 't', 'o', ?)`)
       .run(aid, runId, randomUUID(), Date.now())
-    const assignment = storage.db.select().from((await import('../src/server/schema.ts')).assignments).limit(1).get()!
+    const assignment = storage.db.select().from((await import('../src/server/storage/schema.ts')).assignments).limit(1).get()!
     const spec = {
       ...baseReplaySpecFields('http://127.0.0.1:9'),
       kind: 'http_chain' as const,
@@ -3233,7 +3233,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   })
 
   test('T2-01b: verifyReplaySpecInline fails on jq typo (attempt 1) and confirms after repair (attempt 2)', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(p: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -3279,7 +3279,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   })
 
   test('T2-01c: verifyReplaySpecInline reports requireControlNonErrorTriggered on 404 control step', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(p: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -3312,7 +3312,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   })
 
   test('T2-01d: verifyReplaySpecInline surfaces spaCatchallMatched + similarity score on SPA 200 catchall', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(p: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -6228,7 +6228,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   })
 
   test('T2-25b: resolveProfilePoolForRole(reasoning) returns reasoning profiles first, then any', async (t) => {
-    const mod = await import('../src/server/model-settings.ts') as Record<string, unknown>
+    const mod = await import('../src/server/runtime/llm/model-settings.ts') as Record<string, unknown>
     const resolvePool = requireExport<(role: RoleAffinity, storage?: Store) => Array<{ name: string; roleAffinity?: string }>>(
       mod, 'resolveProfilePoolForRole', 'src/server/model-settings.ts',
     )
@@ -6287,7 +6287,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       key: 'sk-f-12345678', priority: 100, enabled: true, contextWindow: 128_000, maxTokens: 4096,
       thinkingLevel: 'low', inputCostPerMtok: 0.1, cachedInputCostPerMtok: 0, outputCostPerMtok: 0.2, roleAffinity: 'fast',
     } as unknown as Parameters<typeof saveModelProfile>[0], storage, { skipConnectionCheck: true })
-    const mod = await import('../src/server/model-settings.ts') as Record<string, unknown>
+    const mod = await import('../src/server/runtime/llm/model-settings.ts') as Record<string, unknown>
     const resolvePool = requireExport<(role: RoleAffinity, storage?: Store) => Array<{ endpoint: string }>>(
       mod, 'resolveProfilePoolForRole', 'src/server/model-settings.ts',
     )
@@ -6530,7 +6530,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
 
 describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
   test('T3-01: Worker repairs broken jq typo via inline verify_replay_spec feedback -> confirmed on retry 2', async (t) => {
-    const rvMod = await import('../src/server/replay-verifier.ts') as Record<string, unknown>
+    const rvMod = await import('../src/server/verify/replay/replay-verifier.ts') as Record<string, unknown>
     const verifyInline = requireExport<(p: Record<string, unknown>) => Promise<Record<string, unknown>>>(
       rvMod, 'verifyReplaySpecInline', 'src/server/replay-verifier.ts',
     )
@@ -6543,7 +6543,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
     const aid = randomUUID()
     storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'investigation', 'running', 1, 0, ?, '[]', '[]', 't', 'o', ?)`)
       .run(aid, runId, randomUUID(), Date.now())
-    const assignment = storage.db.select().from((await import('../src/server/schema.ts')).assignments).limit(1).get()!
+    const assignment = storage.db.select().from((await import('../src/server/storage/schema.ts')).assignments).limit(1).get()!
     const brokenSpec = {
       ...baseReplaySpecFields(fx.origin),
       kind: 'http_chain' as const,
@@ -7018,7 +7018,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
     ].join('\n')
     const rebuilt = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () => runner.rebuildWithPatch(runId, fixDiff))
     assert.equal(rebuilt.origin, handle.origin)
-    const { retestReplaySpec } = await import('../src/server/replay-verifier.ts')
+    const { retestReplaySpec } = await import('../src/server/verify/replay/replay-verifier.ts')
     const after = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
       retestReplaySpec({
         spec: vulnSpec, broker: new RequestBroker({ rejectUnauthorized: false }),
@@ -7512,7 +7512,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
   })
 
   test('T3-25: Multi-profile run routes Code Audit to reasoning, Investigation to tactical, Dedupe to fast', async (t) => {
-    const mod = await import('../src/server/model-settings.ts') as Record<string, unknown>
+    const mod = await import('../src/server/runtime/llm/model-settings.ts') as Record<string, unknown>
     const resolvePool = requireExport<(role: RoleAffinity, storage?: Store) => Array<{ name: string }>>(
       mod, 'resolveProfilePoolForRole', 'src/server/model-settings.ts',
     )
@@ -7629,7 +7629,7 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
       savedAid = aid
       s1.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'investigation', 'running', 1, 0, ?, '[]', '[]', 't', 'o', ?)`)
         .run(aid, runId, randomUUID(), Date.now())
-      const assignment = s1.db.select().from((await import('../src/server/schema.ts')).assignments).limit(1).get()!
+      const assignment = s1.db.select().from((await import('../src/server/storage/schema.ts')).assignments).limit(1).get()!
       v4.insertSecondOrderCanary({ runId, assignmentId: aid, marker: 'gn2o_sigkill01', injectedOrigin: 'http://127.0.0.1:9', injectedEndpoint: '/p', injectedParam: 'q' })
       const rs = s1.createReplaySpec(run, assignment, randomUUID(), {
         ...baseReplaySpecFields('http://127.0.0.1:9'), kind: 'http_chain', spaCatchallControl: false,
@@ -8085,7 +8085,7 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
     const rebuilt = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () => runner.rebuildWithPatch(runId, fixDiff))
     assert.equal(rebuilt.origin, handle.origin)
 
-    const { retestReplaySpec } = await import('../src/server/replay-verifier.ts')
+    const { retestReplaySpec } = await import('../src/server/verify/replay/replay-verifier.ts')
     const after = await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
       retestReplaySpec({
         spec, broker: new RequestBroker({ rejectUnauthorized: false }), backend: new LinuxWorkerBackend(),

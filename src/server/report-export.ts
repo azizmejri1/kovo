@@ -21,11 +21,11 @@ import {
   suppliedResponseLabel,
   verificationTierLabels,
 } from '../report-summary.ts'
-import { buildCoverageGapReport, coverageGapKinds, formatCoverageGapMarkdown } from './coverage-gaps.ts'
-import type { CoverageGapEntry, CoverageGapKind, CoverageGapReport } from './coverage-gaps.ts'
+import { buildCoverageGapReport, coverageGapKinds, formatCoverageGapMarkdown } from './discovery/audit/coverage-gaps.ts'
+import type { CoverageGapEntry, CoverageGapKind, CoverageGapReport } from './discovery/audit/coverage-gaps.ts'
 import type { CompositeProofReceipt } from './composite-receipt.ts'
-import { FindingCodec } from './finding-codec.ts'
-import { personaSecrets, resolveRunPersonas } from './persona-vault.ts'
+import { FindingCodec } from './core/dedup/finding-codec.ts'
+import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
 import {
   buildPortableCompositeReceiptRecord,
   exportRunReceiptBundle,
@@ -42,8 +42,8 @@ import type {
 import { redact, redactHeaders, redactZdr } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
 import { isReportSource, projectReportEvidence } from './report-evidence.ts'
-import { brokerExchanges, coverageEntries, endpoints, events, facts, findings as findingsTable, replaySpecs, reports, retestRuns } from './schema.ts'
-import { updateReportBody } from './store-reports.ts'
+import { brokerExchanges, coverageEntries, endpoints, events, facts, findings as findingsTable, replaySpecs, reports, retestRuns } from './storage/schema.ts'
+import { updateReportBody } from './storage/store-reports.ts'
 import type { Store } from './store.ts'
 
 type Attachment = {

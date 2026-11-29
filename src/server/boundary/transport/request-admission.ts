@@ -38,8 +38,8 @@ import {
   isVerifiedReadOnlyGraphqlQuery,
   normalizeScopeOrigin,
   originRoleFor,
-} from '../../scope-policy.ts'
-import type { EnvironmentMode, ScopeHook, ScopePolicy, ScopeSurface } from '../../scope-policy.ts'
+} from '../../core/scope/policy.ts'
+import type { EnvironmentMode, ScopeHook, ScopePolicy, ScopeSurface } from '../../core/scope/policy.ts'
 
 export const MAX_ADMISSION_PATH_LENGTH = 8192
 const MAX_JSONRPC_CLASSIFICATION_CHARS = 64 * 1024

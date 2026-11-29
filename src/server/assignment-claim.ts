@@ -9,7 +9,7 @@
 import { randomUUID } from 'node:crypto'
 import { settleOrReport, type SettlementErrorReporter } from './run-disposers.ts'
 import { resolveAssignmentLeaseBudget, type AssignmentLeaseKind } from './run-safety-budgets.ts'
-import type { Assignment, ChainStep, Run } from './store-session.ts'
+import type { Assignment, ChainStep, Run } from './storage/store-session.ts'
 
 export type ClaimTerminalOrParkedStatus =
   | 'complete'

@@ -22,8 +22,8 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildCompositeVerifyOptionsFromGrant } from '../src/server/agent-script-proof.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -33,7 +33,7 @@ import {
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 
 const ORIGIN = 'https://api.example.test'
 const SIGNING_KEY = 'r4-ws5-composite-binding-signing-key-0123456789abcdef'

@@ -21,7 +21,7 @@ import {
   unlinkProjectRepoInStore,
 } from '../src/server/app/rpc/sources.ts'
 import { newProject, newRun } from '../src/domain.ts'
-import * as tables from '../src/server/schema.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import {
   clearGithubPat,
   getGithubAuthStatus,
@@ -48,7 +48,7 @@ import {
   unlinkProjectMountedRepoLocked,
   verifyAndStripRepoSymlinks,
   withRepoOperationLock,
-} from '../src/server/github-repo-sync.ts'
+} from '../src/server/remediation/github-repo-sync.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

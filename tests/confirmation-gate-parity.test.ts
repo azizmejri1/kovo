@@ -32,7 +32,7 @@ import { newProject, newRun } from '../src/domain.ts'
 import type { Finding, InlineVerifyFeedback, VerificationTier } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import type { FindingProvenance } from '../src/report-summary.ts'
-import * as schema from '../src/server/schema.ts'
+import * as schema from '../src/server/storage/schema.ts'
 import { InvariantError, Store } from '../src/server/store.ts'
 
 const ORIGIN = 'https://parity-gate.example.test'

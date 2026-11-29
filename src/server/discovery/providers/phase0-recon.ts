@@ -4,10 +4,10 @@ import { extname, isAbsolute, join, relative, sep } from 'node:path'
 import type { CapabilityTier, CodeLocation, EndpointSource, ParamLocation } from '../../../domain.ts'
 import { mergeTechTags, techTagsFromManifests, techTagsFromResponse } from '../../../templates/tech-tags.ts'
 import type { ManifestFile } from '../../../templates/tech-tags.ts'
-import { BrokerCircuitOpen, BrokerDenied } from '../../broker.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../../broker.ts'
-import type { CanaryBroker } from '../../canary-broker.ts'
-import { listMountedRepos } from '../../github-connector.ts'
+import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
+import { listMountedRepos } from '../../remediation/github-connector.ts'
 import {
   buildCodeDataflowSlice,
   deriveCodeToRuntimeHypotheses,

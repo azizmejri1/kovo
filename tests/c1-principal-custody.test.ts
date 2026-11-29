@@ -16,14 +16,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { inspect } from 'node:util'
 import { IsolatedSessionCache } from '../src/server/broker-session-isolation.ts'
-import type { PersonaSessionClone } from '../src/server/persona-auth.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { PersonaSessionClone } from '../src/server/boundary/auth/persona-auth.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   PrincipalCustodyStore,
   disposePrincipalCustodyStore,
   getOrCreatePrincipalCustodyStore,
   getPrincipalCustodyStore,
-} from '../src/server/principal-custody.ts'
+} from '../src/server/boundary/custody/principal.ts'
 import { redact } from '../src/server/redact.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { cloneWorkerPersona } from '../src/server/session-isolation.ts'

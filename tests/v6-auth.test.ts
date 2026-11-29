@@ -12,8 +12,8 @@ import {
   PersonaAuthError,
   PersonaAuthManager,
   PersonaSessionPool,
-} from '../src/server/persona-auth.ts'
-import type { PlaywrightFormBrowserLike } from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
+import type { PlaywrightFormBrowserLike } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPersonaBrowserAttachment,
   buildPersonaHeader,
@@ -22,8 +22,8 @@ import {
   resolveRunPersonas,
   storageHydrationScript,
   writePersonaSessionFile,
-} from '../src/server/persona-vault.ts'
-import type { MintedPersonaSession, ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { redact } from '../src/server/redact.ts'
 import { Store } from '../src/server/store.ts'
 

@@ -13,12 +13,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import type { ApprovedEndpointPattern, CapabilityTier, LabConfig, VerificationTier } from '../src/domain.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RawHttpResponse } from '../src/server/broker.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RawHttpResponse } from '../src/server/boundary/transport/broker.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
-import { workerProcessSessionId } from '../src/server/worker-backend.ts'
+import { workerProcessSessionId } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 export const execFileAsync = promisify(execFile)
 export const repoRoot = resolve(new URL('..', import.meta.url).pathname)

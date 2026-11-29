@@ -22,8 +22,8 @@ import {
   proposeChainFindingDescription,
   workerInvestigationPrompt,
   workerSessionInstructions,
-} from '../src/server/agent-prompts.ts'
-import { buildWorkerTools } from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { buildWorkerTools } from '../src/server/runtime/agent/agent-session.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 

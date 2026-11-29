@@ -31,7 +31,7 @@ import {
   specSubmissionPending,
   type EarlyExitBlock,
   type SpecRouteEvidence,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 
 const ORIGIN = 'https://hardened.route.test'
 const MAX_TURNS = 18

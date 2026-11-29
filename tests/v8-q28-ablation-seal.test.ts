@@ -19,16 +19,16 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   VERIFY_NONCE_ENV,
   VERIFY_RPC_CONTEXT_ENV,
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -486,7 +486,7 @@ test('TS ctx.http / ctx.http_send / ctx.await_async populate top-level .json, .d
 
 test('LOC ceilings and zero v8 benchmark contamination hold across all touched files', () => {
   const loc = (rel: string) => readFileSync(join(REPO_ROOT, rel), 'utf8').trimEnd().split('\n').length
-  assert.ok(loc('src/server/verify-rpc.ts') <= 2300, `verify-rpc.ts LOC=${loc('src/server/verify-rpc.ts')} > 2300`)
+  assert.ok(loc('src/server/verify/rpc/verify-rpc.ts') <= 2300, `verify-rpc.ts LOC=${loc('src/server/verify/rpc/verify-rpc.ts')} > 2300`)
   assert.ok(loc('src/server/composite-receipt.ts') <= 750, `composite-receipt.ts LOC=${loc('src/server/composite-receipt.ts')} > 750`)
   assert.ok(loc('worker/kovo_verify/kovo_verify.ts') <= 900, `kovo_verify.ts LOC=${loc('worker/kovo_verify/kovo_verify.ts')} > 900`)
 

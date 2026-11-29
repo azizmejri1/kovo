@@ -15,18 +15,18 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   createLocalAttemptFactory,
   mannWhitneyU,
   verifyScript,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
-import type { VerifyBrowserDriver, VerifyCanaryBroker, VerifyClaim } from '../src/server/verify-rpc.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import type { VerifyBrowserDriver, VerifyCanaryBroker, VerifyClaim } from '../src/server/verify/rpc/verify-rpc.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const execFile = promisify(execFileCb)
 const SDK_DIR = join(dirname(fileURLToPath(import.meta.url)), '../worker/kovo_verify')

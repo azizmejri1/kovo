@@ -11,7 +11,7 @@ import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
   type AssignmentBriefMultiHopContract,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -22,7 +22,7 @@ import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
   selectPreInjectionSkills,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import {
   evaluateCrossSurfacePivot,
   evaluateDualTenantAbac,

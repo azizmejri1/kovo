@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import ts from 'typescript'
 import { newRun } from '../src/domain.ts'
-import * as tables from '../src/server/schema.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

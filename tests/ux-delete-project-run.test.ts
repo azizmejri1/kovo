@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { newRun } from '../src/domain.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   Store,
   deleteProjectWithActiveGuard,
   deleteRunWithActiveGuard,
 } from '../src/server/store.ts'
-import * as tables from '../src/server/schema.ts'
+import * as tables from '../src/server/storage/schema.ts'
 
 function withTempStore(fn: (ctx: { dir: string; store: Store }) => Promise<void> | void) {
   return async () => {

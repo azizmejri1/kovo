@@ -19,23 +19,23 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import { classifyHostTier } from '../src/server/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
 import {
   WHITEBOX_BLACKBOX_CAP_PRIORITY,
   applyCrownJewelStepBudget,
   computeHostTiers,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   buildWave1UncoveredOriginFallbackSteps,
   classifyRepoDirTier,
   resolveWave1MultiOriginFallback,
   selectBalancedRepoSourceCandidates,
-} from '../src/server/exec-recon-multiorigin.ts'
+} from '../src/server/orchestration/planner/exec-recon-multiorigin.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { InvariantHypothesis, SynthesizeInvariantsResult } from '../src/server/invariant-synthesizer.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 function stubBackend(): WorkerBackend {

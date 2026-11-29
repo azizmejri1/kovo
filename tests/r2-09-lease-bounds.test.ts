@@ -33,8 +33,8 @@ import {
   classifyRequestMutation,
   isDurableRouteLeaseEligible,
   RequestAdmissionEngine,
-} from '../src/server/request-admission.ts'
-import * as tables from '../src/server/schema.ts'
+} from '../src/server/boundary/transport/request-admission.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { Store, STORE_SCHEMA_VERSION } from '../src/server/store.ts'
 
 const ORIGIN = 'https://app.r2-09.example'

@@ -29,7 +29,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify-rpc.ts'
+import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   DEFAULT_LEDGER_PATH,
   appendLedgerRow,

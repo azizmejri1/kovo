@@ -30,12 +30,12 @@ import {
   mergeChainFindingWithCompositeUpgrade,
   resolveCompositeSupersessionMatch,
   sortChainDuplicateRows,
-} from '../src/server/composite-chain-dedup.ts'
+} from '../src/server/core/dedup/composite-chain-dedup.ts'
 import type {
   CompositeChainDedupSignature,
   CompositeChainOverlapDecision,
   UpstreamSupersessionEndpointLike,
-} from '../src/server/composite-chain-dedup.ts'
+} from '../src/server/core/dedup/composite-chain-dedup.ts'
 
 // The raw receipt shape is module-private; derive it from an exported signature.
 type Receipt = Parameters<typeof matchSameTerminalCompositeDedup>[0]['incomingReceipt']

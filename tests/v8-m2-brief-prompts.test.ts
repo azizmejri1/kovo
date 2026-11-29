@@ -32,15 +32,15 @@ import {
   buildMultiHopProofContract,
   isMultiHopBriefInput,
   type AssignmentBriefMultiHopContract,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { CodeDataflowSlice } from '../src/server/program-graph.ts'
+import type { CodeDataflowSlice } from '../src/server/discovery/graph/program-graph.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
   loadSkill,
   selectPreInjectionSkills,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

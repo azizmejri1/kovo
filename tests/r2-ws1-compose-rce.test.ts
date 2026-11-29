@@ -42,7 +42,7 @@ import {
 } from '../src/server/lab-proxy.ts'
 import { LabRunner } from '../src/server/lab-runner.ts'
 import type { DockerRunner } from '../src/server/lab-runner.ts'
-import { closeSharedUntrustedComputePool, parseComposeInWorker } from '../src/server/untrusted-compute-pool.ts'
+import { closeSharedUntrustedComputePool, parseComposeInWorker } from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 
 const SHA256_SAMPLE = '0123456789abcdef'.repeat(4)
 const SHA384_SAMPLE = 'a1b2c3d4'.repeat(12)

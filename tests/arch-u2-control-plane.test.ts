@@ -24,16 +24,16 @@ import {
   startInteractiveLoginCapture,
   summarizeBrowserStorageBundle,
   updateBrowserSessionPersonaFromAction,
-} from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
 import type {
   BrowserStorageBundle,
   PlaywrightBrowserLike,
-} from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
 import {
   buildPersonaHeader,
   readBrowserSessionCredentialFile,
   resolveRunPersonas,
-} from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

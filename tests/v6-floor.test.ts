@@ -34,8 +34,8 @@ import {
   paramNameShape,
   rankEngineParams,
   rankEndpoints,
-} from '../src/server/deterministic-engine.ts'
-import type { EngineEndpoint, EngineParam } from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
+import type { EngineEndpoint, EngineParam } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type { ChainStep, Run } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

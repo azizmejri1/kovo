@@ -22,8 +22,8 @@ import {
   enumerateHypotheses,
   rankEndpoints,
   rankEngineParams,
-} from '../src/server/deterministic-engine.ts'
-import type { EndpointHarvest, EngineEndpoint, EngineParam } from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
+import type { EndpointHarvest, EngineEndpoint, EngineParam } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { graphLeadTargets } from '../src/server/graph-leads.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

@@ -27,7 +27,7 @@ import {
   KOVO_VERIFY_TOOL_DESCRIPTION,
   kovoVerifyHelperGuidance,
   workerSessionInstructions,
-} from '../src/server/agent-prompts.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   sha256Hex,
   signHostRecord,

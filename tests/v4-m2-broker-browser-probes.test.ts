@@ -17,18 +17,18 @@ import {
   sqlBooleanDiffReplaySpecSchema,
   sqlTimeDiffReplaySpecSchema,
 } from '../src/replay-spec.ts'
-import { differentialProbeClasses, probeParamLocations } from '../src/server/agent-session.ts'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { planFloorRecipe, runPlannedRecipe } from '../src/server/floor-recipe-engine.ts'
-import { createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
-import { verifyReplaySpec, verifyReplaySpecInline } from '../src/server/replay-verifier.ts'
-import { ScopedBrowser } from '../src/server/scoped-browser.ts'
-import { assignments as assignmentsTable } from '../src/server/schema.ts'
+import { differentialProbeClasses, probeParamLocations } from '../src/server/runtime/agent/agent-session.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { planFloorRecipe, runPlannedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
+import { verifyReplaySpec, verifyReplaySpecInline } from '../src/server/verify/replay/replay-verifier.ts'
+import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
+import { assignments as assignmentsTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const exec = promisify(execFile)
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }

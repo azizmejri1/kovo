@@ -34,7 +34,7 @@ import {
   exportRunReceiptBundle,
   verifyProofReceiptBundle,
 } from '../src/server/receipt-export.ts'
-import { findings as findingsTable, replaySpecs } from '../src/server/schema.ts'
+import { findings as findingsTable, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')

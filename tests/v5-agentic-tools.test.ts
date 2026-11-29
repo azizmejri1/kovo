@@ -13,8 +13,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
-import type { AgentTrace } from '../src/server/agent-trace.ts'
-import { createAgentTrace, readTrace, SecretRegistry } from '../src/server/agent-trace.ts'
+import type { AgentTrace } from '../src/server/runtime/agent/agent-trace.ts'
+import { createAgentTrace, readTrace, SecretRegistry } from '../src/server/runtime/agent/agent-trace.ts'
 import {
   SPECIALIST_PROFILES,
   buildWorkerTools,
@@ -27,7 +27,7 @@ import {
   verifierRepairFeedback,
   withVerifierRepairFeedback,
   runAgentSession,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import { proofToolNames } from '../src/server/proof-tools.ts'
 
 const origin = 'https://app.example.invalid'

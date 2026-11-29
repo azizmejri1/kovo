@@ -24,16 +24,16 @@ import {
   LAB_OWNER_PID_NS_LABEL,
   LAB_OWNER_SESSION_LABEL,
   LAB_OWNER_START_TIME_LABEL,
-} from '../src/server/container-supervisor.ts'
+} from '../src/server/runtime/sandbox/container-supervisor.ts'
 import { LAB_LABELS, type DockerRunner as LabDockerRunner } from '../src/server/lab-proxy.ts'
 import { Store } from '../src/server/store.ts'
-import { findings } from '../src/server/schema.ts'
+import { findings } from '../src/server/storage/schema.ts'
 import {
   VERIFY_RPC_CONTAINER_DIR,
   VERIFY_RPC_CONTEXT_ENV,
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   LinuxWorkerBackend,
   WORKER_OWNER_PID_LABEL,
@@ -48,7 +48,7 @@ import {
   stageReadableReposTree,
   workerContainerCreateArgs,
   type DockerRunner,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 function withTempDir(t: test.TestContext, prefix: string): string {

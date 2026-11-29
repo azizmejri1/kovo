@@ -4,7 +4,7 @@
  * `src/server/orchestration/assignments/`. Hermetic: no Docker, network, or database.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -52,16 +52,14 @@ function runner<K extends AssignmentKind>(
   }
 }
 
-describe('1. Shim parity for the 5 moved assignment modules', () => {
+describe('1. Shim retirement (W4-D) for the 5 moved assignment modules', () => {
   for (const name of MOVED) {
-    test(`src/server/${name}.ts is a pure export * shim with identity-equal exports`, async () => {
-      const shimText = readFileSync(join(REPO_ROOT, 'src/server', `${name}.ts`), 'utf8')
-      assert.equal(shimText, `export * from './orchestration/assignments/${name}.ts'\n`)
-      const shim = await import(`../src/server/${name}.ts`) as Record<string, unknown>
+    test(`src/server/${name}.ts D3=A shim is retired and the canonical module carries the runtime exports`, async () => {
+      assert.equal(existsSync(join(REPO_ROOT, 'src/server', `${name}.ts`)), false, `${name}: flat D3=A shim must be deleted after W4-D`)
+      const canonicalText = readFileSync(join(REPO_ROOT, `src/server/orchestration/assignments/${name}.ts`), 'utf8')
+      assert.equal(/^export \* from '[^']+'\n?$/.test(canonicalText), false, `${name}: canonical module must be the real module`)
       const canonical = await import(`../src/server/orchestration/assignments/${name}.ts`) as Record<string, unknown>
-      assert.deepEqual(Object.keys(shim).sort(), Object.keys(canonical).sort())
       assert.ok(Object.keys(canonical).length > 0)
-      for (const key of Object.keys(canonical)) assert.equal(shim[key], canonical[key], `${name}.${key}`)
     })
   }
 })

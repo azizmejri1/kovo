@@ -10,7 +10,7 @@ import {
   runProofWriterSpecialist,
   type ProofWriterInput,
 } from '../src/server/proof-writer-specialist.ts'
-import type { AgentSessionResult, RunAgentSessionOptions } from '../src/server/agent-session.ts'
+import type { AgentSessionResult, RunAgentSessionOptions } from '../src/server/runtime/agent/agent-session.ts'
 
 function baseInput(overrides: Partial<ProofWriterInput> = {}): ProofWriterInput {
   return {

@@ -148,13 +148,13 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
  */
 export const DEFAULT_KEEP_UNWIRED: readonly KeepUnwiredEntry[] = [
   {
-    key: 'src/server/scope-policy.ts::signScopeManifest',
+    key: 'src/server/core/scope/policy.ts::signScopeManifest',
     disposition: 'keep-unwired',
     ticket: 'MEASURED-GATE-SIGNED-SCOPE',
     reason: 'Precision-sensitive signed-scope manifest signing; keep unwired until measured-gate ticket lands.',
   },
   {
-    key: 'src/server/scope-policy.ts::evaluateSignedScopeRequest',
+    key: 'src/server/core/scope/policy.ts::evaluateSignedScopeRequest',
     disposition: 'keep-unwired',
     ticket: 'MEASURED-GATE-SIGNED-SCOPE',
     reason: 'Precision-sensitive signed-scope request enforcement; keep unwired until measured-gate ticket lands.',

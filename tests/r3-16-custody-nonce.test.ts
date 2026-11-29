@@ -33,7 +33,7 @@ import {
 } from '../src/server/nonce-ledger.ts'
 import { SqliteNonceLedgerPersistence } from '../src/server/storage/repos/nonces.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import { cut3FloorRecipe, runCut3Recipe } from '../src/server/floor-recipes.ts'
+import { cut3FloorRecipe, runCut3Recipe } from '../src/server/verify/floor/floor-recipes.ts'
 import {
   buildProofReceipt,
   defaultHostMintedOracle,

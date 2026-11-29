@@ -21,8 +21,8 @@ import {
   type ParsedComposeDocument,
 } from '../../compose-parse.ts'
 import type { SynthesizeInvariantsInput, SynthesizeInvariantsResult } from '../../invariant-synthesizer.ts'
-import type { StaticExtractedRoute, StaticServerActionHint } from '../../phase0-recon.ts'
-import type { MonorepoOriginInput, ProgramGraph, ServiceOriginMapping } from '../../program-graph.ts'
+import type { StaticExtractedRoute, StaticServerActionHint } from '../../discovery/providers/phase0-recon.ts'
+import type { MonorepoOriginInput, ProgramGraph, ServiceOriginMapping } from '../../discovery/graph/program-graph.ts'
 import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
 import { compileSafeClaimRegex, MAX_CLAIM_REGEX_HAYSTACK } from '../../safe-regex.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
@@ -1545,12 +1545,12 @@ async function executeHostComputeTask(kind: string, payload: unknown): Promise<u
       if (!req || !Array.isArray(req.services) || !Array.isArray(req.origins)) {
         throw new Error('map_services_to_origins worker task requires services and origins arrays')
       }
-      const { mapServicesToOrigins } = await import('../../program-graph.ts')
+      const { mapServicesToOrigins } = await import('../../discovery/graph/program-graph.ts')
       return mapServicesToOrigins(req)
     }
     case 'extract_static_framework_routes': {
       const req = (payload ?? {}) as { reposDir?: string; staticSnapshot?: StaticWorkspaceSnapshot }
-      const { extractStaticFrameworkRoutes } = await import('../../phase0-recon.ts')
+      const { extractStaticFrameworkRoutes } = await import('../../discovery/providers/phase0-recon.ts')
       return extractStaticFrameworkRoutes(typeof req?.reposDir === 'string' ? req.reposDir : '', req?.staticSnapshot)
     }
     default:

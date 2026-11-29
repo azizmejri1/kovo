@@ -22,13 +22,13 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { SPECIALIST_PROFILES } from '../src/server/agent-prompts.ts'
+import { SPECIALIST_PROFILES } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
   listSkills,
   selectPreInjectionSkills,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)

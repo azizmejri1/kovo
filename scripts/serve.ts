@@ -12,8 +12,8 @@ import {
   BrowserCaptureManager,
   updateBrowserSessionPersonaMeta,
   wwwSiblingOrigin,
-} from '../src/server/browser-session-auth.ts'
-import type { CaptureKeyInput, CaptureMouseInput } from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
+import type { CaptureKeyInput, CaptureMouseInput } from '../src/server/boundary/auth/browser-session-auth.ts'
 import { configureGlobalKillSwitch } from '../src/server/kill-switch.ts'
 import type { GlobalKillSwitch } from '../src/server/kill-switch.ts'
 import {

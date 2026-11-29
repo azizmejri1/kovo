@@ -17,7 +17,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 
-import { SPECIALIST_PROFILES } from '../src/server/agent-session.ts'
+import { SPECIALIST_PROFILES } from '../src/server/runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_HOP_CHECKPOINT_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES,
@@ -29,12 +29,12 @@ import {
   sanitizeCapabilityHandle,
   type AssignmentBriefHopCheckpoint,
   type RenderedHopCheckpoint,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   buildHopCheckpointBrief,
   type FrontierBranch,
 } from '../src/server/frontier-scheduler.ts'
-import type { CodeDataflowSlice } from '../src/server/program-graph.ts'
+import type { CodeDataflowSlice } from '../src/server/discovery/graph/program-graph.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
@@ -46,7 +46,7 @@ import {
   searchSkills,
   selectPreInjectionSkills,
   skillsByTag,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)

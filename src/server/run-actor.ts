@@ -13,8 +13,8 @@
  *  4. Per-run budget/telemetry/code-audit helpers extracted from `execution.ts`.
  */
 import { and, eq } from 'drizzle-orm'
-import { ActiveClock, pauseAssignmentClock, registerRunClock, resumeAssignmentClock } from './active-clock.ts'
-import { defaultCodeAuditMaxTurns, wallClockSettlementMs } from './agent-session.ts'
+import { ActiveClock, pauseAssignmentClock, registerRunClock, resumeAssignmentClock } from './orchestration/scope/active-clock.ts'
+import { defaultCodeAuditMaxTurns, wallClockSettlementMs } from './runtime/agent/agent-session.ts'
 import {
   buildApprovalRequestFacts,
   computeHostApprovalRiskFloor,
@@ -23,12 +23,12 @@ import {
   type ApprovalDecidedBy,
   type ApprovalRequestFacts,
   type Tier3ApprovalEvaluation,
-} from './approval-judge.ts'
-import { classifyRequestMutation } from './request-admission.ts'
-import { BrokerApprovalRequired, BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest } from './broker.ts'
-import type { BrokerRaceBurstResult, Grant, RequestBroker } from './broker.ts'
-import { cleanupStagedEntities } from './deterministic-engine.ts'
-import type { ExecBoardManager } from './exec-board.ts'
+} from './boundary/transport/approval-judge.ts'
+import { classifyRequestMutation } from './boundary/transport/request-admission.ts'
+import { BrokerApprovalRequired, BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest } from './boundary/transport/broker.ts'
+import type { BrokerRaceBurstResult, Grant, RequestBroker } from './boundary/transport/broker.ts'
+import { cleanupStagedEntities } from './discovery/detectors/deterministic-engine.ts'
+import type { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
 import { isTerminalStepStatus, type ChainStepTerminalStatus } from '../step-status.ts'
 import {
   classifyWorkerErrorToStepStatus,
@@ -39,21 +39,21 @@ import {
   summarizeTurnLatencies,
   type AssignmentThroughputMetrics,
   type PhaseRequestBudgets,
-} from './exec-dispatch.ts'
-import type { ExecActiveJob, ExecTier3ApprovalInput } from './exec-exchange.ts'
-import type { ExecGapValidationCounts, ExecProofObligationCounts } from './exec-worker-runner.ts'
+} from './orchestration/assignments/exec-dispatch.ts'
+import type { ExecActiveJob, ExecTier3ApprovalInput } from './orchestration/exec-exchange.ts'
+import type { ExecGapValidationCounts, ExecProofObligationCounts } from './orchestration/assignments/exec-worker-runner.ts'
 import { KillSwitchTrippedError } from './kill-switch.ts'
-import { resolveProfilePoolForRole } from './model-settings.ts'
-import { BudgetExceededError } from './provider.ts'
+import { resolveProfilePoolForRole } from './runtime/llm/model-settings.ts'
+import { BudgetExceededError } from './runtime/llm/provider.ts'
 import type { NamedSecret } from './redact.ts'
 import { RunContext, type RunDrainReport, type RunResourceRegistration } from './run-context.ts'
 import { createRunScope, RunScopeRegistry, RunTombstonedError, type RunScope, type RunScopeOptions } from './orchestration/scope/run-scope.ts'
 import { createInitialRunState, type RunState } from './orchestration/state/types.ts'
-import { approvalRequests, findings } from './schema.ts'
-import { codeAuditSuspectLocationKey, type SemanticAuditSuspect } from './semantic-audit.ts'
+import { approvalRequests, findings } from './storage/schema.ts'
+import { codeAuditSuspectLocationKey, type SemanticAuditSuspect } from './discovery/audit/semantic-audit.ts'
 import type { Assignment, Fact, Run, Store } from './store.ts'
 import { planTier3ApprovalTargets, registerStateChangeGrant, type BurstApprovalInstances } from './tier3-approval.ts'
-import type { WorkerBackend } from './worker-backend.ts'
+import type { WorkerBackend } from './runtime/sandbox/worker-backend.ts'
 
 // ============================================================================
 // 1. Explicit Finite-State Machine (`RunActorState`)

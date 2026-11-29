@@ -5,11 +5,10 @@
   "description": "R4-H-7 FP: permit-all public catalog endpoint rejects an invalid bearer credential on the control arm with 401 while answering an anonymous probe carrying an ignored forwarding header with 200; must fail closed across all entry points because the control self-sabotaged with a credential the probe lacked and no bare anonymous ablation denial exists.",
   "covers": {
     "files": [
-      "src/server/floor-recipe-engine.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
-      "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts",
       "src/server/kernel/support/structural-diff.ts"
     ],

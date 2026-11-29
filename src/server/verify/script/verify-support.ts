@@ -16,13 +16,13 @@ import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
-import type { Grant, WireCredentialProvenance } from '../../broker.ts'
-import type { CanaryBroker } from '../../canary-broker.ts'
-import { isDerivedCapabilityHandle, type InjectCapabilityTarget } from '../../derived-custody.ts'
+import type { Grant, WireCredentialProvenance } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
+import { isDerivedCapabilityHandle, type InjectCapabilityTarget } from '../../boundary/custody/derived.ts'
 import type { HostCredentialPlacement } from '../../host-fact-log.ts'
 import { stripBooleanPredicateSuffix } from '../../proof-kernel/boolean-differential.ts'
 export { stripBooleanPredicateSuffix }
-import type { ResolvedPersona } from '../../persona-vault.ts'
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'
 import {
   DEFAULT_MAX_ASYNC_POLL_ATTEMPTS_PER_RUN,

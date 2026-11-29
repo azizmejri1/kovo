@@ -13,7 +13,7 @@
  */
 import { httpMethods } from '../../../domain.ts'
 import type { HttpMethod } from '../../../domain.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../../broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
 import { createBrowserPort } from '../../boundary/browser/port.ts'
 import type { BrowserHandle } from '../../boundary/browser/port.ts'
 import { createGraphView } from '../graph/view.ts'

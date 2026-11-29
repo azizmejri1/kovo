@@ -11,11 +11,11 @@ import {
   normalizeOriginKey,
 } from '../../approval-pattern.ts'
 import type { LeaseMatchContext } from '../../approval-pattern.ts'
-import { resolveProfilePoolForRole } from '../../model-settings.ts'
-import type { ResolvedModelProfile } from '../../model-settings.ts'
+import { resolveProfilePoolForRole } from '../../runtime/llm/model-settings.ts'
+import type { ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
 import { providerOptionsFor } from '../../provider-runtime-policy.ts'
-import { classifyProviderFailure, providerPool } from '../../provider.ts'
-import type { ProviderFailureKind, TelemetryCallback, UsageCallback } from '../../provider.ts'
+import { classifyProviderFailure, providerPool } from '../../runtime/llm/provider.ts'
+import type { ProviderFailureKind, TelemetryCallback, UsageCallback } from '../../runtime/llm/provider.ts'
 import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import {
@@ -24,8 +24,8 @@ import {
   isReadOnlyHttpMethod,
   isVerifiedReadOnlyGraphqlQuery,
   parseStrictJsonObject,
-} from '../../scope-policy.ts'
-import type { EnvironmentMode, ScopeHook } from '../../scope-policy.ts'
+} from '../../core/scope/policy.ts'
+import type { EnvironmentMode, ScopeHook } from '../../core/scope/policy.ts'
 
 export type { ApprovalPolicy, ApprovedEndpointPattern }
 export {

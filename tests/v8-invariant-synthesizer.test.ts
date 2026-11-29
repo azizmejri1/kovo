@@ -24,8 +24,8 @@ import type {
   InvariantHypothesis,
   SourceFileInput,
 } from '../src/server/invariant-synthesizer.ts'
-import { extractProgramGraph } from '../src/server/program-graph.ts'
-import type { ProgramGraph, ProgramRoute, ServiceOriginMapping } from '../src/server/program-graph.ts'
+import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
+import type { ProgramGraph, ProgramRoute, ServiceOriginMapping } from '../src/server/discovery/graph/program-graph.ts'
 
 const VALID_CAPABILITY_KINDS = new Set<CapabilityKind>([
   'identity_session',

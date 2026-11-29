@@ -20,18 +20,18 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { eq } from 'drizzle-orm'
 
-import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/agent-script-proof.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   extractAgentProofTarget,
   methodsCompatibleForAgentProofDedupe,
   originsEquivalentForAgentProofDedupe,
   vulnClassesEquivalentForAgentProofDedupe,
-} from '../src/server/exec-verify.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
 import { createOriginPolicy } from '../src/server/core/dedup/origin-policy.ts'
 import { Execution } from '../src/server/execution.ts'
-import { computeFindingFingerprint, normalizeEndpointTemplate } from '../src/server/finding-fingerprint.ts'
-import { findings, replaySpecs } from '../src/server/schema.ts'
+import { computeFindingFingerprint, normalizeEndpointTemplate } from '../src/server/core/dedup/finding-fingerprint.ts'
+import { findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

@@ -33,17 +33,17 @@ import {
   getAppRuntime,
 } from '../src/server/app-runtime.ts'
 import { WarmSpecialistController } from '../src/server/board-tools.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   CanaryBroker,
   resetSecondOrderSurfaceTracking,
   scanSecondOrderMarkers,
   trackedSecondOrderSurfaceCount,
-} from '../src/server/canary-broker.ts'
+} from '../src/server/boundary/transport/canary-broker.ts'
 import { Execution, execution } from '../src/server/execution.ts'
 import { GlobalKillSwitch, globalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
-import { scheduleFinalReport, type FinalizeHost, type OobDrainRelay } from '../src/server/oob-drain.ts'
-import { OobRelay } from '../src/server/oob-relay.ts'
+import { scheduleFinalReport, type FinalizeHost, type OobDrainRelay } from '../src/server/orchestration/assignments/oob-drain.ts'
+import { OobRelay } from '../src/server/storage/oob-relay.ts'
 import { RunActor } from '../src/server/run-actor.ts'
 import {
   deleteProjectWithActiveGuard,
@@ -51,7 +51,7 @@ import {
   RunDeleteBusyError,
   Store,
 } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const ORIGIN_A = 'https://audit-a.example.test'
 const ORIGIN_B = 'https://audit-b.example.test'

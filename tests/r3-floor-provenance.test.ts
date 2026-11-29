@@ -9,13 +9,13 @@ import { and, eq } from 'drizzle-orm'
 import { newProject, newRun } from '../src/domain.ts'
 import type { Finding, InlineVerifyFeedback } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { ExecFloorLane, type ExecFloorLaneHost } from '../src/server/exec-floor-lane.ts'
-import * as tables from '../src/server/schema.ts'
+import { ExecFloorLane, type ExecFloorLaneHost } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import {
   floorEnvelopeTrustForFinding,
   isConfirmedFloorFinding,
   listProtectedExchangeIdsForRun,
-} from '../src/server/store-findings.ts'
+} from '../src/server/storage/repos/findings.ts'
 import { InvariantError, Store } from '../src/server/store.ts'
 
 const ORIGIN = 'https://r3-floor.example.test'

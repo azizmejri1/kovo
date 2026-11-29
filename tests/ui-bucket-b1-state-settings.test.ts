@@ -58,8 +58,8 @@ import {
   modelPoolPreset,
   presetProfileFields,
 } from '../src/model-pool-presets.ts'
-import { listModelProfiles, saveModelProfile } from '../src/server/model-settings.ts'
-import { modelProfiles } from '../src/server/schema.ts'
+import { listModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { HARDENED_NODE_FLAGS } from './app.ts'
 

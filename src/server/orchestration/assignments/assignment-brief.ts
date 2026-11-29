@@ -29,7 +29,7 @@ import {
   type PersonaPrivilegeClassification,
   type PersonaPrivilegeTier,
 } from '../../persona-privilege.ts'
-import { renderCodeDataflowSlice, type CodeDataflowSlice } from '../../program-graph.ts'
+import { renderCodeDataflowSlice, type CodeDataflowSlice } from '../../discovery/graph/program-graph.ts'
 import { redact } from '../../redact.ts'
 
 export { classifyPersonaPrivilege, type PersonaPrivilegeClassification, type PersonaPrivilegeTier }

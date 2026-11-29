@@ -14,7 +14,7 @@ import {
   extractDiscoverableApex,
   THIRD_PARTY_SAAS_CNAME_SUFFIXES,
   type SubdomainDnsResolver,
-} from '../src/server/subdomain-discovery.ts'
+} from '../src/server/discovery/surface/subdomain-discovery.ts'
 
 function tempStore(prefix: string): { dir: string; store: Store } {
   const dir = mkdtempSync(join(tmpdir(), prefix))

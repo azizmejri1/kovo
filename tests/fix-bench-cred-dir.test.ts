@@ -35,8 +35,8 @@ import {
   privateModelProfiles,
   resolveCredentialsDir,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
-import { modelProfiles } from '../src/server/schema.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
+import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { assertMultihopPreflight } from '../scripts/benchmark-multihop.ts'
 import {

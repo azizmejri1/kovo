@@ -10,9 +10,9 @@ import {
   isSensitiveRepoRelativePath,
   resolveSafeVariantSweepFile,
   resolveSafeVariantSweepLocation,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Store } from '../src/server/store.ts'
-import { canonicalPathAndQuery, hasUnsafeAdmissionPath } from '../src/server/scope-policy.ts'
+import { canonicalPathAndQuery, hasUnsafeAdmissionPath } from '../src/server/core/scope/policy.ts'
 import {
   applyDiscoveredSubdomainsToRun,
   autoAdmitAnchorForOrigin,
@@ -21,7 +21,7 @@ import {
   matchesAutoAdmitAnchor,
   type SubdomainDiscoveryResult,
   type SubdomainDnsResolver,
-} from '../src/server/subdomain-discovery.ts'
+} from '../src/server/discovery/surface/subdomain-discovery.ts'
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))

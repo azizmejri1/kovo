@@ -15,7 +15,7 @@
  *      corpus covers a live kernel file the same diff touches; unrecorded demotions stay uncovered (fail closed).
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -36,7 +36,7 @@ import {
   type ScriptReplayVerdictPorts,
   type VerifyAttemptReport,
 } from '../src/server/kernel/receipts/script-replay.ts'
-import * as verifyRunner from '../src/server/verify-runner.ts'
+import * as verifyRunner from '../src/server/verify/script/verify-runner.ts'
 import { evaluateParityGate } from '../scripts/check-contract-change.ts'
 import { classifyKernelFile, scanKernelFilePurity } from '../scripts/check-kernel-purity.ts'
 import {
@@ -337,16 +337,15 @@ test('W4-A2.3: kernel/receipts modules are R3-05 entry roots; the demoted shell 
     assert.deepEqual(scanKernelFilePurity(rel, src, manifest), [], `${rel} must have 0 purity violations`)
     assert.ok(src.split('\n').length <= 400, `${rel} must stay <= 400 LOC`)
   }
-  for (const rel of [EXEC_VERIFY_SHIM, EXEC_VERIFY_SHELL]) {
-    assert.deepEqual(scanSourceForVerdictTripwires(rel, readFileSync(join(REPO_ROOT, rel), 'utf8')), [], `${rel} must not produce verdicts`)
-  }
+  assert.equal(existsSync(join(REPO_ROOT, EXEC_VERIFY_SHIM)), false, `${EXEC_VERIFY_SHIM}: D3=A shim must be deleted after W4-D`)
+  assert.deepEqual(scanSourceForVerdictTripwires(EXEC_VERIFY_SHELL, readFileSync(join(REPO_ROOT, EXEC_VERIFY_SHELL), 'utf8')), [], `${EXEC_VERIFY_SHELL} must not produce verdicts`)
 })
 
 // ---------------------------------------------------------------------------
-// 4. Move ledger + D3=A shim parity
+// 4. Move ledger + D3=A shim retirement (W4-D)
 // ---------------------------------------------------------------------------
 
-test('W4-A2.4: W4 verify-shell moves are fingerprinted D3=A moves with pure, export-identical shims', async () => {
+test('W4-A2.4: W4 verify-shell moves are fingerprinted D3=A moves whose shims are retired (W4-D)', async () => {
   const moves = loadRepoMoveLedger(REPO_ROOT).moves.filter(
     m => m.wave === 'W4' && (m.to.startsWith('src/server/verify/inline/') || m.to.startsWith('src/server/verify/rpc/') || m.to.startsWith('src/server/verify/script/')),
   )
@@ -355,12 +354,10 @@ test('W4-A2.4: W4 verify-shell moves are fingerprinted D3=A moves with pure, exp
     assert.equal(m.kind, 'move')
     assert.equal(m.shimExpiresWave, 'W4-D')
     assert.equal(m.astFingerprint, computeDeclarationsAstFingerprint(join(REPO_ROOT, m.to)), `${m.to} fingerprint`)
-    const shim = inspectReexportShim(join(REPO_ROOT, m.from))
-    assert.equal(shim.ok, true, `${m.from}: ${shim.reason}`)
-    const shimModule = await import(join(REPO_ROOT, m.from)) as Record<string, unknown>
+    assert.equal(existsSync(join(REPO_ROOT, m.from)), false, `${m.from}: D3=A shim must be deleted after W4-D`)
+    assert.equal(inspectReexportShim(join(REPO_ROOT, m.to)).ok, false, `${m.to} must be the real module`)
     const targetModule = await import(join(REPO_ROOT, m.to)) as Record<string, unknown>
-    assert.deepEqual(Object.keys(shimModule).sort(), Object.keys(targetModule).sort(), `${m.from} export surface`)
-    for (const key of Object.keys(targetModule)) assert.equal(shimModule[key], targetModule[key], `${m.from} re-exports ${key} by reference`)
+    assert.ok(Object.keys(targetModule).length > 0, `${m.to} export surface`)
   }
   const shell = await import(join(REPO_ROOT, EXEC_VERIFY_SHELL)) as Record<string, unknown>
   assert.equal(shell.inspectCompositeHostOrigin, inspectCompositeHostOrigin, 'shell relays the kernel host-origin verdict')

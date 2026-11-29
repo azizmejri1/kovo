@@ -10,7 +10,7 @@ import type {
 } from '../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
 import type { SecretMatch } from '../redact.ts'
-import type { EnvironmentMode } from '../scope-policy.ts'
+import type { EnvironmentMode } from '../core/scope/policy.ts'
 import type { CompiledVerifyFixPredicate } from '../verify-fix-predicate.ts'
 
 export const workspaces = sqliteTable('workspaces', {

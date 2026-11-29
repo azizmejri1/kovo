@@ -1,6 +1,6 @@
-import { frameForSessionOrigin, resolveRunPersonas } from './persona-vault.ts'
-import type { MintedPersonaSession } from './persona-vault.ts'
-import { getPrincipalCustodyStore } from './principal-custody.ts'
+import { frameForSessionOrigin, resolveRunPersonas } from './boundary/custody/vault.ts'
+import type { MintedPersonaSession } from './boundary/custody/vault.ts'
+import { getPrincipalCustodyStore } from './boundary/custody/principal.ts'
 import type { NamedSecret } from './redact.ts'
 import type { Store } from './store.ts'
 

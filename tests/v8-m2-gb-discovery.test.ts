@@ -26,18 +26,18 @@ import {
   createCheckpointOnlySessionGuard,
   summarizeKovoVerifyOutcome,
   workerInvestigationPrompt,
-} from '../src/server/agent-prompts.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
   buildMultiHopProofContract,
   type AssignmentBriefRoute,
-} from '../src/server/assignment-brief.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
-import { runPhase0Recon } from '../src/server/phase0-recon.ts'
-import { MULTIHOP_CHAINS_SKILL, clearSkillsCache, loadSkill } from '../src/server/skills.ts'
+import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
+import { MULTIHOP_CHAINS_SKILL, clearSkillsCache, loadSkill } from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
 

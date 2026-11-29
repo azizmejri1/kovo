@@ -12,18 +12,18 @@
  * Hermetic: no network, Docker, LLM, or harness storage (handlers are stubs and never executed).
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { ToolExecutionResult, ToolHookCall, ToolRegistration } from '@earendil-works/pi-durable'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
-import type { WorkerToolHandlers } from '../src/server/agent-prompts.ts'
-import { buildWorkerTools, detectMalformedToolCallArgs } from '../src/server/agent-session.ts'
-import { AGENT_TOOL_NAMES, PARALLEL_READ_ONLY_TOOLS, SETTLEMENT_ALLOWED_TOOLS } from '../src/server/agent-tool-registry.ts'
-import { buildConsolidatedExploiterToolset, type ExploiterToolsetOptions } from '../src/server/exploiter-tools.ts'
-import { buildPtcExploiterToolset } from '../src/server/ptc-exploiter.ts'
-import { DEFAULT_PTC_ALLOWED_OPS } from '../src/server/ptc-rpc.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
+import { buildWorkerTools, detectMalformedToolCallArgs } from '../src/server/runtime/agent/agent-session.ts'
+import { AGENT_TOOL_NAMES, PARALLEL_READ_ONLY_TOOLS, SETTLEMENT_ALLOWED_TOOLS } from '../src/server/runtime/tools/agent-tool-registry.ts'
+import { buildConsolidatedExploiterToolset, type ExploiterToolsetOptions } from '../src/server/runtime/tools/exploiter-tools.ts'
+import { buildPtcExploiterToolset } from '../src/server/runtime/tools/ptc-exploiter.ts'
+import { DEFAULT_PTC_ALLOWED_OPS } from '../src/server/runtime/tools/ptc-rpc.ts'
 import { KOVO_TOOL_PACKS } from '../src/server/runtime/tools/catalog.ts'
 import {
   projectPtcOps,
@@ -402,16 +402,14 @@ const MOVED = [
   ['skills', 'tools'], ['agent-session', 'agent'], ['agent-prompts', 'agent'], ['agent-trace', 'agent'],
 ] as const
 
-describe('5. Shim parity for the 8 moved flat modules', () => {
+describe('5. Shim retirement (W4-D) for the 8 moved flat modules', () => {
   for (const [name, dir] of MOVED) {
-    test(`src/server/${name}.ts is a pure export * shim with identity-equal exports`, async () => {
-      const shimText = readFileSync(join(REPO_ROOT, 'src/server', `${name}.ts`), 'utf8')
-      assert.equal(shimText, `export * from './runtime/${dir}/${name}.ts'\n`)
-      const shim = await import(`../src/server/${name}.ts`) as Record<string, unknown>
+    test(`src/server/${name}.ts D3=A shim is retired and the canonical module carries the runtime exports`, async () => {
+      assert.equal(existsSync(join(REPO_ROOT, 'src/server', `${name}.ts`)), false, `${name}: flat D3=A shim must be deleted after W4-D`)
+      const canonicalText = readFileSync(join(REPO_ROOT, `src/server/runtime/${dir}/${name}.ts`), 'utf8')
+      assert.equal(/^export \* from '[^']+'\n?$/.test(canonicalText), false, `${name}: canonical module must be the real module`)
       const canonical = await import(`../src/server/runtime/${dir}/${name}.ts`) as Record<string, unknown>
-      assert.deepEqual(Object.keys(shim).sort(), Object.keys(canonical).sort())
       assert.ok(Object.keys(canonical).length > 0)
-      for (const key of Object.keys(canonical)) assert.equal(shim[key], canonical[key], `${name}.${key}`)
     })
   }
 })

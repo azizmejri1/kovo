@@ -19,10 +19,10 @@ import {
   type BrokerExchangeResult,
   type BrokerHttpRequest,
   type Grant,
-} from '../src/server/broker.ts'
-import { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

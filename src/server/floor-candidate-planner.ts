@@ -9,7 +9,7 @@
 import type { AuthMutation, ReplayStep } from '../replay-spec.ts'
 import { baseFields } from './floor-heuristics.ts'
 import type { EngineHypothesis, SynthesizedEngineSpec } from './floor-heuristics.ts'
-import type { FloorRequestSpec } from './floor-recipes.ts'
+import type { FloorRequestSpec } from './verify/floor/floor-recipes.ts'
 import { injectUniversalParam } from './probes/context.ts'
 import type { DifferentialResult } from './surface-engine.ts'
 

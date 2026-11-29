@@ -12,8 +12,8 @@ import { pathToFileURL } from 'node:url'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import { HARDENED_NODE_FLAGS } from '../tests/app.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { projectReposDir } from '../src/server/github-repo-sync.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
+import { projectReposDir } from '../src/server/remediation/github-repo-sync.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 
 // ============================================================================

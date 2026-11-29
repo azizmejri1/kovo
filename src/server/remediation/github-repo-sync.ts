@@ -21,7 +21,7 @@ import {
 } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { DEFAULT_GITHUB_API_BASE_URL, resolveFreshGithubCredential } from '../github-auth.ts'
-import { mineSecurityRelevantCommitDiffs, type CommitDiffSignal } from '../program-graph.ts'
+import { mineSecurityRelevantCommitDiffs, type CommitDiffSignal } from '../discovery/graph/program-graph.ts'
 import { redact } from '../redact.ts'
 import type { NamedSecret } from '../redact.ts'
 

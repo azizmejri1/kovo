@@ -10,12 +10,12 @@ import { createServer, request as httpRequest, type IncomingHttpHeaders } from '
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { resetRunCustodyBudgets } from '../src/server/derived-custody.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { resetRunCustodyBudgets } from '../src/server/boundary/custody/derived.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   VERIFY_NONCE_ENV, VERIFY_NONCE_HEADER, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_HEADER, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_TOKEN_ENV, VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { KovoSdkPreflightError, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

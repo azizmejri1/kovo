@@ -6,10 +6,10 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { newProject, newRun } from '../src/domain.ts'
 import * as resourceHarvest from '../src/server/resource-harvest.ts'
-import * as storeFindings from '../src/server/store-findings.ts'
-import * as storeProjects from '../src/server/store-projects.ts'
-import * as storeRuns from '../src/server/store-runs.ts'
-import * as storeSession from '../src/server/store-session.ts'
+import * as storeFindings from '../src/server/storage/repos/findings.ts'
+import * as storeProjects from '../src/server/storage/store-projects.ts'
+import * as storeRuns from '../src/server/storage/repos/runs.ts'
+import * as storeSession from '../src/server/storage/store-session.ts'
 import * as storeMod from '../src/server/store.ts'
 import { Store } from '../src/server/store.ts'
 
@@ -52,28 +52,28 @@ test('arch-c3 store module boundaries: strictly acyclic imports across repositor
     'resource-harvest.ts must not depend on any store*.ts module')
 
   // store-session.ts must not import store.ts, any domain repository, or resource-harvest.ts.
-  assert.equal(/from\s+['"]\.\/(?:store|store-projects|store-runs|store-findings|resource-harvest)\.ts['"]/.test(sessionSrc), false,
+  assert.equal(/from\s+['"](?:\.\.?\/)+(?:store|store-projects|store-runs|store-findings|repos\/runs|repos\/findings|resource-harvest)\.ts['"]/.test(sessionSrc), false,
     'store-session.ts must not depend on store.ts or any repository')
 
   // store-projects.ts must not depend on store.ts, store-runs.ts, store-findings.ts, or resource-harvest.ts.
-  assert.equal(/from\s+['"]\.\/(?:store|store-runs|store-findings|resource-harvest)\.ts['"]/.test(projectsSrc), false,
+  assert.equal(/from\s+['"](?:\.\.?\/)+(?:store|store-runs|store-findings|repos\/runs|repos\/findings|resource-harvest)\.ts['"]/.test(projectsSrc), false,
     'store-projects.ts must only depend on store-session.ts')
 
   // store-findings.ts must not depend on store.ts, store-projects.ts, or store-runs.ts.
-  assert.equal(/from\s+['"](?:\.\.?\/)+(?:store|store-projects|store-runs)\.ts['"]/.test(findingsSrc), false,
+  assert.equal(/from\s+['"](?:\.\.?\/)+(?:store|store-projects|store-runs|runs)\.ts['"]/.test(findingsSrc), false,
     'store-findings.ts must only depend on store-session.ts and resource-harvest.ts')
 
   // store-runs.ts must never import store.ts (and only type-only imports from sibling repos).
   assert.equal(/from\s+['"](?:\.\.?\/)+store\.ts['"]/.test(runsSrc), false,
     'store-runs.ts must not depend on store.ts')
-  assert.equal(/^\s*import\s+(?!type\b).*from\s+['"](?:\.\.?\/)+store-(?:projects|findings)\.ts['"]/m.test(runsSrc), false,
+  assert.equal(/^\s*import\s+(?!type\b).*from\s+['"](?:\.\.?\/)+(?:store-projects|store-findings|findings)\.ts['"]/m.test(runsSrc), false,
     'store-runs.ts should only use type-only imports for sibling repositories')
 
   // store.ts wires all extracted modules.
   assert.match(storeSrc, /from\s+['"]\.\/storage\/store-session\.ts['"]/)
   assert.match(storeSrc, /from\s+['"]\.\/storage\/store-projects\.ts['"]/)
-  assert.match(storeSrc, /from\s+['"]\.\/store-runs\.ts['"]/)
-  assert.match(storeSrc, /from\s+['"]\.\/store-findings\.ts['"]/)
+  assert.match(storeSrc, /from\s+['"]\.\/storage\/repos\/runs\.ts['"]/)
+  assert.match(storeSrc, /from\s+['"]\.\/storage\/repos\/findings\.ts['"]/)
   assert.match(storeSrc, /from\s+['"]\.\/resource-harvest\.ts['"]/)
 })
 

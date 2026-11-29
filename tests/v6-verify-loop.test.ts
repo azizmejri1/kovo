@@ -17,11 +17,11 @@ import {
   buildWorkerTools,
   filterHandlersForSpecialist,
   summarizeKovoVerifyOutcome,
-} from '../src/server/agent-session.ts'
-import type { KovoVerifyHandler, WorkerToolHandlers } from '../src/server/agent-session.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import type { KovoVerifyHandler, WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   awaitReplayCanary,
   intersectStructuralDeltas,
@@ -29,10 +29,10 @@ import {
   structuralDiff,
   structuralSimilarity,
   verifyReplaySpec,
-} from '../src/server/replay-verifier.ts'
+} from '../src/server/verify/replay/replay-verifier.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { createLocalAttemptFactory, verifyScript } from '../src/server/verify-rpc.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { createLocalAttemptFactory, verifyScript } from '../src/server/verify/rpc/verify-rpc.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

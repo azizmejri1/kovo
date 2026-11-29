@@ -28,13 +28,13 @@ import {
   newRun,
   runCommand,
 } from '../src/domain.ts'
-import { authorizeStateChange, evaluateTier3Approval } from '../src/server/approval-judge.ts'
+import { authorizeStateChange, evaluateTier3Approval } from '../src/server/boundary/transport/approval-judge.ts'
 import {
   deriveOperatorPrefixPattern,
   evaluateLeaseEligibility,
   matchesApprovedEndpointPattern,
 } from '../src/server/approval-pattern.ts'
-import { RequestAdmissionEngine } from '../src/server/request-admission.ts'
+import { RequestAdmissionEngine } from '../src/server/boundary/transport/request-admission.ts'
 import { Store } from '../src/server/store.ts'
 
 const ORIGIN = 'https://app.r4-h1.example'

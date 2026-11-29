@@ -24,7 +24,7 @@ import {
   deferredCodeAuditSuspectPool,
   planDeferredCodeAuditSuspects,
   promoteDeferredCodeAuditSuspects,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   createEmptyReachState,
@@ -33,10 +33,10 @@ import {
   type WaveProgressInput,
 } from '../src/server/frontier-scheduler.ts'
 import { buildDeterministicFallbackPlan, planWithWorldGraph } from '../src/server/llm-planner.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { resolveSourceAuditSettlementMs, resolveSourceAuditWallClockMs } from '../src/server/run-actor.ts'
 import type { Run, Store } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   buildWorldGraphSnapshot,
   deriveOpenChainHypotheses,
@@ -44,7 +44,7 @@ import {
   parseDeclaredChainHops,
   serializeWorldGraph,
   type WorldGraphFactInput,
-} from '../src/server/world-graph.ts'
+} from '../src/server/discovery/graph/world-graph.ts'
 import { makeStore, setupApprovedRun, startMockLlmServer, stopExecution } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

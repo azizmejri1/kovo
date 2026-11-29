@@ -33,7 +33,7 @@ import {
   MEDIUM_THINKING_NO_TOKEN_WATCHDOG_MS,
   REASONING_NO_TOKEN_WATCHDOG_MS,
   resolveProfileNoTokenWatchdogMs,
-} from '../src/server/provider-stream.ts'
+} from '../src/server/runtime/llm/provider-stream.ts'
 import {
   LinuxWorkerBackend,
   MAX_WARM_POOL_CAPACITY,
@@ -41,7 +41,7 @@ import {
   WarmWorkerPool,
   warmPoolCapacity,
   type DockerRunner,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { Store } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

@@ -4,8 +4,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
-import type { WorkerToolHandlers } from '../src/server/agent-prompts.ts'
-import { SpecSubmissionTracker } from '../src/server/agent-session.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
+import { SpecSubmissionTracker } from '../src/server/runtime/agent/agent-session.ts'
 import {
   buildConsolidatedExploiterToolset,
   buildExploiterUserPrompt,
@@ -13,8 +13,8 @@ import {
   prepareDecoupledExploiterSession,
   resolveExploiterActingPersona,
   type PreflightNegativeEdge,
-} from '../src/server/exploiter-tools.ts'
-import { MULTIHOP_ATTACKER_ORIGIN_RULE } from '../src/server/assignment-brief.ts'
+} from '../src/server/runtime/tools/exploiter-tools.ts'
+import { MULTIHOP_ATTACKER_ORIGIN_RULE } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 

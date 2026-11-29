@@ -18,8 +18,8 @@ import {
   realpathSync,
 } from 'node:fs'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { extractProgramGraph, type ProgramGraph } from './program-graph.ts'
-import { UntrustedComputeAbortedError, extractProgramGraphInWorker } from './untrusted-compute-pool.ts'
+import { extractProgramGraph, type ProgramGraph } from './discovery/graph/program-graph.ts'
+import { UntrustedComputeAbortedError, extractProgramGraphInWorker } from './runtime/sandbox/untrusted-compute-pool.ts'
 
 // ============================================================================
 // Bounds & Exclusion Rules

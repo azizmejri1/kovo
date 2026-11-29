@@ -17,32 +17,32 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { describe, test } from 'node:test'
-import { classifyHostTier } from '../src/server/agent-session.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Finding } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
   WHITEBOX_BLACKBOX_CAP_PRIORITY,
   computeHostTiers,
   confirmedCategoryFamily,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   buildWave1UncoveredOriginFallbackSteps,
   canonicalPlannerDedupeFamily,
   selectBalancedRepoSourceCandidates,
-} from '../src/server/exec-recon-multiorigin.ts'
+} from '../src/server/orchestration/planner/exec-recon-multiorigin.ts'
 import {
   CHECKPOINT_CAP_SKILL_PREFIX,
   plannerDedupeTupleKey,
   resolveRepoOriginAffinity,
   type ExecReconPlanner,
   type PlannerConfirmedRef,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution, emptyDispatchFunnel } from '../src/server/execution.ts'
 import type { InvariantHypothesis, SynthesizeInvariantsResult } from '../src/server/invariant-synthesizer.ts'
-import type { ReplayProofReceiptRow } from '../src/server/schema.ts'
+import type { ReplayProofReceiptRow } from '../src/server/storage/schema.ts'
 import type { Assignment, Run, Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const API_ORIGIN = 'https://core-api.synth.invalid'

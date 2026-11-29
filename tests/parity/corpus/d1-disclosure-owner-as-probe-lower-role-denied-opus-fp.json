@@ -6,8 +6,8 @@
   "description": "R3-05 independent-review FP (d1-floor-tier1-migrate, reviewer claude-opus-5-5): owner-as-probe disclosure where admin_a reads its own admin-scoped integration while a lower-role same-tenant viewer_a is denied (403). Correct RBAC enforcement, not a disclosure crossing; both read-path peerDenial (oracle-invariants.ts) and floor-recipe-engine Tier-1 access_differential / planDisclosureRecipe must fail closed.",
   "covers": {
     "files": [
-      "src/server/floor-recipe-engine.ts",
-      "src/server/floor-recipes.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/kernel/floor/recipe-verdicts.ts",
       "src/server/oracle-invariants.ts"
     ],
     "classes": [

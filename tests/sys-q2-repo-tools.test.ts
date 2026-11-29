@@ -45,9 +45,9 @@ import {
   resolveAutoReposDir,
   runAgentSession,
   searchRepoHost,
-} from '../src/server/agent-session.ts'
-import { createAgentTrace } from '../src/server/agent-trace.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import { createAgentTrace } from '../src/server/runtime/agent/agent-trace.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 

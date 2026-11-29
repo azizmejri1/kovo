@@ -9,7 +9,7 @@ import { execFile as execFileCb } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import test from 'node:test'
 import { promisify } from 'node:util'
-import { LinuxWorkerBackend, dockerCliRunner } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend, dockerCliRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const execFile = promisify(execFileCb)
 

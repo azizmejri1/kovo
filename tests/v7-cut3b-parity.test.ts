@@ -15,20 +15,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import { assertNotRecipeWiredLegacyCall, RecipeWiredLegacyCallError } from '../src/server/replay-verifier.ts'
+import { assertNotRecipeWiredLegacyCall, RecipeWiredLegacyCallError } from '../src/server/verify/replay/replay-verifier.ts'
 import {
   planFloorRecipe,
   recipeSpecRecord,
   recipeVerificationResult,
   runPlannedRecipe,
-} from '../src/server/floor-recipe-engine.ts'
-import { floorRecipe, runFloorRecipe, wiredRecipeForSpecKind } from '../src/server/floor-recipes.ts'
-import type { BooleanOrTimingArgs, AccessBoundaryArgs, PersistedMutationArgs } from '../src/server/floor-recipes.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { floorRecipe, runFloorRecipe, wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
+import type { BooleanOrTimingArgs, AccessBoundaryArgs, PersistedMutationArgs } from '../src/server/verify/floor/floor-recipes.ts'
 import { defaultHostMintedOracle, receiptRuleFor, verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ImpactStep, ReceiptTranscript, ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import type { EngineHypothesis } from '../src/server/floor-heuristics.ts'
 import type { DifferentialResult } from '../src/server/surface-engine.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 
 const ORIGIN = 'https://app.example.invalid'
 const grant = {} as Grant

@@ -38,10 +38,10 @@ import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
   isTerminalRunStatus as isArtifactTtlTerminalRunStatus,
   purgeExpiredArtifacts,
-} from '../src/server/artifact-ttl.ts'
-import { BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { EgressGateway } from '../src/server/egress-gateway.ts'
+} from '../src/server/storage/artifact-ttl.ts'
+import { BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { EgressGateway } from '../src/server/boundary/egress/gateway.ts'
 import {
   exportRunReceiptBundle,
   verifyProofReceiptBundle,
@@ -65,7 +65,7 @@ import {
   isTerminalRunStatus,
 } from '../src/server/run-status.ts'
 import { buildSarifLog, exportReportSarif } from '../src/server/sarif-export.ts'
-import { StorageMaintenanceController } from '../src/server/storage-maintenance.ts'
+import { StorageMaintenanceController } from '../src/server/storage/storage-maintenance.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

@@ -25,26 +25,26 @@ import {
   chainPlannerPrompt,
   routeStepToSpecialist,
   workerInvestigationPrompt,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   CanaryBroker,
   resetSecondOrderSurfaceTracking,
   scanSecondOrderMarkers,
-} from '../src/server/canary-broker.ts'
+} from '../src/server/boundary/transport/canary-broker.ts'
 import {
   checkStructuralDuplicate,
   computeFindingFingerprint,
   extractSpecDedupeFields,
-} from '../src/server/dedupe.ts'
+} from '../src/server/core/dedup/dedupe.ts'
 import { Execution } from '../src/server/execution.ts'
 import { assessBflaImpact } from '../src/server/kernel/floor/engine-verdicts.ts'
-import { wiredRecipeForSpecKind } from '../src/server/floor-recipes.ts'
-import { buildInlineVerifyFeedback } from '../src/server/replay-verifier.ts'
+import { wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
+import { buildInlineVerifyFeedback } from '../src/server/verify/replay/replay-verifier.ts'
 import { templateIdsForCves } from '../src/server/cve-broker.ts'
-import type { BrokerExchangeResult } from '../src/server/broker.ts'
-import { loadSkill, listSkills, selectPreInjectionSkills } from '../src/server/skills.ts'
+import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
+import { loadSkill, listSkills, selectPreInjectionSkills } from '../src/server/runtime/tools/skills.ts'
 import { Store } from '../src/server/store.ts'
-import { LinuxWorkerBackend, formatWorkerFailure } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend, formatWorkerFailure } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { Assignment, Run } from '../src/server/store.ts'
 import { setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 

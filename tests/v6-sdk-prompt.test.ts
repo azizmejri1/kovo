@@ -27,8 +27,8 @@ import {
   settlementToolBlock,
   summarizeKovoVerifyOutcome,
   workerInvestigationPrompt,
-} from '../src/server/agent-session.ts'
-import type { KovoVerifyHandler, WorkerToolHandlers } from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import type { KovoVerifyHandler, WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
 
 const HELPER_NAMES = [
   'prove_access_boundary',

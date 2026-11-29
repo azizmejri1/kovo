@@ -31,8 +31,8 @@ import { eq } from 'drizzle-orm'
 import { extractCompositeReceipts } from '../scripts/benchmark-multihop.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import type { Finding } from '../src/domain.ts'
-import { runAgentScriptProof } from '../src/server/agent-script-proof.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -42,25 +42,25 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { extractStoreCompositeReceipts } from '../src/server/receipt-export.ts'
-import { findings, replaySpecs } from '../src/server/schema.ts'
+import { findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import type {
   VerifyScriptRequest,
   VerifyScriptResult,
   WorkerBackend,
   WorkerSession,
   WorkerSessionOptions,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -794,7 +794,7 @@ test('end-to-end: VerifyRpcServer rejects cross-tenant collusion and persists no
 
 test('composite-receipt.ts <= 750 LOC, verify-rpc.ts <= 2300 LOC, and zero v8 benchmark contamination', () => {
   const compositeLoc = readFileSync(join(REPO_ROOT, 'src/server/composite-receipt.ts'), 'utf8').trimEnd().split('\n').length
-  const verifyRpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
+  const verifyRpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
   assert.ok(compositeLoc <= 750, `composite-receipt.ts is ${compositeLoc} LOC (ceiling <= 750)`)
   assert.ok(verifyRpcLoc <= 2300, `verify-rpc.ts is ${verifyRpcLoc} LOC (ceiling <= 2300)`)
 

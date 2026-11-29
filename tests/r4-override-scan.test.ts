@@ -17,15 +17,15 @@ import {
   classifyRequestMutation,
   isDurableRouteLeaseEligible,
   RequestAdmissionEngine,
-} from '../src/server/request-admission.ts'
-import type { AdmissionGrant } from '../src/server/request-admission.ts'
+} from '../src/server/boundary/transport/request-admission.ts'
+import type { AdmissionGrant } from '../src/server/boundary/transport/request-admission.ts'
 import {
   detectMethodOverride,
   evaluateScopeRequest,
   MAX_OVERRIDE_BODY_SCAN_CHARS,
   tenantTagForRun,
-} from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 
 const APP_ORIGIN = 'https://app.example.test'
 const RUN_ID = 'run-r4h14-stress'

@@ -20,8 +20,8 @@ import { dirname, join, resolve } from 'node:path'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN,
   DEFAULT_MAX_SEALS_PER_ENDPOINT,
@@ -34,12 +34,12 @@ import {
   consumeRunSealBudget,
   getRunCustodyBudgetUsage,
   resetRunCustodyBudgets,
-} from '../src/server/derived-custody.ts'
+} from '../src/server/boundary/custody/derived.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -379,7 +379,7 @@ test('M2 capability.seal: handles $. and bare jsonPath, header, setCookie, locat
 })
 
 test('M2 invariants: verify-rpc.ts <= 2300 LOC, derived-custody.ts <= 650 LOC, zero direct egressHttp2 bypasses', () => {
-  const rpcSrc = readFileSync(join(REPO_ROOT, 'src/server/verify-rpc.ts'), 'utf8')
+  const rpcSrc = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8')
   const rpcLoc = rpcSrc.trimEnd().split('\n').length
   assert.ok(rpcLoc <= 2300, `verify-rpc.ts is ${rpcLoc} LOC (must be <= 2300)`)
   assert.equal(/\begressHttp2\s*\(/.test(rpcSrc), false, 'verify-rpc.ts must not call egressHttp2 directly (C-1)')

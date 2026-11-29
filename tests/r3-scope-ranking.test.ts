@@ -9,13 +9,13 @@ import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm'
 import ts from 'typescript'
 import { buildBoundedRunProjection } from '../src/server/app/rpc/run-projection.ts'
 import { computeServerScopeRanking } from '../src/server/app/rpc/scope-ranking.ts'
-import * as tables from '../src/server/schema.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   autoAdmitAnchorForOrigin,
   matchesAutoAdmitAnchor,
   rankScopeAssets,
-} from '../src/server/subdomain-discovery.ts'
+} from '../src/server/discovery/surface/subdomain-discovery.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const ACTIONS_PATH = join(REPO_ROOT, 'src', 'actions.ts')

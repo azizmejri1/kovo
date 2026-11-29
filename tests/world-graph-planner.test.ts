@@ -15,7 +15,7 @@ import {
   planWithWorldGraph,
   plannerResponseSchema,
 } from '../src/server/llm-planner.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   buildWorldGraphSnapshot,
   collectWorldGraphFromStore,
@@ -23,7 +23,7 @@ import {
   type BuildWorldGraphInput,
   type WorldGraphExchangeInput,
   type WorldGraphSnapshot,
-} from '../src/server/world-graph.ts'
+} from '../src/server/discovery/graph/world-graph.ts'
 import { makeStore, setupApprovedRun, startMockLlmServer } from './v4-tier-helpers.ts'
 
 // Loopback mock model endpoints are plaintext HTTP; allow them exactly like the other planner suites.

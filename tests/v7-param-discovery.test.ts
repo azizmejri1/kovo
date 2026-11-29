@@ -17,9 +17,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { inferEndpointParams } from '../src/server/deterministic-engine.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { inferEndpointParams } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   compareDiscoveredParams,
   isUsefulParamForLocation,
@@ -27,7 +27,7 @@ import {
   paramDiscoveryConfidence,
   paramProvenanceOfSource,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
 import type { Store } from '../src/server/store.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'

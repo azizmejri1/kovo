@@ -20,14 +20,14 @@ import {
   enumerateHypotheses,
   probeRaceDoubleSpend,
   shouldScheduleTimingFollowUp,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type {
   DeterministicEngineInput,
   EndpointHarvest,
   EngineEndpoint,
   EngineHypothesis,
   EnginePersona,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import { baseFields } from '../src/server/floor-heuristics.ts'
 
@@ -297,8 +297,8 @@ describe('capability-misses: minted bearer headers', () => {
 // Funnel fixes: auth_protocol ranking, admin-only race readback, conserved ranking, timing hook
 // ---------------------------------------------------------------------------
 
-import { wiredRecipeForSpecKind } from '../src/server/floor-recipes.ts'
-import { planFloorRecipe } from '../src/server/floor-recipe-engine.ts'
+import { wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
+import { planFloorRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
 
 describe('capability-misses: token-boundary selection', () => {
   test('a cookie-denied read outranks cookie-200 credential routes', () => {

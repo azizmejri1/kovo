@@ -30,21 +30,21 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   DerivedCapabilityVault,
   resetRunCustodyBudgets,
   resolveVerifyRpcScratchRoot,
-} from '../src/server/derived-custody.ts'
+} from '../src/server/boundary/custody/derived.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
-import { resolveDoodMountArg } from '../src/server/worker-backend.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
+import { resolveDoodMountArg } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

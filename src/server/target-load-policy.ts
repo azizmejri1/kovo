@@ -10,7 +10,7 @@
  */
 import ipaddr from 'ipaddr.js'
 import { defaultMaxRpsPerOrigin, maxWorkerConcurrency } from '../domain.ts'
-import { EgressGateway } from './egress-gateway.ts'
+import { EgressGateway } from './boundary/egress/gateway.ts'
 import { isIpLiteralHost, registrableApex } from './public-suffix.ts'
 
 export type TargetClass = 'external' | 'loopback' | 'local_lab'

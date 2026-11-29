@@ -8,7 +8,7 @@ import {
   cloneNullProtoHeaders,
   parseRawHeadersNullProto,
   responseHeadersFromRawHeaders,
-} from '../src/server/egress-gateway.ts'
+} from '../src/server/boundary/egress/gateway.ts'
 import { redactHeaders, redactJsonValue, redactZdrJsonValue } from '../src/server/redact.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -76,7 +76,7 @@ test('R3-C-1: parseRawHeadersNullProto / responseHeadersFromRawHeaders / cloneNu
 })
 
 test('R3-C-1: static guard ensures untrusted HTTP/1 paths in egress-gateway.ts and transport.ts never read IncomingMessage.headers', () => {
-  const egressSrc = readFileSync(resolve(REPO_ROOT, 'src/server/egress-gateway.ts'), 'utf8')
+  const egressSrc = readFileSync(resolve(REPO_ROOT, 'src/server/boundary/egress/gateway.ts'), 'utf8')
   const transportSrc = readFileSync(resolve(REPO_ROOT, 'src/server/boundary/transport/transport.ts'), 'utf8')
 
   assert.doesNotMatch(egressSrc, /\b(?:res|upRes)\.headers\b/, 'egress-gateway.ts must read rawHeaders into null-proto maps instead of IncomingMessage.headers')
@@ -94,9 +94,9 @@ test('R3-C-1: raw HTTP/1 server emitting reserved prototype-accessor header neve
       egressFetch,
       egressFetchStream,
       egressRawHttp1,
-    } from './src/server/egress-gateway.ts';
-    import { createHttpTransport } from './src/server/transport.ts';
-    import { RequestBroker } from './src/server/broker.ts';
+    } from './src/server/boundary/egress/gateway.ts';
+    import { createHttpTransport } from './src/server/boundary/transport/transport.ts';
+    import { RequestBroker } from './src/server/boundary/transport/broker.ts';
 
     const DUNDER = '${DUNDER_PROTO}';
     const bodyText = '{"ok":true,"' + DUNDER + '":{"r3Canary":true},"token":"secret_val_123456"}';

@@ -11,7 +11,7 @@ import {
   buildAssignmentBrief,
   buildAssignmentBriefPacket,
   measureAssignmentBriefBytes,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   AGENTIC_CONTRACT_LINES,
   AGENTIC_DET_LEAD_LIMIT,
@@ -26,12 +26,12 @@ import {
   resolveAgenticTurnBudget,
   settlementNudgeTurnFor,
   workerInvestigationPrompt,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
   SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
   resolveAssignmentBudget,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 
 const origin = 'https://app.example.invalid'
 

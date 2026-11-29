@@ -6,8 +6,8 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import ts from 'typescript'
 import { newRun, runCommand } from '../src/domain.ts'
-import { WarmSpecialistController } from '../src/server/agent-session.ts'
-import { ExecBoardManager } from '../src/server/exec-board.ts'
+import { WarmSpecialistController } from '../src/server/runtime/agent/agent-session.ts'
+import { ExecBoardManager } from '../src/server/orchestration/frontier/exec-board.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

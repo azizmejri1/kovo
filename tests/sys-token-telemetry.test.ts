@@ -14,13 +14,13 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, test } from 'node:test'
 
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   TOOL_CALL_JSON_REPAIR_HINT,
   provider,
   providerPool,
   type UsageEvent,
-} from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider.ts'
 import {
   MAX_TOOLS_PER_RUN_TELEMETRY,
   MAX_TRACKED_RUN_TELEMETRY,
@@ -33,7 +33,7 @@ import {
   recordToolResultSizeTelemetry,
   recordWallClockRotationTelemetry,
   type ProviderUsageTelemetryInput,
-} from '../src/server/token-telemetry.ts'
+} from '../src/server/runtime/llm/token-telemetry.ts'
 
 const createdRunIds: string[] = []
 

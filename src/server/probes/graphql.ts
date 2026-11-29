@@ -1,6 +1,6 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
-import { matchesApprovedEndpointPattern } from '.././approval-judge.ts'
-import type { BrokerExchangeResult, Grant } from '.././broker.ts'
+import { matchesApprovedEndpointPattern } from '../boundary/transport/approval-judge.ts'
+import type { BrokerExchangeResult, Grant } from '../boundary/transport/broker.ts'
 import { responseSimilarity, setQueryParam } from './context.ts'
 import type { DiffContext, DiffOutcome, InjectedRequest, ProbeDifferentialRequest } from './context.ts'
 import type { ProbeModule } from './registry.ts'

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   hasCuratedAdvisory,
   parseDependencyManifests,
@@ -15,7 +15,7 @@ import {
 import {
   detectUnconditionalCallerBreak,
   generateAndReviewPatch,
-} from '../src/server/patch-workflow.ts'
+} from '../src/server/remediation/patch-workflow.ts'
 import {
   extractRemovedGuardsFromDiff,
   generateVariantSweepQueries,
@@ -24,7 +24,7 @@ import {
   routeTemplateParamNames,
   type CallGraphIndex,
   type SemanticAuditContext,
-} from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/audit/semantic-audit.ts'
 import { runSafeTemplates } from '../src/server/surface-engine.ts'
 import {
   loadSafeTemplates,
@@ -507,7 +507,7 @@ test('M4-T9: worker trivy-fs reports Python/Go/Java/Ruby advisory IDs from mount
     return
   }
 
-  const { LinuxWorkerBackend } = await import('../src/server/worker-backend.ts')
+  const { LinuxWorkerBackend } = await import('../src/server/runtime/sandbox/worker-backend.ts')
   const { randomUUID } = await import('node:crypto')
   const reposDir = mkdtempSync(join(tmpdir(), 'kovo-m4-sca-'))
   chmodSync(reposDir, 0o755)

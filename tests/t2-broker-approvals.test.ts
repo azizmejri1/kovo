@@ -7,15 +7,15 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runCommand } from '../src/domain.ts'
-import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, Transport } from '../src/server/broker.ts'
+import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, Transport } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   evaluateScopeRequest,
   isVerifiedReadOnlyGraphqlQuery,
   tenantTagForRun,
-} from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import { Store } from '../src/server/store.ts'
 import type { Assignment } from '../src/server/store.ts'
 import { planTier3ApprovalTargets } from '../src/server/tier3-approval.ts'

@@ -7,7 +7,7 @@ import type { Api, Model, ProviderStreams } from '@earendil-works/pi-ai'
 import { obj, str } from '@earendil-works/pi-schema'
 import { DEFAULT_PROVIDER, isLocalModelEnvEnabled } from '../../../domain.ts'
 import type { ProviderSettings, RoleAffinity, ThinkingLevel } from '../../../domain.ts'
-import { EgressDeniedError, EgressGateway } from '../../egress-gateway.ts'
+import { EgressDeniedError, EgressGateway } from '../../boundary/egress/gateway.ts'
 import type { ResolvedModelProfile } from './model-settings.ts'
 import {
   providerOptionsFor,

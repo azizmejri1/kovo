@@ -24,21 +24,21 @@ import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { buildProofReceipt, defaultHostMintedOracle, verifyReceipt } from '../src/server/proof-receipt.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { assessSignedUrlMintDifferential } from '../src/server/kernel/support/signed-url-mint.ts'
 import {
   mintHostBooleanPair,
   stripBooleanPredicateSuffix,
   verifyBooleanArmBaseParity,
-} from '../src/server/verify-support.ts'
+} from '../src/server/verify/script/verify-support.ts'
 import type { VerifyClaim } from '../src/server/verify-claims.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

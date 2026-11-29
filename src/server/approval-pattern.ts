@@ -25,8 +25,8 @@ import {
   detectMethodOverride,
   isVerifiedReadOnlyGraphqlQuery,
   parseStrictJsonObject,
-} from './scope-policy.ts'
-import type { EnvironmentMode } from './scope-policy.ts'
+} from './core/scope/policy.ts'
+import type { EnvironmentMode } from './core/scope/policy.ts'
 
 export {
   HOST_NONDESTRUCTIVE_LEASE_METHOD,

@@ -27,12 +27,12 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { runAgentScriptProof } from '../src/server/agent-script-proof.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { runAgentScriptProof } from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
-import { verifyScript, type VerifyAttemptSession } from '../src/server/verify-runner.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import { verifyScript, type VerifyAttemptSession } from '../src/server/verify/script/verify-runner.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const SIGNING_KEY = 'm2-move1-gb-kernel-signing-key-2026'
 const ORIGIN = 'http://127.0.0.1:4120'
@@ -448,7 +448,7 @@ test('Req 2: Mode-A terminal endpoint normalization agrees on fresh per-run enti
     return ctx.result({ title: 'Fresh entity Mode-A agreement' })
   `
 
-  const { runCandidateLocally } = await import('../src/server/verify-runner.ts')
+  const { runCandidateLocally } = await import('../src/server/verify/script/verify-runner.ts')
   const { join, resolve } = await import('node:path')
   const sdkDir = resolve(process.cwd(), 'worker', 'kovo_verify')
 

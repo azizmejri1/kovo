@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, test } from 'node:test'
 
-import { normalizeConfirmedRouteTemplate } from '../src/server/exec-recon-planner.ts'
+import { normalizeConfirmedRouteTemplate } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
   assessAuthorizationImpact,
   clearRegisteredCanaryMarkers,
@@ -11,8 +11,8 @@ import {
   registerCanaryMarker,
   type ImpactStep,
 } from '../src/server/oracle-invariants.ts'
-import { normalizeDiscoveryTemplate } from '../src/server/phase0-recon.ts'
-import { normalizeRouteTemplate } from '../src/server/route-template.ts'
+import { normalizeDiscoveryTemplate } from '../src/server/discovery/providers/phase0-recon.ts'
+import { normalizeRouteTemplate } from '../src/server/core/url/route-template.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)

@@ -18,21 +18,21 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import { describe, test } from 'node:test'
 
-import type { Grant } from '../src/server/broker.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import type { Store } from '../src/server/store.ts'
-import { ExecFloorLane } from '../src/server/exec-floor-lane.ts'
-import type { ExecFloorLaneHost } from '../src/server/exec-floor-lane.ts'
+import { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
+import type { ExecFloorLaneHost } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import {
   conventionalWordlistEnabled,
   engineWordlistSurface,
   runDeterministicEngine,
-} from '../src/server/deterministic-engine.ts'
-import type { EngineEndpoint, EnginePersona } from '../src/server/deterministic-engine.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
+import type { EngineEndpoint, EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 // Loopback targets are only reachable in local-lab mode; nothing here depends on lab fixtures.
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

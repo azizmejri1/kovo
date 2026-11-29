@@ -25,9 +25,9 @@ import {
   analyzeSinkBackwardPaths,
   type CallGraphIndex,
   type SemanticAuditContext,
-} from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/audit/semantic-audit.ts'
 import { Store } from '../src/server/store.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   compiledTemplateLimitCeiling,
   defaultCompiledTemplateLimit,

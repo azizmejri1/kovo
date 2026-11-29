@@ -30,9 +30,9 @@ import {
   plannerDedupeTupleKey,
   type ExecReconPlanner,
   type PlannerConfirmedRef,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { DispatchPlan } from '../src/server/graph-coordinator.ts'
-import type { ReplayProofReceiptRow } from '../src/server/schema.ts'
+import type { ReplayProofReceiptRow } from '../src/server/storage/schema.ts'
 import type { Assignment, Run, Store } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

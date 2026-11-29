@@ -21,7 +21,7 @@ import {
   VERIFY_RPC_CONTEXT_NAME,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   LinuxWorkerBackend,
   MAX_ACTIVE_WARM_POOLS,
@@ -30,7 +30,7 @@ import {
   prepareReposMount,
   prepareSessionScratchDir,
   type DockerRunner,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))

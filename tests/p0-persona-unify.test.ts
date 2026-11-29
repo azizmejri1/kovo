@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import type { WorkerToolHandlers } from '../src/server/agent-prompts.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   buildAssignmentBriefPacket,
   buildMultiHopProofContract,
   classifyPersonaPrivilege as classifyFromBrief,
   isMultiHopBriefInput,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   buildConsolidatedExploiterToolset,
   resolveExploiterActingPersona,
-} from '../src/server/exploiter-tools.ts'
+} from '../src/server/runtime/tools/exploiter-tools.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from '../src/server/persona-privilege.ts'
 import {
   compileTraceToKovoVerifyScript,

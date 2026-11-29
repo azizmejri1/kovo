@@ -15,10 +15,10 @@ import {
   resolveVerifyRpcHostDir,
   retestPersistedAgentScript,
   verifyPersistedScriptIntegrity,
-} from '../src/server/agent-script-proof.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
+} from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
 import {
   bindConfirmedFindingIdentity,
   buildReplayFindingPatch,
@@ -30,12 +30,12 @@ import {
   isSensitiveRepoRelativePath,
   probeCanaryClass,
   type ExecVerifyHost,
-} from '../src/server/exec-verify.ts'
-import { assertSafeParamName, isSafeParamName } from '../src/server/exec-worker-runner.ts'
-import type { ReplayVerificationResult } from '../src/server/replay-verifier.ts'
-import { canaries, findings } from '../src/server/schema.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
+import { assertSafeParamName, isSafeParamName } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
+import type { ReplayVerificationResult } from '../src/server/verify/replay/replay-verifier.ts'
+import { canaries, findings } from '../src/server/storage/schema.ts'
 import { Store, type ReplaySpecRow } from '../src/server/store.ts'
-import { resolveDoodMountArg, type WorkerBackend } from '../src/server/worker-backend.ts'
+import { resolveDoodMountArg, type WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { normFStatus } from '../src/components/run/meta.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'

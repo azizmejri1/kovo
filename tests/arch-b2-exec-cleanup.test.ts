@@ -21,14 +21,14 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { Execution } from '../src/server/execution.ts'
-import { ExecWorkerRunner } from '../src/server/exec-worker-runner.ts'
+import { ExecWorkerRunner } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { LabRunner } from '../src/server/lab-runner.ts'
 import { proofToolNames } from '../src/server/proof-tools.ts'
 import { Store } from '../src/server/store.ts'
 import type { Assignment, ChainStep, Run } from '../src/server/store.ts'
-import type { AssignmentBudget } from '../src/server/exec-dispatch.ts'
-import type { ExecActiveJob } from '../src/server/exec-exchange.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { AssignmentBudget } from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecActiveJob } from '../src/server/orchestration/exec-exchange.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
@@ -67,7 +67,7 @@ test('B2.1: execution.ts <= 4,500 LOC, clean ExecWorkerRunner seam, no circular 
   const execLines = execSource.split('\n').length
 
   assert.ok(execLines <= 4500, `src/server/execution.ts must be <= 4,500 LOC, got ${execLines}`)
-  assert.ok(execSource.includes("from './exec-worker-runner.ts'"), 'execution.ts must import ExecWorkerRunner')
+  assert.ok(execSource.includes("from './orchestration/assignments/exec-worker-runner.ts'"), 'execution.ts must import ExecWorkerRunner')
   assert.ok(execSource.includes('new ExecWorkerRunner('), 'execution.ts must wire ExecWorkerRunner')
   assert.ok(execSource.includes('this.workerRunner.runInvestigationWorker('), 'runInvestigationWorker must delegate to ExecWorkerRunner')
   assert.ok(execSource.includes('this.workerRunner.buildSharedSessionHandlers('), 'buildSharedSessionHandlers must delegate to ExecWorkerRunner')

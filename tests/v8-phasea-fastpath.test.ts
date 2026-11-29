@@ -34,12 +34,12 @@ import {
   resolveSourceAuditWallClockMs,
   type DispatchLaneStep,
 } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
-import { extractProgramGraph } from '../src/server/program-graph.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
 import type { SourceFileInput } from '../src/server/invariant-synthesizer.ts'
-import { privateModelProfiles, saveModelProfile } from '../src/server/model-settings.ts'
+import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import type { ChainStep, Run } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

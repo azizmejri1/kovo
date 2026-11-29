@@ -33,7 +33,7 @@ import {
   sastSeveritySchema,
   verifyScriptRequestSchema,
   verifyScriptResultSchema,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import type * as Analyzers from '../worker/analyzers.ts'
 import type * as Bridge from '../worker/bridge.ts'
 import type * as P from '../worker/protocol.ts'

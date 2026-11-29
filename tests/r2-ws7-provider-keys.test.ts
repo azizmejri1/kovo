@@ -22,10 +22,10 @@ import {
   buildWorkerTools,
   createSessionScrubbers,
   runAgentSession,
-} from '../src/server/agent-session.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
-import { provider, providerPool } from '../src/server/provider.ts'
-import { sanitizeProviderStream, sanitizeProviderValue } from '../src/server/provider-stream.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { provider, providerPool } from '../src/server/runtime/llm/provider.ts'
+import { sanitizeProviderStream, sanitizeProviderValue } from '../src/server/runtime/llm/provider-stream.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
 
 function makeProfile(overrides: Partial<ResolvedModelProfile> & {

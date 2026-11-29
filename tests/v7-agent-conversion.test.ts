@@ -13,8 +13,8 @@ import {
   earlyExitEligible,
   gapValidationRejectedMessage,
   specSubmissionRequiredMessage,
-} from '../src/server/agent-session.ts'
-import { buildAssignmentBrief, renderSettlementSpecDirective } from '../src/server/assignment-brief.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import { buildAssignmentBrief, renderSettlementSpecDirective } from '../src/server/orchestration/assignments/assignment-brief.ts'
 
 test('kovo_verify tool description and repair directives clearly guide inline script + all 5 typed helpers', () => {
   assert.match(KOVO_VERIFY_TOOL_DESCRIPTION, /pass `script` inline/i)

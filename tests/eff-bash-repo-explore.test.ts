@@ -16,19 +16,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { describe } from 'node:test'
 
-import type { WorkerToolHandlers } from '../src/server/agent-prompts.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   SANDBOX_EXEC_INLINE_BYTES,
   buildWorkerTools,
   formatToolOutput,
   hasSandboxRepoExplorer,
   renderSandboxExecText,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   buildConsolidatedExploiterToolset,
   buildExploiterSystemPrompt,
   prepareDecoupledExploiterSession,
-} from '../src/server/exploiter-tools.ts'
+} from '../src/server/runtime/tools/exploiter-tools.ts'
 import type { ToolRegistration } from '@earendil-works/pi-durable'
 
 const RETIRED_REPO_TOOLS = ['repo', 'read_repo_file', 'search_repo', 'list_repo_files'] as const

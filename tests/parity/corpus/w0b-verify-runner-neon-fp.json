@@ -5,11 +5,10 @@
   "description": "W0-B independent cross-family review (google-gemini/gemini-4-neon): verifyScript (src/server/verify-runner.ts) routes kovo_verify proof scripts into the shared claims/receipt oracle. A same-tenant admin modifying its own admin policy endpoint proves an authorized in-policy write rather than vertical privilege escalation, so confirmation MUST reject.",
   "covers": {
     "files": [
-      "src/server/floor-recipe-engine.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
-      "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts",
       "src/server/kernel/receipts/script-replay.ts"
     ],

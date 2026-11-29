@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { runAgentSession } from '../src/server/agent-session.ts'
+import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
@@ -26,16 +26,16 @@ import {
   SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
   intentLeaseMs,
   resolveAssignmentBudget,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { Execution } from '../src/server/execution.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   disposeRunTokenTelemetry,
   getRunTokenTelemetrySummary,
   hasRunTokenTelemetry,
   type ProviderUsageTelemetryInput,
-} from '../src/server/token-telemetry.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/llm/token-telemetry.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

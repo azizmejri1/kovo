@@ -15,10 +15,10 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildWorkerTools } from '../src/server/agent-session.ts'
-import type { SpecSubmissionToolOptions } from '../src/server/agent-session.ts'
-import type { WorkerToolHandlers } from '../src/server/agent-prompts.ts'
-import { AGENT_TOOL_NAMES, PARALLEL_READ_ONLY_TOOLS } from '../src/server/agent-tool-registry.ts'
+import { buildWorkerTools } from '../src/server/runtime/agent/agent-session.ts'
+import type { SpecSubmissionToolOptions } from '../src/server/runtime/agent/agent-session.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
+import { AGENT_TOOL_NAMES, PARALLEL_READ_ONLY_TOOLS } from '../src/server/runtime/tools/agent-tool-registry.ts'
 
 type JsonSchemaNode = {
   type?: string | string[]

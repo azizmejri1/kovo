@@ -30,8 +30,8 @@ import { fileURLToPath } from 'node:url'
 import { desc, eq } from 'drizzle-orm'
 import type { Finding } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { CompositeProofReceipt } from '../src/server/composite-receipt.ts'
 import { applyUnifiedDiffToDirectory } from '../src/server/lab-runner.ts'
 import type { LabRunner } from '../src/server/lab-runner.ts'
@@ -39,16 +39,16 @@ import {
   generateAndReviewPatch,
   retestCompositeChainPatch,
   verifyCompositePatchRetestProofIntegrity,
-} from '../src/server/patch-workflow.ts'
+} from '../src/server/remediation/patch-workflow.ts'
 import {
   buildPortableCompositeReceiptRecord,
   exportRunReceiptBundle,
   extractStoreCompositeReceipts,
   verifyProofReceiptBundle,
 } from '../src/server/receipt-export.ts'
-import { replaySpecs, retestRuns } from '../src/server/schema.ts'
+import { replaySpecs, retestRuns } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 

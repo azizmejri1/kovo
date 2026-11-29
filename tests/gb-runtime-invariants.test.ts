@@ -23,7 +23,7 @@ import { resolve } from 'node:path'
 import { test } from 'node:test'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   chainLaneDispatchRank,
   hasRuntimeBackedChainEvidence,
@@ -31,14 +31,14 @@ import {
   isHighSignalSourceOrPlannerChainStep,
   planRoundRobinDispatch,
   type DispatchLaneStep,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   buildRuntimeGraphqlCatalogFromSchema,
   extractRuntimeGraphqlFieldsFromJs,
   extractRuntimeSpaRoutesFromJs,
   parseOpenApiDoc,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
 import { parseGraphqlIntrospection } from '../src/server/probes/graphql.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

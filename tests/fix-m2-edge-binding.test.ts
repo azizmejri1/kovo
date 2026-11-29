@@ -30,8 +30,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -42,14 +42,14 @@ import {
 } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   VERIFY_NONCE_ENV,
   VERIFY_RPC_CONTEXT_ENV,
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

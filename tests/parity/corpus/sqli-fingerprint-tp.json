@@ -5,12 +5,11 @@
   "description": "Benign control returns 200 JSON while malformed quote probe produces genuine database dialect syntax error absent from request and control.",
   "covers": {
     "files": [
-      "src/server/floor-recipe-engine.ts",
-      "src/server/floor-recipes.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/kernel/floor/recipe-verdicts.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
-      "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts",
       "src/server/verify-prove-handlers.ts"
     ],

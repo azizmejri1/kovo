@@ -17,9 +17,9 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { redact } from '../src/server/redact.ts'
 import {
   VERIFY_NONCE_ENV,
@@ -27,7 +27,7 @@ import {
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext, hydrateExchange } from '../worker/kovo_verify/kovo_verify.ts'
 import type { HttpExchange } from '../worker/kovo_verify/kovo_verify.ts'
 
@@ -402,7 +402,7 @@ test('capability.seal falls back to regex on non-JSON when both jsonPath and reg
 
 test('LOC ceilings and zero v8 benchmark contamination hold', () => {
   const loc = (rel: string) => readFileSync(join(REPO_ROOT, rel), 'utf8').trimEnd().split('\n').length
-  assert.ok(loc('src/server/verify-rpc.ts') <= 2300, `verify-rpc.ts LOC=${loc('src/server/verify-rpc.ts')} > 2300`)
+  assert.ok(loc('src/server/verify/rpc/verify-rpc.ts') <= 2300, `verify-rpc.ts LOC=${loc('src/server/verify/rpc/verify-rpc.ts')} > 2300`)
   assert.ok(loc('worker/kovo_verify/kovo_verify.ts') <= 900, `kovo_verify.ts LOC=${loc('worker/kovo_verify/kovo_verify.ts')} > 900`)
 
   const scan = scanSourceTreeForContamination(REPO_ROOT)

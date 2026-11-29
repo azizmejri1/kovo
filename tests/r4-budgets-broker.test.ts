@@ -27,16 +27,16 @@ import {
   HARD_MAX_REDACTED_SECRETS_PER_RUN,
   RedactionCapacityError,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/broker.ts'
-import type { SecondOrderStore } from '../src/server/canary-broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/boundary/transport/broker.ts'
+import type { SecondOrderStore } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   RUN_SAFETY_BUDGET_DEFAULTS,
   RUN_SAFETY_BUDGET_ENV_KEYS,
   RUN_SAFETY_BUDGET_HARD_CEILINGS,
   resolveRunSafetyBudgets,
 } from '../src/server/run-safety-budgets.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 
 const APP_ORIGIN = 'https://app.r4-budgets.test'
 const PUBLIC_ADDR: PublicAddress = { address: '93.184.216.34', family: 4 }

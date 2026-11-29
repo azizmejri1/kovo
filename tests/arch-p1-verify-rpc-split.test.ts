@@ -15,10 +15,10 @@ import { dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
-import * as verifyRpc from '../src/server/verify-rpc.ts'
+import * as verifyRpc from '../src/server/verify/rpc/verify-rpc.ts'
 import * as verifyClaims from '../src/server/verify-claims.ts'
 import * as verifyProveHandlers from '../src/server/verify-prove-handlers.ts'
-import * as verifyRunner from '../src/server/verify-runner.ts'
+import * as verifyRunner from '../src/server/verify/script/verify-runner.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SERVER_DIR = join(REPO_ROOT, 'src/server')
@@ -68,8 +68,13 @@ test('verify-rpc.ts and every extracted sibling module stay <= 2,300 LOC', () =>
 })
 
 test('import graph across src/server/verify-*.ts is strictly acyclic and respects downward layering', () => {
-  const verifyFiles = readdirSync(SERVER_DIR)
-    .filter(name => /^verify-.*\.ts$/.test(name))
+  // W4-D retired the flat D3=A shims: ledger-moved `verify-*.ts` modules keep their module name and are
+  // read from their canonical location via `canonicalVerifyModule`.
+  const movedVerifyModules = MOVE_LEDGER.moves
+    .map(m => m.from)
+    .filter(from => /^src\/server\/verify-[^/]+\.ts$/.test(from))
+    .map(from => from.slice('src/server/'.length))
+  const verifyFiles = [...new Set([...readdirSync(SERVER_DIR).filter(name => /^verify-.*\.ts$/.test(name)), ...movedVerifyModules])]
     .sort()
   for (const mod of SPLIT_MODULES) {
     assert.ok(verifyFiles.includes(mod), `expected split module ${mod} in src/server/`)

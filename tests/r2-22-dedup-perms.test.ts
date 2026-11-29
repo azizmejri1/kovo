@@ -29,39 +29,39 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runFunctionGrowthCheck } from '../scripts/check-function-growth.ts'
 import { expandPathAliases, loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   browserSessionChromiumArgs,
   buildBrowserSessionChromiumLaunchOptions,
   formatChromiumSandboxLaunchError,
-} from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
 import {
   buildChromiumLaunchArgs,
   buildPlaywrightChromiumLaunchOptions,
   formatChromiumSandboxError,
   isInsecureNoSandboxEnabled,
   loadPlaywrightChromium,
-} from '../src/server/chromium-launch.ts'
+} from '../src/server/boundary/browser/launch.ts'
 import {
   buildFormChromiumLaunchOptions,
   formChromiumLaunchArgs,
-} from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildChromiumLaunchOptions,
   chromiumLaunchArgs,
-} from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
 import {
   VERIFY_RPC_CONTEXT_NAME,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   LinuxWorkerBackend,
   ensureRpcMountReadable,
   resolveWorkerSharedGid,
   workerContainerCreateArgs,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SERVER_DIR = join(REPO_ROOT, 'src', 'server')
@@ -246,7 +246,7 @@ test('PR-22a: all three browser entrypoints produce identical hardened Chromium 
 // ---------------------------------------------------------------------------
 
 test('PR-22b static guard: zero 0o777/0o666/0o444/0o711 worker RPC/IPC modes in verify-rpc.ts and worker-backend.ts', () => {
-  const verifyRpcSrc = stripComments(readFileSync(join(SERVER_DIR, 'verify-rpc.ts'), 'utf8'))
+  const verifyRpcSrc = stripComments(readFileSync(join(SERVER_DIR, 'verify', 'rpc', 'verify-rpc.ts'), 'utf8'))
   for (const forbidden of ['0o777', '0o666', '0o444', '0o711']) {
     assert.equal(
       verifyRpcSrc.includes(forbidden),

@@ -33,7 +33,7 @@ import type { Finding, InlineVerifyFeedback, ReportBody } from '../src/domain.ts
 import { projectRunFindings } from '../src/findings-view.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { reportHighlights } from '../src/report-summary.ts'
-import { FindingCodec } from '../src/server/finding-codec.ts'
+import { FindingCodec } from '../src/server/core/dedup/finding-codec.ts'
 import { exportReportMarkdown } from '../src/server/report-export.ts'
 import {
   deriveRunActivity,

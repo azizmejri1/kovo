@@ -6,7 +6,7 @@
 import { randomBytes } from 'node:crypto'
 import { appendQuery, baseFields, is2xx, jqStr, sessionFields, stepOf } from './benchmark-specs-common.ts'
 import type { RequestParts, SynthesizedSpec } from './benchmark-specs-common.ts'
-import { browserSinkEnvelopeFromSteps } from '../src/server/floor-recipes.ts'
+import { browserSinkEnvelopeFromSteps } from '../src/server/verify/floor/floor-recipes.ts'
 import { fillPlaceholders, hasPathPlaceholder, probePathFor, siblingValue } from './benchmark-probes.ts'
 import type { HypothesisOutcome, ProbeEnv } from './benchmark-probes.ts'
 

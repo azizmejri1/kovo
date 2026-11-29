@@ -25,15 +25,15 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, test } from 'node:test'
-import { PTC_CONTAINER_DIR } from '../src/server/ptc-rpc.ts'
-import { VERIFY_ROOT_CONTAINER_DIR } from '../src/server/run-container-pool.ts'
+import { PTC_CONTAINER_DIR } from '../src/server/runtime/tools/ptc-rpc.ts'
+import { VERIFY_ROOT_CONTAINER_DIR } from '../src/server/runtime/sandbox/run-container-pool.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import {
   VERIFY_RPC_CONTEXT_NAME,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
 } from '../src/server/verify-claims.ts'
-import { LinuxWorkerBackend, type DockerRunner } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend, type DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { runVerifyScript } from '../worker/bridge.ts'
 
 function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix = 'kovo-wcp-'): string {

@@ -129,12 +129,12 @@ import type {
   ApprovalDecisionKind,
   ApprovalFailSafeReason,
   ApprovalRiskLevel,
-} from '../../approval-judge.ts'
+} from '../../boundary/transport/approval-judge.ts'
 import { redact, redactZdrJsonValue } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { restrictAccessVerification } from '../../report-evidence.ts'
 import { availableReviewChecks } from '../../review-plan.ts'
-import * as tables from '../../schema.ts'
+import * as tables from '../schema.ts'
 import {
   defaultEnvironmentMode,
   environmentModes,
@@ -144,10 +144,10 @@ import {
   provenanceOriginsFor,
   routePatternForPath,
   tenantTagForRun,
-} from '../../scope-policy.ts'
-import type { EnvironmentMode, OriginRole, ScopePolicy } from '../../scope-policy.ts'
+} from '../../core/scope/policy.ts'
+import type { EnvironmentMode, OriginRole, ScopePolicy } from '../../core/scope/policy.ts'
 import type { FindingsRepository } from './findings.ts'
-import type { ProjectsRepository } from '../../store-projects.ts'
+import type { ProjectsRepository } from '../store-projects.ts'
 import {
   TenantIsolationError,
   assessmentAssignments,
@@ -175,7 +175,7 @@ import {
   type TenantAuditLogEntry,
   type TenantAuditOutcome,
   type ThreatModel,
-} from '../../store-session.ts'
+} from '../store-session.ts'
 
 function deriveDefaultEnvironmentMode(
   projectEnvironment: 'public' | 'local-lab' | string,

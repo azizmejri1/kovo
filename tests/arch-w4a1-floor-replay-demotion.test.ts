@@ -10,7 +10,7 @@
  * Hermetic: no Docker, network, or database.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -25,7 +25,7 @@ import {
   validateLedgerEntries,
 } from '../scripts/lib/path-aliases.ts'
 import type { DeclarativeReplaySpec, ReplayAssertionOutcome } from '../src/replay-spec.ts'
-import type { Grant, RequestBroker } from '../src/server/broker.ts'
+import type { Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   applyReceiptGate,
   assessBflaImpact,
@@ -41,10 +41,7 @@ import * as engineVerdicts from '../src/server/kernel/floor/engine-verdicts.ts'
 import { assessHttpChainProofStrength, classifyHttpChainAssertion, settleFloorRecipeVerdict } from '../src/server/kernel/floor/recipe-verdicts.ts'
 import * as recipeVerdicts from '../src/server/kernel/floor/recipe-verdicts.ts'
 import { buildProofReceipt, type ProofReceipt, type ReceiptVerification } from '../src/server/proof-receipt.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
-import * as flatEngine from '../src/server/floor-recipe-engine.ts'
-import * as flatRecipes from '../src/server/floor-recipes.ts'
-import * as flatReplay from '../src/server/replay-verifier.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import * as verifyEngine from '../src/server/verify/floor/floor-recipe-engine.ts'
 import * as verifyRecipes from '../src/server/verify/floor/floor-recipes.ts'
 import * as verifyReplay from '../src/server/verify/replay/replay-verifier.ts'
@@ -63,7 +60,7 @@ const DEMOTED_FILES = MOVES.flatMap(([from, to]) => [from, to])
 
 const read = (rel: string): string => readFileSync(join(REPO_ROOT, rel), 'utf8')
 
-describe('1. Scoped W4 move-ledger entries + D3=A shims', () => {
+describe('1. Scoped W4 move-ledger entries + retired D3=A shims', () => {
   test('exactly the 3 W4 verify/ moves, fingerprinted, resolvable, shim-expiring at W4-D', () => {
     const ledger = loadRepoMoveLedger(REPO_ROOT)
     const mine = ledger.moves.filter(m => m.wave === 'W4' && (m.to.startsWith('src/server/verify/floor/') || m.to.startsWith('src/server/verify/replay/')))
@@ -79,17 +76,16 @@ describe('1. Scoped W4 move-ledger entries + D3=A shims', () => {
     assert.equal(validation.errors.length, 0, validation.errors.join('\n'))
   })
 
-  test('each flat path is a single-line pure export * shim with identity-equal exports', () => {
-    const pairs: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
-      ['floor-recipes', flatRecipes, verifyRecipes],
-      ['floor-recipe-engine', flatEngine, verifyEngine],
-      ['replay-verifier', flatReplay, verifyReplay],
+  test('each flat D3=A shim is retired (W4-D) and the verify/ module carries the runtime exports', () => {
+    const canonicals: Array<[string, Record<string, unknown>]> = [
+      ['floor-recipes', verifyRecipes],
+      ['floor-recipe-engine', verifyEngine],
+      ['replay-verifier', verifyReplay],
     ]
-    for (const [[from, to], [name, shim, canonical]] of MOVES.map((m, i) => [m, pairs[i]!] as const)) {
-      assert.equal(read(from), `export * from './${to.slice('src/server/'.length)}'\n`, `${name} shim text`)
-      assert.deepEqual(Object.keys(shim).sort(), Object.keys(canonical).sort(), `${name} export surface`)
+    for (const [[from, to], [name, canonical]] of MOVES.map((m, i) => [m, canonicals[i]!] as const)) {
+      assert.equal(existsSync(join(REPO_ROOT, from)), false, `${name}: flat D3=A shim must be deleted after W4-D`)
+      assert.notEqual(read(to), `export * from './${to.slice('src/server/'.length)}'\n`, `${name} must be the real module`)
       assert.ok(Object.keys(canonical).length > 0)
-      for (const key of Object.keys(canonical)) assert.equal(shim[key], canonical[key], `${name}.${key}`)
     }
   })
 })
@@ -134,7 +130,10 @@ describe('2. Kernel membership, purity and layering', () => {
   })
 
   test('demoted runners and shims carry zero verdict tripwire hits; repo tripwire is clean', () => {
-    for (const f of DEMOTED_FILES) assert.deepEqual(scanSourceForVerdictTripwires(f, read(f)), [], `${f} tripwire hits`)
+    for (const [from, to] of MOVES) {
+      assert.equal(existsSync(join(REPO_ROOT, from)), false, `${from}: retired shim must stay deleted`)
+      assert.deepEqual(scanSourceForVerdictTripwires(to, read(to)), [], `${to} tripwire hits`)
+    }
     const verify = read('src/server/verify/floor/floor-recipe-engine.ts')
     for (const moved of ['assessBflaImpact', 'assessHttpChainProofStrength', 'applyReceiptGate', 'receiptCheckForResult', 'assessRetestHealth']) {
       assert.equal(Object.hasOwn(verifyEngine, moved), false, `verify engine must not export ${moved}`)
@@ -187,7 +186,7 @@ describe('3. floor-recipes runner relays the kernel settlement', () => {
     ['readback unchanged vs control (FP)', { owner_id: 'u1' }, false],
   ] as const) {
     test(`persisted_mutation ${label}: runner verdict === settleFloorRecipeVerdict over the same receipt`, async () => {
-      for (const mod of [flatRecipes, verifyRecipes]) {
+      for (const mod of [verifyRecipes]) {
         const run = await mod.runFloorRecipe(mod.floorRecipe('persisted_mutation', mutationArgs()), mutationDeps(after))
         assert.equal(run.result.confirmed, expectConfirmed)
         const settled = settleFloorRecipeVerdict({
@@ -268,7 +267,7 @@ describe('4. Typed-runner verdict builders', () => {
     assert.equal(miss.outcome.reason, 'Static AST re-verification failed: pattern not found in the cited range.')
   })
 
-  test('static_ast_proof replay through shim and verify runner relays the kernel decision', async () => {
+  test('static_ast_proof replay through the verify runner relays the kernel decision', async () => {
     const spec = {
       version: 1,
       kind: 'static_ast_proof',
@@ -296,7 +295,7 @@ describe('4. Typed-runner verdict builders', () => {
         verifyStaticAst: async () => ({ verified, matchCount: verified ? 2 : 0, matchedLines: verified ? [10, 11] : [], ...(verified ? {} : { reason: 'pattern absent' }) }),
       } as unknown as WorkerBackend
       const expected = staticAstProofDecision({ ...spec, verified, matchCount: verified ? 2 : 0, failureReason: verified ? undefined : 'pattern absent' })
-      for (const mod of [flatReplay, verifyReplay]) {
+      for (const mod of [verifyReplay]) {
         const res = await mod.verifyReplaySpec({ spec, broker, backend, grant, signal: new AbortController().signal, reposDir: '/repos' })
         assert.equal(res.verdict, expected.verdict)
         assert.deepEqual(res.outcome, expected.outcome)
@@ -335,7 +334,6 @@ describe('5. Receipt gate (kernel) + builder port', () => {
     assert.equal(receiptCheckForResult(input({ envelopeTrust: 'host_persisted' }), none).verdict, 'confirmed')
     assert.equal(receiptCheckForResult(input({ mode: 'shadow' }), none).verdict, 'confirmed')
     assert.equal(calls, 3)
-    assert.equal(flatEngine.buildReplayReceipt, verifyEngine.buildReplayReceipt)
   })
 
   test('verify engine re-exports the kernel classification surface by identity', () => {

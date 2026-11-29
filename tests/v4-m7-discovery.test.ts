@@ -15,7 +15,7 @@ import {
   extractXmlHintTags,
   harvestJsRequestParams,
   parseOpenApiDoc,
-} from '../src/server/phase0-recon.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   formHypotheses,
   profileCaps,

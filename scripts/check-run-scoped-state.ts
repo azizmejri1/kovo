@@ -75,15 +75,15 @@ export interface RunScopedStateScanResult {
  * Strictly non-increasing: entries may only be REMOVED as they migrate onto `registerRunDisposer`.
  */
 export const BASELINED_UNREGISTERED_RUN_SCOPED_STATE: readonly string[] = [
-  'src/server/active-clock.ts::assignmentClocks',
-  'src/server/active-clock.ts::runClocks',
-  'src/server/canary-broker.ts::observedSecondOrderByRun',
-  'src/server/derived-custody.ts::runCustodyBudgets',
-  'src/server/exec-verify.ts::ExecVerifier.fallbackVaults',
-  'src/server/oob-drain.ts::activeFinalizingRuns',
-  'src/server/patch-workflow.ts::gate6RunLocks',
-  'src/server/probe-plan.ts::ProbePlanRegistry.plans',
-  'src/server/verify-support.ts::runBrowserRegistry',
+  'src/server/boundary/custody/derived.ts::runCustodyBudgets',
+  'src/server/boundary/transport/canary-broker.ts::observedSecondOrderByRun',
+  'src/server/orchestration/assignments/oob-drain.ts::activeFinalizingRuns',
+  'src/server/orchestration/frontier/probe-plan.ts::ProbePlanRegistry.plans',
+  'src/server/orchestration/scope/active-clock.ts::assignmentClocks',
+  'src/server/orchestration/scope/active-clock.ts::runClocks',
+  'src/server/remediation/patch-workflow.ts::gate6RunLocks',
+  'src/server/verify/inline/exec-verify.ts::ExecVerifier.fallbackVaults',
+  'src/server/verify/script/verify-support.ts::runBrowserRegistry',
 ] as const
 
 export const BASELINE_MAX_UNREGISTERED = BASELINED_UNREGISTERED_RUN_SCOPED_STATE.length

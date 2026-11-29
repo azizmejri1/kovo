@@ -42,15 +42,15 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   buildConfirmedRouteSets,
   isRouteConfirmed,
   normalizeConfirmedRouteTemplate,
-} from '../src/server/exec-recon-planner.ts'
-import { agentProofAttribution } from '../src/server/exec-verify.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   buildAgentScriptReceipt,
   buildProofReceipt,
@@ -66,7 +66,7 @@ import {
   VerifyRpcServer,
   createLocalAttemptFactory,
   verifyScript,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'

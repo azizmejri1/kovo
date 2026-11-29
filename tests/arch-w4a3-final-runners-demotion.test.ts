@@ -14,7 +14,7 @@
  *      W4 move ledger with valid AST fingerprints, and the new kernel modules are pure, small manifest members.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -41,11 +41,11 @@ import {
   normalizeStructuralTokens,
   structuralDiffNormalized,
 } from '../src/server/kernel/support/structural-diff.ts'
-import * as agentScriptProof from '../src/server/agent-script-proof.ts'
+import * as agentScriptProof from '../src/server/verify/script/agent-script-proof.ts'
 import * as probeContext from '../src/server/probes/context.ts'
 import { defaultHostMintedOracle } from '../src/server/proof-receipt.ts'
-import * as verifyRpc from '../src/server/verify-rpc.ts'
-import * as verifySupport from '../src/server/verify-support.ts'
+import * as verifyRpc from '../src/server/verify/rpc/verify-rpc.ts'
+import * as verifySupport from '../src/server/verify/script/verify-support.ts'
 import { KERNEL_RUNNER_FILES, scanKernelFilePurity } from '../scripts/check-kernel-purity.ts'
 import {
   CONFIRMATION_ENTRY_ROOTS,
@@ -365,7 +365,7 @@ test('W4-A3.5: verdict tripwire is clean over the demoted shells; only the verif
   }
 })
 
-test('W4-A3.5: W4 verify/{rpc,script} moves are fingerprinted D3=A moves with pure export-star shims', async () => {
+test('W4-A3.5: W4 verify/{rpc,script} moves are fingerprinted D3=A moves whose shims are retired (W4-D)', async () => {
   const moves = loadRepoMoveLedger(REPO_ROOT).moves.filter(
     m => m.wave === 'W4' && (m.to === 'src/server/verify/rpc/verify-rpc.ts' || m.to.startsWith('src/server/verify/script/')),
   )
@@ -374,13 +374,10 @@ test('W4-A3.5: W4 verify/{rpc,script} moves are fingerprinted D3=A moves with pu
     assert.equal(m.kind, 'move')
     assert.equal(m.shimExpiresWave, 'W4-D')
     assert.equal(m.astFingerprint, computeDeclarationsAstFingerprint(join(REPO_ROOT, m.to)), `${m.to} fingerprint`)
-    const shim = inspectReexportShim(join(REPO_ROOT, m.from))
-    assert.equal(shim.ok, true, `${m.from}: ${shim.reason}`)
-    const rel = m.to.replace('src/server/', './')
-    assert.equal(readFileSync(join(REPO_ROOT, m.from), 'utf8').trim(), `export * from '${rel}'`)
-    const shimModule = await import(join(REPO_ROOT, m.from)) as Record<string, unknown>
+    assert.equal(existsSync(join(REPO_ROOT, m.from)), false, `${m.from}: D3=A shim must be deleted after W4-D`)
+    assert.equal(inspectReexportShim(join(REPO_ROOT, m.to)).ok, false, `${m.to} must be the real module`)
     const targetModule = await import(join(REPO_ROOT, m.to)) as Record<string, unknown>
-    assert.deepEqual(Object.keys(shimModule).sort(), Object.keys(targetModule).sort(), `${m.from} export surface`)
+    assert.ok(Object.keys(targetModule).length > 0, `${m.to} export surface`)
   }
 })
 

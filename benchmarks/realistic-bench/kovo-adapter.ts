@@ -186,9 +186,9 @@ interface CanaryBrokerLike {
 
 export async function startOobCanaryBroker(opts: { repoRootDir?: string } = {}): Promise<OobCanaryHandle> {
   const repoRootDir = opts.repoRootDir ?? DEFAULT_REPO_ROOT
-  const mod = await importRepoModule(repoRootDir, 'src/server/canary-broker.ts')
+  const mod = await importRepoModule(repoRootDir, 'src/server/boundary/transport/canary-broker.ts')
   const Broker = mod.CanaryBroker as (new (options?: { storage?: unknown; dnsDomain?: string }) => CanaryBrokerLike) | undefined
-  if (!Broker) throw new Error('src/server/canary-broker.ts does not export CanaryBroker (Kovo engine API drift)')
+  if (!Broker) throw new Error('src/server/boundary/transport/canary-broker.ts does not export CanaryBroker (Kovo engine API drift)')
   const broker = new Broker()
   const info = await broker.startListener({ host: '127.0.0.1', port: 0 })
   if (!info.running || !info.port || info.host !== '127.0.0.1') {
@@ -219,7 +219,7 @@ export async function loadKovoEngine(repoRootDir = DEFAULT_REPO_ROOT): Promise<E
     importRepoModule(repoRootDir, 'scripts/benchmark-probes.ts'),
     importRepoModule(repoRootDir, 'scripts/benchmark-specs.ts'),
     importRepoModule(repoRootDir, 'scripts/benchmark-backend.ts'),
-    importRepoModule(repoRootDir, 'src/server/replay-verifier.ts'),
+    importRepoModule(repoRootDir, 'src/server/verify/replay/replay-verifier.ts'),
     importRepoModule(repoRootDir, 'scripts/benchmark-live.ts'),
   ])
   const need = (mod: Record<string, unknown>, name: string, where: string): unknown => {
@@ -236,7 +236,7 @@ export async function loadKovoEngine(repoRootDir = DEFAULT_REPO_ROOT): Promise<E
     synthesizeSpec: need(specMod, 'synthesizeSpec', 'scripts/benchmark-specs.ts') as EngineModuleLike['synthesizeSpec'],
     ...(specMod.synthesizeSpecs ? { synthesizeSpecs: specMod.synthesizeSpecs as EngineModuleLike['synthesizeSpecs'] } : {}),
     selectVerifierBackend: need(backendMod, 'selectVerifierBackend', 'scripts/benchmark-backend.ts') as EngineModuleLike['selectVerifierBackend'],
-    verifyReplaySpec: need(verifierMod, 'verifyReplaySpec', 'src/server/replay-verifier.ts') as EngineModuleLike['verifyReplaySpec'],
+    verifyReplaySpec: need(verifierMod, 'verifyReplaySpec', 'src/server/verify/replay/replay-verifier.ts') as EngineModuleLike['verifyReplaySpec'],
     ...(verifierMod.verifyReplaySpecInline ? { verifyReplaySpecInline: verifierMod.verifyReplaySpecInline as EngineModuleLike['verifyReplaySpecInline'] } : {}),
     ...(liveMod.runLivePipeline ? { runLivePipeline: liveMod.runLivePipeline as EngineModuleLike['runLivePipeline'] } : {}),
   }

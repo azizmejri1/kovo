@@ -333,7 +333,7 @@ const PERSONA_COUNT = 12
 
 async function seedWorkspace(dataDir: string): Promise<Seed> {
   const { Store } = await import('../src/server/store.ts')
-  const { createProjectPersona } = await import('../src/server/persona-vault.ts')
+  const { createProjectPersona } = await import('../src/server/boundary/custody/vault.ts')
   const s = new Store(dataDir)
   try {
     const project = s.createProject({

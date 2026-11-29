@@ -28,7 +28,7 @@ import {
   isLoopbackOrigin,
   type Grant,
   type Transport,
-} from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
 import { defaultWorkerConcurrency } from '../src/domain.ts'
 import {
   DET_LEAD_CONCURRENT_CAP,
@@ -49,12 +49,12 @@ import {
   type DockerRunner,
   type LabContainerStore,
 } from '../src/server/lab-runner.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   HIGH_CONCURRENCY_SQLITE_BUSY_TIMEOUT_MS,
   withBusyRetry,
-} from '../src/server/store-session.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+} from '../src/server/storage/store-session.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

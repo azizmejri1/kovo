@@ -12,8 +12,8 @@ import {
   buildAssignmentBriefPacket,
   buildMultiHopProofContract,
   selectBriefRoutes,
-} from '../src/server/assignment-brief.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   SurfaceHarvester,
   agenticFloorWallMarginMs,
@@ -26,13 +26,13 @@ import {
   type DeterministicEngineInput,
   type EngineEndpoint,
   type EnginePersona,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   buildWave1UncoveredOriginFallbackSteps,
   rankOriginFallbackRoutes,
   type Wave1OriginFallbackEndpoint,
-} from '../src/server/exec-recon-multiorigin.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+} from '../src/server/orchestration/planner/exec-recon-multiorigin.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const ORIGIN_A = 'https://svc-a.example.test'
 const ORIGIN_B = 'https://svc-b.example.test'

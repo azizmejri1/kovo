@@ -10,27 +10,27 @@ import {
   type OwaspCategory,
   type ThreatModelSummary,
 } from '../../../domain.ts'
-import { matchesMultiHopStepSignal, wallClockSettlementMs } from '../../agent-prompts.ts'
+import { matchesMultiHopStepSignal, wallClockSettlementMs } from '../../runtime/agent/agent-prompts.ts'
 import {
   classifyHostTier,
   routeStepToSpecialist,
   type CodeAuditSuspectData,
   type HostTier,
   type PersonaResourceQueueItem,
-} from '../../agent-session.ts'
-import type { AgentTrace } from '../../agent-trace.ts'
-import type { Grant } from '../../broker.ts'
+} from '../../runtime/agent/agent-session.ts'
+import type { AgentTrace } from '../../runtime/agent/agent-trace.ts'
+import type { Grant } from '../../boundary/transport/broker.ts'
 import {
   CapabilityLedger,
   type NegativeEdge as LedgerNegativeEdge,
   type NegativeEdgeReason as LedgerNegativeEdgeReason,
 } from '../../capability-ledger.ts'
-import { normalizeEndpointTemplate } from '../../dedupe.ts'
+import { normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'
-import type { DerivedCapabilityVault } from '../../derived-custody.ts'
-import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../deterministic-engine.ts'
-import type { ExecCoordinatorTask } from '../../exec-exchange.ts'
-import { classifyProviderFailure, type ProviderFailureError, type ProviderFailureKind } from '../../provider.ts'
+import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
+import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
+import type { ExecCoordinatorTask } from '../exec-exchange.ts'
+import { classifyProviderFailure, type ProviderFailureError, type ProviderFailureKind } from '../../runtime/llm/provider.ts'
 import {
   FrontierScheduler,
   MAX_CHAIN_DEPTH,
@@ -53,7 +53,7 @@ import {
   type WaveQuotaConfig,
   type WaveSelectionResult,
 } from '../../frontier-scheduler.ts'
-import { collectOpenChainHypotheses, evaluateOpenChainHold, parseDeclaredChainHops, rankSuspectsByPriority, type OpenChainHoldDecision } from '../../world-graph.ts'
+import { collectOpenChainHypotheses, evaluateOpenChainHold, parseDeclaredChainHops, rankSuspectsByPriority, type OpenChainHoldDecision } from '../../discovery/graph/world-graph.ts'
 import {
   decideNext,
   extractChainHops,
@@ -62,8 +62,8 @@ import {
   type SchedulerDecision,
 } from '../../graph-coordinator.ts'
 import type { LabTargetHandle } from '../../lab-runner.ts'
-import { selectRankedProbeTargets, type Phase0ProbePlanSummary } from '../../probe-plan.ts'
-import type { ServiceOriginMapping } from '../../program-graph.ts'
+import { selectRankedProbeTargets, type Phase0ProbePlanSummary } from '../frontier/probe-plan.ts'
+import type { ServiceOriginMapping } from '../../discovery/graph/program-graph.ts'
 import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety-budgets.ts'
 import {
   chainStepRetryableStatuses,
@@ -75,8 +75,8 @@ import {
   type ChainStepStatus,
   type ChainStepTerminalStatus,
 } from '../../../step-status.ts'
-import { findings } from '../../schema.ts'
-import { dedupeCodeAuditSuspects } from '../../semantic-audit.ts'
+import { findings } from '../../storage/schema.ts'
+import { dedupeCodeAuditSuspects } from '../../discovery/audit/semantic-audit.ts'
 import {
   isOpaqueResourceId,
   type ChainStep,

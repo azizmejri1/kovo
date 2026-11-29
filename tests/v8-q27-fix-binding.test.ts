@@ -21,7 +21,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -29,12 +29,12 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -504,7 +504,7 @@ test('composite-receipt edge_binding failures include fromHopId, toHopId, cited 
   // Ensure sha256Hex import is exercised and LOC ceilings / anti-contamination hold
   assert.equal(sha256Hex('ok').length, 64)
   const compositeLoc = readFileSync(join(REPO_ROOT, 'src/server/composite-receipt.ts'), 'utf8').trimEnd().split('\n').length
-  const verifyRpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
+  const verifyRpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
   assert.ok(compositeLoc <= 750, `composite-receipt.ts is ${compositeLoc} LOC (ceiling <= 750)`)
   assert.ok(verifyRpcLoc <= 2300, `verify-rpc.ts is ${verifyRpcLoc} LOC (ceiling <= 2300)`)
   const scan = scanSourceTreeForContamination(REPO_ROOT)

@@ -23,7 +23,7 @@ import {
   capabilityBundlesFor,
   injectBoardTurnInstructions,
   investigatorTools,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   WarmSpecialistController,
   boardNoAckInstruction,

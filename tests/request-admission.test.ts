@@ -8,8 +8,8 @@ import {
   BrokerApprovalRequired,
   BrokerDenied,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   admissionTierToCapabilityTier,
   capabilityTierToAdmissionTier,
@@ -17,15 +17,15 @@ import {
   inspectJsonRpcPayload,
   matchesSandboxWriteAllowlist,
   RequestAdmissionEngine,
-} from '../src/server/request-admission.ts'
-import type { AdmissionGrant } from '../src/server/request-admission.ts'
-import { tenantTagForRun } from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/boundary/transport/request-admission.ts'
+import type { AdmissionGrant } from '../src/server/boundary/transport/request-admission.ts'
+import { tenantTagForRun } from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 
 const APP_ORIGIN = 'https://app.example.com'
 const IDP_ORIGIN = 'https://idp.example.com'

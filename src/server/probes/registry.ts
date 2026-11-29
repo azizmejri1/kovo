@@ -5,8 +5,8 @@
 // independently (per-class parallelism), while the registry remains a static, typed table with
 // exactly one owner per class.
 
-import type { CanaryBroker } from '../canary-broker.ts'
-import type { Grant } from '../broker.ts'
+import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
+import type { Grant } from '../boundary/transport/broker.ts'
 import type { DifferentialProbeClass, DiffContext, DiffOutcome } from './context.ts'
 
 import { authzProbe } from './authz.ts'

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { classifyPersonaPrivilege } from '../../assignment-brief.ts'
-import { BrokerCircuitOpen, BrokerDenied } from '../../broker.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../../broker.ts'
+import { classifyPersonaPrivilege } from '../../orchestration/assignments/assignment-brief.ts'
+import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import type { EndpointRow, Store } from '../../store.ts'
 

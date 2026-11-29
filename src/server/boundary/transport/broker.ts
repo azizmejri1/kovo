@@ -7,7 +7,7 @@ import { connect as tlsConnect } from 'node:tls'
 import type { DetailedPeerCertificate, TLSSocket } from 'node:tls'
 import { defaultMaxRpsPerOrigin, referrerPolicies } from '../../../domain.ts'
 import ipaddr from 'ipaddr.js'
-import { EgressDeniedError, EgressGateway, isMetadataOrLinkLocalAddress } from '../../egress-gateway.ts'
+import { EgressDeniedError, EgressGateway, isMetadataOrLinkLocalAddress } from '../egress/gateway.ts'
 import { isIpLiteralHost } from '../../public-suffix.ts'
 import type { ApprovalPolicy, ApprovedEndpointPattern, CapabilityTier, HttpMethod, PreparedObservation } from '../../../domain.ts'
 import { cacheBusterValueRegex, containsWebshellSignature } from '../../../replay-spec.ts'
@@ -16,9 +16,9 @@ import { isLocalLabAutoApprovalOrigin } from './approval-judge.ts'
 import type { StateChangeApprovalContext } from './approval-judge.ts'
 import { scanSecondOrderMarkers } from './canary-broker.ts'
 import type { CanaryBroker, SecondOrderStore } from './canary-broker.ts'
-import { detectSessionExpiry, scanJwtCandidatesLinear } from '../../persona-auth.ts'
-import { buildPersonaHeader, personaSecrets } from '../../persona-vault.ts'
-import type { ResolvedPersona } from '../../persona-vault.ts'
+import { detectSessionExpiry, scanJwtCandidatesLinear } from '../auth/persona-auth.ts'
+import { buildPersonaHeader, personaSecrets } from '../custody/vault.ts'
+import type { ResolvedPersona } from '../custody/vault.ts'
 import {
   injectPersonaHeadersOntoOutbound, IsolatedSessionCache, mergeJarAndVaultCookieMaps,
   refreshBrokerPersonaHeadersForRetry, resolveEffectiveBrokerPersonaHeaders, selectEligibleJarCookies,
@@ -58,7 +58,7 @@ import type {
   TargetClass,
   TargetLoadStatusClass,
 } from '../../target-load-policy.ts'
-import type { ScopeHook, ScopePolicy } from '../../scope-policy.ts'
+import type { ScopeHook, ScopePolicy } from '../../core/scope/policy.ts'
 import {
   defaultRequestAdmissionEngine,
   hasDestructiveContent,

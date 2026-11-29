@@ -40,7 +40,7 @@ import {
   reapOrphanedRunningAssignments,
 } from '../src/server/assignment-claim.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   classifyKnownSettlementRace,
   settleOrReport,
@@ -52,7 +52,7 @@ import {
   resolveAssignmentLeaseBudget,
   resolveRunSafetyBudgets,
 } from '../src/server/run-safety-budgets.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

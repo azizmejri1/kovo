@@ -4,11 +4,11 @@ import type { Finding, OwaspCategory } from '../domain.ts'
 import { normalizeFindingSeverity, projectRunFindings } from '../findings-view.ts'
 import type { OperatorTriageOverlay } from '../findings-view.ts'
 import { owaspCategoryTitles } from '../report-summary.ts'
-import { computeFindingFingerprint } from './dedupe.ts'
+import { computeFindingFingerprint } from './core/dedup/dedupe.ts'
 import type { CompositeProofReceipt } from './composite-receipt.ts'
-import { FindingCodec } from './finding-codec.ts'
-import { privateModelProfiles } from './model-settings.ts'
-import { personaSecrets, resolveRunPersonas } from './persona-vault.ts'
+import { FindingCodec } from './core/dedup/finding-codec.ts'
+import { privateModelProfiles } from './runtime/llm/model-settings.ts'
+import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
 import {
   buildPortableCompositeReceiptRecord,
   extractStoreCompositeReceipts,
@@ -20,7 +20,7 @@ import type {
 } from './receipt-export.ts'
 import { redact, redactPii } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
-import { brokerExchanges, facts as factsTable, findings as findingsTable, replaySpecs, reports, retestRuns } from './schema.ts'
+import { brokerExchanges, facts as factsTable, findings as findingsTable, replaySpecs, reports, retestRuns } from './storage/schema.ts'
 import type { Store } from './store.ts'
 import { parseUnifiedDiff } from './unified-diff.ts'
 

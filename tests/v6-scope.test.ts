@@ -10,14 +10,14 @@ import {
   computeStateChangeBodyHash,
   evaluateTier3Approval,
   StateChangeApprovalLedger,
-} from '../src/server/approval-judge.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
 import {
   BrokerApprovalRequired,
   BrokerDenied,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { classifyBrowserHttpRequest } from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { classifyBrowserHttpRequest } from '../src/server/boundary/browser/scoped-browser.ts'
 import {
   evaluateScopeRequest,
   isRouteDenylisted,
@@ -25,8 +25,8 @@ import {
   originRoleFor,
   routePatternForPath,
   tenantTagForRun,
-} from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

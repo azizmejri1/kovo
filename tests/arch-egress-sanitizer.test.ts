@@ -23,19 +23,19 @@ import { createServer as createH2Server, type ServerHttp2Stream } from 'node:htt
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
 
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { DerivedCapabilityVault, DerivedCustodyError } from '../src/server/derived-custody.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { DerivedCapabilityVault, DerivedCustodyError } from '../src/server/boundary/custody/derived.ts'
 import {
   EgressSanitizer,
   createEgressSanitizer,
   redactSecrets,
   sanitizeHttpHeaders,
-} from '../src/server/egress-sanitizer.ts'
-import { personaSecrets, type ResolvedPersona } from '../src/server/persona-vault.ts'
-import { redactExactSecrets, sanitizeProviderValue } from '../src/server/provider-stream.ts'
+} from '../src/server/boundary/egress/sanitizer.ts'
+import { personaSecrets, type ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { redactExactSecrets, sanitizeProviderValue } from '../src/server/runtime/llm/provider-stream.ts'
 import { redact, redactHeaders, type NamedSecret } from '../src/server/redact.ts'
-import { ScopedBrowser, type PlaywrightBrowserLike } from '../src/server/scoped-browser.ts'
-import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify-rpc.ts'
+import { ScopedBrowser, type PlaywrightBrowserLike } from '../src/server/boundary/browser/scoped-browser.ts'
+import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

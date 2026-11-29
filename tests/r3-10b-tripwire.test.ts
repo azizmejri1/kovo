@@ -21,8 +21,8 @@ import {
   brokerPerOriginRpsCap,
   externalApexBucketKey,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   resolveBrokerPerOriginConcurrencyCap,
   resolveBrokerPerOriginRpsCap,

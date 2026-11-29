@@ -16,7 +16,7 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, test } from 'node:test'
@@ -171,7 +171,7 @@ test('W0-B.1: script-replay.ts/evaluateScriptReplayVerdict is a confirmation-ent
   assert.equal(CONFIRMATION_ENTRY_ROOTS.some(r => r.file === VERIFY_RUNNER || r.file === VERIFY_RUNNER_SHELL), false)
   // verifyScript delegates exclusively: it imports and returns the kernel verdict and never builds one itself.
   const runnerSrc = readFileSync(join(REPO_ROOT, VERIFY_RUNNER_SHELL), 'utf8')
-  assert.equal(readFileSync(join(REPO_ROOT, VERIFY_RUNNER), 'utf8').trim(), "export * from './verify/script/verify-runner.ts'")
+  assert.equal(existsSync(join(REPO_ROOT, VERIFY_RUNNER)), false, 'W4-D: the flat verify-runner.ts D3=A shim is retired')
   assert.ok(runnerSrc.includes("from '../../kernel/receipts/script-replay.ts'"), 'verify-runner must import the kernel script-replay core')
   const verifyScriptBody = runnerSrc.slice(runnerSrc.indexOf('export async function verifyScript('))
   assert.ok(verifyScriptBody.includes('return evaluateScriptReplayVerdict('), 'verifyScript must return the kernel verdict')

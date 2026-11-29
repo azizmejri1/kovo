@@ -17,14 +17,14 @@ import {
   resolveLabContainerUser,
   safeResolveUnderRoot,
 } from '../src/server/lab-runner.ts'
-import { copyRepoTreeWithoutSymlinks } from '../src/server/patch-workflow.ts'
-import { extractStaticFrameworkRoutes, readRepoManifests } from '../src/server/phase0-recon.ts'
+import { copyRepoTreeWithoutSymlinks } from '../src/server/remediation/patch-workflow.ts'
+import { extractStaticFrameworkRoutes, readRepoManifests } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   BoundedLineDecoder,
   MAX_WORKER_LINE_BYTES,
   MAX_WORKER_OUTPUT_BYTES,
   WorkerOutputStreamError,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { mountLocalReposReadOnlyCopy } from '../scripts/cli.ts'
 
 const OUTSIDE_CANARY = 'OUTSIDE-REPO-CANARY-9f2c'

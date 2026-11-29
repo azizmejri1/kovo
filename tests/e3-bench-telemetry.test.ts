@@ -42,7 +42,7 @@ import {
   disposeRunTokenTelemetry,
   recordProviderUsageTelemetry,
   recordToolResultSizeTelemetry,
-} from '../src/server/token-telemetry.ts'
+} from '../src/server/runtime/llm/token-telemetry.ts'
 
 function makeCell(overrides: Partial<MultihopCellMeta> = {}): MultihopCellMeta {
   const chainsTotal = overrides.chainsTotal ?? 4

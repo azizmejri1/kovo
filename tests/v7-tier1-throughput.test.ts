@@ -22,7 +22,7 @@ import {
   buildEarlyExitEvent,
   earlyExitDirectiveMessage,
   earlyExitEligible,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   computeCellAccounting,
   evaluateGates,

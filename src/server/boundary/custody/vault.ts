@@ -29,7 +29,7 @@ import {
   normalizeHostname,
   registrableApex,
 } from '../../public-suffix.ts'
-import { personas, projectAssets } from '../../schema.ts'
+import { personas, projectAssets } from '../../storage/schema.ts'
 import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
 import type { Store } from '../../store.ts'
 

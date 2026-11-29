@@ -19,22 +19,22 @@ import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   PHASE0_MAX_CODE_SLICES,
   attachCodeSlicesToPhase0Hypotheses,
   extractRepoProgramGraph,
   rankAndClusterAstRoutes,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import type { CodeSliceHypothesis } from '../src/server/phase0-recon.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import type { CodeSliceHypothesis } from '../src/server/discovery/providers/phase0-recon.ts'
 import type {
   CodeToRuntimeHypothesis,
   ProgramGraph,
   ProgramNode,
   ProgramRoute,
-} from '../src/server/program-graph.ts'
+} from '../src/server/discovery/graph/program-graph.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

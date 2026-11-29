@@ -12,15 +12,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'node:test'
 
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   OobProfileError,
   OobRelay,
   assertPublicProfileStartable,
   ipInAllowlist,
   resolveOobRelayProfile,
-} from '../src/server/oob-relay.ts'
-import type { OobDnsAnswer, OobDnsProvider, OobRejection } from '../src/server/oob-relay.ts'
+} from '../src/server/storage/oob-relay.ts'
+import type { OobDnsAnswer, OobDnsProvider, OobRejection } from '../src/server/storage/oob-relay.ts'
 
 class FakeClock {
   value = 1_700_000_000_000

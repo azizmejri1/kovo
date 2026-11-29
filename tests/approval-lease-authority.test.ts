@@ -45,7 +45,7 @@ import {
   authorizeStateChange,
   buildApprovalRequestFacts,
   evaluateTier3Approval,
-} from '../src/server/approval-judge.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
 import {
   buildWorkerApprovalRequestFacts,
   resolveAutoApprovalDecidedBy,

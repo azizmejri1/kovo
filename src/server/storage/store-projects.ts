@@ -21,9 +21,9 @@ import type {
   newProject,
   projectAsset,
 } from '../../domain.ts'
-import { parseDnsInventory } from '../../passive-dns.ts'
-import { operatorConfirmedFindingPredicateSql } from '../finding-codec.ts'
-import { deletePersonaCredentialFiles } from '../persona-vault.ts'
+import { parseDnsInventory } from '../../shared/passive-dns.ts'
+import { operatorConfirmedFindingPredicateSql } from '../core/dedup/finding-codec.ts'
+import { deletePersonaCredentialFiles } from '../boundary/custody/vault.ts'
 import { redact } from '../redact.ts'
 import { deriveRunActivity } from '../run-status.ts'
 import * as tables from './schema.ts'

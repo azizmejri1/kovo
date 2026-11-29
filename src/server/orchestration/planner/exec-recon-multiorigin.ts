@@ -1,5 +1,5 @@
 import type { ThreatModelSummary } from '../../../domain.ts'
-import type { HostTier } from '../../agent-session.ts'
+import type { HostTier } from '../../runtime/agent/agent-session.ts'
 import type { ChainStep, Run, Store } from '../../store.ts'
 
 export interface Wave1OriginFallbackEndpoint {

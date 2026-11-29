@@ -18,10 +18,10 @@ import {
   writeRealisticCellLedgerRow,
 } from '../scripts/benchmark-realistic.ts'
 import { loadPersonaFile } from '../scripts/cli.ts'
-import { buildCompositeVerifyOptionsFromGrant, type AgentScriptProofResult } from '../src/server/agent-script-proof.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { buildCompositeVerifyOptionsFromGrant, type AgentScriptProofResult } from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { CapabilityLedger } from '../src/server/capability-ledger.ts'
-import { syncVerifyArtifactsToLedger } from '../src/server/exec-verify.ts'
+import { syncVerifyArtifactsToLedger } from '../src/server/verify/inline/exec-verify.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -29,8 +29,8 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { personaPicks, type EnginePersona } from '../src/server/deterministic-engine.ts'
-import { floorActorFor } from '../src/server/floor-recipe-engine.ts'
+import { personaPicks, type EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
+import { floorActorFor } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import {
   actorFromPersona,
@@ -48,11 +48,11 @@ import {
   resolveRunPersonas,
   updateBrowserSessionPersona,
   updateProjectPersona,
-} from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
 import { STORE_SCHEMA_VERSION, Store } from '../src/server/store.ts'
 import { hydrateV8OracleInput, resolveEntryIdentity } from '../src/server/v8-oracle-hydrate.ts'
 import { TranscriptStore, evaluateClaims } from '../src/server/verify-claims.ts'
-import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify-rpc.ts'
+import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
@@ -556,14 +556,14 @@ test('R3-19: monotone AST ratchet enforces ZERO direct parseRoleLabel() calls ou
   )
   // Every R3-19 kernel file (including exec-verify & agent-script-proof) must have 0 direct parseRoleLabel() calls.
   for (const migrated of [
-    'src/server/verify-rpc.ts',
+    resolveCanonicalPath('src/server/verify-rpc.ts', loadRepoMoveLedger(REPO_ROOT)),
     'src/server/verify-claims.ts',
     'src/server/v8-oracle-hydrate.ts',
     'src/server/host-fact-log.ts',
     'src/server/composite-receipt.ts',
     resolveCanonicalPath('src/server/floor-recipe-engine.ts', loadRepoMoveLedger(REPO_ROOT)),
     resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(REPO_ROOT)),
-    'src/server/agent-script-proof.ts',
+    resolveCanonicalPath('src/server/agent-script-proof.ts', loadRepoMoveLedger(REPO_ROOT)),
   ]) {
     assert.equal(actualCounts[migrated] ?? 0, 0, `${migrated} must route through resolvePersonaIdentity (0 direct parseRoleLabel calls)`)
   }

@@ -11,14 +11,14 @@ import {
   codeAuditSuspectLocationKey,
   dedupeCodeAuditSuspects,
   toChainStepInputs,
-} from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/audit/semantic-audit.ts'
 import type {
   CallGraphIndex,
   CallGraphNode,
   ProjectSecuritySpec,
   SemanticAuditSuspect,
-} from '../src/server/semantic-audit.ts'
-import type { CodeAuditSuspectData } from '../src/server/agent-session.ts'
+} from '../src/server/discovery/audit/semantic-audit.ts'
+import type { CodeAuditSuspectData } from '../src/server/runtime/agent/agent-session.ts'
 import type { Run } from '../src/server/store.ts'
 import { buildCallGraphFromFiles } from '../worker/analyzers.ts'
 

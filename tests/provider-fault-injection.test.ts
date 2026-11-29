@@ -26,29 +26,29 @@ import assert from 'node:assert/strict'
 import { eq } from 'drizzle-orm'
 import { test } from 'node:test'
 
-import { evaluateTier3Approval, createSafetyJudgeLlmCall } from '../src/server/approval-judge.ts'
+import { evaluateTier3Approval, createSafetyJudgeLlmCall } from '../src/server/boundary/transport/approval-judge.ts'
 import {
   classifyWorkerErrorToStepStatus,
   evaluateTransientProviderRetry,
   normalizeDispatchStopReason,
   resolveAssignmentBudget,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   privateModelProfiles,
   recordProfileFailure,
   saveModelProfile,
   type ResolvedModelProfile,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import {
   ProviderFailureError,
   QuotaExhaustedError,
   classifyProviderFailure,
   evaluateRoleProviderCircuit,
   providerPool,
-} from '../src/server/provider.ts'
-import { events } from '../src/server/schema.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/llm/provider.ts'
+import { events } from '../src/server/storage/schema.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

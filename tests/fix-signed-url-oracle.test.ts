@@ -9,11 +9,11 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { RequestBroker, type BrokerHttpRequest, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type BrokerHttpRequest, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { buildAgentScriptReceipt, buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
-import type { ScopedBrowser } from '../src/server/scoped-browser.ts'
+import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { Store } from '../src/server/store.ts'
 import { defaultTerminalOracleRegistry } from '../src/server/terminal-oracle-registry.ts'
 import {
@@ -22,13 +22,13 @@ import {
   VerifyRpcServer,
   createLocalAttemptFactory,
   verifyScript,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { assessSignedUrlMintDifferential } from '../src/server/kernel/support/signed-url-mint.ts'
 import {
   parseVerifyAuthMutation,
   unregisterScopedBrowserForRun,
-} from '../src/server/verify-support.ts'
+} from '../src/server/verify/script/verify-support.ts'
 import type { VerifyClaim } from '../src/server/verify-claims.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -771,6 +771,6 @@ test('P0 #2 E2E dual-attempt verifyScript: kovo_verify ctx.prove_signed_url_mint
 })
 
 test('Static hygiene: src/server/verify-rpc.ts stays <= 2300 LOC', () => {
-  const lines = readFileSync(join(REPO_ROOT, 'src/server/verify-rpc.ts'), 'utf8').split('\n').length
-  assert.ok(lines <= 2300, `src/server/verify-rpc.ts exceeded 2300 LOC cap (got ${lines})`)
+  const lines = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8').split('\n').length
+  assert.ok(lines <= 2300, `src/server/verify/rpc/verify-rpc.ts exceeded 2300 LOC cap (got ${lines})`)
 })

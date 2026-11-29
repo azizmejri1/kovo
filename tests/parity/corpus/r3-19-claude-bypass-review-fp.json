@@ -10,7 +10,7 @@
       "src/server/v8-oracle-hydrate.ts",
       "src/server/host-fact-log.ts",
       "src/server/composite-receipt.ts",
-      "src/server/floor-recipe-engine.ts"
+      "src/server/kernel/floor/engine-verdicts.ts"
     ],
     "classes": ["bola", "idor", "authorization", "dual_tenant_abac"]
   },

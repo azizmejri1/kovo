@@ -33,17 +33,17 @@ import {
   kovoVerifyPromptHint,
   workerInvestigationPrompt,
   workerSessionInstructions,
-} from '../src/server/agent-prompts.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   CODE_AUDIT_WAVE1_MAX_STEPS,
   convertCodeAuditSuspectsToChainSteps,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
   loadSkill,
   selectPreInjectionSkills,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'

@@ -13,8 +13,8 @@ import {
   normalizeDynamic,
 } from '../src/server/verify-claims.ts'
 import type { VerifyClaim, VerifyClaimCheck } from '../src/server/verify-claims.ts'
-import { verifyScript } from '../src/server/verify-runner.ts'
-import type { AttemptExecution, VerifyAttemptSession } from '../src/server/verify-runner.ts'
+import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
+import type { AttemptExecution, VerifyAttemptSession } from '../src/server/verify/script/verify-runner.ts'
 
 function recordHttp(
   store: TranscriptStore,

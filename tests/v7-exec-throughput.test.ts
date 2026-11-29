@@ -20,8 +20,8 @@ import {
   selectUncoveredHighRiskEndpoints,
 } from '../src/server/execution.ts'
 import type { DispatchLaneStep } from '../src/server/execution.ts'
-import { privateModelProfiles, saveModelProfile } from '../src/server/model-settings.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   makeStore,
   setupApprovedRun,

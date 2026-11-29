@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import test from 'node:test'
-import * as approvalJudge from '../src/server/approval-judge.ts'
+import * as approvalJudge from '../src/server/boundary/transport/approval-judge.ts'
 import * as approvalPattern from '../src/server/approval-pattern.ts'
-import * as dedupe from '../src/server/dedupe.ts'
-import * as findingFingerprint from '../src/server/finding-fingerprint.ts'
+import * as dedupe from '../src/server/core/dedup/dedupe.ts'
+import * as findingFingerprint from '../src/server/core/dedup/finding-fingerprint.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SRC_DIR = join(REPO_ROOT, 'src')

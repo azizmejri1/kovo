@@ -24,7 +24,7 @@ import {
   harvestTolerantOpenApiOperations,
   ingestDeclaredApiSurface,
   listEndpointsPaged,
-} from '../src/server/phase0-recon.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
 import { Store } from '../src/server/store.ts'
 
 const ORIGIN = 'https://v7.example'

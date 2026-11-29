@@ -51,17 +51,17 @@ export const PRE_R3_07_EMPTY_CATCH_TOTAL = 188
  */
 export const BASELINE_EMPTY_CATCH_BY_FILE: Readonly<Record<string, number>> = Object.freeze({
   'src/server/assignment-claim.ts': 0,
-  'src/server/exec-board.ts': 11,
-  'src/server/exec-brokered-transport.ts': 2,
-  'src/server/exec-dispatch.ts': 10,
-  'src/server/exec-exchange.ts': 0,
-  'src/server/exec-floor-lane.ts': 10,
-  'src/server/exec-recon-planner.ts': 48,
-  'src/server/exec-verify.ts': 9,
-  'src/server/exec-worker-runner.ts': 2,
+  'src/server/boundary/transport/exec-brokered-transport.ts': 2,
   'src/server/execution.ts': 63,
+  'src/server/orchestration/assignments/exec-dispatch.ts': 10,
+  'src/server/orchestration/assignments/exec-floor-lane.ts': 10,
+  'src/server/orchestration/assignments/exec-worker-runner.ts': 2,
+  'src/server/orchestration/exec-exchange.ts': 0,
+  'src/server/orchestration/frontier/exec-board.ts': 11,
+  'src/server/orchestration/planner/exec-recon-planner.ts': 48,
   'src/server/run-actor.ts': 23,
   'src/server/run-disposers.ts': 0,
+  'src/server/verify/inline/exec-verify.ts': 9,
 })
 
 export const BASELINE_EMPTY_CATCH_TOTAL = Object.values(BASELINE_EMPTY_CATCH_BY_FILE).reduce((sum, n) => sum + n, 0)
@@ -284,7 +284,7 @@ export interface ClaimDisciplineResult {
  */
 export function runClaimDisciplineCheck(
   rootDir = resolve(join(fileURLToPath(import.meta.url), '../..')),
-  files: readonly string[] = ['src/server/execution.ts', 'src/server/store-runs.ts'],
+  files: readonly string[] = ['src/server/execution.ts', 'src/server/storage/repos/runs.ts'],
 ): ClaimDisciplineResult {
   const violations: ClaimDisciplineViolation[] = []
   // W2-D: follow the move ledger so a D3=A `export *` shim never turns this guard vacuous.

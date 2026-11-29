@@ -13,13 +13,13 @@ import {
   BrokerCircuitOpen,
   BrokerDenied,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import {
   resolveTransportConfig,
   TransportConfigError,
   WebSocketSession,
-} from '../src/server/transport.ts'
+} from '../src/server/boundary/transport/transport.ts'
 
 // ============================================================================
 // v6 Phase 3 Layer-1 transport

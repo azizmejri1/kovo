@@ -1,5 +1,5 @@
 import type { ProviderSettings, RoleAffinity, ThinkingLevel } from '../../../domain.ts'
-import { createEgressSanitizer, redactSecrets } from '../../egress-sanitizer.ts'
+import { createEgressSanitizer, redactSecrets } from '../../boundary/egress/sanitizer.ts'
 import {
   DEFAULT_NO_TOKEN_WATCHDOG_MS,
   MEDIUM_THINKING_NO_TOKEN_WATCHDOG_MS,

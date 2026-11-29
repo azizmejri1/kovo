@@ -17,9 +17,9 @@ import type {
   GithubAppInstallationSummary as ServerGithubAppInstallationSummary,
   GithubAuthKind as ServerGithubAuthKind,
   GithubPatKind as ServerGithubPatKind,
-} from '../src/server/github-connector.ts'
-import type { ProjectMountedRepo as ServerProjectMountedRepo } from '../src/server/github-repo-sync.ts'
-import type { RunsRepository } from '../src/server/store-runs.ts'
+} from '../src/server/remediation/github-connector.ts'
+import type { ProjectMountedRepo as ServerProjectMountedRepo } from '../src/server/remediation/github-repo-sync.ts'
+import type { RunsRepository } from '../src/server/storage/repos/runs.ts'
 import type * as ServerWorkerSession from '../src/server/worker-session-reader.ts'
 import * as serverCurlParse from '../src/server/curl-parse.ts'
 import * as serverRunStatus from '../src/server/run-status.ts'

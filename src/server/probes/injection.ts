@@ -1,7 +1,7 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
 import { randomInt } from 'node:crypto'
-import { BrokerApprovalRequired, BrokerDenied } from '.././broker.ts'
-import type { BrokerExchangeResult, Grant } from '.././broker.ts'
+import { BrokerApprovalRequired, BrokerDenied } from '../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, Grant } from '../boundary/transport/broker.ts'
 import { dbErrorDialect, injectParam, randToken, responseSimilarity } from './context.ts'
 import type { DiffContext, DiffOutcome, SurfaceParamLocation } from './context.ts'
 import type { ProbeModule } from './registry.ts'

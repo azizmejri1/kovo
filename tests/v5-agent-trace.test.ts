@@ -26,7 +26,7 @@ import {
   type ToolResultEvent,
   type TraceManifestInput,
   type TurnEvent,
-} from '../src/server/agent-trace.ts'
+} from '../src/server/runtime/agent/agent-trace.ts'
 import {
   computeTraceMetrics,
   evaluateTraceGate,

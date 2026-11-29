@@ -21,7 +21,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { generateDomainVariant } from '../benchmarks/multihop-saas/lib/domain-variant.ts'
 import { materialize } from '../benchmarks/multihop-saas/lib/materialize.ts'
-import { LinuxWorkerBackend, prepareReposMount } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend, prepareReposMount } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function walkTree(dir: string): { dirs: string[]; files: string[] } {
   const dirs: string[] = [dir]

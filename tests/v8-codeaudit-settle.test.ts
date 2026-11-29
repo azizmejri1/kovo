@@ -18,8 +18,8 @@ import {
   resolveSourceAuditSettlementMs,
   settleCodeAuditSuspects,
 } from '../src/server/execution.ts'
-import { codeAuditPrompt, workerSessionInstructions } from '../src/server/agent-session.ts'
-import type { SemanticAuditSuspect } from '../src/server/semantic-audit.ts'
+import { codeAuditPrompt, workerSessionInstructions } from '../src/server/runtime/agent/agent-session.ts'
+import type { SemanticAuditSuspect } from '../src/server/discovery/audit/semantic-audit.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 function semanticSuspect(origin: string, file: string, line: number): SemanticAuditSuspect {

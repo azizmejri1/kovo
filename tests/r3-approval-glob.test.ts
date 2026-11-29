@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { newRun, runCommand } from '../src/domain.ts'
-import { authorizeStateChange } from '../src/server/approval-judge.ts'
+import { authorizeStateChange } from '../src/server/boundary/transport/approval-judge.ts'
 import {
   hasApprovalPathGlobMetacharacters,
   inspectApprovalPathGlobs,

@@ -1,5 +1,5 @@
-import { runAgentSession } from './agent-session.ts'
-import type { IntentCompletion, KovoVerifyArgs, WorkerToolHandlers } from './agent-prompts.ts'
+import { runAgentSession } from './runtime/agent/agent-session.ts'
+import type { IntentCompletion, KovoVerifyArgs, WorkerToolHandlers } from './runtime/agent/agent-prompts.ts'
 import { redact } from './redact.ts'
 
 export const DEFAULT_PROOF_WRITER_MAX_TURNS = 6

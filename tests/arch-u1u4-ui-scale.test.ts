@@ -17,13 +17,13 @@ import {
 import { computeServerScopeRanking } from '../src/server/app/rpc/scope-ranking.ts'
 import { buildRunModel, isApprovalExpired } from '../src/components/run/model.ts'
 import type { Approval, Detail, QueueItem, QueueSection, RunEvent } from '../src/components/run/model.ts'
-import * as tables from '../src/server/schema.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   autoAdmitAnchorForOrigin,
   matchesAutoAdmitAnchor,
   rankScopeAssets,
-} from '../src/server/subdomain-discovery.ts'
+} from '../src/server/discovery/surface/subdomain-discovery.ts'
 
 const SERVER_PROJECTION_DEPS = {
   rankScopeAssets,

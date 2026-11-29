@@ -20,7 +20,7 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { RequestBroker, type BrokerExchangeResult, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type BrokerExchangeResult, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   deriveSignedTerminalOrigin,
   signHostRecord,
@@ -30,18 +30,18 @@ import {
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import { resolveCompositeTerminalExchange } from '../src/server/composite-terminal.ts'
-import { inspectCompositeHostOrigin, type HostRecordedExchangeView } from '../src/server/exec-verify.ts'
+import { inspectCompositeHostOrigin, type HostRecordedExchangeView } from '../src/server/verify/inline/exec-verify.ts'
 import {
   RECEIPT_EXEMPT_HOST_SPEC_KINDS,
   buildReplayReceipt,
   classifyRetestHealth,
   isReceiptExemptHostSpec,
   retestPersistedRecipe,
-} from '../src/server/floor-recipe-engine.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { receiptCheckForResult } from '../src/server/kernel/floor/engine-verdicts.ts'
-import { cut3FloorRecipe, runCut3Recipe, type FloorRecipeExecution } from '../src/server/floor-recipes.ts'
+import { cut3FloorRecipe, runCut3Recipe, type FloorRecipeExecution } from '../src/server/verify/floor/floor-recipes.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
-import { buildCompositeVerifyOptionsFromGrant } from '../src/server/agent-script-proof.ts'
+import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
 import { serverBoundGrantTenant } from '../src/server/v8-oracle-families.ts'
 import { classifyBoundaryClaim, classifyImpactDescriptor, type BoundaryClass, type ImpactClass, type ImpactStep, type InjectionFamily, type RoleName } from '../src/server/oracle-invariants.ts'
 import {
@@ -59,7 +59,7 @@ import {
   type ReceiptTranscriptEntry,
   type ReceiptVerification,
 } from '../src/server/proof-receipt.ts'
-import { retestPersistedAgentScript, retestReplaySpec, verifyReplaySpec } from '../src/server/replay-verifier.ts'
+import { retestPersistedAgentScript, retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { assessDeclarativeRetestHealth, assessRetestHealth, type RetestFailureReason, type RetestHealthAssessment } from '../src/server/retest-health.ts'
 import {
   REGISTERED_V8_ORACLE_FAMILIES,
@@ -70,8 +70,8 @@ import {
 } from '../src/server/terminal-oracle-registry.ts'
 import type { V8OracleFamily } from '../src/server/v8-oracle-families.ts'
 import { TranscriptStore, evaluateClaims, type VerifyClaim } from '../src/server/verify-claims.ts'
-import { VERIFY_NONCE_HEADER, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_HEADER, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../src/server/verify-rpc.ts'
-import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/worker-backend.ts'
+import { VERIFY_NONCE_HEADER, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_HEADER, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../src/server/verify/rpc/verify-rpc.ts'
+import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'

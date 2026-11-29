@@ -12,7 +12,7 @@ import { fmtEventKind } from '../src/components/run/format.ts'
 import { buildRunModel, computeRunEnd, isApprovalExpired } from '../src/components/run/model.ts'
 import type { Detail, RunEvent } from '../src/components/run/model.ts'
 import { Execution } from '../src/server/execution.ts'
-import { messages as messagesTable } from '../src/server/schema.ts'
+import { messages as messagesTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

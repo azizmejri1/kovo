@@ -5,18 +5,18 @@ import type { AddressInfo } from 'node:net'
 import { createServer as createTcpServer } from 'node:net'
 import test from 'node:test'
 import { matchesApprovedEndpointPattern, normalizeApprovalPathPattern } from '../src/server/approval-pattern.ts'
-import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress, RawHttpResponse, Transport } from '../src/server/broker.ts'
-import { RequestAdmissionEngine, validateCallerHeaders } from '../src/server/request-admission.ts'
-import type { AdmissionGrant } from '../src/server/request-admission.ts'
-import { evaluateScopeRequest, isRouteDenylisted, routePatternForPath } from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress, RawHttpResponse, Transport } from '../src/server/boundary/transport/broker.ts'
+import { RequestAdmissionEngine, validateCallerHeaders } from '../src/server/boundary/transport/request-admission.ts'
+import type { AdmissionGrant } from '../src/server/boundary/transport/request-admission.ts'
+import { evaluateScopeRequest, isRouteDenylisted, routePatternForPath } from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import {
   createHttpTransport,
   resolveTransportConfig,
   TransportConfigError,
   WebSocketSession,
-} from '../src/server/transport.ts'
+} from '../src/server/boundary/transport/transport.ts'
 
 const APP_ORIGIN = 'https://app.example.test'
 const IDP_ORIGIN = 'https://idp.example.test'

@@ -35,17 +35,17 @@ import {
   FindingCodec,
   PROMOTED_FINDING_COLUMNS,
   type RawFindingRow,
-} from '../src/server/finding-codec.ts'
+} from '../src/server/core/dedup/finding-codec.ts'
 import {
   DEFAULT_OPERATIONS_RETENTION_MS,
   StorageMaintenanceController,
-} from '../src/server/storage-maintenance.ts'
+} from '../src/server/storage/storage-maintenance.ts'
 import {
   SchemaDowngradeError,
   STORE_SCHEMA_VERSION,
   runSqliteMigrations,
   type MigrationStep,
-} from '../src/server/store-session.ts'
+} from '../src/server/storage/store-session.ts'
 import { Store } from '../src/server/store.ts'
 
 const ORIGIN = 'https://maint.example.test'

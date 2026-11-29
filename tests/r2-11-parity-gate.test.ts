@@ -33,7 +33,7 @@ import {
   inspectCompositeHostOrigin,
   resolveCompositeTerminalExchange as execResolveCompositeTerminalExchange,
   type HostRecordedExchangeView,
-} from '../src/server/exec-verify.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const CHECK_CONTRACT_TS = join(REPO_ROOT, 'scripts/check-contract-change.ts')

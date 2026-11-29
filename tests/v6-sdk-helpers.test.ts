@@ -12,9 +12,9 @@ import type { ServerHttp2Stream } from 'node:http2'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   createLocalAttemptFactory,
   VerifyRpcServer,
@@ -22,9 +22,9 @@ import {
   VERIFY_RPC_CONTEXT_ENV,
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
-import type { VerifyCanaryBroker, VerifyClaim, VerifyOobPromotionView, VerifyOobSubscriptionView } from '../src/server/verify-rpc.ts'
+import type { VerifyCanaryBroker, VerifyClaim, VerifyOobPromotionView, VerifyOobSubscriptionView } from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 const SDK_DIR = join(dirname(fileURLToPath(import.meta.url)), '../worker/kovo_verify')
@@ -616,7 +616,7 @@ test('access-boundary helper confirms through verifyScript fresh-session double 
       }
     },
   })
-  const { verifyScript } = await import('../src/server/verify-rpc.ts')
+  const { verifyScript } = await import('../src/server/verify/rpc/verify-rpc.ts')
   const verdict = await verifyScript({
     candidate: {
       name: 'boundary-helper.ts',
@@ -657,7 +657,7 @@ test('packaged-helper failure names the exact missing role in the same verdict f
       }
     },
   })
-  const { verifyScript } = await import('../src/server/verify-rpc.ts')
+  const { verifyScript } = await import('../src/server/verify/rpc/verify-rpc.ts')
   const verdict = await verifyScript({
     candidate: {
       name: 'boundary-helper-gap.ts',

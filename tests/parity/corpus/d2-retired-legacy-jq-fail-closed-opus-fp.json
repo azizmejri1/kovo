@@ -6,11 +6,10 @@
   "description": "R3-05 independent cross-family review FP (claude-opus-5-5): Track D Cut 2 deletes the legacy jq assertion VM and routes sqli_boolean db_error_fingerprint signals into the typed injection_fingerprint recipe. When a backend emits the identical engine error on both the benign control and the probe, the typed injection_fingerprint recipe must reject on the benign_control guard, receiptCheckForResult and evaluateClaims must not confirm, and submitting the same evidence as a raw legacy http_chain spec without a typed recipe must fail closed as retired_legacy_spec_kind in verifyReplaySpec (and inconclusive, never fixed, in retestReplaySpec).",
   "covers": {
     "files": [
-      "src/server/replay-verifier.ts",
-      "src/server/floor-recipe-engine.ts",
-      "src/server/floor-recipes.ts",
-      "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/kernel/floor/recipe-verdicts.ts",
+      "src/server/oracle-invariants.ts",
       "src/server/verify-claims.ts"
     ],
     "classes": [

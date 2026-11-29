@@ -26,13 +26,13 @@ import {
   newRun,
   runCommand,
 } from '../src/domain.ts'
-import { StateChangeApprovalLedger, authorizeStateChange } from '../src/server/approval-judge.ts'
+import { StateChangeApprovalLedger, authorizeStateChange } from '../src/server/boundary/transport/approval-judge.ts'
 import {
   deriveOperatorPrefixPattern,
   matchesApprovedEndpointPattern,
   normalizeApprovalPathPattern,
 } from '../src/server/approval-pattern.ts'
-import { RequestAdmissionEngine } from '../src/server/request-admission.ts'
+import { RequestAdmissionEngine } from '../src/server/boundary/transport/request-admission.ts'
 import { Store } from '../src/server/store.ts'
 
 const ORIGIN = 'https://academy.dyad.sh'

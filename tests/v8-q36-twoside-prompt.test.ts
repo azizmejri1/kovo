@@ -33,14 +33,14 @@ import {
   kovoVerifyPromptHint,
   workerInvestigationPrompt,
   workerSessionInstructions,
-} from '../src/server/agent-prompts.ts'
-import * as execDispatch from '../src/server/exec-dispatch.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import * as execDispatch from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
   loadSkill,
   selectPreInjectionSkills,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)

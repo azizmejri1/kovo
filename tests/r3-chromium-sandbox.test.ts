@@ -13,12 +13,12 @@ import {
   launchPlaywrightChromium,
   type PlaywrightChromiumLaunchOptions,
   type PlaywrightFormBrowserLike,
-} from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildChromiumLaunchOptions,
   launchChromium,
   type PlaywrightBrowserLike,
-} from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
 
 describe('R3-H-6 Chromium sandbox enforcement', () => {
   test('default launch options in scoped-browser and persona-auth set chromiumSandbox: true without --no-sandbox', () => {

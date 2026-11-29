@@ -19,8 +19,8 @@ import {
   evaluateSubmissionDedupe,
   extractGraphqlRootField,
   extractSpecDedupeFields,
-} from '../src/server/dedupe.ts'
-import type { DedupeCandidate, ExistingFindingRef } from '../src/server/dedupe.ts'
+} from '../src/server/core/dedup/dedupe.ts'
+import type { DedupeCandidate, ExistingFindingRef } from '../src/server/core/dedup/dedupe.ts'
 import { Store } from '../src/server/store.ts'
 import { randomUUID } from 'node:crypto'
 

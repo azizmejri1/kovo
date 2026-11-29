@@ -7,8 +7,8 @@
       "hash": "100955c7d08a3e5a",
       "lines": 11,
       "files": [
-        "src/server/floor-recipe-engine.ts",
-        "src/server/verify-support.ts"
+        "src/server/verify/floor/floor-recipe-engine.ts",
+        "src/server/verify/script/verify-support.ts"
       ],
       "sampleNames": [
         "<anonymous>"
@@ -41,8 +41,8 @@
       "hash": "2585947eeae909a9",
       "lines": 6,
       "files": [
-        "src/server/container-supervisor.ts",
-        "src/server/worker-backend.ts"
+        "src/server/runtime/sandbox/container-supervisor.ts",
+        "src/server/runtime/sandbox/worker-backend.ts"
       ],
       "sampleNames": [
         "normalizeDockerLabel",
@@ -53,7 +53,7 @@
       "hash": "3320698f0224e5d0",
       "lines": 12,
       "files": [
-        "src/server/canary-broker.ts",
+        "src/server/boundary/transport/canary-broker.ts",
         "src/server/storage/oob-relay.ts"
       ],
       "sampleNames": [
@@ -64,8 +64,8 @@
       "hash": "3a68cbf432ca8f36",
       "lines": 7,
       "files": [
-        "src/server/floor-recipes.ts",
-        "src/server/proof-receipt.ts"
+        "src/server/proof-receipt.ts",
+        "src/server/verify/floor/floor-recipes.ts"
       ],
       "sampleNames": [
         "headerValue"
@@ -75,8 +75,8 @@
       "hash": "45dbff1a65c87b6e",
       "lines": 7,
       "files": [
-        "src/server/broker.ts",
-        "src/server/verify-rpc.ts"
+        "src/server/boundary/transport/broker.ts",
+        "src/server/verify/rpc/verify-rpc.ts"
       ],
       "sampleNames": [
         "setHeaderCI",
@@ -87,8 +87,8 @@
       "hash": "55bdeb6d6c80302c",
       "lines": 41,
       "files": [
-        "src/server/request-admission.ts",
-        "src/server/scope-policy.ts"
+        "src/server/boundary/transport/request-admission.ts",
+        "src/server/core/scope/policy.ts"
       ],
       "sampleNames": [
         "parseString"
@@ -98,8 +98,8 @@
       "hash": "59dcba335d191ea8",
       "lines": 7,
       "files": [
-        "src/server/agent-session.ts",
-        "src/server/untrusted-compute-pool.ts"
+        "src/server/runtime/agent/agent-session.ts",
+        "src/server/runtime/sandbox/untrusted-compute-pool.ts"
       ],
       "sampleNames": [
         "isBinaryBuffer",
@@ -110,8 +110,8 @@
       "hash": "662fdf0b7c39b6f1",
       "lines": 14,
       "files": [
-        "src/server/floor-recipe-engine.ts",
-        "src/server/verify-support.ts"
+        "src/server/verify/floor/floor-recipe-engine.ts",
+        "src/server/verify/script/verify-support.ts"
       ],
       "sampleNames": [
         "runnerSleepAbortable",
@@ -122,7 +122,7 @@
       "hash": "6b8fac33c13cca6b",
       "lines": 9,
       "files": [
-        "src/server/phase0-recon.ts",
+        "src/server/discovery/providers/phase0-recon.ts",
         "src/server/static-workspace-snapshot.ts"
       ],
       "sampleNames": [
@@ -144,8 +144,8 @@
       "hash": "70196eb4881e3493",
       "lines": 8,
       "files": [
-        "src/server/container-supervisor.ts",
-        "src/server/worker-backend.ts"
+        "src/server/runtime/sandbox/container-supervisor.ts",
+        "src/server/runtime/sandbox/worker-backend.ts"
       ],
       "sampleNames": [
         "currentPidNamespace",
@@ -180,7 +180,7 @@
       "lines": 7,
       "files": [
         "src/server/approval-pattern.ts",
-        "src/server/subdomain-discovery.ts"
+        "src/server/discovery/surface/subdomain-discovery.ts"
       ],
       "sampleNames": [
         "canonicalOriginKey",
@@ -191,9 +191,9 @@
       "hash": "8b099474ab8acef0",
       "lines": 11,
       "files": [
-        "src/server/floor-recipe-engine.ts",
-        "src/server/request-admission.ts",
-        "src/server/scoped-browser.ts"
+        "src/server/boundary/browser/scoped-browser.ts",
+        "src/server/boundary/transport/request-admission.ts",
+        "src/server/verify/floor/floor-recipe-engine.ts"
       ],
       "sampleNames": [
         "hasDestructiveContent",
@@ -205,7 +205,7 @@
       "lines": 6,
       "files": [
         "src/server/report-export.ts",
-        "src/server/store-runs.ts"
+        "src/server/storage/repos/runs.ts"
       ],
       "sampleNames": [
         "<anonymous>"
@@ -215,8 +215,8 @@
       "hash": "ab49d438cd3146f1",
       "lines": 7,
       "files": [
-        "src/server/broker.ts",
-        "src/server/scoped-browser.ts"
+        "src/server/boundary/browser/scoped-browser.ts",
+        "src/server/boundary/transport/broker.ts"
       ],
       "sampleNames": [
         "collectSecrets"
@@ -226,8 +226,8 @@
       "hash": "ba71bf980880af8c",
       "lines": 11,
       "files": [
-        "src/server/derived-custody.ts",
-        "src/server/egress-sanitizer.ts"
+        "src/server/boundary/custody/derived.ts",
+        "src/server/boundary/egress/sanitizer.ts"
       ],
       "sampleNames": [
         "shannonEntropyBitsPerChar",
@@ -238,7 +238,7 @@
       "hash": "cb2bf062c99af43a",
       "lines": 7,
       "files": [
-        "src/server/dedupe.ts",
+        "src/server/core/dedup/dedupe.ts",
         "src/server/resource-harvest.ts"
       ],
       "sampleNames": [
@@ -261,8 +261,8 @@
       "hash": "d387f9d183d360e7",
       "lines": 7,
       "files": [
-        "src/server/request-admission.ts",
-        "src/server/scope-policy.ts"
+        "src/server/boundary/transport/request-admission.ts",
+        "src/server/core/scope/policy.ts"
       ],
       "sampleNames": [
         "skipWs"
@@ -272,9 +272,9 @@
       "hash": "dcf85f1d1505dfba",
       "lines": 8,
       "files": [
-        "src/server/broker.ts",
-        "src/server/finding-fingerprint.ts",
-        "src/server/route-template.ts"
+        "src/server/boundary/transport/broker.ts",
+        "src/server/core/dedup/finding-fingerprint.ts",
+        "src/server/core/url/route-template.ts"
       ],
       "sampleNames": [
         "decodeCsrfValue",
@@ -297,7 +297,7 @@
       "hash": "f7b5da0f73a7835d",
       "lines": 7,
       "files": [
-        "src/server/egress-sanitizer.ts",
+        "src/server/boundary/egress/sanitizer.ts",
         "src/server/redact.ts"
       ],
       "sampleNames": [
@@ -309,8 +309,8 @@
       "hash": "fb8f8fef78378538",
       "lines": 12,
       "files": [
-        "src/server/container-supervisor.ts",
-        "src/server/worker-backend.ts"
+        "src/server/runtime/sandbox/container-supervisor.ts",
+        "src/server/runtime/sandbox/worker-backend.ts"
       ],
       "sampleNames": [
         "readProcStartTicks",

@@ -22,10 +22,10 @@ import {
   BrokerCircuitOpen,
   EXTERNAL_ORIGIN_MAX_IN_FLIGHT,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { BrokerLoadEvent, Grant } from '../src/server/broker.ts'
-import type { SecondOrderStore } from '../src/server/canary-broker.ts'
-import { RequestAdmissionEngine } from '../src/server/request-admission.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { BrokerLoadEvent, Grant } from '../src/server/boundary/transport/broker.ts'
+import type { SecondOrderStore } from '../src/server/boundary/transport/canary-broker.ts'
+import { RequestAdmissionEngine } from '../src/server/boundary/transport/request-admission.ts'
 import {
   classifyTargetClass,
   classifyTargetLoadStatus,

@@ -27,40 +27,40 @@ import {
   BrokerApprovalRequired,
   BrokerDenied,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/broker.ts'
-import type { SecondOrderStore } from '../src/server/canary-broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/boundary/transport/broker.ts'
+import type { SecondOrderStore } from '../src/server/boundary/transport/canary-broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   brokerFloorRecipeDeps,
   floorRecipe,
   runFloorRecipe,
-} from '../src/server/floor-recipes.ts'
+} from '../src/server/verify/floor/floor-recipes.ts'
 import type {
   FloorRestoreDegradationEvent,
   PersistedMutationArgs,
-} from '../src/server/floor-recipes.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/verify/floor/floor-recipes.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { registerRunDisposer, runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { RunAsyncPollBudgetLedger } from '../src/server/run-safety-budgets.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import { Store } from '../src/server/store.ts'
 import {
   getRunTokenTelemetrySummary,
   hasRunTokenTelemetry,
   recordProviderUsageTelemetry,
-} from '../src/server/token-telemetry.ts'
+} from '../src/server/runtime/llm/token-telemetry.ts'
 import {
   getKovoVerifyAliasUsage,
   recordKovoVerifyAliasUsage,
-} from '../src/server/verify-runner.ts'
+} from '../src/server/verify/script/verify-runner.ts'
 import {
   consumeRunAsyncPollAttemptBudget,
   consumeRunAsyncPollCallBudget,
   getRunAsyncPollBudgetUsage,
   resetRunAsyncPollBudgets,
-} from '../src/server/verify-support.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+} from '../src/server/verify/script/verify-support.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { scanRunScopedState } from '../scripts/check-run-scoped-state.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 

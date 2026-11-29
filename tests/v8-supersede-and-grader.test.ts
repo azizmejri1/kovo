@@ -26,10 +26,10 @@ import type { ChainEvaluation, HopDropReason, OracleExport } from '../benchmarks
 import { extractCompositeReceipts } from '../scripts/benchmark-multihop.ts'
 import { translateFindings } from '../scripts/benchmark-realistic.ts'
 import type { Finding } from '../src/domain.ts'
-import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/agent-script-proof.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import type { AgentScriptProofResult, V8CompositeProofBundle } from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
-import { findings } from '../src/server/schema.ts'
+import { findings } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

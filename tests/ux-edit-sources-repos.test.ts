@@ -18,8 +18,8 @@ import {
   listProjectMountedRepos,
   projectReposDir,
   unlinkProjectMountedRepo,
-} from '../src/server/github-repo-sync.ts'
-import * as tables from '../src/server/schema.ts'
+} from '../src/server/remediation/github-repo-sync.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

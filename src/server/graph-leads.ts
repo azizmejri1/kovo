@@ -5,12 +5,12 @@
  * hypothesis family onto the engine `det_lead` probe namespace and builds the fact payload.
  * Dedupe, caps and step creation stay in the lane (`queueDetLeadUpgradeSteps`).
  */
-import { renderCodeDataflowSlice } from './program-graph.ts'
+import { renderCodeDataflowSlice } from './discovery/graph/program-graph.ts'
 import type {
   CodeDataflowSlice,
   CodeSliceGuardDiff,
   CodeToRuntimeHypothesis,
-} from './program-graph.ts'
+} from './discovery/graph/program-graph.ts'
 import type { Assignment, Run } from './store.ts'
 
 /**

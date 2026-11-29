@@ -30,8 +30,8 @@ import {
   specSubmissionRequiredFor,
   replaySpecRouteSteps,
   type SpecRouteEvidence,
-} from '../src/server/agent-session.ts'
-import { renderSettlementSpecDirective } from '../src/server/assignment-brief.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import { renderSettlementSpecDirective } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   buildFalsePositiveEvidence,
   withFalsePositiveEvidence,

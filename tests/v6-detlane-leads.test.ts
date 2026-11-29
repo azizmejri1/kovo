@@ -14,8 +14,8 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   bogusIdControlOutcome,
   deriveLeadEvidence,
@@ -24,7 +24,7 @@ import {
   missingEvidenceCode,
   runDeterministicEngine,
   selectEngineLeads,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type {
   DeterministicEngineInput,
   EngineHypothesis,
@@ -33,13 +33,13 @@ import type {
   EngineEndpoint,
   EnginePersona,
   RejectedSpecEvidence,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type { DifferentialResult } from '../src/server/surface-engine.ts'
 import {
   detLeadEvidenceFactFields,
   leadEvidenceRiskBonus,
 } from '../src/server/graph-leads.ts'
-import { detLeadsFromParentFacts } from '../src/server/agent-session.ts'
+import { detLeadsFromParentFacts } from '../src/server/runtime/agent/agent-session.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

@@ -17,7 +17,7 @@ import {
   diffSqlTimeDifferential,
   medianAbsoluteDeviation,
 } from '../src/server/probes/injection.ts'
-import type { BrokerExchangeResult, Grant } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, Grant } from '../src/server/boundary/transport/broker.ts'
 import type { DiffContext } from '../src/server/probes/context.ts'
 
 /** Deterministic PRNG so jittered samples are reproducible. */

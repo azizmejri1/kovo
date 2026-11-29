@@ -19,8 +19,8 @@ import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-al
 
 import { TranscriptStore, causalFingerprints } from '../src/server/verify-claims.ts'
 import type { VerifyClaimCheck } from '../src/server/verify-claims.ts'
-import { verifyScript } from '../src/server/verify-runner.ts'
-import type { AttemptExecution, VerifyAttemptSession } from '../src/server/verify-runner.ts'
+import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
+import type { AttemptExecution, VerifyAttemptSession } from '../src/server/verify/script/verify-runner.ts'
 
 function recordHttp(
   store: TranscriptStore,

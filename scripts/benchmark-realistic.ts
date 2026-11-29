@@ -48,21 +48,21 @@ import { assertLocalLabAllowed } from '../benchmarks/realistic-bench/lib/safety.
 import { endpointMatches } from '../benchmarks/realistic-bench/grader/match.ts'
 import { isLocalModelEnvEnabled, maxRpsPerOriginCeiling } from '../src/domain.ts'
 import type { EndpointSource, Finding, ParamLocation, PersonaPrivilege } from '../src/domain.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { resolveOobCallbackPorts, defaultWorkerConcurrency, resolveWorkerConcurrency, MAX_RUN_WORKER_CONCURRENCY } from './benchmark-env.ts'
 import {
   DEFAULT_AGENT_REQUEST_BUDGET,
   DEFAULT_FLOOR_REQUEST_BUDGET,
   Execution,
 } from '../src/server/execution.ts'
-import { projectReposDir } from '../src/server/github-connector.ts'
-import { inspectModelProfileLoad, privateModelProfiles } from '../src/server/model-settings.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import { projectReposDir } from '../src/server/remediation/github-connector.ts'
+import { inspectModelProfileLoad, privateModelProfiles } from '../src/server/runtime/llm/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { normalizeRole } from '../src/server/oracle-invariants.ts'
-import { createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
+import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
 import { redact, redactJsonValue } from '../src/server/redact.ts'
-import { normalizeEndpointTemplate } from '../src/server/dedupe.ts'
+import { normalizeEndpointTemplate } from '../src/server/core/dedup/dedupe.ts'
 import { Store } from '../src/server/store.ts'
 import type { EndpointRow } from '../src/server/store.ts'
 import {
@@ -82,7 +82,7 @@ import type {
 } from '../src/server/run-snapshot.ts'
 import { resolveWorkerImageRef, selectVerifierBackend } from './benchmark-backend.ts'
 import type { VerifierBackendKind, WorkerImageIdentity } from './benchmark-backend.ts'
-import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify-rpc.ts'
+import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   DEFAULT_LEDGER_PATH,
   appendPerRunLedgerRow,
@@ -96,8 +96,8 @@ import {
   type ObservedEffectiveConfig,
 } from './bench-ledger.ts'
 import { buildLedgerRow } from './score-primitives.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 // ---------------------------------------------------------------------------------------------
 // CLI

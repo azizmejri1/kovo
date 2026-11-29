@@ -22,7 +22,7 @@ import {
   clampSearchLimit,
   compactSearchExchangeRow,
   compactSearchFactRow,
-} from '../src/server/exec-worker-runner.ts'
+} from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { Store } from '../src/server/store.ts'
 
 const ORIGIN_A = 'https://app.example.test'

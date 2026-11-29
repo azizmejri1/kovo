@@ -9,8 +9,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   buildProbeRequest,
   cleanupStagedEntities,
@@ -20,10 +20,10 @@ import {
   stagingProbeTag,
   tagStagingEntityBody,
   tagStagingEntityForm,
-} from '../src/server/deterministic-engine.ts'
-import type { EngineHypothesis } from '../src/server/deterministic-engine.ts'
-import { evaluateScopeRequest, tenantTagForRun } from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
+import type { EngineHypothesis } from '../src/server/discovery/detectors/deterministic-engine.ts'
+import { evaluateScopeRequest, tenantTagForRun } from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 
 const origin = 'https://staging.example.com'
 const runId = 'run-stag-1'

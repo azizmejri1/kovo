@@ -11,8 +11,8 @@ import {
   type ActorIdentity,
   type ImpactStep,
 } from '../src/server/oracle-invariants.ts'
-import { personaPicks, type EnginePersona } from '../src/server/deterministic-engine.ts'
-import { floorActorFor } from '../src/server/floor-recipe-engine.ts'
+import { personaPicks, type EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
+import { floorActorFor } from '../src/server/verify/floor/floor-recipe-engine.ts'
 
 function makeActor(
   handle: string,

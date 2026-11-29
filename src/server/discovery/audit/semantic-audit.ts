@@ -7,7 +7,7 @@ import {
   type OwaspCategory,
   type SpecialistProfile,
 } from '../../../domain.ts'
-import { type CodeAuditSuspectData, type HostTier, classifyHostTier } from '../../agent-session.ts'
+import { type CodeAuditSuspectData, type HostTier, classifyHostTier } from '../../runtime/agent/agent-session.ts'
 import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
 import { providerOptionsFor } from '../../provider-runtime-policy.ts'
 import { providerPool, type TelemetryCallback, type UsageCallback } from '../../runtime/llm/provider.ts'

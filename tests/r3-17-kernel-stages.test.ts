@@ -60,7 +60,7 @@ import {
 } from '../src/server/run-safety-budgets.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { TerminalOracleRegistry } from '../src/server/terminal-oracle-registry.ts'
-import { verifyBooleanArmBaseParity } from '../src/server/verify-support.ts'
+import { verifyBooleanArmBaseParity } from '../src/server/verify/script/verify-support.ts'
 import { TranscriptStore, evaluateClaim } from '../src/server/verify-claims.ts'
 import { buildProofReceipt } from '../src/server/proof-receipt.ts'
 

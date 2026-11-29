@@ -19,7 +19,7 @@ import {
   isVerifyPathModifiedByRun,
   resolveBrowserSessionEgressPolicy,
   startInteractiveLoginCapture,
-} from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
 import { refreshBrowserSessionForTest } from './helpers/browser-session-test-factory.ts'
 import type {
   BrowserSessionChromiumLaunchOptions,
@@ -27,8 +27,8 @@ import type {
   PlaywrightRouteLike,
   PlaywrightStorageState,
   PlaywrightWebSocketRouteLike,
-} from '../src/server/browser-session-auth.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 

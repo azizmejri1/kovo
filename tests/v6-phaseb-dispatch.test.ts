@@ -16,7 +16,7 @@ import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   assertAssignmentBriefSize,
   buildAssignmentBriefPacket,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   ASSIGNMENT_BOLA_QUEUE_MAX_BYTES,
   ASSIGNMENT_BOLA_QUEUE_MAX_ITEMS,

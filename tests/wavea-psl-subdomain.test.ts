@@ -19,7 +19,7 @@ import {
   rankDiscoveredAssets,
   rankScopeAssets,
   type SubdomainDnsResolver,
-} from '../src/server/subdomain-discovery.ts'
+} from '../src/server/discovery/surface/subdomain-discovery.ts'
 
 test('PSL private-section detector flags multi-tenant PaaS suffixes automatically while preserving ICANN multi-part ccTLDs', () => {
   // Broad set of PSL PRIVATE suffixes — including platforms never in the legacy 43-entry list

@@ -6,14 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setImmediate as nextTurn } from 'node:timers/promises'
-import { agentTurn } from '../src/server/agent-session.ts'
+import { agentTurn } from '../src/server/runtime/agent/agent-session.ts'
 import {
   listModelProfiles,
   privateModelProfiles,
   recordProfileFailure,
   recordProfileSuccess,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import {
   classifyProviderFailure,
   estimateCostUsd,
@@ -21,12 +21,12 @@ import {
   isQuotaBody,
   orderProfiles,
   providerPool,
-} from '../src/server/provider.ts'
-import type { ProviderCall, UsageEvent } from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider.ts'
+import type { ProviderCall, UsageEvent } from '../src/server/runtime/llm/provider.ts'
 import {
   defaultStreamResponseLimit,
   sanitizeProviderStream,
-} from '../src/server/provider-stream.ts'
+} from '../src/server/runtime/llm/provider-stream.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
 import { Store } from '../src/server/store.ts'
 

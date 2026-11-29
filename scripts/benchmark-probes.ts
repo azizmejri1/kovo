@@ -6,9 +6,9 @@
  * handed to the real `probeDifferential` engine. Profile capabilities decide which discovery
  * strategies, parameter encodings and probe classes are available.
  */
-import { BrokerApprovalRequired, BrokerDenied } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
-import type { CanaryBroker } from '../src/server/canary-broker.ts'
+import { BrokerApprovalRequired, BrokerDenied } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { analyzeXssReflection, injectUniversalParam, probeDifferential, responseSimilarity } from '../src/server/surface-engine.ts'
 import type { DifferentialProbeClass, DifferentialResult, ProbeDifferentialRequest, SurfaceParamLocation } from '../src/server/surface-engine.ts'
 import type { Store } from '../src/server/store.ts'
@@ -2174,7 +2174,7 @@ async function runBrowserChainCheck(
   }
   env.browserAttemptsLeft = (env.browserAttemptsLeft ?? 3) - 1
   try {
-    const { ScopedBrowser } = await import('../src/server/scoped-browser.ts')
+    const { ScopedBrowser } = await import('../src/server/boundary/browser/scoped-browser.ts')
     const browser = new ScopedBrowser(env.broker, { storage: env.storage })
     const visit = await browser.visitPage({
       origin: env.origin,
@@ -2583,7 +2583,7 @@ async function runUrlDomSinkCheck(h: Hypothesis, env: ProbeEnv, watch: (ex: Brok
   const url = new URL(`${h.endpoint.path}${h.endpoint.path.includes('?') ? '&' : '?'}${encodeURIComponent(paramName)}=${encodeURIComponent(payload)}`, env.origin)
   env.browserAttemptsLeft = (env.browserAttemptsLeft ?? 3) - 1
   try {
-    const { ScopedBrowser } = await import('../src/server/scoped-browser.ts')
+    const { ScopedBrowser } = await import('../src/server/boundary/browser/scoped-browser.ts')
     const browser = new ScopedBrowser(env.broker, { storage: env.storage })
     const visit = await browser.visitPage({
       origin: env.origin,

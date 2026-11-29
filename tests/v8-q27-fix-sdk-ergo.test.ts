@@ -21,17 +21,17 @@ import {
   KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
   KOVO_VERIFY_TOOL_DESCRIPTION,
   kovoVerifyHelperGuidance,
-} from '../src/server/agent-prompts.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   VERIFY_NONCE_ENV,
   VERIFY_RPC_CONTEXT_ENV,
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'

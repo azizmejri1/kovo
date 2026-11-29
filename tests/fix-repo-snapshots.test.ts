@@ -32,8 +32,8 @@ import {
   projectReposDir,
   unlinkProjectMountedRepo,
   withRepoOperationLock,
-} from '../src/server/github-repo-sync.ts'
-import * as tables from '../src/server/schema.ts'
+} from '../src/server/remediation/github-repo-sync.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   DEFAULT_MAX_STAGE_BYTES,
@@ -42,7 +42,7 @@ import {
   buildWarmPoolPolicy,
   prepareReposMount,
   type DockerRunner,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function makeTempDir(t: test.TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))

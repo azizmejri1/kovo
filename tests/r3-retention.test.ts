@@ -21,13 +21,13 @@ import { newProject, newRun } from '../src/domain.ts'
 import type { InlineVerifyFeedback } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
-import { isTerminalRunStatus, purgeExpiredArtifacts } from '../src/server/artifact-ttl.ts'
+import { isTerminalRunStatus, purgeExpiredArtifacts } from '../src/server/storage/artifact-ttl.ts'
 import { exportRunReceiptBundle, verifyProofReceiptBundle } from '../src/server/receipt-export.ts'
 import {
   DEFAULT_MAINTENANCE_TTL_POLICY,
   resolveStorageMaintenancePolicy,
   StorageMaintenanceController,
-} from '../src/server/storage-maintenance.ts'
+} from '../src/server/storage/storage-maintenance.ts'
 import { Store } from '../src/server/store.ts'
 
 const ORIGIN = 'https://retention.example.test'

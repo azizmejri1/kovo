@@ -5,12 +5,11 @@
   "description": "R4-C-3 FP: probe splits a database error label with an empty inline markup tag so a tag-stripping target reflects the contiguous label; deletion-normalized anti-reflection rejects across all confirmation entry points.",
   "covers": {
     "files": [
-      "src/server/floor-recipe-engine.ts",
-      "src/server/floor-recipes.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/kernel/floor/recipe-verdicts.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
-      "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts",
       "src/server/verify-prove-handlers.ts"
     ],

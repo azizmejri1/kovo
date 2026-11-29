@@ -40,26 +40,26 @@ import {
   parseNegativeEdgeGapReason,
   selectPreInjectionSkills,
   summarizeKovoVerifyOutcome,
-} from '../src/server/agent-session.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution, FrontierWaveController, nextPlannerDryRounds, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from '../src/server/execution.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { extractStoreCompositeReceipts } from '../src/server/receipt-export.ts'
-import { evidence, findings, replaySpecs } from '../src/server/schema.ts'
+import { evidence, findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { InvariantError, Store } from '../src/server/store.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import type {
   VerifyScriptRequest,
   VerifyScriptResult,
   WorkerBackend,
   WorkerSession,
   WorkerSessionOptions,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

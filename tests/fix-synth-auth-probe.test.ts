@@ -27,10 +27,10 @@ import {
   normalizePiAuthMutation,
   scenarioInstructions,
   SPECIALIST_PROFILES,
-} from '../src/server/agent-prompts.ts'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ImpactStep } from '../src/server/proof-receipt.ts'
 import {
@@ -38,8 +38,8 @@ import {
   SYNTHETIC_INVALID_API_KEY_PREFIX,
   SYNTHETIC_INVALID_BEARER_PREFIX,
   validateCallerHeaders,
-} from '../src/server/request-admission.ts'
-import type { BrokerAuthMutation } from '../src/server/request-admission.ts'
+} from '../src/server/boundary/transport/request-admission.ts'
+import type { BrokerAuthMutation } from '../src/server/boundary/transport/request-admission.ts'
 
 const APP_ORIGIN = 'https://app.synth-auth-probe.example'
 const PUBLIC_ADDR: PublicAddress = { address: '93.184.216.34', family: 4 }

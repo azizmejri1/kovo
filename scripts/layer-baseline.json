@@ -78,7 +78,7 @@
     {"from":"src/server/runtime/sandbox/untrusted-compute-pool.ts","to":"src/server/discovery/providers/phase0-recon.ts","kind":"value","fromLayer":"runtime","toLayer":"discovery"},
     {"from":"src/server/runtime/sandbox/untrusted-compute-pool.ts","to":"src/server/invariant-synthesizer.ts","kind":"value","fromLayer":"runtime","toLayer":"discovery"},
     {"from":"src/server/runtime/sandbox/untrusted-compute-pool.ts","to":"src/server/static-workspace-snapshot.ts","kind":"typeOnly","fromLayer":"runtime","toLayer":"discovery"},
-    {"from":"src/server/runtime/sandbox/worker-backend.ts","to":"src/server/verify-rpc.ts","kind":"value","fromLayer":"runtime","toLayer":"kernel"},
+    {"from":"src/server/runtime/sandbox/worker-backend.ts","to":"src/server/verify/rpc/verify-rpc.ts","kind":"value","fromLayer":"runtime","toLayer":"verify"},
     {"from":"src/server/runtime/sandbox/worker-backend.ts","to":"worker/analyzers.ts","kind":"typeOnly","fromLayer":"runtime","toLayer":"worker"},
     {"from":"src/server/runtime/tools/exploiter-tools.ts","to":"src/server/orchestration/planner/exec-recon-multiorigin.ts","kind":"value","fromLayer":"runtime","toLayer":"orchestration"},
     {"from":"src/server/runtime/tools/exploiter-tools.ts","to":"src/server/trace-proof-compiler.ts","kind":"value","fromLayer":"runtime","toLayer":"verify"},

@@ -17,20 +17,20 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 
-import { buildWorkerTools } from '../src/server/agent-session.ts'
+import { buildWorkerTools } from '../src/server/runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
   renderSettlementSpecDirective,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   RECORD_COVERAGE_CONTRACT,
   buildRecordCoverageBriefGuidance,
   coverageStatusRank,
   extractCoverageEvidenceMetadata,
 } from '../src/server/coverage-category.ts'
-import { recordReportedFindingCoverage } from '../src/server/exec-exchange.ts'
+import { recordReportedFindingCoverage } from '../src/server/orchestration/exec-exchange.ts'
 import { coverageClosureStatuses, type CoverageClosureStatus } from '../src/domain.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

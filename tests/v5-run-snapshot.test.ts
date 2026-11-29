@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import type { Candidate } from '../src/domain.ts'
-import { createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
+import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 import {
   DEFAULT_SNAPSHOT_MAX_AGE_MS,

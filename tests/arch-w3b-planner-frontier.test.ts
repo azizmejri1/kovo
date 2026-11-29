@@ -6,21 +6,16 @@
  * Hermetic: no store, no network, no Docker, no model calls.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import {
   computeDeclarationsAstFingerprint,
-  inspectReexportShim,
   isPureReexportShim,
   loadRepoMoveLedger,
   resolveCanonicalPath,
   validateLedgerEntries,
 } from '../scripts/lib/path-aliases.ts'
-import * as legacyBoard from '../src/server/exec-board.ts'
-import * as legacyMultiOrigin from '../src/server/exec-recon-multiorigin.ts'
-import * as legacyPlanner from '../src/server/exec-recon-planner.ts'
-import * as legacyProbePlan from '../src/server/probe-plan.ts'
 import { createInitialRunState } from '../src/server/orchestration/index.ts'
 import type { PlannerView, StepBudget, StepProposal, StepSource } from '../src/server/orchestration/spi.ts'
 import * as canonicalBoard from '../src/server/orchestration/frontier/exec-board.ts'
@@ -113,26 +108,13 @@ test('W3-B move ledger: four W3 planner/frontier moves with valid fingerprints, 
   assert.equal(result.ok, true)
 })
 
-test('W3-B legacy paths are pure D3=A `export *` shims re-exporting identical bindings', () => {
+test('W3-B legacy D3=A shims are retired (W4-D); canonical modules carry the runtime bindings', () => {
   for (const [from, to] of W3B_MOVES) {
-    const abs = join(REPO_ROOT, from)
-    assert.equal(isPureReexportShim(abs), true, from)
-    const shim = inspectReexportShim(abs)
-    assert.equal(shim.ok, true)
-    const expected = `./${to.slice('src/server/'.length)}`
-    assert.deepEqual(shim.ok ? shim.specifiers : [], [expected])
-    assert.equal(readFileSync(abs, 'utf8'), `export * from '${expected}'\n`)
+    assert.equal(existsSync(join(REPO_ROOT, from)), false, `${from}: D3=A shim must be deleted after W4-D`)
+    assert.equal(isPureReexportShim(join(REPO_ROOT, to)), false, `${to} must be the real module`)
   }
-  const pairs: ReadonlyArray<readonly [Record<string, unknown>, Record<string, unknown>]> = [
-    [legacyPlanner, canonicalPlanner],
-    [legacyMultiOrigin, canonicalMultiOrigin],
-    [legacyBoard, canonicalBoard],
-    [legacyProbePlan, canonicalProbePlan],
-  ]
-  for (const [legacy, canonical] of pairs) {
-    assert.deepEqual(Object.keys(legacy).sort(), Object.keys(canonical).sort())
+  for (const canonical of [canonicalPlanner, canonicalMultiOrigin, canonicalBoard, canonicalProbePlan] as ReadonlyArray<Record<string, unknown>>) {
     assert.ok(Object.keys(canonical).length > 0)
-    for (const key of Object.keys(canonical)) assert.equal(legacy[key], canonical[key], key)
   }
 })
 

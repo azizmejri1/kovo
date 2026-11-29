@@ -21,30 +21,30 @@ import {
   buildStateChangeFingerprint,
   evaluateTier3Approval,
   StateChangeApprovalLedger,
-} from '../src/server/approval-judge.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
 import { computeApprovalHeadersDigest } from '../src/server/approval-pattern.ts'
 import {
   BrokerCircuitOpen,
   BrokerDenied,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
-import { EgressGateway } from '../src/server/egress-gateway.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
+import { EgressGateway } from '../src/server/boundary/egress/gateway.ts'
 import { GlobalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   classifyRequestMutation,
   RequestAdmissionEngine,
-} from '../src/server/request-admission.ts'
-import type { AdmissionGrant } from '../src/server/request-admission.ts'
+} from '../src/server/boundary/transport/request-admission.ts'
+import type { AdmissionGrant } from '../src/server/boundary/transport/request-admission.ts'
 import {
   detectMethodOverride,
   evaluateScopeRequest,
   isVerifiedReadOnlyGraphqlQuery,
   requestCarriesTenantTag,
   tenantTagForRun,
-} from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import type { Run } from '../src/server/store.ts'
 import {
   bindBatchApprovalDecision,

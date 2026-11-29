@@ -19,7 +19,7 @@ import {
   listModelProfiles,
   normalizeModelEndpoint,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import type { PublicModelProfile } from '../src/domain.ts'
 import { modelPoolPreset } from '../src/model-pool-presets.ts'

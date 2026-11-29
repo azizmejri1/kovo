@@ -15,8 +15,8 @@ import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   astRouteClusterSignature,
   extractRepoProgramGraph,
@@ -24,11 +24,11 @@ import {
   mergeStaticRouteExtractions,
   rankAndClusterAstRoutes,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import type { StaticExtractedRoute } from '../src/server/phase0-recon.ts'
-import { extractProgramGraph } from '../src/server/program-graph.ts'
-import type { CodeToRuntimeHypothesis } from '../src/server/program-graph.ts'
-import { callGraphFromProgramGraph, resolveSuspectEntrypoint } from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import type { StaticExtractedRoute } from '../src/server/discovery/providers/phase0-recon.ts'
+import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
+import type { CodeToRuntimeHypothesis } from '../src/server/discovery/graph/program-graph.ts'
+import { callGraphFromProgramGraph, resolveSuspectEntrypoint } from '../src/server/discovery/audit/semantic-audit.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

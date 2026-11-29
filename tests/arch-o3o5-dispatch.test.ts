@@ -13,7 +13,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { test } from 'node:test'
 
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
@@ -36,13 +36,13 @@ import {
   resolveWorkerSettlementMs,
   shouldInvokeLlmPlanner,
   type DispatchLaneStep,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { FrontierBranch } from '../src/server/frontier-scheduler.ts'
 import { extractChainHops } from '../src/server/graph-coordinator.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

@@ -13,8 +13,8 @@ import { resolve } from 'node:path'
 import { test } from 'node:test'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
-import { runPhase0Recon } from '../src/server/phase0-recon.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   classifyStructuralFieldEdgeKind,
   extractResourceRefsFromExchange,

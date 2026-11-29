@@ -8,15 +8,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { runCommand } from '../src/domain.ts'
-import type { Grant } from '../src/server/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   createProjectPersona,
   resolveRunPersonas,
   writePersonaSessionFile,
-} from '../src/server/persona-vault.ts'
-import type { MintedPersonaSession } from '../src/server/persona-vault.ts'
-import { cleanupRunFilesOnDisk, isDeadRunFkError } from '../src/server/store-session.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { MintedPersonaSession } from '../src/server/boundary/custody/vault.ts'
+import { cleanupRunFilesOnDisk, isDeadRunFkError } from '../src/server/storage/store-session.ts'
 import { Store } from '../src/server/store.ts'
 
 function enableLocalLab(t: { after(fn: () => void): void }) {

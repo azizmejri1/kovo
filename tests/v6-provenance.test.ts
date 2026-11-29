@@ -21,7 +21,7 @@ import { eq } from 'drizzle-orm'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import type { Finding, ReportBody } from '../src/domain.ts'
 import { Store, STORE_SCHEMA_VERSION, verificationClassForFinding } from '../src/server/store.ts'
-import * as tables from '../src/server/schema.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 function finding(origin: string, overrides: Partial<Finding> = {}): Finding {

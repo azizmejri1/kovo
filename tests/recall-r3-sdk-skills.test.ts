@@ -23,9 +23,9 @@ import {
   KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
   KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
   kovoVerifyHelperGuidance,
-} from '../src/server/agent-prompts.ts'
-import { buildExploiterSystemPrompt, buildExploiterUserPrompt } from '../src/server/exploiter-tools.ts'
-import { clearSkillsCache, loadSkill } from '../src/server/skills.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { buildExploiterSystemPrompt, buildExploiterUserPrompt } from '../src/server/runtime/tools/exploiter-tools.ts'
+import { clearSkillsCache, loadSkill } from '../src/server/runtime/tools/skills.ts'
 import {
   KovoSdkPreflightError,
   SDK_PREFLIGHT_STDERR_TAG,

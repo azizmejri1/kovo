@@ -24,7 +24,7 @@ import {
   matchSharedMintRootDownstreamRead,
   resolveCompositeSupersessionMatch,
   type UpstreamSupersessionEndpointLike,
-} from '../src/server/composite-chain-dedup.ts'
+} from '../src/server/core/dedup/composite-chain-dedup.ts'
 import { isPureJobOrHandleStubChain, verifyReceipt, type ProofReceipt, type ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import {
   evaluateTemporalRevocation,

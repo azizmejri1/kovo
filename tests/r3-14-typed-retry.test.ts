@@ -28,28 +28,28 @@ import test from 'node:test'
 import { eq } from 'drizzle-orm'
 import ts from 'typescript'
 
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { resolveAssignmentBudget } from '../src/server/exec-dispatch.ts'
-import type { ExecActiveJob } from '../src/server/exec-exchange.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
-import type { ExecWorkerRunner } from '../src/server/exec-worker-runner.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { resolveAssignmentBudget } from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecActiveJob } from '../src/server/orchestration/exec-exchange.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import type { ExecWorkerRunner } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { FloorRecipeExecution } from '../src/server/floor-recipes.ts'
+import type { FloorRecipeExecution } from '../src/server/verify/floor/floor-recipes.ts'
 import {
   privateModelProfiles,
   recordProfileFailure,
   recordProfileSuccess,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import {
   ProviderFailureError,
   QuotaExhaustedError,
   classifyProviderFailure,
   evaluateRoleProviderCircuit,
-} from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider.ts'
 import { assessBooleanDifferential } from '../src/server/oracle-invariants.ts'
 import { verifyReceipt } from '../src/server/proof-receipt.ts'
-import { retestPersistedAgentScript, runAgentScriptProof } from '../src/server/replay-verifier.ts'
+import { retestPersistedAgentScript, runAgentScriptProof } from '../src/server/verify/replay/replay-verifier.ts'
 import {
   classifyAgentScriptOracleFailure,
   classifyRetestHealth,
@@ -71,15 +71,15 @@ import {
   shouldRetryProviderTransport,
 } from '../src/server/runtime/llm/retry-backoff.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
-import { events } from '../src/server/schema.ts'
-import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/worker-backend.ts'
+import { events } from '../src/server/storage/schema.ts'
+import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_CONTEXT_NAME,
   VERIFY_RPC_HEADER,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 

@@ -44,13 +44,12 @@ export const BASELINE_DIRECT_DB_WRITES: Readonly<Record<string, number>> = Objec
   // a model-profile repository method and drop these entries.
   'src/server/app/rpc/models.ts': 1,
   'src/server/app/rpc/sources.ts': 2,
-  'src/server/browser-session-auth.ts': 1,
-  'src/server/canary-broker.ts': 3,
-  'src/server/model-settings.ts': 7,
-  'src/server/oob-drain.ts': 1,
-  'src/server/patch-workflow.ts': 1,
-  'src/server/persona-vault.ts': 3,
+  'src/server/boundary/auth/browser-session-auth.ts': 1,
+  'src/server/boundary/custody/vault.ts': 3,
+  'src/server/boundary/transport/canary-broker.ts': 3,
+  'src/server/orchestration/assignments/oob-drain.ts': 1,
   'src/server/run-actor.ts': 3,
+  'src/server/runtime/llm/model-settings.ts': 7,
 })
 
 /**
@@ -58,15 +57,14 @@ export const BASELINE_DIRECT_DB_WRITES: Readonly<Record<string, number>> = Objec
  * statement) outside store-owned files, measured on `main` at W0-A landing. Counts may only go DOWN.
  */
 export const BASELINE_RAW_SQL_WRITES: Readonly<Record<string, number>> = Object.freeze({
-  'src/server/artifact-ttl.ts': 1,
   'src/server/capability-ledger.ts': 7,
-  'src/server/container-supervisor.ts': 1,
+  'src/server/discovery/providers/phase0-recon.ts': 1,
   'src/server/kill-switch.ts': 3,
   'src/server/lifecycle.ts': 22,
-  'src/server/oob-relay.ts': 16,
-  'src/server/phase0-recon.ts': 1,
   'src/server/run-snapshot.ts': 2,
-  'src/server/storage-maintenance.ts': 1,
+  'src/server/runtime/sandbox/container-supervisor.ts': 1,
+  'src/server/storage/artifact-ttl.ts': 1,
+  'src/server/storage/storage-maintenance.ts': 1,
 })
 
 /**
@@ -74,9 +72,8 @@ export const BASELINE_RAW_SQL_WRITES: Readonly<Record<string, number>> = Object.
  * (cannot be classified read vs write) outside store-owned files. Counts may only go DOWN.
  */
 export const BASELINE_DYNAMIC_SQL_CALLS: Readonly<Record<string, number>> = Object.freeze({
-  'src/server/oob-relay.ts': 1,
   'src/server/run-snapshot.ts': 4,
-  'src/server/storage-maintenance.ts': 2,
+  'src/server/storage/storage-maintenance.ts': 2,
 })
 
 /** Receivers treated as raw SQLite handles for `prepare` / `exec` (`client`, `db`, `this.client`, `x.db!`). */

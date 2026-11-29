@@ -22,15 +22,15 @@ import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import { runUnwiredCheck } from '../scripts/check-unwired.ts'
 import { runCommand } from '../src/domain.ts'
 import { floorRecipeIds } from '../src/replay-spec.ts'
-import { buildWorkerTools, type WorkerToolHandlers } from '../src/server/agent-session.ts'
+import { buildWorkerTools, type WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
-import type { Grant } from '../src/server/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   CUT3_FLOOR_RECIPE_IDS,
   FLOOR_RECIPE_IDS,
   WIRED_SPECKIND_RECIPES,
-} from '../src/server/floor-recipes.ts'
+} from '../src/server/verify/floor/floor-recipes.ts'
 import type { Assignment, Run, Store } from '../src/server/store.ts'
 import {
   defaultTerminalOracleRegistry,
@@ -42,7 +42,7 @@ import {
   resolveDoodMountArg,
   resolveDoodScratchConfig,
   type WorkerBackend,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)

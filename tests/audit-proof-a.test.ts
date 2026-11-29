@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   signHostRecord,
   singleReceiptToComposite,
@@ -15,7 +15,7 @@ import {
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
-import { buildReplayReceipt } from '../src/server/floor-recipe-engine.ts'
+import { buildReplayReceipt } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { HostFactLog, parseBodyFromCarrierText } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
@@ -28,8 +28,8 @@ import {
 import { hydrateV8OracleInput, type HydratableTranscriptIndex } from '../src/server/v8-oracle-hydrate.ts'
 import { evaluateV8OracleFamily, type HostSignedRecord } from '../src/server/v8-oracle-families.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
-import { VerifyRpcServer } from '../src/server/verify-rpc.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 
 const ORIGIN = 'https://api.example.test'
 const SIGNING_KEY = 'audit-proof-a-host-signing-key-0123456789'
@@ -590,7 +590,7 @@ test('audit proof-kernel file budgets and benchmark-literal contamination remain
     'src/server/composite-receipt.ts': 750,
     // A2: hosts the 5 universal Tier-1 primitives + invariants absorbed from the retired own-org guard.
     'src/server/v8-oracle-families.ts': 1400,
-    'src/server/verify-rpc.ts': 2300,
+    'src/server/verify/rpc/verify-rpc.ts': 2300,
     'src/server/verify-claims.ts': 2300,
   }
   for (const [file, max] of Object.entries(budgets)) {
@@ -600,7 +600,7 @@ test('audit proof-kernel file budgets and benchmark-literal contamination remain
   const replayVerifierPath = resolveCanonicalPath('src/server/replay-verifier.ts', moveLedger)
   assert.ok(readFileSync(join(repoRoot, replayVerifierPath), 'utf8').split('\n').length < 1000)
   const forbidden = [/\bpaygrid\b/i, /\bshipforge\b/i, /\bnexusiam\b/i, /\bconnecthub\b/i, /\b(?:PG|SF|NX|CH)-C\d+\b/, /vault\.internal/i, /registry\.internal/i, /billing\.internal/i, /mh_fake_/i]
-  for (const file of [...Object.keys(budgets), replayVerifierPath, 'src/server/host-fact-log.ts', 'src/server/v8-oracle-hydrate.ts', 'src/server/terminal-oracle-registry.ts', 'src/server/proof-receipt.ts', resolveCanonicalPath('src/server/floor-recipe-engine.ts', moveLedger), 'src/server/verify-runner.ts']) {
+  for (const file of [...Object.keys(budgets), replayVerifierPath, 'src/server/host-fact-log.ts', 'src/server/v8-oracle-hydrate.ts', 'src/server/terminal-oracle-registry.ts', 'src/server/proof-receipt.ts', resolveCanonicalPath('src/server/floor-recipe-engine.ts', moveLedger), 'src/server/verify/script/verify-runner.ts']) {
     const source = readFileSync(join(repoRoot, file), 'utf8')
     for (const pattern of forbidden) assert.equal(pattern.test(source), false, `${file} contains a benchmark literal`)
   }

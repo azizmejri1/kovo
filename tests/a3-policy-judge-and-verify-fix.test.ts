@@ -17,7 +17,7 @@ import test from 'node:test'
 import { FSTAT_ORDER, normFStatus, stLabel } from '../src/components/run/meta.ts'
 import { findingStatuses, inlineVerifyFeedbackSchema } from '../src/domain.ts'
 import { findingStatusOrder, projectRunFindings } from '../src/findings-view.ts'
-import type { Grant, RequestBroker } from '../src/server/broker.ts'
+import type { Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { signHostRecord, type CompositeProofReceipt, type HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import {
   evaluatePolicyJudge,

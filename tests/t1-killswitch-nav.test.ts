@@ -17,13 +17,13 @@ import {
   launchSubdomainDiscoveryInBackground,
   SUBDOMAIN_DISCOVERY_TIMEOUT_MS,
 } from '../src/server/app/rpc/runs.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { GlobalKillSwitch, globalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
-import { PersonaAuthManager, personaPoolKey, PersonaSessionPool } from '../src/server/persona-auth.ts'
-import type { MintedPersonaSession } from '../src/server/persona-vault.ts'
+import { PersonaAuthManager, personaPoolKey, PersonaSessionPool } from '../src/server/boundary/auth/persona-auth.ts'
+import type { MintedPersonaSession } from '../src/server/boundary/custody/vault.ts'
 import { Store, store } from '../src/server/store.ts'
-import type { RunDiscoverySubdomainsResult } from '../src/server/subdomain-discovery.ts'
+import type { RunDiscoverySubdomainsResult } from '../src/server/discovery/surface/subdomain-discovery.ts'
 import { HARDENED_NODE_FLAGS } from './app.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

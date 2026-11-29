@@ -4,13 +4,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import { Script } from 'node:vm'
-import type { WorkerToolHandlers } from '../src/server/agent-prompts.ts'
-import { buildAssignmentBriefPacket, classifyPersonaPrivilege } from '../src/server/assignment-brief.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
+import { buildAssignmentBriefPacket, classifyPersonaPrivilege } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   buildConsolidatedExploiterToolset,
   buildExploiterSystemPrompt,
   buildExploiterUserPrompt,
-} from '../src/server/exploiter-tools.ts'
+} from '../src/server/runtime/tools/exploiter-tools.ts'
 import {
   compileTraceToKovoVerifyScript,
   type RecordedRequestExchange,

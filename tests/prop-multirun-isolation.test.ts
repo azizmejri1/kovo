@@ -9,17 +9,17 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { createPersona, runCommand } from '../src/domain.ts'
 import type { Finding } from '../src/domain.ts'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
-import { PersonaSessionPool } from '../src/server/persona-auth.ts'
+import { PersonaSessionPool } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPersonaHeader,
   createProjectPersona,
   resolveRunPersonas,
   writePersonaSessionFile,
-} from '../src/server/persona-vault.ts'
-import type { MintedPersonaSession, ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { cloneWorkerPersona } from '../src/server/session-isolation.ts'
 import { Store } from '../src/server/store.ts'
 

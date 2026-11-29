@@ -12,8 +12,8 @@ import {
   externalApexBucketKey,
   LOOPBACK_ORIGIN_MAX_RPS_CAP,
   RequestBroker,
-} from '../src/server/broker.ts'
-import type { Grant, Transport } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant, Transport } from '../src/server/boundary/transport/broker.ts'
 
 async function withEnv<T>(patch: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
   const prev = new Map<string, string | undefined>()

@@ -15,7 +15,7 @@ import { describe, test } from 'node:test'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   measureAssignmentBriefBytes,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   CODE_DATAFLOW_SLICE_MAX_BYTES,
   buildCodeDataflowSlice,
@@ -23,7 +23,7 @@ import {
   diffMiddlewarePolicies,
   extractProgramGraph,
   extractStaticSecretsAndIacLeads,
-} from '../src/server/program-graph.ts'
+} from '../src/server/discovery/graph/program-graph.ts'
 import {
   extractChainHops,
   formatChainHopsBrief,
@@ -46,13 +46,13 @@ import {
   readChainHopsFromFacts,
   selectUncoveredHighRiskEndpoints,
   type DispatchLaneStep,
-} from '../src/server/exec-dispatch.ts'
-import { ExecReconPlanner, type ExecReconPlannerHost } from '../src/server/exec-recon-planner.ts'
-import { scoreAndBuildSuspects, type ProjectSecuritySpec } from '../src/server/semantic-audit.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { ProbePlanRegistry } from '../src/server/probe-plan.ts'
-import { ReinvestigationGuard } from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { ExecReconPlanner, type ExecReconPlannerHost } from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import { scoreAndBuildSuspects, type ProjectSecuritySpec } from '../src/server/discovery/audit/semantic-audit.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { ProbePlanRegistry } from '../src/server/orchestration/frontier/probe-plan.ts'
+import { ReinvestigationGuard } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const SYNTH_SECRET_JWT = 'super-synthetic-jwt-signing-material-do-not-echo-998877'

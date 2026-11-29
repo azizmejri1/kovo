@@ -140,13 +140,13 @@ export interface CloneCheckReport {
 export const DEFAULT_BOOTSTRAP_SAFETY_DEBT: readonly TicketedSafetyPrimitiveDebt[] = [
   {
     name: 'isSensitiveRepoEntry',
-    file: 'src/server/exec-verify.ts',
+    file: 'src/server/verify/inline/exec-verify.ts',
     ticket: 'R3-11',
     reason: 'Kernel-lane file deferred to R3-11 (R3-05 review lane) to retire final duplicate into safety-primitives.ts.',
   },
   {
     name: 'isSensitiveRepoRelativePath',
-    file: 'src/server/exec-verify.ts',
+    file: 'src/server/verify/inline/exec-verify.ts',
     ticket: 'R3-11',
     reason: 'Kernel-lane file deferred to R3-11 (R3-05 review lane) to retire final duplicate into safety-primitives.ts.',
   },

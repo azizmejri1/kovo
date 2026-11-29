@@ -16,12 +16,12 @@ import { obj, str } from '@earendil-works/pi-schema'
 import {
   classifyProviderFailure,
   provider,
-} from '../src/server/provider.ts'
-import type { UsageEvent } from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider.ts'
+import type { UsageEvent } from '../src/server/runtime/llm/provider.ts'
 import {
   sanitizeProviderStream,
   sanitizeProviderValue,
-} from '../src/server/provider-stream.ts'
+} from '../src/server/runtime/llm/provider-stream.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
 
 const providerKey = 'inert-provider-fixture-key-t1-9876'

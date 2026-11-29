@@ -20,7 +20,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -29,7 +29,7 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import {
   TranscriptStore,
@@ -38,8 +38,8 @@ import {
   type VerifyClaim,
   type VerifyClaimCheck,
 } from '../src/server/verify-claims.ts'
-import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify-rpc.ts'
-import { verifyScript, type AttemptExecution, type VerifyAttemptSession } from '../src/server/verify-runner.ts'
+import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
+import { verifyScript, type AttemptExecution, type VerifyAttemptSession } from '../src/server/verify/script/verify-runner.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -628,7 +628,7 @@ test('multihop-chains.md covers hmac_sign/jwt_sign binding and await_async flat 
   assert.match(guide, /correlationId/)
 
   const compLoc = readFileSync(join(REPO_ROOT, 'src/server/composite-receipt.ts'), 'utf8').trimEnd().split('\n').length
-  const rpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
+  const rpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
   assert.ok(compLoc <= 750, `composite-receipt.ts is ${compLoc} LOC (ceiling <= 750)`)
   assert.ok(rpcLoc <= 2300, `verify-rpc.ts is ${rpcLoc} LOC (ceiling <= 2300)`)
 

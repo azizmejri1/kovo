@@ -9,9 +9,9 @@ import {
   authorizeStateChange,
   evaluateTier3Approval,
   MAX_KEYWORD_SCAN_CHARS,
-} from '../src/server/approval-judge.ts'
-import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
+import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import { Store } from '../src/server/store.ts'
 

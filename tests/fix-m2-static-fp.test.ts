@@ -37,16 +37,16 @@ import { eq } from 'drizzle-orm'
 import type { Finding } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { translateFindings } from '../scripts/benchmark-realistic.ts'
-import { RequestBroker, type PublicAddress } from '../src/server/broker.ts'
+import { RequestBroker, type PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   STATIC_AST_LIVE_TARGET_REJECT_MESSAGE,
   isLiveRuntimeVerificationRun,
-} from '../src/server/exec-verify.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
-import { findings as findingsTable, replaySpecs as replaySpecsTable } from '../src/server/schema.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { findings as findingsTable, replaySpecs as replaySpecsTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { LinuxWorkerBackend, type WorkerResult, type WorkerSession } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend, type WorkerResult, type WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

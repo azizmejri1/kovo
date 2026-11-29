@@ -6,8 +6,8 @@
  * implementation (`ScopedBrowser`, moved from `src/server/scoped-browser.ts`) lives in
  * `./scoped-browser.ts`; every request it issues still goes through the broker + scope policy.
  */
-import type { RequestBroker } from '../../broker.ts'
-import type { ScopePolicy } from '../../scope-policy.ts'
+import type { RequestBroker } from '../transport/broker.ts'
+import type { ScopePolicy } from '../../core/scope/policy.ts'
 import { ScopedBrowser } from './scoped-browser.ts'
 import type { ScopedBrowserOptions } from './scoped-browser.ts'
 

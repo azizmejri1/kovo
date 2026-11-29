@@ -17,7 +17,7 @@ import {
   parseJsonOrYaml,
   type WorkerTaskRequest,
   type WorkerTaskResponse,
-} from './untrusted-compute-pool.ts'
+} from './runtime/sandbox/untrusted-compute-pool.ts'
 
 const MAX_JSON_BYTES = 2 * 1024 * 1024
 const MAX_HTML_BYTES = 2 * 1024 * 1024
@@ -146,7 +146,7 @@ async function executeTask(kind: string, payload: unknown): Promise<unknown> {
           }
         }
       }
-      const { extractProgramGraph } = await import('./program-graph.ts')
+      const { extractProgramGraph } = await import('./discovery/graph/program-graph.ts')
       return extractProgramGraph(req)
     }
     default:

@@ -16,8 +16,8 @@ import {
   refreshBrowserSession,
   type RefreshBrowserSessionOptions,
   type RefreshedBrowserSession,
-} from '../../src/server/browser-session-auth.ts'
-import type { ScopePolicy } from '../../src/server/scope-policy.ts'
+} from '../../src/server/boundary/auth/browser-session-auth.ts'
+import type { ScopePolicy } from '../../src/server/core/scope/policy.ts'
 
 export type TestRefreshBrowserSessionOptions = Omit<
   RefreshBrowserSessionOptions,

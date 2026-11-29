@@ -27,9 +27,9 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
-import { importHar, importStorageState } from '../src/server/persona-auth.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
+import { importHar, importStorageState } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPersonaBrowserAttachment,
   buildPersonaHeader,
@@ -41,10 +41,10 @@ import {
   personaSecrets,
   resolveRunPersonas,
   writePersonaSessionFile,
-} from '../src/server/persona-vault.ts'
-import type { BrowserStorageBundle, MintedPersonaSession, ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { BrowserStorageBundle, MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { redact } from '../src/server/redact.ts'
-import { extractBearerTokenDigest, validateCallerHeaders } from '../src/server/request-admission.ts'
+import { extractBearerTokenDigest, validateCallerHeaders } from '../src/server/boundary/transport/request-admission.ts'
 import { Store } from '../src/server/store.ts'
 
 const APP_ORIGIN = 'https://app.q4test.example'

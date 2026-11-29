@@ -42,7 +42,7 @@ import {
   wallClockSettlementMessage,
   wallClockSettlementMs,
   workerInvestigationPrompt,
-} from '../src/server/agent-prompts.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   AGENT_TOOL_NAMES,
   AGENT_TOOL_REGISTRY,
@@ -57,13 +57,13 @@ import {
   buildWorkerTools,
   runAgentSession,
   settlementToolBlock,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   resolveAssignmentBudget,
   resolveWorkerSettlementMs,
   type AssignmentBudget,
-} from '../src/server/exec-dispatch.ts'
-import { computeWorkerWallClockPlan } from '../src/server/exec-worker-runner.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { computeWorkerWallClockPlan } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import {
   KovoVerifyAliasCounter,
   detectKovoVerifyScriptAliases,
@@ -71,7 +71,7 @@ import {
   recordKovoVerifyAliasUsage,
   resetKovoVerifyAliasUsage,
   type KovoVerifyAliasKey,
-} from '../src/server/verify-runner.ts'
+} from '../src/server/verify/script/verify-runner.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')

@@ -7,12 +7,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createPersona, personaLoginConfigSchema } from '../src/domain.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   decodeClerkPublishableKey,
   PersonaAuthError,
   PersonaAuthManager,
-} from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPersonaHeader,
   createProjectPersona,
@@ -20,7 +20,7 @@ import {
   normalizeClerkClientCookie,
   personaSecrets,
   resolveRunPersonas,
-} from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
 import { redact } from '../src/server/redact.ts'
 import { Store } from '../src/server/store.ts'
 import { testPersonaAuth } from '../src/server/worker-session-reader.ts'

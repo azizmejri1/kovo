@@ -22,12 +22,12 @@ import {
   resolveBrowserSessionEgressPolicy,
   startInteractiveLoginCapture,
   wwwSiblingOrigin,
-} from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
 import { refreshBrowserSessionForTest } from './helpers/browser-session-test-factory.ts'
 import { eq } from 'drizzle-orm'
-import { PersonaAuthManager } from '../src/server/persona-auth.ts'
-import { listProjectPersonas, resolveRunPersonas } from '../src/server/persona-vault.ts'
-import { projects } from '../src/server/schema.ts'
+import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
+import { listProjectPersonas, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
+import { projects } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { HARDENED_NODE_FLAGS } from './app.ts'
 

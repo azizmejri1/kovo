@@ -48,12 +48,12 @@ import {
   isTerminalChainStepStatus,
   permanentlyBlockedStepIds,
   shouldInvokeLlmPlanner,
-} from '../src/server/exec-dispatch.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
 import { captureRunSnapshot } from '../src/server/run-snapshot.ts'
-import * as schema from '../src/server/schema.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import * as schema from '../src/server/storage/schema.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

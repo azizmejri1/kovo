@@ -25,10 +25,10 @@ import {
 import {
   KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
   workerInvestigationPrompt,
-} from '../src/server/agent-prompts.ts'
-import { HOP_CONTINUATION_DIRECTIVE } from '../src/server/exec-recon-planner.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { HOP_CONTINUATION_DIRECTIVE } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { inferEntityName } from '../src/server/invariant-runtime-parity.ts'
-import { loadSkill } from '../src/server/skills.ts'
+import { loadSkill } from '../src/server/runtime/tools/skills.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 

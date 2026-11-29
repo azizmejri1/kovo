@@ -7,13 +7,13 @@ import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-al
 import test from 'node:test'
 import ts from 'typescript'
 import type { PersonaTestState } from '../src/components/project/types.ts'
-import { PersonaAuthManager } from '../src/server/persona-auth.ts'
+import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   createProjectPersona,
   listProjectPersonas,
   resolveRunPersonas,
   updateProjectPersona,
-} from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

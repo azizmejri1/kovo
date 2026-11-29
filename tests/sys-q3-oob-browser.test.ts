@@ -18,23 +18,23 @@ import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 import { eq } from 'drizzle-orm'
 
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   buildOobDrainCoverageGap,
   drainPendingOob,
   scheduleFinalReport,
   type FinalizeHost,
   type OobDrainRelay,
-} from '../src/server/oob-drain.ts'
-import { OobRelay } from '../src/server/oob-relay.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
-import { reports } from '../src/server/schema.ts'
+} from '../src/server/orchestration/assignments/oob-drain.ts'
+import { OobRelay } from '../src/server/storage/oob-relay.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { reports } from '../src/server/storage/schema.ts'
 import {
   ScopedBrowser,
   resolvePersonaForBrowserRequest,
   type PlaywrightBrowserLike,
   type PlaywrightCdpSession,
-} from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
 import { Store } from '../src/server/store.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
 

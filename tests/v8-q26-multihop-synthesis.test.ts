@@ -36,11 +36,11 @@ import {
   kovoVerifyPromptHint,
   workerInvestigationPrompt,
   workerSessionInstructions,
-} from '../src/server/agent-prompts.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { compositeProofReceiptSchema } from '../src/server/composite-receipt.ts'
 import {
   CODE_AUDIT_WAVE1_MAX_STEPS,
@@ -50,13 +50,13 @@ import {
   convertCodeAuditSuspectsToChainSteps,
   isMultiHopChainStep,
   planRoundRobinDispatch,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
   loadSkill,
   selectPreInjectionSkills,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

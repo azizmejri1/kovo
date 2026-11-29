@@ -15,12 +15,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { enumerateHypotheses, pathHasSearchHint } from '../src/server/deterministic-engine.ts'
+import { enumerateHypotheses, pathHasSearchHint } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type {
   EndpointHarvest,
   EngineEndpoint,
   QuotaReservationEvent,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 
 const BASE = 'http://127.0.0.1:4200'
 

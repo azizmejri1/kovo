@@ -21,23 +21,23 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   Execution,
   OOB_DRAIN_POLL_MS,
   resolveOobDrainMs,
   selectRankedProbeTargets,
 } from '../src/server/execution.ts'
-import type { CodeToRuntimeHypothesis } from '../src/server/program-graph.ts'
+import type { CodeToRuntimeHypothesis } from '../src/server/discovery/graph/program-graph.ts'
 import {
   buildPersonaHeader,
   createProjectPersona,
   resolveRunPersonas,
   writePersonaSessionFile,
-} from '../src/server/persona-vault.ts'
-import type { MintedPersonaSession } from '../src/server/persona-vault.ts'
-import { tenantTagForRun } from '../src/server/scope-policy.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { MintedPersonaSession } from '../src/server/boundary/custody/vault.ts'
+import { tenantTagForRun } from '../src/server/core/scope/policy.ts'
 import { Store } from '../src/server/store.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 

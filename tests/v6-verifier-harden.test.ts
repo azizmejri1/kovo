@@ -16,10 +16,10 @@ import { test } from 'node:test'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
-import { verifyReplaySpec } from '../src/server/replay-verifier.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import {
@@ -40,9 +40,9 @@ import {
 import {
   VerifyRpcServer,
   parseVerifyScriptResult,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
-import type { VerifyClaim } from '../src/server/verify-rpc.ts'
+import type { VerifyClaim } from '../src/server/verify/rpc/verify-rpc.ts'
 import { request as httpRequest } from 'node:http'
 
 type Json = Record<string, unknown>

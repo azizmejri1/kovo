@@ -19,8 +19,8 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 import { scanTextForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   CAUSAL_EDGE_KINDS,
   sha256Hex,
@@ -38,9 +38,9 @@ import type {
   HostSignedTranscript,
   HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { DerivedCapabilityVault, scrubDerivedSecrets } from '../src/server/derived-custody.ts'
+import { DerivedCapabilityVault, scrubDerivedSecrets } from '../src/server/boundary/custody/derived.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ProofReceipt } from '../src/server/proof-receipt.ts'
 import { redact, redactHeaders, redactJsonValue } from '../src/server/redact.ts'
@@ -55,8 +55,8 @@ import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
-import { verifyScript } from '../src/server/verify-runner.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
+import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

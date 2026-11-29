@@ -18,29 +18,29 @@ import { test } from 'node:test'
 import {
   scenarioInstructions,
   workerInvestigationPrompt,
-} from '../src/server/agent-prompts.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
   classifyPersonaPrivilege,
   fitHopCheckpointForBrief,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES,
   computeArtifactDigest,
   finalizeHopCheckpointBrief,
   type HopCheckpointBrief,
 } from '../src/server/capability-ledger.ts'
-import { isMultiHopChainStep } from '../src/server/exec-dispatch.ts'
+import { isMultiHopChainStep } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   isPersistentWorkflowContinuationStep,
   sortPersonasLowPrivFirst,
   type ExecReconPlanner,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
-import { resolveProfilePoolForRole, saveModelProfile } from '../src/server/model-settings.ts'
-import { FindingsRepository } from '../src/server/store-findings.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import { resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { FindingsRepository } from '../src/server/storage/repos/findings.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

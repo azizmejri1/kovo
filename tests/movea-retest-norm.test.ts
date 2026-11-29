@@ -9,20 +9,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { performance } from 'node:perf_hooks'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
-import { floorRecipe, runFloorRecipe } from '../src/server/floor-recipes.ts'
-import type { AccessBoundaryArgs, FloorRecipeExecution } from '../src/server/floor-recipes.ts'
+import { floorRecipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
+import type { AccessBoundaryArgs, FloorRecipeExecution } from '../src/server/verify/floor/floor-recipes.ts'
 import {
   buildReplayReceipt,
   classifyRetestHealth,
   planFloorRecipe,
   receiptVulnClassFor,
   retestPersistedRecipe,
-} from '../src/server/floor-recipe-engine.ts'
-import { retestReplaySpec, verifyReplaySpec } from '../src/server/replay-verifier.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { TranscriptStore, causalFingerprints, evaluateClaims, normalizeDynamic } from '../src/server/verify-claims.ts'
-import { normalizeStructuralTokens, structuralDiff } from '../src/server/verify-support.ts'
+import { normalizeStructuralTokens, structuralDiff } from '../src/server/verify/script/verify-support.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 

@@ -9,14 +9,14 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { buildMultihopCellEnv } from '../scripts/benchmark-multihop.ts'
 import { resolveObservedEffectiveConfigForRunner } from '../scripts/benchmark-realistic.ts'
-import type { WorkerToolHandlers } from '../src/server/agent-prompts.ts'
-import { SpecSubmissionTracker } from '../src/server/agent-session.ts'
-import type { BrokerExchangeResult } from '../src/server/broker.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
+import { SpecSubmissionTracker } from '../src/server/runtime/agent/agent-session.ts'
+import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
 import {
   buildBrokeredTransportHandlers,
   type ExecBrokeredTransportHost,
-} from '../src/server/exec-brokered-transport.ts'
-import { type ExploiterRunStorage } from '../src/server/exploiter-tools.ts'
+} from '../src/server/boundary/transport/exec-brokered-transport.ts'
+import { type ExploiterRunStorage } from '../src/server/runtime/tools/exploiter-tools.ts'
 import {
   buildPtcExploiterSystemPrompt,
   buildPtcExploiterToolset,
@@ -24,8 +24,8 @@ import {
   isDecoupledOrPtcExploiterEnabled,
   isExploiterPtcEnabled,
   prepareExploiterSession,
-} from '../src/server/ptc-exploiter.ts'
-import { PtcRpcServer, readPtcClientSource } from '../src/server/ptc-rpc.ts'
+} from '../src/server/runtime/tools/ptc-exploiter.ts'
+import { PtcRpcServer, readPtcClientSource } from '../src/server/runtime/tools/ptc-rpc.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import { runPtcScript } from '../worker/bridge.ts'
 

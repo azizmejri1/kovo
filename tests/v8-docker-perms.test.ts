@@ -26,14 +26,14 @@ import {
   VERIFY_RPC_CONTEXT_NAME,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   WarmWorkerPool,
   ensureRpcMountReadable,
   prepareVerifySdkMount,
   readVerifySdkFiles,
   workerContainerCreateArgs,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function withUmask077<T>(fn: () => T): T {
   const prev = process.umask(0o077)

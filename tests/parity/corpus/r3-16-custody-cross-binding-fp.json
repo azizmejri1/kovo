@@ -7,8 +7,8 @@
     "files": [
       "src/server/composite-receipt.ts",
       "src/server/evidence-provenance.ts",
-      "src/server/floor-recipe-engine.ts",
-      "src/server/floor-recipes.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/kernel/floor/recipe-verdicts.ts",
       "src/server/host-fact-log.ts",
       "src/server/nonce-ledger.ts",
       "src/server/proof-receipt.ts",

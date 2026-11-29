@@ -1,6 +1,6 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
-import type { BrokerHttpRequest, Grant } from '.././broker.ts'
-import type { CanaryBroker } from '.././canary-broker.ts'
+import type { BrokerHttpRequest, Grant } from '../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { randToken, redirectBaseFromLocation, responseSimilarity } from './context.ts'
 import type { DiffContext, DiffOutcome, InjectedRequest } from './context.ts'
 import type { ProbeModule } from './registry.ts'

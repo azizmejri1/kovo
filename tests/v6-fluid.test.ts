@@ -28,8 +28,8 @@ import {
   proofToolHandlerNames,
   runAgentSession,
   settlementToolBlock,
-} from '../src/server/agent-session.ts'
-import type { CapabilityBundle } from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import type { CapabilityBundle } from '../src/server/runtime/agent/agent-session.ts'
 
 const origin = 'https://app.example.invalid'
 const dummy = async () => ({ ok: true })

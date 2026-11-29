@@ -8,9 +8,9 @@ import { newProject, newRun, runCommand } from '../src/domain.ts'
 import {
   evaluateTier3Approval,
   isLocalLabAutoApprovalOrigin,
-} from '../src/server/approval-judge.ts'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { Store } from '../src/server/store.ts'
 import type { Assignment } from '../src/server/store.ts'
 import { Execution } from '../src/server/execution.ts'

@@ -5,7 +5,7 @@
  * clustered probe plan. Consumers use this module to bound *probe breadth* to that plan without
  * ever trimming the store. Extracted from `execution.ts` to keep the orchestrator shrinking.
  */
-import type { CodeToRuntimeHypothesis } from '../../program-graph.ts'
+import type { CodeToRuntimeHypothesis } from '../../discovery/graph/program-graph.ts'
 
 /** Compact Phase-0 ranked probe plan emitted by the Program-Graph recon. */
 export interface Phase0ProbePlanSummary {

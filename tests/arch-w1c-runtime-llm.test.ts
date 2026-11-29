@@ -11,7 +11,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
@@ -26,7 +26,7 @@ import {
 } from '../src/server/runtime/llm/failure-policy.ts'
 import { ModelPool, orderProfiles, type ModelPoolFailure } from '../src/server/runtime/llm/model-pool.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
-import { ProviderFailureError, classifyProviderFailure, orderProfiles as providerOrderProfiles } from '../src/server/provider.ts'
+import { ProviderFailureError, classifyProviderFailure, orderProfiles as providerOrderProfiles } from '../src/server/runtime/llm/provider.ts'
 import {
   RetryGovernor,
   computeProviderRetryBackoffMs,
@@ -51,7 +51,7 @@ import { SANDBOX_RUNTIMES } from '../src/server/runtime/sandbox/runtimes/index.t
 import { createSandboxRuntimeRegistry, type ProcessSandboxDeps } from '../src/server/runtime/sandbox/spi.ts'
 import { dockerSandboxRuntime } from '../src/server/runtime/sandbox/runtimes/docker.ts'
 import { processSandboxRuntime } from '../src/server/runtime/sandbox/runtimes/process.ts'
-import { LinuxWorkerBackend, sastEngineSchema, type WorkerBackend } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend, sastEngineSchema, type WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   ANALYZERS,
   ANALYZER_NAMES,
@@ -367,8 +367,8 @@ test('W1-C SandboxRuntime: _WorkerProtocolParity type-only check stays inside ru
   const src = readFileSync(join(REPO_ROOT, 'src/server/runtime/sandbox/worker-backend.ts'), 'utf8')
   assert.ok(src.includes("import type * as WorkerProtocol from '../../../../worker/protocol.ts'"), 'type-only worker/protocol.ts import')
   assert.ok(src.includes('type _WorkerProtocolParity = WorkerProtocol.AssertProtocolParity<['), '_WorkerProtocolParity assertion')
-  const shim = readFileSync(join(REPO_ROOT, 'src/server/worker-backend.ts'), 'utf8')
-  assert.equal(shim.trim(), "export * from './runtime/sandbox/worker-backend.ts'")
+  // W4-D retired the flat `src/server/worker-backend.ts` D3=A shim; the canonical module is the only copy.
+  assert.equal(existsSync(join(REPO_ROOT, 'src/server/worker-backend.ts')), false, 'flat worker-backend.ts shim must be deleted after W4-D')
   // Worker SAST engine table mirrors the host schema exactly (host side may import both).
   assert.deepEqual([...SAST_ENGINE_IDS], [...sastEngineSchema.options])
 })

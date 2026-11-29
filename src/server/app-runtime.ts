@@ -13,7 +13,7 @@
  *  - `dispose()`: deterministic graceful shutdown of all active runs, OOB relay/broker, and store.
  */
 import { resolve } from 'node:path'
-import { CanaryBroker } from './canary-broker.ts'
+import { CanaryBroker } from './boundary/transport/canary-broker.ts'
 import {
   configureGlobalKillSwitch,
   GlobalKillSwitch,
@@ -21,7 +21,7 @@ import {
   KillSwitchTrippedError,
 } from './kill-switch.ts'
 import type { KillSwitchOptions, KillSwitchState } from './kill-switch.ts'
-import type { LabRecoveryResult } from './container-supervisor.ts'
+import type { LabRecoveryResult } from './runtime/sandbox/container-supervisor.ts'
 import { createKernel, type BoundKernel } from './kernel/index.ts'
 import { getSharedLabRunner, type LabRunner } from './lab-runner.ts'
 import {
@@ -30,12 +30,12 @@ import {
   markStoreStartupRecovered,
   type ReclaimedLabContainerRef,
 } from './lifecycle.ts'
-import { cancelOobDrainForRun } from './oob-drain.ts'
-import { OobRelay } from './oob-relay.ts'
+import { cancelOobDrainForRun } from './orchestration/assignments/oob-drain.ts'
+import { OobRelay } from './storage/oob-relay.ts'
 import { assertValidRunId, InvalidRunIdError, RunContext } from './run-context.ts'
 import type { RunContextOptions, RunDrainReport } from './run-context.ts'
-import { resolveStorageMaintenancePolicy, StorageMaintenanceController } from './storage-maintenance.ts'
-import type { StorageMaintenanceOptions } from './storage-maintenance.ts'
+import { resolveStorageMaintenancePolicy, StorageMaintenanceController } from './storage/storage-maintenance.ts'
+import type { StorageMaintenanceOptions } from './storage/storage-maintenance.ts'
 import { dataDirectory, Store, store as legacyStore, type RecoveryReport } from './store.ts'
 
 export interface AppRuntimeOptions {

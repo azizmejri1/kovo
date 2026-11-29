@@ -14,7 +14,7 @@ import {
   saveGithubClientId,
   saveGithubPat,
   saveGithubVaultCredential,
-} from '../src/server/github-connector.ts'
+} from '../src/server/remediation/github-connector.ts'
 
 function tempDataDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix))

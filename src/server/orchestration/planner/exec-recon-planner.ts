@@ -25,20 +25,20 @@ import {
   type AlreadyConfirmedRef,
   type DetLeadSummary,
   type UnconfirmedSurfaceRef,
-} from '../../agent-session.ts'
+} from '../../runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   assertAssignmentBriefSize,
   buildAssignmentBrief, classifyPersonaPrivilege, selectBriefRoutes,
   type MissionKind,
-} from '../../assignment-brief.ts'
+} from '../assignments/assignment-brief.ts'
 import {
   BrokerCircuitOpen,
   BrokerDenied,
   type BrokerExchangeResult,
   type Grant,
   type PublicObservation,
-} from '../../broker.ts'
+} from '../../boundary/transport/broker.ts'
 import {
   CapabilityLedger, DERIVED_CAPABILITY_HANDLE_RE, computeArtifactDigest, finalizeHopCheckpointBrief, formatDerivedCapabilityHandle,
   sanitizeCheckpointHandleRef, sanitizeCheckpointText, type AddCapabilityInput, type CapabilityKind, type CapabilitySurface,
@@ -48,7 +48,7 @@ import {
   renderHopContinuationRepairContext, resolveContinuationParentContext, resolveHopContinuationBudget,
 } from '../../capability-ledger.ts'
 import { extractCoverageEvidenceMetadata, normalizeOriginForCoverage } from '../../coverage-category.ts'
-import { extractSpecDedupeFields, normalizeEndpointTemplate } from '../../dedupe.ts'
+import { extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { buildWave1UncoveredOriginFallbackSteps, canonicalPlannerDedupeFamily, classifyRepoDirTier, resolveWave1MultiOriginFallback, selectBalancedRepoSourceCandidates } from './exec-recon-multiorigin.ts'
 import { meetsBaseline, type EvidenceReview } from '../../evidence-checks.ts'
@@ -71,7 +71,7 @@ import {
   type DetectQuarantinedOriginsInput, type DetectQuarantinedOriginsResult, type DispatchFunnelCounts,
   type DispatchStopReason, type FrontierWaveControllerOptions, type QuarantineObservedExchange,
   type QuarantinedOriginRecord, type ReinvestigationGuard, type StructuredStepTarget,
-} from '../../exec-dispatch.ts'
+} from '../assignments/exec-dispatch.ts'
 import {
   ExecServiceModule,
   llmRunHooks,
@@ -81,7 +81,7 @@ import {
   type ExecCapture,
   type ExecCoordinatorTask,
   type ExecCoreServices,
-} from '../../exec-exchange.ts'
+} from '../exec-exchange.ts'
 import {
   MAX_CHECKPOINT_BRIEF_BYTES,
   type VerifiedHopReceiptEvent,
@@ -111,16 +111,16 @@ import {
   privateModelProfiles,
   resolveProfilePoolForRole,
   type ResolvedModelProfile,
-} from '../../model-settings.ts'
-import { resolveRunPersonas } from '../../persona-vault.ts'
-import { runPhase0Recon } from '../../phase0-recon.ts'
+} from '../../runtime/llm/model-settings.ts'
+import { resolveRunPersonas } from '../../boundary/custody/vault.ts'
+import { runPhase0Recon } from '../../discovery/providers/phase0-recon.ts'
 import {
   applyDiscoveredSubdomainsToRun,
   discoverSubdomainsForOrigins,
   extractDiscoverableApex,
   isMultiTenantSaasOrigin,
   isSharedPaasOrigin,
-} from '../../subdomain-discovery.ts'
+} from '../../discovery/surface/subdomain-discovery.ts'
 import type { Phase0GraphwireExtras, ProbePlanRegistry } from '../frontier/probe-plan.ts'
 import type {
   CodeDataflowSlice,
@@ -128,7 +128,7 @@ import type {
   MonorepoService,
   ProgramGraph,
   ServiceOriginMapping,
-} from '../../program-graph.ts'
+} from '../../discovery/graph/program-graph.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { responseReview } from '../../response-checks.ts'
 import { availableReviewChecks, parseReviewPlan, reviewPlanPrompt, standardChecks } from '../../review-plan.ts'
@@ -139,12 +139,12 @@ import {
   type SupervisedTask,
 } from '../../run-actor.ts'
 import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
-import { brokerExchanges, coverageEntries, findings, messages, type ChainStepRetryableStatus } from '../../schema.ts'
-import { runVariantSweepForFinding } from '../../semantic-audit.ts'
+import { brokerExchanges, coverageEntries, findings, messages, type ChainStepRetryableStatus } from '../../storage/schema.ts'
+import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
-import { extractProgramGraphInWorker, synthesizeInvariantsInWorker } from '../../untrusted-compute-pool.ts'
-import { collectWorldGraphFromStore, serializeWorldGraph, type WorldGraphProgramGraphInput } from '../../world-graph.ts'
+import { extractProgramGraphInWorker, synthesizeInvariantsInWorker } from '../../runtime/sandbox/untrusted-compute-pool.ts'
+import { collectWorldGraphFromStore, serializeWorldGraph, type WorldGraphProgramGraphInput } from '../../discovery/graph/world-graph.ts'
 
 type Active = ExecActiveJob
 type Capture = ExecCapture

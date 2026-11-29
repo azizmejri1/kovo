@@ -32,14 +32,14 @@ import {
   kovoVerifyHelperGuidance,
   kovoVerifyPromptHint,
   workerSessionInstructions,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   MULTIHOP_MODE_A_TS_RECIPE,
   buildAssignmentBriefPacket,
   type AssignmentBriefMultiHopContract,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { compositeProofReceiptSchema } from '../src/server/composite-receipt.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
@@ -47,7 +47,7 @@ import {
   isMultiHopChainAssignment,
   loadSkill,
   selectPreInjectionSkills,
-} from '../src/server/skills.ts'
+} from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 

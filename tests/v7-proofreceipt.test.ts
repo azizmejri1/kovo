@@ -15,16 +15,16 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Execution, probeCanaryClass } from '../src/server/execution.ts'
-import { buildReplayReceipt } from '../src/server/floor-recipe-engine.ts'
+import { buildReplayReceipt } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { applyReceiptGate } from '../src/server/kernel/floor/engine-verdicts.ts'
 import {
   proofReceiptMode,
   retestReplaySpec,
   verifyReplaySpec,
-} from '../src/server/replay-verifier.ts'
+} from '../src/server/verify/replay/replay-verifier.ts'
 import {
   proofReceiptSchema,
   receiptRuleFor,
@@ -592,7 +592,7 @@ test('M0: a late pending_oob callback for an SSRF canary becomes a runtime_confi
 
   await execution.drainPendingOob(runId, { graceMs: 0, pollMs: 1, sleep: async () => {} })
 
-  const rows = storage.db.select().from((await import('../src/server/schema.ts')).findings).all()
+  const rows = storage.db.select().from((await import('../src/server/storage/schema.ts')).findings).all()
     .filter(row => row.runId === runId)
   const ssrfRows = rows.filter(row => row.finding.cwe === 'CWE-918')
   const xxeRows = rows.filter(row => row.finding.cwe === 'CWE-611')
@@ -648,7 +648,7 @@ test('M0: a promotion without a carrying exchange or for a non-probe canary neve
 
   await execution.drainPendingOob(runId, { graceMs: 0, pollMs: 1, sleep: async () => {} })
 
-  const rows = storage.db.select().from((await import('../src/server/schema.ts')).findings).all()
+  const rows = storage.db.select().from((await import('../src/server/storage/schema.ts')).findings).all()
     .filter(row => row.runId === runId && row.finding.cwe === 'CWE-918')
   assert.equal(rows.length, 0)
 })

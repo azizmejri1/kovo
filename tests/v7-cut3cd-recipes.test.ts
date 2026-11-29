@@ -16,9 +16,9 @@ import {
   type FloorExchange,
   type FloorRecipeDeps,
   type FloorRequestSpec,
-} from '../src/server/floor-recipes.ts'
-import { browserSessionSeam } from '../src/server/floor-recipe-engine.ts'
-import type { ScopedBrowser } from '../src/server/scoped-browser.ts'
+} from '../src/server/verify/floor/floor-recipes.ts'
+import { browserSessionSeam } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { synthSqlBoolean, synthSqlTime } from '../scripts/benchmark-specs-sql.ts'
 import type { HypothesisOutcome, ProbeEnv } from '../scripts/benchmark-probes.ts'
 

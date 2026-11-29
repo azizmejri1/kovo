@@ -20,8 +20,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -31,7 +31,7 @@ import {
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { redact, redactJsonValue, redactZdrJsonValue, scanSecrets, sha256Prefix } from '../src/server/redact.ts'
 import { evaluateClaim, type VerifyClaim } from '../src/server/verify-claims.ts'
 import {
@@ -40,7 +40,7 @@ import {
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -580,7 +580,7 @@ test('Bug 3: redact(), redactJsonValue(), scanSecrets(), and live broker scrub c
 
 test('LOC ceilings and zero benchmark contamination hold', () => {
   const loc = (rel: string) => readFileSync(join(REPO_ROOT, rel), 'utf8').trimEnd().split('\n').length
-  assert.ok(loc('src/server/verify-rpc.ts') <= 2300, `verify-rpc.ts LOC=${loc('src/server/verify-rpc.ts')} > 2300`)
+  assert.ok(loc('src/server/verify/rpc/verify-rpc.ts') <= 2300, `verify-rpc.ts LOC=${loc('src/server/verify/rpc/verify-rpc.ts')} > 2300`)
   assert.ok(loc('src/server/composite-receipt.ts') <= 750, `composite-receipt.ts LOC=${loc('src/server/composite-receipt.ts')} > 750`)
 
   const scan = scanSourceTreeForContamination(REPO_ROOT)

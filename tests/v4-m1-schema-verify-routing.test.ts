@@ -26,9 +26,9 @@ import {
   defaultThinkingForRole,
   roleAffinityForScenario,
   runAgentSession,
-} from '../src/server/agent-session.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import {
   listModelProfiles,
@@ -36,19 +36,19 @@ import {
   recordProfileFailure,
   resolveProfilePoolForRole,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
-import { orderProfiles, providerPool } from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { orderProfiles, providerPool } from '../src/server/runtime/llm/provider.ts'
 import { redact, redactJsonValue } from '../src/server/redact.ts'
-import { verifyReplaySpec, verifyReplaySpecInline } from '../src/server/replay-verifier.ts'
+import { verifyReplaySpec, verifyReplaySpecInline } from '../src/server/verify/replay/replay-verifier.ts'
 import { exportReportMarkdown } from '../src/server/report-export.ts'
-import type { ScopedBrowser } from '../src/server/scoped-browser.ts'
-import { findings as findingsTable, messages as messagesTable } from '../src/server/schema.ts'
+import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
+import { findings as findingsTable, messages as messagesTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const exec = promisify(execFile)
 const repoRootDir = new URL('..', import.meta.url).pathname

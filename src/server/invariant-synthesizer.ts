@@ -10,7 +10,7 @@ import {
   type ProgramRoute,
   type ProgramSinkKind,
   type ServiceOriginMapping,
-} from './program-graph.ts'
+} from './discovery/graph/program-graph.ts'
 import { snapshotSourceFiles, type StaticWorkspaceSnapshot } from './static-workspace-snapshot.ts'
 import {
   BATCH_HINT_RE,

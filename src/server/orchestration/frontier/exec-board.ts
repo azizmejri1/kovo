@@ -9,10 +9,10 @@ import {
   type InlineVerifyFeedback,
   type VerificationTier,
 } from '../../../domain.ts'
-import { buildBoardDelta, type WarmSpecialistController } from '../../agent-session.ts'
-import { computeDynamicStepBudget, hardChainStepsCeiling } from '../../exec-dispatch.ts'
+import { buildBoardDelta, type WarmSpecialistController } from '../../runtime/agent/agent-session.ts'
+import { computeDynamicStepBudget, hardChainStepsCeiling } from '../assignments/exec-dispatch.ts'
 import type { NamedSecret } from '../../redact.ts'
-import { messages as messagesTable } from '../../schema.ts'
+import { messages as messagesTable } from '../../storage/schema.ts'
 import type { Assignment, BoardMessageRow, ChainStep, Run, Store } from '../../store.ts'
 import type { FrontierCommitResult, FrontierPreview, StepProposal } from '../spi.ts'
 import { createFrontierPort, type DefaultFrontierPort } from './frontier-port.ts'

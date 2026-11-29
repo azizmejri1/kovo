@@ -18,7 +18,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { settlementNudgeTurnFor } from '../src/server/agent-session.ts'
+import { settlementNudgeTurnFor } from '../src/server/runtime/agent/agent-session.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
@@ -37,8 +37,8 @@ import {
 import {
   WARM_SCRATCH_RESET_COMMAND,
   WarmWorkerPool,
-} from '../src/server/worker-backend.ts'
-import type { DockerRunner } from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
+import type { DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

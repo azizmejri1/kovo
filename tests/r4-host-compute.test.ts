@@ -20,27 +20,27 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { describe, test } from 'node:test'
-import { buildWorkerTools, searchRepoHostInWorker } from '../src/server/agent-session.ts'
+import { buildWorkerTools, searchRepoHostInWorker } from '../src/server/runtime/agent/agent-session.ts'
 import {
   buildGuardAsymmetryMatrix,
   buildTrustBoundaryGraph,
   synthesizeInvariants,
 } from '../src/server/invariant-synthesizer.ts'
-import { extractStaticFrameworkRoutes } from '../src/server/phase0-recon.ts'
+import { extractStaticFrameworkRoutes } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   buildLineIndex,
   extractLineRange,
   extractProgramGraph,
   lineAtOffset,
   mapServicesToOrigins,
-} from '../src/server/program-graph.ts'
+} from '../src/server/discovery/graph/program-graph.ts'
 import { RUN_SAFETY_BUDGET_DEFAULTS, resolveRunSafetyBudgets } from '../src/server/run-safety-budgets.ts'
 import {
   closeSharedUntrustedComputePool,
   extractStaticFrameworkRoutesInWorker,
   mapServicesToOriginsInWorker,
   synthesizeInvariantsInWorker,
-} from '../src/server/untrusted-compute-pool.ts'
+} from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -62,7 +62,7 @@ describe('WS-11 static lint (R4-H-15 & R4-H-16)', () => {
   test('bans per-match .slice(0, ...).split(\\n) in post-graph repo scanners and verifies worker/budget wiring', () => {
     const postGraphFiles = [
       'invariant-synthesizer.ts',
-      'program-graph.ts',
+      'discovery/graph/program-graph.ts',
       'discovery/providers/phase0-recon.ts',
     ] as const
 
@@ -91,7 +91,7 @@ describe('WS-11 static lint (R4-H-15 & R4-H-16)', () => {
     assert.match(synthSrc, /\bextractLineRange\b/, 'invariant-synthesizer.ts must use shared extractLineRange')
 
     // Verify `program-graph.ts` no longer uses multiline-anchored /^\s*EXPOSE/ regex
-    const graphSrc = readFileSync(join(SERVER_DIR, 'program-graph.ts'), 'utf8')
+    const graphSrc = readFileSync(join(SERVER_DIR, 'discovery', 'graph', 'program-graph.ts'), 'utf8')
     assert.equal(
       /\/\^\\s\*EXPOSE/.test(graphSrc),
       false,

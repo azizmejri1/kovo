@@ -13,12 +13,12 @@
  *   without ever calling `rescrubBodies()` or mutating the host fact plane.
  */
 import { createHash, createHmac } from 'node:crypto'
-import { createEgressSanitizer, EgressSanitizer, type EgressChannel } from './egress-sanitizer.ts'
+import { createEgressSanitizer, EgressSanitizer, type EgressChannel } from './boundary/egress/sanitizer.ts'
 import type { ArmProvenance } from './evidence-provenance.ts'
 export type { ArmProvenance } from './evidence-provenance.ts'
 import { resolvePersonaIdentity, type AmbientAuth, type ImpactStep, type RoleName } from './oracle-invariants.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, WireCredentialProvenance } from './broker.ts'
-export type { WireCredentialProvenance } from './broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, WireCredentialProvenance } from './boundary/transport/broker.ts'
+export type { WireCredentialProvenance } from './boundary/transport/broker.ts'
 
 declare module './proof-receipt.ts' {
   interface ReceiptTranscriptEntry {

@@ -19,8 +19,8 @@ import {
   RunContext,
   store as runtimeStore,
 } from '../src/server/app-runtime.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { OobRelay } from '../src/server/oob-relay.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { OobRelay } from '../src/server/storage/oob-relay.ts'
 import { store as legacyStore } from '../src/server/store.ts'
 
 function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix = 'kovo-app-runtime-'): string {

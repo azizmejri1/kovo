@@ -7,21 +7,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createPersona, runCommand } from '../src/domain.ts'
-import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
-import { PersonaSessionPool } from '../src/server/persona-auth.ts'
+import { PersonaSessionPool } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPersonaHeader,
   createProjectPersona,
   personaSecrets,
   resolveRunPersonas,
   writePersonaSessionFile,
-} from '../src/server/persona-vault.ts'
-import type { MintedPersonaSession, ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { cloneWorkerPersona } from '../src/server/session-isolation.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const APP_ORIGIN = 'https://app.example.test'
 const PUBLIC_ADDRESS = { address: '93.184.216.34', family: 4 }

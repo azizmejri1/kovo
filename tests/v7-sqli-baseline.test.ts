@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { ProbeDifferentialRequest } from '../src/server/probes/context.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
 import type { DifferentialResult } from '../src/server/surface-engine.ts'
@@ -20,7 +20,7 @@ import {
   planFloorRecipe,
   recipeSpecRecord,
   runPlannedRecipe,
-} from '../src/server/floor-recipe-engine.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
 
 const ORIGIN = 'https://sqli-baseline.invalid'
 const PATH = '/api/search'

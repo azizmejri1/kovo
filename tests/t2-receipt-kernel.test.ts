@@ -23,11 +23,11 @@ import { once } from 'node:events'
 import { test } from 'node:test'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import type { Finding } from '../src/domain.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   bindConfirmedFindingIdentity,
   guardConfirmedFindingMutation,
-} from '../src/server/exec-verify.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
 import {
   buildAgentScriptReceipt,
   buildProofReceipt,
@@ -47,7 +47,7 @@ import {
   safeRegexTest,
   verifyReplaySpec,
   type ReplayVerificationResult,
-} from '../src/server/replay-verifier.ts'
+} from '../src/server/verify/replay/replay-verifier.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 

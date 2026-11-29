@@ -30,16 +30,16 @@ import {
   type MintedPersonaSession,
   type PersonaCredentialBundle,
   type ResolvedPersona,
-} from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
 import {
   classifyProviderFailure,
   provider,
-} from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider.ts'
 import {
   scrubExactSecretsValue,
   scrubOutboundProviderRequest,
   verifyOutboundProviderRequestIntegrity,
-} from '../src/server/provider-stream.ts'
+} from '../src/server/runtime/llm/provider-stream.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
 
 function responsesTextTurn(text: string): string {

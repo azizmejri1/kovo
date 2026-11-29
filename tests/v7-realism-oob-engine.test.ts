@@ -20,18 +20,18 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
 
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   enumerateHypotheses,
   runDeterministicEngine,
   trackFloorCanarySubscriptions,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type {
   EndpointHarvest,
   EngineEndpoint,
   EnginePersona,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import type { DifferentialResult } from '../src/server/surface-engine.ts'
 
 const ORIGIN = 'http://fixture.invalid'

@@ -19,8 +19,8 @@ import type { AddressInfo } from 'node:net'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
-import { BrokerDenied } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/broker.ts'
+import { BrokerDenied } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   BROWSER_AUTH_HEADER_PLACEHOLDER_PREFIX,
   BROWSER_HTTPONLY_COOKIE_PLACEHOLDER_PREFIX,
@@ -30,13 +30,13 @@ import {
   buildVerifiedTraceSinks,
   createHostExecutionAttestor,
   mintExecutionAttestationNonce,
-} from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
 import type {
   BrowserSessionBundle,
   PlaywrightBindingSource,
   PlaywrightBrowserLike,
   PlaywrightCdpSession,
-} from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 // ---------------------------------------------------------------------------

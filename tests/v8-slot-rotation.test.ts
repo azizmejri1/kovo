@@ -28,7 +28,7 @@ import {
   runAgentSession,
   wallClockSettlementMessage,
   wallClockSettlementMs,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import {
   DET_LEAD_CONCURRENT_CAP,
   Execution,
@@ -40,8 +40,8 @@ import {
   resolveEffectivePhaseBConcurrency,
   type DispatchLaneStep,
 } from '../src/server/execution.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

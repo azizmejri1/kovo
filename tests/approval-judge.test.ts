@@ -9,7 +9,7 @@ import {
   evaluateTier3Approval,
   matchesApprovedEndpointPattern,
   normalizeApprovalPathPattern,
-} from '../src/server/approval-judge.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
 import { Store } from '../src/server/store.ts'
 
 test('normalizeApprovalPathPattern generalizes dynamic IDs and strips query strings', () => {

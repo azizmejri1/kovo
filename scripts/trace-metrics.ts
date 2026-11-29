@@ -22,7 +22,7 @@ import {
   type TraceManifest,
   type TracePayload,
   type TurnEvent,
-} from '../src/server/agent-trace.ts'
+} from '../src/server/runtime/agent/agent-trace.ts'
 
 export interface TraceControlSummary {
   /** Total confirmed findings in the control run. */

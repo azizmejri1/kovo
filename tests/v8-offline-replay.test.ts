@@ -25,7 +25,7 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { captureVerifyCorpusRecord } from '../src/server/exec-worker-runner.ts'
+import { captureVerifyCorpusRecord } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 
 const ORIGIN = 'https://app.example.test'
 const TEST_KEY = 'unit-test-signing-key-0123456789'

@@ -57,9 +57,9 @@ import {
   settleCodeAuditSuspects,
   type DispatchLaneStep,
 } from '../src/server/execution.ts'
-import { CHECKPOINT_CAP_SKILL_PREFIX, type ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
-import { privateModelProfiles, saveModelProfile } from '../src/server/model-settings.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import { CHECKPOINT_CAP_SKILL_PREFIX, type ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -923,7 +923,7 @@ test('settleCodeAuditSuspects + convertCodeAuditSuspectsToChainSteps deduplicate
   assert.equal(isExplicitSuspect(settled.suspects[0]), true, 'explicit code_audit_suspect facts must rank first')
   assert.equal(isExplicitSuspect(settled.suspects[1]), true, 'explicit code_audit_suspect facts must rank first')
 
-  const { convertCodeAuditSuspectsToChainSteps } = await import('../src/server/exec-dispatch.ts')
+  const { convertCodeAuditSuspectsToChainSteps } = await import('../src/server/orchestration/assignments/exec-dispatch.ts')
   const steps = convertCodeAuditSuspectsToChainSteps(storage, run, settled.suspects, undefined, {
     maxSteps: CODE_AUDIT_WAVE1_MAX_STEPS,
     promoteMultiHop: true,

@@ -28,14 +28,14 @@ import { describe, test } from 'node:test'
 
 import { newProject, newRun, runCommand, type RunStatus } from '../src/domain.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
-import type { RequestBroker } from '../src/server/broker.ts'
-import type { LabRecoveryResult, PersistedLabContainerRef } from '../src/server/container-supervisor.ts'
+import type { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { LabRecoveryResult, PersistedLabContainerRef } from '../src/server/runtime/sandbox/container-supervisor.ts'
 import { Execution } from '../src/server/execution.ts'
 import type { LabRunner } from '../src/server/lab-runner.ts'
 import { checkRunLiveness } from '../src/server/lifecycle.ts'
 import { isTerminalRunStatus, RUN_STATUSES } from '../src/server/run-status.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const ORIGIN = 'https://crash-recovery.example.test'
 

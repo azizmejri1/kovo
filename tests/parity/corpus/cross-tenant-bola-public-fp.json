@@ -5,11 +5,10 @@
   "description": "Public catalog resource returns identical JSON to anonymous caller and authenticated cross-tenant caller.",
   "covers": {
     "files": [
-      "src/server/floor-recipe-engine.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
-      "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts"
     ],
     "classes": [

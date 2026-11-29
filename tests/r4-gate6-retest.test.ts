@@ -13,8 +13,8 @@ import test from 'node:test'
 import { desc, eq } from 'drizzle-orm'
 import type { Finding } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { sha256Hex } from '../src/server/composite-receipt.ts'
 import type { CompositeProofReceipt } from '../src/server/composite-receipt.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
@@ -26,15 +26,15 @@ import {
   runPatchAuthor,
   runPatchReviewer,
   verifyCompositePatchRetestProofIntegrity,
-} from '../src/server/patch-workflow.ts'
+} from '../src/server/remediation/patch-workflow.ts'
 import {
   exportRunReceiptBundle,
   verifyProofReceiptBundle,
 } from '../src/server/receipt-export.ts'
 import { exportReportMarkdown } from '../src/server/report-export.ts'
-import { findings as findingsTable, replaySpecs, reports, retestRuns } from '../src/server/schema.ts'
+import { findings as findingsTable, replaySpecs, reports, retestRuns } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSessionOptions } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSessionOptions } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function makeTempDir(prefix: string, t: { after: (fn: () => void) => void }): string {
   const dir = mkdtempSync(join(tmpdir(), `kovo-r4-g6-${prefix}-`))

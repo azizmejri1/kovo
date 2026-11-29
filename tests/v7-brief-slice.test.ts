@@ -23,16 +23,16 @@ import {
   ASSIGNMENT_BRIEF_MAX_BYTES,
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   measureAssignmentBriefBytes,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
   KOVO_VERIFY_SPEC_SHAPE,
   formatReplaySpecValidationIssues,
   kovoVerifyHelperGuidance,
   kovoVerifyPromptHint,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import { findings as findingsTable } from '../src/server/schema.ts'
+import { findings as findingsTable } from '../src/server/storage/schema.ts'
 import { eq } from 'drizzle-orm'
 import { classesCompatible } from '../benchmarks/realism-suite/lib/grade.ts'
 import { classCompatible } from '../benchmarks/realistic-bench/grader/match.ts'
@@ -62,7 +62,7 @@ import {
   graphLeadTargets,
   seedCodeToRuntimeLeads,
 } from '../src/server/graph-leads.ts'
-import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from '../src/server/program-graph.ts'
+import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from '../src/server/discovery/graph/program-graph.ts'
 import type { Store } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

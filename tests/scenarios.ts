@@ -1,4 +1,4 @@
-import type { PublicObservation } from '../src/server/broker.ts'
+import type { PublicObservation } from '../src/server/boundary/transport/broker.ts'
 import type { AccessPolicySnapshot } from '../src/access-policy.ts'
 
 export const fixtureCredential = 'kovo-replay-fixture-key'

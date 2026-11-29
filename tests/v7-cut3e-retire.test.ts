@@ -18,11 +18,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { browserSinkEnvelopeFromSteps } from '../src/server/floor-recipes.ts'
-import { RETIRED_LEGACY_SPEC_KINDS, RETIRED_LEGACY_SPEC_REASON, verifyReplaySpec } from '../src/server/replay-verifier.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { browserSinkEnvelopeFromSteps } from '../src/server/verify/floor/floor-recipes.ts'
+import { RETIRED_LEGACY_SPEC_KINDS, RETIRED_LEGACY_SPEC_REASON, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -353,8 +353,8 @@ test('Cut 3e: auth_protocol_proof OOB jku_x5u_canary verifies via ProofReceipt w
 test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through browser_sink, produces schema-valid recordSpec, retests, and fails closed when patched', async t => {
   const { createServer } = await import('node:http')
   const { declarativeReplaySpecSchema } = await import('../src/replay-spec.ts')
-  const { ScopedBrowser } = await import('../src/server/scoped-browser.ts')
-  const { planFloorRecipe, recipeSpecRecord, retestPersistedRecipe, runPlannedRecipe } = await import('../src/server/floor-recipe-engine.ts')
+  const { ScopedBrowser } = await import('../src/server/boundary/browser/scoped-browser.ts')
+  const { planFloorRecipe, recipeSpecRecord, retestPersistedRecipe, runPlannedRecipe } = await import('../src/server/verify/floor/floor-recipe-engine.ts')
 
   let patched = false
   const server = createServer((req, res) => {
@@ -449,7 +449,7 @@ test('Cut 3e (#181 P0 regression): authenticated reflected XSS confirms through 
     broker,
     grant,
     signal: AbortSignal.timeout(20_000),
-    browserSession: (await import('../src/server/floor-recipe-engine.ts')).browserSessionSeam({
+    browserSession: (await import('../src/server/verify/floor/floor-recipe-engine.ts')).browserSessionSeam({
       browser,
       grant,
       signal: AbortSignal.timeout(20_000),

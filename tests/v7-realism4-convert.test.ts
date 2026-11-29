@@ -22,7 +22,7 @@ import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBrief,
   measureAssignmentBriefBytes,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   CODE_LEAD_IDENTIFIER_FORMS_PER_ROUTE,
   CODE_LEAD_PRIORITY_RISK,
@@ -38,9 +38,9 @@ import {
 } from '../src/server/execution.ts'
 import { seedCodeToRuntimeLeads } from '../src/server/graph-leads.ts'
 import { httpChainReplaySpecSchema } from '../src/replay-spec.ts'
-import type { EngineHypothesis } from '../src/server/deterministic-engine.ts'
+import type { EngineHypothesis } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { codeToRuntimeLead } from '../src/server/graph-leads.ts'
-import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from '../src/server/program-graph.ts'
+import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from '../src/server/discovery/graph/program-graph.ts'
 import type { Store } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 

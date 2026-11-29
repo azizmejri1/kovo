@@ -26,9 +26,9 @@ import { once } from 'node:events'
 import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import test from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant, WireCredentialProvenance } from '../src/server/broker.ts'
-import { resetRunCustodyBudgets } from '../src/server/derived-custody.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, WireCredentialProvenance } from '../src/server/boundary/transport/broker.ts'
+import { resetRunCustodyBudgets } from '../src/server/boundary/custody/derived.ts'
 import {
   HostFactLog,
   VAULT_SCRUBBED_TOKEN_RE,
@@ -40,7 +40,7 @@ import {
   hasVaultScrubbedToken,
 } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   HostMintedOracle,
   buildAgentScriptReceipt,
@@ -57,7 +57,7 @@ import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

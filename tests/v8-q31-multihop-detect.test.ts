@@ -36,14 +36,14 @@ import {
   kovoVerifyPromptHint,
   matchesMultiHopStepSignal,
   workerInvestigationPrompt,
-} from '../src/server/agent-prompts.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   classifyDispatchLane,
   isMultiHopChainStep,
   resolveWorkerSettlementMs,
   resolveWorkerWallClockMs,
   type DispatchLaneStep,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)

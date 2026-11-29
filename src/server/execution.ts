@@ -18,7 +18,7 @@ import {
   isLocalLabAutoApprovalOrigin,
   evaluateTier3Approval,
   StateChangeApprovalLedger,
-} from './approval-judge.ts'
+} from './boundary/transport/approval-judge.ts'
 import {
   codeAuditPrompt,
   resolveSpecialistProfile,
@@ -27,10 +27,10 @@ import {
   wallClockSettlementMs,
   WarmSpecialistController,
   type WorkerToolHandlers,
-} from './agent-session.ts'
-import { getRunTokenTelemetrySummary, hasRunTokenTelemetry, type RunTokenTelemetrySummary } from './token-telemetry.ts'
+} from './runtime/agent/agent-session.ts'
+import { getRunTokenTelemetrySummary, hasRunTokenTelemetry, type RunTokenTelemetrySummary } from './runtime/llm/token-telemetry.ts'
 import { RunSupervisorRegistry } from './orchestration/index.ts'
-import { createAgentTraceFromEnv, type AgentTrace } from './agent-trace.ts'
+import { createAgentTraceFromEnv, type AgentTrace } from './runtime/agent/agent-trace.ts'
 import {
   BrokerDenied,
   RequestBroker,
@@ -39,25 +39,25 @@ import {
   type BrokerOptions,
   type BrokerRaceBurstResult,
   type Grant,
-} from './broker.ts'
-import { CanaryBroker, scanSecondOrderMarkers, type SecondOrderStore } from './canary-broker.ts'
+} from './boundary/transport/broker.ts'
+import { CanaryBroker, scanSecondOrderMarkers, type SecondOrderStore } from './boundary/transport/canary-broker.ts'
 import { hasCuratedAdvisory, queryCves } from './cve-broker.ts'
-import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './derived-custody.ts'
-import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './principal-custody.ts'
+import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
+import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { runAllRunDisposers, settleOrReport, settleOrReportAsync } from './run-disposers.ts'
 import { emitRunLivenessViolations } from './lifecycle.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
-import { normalizeEndpointTemplate } from './dedupe.ts'
+import { normalizeEndpointTemplate } from './core/dedup/dedupe.ts'
 import {
   conventionalWordlistEnabled,
   defaultEngineMaxDurationMs,
   defaultEngineMaxRequests,
   deterministicWallMarginMs,
   stagingProbeTag,
-} from './deterministic-engine.ts'
+} from './discovery/detectors/deterministic-engine.ts'
 import { proofReceiptMode } from './proof-receipt.ts'
-import { VERIFY_RPC_SDK_VERSION } from './verify-rpc.ts'
-import { buildBrokeredTransportHandlers } from './exec-brokered-transport.ts'
+import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
+import { buildBrokeredTransportHandlers } from './boundary/transport/exec-brokered-transport.ts'
 import {
   createExchangeRecorder,
   findFindingRow,
@@ -67,19 +67,19 @@ import {
   type ExecActiveJob,
   type ExecCoordinatorTask,
   type ExecCoreServices,
-} from './exec-exchange.ts'
-import { ExecFloorLane } from './exec-floor-lane.ts'
+} from './orchestration/exec-exchange.ts'
+import { ExecFloorLane } from './orchestration/assignments/exec-floor-lane.ts'
 import {
   ExecReconPlanner,
   HOP_CONTINUATION_DIRECTIVE,
   MAX_WORKSPACE_DIGEST_BYTES,
   buildWorkspaceSourceDigest,
-} from './exec-recon-planner.ts'
-export { HOP_CONTINUATION_DIRECTIVE, MAX_WORKSPACE_DIGEST_BYTES, buildWorkspaceSourceDigest } from './exec-recon-planner.ts'
-import { ExecVerifier } from './exec-verify.ts'
-import { ExecWorkerRunner, type ExecBrokeredTransportContext } from './exec-worker-runner.ts'
-export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './exec-verify.ts'
-import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './github-connector.ts'
+} from './orchestration/planner/exec-recon-planner.ts'
+export { HOP_CONTINUATION_DIRECTIVE, MAX_WORKSPACE_DIGEST_BYTES, buildWorkspaceSourceDigest } from './orchestration/planner/exec-recon-planner.ts'
+import { ExecVerifier } from './verify/inline/exec-verify.ts'
+import { ExecWorkerRunner, type ExecBrokeredTransportContext } from './orchestration/assignments/exec-worker-runner.ts'
+export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
+import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './remediation/github-connector.ts'
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
@@ -87,16 +87,16 @@ import {
   privateModelProfiles,
   resolveProfilePoolForRole,
   type ResolvedModelProfile,
-} from './model-settings.ts'
-import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './oob-drain.ts'
-import { generateAndReviewPatch } from './patch-workflow.ts'
-import { PersonaAuthManager, type PersonaSessionClone } from './persona-auth.ts'
-import { personaSecrets, resolveRunPersonas } from './persona-vault.ts'
-import { ProbePlanRegistry } from './probe-plan.ts'
-import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from './program-graph.ts'
-import { BudgetExceededError } from './provider.ts'
+} from './runtime/llm/model-settings.ts'
+import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
+import { generateAndReviewPatch } from './remediation/patch-workflow.ts'
+import { PersonaAuthManager, type PersonaSessionClone } from './boundary/auth/persona-auth.ts'
+import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
+import { ProbePlanRegistry } from './orchestration/frontier/probe-plan.ts'
+import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from './discovery/graph/program-graph.ts'
+import { BudgetExceededError } from './runtime/llm/provider.ts'
 import { redact, type NamedSecret } from './redact.ts'
-import { buildInlineVerifyFeedback } from './replay-verifier.ts'
+import { buildInlineVerifyFeedback } from './verify/replay/replay-verifier.ts'
 import {
   HOST_PLANNER_PRODUCER,
   PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
@@ -160,10 +160,10 @@ export {
   settleCodeAuditSuspects,
 } from './run-actor.ts'
 import type { RunDrainReport } from './run-context.ts'
-import { approvalRequests, findings } from './schema.ts'
-import { ScopedBrowser } from './scoped-browser.ts'
-import { bindScopedBrowserToGrant, registerScopedBrowserForRun, unregisterScopedBrowserForRun } from './verify-support.ts'
-import { runThreeStageSemanticAudit, toChainStepInputs, type SemanticAuditSuspect } from './semantic-audit.ts'
+import { approvalRequests, findings } from './storage/schema.ts'
+import { ScopedBrowser } from './boundary/browser/scoped-browser.ts'
+import { bindScopedBrowserToGrant, registerScopedBrowserForRun, unregisterScopedBrowserForRun } from './verify/script/verify-support.ts'
+import { runThreeStageSemanticAudit, toChainStepInputs, type SemanticAuditSuspect } from './discovery/audit/semantic-audit.ts'
 import { cloneWorkerPersona } from './session-isolation.ts'
 import { buildStaticWorkspaceSnapshotInWorker } from './static-workspace-snapshot.ts'
 import {
@@ -185,9 +185,9 @@ import {
   planTier3ApprovalTargets,
   registerStateChangeGrant,
 } from './tier3-approval.ts'
-import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from './worker-backend.ts'
-export { DEFAULT_OOB_DRAIN_MS, OOB_DRAIN_POLL_MS, resolveOobDrainMs } from './oob-drain.ts'
-export { selectRankedProbeTargets, type Phase0GraphwireExtras, type Phase0ProbePlanSummary } from './probe-plan.ts'
+import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from './runtime/sandbox/worker-backend.ts'
+export { DEFAULT_OOB_DRAIN_MS, OOB_DRAIN_POLL_MS, resolveOobDrainMs } from './orchestration/assignments/oob-drain.ts'
+export { selectRankedProbeTargets, type Phase0GraphwireExtras, type Phase0ProbePlanSummary } from './orchestration/frontier/probe-plan.ts'
 export { extractResourceRefsFromExchange as extractPersonaResourcesFromExchange } from './store.ts'
 import {
   diminishingReturnsDryThreshold,
@@ -233,9 +233,9 @@ import {
   type AssignmentThroughputMetrics,
   type RunOobDrainSummary,
   type RunOrchestrationState,
-} from './exec-dispatch.ts'
-export * from './exec-dispatch.ts'
-import { ExecBoardManager } from './exec-board.ts'
+} from './orchestration/assignments/exec-dispatch.ts'
+export * from './orchestration/assignments/exec-dispatch.ts'
+import { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
 
 type Active = ExecActiveJob
 type CoordinatorTask = ExecCoordinatorTask

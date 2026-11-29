@@ -23,7 +23,7 @@ import {
   listHeldoutSeedsWithIndices,
   type SeedDomain,
 } from '../benchmarks/realistic-bench/generator/seeds.ts'
-import { conventionalWordlistEnabled } from '../src/server/deterministic-engine.ts'
+import { conventionalWordlistEnabled } from '../src/server/discovery/detectors/deterministic-engine.ts'
 
 export const LEDGER_SCHEMA_VERSION = 1 as const
 export const DEFAULT_LEDGER_PATH = 'benchmarks/results/ledger.jsonl'

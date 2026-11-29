@@ -12,7 +12,7 @@ import {
   extractHackerTargetCandidates,
   runDiscoverySubdomainsForRun,
   type SubdomainDnsResolver,
-} from '../src/server/subdomain-discovery.ts'
+} from '../src/server/discovery/surface/subdomain-discovery.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 

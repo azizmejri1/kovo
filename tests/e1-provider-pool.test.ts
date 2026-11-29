@@ -40,7 +40,7 @@ import {
   recordProfileSuccess,
   saveModelProfile,
   type ResolvedModelProfile,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import {
   ProviderFailureError,
   TOOL_CALL_JSON_REPAIR_HINT,
@@ -50,15 +50,15 @@ import {
   providerPool,
   testProvider,
   type UsageEvent,
-} from '../src/server/provider.ts'
-import { inspectMorphBurstCooldown } from '../src/server/provider-stream.ts'
-import { modelProfiles } from '../src/server/schema.ts'
+} from '../src/server/runtime/llm/provider.ts'
+import { inspectMorphBurstCooldown } from '../src/server/runtime/llm/provider-stream.ts'
+import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   disposeRunTokenTelemetry,
   getRunTokenTelemetrySummary,
   recordProviderUsageTelemetry,
-} from '../src/server/token-telemetry.ts'
+} from '../src/server/runtime/llm/token-telemetry.ts'
 
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
 

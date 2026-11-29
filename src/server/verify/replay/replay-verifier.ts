@@ -6,14 +6,14 @@ import {
   replaySpecOrigins,
 } from '../../../replay-spec.ts'
 import type { DeclarativeReplaySpec, FloorRecipeEnvelope, ReplayAssertionOutcome } from '../../../replay-spec.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../../broker.ts'
-import type { CanaryBroker } from '../../canary-broker.ts'
-import { ScopedBrowser } from '../../scoped-browser.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
+import { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import type { Store } from '../../store.ts'
-import type { WorkerBackend } from '../../worker-backend.ts'
+import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 import { MAX_REPLAY_REGEX_HAYSTACK_LENGTH, isSafeRegexPattern, proofReceiptMode, safeRegexTest, validateReplayAgentScriptEnvelope, validateReplayRecipeEnvelope } from '../../proof-receipt.ts'
 import type { ProofReceipt, ProofReceiptMode, ReceiptVerification } from '../../proof-receipt.ts'
-import { persistedAgentScriptOf, retestPersistedAgentScript } from '../../agent-script-proof.ts'
+import { persistedAgentScriptOf, retestPersistedAgentScript } from '../script/agent-script-proof.ts'
 import { assessDeclarativeRetestHealth } from '../../retest-health.ts'
 import {
   CWE_TO_RECEIPT_CLASS,
@@ -56,8 +56,8 @@ export type {
 } from '../../replay-feedback.ts'
 
 // Agent-script proof execution lives in its own module; re-exported here.
-export { persistedAgentScriptOf, retestPersistedAgentScript, runAgentScriptProof } from '../../agent-script-proof.ts'
-export type { AgentScriptProofParams, AgentScriptProofResult } from '../../agent-script-proof.ts'
+export { persistedAgentScriptOf, retestPersistedAgentScript, runAgentScriptProof } from '../script/agent-script-proof.ts'
+export type { AgentScriptProofParams, AgentScriptProofResult } from '../script/agent-script-proof.ts'
 
 // Re-exported for tests and callers that only import the verifier.
 export {
@@ -67,8 +67,8 @@ export {
   normalizeStructuralTokens,
   structuralDiff,
   structuralSimilarity,
-} from '../../verify-support.ts'
-export type { CanaryWaitOutcome, ReplayCanaryWaitOptions, StructuralDiff } from '../../verify-support.ts'
+} from '../script/verify-support.ts'
+export type { CanaryWaitOutcome, ReplayCanaryWaitOptions, StructuralDiff } from '../script/verify-support.ts'
 
 export type ReplayVerdict = 'confirmed' | 'static_verified' | 'dismissed' | 'inconclusive'
 export type RetestVerdict = 'reproduced' | 'fixed' | 'inconclusive'

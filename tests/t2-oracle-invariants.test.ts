@@ -18,10 +18,10 @@ import {
   type BooleanDifferentialRound,
   type ImpactStep,
 } from '../src/server/oracle-invariants.ts'
-import { browserSessionSeam, retestPersistedRecipe } from '../src/server/floor-recipe-engine.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult } from '../src/server/broker.ts'
-import type { BrowserVisitResult, ScopedBrowser } from '../src/server/scoped-browser.ts'
+import { browserSessionSeam, retestPersistedRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
+import type { BrowserVisitResult, ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

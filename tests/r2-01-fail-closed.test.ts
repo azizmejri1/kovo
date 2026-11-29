@@ -3,18 +3,18 @@ import test from 'node:test'
 import {
   computeHostApprovalRiskFloor,
   evaluateTier3Approval,
-} from '../src/server/approval-judge.ts'
-import type { ApprovalDecisionKind, ApprovalRiskLevel } from '../src/server/approval-judge.ts'
-import { BrokerCircuitOpen, RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
+import type { ApprovalDecisionKind, ApprovalRiskLevel } from '../src/server/boundary/transport/approval-judge.ts'
+import { BrokerCircuitOpen, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   classifyRequestMutation,
   RequestAdmissionEngine,
   resolveGrantApprovalContext,
-} from '../src/server/request-admission.ts'
-import type { AdmissionGrant } from '../src/server/request-admission.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
-import { tenantTagForRun } from '../src/server/scope-policy.ts'
+} from '../src/server/boundary/transport/request-admission.ts'
+import type { AdmissionGrant } from '../src/server/boundary/transport/request-admission.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
+import { tenantTagForRun } from '../src/server/core/scope/policy.ts'
 
 const APP_ORIGIN = 'https://app.r2-01.example'
 const PUBLIC_ADDR = { address: '93.184.216.34', family: 4 as const }

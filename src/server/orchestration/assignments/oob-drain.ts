@@ -8,7 +8,7 @@
  * pending, so local-lab benchmark runs keep their zero-latency behavior.
  */
 import { eq } from 'drizzle-orm'
-import { reports } from '../../schema.ts'
+import { reports } from '../../storage/schema.ts'
 import type { Assignment, Run, Store } from '../../store.ts'
 
 /** Bounded grace the report waits for late async OOB callbacks (Fixture #2: 15–30 s). */

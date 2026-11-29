@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { resolveOobCallbackPorts, createEngineEnv } from '../scripts/benchmark-env.ts'
 import { profileCaps } from '../scripts/benchmark-probes.ts'
-import type { CanaryBroker } from '../src/server/canary-broker.ts'
+import type { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   runKovoAgainstMaterialized, startOobCanaryBroker,
 } from '../benchmarks/realistic-bench/kovo-adapter.ts'

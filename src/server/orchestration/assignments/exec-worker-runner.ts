@@ -4,26 +4,26 @@ import { join } from 'node:path'
 import { and, eq } from 'drizzle-orm'
 import { maxInlineVerifyRetries, type CheckCoverage, type CodeLocation } from '../../../domain.ts'
 import { declarativeReplaySpecSchema, replaySpecOrigins, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
-import { ActiveClock, getRunClock, registerAssignmentClock, type DeadlineTimerHandle } from '../../active-clock.ts'
-import { createCheckpointOnlySessionGuard } from '../../agent-prompts.ts'
+import { ActiveClock, getRunClock, registerAssignmentClock, type DeadlineTimerHandle } from '../scope/active-clock.ts'
+import { createCheckpointOnlySessionGuard } from '../../runtime/agent/agent-prompts.ts'
 import {
   KOVO_VERIFY_TS_ONLY_ERROR, createBoardTools, filterHandlersForSpecialist, injectBoardTurnInstructions,
   listSkills, loadSkill, parseNegativeEdgeGapReason, resolveSpecialistProfile, routeStepToSpecialist,
   runAgentSession, selectPreInjectionSkills, summarizeKovoVerifyOutcome, workerInvestigationPrompt,
   type AgentSessionHandle, type GapValidationEvent, type KovoVerifyArgs, type KovoVerifyRuntime,
   type ProofObligationEvent, type WorkerToolHandlers,
-} from '../../agent-session.ts'
-import { detectKovoVerifyScriptAliases, recordKovoVerifyAliasUsage, type KovoVerifyAliasKey } from '../../verify-runner.ts'
-import type { AgentTrace } from '../../agent-trace.ts'
-import { BrokerDenied, type BrokerExchangeResult, type Grant } from '../../broker.ts'
+} from '../../runtime/agent/agent-session.ts'
+import { detectKovoVerifyScriptAliases, recordKovoVerifyAliasUsage, type KovoVerifyAliasKey } from '../../verify/script/verify-runner.ts'
+import type { AgentTrace } from '../../runtime/agent/agent-trace.ts'
+import { BrokerDenied, type BrokerExchangeResult, type Grant } from '../../boundary/transport/broker.ts'
 import { AssignmentProofHandoffState, DERIVED_CAPABILITY_HANDLE_RE, isActiveProofDraft, type NegativeEdge } from '../../capability-ledger.ts'
 import type { CompositeProofReceipt, CompositeReceiptVerification, HostSignedTranscript } from '../../composite-receipt.ts'
 import { extractCoverageEvidenceMetadata } from '../../coverage-category.ts'
 import { queryCves } from '../../cve-broker.ts'
-import { DerivedCapabilityVault, vaultScrubDescriptors } from '../../derived-custody.ts'
-import { createEgressSanitizer } from '../../egress-sanitizer.ts'
-import { createProviderLlmCall, evaluateSubmissionDedupe, extractSpecDedupeFields, normalizeEndpointTemplate } from '../../dedupe.ts'
-import type { ExecBoardManager } from '../../exec-board.ts'
+import { DerivedCapabilityVault, vaultScrubDescriptors } from '../../boundary/custody/derived.ts'
+import { createEgressSanitizer } from '../../boundary/egress/sanitizer.ts'
+import { createProviderLlmCall, evaluateSubmissionDedupe, extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
+import type { ExecBoardManager } from '../frontier/exec-board.ts'
 import {
   ProviderNoTokenWatchdog, createAutoDisposedRunState, type RunOrchestrationStateStore,
   buildBolaTestQueue, classifyWorkerErrorToStepStatus, collectAllPages, compactText, computeDynamicStepBudget,
@@ -36,30 +36,30 @@ import {
   ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder,
   findFindingRow, llmRunHooks, publicPersonasFromGrant, retryLimitExceededFeedback,
   type ExecActiveJob, type ExecCoreServices,
-} from '../../exec-exchange.ts'
+} from '../exec-exchange.ts'
 import { DETERMINISTIC_PARAM_HINT_RE } from './exec-floor-lane.ts'
-import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../../exec-recon-planner.ts'
-import { FindingsRepository } from '../../store-findings.ts'
-import { STATIC_AST_LIVE_TARGET_REJECT_MESSAGE, guardConfirmedFindingMutation, isLiveRuntimeVerificationRun, type ExecVerifier, type InlineDeferredFindingCandidate } from '../../exec-verify.ts'
-import { extractVerifiedNegativeEdge } from '../../exploiter-tools.ts'
-import { normalizeRouteTemplate } from '../../route-template.ts'
-import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../../model-settings.ts'
-import type { PersonaAuthManager, PersonaSessionClone } from '../../persona-auth.ts'
-import { crawlStateGraph } from '../../phase0-recon.ts'
+import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'
+import { FindingsRepository } from '../../storage/repos/findings.ts'
+import { STATIC_AST_LIVE_TARGET_REJECT_MESSAGE, guardConfirmedFindingMutation, isLiveRuntimeVerificationRun, type ExecVerifier, type InlineDeferredFindingCandidate } from '../../verify/inline/exec-verify.ts'
+import { extractVerifiedNegativeEdge } from '../../runtime/tools/exploiter-tools.ts'
+import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
+import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
+import type { PersonaAuthManager, PersonaSessionClone } from '../../boundary/auth/persona-auth.ts'
+import { crawlStateGraph } from '../../discovery/providers/phase0-recon.ts'
 import { resolveProviderRuntimePolicy } from '../../provider-runtime-policy.ts'
-import { createProviderStreamTelemetry, resolveProfileNoTokenWatchdogMs } from '../../provider-stream.ts'
-import { BudgetExceededError, ProviderFailureError, QuotaExhaustedError, classifyProviderFailure, evaluateRoleProviderCircuit } from '../../provider.ts'
+import { createProviderStreamTelemetry, resolveProfileNoTokenWatchdogMs } from '../../runtime/llm/provider-stream.ts'
+import { BudgetExceededError, ProviderFailureError, QuotaExhaustedError, classifyProviderFailure, evaluateRoleProviderCircuit } from '../../runtime/llm/provider.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import { defaultRetryGovernor, peekLatestProviderFailureForProfile } from '../../runtime/llm/retry-backoff.ts'
 import { sanitizeWorkerFactData } from '../../run-actor.ts'
 import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
-import { brokerExchanges, type ChainStepTerminalStatus } from '../../schema.ts'
+import { brokerExchanges, type ChainStepTerminalStatus } from '../../storage/schema.ts'
 import type { Assignment, BoardMessageRow, BrokerExchange, ChainStep, Fact, Run } from '../../store.ts'
 import { probeDifferential, probeSurface } from '../../surface-engine.ts'
-import { isDecoupledOrPtcExploiterEnabled, prepareExploiterSession } from '../../ptc-exploiter.ts'
+import { isDecoupledOrPtcExploiterEnabled, prepareExploiterSession } from '../../runtime/tools/ptc-exploiter.ts'
 import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
-import { recordProviderUsageTelemetry } from '../../token-telemetry.ts'
-import { buildWarmPoolPolicy, type WorkerBackend } from '../../worker-backend.ts'
+import { recordProviderUsageTelemetry } from '../../runtime/llm/token-telemetry.ts'
+import { buildWarmPoolPolicy, type WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 
 const CORPUS_SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token|x-session-token|x-secret|x-webhook-secret)$/i
 const CORPUS_SECRET_VALUE_RE = /-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\n]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]+|\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,})\b/gi

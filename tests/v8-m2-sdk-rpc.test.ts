@@ -17,9 +17,9 @@ import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { compositeProofReceiptSchema } from '../src/server/composite-receipt.ts'
-import { resetRunCustodyBudgets, SEAL_FIELD_NOT_FOUND_ERROR } from '../src/server/derived-custody.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { resetRunCustodyBudgets, SEAL_FIELD_NOT_FOUND_ERROR } from '../src/server/boundary/custody/derived.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   TranscriptStore,
   VERIFY_NONCE_ENV,
@@ -27,12 +27,12 @@ import {
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   verifyScript,
   type VerifyAttemptSession,
   type VerifyScriptOptions,
-} from '../src/server/verify-runner.ts'
+} from '../src/server/verify/script/verify-runner.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

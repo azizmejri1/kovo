@@ -11,8 +11,8 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { join, posix } from 'node:path'
 import { agentScriptProofEnvelopeSchema } from '../../../replay-spec.ts'
 import type { AgentScriptProofEnvelope } from '../../../replay-spec.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../broker.ts'
-import type { CanaryBroker } from '../../canary-broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import {
   compositeProofReceiptSchema,
   type CompositeProofReceipt,
@@ -21,9 +21,9 @@ import {
   type HostSignedTranscript,
 } from '../../composite-receipt.ts'
 import { parsePersonaPrivilegeProfile } from '../../causal-proof-compiler.ts'
-import { DerivedCapabilityVault, type DerivedCapabilityMeta } from '../../derived-custody.ts'
+import { DerivedCapabilityVault, type DerivedCapabilityMeta } from '../../boundary/custody/derived.ts'
 import { evaluateCompositeScriptVerdict, type V8CompositeProofBundle } from '../../kernel/receipts/composite-script.ts'
-import { createEgressSanitizer, type EgressSanitizer } from '../../egress-sanitizer.ts'
+import { createEgressSanitizer, type EgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import { resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import { buildAgentScriptReceipt } from '../../proof-receipt.ts'
@@ -50,8 +50,8 @@ import {
   prepareSessionScratchDir,
   resolveDoodScratchConfig,
   type WorkerBackend,
-} from '../../worker-backend.ts'
-import type { ReplayVerificationResult, RetestReplayResult, VerifyReplaySpecParams } from '../../replay-verifier.ts'
+} from '../../runtime/sandbox/worker-backend.ts'
+import type { ReplayVerificationResult, RetestReplayResult, VerifyReplaySpecParams } from '../replay/replay-verifier.ts'
 
 export function resolveVerifyRpcHostDir(
   assignmentId: string,

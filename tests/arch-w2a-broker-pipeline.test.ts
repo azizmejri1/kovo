@@ -10,7 +10,7 @@
  *   5. Scoped W2-A `scripts/path-moves.json` ledger validation.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { createServer as createH2Server } from 'node:http2'
 import type { ServerHttp2Session, ServerHttp2Stream } from 'node:http2'
 import type { AddressInfo } from 'node:net'
@@ -529,20 +529,18 @@ test('W2-A RequestBroker H2: executeHttp2Exchange dials the pinned loopback HTTP
 })
 
 // ---------------------------------------------------------------------------------------------
-// 4. Shim parity & 5. scoped ledger validation
+// 4. Shim retirement (W4-D) & 5. scoped ledger validation
 // ---------------------------------------------------------------------------------------------
 
-test('W2-A shims: the six flat modules re-export identical runtime bindings to their canonical modules', async () => {
+test('W2-A shims: the six flat D3=A shims are retired (W4-D) and the canonical modules carry the runtime bindings', async () => {
   for (const name of MOVED) {
-    const flat = await import(`../src/server/${name}.ts`) as Record<string, unknown>
+    assert.equal(existsSync(join(REPO_ROOT, `src/server/${name}.ts`)), false, `${name}: flat D3=A shim must be deleted after W4-D`)
     const canonical = await import(`../src/server/boundary/transport/${name}.ts`) as Record<string, unknown>
-    assert.deepEqual(Object.keys(flat).sort(), Object.keys(canonical).sort(), `${name}: identical runtime keys`)
     assert.ok(Object.keys(canonical).length > 0, `${name}: exports runtime bindings`)
-    for (const key of Object.keys(canonical)) assert.equal(flat[key], canonical[key], `${name}.${key}: same binding`)
   }
 })
 
-test('W2-A ledger: the six boundary/transport moves are recorded, valid, and backed by pure shims', () => {
+test('W2-A ledger: the six boundary/transport moves are recorded and valid with their shims retired', () => {
   const ledger = loadRepoMoveLedger(REPO_ROOT)
   const mine = ledger.moves.filter(m => m.wave === 'W2' && m.to.startsWith('src/server/boundary/transport/'))
   assert.deepEqual(
@@ -554,9 +552,8 @@ test('W2-A ledger: the six boundary/transport moves are recorded, valid, and bac
     assert.equal(move.to, `src/server/boundary/transport/${name}`)
     assert.equal(move.kind, 'move')
     assert.equal(move.shimExpiresWave, 'W4-D')
-    const shim = inspectReexportShim(join(REPO_ROOT, move.from))
-    assert.ok(shim.ok, `${move.from}: ${shim.reason}`)
-    assert.deepEqual([...shim.specifiers], [`./boundary/transport/${name}`])
+    assert.equal(existsSync(join(REPO_ROOT, move.from)), false, `${move.from}: D3=A shim must be deleted after W4-D`)
+    assert.equal(inspectReexportShim(join(REPO_ROOT, move.to)).ok, false, `${move.to} must be the real module`)
   }
   const errors = validateLedgerEntries(REPO_ROOT, { version: 1, moves: mine }).errors
   assert.equal(errors.length, 0, errors.join('\n'))

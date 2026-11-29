@@ -24,8 +24,8 @@ import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   CapabilityLedgerError,
   computeArtifactDigest,
@@ -38,12 +38,12 @@ import {
   coordinatorSchedulerDecision,
   formatHopCheckpointForAssignment,
   nextPlannerDryRounds,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   ExecReconPlanner,
   seedRecordToLedgerInput,
   type ExecReconPlannerHost,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
   MAX_CHECKPOINT_BRIEF_BYTES,
   type FrontierBranch,
@@ -54,8 +54,8 @@ import {
   toCapabilityLedgerSeeds,
   type SourceFileInput,
 } from '../src/server/invariant-synthesizer.ts'
-import { ProbePlanRegistry } from '../src/server/probe-plan.ts'
-import { extractProgramGraph } from '../src/server/program-graph.ts'
+import { ProbePlanRegistry } from '../src/server/orchestration/frontier/probe-plan.ts'
+import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 

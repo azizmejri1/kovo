@@ -14,25 +14,25 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/broker.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   extractRepoProgramGraph,
   ingestDeclaredApiSurfaceAsync,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   extractProgramGraph,
   mapServicesToOrigins,
   resolveRouteSinkPaths,
-} from '../src/server/program-graph.ts'
+} from '../src/server/discovery/graph/program-graph.ts'
 import {
   runThreeStageSemanticAudit,
   type SemanticAuditContext,
-} from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/audit/semantic-audit.ts'
 import { buildStaticWorkspaceSnapshot } from '../src/server/static-workspace-snapshot.ts'
 import { maxParamCandidates, maxWorkerPaths, probeSurface } from '../src/server/surface-engine.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
 function writeTree(root: string, files: Record<string, string>): void {

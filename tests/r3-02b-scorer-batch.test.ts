@@ -19,7 +19,7 @@ import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 
 import type { Scorecard } from '../benchmarks/realistic-bench/lib/types.ts'
-import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify-rpc.ts'
+import { VERIFY_RPC_SDK_VERSION } from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   EffectiveConfigMismatchError,
   computeEffectiveConfig,

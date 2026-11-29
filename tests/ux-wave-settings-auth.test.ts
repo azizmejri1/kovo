@@ -15,22 +15,22 @@ import {
   importProjectSpec,
   maxDnsExportBytes,
 } from '../src/domain.ts'
-import { parseDnsInventory } from '../src/passive-dns.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { parseDnsInventory } from '../src/shared/passive-dns.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   checkModelConnection,
   listModelProfiles,
   privateModelProfiles,
   recordProfileFailure,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import {
   extractSupabaseConfigFromText,
   isSupabaseCredentialHost,
   PersonaAuthError,
   PersonaAuthManager,
-} from '../src/server/persona-auth.ts'
-import { buildPersonaHeader, createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
+import { buildPersonaHeader, createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 import { resolvePrimaryLabRepoDir, testPersonaAuth } from '../src/server/worker-session-reader.ts'
 

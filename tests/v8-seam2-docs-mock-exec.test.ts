@@ -50,16 +50,16 @@ import {
   KOVO_VERIFY_HELPERS,
   KOVO_VERIFY_MULTIHOP_HELPERS,
   KOVO_VERIFY_TOOL_DESCRIPTION,
-} from '../src/server/agent-prompts.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+} from '../src/server/runtime/agent/agent-prompts.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES,
   formatDerivedCapabilityHandle,
 } from '../src/server/capability-ledger.ts'
 import { Execution, extractContinuationDepth } from '../src/server/execution.ts'
-import { computeFindingFingerprint } from '../src/server/finding-fingerprint.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
-import { events, findings, replaySpecs } from '../src/server/schema.ts'
+import { computeFindingFingerprint } from '../src/server/core/dedup/finding-fingerprint.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { events, findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   VERIFY_NONCE_HEADER,
@@ -67,14 +67,14 @@ import {
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
   prepareVerifyScript,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   LinuxWorkerBackend,
   type VerifyScriptRequest,
   type VerifyScriptResult,
   type WorkerSession,
   type WorkerSessionOptions,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -82,7 +82,7 @@ process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SDK_TS_PATH = join(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts')
 const DERIVED_CUSTODY_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/derived-custody.ts', loadRepoMoveLedger(REPO_ROOT)))
-const VERIFY_RPC_PATH = join(REPO_ROOT, 'src/server/verify-rpc.ts')
+const VERIFY_RPC_PATH = join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts')
 const MULTIHOP_SKILL_PATH = join(REPO_ROOT, 'src/skills/multihop-chains.md')
 const AGENT_PROMPTS_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
 

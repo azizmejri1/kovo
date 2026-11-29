@@ -12,15 +12,15 @@ import {
   detectMultipartRequest,
   hasDeclaredMultipartContentType,
   STATE_CHANGE_APPROVAL_TTL_MS,
-} from './approval-judge.ts'
+} from './boundary/transport/approval-judge.ts'
 import type {
   MultipartBodyPart,
   MultipartRequestKind,
   StateChangeApprovalLedger,
   StateChangeFingerprintInput,
-} from './approval-judge.ts'
+} from './boundary/transport/approval-judge.ts'
 import { computeApprovalHeadersDigest, normalizeOriginKey } from './approval-pattern.ts'
-import { detectMethodOverride } from './scope-policy.ts'
+import { detectMethodOverride } from './core/scope/policy.ts'
 import type { Run } from './store.ts'
 
 /** Upper bound on per-instance grants a single synchronized burst may register (broker caps bursts at 10). */

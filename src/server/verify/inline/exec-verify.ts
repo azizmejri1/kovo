@@ -21,8 +21,8 @@ import {
 import { declarativeReplaySpecSchema, replaySpecOrigins, type AgentScriptProofEnvelope, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { attributionFromTaxonomy, cweFamilyFromTaxonomy, type TaxonomyCategory } from '../../../vuln-taxonomy.ts'
 import { accessPolicyReviews } from '../../access-policy-checks.ts'
-import { BrokerDenied, type BrokerExchangeResult, type Grant, type RequestBroker } from '../../broker.ts'
-import type { CanaryBroker } from '../../canary-broker.ts'
+import { BrokerDenied, type BrokerExchangeResult, type Grant, type RequestBroker } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import {
   LEGACY_PYTHON_PROOF_REASON,
   runAgentScriptProof,
@@ -31,7 +31,7 @@ import {
   type AgentScriptProofParams,
   type AgentScriptProofResult,
   type V8CompositeProofBundle,
-} from '../../agent-script-proof.ts'
+} from '../script/agent-script-proof.ts'
 import {
   ALWAYS_QUARANTINED_KINDS,
   DERIVED_CAPABILITY_HANDLE_RE,
@@ -61,11 +61,11 @@ import {
   vaultScrubDescriptors,
   type DerivedCapabilityMeta,
   type DerivedSecretKind,
-} from '../../derived-custody.ts'
+} from '../../boundary/custody/derived.ts'
 import { checkCoverage, readComparisons, verificationCommand, type EvidenceReview } from '../../evidence-checks.ts'
 import { isFixedEligibleFailureReason } from '../../retest-health.ts'
 import { executeCompiledVerifyFixPredicate, readCompiledVerifyFixPredicate } from '../../verify-fix-predicate.ts'
-import type { ExecBoardManager } from '../../exec-board.ts'
+import type { ExecBoardManager } from '../../orchestration/frontier/exec-board.ts'
 import {
   ExecServiceModule,
   createExchangeRecorder,
@@ -76,14 +76,14 @@ import {
   type ExecCoreServices,
   type ExecReviewInput,
   type ExecTier3ApprovalInput,
-} from '../../exec-exchange.ts'
+} from '../../orchestration/exec-exchange.ts'
 import {
   computeFindingFingerprint,
   normalizeCwe,
   normalizeEndpointTemplate,
   normalizeOrigin,
-} from '../../finding-fingerprint.ts'
-import { CWE_TO_RECEIPT_CLASS, SEVERITY_BY_CLASS } from '../../floor-recipe-engine.ts'
+} from '../../core/dedup/finding-fingerprint.ts'
+import { CWE_TO_RECEIPT_CLASS, SEVERITY_BY_CLASS } from '../floor/floor-recipe-engine.ts'
 import { alignClaimClass, resolvePersonaIdentity, type RoleName } from '../../oracle-invariants.ts'
 import { resolveBasePersonaHandle, resolveSealedCapabilitySyncContext } from '../../own-org-terminal-guard.ts'
 import {
@@ -93,7 +93,7 @@ import {
   type ReceiptOobEvent,
   type ReceiptVerification,
 } from '../../proof-receipt.ts'
-import { BudgetExceededError } from '../../provider.ts'
+import { BudgetExceededError } from '../../runtime/llm/provider.ts'
 import { redact, redactExactValues, redactJsonValue, type NamedSecret } from '../../redact.ts'
 import {
   buildInlineVerifyFeedback,
@@ -101,13 +101,13 @@ import {
   retestReplaySpec,
   verifyReplaySpec,
   verifyReplaySpecInline,
-} from '../../replay-verifier.ts'
+} from '../replay/replay-verifier.ts'
 import { responseReview } from '../../response-checks.ts'
 import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../../safety-primitives.ts'
-import { canaries, findings, type ReplayProofReceiptRow } from '../../schema.ts'
+import { canaries, findings, type ReplayProofReceiptRow } from '../../storage/schema.ts'
 
 export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
-import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../store-findings.ts'
+import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../storage/repos/findings.ts'
 import { isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, originsEquivalentForAgentProofDedupe, resolveCompositeSupersessionMatch } from '../../core/dedup/index.ts'
 export { originsEquivalentForAgentProofDedupe }
 import { citedProofExchangeIds, evaluateProofPromotion } from '../../oracle-spec.ts'
@@ -126,8 +126,8 @@ import {
 } from '../../store.ts'
 import type {
   VerifyTranscriptRecord,
-} from '../../verify-rpc.ts'
-import { LinuxWorkerBackend, type WorkerBackend } from '../../worker-backend.ts'
+} from '../rpc/verify-rpc.ts'
+import { LinuxWorkerBackend, type WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 type Active = ExecActiveJob
 type Capture = ExecCapture
 type ReviewInput = ExecReviewInput

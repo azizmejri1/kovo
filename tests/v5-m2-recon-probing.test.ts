@@ -10,8 +10,8 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   bodyStructuralSignature,
   crawlStateGraph,
@@ -20,8 +20,8 @@ import {
   isSoftNotFound,
   normalizeDiscoveryTemplate,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import type { ScopedBrowser } from '../src/server/scoped-browser.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { loadSafeTemplates, selectSafeTemplates } from '../src/templates/loader.ts'
 import { techTagsFromManifests, techTagsFromResponse } from '../src/templates/tech-tags.ts'
 import {

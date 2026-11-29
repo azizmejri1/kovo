@@ -8,8 +8,8 @@
       "src/server/kernel/receipts/composite-script.ts",
       "src/server/composite-receipt.ts",
       "src/server/kernel/receipts/composite-host.ts",
-      "src/server/floor-recipe-engine.ts",
-      "src/server/replay-verifier.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/proof-receipt.ts",
       "src/server/retest-health.ts"
     ],
     "classes": [

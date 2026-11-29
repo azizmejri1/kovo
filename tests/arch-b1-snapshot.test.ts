@@ -23,15 +23,15 @@ import {
   isSecretWorkspacePath,
   snapshotSourceFiles,
 } from '../src/server/static-workspace-snapshot.ts'
-import { extractProgramGraph } from '../src/server/program-graph.ts'
+import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
 import { synthesizeInvariants } from '../src/server/invariant-synthesizer.ts'
 import {
   extractRepoProgramGraph,
   extractStaticFrameworkRoutes,
   readRepoManifests,
-} from '../src/server/phase0-recon.ts'
-import { runThreeStageSemanticAudit } from '../src/server/semantic-audit.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import { runThreeStageSemanticAudit } from '../src/server/discovery/audit/semantic-audit.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))

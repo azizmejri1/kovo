@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { Candidate, Finding } from '../../../domain.ts'
 import { declarativeReplaySpecSchema, replaySpecOrigins, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
-import { BrokerDenied, type BrokerExchangeResult, type Grant } from '../../broker.ts'
-import { checkStructuralDuplicate, extractSpecDedupeFields } from '../../dedupe.ts'
+import { BrokerDenied, type BrokerExchangeResult, type Grant } from '../../boundary/transport/broker.ts'
+import { checkStructuralDuplicate, extractSpecDedupeFields } from '../../core/dedup/dedupe.ts'
 import {
   agenticFloorWallMarginMs,
   runDeterministicEngine,
@@ -10,7 +10,7 @@ import {
   type EngineEndpoint,
   type EngineLead,
   type EnginePersona,
-} from '../../deterministic-engine.ts'
+} from '../../discovery/detectors/deterministic-engine.ts'
 import {
   CODE_LEAD_PRIORITY_RISK,
   DETERMINISTIC_PROBE_CAP,
@@ -30,17 +30,17 @@ import {
   recordReportedFindingCoverage,
   type ExecActiveJob,
   type ExecCoreServices,
-} from '../../exec-exchange.ts'
+} from '../exec-exchange.ts'
 import { graphLeadTargets } from '../../graph-leads.ts'
 import { bogusIdFor } from '../../floor-heuristics.ts'
-import { TYPED_RECIPE_ASSERTION, floorActorFor } from '../../floor-recipe-engine.ts'
+import { TYPED_RECIPE_ASSERTION, floorActorFor } from '../../verify/floor/floor-recipe-engine.ts'
 import { resolvePersonaIdentity } from '../../oracle-invariants.ts'
-import { resolveRunPersonas } from '../../persona-vault.ts'
-import { listEndpointsPaged } from '../../phase0-recon.ts'
-import type { ProbePlanRegistry } from '../../probe-plan.ts'
-import { BudgetExceededError } from '../../provider.ts'
+import { resolveRunPersonas } from '../../boundary/custody/vault.ts'
+import { listEndpointsPaged } from '../../discovery/providers/phase0-recon.ts'
+import type { ProbePlanRegistry } from '../frontier/probe-plan.ts'
+import { BudgetExceededError } from '../../runtime/llm/provider.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
-import { tenantTagForRun } from '../../scope-policy.ts'
+import { tenantTagForRun } from '../../core/scope/policy.ts'
 import type { Assignment, ReplaySpecRow, Run, Store } from '../../store.ts'
 import { probeDifferential, probeSurface } from '../../surface-engine.ts'
 

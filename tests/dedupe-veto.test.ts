@@ -14,14 +14,14 @@ import { describe, test } from 'node:test'
 import { ORIGIN_WIDE_CWE_KEYS, isOriginWideCwe, normalizeCwe } from '../src/finding-keys.ts'
 import { UNCLASSIFIED_TAXONOMY_KEY, cweFamiliesConflict, cweFamiliesIntersect } from '../src/vuln-taxonomy.ts'
 import * as reportSummary from '../src/report-summary.ts'
-import * as dedupe from '../src/server/dedupe.ts'
+import * as dedupe from '../src/server/core/dedup/dedupe.ts'
 import {
   evaluateSubmissionDedupe,
   judgeSemanticDuplicate,
   sameFindingPredicate,
-} from '../src/server/dedupe.ts'
-import type { DedupeCandidate, ExistingFindingRef, MutatedInput, SemanticDedupeLlmCall } from '../src/server/dedupe.ts'
-import * as findingFingerprint from '../src/server/finding-fingerprint.ts'
+} from '../src/server/core/dedup/dedupe.ts'
+import type { DedupeCandidate, ExistingFindingRef, MutatedInput, SemanticDedupeLlmCall } from '../src/server/core/dedup/dedupe.ts'
+import * as findingFingerprint from '../src/server/core/dedup/finding-fingerprint.ts'
 
 const origin = 'https://app.northstar.example'
 

@@ -21,8 +21,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { runAgentScriptProof, retestPersistedAgentScript } from '../src/server/agent-script-proof.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { runAgentScriptProof, retestPersistedAgentScript } from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES,
   formatDerivedCapabilityHandle,
@@ -36,25 +36,25 @@ import {
 import {
   CHECKPOINT_CAP_SKILL_PREFIX,
   extractCheckpointCapIdFromStep,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution, runV8AgentScriptProof } from '../src/server/execution.ts'
 import { buildHopCheckpointBrief, type FrontierBranch } from '../src/server/frontier-scheduler.ts'
 import { dispatchInvestigations } from '../src/server/graph-coordinator.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import type {
   VerifyScriptRequest,
   VerifyScriptResult,
   WorkerBackend,
   WorkerSession,
   WorkerSessionOptions,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
@@ -465,7 +465,7 @@ test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof 
   // Exact same function reference, zero monkey-patching in exec-verify.ts or agent-script-proof.ts!
   assert.equal(runV8AgentScriptProof, runAgentScriptProof)
   const execVerifySrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-  const agentProofSrc = readFileSync(join(REPO_ROOT, 'src/server/agent-script-proof.ts'), 'utf8')
+  const agentProofSrc = readFileSync(join(REPO_ROOT, 'src/server/verify/script/agent-script-proof.ts'), 'utf8')
   assert.equal(execVerifySrc.includes('server.verifyComposite ='), false, 'exec-verify.ts must not monkey-patch server.verifyComposite')
   assert.equal(agentProofSrc.includes('server.verifyComposite ='), false, 'agent-script-proof.ts must not monkey-patch server.verifyComposite')
 

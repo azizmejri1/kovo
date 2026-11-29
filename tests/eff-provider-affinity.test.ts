@@ -8,8 +8,8 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
-import { orderProfiles, providerPool, type PoolAffinityState, type ProviderOptions } from '../src/server/provider.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { orderProfiles, providerPool, type PoolAffinityState, type ProviderOptions } from '../src/server/runtime/llm/provider.ts'
 
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
 

@@ -13,22 +13,22 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ApprovalPolicy } from '../src/domain.ts'
-import { authorizeStateChange, evaluateTier3Approval } from '../src/server/approval-judge.ts'
-import { stagingProbeTag, tagStagingEntityBody, tagStagingEntityForm } from '../src/server/deterministic-engine.ts'
+import { authorizeStateChange, evaluateTier3Approval } from '../src/server/boundary/transport/approval-judge.ts'
+import { stagingProbeTag, tagStagingEntityBody, tagStagingEntityForm } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   classifyRequestMutation,
   isDurableRouteLeaseEligible,
   RequestAdmissionEngine,
-} from '../src/server/request-admission.ts'
-import type { AdmissionGrant } from '../src/server/request-admission.ts'
+} from '../src/server/boundary/transport/request-admission.ts'
+import type { AdmissionGrant } from '../src/server/boundary/transport/request-admission.ts'
 import {
   detectMethodOverride,
   evaluateScopeRequest,
   MAX_OVERRIDE_BODY_SCAN_CHARS,
   requestCarriesTenantTag,
   tenantTagForRun,
-} from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 
 const APP_ORIGIN = 'https://app.example.test'
 const RUN_ID = 'run-r3h1-verify'

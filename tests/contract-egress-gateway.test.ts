@@ -33,8 +33,8 @@ import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 import { gzipSync } from 'node:zlib'
 import ts from 'typescript'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/broker.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   EgressDeniedError,
   EgressGateway,
@@ -47,14 +47,14 @@ import {
   egressRawHttp1,
   isMetadataOrLinkLocalAddress,
   isPublicIpAddress,
-} from '../src/server/egress-gateway.ts'
+} from '../src/server/boundary/egress/gateway.ts'
 import {
   ScopedBrowser,
   chromiumLaunchArgs,
   originLockInitScript,
-} from '../src/server/scoped-browser.ts'
-import type { PlaywrightBrowserLike } from '../src/server/scoped-browser.ts'
-import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify-rpc.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
+import type { PlaywrightBrowserLike } from '../src/server/boundary/browser/scoped-browser.ts'
+import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)
 
@@ -1076,12 +1076,15 @@ function findRawDialersInSource(relPath: string, source: string): RawDialerHit[]
 describe('Contract: single canonical EgressGateway dialer across src/server/*.ts', () => {
   test('forbids persona-auth.ts, scoped-browser.ts, broker.ts, verify-rpc.ts, and any unapproved file from raw outbound dialers', () => {
     assert.equal('src/server/persona-auth.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'persona-auth.ts must NOT be in raw-dialer allowlist')
+    assert.equal('src/server/boundary/auth/persona-auth.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'boundary/auth/persona-auth.ts (moved W1-A) must NOT be in raw-dialer allowlist')
     assert.equal('src/server/scoped-browser.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'scoped-browser.ts must NOT be in raw-dialer allowlist')
     assert.equal('src/server/boundary/browser/scoped-browser.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'boundary/browser/scoped-browser.ts (moved W1-D) must NOT be in raw-dialer allowlist')
     assert.equal('src/server/broker.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'broker.ts must NOT be in raw-dialer allowlist')
     assert.equal('src/server/boundary/transport/broker.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'boundary/transport/broker.ts (moved W2-A) must NOT be in raw-dialer allowlist')
     assert.equal('src/server/verify-rpc.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'verify-rpc.ts must NOT be in raw-dialer allowlist')
+    assert.equal('src/server/verify/rpc/verify-rpc.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'verify/rpc/verify-rpc.ts (moved W4-A3) must NOT be in raw-dialer allowlist')
     assert.equal('src/server/provider.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'provider.ts must NOT be in raw-dialer allowlist')
+    assert.equal('src/server/runtime/llm/provider.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'runtime/llm/provider.ts (moved W1-C) must NOT be in raw-dialer allowlist')
 
     const serverFiles = collectServerTsFiles(join(repoRoot, 'src/server'))
     assert.ok(serverFiles.length > 40, `Expected src/server/*.ts files to scan, got ${serverFiles.length}`)

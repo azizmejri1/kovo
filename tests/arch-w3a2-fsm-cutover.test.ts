@@ -4,7 +4,7 @@
  * two D3=A ledger-tracked orchestration leaf moves. Hermetic: no Docker, network, or database.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -79,15 +79,13 @@ function withAssignments(state: RunState, ids: readonly string[]): RunState {
   return planAssignments(state, ids.map(id => ({ id, runId: state.runId, kind: 'investigation' as const }))).state
 }
 
-describe('1. Shim parity for the 2 W3-A2 moves', () => {
+describe('1. Shim retirement for the 2 W3-A2 moves (W4-D)', () => {
   for (const m of MOVES) {
-    test(`${m.from} is a pure export * shim with identity-equal exports`, async () => {
-      assert.equal(readFileSync(join(REPO_ROOT, m.from), 'utf8'), `export * from '${m.spec}'\n`)
-      const shim = await import(join(REPO_ROOT, m.from)) as Record<string, unknown>
+    test(`${m.from} D3=A shim is retired and ${m.to} carries the runtime exports`, async () => {
+      assert.equal(existsSync(join(REPO_ROOT, m.from)), false, `${m.from}: D3=A shim must be deleted after W4-D`)
+      assert.notEqual(readFileSync(join(REPO_ROOT, m.to), 'utf8'), `export * from '${m.spec}'\n`)
       const canonical = await import(join(REPO_ROOT, m.to)) as Record<string, unknown>
-      assert.deepEqual(Object.keys(shim).sort(), Object.keys(canonical).sort())
       assert.ok(Object.keys(canonical).length > 0)
-      for (const key of Object.keys(canonical)) assert.equal(shim[key], canonical[key], `${m.from}::${key}`)
     })
   }
 })

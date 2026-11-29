@@ -22,17 +22,17 @@ import {
   cloneGithubRepos,
   measureDirectoryBytes,
   projectReposDir,
-} from '../src/server/github-repo-sync.ts'
-import { runStaticAstProofRecipe } from '../src/server/floor-recipe-engine.ts'
+} from '../src/server/remediation/github-repo-sync.ts'
+import { runStaticAstProofRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
-import { runThreeStageSemanticAudit, runVariantSweepForFinding } from '../src/server/semantic-audit.ts'
+import { runThreeStageSemanticAudit, runVariantSweepForFinding } from '../src/server/discovery/audit/semantic-audit.ts'
 import {
   LinuxWorkerBackend,
   buildWarmPoolPolicy,
   type DockerRunner,
   type WorkerBackend,
   type WorkerSessionOptions,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function makeTempDir(t: test.TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))

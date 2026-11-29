@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
-import { createEgressSanitizer, redactSecrets } from '../src/server/egress-sanitizer.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
+import { createEgressSanitizer, redactSecrets } from '../src/server/boundary/egress/sanitizer.ts'
 import {
   DEFAULT_MAX_EXACT_SECRETS,
   buildSecretEncodingVariants,

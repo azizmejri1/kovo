@@ -34,7 +34,7 @@ import {
   readLabRunRecord,
   removeLabRunRecord,
   writeLabRunRecord,
-} from './container-supervisor.ts'
+} from './runtime/sandbox/container-supervisor.ts'
 import type {
   ContainerSupervisorOptions,
   LabContainerStatus,
@@ -45,7 +45,7 @@ import type {
   LabSignalHookOptions,
   LabSignalHookTarget,
   PersistedLabContainerRef,
-} from './container-supervisor.ts'
+} from './runtime/sandbox/container-supervisor.ts'
 import {
   LAB_DB_VOLUMES_ENV,
   LAB_LABELS,
@@ -78,9 +78,9 @@ import {
 } from './lab-proxy.ts'
 import type { DockerRunner, LabConfig, LabServiceSpec, LabWritableOverlay } from './lab-proxy.ts'
 import { buildIastContainerWiring, provisionRunTelemetryDir } from './lab-telemetry.ts'
-import { createProjectPersona, listProjectPersonas } from './persona-vault.ts'
+import { createProjectPersona, listProjectPersonas } from './boundary/custody/vault.ts'
 import type { Store } from './store.ts'
-import { parseComposeInWorker } from './untrusted-compute-pool.ts'
+import { parseComposeInWorker } from './runtime/sandbox/untrusted-compute-pool.ts'
 
 // Re-export ContainerSupervisor and extracted proxy, network, compose, overlay, and IAST telemetry modules.
 export {

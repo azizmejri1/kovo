@@ -21,8 +21,8 @@ import {
   mineSecurityRelevantCommitDiffs,
   resolveRouteForLocation,
   resolveRouteSinkPaths,
-} from '../src/server/program-graph.ts'
-import { cloneGithubRepos, readRepoCommitDiffs } from '../src/server/github-connector.ts'
+} from '../src/server/discovery/graph/program-graph.ts'
+import { cloneGithubRepos, readRepoCommitDiffs } from '../src/server/remediation/github-connector.ts'
 import {
   CVE_TEMPLATE_IDS,
   buildCveTemplateIndex,
@@ -37,7 +37,7 @@ import {
   type CallGraphEdge,
   type CallGraphIndex,
   type CallGraphNode,
-} from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/audit/semantic-audit.ts'
 
 function makeTempDir(t: TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))

@@ -11,7 +11,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -493,19 +493,17 @@ describe('W1-B move ledger', () => {
     }
   })
 
-  test('every moved shim re-exports the identical runtime bindings of its storage target', async () => {
+  test('every moved D3=A shim is retired (W4-D) and its storage target carries the runtime bindings', async () => {
     const primaryTargets = new Map<string, string>()
     for (const move of w1StorageMoves) {
       if (!primaryTargets.has(move.from) || move.to.endsWith(move.from.split('/').at(-1)!)) primaryTargets.set(move.from, move.to)
     }
     assert.equal(primaryTargets.size, 7)
     for (const [from, to] of primaryTargets) {
-      const shim = inspectReexportShim(join(REPO_ROOT, from))
-      assert.equal(shim.ok, true, `${from}: ${shim.ok ? '' : shim.reason}`)
-      const shimModule = await import(join(REPO_ROOT, from)) as Record<string, unknown>
+      assert.equal(existsSync(join(REPO_ROOT, from)), false, `${from}: D3=A shim must be deleted after W4-D`)
+      assert.equal(inspectReexportShim(join(REPO_ROOT, to)).ok, false, `${to} must be the real module`)
       const targetModule = await import(join(REPO_ROOT, to)) as Record<string, unknown>
-      assert.deepEqual(Object.keys(shimModule).sort(), Object.keys(targetModule).sort(), from)
-      for (const key of Object.keys(targetModule)) assert.equal(shimModule[key], targetModule[key], `${from}::${key}`)
+      assert.ok(Object.keys(targetModule).length > 0, `${to} must export its runtime surface`)
     }
   })
 })

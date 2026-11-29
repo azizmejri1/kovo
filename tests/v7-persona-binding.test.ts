@@ -15,12 +15,12 @@
 //     A mismatch can never confirm a target.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { RequestBroker, BrokerDenied } from '../src/server/broker.ts'
-import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/broker.ts'
-import type { SecondOrderStore } from '../src/server/canary-broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker, BrokerDenied } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/boundary/transport/broker.ts'
+import type { SecondOrderStore } from '../src/server/boundary/transport/canary-broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
-import { floorRecipe, runFloorRecipe } from '../src/server/floor-recipes.ts'
+import { floorRecipe, runFloorRecipe } from '../src/server/verify/floor/floor-recipes.ts'
 
 const origin = 'https://tenanta.example'
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }

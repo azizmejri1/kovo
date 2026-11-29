@@ -9,12 +9,12 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   computeAdaptivePhase0PerOriginCap,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import type { BrowserVisitResult, ScopedBrowser } from '../src/server/scoped-browser.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import type { BrowserVisitResult, ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { runSafeTemplates, surfaceProbeTimeoutMs } from '../src/server/surface-engine.ts'
 import { makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
 

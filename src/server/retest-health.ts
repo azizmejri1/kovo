@@ -10,7 +10,7 @@
  *     `'probe_unhealthy'`, and `'baseline_unhealthy'` MUST ALWAYS map to `'inconclusive'`
  *     — NEVER `'dismissed'` or `'fixed'`.
  */
-import type { FloorRecipeExecution } from './floor-recipes.ts'
+import type { FloorRecipeExecution } from './verify/floor/floor-recipes.ts'
 import type { ScriptProofExchange } from './proof-receipt.ts'
 import {
   isCompositeRejectedOracleCode,

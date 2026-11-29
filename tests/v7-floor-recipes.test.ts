@@ -14,7 +14,7 @@ import {
   floorRecipe,
   recipeForSpecKind,
   runFloorRecipe,
-} from '../src/server/floor-recipes.ts'
+} from '../src/server/verify/floor/floor-recipes.ts'
 import type {
   AccessBoundaryArgs,
   BooleanOrTimingArgs,
@@ -26,7 +26,7 @@ import type {
   OobCallbackArgs,
   PersistedMutationArgs,
   RaceBurstArgs,
-} from '../src/server/floor-recipes.ts'
+} from '../src/server/verify/floor/floor-recipes.ts'
 
 const ORIGIN = 'https://app.example.invalid'
 

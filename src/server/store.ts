@@ -17,15 +17,15 @@ import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './storage/artifa
 import { CapabilityLedger, initCapabilityLedgerSchema, type CapabilityLedgerOptions } from './capability-ledger.ts'
 import { SqliteNonceLedgerPersistence } from './storage/repos/nonces.ts'
 import { validateCitingColumnsAgainstTables } from './evidence-citations.ts'
-import { FindingCodec } from './finding-codec.ts'
-import { cancelOobDrainForRun, isDeletedRunRaceError, isOobDrainActive } from './oob-drain.ts'
-import { listProjectPersonas } from './persona-vault.ts'
+import { FindingCodec } from './core/dedup/finding-codec.ts'
+import { cancelOobDrainForRun, isDeletedRunRaceError, isOobDrainActive } from './orchestration/assignments/oob-drain.ts'
+import { listProjectPersonas } from './boundary/custody/vault.ts'
 import { deriveRunActivity, isRunDeleteBlocked, isTerminalRunStatus, type RunActivity } from './run-status.ts'
 import { recordStoreStartupReclaimedContainers } from './lifecycle.ts'
 import * as tables from './storage/schema.ts'
-import { FindingsRepository } from './store-findings.ts'
+import { FindingsRepository } from './storage/repos/findings.ts'
 import { ProjectsRepository } from './storage/store-projects.ts'
-import { RunsRepository } from './store-runs.ts'
+import { RunsRepository } from './storage/repos/runs.ts'
 import {
   DEFAULT_EXCHANGE_RETENTION_DAYS,
   DEFAULT_FTS_MAX_BODY_BYTES,

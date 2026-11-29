@@ -7,10 +7,10 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { getTableConfig, type SQLiteTable } from 'drizzle-orm/sqlite-core'
 import { newRun } from '../src/domain.ts'
-import { purgeExpiredArtifacts } from '../src/server/artifact-ttl.ts'
+import { purgeExpiredArtifacts } from '../src/server/storage/artifact-ttl.ts'
 import { CITING_COLUMNS, validateCitingColumnsAgainstTables } from '../src/server/evidence-citations.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
-import * as schema from '../src/server/schema.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
+import * as schema from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

@@ -28,7 +28,7 @@ import type { CompositeReceiptExportInput } from '../src/server/receipt-export.t
 import { exportReportMarkdown, formatCompositeChainMarkdown } from '../src/server/report-export.ts'
 import { buildSarifLog, compositeReceiptsToSarifCodeFlows, exportReportSarif } from '../src/server/sarif-export.ts'
 import type { SarifFindingInput } from '../src/server/sarif-export.ts'
-import { findings as findingsTable, replaySpecs, reports, retestRuns } from '../src/server/schema.ts'
+import { findings as findingsTable, replaySpecs, reports, retestRuns } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { validateSarif21 } from './v3-fullstack-lab/sarif-validate.ts'
 

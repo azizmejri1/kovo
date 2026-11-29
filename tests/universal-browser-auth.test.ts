@@ -11,11 +11,11 @@ import { createKovoLocalServer } from '../scripts/serve.ts'
 import {
   BrowserCaptureManager,
   startInteractiveLoginCapture,
-} from '../src/server/browser-session-auth.ts'
+} from '../src/server/boundary/auth/browser-session-auth.ts'
 import { refreshBrowserSessionForTest } from './helpers/browser-session-test-factory.ts'
-import type { PlaywrightBrowserLike, PlaywrightStorageState } from '../src/server/browser-session-auth.ts'
+import type { PlaywrightBrowserLike, PlaywrightStorageState } from '../src/server/boundary/auth/browser-session-auth.ts'
 import { parseCurlCommand, parseCurlOrHeaderInput, tokenizeCurlArgs } from '../src/server/curl-parse.ts'
-import { PersonaAuthManager } from '../src/server/persona-auth.ts'
+import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPersonaHeader,
   createBrowserSessionPersona,
@@ -24,7 +24,7 @@ import {
   readBrowserSessionCredentialFile,
   resolveRunPersonas,
   updateBrowserSessionPersona,
-} from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
 import { redact } from '../src/server/redact.ts'
 import { Store } from '../src/server/store.ts'
 

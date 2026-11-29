@@ -33,12 +33,12 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
-import { createLocalAttemptFactory } from '../src/server/verify-rpc.ts'
-import { verifyScript } from '../src/server/verify-runner.ts'
-import type { VerifyVerdict } from '../src/server/verify-runner.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { createLocalAttemptFactory } from '../src/server/verify/rpc/verify-rpc.ts'
+import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
+import type { VerifyVerdict } from '../src/server/verify/script/verify-runner.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

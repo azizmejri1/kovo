@@ -6,10 +6,10 @@ import {
   matchesApprovedEndpointPattern,
   MAX_KEYWORD_SCAN_CHARS,
   normalizeApprovalPathPattern,
-} from '../src/server/approval-judge.ts'
-import type { StateChangeApprovalContext } from '../src/server/approval-judge.ts'
-import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, Transport } from '../src/server/broker.ts'
+} from '../src/server/boundary/transport/approval-judge.ts'
+import type { StateChangeApprovalContext } from '../src/server/boundary/transport/approval-judge.ts'
+import { BrokerApprovalRequired, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, Transport } from '../src/server/boundary/transport/broker.ts'
 
 // ============================================================================
 // Security wave 2 — closes re-audit HIGH #1 (residual approval bypasses)

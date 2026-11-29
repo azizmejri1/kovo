@@ -17,10 +17,10 @@ import {
   filterHandlersForSpecialist,
   resolveSpecialistProfile,
   routeStepToSpecialist,
-} from '../src/server/agent-session.ts'
-import type { WorkerToolHandlers } from '../src/server/agent-session.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import type { WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   Execution,
   computeDynamicStepBudget,
@@ -29,17 +29,17 @@ import {
   countConsecutiveDrySteps,
 } from '../src/server/execution.ts'
 import type { LabRunner, LabTargetHandle, StartLabTargetParams } from '../src/server/lab-runner.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   crawlStateGraph,
   extractStaticFrameworkRoutes,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import { retestReplaySpec, verifyReplaySpec } from '../src/server/replay-verifier.ts'
-import { ScopedBrowser } from '../src/server/scoped-browser.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import { retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
+import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { Store } from '../src/server/store.ts'
 import { parseGraphqlSdl, probeDifferential } from '../src/server/surface-engine.ts'
-import type { WorkerBackend, WorkerJob, WorkerResult, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerJob, WorkerResult, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   baseReplaySpecFields,
   makeLabGrant,

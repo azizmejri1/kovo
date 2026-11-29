@@ -23,21 +23,21 @@ import {
   RedactionCapacityError,
   RequestBroker,
   resolveJarKey,
-} from '../src/server/broker.ts'
-import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/broker.ts'
-import type { SecondOrderStore } from '../src/server/canary-broker.ts'
+} from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress, RawHttpResponse } from '../src/server/boundary/transport/broker.ts'
+import type { SecondOrderStore } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   consumeRunCompositeVerifyBudget,
   consumeRunSealBudget,
   getRunCustodyBudgetUsage,
   hasRunCustodyBudget,
   resetRunCustodyBudgets,
-} from '../src/server/derived-custody.ts'
+} from '../src/server/boundary/custody/derived.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 
 const APP_ORIGIN = 'https://app.example.test'

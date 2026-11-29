@@ -15,7 +15,7 @@ import {
   OobRelay,
   assertPublicProfileStartable,
   resolveOobRelayProfile,
-} from '../../oob-relay.ts'
+} from '../../storage/oob-relay.ts'
 import type {
   OobAwaitOptions,
   OobCallback,
@@ -34,12 +34,12 @@ import type {
   OobSubscription,
   OobSubscriptionInput,
   OobUnsubscribeRunResult,
-} from '../../oob-relay.ts'
-import { cancelOobDrainForRun } from '../../oob-drain.ts'
+} from '../../storage/oob-relay.ts'
+import { cancelOobDrainForRun } from '../../orchestration/assignments/oob-drain.ts'
 import { redact, redactHeaders } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { assertValidRunId } from '../../run-context.ts'
-import { canaries } from '../../schema.ts'
+import { canaries } from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
 
 export interface SecondOrderCanaryRecord {

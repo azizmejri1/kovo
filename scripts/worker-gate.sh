@@ -333,7 +333,7 @@ run "test-shape source-text regex ratchet" node scripts/check-test-shape.ts
 run "security-optional & test-seam boundary ratchet" node scripts/check-security-optional.ts
 run "empty-catch lifecycle settlement ratchet" node scripts/check-empty-catch.ts
 run "exhaustive union switch lint" node scripts/check-exhaustive.ts
-run "kernel purity ratchet" node scripts/check-kernel-purity.ts
+run "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
 run "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
 run "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
 CONTRACT_BASE="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"

@@ -15,14 +15,14 @@ import { test } from 'node:test'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { verifyReplaySpec } from '../src/server/replay-verifier.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import { synthesizeSpecs } from '../scripts/benchmark-specs.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import type { DiscoveredEndpoint, HypothesisOutcome, ProbeEnv, ProfileCaps } from '../scripts/benchmark-probes.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 
 const caps: ProfileCaps = {
   mode: 'v4-full',

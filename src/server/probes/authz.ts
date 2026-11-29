@@ -1,5 +1,5 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
-import type { BrokerExchangeResult } from '.././broker.ts'
+import type { BrokerExchangeResult } from '../boundary/transport/broker.ts'
 import type { HttpMethod } from '../../domain.ts'
 import { bolaWriteFields, extractCreatedIdFromJson, jsonRecord, randToken, responseSimilarity, scalarMatches, stateValueCandidate } from './context.ts'
 import type { DiffContext, DiffOutcome } from './context.ts'

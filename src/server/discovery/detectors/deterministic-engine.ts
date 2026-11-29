@@ -13,20 +13,20 @@
  * Everything is bounded by a request cap, a wall-clock cap (inside the run budget), the run's
  * capability tier, assignment scope and the broker's RPS/destructive guards.
  */
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../../broker.ts'
-import type { CanaryBroker } from '../../canary-broker.ts'
+import type { BrokerExchangeResult, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import { declarativeReplaySpecSchema } from '../../../replay-spec.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { probeDifferential, responseSimilarity } from '../../surface-engine.ts'
 import type { DifferentialProbeClass, DifferentialResult, ProbeDifferentialRequest, SurfaceParamLocation } from '../../surface-engine.ts'
-import { assertNotRecipeWiredLegacyCall } from '../../replay-verifier.ts'
-import type { ReplayVerificationResult, verifyReplaySpec } from '../../replay-verifier.ts'
+import { assertNotRecipeWiredLegacyCall } from '../../verify/replay/replay-verifier.ts'
+import type { ReplayVerificationResult, verifyReplaySpec } from '../../verify/replay/replay-verifier.ts'
 import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
-import { normalizeEndpointTemplate } from '../../dedupe.ts'
+import { normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import type { Store } from '../../store.ts'
 import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 import type { EngineEndpoint, EngineHypothesis, EngineParam, SynthesizedEngineSpec } from '../../floor-heuristics.ts'
-import { TYPED_RECIPE_ASSERTION, planFloorCandidates, recipeSpecRecord, recipeVerificationResult, runPlannedRecipe, runTypedFloorSpec } from '../../floor-recipe-engine.ts'
+import { TYPED_RECIPE_ASSERTION, planFloorCandidates, recipeSpecRecord, recipeVerificationResult, runPlannedRecipe, runTypedFloorSpec } from '../../verify/floor/floor-recipe-engine.ts'
 import {
   CONSERVED_AMOUNT_FIELD_RE,
   CONSERVED_BALANCE_FIELD_RE,

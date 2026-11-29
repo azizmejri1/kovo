@@ -27,12 +27,12 @@ import {
   getAssignmentClock,
   getRunClock,
   registerAssignmentClock,
-} from '../src/server/active-clock.ts'
-import { runAgentSession } from '../src/server/agent-session.ts'
+} from '../src/server/orchestration/scope/active-clock.ts'
+import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   BudgetExceededError,
   createTranscriptTokenEstimator,
@@ -40,11 +40,11 @@ import {
   providerPool,
   type ProviderCall,
   type UsageEvent,
-} from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider.ts'
 import { RunActor, type RunTier3ApprovalCoordinator } from '../src/server/run-actor.ts'
-import { approvalRequests } from '../src/server/schema.ts'
+import { approvalRequests } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')

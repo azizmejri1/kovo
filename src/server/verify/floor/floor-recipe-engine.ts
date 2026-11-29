@@ -17,7 +17,7 @@
  */
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { diffResponse } from '../../../../worker/analyzers.ts'
-import type { StateChangeApprovalContext } from '../../approval-judge.ts'
+import type { StateChangeApprovalContext } from '../../boundary/transport/approval-judge.ts'
 import { baseFields } from '../../floor-heuristics.ts'
 import type { EngineHypothesis, Severity, SynthesizedEngineSpec } from '../../floor-heuristics.ts'
 import {
@@ -32,9 +32,9 @@ import {
   resolveAuthzReadbackTemplate,
   rolePrivilegeRank,
 } from '../../floor-heuristics.ts'
-import { ScopedBrowser } from '../../scoped-browser.ts'
-import type { BrowserSessionStep } from '../../scoped-browser.ts'
-import type { EnginePersona } from '../../deterministic-engine.ts'
+import { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
+import type { BrowserSessionStep } from '../../boundary/browser/scoped-browser.ts'
+import type { EnginePersona } from '../../discovery/detectors/deterministic-engine.ts'
 import type { DifferentialResult } from '../../surface-engine.ts'
 import { anomalyCandidatePairs, buildTypedRunnerCandidate, probeClassCandidatePairs, requestFromInjection } from '../../floor-candidate-planner.ts'
 import { CUT3_FLOOR_RECIPE_IDS, brokerFloorRecipeDeps, browserSinkEnvelopeFromSteps, cut3FloorRecipe, floorRecipe, isProtocolBrowserSpec, runCut3Recipe, runFloorRecipe, wiredRecipeForSpecKind } from './floor-recipes.ts'
@@ -82,16 +82,16 @@ export type { HttpChainAssertionEvidence, HttpChainDifferential, HttpChainProofS
 export { proofReceiptMode }
 import { cacheBusterValueRegex, containsDestructivePayload, extractCacheBusterParam } from '../../../replay-spec.ts'
 import type { AuthMutation, DeclarativeReplaySpec, FloorRecipeEnvelope, ReplayStep } from '../../../replay-spec.ts'
-import { BrokerApprovalRequired, BrokerCircuitOpen, BrokerDenied } from '../../broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../broker.ts'
-import type { CanaryBroker } from '../../canary-broker.ts'
-import { personaSecrets } from '../../persona-vault.ts'
+import { BrokerApprovalRequired, BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
+import { personaSecrets } from '../../boundary/custody/vault.ts'
 import { redact, redactJsonValue } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import type { Store } from '../../store.ts'
-import { normalizeStructuralTokens, openCanarySession, structuralDiffNormalized } from '../../verify-support.ts'
-import type { EphemeralCanarySession } from '../../verify-support.ts'
-import type { WorkerBackend } from '../../worker-backend.ts'
+import { normalizeStructuralTokens, openCanarySession, structuralDiffNormalized } from '../script/verify-support.ts'
+import type { EphemeralCanarySession } from '../script/verify-support.ts'
+import type { WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 
 export type PersistedFloorRecipeId = FloorRecipeId | Cut3FloorRecipeId
 export type PersistedFloorRecipeArgs = FloorRecipeArgs | Cut3FloorRecipeArgs

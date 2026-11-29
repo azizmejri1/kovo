@@ -18,9 +18,9 @@ import { dirname, join, resolve } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Script } from 'node:vm'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { resetRunCustodyBudgets } from '../src/server/derived-custody.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { resetRunCustodyBudgets } from '../src/server/boundary/custody/derived.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import {
   VERIFY_NONCE_ENV,
@@ -28,7 +28,7 @@ import {
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { accessDifferential, normalizeCompositeReceipt, VerifyContext, wireFramingAndCacheDifferential } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

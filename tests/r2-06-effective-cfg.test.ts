@@ -23,13 +23,13 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 
-import { conventionalWordlistEnabled } from '../src/server/deterministic-engine.ts'
+import { conventionalWordlistEnabled } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { Execution } from '../src/server/execution.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import type { Finding } from '../src/domain.ts'
-import { InvariantError } from '../src/server/store-session.ts'
+import { InvariantError } from '../src/server/storage/store-session.ts'
 import {
   VERIFY_NONCE_ENV,
   VERIFY_NONCE_HEADER,
@@ -40,7 +40,7 @@ import {
   VERIFY_RPC_TOKEN_ENV,
   VERIFY_SDK_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { KOVO_VERIFY_SDK_VERSION, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import {
   EffectiveConfigMismatchError,

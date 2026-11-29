@@ -16,9 +16,9 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Store } from '../src/server/store.ts'
-import { listEndpointsPaged, runPhase0Recon } from '../src/server/phase0-recon.ts'
+import { listEndpointsPaged, runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
 const BASE = '/api/v7/things'

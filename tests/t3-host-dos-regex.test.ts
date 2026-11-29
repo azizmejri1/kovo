@@ -8,7 +8,7 @@ import { describe, test } from 'node:test'
 import {
   extractProgramGraph,
   extractStaticSecretsAndIacLeads,
-} from '../src/server/program-graph.ts'
+} from '../src/server/discovery/graph/program-graph.ts'
 import {
   normalizeEphemeralNoise,
   responseSimilarity,

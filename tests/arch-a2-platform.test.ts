@@ -10,9 +10,9 @@ import ts from 'typescript'
 import { newRun } from '../src/domain.ts'
 import { Execution, execution } from '../src/server/execution.ts'
 import { LabRunner, bindLabSignalHooks } from '../src/server/lab-runner.ts'
-import * as tables from '../src/server/schema.ts'
+import * as tables from '../src/server/storage/schema.ts'
 import { Store, store as defaultStore } from '../src/server/store.ts'
-import { installLiveExitHooks } from '../src/server/worker-backend.ts'
+import { installLiveExitHooks } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 

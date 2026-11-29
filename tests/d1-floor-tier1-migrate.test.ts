@@ -6,10 +6,10 @@
 import assert from 'node:assert/strict'
 import test, { describe } from 'node:test'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { runDeterministicEngine } from '../src/server/deterministic-engine.ts'
-import { ExecFloorLane } from '../src/server/exec-floor-lane.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { runDeterministicEngine } from '../src/server/discovery/detectors/deterministic-engine.ts'
+import { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import {
   TYPED_RECIPE_ASSERTION,
   authProtocolTier1Decision,
@@ -23,11 +23,11 @@ import {
   runRceProofRecipe,
   tier1HostSigner,
   tier1PrimitiveForRecipe,
-} from '../src/server/floor-recipe-engine.ts'
-import { LEGACY_UNWIRED_SPECKINDS, brokerFloorRecipeDeps, wiredRecipeForSpecKind } from '../src/server/floor-recipes.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
+import { LEGACY_UNWIRED_SPECKINDS, brokerFloorRecipeDeps, wiredRecipeForSpecKind } from '../src/server/verify/floor/floor-recipes.ts'
 import { assessBoundary } from '../src/server/oracle-invariants.ts'
 import { evaluateUniversalPrimitive } from '../src/server/v8-oracle-families.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

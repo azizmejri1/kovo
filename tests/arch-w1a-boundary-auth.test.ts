@@ -12,7 +12,7 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, relative, resolve } from 'node:path'
 import test from 'node:test'
@@ -51,7 +51,7 @@ import { createEgressBoundary, defaultEgressBoundary } from '../src/server/bound
 import * as policy from '../src/server/core/scope/policy.ts'
 import { createScopeEvaluator, defaultScopeEvaluator } from '../src/server/core/scope/spi.ts'
 import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -617,19 +617,16 @@ test('W1-A browser: chromium.launch and the egress-guard scripts live only in bo
 })
 
 // ---------------------------------------------------------------------------
-// 5. D3=A shim export parity
+// 5. D3=A shim retirement (W4-D deleted every flat shim; importers use the canonical module)
 // ---------------------------------------------------------------------------
 
-test('W1-A shims: every moved flat module is a pure export-* shim with identical runtime exports', async () => {
+test('W1-A shims: every moved flat module shim is retired (W4-D) and its canonical module carries the runtime exports', async () => {
   for (const [from, to] of Object.entries(W1A_MOVES)) {
-    const inspection = inspectReexportShim(join(REPO_ROOT, from))
-    assert.equal(inspection.ok, true, `${from}: ${inspection.reason}`)
-    assert.deepEqual(inspection.specifiers, [`./${posix.relative('src/server', to)}`], `${from} must re-export exactly its canonical module`)
-    const shimMod = await import(join(REPO_ROOT, from)) as Record<string, unknown>
+    assert.equal(existsSync(join(REPO_ROOT, from)), false, `${from}: D3=A shim must be deleted after W4-D`)
+    const inspection = inspectReexportShim(join(REPO_ROOT, to))
+    assert.equal(inspection.ok, false, `${to} must be the real module, not a re-export shim`)
     const canonicalMod = await import(join(REPO_ROOT, to)) as Record<string, unknown>
-    assert.deepEqual(Object.keys(shimMod).sort(), Object.keys(canonicalMod).sort(), `${from} export names`)
-    for (const key of Object.keys(canonicalMod)) assert.equal(shimMod[key], canonicalMod[key], `${from}::${key} identity`)
-    assert.ok(Object.keys(canonicalMod).length > 0)
+    assert.ok(Object.keys(canonicalMod).length > 0, `${to} must export its runtime surface`)
   }
 })
 
@@ -651,7 +648,8 @@ test('W1-A ledger: path-moves.json records all 9 moves as W1 -> W4-D and validat
   const validation = validateLedgerEntries(REPO_ROOT, LEDGER)
   assert.deepEqual(validation.errors, [])
   assert.equal(validation.ok, true)
-  assert.ok(validateLedgerEntries(REPO_ROOT, LEDGER, { currentWave: 'W5' }).errors.some(e => e.includes('expired at W4-D')))
+  // W4-D retired every shim, so the ledger also validates past its W4-D expiry.
+  assert.deepEqual(validateLedgerEntries(REPO_ROOT, LEDGER, { currentWave: 'W5' }).errors, [])
 })
 
 test('W1-A layering: new SPI/registry/adapter files import only shared/core/boundary modules', () => {

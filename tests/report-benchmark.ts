@@ -2,7 +2,7 @@ import type { Verdict } from '../scripts/report-metrics.ts'
 import type { AccessPolicySnapshot } from '../src/access-policy.ts'
 import { publicResponseCheckIds } from '../src/domain.ts'
 import type { AssessmentCheckId, Finding, ResponseCheckId } from '../src/domain.ts'
-import type { PublicObservation } from '../src/server/broker.ts'
+import type { PublicObservation } from '../src/server/boundary/transport/broker.ts'
 import {
   accessPolicy, accessPolicyGoal, allChecksGoal, deepPrimary, healthy, healthyOrigin, primary, primaryOrigin,
   secondaryAccessPolicy, severeAccessPolicy, unavailable, unavailableOrigin,

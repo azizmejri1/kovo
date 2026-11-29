@@ -18,14 +18,14 @@ import {
   PersonaAuthError,
   PersonaAuthManager,
   registrableDomain,
-} from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
 import {
   browserWebRtcGuardScript,
   buildChromiumLaunchOptions,
   chromiumLaunchArgs,
   installWebSocketGuard,
-} from '../src/server/scoped-browser.ts'
-import { createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
+import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 
 const targetOrigin = 'https://app.northstar.example'

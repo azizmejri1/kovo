@@ -14,8 +14,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import test from 'node:test'
 
 import { scanTextForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -27,14 +27,14 @@ import type {
   HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
-import { verifyScript } from '../src/server/verify-runner.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
+import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -560,9 +560,9 @@ test('Bug 4: verifyScript redacts Bearer/API-key/JWT tokens in parsed.title, cla
 test('LOC ceilings hold (composite-receipt <= 750, verify-rpc <= 2300) with zero v8 contamination', () => {
   const files: Array<[string, number | null]> = [
     ['src/server/composite-receipt.ts', 750],
-    ['src/server/verify-rpc.ts', 2300],
+    ['src/server/verify/rpc/verify-rpc.ts', 2300],
     ['src/server/v8-oracle-hydrate.ts', null],
-    ['src/server/verify-runner.ts', null],
+    ['src/server/verify/script/verify-runner.ts', null],
     ['tests/v8-q36-soundness-fixes.test.ts', null],
   ]
   for (const [rel, maxLoc] of files) {

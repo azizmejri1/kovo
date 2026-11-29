@@ -17,12 +17,12 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { ComposeParseError } from '../src/server/compose-parse.ts'
-import { ContainerSupervisor, LAB_OWNER_PID_LABEL } from '../src/server/container-supervisor.ts'
-import { ExecReconPlanner, type ExecReconPlannerHost } from '../src/server/exec-recon-planner.ts'
+import { ContainerSupervisor, LAB_OWNER_PID_LABEL } from '../src/server/runtime/sandbox/container-supervisor.ts'
+import { ExecReconPlanner, type ExecReconPlannerHost } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { LAB_LABELS, LabRunner } from '../src/server/lab-runner.ts'
 import type { DockerRunner, LabContainerStore } from '../src/server/lab-runner.ts'
 import { parseAndSanitizeComposeYaml, resolveLabStackServices } from '../src/server/lab-proxy.ts'
-import { extractRepoProgramGraphInWorker, runPhase0Recon } from '../src/server/phase0-recon.ts'
+import { extractRepoProgramGraphInWorker, runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import { buildStaticWorkspaceSnapshotInWorker } from '../src/server/static-workspace-snapshot.ts'
 import type { Store } from '../src/server/store.ts'
 import {
@@ -36,8 +36,8 @@ import {
   parseComposeInWorker,
   parseJsonOrYamlInWorker,
   runUntrustedTask,
-} from '../src/server/untrusted-compute-pool.ts'
-import type { Grant, RequestBroker } from '../src/server/broker.ts'
+} from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
+import type { Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 function createFakeLabDocker(options: {

@@ -16,7 +16,7 @@ import {
   productAttributionBuckets,
   type ProductEventRecord,
 } from '../benchmarks/realistic-bench/grader/attribution.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { formatDerivedCapabilityHandle } from '../src/server/capability-ledger.ts'
 import {
   FLOOR_INTENT_PRIORITY,
@@ -24,7 +24,7 @@ import {
   computeFloorClassQuotas,
   runDeterministicEngine,
   type EngineEndpoint,
-} from '../src/server/deterministic-engine.ts'
+} from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   FrontierWaveController,
   MAX_RETRYABLE_STEP_RETRIES,
@@ -38,20 +38,20 @@ import {
   reinvestigationKey,
   resolveAssignmentBudget,
   structuredCoverageKey,
-} from '../src/server/exec-dispatch.ts'
-import type { ExecFloorLane } from '../src/server/exec-floor-lane.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
-import type { ExecWorkerRunner } from '../src/server/exec-worker-runner.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
+import type { ExecWorkerRunner } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   chainStepRetryableStatuses,
   chainStepTerminalStatuses,
   coverageEntries,
   events,
   findings,
-} from '../src/server/schema.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+} from '../src/server/storage/schema.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

@@ -27,10 +27,10 @@ import { join } from 'node:path'
 import { describe, test } from 'node:test'
 
 import { runCommand } from '../src/domain.ts'
-import { ProviderStallWaitTracker, runAgentSession } from '../src/server/agent-session.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { AssignmentBudget } from '../src/server/exec-dispatch.ts'
-import type { ExecActiveJob } from '../src/server/exec-exchange.ts'
+import { ProviderStallWaitTracker, runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { AssignmentBudget } from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecActiveJob } from '../src/server/orchestration/exec-exchange.ts'
 import {
   DEFAULT_VERIFY_GRACE_MAX_MS,
   DEFAULT_VERIFY_GRACE_MIN_MS,
@@ -40,11 +40,11 @@ import {
   computeEffectiveWorkerElapsedMs,
   computeWorkerWallClockPlan,
   resolveWorkerVerifyGrace,
-} from '../src/server/exec-worker-runner.ts'
+} from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const ORIGIN = 'https://stall-wallclock.example.test'
 

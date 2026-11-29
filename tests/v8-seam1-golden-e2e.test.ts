@@ -6,15 +6,15 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   TranscriptStore,
   createLocalAttemptFactory,
   verifyScript,
   type VerifyAttemptSession,
-} from '../src/server/verify-rpc.ts'
-import type { AttemptExecution, VerifyVerdict } from '../src/server/verify-runner.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
+import type { AttemptExecution, VerifyVerdict } from '../src/server/verify/script/verify-runner.ts'
 import { gradeRun } from '../benchmarks/multihop-saas/lib/grader.ts'
 import type {
   ChainSpec,

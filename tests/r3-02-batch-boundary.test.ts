@@ -26,9 +26,9 @@ import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { pathToFileURL } from 'node:url'
 
-import { CREDENTIALS_DIR_ENV, privateModelProfiles } from '../src/server/model-settings.ts'
-import { runAgentSession } from '../src/server/agent-session.ts'
-import { classifyProviderFailure, providerPool } from '../src/server/provider.ts'
+import { CREDENTIALS_DIR_ENV, privateModelProfiles } from '../src/server/runtime/llm/model-settings.ts'
+import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
+import { classifyProviderFailure, providerPool } from '../src/server/runtime/llm/provider.ts'
 import { Store } from '../src/server/store.ts'
 import { ModelGate } from '../scripts/benchmark-parallel.ts'
 import {

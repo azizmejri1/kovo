@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import '../src/server/terminal-oracle-registry.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 import { CapabilityLedger } from '../src/server/capability-ledger.ts'
 import {
@@ -32,12 +32,12 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
-import { syncVerifyArtifactsToLedger, type V8AgentScriptProofResult } from '../src/server/exec-verify.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
+import { syncVerifyArtifactsToLedger, type V8AgentScriptProofResult } from '../src/server/verify/inline/exec-verify.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { hydrateV8OracleInput } from '../src/server/v8-oracle-hydrate.ts'
-import { VerifyRpcServer, VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER } from '../src/server/verify-rpc.ts'
+import { VerifyRpcServer, VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER } from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

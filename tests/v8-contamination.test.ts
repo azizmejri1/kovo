@@ -29,7 +29,7 @@ import {
 import type { MultihopCellMeta, MultihopChainVerdict, SubmittedCompositeProof } from '../scripts/benchmark-multihop.ts'
 import { PreflightError, emptySnapshotMeta } from '../scripts/benchmark-realistic.ts'
 import { parseRoleLabel } from '../src/server/oracle-invariants.ts'
-import { tenantLabelsFromRoleLabels } from '../src/server/exec-dispatch.ts'
+import { tenantLabelsFromRoleLabels } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 

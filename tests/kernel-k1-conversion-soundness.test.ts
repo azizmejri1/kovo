@@ -26,13 +26,13 @@ import {
   type CompositeVerifyOptions,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { selectDeepestConfirmedComposite, type V8CompositeProofBundle } from '../src/server/agent-script-proof.ts'
+import { selectDeepestConfirmedComposite, type V8CompositeProofBundle } from '../src/server/verify/script/agent-script-proof.ts'
 import {
   compositeOriginsHostAliasEquivalent,
   matchSharedRootCauseCompositeDedup,
   resolveCompositeSupersessionMatch,
   type UpstreamSupersessionEndpointLike,
-} from '../src/server/composite-chain-dedup.ts'
+} from '../src/server/core/dedup/composite-chain-dedup.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import '../src/server/terminal-oracle-registry.ts'
 

@@ -27,7 +27,7 @@ import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
   buildAssignmentBriefPacket,
   measureAssignmentBriefBytes,
-} from '../src/server/assignment-brief.ts'
+} from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   CODE_DATAFLOW_SLICE_MAX_BYTES,
   buildCodeDataflowSlice,
@@ -36,9 +36,9 @@ import {
   extractProgramGraph,
   renderCodeDataflowSlice,
   renderCodeDataflowSliceText,
-} from '../src/server/program-graph.ts'
-import type { CodeDataflowSlice } from '../src/server/program-graph.ts'
-import { resolveSuspectEntrypoint } from '../src/server/semantic-audit.ts'
+} from '../src/server/discovery/graph/program-graph.ts'
+import type { CodeDataflowSlice } from '../src/server/discovery/graph/program-graph.ts'
+import { resolveSuspectEntrypoint } from '../src/server/discovery/audit/semantic-audit.ts'
 
 const ADMIN_USERS_ROUTE = ['PATCH', '/v3/admin/users/:id'] as const
 const BILLING_ROUTE = ['GET', '/v2/billing/invoices/:id'] as const

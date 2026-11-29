@@ -23,9 +23,9 @@ import { buildGroundTruth } from '../benchmarks/realistic-bench/generator/ground
 import { blueprint as acmeBlueprint } from '../benchmarks/realistic-bench/apps/acme-saas/truth/blueprint.ts'
 import { blueprint as opsportalBlueprint } from '../benchmarks/realistic-bench/apps/opsportal/truth/blueprint.ts'
 import { blueprint as shopflowBlueprint } from '../benchmarks/realistic-bench/apps/shopflow/truth/blueprint.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { probeDifferential, type ProbeDifferentialRequest } from '../src/server/surface-engine.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

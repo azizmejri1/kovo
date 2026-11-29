@@ -38,19 +38,19 @@ import {
   validateRecordCoverageContractInput,
 } from "../../coverage-category.ts"
 import type { BoardPostArgs, BoardReadArgs } from "../../board-tools.ts"
-import type { BrokerMultipartPart } from "../../broker.ts"
-import type { BrowserInteractiveAction, BrowserSessionStep } from "../../scoped-browser.ts"
+import type { BrokerMultipartPart } from "../../boundary/transport/broker.ts"
+import type { BrowserInteractiveAction, BrowserSessionStep } from "../../boundary/browser/scoped-browser.ts"
 import type { AgentTrace } from "./agent-trace.ts"
-import { ActiveClock, type DeadlineTimerHandle } from "../../active-clock.ts"
-import { isProfileHealthy, resolveProfilePoolForRole } from "../../model-settings.ts"
-import type { ResolvedModelProfile } from "../../model-settings.ts"
+import { ActiveClock, type DeadlineTimerHandle } from "../../orchestration/scope/active-clock.ts"
+import { isProfileHealthy, resolveProfilePoolForRole } from "../llm/model-settings.ts"
+import type { ResolvedModelProfile } from "../llm/model-settings.ts"
 import {
   defaultFirstEventTimeoutMs,
   defaultIdleTimeoutMs,
   defaultMaxCalls,
   provider,
   providerPool,
-} from "../../provider.ts"
+} from "../llm/provider.ts"
 import type {
   CallRecorder,
   ProviderConfig,
@@ -58,9 +58,9 @@ import type {
   SecretSource,
   TelemetryCallback,
   UsageCallback,
-} from "../../provider.ts"
-import { recordWallClockRotationTelemetry } from "../../token-telemetry.ts"
-import { redactSecrets } from "../../egress-sanitizer.ts"
+} from "../llm/provider.ts"
+import { recordWallClockRotationTelemetry } from "../llm/token-telemetry.ts"
+import { redactSecrets } from "../../boundary/egress/sanitizer.ts"
 import { redact } from "../../redact.ts"
 import type { NamedSecret } from "../../redact.ts"
 import { resolveRunSafetyBudgets } from "../../run-safety-budgets.ts"
@@ -70,7 +70,7 @@ import {
   searchRepoInWorker,
   type SearchRepoWorkerRequest,
   type SearchRepoWorkerResult,
-} from "../../untrusted-compute-pool.ts"
+} from "../sandbox/untrusted-compute-pool.ts"
 import { listSkills, listSkillTags, loadSkill, searchSkills, selectPreInjectionSkills, skillsByTag } from "../tools/skills.ts"
 import {
   ALL_SPEC_PROOF_GAP_CODES,

@@ -6,12 +6,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { request as httpRequest } from 'node:http'
 import { once } from 'node:events'
 import { test } from 'node:test'
-import { evaluateTier3Approval } from '../src/server/approval-judge.ts'
-import { BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress, RawHttpResponse, Transport } from '../src/server/broker.ts'
-import { PersonaAuthManager } from '../src/server/persona-auth.ts'
-import { createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { evaluateTier3Approval } from '../src/server/boundary/transport/approval-judge.ts'
+import { BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress, RawHttpResponse, Transport } from '../src/server/boundary/transport/broker.ts'
+import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
+import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
 

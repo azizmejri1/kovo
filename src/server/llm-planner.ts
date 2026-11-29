@@ -7,13 +7,13 @@
  * typed step proposals. Malformed output or provider failure returns a structured `parseError`.
  */
 import type { z } from 'zod'
-import { plannerResponseSchema as dispatchPlannerResponseSchema, stripJsonFences } from './exec-dispatch.ts'
-import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from './model-settings.ts'
+import { plannerResponseSchema as dispatchPlannerResponseSchema, stripJsonFences } from './orchestration/assignments/exec-dispatch.ts'
+import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { providerOptionsFor } from './provider-runtime-policy.ts'
-import { providerPool, type UsageCallback } from './provider.ts'
+import { providerPool, type UsageCallback } from './runtime/llm/provider.ts'
 import {
   serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
-} from './world-graph.ts'
+} from './discovery/graph/world-graph.ts'
 
 const DEFAULT_MAX_NEW_STEPS = 8
 const SNAPSHOT_BYTE_BUDGET = 4096

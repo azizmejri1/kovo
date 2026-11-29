@@ -21,13 +21,13 @@ import type { TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import type { Finding, InlineVerifyFeedback } from '../src/domain.ts'
-import { readTrace } from '../src/server/agent-trace.ts'
-import { verifierRepairFeedback, withVerifierRepairFeedback } from '../src/server/agent-session.ts'
+import { readTrace } from '../src/server/runtime/agent/agent-trace.ts'
+import { verifierRepairFeedback, withVerifierRepairFeedback } from '../src/server/runtime/agent/agent-session.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
   resolveAssignmentBudget,
-} from '../src/server/exec-dispatch.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   computeDynamicStepBudget,
   countConsecutiveDrySteps,

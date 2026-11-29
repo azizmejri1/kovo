@@ -9,8 +9,8 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Store } from '../src/server/store.ts'
 import {
   bodyStructuralSignature,
@@ -33,8 +33,8 @@ import {
   parseOpenApiDoc,
   parseRouteMapDoc,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import type { ScopedBrowser } from '../src/server/scoped-browser.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import type { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
 import { makeStore, makeLabGrant, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
 function makeRunStore(t: TestContext): { storage: Store; runId: string; origin: string; scopeRevision: number } {

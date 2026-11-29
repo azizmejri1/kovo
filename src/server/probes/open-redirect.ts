@@ -1,5 +1,5 @@
 // Probe family module — implementation moved verbatim from surface-engine.ts (no behavior change).
-import type { BrokerExchangeResult } from '.././broker.ts'
+import type { BrokerExchangeResult } from '../boundary/transport/broker.ts'
 import { randToken } from './context.ts'
 import type { DiffContext, DiffOutcome, InjectedRequest } from './context.ts'
 import type { ProbeModule } from './registry.ts'

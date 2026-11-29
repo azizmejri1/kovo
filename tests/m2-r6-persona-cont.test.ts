@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN, type WorkerToolHandlers } from '../src/server/agent-prompts.ts'
-import { buildAssignmentBriefPacket, classifyPersonaPrivilege } from '../src/server/assignment-brief.ts'
+import { KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN, type WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
+import { buildAssignmentBriefPacket, classifyPersonaPrivilege } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import {
   buildConsolidatedExploiterToolset,
   buildExploiterSystemPrompt,
   buildExploiterUserPrompt,
-} from '../src/server/exploiter-tools.ts'
+} from '../src/server/runtime/tools/exploiter-tools.ts'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 
 const API_ORIGIN = 'https://api.m2r6-lab.example'

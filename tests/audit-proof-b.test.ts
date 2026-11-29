@@ -21,27 +21,27 @@ import {
   runAgentScriptProof,
   type AgentScriptProofResult,
   type V8CompositeProofBundle,
-} from '../src/server/agent-script-proof.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+} from '../src/server/verify/script/agent-script-proof.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { CompositeProofReceipt } from '../src/server/composite-receipt.ts'
 import {
   guardConfirmedFindingMutation,
   isGenericSharedAuthOrUtilityEndpoint,
-} from '../src/server/exec-verify.ts'
+} from '../src/server/verify/inline/exec-verify.ts'
 import { Execution } from '../src/server/execution.ts'
 import type { LabRunner } from '../src/server/lab-runner.ts'
 import { applyUnifiedDiffToDirectory } from '../src/server/lab-runner.ts'
 import {
   generateAndReviewPatch,
   verifyPatchApplicability,
-} from '../src/server/patch-workflow.ts'
-import { PersonaSessionPool } from '../src/server/persona-auth.ts'
+} from '../src/server/remediation/patch-workflow.ts'
+import { PersonaSessionPool } from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPortableCompositeReceiptRecord,
   exportRunReceiptBundle,
   verifyProofReceiptBundle,
 } from '../src/server/receipt-export.ts'
-import { findings as findingsTable, replaySpecs } from '../src/server/schema.ts'
+import { findings as findingsTable, replaySpecs } from '../src/server/storage/schema.ts'
 import { InvariantError, Store } from '../src/server/store.ts'
 import {
   UnifiedDiffError,
@@ -53,7 +53,7 @@ import {
   VERIFY_RPC_HEADER,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import type {
   VerifyScriptRequest,
   VerifyScriptResult,
@@ -61,7 +61,7 @@ import type {
   WorkerJob,
   WorkerSession,
   WorkerSessionOptions,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 

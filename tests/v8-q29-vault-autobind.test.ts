@@ -22,9 +22,9 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
-import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify-rpc.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
+import { VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER, VerifyRpcServer } from '../src/server/verify/rpc/verify-rpc.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -332,7 +332,7 @@ test('http2 path applies capability resolution and literal auto-binding', async 
 })
 
 test('LOC ceilings and anti-contamination hold', () => {
-  for (const f of ['src/server/verify-rpc.ts', 'src/server/verify-prove-handlers.ts']) {
+  for (const f of ['src/server/verify/rpc/verify-rpc.ts', 'src/server/verify-prove-handlers.ts']) {
     const loc = readFileSync(join(REPO_ROOT, f), 'utf8').trimEnd().split('\n').length
     assert.ok(loc <= 2300, `${f} is ${loc} LOC (ceiling <= 2300)`)
   }

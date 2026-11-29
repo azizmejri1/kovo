@@ -1,6 +1,6 @@
 import { assessmentCheckTitles, referrerPolicies, responseCheckIds } from '../domain.ts'
 import type { CheckCoverage, PreparedObservation, ResponseCheckId } from '../domain.ts'
-import type { PublicObservation } from './broker.ts'
+import type { PublicObservation } from './boundary/transport/broker.ts'
 import type { Baseline, CheckValue, EvidenceReview, FindingRule } from './evidence-checks.ts'
 
 type Control = FindingRule & {

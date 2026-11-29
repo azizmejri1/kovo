@@ -21,7 +21,7 @@ import {
   type PersistedProviderFailureMeta,
   type ProviderFailureCode,
 } from './retry-backoff.ts'
-import { modelProfiles } from '../../schema.ts'
+import { modelProfiles } from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
 import { store } from '../../store.ts'
 

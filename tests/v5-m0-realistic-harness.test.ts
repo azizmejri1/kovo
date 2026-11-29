@@ -19,7 +19,7 @@ import type {
 } from '../benchmarks/realistic-bench/lib/types.ts'
 import { gradeRun } from '../benchmarks/realistic-bench/run.ts'
 import type { Finding } from '../src/domain.ts'
-import { CREDENTIALS_DIR_ENV, privateModelProfiles } from '../src/server/model-settings.ts'
+import { CREDENTIALS_DIR_ENV, privateModelProfiles } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import {
   PreflightError, acquireCredentialsDirEnv, assertAgenticPreflight, briefingToOpenApi, buildTelemetry, cellKeys,

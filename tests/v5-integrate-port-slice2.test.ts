@@ -18,7 +18,7 @@ import {
   diminishingReturnsDryThreshold,
   Execution,
 } from '../src/server/execution.ts'
-import type { EngineLead } from '../src/server/deterministic-engine.ts'
+import type { EngineLead } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { Store } from '../src/server/store.ts'
 import type { Run } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'

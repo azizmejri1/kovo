@@ -27,24 +27,24 @@ import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { BrokerApprovalRequired, BrokerDenied } from '../../broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker, WireCredentialProvenance } from '../../broker.ts'
-import { EgressDeniedError } from '../../egress-gateway.ts'
-import { buildPersonaHeader, buildPersonaSecretNeedles } from '../../persona-vault.ts'
-import type { ResolvedPersona } from '../../persona-vault.ts'
+import { BrokerApprovalRequired, BrokerDenied } from '../../boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker, WireCredentialProvenance } from '../../boundary/transport/broker.ts'
+import { EgressDeniedError } from '../../boundary/egress/gateway.ts'
+import { buildPersonaHeader, buildPersonaSecretNeedles } from '../../boundary/custody/vault.ts'
+import type { ResolvedPersona } from '../../boundary/custody/vault.ts'
 import { redact, type NamedSecret } from '../../redact.ts'
 import {
   EgressSanitizer, checkSealRateLimit, extractRequestEntityIds, normalizeDerivedSecretKind, resolveSealJsonPath, toPublicCapabilityMeta, validateCapabilitySealValue,
-} from '../../egress-sanitizer.ts'
-import { defaultRequestAdmissionEngine, type RequestAdmissionEngine } from '../../request-admission.ts'
+} from '../../boundary/egress/sanitizer.ts'
+import { defaultRequestAdmissionEngine, type RequestAdmissionEngine } from '../../boundary/transport/request-admission.ts'
 import {
   DerivedCapabilityVault, SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR, awaitAsyncConvergence,
   computeNonSecretLiteralHmac, consumeRunCompositeVerifyBudget, consumeRunSealBudget, formatDerivedHandle, isDerivedCapabilityHandle, resolveVerifyRpcScratchRoot,
-} from '../../derived-custody.ts'
+} from '../../boundary/custody/derived.ts'
 import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety-budgets.ts'
 import type {
   AsyncPollProfile, CapabilityConsumptionAttestation, CapabilitySourceProvenance, HostHmacAlg, HostHmacEncoding, HostJwtAlg, InjectCapabilityTarget,
-} from '../../derived-custody.ts'
+} from '../../boundary/custody/derived.ts'
 import {
   resolveTranscriptReplayMode, signHostRecord, verifyHostRecordSignature, type CompositeReceiptVerification, type CompositeVerifyOptions, type HostAsyncPollRecord, type HostBrowserTrace,
   type HostCryptoAttestation, type HostOobEvent, type HostSignableRecord, type HostSignedTranscript, type HostTranscriptEntry,

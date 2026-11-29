@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test, type TestContext } from 'node:test'
 
-import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type Grant, type RequestBroker } from '../src/server/broker.ts'
+import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type Grant, type RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import {
   commitFinalReport,
   drainPendingOob,
@@ -25,8 +25,8 @@ import {
   type FinalizeStore,
   type OobDrainRelay,
   type OobDrainResult,
-} from '../src/server/oob-drain.ts'
-import { ScopedBrowser, type PlaywrightBrowserLike, type PlaywrightCdpSession } from '../src/server/scoped-browser.ts'
+} from '../src/server/orchestration/assignments/oob-drain.ts'
+import { ScopedBrowser, type PlaywrightBrowserLike, type PlaywrightCdpSession } from '../src/server/boundary/browser/scoped-browser.ts'
 import { deleteRunWithActiveGuard, type Run } from '../src/server/store.ts'
 import {
   LinuxWorkerBackend,
@@ -36,7 +36,7 @@ import {
   isOwnerPidAlive,
   workerContainerCreateArgs,
   type DockerRunner,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 // ============================================================================

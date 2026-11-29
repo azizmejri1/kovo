@@ -177,5 +177,5 @@ test('LOC ceilings hold for the leased files', () => {
   // A2: v8-oracle-families.ts hosts the 5 universal Tier-1 primitives + invariants absorbed from the retired own-org guard.
   assert.ok(loc('src/server/v8-oracle-families.ts') <= 1400)
   assert.ok(loc('src/server/composite-receipt.ts') <= 750)
-  assert.ok(loc('src/server/verify-rpc.ts') <= 2300)
+  assert.ok(loc('src/server/verify/rpc/verify-rpc.ts') <= 2300)
 })

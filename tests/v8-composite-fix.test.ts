@@ -19,10 +19,10 @@ import { createServer } from 'node:http'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { signHostRecord, verifyCompositeReceipt } from '../src/server/composite-receipt.ts'
 import type { HostSignedTranscript, HostTranscriptEntry } from '../src/server/composite-receipt.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   evaluateDualTenantAbac,
   evaluateParserCacheDifferential,
@@ -33,7 +33,7 @@ import {
   TranscriptStore,
   createLocalAttemptFactory,
   verifyScript,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { evaluateClaims } from '../src/server/verify-claims.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

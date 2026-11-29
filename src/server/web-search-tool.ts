@@ -3,7 +3,7 @@
  * Routes all live outbound calls through `EgressGateway` (`egressFetch`, HTTPS-only, SSRF-safe);
  * never sends cookies, credentials, or secrets; caps timeout <= 10s and results <= 5.
  */
-import { egressFetch } from './egress-gateway.ts'
+import { egressFetch } from './boundary/egress/gateway.ts'
 
 export interface WebSearchArgs { query: string; domains?: string[]; maxResults?: number }
 export interface WebSearchResultItem { title: string; url: string; snippet: string }

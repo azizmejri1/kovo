@@ -12,8 +12,8 @@ import { execFile } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 export type VerifierBackendKind = 'docker' | 'local-jq'
 type RunFn = WorkerBackend['run']

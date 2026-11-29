@@ -14,29 +14,29 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/broker.ts'
-import type { RequestBroker } from '../src/server/broker.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
+import type { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   classifyBrowserHttpRequest,
   isAssetOriginAllowed,
   isReadOnlyGraphqlOperation,
   isReadOnlyRpcOperation,
   ScopedBrowser,
-} from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
 import type {
   BrowserSeedCookie,
   BrowserSessionBundle,
   PlaywrightBrowserLike,
   PlaywrightCdpSession,
   ScopedBrowserOptions,
-} from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
 import {
   crawlStateGraph,
   isPrivilegedPathTemplate,
   runPhase0Recon,
-} from '../src/server/phase0-recon.ts'
-import type { ScopedBrowser as ScopedBrowserType } from '../src/server/scoped-browser.ts'
+} from '../src/server/discovery/providers/phase0-recon.ts'
+import type { ScopedBrowser as ScopedBrowserType } from '../src/server/boundary/browser/scoped-browser.ts'
 import {
   makeLabGrant, makeStore, setupApprovedRun,
 } from './v4-tier-helpers.ts'

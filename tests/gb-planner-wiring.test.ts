@@ -21,18 +21,18 @@ import {
   MAX_GENERIC_WAVE1_CHAIN_CONTINUATIONS,
   extractContinuationDepth,
   isGenericWave1BoundaryChainStep,
-} from '../src/server/exec-dispatch.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/exec-recon-planner.ts'
+import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { formatDerivedCapabilityHandle } from '../src/server/capability-ledger.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import {
   LinuxWorkerBackend,
   type VerifyScriptRequest,
@@ -40,7 +40,7 @@ import {
   type WorkerBackend,
   type WorkerSession,
   type WorkerSessionOptions,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

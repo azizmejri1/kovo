@@ -27,15 +27,15 @@ import test, { describe, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Script } from 'node:vm'
 
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { SEAL_FIELD_NOT_FOUND_ERROR } from '../src/server/derived-custody.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { SEAL_FIELD_NOT_FOUND_ERROR } from '../src/server/boundary/custody/derived.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import {
   compileTraceToKovoVerifyScript,
   type RecordedRequestExchange,
 } from '../src/server/trace-proof-compiler.ts'
-import { createLocalAttemptFactory } from '../src/server/verify-rpc.ts'
-import { verifyScript } from '../src/server/verify-runner.ts'
+import { createLocalAttemptFactory } from '../src/server/verify/rpc/verify-rpc.ts'
+import { verifyScript } from '../src/server/verify/script/verify-runner.ts'
 import { runVerification, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

@@ -5,11 +5,10 @@
   "description": "W0-B: verifyScript (src/server/verify-runner.ts) decides kovo_verify verdicts by running evaluateClaims over each fresh host-signed attempt transcript. An agent proof whose only control is an anonymous 401 while the probe persona reads its OWN tenant's project proves a login gate, not an authorization crossing, so the shared claims oracle every verifyScript attempt consults MUST reject it.",
   "covers": {
     "files": [
-      "src/server/floor-recipe-engine.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
-      "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts",
       "src/server/kernel/receipts/script-replay.ts"
     ],

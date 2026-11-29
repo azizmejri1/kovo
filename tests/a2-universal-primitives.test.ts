@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import '../src/server/terminal-oracle-registry.ts'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { UNIVERSAL_EVIDENCE_PRIMITIVES as RE_EXPORTED_PRIMITIVES, resolveTranscriptReplayMode } from '../src/server/composite-receipt.ts'
 import {
   UNIVERSAL_EVIDENCE_PRIMITIVES,
@@ -39,8 +39,8 @@ import {
 import { hydrateV8OracleInput, type HydratableEntry } from '../src/server/v8-oracle-hydrate.ts'
 import { evaluateOwnOrgTerminalGuard, hydrateBalanceMintingOperands } from '../src/server/own-org-terminal-guard.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'
-import { findUnhandledServerError5xx } from '../src/server/verify-runner.ts'
-import { VerifyRpcServer, VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER } from '../src/server/verify-rpc.ts'
+import { findUnhandledServerError5xx } from '../src/server/verify/script/verify-runner.ts'
+import { VerifyRpcServer, VERIFY_NONCE_HEADER, VERIFY_RPC_HEADER } from '../src/server/verify/rpc/verify-rpc.ts'
 import * as sdk from '../worker/kovo_verify/kovo_verify.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 

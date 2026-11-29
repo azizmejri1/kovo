@@ -13,8 +13,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
-import { CanaryBroker } from '../src/server/canary-broker.ts'
-import { OobRelay } from '../src/server/oob-relay.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
+import { OobRelay } from '../src/server/storage/oob-relay.ts'
 import { RUN_SAFETY_BUDGET_DEFAULTS } from '../src/server/run-safety-budgets.ts'
 
 function makeToken(index: number): string {

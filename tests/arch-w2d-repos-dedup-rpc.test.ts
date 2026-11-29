@@ -21,7 +21,7 @@ import {
   type DedupRule,
 } from '../src/server/core/dedup/spi.ts'
 import { compositeChainOriginsEquivalent } from '../src/server/core/dedup/composite-chain-dedup.ts'
-import { originsEquivalentForAgentProofDedupe as execVerifyOriginsEquivalent } from '../src/server/exec-verify.ts'
+import { originsEquivalentForAgentProofDedupe as execVerifyOriginsEquivalent } from '../src/server/verify/inline/exec-verify.ts'
 import * as githubConnector from '../src/server/remediation/github-connector.ts'
 import * as remediationIndex from '../src/server/remediation/index.ts'
 import {
@@ -302,15 +302,12 @@ test('path-moves.json records every W2-D move as kind=move, W2 -> W4-D, resolvin
   }
 })
 
-test('every W2-D shim is a single pure `export *` line whose exports are identical to the canonical module', async () => {
+test('every W2-D shim is retired (W4-D) and the canonical module carries the runtime exports', async () => {
   for (const [from, to] of W2D_MOVES) {
-    const shimSource = readFileSync(join(REPO_ROOT, from), 'utf8')
-    const relTarget = `./${to.slice('src/server/'.length)}`
-    assert.equal(shimSource, `export * from '${relTarget}'\n`, `${from} must be a pure D3=A shim`)
-    const shim = await import(pathToFileURL(join(REPO_ROOT, from)).href) as Record<string, unknown>
+    assert.equal(existsSync(join(REPO_ROOT, from)), false, `${from}: D3=A shim must be deleted after W4-D`)
+    assert.ok(!/^export \* from '[^']+'\n?$/.test(readFileSync(join(REPO_ROOT, to), 'utf8')), `${to} must be the real module`)
     const canonical = await import(pathToFileURL(join(REPO_ROOT, to)).href) as Record<string, unknown>
-    assert.deepEqual(Object.keys(shim).sort(), Object.keys(canonical).sort(), `${from} export names`)
-    for (const key of Object.keys(canonical)) assert.strictEqual(shim[key], canonical[key], `${from}::${key}`)
+    assert.ok(Object.keys(canonical).length > 0, `${to} must export its runtime surface`)
   }
 })
 

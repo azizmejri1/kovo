@@ -4,20 +4,19 @@
  * Hermetic: no network, no DNS, no Chromium launch.
  */
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import { createBrowserPort } from '../src/server/boundary/browser/port.ts'
 import type { BrowserHandle, BrowserScope, OpenedBrowser } from '../src/server/boundary/browser/port.ts'
 import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
-import type { RequestBroker } from '../src/server/broker.ts'
+import type { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { normalizeRouteTemplate } from '../src/server/core/url/route-template.ts'
-import { normalizeRouteTemplate as legacyNormalizeRouteTemplate } from '../src/server/route-template.ts'
 import { createGraphView } from '../src/server/discovery/graph/view.ts'
 import type { ProgramGraph, ProgramRoute } from '../src/server/discovery/graph/program-graph.ts'
 import { createScopedHttpClient } from '../src/server/discovery/surface/http.ts'
 import type { DiscoveryExchange, DiscoveryRequest } from '../src/server/discovery/spi.ts'
 import { parseDnsInventory } from '../src/shared/passive-dns.ts'
-import { parseDnsInventory as legacyParseDnsInventory } from '../src/passive-dns.ts'
 import { loadRepoMoveLedger, validateLedgerEntries } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
@@ -270,18 +269,16 @@ test('BrowserPort default factory wraps ScopedBrowser without launching Chromium
 })
 
 // ---------------------------------------------------------------------------------------------
-// Moved primitives + shim / ledger parity
+// Moved primitives + W4-D shim retirement / ledger parity
 // ---------------------------------------------------------------------------------------------
 
-test('route-template normalization is identical through the canonical path and the legacy shim', () => {
-  assert.equal(normalizeRouteTemplate, legacyNormalizeRouteTemplate)
+test('route-template normalization through the canonical core/url path', () => {
   assert.equal(normalizeRouteTemplate('/api/orders/123'), '/api/orders/:id')
   assert.equal(normalizeRouteTemplate('/api/orders/{orderId}/items'), '/api/orders/:id/items')
   assert.equal(normalizeRouteTemplate('https://x.test/a//b/?q=1'), '/a/b')
 })
 
-test('passive-dns parsing is identical through src/shared and the legacy shim', () => {
-  assert.equal(parseDnsInventory, legacyParseDnsInventory)
+test('passive-dns parsing through the canonical src/shared path', () => {
   const doc = ['$ORIGIN example.com.', 'www 300 IN A 192.0.2.1', 'api IN CNAME edge.cdn.test.', 'mail IN MX 10 mx.example.com.'].join('\n')
   const parsed = parseDnsInventory('example.com', doc)
   assert.equal(parsed.zone, 'example.com')
@@ -297,12 +294,11 @@ const W1D_MOVES = [
   ['src/passive-dns.ts', 'src/shared/passive-dns.ts'],
 ] as const
 
-test('every W1-D shim re-exports exactly the runtime surface of its target', async () => {
+test('every W1-D shim is retired (W4-D) and its canonical target carries the runtime surface', async () => {
   for (const [from, to] of W1D_MOVES) {
-    const legacy = await import(`../${from}`) as Record<string, unknown>
+    assert.equal(existsSync(resolve(REPO_ROOT, from)), false, `${from}: D3=A shim must be deleted after W4-D`)
     const canonical = await import(`../${to}`) as Record<string, unknown>
-    assert.deepEqual(Object.keys(legacy).sort(), Object.keys(canonical).sort(), `${from} export names`)
-    for (const name of Object.keys(canonical)) assert.equal(legacy[name], canonical[name], `${from}::${name} identity`)
+    assert.ok(Object.keys(canonical).length > 0, `${to} must export its runtime surface`)
   }
 })
 

@@ -20,8 +20,8 @@ import {
   extractSpecDedupeFields,
   normalizeHandlerRef,
   normalizeMutatedInput,
-} from '../src/server/dedupe.ts'
-import type { DedupeCandidate, ExistingFindingRef, MutatedInput } from '../src/server/dedupe.ts'
+} from '../src/server/core/dedup/dedupe.ts'
+import type { DedupeCandidate, ExistingFindingRef, MutatedInput } from '../src/server/core/dedup/dedupe.ts'
 
 const origin = 'https://app.northstar.example'
 

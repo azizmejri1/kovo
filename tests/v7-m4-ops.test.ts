@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createKovoLocalServer } from '../scripts/serve.ts'
-import { purgeExpiredArtifacts } from '../src/server/artifact-ttl.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant, Transport } from '../src/server/broker.ts'
-import { buildCoverageGapReport, formatCoverageGapMarkdown } from '../src/server/coverage-gaps.ts'
+import { purgeExpiredArtifacts } from '../src/server/storage/artifact-ttl.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, Transport } from '../src/server/boundary/transport/broker.ts'
+import { buildCoverageGapReport, formatCoverageGapMarkdown } from '../src/server/discovery/audit/coverage-gaps.ts'
 import { GlobalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
 import { exportRunReceiptBundle, getReceiptSigningPublicKey, verifyProofReceiptBundle } from '../src/server/receipt-export.ts'
 import { redactPii, redactZdr, redactZdrJsonValue } from '../src/server/redact.ts'
@@ -22,13 +22,13 @@ import {
   replaySpecs,
   reports,
   retestRuns,
-} from '../src/server/schema.ts'
+} from '../src/server/storage/schema.ts'
 import {
   evaluateSignedScopeRequest,
   signScopeManifest,
   verifyScopeManifest,
-} from '../src/server/scope-policy.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+} from '../src/server/core/scope/policy.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import { Store, TenantIsolationError } from '../src/server/store.ts'
 
 const appOrigin = 'https://target.example.test'

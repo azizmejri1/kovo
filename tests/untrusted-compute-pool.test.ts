@@ -21,7 +21,7 @@ import {
   ContainerSupervisor,
   LAB_OWNER_PID_LABEL,
   getSharedContainerSupervisor,
-} from '../src/server/container-supervisor.ts'
+} from '../src/server/runtime/sandbox/container-supervisor.ts'
 import { LAB_LABELS, LabRunner, getSharedLabRunner } from '../src/server/lab-runner.ts'
 import type { DockerRunner, LabContainerStore } from '../src/server/lab-runner.ts'
 import type { Store } from '../src/server/store.ts'
@@ -33,7 +33,7 @@ import {
   getSharedUntrustedComputePool,
   parseComposeInWorker,
   runUntrustedTask,
-} from '../src/server/untrusted-compute-pool.ts'
+} from '../src/server/runtime/sandbox/untrusted-compute-pool.ts'
 
 test('parseComposeInWorker parses valid compose YAML in worker_threads and preserves ComposeParseError', async t => {
   t.after(async () => {

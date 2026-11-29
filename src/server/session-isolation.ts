@@ -7,7 +7,7 @@
  * the clone view lazily so a coordinated single-flight refresh or periodic `sessionPool.rotate()`
  * stays immediately visible to every live worker.
  */
-import type { PersonaSessionClone } from './persona-auth.ts'
+import type { PersonaSessionClone } from './boundary/auth/persona-auth.ts'
 import type {
   MintedPersonaSession,
   PersonaCookieRecord,
@@ -15,8 +15,8 @@ import type {
   PersonaOriginAttachment,
   PersonaStorageSnapshot,
   ResolvedPersona,
-} from './persona-vault.ts'
-import { getPrincipalCustodyStore } from './principal-custody.ts'
+} from './boundary/custody/vault.ts'
+import { getPrincipalCustodyStore } from './boundary/custody/principal.ts'
 
 export interface ClonedWorkerPersona {
   persona: ResolvedPersona

@@ -31,17 +31,17 @@ import { promisify } from 'node:util'
 import { newProject } from '../src/domain.ts'
 import type { ApprovedEndpointPattern, LabConfig as DomainLabConfig } from '../src/domain.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import { BrokerDenied, RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { LabRunner, assertLocalLabAllowed } from '../src/server/lab-runner.ts'
 import type { LabConfig } from '../src/server/lab-runner.ts'
-import { createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
-import { verifyReplaySpec } from '../src/server/replay-verifier.ts'
+import { createProjectPersona, resolveRunPersonas } from '../src/server/boundary/custody/vault.ts'
+import { verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { Store } from '../src/server/store.ts'
 import { probeDifferential } from '../src/server/surface-engine.ts'
 import type { ProbeDifferentialRequest } from '../src/server/surface-engine.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { loadSafeTemplates, parseSafeTemplateYaml, TemplateValidationError } from '../src/templates/loader.ts'
 import { createSuiteBMockRepo } from './v3-fullstack-lab/mock-repo.ts'
 
@@ -868,7 +868,7 @@ test('V4-B2 authMutation redaction: all 7 kinds mutate on the wire, reject missi
     }
 
     // Verify InlineVerifyFeedback scrubs both original and mutated JWTs if verifyReplaySpecInline is exercised
-    const rvMod = (await import('../src/server/replay-verifier.ts')) as Record<string, unknown>
+    const rvMod = (await import('../src/server/verify/replay/replay-verifier.ts')) as Record<string, unknown>
     const verifyInline = assertExportFn<(...args: unknown[]) => Promise<V4InlineVerifyResult>>(
       rvMod,
       'verifyReplaySpecInline',
@@ -2129,7 +2129,7 @@ test('V4-B8 inline verify Zero-LLM integrity: rejects hardcoded nonces/LLM claim
   })
   t.after(() => server.close())
 
-  const rvMod = (await import('../src/server/replay-verifier.ts')) as Record<string, unknown>
+  const rvMod = (await import('../src/server/verify/replay/replay-verifier.ts')) as Record<string, unknown>
   const verifyInline = assertExportFn<(params: Record<string, unknown>) => Promise<V4InlineVerifyResult>>(
     rvMod,
     'verifyReplaySpecInline',

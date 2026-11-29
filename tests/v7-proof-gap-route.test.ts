@@ -24,7 +24,7 @@ import {
   specSubmissionPending,
   type ProofObligationStats,
   type SpecRouteEvidence,
-} from '../src/server/agent-session.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
 
 const ORIGIN = 'https://proof.gap.route.test'
 const ADMIN = { method: 'POST', path: '/api/admin/9001' } as const

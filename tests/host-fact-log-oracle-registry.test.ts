@@ -18,12 +18,12 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
-import { createEgressSanitizer } from '../src/server/egress-sanitizer.ts'
+import { DerivedCapabilityVault } from '../src/server/boundary/custody/derived.ts'
+import { createEgressSanitizer } from '../src/server/boundary/egress/sanitizer.ts'
 import {
   buildReplayReceipt,
   proofReceiptMode as floorProofReceiptMode,
-} from '../src/server/floor-recipe-engine.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { receiptCheckForResult } from '../src/server/kernel/floor/engine-verdicts.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import {

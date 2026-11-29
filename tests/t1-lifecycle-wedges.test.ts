@@ -6,9 +6,9 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { eq } from 'drizzle-orm'
 import { runCommand } from '../src/domain.ts'
-import { StateChangeApprovalLedger } from '../src/server/approval-judge.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
+import { StateChangeApprovalLedger } from '../src/server/boundary/transport/approval-judge.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   computePlannerBackoffMs,
   Execution,
@@ -16,8 +16,8 @@ import {
   PLANNER_BACKOFF_CAP_MS,
 } from '../src/server/execution.ts'
 import { GlobalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
-import { approvalRequests } from '../src/server/schema.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { approvalRequests } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 
 const APP_ORIGIN = 'https://app.example.test'

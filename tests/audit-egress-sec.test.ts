@@ -42,48 +42,48 @@ import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
 import { eq } from 'drizzle-orm'
 
 import { providerSettings } from '../src/domain.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   DerivedCapabilityVault,
   DerivedCustodyError,
   scrubDerivedSecrets,
   vaultScrubDescriptors,
-} from '../src/server/derived-custody.ts'
+} from '../src/server/boundary/custody/derived.ts'
 import {
   EgressDeniedError,
   createLoopbackProxy,
   egressFetch,
   egressHttp2,
   resolveAndValidateHost,
-} from '../src/server/egress-gateway.ts'
+} from '../src/server/boundary/egress/gateway.ts'
 import {
   compileSafeSealRegex,
   createEgressSanitizer,
   extractSafeSealRegexMatch,
   sanitizeHttpHeaders,
   validateCapabilitySealValue,
-} from '../src/server/egress-sanitizer.ts'
+} from '../src/server/boundary/egress/sanitizer.ts'
 import {
   checkModelConnection,
   privateModelProfiles,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
 import {
   PersonaAuthManager,
   formChromiumLaunchArgs,
-} from '../src/server/persona-auth.ts'
-import { createProjectPersona } from '../src/server/persona-vault.ts'
-import { provider, testProvider } from '../src/server/provider.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
+import { provider, testProvider } from '../src/server/runtime/llm/provider.ts'
 import { buildSecretEncodingVariants } from '../src/server/redact.ts'
-import { modelProfiles } from '../src/server/schema.ts'
-import type { ScopePolicy } from '../src/server/scope-policy.ts'
+import { modelProfiles } from '../src/server/storage/schema.ts'
+import type { ScopePolicy } from '../src/server/core/scope/policy.ts'
 import {
   ScopedBrowser,
   filterCookiesForOrigin,
   installWebSocketGuard,
-} from '../src/server/scoped-browser.ts'
-import type { PlaywrightBrowserLike } from '../src/server/scoped-browser.ts'
+} from '../src/server/boundary/browser/scoped-browser.ts'
+import type { PlaywrightBrowserLike } from '../src/server/boundary/browser/scoped-browser.ts'
 import { Store } from '../src/server/store.ts'
 
 // ---------------------------------------------------------------------------

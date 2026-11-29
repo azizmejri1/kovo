@@ -48,15 +48,15 @@ import {
   CHECKPOINT_CAP_SKILL_PREFIX,
   extractCheckpointCapIdFromStep,
   type ExecReconPlanner,
-} from '../src/server/exec-recon-planner.ts'
+} from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
   DEFAULT_CHECKPOINT_BRIEF_MAX_BYTES,
   formatDerivedCapabilityHandle,
 } from '../src/server/capability-ledger.ts'
-import { privateModelProfiles, saveModelProfile } from '../src/server/model-settings.ts'
+import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { buildStaticWorkspaceSnapshot } from '../src/server/static-workspace-snapshot.ts'
 import { Store, type ChainStep, type Run } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/worker-backend.ts'
+import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun, stopExecution, withEnv } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'

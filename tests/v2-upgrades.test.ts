@@ -26,10 +26,10 @@ import {
   codeAuditPrompt,
   loadSkill,
   skillsByTag,
-} from '../src/server/agent-session.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant, PublicAddress } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+} from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   Execution,
   applyCrownJewelStepBudget,
@@ -38,15 +38,15 @@ import {
   computeStepMaxTurns,
   extractPersonaResourcesFromExchange,
 } from '../src/server/execution.ts'
-import { projectReposDir } from '../src/server/github-connector.ts'
-import { privateModelProfiles, saveModelProfile } from '../src/server/model-settings.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
-import { retestReplaySpec, verifyReplaySpec } from '../src/server/replay-verifier.ts'
+import { projectReposDir } from '../src/server/remediation/github-connector.ts'
+import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { exportReportMarkdown } from '../src/server/report-export.ts'
-import { ScopedBrowser } from '../src/server/scoped-browser.ts'
-import { findings as findingsTable } from '../src/server/schema.ts'
+import { ScopedBrowser } from '../src/server/boundary/browser/scoped-browser.ts'
+import { findings as findingsTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
-import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
+import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const publicAddr: PublicAddress = { address: '93.184.216.34', family: 4 }
 const appOrigin = 'https://app.northstar.example'

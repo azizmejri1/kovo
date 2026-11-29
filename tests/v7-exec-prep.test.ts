@@ -12,8 +12,8 @@ import {
   REASONING_NO_TOKEN_WATCHDOG_MS,
   resolveProfileNoTokenWatchdogMs,
   sanitizeProviderStream,
-} from '../src/server/provider-stream.ts'
-import { provider } from '../src/server/provider.ts'
+} from '../src/server/runtime/llm/provider-stream.ts'
+import { provider } from '../src/server/runtime/llm/provider.ts'
 
 test('sanitizeProviderStream fires onActivity in real time per SSE frame while buffering cross-chunk redaction', async () => {
   const secret = 'sk-secret-split-across-chunks'

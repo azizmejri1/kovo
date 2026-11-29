@@ -13,12 +13,12 @@ import test from 'node:test'
 import { runCommand, type Finding } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
-import { CanaryBroker } from '../src/server/canary-broker.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import { applyUnifiedDiffToDirectory, getSharedLabRunner, type LabRunner } from '../src/server/lab-runner.ts'
-import { saveModelProfile } from '../src/server/model-settings.ts'
-import { generateAndReviewPatch } from '../src/server/patch-workflow.ts'
+import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { generateAndReviewPatch } from '../src/server/remediation/patch-workflow.ts'
 import {
   HOST_PLANNER_PRODUCER,
   InvalidRunTransitionError,
@@ -32,7 +32,7 @@ import {
   type RunActorState,
 } from '../src/server/run-actor.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const APP_ORIGIN = 'https://actor-test.example.test'
 

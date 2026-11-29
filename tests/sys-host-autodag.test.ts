@@ -29,7 +29,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   augmentCompositeReceiptWithAutoDag,
   isDynamicResourceIdSegment,
@@ -44,9 +44,9 @@ import {
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import { HostFactLog, resolveCanonicalArm } from '../src/server/host-fact-log.ts'
-import { buildCompositeVerifyOptionsFromGrant } from '../src/server/agent-script-proof.ts'
+import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
-import type { ResolvedPersona } from '../src/server/persona-vault.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { defaultHostMintedOracle } from '../src/server/proof-receipt.ts'
 import { isPrivilegedActorOrRole } from '../src/server/v8-oracle-hydrate.ts'
 import {
@@ -62,7 +62,7 @@ import {
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
-} from '../src/server/verify-rpc.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -1142,7 +1142,7 @@ test('LOC ceilings hold, zero dynamic new RegExp(), zero benchmark literals, and
     autodag: join(REPO_ROOT, 'src/server/composite-autodag.ts'),
     compositeReceipt: join(REPO_ROOT, 'src/server/composite-receipt.ts'),
     hostFactLog: join(REPO_ROOT, 'src/server/host-fact-log.ts'),
-    agentScriptProof: join(REPO_ROOT, 'src/server/agent-script-proof.ts'),
+    agentScriptProof: join(REPO_ROOT, 'src/server/verify/script/agent-script-proof.ts'),
     v8OracleHydrate: join(REPO_ROOT, 'src/server/v8-oracle-hydrate.ts'),
     verifyClaims: join(REPO_ROOT, 'src/server/verify-claims.ts'),
     kovoVerify: join(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts'),

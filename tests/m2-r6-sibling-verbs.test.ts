@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { Grant } from '../src/server/broker.ts'
-import { runPhase0Recon } from '../src/server/phase0-recon.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { Grant } from '../src/server/boundary/transport/broker.ts'
+import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
   extractSiblingVerbCandidates,
   probeSiblingVerbCandidates,
-} from '../src/server/phase0-sibling-verbs.ts'
+} from '../src/server/discovery/providers/phase0-sibling-verbs.ts'
 import {
   makeLabGrant,
   makeStore,

@@ -15,8 +15,8 @@ import {
   deleteModelProfile,
   privateModelProfiles,
   saveModelProfile,
-} from '../src/server/model-settings.ts'
-import { generateAndReviewPatch, runPatchReviewer } from '../src/server/patch-workflow.ts'
+} from '../src/server/runtime/llm/model-settings.ts'
+import { generateAndReviewPatch, runPatchReviewer } from '../src/server/remediation/patch-workflow.ts'
 import {
   exportRunReceiptBundle,
   getReceiptSigningPublicKey,
@@ -24,7 +24,7 @@ import {
   verifyProofReceiptBundle,
 } from '../src/server/receipt-export.ts'
 import { buildSarifLog } from '../src/server/sarif-export.ts'
-import { modelProfiles } from '../src/server/schema.ts'
+import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   UnifiedDiffError,

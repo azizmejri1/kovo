@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { RequestBroker } from '../src/server/broker.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { GlobalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
 import {
   detectSessionExpiry,
@@ -17,14 +17,14 @@ import {
   PersonaAuthManager,
   PersonaSessionPool,
   scanJwtCandidatesLinear,
-} from '../src/server/persona-auth.ts'
+} from '../src/server/boundary/auth/persona-auth.ts'
 import {
   buildPersonaHeader,
   createProjectPersona,
   isSessionExpired,
   resolveRunPersonas,
-} from '../src/server/persona-vault.ts'
-import type { MintedPersonaSession, ResolvedPersona } from '../src/server/persona-vault.ts'
+} from '../src/server/boundary/custody/vault.ts'
+import type { MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { cloneWorkerPersona } from '../src/server/session-isolation.ts'
 import { Store } from '../src/server/store.ts'
 import { testPersonaAuth } from '../src/server/worker-session-reader.ts'

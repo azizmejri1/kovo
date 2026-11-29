@@ -12,15 +12,15 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
 import { declarativeReplaySpecSchema, floorRecipeEnvelopeSchema, summarizeVerifiedReplaySpec } from '../src/replay-spec.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { EnginePersona } from '../src/server/deterministic-engine.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import {
   RECEIPT_EXEMPT_HOST_SPEC_KINDS,
   RETIRED_LEGACY_SPEC_REASON,
   planFloorCandidates,
-} from '../src/server/floor-recipe-engine.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
 import type { EngineHypothesis } from '../src/server/floor-heuristics.ts'
-import { retestReplaySpec, verifyReplaySpec } from '../src/server/replay-verifier.ts'
+import { retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import type { DifferentialProbeClass } from '../src/server/surface-engine.ts'
 import type { DifferentialResult } from '../src/server/probes/context.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'

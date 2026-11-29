@@ -8,10 +8,10 @@ import ipaddr from 'ipaddr.js'
 import { z } from 'zod'
 import type { AnalyzerName } from '../../../../worker/analyzers.ts'
 import { isSensitiveRepoEntry } from '../../safety-primitives.ts'
-import { PTC_CONTAINER_DIR, ptcExecRequestSchema, ptcExecResultSchema, preparePtcHostDir, readPtcClientSource, type PtcExecRequest, type PtcExecResult } from '../../ptc-rpc.ts'
+import { PTC_CONTAINER_DIR, ptcExecRequestSchema, ptcExecResultSchema, preparePtcHostDir, readPtcClientSource, type PtcExecRequest, type PtcExecResult } from '../tools/ptc-rpc.ts'
 import { SANDBOX_RUNTIMES } from './runtimes/index.ts' // W1-C SandboxRuntime SPI registry (docker + process)
 import { RUN_VERIFY_KEEPALIVE_SCRIPT, RunContainerPool, VERIFY_ROOT_CONTAINER_DIR, readVerifyContextRunId, type RunContainerPoolStats, type RunVerifyAttemptLease } from './run-container-pool.ts'
-import { VERIFY_RPC_CONTAINER_DIR, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME, prepareVerifyScript } from '../../verify-rpc.ts'
+import { VERIFY_RPC_CONTAINER_DIR, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME, prepareVerifyScript } from '../../verify/rpc/verify-rpc.ts'
 
 const pathSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){0,3}$/)
 const outputNameSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/)

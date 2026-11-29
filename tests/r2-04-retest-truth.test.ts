@@ -20,11 +20,11 @@ import { createServer, request as httpRequest } from 'node:http'
 import { join } from 'node:path'
 import test from 'node:test'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { RequestBroker, type Grant } from '../src/server/broker.ts'
+import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   classifyRetestHealth as engineClassifyRetestHealth,
   retestPersistedRecipe,
-} from '../src/server/floor-recipe-engine.ts'
+} from '../src/server/verify/floor/floor-recipe-engine.ts'
 import {
   assessDeclarativeRetestHealth,
   assessRetestHealth,
@@ -38,15 +38,15 @@ import {
   retestPersistedAgentScript,
   retestReplaySpec,
   runAgentScriptProof,
-} from '../src/server/replay-verifier.ts'
+} from '../src/server/verify/replay/replay-verifier.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_CONTEXT_NAME,
   VERIFY_RPC_HEADER,
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
-} from '../src/server/verify-rpc.ts'
-import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/worker-backend.ts'
+} from '../src/server/verify/rpc/verify-rpc.ts'
+import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 

@@ -26,11 +26,11 @@ import { describe, test } from 'node:test'
 import { eq } from 'drizzle-orm'
 
 import { runCommand } from '../src/domain.ts'
-import { ActiveClock } from '../src/server/active-clock.ts'
-import { runAgentSession } from '../src/server/agent-session.ts'
-import { RequestBroker } from '../src/server/broker.ts'
-import type { AssignmentBudget } from '../src/server/exec-dispatch.ts'
-import type { ExecActiveJob } from '../src/server/exec-exchange.ts'
+import { ActiveClock } from '../src/server/orchestration/scope/active-clock.ts'
+import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
+import type { AssignmentBudget } from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import type { ExecActiveJob } from '../src/server/orchestration/exec-exchange.ts'
 import {
   DEFAULT_SETTLEMENT_VERIFY_GRACE_MAX_MS,
   DEFAULT_VERIFY_GRACE_MAX_MS,
@@ -39,14 +39,14 @@ import {
   ExecWorkerRunner,
   computeWorkerWallClockPlan,
   shouldPersistDeriveEvidenceArtifact,
-} from '../src/server/exec-worker-runner.ts'
+} from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
+import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   SseToolCallArgTracker,
   TOOL_CALL_JSON_REPAIR_HINT,
-} from '../src/server/provider.ts'
-import { evidence as evidenceTable } from '../src/server/schema.ts'
+} from '../src/server/runtime/llm/provider.ts'
+import { evidence as evidenceTable } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
   LinuxWorkerBackend,
@@ -55,7 +55,7 @@ import {
   type WorkerBackend,
   type WorkerResult,
   type WorkerSession,
-} from '../src/server/worker-backend.ts'
+} from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const ORIGIN = 'https://q1-worker-pool.example.test'
 
