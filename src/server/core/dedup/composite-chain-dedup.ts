@@ -9,19 +9,18 @@ import type { Finding } from '../../../domain.ts'
 import { mergeChainFindings } from '../../../report-summary.ts'
 import { normalizeEndpointTemplate, normalizeOrigin } from './finding-fingerprint.ts'
 import { DEFAULT_ORIGIN_POLICY, effectiveUrlPort, isLoopbackHostname } from './origin-policy.ts'
-import { dedupe } from './spi.ts'
+import type { OriginPolicy } from './origin-policy.ts'
+import {
+  blastRadiusImpactsEquivalent, compareImpactDepth, extractRootViolationEdge, isGenericSharedAuthOrUtilityEndpoint, rollupBlastRadius, rootViolationEdgesEquivalent, toBlastRadiusImpact,
+} from './root-violation-edge.ts'
+import type { BlastRadiusImpact, RootViolationEdge } from './root-violation-edge.ts'
+import { dedupe, rootViolationQuotient } from './spi.ts'
+import type { DedupPolicy, DedupSubject } from './spi.ts'
 
-const SHARED_AUTH_UTILITY_ROUTE_RE =
-  /^(?:\/(?:api|v\d+)(?:\/v\d+)?)?(?:\/(?:login|logout|me|health|healthz|token|session)|\/oauth\/token|\/auth(?:\/(?:login|logout|callback|token|session|me|refresh))?)$/i
+export { isGenericSharedAuthOrUtilityEndpoint } from './root-violation-edge.ts'
+
 const LEADING_VERB_RE = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|TRACE)\s+(.+)$/i
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-
-export function isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint: string): boolean {
-  const trimmed = normalizedEndpoint.trim()
-  if (!trimmed) return false
-  const clean = trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed
-  return SHARED_AUTH_UTILITY_ROUTE_RE.test(clean)
-}
 
 function normalizeCompositeMethod(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
@@ -54,8 +53,9 @@ function compositeMethodsCompatible(a: string | null | undefined, b: string | nu
 export function compositeChainOriginsEquivalent(
   originA: string | null | undefined,
   originB: string | null | undefined,
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): boolean {
-  return DEFAULT_ORIGIN_POLICY.equivalent(originA, originB)
+  return policy.equivalent(originA, originB)
 }
 
 const PRIVATE_IPV4_RE = /^(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}$/
@@ -292,15 +292,35 @@ export function extractRowCompositeSignature(
   })
 }
 
-export function mergeChainFindingWithCompositeUpgrade(existing: Finding, incoming: Finding): Finding {
+/** Dedup subject for a persisted chain finding (root-violation quotient + blast-radius projection). */
+function chainFindingSubject(f: Finding): DedupSubject {
+  const ev = (f as Finding & { evidence?: Record<string, unknown> }).evidence
+  const receipt = ev?.compositeReceipt as { terminalVulnClass?: unknown } | undefined
+  const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  return {
+    origin: f.origin, findingId: f.id, cwe: f.cwe ?? null, severity: f.severity, compositeReceipt: ev?.compositeReceipt,
+    vulnClass: str(receipt?.terminalVulnClass), terminalOracleFamily: str(ev?.terminalOracleFamily),
+    endpoint: str(ev?.terminalEndpoint), blastRadius: Array.isArray(ev?.blastRadius) ? ev.blastRadius as BlastRadiusImpact[] : null,
+  }
+}
+
+/**
+ * Chain-finding merge. When both confirmed findings flow from one equivalent `RootViolationEdge`, the
+ * higher-impact terminal is promoted (`compareImpactDepth`) and the other terminal is rolled into the
+ * primary's `evidence.blastRadius`; otherwise a strictly richer incoming composite upgrades the evidence.
+ */
+export function mergeChainFindingWithCompositeUpgrade(existing: Finding, incoming: Finding, policy: OriginPolicy = DEFAULT_ORIGIN_POLICY): Finding {
   const merged = mergeChainFindings(existing, incoming)
   if (existing.status !== 'confirmed' || incoming.status !== 'confirmed') return merged
   const inEv = (incoming as Finding & { evidence?: Record<string, unknown> }).evidence
   const exEv = (existing as Finding & { evidence?: Record<string, unknown> }).evidence
+  const inSubject = chainFindingSubject(incoming), exSubject = chainFindingSubject(existing)
+  const dedupPolicy: DedupPolicy = { origin: policy }
+  const sharedRoot = rootViolationQuotient.matches(inSubject, exSubject, dedupPolicy)
   const inScore = compositeChainRichnessScore(extractCompositeChainDedupSignature({ origin: incoming.origin, evidence: inEv }))
   const exScore = compositeChainRichnessScore(extractCompositeChainDedupSignature({ origin: existing.origin, evidence: exEv }))
-  if (inScore <= exScore) return merged
-  return {
+  const promote = sharedRoot ? compareImpactDepth(inSubject, exSubject) > 0 : inScore > exScore
+  const base = !promote ? merged : {
     ...merged,
     replaySpecId: incoming.replaySpecId ?? merged.replaySpecId,
     verification: incoming.verification,
@@ -308,12 +328,21 @@ export function mergeChainFindingWithCompositeUpgrade(existing: Finding, incomin
     impact: incoming.impact,
     ...(inEv ? { evidence: inEv } : {}),
   } as Finding
+  if (!sharedRoot) return base
+  const [primary, lateral] = promote ? [inSubject, exSubject] : [exSubject, inSubject]
+  const primaryImpact = toBlastRadiusImpact(primary)
+  const blastRadius = [...(exSubject.blastRadius ?? []), ...(inSubject.blastRadius ?? []), toBlastRadiusImpact(lateral)]
+    .reduce<readonly BlastRadiusImpact[]>((acc, entry) => rollupBlastRadius(acc, entry, dedupPolicy), [])
+    .filter(entry => !blastRadiusImpactsEquivalent(entry, primaryImpact, dedupPolicy))
+  const baseEv = (base as Finding & { evidence?: Record<string, unknown> }).evidence
+  return { ...base, evidence: { ...(baseEv ?? {}), blastRadius } } as Finding
 }
 
 export function matchesSameClassCompositeDuplicateRow(
   candidateOrigin: string,
   candidateSig: CompositeChainDedupSignature | null,
   row: { finding: Finding; sourceOrigins?: readonly string[] | null },
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): { matched: boolean; rowSig: CompositeChainDedupSignature | null } {
   if (!candidateSig || candidateSig.hopCount < 2) return { matched: false, rowSig: null }
   const rowSig = extractRowCompositeSignature(row)
@@ -321,6 +350,7 @@ export function matchesSameClassCompositeDuplicateRow(
   const originsEquivalent = dedupe(
     { origin: candidateOrigin },
     { origin: row.finding.origin, sourceOrigins: row.sourceOrigins },
+    { origin: policy },
   ).duplicate
   const decision = classifyCompositeChainOverlap(candidateSig, rowSig, {
     originsEquivalent,
@@ -825,7 +855,7 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   incomingVulnClass?: string | null
   earlierVulnClass?: string | null
   earlierCwe?: string | null
-}): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; sameTerminal?: boolean; sharedMintRoot?: boolean } {
+}): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; sameTerminal?: boolean; sharedMintRoot?: boolean; rootViolationQuotient?: boolean } {
   const sameTerm = matchSameTerminalCompositeDedup({
     incomingReceipt: input.incomingReceipt,
     incomingOrigin: input.incomingOrigin,
@@ -889,5 +919,40 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   })
   if (rev.length > 0) return { direction: 'earlier_supersedes_incoming', matched: rev }
 
-  return { direction: 'none', matched: [] }
+  return matchRootViolationQuotientComposite<T>(input)
+}
+
+/** A structural root edge anchored to a concrete root entity, principal, or credential identity. */
+const isAnchoredRootEdge = (edge: RootViolationEdge | null): edge is RootViolationEdge =>
+  Boolean(edge && (edge.targetAuthority || edge.sourcePrincipal || edge.identityEvidenceKey))
+
+/**
+ * Final W2-P2 fallback: two >=2-hop composites whose terminals differ but which flow from one equivalent,
+ * identity-anchored `RootViolationEdge` collapse; the higher-impact terminal (`compareImpactDepth`) supersedes,
+ * the earlier finding winning full ties. Reports `rootViolationQuotient` (never `sameTerminal`), so callers keep
+ * their strictest class-compatibility gate.
+ */
+function matchRootViolationQuotientComposite<T extends UpstreamSupersessionEndpointLike>(input: {
+  incomingReceipt: RawCompositeReceiptLike; incomingOrigin: string; incomingTerminalEndpoint?: string | null; incomingOracleFamily?: string | null
+  earlierCompReceipt: RawCompositeReceiptLike | undefined; earlierOrigin: string; earlierTerminalEndpoint?: string | null; earlierOracleFamily?: string | null
+  incomingVulnClass?: string | null; earlierVulnClass?: string | null; earlierCwe?: string | null
+}): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; rootViolationQuotient?: boolean } {
+  const none = { direction: 'none' as const, matched: [] as T[] }
+  if (!input.earlierCompReceipt || (input.incomingReceipt.hops?.length ?? 0) < 2 || (input.earlierCompReceipt.hops?.length ?? 0) < 2) return none
+  const inTerm = extractCompositeTerminalSpec<T>(input.incomingReceipt, input.incomingOrigin, input.incomingTerminalEndpoint)
+  const exTerm = extractCompositeTerminalSpec<T>(input.earlierCompReceipt, input.earlierOrigin, input.earlierTerminalEndpoint)
+  if (!inTerm || !exTerm) return none
+  const inSubject: DedupSubject = {
+    origin: input.incomingOrigin, method: inTerm.method, endpoint: inTerm.normalizedEndpoint, compositeReceipt: input.incomingReceipt,
+    vulnClass: input.incomingVulnClass ?? null, terminalOracleFamily: input.incomingOracleFamily ?? null,
+  }
+  const exSubject: DedupSubject = {
+    origin: input.earlierOrigin, method: exTerm.method, endpoint: exTerm.normalizedEndpoint, compositeReceipt: input.earlierCompReceipt,
+    vulnClass: input.earlierVulnClass ?? null, cwe: input.earlierCwe ?? null, terminalOracleFamily: input.earlierOracleFamily ?? null,
+  }
+  const inEdge = extractRootViolationEdge(inSubject), exEdge = extractRootViolationEdge(exSubject)
+  if (!isAnchoredRootEdge(inEdge) || !isAnchoredRootEdge(exEdge) || !rootViolationEdgesEquivalent(inEdge, exEdge, { origin: DEFAULT_ORIGIN_POLICY })) return none
+  return compareImpactDepth(inSubject, exSubject) > 0
+    ? { direction: 'incoming_supersedes_earlier', matched: [exTerm], rootViolationQuotient: true }
+    : { direction: 'earlier_supersedes_incoming', matched: [inTerm], rootViolationQuotient: true }
 }

@@ -6,9 +6,9 @@
  *     with `fingerprintHash` set and corroborating evidence/exchanges merged, while a different route
  *     persists as a distinct 2nd finding.
  *  2. Single-hop `ProofReceipt` confirmations deduplicate via canonical endpoint + fingerprintHash.
- *  3. Cross-port loopback origins (e.g. proxy origin vs direct API origin) on the same parameterized
- *     route collapse cleanly with merged `sourceOrigins`, while different routes or distinct
- *     non-loopback hosts stay separate.
+ *  3. D2=B: cross-port loopback origins (e.g. proxy origin vs direct API origin) on the same
+ *     parameterized route stay distinct without a declared topology alias, same-port loopback
+ *     spellings collapse with merged `sourceOrigins`, and a declared alias merges the ports.
  *  4. CWE aliases sharing the same `terminalOracleFamily` (e.g. `economic_conservation` CWE-840 vs
  *     `race_double_spend` CWE-362) on the same normalized endpoint collapse cleanly, while distinct
  *     oracle families, distinct vulnerability classes, and distinct HTTP methods stay separate.
@@ -28,6 +28,7 @@ import {
   originsEquivalentForAgentProofDedupe,
   vulnClassesEquivalentForAgentProofDedupe,
 } from '../src/server/exec-verify.ts'
+import { createOriginPolicy } from '../src/server/core/dedup/origin-policy.ts'
 import { Execution } from '../src/server/execution.ts'
 import { computeFindingFingerprint, normalizeEndpointTemplate } from '../src/server/finding-fingerprint.ts'
 import { findings, replaySpecs } from '../src/server/schema.ts'
@@ -491,21 +492,24 @@ test('2. Single-hop ProofReceipt confirmations on redacted vs concrete ID paths 
   assert.ok(persistedRows.every(r => Boolean(r.fingerprintHash && r.finding.fingerprintHash)))
 })
 
-test('3. Cross-port loopback origins (proxy vs direct API) collapse on same normalized route while distinct routes and non-loopback hosts stay separate', async (t) => {
+test('3. D2=B: distinct loopback ports (proxy vs direct API) stay distinct without a declared alias, same-port loopback aliases collapse, and a declared topology alias merges ports', async (t) => {
   const proxyOrigin = 'http://127.0.0.1:4201'
   const directApiOrigin = 'http://127.0.0.1:4202'
+  const proxyAliasOrigin = 'http://localhost:4201'
   const { storage } = makeStore(t)
   const { runId } = await setupApprovedRun(storage, {
-    seeds: [proxyOrigin, directApiOrigin],
+    seeds: [proxyOrigin, directApiOrigin, proxyAliasOrigin],
     environment: 'local-lab',
     tier: 3,
   })
   const run = storage.run(runId)
   const proxyAsset = run.candidates.find(c => c.origin === proxyOrigin)!
   const apiAsset = run.candidates.find(c => c.origin === directApiOrigin)!
+  const aliasAsset = run.candidates.find(c => c.origin === proxyAliasOrigin) ?? proxyAsset
   const w1 = storage.makeWorker(run, 'investigation', proxyAsset, 'Proxy worker', 'Verify via proxy')
   const w2 = storage.makeWorker(run, 'investigation', apiAsset, 'Direct API worker', 'Verify via direct API')
   const w3 = storage.makeWorker(run, 'investigation', apiAsset, 'Direct API worker 2', 'Verify other route')
+  const w4 = storage.makeWorker(run, 'investigation', aliasAsset, 'Proxy alias worker', 'Verify via loopback alias')
 
   const execution = new Execution(storage, { broker: new RequestBroker({ rejectUnauthorized: false }) })
   t.after(() => { void execution.stop() })
@@ -543,11 +547,30 @@ test('3. Cross-port loopback origins (proxy vs direct API) collapse on same norm
     }),
     secrets: [],
   })
-  assert.equal(viaDirect.findingId, viaProxy.findingId, 'same route across local proxy & direct API loopback ports must collapse')
+  assert.notEqual(viaDirect.findingId, viaProxy.findingId, 'distinct loopback ports must stay distinct without a declared topology alias')
 
+  // Same scheme + same port loopback spelling (localhost vs 127.0.0.1) collapses.
+  const viaAlias = persist({
+    run,
+    assignment: w4,
+    script: '// proxy alias proof',
+    runtime: 'ts',
+    title: 'Proxy alias order settle race',
+    proof: makeCompositeProof({
+      origin: proxyAliasOrigin,
+      endpoint: '/v1/orders/mh_ord_7_aa11bb/settle-race',
+      method: 'POST',
+      chainId: 'chain-alias-4',
+      exchangePrefix: 'ax-4',
+      claimTitle: 'Proxy alias order settle race',
+    }),
+    secrets: [],
+  })
+  assert.equal(viaAlias.findingId, viaProxy.findingId, 'same-port loopback alias must collapse')
   const mergedRow = storage.db.select().from(findings).where(eq(findings.id, viaProxy.findingId)).get()!
   assert.ok(mergedRow.sourceOrigins.includes(proxyOrigin))
-  assert.ok(mergedRow.sourceOrigins.includes(directApiOrigin))
+  assert.ok(mergedRow.sourceOrigins.includes(proxyAliasOrigin))
+  assert.ok(!mergedRow.sourceOrigins.includes(directApiOrigin))
   assert.equal(mergedRow.finding.evidenceIds.length, 2)
 
   // Different route on directApiOrigin must NOT collapse!
@@ -568,20 +591,23 @@ test('3. Cross-port loopback origins (proxy vs direct API) collapse on same norm
     secrets: [],
   })
   assert.notEqual(otherRoute.findingId, viaProxy.findingId, 'different route on loopback port must remain distinct')
+  assert.notEqual(otherRoute.findingId, viaDirect.findingId, 'different route on the same port must remain distinct')
 
   const allRows = storage.db.select().from(findings).where(eq(findings.runId, runId)).all()
-  assert.equal(allRows.length, 2)
+  assert.equal(allRows.length, 3)
 
   // Distinct non-loopback hosts must NEVER collapse even on the same normalized endpoint.
   assert.equal(
     originsEquivalentForAgentProofDedupe('https://api-a.example.test', 'https://api-b.example.test', '/v1/orders/:id/settle-race'),
     false,
   )
-  assert.equal(
-    originsEquivalentForAgentProofDedupe('http://127.0.0.1:4201', 'http://127.0.0.1:4202', '/'),
-    false,
-    'root path must not collapse across different loopback ports',
-  )
+  assert.equal(originsEquivalentForAgentProofDedupe(proxyOrigin, directApiOrigin, '/v1/orders/:id/settle-race'), false)
+  assert.equal(originsEquivalentForAgentProofDedupe(proxyOrigin, directApiOrigin, '/'), false)
+  // A declared proxy -> upstream topology alias is the only way distinct ports merge.
+  const declared = createOriginPolicy([{ origins: [proxyOrigin, directApiOrigin], reason: 'proxy -> direct API upstream' }])
+  assert.equal(originsEquivalentForAgentProofDedupe(proxyOrigin, directApiOrigin, '/v1/orders/:id/settle-race', declared), true)
+  assert.equal(originsEquivalentForAgentProofDedupe(proxyAliasOrigin, 'http://localhost:4202', undefined, declared), true)
+  assert.equal(originsEquivalentForAgentProofDedupe(proxyOrigin, 'http://127.0.0.1:4203', undefined, declared), false)
 })
 
 test('4. CWE aliases with same terminalOracleFamily collapse on same route, while distinct oracle families, distinct classes, and distinct HTTP methods stay separate', async (t) => {

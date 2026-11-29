@@ -6,13 +6,13 @@
  *      loopback hostname aliasing (`localhost` / `127.0.0.1` / `[::1]`) only when scheme AND port match, and
  *      explicitly declared topology aliases (reverse proxy <-> upstream, host+port aliases). Distinct ports or
  *      schemes never collapse unless a declared alias says so.
- *   2. The legacy agent-proof dedupe predicate (`isLoopbackOrigin` + `originsEquivalentForAgentProofDedupe`),
- *      demoted verbatim from `src/server/exec-verify.ts` (D5=B). Its behavior is intentionally unchanged
- *      until the separate D2=B behavioral cutover routes it through `createOriginPolicy`.
+ *   2. `originsEquivalent` and the agent-proof dedupe predicate (`originsEquivalentForAgentProofDedupe`,
+ *      demoted from `src/server/exec-verify.ts`, D5=B). Both delegate to the policy: the legacy D2=A rule
+ *      (and its `isLoopbackOrigin` helper) that collapsed distinct loopback ports on non-root routes is
+ *      retired (W2-P2 behavioral cutover).
  *
- * Zero I/O, zero module-level mutable state, zero runtime dependencies beyond `finding-fingerprint.ts`.
+ * Zero I/O, zero module-level mutable state, zero runtime dependencies.
  */
-import { normalizeOrigin } from './finding-fingerprint.ts'
 
 /** A declared group of origins that the target topology serves as one application. */
 export interface OriginAliasRule {
@@ -110,11 +110,26 @@ function buildAliasGroups(declaredAliases: readonly OriginAliasRule[]): Readonly
 }
 
 /**
+ * Declared topology aliases: a rule list, or a service-origin map (`origin -> alias origin(s)`), e.g. a
+ * reverse proxy mapped to its upstream.
+ */
+export type OriginAliasDeclarations = readonly OriginAliasRule[] | ReadonlyMap<string, string | readonly string[]>
+
+function aliasRulesOf(declared: OriginAliasDeclarations): readonly OriginAliasRule[] {
+  if (Array.isArray(declared)) return declared
+  const rules: OriginAliasRule[] = []
+  for (const [origin, aliases] of declared as ReadonlyMap<string, string | readonly string[]>) {
+    rules.push({ origins: [origin, ...(typeof aliases === 'string' ? [aliases] : aliases)], reason: 'declared service-origin alias' })
+  }
+  return rules
+}
+
+/**
  * D2=B origin policy. Exact match first, then declared topology aliases, then the structural rule:
  * same scheme, same effective port, and both hostnames loopback spellings.
  */
-export function createOriginPolicy(declaredAliases: readonly OriginAliasRule[] = []): OriginPolicy {
-  const frozenAliases = Object.freeze(declaredAliases.map(rule => Object.freeze({ ...rule, origins: Object.freeze([...rule.origins]) })))
+export function createOriginPolicy(declaredAliases: OriginAliasDeclarations = []): OriginPolicy {
+  const frozenAliases = Object.freeze(aliasRulesOf(declaredAliases).map(rule => Object.freeze({ ...rule, origins: Object.freeze([...rule.origins]) })))
   const groups = buildAliasGroups(frozenAliases)
   const explain = (originA: string | null | undefined, originB: string | null | undefined): OriginEquivalence => {
     const parsedA = parseStrictHttpOrigin(originA)
@@ -141,36 +156,28 @@ export function createOriginPolicy(declaredAliases: readonly OriginAliasRule[] =
 
 /** The D2=B policy with no declared topology aliases. */
 export const DEFAULT_ORIGIN_POLICY: OriginPolicy = createOriginPolicy([])
+/** camelCase alias of `DEFAULT_ORIGIN_POLICY` (same frozen instance). */
+export const defaultOriginPolicy: OriginPolicy = DEFAULT_ORIGIN_POLICY
 
-// ---------------------------------------------------------------------------------------------
-// Legacy agent-proof dedupe predicate (demoted verbatim from src/server/exec-verify.ts, D5=B).
-// ---------------------------------------------------------------------------------------------
-
-export function isLoopbackOrigin(origin: string): boolean {
-  try {
-    const host = new URL(origin).hostname.toLowerCase()
-    return (
-      host === 'localhost'
-      || host === '127.0.0.1'
-      || host === '::1'
-      || host === '[::1]'
-      || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
-    )
-  } catch {
-    return false
-  }
+/** Single authoritative origin-equivalence predicate for dedup: delegates to `policy` (default: D2=B, no aliases). */
+export function originsEquivalent(
+  originA: string | null | undefined,
+  originB: string | null | undefined,
+  policy: OriginPolicy = defaultOriginPolicy,
+): boolean {
+  return policy.equivalent(originA, originB)
 }
 
+/**
+ * Agent-proof dedupe origin predicate (D2=B). Distinct local services/twins on different ports never collapse
+ * unless `policy` declares the topology alias; same-port loopback spellings still merge. The endpoint argument
+ * is retained for call-site compatibility only and no longer widens equivalence.
+ */
 export function originsEquivalentForAgentProofDedupe(
   originA: string,
   originB: string,
-  normalizedEndpoint: string,
+  _normalizedEndpoint?: string,
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): boolean {
-  const a = normalizeOrigin(originA)
-  const b = normalizeOrigin(originB)
-  if (!a || !b) return false
-  if (a === b) return true
-  // Local test targets frequently expose the same route through both a proxy origin and a direct
-  // API port on loopback; collapse only on matching non-root route templates.
-  return normalizedEndpoint !== '/' && isLoopbackOrigin(a) && isLoopbackOrigin(b)
+  return originsEquivalent(originA, originB, policy)
 }

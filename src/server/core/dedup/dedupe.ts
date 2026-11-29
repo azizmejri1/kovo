@@ -16,6 +16,11 @@ import type {
   MutatedInput,
   MutatedInputKind,
 } from './finding-fingerprint.ts'
+import { DEFAULT_ORIGIN_POLICY, originsEquivalent } from './origin-policy.ts'
+import type { OriginPolicy } from './origin-policy.ts'
+import type { RootViolationEdge } from './root-violation-edge.ts'
+import { DEDUP_RULES, dedupe, rootViolationQuotient } from './spi.ts'
+import type { DedupSubject } from './spi.ts'
 import { resolveProfilePoolForRole } from '../../model-settings.ts'
 import type { ResolvedModelProfile } from '../../model-settings.ts'
 import { providerOptionsFor } from '../../provider-runtime-policy.ts'
@@ -73,6 +78,11 @@ export interface DedupeCandidate {
   remediation?: string
   sourceOrigins?: string[]
   fingerprintHash?: string | null
+  /** Optional root-boundary structure for the `root_violation_quotient` rule (`./root-violation-edge.ts`). */
+  rootViolationEdge?: RootViolationEdge | null
+  compositeReceipt?: unknown
+  vulnClass?: string | null
+  terminalOracleFamily?: string | null
 }
 
 export interface ExistingFindingRef {
@@ -97,6 +107,11 @@ export interface ExistingFindingRef {
   remediation?: string
   sourceOrigins?: string[]
   fingerprintHash?: string | null
+  /** Optional root-boundary structure for the `root_violation_quotient` rule (`./root-violation-edge.ts`). */
+  rootViolationEdge?: RootViolationEdge | null
+  compositeReceipt?: unknown
+  vulnClass?: string | null
+  terminalOracleFamily?: string | null
 }
 
 export interface StructuralDuplicateResult {
@@ -154,6 +169,8 @@ export interface EvaluateSubmissionDedupeParams {
   existingFindings: readonly ExistingFindingRef[]
   llmCall?: SemanticDedupeLlmCall
   excludeFindingId?: string
+  /** D2=B origin policy (declared topology aliases); defaults to `DEFAULT_ORIGIN_POLICY`. */
+  originPolicy?: OriginPolicy
 }
 
 export interface SubmissionDedupeDecision {
@@ -171,6 +188,8 @@ export interface SubmissionDedupeDecision {
   siblingOfId?: string
   /** Structured deterministic veto reason when `siblingOfId` is recorded. */
   vetoReason?: SameFindingPredicateReason
+  /** Set when the candidate collapsed onto `duplicateOfId` through a shared `RootViolationEdge`. */
+  reason?: 'root_violation_quotient'
 }
 
 const SEVERITY_RANK: Record<Finding['severity'], number> = {
@@ -552,10 +571,17 @@ export function checkStructuralDuplicate(
   }
 }
 
+/** D2=B origin match: identical normalized strings, or policy-equivalent origins (same-port loopback, declared aliases). */
+function originsMatch(a: string | null | undefined, b: string | null | undefined, policy: OriginPolicy): boolean {
+  const na = normalizeOrigin(a ?? '')
+  return (Boolean(na) && na === normalizeOrigin(b ?? '')) || originsEquivalent(a, b, policy)
+}
+
 export function findNearbyFindings(
   candidate: DedupeCandidate,
   existingFindings: readonly ExistingFindingRef[],
   excludeFindingId?: string,
+  originPolicy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): ExistingFindingRef[] {
   const active = activeExistingFindings(existingFindings, excludeFindingId ?? candidate.id)
   const candOrigin = normalizeOrigin(candidate.origin)
@@ -567,14 +593,14 @@ export function findNearbyFindings(
     const exOrigin = normalizeOrigin(existing.origin)
     const exCat = (existing.category ?? '').trim().toLowerCase()
     const exCwe = normalizeCwe(existing.cwe, existing.category)
-    const sameOrigin = exOrigin === candOrigin
+    const sameOrigin = originsMatch(candOrigin, exOrigin, originPolicy)
     const sameCategory = Boolean(candCat && exCat && candCat === exCat)
     const sameCwe = candCwe !== 'unknown' && exCwe === candCwe
 
     if (sameOrigin && (sameCategory || sameCwe)) return true
 
     const exSources = [exOrigin, ...(existing.sourceOrigins ?? []).map(normalizeOrigin)].filter(Boolean)
-    const overlappingSources = exSources.some(src => candSources.has(src))
+    const overlappingSources = exSources.some(src => [...candSources].some(c => originsMatch(c, src, originPolicy)))
     if (overlappingSources && (sameCategory || sameCwe)) return true
 
     return false
@@ -606,10 +632,11 @@ function implicitMutationKind(ref: Pick<SameFindingIdentity, 'param' | 'graphqlF
 function evaluateSameFindingPredicate(
   candidate: SameFindingIdentity,
   existing: SameFindingIdentity,
+  originPolicy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): SameFindingPredicateEvaluation {
   const candOrigin = normalizeOrigin(candidate.origin)
   const exOrigin = normalizeOrigin(existing.origin)
-  if (!candOrigin || candOrigin !== exOrigin) {
+  if (!candOrigin || !originsMatch(candOrigin, exOrigin, originPolicy)) {
     return {
       allowed: false,
       reason: 'origin_mismatch',
@@ -759,13 +786,15 @@ function evaluateSameFindingPredicate(
 export function sameFindingPredicate(
   candidate: SameFindingIdentity,
   existing: SameFindingIdentity,
+  originPolicy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): boolean {
-  return evaluateSameFindingPredicate(candidate, existing).allowed
+  return evaluateSameFindingPredicate(candidate, existing, originPolicy).allowed
 }
 
 function deterministicSemanticFallback(
   candidate: DedupeCandidate,
   nearbyFindings: readonly ExistingFindingRef[],
+  originPolicy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): SemanticDuplicateResult {
   const candOrigin = normalizeOrigin(candidate.origin)
   const candCwe = normalizeCwe(candidate.cwe, candidate.category)
@@ -776,7 +805,7 @@ function deterministicSemanticFallback(
     const sameCwe = candCwe !== 'unknown' && candCwe === exCwe
     if (!sameCwe) continue
 
-    if (!sameFindingPredicate(candidate, existing)) continue
+    if (!sameFindingPredicate(candidate, existing, originPolicy)) continue
 
     const shouldUpgrade = severityRank(candidate.severity) > severityRank(existing.severity)
 
@@ -836,6 +865,7 @@ export async function judgeSemanticDuplicate(
   candidate: DedupeCandidate,
   nearbyFindings: readonly ExistingFindingRef[],
   llmCall?: SemanticDedupeLlmCall,
+  originPolicy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): Promise<SemanticDuplicateResult> {
   if (!nearbyFindings.length) {
     return {
@@ -848,7 +878,7 @@ export async function judgeSemanticDuplicate(
   }
 
   if (!llmCall) {
-    return deterministicSemanticFallback(candidate, nearbyFindings)
+    return deterministicSemanticFallback(candidate, nearbyFindings, originPolicy)
   }
 
   const systemPrompt = [
@@ -920,13 +950,13 @@ export async function judgeSemanticDuplicate(
 
     const matched = nearbyFindings.find(f => f.id === parsed.duplicateOfId)
     if (!matched) {
-      return deterministicSemanticFallback(candidate, nearbyFindings)
+      return deterministicSemanticFallback(candidate, nearbyFindings, originPolicy)
     }
 
     // Hard deterministic veto: the LLM may ONLY merge a candidate into an existing finding when
     // `sameFindingPredicate` confirms they target the same attack surface (or origin-wide CWE).
-    if (!sameFindingPredicate(candidate, matched)) {
-      const predicate = evaluateSameFindingPredicate(candidate, matched)
+    if (!sameFindingPredicate(candidate, matched, originPolicy)) {
+      const predicate = evaluateSameFindingPredicate(candidate, matched, originPolicy)
       return {
         isDuplicate: false,
         duplicateOfId: null,
@@ -947,8 +977,36 @@ export async function judgeSemanticDuplicate(
       usedLlm: true,
     }
   } catch {
-    return deterministicSemanticFallback(candidate, nearbyFindings)
+    return deterministicSemanticFallback(candidate, nearbyFindings, originPolicy)
   }
+}
+
+function quotientSubject(ref: DedupeCandidate | ExistingFindingRef): DedupSubject {
+  return {
+    origin: ref.origin, sourceOrigins: ref.sourceOrigins ?? null, method: ref.method ?? null, endpoint: ref.endpoint ?? null,
+    findingId: ref.id ?? null, cwe: ref.cwe ?? null, severity: ref.severity, vulnClass: ref.vulnClass ?? null,
+    terminalOracleFamily: ref.terminalOracleFamily ?? null, compositeReceipt: ref.compositeReceipt, rootViolationEdge: ref.rootViolationEdge ?? null,
+  }
+}
+
+/**
+ * Shared-root quotient (W2-P2): the first active existing finding (precedence order) whose lateral terminal
+ * differs but whose `RootViolationEdge` is equivalent. Only subjects that carry root-boundary structure qualify.
+ */
+function findRootViolationQuotientDuplicate(
+  candidate: DedupeCandidate,
+  existingFindings: readonly ExistingFindingRef[],
+  excludeId: string | undefined,
+  originPolicy: OriginPolicy,
+): { existing: ExistingFindingRef; promote: boolean } | null {
+  if (!candidate.rootViolationEdge && !candidate.compositeReceipt) return null
+  const cand = quotientSubject(candidate)
+  for (const existing of sortExistingByPrecedence(activeExistingFindings(existingFindings, excludeId))) {
+    if (!existing.rootViolationEdge && !existing.compositeReceipt) continue
+    const decision = dedupe(cand, quotientSubject(existing), { origin: originPolicy }, DEDUP_RULES)
+    if (decision.reason === rootViolationQuotient.id) return { existing, promote: decision.shouldPromoteCandidate === true }
+  }
+  return null
 }
 
 export async function evaluateSubmissionDedupe(
@@ -975,10 +1033,28 @@ export async function evaluateSubmissionDedupe(
     }
   }
 
-  const nearby = findNearbyFindings(params.candidate, params.existingFindings, excludeId)
+  const originPolicy = params.originPolicy ?? DEFAULT_ORIGIN_POLICY
+  const quotient = findRootViolationQuotientDuplicate(params.candidate, params.existingFindings, excludeId, originPolicy)
+  if (quotient) {
+    return {
+      action: quotient.promote ? 'upgrade_existing' : 'reject_duplicate',
+      isDuplicate: true,
+      duplicateOfId: quotient.existing.id,
+      shouldUpgrade: quotient.promote,
+      stage: 'structural',
+      fingerprintKey: structural.fingerprint.key,
+      fingerprintHash: structural.fingerprint.hash,
+      normalizedEndpoint: structural.fingerprint.normalizedEndpoint,
+      rationale: `Shares the root boundary violation of finding ${quotient.existing.id}; this terminal effect is ${quotient.promote ? 'the higher-impact primary' : 'a lateral blast-radius effect'}.`,
+      instruction: `Same root violation as finding ${quotient.existing.id}. Call update_proposed_finding("${quotient.existing.id}") to ${quotient.promote ? 'promote this higher-impact terminal' : 'record this lateral effect'} instead of creating a new finding.`,
+      reason: 'root_violation_quotient',
+    }
+  }
+
+  const nearby = findNearbyFindings(params.candidate, params.existingFindings, excludeId, originPolicy)
   let siblingVeto: { vetoedDuplicateOfId: string; vetoReason: SameFindingPredicateReason; rationale: string } | null = null
   if (nearby.length > 0) {
-    const semantic = await judgeSemanticDuplicate(params.candidate, nearby, params.llmCall)
+    const semantic = await judgeSemanticDuplicate(params.candidate, nearby, params.llmCall, originPolicy)
     if (semantic.isDuplicate && semantic.duplicateOfId) {
       const action = semantic.shouldUpgrade ? 'upgrade_existing' : 'reject_duplicate'
       return {

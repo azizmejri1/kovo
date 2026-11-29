@@ -11,10 +11,7 @@ import { pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import * as dedupIndex from '../src/server/core/dedup/index.ts'
-import {
-  isLoopbackOrigin,
-  originsEquivalentForAgentProofDedupe,
-} from '../src/server/core/dedup/origin-policy.ts'
+import { originsEquivalentForAgentProofDedupe } from '../src/server/core/dedup/origin-policy.ts'
 import {
   DEDUP_RULES,
   DEFAULT_DEDUP_POLICY,
@@ -146,23 +143,28 @@ test('compositeChainOriginsEquivalent is the default D2=B policy (behavior-ident
   assert.equal(compositeChainOriginsEquivalent('http://127.0.0.1:4300', 'http://localhost:4301'), false)
 })
 
-test('legacy agent-proof origin predicate is demoted verbatim and re-exported by exec-verify', () => {
+test('agent-proof origin predicate is demoted, re-exported by exec-verify, and locked to D2=B (W2-P2 cutover)', () => {
   assert.strictEqual(execVerifyOriginsEquivalent, originsEquivalentForAgentProofDedupe)
   assert.strictEqual(dedupIndex.originsEquivalentForAgentProofDedupe, originsEquivalentForAgentProofDedupe)
-  // Legacy compat (unchanged until the D2=B behavioral cutover): non-root loopback routes collapse across ports.
-  assert.equal(originsEquivalentForAgentProofDedupe('http://127.0.0.1:4201', 'http://localhost:4202', '/v1/orders/:id'), true)
+  // D2=B: distinct loopback ports never collapse without a declared alias, on any route.
+  assert.equal(originsEquivalentForAgentProofDedupe('http://127.0.0.1:4201', 'http://localhost:4202', '/v1/orders/:id'), false)
   assert.equal(originsEquivalentForAgentProofDedupe('http://127.0.0.1:4201', 'http://127.0.0.1:4202', '/'), false)
   assert.equal(originsEquivalentForAgentProofDedupe('https://api-a.example.test', 'https://api-b.example.test', '/v1/x'), false)
-  assert.equal(isLoopbackOrigin('http://127.8.9.10:1'), true)
-  assert.equal(isLoopbackOrigin('not a url'), false)
+  // Same-port loopback spellings still merge.
+  assert.equal(originsEquivalentForAgentProofDedupe('http://127.0.0.1:4201', 'http://localhost:4201', '/v1/orders/:id'), true)
+  // A declared topology alias merges distinct ports.
+  const declared = createOriginPolicy([{ origins: ['http://127.0.0.1:4201', 'http://127.0.0.1:4202'], reason: 'proxy -> upstream' }])
+  assert.equal(originsEquivalentForAgentProofDedupe('http://127.0.0.1:4201', 'http://localhost:4202', '/v1/orders/:id', declared), true)
+  assert.equal(originsEquivalentForAgentProofDedupe('http://127.0.0.1:4201', 'http://localhost:4203', '/v1/orders/:id', declared), false)
+  assert.equal('isLoopbackOrigin' in dedupIndex, false, 'the D2=A loopback-collapse helper is retired')
 })
 
 // ---------------------------------------------------------------------------------------------
 // core/dedup: DEDUP_RULES + dedupe
 // ---------------------------------------------------------------------------------------------
 
-test('DEDUP_RULES is a frozen ordered origin -> method -> endpoint table', () => {
-  assert.deepEqual(DEDUP_RULES.map(r => r.id), ['origin', 'method', 'endpoint'])
+test('DEDUP_RULES is a frozen ordered origin -> method -> endpoint -> root_violation_quotient table', () => {
+  assert.deepEqual(DEDUP_RULES.map(r => r.id), ['origin', 'method', 'endpoint', 'root_violation_quotient'])
   assert.ok(Object.isFrozen(DEDUP_RULES))
   for (const rule of DEDUP_RULES) assert.ok(Object.isFrozen(rule) && rule.description.length > 10, rule.id)
   assert.strictEqual(DEFAULT_DEDUP_POLICY.origin, DEFAULT_ORIGIN_POLICY)
