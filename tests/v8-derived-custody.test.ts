@@ -21,6 +21,8 @@
 import assert from 'node:assert/strict'
 import { createHash, createHmac } from 'node:crypto'
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -629,7 +631,8 @@ test('awaitAsyncConvergence enforces profile bounds, monotonic violations, immed
 })
 
 test('derived-custody module adheres to LOC budget (<= 650) and zero benchmark contamination', () => {
-  const srcPath = new URL('../src/server/derived-custody.ts', import.meta.url)
+  // W1-A: check the canonical module (`scripts/path-moves.json`), never its D3=A shim.
+  const srcPath = new URL(`../${resolveCanonicalPath('src/server/derived-custody.ts', loadRepoMoveLedger(fileURLToPath(new URL('..', import.meta.url))))}`, import.meta.url)
   const source = readFileSync(srcPath, 'utf8')
   const lineCount = source.split('\n').length - (source.endsWith('\n') ? 1 : 0)
   assert.ok(lineCount <= 650, `derived-custody.ts exceeds 650 LOC budget: ${lineCount}`)

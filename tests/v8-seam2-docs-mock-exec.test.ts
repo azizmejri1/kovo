@@ -37,6 +37,7 @@ import { createServer, request as httpRequest, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -80,7 +81,7 @@ process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SDK_TS_PATH = join(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts')
-const DERIVED_CUSTODY_PATH = join(REPO_ROOT, 'src/server/derived-custody.ts')
+const DERIVED_CUSTODY_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/derived-custody.ts', loadRepoMoveLedger(REPO_ROOT)))
 const VERIFY_RPC_PATH = join(REPO_ROOT, 'src/server/verify-rpc.ts')
 const MULTIHOP_SKILL_PATH = join(REPO_ROOT, 'src/skills/multihop-chains.md')
 const AGENT_PROMPTS_PATH = join(REPO_ROOT, 'src/server/agent-prompts.ts')

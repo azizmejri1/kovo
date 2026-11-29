@@ -13,7 +13,8 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, posix, resolve } from 'node:path'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runCloneCheck } from '../scripts/check-clones.ts'
@@ -443,8 +444,12 @@ test('R3-10 Step 3: safety-primitives.ts preserves strictest isSensitiveRepoEntr
     'src/server/boundary/browser/scoped-browser.ts',
     'src/server/egress-gateway.ts',
   ]) {
-    const src = readFileSync(join(REPO_ROOT, rel), 'utf8')
-    assert.match(src, /from\s+['"](?:\.\/|(?:\.\.\/)+)safety-primitives\.ts['"]/, `${rel} must import from the single safety-primitives.ts`)
+    // W1-A + W1-D: read the canonical module (`scripts/path-moves.json`); the specifier is relative to its location.
+    const canonicalRel = resolveCanonicalPath(rel, loadRepoMoveLedger(REPO_ROOT))
+    const src = readFileSync(join(REPO_ROOT, canonicalRel), 'utf8')
+    const primitivesSpec = posix.relative(posix.dirname(canonicalRel), 'src/server/safety-primitives.ts').replace(/^(?!\.)/, './')
+    const primitivesImportRe = new RegExp(`from\\s+['"]${primitivesSpec.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}['"]`)
+    assert.match(src, primitivesImportRe, `${rel} (${canonicalRel}) must import from ./safety-primitives.ts`)
     assert.equal(
       /\bfunction\s+(?:isSensitiveRepoEntry|isSensitiveRepoRelativePath|constantTimeStringEqual)\b/.test(src),
       false,

@@ -13,10 +13,12 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, posix, relative, resolve } from 'node:path'
 import { test } from 'node:test'
 import ts from 'typescript'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { personaLoginAdapters, runCommand } from '../src/domain.ts'
+import { defaultAuthAdapterRegistry } from '../src/server/boundary/auth/registry.ts'
 import type { Grant } from '../src/server/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import { Store } from '../src/server/store.ts'
@@ -334,43 +336,49 @@ test('Contract 4: removed duplicative UI controls have not crept back into compo
 // ============================================================================
 
 test('Contract 5: every personaLoginAdapters entry has a live dispatch branch in src/server/persona-auth.ts', () => {
-  const { source: personaAuthSrc, sf: personaAuthSf } = parseTs('src/server/persona-auth.ts')
+  // W1-A: `persona-auth.ts` moved to `boundary/auth/` (D3=A shim at the flat path) and dispatches through the
+  // `AuthAdapterRegistry`. The contract is unchanged: every explicit adapter resolves to a live
+  // `PersonaAuthManager.authenticate*()` strategy method.
+  const personaAuthRel = resolveCanonicalPath('src/server/persona-auth.ts', loadRepoMoveLedger(repoRoot))
+  const { source: personaAuthSrc, sf: personaAuthSf } = parseTs(personaAuthRel)
 
   const authMethod = findFirstAstNode(
     personaAuthSf,
     (node): node is ts.MethodDeclaration =>
       ts.isMethodDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'authenticatePersona',
   )
-  assert.ok(authMethod?.body, 'authenticatePersona() not found in src/server/persona-auth.ts')
+  assert.ok(authMethod?.body, `authenticatePersona() not found in ${personaAuthRel}`)
   const authBody = authMethod.body.getText(personaAuthSf)
 
   assert.ok(
     authBody.includes("config.adapter === 'auto'"),
     "persona-auth.ts authenticatePersona() must handle 'auto' adapter resolution",
   )
-
-  const adapterSwitch = findFirstAstNode(
-    authMethod.body,
-    (node): node is ts.SwitchStatement =>
-      ts.isSwitchStatement(node) && node.expression.getText(personaAuthSf) === 'adapter',
+  assert.ok(
+    authBody.includes('this.authAdapters.get(adapter)'),
+    'authenticatePersona() must dispatch the resolved adapter through the AuthAdapterRegistry',
   )
-  assert.ok(adapterSwitch, 'switch (adapter) not found inside authenticatePersona()')
-  const dispatchedCases = extractSwitchCaseLiterals(adapterSwitch, personaAuthSf)
 
   const explicitAdapters = personaLoginAdapters.filter(a => a !== 'auto')
-  const missingCases = explicitAdapters.filter(a => !dispatchedCases.includes(a))
+  const missingCases = explicitAdapters.filter(a => defaultAuthAdapterRegistry.get(a)?.requestKind !== 'credential')
   assert.deepEqual(
     missingCases,
     [],
-    `personaLoginAdapters missing switch branch in src/server/persona-auth.ts: ${missingCases.join(', ')}`,
+    `personaLoginAdapters missing a credential adapter in defaultAuthAdapterRegistry: ${missingCases.join(', ')}`,
   )
 
-  const switchText = adapterSwitch.getText(personaAuthSf)
+  const adaptersRel = posix.join(posix.dirname(personaAuthRel), 'adapters')
+  const adapterSources = readdirSync(join(repoRoot, adaptersRel)).filter(f => f.endsWith('.ts')).map(f => readRepoFile(posix.join(adaptersRel, f)))
   for (const adapter of explicitAdapters) {
-    const caseRe = new RegExp(`case\\s+['"]${adapter}['"]:\\s*[\\r\\n]+\\s*return\\s+await\\s+this\\.(authenticate\\w+)\\(`)
-    const match = caseRe.exec(switchText)
-    assert.ok(match, `switch (adapter) case '${adapter}' must dispatch to a this.authenticate*() method`)
+    const adapterSrc = adapterSources.find(src => src.includes(`id: '${adapter}',`))
+    assert.ok(adapterSrc, `adapter '${adapter}' must live in its own src/server/boundary/auth/adapters/*.ts file`)
+    const match = /context\.host\.(authenticate\w+)\(/.exec(adapterSrc)
+    assert.ok(match, `adapter '${adapter}' must dispatch to a context.host.authenticate*() strategy`)
     const methodName = match[1]
+    assert.ok(
+      personaAuthSrc.includes(`${methodName}: r => this.${methodName}(`),
+      `PersonaAuthManager must bind host strategy ${methodName}() to this.${methodName}()`,
+    )
     assert.ok(
       personaAuthSrc.includes(`async ${methodName}(`),
       `Dispatched method ${methodName}() for adapter '${adapter}' must exist on PersonaAuthManager`,

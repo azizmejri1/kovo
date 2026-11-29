@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import test from 'node:test'
 import ts from 'typescript'
 import type { PersonaTestState } from '../src/components/project/types.ts'
@@ -195,7 +196,7 @@ test('updateProjectPersona updates in-place, preserves secret when omitted, and 
 })
 
 test('persona-auth MFA error message includes Clerk __client cookie (auto-refresh) remediation guidance', () => {
-  const authSrc = readSrc('src/server/persona-auth.ts')
+  const authSrc = readSrc(resolveCanonicalPath('src/server/persona-auth.ts', loadRepoMoveLedger(REPO_ROOT)))
   const match = authSrc.match(/function mfaAbortMessage[\s\S]*?return `([^`]+)`/)
   assert.ok(match, 'Expected mfaAbortMessage in src/server/persona-auth.ts')
   const template = match[1]

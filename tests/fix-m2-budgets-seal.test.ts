@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { RequestBroker } from '../src/server/broker.ts'
@@ -382,6 +383,6 @@ test('M2 invariants: verify-rpc.ts <= 2300 LOC, derived-custody.ts <= 650 LOC, z
   const rpcLoc = rpcSrc.trimEnd().split('\n').length
   assert.ok(rpcLoc <= 2300, `verify-rpc.ts is ${rpcLoc} LOC (must be <= 2300)`)
   assert.equal(/\begressHttp2\s*\(/.test(rpcSrc), false, 'verify-rpc.ts must not call egressHttp2 directly (C-1)')
-  const custodyLoc = readFileSync(join(REPO_ROOT, 'src/server/derived-custody.ts'), 'utf8').trimEnd().split('\n').length
+  const custodyLoc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/derived-custody.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8').trimEnd().split('\n').length
   assert.ok(custodyLoc <= 650, `derived-custody.ts is ${custodyLoc} LOC (must be <= 650)`)
 })

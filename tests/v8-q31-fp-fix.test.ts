@@ -14,6 +14,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 import { TranscriptStore, causalFingerprints } from '../src/server/verify-claims.ts'
 import type { VerifyClaimCheck } from '../src/server/verify-claims.ts'
@@ -288,7 +290,7 @@ test('verifyScript confirms dual fresh runs with dynamic jsonpath/structural_dif
 
 test('LOC budgets: verify-claims.ts <= 2300 and derived-custody.ts <= 645', () => {
   const vcLines = readFileSync(new URL('../src/server/verify-claims.ts', import.meta.url), 'utf8').trimEnd().split('\n').length
-  const dcLines = readFileSync(new URL('../src/server/derived-custody.ts', import.meta.url), 'utf8').trimEnd().split('\n').length
+  const dcLines = readFileSync(new URL(`../${resolveCanonicalPath('src/server/derived-custody.ts', loadRepoMoveLedger(fileURLToPath(new URL('..', import.meta.url))))}`, import.meta.url), 'utf8').trimEnd().split('\n').length
   assert.ok(vcLines <= 2300, `verify-claims.ts is ${vcLines} LOC (> 2300)`)
   assert.ok(dcLines <= 645, `derived-custody.ts is ${dcLines} LOC (> 645)`)
 })

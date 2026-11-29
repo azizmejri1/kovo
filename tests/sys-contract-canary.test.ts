@@ -45,6 +45,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
@@ -1186,7 +1187,10 @@ test('Check 5: R4-H-3 / R3-08 — security primitives are never unwired and are 
   const graph = collectReachableProductionSymbols(REPO_ROOT)
   const unreachable: string[] = []
   const seenReq = new Set<string>()
-  for (const { file, symbol } of REQUIRED_PRODUCTION_REACHABLE) {
+  const moveLedger = loadRepoMoveLedger(REPO_ROOT)
+  for (const { file: registeredFile, symbol } of REQUIRED_PRODUCTION_REACHABLE) {
+    // W1-A: a ledger-moved module (`scripts/path-moves.json`) is checked at its canonical path, never its D3=A shim.
+    const file = resolveCanonicalPath(registeredFile, moveLedger)
     const key = `${file}::${symbol}`
     if (seenReq.has(key)) continue
     seenReq.add(key)

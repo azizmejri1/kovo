@@ -28,6 +28,7 @@ import type { ServerHttp2Stream } from 'node:http2'
 import { connect as netConnect, createServer as createTcpServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import { join, relative, resolve } from 'node:path'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 import { gzipSync } from 'node:zlib'
@@ -1089,7 +1090,8 @@ describe('Contract: single canonical EgressGateway dialer across src/server/*.ts
 
     for (const absPath of serverFiles) {
       const rel = relative(repoRoot, absPath).replaceAll('\\', '/')
-      if (rel === 'src/server/egress-gateway.ts') continue
+      // W1-A: the canonical gateway (`scripts/path-moves.json`) is the only exempt dialer module.
+      if (rel === resolveCanonicalPath('src/server/egress-gateway.ts', loadRepoMoveLedger(repoRoot))) continue
       const source = readFileSync(absPath, 'utf8')
       const hits = findRawDialersInSource(rel, source)
       if (hits.length === 0) continue
