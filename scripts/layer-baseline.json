@@ -1,7 +1,7 @@
 {
   "version": 1,
   "generator": "node scripts/check-layer-boundaries.ts --write-baseline",
-  "summary": {"forbiddenEdges":157,"layerCycles":1},
+  "summary": {"forbiddenEdges":156,"layerCycles":1},
   "forbiddenEdges": [
     {"from":"src/routes/api.runs.$runId.events.ts","to":"src/server/app-runtime.ts","kind":"value","fromLayer":"ui","toLayer":"app"},
     {"from":"src/routes/api.runs.$runId.events.ts","to":"src/server/store.ts","kind":"value","fromLayer":"ui","toLayer":"storage"},
@@ -132,7 +132,6 @@
     {"from":"src/server/store-session.ts","to":"src/server/access-policy-checks.ts","kind":"value","fromLayer":"storage","toLayer":"verify"},
     {"from":"src/server/store-session.ts","to":"src/server/response-checks.ts","kind":"value","fromLayer":"storage","toLayer":"verify"},
     {"from":"src/server/store.ts","to":"src/server/lifecycle.ts","kind":"value","fromLayer":"storage","toLayer":"app"},
-    {"from":"src/server/store.ts","to":"src/server/nonce-ledger.ts","kind":"value","fromLayer":"storage","toLayer":"kernel"},
     {"from":"src/server/store.ts","to":"src/server/oob-drain.ts","kind":"value","fromLayer":"storage","toLayer":"orchestration"},
     {"from":"src/server/store.ts","to":"src/server/persona-vault.ts","kind":"value","fromLayer":"storage","toLayer":"boundary"},
     {"from":"src/server/target-load-policy.ts","to":"src/server/egress-gateway.ts","kind":"value","fromLayer":"core","toLayer":"boundary"},

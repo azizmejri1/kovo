@@ -30,8 +30,8 @@ import {
 import {
   NON_NONCE_ORACLE_BINDING_KINDS,
   NonceLedger,
-  SqliteNonceLedgerPersistence,
 } from '../src/server/nonce-ledger.ts'
+import { SqliteNonceLedgerPersistence } from '../src/server/storage/repos/nonces.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { cut3FloorRecipe, runCut3Recipe } from '../src/server/floor-recipes.ts'
 import {
@@ -43,7 +43,7 @@ import {
   verifyReceipt,
   type ReceiptTranscriptEntry,
 } from '../src/server/proof-receipt.ts'
-import { runAllRunDisposers } from '../src/server/run-disposers.ts'
+import { registerRunDisposer, runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { Store } from '../src/server/store.ts'
 import {
   defaultTerminalOracleRegistry,
@@ -326,9 +326,11 @@ test('R3-16 Test 3: HMAC-bound stamps reject cross-run, cross-oracle, cross-exch
   assert.equal(NON_NONCE_ORACLE_BINDING_KINDS.has('crypto_signature'), true)
   assert.equal(NON_NONCE_ORACLE_BINDING_KINDS.has('canary'), true)
 
-  // registerRunDisposer cleans up per-run in-memory state
+  // registerRunDisposer cleans up per-run in-memory state (W4-C1: the ledger owner wires its disposer)
+  const unregisterLedgerDisposer = registerRunDisposer('r3-16-test3:nonce-ledger', runId => ledger.disposeRun(runId))
   assert.equal(ledger.inMemoryStampCount('run-A'), 1)
   runAllRunDisposers('run-A')
+  unregisterLedgerDisposer()
   assert.equal(ledger.inMemoryStampCount('run-A'), 0)
   assert.equal(ledger.verifyStamp(stamp, {
     runId: 'run-A', oracleId: 'timing', armRole: 'probe', origin: ORIGIN, method: 'GET', route: '/api/report', param: 'q', exchangeId: 'E1',

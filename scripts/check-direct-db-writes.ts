@@ -30,7 +30,8 @@ import { aliasMatches, evaluateAliasedCountBaseline, loadRepoMoveLedger } from '
 import type { AliasedCountViolation, PathMoveLedger } from './lib/path-aliases.ts'
 
 const EXCLUDED_DIRS = new Set(['node_modules', '.git', 'dist', '.output', '.nitro', '.vinxi', '.tanstack', 'coverage'])
-const STORE_OWNED_FILE_RE = /^src\/server\/(?:store|store-[a-z-]+|finding-codec)\.ts$/
+// W4-C1: `src/server/storage/repos/**` repositories are store-owned (the SQLite adapters behind kernel ports).
+const STORE_OWNED_FILE_RE = /^src\/server\/(?:(?:store|store-[a-z-]+|finding-codec)\.ts|storage\/repos\/.+\.ts)$/
 const TEST_FILE_RE = /(?:\.test|\.spec)\.[^./\\]+$/i
 
 /**
@@ -62,7 +63,6 @@ export const BASELINE_RAW_SQL_WRITES: Readonly<Record<string, number>> = Object.
   'src/server/container-supervisor.ts': 1,
   'src/server/kill-switch.ts': 3,
   'src/server/lifecycle.ts': 22,
-  'src/server/nonce-ledger.ts': 6,
   'src/server/oob-relay.ts': 16,
   'src/server/phase0-recon.ts': 1,
   'src/server/run-snapshot.ts': 2,

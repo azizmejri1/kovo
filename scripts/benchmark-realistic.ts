@@ -58,11 +58,7 @@ import {
 import { projectReposDir } from '../src/server/github-connector.ts'
 import { inspectModelProfileLoad, privateModelProfiles } from '../src/server/model-settings.ts'
 import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
-import {
-  getPersonaIdentityFallbackCount,
-  normalizeRole,
-  resetPersonaIdentityFallbackCount,
-} from '../src/server/oracle-invariants.ts'
+import { normalizeRole } from '../src/server/oracle-invariants.ts'
 import { createProjectPersona, resolveRunPersonas } from '../src/server/persona-vault.ts'
 import type { NamedSecret } from '../src/server/redact.ts'
 import { redact, redactJsonValue } from '../src/server/redact.ts'
@@ -3879,7 +3875,6 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
       }
     }
 
-    resetPersonaIdentityFallbackCount()
     const wait = await waitForTerminal({
       storage,
       runId,
@@ -3888,7 +3883,6 @@ export async function runCell(args: RealisticArgs, app: AppName, seed: number, l
       onPhase0Complete: captureRecon,
       isEngineStopped: () => engine?.isStopped === true,
     })
-    notes.push(`personaIdentityFallbacks=${getPersonaIdentityFallbackCount()}`)
     if (recon.requested && !recon.captured && !recon.hit) {
       // The poll can miss a very fast phase transition; recapture from the same boundary.
       // createdAt filters keep investigation/verification rows out either way.

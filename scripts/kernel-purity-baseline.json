@@ -2,14 +2,14 @@
   "version": 1,
   "generator": "scripts/check-kernel-purity.ts",
   "totals": {
-    "disallowed-node-import": 16,
-    "external-value-import": 65,
-    "module-level-mutable-state": 118,
-    "nondeterministic-call": 57,
+    "disallowed-node-import": 14,
+    "external-value-import": 63,
+    "module-level-mutable-state": 107,
+    "nondeterministic-call": 55,
     "async-in-verdict-core": 0,
     "async-in-runner": 92
   },
-  "total": 348,
+  "total": 331,
   "files": {
     "src/server/agent-script-proof.ts": {
       "disallowed-node-import": 2,
@@ -49,24 +49,14 @@
       "external-value-import": 1,
       "module-level-mutable-state": 1
     },
-    "src/server/nonce-ledger.ts": {
-      "external-value-import": 1,
-      "module-level-mutable-state": 2,
-      "nondeterministic-call": 2
-    },
     "src/server/oracle-invariants.ts": {
       "external-value-import": 1,
-      "module-level-mutable-state": 7
+      "module-level-mutable-state": 1
     },
     "src/server/oracle-spec.ts": {
       "external-value-import": 1,
       "module-level-mutable-state": 17,
       "nondeterministic-call": 1
-    },
-    "src/server/policy-judge.ts": {
-      "disallowed-node-import": 2,
-      "external-value-import": 1,
-      "module-level-mutable-state": 3
     },
     "src/server/proof-kernel/boolean-differential.ts": {
       "module-level-mutable-state": 2

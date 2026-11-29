@@ -13,10 +13,10 @@
  *  - Without verified repo slices AND without a host-verified refusal control, a positive judgment
  *    is clamped to `needs_review` (`downgradedNoRepoRule`), never `confirmed`.
  *  - Without an injected skeptic (`--no-llm`), the judge never auto-confirms.
+ *  - Pure kernel (W4-C1): zero filesystem / AST I/O. Repo slices arrive either preloaded or through
+ *    the injected `repoSliceLoader` port (`verify/policy-loader.ts`); requested slices without a
+ *    loader fail closed (`repo_slice_loader_unavailable`), and every slice's SHA-256 is re-checked.
  */
-import { lstatSync, readFileSync, realpathSync } from 'node:fs'
-import { extname, isAbsolute, relative, resolve } from 'node:path'
-import ts from 'typescript'
 import { sha256Hex, verifyHostRecordSignature, type HostTranscriptEntry } from './composite-receipt.ts'
 import { normalizeGuardPath } from './v8-oracle-families.ts'
 export type { CompiledVerifyFixPredicate } from './verify-fix-predicate.ts'
@@ -70,6 +70,8 @@ export interface VerifiedRefusalControl {
 
 export interface PolicyJudgeRepoSliceRequest { relPath: string; startLine?: number; endLine?: number }
 export interface ConfinedRepoSlice { relPath: string; startLine: number; endLine: number; sha256: string; code: string }
+/** Host-side port that resolves a requested slice inside the read-only repo mount (throws a reason code on refusal). */
+export type PolicyJudgeRepoSliceLoader = (repoRoot: string, request: PolicyJudgeRepoSliceRequest) => ConfinedRepoSlice
 
 export interface PolicyJudgeLlmRequest {
   role: 'same_model_skeptic'
@@ -87,6 +89,10 @@ export type PolicyJudgeLlmCall = (request: PolicyJudgeLlmRequest) => PolicyJudge
 export interface PolicyJudgeOptions {
   repoRoot?: string
   repoSlices?: readonly PolicyJudgeRepoSliceRequest[]
+  /** Slices already loaded by the host (e.g. via `loadConfinedRepoSlice`); integrity re-checked before use. */
+  preloadedRepoSlices?: readonly ConfinedRepoSlice[]
+  /** Injected loader for `repoSlices`; without it every requested slice is rejected fail-closed. */
+  repoSliceLoader?: PolicyJudgeRepoSliceLoader
   refusalControl?: RefusalControlClaim
   llmCall?: PolicyJudgeLlmCall
   /** Defaults to `true`: without a signing key every exchange is treated as unverifiable. */
@@ -120,7 +126,7 @@ export interface PolicyJudgeDecision {
 /* ───────────────────────── Masked host-signed facts ───────────────────────── */
 
 const SAFE_KEY_RE = /^[A-Za-z_$][\w$.-]{0,63}$/
-const FORBIDDEN_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'prototype', 'constructor'])
 const SAFE_SEG_RE = /^[A-Za-z0-9_.:{}-]{1,48}$/
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:@-]{1,64}$/
 const MAX_SCHEMA_DEPTH = 6, MAX_SCHEMA_KEYS = 64, MAX_ARRAY_ITEMS = 3, MAX_VALUE_HASHES = 64
@@ -208,86 +214,9 @@ export function maskHostSignedExchangesForPolicyJudge(entries: readonly HostTran
   })
 }
 
-/* ───────────────────── AST comment stripping & repo confinement ───────────────────── */
-
-const JS_FAMILY_EXT = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
-const MAX_SLICE_FILE_BYTES = 512 * 1024, MAX_SLICE_LINES = 400
-const SCRIPT_KINDS: Readonly<Record<string, ts.ScriptKind>> = {
-  '.ts': ts.ScriptKind.TS, '.mts': ts.ScriptKind.TS, '.cts': ts.ScriptKind.TS,
-  '.tsx': ts.ScriptKind.TSX, '.js': ts.ScriptKind.JS, '.mjs': ts.ScriptKind.JS, '.cjs': ts.ScriptKind.JS,
-  '.jsx': ts.ScriptKind.JSX,
-}
-
-/**
- * Strip every `//`, `/* *\/`, and JSDoc comment using the TypeScript AST parser (string, template,
- * regex, and JSX literals are preserved verbatim). Multi-line comments preserve newlines so line
- * numbers stay stable; single-line block comments become a space so adjacent tokens never merge.
- */
-export function stripSourceCommentsAst(code: string, filePath: string): string {
-  const kind = SCRIPT_KINDS[extname(filePath).toLowerCase()] ?? ts.ScriptKind.TS
-  const sf = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true, kind)
-  const ranges: { pos: number; end: number }[] = []
-  const seen = new Set<number>()
-  const add = (list: readonly ts.CommentRange[] | undefined): void => {
-    for (const r of list ?? []) { if (!seen.has(r.pos)) { seen.add(r.pos); ranges.push({ pos: r.pos, end: r.end }) } }
-  }
-  const visit = (node: ts.Node): void => {
-    add(ts.getLeadingCommentRanges(code, node.pos))
-    add(ts.getTrailingCommentRanges(code, node.end))
-    if (node.kind === ts.SyntaxKind.EndOfFileToken) return
-    for (const child of node.getChildren(sf)) visit(child)
-  }
-  visit(sf)
-  if (!ranges.length) return code
-  ranges.sort((a, b) => a.pos - b.pos)
-  let out = '', cursor = 0
-  for (const r of ranges) {
-    if (r.pos < cursor) continue
-    out += code.slice(cursor, r.pos)
-    const text = code.slice(r.pos, r.end)
-    out += text.includes('\n') ? text.replace(/[^\n]/g, '') : (text.startsWith('/*') ? ' ' : '')
-    cursor = r.end
-  }
-  return out + code.slice(cursor)
-}
-
-/** Resolve `relPath` strictly inside `repoRoot` (rejects `..`, absolute escapes, NUL bytes, and symlink escapes). */
-export function assertConfinedRepoPath(repoRoot: string, relPath: string): string {
-  if (typeof repoRoot !== 'string' || !repoRoot.trim()) throw new Error('repo_root_missing')
-  if (typeof relPath !== 'string' || !relPath.trim()) throw new Error('repo_path_empty')
-  if (relPath.includes('\0')) throw new Error('repo_path_nul_byte')
-  if (isAbsolute(relPath) || /^[A-Za-z]:[\\/]/.test(relPath) || relPath.startsWith('\\')) throw new Error('repo_path_absolute')
-  if (relPath.split(/[\\/]+/).some(seg => seg === '..')) throw new Error('repo_path_traversal')
-  const rootReal = realpathSync(repoRoot)
-  const candidate = resolve(rootReal, relPath)
-  const within = (p: string): boolean => { const rel = relative(rootReal, p); return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) }
-  if (!within(candidate)) throw new Error('repo_path_escape')
-  const real = realpathSync(candidate)
-  if (!within(real)) throw new Error('repo_path_symlink_escape')
-  if (!lstatSync(real).isFile()) throw new Error('repo_path_not_file')
-  return real
-}
-
-/** Load a confined, comment-stripped, line-bounded source slice from the read-only repo mount. */
-export function loadConfinedRepoSlice(repoRoot: string, relPath: string, startLine?: number, endLine?: number): ConfinedRepoSlice {
-  const abs = assertConfinedRepoPath(repoRoot, relPath)
-  if (!JS_FAMILY_EXT.has(extname(abs).toLowerCase())) throw new Error('unsupported_source_language')
-  if (lstatSync(abs).size > MAX_SLICE_FILE_BYTES) throw new Error('repo_file_too_large')
-  const lines = stripSourceCommentsAst(readFileSync(abs, 'utf8'), abs).split('\n')
-  const safeStart = startLine !== undefined && Number.isFinite(startLine) ? Math.trunc(startLine) : 1
-  const safeEnd = endLine !== undefined && Number.isFinite(endLine) ? Math.trunc(endLine) : lines.length
-  const start = Math.max(1, safeStart)
-  const end = Math.min(lines.length, safeEnd, start + MAX_SLICE_LINES - 1)
-  if (end < start) throw new Error('repo_slice_empty_range')
-  const code = lines.slice(start - 1, end).join('\n')
-  if (!code.trim()) throw new Error('repo_slice_empty_after_strip')
-  const normalizedRelPath = relative(realpathSync(repoRoot), abs).replace(/\\/g, '/')
-  return { relPath: normalizedRelPath, startLine: start, endLine: end, sha256: sha256Hex(code), code }
-}
-
 /* ─────────────────────────── Refusal-control verification ─────────────────────────── */
 
-const REFUSAL_CONTROL_KINDS = new Set<RefusalControlKind>(['serial_4xx', 'clean_session_403', 'boundary_flip_403_200'])
+const REFUSAL_CONTROL_KINDS: ReadonlySet<RefusalControlKind> = new Set<RefusalControlKind>(['serial_4xx', 'clean_session_403', 'boundary_flip_403_200'])
 const isOk = (s: number | null | undefined): s is number => typeof s === 'number' && s >= 200 && s < 300
 const routeOf = (e: HostTranscriptEntry): string => normalizeGuardPath(e.step.route ?? e.step.pathAndQuery)
 const methodOf = (e: HostTranscriptEntry): string => (e.step.method || 'GET').trim().toUpperCase()
@@ -331,12 +260,165 @@ function verifyRefusalControl(claim: RefusalControlClaim, byId: ReadonlyMap<stri
 
 const SKEPTIC_INSTRUCTIONS = 'You are a skeptical verifier. Using ONLY the masked host-signed facts, comment-stripped source slices, and verified refusal-control metadata, answer with verdict "confirmed" only if the policy violation is proven; otherwise "needs_review" or "rejected".'
 
+const SLICE_JS_FAMILY_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
+const SLICE_LINE_CAP = 400
+const SLICE_BYTE_CAP = 512 * 1024
+const REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
+  'return', 'case', 'throw', 'in', 'instanceof', 'typeof', 'void', 'delete', 'new', 'else', 'do', 'of', 'await', 'yield',
+])
+
+/**
+ * Pure lexical guard rejecting unstripped `//`, `/* *\/`, and JSDoc comments in `preloadedRepoSlices`
+ * or custom `repoSliceLoader` output while preserving string, template, and regex literals.
+ */
+function hasUnstrippedJsComments(code: string): boolean {
+  const n = code.length
+  const templateBraceDepths: number[] = []
+  let prevKind: 'exprEnd' | 'other' = 'other'
+  let i = 0
+  const scanTemplateBody = (): void => {
+    while (i < n) {
+      const c = code[i]!
+      if (c === '\\') { i += 2; continue }
+      if (c === '`') { i += 1; prevKind = 'exprEnd'; return }
+      if (c === '$' && code[i + 1] === '{') { templateBraceDepths.push(0); i += 2; prevKind = 'other'; return }
+      i += 1
+    }
+  }
+  while (i < n) {
+    const c = code[i]!
+    const next = code[i + 1]
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i += 1; continue }
+    if (c === '/' && (next === '/' || next === '*')) return true
+    if (c === '\'' || c === '"') {
+      const quote = c
+      i += 1
+      while (i < n) {
+        const sc = code[i]!
+        if (sc === '\\') { i += 2; continue }
+        if (sc === quote) { i += 1; break }
+        if (sc === '\n' || sc === '\r') break
+        i += 1
+      }
+      prevKind = 'exprEnd'
+      continue
+    }
+    if (c === '`') { i += 1; scanTemplateBody(); continue }
+    if (c === '{' && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1] += 1
+      i += 1
+      prevKind = 'other'
+      continue
+    }
+    if (c === '}' && templateBraceDepths.length > 0) {
+      const top = templateBraceDepths[templateBraceDepths.length - 1]!
+      if (top === 0) {
+        templateBraceDepths.pop()
+        i += 1
+        scanTemplateBody()
+        continue
+      }
+      templateBraceDepths[templateBraceDepths.length - 1] = top - 1
+      i += 1
+      prevKind = 'other'
+      continue
+    }
+    if (c === '/') {
+      if (prevKind === 'exprEnd' || (i > 0 && code[i - 1] === '<')) {
+        i += 1
+        prevKind = 'other'
+        continue
+      }
+      let j = i + 1
+      let inClass = false
+      let closed = false
+      while (j < n) {
+        const rc = code[j]!
+        if (rc === '\\') { j += 2; continue }
+        if (rc === '\n' || rc === '\r') break
+        if (rc === '[') { inClass = true; j += 1; continue }
+        if (rc === ']' && inClass) { inClass = false; j += 1; continue }
+        if (rc === '/' && !inClass) { j += 1; closed = true; break }
+        j += 1
+      }
+      if (closed) {
+        while (j < n && /[a-z]/i.test(code[j]!)) j += 1
+        i = j
+        prevKind = 'exprEnd'
+      } else {
+        i += 1
+        prevKind = 'other'
+      }
+      continue
+    }
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c === '_' || c === '$') {
+      let j = i + 1
+      while (j < n && /[A-Za-z0-9_$]/.test(code[j]!)) j += 1
+      prevKind = REGEX_PRECEDING_KEYWORDS.has(code.slice(i, j)) ? 'other' : 'exprEnd'
+      i = j
+      continue
+    }
+    if (c >= '0' && c <= '9') {
+      let j = i + 1
+      while (j < n && /[0-9a-fA-FxXoObBn._]/.test(code[j]!)) j += 1
+      prevKind = 'exprEnd'
+      i = j
+      continue
+    }
+    if ((c === '+' && next === '+') || (c === '-' && next === '-')) {
+      i += 2
+      prevKind = 'exprEnd'
+      continue
+    }
+    prevKind = (c === ')' || c === ']') ? 'exprEnd' : 'other'
+    i += 1
+  }
+  return false
+}
+
+function sliceRelPathError(relPath: string): string | null {
+  if (!relPath.trim()) return 'repo_path_empty'
+  if (relPath.includes('\0')) return 'repo_path_nul_byte'
+  if (relPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(relPath) || relPath.startsWith('\\')) return 'repo_path_absolute'
+  if (relPath.split(/[\\/]+/).some(seg => seg === '..')) return 'repo_path_traversal'
+  if (!SLICE_JS_FAMILY_EXT_RE.test(relPath)) return 'unsupported_source_language'
+  return null
+}
+
+/**
+ * Integrity & confinement gate for preloaded / loader-returned slices: rejects malformed/escaped
+ * paths, invalid line/size bounds, digest mismatches, and any unstripped JS/TS/JSDoc comments.
+ */
+function sliceIntegrityError(slice: ConfinedRepoSlice | null | undefined): string | null {
+  if (!slice || typeof slice.code !== 'string' || typeof slice.relPath !== 'string' || typeof slice.sha256 !== 'string') return 'repo_slice_malformed'
+  const pathErr = sliceRelPathError(slice.relPath)
+  if (pathErr) return pathErr
+  if (
+    !Number.isInteger(slice.startLine) || slice.startLine < 1
+    || !Number.isInteger(slice.endLine) || slice.endLine < slice.startLine
+    || (slice.endLine - slice.startLine + 1) > SLICE_LINE_CAP
+  ) return 'repo_slice_range_invalid'
+  if (Buffer.byteLength(slice.code, 'utf8') > SLICE_BYTE_CAP) return 'repo_file_too_large'
+  if (slice.code.split('\n').length > SLICE_LINE_CAP) return 'repo_slice_too_many_lines'
+  if (!slice.code.trim()) return 'repo_slice_empty_after_strip'
+  if (slice.sha256 !== sha256Hex(slice.code)) return 'repo_slice_digest_mismatch'
+  if (hasUnstrippedJsComments(slice.code)) return 'repo_slice_unstripped_comment'
+  return null
+}
+
 function loadRequestedSlices(input: PolicyJudgeInput): { slices: ConfinedRepoSlice[]; rejected: { relPath: string; reason: string }[] } {
   const slices: ConfinedRepoSlice[] = [], rejected: { relPath: string; reason: string }[] = []
+  const accept = (slice: ConfinedRepoSlice, relPath: string): void => {
+    const err = sliceIntegrityError(slice)
+    if (err) rejected.push({ relPath, reason: err })
+    else slices.push(slice)
+  }
+  for (const slice of input.preloadedRepoSlices ?? []) accept(slice, typeof slice?.relPath === 'string' ? slice.relPath : '')
   for (const req of input.repoSlices ?? []) {
     const relPath = typeof req?.relPath === 'string' ? req.relPath : ''
-    if (!input.repoRoot) { rejected.push({ relPath, reason: 'repo_root_missing' }); continue }
-    try { slices.push(loadConfinedRepoSlice(input.repoRoot, relPath, req.startLine, req.endLine)) } catch (err) { rejected.push({ relPath, reason: err instanceof Error ? err.message : String(err) }) }
+    if (typeof input.repoRoot !== 'string' || !input.repoRoot.trim()) { rejected.push({ relPath, reason: 'repo_root_missing' }); continue }
+    if (!input.repoSliceLoader) { rejected.push({ relPath, reason: 'repo_slice_loader_unavailable' }); continue }
+    try { accept(input.repoSliceLoader(input.repoRoot, req), relPath) } catch (err) { rejected.push({ relPath, reason: err instanceof Error ? err.message : String(err) }) }
   }
   return { slices, rejected }
 }

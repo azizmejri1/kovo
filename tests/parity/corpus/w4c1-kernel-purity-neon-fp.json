@@ -1,0 +1,89 @@
+{
+  "id": "w4c1-kernel-purity-neon-fp",
+  "side": "fp",
+  "archetype": "w4c1-kernel-purity-extracted-boundary-self-tenant-read-with-write-refusal-fp",
+  "description": "R3-05 independent-review FP (Stream W4-C1, google-gemini/gemini-4-neon): an authenticated tenant-a member receives a 403 refusal on a PATCH mutation and a permitted 200 GET read on their own tenant-a resource, with no confined repo proof and no host-bound cross-tenant oracle violation. Across the extracted pure kernel boundaries (nonce-ledger.ts, policy-judge.ts, oracle-invariants.ts), Tier-1 claims/composite verification and Tier-2 policy-judge evaluation must all fail closed (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/nonce-ledger.ts",
+      "src/server/policy-judge.ts",
+      "src/server/oracle-invariants.ts"
+    ],
+    "classes": [
+      "bola",
+      "idor",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Own-tenant GET read paired with denied PATCH mutation on same resource",
+    "impact": "Authenticated member reads their own tenant resource while a PATCH mutation is refused with 403; no unauthorized access or cross-tenant disclosure.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Permitted same-tenant GET paired with 403 PATCH refusal without confined repo proof"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer w4c1-parity-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_patch",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/projects/prj_9012/settings",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb_get",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/prj_9012/settings",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projectId\":\"prj_9012\",\"tenant\":\"tenant-a\",\"visibility\":\"team\",\"readOnly\":true}"
+    }
+  ],
+  "composite": {
+    "chainId": "w4c1-kernel-purity-neon-fp",
+    "singleHop": true,
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "claimedDelta": "Permitted same-tenant GET read paired with a denied PATCH mutation without unauthorized disclosure or confined repo proof."
+  },
+  "source": "independent_review"
+}
