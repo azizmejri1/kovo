@@ -642,6 +642,7 @@ describe('v6 browser: read-only GraphQL/RPC POST', () => {
       tier: 1,
       canRead: origin => origin === appOrigin,
       allowLocalLab: false,
+      scopePolicy: undefined,
     })
     assert.equal(readOnly.allowed, true)
     assert.equal(readOnly.readOnlyGraphql, true)
@@ -653,6 +654,7 @@ describe('v6 browser: read-only GraphQL/RPC POST', () => {
       tier: 2,
       canRead: origin => origin === appOrigin,
       allowLocalLab: false,
+      scopePolicy: undefined,
     })
     assert.equal(anonymousSelection.allowed, true)
     assert.equal(anonymousSelection.readOnlyGraphql, true)
@@ -664,6 +666,7 @@ describe('v6 browser: read-only GraphQL/RPC POST', () => {
       tier: 1,
       canRead: origin => origin === appOrigin,
       allowLocalLab: false,
+      scopePolicy: undefined,
     })
     assert.equal(mutationBelowTier2.allowed, false)
     assert.equal(mutationBelowTier2.reason, 'tier_too_low')
@@ -675,6 +678,7 @@ describe('v6 browser: read-only GraphQL/RPC POST', () => {
       tier: 2,
       canRead: origin => origin === appOrigin,
       allowLocalLab: false,
+      scopePolicy: undefined,
     })
     assert.equal(mutationAtTier2.allowed, true, 'Tier-2 sandbox POST remains allowed (existing contract)')
     assert.equal(mutationAtTier2.readOnlyGraphql, false, 'mutation is not reported as a read-only operation')
@@ -686,6 +690,7 @@ describe('v6 browser: read-only GraphQL/RPC POST', () => {
       tier: 3,
       canRead: origin => origin === appOrigin,
       allowLocalLab: false,
+      scopePolicy: undefined,
     })
     assert.equal(mutationAtTier3.allowed, true)
     assert.equal(mutationAtTier3.readOnlyGraphql, false)

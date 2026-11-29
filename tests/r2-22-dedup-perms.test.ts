@@ -130,9 +130,15 @@ test('PR-22a static guard: single authoritative chromium-launch.ts with zero dup
   }
 
   // Ensure the three browser entrypoints all import from ./chromium-launch.ts and have zero bare catch around Playwright.
-  for (const caller of ['persona-auth.ts', 'browser-session-auth.ts', 'scoped-browser.ts']) {
+  // `scoped-browser.ts` moved (W1-D, scripts/path-moves.json) to `boundary/browser/scoped-browser.ts`; its legacy path is a pure shim.
+  const browserEntrypoints = [
+    ['persona-auth.ts', /from\s+['"]\.\/chromium-launch\.ts['"]/],
+    ['browser-session-auth.ts', /from\s+['"]\.\/chromium-launch\.ts['"]/],
+    ['boundary/browser/scoped-browser.ts', /from\s+['"]\.\.\/\.\.\/chromium-launch\.ts['"]/],
+  ] as const
+  for (const [caller, importRe] of browserEntrypoints) {
     const src = readFileSync(join(SERVER_DIR, caller), 'utf8')
-    assert.match(src, /from\s+['"]\.\/chromium-launch\.ts['"]/, `${caller} must import from ./chromium-launch.ts`)
+    assert.match(src, importRe, `${caller} must import from the single chromium-launch.ts`)
   }
 
   const chromiumLaunchSrc = readFileSync(join(SERVER_DIR, 'chromium-launch.ts'), 'utf8')

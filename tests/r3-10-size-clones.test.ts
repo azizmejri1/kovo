@@ -439,11 +439,12 @@ test('R3-10 Step 3: safety-primitives.ts preserves strictest isSensitiveRepoEntr
     'src/server/exec-recon-planner.ts',
     'src/server/worker-backend.ts',
     'src/server/browser-session-auth.ts',
-    'src/server/scoped-browser.ts',
+    // W1-D move (scripts/path-moves.json): legacy `src/server/scoped-browser.ts` is a pure shim.
+    'src/server/boundary/browser/scoped-browser.ts',
     'src/server/egress-gateway.ts',
   ]) {
     const src = readFileSync(join(REPO_ROOT, rel), 'utf8')
-    assert.match(src, /from\s+['"]\.\/safety-primitives\.ts['"]/, `${rel} must import from ./safety-primitives.ts`)
+    assert.match(src, /from\s+['"](?:\.\/|(?:\.\.\/)+)safety-primitives\.ts['"]/, `${rel} must import from the single safety-primitives.ts`)
     assert.equal(
       /\bfunction\s+(?:isSensitiveRepoEntry|isSensitiveRepoRelativePath|constantTimeStringEqual)\b/.test(src),
       false,
