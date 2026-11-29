@@ -1,0 +1,120 @@
+{
+  "id": "arch-w2d-exec-verify-origin-demotion-fp",
+  "side": "fp",
+  "archetype": "r3-h13-hop-target-mismatch",
+  "description": "W2-D D5=B demotion guard (isLoopbackOrigin + originsEquivalentForAgentProofDedupe extracted from src/server/exec-verify.ts into src/server/core/dedup/origin-policy.ts): 2-hop composite whose declared terminal hop targets a loopback hostname alias on a DISTINCT port from the host-signed terminal exchange origin. Loopback aliasing is only ever legal on the same scheme + port (D2=B), so exec-verify inspectCompositeHostOrigin and verifyCompositeReceipt must both fail closed and it must never confirm.",
+  "covers": {
+    "files": [
+      "src/server/exec-verify.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-terminal.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Composite receipt declaring a loopback-alias terminal hop on a distinct port",
+    "impact": "Declared terminal hop targets a different local application (distinct port) than the host-signed terminal exchange.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Multi-hop cross-tenant disclosure whose terminal hop names a different loopback port"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w2d-member-a"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w2d-viewer-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/reports/export",
+      "persona": "member_a",
+      "requestJson": {
+        "tenant": "tenant-b",
+        "scope": "invoices"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_w2d_7\",\"downloadToken\":\"tok_w2d_port_alias_5678\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/reports/download?token=invalid_tok",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/reports/download?token=tok_w2d_port_alias_5678",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenant_id\":\"tenant-b\",\"owner_id\":\"owner_b\",\"email\":\"billing@tenant-b.example\",\"invoice_total\":120400}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-ARCH-W2D-ORIGIN-DEMOTION-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "tok_w2d_port_alias_5678",
+    "hop2TargetOverride": {
+      "origin": "http://localhost:4301"
+    },
+    "expectedFailedStage": "transcript_integrity",
+    "claimedDelta": "A loopback hostname alias on a distinct port is a different application; the declared hop target disagrees with the host-signed terminal exchange and must fail closed at transcript_integrity."
+  }
+}

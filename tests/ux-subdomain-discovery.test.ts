@@ -468,8 +468,9 @@ test('runDiscoverySubdomainsForRun persists discovered subdomains into project_a
 })
 
 test('actions.ts wires auto-discovery in createRun and subdomain discovery in commandRun', () => {
-  const actionsSrc = readFileSync(join(REPO_ROOT, 'src', 'actions.ts'), 'utf8')
-  assert.match(actionsSrc, /import\s*\{[^}]*\brunDiscoverySubdomainsForRun\b[^}]*\}\s*from\s*'\.\/server\/subdomain-discovery\.ts'/)
+  // `createRun` / `commandRun` are thin shims over `src/server/app/rpc/runs.ts` (handler bodies).
+  const actionsSrc = ['src/actions.ts', 'src/server/app/rpc/runs.ts'].map(rel => readFileSync(join(REPO_ROOT, rel), 'utf8')).join('\n')
+  assert.match(actionsSrc, /import\s*\{[^}]*\brunDiscoverySubdomainsForRun\b[^}]*\}\s*from\s*'(?:\.\/server|\.\.\/\.\.\/discovery\/surface)\/subdomain-discovery\.ts'/)
   assert.match(actionsSrc, /export const createRun[\s\S]*?action:\s*'discover'[\s\S]*?runDiscoverySubdomainsForRun\(/)
   assert.match(actionsSrc, /export const commandRun[\s\S]*?data\.action === 'discover'[\s\S]*?runDiscoverySubdomainsForRun\(/)
 })

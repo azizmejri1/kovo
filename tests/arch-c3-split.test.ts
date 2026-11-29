@@ -12,16 +12,23 @@ import * as labRunner from '../src/server/lab-runner.ts'
 import * as labTelemetry from '../src/server/lab-telemetry.ts'
 import type { DockerRunner, LabContainerStore } from '../src/server/lab-runner.ts'
 import type { Store } from '../src/server/store.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
-const SERVER_DIR = resolve(import.meta.dirname, '../src/server')
+const REPO_ROOT = resolve(import.meta.dirname, '..')
+const MOVE_LEDGER = loadRepoMoveLedger(REPO_ROOT)
+
+// W2-D: read each module at its canonical location (`scripts/path-moves.json`), never its D3=A shim.
+function canonicalServerFile(fileName: string): string {
+  return join(REPO_ROOT, resolveCanonicalPath(`src/server/${fileName}`, MOVE_LEDGER))
+}
 
 function lineCount(fileName: string): number {
-  const text = readFileSync(join(SERVER_DIR, fileName), 'utf8')
+  const text = readFileSync(canonicalServerFile(fileName), 'utf8')
   return text.split('\n').length
 }
 
 function readSource(fileName: string): string {
-  return readFileSync(join(SERVER_DIR, fileName), 'utf8')
+  return readFileSync(canonicalServerFile(fileName), 'utf8')
 }
 
 test('arch-c3 line budgets: lab-runner <= 1,800 LOC and github-connector <= 150 LOC barrel', () => {
@@ -54,7 +61,7 @@ test('arch-c3 module boundaries: strictly acyclic imports and pure github-connec
 
   // github-connector.ts must remain a pure re-export facade with no local runtime declarations.
   assert.equal(/^\s*(?:export\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+/m.test(githubConnectorSrc), false, 'github-connector.ts must be a pure barrel facade')
-  assert.match(githubConnectorSrc, /from\s+['"]\.\/github-auth\.ts['"]/)
+  assert.match(githubConnectorSrc, /from\s+['"]\.{1,2}\/github-auth\.ts['"]/)
   assert.match(githubConnectorSrc, /from\s+['"]\.\/github-repo-sync\.ts['"]/)
 })
 

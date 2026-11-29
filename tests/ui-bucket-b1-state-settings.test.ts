@@ -27,7 +27,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test'
 import { and, eq } from 'drizzle-orm'
 import { configureModelPool, POOL_TIER_PRESETS } from '../scripts/configure-model-pool.ts'
-import { setModelProfilePrioritiesInStore } from '../src/actions.ts'
+import { setModelProfilePrioritiesInStore } from '../src/server/app/rpc/models.ts'
 import {
   EMPTY_QUARANTINE,
   hydrateHistoricalEvents,

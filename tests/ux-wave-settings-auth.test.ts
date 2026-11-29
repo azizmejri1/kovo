@@ -544,8 +544,8 @@ test('A9d: addCandidate & importProjectSpec accept localhost under KOVO_ALLOW_LO
   assert.equal(resolvePrimaryLabRepoDir(dir, labProj.id, 'acme/web-frontend'), repoB)
   assert.equal(resolvePrimaryLabRepoDir(dir, labProj.id, 'web-frontend'), repoB)
 
-  // Confirm actions.ts startRunLabAction uses resolvePrimaryLabRepoDir & passes telemetryDir when iastEnabled
-  const actionsSrc = readFileSync(join(process.cwd(), 'src/actions.ts'), 'utf8')
+  // Confirm startRunLabAction (body in src/server/app/rpc/lab.ts) uses resolvePrimaryLabRepoDir & passes telemetryDir when iastEnabled
+  const actionsSrc = readFileSync(join(process.cwd(), 'src/server/app/rpc/lab.ts'), 'utf8')
   assert.match(actionsSrc, /resolvePrimaryLabRepoDir\(db\.directory,\s*project\.id,\s*project\.labConfig\.repo\)/)
   assert.match(actionsSrc, /project\.labConfig\.iastEnabled[\s\S]*telemetryDir:\s*join\(db\.directory,\s*'evidence',\s*'lab-telemetry'\)/)
 })

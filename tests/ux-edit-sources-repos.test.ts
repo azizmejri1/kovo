@@ -10,10 +10,9 @@ import {
   readProjectSpecContentAction,
   resyncProjectRepoAction,
   unlinkProjectRepoAction,
-  unlinkProjectRepoInStore,
   updateProjectSpecAction,
-  updateProjectSpecInStore,
 } from '../src/actions-sources.ts'
+import { unlinkProjectRepoInStore, updateProjectSpecInStore } from '../src/server/app/rpc/sources.ts'
 import { newProject } from '../src/domain.ts'
 import {
   listProjectMountedRepos,

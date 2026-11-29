@@ -19,7 +19,7 @@ import { eq } from 'drizzle-orm'
 import {
   resyncProjectRepoInStore,
   unlinkProjectRepoInStore,
-} from '../src/actions-sources.ts'
+} from '../src/server/app/rpc/sources.ts'
 import { newProject, newRun } from '../src/domain.ts'
 import * as tables from '../src/server/schema.ts'
 import {

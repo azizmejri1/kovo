@@ -280,7 +280,7 @@ function makeUnpatchedRunner(options?: {
 // ============================================================================
 
 test('src/server/patch-workflow.ts contains zero benchmark literals', () => {
-  const src = readFileSync(join(repoRoot, 'src/server/patch-workflow.ts'), 'utf8')
+  const src = readFileSync(join(repoRoot, 'src/server/remediation/patch-workflow.ts'), 'utf8')
   const forbidden = [
     /\bpaygrid\b/i,
     /\bshipforge\b/i,

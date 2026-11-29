@@ -459,7 +459,7 @@ test(
   assert.ok(live.filesScanned >= 40, `expected >=40 src/server files, got ${live.filesScanned}`)
   assert.ok(live.functionsScanned >= 200, `expected >=200 functions, got ${live.functionsScanned}`)
   assert.ok(
-    live.oversizedFunctions.some(fn => fn.name === 'decideApproval' && fn.file.endsWith('store-runs.ts')),
+    live.oversizedFunctions.some(fn => fn.name === 'decideApproval' && fn.file.endsWith(canonicalServerRel('store-runs.ts'))),
     'analyzer should detect known oversized function decideApproval in store-runs.ts',
   )
 

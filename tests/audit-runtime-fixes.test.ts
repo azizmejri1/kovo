@@ -24,7 +24,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { launchSubdomainDiscoveryInBackground } from '../src/actions.ts'
+import { launchSubdomainDiscoveryInBackground } from '../src/server/app/rpc/runs.ts'
 import { runCommand } from '../src/domain.ts'
 import { eventsResponse } from '../src/routes/api.runs.$runId.events.ts'
 import {

@@ -1625,7 +1625,7 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
   }
 
   // 7c) Zero schema/store/brief drift: verify live wiring in store-findings.ts, agent-session.ts, and assignment-brief.ts.
-  const storeFindingsSrc = readFileSync(join(REPO_ROOT, 'src/server/store-findings.ts'), 'utf8')
+  const storeFindingsSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/store-findings.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const agentSessionSrc = readFileSync(join(REPO_ROOT, 'src/server/agent-session.ts'), 'utf8')
   const briefSrc = readFileSync(join(REPO_ROOT, 'src/server/assignment-brief.ts'), 'utf8')
 

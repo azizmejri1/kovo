@@ -51,8 +51,16 @@ function withTempStore(fn: (ctx: { dir: string; store: Store }) => Promise<void>
   }
 }
 
+// `src/actions.ts` is a thin server-function shim; its handler bodies live in the app-layer rpc modules.
+const ACTIONS_RPC_MODULES = ['github', 'lab', 'models', 'personas', 'projects', 'reports', 'run-projection', 'runs', 'scope-ranking']
+function readActionsWithRpcSource(): string {
+  return [join('src', 'actions.ts'), ...ACTIONS_RPC_MODULES.map(m => join('src', 'server', 'app', 'rpc', `${m}.ts`))]
+    .map(rel => readFileSync(join(REPO_ROOT, rel), 'utf8'))
+    .join('\n')
+}
+
 test('LabRunner split-brain eliminated: actions.ts uses execution().labRunner with zero separate instances', withTempStore(({ store }) => {
-  const actionsSrc = readFileSync(join(REPO_ROOT, 'src', 'actions.ts'), 'utf8')
+  const actionsSrc = readActionsWithRpcSource()
   assert.equal(/\bnew\s+LabRunner\s*\(/.test(actionsSrc), false, 'actions.ts must not instantiate a second LabRunner')
   assert.equal(/\bsharedLabRunner\b/.test(actionsSrc), false, 'sharedLabRunner singleton must be removed from actions.ts')
   assert.equal(/execution\(\)\.labRunner|exec\.labRunner/.test(actionsSrc), true, 'actions.ts must read labRunner from execution()')
@@ -81,7 +89,7 @@ test('LabRunner split-brain eliminated: actions.ts uses execution().labRunner wi
 }))
 
 test('actions.ts eliminates 4x duplicate runData queries and all raw SQL preparation', () => {
-  const actionsSrc = readFileSync(join(REPO_ROOT, 'src', 'actions.ts'), 'utf8')
+  const actionsSrc = readActionsWithRpcSource()
   assert.equal(/\.client\.prepare\(/.test(actionsSrc), false, 'actions.ts must not contain raw SQL client.prepare calls')
   assert.equal(/db\.listEndpoints\(/.test(actionsSrc), false, 'runData must not re-query listEndpoints already returned by runDetail')
   assert.equal(/db\.listEndpointParams\(/.test(actionsSrc), false, 'runData must not re-query listEndpointParams already returned by runDetail')

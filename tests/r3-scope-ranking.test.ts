@@ -7,10 +7,8 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm'
 import ts from 'typescript'
-import {
-  buildBoundedRunProjection,
-  computeServerScopeRanking,
-} from '../src/actions.ts'
+import { buildBoundedRunProjection } from '../src/server/app/rpc/run-projection.ts'
+import { computeServerScopeRanking } from '../src/server/app/rpc/scope-ranking.ts'
 import * as tables from '../src/server/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
@@ -21,6 +19,8 @@ import {
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const ACTIONS_PATH = join(REPO_ROOT, 'src', 'actions.ts')
+// `runData`'s handler body (scope ranking + bounded projection) lives in the app-layer rpc modules.
+const ACTIONS_RPC_PATHS = ['run-projection.ts', 'scope-ranking.ts'].map(f => join(REPO_ROOT, 'src', 'server', 'app', 'rpc', f))
 const CONSENT_PATH = join(REPO_ROOT, 'src', 'components', 'run', 'views', 'consent.tsx')
 
 const RANKING_DEPS = {
@@ -356,7 +356,7 @@ test('R3-H-8: consent.tsx client fallback & outside-anchor badge classification 
 })
 
 test('R3-H-8 static regression lint: registrableApex MUST NOT be called in scope pre-selection logic (actions.ts / consent.tsx)', () => {
-  const actionsSrc = readFileSync(ACTIONS_PATH, 'utf8')
+  const actionsSrc = [ACTIONS_PATH, ...ACTIONS_RPC_PATHS].map(p => readFileSync(p, 'utf8')).join('\n')
   const computeFnSrc = extractFunctionSource(actionsSrc, 'computeServerScopeRanking')
 
   assert.equal(

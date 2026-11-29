@@ -279,9 +279,11 @@ test('actions-triage and UI views wire triage bar, list badges, and patch propos
   const actionsTriageSrc = readRepoFile('src', 'actions-triage.ts')
   assert.match(actionsTriageSrc, /export const triageFindingAction = createServerFn/)
   assert.match(actionsTriageSrc, /export const reviewPatchProposalAction = createServerFn/)
-  assert.match(actionsTriageSrc, /const db = store\(\)/)
-  assert.match(actionsTriageSrc, /db\.findingsRepo\.triageFinding/)
-  assert.match(actionsTriageSrc, /db\.findingsRepo\.updatePatchProposalReview/)
+  // W2-D: handlers delegate to src/server/app/rpc/triage.ts, which reaches the findings repository port.
+  assert.match(actionsTriageSrc, /triageRpc\.triageFinding\(actionContext\(\), data\)/)
+  const triageRpcSrc = readRepoFile('src', 'server', 'app', 'rpc', 'triage.ts')
+  assert.match(triageRpcSrc, /findings\(\)\.triageFinding\(/)
+  assert.match(triageRpcSrc, /findings\(\)\.updatePatchProposalReview\(/)
 
   const inspectorSrc = readRepoFile('src', 'components', 'run', 'views', 'findings-inspector.tsx')
   assert.match(inspectorSrc, /triageFindingAction/)

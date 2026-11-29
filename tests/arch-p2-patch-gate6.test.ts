@@ -950,7 +950,7 @@ test('P2-5: invertUnifiedDiff cleanly inverts modify/create/delete diffs and src
   assert.equal(existsSync(join(work, 'src/new.ts')), false, 'inverted create diff deletes created file')
 
   const forbidden = [/\bpaygrid\b/i, /\bshipforge\b/i, /\bnexusiam\b/i, /\bconnecthub\b/i, /\b(?:PG|SF|NX|CH)-C\d+\b/, /vault\.internal/i, /registry\.internal/i, /billing\.internal/i, /mh_fake_/i]
-  for (const rel of ['src/server/patch-workflow.ts', 'src/server/unified-diff.ts']) {
+  for (const rel of ['src/server/remediation/patch-workflow.ts', 'src/server/unified-diff.ts']) {
     const src = readFileSync(join(repoRoot, rel), 'utf8')
     for (const re of forbidden) {
       assert.equal(re.test(src), false, `Benchmark literal matched ${re} in ${rel}`)

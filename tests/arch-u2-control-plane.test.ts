@@ -421,7 +421,12 @@ test('actions-auth-capture.ts has zero top-level ./server/* imports and PersonaF
     /^\s*import\s+(?!type\b)[\s\S]*?from\s+['"]\.\/server\//m,
     'src/actions-auth-capture.ts must never have top-level value imports from ./server/*',
   )
-  assert.match(actionsSrc, /import\('\.\/server\/browser-session-auth\.ts'\)/)
+  assert.match(actionsSrc, /import\('\.\/server\/app\/rpc\/auth-capture\.ts'\)/)
+  assert.ok(
+    readFileSync(join(REPO_ROOT, 'src/server/app/rpc/auth-capture.ts'), 'utf8')
+      .includes("from '../../boundary/auth/browser-session-auth.ts'"),
+    'auth-capture RPC delegates to the boundary/auth browser-session module',
+  )
 
   const modalSrc = readFileSync(join(REPO_ROOT, 'src/components/project/PersonaFormModal.tsx'), 'utf8')
   assert.match(modalSrc, /captureToken/)

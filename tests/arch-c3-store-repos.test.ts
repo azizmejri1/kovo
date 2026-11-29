@@ -27,8 +27,8 @@ test('arch-c3 store line budgets: store.ts <= 3,500 LOC thin facade and extracte
   const storeLines = lineCount('store.ts')
   const sessionLines = lineCount('storage/store-session.ts')
   const projectsLines = lineCount('storage/store-projects.ts')
-  const runsLines = lineCount('store-runs.ts')
-  const findingsLines = lineCount('store-findings.ts')
+  const runsLines = lineCount('storage/repos/runs.ts')
+  const findingsLines = lineCount('storage/repos/findings.ts')
   const harvestLines = lineCount('resource-harvest.ts')
 
   assert.ok(storeLines <= 3500, `Expected store.ts <= 3500 LOC, got ${storeLines}`)
@@ -43,8 +43,8 @@ test('arch-c3 store module boundaries: strictly acyclic imports across repositor
   const harvestSrc = readSource('resource-harvest.ts')
   const sessionSrc = readSource('storage/store-session.ts')
   const projectsSrc = readSource('storage/store-projects.ts')
-  const findingsSrc = readSource('store-findings.ts')
-  const runsSrc = readSource('store-runs.ts')
+  const findingsSrc = readSource('storage/repos/findings.ts')
+  const runsSrc = readSource('storage/repos/runs.ts')
   const storeSrc = readSource('store.ts')
 
   // resource-harvest.ts is a pure leaf module with zero store* imports.
@@ -60,13 +60,13 @@ test('arch-c3 store module boundaries: strictly acyclic imports across repositor
     'store-projects.ts must only depend on store-session.ts')
 
   // store-findings.ts must not depend on store.ts, store-projects.ts, or store-runs.ts.
-  assert.equal(/from\s+['"]\.\/(?:store|store-projects|store-runs)\.ts['"]/.test(findingsSrc), false,
+  assert.equal(/from\s+['"](?:\.\.?\/)+(?:store|store-projects|store-runs)\.ts['"]/.test(findingsSrc), false,
     'store-findings.ts must only depend on store-session.ts and resource-harvest.ts')
 
   // store-runs.ts must never import store.ts (and only type-only imports from sibling repos).
-  assert.equal(/from\s+['"]\.\/store\.ts['"]/.test(runsSrc), false,
+  assert.equal(/from\s+['"](?:\.\.?\/)+store\.ts['"]/.test(runsSrc), false,
     'store-runs.ts must not depend on store.ts')
-  assert.equal(/^\s*import\s+(?!type\b).*from\s+['"]\.\/store-(?:projects|findings)\.ts['"]/m.test(runsSrc), false,
+  assert.equal(/^\s*import\s+(?!type\b).*from\s+['"](?:\.\.?\/)+store-(?:projects|findings)\.ts['"]/m.test(runsSrc), false,
     'store-runs.ts should only use type-only imports for sibling repositories')
 
   // store.ts wires all extracted modules.

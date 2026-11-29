@@ -100,7 +100,8 @@ import { canaries, findings, type ReplayProofReceiptRow } from './schema.ts'
 
 export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
 import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, sortChainDuplicateRows, type CompositeChainDedupSignature } from './store-findings.ts'
-import { isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, resolveCompositeSupersessionMatch } from './composite-chain-dedup.ts'
+import { isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, originsEquivalentForAgentProofDedupe, resolveCompositeSupersessionMatch } from './core/dedup/index.ts'
+export { originsEquivalentForAgentProofDedupe }
 import { citedProofExchangeIds, evaluateProofPromotion, resolveProofChainShape, type VerifiedProofTerminal } from './oracle-spec.ts'
 export { isGenericSharedAuthOrUtilityEndpoint }
 import {
@@ -703,35 +704,6 @@ function normalizeMethodToken(raw: unknown): string | null {
   const upper = raw.trim().toUpperCase()
   if (!upper || upper === 'ANY') return null
   return upper
-}
-
-function isLoopbackOrigin(origin: string): boolean {
-  try {
-    const host = new URL(origin).hostname.toLowerCase()
-    return (
-      host === 'localhost'
-      || host === '127.0.0.1'
-      || host === '::1'
-      || host === '[::1]'
-      || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
-    )
-  } catch {
-    return false
-  }
-}
-
-export function originsEquivalentForAgentProofDedupe(
-  originA: string,
-  originB: string,
-  normalizedEndpoint: string,
-): boolean {
-  const a = normalizeOrigin(originA)
-  const b = normalizeOrigin(originB)
-  if (!a || !b) return false
-  if (a === b) return true
-  // Local test targets frequently expose the same route through both a proxy origin and a direct
-  // API port on loopback; collapse only on matching non-root route templates.
-  return normalizedEndpoint !== '/' && isLoopbackOrigin(a) && isLoopbackOrigin(b)
 }
 
 export function methodsCompatibleForAgentProofDedupe(

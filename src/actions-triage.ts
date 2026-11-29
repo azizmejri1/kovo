@@ -1,12 +1,13 @@
 import { createServerFn } from '@tanstack/react-start'
 import { z } from 'zod'
 import { id } from './domain.ts'
-import { store } from './server/store.ts'
+import { actionContext } from './server/app/action-context.ts'
+import { triageRpc } from './server/app/rpc/triage.ts'
 import {
   operatorSeverityOverrides,
   operatorTriageStatuses,
   patchProposalReviewStatuses,
-} from './server/store-findings.ts'
+} from './server/app/rpc/triage-vocabulary.ts'
 
 export type {
   OperatorSeverityOverride,
@@ -14,7 +15,7 @@ export type {
   OperatorTriageStatus,
   PatchProposalReviewStatus,
   TriagedFinding,
-} from './server/store-findings.ts'
+} from './server/app/rpc/triage-vocabulary.ts'
 
 const findingOrProposalId = z.string().trim().min(1).max(200)
 
@@ -26,18 +27,7 @@ export const triageFindingAction = createServerFn({ method: 'POST' })
     severityOverride: z.enum(operatorSeverityOverrides).nullable().optional(),
     notes: z.string().max(4000).optional(),
   }))
-  .handler(({ data }) => {
-    const db = store()
-    return db.findingsRepo.triageFinding(
-      data.findingId,
-      {
-        ...(data.status !== undefined ? { status: data.status } : {}),
-        ...(data.severityOverride !== undefined ? { severityOverride: data.severityOverride } : {}),
-        ...(data.notes !== undefined ? { notes: data.notes } : {}),
-      },
-      { runId: data.runId },
-    )
-  })
+  .handler(({ data }) => triageRpc.triageFinding(actionContext(), data))
 
 export const reviewPatchProposalAction = createServerFn({ method: 'POST' })
   .validator(z.object({
@@ -46,14 +36,4 @@ export const reviewPatchProposalAction = createServerFn({ method: 'POST' })
     status: z.enum(patchProposalReviewStatuses),
     reviewNotes: z.string().max(4000).optional(),
   }))
-  .handler(({ data }) => {
-    const db = store()
-    return db.findingsRepo.updatePatchProposalReview(
-      data.proposalId,
-      {
-        status: data.status,
-        ...(data.reviewNotes !== undefined ? { reviewNotes: data.reviewNotes } : {}),
-      },
-      { runId: data.runId },
-    )
-  })
+  .handler(({ data }) => triageRpc.reviewPatchProposal(actionContext(), data))

@@ -11,12 +11,12 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createKovoLocalServer } from '../scripts/serve.ts'
+import { isSubdomainDiscoveryPendingFromEvents } from '../src/server/app/rpc/run-projection.ts'
 import {
   createRunWithAsyncDiscovery,
-  isSubdomainDiscoveryPendingFromEvents,
   launchSubdomainDiscoveryInBackground,
   SUBDOMAIN_DISCOVERY_TIMEOUT_MS,
-} from '../src/actions.ts'
+} from '../src/server/app/rpc/runs.ts'
 import { RequestBroker } from '../src/server/broker.ts'
 import type { Grant } from '../src/server/broker.ts'
 import { GlobalKillSwitch, globalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'

@@ -38,7 +38,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
-import { aliasMatches, evaluateAliasedCountBaseline, expandPathAliases, isKovoRepoRoot, isPureReexportShim, ledgerLinkedGroup, loadRepoMoveLedger } from './lib/path-aliases.ts'
+import { aliasMatches, evaluateAliasedCountBaseline, expandPathAliases, isKovoRepoRoot, isPureReexportShim, ledgerLinkedGroup, loadRepoMoveLedger, resolveCanonicalPath } from './lib/path-aliases.ts'
 import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 /** Total empty catches across watched lifecycle files before R3-07 (`3a552f1` / pre-R3-07 HEAD). */
@@ -287,8 +287,10 @@ export function runClaimDisciplineCheck(
   files: readonly string[] = ['src/server/execution.ts', 'src/server/store-runs.ts'],
 ): ClaimDisciplineResult {
   const violations: ClaimDisciplineViolation[] = []
+  // W2-D: follow the move ledger so a D3=A `export *` shim never turns this guard vacuous.
+  const moveLedger = loadRepoMoveLedger(rootDir)
   for (const rel of files) {
-    const abs = join(rootDir, rel)
+    const abs = join(rootDir, resolveCanonicalPath(rel, moveLedger))
     if (!existsSync(abs)) continue
     const source = readFileSync(abs, 'utf8')
     const lines = source.split(/\r?\n/)

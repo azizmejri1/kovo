@@ -633,7 +633,7 @@ test('R3-03 Step 5 static guard: 0 readers of approvedEndpointPatterns outside t
   const srcRoot = join(REPO_ROOT, 'src')
   const files = walkSourceFiles(srcRoot)
   const allowedFiles = new Set([
-    'src/server/store-runs.ts',
+    'src/server/storage/repos/runs.ts',
     'src/server/storage/schema.ts',
   ])
   const violations: string[] = []
@@ -659,7 +659,7 @@ test('R3-03 Step 5 static guard: 0 readers of approvedEndpointPatterns outside t
   )
 
   // Even inside src/server/store-runs.ts, nothing may read `.approvedEndpointPatterns` off a run row!
-  const storeRunsText = readFileSync(join(REPO_ROOT, 'src/server/store-runs.ts'), 'utf8')
+  const storeRunsText = readFileSync(join(REPO_ROOT, 'src/server/storage/repos/runs.ts'), 'utf8')
   const storeReads: string[] = []
   storeRunsText.split('\n').forEach((line, idx) => {
     if (/\.\s*approvedEndpointPatterns\b/.test(line)) {

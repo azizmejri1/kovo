@@ -13,7 +13,7 @@
     "src/server/egress-gateway.ts": 2351,
     "src/server/exec-dispatch.ts": 5259,
     "src/server/exec-recon-planner.ts": 6831,
-    "src/server/exec-verify.ts": 3931,
+    "src/server/exec-verify.ts": 3903,
     "src/server/exec-worker-runner.ts": 3154,
     "src/server/execution.ts": 4240,
     "src/server/floor-recipe-engine.ts": 3522,

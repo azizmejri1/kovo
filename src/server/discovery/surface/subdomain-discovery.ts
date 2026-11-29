@@ -615,7 +615,7 @@ function canonicalOriginKey(origin: string): string {
   }
 }
 
-function isDiscoveredSubdomainSource(source?: string): boolean {
+export function isDiscoveredSubdomainSource(source?: string): boolean {
   return (
     source === 'subdomain_discovery'
     || source === 'phase0_ct_discovery'

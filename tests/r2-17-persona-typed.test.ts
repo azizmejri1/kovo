@@ -413,7 +413,7 @@ test('R2-17: static & CLI guards confirm single resolver wiring across floor lan
   assert.doesNotMatch(floorLaneSrc, /owner\[-_ \]\?admin/)
 
   // patch-workflow uses resolvePersonaIdentity and never defaults unparsed roles to 'member'.
-  const patchSrc = readRepo('src/server/patch-workflow.ts')
+  const patchSrc = readRepo('src/server/remediation/patch-workflow.ts')
   assert.match(patchSrc, /\bresolvePersonaIdentity\s*\(/)
   assert.doesNotMatch(patchSrc, /parsed\.role\s*\|\|\s*'member'/)
   assert.doesNotMatch(patchSrc, /return\s*\{\s*handle:\s*personaHandle,\s*role:\s*'member'/)

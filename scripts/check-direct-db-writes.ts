@@ -38,6 +38,11 @@ const TEST_FILE_RE = /(?:\.test|\.spec)\.[^./\\]+$/i
  * outside `store.ts` / `store-*.ts`. Counts may only go DOWN over time.
  */
 export const BASELINE_DIRECT_DB_WRITES: Readonly<Record<string, number>> = Object.freeze({
+  // W2-D: relocated verbatim from src/actions.ts / src/actions-sources.ts (outside the src/server/** scan
+  // scope on main) — pre-existing writes, not new ones. Follow-up: route through ProjectsRepository /
+  // a model-profile repository method and drop these entries.
+  'src/server/app/rpc/models.ts': 1,
+  'src/server/app/rpc/sources.ts': 2,
   'src/server/browser-session-auth.ts': 1,
   'src/server/canary-broker.ts': 3,
   'src/server/model-settings.ts': 7,

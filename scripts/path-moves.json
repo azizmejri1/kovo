@@ -307,6 +307,69 @@
       "wave": "W2",
       "shimExpiresWave": "W4-D",
       "kind": "move"
+    },
+    {
+      "from": "src/server/composite-chain-dedup.ts",
+      "to": "src/server/core/dedup/composite-chain-dedup.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/dedupe.ts",
+      "to": "src/server/core/dedup/dedupe.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/finding-codec.ts",
+      "to": "src/server/core/dedup/finding-codec.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/finding-fingerprint.ts",
+      "to": "src/server/core/dedup/finding-fingerprint.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/store-runs.ts",
+      "to": "src/server/storage/repos/runs.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/store-findings.ts",
+      "to": "src/server/storage/repos/findings.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/patch-workflow.ts",
+      "to": "src/server/remediation/patch-workflow.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/github-connector.ts",
+      "to": "src/server/remediation/github-connector.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/github-repo-sync.ts",
+      "to": "src/server/remediation/github-repo-sync.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
     }
   ]
 }

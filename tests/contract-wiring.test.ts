@@ -97,7 +97,8 @@ test('Contract 1: every runCommand variant in src/domain.ts has a live handler i
   assert.ok(schemaActions.length >= 15, `Expected full runCommand union, got ${schemaActions.length} variants`)
   assert.equal(new Set(schemaActions).size, schemaActions.length, 'runCommand must not contain duplicate action variants')
 
-  const { sf: storeRunsSf } = parseTs('src/server/store-runs.ts')
+  // W2-D: parse the runs repository at its canonical location (`scripts/path-moves.json`), never its D3=A shim.
+  const { sf: storeRunsSf } = parseTs(resolveCanonicalPath('src/server/store-runs.ts', loadRepoMoveLedger(repoRoot)))
   const commandMethod = findFirstAstNode(
     storeRunsSf,
     (node): node is ts.MethodDeclaration =>
@@ -127,10 +128,15 @@ test('Contract 1: every runCommand variant in src/domain.ts has a live handler i
     `Stale switch cases in src/server/store-runs.ts not present in runCommand: ${staleInStore.join(', ')}`,
   )
 
+  // W2-D: `src/actions.ts` keeps the validated thin shim; the handler body lives in `src/server/app/rpc/runs.ts`.
   const actionsSrc = readRepoFile('src/actions.ts')
-  const commandRunBlock = /export const commandRun = createServerFn[\s\S]*?\n\s*\}\)\n/.exec(actionsSrc)?.[0] ?? ''
-  assert.ok(commandRunBlock.length > 0, 'commandRun server function not found in src/actions.ts')
-  assert.match(commandRunBlock, /\.validator\(runCommand\)/, 'commandRun must validate input with runCommand')
+  const commandRunShim = /export const commandRun = createServerFn[^\n]*\n[^\n]*\n/.exec(actionsSrc)?.[0] ?? ''
+  assert.ok(commandRunShim.length > 0, 'commandRun server function not found in src/actions.ts')
+  assert.match(commandRunShim, /\.validator\(runCommand\)/, 'commandRun must validate input with runCommand')
+  assert.ok(commandRunShim.includes('runsRpc.commandRun(actionContext(), data)'), 'commandRun must delegate to runsRpc.commandRun')
+  const runsRpcSrc = readRepoFile('src/server/app/rpc/runs.ts')
+  const commandRunBlock = /\nasync function commandRun\([\s\S]*?\n\}\n/.exec(runsRpcSrc)?.[0] ?? ''
+  assert.ok(commandRunBlock.length > 0, 'commandRun handler not found in src/server/app/rpc/runs.ts')
   assert.match(commandRunBlock, /\.command\(data\b/, 'commandRun must forward validated data to store().command(...)')
 
   for (const match of commandRunBlock.matchAll(/data\.action\s*[!=]==\s*['"]([a-z0-9_]+)['"]/g)) {

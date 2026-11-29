@@ -11,10 +11,10 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import ts from 'typescript'
 import {
   buildBoundedRunProjection,
-  computeServerScopeRanking,
   queryRunEventsPage,
   RUN_DETAIL_PROJECTION_CAPS,
-} from '../src/actions.ts'
+} from '../src/server/app/rpc/run-projection.ts'
+import { computeServerScopeRanking } from '../src/server/app/rpc/scope-ranking.ts'
 import { buildRunModel, isApprovalExpired } from '../src/components/run/model.ts'
 import type { Approval, Detail, QueueItem, QueueSection, RunEvent } from '../src/components/run/model.ts'
 import * as tables from '../src/server/schema.ts'
@@ -297,7 +297,7 @@ test('U1: buildBoundedRunProjection caps inline slices with exact totals and que
   }
 
   // actions.ts must no longer call db.projectDetail() inside runData/buildBoundedRunProjection
-  const actionsSrc = readRepo('src/actions.ts')
+  const actionsSrc = readRepo('src/server/app/rpc/run-projection.ts')
   const buildFnStart = actionsSrc.indexOf('export function buildBoundedRunProjection(')
   const buildFnEnd = actionsSrc.indexOf('export function queryRunEventsPage(')
   assert.ok(buildFnStart > 0 && buildFnEnd > buildFnStart)

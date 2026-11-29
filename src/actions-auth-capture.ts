@@ -86,19 +86,13 @@ export const updateBrowserSessionPersonaSchema = z.object({
 export const registerBrowserSessionPersona = createServerFn({ method: 'POST' })
   .validator(createBrowserSessionPersonaSchema)
   .handler(async ({ data }) => {
-    const [{ store }, { registerBrowserSessionPersonaFromAction }] = await Promise.all([
-      import('./server/store.ts'),
-      import('./server/browser-session-auth.ts'),
-    ])
-    return registerBrowserSessionPersonaFromAction(store(), data)
+    const { actionContext, registerBrowserSessionPersona: register } = await import('./server/app/rpc/auth-capture.ts')
+    return register(actionContext(), data)
   })
 
 export const updateBrowserSessionPersonaAction = createServerFn({ method: 'POST' })
   .validator(updateBrowserSessionPersonaSchema)
   .handler(async ({ data }) => {
-    const [{ store }, { updateBrowserSessionPersonaFromAction }] = await Promise.all([
-      import('./server/store.ts'),
-      import('./server/browser-session-auth.ts'),
-    ])
-    return updateBrowserSessionPersonaFromAction(store(), data)
+    const { actionContext, updateBrowserSessionPersona } = await import('./server/app/rpc/auth-capture.ts')
+    return updateBrowserSessionPersona(actionContext(), data)
   })
