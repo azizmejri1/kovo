@@ -612,7 +612,8 @@ test('W1-A browser: chromium.launch and the egress-guard scripts live only in bo
     if (src.includes("['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'WebTransport']")) guardScriptHits.push(rel)
   }
   assert.deepEqual(launchHits, [launchRel])
-  assert.deepEqual(guardScriptHits.filter(rel => rel !== 'src/server/scoped-browser.ts'), [launchRel])
+  const scopedBrowserRel = resolveCanonicalPath('src/server/scoped-browser.ts', LEDGER)
+  assert.deepEqual(guardScriptHits.filter(rel => rel !== scopedBrowserRel), [launchRel])
 })
 
 // ---------------------------------------------------------------------------
