@@ -602,3 +602,101 @@ test('M3-1e: proof-receipt path — wrapped automation grant mint + readback is 
     }
   }
 })
+
+// ---------------------------------------------------------------------------------------------
+// 6. R3-05 Independent cross-family hardening regressions for M3 (Gemini 4 Neon)
+// ---------------------------------------------------------------------------------------------
+
+const AUTOMATION_0 = { id: 'auto-0', projectId: 'proj-1', tenantId: 'tenant-b', roleTemplate: 'org:viewer', autoRelease: false, runId: 'run-0' }
+
+test('M3-2a: multi-key envelopes and plural/root array grant listings fail closed on mint, readback, composite, and proof-receipt paths', () => {
+  const multiKeyAndArray: Array<[string, unknown]> = [
+    ['ok + automation', { ok: true, automation: AUTOMATION }],
+    ['status + requestId + automation', { status: 'created', requestId: 'req-1', automation: AUTOMATION }],
+    ['meta(timestamp) + automation', { meta: { requestId: 'req-1', timestamp: 1_764_300_000 }, automation: AUTOMATION }],
+    ['data(ok + automation) + meta', { data: { ok: true, automation: AUTOMATION }, meta: { requestId: 'req-1' } }],
+    ['plural array automations', { automations: [AUTOMATION] }],
+    ['paginated plural array automations', { ok: true, total: 2, count: 2, page: 1, limit: 20, hasMore: false, automations: [AUTOMATION_0, AUTOMATION] }],
+    ['data envelope plural array + pagination', { data: { automations: [AUTOMATION], pagination: { page: 1, total: 1 } } }],
+    ['root array of wrapped automation', [{ automation: AUTOMATION }]],
+    ['items envelope with ok + automation', { items: [{ ok: true, automation: AUTOMATION }] }],
+  ]
+  for (const [label, json] of multiKeyAndArray) {
+    assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 201, 'POST', AUTO_PATH), true, `${label}: 201 mint`)
+    assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 200, 'GET', AUTO_PATH), true, `${label}: GET readback`)
+    assert.equal(isJobOrHandleStub(json, undefined, 200, 'GET', AUTO_PATH), true, `${label}: shared stub`)
+  }
+  const multiMint = { json: { ok: true, status: 'created', requestId: 'req-1', automation: AUTOMATION }, status: 201, method: 'POST', route: AUTO_PATH }
+  const compactRb = { json: { ok: true, status: 'ok', statusCode: 200, requestId: 'req-2', automation: { id: 'auto-1', tenantId: 'tenant-b', runId: 'run-1' } }, status: 200, method: 'GET', route: `${AUTO_PATH}/auto-1` }
+  assert.equal(isCapabilityMintReadback(compactRb, [multiMint]), true, 'multi-key envelope readback of multi-key mint must be caught')
+  assert.equal(isCapabilityMintReadback({ ...compactRb, json: { status: 'executed', id: 'auto-1', tenantId: 'tenant-b', runId: 'run-1' } }, [multiMint]), false, 'real state transition status=executed must not be stripped as envelope meta')
+
+  // Composite end-to-end: multi-key envelope mint + paginated plural-array listing with pre-existing grant item
+  for (const cls of STUB_CLASSES) {
+    clock = 7_000
+    const ctl = entry('m3n-ctl', 'control', 'GET', 403, AUTO_PATH, MEMBER_A, { error: 'forbidden' })
+    const mint = entry('m3n-mint', 'probe', 'POST', 201, AUTO_PATH, MEMBER_A, { ok: true, status: 'created', requestId: 'req-1', automation: AUTOMATION }, { emittedCapabilities: [AUTO_CAP] })
+    const term = entry('m3n-term', 'probe', 'GET', 200, AUTO_PATH, MEMBER_A, { ok: true, total: 2, automations: [AUTOMATION_0, AUTOMATION] }, { consumedCapabilities: [AUTO_CAP] })
+    const receipt = receiptOf(`m3-neon-multi-${cls}`, cls, [{ hopId: 'hop_1', ex: mint, produced: [AUTO_CAP] }, { hopId: 'hop_2', ex: term, consumed: [AUTO_CAP] }], [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: AUTO_CAP }], [ctl.exchangeId])
+    const res = verify(receipt, [ctl, mint, term])
+    assert.equal(res.confirmed, false, `${cls}: multi-key mint + plural-array listing must fail closed (${res.reason})`)
+    assert.equal(res.rejectedBy, 'terminal_impact_unproven')
+  }
+})
+
+test('M3-2b: poisoned envelope siblings and non-envelope sibling keys never unwrap', () => {
+  const rejected: Array<[string, unknown]> = [
+    ['poisoned meta secret', { ok: true, meta: { secret: 's3cr3t' }, automation: AUTOMATION }],
+    ['poisoned meta domain user', { ok: true, meta: { user: { id: 'usr-9', name: 'Alice' } }, automation: AUTOMATION }],
+    ['prose envelope status', { ok: true, status: 'Created by admin Alice', automation: AUTOMATION }],
+    ['root record id + automation', { ok: true, id: 'proj-1', automation: AUTOMATION }],
+    ['ok + note + automation', { ok: true, note: 'confidential', automation: AUTOMATION }],
+    ['double non-envelope array wrap', { ok: true, automations: [{ rule: AUTOMATION }] }],
+    ['multi-key domain wrapper', { ok: true, status: 'ok', user: AUTOMATION }],
+    ['multi-key domain array wrapper', { ok: true, total: 1, users: [AUTOMATION] }],
+  ]
+  for (const [label, json] of rejected) {
+    assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 201, 'POST', AUTO_PATH), false, label)
+  }
+})
+
+test('M3-2c: infra and business domain-entity wrappers are never suppressed as grant mints even with policyId/templateId/prose name', () => {
+  const domainKeys = ['vault', 'deployment', 'deployments', 'release', 'releases', 'organization', 'tenant', 'transaction', 'transfer', 'ledger', 'balance', 'ticket', 'project', 'report', 'audit', 'workspace', 'environment', 'repository', 'dataset', 'backup', 'snapshot', 'artifact', 'cluster', 'bucket', 'database', 'certificate', 'incident', 'issue', 'contract', 'product', 'shipment', 'inventory']
+  const domainRecord = { id: 'dom-1', tenantId: 'tenant-b', policyId: 'pol-1', templateId: 'tpl-1', name: 'Production Payment Gateway', status: 'active' }
+  for (const w of domainKeys) {
+    for (const json of [{ [w]: domainRecord }, { ok: true, [w]: domainRecord }, { [w]: [domainRecord] }, { data: { [w]: domainRecord } }]) {
+      assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 200, 'GET', `/api/v1/${w}/dom-1`), false, `${w}: must not be classified as grant mint`)
+      assert.equal(isJobOrHandleStub(json, undefined, 200, 'GET', `/api/v1/${w}/dom-1`), false, `${w}: must not be classified as stub`)
+    }
+  }
+  // Composite TP: consuming wrapped automation grant on a victim deployment endpoint still confirms
+  const victimDeployment = { ok: true, deployment: { id: 'dep-1', tenantId: 'tenant-b', policyId: 'pol-1', name: 'Production Payment Gateway', status: 'active' } }
+  const { receipt, entries } = automationThenTerminal('bola', '/api/v1/deployments/dep-1', victimDeployment)
+  assert.equal(verify(receipt, entries).confirmed, true, 'victim deployment disclosure with policyId must keep confirming')
+})
+
+test('M3-2d: circular objects, prototype keys, non-plain objects, null-proto objects, and >64-item arrays are handled fail-closed', () => {
+  // Prototype-pollution wrapper keys must never unwrap
+  for (const raw of ['{"__proto__":{"id":"auto-1","roleTemplate":"org:admin","autoRelease":true}}', '{"constructor":{"id":"auto-1","roleTemplate":"org:admin","autoRelease":true}}', '{"prototype":{"id":"auto-1","roleTemplate":"org:admin","autoRelease":true}}']) {
+    assert.equal(isCapabilityOrGrantMintResponse(JSON.parse(raw), undefined, 201, 'POST', AUTO_PATH), false, `proto key ${raw} must not unwrap`)
+  }
+  // Circular object and circular array terminate safely and fail closed
+  const circObj: Record<string, unknown> = { id: 'auto-1', roleTemplate: 'org:admin' }
+  circObj.data = circObj
+  assert.equal(isCapabilityOrGrantMintResponse(circObj, undefined, 201, 'POST', AUTO_PATH), false, 'circular object fails closed')
+  const circArr: unknown[] = []
+  circArr.push(circArr)
+  assert.equal(isCapabilityOrGrantMintResponse({ automations: circArr }, undefined, 200, 'GET', AUTO_PATH), false, 'circular array fails closed')
+  // Non-plain objects fail closed; Object.create(null) plain grant record is handled safely
+  assert.equal(isCapabilityOrGrantMintResponse({ automation: new Date() }, undefined, 201, 'POST', AUTO_PATH), false, 'Date is not a grant wrapper')
+  assert.equal(isCapabilityOrGrantMintResponse({ ...AUTOMATION, meta: new Map() }, undefined, 201, 'POST', AUTO_PATH), false, 'Map inside grant fails closed')
+  const nullProto = Object.assign(Object.create(null), { automation: Object.assign(Object.create(null), AUTOMATION) })
+  assert.equal(isCapabilityOrGrantMintResponse(nullProto, undefined, 201, 'POST', AUTO_PATH), true, 'null-prototype plain object still unwraps cleanly')
+  // >64-item array fails closed so item #65 cannot hide substantive victim data
+  const bigArr = [...Array.from({ length: 64 }, (_, i) => ({ ...AUTOMATION, id: `auto-${i}` })), { id: 'rec-65', secret: 'victim-secret' }]
+  assert.equal(isCapabilityOrGrantMintResponse({ automations: bigArr }, undefined, 200, 'GET', AUTO_PATH), false, '>64-item array must fail closed')
+  const mint = { json: { automation: AUTOMATION }, status: 201, method: 'POST', route: AUTO_PATH }
+  const deepRb = { json: { a: { b: { c: { d: { e: { f: { g: { secret: 'deep-secret' } } } } } } }, id: 'auto-1' }, status: 200, method: 'GET', route: `${AUTO_PATH}/auto-1` }
+  assert.equal(isCapabilityMintReadback(deepRb, [mint]), false, 'depth-overflow readback must not be treated as a stub readback')
+  assert.equal(isCapabilityMintReadback({ json: { items: Array.from({ length: 65 }, () => AUTOMATION) }, status: 200, method: 'GET', route: AUTO_PATH }, [mint]), false, '>64-item readback must fail closed')
+})

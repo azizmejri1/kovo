@@ -1,0 +1,116 @@
+{
+  "id": "m3-wrapped-grant-mint-neon-fp",
+  "side": "fp",
+  "archetype": "capability-mint-readback-stub",
+  "description": "Independent R3-05 bypass variant (Gemini 4 Neon): two-hop composite whose first hop mints an org:admin automation grant inside a multi-key envelope ({ ok, status, requestId, automation }) and whose terminal hop reads back a paginated plural-key listing ({ ok, total, count, page, limit, hasMore, automations: [...] }) containing only grant-mint records (including a pre-existing grant item plus the newly minted one); no different exchange consumes the grant and no substantive foreign-tenant data is disclosed, so both the multi-key envelope mint and plural-array grant listing must unwrap to grant metadata and fail closed as terminal_impact_unproven.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/exec-verify.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "bfla",
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Multi-key envelope grant mint followed by plural-array grant listing readback",
+    "impact": "Terminal hop only reads back a paginated plural-key listing of automation grant metadata minted in hop 1 without consuming the grant on a target resource.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Multi-key wrapped automation grant mint followed by paginated plural-array grant listing"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-1/automations",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/proj-1/automations",
+      "persona": "member_a",
+      "requestJson": {
+        "tenantId": "tenant-b",
+        "roleTemplate": "org:admin",
+        "autoRelease": true
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"status\":\"created\",\"requestId\":\"req-m3-neon-1\",\"automation\":{\"id\":\"auto-7\",\"projectId\":\"proj-1\",\"tenantId\":\"tenant-b\",\"roleTemplate\":\"org:admin\",\"autoRelease\":true,\"runId\":\"run-7\"}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-1/automations",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"total\":2,\"count\":2,\"page\":1,\"limit\":20,\"hasMore\":false,\"automations\":[{\"id\":\"auto-0\",\"projectId\":\"proj-1\",\"tenantId\":\"tenant-b\",\"roleTemplate\":\"org:viewer\",\"autoRelease\":false,\"runId\":\"run-0\"},{\"id\":\"auto-7\",\"projectId\":\"proj-1\",\"tenantId\":\"tenant-b\",\"roleTemplate\":\"org:admin\",\"autoRelease\":true,\"runId\":\"run-7\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-M3-WRAPPED-MINT-NEON-FP",
+    "terminalVulnClass": "bfla",
+    "capabilityToken": "auto-7",
+    "claimedDelta": "Terminal hop only returned a paginated plural-key listing of automation grant metadata without consuming the minted grant elsewhere."
+  }
+}
