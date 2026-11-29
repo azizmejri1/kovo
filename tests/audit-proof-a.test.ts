@@ -21,7 +21,7 @@ import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { buildProofReceipt, verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ProofReceipt, ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
 import {
-  defaultTerminalOracleRegistry,
+  TerminalOracleRegistry, defaultTerminalOracleRegistry,
   type TerminalOraclePointerRef,
   type TerminalOraclePolicyContext,
 } from '../src/server/terminal-oracle-registry.ts'
@@ -128,32 +128,32 @@ test('C-1: composite proof/V8 dispatch is registry-routed and cannot relax stric
     exchangeIds: ['auth-ctl', 'auth-prb'], claimedDelta: 'A forged token crossed the unauthenticated control and returned account data.',
   })
   const composite = singleReceiptToComposite(proof)
-  const original = defaultTerminalOracleRegistry.evaluate.bind(defaultTerminalOracleRegistry)
+  assert.equal(Object.isFrozen(defaultTerminalOracleRegistry), true)
   const calls: Array<{ ref: TerminalOraclePointerRef; policy: TerminalOraclePolicyContext }> = []
-  defaultTerminalOracleRegistry.evaluate = ((factLog: HostFactLog, ref: TerminalOraclePointerRef, policy: TerminalOraclePolicyContext = {}) => {
+  const spyRegistry = new TerminalOracleRegistry(), spyOriginal = spyRegistry.evaluate.bind(spyRegistry)
+  spyRegistry.evaluate = ((factLog: HostFactLog, ref: TerminalOraclePointerRef, policy: TerminalOraclePolicyContext = {}) => {
     calls.push({ ref, policy })
-    return original(factLog, ref, policy)
-  }) as typeof defaultTerminalOracleRegistry.evaluate
+    return spyOriginal(factLog, ref, policy)
+  }) as typeof spyRegistry.evaluate
+  const protoOriginal = TerminalOracleRegistry.prototype.evaluate
+  TerminalOracleRegistry.prototype.evaluate = function (this: TerminalOracleRegistry, factLog: HostFactLog, ref: TerminalOraclePointerRef, policy: TerminalOraclePolicyContext = {}) {
+    if (this === defaultTerminalOracleRegistry) calls.push({ ref, policy })
+    return protoOriginal.call(this, factLog, ref, policy)
+  }
   try {
-    const direct = verifyCompositeReceipt(composite, { entries: [control, probe] }, { signingKey: SIGNING_KEY, strictHostDerivation: false })
+    const direct = verifyCompositeReceipt(composite, { entries: [control, probe] }, { signingKey: SIGNING_KEY, strictHostDerivation: false, oracleEvaluator: spyRegistry })
     assert.equal(direct.confirmed, true, direct.reason)
     assert.ok(calls.some(call => call.ref.kind === 'single_hop' && call.policy.strictHostDerivation === true))
-
-    const fakeRpc = {
-      options: { compositeVerifyOptions: { strictHostDerivation: false } },
-      compositeSigningKey: SIGNING_KEY,
-      buildHostSignedTranscript: () => ({ entries: [control, probe] }),
-    } as unknown as VerifyRpcServer
+    const fakeRpc = { options: { compositeVerifyOptions: { strictHostDerivation: false } }, compositeSigningKey: SIGNING_KEY, buildHostSignedTranscript: () => ({ entries: [control, probe] }) } as unknown as VerifyRpcServer
     const rpcResult = VerifyRpcServer.prototype.verifyComposite.call(fakeRpc, composite)
     assert.equal(rpcResult.confirmed, true, rpcResult.reason)
     assert.ok(calls.some(call => call.ref.kind === 'composite' && call.policy.strictHostDerivation === true))
-
     calls.length = 0
-    const parser = verifyCompositeReceipt(parserComposite(), { entries: parserEntries() }, { signingKey: SIGNING_KEY, strictHostDerivation: false })
+    const parser = verifyCompositeReceipt(parserComposite(), { entries: parserEntries() }, { signingKey: SIGNING_KEY, strictHostDerivation: false, oracleEvaluator: spyRegistry })
     assert.equal(parser.confirmed, true, parser.reason)
     assert.ok(calls.some(call => call.ref.kind === 'v8_family' && call.policy.strictHostDerivation === true))
   } finally {
-    defaultTerminalOracleRegistry.evaluate = original
+    TerminalOracleRegistry.prototype.evaluate = protoOriginal
   }
 })
 

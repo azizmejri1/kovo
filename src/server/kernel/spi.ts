@@ -39,27 +39,56 @@ export interface KernelEnvInput {
 }
 
 const KERNEL_ENV_MODES: ReadonlySet<string> = new Set(['production', 'benchmark', 'test'])
+const FORBIDDEN_METADATA_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isRecordObject(value: unknown): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function freezeClock(clock: KernelClock): Readonly<KernelClock> {
+  const rawNow = clock.now.bind(clock)
+  return Object.freeze({
+    now: (): number => {
+      const value = assertSynchronousVerdict(rawNow(), 'KernelClock.now')
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new TypeError('KernelClock: now() must return a finite number (fail-closed).')
+      }
+      return value
+    },
+  })
+}
 
 /** A clock frozen at `epochMs` (default 0) — the deterministic default for verdict evaluation. */
 export function fixedKernelClock(epochMs = 0): KernelClock {
-  if (!Number.isFinite(epochMs)) throw new TypeError('KernelClock: epochMs must be a finite number (fail-closed).')
+  if (typeof epochMs !== 'number' || !Number.isFinite(epochMs)) throw new TypeError('KernelClock: epochMs must be a finite number (fail-closed).')
   return Object.freeze({ now: () => epochMs })
 }
 
 /** Validate and freeze a kernel environment. Misconfiguration throws instead of falling back silently. */
 export function createKernelEnv(input: KernelEnvInput = {}): Readonly<KernelEnv> {
-  if (input.clock && typeof input.clock.now !== 'function') throw new TypeError('KernelEnv: clock.now must be a function (fail-closed).')
+  if (!isRecordObject(input)) throw new TypeError('KernelEnv: input must be an object (fail-closed).')
+  if (input.epochMs !== undefined && (typeof input.epochMs !== 'number' || !Number.isFinite(input.epochMs))) {
+    throw new TypeError('KernelEnv: epochMs must be a finite number (fail-closed).')
+  }
+  if (input.clock !== undefined && (!isRecordObject(input.clock) || typeof input.clock.now !== 'function')) {
+    throw new TypeError('KernelEnv: clock.now must be a function (fail-closed).')
+  }
   const seed = input.seed ?? 'kovo-kernel'
   if (typeof seed !== 'string' || seed.length === 0) throw new TypeError('KernelEnv: seed must be a non-empty string (fail-closed).')
   const mode = input.mode ?? 'production'
   if (!KERNEL_ENV_MODES.has(mode)) throw new TypeError(`KernelEnv: unknown mode "${String(mode)}" (fail-closed).`)
+  if (input.metadata !== undefined && !isRecordObject(input.metadata)) {
+    throw new TypeError('KernelEnv: metadata must be a plain record of strings (fail-closed).')
+  }
   const metadata: Record<string, string> = {}
-  for (const [key, value] of Object.entries(input.metadata ?? {})) {
+  for (const key of Object.keys(input.metadata ?? {})) {
+    if (FORBIDDEN_METADATA_KEYS.has(key)) throw new TypeError(`KernelEnv: forbidden metadata key "${key}" (fail-closed).`)
+    const value = (input.metadata as Record<string, unknown>)[key]
     if (typeof value !== 'string') throw new TypeError(`KernelEnv: metadata "${key}" must be a string (fail-closed).`)
     metadata[key] = value
   }
   return Object.freeze({
-    clock: input.clock ?? fixedKernelClock(input.epochMs ?? 0),
+    clock: input.clock ? freezeClock(input.clock) : fixedKernelClock(input.epochMs ?? 0),
     seed,
     mode,
     metadata: Object.freeze(metadata),

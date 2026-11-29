@@ -9,6 +9,7 @@
  */
 import { verifyCompositeReceipt, type CompositeVerifyOptions, type HostSignedTranscript } from '../composite-receipt.ts'
 import type { HostFactLog } from '../host-fact-log.ts'
+import { PublicnessReplayBudgetLedger } from '../proof-kernel/publicness.ts'
 import { verifyReceipt } from '../proof-receipt.ts'
 import {
   TerminalOracleRegistry,
@@ -55,8 +56,25 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
 /** The frozen kernel facade returned by `createKernel()`. */
 export type BoundKernel = Kernel<KernelVerdictBindings, TerminalOracleRegistry>
 
-function hasExtraTerminalOracles(extra: TerminalOracleExtensions | undefined): extra is TerminalOracleExtensions {
-  return Boolean(extra) && (Object.keys(extra?.singleHopRules ?? {}).length > 0 || Object.keys(extra?.v8Families ?? {}).length > 0)
+const ALLOWED_EXTRA_ORACLE_KEYS: ReadonlySet<string> = new Set(['singleHopRules', 'v8Families'])
+
+function validateExtraTerminalOracles(extra: TerminalOracleExtensions | undefined): extra is TerminalOracleExtensions {
+  if (extra === undefined) return false
+  if (extra === null || typeof extra !== 'object' || Array.isArray(extra)) {
+    throw new TypeError('createKernel: extraTerminalOracles must be a plain object (fail-closed).')
+  }
+  for (const key of Object.keys(extra)) {
+    if (!ALLOWED_EXTRA_ORACLE_KEYS.has(key)) {
+      throw new TypeError(`createKernel: unknown extraTerminalOracles key "${key}" (fail-closed).`)
+    }
+  }
+  if (extra.singleHopRules !== undefined && (extra.singleHopRules === null || typeof extra.singleHopRules !== 'object' || Array.isArray(extra.singleHopRules))) {
+    throw new TypeError('createKernel: extraTerminalOracles.singleHopRules must be a plain object (fail-closed).')
+  }
+  if (extra.v8Families !== undefined && (extra.v8Families === null || typeof extra.v8Families !== 'object' || Array.isArray(extra.v8Families))) {
+    throw new TypeError('createKernel: extraTerminalOracles.v8Families must be a plain object (fail-closed).')
+  }
+  return Object.keys(extra.singleHopRules ?? {}).length > 0 || Object.keys(extra.v8Families ?? {}).length > 0
 }
 
 function buildTerminalOracleCatalog(registry: TerminalOracleRegistry, extra: TerminalOracleExtensions | undefined): {
@@ -80,22 +98,43 @@ function buildTerminalOracleCatalog(registry: TerminalOracleRegistry, extra: Ter
  * thenable results (D6=B); none perform I/O or mutate shared registries.
  */
 export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
+  if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) {
+    throw new TypeError('createKernel: options must be an object (fail-closed).')
+  }
   const env = createKernelEnv(opts.env ?? {})
-  const registry = hasExtraTerminalOracles(opts.extraTerminalOracles)
+  const hasExtras = validateExtraTerminalOracles(opts.extraTerminalOracles)
+  const registry = hasExtras
     ? new TerminalOracleRegistry({ extraOracles: opts.extraTerminalOracles, sealed: true })
     : defaultTerminalOracleRegistry
-  const catalog = buildTerminalOracleCatalog(registry, opts.extraTerminalOracles)
+  const catalog = buildTerminalOracleCatalog(registry, hasExtras ? opts.extraTerminalOracles : undefined)
+  // Per-kernel-instance lazy budget ledger so independent `createKernel()` instances sharing
+  // `defaultTerminalOracleRegistry` never leak publicness replay counts across runs or tests.
+  let instancePublicnessBudget: PublicnessReplayBudgetLedger | undefined
   return Object.freeze({
     spiVersion: KERNEL_SPI_VERSION,
     env,
     terminalOracles: registry,
     verifyReceipt: (...args: Parameters<typeof verifyReceipt>) => assertSynchronousVerdict(verifyReceipt(...args), 'kernel.verifyReceipt'),
-    // The instance registry is the default composite oracle evaluator unless the caller pins one explicitly.
-    verifyCompositeReceipt: (rawReceipt: unknown, hostTranscript: HostSignedTranscript, options: CompositeVerifyOptions = {}) =>
-      assertSynchronousVerdict(verifyCompositeReceipt(rawReceipt, hostTranscript, { oracleEvaluator: registry, ...options }), 'kernel.verifyCompositeReceipt'),
+    // R3-05: always pin this kernel's bound sealed registry; overriding `oracleEvaluator` fails closed.
+    verifyCompositeReceipt: (rawReceipt: unknown, hostTranscript: HostSignedTranscript, options: CompositeVerifyOptions = {}) => {
+      if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+        throw new TypeError('kernel.verifyCompositeReceipt: options must be an object (fail-closed).')
+      }
+      if (options.oracleEvaluator !== undefined && options.oracleEvaluator !== registry) {
+        throw new TypeError('kernel.verifyCompositeReceipt: cannot override the kernel-bound terminal oracle registry (fail-closed; build a dedicated kernel via createKernel({ extraTerminalOracles }) instead).')
+      }
+      return assertSynchronousVerdict(
+        verifyCompositeReceipt(rawReceipt, hostTranscript, { ...options, oracleEvaluator: registry }),
+        'kernel.verifyCompositeReceipt',
+      )
+    },
     evaluateClaims: (...args: Parameters<typeof evaluateClaims>) => assertSynchronousVerdict(evaluateClaims(...args), 'kernel.evaluateClaims'),
-    evaluateTerminalOracle: (factLog: HostFactLog, pointerRef: TerminalOraclePointerRef, policyContext: TerminalOraclePolicyContext = {}) =>
-      assertSynchronousVerdict(registry.evaluate(factLog, pointerRef, policyContext), 'kernel.evaluateTerminalOracle'),
+    evaluateTerminalOracle: (factLog: HostFactLog, pointerRef: TerminalOraclePointerRef, policyContext: TerminalOraclePolicyContext = {}) => {
+      const isolatedPolicy = policyContext.publicnessReplayBudget || (!policyContext.runId && !policyContext.publicnessReplayProbe)
+        ? policyContext
+        : { ...policyContext, publicnessReplayBudget: (instancePublicnessBudget ??= new PublicnessReplayBudgetLedger()) }
+      return assertSynchronousVerdict(registry.evaluate(factLog, pointerRef, isolatedPolicy), 'kernel.evaluateTerminalOracle')
+    },
     classifyTerminalEffect: (...args: Parameters<typeof classifyTerminalEffect>) => assertSynchronousVerdict(classifyTerminalEffect(...args), 'kernel.classifyTerminalEffect'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
     resolveTerminalOracle: (id: string): TerminalOracleDescriptor | null => catalog.descriptors.get(id) ?? null,

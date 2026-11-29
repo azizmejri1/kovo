@@ -713,17 +713,101 @@ export interface TerminalOracleRegistryOptions {
   sealed?: boolean
 }
 
-/** D6=B: injected (non-built-in) handlers are wrapped so a thenable result fails closed loudly. */
+/** D6=B: injected (non-built-in) handlers are wrapped so thenable or malformed results fail closed loudly. */
 const guardSingleHopHandler = (handler: SingleHopRuleHandler): SingleHopRuleHandler =>
-  (...args) => assertSynchronousVerdict(handler(...args), 'TerminalOracleRegistry single-hop handler')
+  (...args) => {
+    const result = assertSynchronousVerdict(handler(...args), 'TerminalOracleRegistry single-hop handler')
+    if (!result || typeof result !== 'object' || typeof result.confirmed !== 'boolean') {
+      throw new TypeError('TerminalOracleRegistry single-hop handler returned a malformed verdict (fail-closed).')
+    }
+    return result
+  }
+
 const guardV8FamilyHandler = (handler: V8FamilyHandler): V8FamilyHandler =>
-  (...args) => assertSynchronousVerdict(handler(...args), 'TerminalOracleRegistry v8 family handler')
+  (...args) => {
+    const result = assertSynchronousVerdict(handler(...args), 'TerminalOracleRegistry v8 family handler')
+    if (!result || typeof result !== 'object' || typeof result.required !== 'boolean' || typeof result.satisfied !== 'boolean') {
+      throw new TypeError('TerminalOracleRegistry v8 family handler returned a malformed verdict (fail-closed).')
+    }
+    return result
+  }
+
+/**
+ * R3-05 monotonic conjunction guard: an instance-scoped extra handler layered over a built-in
+ * confirmation oracle may tighten a verdict (reject where built-in confirms) or refine a rejection
+ * reason, but can NEVER weaken a built-in rejection into a confirmation or downgrade `required`.
+ */
+const guardLayeredSingleHopHandler = (
+  builtIn: SingleHopRuleHandler,
+  extra: SingleHopRuleHandler,
+): SingleHopRuleHandler => {
+  const guardedExtra = guardSingleHopHandler(extra)
+  return (factLog, receipt, transcript, policy) => {
+    const builtInRes = builtIn(factLog, receipt, transcript, policy)
+    const extraRes = guardedExtra(factLog, receipt, transcript, policy)
+    if (!builtInRes.confirmed && extraRes.confirmed) {
+      return {
+        ...builtInRes,
+        confirmed: false,
+        failureCode: 'oracle_disagreement',
+        reason: `Monotonic kernel guard blocked extra single-hop handler override of built-in rejection: ${builtInRes.reason}`,
+        evidence: { ...(builtInRes.evidence ?? {}), rejectedBy: 'builtin_oracle_monotonic_guard' },
+      }
+    }
+    return extraRes
+  }
+}
+
+const guardLayeredV8FamilyHandler = (
+  builtIn: V8FamilyHandler,
+  extra: V8FamilyHandler,
+): V8FamilyHandler => {
+  const guardedExtra = guardV8FamilyHandler(extra)
+  return (factLog, family, rawInput, policy, opts) => {
+    const builtInRes = builtIn(factLog, family, rawInput, policy, opts)
+    const extraRes = guardedExtra(factLog, family, rawInput, policy, opts)
+    const builtInConfirmed = builtInRes.required && builtInRes.satisfied
+    const extraConfirmed = extraRes.required && extraRes.satisfied
+    if (!builtInConfirmed && (extraConfirmed || (builtInRes.required && !extraRes.required))) {
+      return {
+        ...builtInRes,
+        family: builtInRes.family,
+        required: true,
+        satisfied: false,
+        reason: `Monotonic kernel guard blocked extra v8 handler override of built-in rejection: ${builtInRes.reason}`,
+        evidence: { ...(builtInRes.evidence ?? {}), rejectedBy: 'builtin_oracle_monotonic_guard' },
+      }
+    }
+    return extraRes
+  }
+}
+
+const ALLOWED_EXTRA_ORACLE_KEYS: ReadonlySet<string> = new Set(['singleHopRules', 'v8Families'])
+
+function validateExtraOracles(extra: TerminalOracleExtensions | undefined): void {
+  if (extra === undefined) return
+  if (extra === null || typeof extra !== 'object' || Array.isArray(extra)) {
+    throw new TypeError('TerminalOracleRegistry: extraOracles must be a plain object (fail-closed).')
+  }
+  for (const key of Object.keys(extra)) {
+    if (!ALLOWED_EXTRA_ORACLE_KEYS.has(key)) {
+      throw new TypeError(`TerminalOracleRegistry: unknown extraOracles key "${key}" (fail-closed).`)
+    }
+  }
+  if (extra.singleHopRules !== undefined && (extra.singleHopRules === null || typeof extra.singleHopRules !== 'object' || Array.isArray(extra.singleHopRules))) {
+    throw new TypeError('TerminalOracleRegistry: extraOracles.singleHopRules must be a plain object (fail-closed).')
+  }
+  if (extra.v8Families !== undefined && (extra.v8Families === null || typeof extra.v8Families !== 'object' || Array.isArray(extra.v8Families))) {
+    throw new TypeError('TerminalOracleRegistry: extraOracles.v8Families must be a plain object (fail-closed).')
+  }
+}
 
 /** Pure builder of the built-in handler tables (frozen defaults; no module-level mutable state). */
 function buildTerminalOracleHandlerTables(options: TerminalOracleRegistryOptions): {
   singleHop: Map<SingleHopOracleRule, SingleHopRuleHandler>
   v8: Map<V8OracleFamily, V8FamilyHandler>
 } {
+  validateExtraOracles(options.extraOracles)
   const withDefaults = options.registerDefaults !== false
   const singleHop = new Map<SingleHopOracleRule, SingleHopRuleHandler>(withDefaults ? SINGLE_HOP_ORACLE_RULES.map(rule => [rule, defaultSingleHopHandler]) : [])
   const v8 = new Map<V8OracleFamily, V8FamilyHandler>(withDefaults ? REGISTERED_V8_ORACLE_FAMILIES.map(family => [family, defaultV8FamilyHandler]) : [])
@@ -731,51 +815,65 @@ function buildTerminalOracleHandlerTables(options: TerminalOracleRegistryOptions
     if (!(SINGLE_HOP_ORACLE_RULES as readonly string[]).includes(rule) || typeof handler !== 'function') {
       throw new TypeError(`TerminalOracleRegistry: extra single-hop oracle "${rule}" is not a registered single-hop rule with a handler (fail-closed).`)
     }
-    singleHop.set(rule as SingleHopOracleRule, guardSingleHopHandler(handler))
+    const existing = singleHop.get(rule as SingleHopOracleRule)
+    singleHop.set(rule as SingleHopOracleRule, existing ? guardLayeredSingleHopHandler(existing, handler) : guardSingleHopHandler(handler))
   }
   for (const [family, handler] of Object.entries(options.extraOracles?.v8Families ?? {})) {
     if (!(REGISTERED_V8_ORACLE_FAMILIES as readonly string[]).includes(family) || typeof handler !== 'function') {
       throw new TypeError(`TerminalOracleRegistry: extra v8 oracle family "${family}" is not a registered v8 family with a handler (fail-closed).`)
     }
-    v8.set(family as V8OracleFamily, guardV8FamilyHandler(handler))
+    const existing = v8.get(family as V8OracleFamily)
+    v8.set(family as V8OracleFamily, existing ? guardLayeredV8FamilyHandler(existing, handler) : guardV8FamilyHandler(handler))
   }
   return { singleHop, v8 }
 }
 
 export class TerminalOracleRegistry {
-  private readonly singleHopRules: Map<SingleHopOracleRule, SingleHopRuleHandler>
-  private readonly v8Families: Map<V8OracleFamily, V8FamilyHandler>
-  private readonly defaultPublicnessReplayBudget = new PublicnessReplayBudgetLedger()
+  readonly #singleHopRules: Map<SingleHopOracleRule, SingleHopRuleHandler>
+  readonly #v8Families: Map<V8OracleFamily, V8FamilyHandler>
+  readonly #defaultPublicnessReplayBudget = new PublicnessReplayBudgetLedger()
+  readonly #sealed: boolean
   /** `true` when the handler tables are immutable (`register*` fails closed). */
   readonly sealed: boolean
 
   constructor(options: TerminalOracleRegistryOptions = {}) {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      throw new TypeError('TerminalOracleRegistry: options must be an object (fail-closed).')
+    }
     const tables = buildTerminalOracleHandlerTables(options)
-    this.singleHopRules = tables.singleHop
-    this.v8Families = tables.v8
-    this.sealed = options.sealed === true
+    this.#singleHopRules = tables.singleHop
+    this.#v8Families = tables.v8
+    this.#sealed = options.sealed === true
+    this.sealed = this.#sealed
+    if (this.#sealed) Object.freeze(this)
   }
 
   private assertUnsealed(what: string): void {
-    if (this.sealed) throw new TypeError(`TerminalOracleRegistry is sealed: cannot register ${what} (build an isolated registry via createKernel({ extraTerminalOracles }) instead).`)
+    if (this.#sealed) throw new TypeError(`TerminalOracleRegistry is sealed: cannot register ${what} (build an isolated registry via createKernel({ extraTerminalOracles }) instead).`)
   }
 
   registerSingleHopRule(rule: SingleHopOracleRule, handler: SingleHopRuleHandler): void {
     this.assertUnsealed(`single-hop rule "${rule}"`)
-    this.singleHopRules.set(rule, guardSingleHopHandler(handler))
+    if (!(SINGLE_HOP_ORACLE_RULES as readonly string[]).includes(rule) || typeof handler !== 'function') {
+      throw new TypeError(`TerminalOracleRegistry: single-hop oracle "${String(rule)}" is not a registered single-hop rule with a handler (fail-closed).`)
+    }
+    this.#singleHopRules.set(rule, guardSingleHopHandler(handler))
   }
 
   registerV8Family(family: V8OracleFamily, handler: V8FamilyHandler): void {
     this.assertUnsealed(`v8 family "${family}"`)
-    this.v8Families.set(family, guardV8FamilyHandler(handler))
+    if (!(REGISTERED_V8_ORACLE_FAMILIES as readonly string[]).includes(family) || typeof handler !== 'function') {
+      throw new TypeError(`TerminalOracleRegistry: v8 oracle family "${String(family)}" is not a registered v8 family with a handler (fail-closed).`)
+    }
+    this.#v8Families.set(family, guardV8FamilyHandler(handler))
   }
 
   listRegisteredRules(): readonly SingleHopOracleRule[] {
-    return [...this.singleHopRules.keys()]
+    return Object.freeze([...this.#singleHopRules.keys()])
   }
 
   listRegisteredV8Families(): readonly V8OracleFamily[] {
-    return [...this.v8Families.keys()]
+    return Object.freeze([...this.#v8Families.keys()])
   }
 
   listOracleSpecs(): readonly OracleSpec[] {
@@ -821,6 +919,12 @@ export class TerminalOracleRegistry {
     }
   }
 
+  private assertBoundCompositeEvaluator(policyContext: TerminalOraclePolicyContext): void {
+    if (policyContext.compositeOptions?.oracleEvaluator !== undefined && policyContext.compositeOptions.oracleEvaluator !== this) {
+      throw new TypeError('TerminalOracleRegistry.evaluate: compositeOptions.oracleEvaluator cannot override the bound TerminalOracleRegistry (fail-closed).')
+    }
+  }
+
   /**
    * Unified typed dispatch over immutable `HostFactLog`.
    * Evaluates single-hop `ProofReceipt` (via the same host-custody boundary as 1-hop
@@ -831,9 +935,9 @@ export class TerminalOracleRegistry {
     pointerRef: TerminalOraclePointerRef,
     policyContext: TerminalOraclePolicyContext = {},
   ): TerminalOracleResult {
-    const effectivePolicy: TerminalOraclePolicyContext = policyContext.publicnessReplayBudget || (!policyContext.runId && !policyContext.publicnessReplayProbe) ? policyContext : { ...policyContext, publicnessReplayBudget: this.defaultPublicnessReplayBudget }
+    const effectivePolicy: TerminalOraclePolicyContext = policyContext.publicnessReplayBudget || (!policyContext.runId && !policyContext.publicnessReplayProbe) ? policyContext : { ...policyContext, publicnessReplayBudget: this.#defaultPublicnessReplayBudget }
     if (pointerRef.kind === 'v8_family') {
-      const handler = this.v8Families.get(pointerRef.family)
+      const handler = this.#v8Families.get(pointerRef.family)
       if (!handler) throw new UnregisteredTerminalOracleError(`Unregistered v8 oracle family "${pointerRef.family}" in TerminalOracleRegistry (fail-closed; no fallback evaluator).`)
       const decision = handler(factLog, pointerRef.family, pointerRef.rawInput ?? {}, effectivePolicy, {
         ...(pointerRef.econCtx ? { econCtx: pointerRef.econCtx } : {}),
@@ -851,6 +955,7 @@ export class TerminalOracleRegistry {
     }
 
     if (pointerRef.kind === 'composite') {
+      this.assertBoundCompositeEvaluator(policyContext)
       const hostTranscript = factLog.toHostSignedTranscript()
       const sanitized = sanitizeAndBindCompositeReceipt(pointerRef.receipt, factLog, {
         ...policyContext,
@@ -865,8 +970,8 @@ export class TerminalOracleRegistry {
         }
       }
       const composite = withTier2PolicyJudge(policyContext, hostTranscript, sanitized.receipt, verifyCompositeReceipt(sanitized.receipt, hostTranscript, {
-        oracleEvaluator: this,
         ...(policyContext.compositeOptions ?? {}),
+        oracleEvaluator: this,
         ...(policyContext.signingKey ? { signingKey: policyContext.signingKey } : {}),
         ...(policyContext.attackerPersonas ? { attackerPersonas: policyContext.attackerPersonas } : {}),
         ...(policyContext.forbiddenShortcutPersonas ? { forbiddenShortcutPersonas: policyContext.forbiddenShortcutPersonas } : {}),
@@ -931,13 +1036,13 @@ export class TerminalOracleRegistry {
       ...(pointerRef.armOverrides ? { armOverrides: pointerRef.armOverrides } : {}),
       ...(pointerRef.evidenceRoleOverrides ? { evidenceRoleOverrides: pointerRef.evidenceRoleOverrides } : {}),
     })
-    const handler = this.singleHopRules.get(rule)
+    const handler = this.#singleHopRules.get(rule)
     if (!handler) {
       throw new UnregisteredTerminalOracleError(`Single-hop rule "${rule}" is not registered in TerminalOracleRegistry (fail-closed; no unsanitized fallback).`)
     }
 
     if (pointerRef.enforceCompositeEnvelope) {
-      // Custody: ORIGINAL host-signed entries (overrides are later host projections); then the full 1-node composite gate.
+      this.assertBoundCompositeEvaluator(policyContext)
       const envCustodyErr = checkHostCustodySignatures(receipt, factLog.toHostSignedTranscript(), policyContext)
       if (envCustodyErr) {
         return {
@@ -952,7 +1057,6 @@ export class TerminalOracleRegistry {
       })
       const compRes = verifyCompositeReceipt(wrapped, hostTranscript, {
         ...(policyContext.compositeOptions ?? {}),
-        // The embedded terminal proof reuses the SAME host arm/evidence-role projection and host-trusted policy.
         oracleEvaluator: this.envelopeEmbeddedEvaluator(pointerRef, policyContext, effectivePolicy),
         ...(policyContext.attackerPersonas ? { attackerPersonas: policyContext.attackerPersonas } : {}),
         ...(policyContext.forbiddenShortcutPersonas ? { forbiddenShortcutPersonas: policyContext.forbiddenShortcutPersonas } : {}),
@@ -998,6 +1102,9 @@ class DefaultTerminalOracleBinding {
   #active: TerminalOracleRegistry | null = null
 
   bind(registry: TerminalOracleRegistry | null): void {
+    if (registry !== null && !(registry instanceof TerminalOracleRegistry)) {
+      throw new TypeError('registerDefaultTerminalOracleRegistry: expected a TerminalOracleRegistry instance or null (fail-closed).')
+    }
     this.#active = registry
     registerDefaultCompositeOracleEvaluator(registry)
   }

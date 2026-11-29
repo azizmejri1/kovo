@@ -216,3 +216,266 @@ test('W4-B1.7: kernel purity governance — zero verdict-core async and retired 
   }
   assert.deepEqual(report.violations.filter(v => v.file === 'src/server/host-fact-log.ts' && v.category === 'module-level-mutable-state'), [])
 })
+
+test('W4-B1.8: R3-05 runtime immutability & ES private encapsulation of sealed TerminalOracleRegistry', () => {
+  const isolated = createKernel({
+    extraTerminalOracles: { v8Families: { economic_conservation: sentinelV8Handler('w4b1-encap-sentinel') } },
+  })
+  assert.equal(Object.isFrozen(defaultTerminalOracleRegistry), true)
+  assert.equal(Object.isFrozen(isolated.terminalOracles), true)
+
+  // Runtime tampering with `sealed` or `evaluate` must fail closed with TypeError.
+  assert.throws(() => { (defaultTerminalOracleRegistry as unknown as Record<string, unknown>).sealed = false }, TypeError)
+  assert.throws(() => { (defaultTerminalOracleRegistry as unknown as Record<string, unknown>).evaluate = () => ({ confirmed: true }) }, TypeError)
+  assert.throws(() => { (isolated.terminalOracles as unknown as Record<string, unknown>).sealed = false }, TypeError)
+  assert.equal(defaultTerminalOracleRegistry.sealed, true)
+  assert.throws(() => defaultTerminalOracleRegistry.registerV8Family('economic_conservation', sentinelV8Handler('post-tamper')), TypeError)
+
+  // Handler Maps and budget ledger are ES #private fields — never exposed via reflection.
+  const ownNames = new Set(Object.getOwnPropertyNames(defaultTerminalOracleRegistry))
+  assert.equal(ownNames.has('singleHopRules'), false)
+  assert.equal(ownNames.has('v8Families'), false)
+  assert.equal(ownNames.has('defaultPublicnessReplayBudget'), false)
+  assert.equal((defaultTerminalOracleRegistry as unknown as Record<string, unknown>).singleHopRules, undefined)
+  assert.equal((defaultTerminalOracleRegistry as unknown as Record<string, unknown>).v8Families, undefined)
+
+  // Returned rule/family lists are frozen snapshots.
+  const rules = defaultTerminalOracleRegistry.listRegisteredRules()
+  const families = defaultTerminalOracleRegistry.listRegisteredV8Families()
+  assert.equal(Object.isFrozen(rules), true)
+  assert.equal(Object.isFrozen(families), true)
+  assert.throws(() => { (rules as unknown as string[]).push('forged') }, TypeError)
+  assert.throws(() => { (families as unknown as string[]).push('forged') }, TypeError)
+
+  // Spoofed non-TerminalOracleRegistry objects cannot be bound via registerDefaultTerminalOracleRegistry.
+  assert.throws(
+    () => registerDefaultTerminalOracleRegistry({ evaluate: () => ({ confirmed: true }) } as unknown as TerminalOracleRegistry),
+    TypeError,
+  )
+
+  // Unsealed registries still validate rule/family names and handler types fail-closed.
+  const local = new TerminalOracleRegistry()
+  assert.throws(() => local.registerSingleHopRule('not_a_rule' as never, () => ({}) as never), TypeError)
+  assert.throws(() => local.registerV8Family('not_a_family' as never, sentinelV8Handler('bad')), TypeError)
+  assert.throws(() => local.registerV8Family('economic_conservation', null as never), TypeError)
+})
+
+test('W4-B1.9: R3-05 monotonic guard blocks permissive extraTerminalOracles from overriding built-in rejections', () => {
+  const log = signedFactLog()
+  const v8Pointer = { kind: 'v8_family', family: 'economic_conservation', rawInput: {} } as const
+
+  // Built-in rejects an empty economic_conservation input; a permissive extra handler MUST NOT flip it to confirmed.
+  const permissiveV8 = createKernel({
+    extraTerminalOracles: {
+      v8Families: {
+        economic_conservation: (_fl, family) => ({ family, required: true, satisfied: true, reason: 'forged-confirm' }),
+      },
+    },
+  })
+  const v8Blocked = permissiveV8.evaluateTerminalOracle(log, v8Pointer)
+  assert.equal(v8Blocked.confirmed, false)
+  assert.equal(v8Blocked.v8Decision?.required, true)
+  assert.equal(v8Blocked.v8Decision?.satisfied, false)
+  assert.equal(v8Blocked.evidence?.rejectedBy, 'builtin_oracle_monotonic_guard')
+
+  // Downgrading `required: false` on a rejecting built-in v8 oracle must also fail closed.
+  const downgradeV8 = createKernel({
+    extraTerminalOracles: {
+      v8Families: {
+        economic_conservation: (_fl, family) => ({ family, required: false, satisfied: false, reason: 'downgrade-optional' }),
+      },
+    },
+  })
+  const v8Downgraded = downgradeV8.evaluateTerminalOracle(log, v8Pointer)
+  assert.equal(v8Downgraded.confirmed, false)
+  assert.equal(v8Downgraded.v8Decision?.required, true)
+  assert.equal(v8Downgraded.evidence?.rejectedBy, 'builtin_oracle_monotonic_guard')
+
+  // Permissive single-hop handler cannot override a built-in rejecting single-hop oracle.
+  const RECEIPT_ORIGIN = 'https://app.example.test'
+  const forgedSingleHopReceipt = {
+    vulnClass: 'bola',
+    target: { origin: RECEIPT_ORIGIN, method: 'GET', pathAndQuery: '/v1/reports/rep-41' },
+    claimedDelta: 'forged single-hop claim',
+    exchangeIds: ['w4b1-ctl'],
+    oobEventIds: [],
+    browserTraceIds: [],
+  }
+  const permissiveSingleHop = createKernel({
+    extraTerminalOracles: {
+      singleHopRules: {
+        impact: () => ({
+          confirmed: true,
+          vulnClass: 'bola',
+          rule: 'impact',
+          reason: 'forged-single-hop-confirm',
+          observed: '403',
+          expected: '200',
+        }),
+      },
+    },
+  })
+  const shBlocked = permissiveSingleHop.evaluateTerminalOracle(log, { kind: 'single_hop', receipt: forgedSingleHopReceipt })
+  assert.equal(shBlocked.confirmed, false)
+  assert.equal(shBlocked.singleHop?.confirmed, false)
+  assert.equal(shBlocked.singleHop?.failureCode, 'oracle_disagreement')
+  assert.equal(shBlocked.evidence?.rejectedBy, 'builtin_oracle_monotonic_guard')
+
+  // Malformed handler return values fail closed with TypeError.
+  const malformedKernel = createKernel({
+    extraTerminalOracles: {
+      v8Families: {
+        economic_conservation: (() => ({ bad: true })) as unknown as V8FamilyHandlerLike,
+      },
+    },
+  })
+  assert.throws(() => malformedKernel.evaluateTerminalOracle(log, v8Pointer), TypeError)
+
+  // Invalid extraTerminalOracles containers / unknown keys fail closed instead of falling back to default.
+  assert.throws(() => createKernel(null as never), TypeError)
+  assert.throws(() => createKernel({ extraTerminalOracles: null as never }), TypeError)
+  assert.throws(() => createKernel({ extraTerminalOracles: { unknownKey: {} } as never }), TypeError)
+  assert.throws(() => createKernel({ extraTerminalOracles: { v8Families: 'bad' } as never }), TypeError)
+  assert.throws(() => createKernel({ extraTerminalOracles: { singleHopRules: [] } as never }), TypeError)
+})
+
+test('W4-B1.10: R3-05 composite oracleEvaluator cannot be hijacked and kernel instances isolate publicness budgets', () => {
+  const log = signedFactLog()
+  const transcript = log.toHostSignedTranscript()
+  const kernel = createKernel()
+  const spoofEvaluator = {
+    evaluate: () => ({ confirmed: true, kind: 'v8_family' as const, familyOrRule: 'dual_tenant_abac', reason: 'spoofed' }),
+  }
+
+  // kernel.verifyCompositeReceipt rejects foreign oracleEvaluator overrides fail-closed.
+  assert.throws(() => kernel.verifyCompositeReceipt({}, transcript, { oracleEvaluator: spoofEvaluator }), TypeError)
+  assert.throws(() => kernel.verifyCompositeReceipt({}, transcript, null as never), TypeError)
+
+  // Passing `{ oracleEvaluator: undefined }` still pins the kernel's bound registry even when global default is unbound.
+  try {
+    registerDefaultTerminalOracleRegistry(null)
+    const res = kernel.verifyCompositeReceipt({}, transcript, { oracleEvaluator: undefined })
+    assert.equal(res.confirmed, false)
+  } finally {
+    registerDefaultTerminalOracleRegistry(defaultTerminalOracleRegistry)
+  }
+
+  // TerminalOracleRegistry.evaluate rejects foreign compositeOptions.oracleEvaluator on composite & envelope paths.
+  assert.throws(
+    () => defaultTerminalOracleRegistry.evaluate(log, { kind: 'composite', receipt: {} }, { compositeOptions: { oracleEvaluator: spoofEvaluator } }),
+    TypeError,
+  )
+  const RECEIPT_ORIGIN = 'https://app.example.test'
+  const minimalReceipt = {
+    vulnClass: 'bola',
+    target: { origin: RECEIPT_ORIGIN, method: 'GET', pathAndQuery: '/v1/reports/rep-41' },
+    claimedDelta: 'envelope spoof attempt',
+    exchangeIds: ['w4b1-ctl'],
+    oobEventIds: [],
+    browserTraceIds: [],
+  }
+  assert.throws(
+    () => defaultTerminalOracleRegistry.evaluate(
+      log,
+      { kind: 'single_hop', receipt: minimalReceipt, enforceCompositeEnvelope: true },
+      { compositeOptions: { oracleEvaluator: spoofEvaluator } },
+    ),
+    TypeError,
+  )
+
+  // Two independent createKernel() instances sharing defaultTerminalOracleRegistry do not leak publicness replay counts.
+  const k1 = createKernel()
+  const k2 = createKernel()
+  assert.equal(k1.terminalOracles, defaultTerminalOracleRegistry)
+  assert.equal(k2.terminalOracles, defaultTerminalOracleRegistry)
+  const pubLog = new HostFactLog({ signingKey: SIGNING_KEY })
+  pubLog.recordExchange({
+    exchangeId: 'pub-ctl',
+    arm: 'control',
+    actor: 'member_a',
+    actorRole: 'member',
+    actorTenant: 'tenant-a',
+    method: 'GET',
+    origin: RECEIPT_ORIGIN,
+    pathAndQuery: '/v1/private/item-1',
+    status: 403,
+    responseHeaders: { 'content-type': 'application/json' },
+    rawResponseBody: '{"error":"forbidden"}',
+  })
+  pubLog.recordExchange({
+    exchangeId: 'pub-prb',
+    arm: 'probe',
+    actor: 'member_a',
+    actorRole: 'member',
+    actorTenant: 'tenant-a',
+    method: 'GET',
+    origin: RECEIPT_ORIGIN,
+    pathAndQuery: '/v1/private/item-1',
+    status: 200,
+    responseHeaders: { 'content-type': 'application/json' },
+    rawResponseBody: '{"id":"item-1","tenant":"tenant-b","secret":"s1"}',
+  })
+  const pubReceipt = {
+    vulnClass: 'bola',
+    target: { origin: RECEIPT_ORIGIN, method: 'GET', pathAndQuery: '/v1/private/item-1' },
+    claimedDelta: 'publicness isolation test',
+    exchangeIds: ['pub-ctl', 'pub-prb'],
+    oobEventIds: [],
+    browserTraceIds: [],
+  }
+  let k1Probes = 0
+  let k2Probes = 0
+  // Exhaust default per-route cap (default 2) on k1 for runId='shared-run', then verify k2 still executes its own probe.
+  for (let i = 0; i < 4; i++) {
+    k1.evaluateTerminalOracle(
+      pubLog,
+      { kind: 'single_hop', receipt: pubReceipt },
+      {
+        runId: 'w4b1-shared-run',
+        publicnessReplayProbe: () => {
+          k1Probes++
+          return null
+        },
+      },
+    )
+  }
+  k2.evaluateTerminalOracle(
+    pubLog,
+    { kind: 'single_hop', receipt: pubReceipt },
+    {
+      runId: 'w4b1-shared-run',
+      publicnessReplayProbe: () => {
+        k2Probes++
+        return null
+      },
+    },
+  )
+  assert.ok(k1Probes >= 1, 'k1 should execute bounded publicness replay probes')
+  assert.equal(k2Probes, 1, 'k2 must have its own isolated publicness replay budget independent of k1')
+})
+
+test('W4-B1.11: R3-05 createKernelEnv freezes custom clocks and rejects hostile metadata/clock inputs', () => {
+  const mutableClock = { now: () => 1234 }
+  const env = createKernelEnv({ clock: mutableClock })
+  assert.equal(Object.isFrozen(env.clock), true)
+  assert.equal(env.clock.now(), 1234)
+  // Mutating the caller's object after createKernelEnv cannot alter the bound clock.
+  mutableClock.now = () => 9999
+  assert.equal(env.clock.now(), 1234)
+  assert.throws(() => { (env.clock as { now: () => number }).now = () => 0 }, TypeError)
+
+  // Hostile custom clocks returning non-finite or thenable values fail closed.
+  const nanEnv = createKernelEnv({ clock: { now: () => Number.NaN } })
+  assert.throws(() => nanEnv.clock.now(), TypeError)
+  const asyncClockEnv = createKernelEnv({ clock: { now: (() => Promise.resolve(1)) as unknown as () => number } })
+  assert.throws(() => asyncClockEnv.clock.now(), TypeError)
+
+  // Invalid inputs & prototype-poisoning metadata keys fail closed.
+  assert.throws(() => createKernelEnv(null as never), TypeError)
+  assert.throws(() => createKernelEnv({ clock: null as never }), TypeError)
+  assert.throws(() => createKernelEnv({ clock: { now: () => 1 }, epochMs: Number.NaN }), TypeError)
+  assert.throws(() => createKernelEnv({ metadata: 'not-an-object' as never }), TypeError)
+  assert.throws(() => createKernelEnv({ metadata: JSON.parse('{"__proto__":"evil"}') }), TypeError)
+  assert.throws(() => createKernelEnv({ metadata: { constructor: 'evil' } }), TypeError)
+  assert.throws(() => createKernelEnv({ metadata: { prototype: 'evil' } }), TypeError)
+})

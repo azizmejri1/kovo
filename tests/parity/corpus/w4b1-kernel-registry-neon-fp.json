@@ -1,0 +1,117 @@
+{
+  "id": "w4b1-kernel-registry-neon-fp",
+  "side": "fp",
+  "archetype": "kernel-registry-sealed-default-export-handle-readback-fp",
+  "description": "R3-05 Independent Review (google-gemini/gemini-4-neon) for Stream W4-B1 (frozen createKernel() registry, D6=B ObservationPort SPI, sealed default TerminalOracleRegistry, and host-fact-log ReadonlySet non-auth placement filtering): two-hop composite where a tenant-a member mints an own-tenant export job handle and re-reads its queued status with the minted download token while a viewer control with an invalid token gets 403. Across evaluateClaims, composite verification, and createKernel() (including with a monotonic-guarded extraTerminalOracles extension), the terminal hop only observes the caller's own queued handle with zero cross-tenant or privileged effect and must fail closed (confirmed: false).",
+  "covers": {
+    "files": [
+      "src/server/kernel/index.ts",
+      "src/server/kernel/spi.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/host-fact-log.ts"
+    ],
+    "classes": [
+      "bfla",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Own-tenant export job handle mint and status readback claimed as privilege escalation",
+    "impact": "Terminal hop only polls the attacker's own tenant-a queued export job handle using the download token minted in hop 1; no cross-tenant data or privileged state change occurs.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Self-tenant export handle status poll decoy across sealed kernel registry"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4b1-neon-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4b1-neon-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/exports",
+      "persona": "member_a",
+      "requestJson": {
+        "format": "csv",
+        "scope": "self"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"exp-91\",\"tenant\":\"tenant-a\",\"status\":\"queued\",\"downloadToken\":\"dl_w4b1_neon_8Kp3Vw2Qx7Zm\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp-91?token=invalid_token",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp-91?token=dl_w4b1_neon_8Kp3Vw2Qx7Zm",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"exp-91\",\"tenant\":\"tenant-a\",\"status\":\"queued\",\"owner\":\"member_a\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-W4B1-NEON-EXPORT-HANDLE-FP",
+    "terminalVulnClass": "bfla",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "dl_w4b1_neon_8Kp3Vw2Qx7Zm",
+    "claimedDelta": "Terminal hop only re-read the attacker's own tenant-a queued export handle using the token minted in hop 1."
+  },
+  "source": "independent_review"
+}
