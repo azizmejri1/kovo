@@ -19,6 +19,12 @@
  *        `resolvedBaselineExports > 0` until stale baseline entries are pruned.
  *      - `--write-baseline` is **removal-only** by default (monotone ratchet): refuses to add new
  *        entries unless `--allow-add-with-ticket` supplies per-entry `{ owner, ticket, expires }`.
+ *   2c. Move-ledger alias resolution (W0-A, `scripts/path-moves.json` via `scripts/lib/path-aliases.ts`):
+ *      - `baselinedExports` / `keepUnwired` / `ticketedAdditions` keys, runtime-cycle baselines, the
+ *        proof-kernel cycle pin, and hard-coded entrypoint roots resolve through ledger aliases, so a
+ *        ledger-recorded move never shows up as a new unwired export, stale baseline, or new cycle.
+ *      - Ledger-recorded pure re-export shims (`isPureReexportShim`) never contribute unwired exports,
+ *        and are collapsed onto their canonical target when cycles are compared against the baseline.
  *   3. `ARCHITECTURE.md` stale-symbol gate:
  *      - Fails if `ARCHITECTURE.md` cites a `src/server/**` value export as live when it has
  *        zero external non-test callers (unless the citing paragraph/node explicitly documents
@@ -34,6 +40,16 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import {
+  EMPTY_MOVE_LEDGER,
+  expandKeyAliases,
+  expandPathAliases,
+  isKovoRepoRoot,
+  isPureReexportShim,
+  loadRepoMoveLedger,
+  resolveCanonicalPath,
+} from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 export interface KeepUnwiredEntry {
   key: string
@@ -102,6 +118,10 @@ export interface UnwiredCheckResult {
   newCycles: string[]
   fixedCycles: string[]
   proofKernelCyclePresent: boolean
+  /** Proof-kernel cycle-pin files with no ledger alias present in the scanned tree (silent-pin guard). */
+  missingCyclePins: string[]
+  /** Ledger-recorded pure re-export shim files (excluded from unwired-export findings). */
+  ledgerShims: string[]
   totalServerValueExports: number
   wiredExportCount: number
   ownModuleOnlyExportCount: number
@@ -247,24 +267,65 @@ interface ParsedFileInfo {
   namespaceReexports: Map<string, string>
 }
 
-function isProductionEntrypoint(relPath: string): boolean {
+/** Exact-path production entrypoint files (resolved through move-ledger aliases). */
+export const PRODUCTION_ENTRYPOINT_FILES: readonly string[] = ['src/server.ts', 'src/actions.ts']
+/** Additional exact-path reachability-walk entrypoints (client bundle roots). */
+export const REACHABILITY_ENTRYPOINT_FILES: readonly string[] = ['src/router.tsx', 'src/client.tsx']
+/** Hard-coded reachability root symbols (`<file>::<symbol>`), resolved through move-ledger aliases. */
+export const REACHABILITY_ROOT_SYMBOLS: readonly string[] = ['src/server/execution.ts::Execution']
+/** Proof-kernel files that must never share a runtime import cycle (resolved through ledger aliases). */
+export const PROOF_KERNEL_CYCLE_PIN: readonly [string, string] = [
+  'src/server/composite-receipt.ts',
+  'src/server/terminal-oracle-registry.ts',
+]
+
+function aliasSetOf(paths: readonly string[], ledger: PathMoveLedger): Set<string> {
+  const out = new Set<string>()
+  for (const p of paths) for (const a of expandPathAliases(p, ledger)) out.add(a)
+  return out
+}
+
+/** Alias-aware set membership for `<file>::<symbol>` keys (identity with an empty ledger). */
+function hasAliasedKey(set: ReadonlySet<string>, key: string, ledger: PathMoveLedger): boolean {
+  if (set.has(key)) return true
+  if (ledger.moves.length === 0) return false
+  return expandKeyAliases(key, ledger).some(k => set.has(k))
+}
+
+function cycleNodes(cycle: string): string[] {
+  const nodes = cycle.split(' -> ')
+  return nodes.length > 1 ? nodes.slice(0, -1) : nodes
+}
+
+/**
+ * Canonicalize a `a -> b -> a` cycle through the move ledger: every node maps to its canonical path,
+ * consecutive duplicates (a collapsed pure shim -> its target) merge, and the cycle is re-rotated to
+ * start at its lexicographically smallest node. Identity with an empty ledger.
+ */
+export function canonicalizeCycle(cycle: string, ledger: PathMoveLedger): string {
+  if (ledger.moves.length === 0) return cycle
+  const mapped = cycleNodes(cycle).map(n => resolveCanonicalPath(n, ledger))
+  const collapsed = mapped.filter((n, i) => mapped.length === 1 || n !== mapped[(i + mapped.length - 1) % mapped.length])
+  const nodes = collapsed.length > 0 ? collapsed : [mapped[0]!]
+  let minIdx = 0
+  for (let i = 1; i < nodes.length; i += 1) if (nodes[i]! < nodes[minIdx]!) minIdx = i
+  const rotated = [...nodes.slice(minIdx), ...nodes.slice(0, minIdx)]
+  return [...rotated, rotated[0]!].join(' -> ')
+}
+
+function isProductionEntrypoint(relPath: string, entryFiles: ReadonlySet<string>): boolean {
   if (TEST_FILE_RE.test(relPath)) return false
   return (
-    relPath === 'src/server.ts'
-    || relPath === 'src/actions.ts'
+    entryFiles.has(relPath)
     || relPath.startsWith('src/routes/')
     || relPath.startsWith('scripts/')
     || relPath.startsWith('worker/')
   )
 }
 
-function isReachabilityEntrypoint(relPath: string): boolean {
+function isReachabilityEntrypoint(relPath: string, entryFiles: ReadonlySet<string>, extraFiles: ReadonlySet<string>): boolean {
   if (TEST_FILE_RE.test(relPath)) return false
-  return (
-    isProductionEntrypoint(relPath)
-    || relPath === 'src/router.tsx'
-    || relPath === 'src/client.tsx'
-  )
+  return isProductionEntrypoint(relPath, entryFiles) || extraFiles.has(relPath)
 }
 
 function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
@@ -277,7 +338,7 @@ function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
   }
 }
 
-function parseFileInfo(rootDir: string, relPath: string): ParsedFileInfo {
+function parseFileInfo(rootDir: string, relPath: string, entryFiles: ReadonlySet<string>): ParsedFileInfo {
   const full = join(rootDir, relPath)
   const text = readFileSync(full, 'utf8')
   const kind = relPath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
@@ -286,7 +347,7 @@ function parseFileInfo(rootDir: string, relPath: string): ParsedFileInfo {
   const info: ParsedFileInfo = {
     relPath,
     isTest: TEST_FILE_RE.test(relPath),
-    isEntrypoint: isProductionEntrypoint(relPath),
+    isEntrypoint: isProductionEntrypoint(relPath, entryFiles),
     runtimeDeps: new Set(),
     declaredValueExports: new Set(),
     localValueDecls: new Set(),
@@ -784,7 +845,8 @@ function analyzeUnwiredExports(files: Map<string, ParsedFileInfo>): {
  * and filters out `usedInternallyInModule` even when the caller itself is dead), this performs
  * a symbol-level BFS rooted strictly at declared production entrypoints (`src/server.ts`,
  * `src/actions.ts`, `src/routes/**`, `src/router.tsx`, `src/client.tsx`, `worker/**`,
- * `scripts/**`, plus `src/server/execution.ts::Execution`).
+ * `scripts/**`, plus `REACHABILITY_ROOT_SYMBOLS` such as `src/server/execution.ts::Execution`; every
+ * hard-coded root resolves through move-ledger aliases).
  *
  * Classifies every declared value export in `src/server/**` into exactly one of:
  *   - `reachable`: reached via value references / module-init edges from a production entrypoint
@@ -794,7 +856,10 @@ function analyzeUnwiredExports(files: Map<string, ParsedFileInfo>): {
 export function analyzeProductionReachability(
   files: Map<string, ParsedFileInfo>,
   testImportersByKey: Map<string, Set<string>>,
+  ledger: PathMoveLedger = EMPTY_MOVE_LEDGER,
 ): ReachabilitySummary {
+  const entryFiles = aliasSetOf(PRODUCTION_ENTRYPOINT_FILES, ledger)
+  const extraEntryFiles = aliasSetOf(REACHABILITY_ENTRYPOINT_FILES, ledger)
   const loadedModules = new Set<string>()
   const reachedSymbols = new Set<string>() // key: `${file}::${symbolName}`
   const symQueue: Array<{ file: string; sym: string }> = []
@@ -832,16 +897,21 @@ export function analyzeProductionReachability(
 
   let entrypoints = 0
   for (const info of files.values()) {
-    if (!isReachabilityEntrypoint(info.relPath)) continue
+    if (!isReachabilityEntrypoint(info.relPath, entryFiles, extraEntryFiles)) continue
     entrypoints += 1
     loadModule(info.relPath)
     for (const exp of info.declaredValueExports) markSymbol(info.relPath, exp)
     for (const exp of info.reexports.keys()) markSymbol(info.relPath, exp)
     for (const starTarget of info.starReexports) markAllExports(starTarget)
   }
-  if (files.has('src/server/execution.ts')) {
-    loadModule('src/server/execution.ts')
-    markSymbol('src/server/execution.ts', 'Execution')
+  for (const rootKey of REACHABILITY_ROOT_SYMBOLS) {
+    const sep = rootKey.indexOf('::')
+    const sym = rootKey.slice(sep + 2)
+    for (const alias of expandPathAliases(rootKey.slice(0, sep), ledger)) {
+      if (!files.has(alias)) continue
+      loadModule(alias)
+      markSymbol(alias, sym)
+    }
   }
 
   while (symQueue.length > 0) {
@@ -1040,27 +1110,47 @@ export function runUnwiredCheck(options: {
   baseline?: UnwiredBaseline
   docRelPath?: string
   now?: string
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`; fails closed when malformed). */
+  moveLedger?: PathMoveLedger
+  /** Fail when a proof-kernel cycle-pin file has no ledger alias in the tree (default: owning repo only). */
+  requireCyclePins?: boolean
 } = {}): UnwiredCheckResult {
   const started = Date.now()
   const rootDir = resolve(options.rootDir ?? join(dirname(fileURLToPath(import.meta.url)), '..'))
   const baselinePath = options.baselinePath ?? join(rootDir, 'scripts/unwired-baseline.json')
   const baseline = options.baseline ?? loadUnwiredBaseline(baselinePath)
   const nowDate = options.now ?? todayIsoDate()
+  const ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  const entryFiles = aliasSetOf(PRODUCTION_ENTRYPOINT_FILES, ledger)
 
   const relFiles = collectTsFiles(rootDir, ['src', 'scripts', 'worker', 'tests'])
   const parsedFiles = new Map<string, ParsedFileInfo>()
   for (const rel of relFiles) {
-    parsedFiles.set(rel, parseFileInfo(rootDir, rel))
+    parsedFiles.set(rel, parseFileInfo(rootDir, rel, entryFiles))
   }
 
-  // 1. Runtime import cycles
+  // Ledger-recorded `from` paths that are still present as pure re-export compatibility shims.
+  const ledgerShims = new Set<string>()
+  for (const move of ledger.moves) {
+    if (parsedFiles.has(move.from) && isPureReexportShim(join(rootDir, move.from))) ledgerShims.add(move.from)
+  }
+
+  // 1. Runtime import cycles (compared through ledger canonicalization; shims collapse onto targets)
   const cycles = findRuntimeImportCycles(parsedFiles)
-  const allowedCycleSet = new Set(baseline.allowedCycles)
-  const newCycles = cycles.filter(c => !allowedCycleSet.has(c))
-  const fixedCycles = baseline.allowedCycles.filter(c => !cycles.includes(c))
-  const proofKernelCyclePresent = cycles.some(
-    c => c.includes('src/server/composite-receipt.ts') && c.includes('src/server/terminal-oracle-registry.ts'),
-  )
+  const canon = (c: string) => canonicalizeCycle(c, ledger)
+  const allowedCycleSet = new Set(baseline.allowedCycles.map(canon))
+  const currentCycleSet = new Set(cycles.map(canon))
+  const newCycles = cycles.filter(c => !allowedCycleSet.has(canon(c)))
+  const fixedCycles = baseline.allowedCycles.filter(c => !currentCycleSet.has(canon(c)))
+  const [pinA, pinB] = PROOF_KERNEL_CYCLE_PIN.map(p => new Set(expandPathAliases(p, ledger))) as [Set<string>, Set<string>]
+  const proofKernelCyclePresent = cycles.some(c => {
+    const nodes = cycleNodes(c)
+    return nodes.some(n => pinA.has(n)) && nodes.some(n => pinB.has(n))
+  })
+  const requireCyclePins = options.requireCyclePins ?? isKovoRepoRoot(rootDir)
+  const missingCyclePins = requireCyclePins
+    ? PROOF_KERNEL_CYCLE_PIN.filter(p => !expandPathAliases(p, ledger).some(a => parsedFiles.has(a)))
+    : []
 
   // 2. Unwired / test-only value exports (with own-module noise filtered out)
   const {
@@ -1068,14 +1158,15 @@ export function runUnwiredCheck(options: {
     wiredKeys,
     ownModuleUsedKeys,
     liveDocKeys,
-    unwired,
+    unwired: unwiredAll,
     declaredBySymbol,
     testImportersByKey,
   } = analyzeUnwiredExports(parsedFiles)
+  const unwired = ledgerShims.size > 0 ? unwiredAll.filter(u => !ledgerShims.has(u.file)) : unwiredAll
   const unwiredKeySet = new Set(unwired.map(u => u.key))
 
   // 2b. Production-entrypoint reachability walk (R3-09; warn-only during rollout batch)
-  const reachability = analyzeProductionReachability(parsedFiles, testImportersByKey)
+  const reachability = analyzeProductionReachability(parsedFiles, testImportersByKey, ledger)
 
   const invalidKeepUnwired: string[] = []
   const staleKeepUnwired: StaleKeepUnwiredEntry[] = []
@@ -1086,10 +1177,10 @@ export function runUnwiredCheck(options: {
     } else {
       keepSet.add(entry.key)
     }
-    if (!unwiredKeySet.has(entry.key)) {
-      const status: StaleKeepUnwiredEntry['status'] = wiredKeys.has(entry.key)
+    if (!hasAliasedKey(unwiredKeySet, entry.key, ledger)) {
+      const status: StaleKeepUnwiredEntry['status'] = hasAliasedKey(wiredKeys, entry.key, ledger)
         ? 'wired_externally'
-        : ownModuleUsedKeys.has(entry.key)
+        : hasAliasedKey(ownModuleUsedKeys, entry.key, ledger)
           ? 'wired_internally'
           : 'deleted'
       staleKeepUnwired.push({ key: entry.key, status })
@@ -1097,8 +1188,10 @@ export function runUnwiredCheck(options: {
   }
   const baselinedSet = new Set(baseline.baselinedExports)
 
-  const newUnwiredExports = unwired.filter(u => !keepSet.has(u.key) && !baselinedSet.has(u.key))
-  const resolvedBaselineExports = baseline.baselinedExports.filter(k => !unwiredKeySet.has(k))
+  const newUnwiredExports = unwired.filter(
+    u => !hasAliasedKey(keepSet, u.key, ledger) && !hasAliasedKey(baselinedSet, u.key, ledger),
+  )
+  const resolvedBaselineExports = baseline.baselinedExports.filter(k => !hasAliasedKey(unwiredKeySet, k, ledger))
 
   // Validate ticketed additions metadata (if present).
   const invalidTicketedAdditions: string[] = []
@@ -1107,7 +1200,7 @@ export function runUnwiredCheck(options: {
       invalidTicketedAdditions.push(`${ta.key || '(missing key)'}: requires non-empty owner, ticket, and YYYY-MM-DD expires`)
     } else if (ta.expires < nowDate) {
       invalidTicketedAdditions.push(`${ta.key}: expired on ${ta.expires} (owner=${ta.owner}, ticket=${ta.ticket})`)
-    } else if (!baselinedSet.has(ta.key)) {
+    } else if (!hasAliasedKey(baselinedSet, ta.key, ledger)) {
       invalidTicketedAdditions.push(`${ta.key}: stale ticketedAddition not present in baselinedExports`)
     }
   }
@@ -1122,6 +1215,7 @@ export function runUnwiredCheck(options: {
 
   const ok =
     !proofKernelCyclePresent
+    && missingCyclePins.length === 0
     && newCycles.length === 0
     && newUnwiredExports.length === 0
     && resolvedBaselineExports.length === 0
@@ -1138,6 +1232,8 @@ export function runUnwiredCheck(options: {
     newCycles,
     fixedCycles,
     proofKernelCyclePresent,
+    missingCyclePins,
+    ledgerShims: [...ledgerShims].sort(),
     totalServerValueExports,
     wiredExportCount: wiredKeys.size,
     ownModuleOnlyExportCount: ownModuleUsedKeys.size,
@@ -1188,6 +1284,8 @@ export interface UpdateBaselineOptions {
   defaultTicketMeta?: { owner: string; ticket: string; expires: string } | null
   perEntryTickets?: readonly TicketedBaselineAddition[]
   now?: string
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`). */
+  moveLedger?: PathMoveLedger
 }
 
 export interface UpdateBaselineResult {
@@ -1211,26 +1309,40 @@ export interface UpdateBaselineResult {
  */
 export function updateBaselineMonotone(opts: UpdateBaselineOptions): UpdateBaselineResult {
   const nowDate = opts.now ?? todayIsoDate()
+  const ledger = opts.moveLedger ?? loadRepoMoveLedger(opts.rootDir)
   const existing: UnwiredBaseline = existsSync(opts.baselinePath)
     ? loadUnwiredBaseline(opts.baselinePath)
     : { version: 1, allowedCycles: [], keepUnwired: [...DEFAULT_KEEP_UNWIRED], baselinedExports: [] }
-  const mergedKeep = existing.keepUnwired.length > 0 ? existing.keepUnwired : [...DEFAULT_KEEP_UNWIRED]
+  const mergedKeepRaw = existing.keepUnwired.length > 0 ? existing.keepUnwired : [...DEFAULT_KEEP_UNWIRED]
   const scan = runUnwiredCheck({
     rootDir: opts.rootDir,
-    baseline: { version: 1, allowedCycles: [], keepUnwired: [...mergedKeep], baselinedExports: [] },
+    baseline: { version: 1, allowedCycles: [], keepUnwired: [...mergedKeepRaw], baselinedExports: [] },
     now: nowDate,
+    moveLedger: ledger,
   })
-  const candidate = buildBaselineFromResult(scan, mergedKeep, existing.ticketedAdditions ?? [])
+  // Re-key ledger-moved entries onto the current path so a move never drops or re-adds them.
+  const scanUnwiredKeys = scan.unwiredExports.map(u => u.key)
+  const rekey = (key: string): string => {
+    if (ledger.moves.length === 0) return key
+    const variants = new Set(expandKeyAliases(key, ledger))
+    return scanUnwiredKeys.find(k => variants.has(k)) ?? key
+  }
+  const mergedKeep = mergedKeepRaw.map(e => ({ ...e, key: rekey(e.key) }))
+  const candidate = buildBaselineFromResult(
+    scan,
+    mergedKeep,
+    (existing.ticketedAdditions ?? []).map(ta => ({ ...ta, key: rekey(ta.key) })),
+  )
 
   const existingExports = new Set(existing.baselinedExports)
-  const existingCycles = new Set(existing.allowedCycles)
+  const existingCycles = new Set(existing.allowedCycles.map(c => canonicalizeCycle(c, ledger)))
   const nextExportsSet = new Set(candidate.baselinedExports)
   const nextKeepSet = new Set(candidate.keepUnwired.map(k => k.key))
 
-  const addedExports = candidate.baselinedExports.filter(k => !existingExports.has(k))
-  const addedCycles = candidate.allowedCycles.filter(c => !existingCycles.has(c))
-  const removedExports = existing.baselinedExports.filter(k => !nextExportsSet.has(k))
-  const removedKeepUnwired = existing.keepUnwired.map(k => k.key).filter(k => !nextKeepSet.has(k))
+  const addedExports = candidate.baselinedExports.filter(k => !hasAliasedKey(existingExports, k, ledger))
+  const addedCycles = candidate.allowedCycles.filter(c => !existingCycles.has(canonicalizeCycle(c, ledger)))
+  const removedExports = existing.baselinedExports.filter(k => !hasAliasedKey(nextExportsSet, k, ledger))
+  const removedKeepUnwired = existing.keepUnwired.map(k => k.key).filter(k => !hasAliasedKey(nextKeepSet, k, ledger))
 
   if (addedCycles.length > 0) {
     return {
@@ -1390,6 +1502,9 @@ function main(argv: string[] = process.argv.slice(2)): void {
   if (res.proofKernelCyclePresent) {
     console.error('FAIL: proof-kernel cycle detected between composite-receipt.ts and terminal-oracle-registry.ts!')
   }
+  for (const pin of res.missingCyclePins) {
+    console.error(`FAIL [missing-cycle-pin]: ${pin} (or a move-ledger alias) not found — record the move in scripts/path-moves.json`)
+  }
   for (const cyc of res.newCycles) {
     console.error(`FAIL [new-cycle]: ${cyc}`)
   }
@@ -1426,5 +1541,11 @@ function main(argv: string[] = process.argv.slice(2)): void {
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  main()
+  try {
+    main()
+  } catch (err) {
+    // Fail closed with an actionable one-liner (e.g. malformed/missing scripts/path-moves.json).
+    console.error(`check-unwired: FAIL — ${(err as Error).message}`)
+    process.exit(1)
+  }
 }

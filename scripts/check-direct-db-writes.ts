@@ -9,6 +9,14 @@
  *  2. MONOTONE BASELINE RATCHET: All other direct Drizzle `.db.(insert|update|delete)(...)`
  *     writes outside `store.ts` and `store-*.ts` must stay at or below the per-file baseline
  *     (and no unlisted file may introduce direct `.db` writes).
+ *  3. RAW SQL WRITE RATCHET (W0-A): raw `client|db.prepare(...)` / `client|db.exec(...)` calls whose
+ *     literal SQL contains a write statement (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `CREATE`, `DROP`,
+ *     `ALTER`) outside store-owned files stay at or below `BASELINE_RAW_SQL_WRITES`; calls with a
+ *     NON-literal SQL argument (unverifiable, potentially a write) stay at or below
+ *     `BASELINE_DYNAMIC_SQL_CALLS`. Any new raw write in an unlisted file fails immediately.
+ *  4. MOVE LEDGER (W0-A): store-owned file recognition and every per-file baseline resolve through
+ *     `scripts/path-moves.json` (`scripts/lib/path-aliases.ts`): ownership follows a file's lineage
+ *     (`expandPathAliases`) and counts are conserved across each ledger-linked group.
  *
  * Usage:
  *   node scripts/check-direct-db-writes.ts
@@ -18,6 +26,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { aliasMatches, evaluateAliasedCountBaseline, loadRepoMoveLedger } from './lib/path-aliases.ts'
+import type { AliasedCountViolation, PathMoveLedger } from './lib/path-aliases.ts'
 
 const EXCLUDED_DIRS = new Set(['node_modules', '.git', 'dist', '.output', '.nitro', '.vinxi', '.tanstack', 'coverage'])
 const STORE_OWNED_FILE_RE = /^src\/server\/(?:store|store-[a-z-]+|finding-codec)\.ts$/
@@ -37,14 +47,55 @@ export const BASELINE_DIRECT_DB_WRITES: Readonly<Record<string, number>> = Objec
   'src/server/run-actor.ts': 3,
 })
 
+/**
+ * Per-file monotone baseline of raw SQL write calls (`client|db.prepare/exec` with a literal write
+ * statement) outside store-owned files, measured on `main` at W0-A landing. Counts may only go DOWN.
+ */
+export const BASELINE_RAW_SQL_WRITES: Readonly<Record<string, number>> = Object.freeze({
+  'src/server/artifact-ttl.ts': 1,
+  'src/server/capability-ledger.ts': 7,
+  'src/server/container-supervisor.ts': 1,
+  'src/server/kill-switch.ts': 3,
+  'src/server/lifecycle.ts': 22,
+  'src/server/nonce-ledger.ts': 6,
+  'src/server/oob-relay.ts': 16,
+  'src/server/phase0-recon.ts': 1,
+  'src/server/run-snapshot.ts': 2,
+  'src/server/storage-maintenance.ts': 1,
+})
+
+/**
+ * Per-file monotone baseline of raw `client|db.prepare/exec` calls whose SQL argument is NOT a literal
+ * (cannot be classified read vs write) outside store-owned files. Counts may only go DOWN.
+ */
+export const BASELINE_DYNAMIC_SQL_CALLS: Readonly<Record<string, number>> = Object.freeze({
+  'src/server/oob-relay.ts': 1,
+  'src/server/run-snapshot.ts': 4,
+  'src/server/storage-maintenance.ts': 2,
+})
+
+/** Receivers treated as raw SQLite handles for `prepare` / `exec` (`client`, `db`, `this.client`, `x.db!`). */
+const RAW_SQL_RECEIVER_NAMES = new Set(['client', 'db'])
+const SQL_WRITE_STATEMENT_RE = /^(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i
+const SQL_CTE_WRITE_RE = /^WITH\b[\s\S]*\b(?:INSERT|UPDATE|DELETE|REPLACE)\b/i
+
 const RAW_SQL_FINDINGS_WRITE_RE = /\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+[`"']?findings[`"']?\b/i
 
 export interface DirectDbWriteHit {
   file: string
   line: number
-  kind: 'drizzle_findings_write' | 'raw_sql_findings_write' | 'drizzle_direct_write'
+  kind: 'drizzle_findings_write' | 'raw_sql_findings_write' | 'drizzle_direct_write' | 'raw_sql_write' | 'raw_sql_dynamic'
   method: string
   target: string
+}
+
+export interface DirectDbWriteScanOptions {
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`). */
+  moveLedger?: PathMoveLedger
+  /** Baseline overrides (hermetic tests). */
+  drizzleBaseline?: Readonly<Record<string, number>>
+  rawSqlWriteBaseline?: Readonly<Record<string, number>>
+  dynamicSqlBaseline?: Readonly<Record<string, number>>
 }
 
 export interface DirectDbWriteAuditResult {
@@ -54,9 +105,17 @@ export interface DirectDbWriteAuditResult {
   findingsWriteHits: DirectDbWriteHit[]
   directDbWriteHits: DirectDbWriteHit[]
   countsByFile: Record<string, number>
+  rawSqlWriteHits: DirectDbWriteHit[]
+  rawSqlWriteCountsByFile: Record<string, number>
+  dynamicSqlHits: DirectDbWriteHit[]
+  dynamicSqlCountsByFile: Record<string, number>
   regressions: string[]
   totalDirectWrites: number
   baselineTotal: number
+  totalRawSqlWrites: number
+  rawSqlWriteBaselineTotal: number
+  totalDynamicSqlCalls: number
+  dynamicSqlBaselineTotal: number
 }
 
 function toPosix(p: string): string {
@@ -103,14 +162,53 @@ function isDbPropertyAccess(expr: ts.Expression): boolean {
   return false
 }
 
-export function scanDirectDbWrites(rootDir: string): DirectDbWriteAuditResult {
+function rawSqlReceiverName(expr: ts.Expression): string | null {
+  let e = expr
+  while (ts.isNonNullExpression(e) || ts.isParenthesizedExpression(e)) e = e.expression
+  if (ts.isIdentifier(e)) return e.text
+  if (ts.isPropertyAccessExpression(e)) return e.name.text
+  return null
+}
+
+/** Literal SQL text of a `prepare`/`exec` argument (template substitutions blanked), or null when dynamic. */
+function literalSqlText(arg: ts.Expression): string | null {
+  if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) return arg.text
+  if (ts.isTemplateExpression(arg)) return arg.head.text + arg.templateSpans.map(span => ` ? ${span.literal.text}`).join('')
+  return null
+}
+
+/** True when any `;`-separated statement of `sql` (comments stripped) is a write/DDL statement. */
+export function isSqlWriteStatement(sql: string): boolean {
+  const stripped = sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' ')
+  return stripped
+    .split(';')
+    .map(stmt => stmt.trim())
+    .some(stmt => SQL_WRITE_STATEMENT_RE.test(stmt) || SQL_CTE_WRITE_RE.test(stmt))
+}
+
+function formatCountRegression(label: string, v: AliasedCountViolation): string {
+  const where = v.group.length === 1
+    ? v.group[0]!
+    : `ledger group [${v.group.join(', ')}] (${Object.entries(v.files).map(([f, n]) => `${f}=${n}`).join(', ')})`
+  return `${label} count regression in ${where}: got ${v.actual}, baseline max ${v.allowed}`
+}
+
+export function scanDirectDbWrites(rootDir: string, options: DirectDbWriteScanOptions = {}): DirectDbWriteAuditResult {
+  const ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  const drizzleBaseline = options.drizzleBaseline ?? BASELINE_DIRECT_DB_WRITES
+  const rawSqlWriteBaseline = options.rawSqlWriteBaseline ?? BASELINE_RAW_SQL_WRITES
+  const dynamicSqlBaseline = options.dynamicSqlBaseline ?? BASELINE_DYNAMIC_SQL_CALLS
   const files = collectServerTsFiles(rootDir)
   const findingsWriteHits: DirectDbWriteHit[] = []
   const directDbWriteHits: DirectDbWriteHit[] = []
   const countsByFile: Record<string, number> = {}
+  const rawSqlWriteHits: DirectDbWriteHit[] = []
+  const rawSqlWriteCountsByFile: Record<string, number> = {}
+  const dynamicSqlHits: DirectDbWriteHit[] = []
+  const dynamicSqlCountsByFile: Record<string, number> = {}
 
   for (const rel of files) {
-    if (STORE_OWNED_FILE_RE.test(rel)) continue
+    if (aliasMatches(rel, ledger, p => STORE_OWNED_FILE_RE.test(p))) continue
     const abs = join(rootDir, rel)
     if (!statSync(abs).isFile()) continue
     const sourceText = readFileSync(abs, 'utf8')
@@ -148,9 +246,11 @@ export function scanDirectDbWrites(rootDir: string): DirectDbWriteAuditResult {
         // 2. Raw SQL `.prepare(...)` / `.exec(...)` targeting `findings`
         if (methodName === 'prepare' || methodName === 'exec') {
           const firstArg = node.arguments[0]
+          let isFindingsWrite = false
           if (firstArg && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg) || ts.isTemplateExpression(firstArg))) {
             const sqlText = firstArg.getText(sf)
             if (RAW_SQL_FINDINGS_WRITE_RE.test(sqlText)) {
+              isFindingsWrite = true
               const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
               findingsWriteHits.push({
                 file: rel,
@@ -159,6 +259,22 @@ export function scanDirectDbWrites(rootDir: string): DirectDbWriteAuditResult {
                 method: methodName,
                 target: 'findings',
               })
+            }
+          }
+
+          // 3. Raw SQL write / dynamic-SQL calls on a raw SQLite handle (`client` / `db`).
+          const receiverName = rawSqlReceiverName(receiver)
+          if (!isFindingsWrite && firstArg && receiverName && RAW_SQL_RECEIVER_NAMES.has(receiverName)) {
+            const sql = literalSqlText(firstArg)
+            const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+            const method = `${receiverName}.${methodName}`
+            if (sql === null) {
+              dynamicSqlHits.push({ file: rel, line, kind: 'raw_sql_dynamic', method, target: '<dynamic>' })
+              dynamicSqlCountsByFile[rel] = (dynamicSqlCountsByFile[rel] ?? 0) + 1
+            } else if (isSqlWriteStatement(sql)) {
+              const target = sql.trim().split(/\s+/).slice(0, 2).join(' ').toUpperCase().slice(0, 40)
+              rawSqlWriteHits.push({ file: rel, line, kind: 'raw_sql_write', method, target })
+              rawSqlWriteCountsByFile[rel] = (rawSqlWriteCountsByFile[rel] ?? 0) + 1
             }
           }
         }
@@ -175,16 +291,17 @@ export function scanDirectDbWrites(rootDir: string): DirectDbWriteAuditResult {
     )
   }
 
-  for (const [file, count] of Object.entries(countsByFile).sort(([a], [b]) => a.localeCompare(b))) {
-    const allowed = BASELINE_DIRECT_DB_WRITES[file] ?? 0
-    if (count > allowed) {
-      regressions.push(
-        `Direct .db write count regression in ${file}: got ${count}, baseline max ${allowed}`,
-      )
-    }
+  for (const v of evaluateAliasedCountBaseline(countsByFile, drizzleBaseline, ledger)) {
+    regressions.push(formatCountRegression('Direct .db write', v))
+  }
+  for (const v of evaluateAliasedCountBaseline(rawSqlWriteCountsByFile, rawSqlWriteBaseline, ledger)) {
+    regressions.push(`${formatCountRegression('Raw SQL write (client/db.prepare|exec)', v)} — route writes through store-*.ts`)
+  }
+  for (const v of evaluateAliasedCountBaseline(dynamicSqlCountsByFile, dynamicSqlBaseline, ledger)) {
+    regressions.push(`${formatCountRegression('Dynamic (non-literal) raw SQL', v)} — use literal SQL or a store-*.ts method`)
   }
 
-  const baselineTotal = Object.values(BASELINE_DIRECT_DB_WRITES).reduce((acc, n) => acc + n, 0)
+  const sum = (rec: Readonly<Record<string, number>>) => Object.values(rec).reduce((acc, n) => acc + n, 0)
   return {
     ok: regressions.length === 0,
     rootDir,
@@ -192,9 +309,17 @@ export function scanDirectDbWrites(rootDir: string): DirectDbWriteAuditResult {
     findingsWriteHits,
     directDbWriteHits,
     countsByFile,
+    rawSqlWriteHits,
+    rawSqlWriteCountsByFile,
+    dynamicSqlHits,
+    dynamicSqlCountsByFile,
     regressions,
     totalDirectWrites: directDbWriteHits.length,
-    baselineTotal,
+    baselineTotal: sum(drizzleBaseline),
+    totalRawSqlWrites: rawSqlWriteHits.length,
+    rawSqlWriteBaselineTotal: sum(rawSqlWriteBaseline),
+    totalDynamicSqlCalls: dynamicSqlHits.length,
+    dynamicSqlBaselineTotal: sum(dynamicSqlBaseline),
   }
 }
 
@@ -202,13 +327,21 @@ function main() {
   const args = process.argv.slice(2)
   const jsonMode = args.includes('--json')
   const rootDir = resolve(fileURLToPath(new URL('..', import.meta.url)))
-  const result = scanDirectDbWrites(rootDir)
+  let result: DirectDbWriteAuditResult
+  try {
+    result = scanDirectDbWrites(rootDir)
+  } catch (err) {
+    process.stderr.write(`FAIL: direct DB writes ratchet — ${(err as Error).message}\n`)
+    process.exit(1)
+  }
   if (jsonMode) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
   } else if (result.ok) {
     process.stdout.write(
       `PASS: direct DB writes ratchet (${result.findingsWriteHits.length} direct findings writes, `
-      + `${result.totalDirectWrites}/${result.baselineTotal} legacy non-findings .db writes across `
+      + `${result.totalDirectWrites}/${result.baselineTotal} legacy non-findings .db writes, `
+      + `${result.totalRawSqlWrites}/${result.rawSqlWriteBaselineTotal} raw SQL writes, `
+      + `${result.totalDynamicSqlCalls}/${result.dynamicSqlBaselineTotal} dynamic SQL calls across `
       + `${result.filesScanned} server files)\n`,
     )
   } else {
