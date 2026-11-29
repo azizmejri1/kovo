@@ -226,24 +226,24 @@ export interface ResolvedPersonaIdentity {
   usedLabelFallback: boolean
 }
 
-let personaIdentityFallbackCount = 0
+/**
+ * Instance-scoped label-fallback diagnostic port (W4-C1: replaces the former module-level counter so
+ * independent runs/tests never share mutable kernel state). Callers own and inject the counter.
+ */
+export interface PersonaIdentityFallbackCounter { readonly count: number; record(): void }
 
-export function getPersonaIdentityFallbackCount(): number {
-  return personaIdentityFallbackCount
-}
-
-export function resetPersonaIdentityFallbackCount(): void {
-  personaIdentityFallbackCount = 0
-}
+/** `counter` / `onLabelFallback` fire once per resolution that derived a role or tenant from the legacy label. */
+export interface ResolvePersonaIdentityOptions { readonly counter?: PersonaIdentityFallbackCounter; readonly onLabelFallback?: () => void }
 
 /**
  * Single authoritative persona identity resolver (R2-17 / cq-10 Stage 1).
  * Typed `tenantRef` and `privilege` take precedence over `roleLabel`. When either typed
- * field is absent, falls back to `parseRoleLabel(roleLabel)` and increments the structured
- * fallback counter only if a non-null role or tenant was actually derived from the label.
+ * field is absent, falls back to `parseRoleLabel(roleLabel)` and reports `usedLabelFallback: true`
+ * (plus the injected `options.counter` / `options.onLabelFallback` diagnostics) only if a non-null
+ * role or tenant was actually derived from the label.
  * Fails closed (`privilege: null, tenant: null`) when both typed fields and label are empty.
  */
-export function resolvePersonaIdentity(input: PersonaIdentityInput | null | undefined): ResolvedPersonaIdentity {
+export function resolvePersonaIdentity(input: PersonaIdentityInput | null | undefined, options: ResolvePersonaIdentityOptions = {}): ResolvedPersonaIdentity {
   const typedPrivilege = normalizeRole(input?.privilege ?? null)
   const rawTypedTenant = typeof input?.tenantRef === 'string' ? input.tenantRef.trim().toLowerCase() : ''
   const typedTenant = rawTypedTenant.length > 0 ? rawTypedTenant : null
@@ -283,7 +283,8 @@ export function resolvePersonaIdentity(input: PersonaIdentityInput | null | unde
   const usedLabelFallback = usedPrivilegeFallback || usedTenantFallback
 
   if (usedLabelFallback) {
-    personaIdentityFallbackCount += 1
+    options.counter?.record()
+    options.onLabelFallback?.()
   }
 
   const tenants = tenant === null
@@ -555,8 +556,8 @@ export interface ImpactAssessment {
   evidence?: Record<string, unknown>
 }
 
-const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-const READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const READ_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 export function isMutatingMethod(method: string | null | undefined): boolean {
   return MUTATING_METHODS.has((method ?? '').toUpperCase())
@@ -1299,9 +1300,8 @@ export function isObjectScopedRequest(
     if (typeof body.query === 'string') {
       if (GRAPHQL_INLINE_OBJECT_ARG_RE.test(body.query)) return true
       if (vars) {
-        GRAPHQL_VAR_OBJECT_ARG_RE.lastIndex = 0
-        let match: RegExpExecArray | null
-        while ((match = GRAPHQL_VAR_OBJECT_ARG_RE.exec(body.query)) !== null) {
+        // `matchAll` iterates a clone, so the module-level /g regex's `lastIndex` is never mutated.
+        for (const match of body.query.matchAll(GRAPHQL_VAR_OBJECT_ARG_RE)) {
           if (hasNonEmptyScalar(vars[match[1]!])) return true
         }
       }
@@ -2338,7 +2338,7 @@ function requestJsonKeySignature(step: Pick<ImpactStep, 'requestJson'>): string 
   return Object.keys(step.requestJson as Record<string, unknown>).sort().join(',')
 }
 
-const REFUSAL_CONTROL_STATUSES = new Set([403, 409, 422, 429])
+const REFUSAL_CONTROL_STATUSES: ReadonlySet<number> = new Set([403, 409, 422, 429])
 
 /**
  * Shared refusal/bound control gate for repeated business-logic transitions (`R4-C-4`).
@@ -4403,7 +4403,7 @@ function boundarySignalOf(step: ImpactStep, successFamilies: ReadonlySet<string>
 }
 
 const boundaryNoiseKeyRe = /^(?:_|cb|nonce|ts|timestamp|time|request_?id|trace_?id|correlation_?id|cache_?buster)$/i
-const boundaryVolatileHeaders = new Set([
+const boundaryVolatileHeaders: ReadonlySet<string> = new Set([
   ...booleanVolatileHeaders, 'content-length', 'accept-encoding', 'connection',
 ])
 

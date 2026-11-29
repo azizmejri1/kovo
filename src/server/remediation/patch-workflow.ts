@@ -1,8 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
-  closeSync, constants as fsConstants, cpSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync,
-} from 'node:fs'
+  closeSync, constants as fsConstants, cpSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { extname, join, relative, resolve } from 'node:path'
@@ -28,6 +27,7 @@ import { providerOptionsFor } from '../provider-runtime-policy.ts'
 import { providerPool, type TelemetryCallback, type UsageCallback } from '../provider.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { retestReplaySpec } from '../replay-verifier.ts'
+import { withConfinedPolicyJudgeRepoLoader } from '../verify/policy-loader.ts'
 import { assessRetestHealth, type RetestArmObservation } from '../retest-health.ts'
 import type { ScopedBrowser } from '../scoped-browser.ts'
 import type { BrokerExchange } from '../store-session.ts'
@@ -3617,7 +3617,7 @@ export async function retestCompositeChainPatch(params: RetestCompositeChainPara
   )
 
   let effectiveRunner = params.runner
-  let effectiveVerifyOptions = params.verifyOptions
+  let effectiveVerifyOptions = params.verifyOptions?.policyJudge ? { ...params.verifyOptions, policyJudge: withConfinedPolicyJudgeRepoLoader(params.verifyOptions.policyJudge) } : params.verifyOptions
   if (!effectiveRunner) {
     if (!params.brokerContext) {
       return finalize(receipt.chainId, receipt.terminalVulnClass, receipt.terminalImpact.terminalHopId, 'inconclusive', 'Composite patch retest inconclusive: missing replay runner or brokerContext.')
@@ -3627,7 +3627,7 @@ export async function retestCompositeChainPatch(params: RetestCompositeChainPara
     const grantVerifyOpts = buildCompositeVerifyOptionsFromGrant(params.brokerContext.grant)
     effectiveVerifyOptions = {
       ...(grantVerifyOpts ?? {}),
-      ...(params.verifyOptions ?? {}),
+      ...(effectiveVerifyOptions ?? {}),
       signingKey: ephemeralSigningKey,
     }
   } else if (params.brokerContext && !effectiveVerifyOptions) {

@@ -35,11 +35,11 @@ import { HostFactLog } from '../src/server/host-fact-log.ts'
 import {
   actorFromPersona,
   assessImpactEvidence,
-  getPersonaIdentityFallbackCount,
-  resetPersonaIdentityFallbackCount,
   resolvePersonaIdentity,
   type ImpactStep,
   type PersonaCredentialSource,
+  type PersonaIdentityFallbackCounter,
+  type PersonaIdentityInput,
 } from '../src/server/oracle-invariants.ts'
 import {
   createBrowserSessionPersona,
@@ -57,6 +57,24 @@ import { makeLabGrant } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
+
+/** W4-C1: per-test label-fallback counter injected into `resolvePersonaIdentity` (no global kernel state). */
+function makeFallbackCounter(): PersonaIdentityFallbackCounter {
+  let count = 0
+  return { get count() { return count }, record() { count += 1 } }
+}
+
+/** Count label fallbacks the single authoritative resolver records for the given typed/label persona inputs. */
+function countLabelFallbacks(inputs: readonly (PersonaIdentityInput | null | undefined)[]): number {
+  const counter = makeFallbackCounter()
+  for (const input of inputs) resolvePersonaIdentity(input, { counter })
+  return counter.count
+}
+
+/** Resolver input carried by a host-signed transcript entry's typed actor metadata. */
+const entryIdentityInput = (e: Pick<HostTranscriptEntry, 'actorRoleLabel' | 'actorTenant' | 'actorPrivilege'>): PersonaIdentityInput => ({
+  roleLabel: e.actorRoleLabel ?? null, tenantRef: e.actorTenant ?? null, privilege: e.actorPrivilege ?? null,
+})
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
@@ -233,15 +251,15 @@ test('R2-17: schema v12 migration adds tenant_ref & privilege, verifies schema, 
 })
 
 test('R2-17: resolvePersonaIdentity enforces typed precedence, owner->owner, fail-closed empty, and counted fallbacks', () => {
-  resetPersonaIdentityFallbackCount()
-  assert.equal(getPersonaIdentityFallbackCount(), 0)
+  const counter = makeFallbackCounter()
+  assert.equal(counter.count, 0)
 
   // Typed fields beat opaque label with 0 fallbacks.
   const typedOpaque = resolvePersonaIdentity({
     roleLabel: 'User A',
     tenantRef: 'org_a',
     privilege: 'member',
-  })
+  }, { counter })
   assert.deepEqual(typedOpaque, {
     privilege: 'member',
     role: 'member',
@@ -250,35 +268,35 @@ test('R2-17: resolvePersonaIdentity enforces typed precedence, owner->owner, fai
     source: 'typed',
     usedLabelFallback: false,
   })
-  assert.equal(getPersonaIdentityFallbackCount(), 0)
+  assert.equal(counter.count, 0)
 
   // Typed fields override contradictory roleLabel with 0 fallbacks.
   const typedOverride = resolvePersonaIdentity({
     roleLabel: 'admin (evil)',
     tenantRef: 'Org_A',
     privilege: 'viewer',
-  })
+  }, { counter })
   assert.equal(typedOverride.privilege, 'viewer')
   assert.equal(typedOverride.tenant, 'org_a')
   assert.deepEqual(typedOverride.tenants, ['org_a'])
   assert.equal(typedOverride.usedLabelFallback, false)
-  assert.equal(getPersonaIdentityFallbackCount(), 0)
+  assert.equal(counter.count, 0)
 
   // Single-tenant typed persona with opaque label has 0 fallbacks.
   const singleTenantTyped = resolvePersonaIdentity({
     roleLabel: 'Account 1',
     tenantRef: null,
     privilege: 'owner',
-  })
+  }, { counter })
   assert.equal(singleTenantTyped.privilege, 'owner')
   assert.equal(singleTenantTyped.tenant, null)
   assert.equal(singleTenantTyped.source, 'typed')
   assert.equal(singleTenantTyped.usedLabelFallback, false)
-  assert.equal(getPersonaIdentityFallbackCount(), 0)
+  assert.equal(counter.count, 0)
 
   // Empty / opaque-without-typed inputs fail closed (NEVER invent 'member') and do not count as fallback.
   for (const emptyInput of [null, undefined, {}, { roleLabel: '' }, { roleLabel: 'Account Alpha' }]) {
-    const res = resolvePersonaIdentity(emptyInput)
+    const res = resolvePersonaIdentity(emptyInput, { counter })
     assert.equal(res.privilege, null)
     assert.equal(res.role, null)
     assert.equal(res.tenant, null)
@@ -286,28 +304,28 @@ test('R2-17: resolvePersonaIdentity enforces typed precedence, owner->owner, fai
     assert.equal(res.source, 'empty')
     assert.equal(res.usedLabelFallback, false)
   }
-  assert.equal(getPersonaIdentityFallbackCount(), 0)
+  assert.equal(counter.count, 0)
 
   // Legacy untyped label 'owner (acme)' resolves to privilege='owner', tenant='acme' and increments counter.
-  const ownerFallback = resolvePersonaIdentity({ roleLabel: 'owner (acme)' })
+  const ownerFallback = resolvePersonaIdentity({ roleLabel: 'owner (acme)' }, { counter })
   assert.equal(ownerFallback.privilege, 'owner')
   assert.equal(ownerFallback.role, 'owner')
   assert.equal(ownerFallback.tenant, 'acme')
   assert.equal(ownerFallback.source, 'label_fallback')
   assert.equal(ownerFallback.usedLabelFallback, true)
-  assert.equal(getPersonaIdentityFallbackCount(), 1)
+  assert.equal(counter.count, 1)
 
   // Multi-tenant bracket label with typed primary keeps secondary memberships without counting a fallback.
   const multiTenantTyped = resolvePersonaIdentity({
     roleLabel: 'admin [slug=acme; memberships=admin:org_a,viewer:org_b] (org_a)',
     tenantRef: 'org_a',
     privilege: 'admin',
-  })
+  }, { counter })
   assert.equal(multiTenantTyped.privilege, 'admin')
   assert.equal(multiTenantTyped.tenant, 'org_a')
   assert.deepEqual(multiTenantTyped.tenants, ['org_a', 'org_b'])
   assert.equal(multiTenantTyped.usedLabelFallback, false)
-  assert.equal(getPersonaIdentityFallbackCount(), 1)
+  assert.equal(counter.count, 1)
 })
 
 test('R2-17: opaque-label ablation produces identical cross-tenant authz confirmation with 0 label fallbacks', () => {
@@ -339,7 +357,6 @@ test('R2-17: opaque-label ablation produces identical cross-tenant authz confirm
   }
 
   // 1. Baseline: label-shaped personas ('member (acme)' / 'member (beta)').
-  resetPersonaIdentityFallbackCount()
   const labelShapedPersonas: PersonaCredentialSource[] = [
     { handle: 'acct_a', roleLabel: 'member (acme)', authKind: 'bearer' },
     { handle: 'acct_b', roleLabel: 'member (beta)', authKind: 'bearer' },
@@ -348,12 +365,11 @@ test('R2-17: opaque-label ablation produces identical cross-tenant authz confirm
     impactClass: 'authorization',
     steps: buildAuthzSteps(labelShapedPersonas),
   })
-  const labelFallbacks = getPersonaIdentityFallbackCount()
+  const labelFallbacks = countLabelFallbacks(labelShapedPersonas)
   assert.equal(labelResult.satisfied, true, 'label-shaped cross-tenant BOLA should confirm')
   assert.equal(labelFallbacks, 2, 'untyped label-shaped personas must record 2 label fallbacks')
 
   // 2. Opaque-label ablation: UI-style labels ('User A' / 'User B') + typed fields.
-  resetPersonaIdentityFallbackCount()
   const opaqueTypedPersonas: PersonaCredentialSource[] = [
     { handle: 'acct_a', roleLabel: 'User A', tenantRef: 'acme', privilege: 'member', authKind: 'bearer' },
     { handle: 'acct_b', roleLabel: 'User B', tenantRef: 'beta', privilege: 'member', authKind: 'bearer' },
@@ -363,7 +379,7 @@ test('R2-17: opaque-label ablation produces identical cross-tenant authz confirm
     steps: buildAuthzSteps(opaqueTypedPersonas),
   })
   assert.equal(
-    getPersonaIdentityFallbackCount(),
+    countLabelFallbacks(opaqueTypedPersonas),
     0,
     'opaque-label personas with typed tenantRef & privilege must incur ZERO label fallbacks',
   )
@@ -371,7 +387,6 @@ test('R2-17: opaque-label ablation produces identical cross-tenant authz confirm
   assert.equal(opaqueTypedResult.reason, labelResult.reason)
 
   // 3. Control: opaque-label personas WITHOUT typed fields fail closed (never invent tenant/role).
-  resetPersonaIdentityFallbackCount()
   const opaqueUntypedPersonas: PersonaCredentialSource[] = [
     { handle: 'acct_a', roleLabel: 'Account A', authKind: 'bearer' },
     { handle: 'acct_b', roleLabel: 'Account B', authKind: 'bearer' },
@@ -389,7 +404,6 @@ test('R2-17: opaque-label ablation produces identical cross-tenant authz confirm
   assert.equal(opaqueUntypedResult.satisfied, false, 'untyped opaque personas without tenant/role must fail closed')
 
   // 4. Deterministic engine & floorActorFor preserve 'owner' privilege and typed tenant with 0 fallbacks.
-  resetPersonaIdentityFallbackCount()
   const enginePersonas: EnginePersona[] = [
     { handle: 'acct_owner', roleLabel: 'Account One', privilege: 'owner', tenant: 'acme' },
     { handle: 'acct_viewer', roleLabel: 'Account Two', privilege: 'viewer', tenant: 'acme' },
@@ -403,7 +417,7 @@ test('R2-17: opaque-label ablation produces identical cross-tenant authz confirm
   const floorActor = floorActorFor('acct_owner', enginePersonas)
   assert.equal(floorActor.role, 'owner')
   assert.equal(floorActor.tenant, 'acme')
-  assert.equal(getPersonaIdentityFallbackCount(), 0)
+  assert.equal(countLabelFallbacks(enginePersonas.map(p => ({ roleLabel: p.roleLabel, privilege: p.privilege ?? null, tenantRef: p.tenant ?? null }))), 0)
 })
 
 test('R2-17: static & CLI guards confirm single resolver wiring across floor lane, patch workflow, UI, and bench writers', t => {
@@ -601,7 +615,6 @@ test('R3-19: VerifyRpcServer stamps host-signed actorTenant & actorPrivilege str
   await rpc.start()
   t.after(async () => { await rpc.close() })
 
-  resetPersonaIdentityFallbackCount()
   // Attempt to spoof worker-supplied actorTenant/actorPrivilege/actorRoleLabel — host MUST ignore worker input!
   const ctlEntitled = await sendRpc(rpc, 'http', {
     origin, method: 'GET', pathAndQuery: '/api/invoices/inv-99', persona: 'acct_alpha', arm: 'control',
@@ -666,7 +679,7 @@ test('R3-19: VerifyRpcServer stamps host-signed actorTenant & actorPrivilege str
     usedLabelFallback: false,
   })
   assert.equal(
-    getPersonaIdentityFallbackCount(),
+    countLabelFallbacks(hostTranscript.entries!.map(entryIdentityInput)),
     0,
     'end-to-end opaque-label typed kernel path must incur ZERO label fallbacks',
   )
@@ -674,17 +687,15 @@ test('R3-19: VerifyRpcServer stamps host-signed actorTenant & actorPrivilege str
 
 test('R3-19: floorActorFor removes legacy-mock shim, legacy untyped fallback stays counted, and composite/hydrate honor typed meta', () => {
   // 1. floorActorFor: typed privilege always beats contradictory roleLabel (legacy-mock shim removed).
-  resetPersonaIdentityFallbackCount()
   const contradictory: EnginePersona[] = [
     { handle: 'acct_x', roleLabel: 'owner@acme', privilege: 'member' },
   ]
   const actor = floorActorFor('acct_x', contradictory)
   assert.equal(actor.role, 'member', 'typed privilege=member must NOT be overridden by owner@... label')
   assert.equal(actor.tenant, 'acme', 'missing typed tenant still falls back via counted resolver')
-  assert.equal(getPersonaIdentityFallbackCount(), 1)
+  assert.equal(countLabelFallbacks(contradictory.map(p => ({ roleLabel: p.roleLabel, privilege: p.privilege ?? null, tenantRef: p.tenant ?? null }))), 1)
 
   // 2. HostFactLog + verify-claims preserve counted label fallback when typed tenant/privilege are absent.
-  resetPersonaIdentityFallbackCount()
   const store = new TranscriptStore(Buffer.alloc(32, 9))
   const legacyRec = store.record({
     op: 'http',
@@ -715,10 +726,9 @@ test('R3-19: floorActorFor removes legacy-mock shim, legacy untyped fallback sta
   const legacyFact = legacyLog.getExchange(legacyRec.exchangeId)!
   assert.equal(legacyFact.actorRole, 'owner')
   assert.equal(legacyFact.actorTenant, 'legacy-org')
-  assert.ok(getPersonaIdentityFallbackCount() >= 1, 'legacy untyped label fallback must be counted')
+  assert.ok(countLabelFallbacks([{ roleLabel: legacyRec.request?.actorRoleLabel ?? null }]) >= 1, 'legacy untyped label fallback must be counted')
 
   // 3. Composite + v8-oracle-hydrate use host-signed actorTenant & actorPrivilege with 0 fallbacks on opaque labels.
-  resetPersonaIdentityFallbackCount()
   const signingKey = 'r3-19-composite-key-1234567890'
   const mkEntry = (partial: Omit<HostTranscriptEntry, 'hostSignature'>): HostTranscriptEntry => ({
     ...partial,
@@ -790,7 +800,7 @@ test('R3-19: floorActorFor removes legacy-mock shim, legacy untyped fallback sta
     'sig-fallback',
   )
   assert.deepEqual(hydrated.actor, { actorId: 'acct_a', rolesByTenant: { org_a: 'member' } })
-  assert.equal(getPersonaIdentityFallbackCount(), 0, 'opaque-label typed composite + hydration must incur ZERO fallbacks')
+  assert.equal(countLabelFallbacks(entries.map(entryIdentityInput)), 0, 'opaque-label typed composite + hydration must incur ZERO fallbacks')
 })
 
 test('R3-19: benchmark-realistic --opaque-labels flag generates opaque UI labels with typed metadata and stamps ledger/effectiveConfig', t => {
@@ -872,7 +882,6 @@ test('R3-19: benchmark-realistic --opaque-labels flag generates opaque UI labels
 
 test('R3-19c: buildCompositeVerifyOptionsFromGrant and syncVerifyArtifactsToLedger honor typed metadata with 0 fallbacks and no default_tenant collapse', t => {
   // 1. buildCompositeVerifyOptionsFromGrant: opaque UI labels + typed privilege/tenantRef incur 0 label fallbacks.
-  resetPersonaIdentityFallbackCount()
   const origin = 'https://app.example.test'
   const typedPersonas: NonNullable<Grant['personas']> = new Map([
     ['acct_member', { id: 'p1', handle: 'acct_member', roleLabel: 'Account 1', tenantRef: 'acme', privilege: 'member', originAllowlist: [origin], authKind: 'bearer', headerName: 'authorization', secret: 'tok-1', canaryMarkers: [] }],
@@ -888,7 +897,7 @@ test('R3-19c: buildCompositeVerifyOptionsFromGrant and syncVerifyArtifactsToLedg
     new Set(derivedTyped.forbiddenShortcutPersonas),
     new Set(['acct_owner', 'acct_admin', 'acct_contradict', 'acct_mystery']),
   )
-  assert.equal(getPersonaIdentityFallbackCount(), 0, 'typed + opaque-untyped grant derivation must incur 0 fallbacks')
+  assert.equal(countLabelFallbacks([...typedPersonas.values()]), 0, 'typed + opaque-untyped grant derivation must incur 0 fallbacks')
 
   // Legacy untyped label still works via counted fallback inside resolvePersonaIdentity.
   const legacyPersonas: NonNullable<Grant['personas']> = new Map([
@@ -896,14 +905,13 @@ test('R3-19c: buildCompositeVerifyOptionsFromGrant and syncVerifyArtifactsToLedg
   ])
   const derivedLegacy = buildCompositeVerifyOptionsFromGrant({ personas: legacyPersonas })!
   assert.deepEqual(derivedLegacy.attackerPersonas, ['legacy_m'])
-  assert.equal(getPersonaIdentityFallbackCount(), 1, 'legacy untyped label must increment fallback counter')
+  assert.equal(countLabelFallbacks([...typedPersonas.values(), ...legacyPersonas.values()]), 1, 'legacy untyped label must increment fallback counter')
 
   // 2. syncVerifyArtifactsToLedger: typed host-signed metadata populates exact tenantScope with 0 fallbacks;
   //    unscoped opaque personas persist 'unscoped_hypothesis' (never 'default_tenant') and omit actorContext.tenantScope.
   const ledger = new CapabilityLedger(':memory:', { runId: 'r3-19c-ledger-run' })
   t.after(() => ledger.close())
 
-  resetPersonaIdentityFallbackCount()
   const signingKey = 'r3-19c-ledger-signing-key-123456'
   const mkSigned = (partial: Omit<HostTranscriptEntry, 'hostSignature'>): HostTranscriptEntry => ({
     ...partial,
@@ -1029,7 +1037,7 @@ test('R3-19c: buildCompositeVerifyOptionsFromGrant and syncVerifyArtifactsToLedg
   }
 
   syncVerifyArtifactsToLedger({ ledger, proof: typedProof, defaultOrigin: origin, defaultPersona: 'acct_member' })
-  assert.equal(getPersonaIdentityFallbackCount(), 0, 'typed host-signed ledger sync must incur 0 label fallbacks')
+  assert.equal(countLabelFallbacks([h1Entry, h2Entry].map(entryIdentityInput)), 0, 'typed host-signed ledger sync must incur 0 label fallbacks')
   assert.equal(ledger.getCapability('cap:hop_h1:exp_tok')?.tenantScope, 'acme')
   assert.equal(ledger.getCapability('cap:hop_h2:unscoped_tok')?.tenantScope, 'unscoped_hypothesis')
   for (const node of ledger.listCapabilities()) {
@@ -1071,5 +1079,5 @@ test('R3-19c: buildCompositeVerifyOptionsFromGrant and syncVerifyArtifactsToLedg
   }
   syncVerifyArtifactsToLedger({ ledger, proof: legacyProof, defaultOrigin: origin, defaultPersona: 'legacy_u' })
   assert.equal(ledger.getCapability('cap:hop_h9:legacy_tok')?.tenantScope, 'legacy-org')
-  assert.ok(getPersonaIdentityFallbackCount() >= 1, 'legacy untyped ledger sync must increment fallback counter')
+  assert.ok(countLabelFallbacks(legacyProof.transcriptRecords.map(r => ({ roleLabel: r.request?.actorRoleLabel ?? null }))) >= 1, 'legacy untyped ledger sync must increment fallback counter')
 })

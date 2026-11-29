@@ -15,7 +15,7 @@ import {
 import { purgeExpiredArtifacts } from './storage/artifact-ttl.ts'
 import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './storage/artifact-ttl.ts'
 import { CapabilityLedger, initCapabilityLedgerSchema, type CapabilityLedgerOptions } from './capability-ledger.ts'
-import { SqliteNonceLedgerPersistence } from './nonce-ledger.ts'
+import { SqliteNonceLedgerPersistence } from './storage/repos/nonces.ts'
 import { validateCitingColumnsAgainstTables } from './evidence-citations.ts'
 import { FindingCodec } from './finding-codec.ts'
 import { cancelOobDrainForRun, isDeletedRunRaceError, isOobDrainActive } from './oob-drain.ts'

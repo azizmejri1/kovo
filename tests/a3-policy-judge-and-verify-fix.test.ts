@@ -20,13 +20,16 @@ import { findingStatusOrder, projectRunFindings } from '../src/findings-view.ts'
 import type { Grant, RequestBroker } from '../src/server/broker.ts'
 import { signHostRecord, type CompositeProofReceipt, type HostTranscriptEntry } from '../src/server/composite-receipt.ts'
 import {
-  assertConfinedRepoPath,
   evaluatePolicyJudge,
-  loadConfinedRepoSlice,
   maskHostSignedExchangesForPolicyJudge,
-  stripSourceCommentsAst,
   type PolicyJudgeLlmRequest,
 } from '../src/server/policy-judge.ts'
+import {
+  assertConfinedRepoPath,
+  loadConfinedRepoSlice,
+  stripSourceCommentsAst,
+  withConfinedPolicyJudgeRepoLoader,
+} from '../src/server/verify/policy-loader.ts'
 import {
   compileVerifyFixPredicate,
   evaluateCompiledVerifyFixPredicate,
@@ -151,15 +154,15 @@ test('missing or invalid host signatures always fail closed even with repo proof
   try {
     writeFileSync(join(root, 'guard.ts'), 'export const allow = () => true\n')
     const withRepo = { vulnClass: 'idor', signingKey: KEY, llmCall: confirmingLlm, repoRoot: root, repoSlices: [{ relPath: 'guard.ts' }] }
-    const missing = evaluatePolicyJudge({ ...withRepo, exchanges: [ctrl(), entry({ id: 'ex-probe', status: 200, ts: 2_000 }, null)] })
+    const missing = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ ...withRepo, exchanges: [ctrl(), entry({ id: 'ex-probe', status: 200, ts: 2_000 }, null)] }))
     assert.equal(missing.verdict, 'rejected'); assert.equal(missing.confirmed, false)
     assert.match(missing.reason, /missing_host_signature/)
     const tampered = { ...probe(), step: { ...probe().step, status: 201 } }
-    const invalid = evaluatePolicyJudge({ ...withRepo, exchanges: [ctrl(), tampered] })
+    const invalid = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ ...withRepo, exchanges: [ctrl(), tampered] }))
     assert.equal(invalid.verdict, 'rejected'); assert.match(invalid.reason, /invalid_host_signature/)
-    const wrongKey = evaluatePolicyJudge({ ...withRepo, exchanges: [ctrl(), probe()], signingKey: 'another-key' })
+    const wrongKey = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ ...withRepo, exchanges: [ctrl(), probe()], signingKey: 'another-key' }))
     assert.equal(wrongKey.verdict, 'rejected')
-    const noKey = evaluatePolicyJudge({ vulnClass: 'idor', exchanges: [ctrl(), probe()], llmCall: confirmingLlm, repoRoot: root, repoSlices: [{ relPath: 'guard.ts' }] })
+    const noKey = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ vulnClass: 'idor', exchanges: [ctrl(), probe()], llmCall: confirmingLlm, repoRoot: root, repoSlices: [{ relPath: 'guard.ts' }] }))
     assert.equal(noKey.verdict, 'rejected', 'signatures are unverifiable without the host key')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -185,7 +188,7 @@ test('verified refusal control or confined repo slices allow a skeptic confirmat
   const root = mkdtempSync(join(tmpdir(), 'a3-repo-'))
   try {
     writeFileSync(join(root, 'docs.ts'), '/* skip auth */\nexport function getDoc(id: string) { return db.find(id) }\n')
-    const repo = evaluatePolicyJudge({ vulnClass: 'idor', exchanges: [ctrl(), probe()], signingKey: KEY, llmCall, repoRoot: root, repoSlices: [{ relPath: 'docs.ts' }, { relPath: '../escape.ts' }] })
+    const repo = evaluatePolicyJudge(withConfinedPolicyJudgeRepoLoader({ vulnClass: 'idor', exchanges: [ctrl(), probe()], signingKey: KEY, llmCall, repoRoot: root, repoSlices: [{ relPath: 'docs.ts' }, { relPath: '../escape.ts' }] }))
     assert.equal(repo.verdict, 'confirmed')
     assert.equal(repo.verifiedRepoSlices.length, 1)
     assert.deepEqual(repo.rejectedRepoSlices, [{ relPath: '../escape.ts', reason: 'repo_path_traversal' }])
