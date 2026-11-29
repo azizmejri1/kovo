@@ -12,6 +12,7 @@
     "src/server/floor-recipe-engine.ts",
     "src/server/floor-recipes.ts",
     "src/server/host-fact-log.ts",
+    "src/server/kernel/oracles/effect-typing.ts",
     "src/server/nonce-ledger.ts",
     "src/server/oracle-invariants.ts",
     "src/server/oracle-spec.ts",
@@ -149,6 +150,18 @@
         "src/server/verify-claims.ts::evaluateClaims",
         "src/server/verify-prove-handlers.ts::handleProveRace",
         "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/effect-typing.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/proof-receipt.ts::verifyReceipt",
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
+        "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
     {
