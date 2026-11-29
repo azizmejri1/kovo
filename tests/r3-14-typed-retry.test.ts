@@ -81,6 +81,7 @@ import {
   VERIFY_RPC_TOKEN_NAME,
 } from '../src/server/verify-rpc.ts'
 import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
@@ -1036,7 +1037,8 @@ test('R3-14.6: AST guard bans prose regexes in decision modules, bans wallClockE
   assert.deepEqual(duplicateWorkerMaps, [], 'exec-worker-runner.ts must delegate retry state to RetryGovernor')
 
   // 4. exec-recon-planner.ts must have ZERO local retryCountsByRun map.
-  const plannerSf = parseAst('src/server/exec-recon-planner.ts')
+  // W3-B move (scripts/path-moves.json): legacy `src/server/exec-recon-planner.ts` is a pure shim.
+  const plannerSf = parseAst(resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(resolve('.'))))
   const duplicatePlannerMaps: string[] = []
   const visitPlanner = (node: ts.Node) => {
     if (ts.isPropertyDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'retryCountsByRun') {

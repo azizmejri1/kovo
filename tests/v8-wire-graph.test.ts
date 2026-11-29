@@ -57,6 +57,7 @@ import {
 import { ProbePlanRegistry } from '../src/server/probe-plan.ts'
 import { extractProgramGraph } from '../src/server/program-graph.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..')
 const ORIGIN_APP = 'https://app.wire-synth.invalid'
@@ -208,7 +209,8 @@ describe('v8 M0/M2/M3 Graph & Orchestrator Wiring', () => {
       'src/server/exec-recon-planner.ts',
       'src/server/exec-dispatch.ts',
     ]) {
-      const text = readFileSync(join(repoRoot, rel), 'utf8').toLowerCase()
+      // W3-B: read the canonical module through the move ledger (legacy paths are pure shims).
+      const text = readFileSync(join(repoRoot, resolveCanonicalPath(rel, loadRepoMoveLedger(repoRoot))), 'utf8').toLowerCase()
       for (const token of forbidden) {
         assert.equal(text.includes(token.toLowerCase()), false, `${rel} must not contain benchmark literal '${token}'`)
       }

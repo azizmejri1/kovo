@@ -77,7 +77,7 @@ import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-al
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SESSION_SRC_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT)))
 const PROMPTS_SRC_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
-const PLANNER_SRC_PATH = join(REPO_ROOT, 'src/server/exec-recon-planner.ts')
+const PLANNER_SRC_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(REPO_ROOT)))
 
 function extractDefineToolNames(sourcePath: string): string[] {
   const src = readFileSync(sourcePath, 'utf8')
