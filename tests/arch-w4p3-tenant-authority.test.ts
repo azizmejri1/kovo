@@ -28,7 +28,8 @@ import {
 } from '../src/server/composite-receipt.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import '../src/server/terminal-oracle-registry.ts'
-import { hasAuthorityInTenant, isPrivilegedActorOrRole } from '../src/server/v8-oracle-hydrate.ts'
+import { buildCompositeVerifyOptionsFromGrant } from '../src/server/agent-script-proof.ts'
+import { hasAuthorityInTenant, isPrivilegedActorOrRole, mergePersonaRoleLabel } from '../src/server/v8-oracle-hydrate.ts'
 
 const ORIGIN = 'https://api.example.test'
 const SIGNING_KEY = 'arch-w4p3-tenant-authority-test-signing-key-0123456789'
@@ -273,4 +274,130 @@ test('@kernel W4-P3 Case D (soundness): dual-tenant browser trace is forbidden w
   }
   const ok = run('d-foreign', '/api/v1/orgs/org_b/exports/data', { tenantId: 'org_b', rows: [{ id: 'r2', amountCents: 20 }] })
   assert.equal(ok.confirmed, true, `dual-tenant browser trace into non-admin org_b must confirm, got: ${ok.reason}`)
+})
+
+// ============================================================================
+// 3. R3-05 cross-family review hardening regressions (google-gemini/gemini-4-neon)
+// ============================================================================
+
+test('@kernel W4-P3 R3-05 hardening: malformed/URL-encoded targetTenant, unknown role slots, unscoped admin, and merged multi-block memberships fail closed', () => {
+  const label = 'admin@org_a, member@org_b'
+  // Path/query/fragment/malformed-% noise must normalize to null -> unknown_tenant_conservative (fail closed).
+  for (const noisy of ['org_a?x=1', 'org_a/exports', 'org_a#frag', 'org a', '%ZZ']) {
+    const res = auth(label, noisy, 'admin')
+    assert.equal(res.authorized, true, `noisy target ${noisy} must fail closed`)
+    assert.equal(res.scope, 'unknown_tenant_conservative', `noisy target ${noisy} scope`)
+  }
+  // URL-encoded admin tenant decodes and matches adminTenants -> target_tenant.
+  assert.deepEqual(auth(label, '%6f%72%67%5f%61', 'admin'), { authorized: true, scope: 'target_tenant', role: 'admin', matchedTenant: 'org_a' })
+
+  // Unknown role words inside role@tenant, role (tenant), or [memberships=...] must fail closed even when role is null or beside mixed memberships.
+  assert.equal(auth('director@org_b', 'org_b', null, 'u1').authorized, true)
+  assert.equal(auth('custom_priv_role (t1)', 't2', null, 'u1').authorized, true)
+  assert.equal(auth('admin@org_a, director@org_b, member@org_c', 'org_b', 'admin').authorized, true)
+  assert.equal(auth('admin [memberships=admin:org_a,approver:org_b,viewer:org_c] (org_a)', 'org_b', 'admin').authorized, true)
+  // Global platform/sys/global admin inside [memberships=...] stays global.
+  assert.equal(auth('member [memberships=platform_admin:org_a,member:org_b] (org_b)', 'org_b', 'member').authorized, true)
+
+  // Unscoped admin beside mixed memberships is global (never downgraded to mixed).
+  assert.equal(auth('admin, admin@org_a, member@org_b', 'org_b', 'admin').authorized, true)
+  // Unbracketed memberships=... keeps clean mixed semantics.
+  assert.equal(auth('memberships=admin:org_a,viewer:org_b', 'org_b', null).authorized, false)
+  assert.equal(auth('memberships=admin:org_a,viewer:org_b', 'org_a', null).authorized, true)
+
+  // Merged double [memberships=...] blocks must not drop admin membership from the second block.
+  const merged = mergePersonaRoleLabel(
+    { dual_user: 'member [memberships=member:org_b,viewer:org_c] (org_b)' },
+    'dual_user',
+    'member [memberships=admin:org_a,member:org_b] (org_b)',
+  )
+  assert.deepEqual(auth(merged, 'org_a', 'member'), { authorized: true, scope: 'target_tenant', role: 'admin', matchedTenant: 'org_a' })
+  assert.equal(auth(merged, null, 'member').authorized, true)
+  assert.equal(auth(merged, 'org_b', 'member').authorized, false)
+})
+
+test('@kernel W4-P3 R3-05 hardening: extended dual roles never leak into attackerPersonas via buildCompositeVerifyOptionsFromGrant', () => {
+  for (const lbl of ['org_admin@org_a, member@org_b', 'manager@org_a, viewer@org_b', 'staff@org_a, member@org_b', 'admin@org_a, developer@org_b']) {
+    assert.equal(isPrivilegedActorOrRole('ext_dual', 'admin', lbl), true, `${lbl} must fail closed in static wrapper`)
+    const opts = buildCompositeVerifyOptionsFromGrant({
+      personas: new Map([['ext_dual', { id: 'p1', handle: 'ext_dual', roleLabel: lbl, tenantRef: 'org_a', privilege: 'admin' } as never]]),
+    })
+    assert.deepEqual(opts?.attackerPersonas ?? [], [], `${lbl} must never be classified as an unconditional attackerPersona`)
+    assert.ok(opts?.forbiddenShortcutPersonas?.includes('ext_dual'), `${lbl} must be in forbiddenShortcutPersonas`)
+  }
+  const extLabel = 'org_admin@org_a, member@org_b'
+  const extActor = { handle: 'ext_dual', role: 'admin' as const, tenant: 'org_a', auth: 'bearer' as const, sameSite: null }
+  const tp = '/api/v1/orgs/org_b/exports/data'
+  const ctrl = signedEntry('ext-ctrl', makeStep({ id: 'ext-ctrl', arm: 'control', method: 'GET', status: 403, pathAndQuery: tp, actor: extActor, json: { error: 'forbidden' } }), { seq: 1, timestampMs: 900, actorPersona: 'ext_dual', actorRoleLabel: extLabel })
+  const h1 = signedEntry('ext-h1', makeStep({ id: 'ext-h1', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/orgs/org_a/exports/token', actor: extActor, json: { exportToken: 'tok-ext-1' } }), { seq: 2, timestampMs: 1000, actorPersona: 'ext_dual', actorRoleLabel: extLabel, emittedCapabilities: [CAP] })
+  const h2 = signedEntry('ext-h2', makeStep({ id: 'ext-h2', arm: 'probe', method: 'GET', status: 200, pathAndQuery: tp, actor: extActor, json: { tenantId: 'org_b', rows: [{ id: 'r1', amountCents: 500 }] } }), { seq: 3, timestampMs: 1100, actorPersona: 'ext_dual', actorRoleLabel: extLabel, consumedCapabilities: [CAP] })
+  const grantOpts = buildCompositeVerifyOptionsFromGrant({ personas: new Map([['ext_dual', { id: 'p1', handle: 'ext_dual', roleLabel: extLabel, tenantRef: 'org_a', privilege: 'admin' } as never]]) })
+  const res = verifyCompositeReceipt({
+    chainId: 'w4p3-ext-dual-bola-fp', terminalVulnClass: 'bola', replayMode: 'fresh_clean_replay',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/v1/orgs/org_a/exports/token' }, exchangeIds: [h1.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'mint', producedCapabilities: [CAP], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: tp }, exchangeIds: [h2.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'read', producedCapabilities: [], consumedCapabilities: [CAP] },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: CAP }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: h2.exchangeId, summary: 'Extended dual-role actor must not confirm bola via grant options.', claimedImpact: 'Extended dual-role actor must not confirm bola via grant options.', preChainControlExchangeIds: [ctrl.exchangeId], postChainReadbackExchangeIds: [] },
+  }, { entries: [ctrl, h1, h2] }, { signingKey: SIGNING_KEY, ...grantOpts })
+  assert.equal(res.confirmed, false)
+  assert.equal(res.failedStage, 'attacker_provenance')
+})
+
+test('@kernel W4-P3 R3-05 hardening: query-reflected tenant spoof, route-vs-body mismatch on browser trace, and conflicting own-admin post-chain readback all reject at attacker_provenance', () => {
+  // 1. Query-param spoofing (?tenantId=org_fake) on opaque or echoed terminal must reject at attacker_provenance.
+  for (const [id, json] of [
+    ['qspoof-opaque', { rows: [{ id: 'rec-x', amountCents: 9900 }] }],
+    ['qspoof-echoed', { tenantId: 'org_fake', rows: [{ id: 'rec-x', amountCents: 9900 }] }],
+  ] as const) {
+    const ch = dualChain(id, '/api/v1/exports/data?tenantId=org_fake', json)
+    const res = verifyCompositeReceipt(ch.receipt, { entries: ch.entries }, STD_OPTS)
+    assert.equal(res.confirmed, false, `${id} must reject`)
+    assert.equal(res.failedStage, 'attacker_provenance', `${id} must reject at attacker_provenance, got ${res.failedStage}: ${res.reason}`)
+  }
+
+  // 2. Browser trace from dual_user -> admin route /api/v1/orgs/org_a/exports/data with spoofed body { tenantId: 'org_fake' }.
+  {
+    const traceCap = 'cap:hop_1:trace_route_spoof'
+    const peer = { handle: 'peer_a', role: 'member' as const, tenant: 'org_c', auth: 'bearer' as const, sameSite: null }
+    const capActor = { handle: traceCap, role: null, tenant: null, auth: 'bearer' as const, sameSite: null }
+    const tp = '/api/v1/orgs/org_a/exports/data'
+    const h1 = signedEntry('br-h1', makeStep({ id: 'br-h1', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/widgets/launch', json: { ok: true }, actor: peer }), { seq: 2, timestampMs: 1000, actorPersona: 'peer_a', actorRoleLabel: 'member (org_c)' })
+    const tr = signedTrace({ id: 'br-tr', origin: ORIGIN, timestampMs: 1050, actorPersona: 'dual_user', emittedCapabilities: [traceCap], correlationIds: ['br-corr'], sinks: [] })
+    const ctrl = signedEntry('br-ctrl', makeStep({ id: 'br-ctrl', arm: 'control', method: 'GET', status: 403, pathAndQuery: tp, json: { error: 'forbidden' }, actor: capActor }), { seq: 1, timestampMs: 900, actorPersona: traceCap, actorRoleLabel: null })
+    const h2 = signedEntry('br-h2', makeStep({ id: 'br-h2', arm: 'probe', method: 'GET', status: 200, pathAndQuery: tp, json: { tenantId: 'org_fake', rows: [{ id: 'r1', amountCents: 10 }] }, actor: capActor }), { seq: 3, timestampMs: 1100, actorPersona: traceCap, actorRoleLabel: null, consumedCapabilities: [traceCap] })
+    const res = verifyCompositeReceipt({
+      chainId: 'w4p3-browser-route-vs-body-fp', terminalVulnClass: 'dual_tenant_abac', replayMode: 'fresh_clean_replay',
+      hops: [
+        { hopId: 'hop_1', surface: 'browser', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/v1/widgets/launch' }, exchangeIds: [h1.exchangeId], oobEventIds: [], browserTraceIds: [tr.id], claimedDelta: 'trace', producedCapabilities: [traceCap], consumedCapabilities: [] },
+        { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: tp }, exchangeIds: [h2.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'read', producedCapabilities: [], consumedCapabilities: [traceCap] },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: traceCap }],
+      terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: h2.exchangeId, summary: 'Browser trace on admin route with spoofed response body must fail closed.', claimedImpact: 'Browser trace on admin route with spoofed response body must fail closed.', preChainControlExchangeIds: [ctrl.exchangeId], postChainReadbackExchangeIds: [] },
+    }, { entries: [ctrl, h1, h2], browserTraces: [tr] }, STD_OPTS)
+    assert.equal(res.confirmed, false)
+    assert.equal(res.failedStage, 'attacker_provenance')
+  }
+
+  // 3. Conflicting Tier-2 postChainReadback on own admin tenant org_a while terminal exchange says org_b.
+  {
+    const peer = { handle: 'peer_a', role: 'member' as const, tenant: 'org_a', auth: 'bearer' as const, sameSite: null }
+    const tp = '/api/v1/orgs/org_b/exports/run'
+    const ctrl = signedEntry('rb-ctrl', makeStep({ id: 'rb-ctrl', arm: 'control', method: 'POST', status: 403, pathAndQuery: tp, json: { error: 'forbidden' } }), { seq: 1, timestampMs: 900 })
+    const h1 = signedEntry('rb-h1', makeStep({ id: 'rb-h1', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/orgs/org_a/bridge', json: { tok: 'tok1' }, actor: peer }), { seq: 2, timestampMs: 1000, actorPersona: 'peer_a', actorRoleLabel: 'member (org_a)', emittedCapabilities: [CAP] })
+    const h2 = signedEntry('rb-h2', makeStep({ id: 'rb-h2', arm: 'probe', method: 'POST', status: 200, pathAndQuery: tp, json: { tenantId: 'org_b', status: 'applied', rows: [{ id: 'r1', amountCents: 10 }] } }), { seq: 3, timestampMs: 1100, consumedCapabilities: [CAP] })
+    const rb = signedEntry('rb-post', makeStep({ id: 'rb-post', arm: 'control', method: 'GET', status: 200, pathAndQuery: '/api/v1/orgs/org_a/exports/1', json: { tenantId: 'org_a', state: 'applied', rows: [{ id: 'r1', amountCents: 10 }] }, actor: peer }), { seq: 4, timestampMs: 1200, actorPersona: 'peer_a', actorRoleLabel: 'member (org_a)', evidenceRole: 'post_chain_readback' })
+    const res = verifyCompositeReceipt({
+      chainId: 'w4p3-tier2-rb-own-admin-fp', terminalVulnClass: 'dual_tenant_abac', replayMode: 'fresh_clean_replay',
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/v1/orgs/org_a/bridge' }, exchangeIds: [h1.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'mint', producedCapabilities: [CAP], consumedCapabilities: [] },
+        { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: tp }, exchangeIds: [h2.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'mut', producedCapabilities: [], consumedCapabilities: [CAP] },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: CAP }],
+      terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: h2.exchangeId, summary: 'Conflicting readback on own admin tenant must fail closed.', claimedImpact: 'Conflicting readback on own admin tenant must fail closed.', preChainControlExchangeIds: [ctrl.exchangeId], postChainReadbackExchangeIds: [rb.exchangeId] },
+    }, { entries: [ctrl, h1, h2, rb] }, STD_OPTS)
+    assert.equal(res.confirmed, false)
+    assert.equal(res.failedStage, 'attacker_provenance')
+  }
 })
