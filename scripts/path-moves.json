@@ -63,6 +63,54 @@
       "kind": "split",
       "wave": "W1",
       "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/program-graph.ts",
+      "to": "src/server/discovery/graph/program-graph.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "a71cce9dbca1243e35cee1ac4cb633368305807aa996c37f776c8314434279e4"
+    },
+    {
+      "from": "src/server/world-graph.ts",
+      "to": "src/server/discovery/graph/world-graph.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "fe74710a435a6be8a50547742f0cf8ea512d0932ab83a9cb9fa9e716662b8ddc"
+    },
+    {
+      "from": "src/server/subdomain-discovery.ts",
+      "to": "src/server/discovery/surface/subdomain-discovery.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "77a504fcf88915e919437fc9e176aafc7ac353aa48f8443a3cf8af11b05cd8ca"
+    },
+    {
+      "from": "src/server/scoped-browser.ts",
+      "to": "src/server/boundary/browser/scoped-browser.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "818106d2b0ce57676b7d156f42f00fb3b04792367955d991cd5a88b6eb788548"
+    },
+    {
+      "from": "src/server/route-template.ts",
+      "to": "src/server/core/url/route-template.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "f850d5dd3d27e1479af071690757d03cea8eed026a57f75f8620056e8f83ea15"
+    },
+    {
+      "from": "src/passive-dns.ts",
+      "to": "src/shared/passive-dns.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "d572503d2a2001aad88b2fe8e48590415f3433e2f796c6eca82d701f9c4bea79"
     }
   ]
 }

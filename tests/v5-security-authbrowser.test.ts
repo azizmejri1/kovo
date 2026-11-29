@@ -456,6 +456,7 @@ test('WebSocket upgrades outside the granted scope are closed before connecting'
   await installWebSocketGuard(context, {
     canRead: origin => origin === 'https://app.northstar.example',
     allowLocalLab: false,
+    scopePolicy: undefined,
     audit: (_decision, origin) => decisions.push(origin),
   })
   assert.ok(handler)
@@ -497,6 +498,7 @@ test('WebSocket guard permits plaintext ws only for an authorized local lab', as
   await installWebSocketGuard(context, {
     canRead: () => true,
     allowLocalLab: true,
+    scopePolicy: undefined,
   })
   let connected = 0
   await handler!({

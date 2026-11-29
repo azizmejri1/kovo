@@ -54,8 +54,6 @@
     "src/server/proof-receipt.ts::VerifyReceiptOptions::hostMintedOracle",
     "src/server/request-admission.ts::AdmissionGrant::scopePolicy",
     "src/server/run-context.ts::RunContextOptions::killSwitch",
-    "src/server/scoped-browser.ts::classifyBrowserHttpRequest.param:input::scopePolicy",
-    "src/server/scoped-browser.ts::installWebSocketGuard.param:options::scopePolicy",
     "src/server/transport.ts::HttpTransportOptions::killSwitch",
     "src/server/verify-claims.ts::TranscriptStore.record.param:input::hostBooleanPair",
     "src/server/verify-claims.ts::TranscriptStore.record.param:input::hostExpressionChallenge",

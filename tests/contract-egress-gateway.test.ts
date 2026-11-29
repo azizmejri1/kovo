@@ -934,7 +934,7 @@ const WAVE_2B_RAW_DIALER_ALLOWLIST: Readonly<Record<string, string>> = {
   'src/server/cve-broker.ts': 'Wave 2B: OSV advisory lookup API client',
   'src/server/github-auth.ts': 'Wave 2B: GitHub OAuth / API client',
   'src/server/github-repo-sync.ts': 'Wave 2B: GitHub repository sync client',
-  'src/server/subdomain-discovery.ts': 'Wave 2B: passive CT / OSINT lookup client',
+  'src/server/discovery/surface/subdomain-discovery.ts': 'Wave 2B: passive CT / OSINT lookup client (moved W1-D)',
   'src/server/lab-proxy.ts': 'Wave 2B: local-lab telemetry proxy client',
   'src/server/execution.ts': 'Wave 2B: offline fixture server transport seam',
 }
@@ -1076,6 +1076,7 @@ describe('Contract: single canonical EgressGateway dialer across src/server/*.ts
   test('forbids persona-auth.ts, scoped-browser.ts, broker.ts, verify-rpc.ts, and any unapproved file from raw outbound dialers', () => {
     assert.equal('src/server/persona-auth.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'persona-auth.ts must NOT be in raw-dialer allowlist')
     assert.equal('src/server/scoped-browser.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'scoped-browser.ts must NOT be in raw-dialer allowlist')
+    assert.equal('src/server/boundary/browser/scoped-browser.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'boundary/browser/scoped-browser.ts (moved W1-D) must NOT be in raw-dialer allowlist')
     assert.equal('src/server/broker.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'broker.ts must NOT be in raw-dialer allowlist')
     assert.equal('src/server/verify-rpc.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'verify-rpc.ts must NOT be in raw-dialer allowlist')
     assert.equal('src/server/provider.ts' in WAVE_2B_RAW_DIALER_ALLOWLIST, false, 'provider.ts must NOT be in raw-dialer allowlist')
