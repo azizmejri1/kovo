@@ -938,7 +938,7 @@ function toTranscriptStep(store: TranscriptStore, id: string, arm: ImpactStep['a
   const requestJson = hostRawReq !== undefined ? (parseJsonBody(hostRawReq) ?? hostRawReq) : undefined
   const actor: ActorIdentity = { handle, role, tenant, auth: hostAuth, sameSite: hostSameSite }
   return {
-    id,
+    id, ...(record.request?.origin ? { origin: record.request.origin } : {}),
     arm,
     method: (record.request?.method ?? 'GET').toUpperCase(),
     route: (record.request?.pathAndQuery ?? '/').split('?')[0].replace(/\/+$/, '').toLowerCase() || '/',

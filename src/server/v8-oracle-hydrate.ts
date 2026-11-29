@@ -12,11 +12,11 @@ import { createHash } from 'node:crypto'
 import { parseBodyFromCarrierText, type WireCredentialProvenance } from './host-fact-log.ts'
 import { ROLE_RANK, normalizeRole, parseRoleMemberships, resolvePersonaIdentity, routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
 import type { ProofReceipt } from './proof-receipt.ts'
-import { compareChronoAsc, containsExactTenantToken, deriveRecordAuthzDimension, evaluateJsonPathNumber, extractIssuedSignedUrl, extractTenantMarkers, findNonErrorBatchRecord, hasSignatureCarrier, isJobOrHandleStub, normalizeTerminalVulnClass, resolveEntityLessReadStateTransition, type HostAuthzDimension, type HostSignedRecord, type V8OracleFamily } from './v8-oracle-families.ts'
+import { compareChronoAsc, containsExactTenantToken, deriveRecordAuthzDimension, evaluateJsonPathNumber, extractIssuedSignedUrl, extractTenantMarkers, findNonErrorBatchRecord, hasSignatureCarrier, isJobOrHandleStub, normalizeGuardPath, normalizeTerminalVulnClass, originsAgree, resolveEntityLessReadStateTransition, type HostAuthzDimension, type HostSignedRecord, type V8OracleFamily } from './v8-oracle-families.ts'
 import { buildTerminalClassContractMap, resolveTerminalContractKind, type OracleTerminalContractKind } from './oracle-spec.ts'
 
 export interface HydratableEntry {
-  exchangeId: string; op?: string; seq?: number; timestampMs?: number
+  exchangeId: string; op?: string; seq?: number; timestampMs?: number; origin?: string
   actorPersona?: string | null; actorRoleLabel?: string | null; actorTenant?: string | null; actorPrivilege?: RoleName | null
   emittedCapabilities?: readonly string[]; observedResponseDigests?: readonly string[]; consumedCapabilities?: readonly string[]; injectedRequestDigests?: readonly string[]
   cryptoAttestations?: readonly { derivedFromCapabilityId: string; derivedCapabilityId?: string; artifactDigest?: string }[]
@@ -137,16 +137,36 @@ export function isPrivilegedActorOrRole(actor: string | null, role: string | nul
 }
 export const mergePersonaRoleLabel = (labels: Readonly<Record<string, string>> | undefined, a: string | null, rl?: string | null): string | null => { const reg = a ? labels?.[a] : undefined; return reg && rl && reg !== rl ? `${reg}; ${rl}` : (reg ?? rl ?? null) }
 export const collectElevatedTenants = (label: string | null | undefined): string[] => [...new Set(parseTenantMemberships(label).filter(m => (m.cls === 'owner' || m.cls === 'admin') && m.tenant).map(m => m.tenant!))]
-/** Tamper-resistant host target markers: URL path segments (never `?query`) unioned with non-query-reflected response markers. */
+/** Generic route / action / storage / format / domain words that are never a tenant slug after an export/file/download/blob/bucket prefix. */
+const GENERIC_STORAGE_SEG_RE = /^(?:public|shared|default|static|assets?|all|any|me|self|mine|my|current|latest|tmp|temp|cache|health|status|download|downloads|export|exports|file|files|blob|blobs|bucket|buckets|object|objects|data|reports?|archives?|uploads?|media|images?|docs?|api|v[0-9]{1,3}|internal|global|common|root|home|index|new|list|search|null|undefined|none|csv|pdf|json|xml|xlsx|xls|tsv|zip|tar|gz|txt|html|bin|billing|audit|invoices?|ledgers?|summary|summaries|quarterly|monthly|weekly|daily|annual|admin|users?|members?|tenants?|orgs?|organizations?|accounts?|workspaces?|merchants?|raw|signed|private|system|settings?|config|templates?|backups?|snapshots?|logs?|metrics?|events?|webhooks?|jobs?|tasks?|batches?|bundles?|packages?)$/i
+/** Collect reflected request-side tokens from URL query/hash params (including inner JSON/KV values) and `requestJson` (prevents query/body echo spoofing of third-tenant markers). */
+function collectReflectedRequestTokens(rawUrl: string, requestJson: unknown): Set<string> {
+  const out = new Set<string>()
+  const addStr = (raw: string, depth = 0): void => {
+    const s = raw.trim().toLowerCase(); if (!s || s.length > 4096) return; out.add(s); if (depth >= 2) return
+    if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) { try { walk(JSON.parse(raw), depth + 1) } catch { /* ignore */ } }
+    for (const m of s.matchAll(/(?:^|[\s,;&|])(?:[a-z0-9._-]{1,40})[:=]([a-z0-9._-]{2,64})(?=$|[\s,;&|])/gi)) { if (m[1]) out.add(m[1].toLowerCase()) }
+  }
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 4 || node == null || out.size > 512) return
+    if (typeof node === 'string') { addStr(node, depth); return }
+    if (Array.isArray(node)) { for (const x of node.slice(0, 32)) walk(x, depth + 1); return }
+    if (typeof node === 'object') { for (const v of Object.values(node as Record<string, unknown>)) walk(v, depth + 1) }
+  }
+  const qToks = new Set<string>(); if (rawUrl) collectUrlParamTokens(rawUrl, qToks); for (const t of qToks) addStr(t, 0); if (requestJson !== undefined) walk(requestJson, 0)
+  return out
+}
+/** Tamper-resistant host target markers: dot/matrix-normalized URL path segments (never `?query`) unioned with non-request-reflected response markers; export/file/download/blob/bucket path owners name third tenants even outside persona labels. */
 export function extractHostTargetMarkers<T extends HydratableEntry>(entry: T, knownTenants: ReadonlySet<string>, entryMarkersOf?: (e: T) => ReadonlySet<string>): Set<string> {
-  const rawUrl = (entry.step.pathAndQuery ?? entry.step.route ?? '').trim(), cleanPath = rawUrl.split('?', 1)[0]!.split('#', 1)[0]!, pathMarkers = new Set<string>()
-  const addPath = (raw: string, allowUnknown: boolean): void => { let seg = raw; try { seg = decodeURIComponent(raw) } catch { /* keep */ } const n = seg.trim().toLowerCase(); if (n && (knownTenants.has(n) || (allowUnknown && !/^(?:[0-9]+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{24,}|(?:id|rec|doc|inv|usr|user|item|obj|job|exp|tok)[_-][a-z0-9]{4,})$/i.test(n)))) pathMarkers.add(n) }
-  for (const m of cleanPath.matchAll(/(?:^|\/)(?:tenants?|orgs?|organizations?|workspaces?|accounts?|merchants?)\/([a-z0-9][a-z0-9._-]{1,63})(?:\/|$)/gi)) addPath(m[1]!, true)
-  if (knownTenants.size > 0) for (const s of cleanPath.split('/')) if (s) addPath(s, false)
-  const qToks = new Set<string>(); if (rawUrl) collectUrlParamTokens(rawUrl, qToks); const lowerQ = new Set([...qToks].map(t => t.toLowerCase()))
+  const rawUrl = (entry.step.pathAndQuery ?? entry.step.route ?? '').trim(), rawPath = rawUrl.split('?', 1)[0]!.split('#', 1)[0]!, normPath = normalizeGuardPath(rawUrl), pathMarkers = new Set<string>()
+  const addPath = (raw: string, allowUnknown: boolean): void => { let seg = raw; try { seg = decodeURIComponent(raw) } catch { /* keep */ } const n = seg.split(';', 1)[0]!.trim().toLowerCase(); if (n && (knownTenants.has(n) || (allowUnknown && !/^(?:[0-9]+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{24,}|(?:id|rec|doc|inv|usr|user|item|obj|job|exp|tok)[_-][a-z0-9]{4,})$/i.test(n)))) pathMarkers.add(n) }
+  for (const m of normPath.matchAll(/(?:^|\/)(?:tenants?|orgs?|organizations?|workspaces?|accounts?|merchants?)\/([a-z0-9][a-z0-9._-]{1,63})(?:\/|$)/gi)) addPath(m[1]!, true)
+  for (const m of normPath.matchAll(/(?:^|\/)(?:files\/)?(?:exports?|downloads?|buckets?|blobs?)\/([a-z0-9][a-z0-9_-]{1,63})(?=\/)/gi)) if (!GENERIC_STORAGE_SEG_RE.test(m[1]!)) addPath(m[1]!, true) // owner slug must precede a further segment (never the file name itself)
+  if (knownTenants.size > 0) { for (const s of normPath.split('/')) if (s) addPath(s, false); for (const s of rawPath.split('/')) if (s) addPath(s, false) }
+  const reflected = collectReflectedRequestTokens(rawUrl, entry.step.requestJson)
   const resp = new Set<string>(extractTenantMarkers(entry.step.json, entry.step.body))
-  if (resp.size === 0 && entry.step.json === undefined && typeof entry.step.body === 'string' && entry.step.body.trim() && entryMarkersOf) for (const t of entryMarkersOf(entry)) if (!lowerQ.has(t) || pathMarkers.has(t)) resp.add(t)
-  const out = new Set<string>(pathMarkers); for (const t of resp) if (!lowerQ.has(t) || pathMarkers.has(t)) out.add(t)
+  if (resp.size === 0 && entry.step.json === undefined && typeof entry.step.body === 'string' && entry.step.body.trim() && entryMarkersOf) for (const t of entryMarkersOf(entry)) if (!reflected.has(t) || pathMarkers.has(t)) resp.add(t)
+  const out = new Set<string>(pathMarkers); for (const t of resp) if (!reflected.has(t) || pathMarkers.has(t)) out.add(t)
   return out
 }
 export function resolveHostTargetTenant<T>(tiers: readonly (readonly (T | undefined)[])[], markersOf: (e: T) => ReadonlySet<string>): string | null {
@@ -250,6 +270,7 @@ export function toOracleRecord(e: HydratableEntry, fallbackSig: string): HostSig
     capabilityHandle: e.emittedCapabilities?.[0] ?? e.consumedCapabilities?.[0] ?? null,
     artifactDigest: e.observedResponseDigests?.[0] ?? e.cryptoAttestations?.[0]?.artifactDigest ?? sha256Hex(e.step.body ?? JSON.stringify(e.step.json ?? null)),
     derivedFromCapabilityId: e.cryptoAttestations?.[0]?.derivedFromCapabilityId ?? null,
+    ...(e.origin?.trim() ? { origin: e.origin.trim() } : {}),
   }
 }
 function lookupOracleRecord(id: string, idx: HydratableTranscriptIndex, fallbackSig: string): HostSignedRecord | undefined {
@@ -262,7 +283,7 @@ function lookupOracleRecord(id: string, idx: HydratableTranscriptIndex, fallback
 }
 export function matchesHydratedRecord(rec: HostSignedRecord, idx: HydratableTranscriptIndex, fallbackSig: string): boolean {
   const ex = lookupOracleRecord(rec.id, idx, fallbackSig); if (!ex) return false
-  return rec.hostSignature === ex.hostSignature && rec.timestampMs === ex.timestampMs && rec.status === ex.status && rec.method === ex.method && rec.route === ex.route && rec.body === ex.body && rec.json === ex.json && rec.artifactDigest === ex.artifactDigest && rec.actorId === ex.actorId && rec.tenantId === ex.tenantId && rec.capabilityHandle === ex.capabilityHandle && rec.derivedFromCapabilityId === ex.derivedFromCapabilityId
+  return rec.hostSignature === ex.hostSignature && rec.timestampMs === ex.timestampMs && rec.status === ex.status && rec.method === ex.method && rec.route === ex.route && rec.body === ex.body && rec.json === ex.json && rec.artifactDigest === ex.artifactDigest && rec.actorId === ex.actorId && rec.tenantId === ex.tenantId && rec.capabilityHandle === ex.capabilityHandle && rec.derivedFromCapabilityId === ex.derivedFromCapabilityId && (rec.origin ?? '') === (ex.origin ?? '')
 }
 function hydrateRecordValue(raw: unknown, idx: HydratableTranscriptIndex, fallbackSig: string): unknown {
   if (raw === undefined || raw === null) return undefined
@@ -1485,7 +1506,7 @@ function inferFixedPointStateTransitions<H extends DagHopLike, E extends DagEdge
         const toUsesCap = Boolean(actorOfEntry(pair.t)?.startsWith('cap:') || (pair.t.consumedCapabilities?.length ?? 0) > 0 || (pair.t.cryptoAttestations?.length ?? 0) > 0)
         const toFam = helpers.normRouteFam(pair.t.step.route ?? pair.t.step.pathAndQuery, sharedEid)
         const isCleanAb = (ab: T): boolean => {
-          if (pairExIds.has(ab.exchangeId) || (!preCtrlIds.has(ab.exchangeId) && allHopExIds.has(ab.exchangeId)) || ab.cleanSession !== true || (ab.step.arm !== 'control' && ab.replayAttempt !== 'ablation_control') || typeof ab.step.status !== 'number' || !DAG_ABLATION_DENIED_STATUSES.has(ab.step.status)) return false
+          if (pairExIds.has(ab.exchangeId) || (!preCtrlIds.has(ab.exchangeId) && allHopExIds.has(ab.exchangeId)) || ab.cleanSession !== true || (ab.step.arm !== 'control' && ab.replayAttempt !== 'ablation_control') || typeof ab.step.status !== 'number' || !DAG_ABLATION_DENIED_STATUSES.has(ab.step.status) || !originsAgree(ab, pair.t)) return false
           const abRaw = actorOfEntry(ab), toRaw = actorOfEntry(pair.t), toAuth = Boolean(toRaw && !ANON_HANDLE_RE.test(toRaw))
           if (abRaw?.startsWith('cap:') && abRaw !== toRaw && !helpers.isLoginCap(abRaw, capIdx)) return false
           if (!toUsesCap && toAuth && abRaw !== null && !helpers.sameCredIdentity(ab, pair.t, capIdx)) return false
@@ -1507,7 +1528,7 @@ export function diagnoseRejectedTerminalControls<T extends DagEntryLike>(
   hasExplicitVerifiedTermEdge: boolean, hasForeignTenantData: boolean, hopCount: number, capIdx: CapOriginIndex,
   h: { normRouteFam: (p: string | null | undefined, eid?: string) => string; matchesNormalizedCtrlPath: (a: string | null | undefined, b: string | null | undefined) => boolean; matchesBoundTerminalControl: (c: T, ref: T) => boolean; sameCredIdentity: (a: T, b: T, capIdx: CapOriginIndex) => boolean; probeTenantOf: (e: T, capIdx?: CapOriginIndex) => string | null; isLoginCap: (cap: string, capIdx: CapOriginIndex) => boolean },
 ): string[] {
-  const seen = new Set<string>(), out: string[] = [], normOrig = (o: string | null | undefined) => (o ?? '').trim().replace(/\/+$/, '').toLowerCase()
+  const seen = new Set<string>(), out: string[] = []
   const rbFam = postMutRb ? h.normRouteFam(postMutRb.step.route ?? postMutRb.step.pathAndQuery, postMutRb.entityId) : ''
   const termTenants = termEx ? hostAuthzDim(termEx, capIdx, undefined, true).responseTenants : new Set<string>(), termTargetTenant = termTenants.size === 1 ? [...termTenants][0]! : null // single unambiguous host-attested target tenant, else fail closed
   const onRoute = (cp: string, cf: string, ref: T | undefined, rf: string) => Boolean(ref && ((rf && cf === rf) || (cleanExactPath(cp) && cleanExactPath(cp) === cleanExactPath(ref.step.pathAndQuery ?? ref.step.route ?? '')) || h.matchesNormalizedCtrlPath(cp, ref.step.pathAndQuery ?? ref.step.route) || matchesNormalizedDotSegmentPath(cp, ref.step.pathAndQuery ?? ref.step.route)))
@@ -1524,8 +1545,8 @@ export function diagnoseRejectedTerminalControls<T extends DagEntryLike>(
     if ((isCap && cRaw !== termRawActor && !h.isLoginCap(cRaw!, capIdx)) || (termAuthd && !(st === 401 && anon401) && (!termEx || (!h.sameCredIdentity(c, termEx, capIdx) && !peer)))) reasons.push('cred_identity_mismatch')
     else if (st === 401 && termAuthd && anon401) reasons.push('anon_401_for_authd_terminal')
     const ref = onTerm ? termEx : postMutRb, rp = ref ? (ref.step.pathAndQuery ?? ref.step.route ?? '') : ''
-    const dot = Boolean(ref && (!c.origin || !ref.origin || normOrig(c.origin) === normOrig(ref.origin)) && c.step.method.toUpperCase() === ref.step.method.toUpperCase() && canonicalNonAuthQuery(cp) === canonicalNonAuthQuery(rp) && matchesNormalizedDotSegmentPath(cp, rp))
-    if (ref && !(h.matchesBoundTerminalControl(c, ref) || dot || Boolean(postMutRb && ref !== postMutRb && h.matchesBoundTerminalControl(c, postMutRb)))) reasons.push(c.origin && ref.origin && normOrig(c.origin) !== normOrig(ref.origin) ? 'origin_mismatch' : c.step.method.toUpperCase() !== ref.step.method.toUpperCase() ? `method_mismatch (${c.step.method.toUpperCase()}!=${ref.step.method.toUpperCase()})` : canonicalNonAuthQuery(cp) !== canonicalNonAuthQuery(rp) ? 'query_mismatch' : cleanExactPath(cp) === cleanExactPath(rp) ? 'entity_id_mismatch' : st === 404 ? 'status_404_dynamic_path' : 'sibling_object_unbound')
+    const originOk = Boolean(ref && originsAgree(c, ref)), dot = Boolean(ref && originOk && c.step.method.toUpperCase() === ref.step.method.toUpperCase() && canonicalNonAuthQuery(cp) === canonicalNonAuthQuery(rp) && matchesNormalizedDotSegmentPath(cp, rp))
+    if (ref && !(h.matchesBoundTerminalControl(c, ref) || dot || Boolean(postMutRb && ref !== postMutRb && h.matchesBoundTerminalControl(c, postMutRb)))) reasons.push(!originOk ? 'origin_mismatch' : c.step.method.toUpperCase() !== ref.step.method.toUpperCase() ? `method_mismatch (${c.step.method.toUpperCase()}!=${ref.step.method.toUpperCase()})` : canonicalNonAuthQuery(cp) !== canonicalNonAuthQuery(rp) ? 'query_mismatch' : cleanExactPath(cp) === cleanExactPath(rp) ? 'entity_id_mismatch' : st === 404 ? 'status_404_dynamic_path' : 'sibling_object_unbound')
     if (reasons.length > 0) out.push(`${c.exchangeId}: ${reasons.join(', ')}`)
   }
   return out

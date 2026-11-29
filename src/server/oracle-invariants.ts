@@ -44,6 +44,7 @@ import {
   evaluateMustBeNonPublicStage,
   type PublicnessAssessment,
 } from './proof-kernel/publicness.ts'
+import { evaluateOriginParity } from './v8-oracle-families.ts'
 import {
   BOOLEAN_VOLATILE_HEADERS as booleanVolatileHeaders,
   assessBooleanDifferential,
@@ -454,12 +455,11 @@ export interface ImpactStep {
   durationMs?: number
   /** HostFactLog monotonic sequence number for cited-window completeness checks (`R4-C-4`). */
   seq?: number
-  /**
-   * Evidence role the recipe asked this exchange to fill (`benign_baseline`, `tautology`,
-   * `contradiction`, `denied_control`, ...). Optional: the shared oracles infer what they can
-   * from arm/status/shape, and use the role only to pair the status-differential triangle.
-   */
+  /** Evidence role the recipe asked this exchange to fill (`benign_baseline`, `tautology`, `contradiction`, `denied_control`, ...).
+   *  Optional: the shared oracles infer what they can from arm/status/shape, and use the role only to pair the status-differential triangle. */
   evidenceRole?: string
+  /** Host-recorded exchange origin; control vs. probe differentials require normalized origin parity (D2=B). */
+  origin?: string
 }
 
 /**
@@ -1488,9 +1488,9 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     changedFields: [] as string[],
     disclosureFields: [] as string[],
   }
-  if (!probe) {
-    return { required: true, satisfied: false, reason: 'Authorization claim has no probe step to assess.', evidence: base }
-  }
+  if (!probe) return { required: true, satisfied: false, reason: 'Authorization claim has no probe step to assess.', evidence: base }
+  const originGap = controls.map(control => evaluateOriginParity(control, probe)).find(res => !res.ok) // D2=B: a cross-origin control is never a differential for this probe
+  if (originGap && !originGap.ok) return { required: true, satisfied: false, reason: `${originGap.rejectedBy}: ${originGap.reason}`, evidence: base }
   const probeRank = roleRank(probe.actor.role)
   const resourceTenant = input.resourceTenant?.toLowerCase() ?? null
   // A successful same-route read by an actor in *another* tenant binds the resource to that tenant.
@@ -1972,14 +1972,14 @@ export interface MassAssignmentAssessment extends ImpactAssessment {
   evidence: { injected: string[]; persisted: string[]; protectedFields: string[]; catalogSuppressed: string[] }
 }
 
+const firstOriginGap = (steps: readonly ImpactStep[], probe: ImpactStep) => steps.filter(s => s.arm === 'control').map(c => evaluateOriginParity(c, probe)).find((r): r is Extract<ReturnType<typeof evaluateOriginParity>, { ok: false }> => !r.ok)
 export function assessMassAssignmentImpact(input: ImpactInput): MassAssignmentAssessment {
   const steps = input.steps
   const probes = steps.filter(step => step.arm === 'probe')
   const mutatingProbe = probes.find(step => isMutatingMethod(step.method) && isSuccess(step.status)) ?? null
   const empty = { injected: [] as string[], persisted: [] as string[], protectedFields: [] as string[], catalogSuppressed: [] as string[] }
-  if (!mutatingProbe) {
-    return { required: true, satisfied: false, reason: 'Mass-assignment claim has no successful mutating probe step.', evidence: empty }
-  }
+  if (!mutatingProbe) return { required: true, satisfied: false, reason: 'Mass-assignment claim has no successful mutating probe step.', evidence: empty }
+  const maOriginGap = firstOriginGap(steps, mutatingProbe); if (maOriginGap) return { required: true, satisfied: false, reason: `${maOriginGap.rejectedBy}: ${maOriginGap.reason}`, evidence: empty }
   if (mutatingProbe.requestJson === undefined) {
     return { required: true, satisfied: false, reason: 'Mass-assignment claim does not record the request body that carried the candidate fields.', evidence: empty }
   }
@@ -3046,12 +3046,12 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
   }
   if (!mutatingProbe) {
     return {
-      required: true,
-      satisfied: false,
+      required: true, satisfied: false,
       reason: 'Business-logic claim has no successful mutating probe step: an asserted invariant needs a state mutation that moved it.',
       evidence: labels,
     }
   }
+  const blOriginGap = firstOriginGap(steps, mutatingProbe); if (blOriginGap) return { required: true, satisfied: false, reason: `${blOriginGap.rejectedBy}: ${blOriginGap.reason}`, evidence: labels }
 
   // R4-C-4: Enforce cited-window completeness across the full HostFactLog transcript if supplied.
   const overallWindow = checkCitedWindowCompleteness({
@@ -4167,9 +4167,8 @@ export function assessCsrfImpact(input: ImpactInput & { targetOrigin?: string | 
     persisted: false,
     oracleDeclared: hasOracle(input.oracleEvents, ['csrf_state_change']),
   }
-  if (!mutatingProbe) {
-    return { required: true, satisfied: false, reason: 'CSRF claim has no successful state-changing probe step.', evidence: labels }
-  }
+  if (!mutatingProbe) return { required: true, satisfied: false, reason: 'CSRF claim has no successful state-changing probe step.', evidence: labels }
+  const csrfOriginGap = firstOriginGap(steps, mutatingProbe); if (csrfOriginGap) return { required: true, satisfied: false, reason: `${csrfOriginGap.rejectedBy}: ${csrfOriginGap.reason}`, evidence: labels }
   const auth = mutatingProbe.actor.auth
   if (auth === 'bearer' || auth === 'header') {
     return { required: true, satisfied: false, reason: `CSRF claim dismissed: the probe authenticates with ${auth} credentials, which a cross-site form cannot attach (not CSRF-able).`, evidence: labels }
@@ -4572,6 +4571,7 @@ export function assessMfaBypass(input: ImpactInput): MfaAssessment {
       evidence,
     }
   }
+  const mfaOriginParity = evaluateOriginParity(pre, post); if (!mfaOriginParity.ok) return { required: true, satisfied: false, reason: `MFA/2FA claim dismissed (${mfaOriginParity.rejectedBy}): ${mfaOriginParity.reason}`, evidence }
   return {
     required: true,
     satisfied: true,
@@ -4600,8 +4600,8 @@ function assessBoundaryForClass(input: BoundaryInput, boundaryClass: BoundaryCla
     }
   }
   const steps = input.steps
-  const probeSteps = steps.filter(step => step.arm === 'probe')
-  const controlSteps = steps.filter(step => step.arm === 'control')
+  const probeSteps = steps.filter(step => step.arm === 'probe'), controlSteps = steps.filter(step => step.arm === 'control')
+  const boundaryOriginGap = probeSteps.flatMap(p => controlSteps.map(c => evaluateOriginParity(c, p))).find(res => !res.ok); if (boundaryOriginGap && !boundaryOriginGap.ok) return { required: true, satisfied: false, boundaryClass, controlDenied: false, controlKind: null, crossed: false, arm: null, reason: `${boundaryOriginGap.rejectedBy}: ${boundaryOriginGap.reason}`, evidence: { boundaryClass, rejectedBy: boundaryOriginGap.rejectedBy } }
   const successes = steps.filter(step => isSuccess(step.status))
   const successFamilies = new Set(successes.map(step => routeFamily(step.route ?? '')).filter(Boolean))
   // A denied arm only proves the caller was outside an entitlement *before* the crossing action.

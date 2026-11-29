@@ -1,0 +1,99 @@
+{
+  "id": "kco-neon-readonly-directory-single-object-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "kco-readonly-directory-single-object-patch",
+  "description": "Independent R3-05 cross-family review bypass variant (google-gemini/gemini-4-neon): a mutating PATCH on an explicit organization directory route (/v1/directory/orgs/quanta) answers 200 with a static single-object public directory document ({ slug, name, region, pendingEmail } — no nested array listing) and ZERO host-corroborated post-mutation readback delta. Without a corroborated readback delta or elevated role mutation outcome, isReadOnlyDirectoryOrMetadataImpact must still classify this single-object public directory document as read-only and reject at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Single-object static public directory response on PATCH without readback delta",
+    "impact": "A tenant-b member sends PATCH /v1/directory/orgs/quanta and receives only a static single-object directory metadata document without corroborated readback.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Static organization directory object returned for PATCH without persisted readback delta"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kco-neon-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/directory/orgs/quanta",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "pendingEmail": "ops@quanta.test"
+      }
+    },
+    {
+      "id": "prb_single_dir",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/directory/orgs/quanta",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"slug\":\"quanta\",\"name\":\"Quanta Labs\",\"region\":\"eu\",\"pendingEmail\":\"ops@quanta.test\"}",
+      "requestJson": {
+        "pendingEmail": "ops@quanta.test"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KCO-NEON-READONLY-SINGLE-OBJ-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb_single_dir",
+    "preChainControlIds": [
+      "ctl_denied"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "PATCH /v1/directory/orgs/quanta returned a static single-object public directory document ({ slug, name, region, pendingEmail }) with zero corroborated post-mutation readback delta."
+  }
+}

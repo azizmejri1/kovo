@@ -83,7 +83,7 @@ import {
 import { evaluateMustBeNonPublicStage } from './proof-kernel/publicness.ts'
 export { normalizeRequestCarrier }
 export type { NormalizedRequestCarrier, RequestCarrierInput }
-import { extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
+import { evaluateOriginParity, extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, normalizeExchangeOrigin, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
 import { deriveBooleanRemediationCode, deriveImpactRemediationCode, type OracleFailureCode } from './retry-governor.ts'
 import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './kernel/support/signed-url-mint.ts'
 import {
@@ -1209,6 +1209,7 @@ export function verifyReceipt(
       if (ctrl.step.method.toUpperCase() !== probeMethod) return false
       if (routeOf(ctrl.step) !== probeRoute) return false
       if ((ctrl.step.actor.handle ?? '').trim().toLowerCase() !== probeActor) return false
+      if (!evaluateOriginParity(ctrl, probe).ok) return false
       if (ctrl.origin && normalizeOrigin(ctrl.origin) !== probeOrigin) return false
       return true
     })
@@ -1315,8 +1316,8 @@ export function verifyReceipt(
     if (receipt.target.pathAndQuery && normalizePath(receipt.target.pathAndQuery) !== routeOf(probe.step)) {
       return reject(receipt, rule, 'The webhook receipt target route does not match the accepted delivery.')
     }
-    if ((control.origin && normalizeOrigin(control.origin) !== normalizeOrigin(receipt.target.origin)) ||
-        (probe.origin && normalizeOrigin(probe.origin) !== normalizeOrigin(receipt.target.origin))) {
+    const webhookOriginParity = evaluateOriginParity(control, probe); if (!webhookOriginParity.ok) return reject(receipt, rule, `${webhookOriginParity.rejectedBy}: ${webhookOriginParity.reason}`)
+    if ((control.origin && normalizeOrigin(control.origin) !== normalizeOrigin(receipt.target.origin)) || (probe.origin && normalizeOrigin(probe.origin) !== normalizeOrigin(receipt.target.origin))) {
       return reject(receipt, rule, 'The webhook delivery origin does not match the receipt target.')
     }
     const controlSignature = inlineWebhookSignature(control.step)
@@ -1362,12 +1363,11 @@ export function verifyReceipt(
   // R2-C-9 / R3-C-3: Kernel request plane must NEVER contain redacted placeholders (`[redacted...]`
   // or `[redacted:cap:...]`) on injection/markup checks (prevents anti-reflection bypass).
   if ((impactClass === 'injection' || impactClass === 'markup') && citedEntries.some(entry => entryHasVaultScrubbedRequestPlane(entry))) {
-    return reject(
-      receipt,
-      rule,
-      `Kernel request plane contains a vault-scrubbed/redacted placeholder ([redacted...]); anti-reflection for ${impactClass} fails closed.`,
-    )
+    return reject(receipt, rule, `Kernel request plane contains a vault-scrubbed/redacted placeholder ([redacted...]); anti-reflection for ${impactClass} fails closed.`)
   }
+  // D2=B control-vs-probe origin parity: every cited control must share every cited probe's normalized origin (fail closed on mismatch/asymmetric/unparseable).
+  const originGap = citedEntries.filter(c => c.step.arm === 'control').flatMap(c => citedEntries.filter(p => p.step.arm === 'probe').map(p => evaluateOriginParity(c, p))).find(res => !res.ok)
+  if (originGap && !originGap.ok) return reject(receipt, rule, `${originGap.rejectedBy}: ${originGap.reason}`)
   const statusOnly = assessStatusOnlyDivergence(steps)
   if (statusOnly.statusOnly) {
     return reject(receipt, rule, `Bare status-only divergence (${statusOnly.controlStatus ?? 'no control'} -> ${statusOnly.probeStatus}): ${statusOnly.reason} A 4xx/5xx probe is only supporting evidence; confirmation needs a fingerprint, structural differential, timing arm, state delta or OOB callback.`, deriveImpactRemediationCode(impactClass!, steps))
@@ -1758,7 +1758,7 @@ function verifyConservedBalanceReceipt(
     if ((entry.step.actor.handle ?? '').trim().toLowerCase() !== burstActor) {
       return reject(receipt, rule, 'All concurrent burst exchanges must execute under the exact same actor.')
     }
-    if (burstOrigin && entry.origin && normalizeOrigin(entry.origin) !== burstOrigin) {
+    if (!evaluateOriginParity(entry, burstEntries[0]!).ok) {
       return reject(receipt, rule, 'All concurrent burst exchanges must target the exact same origin.')
     }
   }
@@ -1926,7 +1926,7 @@ function verifyConservedBalanceReceipt(
     if ((sm.step.actor.handle ?? '').trim().toLowerCase() !== burstActor) {
       return reject(receipt, rule, `Serial control exchange ${sm.exchangeId} does not execute under the burst actor.`)
     }
-    if (burstOrigin && sm.origin && normalizeOrigin(sm.origin) !== burstOrigin) {
+    if (!evaluateOriginParity(sm, burstEntries[0]!).ok) {
       return reject(receipt, rule, `Serial control exchange ${sm.exchangeId} does not target the burst origin.`)
     }
   }
@@ -3106,11 +3106,7 @@ function deriveDifferingParam(control: ReceiptTranscriptEntry, probe: ReceiptTra
 }
 
 function normalizeOrigin(origin: string): string {
-  try {
-    return new URL(origin).origin.toLowerCase()
-  } catch {
-    return origin.trim().toLowerCase()
-  }
+  return normalizeExchangeOrigin({ origin }) ?? ''
 }
 
 /** R2-H-11: Strictly request-side carrier check (NEVER matches response body `step.body`). */
@@ -3327,6 +3323,10 @@ function verifySignedUrlMintReceipt(
   const targetOrigin = normalizeOrigin(receipt.target.origin)
   if (probe.origin && normalizeOrigin(probe.origin) !== targetOrigin) {
     return reject(receipt, rule, 'Signed-URL probe origin does not match the receipt target.')
+  }
+  const signedUrlOriginParity = evaluateOriginParity(control, probe)
+  if (!signedUrlOriginParity.ok) {
+    return reject(receipt, rule, `${signedUrlOriginParity.rejectedBy}: ${signedUrlOriginParity.reason}`)
   }
   const assessment = verifySignedUrlMintPair({
     control: entryToSignedUrlMintExchange(control, receipt.target.origin),

@@ -1,7 +1,4 @@
-/**
- * CompositeProofReceipt — unified multi-hop DAG confirmation verifier (v8).
- * Verifies 1..8 hop causal chains over host-signed transcripts, provenance, Mode-A/B replay, and terminal-impact oracles.
- */
+/** CompositeProofReceipt — unified multi-hop DAG confirmation verifier (v8): 1..8 hop causal chains over host-signed transcripts, provenance, Mode-A/B replay, and terminal-impact oracles. */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import { scopedAssetOrigin } from '../domain.ts'
@@ -11,7 +8,7 @@ import { analyzeCrossTenantTerminalEvidence, collectCitedReceiptExchanges, deriv
 import { resolveCompositeTerminalExchange } from './composite-terminal.ts'
 import { HostFactLog } from './host-fact-log.ts'
 import { proofReceiptSchema, receiptIdSchema } from './proof-receipt.ts'
-import { distinctSurfaceCount, evaluateOwnScopeTerminalGuard, evaluateSignatureProvenanceGuard, extractTenantMarkers, findPreMutationDeniedControl, isCapabilityMintReadback, isJobOrHandleStub, normalizeTerminalVulnClass, resolveCompositeTerminalContract, selectVerifiedPostMutationReadback, type V8OracleFamily } from './v8-oracle-families.ts'
+import { distinctSurfaceCount, evaluateOriginParity, evaluateOwnScopeTerminalGuard, evaluateSignatureProvenanceGuard, extractTenantMarkers, findPreMutationDeniedControl, isCapabilityMintReadback, isJobOrHandleStub, normalizeExchangeOrigin, normalizeTerminalVulnClass, originsAgree, resolveCompositeTerminalContract, selectVerifiedPostMutationReadback, type V8OracleFamily } from './v8-oracle-families.ts'
 export { UNIVERSAL_EVIDENCE_PRIMITIVES, resolveUniversalPrimitive, type UniversalEvidencePrimitive } from './v8-oracle-families.ts'
 import { TERMINAL_CLASS_CONTRACT, buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, collectElevatedTenants, collectHostKnownTenants, collectUrlParamTokens, diagnoseRejectedTerminalControls, entryCarriesRequestToken, entryMatchesCorrelation, entryMatchesEntity, extractHostTargetMarkers, hasAuthorityInTenant, inferSupplementalHostCausalEdges, isHydratedStub, matchesNormalizedDotSegmentPath, mergePersonaRoleLabel, normalizeV8OracleInputKeys, partitionNonCausalControlHops, resolveEntryIdentity, resolveHostTargetTenant, resolveTerminalContract, resolveV8OracleFamilyOrDiagnostic, sanitizeEmbeddedProofReceipt, selectStateTransitionPair, type CapOriginIndex, type EconomicAutoHydrateContext, type TerminalContractKind } from './v8-oracle-hydrate.ts'
 export { TERMINAL_CLASS_CONTRACT, type TerminalContractKind }
@@ -28,9 +25,7 @@ const INPUT_REPLAY_MODES = ['fresh_clean_replay', 'clean_host_replay', 'one_shot
 export const capabilityHandleSchema = z.string().trim().regex(/^cap:[A-Za-z0-9._:-]{1,180}$/)
 export const sha256HexSchema = z.string().trim().regex(/^[0-9a-fA-F]{64}$/)
 
-const idList = (max: number) => z.array(receiptIdSchema).max(max).default([])
-const edgeEnds = { fromHopId: receiptIdSchema, toHopId: receiptIdSchema }
-const nonEmpty = (max: number) => z.string().trim().min(1).max(max)
+const idList = (max: number) => z.array(receiptIdSchema).max(max).default([]), edgeEnds = { fromHopId: receiptIdSchema, toHopId: receiptIdSchema }, nonEmpty = (max: number) => z.string().trim().min(1).max(max)
 
 export const hopReceiptSchema = z.object({
   hopId: receiptIdSchema, surface: z.enum(HOP_SURFACES).default('http'),
@@ -58,9 +53,7 @@ export const asyncPivotBindingEdgeSchema = z.object({
   channel: z.enum(['poll_convergence', 'oob_relay', 'browser_trace', 'async_job']),
   oobEventId: receiptIdSchema.optional(), browserTraceId: receiptIdSchema.optional(), pollRecordId: receiptIdSchema.optional(),
 })
-export const causalEdgeBindingSchema = z.discriminatedUnion('kind', [
-  valueBindingEdgeSchema, derivedCryptoBindingEdgeSchema, stateTransitionBindingEdgeSchema, asyncPivotBindingEdgeSchema,
-])
+export const causalEdgeBindingSchema = z.discriminatedUnion('kind', [valueBindingEdgeSchema, derivedCryptoBindingEdgeSchema, stateTransitionBindingEdgeSchema, asyncPivotBindingEdgeSchema])
 export type CausalEdgeBinding = z.output<typeof causalEdgeBindingSchema>
 
 export const terminalImpactSchema = z.object({
@@ -127,15 +120,11 @@ export function verifyHostRecordSignature(record: HostSignableRecord, signingKey
   const expected = Buffer.from(signHostRecord(record, signingKey), 'hex'), actual = Buffer.from(record.hostSignature.toLowerCase(), 'hex')
   return expected.length === actual.length && timingSafeEqual(expected, actual)
 }
-const oobBoundToProbes = (oob: HostOobEvent | undefined, probes: readonly HostTranscriptEntry[]): boolean => {
-  if (!oob?.delivered || !isFiniteTs(oob.receivedAtMs)) return false
-  const toks = [oob.token, oob.canaryId, ...(oob.correlationIds ?? [])].filter((t): t is string => Boolean(t && t.trim().length >= 6))
-  return toks.length > 0 && probes.some(p => isFiniteTs(p.timestampMs) && p.timestampMs <= oob.receivedAtMs! && toks.some(t => entryCarriesRequestToken(p, t)))
-}
+const oobBoundToProbes = (oob: HostOobEvent | undefined, probes: readonly HostTranscriptEntry[]): boolean => { if (!oob?.delivered || !isFiniteTs(oob.receivedAtMs)) return false; const toks = [oob.token, oob.canaryId, ...(oob.correlationIds ?? [])].filter((t): t is string => Boolean(t && t.trim().length >= 6)); return toks.length > 0 && probes.some(p => isFiniteTs(p.timestampMs) && p.timestampMs <= oob.receivedAtMs! && toks.some(t => entryCarriesRequestToken(p, t))) }
 const is2xx = (st: number | null | undefined): boolean => typeof st === 'number' && st >= 200 && st < 300
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
 const isExecArm = (e: HostTranscriptEntry, isTerm = false): boolean => e.step.arm === 'probe' || (!isTerm && e.step.arm === 'setup')
-const normOrigin = (o: string | null | undefined): string => (o ?? '').trim().replace(/\/+$/, '').toLowerCase()
+const normOrigin = (o: string | null | undefined): string => normalizeExchangeOrigin({ origin: o }) ?? ''
 const normHopPath = (p: string | null | undefined): string => { const s = (p ?? '').trim(); return !s ? '' : (cleanExactPath(s) || '/') }
 const matchesHopPath = (a: string, b: string): boolean => { const da = normHopPath(a), db = normHopPath(b); return Boolean(da && db && (da === db || matchesNormalizedCtrlPath(a, b))) }
 const normRouteFam = (p: string | null | undefined, eid?: string): string => normalizeCompositeTerminalEndpoint(p, eid)
@@ -238,18 +227,20 @@ export function deriveSignedTerminalOrigin(receipt: CompositeProofReceipt, entri
 }
 export function verifyHopTargetsAgainstExchanges(receipt: CompositeProofReceipt, entriesById: ReadonlyMap<string, HostTranscriptEntry>, tracesById?: ReadonlyMap<string, HostBrowserTrace>, oobById?: ReadonlyMap<string, HostOobEvent>): { ok: true } | { ok: false; reason: string } {
   const matchesEntry = (h: HopReceipt, e: HostTranscriptEntry): string | null => {
-    if (e.origin && normOrigin(e.origin) !== normOrigin(h.target.origin)) return `origin "${h.target.origin}" disagrees with signed exchange "${e.exchangeId}" origin "${e.origin}"`
+    if (e.origin && (!normOrigin(e.origin) || normOrigin(e.origin) !== normOrigin(h.target.origin))) return `origin "${h.target.origin}" disagrees with signed exchange "${e.exchangeId}" origin "${e.origin}"`
     if (h.target.method && e.step.method.toUpperCase() !== h.target.method.toUpperCase()) return `method "${h.target.method}" disagrees with signed exchange "${e.exchangeId}" method "${e.step.method}"`
     const exPaths = [e.step.pathAndQuery, e.step.route].filter((p): p is string => Boolean(p && p.trim()))
     return (h.target.pathAndQuery && exPaths.length > 0 && !exPaths.some(p => matchesHopPath(h.target.pathAndQuery!, p))) ? `route "${h.target.pathAndQuery}" disagrees with signed exchange "${e.exchangeId}" path "${exPaths[0]}"` : null
   }
   for (const h of receipt.hops) {
     const isTerm = h.hopId === receipt.terminalImpact.terminalHopId, hopOrigin = normOrigin(h.target.origin), ti = receipt.terminalImpact
+    if (h.target.origin?.trim() && !hopOrigin) return { ok: false, reason: `Hop "${h.hopId}" target origin "${h.target.origin}" is unparseable.` }
     if (h.exchangeIds.length > 0) {
       const allEx = h.exchangeIds.map(id => entriesById.get(id)).filter((e): e is HostTranscriptEntry => Boolean(e))
       const tiTermEx = isTerm && ti.terminalExchangeId && h.exchangeIds.includes(ti.terminalExchangeId) ? entriesById.get(ti.terminalExchangeId) : undefined
       const execEx = allEx.filter(e => isExecArm(e, isTerm)), cands = tiTermEx ? [tiTermEx] : (execEx.length > 0 ? execEx : allEx)
-      for (const e of cands) if (e.origin && normOrigin(e.origin) !== hopOrigin) return { ok: false, reason: `Hop "${h.hopId}" target origin "${h.target.origin}" disagrees with signed exchange "${e.exchangeId}" origin "${e.origin}".` }
+      for (const e of cands) if (e.origin?.trim() && normOrigin(e.origin) !== hopOrigin) return { ok: false, reason: `Hop "${h.hopId}" target origin "${h.target.origin}" disagrees with signed exchange "${e.exchangeId}" origin "${e.origin}".` }
+      for (const c of allEx) { const isCtrl = c.step.arm === 'control' || c.replayAttempt === 'ablation_control'; const par = isCtrl ? (c.origin?.trim() && normOrigin(c.origin) !== hopOrigin ? evaluateOriginParity(c, h.target) : cands.map(e => evaluateOriginParity(c, e)).find(r => !r.ok)) : (c.origin?.trim() && normOrigin(c.origin) !== hopOrigin ? evaluateOriginParity(c, h.target) : cands.filter(e => e !== c && (e.origin?.trim() || c.origin?.trim())).map(e => evaluateOriginParity(c, e)).find(r => !r.ok)); if (par && !par.ok) return { ok: false, reason: `Hop "${h.hopId}" ${isCtrl ? 'control ' : ''}exchange "${c.exchangeId}" breaks control-vs-probe origin parity (${par.rejectedBy}): ${par.reason}` } } // D2=B: every hop-bound exchange (controls and extra terminal-hop exchanges) must share the hop target / probe origin
       if (cands.length > 0 && !cands.some(e => matchesEntry(h, e) === null)) return { ok: false, reason: `Hop "${h.hopId}" target ${matchesEntry(h, cands[0]!)}.` }
       if (isTerm && !tiTermEx) { const termEx = [...allEx].reverse().find(e => e.step.arm === 'probe' && is2xx(e.step.status)); const err = termEx ? matchesEntry(h, termEx) : null; if (err) return { ok: false, reason: `Terminal hop "${h.hopId}" target ${err}.` } }
     } else if (h.browserTraceIds.length > 0 && tracesById) {
@@ -374,6 +365,7 @@ function verifyStateTransitionBinding(base: EdgeBase, edge: Extract<CausalEdgeBi
   for (const abId of edge.ablationExchangeIds) {
     if (hopExSet.has(abId)) return edgeFail(base, `Ablation exchange "${abId}" cannot reuse a hop exchange [hop_exchange_reuse].`)
     const ab = idx.entriesById.get(abId)!, st = ab.step.status, denied = typeof st === 'number' && ABLATION_DENIED_STATUSES.has(st)
+    const ablParity = evaluateOriginParity(ab, pair.to); if (!ablParity.ok) { diags.push(`${abId}: ${ablParity.rejectedBy}`); continue }
     if (ab.cleanSession === false) return edgeFail(base, `Ablation exchange "${abId}" had cleanSession=false (session/entity already mutated); run the ablation control BEFORE Hop "${fromHop.hopId}" or on a fresh untouched sibling entity (pass entityId).`)
     if (typeof st === 'number' && st >= 500) return edgeFail(base, `Ablation exchange "${abId}" returned server error ${st} [status=5xx].`)
     if (is2xx(st) && (logicalFallback || ab.step.evidenceRole !== 'invariant_preserved')) {
@@ -442,7 +434,10 @@ function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopolo
   const ti = receipt.terminalImpact, normCls = normalizeTerminalVulnClass(receipt.terminalVulnClass), rawOracleIn = ti.oracleInput ?? options.v8OracleInput
   const famRes = resolveV8OracleFamilyOrDiagnostic(ti.oracleFamily, normCls, rawOracleIn, inferV8OracleFamilyFromInput), inferredFam = famRes.ok && famRes.inferred ? famRes.family : null
   const isDualAbac = ti.oracleFamily === 'dual_tenant_abac' || normCls === 'dual_tenant_abac' || inferredFam === 'dual_tenant_abac', allowDualCrossTenant = isDualAbac || (CROSS_TENANT_CLASS_RE.test(normCls) && !/(?:^|_)(?:bola|idor)(?:_|$)/i.test(normCls))
-  const dualAbacExempt = (a: string | null): boolean => Boolean(a && dualAbacSet.has(a) && allowDualCrossTenant), labelFor = (a: string | null, rl?: string | null): string | null => mergePersonaRoleLabel(options.personaRoleLabels, a, rl)
+  const structuredMembershipsByActor = new Map<string, Array<{ role: string; tenant: string }>>()
+  for (const e of idx.entriesById.values()) { const ea = actorOf(e); if (!ea || ea.startsWith('cap:') || ANON_ACTOR_RE.test(ea)) continue; const er = (e.actorPrivilege ?? e.step.actor.role ?? '').trim().toLowerCase(), et = (e.actorTenant ?? e.step.actor.tenant ?? '').trim().toLowerCase(); if (er && et) { const list = structuredMembershipsByActor.get(ea) ?? []; if (!list.some(x => x.role === er && x.tenant === et)) list.push({ role: er, tenant: et }); structuredMembershipsByActor.set(ea, list) } }
+  const labelFor = (a: string | null, rl?: string | null): string | null => { const base = mergePersonaRoleLabel(options.personaRoleLabels, a, rl), pairs = a ? structuredMembershipsByActor.get(a) : undefined; if (!pairs?.length) return base; const existing = base ? parsePersonaPrivilegeProfile(a, null, base).allTenants : new Set<string>(), extra = pairs.filter(p => !existing.has(p.tenant)).map(p => `${p.role}@${p.tenant}`); return extra.length === 0 ? base : (base ? `${base}; ${extra.join(', ')}` : extra.join(', ')) }
+  const dualThirdTenantGap = (a: string | null): boolean => { if (!a || !dualAbacSet.has(a) || termTargetTenant === null) return false; const eff = labelFor(a, null), prof = parsePersonaPrivilegeProfile(a, null, eff), res = hasAuthorityInTenant({ actor: a, role: null, roleLabel: eff }, termTargetTenant); return prof.isMixedDual && !prof.allTenants.has(termTargetTenant) && !res.authorized && res.scope === 'non_admin_in_target_tenant' && res.role === 'none' }, allowDualFor = (a: string | null): boolean => allowDualCrossTenant || dualThirdTenantGap(a), dualAbacExempt = (a: string | null): boolean => Boolean(a && dualAbacSet.has(a) && allowDualFor(a)) // W4-P3: a multi-tenant persona with NO membership/authority at all in the concretely host-resolved (third) target tenant is not a shortcut persona under any access-control class label; member/viewer tenants keep class gating and an unresolvable target stays fail-closed
   const rootSet = new Set(dag.roots), dagCaps = new Set<string>(), probeTenants = new Set<string>(), boundTraces = new Set<string>(), boundOobs = new Set<string>(), forbiddenTraceCaps = new Set<string>(), privMutatorTenants = new Set<string>(), addPrivTenants = (a: string | null, r: string | null, rl?: string | null) => { const eff = labelFor(a, rl); for (const t of [...parsePersonaPrivilegeProfile(a, r, eff).adminTenants, ...collectElevatedTenants(eff)]) privMutatorTenants.add(t) }
   let publicRootHop: string | null = null, sawAuthAttacker = false // credential-less public root hops are sound only with a downstream authenticated attacker-arm hop
   const termHop = dag.hopsById.get(ti.terminalHopId)!, termExForDual = ti.terminalExchangeId ? idx.entriesById.get(ti.terminalExchangeId) : [...termHop.exchangeIds].reverse().map(id => idx.entriesById.get(id)!).find(e => e.step.arm === 'probe' && is2xx(e.step.status)), knownTenants = collectHostKnownTenants(options.personaRoleLabels, idx.entriesById.values(), e => probeTenantsOf(e, capIdx)), markersOf = (e: HostTranscriptEntry) => extractHostTargetMarkers(e, knownTenants, x => extractEntryTenantMarkers(x, knownTenants)), rbTier = ti.postChainReadbackExchangeIds.map(id => idx.entriesById.get(id)), termTargetTenant = resolveHostTargetTenant([[termExForDual], rbTier], markersOf), authIn = (a: string | null, r: string | null, rl: string | null | undefined, t: string | null): boolean => hasAuthorityInTenant({ actor: a, role: r, roleLabel: labelFor(a, rl) }, t).authorized
@@ -451,8 +446,8 @@ function verifyAttackerProvenance(receipt: CompositeProofReceipt, dag: DagTopolo
   const isForbiddenOnEntry = (a: string | null, r: string | null, rl: string | null | undefined, e: HostTranscriptEntry, isTermHop: boolean): boolean => {
     if (isBlockedByList(a)) return true
     const prof = parsePersonaPrivilegeProfile(a, r, labelFor(a, rl)); if (prof.alwaysForbidden || (isTermHop && authIn(a, r, rl, e === termExForDual ? termTargetTenant : resolveHostTargetTenant([[e], [termExForDual], rbTier], markersOf)))) return true; if (!prof.isMixedDual) return false // W4-P3: terminal-hop authority in the host-resolved (or unresolvable) target tenant is never cross-tenant impact
-    const allowPrime = Boolean(allowDualCrossTenant && termExForDual && !evaluateExchangeTenantPrivilege(termExForDual, prof, capIdx, { isTermHop: true, isDualTenantAbac: true, allowDualAbacPrimeHop: false }).forbidden && !authIn(a, r, rl, termTargetTenant))
-    return evaluateExchangeTenantPrivilege(e, prof, capIdx, { isTermHop, isDualTenantAbac: allowDualCrossTenant, allowDualAbacPrimeHop: allowPrime }).forbidden
+    const allowPrime = Boolean(allowDualFor(a) && termExForDual && !evaluateExchangeTenantPrivilege(termExForDual, prof, capIdx, { isTermHop: true, isDualTenantAbac: true, allowDualAbacPrimeHop: false }).forbidden && !authIn(a, r, rl, termTargetTenant))
+    return evaluateExchangeTenantPrivilege(e, prof, capIdx, { isTermHop, isDualTenantAbac: allowDualFor(a), allowDualAbacPrimeHop: allowPrime }).forbidden
   }
   const isAllowed = (a: string | null, r: string | null, rl?: string | null, targetTenant: string | null = termTargetTenant) => !(a !== null && forbiddenSet.has(a) && !dualAbacExempt(a)) && (allowedSet ? a !== null && (allowedSet.has(a) || dualAbacExempt(a)) : !authIn(a, r, rl, targetTenant))
   for (const ve of verifiedEdges) if (ve.verified && ve.kind === 'async_pivot_binding') { const ev = ve.evidence as { browserTraceId?: string; oobEventId?: string } | undefined; if (ev?.browserTraceId) boundTraces.add(`${ve.toHopId}:${ev.browserTraceId}`); if (ev?.oobEventId) boundOobs.add(`${ve.toHopId}:${ev.oobEventId}`) }
@@ -531,11 +526,12 @@ function verifyReplayMode(receipt: CompositeProofReceipt, dag: DagTopology, idx:
   if (!(st === 409 || st === 410 || ((st === 400 || st === 422) && CONSUMED_STATE_RE.test(serializeBodyText(failEx))))) return { ok: false, reason: `Mode B rejected: Mode-A returned HTTP ${st ?? 'null'} (requires 409/410/consumed-token).` }
   if (ti.preChainControlExchangeIds.length === 0) return { ok: false, reason: 'Mode B requires a pre-chain denied control on the terminal target.' }
   if (ti.postChainReadbackExchangeIds.length === 0) return { ok: false, reason: 'Mode B requires a post-chain readback proving persisted impact.' }
-  const termHop = dag.hopsById.get(ti.terminalHopId)!, probeTs = termHop.exchangeIds.map(id => idx.entriesById.get(id)!).filter(e => e.step.arm === 'probe' && isFiniteTs(e.timestampMs)).map(e => e.timestampMs!)
+  const termHop = dag.hopsById.get(ti.terminalHopId)!, termProbes = termHop.exchangeIds.map(id => idx.entriesById.get(id)!).filter(e => e.step.arm === 'probe'), probeTs = termProbes.filter(e => isFiniteTs(e.timestampMs)).map(e => e.timestampMs!)
   const refTs = probeTs.length > 0 ? Math.min(...probeTs) : null, termFam = routeFamily(termHop.target.pathAndQuery ?? ''), preSet = new Set(ti.preChainControlExchangeIds)
   const hasPre = ti.preChainControlExchangeIds.some(id => {
     const e = idx.entriesById.get(id)!
     if (e.step.arm !== 'control' || (e.step.status !== 401 && e.step.status !== 403) || !isFiniteTs(e.timestampMs) || (refTs !== null && e.timestampMs > refTs)) return false
+    if (Boolean(e.origin?.trim() && (!normOrigin(e.origin) || normOrigin(e.origin) !== normOrigin(termHop.target.origin))) || (termProbes.length > 0 && !termProbes.every(p => originsAgree(e, p)))) return false
     const cf = termFam && (e.step.route || e.step.pathAndQuery) ? routeFamily(e.step.route ?? e.step.pathAndQuery ?? '') : ''
     return !cf || cf === termFam || Boolean(termHop.entityId && entryMatchesEntity(e, termHop.entityId))
   })
@@ -662,14 +658,14 @@ function verifyTerminalImpactGate(
   const termMintedCred = Boolean(termEx && termRawActor?.startsWith('cap:') && !(isLoginCap(termRawActor, capIdx) && capIdx.loginActorOf(termRawActor)?.actor) && (upMintedCaps.has(termRawActor) || (termEx.cryptoAttestations ?? []).some(x => x.derivedCapabilityId === termRawActor && upMintedCaps.has(x.derivedFromCapabilityId)))) // terminal itself authenticates with a DAG-minted credential (never a pre-seeded persona borrowing another persona's control)
   const terminalCtrl = ctrlCandidates.map(id => idx.entriesById.get(id)).find((c): c is HostTranscriptEntry => {
     const allowedStatus = c && typeof c.step.status === 'number' && (DENIED_CONTROL_STATUSES.has(c.step.status) || (termAblationIds.has(c.exchangeId) && ABLATION_DENIED_STATUSES.has(c.step.status)))
-    if (!c || !allowedStatus || (termEx && c.exchangeId === termEx.exchangeId) || nonTermExSet.has(c.exchangeId) || (c.step.arm !== 'control' && c.replayAttempt !== 'ablation_control' && !(termAblationIds.has(c.exchangeId) && c.cleanSession === true))) return false
+    if (!c || !allowedStatus || (termEx && c.exchangeId === termEx.exchangeId) || nonTermExSet.has(c.exchangeId) || (c.step.arm !== 'control' && c.replayAttempt !== 'ablation_control' && !(termAblationIds.has(c.exchangeId) && c.cleanSession === true)) || Boolean(c.origin?.trim() && (!normOrigin(c.origin) || normOrigin(c.origin) !== normOrigin(termHop.target.origin))) || (termEx && !originsAgree(c, termEx))) return false // D2=B: a terminal control must share the terminal hop/probe origin (fail closed on one-sided/unparseable origins)
     const cRaw = actorOf(c), isCapCtrl = Boolean(cRaw?.startsWith('cap:'))
     if (isCapCtrl && cRaw !== termRawActor && !isLoginCap(cRaw!, capIdx)) return false
     const anonFor401 = !cRaw || ANON_ACTOR_RE.test(cRaw) || (isCapCtrl && cRaw !== termRawActor)
     const sameTenantForeignPeer = Boolean(receipt.hops.length >= 2 && hasExplicitVerifiedTermEdge && c.step.status === 403 && termEx && hasForeignTenantData && !hasAuthorityInTenant({ actor: cRaw, role: roleOf(c), roleLabel: mergePersonaRoleLabel(options.personaRoleLabels, cRaw, c.actorRoleLabel) }, termTargetTenant).authorized && probeTenantOf(c, capIdx) && probeTenantOf(c, capIdx) === probeTenantOf(termEx, capIdx) && cleanExactPath(c.step.pathAndQuery ?? c.step.route ?? '') === cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''))
     const mintedCredCtrl = termMintedCred && !isCapCtrl && Boolean(normAct(cRaw)) && upstreamEntries.some(u => sameCredIdentity(c, u, capIdx)) // base attacker persona denied; terminal authenticated with a credential minted inside the verified upstream DAG
     if ((c.step.status === 401 && termAuthd && anonFor401) || (termAuthd && !mintedCredCtrl && (!termEx || (!sameCredIdentity(c, termEx, capIdx) && !sameTenantForeignPeer)))) return false
-    const dotNorm = Boolean(termEx && (!c.origin || !termEx.origin || normOrigin(c.origin) === normOrigin(termEx.origin)) && c.step.method.toUpperCase() === termEx.step.method.toUpperCase() && canonicalNonAuthQuery(c.step.pathAndQuery ?? c.step.route ?? '') === canonicalNonAuthQuery(termEx.step.pathAndQuery ?? termEx.step.route ?? '') && matchesNormalizedDotSegmentPath(c.step.pathAndQuery ?? c.step.route, termEx.step.pathAndQuery ?? termEx.step.route))
+    const dotNorm = Boolean(termEx && originsAgree(c, termEx) && c.step.method.toUpperCase() === termEx.step.method.toUpperCase() && canonicalNonAuthQuery(c.step.pathAndQuery ?? c.step.route ?? '') === canonicalNonAuthQuery(termEx.step.pathAndQuery ?? termEx.step.route ?? '') && matchesNormalizedDotSegmentPath(c.step.pathAndQuery ?? c.step.route, termEx.step.pathAndQuery ?? termEx.step.route))
     return Boolean((termEx && (matchesBoundTerminalControl(c, termEx, ctrlCtx) || dotNorm)) || (postMutRb && matchesBoundTerminalControl(c, postMutRb, ctrlCtx)))
   })
   const hasCleanDeniedCtrl = Boolean(terminalCtrl), ctrlRejectReasons = hasCleanDeniedCtrl ? [] : diagnoseRejectedTerminalControls(ctrlCandidates, idx.entriesById, termEx, postMutRb, termFam, termRawActor, termAuthd, nonTermExSet, termAblationIds, hasExplicitVerifiedTermEdge, hasForeignTenantData, receipt.hops.length, capIdx, { normRouteFam, matchesNormalizedCtrlPath, matchesBoundTerminalControl: (c, ref) => matchesBoundTerminalControl(c, ref, ctrlCtx), sameCredIdentity, probeTenantOf, isLoginCap })
@@ -693,7 +689,7 @@ function verifyTerminalImpactGate(
   const ctrlHint = contract === 'auth_or_logic' || Boolean(termEx && !stepReadsState(termEx.step)) ? STATE_MUTATION_CONTROL_HINT : TERMINAL_IMPACT_UNPROVEN_HINT // contract-accurate remediation: mutation/approval terminals need a pre-mutation control, not a handle fetch
   if (!singleHopProofOk && !customOracleOk && !hasCleanDeniedCtrl && !hasDerivedTerminalProof) return failUnproven(`Missing clean denied control (401/403/404) bound to terminal target for ${receipt.terminalVulnClass}. ${ctrlHint}`, ['clean_denied_control_401_403_404'], ctrlHint)
   if ((!termEx && !hasPostMutation) || !termEndpoint || !termFam) return failUnproven(`Missing concrete terminal exchange or endpoint for ${receipt.terminalVulnClass}. ${TERMINAL_IMPACT_UNPROVEN_HINT}`, ['terminal_exchange_with_endpoint'])
-  const ownOrgErr = evaluateOwnScopeTerminalGuard({ normCls, contract, isPrivEscCls: PRIV_ESC_CLASS_RE.test(normCls), isCrossTenantCls, termEx, terminalCtrl, attackerTenants, personaRoleLabels: options.personaRoleLabels, ownTenantOnly, hasForeignTenantData, reflectedTenantOnly, hasPostMutation, hasV8Oracle: Boolean(v8Default), isReadOnlyDir: isReadOnlyDirectoryOrMetadataImpact(termEx), hasTermDerivedCrypto, hasVerifiedTermStateTransition: verifiedEdges.some(e => e.toHopId === termHop.hopId && e.verified && e.kind === 'state_transition_binding'), hasVerifiedTermValueBinding: verifiedEdges.some(e => e.toHopId === termHop.hopId && e.verified && e.kind === 'value_binding'), hopCount: receipt.hops.length, upstreamEntries, preChainControlIds: ti.preChainControlExchangeIds, entriesById: idx.entriesById })
+  const ownOrgErr = evaluateOwnScopeTerminalGuard({ normCls, contract, isPrivEscCls: PRIV_ESC_CLASS_RE.test(normCls), isCrossTenantCls, termEx, terminalCtrl, attackerTenants, personaRoleLabels: options.personaRoleLabels, ownTenantOnly, hasForeignTenantData, reflectedTenantOnly, hasPostMutation, hasV8Oracle: Boolean(v8Default), isReadOnlyDir: isReadOnlyDirectoryOrMetadataImpact(termEx, hasPostMutation), hasTermDerivedCrypto, hasVerifiedTermStateTransition: verifiedEdges.some(e => e.toHopId === termHop.hopId && e.verified && e.kind === 'state_transition_binding'), hasVerifiedTermValueBinding: verifiedEdges.some(e => e.toHopId === termHop.hopId && e.verified && e.kind === 'value_binding'), hopCount: receipt.hops.length, upstreamEntries, preChainControlIds: ti.preChainControlExchangeIds, entriesById: idx.entriesById })
   if (ownOrgErr) return failUnproven(ownOrgErr)
   if (!v8Default && isCrossTenantCls && !crossTenantSatisfied) return failUnproven('terminal_impact_unproven: cross-tenant class requires positive non-reflected foreign tenant data (request URL/query tokens stripped) or persisted mutation readback.')
   if (termEx && !hasPostMutation && (!hasBody || isStub || (ownTenantOnly && crossOrReplay))) return failUnproven()
