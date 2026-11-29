@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { cn } from '../../lib/cn.ts'
-import type { GithubAppInstallationSummary, GithubAuthKind, GithubPatKind } from '../../server/github-connector.ts'
+import type { GithubAppInstallationSummary, GithubAuthKind, GithubPatKind } from '../../shared/github-types.ts'
 import { Badge } from '../ui/badge.tsx'
 import { Button, buttonVariants } from '../ui/button.tsx'
 

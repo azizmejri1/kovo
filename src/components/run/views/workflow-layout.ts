@@ -7,7 +7,7 @@
 // pulled toward the rows of their parents so handoffs read left to right.
 import { useMemo, useSyncExternalStore } from 'react'
 import { workerHistory } from '../../../domain.ts'
-import { isLiveWorkerStatus } from '../../../server/run-status.ts'
+import { isLiveWorkerStatus } from '../../../shared/run-status.ts'
 import { isTerminalStepStatus } from '../../../step-status.ts'
 import { useRunModel } from '../data.tsx'
 import type { Assignment, ChainStep, RunEvent, RunModel } from '../model.ts'

@@ -15,8 +15,8 @@ import {
   maxRpsPerOriginCeiling,
 } from '../../domain.ts'
 import type { ApprovalPolicy } from '../../domain.ts'
-import { canOfferResumeButton, isRunDeleteBlocked, isRunEditable } from '../../server/run-status.ts'
-import type { RunActivity } from '../../server/run-status.ts'
+import { canOfferResumeButton, isRunDeleteBlocked, isRunEditable } from '../../shared/run-status.ts'
+import type { RunActivity } from '../../shared/run-status.ts'
 import { approvalPolicyMeta, capabilityTierMeta, RUN_PHASES, runLifecycleMeta, runLifecycleOf, runModeMeta, runModeOf, runPhaseOf } from '../run-state.ts'
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog.tsx'
 import { useRun, useRunModel } from './data.tsx'

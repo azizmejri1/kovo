@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { readGraphDigest, readWorkerSessionAction } from '../../../actions.ts'
-import type { WorkerSessionData } from '../../../server/worker-session-reader.ts'
+import type { WorkerSessionData } from '../../../shared/worker-session.ts'
 import { useRun, useRunModel } from '../data.tsx'
 import { Disclosure, EmptyState, FindingTitle, HostLabel, InlineError, LinkRow, Props, Section, Tag } from '../display.tsx'
 import {

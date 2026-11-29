@@ -130,10 +130,6 @@
     "src/server/run-actor.ts::evictRunFromExecutionState",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
     "src/server/run-snapshot.ts::snapshotFileModes",
-    "src/server/run-status.ts::CANONICAL_RESUMABLE_NON_TERMINAL_RUN_STATUSES",
-    "src/server/run-status.ts::RUN_STATUS_CLASSIFICATION",
-    "src/server/run-status.ts::isActivelyExecutingRunStatus",
-    "src/server/run-status.ts::isResumableNonTerminalRunStatus",
     "src/server/scope-policy.ts::isBenignInfrastructureOrigin",
     "src/server/scope-policy.ts::resolveEffectiveHttpMethod",
     "src/server/scoped-browser.ts::visitPage",
@@ -189,30 +185,6 @@
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
-    },
-    {
-      "key": "src/server/run-status.ts::CANONICAL_RESUMABLE_NON_TERMINAL_RUN_STATUSES",
-      "owner": "r2-03-merge-gate",
-      "ticket": "R2-03-PREEXISTING-RUN-STATUS",
-      "expires": "2026-12-10"
-    },
-    {
-      "key": "src/server/run-status.ts::isActivelyExecutingRunStatus",
-      "owner": "r2-03-merge-gate",
-      "ticket": "R2-03-PREEXISTING-RUN-STATUS",
-      "expires": "2026-12-10"
-    },
-    {
-      "key": "src/server/run-status.ts::isResumableNonTerminalRunStatus",
-      "owner": "r2-03-merge-gate",
-      "ticket": "R2-03-PREEXISTING-RUN-STATUS",
-      "expires": "2026-12-10"
-    },
-    {
-      "key": "src/server/run-status.ts::RUN_STATUS_CLASSIFICATION",
-      "owner": "r2-03-merge-gate",
-      "ticket": "R2-03-PREEXISTING-RUN-STATUS",
-      "expires": "2026-12-10"
     }
   ]
 }

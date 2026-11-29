@@ -348,7 +348,7 @@ export const callGraphResultSchema = z.object({
   })),
   evidencePath: z.string().optional(), durationMs: z.number().int().min(0),
 })
-
+import type * as WorkerProtocol from '../../worker/protocol.ts' // compile-time host <-> worker wire parity only (erased at runtime)
 export type WorkerJob = z.input<typeof jobSchema>
 export type WorkerResult = z.output<typeof resultSchema>
 export type SastEngine = z.infer<typeof sastEngineSchema>
@@ -365,7 +365,7 @@ export type AstVerifyResult = z.output<typeof astVerifyResultSchema>
 export type CallGraphRequest = z.input<typeof callGraphRequestSchema>
 export type CallGraphResult = z.output<typeof callGraphResultSchema>
 export { ptcExecRequestSchema, ptcExecResultSchema, type PtcExecRequest, type PtcExecResult }
-
+type _WorkerProtocolParity = WorkerProtocol.AssertProtocolParity<[WorkerProtocol.ProtocolParity<WorkerJob, WorkerProtocol.WorkerJob>, WorkerProtocol.ProtocolParity<WorkerResult, WorkerProtocol.WorkerResult>, WorkerProtocol.ProtocolParity<SastEngine, WorkerProtocol.SastEngine>, WorkerProtocol.ProtocolParity<SastSeverity, WorkerProtocol.SastSeverity>, WorkerProtocol.ProtocolParity<SastFinding, WorkerProtocol.SastFinding>, WorkerProtocol.ProtocolParity<SastScanRequest, WorkerProtocol.SastScanRequest>, WorkerProtocol.ProtocolParity<SastScanResult, WorkerProtocol.SastScanResult>, WorkerProtocol.ProtocolParity<OfflineScriptRequest, WorkerProtocol.OfflineScriptRequest>, WorkerProtocol.ProtocolParity<OfflineScriptResult, WorkerProtocol.OfflineScriptResult>, WorkerProtocol.ProtocolParity<VerifyScriptRequest, WorkerProtocol.HostVerifyScriptRequest>, WorkerProtocol.ProtocolParity<VerifyScriptResult, WorkerProtocol.VerifyScriptResult>, WorkerProtocol.ProtocolParity<PtcExecRequest, WorkerProtocol.HostPtcExecRequest>, WorkerProtocol.ProtocolParity<PtcExecResult, WorkerProtocol.PtcExecResult>, WorkerProtocol.ProtocolParity<AstVerifyRequest, WorkerProtocol.AstVerifyRequest>, WorkerProtocol.ProtocolParity<AstVerifyResult, WorkerProtocol.AstVerifyResult>, WorkerProtocol.ProtocolParity<CallGraphRequest, WorkerProtocol.CallGraphRequest>, WorkerProtocol.ProtocolParity<CallGraphResult, WorkerProtocol.HostCallGraphResult>, WorkerProtocol.ProtocolParity<z.infer<typeof callGraphSinkKindSchema>, WorkerProtocol.CallGraphSinkKind>]>
 export interface WorkerSession {
   readonly ptcHostDir?: string
   stage(name: string, content: string, signal: AbortSignal): Promise<string>

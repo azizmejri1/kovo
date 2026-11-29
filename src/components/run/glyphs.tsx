@@ -1,7 +1,7 @@
 // Status and severity glyphs. Shape always doubles colour (colour-blind safe).
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { assertNever } from '../../server/run-status.ts'
+import { assertNever } from '../../shared/run-status.ts'
 import type { FindingFixState } from '../../findings-view.ts'
 import { getStepStatusMeta, STEP_STATUS, type ChainStepStatus } from '../../step-status.ts'
 import { Icon } from './icons.tsx'

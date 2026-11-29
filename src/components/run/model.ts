@@ -3,7 +3,7 @@
 // re-deriving. Everything is real data; no links are invented.
 import type { RunDetail } from '../run-state.ts'
 import { projectRunFindings } from '../../findings-view.ts'
-import { isTerminalRunStatus } from '../../server/run-status.ts'
+import { isTerminalRunStatus } from '../../shared/run-status.ts'
 import { capF, firstSentence, host, sharedApex, words } from './format.ts'
 import { COV_L, covCat, FSTAT_ORDER, PHASE_LABEL, PHASE_ORDER, runLifecycleMeta, runLifecycleOf, SEV, SEV_ORDER } from './meta.ts'
 import type { RiskTier, RunLifecycle, Severity } from './meta.ts'

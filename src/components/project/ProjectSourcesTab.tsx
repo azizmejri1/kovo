@@ -16,7 +16,7 @@ import {
 } from '../../actions-sources.ts'
 import { maxSpecBytes } from '../../domain.ts'
 import { cn } from '../../lib/cn.ts'
-import type { ProjectMountedRepo } from '../../server/github-repo-sync.ts'
+import type { ProjectMountedRepo } from '../../shared/github-types.ts'
 import { formatHumanTime, FormError, useAction } from '../common.tsx'
 import { Icon } from '../run/icons.tsx'
 import { Badge } from '../ui/badge.tsx'

@@ -1,7 +1,7 @@
 import { createFileRoute, Link, notFound, useLocation, useNavigate, useRouter } from '@tanstack/react-router'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { projectData, removeProject, removeProjectAsset, testPersonaAuthAction } from '../actions.ts'
-import { isRunDeleteBlocked } from '../server/run-status.ts'
+import { isRunDeleteBlocked } from '../shared/run-status.ts'
 import { Icon } from '../components/run/icons.tsx'
 import { formatCount } from '../components/run-state.ts'
 import { ProjectEditModal } from '../components/project/ProjectEditModal.tsx'

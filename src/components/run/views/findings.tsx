@@ -14,7 +14,7 @@ import type { OperatorTriage, OperatorTriageStatus } from '../../../actions-tria
 import { ACTIVE_TRIAGE_BUCKETS, indexFindingFixStates, projectTriagedFindings, runFindingsScopeContext } from '../../../findings-view.ts'
 import type { FindingFixState, FindingTriageBucket, TriagedFindingRow } from '../../../findings-view.ts'
 import { Dropdown, FilterBox, Tabs } from '../controls.tsx'
-import { canOfferResumeButton } from '../../../server/run-status.ts'
+import { canOfferResumeButton } from '../../../shared/run-status.ts'
 import { useRun, useRunModel, useVerdict } from '../data.tsx'
 import { EmptyState, FindingTitle, KbdGroup, Seg, Tag } from '../display.tsx'
 import { host } from '../format.ts'

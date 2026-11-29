@@ -30,7 +30,7 @@ import { Input, NativeSelect, Textarea } from '../components/ui/input.tsx'
 import { HintTooltip } from '../components/ui/tooltip.tsx'
 import type { RunStatus } from '../domain.ts'
 import { cn } from '../lib/cn.ts'
-import { isCanonicalRunStatus, isTerminalRunStatus } from '../server/run-status.ts'
+import { isCanonicalRunStatus, isTerminalRunStatus } from '../shared/run-status.ts'
 
 type HomeSearch = { new?: string }
 

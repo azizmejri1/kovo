@@ -6,7 +6,7 @@ import {
 } from '../../actions-auth-capture.ts'
 import type { PersonaAuthKind, PersonaLoginAdapter, PersonaPrivilege, PublicPersona } from '../../domain.ts'
 import { cn } from '../../lib/cn.ts'
-import { parseCurlOrHeaderInput } from '../../server/curl-parse.ts'
+import { parseCurlOrHeaderInput } from '../../shared/curl-parse.ts'
 import { useAction } from '../common.tsx'
 import { Icon } from '../run/icons.tsx'
 import { Badge } from '../ui/badge.tsx'

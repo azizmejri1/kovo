@@ -8,160 +8,45 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { Bash, InMemoryFs, MountableFs, OverlayFs } from 'just-bash'
 import { buildCallGraphFromFiles, runAnalyzer } from './analyzers.ts'
-import type { AnalyzerName, CallGraphBuildResult, CallGraphSinkKind } from './analyzers.ts'
+import type {
+  AstVerifyRequest,
+  AstVerifyResult,
+  CallGraphRequest,
+  CallGraphResult,
+  OfflineScriptRequest,
+  OfflineScriptResult,
+  OneShotInput,
+  PtcExecRequest,
+  PtcExecResult,
+  SastEngine,
+  SastFinding,
+  SastScanRequest,
+  SastScanResult,
+  SastSeverity,
+  SessionMessage,
+  VerifyScriptRequest,
+  VerifyScriptResult,
+} from './protocol.ts'
 
-export type SastEngine = 'opengrep' | 'ast-grep' | 'gitleaks' | 'trufflehog' | 'trivy-fs' | 'bandit'
-export type SastSeverity = 'critical' | 'high' | 'medium' | 'low' | 'info'
-
-export interface SastFinding {
-  engine: SastEngine
-  ruleId: string
-  severity: SastSeverity
-  file: string
-  line: number
-  endLine?: number
-  message: string
-  maskedPreview: string
-  cwe?: string
-}
-
-export interface SastScanRequest {
-  repo: string
-  engines: SastEngine[]
-  paths?: string[]
-  ruleFilter?: string
-  timeoutMs?: number
-}
-
-export interface SastScanResult {
-  repo: string
-  enginesRun: SastEngine[]
-  engineStatus: Record<string, { ok: boolean; count: number; durationMs: number; toolVersion?: string; note?: string }>
-  findings: SastFinding[]
-  totalFindings: number
-  truncated: boolean
-  evidencePath?: string
-  durationMs: number
-}
-
-export interface OfflineScriptRequest {
-  runtime: 'python' | 'node'
-  code: string
-  timeoutMs?: number
-}
-
-export interface OfflineScriptResult {
-  runtime: 'python' | 'node'
-  exitCode: number
-  stdout: string
-  stderr: string
-  durationMs: number
-  timedOut: boolean
-}
-
-/** kovo_verify script execution (Layer-3 SDK staged into the sandbox at call time). */
-export interface VerifyScriptRequest {
-  runtime: 'ts'
-  code: string
-  nonce: string
-  /** SDK source files (zero-dep TypeScript) written next to the script. */
-  sdkFiles?: Array<{ name: string; content: string }>
-  timeoutMs?: number
-  /** Optional per-attempt RPC paths (used inside per-run warm verify containers). */
-  rpcSocket?: string
-  rpcTokenFile?: string
-  rpcContextFile?: string
-}
-
-export interface VerifyScriptResult {
-  runtime: 'ts'
-  exitCode: number
-  /** Parsed proof document (claims only; stdout is never evidence). */
-  result: unknown
-  stdout: string
-  stderr: string
-  durationMs: number
-  timedOut: boolean
-}
-
-export interface PtcExecRequest {
-  code: string
-  clientCode: string
-  timeoutMs?: number
-  maxOutputBytes?: number
-}
-
-export interface PtcExecResult {
-  ok: boolean
-  result: unknown
-  stdout: string
-  stderr: string
-  exitCode: number
-  durationMs: number
-  timedOut?: boolean
-  error?: string
-}
-
-export interface AstVerifyRequest {
-  repo: string
-  file: string
-  startLine: number
-  endLine: number
-  engine: 'opengrep' | 'ast-grep'
-  ruleOrPattern: string
-  timeoutMs?: number
-}
-
-export interface AstVerifyResult {
-  verified: boolean
-  engine: 'opengrep' | 'ast-grep'
-  repo: string
-  file: string
-  startLine: number
-  endLine: number
-  matchedLines: number[]
-  codeExcerpt: string
-  matchCount: number
-  durationMs: number
-  reason?: string
-}
-
-type OneShotInput =
-  | {
-      op?: 'exec'
-      files: Array<{ name: string; content: string }>
-      command: string
-      outputs: string[]
-      timeoutMs?: number
-    }
-  | ({ op: 'ast_verify' } & AstVerifyRequest)
-
-export interface CallGraphRequest {
-  repo: string
-  paths?: string[]
-  maxDepth?: number
-  customGuardPatterns?: string[]
-  customSanitizerPatterns?: string[]
-  customSinkPatterns?: Array<{ pattern: string; sinkKind: CallGraphSinkKind }>
-}
-
-export interface CallGraphResult extends CallGraphBuildResult {
-  repo: string
-  evidencePath?: string
-  durationMs: number
-}
-
-type SessionMessage =
-  | { id: string; op: 'stage'; name: string; content: string }
-  | { id: string; op: 'exec'; command: string; outputs: string[]; timeoutMs?: number }
-  | { id: string; op: 'analyze'; tool: AnalyzerName; args: Record<string, unknown> }
-  | ({ id: string; op: 'sast' } & SastScanRequest)
-  | ({ id: string; op: 'script' } & OfflineScriptRequest)
-  | ({ id: string; op: 'verify' } & VerifyScriptRequest)
-  | ({ id: string; op: 'ptc' } & PtcExecRequest)
-  | ({ id: string; op: 'ast_verify' } & AstVerifyRequest)
-  | ({ id: string; op: 'call_graph' } & CallGraphRequest)
-  | { id: string; op: 'shutdown' }
+// Worker <-> host wire types live in `./protocol.ts` (type-only import: the worker image copies
+// `analyzers.ts` + `bridge.ts` only, and type imports are erased under Node type stripping).
+export type {
+  AstVerifyRequest,
+  AstVerifyResult,
+  CallGraphRequest,
+  CallGraphResult,
+  OfflineScriptRequest,
+  OfflineScriptResult,
+  PtcExecRequest,
+  PtcExecResult,
+  SastEngine,
+  SastFinding,
+  SastScanRequest,
+  SastScanResult,
+  SastSeverity,
+  VerifyScriptRequest,
+  VerifyScriptResult,
+} from './protocol.ts'
 
 const maxInputBytes = 16 * 1024 * 1024
 const maxOutputBytes = 256 * 1024

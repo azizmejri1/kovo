@@ -6,7 +6,7 @@
 // worker listed once). Inspectors: worker, stack, queued steps, step, graph digest.
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { isTerminalRunStatus } from '../../../server/run-status.ts'
+import { isTerminalRunStatus } from '../../../shared/run-status.ts'
 import { Dropdown, FilterBox, Tabs } from '../controls.tsx'
 import { useRun, useRunModel } from '../data.tsx'
 import { EmptyState, Kbd, KbdGroup, Seg, Tag } from '../display.tsx'
