@@ -58,6 +58,7 @@ export function stripSourceCommentsAst(code: string, filePath: string): string {
 /** Resolve `relPath` strictly inside `repoRoot` (rejects `..`, absolute escapes, NUL bytes, and symlink escapes). */
 export function assertConfinedRepoPath(repoRoot: string, relPath: string): string {
   if (typeof repoRoot !== 'string' || !repoRoot.trim()) throw new Error('repo_root_missing')
+  if (repoRoot.includes('\0')) throw new Error('repo_path_nul_byte')
   if (typeof relPath !== 'string' || !relPath.trim()) throw new Error('repo_path_empty')
   if (relPath.includes('\0')) throw new Error('repo_path_nul_byte')
   if (isAbsolute(relPath) || /^[A-Za-z]:[\\/]/.test(relPath) || relPath.startsWith('\\')) throw new Error('repo_path_absolute')

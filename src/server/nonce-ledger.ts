@@ -181,8 +181,7 @@ const DETERMINISTIC_ZERO_CLOCK = (): number => 0
  */
 export class NonceLedger {
   readonly #runKeys = new Map<string, Buffer>()
-  readonly #runStampIds = new Map<string, Set<string>>()
-  readonly #stampsById = new Map<string, InMemoryStampEntry>()
+  readonly #stampsByRun = new Map<string, Map<string, InMemoryStampEntry>>()
   readonly #persistence?: NonceLedgerPersistence
   readonly #clock: () => number
 
@@ -191,11 +190,16 @@ export class NonceLedger {
     this.#clock = options.now ?? DETERMINISTIC_ZERO_CLOCK
   }
 
+  private loadValidatedPersistedKey(runId: string): Buffer | null {
+    const persistedHex = this.#persistence?.loadRunKey(runId)
+    if (typeof persistedHex !== 'string' || !SHA256_HEX_RE.test(persistedHex)) return null
+    return Buffer.from(persistedHex, 'hex')
+  }
+
   private getOrCreateRunKey(runId: string): Buffer {
     const existing = this.#runKeys.get(runId)
     if (existing) return existing
-    const persistedHex = this.#persistence?.loadRunKey(runId)
-    const key = persistedHex ? Buffer.from(persistedHex, 'hex') : randomBytes(32)
+    const key = this.loadValidatedPersistedKey(runId) ?? randomBytes(32)
     this.#runKeys.set(runId, key)
     return key
   }
@@ -203,9 +207,8 @@ export class NonceLedger {
   private lookupRunKey(runId: string): Buffer | null {
     const existing = this.#runKeys.get(runId)
     if (existing) return existing
-    const persistedHex = this.#persistence?.loadRunKey(runId)
-    if (!persistedHex) return null
-    const key = Buffer.from(persistedHex, 'hex')
+    const key = this.loadValidatedPersistedKey(runId)
+    if (!key) return null
     this.#runKeys.set(runId, key)
     return key
   }
@@ -219,8 +222,8 @@ export class NonceLedger {
     if (!runId) {
       throw new Error('NonceLedger.mintStamp requires a non-empty host runId.')
     }
-    const key = this.getOrCreateRunKey(runId)
     const stampId = normNullable(options.stampId) ?? `nst_${binding.oracleId}_${randomUUID()}`
+    const key = this.getOrCreateRunKey(runId)
     const mintedAtMs = options.mintedAtMs ?? this.#clock()
     const payloadJson = options.persistPayload === false
       ? null
@@ -258,12 +261,15 @@ export class NonceLedger {
     binding: Partial<Omit<NonceBinding, 'runId' | 'oracleId'>>,
     suffix?: string,
   ): HostMinted<NonceStamp> | null {
-    const entry = this.resolveEntry(baseStamp.stampId)
+    const baseRunId = normNullable(baseStamp.runId)
+    if (!baseRunId) return null
+    const entry = this.resolveEntry(baseStamp.stampId, baseRunId)
     if (!entry) return null
     const key = this.lookupRunKey(entry.stamp.runId)
     if (!key) return null
     const expectedMac = computeStampMac(key, entry.stamp)
     if (!constantTimeHexEqual(baseStamp.mac, expectedMac)) return null
+    if (canonicalStampInput(baseStamp) !== canonicalStampInput(entry.stamp)) return null
     const mergeDim = (
       parent: string | null,
       requested: string | null | undefined,
@@ -335,14 +341,29 @@ export class NonceLedger {
    * through the persistence port so post-restart retest re-verification succeeds without DB
    * writes on hot probes. `citedAtMs` defaults to the injected clock.
    */
-  citeStamp(stampIdOrStamp: string | NonceStamp, options: { citedAtMs?: number } = {}): boolean {
-    const stampId = typeof stampIdOrStamp === 'string' ? stampIdOrStamp : stampIdOrStamp.stampId
-    const entry = this.resolveEntry(stampId)
+  citeStamp(stampIdOrStamp: string | NonceStamp, options: { citedAtMs?: number; runId?: string } = {}): boolean {
+    const isObj = typeof stampIdOrStamp !== 'string'
+    const stampId = isObj ? stampIdOrStamp.stampId : stampIdOrStamp
+    const scopedRunId = isObj ? normNullable(stampIdOrStamp.runId) : normNullable(options.runId)
+    if (isObj && !scopedRunId) return false
+    const entry = this.resolveEntry(stampId, scopedRunId)
     if (!entry) return false
     const key = this.lookupRunKey(entry.stamp.runId)
     if (!key) return false
-    entry.cited = true
+    if (isObj) {
+      const recomputedMac = computeStampMac(key, entry.stamp)
+      if (
+        !constantTimeHexEqual(entry.stamp.mac, recomputedMac)
+        || !constantTimeHexEqual(stampIdOrStamp.mac, recomputedMac)
+        || canonicalStampInput(stampIdOrStamp) !== canonicalStampInput(entry.stamp)
+      ) {
+        return false
+      }
+    }
     if (this.#persistence) {
+      const persisted = this.#persistence.loadCitedStamp(entry.stamp.stampId)
+      if (persisted && persisted.stamp.runId !== entry.stamp.runId) return false
+      entry.cited = true
       const now = options.citedAtMs ?? this.#clock()
       this.#persistence.saveRunKeyIfAbsent(entry.stamp.runId, key.toString('hex'), now)
       this.#persistence.saveCitedStamp({
@@ -350,7 +371,9 @@ export class NonceLedger {
         payloadJson: entry.payloadJson,
         citedAtMs: now,
       })
+      return true
     }
+    entry.cited = true
     return true
   }
 
@@ -360,13 +383,13 @@ export class NonceLedger {
    * (B3: rejects tampered SQLite `payload_json` rows fail-closed).
    */
   getVerifiedPayload<T = unknown>(stampId: string, expectedRunId?: string | null): T | null {
-    const entry = this.resolveEntry(stampId)
+    const normRun = normNullable(expectedRunId)
+    const entry = this.resolveEntry(stampId, normRun)
     if (!entry || entry.payloadJson === null) return null
     const key = this.lookupRunKey(entry.stamp.runId)
     if (!key) return null
     const expectedMac = computeStampMac(key, entry.stamp)
     if (!constantTimeHexEqual(entry.stamp.mac, expectedMac)) return null
-    const normRun = normNullable(expectedRunId)
     if (normRun !== null && entry.stamp.runId !== normRun) return null
     if (hashNoncePayload(entry.payloadJson) !== entry.stamp.payloadDigest) return null
     try {
@@ -387,9 +410,12 @@ export class NonceLedger {
     options: { citeOnVerify?: boolean } = {},
   ): HostMinted<NonceStamp> | null {
     if (!stamp || typeof stamp.stampId !== 'string' || typeof stamp.mac !== 'string') return null
-    const entry = this.resolveEntry(stamp.stampId)
+    const expectedRunId = normNullable(expected.runId)
+    if (expectedRunId === null) return null
+    const entry = this.resolveEntry(stamp.stampId, expectedRunId)
     if (!entry) return null
     const stored = entry.stamp
+    if (stored.runId !== expectedRunId) return null
     const key = this.lookupRunKey(stored.runId)
     if (!key) return null
 
@@ -405,8 +431,6 @@ export class NonceLedger {
       if (stored.oracleId !== 'canary') return null
     }
     if (stored.oracleId !== expected.oracleId) return null
-    const expectedRunId = normNullable(expected.runId)
-    if (expectedRunId === null || stored.runId !== expectedRunId) return null
 
     if (expected.origin !== undefined) {
       const expOrigin = normOrigin(expected.origin)
@@ -458,25 +482,41 @@ export class NonceLedger {
 
   /** Number of in-memory stamps currently tracked for a run (diagnostic/test helper). */
   inMemoryStampCount(runId?: string): number {
-    if (runId !== undefined) return this.#runStampIds.get(runId)?.size ?? 0
-    return this.#stampsById.size
+    if (runId !== undefined) {
+      const normRunId = normNullable(runId)
+      return normRunId ? (this.#stampsByRun.get(normRunId)?.size ?? 0) : 0
+    }
+    let total = 0
+    for (const runMap of this.#stampsByRun.values()) total += runMap.size
+    return total
   }
 
   /** Dispose all in-memory keys and stamps for a completed/deleted run (wired to `registerRunDisposer` by the ledger owner). */
   disposeRun(runId: string): void {
-    this.#runKeys.delete(runId)
-    const ids = this.#runStampIds.get(runId)
-    if (ids) {
-      for (const id of ids) this.#stampsById.delete(id)
-      this.#runStampIds.delete(runId)
-    }
+    const normRunId = normNullable(runId)
+    if (!normRunId) return
+    this.#runKeys.delete(normRunId)
+    this.#stampsByRun.delete(normRunId)
   }
 
-  private resolveEntry(stampId: string): InMemoryStampEntry | null {
-    const inMem = this.#stampsById.get(stampId)
-    if (inMem) return inMem
+  private resolveEntry(stampId: string, scopedRunId?: string | null): InMemoryStampEntry | null {
+    const normRun = normNullable(scopedRunId)
+    if (normRun !== null) {
+      const inMem = this.#stampsByRun.get(normRun)?.get(stampId)
+      if (inMem) return inMem
+    } else {
+      let match: InMemoryStampEntry | null = null
+      for (const runMap of this.#stampsByRun.values()) {
+        const candidate = runMap.get(stampId)
+        if (!candidate) continue
+        if (match) return null // Ambiguous stampId across multiple runs without explicit runId → fail closed.
+        match = candidate
+      }
+      if (match) return match
+    }
     const persisted = this.#persistence?.loadCitedStamp(stampId)
     if (!persisted) return null
+    if (normRun !== null && persisted.stamp.runId !== normRun) return null
     // B3: Cryptographically verify MAC and payloadDigest BEFORE hydrating any persisted SQLite row.
     const key = this.lookupRunKey(persisted.stamp.runId)
     if (!key) return null
@@ -495,19 +535,16 @@ export class NonceLedger {
   }
 
   private storeInMemory(stamp: HostMinted<NonceStamp>, payloadJson: string | null, cited = false): void {
-    let runIds = this.#runStampIds.get(stamp.runId)
-    if (!runIds) {
-      runIds = new Set<string>()
-      this.#runStampIds.set(stamp.runId, runIds)
+    let runMap = this.#stampsByRun.get(stamp.runId)
+    if (!runMap) {
+      runMap = new Map<string, InMemoryStampEntry>()
+      this.#stampsByRun.set(stamp.runId, runMap)
     }
-    runIds.add(stamp.stampId)
-    this.#stampsById.set(stamp.stampId, { stamp, payloadJson, cited })
-    if (runIds.size > MAX_IN_MEMORY_STAMPS_PER_RUN) {
-      const oldest = runIds.values().next().value
-      if (oldest !== undefined) {
-        runIds.delete(oldest)
-        this.#stampsById.delete(oldest)
-      }
+    runMap.delete(stamp.stampId)
+    runMap.set(stamp.stampId, { stamp, payloadJson, cited })
+    if (runMap.size > MAX_IN_MEMORY_STAMPS_PER_RUN) {
+      const oldest = runMap.keys().next().value
+      if (oldest !== undefined) runMap.delete(oldest)
     }
   }
 }

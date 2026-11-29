@@ -260,11 +260,150 @@ function verifyRefusalControl(claim: RefusalControlClaim, byId: ReadonlyMap<stri
 
 const SKEPTIC_INSTRUCTIONS = 'You are a skeptical verifier. Using ONLY the masked host-signed facts, comment-stripped source slices, and verified refusal-control metadata, answer with verdict "confirmed" only if the policy violation is proven; otherwise "needs_review" or "rejected".'
 
-/** Integrity gate for preloaded / loader-returned slices: non-empty code whose SHA-256 matches the claimed digest. */
+const SLICE_JS_FAMILY_EXT_RE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
+const SLICE_LINE_CAP = 400
+const SLICE_BYTE_CAP = 512 * 1024
+const REGEX_PRECEDING_KEYWORDS: ReadonlySet<string> = new Set([
+  'return', 'case', 'throw', 'in', 'instanceof', 'typeof', 'void', 'delete', 'new', 'else', 'do', 'of', 'await', 'yield',
+])
+
+/**
+ * Pure lexical guard rejecting unstripped `//`, `/* *\/`, and JSDoc comments in `preloadedRepoSlices`
+ * or custom `repoSliceLoader` output while preserving string, template, and regex literals.
+ */
+function hasUnstrippedJsComments(code: string): boolean {
+  const n = code.length
+  const templateBraceDepths: number[] = []
+  let prevKind: 'exprEnd' | 'other' = 'other'
+  let i = 0
+  const scanTemplateBody = (): void => {
+    while (i < n) {
+      const c = code[i]!
+      if (c === '\\') { i += 2; continue }
+      if (c === '`') { i += 1; prevKind = 'exprEnd'; return }
+      if (c === '$' && code[i + 1] === '{') { templateBraceDepths.push(0); i += 2; prevKind = 'other'; return }
+      i += 1
+    }
+  }
+  while (i < n) {
+    const c = code[i]!
+    const next = code[i + 1]
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { i += 1; continue }
+    if (c === '/' && (next === '/' || next === '*')) return true
+    if (c === '\'' || c === '"') {
+      const quote = c
+      i += 1
+      while (i < n) {
+        const sc = code[i]!
+        if (sc === '\\') { i += 2; continue }
+        if (sc === quote) { i += 1; break }
+        if (sc === '\n' || sc === '\r') break
+        i += 1
+      }
+      prevKind = 'exprEnd'
+      continue
+    }
+    if (c === '`') { i += 1; scanTemplateBody(); continue }
+    if (c === '{' && templateBraceDepths.length > 0) {
+      templateBraceDepths[templateBraceDepths.length - 1] += 1
+      i += 1
+      prevKind = 'other'
+      continue
+    }
+    if (c === '}' && templateBraceDepths.length > 0) {
+      const top = templateBraceDepths[templateBraceDepths.length - 1]!
+      if (top === 0) {
+        templateBraceDepths.pop()
+        i += 1
+        scanTemplateBody()
+        continue
+      }
+      templateBraceDepths[templateBraceDepths.length - 1] = top - 1
+      i += 1
+      prevKind = 'other'
+      continue
+    }
+    if (c === '/') {
+      if (prevKind === 'exprEnd' || (i > 0 && code[i - 1] === '<')) {
+        i += 1
+        prevKind = 'other'
+        continue
+      }
+      let j = i + 1
+      let inClass = false
+      let closed = false
+      while (j < n) {
+        const rc = code[j]!
+        if (rc === '\\') { j += 2; continue }
+        if (rc === '\n' || rc === '\r') break
+        if (rc === '[') { inClass = true; j += 1; continue }
+        if (rc === ']' && inClass) { inClass = false; j += 1; continue }
+        if (rc === '/' && !inClass) { j += 1; closed = true; break }
+        j += 1
+      }
+      if (closed) {
+        while (j < n && /[a-z]/i.test(code[j]!)) j += 1
+        i = j
+        prevKind = 'exprEnd'
+      } else {
+        i += 1
+        prevKind = 'other'
+      }
+      continue
+    }
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c === '_' || c === '$') {
+      let j = i + 1
+      while (j < n && /[A-Za-z0-9_$]/.test(code[j]!)) j += 1
+      prevKind = REGEX_PRECEDING_KEYWORDS.has(code.slice(i, j)) ? 'other' : 'exprEnd'
+      i = j
+      continue
+    }
+    if (c >= '0' && c <= '9') {
+      let j = i + 1
+      while (j < n && /[0-9a-fA-FxXoObBn._]/.test(code[j]!)) j += 1
+      prevKind = 'exprEnd'
+      i = j
+      continue
+    }
+    if ((c === '+' && next === '+') || (c === '-' && next === '-')) {
+      i += 2
+      prevKind = 'exprEnd'
+      continue
+    }
+    prevKind = (c === ')' || c === ']') ? 'exprEnd' : 'other'
+    i += 1
+  }
+  return false
+}
+
+function sliceRelPathError(relPath: string): string | null {
+  if (!relPath.trim()) return 'repo_path_empty'
+  if (relPath.includes('\0')) return 'repo_path_nul_byte'
+  if (relPath.startsWith('/') || /^[A-Za-z]:[\\/]/.test(relPath) || relPath.startsWith('\\')) return 'repo_path_absolute'
+  if (relPath.split(/[\\/]+/).some(seg => seg === '..')) return 'repo_path_traversal'
+  if (!SLICE_JS_FAMILY_EXT_RE.test(relPath)) return 'unsupported_source_language'
+  return null
+}
+
+/**
+ * Integrity & confinement gate for preloaded / loader-returned slices: rejects malformed/escaped
+ * paths, invalid line/size bounds, digest mismatches, and any unstripped JS/TS/JSDoc comments.
+ */
 function sliceIntegrityError(slice: ConfinedRepoSlice | null | undefined): string | null {
-  if (!slice || typeof slice.code !== 'string' || typeof slice.relPath !== 'string' || !slice.relPath) return 'repo_slice_malformed'
+  if (!slice || typeof slice.code !== 'string' || typeof slice.relPath !== 'string' || typeof slice.sha256 !== 'string') return 'repo_slice_malformed'
+  const pathErr = sliceRelPathError(slice.relPath)
+  if (pathErr) return pathErr
+  if (
+    !Number.isInteger(slice.startLine) || slice.startLine < 1
+    || !Number.isInteger(slice.endLine) || slice.endLine < slice.startLine
+    || (slice.endLine - slice.startLine + 1) > SLICE_LINE_CAP
+  ) return 'repo_slice_range_invalid'
+  if (Buffer.byteLength(slice.code, 'utf8') > SLICE_BYTE_CAP) return 'repo_file_too_large'
+  if (slice.code.split('\n').length > SLICE_LINE_CAP) return 'repo_slice_too_many_lines'
   if (!slice.code.trim()) return 'repo_slice_empty_after_strip'
-  return slice.sha256 === sha256Hex(slice.code) ? null : 'repo_slice_digest_mismatch'
+  if (slice.sha256 !== sha256Hex(slice.code)) return 'repo_slice_digest_mismatch'
+  if (hasUnstrippedJsComments(slice.code)) return 'repo_slice_unstripped_comment'
+  return null
 }
 
 function loadRequestedSlices(input: PolicyJudgeInput): { slices: ConfinedRepoSlice[]; rejected: { relPath: string; reason: string }[] } {
@@ -277,7 +416,7 @@ function loadRequestedSlices(input: PolicyJudgeInput): { slices: ConfinedRepoSli
   for (const slice of input.preloadedRepoSlices ?? []) accept(slice, typeof slice?.relPath === 'string' ? slice.relPath : '')
   for (const req of input.repoSlices ?? []) {
     const relPath = typeof req?.relPath === 'string' ? req.relPath : ''
-    if (!input.repoRoot) { rejected.push({ relPath, reason: 'repo_root_missing' }); continue }
+    if (typeof input.repoRoot !== 'string' || !input.repoRoot.trim()) { rejected.push({ relPath, reason: 'repo_root_missing' }); continue }
     if (!input.repoSliceLoader) { rejected.push({ relPath, reason: 'repo_slice_loader_unavailable' }); continue }
     try { accept(input.repoSliceLoader(input.repoRoot, req), relPath) } catch (err) { rejected.push({ relPath, reason: err instanceof Error ? err.message : String(err) }) }
   }
