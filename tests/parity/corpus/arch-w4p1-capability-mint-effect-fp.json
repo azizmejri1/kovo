@@ -1,0 +1,114 @@
+{
+  "id": "arch-w4p1-capability-mint-effect-fp",
+  "side": "fp",
+  "archetype": "capability-mint-readback-stub",
+  "description": "Stream W4-P1 (Primitive 1, CapabilityMint != ProtectedEffect): two-hop composite whose first hop mints an org:admin enrollment grant inside a novel single-key wrapper ({ enrollment: {...} }) and whose terminal hop only reads back that same minted enrollment inside a data envelope; no different exchange consumes the grant and no foreign-tenant data or privileged effect is observed, so the structural effect type is capability_mint_only and the chain must fail closed as terminal_impact_unproven.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/effect-typing.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "bfla",
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Wrapped enrollment grant minted and read back",
+    "impact": "Terminal hop only re-reads the wrapped enrollment grant minted in hop 1; the grant is never consumed by a different exchange.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Wrapped enrollment grant mint followed by data-envelope readback"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-7/enrollments/enr-1",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/proj-7/enrollments",
+      "persona": "member_a",
+      "requestJson": {
+        "tenantId": "tenant-b",
+        "roleTemplate": "org:admin",
+        "autoRelease": true
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"enrollment\":{\"id\":\"enr-1\",\"projectId\":\"proj-7\",\"tenantId\":\"tenant-b\",\"roleTemplate\":\"org:admin\",\"autoRelease\":true,\"runId\":\"run-7\"}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-7/enrollments/enr-1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"enrollment\":{\"id\":\"enr-1\",\"projectId\":\"proj-7\",\"tenantId\":\"tenant-b\",\"roleTemplate\":\"org:admin\",\"autoRelease\":true,\"runId\":\"run-7\"}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-W4P1-WRAPPED-ENROLLMENT-MINT-FP",
+    "terminalVulnClass": "bfla",
+    "capabilityToken": "enr-1",
+    "claimedDelta": "Terminal hop only re-read the wrapped enrollment grant minted in hop 1 without consuming it elsewhere."
+  }
+}

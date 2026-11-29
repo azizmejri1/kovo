@@ -7,6 +7,8 @@
 import { ROLE_RANK, flattenJson, isReadMethod, normalizeRole, resolvePersonaIdentity, routeFamily, stepReadsState, type ImpactAssessment, type RoleName } from './oracle-invariants.ts'
 import type { HydratableEntry } from './v8-oracle-hydrate.ts'
 import { resolveTerminalContractKind } from './oracle-spec.ts'
+import { SENSITIVE_DATA_KEY_RE, SESSION_TOK_RE, classifyTerminalEffect, isVolatileStateKey } from './kernel/oracles/effect-typing.ts'
+export { classifyTerminalEffect, isCapabilityMintReadback, isCapabilityOrGrantMintResponse, type EffectClassification, type EffectClassificationInput, type MintRecordLike, type TerminalEffectKind } from './kernel/oracles/effect-typing.ts'
 export { resolveCompositeTerminalContract } from './oracle-spec.ts'
 
 export type V8OracleFamily =
@@ -37,7 +39,6 @@ const BATCH_DENIAL_KEY_RE = /^(?:error|errors|err|denied|forbidden|unauthorized|
 const BATCH_ID_KEY_RE = /^(?:id|record_?id|item_?id|entity_?id|object_?id|secret_?id|resource_?id|doc_?id|document_?id|file_?id|project_?id|key|uid|uuid|slug|ref)$|(?:_id|Id)$/i
 const BATCH_NON_DATA_KEY_RE = /^(?:id|record_?id|item_?id|entity_?id|object_?id|secret_?id|resource_?id|error|errors|err|message|detail|details|reason|code|status|status_?code|http_?status|ok|success|allowed|authorized|permitted|granted|denied|forbidden|unauthorized|unauthorised|rejected|refused|failed|skipped|missing|found|exists|index|idx)$/i
 const BATCH_DENIED_VAL_RE = /^(?:denied|forbidden|unauthorized|unauthorised|rejected|refused|failed|error|not_?found|blocked|disallowed|skipped)$/i
-const SENSITIVE_DATA_KEY_RE = /secret|passw|private|credential|api_?key|ssn|card|iban|balance|amount|salary|price|credit|debit|ledger|cents|vault|payout|settlement/i
 const URL_OR_PATH_VAL_RE = /^(?:https?:\/\/\S+|\/[A-Za-z0-9._~/%?&=:@+-]+|[A-Za-z0-9._-]+\/[A-Za-z0-9._~/%-]*)$/
 const HANDLE_KEY_RE = /^(?:token|code|handle|sig|signature|hmac|mac|nonce|redirect|redirect_?uri|href|link|location|url|uri|cache_?key|etag|checksum|hash|digest|artifact_?key|file_?key|object_?key|storage_?key|prefix|cursor)$|(?:token|handle|url|uri|href|link|path|sig)$/i
 const ID_KEY_RE = /^(?:id|key|ref|trace)$|(?:^|[a-z0-9_])(?:_id|Id)$/
@@ -230,7 +231,7 @@ function shapeEqual(a: unknown, b: unknown, depth = 0): boolean {
   return ak.length === bk.length && ak.every((k, i) => k === bk[i] && shapeEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth + 1))
 }
 
-const SESSION_TOK_RE = /^(?:token|access_?token|session_?token|id_?token|jwt|bearer_?token|auth_?token)$/i, SESSION_AUTH_RE = /^(?:role|roles|permissions|tenant|tenant_?id|org|org_?id|organization_?id|user_?id|userid|actor_?id)$/i, SESSION_DISQ_RE = /^(?:job_?id|export_?id|task_?id|upload_?id|delivery_?id|webhook_?id|pat_?id|signed_?url|presigned_?url|download_?url|share_?url|export_?url|url|href|link|redirect|redirect_?uri|location)$/i
+const SESSION_AUTH_RE = /^(?:role|roles|permissions|tenant|tenant_?id|org|org_?id|organization_?id|user_?id|userid|actor_?id)$/i, SESSION_DISQ_RE = /^(?:job_?id|export_?id|task_?id|upload_?id|delivery_?id|webhook_?id|pat_?id|signed_?url|presigned_?url|download_?url|share_?url|export_?url|url|href|link|redirect|redirect_?uri|location)$/i
 function isVerifiedSessionGrant(val: unknown, status?: number | null, method?: string): boolean {
   if (!method || !/^(?:POST|PUT)$/i.test(method) || status === 202 || (typeof status === 'number' && (status < 200 || status >= 300)) || !val || typeof val !== 'object' || Array.isArray(val)) return false
   const root = val as Record<string, unknown>, es = Object.entries(root), t = es.length === 1 && es[0]![1] && typeof es[0]![1] === 'object' && !Array.isArray(es[0]![1]) ? (es[0]![1] as Record<string, unknown>) : root
@@ -261,7 +262,7 @@ export function isJobOrHandleStub(json: unknown, body?: string, status?: number 
   if (typeof val !== 'object') return typeof val === 'string' && !/[\r\n\s,;]/.test(val.trim()) && (val.trim().length <= 32 || URL_OR_PATH_VAL_RE.test(val.trim()))
   if (baselineJson !== undefined && shapeEqual(val, baselineJson)) return true
   if (hasDeniedControl && isVerifiedSessionGrant(val, status, method)) return false
-  if (isCapabilityOrGrantMintResponse(val, undefined, status, method, route)) return true
+  if (classifyTerminalEffect({ json: val, status, method, route, hasVerifiedSessionGrantWithDeniedControl: hasDeniedControl && isVerifiedSessionGrant(val, status, method) }).kind === 'capability_mint_only') return true
   const acc = emptyScan(); scanStub(val, 0, acc)
   if (acc.substantive) return false
   if (acc.leaves === 0) return true
@@ -270,31 +271,6 @@ export function isJobOrHandleStub(json: unknown, body?: string, status?: number 
   return status === 202 || acc.urlOrPath || acc.tokenOrCode || acc.statusLog || (status === 201 && (acc.handleId || acc.bool || acc.httpSt || acc.ts)) || (acc.wrapped && (acc.handleId || acc.ts || acc.bool || acc.httpSt)) || (acc.handleId && (acc.bool || acc.ts || acc.httpSt)) || (acc.leaves <= 2 && acc.bool && !acc.tenantScope && acc.domainShort === 0)
 }
 const stubRec = (r: Pick<HostSignedRecord, 'json' | 'body' | 'status' | 'method' | 'route'>): boolean => isJobOrHandleStub(r.json, r.body, r.status, r.method, r.route)
-const MINT_STRONG_KEY_RE = /(?:^|_)(?:templates?|grants?|polic(?:y|ies)|delegations?|capabilit(?:y|ies)|inherited|auto_release|token_id|(?:grant|cap(?:ability)?|delegation|policy|template|token)_handles?)(?:_|$)/, MINT_PROSE_KEY_RE = /^(?:name|label)$/, MINT_GRANT_ATTR_RE = /^(?:scopes?|permissions?|expires|expiry|exp|ttl|expires_at)$/, MINT_WRAPPER_KEY_RE = /^(?:ok|success|status_code|http_status|count|total|total_count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor)$/, MINT_ENV_META_KEY_RE = /^(?:ok|success|status|status_code|http_status|meta|pagination|total|total_count|count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor|timestamp|ts|created_at|updated_at|request_id|trace_id|correlation_id)$/, AUTH_ROUTE_SEG_RE = /(?:^|\/)(?:login|logout|sessions?|oauth|auth|signin|signup|register)(?:\/|$)/
-const MINT_META_KEY_RE = /^(?:id|key|ref|uid|uuid|name|label|slug|description|kind|type|status|state|status_code|http_status|handles?|roles?|scopes?|permissions?|level|tier|tenant|org|workspace|owner|principal|subject|actor|user|expires|expiry|exp|ttl|timestamp|ts|enabled|active|ok|success|items|data|meta|payload|pagination|result|results|records|entries|total|total_count|count|page|limit|offset|has_more|cursor|next_cursor|prev_cursor)$|_(?:id|ids|at|by|slug|key)$/, snakeKey = (k: string): string => k.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase(), MINT_DOMAIN_KEY_RE = /(?:^|_)(?:users?|members?|memberships?|accounts?|customers?|clients?|profiles?|employees?|staff|patients?|persons?|people|contacts?|admins?|owners?|identit(?:y|ies)|credentials?|secrets?|payouts?|payments?|invoices?|orders?|billing|bills?|transactions?|transfers?|charges?|refunds?|subscriptions?|wallets?|cards?|banks?|records?|documents?|docs?|files?|attachments?|messages?|notes?|comments?|tickets?|audit_logs?|audits?|logs?|events?|reports?|exports?|sessions?|tenants?|orgs?|organi[sz]ations?|workspaces?|projects?|teams?|groups?|addresses|emails?|phones?|deployments?|releases?|artifacts?|environments?|clusters?|repositor(?:y|ies)|datasets?|backups?|snapshots?|buckets?|databases?|certificates?|incidents?|issues?|contracts?|products?|shipments?|inventory)(?:_|$)/, MINT_ENVELOPE_KEY_RE = /^(?:data|payload|result|results|items|records|entries)$/, isPlainObj = (v: unknown): v is Record<string, unknown> => { if (v === null || typeof v !== 'object' || Array.isArray(v)) return false; const p = Object.getPrototypeOf(v); return p === Object.prototype || p === null }, isRealRecordKey = (k: string, nk: string): boolean => /^(?:__proto__|constructor|prototype)$/.test(nk) || SENSITIVE_DATA_KEY_RE.test(k) || SESSION_TOK_RE.test(k.trim()) || (MINT_DOMAIN_KEY_RE.test(nk) && !MINT_ENVELOPE_KEY_RE.test(nk))
-/** Bitmask: 0 = invalid (sensitive/session-token/free-form/unlisted/domain-record/overflow/non-plain), 1 = meta, 2 = bare handle, 4 = grant attr, 8 = strong mint key. A lone non-sensitive, non-domain-entity object or listing array wrapper (`{ automation: {...} }`, `{ ok, automation: {...} }`, `{ automations: [...] }`) at root, top-level array, or inside a data/listing envelope unwraps once all benign envelope-meta siblings pass; domain-entity & prototype keys never unwrap nor carry nested objects. */
-function grantMintShape(node: unknown, depth: number, key = ''): number {
-  if (node === null || node === undefined || typeof node === 'boolean' || typeof node === 'number') return 1
-  if (typeof node === 'string') return /\s/.test(node.trim()) && !MINT_PROSE_KEY_RE.test(key) ? 0 : 1
-  if (depth > 5 || typeof node !== 'object') return 0; const arr = Array.isArray(node); if (arr ? node.length > 64 : !isPlainObj(node)) return 0; let mask = 1; const es = arr ? [] : Object.entries(node as Record<string, unknown>); if (!arr && (depth === 0 || (depth === 1 && !key) || MINT_ENVELOPE_KEY_RE.test(key))) { const wr = es.filter(([k]) => !MINT_ENV_META_KEY_RE.test(snakeKey(k))); if (wr.length === 1) { const [wk, wv] = wr[0]!, wnk = snakeKey(wk); if (wv !== null && typeof wv === 'object' && (Array.isArray(wv) || isPlainObj(wv)) && !MINT_STRONG_KEY_RE.test(wnk) && !MINT_META_KEY_RE.test(wnk) && !isRealRecordKey(wk, wnk)) { for (const [sk, sv] of es) if (sk !== wk && !grantMintShape(sv, depth + 1, snakeKey(sk))) return 0; return grantMintShape(wv, depth + 1, wnk) } } }
-  for (const [k, v] of arr ? node.map(x => [key, x] as const) : es) {
-    const nk = arr ? k : snakeKey(k), own = !arr && MINT_STRONG_KEY_RE.test(nk), sub = (arr || !(SENSITIVE_DATA_KEY_RE.test(k) || SESSION_TOK_RE.test(k.trim()) || !(own || MINT_META_KEY_RE.test(nk)) || (!own && v !== null && typeof v === 'object' && isRealRecordKey(k, nk)))) ? grantMintShape(v, depth + 1, nk) : 0
-    if (!sub) return 0; mask |= sub | (own ? 8 : 0) | (!arr && /^handles?$/.test(nk) ? 2 : 0) | (!arr && MINT_GRANT_ATTR_RE.test(nk) ? 4 : 0)
-  }
-  return mask
-}
-/** Intermediate role/scope/grant/policy-handle mint (or its readback/listing): 2xx POST/PUT/GET/HEAD whose payload is allowlisted grant metadata only. Terminal only when a DIFFERENT exchange consumes the grant. */
-export function isCapabilityOrGrantMintResponse(json: unknown, body?: string | null, status?: number | null, method?: string | null, route?: string | null): boolean {
-  const val = isOk(status) && /^(?:POST|PUT|GET|HEAD)$/i.test(normStr(method)) && !AUTH_ROUTE_SEG_RE.test(normRoute(route)) ? parseJsonOrBody(json, body ?? undefined) : undefined
-  const m = val && typeof val === 'object' ? grantMintShape(val, 0) : 0; return Boolean(m & 8) || (m & 6) === 6
-}
-export type MintRecordLike = { json?: unknown; body?: string | null; status?: number | null; method?: string | null; route?: string | null; pathAndQuery?: string | null }
-const mintLeaves = (n: unknown, k: string, out: string[], d = 0): boolean => { if (n === null || n === undefined) return true; if (d > 6 || out.length >= 256) return false; if (typeof n !== 'object') { const nk = k ? snakeKey(k) : ''; if (nk && !isVolatileStateKey(k) && !MINT_WRAPPER_KEY_RE.test(nk) && !(d === 1 && nk === 'status' && /^(?:ok|success|created)$/i.test(String(n).trim()))) out.push(`${nk}=${String(n)}`); return true }; const arr = Array.isArray(n); if (arr ? n.length > 64 : !isPlainObj(n)) return false; for (const [ck, v] of arr ? n.map(x => [k, x] as const) : Object.entries(n as Record<string, unknown>)) if (!mintLeaves(v, ck, out, d + 1)) return false; return true }, mintLeafPairs = (r: MintRecordLike): string[] => { const out: string[] = []; return mintLeaves(parseJsonOrBody(r.json, r.body ?? undefined), '', out) ? out : [] }
-/** 2xx read whose every non-volatile, non-wrapper leaf re-exposes a DIFFERENT cited capability/grant mint's own record (readback or listing of the minted handle itself — no new data). */
-export function isCapabilityMintReadback(rb: MintRecordLike, mints: Iterable<MintRecordLike | undefined>): boolean {
-  const pairs = isOk(rb.status) && isReadMethodStr(rb.method) ? mintLeafPairs(rb) : []
-  return pairs.length > 0 && [...mints].some(m => Boolean(m && m !== rb && /^(?:POST|PUT)$/i.test(normStr(m.method)) && isCapabilityOrGrantMintResponse(m.json, m.body, m.status, m.method, m.route ?? m.pathAndQuery)) && pairs.every(p => mintLeafPairs(m!).includes(p)))
-}
 
 const normStr = (v: string | null | undefined): string => (typeof v === 'string' ? v.trim() : '')
 const normKey = (v: string | null | undefined): string => normStr(v).toLowerCase()
@@ -961,9 +937,6 @@ export function evaluateSignatureProvenanceGuard(p: SignatureProvenanceGuardPara
 }
 
 /* state_delta_and_conservation readback delta: persisted state must differ from an earlier same-route baseline. */
-const STATE_PRESERVE_KEY_RE = /^(?:role|roles|permission|permissions|scope|scopes|tenant|tenant_id|org|org_id|organization_id|workspace_id|user_id|account_id|wallet_id|owner|owner_id|balance|balance_cents|amount|amount_cents|credits|funds|status|state|verified|active|revoked|admin|is_admin|email|plan|tier|entitlements|members|entries|records|items|payouts|orders|secrets)$/
-const VOLATILE_STATE_KEY_RE = /(?:^|_)(?:ts|timestamp|time|date|now|seen|login|accessed|synced|checked|refreshed|issued|expires|expiry|exp|iat|nbf|ttl|age|uptime|latency|duration)(?:$|_)|(?:_at|_ms|_sec|_ts)$|^(?:jti|nonce|etag|e_tag|version|ver|rev|revision|build|sid|csrf|csrf_token|xsrf_token)$|(?:^|_)(?:request|req|trace|span|correlation|session|csrf|xsrf|nonce)_id$/
-const isVolatileStateKey = (raw: string): boolean => { const n = raw.trim().replace(/([a-z0-9])([A-Z])/g, '$1_$2').replace(/[\s-]+/g, '_').toLowerCase(); return Boolean(n) && !STATE_PRESERVE_KEY_RE.test(n) && VOLATILE_STATE_KEY_RE.test(n) }
 function canonicalReadbackState(node: unknown, depth = 0): unknown {
   if (node === null || typeof node !== 'object') return node
   if (depth >= 32) return '[max_depth]'
