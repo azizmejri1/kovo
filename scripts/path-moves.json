@@ -111,6 +111,69 @@
       "shimExpiresWave": "W4-D",
       "kind": "move",
       "astFingerprint": "d572503d2a2001aad88b2fe8e48590415f3433e2f796c6eca82d701f9c4bea79"
+    },
+    {
+      "from": "src/server/scope-policy.ts",
+      "to": "src/server/core/scope/policy.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/egress-gateway.ts",
+      "to": "src/server/boundary/egress/gateway.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/egress-sanitizer.ts",
+      "to": "src/server/boundary/egress/sanitizer.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/derived-custody.ts",
+      "to": "src/server/boundary/custody/derived.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/principal-custody.ts",
+      "to": "src/server/boundary/custody/principal.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/persona-vault.ts",
+      "to": "src/server/boundary/custody/vault.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/chromium-launch.ts",
+      "to": "src/server/boundary/browser/launch.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/persona-auth.ts",
+      "to": "src/server/boundary/auth/persona-auth.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/browser-session-auth.ts",
+      "to": "src/server/boundary/auth/browser-session-auth.ts",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
     }
   ]
 }

@@ -6,6 +6,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import {
   browserSessionChromiumArgs,
   BrowserSessionRefreshBlockedError,
@@ -601,7 +602,8 @@ test('R3-H-6: Chromium launch options explicitly set chromiumSandbox: true by de
 })
 
 test('R3-H-3 & R3-H-6 static invariant: browser-session-auth.ts has no wildcard https allow and always passes chromiumSandbox', () => {
-  const src = readFileSync(resolve(REPO_ROOT, 'src/server/browser-session-auth.ts'), 'utf8')
+  // W1-A: read the canonical module (`scripts/path-moves.json`), never its D3=A shim.
+  const src = readFileSync(resolve(REPO_ROOT, resolveCanonicalPath('src/server/browser-session-auth.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   assert.equal(/if\s*\(\s*url\.protocol\s*===\s*'https:'\s*\)\s*return\s+true/.test(src), false, 'Must not allow arbitrary public HTTPS origins')
   assert.equal(/if\s*\(\s*method\s*===\s*'CONNECT'\s*\)\s*return\s+true/.test(src), false, 'Must not allow arbitrary CONNECT origins')
   assert.match(src, /chromiumSandbox:\s*opts\.chromiumSandbox/, 'chromium.launch must explicitly pass chromiumSandbox')

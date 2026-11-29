@@ -24,10 +24,11 @@ import {
 } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runFunctionGrowthCheck } from '../scripts/check-function-growth.ts'
+import { expandPathAliases, loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { RequestBroker, type Grant } from '../src/server/broker.ts'
 import {
   browserSessionChromiumArgs,
@@ -64,6 +65,22 @@ import {
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SERVER_DIR = join(REPO_ROOT, 'src', 'server')
+// W1-A: source-text guards follow `scripts/path-moves.json` to each module's canonical location.
+const MOVE_LEDGER = loadRepoMoveLedger(REPO_ROOT)
+/** `src/server`-relative canonical path of a legacy flat `src/server/<name>` module. */
+function canonicalServerRel(name: string): string {
+  return resolveCanonicalPath(`src/server/${name}`, MOVE_LEDGER).slice('src/server/'.length)
+}
+/** Every `src/server/**` `.ts` file (recursive, `src/server`-relative POSIX paths, sorted). */
+function walkServerTsRel(dir = SERVER_DIR, prefix = ''): string[] {
+  const out: string[] = []
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) out.push(...walkServerTsRel(join(dir, entry.name), `${prefix}${entry.name}/`))
+    else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts')) out.push(`${prefix}${entry.name}`)
+  }
+  return out.sort()
+}
+const CHROMIUM_LAUNCH_REL = canonicalServerRel('chromium-launch.ts')
 
 function stripComments(src: string): string {
   return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
@@ -74,9 +91,7 @@ function stripComments(src: string): string {
 // ---------------------------------------------------------------------------
 
 test('PR-22a static guard: single authoritative chromium-launch.ts with zero duplicate definitions across src/server', () => {
-  const serverFiles = readdirSync(SERVER_DIR)
-    .filter(name => name.endsWith('.ts') && !name.endsWith('.d.ts'))
-    .sort()
+  const serverFiles = walkServerTsRel()
 
   const insecureDefFiles: string[] = []
   const webrtcFlagFiles: string[] = []
@@ -120,28 +135,30 @@ test('PR-22a static guard: single authoritative chromium-launch.ts with zero dup
     }
   }
 
-  assert.deepEqual(insecureDefFiles, ['chromium-launch.ts'], 'isInsecureNoSandboxEnabled must be defined ONLY in chromium-launch.ts')
-  assert.deepEqual(webrtcFlagFiles, ['chromium-launch.ts'], 'Chromium launch flags must be assembled ONLY in chromium-launch.ts')
-  assert.deepEqual(chromiumLaunchCallFiles, ['chromium-launch.ts'], 'chromium.launch() must be called ONLY in chromium-launch.ts')
-  assert.deepEqual(dynamicPlaywrightLoaderFiles, ['chromium-launch.ts'], 'Dynamic playwright-core loading must live ONLY in chromium-launch.ts')
+  assert.deepEqual(insecureDefFiles, [CHROMIUM_LAUNCH_REL], 'isInsecureNoSandboxEnabled must be defined ONLY in chromium-launch.ts')
+  assert.deepEqual(webrtcFlagFiles, [CHROMIUM_LAUNCH_REL], 'Chromium launch flags must be assembled ONLY in chromium-launch.ts')
+  assert.deepEqual(chromiumLaunchCallFiles, [CHROMIUM_LAUNCH_REL], 'chromium.launch() must be called ONLY in chromium-launch.ts')
+  assert.deepEqual(dynamicPlaywrightLoaderFiles, [CHROMIUM_LAUNCH_REL], 'Dynamic playwright-core loading must live ONLY in chromium-launch.ts')
 
   for (const [fnName, files] of exportedFnLocations) {
-    assert.deepEqual(files, ['chromium-launch.ts'], `Exported function ${fnName} must not be duplicated (found in: ${files.join(', ')})`)
+    assert.deepEqual(files, [CHROMIUM_LAUNCH_REL], `Exported function ${fnName} must not be duplicated (found in: ${files.join(', ')})`)
   }
 
-  // Ensure the three browser entrypoints all import from ./chromium-launch.ts and have zero bare catch around Playwright.
-  // `scoped-browser.ts` moved (W1-D, scripts/path-moves.json) to `boundary/browser/scoped-browser.ts`; its legacy path is a pure shim.
-  const browserEntrypoints = [
-    ['persona-auth.ts', /from\s+['"]\.\/chromium-launch\.ts['"]/],
-    ['browser-session-auth.ts', /from\s+['"]\.\/chromium-launch\.ts['"]/],
-    ['boundary/browser/scoped-browser.ts', /from\s+['"]\.\.\/\.\.\/chromium-launch\.ts['"]/],
-  ] as const
-  for (const [caller, importRe] of browserEntrypoints) {
-    const src = readFileSync(join(SERVER_DIR, caller), 'utf8')
-    assert.match(src, importRe, `${caller} must import from the single chromium-launch.ts`)
+  // Ensure the three browser entrypoints all import from the single chromium launch module and have zero bare catch around Playwright.
+  // (W1-A + W1-D: from each caller's canonical location in scripts/path-moves.json, the specifier may name the canonical launch module or its D3=A shim.)
+  const launchAliases = expandPathAliases(`src/server/${CHROMIUM_LAUNCH_REL}`, MOVE_LEDGER)
+  for (const caller of ['persona-auth.ts', 'browser-session-auth.ts', 'scoped-browser.ts']) {
+    const callerRel = canonicalServerRel(caller)
+    const src = readFileSync(join(SERVER_DIR, callerRel), 'utf8')
+    const specifiers = launchAliases.map(alias => {
+      const rel = relative(dirname(join(REPO_ROOT, 'src', 'server', callerRel)), join(REPO_ROOT, alias)).replace(/\\/g, '/')
+      return (rel.startsWith('.') ? rel : `./${rel}`).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
+    })
+    const launchImportRe = new RegExp(`from\\s+['"](?:${specifiers.join('|')})['"]`)
+    assert.match(src, launchImportRe, `${caller} (${callerRel}) must import from the single chromium-launch module`)
   }
 
-  const chromiumLaunchSrc = readFileSync(join(SERVER_DIR, 'chromium-launch.ts'), 'utf8')
+  const chromiumLaunchSrc = readFileSync(join(SERVER_DIR, CHROMIUM_LAUNCH_REL), 'utf8')
   assert.equal(/catch\s*\{/.test(chromiumLaunchSrc), false, 'chromium-launch.ts must never use a bare catch {}')
   assert.match(chromiumLaunchSrc, /ERR_MODULE_NOT_FOUND/, 'loadPlaywrightChromium must filter strictly on MODULE_NOT_FOUND')
 })

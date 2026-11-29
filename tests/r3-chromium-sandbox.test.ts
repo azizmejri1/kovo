@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { describe, test } from 'node:test'
 import {
   buildFormChromiumLaunchOptions,
@@ -250,12 +252,16 @@ describe('R3-H-6 Chromium sandbox enforcement', () => {
   })
 
   test('static guard: scoped-browser.ts, persona-auth.ts, and browser-session-auth.ts delegate solely to chromium-launch.ts', () => {
+    // W1-A: read each module at its canonical location (`scripts/path-moves.json`), never its D3=A shim.
+    const repoRoot = new URL('..', import.meta.url)
+    const moveLedger = loadRepoMoveLedger(fileURLToPath(repoRoot))
+    const canonicalSource = (rel: string) => new URL(resolveCanonicalPath(rel, moveLedger), repoRoot)
     const stripComments = (src: string) =>
       src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
-    const chromiumLaunchSrc = stripComments(readFileSync(new URL('../src/server/chromium-launch.ts', import.meta.url), 'utf8'))
-    const scopedSrc = stripComments(readFileSync(new URL('../src/server/scoped-browser.ts', import.meta.url), 'utf8'))
-    const personaSrc = stripComments(readFileSync(new URL('../src/server/persona-auth.ts', import.meta.url), 'utf8'))
-    const browserSessionSrc = stripComments(readFileSync(new URL('../src/server/browser-session-auth.ts', import.meta.url), 'utf8'))
+    const chromiumLaunchSrc = stripComments(readFileSync(canonicalSource('src/server/chromium-launch.ts'), 'utf8'))
+    const scopedSrc = stripComments(readFileSync(canonicalSource('src/server/scoped-browser.ts'), 'utf8'))
+    const personaSrc = stripComments(readFileSync(canonicalSource('src/server/persona-auth.ts'), 'utf8'))
+    const browserSessionSrc = stripComments(readFileSync(canonicalSource('src/server/browser-session-auth.ts'), 'utf8'))
 
     // None of the caller files may call launchPersistentContext or raw chromium.launch directly.
     for (const [name, src] of [
