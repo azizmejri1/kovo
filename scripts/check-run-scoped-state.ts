@@ -12,6 +12,9 @@
  *   - Fails (exit 1) if the total un-registered count exceeds `BASELINE_MAX_UNREGISTERED`.
  *   - Exits 0 at or below baseline (reporting any retired baseline entries so the ratchet can
  *     be tightened downward as remaining legacy maps migrate onto `registerRunDisposer`).
+ *   - Move ledger (W0-A): baselined `<file>::<name>` keys and `EXEMPT_FILES` resolve through
+ *     `scripts/path-moves.json` (`expandPathAliases`), so a ledger-recorded move keeps the entry
+ *     matched instead of reporting a new violation plus a retired baseline key.
  *
  * Usage:
  *   node scripts/check-run-scoped-state.ts [--root <dir>] [--json] [--help]
@@ -20,6 +23,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { aliasMatches, expandKeyAliases, loadRepoMoveLedger } from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 export interface RunScopedStateFinding {
   /** Stable identifier `<file>::<name>` (or `<file>::<Class>.<field>` for class fields). */
@@ -47,6 +52,8 @@ export interface RunScopedStateScanOptions {
   baselinedKeys?: readonly string[]
   /** Override baseline max count (default: `BASELINE_MAX_UNREGISTERED`). */
   baselineMax?: number
+  /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`). */
+  moveLedger?: PathMoveLedger
 }
 
 export interface RunScopedStateScanResult {
@@ -255,8 +262,13 @@ function analyzeClassFieldLifecycle(
   return { mutatedWithRunKey, mutatedAny, disposed }
 }
 
-export function scanFileForRunScopedState(relFile: string, content: string): RunScopedStateFinding[] {
+export function scanFileForRunScopedState(
+  relFile: string,
+  content: string,
+  ledger?: PathMoveLedger,
+): RunScopedStateFinding[] {
   if (EXEMPT_FILES.has(relFile)) return []
+  if (ledger && aliasMatches(relFile, ledger, p => EXEMPT_FILES.has(p))) return []
   const sf = ts.createSourceFile(relFile, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   const disposerRefs = collectDisposerReferencedIdentifiers(sf)
   const findings: RunScopedStateFinding[] = []
@@ -356,6 +368,9 @@ export function scanRunScopedState(
   const absDir = resolve(resolvedRoot, relDir)
   const baselinedSet = new Set(opts.baselinedKeys ?? BASELINED_UNREGISTERED_RUN_SCOPED_STATE)
   const baselineMax = opts.baselineMax ?? baselinedSet.size
+  const ledger = opts.moveLedger ?? loadRepoMoveLedger(resolvedRoot)
+  const aliasedIn = (set: ReadonlySet<string>, key: string): boolean =>
+    set.has(key) || (ledger.moves.length > 0 && expandKeyAliases(key, ledger).some(k => set.has(k)))
 
   const files: string[] = []
   collectServerTsFiles(absDir, files)
@@ -365,7 +380,7 @@ export function scanRunScopedState(
   for (const absFile of files) {
     const content = readFileSync(absFile, 'utf8')
     const relFile = toPosixRelative(resolvedRoot, absFile)
-    for (const finding of scanFileForRunScopedState(relFile, content)) {
+    for (const finding of scanFileForRunScopedState(relFile, content, ledger)) {
       if (finding.registered) registered.push(finding)
       else unregistered.push(finding)
     }
@@ -375,8 +390,8 @@ export function scanRunScopedState(
   unregistered.sort((a, b) => a.key.localeCompare(b.key))
 
   const unregisteredKeys = new Set(unregistered.map(f => f.key))
-  const newViolations = unregistered.filter(f => !baselinedSet.has(f.key))
-  const retiredBaselineKeys = [...baselinedSet].filter(k => !unregisteredKeys.has(k)).sort()
+  const newViolations = unregistered.filter(f => !aliasedIn(baselinedSet, f.key))
+  const retiredBaselineKeys = [...baselinedSet].filter(k => !aliasedIn(unregisteredKeys, k)).sort()
   const ok = newViolations.length === 0 && unregistered.length <= baselineMax
   const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
 
@@ -459,7 +474,13 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     process.stderr.write(`error: unknown argument '${arg}'\n`)
     return 2
   }
-  const result = scanRunScopedState(rootDir)
+  let result: RunScopedStateScanResult
+  try {
+    result = scanRunScopedState(rootDir)
+  } catch (err) {
+    process.stderr.write(`run-scoped-state: FAIL — ${(err as Error).message}\n`)
+    return 1
+  }
   if (json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
   } else {

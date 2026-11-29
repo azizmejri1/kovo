@@ -11,6 +11,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import ts from 'typescript'
+import { aliasMatches, evaluateAliasedCountBaseline, loadMoveLedger } from '../scripts/lib/path-aliases.ts'
 import { declarativeReplaySpecSchema, containsDestructivePayload } from '../src/replay-spec.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
@@ -1487,6 +1488,9 @@ test('WS-20 AST lint: zero unallowlisted non-literal RegExp calls in src/server/
   const repoRoot = resolve(import.meta.dirname, '..')
   const serverDir = join(repoRoot, 'src', 'server')
   const files = walkServerTsFiles(serverDir)
+  // Allowlist paths resolve through the W0-A move ledger (`scripts/path-moves.json`), so ledger-recorded
+  // moves keep their allowance (counts conserved per ledger-linked group) without manual desync.
+  const moveLedger = loadMoveLedger(repoRoot)
 
   // Core regex/redaction/escaped-literal modules allowed to construct RegExp instances.
   const coreAllowlist = new Set([
@@ -1518,7 +1522,7 @@ test('WS-20 AST lint: zero unallowlisted non-literal RegExp calls in src/server/
   const hitsByFile = new Map<string, string[]>()
   for (const full of files) {
     const rel = full.slice(repoRoot.length + 1).replace(/\\/g, '/')
-    if (coreAllowlist.has(rel)) continue
+    if (aliasMatches(rel, moveLedger, alias => coreAllowlist.has(alias))) continue
     const src = readFileSync(full, 'utf8')
     const sf = ts.createSourceFile(full, src, ts.ScriptTarget.Latest, true)
     const visit = (node: ts.Node) => {
@@ -1542,11 +1546,10 @@ test('WS-20 AST lint: zero unallowlisted non-literal RegExp calls in src/server/
   }
 
   const violations: string[] = []
-  for (const [rel, hits] of hitsByFile) {
-    const cap = perFileMaxNonLiteralCounts[rel] ?? 0
-    if (hits.length > cap) {
-      violations.push(`${rel} has ${hits.length} non-literal RegExp calls (allowed <= ${cap}):\n  ${hits.join('\n  ')}`)
-    }
+  const hitCounts = Object.fromEntries([...hitsByFile].map(([rel, hits]) => [rel, hits.length]))
+  for (const v of evaluateAliasedCountBaseline(hitCounts, perFileMaxNonLiteralCounts, moveLedger)) {
+    const hits = v.group.flatMap(rel => hitsByFile.get(rel) ?? [])
+    violations.push(`${v.group.join(' + ')} has ${v.actual} non-literal RegExp calls (allowed <= ${v.allowed}):\n  ${hits.join('\n  ')}`)
   }
   assert.deepEqual(
     violations,

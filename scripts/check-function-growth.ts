@@ -12,7 +12,15 @@
  *       * Fails (`prune-fail`) if any baselined file/function shrunk or dropped below limit
  *         without pruning the baseline via `--write-baseline`.
  *   - `--write-baseline`: strictly removal/shrink-only update of `scripts/size-baseline.json`
- *     (bootstraps when absent; refuses to add entries or raise counts when baseline exists).
+ *     (bootstraps when absent; refuses to add entries or raise counts when baseline exists, unless the
+ *     same growth would pass `--baseline`: a `Split-ticket:` trailer in the commit range, or a
+ *     ledger-conserved move/split below).
+ *   - Move ledger (`scripts/path-moves.json`, W0-A): baseline entries are re-keyed through
+ *     `scripts/lib/path-aliases.ts` with a CONSERVED-MASS rule. For every ledger-linked group
+ *     (source + all move/split targets), over-limit growth/shrink inside the group is accepted iff the
+ *     group's total over-limit mass (Σ max(0, lines − limit)) does not exceed the group's baseline
+ *     allowance. Moving a baselined >limit function to an UNLISTED file, or growing total mass, still
+ *     fails. `--baseline` also validates the ledger against the tree (`validateLedgerEntries`).
  *
  * Usage:
  *   node scripts/check-function-growth.ts                     # warn-only (exit 0)
@@ -21,12 +29,15 @@
  *   node scripts/check-function-growth.ts --baseline --base HEAD~1
  *   node scripts/check-function-growth.ts --write-baseline    # shrink-only baseline prune
  *   node scripts/check-function-growth.ts --json              # machine-readable JSON output
+ *   node scripts/check-function-growth.ts --baseline --current-wave W2   # also fail expired shims
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { ledgerLinkedGroup, loadRepoMoveLedger, validateLedgerEntries } from './lib/path-aliases.ts'
+import type { PathMoveLedger } from './lib/path-aliases.ts'
 
 export interface FunctionSpan {
   file: string
@@ -61,6 +72,21 @@ export interface SizeDeltaRecord {
   delta: number
 }
 
+/** Conserved-mass evaluation of one ledger-linked group (only groups with ledger edges + deltas). */
+export interface LedgerMassGroupEval {
+  /** `file` (>maxFileLines) or `function` (>maxFnLines) dimension. */
+  dimension: 'file' | 'function'
+  /** Sorted ledger-linked paths (source + move/split targets). */
+  group: string[]
+  /** Σ max(0, baselineLines − limit) over baselined entries in the group. */
+  allowanceMass: number
+  /** Σ max(0, actualLines − limit) over current over-limit entries in the group. */
+  actualMass: number
+  conserved: boolean
+  /** Growth/shrink delta keys absorbed by the conserved-mass rule (empty when not conserved). */
+  absorbedKeys: string[]
+}
+
 export interface SizeBaselineEval {
   baselinePath: string
   baselineExists: boolean
@@ -72,6 +98,10 @@ export interface SizeBaselineEval {
   shrunkFunctions: SizeDeltaRecord[]
   unticketedGrowthCount: number
   unprunedShrinkCount: number
+  /** Ledger-linked groups evaluated under the conserved-mass move/split rule (W0-A). */
+  ledgerGroups?: LedgerMassGroupEval[]
+  /** Move-ledger validation errors (`validateLedgerEntries`); any entry fails `--baseline`. */
+  ledgerErrors?: string[]
 }
 
 export interface FunctionGrowthOptions {
@@ -87,6 +117,10 @@ export interface FunctionGrowthOptions {
   baseRef?: string | null
   /** Programmatic override for commit messages (used in hermetic tests). */
   commitMessages?: string[]
+  /** Programmatic move-ledger override (default: `loadRepoMoveLedger(rootDir)`). */
+  moveLedger?: PathMoveLedger
+  /** Current architecture wave (`W0`..`W4-D`); expired compatibility shims fail `--baseline`. */
+  currentWave?: string
 }
 
 export interface FunctionGrowthReport {
@@ -321,6 +355,63 @@ export function buildSizeBaseline(input: {
   }
 }
 
+function fileOfSizeKey(key: string): string {
+  const sep = key.indexOf('::')
+  return sep < 0 ? key : key.slice(0, sep)
+}
+
+/**
+ * Conserved-mass move/split rule (W0-A). For each ledger-linked group (≥2 paths) touched by a
+ * growth/shrink delta, accept every delta inside the group iff the group's current over-limit mass does
+ * not exceed its baseline over-limit allowance. Mutates `grown`/`shrunk` in place (absorbed deltas removed).
+ * With an empty ledger every group is a singleton and nothing changes.
+ */
+export function applyConservedMassRule(input: {
+  dimension: 'file' | 'function'
+  limit: number
+  baselineEntries: Readonly<Record<string, number>>
+  currentOversized: ReadonlyMap<string, number>
+  grown: SizeDeltaRecord[]
+  shrunk: SizeDeltaRecord[]
+  ledger: PathMoveLedger
+}): LedgerMassGroupEval[] {
+  const { dimension, limit, baselineEntries, currentOversized, grown, shrunk, ledger } = input
+  if (ledger.moves.length === 0) return []
+  const groups = new Map<string, string[]>()
+  for (const d of [...grown, ...shrunk]) {
+    const group = ledgerLinkedGroup(fileOfSizeKey(d.key), ledger)
+    if (group.length > 1) groups.set(group.join('\u0000'), group)
+  }
+  const evals: LedgerMassGroupEval[] = []
+  for (const group of [...groups.values()].sort((a, b) => a.join(',').localeCompare(b.join(',')))) {
+    const members = new Set(group)
+    const inGroup = (key: string) => members.has(fileOfSizeKey(key))
+    let allowanceMass = 0
+    for (const [key, lines] of Object.entries(baselineEntries)) {
+      if (inGroup(key)) allowanceMass += Math.max(0, lines - limit)
+    }
+    let actualMass = 0
+    for (const [key, lines] of currentOversized) {
+      if (inGroup(key)) actualMass += Math.max(0, lines - limit)
+    }
+    const conserved = actualMass <= allowanceMass
+    const absorbedKeys: string[] = []
+    if (conserved) {
+      for (const list of [grown, shrunk]) {
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          if (inGroup(list[i]!.key)) {
+            absorbedKeys.push(list[i]!.key)
+            list.splice(i, 1)
+          }
+        }
+      }
+      absorbedKeys.sort()
+    }
+    evals.push({ dimension, group, allowanceMass, actualMass, conserved, absorbedKeys })
+  }
+  return evals
+}
+
 function compareAgainstBaseline(
   baseline: SizeBaseline,
   baselinePath: string,
@@ -329,6 +420,7 @@ function compareAgainstBaseline(
   allFileLineMap: ReadonlyMap<string, number>,
   allFnLineMap: ReadonlyMap<string, number>,
   splitTickets: string[],
+  ledger: PathMoveLedger,
 ): SizeBaselineEval {
   const grownFiles: SizeDeltaRecord[] = []
   const shrunkFiles: SizeDeltaRecord[] = []
@@ -375,6 +467,27 @@ function compareAgainstBaseline(
     }
   }
 
+  const ledgerGroups = [
+    ...applyConservedMassRule({
+      dimension: 'file',
+      limit: baseline.maxFileLines,
+      baselineEntries: baseline.files,
+      currentOversized: currentOversizedFileMap,
+      grown: grownFiles,
+      shrunk: shrunkFiles,
+      ledger,
+    }),
+    ...applyConservedMassRule({
+      dimension: 'function',
+      limit: baseline.maxFnLines,
+      baselineEntries: baseline.functions,
+      currentOversized: currentOversizedFnMap,
+      grown: grownFunctions,
+      shrunk: shrunkFunctions,
+      ledger,
+    }),
+  ]
+
   grownFiles.sort((a, b) => b.delta - a.delta || a.key.localeCompare(b.key))
   grownFunctions.sort((a, b) => b.delta - a.delta || a.key.localeCompare(b.key))
   shrunkFiles.sort((a, b) => a.key.localeCompare(b.key))
@@ -396,7 +509,18 @@ function compareAgainstBaseline(
     shrunkFunctions,
     unticketedGrowthCount,
     unprunedShrinkCount,
+    ...(ledgerGroups.length > 0 ? { ledgerGroups } : {}),
   }
+}
+
+function resolveMoveLedger(options: FunctionGrowthOptions, rootDir: string): { ledger: PathMoveLedger | null; errors: string[] } {
+  let ledger: PathMoveLedger
+  try {
+    ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  } catch (err) {
+    return { ledger: null, errors: [`move ledger invalid: ${(err as Error).message}`] }
+  }
+  return { ledger, errors: validateLedgerEntries(rootDir, ledger, { currentWave: options.currentWave }).errors }
 }
 
 /** Run the warn-only, `--strict`, `--baseline`, or `--write-baseline` function-length and file-growth ratchet. */
@@ -441,99 +565,100 @@ export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): Fun
   }
 
   const filesOver4000Lines = oversizedFiles.filter(f => f.lines > 4000).length
+  const scanReport = {
+    strict,
+    dir: relDir,
+    filesScanned: fileRecords.length,
+    functionsScanned: allFunctions.length,
+    maxFileLines,
+    maxFnLines,
+    filesOver4000Lines,
+    oversizedFiles,
+    oversizedFunctions,
+    topFiles: fileRecords.slice(0, top),
+    topFunctions: allFunctions.slice(0, top),
+  }
+  const relBase = relative(rootDir, baselinePath).replace(/\\/g, '/')
 
-  if (options.writeBaseline) {
+  if (options.writeBaseline || options.baseline) {
+    const { ledger, errors: ledgerErrors } = resolveMoveLedger(options, rootDir)
     const existing = loadSizeBaseline(baselinePath)
-    const nextBaseline = buildSizeBaseline({
-      dir: relDir,
-      maxFileLines,
-      maxFnLines,
-      oversizedFiles,
-      oversizedFunctions,
+    const emptyEval = (): SizeBaselineEval => ({
+      baselinePath: relBase,
+      baselineExists: existing !== null,
+      splitTickets: [],
+      allowedBySplitTicket: false,
+      grownFiles: [],
+      grownFunctions: [],
+      shrunkFiles: [],
+      shrunkFunctions: [],
+      unticketedGrowthCount: 0,
+      unprunedShrinkCount: 0,
+      ledgerErrors,
     })
-    if (existing) {
-      const evalRes = compareAgainstBaseline(
-        existing,
-        relative(rootDir, baselinePath).replace(/\\/g, '/'),
-        oversizedFiles,
-        oversizedFunctions,
-        allFileLineMap,
-        allFnLineMap,
-        [],
-      )
-      if (evalRes.grownFiles.length > 0 || evalRes.grownFunctions.length > 0) {
-        return {
-          ok: false,
-          strict,
-          baselineMode: true,
-          dir: relDir,
-          filesScanned: fileRecords.length,
-          functionsScanned: allFunctions.length,
-          maxFileLines,
-          maxFnLines,
-          filesOver4000Lines,
-          oversizedFiles,
-          oversizedFunctions,
-          topFiles: fileRecords.slice(0, top),
-          topFunctions: allFunctions.slice(0, top),
-          baselineEval: evalRes,
-          error:
-            `Refusing --write-baseline: baseline is strictly shrink/removal-only, but ` +
-            `${evalRes.grownFiles.length} file(s) and ${evalRes.grownFunctions.length} function(s) grew above baseline.`,
-          durationMs: Date.now() - t0,
-        }
+    if (!ledger || ledgerErrors.length > 0) {
+      return {
+        ...scanReport,
+        ok: false,
+        baselineMode: true,
+        baselineEval: emptyEval(),
+        error: `Move ledger validation failed (${ledgerErrors.length}): ${ledgerErrors.join('; ')}`,
+        durationMs: Date.now() - t0,
       }
     }
-    writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, 'utf8')
-    return {
-      ok: true,
-      strict,
-      baselineMode: true,
-      dir: relDir,
-      filesScanned: fileRecords.length,
-      functionsScanned: allFunctions.length,
-      maxFileLines,
-      maxFnLines,
-      filesOver4000Lines,
-      oversizedFiles,
-      oversizedFunctions,
-      topFiles: fileRecords.slice(0, top),
-      topFunctions: allFunctions.slice(0, top),
-      wroteBaselinePath: relative(rootDir, baselinePath).replace(/\\/g, '/'),
-      durationMs: Date.now() - t0,
-    }
-  }
 
-  if (options.baseline) {
-    const existing = loadSizeBaseline(baselinePath)
-    const relBase = relative(rootDir, baselinePath).replace(/\\/g, '/')
-    if (!existing) {
-      return {
-        ok: false,
-        strict,
-        baselineMode: true,
+    if (options.writeBaseline) {
+      const nextBaseline = buildSizeBaseline({
         dir: relDir,
-        filesScanned: fileRecords.length,
-        functionsScanned: allFunctions.length,
         maxFileLines,
         maxFnLines,
-        filesOver4000Lines,
         oversizedFiles,
         oversizedFunctions,
-        topFiles: fileRecords.slice(0, top),
-        topFunctions: allFunctions.slice(0, top),
-        baselineEval: {
-          baselinePath: relBase,
-          baselineExists: false,
-          splitTickets: [],
-          allowedBySplitTicket: false,
-          grownFiles: [],
-          grownFunctions: [],
-          shrunkFiles: [],
-          shrunkFunctions: [],
-          unticketedGrowthCount: 0,
-          unprunedShrinkCount: 0,
-        },
+      })
+      if (existing) {
+        // Honor the same allowances as `--baseline`: Split-ticket trailers in the commit range and
+        // ledger-conserved moves/splits; any other growth is refused (shrink/removal-only).
+        const commitMessages = options.commitMessages ?? readGitCommitMessages(rootDir, options.baseRef)
+        const evalRes = compareAgainstBaseline(
+          existing,
+          relBase,
+          oversizedFiles,
+          oversizedFunctions,
+          allFileLineMap,
+          allFnLineMap,
+          extractSplitTickets(commitMessages),
+          ledger,
+        )
+        if (evalRes.unticketedGrowthCount > 0) {
+          return {
+            ...scanReport,
+            ok: false,
+            baselineMode: true,
+            baselineEval: evalRes,
+            error:
+              `Refusing --write-baseline: baseline is strictly shrink/removal-only, but ` +
+              `${evalRes.grownFiles.length} file(s) and ${evalRes.grownFunctions.length} function(s) grew above baseline ` +
+              `(no Split-ticket: trailer in the commit range and not a ledger-conserved move/split).`,
+            durationMs: Date.now() - t0,
+          }
+        }
+      }
+      writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, 'utf8')
+      return {
+        ...scanReport,
+        ok: true,
+        baselineMode: true,
+        wroteBaselinePath: relBase,
+        durationMs: Date.now() - t0,
+      }
+    }
+
+    if (!existing) {
+      return {
+        ...scanReport,
+        ok: false,
+        baselineMode: true,
+        baselineEval: { ...emptyEval(), baselineExists: false },
         error: `Size baseline not found at ${relBase}. Run --write-baseline to initialize.`,
         durationMs: Date.now() - t0,
       }
@@ -548,44 +673,20 @@ export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): Fun
       allFileLineMap,
       allFnLineMap,
       splitTickets,
+      ledger,
     )
     const ok = baselineEval.unticketedGrowthCount === 0 && baselineEval.unprunedShrinkCount === 0
     return {
+      ...scanReport,
       ok,
-      strict,
       baselineMode: true,
-      dir: relDir,
-      filesScanned: fileRecords.length,
-      functionsScanned: allFunctions.length,
-      maxFileLines,
-      maxFnLines,
-      filesOver4000Lines,
-      oversizedFiles,
-      oversizedFunctions,
-      topFiles: fileRecords.slice(0, top),
-      topFunctions: allFunctions.slice(0, top),
       baselineEval,
       durationMs: Date.now() - t0,
     }
   }
 
   const ok = strict ? oversizedFiles.length === 0 && oversizedFunctions.length === 0 : true
-  return {
-    ok,
-    strict,
-    baselineMode,
-    dir: relDir,
-    filesScanned: fileRecords.length,
-    functionsScanned: allFunctions.length,
-    maxFileLines,
-    maxFnLines,
-    filesOver4000Lines,
-    oversizedFiles,
-    oversizedFunctions,
-    topFiles: fileRecords.slice(0, top),
-    topFunctions: allFunctions.slice(0, top),
-    durationMs: Date.now() - t0,
-  }
+  return { ...scanReport, ok, baselineMode, durationMs: Date.now() - t0 }
 }
 
 function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean } {
@@ -615,6 +716,10 @@ function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean } {
     else if (arg === '--max-file-lines' && argv[i + 1]) opts.maxFileLines = Number(argv[++i]!)
     else if (arg === '--max-fn-lines' && argv[i + 1]) opts.maxFnLines = Number(argv[++i]!)
     else if (arg === '--top' && argv[i + 1]) opts.top = Number(argv[++i]!)
+    else if (arg === '--current-wave' && argv[i + 1]) opts.currentWave = argv[++i]!
+  }
+  if (opts.currentWave === undefined && process.env.KOVO_CURRENT_WAVE?.trim()) {
+    opts.currentWave = process.env.KOVO_CURRENT_WAVE.trim()
   }
   return opts
 }
@@ -642,6 +747,14 @@ function main(): void {
         `${ev.allowedBySplitTicket ? `, splitTickets=[${ev.splitTickets.join(',')}]` : ''})`,
     )
     if (report.error) console.error(`  ERROR: ${report.error}`)
+    for (const e of ev.ledgerErrors ?? []) console.error(`  LEDGER-FAIL  ${e}`)
+    for (const g of ev.ledgerGroups ?? []) {
+      const tag = g.conserved ? 'LEDGER-CONSERVED' : 'LEDGER-MASS-GROWTH'
+      console.log(
+        `  ${tag}  ${g.dimension} group [${g.group.join(', ')}]: over-limit mass ${g.actualMass} vs allowance ${g.allowanceMass}` +
+          `${g.absorbedKeys.length > 0 ? ` (absorbed ${g.absorbedKeys.length} delta(s))` : ''}`,
+      )
+    }
     if (ev.grownFiles.length > 0) {
       const tag = ev.allowedBySplitTicket ? 'TICKETED-GROWTH' : 'FAIL-GROWTH'
       console.log(`\nOver-limit file growth (${ev.grownFiles.length}):`)
