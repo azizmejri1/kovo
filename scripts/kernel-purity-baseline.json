@@ -3,13 +3,13 @@
   "generator": "scripts/check-kernel-purity.ts",
   "totals": {
     "disallowed-node-import": 16,
-    "external-value-import": 67,
-    "module-level-mutable-state": 120,
-    "nondeterministic-call": 60,
+    "external-value-import": 65,
+    "module-level-mutable-state": 118,
+    "nondeterministic-call": 57,
     "async-in-verdict-core": 0,
     "async-in-runner": 92
   },
-  "total": 355,
+  "total": 348,
   "files": {
     "src/server/agent-script-proof.ts": {
       "disallowed-node-import": 2,
@@ -86,11 +86,6 @@
     "src/server/replay-verifier.ts": {
       "external-value-import": 3,
       "async-in-runner": 4
-    },
-    "src/server/retry-governor.ts": {
-      "external-value-import": 2,
-      "module-level-mutable-state": 2,
-      "nondeterministic-call": 3
     },
     "src/server/terminal-oracle-registry.ts": {
       "module-level-mutable-state": 2

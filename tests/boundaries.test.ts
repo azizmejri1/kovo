@@ -1577,7 +1577,7 @@ test('WS-20 AST lint: EgressGateway direct egress* and loopback-proxy usage stay
   const egressCallAllowlist: Record<string, number> = {
     'src/server/egress-gateway.ts': Number.POSITIVE_INFINITY,
     'src/server/broker.ts': Number.POSITIVE_INFINITY,
-    'src/server/provider.ts': Number.POSITIVE_INFINITY,
+    'src/server/runtime/llm/provider.ts': Number.POSITIVE_INFINITY,
     'src/server/persona-auth.ts': Number.POSITIVE_INFINITY,
     'src/server/web-search-tool.ts': 1,
     'src/server/verify-rpc.ts': 0,

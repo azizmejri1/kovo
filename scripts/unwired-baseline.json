@@ -149,7 +149,6 @@
     "src/server/token-telemetry.ts::getTrackedRunTelemetryCount",
     "src/server/unified-diff.ts::validateUnifiedDiff",
     "src/server/untrusted-compute-pool.ts::closeSharedUntrustedComputePool",
-    "src/server/untrusted-compute-pool.ts::closeSharedUntrustedProcessPool",
     "src/server/verify-claims.ts::VERIFY_RESULT_MARKER",
     "src/server/verify-rpc.ts::createLocalAttemptFactory",
     "src/server/verify-runner.ts::getKovoVerifyAliasUsage",

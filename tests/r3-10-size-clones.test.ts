@@ -438,13 +438,13 @@ test('R3-10 Step 3: safety-primitives.ts preserves strictest isSensitiveRepoEntr
   // Verify all 5 consolidated modules delegate to ./safety-primitives.ts with zero local definitions.
   for (const rel of [
     'src/server/exec-recon-planner.ts',
-    'src/server/worker-backend.ts',
+    'src/server/runtime/sandbox/worker-backend.ts',
     'src/server/browser-session-auth.ts',
     // W1-D move (scripts/path-moves.json): legacy `src/server/scoped-browser.ts` is a pure shim.
     'src/server/boundary/browser/scoped-browser.ts',
     'src/server/egress-gateway.ts',
   ]) {
-    // W1-A + W1-D: read the canonical module (`scripts/path-moves.json`); the specifier is relative to its location.
+    // W1-A + W1-C + W1-D: read the canonical module (`scripts/path-moves.json`); the specifier is relative to its location.
     const canonicalRel = resolveCanonicalPath(rel, loadRepoMoveLedger(REPO_ROOT))
     const src = readFileSync(join(REPO_ROOT, canonicalRel), 'utf8')
     const primitivesSpec = posix.relative(posix.dirname(canonicalRel), 'src/server/safety-primitives.ts').replace(/^(?!\.)/, './')

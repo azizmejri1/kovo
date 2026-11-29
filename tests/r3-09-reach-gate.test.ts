@@ -26,7 +26,7 @@ import { scanRunScopedState } from '../scripts/check-run-scoped-state.ts'
 import { runUnwiredCheck } from '../scripts/check-unwired.ts'
 import { RunOrchestrationStateStore } from '../src/server/exec-dispatch.ts'
 import { ExecWorkerRunner, type ExecWorkerHost } from '../src/server/exec-worker-runner.ts'
-import { defaultRetryGovernor } from '../src/server/retry-governor.ts'
+import { defaultRetryGovernor } from '../src/server/runtime/llm/retry-backoff.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))

@@ -56,18 +56,20 @@ import {
   type RetestHealthAssessment,
 } from '../src/server/retest-health.ts'
 import {
-  RetryGovernor,
-  computeProviderRetryBackoffMs,
-  defaultRetryGovernor,
   deriveBooleanRemediationCode,
   deriveImpactRemediationCode,
   isPositiveRemediationOracleCode,
-  isRunWallClockExhausted,
   isTypedOracleRemediationCode,
-  noteLatestProviderFailureForProfile,
-  shouldRetryProviderTransport,
   type OracleFailureCode,
 } from '../src/server/retry-governor.ts'
+import {
+  RetryGovernor,
+  computeProviderRetryBackoffMs,
+  defaultRetryGovernor,
+  isRunWallClockExhausted,
+  noteLatestProviderFailureForProfile,
+  shouldRetryProviderTransport,
+} from '../src/server/runtime/llm/retry-backoff.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { events } from '../src/server/schema.ts'
 import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/worker-backend.ts'
@@ -974,10 +976,13 @@ test('R3-14.6: AST guard bans prose regexes in decision modules, bans wallClockE
   // 1. Decision modules must have ZERO regex checks over reason / lastError / message / summary.
   const decisionTargets: Array<{ file: string; fnName?: string }> = [
     { file: 'src/server/retest-health.ts', fnName: 'classifyRetestHealth' },
-    { file: 'src/server/provider.ts', fnName: 'evaluateRoleProviderCircuit' },
+    { file: 'src/server/runtime/llm/provider.ts', fnName: 'evaluateRoleProviderCircuit' },
     { file: 'src/server/agent-script-proof.ts', fnName: 'runAgentScriptProof' },
     { file: 'src/server/agent-script-proof.ts', fnName: 'retestPersistedAgentScript' },
     { file: 'src/server/retry-governor.ts' },
+    { file: 'src/server/runtime/llm/retry-backoff.ts' },
+    { file: 'src/server/runtime/llm/failure-policy.ts' },
+    { file: 'src/server/runtime/llm/model-pool.ts' },
   ]
   for (const target of decisionTargets) {
     const sf = parseAst(target.file)
@@ -988,7 +993,7 @@ test('R3-14.6: AST guard bans prose regexes in decision modules, bans wallClockE
   }
 
   // 2. evaluateRoleProviderCircuit must NEVER call classifyProviderFailure or read profile.lastError.
-  const providerSf = parseAst('src/server/provider.ts')
+  const providerSf = parseAst('src/server/runtime/llm/provider.ts')
   const circuitFn = findNamedFunctionNode(providerSf, 'evaluateRoleProviderCircuit')
   assert.ok(circuitFn)
   const forbiddenCircuitRefs: string[] = []

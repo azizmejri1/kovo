@@ -639,7 +639,7 @@ test('R2-08.6: check-run-scoped-state ratchet passes on live repo and rejects ne
   assert.equal(repoResult.newViolations.length, 0)
   assert.ok(repoResult.unregisteredCount <= repoResult.baselineMax)
   const registeredKeys = repoResult.registered.map(r => r.key)
-  assert.ok(registeredKeys.includes('src/server/token-telemetry.ts::runTelemetryStore'))
+  assert.ok(registeredKeys.includes('src/server/runtime/llm/token-telemetry.ts::runTelemetryStore'))
   assert.ok(registeredKeys.includes('src/server/verify-runner.ts::runAliasCounters'))
 
   // Synthetic negative + positive ratchet test on a temp root

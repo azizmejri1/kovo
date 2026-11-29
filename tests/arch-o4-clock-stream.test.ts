@@ -636,7 +636,7 @@ describe('Move O4.2: True Pass-Through SSE Streaming, Abort Usage Flush & Increm
     assert.equal(estimator.cacheMisses, 4, 'only the newly appended message should be measured')
 
     // Structural cleanliness checks
-    const providerSrc = readFileSync(join(REPO_ROOT, 'src', 'server', 'provider.ts'), 'utf8')
+    const providerSrc = readFileSync(join(REPO_ROOT, 'src', 'server', 'runtime', 'llm', 'provider.ts'), 'utf8')
     assert.doesNotMatch(providerSrc, /JSON\.stringify\(transcript\)/, 'provider.ts must not synchronously JSON.stringify(transcript) per turn')
     assert.doesNotMatch(providerSrc, /readStreamWithIdleTimeout/, 'provider.ts must not buffer SSE streams via readStreamWithIdleTimeout')
 

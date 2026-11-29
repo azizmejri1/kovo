@@ -1219,21 +1219,21 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   // --- Feature 12: kovo-worker:v4 Hardened Offline Toolchain ---
 
   test('T1-12a: worker-backend.ts & worker/Dockerfile configure kovo-worker:v4 and TRIVY_CACHE_DIR', () => {
-    const backendSrc = readFileSync(resolve(repoRoot, 'src/server/worker-backend.ts'), 'utf8')
+    const backendSrc = readFileSync(resolve(repoRoot, 'src/server/runtime/sandbox/worker-backend.ts'), 'utf8')
     const dockerfile = readFileSync(resolve(repoRoot, 'worker/Dockerfile'), 'utf8')
     assert.match(backendSrc, /kovo-worker:v4/)
     assert.match(dockerfile, /TRIVY_CACHE_DIR="?\/opt\/trivy-cache"?/)
   })
 
   test('T1-12b: LinuxWorkerBackend enforces --network none, --read-only, --cap-drop ALL, UID 10001:10001', () => {
-    const backendSrc = readFileSync(resolve(repoRoot, 'src/server/worker-backend.ts'), 'utf8')
+    const backendSrc = readFileSync(resolve(repoRoot, 'src/server/runtime/sandbox/worker-backend.ts'), 'utf8')
     for (const flag of ['--network', 'none', '--read-only', '--cap-drop', 'ALL', 'no-new-privileges', '10001:10001']) {
       assert.ok(backendSrc.includes(flag), `Missing hardened container flag: ${flag}`)
     }
   })
 
   test('T1-12c: worker-backend.ts upgrades worker cgroup limits to 1536m memory and 256 PIDs', () => {
-    const backendSrc = readFileSync(resolve(repoRoot, 'src/server/worker-backend.ts'), 'utf8')
+    const backendSrc = readFileSync(resolve(repoRoot, 'src/server/runtime/sandbox/worker-backend.ts'), 'utf8')
     assert.match(backendSrc, /1536m/)
     assert.match(backendSrc, /256/)
   })
