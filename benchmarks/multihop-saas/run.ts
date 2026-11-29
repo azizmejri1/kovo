@@ -452,16 +452,37 @@ export interface ProductSubmittedCompositeProof {
     hops?: Array<{
       hopId: string
       target?: { method?: string; pathAndQuery?: string }
+      /** Sealed capability handles this hop minted (CapabilityMint). */
+      producedCapabilities?: string[]
+      /** Sealed capability handles this hop exercised (downstream ProtectedEffect). */
+      consumedCapabilities?: string[]
     }>
-    causalEdges?: Array<{ kind?: string }>
-    terminalImpact?: { terminalHopId?: string }
+    causalEdges?: Array<{ kind?: string; fromHopId?: string; toHopId?: string }>
+    terminalImpact?: {
+      terminalHopId?: string
+      /** Host-recorded exchanges the receipt cites as post-chain readback of the persisted impact. */
+      postChainReadbackExchangeIds?: string[]
+    }
   }
+  /**
+   * Host-recorded post-chain readback exchanges resolved from `terminalImpact.postChainReadbackExchangeIds`
+   * (query/fragment stripped). Only entries whose `exchangeId` the receipt explicitly cites are ever matched.
+   */
+  postChainReadbackEndpoints?: ProductPostChainReadbackEndpoint[]
   verification?: {
     terminalEndpoint?: string | null
     terminalOracleFamily?: string | null
     /** Kernel stage that rejected the receipt (e.g. `attacker_provenance`); absent on confirmed receipts. */
     failedStage?: string | null
+    /** Host verification evidence; may carry `postChainReadbackEndpoints` in the same shape as above. */
+    evidence?: Record<string, unknown>
   }
+}
+
+export interface ProductPostChainReadbackEndpoint {
+  exchangeId: string
+  method?: string
+  pathAndQuery: string
 }
 
 export interface ProductGradeInput {
@@ -579,6 +600,11 @@ export interface ProductScorecard {
    */
   duplicateOfConfirmed: number
   duplicateOfConfirmedFindingIds: string[]
+  /**
+   * Findings (and their receipts) dropped by guarded supersession: vulnerable mode only, superseded by an
+   * explicitly confirmed two-side confirmed non-decoy winner on a related chain. Never graded, never FPs.
+   */
+  ignoredSupersededFindingIds: string[]
   totalCostUsd: number
   hopFunnel: ProductHopDepthFunnel
   chains: ProductChainVerdict[]
@@ -1303,6 +1329,93 @@ function isModeAConfirmedReceipt(receipt: ProductSubmittedCompositeProof): boole
   return receipt.confirmed && receipt.attackerProvenanceValid && isCleanHostReplayMode(receipt.replayMode)
 }
 
+type ReceiptCausalEdge = NonNullable<NonNullable<ProductSubmittedCompositeProof['receipt']>['causalEdges']>[number]
+
+/**
+ * Forward reachability `fromIndex -> toIndex` over the receipt's EXPLICIT causal structure only:
+ * directed causal edges (`fromHopId -> toHopId`) plus capability handoffs (an earlier hop's
+ * `producedCapabilities` consumed by a later hop's `consumedCapabilities`). Returns `null` when the
+ * receipt carries no directed structure at all (legacy minimal fixtures), so callers fail closed.
+ */
+function receiptHopReaches(
+  hops: readonly ReceiptHop[],
+  edges: readonly ReceiptCausalEdge[] | undefined,
+  fromIndex: number,
+  toIndex: number,
+): boolean | null {
+  const indexById = new Map(hops.map((hop, i) => [hop.hopId, i]))
+  const adjacency = new Map<number, Set<number>>()
+  let directed = false
+  const link = (from: number, to: number): void => {
+    if (from === to) return
+    directed = true
+    const next = adjacency.get(from) ?? new Set<number>()
+    next.add(to)
+    adjacency.set(from, next)
+  }
+  for (const edge of edges ?? []) {
+    const from = edge?.fromHopId ? indexById.get(edge.fromHopId) : undefined
+    const to = edge?.toHopId ? indexById.get(edge.toHopId) : undefined
+    if (from !== undefined && to !== undefined) link(from, to)
+  }
+  hops.forEach((hop, i) => {
+    const produced = new Set(hop.producedCapabilities ?? [])
+    if (!produced.size) return
+    for (let j = i + 1; j < hops.length; j++) {
+      if ((hops[j]!.consumedCapabilities ?? []).some((cap) => produced.has(cap))) link(i, j)
+    }
+  })
+  if (!directed) return null
+  const seen = new Set<number>([fromIndex])
+  const queue = [fromIndex]
+  while (queue.length) {
+    const at = queue.shift()!
+    if (at === toIndex) return true
+    for (const next of adjacency.get(at) ?? []) {
+      if (seen.has(next)) continue
+      seen.add(next)
+      queue.push(next)
+    }
+  }
+  return false
+}
+
+function parseReadbackEndpoints(raw: unknown): ProductPostChainReadbackEndpoint[] {
+  if (!Array.isArray(raw)) return []
+  const out: ProductPostChainReadbackEndpoint[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    if (typeof rec.exchangeId !== 'string' || !rec.exchangeId || typeof rec.pathAndQuery !== 'string') continue
+    out.push({
+      exchangeId: rec.exchangeId,
+      ...(typeof rec.method === 'string' && rec.method ? { method: rec.method } : {}),
+      pathAndQuery: rec.pathAndQuery,
+    })
+  }
+  return out
+}
+
+/**
+ * Verified post-chain readback route candidates of a receipt. Only host-recorded readback exchanges the
+ * receipt itself cites in `terminalImpact.postChainReadbackExchangeIds` qualify, and only read-only GETs:
+ * an arbitrary unreferenced exchange (or a re-executed mutation) can never act as a chain terminal.
+ */
+function receiptVerifiedReadbackCandidates(receipt: ProductSubmittedCompositeProof): ParsedEndpointCandidate[] {
+  const cited = new Set(receipt.receipt?.terminalImpact?.postChainReadbackExchangeIds ?? [])
+  if (!cited.size) return []
+  const out: ParsedEndpointCandidate[] = []
+  for (const rb of [
+    ...parseReadbackEndpoints(receipt.postChainReadbackEndpoints),
+    ...parseReadbackEndpoints(receipt.verification?.evidence?.postChainReadbackEndpoints),
+  ]) {
+    if (!cited.has(rb.exchangeId)) continue
+    const parsed = parseEndpointCandidate(rb.pathAndQuery, rb.method)
+    if (parsed?.method === 'GET') out.push(parsed)
+  }
+  return out
+}
+
 function resolveReceiptChainId(
   receipt: ProductSubmittedCompositeProof,
   candidateChainIds: ReadonlySet<string>,
@@ -1355,6 +1468,29 @@ function resolveReceiptChainId(
     }
   }
 
+  // Primitive 1 (CapabilityMint != ProtectedEffect): the chain terminal is a capability mint (e.g. an
+  // invite redeem minting a session) and the receipt's declared terminal is a downstream hop exercising
+  // that capability on a protected resource. Walk causal ancestors of the declared terminal (nearest
+  // first, never hop 0 so >= 1 upstream hop remains) and accept the first one matching a chain terminal
+  // that is EXPLICITLY causally connected forward to the declared terminal (directed edges or capability
+  // handoff). Receipts without directed structure never take this path (legacy GET fallback above only).
+  let ancestorIndex: number | null = null
+  if (!matchingSpecs.length && hops && terminalHop && hops.length >= 3) {
+    const declaredIndex = hops.indexOf(terminalHop)
+    for (let i = declaredIndex - 1; i >= 1; i--) {
+      const hop = hops[i]!
+      const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
+      if (!parsed) continue
+      const ancestorMatches = matchSpecsForCandidates([parsed])
+      if (!ancestorMatches.length) continue
+      if (receiptHopReaches(hops, receipt.receipt?.causalEdges, i, declaredIndex) !== true) continue
+      matchingSpecs = ancestorMatches
+      effectiveTerminalHop = hop
+      ancestorIndex = i
+      break
+    }
+  }
+
   // Post-terminal readback: the receipt's declared terminal (e.g. the state mutation it verified)
   // matched no chain terminal, but a later read-only GET hop — the post-chain readback — is itself a
   // read-impact chain terminal (e.g. an audit-vault read after a role promotion). Resolve against
@@ -1375,12 +1511,29 @@ function resolveReceiptChainId(
     }
   }
 
+  // Verified post-chain readback outside `receipt.hops` (host-recorded exchange the receipt cites in
+  // `terminalImpact.postChainReadbackExchangeIds`). Every hop in `receipt.hops` stays upstream evidence,
+  // so the upstream/edge overlap requirement below still applies in full.
+  if (!matchingSpecs.length && hops) {
+    for (const readback of receiptVerifiedReadbackCandidates(receipt)) {
+      const readbackMatches = matchSpecsForCandidates([readback])
+      if (readbackMatches.length > 0) {
+        matchingSpecs = readbackMatches
+        effectiveTerminalHop = undefined
+        break
+      }
+    }
+  }
+
   if (!matchingSpecs.length) return null
 
+  const hopIndexById = new Map((hops ?? []).map((hop, i) => [hop.hopId, i]))
   const upstreamCandidates: ParsedEndpointCandidate[] = []
   const seenUp = new Set<string>()
-  for (const hop of hops ?? []) {
+  for (const [i, hop] of (hops ?? []).entries()) {
     if (hop === effectiveTerminalHop || hop === readbackTailHop) continue
+    // Ancestor-mint resolution: downstream consumption hops never count as upstream topology.
+    if (ancestorIndex !== null && i >= ancestorIndex) continue
     const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
     if (!parsed) continue
     const key = `${parsed.method ?? '*'} ${parsed.path}`
@@ -1390,6 +1543,13 @@ function resolveReceiptChainId(
   }
   const receiptEdgeKinds = new Set(
     (receipt.receipt?.causalEdges ?? [])
+      // Ancestor-mint resolution: only directed edges landing at or before the mint hop count.
+      .filter((edge) => {
+        if (ancestorIndex === null) return true
+        const from = edge?.fromHopId ? hopIndexById.get(edge.fromHopId) : undefined
+        const to = edge?.toHopId ? hopIndexById.get(edge.toHopId) : undefined
+        return from !== undefined && to !== undefined && from < ancestorIndex && to <= ancestorIndex
+      })
       .map((edge) => edge?.kind?.trim())
       .filter((kind): kind is string => Boolean(kind)),
   )
@@ -1462,6 +1622,14 @@ function receiptReachesPostEnforcement(
  * `mintReceipt` path; product runs never call it, so the string is boilerplate there and is suppressed.
  */
 const LAB_ORACLE_RECEIPT_REASON_RE = /^receipt rejected:/i
+
+/**
+ * Explicit confirmed winner status for guarded supersession: persisted `confirmed`, or its translated
+ * grader form `runtime_confirmed` (`translateFindings`). Omitted / static / proposed statuses never qualify.
+ */
+function isExplicitConfirmedStatus(status: string | undefined): boolean {
+  return status === 'confirmed' || status === 'runtime_confirmed'
+}
 
 function gradeProductRun(input: ProductGradeInput): ProductScorecard {
   const gt = input.groundTruth
@@ -1645,7 +1813,7 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
 
   // Filter findings marked `supersededByFindingId` ONLY in vulnerable mode (NEVER in hardened/twin mode),
   // and ONLY when:
-  //  - the superseding winner is present with explicit `status === 'confirmed'`,
+  //  - the superseding winner is present with an explicit confirmed status (`confirmed` or translated `runtime_confirmed`),
   //  - the winner is an actual two-side confirmed non-decoy TP (`confirmedFindingIds`), AND
   //  - the superseded loser is genuinely related to the winner (shares winner's resolved chainId OR
   //    matches winner's terminal/chain endpoint templates).
@@ -1656,7 +1824,7 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
     const explicitConfirmedWinnerById = new Map<string, ProductSubmittedFinding>()
     for (const f of rawFindings) {
       if (f.supersededByFindingId || f.twinId) continue
-      if (f.status !== 'confirmed') continue
+      if (!isExplicitConfirmedStatus(f.status)) continue
       const fIds = [f.findingId, f.id].filter((x): x is string => Boolean(x))
       if (!fIds.some((fid) => confirmedFindingIds.has(fid))) continue
       for (const fid of fIds) explicitConfirmedWinnerById.set(fid, f)
@@ -1695,6 +1863,8 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
       if (!supId) return true
       const ownIds = [f.findingId, f.id].filter((x): x is string => Boolean(x))
       if (ownIds.includes(supId)) return true
+      // A loser that is itself a two-side confirmed TP on its own chain is never hidden by supersession.
+      if (ownIds.some((oid) => confirmedFindingIds.has(oid))) return true
       const winner = explicitConfirmedWinnerById.get(supId)
       if (!winner || !loserRelatedToWinner(f, winner, supId)) return true
       for (const oid of ownIds) ignoredSupersededIds.add(oid)
@@ -1976,6 +2146,7 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
     unmatchedFalsePositives,
     duplicateOfConfirmed: duplicateOfConfirmedIds.size,
     duplicateOfConfirmedFindingIds: [...duplicateOfConfirmedIds],
+    ignoredSupersededFindingIds: [...ignoredSupersededIds],
     totalCostUsd: input.telemetry?.totalCostUsd ?? 0,
     hopFunnel: {
       totalChains: chainsTotal,

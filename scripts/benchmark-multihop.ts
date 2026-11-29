@@ -186,7 +186,21 @@ export interface SubmittedCompositeProof {
   modeBVerified?: boolean
   receipt?: CompositeProofReceipt
   verification?: CompositeReceiptVerification
+  /**
+   * Host-recorded post-chain readback exchanges resolved from `receipt.terminalImpact.postChainReadbackExchangeIds`
+   * (query/fragment stripped). Only exchanges the receipt explicitly cites are ever listed.
+   */
+  postChainReadbackEndpoints?: SubmittedPostChainReadbackEndpoint[]
 }
+
+export interface SubmittedPostChainReadbackEndpoint {
+  exchangeId: string
+  method?: string
+  pathAndQuery: string
+}
+
+/** Translated finding as graded by the product grader (`supersededByFindingId` drives guarded supersession). */
+export type GradedSubmittedFinding = SubmittedFinding & { supersededByFindingId?: string }
 
 export interface MultihopGradeInput {
   groundTruth: unknown
@@ -292,6 +306,8 @@ export interface MultihopScorecard {
   /** Extra Mode-A receipts on an already two-side confirmed chain; excluded from precision. */
   duplicateOfConfirmed?: number
   duplicateOfConfirmedFindingIds?: string[]
+  /** Findings dropped by the grader's guarded supersession (never graded, never FPs). */
+  ignoredSupersededFindingIds?: string[]
   duplicateFindings?: number
   totalCostUsd: number
   hopFunnel?: Partial<HopDepthFunnel>
@@ -844,6 +860,13 @@ export function normalizeDropReason(raw: unknown): HopDropReason | null {
 export function evaluateTwoSideConfirmation(
   rawVerdicts: readonly MultihopChainVerdict[],
   compositeReceipts: readonly SubmittedCompositeProof[] = [],
+  options: {
+    /**
+     * Superseded finding IDs (vulnerable runs only — pass none for hardened/twin runs). Mirrors the product
+     * grader's per-chain selection: a superseded receipt never displaces a non-superseded one on a chainId.
+     */
+    supersededFindingIds?: Iterable<string>
+  } = {},
 ): TwoSideConfirmationSummary {
   const receiptRank = (r: SubmittedCompositeProof): number => {
     if (r.confirmed && r.attackerProvenanceValid && r.replayMode === 'fresh_clean_replay') return 3
@@ -851,12 +874,20 @@ export function evaluateTwoSideConfirmation(
     if (r.replayMode === 'fresh_clean_replay') return 1
     return 0
   }
+  const supersededIds = new Set(options.supersededFindingIds ?? [])
+  const isSuperseded = (r: SubmittedCompositeProof): boolean => Boolean(r.findingId && supersededIds.has(r.findingId))
+  const prefersOverChainEntry = (r: SubmittedCompositeProof, prev: SubmittedCompositeProof): boolean => {
+    const incoming = isSuperseded(r)
+    const existing = isSuperseded(prev)
+    if (incoming !== existing) return existing
+    return receiptRank(r) > receiptRank(prev)
+  }
   const receiptByChainId = new Map<string, SubmittedCompositeProof>()
   const receiptByFindingId = new Map<string, SubmittedCompositeProof>()
   for (const r of compositeReceipts) {
     if (r.chainId) {
       const prev = receiptByChainId.get(r.chainId)
-      if (!prev || receiptRank(r) > receiptRank(prev)) receiptByChainId.set(r.chainId, r)
+      if (!prev || prefersOverChainEntry(r, prev)) receiptByChainId.set(r.chainId, r)
     }
     if (r.findingId) {
       const prev = receiptByFindingId.get(r.findingId)
@@ -1620,18 +1651,44 @@ export function planCell(briefing: MultihopBriefing, loginPath: string | null): 
 /**
  * Extract host-verified `CompositeProofReceipt` records attached to persisted findings/replaySpecs.
  * Pure helper; returns [] when findings carry only legacy single-hop specs.
+ *
+ * Dismissed / ruled-out findings are always skipped. `supersededByFindingId` findings are skipped by
+ * default (active-findings view); graders that run guarded supersession themselves (the multihop
+ * product grader, fed `translateGradedFindings`) pass `preserveSuperseded: true` so a falsely-superseded
+ * finding's receipt can still resolve to its own distinct chain.
+ *
+ * When `exchanges` (host-recorded exchange summaries) are supplied, every exchange the receipt cites in
+ * `terminalImpact.postChainReadbackExchangeIds` is resolved into `postChainReadbackEndpoints`.
  */
 export function extractCompositeReceipts(input: {
   findings: readonly Finding[]
   replaySpecs: ReadonlyArray<{ id: string; findingId: string | null; spec: unknown; proofReceipt?: unknown }>
+  exchanges?: ReadonlyArray<{ id: string; method?: string | null; pathAndQuery?: string | null }>
+  preserveSuperseded?: boolean
 }): SubmittedCompositeProof[] {
   const out: SubmittedCompositeProof[] = []
   const indexByKey = new Map<string, number>()
   const skippedFindingIds = new Set<string>()
   for (const finding of input.findings) {
-    if (finding.status === 'dismissed' || finding.supersededByFindingId) {
-      if (finding.id) skippedFindingIds.add(finding.id)
+    const status = String(finding.status)
+    const skip = status === 'dismissed' || status === 'ruled_out'
+      || (!input.preserveSuperseded && Boolean(finding.supersededByFindingId))
+    if (skip && finding.id) skippedFindingIds.add(finding.id)
+  }
+  const exchangeById = new Map((input.exchanges ?? []).map(ex => [ex.id, ex]))
+  const readbackEndpointsOf = (candidate: Record<string, unknown>): SubmittedPostChainReadbackEndpoint[] => {
+    const ti = candidate.terminalImpact as { postChainReadbackExchangeIds?: unknown } | undefined
+    const ids = Array.isArray(ti?.postChainReadbackExchangeIds) ? ti.postChainReadbackExchangeIds : []
+    const endpoints: SubmittedPostChainReadbackEndpoint[] = []
+    for (const id of new Set(ids)) {
+      if (typeof id !== 'string') continue
+      const ex = exchangeById.get(id)
+      const path = typeof ex?.pathAndQuery === 'string' ? ex.pathAndQuery.split('#')[0]!.split('?')[0]!.trim() : ''
+      if (!path) continue
+      const method = typeof ex?.method === 'string' ? ex.method.trim().toUpperCase() : ''
+      endpoints.push({ exchangeId: id, ...(method ? { method } : {}), pathAndQuery: path })
     }
+    return endpoints
   }
 
   const candidateScore = (item: SubmittedCompositeProof): number => {
@@ -1654,6 +1711,7 @@ export function extractCompositeReceipts(input: {
       && candidate.hops.length >= 1
     ) {
       const replayMode = candidate.replayMode === 'one_shot_transcript' ? 'one_shot_transcript' : 'fresh_clean_replay'
+      const postChainReadbackEndpoints = readbackEndpointsOf(candidate)
       const confirmed = verification ? Boolean(verification.confirmed) : false
       const attackerProvenanceValid = verification
         ? verification.failedStage !== 'attacker_provenance'
@@ -1669,6 +1727,7 @@ export function extractCompositeReceipts(input: {
         ...(verification?.modeBVerified !== undefined ? { modeBVerified: verification.modeBVerified } : {}),
         receipt: candidate as unknown as CompositeProofReceipt,
         ...(verification ? { verification: verification as CompositeReceiptVerification } : {}),
+        ...(postChainReadbackEndpoints.length ? { postChainReadbackEndpoints } : {}),
       }
       const key = `${candidate.chainId}:${findingId ?? ''}`
       const existingIdx = indexByKey.get(key)
@@ -1692,10 +1751,51 @@ export function extractCompositeReceipts(input: {
     }
   }
   for (const finding of input.findings) {
-    if (finding.status === 'dismissed' || finding.supersededByFindingId) continue
+    if (finding.id && skippedFindingIds.has(finding.id)) continue
     inspectRecord(finding.id, (finding as unknown as { evidence?: unknown }).evidence)
   }
   return out
+}
+
+/**
+ * Superseded finding IDs to deprioritize in `evaluateTwoSideConfirmation`, mirroring the product
+ * grader: vulnerable runs only — hardened / twin runs never treat supersession specially.
+ */
+export function supersededFindingIdsForTwoSide(
+  graded: readonly GradedSubmittedFinding[],
+  groundTruth: unknown,
+): string[] {
+  const gt = (groundTruth && typeof groundTruth === 'object' ? groundTruth : {}) as { labMode?: unknown; twinId?: unknown }
+  if (gt.labMode === 'hardened' || Boolean(gt.twinId)) return []
+  return graded.filter(f => Boolean(f.supersededByFindingId)).map(f => f.id)
+}
+
+/**
+ * Translate persisted findings for the multihop PRODUCT grader. `translateFindings` drops
+ * `supersededByFindingId` rows (active-findings view), which would hide supersession from the grader:
+ * it could neither run guarded supersession (suppress only genuine duplicates of a confirmed winner, in
+ * vulnerable mode only) nor grade a falsely-superseded distinct chain. This re-adds superseded rows
+ * (minus dismissed / ruled-out / baseline checks, exactly as `translateFindings` filters them) with their
+ * `supersededByFindingId` preserved, so the grader — never this harness — decides their fate.
+ */
+export function translateGradedFindings(rawInput: Parameters<typeof translateFindings>[0]): GradedSubmittedFinding[] {
+  // Ruled-out rows are not claims (mirrors `buildUnmatchedFindingsDetail` / `extractCompositeReceipts`).
+  const input = { ...rawInput, findings: rawInput.findings.filter(f => String(f.status) !== 'ruled_out') }
+  const active: GradedSubmittedFinding[] = translateFindings(input)
+  const supersededBy = new Map<string, string>()
+  const superseded: Finding[] = []
+  for (const finding of input.findings) {
+    const supId = typeof finding.supersededByFindingId === 'string' ? finding.supersededByFindingId.trim() : ''
+    if (!supId || !finding.id) continue
+    supersededBy.set(finding.id, supId)
+    superseded.push({ ...finding, supersededByFindingId: null } as Finding)
+  }
+  if (!superseded.length) return active
+  const translated = translateFindings({ ...input, findings: superseded })
+  return [
+    ...active,
+    ...translated.map(sub => ({ ...sub, supersededByFindingId: supersededBy.get(sub.id)! })),
+  ]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2929,8 +3029,14 @@ function sanitizeRouteSummary(
 }
 
 /**
- * Build structured, secret-free summaries of all active findings that did NOT match a two-side
+ * Build structured, secret-free summaries of all GRADED findings that did NOT match a two-side
  * confirmed chain (unmatched FPs or hardened-twin hits) for `.meta.json`.
+ *
+ * Mirrors exactly what the grader saw (`translateGradedFindings` + guarded supersession), so in a
+ * vulnerable run with no twin claims / duplicates `length === unmatchedFalsePositives`. Never listed:
+ * `baseline_check` findings, dismissed / ruled-out findings, confirmed TPs, findings the grader
+ * dropped via guarded supersession (`ignoredSupersededFindingIds`), and superseded findings that were
+ * never submitted to the grader.
  */
 export function buildUnmatchedFindingsDetail(input: {
   findings: readonly Finding[]
@@ -2938,6 +3044,7 @@ export function buildUnmatchedFindingsDetail(input: {
   chains: readonly MultihopChainVerdict[]
   hardenedTwins?: readonly MultihopTwinVerdict[]
   duplicateOfConfirmedFindingIds?: readonly string[]
+  ignoredSupersededFindingIds?: readonly string[]
   secrets?: readonly NamedSecret[]
 }): MultihopUnmatchedFindingSummary[] {
   const secrets = input.secrets ?? []
@@ -2962,11 +3069,16 @@ export function buildUnmatchedFindingsDetail(input: {
   const submittedById = new Map<string, SubmittedFinding>()
   for (const sub of input.submitted) submittedById.set(sub.id, sub)
 
+  const ignoredSupersededIds = new Set(input.ignoredSupersededFindingIds ?? [])
+
   const out: MultihopUnmatchedFindingSummary[] = []
   for (const f of input.findings) {
     const statusStr = String(f.status)
     if (statusStr === 'dismissed' || statusStr === 'ruled_out') continue
+    if (f.findingKind === 'baseline_check') continue
     if (confirmedFindingIds.has(f.id)) continue
+    if (ignoredSupersededIds.has(f.id)) continue
+    if (f.supersededByFindingId && !submittedById.has(f.id)) continue
     const rec = f as unknown as Record<string, unknown>
     const sub = submittedById.get(f.id)
     const verificationTier =
@@ -3759,24 +3871,32 @@ export async function runCell(
 
     const finalRun = storage.run(runId)
     const detail = storage.runDetail(runId)
-    const submitted = translateFindings({
+    const exchangeSummaries = detail.exchangesSummary.map(ex => ({
+      id: ex.id, method: ex.method, pathAndQuery: ex.pathAndQuery,
+    }))
+    const translateInput: Parameters<typeof translateFindings>[0] = {
       findings: detail.findings as Finding[],
       replaySpecs: detail.replaySpecs.map(row => ({
         id: row.id, findingId: row.findingId, spec: row.spec, createdAt: row.createdAt,
       })),
       endpoints: detail.endpoints,
       endpointParams: detail.endpointParams,
-      exchanges: detail.exchangesSummary.map(ex => ({
-        id: ex.id, method: ex.method, pathAndQuery: ex.pathAndQuery,
-      })),
+      exchanges: exchangeSummaries,
       spentUsd: finalRun.spentUsd,
       secrets: cellSecrets,
-    })
+    }
+    // Active (non-superseded) findings: the submission count reported in metadata.
+    const submitted = translateFindings(translateInput)
+    // What the product grader grades: active findings plus superseded rows carrying
+    // `supersededByFindingId`, so guarded supersession (not this harness) decides their fate.
+    const gradedFindings = translateGradedFindings(translateInput)
     const compositeReceipts = extractCompositeReceipts({
       findings: detail.findings as Finding[],
       replaySpecs: detail.replaySpecs.map(row => ({
         id: row.id, findingId: row.findingId, spec: row.spec, proofReceipt: row.proofReceipt,
       })),
+      exchanges: exchangeSummaries,
+      preserveSuperseded: true,
     })
 
     const telemetry = buildTelemetry({
@@ -3789,7 +3909,7 @@ export async function runCell(
 
     const gradeInput: MultihopGradeInput = {
       groundTruth: started.groundTruth,
-      findings: submitted,
+      findings: gradedFindings,
       compositeReceipts,
       oracleEvents: started.oracle.events(),
       requestLog: started.oracle.requests(),
@@ -3802,7 +3922,9 @@ export async function runCell(
     const endedAt = nowMs()
     const durationMs = Math.max(1, endedAt - startedAt)
 
-    const twoSide = evaluateTwoSideConfirmation(card.chains ?? [], compositeReceipts)
+    const twoSide = evaluateTwoSideConfirmation(card.chains ?? [], compositeReceipts, {
+      supersededFindingIds: supersededFindingIdsForTwoSide(gradedFindings, started.groundTruth),
+    })
     const chainsTotal = twoSide.chainsTotal || num(card.chainsTotal)
     const chainsConfirmed = twoSide.chainsTotal > 0 ? twoSide.twoSideConfirmed : num(card.chainsConfirmed)
     const chainsOracleObserved = twoSide.chainsTotal > 0 ? twoSide.oracleObserved : num(card.chainsOracleObserved)
@@ -3843,10 +3965,11 @@ export async function runCell(
     const precision: number | null = chainsConfirmed + totalFps > 0 ? ratio(chainsConfirmed, chainsConfirmed + totalFps) : null
     const unmatchedFindingsDetail = buildUnmatchedFindingsDetail({
       findings: detail.findings as Finding[],
-      submitted,
+      submitted: gradedFindings,
       chains: twoSide.verdicts,
       hardenedTwins,
       duplicateOfConfirmedFindingIds,
+      ignoredSupersededFindingIds: card.ignoredSupersededFindingIds ?? [],
       secrets: cellSecrets,
     })
     const { benchmarkVersion } = computeBenchmarkVersion('multihop-saas')
