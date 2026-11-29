@@ -373,13 +373,13 @@ export function isPrivilegedPathTemplate(pathTemplate: string): boolean {
   return /(?:^|\/)(?:admin|administrator|internal|debug|audit|staff|manage|management|console|superuser|settings|billing|roles?|permissions?|security|orgs?|tenants?)(?:\/|$)/i.test(pathTemplate)
 }
 
-function scoreEndpointRisk(method: string, pathTemplate: string, sinkKinds: readonly string[] = [], authReq?: string | null): number {
-  let score = 45
-  const lower = pathTemplate.toLowerCase()
-  if (/(?:admin|internal|debug|billing|invoice|payment|webhook|secret|export|upload|token|auth|oauth|graphql|transfer|refund|role|permission|config|user|org|tenant|order)/.test(lower)) {
-    score += 30
-  }
-  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())) score += 12
+export function scoreEndpointRisk(method: string, pathTemplate: string, sinkKinds: readonly string[] = [], authReq?: string | null): number {
+  const lower = pathTemplate.toLowerCase(), mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())
+  let score = mutating ? 60 : 45 // state-mutating methods +15 over the plain read baseline
+  if (/(?:admin|internal|debug|billing|invoice|payment|webhook|secret|export|upload|token|auth|oauth|graphql|transfer|refund|role|permission|config|user|org|tenant|order)/.test(lower)) score += 30
+  else if (/(?:^|[^a-z])(?:search\w*|streams?|events?|automations?|deploy\w*|promot\w*|builds?|pipelines?|runners?|repos?|repositor\w*|sync\w*|previews?|disputes?|exports?|invit\w*|scim|jobs?|workflows?|integrations?|keys?|members?|sessions?)(?=$|[^a-z])/.test(lower)) score += 20
+  // Static assets / liveness probes rank below every API route (never skipped, only de-prioritized).
+  else if (!mutating && /(?:^|\/)(?:healthz?|health[_-]?check|readyz?|livez?|ping|favicon[^/]*|robots\.txt|static|assets|_next)(?:\/|$)|\.(?:css|js|map|png|jpe?g|gif|svg|ico|woff2?|ttf)$/.test(lower)) score -= 15
   if (/:[a-zA-Z0-9_]+|\{[a-zA-Z0-9_]+\}/.test(pathTemplate)) score += 8
   if (sinkKinds.length > 0) score += Math.min(20, sinkKinds.length * 7)
   if (authReq === 'none') score += 5

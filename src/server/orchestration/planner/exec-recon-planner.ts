@@ -106,7 +106,7 @@ import {
   type SynthesizerMode,
 } from '../../invariant-synthesizer.ts'
 import type { LabRunner, LabTargetHandle } from '../../lab-runner.ts'
-import { planWithWorldGraph, type LlmPlannerDecision } from '../../llm-planner.ts'
+import { derivePersonaTenancy, planWithWorldGraph, type LlmPlannerDecision } from '../../llm-planner.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -144,7 +144,7 @@ import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
 import { extractProgramGraphInWorker, synthesizeInvariantsInWorker } from '../../runtime/sandbox/untrusted-compute-pool.ts'
-import { collectWorldGraphFromStore, serializeWorldGraph, type WorldGraphProgramGraphInput } from '../../discovery/graph/world-graph.ts'
+import { collectWorldGraphFromStore, serializeWorldGraph, worldGraphByteBudget, type WorldGraphProgramGraphInput } from '../../discovery/graph/world-graph.ts'
 
 type Active = ExecActiveJob
 type Capture = ExecCapture
@@ -4618,7 +4618,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
 
   /**
    * Planner coverage assertion: before a dry/coordinator stop can terminate Phase B, ensure
-   * discovered high-risk unconfirmed endpoints (`riskScore >= 60`) have at least one first-pass
+   * discovered unconfirmed endpoints (`riskScore >= 60` white-box, `>= 45` grey-/black-box) have one first-pass
    * investigation step queued (bounded to `min(6, remainingBudget)`).
    * Keys confirmed-exclusion & coverage strictly on structured `(origin, METHOD, route, class)`.
    */
@@ -4699,14 +4699,14 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const quarantinedSet = this.getQuarantinedOriginSet(run, approvedOrigins)
     const activeOrigins = new Set([...approvedOrigins].filter(o => !quarantinedSet.has(o)))
     if (!activeOrigins.size) return { seeded: 0, endpoints: [] }
+    const sourceMounted = this.host.projectReposMount(run.projectId).mountedRepos.length > 0
     const candidates = selectUncoveredHighRiskEndpoints({
       endpoints: uncoveredEndpoints,
       approvedOrigins: activeOrigins,
-      confirmedPaths: new Set<string>(),
-      coveredRoutes: new Set<string>(),
-      minRisk: 60,
+      confirmedPaths: new Set<string>(), coveredRoutes: new Set<string>(),
+      // Grey-/black-box has no code-audit hypotheses: every discovered API route (risk floor 45) is eligible, risk-desc within `cap`.
+      minRisk: sourceMounted ? 60 : 45, sourceMounted,
       limit: cap,
-      sourceMounted: this.host.projectReposMount(run.projectId).mountedRepos.length > 0,
       quarantinedOrigins: quarantinedSet,
     })
     const seededEndpoints: string[] = []
@@ -6246,7 +6246,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       .filter(fact => isTrustedHostControlFact(fact, 'det_lead'))
       .map(fact => fact.id))
     const personas = [...resolveRunPersonas(this.storage, updated.projectId, updated.approvedPersonaIds).values()]
-      .map(persona => ({ handle: persona.handle, roleLabel: persona.roleLabel, originAllowlist: persona.originAllowlist }))
+      .map(persona => ({ handle: persona.handle, roleLabel: persona.roleLabel, originAllowlist: persona.originAllowlist, tenantRef: persona.tenantRef ?? null, privilege: persona.privilege ?? null }))
 
     // Priority #3: bounded cross-persona BOLA/IDOR matrix per discovered resource type (excluding floor-confirmed BOLA routes).
     const confirmedForPlanner = this.alreadyConfirmedRefs(updated, 100)
@@ -6422,12 +6422,12 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     // Pure-fact World Graph (read-only, bounded) -> one tool-free planner turn or the $0 floor.
     const worldGraph = collectWorldGraphFromStore(this.storage, updated, {
       approvedOrigins: [...activeOrigins], confirmedRefs: confirmedForPlanner,
-      programGraph: sourceMounted ? this.coordinatorProgramGraph(getEndpoints()) : null,
+      programGraph: sourceMounted ? this.coordinatorProgramGraph(getEndpoints()) : null, byteBudget: worldGraphByteBudget(sourceMounted),
       onWarning: (stage, err) => this.noteLifecycleWarning(run.id, `runChainPlanner.worldGraph.${stage}`, err),
     })
     const plan: LlmPlannerDecision = await planWithWorldGraph({
       ...llmRunHooks(this.storage, run.id), goal: updated.goal, roundNo, snapshot: worldGraph,
-      snapshotJson: serializeWorldGraph(worldGraph, 4096), approvedOrigins: [...activeOrigins], profiles,
+      snapshotJson: serializeWorldGraph(worldGraph, worldGraphByteBudget(sourceMounted)), approvedOrigins: [...activeOrigins], profiles, personaTenancy: derivePersonaTenancy(personas),
       remainingStepCap: Math.max(0, dynamicStepBudget - stepsPreLlm.length), signal: task.controller.signal,
     })
     if (!this.host.currentCoordinator(run.id, task)) return
