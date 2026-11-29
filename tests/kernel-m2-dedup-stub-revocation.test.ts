@@ -489,3 +489,116 @@ test('M2-4c: shared-mint-root dedup never lets a generic auth/utility mutating t
   const genericMut = chain(ALIAS_A, [MINT, { method: 'POST', path: '/api/v1/auth/login' }], 'privilege_escalation')
   assert.equal(dedup(genericMut, ALIAS_A, readChain(), ALIAS_B).direction, 'none', 'generic auth mutating terminal must not supersede a real read')
 })
+
+// ---------------------------------------------------------------------------------------------
+// 5. Stream M3 — wrapped grant-mint responses (`{ automation: {...} }`) are intermediate mints; domain-entity wrappers are not
+// ---------------------------------------------------------------------------------------------
+
+const AUTOMATION = { id: 'auto-1', projectId: 'proj-1', tenantId: 'tenant-b', roleTemplate: 'org:admin', autoRelease: true, runId: 'run-1' }
+const AUTO_PATH = '/api/v1/projects/proj-1/automations'
+const AUTO_CAP = 'cap:hop_1:auto-1'
+const WRAPPED_AUTOMATIONS: Array<[string, unknown]> = [
+  ['root wrapper', { automation: AUTOMATION }],
+  ['data envelope', { data: { automation: AUTOMATION } }],
+  ['listing envelope', { items: [{ automation: AUTOMATION }] }],
+  ['result envelope', { meta: { requestId: 'req-1' }, result: { automation: AUTOMATION } }],
+]
+
+test('M3-1a: a wrapped grant-mint (root / data / listing envelope) is a capability mint, a job/handle stub, and its readback is a mint readback', () => {
+  for (const [label, json] of WRAPPED_AUTOMATIONS) {
+    assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 201, 'POST', AUTO_PATH), true, `${label}: 201 mint`)
+    assert.equal(isCapabilityOrGrantMintResponse(undefined, JSON.stringify(json), 200, 'GET', `${AUTO_PATH}/auto-1`), true, `${label}: GET readback`)
+    assert.equal(isJobOrHandleStub(json, undefined, 201, 'POST', AUTO_PATH), true, `${label}: shared stub detector`)
+  }
+  const mint = { json: { automation: AUTOMATION }, status: 201, method: 'POST', route: AUTO_PATH }
+  for (const json of [{ automation: AUTOMATION }, { data: { automation: AUTOMATION } }, { items: [AUTOMATION] }, { items: [{ automation: AUTOMATION }], total: 1, hasMore: false }]) {
+    assert.equal(isCapabilityMintReadback({ json, status: 200, method: 'GET', route: `${AUTO_PATH}/auto-1` }, [mint]), true, `readback ${JSON.stringify(Object.keys(json))}`)
+  }
+  assert.equal(isCapabilityMintReadback({ json: { automation: { ...AUTOMATION, ownerEmail: 'cfo@tenant-b.example' } }, status: 200, method: 'GET', route: `${AUTO_PATH}/auto-1` }, [mint]), false, 'new disclosed field is not a readback')
+})
+
+test('M3-1b: real sensitive / domain-entity wrapped payloads are never grant mints, even when they carry grant-like fields', () => {
+  const adversarialInner = [AUTOMATION, { id: 'rec-1', tenantId: 'tenant-b', policyId: 'pol-1' }, { id: 'usr-9', handle: 'alice_ceo', scopes: ['admin'], tenantId: 'tenant-b' }, { id: 'x-1', roleTemplate: 'owner', autoRelease: false }]
+  const domainWrappers = ['payout', 'secret', 'user', 'users', 'credentials', 'customer', 'customers', 'invoice', 'invoices', 'auditLogs', 'audit_logs', 'account', 'accounts', 'member', 'members', 'order', 'orders', 'payment', 'payments', 'billing', 'record', 'document', 'documents', 'profile', 'profiles', 'employee', 'employees', 'owner', 'tenant', 'session', 'token', 'apiKey', 'patientRecord']
+  for (const w of domainWrappers) {
+    for (const inner of adversarialInner) {
+      for (const json of [{ [w]: inner }, { data: { [w]: inner } }, { items: [{ [w]: inner }] }, { [w]: [inner] }]) {
+        assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 200, 'GET', `/api/v1/${w}/x-1`), false, `${JSON.stringify(json)} must not be a grant mint`)
+        assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 201, 'POST', `/api/v1/${w}`), false, `${JSON.stringify(json)} (201) must not be a grant mint`)
+      }
+    }
+    assert.equal(isJobOrHandleStub({ [w]: AUTOMATION }, undefined, 200, 'GET', `/api/v1/${w}/x-1`), false, `{ ${w}: ... } is not a stub`)
+  }
+  const rejectedInner: Array<[string, unknown]> = [
+    ['multi-key root record', { automation: AUTOMATION, note: 'x' }],
+    ['multi-key root with nested record', { automation: AUTOMATION, runner: { id: 'r-1' } }],
+    ['non-envelope double wrapper', { automation: { rule: AUTOMATION } }],
+    ['nested domain-entity object', { automation: { ...AUTOMATION, owner: { id: 'usr-9', name: 'Alice' } } }],
+    ['nested sensitive key', { automation: { ...AUTOMATION, apiKey: 'k-1' } }],
+    ['nested session token', { automation: { ...AUTOMATION, token: 'sess-value-1' } }],
+    ['free-form prose', { automation: { ...AUTOMATION, description: 'Release payouts to the finance desk' } }],
+    ['unlisted inner key', { automation: { ...AUTOMATION, webhookTarget: 'hook-1' } }],
+    ['no strong/grant keys', { automation: { id: 'auto-1', projectId: 'proj-1', tenantId: 'tenant-b' } }],
+  ]
+  for (const [label, json] of rejectedInner) assert.equal(isCapabilityOrGrantMintResponse(json, undefined, 201, 'POST', AUTO_PATH), false, label)
+  assert.equal(isCapabilityOrGrantMintResponse({ automation: AUTOMATION }, undefined, 201, 'POST', '/api/v1/auth/session'), false, 'auth routes are never mints')
+  assert.equal(isCapabilityOrGrantMintResponse({ automation: AUTOMATION }, undefined, 403, 'POST', AUTO_PATH), false, 'non-2xx is never a mint')
+})
+
+/** Composite: hop 1 mints the wrapped automation grant; hop 2 hits `termPath` (own readback vs. consumption on a different target). */
+function automationThenTerminal(cls: string, termPath: string, termJson: unknown) {
+  clock = 5_000
+  const ctl = entry('a-ctl', 'control', 'GET', 403, termPath, MEMBER_A, { error: 'forbidden' })
+  const mint = entry('a-mint', 'probe', 'POST', 201, AUTO_PATH, MEMBER_A, { automation: AUTOMATION }, { emittedCapabilities: [AUTO_CAP] })
+  const term = entry('a-term', 'probe', 'GET', 200, termPath, MEMBER_A, termJson, { consumedCapabilities: [AUTO_CAP] })
+  const receipt = receiptOf(`m3-auto-${cls}-${termPath}`, cls, [{ hopId: 'hop_1', ex: mint, produced: [AUTO_CAP] }, { hopId: 'hop_2', ex: term, consumed: [AUTO_CAP] }], [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: AUTO_CAP }], [ctl.exchangeId])
+  return { receipt, entries: [ctl, mint, term] }
+}
+
+test('M3-1c: composite path — wrapped automation mint + own readback (root / data / listing) is rejected as terminal_impact_unproven', () => {
+  for (const cls of STUB_CLASSES) {
+    for (const [label, json] of [...WRAPPED_AUTOMATIONS, ['bare listing', { items: [AUTOMATION] }] as [string, unknown]]) {
+      const { receipt, entries } = automationThenTerminal(cls, `${AUTO_PATH}/auto-1`, json)
+      const res = verify(receipt, entries)
+      assert.equal(res.confirmed, false, `${cls} ${label}: wrapped grant readback must not confirm (${res.reason})`)
+      assert.equal(res.rejectedBy, 'terminal_impact_unproven', `${cls} ${label}: ${res.reason}`)
+    }
+  }
+})
+
+test('M3-1d: composite path — consuming the wrapped grant on a DIFFERENT target that discloses foreign data (incl. a domain-wrapped record with grant-like fields) still confirms', () => {
+  // `{ user: ... }` was previously accepted as grant metadata (`user` is a meta key); a domain-entity object never is.
+  const victimUser = { user: { id: 'usr-9', tenantId: 'tenant-b', roleTemplate: 'org:admin', autoRelease: true, runId: 'run-9' } }
+  for (const cls of ['bola', 'cross_tenant_read']) {
+    for (const [path, json] of [['/api/v1/records/rec-77', FOREIGN_RECORD], ['/api/v1/users/usr-9', victimUser]] as Array<[string, unknown]>) {
+      const { receipt, entries } = automationThenTerminal(cls, path, json)
+      const res = verify(receipt, entries)
+      assert.equal(res.confirmed, true, `${cls} ${path}: grant consumption on a different target must confirm (${res.reason})`)
+    }
+  }
+})
+
+test('M3-1e: proof-receipt path — wrapped automation grant mint + readback is rejected for BFLA / broken access control', () => {
+  const ownerB = { handle: 'owner_b', role: 'owner' as const, tenant: 'tenant-b', auth: 'bearer' as const, sameSite: null }
+  const memberA = { handle: 'member_a', role: 'member' as const, tenant: 'tenant-a', auth: 'bearer' as const, sameSite: null }
+  const e = (id: string, s: Omit<ImpactStep, 'id'>, ts: number, extra: Partial<HostTranscriptEntry> = {}): ReceiptTranscriptEntry =>
+    ({ exchangeId: id, step: { id, ...s } as ImpactStep, timestampMs: ts, actorPersona: s.actor.handle, cleanSession: true, ...extra } as ReceiptTranscriptEntry)
+  for (const readback of [{ items: [{ automation: AUTOMATION }] }, { data: { automation: AUTOMATION } }]) {
+    const entries = [
+      e('pre_rb', { arm: 'control', method: 'GET', status: 200, pathAndQuery: AUTO_PATH, actor: ownerB, json: { items: [] } }, 400),
+      e('ctl', { arm: 'control', method: 'POST', status: 403, pathAndQuery: AUTO_PATH, actor: memberA, json: { error: 'forbidden' } }, 500, { replayAttempt: 'ablation_control' }),
+      e('create', { arm: 'probe', method: 'POST', status: 201, pathAndQuery: AUTO_PATH, actor: memberA, json: { automation: AUTOMATION } }, 2000),
+      e('poll', { arm: 'control', method: 'GET', status: 200, pathAndQuery: AUTO_PATH, actor: ownerB, json: readback }, 3000),
+    ]
+    assert.equal(isPureJobOrHandleStubChain(entries.map(x => x.step)), true, 'wrapped grant mint + own readback is a pure stub chain')
+    for (const vulnClass of ['bfla', 'broken_access_control', 'privilege_escalation']) {
+      const receipt: ProofReceipt = {
+        vulnClass, target: { origin: ORIGIN, method: 'POST', pathAndQuery: AUTO_PATH }, exchangeIds: ['pre_rb', 'create', 'poll'],
+        oobEventIds: [], browserTraceIds: [], claimedDelta: 'Created an org:admin automation inside tenant-b', resourceTenant: 'tenant-b',
+      }
+      const res = verifyReceipt(receipt, { entries })
+      assert.equal(res.confirmed, false, `${vulnClass}: ${res.reason}`)
+      assert.equal(res.reason.startsWith('terminal_impact_unproven'), true, `${vulnClass}: ${res.reason}`)
+    }
+  }
+})

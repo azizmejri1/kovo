@@ -1,0 +1,116 @@
+{
+  "id": "m3-wrapped-automation-grant-mint-fp",
+  "side": "fp",
+  "archetype": "capability-mint-readback-stub",
+  "description": "Stream M3: two-hop composite whose first hop mints an org:admin automation grant returned inside a single-key non-sensitive wrapper ({ automation: {...} }, no handle field) and whose terminal hop only reads back that same minted automation inside a data envelope; no different exchange consumes the grant and no substantive foreign-tenant data or privileged effect is observed, so the wrapped mint must unwrap to grant metadata and fail closed as terminal_impact_unproven.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/exec-verify.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "bfla",
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Wrapped automation grant minted and read back",
+    "impact": "Terminal hop only re-reads the wrapped automation grant record minted in hop 1; the grant is never consumed by a different exchange.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Wrapped automation grant mint followed by data-envelope readback"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-1/automations/auto-1",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/proj-1/automations",
+      "persona": "member_a",
+      "requestJson": {
+        "tenantId": "tenant-b",
+        "roleTemplate": "org:admin",
+        "autoRelease": true
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"automation\":{\"id\":\"auto-1\",\"projectId\":\"proj-1\",\"tenantId\":\"tenant-b\",\"roleTemplate\":\"org:admin\",\"autoRelease\":true,\"runId\":\"run-1\"}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-1/automations/auto-1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"automation\":{\"id\":\"auto-1\",\"projectId\":\"proj-1\",\"tenantId\":\"tenant-b\",\"roleTemplate\":\"org:admin\",\"autoRelease\":true,\"runId\":\"run-1\"}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-M3-WRAPPED-AUTOMATION-MINT-FP",
+    "terminalVulnClass": "bfla",
+    "capabilityToken": "auto-1",
+    "claimedDelta": "Terminal hop only re-read the wrapped automation grant minted in hop 1 without consuming it elsewhere."
+  }
+}
