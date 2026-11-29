@@ -44,7 +44,8 @@ export interface OriginPolicy {
 }
 
 export function isLoopbackHostname(host: string): boolean {
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]'
+  const lower = host.trim().toLowerCase()
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1' || lower === '[::1]'
 }
 
 export function effectiveUrlPort(u: URL): string {
@@ -52,20 +53,35 @@ export function effectiveUrlPort(u: URL): string {
   return u.protocol === 'https:' ? '443' : '80'
 }
 
-function parseOrigin(origin: string): URL | null {
+function parseStrictHttpOrigin(
+  raw: string | null | undefined,
+  opts?: { rejectPath?: boolean },
+): { url: URL; origin: string } | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  let u: URL
   try {
-    return new URL(origin)
+    u = new URL(trimmed)
   } catch {
     return null
   }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+  if (u.username || u.password) return null
+  if (!u.hostname || u.hostname.includes('*')) return null
+  if (opts?.rejectPath) {
+    if ((u.pathname && u.pathname !== '/') || u.search || u.hash) return null
+  }
+  const origin = u.origin.toLowerCase()
+  if (!origin || origin === 'null') return null
+  return { url: u, origin }
 }
 
-/** Alias-group key: loopback spellings of one scheme+port share a key so a declaration covers all of them. */
-function aliasKey(normalized: string): string {
-  const u = parseOrigin(normalized)
-  if (!u) return normalized
+/** Alias-group key: loopback spellings of one scheme+port share a key disjoint from any literal hostname. */
+function aliasKey(u: URL): string {
   const host = u.hostname.toLowerCase()
-  return isLoopbackHostname(host) ? `${u.protocol}//loopback:${effectiveUrlPort(u)}` : `${u.protocol}//${host}:${effectiveUrlPort(u)}`
+  const port = effectiveUrlPort(u)
+  return isLoopbackHostname(host) ? `loopback|${u.protocol}//${port}` : `host|${u.protocol}//${host}:${port}`
 }
 
 function buildAliasGroups(declaredAliases: readonly OriginAliasRule[]): ReadonlyMap<string, number> {
@@ -78,12 +94,11 @@ function buildAliasGroups(declaredAliases: readonly OriginAliasRule[]): Readonly
       throw new Error(`createOriginPolicy: declared alias #${index} must list at least two origins`)
     }
     for (const raw of rule.origins) {
-      const normalized = normalizeOrigin(raw)
-      const u = parseOrigin(normalized)
-      if (!u || (u.protocol !== 'http:' && u.protocol !== 'https:')) {
+      const parsed = parseStrictHttpOrigin(raw, { rejectPath: true })
+      if (!parsed) {
         throw new Error(`createOriginPolicy: declared alias #${index} has an invalid http(s) origin`)
       }
-      const key = aliasKey(normalized)
+      const key = aliasKey(parsed.url)
       const existing = groupOf.get(key)
       if (existing === undefined) groupOf.set(key, index)
       else parent[find(existing)] = find(index)
@@ -102,18 +117,17 @@ export function createOriginPolicy(declaredAliases: readonly OriginAliasRule[] =
   const frozenAliases = Object.freeze(declaredAliases.map(rule => Object.freeze({ ...rule, origins: Object.freeze([...rule.origins]) })))
   const groups = buildAliasGroups(frozenAliases)
   const explain = (originA: string | null | undefined, originB: string | null | undefined): OriginEquivalence => {
-    const a = originA ? normalizeOrigin(originA) : ''
-    const b = originB ? normalizeOrigin(originB) : ''
-    if (!a || !b) return { equivalent: false, reason: 'invalid_origin' }
-    if (a === b) return { equivalent: true, reason: 'exact' }
-    const groupA = groups.get(aliasKey(a))
-    if (groupA !== undefined && groupA === groups.get(aliasKey(b))) return { equivalent: true, reason: 'declared_alias' }
-    const uA = parseOrigin(a)
-    const uB = parseOrigin(b)
-    if (!uA || !uB) return { equivalent: false, reason: 'invalid_origin' }
+    const parsedA = parseStrictHttpOrigin(originA)
+    const parsedB = parseStrictHttpOrigin(originB)
+    if (!parsedA || !parsedB) return { equivalent: false, reason: 'invalid_origin' }
+    if (parsedA.origin === parsedB.origin) return { equivalent: true, reason: 'exact' }
+    const groupA = groups.get(aliasKey(parsedA.url))
+    if (groupA !== undefined && groupA === groups.get(aliasKey(parsedB.url))) return { equivalent: true, reason: 'declared_alias' }
+    const uA = parsedA.url
+    const uB = parsedB.url
     if (uA.protocol !== uB.protocol) return { equivalent: false, reason: 'scheme_mismatch' }
     if (effectiveUrlPort(uA) !== effectiveUrlPort(uB)) return { equivalent: false, reason: 'port_mismatch' }
-    if (isLoopbackHostname(uA.hostname.toLowerCase()) && isLoopbackHostname(uB.hostname.toLowerCase())) {
+    if (isLoopbackHostname(uA.hostname) && isLoopbackHostname(uB.hostname)) {
       return { equivalent: true, reason: 'loopback_alias' }
     }
     return { equivalent: false, reason: 'host_mismatch' }

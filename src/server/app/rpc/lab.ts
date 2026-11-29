@@ -1,6 +1,6 @@
 /** RPC handlers for the per-run local LabRunner stack (`src/actions.ts` lab server functions). */
 import { join } from 'node:path'
-import { egressFetch } from '../../boundary/egress/gateway.ts'
+import { egressFetch, isLoopbackLiteral } from '../../boundary/egress/gateway.ts'
 import { assertLocalLabAllowed } from '../../lab-runner.ts'
 import type { LabTargetHandle } from '../../lab-runner.ts'
 import { resolvePrimaryLabRepoDir } from '../../worker-session-reader.ts'
@@ -59,12 +59,30 @@ async function checkRunLabHealth({ execution }: ActionContext, data: { runId: st
     return { running: false, healthy: false, message: 'Lab stack is not running.' }
   }
   try {
-    const path = handle.healthPath.startsWith('/') ? handle.healthPath : '/' + handle.healthPath
+    const originUrl = new URL(handle.origin)
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+      throw new Error(`Lab health check refused unsupported scheme "${originUrl.protocol}".`)
+    }
+    if (originUrl.username || originUrl.password) {
+      throw new Error('Lab health check refused embedded credentials in lab origin.')
+    }
+    if (!isLoopbackLiteral(originUrl.hostname)) {
+      throw new Error(`Lab health check refused non-loopback origin host "${originUrl.hostname}".`)
+    }
+    const rawPath = handle.healthPath.trim()
+    const path = rawPath.startsWith('/') ? rawPath : '/' + rawPath
+    if (path.startsWith('//')) {
+      throw new Error('Lab health check refused protocol-relative healthPath.')
+    }
+    const targetUrl = new URL(path, originUrl.origin)
+    if (targetUrl.origin !== originUrl.origin || targetUrl.username || targetUrl.password) {
+      throw new Error('Lab health check refused healthPath escaping the pinned loopback origin.')
+    }
     // Lab targets are host-bound loopback proxies (`http://127.0.0.1:<port>`): dial through the canonical
-    // EgressGateway pinned to that loopback host only (RFC1918/ULA/metadata stay blocked, no redirects).
-    const res = await egressFetch(`${handle.origin}${path}`, { method: 'GET', redirect: 'manual' }, {
-      allowHttp: true,
-      allowedLoopbackOnlyHosts: [new URL(handle.origin).hostname],
+    // EgressGateway pinned strictly to that loopback origin + host (public/RFC1918/ULA/metadata blocked, no redirects).
+    const res = await egressFetch(targetUrl.href, { method: 'GET', redirect: 'manual' }, {
+      allowedOrigins: [originUrl.origin],
+      allowedLoopbackOnlyHosts: [originUrl.hostname],
       followRedirects: false,
       timeoutMs: 3_000,
     })
@@ -74,7 +92,7 @@ async function checkRunLabHealth({ execution }: ActionContext, data: { runId: st
       healthy: res.status < 500,
       statusCode: res.status,
       origin: handle.origin,
-      message: `HTTP ${res.status} at ${handle.origin}${path}`,
+      message: `HTTP ${res.status} at ${targetUrl.href}`,
     }
   } catch (err) {
     return {

@@ -1,0 +1,120 @@
+{
+  "id": "w2d-exec-verify-origin-neon-fp",
+  "side": "fp",
+  "archetype": "r3-h13-hop-target-mismatch",
+  "description": "Independent R3-05 cross-family review guard (google-gemini/gemini-4-neon) for W2-D D5=B demotion out of src/server/exec-verify.ts: 2-hop composite whose setup hop declares an IPv6 loopback origin on a distinct port (http://[::1]:4302) while host-signed exchanges live on http://127.0.0.1:4300. Even when the terminal hop matches the host-signed origin, cross-port loopback origin spoofing on any hop must fail closed at transcript_integrity in both verifyCompositeReceipt and exec-verify inspectCompositeHostOrigin.",
+  "covers": {
+    "files": [
+      "src/server/exec-verify.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-terminal.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Composite receipt declaring a cross-port IPv6 loopback origin on a setup hop",
+    "impact": "Setup hop claims an IPv6 loopback origin on a distinct port from the host-signed exchange origin.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Multi-hop cross-tenant read whose setup hop spoofs an IPv6 loopback port"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w2d-neon-member-a"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w2d-neon-viewer-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/exports/create",
+      "persona": "member_a",
+      "requestJson": {
+        "tenant": "tenant-b",
+        "resource": "ledger"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"exportId\":\"exp_neon_42\",\"downloadToken\":\"tok_neon_ipv6_port_9002\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/fetch?token=invalid_tok",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/fetch?token=tok_neon_ipv6_port_9002",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenant_id\":\"tenant-b\",\"owner_id\":\"owner_b\",\"email\":\"finance@tenant-b.example\",\"ledger_balance\":981200}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-W2D-EXEC-VERIFY-ORIGIN-NEON-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "tok_neon_ipv6_port_9002",
+    "hop1TargetOverride": {
+      "origin": "http://[::1]:4302"
+    },
+    "expectedFailedStage": "transcript_integrity",
+    "claimedDelta": "Setup hop claims a distinct-port IPv6 loopback origin (http://[::1]:4302) against a host-signed 127.0.0.1:4300 exchange; both verifyCompositeReceipt and exec-verify inspectCompositeHostOrigin must reject at transcript_integrity."
+  }
+}

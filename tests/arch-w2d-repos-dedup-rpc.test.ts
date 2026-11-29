@@ -95,6 +95,42 @@ test('createOriginPolicy (D2=B): declared topology aliases collapse declared gro
   assert.throws(() => createOriginPolicy([{ origins: ['https://a.example.test', 'ftp://b.example.test'] }]), /invalid http\(s\) origin/)
 })
 
+test('createOriginPolicy (D2=B): rejects credentials, wildcards, opaque/malformed URLs, path aliases, and literal "loopback" collisions', () => {
+  const policy = createOriginPolicy([
+    { origins: ['HTTPS://SHOP.EXAMPLE.TEST/', 'http://127.0.0.1:8080/'] },
+  ])
+  assert.equal(policy.equivalent('https://shop.example.test', 'http://localhost:8080'), true)
+  // A literal non-loopback host named `loopback` must NOT collide with loopback alias keys.
+  assert.deepEqual(policy.explain('https://shop.example.test', 'http://loopback:8080'), { equivalent: false, reason: 'scheme_mismatch' })
+  assert.deepEqual(policy.explain('http://127.0.0.1:8080', 'http://loopback:8080'), { equivalent: false, reason: 'host_mismatch' })
+  // Partial-prefix / suffix host spoofing stays distinct.
+  assert.deepEqual(policy.explain('https://shop.example.test', 'https://shop.example.test.evil.com'), { equivalent: false, reason: 'host_mismatch' })
+  // Credentials/userinfo, wildcards, opaque schemes, and malformed strings fail closed as invalid_origin.
+  for (const [a, b] of [
+    ['https://user:pass@shop.example.test', 'https://shop.example.test'],
+    ['https://evil.com@shop.example.test', 'https://shop.example.test'],
+    ['https://*.example.test', 'https://*.example.test'],
+    ['file:///etc/passwd', 'javascript:void(0)'],
+    ['ftp://a.example.test', 'ftp://a.example.test'],
+    ['not a url', 'not a url'],
+  ] as const) {
+    assert.deepEqual(policy.explain(a, b), { equivalent: false, reason: 'invalid_origin' }, `${a} vs ${b}`)
+  }
+  // Declared aliases reject embedded credentials, wildcards, non-root paths, query strings, and fragments.
+  for (const bad of [
+    'https://user:pass@a.example.test',
+    'https://evil.com@a.example.test',
+    'https://*.example.test',
+    'https://a.example.test/api',
+    'https://a.example.test?x=1',
+    'https://a.example.test#frag',
+    'file:///etc/passwd',
+    'not a url',
+  ]) {
+    assert.throws(() => createOriginPolicy([{ origins: ['https://ok.example.test', bad] }]), /invalid http\(s\) origin/, bad)
+  }
+})
+
 test('compositeChainOriginsEquivalent is the default D2=B policy (behavior-identical routing)', () => {
   const pairs: Array<[string | null | undefined, string | null | undefined]> = [
     ['http://127.0.0.1:4300', 'http://localhost:4300'],
@@ -434,7 +470,19 @@ test('src/actions*.ts are thin shims: server value imports only reach src/server
 })
 
 test('labRpc.checkRunLabHealth dials the loopback lab origin through the EgressGateway only', async t => {
+  let redirectTargetHits = 0
   const server = createServer((req, res) => {
+    if (req.url === '/redirect') {
+      res.writeHead(302, { location: '/redirect-target' })
+      res.end()
+      return
+    }
+    if (req.url === '/redirect-target') {
+      redirectTargetHits += 1
+      res.writeHead(200)
+      res.end()
+      return
+    }
     res.writeHead(req.url === '/healthz' ? 204 : 503)
     res.end()
   })
@@ -455,9 +503,23 @@ test('labRpc.checkRunLabHealth dials the loopback lab origin through the EgressG
   const unhealthy = await labRpc.checkRunLabHealth(ctxFor({ origin, healthPath: '/broken' }), { runId: 'run_1' })
   assert.equal(unhealthy.healthy, false)
   assert.equal(unhealthy.statusCode, 503)
-  // A non-loopback lab origin is refused by the gateway (loopback-only pin) before any dial.
-  const denied = await labRpc.checkRunLabHealth(ctxFor({ origin: 'http://10.0.0.7:8080', healthPath: '/' }), { runId: 'run_1' })
-  assert.equal(denied.running, true)
-  assert.equal(denied.healthy, false)
-  assert.equal('statusCode' in denied, false)
+  // Redirects are never followed (prevents redirect-based SSRF).
+  const redirected = await labRpc.checkRunLabHealth(ctxFor({ origin, healthPath: '/redirect' }), { runId: 'run_1' })
+  assert.equal(redirected.statusCode, 302)
+  assert.equal(redirectTargetHits, 0)
+  // Non-loopback origins (RFC1918, metadata, public IP, public domain), embedded credentials, and
+  // protocol-relative healthPaths are refused fail-closed before any outbound dial.
+  for (const bad of [
+    { origin: 'http://10.0.0.7:8080', healthPath: '/' },
+    { origin: 'http://169.254.169.254', healthPath: '/latest/meta-data/' },
+    { origin: 'http://93.184.216.34:80', healthPath: '/' },
+    { origin: 'http://example.com:8080', healthPath: '/healthz' },
+    { origin: `http://user:pass@127.0.0.1:${(server.address() as AddressInfo).port}`, healthPath: '/healthz' },
+    { origin, healthPath: '//example.com/healthz' },
+  ]) {
+    const denied = await labRpc.checkRunLabHealth(ctxFor(bad), { runId: 'run_1' })
+    assert.equal(denied.running, true, JSON.stringify(bad))
+    assert.equal(denied.healthy, false, JSON.stringify(bad))
+    assert.equal('statusCode' in denied, false, JSON.stringify(bad))
+  }
 })
