@@ -16,6 +16,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { runKernelPurity } from '../scripts/check-kernel-purity.ts'
 import { planShimRetirement } from '../scripts/codemod-retire-shims.ts'
 import { loadRepoMoveLedger, validateLedgerEntries } from '../scripts/lib/path-aliases.ts'
 
@@ -81,6 +82,28 @@ describe('W4-D permanent architecture ratchets', () => {
     assert.equal(report.totals['async-in-verdict-core'], 0)
     assert.equal(report.totals['disallowed-node-import'], 0)
     assert.ok(report.total <= 113, `kernel purity total ${report.total} > 113`)
+  })
+
+  test('check-kernel-purity --strict-verdict-core enforces baseline regressions and hard-zero disallowed-node-import + async-in-verdict-core', () => {
+    const target = 'src/server/composite-terminal.ts'
+    const runStrict = (src: string) =>
+      runKernelPurity({
+        rootDir: REPO_ROOT,
+        kernelFiles: new Set([target]),
+        sourceOverrides: new Map([[target, src]]),
+        mode: 'strict-verdict-core',
+      })
+    const fsImport = runStrict("import { readFileSync } from 'node:fs'\nexport const read = () => readFileSync('/x', 'utf8')\n")
+    assert.equal(fsImport.ok, false, 'strict-verdict-core must reject disallowed-node-import')
+    assert.equal(fsImport.totals['disallowed-node-import'], 1)
+
+    const mutableState = runStrict('let leakedCounter = 0\nexport function inc(): number { leakedCounter += 1; return leakedCounter }\n')
+    assert.equal(mutableState.ok, false, 'strict-verdict-core must still enforce baseline ratchet on module-level-mutable-state')
+    assert.ok(mutableState.regressions.some(r => r.file === target && r.category === 'module-level-mutable-state'))
+
+    const asyncCore = runStrict('export async function evaluateAsync(): Promise<boolean> { return false }\n')
+    assert.equal(asyncCore.ok, false, 'strict-verdict-core must reject async-in-verdict-core')
+    assert.equal(asyncCore.totals['async-in-verdict-core'], 1)
   })
 
   test('worker-gate.sh runs the kernel purity ratchet in strict verdict-core mode', () => {

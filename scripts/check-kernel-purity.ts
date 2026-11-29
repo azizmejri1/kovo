@@ -24,7 +24,7 @@
  *   node scripts/check-kernel-purity.ts                 # per-file+category ratchet vs baseline (default)
  *   node scripts/check-kernel-purity.ts --write-baseline
  *   node scripts/check-kernel-purity.ts --strict        # any violation fails (Wave 4 target)
- *   node scripts/check-kernel-purity.ts --strict-verdict-core   # any async-in-verdict-core fails
+ *   node scripts/check-kernel-purity.ts --strict-verdict-core   # baseline ratchet + unwaivable zero async-in-verdict-core & disallowed-node-import
  *   node scripts/check-kernel-purity.ts --json          # structured report
  *   [--root <dir>] [--manifest <path>] [--baseline <path>]
  */
@@ -597,7 +597,6 @@ export function runKernelPurity(opts: RunKernelPurityOptions = {}): PurityReport
 
   if (mode === 'write-baseline') return { ...report, ok: true }
   if (mode === 'strict') return { ...report, ok: total === 0 }
-  if (mode === 'strict-verdict-core') return { ...report, ok: totals['async-in-verdict-core'] === 0 }
 
   let baseline: PurityBaseline
   try {
@@ -616,6 +615,13 @@ export function runKernelPurity(opts: RunKernelPurityOptions = {}): PurityReport
       else if (current < allowed) improvements.push({ file, category, baseline: allowed, current })
     }
   }
+  if (mode === 'strict-verdict-core') {
+    const ok =
+      regressions.length === 0 &&
+      totals['async-in-verdict-core'] === 0 &&
+      totals['disallowed-node-import'] === 0
+    return { ...report, ok, regressions, improvements }
+  }
   return { ...report, ok: regressions.length === 0, regressions, improvements }
 }
 
@@ -631,7 +637,9 @@ export function formatPurityReport(report: PurityReport): string {
   for (const cat of PURITY_CATEGORIES) lines.push(`  ${cat.padEnd(width)}  ${String(report.totals[cat]).padStart(5)}`)
   lines.push(`  ${'total'.padEnd(width)}  ${String(report.total).padStart(5)}`)
   if (report.mode === 'strict' || report.mode === 'strict-verdict-core') {
-    const shown = report.violations.filter(v => report.mode === 'strict' || v.category === 'async-in-verdict-core').slice(0, 40)
+    const shown = report.violations
+      .filter(v => report.mode === 'strict' || v.category === 'async-in-verdict-core' || v.category === 'disallowed-node-import')
+      .slice(0, 40)
     for (const v of shown) lines.push(`  - ${v.file}:${v.line} [${v.category}] ${v.detail}`)
   }
   for (const r of report.regressions) {

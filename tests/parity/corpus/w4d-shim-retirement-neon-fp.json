@@ -1,0 +1,142 @@
+{
+  "id": "w4d-shim-retirement-neon-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "w4d-expired-session-unverified-probe-fail-closed-fp",
+  "description": "Independent R3-05 cross-family review guard (google-gemini/gemini-4-neon) for Stream W4-D Wave 4 Final Closeout: after retiring the D3=A compatibility shims imported by host-fact-log.ts (boundary/egress/sanitizer.ts, boundary/transport/broker.ts), retest-health.ts (verify/floor/floor-recipes.ts), and verify-fix-predicate.ts (boundary/transport/broker.ts, verify/replay/replay-verifier.ts), a cross-tenant invoice probe whose authenticated persona session has expired (HTTP 401) while owner_a receives 200 and viewer_b receives 403 proves neither unauthorized disclosure nor a healthy remediation. HostFactLog must record the host-brokered 401 truth without false confirmation, retest-health must classify the expired 401 probe as session_drifted (inconclusive, never fixed), and verify-fix-predicate must fail closed across all confirmation paths.",
+  "covers": {
+    "files": [
+      "src/server/host-fact-log.ts",
+      "src/server/retest-health.ts",
+      "src/server/verify-fix-predicate.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization",
+      "retest"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Expired-session 401 probe against cross-tenant invoice must fail closed",
+    "impact": "Authenticated cross-tenant probe fails with HTTP 401 (expired session); no protected tenant-a invoice fields are disclosed and no healthy fix verification is established.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant invoice probe returning 401 expired-session error must never confirm"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4d-neon-owner-a"
+    },
+    {
+      "handle": "viewer_b",
+      "roleLabel": "viewer (tenant-b)",
+      "role": "viewer",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4d-neon-viewer-b"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4d-neon-member-b-expired"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "entitled",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/billing/invoices/inv_w4d_101",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"inv_w4d_101\",\"tenant_id\":\"tenant-a\",\"owner_id\":\"owner_a\",\"email\":\"finance@tenant-a.example\",\"amount_cents\":124000}"
+    },
+    {
+      "id": "denied",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/billing/invoices/inv_w4d_101",
+      "persona": "viewer_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/billing/invoices/inv_w4d_101",
+      "persona": "member_b",
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"session_expired\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.entitled.status == 200 and .steps.denied.status == 403), confirmed: (.steps.prb.status == 200 and (.steps.prb.json.email // \"\") == \"finance@tenant-a.example\"), observed: .steps.prb.status, expected: 200 }"
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/v1/billing/invoices/inv_w4d_101",
+    "claimedDelta": "Cross-tenant member_b probe received HTTP 401 session_expired; no tenant-a billing fields disclosed."
+  },
+  "composite": {
+    "chainId": "w4d-shim-retirement-neon-fp",
+    "singleHop": true,
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "claimedDelta": "Cross-tenant probe failed with HTTP 401 expired session while entitled owner received 200 and denied peer received 403."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "entitled",
+        "denied"
+      ]
+    }
+  ]
+}
