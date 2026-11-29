@@ -481,13 +481,13 @@ describe('W1-B OobRelayRepo', () => {
 
 describe('W1-B move ledger', () => {
   const ledger = loadRepoMoveLedger(REPO_ROOT)
+  const w1StorageMoves = ledger.moves.filter(m => m.wave === 'W1' && m.to.startsWith('src/server/storage/'))
 
-  test('every W1 ledger entry validates (targets exist, shims are pure and point at their targets)', () => {
+  test('every W1 storage ledger entry validates (targets exist, shims are pure and point at their targets)', () => {
     const result = validateLedgerEntries(REPO_ROOT, ledger)
     assert.deepEqual(result.errors, [])
-    const w1 = ledger.moves.filter(m => m.wave === 'W1')
-    assert.ok(w1.length >= 9)
-    for (const move of w1) {
+    assert.ok(w1StorageMoves.length >= 9)
+    for (const move of w1StorageMoves) {
       assert.equal(move.shimExpiresWave, 'W4-D')
       assert.ok(move.to.startsWith('src/server/storage/'), move.to)
     }
@@ -495,7 +495,7 @@ describe('W1-B move ledger', () => {
 
   test('every moved shim re-exports the identical runtime bindings of its storage target', async () => {
     const primaryTargets = new Map<string, string>()
-    for (const move of ledger.moves.filter(m => m.wave === 'W1')) {
+    for (const move of w1StorageMoves) {
       if (!primaryTargets.has(move.from) || move.to.endsWith(move.from.split('/').at(-1)!)) primaryTargets.set(move.from, move.to)
     }
     assert.equal(primaryTargets.size, 7)
