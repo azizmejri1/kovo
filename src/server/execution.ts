@@ -28,11 +28,8 @@ import {
   WarmSpecialistController,
   type WorkerToolHandlers,
 } from './agent-session.ts'
-import {
-  getRunTokenTelemetrySummary,
-  hasRunTokenTelemetry,
-  type RunTokenTelemetrySummary,
-} from './token-telemetry.ts'
+import { getRunTokenTelemetrySummary, hasRunTokenTelemetry, type RunTokenTelemetrySummary } from './token-telemetry.ts'
+import { RunSupervisorRegistry } from './orchestration/index.ts'
 import { createAgentTraceFromEnv, type AgentTrace } from './agent-trace.ts'
 import {
   BrokerDenied,
@@ -360,6 +357,7 @@ export class Execution {
   private readonly active = new Map<string, Active>()
   /** Unified per-run orchestration state (Move O5: single-call atomic cleanup on run disposal). */
   readonly runState = new RunOrchestrationStateStore()
+  readonly shadowRuns = new RunSupervisorRegistry({ onDiff: d => this.traceLifecycle(d.runId, 'checkpoint', { checkpoint: 'shadow_diff', ...d }) }) // W3-A2 shadow-observe FSM; diffs go to the opt-in run trace only
   // Live projection views over `runState` keeping legacy external hosts & test seams intact.
   private readonly coordinator = this.runState.mapView('coordinatorTask')
   private readonly threatModeling = this.runState.mapView('threatModelingTask')
@@ -805,10 +803,12 @@ export class Execution {
     resetRunCustodyBudgets(runId)
     runAllRunDisposers(runId)
     this.livenessEmittedByRun.delete(runId)
+    this.shadowRuns.dispose(runId)
     if (!actor || this.actors.get(runId) === actor) this.actors.delete(runId)
   }
 
   private scheduleRunDisposal(runId: string, terminalState: TerminalRunActorState, reason: string): Promise<RunDrainReport | null> {
+    this.shadowRuns.terminate(runId, terminalState, reason)
     const p = this.disposeRun(runId, { terminalState, reason })
     this.trackMaintenance(p)
     return p
@@ -1535,7 +1535,7 @@ export class Execution {
   // --- Delegators preserved for tests & source-level wiring assertions ---------
   private shouldCoordinatorAnswer(content: string): boolean { return this.board.shouldCoordinatorAnswer(content) }
   private postCoordinatorBrief(run: Run, step: ChainStep, handle: string, origins: readonly string[]): BoardMessageRow | null { return this.board.postCoordinatorBrief(run, step, handle, origins) }
-  private postVerificationVerdict(run: Run, opts: Parameters<ExecBoardManager['postVerificationVerdict']>[1]): BoardMessageRow | null { return this.board.postVerificationVerdict(run, opts) }
+  private postVerificationVerdict(run: Run, opts: Parameters<ExecBoardManager['postVerificationVerdict']>[1]): BoardMessageRow | null { this.shadowRuns.verdict(run.id, opts); return this.board.postVerificationVerdict(run, opts) }
   private postBrokerBlocker(run: Run, origin: string, status?: number): BoardMessageRow | null { return this.board.postBrokerBlocker(run, origin, status) }
   private postApprovalCard(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalCard']>[2], secrets: readonly NamedSecret[] = []): BoardMessageRow | null { return this.board.postApprovalCard(run, assignmentId, input, secrets) }
   private postApprovalResolution(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalResolution']>[2]): void { this.board.postApprovalResolution(run, assignmentId, input) }
@@ -1799,6 +1799,7 @@ export class Execution {
             continue
           }
           const terminalState: TerminalRunActorState = current.status === 'failed' ? 'failed' : current.status === 'stopped' ? 'canceled' : 'completed'
+          this.shadowRuns.observe(current, this.active.values())
           this.evictCapabilityVault(runId)
           this.scheduleRunDisposal(runId, terminalState, `run ${current.status}`)
         } else {
@@ -1888,6 +1889,7 @@ export class Execution {
       const actor = this.ensureRunActor(run)
       const desiredState = deriveRunActorState(run)
       actor.reconcileWithPersisted(desiredState, `runnable:${run.status}:${run.phase}`)
+      this.shadowRuns.observe(run, this.active.values())
       this.ensureEffectiveConfigRecorded(run, profiles)
       if (this.storage.checkBudgetExceeded(run.id)) continue
       this.ensureVariantSweepsForConfirmedFindings(run)
@@ -1910,9 +1912,7 @@ export class Execution {
       }
 
       if (run.phase === 'threat_model') {
-        if (!this.threatModeling.has(run.id)) {
-          this.startThreatModel(run, profiles)
-        }
+        if (!this.threatModeling.has(run.id)) this.startThreatModel(run, profiles)
         continue
       }
 

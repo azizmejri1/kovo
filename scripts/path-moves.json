@@ -498,6 +498,22 @@
       "shimExpiresWave": "W4-D",
       "kind": "move",
       "astFingerprint": "05be1879928ec0c3582fc40a4d66eaacc70cbd1fd0cbe0a0584d2f1214498b4f"
+    },
+    {
+      "from": "src/server/active-clock.ts",
+      "to": "src/server/orchestration/scope/active-clock.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "3897e6fa3e5a6c00b57e70b8b3cfae492090d4a502a5ed2e64fb5e314005f0df"
+    },
+    {
+      "from": "src/server/exec-exchange.ts",
+      "to": "src/server/orchestration/exec-exchange.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "4559f29baff852ce1b6edc9d59da700044dbb883b507f95f9f6b5b6c0cad1ba6"
     }
   ]
 }
