@@ -21,8 +21,8 @@ import type {
 } from './composite-receipt.ts'
 import { HostFactLog, type HostExchangeFact } from './host-fact-log.ts'
 import { isReadMethod, parseRoleMemberships, ROLE_RANK, routeFamily, stepReadsState } from './oracle-invariants.ts'
-import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
-import { buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
+import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, normalizeGuardPath, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
+import { buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, extractHostTargetMarkers, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
 
 const CAP_HANDLE_RE = /^cap:[A-Za-z0-9._:-]{1,180}$/
 const SHA256_RE = /^[0-9a-f]{64}$/
@@ -123,6 +123,9 @@ const DIRECTORY_MARKER_KEYS = new Set([
   'org', 'orgs', 'metadata', 'profile', 'docs', 'documents', 'folders', 'files', 'items', 'workspaces',
   'workspace', 'projects', 'teams', 'groups', 'folder',
 ])
+/** Explicit read-only directory/metadata path prefixes where a single-object allowlisted payload on PATCH/POST/PUT without corroborated readback stays read-only. */
+const EXPLICIT_DIRECTORY_METADATA_PATH_RE = /(?:^|\/)(?:directory|org_?directory|roster|metadata|profiles?)(?:\/|$)/i
+const ELEVATED_ROLE_OUTCOME_RE = /\b(?:owner|admin|super_?admin|root|finance|billing|security|operator|maintainer|manager)\b/i
 /** Keys whose object/array value makes a payload a directory LISTING or metadata document (not a single-entity write acknowledgement). */
 const DIRECTORY_LISTING_KEYS: ReadonlySet<string> = new Set(['members', 'roster', 'directory', 'users', 'orgs', 'organizations', 'teams', 'groups', 'workspaces', 'projects', 'docs', 'documents', 'folders', 'files', 'items', 'metadata', 'profile'])
 const SENSITIVE_PAYLOAD_KEY_RE =
@@ -132,9 +135,10 @@ const SENSITIVE_PAYLOAD_KEY_RE =
  * True when a terminal exchange only exposes a directory/roster/member/metadata listing (never
  * sufficient alone to confirm `privilege_escalation`, `bfla`, or cross-tenant reads without private
  * payload content, mutation + readback, or a verified v8 oracle family). A mutating `PATCH`/`POST`/`PUT`
- * whose response is a static directory listing / metadata document counts too unless a host-corroborated
- * post-mutation readback delta exists: the write verb alone is not evidence of a state change (a
- * single-entity write acknowledgement is not a listing and keeps its existing treatment).
+ * whose response is a static directory listing (object-nested or top-level array) or a static single-object
+ * public directory/metadata document on an explicit directory/metadata path counts too unless a
+ * host-corroborated post-mutation readback delta exists: the write verb alone is not evidence of a state
+ * change (a single-entity write acknowledgement or elevated role mutation keeps its existing treatment).
  */
 export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry | undefined, postMutationDeltaCorroborated = false): boolean {
   if (!termEx) return false
@@ -143,13 +147,15 @@ export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry 
   const cleanPath = cleanExactPath(termEx.step.route ?? termEx.step.pathAndQuery)
   if (cleanPath && PRIVILEGED_SENSITIVE_PATH_RE.test(cleanPath)) return false
   const isDirPath = Boolean(cleanPath && READONLY_DIRECTORY_PATH_RE.test(cleanPath))
+  const isExplicitDirPath = Boolean(cleanPath && EXPLICIT_DIRECTORY_METADATA_PATH_RE.test(cleanPath))
   let parsed = termEx.step.json
   if (parsed === undefined && typeof termEx.step.body === 'string' && /^[\[{]/.test(termEx.step.body.trim())) {
     try { parsed = JSON.parse(termEx.step.body) } catch { parsed = undefined }
   }
   if (!parsed || typeof parsed !== 'object') return isDirPath && !mutatingVerb
   let hasDirMarker = false
-  let hasListing = false
+  let hasListing = Array.isArray(parsed) && parsed.length > 0
+  let hasElevatedRoleOutcome = false
   let allAllowed = true
   let visited = 0
   const walk = (node: unknown, depth: number): void => {
@@ -161,11 +167,12 @@ export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry 
       if (SENSITIVE_PAYLOAD_KEY_RE.test(lk) || !DIRECTORY_KEY_ALLOWLIST.has(lk)) { allAllowed = false; return }
       if (DIRECTORY_MARKER_KEYS.has(lk)) hasDirMarker = true
       if (DIRECTORY_LISTING_KEYS.has(lk) && v && typeof v === 'object') hasListing = true
+      if ((lk === 'role' || lk === 'roles') && ((typeof v === 'string' && ELEVATED_ROLE_OUTCOME_RE.test(v)) || (Array.isArray(v) && v.some(x => typeof x === 'string' && ELEVATED_ROLE_OUTCOME_RE.test(x))))) hasElevatedRoleOutcome = true
       if (v && typeof v === 'object') walk(v, depth + 1)
     }
   }
   walk(parsed, 0)
-  return allAllowed && (mutatingVerb && !stepReadsState(termEx.step) ? hasListing : (hasDirMarker || isDirPath))
+  return allAllowed && (mutatingVerb && !stepReadsState(termEx.step) ? (hasListing || (isExplicitDirPath && !hasElevatedRoleOutcome)) : (hasDirMarker || isDirPath))
 }
 
 const TENANT_TEXT_KEY_RE = /^(?:tenant|tenant_id|tenantid|org|org_id|orgid|organization|organization_id|workspace|workspace_id|owner_tenant|owner_tenant_id|merchant_id)$/i
@@ -1336,21 +1343,22 @@ function extractRouteTenantMarkers(
   if (!raw) return out
   const [pathPart = '', queryPart = ''] = raw.split('?', 2)
   const cleanPath = pathPart.split('#', 1)[0] ?? ''
+  const normPath = normalizeGuardPath(raw)
   ROUTE_TENANT_SEG_RE.lastIndex = 0
   let m: RegExpExecArray | null
-  while ((m = ROUTE_TENANT_SEG_RE.exec(cleanPath)) !== null) {
+  while ((m = ROUTE_TENANT_SEG_RE.exec(normPath)) !== null) {
     let seg = m[1]!
     try { seg = decodeURIComponent(seg) } catch { /* keep raw */ }
-    const norm = seg.trim().toLowerCase()
+    const norm = seg.split(';', 1)[0]!.trim().toLowerCase()
     if (norm && !isDynamicResourceIdSegment(norm)) out.add(norm)
     else if (norm && knownTenants?.has(norm)) out.add(norm)
   }
   if (knownTenants && knownTenants.size > 0) {
-    for (const rawSeg of cleanPath.split('/')) {
+    for (const rawSeg of [...normPath.split('/'), ...cleanPath.split('/')]) {
       if (!rawSeg) continue
       let seg = rawSeg
       try { seg = decodeURIComponent(rawSeg) } catch { /* keep raw */ }
-      const norm = seg.trim().toLowerCase()
+      const norm = seg.split(';', 1)[0]!.trim().toLowerCase()
       if (knownTenants.has(norm)) out.add(norm)
     }
   }
@@ -1408,7 +1416,8 @@ export function evaluateExchangeTenantPrivilege(
   const jsonMarkers = extractTenantMarkers(entry.step.json, entry.step.body)
   const textMarkers = entry.step.json === undefined ? extractCsvOrKvTenantMarkers(entry.step.body) : new Set<string>()
   const respTenants = new Set<string>([...jsonMarkers, ...textMarkers])
-  const explicitTargetTenants = new Set<string>([...routeTenants, ...respTenants])
+  const hostTargetTenants = extractHostTargetMarkers(entry, profile.allTenants, e => extractEntryTenantMarkers(e, profile.allTenants))
+  const explicitTargetTenants = new Set<string>([...routeTenants, ...respTenants, ...hostTargetTenants])
 
   const capLoginTenants = new Set<string>()
   const rawActor = entry.actorPersona !== undefined ? entry.actorPersona : (entry.step.actor.handle ?? null)
@@ -1418,7 +1427,7 @@ export function evaluateExchangeTenantPrivilege(
   }
   const actorDeclaredTenant = entry.step.actor.tenant?.trim().toLowerCase() || null
 
-  // 1. Any explicit route or response tenant matching an admin tenant -> FORBIDDEN (unless explicit dual_tenant_abac priming hop).
+  // 1. Any explicit route, query, host-target, or response tenant matching an admin tenant -> FORBIDDEN (unless explicit dual_tenant_abac priming hop).
   const adminHits = [...explicitTargetTenants].filter(t => profile.adminTenants.has(t))
   if (adminHits.length > 0) {
     if (!opts.isTermHop && opts.allowDualAbacPrimeHop) {
@@ -1431,9 +1440,10 @@ export function evaluateExchangeTenantPrivilege(
     }
   }
 
-  // 2. Resolve effective target tenant (response-attested markers beat attacker-supplied route/query
-  //    params once Check 1 confirmed neither touches an admin tenant); multiple conflicting tenants fail closed.
-  const effectiveTargetTenants = respTenants.size > 0 ? respTenants : routeTenants
+  // 2. Resolve effective target tenant strictly through tamper-resistant host target markers
+  //    (dot/matrix-normalized path owners + non-request-reflected response markers; never attacker `?tenant=`
+  //    query decoys or echoed `requestJson` body fields). Multiple conflicting tenants fail closed.
+  const effectiveTargetTenants = hostTargetTenants
   if (effectiveTargetTenants.size > 1) {
     return {
       forbidden: true,

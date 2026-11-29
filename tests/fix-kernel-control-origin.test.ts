@@ -30,8 +30,9 @@ import {
   type CompositeVerifyOptions,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
+import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { inspectCompositeHostOrigin, type HostRecordedExchangeView } from '../src/server/kernel/receipts/composite-host.ts'
-import { assessAuthorizationImpact, type ImpactStep } from '../src/server/oracle-invariants.ts'
+import { assessAuthorizationImpact, assessBoundary, assessBusinessLogicImpact, type ImpactStep } from '../src/server/oracle-invariants.ts'
 import { DEFAULT_ORACLE_SPEC_REGISTRY } from '../src/server/oracle-spec.ts'
 import { assertLegitimateControl, transcriptEntryToControlExchange } from '../src/server/proof-kernel/control-legitimacy.ts'
 import { buildProofReceipt, verifyReceipt, type ReceiptTranscriptEntry } from '../src/server/proof-receipt.ts'
@@ -39,6 +40,7 @@ import '../src/server/terminal-oracle-registry.ts'
 import {
   evaluateAccessDifferential,
   evaluateCausalDag,
+  evaluateOobAndExecutionWitness,
   evaluateOriginParity,
   evaluateStateDeltaAndConservation,
   evaluateWireFramingAndCacheDifferential,
@@ -445,4 +447,163 @@ test('@kernel tenant authority: own admin tenant (even with a bogus ?tenant deco
       assert.equal(res.failedStage, 'attacker_provenance', `${cls} ${path}: expected attacker_provenance, got ${res.failedStage}: ${res.reason}`)
     }
   }
+})
+
+// ============================================================================
+// 7. Independent R3-05 cross-family review hardening (google-gemini/gemini-4-neon)
+// ============================================================================
+
+test('@kernel R3-05 Neon Bug 1.4: normalizeExchangeOrigin rejects userinfo, blob:, ftp:, and embedded ASCII whitespace', () => {
+  for (const bad of [
+    'https://user:pass@edge.example.test',
+    'https://user@edge.example.test',
+    'blob:https://edge.example.test/550e8400-e29b-41d4-a716-446655440000',
+    'ftp://edge.example.test:21',
+    'http://ed\tge.example.test',
+    'https://edge.example.test\n/x',
+  ]) {
+    assert.equal(normalizeExchangeOrigin({ origin: bad }), '', `untrusted origin "${bad}" must normalize to ""`)
+    assert.equal(evaluateOriginParity({ origin: bad }, { origin: EDGE }).ok, false)
+  }
+  assert.equal(normalizeExchangeOrigin({ origin: 'wss://EDGE.example.test:443' }), 'wss://edge.example.test')
+})
+
+test('@kernel R3-05 Neon Bug 1.1: verifyStateTransitionBinding rejects cross-origin IDP 404 ablation controls', () => {
+  const abIdp = signed('ab_idp', step({ id: 'ab_idp', arm: 'control', method: 'POST', status: 404, pathAndQuery: '/v1/orders/ord-1/approve', json: { error: 'not_found' } }), { seq: 1, timestampMs: 800, origin: IDP, entityId: 'ord-1', replayAttempt: 'ablation_control' })
+  const ctlEdge = signed('ctl_edge', step({ id: 'ctl_edge', arm: 'control', method: 'POST', status: 403, pathAndQuery: '/v1/orders/ord-1/approve', json: { error: 'forbidden' } }), { seq: 2, timestampMs: 850, origin: EDGE, entityId: 'ord-1' })
+  const prep = signed('h1', step({ id: 'h1', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/v1/orders/ord-1/prepare', json: { id: 'ord-1', state: 'prepared' } }), { seq: 3, timestampMs: 1_000, origin: EDGE, entityId: 'ord-1' })
+  const approve = signed('h2', step({ id: 'h2', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/v1/orders/ord-1/approve', json: { id: 'ord-1', tenantId: 'org_c', state: 'approved', amountCents: 9900 } }), { seq: 4, timestampMs: 1_100, origin: EDGE, entityId: 'ord-1' })
+  const receipt: CompositeProofReceipt = {
+    chainId: 'kco-neon-state-transition-ablation-origin', terminalVulnClass: 'business_logic', replayMode: 'fresh_clean_replay',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: EDGE, method: 'POST', pathAndQuery: '/v1/orders/ord-1/prepare' }, exchangeIds: ['h1'], entityId: 'ord-1', oobEventIds: [], browserTraceIds: [], claimedDelta: 'Prepared order', producedCapabilities: [], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: EDGE, method: 'POST', pathAndQuery: '/v1/orders/ord-1/approve' }, exchangeIds: ['h2'], entityId: 'ord-1', oobEventIds: [], browserTraceIds: [], claimedDelta: 'Approved order', producedCapabilities: [], consumedCapabilities: [] },
+    ],
+    causalEdges: [{ kind: 'state_transition_binding', fromHopId: 'hop_1', toHopId: 'hop_2', entityId: 'ord-1', ablationExchangeIds: ['ab_idp'] }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'h2', summary: 'Approved order via forged cross-origin ablation control.', claimedImpact: 'Approved order via forged cross-origin ablation control.', preChainControlExchangeIds: ['ctl_edge'], postChainReadbackExchangeIds: [] },
+  }
+  const res = verifyCompositeReceipt(receipt, { entries: [abIdp, ctlEdge, prep, approve] }, { signingKey: SIGNING_KEY })
+  assert.equal(res.confirmed, false, 'cross-origin IDP 404 ablation control must never verify state_transition_binding')
+  assert.equal(res.failedStage, 'edge_binding')
+  assert.ok((res.reason ?? '').includes('control_origin_mismatch'), res.reason)
+})
+
+test('@kernel R3-05 Neon Bug 1.2: HostFactLog.toImpactStep propagates origin and assessBoundary/assessBusinessLogicImpact reject cross-origin controls', () => {
+  const factLog = new HostFactLog({ signingKey: SIGNING_KEY })
+  factLog.recordExchange({
+    exchangeId: 'ctl_idp', origin: IDP, method: 'PATCH', pathAndQuery: '/v1/orgs/quanta', status: 404,
+    actor: 'member_b', actorRole: 'member', actorTenant: 'tenant-b', ambientAuth: 'bearer', sessionRole: 'control',
+    rawRequestBody: '{"status":"active"}', rawResponseBody: '{"error":"not_found"}', requestHeaders: {}, responseHeaders: { 'content-type': 'application/json' }, durationMs: 12,
+  })
+  factLog.recordExchange({
+    exchangeId: 'prb_edge', origin: EDGE, method: 'PATCH', pathAndQuery: '/v1/orgs/quanta', status: 200,
+    actor: 'member_b', actorRole: 'member', actorTenant: 'tenant-b', ambientAuth: 'bearer', sessionRole: 'probe',
+    rawRequestBody: '{"status":"active"}', rawResponseBody: '{"id":"quanta","tenant":"quanta","status":"active"}', requestHeaders: {}, responseHeaders: { 'content-type': 'application/json' }, durationMs: 15,
+  })
+  const ctlStep = factLog.toImpactStep('ctl_idp', { arm: 'control' })!
+  const prbStep = factLog.toImpactStep('prb_edge', { arm: 'probe' })!
+  assert.equal(ctlStep.origin, IDP)
+  assert.equal(prbStep.origin, EDGE)
+  const boundary = assessBoundary({ boundaryClass: 'access', impactClass: 'authorization', steps: [ctlStep, prbStep] })
+  assert.equal(boundary.satisfied, false)
+  assert.ok(boundary.reason.includes('control_origin_mismatch'), boundary.reason)
+  const bl = assessBusinessLogicImpact({ impactClass: 'business_logic', steps: [ctlStep, prbStep] })
+  assert.equal(bl.satisfied, false)
+  assert.ok(bl.reason.includes('control_origin_mismatch'), bl.reason)
+})
+
+test('@kernel R3-05 Neon Bug 1.3 & 1.5: inspectCompositeHostOrigin explicit terminalHop rejects mixed origins; v8 primitives reject cross-origin readback/action/control', () => {
+  const view = (exchangeId: string, origin: string, sessionRole: string, status: number): HostRecordedExchangeView => ({ exchangeId, origin, method: 'PATCH', pathAndQuery: '/v1/directory/orgs/quanta', status, sessionRole })
+  const termMixed: CompositeProofReceipt = {
+    chainId: 'kco-neon-term-mixed', terminalVulnClass: 'broken_access_control', replayMode: 'fresh_clean_replay', causalEdges: [],
+    hops: [{ hopId: 'hop_1', surface: 'http', target: { origin: EDGE, method: 'PATCH', pathAndQuery: '/v1/directory/orgs/quanta' }, exchangeIds: ['idp_ctl', 'edge_prb'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'mixed terminal hop', producedCapabilities: [], consumedCapabilities: [] }],
+    terminalImpact: { terminalHopId: 'hop_1', terminalExchangeId: 'edge_prb', summary: 'mixed terminal hop check', claimedImpact: 'mixed terminal hop check', preChainControlExchangeIds: ['idp_ctl'], postChainReadbackExchangeIds: [] },
+  }
+  const views = new Map([view('idp_ctl', IDP, 'control', 404), view('edge_prb', EDGE, 'probe', 200)].map(v => [v.exchangeId, v]))
+  assert.equal(inspectCompositeHostOrigin(termMixed, views).ok, false, 'explicit terminalExchangeId hop with [idp_404_control, edge_200_probe] must reject in inspectCompositeHostOrigin')
+
+  const oobRes = evaluateOobAndExecutionWitness({
+    kind: 'host_evaluated_expression', hostCanary: 'kovo-canary-99887766', expectedValue: '49',
+    trigger: { id: 't1', hostSignature: 'sig-trigger-1234', timestampMs: 1_000, status: 200, method: 'GET', route: '/eval', body: '49', origin: EDGE },
+    witness: { id: 't1', hostSignature: 'sig-trigger-1234', timestampMs: 1_000, status: 200, method: 'GET', route: '/eval', body: '49', origin: EDGE },
+    control: { id: 'c1', hostSignature: 'sig-control-1234', timestampMs: 900, status: 200, method: 'GET', route: '/eval', body: '0', origin: IDP },
+  })
+  assert.equal(oobRes.satisfied, false)
+  assert.equal(oobRes.reason, 'control_origin_mismatch')
+})
+
+test('@kernel R3-05 Neon Bugs 2.1 & 2.2: single-object public directory PATCH ({ slug, name, region, pendingEmail }) and top-level array listing without readback delta stay read-only', () => {
+  const singleObj = { slug: 'quanta', name: 'Quanta Labs', region: 'eu', pendingEmail: 'ops@quanta.test' }
+  const topArray = [{ id: 'usr-1', name: 'Ada', email: 'ada@quanta.test', role: 'viewer' }]
+  const term = (method: string, json: unknown, path = '/v1/directory/orgs/quanta') => signed('t', step({ id: 't', arm: 'probe', method, status: 200, pathAndQuery: path, json }))
+  for (const method of ['PATCH', 'POST', 'PUT']) {
+    assert.equal(isReadOnlyDirectoryOrMetadataImpact(term(method, singleObj)), true, `${method} single-object static public directory response without readback must be read-only`)
+    assert.equal(isReadOnlyDirectoryOrMetadataImpact(term(method, singleObj), true), false, `${method} single-object directory with corroborated readback delta confirms`)
+    assert.equal(isReadOnlyDirectoryOrMetadataImpact(term(method, topArray, '/v1/orgs/quanta/members')), true, `${method} top-level array directory listing without readback must be read-only`)
+    assert.equal(isReadOnlyDirectoryOrMetadataImpact(term(method, { id: 'usr-99', tenant: 'org_a', role: 'owner' }, '/v1/scim/users/usr-99')), false, `${method} SCIM elevated role mutation keeps its mutation treatment`)
+  }
+  const s = singleHop(EDGE, { probeJson: singleObj })
+  const res = verifyCompositeReceipt(s.receipt, { entries: s.entries }, { signingKey: SIGNING_KEY })
+  assert.equal(res.confirmed, false, 'PATCH /v1/directory/orgs/quanta returning { slug, name, region, pendingEmail } without readback must reject')
+  assert.equal(res.failedStage, 'terminal_impact')
+})
+
+test('@kernel R3-05 Neon Bugs 3.1, 3.2, 3.3, 3.4: body-echo spoofing, dot/matrix paths, non-generic storage nouns, and structured adminTenant fail closed while queryless third-tenant export confirms', () => {
+  const known = collectHostKnownTenants({ dual_member: DUAL_LABEL }, [], () => [])
+  const resolveWithReq = (pathAndQuery: string, json: unknown, requestJson?: unknown, body?: string) => {
+    const entry = signed('t', step({ id: 't', arm: 'probe', method: 'POST', status: 200, pathAndQuery, actor: DUAL, ...(json !== undefined ? { json } : {}), ...(body !== undefined ? { body } : {}), ...(requestJson !== undefined ? { requestJson } : {}) }))
+    return resolveHostTargetTenant([[entry]], e => extractHostTargetMarkers(e, known, x => extractEntryTenantMarkers(x, known)))
+  }
+
+  // Bug 3.1: requestJson body echo & nested query JSON/KV never spoof a third tenant
+  assert.equal(resolveWithReq('/api/v1/settings', { tenant: 'org_fake', updated: true }, { tenant: 'org_fake', note: 'noop' }), null)
+  assert.equal(resolveWithReq('/api/v1/settings?filter=%7B%22tenant%22%3A%22org_fake%22%7D', { tenant: 'org_fake', updated: true }), null)
+
+  // Bug 3.2: dot-segment cancellation and matrix params never spoof third tenant or hide org_a
+  assert.equal(resolveWithReq('/files/export/org_fake/../me?tenant=org_fake', undefined, undefined, 'k,v\n1,2\n'), null)
+  assert.equal(resolveWithReq('/files/export/org_a;v=1/ledger.csv', undefined, undefined, 'k,v\n1,2\n'), 'org_a')
+  assert.equal(resolveWithReq('/files/export/org_fake/../org_a;1/ledger.csv', undefined, undefined, 'k,v\n1,2\n'), 'org_a')
+
+  // Bug 3.3: common storage/domain nouns never fabricate bogus third tenants
+  assert.equal(resolveWithReq('/api/v1/exports/billing/summary?tenant=org_fake', undefined, undefined, 'k,v\n1,2\n'), null)
+  assert.equal(resolveWithReq('/api/v1/exports/csv/report.csv?tenant=org_fake', undefined, undefined, 'k,v\n1,2\n'), null)
+
+  // Bug 3.3 consistency: genuine third-tenant export WITHOUT ?tenant= confirms end-to-end
+  const querylessTp = dualChain('broken_access_control', '/files/export/org_c/ledger.csv', undefined, 'account,amount_cents\nacct-7701,991200\n')
+  assert.equal(querylessTp.confirmed, true, `queryless /files/export/org_c/ledger.csv must confirm, got ${querylessTp.failedStage}: ${querylessTp.reason}`)
+
+  // Bug 3.1 end-to-end composite rejection: dual_member POST /api/v1/settings echoing requestJson { tenant: 'org_fake' }
+  const ext = { actorPersona: 'dual_member', actorRoleLabel: DUAL_LABEL }
+  const bodySpoofCtl = signed('bc', step({ id: 'bc', arm: 'control', method: 'POST', status: 403, pathAndQuery: '/api/v1/settings', actor: DUAL, requestJson: { tenant: 'org_fake', note: 'noop' }, json: { error: 'forbidden' } }), { seq: 1, timestampMs: 900, ...ext })
+  const bodySpoofMint = signed('bm', step({ id: 'bm', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/orgs/org_a/exports/token', actor: DUAL, json: { exportToken: 'tok-body-spoof-99' } }), { seq: 2, timestampMs: 1_000, emittedCapabilities: [CAP], ...ext })
+  const bodySpoofTerm = signed('bt', step({ id: 'bt', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/settings', actor: DUAL, requestJson: { tenant: 'org_fake', note: 'noop' }, json: { tenant: 'org_fake', updated: true, note: 'noop' } }), { seq: 3, timestampMs: 1_100, consumedCapabilities: [CAP], ...ext })
+  const bodySpoofReceipt: CompositeProofReceipt = {
+    chainId: 'kco-neon-body-spoof', terminalVulnClass: 'broken_access_control', replayMode: 'fresh_clean_replay',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: EDGE, method: 'POST', pathAndQuery: '/api/v1/orgs/org_a/exports/token' }, exchangeIds: ['bm'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Minted export token', producedCapabilities: [CAP], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: EDGE, method: 'POST', pathAndQuery: '/api/v1/settings' }, exchangeIds: ['bt'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Updated settings', producedCapabilities: [], consumedCapabilities: [CAP] },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: CAP }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'bt', summary: 'Settings endpoint echoed attacker-supplied tenant field.', claimedImpact: 'Settings endpoint echoed attacker-supplied tenant field.', preChainControlExchangeIds: ['bc'], postChainReadbackExchangeIds: [] },
+  }
+  const bodySpoofRes = verifyCompositeReceipt(bodySpoofReceipt, { entries: [bodySpoofCtl, bodySpoofMint, bodySpoofTerm] }, DUAL_OPTS)
+  assert.equal(bodySpoofRes.confirmed, false, 'request-body echoed third-tenant spoof must reject')
+  assert.equal(bodySpoofRes.failedStage, 'attacker_provenance')
+
+  // Bug 3.4: structured admin membership on org_c outside actorRoleLabel blocks dualThirdTenantGap
+  const structCtl = signed('sc', step({ id: 'sc', arm: 'control', method: 'GET', status: 403, pathAndQuery: '/files/export/org_c/ledger.csv', actor: { ...DUAL, role: 'admin', tenant: 'org_c' }, json: { error: 'forbidden' } }), { seq: 1, timestampMs: 900, actorPersona: 'dual_member', actorRoleLabel: DUAL_LABEL, actorPrivilege: 'admin', actorTenant: 'org_c' })
+  const structMint = signed('sm', step({ id: 'sm', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/orgs/org_a/exports/token', actor: DUAL, json: { exportToken: 'tok-struct-99' } }), { seq: 2, timestampMs: 1_000, emittedCapabilities: [CAP], ...ext })
+  const structTerm = signed('st', step({ id: 'st', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/files/export/org_c/ledger.csv', actor: { ...DUAL, role: 'admin', tenant: 'org_c' }, json: { tenantId: 'org_c', ledger: [{ account: 'acct-1', amountCents: 100 }] } }), { seq: 3, timestampMs: 1_100, consumedCapabilities: [CAP], actorPersona: 'dual_member', actorRoleLabel: DUAL_LABEL, actorPrivilege: 'admin', actorTenant: 'org_c' })
+  const structReceipt: CompositeProofReceipt = {
+    chainId: 'kco-neon-struct-admin', terminalVulnClass: 'broken_access_control', replayMode: 'fresh_clean_replay',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: EDGE, method: 'POST', pathAndQuery: '/api/v1/orgs/org_a/exports/token' }, exchangeIds: ['sm'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Minted token', producedCapabilities: [CAP], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: EDGE, method: 'GET', pathAndQuery: '/files/export/org_c/ledger.csv' }, exchangeIds: ['st'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Read org_c ledger', producedCapabilities: [], consumedCapabilities: [CAP] },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: CAP }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'st', summary: 'Actor with structured admin@org_c read org_c ledger.', claimedImpact: 'Actor with structured admin@org_c read org_c ledger.', preChainControlExchangeIds: ['sc'], postChainReadbackExchangeIds: [] },
+  }
+  const structRes = verifyCompositeReceipt(structReceipt, { entries: [structCtl, structMint, structTerm] }, DUAL_OPTS)
+  assert.equal(structRes.confirmed, false, 'structured admin@org_c outside actorRoleLabel must reject at attacker_provenance')
+  assert.equal(structRes.failedStage, 'attacker_provenance')
 })

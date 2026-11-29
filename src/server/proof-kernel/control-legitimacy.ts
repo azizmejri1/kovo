@@ -684,11 +684,11 @@ function checkAnonymousAblation(
   const method = (probe.method ?? '').toUpperCase()
   const route = normalizeRoutePath(probe.route ?? probe.pathAndQuery)
   if (!method || !route) return null
-  if (allEntries.some(e => isBareAnonymousAblationExchange(e, method, route) && is2xxStatus(e.status))) {
+  if (allEntries.some(e => evaluateOriginParity(e, probe).ok && isBareAnonymousAblationExchange(e, method, route) && is2xxStatus(e.status))) {
     return 'Auth bypass rejected (R4-H-7): a bare anonymous ablation request on the same route succeeded with 2xx (endpoint is permit-all/public, not an authentication bypass).'
   }
-  const hasDeniedAblation = isBareAnonymousAblationExchange(control, method, route) ||
-    allEntries.some(e => isBareAnonymousAblationExchange(e, method, route) && (e.status === 401 || e.status === 403))
+  const hasDeniedAblation = (evaluateOriginParity(control, probe).ok && isBareAnonymousAblationExchange(control, method, route)) ||
+    allEntries.some(e => evaluateOriginParity(e, probe).ok && isBareAnonymousAblationExchange(e, method, route) && (e.status === 401 || e.status === 403))
   if (!hasDeniedAblation) {
     return 'Auth bypass rejected (R4-H-7): missing denied (401/403) bare anonymous ablation arm (the probe minus its bypass element must be denied without credentials).'
   }

@@ -90,6 +90,16 @@ export function inspectCompositeHostOrigin(
       reason: `CompositeProofReceipt terminal hop "${terminalHop?.hopId ?? 'terminal'}" declared origin "${declaredTerminalOrigin}" disagrees with host-signed terminal exchange "${terminalExchange.exchangeId}" origin "${signedOrigin}".`,
     }
   }
+  if (terminalHop && receipt.terminalImpact?.terminalExchangeId && terminalHop.exchangeIds.length > 1) {
+    const citedTerm = terminalHop.exchangeIds.map(id => exchangeById.get(id)).filter((ex): ex is HostRecordedExchangeView => Boolean(ex))
+    const termWithOrigin = citedTerm.filter(ex => ex.origin.trim())
+    if (citedTerm.length > 0 && (termWithOrigin.length !== citedTerm.length || !termWithOrigin.every(ex => signedOriginKey(ex.origin) === normalizedSigned))) {
+      return {
+        ok: false,
+        reason: `CompositeProofReceipt terminal hop "${terminalHop.hopId}" cites mixed-origin or missing-origin exchanges against host-signed terminal exchange "${terminalExchange.exchangeId}" origin "${signedOrigin}".`,
+      }
+    }
+  }
   for (const hop of receipt.hops) {
     if (hop === terminalHop) continue
     const declaredHopOrigin = hop.target?.origin?.trim() ?? ''
@@ -99,7 +109,7 @@ export function inspectCompositeHostOrigin(
       .filter((ex): ex is HostRecordedExchangeView => Boolean(ex))
     const withOrigin = cited.filter(ex => ex.origin.trim())
     const normalizedDeclared = signedOriginKey(declaredHopOrigin)
-    if (withOrigin.length > 0 && (!normalizedDeclared || withOrigin.length !== cited.length || !withOrigin.every(ex => signedOriginKey(ex.origin) === normalizedDeclared))) {
+    if (cited.length > 0 && (!normalizedDeclared || withOrigin.length !== cited.length || !withOrigin.every(ex => signedOriginKey(ex.origin) === normalizedDeclared))) {
       return {
         ok: false,
         reason: `CompositeProofReceipt hop "${hop.hopId}" declared origin "${declaredHopOrigin}" disagrees with its cited host-signed exchanges.`,

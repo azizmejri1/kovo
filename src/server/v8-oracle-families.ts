@@ -36,12 +36,12 @@ interface WithVerifier { verifySignature?: SignatureVerifier }
 export interface OriginBearing { readonly origin?: string | null; readonly pathAndQuery?: string | null; readonly route?: string | null; readonly step?: { readonly pathAndQuery?: string | null; readonly route?: string | null } | null }
 export type OriginParityRejection = 'control_origin_mismatch' | 'control_origin_asymmetric' | 'control_origin_unparseable' | 'control_origin_missing'
 export type OriginParityResult = { readonly ok: true; readonly origin: string | null } | { readonly ok: false; readonly rejectedBy: OriginParityRejection; readonly reason: string }
-const ABSOLUTE_URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i
-/** `scheme://lowercase-host[:non-default-port]` (WHATWG URL origin, so `http://h:80` === `http://h`) from `origin` or an absolute request URL; null when absent, `''` when unparseable. */
+const ABSOLUTE_URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i, ALLOWED_ORIGIN_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'ws:', 'wss:']), ORIGIN_CONTROL_WS_RE = /[\s\x00-\x1f]/
+/** `scheme://lowercase-host[:non-default-port]` (WHATWG URL origin) from `origin` or absolute request URL; null when absent, `''` when unparseable/non-HTTP(S)/WS/userinfo/control-ws. */
 export function normalizeExchangeOrigin(x: OriginBearing | null | undefined): string | null {
   const raw = (typeof x?.origin === 'string' ? x.origin.trim() : '') || ([x?.pathAndQuery, x?.route, x?.step?.pathAndQuery, x?.step?.route].find((u): u is string => typeof u === 'string' && ABSOLUTE_URL_RE.test(u.trim()))?.trim() ?? '')
-  if (!raw) return null
-  try { const o = new URL(raw).origin; return o && o !== 'null' ? o.toLowerCase() : '' } catch { return '' }
+  if (!raw) return null; if (ORIGIN_CONTROL_WS_RE.test(raw)) return ''
+  try { const p = new URL(raw), o = p.origin; return (!ALLOWED_ORIGIN_PROTOCOLS.has(p.protocol) || p.username || p.password || !o || o === 'null') ? '' : o.toLowerCase() } catch { return '' }
 }
 /** Fail-closed parity: disagreeing, one-sided, or unparseable origins always reject; two origin-less synthetic views pass unless `requireOrigin`. */
 export function evaluateOriginParity(control: OriginBearing | null | undefined, variant: OriginBearing | null | undefined, opts: { readonly requireOrigin?: boolean } = {}): OriginParityResult {
@@ -532,6 +532,7 @@ export function evaluateAccessDifferential(input: AccessDifferentialInput): Univ
   if (rb) {
     if (!input.requireReadback) { const err = checkRecord(rb, lr, input.verifySignature); if (err) return pDeny(P_ACCESS, err) }
     if (rb.id === v.id || rb.id === c.id) return pDeny(P_ACCESS, input.requireReadback ? 'readback_not_accepted' : 'readback_reuses_probe_exchange')
+    const rbOrigin = evaluateOriginParity(rb, v); if (!rbOrigin.ok) return pDeny(P_ACCESS, `readback_${rbOrigin.rejectedBy}`)
     if (stubRec(rb)) return pDeny(P_ACCESS, 'terminal_impact_unproven_intermediate_stub')
     if (input.requireReadback && tsOf(rb) < tsOf(v)) return pDeny(P_ACCESS, 'non_monotonic_readback_timestamp')
     mutation = isOk(rb.status) && tsOf(rb) >= tsOf(v) && input.persistedDelta === true
@@ -545,16 +546,11 @@ export function evaluateAccessDifferential(input: AccessDifferentialInput): Univ
 /* ── Primitive 3: state_delta_and_conservation ── persisted mutation + control-calibrated numeric invariant. */
 export interface StateDeltaConservationInput extends WithVerifier {
   baselineReadback: HostSignedRecord; actions: readonly HostSignedRecord[]; finalReadback: HostSignedRecord; tolerance?: number
-  /** Explicit host-evaluated JSONPath selector `$Q` over baseline/final readbacks (e.g. `$.balance`, `$.seatsUsed`). */
-  quantitySelector?: string
-  /** Host-derived quantity operands (used when no selector is given). */
-  quantityBefore?: number; quantityAfter?: number
-  /** Maximum authorized increase of `$Q` over the window. */
-  authorizedDelta?: number
-  /** `$Q` delta observed when the same actions replay serially (benign control calibration). */
-  controlDelta?: number
-  /** Generic `before !== after` structural-diff mode (no numeric invariant). */
-  structuralOnly?: boolean
+  quantitySelector?: string // explicit host-evaluated JSONPath `$Q` over baseline/final readbacks (e.g. `$.balance`)
+  quantityBefore?: number; quantityAfter?: number // host-derived quantity operands when no selector is given
+  authorizedDelta?: number // max authorized increase of `$Q` over the window
+  controlDelta?: number // `$Q` delta observed on serial benign control replay
+  structuralOnly?: boolean // generic `before !== after` structural-diff mode (no numeric invariant)
 }
 const JSONPATH_TOKEN_RE = /\.([A-Za-z_$][\w$-]*)|\[(\d+)\]|\[['"]([^'"\]]+)['"]\]/g
 /** Minimal deterministic JSONPath (`$`, `.key`, `['key']`, `[n]`) evaluated host-side; never evals worker code. */
@@ -575,12 +571,10 @@ function checkConservationWindow(input: Pick<StateDeltaConservationInput, 'basel
   const recErr = checkRecords([[input.baselineReadback, 'baseline_readback'], [input.finalReadback, 'final_readback']], input.verifySignature); if (recErr) return recErr
   const b = input.baselineReadback, f = input.finalReadback
   if (!Array.isArray(input.actions) || input.actions.length === 0) return 'missing_action_records'
-  if (!isOk(b.status)) return 'baseline_readback_failed'
-  if (!isOk(f.status)) return 'final_readback_failed'
+  if (!isOk(b.status)) return 'baseline_readback_failed'; if (!isOk(f.status)) return 'final_readback_failed'
   if (b.id === f.id) return 'baseline_and_final_same_exchange'
   const windowOrigin = evaluateOriginParity(b, f); if (!windowOrigin.ok) return `baseline_final_${windowOrigin.rejectedBy}`
-  if (b.method && !/^(?:GET|HEAD)$/i.test(normStr(b.method))) return 'baseline_readback_not_read'
-  if (f.method && !/^(?:GET|HEAD)$/i.test(normStr(f.method))) return 'final_readback_not_read'
+  if (b.method && !/^(?:GET|HEAD)$/i.test(normStr(b.method))) return 'baseline_readback_not_read'; if (f.method && !/^(?:GET|HEAD)$/i.test(normStr(f.method))) return 'final_readback_not_read'
   const bRoute = normRoute(b.route), fRoute = normRoute(f.route); if (bRoute && fRoute && bRoute !== fRoute) return 'baseline_and_final_route_mismatch'
   const bAct = normKey(b.actorId), fAct = normKey(f.actorId); if (bAct && fAct && bAct !== fAct) return 'baseline_and_final_actor_mismatch'
   if (tsOf(f) <= tsOf(b)) return 'non_monotonic_baseline_final_timestamp'
@@ -589,6 +583,7 @@ function checkConservationWindow(input: Pick<StateDeltaConservationInput, 'basel
   for (let i = 0; i < input.actions.length; i++) {
     const act = input.actions[i]!, err = checkRecord(act, `action_${i}`, input.verifySignature); if (err) return err
     if (act.id === b.id || act.id === f.id) return 'action_reuses_readback_exchange'
+    const actOrigin = evaluateOriginParity(act, b); if (!actOrigin.ok) return `action_${actOrigin.rejectedBy}`
     if (act.method && isReadMethodStr(act.method)) return 'action_not_mutating'
     if (seen.has(act.id)) return 'duplicate_action_exchange_id'
     seen.add(act.id)
@@ -673,6 +668,7 @@ function wireImpactError(input: WireFramingCacheDifferentialInput): string | nul
   if (input.impactKind === 'mutation') {
     const rb = input.readback, err = checkRecord(rb, input.labels?.readback ?? 'readback', input.verifySignature); if (err) return err
     if (rb!.id === v.id || rb!.id === c.id) return 'readback_reuses_probe_exchange'
+    const rbOrigin = evaluateOriginParity(rb!, v); if (!rbOrigin.ok) return `readback_${rbOrigin.rejectedBy}`
     if (!isOk(rb!.status)) return 'readback_failed'
     if (tsOf(rb!) < tsOf(v)) return 'readback_precedes_variant'
     if (stubRec(rb!)) return 'terminal_impact_unproven_intermediate_stub'
@@ -755,6 +751,7 @@ export function evaluateOobAndExecutionWitness(input: OobExecutionWitnessInput):
   const obsErr = witnessObservedError(input, canary); if (obsErr) return pDeny(P_WITNESS, obsErr, sub)
   if (input.control) {
     if (input.control.id === input.witness.id || input.control.id === input.trigger.id) return pDeny(P_WITNESS, 'control_reuses_probe_exchange', sub)
+    const ctrlOrigin = evaluateOriginParity(input.control, input.trigger); if (!ctrlOrigin.ok) return pDeny(P_WITNESS, ctrlOrigin.rejectedBy, sub)
     if (normStr(input.controlObservedCanary) === canary || (sub === 'redirect_canary' && isRedirect(input.control.status) && isExternalRedirectToCanary(input.control.responseHeaders, canary))) return pDeny(P_WITNESS, 'witness_present_in_control', sub)
     const exp = normStr(input.expectedValue); if (sub === 'host_evaluated_expression' && exp && recordResponseText(input.control).includes(exp)) return pDeny(P_WITNESS, 'expected_value_present_in_control', sub)
   }
@@ -865,7 +862,7 @@ function mintedSession(e: HydratableEntry): { respTenant: string; reqTenant: str
 }
 /** Singleton identity/health read (no dynamic segment, non-collection, no sensitive keys): never compromise provenance. */
 const isSelfServiceRead = (e: HydratableEntry): boolean => { const sh = scanPayloadShape(guardJson(e)); return stepReadsState(e.step) && !normalizeGuardPath(e.step.route ?? e.step.pathAndQuery).split('/').some(seg => DYNAMIC_SEG_RE.test(seg)) && !sh.hasArray && !sh.hasSensitive }
-const hasDeniedControlFor = (t: HydratableEntry, ids: readonly string[] | undefined, byId: ReadonlyMap<string, HydratableEntry> | undefined): boolean => { const fam = routeFamily(t.step.route ?? t.step.pathAndQuery); return Boolean(fam && ids?.some(id => { const c = byId?.get(id); return Boolean(c && c.exchangeId !== t.exchangeId && c.step.arm === 'control' && isDenied(c.step.status) && c.step.method.toUpperCase() === t.step.method.toUpperCase() && routeFamily(c.step.route ?? c.step.pathAndQuery) === fam) })) }
+const hasDeniedControlFor = (t: HydratableEntry, ids: readonly string[] | undefined, byId: ReadonlyMap<string, HydratableEntry> | undefined): boolean => { const fam = routeFamily(t.step.route ?? t.step.pathAndQuery); return Boolean(fam && ids?.some(id => { const c = byId?.get(id); return Boolean(c && c.exchangeId !== t.exchangeId && c.step.arm === 'control' && isDenied(c.step.status) && originsAgree(c, t) && c.step.method.toUpperCase() === t.step.method.toUpperCase() && routeFamily(c.step.route ?? c.step.pathAndQuery) === fam) })) }
 /** A boundary flip achieved with a credential the principal minted for its OWN tenant is legitimate capability acquisition unless the minting operation itself was denied under a clean control, a substantive upstream leak/compromise hop precedes it, foreign-tenant data is exposed, or (terminal mint) a verified tier escalation. */
 function selfMintedCapabilityError(p: OwnScopeGuardParams, own: ReadonlySet<string>, ownOrgScoped: boolean): string | null {
   const term = p.termEx!, upstream = p.upstreamEntries ?? [], substantiveUpstream = upstream.some(u => !mintedSession(u) && !isSelfServiceRead(u))
@@ -991,7 +988,7 @@ function preProbeBaselineFingerprints(rb: HydratableEntry, termEx: HydratableEnt
   for (const pre of entriesById.values()) {
     if (pre.exchangeId === rb.exchangeId || pre.exchangeId === termEx?.exchangeId || !isOk(pre.step.status) || !stepReadsState(pre.step) || pre.step.method.toUpperCase() !== rbMeth) continue
     if (cutoff !== null && (typeof pre.timestampMs !== 'number' || !Number.isFinite(pre.timestampMs) || pre.timestampMs >= cutoff)) continue
-    if (normalizedReadbackRoute(pre) === rbRoute && normKey(guardActorOf(pre)) === rbActor) baselines.push(readbackStateFingerprint(pre.step.json, pre.step.body))
+    if (originsAgree(pre, rb) && normalizedReadbackRoute(pre) === rbRoute && normKey(guardActorOf(pre)) === rbActor) baselines.push(readbackStateFingerprint(pre.step.json, pre.step.body))
   }
   return { rbFp, baselines }
 }
@@ -1371,10 +1368,7 @@ export interface CrossSurfacePivotInput extends WithVerifier {
 }
 /** @deprecated Cross-surface pivot verification is owned directly by the `CompositeProofReceipt` DAG (`causal_dag`: `surfaces.size >= 2` over verified causal edges). Standalone calls outside the DAG fail closed. */
 export function evaluateCrossSurfacePivot(input: CrossSurfacePivotInput): V8OracleDecision {
-  const f: V8OracleFamily = 'cross_surface_pivot'
-  const sub = input?.terminalImpact?.kind
-  const hops = Array.isArray(input?.hops) ? input.hops : []
-  const lastHop = hops[hops.length - 1]
+  const f: V8OracleFamily = 'cross_surface_pivot', sub = input?.terminalImpact?.kind, hops = Array.isArray(input?.hops) ? input.hops : [], lastHop = hops[hops.length - 1]
   if (lastHop?.record && stubRec(lastHop.record)) return deny(f, 'terminal_impact_unproven_intermediate_stub', sub)
   if (hops.length < 2) return deny(f, 'invalid_hop_count', sub)
   if (distinctSurfaceCount(hops.map(h => h?.surface)) < 2) return deny(f, 'single_surface_not_cross_surface_pivot', sub)

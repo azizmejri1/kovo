@@ -1190,6 +1190,7 @@ export class HostFactLog {
     const evidenceRole = overrides?.evidenceRole ?? fact.evidenceRole
     return {
       id: fact.exchangeId,
+      ...(fact.origin ? { origin: fact.origin } : {}),
       arm,
       method: fact.method,
       route: (fact.pathAndQuery || '/').split('?')[0] || '/',

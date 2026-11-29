@@ -479,6 +479,8 @@
         "evaluateV8OracleFamily"
       ],
       "reachableFrom": [
+        "src/server/oracle-invariants.ts::assessBoundary",
+        "src/server/oracle-invariants.ts::assessMfaBypass",
         "src/server/proof-receipt.ts::verifyReceipt",
         "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
         "src/server/verify-claims.ts::evaluateClaims"

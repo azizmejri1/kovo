@@ -282,18 +282,6 @@
       ]
     },
     {
-      "hash": "e51e1a585e2fee01",
-      "lines": 7,
-      "files": [
-        "src/server/host-fact-log.ts",
-        "src/server/proof-receipt.ts"
-      ],
-      "sampleNames": [
-        "normalizeOrigin",
-        "normalizeOriginKey"
-      ]
-    },
-    {
       "hash": "f7b5da0f73a7835d",
       "lines": 7,
       "files": [

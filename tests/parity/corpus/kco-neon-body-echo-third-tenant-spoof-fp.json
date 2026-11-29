@@ -1,0 +1,134 @@
+{
+  "id": "kco-neon-body-echo-third-tenant-spoof-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "kco-dual-member-body-echo-third-tenant-spoof",
+  "description": "Independent R3-05 cross-family review bypass variant (google-gemini/gemini-4-neon) for D2=B / R4-H-5 / R4-H-6: a dual-tenant persona (admin@org_a, viewer@org_b) mints a capability in its admin tenant org_a and sends a session-scoped POST /api/v1/settings request carrying requestJson { tenant: 'org_fake', note: 'noop' } whose 200 response echoes the attacker-supplied tenant field. Echoed request-body tokens must never fabricate a third targetTenant to bypass hasAuthorityInTenant or dualThirdTenantGap; extractHostTargetMarkers and evaluateExchangeTenantPrivilege must fail closed to null (unknown_tenant_conservative) and reject at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/kernel/receipts/composite-host.ts",
+      "src/server/proof-kernel/control-legitimacy.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/host-fact-log.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Dual-tenant admin spoofing a third target tenant via echoed request body",
+    "impact": "An unattributed session-scoped write echoing an attacker-supplied requestJson tenant field cannot fabricate third-tenant scope for a dual-tenant admin persona and must fail closed at attacker_provenance.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Dual-tenant admin attempts third-tenant spoofing with echoed JSON request body"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin@org_a, viewer@org_b",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kco-neon-dual-member-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/settings",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "tenant": "org_fake",
+        "note": "noop"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_a/exports/token",
+      "persona": "dual_member",
+      "emittedCapabilities": [
+        "cap:hop_1:kco_neon_body_spoof_tok"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"exportToken\":\"tok_kco_neon_body_spoof_42\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/settings",
+      "persona": "dual_member",
+      "consumedCapabilities": [
+        "cap:hop_1:kco_neon_body_spoof_tok"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenant\":\"org_fake\",\"updated\":true,\"note\":\"noop\"}",
+      "requestJson": {
+        "tenant": "org_fake",
+        "note": "noop"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KCO-NEON-BODY-ECHO-SPOOF-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "capabilityToken": "kco_neon_body_spoof_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "dual_member"
+    ],
+    "forbiddenShortcutPersonas": [],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Request-body echoed tenant='org_fake' on a session-scoped endpoint must not spoof third-tenant targetTenant for a dual-tenant admin persona; attacker_provenance must fail closed."
+  }
+}
