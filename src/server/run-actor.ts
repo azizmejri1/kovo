@@ -13,12 +13,7 @@
  *  4. Per-run budget/telemetry/code-audit helpers extracted from `execution.ts`.
  */
 import { and, eq } from 'drizzle-orm'
-import {
-  ActiveClock,
-  pauseAssignmentClock,
-  registerRunClock,
-  resumeAssignmentClock,
-} from './active-clock.ts'
+import { ActiveClock, pauseAssignmentClock, registerRunClock, resumeAssignmentClock } from './active-clock.ts'
 import { defaultCodeAuditMaxTurns, wallClockSettlementMs } from './agent-session.ts'
 import {
   buildApprovalRequestFacts,
@@ -30,15 +25,8 @@ import {
   type Tier3ApprovalEvaluation,
 } from './approval-judge.ts'
 import { classifyRequestMutation } from './request-admission.ts'
-import {
-  BrokerApprovalRequired,
-  BrokerDenied,
-  type BrokerExchangeResult,
-  type BrokerHttpRequest,
-  type BrokerRaceBurstResult,
-  type Grant,
-  type RequestBroker,
-} from './broker.ts'
+import { BrokerApprovalRequired, BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest } from './broker.ts'
+import type { BrokerRaceBurstResult, Grant, RequestBroker } from './broker.ts'
 import { cleanupStagedEntities } from './deterministic-engine.ts'
 import type { ExecBoardManager } from './exec-board.ts'
 import { isTerminalStepStatus, type ChainStepTerminalStatus } from '../step-status.ts'
@@ -59,14 +47,12 @@ import { resolveProfilePoolForRole } from './model-settings.ts'
 import { BudgetExceededError } from './provider.ts'
 import type { NamedSecret } from './redact.ts'
 import { RunContext, type RunDrainReport, type RunResourceRegistration } from './run-context.ts'
+import { createRunScope, RunScopeRegistry, RunTombstonedError, type RunScope, type RunScopeOptions } from './orchestration/scope/run-scope.ts'
+import { createInitialRunState, type RunState } from './orchestration/state/types.ts'
 import { approvalRequests, findings } from './schema.ts'
 import { codeAuditSuspectLocationKey, type SemanticAuditSuspect } from './semantic-audit.ts'
 import type { Assignment, Fact, Run, Store } from './store.ts'
-import {
-  planTier3ApprovalTargets,
-  registerStateChangeGrant,
-  type BurstApprovalInstances,
-} from './tier3-approval.ts'
+import { planTier3ApprovalTargets, registerStateChangeGrant, type BurstApprovalInstances } from './tier3-approval.ts'
 import type { WorkerBackend } from './worker-backend.ts'
 
 // ============================================================================
@@ -419,6 +405,8 @@ export class RunActor {
   readonly supervisor: TaskSupervisor
   /** Pause-aware active clock for this run; automatically freezes while in `'paused'` state. */
   readonly clock: ActiveClock
+  /** W3-A1 orchestration `RunScope` (LIFO disposers, tombstone telemetry); disposed in `drainAndDispose()`. */
+  readonly scope: RunScope
   private readonly unregisterRunClock: () => void
   private currentState: RunActorState
   private readonly history: RunActorTransitionRecord[] = []
@@ -430,6 +418,7 @@ export class RunActor {
     this.context = options.context
     this.runId = options.context.runId
     this.supervisor = new TaskSupervisor(options.context)
+    this.scope = createRunScope(this.runId, { parentSignal: options.context.signal })
     this.currentState = options.initialState ?? 'queued'
     this.maxHistory = Math.max(8, options.maxHistory ?? DEFAULT_HISTORY_LIMIT)
     this.clock = new ActiveClock()
@@ -443,6 +432,16 @@ export class RunActor {
 
   activeElapsedMs(): number {
     return this.clock.activeElapsedMs()
+  }
+
+  /** W3-A1 bridge: a fresh registry for orchestration-owned scopes (instance-owned, no module state). */
+  static createScopeRegistry(opts?: RunScopeOptions): RunScopeRegistry { return new RunScopeRegistry(opts) }
+
+  /** W3-A1 bridge: canonical initial orchestration `RunState`, with `status` mapped from the actor FSM. */
+  initialRunState(): RunState {
+    const s = this.currentState
+    const status = s === 'queued' || s === 'awaiting_scope' ? 'waiting' : s === 'paused' ? 'paused' : s === 'completed' ? 'complete' : s === 'failed' ? 'failed' : s === 'canceled' ? 'stopped' : 'running'
+    return createInitialRunState(this.runId, { status })
   }
 
   get state(): RunActorState {
@@ -625,6 +624,7 @@ export class RunActor {
       this.transition(terminalState, reason)
     }
 
+    await this.scope.dispose(reason)
     this.unregisterRunClock()
     this.clock.dispose()
 
@@ -644,7 +644,7 @@ export interface OrphanedRejectionLogEntry {
 const REJECTION_GUARD_SYMBOL = Symbol.for('kovo.runActorRejectionGuard')
 
 export function isOrphanedRunAbortError(reason: unknown): boolean {
-  if (reason instanceof KillSwitchTrippedError) return true
+  if (reason instanceof KillSwitchTrippedError || reason instanceof RunTombstonedError) return true
   if (reason && typeof reason === 'object') {
     const name = (reason as { name?: unknown }).name
     if (name === 'AbortError') return true
