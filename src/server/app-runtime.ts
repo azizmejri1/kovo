@@ -22,6 +22,7 @@ import {
 } from './kill-switch.ts'
 import type { KillSwitchOptions, KillSwitchState } from './kill-switch.ts'
 import type { LabRecoveryResult } from './container-supervisor.ts'
+import { createKernel, type BoundKernel } from './kernel/index.ts'
 import { getSharedLabRunner, type LabRunner } from './lab-runner.ts'
 import {
   consumeStoreStartupReclaimedContainers,
@@ -140,6 +141,8 @@ export class AppRuntime {
   readonly dataDir: string
   readonly killSwitch: GlobalKillSwitch
   readonly runs = new Map<string, RunContext>()
+  /** W4-B1: frozen confirmation-kernel facade (pure synchronous verdict core; D6=B). */
+  readonly kernel: BoundKernel = createKernel()
 
   private readonly useSharedStoreRegistry: boolean
   private readonly storeFactory?: (dataDir: string) => Store

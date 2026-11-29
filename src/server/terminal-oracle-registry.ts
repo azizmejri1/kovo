@@ -81,6 +81,7 @@ import {
   type OracleClaimKind,
   type OracleSpec,
 } from './oracle-spec.ts'
+import { assertSynchronousVerdict } from './kernel/spi.ts'
 
 export type SingleHopOracleRule = Exclude<ReceiptVerification['rule'], 'none'>
 
@@ -695,28 +696,78 @@ export class UnregisteredTerminalOracleError extends Error {
   }
 }
 
-export class TerminalOracleRegistry {
-  private readonly singleHopRules = new Map<SingleHopOracleRule, SingleHopRuleHandler>()
-  private readonly v8Families = new Map<V8OracleFamily, V8FamilyHandler>()
-  private readonly defaultPublicnessReplayBudget = new PublicnessReplayBudgetLedger()
+/**
+ * W4-B1: instance-scoped terminal oracle extensions, applied once at construction to a NEW registry
+ * (e.g. `createKernel({ extraTerminalOracles })`) and never to the shared default registry.
+ */
+export interface TerminalOracleExtensions {
+  readonly singleHopRules?: Readonly<Partial<Record<SingleHopOracleRule, SingleHopRuleHandler>>>
+  readonly v8Families?: Readonly<Partial<Record<V8OracleFamily, V8FamilyHandler>>>
+}
 
-  constructor(options: { registerDefaults?: boolean } = {}) {
-    if (options.registerDefaults !== false) {
-      for (const rule of SINGLE_HOP_ORACLE_RULES) {
-        this.singleHopRules.set(rule, defaultSingleHopHandler)
-      }
-      for (const family of REGISTERED_V8_ORACLE_FAMILIES) {
-        this.v8Families.set(family, defaultV8FamilyHandler)
-      }
+export interface TerminalOracleRegistryOptions {
+  registerDefaults?: boolean
+  /** Instance-scoped handlers layered over the defaults; unknown rule/family ids fail closed. */
+  extraOracles?: TerminalOracleExtensions
+  /** Seal the handler tables after construction: `register*` throws instead of mutating (W4-B1). */
+  sealed?: boolean
+}
+
+/** D6=B: injected (non-built-in) handlers are wrapped so a thenable result fails closed loudly. */
+const guardSingleHopHandler = (handler: SingleHopRuleHandler): SingleHopRuleHandler =>
+  (...args) => assertSynchronousVerdict(handler(...args), 'TerminalOracleRegistry single-hop handler')
+const guardV8FamilyHandler = (handler: V8FamilyHandler): V8FamilyHandler =>
+  (...args) => assertSynchronousVerdict(handler(...args), 'TerminalOracleRegistry v8 family handler')
+
+/** Pure builder of the built-in handler tables (frozen defaults; no module-level mutable state). */
+function buildTerminalOracleHandlerTables(options: TerminalOracleRegistryOptions): {
+  singleHop: Map<SingleHopOracleRule, SingleHopRuleHandler>
+  v8: Map<V8OracleFamily, V8FamilyHandler>
+} {
+  const withDefaults = options.registerDefaults !== false
+  const singleHop = new Map<SingleHopOracleRule, SingleHopRuleHandler>(withDefaults ? SINGLE_HOP_ORACLE_RULES.map(rule => [rule, defaultSingleHopHandler]) : [])
+  const v8 = new Map<V8OracleFamily, V8FamilyHandler>(withDefaults ? REGISTERED_V8_ORACLE_FAMILIES.map(family => [family, defaultV8FamilyHandler]) : [])
+  for (const [rule, handler] of Object.entries(options.extraOracles?.singleHopRules ?? {})) {
+    if (!(SINGLE_HOP_ORACLE_RULES as readonly string[]).includes(rule) || typeof handler !== 'function') {
+      throw new TypeError(`TerminalOracleRegistry: extra single-hop oracle "${rule}" is not a registered single-hop rule with a handler (fail-closed).`)
     }
+    singleHop.set(rule as SingleHopOracleRule, guardSingleHopHandler(handler))
+  }
+  for (const [family, handler] of Object.entries(options.extraOracles?.v8Families ?? {})) {
+    if (!(REGISTERED_V8_ORACLE_FAMILIES as readonly string[]).includes(family) || typeof handler !== 'function') {
+      throw new TypeError(`TerminalOracleRegistry: extra v8 oracle family "${family}" is not a registered v8 family with a handler (fail-closed).`)
+    }
+    v8.set(family as V8OracleFamily, guardV8FamilyHandler(handler))
+  }
+  return { singleHop, v8 }
+}
+
+export class TerminalOracleRegistry {
+  private readonly singleHopRules: Map<SingleHopOracleRule, SingleHopRuleHandler>
+  private readonly v8Families: Map<V8OracleFamily, V8FamilyHandler>
+  private readonly defaultPublicnessReplayBudget = new PublicnessReplayBudgetLedger()
+  /** `true` when the handler tables are immutable (`register*` fails closed). */
+  readonly sealed: boolean
+
+  constructor(options: TerminalOracleRegistryOptions = {}) {
+    const tables = buildTerminalOracleHandlerTables(options)
+    this.singleHopRules = tables.singleHop
+    this.v8Families = tables.v8
+    this.sealed = options.sealed === true
+  }
+
+  private assertUnsealed(what: string): void {
+    if (this.sealed) throw new TypeError(`TerminalOracleRegistry is sealed: cannot register ${what} (build an isolated registry via createKernel({ extraTerminalOracles }) instead).`)
   }
 
   registerSingleHopRule(rule: SingleHopOracleRule, handler: SingleHopRuleHandler): void {
-    this.singleHopRules.set(rule, handler)
+    this.assertUnsealed(`single-hop rule "${rule}"`)
+    this.singleHopRules.set(rule, guardSingleHopHandler(handler))
   }
 
   registerV8Family(family: V8OracleFamily, handler: V8FamilyHandler): void {
-    this.v8Families.set(family, handler)
+    this.assertUnsealed(`v8 family "${family}"`)
+    this.v8Families.set(family, guardV8FamilyHandler(handler))
   }
 
   listRegisteredRules(): readonly SingleHopOracleRule[] {
@@ -934,25 +985,50 @@ export class TerminalOracleRegistry {
   }
 }
 
-export const defaultTerminalOracleRegistry = new TerminalOracleRegistry()
-let activeDefaultTerminalOracleRegistry: TerminalOracleRegistry | null = null
+/** Shared process default: built-in handlers only, sealed so no caller can swap a verdict handler globally. */
+export const defaultTerminalOracleRegistry = new TerminalOracleRegistry({ sealed: true })
 
-export function registerDefaultTerminalOracleRegistry(registry: TerminalOracleRegistry | null): void {
-  activeDefaultTerminalOracleRegistry = registry
-  registerDefaultCompositeOracleEvaluator(registry)
+/**
+ * W4-B1: the process-default binding replaces the former module-level `let`. Its only state is an
+ * instance-private slot kept in lock-step with composite-receipt's default composite evaluator slot (owned by
+ * `composite-receipt.ts`, which cannot import this module without a cycle). The binding object is frozen so
+ * `bind` / `resolve` cannot be replaced.
+ */
+class DefaultTerminalOracleBinding {
+  #active: TerminalOracleRegistry | null = null
+
+  bind(registry: TerminalOracleRegistry | null): void {
+    this.#active = registry
+    registerDefaultCompositeOracleEvaluator(registry)
+  }
+
+  resolve(): TerminalOracleRegistry {
+    if (!this.#active) throw new UnregisteredTerminalOracleError('TerminalOracleRegistry is not registered (fail-closed; zero unsanitized fallback).')
+    return this.#active
+  }
 }
 
-registerDefaultTerminalOracleRegistry(defaultTerminalOracleRegistry)
+const defaultTerminalOracleBinding: Readonly<DefaultTerminalOracleBinding> = Object.freeze(new DefaultTerminalOracleBinding())
+
+/** Rebind (or, with `null`, unbind fail-closed) the process default terminal oracle registry; returns it. */
+export function registerDefaultTerminalOracleRegistry(registry: TerminalOracleRegistry | null): TerminalOracleRegistry | null {
+  defaultTerminalOracleBinding.bind(registry)
+  return registry
+}
+
+/**
+ * Import-time wiring of the sealed default (unchanged R3-16 semantics): it is also installed as
+ * composite-receipt's default composite oracle evaluator. This is the one remaining import-time effect and it
+ * targets composite-receipt's evaluator slot; retiring it needs a composite-receipt.ts change.
+ */
+const importBoundDefaultTerminalOracleRegistry = registerDefaultTerminalOracleRegistry(defaultTerminalOracleRegistry)
 
 export function evaluateTerminalOracle(
   factLog: HostFactLog,
   pointerRef: TerminalOraclePointerRef,
   policyContext: TerminalOraclePolicyContext = {},
 ): TerminalOracleResult {
-  if (!activeDefaultTerminalOracleRegistry) {
-    throw new UnregisteredTerminalOracleError('TerminalOracleRegistry is not registered (fail-closed; zero unsanitized fallback).')
-  }
-  return activeDefaultTerminalOracleRegistry.evaluate(factLog, pointerRef, policyContext)
+  return assertSynchronousVerdict(defaultTerminalOracleBinding.resolve().evaluate(factLog, pointerRef, policyContext), 'evaluateTerminalOracle')
 }
 
 /** Host-held production policy for single-hop receipts built from agent-script claims. */

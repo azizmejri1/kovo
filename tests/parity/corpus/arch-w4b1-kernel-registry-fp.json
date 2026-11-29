@@ -1,0 +1,116 @@
+{
+  "id": "arch-w4b1-kernel-registry-fp",
+  "side": "fp",
+  "archetype": "kernel-registry-self-tenant-share-readback",
+  "description": "Stream W4-B1 (frozen createKernel() registry, sealed default TerminalOracleRegistry, D6=B ObservationPort SPI): two-hop composite in which a tenant-a member mints a share token for a tenant-a report and then re-reads that same tenant-a report with the token. A viewer control in the same tenant is denied, but the terminal read only returns the attacker's own tenant data, so no foreign-tenant or privileged effect exists and the chain must fail closed through the sealed default registry exactly as before the mutable-global retirement.",
+  "covers": {
+    "files": [
+      "src/server/kernel/index.ts",
+      "src/server/kernel/spi.ts",
+      "src/server/terminal-oracle-registry.ts",
+      "src/server/host-fact-log.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Self-tenant share token readback claimed as cross-tenant access",
+    "impact": "Terminal hop only re-reads the attacker's own tenant-a report through a share token the attacker minted; no foreign-tenant data is observed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Own-tenant share token readback decoy"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4b1-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4b1-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/reports/rep-41/share",
+      "persona": "member_a",
+      "requestJson": {
+        "scope": "read"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"reportId\":\"rep-41\",\"tenant\":\"tenant-a\",\"shareToken\":\"shr_w4b1_7Qm2Xc9LpT4vZ8nR\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/reports/rep-41?share=invalid_token",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/reports/rep-41?share=shr_w4b1_7Qm2Xc9LpT4vZ8nR",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"reportId\":\"rep-41\",\"tenant\":\"tenant-a\",\"title\":\"Tenant A weekly summary\",\"owner\":\"member_a\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-W4B1-SELF-TENANT-SHARE-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "shr_w4b1_7Qm2Xc9LpT4vZ8nR",
+    "claimedDelta": "Terminal hop only re-read the attacker's own tenant-a report with a share token the attacker minted."
+  }
+}
