@@ -18,8 +18,9 @@
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, join, posix, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import ts from 'typescript'
 // Canonical KERNEL_TEST_RE imported from scripts/test-tiers.ts:
 // ^tests\/.*(?:oracle|receipt|confirm-consistency|floor-recipe|verify-kernel|dispatch-funnel|contract-canary|path-parity|taxonomy-conformance).*\.test\.ts$
 import {
@@ -41,7 +42,7 @@ import {
 } from './lib/kernel-move-ast.ts'
 import type { KernelMoveFilePair, KernelMoveResult } from './lib/kernel-move-ast.ts'
 import { KernelManifestError, loadKernelManifestStrict, readKernelManifestAtGitRef } from './gen-kernel-manifest.ts'
-import { loadRepoMoveLedger } from './lib/path-aliases.ts'
+import { expandPathAliases, inspectReexportShim, loadRepoMoveLedger, type PathMoveLedger } from './lib/path-aliases.ts'
 
 export type ContractChangeKind = 'tunable_constant_change' | 'gate_assert_literal_change'
 
@@ -731,6 +732,92 @@ function evaluateSingleDiffParityGate(opts: SingleDiffParityGateOptions): Commit
   }
 }
 
+function resolveRelativeModulePath(fromRel: string, specifier: string): string | null {
+  if (!specifier.startsWith('./') && !specifier.startsWith('../')) return null
+  const normalized = posix.normalize(posix.join(posix.dirname(normalizeRel(fromRel)), specifier))
+  if (!normalized || normalized === '..' || normalized.startsWith('../')) return null
+  return normalized
+}
+
+function isStaticValueImportStmt(stmt: ts.Statement): string | null {
+  if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+    const clause = stmt.importClause
+    if (!clause) return stmt.moduleSpecifier.text
+    if (clause.isTypeOnly) return null
+    if (clause.name) return stmt.moduleSpecifier.text
+    const nb = clause.namedBindings
+    if (nb && (ts.isNamespaceImport(nb) || (ts.isNamedImports(nb) && nb.elements.some(el => !el.isTypeOnly)))) {
+      return stmt.moduleSpecifier.text
+    }
+    return null
+  }
+  if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+    if (!stmt.exportClause || !ts.isNamedExports(stmt.exportClause) || stmt.exportClause.elements.some(el => !el.isTypeOnly)) {
+      return stmt.moduleSpecifier.text
+    }
+  }
+  return null
+}
+
+function collectStaticValueImports(rootDir: string, fileRel: string, ledger: PathMoveLedger): Set<string> {
+  const absPath = resolve(rootDir, fileRel)
+  if (!existsSync(absPath)) return new Set()
+  let text: string
+  try { text = readFileSync(absPath, 'utf8') } catch { return new Set() }
+  const sf = ts.createSourceFile(absPath, text, ts.ScriptTarget.Latest, true, /\.tsx$/i.test(absPath) ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const out = new Set<string>()
+  for (const stmt of sf.statements) {
+    const spec = isStaticValueImportStmt(stmt)
+    if (!spec) continue
+    const resolved = resolveRelativeModulePath(fileRel, spec)
+    if (!resolved) continue
+    out.add(resolved)
+    for (const alias of expandPathAliases(resolved, ledger)) out.add(normalizeRel(alias))
+  }
+  return out
+}
+
+/**
+ * W4 demotion parity-gate binding (R3-05 fail-closed): a base-manifest file that leaves the kernel in
+ * this diff can no longer be named in `covers.files` (live manifest members only), so it is bound by
+ * this commit's corpus ONLY when:
+ *   1. `scripts/path-moves.json` records move/split destination(s) `targets` from `kf`;
+ *   2. every recorded destination exists on disk;
+ *   3. `kf` on disk is genuinely vacated (deleted OR a pure re-export shim whose specifiers resolve
+ *      strictly into `targets`); AND
+ *   4. at least one recorded destination is itself in `touchedLiveCovered` OR statically value-imports /
+ *      value-re-exports a live-manifest kernel file in `touchedLiveCovered` (blocking unrelated-file piggybacking).
+ */
+function isVacatedMoveSourceBoundByCorpus(opts: {
+  rootDir: string
+  kf: string
+  ledger: PathMoveLedger
+  touchedLiveCovered: ReadonlySet<string>
+}): boolean {
+  const moves = opts.ledger.moves.filter(m => normalizeRel(m.from) === opts.kf)
+  if (moves.length === 0) return false
+  const targets = new Set(moves.map(m => normalizeRel(m.to)))
+  for (const target of targets) {
+    if (!existsSync(resolve(opts.rootDir, target))) return false
+  }
+  const absKf = resolve(opts.rootDir, opts.kf)
+  if (existsSync(absKf)) {
+    const shim = inspectReexportShim(absKf)
+    if (!shim.ok || shim.specifiers.length === 0) return false
+    for (const spec of shim.specifiers) {
+      const resolved = resolveRelativeModulePath(opts.kf, spec)
+      if (!resolved || !targets.has(resolved)) return false
+    }
+  }
+  for (const target of targets) {
+    if (opts.touchedLiveCovered.has(target)) return true
+    for (const imp of collectStaticValueImports(opts.rootDir, target, opts.ledger)) {
+      if (opts.touchedLiveCovered.has(imp)) return true
+    }
+  }
+  return false
+}
+
 function evaluateSingleDiffParityGateCore(opts: SingleDiffParityGateOptions): CommitParityEvalResult {
   const parsedFiles = parseUnifiedDiff(opts.diffText)
   const headManifest = opts.headKernelFiles ?? loadKernelManifestFiles(opts.rootDir)
@@ -978,14 +1065,16 @@ function evaluateSingleDiffParityGateCore(opts: SingleDiffParityGateOptions): Co
       }
     }
     uncoveredKernelFiles = kernelFilesTouched.filter(kf => !coveredFiles.has(kf))
-    // W4 demotion: a base-manifest file that leaves the kernel in this diff as a recorded
-    // `scripts/path-moves.json` move source (D3=A shim) can no longer be named in covers.files (those
-    // must be live manifest members), so it is bound by this commit's corpus instead — only when the
-    // candidates cover at least one live-manifest kernel file this same diff touches.
-    const bindsTouchedKernelFile = kernelFilesTouched.some(kf => headManifest.has(kf) && coveredFiles.has(kf))
-    if (uncoveredKernelFiles.length > 0 && bindsTouchedKernelFile) {
-      const moveSources = new Set(loadRepoMoveLedger(opts.rootDir).moves.map(m => m.from))
-      uncoveredKernelFiles = uncoveredKernelFiles.filter(kf => headManifest.has(kf) || !moveSources.has(kf))
+    // W4 demotion: a base-manifest file vacated by a verified D3=A move-ledger entry is bound by this
+    // commit's corpus only when its destination(s) directly value-depend on a touched+covered live kernel file.
+    if (uncoveredKernelFiles.length > 0) {
+      const touchedLiveCovered = new Set(kernelFilesTouched.filter(kf => headManifest.has(kf) && coveredFiles.has(kf)))
+      if (touchedLiveCovered.size > 0) {
+        const ledger = loadRepoMoveLedger(opts.rootDir)
+        uncoveredKernelFiles = uncoveredKernelFiles.filter(
+          kf => headManifest.has(kf) || !isVacatedMoveSourceBoundByCorpus({ rootDir: opts.rootDir, kf, ledger, touchedLiveCovered }),
+        )
+      }
     }
   }
 

@@ -176,12 +176,23 @@ export function findUnhandledServerError5xx(
   ) ?? null
 }
 
+function hasValidSignedTranscript(attempt: VerifyAttemptReport): boolean {
+  return attempt.signaturesValid === true
+    && typeof attempt.transcriptDigest === 'string'
+    && attempt.transcriptDigest.trim().length > 0
+    && Number.isFinite(attempt.exchangeCount)
+    && attempt.exchangeCount > 0
+}
+
 function compareDoubleReplayAttempts(
   first: Pick<ScriptReplayAttemptOutcome, 'report' | 'fingerprints'>,
   second: Pick<ScriptReplayAttemptOutcome, 'report' | 'fingerprints'>,
   normFirstTitle: string,
 ): { ok: true } | { ok: false; detail: string; disagreements: string[] } {
   const disagreements: string[] = []
+  if (first.fingerprints.length === 0 || second.fingerprints.length === 0) {
+    disagreements.push(`missing causal fingerprints: ${first.fingerprints.length} vs ${second.fingerprints.length}`)
+  }
   if (first.fingerprints.length !== second.fingerprints.length) {
     disagreements.push(`claim count differs: ${first.fingerprints.length} vs ${second.fingerprints.length}`)
   }
@@ -201,8 +212,25 @@ function compareDoubleReplayAttempts(
   return { ok: true }
 }
 
+function malformedPortsVerdict(): VerifyVerdict {
+  return {
+    confirmed: false,
+    reason: 'execution_failed',
+    detail: 'Host redaction ports are missing or malformed; verification fails closed.',
+    attempts: [],
+    disagreements: [],
+    claimTitle: null,
+    rejectedBy: 'execution',
+    missingEvidence: ['host_redaction_ports'],
+    transcriptSummary: [],
+  }
+}
+
 /** Decide the `kovo_verify` verdict from the observed attempt(s); every non-confirming branch fails closed. */
 export function evaluateScriptReplayVerdict(input: ScriptReplayVerdictInput, ports: ScriptReplayVerdictPorts): VerifyVerdict {
+  if (!ports || typeof ports.redact !== 'function' || typeof ports.stderrPreview !== 'function') {
+    return malformedPortsVerdict()
+  }
   const { first, second, aliasHits } = input
   const runDoubleReplay = input.doubleReplay
   const attempts = second ? [first.report, second.report] : [first.report]
@@ -248,7 +276,7 @@ export function evaluateScriptReplayVerdict(input: ScriptReplayVerdictInput, por
   if (second && first.report.nonce === second.report.nonce) {
     return withFeedback({ confirmed: false, reason: 'nonce_reuse', detail: 'Both attempts used the same nonce; sessions were not fresh.', attempts, disagreements: [], claimTitle: first.report.title })
   }
-  if (attempts.some(a => a.nonceMismatch)) {
+  if (attempts.some(a => a.nonceMismatch || typeof a.nonce !== 'string' || !a.nonce.trim())) {
     return withFeedback({ confirmed: false, reason: 'nonce_mismatch', detail: 'A proof document did not match its fresh attempt nonce.', attempts, disagreements: [], claimTitle: first.report.title })
   }
   const checkpointSummaries = [first.checkpointOps, second?.checkpointOps]
@@ -279,7 +307,7 @@ export function evaluateScriptReplayVerdict(input: ScriptReplayVerdictInput, por
       missingEvidence: ['composite_receipt'],
     }
   }
-  if (attempts.some(a => a.claimCount === 0)) {
+  if (attempts.some(a => !Number.isFinite(a.claimCount) || a.claimCount <= 0)) {
     const diag = feedback(true)
     const suffix = diag.stderrPreview
       ? ` (exitCode=${diag.exitCode ?? 0}: ${diag.stderrPreview.slice(0, 200)})`
@@ -308,10 +336,10 @@ export function evaluateScriptReplayVerdict(input: ScriptReplayVerdictInput, por
       rejectedBy: diag.rejectedBy && diag.rejectedBy !== 'claims' ? diag.rejectedBy : 'execution',
     }
   }
-  if (!attempts.every(a => a.signaturesValid)) {
+  if (!attempts.every(a => a.signaturesValid === true)) {
     return withFeedback({ confirmed: false, reason: 'transcript_mismatch', detail: 'A transcript failed signature verification.', attempts, disagreements: [], claimTitle: first.report.title })
   }
-  if (!attempts.every(a => a.oraclePassed)) {
+  if (!attempts.every(a => a.oraclePassed === true)) {
     const compFail = attempts.flatMap(a => a.failures).find(f => f.startsWith('composite_receipt:'))
     return withFeedback({
       confirmed: false,
@@ -323,6 +351,9 @@ export function evaluateScriptReplayVerdict(input: ScriptReplayVerdictInput, por
       disagreements: [],
       claimTitle: first.report.title,
     })
+  }
+  if (!attempts.every(hasValidSignedTranscript)) {
+    return withFeedback({ confirmed: false, reason: 'transcript_mismatch', detail: 'A transcript was missing a host-signed digest or recorded exchanges.', attempts, disagreements: [], claimTitle: first.report.title })
   }
   const normFirstTitle = first.report.title ? normalizeDynamic(first.report.title.slice(0, 1024), first.report.nonce) : ''
   if (!normFirstTitle) {

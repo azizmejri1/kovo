@@ -50,7 +50,12 @@ export function normalizeMethodToken(raw: unknown): string | null {
 function signedOriginKey(origin: string): string {
   const trimmed = origin.trim().toLowerCase()
   if (!trimmed) return ''
-  try { return new URL(trimmed).origin.toLowerCase() } catch { return trimmed.replace(/\/+$/, '') }
+  try {
+    const parsed = new URL(trimmed).origin.toLowerCase()
+    return parsed === 'null' ? '' : parsed
+  } catch {
+    return trimmed.replace(/\/+$/, '')
+  }
 }
 
 export function resolveCompositeTerminalExchange(
@@ -94,7 +99,8 @@ export function inspectCompositeHostOrigin(
     const cited = hop.exchangeIds
       .map(id => exchangeById.get(id))
       .filter((ex): ex is HostRecordedExchangeView => Boolean(ex && ex.origin.trim()))
-    if (cited.length > 0 && !cited.some(ex => signedOriginKey(ex.origin) === signedOriginKey(declaredHopOrigin))) {
+    const normalizedDeclared = signedOriginKey(declaredHopOrigin)
+    if (cited.length > 0 && (!normalizedDeclared || !cited.some(ex => signedOriginKey(ex.origin) === normalizedDeclared))) {
       return {
         ok: false,
         reason: `CompositeProofReceipt hop "${hop.hopId}" declared origin "${declaredHopOrigin}" disagrees with its cited host-signed exchanges.`,
@@ -123,7 +129,8 @@ export function resolveVerifiedProofTerminal(input: { compositeReceipt: Composit
 
 /** D2 + E1 + A4 persistence gate shared by first persistence and re-verification of script proofs. */
 export function resolveAgentProofPersistenceGate(composite: CompositeProofBundleView | null, receipt: Pick<ProofReceipt, 'exchangeIds'> | null, receiptClass: string, exchangeById: ReadonlyMap<string, HostRecordedExchangeView>) {
-  const verifiedTerminal = resolveVerifiedProofTerminal({ compositeReceipt: composite?.receipt ?? null, receipt, exchangeById })
+  const confirmedCompositeReceipt = composite?.verification.confirmed === true ? composite.receipt : null
+  const verifiedTerminal = resolveVerifiedProofTerminal({ compositeReceipt: confirmedCompositeReceipt, receipt, exchangeById })
   const promotion = evaluateProofPromotion({ receiptClass, verifiedTerminal })
   const note = promotion.status === 'needs_review' ? promotion.note : null
   const promoted = promotion.status === 'confirmed'

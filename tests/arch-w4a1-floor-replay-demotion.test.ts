@@ -66,7 +66,7 @@ const read = (rel: string): string => readFileSync(join(REPO_ROOT, rel), 'utf8')
 describe('1. Scoped W4 move-ledger entries + D3=A shims', () => {
   test('exactly the 3 W4 verify/ moves, fingerprinted, resolvable, shim-expiring at W4-D', () => {
     const ledger = loadRepoMoveLedger(REPO_ROOT)
-    const mine = ledger.moves.filter(m => m.wave === 'W4' && m.to.startsWith('src/server/verify/'))
+    const mine = ledger.moves.filter(m => m.wave === 'W4' && (m.to.startsWith('src/server/verify/floor/') || m.to.startsWith('src/server/verify/replay/')))
     assert.deepEqual(mine.map(m => `${m.from}->${m.to}`).sort(), MOVES.map(([f, t]) => `${f}->${t}`).sort())
     for (const m of mine) {
       assert.equal(m.kind, 'move')

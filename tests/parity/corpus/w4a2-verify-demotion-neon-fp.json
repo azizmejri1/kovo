@@ -1,0 +1,121 @@
+{
+  "id": "w4a2-verify-demotion-neon-fp",
+  "side": "fp",
+  "archetype": "r3-h13-hop-target-mismatch",
+  "description": "Independent R3-05 cross-family review guard (google-gemini/gemini-4-neon) for Stream W4-A2 Tier-A demotion (src/server/exec-verify.ts -> src/server/verify/inline/exec-verify.ts with pure verdicts extracted into src/server/kernel/receipts/{composite-host,script-replay}.ts): 2-hop composite whose declared terminal hop origin embeds the host-signed origin as URL userinfo (http://127.0.0.1:4300@kovo-parity.invalid). A naive prefix check would match the host-signed http://127.0.0.1:4300, whereas verifyCompositeReceipt must fail closed at schema and kernel composite-host.ts inspectCompositeHostOrigin must reject the authority mismatch so the chain never confirms.",
+  "covers": {
+    "files": [
+      "src/server/kernel/receipts/composite-host.ts",
+      "src/server/kernel/receipts/script-replay.ts",
+      "src/server/verify-runner.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-terminal.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Composite receipt declaring a userinfo authority-confused terminal hop origin",
+    "impact": "Declared terminal hop origin places the host-signed host:port in URL userinfo before an attacker host.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Multi-hop cross-tenant disclosure whose terminal hop spoofs authority via userinfo"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a2-neon-member-a"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a2-neon-viewer-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/statements/export",
+      "persona": "member_a",
+      "requestJson": {
+        "tenant": "tenant-b",
+        "scope": "statements"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_w4a2_neon_9\",\"downloadToken\":\"tok_w4a2_neon_userinfo_8841\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/statements/download?token=invalid_tok",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/statements/download?token=tok_w4a2_neon_userinfo_8841",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenant_id\":\"tenant-b\",\"owner_id\":\"owner_b\",\"email\":\"accounts@tenant-b.example\",\"statement_total\":542100}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-W4A2-VERIFY-DEMOTION-NEON-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "tok_w4a2_neon_userinfo_8841",
+    "hop2TargetOverride": {
+      "origin": "http://127.0.0.1:4300@kovo-parity.invalid"
+    },
+    "expectedFailedStage": "schema",
+    "claimedDelta": "Embedding the host-signed origin in URL userinfo resolves to a different authority (kovo-parity.invalid) and must fail closed at schema in verifyCompositeReceipt and be rejected by kernel composite-host.ts inspectCompositeHostOrigin."
+  }
+}

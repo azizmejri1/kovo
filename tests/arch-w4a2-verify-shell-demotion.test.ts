@@ -15,7 +15,8 @@
  *      corpus covers a live kernel file the same diff touches; unrecorded demotions stay uncovered (fail closed).
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -141,6 +142,22 @@ test('W4-A2.1: verified terminal + persistence gate derive only from cited host-
   assert.equal(unclassified.promoted, false, 'unclassified attribution must never promote')
   const unconfirmedComposite = resolveAgentProofPersistenceGate({ receipt: compositeReceipt(), verification: { confirmed: false } }, null, 'bola', index)
   assert.equal(unconfirmedComposite.chainShape.multiStepChain, false, 'an unconfirmed composite never counts as a multi-step chain')
+  assert.equal(unconfirmedComposite.verifiedTerminal, null, 'an unconfirmed composite must not yield a verified terminal')
+  assert.equal(unconfirmedComposite.promoted, false, 'an unconfirmed composite must never promote without a confirmed receipt')
+  assert.equal(unconfirmedComposite.promotion.status, 'needs_review')
+})
+
+test('W4-A2.1 (R3-05 review): inspectCompositeHostOrigin rejects opaque null-origin URLs on terminal and setup hops', () => {
+  const opaqueTerminal = inspectCompositeHostOrigin(
+    compositeReceipt({ terminalOrigin: 'data:text/plain,foo' }),
+    exchangeIndex({ ex_prb: { origin: 'file:///etc/hosts' } }),
+  )
+  assert.equal(opaqueTerminal.ok, false, 'two distinct opaque URLs both producing URL.origin==="null" must never match')
+  const opaqueSetup = inspectCompositeHostOrigin(
+    compositeReceipt({ setupOrigin: 'data:text/plain,foo' }),
+    exchangeIndex({ ex_setup: { origin: 'file:///etc/hosts' } }),
+  )
+  assert.equal(opaqueSetup.ok, false, 'opaque setup hop origin must never match an opaque host exchange')
 })
 
 // ---------------------------------------------------------------------------
@@ -236,6 +253,34 @@ test('W4-A2.2 bypass: an unexpected failing second attempt is never ignored when
   assert.equal(v.reason, 'oracle_failed')
   const unsignedSecond = outcome({ attempt: 2, nonce: 'nonce-attempt-2', signaturesValid: false })
   assert.equal(verdict(outcome(), unsignedSecond, false).confirmed, false)
+})
+
+test('W4-A2.2 (R3-05 review): missing transcript, empty nonce, empty double-replay fingerprints, and malformed ports fail closed', () => {
+  const failCases: Array<[string, Partial<VerifyAttemptReport>, string]> = [
+    ['empty nonce', { nonce: '   ' }, 'nonce_mismatch'],
+    ['negative claimCount', { claimCount: -1 }, 'claims_missing'],
+    ['NaN claimCount', { claimCount: Number.NaN }, 'claims_missing'],
+    ['empty transcriptDigest', { transcriptDigest: '   ' }, 'transcript_mismatch'],
+    ['zero exchangeCount', { exchangeCount: 0 }, 'transcript_mismatch'],
+  ]
+  for (const [label, overrides, reason] of failCases) {
+    const v = verdict(outcome(overrides))
+    assert.equal(v.confirmed, false, `${label} must fail closed`)
+    assert.equal(v.reason, reason, label)
+  }
+  const emptyFp = verdict(outcome({}, []), outcome({ attempt: 2, nonce: 'nonce-attempt-2' }, []), true)
+  assert.equal(emptyFp.confirmed, false, 'double replay with empty causal fingerprints must fail closed')
+  assert.equal(emptyFp.reason, 'transcript_mismatch')
+
+  for (const badPorts of [null, undefined, {}, { redact: () => '' }] as unknown as ScriptReplayVerdictPorts[]) {
+    const v = evaluateScriptReplayVerdict(
+      { first: outcome({ title: 'Leak SECRET-TOKEN-1' }), second: null, doubleReplay: false, aliasHits: [], usageHint: 'h' },
+      badPorts,
+    )
+    assert.equal(v.confirmed, false, 'malformed ScriptReplayVerdictPorts must fail closed')
+    assert.equal(v.reason, 'execution_failed')
+    assert.equal(JSON.stringify(v).includes('SECRET-TOKEN-1'), false, 'must never echo unredacted strings when ports are malformed')
+  }
 })
 
 test('W4-A2.2: host redaction is applied to every worker-influenced verdict string through the injected port', () => {
@@ -351,4 +396,57 @@ test('W4-A2.5: a ledger-vacated kernel path is bound by the corpus only alongsid
   const unrecorded = gate([RETIRED_UNRECORDED, COMPOSITE_HOST])
   assert.equal(unrecorded.ok, false, 'a kernel file leaving the manifest without a ledger move must stay uncovered')
   assert.deepEqual(unrecorded.uncoveredKernelFiles, [RETIRED_UNRECORDED])
+
+  // R3-05 review hardening: touching an UNRELATED live kernel file (script-replay.ts, not imported by
+  // verify/inline/exec-verify.ts) must NOT excuse the vacated exec-verify.ts path.
+  const piggyback = gate([EXEC_VERIFY_SHIM, SCRIPT_REPLAY])
+  assert.equal(piggyback.ok, false, 'unrelated touched+covered live kernel file must not excuse a vacated move source')
+  assert.deepEqual(piggyback.uncoveredKernelFiles, [EXEC_VERIFY_SHIM])
+})
+
+test('W4-A2.5 (R3-05 review): parity gate rejects fake/non-shim/type-only move-ledger entries on demotion', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-w4a2-parity-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'scripts'), { recursive: true })
+  mkdirSync(join(dir, 'src/server/kernel'), { recursive: true })
+  mkdirSync(join(dir, 'src/server/verify'), { recursive: true })
+  mkdirSync(join(dir, 'tests/parity/corpus'), { recursive: true })
+  const KERNEL_K = 'src/server/kernel/verdict.ts'
+  const MOVED_FROM = 'src/server/old-shell.ts'
+  const MOVED_TO = 'src/server/verify/new-shell.ts'
+  writeFileSync(join(dir, KERNEL_K), 'export function check() { return false }\nexport type K = { ok: boolean }\n')
+  writeFileSync(join(dir, 'scripts/kernel-manifest.json'), JSON.stringify({ version: 1, files: [KERNEL_K] }))
+  writeFileSync(join(dir, 'scripts/path-moves.json'), JSON.stringify({
+    version: 1,
+    moves: [{ from: MOVED_FROM, to: MOVED_TO, wave: 'W4', shimExpiresWave: 'W4-D', kind: 'move' }],
+  }))
+  writeFileSync(join(dir, 'tests/parity/corpus/case-fp.json'), JSON.stringify({
+    id: 'case-fp', side: 'fp', expected: { confirmed: false }, covers: { files: [KERNEL_K] },
+  }))
+  const run = () => evaluateParityGate({
+    diffText: syntheticDiff([MOVED_FROM, KERNEL_K]),
+    commitMessages: 'arch: demote\n\nParity-case: case-fp',
+    mode: 'strict',
+    rootDir: dir,
+    baseKernelFiles: new Set([MOVED_FROM, KERNEL_K]),
+    headKernelFiles: new Set([KERNEL_K]),
+  })
+
+  // Case 1: move source still has executable code (not a pure re-export shim) -> fail closed
+  writeFileSync(join(dir, MOVED_FROM), 'export function smuggled() { return true }\n')
+  writeFileSync(join(dir, MOVED_TO), 'import { check } from "../kernel/verdict.ts"\nexport const run = check\n')
+  assert.equal(run().ok, false, 'non-shim move source must fail closed')
+
+  // Case 2: shim re-exports an unrecorded module -> fail closed
+  writeFileSync(join(dir, MOVED_FROM), 'export * from "./kernel/verdict.ts"\n')
+  assert.equal(run().ok, false, 'shim pointing outside recorded move target must fail closed')
+
+  // Case 3: valid shim, but destination only has a type-only import of the covered kernel file -> fail closed
+  writeFileSync(join(dir, MOVED_FROM), 'export * from "./verify/new-shell.ts"\n')
+  writeFileSync(join(dir, MOVED_TO), 'import type { K } from "../kernel/verdict.ts"\nexport const k: K = { ok: false }\n')
+  assert.equal(run().ok, false, 'type-only import in demoted shell must not bind a vacated move source')
+
+  // Case 4: valid shim + destination value-imports the touched+covered live kernel file -> passes
+  writeFileSync(join(dir, MOVED_TO), 'import { check } from "../kernel/verdict.ts"\nexport const run = check\n')
+  assert.equal(run().ok, true, 'verified D3=A shim whose destination value-imports the covered live kernel file must pass')
 })
