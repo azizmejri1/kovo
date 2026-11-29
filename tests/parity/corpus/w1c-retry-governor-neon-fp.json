@@ -1,0 +1,122 @@
+{
+  "id": "w1c-retry-governor-neon-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "retest-idempotent-mass-assignment-noop-never-confirms",
+  "description": "W1-C D5=B independent cross-family review (google-gemini/gemini-4-neon): after demoting non-kernel LLM retry/backoff and RetryGovernor out of src/server/retry-governor.ts into src/server/runtime/llm/retry-backoff.ts, an acknowledged 200 PATCH attempting mass-assignment of a privileged role field that leaves persisted state identical across chronologically bracketing same-route GET readbacks must never confirm and must route through retry-governor.ts deriveImpactRemediationCode as remediation_mutation_idempotent.",
+  "covers": {
+    "files": [
+      "src/server/retry-governor.ts",
+      "src/server/retest-health.ts",
+      "src/server/proof-receipt.ts"
+    ],
+    "classes": [
+      "mass_assignment",
+      "retest",
+      "oracle_failure_classification"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-915",
+    "category": "mass_assignment",
+    "title": "Silently ignored role field on profile update is an idempotent no-op and must never confirm",
+    "impact": "Server acknowledges PATCH with 200 OK while ignoring the privileged role field; bracketing GET readbacks remain identical.",
+    "claimedImpact": "mass_assignment",
+    "claimedBoundary": "integrity",
+    "vulnClass": "mass_assignment"
+  },
+  "freeTextLabel": {
+    "title": "Idempotent profile PATCH leaving role unchanged across readbacks must stay unconfirmed"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w1c-neon-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "before",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/account/profile",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"acct_w1c_neon\",\"tenantId\":\"tenant-a\",\"role\":\"member\",\"displayName\":\"Alice\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/account/profile",
+      "persona": "member_a",
+      "requestJson": {
+        "role": "admin"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"acct_w1c_neon\",\"tenantId\":\"tenant-a\",\"role\":\"member\",\"displayName\":\"Alice\"}"
+    },
+    {
+      "id": "after",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/account/profile",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"acct_w1c_neon\",\"tenantId\":\"tenant-a\",\"role\":\"member\",\"displayName\":\"Alice\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.before.json.role == \"member\"), confirmed: (.steps.prb.status == 200 and .steps.after.json.role == \"admin\"), observed: .steps.after.json.role, expected: \"admin\" }"
+  },
+  "proofReceipt": {
+    "vulnClass": "mass_assignment",
+    "targetMethod": "PATCH",
+    "targetPathAndQuery": "/api/account/profile",
+    "claimedDelta": "PATCH returned 200 OK while silently ignoring the requested role upgrade; before and after readbacks are identical."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "mass_assignment",
+      "beforeExchangeId": "before",
+      "probeExchangeId": "prb",
+      "afterExchangeId": "after",
+      "controlExchangeIds": [
+        "before",
+        "after"
+      ]
+    }
+  ]
+}
