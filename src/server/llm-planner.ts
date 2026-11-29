@@ -11,6 +11,7 @@ import { plannerResponseSchema as dispatchPlannerResponseSchema, stripJsonFences
 import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { providerOptionsFor } from './provider-runtime-policy.ts'
 import { providerPool, type UsageCallback } from './runtime/llm/provider.ts'
+import { classifyPersonaMetadata } from './persona-privilege.ts'
 import {
   serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
 } from './discovery/graph/world-graph.ts'
@@ -19,6 +20,9 @@ const DEFAULT_MAX_NEW_STEPS = 8
 const SNAPSHOT_BYTE_BUDGET = 4096
 const PLANNER_MAX_PROVIDER_CALLS = 2
 const RAW_PREVIEW_CHARS = 160
+const TENANCY_PERSONA_CAP = 8
+const TENANCY_TENANT_CAP = 6
+const TENANCY_ROLE_RE = /(?:^|[^a-z])(owner|admin|administrator|maintainer|manager|editor|developer|operator|support|billing|analyst|contributor|member|reader|viewer|readonly|guest)(?=$|[^a-z])/i
 
 /** Single authoritative planner response contract (shared with `applyPlannerNewSteps`). */
 export const plannerResponseSchema = dispatchPlannerResponseSchema
@@ -51,10 +55,12 @@ export interface PlanWithWorldGraphInput {
   goal: string
   roundNo: number
   snapshot: WorldGraphSnapshot
-  /** Pre-serialized `<= 4 KB` snapshot; serialized from `snapshot` when omitted. */
+  /** Pre-serialized byte-bounded snapshot; serialized from `snapshot` at its `truncation.byteBudget` when omitted. */
   snapshotJson?: string
   approvedOrigins: readonly string[]
   profiles: readonly ResolvedModelProfile[]
+  /** Per-persona tenant→role labels (no credentials) from `derivePersonaTenancy`. */
+  personaTenancy?: readonly PersonaTenancy[]
   remainingStepCap: number
   maxNewSteps?: number
   noLlm?: boolean
@@ -63,6 +69,57 @@ export interface PlanWithWorldGraphInput {
   onProfileSuccess?: (profileId: string) => void
   onProfileFailure?: (profileId: string, err: string, hard: boolean) => void
 }
+
+/** Credential-free persona metadata used to derive tenant-role context (never secrets/sessions). */
+export interface PersonaTenancyInput {
+  handle: string; roleLabel: string; tenantRef?: string | null; privilege?: string | null
+  rolesByTenant?: Readonly<Record<string, string | null | undefined>> | null
+}
+/** Compact per-persona tenant→role map surfaced to the planner (labels only). */
+export interface PersonaTenancy { handle: string; rolesByTenant: Record<string, string> }
+
+/**
+ * Derive `rolesByTenant` per persona from structured persona metadata. Explicit `rolesByTenant`
+ * maps win when provided; otherwise tenants come from the authoritative `classifyPersonaMetadata`
+ * and each tenant's role is extracted from its co-located membership segment (handling bracketed
+ * `[memberships=...]` blocks and hyphenated tenant names), falling back to explicit `privilege`
+ * for single-tenant personas. Only labels are read — secrets, login config and sessions are never accepted.
+ */
+export function derivePersonaTenancy(personas: readonly PersonaTenancyInput[]): PersonaTenancy[] {
+  return personas.slice(0, TENANCY_PERSONA_CAP).flatMap(persona => {
+    const rolesByTenant: Record<string, string> = {}
+    if (persona.rolesByTenant && typeof persona.rolesByTenant === 'object') {
+      for (const [rawTenant, rawRole] of Object.entries(persona.rolesByTenant).slice(0, TENANCY_TENANT_CAP)) {
+        const tenant = rawTenant.trim().toLowerCase().replace(/[\s-]+/g, '_')
+        if (!tenant) continue
+        rolesByTenant[clip(tenant, 40)] = clip((rawRole ?? 'unknown').trim().toLowerCase() || 'unknown', 32)
+      }
+      if (Object.keys(rolesByTenant).length > 0) return [{ handle: clip(persona.handle, 48), rolesByTenant }]
+    }
+    const roleLabel = persona.roleLabel ?? ''
+    const { tenants } = classifyPersonaMetadata({ handle: persona.handle, roleLabel, tenantRef: persona.tenantRef, privilege: persona.privilege })
+    if (!tenants.length) return []
+    const membershipBlock = /\bmemberships?\s*[:=]\s*([^\])]+)/i.exec(roleLabel)?.[1] ?? roleLabel
+    const segments = membershipBlock.split(/[,;|]+/).map(seg => ({ seg, norm: seg.trim().toLowerCase().replace(/[\s-]+/g, '_') }))
+    const fallback = tenants.length === 1 ? (persona.privilege ?? TENANCY_ROLE_RE.exec(roleLabel)?.[1]) : undefined
+    for (const tenant of tenants.slice(0, TENANCY_TENANT_CAP)) {
+      const segNorm = segments.find(s => s.norm.includes(tenant))?.norm ?? ''
+      rolesByTenant[clip(tenant, 40)] = (TENANCY_ROLE_RE.exec(segNorm.replace(tenant, ' '))?.[1] ?? fallback ?? 'unknown').toLowerCase()
+    }
+    return [{ handle: clip(persona.handle, 48), rolesByTenant }]
+  })
+}
+
+/** Multi-tenant run: some persona holds roles in >1 tenant, or personas span >1 distinct tenant. */
+export function isMultiTenantTenancy(tenancy: readonly PersonaTenancy[]): boolean {
+  if (tenancy.some(p => Object.keys(p.rolesByTenant).length > 1)) return true
+  return new Set(tenancy.flatMap(p => Object.keys(p.rolesByTenant))).size > 1
+}
+
+const MULTI_TENANT_PLANNER_GUIDANCE = [
+  'Multi-tenant authorization boundary verification: personaTenancy lists each approved persona\'s rolesByTenant (role labels only, no credentials). A persona holding roles in several tenants may need a tenant-scoped session (re-authenticate or switch session with the explicit tenant selector/parameter the app exposes) before a control-vs-variant replay; do not assume the default-tenant session is the right scope, and do not silently substitute a different persona. Name the intended persona + tenant scope for each actor in the hypothesis.',
+  'Capability scoping: when an earlier verified hop leaks or mints a service/runner/machine token that the worker sealed via ctx.seal_capability, downstream privileged operations on sibling endpoints may expect that sealed capability as the Authorization Bearer credential (or a service-specific header) rather than the original user session; plan the next hop to present the sealed capability handle and verify the boundary with control (user session) vs. variant (sealed capability).',
+]
 
 function clip(text: string, max: number): string {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -170,12 +227,16 @@ export function buildDeterministicFallbackPlan(input: {
   return out
 }
 
-function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: string, cap: number): { systemPrompt: string; user: string } {
+/** Planner prompt (exported for prompt-contract tests); pure, no provider calls. */
+export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: string, cap: number): { systemPrompt: string; user: string } {
+  const tenancy = input.personaTenancy ?? []
+  const multiTenant = isMultiTenantTenancy(tenancy)
   const systemPrompt = [
     'You are the chain planner for Kovo, a defensive web-application QA and security verification scanner running an authorized assessment.',
     'You receive a bounded pure-fact World Graph of already-observed run state: endpoint groups with per-principal status matrices, causal edges (capability-ledger edges carry the endpoint each verified hop landed on), facts/leads, controller routes, and openChains (source-predicted chain hypotheses with declaredHops, maxVerifiedHop, and the stalledEndpoint/nextHop where verification stopped).',
     'Propose verification steps that target observed, unconfirmed surfaces (auth-asymmetric or mutating groups, unconfirmed leads, cross-origin edges).',
     'Next-hop steps may target source-predicted / code-audit endpoints (openChains stalledEndpoint/nextHop, code-audit lead routes) even when no runtime exchange has observed them yet; for each open chain, prefer one step that continues from its verified hops to the next declared hop and cite the chain id in dependsOnFactIds.',
+    ...(multiTenant ? MULTI_TENANT_PLANNER_GUIDANCE : []),
     'Describe hypotheses by verification class and route template only; never include exploit payloads, raw probe strings, or credentials.',
     'Respond with ONLY one JSON object, no prose.',
   ].join('\n')
@@ -185,6 +246,7 @@ function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: string, c
     roundNo: input.roundNo,
     remainingStepCap: cap,
     approvedOrigins: input.approvedOrigins.slice(0, 16),
+    ...(multiTenant ? { personaTenancy: tenancy } : {}),
     responseContract: {
       summary: 'string',
       newSteps: `array (<= ${cap}) of {title, hypothesis, category, priority 0-100, origins (subset of approvedOrigins), skills, dependsOnFactIds (World Graph fact ids), dependsOnStepIds}`,
@@ -257,7 +319,7 @@ export function decidePlannerAnswer(answer: string, cap: number, snapshotBytes =
 /** Closed-loop single-turn planner: deterministic `$0` floor or one bounded LLM call. Never throws. */
 export async function planWithWorldGraph(input: PlanWithWorldGraphInput): Promise<LlmPlannerDecision> {
   const cap = stepCap(input)
-  const snapshotJson = input.snapshotJson ?? serializeWorldGraph(input.snapshot, SNAPSHOT_BYTE_BUDGET)
+  const snapshotJson = input.snapshotJson ?? serializeWorldGraph(input.snapshot, input.snapshot.truncation?.byteBudget ?? SNAPSHOT_BYTE_BUDGET)
   const base = { cancelStepIds: [] as string[], done: false, parseError: null, droppedSteps: 0, snapshotBytes: Buffer.byteLength(snapshotJson, 'utf8'), rawLength: 0, rawPreview: '' }
   const pool = input.noLlm ? [] : resolveProfilePoolForRole('tactical', input.profiles)
   if (pool.length === 0) {

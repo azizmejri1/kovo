@@ -31,6 +31,11 @@ const MAX_PARSED_HOPS = 12
 const HOP_MARKER_RE = /\bhop\s*(\d{1,2})\b/gi
 const HOP_ROUTE_RE = /(?:^|[\s(,])(?:(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+)?(\/[A-Za-z0-9_\-.~:{}[\]/]*)/i
 const DEFAULT_BYTE_BUDGET = 4096
+/**
+ * Grey-/black-box planner budget: with no mounted source there are no code routes, so endpoint
+ * groups (and their sample templates) are the planner's only map of the API surface.
+ */
+export const GREY_BOX_WORLD_GRAPH_BYTE_BUDGET = 12_288
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const LEAD_SUBKINDS: ReadonlySet<string> = new Set(['det_lead', 'code_audit_suspect', 'lead', 'invariant_hypothesis'])
 
@@ -108,13 +113,27 @@ export interface BuildWorldGraphInput extends Omit<CollectWorldGraphOptions, 'on
   chainSteps?: readonly OpenChainStepInput[]
 }
 
-/** Group key prefix: `/api/v1/<seg>`, `/api/<seg>`, or `/<seg>` (never a path parameter). */
-function groupPrefix(template: string): string {
+const API_VERSION_SEG_RE = /^v\d+$/i
+const API_NAMESPACE_SEGS: ReadonlySet<string> = new Set(['api', 'rest'])
+
+/**
+ * Group key prefix by REST resource (never a path parameter): `/{api|rest}/v<N>/<res>`,
+ * `/{api|rest}/<res>`, top-level versioned `/v<N>/<res>`, else `/<seg>`. Version/namespace
+ * segments alone never form a group, so a `/v1/*` API keeps one group per resource.
+ */
+export function groupPrefix(template: string): string {
   const segs = template.split('/').filter(Boolean)
   const isParam = (seg: string | undefined) => !seg || seg.startsWith(':') || seg.startsWith('{')
-  if (segs[0] === 'api' && /^v\d+$/i.test(segs[1] ?? '') && !isParam(segs[2])) return `/api/${segs[1]}/${segs[2]}`
-  if (segs[0] === 'api' && !isParam(segs[1])) return `/api/${segs[1]}`
+  const ns = segs[0]?.toLowerCase() ?? ''
+  if (API_NAMESPACE_SEGS.has(ns) && API_VERSION_SEG_RE.test(segs[1] ?? '') && !isParam(segs[2])) return `/${segs[0]}/${segs[1]}/${segs[2]}`
+  if (API_NAMESPACE_SEGS.has(ns) && !isParam(segs[1])) return `/${segs[0]}/${segs[1]}`
+  if (API_VERSION_SEG_RE.test(segs[0] ?? '') && !isParam(segs[1])) return `/${segs[0]}/${segs[1]}`
   return isParam(segs[0]) ? '/' : `/${segs[0]}`
+}
+
+/** Serializer byte budget for the single-turn planner: 4 KB white-box, 12 KB grey-/black-box. */
+export function worldGraphByteBudget(sourceMounted: boolean): number {
+  return sourceMounted ? DEFAULT_BYTE_BUDGET : GREY_BOX_WORLD_GRAPH_BYTE_BUDGET
 }
 
 function statusClass(status: number): WorldGraphStatusClass {
@@ -230,7 +249,9 @@ export function deriveOpenChainHypotheses(input: {
     b.declaredHops - a.declaredHops || a.id.localeCompare(b.id))
 }
 
-interface GroupAccumulator { origin: string; prefix: string; methods: Set<string>; templates: string[]; endpointCount: number; matrix: WorldGraphAuthMatrix }
+interface GroupAccumulator {
+  origin: string; prefix: string; methods: Set<string>; templates: string[]; probed: Set<string>; endpointCount: number; matrix: WorldGraphAuthMatrix
+}
 
 function buildGroups(input: BuildWorldGraphInput, inScope: (origin: string) => boolean): WorldGraphEndpointGroup[] {
   const acc = new Map<string, GroupAccumulator>()
@@ -238,7 +259,7 @@ function buildGroups(input: BuildWorldGraphInput, inScope: (origin: string) => b
     const prefix = groupPrefix(template)
     const key = `${origin} ${prefix}`
     let group = acc.get(key)
-    if (!group) acc.set(key, group = { origin, prefix, methods: new Set(), templates: [], endpointCount: 0, matrix: {} })
+    if (!group) acc.set(key, group = { origin, prefix, methods: new Set(), templates: [], probed: new Set(), endpointCount: 0, matrix: {} })
     group.methods.add(method.toUpperCase())
     if (!group.templates.includes(template)) group.templates.push(template)
     return group
@@ -249,7 +270,9 @@ function buildGroups(input: BuildWorldGraphInput, inScope: (origin: string) => b
   }
   for (const ex of input.exchanges) {
     if (!inScope(ex.origin)) continue
-    const group = touch(ex.origin, normalizeRouteTemplate(ex.pathAndQuery), ex.method)
+    const template = normalizeRouteTemplate(ex.pathAndQuery)
+    const group = touch(ex.origin, template, ex.method)
+    group.probed.add(template)
     const principal = ex.personaHandle?.trim() || 'anon'
     const cell = group.matrix[principal] ??= { '2xx': 0, '401': 0, '403': 0, other: 0 }
     cell[statusClass(ex.status)] += 1
@@ -263,8 +286,10 @@ function buildGroups(input: BuildWorldGraphInput, inScope: (origin: string) => b
     // Confirmed groups keep only a residual asymmetry weight so unconfirmed surfaces always lead.
     const priority = (authAsymmetric ? (confirmed ? 10 : 40) : 0) + (confirmed ? 0 : 25) + (mutating ? 20 : 0) +
       Math.min(10, group.endpointCount) + Math.min(5, Object.keys(group.matrix).length)
+    // Unconfirmed first, then not-yet-probed (no runtime exchange) templates, so samples point at fresh surface.
     const sampleTemplates = [...group.templates]
-      .sort((a, b) => Number(isConfirmedTemplate(group.origin, a, refs)) - Number(isConfirmedTemplate(group.origin, b, refs)) || a.localeCompare(b))
+      .sort((a, b) => Number(isConfirmedTemplate(group.origin, a, refs)) - Number(isConfirmedTemplate(group.origin, b, refs)) ||
+        Number(group.probed.has(a)) - Number(group.probed.has(b)) || a.localeCompare(b))
       .slice(0, SAMPLE_TEMPLATE_CAP)
     return {
       origin: group.origin, prefix: group.prefix, methods, sampleTemplates, endpointCount: group.endpointCount,
@@ -399,7 +424,8 @@ const OMITTED_KEY: Record<PruneList, keyof Omit<WorldGraphTruncation, 'byteBudge
 }
 
 /**
- * Deterministic UTF-8 byte-budget serializer. Ordered pruning ladder: trim sample templates →
+ * Deterministic UTF-8 byte-budget serializer. Ordered pruning ladder: trim sample templates one
+ * per group at a time, lowest-priority group first (stopping as soon as the snapshot fits) →
  * prune lowest-priority code routes / facts / edges / groups down to floors → tighten summaries →
  * prune each list to zero → drop stats. `truncation.*` counts stay exact on the serialized output.
  */
@@ -420,8 +446,18 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
     }
     return false
   }
+  // Graduated sample trimming: high-priority groups keep their multi-template samples longest.
+  const trimSamplesTo = (keep: number): boolean => {
+    for (let i = snap.groups.length - 1; i >= 0; i -= 1) {
+      const group = snap.groups[i]!
+      if (group.sampleTemplates.length <= keep) continue
+      group.sampleTemplates = group.sampleTemplates.slice(0, keep)
+      if (fits()) return true
+    }
+    return false
+  }
   const ladder: Array<() => boolean> = [
-    () => { for (const g of snap.groups) g.sampleTemplates = g.sampleTemplates.slice(0, 1); return fits() },
+    ...Array.from({ length: Math.max(0, SAMPLE_TEMPLATE_CAP - 1) }, (_, i) => () => trimSamplesTo(SAMPLE_TEMPLATE_CAP - 1 - i)),
     () => pruneTo('codeRoutes', 4),
     () => pruneTo('facts', 6),
     () => pruneTo('edges', 6),
