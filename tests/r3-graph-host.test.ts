@@ -29,6 +29,7 @@ import {
 } from '../src/server/untrusted-compute-pool.ts'
 import type { WorkerBackend } from '../src/server/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SERVER_DIR = join(REPO_ROOT, 'src', 'server')
@@ -125,7 +126,8 @@ describe('R3-H-12 static lint: no synchronous extractProgramGraph in server host
     )
 
     // Verify `exec-recon-planner.ts` routes through `extractProgramGraphInWorker` and uses async fs in `collectBoundedRepoSourceFiles`
-    const plannerSrc = readFileSync(join(SERVER_DIR, 'exec-recon-planner.ts'), 'utf8')
+    // W3-B move (scripts/path-moves.json): legacy `src/server/exec-recon-planner.ts` is a pure shim.
+    const plannerSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
     assert.equal(
       /\bextractProgramGraph\b(?!InWorker)/.test(plannerSrc),
       false,

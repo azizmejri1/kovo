@@ -13,6 +13,7 @@ import {
 } from '../src/server/oracle-invariants.ts'
 import { normalizeDiscoveryTemplate } from '../src/server/phase0-recon.ts'
 import { normalizeRouteTemplate } from '../src/server/route-template.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 
@@ -76,11 +77,12 @@ describe('Wave A #4: canonical normalizeRouteTemplate', () => {
     const phase0 = readFileSync(resolve(REPO_ROOT, 'src/server/discovery/providers/phase0-recon.ts'), 'utf8')
     // W1-D moves (scripts/path-moves.json): program-graph.ts -> discovery/graph/, route-template.ts -> core/url/ (legacy paths are pure shims).
     const graph = readFileSync(resolve(REPO_ROOT, 'src/server/discovery/graph/program-graph.ts'), 'utf8')
-    const planner = readFileSync(resolve(REPO_ROOT, 'src/server/exec-recon-planner.ts'), 'utf8')
+    // W3-B move (scripts/path-moves.json): exec-recon-planner.ts -> orchestration/planner/ (legacy path is a pure shim).
+    const planner = readFileSync(resolve(REPO_ROOT, resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
 
     assert.match(phase0, /from '\.\.\/\.\.\/core\/url\/route-template\.ts'/)
     assert.match(graph, /from '\.\.\/\.\.\/core\/url\/route-template\.ts'/)
-    assert.match(planner, /from '\.\/route-template\.ts'/)
+    assert.match(planner, /from '\.\.\/\.\.\/core\/url\/route-template\.ts'/)
 
     assert.equal(/function normalizeRouteTemplate\(/.test(phase0), false)
     assert.equal(/function normalizePathTemplate\(/.test(graph), false)
@@ -91,7 +93,7 @@ describe('Wave A #4: canonical normalizeRouteTemplate', () => {
 describe('Wave A #2b: origin fallback removal', () => {
   test('graph-coordinator and exec-recon-planner contain zero default_tenant or target.local literals', () => {
     const coordinator = readFileSync(resolve(REPO_ROOT, 'src/server/graph-coordinator.ts'), 'utf8')
-    const planner = readFileSync(resolve(REPO_ROOT, 'src/server/exec-recon-planner.ts'), 'utf8')
+    const planner = readFileSync(resolve(REPO_ROOT, resolveCanonicalPath('src/server/exec-recon-planner.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
 
     assert.equal(coordinator.includes('default_tenant'), false)
     assert.equal(coordinator.includes('target.local'), false)

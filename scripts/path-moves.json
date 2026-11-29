@@ -426,6 +426,38 @@
       "wave": "W2",
       "shimExpiresWave": "W4-D",
       "kind": "move"
+    },
+    {
+      "from": "src/server/exec-recon-planner.ts",
+      "to": "src/server/orchestration/planner/exec-recon-planner.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "6d31c736b80aad9708df2336ae189005edc2526cadde3653ca4efa5b4ea23fef"
+    },
+    {
+      "from": "src/server/exec-recon-multiorigin.ts",
+      "to": "src/server/orchestration/planner/exec-recon-multiorigin.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "69b7688c7fa2d09ff6fae624251c25b21e7c732b6b1d8019bf7a18e3f8a1aefe"
+    },
+    {
+      "from": "src/server/exec-board.ts",
+      "to": "src/server/orchestration/frontier/exec-board.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "13cc9933c183b036b7e553ef40a4972f3bc3b92d8a2fb68b139eb30244c6a6fc"
+    },
+    {
+      "from": "src/server/probe-plan.ts",
+      "to": "src/server/orchestration/frontier/probe-plan.ts",
+      "wave": "W3",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "0e1c1018e497e647d373f37baefecee34cb83019d2c56264622c9d16d628a9fb"
     }
   ]
 }
