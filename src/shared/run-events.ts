@@ -1,7 +1,7 @@
 /**
  * Versioned run-event SSE contract (`RunEventDto`, `v: 1`) shared by the host route and the UI.
  *
- * Type-only (zero runtime values) so it is safe in both bundles. It captures the contract that
+ * Pure and dependency-free (no `node:*` imports) so it is safe in both bundles. It captures the contract that
  * `GET /api/runs/:runId/events` (`src/routes/api.runs.$runId.events.ts`) streams today and that
  * the run workspace (`src/components/run/data.tsx` / `model.ts`) consumes:
  *
@@ -13,6 +13,11 @@
  * The wire row does not carry `runId` (the route is run-scoped); the UI boundary normalizes it to
  * `RunEventV1` (`runId: string | null`). `kind` is an open dotted namespace (`run.*`, `finding.*`,
  * `report.*`, `project.*`, plus exact lifecycle kinds), so payloads stay `Record<string, unknown>`.
+ *
+ * Runtime helpers: `toRunEventDtoV1` (store row -> versioned DTO, used by the storage `RunEventSink`
+ * fan-out) and `serializeRunEventFrame` (frame -> SSE text, used by the events route). The serializer
+ * always projects event payloads back to the exact `RunEventWireV1` keys, so handing it a DTO never
+ * leaks `v` / `runId` onto the wire.
  *
  * Structural parity with the store row type and the UI `RunEvent` interface is enforced at compile
  * time by `tests/golden-run-event-dto.test.ts`. Bump `RunEventDtoVersion` on any breaking change.
@@ -51,3 +56,31 @@ export type RunEventStreamFrame =
   | { type: 'keepalive' }
   | { type: 'event'; id: number; data: RunEventWireV1 }
 
+
+/** Map one run event row (store `eventsAfter` projection or freshly inserted row) to the v1 DTO. */
+export function toRunEventDtoV1(row: RunEventWireV1, runId: string | null): RunEventDtoV1 {
+  return {
+    v: 1,
+    id: row.id,
+    kind: row.kind,
+    message: row.message,
+    detail: row.detail,
+    createdAt: row.createdAt,
+    runId,
+  }
+}
+
+/** Serialize one stream frame to its exact SSE text (each frame ends with a blank line). */
+export function serializeRunEventFrame(frame: RunEventStreamFrame): string {
+  switch (frame.type) {
+    case 'retry':
+      return `retry: ${frame.retryMs}\n\n`
+    case 'keepalive':
+      return ': keepalive\n\n'
+    case 'event': {
+      const { id, kind, message, detail, createdAt } = frame.data
+      const wire: RunEventWireV1 = { id, kind, message, detail, createdAt }
+      return `id: ${frame.id}\ndata: ${JSON.stringify(wire)}\n\n`
+    }
+  }
+}

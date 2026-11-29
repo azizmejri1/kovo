@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
 import { id } from '../domain.ts'
 import { getAppRuntime } from '../server/app-runtime.ts'
 import { store } from '../server/store.ts'
+import { serializeRunEventFrame } from '../shared/run-events.ts'
 
 export function eventsResponse(request: Request, runId: string) {
   if (!id.safeParse(runId).success) return new Response('Invalid run ID.', { status: 400 })
@@ -57,7 +58,7 @@ export function eventsResponse(request: Request, runId: string) {
           while (!closed) {
             const batch = db.eventsAfter(runId, cursor, 1000)
             if (!batch.length) break
-            write(batch.map(event => `id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`).join(''))
+            write(batch.map(event => serializeRunEventFrame({ type: 'event', id: event.id, data: event })).join(''))
             if (closed) break
             cursor = batch.at(-1)!.id
             if (batch.length < 1000) break
@@ -72,7 +73,7 @@ export function eventsResponse(request: Request, runId: string) {
       const keepalive = setInterval(() => {
         if (closed) return
         flush()
-        if (!closed && Date.now() - lastWrite >= 15_000) write(': keepalive\n\n')
+        if (!closed && Date.now() - lastWrite >= 15_000) write(serializeRunEventFrame({ type: 'keepalive' }))
       }, 15_000)
       keepalive.unref?.()
       const abort = () => {
@@ -99,7 +100,7 @@ export function eventsResponse(request: Request, runId: string) {
         abort()
         return
       }
-      write('retry: 700\n\n')
+      write(serializeRunEventFrame({ type: 'retry', retryMs: 700 }))
       flush()
       if (request.signal.aborted) abort()
     },

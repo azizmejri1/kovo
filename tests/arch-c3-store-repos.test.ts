@@ -25,8 +25,8 @@ function readSource(fileName: string): string {
 
 test('arch-c3 store line budgets: store.ts <= 3,500 LOC thin facade and extracted repos populated', () => {
   const storeLines = lineCount('store.ts')
-  const sessionLines = lineCount('store-session.ts')
-  const projectsLines = lineCount('store-projects.ts')
+  const sessionLines = lineCount('storage/store-session.ts')
+  const projectsLines = lineCount('storage/store-projects.ts')
   const runsLines = lineCount('store-runs.ts')
   const findingsLines = lineCount('store-findings.ts')
   const harvestLines = lineCount('resource-harvest.ts')
@@ -41,8 +41,8 @@ test('arch-c3 store line budgets: store.ts <= 3,500 LOC thin facade and extracte
 
 test('arch-c3 store module boundaries: strictly acyclic imports across repositories and leaf helpers', () => {
   const harvestSrc = readSource('resource-harvest.ts')
-  const sessionSrc = readSource('store-session.ts')
-  const projectsSrc = readSource('store-projects.ts')
+  const sessionSrc = readSource('storage/store-session.ts')
+  const projectsSrc = readSource('storage/store-projects.ts')
   const findingsSrc = readSource('store-findings.ts')
   const runsSrc = readSource('store-runs.ts')
   const storeSrc = readSource('store.ts')
@@ -70,8 +70,8 @@ test('arch-c3 store module boundaries: strictly acyclic imports across repositor
     'store-runs.ts should only use type-only imports for sibling repositories')
 
   // store.ts wires all extracted modules.
-  assert.match(storeSrc, /from\s+['"]\.\/store-session\.ts['"]/)
-  assert.match(storeSrc, /from\s+['"]\.\/store-projects\.ts['"]/)
+  assert.match(storeSrc, /from\s+['"]\.\/storage\/store-session\.ts['"]/)
+  assert.match(storeSrc, /from\s+['"]\.\/storage\/store-projects\.ts['"]/)
   assert.match(storeSrc, /from\s+['"]\.\/store-runs\.ts['"]/)
   assert.match(storeSrc, /from\s+['"]\.\/store-findings\.ts['"]/)
   assert.match(storeSrc, /from\s+['"]\.\/resource-harvest\.ts['"]/)
