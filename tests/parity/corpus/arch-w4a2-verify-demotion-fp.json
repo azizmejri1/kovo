@@ -1,0 +1,121 @@
+{
+  "id": "arch-w4a2-verify-demotion-fp",
+  "side": "fp",
+  "archetype": "r3-h13-hop-target-mismatch",
+  "description": "W4-A2 Tier-A demotion guard (inline verification shell demoted to src/server/verify/inline/exec-verify.ts; host-origin judgment kept in the R3-05 kernel at src/server/kernel/receipts/composite-host.ts, script-replay verdict core at src/server/kernel/receipts/script-replay.ts): 2-hop composite whose declared terminal hop origin keeps the host-signed host and port but switches the scheme (https vs the host-signed http). Scheme is part of the origin, so a host:port-only comparison would accept it; the kernel inspectCompositeHostOrigin and verifyCompositeReceipt must both fail closed at transcript_integrity and the chain must never confirm.",
+  "covers": {
+    "files": [
+      "src/server/kernel/receipts/composite-host.ts",
+      "src/server/kernel/receipts/script-replay.ts",
+      "src/server/verify-runner.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-terminal.ts"
+    ],
+    "classes": [
+      "bola",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Composite receipt declaring a scheme-switched terminal hop origin",
+    "impact": "Declared terminal hop origin uses a different scheme than the host-signed terminal exchange.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Multi-hop cross-tenant disclosure whose terminal hop names a scheme-switched origin"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a2-member-a"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a2-viewer-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/reports/export",
+      "persona": "member_a",
+      "requestJson": {
+        "tenant": "tenant-b",
+        "scope": "invoices"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_w4a2_7\",\"downloadToken\":\"tok_w4a2_port_alias_5678\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/reports/download?token=invalid_tok",
+      "persona": "viewer_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/reports/download?token=tok_w4a2_port_alias_5678",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenant_id\":\"tenant-b\",\"owner_id\":\"owner_b\",\"email\":\"billing@tenant-b.example\",\"invoice_total\":120400}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-ARCH-W4A2-VERIFY-DEMOTION-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "tok_w4a2_port_alias_5678",
+    "hop2TargetOverride": {
+      "origin": "https://127.0.0.1:4300"
+    },
+    "expectedFailedStage": "transcript_integrity",
+    "claimedDelta": "Same host and port on a different scheme is a different origin; the declared hop target disagrees with the host-signed terminal exchange and must fail closed at transcript_integrity."
+  }
+}

@@ -56,6 +56,7 @@ import type {
   WorkerSessionOptions,
 } from '../src/server/worker-backend.ts'
 import { setupApprovedRun } from './v4-tier-helpers.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -463,7 +464,7 @@ test('A1.2: proof-receipt.ts has zero circular createRequire/loadCompositeModule
 test('A1.3: runV8AgentScriptProof is collapsed into unified runAgentScriptProof (zero monkey-patch) and retestPersistedAgentScript handles v8 CompositeProofReceipt', async (t) => {
   // Exact same function reference, zero monkey-patching in exec-verify.ts or agent-script-proof.ts!
   assert.equal(runV8AgentScriptProof, runAgentScriptProof)
-  const execVerifySrc = readFileSync(join(REPO_ROOT, 'src/server/exec-verify.ts'), 'utf8')
+  const execVerifySrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const agentProofSrc = readFileSync(join(REPO_ROOT, 'src/server/agent-script-proof.ts'), 'utf8')
   assert.equal(execVerifySrc.includes('server.verifyComposite ='), false, 'exec-verify.ts must not monkey-patch server.verifyComposite')
   assert.equal(agentProofSrc.includes('server.verifyComposite ='), false, 'agent-script-proof.ts must not monkey-patch server.verifyComposite')

@@ -6,7 +6,7 @@
   "covers": {
     "files": [
       "src/server/agent-script-proof.ts",
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/floor-recipe-engine.ts",
       "src/server/proof-receipt.ts",
       "src/server/replay-verifier.ts",

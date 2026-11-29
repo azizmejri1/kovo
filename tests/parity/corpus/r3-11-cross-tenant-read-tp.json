@@ -5,7 +5,7 @@
   "description": "R3-11 TP: cross_tenant_read receipt class confirms cross-tenant authorization boundary violation and binds cleanly to CWE-639 / broken-access-control (never falling through to CWE-200 / misconfig-exposure) across replay, floor receipt, evaluateClaims, and proofReceipt.",
   "covers": {
     "files": [
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/floor-recipe-engine.ts",
       "src/server/host-fact-log.ts",
       "src/server/oracle-invariants.ts",

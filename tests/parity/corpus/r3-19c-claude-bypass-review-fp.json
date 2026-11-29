@@ -6,7 +6,7 @@
   "description": "Independent-review FP: attacker persona has an opaque label and no typed tenant/privilege (resolves to unscoped_hypothesis), victim record is typed tenant-a, and the composite hop actor handle differs in case from the transcript persona so the persona-meta lookup can miss. Missing tenant metadata must fail closed and must never be treated as a distinct tenant, so no cross-tenant BOLA may confirm.",
   "covers": {
     "files": [
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/agent-script-proof.ts",
       "src/server/host-fact-log.ts"
     ],

@@ -5,7 +5,7 @@
   "description": "Independent R3-05 cross-family review guard (google-gemini/gemini-4-neon) for W2-D D5=B demotion out of src/server/exec-verify.ts: 2-hop composite whose setup hop declares an IPv6 loopback origin on a distinct port (http://[::1]:4302) while host-signed exchanges live on http://127.0.0.1:4300. Even when the terminal hop matches the host-signed origin, cross-port loopback origin spoofing on any hop must fail closed at transcript_integrity in both verifyCompositeReceipt and exec-verify inspectCompositeHostOrigin.",
   "covers": {
     "files": [
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/composite-receipt.ts",
       "src/server/composite-terminal.ts",
       "src/server/verify-claims.ts"

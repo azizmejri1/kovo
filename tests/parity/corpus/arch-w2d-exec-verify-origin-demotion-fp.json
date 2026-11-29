@@ -5,7 +5,7 @@
   "description": "W2-D D5=B demotion guard (isLoopbackOrigin + originsEquivalentForAgentProofDedupe extracted from src/server/exec-verify.ts into src/server/core/dedup/origin-policy.ts): 2-hop composite whose declared terminal hop targets a loopback hostname alias on a DISTINCT port from the host-signed terminal exchange origin. Loopback aliasing is only ever legal on the same scheme + port (D2=B), so exec-verify inspectCompositeHostOrigin and verifyCompositeReceipt must both fail closed and it must never confirm.",
   "covers": {
     "files": [
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/composite-receipt.ts",
       "src/server/composite-terminal.ts",
       "src/server/verify-claims.ts"

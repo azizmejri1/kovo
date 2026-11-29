@@ -274,7 +274,7 @@ test('deterministic posters are wired into dispatch, verification, circuit, appr
   const root = new URL('..', import.meta.url).pathname
   const source = readFileSync(resolve(root, 'src/server/execution.ts'), 'utf8')
   const workerRunnerSource = readFileSync(resolve(root, resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(root))), 'utf8')
-  const verifySource = readFileSync(resolve(root, 'src/server/exec-verify.ts'), 'utf8')
+  const verifySource = readFileSync(resolve(root, resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(root))), 'utf8')
   for (const fragment of [
     'this.postCoordinatorBrief(run, effectiveStep, boardHandle, targetOrigins)',
     'postVerificationVerdict: (run, opts) => this.postVerificationVerdict(run, opts)',

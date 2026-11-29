@@ -5,7 +5,7 @@
   "description": "R3-19c FP: multi-hop composite claim using an opaque-labeled persona ('Account 3') whose typed privilege is 'owner' on 'tenant-a' (derived into forbiddenShortcutPersonas via resolvePersonaIdentity in buildCompositeVerifyOptionsFromGrant) must fail closed on attacker_provenance and never confirm as cross-tenant BOLA on any path.",
   "covers": {
     "files": [
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/agent-script-proof.ts"
     ],
     "classes": [

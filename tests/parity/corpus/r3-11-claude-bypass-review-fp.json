@@ -6,7 +6,7 @@
   "description": "R3-11 independent review FP: member_b of tenant-b reads a record owned by its OWN tenant (tenant-b), but the receipt is mislabeled with the cross_tenant_read class and a status-only claim. Taxonomy alias resolution to CWE-639 / broken-access-control must never be sufficient for confirmation; the same-tenant read is entitled access with no authorization boundary crossed.",
   "covers": {
     "files": [
-      "src/server/exec-verify.ts"
+      "src/server/kernel/receipts/composite-host.ts"
     ],
     "classes": [
       "cross_tenant_read",

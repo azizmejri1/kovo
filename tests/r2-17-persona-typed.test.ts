@@ -562,12 +562,12 @@ test('R3-19: monotone AST ratchet enforces ZERO direct parseRoleLabel() calls ou
     'src/server/host-fact-log.ts',
     'src/server/composite-receipt.ts',
     resolveCanonicalPath('src/server/floor-recipe-engine.ts', loadRepoMoveLedger(REPO_ROOT)),
-    'src/server/exec-verify.ts',
+    resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(REPO_ROOT)),
     'src/server/agent-script-proof.ts',
   ]) {
     assert.equal(actualCounts[migrated] ?? 0, 0, `${migrated} must route through resolvePersonaIdentity (0 direct parseRoleLabel calls)`)
   }
-  assert.equal(readRepo('src/server/exec-verify.ts').includes('default_tenant'), false, 'exec-verify.ts must not collapse unknown tenants into default_tenant')
+  assert.equal(readRepo(resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(REPO_ROOT))).includes('default_tenant'), false, 'exec-verify.ts must not collapse unknown tenants into default_tenant')
 })
 
 test('R3-19: VerifyRpcServer stamps host-signed actorTenant & actorPrivilege strictly from ResolvedPersona and confirms opaque-label cross-tenant claims with 0 fallbacks', async t => {

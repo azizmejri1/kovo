@@ -538,6 +538,14 @@
       "shimExpiresWave": "W4-D",
       "kind": "move",
       "astFingerprint": "ec251f8aaca9d28a7b74cfe1fa79a1bc227761f11cb64c70d43e8cf9d4ff4b23"
+    },
+    {
+      "from": "src/server/exec-verify.ts",
+      "to": "src/server/verify/inline/exec-verify.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "178a649c05abc63bdd79645899efc5bd60874b39e84318d4c040dcc5bfa7d202"
     }
   ]
 }

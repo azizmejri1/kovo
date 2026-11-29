@@ -192,7 +192,7 @@ test('check-contract-change identifies all confirmation-kernel files and loads c
     'src/server/composite-receipt.ts',
     'src/server/composite-terminal.ts',
     'src/server/oracle-invariants.ts',
-    'src/server/exec-verify.ts',
+    'src/server/kernel/receipts/composite-host.ts',
     'src/server/v8-oracle-families.ts',
     'src/server/v8-oracle-hydrate.ts',
     'src/server/verify-support.ts',

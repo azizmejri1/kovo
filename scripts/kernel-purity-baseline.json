@@ -2,14 +2,14 @@
   "version": 1,
   "generator": "scripts/check-kernel-purity.ts",
   "totals": {
-    "disallowed-node-import": 14,
-    "external-value-import": 53,
+    "disallowed-node-import": 12,
+    "external-value-import": 30,
     "module-level-mutable-state": 98,
-    "nondeterministic-call": 38,
+    "nondeterministic-call": 29,
     "async-in-verdict-core": 0,
-    "async-in-runner": 48
+    "async-in-runner": 41
   },
-  "total": 251,
+  "total": 210,
   "files": {
     "src/server/agent-script-proof.ts": {
       "disallowed-node-import": 2,
@@ -27,12 +27,6 @@
     },
     "src/server/evidence-provenance.ts": {
       "module-level-mutable-state": 1
-    },
-    "src/server/exec-verify.ts": {
-      "disallowed-node-import": 2,
-      "external-value-import": 23,
-      "nondeterministic-call": 9,
-      "async-in-runner": 7
     },
     "src/server/host-fact-log.ts": {
       "external-value-import": 1

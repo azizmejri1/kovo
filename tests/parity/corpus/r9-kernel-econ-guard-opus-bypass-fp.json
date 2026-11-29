@@ -8,7 +8,7 @@
     "files": [
       "src/server/v8-oracle-hydrate.ts",
       "src/server/composite-receipt.ts",
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/verify-rpc.ts",
       "src/server/v8-oracle-families.ts"
     ],

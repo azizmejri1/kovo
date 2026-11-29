@@ -6,7 +6,7 @@
   "covers": {
     "files": [
       "src/server/composite-receipt.ts",
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/policy-judge.ts",
       "src/server/terminal-oracle-registry.ts",
       "src/server/verify-fix-predicate.ts",

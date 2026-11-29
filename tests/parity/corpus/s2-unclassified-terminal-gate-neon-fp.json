@@ -7,7 +7,7 @@
   "covers": {
     "files": [
       "src/server/oracle-spec.ts",
-      "src/server/exec-verify.ts"
+      "src/server/kernel/receipts/composite-host.ts"
     ],
     "classes": [
       "webhook",

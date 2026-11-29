@@ -41,6 +41,7 @@ import {
 } from './lib/kernel-move-ast.ts'
 import type { KernelMoveFilePair, KernelMoveResult } from './lib/kernel-move-ast.ts'
 import { KernelManifestError, loadKernelManifestStrict, readKernelManifestAtGitRef } from './gen-kernel-manifest.ts'
+import { loadRepoMoveLedger } from './lib/path-aliases.ts'
 
 export type ContractChangeKind = 'tunable_constant_change' | 'gate_assert_literal_change'
 
@@ -977,6 +978,15 @@ function evaluateSingleDiffParityGateCore(opts: SingleDiffParityGateOptions): Co
       }
     }
     uncoveredKernelFiles = kernelFilesTouched.filter(kf => !coveredFiles.has(kf))
+    // W4 demotion: a base-manifest file that leaves the kernel in this diff as a recorded
+    // `scripts/path-moves.json` move source (D3=A shim) can no longer be named in covers.files (those
+    // must be live manifest members), so it is bound by this commit's corpus instead — only when the
+    // candidates cover at least one live-manifest kernel file this same diff touches.
+    const bindsTouchedKernelFile = kernelFilesTouched.some(kf => headManifest.has(kf) && coveredFiles.has(kf))
+    if (uncoveredKernelFiles.length > 0 && bindsTouchedKernelFile) {
+      const moveSources = new Set(loadRepoMoveLedger(opts.rootDir).moves.map(m => m.from))
+      uncoveredKernelFiles = uncoveredKernelFiles.filter(kf => headManifest.has(kf) || !moveSources.has(kf))
+    }
   }
 
   if (uncoveredKernelFiles.length > 0) {

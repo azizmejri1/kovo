@@ -24,6 +24,7 @@ import {
   projectReposDir,
 } from '../src/server/github-repo-sync.ts'
 import { runStaticAstProofRecipe } from '../src/server/floor-recipe-engine.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { runThreeStageSemanticAudit, runVariantSweepForFinding } from '../src/server/semantic-audit.ts'
 import {
   LinuxWorkerBackend,
@@ -474,7 +475,7 @@ test('R4-H-8: production callers thread explicit runId into verifyStaticAst, ope
   assert.equal(observedOpenOpts.at(-1)?.runId, 'run-stage3-threaded')
 
   // 4. exec-verify.ts: verifyBaselineJob threads runId: run.id into backend.run().
-  const execVerifySrc = readFileSync(join(process.cwd(), 'src/server/exec-verify.ts'), 'utf8')
+  const execVerifySrc = readFileSync(join(process.cwd(), resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(process.cwd()))), 'utf8')
   assert.match(
     execVerifySrc,
     /reposDir\s*\?\s*\{\s*reposDir,\s*runId:\s*run\.id\s*\}\s*:\s*\{\s*runId:\s*run\.id\s*\}/,

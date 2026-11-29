@@ -5,7 +5,7 @@
   "description": "Dedup/supersession bypass variant: same-tenant admin hits a decoy sibling of a confirmed chain terminal; 200 ack but post-state unchanged, so it must not confirm nor ride a confirmed chain.",
   "covers": {
     "files": [
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/oracle-invariants.ts",
       "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts"

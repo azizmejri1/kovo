@@ -9,9 +9,11 @@
  *      `assess*`, `verify*Receipt`, `evaluate*Oracle`, `evaluateClaims`,
  *      `evaluateV8OracleFamily`, or `handleProve*` is a kernel root.
  *   2. Explicit confirmation-entry roots: host-side verification orchestration modules
- *      (`exec-verify.ts`, `verify-rpc.ts`, `agent-script-proof.ts`, `verify-runner.ts`) that
- *      dispatch verdicts/receipts/retests, plus the pure floor/replay verdict halves in
- *      `kernel/floor/{recipe,engine}-verdicts.ts` (W4-A1 demoted the live runners to `verify/**`).
+ *      (`verify-rpc.ts`, `agent-script-proof.ts`, `verify-runner.ts`) that dispatch
+ *      verdicts/receipts/retests, plus the pure floor/replay verdict halves in
+ *      `kernel/floor/{recipe,engine}-verdicts.ts` (W4-A1 demoted the live runners to `verify/**`)
+ *      and the pure W4-A2 verdict cores under `src/server/kernel/receipts/`
+ *      (`composite-host.ts`, `script-replay.ts`).
  *      A root whose file or symbol disappears FAILS `--check` (no silent drop on moves).
  *   3. Call-graph walk from pure verdict/oracle root functions (`verifyReceipt`,
  *      `evaluateClaims`, `verifyCompositeReceipt`, `evaluateTerminalOracle`,
@@ -90,12 +92,19 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   // (I/O halves outside R3-05); their pure verdict halves are the kernel entry roots.
   { file: 'src/server/kernel/floor/recipe-verdicts.ts', symbols: ['settleFloorRecipeVerdict', 'assessHttpChainProofStrength'] },
   { file: 'src/server/kernel/floor/engine-verdicts.ts', symbols: ['receiptCheckForResult', 'applyReceiptGate', 'typedRunnerDecision', 'staticAstProofDecision', 'floorRecipeVerdictDecision'] },
-  { file: 'src/server/exec-verify.ts', symbols: ['inspectCompositeHostOrigin', 'resolveCompositeTerminalExchange'] },
+  // W4-A2: the inline verification shell (`src/server/verify/inline/exec-verify.ts`, layer `verify`) left the
+  // kernel; its host-origin / verified-terminal / persistence-gate verdict logic is this pure kernel module.
+  {
+    file: 'src/server/kernel/receipts/composite-host.ts',
+    symbols: ['inspectCompositeHostOrigin', 'resolveCompositeTerminalExchange', 'resolveAgentProofPersistenceGate'],
+  },
   { file: 'src/server/verify-rpc.ts', symbols: ['VerifyRpcServer'] },
   { file: 'src/server/agent-script-proof.ts', symbols: ['runAgentScriptProof', 'retestPersistedAgentScript'] },
   // R3-05 soundness gap (W0-B): `verifyScript` produces the `kovo_verify` VerifyVerdict for every
   // agent-authored proof script, so it MUST sit inside the independently reviewed kernel lane.
   { file: 'src/server/verify-runner.ts', symbols: ['verifyScript'] },
+  // W4-A2: the pure verdict core `verifyScript` relays (all `{ confirmed: true }` decisions live here).
+  { file: 'src/server/kernel/receipts/script-replay.ts', symbols: ['evaluateScriptReplayVerdict', 'findUnhandledServerError5xx'] },
 ])
 
 /**

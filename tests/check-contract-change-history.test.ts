@@ -25,12 +25,12 @@ import {
   detectContractChanges,
   evaluateContractChange,
   evaluateParityGate,
-  evaluateSingleCommitParityGate,
   formatContractChangeReport,
   isConfirmationKernelFile,
   isGateOrKernelTestFile,
   loadKernelManifestFiles,
   loadParityCorpusCases,
+  readCommitRangeParitySlices,
   type ParityGateEvalResult,
 } from '../scripts/check-contract-change.ts'
 import {
@@ -352,13 +352,33 @@ function assertHistoricalParityGateRejections(
   )
 }
 
+/**
+ * Replay one historical commit against the confirmation-kernel membership in force when it landed.
+ * W4-A2 demoted `src/server/exec-verify.ts` (ledger move to `src/server/verify/inline/exec-verify.ts`; its
+ * verdict logic now lives in `src/server/kernel/receipts/composite-host.ts`), so the live manifest alone no
+ * longer protects that path; the replayed bypasses must still be judged as the kernel diffs they were.
+ */
+function evaluateHistoricalCommitParityGate(rootDir: string, ref: string): ParityGateEvalResult {
+  const tokens = spawnSync('git', ['rev-list', '--parents', '-n', '1', ref], { cwd: rootDir, encoding: 'utf8' }).stdout.trim().split(/\s+/).filter(Boolean)
+  const sha = tokens[0] ?? ref
+  const commits = readCommitRangeParitySlices(rootDir, tokens.length >= 3 ? `${sha}^1..${sha}` : `${sha}^..${sha}`)
+  return evaluateParityGate({
+    diffText: commits.map(c => c.diffText).join('\n'),
+    commitMessages: commits.map(c => c.commitMessage).join('\n'),
+    commits,
+    mode: 'strict',
+    rootDir,
+    headKernelFiles: new Set([...loadKernelManifestFiles(rootDir), 'src/server/exec-verify.ts']),
+  })
+}
+
 test('R3-04 history-replay: commits 13337ae, fafeb3c, and 8a94536 ALL FAIL the upgraded parity gate', (t) => {
   // Always run the hermetic git-repo replay so shallow/squashed clones (e.g. CI fetch-depth: 1/2)
   // verify all three historical bypasses against the live kernel manifest and corpus case.
   const hermetic = buildHermeticHistoryReplayRepo(t)
-  const hermetic13337ae = evaluateSingleCommitParityGate(hermetic.repo, hermetic.sha13337ae)
-  const hermeticFafeb3c = evaluateSingleCommitParityGate(hermetic.repo, hermetic.shaFafeb3c)
-  const hermetic8a94536 = evaluateSingleCommitParityGate(hermetic.repo, hermetic.sha8a94536)
+  const hermetic13337ae = evaluateHistoricalCommitParityGate(hermetic.repo, hermetic.sha13337ae)
+  const hermeticFafeb3c = evaluateHistoricalCommitParityGate(hermetic.repo, hermetic.shaFafeb3c)
+  const hermetic8a94536 = evaluateHistoricalCommitParityGate(hermetic.repo, hermetic.sha8a94536)
   assertHistoricalParityGateRejections('hermetic', hermetic13337ae, hermeticFafeb3c, hermetic8a94536)
 
   // When full git history is present, ALSO run live replay against the real historical commits
@@ -367,9 +387,9 @@ test('R3-04 history-replay: commits 13337ae, fafeb3c, and 8a94536 ALL FAIL the u
   const liveShas = ['13337ae', 'fafeb3c', '8a94536'] as const
   const hasLiveHistory = !forceShallow && liveShas.every(sha => hasCommitWithParents(REPO_ROOT, sha))
   if (hasLiveHistory) {
-    const live13337ae = evaluateSingleCommitParityGate(REPO_ROOT, '13337ae')
-    const liveFafeb3c = evaluateSingleCommitParityGate(REPO_ROOT, 'fafeb3c')
-    const live8a94536 = evaluateSingleCommitParityGate(REPO_ROOT, '8a94536')
+    const live13337ae = evaluateHistoricalCommitParityGate(REPO_ROOT, '13337ae')
+    const liveFafeb3c = evaluateHistoricalCommitParityGate(REPO_ROOT, 'fafeb3c')
+    const live8a94536 = evaluateHistoricalCommitParityGate(REPO_ROOT, '8a94536')
     assertHistoricalParityGateRejections('live', live13337ae, liveFafeb3c, live8a94536)
 
     for (const [name, live, synth] of [

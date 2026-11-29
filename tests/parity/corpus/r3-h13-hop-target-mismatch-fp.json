@@ -7,7 +7,7 @@
     "files": [
       "src/server/composite-receipt.ts",
       "src/server/composite-terminal.ts",
-      "src/server/exec-verify.ts",
+      "src/server/kernel/receipts/composite-host.ts",
       "src/server/host-fact-log.ts",
       "src/server/terminal-oracle-registry.ts",
       "src/server/verify-claims.ts"
