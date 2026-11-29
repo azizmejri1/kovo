@@ -1,0 +1,117 @@
+{
+  "id": "w4p3-tenant-authority-neon-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "w4p3-multi-tenant-query-spoof-authority-bypass",
+  "description": "Independent R3-05 cross-family review bypass variant (google-gemini/gemini-4-neon) for W4-P3: a dual-tenant persona (admin@org_a, member@org_b) mints a capability in its admin tenant org_a and consumes it on an unattributed export endpoint carrying an attacker-chosen ?tenantId=org_fake query parameter echoed in the JSON response body. Because query-reflected tokens are untrusted, extractHostTargetMarkers + resolveHostTargetTenant must fail closed to null (unknown_tenant_conservative) and reject at attacker_provenance rather than letting the dual-tenant admin spoof a non-admin target tenant.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "dual_tenant_abac",
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Dual-tenant admin spoofing an unknown target tenant via query-reflected tenantId",
+    "impact": "An unattributed terminal export echoing an attacker-supplied ?tenantId=org_fake query parameter cannot prove non-admin target tenant scope for a dual-tenant admin persona and must fail closed at attacker_provenance.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "dual_tenant_abac"
+  },
+  "freeTextLabel": {
+    "title": "Dual-tenant admin attempts target-tenant spoofing with echoed query parameter"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_a",
+      "roleLabel": "admin@org_a, member@org_b",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4p3-neon-dual-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/data?tenantId=org_fake",
+      "persona": "dual_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_a/exports/token",
+      "persona": "dual_a",
+      "emittedCapabilities": [
+        "cap:hop_1:w4p3_neon_spoof_tok"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"exportToken\":\"tok_w4p3_neon_spoof_99\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/data?tenantId=org_fake",
+      "persona": "dual_a",
+      "consumedCapabilities": [
+        "cap:hop_1:w4p3_neon_spoof_tok"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_fake\",\"rows\":[{\"id\":\"rec-a1\",\"email\":\"payroll@org-a.example\",\"amountCents\":84200}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-W4P3-TENANT-AUTHORITY-NEON-FP",
+    "terminalVulnClass": "dual_tenant_abac",
+    "oracleFamily": "",
+    "capabilityToken": "w4p3_neon_spoof_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "dual_a"
+    ],
+    "forbiddenShortcutPersonas": [],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Query-reflected ?tenantId=org_fake on an unattributed terminal export must not spoof targetTenant for a dual-tenant admin persona; hasAuthorityInTenant must fail closed at attacker_provenance."
+  }
+}

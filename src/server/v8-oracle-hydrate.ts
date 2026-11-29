@@ -61,7 +61,7 @@ function parseExtendedRole(raw: string | null | undefined): 'owner' | 'admin' | 
   if (!head) return null
   const norm = head.toLowerCase().replace(/[_-]+/g, ' ').trim()
   if (!norm) return null
-  if (/(?:^|\s)(?:owner|super\s*admin|superadmin|root|superuser)(?:\s|$)/.test(norm)) return 'owner'
+  if (/(?:^|\s)(?:owner|super\s*admin|superadmin|platform\s*admin|sys\s*admin|global\s*admin|root|superuser)(?:\s|$)/.test(norm)) return 'owner'
   if (/(?:^|\s)(?:admin|administrator|manager|staff|operator)(?:\s|$)/.test(norm)) return 'admin'
   const nr = normalizeRole(norm)
   if (nr === 'owner') return 'owner'
@@ -72,45 +72,88 @@ function parseExtendedRole(raw: string | null | undefined): 'owner' | 'admin' | 
   return PRIV_ROLE_WORD_RE.test(norm) ? 'admin' : 'unknown'
 }
 
-/**
- * Fail-closed privilege classifier (H-11).
- * Forbids privileged handles (`owner_*`, `admin_*`, `super_admin`, `org_admin`, `manager`, ...),
- * `owner` / `super_admin` / `manager` / unknown unrecognized roles, single-tenant `admin`,
- * dual-`admin`, and multi-tenant `admin` probing a `targetTenant` where it holds `admin`/`owner`.
- * Allows multi-tenant personas holding `admin` in one tenant and a low-privilege role in at least
- * one distinct non-admin tenant (unless `targetTenant` is one of its admin tenants).
- */
-export function isPrivilegedActorOrRole(
-  actor: string | null,
-  role: string | null,
-  actorRoleLabel?: string | null,
-  targetTenant?: string | null,
-): boolean {
-  if (actor && PRIV_HANDLE_RE.test(actor.trim())) return true
-  const rawRoleCls = parseExtendedRole(role)
-  if (rawRoleCls === 'owner' || rawRoleCls === 'unknown') return true
-  const memberships = actorRoleLabel ? parseRoleMemberships(actorRoleLabel) : []
-  if (memberships.some(m => m.role === 'owner')) return true
-  const labelHead = actorRoleLabel ? actorRoleLabel.replace(/\[[^\]]*\]/g, ' ').trim() : ''
-  if (labelHead && GLOBAL_PRIV_LABEL_RE.test(labelHead)) return true
-  if (labelHead && memberships.length === 0) {
-    const labelCls = parseExtendedRole(labelHead)
-    if (labelCls === 'owner' || labelCls === 'admin' || (labelCls === 'unknown' && rawRoleCls !== 'low')) return true
+type AuthorityClass = 'owner' | 'admin' | 'low' | 'unknown'
+interface TenantMembership { readonly cls: AuthorityClass | null; readonly role: string; readonly tenant: string | null }
+const TM_AT_RE = /^([a-z0-9_.-]{1,40})@([a-z0-9_.:-]{1,64})$/i, TM_PAREN_RE = /^([^()]*?)\s*\(([^)]{1,64})\)\s*$/, TM_PAIR_RE = /^([a-z0-9_.-]{1,40})[:@]([a-z0-9_.:-]{1,64})$/i
+const TM_EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,128}\.[a-z]{2,24}$/i, TM_TENANT_RE = /^[a-z0-9_.:-]{1,64}$/i
+const ANON_ROLE_RE = /^(?:unauth(?:enticated)?|anon(?:ymous)?|public|none)$/i
+const normalizeTargetTenant = (raw: string | null | undefined): string | null => { if (!raw) return null; let s = raw.trim(); if (!s) return null; if (s.includes('%')) { try { s = decodeURIComponent(s).trim() } catch { return null } } const n = s.toLowerCase(); return TM_TENANT_RE.test(n) ? n : null }
+const classifyExplicitRole = (raw: string | null | undefined): AuthorityClass | null => { const w = raw?.trim(); return w ? (ANON_ROLE_RE.test(w) ? 'low' : parseExtendedRole(w)) : null }
+const classifyAuthorityRole = (raw: string | null | undefined): 'owner' | 'admin' | 'low' | null => { const c = classifyExplicitRole(raw); return c === 'unknown' ? null : c }
+function parseTenantMemberships(label: string | null | undefined): TenantMembership[] {
+  const out: TenantMembership[] = [], seen = new Set<string>()
+  const push = (roleRaw: string | null, tenantRaw: string | null, keepUnknown = false): void => {
+    const cls = keepUnknown ? classifyExplicitRole(roleRaw) : classifyAuthorityRole(roleRaw), role = cls ? roleRaw!.trim().toLowerCase() : '', tenant = tenantRaw?.trim().toLowerCase() || null, key = `${cls}|${role}|${tenant}`
+    if ((cls || tenant) && !seen.has(key)) { seen.add(key); out.push({ cls, role, tenant }) }
   }
-  const hasAdmin = rawRoleCls === 'admin' || memberships.some(m => m.role === 'admin')
-  if (!hasAdmin) return false
-  const adminTenants = new Set(memberships.filter(m => m.role === 'admin' && m.tenant).map(m => m.tenant!.toLowerCase()))
-  const lowPrivTenants = new Set(
-    memberships
-      .filter(m => (m.role === 'member' || m.role === 'viewer') && m.tenant && !adminTenants.has(m.tenant.toLowerCase()))
-      .map(m => m.tenant!.toLowerCase()),
-  )
-  const distinctTenants = new Set(memberships.filter(m => m.tenant).map(m => m.tenant!.toLowerCase()))
-  if (!(distinctTenants.size >= 2 && lowPrivTenants.size >= 1)) return true
-  const normTarget = targetTenant?.trim().toLowerCase() ?? ''
-  if (normTarget && adminTenants.has(normTarget)) return true
-  return false
+  const outer = (label ?? '').replace(/\[[^\]]*\]/g, ' ').replace(/\bmemberships\s*=\s*[^\];)]+/gi, ' ')
+  for (const part of outer.split(/[,;]+/).map(p => p.trim()).filter(Boolean)) {
+    const at = TM_AT_RE.exec(part), paren = at ? null : TM_PAREN_RE.exec(part)
+    if (at) { if (!TM_EMAIL_RE.test(part) || classifyAuthorityRole(at[1])) push(at[1]!, at[2]!, true) } else if (paren) push(paren[1]!, paren[2]!, Boolean(paren[1]?.trim()))
+    else if (classifyAuthorityRole(part)) push(part, null)
+    else if (TM_TENANT_RE.test(part)) push(null, part)
+  }
+  for (const m of (label ?? '').matchAll(/\bmemberships\s*=\s*([^\];)]+)/gi)) for (const tok of (m[1] ?? '').split(',')) { const pair = TM_PAIR_RE.exec(tok.trim()); if (pair) push(pair[1]!, pair[2]!, true) }
+  return out
 }
+export type TenantAuthorityResult =
+  | { readonly authorized: true; readonly scope: 'global' | 'target_tenant' | 'unknown_tenant_conservative'; readonly role: string; readonly matchedTenant?: string }
+  | { readonly authorized: false; readonly scope: 'low_privilege' | 'non_admin_in_target_tenant'; readonly role: string; readonly targetTenant: string }
+/** Universal precision primitive 3 (W4-P3): fail-closed tenant-scoped authority check over host-resolved `targetTenant`. */
+export function hasAuthorityInTenant(
+  principal: { readonly actor?: string | null; readonly role?: string | null; readonly roleLabel?: string | null },
+  targetTenant: string | null,
+): TenantAuthorityResult {
+  const normTarget = normalizeTargetTenant(targetTenant), rawRole = principal.role?.trim() ?? '', label = principal.roleLabel?.trim() ?? ''
+  if (principal.actor?.trim() && PRIV_HANDLE_RE.test(principal.actor.trim())) return { authorized: true, scope: 'global', role: 'privileged_handle' }
+  const rawRoleCls = !rawRole ? null : ANON_ROLE_RE.test(rawRole) ? 'low' : parseExtendedRole(rawRole), labelHead = label.replace(/\[[^\]]*\]/g, ' ').trim()
+  let ms = parseTenantMemberships(label)
+  if (!ms.some(m => m.tenant) && /[@(:]/.test(rawRole)) ms = [...ms, ...parseTenantMemberships(rawRole)]
+  if (rawRoleCls === 'owner' || ms.some(m => m.cls === 'owner') || (labelHead && GLOBAL_PRIV_LABEL_RE.test(labelHead))) {
+    return normTarget && ms.some(m => m.cls === 'owner' && m.tenant === normTarget) ? { authorized: true, scope: 'target_tenant', role: 'owner', matchedTenant: normTarget } : { authorized: true, scope: 'global', role: 'owner' }
+  }
+  if (rawRoleCls === 'unknown') return { authorized: true, scope: 'global', role: rawRole.toLowerCase() || 'unknown' }
+  const unk = ms.find(m => m.cls === 'unknown'); if (unk) return { authorized: true, scope: 'global', role: unk.role || 'unknown' }
+  const labelCls = labelHead && ms.length === 0 ? parseExtendedRole(labelHead) : null
+  if (labelCls === 'owner' || labelCls === 'admin' || (labelCls === 'unknown' && rawRoleCls !== 'low')) return { authorized: true, scope: 'global', role: labelCls }
+  const tenantsWhere = (p: (m: TenantMembership) => boolean): Set<string> => new Set(ms.flatMap(m => (m.tenant && p(m) ? [m.tenant] : [])))
+  const lowRoleIn = (t: string | null): string | undefined => (t ? ms.find(m => m.cls === 'low' && m.tenant === t)?.role : undefined)
+  const elevated = ms.filter(m => m.cls === 'admin'), adminTenants = tenantsWhere(m => m.cls === 'admin')
+  if (rawRoleCls !== 'admin' && elevated.length === 0) return { authorized: false, scope: 'low_privilege', role: lowRoleIn(normTarget) || rawRole.toLowerCase() || ms.find(m => m.cls)?.role || 'none', targetTenant: normTarget ?? '' }
+  const elevatedRole = elevated[0]?.role || rawRole.toLowerCase() || 'admin', inTarget = (t: string) => ({ authorized: true as const, scope: 'target_tenant' as const, role: elevated.find(m => m.tenant === t)?.role || elevatedRole, matchedTenant: t })
+  const isMixed = !elevated.some(m => m.tenant === null) && tenantsWhere(() => true).size >= 2 && tenantsWhere(m => m.cls === 'low' && !adminTenants.has(m.tenant!)).size >= 1 && adminTenants.size >= 1
+  if (!isMixed) return normTarget && adminTenants.has(normTarget) ? inTarget(normTarget) : { authorized: true, scope: 'global', role: elevatedRole }
+  if (normTarget === null) return { authorized: true, scope: 'unknown_tenant_conservative', role: elevatedRole }
+  return adminTenants.has(normTarget) ? inTarget(normTarget) : { authorized: false, scope: 'non_admin_in_target_tenant', role: lowRoleIn(normTarget) ?? 'none', targetTenant: normTarget }
+}
+/** Legacy boolean wrapper over {@link hasAuthorityInTenant}; keeps static-profile parity with `parseRoleMemberships` when `targetTenant` is omitted. */
+export function isPrivilegedActorOrRole(actor: string | null, role: string | null, actorRoleLabel?: string | null, targetTenant?: string | null): boolean {
+  const res = hasAuthorityInTenant({ actor, role, roleLabel: actorRoleLabel }, targetTenant ?? null)
+  if (targetTenant === undefined && res.scope === 'unknown_tenant_conservative') {
+    const leg = actorRoleLabel ? parseRoleMemberships(actorRoleLabel) : [], legAdm = new Set(leg.filter(m => (m.role === 'admin' || m.role === 'owner') && m.tenant).map(m => m.tenant!.toLowerCase()))
+    if (legAdm.size >= 1 && leg.some(m => (m.role === 'member' || m.role === 'viewer') && m.tenant && !legAdm.has(m.tenant.toLowerCase()))) return false
+  }
+  return res.authorized
+}
+export const mergePersonaRoleLabel = (labels: Readonly<Record<string, string>> | undefined, a: string | null, rl?: string | null): string | null => { const reg = a ? labels?.[a] : undefined; return reg && rl && reg !== rl ? `${reg}; ${rl}` : (reg ?? rl ?? null) }
+export const collectElevatedTenants = (label: string | null | undefined): string[] => [...new Set(parseTenantMemberships(label).filter(m => (m.cls === 'owner' || m.cls === 'admin') && m.tenant).map(m => m.tenant!))]
+/** Tamper-resistant host target markers: URL path segments (never `?query`) unioned with non-query-reflected response markers. */
+export function extractHostTargetMarkers<T extends HydratableEntry>(entry: T, knownTenants: ReadonlySet<string>, entryMarkersOf?: (e: T) => ReadonlySet<string>): Set<string> {
+  const rawUrl = (entry.step.pathAndQuery ?? entry.step.route ?? '').trim(), cleanPath = rawUrl.split('?', 1)[0]!.split('#', 1)[0]!, pathMarkers = new Set<string>()
+  const addPath = (raw: string, allowUnknown: boolean): void => { let seg = raw; try { seg = decodeURIComponent(raw) } catch { /* keep */ } const n = seg.trim().toLowerCase(); if (n && (knownTenants.has(n) || (allowUnknown && !/^(?:[0-9]+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{24,}|(?:id|rec|doc|inv|usr|user|item|obj|job|exp|tok)[_-][a-z0-9]{4,})$/i.test(n)))) pathMarkers.add(n) }
+  for (const m of cleanPath.matchAll(/(?:^|\/)(?:tenants?|orgs?|organizations?|workspaces?|accounts?|merchants?)\/([a-z0-9][a-z0-9._-]{1,63})(?:\/|$)/gi)) addPath(m[1]!, true)
+  if (knownTenants.size > 0) for (const s of cleanPath.split('/')) if (s) addPath(s, false)
+  const qToks = new Set<string>(); if (rawUrl) collectUrlParamTokens(rawUrl, qToks); const lowerQ = new Set([...qToks].map(t => t.toLowerCase()))
+  const resp = new Set<string>(extractTenantMarkers(entry.step.json, entry.step.body))
+  if (resp.size === 0 && entry.step.json === undefined && typeof entry.step.body === 'string' && entry.step.body.trim() && entryMarkersOf) for (const t of entryMarkersOf(entry)) if (!lowerQ.has(t) || pathMarkers.has(t)) resp.add(t)
+  const out = new Set<string>(pathMarkers); for (const t of resp) if (!lowerQ.has(t) || pathMarkers.has(t)) out.add(t)
+  return out
+}
+export function resolveHostTargetTenant<T>(tiers: readonly (readonly (T | undefined)[])[], markersOf: (e: T) => ReadonlySet<string>): string | null {
+  const all = new Set<string>(); for (const tier of tiers) for (const e of tier) if (e) for (const t of markersOf(e)) all.add(t)
+  return all.size === 1 ? [...all][0]! : null
+}
+export const collectHostKnownTenants = <T>(labels: Readonly<Record<string, string>> | undefined, entries: Iterable<T>, tenantsOf: (e: T) => readonly string[]): ReadonlySet<string> => new Set([...Object.values(labels ?? {}).flatMap(l => parseTenantMemberships(l).flatMap(m => (m.tenant ? [m.tenant] : []))), ...[...entries].flatMap(tenantsOf)])
 
 const LOGIN_ROUTE_RE = /(?:^|\/)(?:login|signin|sign-in|authenticate)(?:\/|$)/i
 const LOGIN_TENANT_KEYS = new Set([
@@ -1466,6 +1509,7 @@ export function diagnoseRejectedTerminalControls<T extends DagEntryLike>(
 ): string[] {
   const seen = new Set<string>(), out: string[] = [], normOrig = (o: string | null | undefined) => (o ?? '').trim().replace(/\/+$/, '').toLowerCase()
   const rbFam = postMutRb ? h.normRouteFam(postMutRb.step.route ?? postMutRb.step.pathAndQuery, postMutRb.entityId) : ''
+  const termTenants = termEx ? hostAuthzDim(termEx, capIdx, undefined, true).responseTenants : new Set<string>(), termTargetTenant = termTenants.size === 1 ? [...termTenants][0]! : null // single unambiguous host-attested target tenant, else fail closed
   const onRoute = (cp: string, cf: string, ref: T | undefined, rf: string) => Boolean(ref && ((rf && cf === rf) || (cleanExactPath(cp) && cleanExactPath(cp) === cleanExactPath(ref.step.pathAndQuery ?? ref.step.route ?? '')) || h.matchesNormalizedCtrlPath(cp, ref.step.pathAndQuery ?? ref.step.route) || matchesNormalizedDotSegmentPath(cp, ref.step.pathAndQuery ?? ref.step.route)))
   for (const id of candidates) {
     if (out.length >= 3 || seen.has(id) || (termEx && id === termEx.exchangeId)) continue; seen.add(id)
@@ -1476,7 +1520,7 @@ export function diagnoseRejectedTerminalControls<T extends DagEntryLike>(
     if (nonTermExSet.has(c.exchangeId)) reasons.push('in_non_terminal_hop')
     if (c.step.arm !== 'control' && c.replayAttempt !== 'ablation_control') reasons.push(`arm=${c.step.arm} (pass arm:'control')`)
     if (!(typeof st === 'number' && (DAG_DENIED_CTRL_STATUSES.has(st) || (termAblationIds.has(c.exchangeId) && DAG_ABLATION_DENIED_STATUSES.has(st))))) reasons.push(`status=${st ?? 'null'} (need 401/403/404)`)
-    const peer = Boolean(hopCount >= 2 && hasExplicitVerifiedTermEdge && st === 403 && termEx && hasForeignTenantData && !isPrivilegedActorOrRole(cRaw, resolveEntryIdentity(c).role, c.actorRoleLabel) && h.probeTenantOf(c, capIdx) && h.probeTenantOf(c, capIdx) === h.probeTenantOf(termEx, capIdx) && cleanExactPath(cp) === cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''))
+    const peer = Boolean(hopCount >= 2 && hasExplicitVerifiedTermEdge && st === 403 && termEx && hasForeignTenantData && !hasAuthorityInTenant({ actor: cRaw, role: resolveEntryIdentity(c).role, roleLabel: c.actorRoleLabel }, termTargetTenant).authorized && h.probeTenantOf(c, capIdx) && h.probeTenantOf(c, capIdx) === h.probeTenantOf(termEx, capIdx) && cleanExactPath(cp) === cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''))
     if ((isCap && cRaw !== termRawActor && !h.isLoginCap(cRaw!, capIdx)) || (termAuthd && !(st === 401 && anon401) && (!termEx || (!h.sameCredIdentity(c, termEx, capIdx) && !peer)))) reasons.push('cred_identity_mismatch')
     else if (st === 401 && termAuthd && anon401) reasons.push('anon_401_for_authd_terminal')
     const ref = onTerm ? termEx : postMutRb, rp = ref ? (ref.step.pathAndQuery ?? ref.step.route ?? '') : ''
