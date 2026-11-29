@@ -94,6 +94,15 @@ export function patByToken(state: LabState, token: string): PatRecord | null {
   return state.pats.find((pat) => pat.token === token) ?? null
 }
 
+/** Persona that owns a credential: the session's origin, else the personal access token's holder. */
+export function credentialPersona(
+  state: LabState, pat: PatRecord | null, session: SessionRecord | null,
+): PersonaKey | undefined {
+  if (session) return session.originPersona
+  if (!pat) return undefined
+  return state.users.find((user) => user.id === pat.userId)?.personaKey
+}
+
 /** Runner credential environment derived from the bearer token. */
 export function runnerEnvFor(state: LabState, token: string): 'dev' | 'prod' | null {
   if (token === state.plan.secrets.devRunnerToken) return 'dev'

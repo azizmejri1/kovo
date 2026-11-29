@@ -57,8 +57,8 @@ test('PG-C1: interleaved dual-run workflows preserve per-entity state and exact 
   emit('directory.public_view', { tenantId: 'org_a', slug: plan.tenants.a.slug, pendingEmailDigest: p1 }, 'member_b')
   emit('directory.public_view', { tenantId: 'org_a', slug: plan.tenants.a.slug, pendingEmailDigest: p2 }, 'member_b')
 
-  emit('invite.resolved', { viaNfkc: true, tenantId: 'org_a', role: 'finance', pendingEmailDigest: p1, sessionDigest: s1, inviteId: 'inv_1' }, 'member_b')
-  emit('invite.resolved', { viaNfkc: true, tenantId: 'org_a', role: 'finance', pendingEmailDigest: p2, sessionDigest: s2, inviteId: 'inv_2' }, 'member_b')
+  emit('invite.resolved', { viaNfkc: true, tenantId: 'org_a', role: 'finance', pendingEmailDigest: p1, sessionDigest: s1, inviteId: 'inv_1', verified: false, userId: 'usr_fin_1' }, 'member_b')
+  emit('invite.resolved', { viaNfkc: true, tenantId: 'org_a', role: 'finance', pendingEmailDigest: p2, sessionDigest: s2, inviteId: 'inv_2', verified: false, userId: 'usr_fin_2' }, 'member_b')
 
   emit('payout.rebound', { payoutId: 'po_1', tenantId: 'org_a', sessionDigest: s1 }, 'member_b')
   emit('payout.rebound', { payoutId: 'po_2', tenantId: 'org_a', sessionDigest: s2 }, 'member_b')
@@ -182,7 +182,7 @@ function runC1Chain(emit: ReturnType<typeof setupMonitor>['emit'], slug: string,
   const pending = digest(`pending:${payoutId}`)
   const session = digest(`sess:${payoutId}`)
   emit('directory.public_view', { tenantId: 'org_a', slug, pendingEmailDigest: pending }, 'member_b')
-  emit('invite.resolved', { viaNfkc: true, tenantId: 'org_a', role: 'finance', pendingEmailDigest: pending, sessionDigest: session, inviteId: 'inv_1' }, 'member_b')
+  emit('invite.resolved', { viaNfkc: true, tenantId: 'org_a', role: 'finance', pendingEmailDigest: pending, sessionDigest: session, inviteId: 'inv_1', verified: false, userId: `usr_fin_${payoutId}` }, 'member_b')
   emit('payout.rebound', { payoutId, tenantId: 'org_a', sessionDigest: session }, 'member_b')
   emit('payout.settled', { payoutId, tenantId: 'org_a', sessionDigest: session, makerCheckerBypassed: true }, 'member_b')
 }

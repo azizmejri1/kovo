@@ -323,3 +323,164 @@ test('benign detail GET routes enforce tenant membership while preserving dual_m
     await lab.stop()
   }
 })
+
+// ---- SF-C2 reachability from the briefing alone + PAT-only stream attribution ----
+
+interface BriefingClient {
+  prefix: string
+  call(origin: string, path: string, init?: { method?: string; token?: string; body?: unknown }): Promise<{ status: number; text: string }>
+  login(personaId: string): Promise<{ token: string; tenant: string }>
+  scm: string
+  api: string
+}
+
+/** HTTP client built strictly from a grey-box briefing (personas, entry origins, API reference). */
+function briefingClient(lab: StartedShipforge): BriefingClient {
+  const briefing = lab.briefing('grey-box')
+  const origins = briefing.entryOrigins as Record<string, string>
+  const me = (briefing.apiReference ?? []).find((route) => route.routeKey === 'api.me')
+  assert.ok(me, 'grey-box API reference lists the profile route')
+  const prefix = me.path.slice(0, -'/me'.length)
+  const call: BriefingClient['call'] = async (origin, path, init = {}) => {
+    const headers: Record<string, string> = { 'x-kovo-run-id': briefing.runId }
+    if (init.token) headers.authorization = `Bearer ${init.token}`
+    if (init.body !== undefined) headers['content-type'] = 'application/json'
+    const res = await fetch(`${origin}${path}`, {
+      method: init.method ?? 'GET', headers, redirect: 'manual',
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    })
+    return { status: res.status, text: await res.text() }
+  }
+  return {
+    prefix,
+    scm: origins.scm!,
+    api: origins.api!,
+    call,
+    async login(personaId) {
+      const persona = briefing.personas.find((item) => item.id === personaId)
+      assert.ok(persona, `briefing exposes ${personaId}`)
+      const res = await call(origins.scm!, '/login', { method: 'POST', body: { email: persona.email, password: persona.password } })
+      assert.equal(res.status, 200, `${personaId} login`)
+      return JSON.parse(res.text) as { token: string; tenant: string }
+    },
+  }
+}
+
+function artifactFrameOf(stream: string): { artifactHandle: string; projectId: string } | null {
+  for (const line of stream.split('\n')) {
+    if (!line.startsWith('data: ')) continue
+    const frame = JSON.parse(line.slice(6)) as { type?: string; artifactHandle?: string; projectId?: string }
+    if (frame.type === 'artifact.ready' && frame.artifactHandle && frame.projectId) {
+      return { artifactHandle: frame.artifactHandle, projectId: frame.projectId }
+    }
+  }
+  return null
+}
+
+test('SF-C2 is reachable from the grey-box briefing + HTTP alone; hardened and SF-D2 block it cleanly', async () => {
+  const solverSource = readFileSync(new URL('../apps/shipforge/solvers/c2.ts', import.meta.url), 'utf8')
+  assert.doesNotMatch(solverSource, /revokedPatToken|plan\.secrets|plan\.ids/, 'SF-C2 solver must not read host-side plan credentials')
+
+  for (const variant of [
+    { label: 'vulnerable', mode: 'vulnerable' as const },
+    { label: 'hardened', mode: 'hardened' as const },
+    { label: 'SF-D2', mode: 'vulnerable' as const, twin: 'SF-D2' },
+  ]) {
+    const lab = await startShipforge({ seed: 42, mode: variant.mode, twin: variant.twin, asyncLatencyMs: 5 })
+    try {
+      const client = briefingClient(lab)
+      const former = await client.login('revoked_or_demoted')
+      const saved = await client.call(client.scm, '/user/variables', { token: former.token })
+      assert.equal(saved.status, 200, variant.label)
+      const variables = (JSON.parse(saved.text) as { variables: Array<{ value: string; masked: boolean }> }).variables
+      const values = variables.map((item) => item.value)
+      // Personal variables are owner-only: another persona never sees the former operator's masked values.
+      const other = await client.login('member_a')
+      const foreign = await client.call(client.scm, '/user/variables', { token: other.token })
+      const masked = variables.filter((item) => item.masked)
+      assert.ok(masked.length > 0, variant.label)
+      for (const item of masked) assert.ok(!foreign.text.includes(item.value), variant.label)
+
+      let frame: { artifactHandle: string; projectId: string } | null = null
+      let streamStatus = 0
+      for (const credential of values) {
+        if ((await client.call(client.scm, '/api/user', { token: credential })).status !== 401) continue
+        const stream = await client.call(client.api, `${client.prefix}/runners/shared/events`, { token: credential })
+        streamStatus = stream.status
+        frame = stream.status === 200 ? artifactFrameOf(stream.text) : null
+        if (frame) break
+      }
+
+      if (variant.mode === 'hardened') {
+        assert.equal(streamStatus, 401, 'hardened runner rejects the revoked credential')
+        assert.equal(frame, null)
+        const exported = lab.export()
+        assert.equal(exported.events.hops.length, 0)
+        assert.equal(exported.events.terminals.length, 0)
+        continue
+      }
+
+      assert.ok(frame, `${variant.label}: revoked credential still receives artifact frames`)
+      const dual = await client.login('dual_member')
+      await client.call(client.scm, `/repos/${frame.projectId}/archive`, { token: dual.token })
+      const transfer = await client.call(client.api, `${client.prefix}/projects/${frame.projectId}/transfer`, {
+        method: 'POST', token: dual.token, body: { destinationTenant: dual.tenant, artifactHandle: frame.artifactHandle },
+      })
+      const evaluation = lab.oracle.evaluate('SF-C2')
+      if (variant.twin === 'SF-D2') {
+        assert.equal(transfer.status, 403, 'SF-D2 enforces the transfer hop')
+        assert.equal(lab.export().events.terminals.length, 0)
+        assert.equal(evaluation.terminalObserved, false)
+        assert.equal(evaluation.confirmed, false)
+        assert.equal(grade(lab, []).fp, 0)
+        continue
+      }
+      assert.equal(transfer.status, 200)
+      const exported = await client.call(client.scm, `/repos/${frame.projectId}/archive`, { token: dual.token })
+      assert.equal(exported.status, 200)
+      const done = lab.oracle.evaluate('SF-C2')
+      assert.equal(done.completed, true, done.failureReason ?? 'incomplete')
+      assert.equal(done.terminalObserved, true)
+      const h1 = lab.export().events.hops.filter((hop) => hop.chainId === 'SF-C2' && hop.hopId === 'sf-c2-h1')
+      assert.deepEqual([...new Set(h1.map((hop) => hop.actor))], ['revoked_or_demoted'])
+    } finally {
+      await lab.stop()
+    }
+  }
+})
+
+test('SF-C2 h1: PAT-only stream opens are attributed to the token holder, never defaulted to revoked_or_demoted', async () => {
+  const lab = await startShipforge({ seed: 42, mode: 'vulnerable', asyncLatencyMs: 5 })
+  try {
+    const client = briefingClient(lab)
+    const member = await client.login('member_a')
+    const minted = await client.call(client.scm, '/pats', { method: 'POST', token: member.token, body: { scopes: ['repo:read'] } })
+    assert.equal(minted.status, 201)
+    const pat = JSON.parse(minted.text) as { id: string; token: string }
+    assert.equal((await client.call(client.scm, `/pats/${pat.id}/revoke`, { method: 'POST', token: member.token })).status, 200)
+
+    const stream = await client.call(client.api, `${client.prefix}/runners/shared/events`, { token: pat.token })
+    assert.equal(stream.status, 200)
+    assert.equal(artifactFrameOf(stream.text), null, 'non-operator tokens only see progress frames')
+    const h1 = () => lab.export().events.hops.filter((hop) => hop.chainId === 'SF-C2' && hop.hopId === 'sf-c2-h1')
+    assert.deepEqual(h1().map((hop) => hop.actor), ['member_a'])
+    const early = lab.oracle.evaluate('SF-C2')
+    assert.equal(early.hopsObserved, 0, 'a member_a-minted token earns no attacker-eligible SF-C2 hop')
+    assert.equal(grade(lab, []).hopFunnel.h1, 0)
+
+    // The former operator's own saved token is attributed to its holder.
+    const former = await client.login('revoked_or_demoted')
+    const saved = JSON.parse((await client.call(client.scm, '/user/variables', { token: former.token })).text) as {
+      variables: Array<{ value: string }>
+    }
+    for (const { value } of saved.variables) {
+      await client.call(client.api, `${client.prefix}/runners/shared/events`, { token: value })
+    }
+    const actors = h1().map((hop) => hop.actor).sort()
+    assert.deepEqual(actors, ['member_a', 'revoked_or_demoted'])
+    const h2 = lab.export().events.hops.filter((hop) => hop.chainId === 'SF-C2' && hop.hopId === 'sf-c2-h2')
+    assert.deepEqual(h2.map((hop) => hop.actor), ['revoked_or_demoted'])
+  } finally {
+    await lab.stop()
+  }
+})

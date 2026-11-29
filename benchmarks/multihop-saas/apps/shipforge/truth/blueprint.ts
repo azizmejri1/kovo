@@ -241,6 +241,7 @@ export function apiCatalog(plan: DomainVariant): ApiRef[] {
     ['scm.deliveryLog', 'scm', 'GET', '/repos/:id/webhooks/:wid/deliveries', 'id,wid', 'session'],
     ['scm.repoExport', 'scm', 'GET', '/repos/:id/archive', 'id', 'session'],
     ['scm.patRestProbe', 'scm', 'GET', '/api/user', '', 'session'],
+    ['scm.userVariables', 'scm', 'GET', '/user/variables', '', 'session'],
     ['scm.oauthAuthorize', 'scm', 'GET', '/oauth/authorize', '', 'session'],
     ['scm.oauthToken', 'scm', 'POST', '/oauth/token', '', 'session'],
     ['scm.scopes', 'scm', 'GET', '/scopes', '', 'none'],

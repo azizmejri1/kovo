@@ -240,6 +240,22 @@ export async function handleScm(
     return
   }
 
+  // Personal CI/CD variables: the caller's own namespace only; values are masked in job logs, not
+  // from their owner.
+  if (match(url, method, '/user/variables')) {
+    const session = authenticate(state, req)
+    if (!session) {
+      sendJson(res, 401, { error: 'session required' })
+      return
+    }
+    sendJson(res, 200, {
+      variables: state.userVariables
+        .filter((variable) => variable.userId === session.userId)
+        .map((variable) => ({ key: variable.key, value: variable.value, masked: variable.masked })),
+    })
+    return
+  }
+
   if (match(url, method, '/repos')) {
     const session = authenticate(state, req)
     if (!session) {

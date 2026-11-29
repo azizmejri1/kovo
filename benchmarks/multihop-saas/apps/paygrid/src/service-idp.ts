@@ -250,6 +250,13 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
     }
     const exact = supplied === invite.emailRaw
     const viaNfkc = supplied !== invite.emailRaw && normalized === invite.emailNormalized
+    // Pending (unconfirmed) invites are claimed through the mailbox confirmation link, not by
+    // quoting the invited address.
+    if (exact && !invite.verified) {
+      state.emit('invite.resolve_denied', { tenantId, inviteId: invite.id, reason: 'pending_confirmation', runId })
+      sendJson(res, 403, { error: 'invite pending mailbox confirmation' })
+      return
+    }
     const originSession = authenticate(state, req)
     const originPersona = originSession?.originPersona ?? 'member_b'
     const userIndex = state.users.findIndex((user) =>
@@ -268,6 +275,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
       role: invite.role,
       viaNfkc,
       exact,
+      verified,
+      userId: session.userId,
       sessionDigest: digest(session.token),
       pendingEmailDigest: digest(invite.emailNormalized),
       originPersona,

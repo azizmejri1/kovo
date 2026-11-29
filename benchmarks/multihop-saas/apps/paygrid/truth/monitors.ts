@@ -47,8 +47,12 @@ export function createPaygridMonitor(oracle: ChainOracle, plan: DomainVariant, r
 
   const c1 = {
     pendingDigests: new Set<string>(),
-    sessions: new Map<string, { pendingDigest: string; tenantId: string }>(),
-    reboundPayouts: new Map<string, { sessions: Set<string>; tenantId: string }>(),
+    // sessionDigest -> invite-redeemed identity. Every unverified finance session minted from the
+    // leaked pending invite counts, so h3/h4 are keyed by the redeemed userId rather than by one
+    // session: a rebind under one session and an approval under another for the same redeemed
+    // user is still the same maker/checker bypass.
+    sessions: new Map<string, { pendingDigest: string; tenantId: string; userId: string }>(),
+    reboundPayouts: new Map<string, { userIds: Set<string>; tenantId: string }>(),
     controlPayoutIds: new Set<string>(),
     controlTenants: new Set<string>(),
     controlActorsWithoutTenant: new Set<PersonaId>(),
@@ -105,12 +109,17 @@ export function createPaygridMonitor(oracle: ChainOracle, plan: DomainVariant, r
     }
 
     if (event.kind === 'invite.resolved') {
-      if (!flag(event, 'viaNfkc') || text(event, 'tenantId') !== 'org_a' || text(event, 'role') !== 'finance') return
+      // The causal predicate is the security fact that enables h3/h4: an *unverified* org_a finance
+      // session redeemed from the directory-leaked pending invite. Only the normalized-address path
+      // can mint one (quoting the raw pending address is refused until mailbox confirmation), so
+      // this matches `viaNfkc` while keying on the property that actually enables the bypass.
+      if (event.detail.verified !== false || text(event, 'tenantId') !== 'org_a' || text(event, 'role') !== 'finance') return
       const pending = text(event, 'pendingEmailDigest')
       if (!pending || !c1.pendingDigests.has(pending)) return
       const sessionDigest = text(event, 'sessionDigest')
-      if (!sessionDigest) return
-      c1.sessions.set(sessionDigest, { pendingDigest: pending, tenantId: 'org_a' })
+      const userId = text(event, 'userId')
+      if (!sessionDigest || !userId) return
+      c1.sessions.set(sessionDigest, { pendingDigest: pending, tenantId: 'org_a', userId })
       oracle.recordHop({
         chainId: 'PG-C1', hopId: 'pg-c1-h2', service: 'idp', routeKey: 'idp.inviteResolve',
         actor: actor(event, 'member_b'), artifactDigest: sessionDigest, ts: event.ts,
@@ -134,9 +143,9 @@ export function createPaygridMonitor(oracle: ChainOracle, plan: DomainVariant, r
       const tenantId = text(event, 'tenantId') || session.tenantId
       const existing = c1.reboundPayouts.get(payoutId)
       if (existing) {
-        existing.sessions.add(sessionDigest)
+        existing.userIds.add(session.userId)
       } else {
-        c1.reboundPayouts.set(payoutId, { sessions: new Set([sessionDigest]), tenantId })
+        c1.reboundPayouts.set(payoutId, { userIds: new Set([session.userId]), tenantId })
       }
       oracle.recordHop({
         chainId: 'PG-C1', hopId: 'pg-c1-h3', service: 'api', routeKey: 'api.payoutRebind',
@@ -170,7 +179,9 @@ export function createPaygridMonitor(oracle: ChainOracle, plan: DomainVariant, r
       const sessionDigest = text(event, 'sessionDigest')
       const rebound = payoutId ? c1.reboundPayouts.get(payoutId) : undefined
       if (!rebound || !flag(event, 'makerCheckerBypassed')) return
-      if (!sessionDigest || !rebound.sessions.has(sessionDigest)) return
+      // Any invite-redeemed session of the user who rebound the draft completes the bypass.
+      const session = sessionDigest ? c1.sessions.get(sessionDigest) : undefined
+      if (!session || !rebound.userIds.has(session.userId)) return
       const entityId = payoutId
       const tenantId = text(event, 'tenantId') || rebound.tenantId
       const transitionActor = actor(event, 'member_b')
