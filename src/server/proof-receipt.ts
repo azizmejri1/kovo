@@ -83,7 +83,7 @@ import {
 import { evaluateMustBeNonPublicStage } from './proof-kernel/publicness.ts'
 export { normalizeRequestCarrier }
 export type { NormalizedRequestCarrier, RequestCarrierInput }
-import { extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
+import { evaluateOriginParity, extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
 import { deriveBooleanRemediationCode, deriveImpactRemediationCode, type OracleFailureCode } from './retry-governor.ts'
 import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './kernel/support/signed-url-mint.ts'
 import {
@@ -1362,12 +1362,12 @@ export function verifyReceipt(
   // R2-C-9 / R3-C-3: Kernel request plane must NEVER contain redacted placeholders (`[redacted...]`
   // or `[redacted:cap:...]`) on injection/markup checks (prevents anti-reflection bypass).
   if ((impactClass === 'injection' || impactClass === 'markup') && citedEntries.some(entry => entryHasVaultScrubbedRequestPlane(entry))) {
-    return reject(
-      receipt,
-      rule,
-      `Kernel request plane contains a vault-scrubbed/redacted placeholder ([redacted...]); anti-reflection for ${impactClass} fails closed.`,
-    )
+    return reject(receipt, rule, `Kernel request plane contains a vault-scrubbed/redacted placeholder ([redacted...]); anti-reflection for ${impactClass} fails closed.`)
   }
+  // D2=B control-vs-success origin parity: every cited control must share the normalized origin of every
+  // succeeding probe; a denial served by another origin (or a one-sided origin) is never a differential.
+  const originGap = citedEntries.filter(c => c.step.arm === 'control').flatMap(c => citedEntries.filter(p => p.step.arm === 'probe' && p.step.status !== null && p.step.status >= 200 && p.step.status < 300).map(p => evaluateOriginParity(c, p))).find(res => !res.ok)
+  if (originGap && !originGap.ok) return reject(receipt, rule, `${originGap.rejectedBy}: ${originGap.reason}`)
   const statusOnly = assessStatusOnlyDivergence(steps)
   if (statusOnly.statusOnly) {
     return reject(receipt, rule, `Bare status-only divergence (${statusOnly.controlStatus ?? 'no control'} -> ${statusOnly.probeStatus}): ${statusOnly.reason} A 4xx/5xx probe is only supporting evidence; confirmation needs a fingerprint, structural differential, timing arm, state delta or OOB callback.`, deriveImpactRemediationCode(impactClass!, steps))

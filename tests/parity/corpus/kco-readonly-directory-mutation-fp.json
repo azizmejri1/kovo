@@ -1,0 +1,99 @@
+{
+  "id": "kco-readonly-directory-mutation-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kco-readonly-directory-mutation",
+  "description": "Precision pin: a mutating PATCH on an organization directory route answers 200 with a static read-only directory listing / metadata document and there is ZERO host-corroborated post-mutation readback delta. The write verb alone is not evidence of a state change, so the read-only directory/metadata guard must still reject.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Directory organization update accepted without authorization",
+    "impact": "A tenant-b member updates the quanta organization directory listing.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Organization directory listing returned for a PATCH by a non-admin member"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kco-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_denied",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/directory/orgs/quanta",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "name": "Quanta Labs"
+      }
+    },
+    {
+      "id": "prb_dir",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/directory/orgs/quanta",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"org\":\"quanta\",\"name\":\"Quanta Labs\",\"members\":[{\"id\":\"usr-1\",\"name\":\"Ada\",\"role\":\"viewer\"},{\"id\":\"usr-2\",\"name\":\"Lin\",\"role\":\"admin\"}],\"metadata\":{\"region\":\"eu\",\"plan\":\"team\"}}",
+      "requestJson": {
+        "name": "Quanta Labs"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KCO-READONLY-DIRECTORY-MUTATION-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb_dir",
+    "preChainControlIds": [
+      "ctl_denied"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "PATCH on the quanta organization directory answered with the static directory listing and metadata; no post-mutation readback shows any state change."
+  }
+}

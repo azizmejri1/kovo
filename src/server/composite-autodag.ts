@@ -7,7 +7,7 @@
 import type { CompositeProofReceipt, HostTranscriptEntry } from './composite-receipt.ts'
 import type { HostFactLog } from './host-fact-log.ts'
 import { compileCausalChainFromTranscript, isDynamicResourceIdSegment } from './causal-proof-compiler.ts'
-import { extractTenantMarkers } from './v8-oracle-families.ts'
+import { extractTenantMarkers, originsAgree } from './v8-oracle-families.ts'
 import { canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity } from './v8-oracle-hydrate.ts'
 
 export { isDynamicResourceIdSegment }
@@ -85,7 +85,6 @@ export interface ControlTargetBindingContext {
   attackerTenants: ReadonlySet<string>
 }
 
-const normOriginStr = (o: string | null | undefined): string => (o ?? '').trim().replace(/\/+$/, '').toLowerCase()
 const is2xxStatus = (st: number | null | undefined): boolean => typeof st === 'number' && st >= 200 && st < 300
 
 function extractDifferingDynamicIds(controlRawPath: string, refRawPath: string): string[] {
@@ -166,7 +165,7 @@ export function matchesBoundTerminalControl(
 ): boolean {
   const cRaw = control.step.pathAndQuery ?? control.step.route ?? ''
   const rRaw = ref.step.pathAndQuery ?? ref.step.route ?? ''
-  if (control.origin && ref.origin && normOriginStr(control.origin) !== normOriginStr(ref.origin)) return false
+  if (!originsAgree(control, ref)) return false // D2=B: cross-origin or one-sided-origin controls never bind the terminal target
   if (control.step.method.toUpperCase() !== ref.step.method.toUpperCase()) return false
   if (canonicalNonAuthQuery(cRaw) !== canonicalNonAuthQuery(rRaw)) return false
 

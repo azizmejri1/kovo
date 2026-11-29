@@ -24,11 +24,34 @@ export interface HostSignedRecord {
   actorId?: string | null; tenantId?: string | null; entityId?: string | null; body?: string; json?: unknown
   requestHeaders?: Readonly<Record<string, string>> | null; responseHeaders?: Readonly<Record<string, string>> | null
   capabilityHandle?: string | null; artifactDigest?: string | null; derivedFromCapabilityId?: string | null
+  /** Host-recorded exchange origin; control vs. variant differentials require normalized origin parity (D2=B). */ origin?: string
 }
 export interface V8OracleDecision extends ImpactAssessment { family: V8OracleFamily; primitive?: UniversalEvidencePrimitive; subRule?: string }
 interface WithVerifier { verifySignature?: SignatureVerifier }
 
 /* ─────────────────────────── Shared pure helpers ─────────────────────────── */
+
+/* ── Universal control-vs-variant origin parity (D2=B), shared by every confirmation-kernel layer. ── */
+/** Any exchange / record / step view that may carry a host origin or an absolute request URL. */
+export interface OriginBearing { readonly origin?: string | null; readonly pathAndQuery?: string | null; readonly route?: string | null; readonly step?: { readonly pathAndQuery?: string | null; readonly route?: string | null } | null }
+export type OriginParityRejection = 'control_origin_mismatch' | 'control_origin_asymmetric' | 'control_origin_unparseable' | 'control_origin_missing'
+export type OriginParityResult = { readonly ok: true; readonly origin: string | null } | { readonly ok: false; readonly rejectedBy: OriginParityRejection; readonly reason: string }
+const ABSOLUTE_URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i
+/** `scheme://lowercase-host[:non-default-port]` (WHATWG URL origin, so `http://h:80` === `http://h`) from `origin` or an absolute request URL; null when absent, `''` when unparseable. */
+export function normalizeExchangeOrigin(x: OriginBearing | null | undefined): string | null {
+  const raw = (typeof x?.origin === 'string' ? x.origin.trim() : '') || ([x?.pathAndQuery, x?.route, x?.step?.pathAndQuery, x?.step?.route].find((u): u is string => typeof u === 'string' && ABSOLUTE_URL_RE.test(u.trim()))?.trim() ?? '')
+  if (!raw) return null
+  try { const o = new URL(raw).origin; return o && o !== 'null' ? o.toLowerCase() : '' } catch { return '' }
+}
+/** Fail-closed parity: disagreeing, one-sided, or unparseable origins always reject; two origin-less synthetic views pass unless `requireOrigin`. */
+export function evaluateOriginParity(control: OriginBearing | null | undefined, variant: OriginBearing | null | undefined, opts: { readonly requireOrigin?: boolean } = {}): OriginParityResult {
+  const a = normalizeExchangeOrigin(control), b = normalizeExchangeOrigin(variant), fail = (rejectedBy: OriginParityRejection, why: string): OriginParityResult => ({ ok: false, rejectedBy, reason: `Control vs. variant origin parity failed closed: ${why}.` })
+  if (a === '' || b === '') return fail('control_origin_unparseable', 'an exchange origin is unparseable')
+  if (a === null && b === null) return opts.requireOrigin ? fail('control_origin_missing', 'host-signed exchanges carry no origin') : { ok: true, origin: null }
+  if (a === null || b === null) return fail('control_origin_asymmetric', `only one arm carries an origin (${a ?? '(missing)'} vs ${b ?? '(missing)'})`)
+  return a === b ? { ok: true, origin: a } : fail('control_origin_mismatch', `control origin ${a} differs from variant origin ${b}`)
+}
+export const originsAgree = (control: OriginBearing | null | undefined, variant: OriginBearing | null | undefined, requireOrigin = false): boolean => evaluateOriginParity(control, variant, { requireOrigin }).ok
 
 const MIN_SIG_LEN = 8
 const DEFAULT_TOL = 1e-6
@@ -410,6 +433,7 @@ function edgeBindingError(e: CausalDagEdge, from: HostSignedRecord, to: HostSign
     const abl = e.ablationControl, ablErr = checkRecord(abl, 'ablation_control', verify)
     if (ablErr) return ablErr
     if (abl!.id === from.id || abl!.id === to.id) return 'ablation_control_reuses_hop_exchange'
+    const ablOrigin = evaluateOriginParity(abl, to); if (!ablOrigin.ok) return `ablation_${ablOrigin.rejectedBy}`
     if (!isDenied(abl!.status) && abl!.status !== 404) return 'ablation_control_not_denied'
     const aRt = normRoute(abl!.route), tRt = normRoute(to.route)
     if (aRt && tRt && aRt !== tRt) return 'ablation_control_route_mismatch'
@@ -496,6 +520,7 @@ export function evaluateAccessDifferential(input: AccessDifferentialInput): Univ
   if (!isDenied(c.status)) return pDeny(P_ACCESS, 'control_not_denied')
   if (!isOk(v.status) || (input.requireMutatingVariant && isReadMethodStr(v.method))) return pDeny(P_ACCESS, 'variant_rejected')
   if (c.id === v.id) return pDeny(P_ACCESS, 'control_reuses_variant_exchange')
+  const originParity = evaluateOriginParity(c, v); if (!originParity.ok) return pDeny(P_ACCESS, originParity.rejectedBy)
   if (input.requireReadback && (!isOk(rb!.status) || rb!.id === v.id)) return pDeny(P_ACCESS, 'readback_not_accepted')
   const principal = normKey(input.principalActorId ?? input.scope?.actor.actorId), cAct = normKey(c.actorId), vAct = normKey(v.actorId)
   if (principal && ((vAct && vAct !== principal) || (cAct && cAct !== principal))) return pDeny(P_ACCESS, 'actor_record_mismatch')
@@ -553,6 +578,7 @@ function checkConservationWindow(input: Pick<StateDeltaConservationInput, 'basel
   if (!isOk(b.status)) return 'baseline_readback_failed'
   if (!isOk(f.status)) return 'final_readback_failed'
   if (b.id === f.id) return 'baseline_and_final_same_exchange'
+  const windowOrigin = evaluateOriginParity(b, f); if (!windowOrigin.ok) return `baseline_final_${windowOrigin.rejectedBy}`
   if (b.method && !/^(?:GET|HEAD)$/i.test(normStr(b.method))) return 'baseline_readback_not_read'
   if (f.method && !/^(?:GET|HEAD)$/i.test(normStr(f.method))) return 'final_readback_not_read'
   const bRoute = normRoute(b.route), fRoute = normRoute(f.route); if (bRoute && fRoute && bRoute !== fRoute) return 'baseline_and_final_route_mismatch'
@@ -628,6 +654,7 @@ function wireControlError(input: WireFramingCacheDifferentialInput): string | nu
 function wireBindingError(input: WireFramingCacheDifferentialInput): string | null {
   const c = input.control, v = input.variant, p = input.prime
   if (c.id === v.id || (p && (p.id === c.id || p.id === v.id))) return 'wire_differential_reuses_exchange_id'
+  const wireOrigin = [evaluateOriginParity(c, v), ...(p ? [evaluateOriginParity(p, v)] : [])].find(res => !res.ok); if (wireOrigin && !wireOrigin.ok) return wireOrigin.rejectedBy
   const cMeth = normKey(c.method), vMeth = normKey(v.method); if (cMeth && vMeth && cMeth !== vMeth) return 'control_and_variant_method_mismatch'
   const cAct = normKey(c.actorId), vAct = normKey(v.actorId); if (input.bindActor && cAct !== vAct && (cAct || vAct)) return 'control_and_variant_actor_mismatch'
   const cRt = normRoute(c.route), vRt = normRoute(v.route); if (input.property !== 'path_normalization' && cRt && vRt && cRt !== vRt) return 'control_and_variant_route_mismatch'
@@ -1000,7 +1027,7 @@ type GuardChronoEntry = HydratableEntry & { origin?: string; cleanSession?: bool
 const finiteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isChronoBefore = (a: GuardChronoEntry, b: GuardChronoEntry): boolean => finiteNum(a.timestampMs) && finiteNum(b.timestampMs) && (a.timestampMs < b.timestampMs || (a.timestampMs === b.timestampMs && finiteNum(a.seq) && finiteNum(b.seq) && a.seq < b.seq))
 export const compareChronoAsc = (a: GuardChronoEntry, b: GuardChronoEntry): number => ((finiteNum(a.timestampMs) ? a.timestampMs : Number.MAX_SAFE_INTEGER) - (finiteNum(b.timestampMs) ? b.timestampMs : Number.MAX_SAFE_INTEGER)) || ((finiteNum(a.seq) ? a.seq : Number.MAX_SAFE_INTEGER) - (finiteNum(b.seq) ? b.seq : Number.MAX_SAFE_INTEGER))
-const originsCompatible = (a?: string, b?: string): boolean => { const na = normKey(a).replace(/\/+$/, ''), nb = normKey(b).replace(/\/+$/, ''); return !na || !nb || na === nb }
+const originsCompatible = (a?: string, b?: string): boolean => evaluateOriginParity({ origin: a }, { origin: b }).ok
 const isCleanDeniedControl = (c: GuardChronoEntry): boolean => c.cleanSession === true && (c.step.arm === 'control' || c.replayAttempt === 'ablation_control') && ABLATION_DENIED_STATUSES.has(c.step.status ?? 0)
 function hasPrivilegeMutationPayloadKey(node: unknown, depth = 0): boolean {
   if (depth > 2 || !node || typeof node !== 'object') return false

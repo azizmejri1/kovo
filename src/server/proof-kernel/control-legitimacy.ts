@@ -18,10 +18,13 @@ import type { OracleControlContract, OracleSpec, V8OracleFamilyId } from '../ora
 import type { WireCredentialProvenance } from '../host-fact-log.ts'
 import type { ImpactStep, RoleName } from '../oracle-invariants.ts'
 import type { HydratableEntry, HydratableTranscriptIndex } from '../v8-oracle-hydrate.ts'
+import { evaluateOriginParity } from '../v8-oracle-families.ts'
 import { AUTH_BYPASS_PARAM_KEY_RE, AUTH_OR_BYPASS_HEADER_RE, normalizeRequestCarrier } from './reflection.ts'
 
 export interface ControlLegitimacyExchange {
   readonly id: string
+  /** Host-recorded origin of this exchange (control vs. probe origin parity, D2=B). */
+  readonly origin?: string | null
   readonly method?: string | null
   readonly route?: string | null
   readonly pathAndQuery?: string | null
@@ -203,6 +206,7 @@ function is2xxStatus(status: number | null | undefined): boolean {
 /** Convert a host transcript entry (`ReceiptTranscriptEntry` / `HostSignedTranscriptEntry`) into a `ControlLegitimacyExchange`. */
 export function transcriptEntryToControlExchange(entry: {
   exchangeId: string
+  origin?: string | null
   sessionId?: string | null
   consumedCapabilityId?: string | null
   consumedCapabilities?: readonly string[]
@@ -223,6 +227,7 @@ export function transcriptEntryToControlExchange(entry: {
 }): ControlLegitimacyExchange {
   return {
     id: entry.exchangeId,
+    ...(entry.origin ? { origin: entry.origin } : {}),
     method: entry.step.method,
     route: entry.step.route ?? entry.step.pathAndQuery ?? null,
     pathAndQuery: entry.step.pathAndQuery ?? entry.step.route ?? null,
@@ -247,6 +252,7 @@ export function transcriptEntryToControlExchange(entry: {
 export function impactStepToControlExchange(
   step: {
     id: string
+    origin?: string
     method: string
     route?: string
     pathAndQuery?: string
@@ -262,6 +268,7 @@ export function impactStepToControlExchange(
 ): ControlLegitimacyExchange {
   return {
     id: step.id,
+    ...(step.origin ? { origin: step.origin } : {}),
     method: step.method,
     route: step.route ?? step.pathAndQuery ?? null,
     pathAndQuery: step.pathAndQuery ?? step.route ?? null,
@@ -707,6 +714,21 @@ export function assertLegitimateControl(input: ControlLegitimacyInput): ControlL
     }
   }
 
+  // 0. Control vs. probe origin parity (D2=B): a denial served by a different origin proves nothing about the probe's origin.
+  if (input.probe) {
+    const parity = evaluateOriginParity(input.control, input.probe)
+    if (!parity.ok) {
+      return {
+        ok: false,
+        executed: true,
+        specId: input.spec.id,
+        contractRole: contract.role,
+        rejectedBy: parity.rejectedBy,
+        reason: parity.reason,
+      }
+    }
+  }
+
   // 1. Self-sabotaged control check (applies across ALL denied-control specs, tailored by contract.role).
   const sabotageErr = checkControlSelfSabotage(input.control, input.probe, contract, input.boundaryClass)
   if (sabotageErr) {
@@ -780,6 +802,7 @@ function hydratableEntryToImpactStep(e: HydratableEntry): ImpactStep {
   const arm: ImpactStep['arm'] = rawArm === 'control' || rawArm === 'probe' || rawArm === 'setup' || rawArm === 'cleanup' ? rawArm : 'probe'
   return {
     id: e.exchangeId,
+    ...(e.origin ? { origin: e.origin } : {}),
     arm,
     method: e.step.method,
     route: e.step.route,

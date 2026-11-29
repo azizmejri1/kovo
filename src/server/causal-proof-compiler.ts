@@ -21,7 +21,7 @@ import type {
 } from './composite-receipt.ts'
 import { HostFactLog, type HostExchangeFact } from './host-fact-log.ts'
 import { isReadMethod, parseRoleMemberships, ROLE_RANK, routeFamily, stepReadsState } from './oracle-invariants.ts'
-import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, type V8OracleFamily } from './v8-oracle-families.ts'
+import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
 import { buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
 
 const CAP_HANDLE_RE = /^cap:[A-Za-z0-9._:-]{1,180}$/
@@ -123,16 +123,23 @@ const DIRECTORY_MARKER_KEYS = new Set([
   'org', 'orgs', 'metadata', 'profile', 'docs', 'documents', 'folders', 'files', 'items', 'workspaces',
   'workspace', 'projects', 'teams', 'groups', 'folder',
 ])
+/** Keys whose object/array value makes a payload a directory LISTING or metadata document (not a single-entity write acknowledgement). */
+const DIRECTORY_LISTING_KEYS: ReadonlySet<string> = new Set(['members', 'roster', 'directory', 'users', 'orgs', 'organizations', 'teams', 'groups', 'workspaces', 'projects', 'docs', 'documents', 'folders', 'files', 'items', 'metadata', 'profile'])
 const SENSITIVE_PAYLOAD_KEY_RE =
   /secret|passw|private|credential|api_?key|vault|audit|ledger|balance|amount|payout|settlement|token|signing|canary|ssn|card|iban/i
 
 /**
- * True when a read-only GET terminal exchange is a directory/roster/member/metadata listing
- * (never sufficient alone to confirm `privilege_escalation`, `bfla`, or cross-tenant reads
- * without private payload content, mutation + readback, or a verified v8 oracle family).
+ * True when a terminal exchange only exposes a directory/roster/member/metadata listing (never
+ * sufficient alone to confirm `privilege_escalation`, `bfla`, or cross-tenant reads without private
+ * payload content, mutation + readback, or a verified v8 oracle family). A mutating `PATCH`/`POST`/`PUT`
+ * whose response is a static directory listing / metadata document counts too unless a host-corroborated
+ * post-mutation readback delta exists: the write verb alone is not evidence of a state change (a
+ * single-entity write acknowledgement is not a listing and keeps its existing treatment).
  */
-export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry | undefined): boolean {
-  if (!termEx || !stepReadsState(termEx.step)) return false
+export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry | undefined, postMutationDeltaCorroborated = false): boolean {
+  if (!termEx) return false
+  const mutatingVerb = /^(?:PATCH|POST|PUT)$/i.test(termEx.step.method.trim())
+  if (!stepReadsState(termEx.step) && (!mutatingVerb || postMutationDeltaCorroborated)) return false
   const cleanPath = cleanExactPath(termEx.step.route ?? termEx.step.pathAndQuery)
   if (cleanPath && PRIVILEGED_SENSITIVE_PATH_RE.test(cleanPath)) return false
   const isDirPath = Boolean(cleanPath && READONLY_DIRECTORY_PATH_RE.test(cleanPath))
@@ -140,8 +147,9 @@ export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry 
   if (parsed === undefined && typeof termEx.step.body === 'string' && /^[\[{]/.test(termEx.step.body.trim())) {
     try { parsed = JSON.parse(termEx.step.body) } catch { parsed = undefined }
   }
-  if (!parsed || typeof parsed !== 'object') return isDirPath
+  if (!parsed || typeof parsed !== 'object') return isDirPath && !mutatingVerb
   let hasDirMarker = false
+  let hasListing = false
   let allAllowed = true
   let visited = 0
   const walk = (node: unknown, depth: number): void => {
@@ -152,11 +160,12 @@ export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry 
       const lk = k.toLowerCase()
       if (SENSITIVE_PAYLOAD_KEY_RE.test(lk) || !DIRECTORY_KEY_ALLOWLIST.has(lk)) { allAllowed = false; return }
       if (DIRECTORY_MARKER_KEYS.has(lk)) hasDirMarker = true
+      if (DIRECTORY_LISTING_KEYS.has(lk) && v && typeof v === 'object') hasListing = true
       if (v && typeof v === 'object') walk(v, depth + 1)
     }
   }
   walk(parsed, 0)
-  return allAllowed && (hasDirMarker || isDirPath)
+  return allAllowed && (mutatingVerb && !stepReadsState(termEx.step) ? hasListing : (hasDirMarker || isDirPath))
 }
 
 const TENANT_TEXT_KEY_RE = /^(?:tenant|tenant_id|tenantid|org|org_id|orgid|organization|organization_id|workspace|workspace_id|owner_tenant|owner_tenant_id|merchant_id)$/i
@@ -396,7 +405,7 @@ export function deriveHostDualTenantRawInput(
   const xfer = (termEx && !stepReadsState(termEx.step) ? termEx : [...upstreamExecs].reverse().find(u => !stepReadsState(u.step)))
   const rb = postRbs.find(r => !xfer || (r.exchangeId !== xfer.exchangeId && r.timestampMs! >= xfer.timestampMs!))
     ?? (termEx && xfer && termEx.exchangeId !== xfer.exchangeId && stepReadsState(termEx.step) && termEx.timestampMs! >= xfer.timestampMs! ? termEx : undefined)
-  const srcCtrl = xfer ? preCtrls.find(c => { const t = dimOf(c).personaTenant; return Boolean(t && lowTenants.has(t) && c.timestampMs! <= xfer.timestampMs!) }) : undefined
+  const srcCtrl = xfer ? preCtrls.find(c => { const t = dimOf(c).personaTenant; return Boolean(t && lowTenants.has(t) && c.timestampMs! <= xfer.timestampMs! && originsAgree(c, xfer)) }) : undefined
   if (xfer && rb && srcCtrl) {
     const ownerTenant = findOwnerTenantField(rb.step.json)
     const srcT = dimOf(srcCtrl).personaTenant
@@ -411,7 +420,7 @@ export function deriveHostDualTenantRawInput(
     const bledMarkers = dimOf(termEx, true).responseTenants
     const foreignTarget = [...bledMarkers].find(t => !adminTenants.has(t))
     const br = normRt(termEx)
-    const ctrl = br ? preCtrls.find(c => { const cr = normRt(c); return Boolean(cr && cr === br) }) : undefined
+    const ctrl = br ? preCtrls.find(c => { const cr = normRt(c); return Boolean(cr && cr === br && originsAgree(c, termEx)) }) : undefined // D2=B: the baseline denial must hit the bled exchange's origin
     const prime = foreignTarget ? upstreamExecs.find(u => {
       if (u.timestampMs! > termEx.timestampMs!) return false
       const d = dimOf(u)
@@ -694,7 +703,7 @@ function findMutatingStateTransitionEdge(
     if (pairHopExIds.has(ab.exchangeId) || (!preChainCtrlIds?.has(ab.exchangeId) && allHopExIds.has(ab.exchangeId))) return false
     if (ab.cleanSession !== true) return false
     if (ab.arm !== 'control' && ab.replayAttempt !== 'ablation_control') return false
-    if (ab.status == null || !ABLATION_DENIED_STATUSES.has(ab.status)) return false
+    if (ab.status == null || !ABLATION_DENIED_STATUSES.has(ab.status) || !originsAgree(ab, pair.t)) return false
     const abAct = ab.actor?.trim().toLowerCase() ?? ''
     if (abAct.startsWith('cap:') && abAct !== pair.t.actor?.trim().toLowerCase()) return false
     const abLineage = factActorLineage(ab, factLog)

@@ -44,6 +44,7 @@ import {
   evaluateMustBeNonPublicStage,
   type PublicnessAssessment,
 } from './proof-kernel/publicness.ts'
+import { evaluateOriginParity } from './v8-oracle-families.ts'
 import {
   BOOLEAN_VOLATILE_HEADERS as booleanVolatileHeaders,
   assessBooleanDifferential,
@@ -454,12 +455,11 @@ export interface ImpactStep {
   durationMs?: number
   /** HostFactLog monotonic sequence number for cited-window completeness checks (`R4-C-4`). */
   seq?: number
-  /**
-   * Evidence role the recipe asked this exchange to fill (`benign_baseline`, `tautology`,
-   * `contradiction`, `denied_control`, ...). Optional: the shared oracles infer what they can
-   * from arm/status/shape, and use the role only to pair the status-differential triangle.
-   */
+  /** Evidence role the recipe asked this exchange to fill (`benign_baseline`, `tautology`, `contradiction`, `denied_control`, ...).
+   *  Optional: the shared oracles infer what they can from arm/status/shape, and use the role only to pair the status-differential triangle. */
   evidenceRole?: string
+  /** Host-recorded exchange origin; control vs. probe differentials require normalized origin parity (D2=B). */
+  origin?: string
 }
 
 /**
@@ -1488,9 +1488,9 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     changedFields: [] as string[],
     disclosureFields: [] as string[],
   }
-  if (!probe) {
-    return { required: true, satisfied: false, reason: 'Authorization claim has no probe step to assess.', evidence: base }
-  }
+  if (!probe) return { required: true, satisfied: false, reason: 'Authorization claim has no probe step to assess.', evidence: base }
+  const originGap = controls.map(control => evaluateOriginParity(control, probe)).find(res => !res.ok) // D2=B: a cross-origin control is never a differential for this probe
+  if (originGap && !originGap.ok) return { required: true, satisfied: false, reason: `${originGap.rejectedBy}: ${originGap.reason}`, evidence: base }
   const probeRank = roleRank(probe.actor.role)
   const resourceTenant = input.resourceTenant?.toLowerCase() ?? null
   // A successful same-route read by an actor in *another* tenant binds the resource to that tenant.

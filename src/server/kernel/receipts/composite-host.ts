@@ -18,6 +18,7 @@ import type { CompositeProofReceipt, CompositeReceiptVerification } from '../../
 import { resolveCompositeTerminalExchange as resolveCanonicalCompositeTerminalExchange } from '../../composite-terminal.ts'
 import { evaluateProofPromotion, resolveProofChainShape, type VerifiedProofTerminal } from '../../oracle-spec.ts'
 import type { ProofReceipt } from '../../proof-receipt.ts'
+import { normalizeExchangeOrigin } from '../../v8-oracle-families.ts'
 
 /** Host-recorded exchange view derived strictly from signed host transcripts / broker exchanges. */
 export interface HostRecordedExchangeView {
@@ -44,18 +45,11 @@ export function normalizeMethodToken(raw: unknown): string | null {
 }
 
 /**
- * Origin comparison key (scheme + host + port, lowercase). Same semantics as `normalizeOrigin` in
- * `src/server/core/dedup/finding-fingerprint.ts`; kept local so this verdict core imports only kernel modules.
+ * Origin comparison key (scheme + host + non-default port, lowercase) via the shared confirmation-kernel
+ * origin-parity primitive; an unparseable origin keys to `''` (never equal to a valid origin).
  */
 function signedOriginKey(origin: string): string {
-  const trimmed = origin.trim().toLowerCase()
-  if (!trimmed) return ''
-  try {
-    const parsed = new URL(trimmed).origin.toLowerCase()
-    return parsed === 'null' ? '' : parsed
-  } catch {
-    return trimmed.replace(/\/+$/, '')
-  }
+  return normalizeExchangeOrigin({ origin }) ?? ''
 }
 
 export function resolveCompositeTerminalExchange(
@@ -68,7 +62,11 @@ export function resolveCompositeTerminalExchange(
 /**
  * R3-H-15: Derive a composite receipt's authoritative origin strictly from the terminal exchange's
  * host-signed `origin` in the transcript, rejecting any hop whose declared origin disagrees with
- * its cited host-signed exchanges.
+ * its cited host-signed exchanges. D2=B: EVERY cited exchange on a non-terminal hop (controls included)
+ * must agree with the hop's declared origin — a mixed-origin hop such as a cross-origin denied control
+ * beside a succeeding probe never passes via a single matching exchange. Terminal-hop control-vs-probe
+ * origin parity is enforced on the verdict path (`verifyHopTargetsAgainstExchanges` and terminal-control
+ * selection in `composite-receipt.ts`) before any composite reaches this persistence gate.
  */
 export function inspectCompositeHostOrigin(
   receipt: CompositeProofReceipt,
@@ -98,9 +96,10 @@ export function inspectCompositeHostOrigin(
     if (!declaredHopOrigin || !hop.exchangeIds.length) continue
     const cited = hop.exchangeIds
       .map(id => exchangeById.get(id))
-      .filter((ex): ex is HostRecordedExchangeView => Boolean(ex && ex.origin.trim()))
+      .filter((ex): ex is HostRecordedExchangeView => Boolean(ex))
+    const withOrigin = cited.filter(ex => ex.origin.trim())
     const normalizedDeclared = signedOriginKey(declaredHopOrigin)
-    if (cited.length > 0 && (!normalizedDeclared || !cited.some(ex => signedOriginKey(ex.origin) === normalizedDeclared))) {
+    if (withOrigin.length > 0 && (!normalizedDeclared || withOrigin.length !== cited.length || !withOrigin.every(ex => signedOriginKey(ex.origin) === normalizedDeclared))) {
       return {
         ok: false,
         reason: `CompositeProofReceipt hop "${hop.hopId}" declared origin "${declaredHopOrigin}" disagrees with its cited host-signed exchanges.`,

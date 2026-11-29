@@ -1,0 +1,110 @@
+{
+  "id": "kco-control-origin-asymmetric-missing-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kco-asymmetric-control-origin",
+  "description": "Soundness pin (D2=B fail-closed): the denied control carries NO host origin while the succeeding probe carries one. Previously every origin comparison failed open on a missing side; a one-sided origin must now always reject the control-vs-variant differential.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/proof-kernel/control-legitimacy.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/kernel/receipts/composite-host.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Directory organization update accepted without authorization",
+    "impact": "A tenant-b member updates the quanta organization directory record.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Organization directory record updated by a non-admin member"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kco-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_noorigin",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/directory/orgs/quanta",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "originOverride": "",
+      "requestJson": {
+        "status": "active"
+      }
+    },
+    {
+      "id": "prb_edge",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/directory/orgs/quanta",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"quanta\",\"tenant\":\"quanta\",\"role\":\"owner\",\"status\":\"active\"}",
+      "requestJson": {
+        "status": "active"
+      }
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "broken_access_control",
+    "claimedDelta": "PATCH on the quanta organization directory record succeeded for a tenant-b member while the control was denied.",
+    "targetMethod": "PATCH",
+    "targetPathAndQuery": "/v1/directory/orgs/quanta"
+  },
+  "composite": {
+    "chainId": "PARITY-KCO-ASYMMETRIC-ORIGIN-CONTROL-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb_edge",
+    "preChainControlIds": [
+      "ctl_noorigin"
+    ],
+    "claimedDelta": "PATCH on the quanta organization directory record succeeded for a tenant-b member; the denied control has no host origin, so origin parity cannot be established."
+  }
+}
