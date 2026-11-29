@@ -1161,8 +1161,8 @@ test('Check 5: R4-H-3 / R3-08 — security primitives are never unwired and are 
     { file: 'src/server/runtime/sandbox/untrusted-compute-pool.ts', symbol: 'synthesizeInvariantsInWorker' },
     { file: 'src/server/runtime/sandbox/untrusted-compute-pool.ts', symbol: 'searchRepoInWorker' },
     { file: 'src/server/proof-receipt.ts', symbol: 'verifyHostExpressionProbe' },
-    { file: 'src/server/verify-support.ts', symbol: 'computeWorkerVisibleBodyDigest' },
-    { file: 'src/server/verify-support.ts', symbol: 'assessSignedUrlMintDifferential' },
+    { file: 'src/server/kernel/support/structural-diff.ts', symbol: 'computeWorkerVisibleBodyDigest' },
+    { file: 'src/server/kernel/support/signed-url-mint.ts', symbol: 'assessSignedUrlMintDifferential' },
   ]
   const requiredSymbolNames = new Set(REQUIRED_PRODUCTION_REACHABLE.map(r => r.symbol))
 
@@ -1214,7 +1214,7 @@ test('Check 5: R4-H-3 / R3-08 — security primitives are never unwired and are 
   )
 
   // 5d) AST call lock-in: verify-rpc.ts must call buildPersonaSecretNeedles and must not call duplicate personaSecrets.
-  const verifyRpcPath = join(REPO_ROOT, 'src/server/verify-rpc.ts')
+  const verifyRpcPath = join(REPO_ROOT, resolveCanonicalPath('src/server/verify-rpc.ts', loadRepoMoveLedger(REPO_ROOT)))
   const verifyRpcSf = ts.createSourceFile(verifyRpcPath, readFileSync(verifyRpcPath, 'utf8'), ts.ScriptTarget.Latest, true)
   const verifyRpcAst = collectAstCallsAndProps(verifyRpcSf, verifyRpcSf)
   assert.ok(verifyRpcAst.callees.has('buildPersonaSecretNeedles'), 'src/server/verify-rpc.ts must call buildPersonaSecretNeedles')

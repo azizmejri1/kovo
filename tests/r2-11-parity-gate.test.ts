@@ -195,7 +195,9 @@ test('check-contract-change identifies all confirmation-kernel files and loads c
     'src/server/kernel/receipts/composite-host.ts',
     'src/server/v8-oracle-families.ts',
     'src/server/v8-oracle-hydrate.ts',
-    'src/server/verify-support.ts',
+    'src/server/kernel/support/structural-diff.ts',
+    'src/server/kernel/support/signed-url-mint.ts',
+    'src/server/kernel/receipts/composite-script.ts',
   ]
   for (const f of kernelFiles) {
     assert.equal(isConfirmationKernelFile(f), true, `expected ${f} to match confirmation-kernel classifier`)
@@ -208,6 +210,15 @@ test('check-contract-change identifies all confirmation-kernel files and loads c
     'src/server/verify/replay/replay-verifier.ts',
     'src/server/verify/floor/floor-recipes.ts',
     'src/server/verify/floor/floor-recipe-engine.ts',
+    // W4-A3: the remaining verify I/O runners and their D3=A shims.
+    'src/server/verify-rpc.ts',
+    'src/server/verify-support.ts',
+    'src/server/verify-runner.ts',
+    'src/server/agent-script-proof.ts',
+    'src/server/verify/rpc/verify-rpc.ts',
+    'src/server/verify/script/verify-support.ts',
+    'src/server/verify/script/verify-runner.ts',
+    'src/server/verify/script/agent-script-proof.ts',
   ]) {
     assert.equal(isConfirmationKernelFile(f), false, `expected demoted runner ${f} outside the confirmation kernel`)
   }

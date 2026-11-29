@@ -5,7 +5,7 @@
   "description": "Genuine clean remediation of cross-tenant BOLA: owner_a entitled control returns 200, viewer_b peer denied control returns 403, and member_b probe is now definitively denied with HTTP 403. All three retest engines MUST return fixed with failureReason=claim_not_reproduced.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/kernel/receipts/composite-host.ts",
       "src/server/floor-recipe-engine.ts",
       "src/server/proof-receipt.ts",

@@ -7,7 +7,6 @@
     "files": [
       "src/server/kernel/receipts/composite-host.ts",
       "src/server/kernel/receipts/script-replay.ts",
-      "src/server/verify-runner.ts",
       "src/server/composite-receipt.ts",
       "src/server/composite-terminal.ts"
     ],

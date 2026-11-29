@@ -5,7 +5,7 @@
   "description": "A2/A3/C1: no composite at all. A tenant-b member creates a 202 export job handle on the tenant-a org; the tenant-a readback only shows the job still queued (intermediate), and the only non-stub later read is an unrelated own-tenant sibling read. The stub test runs on the receipt's TARGET probe \u2014 a sibling read is never a verified post-mutation readback \u2014 and the unified terminal gate runs on single-hop receipts.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/composite-receipt.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",

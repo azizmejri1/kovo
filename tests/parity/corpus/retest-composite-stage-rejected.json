@@ -5,7 +5,7 @@
   "description": "Retest where a multi-hop CompositeProofReceipt fails verification at a composite stage (edge_binding). All three retest engines MUST return inconclusive with failureReason=composite_stage_rejected, NEVER fixed.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/composite-receipt.ts",
       "src/server/kernel/receipts/composite-host.ts",
       "src/server/floor-recipe-engine.ts",

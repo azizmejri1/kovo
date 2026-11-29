@@ -11,7 +11,7 @@
       "src/server/proof-receipt.ts",
       "src/server/replay-verifier.ts",
       "src/server/verify-claims.ts",
-      "src/server/verify-runner.ts"
+      "src/server/kernel/receipts/script-replay.ts"
     ],
     "classes": [
       "bola",

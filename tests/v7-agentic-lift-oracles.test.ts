@@ -65,9 +65,9 @@ import {
   VERIFY_RPC_TOKEN_NAME,
   VerifyRpcServer,
   createLocalAttemptFactory,
-  evaluateClaims,
   verifyScript,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 

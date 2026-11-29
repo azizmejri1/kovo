@@ -640,7 +640,7 @@ test('R2-08.6: check-run-scoped-state ratchet passes on live repo and rejects ne
   assert.ok(repoResult.unregisteredCount <= repoResult.baselineMax)
   const registeredKeys = repoResult.registered.map(r => r.key)
   assert.ok(registeredKeys.includes('src/server/runtime/llm/token-telemetry.ts::runTelemetryStore'))
-  assert.ok(registeredKeys.includes('src/server/verify-runner.ts::runAliasCounters'))
+  assert.ok(registeredKeys.includes('src/server/verify/script/verify-runner.ts::runAliasCounters'), 'W4-A3: keyed at the canonical demoted path')
 
   // Synthetic negative + positive ratchet test on a temp root
   const tmpRoot = mkdtempSync(join(tmpdir(), 'kovo-r2-08-lint-'))

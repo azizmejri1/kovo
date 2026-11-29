@@ -17,13 +17,13 @@ import type { Grant } from '../src/server/broker.ts'
 import type { ResolvedPersona } from '../src/server/persona-vault.ts'
 import {
   createLocalAttemptFactory,
-  evaluateClaims,
   VerifyRpcServer,
   VERIFY_NONCE_ENV,
   VERIFY_RPC_CONTEXT_ENV,
   VERIFY_RPC_SOCKET_ENV,
   VERIFY_RPC_TOKEN_ENV,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
 import type { VerifyCanaryBroker, VerifyClaim, VerifyOobPromotionView, VerifyOobSubscriptionView } from '../src/server/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 

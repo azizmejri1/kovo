@@ -54,12 +54,11 @@ export type KernelFileRole = 'verdict-core' | 'runner'
  * classified `verdict-core` and must reach zero async.
  */
 export const KERNEL_RUNNER_FILES: ReadonlySet<string> = new Set([
-  'src/server/agent-script-proof.ts',
+  // W4-A3: verify-rpc / verify-support / verify-runner / agent-script-proof were demoted to
+  // `src/server/verify/{rpc,script}/**` (layer `verify`, outside R3-05); their pure verdict halves are
+  // verdict-core kernel modules under `src/server/kernel/{support,receipts}/`.
   'src/server/verify-fix-predicate.ts',
   'src/server/verify-prove-handlers.ts',
-  'src/server/verify-rpc.ts',
-  'src/server/verify-runner.ts',
-  'src/server/verify-support.ts',
 ])
 
 export const ALLOWED_VALUE_PACKAGES: ReadonlySet<string> = new Set(['zod', 'node:crypto', 'crypto'])

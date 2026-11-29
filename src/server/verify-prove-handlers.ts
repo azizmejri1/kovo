@@ -31,18 +31,18 @@ import {
   TranscriptStore,
 } from './verify-claims.ts'
 import type { VerifyCanaryBroker, VerifyClaim } from './verify-claims.ts'
+import { mintHostBooleanPair, verifyBooleanArmBaseParity, type BooleanPairStyle } from './kernel/support/boolean-pair.ts'
 import {
   assessSignedUrlMintDifferential,
-  computeWorkerVisibleBodyDigest,
-  evaluateWorkerStructuralDiff,
-  mintHostBooleanPair,
-  normalizeStructuralTokens,
-  structuralDiffNormalized,
-  verifyBooleanArmBaseParity,
-  type BooleanPairStyle,
   type SignedUrlMintExchange,
   type SignedUrlMintVariant,
-} from './verify-support.ts'
+} from './kernel/support/signed-url-mint.ts'
+import {
+  computeWorkerVisibleBodyDigest,
+  evaluateWorkerStructuralDiff,
+  normalizeStructuralTokens,
+  structuralDiffNormalized,
+} from './kernel/support/structural-diff.ts'
 
 export type ProveHttpExchangeResult = {
   exchangeId: string

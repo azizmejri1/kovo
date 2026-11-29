@@ -85,7 +85,7 @@ export { normalizeRequestCarrier }
 export type { NormalizedRequestCarrier, RequestCarrierInput }
 import { extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
 import { deriveBooleanRemediationCode, deriveImpactRemediationCode, type OracleFailureCode } from './retry-governor.ts'
-import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './verify-support.ts'
+import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './kernel/support/signed-url-mint.ts'
 import {
   DEFAULT_ORACLE_SPEC_REGISTRY,
   canonicalVulnClassForImpact,

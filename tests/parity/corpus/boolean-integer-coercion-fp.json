@@ -10,7 +10,7 @@
       "src/server/proof-receipt.ts",
       "src/server/verify-claims.ts",
       "src/server/verify-prove-handlers.ts",
-      "src/server/verify-support.ts"
+      "src/server/kernel/support/boolean-pair.ts"
     ],
     "classes": [
       "sqli_status",

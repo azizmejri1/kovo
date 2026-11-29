@@ -546,6 +546,38 @@
       "shimExpiresWave": "W4-D",
       "kind": "move",
       "astFingerprint": "178a649c05abc63bdd79645899efc5bd60874b39e84318d4c040dcc5bfa7d202"
+    },
+    {
+      "from": "src/server/verify-rpc.ts",
+      "to": "src/server/verify/rpc/verify-rpc.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "c3808c3b78a83428eac3141c0ee821078904678b0c165f6454d24b3af915b99d"
+    },
+    {
+      "from": "src/server/verify-support.ts",
+      "to": "src/server/verify/script/verify-support.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "bc688aa1b9d8b77f2a32caf17d16e4c99399ce4c192084125f8618f8f602abf6"
+    },
+    {
+      "from": "src/server/verify-runner.ts",
+      "to": "src/server/verify/script/verify-runner.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "200cd1c2cd14ddf7dc75a7e43102a02f2a1f439401f273344d63dd9a218ab077"
+    },
+    {
+      "from": "src/server/agent-script-proof.ts",
+      "to": "src/server/verify/script/agent-script-proof.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "f4b92b1eba1891de91ac0ff4b4c456fb731848fc4aca7004572b5061d8b8142d"
     }
   ]
 }

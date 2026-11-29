@@ -5,7 +5,7 @@
   "description": "Cross-tenant BOLA retest where the authenticated probe persona session expired (HTTP 401) while baseline controls succeeded. All three retest engines MUST return inconclusive with failureReason=session_drifted, NEVER fixed.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/kernel/receipts/composite-host.ts",
       "src/server/floor-recipe-engine.ts",
       "src/server/proof-receipt.ts",

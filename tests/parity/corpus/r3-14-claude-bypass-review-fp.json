@@ -6,7 +6,7 @@
   "description": "Independent review bypass variant (r3-05-rev-14 / claude-sonnet-5-5-high): healthy authenticated control (200) paired with a structural job-handle stub probe where a receipt IS built (rule=impact) and rejected structurally by the host receipt gate with failureCode=oracle_disagreement (no typed remediation code). Must never confirm across all confirmation paths and must stay inconclusive (never claim_not_reproduced/fixed) on retest.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/retest-health.ts",
       "src/server/proof-receipt.ts",
       "src/server/retry-governor.ts"

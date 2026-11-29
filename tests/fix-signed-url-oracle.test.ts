@@ -21,11 +21,11 @@ import {
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
   createLocalAttemptFactory,
-  evaluateClaims,
   verifyScript,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
+import { assessSignedUrlMintDifferential } from '../src/server/kernel/support/signed-url-mint.ts'
 import {
-  assessSignedUrlMintDifferential,
   parseVerifyAuthMutation,
   unregisterScopedBrowserForRun,
 } from '../src/server/verify-support.ts'

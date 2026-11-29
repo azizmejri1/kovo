@@ -6,7 +6,6 @@
   "description": "R3-19 independent-review FP: same-tenant document read where the probe persona's typed tenant is 'tenant-a' but its UI-style label embeds a conflicting parenthetical tenant ('tenant-b'). Typed host-resolved tenant/privilege must take precedence over label-derived tenant (no mixed-source tenant leak), so the read stays same-tenant and a cross-tenant BOLA claim must fail closed on every path.",
   "covers": {
     "files": [
-      "src/server/verify-rpc.ts",
       "src/server/verify-claims.ts",
       "src/server/v8-oracle-hydrate.ts",
       "src/server/host-fact-log.ts",

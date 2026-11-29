@@ -5,14 +5,13 @@
   "description": "B1/B3: a tenant-b control gets 404 on an object route and a derived credential (minting response binds no tenant: unknown principal) reads the same path with 200. The unknown principal never inherits the minter's tenant, so the same-path 404 is not a peer denial and grants no cross-tenant inference.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/composite-receipt.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
       "src/server/terminal-oracle-registry.ts",
       "src/server/verify-claims.ts",
-      "src/server/host-fact-log.ts",
-      "src/server/verify-rpc.ts"
+      "src/server/host-fact-log.ts"
     ],
     "classes": [
       "bfla",

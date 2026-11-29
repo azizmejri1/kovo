@@ -1,7 +1,10 @@
 /**
  * W0-B kernel governance (R3-05 soundness gap; locked decisions D1=A, D5=B, D6=B):
- *  1. `src/server/verify-runner.ts` (`verifyScript`) is a confirmation-kernel entry root and edits to
- *     it require the independent kernel review lane.
+ *  1. The `kovo_verify` VerifyVerdict core (`src/server/kernel/receipts/script-replay.ts`,
+ *     `evaluateScriptReplayVerdict`) is a confirmation-kernel entry root and edits to it require the
+ *     independent kernel review lane; W4-A3 demoted the `verifyScript` runner (D3=A shim
+ *     `src/server/verify-runner.ts` -> `src/server/verify/script/verify-runner.ts`) out of the kernel, and it
+ *     delegates its verdict exclusively to that kernel core.
  *  2. `scripts/kernel-manifest.json` is the single fail-closed membership source for
  *     `check-kernel-review.ts`, `check-contract-change.ts`, and `check-kernel-purity.ts`.
  *  3. Verdict tripwires (KERNEL_EXPORT_RE + `{ confirmed: true }` + exported `*Verdict` returns)
@@ -54,6 +57,8 @@ import {
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const VERIFY_RUNNER = 'src/server/verify-runner.ts'
+const VERIFY_RUNNER_SHELL = 'src/server/verify/script/verify-runner.ts'
+const SCRIPT_REPLAY_KERNEL = 'src/server/kernel/receipts/script-replay.ts'
 
 type Cleanup = { after: (fn: () => void) => void }
 
@@ -152,15 +157,25 @@ function pairs(entries: Record<string, [string | null, string | null]>): Map<str
 }
 
 // ============================================================================
-// 1. verify-runner.ts is kernel
+// 1. The verifyScript verdict core (script-replay.ts) is kernel; verify-runner.ts relays it
 // ============================================================================
 
-test('W0-B.1: verify-runner.ts/verifyScript is a confirmation-entry root in the manifest and its edits require kernel review', () => {
+test('W0-B.1: script-replay.ts/evaluateScriptReplayVerdict is a confirmation-entry root, verify-runner.ts delegates to it exclusively, and kernel edits require review', () => {
   const manifest = loadKernelManifestStrict(REPO_ROOT)
   assert.equal(manifest.origin, 'root')
-  assert.equal(manifest.files.has(VERIFY_RUNNER), true, 'scripts/kernel-manifest.json must include verify-runner.ts')
-  assert.equal(NON_KERNEL_INFRA_BOUNDARY_FILES.has(VERIFY_RUNNER), false)
-  assert.deepEqual(CONFIRMATION_ENTRY_ROOTS.find(r => r.file === VERIFY_RUNNER)?.symbols, ['verifyScript'])
+  assert.equal(manifest.files.has(SCRIPT_REPLAY_KERNEL), true, 'scripts/kernel-manifest.json must include kernel/receipts/script-replay.ts')
+  assert.equal(manifest.files.has(VERIFY_RUNNER), false, 'W4-A3: the verify-runner.ts shim left the kernel')
+  assert.equal(manifest.files.has(VERIFY_RUNNER_SHELL), false, 'W4-A3: the demoted verify-runner I/O shell is outside R3-05')
+  assert.equal(NON_KERNEL_INFRA_BOUNDARY_FILES.has(SCRIPT_REPLAY_KERNEL), false)
+  assert.deepEqual(CONFIRMATION_ENTRY_ROOTS.find(r => r.file === SCRIPT_REPLAY_KERNEL)?.symbols, ['evaluateScriptReplayVerdict', 'findUnhandledServerError5xx'])
+  assert.equal(CONFIRMATION_ENTRY_ROOTS.some(r => r.file === VERIFY_RUNNER || r.file === VERIFY_RUNNER_SHELL), false)
+  // verifyScript delegates exclusively: it imports and returns the kernel verdict and never builds one itself.
+  const runnerSrc = readFileSync(join(REPO_ROOT, VERIFY_RUNNER_SHELL), 'utf8')
+  assert.equal(readFileSync(join(REPO_ROOT, VERIFY_RUNNER), 'utf8').trim(), "export * from './verify/script/verify-runner.ts'")
+  assert.ok(runnerSrc.includes("from '../../kernel/receipts/script-replay.ts'"), 'verify-runner must import the kernel script-replay core')
+  const verifyScriptBody = runnerSrc.slice(runnerSrc.indexOf('export async function verifyScript('))
+  assert.ok(verifyScriptBody.includes('return evaluateScriptReplayVerdict('), 'verifyScript must return the kernel verdict')
+  assert.equal(/confirmed:\s*true/.test(runnerSrc), false, 'verify-runner must never build a confirmed verdict')
   assert.deepEqual(checkConfirmationEntryRoots(REPO_ROOT), [], 'every CONFIRMATION_ENTRY_ROOTS file/symbol must exist')
   const raw = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/kernel-manifest.json'), 'utf8')) as {
     files: string[]
@@ -168,19 +183,20 @@ test('W0-B.1: verify-runner.ts/verifyScript is a confirmation-entry root in the 
   }
   assert.equal(manifest.files.size >= 32, true, 'scripts/kernel-manifest.json must not shrink below baseline 32')
   assert.equal(manifest.files.size, raw.files.length)
-  const entry = raw.entries.find(e => e.file === VERIFY_RUNNER)
-  assert.deepEqual(entry?.reasons, ['confirmation_entrypoint'])
-  assert.deepEqual(entry?.matchedExports, ['verifyScript'])
+  const entry = raw.entries.find(e => e.file === SCRIPT_REPLAY_KERNEL)
+  assert.ok(entry?.reasons.includes('confirmation_entrypoint'))
+  assert.ok(entry?.matchedExports.includes('evaluateScriptReplayVerdict'))
 
-  assert.equal(isConfirmationKernelFile(VERIFY_RUNNER), true)
-  assert.equal(isConfirmationKernelFile('src/server/verify-runner.test.ts'), false)
+  assert.equal(isConfirmationKernelFile(SCRIPT_REPLAY_KERNEL), true)
+  assert.equal(isConfirmationKernelFile(VERIFY_RUNNER_SHELL), false)
+  assert.equal(isConfirmationKernelFile('src/server/kernel/receipts/script-replay.test.ts'), false)
   const unreviewed = evaluateKernelReview({
-    changedFiles: [VERIFY_RUNNER],
+    changedFiles: [SCRIPT_REPLAY_KERNEL],
     commitMessages: 'fix(verify): tweak fresh-run comparison\n\nAuthor-model: gemini-2.5-pro\n',
   })
   assert.equal(unreviewed.required, true)
   assert.equal(unreviewed.ok, false)
-  assert.deepEqual(unreviewed.kernelFilesTouched, [VERIFY_RUNNER])
+  assert.deepEqual(unreviewed.kernelFilesTouched, [SCRIPT_REPLAY_KERNEL])
   assert.ok(unreviewed.violations[0]?.includes('Reviewed-by'))
 })
 
@@ -237,7 +253,7 @@ test('W0-B.2: missing/corrupt/empty/invalid manifest fails closed in check-kerne
   const fixture = tempDir(t, 'w0b-fixture-')
   const inherited = loadKernelManifestStrict(fixture)
   assert.equal(inherited.origin, 'tooling')
-  assert.equal(inherited.files.has(VERIFY_RUNNER), true)
+  assert.equal(inherited.files.has(SCRIPT_REPLAY_KERNEL), true)
 })
 
 // ============================================================================
@@ -249,7 +265,11 @@ test('W0-B.3: verdict tripwire is clean on the repo and catches synthetic non-ke
   assert.deepEqual(live.violations, [], `unexpected non-kernel verdict producers: ${JSON.stringify(live.violations)}`)
   assert.deepEqual(live.staleAllowlist, [])
   assert.ok(live.scannedFiles > 100)
-  assert.equal(live.hits.some(h => h.file === VERIFY_RUNNER), false, 'verify-runner.ts is kernel now and must not be scanned')
+  // W4-A3: the demoted verify-runner shell is scanned; its only hit is the allowlisted verifyScript relay.
+  assert.deepEqual(
+    live.hits.filter(h => h.file === VERIFY_RUNNER_SHELL).map(h => `${h.rule}:${h.context}`),
+    ['verdict-return-type:verifyScript'],
+  )
   for (const entry of VERDICT_TRIPWIRE_ALLOWLIST) assert.ok(entry.justification.length > 40 && entry.maxHits >= 1)
 
   const producer = [
@@ -493,7 +513,8 @@ test('W0-B.5: kernel purity passes vs baseline and catches new node:fs imports, 
   assert.ok(live.totals['async-in-runner'] > 0)
   // --strict-verdict-core would pass today; --strict (Wave 4 target) would not.
   assert.ok(live.total > 0)
-  assert.equal(classifyKernelFile(VERIFY_RUNNER), 'runner')
+  assert.equal(classifyKernelFile(VERIFY_RUNNER), 'verdict-core', 'W4-A3: verify-runner.ts left KERNEL_RUNNER_FILES')
+  assert.equal(classifyKernelFile(SCRIPT_REPLAY_KERNEL), 'verdict-core')
   assert.equal(classifyKernelFile('src/server/composite-receipt.ts'), 'verdict-core')
   assert.equal(classifyKernelFile('src/server/some-new-kernel-file.ts'), 'verdict-core', 'unclassified files default to the strict role')
   for (const f of KERNEL_RUNNER_FILES) assert.equal(live.roles[f], 'runner', `${f} must be a manifest runner file`)

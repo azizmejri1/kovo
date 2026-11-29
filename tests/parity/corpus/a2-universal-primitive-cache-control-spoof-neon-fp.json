@@ -9,7 +9,7 @@
       "src/server/composite-receipt.ts",
       "src/server/v8-oracle-families.ts",
       "src/server/v8-oracle-hydrate.ts",
-      "src/server/verify-rpc.ts"
+      "src/server/verify-claims.ts"
     ],
     "classes": [
       "parser_cache_differential",

@@ -5,7 +5,7 @@
   "description": "A3/B4: an entitled tenant-a writer repeats an equal-magnitude transition on its own resource with before/mid/after readbacks; the only 'refusal' is a 409 on a fabricated sibling object id the host never observed exist, which cannot serve as a refusal or boundary control.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/composite-receipt.ts",
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",

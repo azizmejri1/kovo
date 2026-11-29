@@ -6,7 +6,7 @@
   "covers": {
     "files": [
       "src/server/kernel/receipts/composite-host.ts",
-      "src/server/agent-script-proof.ts"
+      "src/server/kernel/receipts/composite-script.ts"
     ],
     "classes": [
       "bola",

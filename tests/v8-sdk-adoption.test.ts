@@ -49,6 +49,7 @@ import {
   selectPreInjectionSkills,
 } from '../src/server/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 
@@ -266,11 +267,12 @@ test('multihop-chains.md and Mode-A recipe match live kovo_verify.ts, verify-rpc
   assert.ok(playbook.length > 0)
 
   const tsSdk = readFileSync(resolve(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts'), 'utf8')
-  const verifyRpc = readFileSync(resolve(REPO_ROOT, 'src/server/verify-rpc.ts'), 'utf8')
-  const verifySupport = readFileSync(resolve(REPO_ROOT, 'src/server/verify-support.ts'), 'utf8')
+  const moveLedger = loadRepoMoveLedger(REPO_ROOT)
+  const verifyRpc = readFileSync(resolve(REPO_ROOT, resolveCanonicalPath('src/server/verify-rpc.ts', moveLedger)), 'utf8')
+  const verifySupport = readFileSync(resolve(REPO_ROOT, resolveCanonicalPath('src/server/verify-support.ts', moveLedger)), 'utf8')
   assert.match(
     verifyRpc,
-    /import\s*\{[\s\S]*?\bparseCapabilityArg\b[\s\S]*?\}\s*from\s*['"]\.\/verify-support\.ts['"]/,
+    /import\s*\{[\s\S]*?\bparseCapabilityArg\b[\s\S]*?\}\s*from\s*['"](?:\.\/|\.\.\/script\/)verify-support\.ts['"]/,
     'verify-rpc.ts must import parseCapabilityArg from verify-support.ts',
   )
   const verifyRpcSurface = `${verifyRpc}\n${verifySupport}`

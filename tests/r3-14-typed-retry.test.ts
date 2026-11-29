@@ -978,8 +978,8 @@ test('R3-14.6: AST guard bans prose regexes in decision modules, bans wallClockE
   const decisionTargets: Array<{ file: string; fnName?: string }> = [
     { file: 'src/server/retest-health.ts', fnName: 'classifyRetestHealth' },
     { file: 'src/server/runtime/llm/provider.ts', fnName: 'evaluateRoleProviderCircuit' },
-    { file: 'src/server/agent-script-proof.ts', fnName: 'runAgentScriptProof' },
-    { file: 'src/server/agent-script-proof.ts', fnName: 'retestPersistedAgentScript' },
+    { file: resolveCanonicalPath('src/server/agent-script-proof.ts', loadRepoMoveLedger(process.cwd())), fnName: 'runAgentScriptProof' },
+    { file: resolveCanonicalPath('src/server/agent-script-proof.ts', loadRepoMoveLedger(process.cwd())), fnName: 'retestPersistedAgentScript' },
     { file: 'src/server/retry-governor.ts' },
     { file: 'src/server/runtime/llm/retry-backoff.ts' },
     { file: 'src/server/runtime/llm/failure-policy.ts' },

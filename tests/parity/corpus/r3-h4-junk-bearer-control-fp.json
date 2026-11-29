@@ -8,8 +8,7 @@
       "src/server/composite-receipt.ts",
       "src/server/host-fact-log.ts",
       "src/server/terminal-oracle-registry.ts",
-      "src/server/verify-claims.ts",
-      "src/server/verify-rpc.ts"
+      "src/server/verify-claims.ts"
     ],
     "classes": [
       "bola",

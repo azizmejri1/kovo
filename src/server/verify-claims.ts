@@ -6,7 +6,7 @@
  * module except the shared structural-diff helper `verify-support.ts`.
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { intersectStructuralDeltas, normalizeStructuralTokens, structuralDiffNormalized } from './verify-support.ts'
+import { intersectStructuralDeltas, normalizeStructuralTokens, structuralDiffNormalized } from './kernel/support/structural-diff.ts'
 import {
   ACTIVE_MARKUP_RE, assessBoundary, assessImpactEvidence, assessMarkupImpact, assessMfaBypass,
   assessReadDisclosure, assessStatusOnlyDivergence, classifyImpactDescriptor, flattenJson,

@@ -5,7 +5,7 @@
   "description": "Retest where no host ProofReceipt can be built (mutating boundary claim without before/after readback on agent-script, unclassifiable CWE-0/other spec on declarative, empty/unbuildable receipt on floor). All three retest engines MUST return inconclusive with failureReason=receipt_unbuildable, NEVER fixed.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/kernel/receipts/composite-host.ts",
       "src/server/floor-recipe-engine.ts",
       "src/server/proof-receipt.ts",

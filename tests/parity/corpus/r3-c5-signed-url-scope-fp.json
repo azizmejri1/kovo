@@ -12,7 +12,7 @@
       "src/server/v8-oracle-hydrate.ts",
       "src/server/verify-claims.ts",
       "src/server/verify-prove-handlers.ts",
-      "src/server/verify-support.ts"
+      "src/server/kernel/support/signed-url-mint.ts"
     ],
     "classes": [
       "cryptographic_scope_replay",

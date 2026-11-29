@@ -11,8 +11,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 import * as verifyRpc from '../src/server/verify-rpc.ts'
 import * as verifyClaims from '../src/server/verify-claims.ts'
@@ -30,26 +31,37 @@ const SPLIT_MODULES = [
   'verify-runner.ts',
 ] as const
 
+const MOVE_LEDGER = loadRepoMoveLedger(REPO_ROOT)
+/** Repo-relative canonical path of a `src/server/verify-*.ts` module (W4-A3 moved some behind D3=A shims). */
+const canonicalVerifyModule = (mod: string): string => resolveCanonicalPath(`src/server/${mod}`, MOVE_LEDGER)
+
 function countLoc(filePath: string): number {
   return readFileSync(filePath, 'utf8').trimEnd().split('\n').length
 }
 
-function parseVerifyImports(filePath: string): string[] {
-  const src = readFileSync(filePath, 'utf8')
+function parseVerifyImports(mod: string, verifyFiles: readonly string[]): string[] {
+  const canonical = canonicalVerifyModule(mod)
+  const src = readFileSync(join(REPO_ROOT, canonical), 'utf8')
+  const byPath = new Map<string, string>()
+  for (const name of verifyFiles) {
+    byPath.set(`src/server/${name}`, name)
+    byPath.set(canonicalVerifyModule(name), name)
+  }
   const deps = new Set<string>()
-  // Matches static `import ... from './verify-*.ts'`, `export ... from './verify-*.ts'`,
-  // and dynamic `import('./verify-*.ts')`.
-  const re = /(?:from\s+|import\s*\(\s*)['"]\.\/(verify-[^'"]+\.ts)['"]/g
+  // Matches static `import ... from '<rel>'`, `export ... from '<rel>'`, and dynamic `import('<rel>')`,
+  // resolved from the module's canonical location and mapped back to its `verify-*.ts` module name.
+  const re = /(?:from\s+|import\s*\(\s*)['"](\.\.?\/[^'"]+\.ts)['"]/g
   let match: RegExpExecArray | null
   while ((match = re.exec(src)) !== null) {
-    deps.add(match[1]!)
+    const dep = byPath.get(posix.normalize(posix.join(posix.dirname(canonical), match[1]!)))
+    if (dep && dep !== mod) deps.add(dep)
   }
   return [...deps]
 }
 
 test('verify-rpc.ts and every extracted sibling module stay <= 2,300 LOC', () => {
   for (const mod of SPLIT_MODULES) {
-    const loc = countLoc(join(SERVER_DIR, mod))
+    const loc = countLoc(join(REPO_ROOT, canonicalVerifyModule(mod)))
     assert.ok(loc <= LOC_CEILING, `${mod} is ${loc} LOC (ceiling is <= ${LOC_CEILING} LOC)`)
     assert.ok(loc > 0, `${mod} must be non-empty`)
   }
@@ -65,7 +77,7 @@ test('import graph across src/server/verify-*.ts is strictly acyclic and respect
 
   const graph = new Map<string, string[]>()
   for (const file of verifyFiles) {
-    graph.set(file, parseVerifyImports(join(SERVER_DIR, file)))
+    graph.set(file, parseVerifyImports(file, verifyFiles))
   }
 
   // 3-color DFS cycle check across ALL verify-*.ts files (value + type imports + re-exports).
@@ -134,7 +146,6 @@ test('verify-rpc.ts preserves 100% public runtime export parity with canonical s
     parseVerifyScriptResult: 'function',
     mannWhitneyU: 'function',
     describeMissingEvidence: 'function',
-    evaluateClaims: 'function',
     causalFingerprints: 'function',
     VerifyRpcServer: 'function',
     KOVO_VERIFY_STDERR_PREVIEW_MAX_CHARS: 'number',
@@ -174,7 +185,6 @@ test('verify-rpc.ts preserves 100% public runtime export parity with canonical s
     'parseVerifyScriptResult',
     'mannWhitneyU',
     'describeMissingEvidence',
-    'evaluateClaims',
     'causalFingerprints',
   ] as const
   for (const name of claimsSymbols) {

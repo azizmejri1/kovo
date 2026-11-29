@@ -9,7 +9,7 @@
       "src/server/oracle-invariants.ts",
       "src/server/proof-receipt.ts",
       "src/server/verify-claims.ts",
-      "src/server/verify-support.ts"
+      "src/server/kernel/support/structural-diff.ts"
     ],
     "classes": [
       "webhook_forgery"

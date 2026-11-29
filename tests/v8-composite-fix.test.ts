@@ -32,9 +32,9 @@ import {
 import {
   TranscriptStore,
   createLocalAttemptFactory,
-  evaluateClaims,
   verifyScript,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 

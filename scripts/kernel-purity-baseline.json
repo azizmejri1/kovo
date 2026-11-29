@@ -2,22 +2,15 @@
   "version": 1,
   "generator": "scripts/check-kernel-purity.ts",
   "totals": {
-    "disallowed-node-import": 12,
-    "external-value-import": 30,
-    "module-level-mutable-state": 98,
-    "nondeterministic-call": 29,
+    "disallowed-node-import": 0,
+    "external-value-import": 10,
+    "module-level-mutable-state": 86,
+    "nondeterministic-call": 7,
     "async-in-verdict-core": 0,
-    "async-in-runner": 41
+    "async-in-runner": 10
   },
-  "total": 210,
+  "total": 113,
   "files": {
-    "src/server/agent-script-proof.ts": {
-      "disallowed-node-import": 2,
-      "external-value-import": 4,
-      "module-level-mutable-state": 1,
-      "nondeterministic-call": 1,
-      "async-in-runner": 5
-    },
     "src/server/causal-proof-compiler.ts": {
       "module-level-mutable-state": 12
     },
@@ -71,27 +64,6 @@
     },
     "src/server/verify-prove-handlers.ts": {
       "async-in-runner": 8
-    },
-    "src/server/verify-rpc.ts": {
-      "disallowed-node-import": 4,
-      "external-value-import": 9,
-      "module-level-mutable-state": 1,
-      "nondeterministic-call": 15,
-      "async-in-runner": 12
-    },
-    "src/server/verify-runner.ts": {
-      "disallowed-node-import": 4,
-      "external-value-import": 2,
-      "module-level-mutable-state": 2,
-      "nondeterministic-call": 3,
-      "async-in-runner": 7
-    },
-    "src/server/verify-support.ts": {
-      "disallowed-node-import": 2,
-      "external-value-import": 5,
-      "module-level-mutable-state": 8,
-      "nondeterministic-call": 3,
-      "async-in-runner": 7
     }
   }
 }

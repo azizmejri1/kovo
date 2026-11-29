@@ -39,9 +39,9 @@ import {
 } from '../src/server/oracle-invariants.ts'
 import {
   VerifyRpcServer,
-  evaluateClaims,
   parseVerifyScriptResult,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
 import type { VerifyClaim } from '../src/server/verify-rpc.ts'
 import { request as httpRequest } from 'node:http'
 

@@ -5,7 +5,7 @@
   "description": "R3-14 fail-closed retest: when an agent-script retest produces zero claims (unclassified oracle failure) or an unbuildable receipt even with 200/403 HTTP exchanges, agent-script-proof and retest-health MUST fail closed to inconclusive (receipt_unbuildable) and NEVER default to claim_not_reproduced/fixed.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/retest-health.ts",
       "src/server/retry-governor.ts"
     ],

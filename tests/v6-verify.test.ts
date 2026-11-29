@@ -20,11 +20,11 @@ import type { Grant } from '../src/server/broker.ts'
 import type { ResolvedPersona } from '../src/server/persona-vault.ts'
 import {
   createLocalAttemptFactory,
-  evaluateClaims,
   mannWhitneyU,
   verifyScript,
   VerifyRpcServer,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
 import type { VerifyBrowserDriver, VerifyCanaryBroker, VerifyClaim } from '../src/server/verify-rpc.ts'
 import { LinuxWorkerBackend } from '../src/server/worker-backend.ts'
 

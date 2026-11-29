@@ -26,11 +26,12 @@ import {
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
   createLocalAttemptFactory,
-  evaluateClaims,
   verifyScript,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
 import type { VerifyClaim } from '../src/server/verify-rpc.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -138,7 +139,7 @@ const describeVerdict = (v: Awaited<ReturnType<typeof verifyScript>>) =>
 
 test('thin SDK stays within LOC budget and carries zero duplicated stats/normalization/oracle scoring', () => {
   const ts = readFileSync(join(SDK_DIR, 'kovo_verify.ts'), 'utf8')
-  const rpcSrc = readFileSync(join(REPO_ROOT, 'src/server/verify-rpc.ts'), 'utf8')
+  const rpcSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/verify-rpc.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const loc = (text: string) => text.trimEnd().split('\n').length
   assert.ok(loc(ts) <= 900, `kovo_verify.ts is ${loc(ts)} LOC (must be <= 900)`)
 

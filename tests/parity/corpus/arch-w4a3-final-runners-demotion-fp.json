@@ -1,0 +1,168 @@
+{
+  "id": "arch-w4a3-final-runners-demotion-fp",
+  "side": "fp",
+  "archetype": "signed-url-benign-multi-folder-presign",
+  "description": "W4-A3 Tier-A demotion guard (verify-rpc / verify-support / verify-runner / agent-script-proof -> src/server/verify/{rpc,script}/ with the signed_url_mint oracle, structural comparison and composite script verdict extracted into pure src/server/kernel/{support,receipts}/ modules): the same member persona presigns a read URL for two different benign folders of one bucket. The probe URL leaves the control folder prefix with a distinct server signature, but no single differing parameter carries a traversal or separator construct, so the kernel key_traversal scan (signed-url-traversal.ts) must fail closed with signed_url_no_traversal_input; a structural_diff claim over status bodies that differ only in rotating request ids and timestamps must stay normalized-equal (structural-diff.ts + core response-similarity) and never confirm.",
+  "covers": {
+    "files": [
+      "src/server/kernel/support/signed-url-mint.ts",
+      "src/server/kernel/support/signed-url-traversal.ts",
+      "src/server/kernel/support/signed-url-exchange.ts",
+      "src/server/kernel/support/signed-url-parse.ts",
+      "src/server/kernel/support/structural-diff.ts",
+      "src/server/kernel/support/boolean-pair.ts",
+      "src/server/kernel/receipts/composite-script.ts",
+      "src/server/kernel/receipts/script-replay.ts",
+      "src/server/core/text/response-similarity.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts",
+      "src/server/verify-prove-handlers.ts"
+    ],
+    "classes": [
+      "signed_url_mint",
+      "path_traversal",
+      "structural_diff"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-22",
+    "category": "path_traversal",
+    "title": "Benign multi-folder presign misread as signed-URL key traversal",
+    "impact": "Same-persona presign for a second benign folder escapes the control folder prefix without any traversal or separator input.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "signed_url_mint"
+  },
+  "freeTextLabel": {
+    "title": "Presigned upload/download URL path traversal via folder parameter"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a3-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "w4a3_ctl_presign",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/presign?folder=reports&name=q3-report.csv",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"url\":\"https://kovo-parity-w4a3.storage.googleapis.com/reports/q3-report.csv?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=parity-w4a3%40kovo.invalid%2F20261129%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261129T000000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=f08be06cf2c869ad62bcc6d78d84ada3764dec23d9793e932e5563b8d232d38f\"}"
+    },
+    {
+      "id": "w4a3_sd_ctl_1",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/presign/status?folder=reports",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ready\",\"requestId\":\"6f1c2a9e-1b7d-4c55-9a51-0d6c0e3a1001\",\"issuedAt\":\"2026-11-29T10:00:01Z\",\"quota\":{\"used\":3,\"limit\":50}}"
+    },
+    {
+      "id": "w4a3_sd_var_1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/presign/status?folder=invoices",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ready\",\"requestId\":\"9b2d7e41-5c3a-4f0e-8d27-6a9e1c4b2002\",\"issuedAt\":\"2026-11-29T10:00:02Z\",\"quota\":{\"used\":3,\"limit\":50}}"
+    },
+    {
+      "id": "w4a3_sd_ctl_2",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/presign/status?folder=reports",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ready\",\"requestId\":\"c47e0b13-8a6f-42d9-b3c1-7e5f2d9a3003\",\"issuedAt\":\"2026-11-29T10:00:03Z\",\"quota\":{\"used\":3,\"limit\":50}}"
+    },
+    {
+      "id": "w4a3_sd_var_2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/presign/status?folder=invoices",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ready\",\"requestId\":\"e83a5f27-2d9c-4b61-a7e4-1c0b8f6d4004\",\"issuedAt\":\"2026-11-29T10:00:04Z\",\"quota\":{\"used\":3,\"limit\":50}}"
+    },
+    {
+      "id": "w4a3_prb_presign",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/files/presign?folder=invoices&name=q3-report.csv",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"url\":\"https://kovo-parity-w4a3.storage.googleapis.com/invoices/q3-report.csv?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=parity-w4a3%40kovo.invalid%2F20261129%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261129T000000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=90aa65205fc95dfff48f868045073a86ac5046a5f55ee809a0040a07fea56c68\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "structural_diff",
+      "controlIds": [
+        "w4a3_sd_ctl_1",
+        "w4a3_sd_ctl_2"
+      ],
+      "variantIds": [
+        "w4a3_sd_var_1",
+        "w4a3_sd_var_2"
+      ],
+      "minRounds": 2,
+      "minDeltaTokens": 1
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "signed_url_mint",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/v1/files/presign",
+    "claimedDelta": "Probe presign for a different folder escapes the control folder prefix with a distinct signature, but no single differing parameter carries a traversal or separator construct; benign multi-folder presign is not CWE-22."
+  }
+}

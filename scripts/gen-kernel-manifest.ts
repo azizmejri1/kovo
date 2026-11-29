@@ -8,12 +8,11 @@
  *   1. Export-signature discovery across `src/server/*.ts`: any module exporting
  *      `assess*`, `verify*Receipt`, `evaluate*Oracle`, `evaluateClaims`,
  *      `evaluateV8OracleFamily`, or `handleProve*` is a kernel root.
- *   2. Explicit confirmation-entry roots: host-side verification orchestration modules
- *      (`verify-rpc.ts`, `agent-script-proof.ts`, `verify-runner.ts`) that dispatch
- *      verdicts/receipts/retests, plus the pure floor/replay verdict halves in
- *      `kernel/floor/{recipe,engine}-verdicts.ts` (W4-A1 demoted the live runners to `verify/**`)
- *      and the pure W4-A2 verdict cores under `src/server/kernel/receipts/`
- *      (`composite-host.ts`, `script-replay.ts`).
+ *   2. Explicit confirmation-entry roots: the pure verdict halves of the demoted verification runners —
+ *      `kernel/floor/{recipe,engine}-verdicts.ts` (W4-A1 demoted the floor/replay runners to `verify/**`),
+ *      the W4-A2 cores `kernel/receipts/{composite-host,script-replay}.ts`, and the W4-A3 core
+ *      `kernel/receipts/composite-script.ts` (W4-A3 demoted `verify-rpc.ts`, `verify-support.ts`,
+ *      `verify-runner.ts` and `agent-script-proof.ts` to `src/server/verify/{rpc,script}/**`).
  *      A root whose file or symbol disappears FAILS `--check` (no silent drop on moves).
  *   3. Call-graph walk from pure verdict/oracle root functions (`verifyReceipt`,
  *      `evaluateClaims`, `verifyCompositeReceipt`, `evaluateTerminalOracle`,
@@ -98,13 +97,14 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
     file: 'src/server/kernel/receipts/composite-host.ts',
     symbols: ['inspectCompositeHostOrigin', 'resolveCompositeTerminalExchange', 'resolveAgentProofPersistenceGate'],
   },
-  { file: 'src/server/verify-rpc.ts', symbols: ['VerifyRpcServer'] },
-  { file: 'src/server/agent-script-proof.ts', symbols: ['runAgentScriptProof', 'retestPersistedAgentScript'] },
-  // R3-05 soundness gap (W0-B): `verifyScript` produces the `kovo_verify` VerifyVerdict for every
-  // agent-authored proof script, so it MUST sit inside the independently reviewed kernel lane.
-  { file: 'src/server/verify-runner.ts', symbols: ['verifyScript'] },
-  // W4-A2: the pure verdict core `verifyScript` relays (all `{ confirmed: true }` decisions live here).
+  // W0-B / W4-A2: the pure `kovo_verify` VerifyVerdict core for every agent-authored proof script. The
+  // demoted runner `src/server/verify/script/verify-runner.ts::verifyScript` (W4-A3, layer `verify`) only runs
+  // the attempts and relays this verdict unchanged (all `{ confirmed: true }` decisions live here).
   { file: 'src/server/kernel/receipts/script-replay.ts', symbols: ['evaluateScriptReplayVerdict', 'findUnhandledServerError5xx'] },
+  // W4-A3: the multi-hop CompositeProofReceipt verdict of agent proof scripts; the demoted I/O shell
+  // `src/server/verify/script/agent-script-proof.ts::runAgentScriptProof` relays it. (`VerifyRpcServer`,
+  // now `src/server/verify/rpc/verify-rpc.ts`, relays `evaluateClaims` / `handleProve*` kernel verdicts.)
+  { file: 'src/server/kernel/receipts/composite-script.ts', symbols: ['evaluateCompositeScriptVerdict', 'selectDeepestConfirmedComposite'] },
 ])
 
 /**
@@ -709,6 +709,13 @@ export const VERDICT_TRIPWIRE_ALLOWLIST: readonly VerdictTripwireAllowEntry[] = 
     context: 'runProofWriterSpecialist>confirmedResult',
     maxHits: 1,
     justification: 'Specialist summary built only after the kernel `kovo_verify` relay above set `confirmed`; relay, not a producer.',
+  },
+  {
+    file: 'src/server/verify/script/verify-runner.ts',
+    rule: 'verdict-return-type',
+    context: 'verifyScript',
+    maxHits: 1,
+    justification: 'W4-A3 demoted I/O runner (layer `verify`): runs the isolated script attempts and returns the kernel `evaluateScriptReplayVerdict` (`src/server/kernel/receipts/script-replay.ts`) result verbatim; relay, never a producer.',
   },
   {
     file: 'src/server/runtime/tools/exploiter-tools.ts',

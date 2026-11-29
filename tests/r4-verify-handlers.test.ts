@@ -31,10 +31,10 @@ import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
   VerifyRpcServer,
-  evaluateClaims,
 } from '../src/server/verify-rpc.ts'
+import { evaluateClaims } from '../src/server/verify-claims.ts'
+import { assessSignedUrlMintDifferential } from '../src/server/kernel/support/signed-url-mint.ts'
 import {
-  assessSignedUrlMintDifferential,
   mintHostBooleanPair,
   stripBooleanPredicateSuffix,
   verifyBooleanArmBaseParity,

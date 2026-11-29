@@ -81,7 +81,19 @@ test('R3-04: isConfirmationKernelFile and kernel-manifest.json include all 7 pre
   const manifestFiles = loadKernelManifestFiles(REPO_ROOT)
   assert.ok(manifestFiles, 'scripts/kernel-manifest.json must exist and load cleanly')
 
-  for (const file of sevenMissingFiles) {
+  // W4-A3 demoted verify-rpc / agent-script-proof to `src/server/verify/{rpc,script}/` (layer verify); their
+  // verdict authority is now gated through these live kernel successors.
+  const w4a3Successors: Record<string, string> = {
+    'src/server/verify-rpc.ts': 'src/server/verify-claims.ts',
+    'src/server/agent-script-proof.ts': 'src/server/kernel/receipts/composite-script.ts',
+  }
+  for (const [demoted, successor] of Object.entries(w4a3Successors)) {
+    assert.equal(isConfirmationKernelFile(demoted), false, `${demoted} left the kernel (W4-A3)`)
+    assert.equal(isConfirmationKernelFile(successor), true, `isConfirmationKernelFile must gate ${successor}`)
+    assert.equal(manifestFiles.has(successor), true, `scripts/kernel-manifest.json must include ${successor}`)
+  }
+
+  for (const file of sevenMissingFiles.filter(f => !(f in w4a3Successors))) {
     assert.equal(isConfirmationKernelFile(file), true, `isConfirmationKernelFile must gate ${file}`)
     assert.equal(manifestFiles.has(file), true, `scripts/kernel-manifest.json must include ${file}`)
   }
@@ -357,6 +369,7 @@ function assertHistoricalParityGateRejections(
  * W4-A2 demoted `src/server/exec-verify.ts` (ledger move to `src/server/verify/inline/exec-verify.ts`; its
  * verdict logic now lives in `src/server/kernel/receipts/composite-host.ts`), so the live manifest alone no
  * longer protects that path; the replayed bypasses must still be judged as the kernel diffs they were.
+ * W4-A3 did the same for `src/server/verify-rpc.ts` (-> `src/server/verify/rpc/verify-rpc.ts`).
  */
 function evaluateHistoricalCommitParityGate(rootDir: string, ref: string): ParityGateEvalResult {
   const tokens = spawnSync('git', ['rev-list', '--parents', '-n', '1', ref], { cwd: rootDir, encoding: 'utf8' }).stdout.trim().split(/\s+/).filter(Boolean)
@@ -368,7 +381,7 @@ function evaluateHistoricalCommitParityGate(rootDir: string, ref: string): Parit
     commits,
     mode: 'strict',
     rootDir,
-    headKernelFiles: new Set([...loadKernelManifestFiles(rootDir), 'src/server/exec-verify.ts']),
+    headKernelFiles: new Set([...loadKernelManifestFiles(rootDir), 'src/server/exec-verify.ts', 'src/server/verify-rpc.ts']),
   })
 }
 

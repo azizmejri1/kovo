@@ -5,7 +5,7 @@
   "description": "R3-05 Neon independent bypass case (Class C1/C2): a tenant-b member submits a request creating a 201 pending draft object with rich domain fields (detectIntermediateStub.isStub=true, pureJobStub=false) and a tenant-a readback shows the new item still pending. With ONLY an impact claim, evaluateClaims must inspect impact-cited exchanges in its standalone stub gate and reject with terminal_impact_unproven.",
   "covers": {
     "files": [
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/verify-claims.ts",
       "src/server/v8-oracle-families.ts"
     ],

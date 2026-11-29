@@ -178,7 +178,7 @@ import type {
   AgentToolName,
   SettlementToolPhase,
 } from "../tools/agent-tool-registry.ts"
-import type { KovoVerifyAliasKey } from "../../verify-runner.ts"
+import type { KovoVerifyAliasKey } from "../../kernel/receipts/script-replay.ts"
 
 export {
   AGENT_TOOL_NAMES,

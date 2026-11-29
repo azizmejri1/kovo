@@ -523,7 +523,7 @@ test('H-6: setup/cleanup capabilities cannot launders DAG provenance and async_j
 })
 
 test('H-1/H-2/H-7: runner fact custody, floor oracle events, and carrier-body hydration stay host-derived', () => {
-  const runnerSource = readFileSync(join(repoRoot, 'src/server/verify-runner.ts'), 'utf8')
+  const runnerSource = readFileSync(join(repoRoot, resolveCanonicalPath('src/server/verify-runner.ts', loadRepoMoveLedger(repoRoot))), 'utf8')
   assert.match(runnerSource, /HostFactLog\.fromTranscriptStore\(session\.transcript\)/)
   assert.match(runnerSource, /evaluateClaims\(session\.transcript, parsed\.claims, \{\s*factLog,/s)
 

@@ -352,7 +352,21 @@ describe('W0-C check-layer-boundaries', () => {
     const resolver = createLayerResolver(map)
     const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/kernel-manifest.json'), 'utf8')) as { files: string[] }
     assert.equal(manifest.files.length >= 32, true)
-    for (const f of manifest.files) assert.equal(resolver.layerOf(f), 'kernel', `${f} must map to kernel (D1=A)`)
+    const raw = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/kernel-manifest.json'), 'utf8')) as {
+      entries: Array<{ file: string; reasons: string[] }>
+    }
+    for (const f of manifest.files) {
+      const layer = resolver.layerOf(f)
+      if (layer === 'core') {
+        // W4-A3: a pure `core` primitive shared with discovery (e.g. core/text/response-similarity.ts) may be a
+        // call-graph-reachable kernel member: core's allow-list (shared, core) is a subset of kernel's, so it can
+        // never reach I/O layers. It must never be a kernel entry root or export-signature verdict producer.
+        const reasons = raw.entries.find(e => e.file === f)?.reasons ?? []
+        assert.deepEqual(reasons, ['call_graph_reachable'], `${f} (core) may only be a call-graph-reachable kernel helper (D1=A)`)
+        continue
+      }
+      assert.equal(layer, 'kernel', `${f} must map to kernel (D1=A)`)
+    }
   })
 })
 

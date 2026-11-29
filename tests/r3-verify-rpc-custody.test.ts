@@ -28,6 +28,7 @@ import type { Grant, WireCredentialProvenance } from '../src/server/broker.ts'
 import { resetRunCustodyBudgets } from '../src/server/derived-custody.ts'
 import { HostFactLog, deriveAmbientAuthFromHeaders } from '../src/server/host-fact-log.ts'
 import { assessInjectionImpact, matchStrippedInjectionFingerprint } from '../src/server/oracle-invariants.ts'
+import { defaultHostMintedOracle } from '../src/server/proof-receipt.ts'
 import type { ResolvedPersona } from '../src/server/persona-vault.ts'
 import {
   VERIFY_NONCE_HEADER,
@@ -684,7 +685,7 @@ test('R3-C-4: prove.differential rejects mismatched boolean base values (integer
   t.after(() => resetRunCustodyBudgets(runId))
 
   // Pure unit checks for host-minted pair + base stripping
-  const minted = mintHostBooleanPair('42', { style: 'numeric' })
+  const minted = mintHostBooleanPair('42', { style: 'numeric', oracle: { mintBooleanPair: (b, o) => defaultHostMintedOracle.mintBooleanPair(b, { ...o, binding: { runId } }) } })
   assert.equal(stripBooleanPredicateSuffix(minted.trueValue).baseValue, '42')
   assert.equal(stripBooleanPredicateSuffix(minted.trueValue).predicateTruth, true)
   assert.equal(stripBooleanPredicateSuffix(minted.falseValue).baseValue, '42')

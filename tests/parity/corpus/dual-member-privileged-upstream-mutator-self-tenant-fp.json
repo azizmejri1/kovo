@@ -7,7 +7,7 @@
   "covers": {
     "files": [
       "src/server/composite-receipt.ts",
-      "src/server/agent-script-proof.ts",
+      "src/server/kernel/receipts/composite-script.ts",
       "src/server/causal-proof-compiler.ts",
       "src/server/composite-autodag.ts",
       "src/server/v8-oracle-hydrate.ts"

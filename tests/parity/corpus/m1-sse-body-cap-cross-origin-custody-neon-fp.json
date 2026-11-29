@@ -6,7 +6,7 @@
   "description": "Independent R3-05 bypass-variant pin: member_a of tenant-a receives an SSE event-stream export grant and successfully reads its own tenant-a resource with a JSON-body capability, while pairing that 200 against an unauthenticated 403 control caused by a rejected cross-origin or malformed custom-header capability. A self-inflicted unauthenticated denial paired against an own-tenant access must never confirm cross-tenant BOLA.",
   "covers": {
     "files": [
-      "src/server/verify-rpc.ts"
+      "src/server/verify-claims.ts"
     ],
     "classes": [
       "bola",
