@@ -293,7 +293,7 @@ test('budget and K=6 invariants are unchanged by the floor lane', async (t) => {
 })
 
 test('no benchmark token literals or mandatory English route gates remain in the engine', () => {
-  const source = readFileSync(new URL('../src/server/deterministic-engine.ts', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../src/server/discovery/detectors/deterministic-engine.ts', import.meta.url), 'utf8')
   assert.doesNotMatch(source, /rb\[cst?\]_/, 'benchmark token literal must not remain')
   assert.ok(!source.includes('reveal=0'), 'no reveal=0 assumption')
   assert.ok(!source.includes('strongSqlName'), 'no mandatory SQL name gate')

@@ -62,7 +62,7 @@ describe('WS-11 static lint (R4-H-15 & R4-H-16)', () => {
     const postGraphFiles = [
       'invariant-synthesizer.ts',
       'program-graph.ts',
-      'phase0-recon.ts',
+      'discovery/providers/phase0-recon.ts',
     ] as const
 
     const sliceSplitViolations: string[] = []
@@ -98,7 +98,7 @@ describe('WS-11 static lint (R4-H-15 & R4-H-16)', () => {
     )
 
     // Verify `phase0-recon.ts` inferServerActionPageRoute does not do per-action raw `.code.includes(` scans
-    const phase0Src = readFileSync(join(SERVER_DIR, 'phase0-recon.ts'), 'utf8')
+    const phase0Src = readFileSync(join(SERVER_DIR, 'discovery/providers/phase0-recon.ts'), 'utf8')
     const inferMatch = /const inferServerActionPageRoute\s*=\s*\([^)]*\)[^{]*\{[\s\S]*?\n  \}/.exec(phase0Src)
     assert.ok(inferMatch, 'phase0-recon.ts must define inferServerActionPageRoute')
     assert.equal(

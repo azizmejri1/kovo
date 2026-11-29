@@ -230,6 +230,41 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move"
+    },
+    {
+      "from": "src/server/phase0-recon.ts",
+      "to": "src/server/discovery/providers/phase0-recon.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/phase0-sibling-verbs.ts",
+      "to": "src/server/discovery/providers/phase0-sibling-verbs.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/deterministic-engine.ts",
+      "to": "src/server/discovery/detectors/deterministic-engine.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/semantic-audit.ts",
+      "to": "src/server/discovery/audit/semantic-audit.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/coverage-gaps.ts",
+      "to": "src/server/discovery/audit/coverage-gaps.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
     }
   ]
 }

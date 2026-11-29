@@ -45,7 +45,6 @@
     "src/server/board-tools.ts::boardExecutionWiring",
     "src/server/board-tools.ts::boardPeerSpecialistHandles",
     "src/server/board-tools.ts::warmSpecialists",
-    "src/server/boundary/browser/port.ts::createBrowserPort",
     "src/server/broker.ts::isPublicAddress",
     "src/server/browser-session-auth.ts::getBrowserCaptureManager",
     "src/server/browser-session-auth.ts::redeemCapturedBrowserSession",
@@ -60,8 +59,6 @@
     "src/server/cve-broker.ts::parseDependencyManifests",
     "src/server/deterministic-engine.ts::endpointClassPairKey",
     "src/server/deterministic-engine.ts::stepCoveredByConfirmedPairs",
-    "src/server/discovery/graph/view.ts::createGraphView",
-    "src/server/discovery/surface/http.ts::createScopedHttpClient",
     "src/server/egress-sanitizer.ts::describeJsonTopKeys",
     "src/server/egress-sanitizer.ts::extractSafeSealRegexMatch",
     "src/server/egress-sanitizer.ts::sanitizeHttpHeaders",
@@ -112,8 +109,6 @@
     "src/server/phase0-recon.ts::paramDiscoveryConfidence",
     "src/server/probes/context.ts::surfaceParamLocations",
     "src/server/probes/injection.ts::pickGroundTerm",
-    "src/server/probes/registry.ts::ownedProbeClasses",
-    "src/server/probes/registry.ts::probeFamilyFor",
     "src/server/program-graph.ts::CODE_DATAFLOW_SLICE_EXPANDED_BYTES",
     "src/server/program-graph.ts::attachCodeSlicesToHypotheses",
     "src/server/program-graph.ts::describeGuardDiffs",
@@ -161,24 +156,6 @@
     "src/server/worker-backend.ts::workerProcessSessionId"
   ],
   "ticketedAdditions": [
-    {
-      "key": "src/server/boundary/browser/port.ts::createBrowserPort",
-      "owner": "arch-w2b-discovery-engine",
-      "ticket": "W2B-WIRE-DISCOVERY-SPI-FACTORIES",
-      "expires": "2026-12-13"
-    },
-    {
-      "key": "src/server/discovery/graph/view.ts::createGraphView",
-      "owner": "arch-w2b-discovery-engine",
-      "ticket": "W2B-WIRE-DISCOVERY-SPI-FACTORIES",
-      "expires": "2026-12-13"
-    },
-    {
-      "key": "src/server/discovery/surface/http.ts::createScopedHttpClient",
-      "owner": "arch-w2b-discovery-engine",
-      "ticket": "W2B-WIRE-DISCOVERY-SPI-FACTORIES",
-      "expires": "2026-12-13"
-    },
     {
       "key": "src/server/floor-recipe-engine.ts::assessBflaImpact",
       "owner": "d2-delete-jq-vm",

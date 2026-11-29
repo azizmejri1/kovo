@@ -466,7 +466,7 @@ describe('Round-0 stage stepper, live telemetry, and collapsed traffic drawer', 
   })
 
   it('preserves browser-safety and source invariants across leased files', () => {
-    const phase0Src = readFileSync(join(REPO_ROOT, 'src/server/phase0-recon.ts'), 'utf8')
+    const phase0Src = readFileSync(join(REPO_ROOT, 'src/server/discovery/providers/phase0-recon.ts'), 'utf8')
     const inspectorSrc = readFileSync(join(REPO_ROOT, 'src/components/run/views/workflow-inspector.tsx'), 'utf8')
     const graphSrc = readFileSync(join(REPO_ROOT, 'src/components/run/views/workflow-graph.tsx'), 'utf8')
     const formatSrc = readFileSync(join(REPO_ROOT, 'src/components/run/format.ts'), 'utf8')
