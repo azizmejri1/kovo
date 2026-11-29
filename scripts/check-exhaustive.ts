@@ -8,7 +8,7 @@
  *   - `RunStatus` (`src/domain.ts`)
  *   - `WorkerStatus` (`src/domain.ts`)
  *   - `FindingStatus` (`src/domain.ts`)
- *   - `ReplayVerdict` & `RetestVerdict` (`src/server/replay-verifier.ts`)
+ *   - `ReplayVerdict` & `RetestVerdict` (`src/server/verify/replay/replay-verifier.ts`, via the move ledger)
  *   - `DynamicRetestVerdict` (`src/domain.ts`)
  *   - `FindingDisposition` (`src/findings-view.ts`)
  *   - `RunStatusCategory` (`src/server/run-status.ts`)
@@ -32,6 +32,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
+import { loadRepoMoveLedger, resolveCanonicalPath } from './lib/path-aliases.ts'
 
 export interface GuardedUnionSpec {
   readonly name: string
@@ -148,7 +149,9 @@ function parseStepStatusKeysFromFile(absPath: string): string[] {
 export function loadDefaultGuardedUnions(rootDir: string): GuardedUnionSpec[] {
   const stepStatusPath = join(rootDir, 'src', 'step-status.ts')
   const domainPath = join(rootDir, 'src', 'domain.ts')
-  const replayVerifierPath = join(rootDir, 'src', 'server', 'replay-verifier.ts')
+  // W4-A1: the replay verifier is ledger-moved (`scripts/path-moves.json`); read the canonical file, not the shim.
+  const replayVerifierRel = resolveCanonicalPath('src/server/replay-verifier.ts', loadRepoMoveLedger(rootDir))
+  const replayVerifierPath = join(rootDir, ...replayVerifierRel.split('/'))
   const findingsViewPath = join(rootDir, 'src', 'findings-view.ts')
   const runStatusPath = join(rootDir, 'src', 'server', 'run-status.ts')
 
@@ -169,8 +172,8 @@ export function loadDefaultGuardedUnions(rootDir: string): GuardedUnionSpec[] {
     add('DynamicRetestVerdict', 'src/domain.ts', parseConstArrayUnionFromFile(domainPath, 'dynamicRetestVerdicts'))
   }
   if (existsSync(replayVerifierPath)) {
-    add('ReplayVerdict', 'src/server/replay-verifier.ts', parseStringUnionFromFile(replayVerifierPath, 'ReplayVerdict'))
-    add('RetestVerdict', 'src/server/replay-verifier.ts', parseStringUnionFromFile(replayVerifierPath, 'RetestVerdict'))
+    add('ReplayVerdict', replayVerifierRel, parseStringUnionFromFile(replayVerifierPath, 'ReplayVerdict'))
+    add('RetestVerdict', replayVerifierRel, parseStringUnionFromFile(replayVerifierPath, 'RetestVerdict'))
   }
   if (existsSync(findingsViewPath)) {
     add('FindingDisposition', 'src/findings-view.ts', parseStringUnionFromFile(findingsViewPath, 'FindingDisposition'))

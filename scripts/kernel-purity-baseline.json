@@ -3,13 +3,13 @@
   "generator": "scripts/check-kernel-purity.ts",
   "totals": {
     "disallowed-node-import": 14,
-    "external-value-import": 63,
-    "module-level-mutable-state": 107,
-    "nondeterministic-call": 55,
+    "external-value-import": 53,
+    "module-level-mutable-state": 101,
+    "nondeterministic-call": 38,
     "async-in-verdict-core": 0,
-    "async-in-runner": 92
+    "async-in-runner": 48
   },
-  "total": 331,
+  "total": 254,
   "files": {
     "src/server/agent-script-proof.ts": {
       "disallowed-node-import": 2,
@@ -30,20 +30,9 @@
     },
     "src/server/exec-verify.ts": {
       "disallowed-node-import": 2,
-      "external-value-import": 21,
+      "external-value-import": 23,
       "nondeterministic-call": 9,
       "async-in-runner": 7
-    },
-    "src/server/floor-recipe-engine.ts": {
-      "external-value-import": 9,
-      "module-level-mutable-state": 3,
-      "nondeterministic-call": 11,
-      "async-in-runner": 12
-    },
-    "src/server/floor-recipes.ts": {
-      "module-level-mutable-state": 3,
-      "nondeterministic-call": 6,
-      "async-in-runner": 28
     },
     "src/server/host-fact-log.ts": {
       "external-value-import": 1,
@@ -72,10 +61,6 @@
       "external-value-import": 2,
       "module-level-mutable-state": 6,
       "nondeterministic-call": 5
-    },
-    "src/server/replay-verifier.ts": {
-      "external-value-import": 3,
-      "async-in-runner": 4
     },
     "src/server/terminal-oracle-registry.ts": {
       "module-level-mutable-state": 2

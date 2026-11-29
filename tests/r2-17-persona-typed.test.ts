@@ -561,7 +561,7 @@ test('R3-19: monotone AST ratchet enforces ZERO direct parseRoleLabel() calls ou
     'src/server/v8-oracle-hydrate.ts',
     'src/server/host-fact-log.ts',
     'src/server/composite-receipt.ts',
-    'src/server/floor-recipe-engine.ts',
+    resolveCanonicalPath('src/server/floor-recipe-engine.ts', loadRepoMoveLedger(REPO_ROOT)),
     'src/server/exec-verify.ts',
     'src/server/agent-script-proof.ts',
   ]) {

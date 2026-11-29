@@ -185,11 +185,10 @@ test('composite-terminal: deterministic precedence and exact parity between comp
 
 test('check-contract-change identifies all confirmation-kernel files and loads checked-in parity corpus IDs', () => {
   const kernelFiles = [
-    'src/server/replay-verifier.ts',
+    'src/server/kernel/floor/recipe-verdicts.ts',
+    'src/server/kernel/floor/engine-verdicts.ts',
     'src/server/verify-claims.ts',
     'src/server/proof-receipt.ts',
-    'src/server/floor-recipes.ts',
-    'src/server/floor-recipe-engine.ts',
     'src/server/composite-receipt.ts',
     'src/server/composite-terminal.ts',
     'src/server/oracle-invariants.ts',
@@ -200,6 +199,17 @@ test('check-contract-change identifies all confirmation-kernel files and loads c
   ]
   for (const f of kernelFiles) {
     assert.equal(isConfirmationKernelFile(f), true, `expected ${f} to match confirmation-kernel classifier`)
+  }
+  // W4-A1: the live floor/replay runners (and their D3=A shims) are demoted out of the kernel.
+  for (const f of [
+    'src/server/replay-verifier.ts',
+    'src/server/floor-recipes.ts',
+    'src/server/floor-recipe-engine.ts',
+    'src/server/verify/replay/replay-verifier.ts',
+    'src/server/verify/floor/floor-recipes.ts',
+    'src/server/verify/floor/floor-recipe-engine.ts',
+  ]) {
+    assert.equal(isConfirmationKernelFile(f), false, `expected demoted runner ${f} outside the confirmation kernel`)
   }
   assert.equal(isConfirmationKernelFile('src/server/floor-recipe.test.ts'), false)
   assert.equal(isConfirmationKernelFile('src/server/ui-server.ts'), false)

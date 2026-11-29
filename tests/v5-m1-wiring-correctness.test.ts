@@ -37,7 +37,7 @@ import {
   extractSpecDedupeFields,
 } from '../src/server/dedupe.ts'
 import { Execution } from '../src/server/execution.ts'
-import { assessBflaImpact } from '../src/server/floor-recipe-engine.ts'
+import { assessBflaImpact } from '../src/server/kernel/floor/engine-verdicts.ts'
 import { wiredRecipeForSpecKind } from '../src/server/floor-recipes.ts'
 import { buildInlineVerifyFeedback } from '../src/server/replay-verifier.ts'
 import { templateIdsForCves } from '../src/server/cve-broker.ts'

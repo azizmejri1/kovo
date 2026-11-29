@@ -18,10 +18,8 @@ import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { RequestBroker } from '../src/server/broker.ts'
 import { CanaryBroker } from '../src/server/canary-broker.ts'
 import { Execution, probeCanaryClass } from '../src/server/execution.ts'
-import {
-  applyReceiptGate,
-  buildReplayReceipt,
-} from '../src/server/floor-recipe-engine.ts'
+import { buildReplayReceipt } from '../src/server/floor-recipe-engine.ts'
+import { applyReceiptGate } from '../src/server/kernel/floor/engine-verdicts.ts'
 import {
   proofReceiptMode,
   retestReplaySpec,

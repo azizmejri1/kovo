@@ -514,6 +514,30 @@
       "shimExpiresWave": "W4-D",
       "kind": "move",
       "astFingerprint": "4559f29baff852ce1b6edc9d59da700044dbb883b507f95f9f6b5b6c0cad1ba6"
+    },
+    {
+      "from": "src/server/floor-recipes.ts",
+      "to": "src/server/verify/floor/floor-recipes.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "7de00aef83f0bbf7065f471c9bc6169ed2af5a2b9818581d770282bab67867e9"
+    },
+    {
+      "from": "src/server/floor-recipe-engine.ts",
+      "to": "src/server/verify/floor/floor-recipe-engine.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "b8d02d985df11316c24d10a92796cba2020b2bbc81c447b60828a2826eb44902"
+    },
+    {
+      "from": "src/server/replay-verifier.ts",
+      "to": "src/server/verify/replay/replay-verifier.ts",
+      "wave": "W4",
+      "shimExpiresWave": "W4-D",
+      "kind": "move",
+      "astFingerprint": "ec251f8aaca9d28a7b74cfe1fa79a1bc227761f11cb64c70d43e8cf9d4ff4b23"
     }
   ]
 }

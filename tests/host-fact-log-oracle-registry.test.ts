@@ -21,9 +21,10 @@ import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import { DerivedCapabilityVault } from '../src/server/derived-custody.ts'
 import { createEgressSanitizer } from '../src/server/egress-sanitizer.ts'
 import {
+  buildReplayReceipt,
   proofReceiptMode as floorProofReceiptMode,
-  receiptCheckForResult,
 } from '../src/server/floor-recipe-engine.ts'
+import { receiptCheckForResult } from '../src/server/kernel/floor/engine-verdicts.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import {
   assessBusinessLogicImpact,
@@ -445,7 +446,7 @@ test('floor-recipe-engine: fails closed when strict receipt cannot be built, use
     evidencePayload: { steps: { c1: { id: 'c1', role: 'control', status: 200 }, p1: { id: 'p1', role: 'probe', status: 200 } } },
     exchangeIds: ['ex-1', 'ex-2'],
     exchanges: [],
-  })
+  }, buildReplayReceipt)
   assert.equal(strictFailClosed.verdict, 'inconclusive', 'strict mode must fail closed when receipt cannot be built')
   assert.equal(strictFailClosed.outcome.confirmed, false)
   assert.match(strictFailClosed.outcome.reason ?? '', /fail-closed/i)
@@ -459,7 +460,7 @@ test('floor-recipe-engine: fails closed when strict receipt cannot be built, use
     evidencePayload: { steps: { c1: { id: 'c1', role: 'control', status: 200 }, p1: { id: 'p1', role: 'probe', status: 200 } } },
     exchangeIds: ['ex-1', 'ex-2'],
     exchanges: [],
-  })
+  }, buildReplayReceipt)
   assert.equal(shadowMode.verdict, 'confirmed')
 
   // oracle-invariants: open_redirect (CWE-601) must never be misclassified as disclosure even with "exposure"/"leak" text

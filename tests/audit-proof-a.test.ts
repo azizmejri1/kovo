@@ -14,6 +14,7 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { buildReplayReceipt } from '../src/server/floor-recipe-engine.ts'
 import { HostFactLog, parseBodyFromCarrierText } from '../src/server/host-fact-log.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
@@ -595,9 +596,11 @@ test('audit proof-kernel file budgets and benchmark-literal contamination remain
   for (const [file, max] of Object.entries(budgets)) {
     assert.ok(readFileSync(join(repoRoot, file), 'utf8').split('\n').length <= max, `${file} exceeded ${max} LOC`)
   }
-  assert.ok(readFileSync(join(repoRoot, 'src/server/replay-verifier.ts'), 'utf8').split('\n').length < 1000)
+  const moveLedger = loadRepoMoveLedger(repoRoot)
+  const replayVerifierPath = resolveCanonicalPath('src/server/replay-verifier.ts', moveLedger)
+  assert.ok(readFileSync(join(repoRoot, replayVerifierPath), 'utf8').split('\n').length < 1000)
   const forbidden = [/\bpaygrid\b/i, /\bshipforge\b/i, /\bnexusiam\b/i, /\bconnecthub\b/i, /\b(?:PG|SF|NX|CH)-C\d+\b/, /vault\.internal/i, /registry\.internal/i, /billing\.internal/i, /mh_fake_/i]
-  for (const file of [...Object.keys(budgets), 'src/server/replay-verifier.ts', 'src/server/host-fact-log.ts', 'src/server/v8-oracle-hydrate.ts', 'src/server/terminal-oracle-registry.ts', 'src/server/proof-receipt.ts', 'src/server/floor-recipe-engine.ts', 'src/server/verify-runner.ts']) {
+  for (const file of [...Object.keys(budgets), replayVerifierPath, 'src/server/host-fact-log.ts', 'src/server/v8-oracle-hydrate.ts', 'src/server/terminal-oracle-registry.ts', 'src/server/proof-receipt.ts', resolveCanonicalPath('src/server/floor-recipe-engine.ts', moveLedger), 'src/server/verify-runner.ts']) {
     const source = readFileSync(join(repoRoot, file), 'utf8')
     for (const pattern of forbidden) assert.equal(pattern.test(source), false, `${file} contains a benchmark literal`)
   }

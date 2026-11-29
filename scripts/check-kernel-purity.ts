@@ -56,9 +56,6 @@ export type KernelFileRole = 'verdict-core' | 'runner'
 export const KERNEL_RUNNER_FILES: ReadonlySet<string> = new Set([
   'src/server/agent-script-proof.ts',
   'src/server/exec-verify.ts',
-  'src/server/floor-recipe-engine.ts',
-  'src/server/floor-recipes.ts',
-  'src/server/replay-verifier.ts',
   'src/server/verify-fix-predicate.ts',
   'src/server/verify-prove-handlers.ts',
   'src/server/verify-rpc.ts',

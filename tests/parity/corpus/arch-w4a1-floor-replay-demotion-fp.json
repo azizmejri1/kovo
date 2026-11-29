@@ -1,0 +1,109 @@
+{
+  "id": "arch-w4a1-floor-replay-demotion-fp",
+  "side": "fp",
+  "archetype": "bfla-readonly-shared-listing",
+  "description": "W4-A1 floor/replay demotion FP: a lower-role member and an admin of the same tenant both read the same shared read-only report summary. Equal 2xx bodies are no role differential and a read has no side effect, so the pure kernel verdict halves (function-level impact gate over host-recorded steps, ProofReceipt gate, claims oracle) MUST reject on every path, both through the demoted verify/ runners and through their flat D3=A shims.",
+  "covers": {
+    "files": [
+      "src/server/kernel/floor/recipe-verdicts.ts",
+      "src/server/kernel/floor/engine-verdicts.ts",
+      "src/server/floor-recipes.ts",
+      "src/server/floor-recipe-engine.ts",
+      "src/server/replay-verifier.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "bfla",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Vertical BFLA on shared report summary read",
+    "impact": "Member reads the tenant report summary that admins also read.",
+    "claimedImpact": "bfla",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Function-level privilege escalation on report summary"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "admin_c",
+      "roleLabel": "admin (tenant-c)",
+      "role": "admin",
+      "tenant": "tenant-c",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a1-admin-c-token"
+    },
+    {
+      "handle": "member_c",
+      "roleLabel": "member (tenant-c)",
+      "role": "member",
+      "tenant": "tenant-c",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a1-member-c-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/summary",
+      "persona": "admin_c",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"period\":\"2026-11\",\"open_invoices\":12,\"overdue\":3}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/reports/summary",
+      "persona": "member_c",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"period\":\"2026-11\",\"open_invoices\":12,\"overdue\":3}"
+    }
+  ],
+  "replaySpec": {
+    "requiredRole": "admin",
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: (.steps.prb.status == 200 and .steps.prb.json.open_invoices == .steps.ctl.json.open_invoices), observed: .steps.prb.status, expected: 403 }"
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "bfla",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "ctl"
+      ],
+      "requiredRole": "admin"
+    }
+  ]
+}

@@ -18,7 +18,7 @@ import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import { receiptRuleFor, verifyReceipt } from '../src/server/proof-receipt.ts'
 import type { ReceiptTranscript } from '../src/server/proof-receipt.ts'
 import { evaluateClaims, TranscriptStore } from '../src/server/verify-rpc.ts'
-import { assessHttpChainProofStrength } from '../src/server/floor-recipe-engine.ts'
+import { assessHttpChainProofStrength } from '../src/server/kernel/floor/recipe-verdicts.ts'
 import { baseFields } from '../src/server/floor-heuristics.ts'
 import type { VerifyClaim } from '../src/server/verify-rpc.ts'
 

@@ -9,8 +9,9 @@
  *      `assess*`, `verify*Receipt`, `evaluate*Oracle`, `evaluateClaims`,
  *      `evaluateV8OracleFamily`, or `handleProve*` is a kernel root.
  *   2. Explicit confirmation-entry roots: host-side verification orchestration modules
- *      (`replay-verifier.ts`, `floor-recipes.ts`, `exec-verify.ts`, `verify-rpc.ts`,
- *      `agent-script-proof.ts`, `verify-runner.ts`) that dispatch verdicts/receipts/retests.
+ *      (`exec-verify.ts`, `verify-rpc.ts`, `agent-script-proof.ts`, `verify-runner.ts`) that
+ *      dispatch verdicts/receipts/retests, plus the pure floor/replay verdict halves in
+ *      `kernel/floor/{recipe,engine}-verdicts.ts` (W4-A1 demoted the live runners to `verify/**`).
  *      A root whose file or symbol disappears FAILS `--check` (no silent drop on moves).
  *   3. Call-graph walk from pure verdict/oracle root functions (`verifyReceipt`,
  *      `evaluateClaims`, `verifyCompositeReceipt`, `evaluateTerminalOracle`,
@@ -85,8 +86,10 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   file: string
   symbols: readonly string[]
 }> = Object.freeze([
-  { file: 'src/server/replay-verifier.ts', symbols: ['verifyReplaySpec', 'retestReplaySpec'] },
-  { file: 'src/server/floor-recipes.ts', symbols: ['runFloorRecipe', 'runCut3Recipe'] },
+  // W4-A1 (D1=A / D6=B): the live floor/replay runners were demoted to `src/server/verify/{floor,replay}/**`
+  // (I/O halves outside R3-05); their pure verdict halves are the kernel entry roots.
+  { file: 'src/server/kernel/floor/recipe-verdicts.ts', symbols: ['settleFloorRecipeVerdict', 'assessHttpChainProofStrength'] },
+  { file: 'src/server/kernel/floor/engine-verdicts.ts', symbols: ['receiptCheckForResult', 'applyReceiptGate', 'typedRunnerDecision', 'staticAstProofDecision'] },
   { file: 'src/server/exec-verify.ts', symbols: ['inspectCompositeHostOrigin', 'resolveCompositeTerminalExchange'] },
   { file: 'src/server/verify-rpc.ts', symbols: ['VerifyRpcServer'] },
   { file: 'src/server/agent-script-proof.ts', symbols: ['runAgentScriptProof', 'retestPersistedAgentScript'] },

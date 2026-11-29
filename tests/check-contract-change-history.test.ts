@@ -19,6 +19,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { isPureReexportShim, loadRepoMoveLedger } from '../scripts/lib/path-aliases.ts'
 import {
   checkGitRepo,
   detectContractChanges,
@@ -168,13 +169,20 @@ test('R3-04 corpus covers: all 40 corpus files declare valid covers.files/classe
   const cases = loadParityCorpusCases(REPO_ROOT)
   assert.ok(cases.size >= 40, `expected >= 40 parity corpus cases, found ${cases.size}`)
 
+  // W4-A1: the parity gate protects base ∪ head kernel files, so the historical path of a runner
+  // demoted out of the kernel (kernel -> `src/server/verify/**`) stays citable while its ledger-recorded
+  // D3=A shim is still live on disk; once the shim is deleted the entry must be re-pointed.
+  const moveLedger = loadRepoMoveLedger(REPO_ROOT)
+  const isLiveDemotionShim = (f: string): boolean =>
+    moveLedger.moves.some(m => m.from === f && m.to.startsWith('src/server/verify/')) && isPureReexportShim(join(REPO_ROOT, f))
+
   const coveredKernelFiles = new Set<string>()
   for (const [id, meta] of cases) {
     assert.ok(meta.covers, `corpus case ${id} must declare covers: { files, classes }`)
     assert.ok(meta.covers.files.length > 0, `corpus case ${id} must declare non-empty covers.files`)
     assert.ok(meta.covers.classes.length > 0, `corpus case ${id} must declare non-empty covers.classes`)
     for (const f of meta.covers.files) {
-      assert.ok(manifestFiles.has(f), `corpus case ${id} covers.files entry "${f}" is not in scripts/kernel-manifest.json`)
+      assert.ok(manifestFiles.has(f) || isLiveDemotionShim(f), `corpus case ${id} covers.files entry "${f}" is not in scripts/kernel-manifest.json`)
       coveredKernelFiles.add(f)
     }
   }
@@ -305,18 +313,12 @@ function assertHistoricalParityGateRejections(
   assert.ok(res13337ae.reason?.includes('src/server/exec-verify.ts'), `${label}: 13337ae reason must name exec-verify.ts`)
 
   // 2) fafeb3c: floor-recipe-engine + oracle-invariants + replay-verifier citing unrelated r4-h5-h6-rbac-fp.
+  //    Evaluated against the live manifest: W4-A1 demoted the floor/replay runners to
+  //    `src/server/verify/**`, so only oracle-invariants.ts remains a kernel file (still uncovered).
   assert.equal(resFafeb3c.required, true, `${label}: fafeb3c must trigger the confirmation-kernel gate`)
   assert.equal(resFafeb3c.ok, false, `${label}: fafeb3c MUST FAIL (cited r4-h5-h6-rbac-fp does not cover changed files)`)
-  assert.deepEqual(resFafeb3c.kernelFilesTouched, [
-    'src/server/floor-recipe-engine.ts',
-    'src/server/oracle-invariants.ts',
-    'src/server/replay-verifier.ts',
-  ])
-  assert.deepEqual(resFafeb3c.uncoveredKernelFiles, [
-    'src/server/floor-recipe-engine.ts',
-    'src/server/oracle-invariants.ts',
-    'src/server/replay-verifier.ts',
-  ])
+  assert.deepEqual(resFafeb3c.kernelFilesTouched, ['src/server/oracle-invariants.ts'])
+  assert.deepEqual(resFafeb3c.uncoveredKernelFiles, ['src/server/oracle-invariants.ts'])
   assert.deepEqual(resFafeb3c.parityCaseTrailers, ['r4-h5-h6-rbac-fp'])
   assert.deepEqual(resFafeb3c.validParityCaseIds, ['r4-h5-h6-rbac-fp'])
   assert.ok(

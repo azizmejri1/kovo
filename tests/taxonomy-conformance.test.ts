@@ -198,7 +198,8 @@ test('R2-15 ratchet: cross-table taxonomy disagreements never increase and no ne
 
 test('R2-15 ratchet: CWE-(?:...) regex alternation sites across src/ stay strictly non-increasing', () => {
   const ALLOWED_CWE_ALT_FILES = new Set([
-    'src/server/floor-recipe-engine.ts',
+    // W4-A1: the http_chain authorization-claim matcher moved verbatim with the pure verdict half.
+    'src/server/kernel/floor/recipe-verdicts.ts',
     'src/server/oracle-invariants.ts',
   ])
   const srcFiles = collectSourceFiles(join(REPO_ROOT, 'src'))

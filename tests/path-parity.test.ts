@@ -33,11 +33,12 @@ import { resolveCompositeTerminalExchange } from '../src/server/composite-termin
 import { inspectCompositeHostOrigin, type HostRecordedExchangeView } from '../src/server/exec-verify.ts'
 import {
   RECEIPT_EXEMPT_HOST_SPEC_KINDS,
+  buildReplayReceipt,
   classifyRetestHealth,
   isReceiptExemptHostSpec,
-  receiptCheckForResult,
   retestPersistedRecipe,
 } from '../src/server/floor-recipe-engine.ts'
+import { receiptCheckForResult } from '../src/server/kernel/floor/engine-verdicts.ts'
 import { cut3FloorRecipe, runCut3Recipe, type FloorRecipeExecution } from '../src/server/floor-recipes.ts'
 import { HostFactLog } from '../src/server/host-fact-log.ts'
 import { buildCompositeVerifyOptionsFromGrant } from '../src/server/agent-script-proof.ts'
@@ -72,6 +73,7 @@ import { TranscriptStore, evaluateClaims, type VerifyClaim } from '../src/server
 import { VERIFY_NONCE_HEADER, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_HEADER, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../src/server/verify-rpc.ts'
 import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/worker-backend.ts'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -1250,7 +1252,7 @@ test('path parity [floor-recipe-engine]: receiptCheckForResult + injection_finge
         },
         exchangeIds,
         exchanges,
-      })
+      }, buildReplayReceipt)
       const wantConfirmed = expectedVerdictFor('floor-recipe-engine', c, perm)
       if (wantConfirmed) {
         assert.equal(
@@ -1824,10 +1826,11 @@ test('isPureJobOrHandleStubChain: rejects pure job/handle stubs while preserving
 })
 
 test('static hygiene guards: thin verifier LOC, typed Tier-1 recipe gate, and zero unstripped matchInjectionFingerprint', () => {
-  const replayVerifier = readFileSync(join(REPO_ROOT, 'src/server/replay-verifier.ts'), 'utf8')
+  const moveLedger = loadRepoMoveLedger(REPO_ROOT)
+  const replayVerifier = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/replay-verifier.ts', moveLedger)), 'utf8')
   const verifyClaims = readFileSync(join(REPO_ROOT, 'src/server/verify-claims.ts'), 'utf8')
-  const floorRecipes = readFileSync(join(REPO_ROOT, 'src/server/floor-recipes.ts'), 'utf8')
-  const floorRecipeEngine = readFileSync(join(REPO_ROOT, 'src/server/floor-recipe-engine.ts'), 'utf8')
+  const floorRecipes = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/floor-recipes.ts', moveLedger)), 'utf8')
+  const floorRecipeEngine = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/floor-recipe-engine.ts', moveLedger)), 'utf8')
 
   const replayLines = replayVerifier.split('\n').length
   const verifyClaimsLines = verifyClaims.split('\n').length
