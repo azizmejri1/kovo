@@ -94,7 +94,7 @@ test('M0 cut 1: Phase-3 DSL refinement queue and fallback exposure are gone', ()
 })
 
 test('M0: replay_spec_id stays nullable for historical findings', () => {
-  const schema = readFileSync(join(repoRoot, 'src/server/schema.ts'), 'utf8')
+  const schema = readFileSync(join(repoRoot, 'src/server/storage/schema.ts'), 'utf8')
   assert.match(schema, /replaySpecId: text\('replay_spec_id'\)(?!\.notNull)/)
 })
 

@@ -1,4 +1,68 @@
 {
   "version": 1,
-  "moves": []
+  "moves": [
+    {
+      "from": "src/server/schema.ts",
+      "to": "src/server/storage/schema.ts",
+      "kind": "move",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/store-session.ts",
+      "to": "src/server/storage/store-session.ts",
+      "kind": "split",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/store-session.ts",
+      "to": "src/server/storage/run-events.ts",
+      "kind": "split",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/store-projects.ts",
+      "to": "src/server/storage/store-projects.ts",
+      "kind": "move",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/store-reports.ts",
+      "to": "src/server/storage/store-reports.ts",
+      "kind": "move",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/storage-maintenance.ts",
+      "to": "src/server/storage/storage-maintenance.ts",
+      "kind": "move",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/artifact-ttl.ts",
+      "to": "src/server/storage/artifact-ttl.ts",
+      "kind": "move",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/oob-relay.ts",
+      "to": "src/server/storage/oob-relay.ts",
+      "kind": "split",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    },
+    {
+      "from": "src/server/oob-relay.ts",
+      "to": "src/server/storage/repos/oob-relay-repo.ts",
+      "kind": "split",
+      "wave": "W1",
+      "shimExpiresWave": "W4-D"
+    }
+  ]
 }

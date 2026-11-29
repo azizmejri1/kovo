@@ -12,8 +12,8 @@ import {
   HOST_NONDESTRUCTIVE_LEASE_METHOD,
   HOST_NONDESTRUCTIVE_LEASE_PATTERN,
 } from '../domain.ts'
-import { purgeExpiredArtifacts } from './artifact-ttl.ts'
-import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './artifact-ttl.ts'
+import { purgeExpiredArtifacts } from './storage/artifact-ttl.ts'
+import type { ArtifactTtlPolicy, ArtifactTtlPurgeResult } from './storage/artifact-ttl.ts'
 import { CapabilityLedger, initCapabilityLedgerSchema, type CapabilityLedgerOptions } from './capability-ledger.ts'
 import { SqliteNonceLedgerPersistence } from './nonce-ledger.ts'
 import { validateCitingColumnsAgainstTables } from './evidence-citations.ts'
@@ -22,9 +22,9 @@ import { cancelOobDrainForRun, isDeletedRunRaceError, isOobDrainActive } from '.
 import { listProjectPersonas } from './persona-vault.ts'
 import { deriveRunActivity, isRunDeleteBlocked, isTerminalRunStatus, type RunActivity } from './run-status.ts'
 import { recordStoreStartupReclaimedContainers } from './lifecycle.ts'
-import * as tables from './schema.ts'
+import * as tables from './storage/schema.ts'
 import { FindingsRepository } from './store-findings.ts'
-import { ProjectsRepository } from './store-projects.ts'
+import { ProjectsRepository } from './storage/store-projects.ts'
 import { RunsRepository } from './store-runs.ts'
 import {
   DEFAULT_EXCHANGE_RETENTION_DAYS,
@@ -58,7 +58,7 @@ import {
   type MigrationRunReport,
   type MigrationStep,
   type StoreOptions,
-} from './store-session.ts'
+} from './storage/store-session.ts'
 
 export {
   collectionPathFor,
@@ -150,7 +150,7 @@ export {
   type WorkspaceProjectSummary,
   type WorkspaceRecentRunSummary,
   type WorkspaceSummary,
-} from './store-session.ts'
+} from './storage/store-session.ts'
 
 /**
  * Runtime columns added lazily by `RunsRepository` (`ensureDeclinedOriginsColumn`, `ensureRunLabelColumn`).
@@ -1744,9 +1744,9 @@ export class Store {
     return this.session.transaction(fn, options)
   }
 
-  afterCommit(fn: () => void): void {
-    this.session.afterCommit(fn)
-  }
+  afterCommit(fn: () => void): void { this.session.afterCommit(fn) }
+  /** Authoritative W1-B storage transaction context (`storage/db-context.ts`) behind `transaction` / `afterCommit`. */
+  get dbContext() { return this.session.dbContext }
 
   operate<Result extends { id: string }>(input: { requestId: string }, apply: () => Result): Result
   operate(input: { requestId: string }, apply: () => { id: string }): { id: string } {
