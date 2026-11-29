@@ -12,7 +12,9 @@
     "src/server/host-fact-log.ts",
     "src/server/kernel/floor/engine-verdicts.ts",
     "src/server/kernel/floor/recipe-verdicts.ts",
+    "src/server/kernel/index.ts",
     "src/server/kernel/oracles/effect-typing.ts",
+    "src/server/kernel/spi.ts",
     "src/server/nonce-ledger.ts",
     "src/server/oracle-invariants.ts",
     "src/server/oracle-spec.ts",
@@ -157,6 +159,17 @@
       "reachableFrom": []
     },
     {
+      "file": "src/server/kernel/index.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/kernel/oracles/effect-typing.ts::re-export",
+        "src/server/kernel/spi.ts::re-export"
+      ]
+    },
+    {
       "file": "src/server/kernel/oracles/effect-typing.ts",
       "reasons": [
         "call_graph_reachable"
@@ -166,6 +179,16 @@
         "src/server/proof-receipt.ts::verifyReceipt",
         "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
         "src/server/verify-claims.ts::evaluateClaims"
+      ]
+    },
+    {
+      "file": "src/server/kernel/spi.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
     },
     {

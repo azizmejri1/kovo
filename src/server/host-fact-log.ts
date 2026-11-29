@@ -473,7 +473,7 @@ export function parseSetCookieSameSiteMap(
   return map
 }
 
-const NON_AUTH_PLACEMENT_HEADERS = new Set(['cookie', 'x-csrf-token', 'x-xsrf-token'])
+const NON_AUTH_PLACEMENT_HEADERS: ReadonlySet<string> = new Set(['cookie', 'x-csrf-token', 'x-xsrf-token'])
 const CAPABILITY_INJECTED_COOKIE_RE = /(?:\[injected\]|\[redacted:cap:|cap:hop_)/i
 
 export function deriveCredentialPlacement(

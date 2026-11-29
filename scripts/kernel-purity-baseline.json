@@ -4,12 +4,12 @@
   "totals": {
     "disallowed-node-import": 14,
     "external-value-import": 53,
-    "module-level-mutable-state": 101,
+    "module-level-mutable-state": 98,
     "nondeterministic-call": 38,
     "async-in-verdict-core": 0,
     "async-in-runner": 48
   },
-  "total": 254,
+  "total": 251,
   "files": {
     "src/server/agent-script-proof.ts": {
       "disallowed-node-import": 2,
@@ -35,8 +35,7 @@
       "async-in-runner": 7
     },
     "src/server/host-fact-log.ts": {
-      "external-value-import": 1,
-      "module-level-mutable-state": 1
+      "external-value-import": 1
     },
     "src/server/oracle-invariants.ts": {
       "external-value-import": 1,
@@ -61,9 +60,6 @@
       "external-value-import": 2,
       "module-level-mutable-state": 6,
       "nondeterministic-call": 5
-    },
-    "src/server/terminal-oracle-registry.ts": {
-      "module-level-mutable-state": 2
     },
     "src/server/v8-oracle-families.ts": {
       "module-level-mutable-state": 8
