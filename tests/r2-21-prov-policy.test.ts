@@ -124,7 +124,7 @@ function makeLedgerRow(overrides: Partial<LedgerRow> = {}): LedgerRow {
 
 describe('R2-21a: ProviderRuntimePolicy explicit fields, per-failover recompute, split stream telemetry', () => {
   test('provider-stream.ts deletes hardcoded model-name regexes and derives watchdog tiers solely from explicit fields', () => {
-    const streamSource = readFileSync(resolve('src/server/provider-stream.ts'), 'utf8')
+    const streamSource = readFileSync(resolve('src/server/runtime/llm/provider-stream.ts'), 'utf8')
     assert.equal(/REASONING_MODEL_RE/.test(streamSource), false, 'hardcoded model-name regex must be deleted')
     assert.equal(/deepseek-v4/.test(streamSource), false, 'hardcoded model family name must not appear in provider-stream.ts')
 

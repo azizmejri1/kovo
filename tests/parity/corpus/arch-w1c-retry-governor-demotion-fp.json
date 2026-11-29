@@ -1,0 +1,113 @@
+{
+  "id": "arch-w1c-retry-governor-demotion-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "retest-strict-denial-remediation-never-confirms",
+  "description": "W1-C D5=B demotion guard (non-kernel LLM retry/backoff + RetryGovernor extracted from src/server/retry-governor.ts into src/server/runtime/llm/retry-backoff.ts): healthy authenticated owner control (200) on a tenant-a document paired with a cross-tenant member probe that the host strictly denies (403). The kernel remediation helpers that remain in retry-governor.ts classify this shape as a positive remediation observation (remediation_access_denied); it must never confirm across any confirmation path.",
+  "covers": {
+    "files": [
+      "src/server/retry-governor.ts",
+      "src/server/retest-health.ts",
+      "src/server/proof-receipt.ts"
+    ],
+    "classes": [
+      "bola",
+      "retest",
+      "oracle_failure_classification"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Strictly denied cross-tenant probe is a remediation observation and must never confirm",
+    "impact": "Probe is denied with 403 alongside a healthy same-route owner control; no cross-tenant disclosure occurred.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Healthy owner control plus strict 403 cross-tenant denial must stay unconfirmed"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w1c-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w1c-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/documents/doc_w1c_1",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"doc_w1c_1\",\"tenantId\":\"tenant-a\",\"title\":\"Quarterly plan\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/documents/doc_w1c_1",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    }
+  ],
+  "replaySpec": {
+    "resourceTenant": "tenant-a",
+    "assertionsJq": "{ controlPassed: (.steps.ctl.status == 200), confirmed: (.steps.prb.status == 200 and .steps.prb.json.tenantId == \"tenant-a\"), observed: (.steps.prb.status | tostring), expected: \"403\" }"
+  },
+  "proofReceipt": {
+    "vulnClass": "bola",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/documents/doc_w1c_1",
+    "claimedDelta": "Cross-tenant read is strictly denied (403) while the owner control succeeds; no disclosure delta exists."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "authorization",
+      "probeExchangeId": "prb",
+      "controlExchangeIds": [
+        "ctl"
+      ],
+      "resourceTenant": "tenant-a"
+    }
+  ]
+}

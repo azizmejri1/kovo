@@ -20,7 +20,7 @@ import { suppliedResponseLabel } from '../report-summary.ts'
 import { isContinuableStepStatus } from '../step-status.ts'
 import { accessPolicyReviews } from './access-policy-checks.ts'
 import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from './safety-primitives.ts'; export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
-import { defaultRetryGovernor } from './retry-governor.ts'
+import { defaultRetryGovernor } from './runtime/llm/retry-backoff.ts'
 import { settleOrReport, settleOrReportAsync } from './run-disposers.ts'
 import {
   agentTurn,

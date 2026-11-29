@@ -102,7 +102,7 @@ function makeTestStore(t: test.TestContext) {
 
 test('M3-T1: worker/Dockerfile & worker-backend.ts enforce kovo-worker:v4, TRIVY_CACHE_DIR, and 1536m/256 defaults', () => {
   const dockerfile = readFileSync(join(repoRoot, 'worker', 'Dockerfile'), 'utf8')
-  const backendSrc = readFileSync(join(repoRoot, 'src', 'server', 'worker-backend.ts'), 'utf8')
+  const backendSrc = readFileSync(join(repoRoot, 'src', 'server', 'runtime', 'sandbox', 'worker-backend.ts'), 'utf8')
   const workerPkg = JSON.parse(readFileSync(join(repoRoot, 'worker', 'package.json'), 'utf8')) as { dependencies: Record<string, string> }
   const rootPkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8')) as { scripts: Record<string, string> }
 

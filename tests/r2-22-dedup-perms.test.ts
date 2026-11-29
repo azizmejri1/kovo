@@ -255,7 +255,7 @@ test('PR-22b static guard: zero 0o777/0o666/0o444/0o711 worker RPC/IPC modes in 
     )
   }
 
-  const workerBackendSrc = stripComments(readFileSync(join(SERVER_DIR, 'worker-backend.ts'), 'utf8'))
+  const workerBackendSrc = stripComments(readFileSync(join(SERVER_DIR, 'runtime', 'sandbox', 'worker-backend.ts'), 'utf8'))
   // Extract makeOneShotIpcDir and ensureRpcMountReadable bodies for precise mode verification.
   const makeIpcMatch = /function makeOneShotIpcDir[\s\S]*?\n\}/.exec(workerBackendSrc)
   assert.ok(makeIpcMatch, 'makeOneShotIpcDir must exist in worker-backend.ts')

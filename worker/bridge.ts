@@ -987,6 +987,29 @@ async function runBanditEngine(repoRoot: string, targets: string[], timeoutMs: n
   }
 }
 
+type SastEngineOutcome = { findings: SastFinding[]; ok: boolean; note?: string }
+
+export interface SastEngineSpec {
+  readonly id: SastEngine
+  readonly description: string
+  /** `dedicated`: weighted slice (>= 50% of the total budget, minimum 30s); `shared`: equal split of the remainder. */
+  readonly budget: 'dedicated' | 'shared'
+  readonly run: (repoRoot: string, targets: string[], timeoutMs: number) => Promise<SastEngineOutcome>
+}
+
+/** Declarative SAST engine registry (key order = canonical engine order); `runSastScan` dispatches through it. */
+export const SAST_ENGINES: Readonly<Record<SastEngine, SastEngineSpec>> = Object.freeze({
+  opengrep: Object.freeze({ id: 'opengrep', description: 'Opengrep interfile taint/pattern rules (offline rule pack).', budget: 'dedicated', run: runOpengrepEngine }),
+  'ast-grep': Object.freeze({ id: 'ast-grep', description: 'ast-grep structural rules (offline rule pack).', budget: 'shared', run: runAstGrepEngine }),
+  gitleaks: Object.freeze({ id: 'gitleaks', description: 'Gitleaks secret scan (builtin secret-rule fallback).', budget: 'shared', run: runGitleaksEngine }),
+  trufflehog: Object.freeze({ id: 'trufflehog', description: 'TruffleHog filesystem secret scan (builtin secret-rule fallback).', budget: 'shared', run: runTrufflehogEngine }),
+  'trivy-fs': Object.freeze({ id: 'trivy-fs', description: 'Trivy filesystem dependency scan plus offline SCA lockfile checks.', budget: 'shared', run: runTrivyFsEngine }),
+  bandit: Object.freeze({ id: 'bandit', description: 'Bandit Python security linter.', budget: 'shared', run: runBanditEngine }),
+} satisfies Record<SastEngine, SastEngineSpec>)
+
+/** Every SAST engine id, in canonical order. */
+export const SAST_ENGINE_IDS: readonly SastEngine[] = Object.freeze(Object.keys(SAST_ENGINES) as SastEngine[])
+
 async function runSastScan(
   req: SastScanRequest,
   id: string,
@@ -996,31 +1019,25 @@ async function runSastScan(
   const startedAt = Date.now()
   const repoRoot = resolveRepoRoot(req.repo)
   const targets = resolveRepoSubpaths(repoRoot, req.paths)
-  const validEngines: SastEngine[] = ['opengrep', 'ast-grep', 'gitleaks', 'trufflehog', 'trivy-fs', 'bandit']
-  const engines = [...new Set((req.engines ?? []).filter((e): e is SastEngine => validEngines.includes(e)))]
+  const engines = [...new Set((req.engines ?? []).filter((e): e is SastEngine => SAST_ENGINE_IDS.includes(e)))]
   if (engines.length === 0) throw new Error('At least one valid SAST engine must be specified.')
 
   const totalBudgetMs = Math.max(5_000, Math.min(req.timeoutMs ?? 60_000, 120_000))
   // opengrep --enable-interfile is the highest-recall engine: give it a dedicated
   // weighted slice (>= 50% of the total budget, minimum 30s) instead of an equal share.
-  const opengrepBudgetMs = engines.includes('opengrep')
+  const dedicatedBudgetMs = engines.some(e => SAST_ENGINES[e].budget === 'dedicated')
     ? Math.max(30_000, Math.floor(totalBudgetMs * 0.5))
     : 0
-  const otherEngines = engines.filter(e => e !== 'opengrep')
-  const remainingBudgetMs = Math.max(5_000, totalBudgetMs - opengrepBudgetMs)
+  const otherEngines = engines.filter(e => SAST_ENGINES[e].budget !== 'dedicated')
+  const remainingBudgetMs = Math.max(5_000, totalBudgetMs - dedicatedBudgetMs)
   const perEngineMs = Math.max(5_000, Math.floor(remainingBudgetMs / Math.max(1, otherEngines.length)))
   const engineStatus: SastScanResult['engineStatus'] = {}
   const allFindings: SastFinding[] = []
 
   for (const engine of engines) {
     const t0 = Date.now()
-    let outcome: { findings: SastFinding[]; ok: boolean; note?: string }
-    if (engine === 'opengrep') outcome = await runOpengrepEngine(repoRoot, targets, opengrepBudgetMs)
-    else if (engine === 'ast-grep') outcome = await runAstGrepEngine(repoRoot, targets, perEngineMs)
-    else if (engine === 'gitleaks') outcome = await runGitleaksEngine(repoRoot, targets, perEngineMs)
-    else if (engine === 'trufflehog') outcome = await runTrufflehogEngine(repoRoot, targets, perEngineMs)
-    else if (engine === 'trivy-fs') outcome = await runTrivyFsEngine(repoRoot, targets, perEngineMs)
-    else outcome = await runBanditEngine(repoRoot, targets, perEngineMs)
+    const spec = SAST_ENGINES[engine]
+    const outcome = await spec.run(repoRoot, targets, spec.budget === 'dedicated' ? dedicatedBudgetMs : perEngineMs)
 
     let filtered = outcome.findings
     if (req.ruleFilter) {
