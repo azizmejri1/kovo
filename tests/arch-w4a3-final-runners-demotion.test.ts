@@ -20,13 +20,20 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { responseSimilarity } from '../src/server/core/text/response-similarity.ts'
 import {
+  compositeProofsAgreeAcrossAttempts,
   evaluateCompositeScriptVerdict,
   selectDeepestConfirmedComposite,
   type V8CompositeProofBundle,
 } from '../src/server/kernel/receipts/composite-script.ts'
 import type { VerifyVerdict } from '../src/server/kernel/receipts/script-replay.ts'
 import { mintHostBooleanPair, verifyBooleanArmBaseParity } from '../src/server/kernel/support/boolean-pair.ts'
+import {
+  isUnauthenticatedExchange,
+  normalizeOriginKey,
+  stableCanonicalJson,
+} from '../src/server/kernel/support/signed-url-exchange.ts'
 import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from '../src/server/kernel/support/signed-url-mint.ts'
+import { parseSignedCloudUrl } from '../src/server/kernel/support/signed-url-parse.ts'
 import {
   computeWorkerVisibleBodyDigest,
   evaluateWorkerStructuralDiff,
@@ -384,4 +391,169 @@ test('W4-A3.5: the W4-A3 FP parity case is a rejecting case covering every new l
   assert.deepEqual(corpusCase.expected, { confirmed: false })
   for (const f of corpusCase.covers.files) assert.equal(manifest.files.has(f), true, `covers.files entry ${f} must be a live manifest member`)
   for (const f of NEW_PURE_KERNEL_FILES) assert.ok(corpusCase.covers.files.includes(f), `corpus case must cover ${f}`)
+})
+
+// ---------------------------------------------------------------------------
+// 6. R3-05 Independent Cross-Family Adversarial Review Hardening (Neon)
+// ---------------------------------------------------------------------------
+
+test('W4-A3.6 (R3-05 review): signed-url oracle rejects opaque/non-HTTP origins, userinfo/port smuggling, and wire-authenticated probes', () => {
+  // Opaque 'null' origins (data:, file:, javascript:) and userinfo/unparseable origins must never match.
+  assert.equal(normalizeOriginKey('data:text/html,a'), '')
+  assert.equal(normalizeOriginKey('file:///etc/passwd'), '')
+  assert.equal(normalizeOriginKey('null'), '')
+  assert.equal(normalizeOriginKey('not-a-url'), '')
+  assert.equal(normalizeOriginKey('https://evil.invalid@target.example.test'), '')
+  assert.equal(normalizeOriginKey('https://Target.Example.Test:443/'), 'https://target.example.test')
+
+  const opaqueRes = assessSignedUrlMintDifferential({
+    control: presignControl({ origin: 'data:text/html,ctl' }),
+    probe: presignProbe({ origin: 'file:///prb' }),
+  })
+  assert.equal(opaqueRes.confirmed, false)
+  assert.equal(opaqueRes.rejectedBy, 'signed_url_origin_mismatch')
+
+  // Userinfo and non-default ports in cloud signed URLs must fail closed in parseSignedCloudUrl.
+  const sig = '8b9c0f23456789abcdef0123456789abcdef0123456789abcdef0123454d7e1a'
+  const baseQuery = `?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Signature=${sig}`
+  assert.equal(parseSignedCloudUrl(`https://spoof@kovo-neon-w4a3.storage.googleapis.com/secrets/q4.csv${baseQuery}`), null)
+  assert.equal(parseSignedCloudUrl(`https://u:p@kovo-neon-w4a3.storage.googleapis.com/secrets/q4.csv${baseQuery}`), null)
+  assert.equal(parseSignedCloudUrl(`https://kovo-neon-w4a3.storage.googleapis.com:8443/secrets/q4.csv${baseQuery}`), null)
+  assert.ok(parseSignedCloudUrl(`https://kovo-neon-w4a3.storage.googleapis.com/secrets/q4.csv${baseQuery}`))
+
+  // Wire-provenance authenticated probe (e.g. explicit_header / personaHandle / session) must fail Variant B.
+  const authedProbe: SignedUrlMintExchange = presignProbe({
+    actorHandle: null,
+    requestHeaders: {},
+    wireCredentialProvenance: {
+      authenticated: true,
+      source: 'explicit_header',
+      sources: ['explicit_header'],
+      personaHandle: null,
+      session: null,
+      vaultHeaderNames: [],
+      vaultCookieNames: [],
+      jarCookieNames: [],
+    },
+  })
+  assert.equal(isUnauthenticatedExchange(authedProbe), false)
+  assert.equal(
+    isUnauthenticatedExchange(presignProbe({
+      actorHandle: null,
+      requestHeaders: {},
+      wireCredentialProvenance: {
+        authenticated: false,
+        source: 'none',
+        sources: [],
+        personaHandle: 'admin',
+        session: null,
+        vaultHeaderNames: [],
+        vaultCookieNames: [],
+        jarCookieNames: [],
+      },
+    })),
+    false,
+  )
+  assert.equal(
+    isUnauthenticatedExchange(presignProbe({
+      actorHandle: null,
+      requestHeaders: {},
+      wireCredentialProvenance: {
+        authenticated: false,
+        source: 'none',
+        sources: [],
+        personaHandle: null,
+        session: 'anon-session-bucket',
+        vaultHeaderNames: [],
+        vaultCookieNames: [],
+        jarCookieNames: [],
+      },
+    })),
+    true,
+    'anonymous session bucket ID without credentials remains unauthenticated',
+  )
+  assert.equal(stableCanonicalJson({ b: 1, a: undefined, c: [1, undefined] }), '{"b":1,"c":[1,null]}')
+
+  // Exercise the independent Neon FP bypass corpus case directly.
+  const neonCorpus = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'tests/parity/corpus/w4a3-final-runners-neon-fp.json'), 'utf8'),
+  ) as CorpusCase
+  assert.equal(neonCorpus.side, 'fp')
+  assert.deepEqual(neonCorpus.expected, { confirmed: false })
+  const neonCtl = neonCorpus.exchanges.find(e => e.id === 'w4a3_neon_ctl_presign')!
+  const neonPrb = neonCorpus.exchanges.find(e => e.id === 'w4a3_neon_prb_presign')!
+  const neonRes = assessSignedUrlMintDifferential({
+    control: {
+      origin: ORIGIN,
+      method: neonCtl.method,
+      pathAndQuery: neonCtl.pathAndQuery,
+      status: neonCtl.status,
+      actorHandle: neonCtl.persona,
+      responseHeaders: neonCtl.responseHeaders,
+      responseBody: neonCtl.body,
+    },
+    probe: {
+      origin: ORIGIN,
+      method: neonPrb.method,
+      pathAndQuery: neonPrb.pathAndQuery,
+      status: neonPrb.status,
+      actorHandle: neonPrb.persona,
+      responseHeaders: neonPrb.responseHeaders,
+      responseBody: neonPrb.body,
+    },
+  })
+  assert.equal(neonRes.confirmed, false)
+  assert.equal(neonRes.rejectedBy, 'signed_url_missing_or_invalid')
+})
+
+test('W4-A3.6 (R3-05 review): composite script verdict rejects empty nonces, execution/nonce rejections, 0-hop/empty-identity or contradictory composites', () => {
+  const validBundle = bundle('C1')
+  // Empty/whitespace nonces and execution/nonce rejections must fail closed.
+  assert.equal(
+    evaluateCompositeScriptVerdict({ verdict: verdictOf([attempt('')]), doubleReplay: false, firstComposites: [validBundle], secondComposites: undefined, claimTitle: null }),
+    null,
+  )
+  assert.equal(
+    evaluateCompositeScriptVerdict({ verdict: verdictOf([attempt('   ')]), doubleReplay: false, firstComposites: [validBundle], secondComposites: undefined, claimTitle: null }),
+    null,
+  )
+  assert.equal(
+    evaluateCompositeScriptVerdict({ verdict: verdictOf([attempt('n1', { rejectedBy: 'execution' })]), doubleReplay: false, firstComposites: [validBundle], secondComposites: undefined, claimTitle: null }),
+    null,
+  )
+  assert.equal(
+    evaluateCompositeScriptVerdict({ verdict: verdictOf([attempt('n1', { rejectedBy: 'nonce' })]), doubleReplay: false, firstComposites: [validBundle], secondComposites: undefined, claimTitle: null }),
+    null,
+  )
+  assert.equal(
+    evaluateCompositeScriptVerdict({ verdict: verdictOf([attempt(' n1 '), attempt('n1')]), doubleReplay: true, firstComposites: [validBundle], secondComposites: [validBundle], claimTitle: null }),
+    null,
+  )
+
+  // Malformed / 0-hop / empty-identity / contradictory verification composites must never confirm.
+  const zeroHop = bundle('C1', { hops: 0 })
+  const emptyId = bundle('   ')
+  const failedStageBundle = {
+    ...bundle('C1'),
+    verification: { ...bundle('C1').verification, failedStage: 'terminal' },
+  } as unknown as V8CompositeProofBundle
+  const rejectedVerdictBundle = {
+    ...bundle('C1'),
+    verification: { ...bundle('C1').verification, verdict: 'rejected' },
+  } as unknown as V8CompositeProofBundle
+  assert.equal(selectDeepestConfirmedComposite([zeroHop, emptyId, failedStageBundle, rejectedVerdictBundle]), null)
+  assert.equal(compositeProofsAgreeAcrossAttempts(emptyId, emptyId), false)
+  assert.equal(compositeProofsAgreeAcrossAttempts(zeroHop, zeroHop), false)
+})
+
+test('W4-A3.6 (R3-05 review): structural-diff and response-similarity fail closed on NaN/Infinity thresholds, empty digestKey, and prototype keys', () => {
+  const ctl = '{"__proto__":"a","constructor":"b","plan":"basic"}'
+  const vrt = '{"__proto__":"a","constructor":"b","plan":"enterprise"}'
+  assert.equal(evaluateWorkerStructuralDiff([ctl], [vrt], { digestKey: '' }).passed, false)
+  assert.equal(evaluateWorkerStructuralDiff([ctl], [vrt], { digestKey: 'k', maxSimilarity: Number.NaN }).passed, false)
+  assert.equal(evaluateWorkerStructuralDiff([ctl], [vrt], { digestKey: 'k', maxSimilarity: Number.POSITIVE_INFINITY }).passed, false)
+  assert.equal(evaluateWorkerStructuralDiff([ctl], [vrt], { digestKey: 'k', minDeltaTokens: Number.NaN }).passed, false)
+  assert.equal(evaluateWorkerStructuralDiff([ctl], [ctl], { digestKey: 'k', maxSimilarity: 1.5 }).passed, false)
+  assert.equal(structuralDiffNormalized(ctl, vrt, -5).changedTokens.length, 0)
+  assert.equal(Number.isFinite(responseSimilarity('__proto__ constructor toString', 'constructor valueOf')), true)
 })

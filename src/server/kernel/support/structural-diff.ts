@@ -128,9 +128,10 @@ export function structuralDiffNormalized(normalizedA: string, normalizedB: strin
   const changed = new Set<string>()
   for (const token of tokensA) if (!tokensB.has(token)) changed.add(token)
   for (const token of tokensB) if (!tokensA.has(token)) changed.add(token)
+  const limit = Number.isFinite(maxTokens) ? Math.max(0, Math.floor(maxTokens)) : 32
   return {
     similarity: responseSimilarity(normalizedA, normalizedB),
-    changedTokens: [...changed].sort().slice(0, maxTokens),
+    changedTokens: [...changed].sort().slice(0, limit),
     normalizedEqual: false,
   }
 }
@@ -167,7 +168,7 @@ export function evaluateWorkerStructuralDiff(
   variants: readonly string[],
   options: { minDeltaTokens?: number; maxSimilarity?: number; digestKey: string },
 ): WorkerStructuralDiffResult {
-  if (controls.length === 0 || variants.length === 0) {
+  if (controls.length === 0 || variants.length === 0 || typeof options?.digestKey !== 'string' || options.digestKey.length === 0) {
     return { passed: false, stableControl: false, stableVariant: false, similarity: 1, stableDeltaCount: 0, stableDeltaDigests: [], rounds: 0 }
   }
   const normControls = controls.map(normalizeStructuralTokens)
@@ -180,8 +181,10 @@ export function evaluateWorkerStructuralDiff(
   const roundDeltas = normControls.map((body, idx) => structuralDiffNormalized(body, normVariants[idx] ?? normVariants[0]!).changedTokens)
   const stableDelta = intersectStructuralDeltas(roundDeltas)
   const cross = structuralDiffNormalized(normControls[0]!, normVariants[0]!)
-  const minDelta = Math.max(1, Math.min(options.minDeltaTokens ?? 1, 32))
-  const maxSimilarity = options.maxSimilarity ?? 1
+  const rawMinDelta = options.minDeltaTokens ?? 1
+  const rawMaxSim = options.maxSimilarity ?? 1
+  const minDelta = Number.isFinite(rawMinDelta) ? Math.max(1, Math.min(Math.floor(rawMinDelta), 32)) : Number.POSITIVE_INFINITY
+  const maxSimilarity = Number.isFinite(rawMaxSim) ? Math.min(Math.max(rawMaxSim, 0), 1) : 0
   const passed = !cross.normalizedEqual && stableDelta.length >= minDelta && cross.similarity < maxSimilarity
   const stableDeltaDigests = stableDelta.slice(0, 16).map(tok =>
     `hmac:${createHmac('sha256', options.digestKey).update(tok, 'utf8').digest('hex').slice(0, 16)}`)

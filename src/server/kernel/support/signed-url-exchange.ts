@@ -71,7 +71,12 @@ export function extractSignedCloudUrls(exchange: SignedUrlMintExchange): {
         } else if (lk === 'fields' && child && typeof child === 'object' && !Array.isArray(child)) {
           // S3 presigned POST policy envelope
           const fObj = child as Record<string, unknown>
-          if ('Policy' in fObj || 'policy' in fObj || 'X-Amz-Signature' in fObj || 'x-amz-signature' in fObj) {
+          if (
+            Object.hasOwn(fObj, 'Policy')
+            || Object.hasOwn(fObj, 'policy')
+            || Object.hasOwn(fObj, 'X-Amz-Signature')
+            || Object.hasOwn(fObj, 'x-amz-signature')
+          ) {
             hasWriteEnvelopeHint = true
             writeHintReason = 's3_presigned_post_fields'
           }
@@ -112,7 +117,18 @@ export function requestCarrierText(exchange: SignedUrlMintExchange): string {
 }
 
 export function normalizeOriginKey(origin: string): string {
-  try { return new URL(origin).origin.toLowerCase() } catch { return origin.trim().toLowerCase().replace(/\/+$/, '') }
+  if (typeof origin !== 'string') return ''
+  const trimmed = origin.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    if (parsed.username || parsed.password) return ''
+    if (!parsed.origin || parsed.origin === 'null') return ''
+    return parsed.origin.toLowerCase()
+  } catch {
+    return ''
+  }
 }
 
 export function canonicalRoutePath(pathAndQuery: string): string {
@@ -125,9 +141,12 @@ export function containsRedactedRequestPlane(exchange: SignedUrlMintExchange): b
 
 export function stableCanonicalJson(value: unknown, depth = 0): string {
   if (depth > 8) return 'null'
+  if (value === undefined) return 'null'
   if (value === null || typeof value !== 'object') return JSON.stringify(value)
   if (Array.isArray(value)) return `[${value.map(v => stableCanonicalJson(v, depth + 1)).join(',')}]`
-  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableCanonicalJson(v, depth + 1)}`).join(',')}}`
 }
 
@@ -160,7 +179,9 @@ export function isUnauthenticatedExchange(exchange: SignedUrlMintExchange): bool
   if (exchange.consumedCapabilities && exchange.consumedCapabilities.length > 0) return false
   const wp = exchange.wireCredentialProvenance
   if (wp && (
-    wp.sources.some(s => s === 'persona_vault' || s === 'session_jar' || s === 'ephemeral_observed')
+    wp.authenticated === true
+    || Boolean(normalizedPersonaHandle(wp.personaHandle))
+    || wp.sources.some(s => s === 'persona_vault' || s === 'session_jar' || s === 'ephemeral_observed')
     || wp.source === 'persona_and_jar'
     || wp.vaultHeaderNames.length > 0
     || wp.vaultCookieNames.length > 0

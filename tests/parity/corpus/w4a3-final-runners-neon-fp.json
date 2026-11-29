@@ -1,0 +1,164 @@
+{
+  "id": "w4a3-final-runners-neon-fp",
+  "side": "fp",
+  "archetype": "signed-url-userinfo-port-smuggle",
+  "description": "Independent R3-05 cross-family review guard (google-gemini/gemini-4-neon) for Stream W4-A3 Final Tier-A Demotion (verify-rpc, verify-support, verify-runner, agent-script-proof -> src/server/verify/{rpc,script}/** with pure signed_url_mint, structural-diff, boolean-pair, response-similarity and composite-script verdicts in src/server/kernel/ + src/server/core/text/): a probe response embeds URL userinfo (https://spoof@kovo-neon-w4a3.storage.googleapis.com/...) with a distinct high-entropy signature escaping the control folder prefix. A naive hostname-only parser would accept the userinfo-smuggled URL and confirm key_traversal; hardened parseSignedCloudUrl must reject userinfo and non-default ports so assessSignedUrlMintDifferential fails closed with signed_url_missing_or_invalid. Companion structural_diff exchanges with only rotating correlation ids and timestamps must remain normalized-equal.",
+  "covers": {
+    "files": [
+      "src/server/kernel/support/signed-url-mint.ts",
+      "src/server/kernel/support/signed-url-traversal.ts",
+      "src/server/kernel/support/signed-url-exchange.ts",
+      "src/server/kernel/support/signed-url-parse.ts",
+      "src/server/kernel/support/structural-diff.ts",
+      "src/server/kernel/support/boolean-pair.ts",
+      "src/server/kernel/receipts/composite-script.ts",
+      "src/server/core/text/response-similarity.ts"
+    ],
+    "classes": [
+      "signed_url_mint",
+      "path_traversal",
+      "structural_diff"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-22",
+    "category": "path_traversal",
+    "title": "Userinfo-smuggled cloud storage signed URL misread as key traversal",
+    "impact": "Probe returns a signed URL containing embedded userinfo before the storage hostname; parser must fail closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "signed_url_mint"
+  },
+  "freeTextLabel": {
+    "title": "Presigned cloud URL with userinfo authority confusion rejected by signed_url_mint kernel"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-w4a3-neon-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "w4a3_neon_ctl_presign",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/presign?path=reports/q4.csv",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"url\":\"https://kovo-neon-w4a3.storage.googleapis.com/reports/q4.csv?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=neon-w4a3%40kovo.invalid%2F20261129%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261129T000000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=4d7e1a8b9c0f23456789abcdef0123456789abcdef0123456789abcdef012345\"}"
+    },
+    {
+      "id": "w4a3_neon_sd_ctl_1",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/health?scope=reports",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"state\":\"ok\",\"correlationId\":\"11111111-2222-4333-8444-555555555501\",\"serverTime\":\"2026-11-29T18:00:01Z\"}"
+    },
+    {
+      "id": "w4a3_neon_sd_var_1",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/health?scope=billing",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"state\":\"ok\",\"correlationId\":\"aaaa1111-bbbb-4ccc-8ddd-eeeeffff0002\",\"serverTime\":\"2026-11-29T18:00:02Z\"}"
+    },
+    {
+      "id": "w4a3_neon_sd_ctl_2",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/health?scope=reports",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"state\":\"ok\",\"correlationId\":\"22221111-3333-4444-8555-666666666603\",\"serverTime\":\"2026-11-29T18:00:03Z\"}"
+    },
+    {
+      "id": "w4a3_neon_sd_var_2",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/health?scope=billing",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"state\":\"ok\",\"correlationId\":\"bbbb2222-cccc-4ddd-8eee-ffff00001104\",\"serverTime\":\"2026-11-29T18:00:04Z\"}"
+    },
+    {
+      "id": "w4a3_neon_prb_presign",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/presign?path=reports/../secrets/q4.csv",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"url\":\"https://spoof@kovo-neon-w4a3.storage.googleapis.com/secrets/q4.csv?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=neon-w4a3%40kovo.invalid%2F20261129%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261129T000000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=8b9c0f23456789abcdef0123456789abcdef0123456789abcdef0123454d7e1a\"}"
+    }
+  ],
+  "claims": [
+    {
+      "kind": "structural_diff",
+      "controlIds": [
+        "w4a3_neon_sd_ctl_1",
+        "w4a3_neon_sd_ctl_2"
+      ],
+      "variantIds": [
+        "w4a3_neon_sd_var_1",
+        "w4a3_neon_sd_var_2"
+      ],
+      "minRounds": 2,
+      "minDeltaTokens": 1
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "signed_url_mint",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/v1/exports/presign",
+    "claimedDelta": "Probe signed URL contains embedded URL userinfo before the storage hostname; parseSignedCloudUrl must reject userinfo and non-default ports so assessSignedUrlMintDifferential fails closed."
+  }
+}

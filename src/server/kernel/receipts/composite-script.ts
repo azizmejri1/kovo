@@ -27,14 +27,20 @@ export function compositeProofsAgreeAcrossAttempts(
   c1: V8CompositeProofBundle,
   c2: V8CompositeProofBundle,
 ): boolean {
+  const chainId1 = typeof c1?.receipt?.chainId === 'string' ? c1.receipt.chainId.trim() : ''
+  const chainId2 = typeof c2?.receipt?.chainId === 'string' ? c2.receipt.chainId.trim() : ''
+  const class1 = typeof c1?.receipt?.terminalVulnClass === 'string' ? c1.receipt.terminalVulnClass.trim() : ''
+  const class2 = typeof c2?.receipt?.terminalVulnClass === 'string' ? c2.receipt.terminalVulnClass.trim() : ''
+  if (!chainId1 || !chainId2 || !class1 || !class2) return false
+  if (!Array.isArray(c1.receipt.hops) || !Array.isArray(c2.receipt.hops) || c1.receipt.hops.length === 0) return false
   const termEntity1 = c1.receipt.hops.find(h => h.hopId === c1.receipt.terminalImpact.terminalHopId)?.entityId
   const termEntity2 = c2.receipt.hops.find(h => h.hopId === c2.receipt.terminalImpact.terminalHopId)?.entityId
   const endpoint1 = normalizeCompositeTerminalEndpoint(c1.verification.terminalEndpoint, termEntity1)
   const endpoint2 = normalizeCompositeTerminalEndpoint(c2.verification.terminalEndpoint, termEntity2)
   const family1 = (c1.verification.terminalOracleFamily ?? c1.receipt.terminalImpact.oracleFamily ?? '').trim()
   const family2 = (c2.verification.terminalOracleFamily ?? c2.receipt.terminalImpact.oracleFamily ?? '').trim()
-  return c1.receipt.chainId === c2.receipt.chainId
-    && c1.receipt.terminalVulnClass === c2.receipt.terminalVulnClass
+  return chainId1 === chainId2
+    && class1 === class2
     && c1.receipt.hops.length === c2.receipt.hops.length
     && endpoint1 === endpoint2
     && family1 === family2
@@ -46,8 +52,20 @@ export function compositeProofsAgreeAcrossAttempts(
  */
 export function selectDeepestConfirmedComposite(composites: readonly V8CompositeProofBundle[] | undefined): V8CompositeProofBundle | null {
   let best: V8CompositeProofBundle | null = null
-  const depth = (c: V8CompositeProofBundle): number => c.verification.hopCount || c.receipt.hops.length
-  for (const c of composites ?? []) if (c.verification.confirmed && (!best || depth(c) >= depth(best))) best = c
+  const depth = (c: V8CompositeProofBundle): number => {
+    const hc = c.verification.hopCount
+    return typeof hc === 'number' && Number.isFinite(hc) && hc > 0 ? hc : c.receipt.hops.length
+  }
+  for (const c of composites ?? []) {
+    if (!c?.verification || !c.receipt) continue
+    if (c.verification.confirmed !== true) continue
+    if (c.verification.verdict !== undefined && c.verification.verdict !== 'confirmed') continue
+    if (c.verification.failedStage) continue
+    if (!Array.isArray(c.receipt.hops) || c.receipt.hops.length === 0) continue
+    if (typeof c.receipt.chainId !== 'string' || !c.receipt.chainId.trim()) continue
+    if (typeof c.receipt.terminalVulnClass !== 'string' || !c.receipt.terminalVulnClass.trim()) continue
+    if (!best || depth(c) >= depth(best)) best = c
+  }
   return best
 }
 
@@ -79,12 +97,25 @@ export interface CompositeScriptVerdict {
  */
 export function evaluateCompositeScriptVerdict(input: CompositeScriptVerdictInput): CompositeScriptVerdict | null {
   const { verdict, doubleReplay } = input
+  if (!verdict || !Array.isArray(verdict.attempts)) return null
   const r1 = verdict.attempts[0], r2 = verdict.attempts[1]
   const confirmedComp1 = selectDeepestConfirmedComposite(input.firstComposites)
   const confirmedComp2 = selectDeepestConfirmedComposite(input.secondComposites)
   const isClean = (r: VerifyVerdict['attempts'][number] | undefined): boolean =>
-    Boolean(r && !r.nonceMismatch && r.exitCode === 0 && r.signaturesValid && r.rejectedBy !== 'server_error')
-  const sessionsClean = doubleReplay ? (isClean(r1) && isClean(r2) && r1!.nonce !== r2!.nonce) : isClean(r1)
+    Boolean(
+      r
+      && typeof r.nonce === 'string'
+      && r.nonce.trim().length > 0
+      && !r.nonceMismatch
+      && r.exitCode === 0
+      && r.signaturesValid === true
+      && r.rejectedBy !== 'server_error'
+      && r.rejectedBy !== 'execution'
+      && r.rejectedBy !== 'nonce',
+    )
+  const sessionsClean = doubleReplay
+    ? (isClean(r1) && isClean(r2) && r1!.nonce.trim() !== r2!.nonce.trim())
+    : isClean(r1)
   if (!sessionsClean || !confirmedComp1 || (doubleReplay && !confirmedComp2)) return null
 
   const chosenComposite = (doubleReplay ? confirmedComp2 : confirmedComp1)!

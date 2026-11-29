@@ -187,6 +187,7 @@ export function parseSignedCloudUrl(rawUrl: string): ParsedSignedCloudUrl | null
   let parsed: URL
   try { parsed = new URL(trimmed) } catch { return null }
   if (parsed.protocol !== 'https:') return null
+  if (parsed.username || parsed.password || parsed.port) return null
   const host = parsed.hostname.toLowerCase()
   const provider = classifyCloudStorageHost(host)
   if (!provider) return null
