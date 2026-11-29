@@ -90,7 +90,9 @@ import {
   boundSignal, createExchangeCtx, createTransportRegistry, httpResponse, requireExchangeResult, requireWebsocketResult,
   runExchangePipeline, websocketResponse,
 } from './pipeline.ts'
-import type { BrokerPort, ExchangeCtx, ExchangeHooks, ExchangeRequest, TransportRegistry, WebsocketWireResult } from './spi.ts'
+import type {
+  BrokerPort, ExchangeCtx, ExchangeHooks, ExchangeRequest, PipelineTrace, Protocol, TransportRegistry, WebsocketWireResult,
+} from './spi.ts'
 import { createH1Transport } from './transports/h1.ts'
 import { createH2Transport } from './transports/h2.ts'
 import { createWsTransport } from './transports/ws.ts'
@@ -547,6 +549,8 @@ export type BrokerOptions = {
   transportConfig?: Partial<TransportConfig>
   /** Opt-in turn-aware WebSocket sessions; unset keeps the legacy single-shot probe path. */
   wsSessionEnabled?: boolean
+  /** Diagnostics observer of every exchange's Section 3.2 stage trace (success or failure). */
+  onExchangeTrace?: (protocol: Protocol, trace: Readonly<PipelineTrace>) => void
   /**
    * Rate-limited persona re-authentication invoked by the broker on a persona-bound 401.
    * Returning true retries the request once with freshly resolved persona headers.
@@ -4682,9 +4686,14 @@ export class RequestBroker implements BrokerPort {
     return requireExchangeResult(await this.runPipeline({ protocol: 'h1', http: req, grant, signal }, hooks, maxRedirects))
   }
 
-  private runPipeline(request: ExchangeRequest, hooks: ExchangeHooks, hopLimit: number): Promise<ExchangeCtx> {
+  private async runPipeline(request: ExchangeRequest, hooks: ExchangeHooks, hopLimit: number): Promise<ExchangeCtx> {
     const deps = { killSwitch: this.getKillSwitch(), transports: this.transports }
-    return runExchangePipeline(createExchangeCtx({ request, deps, hooks, hopLimit }))
+    const ctx = createExchangeCtx({ request, deps, hooks, hopLimit })
+    try {
+      return await runExchangePipeline(ctx)
+    } finally {
+      try { this.options.onExchangeTrace?.(ctx.protocol, ctx.meta) } catch { /* diagnostics observer must never alter an exchange */ }
+    }
   }
 
   /**
