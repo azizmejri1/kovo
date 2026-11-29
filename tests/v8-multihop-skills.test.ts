@@ -47,6 +47,7 @@ import {
   selectPreInjectionSkills,
   skillsByTag,
 } from '../src/server/skills.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 
@@ -114,7 +115,7 @@ test('zero benchmark literals or raw secrets exist in multihop-chains.md, skills
 
   const files = [
     'src/skills/multihop-chains.md',
-    'src/server/skills.ts',
+    resolveCanonicalPath('src/server/skills.ts', loadRepoMoveLedger(REPO_ROOT)),
     'src/server/assignment-brief.ts',
   ]
   for (const rel of files) {

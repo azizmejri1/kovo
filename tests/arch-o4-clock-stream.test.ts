@@ -45,6 +45,7 @@ import { RunActor, type RunTier3ApprovalCoordinator } from '../src/server/run-ac
 import { approvalRequests } from '../src/server/schema.ts'
 import { Store } from '../src/server/store.ts'
 import type { WorkerBackend } from '../src/server/worker-backend.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const ORIGIN_A = 'https://o4-clock.example.test'
@@ -640,7 +641,7 @@ describe('Move O4.2: True Pass-Through SSE Streaming, Abort Usage Flush & Increm
     assert.doesNotMatch(providerSrc, /JSON\.stringify\(transcript\)/, 'provider.ts must not synchronously JSON.stringify(transcript) per turn')
     assert.doesNotMatch(providerSrc, /readStreamWithIdleTimeout/, 'provider.ts must not buffer SSE streams via readStreamWithIdleTimeout')
 
-    const sessionSrc = readFileSync(join(REPO_ROOT, 'src', 'server', 'agent-session.ts'), 'utf8')
+    const sessionSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
     assert.doesNotMatch(sessionSrc, /\bLiveDoc\b/, 'agent-session.ts must remove redundant LiveDoc watcher')
     assert.doesNotMatch(sessionSrc, /conversation\.watch\(/, 'agent-session.ts must remove redundant conversation.watch workaround')
   })

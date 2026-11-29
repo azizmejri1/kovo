@@ -84,7 +84,7 @@ const SDK_TS_PATH = join(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts')
 const DERIVED_CUSTODY_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/derived-custody.ts', loadRepoMoveLedger(REPO_ROOT)))
 const VERIFY_RPC_PATH = join(REPO_ROOT, 'src/server/verify-rpc.ts')
 const MULTIHOP_SKILL_PATH = join(REPO_ROOT, 'src/skills/multihop-chains.md')
-const AGENT_PROMPTS_PATH = join(REPO_ROOT, 'src/server/agent-prompts.ts')
+const AGENT_PROMPTS_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
 
 // ============================================================================
 // Part A Helpers — AST Contract Extraction & Virtual TS Compiler Check

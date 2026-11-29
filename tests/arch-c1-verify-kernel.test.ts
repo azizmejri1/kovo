@@ -32,6 +32,7 @@ import * as agentSession from '../src/server/agent-session.ts'
 import { buildAssignmentBriefPacket, ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE } from '../src/server/assignment-brief.ts'
 import { buildInlineVerifyFeedback } from '../src/server/replay-feedback.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -40,14 +41,14 @@ function loc(relPath: string): number {
 }
 
 test('C1.1: agent-session.ts is decomposed below 4,000 LOC (and <= 4,200 LOC ceiling) with agent-prompts.ts owning prompt builders', () => {
-  const sessionLoc = loc('src/server/agent-session.ts')
-  const promptsLoc = loc('src/server/agent-prompts.ts')
+  const sessionLoc = loc(resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT)))
+  const promptsLoc = loc(resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
   assert.ok(sessionLoc <= 4200, `agent-session.ts is ${sessionLoc} LOC (must be <= 4,200)`)
   assert.ok(sessionLoc <= 4000, `agent-session.ts is ${sessionLoc} LOC (target <= 4,000)`)
   assert.ok(promptsLoc > 500, `agent-prompts.ts should own the extracted prompt/guidance builders (got ${promptsLoc} LOC)`)
 
-  const sessionSource = readFileSync(join(REPO_ROOT, 'src/server/agent-session.ts'), 'utf8')
-  const promptsSource = readFileSync(join(REPO_ROOT, 'src/server/agent-prompts.ts'), 'utf8')
+  const sessionSource = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
+  const promptsSource = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
 
   for (const decl of [
     'export function codeAuditPrompt(',

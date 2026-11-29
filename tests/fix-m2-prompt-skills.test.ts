@@ -25,10 +25,11 @@ import {
 } from '../src/server/agent-prompts.ts'
 import { buildWorkerTools } from '../src/server/agent-session.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SKILLS_DIR = join(REPO_ROOT, 'src/skills')
-const PROMPTS_PATH = join(REPO_ROOT, 'src/server/agent-prompts.ts')
+const PROMPTS_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
 
 test('1. kovo_verify schema puts script first as primary and warns against metadata-only calls', async () => {
   const tools = buildWorkerTools(

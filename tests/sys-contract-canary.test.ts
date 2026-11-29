@@ -230,7 +230,7 @@ test('Check 1: Prompt & skill fenced snippets obey SDK contract, strict TS types
   }))
 
   // Also inspect raw agent-prompts.ts for any template-literal fenced blocks not yet rendered above.
-  const rawPromptsSrc = readFileSync(join(REPO_ROOT, 'src/server/agent-prompts.ts'), 'utf8')
+  const rawPromptsSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const rawSurfaces = [
     ...promptSurfaces,
     ...skillSurfaces,
@@ -1626,7 +1626,7 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
 
   // 7c) Zero schema/store/brief drift: verify live wiring in store-findings.ts, agent-session.ts, and assignment-brief.ts.
   const storeFindingsSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/store-findings.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-  const agentSessionSrc = readFileSync(join(REPO_ROOT, 'src/server/agent-session.ts'), 'utf8')
+  const agentSessionSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const briefSrc = readFileSync(join(REPO_ROOT, 'src/server/assignment-brief.ts'), 'utf8')
 
   assert.match(storeFindingsSrc, /\bRECORD_COVERAGE_CONTRACT\b/, 'store-findings.ts must consume RECORD_COVERAGE_CONTRACT')
@@ -1672,7 +1672,7 @@ test('Check 7: R3-15 — record_coverage tool schema, store-findings validation,
 test('Check 8: All terminalVulnClass/vulnClass examples in assignment-brief, agent-prompts, and multihop-chains resolve in TERMINAL_CLASS_CONTRACT', () => {
   const targetFiles = [
     'src/server/assignment-brief.ts',
-    'src/server/agent-prompts.ts',
+    resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)),
     'src/skills/multihop-chains.md',
   ] as const
 

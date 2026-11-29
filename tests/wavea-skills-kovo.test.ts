@@ -29,6 +29,7 @@ import {
   listSkills,
   selectPreInjectionSkills,
 } from '../src/server/skills.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const SKILLS_DIR = join(REPO_ROOT, 'src/skills')
@@ -109,7 +110,7 @@ test('SPECIALIST_PROFILES slugs and multihop-chains.md Section 1 budget remain i
 })
 
 test('agent-prompts.ts and exec-dispatch.ts avoid hardcoded 4-stage count boilerplate and DeclarativeReplaySpec directives', () => {
-  const prompts = readFileSync(join(REPO_ROOT, 'src/server/agent-prompts.ts'), 'utf8')
+  const prompts = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const dispatch = readFileSync(join(REPO_ROOT, 'src/server/exec-dispatch.ts'), 'utf8')
 
   assert.equal(prompts.includes('Stage 1 -> Stage 2 -> Stage 3 -> Stage 4'), false)

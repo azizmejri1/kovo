@@ -370,6 +370,62 @@
       "wave": "W2",
       "shimExpiresWave": "W4-D",
       "kind": "move"
+    },
+    {
+      "from": "src/server/agent-tool-registry.ts",
+      "to": "src/server/runtime/tools/agent-tool-registry.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/exploiter-tools.ts",
+      "to": "src/server/runtime/tools/exploiter-tools.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/ptc-exploiter.ts",
+      "to": "src/server/runtime/tools/ptc-exploiter.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/ptc-rpc.ts",
+      "to": "src/server/runtime/tools/ptc-rpc.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/skills.ts",
+      "to": "src/server/runtime/tools/skills.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/agent-session.ts",
+      "to": "src/server/runtime/agent/agent-session.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/agent-prompts.ts",
+      "to": "src/server/runtime/agent/agent-prompts.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
+    },
+    {
+      "from": "src/server/agent-trace.ts",
+      "to": "src/server/runtime/agent/agent-trace.ts",
+      "wave": "W2",
+      "shimExpiresWave": "W4-D",
+      "kind": "move"
     }
   ]
 }

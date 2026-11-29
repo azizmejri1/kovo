@@ -699,7 +699,7 @@ export const VERDICT_TRIPWIRE_ALLOWLIST: readonly VerdictTripwireAllowEntry[] = 
     justification: 'Specialist summary built only after the kernel `kovo_verify` relay above set `confirmed`; relay, not a producer.',
   },
   {
-    file: 'src/server/exploiter-tools.ts',
+    file: 'src/server/runtime/tools/exploiter-tools.ts',
     rule: 'confirmed-true-literal',
     context: 'runSubmitExploitTrace',
     maxHits: 1,

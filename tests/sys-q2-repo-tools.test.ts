@@ -49,6 +49,7 @@ import {
 import { createAgentTrace } from '../src/server/agent-trace.ts'
 import type { ResolvedModelProfile } from '../src/server/model-settings.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
 
@@ -574,7 +575,7 @@ test('Q2.6: worker/bridge.ts aligns just-bash maxExecutionTimeMs with bounded ti
   assert.match(bridgeSrc, /createSandbox\(MAX_EXEC_TIMEOUT_MS\)/)
 
   // Verify zero unguarded `new RegExp(` added in agent-session.ts (regex search goes strictly through safe-regex.ts).
-  const sessionSrc = readFileSync(join(REPO_ROOT, 'src/server/agent-session.ts'), 'utf8')
+  const sessionSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   assert.equal(/\bnew\s+RegExp\s*\(/.test(sessionSrc), false, 'agent-session.ts must not use raw dynamic new RegExp()')
   assert.ok(sessionSrc.includes('compileSafeClaimRegex('), 'search_repo regex mode must route through compileSafeClaimRegex')
 

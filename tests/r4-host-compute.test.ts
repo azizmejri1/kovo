@@ -41,6 +41,7 @@ import {
   mapServicesToOriginsInWorker,
   synthesizeInvariantsInWorker,
 } from '../src/server/untrusted-compute-pool.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SERVER_DIR = join(REPO_ROOT, 'src', 'server')
@@ -108,7 +109,7 @@ describe('WS-11 static lint (R4-H-15 & R4-H-16)', () => {
     )
 
     // Verify `agent-session.ts` routes live `search_repo` tool through `searchRepoHostInWorker` and `resolveRunSafetyBudgets`
-    const sessionSrc = readFileSync(join(SERVER_DIR, 'agent-session.ts'), 'utf8')
+    const sessionSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
     assert.match(sessionSrc, /\bresolveRunSafetyBudgets\s*\(/, 'agent-session.ts must consume resolveRunSafetyBudgets')
     assert.match(sessionSrc, /\bsearchRepoHostInWorker\s*\(/, 'agent-session.ts must route search_repo through searchRepoHostInWorker')
     const toolMatch = /name:\s*'search_repo'[\s\S]{0,1600}execute:\s*async[\s\S]{0,400}\}/.exec(sessionSrc)

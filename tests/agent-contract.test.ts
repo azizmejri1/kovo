@@ -72,10 +72,11 @@ import {
   resetKovoVerifyAliasUsage,
   type KovoVerifyAliasKey,
 } from '../src/server/verify-runner.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const SESSION_SRC_PATH = join(REPO_ROOT, 'src/server/agent-session.ts')
-const PROMPTS_SRC_PATH = join(REPO_ROOT, 'src/server/agent-prompts.ts')
+const SESSION_SRC_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-session.ts', loadRepoMoveLedger(REPO_ROOT)))
+const PROMPTS_SRC_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
 const PLANNER_SRC_PATH = join(REPO_ROOT, 'src/server/exec-recon-planner.ts')
 
 function extractDefineToolNames(sourcePath: string): string[] {

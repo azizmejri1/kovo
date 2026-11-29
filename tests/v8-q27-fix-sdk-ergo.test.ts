@@ -34,6 +34,7 @@ import {
 } from '../src/server/verify-rpc.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -260,7 +261,7 @@ test('TS SDK hmac_sign, jwt_sign, and await_async support options objects, posit
 
 test('Documented recipes use valid DERIVED_SECRET_KINDS, stay within LOC/byte budgets, and have zero contamination', () => {
   const playbook = readFileSync(join(REPO_ROOT, 'src/skills/multihop-chains.md'), 'utf8')
-  const prompts = readFileSync(join(REPO_ROOT, 'src/server/agent-prompts.ts'), 'utf8')
+  const prompts = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
   const tsSdk = readFileSync(join(SDK_DIR, 'kovo_verify.ts'), 'utf8')
 
   const loc = (text: string) => text.trimEnd().split('\n').length

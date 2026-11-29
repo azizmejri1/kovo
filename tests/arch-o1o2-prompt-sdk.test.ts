@@ -46,12 +46,13 @@ import {
 } from '../src/server/verify-rpc.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { ChainBuilder, VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
+import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const SDK_PATH = join(REPO_ROOT, 'worker/kovo_verify/kovo_verify.ts')
-const PROMPTS_PATH = join(REPO_ROOT, 'src/server/agent-prompts.ts')
+const PROMPTS_PATH = join(REPO_ROOT, resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)))
 
 const ACTOR_SECRET = 'o1o2-actor-low-secret-01'
 const SIGNING_KEY = 'o1o2-chain-builder-signing-key-01-high-entropy-99'
