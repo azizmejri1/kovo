@@ -262,7 +262,7 @@ export function isJobOrHandleStub(json: unknown, body?: string, status?: number 
   if (typeof val !== 'object') return typeof val === 'string' && !/[\r\n\s,;]/.test(val.trim()) && (val.trim().length <= 32 || URL_OR_PATH_VAL_RE.test(val.trim()))
   if (baselineJson !== undefined && shapeEqual(val, baselineJson)) return true
   if (hasDeniedControl && isVerifiedSessionGrant(val, status, method)) return false
-  if (classifyTerminalEffect({ json: val, status, method, route }).signals.allowlistedGrantShape) return true
+  if (classifyTerminalEffect({ json: val, status, method, route, hasVerifiedSessionGrantWithDeniedControl: hasDeniedControl && isVerifiedSessionGrant(val, status, method) }).kind === 'capability_mint_only') return true
   const acc = emptyScan(); scanStub(val, 0, acc)
   if (acc.substantive) return false
   if (acc.leaves === 0) return true

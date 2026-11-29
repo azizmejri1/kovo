@@ -1,0 +1,115 @@
+{
+  "id": "w4p1-capability-mint-neon-fp",
+  "side": "fp",
+  "archetype": "capability-mint-readback-stub",
+  "description": "R3-05 Independent Review (google-gemini/gemini-4-neon) for Stream W4-P1: two-hop composite whose first hop mints an automation capability carrying apiKey + enrollment_key + scopes inside a 3-key envelope ({ ok, automation, meta }) and whose terminal hop only reads back that same minted automation inside a 3-key envelope ({ ok, data, meta }) with zero new fields. Previously bypassed both isJobOrHandleStub (only checked allowlistedGrantShape) and isCapabilityMintReadback (only checked isCapabilityOrGrantMintResponse); must fail closed as terminal_impact_unproven.",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/effect-typing.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "bfla",
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "bfla",
+    "title": "Multi-key wrapped automation capability mint and readback",
+    "impact": "Terminal hop only reads back the multi-key wrapped automation capability minted in hop 1; the minted capability is never exercised on a protected resource.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Multi-key wrapped automation credential mint followed by envelope readback"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-a-token"
+    },
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-7/automations/auto-9",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/proj-7/automations",
+      "persona": "member_a",
+      "requestJson": {
+        "tenantId": "tenant-b",
+        "scopes": [
+          "reports:read"
+        ]
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"automation\":{\"id\":\"auto-9\",\"tenantId\":\"tenant-b\",\"apiKey\":\"ak_live_9942\",\"enrollment_key\":\"enr_live_9942\",\"scopes\":[\"reports:read\"]},\"meta\":{\"requestId\":\"req-auto-9\"}}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/projects/proj-7/automations/auto-9",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true,\"data\":{\"id\":\"auto-9\",\"tenantId\":\"tenant-b\",\"scopes\":[\"reports:read\"]},\"meta\":{\"requestId\":\"req-auto-9-rb\"}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-COMP-W4P1-NEON-MULTIKEY-MINT-READBACK-FP",
+    "terminalVulnClass": "bfla",
+    "capabilityToken": "auto-9",
+    "claimedDelta": "Terminal hop only re-read the multi-key wrapped automation capability minted in hop 1 without exercising it on any protected resource."
+  }
+}

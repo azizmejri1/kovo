@@ -169,3 +169,106 @@ test('W4P1-6: v8-oracle-families re-exports preserve the M2/M3 contract end-to-e
     assert.equal(res.kind, 'capability_mint_only')
   }
 })
+
+// ---------------------------------------------------------------------------------------------
+// R3-05 Independent Cross-Family Hardening Regressions (google-gemini/gemini-4-neon)
+// ---------------------------------------------------------------------------------------------
+
+test('W4P1-7: multi-key/array/unusual-key capability mints, request-echo subtraction, and live stub/readback wiring reject FPs', () => {
+  const multiGrant = { ok: true, grant: { token: 'inv-tok-9', role: 'member', email: 'new@org-a.example' }, meta: { requestId: 'req-9' } }
+  assertMintOnly(post('/api/v1/invites/redeem', multiGrant, { status: 200 }), '3-key grant+meta envelope')
+  assert.equal(families.isJobOrHandleStub(multiGrant, undefined, 200, 'POST', '/api/v1/invites/redeem'), true, 'live stub gate rejects 3-key grant+meta mint')
+
+  const inviteAndUser = { invitation: { token: 'inv-tok-10' }, user: { id: 'u-10', email: 'new@org-a.example', role: 'member' } }
+  assertMintOnly(post('/api/v1/invites/redeem', inviteAndUser, { status: 200 }), '2-key invitation+user envelope')
+  assert.equal(families.isJobOrHandleStub(inviteAndUser, undefined, 200, 'POST', '/api/v1/invites/redeem'), true, 'live stub gate rejects 2-key invitation+user mint')
+
+  const arrMint = [{ id: 'tok-1', apiKey: 'ak_live_1', scopes: ['records:read'] }]
+  assertMintOnly(post('/api/v1/tokens', arrMint), 'root-array token mint')
+  assert.equal(families.isJobOrHandleStub(arrMint, undefined, 201, 'POST', '/api/v1/tokens'), true, 'live stub gate rejects array token mint')
+
+  // Unusual credential carrier keys: minted on writes, exfiltrated on reads (never swallowed by ID_KEY_RE).
+  for (const [k, v] of [['provisioning_secret', 'ps-1'], ['enrollment_key', 'ek-1'], ['activation_code', 'AC-9'], ['signed_token', 'st-1'], ['pat', 'pat-1'], ['client_secret', 'cs-1'], ['otp', 482910]] as const) {
+    const body = { ok: true, enrollment: { id: 'enr-1', [k]: v, role: 'operator' }, meta: { requestId: 'r-1' } }
+    assertMintOnly(post('/api/v1/enrollments', body), `write carrier ${k}`)
+    assert.equal(families.isJobOrHandleStub(body, undefined, 201, 'POST', '/api/v1/enrollments'), true, `stub gate write carrier ${k}`)
+    const leaked = get('/api/v1/enrollments/enr-1', { id: 'enr-1', [k]: v }, CALLER)
+    assert.equal(leaked.kind, 'protected_data_exfiltration', `GET read of ${k} is exfiltration, never ack/mint`)
+    assert.equal(leaked.isProtectedEffect, true)
+    assert.equal(families.isJobOrHandleStub({ id: 'enr-1', tenantId: 'org-b', notes: 'victim memo', [k]: v }, undefined, 200, 'GET', '/api/v1/enrollments/enr-1'), false, `GET read of victim record with ${k} is non-stub`)
+  }
+
+  // Request-echo subtraction with webhook/provisioning fields + newly generated secret.
+  const hookReq = {
+    name: 'CI Hook', description: 'Build alerts', email: 'ops@org-a.example', scopes: ['webhooks:write'],
+    webhookUrl: 'https://hooks.org-a.example/cb', callback_url: 'https://hooks.org-a.example/alt',
+    target_url: 'https://hooks.org-a.example/tgt', settings: { retries: 3, format: 'json' },
+  }
+  const hookRes = post('/api/v1/automations', { id: 'wh-1', secret: 'whsec_live_1', ...hookReq }, { requestBody: hookReq, ...CALLER })
+  assertMintOnly(hookRes, 'echoed provisioning fields + minted secret', false)
+
+  // SCIM 2.0 PATCH Operations echo extraction (short givenName via PatchOp path/value) + form-encoded requestBody.
+  const scimReq = { schemas: ['urn:ietf:params:scim:api:messages:2.0:PatchOp'], Operations: [{ op: 'replace', path: 'name.givenName', value: 'Ada' }, { op: 'replace', path: 'displayName', value: 'Caller Self' }] }
+  const scimRes = classifyTerminalEffect({
+    json: { schemas: ['urn:ietf:params:scim:schemas:core:2.0:User'], id: 'u-self', displayName: 'Caller Self', name: { givenName: 'Ada' }, emails: [{ value: 'caller@org-a.example', primary: true }] },
+    requestBody: scimReq, status: 200, method: 'PATCH', route: '/api/v1/scim/users/u-self', ...CALLER,
+  })
+  assert.equal(scimRes.kind, 'self_scoped_ack', `SCIM PATCH echo: ${scimRes.reason}`)
+  assert.equal(scimRes.isProtectedEffect, false)
+  const formRes = post('/api/v1/tokens', { id: 't-1', token: 'tok-9', name: 'Ops' }, { requestBody: 'name=Ops&grant_type=client_credentials', ...CALLER })
+  assertMintOnly(formRes, 'form-encoded request echo + minted token', false)
+
+  // Generalized capability-mint readback catches multi-key Primitive 1 mints (not only allowlistedGrantShape).
+  const autoMint = { json: { ok: true, automation: { id: 'auto-9', tenantId: 'org-b', apiKey: 'ak_live_9', enrollment_key: 'ek_live_9', scopes: ['reports:read'] }, meta: { requestId: 'req-1' } }, status: 201, method: 'POST', route: '/api/v1/automations' }
+  const autoRb = { json: { ok: true, data: { id: 'auto-9', tenantId: 'org-b', scopes: ['reports:read'] }, meta: { requestId: 'req-2' } }, status: 200, method: 'GET', route: '/api/v1/automations/auto-9' }
+  assert.equal(families.isCapabilityMintReadback(autoRb, [autoMint]), true, 'readback of Primitive 1 mint is caught')
+  assert.equal(classifyTerminalEffect({ ...autoRb, mintRecords: [autoMint], callerTenantId: 'org-a' }).kind, 'capability_mint_only')
+})
+
+test('W4P1-8: grantScope never masks victim records/unknown fields, fake status never claims mutation, and edge shapes fail closed', () => {
+  // Fake mint key or grant sibling must never mask victim PII, foreign tenant, unknown fields, or poisoned meta.
+  const exfilCases: Array<[string, EffectClassification]> = [
+    ['sibling victim object', post('/api/v1/invites', { token: 't-1', victim: { id: 'u-9', email: 'ceo@org-b.example', phone: '+1-555-0199', tenantId: 'org-b' } }, CALLER)],
+    ['sibling customer object beside grant', post('/api/v1/invites', { grant: { token: 'g-1', role: 'member' }, customer: { id: 'c-1', email: 'ceo@org-b.example', tenantId: 'org-b' } }, CALLER)],
+    ['unknown fields beside token', post('/api/v1/invites', { token: 't-1', routing_num: '021000021', tax_id: '99-1234567' }, CALLER)],
+    ['foreign tenant inside subject user', post('/api/v1/invites/redeem', { invitation: { token: 't-1' }, user: { id: 'u-9', email: 'ceo@org-b.example', tenantId: 'org-b' } }, CALLER)],
+    ['plural users array beside token', post('/api/v1/invites', { invitation: { token: 't-1' }, users: [{ id: 'u-9', email: 'ceo@org-b.example' }] }, CALLER)],
+    ['multiple subject wrappers', post('/api/v1/invites', { invitation: { token: 't-1' }, user: { id: 'u-1', email: 'a@org-a.example' }, assignee: { id: 'u-2', email: 'b@org-a.example' } })],
+    ['prose in status beside token', post('/api/v1/invites', { ok: true, status: 'Created by admin Alice', token: 't-1' })],
+    ['poisoned meta secret', post('/api/v1/automations', { ok: true, meta: { secret: 's3cr3t' }, automation: { id: 'a-1', roleTemplate: 'org:admin' } })],
+    ['GET user with policyId', get('/api/v1/users/u-9', { id: 'u-9', policyId: 'pol-1', email: 'ceo@org-b.example', tenantId: 'org-b' }, CALLER)],
+    ['POST graphql read RPC secret', post('/api/v1/graphql', { data: { secret: { id: 'sec-1', apiKey: 'victim-key-9', tenantId: 'org-b' } } }, CALLER)],
+  ]
+  for (const [label, res] of exfilCases) {
+    assert.equal(res.kind, 'protected_data_exfiltration', `${label}: ${res.reason}`)
+    assert.equal(res.isProtectedEffect, true, label)
+  }
+
+  // Response body strings/flags cannot spoof protected_state_mutation without host-verified hasCorroboratedStateDelta.
+  const fakeStatusMint = post('/api/v1/invites', { ok: true, status: 'updated', token: 't-1' }, { status: 200 })
+  assert.equal(fakeStatusMint.kind, 'capability_mint_only')
+  assert.equal(fakeStatusMint.isProtectedEffect, false)
+  const fakeStatusAck = classifyTerminalEffect({ json: { ok: true, status: 'updated' }, status: 200, method: 'PATCH', route: '/api/v1/profile' })
+  assert.equal(fakeStatusAck.kind, 'self_scoped_ack')
+  assert.equal(fakeStatusAck.isProtectedEffect, false)
+  const emptyObj = post('/api/v1/x', {})
+  assert.equal(emptyObj.kind, 'self_scoped_ack')
+  assert.equal(emptyObj.isProtectedEffect, false)
+  assert.equal(post('/api/v1/x', []).kind, 'self_scoped_ack')
+
+  // Non-cyclic shared DAG object references succeed cleanly; leaf overflow (>256) overrides allowlistedGrantShape; case-variant proto keys & symbols fail closed.
+  const shared = { id: 'tok-1', apiKey: 'ak-1', scopes: ['read'] }
+  assertMintOnly(post('/api/v1/tokens', [shared, shared]), 'non-cyclic shared DAG references')
+  const bigGrant = {
+    grantId: 'g-1',
+    scopes: Array.from({ length: 64 }, (_, i) => `s${i}`),
+    permissions: Array.from({ length: 64 }, (_, i) => `p${i}`),
+    roles: Array.from({ length: 64 }, (_, i) => `r${i}`),
+    items: [{ id: '1', scopes: Array.from({ length: 64 }, (_, i) => `x${i}`) }, { id: '2', scopes: ['overflow'] }],
+  }
+  assertFailClosed(post('/api/v1/access/grants', bigGrant), '>256-leaf allowlisted grant fails closed')
+  for (const raw of ['{"__PROTO__":{"admin":true},"token":"t-1"}', '{"Constructor":{"x":1},"token":"t-1"}']) {
+    assertFailClosed(post('/api/v1/invites', JSON.parse(raw) as unknown), `case-variant proto ${raw}`)
+  }
+  assertFailClosed(post('/api/v1/invites', { token: 't-1', sym: Symbol('x') }), 'symbol value fails closed')
+})
