@@ -84,9 +84,18 @@ import {
   extractTlsMetadata,
   RaceBarrier,
   resolveTransportConfig,
-  WebSocketSession,
 } from './transport.ts'
 import type { TransportConfig } from './transport.ts'
+import {
+  boundSignal, createExchangeCtx, createTransportRegistry, httpResponse, requireExchangeResult, requireWebsocketResult,
+  runExchangePipeline, websocketResponse,
+} from './pipeline.ts'
+import type { BrokerPort, ExchangeCtx, ExchangeHooks, ExchangeRequest, TransportRegistry, WebsocketWireResult } from './spi.ts'
+import { createH1Transport } from './transports/h1.ts'
+import { createH2Transport } from './transports/h2.ts'
+import { createWsTransport } from './transports/ws.ts'
+import { bodyPreviewLimit, withAbort } from './wire-helpers.ts'
+export { websocketResultToExchange } from './wire-helpers.ts'
 
 export interface PublicObservation extends PreparedObservation {
   origin: string
@@ -576,7 +585,6 @@ const hardWsMaxFrames = 25
 const defaultWsMaxBytes = 64 * 1024
 const defaultWsTimeoutMs = 10_000
 const hardWsTimeoutMs = 20_000
-const bodyPreviewLimit = 8192
 const defaultRequestTimeoutMs = 30_000
 const wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const sessionHandleRegex = /^[a-z0-9_-]{1,32}$/
@@ -1034,20 +1042,6 @@ function resolveProbeInduced5xxThreshold(threshold5xx: number): number {
 
 export function isPublicAddress({ address }: PublicAddress): boolean {
   return EgressGateway.isPublicIpAddress(address)
-}
-
-async function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) throw signal.reason
-  let cancel = () => {}
-  try {
-    const aborted = new Promise<never>((_resolve, reject) => {
-      cancel = () => reject(signal.reason)
-      signal.addEventListener('abort', cancel, { once: true })
-    })
-    return await Promise.race([aborted, promise])
-  } finally {
-    signal.removeEventListener('abort', cancel)
-  }
 }
 
 function header(headers: IncomingHttpHeaders, key: string): string | undefined {
@@ -2010,7 +2004,7 @@ type RouteHealth = {
   consecutiveOpens: number
 }
 
-export class RequestBroker {
+export class RequestBroker implements BrokerPort {
   private readonly options: BrokerOptions
   private readonly origins = new Map<string, OriginHealth>()
   private readonly aggregateBuckets: Record<AggregateBucketKind, Map<string, AggregateRateBucket>> = {
@@ -2041,6 +2035,8 @@ export class RequestBroker {
   private readonly ephemeralTokenDigestsByRun = new Map<string, Map<string, { origin: string; observedAt: number }>>()
   private readonly transportConfig: TransportConfig
   private readonly httpTransport: Transport
+  /** Section 3.2 protocol transports (`h1` / `h2` / `ws`) the exchange pipeline dispatches `wire` to. */
+  private readonly transports: TransportRegistry
   private readonly admissionEngine: RequestAdmissionEngine
   private readonly scopeHopAdmissionEngine: RequestAdmissionEngine
   /** Per-run scope revision floor so bumping Run A's scope never invalidates Run B. */
@@ -2068,6 +2064,15 @@ export class RequestBroker {
     )
     this.transportConfig = resolveTransportConfig(process.env, options.transportConfig)
     this.httpTransport = options.transport ?? createHttpTransport(this.transportConfig, defaultTransport)
+    this.transports = createTransportRegistry([
+      createH1Transport({ wire: this.httpTransport }),
+      createH2Transport({
+        wire: this.httpTransport,
+        http2: (url, init, policy) => EgressGateway.egressHttp2(url, init, policy),
+        useWireTransport: () => Boolean(this.transportConfig.proxy || this.transportConfig.mtls),
+      }),
+      createWsTransport({ wire: () => this.options.wsTransport ?? defaultWsTransport }),
+    ])
     this.admissionEngine = options.admissionEngine ?? defaultRequestAdmissionEngine
     this.scopeHopAdmissionEngine = new RequestAdmissionEngine({
       scopeHopValidator: (url, redirectHop) => this.validateScopeHop(url, redirectHop),
@@ -4659,7 +4664,7 @@ export class RequestBroker {
   }
 
   private async executePreparedHttp(
-    prepared: ReturnType<RequestBroker['prepareHttpRequest']>,
+    prepared: ReturnType<RequestBroker['prepareHttpRequest']> | null,
     req: BrokerHttpRequest,
     grant: Grant,
     signal: AbortSignal,
@@ -4672,58 +4677,45 @@ export class RequestBroker {
       raceBarrier?: RaceBarrier
     },
   ): Promise<BrokerExchangeResult> {
-    return this.withKillSwitch(signal, grant, (boundSignal, ks) =>
-      this.executePreparedHttpWithKillSwitch(prepared, req, grant, boundSignal, ks, options),
-    )
+    // W2-A: EXCHANGE_PIPELINE -> HOP_PIPELINE (once per redirect hop) -> h1 Transport -> PROJECTORS.
+    const hooks = this.h1ExchangeHooks(prepared, req, grant, options)
+    return requireExchangeResult(await this.runPipeline({ protocol: 'h1', http: req, grant, signal }, hooks, maxRedirects))
   }
 
-  private async executePreparedHttpWithKillSwitch(
-    prepared: ReturnType<RequestBroker['prepareHttpRequest']>,
+  private runPipeline(request: ExchangeRequest, hooks: ExchangeHooks, hopLimit: number): Promise<ExchangeCtx> {
+    const deps = { killSwitch: this.getKillSwitch(), transports: this.transports }
+    return runExchangePipeline(createExchangeCtx({ request, deps, hooks, hopLimit }))
+  }
+
+  /**
+   * H1 stage hooks (Section 3.2 `appliesTo` includes 'h1'): the brokered HTTP/1.1 exchange with
+   * per-hop scope re-admission, CSRF binding, session re-auth retry and redirect following. A
+   * `prepared` request (batch / race burst / re-auth retry) skips re-preparation.
+   */
+  private h1ExchangeHooks(
+    preparedInput: ReturnType<RequestBroker['prepareHttpRequest']> | null,
     req: BrokerHttpRequest,
     grant: Grant,
-    signal: AbortSignal,
-    ks: GlobalKillSwitch,
-    options: {
-      bypassConcurrency: boolean
-      preResolvedAddresses?: PublicAddress[]
-      reauthAttempted?: boolean
-      refreshedPersonaHeaders?: Record<string, string>
-      raceBurst?: boolean
-      raceBarrier?: RaceBarrier
-    },
-  ): Promise<BrokerExchangeResult> {
-    await this.applyAuthMutationIfNeeded(prepared, req, grant, signal)
-    const {
-      initialOrigin,
-      localLab,
-      personaHandle,
-      cleanHeaders,
-      secrets,
-      followRedirects,
-      hasCompressedBody,
-      maxRps,
-      timeoutMs,
-    } = prepared
+    options: Parameters<RequestBroker['executePreparedHttp']>[4],
+  ): ExchangeHooks {
+    type Prepared = ReturnType<RequestBroker['prepareHttpRequest']>
+    let prepared!: Prepared, initialOrigin!: string, localLab!: boolean, personaHandle!: Prepared['personaHandle']
+    let cleanHeaders!: Prepared['cleanHeaders'], secrets!: Prepared['secrets'], followRedirects!: boolean, maxRps!: number
+    let timeoutMs!: number, signal!: AbortSignal, ks!: GlobalKillSwitch, started!: number, deadline!: AbortSignal
+    let effectivePersona!: Awaited<ReturnType<RequestBroker['resolveEffectivePersonaHeaders']>>
+    let personaHeaders!: Prepared['resolvedPersonaHeaders'], url!: URL, jar!: SessionJar | undefined
+    let redirectOrigins!: Set<string>, activeMethod!: BrokerHttpRequest['method'], activeBody!: Prepared['preparedBody']
+    let activeHeaders!: Record<string, string>, includePersona = false, isCrossOriginHop = false
+    let addresses!: PublicAddress[], outboundHeaders!: Record<string, string>, vaultCookies!: Map<string, string>
+    let vaultHeaderNames!: ReturnType<typeof injectPersonaHeadersOntoOutbound>['vaultHeaderNames']
+    let mergedCookies!: Map<string, string>, jarCookieNames!: string[], vaultCookieNames!: string[]
+    let hopBody: string | undefined, injectedCsrfHeaderName: string | undefined, rawBody = ''
+    let wireCredentialProvenance!: WireCredentialProvenance, hopRouteTemplate!: string, telemetryRunId!: string | null
+    let hopTargetClass!: TargetClass, response!: RawHttpResponse, obs!: PublicObservation
     const exchangeExtraSecrets: NamedSecret[] = []
-    const effectivePersona = await this.resolveEffectivePersonaHeaders(
-      req, grant, initialOrigin, personaHandle, prepared.resolvedPersonaHeaders, options.refreshedPersonaHeaders, exchangeExtraSecrets, options.raceBurst,
-    )
-    let personaHeaders = effectivePersona.personaHeaders
-    let url = new URL(prepared.url.href)
-    const jar = this.getOrCreateSessionJar(req, grant)
-
-    const started = Date.now()
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-    const transport = this.httpTransport
-
-    const redirectOrigins = new Set<string>([url.origin])
     const redirectPaths: string[] = []
-    let activeMethod: BrokerHttpRequest['method'] = req.method
-    let activeBody = prepared.preparedBody
-    let activeHeaders = { ...cleanHeaders }
     let stripSensitiveHeaders = false
     let stripEntityHeaders = false
-    let includePersona = Boolean(personaHeaders && Object.keys(personaHeaders).length > 0)
 
     const defaultRps = (grant.tier ?? 1) === 3 ? 3 : defaultMaxRpsPerOrigin
     const deny: (message: string) => never = (message: string): never => {
@@ -4793,240 +4785,273 @@ export class RequestBroker {
       )
     }
 
-    for (redirect = 0; redirect <= maxRedirects; redirect += 1) {
-      check()
-      redirectOrigins.add(url.origin)
-      const isCrossOriginHop = url.origin !== initialOrigin
-      // Hard invariant: NEVER forward persona credentials across cross-origin redirects.
-      if (isCrossOriginHop) {
-        includePersona = false
-        stripSensitiveHeaders = true
-      }
-
-      const addresses = redirect === 0 && options.preResolvedAddresses
-        ? options.preResolvedAddresses
-        : await this.resolveAndCheckAddresses(
-          url.hostname,
-          grant,
-          deadline,
-          url.origin,
-          {
-            method: activeMethod,
-            path: `${url.pathname}${url.search}`,
-            ...(includePersona && personaHandle ? { persona: personaHandle } : {}),
-            secrets: req.secrets,
-          },
-          localLab,
+    const stages: ExchangeHooks['stages'] = {
+      'request-admission': () => {
+        prepared = preparedInput ?? this.prepareHttpRequest(req, grant)
+      },
+      'auth-mutation': async ctx => {
+        await this.applyAuthMutationIfNeeded(prepared, req, grant, boundSignal(ctx))
+      },
+      'session-binding': async ctx => {
+        signal = boundSignal(ctx)
+        ks = ctx.deps.killSwitch
+        ;({ initialOrigin, localLab, personaHandle, cleanHeaders, secrets, followRedirects, maxRps, timeoutMs } = prepared)
+        effectivePersona = await this.resolveEffectivePersonaHeaders(
+          req, grant, initialOrigin, personaHandle, prepared.resolvedPersonaHeaders, options.refreshedPersonaHeaders, exchangeExtraSecrets, options.raceBurst,
         )
-      check()
+        personaHeaders = effectivePersona.personaHeaders
+        url = new URL(prepared.url.href)
+        jar = this.getOrCreateSessionJar(req, grant)
 
-      const outboundHeaders = stripRedirectHeaders(activeHeaders, stripSensitiveHeaders, stripEntityHeaders)
-      const { personaCookieRaw, vaultHeaderNames } = injectPersonaHeadersOntoOutbound({
-        includePersona, personaHeaders, outboundHeaders, stripSensitiveHeaders, crossOriginSensitiveHeaders, setHeader: setHeaderCaseInsensitive,
-      })
-      if (prepared.syntheticAuthHeader && !stripSensitiveHeaders) {
-        setHeaderCaseInsensitive(
-          outboundHeaders,
-          prepared.syntheticAuthHeader.name,
-          prepared.syntheticAuthHeader.value,
+        started = Date.now()
+        deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        redirectOrigins = new Set<string>([url.origin])
+        activeMethod = req.method
+        activeBody = prepared.preparedBody
+        activeHeaders = { ...cleanHeaders }
+        includePersona = Boolean(personaHeaders && Object.keys(personaHeaders).length > 0)
+      },
+      'hop-preflight': ctx => {
+        redirect = ctx.hop.index
+        check()
+        redirectOrigins.add(url.origin)
+        isCrossOriginHop = url.origin !== initialOrigin
+        // Hard invariant: NEVER forward persona credentials across cross-origin redirects.
+        if (isCrossOriginHop) {
+          includePersona = false
+          stripSensitiveHeaders = true
+        }
+      },
+      'dns-pin': async () => {
+        addresses = redirect === 0 && options.preResolvedAddresses
+          ? options.preResolvedAddresses
+          : await this.resolveAndCheckAddresses(
+            url.hostname,
+            grant,
+            deadline,
+            url.origin,
+            {
+              method: activeMethod,
+              path: `${url.pathname}${url.search}`,
+              ...(includePersona && personaHandle ? { persona: personaHandle } : {}),
+              secrets: req.secrets,
+            },
+            localLab,
+          )
+        check()
+      },
+      'credential-injection': () => {
+        outboundHeaders = stripRedirectHeaders(activeHeaders, stripSensitiveHeaders, stripEntityHeaders)
+        const injected = injectPersonaHeadersOntoOutbound({
+          includePersona, personaHeaders, outboundHeaders, stripSensitiveHeaders, crossOriginSensitiveHeaders, setHeader: setHeaderCaseInsensitive,
+        })
+        const personaCookieRaw = injected.personaCookieRaw
+        vaultHeaderNames = injected.vaultHeaderNames
+        if (prepared.syntheticAuthHeader && !stripSensitiveHeaders) {
+          setHeaderCaseInsensitive(
+            outboundHeaders,
+            prepared.syntheticAuthHeader.name,
+            prepared.syntheticAuthHeader.value,
+          )
+        }
+
+        if (localLab && req.traceId && !/[\r\n\0]/.test(req.traceId)) {
+          outboundHeaders['x-kovo-trace-id'] = req.traceId.slice(0, 128)
+        }
+
+        // Merge session jar cookies with Persona Vault cookies.
+        // Invariant: the Vault credential wins over a colliding jar cookie UNLESS the jar
+        // observed a genuine rotation (2+ Set-Cookie writes for that name), in which case
+        // the fresh rotated value supersedes the stale vault cookie.
+        const jarCookieByName = selectEligibleJarCookies({
+          cookies: jar?.cookies.values(), url, isCrossOriginHop, activeMethod, domainMatches: cookieDomainMatches, pathMatches: cookiePathMatches,
+        })
+        vaultCookies = personaCookieRaw ? parseCookieHeaderPairs(personaCookieRaw) : new Map<string, string>()
+        // A session cookie is the server's handle on one identity. Two different personas presenting
+        // the *same* login-minted session cookie are the same server session, so at most one of them
+        // can be served its declared scope. Record it, withhold nothing (the credential is the
+        // declared persona's own), and mark the exchange evidence-invalid.
+        if (personaHandle && vaultCookies.size > 0 &&
+          this.notePersonaSessionSharing({
+            origin: url.origin,
+            persona: personaHandle,
+            cookies: vaultCookies,
+            runId: this.resolveScopeRunKey(req, grant),
+            ...(this.options.storage ?? grant.storage ? { storage: (this.options.storage ?? grant.storage)! } : {}),
+          })) {
+          // Fail closed: the request would be answered from another persona's session, so both the
+          // bytes on the wire and any claim drawn from them belong to the wrong actor. Send nothing.
+          deny(`Persona scope mismatch: the credential for "${personaHandle}" is the session of another persona; no request was sent. Re-mint this persona's login before scanning.`)
+        }
+        const personaUpdatedAtMs = Math.max(
+          personaVaultUpdatedAtMs(personaHandle ? grant.personas?.get(personaHandle) : undefined),
+          effectivePersona.isolatedMintedAt,
         )
-      }
-
-      if (localLab && req.traceId && !/[\r\n\0]/.test(req.traceId)) {
-        outboundHeaders['x-kovo-trace-id'] = req.traceId.slice(0, 128)
-      }
-
-      // Merge session jar cookies with Persona Vault cookies.
-      // Invariant: the Vault credential wins over a colliding jar cookie UNLESS the jar
-      // observed a genuine rotation (2+ Set-Cookie writes for that name), in which case
-      // the fresh rotated value supersedes the stale vault cookie.
-      const jarCookieByName = selectEligibleJarCookies({
-        cookies: jar?.cookies.values(), url, isCrossOriginHop, activeMethod, domainMatches: cookieDomainMatches, pathMatches: cookiePathMatches,
-      })
-      const vaultCookies = personaCookieRaw ? parseCookieHeaderPairs(personaCookieRaw) : new Map<string, string>()
-      // A session cookie is the server's handle on one identity. Two different personas presenting
-      // the *same* login-minted session cookie are the same server session, so at most one of them
-      // can be served its declared scope. Record it, withhold nothing (the credential is the
-      // declared persona's own), and mark the exchange evidence-invalid.
-      if (personaHandle && vaultCookies.size > 0 &&
-        this.notePersonaSessionSharing({
-          origin: url.origin,
-          persona: personaHandle,
-          cookies: vaultCookies,
-          runId: this.resolveScopeRunKey(req, grant),
-          ...(this.options.storage ?? grant.storage ? { storage: (this.options.storage ?? grant.storage)! } : {}),
-        })) {
-        // Fail closed: the request would be answered from another persona's session, so both the
-        // bytes on the wire and any claim drawn from them belong to the wrong actor. Send nothing.
-        deny(`Persona scope mismatch: the credential for "${personaHandle}" is the session of another persona; no request was sent. Re-mint this persona's login before scanning.`)
-      }
-      const personaUpdatedAtMs = Math.max(
-        personaVaultUpdatedAtMs(personaHandle ? grant.personas?.get(personaHandle) : undefined),
-        effectivePersona.isolatedMintedAt,
-      )
-      const jarVaultRefreshedAtMs = jar?.vaultRefreshedAt ?? 0
-      const { mergedCookies, jarCookieNames, vaultCookieNames } = mergeJarAndVaultCookieMaps({
-        jarCookieByName,
-        vaultCookies,
-        supersedes: (entry, vaultVal) => jarCookieSupersedesVault(entry, vaultVal, personaUpdatedAtMs, jarVaultRefreshedAtMs),
-      })
-      if (mergedCookies.size > 0) {
-        setHeaderCaseInsensitive(
-          outboundHeaders,
-          'Cookie',
-          [...mergedCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
-        )
-      }
-
-      // Automatic CSRF token binding (same-origin only)
-      let hopBody = activeBody
-      let hopContentType: string | undefined
-      let injectedCsrfHeaderName: string | undefined
-      if (jar && req.csrfBind && !isCrossOriginHop) {
-        const cfg = req.csrfBind === true ? {} : req.csrfBind
-        let csrfToken: StoredCsrfToken | undefined
-        if (cfg.cookieName) {
-          const nowTs = Date.now()
-          for (const entry of jar.cookies.values()) {
-            if (
-              cookieDomainMatches(entry, url) &&
-              entry.name === cfg.cookieName &&
-              cookiePathMatches(url.pathname, entry.path) &&
-              !(entry.secure && url.protocol !== 'https:') &&
-              !(entry.expiresAt !== undefined && entry.expiresAt <= nowTs)
-            ) {
+        const jarVaultRefreshedAtMs = jar?.vaultRefreshedAt ?? 0
+        ;({ mergedCookies, jarCookieNames, vaultCookieNames } = mergeJarAndVaultCookieMaps({
+          jarCookieByName,
+          vaultCookies,
+          supersedes: (entry, vaultVal) => jarCookieSupersedesVault(entry, vaultVal, personaUpdatedAtMs, jarVaultRefreshedAtMs),
+        }))
+        if (mergedCookies.size > 0) {
+          setHeaderCaseInsensitive(
+            outboundHeaders,
+            'Cookie',
+            [...mergedCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+          )
+        }
+      },
+      'csrf-binding': () => {
+        // Automatic CSRF token binding (same-origin only)
+        hopBody = activeBody
+        let hopContentType: string | undefined
+        injectedCsrfHeaderName = undefined
+        if (jar && req.csrfBind && !isCrossOriginHop) {
+          const cfg = req.csrfBind === true ? {} : req.csrfBind
+          let csrfToken: StoredCsrfToken | undefined
+          if (cfg.cookieName) {
+            const nowTs = Date.now()
+            for (const entry of jar.cookies.values()) {
+              if (
+                cookieDomainMatches(entry, url) &&
+                entry.name === cfg.cookieName &&
+                cookiePathMatches(url.pathname, entry.path) &&
+                !(entry.secure && url.protocol !== 'https:') &&
+                !(entry.expiresAt !== undefined && entry.expiresAt <= nowTs)
+              ) {
+                csrfToken = {
+                  value: decodeCsrfValue(entry.value),
+                  sourceKind: 'cookie',
+                  detectedName: entry.name,
+                  updatedAt: nowTs,
+                }
+                break
+              }
+            }
+          }
+          csrfToken ??= this.lookupCsrfToken(jar, url)
+          if (!csrfToken) {
+            // Fall back to a double-submit cookie supplied by the Persona Vault.
+            for (const [name, value] of vaultCookies) {
+              if (!csrfCookieNameRegex.test(name) || !value) continue
               csrfToken = {
-                value: decodeCsrfValue(entry.value),
-                sourceKind: 'cookie',
-                detectedName: entry.name,
-                updatedAt: nowTs,
+                value: decodeCsrfValue(value),
+                sourceKind: 'vault_cookie',
+                detectedName: name,
+                updatedAt: Date.now(),
               }
               break
             }
           }
-        }
-        csrfToken ??= this.lookupCsrfToken(jar, url)
-        if (!csrfToken) {
-          // Fall back to a double-submit cookie supplied by the Persona Vault.
-          for (const [name, value] of vaultCookies) {
-            if (!csrfCookieNameRegex.test(name) || !value) continue
-            csrfToken = {
-              value: decodeCsrfValue(value),
-              sourceKind: 'vault_cookie',
-              detectedName: name,
-              updatedAt: Date.now(),
+          if (csrfToken) {
+            this.registerSecret(
+              jar.runId,
+              `csrf:${jar.session}:${csrfToken.detectedName ?? 'token'}`,
+              csrfToken.value,
+              this.options.storage ?? grant.storage,
+            )
+            const headerName = cfg.headerName ?? (
+              (csrfToken.sourceKind === 'cookie' || csrfToken.sourceKind === 'vault_cookie') &&
+              csrfToken.detectedName?.toLowerCase() === 'xsrf-token'
+                ? 'X-XSRF-TOKEN'
+                : 'X-CSRF-Token'
+            )
+            const hasHeaderAlready = Object.keys(outboundHeaders).some(k => k.toLowerCase() === headerName.toLowerCase())
+            if (!hasHeaderAlready && !/[\r\n\0]/.test(headerName)) {
+              outboundHeaders[headerName.toLowerCase()] = csrfToken.value
+              injectedCsrfHeaderName = headerName.toLowerCase()
             }
-            break
-          }
-        }
-        if (csrfToken) {
-          this.registerSecret(
-            jar.runId,
-            `csrf:${jar.session}:${csrfToken.detectedName ?? 'token'}`,
-            csrfToken.value,
-            this.options.storage ?? grant.storage,
-          )
-          const headerName = cfg.headerName ?? (
-            (csrfToken.sourceKind === 'cookie' || csrfToken.sourceKind === 'vault_cookie') &&
-            csrfToken.detectedName?.toLowerCase() === 'xsrf-token'
-              ? 'X-XSRF-TOKEN'
-              : 'X-CSRF-Token'
-          )
-          const hasHeaderAlready = Object.keys(outboundHeaders).some(k => k.toLowerCase() === headerName.toLowerCase())
-          if (!hasHeaderAlready && !/[\r\n\0]/.test(headerName)) {
-            outboundHeaders[headerName.toLowerCase()] = csrfToken.value
-            injectedCsrfHeaderName = headerName.toLowerCase()
-          }
-          if (activeMethod === 'POST' || activeMethod === 'PUT' || activeMethod === 'PATCH' || activeMethod === 'DELETE') {
-            const ct = Object.entries(outboundHeaders)
-              .find(([k]) => k.toLowerCase() === 'content-type')?.[1]?.toLowerCase() ?? ''
-            if (ct.includes('application/x-www-form-urlencoded')) {
-              const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? '_csrf'
-              const params = new URLSearchParams(hopBody ?? '')
-              if (!params.has(fieldName)) {
-                params.set(fieldName, csrfToken.value)
-                hopBody = params.toString()
-              }
-            } else if (ct.includes('application/json') && (cfg.fieldName || csrfToken.sourceKind === 'json')) {
-              const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? 'csrfToken'
-              try {
-                const parsed = hopBody ? JSON.parse(hopBody) as unknown : {}
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                  const rec = parsed as Record<string, unknown>
-                  if (!(fieldName in rec)) {
-                    rec[fieldName] = csrfToken.value
-                    hopBody = JSON.stringify(rec)
-                  }
+            if (activeMethod === 'POST' || activeMethod === 'PUT' || activeMethod === 'PATCH' || activeMethod === 'DELETE') {
+              const ct = Object.entries(outboundHeaders)
+                .find(([k]) => k.toLowerCase() === 'content-type')?.[1]?.toLowerCase() ?? ''
+              if (ct.includes('application/x-www-form-urlencoded')) {
+                const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? '_csrf'
+                const params = new URLSearchParams(hopBody ?? '')
+                if (!params.has(fieldName)) {
+                  params.set(fieldName, csrfToken.value)
+                  hopBody = params.toString()
                 }
-              } catch {
-                // Leave malformed JSON body untouched
-              }
-            } else if (ct.includes('multipart/form-data') && req.multipartParts?.length) {
-              // Multipart CSRF injection: re-encode with an extra field part (deterministic boundary).
-              const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? '_csrf'
-              if (!req.multipartParts.some(part => part.name === fieldName)) {
-                const encoded = encodeMultipartParts([
-                  ...req.multipartParts,
-                  { name: fieldName, contentType: 'text/plain', content: csrfToken.value },
-                ])
-                hopBody = encoded.body
-                hopContentType = encoded.contentType
+              } else if (ct.includes('application/json') && (cfg.fieldName || csrfToken.sourceKind === 'json')) {
+                const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? 'csrfToken'
+                try {
+                  const parsed = hopBody ? JSON.parse(hopBody) as unknown : {}
+                  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    const rec = parsed as Record<string, unknown>
+                    if (!(fieldName in rec)) {
+                      rec[fieldName] = csrfToken.value
+                      hopBody = JSON.stringify(rec)
+                    }
+                  }
+                } catch {
+                  // Leave malformed JSON body untouched
+                }
+              } else if (ct.includes('multipart/form-data') && req.multipartParts?.length) {
+                // Multipart CSRF injection: re-encode with an extra field part (deterministic boundary).
+                const fieldName = cfg.fieldName ?? csrfToken.detectedName ?? '_csrf'
+                if (!req.multipartParts.some(part => part.name === fieldName)) {
+                  const encoded = encodeMultipartParts([
+                    ...req.multipartParts,
+                    { name: fieldName, contentType: 'text/plain', content: csrfToken.value },
+                  ])
+                  hopBody = encoded.body
+                  hopContentType = encoded.contentType
+                }
               }
             }
           }
         }
-      }
-      if (hopContentType) {
-        for (const existingKey of Object.keys(outboundHeaders)) {
-          if (existingKey.toLowerCase() === 'content-type') delete outboundHeaders[existingKey]
+        if (hopContentType) {
+          for (const existingKey of Object.keys(outboundHeaders)) {
+            if (existingKey.toLowerCase() === 'content-type') delete outboundHeaders[existingKey]
+          }
+          outboundHeaders['content-type'] = hopContentType
         }
-        outboundHeaders['content-type'] = hopContentType
-      }
 
-      const wireCredentialProvenance = buildWireCredentialProvenance({
-        outboundHeaders,
-        vaultHeaderNames,
-        vaultCookieNames,
-        jarCookieNames,
-        mergedCookieNames: [...mergedCookies.keys()],
-        injectedCsrfHeaderName,
-        personaHandle: includePersona ? (personaHandle ?? null) : null,
-        session: jar ? jar.session : null,
-        authMutated: Boolean(req.authMutation),
-        ephemeralObservedAuth: prepared.ephemeralObservedAuth,
-      })
-
-      const hopRouteTemplate = routeTemplateForPath(url.pathname)
-      const chosenAddress = addresses.find(a => a.family === 4) ?? addresses[0]
-      const targetClassOverride = this.resolveTargetClassOverride(grant)
-      const hopTargetClass = classifyTargetClass(url.origin, {
-        allowLocalLab: localLab,
-        targetClassOverride,
-      })
-      const scopeRunKey = this.resolveScopeRunKey(req, grant)
-      const telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
-      const release = await this.acquireSlot(
-        url.origin,
-        () => resolveGrantMaxRps(grant, maxRps || defaultRps),
-        deadline,
-        options.bypassConcurrency,
-        hopRouteTemplate,
-        localLab,
-        scopeRunKey,
-        {
-          resolvedIp: chosenAddress?.address,
+        wireCredentialProvenance = buildWireCredentialProvenance({
+          outboundHeaders,
+          vaultHeaderNames,
+          vaultCookieNames,
+          jarCookieNames,
+          mergedCookieNames: [...mergedCookies.keys()],
+          injectedCsrfHeaderName,
+          personaHandle: includePersona ? (personaHandle ?? null) : null,
+          session: jar ? jar.session : null,
+          authMutated: Boolean(req.authMutation),
+          ephemeralObservedAuth: prepared.ephemeralObservedAuth,
+        })
+      },
+      'rate-limit-lease': async ctx => {
+        hopRouteTemplate = routeTemplateForPath(url.pathname)
+        const chosenAddress = addresses.find(a => a.family === 4) ?? addresses[0]
+        const targetClassOverride = this.resolveTargetClassOverride(grant)
+        hopTargetClass = classifyTargetClass(url.origin, {
+          allowLocalLab: localLab,
           targetClassOverride,
-          storage: grant.storage,
-        },
-      )
-      let response: RawHttpResponse
-      try {
-        ks.assertAllowed(grant.tenantId ?? null)
-        deadline.throwIfAborted()
-        grant.audit('allowed', url.origin)
-        // R2-H-19: Wrap transport in `withAbort(deadline)` so a hung transport can never leak slots.
-        response = await withAbort(
-          transport(url, chosenAddress, deadline, {
+        })
+        const scopeRunKey = this.resolveScopeRunKey(req, grant)
+        telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
+        ctx.hop.release = await this.acquireSlot(
+          url.origin,
+          () => resolveGrantMaxRps(grant, maxRps || defaultRps),
+          deadline,
+          options.bypassConcurrency,
+          hopRouteTemplate,
+          localLab,
+          scopeRunKey,
+          {
+            resolvedIp: chosenAddress?.address,
+            targetClassOverride,
+            storage: grant.storage,
+          },
+        )
+        ctx.hop.method = activeMethod
+        ctx.hop.wire = {
+          protocol: 'h1',
+          url,
+          address: chosenAddress,
+          deadline,
+          auditOrigin: url.origin,
+          options: {
             method: activeMethod,
             headers: outboundHeaders,
             body: hopBody,
@@ -5036,186 +5061,192 @@ export class RequestBroker {
             tenantId: grant.tenantId ?? null,
             killSwitch: ks,
             ...(options.raceBarrier ? { raceBarrier: options.raceBarrier } : {}),
-          }),
-          deadline,
-        )
-      } catch (err) {
-        // Per-request timeouts abort `deadline` while the run/caller `signal` stays active; count them
-        // as origin transport failures so unresponsive origins trip the breaker cleanly. Only skip
-        // when the run/caller/kill-switch aborted or tripped.
-        if (!signal.aborted && !(err instanceof KillSwitchTrippedError)) {
-          this.recordTransportFailure(url.origin, grant.audit, {
-            runId: telemetryRunId,
-            targetClass: hopTargetClass,
-            storage: grant.storage,
-          })
+          },
         }
-        throw err
-      } finally {
-        release()
-      }
-      check()
-      grant.audit('observed', url.origin, response.status)
-      this.recordStatus(url.origin, response.status, grant.audit, {
-        routeTemplate: hopRouteTemplate,
-        headers: response.headers,
-        configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
-        probeClass: req.probeClass,
-        runId: telemetryRunId,
-        targetClass: hopTargetClass,
-        storage: grant.storage,
-      })
-
-      const requestOriginHeader = cleanHeaders.origin
-      const obs = observed(initialOrigin, url, response, this.options.source ?? 'public response', requestOriginHeader)
-
-      // Session-expiry auto-refresh (401, pre-redirect 3xx login redirect, 403 session-expired, Clerk signed-out):
-      // invoke the rate-limited persona re-auth callback once, then retry with fresh Vault credentials.
-      if (
-        includePersona &&
-        personaHandle &&
-        !req.authMutation &&
-        !options.reauthAttempted &&
-        (effectivePersona.isolatedKey ? this.mintIsolatedSessionHandler : this.reauthHandler) &&
-        !deadline.aborted &&
-        this.shouldAutoReauthOnResponse(response, url, personaHandle, grant)
-      ) {
-        const refreshed = await this.refreshPersonaHeadersForRetry({
-          req, grant, initialOrigin, urlOrigin: url.origin, personaHandle, isolatedKey: effectivePersona.isolatedKey, jar,
+      },
+      'response-capture': ctx => {
+        response = httpResponse(ctx)
+        check()
+        grant.audit('observed', url.origin, response.status)
+        this.recordStatus(url.origin, response.status, grant.audit, {
+          routeTemplate: hopRouteTemplate,
+          headers: response.headers,
+          configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
+          probeClass: req.probeClass,
+          runId: telemetryRunId,
+          targetClass: hopTargetClass,
+          storage: grant.storage,
         })
-        if (refreshed.ok) {
-          const refreshedPrepared = { ...prepared, secrets: collectSecrets(req, grant) }
-          return this.executePreparedHttp(refreshedPrepared, req, grant, signal, {
-            ...options,
-            reauthAttempted: true,
-            ...(refreshed.rebuilt ? { refreshedPersonaHeaders: refreshed.rebuilt } : {}),
+
+        const requestOriginHeader = cleanHeaders.origin
+        obs = observed(initialOrigin, url, response, this.options.source ?? 'public response', requestOriginHeader)
+      },
+      'session-refresh': async ctx => {
+        // Session-expiry auto-refresh (401, pre-redirect 3xx login redirect, 403 session-expired, Clerk signed-out):
+        // invoke the rate-limited persona re-auth callback once, then retry with fresh Vault credentials.
+        if (
+          includePersona &&
+          personaHandle &&
+          !req.authMutation &&
+          !options.reauthAttempted &&
+          (effectivePersona.isolatedKey ? this.mintIsolatedSessionHandler : this.reauthHandler) &&
+          !deadline.aborted &&
+          this.shouldAutoReauthOnResponse(response, url, personaHandle, grant)
+        ) {
+          const refreshed = await this.refreshPersonaHeadersForRetry({
+            req, grant, initialOrigin, urlOrigin: url.origin, personaHandle, isolatedKey: effectivePersona.isolatedKey, jar,
+          })
+          if (refreshed.ok) {
+            const refreshedPrepared = { ...prepared, secrets: collectSecrets(req, grant) }
+            ctx.result = await this.executePreparedHttp(refreshedPrepared, req, grant, signal, {
+              ...options,
+              reauthAttempted: true,
+              ...(refreshed.rebuilt ? { refreshedPersonaHeaders: refreshed.rebuilt } : {}),
+            })
+            ctx.meta.shortCircuit = { by: 'session-refresh', reason: 'persona re-authenticated; exchange retried once' }
+          }
+        }
+      },
+      'cookie-jar-capture': () => {
+        if (jar) {
+          const jarDelta = this.storeJarCookiesAndCsrf(
+            jar,
+            url,
+            response,
+            obs.mediaType,
+            vaultCookies,
+            this.options.storage ?? grant.storage,
+            this.isMutatingMethod(activeMethod, hopBody ?? activeBody),
+          )
+          exchangeExtraSecrets.push(...jarDelta.retiredSecrets, ...jarDelta.transientSecrets)
+        }
+      },
+      'redirect-follow': ctx => {
+        if (followRedirects && [301, 302, 303, 307, 308].includes(response.status)) {
+          const location = response.headers.location
+          if (!location || redirect === maxRedirects) {
+            return deny('The response could not be followed within the redirect limit.')
+          }
+          try {
+            url = new URL(location, url)
+          } catch {
+            return deny('The redirect destination is invalid.')
+          }
+          // Local-lab containment: Tier-3 auto-approval is bound to the isolated lab origin, so a
+          // redirect must never carry it to an external host — even if that host was (mis)scoped.
+          if (localLab && !isLocalLabAutoApprovalOrigin(url.origin)) {
+            return deny('Local-lab requests may not follow redirects outside the isolated lab network.')
+          }
+          const targetOrigin = url.origin
+          const nextIsCrossOrigin = targetOrigin !== initialOrigin
+          const nextIsPostToGet =
+            (response.status === 301 || response.status === 302 || response.status === 303) &&
+            activeMethod === 'POST'
+          if (response.status === 301 || response.status === 302 || response.status === 303) {
+            activeMethod = 'GET'
+            activeBody = undefined
+          } else {
+            // 307/308 re-send the same method and body. Re-authorize the exact redirect target before
+            // a single byte is sent there; fail closed with the target in BrokerApprovalRequired.
+            authorizeRedirectTarget(url, hopBody ?? activeBody)
+          }
+          activeHeaders = stripRedirectHeaders(activeHeaders, nextIsCrossOrigin, nextIsPostToGet)
+          stripSensitiveHeaders ||= nextIsCrossOrigin
+          stripEntityHeaders ||= nextIsPostToGet
+          redirectPaths.push(`${url.pathname}${url.search}`)
+          ctx.hop.next = 'redirect'
+        }
+      },
+      'second-order-canary-scan': () => {
+        rawBody = response.body ?? ''
+        const secondOrderStorage = this.options.storage ?? grant.storage
+        if (secondOrderStorage && req.runId && rawBody) {
+          scanSecondOrderMarkers({
+            text: rawBody,
+            runId: req.runId,
+            assignmentId: req.assignmentId,
+            origin: url.origin,
+            endpoint: url.pathname + url.search,
+            persona: personaHandle ?? null,
+            storage: secondOrderStorage,
           })
         }
-      }
-
-      if (jar) {
-        const jarDelta = this.storeJarCookiesAndCsrf(
-          jar,
+      },
+      'redaction-projection': ctx => {
+        const effectiveSecrets: NamedSecret[] = [
+          ...secrets,
+          ...this.getRegisteredSecrets(this.resolveScopeRunKey(req, grant)),
+          ...exchangeExtraSecrets,
+        ]
+        // Structural evidence must be captured from the pre-redaction bytes: redaction is correct
+        // for logs/LLMs but erases what a disclosure verifier needs. Only bounded fingerprints leave
+        // this scope; raw values stay in memory for the duration of the scan.
+        const rawResponseHeaders = normalizeHeaders(response.headers)
+        this.observeEphemeralResponseTokens({
+          req,
+          grant,
           url,
-          response,
-          obs.mediaType,
-          vaultCookies,
-          this.options.storage ?? grant.storage,
-          this.isMutatingMethod(activeMethod, hopBody ?? activeBody),
-        )
-        exchangeExtraSecrets.push(...jarDelta.retiredSecrets, ...jarDelta.transientSecrets)
-      }
-
-      if (followRedirects && [301, 302, 303, 307, 308].includes(response.status)) {
-        const location = response.headers.location
-        if (!location || redirect === maxRedirects) {
-          return deny('The response could not be followed within the redirect limit.')
-        }
-        try {
-          url = new URL(location, url)
-        } catch {
-          return deny('The redirect destination is invalid.')
-        }
-        // Local-lab containment: Tier-3 auto-approval is bound to the isolated lab origin, so a
-        // redirect must never carry it to an external host — even if that host was (mis)scoped.
-        if (localLab && !isLocalLabAutoApprovalOrigin(url.origin)) {
-          return deny('Local-lab requests may not follow redirects outside the isolated lab network.')
-        }
-        const targetOrigin = url.origin
-        const nextIsCrossOrigin = targetOrigin !== initialOrigin
-        const nextIsPostToGet =
-          (response.status === 301 || response.status === 302 || response.status === 303) &&
-          activeMethod === 'POST'
-        if (response.status === 301 || response.status === 302 || response.status === 303) {
-          activeMethod = 'GET'
-          activeBody = undefined
-        } else {
-          // 307/308 re-send the same method and body. Re-authorize the exact redirect target before
-          // a single byte is sent there; fail closed with the target in BrokerApprovalRequired.
-          authorizeRedirectTarget(url, hopBody ?? activeBody)
-        }
-        activeHeaders = stripRedirectHeaders(activeHeaders, nextIsCrossOrigin, nextIsPostToGet)
-        stripSensitiveHeaders ||= nextIsCrossOrigin
-        stripEntityHeaders ||= nextIsPostToGet
-        redirectPaths.push(`${url.pathname}${url.search}`)
-        continue
-      }
-
-      const rawBody = response.body ?? ''
-      const secondOrderStorage = this.options.storage ?? grant.storage
-      if (secondOrderStorage && req.runId && rawBody) {
-        scanSecondOrderMarkers({
-          text: rawBody,
-          runId: req.runId,
-          assignmentId: req.assignmentId,
-          origin: url.origin,
-          endpoint: url.pathname + url.search,
-          persona: personaHandle ?? null,
-          storage: secondOrderStorage,
+          status: response.status,
+          rawResponseHeaders,
+          rawBody,
+          mediaType: obs.mediaType,
+          includePersona,
+          personaHandle,
+          effectiveSecrets,
         })
-      }
-
-      const effectiveSecrets: NamedSecret[] = [
-        ...secrets,
-        ...this.getRegisteredSecrets(this.resolveScopeRunKey(req, grant)),
-        ...exchangeExtraSecrets,
-      ]
-      // Structural evidence must be captured from the pre-redaction bytes: redaction is correct
-      // for logs/LLMs but erases what a disclosure verifier needs. Only bounded fingerprints leave
-      // this scope; raw values stay in memory for the duration of the scan.
-      const rawResponseHeaders = normalizeHeaders(response.headers)
-      this.observeEphemeralResponseTokens({
-        req,
-        grant,
-        url,
-        status: response.status,
-        rawResponseHeaders,
-        rawBody,
-        mediaType: obs.mediaType,
-        includePersona,
-        personaHandle,
-        effectiveSecrets,
-      })
-      if (req.onRawResponse) {
-        try { req.onRawResponse({ body: rawBody, headers: { ...rawResponseHeaders } }) } catch { /* host hook must never abort exchange */ }
-      }
-      const secretMatches = [
-        ...scanSecrets(rawBody, { secrets: effectiveSecrets }),
-        ...scanSecretHeaders(rawResponseHeaders, { secrets: effectiveSecrets }),
-      ]
-      const safeBody = redact(rawBody, effectiveSecrets)
-      const bodySha256 = createHash('sha256').update(safeBody).digest('hex')
-      const scrubbedReqHeaders = redactHeaders(normalizeHeaders(outboundHeaders), effectiveSecrets)
-      if (injectedCsrfHeaderName && injectedCsrfHeaderName in scrubbedReqHeaders) {
-        scrubbedReqHeaders[injectedCsrfHeaderName] = '[redacted]'
-      }
-      return {
-        origin: initialOrigin,
-        finalOrigin: url.origin,
-        redirectOrigins: [...redirectOrigins],
-        finalPathAndQuery: redact(`${url.pathname}${url.search}`, effectiveSecrets),
-        redirectPaths: redirectPaths.map(p => redact(p, effectiveSecrets)),
-        method: req.method,
-        pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
-        personaHandle: personaHandle ?? null,
-        status: response.status,
-        mediaType: obs.mediaType,
-        reqHeaders: scrubbedReqHeaders,
-        respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
-        setCookies: parseSetCookies(response.headers),
-        bodyPreview: safeBody.slice(0, bodyPreviewLimit),
-        body: safeBody,
-        bodySha256,
-        bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
-        bodyTruncated: Boolean(response.bodyTruncated),
-        durationMs: Date.now() - started,
-        wireCredentialProvenance,
-        secretMatches,
-        ...(response.tls ? { tls: response.tls } : {}),
-        observation: obs,
+        if (req.onRawResponse) {
+          try { req.onRawResponse({ body: rawBody, headers: { ...rawResponseHeaders } }) } catch { /* host hook must never abort exchange */ }
+        }
+        const secretMatches = [
+          ...scanSecrets(rawBody, { secrets: effectiveSecrets }),
+          ...scanSecretHeaders(rawResponseHeaders, { secrets: effectiveSecrets }),
+        ]
+        const safeBody = redact(rawBody, effectiveSecrets)
+        const bodySha256 = createHash('sha256').update(safeBody).digest('hex')
+        const scrubbedReqHeaders = redactHeaders(normalizeHeaders(outboundHeaders), effectiveSecrets)
+        if (injectedCsrfHeaderName && injectedCsrfHeaderName in scrubbedReqHeaders) {
+          scrubbedReqHeaders[injectedCsrfHeaderName] = '[redacted]'
+        }
+        ctx.result = {
+          origin: initialOrigin,
+          finalOrigin: url.origin,
+          redirectOrigins: [...redirectOrigins],
+          finalPathAndQuery: redact(`${url.pathname}${url.search}`, effectiveSecrets),
+          redirectPaths: redirectPaths.map(p => redact(p, effectiveSecrets)),
+          method: req.method,
+          pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
+          personaHandle: personaHandle ?? null,
+          status: response.status,
+          mediaType: obs.mediaType,
+          reqHeaders: scrubbedReqHeaders,
+          respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
+          setCookies: parseSetCookies(response.headers),
+          bodyPreview: safeBody.slice(0, bodyPreviewLimit),
+          body: safeBody,
+          bodySha256,
+          bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
+          bodyTruncated: Boolean(response.bodyTruncated),
+          durationMs: Date.now() - started,
+          wireCredentialProvenance,
+          secretMatches,
+          ...(response.tls ? { tls: response.tls } : {}),
+          observation: obs,
+        }
+      },
+    }
+    // Per-request timeouts abort `deadline` while the run/caller `signal` stays active; count them
+    // as origin transport failures so unresponsive origins trip the breaker cleanly. Only skip
+    // when the run/caller/kill-switch aborted or tripped.
+    const onWireError = (_ctx: ExchangeCtx, err: unknown): void => {
+      if (!signal.aborted && !(err instanceof KillSwitchTrippedError)) {
+        this.recordTransportFailure(url.origin, grant.audit, {
+          runId: telemetryRunId,
+          targetClass: hopTargetClass,
+          storage: grant.storage,
+        })
       }
     }
-    return deny('The response exceeded the redirect limit.')
+    return { stages, onWireError, onHopLimit: () => deny('The response exceeded the redirect limit.') }
   }
 
   private async executeHttpInternal(
@@ -5224,9 +5255,7 @@ export class RequestBroker {
     signal: AbortSignal,
     bypassConcurrency: boolean,
   ): Promise<BrokerExchangeResult> {
-    this.getKillSwitch().assertAllowed(grant.tenantId ?? null)
-    const prepared = this.prepareHttpRequest(req, grant)
-    return this.executePreparedHttp(prepared, req, grant, signal, { bypassConcurrency })
+    return this.executePreparedHttp(null, req, grant, signal, { bypassConcurrency })
   }
 
   async executeHttp(req: BrokerHttpRequest, grant: Grant, signal: AbortSignal): Promise<BrokerExchangeResult> {
@@ -5333,365 +5362,364 @@ export class RequestBroker {
     signal: AbortSignal,
     internalOptions: { reauthAttempted?: boolean; refreshedPersonaHeaders?: Record<string, string> } = {},
   ): Promise<BrokerExchangeResult> {
-    this.getKillSwitch().assertAllowed(grant.tenantId ?? null)
-    const prepared = this.prepareHttpRequest(req, grant, { kind: 'http2' })
-    return this.withKillSwitch(signal, grant, async (boundSignal, ks) => {
-      await this.applyAuthMutationIfNeeded(prepared, req, grant, boundSignal)
-      const {
-        initialOrigin,
-        localLab,
-        personaHandle,
-        cleanHeaders,
-        secrets,
-        maxRps,
-        timeoutMs,
-      } = prepared
-      const url = new URL(prepared.url.href)
-      const h2ExtraSecrets: NamedSecret[] = []
-      const effectivePersona = await this.resolveEffectivePersonaHeaders(
-        req, grant, initialOrigin, personaHandle, prepared.resolvedPersonaHeaders, internalOptions.refreshedPersonaHeaders, h2ExtraSecrets,
-      )
-      const personaHeaders = effectivePersona.personaHeaders
-      const includePersona = Boolean(personaHeaders && Object.keys(personaHeaders).length > 0)
-      const jar = this.getOrCreateSessionJar(req, grant)
+    // W2-A: EXCHANGE_PIPELINE -> HOP_PIPELINE (single hop) -> h2 Transport -> PROJECTORS.
+    const hooks = this.h2ExchangeHooks(req, grant, internalOptions)
+    return requireExchangeResult(await this.runPipeline({ protocol: 'h2', http: req, grant, signal }, hooks, 0))
+  }
 
-      const started = Date.now()
-      const deadline = AbortSignal.any([boundSignal, AbortSignal.timeout(timeoutMs)])
-      const defaultRps = (grant.tier ?? 1) === 3 ? 3 : defaultMaxRpsPerOrigin
+  /** H2 stage hooks (Section 3.2 `appliesTo` includes 'h2'): the single-hop C-1 HTTP/2 exchange. */
+  private h2ExchangeHooks(
+    req: BrokerHttpRequest,
+    grant: Grant,
+    internalOptions: { reauthAttempted?: boolean; refreshedPersonaHeaders?: Record<string, string> },
+  ): ExchangeHooks {
+    type Prepared = ReturnType<RequestBroker['prepareHttpRequest']>
+    let prepared!: Prepared, initialOrigin!: string, localLab!: boolean, personaHandle!: Prepared['personaHandle']
+    let cleanHeaders!: Prepared['cleanHeaders'], secrets!: Prepared['secrets'], maxRps!: number, timeoutMs!: number
+    let ks!: GlobalKillSwitch, started!: number, deadline!: AbortSignal, url!: URL, jar!: SessionJar | undefined
+    let effectivePersona!: Awaited<ReturnType<RequestBroker['resolveEffectivePersonaHeaders']>>
+    let personaHeaders!: Prepared['resolvedPersonaHeaders'], includePersona = false
+    let addresses!: PublicAddress[], outboundHeaders!: Record<string, string>, vaultCookies!: Map<string, string>
+    let wireCredentialProvenance!: WireCredentialProvenance, hopRouteTemplate!: string, telemetryRunId!: string | null
+    let hopTargetClass!: TargetClass, response!: RawHttpResponse, obs!: PublicObservation, rawBody = ''
+    const h2ExtraSecrets: NamedSecret[] = []
+    const defaultRps = (grant.tier ?? 1) === 3 ? 3 : defaultMaxRpsPerOrigin
 
-      const deny: (message: string) => never = (message: string): never => {
-        this.auditDenied(
-          grant,
-          url.origin,
-          {
-            reason: message,
-            method: req.method,
-            path: `${url.pathname}${url.search}`,
-            ...(includePersona && personaHandle ? { persona: personaHandle } : {}),
-          },
-          req.secrets,
-        )
-        throw new BrokerDenied(message)
-      }
-
-      ks.assertAllowed(grant.tenantId ?? null)
-      deadline.throwIfAborted()
-
-      const addresses = await this.resolveAndCheckAddresses(
-        url.hostname,
+    const deny: (message: string) => never = (message: string): never => {
+      this.auditDenied(
         grant,
-        deadline,
         url.origin,
         {
+          reason: message,
           method: req.method,
           path: `${url.pathname}${url.search}`,
           ...(includePersona && personaHandle ? { persona: personaHandle } : {}),
-          secrets: req.secrets,
         },
-        localLab,
+        req.secrets,
       )
+      throw new BrokerDenied(message)
+    }
 
-      // Build outbound HTTP/2 headers with transport UA/authorized profile & hop-by-hop stripping.
-      const outboundHeaders: Record<string, string> = {}
-      const connectionListed = new Set<string>()
-      for (const [k, v] of Object.entries(cleanHeaders)) {
-        if (k.toLowerCase() === 'connection') {
-          for (const token of v.split(',')) {
-            const name = token.trim().toLowerCase()
-            if (name) connectionListed.add(name)
-          }
-        }
-      }
-      for (const [k, v] of Object.entries(cleanHeaders)) {
-        if (k.trimStart().startsWith(':')) continue
-        const lower = k.toLowerCase()
-        if (lower === 'host' || H2_HOP_BY_HOP_HEADERS.has(lower) || connectionListed.has(lower)) continue
-        outboundHeaders[lower] = v
-      }
-      if (this.transportConfig.headerProfile?.userAgent && !('user-agent' in outboundHeaders)) {
-        outboundHeaders['user-agent'] = this.transportConfig.headerProfile.userAgent
-      }
-      for (const [k, v] of Object.entries(this.transportConfig.headerProfile?.headers ?? {})) {
-        const lower = k.toLowerCase()
-        if (!(lower in outboundHeaders) && !H2_HOP_BY_HOP_HEADERS.has(lower)) {
-          outboundHeaders[lower] = v
-        }
-      }
-      if (!('user-agent' in outboundHeaders)) {
-        outboundHeaders['user-agent'] = 'Kovo/2 defensive evidence review'
-      }
-      if (!('accept' in outboundHeaders)) {
-        outboundHeaders.accept = 'text/html, application/json;q=0.9, */*;q=0.1'
-      }
-      if (!('accept-encoding' in outboundHeaders)) {
-        outboundHeaders['accept-encoding'] = 'gzip, deflate, br'
-      }
-      if (prepared.preparedBody !== undefined && !('content-type' in outboundHeaders)) {
-        outboundHeaders['content-type'] = 'application/json'
-      }
-      if (localLab && req.traceId && !/[\r\n\0]/.test(req.traceId)) {
-        outboundHeaders['x-kovo-trace-id'] = req.traceId.slice(0, 128)
-      }
-
-      const { personaCookieRaw, vaultHeaderNames } = injectPersonaHeadersOntoOutbound({
-        includePersona, personaHeaders, outboundHeaders, stripSensitiveHeaders: false, setHeader: setHeaderCaseInsensitive,
-      })
-      if (prepared.syntheticAuthHeader) {
-        outboundHeaders[prepared.syntheticAuthHeader.name.toLowerCase()] = prepared.syntheticAuthHeader.value
-      }
-
-      const jarCookieByName = selectEligibleJarCookies({
-        cookies: jar?.cookies.values(), url, isCrossOriginHop: false, activeMethod: req.method, domainMatches: cookieDomainMatches, pathMatches: cookiePathMatches,
-      })
-      const vaultCookies = personaCookieRaw ? parseCookieHeaderPairs(personaCookieRaw) : new Map<string, string>()
-      if (personaHandle && vaultCookies.size > 0 &&
-        this.notePersonaSessionSharing({
-          origin: url.origin,
-          persona: personaHandle,
-          cookies: vaultCookies,
-          runId: this.resolveScopeRunKey(req, grant),
-          ...(this.options.storage ?? grant.storage ? { storage: (this.options.storage ?? grant.storage)! } : {}),
-        })) {
-        deny(`Persona scope mismatch: the credential for "${personaHandle}" is the session of another persona; no request was sent. Re-mint this persona's login before scanning.`)
-      }
-      const personaUpdatedAtMs = Math.max(
-        personaVaultUpdatedAtMs(personaHandle ? grant.personas?.get(personaHandle) : undefined),
-        effectivePersona.isolatedMintedAt,
-      )
-      const jarVaultRefreshedAtMs = jar?.vaultRefreshedAt ?? 0
-      const { mergedCookies, jarCookieNames, vaultCookieNames } = mergeJarAndVaultCookieMaps({
-        jarCookieByName,
-        vaultCookies,
-        supersedes: (entry, vaultVal) => jarCookieSupersedesVault(entry, vaultVal, personaUpdatedAtMs, jarVaultRefreshedAtMs),
-      })
-      if (mergedCookies.size > 0) {
-        setHeaderCaseInsensitive(
-          outboundHeaders,
-          'Cookie',
-          [...mergedCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+    const stages: ExchangeHooks['stages'] = {
+      'request-admission': () => {
+        prepared = this.prepareHttpRequest(req, grant, { kind: 'http2' })
+      },
+      'auth-mutation': async ctx => {
+        await this.applyAuthMutationIfNeeded(prepared, req, grant, boundSignal(ctx))
+      },
+      'session-binding': async ctx => {
+        ks = ctx.deps.killSwitch
+        ;({ initialOrigin, localLab, personaHandle, cleanHeaders, secrets, maxRps, timeoutMs } = prepared)
+        url = new URL(prepared.url.href)
+        effectivePersona = await this.resolveEffectivePersonaHeaders(
+          req, grant, initialOrigin, personaHandle, prepared.resolvedPersonaHeaders, internalOptions.refreshedPersonaHeaders, h2ExtraSecrets,
         )
-      }
+        personaHeaders = effectivePersona.personaHeaders
+        includePersona = Boolean(personaHeaders && Object.keys(personaHeaders).length > 0)
+        jar = this.getOrCreateSessionJar(req, grant)
 
-      const wireCredentialProvenance = buildWireCredentialProvenance({
-        outboundHeaders,
-        vaultHeaderNames,
-        vaultCookieNames,
-        jarCookieNames,
-        mergedCookieNames: [...mergedCookies.keys()],
-        personaHandle: includePersona ? (personaHandle ?? null) : null,
-        session: jar ? jar.session : null,
-        authMutated: Boolean(req.authMutation),
-        ephemeralObservedAuth: prepared.ephemeralObservedAuth,
-      })
-
-      const hopRouteTemplate = routeTemplateForPath(url.pathname)
-      const chosenAddress = addresses.find(a => a.family === 4) ?? addresses[0]
-      const targetClassOverride = this.resolveTargetClassOverride(grant)
-      const hopTargetClass = classifyTargetClass(url.origin, {
-        allowLocalLab: localLab,
-        targetClassOverride,
-      })
-      const scopeRunKey = this.resolveScopeRunKey(req, grant)
-      const telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
-      const release = await this.acquireSlot(
-        url.origin,
-        () => resolveGrantMaxRps(grant, maxRps || defaultRps),
-        deadline,
-        false,
-        hopRouteTemplate,
-        localLab,
-        scopeRunKey,
-        {
-          resolvedIp: chosenAddress?.address,
-          targetClassOverride,
-          storage: grant.storage,
-        },
-      )
-
-      const maxResponseBytes = Math.min(req.maxBodyBytes ?? defaultMaxBodyBytes, hardMaxBodyBytes)
-      let response: RawHttpResponse
-      try {
+        started = Date.now()
+        deadline = AbortSignal.any([boundSignal(ctx), AbortSignal.timeout(timeoutMs)])
+      },
+      'hop-preflight': () => {
         ks.assertAllowed(grant.tenantId ?? null)
         deadline.throwIfAborted()
-        grant.audit('allowed', url.origin)
-        if (this.transportConfig.proxy || this.transportConfig.mtls) {
-          // Enforce configured egress proxy / mTLS transport instead of dialing directly.
-          response = await withAbort(
-            this.httpTransport(url, chosenAddress, deadline, {
-              method: req.method,
-              headers: outboundHeaders,
-              body: prepared.preparedBody,
-              maxBodyBytes: maxResponseBytes,
-              readBody: true,
-              rejectUnauthorized: this.options.rejectUnauthorized ?? true,
-              tenantId: grant.tenantId ?? null,
-              killSwitch: ks,
-            }),
-            deadline,
-          )
-        } else {
-          const h2 = await withAbort(
-            EgressGateway.egressHttp2(
-              url,
-              {
-                method: req.method,
-                headers: outboundHeaders,
-                body: prepared.preparedBody,
-                signal: deadline,
-              },
-              {
-                allowLocalLab: localLab,
-                allowedOrigins: [url.origin],
-                pinnedAddresses: addresses.map(a => a.address),
-                timeoutMs,
-                maxResponseBytes,
-                rejectUnauthorized: this.options.rejectUnauthorized ?? true,
-                tenantId: grant.tenantId ?? null,
-                killSwitch: ks,
-              },
-            ),
-            deadline,
-          )
-          response = {
-            status: h2.status,
-            headers: h2.headers,
-            body: h2.body,
-            bodyBytes: h2.bodyBytes,
-            bodyTruncated: h2.bodyTruncated,
+      },
+      'dns-pin': async () => {
+        addresses = await this.resolveAndCheckAddresses(
+          url.hostname,
+          grant,
+          deadline,
+          url.origin,
+          {
+            method: req.method,
+            path: `${url.pathname}${url.search}`,
+            ...(includePersona && personaHandle ? { persona: personaHandle } : {}),
+            secrets: req.secrets,
+          },
+          localLab,
+        )
+      },
+      'credential-injection': () => {
+        // Build outbound HTTP/2 headers with transport UA/authorized profile & hop-by-hop stripping.
+        outboundHeaders = {}
+        const connectionListed = new Set<string>()
+        for (const [k, v] of Object.entries(cleanHeaders)) {
+          if (k.toLowerCase() === 'connection') {
+            for (const token of v.split(',')) {
+              const name = token.trim().toLowerCase()
+              if (name) connectionListed.add(name)
+            }
           }
         }
-      } catch (err) {
-        if (!boundSignal.aborted && !(err instanceof KillSwitchTrippedError)) {
-          this.recordTransportFailure(url.origin, grant.audit, {
-            runId: telemetryRunId,
-            targetClass: hopTargetClass,
-            storage: grant.storage,
-          })
+        for (const [k, v] of Object.entries(cleanHeaders)) {
+          if (k.trimStart().startsWith(':')) continue
+          const lower = k.toLowerCase()
+          if (lower === 'host' || H2_HOP_BY_HOP_HEADERS.has(lower) || connectionListed.has(lower)) continue
+          outboundHeaders[lower] = v
         }
-        throw err
-      } finally {
-        release()
-      }
+        if (this.transportConfig.headerProfile?.userAgent && !('user-agent' in outboundHeaders)) {
+          outboundHeaders['user-agent'] = this.transportConfig.headerProfile.userAgent
+        }
+        for (const [k, v] of Object.entries(this.transportConfig.headerProfile?.headers ?? {})) {
+          const lower = k.toLowerCase()
+          if (!(lower in outboundHeaders) && !H2_HOP_BY_HOP_HEADERS.has(lower)) {
+            outboundHeaders[lower] = v
+          }
+        }
+        if (!('user-agent' in outboundHeaders)) {
+          outboundHeaders['user-agent'] = 'Kovo/2 defensive evidence review'
+        }
+        if (!('accept' in outboundHeaders)) {
+          outboundHeaders.accept = 'text/html, application/json;q=0.9, */*;q=0.1'
+        }
+        if (!('accept-encoding' in outboundHeaders)) {
+          outboundHeaders['accept-encoding'] = 'gzip, deflate, br'
+        }
+        if (prepared.preparedBody !== undefined && !('content-type' in outboundHeaders)) {
+          outboundHeaders['content-type'] = 'application/json'
+        }
+        if (localLab && req.traceId && !/[\r\n\0]/.test(req.traceId)) {
+          outboundHeaders['x-kovo-trace-id'] = req.traceId.slice(0, 128)
+        }
 
-      ks.assertAllowed(grant.tenantId ?? null)
-      deadline.throwIfAborted()
-      grant.audit('observed', url.origin, response.status)
-      this.recordStatus(url.origin, response.status, grant.audit, {
-        routeTemplate: hopRouteTemplate,
-        headers: response.headers,
-        configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
-        probeClass: req.probeClass,
-        runId: telemetryRunId,
-        targetClass: hopTargetClass,
-        storage: grant.storage,
-      })
-
-      const requestOriginHeader = cleanHeaders.origin
-      const obs = observed(initialOrigin, url, response, this.options.source ?? 'public response', requestOriginHeader)
-
-      // Session-expiry auto-refresh on HTTP/2: invoke rate-limited persona re-auth once, then retry.
-      if (
-        includePersona &&
-        personaHandle &&
-        !req.authMutation &&
-        !internalOptions.reauthAttempted &&
-        (effectivePersona.isolatedKey ? this.mintIsolatedSessionHandler : this.reauthHandler) &&
-        !deadline.aborted &&
-        this.shouldAutoReauthOnResponse(response, url, personaHandle, grant)
-      ) {
-        const refreshed = await this.refreshPersonaHeadersForRetry({
-          req, grant, initialOrigin, urlOrigin: url.origin, personaHandle, isolatedKey: effectivePersona.isolatedKey, jar,
+        const { personaCookieRaw, vaultHeaderNames } = injectPersonaHeadersOntoOutbound({
+          includePersona, personaHeaders, outboundHeaders, stripSensitiveHeaders: false, setHeader: setHeaderCaseInsensitive,
         })
-        if (refreshed.ok) {
-          return this.executeHttp2Exchange(req, grant, signal, {
-            reauthAttempted: true,
-            ...(refreshed.rebuilt ? { refreshedPersonaHeaders: refreshed.rebuilt } : {}),
-          })
+        if (prepared.syntheticAuthHeader) {
+          outboundHeaders[prepared.syntheticAuthHeader.name.toLowerCase()] = prepared.syntheticAuthHeader.value
         }
-      }
 
-      if (jar) {
-        const jarDelta = this.storeJarCookiesAndCsrf(
-          jar,
-          url,
-          response,
-          obs.mediaType,
-          vaultCookies,
-          this.options.storage ?? grant.storage,
-          this.isMutatingMethod(req.method, prepared.preparedBody),
+        const jarCookieByName = selectEligibleJarCookies({
+          cookies: jar?.cookies.values(), url, isCrossOriginHop: false, activeMethod: req.method, domainMatches: cookieDomainMatches, pathMatches: cookiePathMatches,
+        })
+        vaultCookies = personaCookieRaw ? parseCookieHeaderPairs(personaCookieRaw) : new Map<string, string>()
+        if (personaHandle && vaultCookies.size > 0 &&
+          this.notePersonaSessionSharing({
+            origin: url.origin,
+            persona: personaHandle,
+            cookies: vaultCookies,
+            runId: this.resolveScopeRunKey(req, grant),
+            ...(this.options.storage ?? grant.storage ? { storage: (this.options.storage ?? grant.storage)! } : {}),
+          })) {
+          deny(`Persona scope mismatch: the credential for "${personaHandle}" is the session of another persona; no request was sent. Re-mint this persona's login before scanning.`)
+        }
+        const personaUpdatedAtMs = Math.max(
+          personaVaultUpdatedAtMs(personaHandle ? grant.personas?.get(personaHandle) : undefined),
+          effectivePersona.isolatedMintedAt,
         )
-        h2ExtraSecrets.push(...jarDelta.retiredSecrets, ...jarDelta.transientSecrets)
-      }
+        const jarVaultRefreshedAtMs = jar?.vaultRefreshedAt ?? 0
+        const { mergedCookies, jarCookieNames, vaultCookieNames } = mergeJarAndVaultCookieMaps({
+          jarCookieByName,
+          vaultCookies,
+          supersedes: (entry, vaultVal) => jarCookieSupersedesVault(entry, vaultVal, personaUpdatedAtMs, jarVaultRefreshedAtMs),
+        })
+        if (mergedCookies.size > 0) {
+          setHeaderCaseInsensitive(
+            outboundHeaders,
+            'Cookie',
+            [...mergedCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; '),
+          )
+        }
 
-      const rawBody = response.body ?? ''
-      const secondOrderStorage = this.options.storage ?? grant.storage
-      if (secondOrderStorage && req.runId && rawBody) {
-        scanSecondOrderMarkers({
-          text: rawBody,
-          runId: req.runId,
-          assignmentId: req.assignmentId,
-          origin: url.origin,
-          endpoint: url.pathname + url.search,
-          persona: personaHandle ?? null,
-          storage: secondOrderStorage,
+        wireCredentialProvenance = buildWireCredentialProvenance({
+          outboundHeaders,
+          vaultHeaderNames,
+          vaultCookieNames,
+          jarCookieNames,
+          mergedCookieNames: [...mergedCookies.keys()],
+          personaHandle: includePersona ? (personaHandle ?? null) : null,
+          session: jar ? jar.session : null,
+          authMutated: Boolean(req.authMutation),
+          ephemeralObservedAuth: prepared.ephemeralObservedAuth,
+        })
+      },
+      'rate-limit-lease': async ctx => {
+        hopRouteTemplate = routeTemplateForPath(url.pathname)
+        const chosenAddress = addresses.find(a => a.family === 4) ?? addresses[0]
+        const targetClassOverride = this.resolveTargetClassOverride(grant)
+        hopTargetClass = classifyTargetClass(url.origin, {
+          allowLocalLab: localLab,
+          targetClassOverride,
+        })
+        const scopeRunKey = this.resolveScopeRunKey(req, grant)
+        telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
+        ctx.hop.release = await this.acquireSlot(
+          url.origin,
+          () => resolveGrantMaxRps(grant, maxRps || defaultRps),
+          deadline,
+          false,
+          hopRouteTemplate,
+          localLab,
+          scopeRunKey,
+          {
+            resolvedIp: chosenAddress?.address,
+            targetClassOverride,
+            storage: grant.storage,
+          },
+        )
+
+        const maxResponseBytes = Math.min(req.maxBodyBytes ?? defaultMaxBodyBytes, hardMaxBodyBytes)
+        ctx.hop.method = req.method
+        ctx.hop.wire = {
+          protocol: 'h2',
+          url,
+          address: chosenAddress,
+          addresses,
+          deadline,
+          auditOrigin: url.origin,
+          allowLocalLab: localLab,
+          timeoutMs,
+          maxResponseBytes,
+          options: {
+            method: req.method,
+            headers: outboundHeaders,
+            body: prepared.preparedBody,
+            maxBodyBytes: maxResponseBytes,
+            readBody: true,
+            rejectUnauthorized: this.options.rejectUnauthorized ?? true,
+            tenantId: grant.tenantId ?? null,
+            killSwitch: ks,
+          },
+        }
+      },
+      'response-capture': ctx => {
+        response = httpResponse(ctx)
+        ks.assertAllowed(grant.tenantId ?? null)
+        deadline.throwIfAborted()
+        grant.audit('observed', url.origin, response.status)
+        this.recordStatus(url.origin, response.status, grant.audit, {
+          routeTemplate: hopRouteTemplate,
+          headers: response.headers,
+          configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
+          probeClass: req.probeClass,
+          runId: telemetryRunId,
+          targetClass: hopTargetClass,
+          storage: grant.storage,
+        })
+
+        const requestOriginHeader = cleanHeaders.origin
+        obs = observed(initialOrigin, url, response, this.options.source ?? 'public response', requestOriginHeader)
+      },
+      'session-refresh': async ctx => {
+        // Session-expiry auto-refresh on HTTP/2: invoke rate-limited persona re-auth once, then retry.
+        if (
+          includePersona &&
+          personaHandle &&
+          !req.authMutation &&
+          !internalOptions.reauthAttempted &&
+          (effectivePersona.isolatedKey ? this.mintIsolatedSessionHandler : this.reauthHandler) &&
+          !deadline.aborted &&
+          this.shouldAutoReauthOnResponse(response, url, personaHandle, grant)
+        ) {
+          const refreshed = await this.refreshPersonaHeadersForRetry({
+            req, grant, initialOrigin, urlOrigin: url.origin, personaHandle, isolatedKey: effectivePersona.isolatedKey, jar,
+          })
+          if (refreshed.ok) {
+            ctx.result = await this.executeHttp2Exchange(req, grant, ctx.request.signal, {
+              reauthAttempted: true,
+              ...(refreshed.rebuilt ? { refreshedPersonaHeaders: refreshed.rebuilt } : {}),
+            })
+            ctx.meta.shortCircuit = { by: 'session-refresh', reason: 'persona re-authenticated; exchange retried once' }
+          }
+        }
+      },
+      'cookie-jar-capture': () => {
+        if (jar) {
+          const jarDelta = this.storeJarCookiesAndCsrf(
+            jar,
+            url,
+            response,
+            obs.mediaType,
+            vaultCookies,
+            this.options.storage ?? grant.storage,
+            this.isMutatingMethod(req.method, prepared.preparedBody),
+          )
+          h2ExtraSecrets.push(...jarDelta.retiredSecrets, ...jarDelta.transientSecrets)
+        }
+      },
+      'second-order-canary-scan': () => {
+        rawBody = response.body ?? ''
+        const secondOrderStorage = this.options.storage ?? grant.storage
+        if (secondOrderStorage && req.runId && rawBody) {
+          scanSecondOrderMarkers({
+            text: rawBody,
+            runId: req.runId,
+            assignmentId: req.assignmentId,
+            origin: url.origin,
+            endpoint: url.pathname + url.search,
+            persona: personaHandle ?? null,
+            storage: secondOrderStorage,
+          })
+        }
+      },
+      'redaction-projection': ctx => {
+        const effectiveSecrets: NamedSecret[] = [
+          ...secrets,
+          ...this.getRegisteredSecrets(this.resolveScopeRunKey(req, grant)),
+          ...h2ExtraSecrets,
+        ]
+        const rawResponseHeaders = normalizeHeaders(response.headers)
+        this.observeEphemeralResponseTokens({
+          req,
+          grant,
+          url,
+          status: response.status,
+          rawResponseHeaders,
+          rawBody,
+          mediaType: obs.mediaType,
+          includePersona,
+          personaHandle,
+          effectiveSecrets,
+        })
+        if (req.onRawResponse) {
+          try { req.onRawResponse({ body: rawBody, headers: { ...rawResponseHeaders } }) } catch { /* host hook must never abort exchange */ }
+        }
+        const secretMatches = [
+          ...scanSecrets(rawBody, { secrets: effectiveSecrets }),
+          ...scanSecretHeaders(rawResponseHeaders, { secrets: effectiveSecrets }),
+        ]
+        const safeBody = redact(rawBody, effectiveSecrets)
+        const bodySha256 = createHash('sha256').update(safeBody).digest('hex')
+        const scrubbedReqHeaders = redactHeaders(normalizeHeaders(outboundHeaders), effectiveSecrets)
+
+        ctx.result = {
+          origin: initialOrigin,
+          finalOrigin: url.origin,
+          redirectOrigins: [url.origin],
+          finalPathAndQuery: redact(`${url.pathname}${url.search}`, effectiveSecrets),
+          redirectPaths: [],
+          method: req.method,
+          pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
+          personaHandle: personaHandle ?? null,
+          status: response.status,
+          mediaType: obs.mediaType,
+          reqHeaders: scrubbedReqHeaders,
+          respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
+          setCookies: parseSetCookies(response.headers),
+          bodyPreview: safeBody.slice(0, bodyPreviewLimit),
+          body: safeBody,
+          bodySha256,
+          bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
+          bodyTruncated: Boolean(response.bodyTruncated),
+          durationMs: Date.now() - started,
+          wireCredentialProvenance,
+          secretMatches,
+          ...(response.tls ? { tls: response.tls } : {}),
+          observation: obs,
+        }
+      },
+    }
+    const onWireError = (ctx: ExchangeCtx, err: unknown): void => {
+      if (!boundSignal(ctx).aborted && !(err instanceof KillSwitchTrippedError)) {
+        this.recordTransportFailure(url.origin, grant.audit, {
+          runId: telemetryRunId,
+          targetClass: hopTargetClass,
+          storage: grant.storage,
         })
       }
-
-      const effectiveSecrets: NamedSecret[] = [
-        ...secrets,
-        ...this.getRegisteredSecrets(this.resolveScopeRunKey(req, grant)),
-        ...h2ExtraSecrets,
-      ]
-      const rawResponseHeaders = normalizeHeaders(response.headers)
-      this.observeEphemeralResponseTokens({
-        req,
-        grant,
-        url,
-        status: response.status,
-        rawResponseHeaders,
-        rawBody,
-        mediaType: obs.mediaType,
-        includePersona,
-        personaHandle,
-        effectiveSecrets,
-      })
-      if (req.onRawResponse) {
-        try { req.onRawResponse({ body: rawBody, headers: { ...rawResponseHeaders } }) } catch { /* host hook must never abort exchange */ }
-      }
-      const secretMatches = [
-        ...scanSecrets(rawBody, { secrets: effectiveSecrets }),
-        ...scanSecretHeaders(rawResponseHeaders, { secrets: effectiveSecrets }),
-      ]
-      const safeBody = redact(rawBody, effectiveSecrets)
-      const bodySha256 = createHash('sha256').update(safeBody).digest('hex')
-      const scrubbedReqHeaders = redactHeaders(normalizeHeaders(outboundHeaders), effectiveSecrets)
-
-      return {
-        origin: initialOrigin,
-        finalOrigin: url.origin,
-        redirectOrigins: [url.origin],
-        finalPathAndQuery: redact(`${url.pathname}${url.search}`, effectiveSecrets),
-        redirectPaths: [],
-        method: req.method,
-        pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
-        personaHandle: personaHandle ?? null,
-        status: response.status,
-        mediaType: obs.mediaType,
-        reqHeaders: scrubbedReqHeaders,
-        respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
-        setCookies: parseSetCookies(response.headers),
-        bodyPreview: safeBody.slice(0, bodyPreviewLimit),
-        body: safeBody,
-        bodySha256,
-        bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
-        bodyTruncated: Boolean(response.bodyTruncated),
-        durationMs: Date.now() - started,
-        wireCredentialProvenance,
-        secretMatches,
-        ...(response.tls ? { tls: response.tls } : {}),
-        observation: obs,
-      }
-    })
+    }
+    return { stages, onWireError, onHopLimit: null }
   }
 
   async executeBatch(reqs: readonly BrokerHttpRequest[], grant: Grant, signal: AbortSignal): Promise<BrokerExchangeResult[]> {
@@ -5990,274 +6018,196 @@ export class RequestBroker {
     grant: Grant,
     signal: AbortSignal,
   ): Promise<BrokerWebsocketResult> {
+    // W2-A: EXCHANGE_PIPELINE -> HOP_PIPELINE (single hop) -> ws Transport -> PROJECTORS.
+    const hooks = this.wsExchangeHooks(req, grant)
+    return requireWebsocketResult(await this.runPipeline({ protocol: 'ws', websocket: req, grant, signal }, hooks, 0))
+  }
+
+  /**
+   * WS stage hooks (Section 3.2 `appliesTo` includes 'ws'): admission + vault headers before the
+   * kill-switch binds, then one pinned hop whose kill-switch scope closes when the wire call returns.
+   */
+  private wsExchangeHooks(req: BrokerWebsocketRequest, grant: Grant): ExchangeHooks {
     const tier = grant.tier ?? 1
     const personaHandle = req.persona ?? req.personaHandle
     const sendMessages = (req.sendMessages ?? []).slice(0, hardWsMaxFrames)
     const turnMessages = (req.turns ?? []).flatMap(turn => turn.send === undefined ? [] : [turn.send])
     const subprotocols = req.subprotocols ?? []
-    if (subprotocols.some(protocol => !isValidWebsocketSubprotocol(protocol))) {
-      this.auditDenied(grant, req.origin, {
-        reason: 'Invalid WebSocket subprotocol offer.',
-        method: 'WS',
-        path: req.pathAndQuery,
-        ...(personaHandle ? { persona: personaHandle } : {}),
-      }, req.secrets)
-      throw new BrokerDenied('Invalid WebSocket subprotocol offer.')
-    }
-    if (turnMessages.some(message => hasDestructiveContent(message))) {
-      this.auditDenied(grant, req.origin, {
-        reason: 'WebSocket turn payload blocked by the destructive denylist.',
-        method: 'WS',
-        path: req.pathAndQuery,
-        ...(personaHandle ? { persona: personaHandle } : {}),
-      }, req.secrets)
-      throw new BrokerDenied('WebSocket turn payload blocked by the destructive denylist.')
-    }
-    const decision = this.admissionEngine.admit({
-      kind: 'websocket',
-      origin: req.origin,
-      method: 'WS',
-      pathAndQuery: req.pathAndQuery,
-      headers: req.headers,
-      personaHandle: personaHandle ?? null,
-      wsSendMessages: [...sendMessages, ...turnMessages],
-      wsOriginHeader: req.originHeader,
-      wsSubprotocols: subprotocols,
-    }, grant)
-    this.enforceAdmission(decision, { pathAndQuery: req.pathAndQuery, persona: personaHandle, secrets: req.secrets }, grant)
-
-    const initialOrigin = decision.normalizedOrigin
-    const url = decision.parsedUrl
-    const localLab = Boolean(decision.localLab)
-    const resolvedPersonaHeaders = personaHandle
-      ? canonicalizeCallerHeaders(
-          this.resolvePersonaHeadersForRequest(
-            { method: 'WS' as HttpMethod, pathAndQuery: req.pathAndQuery, personaHeaders: req.personaHeaders, secrets: req.secrets },
-            grant,
-            initialOrigin,
-            personaHandle,
-          ),
-          { allowSelfMintedBearer: true },
-        )
-      : undefined
-
-    const cleanHeaders = { ...(decision.normalizedHeaders ?? canonicalizeCallerHeaders(req.headers, { allowSelfMintedBearer: false })) }
-    const effectiveOriginHeader = req.originHeader ?? cleanHeaders.origin ?? initialOrigin
-    if (/[\r\n\0]/.test(effectiveOriginHeader)) {
-      this.auditDenied(grant, initialOrigin, { reason: 'Invalid WebSocket Origin header.', method: 'WS', path: req.pathAndQuery, ...(personaHandle ? { persona: personaHandle } : {}) }, req.secrets)
-      throw new BrokerDenied('Invalid WebSocket Origin header.')
-    }
-    cleanHeaders.origin = effectiveOriginHeader
-
-    const maxFrames = Math.max(1, Math.min(req.maxFrames ?? defaultWsMaxFrames, hardWsMaxFrames))
-    const maxBytes = Math.max(1024, Math.min(req.maxBytes ?? defaultWsMaxBytes, defaultWsMaxBytes))
-    const timeoutMs = Math.max(500, Math.min(req.timeoutMs ?? defaultWsTimeoutMs, hardWsTimeoutMs))
-    const started = Date.now()
-    const ks = this.getKillSwitch()
-    const ksBound = ks.bindSignal(signal, grant.tenantId ?? null)
-    const deadline = AbortSignal.any([ksBound.signal, AbortSignal.timeout(timeoutMs + 2_000)])
-    const secrets: NamedSecret[] = [
-      ...(grant.personas ? personaSecrets(grant.personas) : []),
-      ...(grant.secrets ?? []),
-      ...(req.secrets ?? []),
-    ]
-
-    let raw
-    const targetClassOverride = this.resolveTargetClassOverride(grant)
-    const wsTargetClass = classifyTargetClass(initialOrigin, {
-      allowLocalLab: localLab,
-      targetClassOverride,
-    })
-    const wsScopeRunKey = this.resolveScopeRunKey(undefined, grant)
-    const wsTelemetryRunId = wsScopeRunKey === 'default' ? null : wsScopeRunKey
-    try {
-      const addresses = await this.resolveAndCheckAddresses(
-        url.hostname,
-        grant,
-        deadline,
-        initialOrigin,
-        {
-          method: 'WS',
-          path: req.pathAndQuery,
-          ...(personaHandle ? { persona: personaHandle } : {}),
-          secrets: req.secrets,
-        },
-        localLab,
-      )
-      const chosen = addresses.find(a => a.family === 4) ?? addresses[0]
-      const release = await this.acquireSlot(
-        initialOrigin,
-        () => resolveGrantMaxRps(grant, tier === 3 ? 3 : defaultMaxRpsPerOrigin),
-        deadline,
-        false,
-        undefined,
-        localLab,
-        wsScopeRunKey,
-        {
-          resolvedIp: chosen?.address,
-          targetClassOverride,
-          storage: grant.storage,
-        },
-      )
-
-      const wsTransport = this.options.wsTransport ?? defaultWsTransport
-      const sessionMode = Boolean(req.turns?.length) && this.options.wsSessionEnabled === true
-      try {
-        ks.assertAllowed(grant.tenantId ?? null)
-        deadline.throwIfAborted()
-        grant.audit('allowed', initialOrigin)
-      if (sessionMode) {
-        const frames: BrokerWebsocketFrame[] = []
-        let connected = false
-        let upgradeStatus: number | null = null
-        let upgradeHeaders: Record<string, string> = {}
-        let subprotocol: string | null = null
-        let closeCode: number | null = null
-        let closeReason: string | null = null
-        let errorMsg: string | null = null
-        const session = await WebSocketSession.connect(url, chosen, {
-          headers: { ...cleanHeaders, ...(resolvedPersonaHeaders ?? {}) },
-          subprotocols: req.subprotocols,
-          rejectUnauthorized: this.options.rejectUnauthorized ?? true,
-          timeoutMs,
-        })
-        try {
-          upgradeStatus = session.handshake.status
-          upgradeHeaders = session.handshake.headers
-          subprotocol = session.handshake.subprotocol
-          connected = session.handshake.accepted
-          if (!connected) {
-            errorMsg = `WebSocket upgrade rejected (status ${upgradeStatus}).`
-          } else {
-            for (const turn of req.turns ?? []) {
-              if (frames.length >= maxFrames * 2) break
-              if (turn.send !== undefined) {
-                await session.sendText(turn.send)
-                frames.push({
-                  direction: 'sent',
-                  opcode: 'text',
-                  data: turn.send,
-                  bytes: Buffer.byteLength(turn.send),
-                  timestamp: Date.now(),
-                })
-              }
-              const wanted = Math.max(0, Math.min(turn.awaitMessages ?? 1, maxFrames * 2 - frames.length))
-              for (let i = 0; i < wanted; i += 1) {
-                const message = await session.nextMessage(Math.max(100, turn.timeoutMs ?? Math.min(timeoutMs, 5_000)))
-                if (!message) break
-                frames.push({
-                  direction: 'received',
-                  opcode: message.opcode,
-                  data: message.text,
-                  bytes: message.data.length,
-                  timestamp: message.timestamp,
-                })
-              }
-            }
-          }
-        } finally {
-          session.close()
+    let decision!: ReturnType<RequestAdmissionEngine['admit']>, initialOrigin!: string, url!: URL, localLab!: boolean
+    let resolvedPersonaHeaders: Record<string, string> | undefined, cleanHeaders!: Record<string, string>
+    let effectiveOriginHeader!: string, maxFrames!: number, maxBytes!: number, timeoutMs!: number, started!: number
+    let deadline!: AbortSignal, secrets!: NamedSecret[], targetClassOverride: TargetClass | undefined
+    let wsTargetClass!: TargetClass, wsScopeRunKey!: string, wsTelemetryRunId!: string | null
+    let chosen!: PublicAddress, wsHeaders!: Record<string, string>, raw!: WebsocketWireResult
+    const stages: ExchangeHooks['stages'] = {
+      'request-admission': () => {
+        if (subprotocols.some(protocol => !isValidWebsocketSubprotocol(protocol))) {
+          this.auditDenied(grant, req.origin, {
+            reason: 'Invalid WebSocket subprotocol offer.',
+            method: 'WS',
+            path: req.pathAndQuery,
+            ...(personaHandle ? { persona: personaHandle } : {}),
+          }, req.secrets)
+          throw new BrokerDenied('Invalid WebSocket subprotocol offer.')
         }
-        raw = { connected, upgradeStatus, upgradeHeaders, subprotocol, frames, closeCode, closeReason, error: errorMsg }
-      } else {
-        raw = await wsTransport(url, chosen, deadline, {
-          headers: {
-            ...cleanHeaders,
-            ...(resolvedPersonaHeaders ?? {}),
-          },
-          subprotocols: req.subprotocols,
-          sendMessages: sendMessages.slice(0, maxFrames),
-          maxFrames,
-          maxBytes,
-          timeoutMs,
-          rejectUnauthorized: this.options.rejectUnauthorized ?? true,
+        if (turnMessages.some(message => hasDestructiveContent(message))) {
+          this.auditDenied(grant, req.origin, {
+            reason: 'WebSocket turn payload blocked by the destructive denylist.',
+            method: 'WS',
+            path: req.pathAndQuery,
+            ...(personaHandle ? { persona: personaHandle } : {}),
+          }, req.secrets)
+          throw new BrokerDenied('WebSocket turn payload blocked by the destructive denylist.')
+        }
+        decision = this.admissionEngine.admit({
+          kind: 'websocket',
+          origin: req.origin,
+          method: 'WS',
+          pathAndQuery: req.pathAndQuery,
+          headers: req.headers,
+          personaHandle: personaHandle ?? null,
+          wsSendMessages: [...sendMessages, ...turnMessages],
+          wsOriginHeader: req.originHeader,
+          wsSubprotocols: subprotocols,
+        }, grant)
+        this.enforceAdmission(decision, { pathAndQuery: req.pathAndQuery, persona: personaHandle, secrets: req.secrets }, grant)
+
+        initialOrigin = decision.normalizedOrigin
+        url = decision.parsedUrl
+        localLab = Boolean(decision.localLab)
+        resolvedPersonaHeaders = personaHandle
+          ? canonicalizeCallerHeaders(
+              this.resolvePersonaHeadersForRequest(
+                { method: 'WS' as HttpMethod, pathAndQuery: req.pathAndQuery, personaHeaders: req.personaHeaders, secrets: req.secrets },
+                grant,
+                initialOrigin,
+                personaHandle,
+              ),
+              { allowSelfMintedBearer: true },
+            )
+          : undefined
+
+        cleanHeaders = { ...(decision.normalizedHeaders ?? canonicalizeCallerHeaders(req.headers, { allowSelfMintedBearer: false })) }
+        effectiveOriginHeader = req.originHeader ?? cleanHeaders.origin ?? initialOrigin
+        if (/[\r\n\0]/.test(effectiveOriginHeader)) {
+          this.auditDenied(grant, initialOrigin, { reason: 'Invalid WebSocket Origin header.', method: 'WS', path: req.pathAndQuery, ...(personaHandle ? { persona: personaHandle } : {}) }, req.secrets)
+          throw new BrokerDenied('Invalid WebSocket Origin header.')
+        }
+        cleanHeaders.origin = effectiveOriginHeader
+
+        maxFrames = Math.max(1, Math.min(req.maxFrames ?? defaultWsMaxFrames, hardWsMaxFrames))
+        maxBytes = Math.max(1024, Math.min(req.maxBytes ?? defaultWsMaxBytes, defaultWsMaxBytes))
+        timeoutMs = Math.max(500, Math.min(req.timeoutMs ?? defaultWsTimeoutMs, hardWsTimeoutMs))
+        started = Date.now()
+      },
+      // WS binds its deadline and snapshots redaction secrets + target class once the scope is bound.
+      'dns-pin': async ctx => {
+        deadline = AbortSignal.any([boundSignal(ctx), AbortSignal.timeout(timeoutMs + 2_000)])
+        secrets = [
+          ...(grant.personas ? personaSecrets(grant.personas) : []),
+          ...(grant.secrets ?? []),
+          ...(req.secrets ?? []),
+        ]
+        targetClassOverride = this.resolveTargetClassOverride(grant)
+        wsTargetClass = classifyTargetClass(initialOrigin, {
+          allowLocalLab: localLab,
+          targetClassOverride,
         })
-      }
-      } finally {
-        release()
-      }
-    } catch (err) {
-      if (ksBound.signal.aborted && ksBound.signal.reason instanceof KillSwitchTrippedError) {
-        throw ksBound.signal.reason
-      }
-      throw err
-    } finally {
-      ksBound.release()
+        wsScopeRunKey = this.resolveScopeRunKey(undefined, grant)
+        wsTelemetryRunId = wsScopeRunKey === 'default' ? null : wsScopeRunKey
+        const addresses = await this.resolveAndCheckAddresses(
+          url.hostname,
+          grant,
+          deadline,
+          initialOrigin,
+          {
+            method: 'WS',
+            path: req.pathAndQuery,
+            ...(personaHandle ? { persona: personaHandle } : {}),
+            secrets: req.secrets,
+          },
+          localLab,
+        )
+        chosen = addresses.find(a => a.family === 4) ?? addresses[0]
+      },
+      'credential-injection': () => {
+        wsHeaders = { ...cleanHeaders, ...(resolvedPersonaHeaders ?? {}) }
+      },
+      'rate-limit-lease': async ctx => {
+        ctx.hop.release = await this.acquireSlot(
+          initialOrigin,
+          () => resolveGrantMaxRps(grant, tier === 3 ? 3 : defaultMaxRpsPerOrigin),
+          deadline,
+          false,
+          undefined,
+          localLab,
+          wsScopeRunKey,
+          {
+            resolvedIp: chosen?.address,
+            targetClassOverride,
+            storage: grant.storage,
+          },
+        )
+        const sessionMode = Boolean(req.turns?.length) && this.options.wsSessionEnabled === true
+        ctx.hop.method = 'WS'
+        ctx.hop.wire = {
+          protocol: 'ws',
+          url,
+          address: chosen,
+          deadline,
+          auditOrigin: initialOrigin,
+          options: {
+            headers: wsHeaders,
+            subprotocols: req.subprotocols,
+            sendMessages: sendMessages.slice(0, maxFrames),
+            maxFrames,
+            maxBytes,
+            timeoutMs,
+            rejectUnauthorized: this.options.rejectUnauthorized ?? true,
+          },
+          session: sessionMode ? { turns: req.turns ?? [] } : null,
+        }
+      },
+      'response-capture': ctx => {
+        raw = websocketResponse(ctx)
+        grant.audit('observed', initialOrigin, raw.upgradeStatus ?? undefined)
+        if (raw.upgradeStatus !== null) {
+          this.recordStatus(initialOrigin, raw.upgradeStatus, grant.audit, {
+            runId: wsTelemetryRunId,
+            targetClass: wsTargetClass,
+            storage: grant.storage,
+          })
+        }
+      },
+      'redaction-projection': ctx => {
+        const safeFrames: BrokerWebsocketFrame[] = raw.frames.slice(0, maxFrames * 2).map(frame => ({
+          ...frame,
+          data: redact(frame.data, secrets).slice(0, 8192),
+        }))
+        const sentFrames = safeFrames.filter(f => f.direction === 'sent').length
+        const receivedFrames = safeFrames.filter(f => f.direction === 'received').length
+        const totalBytes = safeFrames.reduce((sum, f) => sum + f.bytes, 0)
+
+        ctx.websocketResult = {
+          origin: initialOrigin,
+          pathAndQuery: decision.normalizedPath,
+          personaHandle: personaHandle ?? null,
+          originHeader: redact(effectiveOriginHeader, secrets),
+          connected: raw.connected,
+          upgradeStatus: raw.upgradeStatus,
+          upgradeHeaders: redactHeaders(normalizeHeaders(raw.upgradeHeaders), secrets),
+          subprotocol: raw.subprotocol ? redact(raw.subprotocol, secrets) : null,
+          sentFrames,
+          receivedFrames,
+          totalBytes,
+          frames: safeFrames,
+          closeCode: raw.closeCode,
+          closeReason: raw.closeReason ? redact(raw.closeReason, secrets) : null,
+          error: raw.error ? redact(raw.error, secrets) : null,
+          durationMs: Date.now() - started,
+        }
+      },
     }
-
-    grant.audit('observed', initialOrigin, raw.upgradeStatus ?? undefined)
-    if (raw.upgradeStatus !== null) {
-      this.recordStatus(initialOrigin, raw.upgradeStatus, grant.audit, {
-        runId: wsTelemetryRunId,
-        targetClass: wsTargetClass,
-        storage: grant.storage,
-      })
-    }
-
-    const safeFrames: BrokerWebsocketFrame[] = raw.frames.slice(0, maxFrames * 2).map(frame => ({
-      ...frame,
-      data: redact(frame.data, secrets).slice(0, 8192),
-    }))
-    const sentFrames = safeFrames.filter(f => f.direction === 'sent').length
-    const receivedFrames = safeFrames.filter(f => f.direction === 'received').length
-    const totalBytes = safeFrames.reduce((sum, f) => sum + f.bytes, 0)
-
-    return {
-      origin: initialOrigin,
-      pathAndQuery: decision.normalizedPath,
-      personaHandle: personaHandle ?? null,
-      originHeader: redact(effectiveOriginHeader, secrets),
-      connected: raw.connected,
-      upgradeStatus: raw.upgradeStatus,
-      upgradeHeaders: redactHeaders(normalizeHeaders(raw.upgradeHeaders), secrets),
-      subprotocol: raw.subprotocol ? redact(raw.subprotocol, secrets) : null,
-      sentFrames,
-      receivedFrames,
-      totalBytes,
-      frames: safeFrames,
-      closeCode: raw.closeCode,
-      closeReason: raw.closeReason ? redact(raw.closeReason, secrets) : null,
-      error: raw.error ? redact(raw.error, secrets) : null,
-      durationMs: Date.now() - started,
-    }
-  }
-}
-
-
-/** Adapts a WebSocket probe result into a BrokerExchangeResult so it can be logged as a `WS` broker exchange. */
-export function websocketResultToExchange(result: BrokerWebsocketResult): BrokerExchangeResult {
-  const received = result.frames.filter(f => f.direction === 'received').map(f => f.data).join('\n')
-  const sent = result.frames.filter(f => f.direction === 'sent').map(f => f.data).join('\n')
-  const body = received.slice(0, 64 * 1024)
-  const status = result.upgradeStatus ?? 0
-  return {
-    origin: result.origin,
-    finalOrigin: result.origin,
-    redirectOrigins: [result.origin],
-    finalPathAndQuery: result.pathAndQuery,
-    redirectPaths: [],
-    method: 'WS',
-    pathAndQuery: result.pathAndQuery,
-    personaHandle: result.personaHandle,
-    status,
-    mediaType: 'text/plain',
-    reqHeaders: { origin: result.originHeader ?? '', ...(sent ? { 'x-kovo-ws-sent-frames': String(result.sentFrames) } : {}) },
-    respHeaders: result.upgradeHeaders,
-    setCookies: [],
-    bodyPreview: body.slice(0, bodyPreviewLimit),
-    body,
-    bodySha256: createHash('sha256').update(body).digest('hex'),
-    bodyBytes: Buffer.byteLength(body),
-    bodyTruncated: received.length > body.length,
-    durationMs: result.durationMs,
-    observation: {
-      origin: result.origin,
-      finalOrigin: result.origin,
-      status,
-      mediaType: 'text/plain',
-      transportMaxAge: null,
-      includeSubDomains: false,
-      source: 'public response',
-    },
+    return { stages, onWireError: null, onHopLimit: null }
   }
 }
