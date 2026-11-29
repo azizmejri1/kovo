@@ -585,9 +585,9 @@ test('W1-A browser guard: without routeWebSocket the socket constructors are den
 test('W1-A browser guard: newHardenedBrowserContext enforces TLS, CSP, service-worker blocking and a loopback proxy', async () => {
   const created: Array<Record<string, unknown> | undefined> = []
   const browser = { newContext: async (options?: Record<string, unknown>) => { created.push(options); return { id: created.length } } }
-  const good = { ignoreHTTPSErrors: false, javaScriptEnabled: true, bypassCSP: false, serviceWorkers: 'block', proxy: { server: 'http://127.0.0.1:1' }, viewport: { width: 1, height: 1 } } as const
+  const good = { ignoreHTTPSErrors: false, javaScriptEnabled: true, serviceWorkers: 'block', proxy: { server: 'http://127.0.0.1:1' }, viewport: { width: 1, height: 1 } } as const
   assert.deepEqual(await newHardenedBrowserContext(browser, good), { id: 1 })
-  assert.deepEqual(created[0], good)
+  assert.deepEqual(created[0], { ...good, bypassCSP: false })
   const bad: Array<Record<string, unknown>> = [
     { ...good, serviceWorkers: 'allow' },
     { ...good, ignoreHTTPSErrors: true },

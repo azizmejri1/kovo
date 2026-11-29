@@ -322,7 +322,6 @@ export async function installBrowserContextEgressGuards(
 export interface HardenedBrowserContextOptions {
   readonly ignoreHTTPSErrors: false
   readonly javaScriptEnabled: boolean
-  readonly bypassCSP: false
   readonly serviceWorkers: 'block'
   readonly proxy: unknown
   readonly [extra: string]: unknown
@@ -330,15 +329,21 @@ export interface HardenedBrowserContextOptions {
 
 /**
  * Single choke point for `browser.newContext(...)`: fails closed unless TLS errors are enforced,
- * CSP is honored, service workers are blocked (they would bypass `context.route`), and a host
- * loopback proxy is configured.
+ * CSP is honored (always stamped `bypassCSP: false`, rejecting any caller attempt to disable CSP),
+ * service workers are blocked (they would bypass `context.route`), and a host loopback proxy is
+ * configured.
  */
 export async function newHardenedBrowserContext<TContext>(
   browser: { newContext(options?: Record<string, unknown>): Promise<TContext> },
   options: HardenedBrowserContextOptions,
 ): Promise<TContext> {
-  if (options.ignoreHTTPSErrors !== false || options.bypassCSP !== false || options.serviceWorkers !== 'block' || !options.proxy) {
+  if (
+    options.ignoreHTTPSErrors !== false
+    || ('bypassCSP' in options && options.bypassCSP !== false)
+    || options.serviceWorkers !== 'block'
+    || !options.proxy
+  ) {
     throw new Error('Refusing to create a browser context without ignoreHTTPSErrors:false, bypassCSP:false, serviceWorkers:\'block\', and a loopback proxy.')
   }
-  return await browser.newContext({ ...options })
+  return await browser.newContext({ ...options, bypassCSP: false })
 }
