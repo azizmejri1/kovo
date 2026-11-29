@@ -32,6 +32,7 @@
     "src/server/verify-fix-predicate.ts",
     "src/server/verify-prove-handlers.ts",
     "src/server/verify-rpc.ts",
+    "src/server/verify-runner.ts",
     "src/server/verify-support.ts"
   ],
   "entries": [
@@ -426,6 +427,16 @@
       "matchedExports": [
         "VerifyRpcServer",
         "evaluateClaims"
+      ],
+      "reachableFrom": []
+    },
+    {
+      "file": "src/server/verify-runner.ts",
+      "reasons": [
+        "confirmation_entrypoint"
+      ],
+      "matchedExports": [
+        "verifyScript"
       ],
       "reachableFrom": []
     },

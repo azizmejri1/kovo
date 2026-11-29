@@ -3,8 +3,10 @@
  * Independent Different-Model Kernel Review Lane Gate (`R3-05`, plans/claude_quality_3.md §5).
  *
  * Inspects a commit range (`--base <ref>`, default `HEAD~1`) to determine whether any file in
- * the confirmation-kernel set is touched (loading `scripts/kernel-manifest.json` when present,
- * with fallback to the complete 20-file confirmation-kernel list + `CONFIRMATION_KERNEL_FILE_RE`).
+ * the confirmation-kernel set is touched. Membership comes ONLY from `scripts/kernel-manifest.json`
+ * (W0-B single fail-closed source; union with the base ref's committed manifest so a branch cannot
+ * shrink its own review scope). A missing/corrupt/empty manifest FAILS CLOSED — there is no
+ * hardcoded fallback list or regex.
  *
  * When a confirmation-kernel file IS touched (and no valid operator-signed
  * `Expedited-kernel-fix: <operator-id> <reason>` override trailer is present):
@@ -14,6 +16,12 @@
  *   3. Verifies `<bypass-case-id>` resolves to a rejecting FP corpus case
  *      (`tests/parity/corpus/*.json` with `expected.confirmed === false` and `side !== "tp"`)
  *      added or updated in the diff (or explicitly allowed via `--allow-case-id` in unit tests).
+ *
+ * AST-verified exemptions (no different-model review needed):
+ *   - `Kernel-cosmetic: <reason>` — comment/format/copy-only edits (`lib/kernel-cosmetic-ast.ts`);
+ *   - `Kernel-move: <ticket>` — pure within-kernel / into-kernel top-level declaration moves verified
+ *     by `lib/kernel-move-ast.ts`. Any behavioral edit or D5=B demotion (declaration leaving the
+ *     manifest) fails verification and falls back to the full Reviewed-by + bypass-case requirement.
  *
  * Non-kernel diffs pass cleanly in milliseconds.
  *
@@ -27,7 +35,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
-  CONFIRMATION_KERNEL_FILE_RE,
   isParityCorpusFile,
   parseUnifiedDiff,
   resolveCommitBaseRef,
@@ -36,7 +43,24 @@ import {
   parseKernelCosmeticTrailer,
   verifyCosmeticKernelDiff,
 } from './lib/kernel-cosmetic-ast.ts'
+import {
+  formatKernelMoveViolations,
+  parseKernelMoveTrailer,
+  verifyKernelMoveAst,
+  verifyKernelMoveGit,
+} from './lib/kernel-move-ast.ts'
+import type { KernelMoveFilePair, KernelMoveResult } from './lib/kernel-move-ast.ts'
+import {
+  KernelManifestError,
+  loadKernelManifestStrict,
+  readKernelManifestAtGitRef,
+} from './gen-kernel-manifest.ts'
 
+/**
+ * @deprecated Historical R3-05 snapshot of the original 20-file kernel set, kept ONLY as a frozen
+ * export for legacy assertions. It is NEVER consulted for membership: `scripts/kernel-manifest.json`
+ * is the single fail-closed source (W0-B).
+ */
 export const FALLBACK_CONFIRMATION_KERNEL_FILES: readonly string[] = Object.freeze([
   'src/server/agent-script-proof.ts',
   'src/server/causal-proof-compiler.ts',
@@ -60,11 +84,17 @@ export const FALLBACK_CONFIRMATION_KERNEL_FILES: readonly string[] = Object.free
   'src/server/verify-support.ts',
 ])
 
-const FALLBACK_CONFIRMATION_KERNEL_SET = new Set<string>(FALLBACK_CONFIRMATION_KERNEL_FILES)
-
 export interface KernelManifestInfo {
-  source: 'scripts/kernel-manifest.json' | 'fallback-20-file-set'
+  source: 'scripts/kernel-manifest.json'
+  origin: 'root' | 'explicit' | 'tooling' | 'override'
+  manifestPath: string
   files: ReadonlySet<string>
+}
+
+export interface KernelMoveInfo {
+  ticket: string
+  verifiedFiles: string[]
+  movedDeclarations: KernelMoveResult['movedDeclarations']
 }
 
 export interface ReviewedByTrailer {
@@ -98,12 +128,17 @@ export interface BypassCaseValidation {
 export interface KernelReviewEvalResult {
   ok: boolean
   required: boolean
-  manifestSource: 'scripts/kernel-manifest.json' | 'fallback-20-file-set'
+  manifestSource: 'scripts/kernel-manifest.json'
+  /** Set when the manifest could not be loaded (the result then always fails closed). */
+  manifestError?: string | null
   sourceLabel: string
   kernelFilesTouched: string[]
   corpusFilesInDiff: string[]
   expeditedOverride: ExpeditedOverrideTrailer | null
   cosmeticOverride: CosmeticOverrideInfo | null
+  kernelMove?: KernelMoveInfo | null
+  /** Kernel-move verification failures (present when the trailer was given but did not verify). */
+  kernelMoveFailures?: string[]
   authorModels: Array<{ modelId: string; family: string }>
   reviewedByTrailers: ReviewedByTrailer[]
   acceptedReview: ReviewedByTrailer | null
@@ -126,9 +161,17 @@ export interface EvaluateKernelReviewOptions {
   allowCaseIds?: ReadonlySet<string>
   corpusFileContents?: ReadonlyMap<string, string>
   kernelFilesOverride?: ReadonlySet<string>
+  /** Explicit manifest path (fail-closed if missing/corrupt). */
+  manifestPath?: string | null
+  /** In-memory base/head contents of EVERY touched file, for `Kernel-move:` verification without git. */
+  moveFilePairs?: ReadonlyMap<string, KernelMoveFilePair>
+  /** Kernel manifest at base / head for `Kernel-move:` demotion checks (default: the loaded manifest). */
+  baseKernelFiles?: ReadonlySet<string>
+  headKernelFiles?: ReadonlySet<string>
 }
 
 export interface CheckKernelReviewRepoOptions {
+  manifestPath?: string | null
   rootDir?: string
   baseRef?: string | null
   authorModelOverride?: string | null
@@ -162,55 +205,42 @@ function normalizePath(relPath: string): string {
 }
 
 /**
- * Load the confirmation-kernel file set from `scripts/kernel-manifest.json` if present,
- * falling back to the canonical 20-file confirmation-kernel list when the manifest is absent.
+ * Load the confirmation-kernel file set from `scripts/kernel-manifest.json`. FAILS CLOSED: throws
+ * `KernelManifestError` when the manifest is missing, unreadable, malformed, or empty.
  */
-export function loadConfirmationKernelManifest(rootDir: string = REPO_ROOT): KernelManifestInfo {
-  const manifestPath = join(rootDir, 'scripts', 'kernel-manifest.json')
-  if (existsSync(manifestPath)) {
-    try {
-      const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown
-      const extracted: string[] = []
-      const pushEntry = (entry: unknown) => {
-        if (typeof entry === 'string' && entry.trim().length > 0) {
-          extracted.push(normalizePath(entry.trim()))
-        } else if (entry && typeof entry === 'object') {
-          const rec = entry as { file?: unknown; path?: unknown }
-          if (typeof rec.file === 'string' && rec.file.trim().length > 0) {
-            extracted.push(normalizePath(rec.file.trim()))
-          } else if (typeof rec.path === 'string' && rec.path.trim().length > 0) {
-            extracted.push(normalizePath(rec.path.trim()))
-          }
-        }
-      }
-      if (Array.isArray(raw)) {
-        for (const item of raw) pushEntry(item)
-      } else if (raw && typeof raw === 'object') {
-        const obj = raw as { files?: unknown; kernelFiles?: unknown }
-        if (Array.isArray(obj.files)) {
-          for (const item of obj.files) pushEntry(item)
-        } else if (Array.isArray(obj.kernelFiles)) {
-          for (const item of obj.kernelFiles) pushEntry(item)
-        }
-      }
-      if (extracted.length > 0) {
-        return { source: 'scripts/kernel-manifest.json', files: new Set(extracted) }
-      }
-    } catch {
-      // Fall through to canonical 20-file fallback list on unreadable/malformed manifest.
-    }
-  }
-  return {
-    source: 'fallback-20-file-set',
-    files: new Set(FALLBACK_CONFIRMATION_KERNEL_SET),
-  }
+export function loadConfirmationKernelManifest(
+  rootDir: string = REPO_ROOT,
+  opts: { manifestPath?: string | null } = {},
+): KernelManifestInfo {
+  const loaded = loadKernelManifestStrict(rootDir, { manifestPath: opts.manifestPath ?? null })
+  return { source: 'scripts/kernel-manifest.json', origin: loaded.origin, manifestPath: loaded.manifestPath, files: loaded.files }
 }
 
 export function isKernelReviewProtectedFile(relPath: string, manifestFiles: ReadonlySet<string>): boolean {
   const norm = normalizePath(relPath)
   if (/(?:\.test|\.spec)\.[^./]+$/i.test(norm)) return false
-  if (manifestFiles.has(norm)) return true
-  return CONFIRMATION_KERNEL_FILE_RE.test(norm)
+  return manifestFiles.has(norm)
+}
+
+function manifestFailureResult(err: unknown, sourceLabel: string, startedAt: number): KernelReviewEvalResult {
+  const message = err instanceof Error ? err.message : String(err)
+  return {
+    ok: false,
+    required: true,
+    manifestSource: 'scripts/kernel-manifest.json',
+    manifestError: message,
+    sourceLabel,
+    kernelFilesTouched: [],
+    corpusFilesInDiff: [],
+    expeditedOverride: null,
+    cosmeticOverride: null,
+    authorModels: [],
+    reviewedByTrailers: [],
+    acceptedReview: null,
+    bypassCase: null,
+    violations: [`${message} (kernel membership is unknown, so the review lane fails closed)`],
+    durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+  }
 }
 
 /**
@@ -423,9 +453,15 @@ function validateBypassCaseId(opts: {
 
 export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelReviewEvalResult {
   const startedAt = performance.now()
-  const manifest = opts.kernelFilesOverride
-    ? { source: 'scripts/kernel-manifest.json' as const, files: opts.kernelFilesOverride }
-    : loadConfirmationKernelManifest(opts.rootDir ?? REPO_ROOT)
+  let manifest: KernelManifestInfo
+  try {
+    manifest = opts.kernelFilesOverride
+      ? { source: 'scripts/kernel-manifest.json', origin: 'override', manifestPath: '(override)', files: opts.kernelFilesOverride }
+      : loadConfirmationKernelManifest(opts.rootDir ?? REPO_ROOT, { manifestPath: opts.manifestPath ?? null })
+  } catch (err) {
+    if (err instanceof KernelManifestError) return manifestFailureResult(err, opts.sourceLabel ?? 'diff', startedAt)
+    throw err
+  }
 
   const parsedFiles = opts.diffText ? parseUnifiedDiff(opts.diffText) : []
   const changedFiles = opts.changedFiles
@@ -539,6 +575,38 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
     }
   }
 
+  // Kernel-move: AST-verified pure move (D5=B). Failure falls through to the full review requirement.
+  const move = parseKernelMoveTrailer(opts.commitMessages)
+  let kernelMoveFailures: string[] = []
+  if (move.present) {
+    if (move.malformed) {
+      kernelMoveFailures = [`Malformed "Kernel-move:" trailer ("${move.malformed}"); expected "Kernel-move: <ticket>" (e.g. Kernel-move: ARCH-W4-01).`]
+    } else {
+      const moveRes = runKernelMoveVerification(opts, changedFiles, manifest.files)
+      if (moveRes.ok) {
+        return {
+          ok: true,
+          required: true,
+          manifestSource: manifest.source,
+          sourceLabel,
+          kernelFilesTouched,
+          corpusFilesInDiff,
+          expeditedOverride: null,
+          cosmeticOverride: null,
+          kernelMove: { ticket: move.ticket!, verifiedFiles: moveRes.checkedFiles, movedDeclarations: moveRes.movedDeclarations },
+          authorModels,
+          reviewedByTrailers: [],
+          acceptedReview: null,
+          bypassCase: null,
+          violations: [],
+          durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+        }
+      }
+      kernelMoveFailures = formatKernelMoveViolations(moveRes).map(v => `Kernel-move AST verification failed: ${v}`)
+      if (kernelMoveFailures.length === 0) kernelMoveFailures = ['Kernel-move AST verification failed (fail-closed).']
+    }
+  }
+
   const violations: string[] = []
   if (expedited.malformed) {
     violations.push(
@@ -560,6 +628,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
         `Confirmation-kernel diff (${kernelFilesTouched.join(', ')}) requires a different-model "Reviewed-by: <reviewer-model-id> <bypass-case-id>" trailer (or AST-verified "Kernel-cosmetic: <reason>" / operator-signed "Expedited-kernel-fix: <operator-id> <reason>").`,
       )
     }
+    violations.push(...kernelMoveFailures)
     return {
       ok: false,
       required: true,
@@ -569,6 +638,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
       corpusFilesInDiff,
       expeditedOverride: null,
       cosmeticOverride: null,
+      ...(move.present ? { kernelMove: null, kernelMoveFailures } : {}),
       authorModels,
       reviewedByTrailers,
       acceptedReview: null,
@@ -617,7 +687,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
   }
 
   if (!acceptedReview) {
-    violations.push(...candidateErrors)
+    violations.push(...candidateErrors, ...kernelMoveFailures)
   }
 
   return {
@@ -629,6 +699,7 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
     corpusFilesInDiff,
     expeditedOverride: null,
     cosmeticOverride: null,
+    ...(move.present ? { kernelMove: null, kernelMoveFailures } : {}),
     authorModels,
     reviewedByTrailers,
     acceptedReview,
@@ -636,6 +707,41 @@ export function evaluateKernelReview(opts: EvaluateKernelReviewOptions): KernelR
     violations,
     durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
   }
+}
+
+function runKernelMoveVerification(
+  opts: EvaluateKernelReviewOptions,
+  changedFiles: readonly string[],
+  manifestFiles: ReadonlySet<string>,
+): KernelMoveResult {
+  if (opts.moveFilePairs) {
+    return verifyKernelMoveAst({
+      files: opts.moveFilePairs,
+      baseKernelFiles: opts.baseKernelFiles ?? manifestFiles,
+      headKernelFiles: opts.headKernelFiles ?? manifestFiles,
+    })
+  }
+  if (!opts.baseRef) {
+    return {
+      ok: false,
+      checkedFiles: [],
+      ignoredFiles: [],
+      baseDeclarationCount: 0,
+      headDeclarationCount: 0,
+      movedDeclarations: [],
+      demotions: [],
+      removedExports: [],
+      violations: [{ kind: 'unresolved_file', file: null, names: [], detail: 'no base ref or in-memory file pairs to verify the move against (fail-closed)' }],
+    }
+  }
+  return verifyKernelMoveGit({
+    rootDir: opts.rootDir ?? REPO_ROOT,
+    baseRef: opts.baseRef,
+    headRef: opts.headRef ?? 'HEAD',
+    changedFiles,
+    baseKernelFiles: opts.baseKernelFiles,
+    headKernelFiles: opts.headKernelFiles,
+  })
 }
 
 function runGit(rootDir: string, args: string[]): { ok: boolean; stdout: string } {
@@ -657,7 +763,21 @@ export function checkKernelReviewRepo(opts: CheckKernelReviewRepoOptions = {}): 
   const rootDir = resolve(opts.rootDir ?? REPO_ROOT)
   const requestedBase = opts.baseRef ?? 'HEAD~1'
   const baseRef = resolveCommitBaseRef(rootDir, requestedBase, true)
-  const manifest = loadConfirmationKernelManifest(rootDir)
+  let manifest: KernelManifestInfo
+  let protectedFiles: ReadonlySet<string>
+  let baseManifestFiles: ReadonlySet<string> | null = null
+  let headManifestFiles: ReadonlySet<string> | null = null
+  try {
+    manifest = loadConfirmationKernelManifest(rootDir, { manifestPath: opts.manifestPath ?? null })
+    // Union with the base ref's committed manifest: a branch cannot drop a file from the manifest
+    // and edit it in the same range without review.
+    baseManifestFiles = baseRef ? readKernelManifestAtGitRef(rootDir, baseRef) : null
+    protectedFiles = baseManifestFiles ? new Set([...manifest.files, ...baseManifestFiles]) : manifest.files
+    headManifestFiles = readKernelManifestAtGitRef(rootDir, 'HEAD')
+  } catch (err) {
+    if (err instanceof KernelManifestError) return manifestFailureResult(err, `committed (${requestedBase})`, startedAt)
+    throw err
+  }
 
   if (!baseRef) {
     return {
@@ -679,22 +799,39 @@ export function checkKernelReviewRepo(opts: CheckKernelReviewRepoOptions = {}): 
   }
 
   const range = `${baseRef}..HEAD`
-  const nameStatusRes = runGit(rootDir, ['diff', '--name-status', range])
+  // --no-renames: a rename must surface BOTH the old (possibly kernel) path and the new path.
+  const nameStatusRes = runGit(rootDir, ['diff', '--no-renames', '--name-status', range])
+  if (!nameStatusRes.ok) {
+    return {
+      ok: false,
+      required: true,
+      manifestSource: manifest.source,
+      sourceLabel: `committed (${range})`,
+      kernelFilesTouched: [],
+      corpusFilesInDiff: [],
+      expeditedOverride: null,
+      cosmeticOverride: null,
+      authorModels: [],
+      reviewedByTrailers: [],
+      acceptedReview: null,
+      bypassCase: null,
+      violations: [`git diff --no-renames --name-status ${range} failed; kernel review gate fails closed`],
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    }
+  }
   const changedFiles: string[] = []
   const addedOrModifiedCorpusFiles: string[] = []
 
-  if (nameStatusRes.ok) {
-    for (const line of nameStatusRes.stdout.split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      const parts = trimmed.split('\t')
-      const status = parts[0] ?? ''
-      const file = normalizePath(parts[parts.length - 1] ?? '')
-      if (!file) continue
-      changedFiles.push(file)
-      if (!status.startsWith('D') && isParityCorpusFile(file)) {
-        addedOrModifiedCorpusFiles.push(file)
-      }
+  for (const line of nameStatusRes.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const parts = trimmed.split('\t')
+    const status = parts[0] ?? ''
+    const file = normalizePath(parts[parts.length - 1] ?? '')
+    if (!file) continue
+    changedFiles.push(file)
+    if (!status.startsWith('D') && isParityCorpusFile(file)) {
+      addedOrModifiedCorpusFiles.push(file)
     }
   }
 
@@ -729,7 +866,9 @@ export function checkKernelReviewRepo(opts: CheckKernelReviewRepoOptions = {}): 
     authorModelOverride: opts.authorModelOverride ?? process.env.KOVO_AUTHOR_MODEL ?? null,
     allowCaseIds: opts.allowCaseIds,
     corpusFileContents,
-    kernelFilesOverride: manifest.files,
+    kernelFilesOverride: protectedFiles,
+    baseKernelFiles: baseManifestFiles ?? undefined,
+    headKernelFiles: headManifestFiles ?? manifest.files,
   })
   return {
     ...evalRes,
@@ -744,6 +883,9 @@ export function formatKernelReviewReport(result: KernelReviewEvalResult): string
   }
   if (result.ok && result.expeditedOverride) {
     return `check-kernel-review [${result.sourceLabel}]: PASS — EXPEDITED OVERRIDE (${result.kernelFilesTouched.length} kernel file(s); operator=${result.expeditedOverride.operatorId}; post-merge independent review required within 24h)`
+  }
+  if (result.ok && result.kernelMove) {
+    return `check-kernel-review [${result.sourceLabel}]: PASS (pure kernel move verified by AST; Kernel-move: ${result.kernelMove.ticket}; ${result.kernelMove.movedDeclarations.length} moved declaration(s) across ${result.kernelMove.verifiedFiles.length} file(s); 0 demotions)`
   }
   if (result.ok && result.cosmeticOverride) {
     return `check-kernel-review [${result.sourceLabel}]: PASS (cosmetic/non-behavioral kernel diff verified by AST; ${result.kernelFilesTouched.length} file(s))`
@@ -775,6 +917,7 @@ Options:
   --allow-case-id <id>     Allow a specific bypass case ID without corpus file lookup (repeatable; unit tests)
   --commit-msg <text>      Override commit message text (for hooks / tests)
   --commit-msg-file <path> Read commit message text from file
+  --manifest <path>        Explicit kernel manifest path (fail-closed if missing/corrupt)
   --json                   Emit structured JSON result
   -h, --help               Show this help
 `
@@ -786,6 +929,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   const allowCaseIds = new Set<string>()
   let commitMessageOverride: string | null = null
   let json = false
+  let manifestPath: string | null = null
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
@@ -819,6 +963,11 @@ export function main(argv: string[] = process.argv.slice(2)): number {
       if (next === undefined) { process.stderr.write('error: --commit-msg requires text\n'); return 2 }
       commitMessageOverride = next; i += 1; continue
     }
+    if (arg === '--manifest') {
+      const next = argv[i + 1]
+      if (!next) { process.stderr.write('error: --manifest requires a file path\n'); return 2 }
+      manifestPath = next; i += 1; continue
+    }
     if (arg === '--commit-msg-file') {
       const next = argv[i + 1]
       if (!next) { process.stderr.write('error: --commit-msg-file requires a file path\n'); return 2 }
@@ -834,6 +983,7 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     authorModelOverride,
     allowCaseIds: allowCaseIds.size > 0 ? allowCaseIds : undefined,
     commitMessageOverride,
+    manifestPath,
   })
   if (json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)

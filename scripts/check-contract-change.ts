@@ -17,7 +17,7 @@
  * never blocked before commit; pass `--strict-uncommitted` or `--staged` to enforce strictly.
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 // Canonical KERNEL_TEST_RE imported from scripts/test-tiers.ts:
@@ -33,6 +33,14 @@ import {
   parseKernelCosmeticTrailer,
   verifyCosmeticKernelDiff,
 } from './lib/kernel-cosmetic-ast.ts'
+import {
+  formatKernelMoveViolations,
+  parseKernelMoveTrailer,
+  verifyKernelMoveAst,
+  verifyKernelMoveGit,
+} from './lib/kernel-move-ast.ts'
+import type { KernelMoveFilePair, KernelMoveResult } from './lib/kernel-move-ast.ts'
+import { KernelManifestError, loadKernelManifestStrict, readKernelManifestAtGitRef } from './gen-kernel-manifest.ts'
 
 export type ContractChangeKind = 'tunable_constant_change' | 'gate_assert_literal_change'
 
@@ -103,6 +111,9 @@ export interface CommitParityEvalResult {
   overrideTrailer: string | null
   cosmeticVerified?: boolean
   cosmeticReason?: string | null
+  kernelMoveVerified?: boolean
+  kernelMoveTicket?: string | null
+  kernelMoveFailure?: string | null
   reason: string | null
 }
 
@@ -123,6 +134,8 @@ export interface ParityGateEvalResult {
   overrideTrailer: string | null
   cosmeticVerified?: boolean
   cosmeticReason?: string | null
+  kernelMoveVerified?: boolean
+  kernelMoveTicket?: string | null
   commitResults?: CommitParityEvalResult[]
   reason: string | null
 }
@@ -160,9 +173,6 @@ export interface CheckGitRepoOptions {
 
 export const EXTENDED_CONTRACT_TEST_RE = /^tests\/(?:r2-|r3-|.*security).*\.test\.ts$/
 
-export const CONFIRMATION_KERNEL_FILE_RE =
-  /^src\/server\/(?:(?:replay-verifier|verify-claims|proof-receipt|floor-recipe[^/]*|composite-receipt|composite-terminal|composite-autodag|oracle-invariants|exec-verify|v8-oracle-[^/]*|verify-support|terminal-oracle-registry|verify-prove-handlers|verify-rpc|agent-script-proof|host-fact-log|causal-proof-compiler|retest-health)|proof-kernel\/[^/]+)\.ts$/
-
 const SCREAMING_TUNABLE_EXPORT_RE =
   /^\s*export\s+(?:const|let)\s+((?:[A-Z][A-Z0-9_]*_(?:DEFAULT|BUDGET|MS|CAP|IN_FLIGHT|RPS|LIMIT)|(?:[A-Z][A-Z0-9_]*_)?MAX_[A-Z0-9_]+))\b[^=]*=\s*(.+)$/
 const CAMEL_TUNABLE_EXPORT_RE =
@@ -177,45 +187,23 @@ const KERNEL_CHANGE_TRAILER_ALL_RE = /^\s*Kernel-change:\s*(.+)$/gim
 const REVIEWED_BY_TRAILER_ALL_RE = /^\s*Reviewed-by:\s*(.+)$/gim
 const KERNEL_GATE_OVERRIDE_TRAILER_ALL_RE = /^\s*Kernel-gate-override:\s*(.+)$/gim
 
-const kernelManifestCache = new Map<string, { mtimeMs: number; files: ReadonlySet<string> }>()
-
 function normalizeRel(relPath: string): string {
   return relPath.replace(/\\/g, '/').replace(/^\.\//, '')
 }
 
 /**
- * Load the generated confirmation-kernel file manifest (`scripts/kernel-manifest.json`).
- * Returns `null` if no manifest exists in `rootDir`.
+ * Load the generated confirmation-kernel file manifest (`scripts/kernel-manifest.json`) — the single
+ * authoritative membership source (W0-B). FAILS CLOSED: throws `KernelManifestError` when the
+ * manifest is missing, unreadable, malformed, or empty (no regex / hardcoded fallback).
  */
-export function loadKernelManifestFiles(rootDir: string = REPO_ROOT): ReadonlySet<string> | null {
-  const manifestPath = join(resolve(rootDir), 'scripts', 'kernel-manifest.json')
-  if (!existsSync(manifestPath)) return null
-  try {
-    const mtimeMs = statSync(manifestPath).mtimeMs
-    const cached = kernelManifestCache.get(manifestPath)
-    if (cached && cached.mtimeMs === mtimeMs) return cached.files
-    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as { files?: unknown }
-    if (!Array.isArray(parsed.files)) return null
-    const files = new Set(
-      parsed.files
-        .filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
-        .map(f => normalizeRel(f.trim())),
-    )
-    kernelManifestCache.set(manifestPath, { mtimeMs, files })
-    return files
-  } catch {
-    return null
-  }
+export function loadKernelManifestFiles(rootDir: string = REPO_ROOT): ReadonlySet<string> {
+  return loadKernelManifestStrict(rootDir).files
 }
 
 export function isConfirmationKernelFile(relPath: string, rootDir: string = REPO_ROOT): boolean {
   const norm = normalizeRel(relPath)
   if (/(?:\.test|\.spec)\.[^./]+$/i.test(norm)) return false
-  const localManifest = loadKernelManifestFiles(rootDir)
-  if (localManifest) return localManifest.has(norm)
-  const repoManifest = rootDir !== REPO_ROOT ? loadKernelManifestFiles(REPO_ROOT) : null
-  if (repoManifest && repoManifest.has(norm)) return true
-  return CONFIRMATION_KERNEL_FILE_RE.test(norm)
+  return loadKernelManifestFiles(rootDir).has(norm)
 }
 
 export function isParityCorpusFile(relPath: string): boolean {
@@ -666,7 +654,7 @@ function parseCorpusCaseFromDiffFile(fileEntry: ParsedDiffFile, rootDir: string)
   return null
 }
 
-function evaluateSingleDiffParityGate(opts: {
+interface SingleDiffParityGateOptions {
   sha: string
   diffText: string
   commitMessages: string
@@ -679,10 +667,80 @@ function evaluateSingleDiffParityGate(opts: {
   corpusByFile: ReadonlyMap<string, ParityCorpusCaseMeta>
   corpusUsesCovers: boolean
   requireReviewedByOnLoosening: boolean
-}): CommitParityEvalResult {
+  moveFilePairs?: ReadonlyMap<string, KernelMoveFilePair>
+  baseKernelFiles?: ReadonlySet<string>
+  headKernelFiles?: ReadonlySet<string>
+}
+
+/**
+ * `Kernel-move: <ticket>` exemption (W0-B / D5=B): an AST-verified pure within-kernel or into-kernel
+ * declaration move needs no corpus touch / Parity-case trailer. Verification failure (behavioral
+ * edit, demotion, parse error) leaves the normal parity requirements in force.
+ */
+function evaluateSingleDiffParityGate(opts: SingleDiffParityGateOptions): CommitParityEvalResult {
+  const res = evaluateSingleDiffParityGateCore(opts)
+  if (!res.required || res.overridden || res.cosmeticVerified === true) return res
+  const move = parseKernelMoveTrailer(opts.commitMessages)
+  if (!move.present) return res
+  let failure: string
+  if (move.malformed) {
+    failure = `Malformed Kernel-move trailer ("${move.malformed}"); expected "Kernel-move: <ticket>".`
+  } else {
+    const changedFiles = parseUnifiedDiff(opts.diffText).map(f => normalizeRel(f.file))
+    let moveRes: KernelMoveResult | null = null
+    if (opts.moveFilePairs) {
+      const manifest = loadKernelManifestFiles(opts.rootDir)
+      moveRes = verifyKernelMoveAst({
+        files: opts.moveFilePairs,
+        baseKernelFiles: opts.baseKernelFiles ?? manifest,
+        headKernelFiles: opts.headKernelFiles ?? manifest,
+      })
+    } else if (opts.baseRef) {
+      moveRes = verifyKernelMoveGit({
+        rootDir: opts.rootDir,
+        baseRef: opts.baseRef,
+        headRef: opts.headRef ?? 'HEAD',
+        changedFiles,
+        baseKernelFiles: opts.baseKernelFiles,
+        headKernelFiles: opts.headKernelFiles,
+      })
+    }
+    if (moveRes?.ok) {
+      return {
+        ...res,
+        ok: true,
+        warned: false,
+        uncoveredKernelFiles: [],
+        missingLooseningSides: [],
+        kernelMoveVerified: true,
+        kernelMoveTicket: move.ticket,
+        reason: null,
+      }
+    }
+    const detail = moveRes ? formatKernelMoveViolations(moveRes).join('; ') : 'no base ref or in-memory file pairs to verify against (fail-closed)'
+    failure = `Kernel-move AST verification failed: ${detail || 'fail-closed'}`
+  }
+  if (res.ok) return { ...res, kernelMoveVerified: false, kernelMoveTicket: move.ticket, kernelMoveFailure: failure }
+  return {
+    ...res,
+    kernelMoveVerified: false,
+    kernelMoveTicket: move.ticket,
+    kernelMoveFailure: failure,
+    reason: res.reason ? `${res.reason} | ${failure}` : failure,
+  }
+}
+
+function evaluateSingleDiffParityGateCore(opts: SingleDiffParityGateOptions): CommitParityEvalResult {
   const parsedFiles = parseUnifiedDiff(opts.diffText)
+  const headManifest = opts.headKernelFiles ?? loadKernelManifestFiles(opts.rootDir)
+  const baseManifest = opts.baseKernelFiles ?? (opts.baseRef ? readKernelManifestAtGitRef(opts.rootDir, opts.baseRef) : null)
+  const protectedKernelFiles = baseManifest ? new Set([...headManifest, ...baseManifest]) : headManifest
   const kernelFilesTouched = [
-    ...new Set(parsedFiles.map(f => normalizeRel(f.file)).filter(f => isConfirmationKernelFile(f, opts.rootDir))),
+    ...new Set(
+      parsedFiles
+        .map(f => normalizeRel(f.file))
+        .filter(f => !/(?:\.test|\.spec)\.[^./]+$/i.test(f) && protectedKernelFiles.has(f)),
+    ),
   ].sort()
   const nonDeletedCorpusEntries = parsedFiles.filter(f => !f.deleted && isParityCorpusFile(f.file))
   const corpusFilesTouched = [...new Set(nonDeletedCorpusEntries.map(f => normalizeRel(f.file)))].sort()
@@ -1041,8 +1099,13 @@ export function evaluateParityGate(opts: {
   commits?: ReadonlyArray<CommitParitySlice>
   enforceCovers?: boolean
   requireReviewedByOnLoosening?: boolean
+  moveFilePairs?: ReadonlyMap<string, KernelMoveFilePair>
+  baseKernelFiles?: ReadonlySet<string>
+  headKernelFiles?: ReadonlySet<string>
 }): ParityGateEvalResult {
   const rootDir = opts.rootDir ?? REPO_ROOT
+  // Fail closed up front (even for diffs that touch no files): kernel membership must be knowable.
+  loadKernelManifestFiles(rootDir)
   let corpusById: Map<string, ParityCorpusCaseMeta>
   if (opts.knownParityCases) {
     corpusById = new Map(opts.knownParityCases)
@@ -1089,6 +1152,9 @@ export function evaluateParityGate(opts: {
       corpusByFile,
       corpusUsesCovers,
       requireReviewedByOnLoosening,
+      moveFilePairs: opts.moveFilePairs,
+      baseKernelFiles: opts.baseKernelFiles,
+      headKernelFiles: opts.headKernelFiles,
     }),
   )
 
@@ -1108,6 +1174,10 @@ export function evaluateParityGate(opts: {
   const cosmeticReason = cosmeticVerified
     ? (requiredResults.find(r => r.cosmeticReason)?.cosmeticReason ?? null)
     : null
+  const kernelMoveVerified =
+    requiredResults.length > 0 && requiredResults.every(r => r.kernelMoveVerified === true || r.cosmeticVerified === true) &&
+    requiredResults.some(r => r.kernelMoveVerified === true)
+  const kernelMoveTicket = kernelMoveVerified ? (requiredResults.find(r => r.kernelMoveTicket)?.kernelMoveTicket ?? null) : null
   const required = requiredResults.length > 0
   const ok = commitResults.every(r => r.ok)
   const warned = commitResults.some(r => r.warned)
@@ -1135,6 +1205,7 @@ export function evaluateParityGate(opts: {
     overridden: overriddenResult !== null && ok,
     overrideTrailer: overriddenResult?.overrideTrailer ?? null,
     ...(cosmeticVerified ? { cosmeticVerified: true, cosmeticReason } : {}),
+    ...(kernelMoveVerified ? { kernelMoveVerified: true, kernelMoveTicket } : {}),
     ...(opts.commits && opts.commits.length > 0 ? { commitResults } : {}),
     reason,
   }
@@ -1162,6 +1233,9 @@ export function evaluateContractChange(opts: {
   commits?: ReadonlyArray<CommitParitySlice>
   enforceCovers?: boolean
   requireReviewedByOnLoosening?: boolean
+  moveFilePairs?: ReadonlyMap<string, KernelMoveFilePair>
+  baseKernelFiles?: ReadonlySet<string>
+  headKernelFiles?: ReadonlySet<string>
 }): ContractChangeEvalResult {
   const hits = detectContractChanges(opts.diffText, { rootDir: opts.rootDir })
   const trailers = parseContractChangeTrailers(opts.commitMessages)
@@ -1178,6 +1252,9 @@ export function evaluateContractChange(opts: {
     commits: opts.commits,
     enforceCovers: opts.enforceCovers,
     requireReviewedByOnLoosening: opts.requireReviewedByOnLoosening,
+    moveFilePairs: opts.moveFilePairs,
+    baseKernelFiles: opts.baseKernelFiles,
+    headKernelFiles: opts.headKernelFiles,
   })
   if (hits.length === 0) {
     return {
@@ -1318,7 +1395,7 @@ function readSingleCommitDiffAndMsg(
   const diffRes = runGit(rootDir, [
     '-c', 'diff.mnemonicPrefix=false',
     '-c', 'diff.noprefix=false',
-    'diff-tree', '--no-commit-id', '-p', '-r', '--root', '--no-ext-diff', '--unified=3', sha,
+    'diff-tree', '--no-commit-id', '-p', '-r', '--root', '--no-ext-diff', '--no-renames', '--unified=3', sha,
   ])
   const msgRes = commitMessageOverride != null
     ? { ok: true, stdout: commitMessageOverride }
@@ -1358,7 +1435,7 @@ export function readCommitRangeParitySlices(
   const diffRes = runGit(rootDir, [
     '-c', 'diff.mnemonicPrefix=false',
     '-c', 'diff.noprefix=false',
-    'diff', '--no-ext-diff', '--unified=3', range,
+    'diff', '--no-ext-diff', '--no-renames', '--unified=3', range,
   ])
   const logRes = commitMessageOverride != null
     ? { ok: true, stdout: commitMessageOverride }
@@ -1413,7 +1490,7 @@ export function checkGitRepo(opts: CheckGitRepoOptions = {}): ContractChangeRepo
   const perIdMode: boolean | 'strict' = opts.strictPerId ? 'strict' : true
 
   if (opts.stagedOnly) {
-    const diffRes = runGit(rootDir, ['-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false', 'diff', '--no-ext-diff', '--cached', '--unified=3'])
+    const diffRes = runGit(rootDir, ['-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false', 'diff', '--no-ext-diff', '--no-renames', '--cached', '--unified=3'])
     const commitMessages = opts.commitMessageOverride ?? ''
     const mode = opts.strictUncommitted === false ? 'warn' : 'strict'
     const committed = evaluateContractChange({
@@ -1439,7 +1516,7 @@ export function checkGitRepo(opts: CheckGitRepoOptions = {}): ContractChangeRepo
   let committed: ContractChangeEvalResult
   if (baseRef) {
     const range = `${baseRef}..HEAD`
-    const diffRes = runGit(rootDir, ['-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false', 'diff', '--no-ext-diff', '--unified=3', range])
+    const diffRes = runGit(rootDir, ['-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false', 'diff', '--no-ext-diff', '--no-renames', '--unified=3', range])
     const logRes = opts.commitMessageOverride != null
       ? { ok: true, stdout: opts.commitMessageOverride }
       : runGit(rootDir, ['log', '--format=%B', range])
@@ -1467,7 +1544,7 @@ export function checkGitRepo(opts: CheckGitRepoOptions = {}): ContractChangeRepo
     }
   }
 
-  const dirtyDiff = runGit(rootDir, ['-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false', 'diff', '--no-ext-diff', '--unified=3', 'HEAD'])
+  const dirtyDiff = runGit(rootDir, ['-c', 'diff.mnemonicPrefix=false', '-c', 'diff.noprefix=false', 'diff', '--no-ext-diff', '--no-renames', '--unified=3', 'HEAD'])
   const uncommitted = evaluateContractChange({
     diffText: dirtyDiff.stdout,
     commitMessages: opts.commitMessageOverride ?? '',
@@ -1523,6 +1600,8 @@ export function formatContractChangeReport(result: ContractChangeRepoResult): st
     if (p?.required) {
       if (p.overridden && p.ok) {
         lines.push(`parity-gate [${sec.sourceLabel}]: OVERRIDE (${p.kernelFilesTouched.length} confirmation-kernel file(s) overridden via Kernel-gate-override: ${p.overrideTrailer})`)
+      } else if (p.kernelMoveVerified && p.ok) {
+        lines.push(`parity-gate [${sec.sourceLabel}]: PASS (pure kernel move verified by AST; Kernel-move: ${p.kernelMoveTicket}; ${p.kernelFilesTouched.length} kernel file(s); tunable-constant rules still enforced)`)
       } else if (p.cosmeticVerified && p.ok) {
         lines.push(`parity-gate [${sec.sourceLabel}]: PASS (cosmetic/non-behavioral kernel diff verified by AST; ${p.kernelFilesTouched.length} file(s))`)
       } else if (p.ok && !p.warned) {
@@ -1612,15 +1691,23 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     return 2
   }
 
-  const result = checkGitRepo({
-    rootDir,
-    baseRef,
-    stagedOnly,
-    checkHead,
-    strictUncommitted,
-    strictPerId,
-    commitMessageOverride,
-  })
+  let result: ContractChangeRepoResult
+  try {
+    result = checkGitRepo({
+      rootDir,
+      baseRef,
+      stagedOnly,
+      checkHead,
+      strictUncommitted,
+      strictPerId,
+      commitMessageOverride,
+    })
+  } catch (err) {
+    if (!(err instanceof KernelManifestError)) throw err
+    if (json) process.stdout.write(`${JSON.stringify({ ok: false, rootDir, error: err.message }, null, 2)}\n`)
+    process.stderr.write(`contract-change: FAIL ${err.message} (confirmation-kernel membership is unknown; parity gate fails closed)\n`)
+    return 1
+  }
   if (json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
   } else {

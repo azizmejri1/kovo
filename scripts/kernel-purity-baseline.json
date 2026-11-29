@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "generator": "scripts/check-kernel-purity.ts",
+  "totals": {
+    "disallowed-node-import": 16,
+    "external-value-import": 67,
+    "module-level-mutable-state": 120,
+    "nondeterministic-call": 60,
+    "async-in-verdict-core": 0,
+    "async-in-runner": 92
+  },
+  "total": 355,
+  "files": {
+    "src/server/agent-script-proof.ts": {
+      "disallowed-node-import": 2,
+      "external-value-import": 4,
+      "module-level-mutable-state": 1,
+      "nondeterministic-call": 1,
+      "async-in-runner": 5
+    },
+    "src/server/causal-proof-compiler.ts": {
+      "module-level-mutable-state": 12
+    },
+    "src/server/composite-receipt.ts": {
+      "external-value-import": 1,
+      "module-level-mutable-state": 3
+    },
+    "src/server/evidence-provenance.ts": {
+      "module-level-mutable-state": 1
+    },
+    "src/server/exec-verify.ts": {
+      "disallowed-node-import": 2,
+      "external-value-import": 21,
+      "nondeterministic-call": 9,
+      "async-in-runner": 7
+    },
+    "src/server/floor-recipe-engine.ts": {
+      "external-value-import": 9,
+      "module-level-mutable-state": 3,
+      "nondeterministic-call": 11,
+      "async-in-runner": 12
+    },
+    "src/server/floor-recipes.ts": {
+      "module-level-mutable-state": 3,
+      "nondeterministic-call": 6,
+      "async-in-runner": 28
+    },
+    "src/server/host-fact-log.ts": {
+      "external-value-import": 1,
+      "module-level-mutable-state": 1
+    },
+    "src/server/nonce-ledger.ts": {
+      "external-value-import": 1,
+      "module-level-mutable-state": 2,
+      "nondeterministic-call": 2
+    },
+    "src/server/oracle-invariants.ts": {
+      "external-value-import": 1,
+      "module-level-mutable-state": 7
+    },
+    "src/server/oracle-spec.ts": {
+      "external-value-import": 1,
+      "module-level-mutable-state": 17,
+      "nondeterministic-call": 1
+    },
+    "src/server/policy-judge.ts": {
+      "disallowed-node-import": 2,
+      "external-value-import": 1,
+      "module-level-mutable-state": 3
+    },
+    "src/server/proof-kernel/boolean-differential.ts": {
+      "module-level-mutable-state": 2
+    },
+    "src/server/proof-kernel/publicness.ts": {
+      "external-value-import": 2,
+      "module-level-mutable-state": 4
+    },
+    "src/server/proof-kernel/reflection.ts": {
+      "module-level-mutable-state": 1
+    },
+    "src/server/proof-receipt.ts": {
+      "external-value-import": 2,
+      "module-level-mutable-state": 6,
+      "nondeterministic-call": 5
+    },
+    "src/server/replay-verifier.ts": {
+      "external-value-import": 3,
+      "async-in-runner": 4
+    },
+    "src/server/retry-governor.ts": {
+      "external-value-import": 2,
+      "module-level-mutable-state": 2,
+      "nondeterministic-call": 3
+    },
+    "src/server/terminal-oracle-registry.ts": {
+      "module-level-mutable-state": 2
+    },
+    "src/server/v8-oracle-families.ts": {
+      "module-level-mutable-state": 8
+    },
+    "src/server/v8-oracle-hydrate.ts": {
+      "module-level-mutable-state": 27
+    },
+    "src/server/verify-claims.ts": {
+      "external-value-import": 2,
+      "module-level-mutable-state": 4
+    },
+    "src/server/verify-fix-predicate.ts": {
+      "nondeterministic-call": 1,
+      "async-in-runner": 2
+    },
+    "src/server/verify-prove-handlers.ts": {
+      "async-in-runner": 8
+    },
+    "src/server/verify-rpc.ts": {
+      "disallowed-node-import": 4,
+      "external-value-import": 9,
+      "module-level-mutable-state": 1,
+      "nondeterministic-call": 15,
+      "async-in-runner": 12
+    },
+    "src/server/verify-runner.ts": {
+      "disallowed-node-import": 4,
+      "external-value-import": 2,
+      "module-level-mutable-state": 2,
+      "nondeterministic-call": 3,
+      "async-in-runner": 7
+    },
+    "src/server/verify-support.ts": {
+      "disallowed-node-import": 2,
+      "external-value-import": 5,
+      "module-level-mutable-state": 8,
+      "nondeterministic-call": 3,
+      "async-in-runner": 7
+    }
+  }
+}

@@ -10,19 +10,32 @@
  *      `evaluateV8OracleFamily`, or `handleProve*` is a kernel root.
  *   2. Explicit confirmation-entry roots: host-side verification orchestration modules
  *      (`replay-verifier.ts`, `floor-recipes.ts`, `exec-verify.ts`, `verify-rpc.ts`,
- *      `agent-script-proof.ts`) that dispatch verdicts/receipts/retests.
+ *      `agent-script-proof.ts`, `verify-runner.ts`) that dispatch verdicts/receipts/retests.
+ *      A root whose file or symbol disappears FAILS `--check` (no silent drop on moves).
  *   3. Call-graph walk from pure verdict/oracle root functions (`verifyReceipt`,
  *      `evaluateClaims`, `verifyCompositeReceipt`, `evaluateTerminalOracle`,
  *      `evaluateV8OracleFamily`, `handleProve*`, `assess*`) via `ts.TypeChecker`,
  *      following resolved callee symbols across `src/server/*.ts` (stopping at
  *      explicitly declared non-verdict infrastructure boundaries).
  *
+ * The manifest is the SINGLE authoritative kernel-membership source: `check-kernel-review.ts`,
+ * `check-contract-change.ts`, and `check-kernel-purity.ts` all load it through
+ * `loadKernelManifestStrict()` below, which fails closed on a missing/corrupt/empty manifest.
+ *
+ * `--check` additionally runs two verdict tripwires (W0-B) over `src/**` outside the manifest:
+ *   - `KERNEL_EXPORT_RE`-named exports (assessor / receipt-verifier / oracle / prove-handler names);
+ *   - AST hits for `{ confirmed: true }` object literals and exported functions whose explicit return
+ *     type references a `*Verdict` type — so a verdict producer (like `verifyScript` was) can never
+ *     silently live outside the R3-05 review lane again. Exceptions live in the tight, justified
+ *     `VERDICT_TRIPWIRE_ALLOWLIST`.
+ *
  * Usage:
- *   node scripts/gen-kernel-manifest.ts --check   # verify scripts/kernel-manifest.json is fresh (default)
+ *   node scripts/gen-kernel-manifest.ts --check   # verify manifest freshness + entry roots + verdict tripwires (default)
  *   node scripts/gen-kernel-manifest.ts --write   # regenerate scripts/kernel-manifest.json
  *   node scripts/gen-kernel-manifest.ts --json    # emit manifest JSON to stdout
  */
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
@@ -76,6 +89,9 @@ export const CONFIRMATION_ENTRY_ROOTS: ReadonlyArray<{
   { file: 'src/server/exec-verify.ts', symbols: ['inspectCompositeHostOrigin', 'resolveCompositeTerminalExchange'] },
   { file: 'src/server/verify-rpc.ts', symbols: ['VerifyRpcServer'] },
   { file: 'src/server/agent-script-proof.ts', symbols: ['runAgentScriptProof', 'retestPersistedAgentScript'] },
+  // R3-05 soundness gap (W0-B): `verifyScript` produces the `kovo_verify` VerifyVerdict for every
+  // agent-authored proof script, so it MUST sit inside the independently reviewed kernel lane.
+  { file: 'src/server/verify-runner.ts', symbols: ['verifyScript'] },
 ])
 
 /**
@@ -114,7 +130,6 @@ export const NON_KERNEL_INFRA_BOUNDARY_FILES: ReadonlySet<string> = new Set([
   'src/server/provider.ts',
   'src/server/replay-feedback.ts',
   'src/server/floor-heuristics.ts',
-  'src/server/verify-runner.ts',
   'src/server/access-policy-checks.ts',
   'src/server/capability-ledger.ts',
   'src/server/evidence-checks.ts',
@@ -429,9 +444,643 @@ export function checkKernelManifestFreshness(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Single fail-closed kernel membership (W0-B / R3-05)
+// ---------------------------------------------------------------------------
+
+export const KERNEL_MANIFEST_REL_PATH = 'scripts/kernel-manifest.json'
+
+/** Thrown whenever the authoritative kernel manifest is missing, unreadable, malformed, or empty. */
+export class KernelManifestError extends Error {
+  readonly manifestPath: string
+  constructor(manifestPath: string, message: string) {
+    super(`kernel-manifest: FAIL-CLOSED (${manifestPath}): ${message}`)
+    this.name = 'KernelManifestError'
+    this.manifestPath = manifestPath
+  }
+}
+
+export interface LoadedKernelManifest {
+  manifestPath: string
+  /**
+   * - `root`: `<rootDir>/scripts/kernel-manifest.json` (the normal case);
+   * - `explicit`: a caller-supplied `manifestPath` (`--manifest <path>`);
+   * - `tooling`: `rootDir` is a hermetic fixture repo that is NOT a Kovo checkout (it has no
+   *   `scripts/gen-kernel-manifest.ts`), so it inherits this tooling checkout's own manifest —
+   *   the same authoritative file, never a divergent hardcoded list.
+   */
+  origin: 'root' | 'explicit' | 'tooling'
+  files: ReadonlySet<string>
+}
+
+export interface LoadKernelManifestOptions {
+  /** Explicit manifest path (absolute or relative to `rootDir`); must exist and validate. */
+  manifestPath?: string | null
+}
+
+/**
+ * Parse + validate manifest JSON text. Throws `KernelManifestError` on malformed JSON, a non-object
+ * document, `version !== 1`, an empty/absent `files` array, or any non repo-relative entry.
+ */
+export function parseKernelManifestText(raw: string, label: string): ReadonlySet<string> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (err) {
+    throw new KernelManifestError(label, `malformed JSON (${err instanceof Error ? err.message : String(err)})`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new KernelManifestError(label, 'expected a JSON object { "version": 1, "files": string[] }')
+  }
+  const obj = parsed as { version?: unknown; files?: unknown; entries?: unknown }
+  if (obj.version !== 1) {
+    throw new KernelManifestError(label, `unsupported or missing "version" (expected 1, got ${JSON.stringify(obj.version)})`)
+  }
+  if (!Array.isArray(obj.files) || obj.files.length === 0) {
+    throw new KernelManifestError(label, '"files" must be a non-empty array of repo-relative paths')
+  }
+  if (obj.entries !== undefined && !Array.isArray(obj.entries)) {
+    throw new KernelManifestError(label, '"entries" must be an array when present')
+  }
+  const files = new Set<string>()
+  for (const entry of obj.files) {
+    if (typeof entry !== 'string' || entry.length === 0 || entry.trim() !== entry) {
+      throw new KernelManifestError(label, `invalid "files" entry ${JSON.stringify(entry)}`)
+    }
+    if (
+      entry.includes('\\') ||
+      entry.startsWith('/') ||
+      entry.startsWith('./') ||
+      /^[A-Za-z]:/.test(entry) ||
+      entry.split('/').some(seg => seg === '..' || seg === '')
+    ) {
+      throw new KernelManifestError(label, `"files" entry must be a normalized repo-relative path: ${JSON.stringify(entry)}`)
+    }
+    files.add(entry)
+  }
+  return files
+}
+
+const strictManifestCache = new Map<string, { mtimeMs: number; size: number; files: ReadonlySet<string> }>()
+
+function readManifestFileStrict(manifestPath: string): ReadonlySet<string> {
+  if (!existsSync(manifestPath)) {
+    throw new KernelManifestError(manifestPath, 'manifest missing; run "node scripts/gen-kernel-manifest.ts --write"')
+  }
+  let mtimeMs: number
+  let size: number
+  let raw: string
+  try {
+    const st = statSync(manifestPath)
+    mtimeMs = st.mtimeMs
+    size = st.size
+    const cached = strictManifestCache.get(manifestPath)
+    if (cached && cached.mtimeMs === mtimeMs && cached.size === size) return cached.files
+    raw = readFileSync(manifestPath, 'utf8')
+  } catch (err) {
+    throw new KernelManifestError(manifestPath, `unreadable (${err instanceof Error ? err.message : String(err)})`)
+  }
+  const files = parseKernelManifestText(raw, manifestPath)
+  strictManifestCache.set(manifestPath, { mtimeMs, size, files })
+  return files
+}
+
+/**
+ * Load the authoritative confirmation-kernel file set. FAILS CLOSED (throws `KernelManifestError`)
+ * when the manifest is missing, unreadable, malformed, or empty — there is no hardcoded fallback.
+ */
+export function loadKernelManifestStrict(
+  rootDir: string = REPO_ROOT,
+  opts: LoadKernelManifestOptions = {},
+): LoadedKernelManifest {
+  const absRoot = resolve(rootDir)
+  if (opts.manifestPath) {
+    const manifestPath = resolve(absRoot, opts.manifestPath)
+    return { manifestPath, origin: 'explicit', files: readManifestFileStrict(manifestPath) }
+  }
+  const own = join(absRoot, KERNEL_MANIFEST_REL_PATH)
+  if (existsSync(own)) {
+    return { manifestPath: own, origin: 'root', files: readManifestFileStrict(own) }
+  }
+  const isKovoCheckout =
+    existsSync(join(absRoot, 'scripts', 'gen-kernel-manifest.ts')) ||
+    existsSync(join(absRoot, 'scripts', 'check-kernel-review.ts')) ||
+    existsSync(join(absRoot, 'scripts', 'check-contract-change.ts')) ||
+    existsSync(join(absRoot, 'scripts', 'worker-gate.sh')) ||
+    existsSync(join(absRoot, 'package.json')) ||
+    existsSync(join(absRoot, 'AGENTS.md'))
+  if (absRoot !== REPO_ROOT && !isKovoCheckout) {
+    const tooling = join(REPO_ROOT, KERNEL_MANIFEST_REL_PATH)
+    return { manifestPath: tooling, origin: 'tooling', files: readManifestFileStrict(tooling) }
+  }
+  throw new KernelManifestError(own, 'manifest missing; run "node scripts/gen-kernel-manifest.ts --write"')
+}
+
+/**
+ * Read the manifest committed at a git ref. Returns `null` when the ref has no manifest (e.g.
+ * pre-R3-04 history); throws `KernelManifestError` when it exists but is corrupt.
+ */
+export function readKernelManifestAtGitRef(rootDir: string, ref: string): ReadonlySet<string> | null {
+  let raw: string
+  try {
+    raw = execFileSync('git', ['show', `${ref}:${KERNEL_MANIFEST_REL_PATH}`], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 16 * 1024 * 1024,
+    })
+  } catch {
+    return null
+  }
+  return parseKernelManifestText(raw, `${ref}:${KERNEL_MANIFEST_REL_PATH}`)
+}
+
+export interface ConfirmationEntryRootIssue {
+  file: string
+  fileMissing: boolean
+  missingSymbols: string[]
+}
+
+/**
+ * Every `CONFIRMATION_ENTRY_ROOTS` file/symbol must still exist. Without this, moving e.g.
+ * `verifyScript` to a new module would silently drop it from the manifest.
+ */
+export function checkConfirmationEntryRoots(rootDir: string = REPO_ROOT): ConfirmationEntryRootIssue[] {
+  const absRoot = resolve(rootDir)
+  const issues: ConfirmationEntryRootIssue[] = []
+  for (const entry of CONFIRMATION_ENTRY_ROOTS) {
+    const abs = join(absRoot, entry.file)
+    if (!existsSync(abs)) {
+      issues.push({ file: entry.file, fileMissing: true, missingSymbols: [...entry.symbols] })
+      continue
+    }
+    const sf = ts.createSourceFile(abs, readFileSync(abs, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const exportsMap = extractValueExportNames(sf)
+    const missingSymbols = entry.symbols.filter(s => !exportsMap.has(s))
+    if (missingSymbols.length > 0) issues.push({ file: entry.file, fileMissing: false, missingSymbols })
+  }
+  return issues
+}
+
+// ---------------------------------------------------------------------------
+// Verdict tripwires (W0-B): verdict producers must live inside the kernel manifest
+// ---------------------------------------------------------------------------
+
+export type VerdictTripwireRule = 'kernel-export-name' | 'confirmed-true-literal' | 'verdict-return-type'
+
+export interface VerdictTripwireHit {
+  file: string
+  rule: VerdictTripwireRule
+  /** `>`-joined chain of enclosing named declarations (line-number independent). */
+  context: string
+  line: number
+}
+
+export interface VerdictTripwireAllowEntry {
+  file: string
+  rule: VerdictTripwireRule
+  context: string
+  /** Maximum number of hits admitted at this exact file/rule/context. */
+  maxHits: number
+  justification: string
+}
+
+/**
+ * Tight, per-site allowlist of non-kernel tripwire hits on `main`. Each entry is a RELAY or a
+ * display/probe-side value, never an independent verdict producer. Adding an entry requires the
+ * same independent kernel review as a kernel diff (this file is governance tooling).
+ */
+export const VERDICT_TRIPWIRE_ALLOWLIST: readonly VerdictTripwireAllowEntry[] = Object.freeze([
+  {
+    file: 'src/components/run/model.ts',
+    rule: 'verdict-return-type',
+    context: 'buildVerdict',
+    maxHits: 1,
+    justification: 'UI run-summary view model (`Verdict` = page headline state); browser-only, never feeds confirmation.',
+  },
+  {
+    file: 'src/components/run/data.tsx',
+    rule: 'verdict-return-type',
+    context: 'useVerdict',
+    maxHits: 1,
+    justification: 'React hook memoizing the UI run-summary `buildVerdict` view model; browser-only.',
+  },
+  {
+    file: 'src/server/exec-dispatch.ts',
+    rule: 'verdict-return-type',
+    context: 'ReinvestigationGuard>record',
+    maxHits: 1,
+    justification: 'Scheduler re-investigation cap bookkeeping (`ReinvestigationVerdict` = allowed/capped counter); decides whether to queue work, never whether a finding is confirmed.',
+  },
+  {
+    file: 'src/server/probes/injection.ts',
+    rule: 'kernel-export-name',
+    context: 'assessTimingDifferential',
+    maxHits: 1,
+    justification: 'Probe-side timing differential scoring that only emits a `signal` candidate; confirmation happens in the kernel replay verifier (`sql_time_diff`). `src/server/probes/**` is excluded from the manifest by design.',
+  },
+  {
+    file: 'src/server/proof-writer-specialist.ts',
+    rule: 'confirmed-true-literal',
+    context: 'runProofWriterSpecialist>handlers>kovo_verify',
+    maxHits: 1,
+    justification: 'Relays `res.confirmed` returned by the kernel `kovo_verify` path (`verifyScript`) into the worker tool result; never decides confirmation itself.',
+  },
+  {
+    file: 'src/server/proof-writer-specialist.ts',
+    rule: 'confirmed-true-literal',
+    context: 'runProofWriterSpecialist>confirmedResult',
+    maxHits: 1,
+    justification: 'Specialist summary built only after the kernel `kovo_verify` relay above set `confirmed`; relay, not a producer.',
+  },
+  {
+    file: 'src/server/exploiter-tools.ts',
+    rule: 'confirmed-true-literal',
+    context: 'runSubmitExploitTrace',
+    maxHits: 1,
+    justification: 'Relays `verifyRes.confirmed` from the kernel `runKovoVerify` path for a deterministically compiled spec submission; relay, not a producer.',
+  },
+])
+
+export interface VerdictTripwireResult {
+  ok: boolean
+  scannedFiles: number
+  hits: VerdictTripwireHit[]
+  violations: VerdictTripwireHit[]
+  allowlisted: VerdictTripwireHit[]
+  /** Allowlist entries with fewer live hits than `maxHits` (warn: prune them). */
+  staleAllowlist: VerdictTripwireAllowEntry[]
+}
+
+const VERDICT_TYPE_NAME_RE = /Verdict$/
+/**
+ * Sound text prefilter: every tripwire rule needs one of these in the file — a `confirmed`
+ * identifier/property (catching `{ confirmed: true }`, `{ confirmed: Boolean(1) }`, `{ confirmed }`
+ * shorthand, computed `['confirmed']`, etc.), a `*Verdict` type name, or a `KERNEL_EXPORT_RE` name
+ * — so files without any of them are skipped before parsing.
+ */
+const TRIPWIRE_PREFILTER_RE =
+  /\bconfirmed\b|Verdict|assess[A-Z]|verify[A-Za-z0-9_]*Receipt|evaluate[A-Za-z0-9_]*Oracle|evaluateClaims|handleProve[A-Z]/
+const TRIPWIRE_SOURCE_RE = /\.(?:ts|tsx|mts|cts)$/
+const TRIPWIRE_SKIP_RE = /(?:\.test|\.spec)\.[^./\\]+$|\.d\.ts$/
+
+function hasExportModifier(node: ts.Node): boolean {
+  const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined
+  return mods?.some(m => m.kind === ts.SyntaxKind.ExportKeyword) ?? false
+}
+
+function declarationContextName(node: ts.Node): string | null {
+  if (
+    (ts.isFunctionDeclaration(node) ||
+      ts.isClassDeclaration(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isPropertyDeclaration(node) ||
+      ts.isPropertyAssignment(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node) ||
+      ts.isVariableDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isClassExpression(node)) &&
+    node.name &&
+    (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name) || ts.isPrivateIdentifier(node.name))
+  ) {
+    return node.name.text
+  }
+  if (ts.isConstructorDeclaration(node)) return 'constructor'
+  return null
+}
+
+function tripwireContext(node: ts.Node, includeSelf: boolean): string {
+  const names: string[] = []
+  let cur: ts.Node | undefined = includeSelf ? node : node.parent
+  while (cur && !ts.isSourceFile(cur)) {
+    const name = declarationContextName(cur)
+    if (name && names[names.length - 1] !== name) names.push(name)
+    cur = cur.parent
+  }
+  return names.reverse().join('>') || '<module>'
+}
+
+function unwrapTripwireExpr(expr: ts.Expression): ts.Expression {
+  let cur = expr
+  while (
+    ts.isParenthesizedExpression(cur) ||
+    ts.isAsExpression(cur) ||
+    ts.isSatisfiesExpression(cur) ||
+    ts.isTypeAssertionExpression(cur) ||
+    ts.isNonNullExpression(cur)
+  ) {
+    cur = cur.expression
+  }
+  return cur
+}
+
+function evalConstantTruthy(expr: ts.Expression): boolean | null {
+  const e = unwrapTripwireExpr(expr)
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true
+  if (e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword) return false
+  if (ts.isIdentifier(e) && e.text === 'undefined') return false
+  if (ts.isNumericLiteral(e)) {
+    const n = Number(e.text)
+    return Number.isNaN(n) ? null : n !== 0
+  }
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text.length > 0
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = evalConstantTruthy(e.operand)
+    return inner === null ? null : !inner
+  }
+  if (
+    ts.isCallExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    e.expression.text === 'Boolean' &&
+    e.arguments.length === 1
+  ) {
+    const arg = e.arguments[0]!
+    if (!ts.isSpreadElement(arg)) return evalConstantTruthy(arg)
+  }
+  return null
+}
+
+/** True only for statically-constant boolean `true` expressions (`true`, `!0`, `!false`, `!!1`, `Boolean(1)`, etc.), NOT string/number map entries like `{ confirmed: 'Confirmed by replay' }`. */
+function isConstantBooleanTrue(expr: ts.Expression): boolean {
+  const e = unwrapTripwireExpr(expr)
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    return evalConstantTruthy(e.operand) === false
+  }
+  if (
+    ts.isCallExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    e.expression.text === 'Boolean' &&
+    e.arguments.length === 1
+  ) {
+    const arg = e.arguments[0]!
+    return !ts.isSpreadElement(arg) && evalConstantTruthy(arg) === true
+  }
+  return false
+}
+
+function isConfirmedPropertyName(name: ts.PropertyName): boolean {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+    return name.text === 'confirmed'
+  }
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrapTripwireExpr(name.expression)
+    return (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) && inner.text === 'confirmed'
+  }
+  return false
+}
+
+function isShorthandConfirmedConstTrue(node: ts.ShorthandPropertyAssignment): boolean {
+  if (node.name.text !== 'confirmed') return false
+  const pos = node.getStart()
+  let cur: ts.Node | undefined = node.parent
+  while (cur) {
+    if (ts.isFunctionLike(cur)) {
+      for (const prm of cur.parameters) {
+        if (ts.isIdentifier(prm.name) && prm.name.text === 'confirmed') return false
+      }
+    }
+    if (ts.isBlock(cur) || ts.isSourceFile(cur) || ts.isModuleBlock(cur) || ts.isCaseClause(cur) || ts.isDefaultClause(cur)) {
+      let found: 'true' | 'other' | null = null
+      for (const stmt of cur.statements) {
+        if (stmt.getStart() >= pos) break
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const decl of stmt.declarationList.declarations) {
+          if (!ts.isIdentifier(decl.name) || decl.name.text !== 'confirmed') continue
+          found = decl.initializer && isConstantBooleanTrue(decl.initializer) ? 'true' : 'other'
+        }
+      }
+      if (found === 'true') return true
+      if (found === 'other') return false
+    }
+    cur = cur.parent
+  }
+  return false
+}
+
+function collectVerdictTypeAliases(sf: ts.SourceFile): Set<string> {
+  const aliases = new Set<string>()
+  const typeAliasDecls: ts.TypeAliasDeclaration[] = []
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && stmt.importClause?.namedBindings && ts.isNamedImports(stmt.importClause.namedBindings)) {
+      for (const el of stmt.importClause.namedBindings.elements) {
+        const imported = (el.propertyName ?? el.name).text
+        if (VERDICT_TYPE_NAME_RE.test(imported)) aliases.add(el.name.text)
+      }
+    } else if (ts.isTypeAliasDeclaration(stmt)) {
+      typeAliasDecls.push(stmt)
+    }
+  }
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const decl of typeAliasDecls) {
+      if (aliases.has(decl.name.text)) continue
+      if (typeReferencesVerdict(decl.type, aliases)) {
+        aliases.add(decl.name.text)
+        changed = true
+      }
+    }
+  }
+  return aliases
+}
+
+function typeReferencesVerdict(typeNode: ts.TypeNode | undefined, verdictAliases?: ReadonlySet<string>): boolean {
+  if (!typeNode) return false
+  let hit = false
+  const visit = (n: ts.Node): void => {
+    if (hit) return
+    if (ts.isTypeReferenceNode(n)) {
+      const name = ts.isIdentifier(n.typeName) ? n.typeName.text : n.typeName.right.text
+      if (VERDICT_TYPE_NAME_RE.test(name) || verdictAliases?.has(name)) { hit = true; return }
+    } else if (ts.isImportTypeNode(n) && n.qualifier) {
+      const name = ts.isIdentifier(n.qualifier) ? n.qualifier.text : n.qualifier.right.text
+      if (VERDICT_TYPE_NAME_RE.test(name)) { hit = true; return }
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(typeNode)
+  return hit
+}
+
+function functionLikeReturnType(node: ts.Node | undefined): ts.TypeNode | undefined {
+  if (!node) return undefined
+  if (ts.isParenthesizedExpression(node)) return functionLikeReturnType(node.expression)
+  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) return functionLikeReturnType(node.expression)
+  if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return node.type
+  return undefined
+}
+
+/** Parse-only verdict tripwire scan of one source file (`rel` is repo-relative). */
+export function scanSourceForVerdictTripwires(rel: string, sourceText: string): VerdictTripwireHit[] {
+  const kind = rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  const sf = ts.createSourceFile(rel, sourceText, ts.ScriptTarget.Latest, true, kind)
+  const hits: VerdictTripwireHit[] = []
+  const lineOf = (n: ts.Node): number => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
+  const push = (rule: VerdictTripwireRule, node: ts.Node, context: string): void => {
+    hits.push({ file: rel, rule, context, line: lineOf(node) })
+  }
+  const verdictAliases = collectVerdictTypeAliases(sf)
+
+  // Local export lists (`export { foo, bar as assessX }`) mark local functions/names as exported.
+  const exportedLocals = new Map<string, string[]>()
+  for (const stmt of sf.statements) {
+    if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const spec of stmt.exportClause.elements) {
+        const local = (spec.propertyName ?? spec.name).text
+        const list = exportedLocals.get(local) ?? []
+        list.push(spec.name.text)
+        exportedLocals.set(local, list)
+      }
+    }
+  }
+
+  for (const stmt of sf.statements) {
+    // Rule 1: kernel-shaped export names (also via `export { x as assessY }` / `export { y } from`).
+    if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const spec of stmt.exportClause.elements) {
+        if (!spec.isTypeOnly && KERNEL_EXPORT_RE.test(spec.name.text)) push('kernel-export-name', spec, spec.name.text)
+      }
+    }
+    const exported = hasExportModifier(stmt)
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      const isExp = exported || exportedLocals.has(stmt.name.text)
+      const names = exported ? [stmt.name.text] : (exportedLocals.get(stmt.name.text) ?? [])
+      if (isExp) {
+        for (const n of names) if (KERNEL_EXPORT_RE.test(n)) push('kernel-export-name', stmt, n)
+        if (typeReferencesVerdict(stmt.type, verdictAliases)) push('verdict-return-type', stmt, stmt.name.text)
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) continue
+        const local = decl.name.text
+        const isExp = exported || exportedLocals.has(local)
+        if (!isExp) continue
+        const names = exported ? [local] : (exportedLocals.get(local) ?? [])
+        for (const n of names) if (KERNEL_EXPORT_RE.test(n)) push('kernel-export-name', decl, n)
+        const annotated = decl.type && ts.isFunctionTypeNode(decl.type) ? decl.type.type : undefined
+        const aliasReturnType = decl.type && !annotated && ts.isTypeReferenceNode(decl.type) ? decl.type : undefined
+        if (
+          typeReferencesVerdict(functionLikeReturnType(decl.initializer), verdictAliases) ||
+          typeReferencesVerdict(annotated, verdictAliases) ||
+          (aliasReturnType && verdictAliases.has(ts.isIdentifier(aliasReturnType.typeName) ? aliasReturnType.typeName.text : aliasReturnType.typeName.right.text))
+        ) {
+          push('verdict-return-type', decl, local)
+        }
+      }
+    } else if (ts.isClassDeclaration(stmt) && stmt.name && (exported || exportedLocals.has(stmt.name.text))) {
+      for (const n of exported ? [stmt.name.text] : (exportedLocals.get(stmt.name.text) ?? [])) {
+        if (KERNEL_EXPORT_RE.test(n)) push('kernel-export-name', stmt, n)
+      }
+      for (const member of stmt.members) {
+        const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
+        const hidden = mods?.some(m => m.kind === ts.SyntaxKind.PrivateKeyword || m.kind === ts.SyntaxKind.ProtectedKeyword) ?? false
+        if (hidden || (member.name && ts.isPrivateIdentifier(member.name))) continue
+        if (ts.isMethodDeclaration(member) && typeReferencesVerdict(member.type, verdictAliases)) {
+          push('verdict-return-type', member, tripwireContext(member, true))
+        } else if (ts.isPropertyDeclaration(member) && typeReferencesVerdict(functionLikeReturnType(member.initializer), verdictAliases)) {
+          push('verdict-return-type', member, tripwireContext(member, true))
+        }
+      }
+    } else if (ts.isExportAssignment(stmt) && typeReferencesVerdict(functionLikeReturnType(stmt.expression), verdictAliases)) {
+      push('verdict-return-type', stmt, 'default')
+    }
+  }
+
+  // Rule 2: `{ confirmed: <constant-truthy> }` / `{ ['confirmed']: true }` / `{ confirmed }` (bound to constant true) anywhere in the file.
+  const visit = (n: ts.Node): void => {
+    if (
+      ts.isPropertyAssignment(n) &&
+      ts.isObjectLiteralExpression(n.parent) &&
+      isConfirmedPropertyName(n.name) &&
+      isConstantBooleanTrue(n.initializer)
+    ) {
+      push('confirmed-true-literal', n, tripwireContext(n, false))
+    } else if (
+      ts.isShorthandPropertyAssignment(n) &&
+      ts.isObjectLiteralExpression(n.parent) &&
+      isShorthandConfirmedConstTrue(n)
+    ) {
+      push('confirmed-true-literal', n, tripwireContext(n, false))
+    }
+    ts.forEachChild(n, visit)
+  }
+  visit(sf)
+  return hits
+}
+
+function listTripwireSourceFiles(absRoot: string): string[] {
+  const srcDir = join(absRoot, 'src')
+  if (!existsSync(srcDir)) return []
+  const out: string[] = []
+  const walk = (dir: string): void => {
+    const entries = readdirSync(dir, { withFileTypes: true })
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile() && TRIPWIRE_SOURCE_RE.test(entry.name) && !TRIPWIRE_SKIP_RE.test(entry.name)) out.push(full)
+    }
+  }
+  walk(srcDir)
+  return out
+}
+
+/**
+ * Run all verdict tripwires over `src/**` (non-test TS/TSX) outside the kernel manifest.
+ * `kernelFiles` defaults to the strict manifest for `rootDir` (fail-closed).
+ */
+export function runVerdictTripwire(
+  rootDir: string = REPO_ROOT,
+  opts: { kernelFiles?: ReadonlySet<string>; allowlist?: readonly VerdictTripwireAllowEntry[] } = {},
+): VerdictTripwireResult {
+  const absRoot = resolve(rootDir)
+  const kernelFiles = opts.kernelFiles ?? loadKernelManifestStrict(absRoot).files
+  const allowlist = opts.allowlist ?? VERDICT_TRIPWIRE_ALLOWLIST
+  const hits: VerdictTripwireHit[] = []
+  let scannedFiles = 0
+  for (const abs of listTripwireSourceFiles(absRoot)) {
+    const rel = normalizeRelPath(absRoot, abs)
+    if (kernelFiles.has(rel)) continue
+    scannedFiles += 1
+    const text = readFileSync(abs, 'utf8')
+    if (!TRIPWIRE_PREFILTER_RE.test(text)) continue
+    hits.push(...scanSourceForVerdictTripwires(rel, text))
+  }
+  const remaining = new Map<VerdictTripwireAllowEntry, number>(allowlist.map(e => [e, e.maxHits]))
+  const violations: VerdictTripwireHit[] = []
+  const allowlisted: VerdictTripwireHit[] = []
+  for (const hit of hits) {
+    const entry = allowlist.find(e => e.file === hit.file && e.rule === hit.rule && e.context === hit.context)
+    const left = entry ? remaining.get(entry) ?? 0 : 0
+    if (entry && left > 0) {
+      remaining.set(entry, left - 1)
+      allowlisted.push(hit)
+    } else {
+      violations.push(hit)
+    }
+  }
+  const staleAllowlist = allowlist.filter(e => (remaining.get(e) ?? 0) > 0)
+  return { ok: violations.length === 0, scannedFiles, hits, violations, allowlisted, staleAllowlist }
+}
+
+export function formatVerdictTripwireViolation(hit: VerdictTripwireHit): string {
+  const what =
+    hit.rule === 'kernel-export-name'
+      ? `exports kernel-shaped name "${hit.context}" (KERNEL_EXPORT_RE)`
+      : hit.rule === 'confirmed-true-literal'
+        ? `builds a { confirmed: true } object literal in ${hit.context}`
+        : `exports ${hit.context}() with an explicit *Verdict return type`
+  return `${hit.file}:${hit.line} ${what} outside scripts/kernel-manifest.json — move it into the kernel (or add a justified VERDICT_TRIPWIRE_ALLOWLIST entry under independent kernel review)`
+}
+
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
-const usage = `Kovo Confirmation-Kernel Manifest Generator (R3-04)
+const usage = `Kovo Confirmation-Kernel Manifest Generator (R3-04 / W0-B)
+
+--check verifies manifest freshness, CONFIRMATION_ENTRY_ROOTS presence, and the verdict tripwires.
 
 Usage:
   node scripts/gen-kernel-manifest.ts --check [--root <dir>]
@@ -475,22 +1124,55 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   }
 
   const res = checkKernelManifestFreshness(rootDir)
-  if (res.ok) {
-    process.stdout.write(`kernel-manifest: PASS (${res.generated.files.length} confirmation-kernel files fresh)\n`)
-    return 0
+  let failed = false
+  if (!res.ok) {
+    failed = true
+    if (res.missingFromDisk) {
+      process.stderr.write('kernel-manifest: FAIL (scripts/kernel-manifest.json missing; run "node scripts/gen-kernel-manifest.ts --write")\n')
+    } else {
+      const parts: string[] = []
+      if (res.addedFiles.length > 0) parts.push(`missing=${res.addedFiles.join(',')}`)
+      if (res.removedFiles.length > 0) parts.push(`extra=${res.removedFiles.join(',')}`)
+      if (parts.length === 0) parts.push('manifest metadata drifted')
+      process.stderr.write(
+        `kernel-manifest: FAIL (scripts/kernel-manifest.json is stale: ${parts.join('; ')}; run "node scripts/gen-kernel-manifest.ts --write")\n`,
+      )
+    }
   }
-  if (res.missingFromDisk) {
-    process.stderr.write('kernel-manifest: FAIL (scripts/kernel-manifest.json missing; run "node scripts/gen-kernel-manifest.ts --write")\n')
-  } else {
-    const parts: string[] = []
-    if (res.addedFiles.length > 0) parts.push(`missing=${res.addedFiles.join(',')}`)
-    if (res.removedFiles.length > 0) parts.push(`extra=${res.removedFiles.join(',')}`)
-    if (parts.length === 0) parts.push('manifest metadata drifted')
+
+  const rootIssues = checkConfirmationEntryRoots(rootDir)
+  for (const issue of rootIssues) {
+    failed = true
     process.stderr.write(
-      `kernel-manifest: FAIL (scripts/kernel-manifest.json is stale: ${parts.join('; ')}; run "node scripts/gen-kernel-manifest.ts --write")\n`,
+      issue.fileMissing
+        ? `kernel-manifest: FAIL (confirmation-entry root file ${issue.file} is missing; update CONFIRMATION_ENTRY_ROOTS in the same reviewed kernel batch)\n`
+        : `kernel-manifest: FAIL (confirmation-entry root ${issue.file} no longer exports ${issue.missingSymbols.join(', ')}; update CONFIRMATION_ENTRY_ROOTS in the same reviewed kernel batch)\n`,
     )
   }
-  return 1
+
+  let tripwire: VerdictTripwireResult | null = null
+  try {
+    tripwire = runVerdictTripwire(rootDir, res.missingFromDisk ? { kernelFiles: new Set(res.generated.files) } : {})
+  } catch (err) {
+    failed = true
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`)
+  }
+  if (tripwire) {
+    for (const hit of tripwire.violations) {
+      failed = true
+      process.stderr.write(`kernel-manifest: FAIL (verdict tripwire) ${formatVerdictTripwireViolation(hit)}\n`)
+    }
+    for (const stale of tripwire.staleAllowlist) {
+      process.stderr.write(`kernel-manifest: WARN stale VERDICT_TRIPWIRE_ALLOWLIST entry ${stale.file} [${stale.rule}] ${stale.context} — prune it\n`)
+    }
+  }
+
+  if (failed) return 1
+  process.stdout.write(
+    `kernel-manifest: PASS (${res.generated.files.length} confirmation-kernel files fresh; ${CONFIRMATION_ENTRY_ROOTS.length} entry roots present; ` +
+      `verdict tripwire clean over ${tripwire?.scannedFiles ?? 0} non-kernel src files, ${tripwire?.allowlisted.length ?? 0} allowlisted relay/display hits)\n`,
+  )
+  return 0
 }
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false
