@@ -3,10 +3,15 @@
  *
  * Many confirmed downstream effects often share ONE broken upstream boundary (a capability minted past an
  * authz check, a revoked credential still honored, a forged principal accepted). This module extracts that
- * root edge structurally from a dedup subject, decides when two subjects share it (strict D2=B origins, same
- * canonical vuln family, same boundary class + root route, and no conflicting identity anchors), ranks
- * terminal impact so the highest-impact effect becomes the primary finding, and rolls the remaining lateral
- * effects up into a bounded, deterministic blast radius.
+ * root edge structurally from a dedup subject, decides when two subjects share it (strict D2=B root-hop
+ * origins, compatible root-hop vuln family, same boundary class + root route, and no conflicting identity
+ * anchors), ranks terminal impact so the highest-impact effect becomes the primary finding, and rolls the
+ * remaining lateral effects up into a bounded, deterministic blast radius.
+ *
+ * Root-hop identity is terminal-independent: the root is the LAST capability-minting hop in the terminal's
+ * causal ancestry, its family comes from that hop's own `proofReceipt.vulnClass` (wildcard when absent),
+ * and its anchors are host-verified only (`hopActors` principal, hop `entityId`, concrete root target) —
+ * never per-run opaque capability handles or digests.
  *
  * Pure: zero I/O, zero module-level mutable state, no app- or route-specific knowledge.
  */
@@ -29,7 +34,8 @@ export interface RootViolationEdge {
   readonly sourcePrincipal: string | null
   readonly targetAuthority: string | null
   readonly acquiredCapabilityKind: string | null
-  readonly vulnFamily: string
+  /** Canonical family of the ROOT hop's own verified class; `null` is a wildcard (compatible with any family). */
+  readonly vulnFamily: string | null
   readonly identityEvidenceKey?: string | null
 }
 
@@ -101,7 +107,7 @@ interface HopLike {
   entityId?: unknown
   target?: { origin?: unknown; method?: unknown; pathAndQuery?: unknown } | null
   producedCapabilities?: unknown
-  rootBoundary?: unknown
+  proofReceipt?: { vulnClass?: unknown } | null
 }
 
 interface ReceiptLike {
@@ -122,15 +128,77 @@ function terminalHopOf(receipt: ReceiptLike): HopLike | undefined {
   return (termId ? receipt.hops.find(h => h?.hopId === termId) : undefined) ?? receipt.hops[receipt.hops.length - 1]
 }
 
-/** Hop ids that source a capability-carrying causal edge. */
-function capabilitySourceHopIds(receipt: ReceiptLike): Set<string> {
+interface CausalEdgeLike { kind?: unknown; fromHopId?: unknown; toHopId?: unknown; capabilityHandle?: unknown; sourceCapabilityId?: unknown }
+
+const causalEdgesOf = (receipt: ReceiptLike): CausalEdgeLike[] =>
+  (Array.isArray(receipt.causalEdges) ? receipt.causalEdges : []).filter((e): e is CausalEdgeLike => Boolean(e) && typeof e === 'object')
+
+/**
+ * Hop ids in the terminal's causal ancestry (transitive `fromHopId` predecessors over every causal edge
+ * kind). Falls back deterministically to every hop listed before the terminal when the receipt declares
+ * no edge reaching the terminal.
+ */
+function terminalAncestorHopIds(receipt: ReceiptLike, terminal: HopLike | undefined): Set<string> {
+  const termId = text(terminal?.hopId)
+  const predecessors = new Map<string, string[]>()
+  for (const e of causalEdgesOf(receipt)) {
+    const from = text(e.fromHopId), to = text(e.toHopId)
+    if (from && to && from !== to) predecessors.set(to, [...(predecessors.get(to) ?? []), from])
+  }
   const out = new Set<string>()
-  for (const raw of Array.isArray(receipt.causalEdges) ? receipt.causalEdges : []) {
-    const e = raw as { kind?: unknown; fromHopId?: unknown; capabilityHandle?: unknown; sourceCapabilityId?: unknown } | null
-    const from = text(e?.fromHopId)
-    if (from && ((e?.kind === 'value_binding' && text(e.capabilityHandle)) || (e?.kind === 'derived_crypto_binding' && text(e.sourceCapabilityId)))) out.add(from)
+  const queue = termId ? [...(predecessors.get(termId) ?? [])] : []
+  while (queue.length > 0) {
+    const id = queue.shift()!
+    if (id === termId || out.has(id)) continue
+    out.add(id)
+    queue.push(...(predecessors.get(id) ?? []))
+  }
+  if (out.size > 0) return out
+  const termIndex = terminal ? receipt.hops.indexOf(terminal) : receipt.hops.length
+  for (const hop of receipt.hops.slice(0, termIndex < 0 ? receipt.hops.length : termIndex)) {
+    const id = text(hop?.hopId)
+    if (id) out.add(id)
   }
   return out
+}
+
+/** Hop ids that mint a capability (`value_binding` source with a capability) vs. only feed a derived crypto binding. */
+function capabilitySourceHopIds(receipt: ReceiptLike): { minted: Set<string>; derivedOnly: Set<string> } {
+  const minted = new Set<string>(), derived = new Set<string>()
+  for (const e of causalEdgesOf(receipt)) {
+    const from = text(e.fromHopId)
+    if (!from) continue
+    if (e.kind === 'value_binding' && text(e.capabilityHandle)) minted.add(from)
+    else if (e.kind === 'derived_crypto_binding' && text(e.sourceCapabilityId)) derived.add(from)
+  }
+  return { minted, derivedOnly: new Set([...derived].filter(id => !minted.has(id))) }
+}
+
+/**
+ * Root-hop candidates, most authoritative first: the LAST capability-minting hop in the terminal's causal
+ * ancestry wins over earlier hops, and a hop that only sources a `derived_crypto_binding` (a prerequisite
+ * key/material lookup) ranks behind every real capability/session mint.
+ */
+function rootHopCandidates(receipt: ReceiptLike, terminal: HopLike | undefined): HopLike[] {
+  const ancestry = terminalAncestorHopIds(receipt, terminal)
+  const { minted, derivedOnly } = capabilitySourceHopIds(receipt)
+  const mints: HopLike[] = [], lookups: HopLike[] = []
+  for (const hop of receipt.hops) {
+    if (!hop || typeof hop !== 'object' || hop === terminal) continue
+    const id = text(hop.hopId) ?? ''
+    if (!ancestry.has(id)) continue
+    if (producedCapabilityKind(hop) !== null || minted.has(id)) mints.push(hop)
+    else if (derivedOnly.has(id)) lookups.push(hop)
+  }
+  return [...mints.reverse(), ...lookups.reverse()]
+}
+
+/** Host-resolved persona of a hop; per-run opaque capability handles (`cap:*`) are never an identity anchor. */
+function hostPrincipalOf(subject: DedupSubject, hop: HopLike): string | null {
+  const id = text(hop.hopId)
+  const actors = subject.hopActors
+  const raw = id && actors && typeof actors === 'object' ? text((actors as Record<string, unknown>)[id]) : null
+  return raw && !/^cap:/i.test(raw) ? raw.toLowerCase() : null
 }
 
 function producedCapabilityKind(hop: HopLike): string | null {
@@ -140,7 +208,7 @@ function producedCapabilityKind(hop: HopLike): string | null {
 
 /** Reject generic shared auth/utility roots unless they carry concrete credential-lineage identity. */
 function finalizeEdge(edge: RootViolationEdge): RootViolationEdge | null {
-  if (!edge.origin || !edge.vulnFamily || !BOUNDARY_CLASSES.has(edge.boundaryClass)) return null
+  if (!edge.origin || !BOUNDARY_CLASSES.has(edge.boundaryClass)) return null
   if (isGenericSharedAuthOrUtilityEndpoint(edge.rootStepRouteTemplate)
     && !(CREDENTIAL_LINEAGE_CLASSES.has(edge.boundaryClass) && edge.identityEvidenceKey)) return null
   return Object.freeze(edge)
@@ -155,30 +223,21 @@ function normalizeExplicitEdge(edge: RootViolationEdge, subject: DedupSubject): 
     sourcePrincipal: text(edge.sourcePrincipal),
     targetAuthority: text(edge.targetAuthority),
     acquiredCapabilityKind: text(edge.acquiredCapabilityKind),
-    vulnFamily: canonicalVulnFamily(edge.vulnFamily) ?? '',
+    vulnFamily: canonicalVulnFamily(edge.vulnFamily),
     identityEvidenceKey: text(edge.identityEvidenceKey),
   })
 }
 
 /**
  * Extract the root boundary violation a subject's effect flows from: an explicit `rootViolationEdge`, else
- * the EARLIEST non-generic composite hop that either carries `rootBoundary` metadata or (as a non-terminal
- * hop) mints a capability. Null for plain single-hop findings and receipts without root-boundary structure.
+ * the LAST non-generic capability-minting hop in the terminal's causal ancestry (see `rootHopCandidates`).
+ * Null for plain single-hop findings and receipts without a minting ancestor.
  */
 export function extractRootViolationEdge(subject: DedupSubject): RootViolationEdge | null {
   if (subject.rootViolationEdge) return normalizeExplicitEdge(subject.rootViolationEdge, subject)
   const receipt = receiptOf(subject)
   if (!receipt) return null
-  const vulnFamily = canonicalVulnFamily(subject.vulnClass ?? receipt.terminalVulnClass, subject.cwe)
-  if (!vulnFamily) return null
-  const terminal = terminalHopOf(receipt)
-  const capSources = capabilitySourceHopIds(receipt)
-  for (const hop of receipt.hops) {
-    if (!hop || typeof hop !== 'object') continue
-    const hint = hop.rootBoundary && typeof hop.rootBoundary === 'object' ? hop.rootBoundary as Partial<RootViolationEdge> : null
-    const hinted = Boolean(hint && BOUNDARY_CLASSES.has(String(hint.boundaryClass)))
-    const mints = hop !== terminal && (producedCapabilityKind(hop) !== null || capSources.has(text(hop.hopId) ?? ''))
-    if (!hinted && !mints) continue
+  for (const hop of rootHopCandidates(receipt, terminalHopOf(receipt))) {
     const parsed = parseRoute(hop.target?.pathAndQuery, hop.target?.method)
     if (!parsed) continue
     const entity = text(hop.entityId)?.toLowerCase() ?? (parsed.concrete !== parsed.route ? `path:${parsed.concrete}` : null)
@@ -186,25 +245,32 @@ export function extractRootViolationEdge(subject: DedupSubject): RootViolationEd
       origin: normalizeOrigin(text(hop.target?.origin) ?? text(subject.origin) ?? ''),
       rootStepMethod: parsed.method,
       rootStepRouteTemplate: parsed.route,
-      boundaryClass: hinted ? hint!.boundaryClass! : 'acquired_capability_lineage',
-      sourcePrincipal: text(hint?.sourcePrincipal),
-      targetAuthority: text(hint?.targetAuthority) ?? entity,
-      acquiredCapabilityKind: text(hint?.acquiredCapabilityKind) ?? producedCapabilityKind(hop),
-      vulnFamily,
-      identityEvidenceKey: text(hint?.identityEvidenceKey),
+      boundaryClass: 'acquired_capability_lineage',
+      sourcePrincipal: hostPrincipalOf(subject, hop),
+      targetAuthority: entity,
+      acquiredCapabilityKind: producedCapabilityKind(hop),
+      vulnFamily: canonicalVulnFamily(hop.proofReceipt?.vulnClass),
+      identityEvidenceKey: null,
     })
     if (edge) return edge
   }
   return null
 }
 
-/** Two root edges are the same root violation: strict D2=B origin, family, class, root route, and no conflicting anchors. */
+/** A root edge anchored to a host-verified root entity, principal, or credential identity (never a per-run handle). */
+export const isAnchoredRootEdge = (edge: RootViolationEdge | null | undefined): edge is RootViolationEdge =>
+  Boolean(edge && (text(edge.targetAuthority) || text(edge.sourcePrincipal) || text(edge.identityEvidenceKey)))
+
+/**
+ * Two root edges are the same root violation: strict D2=B root-hop origin, compatible root-hop family
+ * (absent = wildcard), same boundary class + root route + method, and no conflicting identity anchors.
+ */
 export function rootViolationEdgesEquivalent(a: RootViolationEdge, b: RootViolationEdge, policy: DedupPolicy): boolean {
   const compatible = (x: string | null | undefined, y: string | null | undefined): boolean => !text(x) || !text(y) || text(x) === text(y)
   const ma = methodToken(a.rootStepMethod)
   const mb = methodToken(b.rootStepMethod)
   return policy.origin.equivalent(a.origin, b.origin)
-    && canonicalVulnFamily(a.vulnFamily) === canonicalVulnFamily(b.vulnFamily)
+    && compatible(canonicalVulnFamily(a.vulnFamily), canonicalVulnFamily(b.vulnFamily))
     && a.boundaryClass === b.boundaryClass
     && (!ma || !mb || ma === mb)
     && normalizeEndpointTemplate(a.rootStepRouteTemplate) === normalizeEndpointTemplate(b.rootStepRouteTemplate)
@@ -212,6 +278,46 @@ export function rootViolationEdgesEquivalent(a: RootViolationEdge, b: RootViolat
     && compatible(a.targetAuthority, b.targetAuthority)
     && compatible(a.acquiredCapabilityKind, b.acquiredCapabilityKind)
     && compatible(a.identityEvidenceKey, b.identityEvidenceKey)
+}
+
+/** Taxonomy OWASP category of a subject's terminal class (`null` when unknown). */
+function terminalTaxonomyOf(subject: DedupSubject): { family: string | null; owasp: string | null } {
+  const label = text(subject.vulnClass) ?? text(receiptOf(subject)?.terminalVulnClass)
+  const tax = label ? lookupVulnTaxonomy(label) : null
+  return { family: canonicalVulnFamily(label, subject.cwe), owasp: tax?.owaspCategory ?? null }
+}
+
+/**
+ * Input-handling terminals (taxonomy `injection-input`) are defects local to the terminal, never a lateral
+ * effect of an upstream boundary: they share a root only with a terminal of the same canonical family.
+ */
+function terminalsLaterallyCompatible(a: DedupSubject, b: DedupSubject): boolean {
+  const ta = terminalTaxonomyOf(a), tb = terminalTaxonomyOf(b)
+  if (ta.owasp !== 'injection-input' && tb.owasp !== 'injection-input') return true
+  return Boolean(ta.family && ta.family === tb.family)
+}
+
+/**
+ * The single authoritative quotient predicate shared by the dedup SPI, the store chokepoint, the chain-merge
+ * rollup, and composite supersession: both subjects extract a host-ANCHORED root edge, the edges are
+ * equivalent under `policy`, and the terminals are laterally compatible.
+ */
+export function rootViolationQuotientMatches(a: DedupSubject, b: DedupSubject, policy: DedupPolicy): boolean {
+  const ea = extractRootViolationEdge(a)
+  if (!isAnchoredRootEdge(ea)) return false
+  const eb = extractRootViolationEdge(b)
+  return isAnchoredRootEdge(eb) && rootViolationEdgesEquivalent(ea, eb, policy) && terminalsLaterallyCompatible(a, b)
+}
+
+/**
+ * Deterministic serialized key of an anchored root edge for live frontier closure (`FrontierPort`), or
+ * `null` when the edge is absent / unanchored. Stable across terminals that share the root.
+ */
+export function rootViolationEdgeKey(edge: RootViolationEdge | null | undefined): string | null {
+  if (!isAnchoredRootEdge(edge)) return null
+  const part = (v: string | null | undefined): string => (text(v) ?? '*').toLowerCase().replace(/[\s|]+/g, '_')
+  return ['rve', part(normalizeOrigin(edge.origin)), part(methodToken(edge.rootStepMethod)), part(normalizeEndpointTemplate(edge.rootStepRouteTemplate)),
+    part(edge.boundaryClass), part(edge.targetAuthority), part(edge.sourcePrincipal), part(edge.identityEvidenceKey)].join('|')
 }
 
 function terminalOf(subject: DedupSubject): { origin: string; method: string | null; route: string } {
@@ -327,4 +433,38 @@ export function rollupBlastRadius(
   out.sort((x, y) => (y.impactRank - x.impactRank) || cmp(x.origin, y.origin) || cmp(x.routeTemplate, y.routeTemplate) || cmp(x.method ?? '', y.method ?? ''))
   const cap = Number.isFinite(maxEntries) ? Math.max(0, Math.floor(maxEntries)) : 16
   return Object.freeze(out.slice(0, cap))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live frontier closure: chain-step tags carrying an anchored root-violation edge key
+// ---------------------------------------------------------------------------------------------
+
+/** Chain-step `skills[]` tag naming the anchored root-violation edge key a step investigates. */
+const ROOT_VIOLATION_STEP_TAG_PREFIX = 'kovo:root_violation:'
+/** Marker stamped on a step once its root-violation edge closed on the run's live `FrontierPort`. */
+const ROOT_VIOLATION_CLOSED_STEP_TAG = 'kovo:root_violation_closed'
+
+/** The root-violation edge key a chain step carries (`kovo:root_violation:<key>` skill tag), or `null`. */
+export function stepRootViolationKey(step: { readonly skills?: readonly string[] | null }): string | null {
+  const tag = (step.skills ?? []).find(s => typeof s === 'string' && s.startsWith(ROOT_VIOLATION_STEP_TAG_PREFIX))
+  return tag ? text(tag.slice(ROOT_VIOLATION_STEP_TAG_PREFIX.length)) : null
+}
+
+/** `skills` carrying exactly one root-violation key tag (replacing any prior key), plus the closed marker when `closed`. */
+export function withRootViolationStepTags(skills: readonly string[], key: string, closed: boolean): string[] {
+  const kept = skills.filter(s => !s.startsWith(ROOT_VIOLATION_STEP_TAG_PREFIX) && s !== ROOT_VIOLATION_CLOSED_STEP_TAG)
+  return [...kept, `${ROOT_VIOLATION_STEP_TAG_PREFIX}${key}`, ...(closed ? [ROOT_VIOLATION_CLOSED_STEP_TAG] : [])]
+}
+
+/**
+ * True when a step investigates an already-closed root-violation edge: it carries the persisted closed marker,
+ * or its key is closed on the live frontier (`isClosed`, e.g. `FrontierPort.isRootViolationEdgeClosed`).
+ */
+export function isClosedRootViolationStep(
+  step: { readonly skills?: readonly string[] | null },
+  isClosed?: ((key: string) => boolean) | null,
+): boolean {
+  if ((step.skills ?? []).includes(ROOT_VIOLATION_CLOSED_STEP_TAG)) return true
+  const key = isClosed ? stepRootViolationKey(step) : null
+  return Boolean(key && isClosed!(key))
 }

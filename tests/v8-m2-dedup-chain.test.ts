@@ -689,14 +689,19 @@ test('3. disjoint chains, different loopback ports (#5), colliding chainId on di
     secrets: [],
   })
 
-  const uniqueIds = new Set([c1.findingId, c2.findingId, c3.findingId, c4.findingId, c5DiffPort.findingId, c6EmptyUpA.findingId, c7EmptyUpB.findingId])
-  assert.equal(uniqueIds.size, 7, 'all 7 distinct chains must stay separate')
+  // W2-P2 quotient: chain 4 diverges from chain 1 only at the terminal; both flow from the same host-anchored LAST
+  // capability mint (POST /v1/secrets/batch by the same host persona), so chain 4 is a lateral of chain 1's root.
+  assert.equal(c4.findingId, c1.findingId, 'shared anchored root mint hop collapses the divergent terminal')
+  const c1Blast = (storage.runDetail(runId).findings.find(f => f.id === c1.findingId) as Finding & { evidence?: { blastRadius?: Array<{ routeTemplate: string }> } }).evidence?.blastRadius ?? []
+  assert.equal(c1Blast.length, 1, 'the divergent terminal is rolled into evidence.blastRadius[]')
+  const uniqueIds = new Set([c1.findingId, c2.findingId, c3.findingId, c5DiffPort.findingId, c6EmptyUpA.findingId, c7EmptyUpB.findingId])
+  assert.equal(uniqueIds.size, 6, 'the 6 distinct roots must stay separate')
   assert.notEqual(c3.findingId, c1.findingId, 'R3-05 #6: colliding chainId on distinct terminals must stay separate')
   assert.notEqual(c5DiffPort.findingId, c2.findingId, 'R3-05 #5: distinct loopback ports must stay separate')
   assert.notEqual(c7EmptyUpB.findingId, c6EmptyUpA.findingId, 'R3-05 #7: same-terminal different-class chains with empty non-generic upstream must stay separate')
 
   const active = filterActiveFindings(storage.runDetail(runId).findings as Finding[]).filter(f => f.status === 'confirmed')
-  assert.equal(active.length, 7, 'all 7 distinct chains must remain active confirmed findings')
+  assert.equal(active.length, 6, 'all 6 distinct roots must remain active confirmed findings')
 })
 
 // ---------------------------------------------------------------------------

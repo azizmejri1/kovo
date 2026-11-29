@@ -9,6 +9,7 @@ import {
   type InlineVerifyFeedback,
   type VerificationTier,
 } from '../../../domain.ts'
+import { isClosedRootViolationStep, stepRootViolationKey, withRootViolationStepTags } from '../../core/dedup/index.ts'
 import { buildBoardDelta, type WarmSpecialistController } from '../../runtime/agent/agent-session.ts'
 import { computeDynamicStepBudget, hardChainStepsCeiling } from '../assignments/exec-dispatch.ts'
 import type { NamedSecret } from '../../redact.ts'
@@ -182,9 +183,51 @@ export class ExecBoardManager {
     return this.frontierPortFor(runId).commit(preview, expectedRevision)
   }
 
-  /** Primitive 2: close a root-violation edge for `runId` once its primary finding is confirmed. */
-  closeRootViolationEdge(runId: string, edgeKey: string, primaryFindingId: string): void {
+  /**
+   * Primitive 2: close a root-violation edge for `runId` once its primary finding is confirmed. With `opts.run`
+   * the closure also reaches live dispatch (`sweepClosedRootViolationSteps`).
+   */
+  closeRootViolationEdge(runId: string, edgeKey: string, primaryFindingId: string, opts: { run?: Run; sourceStepId?: string | null } = {}): void {
     this.frontierPortFor(runId).closeRootViolationEdge(edgeKey, primaryFindingId)
+    if (opts.run) this.sweepClosedRootViolationSteps(opts.run, edgeKey, primaryFindingId, opts.sourceStepId ?? null)
+  }
+
+  /** True when `edgeKey` is closed on `runId`'s live `FrontierPort`. */
+  isRootViolationEdgeClosed(runId: string, edgeKey: string): boolean {
+    return this.frontierPortFor(runId).isRootViolationEdgeClosed(edgeKey)
+  }
+
+  /**
+   * W2-P2 live frontier closure sweep. The confirming step (and its trial siblings) are tagged with the closed
+   * edge key; every step whose key is closed on the live port (`isClosedRootViolationStep`, the same predicate
+   * `dispatchFrontierWave` applies) gets the persisted closed marker, and not-yet-running ones are canceled so a
+   * closed root boundary stops spawning redundant lateral workers. Running steps finish normally; retries copy
+   * the marker and are skipped at dispatch.
+   */
+  private sweepClosedRootViolationSteps(run: Run, edgeKey: string, primaryFindingId: string, sourceStepId: string | null): void {
+    const port = this.frontierPortFor(run.id)
+    const isClosed = (key: string): boolean => port.isRootViolationEdgeClosed(key)
+    const canceledStepIds: string[] = []
+    try {
+      const steps = this.storage.listChainSteps(run.id, run.goalRevision)
+      const source = sourceStepId ? steps.find(step => step.id === sourceStepId) : undefined
+      for (const step of steps) {
+        const lineage = Boolean(source && (step.id === source.id || (source.trialGroupId && step.trialGroupId === source.trialGroupId)))
+        const key = lineage ? edgeKey : stepRootViolationKey(step)
+        if (!key || !isClosedRootViolationStep({ skills: withRootViolationStepTags(step.skills, key, false) }, isClosed)) continue
+        const skills = withRootViolationStepTags(step.skills, key, true)
+        const cancel = step.status === 'pending' || step.status === 'ready'
+        if (!cancel && skills.length === step.skills.length && skills.every((s, i) => s === step.skills[i])) continue
+        this.storage.updateChainStep(step.id, { skills, ...(cancel ? { status: 'canceled' as const } : {}) })
+        if (cancel) canceledStepIds.push(step.id)
+      }
+    } catch (err) {
+      this.storage.event(run.id, 'frontier.root_edge_sweep_failed', `Root-violation edge closure sweep failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 400), { primaryFindingId, sourceStepId })
+      return
+    }
+    this.storage.event(run.id, 'frontier.root_edge_closed', `Closed root-violation edge for finding ${primaryFindingId}; suppressed ${canceledStepIds.length} queued lateral step(s).`, {
+      rootViolationKey: edgeKey, primaryFindingId, sourceStepId, canceledStepIds,
+    })
   }
 
   /**
@@ -205,7 +248,7 @@ export class ExecBoardManager {
     secrets?: readonly NamedSecret[]
   }): BoardMessageRow | null {
     const confirmed = opts.status === 'confirmed' || opts.status === 'static_verified'
-    if (confirmed && opts.rootViolationKey && opts.findingId) this.closeRootViolationEdge(run.id, opts.rootViolationKey, opts.findingId)
+    if (confirmed && opts.rootViolationKey && opts.findingId) this.closeRootViolationEdge(run.id, opts.rootViolationKey, opts.findingId, { run, sourceStepId: opts.refStepId ?? null })
     const key = `${run.id}:${opts.replaySpecId}:${opts.status}:${opts.findingId ?? ''}:${opts.attempt ?? ''}`
     if (this.postedVerdictKeys.has(key)) return null
     this.postedVerdictKeys.add(key)
@@ -461,6 +504,16 @@ export class ExecBoardManager {
       this.wakeHandleByStepId.get(candidate.id) === handle &&
       (candidate.status === 'ready' || candidate.status === 'pending'))
     if (pendingWake) return null
+    // W2-P2: a follow-up on a closed root-violation edge is a redundant lateral worker; otherwise the edge key propagates.
+    const refStep = message.refStepId ? steps.find(candidate => candidate.id === message.refStepId) : undefined
+    const rootViolationKey = refStep ? stepRootViolationKey(refStep) : null
+    if (refStep && isClosedRootViolationStep(refStep, edge => this.isRootViolationEdgeClosed(run.id, edge))) {
+      this.wokenBoardMessageKeys.add(key)
+      this.storage.event(run.id, 'board.wakeup_suppressed', `@${handle} follow-up on board #${message.seq} suppressed: its root-violation edge is already closed.`, {
+        handle, messageSeq: message.seq, refStepId: refStep.id, reason: 'root_violation_edge_closed',
+      })
+      return null
+    }
     const dynamicBudget = Math.max(1, Math.min(hardChainStepsCeiling, run.dynamicStepBudget ?? computeDynamicStepBudget(this.storage, run.id)))
     if (steps.length >= dynamicBudget) return null
 
@@ -474,6 +527,7 @@ export class ExecBoardManager {
       sourceOrigins: origins,
       dependsOnFactIds: message.refFactIds,
       specialistProfile: profile,
+      ...(rootViolationKey ? { skills: withRootViolationStepTags([], rootViolationKey, false) } : {}),
     })
     this.wakeHandleByStepId.set(step.id, handle)
     let runSteps = this.stepIdsByRun.get(run.id)

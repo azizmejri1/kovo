@@ -81,6 +81,8 @@ export interface DedupeCandidate {
   /** Optional root-boundary structure for the `root_violation_quotient` rule (`./root-violation-edge.ts`). */
   rootViolationEdge?: RootViolationEdge | null
   compositeReceipt?: unknown
+  /** Host-resolved persona per composite hop id; anchors the root edge's `sourcePrincipal`. */
+  hopActors?: Readonly<Record<string, string | null>> | null
   vulnClass?: string | null
   terminalOracleFamily?: string | null
 }
@@ -110,6 +112,8 @@ export interface ExistingFindingRef {
   /** Optional root-boundary structure for the `root_violation_quotient` rule (`./root-violation-edge.ts`). */
   rootViolationEdge?: RootViolationEdge | null
   compositeReceipt?: unknown
+  /** Host-resolved persona per composite hop id; anchors the root edge's `sourcePrincipal`. */
+  hopActors?: Readonly<Record<string, string | null>> | null
   vulnClass?: string | null
   terminalOracleFamily?: string | null
 }
@@ -986,12 +990,14 @@ function quotientSubject(ref: DedupeCandidate | ExistingFindingRef): DedupSubjec
     origin: ref.origin, sourceOrigins: ref.sourceOrigins ?? null, method: ref.method ?? null, endpoint: ref.endpoint ?? null,
     findingId: ref.id ?? null, cwe: ref.cwe ?? null, severity: ref.severity, vulnClass: ref.vulnClass ?? null,
     terminalOracleFamily: ref.terminalOracleFamily ?? null, compositeReceipt: ref.compositeReceipt, rootViolationEdge: ref.rootViolationEdge ?? null,
+    hopActors: ref.hopActors ?? null,
   }
 }
 
 /**
  * Shared-root quotient (W2-P2): the first active existing finding (precedence order) whose lateral terminal
- * differs but whose `RootViolationEdge` is equivalent. Only subjects that carry root-boundary structure qualify.
+ * differs but whose host-anchored `RootViolationEdge` is equivalent (`rootViolationQuotient`, which enforces
+ * `isAnchoredRootEdge`). Only subjects that carry root-boundary structure qualify.
  */
 function findRootViolationQuotientDuplicate(
   candidate: DedupeCandidate,
