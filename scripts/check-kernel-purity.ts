@@ -205,9 +205,49 @@ function innerScopeNames(scope: ts.Node): Set<string> {
   return out
 }
 
+const OBJECT_MUTATORS: ReadonlySet<string> = new Set(['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'])
+const REFLECT_MUTATORS: ReadonlySet<string> = new Set(['set', 'deleteProperty', 'defineProperty', 'setPrototypeOf'])
+const PROMISE_STATIC_METHODS: ReadonlySet<string> = new Set(['resolve', 'reject', 'all', 'race', 'allSettled', 'any', 'withResolvers'])
+
+function getRootObjectName(expr: ts.Expression): string | null {
+  const e = unwrapExpression(expr)
+  if (ts.isIdentifier(e)) return e.text
+  if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === 'globalThis') {
+    return e.name.text
+  }
+  return null
+}
+
+function getMemberName(node: ts.PropertyAccessExpression | ts.ElementAccessExpression): string | null {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text
+  const arg = unwrapExpression(node.argumentExpression)
+  if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) return arg.text
+  return null
+}
+
+function hasNestedMutableCollection(expr: ts.Expression): boolean {
+  let found = false
+  const walk = (n: ts.Node): void => {
+    if (found) return
+    if (ts.isFunctionLike(n) || ts.isClassLike(n)) return
+    if (ts.isExpression(n) && collectionKind(n) === 'new-collection' && !isFrozenCall(n)) {
+      found = true
+      return
+    }
+    ts.forEachChild(n, walk)
+  }
+  walk(expr)
+  return found
+}
+
+function getParseDiagnostics(sf: ts.SourceFile): readonly ts.Diagnostic[] {
+  return (sf as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? []
+}
+
 /**
  * Module-scope identifiers mutated anywhere in the file (`x.push(..)`, `x.set(..)`, `x[k] = v`,
- * `x.p += 1`, `delete x.p`, `x.p++`), ignoring mutations of inner-scope locals that shadow them.
+ * `x.p += 1`, `delete x.p`, `x.p++`, `Object.assign(x, ...)`, `Reflect.set(x, ...)`), ignoring
+ * mutations of inner-scope locals that shadow them.
  */
 function collectMutatedModuleIdentifiers(sf: ts.SourceFile): Set<string> {
   const out = new Set<string>()
@@ -226,8 +266,22 @@ function collectMutatedModuleIdentifiers(sf: ts.SourceFile): Set<string> {
     if (ts.isIdentifier(cur) && !isShadowed(cur)) out.add(cur.text)
   }
   const visit = (n: ts.Node): void => {
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && MUTATING_METHODS.has(n.expression.name.text)) {
-      record(n.expression.expression)
+    if (ts.isCallExpression(n)) {
+      if (ts.isPropertyAccessExpression(n.expression) && MUTATING_METHODS.has(n.expression.name.text)) {
+        record(n.expression.expression)
+      }
+      if ((ts.isPropertyAccessExpression(n.expression) || ts.isElementAccessExpression(n.expression)) && n.arguments.length >= 1) {
+        const root = getRootObjectName(n.expression.expression)
+        const prop = getMemberName(n.expression)
+        const firstArg = n.arguments[0]!
+        if (
+          !ts.isSpreadElement(firstArg) &&
+          ((root === 'Object' && prop !== null && OBJECT_MUTATORS.has(prop)) ||
+            (root === 'Reflect' && prop !== null && REFLECT_MUTATORS.has(prop)))
+        ) {
+          record(firstArg)
+        }
+      }
     } else if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
       const left = unwrapExpression(n.left)
       if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) record(left)
@@ -304,7 +358,17 @@ export function scanKernelFilePurity(
           add('module-level-mutable-state', decl, `module-level ${stmt.declarationList.flags & ts.NodeFlags.Let ? 'let' : 'var'} "${name}"`)
           continue
         }
-        if (!ts.isIdentifier(decl.name)) continue
+        if (!ts.isIdentifier(decl.name)) {
+          const boundNames = new Set<string>()
+          bindingNameList(decl.name, boundNames)
+          const mutatedBound = [...boundNames].find(n => mutated.has(n))
+          if (mutatedBound) {
+            add('module-level-mutable-state', decl, `destructured module-level binding "${mutatedBound}" is mutated`)
+          } else if (decl.initializer && hasNestedMutableCollection(decl.initializer)) {
+            add('module-level-mutable-state', decl, `destructured module-level mutable collection "${name}"`)
+          }
+          continue
+        }
         const kind = collectionKind(decl.initializer)
         if (mutated.has(name)) {
           add('module-level-mutable-state', decl, `module-level binding "${name}" is mutated (${kind ?? 'value'})`)
@@ -321,8 +385,16 @@ export function scanKernelFilePurity(
       add('module-level-mutable-state', stmt, `module-init side effect (${ts.SyntaxKind[stmt.kind]})`)
     } else if (ts.isClassDeclaration(stmt)) {
       for (const member of stmt.members) {
-        if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword) && !hasModifier(member, ts.SyntaxKind.ReadonlyKeyword)) {
-          add('module-level-mutable-state', member, `mutable static class field "${member.name.getText(sf)}"`)
+        if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
+          if (!hasModifier(member, ts.SyntaxKind.ReadonlyKeyword)) {
+            add('module-level-mutable-state', member, `mutable static class field "${member.name.getText(sf)}"`)
+          } else if (
+            collectionKind(member.initializer) === 'new-collection' &&
+            !(member.type && ts.isTypeReferenceNode(member.type) && READONLY_TYPE_RE.test(ts.isIdentifier(member.type.typeName) ? member.type.typeName.text : member.type.typeName.right.text)) &&
+            !(member.initializer && isFrozenCall(member.initializer))
+          ) {
+            add('module-level-mutable-state', member, `mutable static readonly collection "${member.name.getText(sf)}"`)
+          }
         } else if (ts.isClassStaticBlockDeclaration(member)) {
           add('module-level-mutable-state', member, 'static initialization block (module-init side effect)')
         }
@@ -330,21 +402,46 @@ export function scanKernelFilePurity(
     }
   }
 
-  // Nondeterminism, dynamic imports/requires, async.
+  // Nondeterminism, dynamic imports/requires/getBuiltinModule, async.
   const asyncCategory: PurityCategory = role === 'runner' ? 'async-in-runner' : 'async-in-verdict-core'
-  const visit = (n: ts.Node): void => {
-    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
-      const obj = n.expression.text
-      const prop = n.name.text
-      if ((obj === 'Date' && prop === 'now') || (obj === 'Math' && prop === 'random') || (obj === 'performance' && prop === 'now') ||
-        (obj === 'process' && prop === 'env')) {
+  const visit = (n: ts.Node, inCountedAsyncFn: boolean): void => {
+    if (ts.isPropertyAccessExpression(n) || ts.isElementAccessExpression(n)) {
+      const obj = getRootObjectName(n.expression)
+      const prop = getMemberName(n)
+      if (
+        (obj === 'Date' && prop === 'now') ||
+        (obj === 'Math' && prop === 'random') ||
+        (obj === 'performance' && prop === 'now') ||
+        (obj === 'process' && prop === 'env')
+      ) {
         add('nondeterministic-call', n, `${obj}.${prop}`)
       }
-    } else if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'Date' && (n.arguments?.length ?? 0) === 0) {
-      add('nondeterministic-call', n, 'new Date() (wall clock)')
+    } else if (ts.isNewExpression(n)) {
+      const ctor = getRootObjectName(n.expression)
+      if (ctor === 'Date' && (n.arguments?.length ?? 0) === 0) {
+        add('nondeterministic-call', n, 'new Date() (wall clock)')
+      } else if (ctor === 'Promise' && !inCountedAsyncFn) {
+        add(asyncCategory, n, 'implicit new Promise() outside async/Promise-typed function')
+      }
     } else if (ts.isCallExpression(n)) {
-      if (ts.isIdentifier(n.expression) && n.expression.text === 'Date' && n.arguments.length === 0) {
+      if (getRootObjectName(n.expression) === 'Date' && n.arguments.length === 0) {
         add('nondeterministic-call', n, 'Date() (wall clock)')
+      }
+      if (ts.isPropertyAccessExpression(n.expression) || ts.isElementAccessExpression(n.expression)) {
+        const obj = getRootObjectName(n.expression.expression)
+        const prop = getMemberName(n.expression)
+        if (obj === 'process' && prop === 'getBuiltinModule') {
+          const arg = n.arguments[0]
+          if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+            if (!ALLOWED_VALUE_PACKAGES.has(arg.text)) {
+              add('disallowed-node-import', n, `process.getBuiltinModule("${arg.text}") (only node:crypto is allowed in the kernel)`)
+            }
+          } else {
+            add('disallowed-node-import', n, 'process.getBuiltinModule() with non-literal specifier')
+          }
+        } else if (obj === 'Promise' && prop !== null && PROMISE_STATIC_METHODS.has(prop) && !inCountedAsyncFn) {
+          add(asyncCategory, n, `implicit Promise.${prop}() outside async/Promise-typed function`)
+        }
       }
       const isDynamicImport = n.expression.kind === ts.SyntaxKind.ImportKeyword
       const isRequire = ts.isIdentifier(n.expression) && n.expression.text === 'require'
@@ -357,12 +454,14 @@ export function scanKernelFilePurity(
         }
       }
     }
+    let nextInCountedAsync = inCountedAsyncFn
     if (ts.isFunctionLike(n) && !ts.isFunctionTypeNode(n) && !ts.isConstructorTypeNode(n) && !ts.isMethodSignature(n) &&
       !ts.isCallSignatureDeclaration(n) && !ts.isConstructSignatureDeclaration(n) && !ts.isIndexSignatureDeclaration(n)) {
       const fn = n as ts.SignatureDeclaration
       const isAsync = hasModifier(fn, ts.SyntaxKind.AsyncKeyword)
       const isDeclaredOnly = (ts.isFunctionDeclaration(fn) || ts.isMethodDeclaration(fn)) && !fn.body
       if (!isDeclaredOnly && (isAsync || typeMentionsPromise(fn.type))) {
+        nextInCountedAsync = true
         const name = fn.name && (ts.isIdentifier(fn.name) || ts.isStringLiteral(fn.name) || ts.isPrivateIdentifier(fn.name))
           ? fn.name.text
           : ts.isVariableDeclaration(fn.parent) && ts.isIdentifier(fn.parent.name)
@@ -371,11 +470,13 @@ export function scanKernelFilePurity(
               ? fn.parent.name.text
               : '<anonymous>'
         add(asyncCategory, fn, `${isAsync ? 'async' : 'Promise-returning'} function ${name}`)
+      } else if (!isDeclaredOnly) {
+        nextInCountedAsync = false
       }
     }
-    ts.forEachChild(n, visit)
+    ts.forEachChild(n, child => visit(child, nextInCountedAsync))
   }
-  visit(sf)
+  visit(sf, false)
   return out
 }
 
@@ -488,7 +589,13 @@ export function runKernelPurity(opts: RunKernelPurityOptions = {}): PurityReport
     if (override === undefined && !existsSync(abs)) {
       return { ...base, kernelFileCount: kernelFiles.size, roles, error: `kernel-purity: FAIL-CLOSED: manifest file ${file} does not exist` }
     }
-    violations.push(...scanKernelFilePurity(file, override ?? readFileSync(abs, 'utf8'), kernelFiles, roles[file]))
+    const source = override ?? readFileSync(abs, 'utf8')
+    const checkSf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, false, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+    const parseDiags = getParseDiagnostics(checkSf)
+    if (parseDiags.length > 0) {
+      return { ...base, kernelFileCount: kernelFiles.size, roles, error: `kernel-purity: FAIL-CLOSED: ${file} failed TypeScript parse (${parseDiags.length} diagnostic(s))` }
+    }
+    violations.push(...scanKernelFilePurity(file, source, kernelFiles, roles[file]))
   }
   const { counts, totals, total } = countViolations(violations)
   const report: PurityReport = { ...base, kernelFileCount: kernelFiles.size, roles, violations, counts, totals, total }

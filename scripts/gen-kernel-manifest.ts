@@ -562,7 +562,13 @@ export function loadKernelManifestStrict(
   if (existsSync(own)) {
     return { manifestPath: own, origin: 'root', files: readManifestFileStrict(own) }
   }
-  const isKovoCheckout = existsSync(join(absRoot, 'scripts', 'gen-kernel-manifest.ts'))
+  const isKovoCheckout =
+    existsSync(join(absRoot, 'scripts', 'gen-kernel-manifest.ts')) ||
+    existsSync(join(absRoot, 'scripts', 'check-kernel-review.ts')) ||
+    existsSync(join(absRoot, 'scripts', 'check-contract-change.ts')) ||
+    existsSync(join(absRoot, 'scripts', 'worker-gate.sh')) ||
+    existsSync(join(absRoot, 'package.json')) ||
+    existsSync(join(absRoot, 'AGENTS.md'))
   if (absRoot !== REPO_ROOT && !isKovoCheckout) {
     const tooling = join(REPO_ROOT, KERNEL_MANIFEST_REL_PATH)
     return { manifestPath: tooling, origin: 'tooling', files: readManifestFileStrict(tooling) }
@@ -708,14 +714,13 @@ export interface VerdictTripwireResult {
 
 const VERDICT_TYPE_NAME_RE = /Verdict$/
 /**
- * Sound text prefilter: every tripwire rule needs one of these in the file — a `confirmed: true`
- * property (whitespace/comments allowed around the colon), a `*Verdict` type name, or a
- * `KERNEL_EXPORT_RE` name — so files without any of them are skipped before parsing.
+ * Sound text prefilter: every tripwire rule needs one of these in the file — a `confirmed`
+ * identifier/property (catching `{ confirmed: true }`, `{ confirmed: Boolean(1) }`, `{ confirmed }`
+ * shorthand, computed `['confirmed']`, etc.), a `*Verdict` type name, or a `KERNEL_EXPORT_RE` name
+ * — so files without any of them are skipped before parsing.
  */
-const TRIPWIRE_TRIVIA = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*\n)*`
-const TRIPWIRE_PREFILTER_RE = new RegExp(
-  String.raw`\bconfirmed['"]?${TRIPWIRE_TRIVIA}:${TRIPWIRE_TRIVIA}true\b|Verdict|assess[A-Z]|verify[A-Za-z0-9_]*Receipt|evaluate[A-Za-z0-9_]*Oracle|evaluateClaims|handleProve[A-Z]`,
-)
+const TRIPWIRE_PREFILTER_RE =
+  /\bconfirmed\b|Verdict|assess[A-Z]|verify[A-Za-z0-9_]*Receipt|evaluate[A-Za-z0-9_]*Oracle|evaluateClaims|handleProve[A-Z]/
 const TRIPWIRE_SOURCE_RE = /\.(?:ts|tsx|mts|cts)$/
 const TRIPWIRE_SKIP_RE = /(?:\.test|\.spec)\.[^./\\]+$|\.d\.ts$/
 
@@ -756,14 +761,139 @@ function tripwireContext(node: ts.Node, includeSelf: boolean): string {
   return names.reverse().join('>') || '<module>'
 }
 
-function typeReferencesVerdict(typeNode: ts.TypeNode | undefined): boolean {
+function unwrapTripwireExpr(expr: ts.Expression): ts.Expression {
+  let cur = expr
+  while (
+    ts.isParenthesizedExpression(cur) ||
+    ts.isAsExpression(cur) ||
+    ts.isSatisfiesExpression(cur) ||
+    ts.isTypeAssertionExpression(cur) ||
+    ts.isNonNullExpression(cur)
+  ) {
+    cur = cur.expression
+  }
+  return cur
+}
+
+function evalConstantTruthy(expr: ts.Expression): boolean | null {
+  const e = unwrapTripwireExpr(expr)
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true
+  if (e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword) return false
+  if (ts.isIdentifier(e) && e.text === 'undefined') return false
+  if (ts.isNumericLiteral(e)) {
+    const n = Number(e.text)
+    return Number.isNaN(n) ? null : n !== 0
+  }
+  if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text.length > 0
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = evalConstantTruthy(e.operand)
+    return inner === null ? null : !inner
+  }
+  if (
+    ts.isCallExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    e.expression.text === 'Boolean' &&
+    e.arguments.length === 1
+  ) {
+    const arg = e.arguments[0]!
+    if (!ts.isSpreadElement(arg)) return evalConstantTruthy(arg)
+  }
+  return null
+}
+
+/** True only for statically-constant boolean `true` expressions (`true`, `!0`, `!false`, `!!1`, `Boolean(1)`, etc.), NOT string/number map entries like `{ confirmed: 'Confirmed by replay' }`. */
+function isConstantBooleanTrue(expr: ts.Expression): boolean {
+  const e = unwrapTripwireExpr(expr)
+  if (e.kind === ts.SyntaxKind.TrueKeyword) return true
+  if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+    return evalConstantTruthy(e.operand) === false
+  }
+  if (
+    ts.isCallExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    e.expression.text === 'Boolean' &&
+    e.arguments.length === 1
+  ) {
+    const arg = e.arguments[0]!
+    return !ts.isSpreadElement(arg) && evalConstantTruthy(arg) === true
+  }
+  return false
+}
+
+function isConfirmedPropertyName(name: ts.PropertyName): boolean {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+    return name.text === 'confirmed'
+  }
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrapTripwireExpr(name.expression)
+    return (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) && inner.text === 'confirmed'
+  }
+  return false
+}
+
+function isShorthandConfirmedConstTrue(node: ts.ShorthandPropertyAssignment): boolean {
+  if (node.name.text !== 'confirmed') return false
+  const pos = node.getStart()
+  let cur: ts.Node | undefined = node.parent
+  while (cur) {
+    if (ts.isFunctionLike(cur)) {
+      for (const prm of cur.parameters) {
+        if (ts.isIdentifier(prm.name) && prm.name.text === 'confirmed') return false
+      }
+    }
+    if (ts.isBlock(cur) || ts.isSourceFile(cur) || ts.isModuleBlock(cur) || ts.isCaseClause(cur) || ts.isDefaultClause(cur)) {
+      let found: 'true' | 'other' | null = null
+      for (const stmt of cur.statements) {
+        if (stmt.getStart() >= pos) break
+        if (!ts.isVariableStatement(stmt)) continue
+        for (const decl of stmt.declarationList.declarations) {
+          if (!ts.isIdentifier(decl.name) || decl.name.text !== 'confirmed') continue
+          found = decl.initializer && isConstantBooleanTrue(decl.initializer) ? 'true' : 'other'
+        }
+      }
+      if (found === 'true') return true
+      if (found === 'other') return false
+    }
+    cur = cur.parent
+  }
+  return false
+}
+
+function collectVerdictTypeAliases(sf: ts.SourceFile): Set<string> {
+  const aliases = new Set<string>()
+  const typeAliasDecls: ts.TypeAliasDeclaration[] = []
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && stmt.importClause?.namedBindings && ts.isNamedImports(stmt.importClause.namedBindings)) {
+      for (const el of stmt.importClause.namedBindings.elements) {
+        const imported = (el.propertyName ?? el.name).text
+        if (VERDICT_TYPE_NAME_RE.test(imported)) aliases.add(el.name.text)
+      }
+    } else if (ts.isTypeAliasDeclaration(stmt)) {
+      typeAliasDecls.push(stmt)
+    }
+  }
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const decl of typeAliasDecls) {
+      if (aliases.has(decl.name.text)) continue
+      if (typeReferencesVerdict(decl.type, aliases)) {
+        aliases.add(decl.name.text)
+        changed = true
+      }
+    }
+  }
+  return aliases
+}
+
+function typeReferencesVerdict(typeNode: ts.TypeNode | undefined, verdictAliases?: ReadonlySet<string>): boolean {
   if (!typeNode) return false
   let hit = false
   const visit = (n: ts.Node): void => {
     if (hit) return
     if (ts.isTypeReferenceNode(n)) {
       const name = ts.isIdentifier(n.typeName) ? n.typeName.text : n.typeName.right.text
-      if (VERDICT_TYPE_NAME_RE.test(name)) { hit = true; return }
+      if (VERDICT_TYPE_NAME_RE.test(name) || verdictAliases?.has(name)) { hit = true; return }
     } else if (ts.isImportTypeNode(n) && n.qualifier) {
       const name = ts.isIdentifier(n.qualifier) ? n.qualifier.text : n.qualifier.right.text
       if (VERDICT_TYPE_NAME_RE.test(name)) { hit = true; return }
@@ -791,6 +921,7 @@ export function scanSourceForVerdictTripwires(rel: string, sourceText: string): 
   const push = (rule: VerdictTripwireRule, node: ts.Node, context: string): void => {
     hits.push({ file: rel, rule, context, line: lineOf(node) })
   }
+  const verdictAliases = collectVerdictTypeAliases(sf)
 
   // Local export lists (`export { foo, bar as assessX }`) mark local functions/names as exported.
   const exportedLocals = new Map<string, string[]>()
@@ -818,7 +949,7 @@ export function scanSourceForVerdictTripwires(rel: string, sourceText: string): 
       const names = exported ? [stmt.name.text] : (exportedLocals.get(stmt.name.text) ?? [])
       if (isExp) {
         for (const n of names) if (KERNEL_EXPORT_RE.test(n)) push('kernel-export-name', stmt, n)
-        if (typeReferencesVerdict(stmt.type)) push('verdict-return-type', stmt, stmt.name.text)
+        if (typeReferencesVerdict(stmt.type, verdictAliases)) push('verdict-return-type', stmt, stmt.name.text)
       }
     } else if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
@@ -829,7 +960,12 @@ export function scanSourceForVerdictTripwires(rel: string, sourceText: string): 
         const names = exported ? [local] : (exportedLocals.get(local) ?? [])
         for (const n of names) if (KERNEL_EXPORT_RE.test(n)) push('kernel-export-name', decl, n)
         const annotated = decl.type && ts.isFunctionTypeNode(decl.type) ? decl.type.type : undefined
-        if (typeReferencesVerdict(functionLikeReturnType(decl.initializer)) || typeReferencesVerdict(annotated)) {
+        const aliasReturnType = decl.type && !annotated && ts.isTypeReferenceNode(decl.type) ? decl.type : undefined
+        if (
+          typeReferencesVerdict(functionLikeReturnType(decl.initializer), verdictAliases) ||
+          typeReferencesVerdict(annotated, verdictAliases) ||
+          (aliasReturnType && verdictAliases.has(ts.isIdentifier(aliasReturnType.typeName) ? aliasReturnType.typeName.text : aliasReturnType.typeName.right.text))
+        ) {
           push('verdict-return-type', decl, local)
         }
       }
@@ -841,25 +977,30 @@ export function scanSourceForVerdictTripwires(rel: string, sourceText: string): 
         const mods = ts.canHaveModifiers(member) ? ts.getModifiers(member) : undefined
         const hidden = mods?.some(m => m.kind === ts.SyntaxKind.PrivateKeyword || m.kind === ts.SyntaxKind.ProtectedKeyword) ?? false
         if (hidden || (member.name && ts.isPrivateIdentifier(member.name))) continue
-        if (ts.isMethodDeclaration(member) && typeReferencesVerdict(member.type)) {
+        if (ts.isMethodDeclaration(member) && typeReferencesVerdict(member.type, verdictAliases)) {
           push('verdict-return-type', member, tripwireContext(member, true))
-        } else if (ts.isPropertyDeclaration(member) && typeReferencesVerdict(functionLikeReturnType(member.initializer))) {
+        } else if (ts.isPropertyDeclaration(member) && typeReferencesVerdict(functionLikeReturnType(member.initializer), verdictAliases)) {
           push('verdict-return-type', member, tripwireContext(member, true))
         }
       }
-    } else if (ts.isExportAssignment(stmt) && typeReferencesVerdict(functionLikeReturnType(stmt.expression))) {
+    } else if (ts.isExportAssignment(stmt) && typeReferencesVerdict(functionLikeReturnType(stmt.expression), verdictAliases)) {
       push('verdict-return-type', stmt, 'default')
     }
   }
 
-  // Rule 2: `{ confirmed: true }` object literal anywhere in the file.
+  // Rule 2: `{ confirmed: <constant-truthy> }` / `{ ['confirmed']: true }` / `{ confirmed }` (bound to constant true) anywhere in the file.
   const visit = (n: ts.Node): void => {
     if (
       ts.isPropertyAssignment(n) &&
       ts.isObjectLiteralExpression(n.parent) &&
-      (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name) || ts.isNoSubstitutionTemplateLiteral(n.name)) &&
-      n.name.text === 'confirmed' &&
-      n.initializer.kind === ts.SyntaxKind.TrueKeyword
+      isConfirmedPropertyName(n.name) &&
+      isConstantBooleanTrue(n.initializer)
+    ) {
+      push('confirmed-true-literal', n, tripwireContext(n, false))
+    } else if (
+      ts.isShorthandPropertyAssignment(n) &&
+      ts.isObjectLiteralExpression(n.parent) &&
+      isShorthandConfirmedConstTrue(n)
     ) {
       push('confirmed-true-literal', n, tripwireContext(n, false))
     }

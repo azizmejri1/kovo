@@ -40,7 +40,7 @@ import {
   verifyKernelMoveGit,
 } from './lib/kernel-move-ast.ts'
 import type { KernelMoveFilePair, KernelMoveResult } from './lib/kernel-move-ast.ts'
-import { KernelManifestError, loadKernelManifestStrict } from './gen-kernel-manifest.ts'
+import { KernelManifestError, loadKernelManifestStrict, readKernelManifestAtGitRef } from './gen-kernel-manifest.ts'
 
 export type ContractChangeKind = 'tunable_constant_change' | 'gate_assert_literal_change'
 
@@ -732,8 +732,15 @@ function evaluateSingleDiffParityGate(opts: SingleDiffParityGateOptions): Commit
 
 function evaluateSingleDiffParityGateCore(opts: SingleDiffParityGateOptions): CommitParityEvalResult {
   const parsedFiles = parseUnifiedDiff(opts.diffText)
+  const headManifest = opts.headKernelFiles ?? loadKernelManifestFiles(opts.rootDir)
+  const baseManifest = opts.baseKernelFiles ?? (opts.baseRef ? readKernelManifestAtGitRef(opts.rootDir, opts.baseRef) : null)
+  const protectedKernelFiles = baseManifest ? new Set([...headManifest, ...baseManifest]) : headManifest
   const kernelFilesTouched = [
-    ...new Set(parsedFiles.map(f => normalizeRel(f.file)).filter(f => isConfirmationKernelFile(f, opts.rootDir))),
+    ...new Set(
+      parsedFiles
+        .map(f => normalizeRel(f.file))
+        .filter(f => !/(?:\.test|\.spec)\.[^./]+$/i.test(f) && protectedKernelFiles.has(f)),
+    ),
   ].sort()
   const nonDeletedCorpusEntries = parsedFiles.filter(f => !f.deleted && isParityCorpusFile(f.file))
   const corpusFilesTouched = [...new Set(nonDeletedCorpusEntries.map(f => normalizeRel(f.file)))].sort()
@@ -1388,7 +1395,7 @@ function readSingleCommitDiffAndMsg(
   const diffRes = runGit(rootDir, [
     '-c', 'diff.mnemonicPrefix=false',
     '-c', 'diff.noprefix=false',
-    'diff-tree', '--no-commit-id', '-p', '-r', '--root', '--no-ext-diff', '--unified=3', sha,
+    'diff-tree', '--no-commit-id', '-p', '-r', '--root', '--no-ext-diff', '--no-renames', '--unified=3', sha,
   ])
   const msgRes = commitMessageOverride != null
     ? { ok: true, stdout: commitMessageOverride }

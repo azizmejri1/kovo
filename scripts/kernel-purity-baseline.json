@@ -7,9 +7,9 @@
     "module-level-mutable-state": 120,
     "nondeterministic-call": 60,
     "async-in-verdict-core": 0,
-    "async-in-runner": 91
+    "async-in-runner": 92
   },
-  "total": 354,
+  "total": 355,
   "files": {
     "src/server/agent-script-proof.ts": {
       "disallowed-node-import": 2,
@@ -43,7 +43,7 @@
     "src/server/floor-recipes.ts": {
       "module-level-mutable-state": 3,
       "nondeterministic-call": 6,
-      "async-in-runner": 27
+      "async-in-runner": 28
     },
     "src/server/host-fact-log.ts": {
       "external-value-import": 1,

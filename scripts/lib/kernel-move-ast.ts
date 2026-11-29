@@ -70,6 +70,7 @@ export type KernelMoveViolationKind =
   | 'declaration_added'
   | 'export_retargeted'
   | 'effect_reordered'
+  | 'new_value_import'
   | 'demotion'
 
 export interface KernelMoveViolation {
@@ -116,8 +117,17 @@ export interface VerifyKernelMoveAstOptions {
 }
 
 const TS_FILE_RE = /\.(?:ts|tsx|mts|cts)$/i
+const JS_FILE_RE = /\.(?:js|jsx|mjs|cjs)$/i
 const TS_EXT_RE = /\.(?:d\.ts|ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i
 const TEST_FILE_RE = /(?:\.test|\.spec)\.[^./]+$/i
+
+function isUnsupportedExecutableJsFile(rel: string): boolean {
+  const norm = rel.replace(/\\/g, '/')
+  if (!JS_FILE_RE.test(norm)) return false
+  if (TEST_FILE_RE.test(norm)) return false
+  if (norm.startsWith('tests/') || norm.startsWith('scripts/')) return false
+  return true
+}
 
 /**
  * Files whose top-level declarations form the move multiset: TS sources outside `tests/` and
@@ -194,12 +204,13 @@ function statementDeclaredNames(stmt: ts.Statement): string[] {
 
 function serializeNode(node: ts.Node, unitRoot: ts.Node): string {
   if (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) return `I:${node.text}`
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return `S:${JSON.stringify(node.text)}`
+  if (ts.isStringLiteral(node)) return `S:${JSON.stringify(node.text)}`
+  if (ts.isNoSubstitutionTemplateLiteral(node)) return `T:${JSON.stringify(node.rawText ?? node.text)}`
   if (ts.isNumericLiteral(node)) return `N:${node.text}`
   if (ts.isBigIntLiteral(node)) return `B:${node.text}`
   if (ts.isRegularExpressionLiteral(node)) return `R:${node.text}`
   if (ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
-    return `${ts.SyntaxKind[node.kind]}:${JSON.stringify(node.text)}`
+    return `${ts.SyntaxKind[node.kind]}:${JSON.stringify(node.rawText ?? node.text)}`
   }
   if (ts.isJsxText(node)) return node.containsOnlyTriviaWhiteSpaces ? 'JsxWs' : `J:${JSON.stringify(node.text.trim())}`
 
@@ -340,14 +351,150 @@ function isShadowedLocally(id: ts.Identifier, unitRoot: ts.Node): boolean {
   return false
 }
 
-function collectFreeReferences(unitRoot: ts.Node): Set<string> {
-  const out = new Set<string>()
+interface CollectedFreeRefs {
+  freeRefs: Set<string>
+  nsMemberRefs: Map<string, Set<string>>
+  nsDynamicRefs: Set<string>
+}
+
+function collectFreeReferences(unitRoot: ts.Node): CollectedFreeRefs {
+  const freeRefs = new Set<string>()
+  const nsMemberRefs = new Map<string, Set<string>>()
+  const nsDynamicRefs = new Set<string>()
   const visit = (n: ts.Node): void => {
-    if (ts.isIdentifier(n) && isReferencePosition(n) && !isShadowedLocally(n, unitRoot)) out.add(n.text)
+    if (ts.isIdentifier(n) && isReferencePosition(n) && !isShadowedLocally(n, unitRoot)) {
+      freeRefs.add(n.text)
+      const p = n.parent
+      if (p && ts.isPropertyAccessExpression(p) && p.expression === n) {
+        let props = nsMemberRefs.get(n.text)
+        if (!props) {
+          props = new Set()
+          nsMemberRefs.set(n.text, props)
+        }
+        props.add(p.name.text)
+      } else if (p && ts.isQualifiedName(p) && p.left === n) {
+        let props = nsMemberRefs.get(n.text)
+        if (!props) {
+          props = new Set()
+          nsMemberRefs.set(n.text, props)
+        }
+        props.add(p.right.text)
+      } else {
+        nsDynamicRefs.add(n.text)
+      }
+    }
     ts.forEachChild(n, visit)
   }
   visit(unitRoot)
-  return out
+  return { freeRefs, nsMemberRefs, nsDynamicRefs }
+}
+
+// ---------------------------------------------------------------------------
+// Syntactically pure initializer check (module-init side-effect guard)
+// ---------------------------------------------------------------------------
+
+const PURE_NEW_CTORS = new Set(['RegExp', 'Set', 'Map', 'WeakSet', 'WeakMap'])
+
+function isPureExpression(expr: ts.Expression): boolean {
+  if (
+    ts.isStringLiteral(expr) ||
+    ts.isNoSubstitutionTemplateLiteral(expr) ||
+    ts.isNumericLiteral(expr) ||
+    ts.isBigIntLiteral(expr) ||
+    ts.isRegularExpressionLiteral(expr) ||
+    expr.kind === ts.SyntaxKind.TrueKeyword ||
+    expr.kind === ts.SyntaxKind.FalseKeyword ||
+    expr.kind === ts.SyntaxKind.NullKeyword ||
+    ts.isIdentifier(expr)
+  ) {
+    return true
+  }
+  if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return true
+  if (ts.isClassExpression(expr)) return !classHasStaticInitEffect(expr)
+  if (
+    ts.isParenthesizedExpression(expr) ||
+    ts.isAsExpression(expr) ||
+    ts.isSatisfiesExpression(expr) ||
+    ts.isTypeAssertionExpression(expr) ||
+    ts.isNonNullExpression(expr)
+  ) {
+    return isPureExpression(expr.expression)
+  }
+  if (ts.isPrefixUnaryExpression(expr)) {
+    if (expr.operator === ts.SyntaxKind.PlusPlusToken || expr.operator === ts.SyntaxKind.MinusMinusToken) return false
+    return isPureExpression(expr.operand)
+  }
+  if (ts.isTypeOfExpression(expr) || ts.isVoidExpression(expr)) {
+    return isPureExpression(expr.expression)
+  }
+  if (ts.isBinaryExpression(expr)) {
+    const op = expr.operatorToken.kind
+    if (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment) return false
+    return isPureExpression(expr.left) && isPureExpression(expr.right)
+  }
+  if (ts.isConditionalExpression(expr)) {
+    return isPureExpression(expr.condition) && isPureExpression(expr.whenTrue) && isPureExpression(expr.whenFalse)
+  }
+  if (ts.isTemplateExpression(expr)) {
+    return expr.templateSpans.every(sp => isPureExpression(sp.expression))
+  }
+  if (ts.isArrayLiteralExpression(expr)) {
+    return expr.elements.every(el => {
+      if (ts.isOmittedExpression(el)) return true
+      if (ts.isSpreadElement(el)) return isPureExpression(el.expression)
+      return isPureExpression(el)
+    })
+  }
+  if (ts.isObjectLiteralExpression(expr)) {
+    return expr.properties.every(prop => {
+      if (ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
+        return true
+      }
+      if (ts.isSpreadAssignment(prop)) return isPureExpression(prop.expression)
+      if (ts.isPropertyAssignment(prop)) {
+        const keyOk = !ts.isComputedPropertyName(prop.name) || isPureExpression(prop.name.expression)
+        return keyOk && isPureExpression(prop.initializer)
+      }
+      return false
+    })
+  }
+  if (ts.isNewExpression(expr)) {
+    if (!ts.isIdentifier(expr.expression) || !PURE_NEW_CTORS.has(expr.expression.text)) return false
+    return (expr.arguments ?? []).every(arg => (ts.isSpreadElement(arg) ? isPureExpression(arg.expression) : isPureExpression(arg)))
+  }
+  if (ts.isCallExpression(expr)) {
+    if (
+      ts.isPropertyAccessExpression(expr.expression) &&
+      ts.isIdentifier(expr.expression.expression) &&
+      expr.expression.expression.text === 'Object' &&
+      expr.expression.name.text === 'freeze'
+    ) {
+      return expr.arguments.every(arg => (ts.isSpreadElement(arg) ? isPureExpression(arg.expression) : isPureExpression(arg)))
+    }
+    return false
+  }
+  return false
+}
+
+function classHasStaticInitEffect(cls: ts.ClassLikeDeclaration): boolean {
+  for (const member of cls.members) {
+    if (ts.isClassStaticBlockDeclaration(member)) return true
+    if (ts.isPropertyDeclaration(member) && hasModifier(member, ts.SyntaxKind.StaticKeyword) && member.initializer) {
+      if (!isPureExpression(member.initializer)) return true
+    }
+  }
+  return false
+}
+
+function isEffectfulUnit(u: Unit): boolean {
+  if (u.kind === 'statement' || u.kind === 'side-effect-import') return true
+  if (u.kind === 'variable' && ts.isVariableStatement(u.node)) {
+    return u.node.declarationList.declarations.some(d => d.initializer !== undefined && !isPureExpression(d.initializer))
+  }
+  if (u.kind === 'class' && ts.isClassDeclaration(u.node)) {
+    return classHasStaticInitEffect(u.node)
+  }
+  return false
 }
 
 // ---------------------------------------------------------------------------
@@ -355,9 +502,17 @@ function collectFreeReferences(unitRoot: ts.Node): Set<string> {
 // ---------------------------------------------------------------------------
 
 type ModuleBinding =
-  | { kind: 'decl'; unit: Unit }
+  | { kind: 'decl'; units: Unit[] }
   | { kind: 'import'; spec: string; imported: string }
   | { kind: 'ns'; spec: string }
+
+interface ValueImportEntry {
+  spec: string
+  /** Local bindings introduced by a value `import` statement (empty for re-exports). */
+  bindings: Set<string>
+  isReexport: boolean
+  isStarReexport: boolean
+}
 
 interface Unit {
   file: string
@@ -368,6 +523,8 @@ interface Unit {
   node: ts.Node
   exportedNames: string[]
   freeRefs: Set<string>
+  nsMemberRefs: Map<string, Set<string>>
+  nsDynamicRefs: Set<string>
 }
 
 interface FileModel {
@@ -381,6 +538,8 @@ interface FileModel {
   /** exported name -> spec (`export * as ns from 'm'`). */
   namespaceReexports: Map<string, string>
   starReexports: string[]
+  /** Runtime value imports / re-exports (excludes type-only imports/re-exports). */
+  valueImports: ValueImportEntry[]
 }
 
 function unitKind(stmt: ts.Statement): string {
@@ -405,6 +564,7 @@ function buildFileModel(file: string, sf: ts.SourceFile): FileModel {
     namedReexports: new Map(),
     namespaceReexports: new Map(),
     starReexports: [],
+    valueImports: [],
   }
   const lineOf = (n: ts.Node): number => sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
   for (const stmt of sf.statements) {
@@ -422,36 +582,69 @@ function buildFileModel(file: string, sf: ts.SourceFile): FileModel {
           node: stmt,
           exportedNames: [],
           freeRefs: new Set(),
+          nsMemberRefs: new Map(),
+          nsDynamicRefs: new Set(),
         })
         continue
       }
-      if (clause.name) model.bindings.set(clause.name.text, { kind: 'import', spec, imported: 'default' })
+      const valueBindings = new Set<string>()
+      if (clause.name) {
+        model.bindings.set(clause.name.text, { kind: 'import', spec, imported: 'default' })
+        if (!clause.isTypeOnly) valueBindings.add(clause.name.text)
+      }
       if (clause.namedBindings) {
         if (ts.isNamespaceImport(clause.namedBindings)) {
           model.bindings.set(clause.namedBindings.name.text, { kind: 'ns', spec })
+          if (!clause.isTypeOnly) valueBindings.add(clause.namedBindings.name.text)
         } else {
           for (const el of clause.namedBindings.elements) {
             model.bindings.set(el.name.text, { kind: 'import', spec, imported: (el.propertyName ?? el.name).text })
+            if (!clause.isTypeOnly && !el.isTypeOnly) valueBindings.add(el.name.text)
           }
         }
+      }
+      if (!clause.isTypeOnly && valueBindings.size > 0) {
+        model.valueImports.push({ spec, bindings: valueBindings, isReexport: false, isStarReexport: false })
       }
       continue
     }
     if (ts.isImportEqualsDeclaration(stmt) && ts.isExternalModuleReference(stmt.moduleReference) && ts.isStringLiteral(stmt.moduleReference.expression)) {
-      model.bindings.set(stmt.name.text, { kind: 'ns', spec: stmt.moduleReference.expression.text })
+      const spec = stmt.moduleReference.expression.text
+      model.bindings.set(stmt.name.text, { kind: 'ns', spec })
+      if (!stmt.isTypeOnly) {
+        model.valueImports.push({ spec, bindings: new Set([stmt.name.text]), isReexport: false, isStarReexport: false })
+      }
       continue
     }
     if (ts.isExportDeclaration(stmt)) {
       const spec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : null
       if (!stmt.exportClause) {
-        if (spec) model.starReexports.push(spec)
+        if (spec) {
+          model.starReexports.push(spec)
+          if (!stmt.isTypeOnly) {
+            model.valueImports.push({ spec, bindings: new Set(), isReexport: true, isStarReexport: true })
+          }
+        }
       } else if (ts.isNamespaceExport(stmt.exportClause)) {
-        if (spec) model.namespaceReexports.set(stmt.exportClause.name.text, spec)
+        if (spec) {
+          model.namespaceReexports.set(stmt.exportClause.name.text, spec)
+          if (!stmt.isTypeOnly) {
+            model.valueImports.push({ spec, bindings: new Set(), isReexport: true, isStarReexport: false })
+          }
+        }
       } else {
+        let hasValueReexport = false
         for (const el of stmt.exportClause.elements) {
           const local = (el.propertyName ?? el.name).text
-          if (spec) model.namedReexports.set(el.name.text, { spec, imported: local })
-          else model.localExports.set(el.name.text, local)
+          if (spec) {
+            model.namedReexports.set(el.name.text, { spec, imported: local })
+            if (!stmt.isTypeOnly && !el.isTypeOnly) hasValueReexport = true
+          } else {
+            model.localExports.set(el.name.text, local)
+          }
+        }
+        if (spec && hasValueReexport) {
+          model.valueImports.push({ spec, bindings: new Set(), isReexport: true, isStarReexport: false })
         }
       }
       continue
@@ -464,6 +657,7 @@ function buildFileModel(file: string, sf: ts.SourceFile): FileModel {
       : isExported
         ? (isDefault ? ['default'] : names)
         : []
+    const collected = collectFreeReferences(stmt)
     const unit: Unit = {
       file,
       kind: unitKind(stmt),
@@ -472,10 +666,19 @@ function buildFileModel(file: string, sf: ts.SourceFile): FileModel {
       astHash: sha(serializeNode(stmt, stmt)),
       node: stmt,
       exportedNames,
-      freeRefs: collectFreeReferences(stmt),
+      freeRefs: collected.freeRefs,
+      nsMemberRefs: collected.nsMemberRefs,
+      nsDynamicRefs: collected.nsDynamicRefs,
     }
     model.units.push(unit)
-    for (const n of names) model.bindings.set(n, { kind: 'decl', unit })
+    for (const n of names) {
+      const existing = model.bindings.get(n)
+      if (existing && existing.kind === 'decl') {
+        existing.units.push(unit)
+      } else {
+        model.bindings.set(n, { kind: 'decl', units: [unit] })
+      }
+    }
   }
   return model
 }
@@ -507,38 +710,49 @@ class SideResolver {
     for (const file of models.keys()) this.byCanonical.set(canonicalModule(file), file)
   }
 
-  private resolveModule(fromFile: string, spec: string): { touched: string | null; canonical: string; external: boolean } {
+  resolveModule(fromFile: string, spec: string): { touched: string | null; canonical: string; external: boolean } {
     if (!isRelativeSpecifier(spec)) return { touched: null, canonical: spec, external: true }
     const canonical = canonicalModule(resolveRelative(fromFile, spec))
     return { touched: this.byCanonical.get(canonical) ?? null, canonical, external: false }
   }
 
-  private moduleIdentity(fromFile: string, spec: string): string {
+  moduleIdentity(fromFile: string, spec: string): string {
     const mod = this.resolveModule(fromFile, spec)
     return mod.external ? `ext:${spec}` : `mod:${mod.canonical}`
   }
 
-  resolveImported(fromFile: string, spec: string, name: string, seen: Set<string>): string {
+  private declIdentity(name: string, units: readonly Unit[], seenUnits: Set<Unit>): string {
+    if (units.some(u => seenUnits.has(u))) {
+      return `rec:${name}#${units.map(u => u.astHash).sort().join(',')}`
+    }
+    const keys = units.map(u => this.unitKey(u, seenUnits)).sort()
+    return `decl:${name}#${sha(keys.join('\n'))}`
+  }
+
+  resolveImported(fromFile: string, spec: string, name: string, seen: Set<string>, seenUnits: Set<Unit>): string {
     const mod = this.resolveModule(fromFile, spec)
     if (mod.external) return `ext:${spec}#${name}`
-    if (mod.touched) return this.resolveExport(mod.touched, name, seen)
+    if (mod.touched) return this.resolveExport(mod.touched, name, seen, seenUnits)
     if (this.touchedCanonical.has(mod.canonical)) return `missing:${mod.canonical}#${name}`
     return `file:${mod.canonical}#${name}`
   }
 
-  resolveLocal(file: string, local: string, seen: Set<string>): string {
+  resolveLocal(file: string, local: string, seen: Set<string>, seenUnits: Set<Unit>): string {
     const model = this.models.get(file)
     const binding = model?.bindings.get(local)
     if (!binding) return `global:${local}`
-    if (binding.kind === 'decl') return `decl:${local}#${binding.unit.astHash}`
+    if (binding.kind === 'decl') return this.declIdentity(local, binding.units, seenUnits)
     if (binding.kind === 'ns') return `ns:${this.moduleIdentity(file, binding.spec)}`
-    return this.resolveImported(file, binding.spec, binding.imported, seen)
+    return this.resolveImported(file, binding.spec, binding.imported, seen, seenUnits)
   }
 
-  resolveExport(file: string, name: string, seen: Set<string> = new Set()): string {
+  resolveExport(file: string, name: string, seen: Set<string> = new Set(), seenUnits: Set<Unit> = new Set()): string {
+    const cacheable = seen.size === 0 && seenUnits.size === 0
     const cacheKey = `${file}#${name}`
-    const cached = this.exportCache.get(cacheKey)
-    if (cached !== undefined) return cached
+    if (cacheable) {
+      const cached = this.exportCache.get(cacheKey)
+      if (cached !== undefined) return cached
+    }
     if (seen.has(cacheKey)) return `cycle:${canonicalModule(file)}#${name}`
     seen.add(cacheKey)
     const model = this.models.get(file)
@@ -546,16 +760,22 @@ class SideResolver {
     if (!model) {
       out = `missing:${canonicalModule(file)}#${name}`
     } else {
-      const unit = model.units.find(u => u.exportedNames.includes(name))
+      const units = model.units.filter(u => u.exportedNames.includes(name))
       const local = model.localExports.get(name)
       const reexport = model.namedReexports.get(name)
       const nsReexport = model.namespaceReexports.get(name)
-      if (unit) {
-        out = unit.kind === 'export-default' ? `decl:default#${unit.astHash}` : `decl:${name === 'default' ? unit.names[0] ?? 'default' : name}#${unit.astHash}`
+      if (units.length > 0) {
+        const label =
+          units.length === 1 && units[0]!.kind === 'export-default'
+            ? 'default'
+            : name === 'default'
+              ? units[0]!.names[0] ?? 'default'
+              : name
+        out = this.declIdentity(label, units, seenUnits)
       } else if (local !== undefined) {
-        out = this.resolveLocal(file, local, seen)
+        out = this.resolveLocal(file, local, seen, seenUnits)
       } else if (reexport) {
-        out = this.resolveImported(file, reexport.spec, reexport.imported, seen)
+        out = this.resolveImported(file, reexport.spec, reexport.imported, seen, seenUnits)
       } else if (nsReexport !== undefined) {
         out = `ns:${this.moduleIdentity(file, nsReexport)}`
       } else {
@@ -564,7 +784,7 @@ class SideResolver {
         for (const spec of model.starReexports) {
           const mod = this.resolveModule(file, spec)
           if (mod.touched) {
-            const r = this.resolveExport(mod.touched, name, seen)
+            const r = this.resolveExport(mod.touched, name, seen, seenUnits)
             if (!r.startsWith('missing:')) { out = r; break }
           } else if (!this.touchedCanonical.has(mod.canonical)) {
             untouchedStars.push(mod.external ? `ext:${spec}` : mod.canonical)
@@ -574,7 +794,7 @@ class SideResolver {
       }
     }
     seen.delete(cacheKey)
-    this.exportCache.set(cacheKey, out)
+    if (cacheable) this.exportCache.set(cacheKey, out)
     return out
   }
 
@@ -595,19 +815,54 @@ class SideResolver {
     return out
   }
 
-  unitKey(unit: Unit): string {
-    const cached = this.unitKeyCache.get(unit)
-    if (cached) return cached
+  private namespaceSurfaceHash(targetFile: string, seenUnits: Set<Unit>): string {
+    const names = [...this.exportedNames(targetFile)].sort()
+    const entries = names.map(name => `${name}=${this.resolveExport(targetFile, name, new Set(), seenUnits)}`)
+    const model = this.models.get(targetFile)
+    const untouchedStars = (model?.starReexports ?? [])
+      .map(spec => this.resolveModule(targetFile, spec))
+      .filter(m => !m.touched)
+      .map(m => (m.external ? `ext:${m.canonical}` : m.canonical))
+      .sort()
+    return sha(`${entries.join('\n')}|stars:${untouchedStars.join(',')}`)
+  }
+
+  unitKey(unit: Unit, seenUnits: Set<Unit> = new Set()): string {
+    const topLevel = seenUnits.size === 0
+    if (topLevel) {
+      const cached = this.unitKeyCache.get(unit)
+      if (cached) return cached
+    }
     if (unit.kind === 'side-effect-import') {
       const decl = unit.node as ts.ImportDeclaration
       const spec = ts.isStringLiteral(decl.moduleSpecifier) ? decl.moduleSpecifier.text : ''
       const key = `side-effect-import:${this.moduleIdentity(unit.file, spec)}`
-      this.unitKeyCache.set(unit, key)
+      if (topLevel) this.unitKeyCache.set(unit, key)
       return key
     }
-    const refs = [...unit.freeRefs].sort().map(n => `${n}=${this.resolveLocal(unit.file, n, new Set())}`)
+    const nextSeen = new Set(seenUnits)
+    nextSeen.add(unit)
+    const model = this.models.get(unit.file)
+    const refs: string[] = []
+    for (const n of [...unit.freeRefs].sort()) {
+      const binding = model?.bindings.get(n)
+      if (binding?.kind === 'ns') {
+        const mod = this.resolveModule(unit.file, binding.spec)
+        if (mod.touched) {
+          if (unit.nsDynamicRefs.has(n)) {
+            refs.push(`${n}=ns-surface:${this.namespaceSurfaceHash(mod.touched, nextSeen)}`)
+          } else {
+            const props = [...(unit.nsMemberRefs.get(n) ?? [])].sort()
+            const resolvedProps = props.map(p => `${p}=${this.resolveExport(mod.touched!, p, new Set(), nextSeen)}`)
+            refs.push(`${n}=ns:${this.moduleIdentity(unit.file, binding.spec)}{${resolvedProps.join(',')}}`)
+          }
+          continue
+        }
+      }
+      refs.push(`${n}=${this.resolveLocal(unit.file, n, new Set(), nextSeen)}`)
+    }
     const key = `${unit.kind}:${unit.names.join(',')}#${unit.astHash}|${refs.join(';')}`
-    this.unitKeyCache.set(unit, key)
+    if (topLevel) this.unitKeyCache.set(unit, key)
     return key
   }
 }
@@ -649,6 +904,16 @@ export function verifyKernelMoveAst(opts: VerifyKernelMoveAstOptions): KernelMov
 
   for (const [rawFile, pair] of [...opts.files.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const file = rawFile.replace(/\\/g, '/')
+    if (isUnsupportedExecutableJsFile(file)) {
+      checkedFiles.push(file)
+      violations.push({
+        kind: 'unresolved_file',
+        file,
+        names: [],
+        detail: `${file} is an executable JS file outside tests/scripts and cannot ride a TypeScript Kernel-move (fail-closed)`,
+      })
+      continue
+    }
     if (!TS_FILE_RE.test(file) || file.endsWith('.d.ts')) {
       ignoredFiles.push(file)
       continue
@@ -759,13 +1024,13 @@ export function verifyKernelMoveAst(opts: VerifyKernelMoveAstOptions): KernelMov
     }
   }
 
-  // 3. Module-init effects (top-level executable statements, side-effect imports) may not move
-  //    between files or reorder: init order is observable behavior.
-  const effectful = (u: Unit): boolean => u.kind === 'statement' || u.kind === 'side-effect-import'
+  // 3. Module-init effects (top-level executable statements, side-effect imports, effectful
+  //    variable initializers, and class static init blocks) may not move between files or reorder:
+  //    init order is observable behavior.
   for (const file of checkedFiles) {
     if (!isKernelMoveDomainFile(file)) continue
     const seq = (model: FileModel | undefined, resolver: SideResolver): string[] =>
-      (model?.units ?? []).filter(effectful).map(u => resolver.unitKey(u))
+      (model?.units ?? []).filter(isEffectfulUnit).map(u => resolver.unitKey(u))
     const before = seq(baseModels.get(file), baseResolver)
     const after = seq(headModels.get(file), headResolver)
     if (before.length === after.length && before.every((k, i) => k === after[i])) continue
@@ -773,11 +1038,70 @@ export function verifyKernelMoveAst(opts: VerifyKernelMoveAstOptions): KernelMov
       kind: 'effect_reordered',
       file,
       names: [],
-      detail: `module-init statements / side-effect imports of ${file} changed position (${before.length} -> ${after.length} effect(s), or reordered); init order is behavior and cannot ride a Kernel-move`,
+      detail: `module-init effects of ${file} changed position (${before.length} -> ${after.length} effect(s), or reordered); init order is behavior and cannot ride a Kernel-move`,
     })
   }
 
-  // 4. Moves + D5=B demotions.
+  // 4. Value-import / re-export side-effect smuggling guard:
+  //    A pure move cannot introduce a runtime value import/re-export of an untouched module that
+  //    no touched domain file imported at base, nor a new unused value import, nor a new star
+  //    re-export from an untouched module.
+  const baseDomainValueModules = new Set<string>()
+  for (const [file, model] of baseModels) {
+    if (!isKernelMoveDomainFile(file)) continue
+    for (const imp of model.valueImports) {
+      baseDomainValueModules.add(baseResolver.moduleIdentity(file, imp.spec))
+    }
+  }
+  for (const [file, headModel] of headModels) {
+    if (!isKernelMoveDomainFile(file)) continue
+    const baseModel = baseModels.get(file)
+    const fileBaseModules = new Set<string>(
+      (baseModel?.valueImports ?? []).map(imp => baseResolver.moduleIdentity(file, imp.spec)),
+    )
+    const fileBaseStarModules = new Set<string>(
+      (baseModel?.valueImports ?? []).filter(imp => imp.isStarReexport).map(imp => baseResolver.moduleIdentity(file, imp.spec)),
+    )
+    const usedLocalNames = new Set<string>()
+    for (const u of headModel.units) for (const r of u.freeRefs) usedLocalNames.add(r)
+    for (const local of headModel.localExports.values()) usedLocalNames.add(local)
+
+    for (const imp of headModel.valueImports) {
+      const mod = headResolver.resolveModule(file, imp.spec)
+      const id = headResolver.moduleIdentity(file, imp.spec)
+      if (!mod.touched && !baseDomainValueModules.has(id)) {
+        violations.push({
+          kind: 'new_value_import',
+          file,
+          names: [...imp.bindings],
+          detail: `${file} introduces a new runtime value import/re-export of untouched module "${imp.spec}" not imported on base (may execute module-init side effects or inject exports)`,
+        })
+        continue
+      }
+      if (!mod.touched && imp.isStarReexport && !fileBaseStarModules.has(id)) {
+        violations.push({
+          kind: 'new_value_import',
+          file,
+          names: [],
+          detail: `${file} introduces a new star re-export ("export * from ${JSON.stringify(imp.spec)}") from an untouched module`,
+        })
+        continue
+      }
+      if (!imp.isReexport && !fileBaseModules.has(id)) {
+        const anyUsed = [...imp.bindings].some(b => usedLocalNames.has(b))
+        if (!anyUsed) {
+          violations.push({
+            kind: 'new_value_import',
+            file,
+            names: [...imp.bindings],
+            detail: `${file} introduces an unreferenced runtime value import from "${imp.spec}" not present on base (may execute module-init side effects)`,
+          })
+        }
+      }
+    }
+  }
+
+  // 5. Moves + D5=B demotions.
   const movedDeclarations: MovedDeclaration[] = []
   const demotions: MovedDeclaration[] = []
   for (const key of allKeys) {
@@ -900,7 +1224,7 @@ export function verifyKernelMoveGit(opts: VerifyKernelMoveGitOptions): KernelMov
   const files = new Map<string, KernelMoveFilePair>()
   for (const raw of changed) {
     const file = raw.replace(/\\/g, '/').replace(/^\.\//, '')
-    if (!TS_FILE_RE.test(file)) continue
+    if (!TS_FILE_RE.test(file) && !isUnsupportedExecutableJsFile(file)) continue
     const override = opts.filePairs?.get(file)
     files.set(file, override ?? {
       base: git(opts.rootDir, ['show', `${opts.baseRef}:${file}`]),

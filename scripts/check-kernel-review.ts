@@ -801,21 +801,37 @@ export function checkKernelReviewRepo(opts: CheckKernelReviewRepoOptions = {}): 
   const range = `${baseRef}..HEAD`
   // --no-renames: a rename must surface BOTH the old (possibly kernel) path and the new path.
   const nameStatusRes = runGit(rootDir, ['diff', '--no-renames', '--name-status', range])
+  if (!nameStatusRes.ok) {
+    return {
+      ok: false,
+      required: true,
+      manifestSource: manifest.source,
+      sourceLabel: `committed (${range})`,
+      kernelFilesTouched: [],
+      corpusFilesInDiff: [],
+      expeditedOverride: null,
+      cosmeticOverride: null,
+      authorModels: [],
+      reviewedByTrailers: [],
+      acceptedReview: null,
+      bypassCase: null,
+      violations: [`git diff --no-renames --name-status ${range} failed; kernel review gate fails closed`],
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    }
+  }
   const changedFiles: string[] = []
   const addedOrModifiedCorpusFiles: string[] = []
 
-  if (nameStatusRes.ok) {
-    for (const line of nameStatusRes.stdout.split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      const parts = trimmed.split('\t')
-      const status = parts[0] ?? ''
-      const file = normalizePath(parts[parts.length - 1] ?? '')
-      if (!file) continue
-      changedFiles.push(file)
-      if (!status.startsWith('D') && isParityCorpusFile(file)) {
-        addedOrModifiedCorpusFiles.push(file)
-      }
+  for (const line of nameStatusRes.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const parts = trimmed.split('\t')
+    const status = parts[0] ?? ''
+    const file = normalizePath(parts[parts.length - 1] ?? '')
+    if (!file) continue
+    changedFiles.push(file)
+    if (!status.startsWith('D') && isParityCorpusFile(file)) {
+      addedOrModifiedCorpusFiles.push(file)
     }
   }
 
