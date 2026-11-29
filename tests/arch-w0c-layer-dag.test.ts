@@ -13,11 +13,12 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { checkLayerBoundaries, layerSccs } from '../scripts/check-layer-boundaries.ts'
+import { checkLayerBoundaries, createLayerResolver, layerSccs } from '../scripts/check-layer-boundaries.ts'
 import type { LayerBoundaryReport } from '../scripts/check-layer-boundaries.ts'
 import {
   checkExtensionFootprint,
   countChangedNonBlankLines,
+  loadLayerMap,
   matchesGlob,
   selfCheckLayerMap,
   validateLayerMap,
@@ -346,14 +347,12 @@ describe('W0-C check-layer-boundaries', () => {
     const r = checkLayerBoundaries({ rootDir: REPO_ROOT })
     assert.deepEqual(r.violations, [])
     assert.equal(r.ok, true)
-    const map = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/layer-map.json'), 'utf8')) as {
-      legacyAssign: Record<string, string>
-      maxFlatServerFiles: number
-    }
+    const map = loadLayerMap(join(REPO_ROOT, 'scripts/layer-map.json'))
     assert.equal(r.flatServerFiles <= map.maxFlatServerFiles, true)
+    const resolver = createLayerResolver(map)
     const manifest = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/kernel-manifest.json'), 'utf8')) as { files: string[] }
     assert.equal(manifest.files.length >= 32, true)
-    for (const f of manifest.files) assert.equal(map.legacyAssign[f], 'kernel', `${f} must map to kernel (D1=A)`)
+    for (const f of manifest.files) assert.equal(resolver.layerOf(f), 'kernel', `${f} must map to kernel (D1=A)`)
   })
 })
 

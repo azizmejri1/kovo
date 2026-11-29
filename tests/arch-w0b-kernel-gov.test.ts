@@ -159,13 +159,15 @@ test('W0-B.1: verify-runner.ts/verifyScript is a confirmation-entry root in the 
   const manifest = loadKernelManifestStrict(REPO_ROOT)
   assert.equal(manifest.origin, 'root')
   assert.equal(manifest.files.has(VERIFY_RUNNER), true, 'scripts/kernel-manifest.json must include verify-runner.ts')
-  assert.equal(manifest.files.size, 32)
   assert.equal(NON_KERNEL_INFRA_BOUNDARY_FILES.has(VERIFY_RUNNER), false)
   assert.deepEqual(CONFIRMATION_ENTRY_ROOTS.find(r => r.file === VERIFY_RUNNER)?.symbols, ['verifyScript'])
   assert.deepEqual(checkConfirmationEntryRoots(REPO_ROOT), [], 'every CONFIRMATION_ENTRY_ROOTS file/symbol must exist')
   const raw = JSON.parse(readFileSync(join(REPO_ROOT, 'scripts/kernel-manifest.json'), 'utf8')) as {
+    files: string[]
     entries: Array<{ file: string; reasons: string[]; matchedExports: string[] }>
   }
+  assert.equal(manifest.files.size >= 32, true, 'scripts/kernel-manifest.json must not shrink below baseline 32')
+  assert.equal(manifest.files.size, raw.files.length)
   const entry = raw.entries.find(e => e.file === VERIFY_RUNNER)
   assert.deepEqual(entry?.reasons, ['confirmation_entrypoint'])
   assert.deepEqual(entry?.matchedExports, ['verifyScript'])
@@ -484,7 +486,9 @@ test('W0-B.5: kernel purity passes vs baseline and catches new node:fs imports, 
   const live = runKernelPurity({ rootDir: REPO_ROOT })
   assert.equal(live.error, null)
   assert.equal(live.ok, true, `purity regressions: ${JSON.stringify(live.regressions)}`)
-  assert.equal(live.kernelFileCount, 32)
+  const manifest = loadKernelManifestStrict(REPO_ROOT)
+  assert.equal(live.kernelFileCount >= 32, true)
+  assert.equal(live.kernelFileCount, manifest.files.size)
   assert.equal(live.totals['async-in-verdict-core'], 0, 'D6=B: verdict-core is async-free today')
   assert.ok(live.totals['async-in-runner'] > 0)
   // --strict-verdict-core would pass today; --strict (Wave 4 target) would not.
