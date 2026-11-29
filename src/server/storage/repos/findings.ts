@@ -29,7 +29,7 @@ import type {
 } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { chainFindingDedupKey } from '../../../report-summary.ts'
-import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, mergeChainFindingWithCompositeUpgrade, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../core/dedup/composite-chain-dedup.ts'
+import { classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, mergeChainFindingWithCompositeUpgrade, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../core/dedup/composite-chain-dedup.ts'
 export { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, sortChainDuplicateRows, type CompositeChainDedupSignature }
 import type { FindingProvenance, FindingVerificationClass } from '../../../report-summary.ts'
 import { isTerminalRunStatus } from '../../run-status.ts'
@@ -2261,6 +2261,7 @@ export class FindingsRepository {
       graphqlField?: string | null
       evidence?: Record<string, unknown> | null
       compositeSignature?: CompositeChainDedupSignature | null
+      status?: Finding['status']; severity?: Finding['severity'] // W2-P2 quotient collapses only a `confirmed` candidate onto a `confirmed` row
     },
     excludeId?: string,
   ) {
@@ -2277,8 +2278,7 @@ export class FindingsRepository {
           graphqlField: candidate.graphqlField,
         }).hash
       : null)
-    const candidateOrigin = candidate.origin.trim().toLowerCase()
-    const candidateCwe = (candidate.cwe ?? '').trim().toUpperCase()
+    const candidateOrigin = candidate.origin.trim().toLowerCase(), candidateCwe = (candidate.cwe ?? '').trim().toUpperCase()
     const candidateCompSig = candidate.compositeSignature ?? extractCompositeChainDedupSignature({ origin: candidate.origin, evidence: candidate.evidence })
     const rows = this.session.db.select().from(tables.findings).where(and(eq(tables.findings.runId, runId), eq(tables.findings.goalRevision, goalRevision), eq(tables.findings.findingKind, 'multi_step_chain'))).all()
     const rowCompSigById = new Map<string, CompositeChainDedupSignature | null>()
@@ -2287,6 +2287,8 @@ export class FindingsRepository {
       if (originWide && row.finding.origin.trim().toLowerCase() === candidateOrigin && (row.finding.cwe ?? '').trim().toUpperCase() === candidateCwe) return true
       const rowHash = row.fingerprintHash ?? row.finding.fingerprintHash ?? null
       if (candidateHash && rowHash && candidateHash === rowHash) return true
+      // W2-P2 quotient (before the class gate): one host-anchored root edge, strict D2=B on the ROOT-HOP origin, collapses lateral terminals (blast-radius rollup on merge).
+      if (candidate.status === 'confirmed' && row.finding.status === 'confirmed' && candidate.evidence?.compositeReceipt && classifyRootViolationQuotientPair(candidate, row.finding) !== 'none') return true
       const sameClass = Boolean(candidateCwe && (row.finding.cwe ?? '').trim().toUpperCase() === candidateCwe)
       if (candidateHash && rowHash && !sameClass) return false
       if (candidateCompSig && candidateCompSig.hopCount >= 2 && sameClass) {
@@ -2298,9 +2300,7 @@ export class FindingsRepository {
       return !candidateHash && !rowHash && chainFindingDedupKey(row.finding) === legacyKey
     })
     if (!matches.length) return undefined
-    const order: Record<Finding['status'], number> = {
-      confirmed: 0, static_verified: 1, needs_review: 2, pending: 3, inconclusive: 4, dismissed: 5,
-    }
+    const order: Record<Finding['status'], number> = { confirmed: 0, static_verified: 1, needs_review: 2, pending: 3, inconclusive: 4, dismissed: 5 }
     return sortChainDuplicateRows(matches, order, r => rowCompSigById.get(r.id) ?? extractRowCompositeSignature(r))[0]
   }
 

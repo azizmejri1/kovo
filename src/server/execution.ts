@@ -3195,12 +3195,12 @@ export class Execution {
     )
     const sourceMounted = this.projectReposMount(run.projectId).mountedRepos.length > 0
     const dispatchPlan = this.reconPlanner.frontierDispatcherFor(run.id).dispatch(readySteps, slots, {
-      leadCap: DET_LEAD_CONCURRENT_CAP,
-      activeLeadCount,
+      leadCap: DET_LEAD_CONCURRENT_CAP, activeLeadCount,
       activeChainCount,
       hostTiers,
       tierALeadIds: this.tierAStepIds,
       sourceMounted,
+      isRootViolationEdgeClosed: (k) => this.board.frontierPortFor(run.id).isRootViolationEdgeClosed(k),
     })
     const activeStepIds = new Set(
       [...this.active.values()]

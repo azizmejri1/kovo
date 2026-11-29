@@ -25,7 +25,7 @@ import {
   type NegativeEdge as LedgerNegativeEdge,
   type NegativeEdgeReason as LedgerNegativeEdgeReason,
 } from '../../capability-ledger.ts'
-import { normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
+import { isClosedRootViolationStep, normalizeEndpointTemplate } from '../../core/dedup/index.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'
 import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
 import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
@@ -2157,6 +2157,8 @@ export interface RoundRobinDispatchOptions {
   stepMetaById?: ReadonlyMap<string, Partial<TypedStepDispatchMeta>>
   /** Optional quarantined origins (edge-protected / dead) excluded from dispatch. */
   quarantinedOrigins?: ReadonlySet<string>
+  /** W2-P2 live frontier closure: steps tagged with a closed root-violation edge key (e.g. `FrontierPort.isRootViolationEdgeClosed`) never dispatch. */
+  isRootViolationEdgeClosed?: (rootViolationKey: string) => boolean
   /** Optional soft per-origin concentration cap (default 0.5 when >= 2 live origins have ready steps). */
   maxOriginShare?: number
 }
@@ -2935,7 +2937,7 @@ export function dispatchFrontierWave<T extends DispatchLaneStep>(
   for (const step of steps) {
     if (seenStepIds.has(step.id)) continue
     seenStepIds.add(step.id)
-    if (isStepOriginUnavailable(step, quarantined)) continue
+    if (isStepOriginUnavailable(step, quarantined) || isClosedRootViolationStep(step, options.isRootViolationEdgeClosed)) continue
     const meta = resolveStepDispatchMeta(step, options, branchEviIndex)
     metaById.set(step.id, meta)
     if (meta.evi > 0) eviRankedCount += 1
@@ -3227,9 +3229,7 @@ export class FrontierDispatcher {
   }
 }
 
-/**
- * Backwards-compatible entry point delegating directly to the unified `dispatchFrontierWave`.
- */
+/** Backwards-compatible entry point delegating directly to the unified `dispatchFrontierWave`. */
 export function planRoundRobinDispatch<T extends DispatchLaneStep>(
   steps: readonly T[],
   slots: number,

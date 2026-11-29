@@ -11,9 +11,9 @@ import { normalizeEndpointTemplate, normalizeOrigin } from './finding-fingerprin
 import { DEFAULT_ORIGIN_POLICY, effectiveUrlPort, isLoopbackHostname } from './origin-policy.ts'
 import type { OriginPolicy } from './origin-policy.ts'
 import {
-  blastRadiusImpactsEquivalent, compareImpactDepth, extractRootViolationEdge, isGenericSharedAuthOrUtilityEndpoint, rollupBlastRadius, rootViolationEdgesEquivalent, toBlastRadiusImpact,
+  blastRadiusImpactsEquivalent, compareImpactDepth, extractRootViolationEdge, isGenericSharedAuthOrUtilityEndpoint, rollupBlastRadius, rootViolationEdgeKey, toBlastRadiusImpact,
 } from './root-violation-edge.ts'
-import type { BlastRadiusImpact, RootViolationEdge } from './root-violation-edge.ts'
+import type { BlastRadiusImpact } from './root-violation-edge.ts'
 import { dedupe, rootViolationQuotient } from './spi.ts'
 import type { DedupPolicy, DedupSubject } from './spi.ts'
 
@@ -292,21 +292,114 @@ export function extractRowCompositeSignature(
   })
 }
 
-/** Dedup subject for a persisted chain finding (root-violation quotient + blast-radius projection). */
-function chainFindingSubject(f: Finding): DedupSubject {
-  const ev = (f as Finding & { evidence?: Record<string, unknown> }).evidence
+/** Minimal finding shape the root-violation quotient reads (persisted rows and pre-persistence candidates alike). */
+export type RootViolationFindingLike = Pick<Finding, 'origin'> & Partial<Pick<Finding, 'id' | 'cwe' | 'severity' | 'status'>> & {
+  evidence?: Record<string, unknown> | null
+}
+
+type HopActorMap = Readonly<Record<string, string | null>>
+const hopActorsOf = (ev: Record<string, unknown> | null | undefined): HopActorMap | null =>
+  ev?.hopActors && typeof ev.hopActors === 'object' && !Array.isArray(ev.hopActors) ? ev.hopActors as HopActorMap : null
+const evidenceOf = (f: RootViolationFindingLike | null | undefined): Record<string, unknown> | undefined =>
+  f && typeof (f as { evidence?: unknown }).evidence === 'object' && f.evidence ? f.evidence : undefined
+
+/** Host-resolved per-hop personas (`evidence.hopActors`) recorded on a chain finding, or `null`. */
+export function chainFindingHopActors(f: RootViolationFindingLike | null | undefined): HopActorMap | null {
+  return hopActorsOf(evidenceOf(f))
+}
+
+/** Dedup subject for a chain finding (root-violation quotient + blast-radius projection), threading host `hopActors`. */
+function chainFindingSubject(f: RootViolationFindingLike): DedupSubject {
+  const ev = f.evidence ?? undefined
   const receipt = ev?.compositeReceipt as { terminalVulnClass?: unknown } | undefined
   const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
   return {
-    origin: f.origin, findingId: f.id, cwe: f.cwe ?? null, severity: f.severity, compositeReceipt: ev?.compositeReceipt,
-    vulnClass: str(receipt?.terminalVulnClass), terminalOracleFamily: str(ev?.terminalOracleFamily),
+    origin: f.origin, findingId: f.id ?? null, cwe: f.cwe ?? null, severity: f.severity ?? null, compositeReceipt: ev?.compositeReceipt,
+    hopActors: hopActorsOf(ev), vulnClass: str(receipt?.terminalVulnClass), terminalOracleFamily: str(ev?.terminalOracleFamily),
     endpoint: str(ev?.terminalEndpoint), blastRadius: Array.isArray(ev?.blastRadius) ? ev.blastRadius as BlastRadiusImpact[] : null,
   }
 }
 
 /**
- * Chain-finding merge. When both confirmed findings flow from one equivalent `RootViolationEdge`, the
- * higher-impact terminal is promoted (`compareImpactDepth`) and the other terminal is rolled into the
+ * Store-chokepoint quotient classification of a candidate against an existing chain finding: `none` when they
+ * do not share one equivalent host-anchored root edge, `same_terminal` when they also share the terminal effect,
+ * `lateral` when the candidate is a distinct lateral effect of the same root (blast-radius rollup).
+ */
+export function classifyRootViolationQuotientPair(
+  candidate: RootViolationFindingLike,
+  existing: RootViolationFindingLike,
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
+): 'none' | 'same_terminal' | 'lateral' {
+  const a = chainFindingSubject(candidate), b = chainFindingSubject(existing)
+  const dedupPolicy: DedupPolicy = { origin: policy }
+  if (!rootViolationQuotient.matches(a, b, dedupPolicy)) return 'none'
+  return blastRadiusImpactsEquivalent(toBlastRadiusImpact(a), toBlastRadiusImpact(b), dedupPolicy) ? 'same_terminal' : 'lateral'
+}
+
+/** Serialized anchored root-edge key of a chain finding for live frontier closure (`null` when unanchored). */
+export function chainFindingRootViolationKey(f: RootViolationFindingLike): string | null {
+  return rootViolationEdgeKey(extractRootViolationEdge(chainFindingSubject(f)))
+}
+
+/**
+ * Fold `lateral`'s terminal (plus both blast radii) into `primary`'s `evidence.blastRadius[]`: deduplicated,
+ * deterministic, never listing the primary's own terminal. Returns the primary's new evidence object.
+ */
+export function rollupRootViolationBlastRadius(
+  primary: RootViolationFindingLike,
+  lateral: RootViolationFindingLike,
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
+): Record<string, unknown> {
+  const p = chainFindingSubject(primary), l = chainFindingSubject(lateral)
+  const dedupPolicy: DedupPolicy = { origin: policy }
+  const primaryImpact = toBlastRadiusImpact(p)
+  const blastRadius = [...(p.blastRadius ?? []), ...(l.blastRadius ?? []), toBlastRadiusImpact(l)]
+    .reduce<readonly BlastRadiusImpact[]>((acc, entry) => rollupBlastRadius(acc, entry, dedupPolicy), [])
+    .filter(entry => !blastRadiusImpactsEquivalent(entry, primaryImpact, dedupPolicy))
+  return { ...(primary.evidence ?? {}), blastRadius }
+}
+
+/**
+ * Finding-level W2-P2 supersession fallback: run `matchRootViolationQuotientComposite` over two persisted chain
+ * findings (receipts default to `evidence.compositeReceipt`). Returns the supersession direction, or `null`.
+ */
+export function matchRootViolationQuotientFindings(
+  incoming: RootViolationFindingLike,
+  earlier: RootViolationFindingLike,
+  receipts: { incoming?: RawCompositeReceiptLike | null; earlier?: RawCompositeReceiptLike | null } = {},
+): 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming' | null {
+  const inEv = evidenceOf(incoming), exEv = evidenceOf(earlier)
+  const inReceipt = receipts.incoming ?? (inEv?.compositeReceipt as RawCompositeReceiptLike | undefined)
+  const exReceipt = receipts.earlier ?? (exEv?.compositeReceipt as RawCompositeReceiptLike | undefined)
+  if (!inReceipt) return null
+  const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  const res = matchRootViolationQuotientComposite<UpstreamSupersessionEndpointLike>({
+    incomingReceipt: inReceipt, incomingOrigin: incoming.origin, incomingTerminalEndpoint: str(inEv?.terminalEndpoint), incomingOracleFamily: str(inEv?.terminalOracleFamily),
+    incomingVulnClass: str(inReceipt.terminalVulnClass), incomingCwe: incoming.cwe ?? null, incomingHopActors: hopActorsOf(inEv),
+    earlierCompReceipt: exReceipt, earlierOrigin: earlier.origin, earlierTerminalEndpoint: str(exEv?.terminalEndpoint), earlierOracleFamily: str(exEv?.terminalOracleFamily),
+    earlierVulnClass: str(exReceipt?.terminalVulnClass), earlierCwe: earlier.cwe ?? null, earlierHopActors: hopActorsOf(exEv),
+  })
+  return res.direction === 'none' ? null : res.direction
+}
+
+/**
+ * Re-dedup plan for a chain row restored by `restoreSupersededDependents`: when the store chokepoint found a
+ * different, still-confirmed canonical finding, the restored row re-collapses onto it; a lateral terminal of the
+ * same anchored root also yields the canonical finding's rolled-up evidence. `null` keeps the row restored.
+ */
+export function planRestoredChainRededup(
+  restored: RootViolationFindingLike,
+  canonical: (RootViolationFindingLike & { id: string }) | null | undefined,
+  demotedFindingId: string,
+): { canonicalId: string; canonicalEvidence: Record<string, unknown> | null } | null {
+  if (!canonical || canonical.id === demotedFindingId || canonical.status !== 'confirmed') return null
+  const lateral = classifyRootViolationQuotientPair(restored, canonical) === 'lateral'
+  return { canonicalId: canonical.id, canonicalEvidence: lateral ? rollupRootViolationBlastRadius(canonical, restored) : null }
+}
+
+/**
+ * Chain-finding merge. When both confirmed findings flow from one equivalent host-anchored `RootViolationEdge`,
+ * the higher-impact terminal is promoted (`compareImpactDepth`) and the other terminal is rolled into the
  * primary's `evidence.blastRadius`; otherwise a strictly richer incoming composite upgrades the evidence.
  */
 export function mergeChainFindingWithCompositeUpgrade(existing: Finding, incoming: Finding, policy: OriginPolicy = DEFAULT_ORIGIN_POLICY): Finding {
@@ -315,8 +408,7 @@ export function mergeChainFindingWithCompositeUpgrade(existing: Finding, incomin
   const inEv = (incoming as Finding & { evidence?: Record<string, unknown> }).evidence
   const exEv = (existing as Finding & { evidence?: Record<string, unknown> }).evidence
   const inSubject = chainFindingSubject(incoming), exSubject = chainFindingSubject(existing)
-  const dedupPolicy: DedupPolicy = { origin: policy }
-  const sharedRoot = rootViolationQuotient.matches(inSubject, exSubject, dedupPolicy)
+  const sharedRoot = rootViolationQuotient.matches(inSubject, exSubject, { origin: policy })
   const inScore = compositeChainRichnessScore(extractCompositeChainDedupSignature({ origin: incoming.origin, evidence: inEv }))
   const exScore = compositeChainRichnessScore(extractCompositeChainDedupSignature({ origin: existing.origin, evidence: exEv }))
   const promote = sharedRoot ? compareImpactDepth(inSubject, exSubject) > 0 : inScore > exScore
@@ -329,13 +421,10 @@ export function mergeChainFindingWithCompositeUpgrade(existing: Finding, incomin
     ...(inEv ? { evidence: inEv } : {}),
   } as Finding
   if (!sharedRoot) return base
-  const [primary, lateral] = promote ? [inSubject, exSubject] : [exSubject, inSubject]
-  const primaryImpact = toBlastRadiusImpact(primary)
-  const blastRadius = [...(exSubject.blastRadius ?? []), ...(inSubject.blastRadius ?? []), toBlastRadiusImpact(lateral)]
-    .reduce<readonly BlastRadiusImpact[]>((acc, entry) => rollupBlastRadius(acc, entry, dedupPolicy), [])
-    .filter(entry => !blastRadiusImpactsEquivalent(entry, primaryImpact, dedupPolicy))
+  const [primary, lateral] = promote ? [incoming, existing] : [existing, incoming]
   const baseEv = (base as Finding & { evidence?: Record<string, unknown> }).evidence
-  return { ...base, evidence: { ...(baseEv ?? {}), blastRadius } } as Finding
+  const evidence = rollupRootViolationBlastRadius({ ...primary, evidence: baseEv ?? null } as RootViolationFindingLike, lateral as RootViolationFindingLike, policy)
+  return { ...base, evidence } as Finding
 }
 
 export function matchesSameClassCompositeDuplicateRow(
@@ -853,8 +942,11 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   earlierEndpoints: readonly T[]
   endpointsMatchExact: (a: T, b: T) => boolean
   incomingVulnClass?: string | null
+  incomingCwe?: string | null
+  incomingHopActors?: Readonly<Record<string, string | null>> | null
   earlierVulnClass?: string | null
   earlierCwe?: string | null
+  earlierHopActors?: Readonly<Record<string, string | null>> | null
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; sameTerminal?: boolean; sharedMintRoot?: boolean; rootViolationQuotient?: boolean } {
   const sameTerm = matchSameTerminalCompositeDedup({
     incomingReceipt: input.incomingReceipt,
@@ -922,20 +1014,19 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   return matchRootViolationQuotientComposite<T>(input)
 }
 
-/** A structural root edge anchored to a concrete root entity, principal, or credential identity. */
-const isAnchoredRootEdge = (edge: RootViolationEdge | null): edge is RootViolationEdge =>
-  Boolean(edge && (edge.targetAuthority || edge.sourcePrincipal || edge.identityEvidenceKey))
-
 /**
  * Final W2-P2 fallback: two >=2-hop composites whose terminals differ but which flow from one equivalent,
- * identity-anchored `RootViolationEdge` collapse; the higher-impact terminal (`compareImpactDepth`) supersedes,
- * the earlier finding winning full ties. Reports `rootViolationQuotient` (never `sameTerminal`), so callers keep
- * their strictest class-compatibility gate.
+ * host-anchored `RootViolationEdge` (shared `rootViolationQuotient` predicate: strict D2=B on the ROOT-HOP
+ * origin, root-hop family, anchors from host `hopActors` / root entity) collapse; the higher-impact terminal
+ * (`compareImpactDepth`) supersedes, the earlier finding winning full ties. Reports `rootViolationQuotient`
+ * (never `sameTerminal`); callers exempt it from the terminal-class gate because the root, not the terminal
+ * class, is the shared violation.
  */
-function matchRootViolationQuotientComposite<T extends UpstreamSupersessionEndpointLike>(input: {
+export function matchRootViolationQuotientComposite<T extends UpstreamSupersessionEndpointLike>(input: {
   incomingReceipt: RawCompositeReceiptLike; incomingOrigin: string; incomingTerminalEndpoint?: string | null; incomingOracleFamily?: string | null
   earlierCompReceipt: RawCompositeReceiptLike | undefined; earlierOrigin: string; earlierTerminalEndpoint?: string | null; earlierOracleFamily?: string | null
-  incomingVulnClass?: string | null; earlierVulnClass?: string | null; earlierCwe?: string | null
+  incomingVulnClass?: string | null; incomingCwe?: string | null; incomingHopActors?: Readonly<Record<string, string | null>> | null
+  earlierVulnClass?: string | null; earlierCwe?: string | null; earlierHopActors?: Readonly<Record<string, string | null>> | null
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; rootViolationQuotient?: boolean } {
   const none = { direction: 'none' as const, matched: [] as T[] }
   if (!input.earlierCompReceipt || (input.incomingReceipt.hops?.length ?? 0) < 2 || (input.earlierCompReceipt.hops?.length ?? 0) < 2) return none
@@ -944,14 +1035,15 @@ function matchRootViolationQuotientComposite<T extends UpstreamSupersessionEndpo
   if (!inTerm || !exTerm) return none
   const inSubject: DedupSubject = {
     origin: input.incomingOrigin, method: inTerm.method, endpoint: inTerm.normalizedEndpoint, compositeReceipt: input.incomingReceipt,
-    vulnClass: input.incomingVulnClass ?? null, terminalOracleFamily: input.incomingOracleFamily ?? null,
+    vulnClass: input.incomingVulnClass ?? null, cwe: input.incomingCwe ?? null, terminalOracleFamily: input.incomingOracleFamily ?? null,
+    hopActors: input.incomingHopActors ?? null,
   }
   const exSubject: DedupSubject = {
     origin: input.earlierOrigin, method: exTerm.method, endpoint: exTerm.normalizedEndpoint, compositeReceipt: input.earlierCompReceipt,
     vulnClass: input.earlierVulnClass ?? null, cwe: input.earlierCwe ?? null, terminalOracleFamily: input.earlierOracleFamily ?? null,
+    hopActors: input.earlierHopActors ?? null,
   }
-  const inEdge = extractRootViolationEdge(inSubject), exEdge = extractRootViolationEdge(exSubject)
-  if (!isAnchoredRootEdge(inEdge) || !isAnchoredRootEdge(exEdge) || !rootViolationEdgesEquivalent(inEdge, exEdge, { origin: DEFAULT_ORIGIN_POLICY })) return none
+  if (!rootViolationQuotient.matches(inSubject, exSubject, { origin: DEFAULT_ORIGIN_POLICY })) return none
   return compareImpactDepth(inSubject, exSubject) > 0
     ? { direction: 'incoming_supersedes_earlier', matched: [exTerm], rootViolationQuotient: true }
     : { direction: 'earlier_supersedes_incoming', matched: [inTerm], rootViolationQuotient: true }

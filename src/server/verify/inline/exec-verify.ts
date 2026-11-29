@@ -108,7 +108,7 @@ import { canaries, findings, type ReplayProofReceiptRow } from '../../storage/sc
 
 export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
 import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../storage/repos/findings.ts'
-import { isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, originsEquivalentForAgentProofDedupe, resolveCompositeSupersessionMatch } from '../../core/dedup/index.ts'
+import { chainFindingHopActors, chainFindingRootViolationKey, classifyRootViolationQuotientPair, isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, matchRootViolationQuotientFindings, originsEquivalentForAgentProofDedupe, planRestoredChainRededup, resolveCompositeSupersessionMatch, rollupRootViolationBlastRadius } from '../../core/dedup/index.ts'
 export { originsEquivalentForAgentProofDedupe }
 import { citedProofExchangeIds, evaluateProofPromotion } from '../../oracle-spec.ts'
 export { isGenericSharedAuthOrUtilityEndpoint }
@@ -2576,11 +2576,12 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       : null
     const fingerprintHash = computedFingerprint?.hash
     const incomingCompositeSig = cleanCompositeBundle ? extractCompositeChainDedupSignature({ origin, compositeReceipt: cleanCompositeBundle.receipt, compositeVerification: cleanCompositeBundle.verification, hostExchanges: hostExchangeById }) : null
+    const incomingQuotientEvidence = cleanCompositeBundle ? agentProofFindingEvidence(cleanCompositeBundle, gate, allSecrets) : null // W2-P2: receipt + host hopActors anchor the root edge at the store chokepoint; a `quotientLateral` keeps its own evidence/spec (bound to the canonical findingId) so the upsert rolls it into `evidence.blastRadius[]`
     const primaryDup = this.storage.findDuplicateChainFinding(run.id, run.goalRevision, {
       origin,
       cwe: attribution.cwe,
       category: attribution.category,
-      title: cleanTitle,
+      title: cleanTitle, status: gate.promotion.status, severity, ...(incomingQuotientEvidence ? { evidence: incomingQuotientEvidence } : {}),
       ...(proofTarget.endpoint ? { endpoint: proofTarget.endpoint } : {}),
       ...(proofTarget.method ? { method: proofTarget.method } : {}),
       ...(fingerprintHash ? { fingerprintHash } : {}),
@@ -2604,7 +2605,8 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     const existingHasComposite = Boolean(existingDup && existingRowHasCompositeProof(existingDup, existingSpecRow))
     const incomingUpgradesComposite = Boolean(
       gate.promoted && cleanCompositeBundle && existingDup && compositeChainRichnessScore(incomingCompositeSig) > compositeChainRichnessScore(extractRowCompositeSignature(existingDup, existingSpecRow)))
-    const reuseExistingConfirmedSpec = Boolean(existingDup && existingDup.finding.status === 'confirmed' && existingCanonicalSpecId && (!cleanCompositeBundle || !gate.promoted || (existingHasComposite && !incomingUpgradesComposite)))
+    const quotientLateral = Boolean(existingDup && gate.promoted && incomingQuotientEvidence && existingDup.finding.status === 'confirmed' && classifyRootViolationQuotientPair({ origin, cwe: attribution.cwe, severity, status: gate.promotion.status, evidence: incomingQuotientEvidence }, existingDup.finding) === 'lateral')
+    const reuseExistingConfirmedSpec = Boolean(!quotientLateral && existingDup && existingDup.finding.status === 'confirmed' && existingCanonicalSpecId && (!cleanCompositeBundle || !gate.promoted || (existingHasComposite && !incomingUpgradesComposite)))
 
     let canonicalSpecId: string
     if (reuseExistingConfirmedSpec) {
@@ -2685,11 +2687,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
           exchangeIds: existingDup ? [...new Set([...(existingDup.finding.exchangeIds ?? []), ...incomingExchangeIds])] : incomingExchangeIds,
           evidenceIds: existingDup ? [...new Set([...existingDup.finding.evidenceIds, artifact.id])] : [artifact.id],
           // E1 / A4: persisted verified terminal, hop count, chain shape, and any gate blockers.
-          evidence: agentProofFindingEvidence(
-            cleanCompositeBundle,
-            gate,
-            allSecrets,
-          ),
+          evidence: incomingQuotientEvidence ?? agentProofFindingEvidence(cleanCompositeBundle, gate, allSecrets),
           scopeRevision: run.scopeRevision,
         }
     const upsertAssetId = existingDup?.assetId ?? asset.id
@@ -2706,6 +2704,8 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
         cleanCompositeBundle.verification,
       )
     }
+    const rootViolationKey = savedFinding.status === 'confirmed' ? chainFindingRootViolationKey(savedFinding) : null // W2-P2 live frontier closure of the confirmed anchored root edge
+    if (rootViolationKey) this.host.postVerificationVerdict(run, { replaySpecId: canonicalSpecId, findingId: savedFinding.id, rootViolationKey, title: savedFinding.title, status: savedFinding.status, verificationTier: savedFinding.verificationTier ?? null, assignmentId: assignment.id, refStepId: assignment.stepId ?? null })
     recordReportedFindingCoverage(this.storage, run, assignment.id, origin, attribution.category, `${gate.promoted ? 'Confirmed' : 'Held at needs_review'} via agent script proof: ${cleanTitle}`, findingId, (r, o) => this.host.permitted(r, o))
     this.storage.event(run.id, 'agent.script_proof_confirmed', gate.promoted ? `Agent script proof confirmed a ${attribution.label} finding on ${origin}.` : `Agent script proof receipt verified on ${origin}, but the ${attribution.label} finding is held at needs_review (${gate.promotion.blockers.join(', ')}).`, {
       findingId,
@@ -2735,20 +2735,18 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
   }
 
   /**
-   * R3-H-13: Restore any findings previously superseded by `findingId` whenever `findingId`
-   * transitions to a non-confirmed status.
+   * R3-H-13: Restore any findings previously superseded by `findingId` whenever `findingId` transitions to a non-confirmed status;
+   * each restored chain row re-dedups at the store chokepoint (incl. the W2-P2 quotient) and re-collapses onto any other confirmed canonical finding.
    */
   private restoreSupersededDependents(run: Run, findingId: string): string[] {
-    const dependentRows = this.storage.db.select().from(findings).where(and(
-      eq(findings.runId, run.id),
-      eq(findings.supersededByFindingId, findingId),
-    )).all()
+    const dependentRows = this.storage.db.select().from(findings).where(and(eq(findings.runId, run.id), eq(findings.supersededByFindingId, findingId))).all()
     const restoredIds: string[] = []
     for (const dep of dependentRows) {
-      this.storage.updateProposedFinding(run, dep.id, {
-        supersededByFindingId: null,
-      })
-      restoredIds.push(dep.id)
+      const restored = this.storage.updateProposedFinding(run, dep.id, { supersededByFindingId: null })
+      const plan = dep.findingKind === 'multi_step_chain' ? planRestoredChainRededup(restored, this.storage.findDuplicateChainFinding(run.id, dep.goalRevision, restored, dep.id)?.finding, findingId) : null
+      if (plan?.canonicalEvidence) this.storage.updateProposedFinding(run, plan.canonicalId, { finding: { evidence: plan.canonicalEvidence } as Partial<Finding> })
+      if (plan) this.storage.updateProposedFinding(run, dep.id, { supersededByFindingId: plan.canonicalId })
+      else restoredIds.push(dep.id)
     }
     return restoredIds
   }
@@ -2777,17 +2775,11 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     if (!upstreamEndpoints.length) return []
 
     const upstreamNonGenericByExchangeId = new Map<string, SupersessionEndpointSpec>()
-    for (const up of upstreamEndpoints) {
-      if (up.exchangeId && !isGenericSharedAuthOrUtilityEndpoint(up.normalizedEndpoint)) {
-        upstreamNonGenericByExchangeId.set(up.exchangeId, up)
-      }
-    }
+    for (const up of upstreamEndpoints) if (up.exchangeId && !isGenericSharedAuthOrUtilityEndpoint(up.normalizedEndpoint)) upstreamNonGenericByExchangeId.set(up.exchangeId, up)
 
-    const rows = this.storage.db.select().from(findings).where(and(
-      eq(findings.runId, run.id),
-      eq(findings.goalRevision, run.goalRevision),
-    )).all()
+    const rows = this.storage.db.select().from(findings).where(and(eq(findings.runId, run.id), eq(findings.goalRevision, run.goalRevision))).all()
     if (!rows.length) return []
+    let incomingRow = rows.find(r => r.id === newFindingId) // W2-P2: incoming cwe / host hopActors feed the root-violation quotient
 
     const allSpecs = this.storage.listReplaySpecs(run.id)
     const specById = new Map(allSpecs.map(s => [s.id, s]))
@@ -2798,10 +2790,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     const upstreamNonGeneric = upstreamEndpoints.filter(up => !isGenericSharedAuthOrUtilityEndpoint(up.normalizedEndpoint))
     const supersededIds: string[] = []
     for (const row of rows) {
-      if (row.id === newFindingId) continue
-      if (row.supersededByFindingId || row.finding.supersededByFindingId) continue
-      if (row.finding.status !== 'confirmed') continue
-      if (row.provenance === 'floor') continue
+      if (row.id === newFindingId || row.supersededByFindingId || row.finding.supersededByFindingId || row.finding.status !== 'confirmed' || row.provenance === 'floor') continue
 
       const linkedSpec = (row.replaySpecId ? specById.get(row.replaySpecId) : undefined)
         ?? specByFindingId.get(row.id)
@@ -2826,9 +2815,13 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       // 1) Require verified signed upstream transcript match with exact origin & explicit HTTP method
       // (or direct signed exchangeId overlap / exact same-terminal multi-hop composite dedup).
       const earlierMeta = extractExistingFindingTargetMeta(row, linkedSpec)
+      const earlierVulnClass = earlierCompReceipt?.terminalVulnClass
+        ?? linkedSpec?.proofReceipt?.receipt?.vulnClass
+        ?? persistedAgentScriptOf(linkedSpec?.spec)?.envelope.vulnClass
+        ?? null
       const matchedUpstreamSpecs: SupersessionEndpointSpec[] = []
       let supersessionDir: 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming' = 'incoming_supersedes_earlier'
-      let isSameTerminalMatch = false
+      let isSameTerminalMatch = false, isRootViolationQuotient = false
       if (earlierEndpoints.length > 0 && isEndpointSubsetOfUpstream(earlierEndpoints, upstreamEndpoints)) {
         for (const ep of earlierEndpoints) {
           if (isGenericSharedAuthOrUtilityEndpoint(ep.normalizedEndpoint)) continue
@@ -2845,28 +2838,35 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
           incomingUpstreamNonGeneric: upstreamNonGeneric, earlierCompReceipt, earlierOrigin: row.finding.origin,
           earlierTerminalEndpoint: earlierMeta.normalizedEndpoint ? `${earlierMeta.method ?? ''} ${earlierMeta.normalizedEndpoint}`.trim() : null,
           earlierOracleFamily: earlierMeta.terminalOracleFamily, earlierEndpoints, endpointsMatchExact: supersessionEndpointsMatchExact, earlierCwe: row.finding.cwe,
+          incomingVulnClass: receipt.terminalVulnClass, incomingCwe: incomingRow?.finding.cwe ?? null, incomingHopActors: chainFindingHopActors(incomingRow?.finding),
+          earlierVulnClass, earlierHopActors: chainFindingHopActors(row.finding),
         })
         if (resSup.direction !== 'none') {
-          supersessionDir = resSup.direction; isSameTerminalMatch = Boolean(resSup.sameTerminal || resSup.sharedMintRoot); matchedUpstreamSpecs.push(...resSup.matched)
+          supersessionDir = resSup.direction; isSameTerminalMatch = Boolean(resSup.sameTerminal || resSup.sharedMintRoot); matchedUpstreamSpecs.push(...resSup.matched); isRootViolationQuotient = Boolean(resSup.rootViolationQuotient)
         }
       }
       if (!matchedUpstreamSpecs.length) continue
-      const earlierVulnClass = earlierCompReceipt?.terminalVulnClass
-        ?? linkedSpec?.proofReceipt?.receipt?.vulnClass
-        ?? persistedAgentScriptOf(linkedSpec?.spec)?.envelope.vulnClass
-        ?? null
       const preconditionVulnClasses = matchedUpstreamSpecs
         .map(up => up.preconditionVulnClass)
         .filter((cls): cls is string => Boolean(cls))
-      const classOk = isFindingClassSupersessionCompatible(
+      // The W2-P2 quotient is exempt from the terminal-class gate (the shared anchored root, not the terminal class, is the violation).
+      const classOk = isRootViolationQuotient || isFindingClassSupersessionCompatible(
         { cwe: row.finding.cwe, vulnClass: earlierVulnClass, terminalOracleFamily: earlierMeta.terminalOracleFamily },
         { terminalVulnClass: receipt.terminalVulnClass, terminalOracleFamily: compositeOracleFamily, preconditionVulnClasses },
       ) || (isSameTerminalMatch && isSameTerminalCompositeClassCompatible(
         { cwe: row.finding.cwe, vulnClass: earlierVulnClass, terminalOracleFamily: earlierMeta.terminalOracleFamily },
         { vulnClass: receipt.terminalVulnClass, terminalOracleFamily: compositeOracleFamily },
       ))
-      if (!classOk) continue
-
+      // A non-quotient match vetoed by the class gate falls through to the root-violation quotient before giving up.
+      const quotientDir = classOk || !incomingRow ? null : matchRootViolationQuotientFindings(incomingRow.finding, row.finding, { incoming: receipt, earlier: earlierCompReceipt })
+      if (!classOk && !quotientDir) continue
+      if (quotientDir) { supersessionDir = quotientDir; isRootViolationQuotient = true }
+      if (isRootViolationQuotient && incomingRow) {
+        // Persist the lateral terminal onto the surviving primary's `evidence.blastRadius[]` (deduplicated rollup).
+        const [primaryRow, lateralRow] = supersessionDir === 'incoming_supersedes_earlier' ? [incomingRow, row] : [row, incomingRow]
+        const updated = this.storage.updateProposedFinding(run, primaryRow.id, { finding: { evidence: rollupRootViolationBlastRadius(primaryRow.finding, lateralRow.finding) } as Partial<Finding> })
+        if (primaryRow === incomingRow) incomingRow = { ...incomingRow, finding: updated }
+      }
       if (supersessionDir === 'earlier_supersedes_incoming') {
         this.storage.updateProposedFinding(run, newFindingId, { supersededByFindingId: row.id })
         return supersededIds

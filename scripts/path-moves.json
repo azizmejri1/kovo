@@ -449,7 +449,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "13cc9933c183b036b7e553ef40a4972f3bc3b92d8a2fb68b139eb30244c6a6fc"
+      "astFingerprint": "06ad431fe1b4abfc59db7801c35b5c0753183391dcf9f0d727460b632c69e28a"
     },
     {
       "from": "src/server/probe-plan.ts",
@@ -465,7 +465,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "5948af8eb954ed03ee793de01471f4063259233b249cd0b398ed1d971c5ec13c"
+      "astFingerprint": "28754316532b046780989cbcc2c7344aa229ee177b6e844b7cfba94c89c91b79"
     },
     {
       "from": "src/server/exec-worker-runner.ts",
@@ -545,7 +545,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "178a649c05abc63bdd79645899efc5bd60874b39e84318d4c040dcc5bfa7d202"
+      "astFingerprint": "1be73fe53b407a69ab89b005dc7b95585f3cf1c72fa5872123a291a0d8d0d805"
     },
     {
       "from": "src/server/verify-rpc.ts",

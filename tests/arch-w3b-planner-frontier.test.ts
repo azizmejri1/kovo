@@ -395,7 +395,7 @@ test('end-to-end: compose -> preview -> commit -> closeRootViolationEdge -> late
 function boardFixture(): { board: ExecBoardManager; evicted: string[] } {
   const evicted: string[] = []
   const host = {
-    storage: { boardMember: () => null } as unknown as Store,
+    storage: { boardMember: () => null, listChainSteps: () => [], updateChainStep: () => undefined, event: () => undefined } as unknown as Store,
     warm: { evictRun: (runId: string) => { evicted.push(runId) } },
     boardHandleByAssignment: new Map<string, string>(),
     approvedOriginsSet: () => new Set<string>(),

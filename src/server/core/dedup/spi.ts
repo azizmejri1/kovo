@@ -13,7 +13,7 @@
 import { normalizeEndpointTemplate } from './finding-fingerprint.ts'
 import { DEFAULT_ORIGIN_POLICY } from './origin-policy.ts'
 import type { OriginPolicy } from './origin-policy.ts'
-import { compareImpactDepth, extractRootViolationEdge, rootViolationEdgesEquivalent, toBlastRadiusImpact } from './root-violation-edge.ts'
+import { compareImpactDepth, extractRootViolationEdge, rootViolationEdgesEquivalent, rootViolationQuotientMatches, toBlastRadiusImpact } from './root-violation-edge.ts'
 import type { BlastRadiusImpact, RootViolationEdge } from './root-violation-edge.ts'
 
 export { createOriginPolicy, DEFAULT_ORIGIN_POLICY, defaultOriginPolicy, originsEquivalent } from './origin-policy.ts'
@@ -37,6 +37,8 @@ export interface DedupSubject {
   readonly impactTier?: 'exec_or_mutation' | 'secret_read' | 'data_read' | 'metadata_read' | null
   /** Raw composite proof receipt (hops + causal edges + terminal impact). */
   readonly compositeReceipt?: unknown
+  /** Host-resolved persona per composite hop id (`evidence.hopActors`); the root hop's entry anchors `sourcePrincipal`. */
+  readonly hopActors?: Readonly<Record<string, string | null>> | null
   /** Explicitly supplied root boundary violation; wins over receipt extraction. */
   readonly rootViolationEdge?: RootViolationEdge | null
   readonly blastRadius?: readonly BlastRadiusImpact[] | null
@@ -75,15 +77,11 @@ function methodToken(raw: string | null | undefined): string | null {
 
 const QUOTIENT_RULE_ID = 'root_violation_quotient' satisfies DedupRuleId
 
-/** Both subjects flow from one equivalent root boundary violation (`./root-violation-edge.ts`). */
+/** Both subjects flow from one equivalent, host-anchored root boundary violation (`./root-violation-edge.ts`). */
 export const rootViolationQuotient: DedupRule = Object.freeze<DedupRule>({
   id: QUOTIENT_RULE_ID,
-  description: 'both subjects flow from one policy-equivalent root boundary violation edge (lateral blast radius)',
-  matches: (candidate, existing, policy) => {
-    const a = extractRootViolationEdge(candidate)
-    const b = a ? extractRootViolationEdge(existing) : null
-    return Boolean(a && b && rootViolationEdgesEquivalent(a, b, policy))
-  },
+  description: 'both subjects flow from one policy-equivalent, host-anchored root boundary violation edge (lateral blast radius)',
+  matches: (candidate, existing, policy) => rootViolationQuotientMatches(candidate, existing, policy),
 })
 
 export const DEDUP_RULES: readonly DedupRule[] = Object.freeze([
@@ -138,9 +136,10 @@ export function dedupe(
   }
   if (!quotient) return failed === null ? { duplicate: true, rejectedBy: null } : { duplicate: false, rejectedBy: failed }
   if (constraintCount > 0 && failed === null) {
+    // Distinct roots veto a constraint match on structural edge identity alone (anchoring only gates collapse).
     const a = extractRootViolationEdge(candidate)
     const b = a ? extractRootViolationEdge(existing) : null
-    return a && b && !quotient.matches(candidate, existing, policy)
+    return a && b && !rootViolationEdgesEquivalent(a, b, policy)
       ? { duplicate: false, rejectedBy: QUOTIENT_RULE_ID }
       : { duplicate: true, rejectedBy: null }
   }
