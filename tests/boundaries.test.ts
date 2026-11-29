@@ -11,7 +11,12 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import ts from 'typescript'
-import { aliasMatches, evaluateAliasedCountBaseline, loadMoveLedger } from '../scripts/lib/path-aliases.ts'
+import {
+  aliasMatches,
+  evaluateAliasedCountBaseline,
+  expandPathAliases,
+  loadMoveLedger,
+} from '../scripts/lib/path-aliases.ts'
 import { declarativeReplaySpecSchema, containsDestructivePayload } from '../src/replay-spec.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
@@ -1562,6 +1567,9 @@ test('WS-20 AST lint: EgressGateway direct egress* and loopback-proxy usage stay
   const repoRoot = resolve(import.meta.dirname, '..')
   const serverDir = join(repoRoot, 'src', 'server')
   const files = walkServerTsFiles(serverDir)
+  // Allowlist paths resolve through the W0-A move ledger (`scripts/path-moves.json`) so
+  // ledger-recorded moves keep their allowance without manual desync.
+  const moveLedger = loadMoveLedger(repoRoot)
 
   // Direct EgressGateway.egress* / egressHttp2 transport calls are strictly confined to broker/gateway/provider/auth
   // plus the bounded read-only public HTTPS advisory/web-search tool (`allowLocalLab: false, allowHttp: false`)
@@ -1575,12 +1583,14 @@ test('WS-20 AST lint: EgressGateway direct egress* and loopback-proxy usage stay
     'src/server/verify-rpc.ts': 0,
   }
 
-  const loopbackProxyAllowlist = new Set([
-    'src/server/egress-gateway.ts',
-    'src/server/persona-auth.ts',
-    'src/server/browser-session-auth.ts',
-    'src/server/scoped-browser.ts',
-  ])
+  const loopbackProxyAllowlist = new Set(
+    [
+      'src/server/egress-gateway.ts',
+      'src/server/persona-auth.ts',
+      'src/server/browser-session-auth.ts',
+      'src/server/scoped-browser.ts',
+    ].flatMap(p => expandPathAliases(p, moveLedger)),
+  )
 
   const egressHits = new Map<string, string[]>()
   const violations: string[] = []
@@ -1648,11 +1658,10 @@ test('WS-20 AST lint: EgressGateway direct egress* and loopback-proxy usage stay
     visit(sf)
   }
 
-  for (const [rel, hits] of egressHits) {
-    const cap = egressCallAllowlist[rel] ?? 0
-    if (hits.length > cap) {
-      violations.push(`${rel} has ${hits.length} direct EgressGateway.egress* call(s) (allowed <= ${cap}):\n  ${hits.join('\n  ')}`)
-    }
+  const egressHitCounts = Object.fromEntries([...egressHits].map(([rel, hits]) => [rel, hits.length]))
+  for (const v of evaluateAliasedCountBaseline(egressHitCounts, egressCallAllowlist, moveLedger)) {
+    const hits = v.group.flatMap(rel => egressHits.get(rel) ?? [])
+    violations.push(`${v.group.join(' + ')} has ${v.actual} direct EgressGateway.egress* call(s) (allowed <= ${v.allowed}):\n  ${hits.join('\n  ')}`)
   }
   assert.deepEqual(
     violations,
