@@ -29,7 +29,7 @@ import type {
 } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { chainFindingDedupKey } from '../../../report-summary.ts'
-import { classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, mergeChainFindingWithCompositeUpgrade, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../core/dedup/composite-chain-dedup.ts'
+import { canonicalAliasOrigin, classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, mergeChainFindingWithCompositeUpgrade, sortChainDuplicateRows, type CompositeChainDedupSignature, type OriginPolicy } from '../../core/dedup/composite-chain-dedup.ts'
 export { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, sortChainDuplicateRows, type CompositeChainDedupSignature }
 import type { FindingProvenance, FindingVerificationClass } from '../../../report-summary.ts'
 import { isTerminalRunStatus } from '../../run-status.ts'
@@ -2263,13 +2263,13 @@ export class FindingsRepository {
       compositeSignature?: CompositeChainDedupSignature | null
       status?: Finding['status']; severity?: Finding['severity'] // W2-P2 quotient collapses only a `confirmed` candidate onto a `confirmed` row
     },
-    excludeId?: string,
+    excludeId?: string, originPolicy?: OriginPolicy, // P2 Fix 2a: transcript-witnessed proxy aliases (default: D2=B, none declared)
   ) {
     const originWide = isOriginWideCwe(candidate.cwe, candidate.category)
     const legacyKey = chainFindingDedupKey(candidate)
     const candidateHash = candidate.fingerprintHash ?? (candidate.endpoint
       ? computeFindingFingerprint({
-          origin: candidate.origin,
+          origin: canonicalAliasOrigin(candidate.origin, originPolicy),
           cwe: candidate.cwe,
           category: candidate.category,
           endpoint: candidate.endpoint,
@@ -2288,11 +2288,11 @@ export class FindingsRepository {
       const rowHash = row.fingerprintHash ?? row.finding.fingerprintHash ?? null
       if (candidateHash && rowHash && candidateHash === rowHash) return true
       // W2-P2 quotient (before the class gate): one host-anchored root edge, strict D2=B on the ROOT-HOP origin, collapses lateral terminals (blast-radius rollup on merge).
-      if (candidate.status === 'confirmed' && row.finding.status === 'confirmed' && candidate.evidence?.compositeReceipt && classifyRootViolationQuotientPair(candidate, row.finding) !== 'none') return true
+      if (candidate.status === 'confirmed' && row.finding.status === 'confirmed' && candidate.evidence?.compositeReceipt && classifyRootViolationQuotientPair(candidate, row.finding, originPolicy) !== 'none') return true
       const sameClass = Boolean(candidateCwe && (row.finding.cwe ?? '').trim().toUpperCase() === candidateCwe)
       if (candidateHash && rowHash && !sameClass) return false
       if (candidateCompSig && candidateCompSig.hopCount >= 2 && sameClass) {
-        const res = matchesSameClassCompositeDuplicateRow(candidate.origin, candidateCompSig, row)
+        const res = matchesSameClassCompositeDuplicateRow(candidate.origin, candidateCompSig, row, originPolicy)
         rowCompSigById.set(row.id, res.rowSig)
         if (res.matched) return true
       }
@@ -2356,12 +2356,12 @@ export class FindingsRepository {
     finding: Finding,
     replaySpecId: string,
     sourceOrigins: string[],
-    options: FindingProvenanceOptions = {},
+    options: FindingProvenanceOptions & { originPolicy?: OriginPolicy } = {},
   ) {
     this.assertTenantRun(run.id)
     return this.session.transaction(() => {
       const byId = this.session.db.select().from(tables.findings).where(eq(tables.findings.id, finding.id)).get()
-      const dupRow = this.findDuplicateChainFinding(run.id, run.goalRevision, finding, byId?.id)
+      const dupRow = this.findDuplicateChainFinding(run.id, run.goalRevision, finding, byId?.id, options.originPolicy)
 
       // When a finding updates by ID and a separate duplicate row already exists for the same (origin, cwe),
       // merge into the canonical duplicate row (especially if confirmed) and remove the redundant row.
@@ -2398,7 +2398,7 @@ export class FindingsRepository {
       }
 
       const rawStoredFinding: Finding = targetRow
-        ? mergeChainFindingWithCompositeUpgrade(targetRow.finding, incoming)
+        ? mergeChainFindingWithCompositeUpgrade(targetRow.finding, incoming, options.originPolicy)
         : incoming
       const targetIsConfirmed = Boolean(targetRow && targetRow.finding.status === 'confirmed')
       const preservesConfirmedIdentity = targetIsConfirmed && targetRow!.finding.status === rawStoredFinding.status

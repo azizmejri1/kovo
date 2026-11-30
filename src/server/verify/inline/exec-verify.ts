@@ -108,7 +108,7 @@ import { canaries, findings, type ReplayProofReceiptRow } from '../../storage/sc
 
 export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
 import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../storage/repos/findings.ts'
-import { chainFindingHopActors, chainFindingRootViolationKey, classifyRootViolationQuotientPair, isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, matchRootViolationQuotientFindings, originsEquivalentForAgentProofDedupe, planRestoredChainRededup, resolveCompositeSupersessionMatch, rollupRootViolationBlastRadius } from '../../core/dedup/index.ts'
+import { canonicalAliasOrigin, chainFindingHopActors, chainFindingRootViolationKey, classifyRootViolationQuotientPair, isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, matchRootViolationQuotientFindings, originPolicyFromVerifyTranscript, originsEquivalentForAgentProofDedupe, planRestoredChainRededup, resolveCompositeSupersessionMatch, rollupRootViolationBlastRadius, withCallerDenials, withSecondaryConfirmedCompositeReceipt, type OriginPolicy } from '../../core/dedup/index.ts'
 export { originsEquivalentForAgentProofDedupe }
 import { citedProofExchangeIds, evaluateProofPromotion } from '../../oracle-spec.ts'
 export { isGenericSharedAuthOrUtilityEndpoint }
@@ -2442,7 +2442,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     // R3-H-15: Derive composite finding origin strictly from the terminal exchange's host-signed
     // `origin` in the transcript — NEVER from worker-declared `hops[terminal].target.origin`.
     // Reject/fail closed if the declared hop origin disagrees with its cited host-signed exchange.
-    const hostExchangeById = buildHostRecordedExchangeIndex(proof)
+    const hostExchangeById = buildHostRecordedExchangeIndex(proof), originPolicy = originPolicyFromVerifyTranscript(proof) // P2 Fix 2a: transcript-witnessed proxy aliases
     let compositeTerminalExchange: HostRecordedExchangeView | null = null
     let origin: string | undefined
     if (cleanCompositeBundle) {
@@ -2567,7 +2567,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     })
     const computedFingerprint = proofTarget.endpoint
       ? computeFindingFingerprint({
-          origin,
+          origin: canonicalAliasOrigin(origin, originPolicy),
           cwe: attribution.cwe,
           category: attribution.category,
           endpoint: proofTarget.endpoint,
@@ -2576,7 +2576,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       : null
     const fingerprintHash = computedFingerprint?.hash
     const incomingCompositeSig = cleanCompositeBundle ? extractCompositeChainDedupSignature({ origin, compositeReceipt: cleanCompositeBundle.receipt, compositeVerification: cleanCompositeBundle.verification, hostExchanges: hostExchangeById }) : null
-    const incomingQuotientEvidence = cleanCompositeBundle ? agentProofFindingEvidence(cleanCompositeBundle, gate, allSecrets) : null // W2-P2: receipt + host hopActors anchor the root edge at the store chokepoint; a `quotientLateral` keeps its own evidence/spec (bound to the canonical findingId) so the upsert rolls it into `evidence.blastRadius[]`
+    const incomingQuotientEvidence = cleanCompositeBundle ? withCallerDenials(agentProofFindingEvidence(cleanCompositeBundle, gate, allSecrets), proof) : null // W2-P2: receipt + host hopActors anchor the root edge at the store chokepoint; a `quotientLateral` keeps its own evidence/spec (bound to the canonical findingId) so the upsert rolls it into `evidence.blastRadius[]`
     const primaryDup = this.storage.findDuplicateChainFinding(run.id, run.goalRevision, {
       origin,
       cwe: attribution.cwe,
@@ -2586,7 +2586,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       ...(proofTarget.method ? { method: proofTarget.method } : {}),
       ...(fingerprintHash ? { fingerprintHash } : {}),
       ...(incomingCompositeSig ? { compositeSignature: incomingCompositeSig } : {}),
-    })
+    }, undefined, originPolicy)
     const existingDup = primaryDup ?? this.findCorroboratingAgentProofFinding(run, {
       origin,
       cwe: attribution.cwe,
@@ -2594,7 +2594,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       normalizedEndpoint: proofTarget.normalizedEndpoint,
       method: proofTarget.method,
       terminalOracleFamily: proofTarget.terminalOracleFamily,
-      compositeSignature: incomingCompositeSig,
+      compositeSignature: incomingCompositeSig, originPolicy,
     })
     const findingId = existingDup?.id ?? randomUUID()
     const effectiveFingerprintHash = existingDup?.fingerprintHash ?? existingDup?.finding.fingerprintHash ?? fingerprintHash
@@ -2605,7 +2605,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     const existingHasComposite = Boolean(existingDup && existingRowHasCompositeProof(existingDup, existingSpecRow))
     const incomingUpgradesComposite = Boolean(
       gate.promoted && cleanCompositeBundle && existingDup && compositeChainRichnessScore(incomingCompositeSig) > compositeChainRichnessScore(extractRowCompositeSignature(existingDup, existingSpecRow)))
-    const quotientLateral = Boolean(existingDup && gate.promoted && incomingQuotientEvidence && existingDup.finding.status === 'confirmed' && classifyRootViolationQuotientPair({ origin, cwe: attribution.cwe, severity, status: gate.promotion.status, evidence: incomingQuotientEvidence }, existingDup.finding) === 'lateral')
+    const quotientLateral = Boolean(existingDup && gate.promoted && incomingQuotientEvidence && existingDup.finding.status === 'confirmed' && classifyRootViolationQuotientPair({ origin, cwe: attribution.cwe, severity, status: gate.promotion.status, evidence: incomingQuotientEvidence }, existingDup.finding, originPolicy) === 'lateral')
     const reuseExistingConfirmedSpec = Boolean(!quotientLateral && existingDup && existingDup.finding.status === 'confirmed' && existingCanonicalSpecId && (!cleanCompositeBundle || !gate.promoted || (existingHasComposite && !incomingUpgradesComposite)))
 
     let canonicalSpecId: string
@@ -2660,7 +2660,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
           replaySpecId: canonicalSpecId,
           exchangeIds: [...new Set([...(existingDup.finding.exchangeIds ?? []), ...incomingExchangeIds])],
           evidenceIds: [...new Set([...existingDup.finding.evidenceIds, artifact.id])],
-          scopeRevision: run.scopeRevision,
+          scopeRevision: run.scopeRevision, ...(gate.promoted && incomingQuotientEvidence ? { evidence: withSecondaryConfirmedCompositeReceipt((existingDup.finding as { evidence?: Record<string, unknown> }).evidence, incomingQuotientEvidence) } : {}), // F8: keep a distinct confirmed composite
         }
       : {
           id: findingId,
@@ -2694,14 +2694,14 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     const upsertOrigins = existingDup
       ? [...new Set([...existingDup.sourceOrigins, origin])]
       : [origin]
-    const savedFinding = this.storage.upsertChainFinding(run, upsertAssetId, finding, canonicalSpecId, upsertOrigins)
+    const savedFinding = this.storage.upsertChainFinding(run, upsertAssetId, finding, canonicalSpecId, upsertOrigins, { originPolicy })
     if (cleanCompositeBundle && gate.promoted) {
       this.supersedeUpstreamCompositeFindings(
         run,
         savedFinding.id,
         cleanCompositeBundle.receipt,
         hostExchangeById,
-        cleanCompositeBundle.verification,
+        cleanCompositeBundle.verification, originPolicy,
       )
     }
     const rootViolationKey = savedFinding.status === 'confirmed' ? chainFindingRootViolationKey(savedFinding) : null // W2-P2 live frontier closure of the confirmed anchored root edge
@@ -2769,7 +2769,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     newFindingId: string,
     receipt: CompositeProofReceipt,
     hostExchanges: ReadonlyMap<string, HostRecordedExchangeView>,
-    verification?: CompositeReceiptVerification | null,
+    verification?: CompositeReceiptVerification | null, originPolicy?: OriginPolicy,
   ): string[] {
     const upstreamEndpoints = extractCompositeUpstreamEndpoints(receipt, hostExchanges)
     if (!upstreamEndpoints.length) return []
@@ -2839,7 +2839,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
           earlierTerminalEndpoint: earlierMeta.normalizedEndpoint ? `${earlierMeta.method ?? ''} ${earlierMeta.normalizedEndpoint}`.trim() : null,
           earlierOracleFamily: earlierMeta.terminalOracleFamily, earlierEndpoints, endpointsMatchExact: supersessionEndpointsMatchExact, earlierCwe: row.finding.cwe,
           incomingVulnClass: receipt.terminalVulnClass, incomingCwe: incomingRow?.finding.cwe ?? null, incomingHopActors: chainFindingHopActors(incomingRow?.finding),
-          earlierVulnClass, earlierHopActors: chainFindingHopActors(row.finding),
+          earlierVulnClass, earlierHopActors: chainFindingHopActors(row.finding), originPolicy,
         })
         if (resSup.direction !== 'none') {
           supersessionDir = resSup.direction; isSameTerminalMatch = Boolean(resSup.sameTerminal || resSup.sharedMintRoot); matchedUpstreamSpecs.push(...resSup.matched); isRootViolationQuotient = Boolean(resSup.rootViolationQuotient)
@@ -2858,13 +2858,13 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
         { vulnClass: receipt.terminalVulnClass, terminalOracleFamily: compositeOracleFamily },
       ))
       // A non-quotient match vetoed by the class gate falls through to the root-violation quotient before giving up.
-      const quotientDir = classOk || !incomingRow ? null : matchRootViolationQuotientFindings(incomingRow.finding, row.finding, { incoming: receipt, earlier: earlierCompReceipt })
+      const quotientDir = classOk || !incomingRow ? null : matchRootViolationQuotientFindings(incomingRow.finding, row.finding, { incoming: receipt, earlier: earlierCompReceipt }, originPolicy)
       if (!classOk && !quotientDir) continue
       if (quotientDir) { supersessionDir = quotientDir; isRootViolationQuotient = true }
       if (isRootViolationQuotient && incomingRow) {
         // Persist the lateral terminal onto the surviving primary's `evidence.blastRadius[]` (deduplicated rollup).
         const [primaryRow, lateralRow] = supersessionDir === 'incoming_supersedes_earlier' ? [incomingRow, row] : [row, incomingRow]
-        const updated = this.storage.updateProposedFinding(run, primaryRow.id, { finding: { evidence: rollupRootViolationBlastRadius(primaryRow.finding, lateralRow.finding) } as Partial<Finding> })
+        const updated = this.storage.updateProposedFinding(run, primaryRow.id, { finding: { evidence: rollupRootViolationBlastRadius(primaryRow.finding, lateralRow.finding, originPolicy) } as Partial<Finding> })
         if (primaryRow === incomingRow) incomingRow = { ...incomingRow, finding: updated }
       }
       if (supersessionDir === 'earlier_supersedes_incoming') {
@@ -2882,7 +2882,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     candidate: {
       origin: string; cwe: string; category: TaxonomyCategory
       normalizedEndpoint: string | null; method: string | null; terminalOracleFamily: string | null
-      compositeSignature?: CompositeChainDedupSignature | null
+      compositeSignature?: CompositeChainDedupSignature | null; originPolicy?: OriginPolicy
     },
   ): typeof findings.$inferSelect | undefined {
     const hasCompositeSig = Boolean(candidate.compositeSignature && candidate.compositeSignature.hopCount >= 2)
@@ -2912,10 +2912,10 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
       if (hasCompositeSig) sigByRowId.set(row.id, existingSig)
       const bothMultiHopComposite = Boolean(hasCompositeSig && existingSig && existingSig.hopCount >= 2)
       if (!bothMultiHopComposite && candidate.normalizedEndpoint && meta.normalizedEndpoint === candidate.normalizedEndpoint && methodsCompatibleForAgentProofDedupe(candidate.method, meta.method) && vulnEquiv) {
-        return existingOrigins.some(existingOrigin => originsEquivalentForAgentProofDedupe(candidate.origin, existingOrigin, candidate.normalizedEndpoint!))
+        return existingOrigins.some(existingOrigin => originsEquivalentForAgentProofDedupe(candidate.origin, existingOrigin, candidate.normalizedEndpoint!, candidate.originPolicy))
       }
       if (bothMultiHopComposite && candidate.compositeSignature && existingSig) {
-        const originsEquivalent = existingOrigins.some(existingOrigin => compositeChainOriginsEquivalent(candidate.origin, existingOrigin))
+        const originsEquivalent = existingOrigins.some(existingOrigin => compositeChainOriginsEquivalent(candidate.origin, existingOrigin, candidate.originPolicy))
         return classifyCompositeChainOverlap(candidate.compositeSignature, existingSig, { originsEquivalent, vulnClassesEquivalent: vulnEquiv }) === 'collapse_in_place'
       }
       return false

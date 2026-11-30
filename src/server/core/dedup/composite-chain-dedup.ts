@@ -11,13 +11,15 @@ import { normalizeEndpointTemplate, normalizeOrigin } from './finding-fingerprin
 import { DEFAULT_ORIGIN_POLICY, effectiveUrlPort, isLoopbackHostname } from './origin-policy.ts'
 import type { OriginPolicy } from './origin-policy.ts'
 import {
-  blastRadiusImpactsEquivalent, compareImpactDepth, extractRootViolationEdge, isGenericSharedAuthOrUtilityEndpoint, rollupBlastRadius, rootViolationEdgeKey, toBlastRadiusImpact,
+  blastRadiusImpactsEquivalent, compareImpactDepth, extractRootViolationEdge, isGenericSharedAuthOrUtilityEndpoint, rollupBlastRadius, rootViolationEdgeKey, selectPersonaRootMintHop, toBlastRadiusImpact,
 } from './root-violation-edge.ts'
-import type { BlastRadiusImpact } from './root-violation-edge.ts'
+import type { BlastRadiusImpact, CallerDenial, RootMintSubject } from './root-violation-edge.ts'
 import { dedupe, rootViolationQuotient } from './spi.ts'
 import type { DedupPolicy, DedupSubject } from './spi.ts'
 
 export { isGenericSharedAuthOrUtilityEndpoint } from './root-violation-edge.ts'
+export { canonicalAliasOrigin, originPolicyFromVerifyTranscript } from './origin-policy.ts'
+export type { OriginPolicy } from './origin-policy.ts'
 
 const LEADING_VERB_RE = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|TRACE)\s+(.+)$/i
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -69,8 +71,8 @@ function isLocalAliasHostname(host: string): boolean {
  * Host-alias origin equivalence for shared-root-cause dedup: exact/loopback equivalence, or the same scheme +
  * effective port where both hostnames are local-lab aliases. Distinct ports NEVER alias (distinct apps/twins).
  */
-export function compositeOriginsHostAliasEquivalent(originA: string | null | undefined, originB: string | null | undefined): boolean {
-  if (compositeChainOriginsEquivalent(originA, originB)) return true
+export function compositeOriginsHostAliasEquivalent(originA: string | null | undefined, originB: string | null | undefined, policy: OriginPolicy = DEFAULT_ORIGIN_POLICY): boolean {
+  if (compositeChainOriginsEquivalent(originA, originB, policy)) return true
   try {
     const uA = new URL(normalizeOrigin(originA ?? '')), uB = new URL(normalizeOrigin(originB ?? ''))
     return uA.protocol === uB.protocol && effectiveUrlPort(uA) === effectiveUrlPort(uB)
@@ -309,7 +311,7 @@ export function chainFindingHopActors(f: RootViolationFindingLike | null | undef
 }
 
 /** Dedup subject for a chain finding (root-violation quotient + blast-radius projection), threading host `hopActors`. */
-function chainFindingSubject(f: RootViolationFindingLike): DedupSubject {
+function chainFindingSubject(f: RootViolationFindingLike): RootMintSubject {
   const ev = f.evidence ?? undefined
   const receipt = ev?.compositeReceipt as { terminalVulnClass?: unknown } | undefined
   const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
@@ -317,8 +319,11 @@ function chainFindingSubject(f: RootViolationFindingLike): DedupSubject {
     origin: f.origin, findingId: f.id ?? null, cwe: f.cwe ?? null, severity: f.severity ?? null, compositeReceipt: ev?.compositeReceipt,
     hopActors: hopActorsOf(ev), vulnClass: str(receipt?.terminalVulnClass), terminalOracleFamily: str(ev?.terminalOracleFamily),
     endpoint: str(ev?.terminalEndpoint), blastRadius: Array.isArray(ev?.blastRadius) ? ev.blastRadius as BlastRadiusImpact[] : null,
+    callerDenials: callerDenialsOf(ev),
   }
 }
+const callerDenialsOf = (ev: Record<string, unknown> | null | undefined): CallerDenial[] | null =>
+  Array.isArray(ev?.callerDenials) ? ev.callerDenials as CallerDenial[] : null
 
 /**
  * Store-chokepoint quotient classification of a candidate against an existing chain finding: `none` when they
@@ -367,6 +372,7 @@ export function matchRootViolationQuotientFindings(
   incoming: RootViolationFindingLike,
   earlier: RootViolationFindingLike,
   receipts: { incoming?: RawCompositeReceiptLike | null; earlier?: RawCompositeReceiptLike | null } = {},
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming' | null {
   const inEv = evidenceOf(incoming), exEv = evidenceOf(earlier)
   const inReceipt = receipts.incoming ?? (inEv?.compositeReceipt as RawCompositeReceiptLike | undefined)
@@ -378,6 +384,7 @@ export function matchRootViolationQuotientFindings(
     incomingVulnClass: str(inReceipt.terminalVulnClass), incomingCwe: incoming.cwe ?? null, incomingHopActors: hopActorsOf(inEv),
     earlierCompReceipt: exReceipt, earlierOrigin: earlier.origin, earlierTerminalEndpoint: str(exEv?.terminalEndpoint), earlierOracleFamily: str(exEv?.terminalOracleFamily),
     earlierVulnClass: str(exReceipt?.terminalVulnClass), earlierCwe: earlier.cwe ?? null, earlierHopActors: hopActorsOf(exEv),
+    incomingCallerDenials: callerDenialsOf(inEv), earlierCallerDenials: callerDenialsOf(exEv), originPolicy: policy,
   })
   return res.direction === 'none' ? null : res.direction
 }
@@ -391,10 +398,11 @@ export function planRestoredChainRededup(
   restored: RootViolationFindingLike,
   canonical: (RootViolationFindingLike & { id: string }) | null | undefined,
   demotedFindingId: string,
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): { canonicalId: string; canonicalEvidence: Record<string, unknown> | null } | null {
   if (!canonical || canonical.id === demotedFindingId || canonical.status !== 'confirmed') return null
-  const lateral = classifyRootViolationQuotientPair(restored, canonical) === 'lateral'
-  return { canonicalId: canonical.id, canonicalEvidence: lateral ? rollupRootViolationBlastRadius(canonical, restored) : null }
+  const lateral = classifyRootViolationQuotientPair(restored, canonical, policy) === 'lateral'
+  return { canonicalId: canonical.id, canonicalEvidence: lateral ? rollupRootViolationBlastRadius(canonical, restored, policy) : null }
 }
 
 /**
@@ -420,11 +428,92 @@ export function mergeChainFindingWithCompositeUpgrade(existing: Finding, incomin
     impact: incoming.impact,
     ...(inEv ? { evidence: inEv } : {}),
   } as Finding
-  if (!sharedRoot) return base
-  const [primary, lateral] = promote ? [incoming, existing] : [existing, incoming]
   const baseEv = (base as Finding & { evidence?: Record<string, unknown> }).evidence
-  const evidence = rollupRootViolationBlastRadius({ ...primary, evidence: baseEv ?? null } as RootViolationFindingLike, lateral as RootViolationFindingLike, policy)
+  // F8: secondary confirmed composite receipts preserved on either side survive the merge (never silently dropped).
+  const secondaryEv = mergeSecondaryCompositeReceipts(baseEv, [inEv, exEv], null)
+  if (!sharedRoot) return secondaryEv === baseEv ? base : { ...base, evidence: secondaryEv } as Finding
+  const [primary, lateral] = promote ? [incoming, existing] : [existing, incoming]
+  const evidence = rollupRootViolationBlastRadius({ ...primary, evidence: secondaryEv ?? null } as RootViolationFindingLike, lateral as RootViolationFindingLike, policy)
   return { ...base, evidence } as Finding
+}
+
+/** A distinct confirmed composite proof preserved on the surviving finding (`evidence.secondaryCompositeReceipts[]`). */
+export interface SecondaryCompositeReceipt {
+  readonly chainSignature: string
+  readonly chainId: string | null
+  readonly hopCount: number
+  readonly compositeReceipt: unknown
+  readonly compositeVerification?: unknown
+  readonly hopActors?: HopActorMap | null
+  readonly terminalEndpoint?: string | null
+  readonly terminalOracleFamily?: string | null
+}
+
+/** Bound on preserved secondary composite receipts per finding (mirrors the blast-radius rollup bound). */
+const MAX_SECONDARY_COMPOSITE_RECEIPTS = 16
+
+/**
+ * Origin- and run-agnostic chain signature of a composite evidence object (hop count + terminal key + sorted
+ * non-generic hop keys; never the per-run chainId); `null` without a >=2-hop composite receipt.
+ */
+export function compositeChainSignatureKey(evidence: Record<string, unknown> | null | undefined): string | null {
+  const sig = extractCompositeChainDedupSignature({ origin: null, evidence: evidence ?? null })
+  if (!sig || sig.hopCount < 2 || !sig.terminalKey) return null
+  return [sig.hopCount, sig.terminalKey, [...sig.nonGenericHopKeys].sort().join(',')].join('|')
+}
+
+const secondaryReceiptsOf = (ev: Record<string, unknown> | null | undefined): SecondaryCompositeReceipt[] =>
+  Array.isArray(ev?.secondaryCompositeReceipts) ? (ev.secondaryCompositeReceipts as SecondaryCompositeReceipt[]).filter(r => r && typeof r.chainSignature === 'string') : []
+
+function toSecondaryCompositeReceipt(ev: Record<string, unknown> | null | undefined): SecondaryCompositeReceipt | null {
+  const chainSignature = compositeChainSignatureKey(ev)
+  if (!ev || !chainSignature) return null
+  const receipt = ev.compositeReceipt as { chainId?: unknown; hops?: unknown[] }
+  const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  return Object.freeze({
+    chainSignature, chainId: str(receipt?.chainId), hopCount: Array.isArray(receipt?.hops) ? receipt.hops.length : 0,
+    compositeReceipt: ev.compositeReceipt, ...(ev.compositeVerification ? { compositeVerification: ev.compositeVerification } : {}),
+    hopActors: hopActorsOf(ev), terminalEndpoint: str(ev.terminalEndpoint), terminalOracleFamily: str(ev.terminalOracleFamily),
+  })
+}
+
+/**
+ * Union the secondary composite receipts of `sources` (plus `extra`'s own primary composite) into `target`, keyed by
+ * chain signature: never duplicating `target`'s primary chain or an already-preserved signature. Returns `target`
+ * unchanged (same reference) when nothing new is preserved.
+ */
+function mergeSecondaryCompositeReceipts(
+  target: Record<string, unknown> | undefined,
+  sources: ReadonlyArray<Record<string, unknown> | null | undefined>,
+  extra: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | undefined {
+  const primarySig = compositeChainSignatureKey(target)
+  const current = secondaryReceiptsOf(target)
+  const seen = new Set([primarySig, ...current.map(r => r.chainSignature)])
+  const added: SecondaryCompositeReceipt[] = []
+  const extraReceipt = toSecondaryCompositeReceipt(extra)
+  for (const r of [...sources.flatMap(secondaryReceiptsOf), ...(extraReceipt ? [extraReceipt] : [])]) {
+    if (seen.has(r.chainSignature)) continue
+    seen.add(r.chainSignature)
+    added.push(r)
+  }
+  if (added.length === 0) return target
+  const secondaryCompositeReceipts = [...current, ...added]
+    .sort((a, b) => (b.hopCount - a.hopCount) || (a.chainSignature < b.chainSignature ? -1 : a.chainSignature > b.chainSignature ? 1 : 0))
+    .slice(0, MAX_SECONDARY_COMPOSITE_RECEIPTS)
+  return { ...(target ?? {}), secondaryCompositeReceipts }
+}
+
+/**
+ * F8: when a distinct confirmed composite deduplicates onto an existing confirmed finding whose spec is reused,
+ * preserve the incoming composite as a secondary receipt on the surviving finding's evidence. Identical chain
+ * signatures (incl. the primary's own) are never duplicated; returns the existing evidence otherwise.
+ */
+export function withSecondaryConfirmedCompositeReceipt(
+  existingEvidence: Record<string, unknown> | null | undefined,
+  incomingEvidence: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | undefined {
+  return mergeSecondaryCompositeReceipts(existingEvidence ?? undefined, [], incomingEvidence)
 }
 
 export function matchesSameClassCompositeDuplicateRow(
@@ -661,6 +750,7 @@ export function matchCausalPrefixPartialChainSupersession<T extends UpstreamSupe
   partialUpstreamNonGeneric?: readonly T[]
   partialTerminalEndpoint?: string | null
   endpointsMatchExact: (a: T, b: T) => boolean
+  originPolicy?: OriginPolicy
 }): T[] {
   const {
     winnerReceipt, winnerOrigin, winnerUpstreamNonGeneric, winnerTerminalEndpoint,
@@ -675,7 +765,7 @@ export function matchCausalPrefixPartialChainSupersession<T extends UpstreamSupe
   ) {
     return []
   }
-  if (normalizeOrigin(winnerOrigin) !== normalizeOrigin(partialOrigin)) return []
+  if (normalizeOrigin(winnerOrigin) !== normalizeOrigin(partialOrigin) && input.originPolicy?.explain(winnerOrigin, partialOrigin).reason !== 'declared_alias') return []
   const winnerTerm = extractCompositeTerminalSpec<T>(winnerReceipt, winnerOrigin, winnerTerminalEndpoint)
   const partialTerm = extractCompositeTerminalSpec<T>(partialReceipt, partialOrigin, partialTerminalEndpoint)
   if (!winnerTerm || !partialTerm) return []
@@ -733,11 +823,12 @@ export function matchSameTerminalCompositeDedup<T extends UpstreamSupersessionEn
   earlierTerminalEndpoint?: string | null
   earlierOracleFamily?: string | null
   endpointsMatchExact: (a: T, b: T) => boolean
+  originPolicy?: OriginPolicy
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[] } {
   const {
     incomingReceipt, incomingOrigin, incomingTerminalEndpoint, incomingOracleFamily,
     earlierCompReceipt, earlierOrigin, earlierTerminalEndpoint, earlierOracleFamily,
-    endpointsMatchExact,
+    endpointsMatchExact, originPolicy,
   } = input
   if (
     !earlierCompReceipt
@@ -746,7 +837,7 @@ export function matchSameTerminalCompositeDedup<T extends UpstreamSupersessionEn
   ) {
     return { direction: 'none', matched: [] }
   }
-  if (!compositeChainOriginsEquivalent(incomingOrigin, earlierOrigin)) {
+  if (!compositeChainOriginsEquivalent(incomingOrigin, earlierOrigin, originPolicy)) {
     return { direction: 'none', matched: [] }
   }
   const inTerm = extractCompositeTerminalSpec<T>(incomingReceipt, incomingOrigin, incomingTerminalEndpoint)
@@ -826,8 +917,14 @@ function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<string>
  * root evidence — the hop's `entityId` and every `value_binding` capabilityHandle / valueDigest sourced FROM that root hop.
  * Null when the lineage holds only generic shared auth/utility mints (a shared login never makes a shared root).
  */
-function rootMintSpec(receipt: RawCompositeReceiptLike): { key: string; concretePath: string; entityId: string | null; evidence: Set<string> } | null {
-  const root = compositeMintLineageHops(receipt).find(h => !h.generic)
+function rootMintSpec(
+  receipt: RawCompositeReceiptLike, hopActors?: HopActorMap | null, callerDenials?: readonly CallerDenial[] | null,
+): { key: string; concretePath: string; entityId: string | null; evidence: Set<string> } | null {
+  const lineage = compositeMintLineageHops(receipt)
+  // Same selector as `extractRootViolationEdge`: the earliest persona-originated privilege-crossing mint wins; else the
+  // earliest non-generic mint (legacy fallback when `hopActors` is absent or no hop qualifies).
+  const persona = selectPersonaRootMintHop(receipt, hopActors, callerDenials)
+  const root = (persona ? lineage.find(h => h.hop === persona && !h.generic) : undefined) ?? lineage.find(h => !h.generic)
   if (!root) return null
   const evidence = new Set<string>()
   for (const raw of Array.isArray(receipt.causalEdges) ? receipt.causalEdges : []) {
@@ -856,12 +953,13 @@ export function matchSharedRootCauseCompositeDedup<T extends UpstreamSupersessio
   earlierOrigin: string
   earlierTerminalEndpoint?: string | null
   earlierOracleFamily?: string | null
+  originPolicy?: OriginPolicy
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[] } {
   const { incomingReceipt, earlierCompReceipt } = input
   if (!earlierCompReceipt || (incomingReceipt.hops?.length ?? 0) < 2 || (earlierCompReceipt.hops?.length ?? 0) < 2) return { direction: 'none', matched: [] }
   const inTerm = extractCompositeTerminalSpec<T>(incomingReceipt, input.incomingOrigin, input.incomingTerminalEndpoint)
   const exTerm = extractCompositeTerminalSpec<T>(earlierCompReceipt, input.earlierOrigin, input.earlierTerminalEndpoint)
-  if (!inTerm || !exTerm || inTerm.method !== exTerm.method || inTerm.normalizedEndpoint !== exTerm.normalizedEndpoint || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin)) return { direction: 'none', matched: [] }
+  if (!inTerm || !exTerm || inTerm.method !== exTerm.method || inTerm.normalizedEndpoint !== exTerm.normalizedEndpoint || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin, input.originPolicy)) return { direction: 'none', matched: [] }
   if (isGenericSharedAuthOrUtilityEndpoint(inTerm.normalizedEndpoint)) return { direction: 'none', matched: [] }
   const exLineage = compositeMintLineageKeys(earlierCompReceipt)
   if (![...compositeMintLineageKeys(incomingReceipt)].some(k => exLineage.has(k))) return { direction: 'none', matched: [] }
@@ -898,16 +996,21 @@ export function matchSharedMintRootDownstreamRead<T extends UpstreamSupersession
   earlierOracleFamily?: string | null
   earlierVulnClass?: string | null
   earlierCwe?: string | null
+  incomingHopActors?: HopActorMap | null
+  earlierHopActors?: HopActorMap | null
+  incomingCallerDenials?: readonly CallerDenial[] | null
+  earlierCallerDenials?: readonly CallerDenial[] | null
+  originPolicy?: OriginPolicy
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[] } {
   const none = { direction: 'none' as const, matched: [] as T[] }, { incomingReceipt, earlierCompReceipt } = input
   if (!earlierCompReceipt || (incomingReceipt.hops?.length ?? 0) < 2 || (earlierCompReceipt.hops?.length ?? 0) < 2) return none
   const inTerm = extractCompositeTerminalSpec<T>(incomingReceipt, input.incomingOrigin, input.incomingTerminalEndpoint)
   const exTerm = extractCompositeTerminalSpec<T>(earlierCompReceipt, input.earlierOrigin, input.earlierTerminalEndpoint)
-  if (!inTerm || !exTerm || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin)) return none
+  if (!inTerm || !exTerm || !compositeOriginsHostAliasEquivalent(inTerm.origin, exTerm.origin, input.originPolicy)) return none
   const inRead = READ_HTTP_METHODS.has(inTerm.method ?? ''), exRead = READ_HTTP_METHODS.has(exTerm.method ?? '')
   const inMut = MUTATING_HTTP_METHODS.has(inTerm.method ?? ''), exMut = MUTATING_HTTP_METHODS.has(exTerm.method ?? '')
   if (!((inRead && exMut) || (inMut && exRead))) return none
-  const inRoot = rootMintSpec(incomingReceipt), exRoot = rootMintSpec(earlierCompReceipt)
+  const inRoot = rootMintSpec(incomingReceipt, input.incomingHopActors, input.incomingCallerDenials), exRoot = rootMintSpec(earlierCompReceipt, input.earlierHopActors, input.earlierCallerDenials)
   if (!inRoot || !exRoot || inRoot.key !== exRoot.key) return none
   if (isGenericSharedAuthOrUtilityEndpoint(inRoot.key.slice(inRoot.key.indexOf(' ') + 1))) return none
   if (isGenericSharedAuthOrUtilityEndpoint((inMut ? inTerm : exTerm).normalizedEndpoint)) return none
@@ -922,6 +1025,15 @@ export function matchSharedMintRootDownstreamRead<T extends UpstreamSupersession
   if (!isAuthzPrivescClassSupersessionCompatible({ cwe: (input.earlierCwe ?? '').trim().toUpperCase(), vulnClass: exCls }, { vulnClasses: [inCls] })
     || !isAuthzPrivescClassSupersessionCompatible({ cwe: (input.incomingCwe ?? '').trim().toUpperCase(), vulnClass: inCls }, { vulnClasses: [exCls] })) return none
   return inMut ? { direction: 'incoming_supersedes_earlier', matched: [exTerm] } : { direction: 'earlier_supersedes_incoming', matched: [inTerm] }
+}
+
+/**
+ * `endpointsMatchExact` widened by declared origin aliases only: two endpoints on declared-alias origins match when
+ * the exact matcher accepts them with the origin rewritten (method + endpoint stay exact). Identity without aliases.
+ */
+function aliasAwareEndpointsMatch<T extends UpstreamSupersessionEndpointLike>(exact: (a: T, b: T) => boolean, policy: OriginPolicy | undefined): (a: T, b: T) => boolean {
+  if (!policy?.declaredAliases.length) return exact
+  return (a, b) => exact(a, b) || (policy.explain(a.origin, b.origin).reason === 'declared_alias' && exact(a, { ...b, origin: a.origin }))
 }
 
 /**
@@ -947,7 +1059,12 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   earlierVulnClass?: string | null
   earlierCwe?: string | null
   earlierHopActors?: Readonly<Record<string, string | null>> | null
+  incomingCallerDenials?: readonly CallerDenial[] | null
+  earlierCallerDenials?: readonly CallerDenial[] | null
+  /** Transcript-witnessed origin policy (default: D2=B, no declared aliases). */
+  originPolicy?: OriginPolicy
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; sameTerminal?: boolean; sharedMintRoot?: boolean; rootViolationQuotient?: boolean } {
+  input = { ...input, endpointsMatchExact: aliasAwareEndpointsMatch(input.endpointsMatchExact, input.originPolicy) }
   const sameTerm = matchSameTerminalCompositeDedup({
     incomingReceipt: input.incomingReceipt,
     incomingOrigin: input.incomingOrigin,
@@ -958,6 +1075,7 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
     earlierTerminalEndpoint: input.earlierTerminalEndpoint,
     earlierOracleFamily: input.earlierOracleFamily,
     endpointsMatchExact: input.endpointsMatchExact,
+    originPolicy: input.originPolicy,
   })
   if (sameTerm.direction !== 'none') return { ...sameTerm, sameTerminal: true }
   const rootCause = matchSharedRootCauseCompositeDedup<T>(input)
@@ -996,6 +1114,7 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
     partialReceipt: input.earlierCompReceipt,
     partialOrigin: input.earlierOrigin,
     endpointsMatchExact: input.endpointsMatchExact,
+    originPolicy: input.originPolicy,
   })
   if (fwd.length > 0) return { direction: 'incoming_supersedes_earlier', matched: fwd }
 
@@ -1008,6 +1127,7 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
     partialUpstreamNonGeneric: input.incomingUpstreamNonGeneric,
     partialTerminalEndpoint: input.incomingTerminalEndpoint,
     endpointsMatchExact: input.endpointsMatchExact,
+    originPolicy: input.originPolicy,
   })
   if (rev.length > 0) return { direction: 'earlier_supersedes_incoming', matched: rev }
 
@@ -1027,23 +1147,24 @@ export function matchRootViolationQuotientComposite<T extends UpstreamSupersessi
   earlierCompReceipt: RawCompositeReceiptLike | undefined; earlierOrigin: string; earlierTerminalEndpoint?: string | null; earlierOracleFamily?: string | null
   incomingVulnClass?: string | null; incomingCwe?: string | null; incomingHopActors?: Readonly<Record<string, string | null>> | null
   earlierVulnClass?: string | null; earlierCwe?: string | null; earlierHopActors?: Readonly<Record<string, string | null>> | null
+  incomingCallerDenials?: readonly CallerDenial[] | null; earlierCallerDenials?: readonly CallerDenial[] | null; originPolicy?: OriginPolicy
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; rootViolationQuotient?: boolean } {
   const none = { direction: 'none' as const, matched: [] as T[] }
   if (!input.earlierCompReceipt || (input.incomingReceipt.hops?.length ?? 0) < 2 || (input.earlierCompReceipt.hops?.length ?? 0) < 2) return none
   const inTerm = extractCompositeTerminalSpec<T>(input.incomingReceipt, input.incomingOrigin, input.incomingTerminalEndpoint)
   const exTerm = extractCompositeTerminalSpec<T>(input.earlierCompReceipt, input.earlierOrigin, input.earlierTerminalEndpoint)
   if (!inTerm || !exTerm) return none
-  const inSubject: DedupSubject = {
+  const inSubject: RootMintSubject = {
     origin: input.incomingOrigin, method: inTerm.method, endpoint: inTerm.normalizedEndpoint, compositeReceipt: input.incomingReceipt,
     vulnClass: input.incomingVulnClass ?? null, cwe: input.incomingCwe ?? null, terminalOracleFamily: input.incomingOracleFamily ?? null,
-    hopActors: input.incomingHopActors ?? null,
+    hopActors: input.incomingHopActors ?? null, callerDenials: input.incomingCallerDenials ?? null,
   }
-  const exSubject: DedupSubject = {
+  const exSubject: RootMintSubject = {
     origin: input.earlierOrigin, method: exTerm.method, endpoint: exTerm.normalizedEndpoint, compositeReceipt: input.earlierCompReceipt,
     vulnClass: input.earlierVulnClass ?? null, cwe: input.earlierCwe ?? null, terminalOracleFamily: input.earlierOracleFamily ?? null,
-    hopActors: input.earlierHopActors ?? null,
+    hopActors: input.earlierHopActors ?? null, callerDenials: input.earlierCallerDenials ?? null,
   }
-  if (!rootViolationQuotient.matches(inSubject, exSubject, { origin: DEFAULT_ORIGIN_POLICY })) return none
+  if (!rootViolationQuotient.matches(inSubject, exSubject, { origin: input.originPolicy ?? DEFAULT_ORIGIN_POLICY })) return none
   return compareImpactDepth(inSubject, exSubject) > 0
     ? { direction: 'incoming_supersedes_earlier', matched: [exTerm], rootViolationQuotient: true }
     : { direction: 'earlier_supersedes_incoming', matched: [inTerm], rootViolationQuotient: true }
