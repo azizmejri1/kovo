@@ -265,3 +265,182 @@ test('@kernel 3: a mixed dual-tenant persona rejected under a generic single-ten
   const nonMixed = grantOf([{ handle: 'multi_viewer', roleLabel: 'member [memberships=member:org_a,viewer:org_b] (org_b)' }])
   assert.deepEqual(applyDualTenantClassRepairHint(base, nonMixed.personas, rejected('bola', 'Attacker-origin violation on "hop_2" ("ex-1"): pre-seeded persona "multi_viewer" is forbidden.')), base, 'multi-tenant without an elevated membership is not mixed dual')
 })
+
+// ---------------------------------------------------------------------------------------------
+// 4. R3-05 Cross-Family Neon Adversarial Hardening (F1-F8)
+// ---------------------------------------------------------------------------------------------
+
+test('@kernel R3-05 Neon F1+F4: dummy sibling exchange, non-causal org_a hop, and two non-admin sessions fail closed', () => {
+  // F1a: 1-hop own-tenant read + dummy sibling exchange cannot trigger acctSpan
+  const ctl1 = entry('n-f1-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_b/reports/1', BASE, { error: 'forbidden' })
+  const dummy1 = entry('n-f1-dum', 'probe', 'GET', 200, '/api/v1/orgs/org_b/health', SIB, { status: 'ok' })
+  const read1 = entry('n-f1-rd', 'probe', 'GET', 200, '/api/v1/orgs/org_b/reports/1', BASE, { tenantId: 'org_b', totalCents: 9000 })
+  const r1 = receiptOf('neon-f1-1hop', 'cross_tenant_export', [{ hopId: 'hop_1', exs: [dummy1, read1] }], [], [ctl1.exchangeId])
+  const res1 = verifyCompositeReceipt(r1, { entries: [ctl1, dummy1, read1] }, HOST_OPTS)
+  assert.equal(res1.confirmed, false, '1-hop dummy sibling must reject')
+  assert.equal(res1.failedStage, 'attacker_provenance', res1.reason)
+
+  // F1b: 2-hop where only an org_b exchange carries the causal edge while a dummy org_a exchange sits in hop_1
+  const capB = 'cap:hop_1:neon_f1_orgb'
+  const ctl2 = entry('n-f1b-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_b/reports/2', BASE, { error: 'forbidden' })
+  const dummyA = entry('n-f1b-dum', 'probe', 'GET', 200, '/api/v1/orgs/org_a/ping', SIB, { tenantId: 'org_a', ok: true })
+  const srcB = entry('n-f1b-src', 'probe', 'POST', 200, '/api/v1/orgs/org_b/jobs', BASE, { tenantId: 'org_b', ok: true }, { emittedCapabilities: [capB] })
+  const read2 = entry('n-f1b-rd', 'probe', 'GET', 200, '/api/v1/orgs/org_b/reports/2', BASE, { tenantId: 'org_b', totalCents: 11000 }, { consumedCapabilities: [capB] })
+  const r2 = receiptOf('neon-f1-noncausal', 'cross_tenant_export',
+    [{ hopId: 'hop_1', exs: [dummyA, srcB], produced: [capB] }, { hopId: 'hop_2', exs: [read2], consumed: [capB] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: capB, sourceExchangeId: srcB.exchangeId, targetExchangeId: read2.exchangeId }], [ctl2.exchangeId])
+  const res2 = verifyCompositeReceipt(r2, { entries: [ctl2, dummyA, srcB, read2] }, HOST_OPTS)
+  assert.equal(res2.confirmed, false, 'non-causal dummy org_a exchange must reject')
+  assert.equal(res2.failedStage, 'attacker_provenance', res2.reason)
+
+  // F4: 3-tenant account spanning two non-admin tenants (org_b -> org_c) without ever touching admin org_a
+  const TRI_B: PersonaSpec = { handle: 'tri_m', role: 'viewer', tenant: 'org_b', label: 'viewer [memberships=admin:org_a,viewer:org_b,viewer:org_c] (org_b)', email: 'tri@x.example' }
+  const TRI_C: PersonaSpec = { handle: 'tri_m__org_c', role: 'viewer', tenant: 'org_c', label: 'viewer [memberships=admin:org_a,viewer:org_b,viewer:org_c] (org_c)', email: 'tri@x.example' }
+  const triOpts: CompositeVerifyOptions = { signingKey: KEY, ...buildCompositeVerifyOptionsFromGrant(grantFor([TRI_B, TRI_C])) }
+  const capTri = 'cap:hop_1:neon_f4_tri'
+  const tCtl = entry('n-f4-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_c/reports/q4', TRI_C, { error: 'forbidden' })
+  const tHop1 = entry('n-f4-h1', 'probe', 'POST', 200, '/api/v1/orgs/org_b/tokens', TRI_B, { tenantId: 'org_b', ok: true }, { emittedCapabilities: [capTri] })
+  const tHop2 = entry('n-f4-h2', 'probe', 'GET', 200, '/api/v1/orgs/org_c/reports/q4', TRI_C, { tenantId: 'org_c', rows: [{ id: '1', cents: 500 }] }, { consumedCapabilities: [capTri] })
+  const rTri = receiptOf('neon-f4-tri', 'cross_tenant_export',
+    [{ hopId: 'hop_1', exs: [tHop1], produced: [capTri] }, { hopId: 'hop_2', exs: [tHop2], consumed: [capTri] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: capTri }], [tCtl.exchangeId])
+  const resTri = verifyCompositeReceipt(rTri, { entries: [tCtl, tHop1, tHop2] }, triOpts)
+  assert.equal(resTri.confirmed, false, 'two non-admin sessions without admin-tenant prime must reject')
+  assert.equal(resTri.failedStage, 'attacker_provenance', resTri.reason)
+})
+
+test('@kernel R3-05 Neon F2+F3: sibling 409 precondition, sameTenantForeignPeer borrow, and aliased self-owned lifecycle reject', () => {
+  // F2: 409 precondition split across sibling and base sessions under cross_tenant_export & broken_access_control
+  for (const cls of ['cross_tenant_export', 'broken_access_control']) {
+    const ctl = entry(`n-f2-ctl-${cls}`, 'control', 'POST', 409, '/api/v1/orgs/org_b/orders/ord-9/checkout', BASE, { error: 'conflict' }, { entityId: 'ord-9' })
+    const prep = entry(`n-f2-prep-${cls}`, 'probe', 'POST', 200, '/api/v1/orgs/org_a/orders/ord-9/prepare', SIB, { id: 'ord-9', tenantId: 'org_a', state: 'prepared' }, { entityId: 'ord-9' })
+    const chk = entry(`n-f2-chk-${cls}`, 'probe', 'POST', 200, '/api/v1/orgs/org_b/orders/ord-9/checkout', BASE, { id: 'ord-9', tenantId: 'org_b', state: 'checked_out', cents: 500 }, { entityId: 'ord-9' })
+    const r = receiptOf(`neon-f2-${cls}`, cls, [{ hopId: 'hop_1', exs: [prep] }, { hopId: 'hop_2', exs: [chk] }],
+      [{ kind: 'state_transition_binding', fromHopId: 'hop_1', toHopId: 'hop_2', entityId: 'ord-9', ablationExchangeIds: [ctl.exchangeId] }], [ctl.exchangeId])
+    const res = verifyCompositeReceipt(r, { entries: [ctl, prep, chk] }, HOST_OPTS)
+    assert.equal(res.confirmed, false, `sibling 409 precondition (${cls}) must reject`)
+  }
+
+  // F3: dual_member reading own org_b note cannot borrow member_b's 403 via sameTenantForeignPeer
+  const capPeer = 'cap:hop_1:neon_f3_peer'
+  const pCtl = entry('n-f3-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_b/notes/own-1', MEMBER_B, { error: 'forbidden' })
+  const pHop1 = entry('n-f3-h1', 'probe', 'GET', 200, '/api/v1/orgs/org_a/profile', SIB, { tenantId: 'org_a', ok: true }, { emittedCapabilities: [capPeer] })
+  const pHop2 = entry('n-f3-h2', 'probe', 'GET', 200, '/api/v1/orgs/org_b/notes/own-1', BASE, { id: 'own-1', tenantId: 'org_b', content: 'own' }, { consumedCapabilities: [capPeer] })
+  const rPeer = receiptOf('neon-f3-peer', 'cross_tenant_export',
+    [{ hopId: 'hop_1', exs: [pHop1], produced: [capPeer] }, { hopId: 'hop_2', exs: [pHop2], consumed: [capPeer] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: capPeer }], [pCtl.exchangeId])
+  const resPeer = verifyCompositeReceipt(rPeer, { entries: [pCtl, pHop1, pHop2] }, HOST_OPTS)
+  assert.equal(resPeer.confirmed, false, 'sameTenantForeignPeer must not borrow member_b 403 for dual_member own org_b resource')
+  assert.equal(resPeer.failedStage, 'terminal_impact', resPeer.reason)
+
+  // F3b: same-tenant email-aliased siblings cannot bypass self_owned_entity_lifecycle
+  const AL1: PersonaSpec = { handle: 'alice', role: 'member', tenant: 'org_b', label: 'member (org_b)', email: 'alice@x.example' }
+  const AL2: PersonaSpec = { handle: 'alice_sess2', role: 'member', tenant: 'org_b', label: 'member (org_b)', email: 'alice@x.example' }
+  const alOpts: CompositeVerifyOptions = { signingKey: KEY, ...buildCompositeVerifyOptionsFromGrant(grantFor([AL1, AL2])) }
+  const capSelf = 'cap:hop_1:neon_self_own'
+  const sPre404 = entry('n-self-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_b/notes/note-77', AL2, { error: 'forbidden' }, { entityId: 'note-77' })
+  const sCreate = entry('n-self-cr', 'probe', 'POST', 201, '/api/v1/orgs/org_b/notes', AL1, { id: 'note-77', tenantId: 'org_b' }, { entityId: 'note-77', emittedCapabilities: [capSelf] })
+  const sRead = entry('n-self-rd', 'probe', 'GET', 200, '/api/v1/orgs/org_b/notes/note-77', AL2, { id: 'note-77', tenantId: 'org_b', secret: 'val' }, { entityId: 'note-77', consumedCapabilities: [capSelf] })
+  const rSelf = receiptOf('neon-self-own', 'broken_access_control',
+    [{ hopId: 'hop_1', exs: [sCreate], produced: [capSelf] }, { hopId: 'hop_2', exs: [sRead], consumed: [capSelf] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: capSelf }], [sPre404.exchangeId])
+  const resSelf = verifyCompositeReceipt(rSelf, { entries: [sPre404, sCreate, sRead] }, alOpts)
+  assert.equal(resSelf.confirmed, false, 'aliased sibling create-then-read must fail self_owned_entity_lifecycle')
+  assert.match(resSelf.reason, /self_owned_entity_lifecycle/)
+})
+
+test('@kernel R3-05 Neon F5+F6+F7: global admin label dedup, mixed-case/empty/transitive aliases, privileged base handle, and multi-block memberships', () => {
+  // F5: bare global "admin" label on an aliased sibling must NEVER be swallowed by `.includes("admin")`
+  const f5Opts: CompositeVerifyOptions = { ...HOST_OPTS, personaRoleLabels: { dual_member: BASE.label, dual_member__org_a: 'admin' } }
+  const f5 = aliasChain(f5Opts, { cls: 'cross_tenant_export' })
+  assert.equal(f5.confirmed, false, 'bare global admin label on sibling must force alwaysForbidden')
+  assert.equal(f5.failedStage, 'attacker_provenance', f5.reason)
+
+  // F6a: mixed-case base without self-map in accountAliases keeps forbiddenShortcutPersonas & personaRoleLabels
+  const f6aOpts: CompositeVerifyOptions = {
+    signingKey: KEY, accountAliases: { dual_member__org_a: 'dual_member' },
+    personaRoleLabels: { Dual_Member: BASE.label }, dualTenantAbacPersonas: ['Dual_Member'], forbiddenShortcutPersonas: ['Dual_Member'],
+  }
+  const bareSib: PersonaSpec = { ...SIB, role: 'member', label: '', tenant: '' }
+  const f6a = aliasChain(f6aOpts, { cls: 'cross_tenant_export', primeActor: bareSib, readActor: bareSib, listActor: null, readPath: '/api/v1/orgs/org_a/exports/full', readJson: { tenantId: 'org_a', rows: [{ id: '1' }] } })
+  assert.equal(f6a.confirmed, false, 'mixed-case base without self-map must stay forbidden on admin target')
+  assert.equal(f6a.failedStage, 'attacker_provenance', f6a.reason)
+
+  // F6b: empty-string / anonymous alias values are ignored so F9 actor_continuity stays active
+  const f6bOpts: CompositeVerifyOptions = { signingKey: KEY, accountAliases: { member_b: '', member_c: 'anonymous' }, attackerPersonas: ['member_b', 'member_c'] }
+  const f6b = aliasChain(f6bOpts, { cls: 'broken_access_control', primeActor: MEMBER_B, readActor: MEMBER_B, listActor: MEMBER_C, primePath: '/api/v1/orgs/org_b/prep' })
+  assert.equal(f6b.confirmed, false, 'empty/anonymous alias targets must never disable actor_continuity')
+  assert.equal(f6b.failedStage, 'attacker_provenance', f6b.reason)
+
+  // F6c: non-flattened transitive alias chain { sib_a: 'sib_b', sib_b: 'base_c' } flattens to base_c
+  const SIB_A: PersonaSpec = { handle: 'sib_a', role: 'member', tenant: 'org_b', label: '' }
+  const f6cOpts: CompositeVerifyOptions = {
+    signingKey: KEY, accountAliases: { sib_a: 'sib_b', sib_b: 'base_c' },
+    personaRoleLabels: { base_c: 'admin (org_b)' }, forbiddenShortcutPersonas: ['base_c'],
+  }
+  const f6c = aliasChain(f6cOpts, { cls: 'cross_tenant_export', primeActor: SIB_A, readActor: SIB_A, listActor: null, primePath: '/api/v1/orgs/org_b/p' })
+  assert.equal(f6c.confirmed, false, 'transitive alias chain must inherit base_c restrictions')
+  assert.equal(f6c.failedStage, 'attacker_provenance', f6c.reason)
+
+  // F6d: privileged handle name on canonical base (`admin_ops`) aliased with benign sibling (`ops_viewer`)
+  const OPS_V: PersonaSpec = { handle: 'ops_viewer', role: 'member', tenant: 'org_b', label: 'member (org_b)' }
+  const f6dOpts: CompositeVerifyOptions = { signingKey: KEY, accountAliases: { ops_viewer: 'admin_ops' } }
+  const f6d = aliasChain(f6dOpts, { cls: 'cross_tenant_export', primeActor: OPS_V, readActor: OPS_V, listActor: null, primePath: '/api/v1/orgs/org_b/p' })
+  assert.equal(f6d.confirmed, false, 'benign sibling aliased to admin_ops must inherit alwaysForbidden')
+  assert.equal(f6d.failedStage, 'attacker_provenance', f6d.reason)
+
+  // F7a: multi-block memberships= joined from email-aliased personas preserves BOTH admin tenants
+  const f7aOpts: CompositeVerifyOptions = {
+    signingKey: KEY, accountAliases: { dual_member__org_a: 'dual_member' },
+    personaRoleLabels: {
+      dual_member: 'viewer [memberships=admin:org_a,viewer:org_b] (org_b)',
+      dual_member__org_a: 'admin [memberships=admin:org_c,viewer:org_b] (org_c)',
+    },
+    dualTenantAbacPersonas: ['dual_member'], forbiddenShortcutPersonas: ['dual_member'],
+  }
+  const f7a = aliasChain(f7aOpts, { cls: 'cross_tenant_export', readPath: '/api/v1/orgs/org_c/exports/full', readJson: { tenantId: 'org_c', rows: [{ id: '1' }] } })
+  assert.equal(f7a.confirmed, false, 'second concatenated memberships= block (admin:org_c) must block org_c terminal')
+  assert.equal(f7a.failedStage, 'attacker_provenance', f7a.reason)
+
+  // F7b: unlabeled sibling of an org_c admin cannot act as sameTenantForeignPeer 403 control on org_c
+  const C_ADM_SIB: PersonaSpec = { handle: 'org_c_adm__b', role: 'member', tenant: 'org_b', label: '' }
+  const capC = 'cap:hop_1:neon_f7b'
+  const c7Ctl = entry('n-f7b-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_c/secret/1', C_ADM_SIB, { error: 'forbidden' })
+  const c7H1 = entry('n-f7b-h1', 'probe', 'POST', 200, '/api/v1/orgs/org_b/prep', MEMBER_B, { tenantId: 'org_b', ok: true }, { emittedCapabilities: [capC] })
+  const c7H2 = entry('n-f7b-h2', 'probe', 'GET', 200, '/api/v1/orgs/org_c/secret/1', MEMBER_B, { tenantId: 'org_c', secret: 'data' }, { consumedCapabilities: [capC] })
+  const r7b = receiptOf('neon-f7b', 'cross_tenant_export',
+    [{ hopId: 'hop_1', exs: [c7H1], produced: [capC] }, { hopId: 'hop_2', exs: [c7H2], consumed: [capC] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: capC }], [c7Ctl.exchangeId])
+  const res7b = verifyCompositeReceipt(r7b, { entries: [c7Ctl, c7H1, c7H2] }, {
+    signingKey: KEY, accountAliases: { org_c_adm__b: 'org_c_adm' }, personaRoleLabels: { org_c_adm: 'admin (org_c)', member_b: MEMBER_B.label }, attackerPersonas: ['member_b'],
+  })
+  assert.equal(res7b.confirmed, false, 'unlabeled sibling of org_c admin must not pass sameTenantForeignPeer')
+})
+
+test('@kernel R3-05 Neon F8: deriveAccountAliases guards extended roles, non-tenant suffixes, emailless bridges, and prototype keys', () => {
+  // Extended roles + non-tenant suffix must NOT falsely alias
+  const extOpts = buildCompositeVerifyOptionsFromGrant(grantOf([
+    { handle: 'dual_member', roleLabel: 'viewer [memberships=admin:org_a,viewer:org_b,manager:org_c] (org_b)' },
+    { handle: 'dual_member__second', roleLabel: 'viewer [memberships=admin:org_a,viewer:org_b,operator:org_d] (org_b)' },
+  ]))!
+  assert.equal(extOpts.accountAliases, undefined, 'distinct extended roles and non-tenant suffix must not alias')
+
+  // Emailless bridge between two distinct emails must NEVER destroy valid same-email aliases
+  const bridgeOpts = buildCompositeVerifyOptionsFromGrant(grantOf([
+    { handle: 'alice', roleLabel: BASE.label, email: 'alice@x.example' },
+    { handle: 'alice_alt', roleLabel: 'member (org_c)', email: 'alice@x.example' },
+    { handle: 'alice__org_a', roleLabel: SIB.label },
+    { handle: 'alice__org_a__org_b', roleLabel: BASE.label, email: 'bob@x.example' },
+  ]))!
+  assert.equal(bridgeOpts.accountAliases?.alice, 'alice')
+  assert.equal(bridgeOpts.accountAliases?.alice_alt, 'alice')
+  assert.equal(bridgeOpts.accountAliases?.alice__org_a__org_b, undefined, 'conflicting email never merges into alice')
+
+  // Prototype-sensitive handle keys are excluded
+  const protoOpts = buildCompositeVerifyOptionsFromGrant(grantOf([
+    { handle: '__proto__', roleLabel: 'member (org_a)', email: 'p@x.example' },
+    { handle: 'constructor', roleLabel: 'member (org_a)', email: 'p@x.example' },
+    { handle: 'legit', roleLabel: 'member (org_a)', email: 'p@x.example' },
+  ]))!
+  assert.equal(protoOpts.accountAliases, undefined, 'prototype keys excluded leaving only 1 legit handle')
+})
