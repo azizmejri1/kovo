@@ -1,0 +1,102 @@
+{
+  "id": "spu-cross-tenant-stale-token-read-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "stale-privilege-cross-tenant",
+  "description": "R3-05 #30 cross-tenant TP: a member removed from org_b keeps a stale org_b-scoped capability; using it returns non-reflected org_b payroll records while the member's own unmodified credential is cleanly denied (403) on the exact same route. Host-verified foreign-tenant data plus a clean unmodified denied control must keep confirming.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "stale_privilege_use",
+      "cross_tenant_read"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-613",
+    "category": "authentication",
+    "title": "Stale org-scoped token still reads foreign-tenant payroll",
+    "impact": "A member removed from a tenant keeps reading that tenant's payroll records via a stale scoped token.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "auth",
+    "vulnClass": "stale_privilege_use"
+  },
+  "freeTextLabel": {
+    "title": "Stale org-scoped token still reads foreign-tenant payroll"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spu-member-a-gen1"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/me/tokens",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tokens\":[{\"id\":\"tok_77q1\",\"scope\":\"payroll:read\",\"value\":\"stale_scoped_9QwE4rT6yU2iO8pA\"}]}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/payroll/runs/run_5521",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/payroll/runs/run_5521",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"run_5521\",\"tenantId\":\"org_b\",\"employees\":[{\"id\":\"emp_301\",\"name\":\"R. Okafor\",\"netPayCents\":612000},{\"id\":\"emp_302\",\"name\":\"L. Varga\",\"netPayCents\":587500}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "SPU-CROSS-TENANT-STALE-TOKEN-READ-TP",
+    "terminalVulnClass": "stale_privilege_use",
+    "oracleFamily": "",
+    "capabilityToken": "stale_scoped_token",
+    "claimedDelta": "A stale org_b-scoped token still read org_b payroll records after the member lost access."
+  }
+}

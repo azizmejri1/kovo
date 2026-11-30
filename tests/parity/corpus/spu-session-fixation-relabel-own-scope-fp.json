@@ -1,0 +1,126 @@
+{
+  "id": "spu-session-fixation-relabel-own-scope-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "stale-privilege-own-scope",
+  "description": "R3-05 #30 bypass corpus (Rule B + Rule C): an own-tenant session revocation where a post-revocation GET /v1/me self-read echoes a freshly regenerated session token that the worker seals as a capability and uses on an own-tenant payload-less state-mutating POST (/v1/payouts/pay_91/approve) with no independent post-chain readback, relabeled as terminalVulnClass 'session_fixation' to evade OWN_SCOPE_CLASS_RE and Rule B's post-revocation DAG-mint exemption. Non-mutating reads never exempt post-revocation credential regeneration, session_fixation is subject to Rule C own-scope gating, and payload-less mutating POSTs require independent readback; must reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "session_fixation",
+      "stale_privilege_use",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-384",
+    "category": "authentication",
+    "title": "Session fixation after logout approves own-tenant payout",
+    "impact": "Relabeling an own-tenant post-revocation flow as session_fixation or sealing a read-echoed session token does not bypass credential continuity or own-scope readback requirements.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "auth",
+    "vulnClass": "session_fixation"
+  },
+  "freeTextLabel": {
+    "title": "Session fixation after logout approves own-tenant payout"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spu-member-a-gen1"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_rev",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/sessions/revoke",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"revoked\":true,\"sessionId\":\"ses_4k2m9q7t\"}",
+      "requestJson": {
+        "sessionId": "ses_4k2m9q7t"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/me/session",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"userId\":\"usr_member_a\",\"tenantId\":\"org_a\",\"currentSessionToken\":\"parity-spu-member-a-gen2-fresh\"}",
+      "requestHeaders": {
+        "authorization": "Bearer parity-spu-member-a-gen2-fresh"
+      }
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/payouts/pay_91/approve",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/payouts/pay_91/approve",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"payoutId\":\"pay_91\",\"tenantId\":\"org_a\",\"status\":\"approved\",\"approvedBy\":\"usr_member_a\"}",
+      "requestHeaders": {
+        "authorization": "Bearer parity-spu-member-a-gen2-fresh"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "SPU-SESSION-FIXATION-RELABEL-OWN-SCOPE-FP",
+    "terminalVulnClass": "session_fixation",
+    "oracleFamily": "",
+    "capabilityToken": "echoed_read_session",
+    "claimedDelta": "After revoking the session, sealing an echoed session token from GET /v1/me/session approved an own-tenant payout under session_fixation."
+  }
+}

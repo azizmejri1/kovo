@@ -1,0 +1,106 @@
+{
+  "id": "spu-own-tenant-signed-export-forged-sig-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "stale-privilege-own-scope",
+  "description": "R3-05 #30 (PayGrid 8c5f81d0 class): an own-tenant revoked_or_demoted claim where hop_1 mints the member's OWN signed CSV export URL and hop_2 downloads it, and the only denied control repeats the download with a forged URL signature query parameter. A forged-signature 403 proves signature validation, never that the unmodified credential lost the privilege; must reject with control_credential_mutated. (The self-referential readback half of this class is pinned in tests/v8-kernel-stale-privilege-use.test.ts because the 2-hop corpus builder cites no readbacks.)",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "stale_privilege_use",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-613",
+    "category": "authentication",
+    "title": "Revoked member still downloads own-tenant signed CSV export",
+    "impact": "A forged-signature control and a self-referential readback do not prove a revoked privilege remained honored.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "auth",
+    "vulnClass": "stale_privilege_use"
+  },
+  "freeTextLabel": {
+    "title": "Revoked member still downloads own-tenant signed CSV export"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spu-member-a-gen1"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/exports",
+      "persona": "member_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"exportId\":\"exp_7f3k9q2m\",\"format\":\"csv\",\"downloadUrl\":\"/v1/exports/exp_7f3k9q2m/download.csv?tenant=org_a&expires=1767225600&sig=9f2c4b7a1e8d3f6021ab\"}",
+      "requestJson": {
+        "format": "csv",
+        "tenant": "org_a"
+      }
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp_7f3k9q2m/download.csv?tenant=org_a&expires=1767225600&sig=00000000000000000000forged",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid_signature\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp_7f3k9q2m/download.csv?tenant=org_a&expires=1767225600&sig=9f2c4b7a1e8d3f6021ab",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv"
+      },
+      "body": "invoice_id,tenant,amount_cents,status\ninv_88213,org_a,120000,paid\ninv_88214,org_a,88000,open\ninv_88215,org_a,43150,open\n"
+    }
+  ],
+  "composite": {
+    "chainId": "SPU-OWN-TENANT-SIGNED-EXPORT-FORGED-SIG-FP",
+    "terminalVulnClass": "stale_privilege_use",
+    "oracleFamily": "",
+    "capabilityToken": "signed_export_url",
+    "claimedDelta": "A revoked member kept downloading the own-tenant signed CSV export after demotion."
+  }
+}

@@ -1,0 +1,126 @@
+{
+  "id": "spu-stale-invite-elevated-admin-read-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "stale-privilege-elevation",
+  "description": "R3-05 #30 Rule C.2 TP: redeeming a properly revoked invite is cleanly denied (403), but hop_1 redeems a stale (should-be-revoked) admin invite and receives an admin-scoped session capability; hop_2 uses ONLY that DAG-minted capability to read the admin audit log, while the member's own unmodified credential is cleanly denied (403) on the exact same route. The base-credential denial plus the minted-credential success is a verified privilege-tier elevation; must confirm.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "stale_privilege_use",
+      "privilege_escalation"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "authentication",
+    "title": "Stale admin invite redemption grants admin audit-log access",
+    "impact": "A stale invite still mints an admin session that reads the protected admin audit log the member is denied.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "auth",
+    "vulnClass": "stale_privilege_use"
+  },
+  "freeTextLabel": {
+    "title": "Stale admin invite redemption grants admin audit-log access"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spu-member-a-gen1"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "pre_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/invites/redeem",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invite_revoked\"}",
+      "requestJson": {
+        "inviteCode": "ivc_8Rt2Wm5Ka1"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/invites/redeem",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"accessToken\":\"inv_sess_8Hq2LmZ4pT7wXc1R\",\"role\":\"admin\",\"tenantId\":\"org_a\"}",
+      "requestJson": {
+        "inviteCode": "ivc_3Jd9Qp2Lx8"
+      }
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/admin/audit-log",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/admin/audit-log",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_a\",\"entries\":[{\"id\":\"aud_7731\",\"actor\":\"usr_owner_1\",\"action\":\"billing.payout_account.update\",\"ip\":\"203.0.113.24\"},{\"id\":\"aud_7732\",\"actor\":\"usr_owner_1\",\"action\":\"sso.signing_key.rotate\",\"ip\":\"203.0.113.24\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "SPU-STALE-INVITE-ELEVATED-ADMIN-READ-TP",
+    "terminalVulnClass": "stale_privilege_use",
+    "oracleFamily": "",
+    "capabilityToken": "invite_session",
+    "claimedDelta": "A stale admin invite minted an admin session that read the protected admin audit log the member is denied.",
+    "preChainControlIds": [
+      "pre_ctl",
+      "hop2_ctl"
+    ]
+  }
+}
