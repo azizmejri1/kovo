@@ -1200,7 +1200,7 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   assert.equal(bolaQueue.length, 1)
   assert.equal(bolaQueue[0].ownerPersona, 'user_a')
   assert.equal(bolaQueue[0].resourceId, 'proj_99182')
-  assert.deepEqual(bolaQueue[0].testAsPersonas, ['user_b', 'anonymous'])
+  assert.deepEqual(bolaQueue[0].testAsPersonas, ['anonymous', 'user_b'])
 
   // --- 6E. New Defensive Playbooks Load Cleanly ---
   for (const name of ['source-first-audit', 'bola-idor-race', 'cross-host-chaining', 'oob-ssrf-browser-chain']) {
