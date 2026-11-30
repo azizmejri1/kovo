@@ -44,7 +44,7 @@ import {
   evaluateMustBeNonPublicStage,
   type PublicnessAssessment,
 } from './proof-kernel/publicness.ts'
-import { evaluateOriginParity } from './v8-oracle-families.ts'
+import { evaluateOriginParity, isPreCreationNonexistenceControl } from './v8-oracle-families.ts'
 import {
   BOOLEAN_VOLATILE_HEADERS as booleanVolatileHeaders,
   assessBooleanDifferential,
@@ -1393,8 +1393,8 @@ function sameTenant(a: ActorIdentity, b: ActorIdentity): boolean { return actors
  * proves the route rejects unknown IDs — never that the probe actor is denied access to the real
  * target object.
  */
-function isBogusIdSelectivity404(control: ImpactStep, success: ImpactStep): boolean {
-  return control.status === 404 && control.pathAndQuery !== undefined && success.pathAndQuery !== undefined && control.pathAndQuery !== success.pathAndQuery
+function isBogusIdSelectivity404(control: ImpactStep, success: ImpactStep, steps?: readonly ImpactStep[]): boolean {
+  return control.status === 404 && ((control.pathAndQuery !== undefined && success.pathAndQuery !== undefined && control.pathAndQuery !== success.pathAndQuery) || Boolean(steps && isPreCreationNonexistenceControl({ exchangeId: control.id ?? 'ctrl', timestampMs: steps.indexOf(control), origin: control.origin ?? undefined, step: control }, undefined, steps.map((step, i) => ({ exchangeId: step.id ?? `s${i}`, timestampMs: i, origin: step.origin ?? undefined, step })))))
 }
 
 /** B4: a control on a different concrete object path refuses only an unproven (possibly fabricated) entity unless the host observed that entity succeed. */
@@ -1476,7 +1476,7 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     probeSuccesses.some(success =>
       peerDenial(control, success) &&
       sameRoute(control, success) &&
-      !isBogusIdSelectivity404(control, success)))
+      !isBogusIdSelectivity404(control, success, steps)))
 
   const base = {
     probeRole: probe?.actor.role ?? null,
@@ -1530,7 +1530,7 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
     // neither arm carries tenant metadata, a strictly lower probe role is the only available reading.
     const sameTenantDenial = deniedControls.find(control =>
       !isUnknownDerivedPrincipal(control.actor) && !isUnknownDerivedPrincipal(probe.actor) && sameRoute(control, probe) &&
-      !isBogusIdSelectivity404(control, probe) &&
+      !isBogusIdSelectivity404(control, probe, steps) &&
       (sameTenant(control.actor, probe.actor) || (!control.actor.tenant && !probe.actor.tenant)))
     const controlRank = sameTenantDenial ? roleRank(sameTenantDenial.actor.role) : null
     if (controlRank !== null && probeRank !== null) {
@@ -1760,7 +1760,7 @@ export function assessAuthorizationImpact(input: ImpactInput): AuthorizationAsse
   const hasDeniedSameRouteControl = deniedControls.some(control =>
     (firstProbeIndex === -1 || steps.indexOf(control) < firstProbeIndex) &&
     sameRoute(control, probe) &&
-    !isBogusIdSelectivity404(control, probe))
+    !isBogusIdSelectivity404(control, probe, steps))
   const patternEvidence = credentialPatternEvidence(input.credentialPatterns, probe, controls)
   if (patternEvidence.length > 0 && probe.actor.handle !== null &&
       (boundaryControlDenied || roleDifferential || (input.impactClass === 'disclosure' && hasDeniedSameRouteControl))) {
@@ -1936,7 +1936,7 @@ export function assessReadDisclosure(args: {
       control.actor.handle !== null &&
       isDenied(control.status) &&
       sameRoute(control, probe) &&
-      !isBogusIdSelectivity404(control, probe) &&
+      !isBogusIdSelectivity404(control, probe, steps) &&
       (actorsShareTenant(control.actor, probe.actor) || (actorTenants(control.actor).size === 0 && actorTenants(probe.actor).size === 0)))
     const sameTenantOrgRead = (sameTenantControlRead || responseScopedToOwnTenant(probe)) &&
       !crossTenantControlRead &&
@@ -2398,7 +2398,7 @@ export function verifyRepeatedTransitionControl(input: {
     if (!stepMutatesState(control)) return false
     if ((control.method ?? '').toUpperCase() !== (first.method ?? '').toUpperCase()) return false
     if (!relatedRoute(control, first) && !sameRoute(control, first)) return false
-    if (isBogusIdSelectivity404(control, first) || isUnprovenEntityControl(control, first, steps)) return false
+    if (isBogusIdSelectivity404(control, first, steps) || isUnprovenEntityControl(control, first, steps)) return false
     const status = control.status
     if (status === null) return false
     const isRefusalStatus = REFUSAL_CONTROL_STATUSES.has(status) || (status === 400 && sameRequestBody(control, first))
@@ -3165,7 +3165,7 @@ export function assessBusinessLogicImpact(input: ImpactInput): BusinessLogicAsse
     peerDenial(control) &&
     isDenied(control.status) &&
     sameRoute(control, mutatingProbe) &&
-    !isBogusIdSelectivity404(control, mutatingProbe) && !isUnprovenEntityControl(control, mutatingProbe, steps) &&
+    !isBogusIdSelectivity404(control, mutatingProbe, steps) && !isUnprovenEntityControl(control, mutatingProbe, steps) &&
     steps.indexOf(control) < steps.indexOf(mutatingProbe))
   // Cross-tenant control read must bind to an object ID on the same object route (never a parent
   // collection prefix) and be corroborated by a victim readback.

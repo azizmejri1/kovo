@@ -1,0 +1,113 @@
+{
+  "id": "kpv2-csv-foreign-tenant-readback-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kpv2-csv-tenant-readback-foreign",
+  "description": "R4-H-6 preservation pin: the same CSV readback names a tenant that is NOT one of the attacker's host-known tenants, so the text tenant scan never treats it as own-tenant data (unknown values are ignored) and the cross-tenant export keeps confirming.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "cross_tenant_export"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Foreign-tenant export published and downloaded",
+    "impact": "A member publishes and downloads an export carrying another tenant data after a 403 control.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "Foreign-tenant export published and downloaded"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-member_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/exports/exp_90311/publish",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "publish": true
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/exports/exp_90311/publish",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"exp_90311\",\"published\":true}",
+      "requestJson": {
+        "publish": true
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/exp_90311/download",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv"
+      },
+      "body": "tenant,tenant-b\nexport,exp_90311\nrows,42"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KPV2-CSV-FOREIGN-TENANT-READBACK-TP",
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "claimedDelta": "Export published and downloaded.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ]
+  }
+}

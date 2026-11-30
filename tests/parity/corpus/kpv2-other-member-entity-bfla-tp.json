@@ -1,0 +1,125 @@
+{
+  "id": "kpv2-other-member-entity-bfla-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kpv2-own-tenant-bfla-foreign-creator",
+  "description": "R4-H-6 preservation pin: a DIFFERENT tenant-a member (helper_a) created the document in a host-recorded setup exchange outside attacker hops, and the attacker member (member_a) publishes it after a post-creation 403 control. Own-tenant BFLA where creator != attacker must keep confirming while attacker hops preserve F9 actor continuity.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Another member document published by a non-owner member",
+    "impact": "A member publishes a document created by another member of the same tenant after being denied.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Another member document published by a non-owner member"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-member_a-token"
+    },
+    {
+      "handle": "helper_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-helper_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/docs",
+      "persona": "helper_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"doc_77120\",\"tenantId\":\"tenant-a\",\"status\":\"draft\"}",
+      "requestJson": {
+        "title": "plan"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/docs/doc_77120",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "status": "published"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/docs/doc_77120",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"doc_77120\",\"tenantId\":\"tenant-a\",\"status\":\"published\"}",
+      "requestJson": {
+        "status": "published"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KPV2-OTHER-MEMBER-ENTITY-BFLA-TP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Document created by helper_a was published by member_a.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ]
+  }
+}
