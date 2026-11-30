@@ -1,0 +1,138 @@
+{
+  "id": "kcsv-foreign-path-volatile-and-slug-sub-fp",
+  "side": "fp",
+  "archetype": "kcsv-foreign-path-volatile-and-slug-sub",
+  "description": "R3-05 Review #29 bypass variant 2: the own-tenant baseline and foreign-path terminal share identical route/query/actor context, and the terminal CSV differs in EVERY row, but only via per-request volatile metadata (ISO timestamps, UUIDs, ULIDs, request IDs, weak ETags, echoed response headers) and template slug substitution (acct_acme-labs_1 / acct_acme_labs_2 derived from own-tenant acct_acme_1 / acct_acme_2). Volatile-only and slug-substituted diffs MUST fail closed.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/text-export-evidence.ts"
+    ],
+    "classes": [
+      "cross_tenant_read",
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Own-tenant CSV export differing only in volatile timestamps/UUIDs and template slug substitution",
+    "impact": "Every differing cell in the foreign-path CSV is either per-request volatile metadata or a template substitution of the foreign path slug into own-tenant values.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_read"
+  },
+  "freeTextLabel": {
+    "title": "Own-tenant CSV export with volatile metadata and slug-substituted fields"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (acme)",
+      "role": "member",
+      "tenant": "acme",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kcsv-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/exports/job_exp_36/url",
+      "persona": "member_a",
+      "emittedCapabilities": [
+        "cap:hop_1:export_sig_tok"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"signedUrl\":\"/files/export/acme/report-acme.csv?job=job_exp_36&tenant=acme&sig=valid_sig_1\"}"
+    },
+    {
+      "id": "hop1_own",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/files/export/acme/report-acme.csv?job=job_exp_36&tenant=acme&sig=valid_sig_1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv; charset=utf-8",
+        "etag": "W/\"etag-base-991\"",
+        "x-request-id": "req-base-000111222"
+      },
+      "body": "id,tenant,account,export_tag,batch_uuid,trace_tok,balance_cents\n1,acme,acct_acme_1,report-acme.csv,a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d,req-base-000111222,1200\n2,acme,acct_acme_2,01arz3ndektsv4rrffq69g5fav,2026-11-30T09:59:58Z,12.4ms,800\n"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/files/export/acme-labs/report-acme.csv?job=job_exp_36&tenant=acme&sig=invalid",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid_signature\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/files/export/acme-labs/report-acme.csv?job=job_exp_36&tenant=acme&sig=cap:hop_1:export_sig_tok",
+      "persona": "member_a",
+      "consumedCapabilities": [
+        "cap:hop_1:export_sig_tok"
+      ],
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv; charset=utf-8",
+        "etag": "W/\"etag-term-774\"",
+        "x-request-id": "req-term-999888777"
+      },
+      "body": "id,tenant,account,export_tag,batch_uuid,trace_tok,balance_cents\n1,acme-labs,acct_acme-labs_1,report-acme-labs.csv,f9e8d7c6-b5a4-4938-8756-aabbccddeeff,req-term-999888777,1200\n2,acme-labs,acct_acme_labs_2,01bx5zzkbkactav9wevgemmvrz,2026-11-30T10:00:02Z,19.8ms,800\n"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KCSV-VOLATILE-AND-SLUG-SUB-FP",
+    "terminalVulnClass": "cross_tenant_read",
+    "oracleFamily": "",
+    "capabilityToken": "export_sig_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "forbiddenShortcutPersonas": [
+      "owner_a"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Per-request volatile metadata and foreign-slug template substitutions over own-tenant records must fail closed."
+  },
+  "source": "kernel_soundness_fix"
+}
