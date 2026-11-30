@@ -13,7 +13,7 @@ import type { OriginPolicy } from './origin-policy.ts'
 import {
   blastRadiusImpactsEquivalent, compareImpactDepth, extractRootViolationEdge, isGenericSharedAuthOrUtilityEndpoint, rollupBlastRadius, rootViolationEdgeKey, selectPersonaRootMintHop, toBlastRadiusImpact,
 } from './root-violation-edge.ts'
-import type { BlastRadiusImpact, CallerDenial, RootMintSubject } from './root-violation-edge.ts'
+import type { BlastRadiusImpact, CallerDenial, HopPrincipalMap, RootMintSubject } from './root-violation-edge.ts'
 import { dedupe, rootViolationQuotient } from './spi.ts'
 import type { DedupPolicy, DedupSubject } from './spi.ts'
 
@@ -319,11 +319,13 @@ function chainFindingSubject(f: RootViolationFindingLike): RootMintSubject {
     origin: f.origin, findingId: f.id ?? null, cwe: f.cwe ?? null, severity: f.severity ?? null, compositeReceipt: ev?.compositeReceipt,
     hopActors: hopActorsOf(ev), vulnClass: str(receipt?.terminalVulnClass), terminalOracleFamily: str(ev?.terminalOracleFamily),
     endpoint: str(ev?.terminalEndpoint), blastRadius: Array.isArray(ev?.blastRadius) ? ev.blastRadius as BlastRadiusImpact[] : null,
-    callerDenials: callerDenialsOf(ev),
+    callerDenials: callerDenialsOf(ev), hopPrincipals: hopPrincipalsOf(ev),
   }
 }
 const callerDenialsOf = (ev: Record<string, unknown> | null | undefined): CallerDenial[] | null =>
   Array.isArray(ev?.callerDenials) ? ev.callerDenials as CallerDenial[] : null
+const hopPrincipalsOf = (ev: Record<string, unknown> | null | undefined): HopPrincipalMap | null =>
+  ev?.hopPrincipals && typeof ev.hopPrincipals === 'object' && !Array.isArray(ev.hopPrincipals) ? ev.hopPrincipals as HopPrincipalMap : null
 
 /**
  * Store-chokepoint quotient classification of a candidate against an existing chain finding: `none` when they
@@ -385,6 +387,7 @@ export function matchRootViolationQuotientFindings(
     earlierCompReceipt: exReceipt, earlierOrigin: earlier.origin, earlierTerminalEndpoint: str(exEv?.terminalEndpoint), earlierOracleFamily: str(exEv?.terminalOracleFamily),
     earlierVulnClass: str(exReceipt?.terminalVulnClass), earlierCwe: earlier.cwe ?? null, earlierHopActors: hopActorsOf(exEv),
     incomingCallerDenials: callerDenialsOf(inEv), earlierCallerDenials: callerDenialsOf(exEv), originPolicy: policy,
+    incomingHopPrincipals: hopPrincipalsOf(inEv), earlierHopPrincipals: hopPrincipalsOf(exEv),
   })
   return res.direction === 'none' ? null : res.direction
 }
@@ -537,6 +540,35 @@ export function matchesSameClassCompositeDuplicateRow(
   return { matched: decision === 'collapse_in_place', rowSig }
 }
 
+/**
+ * Same-terminal cross-class composite duplicate (store chokepoint): two >=2-hop composites with DIFFERENT CWEs collapse
+ * only when both CWEs are same-terminal compatible (`isSameTerminalCompositeClassCompatible`: authz / privesc /
+ * economic / integrity forgery; injection-class CWEs never), the terminals are the exact same route + method on
+ * policy-equivalent origins, and the two chains SHARE a real (non-generic) upstream hop. Different classes reaching one
+ * terminal over fully disjoint upstream routes are distinct defects and never collapse.
+ */
+export function matchesSameTerminalCrossClassCompositeRow(
+  candidate: { origin: string; cwe?: string | null },
+  candidateSig: CompositeChainDedupSignature | null,
+  row: { finding: Finding; sourceOrigins?: readonly string[] | null },
+  policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
+): { matched: boolean; rowSig: CompositeChainDedupSignature | null } {
+  if (!candidateSig || candidateSig.hopCount < 2) return { matched: false, rowSig: null }
+  if (!isSameTerminalCompositeClassCompatible({ cwe: row.finding.cwe }, { cwe: candidate.cwe })) return { matched: false, rowSig: null }
+  const rowSig = extractRowCompositeSignature(row)
+  const sameTerminal = Boolean(rowSig && rowSig.hopCount >= 2
+    && candidateSig.terminalNormalizedEndpoint && candidateSig.terminalNormalizedEndpoint === rowSig.terminalNormalizedEndpoint
+    && !isGenericSharedAuthOrUtilityEndpoint(candidateSig.terminalNormalizedEndpoint)
+    && compositeMethodsCompatible(candidateSig.terminalMethod, rowSig.terminalMethod))
+  if (!rowSig || !sameTerminal || setIntersectionCount(candidateSig.upstreamNonGenericKeys, rowSig.upstreamNonGenericKeys) === 0) return { matched: false, rowSig }
+  const originsEquivalent = dedupe(
+    { origin: candidate.origin },
+    { origin: row.finding.origin, sourceOrigins: row.sourceOrigins },
+    { origin: policy },
+  ).duplicate
+  return { matched: originsEquivalent, rowSig }
+}
+
 export function sortChainDuplicateRows<T extends { id: string; finding: Finding }>(
   matches: T[],
   statusOrder: Readonly<Record<Finding['status'], number>>,
@@ -618,6 +650,8 @@ const AUTHZ_PRIVESC_CLASS_SET = new Set([
   'dual_tenant_abac', 'self_approved_payout', 'stale_privilege_use', 'temporal_revocation',
 ])
 const ECONOMIC_LOGIC_CWE_SET = new Set(['CWE-362', 'CWE-840', 'CWE-841'])
+/** Data-authenticity / signature-verification failures (forged webhooks, settlements, signed payloads). */
+const INTEGRITY_FORGERY_CWE_SET = new Set(['CWE-345', 'CWE-347'])
 const ECONOMIC_LOGIC_CLASS_SET = new Set([
   'economic_conservation', 'business_logic', 'race_condition', 'double_spend',
   'workflow_bypass', 'workflow_skip', 'invariant_violation', 'toctou',
@@ -650,9 +684,10 @@ export function isAuthzPrivescClassSupersessionCompatible(
 }
 
 /**
- * R6-nx: Exact-same-terminal multi-hop composite class compatibility (`authz`/`privesc`/`economic`).
- * Strictly rejects concrete injection/XSS/SSRF/XXE/RCE/traversal/redirect CWEs so unrelated classes
- * on the same endpoint are never merged.
+ * R6-nx: Exact-same-terminal multi-hop composite class compatibility (`authz`/`privesc`/`economic`/integrity
+ * forgery `CWE-345`/`CWE-347`). Strictly rejects concrete injection/XSS/SSRF/XXE/RCE/traversal/redirect CWEs so
+ * unrelated classes on the same endpoint are never merged. An integrity-forgery side pairs only with another
+ * integrity-forgery or economic-logic side (forged settlement / webhook), never with an authz / tenant-isolation one.
  */
 export function isSameTerminalCompositeClassCompatible(
   earlier: { cwe?: string | null; vulnClass?: string | null; terminalOracleFamily?: string | null },
@@ -662,13 +697,21 @@ export function isSameTerminalCompositeClassCompatible(
   const inScope = (side: { cwe?: string | null; vulnClass?: string | null; terminalOracleFamily?: string | null }): boolean => {
     const cwe = (side.cwe ?? '').trim().toUpperCase()
     const hasCwe = /^CWE-\d{1,5}$/.test(cwe)
-    if (hasCwe && !AUTHZ_PRIVESC_CWE_SET.has(cwe) && !ECONOMIC_LOGIC_CWE_SET.has(cwe)) return false
+    const cweInScope = AUTHZ_PRIVESC_CWE_SET.has(cwe) || ECONOMIC_LOGIC_CWE_SET.has(cwe) || INTEGRITY_FORGERY_CWE_SET.has(cwe)
+    if (hasCwe && !cweInScope) return false
     const cls = norm(side.vulnClass)
     const fam = norm(side.terminalOracleFamily)
-    return (hasCwe && (AUTHZ_PRIVESC_CWE_SET.has(cwe) || ECONOMIC_LOGIC_CWE_SET.has(cwe)))
+    return (hasCwe && cweInScope)
       || Boolean(cls && (AUTHZ_PRIVESC_CLASS_SET.has(cls) || ECONOMIC_LOGIC_CLASS_SET.has(cls)))
       || Boolean(fam && SAME_TERMINAL_ORACLE_FAMILIES.has(fam))
   }
+  type Side = { cwe?: string | null; vulnClass?: string | null }
+  const cweOf = (side: Side): string => (side.cwe ?? '').trim().toUpperCase()
+  const isIntegrity = (side: Side): boolean => INTEGRITY_FORGERY_CWE_SET.has(cweOf(side))
+  const isEconomicOrIntegrity = (side: Side): boolean => (/^CWE-\d{1,5}$/.test(cweOf(side))
+    ? ECONOMIC_LOGIC_CWE_SET.has(cweOf(side)) || isIntegrity(side)
+    : ECONOMIC_LOGIC_CLASS_SET.has(norm(side.vulnClass)))
+  if ((isIntegrity(earlier) && !isEconomicOrIntegrity(composite)) || (isIntegrity(composite) && !isEconomicOrIntegrity(earlier))) return false
   return inScope(earlier) && inScope(composite)
 }
 
@@ -883,26 +926,29 @@ function rankCompositeSupersession(
  * mints a capability (declares `producedCapabilities` or sources a capability-carrying causal edge), flagged generic
  * when the hop is a shared auth/utility endpoint.
  */
-function compositeMintLineageHops(receipt: RawCompositeReceiptLike): Array<{ hop: RawCompositeHopLike; key: string; generic: boolean }> {
-  const out: Array<{ hop: RawCompositeHopLike; key: string; generic: boolean }> = []
+function compositeMintLineageHops(receipt: RawCompositeReceiptLike): Array<{ hop: RawCompositeHopLike; key: string; generic: boolean; lookupOnly: boolean }> {
+  const out: Array<{ hop: RawCompositeHopLike; key: string; generic: boolean; lookupOnly: boolean }> = []
   if (!Array.isArray(receipt.hops) || receipt.hops.length < 2) return out
   const termHopId = typeof receipt.terminalImpact?.terminalHopId === 'string' ? receipt.terminalImpact.terminalHopId : null
   const termHop = (termHopId ? receipt.hops.find(h => h?.hopId === termHopId) : undefined) ?? receipt.hops[receipt.hops.length - 1]
-  const capSourceHopIds = new Set<string>()
+  const capSourceHopIds = new Set<string>(), valueSourceHopIds = new Set<string>()
   for (const raw of Array.isArray(receipt.causalEdges) ? receipt.causalEdges : []) {
     const e = raw as { kind?: unknown; fromHopId?: unknown; capabilityHandle?: unknown; sourceCapabilityId?: unknown } | null
     if (typeof e?.fromHopId !== 'string') continue
+    if (e.kind === 'value_binding' && typeof e.capabilityHandle === 'string') valueSourceHopIds.add(e.fromHopId)
     if ((e.kind === 'value_binding' && typeof e.capabilityHandle === 'string') || (e.kind === 'derived_crypto_binding' && typeof e.sourceCapabilityId === 'string')) capSourceHopIds.add(e.fromHopId)
   }
   for (const hop of receipt.hops) {
     if (!hop || hop === termHop) continue
-    const mints = (Array.isArray(hop.producedCapabilities) && hop.producedCapabilities.some(c => typeof c === 'string' && c.trim()))
-      || (typeof hop.hopId === 'string' && capSourceHopIds.has(hop.hopId))
+    const produces = Array.isArray(hop.producedCapabilities) && hop.producedCapabilities.some(c => typeof c === 'string' && c.trim())
+    const mints = produces || (typeof hop.hopId === 'string' && capSourceHopIds.has(hop.hopId))
     const parsed = mints ? parseCompositeEndpoint(hop.target?.pathAndQuery) : null
     const method = parsed ? (parsed.method ?? normalizeCompositeMethod(hop.target?.method)) : null
     if (!parsed || !method) continue
     const normalizedEndpoint = normalizeEndpointTemplate(parsed.endpoint)
-    out.push({ hop, key: `${method} ${normalizedEndpoint}`, generic: isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint) })
+    // A hop that only sources a `derived_crypto_binding` (key / material lookup) is not itself a capability mint.
+    const lookupOnly = !produces && !(typeof hop.hopId === 'string' && valueSourceHopIds.has(hop.hopId))
+    out.push({ hop, key: `${method} ${normalizedEndpoint}`, generic: isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint), lookupOnly })
   }
   return out
 }
@@ -915,7 +961,8 @@ function compositeMintLineageKeys(receipt: RawCompositeReceiptLike): Set<string>
 /**
  * Root mint spec: the EARLIEST non-generic capability-mint hop (exact `METHOD /template`, plus its concrete path) and its
  * root evidence — the hop's `entityId` and every `value_binding` capabilityHandle / valueDigest sourced FROM that root hop.
- * Null when the lineage holds only generic shared auth/utility mints (a shared login never makes a shared root).
+ * Aligned with `rootHopCandidates`: a hop that only feeds a `derived_crypto_binding` (prerequisite lookup) ranks strictly
+ * below every real capability mint. Null when the lineage holds only generic shared auth/utility mints.
  */
 function rootMintSpec(
   receipt: RawCompositeReceiptLike, hopActors?: HopActorMap | null, callerDenials?: readonly CallerDenial[] | null,
@@ -924,7 +971,8 @@ function rootMintSpec(
   // Same selector as `extractRootViolationEdge`: the earliest persona-originated privilege-crossing mint wins; else the
   // earliest non-generic mint (legacy fallback when `hopActors` is absent or no hop qualifies).
   const persona = selectPersonaRootMintHop(receipt, hopActors, callerDenials)
-  const root = (persona ? lineage.find(h => h.hop === persona && !h.generic) : undefined) ?? lineage.find(h => !h.generic)
+  const root = (persona ? lineage.find(h => h.hop === persona && !h.generic) : undefined)
+    ?? lineage.find(h => !h.generic && !h.lookupOnly) ?? lineage.find(h => !h.generic)
   if (!root) return null
   const evidence = new Set<string>()
   for (const raw of Array.isArray(receipt.causalEdges) ? receipt.causalEdges : []) {
@@ -1148,6 +1196,7 @@ export function matchRootViolationQuotientComposite<T extends UpstreamSupersessi
   incomingVulnClass?: string | null; incomingCwe?: string | null; incomingHopActors?: Readonly<Record<string, string | null>> | null
   earlierVulnClass?: string | null; earlierCwe?: string | null; earlierHopActors?: Readonly<Record<string, string | null>> | null
   incomingCallerDenials?: readonly CallerDenial[] | null; earlierCallerDenials?: readonly CallerDenial[] | null; originPolicy?: OriginPolicy
+  incomingHopPrincipals?: HopPrincipalMap | null; earlierHopPrincipals?: HopPrincipalMap | null
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; rootViolationQuotient?: boolean } {
   const none = { direction: 'none' as const, matched: [] as T[] }
   if (!input.earlierCompReceipt || (input.incomingReceipt.hops?.length ?? 0) < 2 || (input.earlierCompReceipt.hops?.length ?? 0) < 2) return none
@@ -1157,12 +1206,12 @@ export function matchRootViolationQuotientComposite<T extends UpstreamSupersessi
   const inSubject: RootMintSubject = {
     origin: input.incomingOrigin, method: inTerm.method, endpoint: inTerm.normalizedEndpoint, compositeReceipt: input.incomingReceipt,
     vulnClass: input.incomingVulnClass ?? null, cwe: input.incomingCwe ?? null, terminalOracleFamily: input.incomingOracleFamily ?? null,
-    hopActors: input.incomingHopActors ?? null, callerDenials: input.incomingCallerDenials ?? null,
+    hopActors: input.incomingHopActors ?? null, callerDenials: input.incomingCallerDenials ?? null, hopPrincipals: input.incomingHopPrincipals ?? null,
   }
   const exSubject: RootMintSubject = {
     origin: input.earlierOrigin, method: exTerm.method, endpoint: exTerm.normalizedEndpoint, compositeReceipt: input.earlierCompReceipt,
     vulnClass: input.earlierVulnClass ?? null, cwe: input.earlierCwe ?? null, terminalOracleFamily: input.earlierOracleFamily ?? null,
-    hopActors: input.earlierHopActors ?? null, callerDenials: input.earlierCallerDenials ?? null,
+    hopActors: input.earlierHopActors ?? null, callerDenials: input.earlierCallerDenials ?? null, hopPrincipals: input.earlierHopPrincipals ?? null,
   }
   if (!rootViolationQuotient.matches(inSubject, exSubject, { origin: input.originPolicy ?? DEFAULT_ORIGIN_POLICY })) return none
   return compareImpactDepth(inSubject, exSubject) > 0

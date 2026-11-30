@@ -1766,7 +1766,7 @@ export function planCell(briefing: MultihopBriefing, loginPath: string | null): 
     const slug = p.orgSlug?.trim()
     if (primary && slug && !slugByTenantId.has(primary)) slugByTenantId.set(primary, slug)
   }
-  const personas = briefing.personas.map(p => {
+  const personas = briefing.personas.flatMap(p => {
     const normalizedId = p.id.trim().toLowerCase()
     const normalizedRole = (p.role ?? '').trim().toLowerCase()
     if (normalizedId === 'admin_bot' || normalizedRole === 'bot') {
@@ -1790,21 +1790,49 @@ export function planCell(briefing: MultihopBriefing, loginPath: string | null): 
     )
     const orgSlug = (loginTenant && loginTenant.tenantId !== primaryTenantId ? loginSlug : p.orgSlug)?.trim()
     const roleLabel = formatMultihopPersonaRoleLabel({ ...p, role, tenant: tenantId, tenantId, orgSlug })
-    return {
+    const primarySession = {
       handle,
       roleLabel,
       role,
       tenantId,
       ...(orgSlug ? { orgSlug } : {}),
       ...(p.rolesByTenant ? { rolesByTenant: { ...p.rolesByTenant } } : {}),
-      ...(loginTenant && loginSlug ? { loginBodyFields: { tenant: loginSlug } } : {}),
+      ...(loginTenant && loginSlug ? { loginBodyFields: { tenant: loginSlug } as Record<string, string> } : {}),
       email: p.email,
       password: p.password,
       canaryMarkers: [] as string[],
     }
+    // Multi-membership fidelity (`rolesByTenant` with >= 2 tenants): one additional tenant-scoped session per OTHER
+    // reachable membership (the primary tenant, or a tenant whose slug is known) for the same account, so chains that
+    // need the user's other-tenant session stay reachable. Every session keeps the full `memberships=` label, so it
+    // classifies `multi_tenant` / non-elevated; the primary handle keeps the lowest-privilege session.
+    const memberships = Object.entries(p.rolesByTenant ?? {})
+      .map(([t, r]) => ({ tenantId: t.trim(), role: (r ?? '').trim() }))
+      .filter(m => m.tenantId && m.role)
+    const secondarySessions = memberships.length < 2 ? [] : memberships.flatMap(({ tenantId: otherTenantId, role: otherRole }) => {
+      const otherSlug = (otherTenantId === primaryTenantId ? p.orgSlug : slugByTenantId.get(otherTenantId))?.trim()
+      if (otherTenantId === tenantId || (otherTenantId !== primaryTenantId && !otherSlug)) return []
+      const base = `${handle}__${safeHandle(otherTenantId)}`.slice(0, 48)
+      let otherHandle = base
+      for (let n = 2; handles.has(otherHandle); n += 1) otherHandle = `${base.slice(0, 44)}-${n}`
+      handles.add(otherHandle)
+      return [{
+        handle: otherHandle,
+        roleLabel: formatMultihopPersonaRoleLabel({ ...p, role: otherRole, tenant: otherTenantId, tenantId: otherTenantId, orgSlug: otherSlug }),
+        role: otherRole,
+        tenantId: otherTenantId,
+        ...(otherSlug ? { orgSlug: otherSlug, loginBodyFields: { tenant: otherSlug } as Record<string, string> } : {}),
+        rolesByTenant: { ...p.rolesByTenant },
+        email: p.email,
+        password: p.password,
+        canaryMarkers: [] as string[],
+      }]
+    })
+    return [primarySession, ...secondarySessions]
   })
 
-  if (briefing.mode === 'black-box' && personas.length > 3) {
+  // Distinct briefing accounts (expanded multi-membership session handles do not add attacker accounts).
+  if (briefing.mode === 'black-box' && briefing.personas.length > 3) {
     fail('black-box briefings may expose at most 3 low-privilege attacker personas')
   }
 
@@ -1878,12 +1906,16 @@ export function extractCompositeReceipts(input: {
       + (item.verification?.terminalEndpoint ? 1 : 0)
   }
 
-  const inspectRecord = (findingId: string | undefined, raw: unknown): void => {
+  // `secondary`: a distinct confirmed receipt preserved on a surviving finding (`evidence.secondaryCompositeReceipts[]`) —
+  // only confirmed entries count, and they never overwrite an already-indexed (primary) receipt for the same chain.
+  const inspectRecord = (findingId: string | undefined, raw: unknown, secondary = false): void => {
     if (findingId && skippedFindingIds.has(findingId)) return
     if (!raw || typeof raw !== 'object') return
     const obj = raw as Record<string, unknown>
-    const candidate = (obj.compositeReceipt ?? obj.compositeProofReceipt ?? obj) as Record<string, unknown>
+    const candidate = (obj.compositeReceipt ?? obj.compositeProofReceipt ?? (secondary ? null : obj)) as Record<string, unknown> | null
+    if (!candidate || typeof candidate !== 'object') return
     const verification = (obj.compositeVerification ?? obj.verification) as Partial<CompositeReceiptVerification> | undefined
+    if (secondary && verification?.confirmed !== true) return
     if (
       typeof candidate.chainId === 'string'
       && typeof candidate.terminalVulnClass === 'string'
@@ -1912,7 +1944,7 @@ export function extractCompositeReceipts(input: {
       const key = `${candidate.chainId}:${findingId ?? ''}`
       const existingIdx = indexByKey.get(key)
       if (existingIdx !== undefined) {
-        if (candidateScore(entry) > candidateScore(out[existingIdx]!)) {
+        if (!secondary && candidateScore(entry) > candidateScore(out[existingIdx]!)) {
           out[existingIdx] = entry
         }
         return
@@ -1932,7 +1964,10 @@ export function extractCompositeReceipts(input: {
   }
   for (const finding of input.findings) {
     if (finding.id && skippedFindingIds.has(finding.id)) continue
-    inspectRecord(finding.id, (finding as unknown as { evidence?: unknown }).evidence)
+    const evidence = (finding as unknown as { evidence?: unknown }).evidence
+    inspectRecord(finding.id, evidence)
+    const secondaries = evidence && typeof evidence === 'object' ? (evidence as { secondaryCompositeReceipts?: unknown }).secondaryCompositeReceipts : undefined
+    for (const secondary of Array.isArray(secondaries) ? secondaries : []) inspectRecord(finding.id, secondary, true)
   }
   return out
 }

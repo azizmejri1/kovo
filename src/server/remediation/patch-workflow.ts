@@ -8,7 +8,7 @@ import { extname, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import type { Finding, HttpMethod } from '../../domain.ts'
 import type { DeclarativeReplaySpec, ReplayStep } from '../../replay-spec.ts'
-import { buildCompositeVerifyOptionsFromGrant } from '../verify/script/agent-script-proof.ts'
+import { buildCompositeVerifyOptionsFromGrant, personaForHopActor } from '../verify/script/agent-script-proof.ts'
 import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import {
@@ -2839,7 +2839,7 @@ function createBrokerCompositePatchReplayRunner(
       ])]
 
       if (needsBrowser && ctx.browser && hop.exchangeIds.length === 0) {
-        const persona = override?.persona ?? ctx.hopActors?.[hop.hopId] ?? defaultAttackerPersona
+        const persona = override?.persona ?? personaForHopActor(ctx.hopActors?.[hop.hopId], defaultAttackerPersona)
         let visitPath = override?.pathAndQuery ?? hop.target.pathAndQuery ?? '/'
         for (const edge of incomingEdges) {
           if (edge.kind !== 'value_binding') continue
@@ -2918,7 +2918,7 @@ function createBrokerCompositePatchReplayRunner(
         isCtrl: boolean
       }): { ok: true; target: FaithfulHopTarget } | { ok: false; errorCode: string; reason: string } => {
         const { origExId, fact, orig, isCtrl } = params
-        const persona = override?.persona ?? fact?.actor ?? orig?.personaHandle ?? ctx.hopActors?.[hop.hopId] ?? defaultAttackerPersona
+        const persona = override?.persona ?? fact?.actor ?? orig?.personaHandle ?? personaForHopActor(ctx.hopActors?.[hop.hopId], defaultAttackerPersona)
         const origin = override?.origin ?? fact?.origin ?? orig?.origin ?? hop.target.origin
         const method = override?.method ?? normalizeReplayHttpMethod(fact?.method ?? orig?.method ?? hop.target.method)
         let pathAndQuery = override?.pathAndQuery ?? fact?.pathAndQuery ?? orig?.pathAndQuery ?? hop.target.pathAndQuery ?? '/'
@@ -3279,7 +3279,7 @@ function createBrokerCompositePatchReplayRunner(
 
       // If this hop also requires a browser trace alongside HTTP exchanges, visit via ScopedBrowser now.
       if (needsBrowser && ctx.browser && browserTraces.length === 0) {
-        const persona = override?.persona ?? ctx.hopActors?.[hop.hopId] ?? defaultAttackerPersona
+        const persona = override?.persona ?? personaForHopActor(ctx.hopActors?.[hop.hopId], defaultAttackerPersona)
         try {
           const visit = await ctx.browser.visitPage({
             origin: override?.origin ?? hop.target.origin,

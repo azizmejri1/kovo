@@ -108,7 +108,7 @@ import { canaries, findings, type ReplayProofReceiptRow } from '../../storage/sc
 
 export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
 import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../storage/repos/findings.ts'
-import { canonicalAliasOrigin, chainFindingHopActors, chainFindingRootViolationKey, classifyRootViolationQuotientPair, isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, matchRootViolationQuotientFindings, originPolicyFromVerifyTranscript, originsEquivalentForAgentProofDedupe, planRestoredChainRededup, resolveCompositeSupersessionMatch, rollupRootViolationBlastRadius, withCallerDenials, withSecondaryConfirmedCompositeReceipt, type OriginPolicy } from '../../core/dedup/index.ts'
+import { canonicalAliasOrigin, chainFindingHopActors, chainFindingRootViolationKey, classifyRootViolationQuotientPair, isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, matchRootViolationQuotientFindings, personaForHopActor, originPolicyFromVerifyTranscript, originsEquivalentForAgentProofDedupe, planRestoredChainRededup, resolveCompositeSupersessionMatch, rollupRootViolationBlastRadius, withCallerDenials, withSecondaryConfirmedCompositeReceipt, type OriginPolicy } from '../../core/dedup/index.ts'
 export { originsEquivalentForAgentProofDedupe }
 import { citedProofExchangeIds, evaluateProofPromotion } from '../../oracle-spec.ts'
 export { isGenericSharedAuthOrUtilityEndpoint }
@@ -1525,7 +1525,7 @@ export function syncVerifyArtifactsToLedger(input: {
 
     for (let idx = 0; idx < receipt.hops.length; idx += 1) {
       const hop = receipt.hops[idx]!
-      const persona = resolveBasePersonaHandle({ rawPersona: hopActors[hop.hopId], defaultPersona, ledger, recordByCapHandle, hostEntryByEmittedCap, sealedMetaByHandle })
+      const persona = resolveBasePersonaHandle({ rawPersona: personaForHopActor(hopActors[hop.hopId], null), defaultPersona, ledger, recordByCapHandle, hostEntryByEmittedCap, sealedMetaByHandle })
       const origin = hop.target.origin || defaultOrigin
       const { tenant: resolvedTenant } = resolveActorTenant(persona, undefined, hop.exchangeIds)
       const tenantScope = resolvedTenant ?? unscopedTenant
@@ -1585,7 +1585,7 @@ export function syncVerifyArtifactsToLedger(input: {
       const edgeId = `edge_comp_${createHash('sha256').update(`${ledger.runId}:${receipt.chainId}:${i}:${edge.fromHopId}:${edge.toHopId}:${edge.kind}`).digest('hex').slice(0, 20)}`
       if (ledger.getCausalEdge(edgeId)) continue
 
-      const persona = hopActors[edge.toHopId] || hopActors[edge.fromHopId] || defaultPersona
+      const persona = personaForHopActor(hopActors[edge.toHopId], null) || personaForHopActor(hopActors[edge.fromHopId], null) || defaultPersona // `'unauthenticated'` is never a ledger persona
       const edgeActor = resolveActorTenant(persona, undefined, toHop?.exchangeIds)
       const nowMs = Date.now() + i
       const { sourceTimestampMs, targetTimestampMs } = nextMonotonicEdgeTimestamps(ledger, [fromCap], nowMs, nowMs + 1)
