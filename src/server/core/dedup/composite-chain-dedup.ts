@@ -18,8 +18,8 @@ import { dedupe, rootViolationQuotient } from './spi.ts'
 import type { DedupPolicy, DedupSubject } from './spi.ts'
 
 export { isGenericSharedAuthOrUtilityEndpoint } from './root-violation-edge.ts'
-export { canonicalAliasOrigin, originPolicyFromVerifyTranscript } from './origin-policy.ts'
-export type { OriginPolicy } from './origin-policy.ts'
+export { brokerOriginExchangesOf, canonicalAliasOrigin, originPolicyFromBrokerExchanges, originPolicyFromVerifyTranscript } from './origin-policy.ts'
+export type { BrokerExchangeOriginLike, OriginPolicy } from './origin-policy.ts'
 
 const LEADING_VERB_RE = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|TRACE)\s+(.+)$/i
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])

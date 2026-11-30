@@ -12,7 +12,8 @@
  *      retired (W2-P2 behavioral cutover).
  *
  *   3. `deriveTranscriptOriginAliases` — declared aliases witnessed by the run's own host transcript (a transparent
- *      proxy and its upstream answering one request identically, with zero contradicting pair).
+ *      proxy and its upstream answering one request identically, with zero contradicting pair), fed by a proof's
+ *      signed transcript records and/or the run's `broker_exchanges` rows (`originPolicyFromBrokerExchanges`).
  *
  * Zero I/O, zero module-level mutable state, zero runtime dependencies.
  */
@@ -321,8 +322,75 @@ export function transcriptOriginExchangesOf(proof: VerifyTranscriptLike | null |
   return out
 }
 
-/** D2=B origin policy extended with the transcript-witnessed transparent-proxy aliases of `proof`. */
-export function originPolicyFromVerifyTranscript(proof: VerifyTranscriptLike | null | undefined): OriginPolicy {
-  const aliases = deriveTranscriptOriginAliases(transcriptOriginExchangesOf(proof))
+/**
+ * Run-level host-witnessed exchange (`broker_exchanges` row subset) for transcript-witnessed aliasing. Every
+ * exchange the broker recorded for the run, across all workers / proof scripts, so a proxy and its upstream
+ * verified by DIFFERENT scripts still witness (and contradict) each other.
+ */
+export interface BrokerExchangeOriginLike {
+  readonly origin: string
+  /** Origin that actually answered; an exchange redirected to ANOTHER origin never witnesses its request origin. */
+  readonly finalOrigin?: string | null
+  /** Redirect chain origins (the broker records the request origin itself here too). */
+  readonly redirectOrigins?: readonly string[] | null
+  readonly method: string
+  readonly pathAndQuery: string
+  /** Host-injected persona; `null` = no host credential (ad-hoc request headers are NOT an identity). */
+  readonly personaHandle?: string | null
+  readonly status: number | null
+  readonly mediaType?: string | null
+  /** Recorded (redacted) request headers; only header NAMES are read. */
+  readonly reqHeaders?: Readonly<Record<string, unknown>> | null
+  readonly bodyPreview?: string | null
+  readonly bodyBytes?: number | null
+  readonly bodySha256?: string | null
+}
+
+/** Request headers that carry a credential; their recorded values are redacted, so identity is unknowable. */
+const CREDENTIAL_REQUEST_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token)$/i
+
+function sameStrictOrigin(a: string | null | undefined, b: string | null | undefined): boolean {
+  const pa = parseStrictHttpOrigin(a), pb = parseStrictHttpOrigin(b)
+  return Boolean(pa && pb && pa.origin === pb.origin)
+}
+
+/**
+ * Reduce run `broker_exchanges` rows to alias-witness exchanges. Fail-closed credential attribution: a non-empty
+ * `personaHandle` is the identity; with no persona, a row carrying any credential-bearing request header is
+ * SKIPPED (redacted ad-hoc bearer/cookie credentials must never lump into `anonymous`); otherwise anonymous.
+ * Rows answered by another origin (cross-origin redirects) are skipped. Deterministic; malformed rows are dropped.
+ */
+export function brokerOriginExchangesOf(rows: readonly BrokerExchangeOriginLike[] | null | undefined): TranscriptOriginExchange[] {
+  const out: TranscriptOriginExchange[] = []
+  for (const row of rows ?? []) {
+    if (!row || typeof row.origin !== 'string' || typeof row.method !== 'string' || typeof row.pathAndQuery !== 'string') continue
+    if ([row.finalOrigin, ...(row.redirectOrigins ?? [])].some(o => o != null && !sameStrictOrigin(row.origin, o))) continue
+    const persona = typeof row.personaHandle === 'string' ? row.personaHandle.trim() : ''
+    if (!persona && Object.keys(row.reqHeaders ?? {}).some(name => CREDENTIAL_REQUEST_HEADER_RE.test(name.trim()))) continue
+    out.push({
+      origin: row.origin, method: row.method, pathAndQuery: row.pathAndQuery, credentialIdentity: persona || null,
+      status: typeof row.status === 'number' ? row.status : null, bodyDigest: row.bodySha256 ?? null,
+      bodyBytes: typeof row.bodyBytes === 'number' ? row.bodyBytes : typeof row.bodyPreview === 'string' ? row.bodyPreview.length : null,
+      mediaType: row.mediaType ?? null,
+    })
+  }
+  return out
+}
+
+/** D2=B origin policy extended with the transparent-proxy aliases witnessed by a run's `broker_exchanges`. */
+export function originPolicyFromBrokerExchanges(rows: readonly BrokerExchangeOriginLike[] | null | undefined): OriginPolicy {
+  const aliases = deriveTranscriptOriginAliases(brokerOriginExchangesOf(rows))
+  return aliases.length > 0 ? createOriginPolicy(aliases) : DEFAULT_ORIGIN_POLICY
+}
+
+/**
+ * D2=B origin policy extended with the transcript-witnessed transparent-proxy aliases of `proof`, unioned with the
+ * run-level host-witnessed `brokerRows` (a contradiction in EITHER source blocks the alias run-wide).
+ */
+export function originPolicyFromVerifyTranscript(
+  proof: VerifyTranscriptLike | null | undefined,
+  brokerRows?: readonly BrokerExchangeOriginLike[] | null,
+): OriginPolicy {
+  const aliases = deriveTranscriptOriginAliases([...transcriptOriginExchangesOf(proof), ...brokerOriginExchangesOf(brokerRows)])
   return aliases.length > 0 ? createOriginPolicy(aliases) : DEFAULT_ORIGIN_POLICY
 }

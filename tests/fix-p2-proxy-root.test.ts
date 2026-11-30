@@ -2,8 +2,8 @@
  * Universal Primitive 2 proxy/root fixes (`agents/fix-p2-proxy-root`). Hermetic: pure structural fixtures plus a
  * temp SQLite store; no network, no model, no app- or route-specific rules.
  *
- *  Fix 2a — transcript-witnessed transparent-proxy origin aliases (`deriveTranscriptOriginAliases`), threaded through
- *           the store chokepoint, quotient, same-class composite and supersession matchers, the canonical fingerprint
+ *  Fix 2a — transcript-witnessed transparent-proxy origin aliases (`deriveTranscriptOriginAliases`), fed by a proof's
+ *           signed transcript AND the run's `broker_exchanges` (cross-script proxies), threaded through the store chokepoint, quotient, same-class composite and supersession matchers, the canonical fingerprint
  *           origin, and in-chain response-minted id scrubbing of the root `targetAuthority`.
  *  Fix 3  — earliest persona-originated privilege-crossing root mint (`selectPersonaRootMintHop`, R1+R2+R3), shared by
  *           `extractRootViolationEdge` and the composite `rootMintSpec`.
@@ -31,9 +31,11 @@ import { computeFindingFingerprint, normalizeOrigin } from '../src/server/core/d
 import * as dedupIndex from '../src/server/core/dedup/index.ts'
 import {
   DEFAULT_ORIGIN_POLICY,
+  brokerOriginExchangesOf,
   canonicalAliasOrigin,
   createOriginPolicy,
   deriveTranscriptOriginAliases,
+  originPolicyFromBrokerExchanges,
   originPolicyFromVerifyTranscript,
   transcriptOriginExchangesOf,
   type TranscriptOriginExchange,
@@ -239,6 +241,131 @@ test('2a: in-chain response-minted ids are scrubbed from the root targetAuthorit
   const p7 = extractRootViolationEdge(subject(existing('7')))!, p8 = extractRootViolationEdge(subject(existing('8')))!
   assert.equal(p7.targetAuthority, 'path:/v1/projects/7/invite')
   assert.equal(rootViolationEdgesEquivalent(p7, p8, DEFAULT_DEDUP_POLICY), false)
+})
+
+// ---------------------------------------------------------------------------------------------
+// Fix 2a — run-level `broker_exchanges` witnesses (cross-script transparent proxy)
+// ---------------------------------------------------------------------------------------------
+
+const SYNC_BODY = '{"registry":{"id":"reg_81f2","items":[{"sku":"a-1"},{"sku":"b-2"}]}}'
+
+/** A `broker_exchanges` row subset as `listRunBrokerOriginRows` returns it. */
+function brokerRow(origin: string, over: Record<string, unknown> = {}) {
+  return {
+    origin, finalOrigin: origin, redirectOrigins: [] as string[], method: 'POST', pathAndQuery: SYNC, personaHandle: 'alice' as string | null,
+    status: 200, mediaType: 'application/json', reqHeaders: { 'content-type': 'application/json' } as Record<string, string>,
+    bodyPreview: SYNC_BODY, bodySha256: 'f'.repeat(64), ...over,
+  }
+}
+
+/** A proof whose signed transcript touched exactly one origin. */
+function singleOriginProof(origin: string, bodySha256 = 'f'.repeat(64)) {
+  return { transcriptRecords: [{ exchangeId: `x-${origin}`, request: { origin, method: 'POST', pathAndQuery: SYNC, personaHandle: 'alice' }, response: { status: 200, bodyBytes: SYNC_BODY.length, bodySha256, mediaType: 'application/json' } }] }
+}
+
+function recordBroker(ctx: Awaited<ReturnType<typeof setup>>, origin: string, over: Partial<Parameters<Store['recordExchange']>[0]> = {}) {
+  return ctx.storage.recordExchange({
+    runId: ctx.run.id, assignmentId: ctx.worker.id, scopeRevision: ctx.run.scopeRevision, origin, finalOrigin: origin, redirectOrigins: [],
+    method: 'POST', pathAndQuery: SYNC, personaHandle: 'alice', status: 200, mediaType: 'application/json',
+    reqHeaders: { 'content-type': 'application/json' }, respHeaders: {}, body: SYNC_BODY, durationMs: 3, ...over,
+  })
+}
+
+test('2a broker: two single-origin proofs alias through the run broker_exchanges (proof transcript ∪ run rows)', () => {
+  const rows = [brokerRow(EDGE), brokerRow(API)]
+  const edgeProof = singleOriginProof(EDGE), apiProof = singleOriginProof(API)
+  assert.equal(originPolicyFromVerifyTranscript(edgeProof), DEFAULT_ORIGIN_POLICY, 'one proof alone touches one origin: no witness')
+  assert.equal(originPolicyFromVerifyTranscript(apiProof), DEFAULT_ORIGIN_POLICY)
+  for (const proof of [edgeProof, apiProof, null]) {
+    const policy = originPolicyFromVerifyTranscript(proof, rows)
+    assert.equal(policy.explain(EDGE, API).reason, 'declared_alias')
+    assert.equal(canonicalAliasOrigin(API, policy), canonicalAliasOrigin(EDGE, policy), 'one canonical fingerprint origin')
+    assert.equal(policy.equivalent(EDGE, TWIN), false)
+  }
+  assert.equal(originPolicyFromBrokerExchanges(rows).explain(EDGE, API).reason, 'declared_alias')
+  // The broker body length (preview) and an explicit bodyBytes both count.
+  assert.equal(brokerOriginExchangesOf([brokerRow(EDGE)])[0]!.bodyBytes, SYNC_BODY.length)
+  assert.equal(brokerOriginExchangesOf([brokerRow(EDGE, { bodyPreview: undefined, bodyBytes: 512 })])[0]!.bodyBytes, 512)
+  assert.equal(originPolicyFromBrokerExchanges([brokerRow(EDGE, { bodyPreview: '{}' }), brokerRow(API, { bodyPreview: '{}' })]), DEFAULT_ORIGIN_POLICY, 'trivial body')
+  // A redirected exchange is answered by another origin: never a witness of its request origin.
+  assert.equal(originPolicyFromBrokerExchanges([brokerRow(EDGE, { finalOrigin: API }), brokerRow(API)]), DEFAULT_ORIGIN_POLICY)
+  assert.equal(originPolicyFromBrokerExchanges([brokerRow(EDGE, { redirectOrigins: [EDGE, API] }), brokerRow(API)]), DEFAULT_ORIGIN_POLICY)
+  assert.equal(originPolicyFromBrokerExchanges([brokerRow(EDGE, { redirectOrigins: [EDGE] }), brokerRow(API, { redirectOrigins: [API] })]).explain(EDGE, API).reason, 'declared_alias', 'the broker lists the request origin itself')
+  assert.equal(typeof dedupIndex.originPolicyFromBrokerExchanges, 'function', 'exported through the dedup barrel')
+})
+
+test('2a broker: persona-less rows carrying a credential header are skipped (fail closed), never lumped into anonymous', () => {
+  const anon = (headers: Record<string, string>) => [EDGE, API].map(o => brokerRow(o, { personaHandle: null, reqHeaders: headers }))
+  for (const headers of [{ Authorization: '[redacted]' }, { cookie: '[redacted]' }, { 'X-API-Key': '[redacted]' }, { 'x-auth-token': '[redacted]' }, { AUTHORIZATION: '' }] as Array<Record<string, string>>) {
+    assert.deepEqual(brokerOriginExchangesOf(anon(headers)), [], JSON.stringify(Object.keys(headers)))
+    assert.equal(originPolicyFromBrokerExchanges(anon(headers)), DEFAULT_ORIGIN_POLICY)
+  }
+  // Two DIFFERENT ad-hoc bearer tokens on edge vs api must not alias as one anonymous caller (redacted values match).
+  assert.equal(originPolicyFromBrokerExchanges([brokerRow(EDGE, { personaHandle: '', reqHeaders: { authorization: '[redacted]' } }), brokerRow(API, { personaHandle: null, reqHeaders: { Cookie: '[redacted]' } })]), DEFAULT_ORIGIN_POLICY)
+  // Truly anonymous (no persona, no credential header) rows are attributed to `anonymous` and may witness.
+  const plain = brokerOriginExchangesOf(anon({ accept: 'application/json' }))
+  assert.equal(plain.length, 2)
+  assert.equal(plain[0]!.credentialIdentity, null)
+  assert.equal(originPolicyFromBrokerExchanges(anon({ accept: 'application/json' })).explain(EDGE, API).reason, 'declared_alias')
+  // A host persona is the identity even when the persona's injected credential header is recorded.
+  const persona = brokerOriginExchangesOf([brokerRow(EDGE, { reqHeaders: { authorization: '[redacted]' } })])
+  assert.equal(persona[0]!.credentialIdentity, 'alice')
+  // Distinct personas never witness each other.
+  assert.equal(originPolicyFromBrokerExchanges([brokerRow(EDGE), brokerRow(API, { personaHandle: 'bob' })]), DEFAULT_ORIGIN_POLICY)
+})
+
+test('2a broker: one contradicting exchange anywhere on the run blocks aliasing run-wide (hardened twin / distinct app)', () => {
+  const witness = [brokerRow(EDGE), brokerRow(API)]
+  const deny = [brokerRow(EDGE, { method: 'GET', pathAndQuery: '/v1/profile', bodySha256: '1'.repeat(64) }), brokerRow(API, { method: 'GET', pathAndQuery: '/v1/profile', status: 403, bodySha256: '2'.repeat(64) })]
+  assert.equal(originPolicyFromBrokerExchanges([...witness, ...deny]), DEFAULT_ORIGIN_POLICY, 'hardened twin denies where the other serves')
+  const body = [brokerRow(EDGE, { pathAndQuery: '/v1/items' }), brokerRow(API, { pathAndQuery: '/v1/items', bodySha256: '3'.repeat(64) })]
+  assert.equal(originPolicyFromBrokerExchanges([...witness, ...body]), DEFAULT_ORIGIN_POLICY, 'distinct app answers differently')
+  // A proof that alone witnesses the alias is still vetoed by a run-level contradiction (union, fail closed).
+  const witnessingProof = { transcriptRecords: [EDGE, API].map(origin => singleOriginProof(origin).transcriptRecords[0]!) }
+  assert.equal(originPolicyFromVerifyTranscript(witnessingProof).explain(EDGE, API).reason, 'declared_alias')
+  assert.equal(originPolicyFromVerifyTranscript(witnessingProof, deny), DEFAULT_ORIGIN_POLICY)
+})
+
+test('2a broker: the store derives the run policy from broker_exchanges when no explicit policy is passed', async t => {
+  const ctx = await setup(t)
+  const row = upsert(ctx, chainFinding(randomUUID(), EDGE, proxiedChain('c-edge', EDGE)))
+  const candidate = () => chainFinding(randomUUID(), API, proxiedChain('c-api', API))
+  assert.equal(ctx.storage.findDuplicateChainFinding(ctx.run.id, ctx.run.goalRevision, candidate()), undefined, 'no broker witnesses yet')
+  // Script 1 only touched the edge; a single distinct origin short-circuits to the default policy.
+  recordBroker(ctx, EDGE)
+  assert.equal(ctx.storage.findingsRepo.resolveRunOriginPolicy(ctx.run.id), DEFAULT_ORIGIN_POLICY)
+  // Script 2 only touched the upstream api: the run now witnessed both origins answering identically.
+  recordBroker(ctx, API)
+  const rows = ctx.storage.findingsRepo.listRunBrokerOriginRows(ctx.run.id)
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0]!.bodyBytes, SYNC_BODY.length, 'body length only; the preview body is never loaded')
+  assert.equal('bodyPreview' in rows[0]!, false)
+  assert.equal(originPolicyFromVerifyTranscript(singleOriginProof(API, rows[0]!.bodySha256!), rows).explain(EDGE, API).reason, 'declared_alias')
+  assert.equal(originPolicyFromVerifyTranscript(singleOriginProof(API), rows), DEFAULT_ORIGIN_POLICY, 'the proof transcript disagrees with the run: contradiction')
+  assert.equal(ctx.storage.findingsRepo.resolveRunOriginPolicy(ctx.run.id).explain(EDGE, API).reason, 'declared_alias')
+  assert.equal(ctx.storage.findDuplicateChainFinding(ctx.run.id, ctx.run.goalRevision, candidate())?.id, row.id)
+  assert.equal(ctx.storage.findDuplicateChainFinding(ctx.run.id, ctx.run.goalRevision, candidate(), undefined, DEFAULT_ORIGIN_POLICY), undefined, 'an explicit policy wins')
+  const merged = ctx.storage.upsertChainFinding(ctx.run, ctx.run.candidates[0]!.id, candidate(), row.replaySpecId!, [API])
+  assert.equal(merged.id, row.id, 'upsert collapses the cross-script proxied duplicate with no explicit policy')
+})
+
+test('2a broker: store-level fail-closed credential rows and run-level contradictions never alias', async t => {
+  const ctx = await setup(t)
+  const row = upsert(ctx, chainFinding(randomUUID(), EDGE, proxiedChain('c-edge', EDGE)))
+  const candidate = () => chainFinding(randomUUID(), API, proxiedChain('c-api', API))
+  recordBroker(ctx, EDGE, { personaHandle: null, reqHeaders: { Authorization: 'Bearer edge-token' } })
+  recordBroker(ctx, API, { personaHandle: null, reqHeaders: { Cookie: 'sid=api-session' } })
+  assert.equal(ctx.storage.findingsRepo.resolveRunOriginPolicy(ctx.run.id), DEFAULT_ORIGIN_POLICY, 'ad-hoc credentials are skipped')
+  assert.equal(ctx.storage.findDuplicateChainFinding(ctx.run.id, ctx.run.goalRevision, candidate()), undefined)
+  // Persona-witnessed pair, plus one contradicting exchange on the run: still no alias.
+  recordBroker(ctx, EDGE)
+  recordBroker(ctx, API)
+  assert.equal(ctx.storage.findDuplicateChainFinding(ctx.run.id, ctx.run.goalRevision, candidate())?.id, row.id, 'witnessed')
+  recordBroker(ctx, EDGE, { method: 'GET', pathAndQuery: '/v1/profile', body: '{"profile":{"name":"alice","plan":"pro","seats":4}}' })
+  recordBroker(ctx, API, { method: 'GET', pathAndQuery: '/v1/profile', status: 403, body: '{"error":"forbidden"}' })
+  assert.equal(ctx.storage.findingsRepo.resolveRunOriginPolicy(ctx.run.id), DEFAULT_ORIGIN_POLICY, 'hardened twin')
+  assert.equal(ctx.storage.findDuplicateChainFinding(ctx.run.id, ctx.run.goalRevision, candidate()), undefined)
+  assert.notEqual(ctx.storage.upsertChainFinding(ctx.run, ctx.run.candidates[0]!.id, candidate(), row.replaySpecId!, [API]).id, row.id)
 })
 
 // ---------------------------------------------------------------------------------------------

@@ -2442,7 +2442,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
     // R3-H-15: Derive composite finding origin strictly from the terminal exchange's host-signed
     // `origin` in the transcript — NEVER from worker-declared `hops[terminal].target.origin`.
     // Reject/fail closed if the declared hop origin disagrees with its cited host-signed exchange.
-    const hostExchangeById = buildHostRecordedExchangeIndex(proof), originPolicy = originPolicyFromVerifyTranscript(proof) // P2 Fix 2a: transcript-witnessed proxy aliases
+    const hostExchangeById = buildHostRecordedExchangeIndex(proof), originPolicy = originPolicyFromVerifyTranscript(proof, this.storage.findingsRepo.listRunBrokerOriginRows(run.id)) // P2 Fix 2a: proxy aliases witnessed by this proof's transcript AND the run's broker_exchanges
     let compositeTerminalExchange: HostRecordedExchangeView | null = null
     let origin: string | undefined
     if (cleanCompositeBundle) {
@@ -2740,10 +2740,10 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
    */
   private restoreSupersededDependents(run: Run, findingId: string): string[] {
     const dependentRows = this.storage.db.select().from(findings).where(and(eq(findings.runId, run.id), eq(findings.supersededByFindingId, findingId))).all()
-    const restoredIds: string[] = []
+    const restoredIds: string[] = [], originPolicy = dependentRows.length > 0 ? this.storage.findingsRepo.resolveRunOriginPolicy(run.id) : undefined // P2 Fix 2a: run broker_exchanges-witnessed aliases
     for (const dep of dependentRows) {
       const restored = this.storage.updateProposedFinding(run, dep.id, { supersededByFindingId: null })
-      const plan = dep.findingKind === 'multi_step_chain' ? planRestoredChainRededup(restored, this.storage.findDuplicateChainFinding(run.id, dep.goalRevision, restored, dep.id)?.finding, findingId) : null
+      const plan = dep.findingKind === 'multi_step_chain' ? planRestoredChainRededup(restored, this.storage.findDuplicateChainFinding(run.id, dep.goalRevision, restored, dep.id, originPolicy)?.finding, findingId, originPolicy) : null
       if (plan?.canonicalEvidence) this.storage.updateProposedFinding(run, plan.canonicalId, { finding: { evidence: plan.canonicalEvidence } as Partial<Finding> })
       if (plan) this.storage.updateProposedFinding(run, dep.id, { supersededByFindingId: plan.canonicalId })
       else restoredIds.push(dep.id)

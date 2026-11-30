@@ -29,7 +29,7 @@ import type {
 } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { chainFindingDedupKey } from '../../../report-summary.ts'
-import { canonicalAliasOrigin, classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, mergeChainFindingWithCompositeUpgrade, sortChainDuplicateRows, type CompositeChainDedupSignature, type OriginPolicy } from '../../core/dedup/composite-chain-dedup.ts'
+import { canonicalAliasOrigin, classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, mergeChainFindingWithCompositeUpgrade, originPolicyFromBrokerExchanges, sortChainDuplicateRows, type BrokerExchangeOriginLike, type CompositeChainDedupSignature, type OriginPolicy } from '../../core/dedup/composite-chain-dedup.ts'
 export { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, sortChainDuplicateRows, type CompositeChainDedupSignature }
 import type { FindingProvenance, FindingVerificationClass } from '../../../report-summary.ts'
 import { isTerminalRunStatus } from '../../run-status.ts'
@@ -2241,7 +2241,7 @@ export class FindingsRepository {
       }).returning().get()
     }, { behavior: 'immediate' })
   }
-
+  /** P2 Fix 2a: run-level host-witnessed exchanges (alias-witness columns only; body length, never the body). */ listRunBrokerOriginRows(runId: string): BrokerExchangeOriginLike[] { this.assertTenantRun(runId); this.session.flushNow(); const x = tables.brokerExchanges; return this.session.db.select({ origin: x.origin, finalOrigin: x.finalOrigin, redirectOrigins: x.redirectOrigins, method: x.method, pathAndQuery: x.pathAndQuery, personaHandle: x.personaHandle, status: x.status, mediaType: x.mediaType, reqHeaders: x.reqHeaders, bodyBytes: sql<number>`length(${x.bodyPreview})`, bodySha256: x.bodySha256 }).from(x).where(eq(x.runId, runId)).all() }
   listCoverageEntries(runId: string, goalRevision?: number): CoverageEntry[] {
     this.assertTenantRun(runId)
     const where = goalRevision !== undefined
@@ -2250,7 +2250,7 @@ export class FindingsRepository {
     return this.session.db.select().from(tables.coverageEntries).where(where)
       .orderBy(asc(tables.coverageEntries.origin), asc(tables.coverageEntries.category)).all()
   }
-
+  /** `explicit`, else the run's `broker_exchanges`-witnessed proxy-alias policy (D2=B default when <2 distinct origins). */ resolveRunOriginPolicy(runId: string, explicit?: OriginPolicy): OriginPolicy { this.assertTenantRun(runId); if (explicit) return explicit; this.session.flushNow(); const x = tables.brokerExchanges; return originPolicyFromBrokerExchanges(this.session.db.selectDistinct({ origin: x.origin }).from(x).where(eq(x.runId, runId)).limit(2).all().length < 2 ? [] : this.listRunBrokerOriginRows(runId)) }
   findDuplicateChainFinding(
     runId: string,
     goalRevision: number,
@@ -2263,7 +2263,7 @@ export class FindingsRepository {
       compositeSignature?: CompositeChainDedupSignature | null
       status?: Finding['status']; severity?: Finding['severity'] // W2-P2 quotient collapses only a `confirmed` candidate onto a `confirmed` row
     },
-    excludeId?: string, originPolicy?: OriginPolicy, // P2 Fix 2a: transcript-witnessed proxy aliases (default: D2=B, none declared)
+    excludeId?: string, originPolicy: OriginPolicy = this.resolveRunOriginPolicy(runId), // P2 Fix 2a: transcript-witnessed proxy aliases (default: the run's broker_exchanges-witnessed policy)
   ) {
     const originWide = isOriginWideCwe(candidate.cwe, candidate.category)
     const legacyKey = chainFindingDedupKey(candidate)
@@ -2358,10 +2358,10 @@ export class FindingsRepository {
     sourceOrigins: string[],
     options: FindingProvenanceOptions & { originPolicy?: OriginPolicy } = {},
   ) {
-    this.assertTenantRun(run.id)
+    const originPolicy = this.resolveRunOriginPolicy(run.id, options.originPolicy) // asserts the tenant run; derived before the tx so pending exchanges flush
     return this.session.transaction(() => {
       const byId = this.session.db.select().from(tables.findings).where(eq(tables.findings.id, finding.id)).get()
-      const dupRow = this.findDuplicateChainFinding(run.id, run.goalRevision, finding, byId?.id, options.originPolicy)
+      const dupRow = this.findDuplicateChainFinding(run.id, run.goalRevision, finding, byId?.id, originPolicy)
 
       // When a finding updates by ID and a separate duplicate row already exists for the same (origin, cwe),
       // merge into the canonical duplicate row (especially if confirmed) and remove the redundant row.
@@ -2398,7 +2398,7 @@ export class FindingsRepository {
       }
 
       const rawStoredFinding: Finding = targetRow
-        ? mergeChainFindingWithCompositeUpgrade(targetRow.finding, incoming, options.originPolicy)
+        ? mergeChainFindingWithCompositeUpgrade(targetRow.finding, incoming, originPolicy)
         : incoming
       const targetIsConfirmed = Boolean(targetRow && targetRow.finding.status === 'confirmed')
       const preservesConfirmedIdentity = targetIsConfirmed && targetRow!.finding.status === rawStoredFinding.status
