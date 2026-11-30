@@ -287,7 +287,7 @@ function setHeaderCI(map: Record<string, string>, name: string, value: string): 
   }
   map[name] = value
 }
-const hasInlineCapCandidate = (text: string): boolean => text.includes('cap:') || /cap%3a/i.test(text)
+const hasInlineCapCandidate = (text: string): boolean => text.includes('cap:') || /cap%3a/i.test(text), cryptoCapArg = (v: unknown): string => typeof v === 'string' ? v.trim() : isJsonObject(v) && typeof v.handle === 'string' ? v.handle.trim() : '', cryptoArgKeys = (a: Record<string, unknown>): string => Object.keys(a).slice(0, 16).map(k => k.replace(/[^\w.-]/g, '').slice(0, 32)).filter(Boolean).join(', ') || 'none'
 const CAP_BODY_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/, CAP_BODY_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']), isJsonObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v)
 /** `target: 'json' | 'body'` field path: `token`, `$.token`, `a.b`, `$.a.b` → validated object-key segments (no brackets/wildcards/empty segments/prototype keys). */
 function parseCapBodyPath(raw: unknown): string[] {
@@ -1731,13 +1731,13 @@ export class VerifyRpcServer {
   }
 
   private handleCryptoHmacSign(args: Record<string, unknown>, nonce: string): unknown {
-    const secretHandle = typeof args.secretHandle === 'string' ? args.secretHandle.trim() : ''
+    const secretHandle = cryptoCapArg(args.secretHandle ?? args.handle ?? args.capability ?? args.keyHandle ?? args.secret ?? args.key ?? args.secret_handle) // aliases; sealed result objects `{ handle }` unwrap
     const literalKey = typeof args.literalKey === 'string' ? args.literalKey : ''
     if (secretHandle && literalKey) throw new Error('crypto.hmacSign accepts either secretHandle or literalKey, not both.')
-    if (!secretHandle && !literalKey) throw new Error('crypto.hmacSign requires secretHandle (or explicit non-secret literalKey).')
-    const payload = typeof args.payload === 'string' ? args.payload : ''
-    if (typeof args.payload !== 'string') throw new Error('crypto.hmacSign requires a string payload.')
-    const alg = (typeof args.alg === 'string' ? args.alg.trim().toLowerCase() : 'sha256') as HostHmacAlg
+    if (!secretHandle && !literalKey) throw new Error(`crypto.hmacSign requires secretHandle (or explicit non-secret literalKey); expected { secretHandle: cap.handle, payload: bodyStr, alg: 'sha256', encoding: 'hex' } (aliases handle/capability/keyHandle/secret/key); received keys: [${cryptoArgKeys(args)}].`)
+    const rawPayload = args.payload ?? args.data ?? args.body ?? args.message ?? args.input, payload = typeof rawPayload === 'string' ? rawPayload : rawPayload && typeof rawPayload === 'object' ? JSON.stringify(rawPayload) : null // strings keep exact bytes; JSON objects/arrays auto-stringify
+    if (payload === null) throw new Error(`crypto.hmacSign requires a string payload (or a JSON object/array to stringify; aliases data/body/message/input); received keys: [${cryptoArgKeys(args)}].`)
+    const algArg = args.alg ?? args.algorithm ?? args.hash, alg = (typeof algArg === 'string' ? algArg.trim().toLowerCase() : 'sha256') as HostHmacAlg
     const encoding = (typeof args.encoding === 'string' ? args.encoding.trim().toLowerCase() : 'hex') as HostHmacEncoding
     if (alg !== 'sha256' && alg !== 'sha384' && alg !== 'sha512') throw new Error(`Unsupported HMAC alg "${String(alg)}".`)
     if (encoding !== 'hex' && encoding !== 'base64' && encoding !== 'base64url') throw new Error(`Unsupported HMAC encoding "${String(encoding)}".`)
@@ -1769,7 +1769,7 @@ export class VerifyRpcServer {
   }
 
   /** `crypto.hash`: digest a sealed capability host-side (fail-closed on redaction placeholders/literals/unknown handles), seal it, and attest it exactly like `crypto.hmacSign`. */ private handleCryptoHash(args: Record<string, unknown>, nonce: string): unknown {
-    const rawHandle = args.inputHandle ?? args.handle ?? args.secretHandle, inputHandle = typeof rawHandle === 'string' ? rawHandle.trim() : '', alg = (typeof args.alg === 'string' ? args.alg.trim().toLowerCase() : 'sha256') as HostHashAlg, encoding = (typeof args.encoding === 'string' ? args.encoding.trim().toLowerCase() : 'hex') as HostHmacEncoding
+    const algArg = args.alg ?? args.algorithm, inputHandle = cryptoCapArg(args.inputHandle ?? args.handle ?? args.capability ?? args.secretHandle ?? args.sourceHandle), alg = (typeof algArg === 'string' ? algArg.trim().toLowerCase() : 'sha256') as HostHashAlg, encoding = (typeof args.encoding === 'string' ? args.encoding.trim().toLowerCase() : 'hex') as HostHmacEncoding; if (!inputHandle) throw new Error(`crypto.hash requires inputHandle (a sealed cap:... handle from ctx.seal_capability); expected { inputHandle: cap.handle, alg: 'sha256', encoding: 'hex' } (aliases handle/capability/secretHandle/sourceHandle); received keys: [${cryptoArgKeys(args)}].`)
     if ((args.prefix !== undefined && typeof args.prefix !== 'string') || (args.suffix !== undefined && typeof args.suffix !== 'string')) throw new Error('crypto.hash prefix/suffix must be strings.'); const affixes = { ...(typeof args.prefix === 'string' ? { prefix: args.prefix } : {}), ...(typeof args.suffix === 'string' ? { suffix: args.suffix } : {}) }
     // R2-C-4: Charge the run-scoped seal budget only for live sealed inputs (rejected placeholders/literals/unknown handles fail closed without burning budget).
     if (this.capabilityVault.hasActive(inputHandle)) consumeRunSealBudget(this.options.runId, undefined, { maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun })

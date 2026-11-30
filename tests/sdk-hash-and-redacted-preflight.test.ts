@@ -11,9 +11,12 @@
  *      was sent (json / body / headers / query).
  *   4. Worker SDK: `ctx.hash` object + positional overloads, `ctx.digest` alias, blank-handle preflight, `json`/`query`
  *      HTTP options, and `hash`/`sha256`/`digest` edge-kind normalization to `derived_crypto_binding`.
+ *   5. Argument-alias normalization for `ctx.hmac_sign` / `crypto.hmacSign` (handle / payload / alg aliases, exact string
+ *      bytes vs JSON auto-stringify) and `ctx.hash` / `ctx.digest` / `crypto.hash` / `crypto.digest` (handle / alg aliases),
+ *      plus missing-handle diagnostics that list the expected key shape AND the keys actually received (SDK + raw RPC).
  */
 import assert from 'node:assert/strict'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -102,6 +105,13 @@ async function startFixture(): Promise<Fixture> {
         const ok = doc.token === token || nested === token || listed === token
         res.statusCode = ok ? 200 : 403
         res.end(JSON.stringify(ok ? { accepted: true, echo: token } : { error: 'invalid invite token' }))
+        return
+      }
+      if (url.pathname === '/api/hmac-check') {
+        const alg = String(req.headers['x-alg'] ?? 'sha256'), signed = Buffer.from(String(req.headers['x-payload-b64'] ?? ''), 'base64url').toString('utf8')
+        const ok = req.headers['x-sig'] === createHmac(alg, token).update(signed).digest('hex')
+        res.statusCode = ok ? 200 : 403
+        res.end(JSON.stringify(ok ? { verified: true } : { error: 'bad signature' }))
         return
       }
       if (url.pathname === '/api/hashed') {
@@ -304,6 +314,7 @@ async function startMockSdkHost(t: TestContext): Promise<{ ctx: VerifyContext; c
   let seq = 0
   const respond = (op: string, args: Record<string, unknown>): unknown => {
     if (op === 'crypto.hash') { const id = `ex_${++seq}`; return { exchangeId: id, attestationId: id, handle: `cap:hop_1:hash_${seq}`, derivedHandle: `cap:hop_1:hash_${seq}`, digest: 'ab'.repeat(32), alg: args.alg ?? 'sha256', encoding: args.encoding ?? 'hex', derivedFromCapabilityId: args.inputHandle, attestation: { derivedFromCapabilityId: args.inputHandle, derivedCapabilityId: `cap:hop_1:hash_${seq}`, alg: 'sha256', encoding: 'hex', runId: 'run-h', timestampMs: 1 } } }
+    if (op === 'crypto.hmacSign') { const id = `ex_${++seq}`, h = `cap:hop_1:hmac_${seq}`; return { exchangeId: id, handle: h, derivedHandle: h, attestation: { derivedFromCapabilityId: args.secretHandle, derivedCapabilityId: h, alg: args.alg ?? 'sha256', encoding: args.encoding ?? 'hex', payloadDigest: createHash('sha256').update(String(args.payload)).digest('hex'), runId: 'run-h', timestampMs: 1 } } }
     if (op === 'http.send' || op === 'http') { const body = '{}'; return { exchangeId: `ex_${++seq}`, status: 200, method: String(args.method ?? 'GET'), pathAndQuery: String(args.path), mediaType: 'application/json', headers: {}, body, bodyPreview: body, bodyBytes: 2, bodySha256: '0'.repeat(64), durationMs: 1, personaHandle: null } }
     throw new Error(`mock host: unsupported op ${op}`)
   }
@@ -365,5 +376,220 @@ test('edge-kind normalization maps hash / sha256 / digest to derived_crypto_bind
     }, 'http://app.hash.test')
     const edges = (norm.receipt as { causalEdges: Array<{ kind: string }> }).causalEdges
     assert.equal(edges[0]!.kind, 'derived_crypto_binding', kind)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 5. Argument-alias normalization + missing-handle diagnostics (SDK + raw RPC)
+// ---------------------------------------------------------------------------
+const KEY = 'cap:hop_1:signing_key'
+const isPreflight = (op: string, field: string, needles: string[]) => (err: unknown) => {
+  assert.ok(err instanceof KovoSdkPreflightError, String(err))
+  assert.equal(err.record.code, 'empty_secret_handle'); assert.equal(err.record.op, op); assert.equal(err.record.field, field)
+  for (const n of needles) assert.ok(err.message.includes(n), `expected "${n}" in ${err.message}`)
+  return true
+}
+
+test('SDK ctx.hmac_sign: every secret-handle alias (incl. sealed { handle } objects) resolves to secretHandle', async t => {
+  const { ctx, calls } = await startMockSdkHost(t)
+  const sealed = { handle: KEY, meta: {}, exchangeId: 'ex_seal', sealExchangeId: 'ex_seal2', scrubbedPreview: '' }
+  const forms: Array<[string, Record<string, unknown>]> = [
+    ['secretHandle', { secretHandle: KEY }], ['secretHandle object', { secretHandle: sealed }], ['handle', { handle: KEY }],
+    ['handle object', { handle: { handle: KEY } }], ['capability', { capability: KEY }], ['capability object', { capability: { handle: KEY } }],
+    ['capability sealed result', { capability: sealed }], ['keyHandle', { keyHandle: KEY }], ['secret', { secret: KEY }], ['key', { key: KEY }],
+    ['padded string', { capability: `  ${KEY}  ` }],
+  ]
+  for (const [label, form] of forms) {
+    const out = await ctx.hmac_sign({ ...form, payload: 'p' })
+    assert.deepEqual(calls.at(-1), { op: 'crypto.hmacSign', args: { secretHandle: KEY, payload: 'p' } }, label)
+    assert.equal(out.attestation.derivedFromCapabilityId, KEY, label)
+  }
+  await ctx.hmac_sign({ secretHandle: KEY, handle: 'cap:hop_1:other', capability: 'cap:hop_1:third', payload: 'p' })
+  assert.equal(calls.at(-1)!.args.secretHandle, KEY, 'secretHandle wins over later aliases')
+  await ctx.hmac_sign({ keyHandle: 'cap:hop_1:kh', secret: 'cap:hop_1:s', key: 'cap:hop_1:k', payload: 'p' })
+  assert.equal(calls.at(-1)!.args.secretHandle, 'cap:hop_1:kh', 'keyHandle wins over secret/key')
+  // Positional forms are unchanged.
+  await ctx.hmac_sign(KEY, 'p', 'sha512', 'base64')
+  assert.deepEqual(calls.at(-1)!.args, { secretHandle: KEY, payload: 'p', alg: 'sha512', encoding: 'base64' })
+  await ctx.hmacSign(sealed as unknown as Record<string, unknown>, { a: 1 })
+  assert.deepEqual(calls.at(-1)!.args, { secretHandle: KEY, payload: '{"a":1}' })
+})
+
+test('SDK ctx.hmac_sign: payload aliases keep exact string bytes, objects JSON.stringify deterministically, alg aliases map to alg', async t => {
+  const { ctx, calls } = await startMockSdkHost(t)
+  const raw = '{ "b" : 2,\n  "a":1 }  ', empty = ''
+  for (const key of ['payload', 'data', 'body', 'message', 'input']) {
+    await ctx.hmac_sign({ capability: KEY, [key]: raw })
+    assert.equal(calls.at(-1)!.args.payload, raw, `${key}: string bytes preserved exactly`)
+    await ctx.hmac_sign({ capability: { handle: KEY }, [key]: { b: 2, a: 1 } })
+    assert.equal(calls.at(-1)!.args.payload, '{"b":2,"a":1}', `${key}: object auto-stringified (insertion order)`)
+    await ctx.hmac_sign({ handle: KEY, [key]: [1, 'x'] })
+    assert.equal(calls.at(-1)!.args.payload, '[1,"x"]', `${key}: array auto-stringified`)
+  }
+  await ctx.hmac_sign({ secretHandle: KEY, payload: empty, data: 'ignored' })
+  assert.equal(calls.at(-1)!.args.payload, '', 'empty string payload is a valid payload and wins over later aliases')
+  await ctx.hmac_sign({ secretHandle: KEY, data: 'd', body: 'b', message: 'm', input: 'i' })
+  assert.equal(calls.at(-1)!.args.payload, 'd', 'data wins over body/message/input')
+  await ctx.hmac_sign({ secretHandle: KEY, body: 'b', message: 'm', input: 'i' })
+  assert.equal(calls.at(-1)!.args.payload, 'b')
+  await ctx.hmac_sign({ secretHandle: KEY, message: 'm', input: 'i' })
+  assert.equal(calls.at(-1)!.args.payload, 'm')
+
+  for (const [form, alg] of [[{ algorithm: 'sha512' }, 'sha512'], [{ hash: 'sha384' }, 'sha384'], [{ alg: 'sha256', algorithm: 'sha512', hash: 'sha384' }, 'sha256'], [{ algorithm: 'sha512', hash: 'sha384' }, 'sha512']] as const) {
+    await ctx.hmac_sign({ keyHandle: KEY, data: 'p', encoding: 'base64url', ...form })
+    assert.deepEqual(calls.at(-1)!.args, { secretHandle: KEY, payload: 'p', alg, encoding: 'base64url' }, JSON.stringify(form))
+  }
+  await ctx.hmac_sign({ secret: KEY, message: 'p' })
+  assert.deepEqual(calls.at(-1)!.args, { secretHandle: KEY, payload: 'p' }, 'no alg/encoding sent when none given (host defaults)')
+})
+
+test('SDK ctx.hmac_sign / ctx.hash: missing handle after alias normalization fails fast with expected shape + received keys', async t => {
+  const { ctx, calls } = await startMockSdkHost(t)
+  const before = calls.length
+  await assert.rejects(() => ctx.hmac_sign({ capabilty: KEY, data: 'p', algorithm: 'sha256' }), isPreflight('hmac_sign', 'secretHandle', [
+    'secretHandle is empty', 'secretHandle: cap.handle', 'payload: bodyStr', "alg: 'sha256'", "encoding: 'hex'", 'received keys: [capabilty, data, algorithm]',
+  ]))
+  await assert.rejects(() => ctx.hmac_sign({ capability: '   ', payload: 'p' }), isPreflight('hmac_sign', 'secretHandle', ['received keys: [capability, payload]']))
+  await assert.rejects(() => ctx.hmac_sign({ handle: { handle: '' }, payload: 'p' }), isPreflight('hmac_sign', 'secretHandle', ['received keys: [handle, payload]']))
+  await assert.rejects(() => ctx.hmac_sign(''), isPreflight('hmac_sign', 'secretHandle', ['secretHandle: cap.handle', 'received keys: [none]']))
+  await assert.rejects(() => ctx.hash({ input_handle: KEY, algorithm: 'sha1' }), isPreflight('hash', 'inputHandle', [
+    'inputHandle is empty', 'inputHandle: cap.handle', "alg: 'sha256'", "encoding: 'hex'", 'received keys: [input_handle, algorithm]',
+  ]))
+  await assert.rejects(() => ctx.digest({ capability: { handle: ' ' } }), isPreflight('hash', 'inputHandle', ['received keys: [capability]']))
+  await assert.rejects(() => ctx.hash('  '), isPreflight('hash', 'inputHandle', ['inputHandle: cap.handle', 'received keys: [none]']))
+  assert.equal(calls.length, before, 'no rejected call reaches the host')
+})
+
+test('SDK ctx.hash / ctx.digest: every input-handle alias (incl. { handle } objects) and algorithm alias', async t => {
+  const { ctx, calls } = await startMockSdkHost(t)
+  const src = 'cap:hop_1:invite'
+  const forms: Array<Record<string, unknown>> = [
+    { inputHandle: src }, { handle: src }, { handle: { handle: src } }, { capability: src }, { capability: { handle: src } },
+    { secretHandle: src }, { secretHandle: { handle: src } }, { sourceHandle: src }, { sourceHandle: { handle: src } },
+  ]
+  for (const form of forms) for (const fn of [ctx.hash.bind(ctx), ctx.digest.bind(ctx)]) {
+    await fn({ ...form, algorithm: 'sha512', encoding: 'base64' })
+    assert.deepEqual(calls.at(-1), { op: 'crypto.hash', args: { inputHandle: src, alg: 'sha512', encoding: 'base64' } }, JSON.stringify(form))
+    await fn(form)
+    assert.deepEqual(calls.at(-1)!.args, { inputHandle: src }, `${JSON.stringify(form)}: host defaults when no alg`)
+  }
+  await ctx.hash({ inputHandle: src, handle: 'cap:hop_1:b', capability: 'cap:hop_1:c', secretHandle: 'cap:hop_1:d', sourceHandle: 'cap:hop_1:e' })
+  assert.equal(calls.at(-1)!.args.inputHandle, src, 'inputHandle wins')
+  await ctx.hash({ capability: 'cap:hop_1:c', secretHandle: 'cap:hop_1:d', sourceHandle: 'cap:hop_1:e' })
+  assert.equal(calls.at(-1)!.args.inputHandle, 'cap:hop_1:c', 'capability wins over secretHandle/sourceHandle')
+  await ctx.hash({ handle: src, alg: 'sha1', algorithm: 'sha512' })
+  assert.equal(calls.at(-1)!.args.alg, 'sha1', 'alg wins over algorithm')
+  await ctx.hash({ handle: src, prefix: 'p:', suffix: ':s', slot: 'h1' })
+  assert.deepEqual(calls.at(-1)!.args, { inputHandle: src, prefix: 'p:', suffix: ':s', slot: 'h1' }, 'affix/slot options still forwarded')
+  // Result-shaped objects (sealed / prior hash results carrying exchangeId) are unwrapped whole; positional alg still applies.
+  const prior = await ctx.hash(src)
+  await ctx.hash(prior, 'sha512')
+  assert.deepEqual(calls.at(-1)!.args, { inputHandle: prior.handle, alg: 'sha512' })
+  await ctx.digest({ handle: src, meta: {}, exchangeId: 'ex_seal', sealExchangeId: 'ex_s2', scrubbedPreview: '' }, 'sha1', 'hex')
+  assert.deepEqual(calls.at(-1)!.args, { inputHandle: src, alg: 'sha1', encoding: 'hex' })
+})
+
+async function sealSigningKey(call: Rpc): Promise<string> {
+  const inv = await call('http.send', { path: '/api/invite', method: 'GET', sessionGroupRole: 'probe' })
+  const sealed = await call('capability.seal', { exchangeId: String(inv.result!.exchangeId), hopReceiptId: '1', slot: 'signing_key', jsonPath: '$.token', kind: 'hmac_key' })
+  assert.equal(sealed.ok, true, String(sealed.error))
+  return String(sealed.result!.handle)
+}
+
+test('crypto.hmacSign RPC: every secret-handle alias (incl. { handle } objects) signs with the sealed key; payload/alg aliases verified on the wire', async t => {
+  const { fx, call } = await startHost(t, 'run-hmac-alias-rpc')
+  const key = await sealSigningKey(call)
+  const sha256 = (v: string) => createHash('sha256').update(v).digest('hex')
+  for (const form of [
+    { secretHandle: key }, { secretHandle: { handle: key } }, { handle: key }, { handle: { handle: key } }, { capability: key },
+    { capability: { handle: key } }, { keyHandle: key }, { secret: key }, { key }, { secret_handle: key }, { capability: `  ${key} ` },
+  ] as Array<Record<string, unknown>>) {
+    const res = await call('crypto.hmacSign', { ...form, payload: 'p' })
+    assert.equal(res.ok, true, `${JSON.stringify(form)}: ${res.error}`)
+    const att = res.result!.attestation as Record<string, unknown>
+    assert.equal(att.derivedFromCapabilityId, key, JSON.stringify(form))
+    assert.equal(att.payloadDigest, sha256('p'))
+    assert.equal(JSON.stringify(res.result).includes(fx.token), false, 'raw key never returned')
+  }
+  const raw = '{ "b" : 2,\n  "a":1 }  '
+  for (const key2 of ['payload', 'data', 'body', 'message', 'input']) {
+    const str = await call('crypto.hmacSign', { capability: key, [key2]: raw })
+    assert.equal((str.result!.attestation as Record<string, unknown>).payloadDigest, sha256(raw), `${key2}: exact string bytes`)
+    const obj = await call('crypto.hmacSign', { capability: { handle: key }, [key2]: { b: 2, a: 1 } })
+    assert.equal((obj.result!.attestation as Record<string, unknown>).payloadDigest, sha256('{"b":2,"a":1}'), `${key2}: object auto-stringified`)
+  }
+  const empty = await call('crypto.hmacSign', { secretHandle: key, payload: '' })
+  assert.equal(empty.ok, true, 'empty string is a valid payload')
+  // End-to-end: the derived signature interpolated on the wire matches HMAC(key, exact payload bytes) under the aliased alg.
+  for (const [algForm, alg, signed, payloadForm] of [
+    [{ algorithm: 'sha512' }, 'sha512', '{"b":2,"a":1}', { data: { b: 2, a: 1 } }],
+    [{ hash: 'sha384' }, 'sha384', raw, { body: raw }],
+    [{ alg: 'sha256', algorithm: 'sha512' }, 'sha256', raw, { message: raw }],
+  ] as const) {
+    const sig = await call('crypto.hmacSign', { capability: { handle: key }, ...payloadForm, ...algForm })
+    assert.equal(sig.ok, true, String(sig.error))
+    assert.equal((sig.result!.attestation as Record<string, unknown>).alg, alg)
+    const wire = await call('http.send', { path: '/api/hmac-check', method: 'GET', headers: { 'x-sig': String(sig.result!.handle), 'x-alg': alg, 'x-payload-b64': Buffer.from(signed).toString('base64url') }, sessionGroupRole: 'probe' })
+    assert.equal(wire.result!.status, 200, `${alg}: wire signature over exact payload bytes`)
+  }
+})
+
+test('crypto.hmacSign RPC (literalKey path): payload + alg aliases yield the exact HMAC; literalKey rules and missing-handle diagnostics preserved', async t => {
+  const { call } = await startHost(t, 'run-hmac-alias-literal')
+  const literalKey = 'public-literal-key-123', mac = (alg: string, v: string) => createHmac(alg, literalKey).update(v).digest('hex')
+  const raw = ' {"z":1,  "a":[2]}\t'
+  for (const k of ['payload', 'data', 'body', 'message', 'input']) {
+    const s1 = await call('crypto.hmacSign', { literalKey, [k]: raw })
+    assert.equal(s1.result?.signature, mac('sha256', raw), `${k}: exact string bytes`)
+    const s2 = await call('crypto.hmacSign', { literalKey, [k]: { z: 1, a: [2] }, algorithm: 'sha512' })
+    assert.equal(s2.result?.signature, mac('sha512', '{"z":1,"a":[2]}'), `${k}: object auto-stringified + algorithm alias`)
+  }
+  assert.equal((await call('crypto.hmacSign', { literalKey, data: 'x', hash: 'sha384' })).result?.signature, mac('sha384', 'x'), 'hash alias')
+  assert.equal((await call('crypto.hmacSign', { literalKey, payload: 'p', data: 'd' })).result?.signature, mac('sha256', 'p'), 'payload wins over data')
+
+  const fails: Array<[string, Record<string, unknown>, string[]]> = [
+    ['missing handle', { capabilty: 'cap:hop_1:x', data: 'p', algorithm: 'sha256' }, ['requires secretHandle', 'secretHandle: cap.handle', 'payload: bodyStr', "alg: 'sha256'", "encoding: 'hex'", 'received keys: [capabilty, data, algorithm]']],
+    ['empty args', {}, ['requires secretHandle', 'received keys: [none]']],
+    ['blank alias', { capability: '  ', payload: 'p' }, ['requires secretHandle', 'received keys: [capability, payload]']],
+    ['empty { handle }', { handle: { handle: '' }, payload: 'p' }, ['requires secretHandle', 'received keys: [handle, payload]']],
+    ['alias + literalKey', { capability: 'cap:hop_1:x', literalKey, payload: 'p' }, ['either secretHandle or literalKey']],
+    ['missing payload', { literalKey }, ['requires a string payload', 'received keys: [literalKey]']],
+    ['null payload', { literalKey, payload: null }, ['requires a string payload']],
+    ['numeric payload', { literalKey, payload: 123 }, ['requires a string payload']],
+    ['unknown handle', { capability: { handle: 'cap:hop_9:nope' }, data: 'p' }, ['Unknown or revoked']],
+    ['placeholder handle', { handle: '[redacted:cap:hop_1:x]', data: 'p' }, []],
+  ]
+  for (const [label, args, needles] of fails) {
+    const res = await call('crypto.hmacSign', args)
+    assert.equal(res.ok, false, label)
+    for (const n of needles) assert.ok(String(res.error).includes(n), `${label}: expected "${n}" in ${res.error}`)
+  }
+})
+
+test('crypto.hash / crypto.digest RPC: every input-handle alias (incl. { handle } objects) + algorithm alias; missing-handle diagnostics', async t => {
+  const { fx, call } = await startHost(t, 'run-hash-alias-rpc')
+  const { handle } = await sealInvite(call)
+  for (const op of ['crypto.hash', 'crypto.digest']) for (const form of [
+    { inputHandle: handle }, { inputHandle: { handle } }, { handle }, { handle: { handle } }, { capability: handle },
+    { capability: { handle } }, { secretHandle: handle }, { sourceHandle: handle }, { sourceHandle: { handle } },
+  ] as Array<Record<string, unknown>>) {
+    const res = await call(op, { ...form, algorithm: 'sha512', encoding: 'base64' })
+    assert.equal(res.ok, true, `${op} ${JSON.stringify(form)}: ${res.error}`)
+    assert.equal(res.result!.digest, expectDigest(fx.token, 'sha512', 'base64'), `${op} ${JSON.stringify(form)}`)
+    assert.equal(res.result!.derivedFromCapabilityId, handle)
+  }
+  const pri = await call('crypto.hash', { inputHandle: handle, capability: 'cap:hop_9:nope', alg: 'sha1', algorithm: 'sha512' })
+  assert.equal(pri.result?.digest, expectDigest(fx.token, 'sha1', 'hex'), 'inputHandle and alg win over later aliases')
+  for (const [label, op, args, needles] of [
+    ['missing', 'crypto.hash', { input_handle: handle, algorithm: 'sha1' }, ['requires inputHandle', 'inputHandle: cap.handle', "alg: 'sha256'", "encoding: 'hex'", 'received keys: [input_handle, algorithm]']],
+    ['digest empty', 'crypto.digest', {}, ['requires inputHandle', 'received keys: [none]']],
+    ['blank { handle }', 'crypto.hash', { capability: { handle: ' ' } }, ['requires inputHandle', 'received keys: [capability]']],
+    ['placeholder alias', 'crypto.hash', { capability: `[redacted:${handle}]` }, ['redacted response placeholder']],
+    ['literal alias', 'crypto.hash', { sourceHandle: fx.token }, ['unsealed literal']],
+  ] as const) {
+    const res = await call(op, args as Record<string, unknown>)
+    assert.equal(res.ok, false, label)
+    for (const n of needles) assert.ok(String(res.error).includes(n), `${label}: expected "${n}" in ${res.error}`)
+    assert.equal(String(res.error).includes(fx.token), false, `${label}: error never leaks the secret`)
   }
 })
