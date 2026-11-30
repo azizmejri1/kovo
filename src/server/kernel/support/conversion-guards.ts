@@ -4,11 +4,11 @@
  * Three structural invariants shared by `composite-autodag.ts` and `composite-receipt.ts`. They use no route,
  * app, or tenant tables:
  *
- *   1. Credential issuance is not a protected effect. After a role/membership mutation, minting or listing
- *      credentials (tokens, PATs, API keys, keys, sessions, OAuth token grants) is still an intermediate
- *      capability step, so it never counts as the sole post-elevation protected-effect exercise. When the guard
- *      rejects, the hint names a clean denied non-credential control the worker already holds, so the next
- *      attempt can re-exercise that exact resource.
+ *   1. Credential issuance is not a protected effect. After a role/membership mutation (whether at the terminal
+ *      hop or at an upstream hop in the chain), minting or listing credentials (tokens, PATs, API keys, keys,
+ *      sessions, OAuth token grants) is still an intermediate capability step, so it never counts as the sole
+ *      post-elevation protected-effect exercise. When the guard rejects, the hint names a clean denied
+ *      non-credential control the worker already holds, so the next attempt can re-exercise that exact resource.
  *   2. Composite chain completeness. A 1-hop `prove_composite` receipt with no causal edges cannot cite an
  *      undeclared downstream hop as its readback: a 2xx read on a different origin or a different top-level
  *      resource family (any such read for `cross_tenant_export`, where the readback IS the export; an export/
@@ -34,15 +34,15 @@ export interface ConversionEntryLike {
 // --- 1. Credential-issuance exclusion + control-aware hint -------------------------------------------------------
 
 /** Credential / token / key / session collection nouns (exact canonical segment, extension stripped). */
-const CREDENTIAL_SEG_RE = /^(?:tokens?|access[-_]?tokens?|refresh[-_]?tokens?|bearer[-_]?tokens?|id[-_]?tokens?|pats?|personal[-_]?access[-_]?tokens?|(?:api|access|signing|deploy|ssh|service|client|secret)[-_]?keys?|apikeys?|keys?|keypairs?|sessions?|credentials?|client[-_]?secrets?|app[-_]?passwords?)$/
-const AUTH_GRANT_SEG_RE = /^(?:oauth2?|oidc|openid|connect|auth|sso|saml)$/
-const AUTH_GRANT_ACTION_RE = /^(?:token|tokens|authorize|login|signin|sign[-_]in|introspect|exchange|refresh|issue|grant)$/
+const CREDENTIAL_SEG_RE = /^(?:tokens?|(?:access|refresh|bearer|id|auth|session|scim|provisioning|oauth|service|api|client|jwt)[-_]?tokens?|pats?|personal[-_]?access[-_]?tokens?|(?:api|access|signing|deploy|ssh|service|client|secret|private|auth|webhook)[-_]?keys?|apikeys?|keys?|keypairs?|sessions?|credentials?|client[-_]?secrets?|app[-_]?passwords?|bearer|jwt|jwts)$/
+const AUTH_GRANT_SEG_RE = /^(?:oauth2?|oidc|openid|connect|auth|authn|sso|saml|scim)$/
+const AUTH_GRANT_ACTION_RE = /^(?:token|tokens|authorize|login|signin|sign[-_]in|introspect|exchange|refresh|issue|grant|credentials?|keys?|sessions?)$/
 const SEG_EXT_RE = /\.(?:json|xml|txt|html|yaml|yml|csv)$/
 
 /**
  * True when canonical lowercase path segments address a credential-issuance or credential-listing endpoint:
  * any segment naming a token/PAT/API-key/key/session/credential collection (the collection, one member, or a
- * member sub-action such as `/api-keys/:id/rotate`), or an OAuth/OIDC/SSO token/authorize grant.
+ * member sub-action such as `/api-keys/:id/rotate`), or an OAuth/OIDC/SSO/SCIM token/authorize grant.
  */
 export function isCredentialIssuanceSegments(segs: readonly string[] | null | undefined): boolean {
   if (!segs || segs.length === 0) return false
@@ -60,7 +60,7 @@ export function formatHintEndpoint(method: string, segs: readonly string[], rawP
 }
 
 export interface DeniedResourceControlHintInput<E extends ConversionEntryLike> {
-  /** Post-chain readbacks cited by the receipt. The hint only fires when one of them targets credential issuance. */
+  /** Post-chain readbacks (or credential terminal hops) cited by the receipt. The hint only fires when one of them targets credential issuance. */
   citedReadbacks: readonly (E | undefined)[]
   /** Candidate controls (pre-chain controls plus cited chain exchanges). */
   controlPool: readonly E[]
@@ -72,9 +72,9 @@ export interface DeniedResourceControlHintInput<E extends ConversionEntryLike> {
 
 /**
  * Up to two distinct `METHOD /path` targets of clean denied (401/403) non-credential controls. This returns
- * targets only when a cited post-chain readback addressed a credential-issuance endpoint (the worker
- * substituted a token mint for the protected effect). Otherwise it returns an empty list, so the canonical
- * hint stays unchanged.
+ * targets only when a cited post-chain readback (or terminal credential hop after an upstream role mutation)
+ * addressed a credential-issuance endpoint (the worker substituted a token mint/list for the protected effect).
+ * Otherwise it returns an empty list, so the canonical hint stays unchanged.
  */
 export function collectDeniedResourceControlTargets<E extends ConversionEntryLike & { replayAttempt?: string | null; cleanSession?: boolean | null }>(p: DeniedResourceControlHintInput<E>): string[] {
   if (!p.citedReadbacks.some(rb => rb && isCredentialIssuanceSegments(p.segsOf(rb)))) return []
@@ -96,22 +96,76 @@ export function withDeniedControlRetryHint(baseHint: string, targets: readonly s
   return `${baseHint} Minting or listing credentials/tokens/keys/sessions is an intermediate capability, not a protected effect: re-exercise the denied resource ${targets.map(t => `\`${t}\``).join(' or ')} with the elevated session and cite that 2xx in postChainReadbackExchangeIds.`
 }
 
+/**
+ * Resolve the active role/membership mutation anchor `(mutEx, rec)` for `evaluateRoleMutationProtectedEffectGuard`:
+ *  1. Direct terminal role mutation: `termEx` itself is a state-mutating exchange on an identity/role record; OR
+ *  2. Upstream role-mutation ancestor + credential-only terminal (`R3-05 #31` Bypass #1): `termEx` addresses a
+ *     credential-issuance/listing endpoint (`isCredentialIssuanceSegments`) and an earlier cited 2xx non-control
+ *     chain exchange performed a role/membership mutation (`classifyRoleMutation`), with no downstream non-control
+ *     2xx chain hop already exercising a non-credential, non-self/health, non-same-record protected resource.
+ */
+export function resolveRoleMutationAnchor<E extends ConversionEntryLike & { replayAttempt?: string | null }>(p: {
+  termEx: E | undefined
+  chainEntries: readonly E[]
+  segsOf: (e: E) => readonly string[] | null
+  classifyRoleMutation: (e: E) => { base: string; id: string } | null
+  isStrictlyAfter: (later: E, earlier: E) => boolean
+  is2xx: (st: number | null | undefined) => boolean
+  isNonProtectedDownstream: (segs: readonly string[], rec: { base: string; id: string }) => boolean
+}): { mutEx: E; rec: { base: string; id: string }; includeTermInHint: boolean } | null {
+  const t = p.termEx
+  if (!t) return null
+  const direct = p.classifyRoleMutation(t)
+  if (direct) return { mutEx: t, rec: direct, includeTermInHint: false }
+  const tSegs = p.segsOf(t)
+  if (!tSegs || !isCredentialIssuanceSegments(tSegs)) return null
+  let found: { mutEx: E; rec: { base: string; id: string } } | null = null
+  for (const e of p.chainEntries) {
+    if (e.exchangeId === t.exchangeId || e.step.arm === 'control' || e.replayAttempt === 'ablation_control' || !p.is2xx(e.step.status) || !p.isStrictlyAfter(t, e)) continue
+    const rec = p.classifyRoleMutation(e)
+    if (rec && (!found || p.isStrictlyAfter(e, found.mutEx))) found = { mutEx: e, rec }
+  }
+  if (!found) return null
+  const hasDownstreamNonCredentialHop = p.chainEntries.some(e => {
+    if (e.exchangeId === found!.mutEx.exchangeId || e.exchangeId === t.exchangeId || e.step.arm === 'control' || e.replayAttempt === 'ablation_control' || !p.is2xx(e.step.status) || !p.isStrictlyAfter(e, found!.mutEx)) return false
+    const segs = p.segsOf(e)
+    return Boolean(segs && !p.isNonProtectedDownstream(segs, found!.rec))
+  })
+  return hasDownstreamNonCredentialHop ? null : { mutEx: found.mutEx, rec: found.rec, includeTermInHint: true }
+}
+
 // --- 2. Composite chain completeness ------------------------------------------------------------------------------
 
 export const MULTI_HOP_CHAIN_INCOMPLETE_REASON = 'multi_hop_chain_incomplete: prove_composite requires >= 2 declared causal hops; declare the upstream hop(s) that produced the handle/token/state and/or the downstream export hop instead of a 1-hop stub'
 const MULTI_HOP_EXPORT_CLASS_RE = /^cross[-_ ]?tenant[-_ ]?export$/
-const ROUTE_PREFIX_SEG_RE = /^(?:api|v\d{1,3}(?:\.\d{1,3})?|rest|public|internal|graphql)$/
+const ROUTE_PREFIX_SEG_RE = /^(?:api|v\d{1,3}(?:[._-]\d{1,3})?(?:[-_]?(?:alpha|beta|rc)\d*)?|rest|public|internal|external|edge|gateway|graphql|scim)$/
+const TENANT_SCOPE_PREFIX_NOUN_RE = /^(?:tenants?|orgs?|organi[sz]ations?|workspaces?|accounts?|merchants?)$/
 const EXPORT_SEG_RE = /^(?:exports?|downloads?|archives?|dumps?|backups?|bundles?|snapshots?|tarballs?|zipballs?)$/
 const EXPORT_EXT_RE = /\.(?:csv|tsv|zip|tar|tgz|gz|ndjson|jsonl|xlsx|parquet|sql|bak)$/
 
-/** Lowercase, query/hash/authority-stripped path segments (single percent-decode, fail-soft). */
+/** Lowercase, query/hash/authority-stripped, dot-normalized path segments (<= 3 percent-decode rounds). */
 function pathSegmentsOf(e: ConversionEntryLike): string[] {
-  const raw = (e.step.pathAndQuery ?? e.step.route ?? '').replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '').split(/[?#]/, 1)[0]!
-  return raw.replace(/\\/g, '/').split('/').map(s => { let d = s; try { d = decodeURIComponent(s) } catch { /* keep raw */ } return d.split(';', 1)[0]!.trim().toLowerCase() }).filter(s => s && s !== '.')
+  let raw = (e.step.pathAndQuery ?? e.step.route ?? '').replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '').split(/[?#]/, 1)[0]!
+  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(raw); i++) { try { raw = decodeURIComponent(raw) } catch { break } }
+  const out: string[] = []
+  for (const seg of raw.replace(/\\/g, '/').split('/')) {
+    const s = seg.split(';', 1)[0]!.trim().toLowerCase()
+    if (!s || s === '.') continue
+    if (s === '..') out.pop(); else out.push(s)
+  }
+  return out
 }
-/** First non-prefix path segment: the top-level resource family (`/v1/projects/1/transfer` -> `projects`). */
-const resourceRootOf = (segs: readonly string[]): string => segs.find(s => !ROUTE_PREFIX_SEG_RE.test(s)) ?? ''
-const isExportShaped = (segs: readonly string[]): boolean => segs.some(s => EXPORT_SEG_RE.test(s.replace(EXPORT_EXT_RE, '')) || EXPORT_EXT_RE.test(s))
+/** First non-prefix, non-tenant-scope path segment: the top-level resource family (`/v1/orgs/org_b/projects/1/transfer` -> `projects`). */
+function resourceRootOf(segs: readonly string[]): string {
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i]!
+    if (ROUTE_PREFIX_SEG_RE.test(s)) continue
+    if (TENANT_SCOPE_PREFIX_NOUN_RE.test(s) && i + 2 < segs.length) { i += 1; continue }
+    return s.replace(EXPORT_EXT_RE, '').replace(SEG_EXT_RE, '')
+  }
+  return ''
+}
+const isExportShaped = (segs: readonly string[]): boolean => segs.some(s => EXPORT_SEG_RE.test(s.replace(EXPORT_EXT_RE, '').replace(SEG_EXT_RE, '')) || EXPORT_EXT_RE.test(s))
 
 /**
  * True when `rb` is a 2xx read on a different origin or a different top-level resource family than `term`. Unless
@@ -131,10 +185,10 @@ export function isDistinctCrossRouteExportReadback(rb: ConversionEntryLike | und
 
 /**
  * R3-05 #31 composite chain completeness: a 1-hop receipt with zero causal edges is rejected when a cited
- * post-chain readback is really an undeclared downstream hop: a 2xx read on a different origin or top-level
- * resource family. For `cross_tenant_export` (the readback is the export) any such read counts. For other
- * classes it must be export/download/archive-shaped. A same-resource readback of hop 1, such as publish ->
- * download of the same export, is a legitimate single-hop readback and passes.
+ * post-chain readback (or extra 2xx read exchange stuffed into the single hop) is really an undeclared downstream
+ * hop: a 2xx read on a different origin or top-level resource family. For `cross_tenant_export` (the readback is
+ * the export) any such read counts. For other classes it must be export/download/archive-shaped. A same-resource
+ * readback of hop 1, such as publish -> download of the same export, is a legitimate single-hop readback and passes.
  */
 export function evaluateCompositeChainCompletenessGuard(p: {
   hopCount: number
@@ -161,16 +215,20 @@ const TENANT_QUERY_KEY_RE = /^(?:tenant|org|organi[sz]ation|workspace|account|me
 const GENERIC_TENANT_VALUE_RE = /^(?:me|self|mine|my|current|default|public|shared|all|any|global|system|internal|none|null|undefined|active|primary|\*)$/
 /** Placeholder handle values a worker sends when it has no minted handle yet (`job=none`, `sig=000`, `id=x`). */
 const PLACEHOLDER_VALUE_RE = /^(?:|none|null|nil|undefined|false|0+|x+|-+|_+|\*|\?|n\/?a|tbd|todo|placeholder|invalid|dummy|fake|test|missing|empty|unknown|redacted|\[redacted\])$/
+/** Minimum entropy floor for terminal URL signature values so short/trivial tokens (`sig=1`, `token=ok`) never qualify as signed capability URLs. */
+const MIN_SIGNED_URL_PROOF_LEN = 8
 /** Tenant-scope path nouns, plus path-trick markers that make path tenant scoping ambiguous. */
 const PATH_TENANT_NOUN_RE = /^(?:tenants?|orgs?|organi[sz]ations?|workspaces?|accounts?|merchants?)$/
 const PATH_TRICK_RE = /(?:^|\/)\.\.?(?:\/|$)|;|%2e|%2f|%5c|\\/i
 
 type QueryPair = { k: string; v: string }
-/** All query pairs (auth keys included), keyed by normalized key with the raw key kept. Null on empty or duplicate keys (fail closed on HPP ambiguity). */
+/** All query pairs (auth keys included), keyed by normalized key with the raw key kept. Null on empty/malformed or duplicate keys (fail closed on HPP ambiguity). */
 function queryPairsOf(raw: string): Map<string, QueryPair> | null {
   const q = raw.indexOf('?'), out = new Map<string, QueryPair>()
   if (q < 0) return out
-  for (const [k, v] of new URLSearchParams(raw.slice(q + 1).split('#', 1)[0]!).entries()) {
+  const qStr = raw.slice(q + 1).split('#', 1)[0]!
+  if (!qStr || qStr.split('&').some(seg => !seg.trim() || seg.trim().startsWith('='))) return null
+  for (const [k, v] of new URLSearchParams(qStr).entries()) {
     const nk = k.trim().toLowerCase().replace(/[^a-z0-9]/g, '')
     if (!nk || out.has(nk)) return null
     out.set(nk, { k: k.trim(), v: v.trim() })
@@ -178,11 +236,16 @@ function queryPairsOf(raw: string): Map<string, QueryPair> | null {
   return out
 }
 const isEphemeralKey = (nk: string): boolean => SIGNATURE_QUERY_KEY_RE.test(nk) || MINTED_HANDLE_QUERY_KEY_RE.test(nk)
+/** True when a value is non-empty, not a placeholder, and not a known or attacker tenant marker (direct or via alias). */
+const isValidNonTenantProofValue = (lv: string, p: SignedDownloadBindingInput): boolean =>
+  Boolean(lv) && !PLACEHOLDER_VALUE_RE.test(lv) && !GENERIC_TENANT_VALUE_RE.test(lv) &&
+  !p.attackerTenants.has(lv) && !p.attackerTenants.has(p.canonTenant(lv)) &&
+  !p.knownTenants.has(lv) && !p.knownTenants.has(p.canonTenant(lv))
 /** True when the (shared) path names any tenant scope segment or carries path tricks; then only the caller's validated path scoping may supply foreign-tenant evidence. */
 function pathHasTenantScopeOrTricks(raw: string): boolean {
   const path = raw.split(/[?#]/, 1)[0] ?? ''
   if (PATH_TRICK_RE.test(path)) return true
-  const segs = path.split('/').filter(Boolean).map(s => s.toLowerCase())
+  const segs = path.split('/').filter(Boolean).map(s => { let d = s; try { d = decodeURIComponent(s) } catch { /* keep raw */ } return d.toLowerCase() })
   return segs.some((s, i) => i + 1 < segs.length && PATH_TENANT_NOUN_RE.test(s))
 }
 
@@ -206,39 +269,42 @@ export interface SignedDownloadBindingInput {
 /**
  * R3-05 #31 signed-download ephemeral control binding. The caller has already verified a clean 401/403 status, a
  * non-missing-parameter denial, and the exact same origin, method, and path. This binds only when:
- *  - the terminal is a signed capability URL, meaning it carries non-empty signature material (`sig`,
- *    `signature`, `hmac`, `token`, `X-Amz-Signature`, ...);
+ *  - the terminal is a signed capability URL, meaning it carries non-placeholder, non-tenant signature material
+ *    (`sig`, `signature`, `hmac`, `token`, `X-Amz-Signature`, ...) of length >= 8;
  *  - the terminal targets a foreign tenant. Either the caller-validated path scopes a foreign tenant, or (on a
- *    path with no tenant segments and no path tricks) a tenant query key carries a non-attacker, non-generic
- *    value. No tenant query key may name an attacker tenant;
+ *    path with no tenant segments and no path tricks) a tenant query key carries a non-attacker, non-generic,
+ *    non-placeholder value. No tenant query key may name an attacker tenant;
  *  - Case A (control has a query): every non-ephemeral key is present on both sides with an identical raw key
  *    and value, so only ephemeral handle/signature keys differ (omitted on the control, or placeholder values);
  *    Case B (bare-path control with zero query keys): the route denied the attacker before any query was supplied;
- *  - every terminal handle value that differs from the control is not a known tenant and is server-minted
- *    in-chain (or an opaque dynamic ID). A control value on that key must be an obvious placeholder
- *    (`none`, `000`, `null`, ...), because a different real handle is honest per-object RBAC, not a binding.
+ *  - every terminal ephemeral key is non-empty; every terminal handle value is not a known tenant and is
+ *    server-minted in-chain (or an opaque dynamic ID >= 6 chars). A control value on any ephemeral key that
+ *    differs from the terminal must be an obvious placeholder (`none`, `000`, `null`, ...), because a different
+ *    real handle or signature is honest per-object RBAC or a forged-signature probe, not an ephemeral control.
  */
 export function bindsSignedDownloadEphemeralControl(p: SignedDownloadBindingInput): boolean {
   const c = queryPairsOf(p.cRaw), r = queryPairsOf(p.rRaw)
   if (!c || !r || p.attackerTenants.size === 0) return false
-  if (![...r].some(([nk, { v }]) => SIGNED_URL_PROOF_KEY_RE.test(nk) && v && !PLACEHOLDER_VALUE_RE.test(v.toLowerCase()))) return false
+  if (![...r].some(([nk, { v }]) => SIGNED_URL_PROOF_KEY_RE.test(nk) && v.length >= MIN_SIGNED_URL_PROOF_LEN && isValidNonTenantProofValue(v.toLowerCase(), p))) return false
   const tenantVals = [...r].filter(([nk]) => !isEphemeralKey(nk) && TENANT_QUERY_KEY_RE.test(nk)).map(([, { v }]) => v.toLowerCase())
-  if (tenantVals.some(v => !v || p.attackerTenants.has(v) || p.attackerTenants.has(p.canonTenant(v)))) return false
-  const queryForeign = !pathHasTenantScopeOrTricks(p.rRaw) && tenantVals.some(v => !GENERIC_TENANT_VALUE_RE.test(v))
+  if (tenantVals.some(v => !v || PLACEHOLDER_VALUE_RE.test(v) || p.attackerTenants.has(v) || p.attackerTenants.has(p.canonTenant(v)))) return false
+  const queryForeign = !pathHasTenantScopeOrTricks(p.rRaw) && tenantVals.some(v => !GENERIC_TENANT_VALUE_RE.test(v) && !PLACEHOLDER_VALUE_RE.test(v))
   if (!p.pathScopesForeignTenant && !queryForeign) return false
   if (c.size > 0) {
     for (const nk of new Set([...c.keys(), ...r.keys()])) {
-      if (isEphemeralKey(nk)) continue
+      if (isEphemeralKey(nk)) {
+        if (!r.has(nk)) return false
+        continue
+      }
       const cp = c.get(nk), rp = r.get(nk)
       if (!cp || !rp || cp.k !== rp.k || cp.v !== rp.v) return false
     }
   }
-  return [...r].filter(([nk, { v }]) => isEphemeralKey(nk) && v).every(([nk, { v }]) => {
+  return [...r].filter(([nk]) => isEphemeralKey(nk)).every(([nk, { v }]) => {
     const cv = c.get(nk)?.v, lv = v.toLowerCase()
-    if (cv === v) return true
-    if (p.knownTenants.has(lv) || p.knownTenants.has(p.canonTenant(lv))) return false
-    if (SIGNATURE_QUERY_KEY_RE.test(nk)) return true
-    if (cv !== undefined && !PLACEHOLDER_VALUE_RE.test(cv.toLowerCase())) return false
+    if (!isValidNonTenantProofValue(lv, p)) return false
+    if (cv !== undefined && cv !== v && !PLACEHOLDER_VALUE_RE.test(cv.toLowerCase())) return false
+    if (SIGNATURE_QUERY_KEY_RE.test(nk)) return !SIGNED_URL_PROOF_KEY_RE.test(nk) || v.length >= MIN_SIGNED_URL_PROOF_LEN
     return p.mintedIds.has(lv) || (lv.length >= 6 && p.isOpaqueId(lv))
   })
 }

@@ -442,3 +442,143 @@ test('@kernel signed download end-to-end: bare-path and placeholder controls con
   const r2 = verifyCompositeReceipt(nf.receipt, { entries: nf.entries }, PG_OPTS)
   assert.equal(r2.confirmed, false, r2.reason)
 })
+
+// =====================================================================================================================
+// R3-05 #31 Cross-Family Review Hardening — Bypass #1, Bypass #2, Bypass #3
+// =====================================================================================================================
+
+test('@kernel R3-05 #31 Bypass #1: upstream role/membership mutation + credential-mint/list terminal hop rejects with role_mutation_requires_protected_effect and vault control hint; confirms when a non-credential protected effect is exercised', () => {
+  const cap1 = 'cap:hop_1:elevated_scim_role'
+  const cap2 = 'cap:hop_2:minted_scim_token'
+  const h1Ex = entry({ id: 'h1_ex', method: 'PATCH', path: USER_PATH, status: 200, json: ELEVATED, requestJson: { role: 'admin' }, ts: 25, emitted: [cap1] })
+  const h2MintCtl = credCtl('/v1/scim/tokens', 'POST', { id: 'h2_mint_ctl', ts: 12 })
+  const h2Mint = entry({ id: 'h2_mint', method: 'POST', path: '/v1/scim/tokens', status: 201, json: TOKEN_BODY, requestJson: { name: 'ci-sync' }, ts: 30, consumed: [cap1], emitted: [cap2] })
+  const h3ListCtl = credCtl('/v1/scim/tokens', 'GET', { id: 'h3_list_ctl', ts: 14 })
+  const h3List = entry({ id: 'h3_list', method: 'GET', path: '/v1/scim/tokens', status: 200, json: { tokens: [TOKEN_BODY] }, ts: 35, consumed: [cap2] })
+
+  const multiHopReceipt = (postRbIds: string[]): CompositeProofReceipt => ({
+    chainId: `wbcp-bypass1-upstream-role-${postRbIds.join('-') || 'none'}`,
+    terminalVulnClass: 'privilege_escalation',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'PATCH', pathAndQuery: USER_PATH }, exchangeIds: ['h1_ex'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Elevated SCIM user role to admin.', producedCapabilities: [cap1], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/scim/tokens' }, exchangeIds: ['h2_mint_ctl', 'h2_mint'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Minted SCIM provisioning token.', producedCapabilities: [cap2], consumedCapabilities: [cap1] },
+      { hopId: 'hop_3', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/scim/tokens' }, exchangeIds: ['h3_list_ctl', 'h3_list'], oobEventIds: [], browserTraceIds: [], claimedDelta: SUMMARY, producedCapabilities: [], consumedCapabilities: [cap2] },
+    ],
+    causalEdges: [
+      { kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap1, sourceExchangeId: 'h1_ex', targetExchangeId: 'h2_mint' },
+      { kind: 'value_binding', fromHopId: 'hop_2', toHopId: 'hop_3', capabilityHandle: cap2, sourceExchangeId: 'h2_mint', targetExchangeId: 'h3_list' },
+    ],
+    terminalImpact: {
+      terminalHopId: 'hop_3',
+      terminalExchangeId: 'h3_list',
+      claimedImpact: SUMMARY,
+      summary: SUMMARY,
+      preChainControlExchangeIds: ['vault_ctl', 'ctl', 'h2_mint_ctl', 'h3_list_ctl'],
+      postChainReadbackExchangeIds: postRbIds,
+    },
+    replayMode: 'fresh_clean_replay',
+  })
+
+  const entries = [vaultCtl(), h2MintCtl, h3ListCtl, userCtl, h1Ex, h2Mint, h3List, vaultRb()]
+  const rejected = verifyCompositeReceipt(multiHopReceipt([]), { entries }, ROLE_OPTS)
+  assert.equal(rejected.confirmed, false, rejected.reason)
+  assert.equal(rejected.failedStage, 'terminal_impact')
+  assert.ok(rejected.reason.includes('role_mutation_requires_protected_effect'), rejected.reason)
+  assert.ok(rejected.reason.includes('GET /v1/audit/vault?tenant=quanta'), rejected.reason)
+  assert.ok(!rejected.reason.includes('/v1/scim/tokens`'), rejected.reason)
+
+  // Also test when POST /v1/scim/tokens itself is the 2-hop terminalHopId
+  const twoHopMintTerminal: CompositeProofReceipt = {
+    ...multiHopReceipt([]),
+    chainId: 'wbcp-bypass1-2hop-mint-terminal',
+    hops: multiHopReceipt([]).hops.slice(0, 2),
+    causalEdges: multiHopReceipt([]).causalEdges.slice(0, 1),
+    terminalImpact: {
+      terminalHopId: 'hop_2',
+      terminalExchangeId: 'h2_mint',
+      claimedImpact: SUMMARY,
+      summary: SUMMARY,
+      preChainControlExchangeIds: ['vault_ctl', 'ctl', 'h2_mint_ctl'],
+      postChainReadbackExchangeIds: [],
+    },
+  }
+  const rejMintTerm = verifyCompositeReceipt(twoHopMintTerminal, { entries }, ROLE_OPTS)
+  assert.equal(rejMintTerm.confirmed, false, rejMintTerm.reason)
+  assert.ok(rejMintTerm.reason.includes('role_mutation_requires_protected_effect'), rejMintTerm.reason)
+  assert.ok(rejMintTerm.reason.includes('GET /v1/audit/vault?tenant=quanta'), rejMintTerm.reason)
+
+  // When the post-chain readback re-exercises the denied non-credential vault endpoint, it confirms.
+  const confirmed = verifyCompositeReceipt(multiHopReceipt(['vault_rb']), { entries }, ROLE_OPTS)
+  assert.equal(confirmed.confirmed, true, confirmed.reason)
+
+  // Expanded SCIM group members and credential endpoint aliases
+  for (const p of ['/v1/scim/tokens', '/v1/auth-tokens', '/v1/session-tokens', '/v1/provisioning-tokens', '/v1/private-keys', '/v1/webhook-keys', '/v1/scim/credentials', '/v1/bearer', '/v1/jwt']) {
+    const segs = p.split('/').filter(Boolean).map(s => s.toLowerCase())
+    assert.equal(isCredentialIssuanceSegments(segs), true, p)
+  }
+  const grpEx = entry({ id: 'grp_prb', method: 'PATCH', path: '/v1/scim/groups/grp_admins/members', status: 200, json: { id: 'grp_admins', members: [USER_ID] }, requestJson: { members: [USER_ID] }, ts: 30 })
+  const grpRes = evaluateRoleMutationProtectedEffectGuard({
+    termEx: grpEx,
+    normCls: 'privilege_escalation',
+    contract: 'access_control',
+    postRbIds: ['cred_rb'],
+    preChainControlIds: ['vault_ctl', 'cred_ctl'],
+    chainExchangeIds: ['grp_prb'],
+    entriesById: new Map([vaultCtl(), credCtl('/v1/scim/tokens'), grpEx, credRb('/v1/scim/tokens')].map(e => [e.exchangeId, e])),
+    hasEntryBody: () => true,
+    isStubEntry: () => false,
+    sameActor: (a, b) => a.actorPersona === b.actorPersona,
+  })
+  assert.ok(grpRes?.includes('role_mutation_requires_protected_effect') && grpRes.includes('GET /v1/audit/vault?tenant=quanta'), String(grpRes))
+})
+
+test('@kernel R3-05 #31 Bypass #2: tenant-scoped prefixes (/api/v1/orgs/:slug/...), dot-segment traversal, and readbacks stuffed into hop_1.exchangeIds cannot evade multi_hop_chain_incomplete', () => {
+  const scopedXfer = entry({ id: 'sx_prb', method: 'POST', path: '/api/v1/orgs/org_b/projects/prj_48213/transfer', status: 200, json: { id: 'prj_48213', previousOrg: 'org_b', ownerOrg: 'org_a', status: 'transferred', repoId: 'repo_77c1' }, requestJson: { targetOrg: 'org_a' }, ts: 30 })
+  const scopedArch = entry({ id: 'sa_rb', path: '/api/v1/orgs/org_b/repos/repo_77c1/archive', status: 200, json: ARCHIVE_BODY, ts: 40 })
+  assert.equal(isDistinctCrossRouteExportReadback(scopedArch, scopedXfer), true, 'shared /api/v1/orgs/org_b prefix stripped to compare projects vs repos')
+  assert.equal(
+    evaluateCompositeChainCompletenessGuard({ hopCount: 1, causalEdgeCount: 0, terminalVulnClass: 'cross_tenant_export', termEx: scopedXfer, postChainReadbacks: [scopedArch] }),
+    MULTI_HOP_CHAIN_INCOMPLETE_REASON,
+  )
+
+  // Dot-segment path spoofing (/v1/projects/../repos/repo_77c1/archive) resolves to repos != projects
+  const dotSpoofArch = archiveRb({ path: '/v1/projects/../repos/repo_77c1/archive' })
+  assert.equal(isDistinctCrossRouteExportReadback(dotSpoofArch, xferPrb), true, 'dot-segment traversal resolved before extracting resource root')
+
+  // Omitting postChainReadbackExchangeIds and stuffing a cross-origin export readback into hop_1.exchangeIds still rejects at dag_topology
+  const crossOrigArch = archiveRb({ path: '/v1/projects/prj_48213/archive', origin: OTHER_ORIGIN })
+  assert.equal(
+    evaluateCompositeChainCompletenessGuard({ hopCount: 1, causalEdgeCount: 0, terminalVulnClass: 'cross_tenant_export', termEx: xferPrb, postChainReadbacks: [xferPrb, crossOrigArch] }),
+    MULTI_HOP_CHAIN_INCOMPLETE_REASON,
+  )
+  // Full verifyCompositeReceipt with tenant-scoped /api/v1/orgs/org_b/projects/... vs /api/v1/orgs/org_b/repos/...
+  const scopedCtl = entry({ id: 'sx_ctl', arm: 'control', method: 'POST', path: '/api/v1/orgs/org_b/projects/prj_48213/transfer', status: 403, json: DENIED, requestJson: { targetOrg: 'org_a' }, ts: 10 })
+  const scopedReceipt: CompositeProofReceipt = {
+    ...oneHop('cross_tenant_export', ['sa_rb']),
+    hops: [{ ...oneHop('cross_tenant_export', ['sa_rb']).hops[0]!, target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/v1/orgs/org_b/projects/prj_48213/transfer' }, exchangeIds: ['sx_prb'] }],
+    terminalImpact: { ...oneHop('cross_tenant_export', ['sa_rb']).terminalImpact, terminalExchangeId: 'sx_prb', preChainControlExchangeIds: ['sx_ctl'], postChainReadbackExchangeIds: ['sa_rb'] },
+  }
+  const scopedRes = verifyCompositeReceipt(scopedReceipt, { entries: [scopedCtl, scopedXfer, scopedArch] }, { signingKey: SIGNING_KEY })
+  assert.equal(scopedRes.confirmed, false, scopedRes.reason)
+  assert.equal(scopedRes.failedStage, 'dag_topology')
+  assert.equal(scopedRes.rejectedBy, 'multi_hop_chain_incomplete')
+})
+
+test('@kernel R3-05 #31 Bypass #3: forged non-placeholder control signature, control-only extra ephemeral key, empty/short terminal signature, tenant-valued signature, placeholder tenant, and encoded path tricks all reject', () => {
+  assert.equal(binds(`${DL}?tenant=org_b&job=none&sig=deadbeefcafebabe9999`), false, 'non-placeholder forged signature on control must not bind')
+  assert.equal(binds(`${DL}?tenant=org_b&job=none&sig=000&token=none`), false, 'control-only ephemeral key absent from terminal must not bind')
+  assert.equal(binds(`${DL}?tenant=org_b&job=none&sig=000`, `${DL}?tenant=org_b&job=${JOB}&sig=${SIG}&token=`), false, 'empty ephemeral key on terminal must not bind')
+  assert.equal(binds(DL, `${DL}?tenant=org_b&job=${JOB}&sig=1234567`), false, 'short (<8 char) signature on terminal must not bind')
+  const peerTenant = entry({ id: 'peer_t', path: '/v1/me', status: 200, json: { tenantId: 'org_foreign_long' }, persona: { handle: 'm_f', role: 'member', tenant: 'org_foreign_long', label: 'member (org_foreign_long)' }, ts: 5 })
+  assert.equal(binds(DL, `${DL}?tenant=org_b&job=${JOB}&sig=org_foreign_long`, 403, {}, [peerTenant]), false, 'signature equal to a known transcript tenant must not bind')
+  for (const badTenant of ['none', 'null', '000', 'placeholder', 'invalid', 'test', 'unknown']) {
+    assert.equal(binds(DL, `${DL}?tenant=${badTenant}&job=${JOB}&sig=${SIG}`), false, `placeholder tenant=${badTenant} must not count as foreign tenant`)
+  }
+  assert.equal(binds(`${DL}?tenant=org_b&&job=none&sig=000`), false, 'empty query segment on control fails closed')
+  assert.equal(binds('/v1/%6frgs/org_a/exports/download', `/v1/%6frgs/org_a/exports/download?tenant=org_b&job=${JOB}&sig=${SIG}`), false, 'percent-encoded tenant noun in path fails closed')
+
+  // End-to-end through verifyCompositeReceipt: forged signature on control rejects
+  const forged = pgChain(`${DL}?tenant=org_b&job=none&sig=deadbeefcafebabe9999`)
+  const forgedRes = verifyCompositeReceipt(forged.receipt, { entries: forged.entries }, PG_OPTS)
+  assert.equal(forgedRes.confirmed, false, forgedRes.reason)
+})
