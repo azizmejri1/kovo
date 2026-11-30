@@ -2367,7 +2367,7 @@ export class FindingsRepository {
       // merge into the canonical duplicate row (especially if confirmed) and remove the redundant row.
       const incoming: Finding = {
         ...finding,
-        findingKind: 'multi_step_chain',
+        findingKind: finding.findingKind ?? (((ev?: { multiStepChain?: unknown; hopCount?: unknown }) => ev?.multiStepChain === false || (typeof ev?.hopCount === 'number' && ev.hopCount < 2))((finding as { evidence?: { multiStepChain?: unknown; hopCount?: unknown } }).evidence) ? undefined : 'multi_step_chain'), // A4: keep resolveProofChainShape single-hop proofs kind-less; legacy callers default to chain
         replaySpecId,
       }
 

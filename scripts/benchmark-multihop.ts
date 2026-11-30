@@ -2291,6 +2291,9 @@ function isChainStepRow(row: {
   return false
 }
 
+/** v8SdkAdoption.proveCompositeCalls: `prove_composite(`, `proveComposite(`, `'composite.verify'`, and ChainBuilder v2 `.prove(`. */
+export const COMPOSITE_PROOF_CALL_RE = /\b(?:prove_composite|proveComposite)\s*\(|['"]composite\.verify['"]|\.\s*prove\s*\(/g
+
 function countPatternMatches(text: string, re: RegExp): number {
   let count = 0
   re.lastIndex = 0
@@ -2908,7 +2911,7 @@ export function extractMultihopRunTelemetry(
       const reHmac = /\b(?:hmac_sign|hmacSign)\s*\(|['"]crypto\.hmacSign['"]/g
       const reJwt = /\b(?:jwt_sign|jwtSign)\s*\(|['"]crypto\.jwtSign['"]/g
       const reAwait = /\b(?:await_async|awaitAsync)\s*\(|['"]async\.awaitResult['"]/g
-      const reComposite = /\b(?:prove_composite|proveComposite)\s*\(|['"]composite\.verify['"]/g
+      const reComposite = new RegExp(COMPOSITE_PROOF_CALL_RE.source, 'g')
 
       for (const sessionId of sessionIds) {
         const sessionPath = join(sessionsDir, `${sessionId}.sqlite`)
