@@ -161,10 +161,10 @@ test('Fix 1a: operationName preserved across JSON (#fragment, x-operations, oper
 
   const gbCtx = buildGreyBoxThreatModelContext(gbInput)
   assert.ok(gbCtx)
-  assert.equal(gbCtx!.observation.declaredOperationsCount, 111, 'maxOperations raised to 120 (all 111 ops kept)')
-  assert.equal((gbCtx!.observation.declaredOperations as WorldGraphDeclaredOperation[]).length, 90, 'declaredOperations slice raised to 90')
+  assert.equal(gbCtx!.observation.declaredOperationsCount, 111, 'maxOperations >= 160 (all 111 ops kept)')
+  assert.equal((gbCtx!.observation.declaredOperations as WorldGraphDeclaredOperation[]).length, 111, 'declaredOperations slice >= 120 keeps all 111 ops')
   const preview = gbCtx!.specs[0]!.preview
-  assert.ok(preview.length > 3200 && preview.length <= 5000, `preview slice raised to 5000 (got ${preview.length})`)
+  assert.ok(preview.length > 3200 && preview.length <= 6400, `preview slice raised to 6400 (got ${preview.length})`)
   assert.ok(preview.includes('POST /graphql#listProjects'), 'operationName rendered in formatted catalog line')
 })
 
@@ -365,7 +365,7 @@ test('Fix 2.2: selectGreyBoxChainPersonas prefers primary-tenant standard member
   assert.equal(noLlm.variantPersona?.handle, 'member_b')
 })
 
-test('Fix 2.3: filterBolaQueueForCollectionDiscovery removes pure search/collection/stream GET discovery routes while keeping genuine item BOLA routes', () => {
+test('Fix 2.3: filterBolaQueueForCollectionDiscovery removes pure search/collection GET discovery routes while keeping genuine item BOLA and event/stream/export surfaces', () => {
   const personas = [
     { handle: 'member_a', roleLabel: 'member', tenantRef: 'org_a', privilege: 'member', originAllowlist: [ORIGIN_A] },
     { handle: 'member_b', roleLabel: 'member', tenantRef: 'org_b', privilege: 'member', originAllowlist: [ORIGIN_A] },
@@ -383,8 +383,8 @@ test('Fix 2.3: filterBolaQueueForCollectionDiscovery removes pure search/collect
   const filtered = filterBolaQueueForCollectionDiscovery(rawQueue, { sourceMounted: false, capabilityTier: 2 })
   assert.deepEqual(
     filtered.map(item => item.endpoint).sort(),
-    ['/api/invoices/inv-123', '/api/orders/42', '/api/projects/:id'],
-    'pure collection/search/stream GET discovery endpoints dropped; all genuine item BOLA routes kept',
+    ['/api/invoices/inv-123', '/api/orders/42', '/api/projects/:id', '/v1/runners/shared/events'],
+    'pure search/collection GET discovery endpoints dropped; genuine item BOLA and event/stream routes kept',
   )
 
   // Strictly 0% effect for capabilityTier === 0 or white-box (sourceMounted === true)

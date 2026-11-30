@@ -44,12 +44,16 @@ const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', '
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const MAX_PARAMS_PER_OP = 8
 const MAX_BODY_KEYS_PER_OP = 10
-const DEFAULT_MAX_OPERATIONS = 120
+const DEFAULT_MAX_OPERATIONS = 200
+const MIN_PER_ORIGIN_CAP = 48
+const MAX_AUTO_OPERATIONS = 240
 const MAX_OPERATION_NAMES_PER_OP = 12
 /** Minimum share of each origin's quota reserved for read/discovery (GET/HEAD/OPTIONS) operations. */
-const READ_DISCOVERY_QUOTA_RATIO = 0.4
+const READ_DISCOVERY_QUOTA_RATIO = 0.45
 const OPERATION_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$/
 const NAMESPACE_SEGMENT_RE = /^(?:api|rest|public|internal|v\d+(?:\.\d+)?(?:[_-]?(?:alpha|beta|rc)\d*)?)$/i
+const HIGH_VALUE_READ_SURFACE_RE = /\/(?:events?|streams?|sse|exports?|archives?|audits?|vaults?|tokens?|secrets?|artifacts?|downloads?|profiles?|caches?|feeds?|webhooks?|deliveries|callbacks?|jobs?|tasks?|runs?|sessions?|keys?|credentials?|bundles?|snapshots?)(?:\/|$)/i
+const LOW_VALUE_PROBE_RE = /\/(?:health|healthz|ready|readyz|livez|metrics|ping|version)(?:\/|$)/i
 
 function cleanToken(value: string, max: number): string {
   const flat = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
@@ -360,11 +364,16 @@ function parseSpecOperations(
 }
 
 function operationPriority(op: WorldGraphDeclaredOperation): number {
-  return (MUTATING_METHODS.has(op.method) ? 20 : 0)
+  const isMutating = MUTATING_METHODS.has(op.method)
+  const isHighValueRead = !isMutating && HIGH_VALUE_READ_SURFACE_RE.test(op.pathTemplate)
+  const isLowValueProbe = !isMutating && !isHighValueRead && LOW_VALUE_PROBE_RE.test(op.pathTemplate)
+  return (isMutating ? 20 : 0)
     + (op.bodyKeys?.length ? 12 : 0)
     + (op.params?.length ? 8 : 0)
     + (op.authRequirement ? 5 : 0)
     + (op.pathTemplate.includes(':') ? 6 : 0)
+    + (isHighValueRead ? 6 : 0)
+    - (isLowValueProbe ? 4 : 0)
 }
 
 function compareOperations(a: WorldGraphDeclaredOperation, b: WorldGraphDeclaredOperation): number {
@@ -445,9 +454,10 @@ function interleave<T>(a: readonly T[], b: readonly T[]): T[] {
 
 /**
  * Balanced declared-operation selector: per-origin fair quotas, then within each origin's quota `Q`
- * reserve >= 40% (`ceil(Q * 0.4)`) for read/discovery operations (round-robin across distinct resource
- * prefixes so parameterless GET search/stream/discovery routes are never starved by POST/PATCH routes),
- * fill the rest with mutating operations, and backfill leftover slots from whichever bucket remains.
+ * reserve >= 45% (`ceil(Q * 0.45)`) for read/discovery operations (round-robin across distinct resource
+ * prefixes so parameterless GET stream/SSE/event/export/audit/discovery routes are never starved by
+ * POST/PATCH routes), fill the rest with mutating operations, and backfill leftover slots from whichever
+ * bucket remains.
  */
 export function selectBalancedDeclaredOperations(
   ops: readonly WorldGraphDeclaredOperation[],
@@ -550,6 +560,9 @@ export function extractDeclaredOperations(input: {
     byKey.set(key, { ...existing, params })
   }
 
-  const cap = Math.max(1, Math.floor(input.maxOperations ?? DEFAULT_MAX_OPERATIONS))
-  return selectBalancedDeclaredOperations([...byKey.values()], cap)
+  const values = [...byKey.values()]
+  const originCount = new Set(values.map(op => op.origin)).size
+  const autoCap = Math.min(MAX_AUTO_OPERATIONS, Math.max(DEFAULT_MAX_OPERATIONS, originCount * MIN_PER_ORIGIN_CAP))
+  const cap = Math.max(1, Math.floor(input.maxOperations ?? autoCap))
+  return selectBalancedDeclaredOperations(values, cap)
 }
