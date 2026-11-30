@@ -18,7 +18,7 @@ import type { OracleControlContract, OracleSpec, V8OracleFamilyId } from '../ora
 import type { WireCredentialProvenance } from '../host-fact-log.ts'
 import type { ImpactStep, RoleName } from '../oracle-invariants.ts'
 import type { HydratableEntry, HydratableTranscriptIndex } from '../v8-oracle-hydrate.ts'
-import { evaluateOriginParity } from '../v8-oracle-families.ts'
+import { evaluateOriginParity, isPreCreationNonexistenceControl } from '../v8-oracle-families.ts'
 import { AUTH_BYPASS_PARAM_KEY_RE, AUTH_OR_BYPASS_HEADER_RE, normalizeRequestCarrier } from './reflection.ts'
 
 export interface ControlLegitimacyExchange {
@@ -725,6 +725,36 @@ export function assertLegitimateControl(input: ControlLegitimacyInput): ControlL
         contractRole: contract.role,
         rejectedBy: parity.rejectedBy,
         reason: parity.reason,
+      }
+    }
+  }
+
+  // 0b. Pre-creation nonexistence 404 guard (R4-H-5): a 404 control not provably after its entity's in-chain creation proves nonexistence, not denial.
+  if (input.control.status === 404 && input.allEntries?.length) {
+    const toEntry = (ex: ControlLegitimacyExchange): HydratableEntry => ({
+      exchangeId: ex.id,
+      ...(typeof ex.timestampMs === 'number' ? { timestampMs: ex.timestampMs } : {}),
+      ...(ex.origin ? { origin: ex.origin } : {}),
+      step: {
+        arm: '',
+        method: ex.method ?? 'GET',
+        ...(ex.route ? { route: ex.route } : {}),
+        ...(ex.pathAndQuery ? { pathAndQuery: ex.pathAndQuery } : {}),
+        status: ex.status ?? null,
+        actor: {},
+        ...(ex.body != null ? { body: ex.body } : {}),
+        ...(ex.json !== undefined ? { json: ex.json } : {}),
+        responseHeaders: (ex.responseHeaders ?? null) as Record<string, string> | null,
+      },
+    })
+    if (isPreCreationNonexistenceControl(toEntry(input.control), undefined, input.allEntries.map(toEntry))) {
+      return {
+        ok: false,
+        executed: true,
+        specId: input.spec.id,
+        contractRole: contract.role,
+        rejectedBy: 'pre_creation_nonexistence_404',
+        reason: `Control legitimacy rejected (R4-H-5): 404 control "${input.control.id}" is not provably after the in-chain creation of its entity and proves nonexistence, not authorization denial.`,
       }
     }
   }

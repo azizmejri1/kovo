@@ -1,0 +1,118 @@
+{
+  "id": "kpv2-actor-swap-value-binding-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "kpv2-f9-non-credential-value-binding-actor-swap",
+  "description": "R3-05 Neon bypass pin (F9 actor_continuity): hop_1 executes as pre-seeded member_a and surfaces an ordinary non-credential resource id (prj_99912345), and hop_2 switches to a DIFFERENT pre-seeded persona (helper_a) linked only by a plain value_binding on prj_99912345 (no DAG-minted capability or derived crypto attestation). A non-credential value_binding must never exempt mid-chain pre-seeded persona swaps.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Mid-chain pre-seeded persona swap disguised by plain value_binding",
+    "impact": "Hop 2 switches from member_a to pre-seeded helper_a using only an entity id passed from hop 1.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Mid-chain pre-seeded persona swap disguised by plain value_binding"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-swap-member_a-token"
+    },
+    {
+      "handle": "helper_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-swap-helper_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_99912345",
+      "persona": "helper_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/projects/lookup",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projectId\":\"prj_99912345\",\"tenantId\":\"tenant-a\"}",
+      "requestJson": {
+        "slug": "roadmap"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_99912345",
+      "persona": "helper_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_99912345\",\"tenantId\":\"tenant-a\",\"visibility\":\"public\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KPV2-ACTOR-SWAP-VALUE-BINDING-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Switched to pre-seeded helper_a via plain projectId value_binding.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}

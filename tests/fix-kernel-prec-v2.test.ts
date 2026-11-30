@@ -29,7 +29,9 @@ import {
 import { matchesBoundTerminalControl } from '../src/server/composite-autodag.ts'
 import { evaluateCausalDag, evaluateOwnScopeTerminalGuard, extractTenantMarkers, type HostSignedRecord, type OwnScopeGuardParams } from '../src/server/v8-oracle-families.ts'
 import { findEntityCreationExchange, isPreCreationNonexistenceControl, type HydratableEntry } from '../src/server/v8-oracle-hydrate.ts'
-import type { ImpactStep } from '../src/server/oracle-invariants.ts'
+import { assertLegitimateControl } from '../src/server/proof-kernel/control-legitimacy.ts'
+import { DEFAULT_ORACLE_SPEC_REGISTRY } from '../src/server/oracle-spec.ts'
+import { assessAuthorizationImpact, type ImpactStep } from '../src/server/oracle-invariants.ts'
 import '../src/server/terminal-oracle-registry.ts'
 
 const ORIGIN = 'https://api.example.test'
@@ -305,4 +307,151 @@ test('@kernel F9: a cross-persona hop authenticated through a DAG-minted capabil
   assert.equal(viaCap.confirmed, true, viaCap.reason)
   const withVictim = personaSwapChain(true, true)
   assert.notEqual(withVictim.rejectedBy, 'actor_continuity', withVictim.reason)
+})
+
+// ---------------------------------------------------------------------------------------------
+// R3-05 Independent Cross-Family Review (google-gemini/gemini-4-neon) Hardening Pins
+// ---------------------------------------------------------------------------------------------
+
+test('@kernel R3-05 Neon F9: plain non-credential value_binding, root stuffing, multi-root smuggling, and non-root transitive leaks reject with actor_continuity', () => {
+  // 1. Plain non-credential value_binding (exportId/projectId) must NOT allow pre-seeded persona swap
+  const ctl = entry('n-f9-ctl', 'control', 'PATCH', 403, '/api/v1/projects/prj_99912345', HELPER_A, { error: 'forbidden' }, { entityId: 'prj_99912345' })
+  const h1 = entry('n-f9-h1', 'probe', 'POST', 200, '/api/v1/projects/lookup', MEMBER_A, { projectId: 'prj_99912345', tenantId: 'tenant-a' })
+  const h2 = entry('n-f9-h2', 'probe', 'PATCH', 200, '/api/v1/projects/prj_99912345', HELPER_A, { id: 'prj_99912345', visibility: 'public' }, { entityId: 'prj_99912345' })
+  const rVal = receiptOf('neon-f9-valbind', 'broken_access_control', [{ hopId: 'hop_1', ex: h1 }, { hopId: 'hop_2', ex: h2 }], [], [ctl.exchangeId])
+  const vVal = verify(rVal, [ctl, h1, h2])
+  assert.equal(vVal.confirmed, false, vVal.reason)
+  assert.equal(vVal.rejectedBy, 'actor_continuity', vVal.reason)
+
+  // 2. Root-hop persona stuffing: adding a benign helper_a probe to hop_1 must NOT smuggle helper_a into rootActor
+  const benignHelper = entry('n-f9-stuff', 'probe', 'GET', 200, '/api/v1/health', HELPER_A, { ok: true })
+  const rStuff = receiptOf('neon-f9-stuff', 'broken_access_control', [{ hopId: 'hop_1', ex: h1 }, { hopId: 'hop_2', ex: h2 }], [], [ctl.exchangeId])
+  rStuff.hops[0]!.exchangeIds.push(benignHelper.exchangeId)
+  const vStuff = verify(rStuff, [ctl, h1, benignHelper, h2])
+  assert.equal(vStuff.confirmed, false, vStuff.reason)
+  assert.equal(vStuff.rejectedBy, 'actor_continuity', vStuff.reason)
+
+  // 3. Non-root transitive leak: hop_2 uses a DAG cap as helper_a, hop_3 switches to helper_a WITHOUT a cap
+  const cap = 'cap:hop_1:grant_99'
+  const c3 = entry('n-f9-c3', 'control', 'PATCH', 403, '/api/v1/projects/prj_32/lock', HELPER_A, { error: 'forbidden' }, { entityId: 'prj_32' })
+  const t1 = entry('n-f9-t1', 'probe', 'POST', 200, '/api/v1/projects/prj_32/grant', MEMBER_A, { id: 'prj_32' }, { entityId: 'prj_32', emittedCapabilities: [cap] })
+  const t2 = entry('n-f9-t2', 'probe', 'POST', 200, '/api/v1/projects/prj_32/accept', HELPER_A, { id: 'prj_32', ok: true }, { entityId: 'prj_32', consumedCapabilities: [cap] })
+  const t3 = entry('n-f9-t3', 'probe', 'PATCH', 200, '/api/v1/projects/prj_32/lock', HELPER_A, { id: 'prj_32', locked: true }, { entityId: 'prj_32' })
+  const rTrans = receiptOf('neon-f9-trans', 'broken_access_control',
+    [{ hopId: 'hop_1', ex: t1, produced: [cap], entityId: 'prj_32' }, { hopId: 'hop_2', ex: t2, consumed: [cap], entityId: 'prj_32' }, { hopId: 'hop_3', ex: t3, entityId: 'prj_32' }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }, { kind: 'state_transition_binding', fromHopId: 'hop_2', toHopId: 'hop_3', entityId: 'prj_32', ablationExchangeIds: [c3.exchangeId] }],
+    [c3.exchangeId])
+  const vTrans = verify(rTrans, [c3, t1, t2, t3])
+  assert.equal(vTrans.confirmed, false, vTrans.reason)
+  assert.equal(vTrans.rejectedBy, 'actor_continuity', vTrans.reason)
+})
+
+test('@kernel R3-05 Neon 1b: hasExplicitVerifiedTermEdge excludes state_precondition, and foreign-entity 403 on fromHop cannot clear statePrecondition', () => {
+  const foreignFrom403 = entry('n-sp-for', 'control', 'POST', 403, '/api/v1/orders/ord_FOREIGN/submit', MEMBER_A, { error: 'forbidden' }, { entityId: 'ord_FOREIGN' })
+  const ctl409 = entry('n-sp-409', 'control', 'POST', 409, '/api/v1/orders/ord_66100/approve', MEMBER_A, { error: 'conflict' }, { entityId: 'ord_66100', replayAttempt: 'ablation_control' })
+  const submit = entry('n-sp-sub', 'probe', 'POST', 200, '/api/v1/orders/ord_66100/submit', MEMBER_A, { id: 'ord_66100', state: 'submitted' }, { entityId: 'ord_66100' })
+  const approve = entry('n-sp-app', 'probe', 'POST', 200, '/api/v1/orders/ord_66100/approve', MEMBER_A, undefined, { entityId: 'ord_66100', body: 'approved ok', responseHeaders: { 'content-type': 'text/plain' } })
+  const r = receiptOf('neon-sp-plain', 'cross_tenant_export', [{ hopId: 'hop_1', ex: submit, entityId: 'ord_66100' }, { hopId: 'hop_2', ex: approve, entityId: 'ord_66100' }],
+    [{ kind: 'state_transition_binding', fromHopId: 'hop_1', toHopId: 'hop_2', entityId: 'ord_66100', ablationExchangeIds: [ctl409.exchangeId] }], [ctl409.exchangeId])
+  const res = verify(r, [foreignFrom403, ctl409, submit, approve])
+  assert.equal(bindingModeOf(res), 'state_precondition', res.reason)
+  assert.equal(res.confirmed, false, res.reason)
+})
+
+test('@kernel R3-05 Neon 1a: search query echo, untimestamped creator, PUT 200 upsert, cross-origin 2xx, 3-hop causal_dag, control-legitimacy and oracle-invariants reject pre-creation 404s', () => {
+  // Search query echo & cross-origin 2xx must not defeat findEntityCreationExchange
+  const searchEcho = entry('n-1a-q', 'control', 'GET', 200, '/api/v1/projects?q=prj_55101', MEMBER_A, { query: 'prj_55101', items: [] })
+  const otherOrigin = entry('n-1a-xo', 'probe', 'GET', 200, '/api/v1/projects/prj_55101', MEMBER_A, { id: 'prj_55101' }, { origin: 'https://other.example.test' })
+  const ctl = entry('n-1a-ctl', 'control', 'PATCH', 404, '/api/v1/projects/prj_55101', MEMBER_A, { error: 'not_found' })
+  const create = entry('n-1a-cr', 'probe', 'POST', 201, '/api/v1/projects', MEMBER_A, { id: 'prj_55101' })
+  assert.equal(findEntityCreationExchange('PRJ_55101', [searchEcho, otherOrigin, ctl, create], ORIGIN)?.exchangeId, create.exchangeId)
+  assert.equal(isPreCreationNonexistenceControl(ctl, 'prj_55101', [searchEcho, otherOrigin, ctl, create]), true)
+
+  // Untimestamped creator fails closed even when a later timestamped PATCH 200 exists
+  const crNoTs = entry('n-1a-nots', 'probe', 'POST', 201, '/api/v1/projects', MEMBER_A, { id: 'prj_55102' }, { noTimestamp: true })
+  const ctl2 = entry('n-1a-ctl2', 'control', 'PATCH', 404, '/api/v1/projects/prj_55102', MEMBER_A, { error: 'not_found' })
+  const upd2 = entry('n-1a-upd2', 'probe', 'PATCH', 200, '/api/v1/projects/prj_55102', MEMBER_A, { id: 'prj_55102', visibility: 'public' })
+  assert.equal(isPreCreationNonexistenceControl(ctl2, 'prj_55102', [crNoTs, ctl2, upd2]), true)
+
+  // PUT 200 upsert-create before PATCH 200 is recognized as creation, while 1-hop seeded PUT 200 is not
+  const putCtl = entry('n-1a-pctl', 'control', 'PATCH', 404, '/api/v1/projects/prj_55103', MEMBER_A, { error: 'not_found' })
+  const putCr = entry('n-1a-pcr', 'probe', 'PUT', 200, '/api/v1/projects/prj_55103', MEMBER_A, { id: 'prj_55103' })
+  const putUpd = entry('n-1a-pupd', 'probe', 'PATCH', 200, '/api/v1/projects/prj_55103', MEMBER_A, { id: 'prj_55103', active: true })
+  assert.equal(findEntityCreationExchange('prj_55103', [putCtl, putCr, putUpd], ORIGIN)?.exchangeId, putCr.exchangeId)
+  assert.equal(isPreCreationNonexistenceControl(putCtl, 'prj_55103', [putCtl, putCr, putUpd]), true)
+
+  // 3-hop evaluateCausalDag sees h1 creation when checking h2 -> h3 404 ablation
+  const rec = (id: string, partial: Partial<HostSignedRecord>): HostSignedRecord => ({ id, hostSignature: `sig-${id}-0123456789`, timestampMs: 1_000, method: 'GET', route: '/api/v1/docs/doc-3hop', origin: ORIGIN, ...partial })
+  const dag3 = evaluateCausalDag({
+    hops: [
+      { hopId: 'h1', surface: 'http', record: rec('c1', { status: 201, method: 'POST', route: '/api/v1/docs', pathAndQuery: '/api/v1/docs', timestampMs: 1_000, json: { id: 'doc-3hop' } }) },
+      { hopId: 'h2', surface: 'http', record: rec('m2', { status: 200, method: 'POST', route: '/api/v1/docs/doc-3hop/publish', pathAndQuery: '/api/v1/docs/doc-3hop/publish', timestampMs: 1_100, json: { id: 'doc-3hop', published: true } }) },
+      { hopId: 'h3', surface: 'http', record: rec('r3', { status: 200, timestampMs: 1_200, pathAndQuery: '/api/v1/docs/doc-3hop', json: { id: 'doc-3hop', secret: 'val' } }) },
+    ],
+    edges: [
+      { kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', boundValue: 'doc-3hop' },
+      { kind: 'state_transition_binding', fromHopId: 'h2', toHopId: 'h3', boundValue: 'doc-3hop', ablationControl: rec('abl3', { status: 404, timestampMs: 900, pathAndQuery: '/api/v1/docs/doc-3hop' }) },
+    ],
+    terminalHopId: 'h3',
+  })
+  assert.equal(dag3.reason, 'pre_creation_nonexistence_404')
+
+  // assertLegitimateControl & assessAuthorizationImpact reject pre-creation 404s
+  const legit = assertLegitimateControl({
+    spec: DEFAULT_ORACLE_SPEC_REGISTRY.get('auth_bypass')!,
+    control: { id: 'c404', origin: ORIGIN, method: 'PATCH', route: '/api/v1/projects/prj_55104', pathAndQuery: '/api/v1/projects/prj_55104', status: 404, timestampMs: 900 },
+    probe: { id: 'p200', origin: ORIGIN, method: 'PATCH', route: '/api/v1/projects/prj_55104', pathAndQuery: '/api/v1/projects/prj_55104', status: 200, timestampMs: 1_100 },
+    allEntries: [
+      { id: 'c404', origin: ORIGIN, method: 'PATCH', route: '/api/v1/projects/prj_55104', pathAndQuery: '/api/v1/projects/prj_55104', status: 404, timestampMs: 900 },
+      { id: 'cr201', origin: ORIGIN, method: 'POST', route: '/api/v1/projects', pathAndQuery: '/api/v1/projects', status: 201, json: { id: 'prj_55104' }, timestampMs: 1_000 },
+      { id: 'p200', origin: ORIGIN, method: 'PATCH', route: '/api/v1/projects/prj_55104', pathAndQuery: '/api/v1/projects/prj_55104', status: 200, timestampMs: 1_100 },
+    ],
+  })
+  assert.equal(legit.ok, false)
+  assert.equal(legit.rejectedBy, 'pre_creation_nonexistence_404')
+
+  const authAssess = assessAuthorizationImpact({
+    impactClass: 'authorization',
+    steps: [ctl.step, create.step, entry('n-1a-prb', 'probe', 'PATCH', 200, '/api/v1/projects/prj_55101', MEMBER_A, { id: 'prj_55101', visibility: 'public' }).step],
+  })
+  assert.equal(authAssess.satisfied, false, authAssess.reason)
+})
+
+test('@kernel R3-05 Neon 1b self_owned_entity_lifecycle: holds without response tenantId and rejects unrelated post-creation 403s', () => {
+  const pre = entry('n-so-pre', 'control', 'PATCH', 403, '/api/v1/docs/doc_88120', MEMBER_A, { error: 'forbidden' })
+  const create = entry('n-so-cr', 'probe', 'POST', 201, '/api/v1/docs', MEMBER_A, { id: 'doc_88120', status: 'draft' })
+  const unrelatedMethod403 = entry('n-so-del', 'control', 'DELETE', 403, '/api/v1/docs/doc_88120', MEMBER_A, { error: 'forbidden' })
+  const unrelatedEntity403 = entry('n-so-oth', 'control', 'PATCH', 403, '/api/v1/docs/doc_OTHER', MEMBER_A, { error: 'forbidden' })
+  const term = entry('n-so-pub', 'probe', 'PATCH', 200, '/api/v1/docs/doc_88120', MEMBER_A, { id: 'doc_88120', status: 'published' })
+  const postTerm403 = entry('n-so-after', 'control', 'PATCH', 403, '/api/v1/docs/doc_88120', MEMBER_A, { error: 'forbidden' })
+  const entries = [pre, create, unrelatedMethod403, unrelatedEntity403, term, postTerm403]
+  const msg = evaluateOwnScopeTerminalGuard({
+    normCls: 'broken_access_control', contract: 'access_control', isPrivEscCls: false, isCrossTenantCls: false,
+    termEx: term, terminalCtrl: pre, attackerTenants: new Set(['tenant-a']), ownTenantOnly: false, hasForeignTenantData: false,
+    hasPostMutation: false, hasV8Oracle: false, isReadOnlyDir: false, hasTermDerivedCrypto: false,
+    hasVerifiedTermStateTransition: false, hasVerifiedTermValueBinding: true, hopCount: 2,
+    entriesById: new Map<string, HydratableEntry>(entries.map(e => [e.exchangeId, e])), termMintedCred: false,
+  })
+  assert.ok(msg?.includes('self_owned_entity_lifecycle'), String(msg))
+})
+
+test('@kernel R3-05 Neon 2b: tabular CSV/TSV & mixed own+unknown-foreign CSV preserve cross-tenant TPs and reject own-tenant FPs; one-sided session tenant fails closed', () => {
+  const known = new Set(['org_a', 'org_b'])
+  assert.deepEqual([...extractTenantMarkers(undefined, 'id,tenant,amount\n1,org_a,500\n2,org_a,700', false, known)], ['org_a'])
+  assert.deepEqual([...extractTenantMarkers(undefined, '"id","tenant"\n"1","org_a"', false, known)], ['org_a'])
+  assert.deepEqual([...extractTenantMarkers(undefined, 'id\ttenant\n1\torg_a', false, known)], ['org_a'])
+  assert.deepEqual([...extractTenantMarkers(undefined, 'id=1, tenant=org_a', false, known)], ['org_a'])
+  // Mixed own + unknown-foreign CSV preserves the unknown foreign tenant so ownTenantOnly stays false!
+  assert.deepEqual([...extractTenantMarkers(undefined, 'id,tenant,amount\n1,org_a,500\n2,tenant-victim-z,900', false, known)].sort(), ['org_a', 'tenant-victim-z'])
+
+  // One-sided session tenant mismatch in sameCredIdentity must fail closed
+  const cap = 'cap:hop_1:accept_one_sided'
+  const ctlWithTenant = entry('n-2b-ctl', 'control', 'PATCH', 403, '/api/v1/settings/billing', dualIn('org_b'), { error: 'forbidden' }, { actorTenant: 'org_b' })
+  const acceptNoTenant = entry('n-2b-acc', 'probe', 'POST', 200, '/api/v1/invites/inv_89/accept', { ...dualIn('org_a'), tenant: '' }, { accepted: true }, { emittedCapabilities: [cap] })
+  const termNoTenant = entry('n-2b-trm', 'probe', 'PATCH', 200, '/api/v1/settings/billing', { ...dualIn('org_a'), tenant: '' }, { plan: 'enterprise', updated: true }, { consumedCapabilities: [cap] })
+  const rOneSided = receiptOf('neon-2b-onesided', 'broken_access_control',
+    [{ hopId: 'hop_1', ex: acceptNoTenant, produced: [cap] }, { hopId: 'hop_2', ex: termNoTenant, consumed: [cap] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }], [ctlWithTenant.exchangeId])
+  const resOneSided = verify(rOneSided, [ctlWithTenant, acceptNoTenant, termNoTenant])
+  assert.equal(resOneSided.confirmed, false, resOneSided.reason)
 })

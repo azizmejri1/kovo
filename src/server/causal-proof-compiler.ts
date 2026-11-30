@@ -21,7 +21,7 @@ import type {
 } from './composite-receipt.ts'
 import { HostFactLog, type HostExchangeFact } from './host-fact-log.ts'
 import { isReadMethod, parseRoleMemberships, ROLE_RANK, routeFamily, stepReadsState } from './oracle-invariants.ts'
-import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, normalizeGuardPath, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
+import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, isPreCreationNonexistenceControl, normalizeGuardPath, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
 import { buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, extractHostTargetMarkers, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
 
 const CAP_HANDLE_RE = /^cap:[A-Za-z0-9._:-]{1,180}$/
@@ -706,11 +706,15 @@ function findMutatingStateTransitionEdge(
 
   const pairHopExIds = new Set([...fromHop.exchangeIds, ...toHop.exchangeIds])
   const toFam = normalizeCompositeTerminalEndpoint(pair.t.pathAndQuery, chosenEid)
+  const ordered = factLog.orderedExchanges()
+  const factAsEntry = (f: Readonly<HostExchangeFact>): HydratableEntry => ({ exchangeId: f.exchangeId, seq: f.seq, timestampMs: f.timestampMs, origin: f.origin, ...(f.entityId ? { entityId: f.entityId } : {}), step: { arm: f.arm ?? '', method: f.method, pathAndQuery: f.pathAndQuery, status: f.status, actor: {}, ...(f.rawResponseBody !== null ? { body: f.rawResponseBody } : {}), responseHeaders: f.responseHeaders as Record<string, string> } })
+  const orderedViews = ordered.map(factAsEntry)
   const isCleanAblation = (ab: Readonly<HostExchangeFact>): boolean => {
     if (pairHopExIds.has(ab.exchangeId) || (!preChainCtrlIds?.has(ab.exchangeId) && allHopExIds.has(ab.exchangeId))) return false
     if (ab.cleanSession !== true) return false
     if (ab.arm !== 'control' && ab.replayAttempt !== 'ablation_control') return false
     if (ab.status == null || !ABLATION_DENIED_STATUSES.has(ab.status) || !originsAgree(ab, pair.t)) return false
+    if (ab.status === 404 && isPreCreationNonexistenceControl(factAsEntry(ab), !factMatchesEntityId(ab, chosenEid) ? ab.entityId : chosenEid, orderedViews, !factMatchesEntityId(ab, chosenEid))) return false
     const abAct = ab.actor?.trim().toLowerCase() ?? ''
     if (abAct.startsWith('cap:') && abAct !== pair.t.actor?.trim().toLowerCase()) return false
     const abLineage = factActorLineage(ab, factLog)
@@ -721,7 +725,6 @@ function findMutatingStateTransitionEdge(
     const sameFam = Boolean(toFam) && normalizeCompositeTerminalEndpoint(ab.pathAndQuery, ab.entityId ?? chosenEid) === toFam
     return logicalEid ? sameFam : (factMatchesEntityId(ab, chosenEid) || sameFam)
   }
-  const ordered = factLog.orderedExchanges()
   const ablation = ordered.find(ab => preChainCtrlIds?.has(ab.exchangeId) && isCleanAblation(ab))
     ?? ordered.find(ab => ab.replayAttempt === 'ablation_control' && isCleanAblation(ab))
     ?? ordered.find(isCleanAblation)

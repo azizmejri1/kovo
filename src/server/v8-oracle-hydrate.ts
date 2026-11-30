@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 import { parseBodyFromCarrierText, type WireCredentialProvenance } from './host-fact-log.ts'
 import { ROLE_RANK, normalizeRole, parseRoleMemberships, resolvePersonaIdentity, routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
 import type { ProofReceipt } from './proof-receipt.ts'
-import { compareChronoAsc, containsExactTenantToken, deriveRecordAuthzDimension, evaluateJsonPathNumber, extractIssuedSignedUrl, extractTenantMarkers, findNonErrorBatchRecord, hasSignatureCarrier, isJobOrHandleStub, normalizeGuardPath, normalizeTerminalVulnClass, originsAgree, resolveEntityLessReadStateTransition, type HostAuthzDimension, type HostSignedRecord, type V8OracleFamily } from './v8-oracle-families.ts'
+import { compareChronoAsc, containsExactTenantToken, deriveRecordAuthzDimension, evaluateJsonPathNumber, extractIssuedSignedUrl, extractTenantMarkers, findNonErrorBatchRecord, hasSignatureCarrier, isJobOrHandleStub, isPreCreationNonexistenceControl, normalizeGuardPath, normalizeTerminalVulnClass, originsAgree, resolveEntityLessReadStateTransition, type HostAuthzDimension, type HostSignedRecord, type V8OracleFamily } from './v8-oracle-families.ts'
 import { buildTerminalClassContractMap, resolveTerminalContractKind, type OracleTerminalContractKind } from './oracle-spec.ts'
 
 export interface HydratableEntry {
@@ -1507,7 +1507,7 @@ function inferFixedPointStateTransitions<H extends DagHopLike, E extends DagEdge
         const toUsesCap = Boolean(actorOfEntry(pair.t)?.startsWith('cap:') || (pair.t.consumedCapabilities?.length ?? 0) > 0 || (pair.t.cryptoAttestations?.length ?? 0) > 0)
         const toFam = helpers.normRouteFam(pair.t.step.route ?? pair.t.step.pathAndQuery, sharedEid)
         const isCleanAb = (ab: T): boolean => {
-          if (pairExIds.has(ab.exchangeId) || (!preCtrlIds.has(ab.exchangeId) && allHopExIds.has(ab.exchangeId)) || ab.cleanSession !== true || (ab.step.arm !== 'control' && ab.replayAttempt !== 'ablation_control') || typeof ab.step.status !== 'number' || !DAG_ABLATION_DENIED_STATUSES.has(ab.step.status) || !originsAgree(ab, pair.t)) return false
+          if (pairExIds.has(ab.exchangeId) || (!preCtrlIds.has(ab.exchangeId) && allHopExIds.has(ab.exchangeId)) || ab.cleanSession !== true || (ab.step.arm !== 'control' && ab.replayAttempt !== 'ablation_control') || typeof ab.step.status !== 'number' || !DAG_ABLATION_DENIED_STATUSES.has(ab.step.status) || !originsAgree(ab, pair.t) || isPreCreationNonexistenceControl(ab, !entryMatchesEntity(ab, sharedEid) ? ab.entityId : sharedEid, allEntries, !entryMatchesEntity(ab, sharedEid))) return false
           const abRaw = actorOfEntry(ab), toRaw = actorOfEntry(pair.t), toAuth = Boolean(toRaw && !ANON_HANDLE_RE.test(toRaw))
           if (abRaw?.startsWith('cap:') && abRaw !== toRaw && !helpers.isLoginCap(abRaw, capIdx)) return false
           if (!toUsesCap && toAuth && abRaw !== null && !helpers.sameCredIdentity(ab, pair.t, capIdx)) return false
@@ -1547,7 +1547,7 @@ export function diagnoseRejectedTerminalControls<T extends DagEntryLike>(
     else if (st === 401 && termAuthd && anon401) reasons.push('anon_401_for_authd_terminal')
     const ref = onTerm ? termEx : postMutRb, rp = ref ? (ref.step.pathAndQuery ?? ref.step.route ?? '') : ''
     const originOk = Boolean(ref && originsAgree(c, ref)), dot = Boolean(ref && originOk && c.step.method.toUpperCase() === ref.step.method.toUpperCase() && canonicalNonAuthQuery(cp) === canonicalNonAuthQuery(rp) && matchesNormalizedDotSegmentPath(cp, rp))
-    if (ref && !(h.matchesBoundTerminalControl(c, ref) || dot || Boolean(postMutRb && ref !== postMutRb && h.matchesBoundTerminalControl(c, postMutRb)))) reasons.push(!originOk ? 'origin_mismatch' : c.step.method.toUpperCase() !== ref.step.method.toUpperCase() ? `method_mismatch (${c.step.method.toUpperCase()}!=${ref.step.method.toUpperCase()})` : canonicalNonAuthQuery(cp) !== canonicalNonAuthQuery(rp) ? 'query_mismatch' : cleanExactPath(cp) === cleanExactPath(rp) ? 'entity_id_mismatch' : st === 404 ? 'status_404_dynamic_path' : 'sibling_object_unbound')
+    if (ref && !(h.matchesBoundTerminalControl(c, ref) || dot || Boolean(postMutRb && ref !== postMutRb && h.matchesBoundTerminalControl(c, postMutRb)))) reasons.push(!originOk ? 'origin_mismatch' : c.step.method.toUpperCase() !== ref.step.method.toUpperCase() ? `method_mismatch (${c.step.method.toUpperCase()}!=${ref.step.method.toUpperCase()})` : canonicalNonAuthQuery(cp) !== canonicalNonAuthQuery(rp) ? 'query_mismatch' : isPreCreationNonexistenceControl(c, ref.entityId ?? c.entityId, entriesById.values()) ? 'pre_creation_nonexistence_404' : cleanExactPath(cp) === cleanExactPath(rp) ? 'entity_id_mismatch' : st === 404 ? 'status_404_dynamic_path' : 'sibling_object_unbound')
     if (reasons.length > 0) out.push(`${c.exchangeId}: ${reasons.join(', ')}`)
   }
   return out

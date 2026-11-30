@@ -1,0 +1,128 @@
+{
+  "id": "kpv2-precreation-404-search-echo-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "kpv2-pre-creation-404-query-echo-bypass",
+  "description": "R3-05 Neon bypass pin (Fix 1a pre-creation 404 search-echo defeat): a pre-creation GET /api/v1/projects?q=prj_48219 returning 200 {\"items\":[]} must not fool findEntityCreationExchange into treating prj_48219 as a pre-existing seeded entity; the subsequent 404 before POST 201 still proves nonexistence, not denial.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/proof-kernel/control-legitimacy.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Pre-creation 404 preceded by empty search query echo",
+    "impact": "A member searches an uncreated project id before a 404 control and creation hop.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Pre-creation 404 preceded by empty search query echo"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-echo-member_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "search_echo",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/projects?q=prj_48219",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"query\":\"prj_48219\",\"items\":[]}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_48219",
+      "persona": "member_a",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/projects",
+      "persona": "member_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48219\",\"name\":\"roadmap\",\"visibility\":\"private\"}",
+      "requestJson": {
+        "name": "roadmap"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_48219",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48219\",\"name\":\"roadmap\",\"visibility\":\"public\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KPV2-PRECREATION-404-SEARCH-ECHO-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Project visibility changed after empty search and pre-creation 404."
+  }
+}
