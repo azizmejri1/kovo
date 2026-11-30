@@ -322,13 +322,14 @@ export const EARLY_EXIT_MIN_ATTEMPTS = 2
 export const EARLY_EXIT_UNCHANGED_MIN_ATTEMPTS = 3
 export const EARLY_EXIT_MIN_TURNS = 4
 export const EARLY_EXIT_GRACE_TURNS = 2
+/** Chain investigation (authoritative `matchesMultiHopStepSignal` over the prompt's step): downstream 401/403 is pre-chain control evidence, not a hardened dead end. */ function isChainInvestigationPrompt(text?: string): boolean { try { const p = text?.trimStart().startsWith('{') ? JSON.parse(text) as { step?: MultiHopStepMatchInput; multiHopDirectives?: unknown } : null; return Boolean(p && (p.multiHopDirectives || (p.step && matchesMultiHopStepSignal(p.step)))) } catch { return false } }
 
 export type EarlyExitReason = 'hardened_denial' | 'static_no_state_change' | 'hypothesis_refuted' | 'unchanged_response' | 'proof_confirmed'
-export type EarlyExitBlock = 'below_min_turns' | 'insufficient_evidence' | 'anomaly_recorded' | 'spec_pending' | 'repair_in_flight' | 'unresolved_proof_gap' | 'unprobed_assigned_routes'
+export type EarlyExitBlock = 'below_min_turns' | 'insufficient_evidence' | 'anomaly_recorded' | 'spec_pending' | 'repair_in_flight' | 'unresolved_proof_gap' | 'unprobed_assigned_routes' | 'chain_prerequisites_pending'
 export type EarlyExitDecision = { eligible: false; blockedBy: EarlyExitBlock } | { eligible: true; reason: EarlyExitReason; evidenceCount: number }
 export interface EarlyExitInput {
   evidence: RouteObservationSnapshot; turnsUsed: number; maxTurns: number; minTurns?: number
-  specPending?: boolean; repairInFlight?: boolean; unresolvedProofGap?: boolean; unprobedAssignedRoutes?: boolean; proofConfirmed?: boolean
+  specPending?: boolean; repairInFlight?: boolean; unresolvedProofGap?: boolean; unprobedAssignedRoutes?: boolean; proofConfirmed?: boolean; assignmentText?: string
 }
 
 /**
@@ -355,7 +356,7 @@ export function earlyExitEligible(input: EarlyExitInput): EarlyExitDecision {
   const consistentDenial = evidence.statuses.length >= EARLY_EXIT_MIN_ATTEMPTS &&
     evidence.statuses.every(status => EARLY_EXIT_HARDENED_STATUSES.has(status)) &&
     evidence.stateChangeAttempts === 0
-  if (consistentDenial) return { eligible: true, reason: 'hardened_denial', evidenceCount: evidence.attempts }
+  if (consistentDenial) return isChainInvestigationPrompt(input.assignmentText) ? { eligible: false, blockedBy: 'chain_prerequisites_pending' } : { eligible: true, reason: 'hardened_denial', evidenceCount: evidence.attempts }
   if (evidence.staticCatchAll && evidence.stateChangeAttempts === 0) {
     return { eligible: true, reason: 'static_no_state_change', evidenceCount: evidence.attempts }
   }
@@ -2175,7 +2176,7 @@ export function workerInvestigationPrompt(input: {
     task: 'defensive chain investigation',
     ...(specialistConfig ? { specialistProfile: specialistConfig.id, specialistFocus: specialistConfig.focusPrompt } : {}),
     explorationGuardrails: {
-      lowPrivFirst: 'Start as a single-tenant lowest-privilege persona first (attacker ONLY; never victim/owner/admin shortcuts — negative control only with { arm: "control" }). Never use multi-tenant/dual-member personas for generic search/index/listing probes when single-tenant personas exist (reserve them for explicit cross-tenant pivot hypotheses).',
+      lowPrivFirst: 'Start as a single-tenant lowest-privilege persona first (attacker ONLY; never victim/owner/admin shortcuts — negative control only with { arm: "control" }). Never use multi-tenant/dual-member or secondary/peer-tenant personas for generic search/index/listing/query/filter probes of primary-tenant or anonymous flows (reserve them for explicit cross-tenant pivot hypotheses).',
       ...(!isMultiHopStep ? { pushToTerminalImpact: 'Confirm real unauthorized or persisted terminal impact on terminalHopId rather than stopping at intermediate handles or own-scope reads.' } : {}),
       closureEvidence: 'For authz/workflow/business-logic/chain/race (>=2 personas or multi-step), never mark "ruled_out"/"no_issue_found" from a single 403/404 probe without /repos file:line or >=2 personas/steps; else run the missing check or record "needs_follow_up".',
     },

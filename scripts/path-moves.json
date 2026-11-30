@@ -78,7 +78,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "f3075379fd755008343edb22bd9f956459b1e93743098c842d92f42b0dfc3207"
+      "astFingerprint": "a839d827f496c68cb481d7e455256b2d3efcb65d9f3e38dec263c3b9a935d42e"
     },
     {
       "from": "src/server/subdomain-discovery.ts",

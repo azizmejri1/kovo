@@ -13,7 +13,7 @@ import { providerOptionsFor } from './provider-runtime-policy.ts'
 import { providerPool, type UsageCallback } from './runtime/llm/provider.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from './persona-privilege.ts'
 import {
-  serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
+  rankCapabilitiesForPlanner, serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
 } from './discovery/graph/world-graph.ts'
 
 const DEFAULT_MAX_NEW_STEPS = 8
@@ -48,6 +48,10 @@ export interface LlmPlannerDecision {
   snapshotBytes: number
   rawLength: number
   rawPreview: string
+  /** True when the provider call was skipped: the planner already returned zero steps at this unchanged evidence watermark. */
+  suppressed?: boolean
+  /** Monotonic evidence watermark observed for this LLM round (absent on the `--no-llm` floor). */
+  evidence?: PlannerEvidenceObservation
 }
 
 export interface PlanWithWorldGraphInput {
@@ -130,6 +134,7 @@ export function isMultiTenantTenancy(tenancy: readonly PersonaTenancy[]): boolea
 
 const MULTI_TENANT_PLANNER_GUIDANCE = [
   'Multi-tenant authorization boundary verification: personaTenancy lists each approved persona\'s rolesByTenant (role labels only, no credentials). A persona holding roles in several tenants may need a tenant-scoped session (re-authenticate or switch session with the explicit tenant selector/parameter the app exposes) before a control-vs-variant replay; do not assume the default-tenant session is the right scope, and do not silently substitute a different persona. Name the intended persona + tenant scope for each actor in the hypothesis.',
+  'Persona scope: generic investigation steps that do not explicitly target a cross-tenant / peer-tenant resource must name only attacker-side personas (primary-tenant single-tenant low-privilege or anonymous); never route search, query, listing, or filter probes of primary-tenant or anonymous flows through a secondary/peer-tenant or multi-tenant persona.',
   'Capability scoping: when an earlier verified hop leaks or mints a service/runner/machine token that the worker sealed via ctx.seal_capability, downstream privileged operations on sibling endpoints may expect that sealed capability as the Authorization Bearer credential (or a service-specific header) rather than the original user session; plan the next hop to present the sealed capability handle and verify the boundary with control (user session) vs. variant (sealed capability).',
 ]
 
@@ -285,7 +290,7 @@ export function compactWorldGraphForRetry(snapshot: WorldGraphSnapshot): WorldGr
     ...(c.nextHop ? { nextHop: sanitizePlannerText(c.nextHop) } : {}),
   }))
   const declaredOperations = (snapshot.declaredOperations ?? []).slice(0, 40)
-  const capabilities = (snapshot.capabilities ?? []).slice(0, 20)
+  const capabilities = rankCapabilitiesForPlanner(snapshot.capabilities ?? [], { limit: 20 })
   const edges = snapshot.edges.slice(0, 24)
   const codeRoutes = snapshot.codeRoutes.slice(0, 24)
   const byteBudget = Math.min(COMPACT_RETRY_BYTE_BUDGET, snapshot.truncation?.byteBudget ?? SNAPSHOT_BYTE_BUDGET)
@@ -313,8 +318,143 @@ function selectRetryPoolAfter400(pool: readonly ResolvedModelProfile[], failedPr
   return otherHealthy.length > 0 ? otherHealthy : [...pool]
 }
 
+// ---------------------------------------------------------------------------
+// Evidence watermark: suppress redundant zero-step LLM rounds, wake on new evidence
+// ---------------------------------------------------------------------------
+
+const WATERMARK_RUN_CAP = 64
+const WATERMARK_KEY_CAP = 4096
+const EVIDENCE_DELTA_CAPABILITY_CAP = 6
+
+/** New evidence since the previous LLM planner round (credential-free labels only). */
+export interface PlannerEvidenceDelta {
+  newCapabilities: Array<{ kind: string; surface: string; origin: string; endpoint?: string }>
+  newLedgerHops: number; maxVerifiedHop: number; hopAdvanced: boolean; newAnomalies: number; newConfirmed: number
+}
+export interface PlannerEvidenceObservation {
+  /** Monotonic per-run revision; bumps only when strictly new evidence appears. */
+  revision: number
+  /** Evidence advanced since the previous round: the stall counter was reset and the planner woken. */
+  wake: boolean
+  /** Consecutive zero-step LLM rounds (including suppressed ones) at the current revision. */
+  consecutiveEmptyRounds: number
+  delta: PlannerEvidenceDelta | null
+}
+
+interface WatermarkState {
+  revision: number; seenCaps: Set<string>; seenEdges: Set<string>; seenAnomalies: Set<string>
+  maxVerifiedHop: number; confirmed: number; emptyAtRevision: number | null; lastDone: boolean; consecutiveEmpty: number
+  /** Wake delta whose LLM round failed (provider/parse); replayed on the next round so it is never lost. */
+  pendingDelta: PlannerEvidenceDelta | null
+}
+
+const plannerWatermarks = new Map<string, WatermarkState>()
+
+function boundedAdd(set: Set<string>, key: string): void {
+  set.add(key)
+  if (set.size > WATERMARK_KEY_CAP) set.delete(set.values().next().value as string)
+}
+
+/** Non-opaque capability (any kind but plain leaked IDs) keyed by its credential-free canonical shape. */
+function snapshotEvidenceKeys(snapshot: WorldGraphSnapshot) {
+  const caps = (snapshot.capabilities ?? []).filter(c => c.kind !== 'opaque_object_ref')
+    .map(c => ({ key: [c.kind, c.tenantScope, c.serviceOrigin, c.surface, c.endpoint ?? ''].join('|'), cap: c }))
+  const edges = snapshot.edges.filter(e => e.source === 'capability_ledger').map(e => e.id)
+  const anomalies = [
+    ...snapshot.facts.filter(f => f.lead && !f.confirmed).map(f => `fact:${f.id}`),
+    ...snapshot.groups.filter(g => g.authAsymmetric && !g.confirmed).map(g => `group:${g.origin}|${g.prefix}`),
+  ]
+  const confirmed = snapshot.facts.filter(f => f.confirmed).length + snapshot.groups.filter(g => g.confirmed).length
+  const maxVerifiedHop = Math.max(0, ...(snapshot.openChains ?? []).map(c => c.maxVerifiedHop))
+  return { caps, edges, anomalies, confirmed, maxVerifiedHop }
+}
+
+/**
+ * Fold one World Graph snapshot into the run's monotonic evidence watermark. The first observation is the
+ * baseline (never a wake). Later rounds bump `revision` only for strictly new non-opaque capabilities,
+ * capability-ledger hop edges, max verified hop depth, lead anomalies, or confirmed findings; evictions from
+ * the bounded snapshot never count as progress. A bump resets the zero-step stall counter (`wake`).
+ */
+export function observePlannerEvidence(runId: string, snapshot: WorldGraphSnapshot): PlannerEvidenceObservation {
+  const keys = snapshotEvidenceKeys(snapshot)
+  const prior = plannerWatermarks.get(runId)
+  if (prior) plannerWatermarks.delete(runId)
+  const state: WatermarkState = prior ?? {
+    revision: 0, seenCaps: new Set(), seenEdges: new Set(), seenAnomalies: new Set(), maxVerifiedHop: 0, confirmed: 0,
+    emptyAtRevision: null, lastDone: false, consecutiveEmpty: 0, pendingDelta: null,
+  }
+  plannerWatermarks.set(runId, state)
+  if (plannerWatermarks.size > WATERMARK_RUN_CAP) plannerWatermarks.delete(plannerWatermarks.keys().next().value as string)
+  const newCaps = keys.caps.filter(c => !state.seenCaps.has(c.key))
+  const newEdges = keys.edges.filter(id => !state.seenEdges.has(id))
+  const newAnomalies = keys.anomalies.filter(k => !state.seenAnomalies.has(k))
+  const hopAdvanced = keys.maxVerifiedHop > state.maxVerifiedHop
+  const newConfirmed = Math.max(0, keys.confirmed - state.confirmed)
+  for (const c of newCaps) boundedAdd(state.seenCaps, c.key)
+  for (const id of newEdges) boundedAdd(state.seenEdges, id)
+  for (const k of newAnomalies) boundedAdd(state.seenAnomalies, k)
+  state.maxVerifiedHop = Math.max(state.maxVerifiedHop, keys.maxVerifiedHop)
+  state.confirmed = Math.max(state.confirmed, keys.confirmed)
+  const advanced = Boolean(prior) && (newCaps.length > 0 || newEdges.length > 0 || hopAdvanced || newAnomalies.length > 0 || newConfirmed > 0)
+  if (!advanced) {
+    const pending = state.pendingDelta
+    state.pendingDelta = null
+    return { revision: state.revision, wake: Boolean(pending), consecutiveEmptyRounds: state.consecutiveEmpty, delta: pending }
+  }
+  state.revision += 1
+  state.consecutiveEmpty = 0
+  state.emptyAtRevision = null
+  const ranked = rankCapabilitiesForPlanner(newCaps.map(c => c.cap), { limit: EVIDENCE_DELTA_CAPABILITY_CAP })
+  return {
+    revision: state.revision, wake: true, consecutiveEmptyRounds: 0,
+    delta: {
+      newCapabilities: ranked.map(c => ({ kind: c.kind, surface: c.surface, origin: c.serviceOrigin, ...(c.endpoint ? { endpoint: c.endpoint } : {}) })),
+      newLedgerHops: newEdges.length, maxVerifiedHop: state.maxVerifiedHop, hopAdvanced, newAnomalies: newAnomalies.length, newConfirmed,
+    },
+  }
+}
+
+/** True when the planner already answered with zero steps at this exact evidence revision. */
+function plannerStalledAtWatermark(runId: string, observation: PlannerEvidenceObservation): boolean {
+  const state = plannerWatermarks.get(runId)
+  return Boolean(state && state.emptyAtRevision !== null && state.emptyAtRevision === observation.revision)
+}
+
+/** Record an LLM round outcome; provider/parse failures never mark a stall (retrying them is legitimate). */
+function recordPlannerRoundOutcome(runId: string, observation: PlannerEvidenceObservation, decision: LlmPlannerDecision): PlannerEvidenceObservation {
+  const state = plannerWatermarks.get(runId)
+  if (!state) return observation
+  if (decision.parseError) {
+    if (observation.delta) state.pendingDelta = observation.delta
+    return observation
+  }
+  if (decision.newSteps.length > 0) {
+    state.emptyAtRevision = null
+    state.consecutiveEmpty = 0
+  } else {
+    state.emptyAtRevision = observation.revision
+    state.consecutiveEmpty += 1
+  }
+  state.lastDone = decision.done
+  return { ...observation, consecutiveEmptyRounds: state.consecutiveEmpty }
+}
+
+/** Zero-provider-call decision for a round whose evidence watermark is unchanged since a zero-step answer. */
+function suppressedPlannerDecision(runId: string, observation: PlannerEvidenceObservation, snapshotBytes: number): LlmPlannerDecision {
+  const state = plannerWatermarks.get(runId)!
+  state.consecutiveEmpty += 1
+  return {
+    mode: 'llm', usedFallback: false, providerCalls: 0, newSteps: [], cancelStepIds: [], done: state.lastDone, parseError: null,
+    droppedSteps: 0, snapshotBytes, rawLength: 0, rawPreview: '', suppressed: true,
+    summary: `suppressed: planner returned no steps at evidence watermark r${observation.revision}; awaiting a new capability, hop, or anomaly`,
+    evidence: { ...observation, consecutiveEmptyRounds: state.consecutiveEmpty },
+  }
+}
+
+const EVIDENCE_WAKE_GUIDANCE = 'EVIDENCE WAKE: header.evidenceDelta lists capabilities, verified hops, or anomalies acquired since your previous (empty) round. Re-plan from them first: propose the next hop that presents each newly sealed capability (signing material, minted session, scoped token, signed URL, state/internal handle) to its downstream consumer, or continues the advanced chain to its next declared hop, with a control-vs-variant verification.'
+
 /** Planner prompt (exported for prompt-contract tests); pure, no provider calls. */
-export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: string, cap: number): { systemPrompt: string; user: string } {
+export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: string, cap: number, evidenceDelta?: PlannerEvidenceDelta | null): { systemPrompt: string; user: string } {
   const tenancy = input.personaTenancy ?? []
   const multiTenant = isMultiTenantTenancy(tenancy)
   const isGreyBox = input.snapshot.codeRoutes.length === 0
@@ -329,6 +469,7 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
       'Do NOT return done=true in grey-box mode while unconfirmed declaredOperations, unprobed approved origins, or untested cross-origin / cross-endpoint multi-hop pairs remain; propose a fresh bounded wave of multi_hop_chain steps covering remaining declaredOperations and sibling origins instead.',
     ] : []),
     ...(multiTenant ? MULTI_TENANT_PLANNER_GUIDANCE : []),
+    ...(evidenceDelta ? [EVIDENCE_WAKE_GUIDANCE] : []),
     'Describe hypotheses by verification class and route template only; never include raw probe strings or credentials.',
     'Respond with ONLY one JSON object, no prose.',
   ].join('\n'))
@@ -339,6 +480,7 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
     remainingStepCap: cap,
     approvedOrigins: input.approvedOrigins.slice(0, 16),
     ...(multiTenant ? { personaTenancy: tenancy } : {}),
+    ...(evidenceDelta ? { evidenceDelta } : {}),
     responseContract: {
       summary: 'string',
       newSteps: `array (<= ${cap}) of {title, hypothesis, category, priority 0-100, origins (subset of approvedOrigins), skills, dependsOnFactIds (World Graph fact ids), dependsOnStepIds, stepKind?: "single_surface"|"multi_hop_chain", chainHops?: [{hop?, origin?, method?, endpoint, role?}], terminalVulnClass?: string}`,
@@ -426,10 +568,22 @@ export async function planWithWorldGraph(input: PlanWithWorldGraphInput): Promis
     const newSteps = buildDeterministicFallbackPlan({ ...input, remainingStepCap: cap })
     return { ...base, mode: 'deterministic-fallback', usedFallback: true, providerCalls: 0, summary: `deterministic world-graph floor: ${newSteps.length} proposal(s)`, newSteps }
   }
+  // Evidence watermark (LLM rounds only; the `--no-llm` floor above never reaches here).
+  const observation = observePlannerEvidence(input.runId, input.snapshot)
+  if (plannerStalledAtWatermark(input.runId, observation)) return suppressedPlannerDecision(input.runId, observation, base.snapshotBytes)
+  const decision = await planWithProvider(input, pool, snapshotJson, cap, base, observation.delta)
+  return { ...decision, evidence: recordPlannerRoundOutcome(input.runId, observation, decision) }
+}
+
+async function planWithProvider(
+  input: PlanWithWorldGraphInput, pool: ResolvedModelProfile[], snapshotJson: string, cap: number,
+  base: Pick<LlmPlannerDecision, 'cancelStepIds' | 'done' | 'parseError' | 'droppedSteps' | 'snapshotBytes' | 'rawLength' | 'rawPreview'>,
+  evidenceDelta: PlannerEvidenceDelta | null,
+): Promise<LlmPlannerDecision> {
   const sessionId = `chain-planner:${input.runId}`
   let answer = ''
   try {
-    answer = await streamPlannerAnswer(input, pool, plannerMessages(input, snapshotJson, cap), sessionId)
+    answer = await streamPlannerAnswer(input, pool, plannerMessages(input, snapshotJson, cap, evidenceDelta), sessionId)
   } catch (error) {
     const message = clip(error instanceof Error ? error.message : String(error), 240)
     if (isPlannerHttp400Error(message) && !input.signal?.aborted) {
@@ -438,7 +592,7 @@ export async function planWithWorldGraph(input: PlanWithWorldGraphInput): Promis
       const failedPrimary = pool.find(p => isProfileHealthy(p, Date.now())) ?? pool[0]
       const retryPool = selectRetryPoolAfter400(pool, failedPrimary?.id)
       try {
-        const retryAnswer = await streamPlannerAnswer(input, retryPool, plannerMessages(input, compactedJson, cap), `${sessionId}:compact`)
+        const retryAnswer = await streamPlannerAnswer(input, retryPool, plannerMessages(input, compactedJson, cap, evidenceDelta), `${sessionId}:compact`)
         return { ...decidePlannerAnswer(retryAnswer, cap, Buffer.byteLength(compactedJson, 'utf8')), providerCalls: 2 }
       } catch (retryError) {
         const retryMessage = clip(retryError instanceof Error ? retryError.message : String(retryError), 240)
