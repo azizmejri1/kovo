@@ -94,9 +94,10 @@ describe('M2 R6 Fix 1: multi-tenant persona classification, prompt separation, h
       assert.equal(cls.multiTenant, false)
     }
 
-    // Standard low-priv roles remain low and non-multiTenant
+    // Standard member roles stay non-elevated and non-multiTenant.
+    // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
     const low = classifyPersonaPrivilege('member_a', 'member')
-    assert.equal(low.tier, 'low')
+    assert.equal(low.tier, 'standard')
     assert.equal(low.elevated, false)
     assert.equal(low.multiTenant, false)
   })

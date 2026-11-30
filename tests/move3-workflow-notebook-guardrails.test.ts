@@ -533,7 +533,8 @@ test('Move3.3: low-privilege-first persona ordering beats alphabetical admin-fir
     { handle: 'viewer_1', roleLabel: 'read_only viewer (org-c)', originAllowlist: [ORIGIN] },
   ]
   assert.equal(classifyPersonaPrivilege('viewer_1', 'readonly').rank, 0)
-  assert.equal(classifyPersonaPrivilege('member_b', 'member').rank, 0)
+  // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
+  assert.equal(classifyPersonaPrivilege('member_b', 'member').rank, 1)
   assert.equal(classifyPersonaPrivilege('manager_1', 'manager').rank, 1)
   assert.equal(classifyPersonaPrivilege('revoked_or_demoted', 'revoked member').rank, 3)
   assert.equal(classifyPersonaPrivilege('tenant_admin', 'tenant_admin').rank, 5)
@@ -541,7 +542,7 @@ test('Move3.3: low-privilege-first persona ordering beats alphabetical admin-fir
   const sorted = sortPersonasLowPrivFirst(inputPersonas)
   assert.deepEqual(
     sorted.map(p => p.handle),
-    ['member_b', 'guest_0', 'viewer_1', 'editor_1', 'manager_1', 'admin_a', 'owner_root', 'tenant_admin'],
+    ['guest_0', 'viewer_1', 'editor_1', 'manager_1', 'member_b', 'admin_a', 'owner_root', 'tenant_admin'],
   )
 
   // Verify assignmentBriefForStep picks lowest-privilege persona (NOT admin_a) as proofObligation.controlPersona.

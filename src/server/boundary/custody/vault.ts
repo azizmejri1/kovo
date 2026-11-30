@@ -2188,7 +2188,7 @@ export function resolveRunPersonas(storage: Store, projectId: string, approvedPe
   if (!allowed.size) return map
   const rows = storage.db.select().from(personas)
     .where(and(eq(personas.projectId, projectId), eq(personas.workspaceId, storage.workspace.id)))
-    .all()
+    .all().sort((a, b) => approvedPersonaIds.indexOf(a.id) - approvedPersonaIds.indexOf(b.id)) // approved order, never SQLite row order
   for (const row of rows) {
     if (!allowed.has(row.id)) continue
     const path = join(storage.directory, 'credentials', row.credentialId)

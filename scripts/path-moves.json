@@ -481,7 +481,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "c2ff7a3e767bdb0887d09cb50e402d5c7a8e4c1ec7d1e8a43dd6bd115c012b64"
+      "astFingerprint": "cd60c601843794f3bc94b07380afcdb9562e7e31a9306797b3626298fa448bd5"
     },
     {
       "from": "src/server/assignment-brief.ts",
@@ -513,7 +513,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "4559f29baff852ce1b6edc9d59da700044dbb883b507f95f9f6b5b6c0cad1ba6"
+      "astFingerprint": "4d680413cce8374465569d31dabc2ecda37219e9be341c4da29cd98a4e5d7ab7"
     },
     {
       "from": "src/server/floor-recipes.ts",

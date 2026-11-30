@@ -90,7 +90,8 @@ describe('M2 R7 Fix 1: revoked_stale persona ranking and active low-priv primacy
     const elevatedAdmin = classifyPersonaPrivilege('owner_a', 'owner')
 
     assert.equal(low.rank, 0)
-    assert.equal(member.rank, 0)
+    // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
+    assert.equal(member.rank, 1)
     assert.equal(standard.rank, 1)
     assert.equal(multiTenant.rank, 2)
     assert.equal(revoked.rank, 3)

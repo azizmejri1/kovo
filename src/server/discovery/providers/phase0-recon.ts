@@ -4,8 +4,8 @@ import { extname, isAbsolute, join, relative, sep } from 'node:path'
 import type { CapabilityTier, CodeLocation, EndpointSource, ParamLocation } from '../../../domain.ts'
 import { mergeTechTags, techTagsFromManifests, techTagsFromResponse } from '../../../templates/tech-tags.ts'
 import type { ManifestFile } from '../../../templates/tech-tags.ts'
-import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
-import type { BrokerExchangeResult, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
+import { BrokerCircuitOpen, BrokerDenied, type BrokerExchangeResult, type Grant, type RequestBroker } from '../../boundary/transport/broker.ts'
+import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import { listMountedRepos } from '../../remediation/github-connector.ts'
 import {
@@ -5051,15 +5051,15 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       const persona = handle && !rejectedPersonas.has(handle) ? grant.personas?.get(handle) : undefined
       return persona && persona.originAllowlist.includes(origin) ? handle : undefined
     }
-    const discoveryPrivRank = (handle: string): number => {
-      const norm = `${handle} ${grant.personas?.get(handle)?.roleLabel ?? ''}`.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase()
-      if (/\b(?:owner|super\s*(?:user|admin)|superuser|superadmin|root|privileged|victim)\b/.test(norm)) return 4
-      if (/\b(?:admin|administrator)\b/.test(norm)) return 3
-      if (/\b(?:read\s*only|viewer|guest|readonly|anon|anonymous|unauthenticated|observer)\b/.test(norm)) return 0
-      return /\b(?:manager|editor|moderator|approver|maintainer|operator)\b/.test(norm) ? 2 : 1
-    }
-    const orderedOriginPersonas = [...(params.personas ?? [])].sort((a, b) => (discoveryPrivRank(a) - discoveryPrivRank(b)) || a.localeCompare(b))
-    const lowPrivOriginPersonas = orderedOriginPersonas.filter(h => discoveryPrivRank(h) < 3 && Boolean(grant.personas?.get(h)?.originAllowlist.includes(origin)))
+    // Lowest-privilege-first via the authoritative `classifyPersonaMetadata` spine (configured order breaks ties,
+    // never alphabetical); elevated / revoked-stale / multi-tenant personas are never default discovery actors.
+    const rankedOriginPersonas = rankPersonasLowestPrivFirst(params.personas ?? [], handle => {
+      const p = grant.personas?.get(handle)
+      return { handle, roleLabel: p?.roleLabel, privilege: p?.privilege, tenantRef: p?.tenantRef }
+    })
+    const orderedOriginPersonas = rankedOriginPersonas.map(entry => entry.item)
+    const lowPrivOriginPersonas = rankedOriginPersonas
+      .filter(entry => isDefaultLowPrivPersona(entry.cls) && Boolean(grant.personas?.get(entry.item)?.originAllowlist.includes(origin))).map(entry => entry.item)
     const nextUsablePersona = (): string | undefined =>
       (lowPrivOriginPersonas.length > 0 ? lowPrivOriginPersonas : orderedOriginPersonas).map(personaForOrigin).find((c): c is string => Boolean(c))
     const isPersonaWideAuthInvalidation = (message: string): boolean => /(?:unknown persona|persona\b[^.\n]{0,60}\b(?:not registered|revoked|invalid|not allowed for origin|not permitted for origin)|originAllowlist|session\b[^.\n]{0,60}\b(?:expired|revoked|invalidated|terminated|not found)|credential\b[^.\n]{0,60}\b(?:expired|revoked|invalidated|missing))/i.test(message)

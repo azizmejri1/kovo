@@ -32,11 +32,22 @@ export class ExecServiceModule<THost extends ExecCoreServices> {
   protected get backend() { return this.host.backend }
 }
 
+/** Public (secret-free) persona descriptor; keeps structured `privilege` / `tenantRef` for privilege ranking. */
+export interface PublicGrantPersona {
+  handle: string
+  roleLabel: string
+  originAllowlist: string[]
+  privilege: string | null
+  tenantRef: string | null
+  configIndex: number
+}
+
 export function publicPersonasFromGrant(
-  grant: { personas?: ReadonlyMap<string, { handle: string; roleLabel: string; originAllowlist: string[] }> },
-) {
+  grant: { personas?: ReadonlyMap<string, { handle: string; roleLabel: string; originAllowlist: string[]; privilege?: string | null; tenantRef?: string | null }> },
+): PublicGrantPersona[] {
   return [...grant.personas?.values() ?? []].map((p, configIndex) => ({
-    handle: p.handle, roleLabel: p.roleLabel, originAllowlist: p.originAllowlist, configIndex,
+    handle: p.handle, roleLabel: p.roleLabel, originAllowlist: p.originAllowlist,
+    privilege: p.privilege ?? null, tenantRef: p.tenantRef ?? null, configIndex,
   }))
 }
 
