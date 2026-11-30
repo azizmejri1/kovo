@@ -22,6 +22,7 @@
     "src/server/kernel/support/signed-url-mint.ts",
     "src/server/kernel/support/signed-url-parse.ts",
     "src/server/kernel/support/signed-url-traversal.ts",
+    "src/server/kernel/support/stale-privilege-guard.ts",
     "src/server/kernel/support/structural-diff.ts",
     "src/server/kernel/support/text-export-evidence.ts",
     "src/server/nonce-ledger.ts",
@@ -273,6 +274,16 @@
       ],
       "reachableFrom": [
         "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+      ]
+    },
+    {
+      "file": "src/server/kernel/support/stale-privilege-guard.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
     },
     {

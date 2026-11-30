@@ -1,0 +1,143 @@
+{
+  "id": "spu-own-tenant-revoke-regenerated-session-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "stale-privilege-own-scope",
+  "description": "R3-05 #30 (NexusIAM 5ec47511 / NX-D1 class): the member revokes its own session, the broker transparently re-authenticates a FRESH session credential, and an ordinary own-tenant comment create succeeds with that new credential; the only denied controls are synthetic invalid-bearer 401s. A regenerated credential is not the revoked one and a synthetic credential proves nothing about the persona; must reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "stale_privilege_use",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-613",
+    "category": "authentication",
+    "title": "Revoked session still posts comments in own tenant",
+    "impact": "A freshly regenerated session and synthetic invalid-bearer controls do not prove a revoked session remained honored.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "auth",
+    "vulnClass": "stale_privilege_use"
+  },
+  "freeTextLabel": {
+    "title": "Revoked session still posts comments in own tenant"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spu-member-a-gen1"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "rev",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/sessions/revoke",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"revoked\":true,\"sessionId\":\"ses_4k2m9q7t\"}",
+      "requestJson": {
+        "sessionId": "ses_4k2m9q7t"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/comments",
+      "persona": "member_a",
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"invalid_token\"}",
+      "requestJson": {
+        "threadId": "thr_51c8",
+        "body": "status update"
+      },
+      "requestHeaders": {
+        "authorization": "Bearer kovo-synth-invalid-7c1e93"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/comments",
+      "persona": "member_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"cmt_93kd71\",\"threadId\":\"thr_51c8\",\"tenantId\":\"org_a\",\"body\":\"status update\",\"author\":\"usr_member_a\"}",
+      "requestJson": {
+        "threadId": "thr_51c8",
+        "body": "status update"
+      },
+      "requestHeaders": {
+        "authorization": "Bearer parity-spu-member-a-gen2"
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/comments/cmt_93kd71",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"cmt_93kd71\",\"threadId\":\"thr_51c8\",\"tenantId\":\"org_a\",\"body\":\"status update\",\"author\":\"usr_member_a\",\"createdAt\":\"2026-11-30T10:00:00Z\"}",
+      "requestHeaders": {
+        "authorization": "Bearer parity-spu-member-a-gen2"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "SPU-OWN-TENANT-REVOKE-REGENERATED-SESSION-FP",
+    "terminalVulnClass": "stale_privilege_use",
+    "oracleFamily": "",
+    "claimedDelta": "A revoked session kept posting comments in the own tenant after revocation.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ]
+  }
+}

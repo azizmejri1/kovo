@@ -811,7 +811,7 @@ export function normalizeGuardPath(raw: string | null | undefined): string {
 
 /* access_differential own-scope guard (structural; no REST path-noun lists). */
 const ACCESS_CONTRACT_EXEMPT_RE = /^(?:csrf|mass_assignment|signed_url_.*|.*_signed_url|presigned_url_.*|.*_presigned_url|azure_sas_mint)$/i
-const AUTH_OR_LOGIC_CLASS_RE = /^(?:auth_bypass|authentication_bypass|broken_auth|business_logic|workflow_bypass|workflow_skip|invariant_violation)$/i
+const AUTH_OR_LOGIC_CLASS_RE = /^(?:auth_bypass|authentication_bypass|broken_auth|business_logic|workflow_bypass|workflow_skip|invariant_violation|stale_privilege_use)$/i
 const TENANT_SCOPE_SEG_RE = /^(?:orgs?|organizations?|tenants?|workspaces?)$/i
 const PAGINATION_KEY_RE = /^(?:next_?(?:page_?)?token|prev(?:ious)?_?(?:page_?)?token|page_?token|continuation_?token|resume_?token|scroll_?token|sync_?token|cursor_?token|cursor|next_?cursor|prev_?cursor)$/i
 const SENSITIVE_WORD_RE = /^(?:secret|secrets|password|passwd|private|credential|credentials|apikey|api_key|vault|audit|token|tokens|signing|canary|ssn|card|iban|private_key|access_token|refresh_token|auth_token|session_token|id_token|bearer_token)$/i
