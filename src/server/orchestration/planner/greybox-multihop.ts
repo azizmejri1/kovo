@@ -637,14 +637,17 @@ export function buildGreyBoxMultiHopProofObligation(input: {
   const classified = input.personas?.length ? classifyPersonas(input.personas) : []
 
   if (publicEntry.isPublic) {
+    const entryPath = extractFirstHopEndpoint(`${input.step.title} ${rawChainSource}`, input.parentFacts) ?? input.routes[0]?.path ?? ''
+    const isSearchCollection = Boolean(entryPath && (SEARCH_QUERY_HOP1_RE.test(entryPath) || PURE_DISCOVERY_COLLECTION_RE.test(normalizeRouteTemplate(entryPath))))
     const targetTenant = classified.length ? inferPrimaryTenant(classified, `${input.step.title} ${rawChainSource}`) : null
     const outsider = classified.find(e => !e.cls.elevated && !e.revokedStale && e.cls.tenants.length === 0 && e.cls.rank === 0)?.persona
     const nonTargetLowPriv = classified.find(e => !e.cls.elevated && !e.revokedStale && e.cls.tenants.length > 0 && (!targetTenant || !e.cls.tenants.includes(targetTenant)))?.persona
     const controlHandle = outsider && PUBLIC_ROLE_RE.test(outsider.handle.trim()) ? outsider.handle : 'anonymous'
-    const variantHandle = publicEntry.strictAnonymous ? controlHandle : (nonTargetLowPriv?.handle ?? outsider?.handle ?? controlHandle)
+    const attackerSel = isSearchCollection && !publicEntry.strictAnonymous && input.personas?.length ? selectGreyBoxChainPersonas({ personas: input.personas, step: input.step, parentFacts: input.parentFacts, capabilityTier: input.capabilityTier, noLlm: input.noLlm }) : undefined
+    const variantHandle = publicEntry.strictAnonymous ? controlHandle : isSearchCollection ? (attackerSel?.controlPersona?.handle ?? outsider?.handle ?? controlHandle) : (nonTargetLowPriv?.handle ?? outsider?.handle ?? controlHandle)
     return {
       route, chain, controlPersona: controlHandle, variantPersona: variantHandle,
-      deliverable: `Hop 1 is public/auth=none: probe hops cheaply with request_http / request_http_batch first, then call kovo_verify ONLY once the full chain works end-to-end. ${GREYBOX_WORKER_BINDING_GUIDANCE} Execute Hop 1 unauthenticated (or with a non-target-tenant low-priv persona — never an in-tenant viewer or elevated persona on Hop 1), bind a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, seal intermediate capabilities via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and confirm terminal impact via ctx.chain(...).prove() or ctx.prove_composite(..., { replayMode: "fresh_clean_replay" }).`,
+      deliverable: `Hop 1 is public/auth=none: probe hops cheaply with request_http / request_http_batch first, then call kovo_verify ONLY once the full chain works end-to-end. ${GREYBOX_WORKER_BINDING_GUIDANCE} Execute Hop 1 unauthenticated (or with ${isSearchCollection ? 'an attacker-side single-tenant low-priv persona — never a peer/victim-tenant, multi-tenant, or elevated persona' : 'a non-target-tenant low-priv persona — never an in-tenant viewer or elevated persona'} on Hop 1), bind a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, seal intermediate capabilities via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and confirm terminal impact via ctx.chain(...).prove() or ctx.prove_composite(..., { replayMode: "fresh_clean_replay" }).`,
     }
   }
 

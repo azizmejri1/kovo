@@ -63,7 +63,7 @@ import {
   dispatchableReadySteps, emptyDispatchFunnel, enforcePerOriginFairness, evaluateDispatchStop,
   hasAuthenticatedPersonaForOrigin, isGenericWave1BoundaryChainStep, extractContinuationDepth,
   formatHopCheckpointForAssignment, hardChainStepsCeiling, hostTierOrder, isDetLeadDispatchStep,
-  isLiveNon401HttpStatus, isMultiHopChainStep, isRetryableChainStepStatus, nextPlannerDryRounds, passOneCoverage,
+  isLiveNon401HttpStatus, isMultiHopChainStep, isRetryableChainStepStatus, nextPlannerDryRounds, nextPlannerEmptyRounds, passOneCoverage, remainingChainStepBudget,
   permanentlyBlockedStepIds, plannerResponseSchema, plannerWaveDispatchCap, prioritizeMountedSourceInitialSteps,
   readChainHopsFromFacts, reconcileUnavailableOriginSteps, reinvestigationKey, selectUncoveredHighRiskEndpoints,
   shouldInvokeLlmPlanner, stripJsonFences, structuredCoverageKey, structuredCoverageRouteMethodKey,
@@ -4629,7 +4629,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     existingSteps: readonly ChainStep[],
     limitOverride?: number,
   ): { seeded: number; endpoints: string[] } {
-    const remainingBudget = Math.max(0, dynamicStepBudget - existingSteps.length)
+    const remainingBudget = remainingChainStepBudget(dynamicStepBudget, existingSteps)
     const defaultCap = plannerWaveDispatchCap(run.workerConcurrency || defaultWorkerConcurrency, remainingBudget)
     const cap = limitOverride !== undefined ? Math.max(0, Math.min(limitOverride, remainingBudget)) : defaultCap
     if (cap <= 0) return { seeded: 0, endpoints: [] }
@@ -4987,7 +4987,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     if (!activeOrigins.size) return 0
     const existing = this.storage.listChainSteps(run.id, run.goalRevision)
     const boundFactIds = new Set(existing.flatMap(step => step.dependsOnFactIds))
-    let slots = Math.max(0, budget - existing.length)
+    let slots = remainingChainStepBudget(budget, existing)
     let created = 0
     for (const fact of facts) {
       if (slots <= 0 || created >= 4) break
@@ -6061,7 +6061,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const activeApproved = new Set([...currentApproved].filter(o => !quarantinedSet.has(o)))
     const confirmedForDispatch = this.alreadyConfirmedRefs(currentRun, 100)
     const inFlightTuples = buildInFlightTupleKeys(existingSteps)
-    const remainingSlots = Math.max(0, dynamicStepBudget - existingSteps.length)
+    const remainingSlots = remainingChainStepBudget(dynamicStepBudget, existingSteps)
     const candidateSteps = newSteps
       .map(step => ({ ...step, origins: step.origins.filter(origin => activeApproved.has(origin)) }))
     const budgetedNewSteps = applyCrownJewelStepBudget(
@@ -6168,7 +6168,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const roundNo = fresh.roundNo + 1
     const plannerStartedAt = Date.now()
     const updated = this.storage.updateRun(fresh.id, { roundNo })
-    const dynamicStepBudget = Math.min(hardChainStepsCeiling, computeDynamicStepBudget(this.storage, fresh.id))
+    const dynamicStepBudget = Math.min(hardChainStepsCeiling, computeDynamicStepBudget(this.storage, fresh.id, { greyBox: this.host.projectReposMount(fresh.projectId).mountedRepos.length === 0 }))
     this.storage.updateRunDynamicStepBudget(fresh.id, dynamicStepBudget)
     this.host.noteDryStreak(fresh)
     // v7 dispatch funnel: planned → filtered* → enqueued → dispatched, from step objects only.
@@ -6274,7 +6274,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         })
       }
     }
-    if (deterministicFloor && updated.capabilityTier >= 2 && personas.length >= 2 && allSteps.length < dynamicStepBudget) {
+    if (deterministicFloor && updated.capabilityTier >= 2 && personas.length >= 2 && remainingChainStepBudget(dynamicStepBudget, allSteps) > 0) {
       const typeGroups = new Map<string, BolaTestQueueItem[]>()
       for (const item of filterBolaQueueForCollectionDiscovery(buildBolaTestQueue(allUntaintedFacts, personas, activeOrigins, this.storage.listResourceSamples(run.id)), { sourceMounted, capabilityTier: updated.capabilityTier })) {
         const remainingVariants = item.variants.filter(v =>
@@ -6290,7 +6290,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       const candidateGroups = [...typeGroups.values()].sort((a, b) =>
         Number(b[0].ownerPersona !== 'anonymous') - Number(a[0].ownerPersona !== 'anonymous') || b.length - a.length)
       for (const itemsForType of candidateGroups) {
-        if (allSteps.length + bolaAutoSteps >= dynamicStepBudget) break
+        if (bolaAutoSteps >= remainingChainStepBudget(dynamicStepBudget, allSteps)) break
         const origin = itemsForType[0].origin
         if ((perOriginSteps.get(origin) ?? 0) >= 3) continue
         const resourceKey = itemsForType[0].resourceKey
@@ -6343,7 +6343,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       allUntaintedFacts,
       allSteps,
       confirmedForPlanner,
-      Math.max(0, dynamicStepBudget - allSteps.length - bolaAutoSteps),
+      Math.max(0, remainingChainStepBudget(dynamicStepBudget, allSteps) - bolaAutoSteps),
       funnel,
     )
     if (secondOrderAutoSteps > 0) invalidateSteps()
@@ -6418,7 +6418,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     // v7 precision guard: remember the evidence frontier across rounds. A round that adds no
     // runtime_confirmed finding and no typed chain hop is dry; two consecutive dry rounds after the
     // high-priority queue drains end the planner.
-    const evidenceFrontier = prevFrontier ?? { confirmed: confirmedNow, primitives: hopsAtStart.length }
+    const evidenceFrontier = prevFrontier ?? { confirmed: confirmedNow, primitives: hopsAtStart.length }, plannerStepCap = remainingChainStepBudget(dynamicStepBudget, stepsPreLlm)
     // Pure-fact World Graph (read-only, bounded) -> one tool-free planner turn or the $0 floor.
     const worldGraph = collectWorldGraphFromStore(this.storage, updated, {
       approvedOrigins: [...activeOrigins], confirmedRefs: confirmedForPlanner,
@@ -6428,7 +6428,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const plan: LlmPlannerDecision = await planWithWorldGraph({
       ...llmRunHooks(this.storage, run.id), goal: updated.goal, roundNo, snapshot: worldGraph,
       snapshotJson: serializeWorldGraph(worldGraph, worldGraphByteBudget(sourceMounted)), approvedOrigins: [...activeOrigins], profiles, personaTenancy: derivePersonaTenancy(personas),
-      remainingStepCap: Math.max(0, dynamicStepBudget - stepsPreLlm.length), signal: task.controller.signal,
+      remainingStepCap: plannerStepCap, signal: task.controller.signal,
     })
     if (!this.host.currentCoordinator(run.id, task)) return
     // Invalidate cached findings/facts/steps after the async LLM session in case workers updated the DB.
@@ -6447,7 +6447,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const currentRun = this.storage.run(run.id)
     const currentApproved = this.host.approvedOriginsSet(currentRun)
     const existingSteps = this.storage.listChainSteps(run.id, currentRun.goalRevision)
-    const gbEarlyExit = evaluateGreyBoxEarlyExitGuard({ sourceMounted, capabilityTier: currentRun.capabilityTier, plannerMode: plan.mode, planDone: plan.done, maxDurationMs: this.host.maxDurationMs, elapsedMs: Math.max(0, Date.now() - currentRun.createdAt), remainingStepBudget: Math.max(0, dynamicStepBudget - existingSteps.length), approvedOrigins: [...activeOrigins], declaredOperations: worldGraph.declaredOperations ?? [], confirmedRefs: confirmedForPlanner, existingSteps, probedOrigins: worldGraph.groups.filter(g => Object.keys(g.authMatrix).length > 0).map(g => g.origin), plannedNewSteps: plan.newSteps })
+    const gbEarlyExit = evaluateGreyBoxEarlyExitGuard({ sourceMounted, capabilityTier: currentRun.capabilityTier, plannerMode: plan.mode, planDone: plan.done, maxDurationMs: this.host.maxDurationMs, elapsedMs: Math.max(0, Date.now() - currentRun.createdAt), remainingStepBudget: remainingChainStepBudget(dynamicStepBudget, existingSteps), approvedOrigins: [...activeOrigins], declaredOperations: worldGraph.declaredOperations ?? [], confirmedRefs: confirmedForPlanner, existingSteps, probedOrigins: worldGraph.groups.filter(g => Object.keys(g.authMatrix).length > 0).map(g => g.origin), plannedNewSteps: plan.newSteps })
     let addedCount = tierAPlannerSteps + detLeadSteps + bolaAutoSteps + secondOrderAutoSteps
     for (const cancelId of plan.cancelStepIds) {
       const target = existingSteps.find(step => step.id === cancelId)
@@ -6480,7 +6480,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     }
 
     // Deterministic scheduler guard outside the LLM: budget/requests/wall/K=2/done+pending OOB.
-    const emptyRounds = addedCount === 0 ? (this.plannerEmptyRounds.get(run.id) ?? 0) + 1 : 0
+    const emptyRounds = nextPlannerEmptyRounds({ previous: this.plannerEmptyRounds.get(run.id) ?? 0, addedCount, llmRound: plan.mode === 'llm', suppressed: plan.suppressed === true, remainingStepCap: plannerStepCap })
     this.plannerEmptyRounds.set(run.id, emptyRounds)
     const chainPrimitivesAfterRound = chainHopsNow().length
     const confirmedAfterRound = countConfirmed()
@@ -6582,7 +6582,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       consecutiveDryRounds: dryRounds,
       verifiedHopReachExpansions,
       frontierDecision,
-      completedSinceLastRound,
+      completedSinceLastRound, inFlightInvestigations: [...this.host.active.values()].filter(job => job.assignment.runId === run.id && job.assignment.phase === 'investigation').length,
     })
 
     // v7 coverage guard: a dry/coordinator stop must not abandon planned, dispatchable work while a
@@ -6603,7 +6603,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     let tierASeededAtStop = 0
     if (decision.decision === 'stop' && (coverage.uninvestigatedFirstPassClasses.length || coverage.uncoveredTierAEndpoints.length)) {
       tierASeededAtStop = this.queueTierALeadSteps(
-        this.storage.run(run.id), this.host.approvedOriginsSet(run), computeDynamicStepBudget(this.storage, run.id),
+        this.storage.run(run.id), this.host.approvedOriginsSet(run), dynamicStepBudget,
       )
       if (tierASeededAtStop > 0) ({ steps: finalSteps, unavailableOrigins: stopUnavailableOrigins, remainingReady, coverage } = refreshQueueState())
     }
@@ -6613,7 +6613,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     let highRiskSeededAtStop = 0
     if (decision.decision === 'stop' && !stopBudgetExhausted && !stopRequestExhausted && !stopWallExhausted) {
       const seededHighRisk = this.queueHighRiskCoverageSteps(
-        this.storage.run(run.id), this.host.approvedOriginsSet(run), computeDynamicStepBudget(this.storage, run.id), finalSteps,
+        this.storage.run(run.id), this.host.approvedOriginsSet(run), dynamicStepBudget, finalSteps,
       )
       if (seededHighRisk.seeded > 0) {
         highRiskSeededAtStop = seededHighRisk.seeded

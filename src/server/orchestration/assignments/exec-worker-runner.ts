@@ -20,9 +20,9 @@ import { createEgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 import { createProviderLlmCall, evaluateSubmissionDedupe, extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import type { ExecBoardManager } from '../frontier/exec-board.ts'
 import { ProviderNoTokenWatchdog, createAutoDisposedRunState, type RunOrchestrationStateStore, buildBolaTestQueue, classifyWorkerErrorToStepStatus, collectAllPages, compactText, computeDynamicStepBudget, evaluateTransientProviderRetry, extractAssignedTargetRoutes, hardChainStepsCeiling, isMultiHopChainStep, isRetryableChainStepStatus, mapSessionStatusToStepStatus, percentile, providerStallAbortMs, reinvestigationKey, resolveWorkerSettlementMs, selectAssignmentBolaQueueItems, shouldRetryStalledAssignment, type AssignmentBudget } from './exec-dispatch.ts'
-import { ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder, findFindingRow, llmRunHooks, retryLimitExceededFeedback, type ExecActiveJob, type ExecCoreServices } from '../exec-exchange.ts'
+import { ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder, findFindingRow, llmRunHooks, promoteExchangeSecretCapabilities, retryLimitExceededFeedback, type ExecActiveJob, type ExecCoreServices } from '../exec-exchange.ts'
 import { DETERMINISTIC_PARAM_HINT_RE } from './exec-floor-lane.ts'
-import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'; import { applyCompositeRejectionRepairHint, preflightSealOnlyKovoVerifyScript, structuredPersonasFromGrant } from '../planner/greybox-multihop.ts'
+import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'; import { applyCompositeRejectionRepairHint, filterBolaQueueForCollectionDiscovery, preflightSealOnlyKovoVerifyScript, structuredPersonasFromGrant } from '../planner/greybox-multihop.ts'
 import { FindingsRepository } from '../../storage/repos/findings.ts'
 import { STATIC_AST_LIVE_TARGET_REJECT_MESSAGE, guardConfirmedFindingMutation, isLiveRuntimeVerificationRun, type ExecVerifier, type InlineDeferredFindingCandidate } from '../../verify/inline/exec-verify.ts'
 import { extractVerifiedNegativeEdge } from '../../runtime/tools/exploiter-tools.ts'
@@ -1426,28 +1426,15 @@ export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
       }
 
       const trackPersonaResources = (curRun: Run, res: BrokerExchangeResult, exchangeId: string) => {
-        const observedResources = this.storage.trackExchangeResources({
-          runId: curRun.id,
-          scopeRevision: curRun.scopeRevision,
-          exchange: {
-            origin: res.origin,
-            method: res.method,
-            pathAndQuery: res.pathAndQuery,
-            personaHandle: res.personaHandle,
-            status: res.status,
-            mediaType: res.mediaType,
-            body: res.body,
-            respHeaders: res.respHeaders,
-          },
-          source: 'surface_probe',
-        })
+        if (curRun.capabilityTier > 0 && res.status >= 200 && res.status < 300 && res.secretMatches?.length) {
+          const { promoted } = promoteExchangeSecretCapabilities(this.storage.capabilityLedger(curRun.id), { runId: curRun.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, status: res.status, personaHandle: res.personaHandle, secretMatches: res.secretMatches, exchangeId })
+          if (promoted.length) this.host.schedulePlanner(curRun.id)
+        }
+        const observedResources = this.storage.trackExchangeResources({ runId: curRun.id, scopeRevision: curRun.scopeRevision, exchange: { origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, personaHandle: res.personaHandle, status: res.status, mediaType: res.mediaType, body: res.body, respHeaders: res.respHeaders }, source: 'surface_probe' })
         if (!observedResources.length || !res.personaHandle) return
         if (curRun.capabilityTier < 2 || (grant.personas?.size ?? 0) < 2) return
         let seenSet = this.host.recordedPersonaResources.get(curRun.id)
-        if (!seenSet) {
-          seenSet = new Set<string>()
-          this.host.recordedPersonaResources.set(curRun.id, seenSet)
-        }
+        if (!seenSet) { seenSet = new Set<string>(); this.host.recordedPersonaResources.set(curRun.id, seenSet) }
         for (const item of observedResources) {
           if (item.resourceId === '[redacted]') continue
           const dedupKey = `${res.origin}|${res.personaHandle}|${item.endpoint}|${item.resourceId}`
@@ -2552,20 +2539,12 @@ export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
 
       const bolaTestQueue = run.capabilityTier >= 2 && personasPub.length >= 2
         ? selectAssignmentBolaQueueItems({
-            queue: buildBolaTestQueue(
-              this.storage.listFacts(run.id, { includeTainted: false, limit: 200 }),
-              personasPub,
-              permittedAtAdmission,
-              this.storage.listResourceSamples(run.id),
+            queue: filterBolaQueueForCollectionDiscovery(
+              buildBolaTestQueue(this.storage.listFacts(run.id, { includeTainted: false, limit: 200 }), personasPub, permittedAtAdmission, this.storage.listResourceSamples(run.id)),
+              { sourceMounted: Boolean(reposDir), capabilityTier: run.capabilityTier },
             ),
             targetOrigins,
-            step: {
-              title: step.title,
-              hypothesis: step.hypothesis,
-              category: step.category,
-              skills: step.skills,
-              specialistProfile: step.specialistProfile ?? null,
-            },
+            step: { title: step.title, hypothesis: step.hypothesis, category: step.category, skills: step.skills, specialistProfile: step.specialistProfile ?? null },
           })
         : []
 

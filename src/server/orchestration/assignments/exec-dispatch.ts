@@ -370,6 +370,8 @@ export interface CoordinatorSchedulerState {
   frontierDecision?: WaveProgressDecision | null
   /** Count of investigation assignments that reached a terminal state since the previous planner round. */
   completedSinceLastRound?: number
+  /** Investigation workers still executing (e.g. steps woken by new evidence) when the round ends. */
+  inFlightInvestigations?: number
 }
 
 /**
@@ -389,6 +391,10 @@ export function coordinatorSchedulerDecision(state: CoordinatorSchedulerState): 
   // Lever 1: planner `done` never ends a run while high-priority work (incl. open chains / deferred suspects) remains.
   if (decision.decision === 'stop' && decision.reason === 'coordinator_done' && state.highPriorityQueueEmpty === false) {
     return { decision: 'continue', reason: 'continue', detail: 'Coordinator reported done, but high-priority work (open chain hypotheses or deferred suspects) remains.' }
+  }
+  // K=2 empty rounds never pre-empt high-priority work that workers are still executing (their evidence re-wakes the planner).
+  if (decision.reason === 'diminishing_returns' && state.highPriorityQueueEmpty === false && (state.inFlightInvestigations ?? 0) > 0) {
+    return { decision: 'continue', reason: 'continue', detail: `${state.emptyRounds ?? 0} empty planner round(s), but ${state.inFlightInvestigations} investigation worker(s) are still executing high-priority work.` }
   }
   if (decision.decision === 'stop') return decision
   const pending = state.pendingOob ?? 0
@@ -443,18 +449,19 @@ export function coordinatorSchedulerDecision(state: CoordinatorSchedulerState): 
  *  - Keeps `DRY_ROUND_LIMIT = 2` intact once real completed waves stop advancing the frontier.
  */
 export function nextPlannerDryRounds(input: {
-  roundNo: number
-  previousDryRounds: number
-  newRuntimeConfirmed: number
-  newChainPrimitives: number
-  completedInvestigations: number
-  previousCompletedInvestigations: number
-  verifiedHopReachExpansions?: number
+  roundNo: number; previousDryRounds: number; newRuntimeConfirmed: number; newChainPrimitives: number
+  completedInvestigations: number; previousCompletedInvestigations: number; verifiedHopReachExpansions?: number
 }): number {
   if (input.newRuntimeConfirmed + input.newChainPrimitives + (input.verifiedHopReachExpansions ?? 0) > 0) return 0
   if (input.roundNo <= 1) return 0
   if (input.completedInvestigations <= input.previousCompletedInvestigations) return input.previousDryRounds
   return input.previousDryRounds + 1
+}
+
+/** K=2 empty-planner streak: a watermark-suppressed (0 provider calls) or cap-starved LLM round holds the streak; only a real empty round counts. */
+export function nextPlannerEmptyRounds(input: { previous: number; addedCount: number; llmRound: boolean; suppressed?: boolean; remainingStepCap: number }): number {
+  if (input.addedCount > 0) return 0
+  return input.llmRound && (input.suppressed === true || input.remainingStepCap <= 0) ? input.previous : input.previous + 1
 }
 
 /** 2-wave planner dispatch capacity (`>= 12` or `workerConcurrency * 2`, clamped to remaining budget). */
@@ -490,10 +497,7 @@ export interface LlmPlannerGateInput {
   forceMilestone?: boolean
 }
 
-export interface LlmPlannerGateDecision {
-  invokeLlm: boolean
-  reason: LlmPlannerGateReason
-}
+export interface LlmPlannerGateDecision { invokeLlm: boolean; reason: LlmPlannerGateReason }
 
 /**
  * Pure gate preventing redundant 10-turn LLM planner storms when the dispatch queue is already
@@ -506,21 +510,11 @@ export function shouldInvokeLlmPlanner(input: LlmPlannerGateInput): LlmPlannerGa
   const active = Math.max(0, Math.floor(input.activeWorkerCount))
   const target = Math.max(1, Math.floor(input.waveBufferTarget))
   if (input.forceMilestone === true) return { invokeLlm: true, reason: 'milestone_forced' }
-  if (input.queueEmptyOrDraining === true || (ready === 0 && active === 0)) {
-    return { invokeLlm: true, reason: 'queue_draining' }
-  }
-  if ((input.newConfirmedFindings ?? 0) > 0) {
-    return { invokeLlm: true, reason: 'milestone_confirmed_finding' }
-  }
-  if ((input.newCrossOriginCapabilities ?? 0) > 0) {
-    return { invokeLlm: true, reason: 'milestone_cross_origin_capability' }
-  }
-  if (ready < target) {
-    return { invokeLlm: true, reason: input.roundNo <= 1 ? 'round_one_bootstrap' : 'queue_below_buffer' }
-  }
-  if ((input.openProofGaps ?? 0) > 0 && ready < target * 2) {
-    return { invokeLlm: true, reason: 'milestone_open_proof_gap' }
-  }
+  if (input.queueEmptyOrDraining === true || (ready === 0 && active === 0)) return { invokeLlm: true, reason: 'queue_draining' }
+  if ((input.newConfirmedFindings ?? 0) > 0) return { invokeLlm: true, reason: 'milestone_confirmed_finding' }
+  if ((input.newCrossOriginCapabilities ?? 0) > 0) return { invokeLlm: true, reason: 'milestone_cross_origin_capability' }
+  if (ready < target) return { invokeLlm: true, reason: input.roundNo <= 1 ? 'round_one_bootstrap' : 'queue_below_buffer' }
+  if ((input.openProofGaps ?? 0) > 0 && ready < target * 2) return { invokeLlm: true, reason: 'milestone_open_proof_gap' }
   return { invokeLlm: false, reason: 'queue_saturated_deferred' }
 }
 
@@ -529,8 +523,7 @@ export function readChainHopsFromFacts(
   facts: readonly Pick<CoordinatorFact, 'id' | 'origin' | 'kind' | 'summary' | 'data' | 'tainted' | 'evidenceIds' | 'createdAt'>[],
 ): ChainHop[] {
   const hopFacts = facts.filter(fact => !fact.tainted && (fact.data?.subkind === 'chain_hop' || fact.data?.kind === 'chain_hop'))
-  if (!hopFacts.length) return []
-  return extractChainHops({ facts: hopFacts })
+  return hopFacts.length ? extractChainHops({ facts: hopFacts }) : []
 }
 
 /** Format a pre-hydrated Hop-Checkpoint brief strictly <= `maxBytes` (default 2 KB UTF-8). */
@@ -764,19 +757,26 @@ export class FrontierWaveController {
   }
 }
 
-export const compactText = (value: string, max = 160): string =>
-  value.length <= max ? value : `${value.slice(0, max - 1)}…`
+export const compactText = (value: string, max = 160): string => value.length <= max ? value : `${value.slice(0, max - 1)}…`
 export const compactChainTitle = (hypothesis: string): string => {
   const head = hypothesis.split(' — ')[0] ?? hypothesis
   return compactText(head.trim() || 'Chain hypothesis', 160)
 }
 
-export function computeDynamicStepBudget(storage: Store, runId: string): number {
+/** clamp(24, crownJewels*2 + suspects, 200); grey-box runs with surface but no SAST suspects get a surface-scaled 80-step floor. */
+export function computeDynamicStepBudget(storage: Store, runId: string, opts: { greyBox?: boolean } = {}): number {
   const endpoints = storage.listEndpoints(runId)
   const crownJewels = endpoints.filter(e => e.riskScore >= 80).length
   const suspects = storage.listFacts(runId, { includeTainted: false, kind: 'code_audit_suspect', limit: 500 }).length
+  if (opts.greyBox === true && suspects === 0 && endpoints.length > 0) return Math.max(80, Math.min(200, crownJewels * 3 + Math.ceil(endpoints.length * 0.4)))
   return Math.max(24, Math.min(200, crownJewels * 2 + suspects))
 }
+/** Canceled rows and `[continuation #N]` / `[retry #N]` follow-ups (`chain_continuation:` / `cq5:retry:` skills) never spend `dynamicStepBudget`. */
+export const isBudgetConsumingChainStep = (step: Pick<ChainStep, 'status' | 'title' | 'skills'>): boolean => step.status !== 'canceled'
+  && !/\[(?:continuation|retry)\s*#\d+\]/i.test(step.title) && !step.skills.some(s => s.startsWith('chain_continuation:') || s.startsWith('cq5:retry:'))
+/** Remaining `dynamicStepBudget` headroom for new top-level steps, still bounded by `hardChainStepsCeiling` total rows. */
+export const remainingChainStepBudget = (budget: number, steps: readonly Pick<ChainStep, 'status' | 'title' | 'skills'>[]): number =>
+  Math.max(0, Math.min(budget - steps.filter(isBudgetConsumingChainStep).length, hardChainStepsCeiling - steps.length))
 
 export function computeMultiTrialFanout(
   run: Pick<Run, 'multiTrialEnabled' | 'workerConcurrency'>,

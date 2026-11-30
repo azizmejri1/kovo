@@ -433,7 +433,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "6526bd580b299424d1531ee953e3b3e86da404bb7d7189f3bd0746ba6deaa2e6"
+      "astFingerprint": "1a2c11b4aed74be3359bdc0b085d216b2932fb4a0c8bac4cdc47e8d5e7dce6c5"
     },
     {
       "from": "src/server/exec-recon-multiorigin.ts",
@@ -465,7 +465,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "3eb87607cb360fab635e05c29b85d34ff210b95c0972420d9042cc2896af2455"
+      "astFingerprint": "8ca37674d8bf1f65a8d2eb7352c6c087a58a077922d55ee3478d6d211c4cc395"
     },
     {
       "from": "src/server/exec-worker-runner.ts",
@@ -473,7 +473,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "f2e7944924c965c3186b48e4f835a27102e11f766cc942d26c1d0445408e25a0"
+      "astFingerprint": "bc09ad71adf8e0f24d222f22bd36bdd920695e96ce5cf61572fcd8279b615294"
     },
     {
       "from": "src/server/exec-floor-lane.ts",
@@ -513,7 +513,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "4d680413cce8374465569d31dabc2ecda37219e9be341c4da29cd98a4e5d7ab7"
+      "astFingerprint": "b40a98050db1535728cf1224b5057c91806b4281e3be25f731da7921d3ce5f19"
     },
     {
       "from": "src/server/floor-recipes.ts",

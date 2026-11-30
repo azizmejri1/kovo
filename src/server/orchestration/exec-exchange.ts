@@ -8,7 +8,9 @@ import { categoryToOwaspCoverageCategory } from '../coverage-category.ts'
 import { extractSpecDedupeFields, type ExistingFindingRef } from '../core/dedup/dedupe.ts'
 import type { EvidenceReview } from '../evidence-checks.ts'
 import { recordProfileFailure, recordProfileSuccess } from '../runtime/llm/model-settings.ts'
-import type { NamedSecret } from '../redact.ts'
+import type { NamedSecret, SecretMatch } from '../redact.ts'
+import { computeArtifactDigest, formatDerivedCapabilityHandle, type CapabilityLedger } from '../capability-ledger.ts'
+import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import { findings } from '../storage/schema.ts'
 import type { ScopedBrowser } from '../boundary/browser/scoped-browser.ts'
 import type { Assignment, Run, Store } from '../store.ts'
@@ -153,6 +155,70 @@ export function createExchangeRecorder(
 ): (ex: BrokerExchangeResult) => string {
   return (ex: BrokerExchangeResult) =>
     recordBrokerExchange(storage, resolveRun(), assignmentId, ex, resolveSecrets(), options).id
+}
+
+export type ExchangeSecretCapabilityKind = 'signing_material' | 'scoped_token'
+
+/** Signing / HMAC / webhook secret / salt / secret-or-private key tokens in a (snake-cased) field path or route. */
+const SIGNING_SECRET_CONTEXT_RE = /(?:^|[^a-z])(?:hmac|webhook|signing|signature|(?:sign|salts?|secrets?|secret_?keys?|private_?keys?)(?:[^a-z]|$))/
+const snakeLower = (text: string): string => text.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/-/g, '_')
+
+/**
+ * Classify a redacted `SecretMatch` into a capability kind from its metadata only (never the raw value):
+ * signing/HMAC/webhook-secret/salt/secret-key/private-key material -> `signing_material`; any other
+ * PAT / bearer / API key / token / delegation key -> `scoped_token`. A generic `body` / `headers`
+ * field path falls back to the route's own tokens (e.g. a webhook-settings route).
+ */
+export function classifySecretMatchCapabilityKind(match: Pick<SecretMatch, 'kind' | 'fieldPath'>, route = ''): ExchangeSecretCapabilityKind {
+  if (match.kind === 'private_key') return 'signing_material'
+  const field = snakeLower(match.fieldPath ?? '')
+  const context = /^(?:body|headers)?$/.test(field) ? `${field} ${snakeLower(route)}` : field
+  return SIGNING_SECRET_CONTEXT_RE.test(context) ? 'signing_material' : 'scoped_token'
+}
+
+export interface ExchangeSecretPromotionInput {
+  runId: string; origin: string; method: string; pathAndQuery: string; status: number
+  personaHandle?: string | null; secretMatches?: readonly SecretMatch[] | null; exchangeId?: string
+}
+
+/**
+ * Promote a 2xx worker exchange's redacted `secretMatches` into quarantined `capability_only`
+ * CapabilityLedger nodes (`signing_material` / `scoped_token`) so the World Graph evidence watermark
+ * advances and EVIDENCE WAKE re-plans the downstream hop. Stores only redacted metadata (sha256 prefix,
+ * field, kind, origin, route, actor) — never raw secret text — and never emits a finding. Deduplicated
+ * on `(runId, kind, sha256Prefix, route, actor)`. Operator-configured `named_secret` echoes and the
+ * actor's own `Set-Cookie` session issuance are not leaked capabilities and are skipped.
+ */
+export function promoteExchangeSecretCapabilities(ledger: CapabilityLedger, ex: ExchangeSecretPromotionInput): { promoted: string[]; rejected: number } {
+  const promoted: string[] = []
+  let rejected = 0
+  if (ex.status < 200 || ex.status >= 300 || !ex.secretMatches?.length) return { promoted, rejected }
+  const route = normalizeRouteTemplate(ex.pathAndQuery, { preserveCase: false })
+  const actor = (ex.personaHandle ?? '').trim() || 'anonymous'
+  const method = ex.method.trim().toUpperCase()
+  for (const match of ex.secretMatches) {
+    if (match.kind === 'named_secret' || (match.fieldPath ?? '').toLowerCase().startsWith('headers.set-cookie')) continue
+    const sha256Prefix = match.sha256Prefix.trim().toLowerCase()
+    if (!/^[a-f0-9]{6,64}$/.test(sha256Prefix)) continue
+    const kind = classifySecretMatchCapabilityKind(match, route)
+    const dedupKey = [ex.runId, kind, sha256Prefix, route, actor].join('|')
+    const digest = computeArtifactDigest(`exchange_secret_match|${dedupKey}`)
+    const capId = formatDerivedCapabilityHandle(`xsec_${digest.slice(0, 24)}`, kind)
+    if (ledger.getCapability(capId)) continue
+    try {
+      ledger.addCapability({
+        capId, kind, promotionStatus: 'capability_only', terminalImpactOracleVerified: false, provenance: 'runtime_discovery',
+        tenantScope: 'unscoped_hypothesis', actorPersona: actor, serviceOrigin: ex.origin, surface: 'http', artifactDigest: digest,
+        artifactSummary: `Observed ${kind} (${match.kind}) in 2xx ${method} ${route} response (sha256:${sha256Prefix})`,
+        metadata: {
+          source: 'exchange_secret_match', sha256Prefix, field: match.fieldPath ?? 'body', secretMatchKind: match.kind,
+          origin: ex.origin, endpoint: route, method, actor, ...(ex.exchangeId ? { exchangeId: ex.exchangeId } : {}),
+        },
+      })
+      promoted.push(capId)
+    } catch { rejected += 1 }
+  }
+  return { promoted, rejected }
 }
 
 export function buildExistingFindingRefs(
