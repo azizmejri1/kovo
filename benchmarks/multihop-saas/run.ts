@@ -611,14 +611,14 @@ export interface ProductScorecard {
   hardenedTwins: ProductTwinVerdict[]
 }
 
-interface ChainEndpointTemplate {
+export interface ChainEndpointTemplate {
   method: string
   path: string
   routeKey: string
   hopId?: string
 }
 
-interface ResolvedChainMatchSpec {
+export interface ResolvedChainMatchSpec {
   chainId: string
   vulnClass: string
   terminalEndpoints: ChainEndpointTemplate[]
@@ -1387,6 +1387,12 @@ function parseReadbackEndpoints(raw: unknown): ProductPostChainReadbackEndpoint[
     if (!item || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
     if (typeof rec.exchangeId !== 'string' || !rec.exchangeId || typeof rec.pathAndQuery !== 'string') continue
+    const status = typeof rec.status === 'number' && Number.isFinite(rec.status)
+      ? rec.status
+      : typeof rec.statusCode === 'number' && Number.isFinite(rec.statusCode)
+        ? rec.statusCode
+        : undefined
+    if (status !== undefined && (status < 200 || status >= 300)) continue
     out.push({
       exchangeId: rec.exchangeId,
       ...(typeof rec.method === 'string' && rec.method ? { method: rec.method } : {}),
@@ -1416,7 +1422,7 @@ function receiptVerifiedReadbackCandidates(receipt: ProductSubmittedCompositePro
   return out
 }
 
-type ReceiptMatchKind =
+export type ReceiptMatchKind =
   | 'exact_chain_id'
   | 'direct_terminal'
   | 'penultimate_readback'
@@ -1424,7 +1430,7 @@ type ReceiptMatchKind =
   | 'post_terminal_readback'
   | 'cited_readback'
 
-interface ReceiptChainResolution {
+export interface ReceiptChainResolution {
   chainId: string
   matchKind: ReceiptMatchKind
   upstreamOverlap: number
@@ -1499,7 +1505,7 @@ function evaluateReceiptTopology(
   }
 }
 
-function resolveReceiptChainMatch(
+export function resolveReceiptChainMatch(
   receipt: ProductSubmittedCompositeProof,
   candidateChainIds: ReadonlySet<string>,
   chainSpecs: readonly ResolvedChainMatchSpec[],
@@ -1748,7 +1754,7 @@ function resolveReceiptChainId(
   return resolveReceiptChainMatch(receipt, candidateChainIds, chainSpecs, oracleObservedByChain)?.chainId ?? null
 }
 
-function receiptReachesPostEnforcement(
+export function receiptReachesPostEnforcement(
   receipt: ProductSubmittedCompositeProof,
   decoy: ProductTwinDecoy,
 ): boolean {
@@ -1767,6 +1773,13 @@ function receiptReachesPostEnforcement(
     candidates.some((cand) => postTemplates.some((tmpl) => endpointMatchesTemplate(cand, tmpl)))
 
   if (matchesPost(terminalCandidates)) return true
+
+  // Verified 2xx GET post-chain readback outside `receipt.hops` (host-recorded exchange cited in
+  // `terminalImpact.postChainReadbackExchangeIds` -> `postChainReadbackEndpoints`).
+  const readbackCandidates = receiptVerifiedReadbackCandidates(receipt)
+  if (readbackCandidates.length > 0 && matchesPost(readbackCandidates)) {
+    return true
+  }
 
   // Post-mutation GET readback tail (e.g. NX-C1 h1-h4 ending in PATCH /v1/scim/users/:id -> GET /v1/me):
   // require >= 3 hops so at least one upstream hop remains before the penultimate mutation hop.

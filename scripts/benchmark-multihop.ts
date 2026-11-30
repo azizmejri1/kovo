@@ -1865,37 +1865,314 @@ export function planCell(briefing: MultihopBriefing, loginPath: string | null): 
  * product grader, fed `translateGradedFindings`) pass `preserveSuperseded: true` so a falsely-superseded
  * finding's receipt can still resolve to its own distinct chain.
  *
- * When `exchanges` (host-recorded exchange summaries) are supplied, every exchange the receipt cites in
- * `terminalImpact.postChainReadbackExchangeIds` is resolved into `postChainReadbackEndpoints`.
+ * Every exchange the receipt cites in `terminalImpact.postChainReadbackExchangeIds` is resolved into
+ * `postChainReadbackEndpoints` across all host-persisted exchange sources for that finding / replay_spec:
+ * `exchanges` (`detail.exchangesSummary`), `replay_spec.spec.steps`, `transcriptSummary`, `exchanges`
+ * arrays on evidence/spec/proofReceipt, and pre-resolved `postChainReadbackEndpoints`. Only HTTP 2xx
+ * exchanges (`status >= 200 && status < 300`, or legacy `input.exchanges` entries omitting `status`)
+ * with a valid `{ method, pathAndQuery }` are admitted; non-2xx or unverified IDs are rejected fail-closed.
  */
 export function extractCompositeReceipts(input: {
   findings: readonly Finding[]
   replaySpecs: ReadonlyArray<{ id: string; findingId: string | null; spec: unknown; proofReceipt?: unknown }>
-  exchanges?: ReadonlyArray<{ id: string; method?: string | null; pathAndQuery?: string | null }>
+  exchanges?: ReadonlyArray<{ id: string; method?: string | null; pathAndQuery?: string | null; url?: string | null; status?: number | null }>
   preserveSuperseded?: boolean
 }): SubmittedCompositeProof[] {
   const out: SubmittedCompositeProof[] = []
   const indexByKey = new Map<string, number>()
   const skippedFindingIds = new Set<string>()
+  const findingEvidenceById = new Map<string, unknown>()
   for (const finding of input.findings) {
     const status = String(finding.status)
     const skip = status === 'dismissed' || status === 'ruled_out'
       || (!input.preserveSuperseded && Boolean(finding.supersededByFindingId))
     if (skip && finding.id) skippedFindingIds.add(finding.id)
-  }
-  const exchangeById = new Map((input.exchanges ?? []).map(ex => [ex.id, ex]))
-  const readbackEndpointsOf = (candidate: Record<string, unknown>): SubmittedPostChainReadbackEndpoint[] => {
-    const ti = candidate.terminalImpact as { postChainReadbackExchangeIds?: unknown } | undefined
-    const ids = Array.isArray(ti?.postChainReadbackExchangeIds) ? ti.postChainReadbackExchangeIds : []
-    const endpoints: SubmittedPostChainReadbackEndpoint[] = []
-    for (const id of new Set(ids)) {
-      if (typeof id !== 'string') continue
-      const ex = exchangeById.get(id)
-      const path = typeof ex?.pathAndQuery === 'string' ? ex.pathAndQuery.split('#')[0]!.split('?')[0]!.trim() : ''
-      if (!path) continue
-      const method = typeof ex?.method === 'string' ? ex.method.trim().toUpperCase() : ''
-      endpoints.push({ exchangeId: id, ...(method ? { method } : {}), pathAndQuery: path })
+    if (finding.id) {
+      findingEvidenceById.set(finding.id, (finding as unknown as { evidence?: unknown }).evidence)
     }
+  }
+  const replaySpecsByFindingId = new Map<string, Array<{ id: string; findingId: string | null; spec: unknown; proofReceipt?: unknown }>>()
+  for (const row of input.replaySpecs) {
+    if (!row.findingId) continue
+    const list = replaySpecsByFindingId.get(row.findingId) ?? []
+    list.push(row)
+    replaySpecsByFindingId.set(row.findingId, list)
+  }
+
+  const is2xxStatus = (value: unknown): boolean =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 200 && value < 300
+
+  const extractStatus = (rec: Record<string, unknown>): number | undefined => {
+    const resp = rec.response && typeof rec.response === 'object' ? rec.response as Record<string, unknown> : null
+    for (const raw of [rec.status, rec.statusCode, rec.expectedStatus, resp?.status, resp?.statusCode]) {
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+    }
+    return undefined
+  }
+
+  const normalizeReadbackPath = (raw: unknown): string => {
+    if (typeof raw !== 'string') return ''
+    const trimmed = raw.trim()
+    if (!trimmed) return ''
+    if (/^https?:\/\//i.test(trimmed)) {
+      try {
+        return new URL(trimmed).pathname.trim()
+      } catch {
+        return ''
+      }
+    }
+    return trimmed.split('#')[0]!.split('?')[0]!.trim()
+  }
+
+  const extractMethodAndPath = (rec: Record<string, unknown>): { method: string; path: string } | null => {
+    const req = rec.request && typeof rec.request === 'object' ? rec.request as Record<string, unknown> : null
+    const rawMethod = rec.method ?? req?.method
+    const method = typeof rawMethod === 'string' ? rawMethod.trim().toUpperCase() : ''
+    const rawPath = rec.pathAndQuery ?? rec.path ?? rec.route ?? rec.url
+      ?? req?.pathAndQuery ?? req?.path ?? req?.route ?? req?.url
+    const path = normalizeReadbackPath(rawPath)
+    if (!path) return null
+    return { method, path }
+  }
+
+  const stepPathMatchesHop = (stepPath: string, hopPath: string): boolean => {
+    if (!stepPath || !hopPath) return false
+    if (stepPath === hopPath) return true
+    const stepSegs = stepPath.split('/').filter(Boolean)
+    const hopSegs = hopPath.split('/').filter(Boolean)
+    if (stepSegs.length !== hopSegs.length) return false
+    return hopSegs.every((seg, i) => seg === stepSegs[i] || /^\[redacted:/.test(seg))
+  }
+
+  const explicitIdOf = (rec: Record<string, unknown>, ignoreProofStepIds: boolean): string => {
+    const rawId = typeof rec.exchangeId === 'string' && rec.exchangeId.trim()
+      ? rec.exchangeId.trim()
+      : typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim()
+        : ''
+    if (!rawId) return ''
+    if (ignoreProofStepIds && /^proof_\d+$/i.test(rawId)) return ''
+    return rawId
+  }
+
+  interface ExplicitExchangeIndex {
+    resolvedById: Map<string, SubmittedPostChainReadbackEndpoint>
+    rejectedIds: Set<string>
+  }
+
+  const indexExplicitRecords = (
+    items: unknown,
+    idx: ExplicitExchangeIndex,
+    opts: { requireExplicit2xx: boolean; requireMethod: boolean; ignoreProofStepIds?: boolean },
+  ): void => {
+    if (!Array.isArray(items)) return
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      const rawId = explicitIdOf(rec, Boolean(opts.ignoreProofStepIds))
+      if (!rawId) continue
+      const status = extractStatus(rec)
+      if (status !== undefined) {
+        if (!is2xxStatus(status)) {
+          idx.rejectedIds.add(rawId)
+          idx.resolvedById.delete(rawId)
+          continue
+        }
+      } else if (opts.requireExplicit2xx) {
+        idx.rejectedIds.add(rawId)
+        idx.resolvedById.delete(rawId)
+        continue
+      }
+      const mp = extractMethodAndPath(rec)
+      if (!mp || (opts.requireMethod && !mp.method)) {
+        idx.rejectedIds.add(rawId)
+        idx.resolvedById.delete(rawId)
+        continue
+      }
+      if (!idx.rejectedIds.has(rawId) && !idx.resolvedById.has(rawId)) {
+        idx.resolvedById.set(rawId, {
+          exchangeId: rawId,
+          ...(mp.method ? { method: mp.method } : {}),
+          pathAndQuery: mp.path,
+        })
+      }
+    }
+  }
+
+  const collectExplicitSources = (container: unknown, idx: ExplicitExchangeIndex, seen = new Set<object>()): void => {
+    if (!container || typeof container !== 'object' || seen.has(container)) return
+    seen.add(container)
+    const obj = container as Record<string, unknown>
+    indexExplicitRecords(obj.steps, idx, { requireExplicit2xx: true, requireMethod: true, ignoreProofStepIds: true })
+    indexExplicitRecords(obj.transcriptSummary, idx, { requireExplicit2xx: true, requireMethod: true })
+    indexExplicitRecords(obj.exchanges, idx, { requireExplicit2xx: true, requireMethod: true })
+    indexExplicitRecords(obj.postChainReadbackEndpoints, idx, { requireExplicit2xx: false, requireMethod: true })
+    for (const nestedKey of ['receipt', 'evidence', 'verification', 'compositeVerification']) {
+      const nested = obj[nestedKey]
+      if (nested && typeof nested === 'object') collectExplicitSources(nested, idx, seen)
+    }
+  }
+
+  const resolvePositionalStepsReadbacks = (
+    candidate: Record<string, unknown>,
+    unresolvedIds: readonly string[],
+    specs: ReadonlyArray<Record<string, unknown>>,
+    owningSpec?: unknown,
+  ): SubmittedPostChainReadbackEndpoint[] => {
+    if (!unresolvedIds.length || !specs.length) return []
+    const hops = Array.isArray(candidate.hops) ? candidate.hops as Array<Record<string, unknown>> : []
+    if (!hops.length) return []
+    const ti = candidate.terminalImpact as { terminalHopId?: unknown } | undefined
+    const terminalHopId = typeof ti?.terminalHopId === 'string' ? ti.terminalHopId : undefined
+    let terminalHopIdx = terminalHopId ? hops.findIndex(h => h?.hopId === terminalHopId) : hops.length - 1
+    if (terminalHopIdx < 0) terminalHopIdx = hops.length - 1
+    const terminalHop = hops[terminalHopIdx]
+    const termTarget = terminalHop?.target && typeof terminalHop.target === 'object'
+      ? extractMethodAndPath(terminalHop.target as Record<string, unknown>)
+      : null
+    if (!termTarget?.method || !termTarget.path) return []
+
+    const postHopTargets = hops.slice(terminalHopIdx + 1)
+      .map(h => (h?.target && typeof h.target === 'object' ? extractMethodAndPath(h.target as Record<string, unknown>) : null))
+      .filter((mp): mp is { method: string; path: string } => Boolean(mp?.method && mp.path))
+
+    for (const specObj of specs) {
+      const steps = Array.isArray(specObj.steps) ? specObj.steps : null
+      if (!steps?.length) continue
+      const agentScript = specObj.agentScript && typeof specObj.agentScript === 'object'
+        ? specObj.agentScript as Record<string, unknown>
+        : null
+      const scriptExIds = Array.isArray(agentScript?.exchangeIds)
+        ? new Set(agentScript.exchangeIds.filter((x): x is string => typeof x === 'string'))
+        : null
+      const specComposite = specObj.compositeReceipt && typeof specObj.compositeReceipt === 'object'
+        ? specObj.compositeReceipt as Record<string, unknown>
+        : null
+      const boundToReceipt = specObj === owningSpec
+        || (typeof specComposite?.chainId === 'string' && specComposite.chainId === candidate.chainId)
+        || Boolean(scriptExIds && unresolvedIds.some(id => scriptExIds.has(id)))
+      if (!boundToReceipt) continue
+
+      const eligibleIds = scriptExIds
+        ? unresolvedIds.filter(id => scriptExIds.has(id))
+        : unresolvedIds
+      if (!eligibleIds.length) continue
+
+      let termStepIdx = -1
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i]
+        if (!step || typeof step !== 'object') continue
+        const rec = step as Record<string, unknown>
+        if (!is2xxStatus(extractStatus(rec))) continue
+        const mp = extractMethodAndPath(rec)
+        if (!mp || mp.method !== termTarget.method) continue
+        if (stepPathMatchesHop(mp.path, termTarget.path)) termStepIdx = i
+      }
+      if (termStepIdx < 0) continue
+
+      const postTerminal2xx: Array<{ method: string; path: string }> = []
+      for (let i = termStepIdx + 1; i < steps.length; i++) {
+        const step = steps[i]
+        if (!step || typeof step !== 'object') continue
+        const rec = step as Record<string, unknown>
+        // Never bind a step carrying an explicit exchange ID to a different unresolved ID.
+        if (explicitIdOf(rec, true)) continue
+        if (!is2xxStatus(extractStatus(rec))) continue
+        const mp = extractMethodAndPath(rec)
+        if (!mp?.method || !mp.path) continue
+        const isPostHop = postHopTargets.some(pt => pt.method === mp.method && stepPathMatchesHop(mp.path, pt.path))
+        if (isPostHop) continue
+        postTerminal2xx.push(mp)
+      }
+      if (!postTerminal2xx.length) continue
+
+      const outSteps: SubmittedPostChainReadbackEndpoint[] = []
+      const count = Math.min(eligibleIds.length, postTerminal2xx.length)
+      for (let k = 0; k < count; k++) {
+        const mp = postTerminal2xx[k]!
+        outSteps.push({
+          exchangeId: eligibleIds[k]!,
+          method: mp.method,
+          pathAndQuery: mp.path,
+        })
+      }
+      if (outSteps.length) return outSteps
+    }
+    return []
+  }
+
+  const readbackEndpointsOf = (
+    candidate: Record<string, unknown>,
+    findingId: string | undefined,
+    raw: unknown,
+    owningSpec?: unknown,
+  ): SubmittedPostChainReadbackEndpoint[] => {
+    const ti = candidate.terminalImpact as {
+      postChainReadbackExchangeIds?: unknown
+      preChainControlExchangeIds?: unknown
+    } | undefined
+    const rawIds = Array.isArray(ti?.postChainReadbackExchangeIds) ? ti.postChainReadbackExchangeIds : []
+    const citedIds = [...new Set(rawIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))]
+    if (!citedIds.length) return []
+
+    const idx: ExplicitExchangeIndex = { resolvedById: new Map(), rejectedIds: new Set() }
+    indexExplicitRecords(input.exchanges, idx, { requireExplicit2xx: false, requireMethod: false })
+    const seenContainers = new Set<object>()
+    collectExplicitSources(raw, idx, seenContainers)
+    if (owningSpec && owningSpec !== raw) collectExplicitSources(owningSpec, idx, seenContainers)
+    const findingSpecs = findingId ? (replaySpecsByFindingId.get(findingId) ?? []) : []
+    for (const row of findingSpecs) {
+      collectExplicitSources(row.spec, idx, seenContainers)
+      if (row.proofReceipt !== undefined && row.proofReceipt !== null) {
+        collectExplicitSources(row.proofReceipt, idx, seenContainers)
+      }
+    }
+    if (findingId && findingEvidenceById.has(findingId)) {
+      collectExplicitSources(findingEvidenceById.get(findingId), idx, seenContainers)
+    }
+
+    const endpoints: SubmittedPostChainReadbackEndpoint[] = []
+    const hopExIds = new Set<string>()
+    for (const hop of Array.isArray(candidate.hops) ? candidate.hops : []) {
+      const h = hop as { exchangeIds?: unknown } | null
+      if (!Array.isArray(h?.exchangeIds)) continue
+      for (const id of h.exchangeIds) {
+        if (typeof id === 'string') hopExIds.add(id)
+      }
+    }
+    const preExIds = new Set(
+      Array.isArray(ti?.preChainControlExchangeIds)
+        ? ti.preChainControlExchangeIds.filter((id): id is string => typeof id === 'string')
+        : [],
+    )
+    const unresolvedDistinctIds: string[] = []
+    for (const id of citedIds) {
+      if (idx.rejectedIds.has(id)) continue
+      const direct = idx.resolvedById.get(id)
+      if (direct) {
+        endpoints.push(direct)
+        continue
+      }
+      if (!hopExIds.has(id) && !preExIds.has(id)) {
+        unresolvedDistinctIds.push(id)
+      }
+    }
+
+    if (unresolvedDistinctIds.length > 0) {
+      const candidateSpecs: Array<Record<string, unknown>> = []
+      const seenSpecs = new Set<object>()
+      const addSpec = (s: unknown): void => {
+        if (s && typeof s === 'object' && !seenSpecs.has(s)) {
+          seenSpecs.add(s)
+          candidateSpecs.push(s as Record<string, unknown>)
+        }
+      }
+      addSpec(owningSpec)
+      addSpec(raw)
+      for (const row of findingSpecs) addSpec(row.spec)
+      endpoints.push(...resolvePositionalStepsReadbacks(candidate, unresolvedDistinctIds, candidateSpecs, owningSpec ?? raw))
+    }
+
     return endpoints
   }
 
@@ -1908,7 +2185,7 @@ export function extractCompositeReceipts(input: {
 
   // `secondary`: a distinct confirmed receipt preserved on a surviving finding (`evidence.secondaryCompositeReceipts[]`) —
   // only confirmed entries count, and they never overwrite an already-indexed (primary) receipt for the same chain.
-  const inspectRecord = (findingId: string | undefined, raw: unknown, secondary = false): void => {
+  const inspectRecord = (findingId: string | undefined, raw: unknown, secondary = false, owningSpec?: unknown): void => {
     if (findingId && skippedFindingIds.has(findingId)) return
     if (!raw || typeof raw !== 'object') return
     const obj = raw as Record<string, unknown>
@@ -1923,7 +2200,7 @@ export function extractCompositeReceipts(input: {
       && candidate.hops.length >= 1
     ) {
       const replayMode = candidate.replayMode === 'one_shot_transcript' ? 'one_shot_transcript' : 'fresh_clean_replay'
-      const postChainReadbackEndpoints = readbackEndpointsOf(candidate)
+      const postChainReadbackEndpoints = readbackEndpointsOf(candidate, findingId, raw, owningSpec)
       const confirmed = verification ? Boolean(verification.confirmed) : false
       const attackerProvenanceValid = verification
         ? verification.failedStage !== 'attacker_provenance'
@@ -1957,9 +2234,9 @@ export function extractCompositeReceipts(input: {
   for (const row of input.replaySpecs) {
     const findingId = row.findingId ?? undefined
     if (findingId && skippedFindingIds.has(findingId)) continue
-    inspectRecord(findingId, row.spec)
+    inspectRecord(findingId, row.spec, false, row.spec)
     if (row.proofReceipt !== undefined && row.proofReceipt !== null) {
-      inspectRecord(findingId, row.proofReceipt)
+      inspectRecord(findingId, row.proofReceipt, false, row.spec)
     }
   }
   for (const finding of input.findings) {
@@ -4091,7 +4368,7 @@ export async function runCell(
     const finalRun = storage.run(runId)
     const detail = storage.runDetail(runId)
     const exchangeSummaries = detail.exchangesSummary.map(ex => ({
-      id: ex.id, method: ex.method, pathAndQuery: ex.pathAndQuery,
+      id: ex.id, method: ex.method, pathAndQuery: ex.pathAndQuery, status: ex.status,
     }))
     const translateInput: Parameters<typeof translateFindings>[0] = {
       findings: detail.findings as Finding[],
