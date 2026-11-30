@@ -29,7 +29,7 @@ import type {
 } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { chainFindingDedupKey } from '../../../report-summary.ts'
-import { canonicalAliasOrigin, classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, mergeChainFindingWithCompositeUpgrade, originPolicyFromBrokerExchanges, sortChainDuplicateRows, type BrokerExchangeOriginLike, type CompositeChainDedupSignature, type OriginPolicy } from '../../core/dedup/composite-chain-dedup.ts'
+import { canonicalAliasOrigin, classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, matchesSameTerminalCrossClassCompositeRow, mergeChainFindingWithCompositeUpgrade, originPolicyFromBrokerExchanges, sortChainDuplicateRows, type BrokerExchangeOriginLike, type CompositeChainDedupSignature, type OriginPolicy } from '../../core/dedup/composite-chain-dedup.ts'
 export { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, sortChainDuplicateRows, type CompositeChainDedupSignature }
 import type { FindingProvenance, FindingVerificationClass } from '../../../report-summary.ts'
 import { isTerminalRunStatus } from '../../run-status.ts'
@@ -2289,8 +2289,8 @@ export class FindingsRepository {
       if (candidateHash && rowHash && candidateHash === rowHash) return true
       // W2-P2 quotient (before the class gate): one host-anchored root edge, strict D2=B on the ROOT-HOP origin, collapses lateral terminals (blast-radius rollup on merge).
       if (candidate.status === 'confirmed' && row.finding.status === 'confirmed' && candidate.evidence?.compositeReceipt && classifyRootViolationQuotientPair(candidate, row.finding, originPolicy) !== 'none') return true
-      const sameClass = Boolean(candidateCwe && (row.finding.cwe ?? '').trim().toUpperCase() === candidateCwe)
-      if (candidateHash && rowHash && !sameClass) return false
+      const sameClass = Boolean(candidateCwe && (row.finding.cwe ?? '').trim().toUpperCase() === candidateCwe), crossClass = !sameClass && Boolean(candidateCompSig && candidateCompSig.hopCount >= 2) && matchesSameTerminalCrossClassCompositeRow({ origin: candidate.origin, cwe: candidateCwe }, candidateCompSig, row, originPolicy).matched // Fix 2: same-terminal compatible CWEs (e.g. integrity forgery onto economic logic), both real multi-hop
+      if (crossClass || (candidateHash && rowHash && !sameClass)) return crossClass
       if (candidateCompSig && candidateCompSig.hopCount >= 2 && sameClass) {
         const res = matchesSameClassCompositeDuplicateRow(candidate.origin, candidateCompSig, row, originPolicy)
         rowCompSigById.set(row.id, res.rowSig)

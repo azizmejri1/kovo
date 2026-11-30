@@ -25,6 +25,9 @@ import { DerivedCapabilityVault, type DerivedCapabilityMeta } from '../../bounda
 import { evaluateCompositeScriptVerdict, type V8CompositeProofBundle } from '../../kernel/receipts/composite-script.ts'
 import { createEgressSanitizer, type EgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
+import { isCredentiallessExchange, UNAUTHENTICATED_HOP_ACTOR } from '../../core/dedup/root-violation-edge.ts'
+/** Re-exported for retest replay: the host `'unauthenticated'` hop actor replays credentialless (never a default persona). */
+export { personaForHopActor } from '../../core/dedup/root-violation-edge.ts'
 import { resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import { buildAgentScriptReceipt } from '../../proof-receipt.ts'
 import type { ProofReceipt, ReceiptVerification, ScriptProofExchange } from '../../proof-receipt.ts'
@@ -193,17 +196,31 @@ export function guardVaultAgainstPlaceholderReseal(vault: DerivedCapabilityVault
   return vault
 }
 
-function extractHopActors(receipt: CompositeProofReceipt, transcript: HostSignedTranscript): Record<string, string | null> {
+type HostEntry = NonNullable<HostSignedTranscript['entries']>[number]
+const NETWORK_OPS: ReadonlySet<string> = new Set(['http', 'http2', 'race'])
+
+/** A host network exchange observed with no persona, capability, host-bound identity, session, or credential header. */
+function isCredentiallessHostEntry(e: HostEntry): boolean {
+  const wire = e.wireCredentialProvenance
+  if ((e.op && !NETWORK_OPS.has(e.op)) || wire?.authenticated || (e.step.actor.auth && e.step.actor.auth !== 'unknown')) return false
+  const headerNames = e.step.requestHeaders ? [...Object.keys(e.step.requestHeaders), ...(wire?.headerNames ?? []), ...(wire?.cookieNames?.length ? ['cookie'] : [])] : null
+  return isCredentiallessExchange([
+    e.actorPersona, e.step.actor.handle, e.step.actor.role, e.step.actor.tenant, e.actorRoleLabel, e.actorTenant, e.actorPrivilege,
+    e.sessionId, e.consumedCapabilityId, e.consumedCapabilities ?? [], e.cryptoAttestations ?? [], wire?.personaHandle, wire?.session,
+  ], headerNames)
+}
+
+/**
+ * Host persona per composite hop: the first resolved exchange's host persona / actor handle; `'unauthenticated'` when
+ * the hop resolved >=1 exchange and every one was observed credentialless; `null` (unknown) otherwise.
+ */
+export function extractHopActors(receipt: CompositeProofReceipt, transcript: HostSignedTranscript): Record<string, string | null> {
   const byId = new Map((transcript.entries ?? []).map(entry => [entry.exchangeId, entry]))
   const actors: Record<string, string | null> = {}
   for (const hop of receipt.hops) {
-    let persona: string | null = null
-    for (const exId of hop.exchangeIds) {
-      const entry = byId.get(exId)
-      if (entry?.actorPersona) { persona = entry.actorPersona; break }
-      if (entry?.step.actor.handle) { persona = entry.step.actor.handle; break }
-    }
-    actors[hop.hopId] = persona
+    const entries = hop.exchangeIds.map(exId => byId.get(exId)).filter((e): e is HostEntry => Boolean(e))
+    const persona = entries.map(e => e.actorPersona || e.step.actor.handle).find(Boolean) ?? null
+    actors[hop.hopId] = persona ?? (entries.length > 0 && entries.every(isCredentiallessHostEntry) ? UNAUTHENTICATED_HOP_ACTOR : null)
   }
   return actors
 }

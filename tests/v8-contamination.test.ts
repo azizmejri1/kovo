@@ -585,7 +585,8 @@ describe('v8 multihop-saas product runner (scripts/benchmark-multihop.ts)', () =
           // planCell emits Execution-parseable tenant-scoped roleLabels ending with (org_a)/(org_b)
           const loginPath = pickLoginPath(white)
           const planned = planCell(white, loginPath)
-          assert.equal(planned.personas.length, 6)
+          // 6 briefing accounts + 1 secondary tenant session for the multi-membership persona (admin in org_a).
+          assert.equal(planned.personas.length, 7)
           const parsedTenants = tenantLabelsFromRoleLabels(planned.personas.map(p => p.roleLabel))
           assert.deepEqual(parsedTenants, ['org_a', 'org_b'], `${appName} should extract org_a & org_b`)
           for (const p of planned.personas) {
@@ -600,6 +601,9 @@ describe('v8 multihop-saas product runner (scripts/benchmark-multihop.ts)', () =
           assert.equal(dual.tenantId, 'org_b')
           assert.match(dual.roleLabel, /^viewer \[.*memberships=admin:org_a,viewer:org_b\] \(org_b\)$/)
           assert.deepEqual(dual.loginBodyFields, { tenant: dual.orgSlug })
+          const dualOther = planned.personas.find(p => p.handle === 'dual_member__org_a')!
+          assert.equal(dualOther.tenantId, 'org_a')
+          assert.deepEqual(dualOther.loginBodyFields, { tenant: dualOther.orgSlug })
 
           // Defense-in-depth: injecting admin_bot into a briefing fails closed in planCell
           assert.throws(

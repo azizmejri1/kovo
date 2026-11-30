@@ -77,6 +77,38 @@ export function isGenericSharedAuthOrUtilityEndpoint(normalizedEndpoint: string)
 }
 
 const text = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
+
+/**
+ * Host `hopActors` marker for a hop whose resolved exchanges were ALL observed credentialless (no persona, no
+ * capability, no host-bound identity, no credential-bearing header). Distinct from `null`, which means unknown.
+ */
+export const UNAUTHENTICATED_HOP_ACTOR = 'unauthenticated'
+
+/** True for the host `'unauthenticated'` hop-actor marker (case-insensitive). The single authoritative check. */
+export const isUnauthenticatedActor = (actor: unknown): boolean =>
+  typeof actor === 'string' && actor.trim().toLowerCase() === UNAUTHENTICATED_HOP_ACTOR
+
+/**
+ * Replay / ledger persona for a host hop actor: `null` for the `'unauthenticated'` marker (faithful credentialless
+ * replay; the marker is never a persona handle and never falls back to a default persona), else `actor ?? fallback`.
+ */
+export function personaForHopActor<F extends string | null>(actor: string | null | undefined, fallback: F): string | F | null {
+  return isUnauthenticatedActor(actor) ? null : (actor ?? fallback)
+}
+
+/** Request header names that carry a credential (names only; values are never read). */
+const CREDENTIAL_HEADER_NAME_RE = /^(?:(?:proxy-)?authorization|cookie|(?:x-)?(?:api|auth|access|session|bearer|jwt|token|secret|csrf|xsrf)[-_]?(?:key|token|id|secret)?)$/i
+
+/**
+ * True when an observed exchange carries no credential: every identity marker (persona handle, capability handle,
+ * host-bound tenant / role / label, session) is empty AND `headerNames` was observed (non-null) with no
+ * credential-bearing header name. An unobserved header map (`null`) is never treated as credentialless.
+ */
+export function isCredentiallessExchange(identityMarkers: readonly unknown[], headerNames: Iterable<string> | null | undefined): boolean {
+  if (!headerNames || identityMarkers.some(m => (Array.isArray(m) ? m.length > 0 : Boolean(text(m))))) return false
+  for (const name of headerNames) if (CREDENTIAL_HEADER_NAME_RE.test(String(name).trim())) return false
+  return true
+}
 const snake = (v: unknown): string => (text(v) ?? '').toLowerCase().replace(/[\s-]+/g, '_')
 const cmp = (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0)
 
@@ -218,6 +250,8 @@ export interface CallerDenial {
 /** Dedup subject plus the optional host-observed caller denials the root-mint selector reads. */
 export interface RootMintSubject extends DedupSubject {
   readonly callerDenials?: readonly CallerDenial[] | null
+  /** Host-observed `principal:<tenant>:<role>` per hop id (`evidence.hopPrincipals`); anchors unauthenticated root mints. */
+  readonly hopPrincipals?: HopPrincipalMap | null
 }
 
 /** Hop ids reachable from `fromId` over `value_binding` edges only (the minted credential's lineage). */
@@ -239,7 +273,9 @@ function valueBindingDescendants(receipt: ReceiptLike, fromId: string): Set<stri
  * DAG-minted credential, so downstream signed-URL / secondary mints are skipped), and (R3) is the `value_binding`
  * ancestor of the terminal's credential with privilege-crossing evidence: (i) a verified `proofReceipt.vulnClass`,
  * (ii) a minted-credential consumer resolving to a different host principal, or (iii) a clean 401/403 for `H`'s
- * caller on a downstream route the minted credential passes. `null` when `hopActors` is absent or nothing qualifies.
+ * caller on a downstream route the minted credential passes. A host-observed `'unauthenticated'` caller qualifies
+ * under the same R1/R3 gates (a credentialless mint whose lineage crosses a boundary); an unauthenticated consumer
+ * never counts as R3-ii crossing evidence. `null` when `hopActors` is absent or nothing qualifies.
  */
 export function selectPersonaRootMintHop(rawReceipt: unknown, hopActors: HopActorsLike, callerDenials?: readonly CallerDenial[] | null): HopLike | null {
   const receipt = receiptOf({ origin: null, compositeReceipt: rawReceipt })
@@ -255,12 +291,12 @@ export function selectPersonaRootMintHop(rawReceipt: unknown, hopActors: HopActo
     const parsed = parseRoute(hop.target?.pathAndQuery, hop.target?.method)
     if (!parsed || isGenericSharedAuthOrUtilityEndpoint(parsed.route)) continue
     const caller = hostPrincipalOfActors(hopActors, hop)
-    if (!caller) continue // R2
+    if (!caller) continue // R2 (a host persona, or the host-observed `'unauthenticated'` marker gated by R3 below)
     const lineage = valueBindingDescendants(receipt, id)
     if (!termId || !lineage.has(termId)) continue // R3: the terminal's credential descends from H
     if (text(hop.proofReceipt?.vulnClass)) return hop // R3-i
     const crossesPrincipal = causalEdgesOf(receipt).some(e => e.kind === 'value_binding' && text(e.fromHopId) === id && text(e.capabilityHandle)
-      && (p => p !== null && p !== caller)(hostPrincipalOfActors(hopActors, byId.get(text(e.toHopId) ?? ''))))
+      && (p => p !== null && p !== caller && !isUnauthenticatedActor(p))(hostPrincipalOfActors(hopActors, byId.get(text(e.toHopId) ?? ''))))
     if (crossesPrincipal) return hop // R3-ii
     const deniedDownstream = (callerDenials ?? []).some(d => text(d?.principal)?.toLowerCase() === caller && [...lineage].some(down => {
       const r = parseRoute(byId.get(down)?.target?.pathAndQuery, byId.get(down)?.target?.method)
@@ -274,11 +310,36 @@ export function selectPersonaRootMintHop(rawReceipt: unknown, hopActors: HopActo
 
 const MAX_CALLER_DENIALS = 32
 
-/** Host-observed clean 401/403 responses per host persona (never `cap:` handles), deduplicated and bounded. */
+/** Host-bound identity fields a signed transcript request carries beyond `VerifyTranscriptLike` (read structurally). */
+interface TranscriptRequestIdentityLike {
+  readonly personaHandle?: string | null
+  readonly consumedCapabilityId?: string | null
+  readonly derivedFromCapabilityId?: string | null
+  readonly actorRoleLabel?: string | null
+  readonly actorTenant?: string | null
+  readonly actorPrivilege?: string | null
+  readonly headers?: Readonly<Record<string, string>> | null
+}
+
+/** Host principal of a transcript request: its persona handle, else `'unauthenticated'` when observed credentialless. */
+function requestPrincipal(raw: unknown): string | null {
+  const req = (raw && typeof raw === 'object' ? raw : {}) as TranscriptRequestIdentityLike
+  const persona = text(req.personaHandle)?.toLowerCase()
+  if (persona) return persona
+  const headers = req.headers && typeof req.headers === 'object' ? Object.keys(req.headers) : null
+  return isCredentiallessExchange([req.consumedCapabilityId, req.derivedFromCapabilityId, req.actorRoleLabel, req.actorTenant, req.actorPrivilege], headers)
+    ? UNAUTHENTICATED_HOP_ACTOR
+    : null
+}
+
+/**
+ * Host-observed clean 401/403 responses per host persona (never `cap:` handles), deduplicated and bounded; a request
+ * observed credentialless records principal `'unauthenticated'`.
+ */
 function callerDenialsFromTranscript(proof: VerifyTranscriptLike | null | undefined): CallerDenial[] {
   const out = new Map<string, CallerDenial>()
   for (const rec of proof?.transcriptRecords ?? []) {
-    const principal = text(rec?.request?.personaHandle)?.toLowerCase()
+    const principal = requestPrincipal(rec?.request)
     const parsed = parseRoute(rec?.request?.pathAndQuery, rec?.request?.method)
     if (!principal || /^cap:/i.test(principal) || !parsed || (rec?.response?.status !== 401 && rec?.response?.status !== 403)) continue
     out.set(`${principal} ${parsed.method ?? ''} ${parsed.route}`, Object.freeze({ principal, method: parsed.method, route: parsed.route }))
@@ -286,10 +347,50 @@ function callerDenialsFromTranscript(proof: VerifyTranscriptLike | null | undefi
   return [...out.entries()].sort(([a], [b]) => cmp(a, b)).slice(0, MAX_CALLER_DENIALS).map(([, d]) => d)
 }
 
-/** `evidence` plus the proof transcript's host-observed caller denials (`evidence.callerDenials`, R3-iii) when any exist. */
+/** Host-observed principal key (`principal:<tenant>:<role>`) per hop id: the hop's first signed request carrying a host-bound tenant. */
+export type HopPrincipalMap = Readonly<Record<string, string>>
+
+/**
+ * `principal:<tenant>:<role>` of every composite hop whose cited exchanges carry a host-bound tenant (`actorTenant`,
+ * server-bound for capability-injected credentials); role is `*` when the host bound none. Empty without a receipt.
+ */
+function hopPrincipalsFromTranscript(evidence: Record<string, unknown>, proof: VerifyTranscriptLike | null | undefined): Record<string, string> {
+  const receipt = receiptOf({ origin: null, compositeReceipt: evidence.compositeReceipt })
+  const byExchange = new Map<string, TranscriptRequestIdentityLike>()
+  for (const rec of proof?.transcriptRecords ?? []) {
+    if (text(rec?.exchangeId) && rec?.request && typeof rec.request === 'object') byExchange.set(text(rec.exchangeId)!, rec.request as TranscriptRequestIdentityLike)
+  }
+  const out: Record<string, string> = {}
+  for (const hop of receipt && byExchange.size > 0 ? receipt.hops : []) {
+    const id = text(hop?.hopId)
+    const ids = Array.isArray((hop as { exchangeIds?: unknown })?.exchangeIds) ? (hop as { exchangeIds: unknown[] }).exchangeIds : []
+    const req = ids.map(x => byExchange.get(text(x) ?? '')).find(r => text(r?.actorTenant))
+    if (id && req) out[id] = `principal:${snake(req.actorTenant)}:${snake(req.actorPrivilege) || '*'}`
+  }
+  return out
+}
+
+/**
+ * `evidence` plus the proof transcript's host-observed root-anchor facts: caller denials (`evidence.callerDenials`,
+ * R3-iii) and per-hop host principals (`evidence.hopPrincipals`) when any exist; the same reference otherwise.
+ */
 export function withCallerDenials<E extends Record<string, unknown>>(evidence: E, proof: VerifyTranscriptLike | null | undefined): E {
   const callerDenials = callerDenialsFromTranscript(proof)
-  return callerDenials.length > 0 ? { ...evidence, callerDenials } : evidence
+  const hopPrincipals = hopPrincipalsFromTranscript(evidence, proof)
+  if (callerDenials.length === 0 && Object.keys(hopPrincipals).length === 0) return evidence
+  return { ...evidence, ...(callerDenials.length > 0 ? { callerDenials } : {}), ...(Object.keys(hopPrincipals).length > 0 ? { hopPrincipals } : {}) }
+}
+
+/**
+ * Host-observed target authority of an UNAUTHENTICATED root mint: the root hop's own host principal, else the first
+ * (hop order) `value_binding` descendant of the root carrying one — the session the minted credential resolved to.
+ */
+function unauthenticatedMintAuthority(receipt: ReceiptLike, root: HopLike, hopPrincipals: HopPrincipalMap | null | undefined): string | null {
+  const rootId = text(root.hopId)
+  if (!rootId || !hopPrincipals || typeof hopPrincipals !== 'object') return null
+  const principalOf = (id: string | null): string | null => (id ? text((hopPrincipals as Record<string, unknown>)[id]) : null)
+  const lineage = valueBindingDescendants(receipt, rootId)
+  return principalOf(rootId) ?? receipt.hops.map(h => text(h?.hopId)).filter(id => id && lineage.has(id)).map(principalOf).find(Boolean) ?? null
 }
 
 /**
@@ -357,13 +458,16 @@ export function extractRootViolationEdge(subject: RootMintSubject): RootViolatio
   for (const hop of rootHopCandidates(receipt, terminalHopOf(receipt), subject)) {
     const parsed = parseRoute(hop.target?.pathAndQuery, hop.target?.method)
     if (!parsed) continue
+    const sourcePrincipal = hostPrincipalOf(subject, hop)
     const edge = finalizeEdge({
       origin: normalizeOrigin(text(hop.target?.origin) ?? text(subject.origin) ?? ''),
       rootStepMethod: parsed.method,
       rootStepRouteTemplate: parsed.route,
       boundaryClass: 'acquired_capability_lineage',
-      sourcePrincipal: hostPrincipalOf(subject, hop),
-      targetAuthority: scrubbedTargetAuthority(hop, parsed, inChainMintedIds(receipt, hop)),
+      sourcePrincipal,
+      // An unauthenticated root mint is anchored by the host-observed principal its credential resolved to.
+      targetAuthority: scrubbedTargetAuthority(hop, parsed, inChainMintedIds(receipt, hop))
+        ?? (isUnauthenticatedActor(sourcePrincipal) ? unauthenticatedMintAuthority(receipt, hop, subject.hopPrincipals) : null),
       acquiredCapabilityKind: producedCapabilityKind(hop),
       vulnFamily: canonicalVulnFamily(hop.proofReceipt?.vulnClass),
       identityEvidenceKey: null,
@@ -373,9 +477,14 @@ export function extractRootViolationEdge(subject: RootMintSubject): RootViolatio
   return null
 }
 
-/** A root edge anchored to a host-verified root entity, principal, or credential identity (never a per-run handle). */
+/**
+ * A root edge anchored to a host-verified root entity, principal, or credential identity (never a per-run handle).
+ * The `'unauthenticated'` source marker alone never anchors: it names no principal, so two unanchored credentialless
+ * mints on one route must not collide.
+ */
 export const isAnchoredRootEdge = (edge: RootViolationEdge | null | undefined): edge is RootViolationEdge =>
-  Boolean(edge && (text(edge.targetAuthority) || text(edge.sourcePrincipal) || text(edge.identityEvidenceKey)))
+  Boolean(edge && (text(edge.targetAuthority) || text(edge.identityEvidenceKey)
+    || (text(edge.sourcePrincipal) && !isUnauthenticatedActor(edge.sourcePrincipal))))
 
 /**
  * Two root edges are the same root violation: strict D2=B root-hop origin, compatible root-hop family
