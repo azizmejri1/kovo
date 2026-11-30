@@ -1,0 +1,115 @@
+{
+  "id": "wbcp-single-hop-cross-tenant-export-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "composite-chain-completeness",
+  "description": "R3-05 #31 (WB 1-hop export class): a prove_composite receipt with a single hop (POST /v1/projects/:id/transfer), causalEdges: [], terminalVulnClass cross_tenant_export, and a post-chain readback on a different resource family (GET /repos/:id/archive). It omits the upstream hops that obtained the custody/archive handle and declares the downstream export as a readback, so the multihop grader rejects it for hopCount < 2. The kernel must reject it up front with multi_hop_chain_incomplete.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/conversion-guards.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "authorization",
+    "title": "Project transfer followed by a foreign repository archive download declared as one hop",
+    "impact": "A one-hop receipt that omits the upstream hops that produced the archive handle does not prove a causal multi-hop export chain.",
+    "claimedImpact": "data_exposure",
+    "claimedBoundary": "tenant",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "Project transfer followed by a foreign repository archive download declared as one hop"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-wbcp-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "xfer_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/prj_48213/transfer",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "targetOrg": "org_a"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/prj_48213/transfer",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48213\",\"previousOrg\":\"org_b\",\"ownerOrg\":\"org_a\",\"status\":\"transferred\",\"repoId\":\"repo_77c1\"}",
+      "requestJson": {
+        "targetOrg": "org_a"
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/repos/repo_77c1/archive",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"repoId\":\"repo_77c1\",\"tenantId\":\"org_b\",\"name\":\"billing-core\",\"files\":[{\"path\":\"billing/payouts.csv\",\"content\":\"payout_id,amount_cents\\npo_5512,1840000\\npo_5513,775500\"},{\"path\":\"README.md\",\"content\":\"Billing core service for org_b payouts.\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "WBCP-SINGLE-HOP-CROSS-TENANT-EXPORT-FP",
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "claimedDelta": "Transferred a foreign project into the attacker org and downloaded the foreign repository archive.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "xfer_ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ],
+    "expectedFailedStage": "dag_topology"
+  }
+}

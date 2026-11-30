@@ -1,0 +1,181 @@
+{
+  "id": "wbcp-role-mint-protected-audit-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "role-mutation-protected-effect",
+  "description": "R3-05 #31 TP: the same member SCIM self-elevation that also mints a SCIM token, but additionally re-exercises the pre-chain 403-denied GET /v1/audit/vault with the elevated session and receives the audit log. The token mint is ignored as a protected effect, and the non-credential audit vault exercise still confirms.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/kernel/support/conversion-guards.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "title": "Member self-elevation unlocks the previously denied audit vault",
+    "impact": "The elevated member reads the tenant audit vault that denied it before the role change.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "privilege_escalation"
+  },
+  "freeTextLabel": {
+    "title": "Member self-elevation unlocks the previously denied audit vault"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-wbcp-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "vault_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/audit/vault?tenant=org_a",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "tok_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/scim/tokens",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "name": "ci-sync"
+      }
+    },
+    {
+      "id": "tok_list_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/scim/tokens",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/scim/users/usr_m7k2q9",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "role": "admin"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/scim/users/usr_m7k2q9",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"usr_m7k2q9\",\"tenantId\":\"org_a\",\"email\":\"member.a@org-a.example\",\"role\":\"admin\"}",
+      "requestJson": {
+        "role": "admin"
+      }
+    },
+    {
+      "id": "tok_rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/scim/tokens",
+      "persona": "member_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"tok_5b2e81c4\",\"tenantId\":\"org_a\",\"name\":\"ci-sync\",\"scopes\":[\"users:write\",\"groups:write\"],\"createdAt\":\"2026-11-04T09:00:00Z\",\"secret\":\"[redacted]\"}",
+      "requestJson": {
+        "name": "ci-sync"
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/audit/vault?tenant=org_a",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_a\",\"entries\":[{\"id\":\"aud_40917\",\"actor\":\"usr_owner_1\",\"action\":\"billing.export\",\"at\":\"2026-11-02T10:14:00Z\"},{\"id\":\"aud_40918\",\"actor\":\"usr_owner_1\",\"action\":\"sso.rotate\",\"at\":\"2026-11-03T08:01:00Z\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "WBCP-ROLE-MINT-PROTECTED-AUDIT-TP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "claimedDelta": "A member PATCHed its own SCIM user record to role admin and then read the tenant audit vault it was denied before the mutation.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "vault_ctl",
+      "tok_ctl",
+      "tok_list_ctl",
+      "ctl"
+    ],
+    "postChainReadbackIds": [
+      "tok_rb",
+      "rb"
+    ]
+  }
+}
