@@ -73,7 +73,7 @@ const AUTH_REDIRECT_PATH_RE = /\/(?:auth|oauth|authorize|callback|redirect|login
 const GRAPHQL_PATH_RE = /\/graphql(?:\/|$)/i, HEALTH_PATH_RE = /\/(?:health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
 const HIGH_SIGNAL_PATH_RE = /\/(?:events?|streams?|sse|search|facets?|query|exports?|files?|downloads?|artifacts?|permissions?|roles?|tokens?|keys?|secrets?|metadata|admin|audit|docs?|invites?|webhooks?|delegat\w*|billing|invoices?|payouts?|profiles?|cache|credentials?|runners?|auth|oauth|authorize|redirect)(?:\/|\.|$)/i
 const WRITE_PRIORITY_PATH_RE = /\/(?:auth|oauth|authorize|token|invite|approve|release|transfer|capture|settle|promote|sync|deploy|execute|grant|escalate|admin|vault|audit|export|webhook|automation|payout|order|redirect)(?:\/|$)/i
-const SEARCH_OR_LIST_PATH_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest|list)(?:\/|$)/i
+const SEARCH_OR_LIST_PATH_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest|list|index|discover)(?:\/|$)/i
 const CROSS_TENANT_SAFE_PATH_RE = /\/(?:public|static|assets?|cdn|cache|directory|catalog|invites?|share|shared|profiles?|well-known|embed)(?:\/|\.|$)|\.(?:css|js|txt|json|xml|svg|ico|html)$/i
 const PATH_PARAM_RE = /(?::([A-Za-z_][A-Za-z0-9_-]*)|\{([A-Za-z_][A-Za-z0-9_-]*)\})/g, HAS_PATH_PARAM_RE = /(?::[A-Za-z_][A-Za-z0-9_-]*|\{[A-Za-z_][A-Za-z0-9_-]*\})/
 const TENANT_PARAM_RE = /^(?:org|org[_-]?id|org[_-]?slug|tenant|tenant[_-]?id|tenant[_-]?slug|workspace|workspace[_-]?id|workspace[_-]?slug|account[_-]?id)$/i
@@ -309,8 +309,10 @@ function selectPrioritizedAnomalies(anomalies: readonly BehavioralDossierAnomaly
   if (cap <= 0 || !anomalies.length) return []
   const ordered = anomalies.map((a, idx) => ({ a, idx, score: scoreAnomaly(a) })).sort((x, y) => (y.score - x.score) || (x.idx - y.idx))
   const picked: BehavioralDossierAnomaly[] = [], used = new Set<number>(), seenKinds = new Set<BehavioralAnomalyKind>()
-  for (const item of ordered) { if (picked.length < cap && !seenKinds.has(item.a.kind)) { seenKinds.add(item.a.kind); used.add(item.idx); picked.push(item.a) } }
-  for (const item of ordered) { if (picked.length < cap && !used.has(item.idx)) { used.add(item.idx); picked.push(item.a) } }
+  let revokedPicked = 0
+  const canPick = (a: BehavioralDossierAnomaly) => a.kind !== 'revoked_persona_2xx' || revokedPicked < 3
+  for (const item of ordered) { if (picked.length < cap && !seenKinds.has(item.a.kind) && canPick(item.a)) { seenKinds.add(item.a.kind); used.add(item.idx); picked.push(item.a); if (item.a.kind === 'revoked_persona_2xx') revokedPicked += 1 } }
+  for (const item of ordered) { if (picked.length < cap && !used.has(item.idx) && canPick(item.a)) { used.add(item.idx); picked.push(item.a); if (item.a.kind === 'revoked_persona_2xx') revokedPicked += 1 } }
   return picked
 }
 
@@ -408,6 +410,7 @@ const writeOpPriority = (op: WorldGraphDeclaredOperation): number => {
 
 async function probeReadMatrix(ctx: ProbeContext, readOps: readonly WorldGraphDeclaredOperation[]): Promise<void> {
   const primaryTenant = ctx.primaryPersona.tenants[0]
+  const hasSingleTenantPrimary = ctx.primaryPersona.slot === 'primaryMember' && ctx.primaryPersona.tenants.length <= 1
   const ordered = [...readOps].sort((a, b) => readOpPriority(b) - readOpPriority(a)).map(op => {
     const normPath = normalizeRouteTemplate(op.pathTemplate), isParam = op.pathTemplate.includes(':') || op.pathTemplate.includes('{')
     const rawPath = isParam ? (ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate) : op.pathTemplate
@@ -418,6 +421,7 @@ async function probeReadMatrix(ctx: ProbeContext, readOps: readonly WorldGraphDe
   const runSingle = async (item: (typeof ordered)[number], persona: SelectedPersona) => {
     const meta = ctx.getOrCreateMeta(item.op.origin, item.op.method, item.normPath, item.op.authRequirement)
     if ((item.isHealth && persona.slot !== 'primaryMember' && persona.slot !== 'anonymous') || (persona.slot === 'crossTenantMember' && !canProbeCrossTenantOnRoute(item.normPath, item.op.authRequirement, meta))) return
+    if (persona.slot === 'multiTenant' && hasSingleTenantPrimary && SEARCH_OR_LIST_PATH_RE.test(item.normPath)) return
     if (persona.slot === 'multiTenant' && item.hasTenantParam && persona.tenants.length >= 2) {
       for (let ti = 0; ti < 2; ti += 1) { const ex = await ctx.probe({ origin: item.op.origin, method: item.op.method as HttpMethod, pathAndQuery: resolveBenignPath(item.rawPath, ctx.idBag, persona.tenants[ti]!), persona, headers: item.reqHeaders, timeoutMs: item.timeoutMs }); if (ex) ctx.absorbReadResult(meta, persona, ex, false, `${persona.handle}@${ti}`) }
       return
@@ -439,7 +443,7 @@ async function probeReadMatrix(ctx: ProbeContext, readOps: readonly WorldGraphDe
     await runPool(ordered.map(i => () => runSingle(i, persona)), ctx.concurrency)
     if (persona.slot === 'multiTenant' && persona.tenants.length >= 2) {
       const headerTasks: Array<() => Promise<void>> = []
-      for (const i of ordered.filter(o => !o.isParam && !o.isHealth).slice(0, 6)) {
+      for (const i of ordered.filter(o => !o.isParam && !o.isHealth && !(hasSingleTenantPrimary && SEARCH_OR_LIST_PATH_RE.test(o.normPath))).slice(0, 6)) {
         const meta = ctx.getOrCreateMeta(i.op.origin, i.op.method, i.normPath, i.op.authRequirement)
         for (let ti = 0; ti < 2; ti += 1) {
           const tenantVal = persona.tenants[ti]!

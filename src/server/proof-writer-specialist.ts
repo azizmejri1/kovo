@@ -93,23 +93,20 @@ const VALID_TERMINAL_CLASSES =
 export function buildProofWriterSystemPrompt(): string {
   return [
     'Proof-Writer: TS `kovo_verify` Mode-A (`fresh_clean_replay`) `CompositeProofReceipt`.',
-    'ChainBuilder v2 (`ctx.chain()`, 2x):',
     '```ts',
     'const ch = ctx.chain({ chainId: "c1", terminalVulnClass: "<class>" })',
-    'const ctrl = await ch.control(t, { as: atk }) // OUTSIDE any hop',
-    'const h1 = await ch.step(u1, { hopId: "h1", method: "POST", as: atk, body: {}, claimedDelta: "d" })',
+    'await ch.control(t, { as: atk }) // OUTSIDE any hop',
+    'const h1 = await ch.step(u1, { method: "POST", as: atk, body: {} })',
     'const cap = await ch.seal(h1, { jsonPath: "$.token", kind: "bearer_token" }) // NEVER cap.handle',
     'const h2 = await ch.hop("h2", () => ctx.http_send(t, { capability: { handle: cap, target: "bearer" }, role: "probe" }))',
     'const urlCap = await ch.seal(h2, { kind: "signed_url", jsonPath: "$.url" }) // NO leading `/`',
-    'const h3 = await ch.hop("h3", () => ctx.http_send({ method: "GET", path: urlCap }))',
-    'await ch.readback(t, { as: atk })',
-    'await ch.prove({ terminalHopId: "h3", claimedImpact: "i" })',
-    'return ctx.result({ title: "t" })',
+    'await ch.hop("h3", () => ctx.http_send({ method: "GET", path: urlCap }))',
+    'await ch.readback(t, { as: atk }); await ch.prove({ terminalHopId: "h3" }); return ctx.result({ title: "t" })',
     '```',
-    '`ch.seal` returns handle STRING directly, NEVER write `cap.handle` (`ctx.seal_capability`->{handle}; no regex). `jsonPath|header|setCookie|locationQuery`; `kind`: `bearer_token|signed_url|cookie|api_token|header_secret|hmac_key|jwt|generic_secret`. `body`, not `jsonBody`/`textBody`.',
-    'Helpers: `ch.race`/`ctx.race_burst`, `ctx.hmac_sign`, `ctx.hash`, `ctx.jwt_sign`, `ctx.await_async`, `ch.stateTransition`, `ch.edge`.',
+    '`ch.seal` returns handle STRING directly, NEVER write `cap.handle` (`ctx.seal_capability`->{handle}; no regex). `jsonPath|header|cookie`; `kind`: `bearer_token|signed_url|cookie|api_token|header_secret|hmac_key|jwt|generic_secret`. `body` (!`jsonBody`).',
+    'Helpers: `ch.race`/`ctx.race_burst`, `ctx.hmac_sign`, `ctx.hash`, `ctx.jwt_sign`, `ctx.await_async`, `ch.stateTransition`, `ch.edge`, `import { accessDifferential } from "kovo_verify"` (NEVER `ch.accessDifferential`).',
     `Classes: ${VALID_TERMINAL_CLASSES}. No \`cross_tenant_data_access\`.`,
-    'Rules: 1. Link hops to `terminalHopId`; prune orphan `hop_*`. 2. `ch.control` BEFORE mutations, OUTSIDE any hop (strictly for denied controls); MUST hit exact terminal route path + identical non-auth query params (strip ONLY `sig`/`signature`/`hmac`/`token`/`expires`/`ts`/`nonce` — NEVER drop/swap non-auth params -> `query_mismatch`). 3. Call `ctx.hmac_sign(...)` BEFORE/OUTSIDE `ch.step`/`ch.hop`, NEVER inside a hop (else `HMAC_SIGN`, not `POST`). 4. `webhook_forgery`/`forged_settlement`: add `ch.readback(...)` after forged POST proving state changed (or `cross_tenant_write` + control + readback). 5. `economic_conservation`: `await ch.readback(balanceTarget, { as: attacker })` BEFORE hop 1 AND AFTER `ch.race(...)`. 6. Patch `draftScript` for `compilerFailure`; use `ctx.nonce`; stop on `confirmed: true`; `complete_intent` only if unconfirmable.',
+    'Rules: 1. Link hops->`terminalHopId`; prune orphan `hop_*`. 2. `ch.control` BEFORE writes, OUTSIDE any hop (strictly for denied controls), exact terminal route path + identical non-auth query params (strip auth/sig only->`query_mismatch`). 3. Leaked `*Secret`/`*Salt`/`*Key`+401/403 webhook: seal `hmac_key`, call `ctx.hmac_sign(...)` BEFORE/OUTSIDE `ch.step`/`ch.hop`, NEVER inside a hop (else `HMAC_SIGN`, not `POST`). 4. Minted bearer: `target: "bearer"`, OMIT `as` (no raw `Authorization`/low-priv fallback). 5. `webhook_forgery`/`forged_settlement`: `ch.readback(...)` (or `cross_tenant_write`+control+readback). 6. CSV `?tenant=<own>`: own-tenant 2xx baseline GET. 7. `economic_conservation`: `await ch.readback(balanceTarget, { as: attacker })` BEFORE hop 1 AND AFTER `ch.race(...)`. 8. Patch `draftScript` for `compilerFailure`; `ctx.nonce`; stop on `confirmed: true`; `complete_intent` if unconfirmable.',
   ].join('\n')
 }
 

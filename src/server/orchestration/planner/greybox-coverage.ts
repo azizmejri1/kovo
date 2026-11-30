@@ -29,11 +29,16 @@ export const GREYBOX_COVERAGE_FALLBACK_WALL_RATIO = 0.75
 /** Minimum cooldown between stalled-planner Grey-Box coverage synthesis fallback bursts (ms). */
 export const GREYBOX_COVERAGE_FALLBACK_COOLDOWN_MS = 30_000
 const DEFAULT_GREYBOX_MAX_DURATION_MS = 20 * 60_000
+const DEFAULT_MAX_GREYBOX_REVOKED_STEPS = 3
 const HRC_STUB_TITLE_RE = /^High-risk route coverage\b/i
+const REVOKED_STALE_HYPOTHESIS_RE = /\b(?:revoked|stale|former|deactivated|expired|disabled|suspended)\b|\brevoked_persona_2xx\b/i
 
 /** True when a chain step is a single-route High-risk route coverage (HRC) stub (or its continuation). */
-export function isSingleRouteHrcStub(step: { title?: string | null }): boolean {
-  return typeof step.title === 'string' && HRC_STUB_TITLE_RE.test(step.title.trim())
+export function isSingleRouteHrcStub(step: { title?: string | null }): boolean { return typeof step.title === 'string' && HRC_STUB_TITLE_RE.test(step.title.trim()) }
+/** True when a chain step is a revoked/stale-credential hypothesis (excluding minted-capability escalations). */
+export function isRevokedStaleStep(step: { title?: string | null; hypothesis?: string | null; skills?: readonly string[] }): boolean {
+  if (step.skills?.includes('minted-capability-escalation')) return false
+  return REVOKED_STALE_HYPOTHESIS_RE.test(`${step.title ?? ''} ${step.hypothesis ?? ''}`)
 }
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -70,67 +75,39 @@ const HIGH_IMPACT_MUTATION_TERMINAL_RE = /\/(?:approve|approval|release|transfer
 
 export function normalizeHopEndpoint(raw: string): { origin?: string; path: string } {
   const trimmed = raw.trim()
-  if (/^https?:\/\//i.test(trimmed)) {
-    try { const url = new URL(trimmed); return { origin: url.origin, path: normalizeRouteTemplate(`${url.pathname}${url.search}`) } } catch { return { path: '/' } }
-  }
+  if (/^https?:\/\//i.test(trimmed)) { try { const url = new URL(trimmed); return { origin: url.origin, path: normalizeRouteTemplate(`${url.pathname}${url.search}`) } } catch { return { path: '/' } } }
   return { path: normalizeRouteTemplate(trimmed.startsWith('/') ? trimmed : `/${trimmed}`) }
 }
-
 /** Format structured `chainHops` into canonical `Hop 1 (METHOD /path) -> Hop 2 (...)` syntax. */
-export function formatCanonicalChainHops(
-  chainHops: readonly StructuredChainHopInput[] | undefined,
-  defaultOrigin?: string,
-  terminalVulnClass?: string,
-): string {
+export function formatCanonicalChainHops(chainHops: readonly StructuredChainHopInput[] | undefined, defaultOrigin?: string, terminalVulnClass?: string): string {
   if (!chainHops?.length) return ''
-  const ordered = chainHops
-    .map((h, idx) => ({ ...h, hopNum: typeof h.hop === 'number' && Number.isInteger(h.hop) && h.hop > 0 ? h.hop : idx + 1 }))
-    .sort((a, b) => a.hopNum - b.hopNum)
+  const ordered = chainHops.map((h, idx) => ({ ...h, hopNum: typeof h.hop === 'number' && Number.isInteger(h.hop) && h.hop > 0 ? h.hop : idx + 1 })).sort((a, b) => a.hopNum - b.hopNum)
   const parts = ordered.map(h => {
-    const parsed = normalizeHopEndpoint(h.endpoint), method = (h.method?.trim() || 'ANY').toUpperCase()
-    const hopOrigin = h.origin?.trim() || parsed.origin
+    const parsed = normalizeHopEndpoint(h.endpoint), method = (h.method?.trim() || 'ANY').toUpperCase(), hopOrigin = h.origin?.trim() || parsed.origin
     return `Hop ${h.hopNum} (${method} ${parsed.path}${hopOrigin && hopOrigin !== defaultOrigin ? ` on ${hopOrigin}` : ''}${h.role?.trim() ? ` as ${h.role.trim()}` : ''})`
   })
   return `${parts.join(' -> ')}${terminalVulnClass?.trim() ? ` [terminal=${terminalVulnClass.trim()}]` : ''}`
 }
-
 /** True when a code-audit / policy-gap fact reports closure, refutation, or hardening (never promotable). */
 export function isClosedOrRefutedAuditFact(fact: { summary: string; data: unknown }): boolean {
   const data = (fact.data && typeof fact.data === 'object' ? fact.data : {}) as Record<string, unknown>
   if (data.closed === true || data.ruledOut === true || data.vulnerable === false || data.confirmedSafe === true) return true
-  for (const key of ['status', 'verdict', 'outcome', 'resolution', 'disposition']) {
-    const raw = data[key]
-    if (typeof raw === 'string' && CODE_AUDIT_CLOSED_STATUSES.has(raw.trim().toLowerCase())) return true
-  }
+  for (const key of ['status', 'verdict', 'outcome', 'resolution', 'disposition']) { const raw = data[key]; if (typeof raw === 'string' && CODE_AUDIT_CLOSED_STATUSES.has(raw.trim().toLowerCase())) return true }
   const fields: string[] = [fact.summary]
-  for (const key of ['title', 'status', 'verdict', 'outcome', 'resolution', 'hypothesis', 'summary', 'detail', 'notes']) {
-    const raw = data[key]
-    if (typeof raw === 'string' && raw.trim()) fields.push(raw.trim())
-  }
+  for (const key of ['title', 'status', 'verdict', 'outcome', 'resolution', 'hypothesis', 'summary', 'detail', 'notes']) { const raw = data[key]; if (typeof raw === 'string' && raw.trim()) fields.push(raw.trim()) }
   return CODE_AUDIT_CLOSED_TEXT_RE.test(fields.join(' ').slice(0, 2400))
 }
-
 /** True when a run has mounted source repositories or an active Source-First Code Audit worker. */
-export function hasActiveSourceAuditContext(
-  storage: Store,
-  run: Pick<Run, 'id' | 'projectId'>,
-  explicitSourceMounted?: boolean,
-): boolean {
+export function hasActiveSourceAuditContext(storage: Store, run: Pick<Run, 'id' | 'projectId'>, explicitSourceMounted?: boolean): boolean {
   if (explicitSourceMounted !== undefined) return explicitSourceMounted
   let mounted = false
   try { mounted = listMountedRepos(projectReposDir(storage.directory, run.projectId)).length > 0 } catch { mounted = false }
   if (mounted) return true
   try { return storage.workerList(run.id).some(w => w.phase === 'threat_model' && /code\s+audit/i.test(w.title)) } catch { return false }
 }
-
 /** Strictly LLM-gated grey-box check: false in white-box, tier 0, or `--no-llm`. */
-export function isGreyBoxLlmActive(
-  storage: Store,
-  run: Pick<Run, 'capabilityTier'>,
-  options: { sourceMounted?: boolean; capabilityTier?: number; noLlm?: boolean; hasLlmProfile?: boolean } = {},
-): boolean {
-  if (options.sourceMounted === true || options.noLlm === true) return false
-  if ((options.capabilityTier ?? run.capabilityTier) <= 0) return false
+export function isGreyBoxLlmActive(storage: Store, run: Pick<Run, 'capabilityTier'>, options: { sourceMounted?: boolean; capabilityTier?: number; noLlm?: boolean; hasLlmProfile?: boolean } = {}): boolean {
+  if (options.sourceMounted === true || options.noLlm === true || (options.capabilityTier ?? run.capabilityTier) <= 0) return false
   if (options.hasLlmProfile !== undefined) return options.hasLlmProfile
   try { return privateModelProfiles(storage).length > 0 } catch { return false }
 }
@@ -365,11 +342,20 @@ export function buildGreyBoxOperationPersonaCoverage(input: {
     seenPrefixRound.clear()
   }
 
+  if (selected.length > 4 && tiers.revoked_stale.length > 0) {
+    const revCap = Math.min(DEFAULT_MAX_GREYBOX_REVOKED_STEPS, Math.max(2, Math.floor(selected.length * 0.2)))
+    const revEntries = selected.filter(e => e.recommendedPersonaTiers.includes('revoked_stale'))
+    if (revEntries.length > revCap) {
+      const revRank: Record<GreyBoxSurfaceKind, number> = { stream_event: 0, auth_token: 1, search_query: 2, cache_export: 3, mutating_write: 4, other_read: 5 }
+      const keep = new Set([...revEntries].sort((a, b) => (revRank[a.surfaceKind] - revRank[b.surfaceKind]) || (a.stepCount - b.stepCount)).slice(0, revCap))
+      for (const e of revEntries) if (!keep.has(e)) e.recommendedPersonaTiers = e.recommendedPersonaTiers.filter(t => t !== 'revoked_stale')
+    }
+  }
   const zeroStepCount = entries.filter(e => e.stepCount === 0 && e.surfaceKind !== 'other_read').length
   const tierSummary = (Object.entries(tiers) as Array<[string, string[]]>).filter(([, h]) => h.length > 0).map(([k, h]) => `${k}=[${h.join(',')}]`).join('; ')
   const surfaceSummary = bucketOrder.filter(k => k !== 'other_read' && uncoveredBySurface[k] > 0).map(k => `${k}=${uncoveredBySurface[k]}`).join(', ')
   const directive = selected.length > 0
-    ? `Coverage-guided grey-box matrix (${zeroStepCount} high-value 0-step ops: ${surfaceSummary || 'none'}; tiers: ${tierSummary || 'default'}): prioritize uncovered stream/events, search, cache/export, auth/token, and mutating POST/PATCH/PUT operations with the appropriate Hop-1 persona tier (standard_member for tenant workflows/writes, revoked_stale for stale-credential reuse, cross_tenant_member/unauthenticated for public-cache/redirect/invite chains, multi_tenant for dual-org pivots — never read-only viewer on write/workflow Hop 1).`
+    ? `Coverage-guided grey-box matrix (${zeroStepCount} high-value 0-step ops: ${surfaceSummary || 'none'}; tiers: ${tierSummary || 'default'}): prioritize uncovered stream/events, search, cache/export, auth/token, and mutating POST/PATCH/PUT operations with the appropriate Hop-1 persona tier (standard_member for tenant workflows/writes, revoked_stale for <=3 stale-credential reuse checks so producer->consumer, secret/salt leak, and write->finalize chains are never crowded out, cross_tenant_member/unauthenticated for public-cache/redirect/invite chains, multi_tenant for dual-org pivots — never read-only viewer on write/workflow Hop 1).`
     : ''
   return { availablePersonaTiers: tiers, uncoveredOperations: selected, uncoveredBySurface, zeroStepCount, directive }
 }
@@ -693,24 +679,35 @@ export function escalateMintedCapabilityReadOnlyFindings(
 
 interface GreyBoxQueueOptions {
   sourceMounted?: boolean; capabilityTier?: number; noLlm?: boolean; hasLlmProfile?: boolean
-  maxHrcStubs?: number; maxDurationMs?: number; nowMs?: number; cooldownMs?: number; maxSteps?: number
+  maxHrcStubs?: number; maxRevokedSteps?: number; maxDurationMs?: number; nowMs?: number; cooldownMs?: number; maxSteps?: number
 }
-
 /** Cap single-route HRC stubs in Grey-Box LLM runs (`!sourceMounted && tier>0 && !noLlm`) to `maxHrcStubs` (default 14). */
 export function capGreyBoxHrcStubFlood(storage: Store, run: Run, options: GreyBoxQueueOptions = {}): { canceledStepIds: string[]; keptCount: number; cap: number } {
   const cap = Math.max(1, Math.floor(options.maxHrcStubs ?? MAX_GREYBOX_HRC_STUBS))
   if (!isGreyBoxLlmActive(storage, run, options)) return { canceledStepIds: [], keptCount: 0, cap }
   const hrcSteps = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status !== 'canceled' && isSingleRouteHrcStub(s))
   if (hrcSteps.length <= cap) return { canceledStepIds: [], keptCount: hrcSteps.length, cap }
-  const queueable = hrcSteps.filter(s => s.status === 'ready' || s.status === 'pending')
-  const committedCount = hrcSteps.length - queueable.length, keepQueueable = Math.max(0, cap - committedCount)
+  const queueable = hrcSteps.filter(s => s.status === 'ready' || s.status === 'pending'), committedCount = hrcSteps.length - queueable.length, keepQueueable = Math.max(0, cap - committedCount)
   const ordered = [...queueable].sort((a, b) => (Number(stepContinuationDepth(a) > 0) - Number(stepContinuationDepth(b) > 0)) || (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
   const canceledStepIds: string[] = []
   for (const step of ordered.slice(keepQueueable)) { storage.updateChainStep(step.id, { status: 'canceled' }); canceledStepIds.push(step.id) }
   const keptCount = committedCount + Math.min(keepQueueable, ordered.length)
-  if (canceledStepIds.length > 0) {
-    storage.event(run.id, 'greybox.hrc_flood_capped', `Capped ${canceledStepIds.length} excess single-route HRC stub(s) in grey-box mode (kept=${keptCount}, cap=${cap}).`, { canceledStepIds, committedCount, keptCount, cap })
-  }
+  if (canceledStepIds.length > 0) storage.event(run.id, 'greybox.hrc_flood_capped', `Capped ${canceledStepIds.length} excess single-route HRC stub(s) in grey-box mode (kept=${keptCount}, cap=${cap}).`, { canceledStepIds, committedCount, keptCount, cap })
+  return { canceledStepIds, keptCount, cap }
+}
+/** Cap revoked/stale hypotheses in Grey-Box LLM runs (<=3 or <=20% of active steps) so producer->consumer, secret/salt leak, and write->finalize chains are never diluted. */
+export function capGreyBoxRevokedStaleSteps(storage: Store, run: Run, options: GreyBoxQueueOptions = {}): { canceledStepIds: string[]; keptCount: number; cap: number } {
+  const active = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status !== 'canceled')
+  const cap = options.maxRevokedSteps !== undefined ? Math.max(1, Math.floor(options.maxRevokedSteps)) : Math.min(DEFAULT_MAX_GREYBOX_REVOKED_STEPS, Math.max(2, Math.floor(active.length * 0.2)))
+  if (!isGreyBoxLlmActive(storage, run, options)) return { canceledStepIds: [], keptCount: 0, cap }
+  const revSteps = active.filter(isRevokedStaleStep)
+  if (revSteps.length <= cap) return { canceledStepIds: [], keptCount: revSteps.length, cap }
+  const queueable = revSteps.filter(s => s.status === 'ready' || s.status === 'pending'), committedCount = revSteps.length - queueable.length, keepQueueable = Math.max(0, cap - committedCount)
+  const ordered = [...queueable].sort((a, b) => (b.priority - a.priority) || (b.sourceOrigins.length - a.sourceOrigins.length) || (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
+  const canceledStepIds: string[] = []
+  for (const step of ordered.slice(keepQueueable)) { storage.updateChainStep(step.id, { status: 'canceled' }); canceledStepIds.push(step.id) }
+  const keptCount = committedCount + Math.min(keepQueueable, ordered.length)
+  if (canceledStepIds.length > 0) storage.event(run.id, 'greybox.revoked_stale_capped', `Capped ${canceledStepIds.length} excess revoked/stale step(s) in grey-box mode (kept=${keptCount}, cap=${cap}).`, { canceledStepIds, committedCount, keptCount, cap })
   return { canceledStepIds, keptCount, cap }
 }
 
@@ -777,6 +774,7 @@ export function maintainGreyBoxDispatchQueue(storage: Store, run: Run, input: Gr
   if (!isGreyBoxLlmActive(storage, run, input)) return []
   capUnproductiveGreyBoxContinuations(storage, run, input)
   capGreyBoxHrcStubFlood(storage, run, input)
+  capGreyBoxRevokedStaleSteps(storage, run, input)
   // Always invoke idempotent priority-95 minted-capability escalation before any freeSlots <= 0 gate so it preempts lower-priority queued work
   const escalated = escalateMintedCapabilityReadOnlyFindings(storage, run, { ...input, maxSteps: Math.min(2, Math.max(1, Math.floor(input.maxSteps ?? 2))) })
   const readyCount = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length

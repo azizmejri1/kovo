@@ -561,7 +561,7 @@ export function validateCallerHeaders(
         return {
           ok: false,
           reasonCode: 'forbidden_header',
-          reason: `Header "${k}" cannot be set directly; reference an approved persona handle instead.`,
+          reason: canonicalName === 'authorization' ? `Header "${k}" cannot be set directly; reference an approved persona handle instead, or for an in-run minted/leaked token use kovo_verify with ctx.seal_capability(...) + { capability: { handle, target: "bearer" } } (omit as/persona).` : `Header "${k}" cannot be set directly; reference an approved persona handle instead.`,
         }
       }
     }

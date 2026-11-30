@@ -48,7 +48,7 @@ const COMPOSITE_REPAIR_REASONS = new Set(['terminal_impact_unproven', 'derived_c
 const COMPOSITE_REPAIR_HINT =
   'Repair: probe missing hops cheaply with request_http / request_http_batch first, then switch from standalone prove_access_boundary to ctx.chain(...).prove() / ctx.prove_composite(...) (Mode A fresh_clean_replay), binding a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, sealing derived tokens/handles via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and proving unauthorized terminal impact in ONE cohesive script.'
 const GREYBOX_WORKER_BINDING_GUIDANCE =
-  'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a service/runner/delegation token, bind THAT exact credential form on the downstream hop; (c) on OAuth/redirect routes, test registered redirect_uri + relative subpath parameters (next, state, return_to) separately.'
+  'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/index/listing probes prefer single-tenant low-priv personas (never multi-tenant/dual-member when single-tenant personas exist), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately.'
 
 /** Forward full structured persona metadata (`privilege`, `tenantRef`, `configIndex`) from a run grant. */
 export function structuredPersonasFromGrant(grant: {
@@ -487,9 +487,9 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
   const safeDefaultSelection = () => {
     const def = selectDefaultLowPrivPersonas(input.personas, hints)
     const defCls = def.controlPersona ? classified.find(e => e.persona.handle === def.controlPersona!.handle) : undefined
-    if (defCls?.cls.elevated) {
-      const nonElev = classified.find(e => !e.cls.elevated)
-      if (nonElev) return { controlPersona: nonElev.persona, variantPersona: pickNonElevatedPeer(classified, nonElev.persona.handle, hints) }
+    if (defCls?.cls.elevated || defCls?.multiTenant) {
+      const singleLow = classified.find(e => isLowActive(e) && !e.multiTenant && e.cls.rank === 1) ?? classified.find(e => isLowActive(e) && !e.multiTenant) ?? classified.find(e => !e.cls.elevated)
+      if (singleLow) return { controlPersona: singleLow.persona, variantPersona: pickNonElevatedPeer(classified, singleLow.persona.handle, hints) }
     }
     return def
   }
