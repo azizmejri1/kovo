@@ -239,12 +239,86 @@ export function buildDeterministicFallbackPlan(input: {
   return out
 }
 
+const PLANNER_CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g
+const PLANNER_HTTP_400_RE = /\b400\b|bad\s+request|invalid_request_error|MissingSessionID/i
+const COMPACT_RETRY_BYTE_BUDGET = 4096
+
+/** Strip invalid UTF-16 lone surrogates and ASCII control bytes (preserving `\t`, `\n`, `\r`) so upstream JSON parsers never 400. */
+export function sanitizePlannerText(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += text[i]! + text[i + 1]!
+        i += 1
+      }
+      continue
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue
+    out += text[i]!
+  }
+  return out.replace(PLANNER_CTRL_CHARS_RE, ' ')
+}
+
+/**
+ * Compact a WorldGraph snapshot for resilient HTTP 400 retry: strips verbose worker note prose
+ * while preserving structured endpoints, openChains, declaredOperations, capabilities, causal edges,
+ * and behavioral dossier summary.
+ */
+export function compactWorldGraphForRetry(snapshot: WorldGraphSnapshot): WorldGraphSnapshot {
+  const groups = [...snapshot.groups]
+    .sort((a, b) => (Number(b.authAsymmetric && !b.confirmed) - Number(a.authAsymmetric && !a.confirmed)) || (Number(!b.confirmed) - Number(!a.confirmed)))
+    .slice(0, 24)
+  const facts = snapshot.facts
+    .filter(f => !f.confirmed && (f.lead || f.route))
+    .slice(0, 12)
+    .map(f => ({
+      ...f,
+      summary: clip(sanitizePlannerText(f.summary), 80),
+      ...(f.route ? { route: sanitizePlannerText(f.route) } : {}),
+    }))
+  const openChains = (snapshot.openChains ?? []).slice(0, 12).map(c => ({
+    ...c,
+    ...(c.stalledEndpoint ? { stalledEndpoint: sanitizePlannerText(c.stalledEndpoint) } : {}),
+    ...(c.nextHop ? { nextHop: sanitizePlannerText(c.nextHop) } : {}),
+  }))
+  const declaredOperations = (snapshot.declaredOperations ?? []).slice(0, 40)
+  const capabilities = (snapshot.capabilities ?? []).slice(0, 20)
+  const edges = snapshot.edges.slice(0, 24)
+  const codeRoutes = snapshot.codeRoutes.slice(0, 24)
+  const byteBudget = Math.min(COMPACT_RETRY_BYTE_BUDGET, snapshot.truncation?.byteBudget ?? SNAPSHOT_BYTE_BUDGET)
+  return {
+    ...snapshot,
+    groups,
+    facts,
+    edges,
+    codeRoutes,
+    ...(snapshot.openChains ? { openChains } : {}),
+    ...(snapshot.declaredOperations ? { declaredOperations } : {}),
+    ...(snapshot.capabilities ? { capabilities } : {}),
+    truncation: { ...snapshot.truncation, byteBudget },
+  }
+}
+
+function isPlannerHttp400Error(message: string): boolean {
+  return PLANNER_HTTP_400_RE.test(message)
+}
+
+function selectRetryPoolAfter400(pool: readonly ResolvedModelProfile[], failedPrimaryId?: string): ResolvedModelProfile[] {
+  if (pool.length <= 1 || !failedPrimaryId) return [...pool]
+  const now = Date.now()
+  const otherHealthy = pool.filter(p => p.id !== failedPrimaryId && isProfileHealthy(p, now))
+  return otherHealthy.length > 0 ? otherHealthy : [...pool]
+}
+
 /** Planner prompt (exported for prompt-contract tests); pure, no provider calls. */
 export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: string, cap: number): { systemPrompt: string; user: string } {
   const tenancy = input.personaTenancy ?? []
   const multiTenant = isMultiTenantTenancy(tenancy)
   const isGreyBox = input.snapshot.codeRoutes.length === 0
-  const systemPrompt = [
+  const systemPrompt = sanitizePlannerText([
     'You are the chain planner for Kovo, a defensive web-application QA and security verification scanner running an authorized assessment.',
     'You receive a bounded pure-fact World Graph of already-observed run state: endpoint groups with per-principal status matrices, causal edges (capability-ledger edges carry the endpoint each verified hop landed on), derived capabilities, declaredOperations (OpenAPI/discovered operation schemas when codeRoutes is empty), facts/leads, controller routes, and openChains (chain hypotheses with declaredHops, maxVerifiedHop, and the stalledEndpoint/nextHop where verification stopped).',
     'Propose verification steps that target observed, unconfirmed surfaces (auth-asymmetric or mutating groups, unconfirmed leads, cross-origin edges).',
@@ -257,10 +331,10 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
     ...(multiTenant ? MULTI_TENANT_PLANNER_GUIDANCE : []),
     'Describe hypotheses by verification class and route template only; never include raw probe strings or credentials.',
     'Respond with ONLY one JSON object, no prose.',
-  ].join('\n')
+  ].join('\n'))
   const header = JSON.stringify({
     task: 'world-graph single-turn planner round',
-    goal: clip(input.goal, 400),
+    goal: clip(sanitizePlannerText(input.goal), 400),
     roundNo: input.roundNo,
     remainingStepCap: cap,
     approvedOrigins: input.approvedOrigins.slice(0, 16),
@@ -274,10 +348,15 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
         : 'boolean: true only when no observed unconfirmed surface remains worth verifying AND openChains is empty (an open chain hypothesis is not done)',
     },
   })
-  return { systemPrompt, user: `${header}\nWORLD_GRAPH=${snapshotJson}` }
+  return { systemPrompt, user: `${header}\nWORLD_GRAPH=${sanitizePlannerText(snapshotJson)}` }
 }
 
-async function streamPlannerAnswer(input: PlanWithWorldGraphInput, pool: ResolvedModelProfile[], prompt: { systemPrompt: string; user: string }): Promise<string> {
+async function streamPlannerAnswer(
+  input: PlanWithWorldGraphInput,
+  pool: ResolvedModelProfile[],
+  prompt: { systemPrompt: string; user: string },
+  sessionId: string,
+): Promise<string> {
   const primary = pool.find(p => isProfileHealthy(p, Date.now())) ?? pool[0]
   const { models, model } = providerPool(pool, 'chain-planner', providerOptionsFor(input.runId, 'tactical', 'worker', {
     profile: primary, signal: input.signal, onUsage: input.onUsage, maxCalls: PLANNER_MAX_PROVIDER_CALLS,
@@ -287,7 +366,7 @@ async function streamPlannerAnswer(input: PlanWithWorldGraphInput, pool: Resolve
     systemPrompt: prompt.systemPrompt,
     messages: [{ role: 'user', content: prompt.user, timestamp: Date.now() }],
     tools: [],
-  })
+  }, { sessionId })
   let out = ''
   for await (const ev of stream) {
     if (ev.type === 'text_delta' && typeof ev.delta === 'string') out += ev.delta
@@ -336,21 +415,36 @@ export function decidePlannerAnswer(answer: string, cap: number, snapshotBytes =
   }
 }
 
-/** Closed-loop single-turn planner: deterministic `$0` floor or one bounded LLM call. Never throws. */
+/** Closed-loop single-turn planner: deterministic `$0` floor or bounded LLM call with HTTP-400 compacted retry. Never throws. */
 export async function planWithWorldGraph(input: PlanWithWorldGraphInput): Promise<LlmPlannerDecision> {
   const cap = stepCap(input)
-  const snapshotJson = input.snapshotJson ?? serializeWorldGraph(input.snapshot, input.snapshot.truncation?.byteBudget ?? SNAPSHOT_BYTE_BUDGET)
+  const rawSnapshotJson = input.snapshotJson ?? serializeWorldGraph(input.snapshot, input.snapshot.truncation?.byteBudget ?? SNAPSHOT_BYTE_BUDGET)
+  const snapshotJson = sanitizePlannerText(rawSnapshotJson)
   const base = { cancelStepIds: [] as string[], done: false, parseError: null, droppedSteps: 0, snapshotBytes: Buffer.byteLength(snapshotJson, 'utf8'), rawLength: 0, rawPreview: '' }
   const pool = input.noLlm ? [] : resolveProfilePoolForRole('tactical', input.profiles)
   if (pool.length === 0) {
     const newSteps = buildDeterministicFallbackPlan({ ...input, remainingStepCap: cap })
     return { ...base, mode: 'deterministic-fallback', usedFallback: true, providerCalls: 0, summary: `deterministic world-graph floor: ${newSteps.length} proposal(s)`, newSteps }
   }
+  const sessionId = `chain-planner:${input.runId}`
   let answer = ''
   try {
-    answer = await streamPlannerAnswer(input, pool, plannerMessages(input, snapshotJson, cap))
+    answer = await streamPlannerAnswer(input, pool, plannerMessages(input, snapshotJson, cap), sessionId)
   } catch (error) {
     const message = clip(error instanceof Error ? error.message : String(error), 240)
+    if (isPlannerHttp400Error(message) && !input.signal?.aborted) {
+      const compactedSnapshot = compactWorldGraphForRetry(input.snapshot)
+      const compactedJson = sanitizePlannerText(serializeWorldGraph(compactedSnapshot, compactedSnapshot.truncation.byteBudget))
+      const failedPrimary = pool.find(p => isProfileHealthy(p, Date.now())) ?? pool[0]
+      const retryPool = selectRetryPoolAfter400(pool, failedPrimary?.id)
+      try {
+        const retryAnswer = await streamPlannerAnswer(input, retryPool, plannerMessages(input, compactedJson, cap), `${sessionId}:compact`)
+        return { ...decidePlannerAnswer(retryAnswer, cap, Buffer.byteLength(compactedJson, 'utf8')), providerCalls: 2 }
+      } catch (retryError) {
+        const retryMessage = clip(retryError instanceof Error ? retryError.message : String(retryError), 240)
+        return { ...base, mode: 'llm', usedFallback: false, providerCalls: 2, summary: '', newSteps: [], parseError: { stage: 'provider', message: retryMessage } }
+      }
+    }
     return { ...base, mode: 'llm', usedFallback: false, providerCalls: 1, summary: '', newSteps: [], parseError: { stage: 'provider', message } }
   }
   return decidePlannerAnswer(answer, cap, base.snapshotBytes)
