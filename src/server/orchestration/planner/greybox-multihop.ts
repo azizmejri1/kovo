@@ -6,22 +6,32 @@
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { extractDeclaredOperations, parseDeclaredChainHops, type WorldGraphDeclaredOperation, type WorldGraphSpecInput } from '../../discovery/graph/world-graph.ts'
-import { declaredOperationResourcePrefix } from '../../discovery/graph/world-graph-openapi.ts'
 import { derivePersonaTenancy, isMultiTenantTenancy, type LlmPlannerStepProposal, type PersonaTenancy, type PersonaTenancyInput } from '../../llm-planner.ts'
 import { classifyPersonaMetadata, type PersonaPrivilegeClassification } from '../../persona-privilege.ts'
 import { summarizeKovoVerifyOutcome, type KovoVerifyToolResult } from '../../runtime/agent/agent-prompts.ts'
 import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
+import {
+  buildGreyBoxOperationPersonaCoverage,
+  formatCanonicalChainHops,
+  MODE_A_COMPOSITE_PROOF_DIRECTIVE,
+  normalizeHopEndpoint,
+  synthesizeCoverageGuidedGreyBoxChains,
+  type GreyBoxOperationPersonaCoverage,
+  type StructuredChainHopInput,
+  type StructuredMultiHopStepFields,
+} from './greybox-coverage.ts'
 
-export interface StructuredChainHopInput { hop?: number; origin?: string; method?: string; endpoint: string; role?: string }
-export interface StructuredMultiHopStepFields { stepKind?: 'single_surface' | 'multi_hop_chain'; chainHops?: readonly StructuredChainHopInput[]; terminalVulnClass?: string }
+export {
+  formatCanonicalChainHops,
+  MODE_A_COMPOSITE_PROOF_DIRECTIVE,
+  type StructuredChainHopInput,
+  type StructuredMultiHopStepFields,
+}
 export interface StructuredPublicPersona { handle: string; roleLabel: string; originAllowlist: string[]; tenantRef?: string | null; privilege?: string | null; configIndex: number }
 export interface GreyBoxPersonaProfile {
   handle: string; privilege: PersonaPrivilegeClassification['privilege']; tier: PersonaPrivilegeClassification['tier']
   tenants: string[]; rolesByTenant: Record<string, string>; multiTenant: boolean; revokedStale: boolean; elevated: boolean; allowedAsHop1Entry: boolean
 }
-
-export const MODE_A_COMPOSITE_PROOF_DIRECTIVE =
-  'Probe hops cheaply with request_http / request_http_batch first; call kovo_verify ONLY for a complete end-to-end chain ending on a high-impact terminal. In ONE cohesive kovo_verify script (unauth, revoked/stale, or low-priv Hop 1 — never elevated/target-tenant; multi-persona handoffs via sealed capabilities allowed): bind ch.control(...) to the terminal BEFORE Hop 1, link every ch.hop(...) to terminalHopId via ch.seal(...) / ctx.seal_capability ({ capability: cap }) or ch.stateTransition(...), and confirm via ch.prove() / ctx.prove_composite (Mode A fresh_clean_replay) — never stop at an intermediate stub.'
 
 export const KOVO_VERIFY_PROOF_CALL_RE =
   /\.\s*prove\s*\(|\b(?:verify_composite_proof|prove_composite|proveComposite|prove_[a-z_]+|prove[A-Z][A-Za-z]+|verify_[a-z_]+|submit_[a-z_]+)\s*\(/
@@ -43,31 +53,6 @@ export function structuredPersonasFromGrant(grant: {
 
 export function isStructuredMultiHopStep(step: StructuredMultiHopStepFields): boolean {
   return step.stepKind === 'multi_hop_chain' || (step.chainHops?.length ?? 0) >= 2
-}
-
-function normalizeHopEndpoint(raw: string): { origin?: string; path: string } {
-  const trimmed = raw.trim()
-  if (/^https?:\/\//i.test(trimmed)) {
-    try { const url = new URL(trimmed); return { origin: url.origin, path: normalizeRouteTemplate(`${url.pathname}${url.search}`) } } catch { return { path: '/' } }
-  }
-  return { path: normalizeRouteTemplate(trimmed.startsWith('/') ? trimmed : `/${trimmed}`) }
-}
-
-/** Format structured `chainHops` into canonical `Hop 1 (METHOD /path) -> Hop 2 (...)` syntax. */
-export function formatCanonicalChainHops(
-  chainHops: readonly StructuredChainHopInput[] | undefined,
-  defaultOrigin?: string,
-  terminalVulnClass?: string,
-): string {
-  if (!chainHops?.length) return ''
-  const ordered = chainHops.map((h, idx) => ({ ...h, hopNum: typeof h.hop === 'number' && Number.isInteger(h.hop) && h.hop > 0 ? h.hop : idx + 1 }))
-    .sort((a, b) => a.hopNum - b.hopNum)
-  const parts = ordered.map(h => {
-    const parsed = normalizeHopEndpoint(h.endpoint), method = (h.method?.trim() || 'ANY').toUpperCase()
-    const hopOrigin = h.origin?.trim() || parsed.origin
-    return `Hop ${h.hopNum} (${method} ${parsed.path}${hopOrigin && hopOrigin !== defaultOrigin ? ` on ${hopOrigin}` : ''}${h.role?.trim() ? ` as ${h.role.trim()}` : ''})`
-  })
-  return `${parts.join(' -> ')}${terminalVulnClass?.trim() ? ` [terminal=${terminalVulnClass.trim()}]` : ''}`
 }
 
 /**
@@ -124,6 +109,11 @@ export function buildGreyBoxThreatModelContext(input: {
   ]
   if (revokedStalePersonas.length > 0) personaGuidanceParts.push(`Revoked/stale personas available (${revokedStalePersonas.join(', ')}): synthesize stale-session / revoked-token / former-member credential reuse chains assigning that persona as Hop 1 role.`)
   if (multiTenantPersonas.length > 0) personaGuidanceParts.push(`Multi-tenant personas available (${multiTenantPersonas.join(', ')}): synthesize cross-tenant pivot / session-context confusion chains leveraging their multi-org memberships as Hop 1 role.`)
+  const coverage: GreyBoxOperationPersonaCoverage = buildGreyBoxOperationPersonaCoverage({
+    declaredOperations: ops,
+    personas: personaProfiles,
+    maxEntries: 36,
+  })
   const observation: Record<string, unknown> = {
     kind: 'greybox_multihop_synthesis', approvedOrigins: [...input.approvedOrigins],
     operationsByOrigin: Object.fromEntries(countsByOrigin.entries()),
@@ -133,12 +123,18 @@ export function buildGreyBoxThreatModelContext(input: {
     ...(revokedStalePersonas.length ? { revokedStalePersonas } : {}),
     ...(multiTenantPersonas.length ? { multiTenantPersonas } : {}),
     ...(disallowedHop1Personas.length ? { disallowedHop1Personas } : {}),
+    ...(coverage.uncoveredOperations.length ? {
+      uncoveredOperationMatrix: coverage.uncoveredOperations,
+      uncoveredBySurface: coverage.uncoveredBySurface,
+      availablePersonaTiers: coverage.availablePersonaTiers,
+    } : {}),
     apiDependenciesCount: input.apiDependencies.length,
     directive: [
-      'Grey-box multi-hop synthesis (no mounted source): synthesize 3-6 end-to-end 2-5 hop initialSteps with stepKind="multi_hop_chain", ordered chainHops=[{hop,origin,method,endpoint,role}], and terminalVulnClass. Connect discovery/leak/mint/webhook/stream/export producers across ANY approved origins to privileged/cross-tenant/export/admin terminals (do NOT emit fixed 2-hop same-prefix pairs ending on intermediate stubs).',
+      'Grey-box multi-hop synthesis (no mounted source): synthesize 3-6 end-to-end 2-5 hop initialSteps with stepKind="multi_hop_chain", ordered chainHops=[{hop,origin,method,endpoint,role}], and terminalVulnClass. Connect discovery/leak/mint/webhook/stream/search/cache/export producers across ANY approved origins to privileged/cross-tenant/export/admin/mutating terminals (do NOT emit fixed 2-hop same-prefix pairs ending on intermediate stubs).',
       ...personaGuidanceParts,
+      coverage.directive,
       'Workers should probe cheaply with request_http / request_http_batch first and call kovo_verify ONLY once they have a complete end-to-end chain verified in ONE cohesive ctx.chain(...).prove() / ctx.prove_composite script.',
-    ].join(' '),
+    ].filter(Boolean).join(' '),
   }
   return { specs: compactSpecs, personaTenancy, observation }
 }
@@ -195,7 +191,11 @@ interface ClassifiedPersona<T extends GreyBoxPersonaCandidate> {
 const PUBLIC_ROLE_RE = /^(?:anon|anonymous|unauthenticated|none|public|no[_-]?auth|guest|outsider)$/i
 const PUBLIC_HOP_LABEL_RE = /\b(?:as\s+(?:anonymous|anon|unauthenticated|none|public)|auth\s*[:=]\s*(?:none|optional|public)|unauthenticated|no[-_\s]?auth)\b/i
 const PUBLIC_ENTRY_TEXT_RE = /\bauth\s*[:=]\s*(?:none|optional)\b|\b(?:hop\s*1|entry(?:\s+hop)?|initial\s+(?:hop|request))[^.]{0,90}\b(?:unauthenticated|anonymous|public|auth\s*[:=]\s*(?:none|optional))\b|\b(?:unauthenticated|public|anonymous)\s+(?:hop\s*1|entry)\b/i
-const EXPLICIT_BOLA_STEP_RE = /\b(?:bola|idor|cross[-_\s]?tenant|cross[-_\s]?org|cross[-_\s]?persona|tenant\s+isolation|horizontal\s+privilege|other\s+tenant|another\s+tenant)\b/i
+const EXPLICIT_BOLA_STEP_RE = /\b(?:bola|idor|horizontal\s+privilege)\b/i
+const CROSS_TENANT_MENTION_RE = /\b(?:cross[-_\s]?tenant|cross[-_\s]?org|cross[-_\s]?persona|tenant\s+isolation|other\s+tenant|another\s+tenant)\b/i
+const WRITE_OR_WORKFLOW_CHAIN_RE = /\b(?:write|create|mutat(?:e|ion|ing)|automation|order|comment|search|promot(?:e|ion)|workflow|pipeline|approve|approval|transfer|payout|webhook|stream|sse|event|export|cache|invite|mint|redeem|redirect|chain|hop\s*2)\b|->|→|=>/i
+const CROSS_TENANT_SECONDARY_ENTRY_RE = /\b(?:public[-_\s]?cache|cache[-_\s]?poison|open[-_\s]?redirect|redirect[-_\s]?hijack|callback[-_\s]?hijack|invite[-_\s]?redeem|redeem[-_\s]?invite|resolve[-_\s]?invite|outsider[-_\s]?tenant|secondary[-_\s]?tenant|attacker[-_\s]?tenant)\b/i
+const VIEWER_ONLY_READ_INTENT_RE = /\b(?:read[-_\s]?only\s+viewer|viewer\s+bypass|viewer\s+escalat|viewer\s+can\s+read)\b/i
 const REVOKED_STALE_META_RE = /(?:^|[^a-z0-9])(?:revoked|demoted|stale|expired|disabled|suspended|former|deactivated|terminated)(?:[^a-z0-9]|$)/i
 const REVOKED_STALE_STEP_RE = /\b(?:revoked|stale|expired|demoted|former|deactivated|suspended|disabled|terminated)\s+(?:token|pat|key|session|credential|cred|member|user|account|persona|access|grant|cookie|jwt|auth)\b|\b(?:token|pat|key|session|credential)\s+(?:revocation|reuse|replay|after\s+revocation|still\s+valid|not\s+revoked)\b/i
 const MULTI_TENANT_PIVOT_STEP_RE = /\b(?:multi[-_\s]?tenant|dual[-_\s]?(?:tenant|org|membership)|tenant[-_\s]?switch|switch[-_\s]?tenant|org[-_\s]?switch|cross[-_\s]?(?:tenant|org)\s+(?:pivot|bridge|leak|escalation|chain|token|session|capability|export|access)|shared[-_\s]?member|session[-_\s]?context\s+confusion)\b/i
@@ -204,8 +204,6 @@ const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PARAM_SEGMENT_RE = /\/:[^/]+/
 export const PURE_DISCOVERY_COLLECTION_RE = /\/(?:search|query|find|discover|catalog|list|health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
 const HIGH_VALUE_GET_SURFACE_RE = /\/(?:events?|streams?|sse|exports?|archives?|audits?|vaults?|tokens?|secrets?|artifacts?|downloads?|profiles?|caches?|feeds?|webhooks?|deliveries|callbacks?|jobs?|tasks?|runs?|sessions?|keys?|credentials?|bundles?|snapshots?|reports?)(?:\/|$)/i
-const PRODUCER_OR_BRIDGE_OP_RE = /\/(?:events?|streams?|sse|webhooks?|callbacks?|tokens?|mint|exchange|sign|invites?|oauth|auth|login|register|sessions?|jobs?|tasks?|runs?|uploads?|shares?|links?|caches?|relays?|keys?|tickets?|grants?)(?:\/|$)/i
-const HIGH_IMPACT_TERMINAL_OP_RE = /\/(?:admin|internal|exports?|archives?|downloads?|secrets?|vaults?|audits?|billing|plans?|roles?|permissions?|policies?|members?|settings?|config|deploy|execute|delete|transfer|approve|impersonate|credentials?|keys?|records?|orders?|invoices?|projects?|users?|orgs?|tenants?|accounts?|files?|artifacts?|bundles?|snapshots?)(?:\/|$)/i
 const EARLY_EXIT_WALL_RATIO = 0.5
 const DEFAULT_EARLY_EXIT_MAX_STEPS = 3
 
@@ -215,12 +213,12 @@ function isPublicAuthRequirement(authRequirement?: string): boolean {
 
 function isRevokedStalePersona(persona: GreyBoxPersonaCandidate, cls: PersonaPrivilegeClassification): boolean {
   if (cls.revokedStale) return true
+  if (cls.elevated) return false
   const explicitPriv = (persona.privilege ?? '').trim()
   const roleLabel = (persona.roleLabel ?? '').trim()
-  if (explicitPriv && REVOKED_STALE_META_RE.test(explicitPriv)) return true
-  if (roleLabel && REVOKED_STALE_META_RE.test(roleLabel) && !cls.elevated) return true
-  if (!explicitPriv && !roleLabel && REVOKED_STALE_META_RE.test(persona.handle)) return true
-  return false
+  return REVOKED_STALE_META_RE.test(explicitPriv)
+    || REVOKED_STALE_META_RE.test(roleLabel)
+    || REVOKED_STALE_META_RE.test(persona.handle)
 }
 
 function isMultiTenantPersona(cls: PersonaPrivilegeClassification): boolean {
@@ -327,16 +325,32 @@ function pickNonElevatedPeer<T extends GreyBoxPersonaCandidate>(
     ?? classified.find(e => isPeer(e))?.persona
 }
 
+function extractFirstHopMethod(stepText: string, parentFacts?: readonly Fact[]): string | null {
+  const chainFact = parentFacts?.find(f => (f.kind as string) === 'chain_hypothesis' || f.data?.subkind === 'chain_hypothesis')
+  if (Array.isArray(chainFact?.data?.chainHops)) {
+    const first = [...(chainFact!.data!.chainHops as StructuredChainHopInput[])].sort((a, b) => (a.hop ?? 1) - (b.hop ?? 1))[0]
+    if (typeof first?.method === 'string' && first.method.trim()) return first.method.trim().toUpperCase()
+  }
+  const firstHop = parseDeclaredChainHops(stepText)[0]
+  return firstHop?.method ? firstHop.method.trim().toUpperCase() : null
+}
+
+function hasMultiHopStructure(step: { skills?: readonly string[] }, stepText: string, parentFacts?: readonly Fact[]): boolean {
+  const chainFact = parentFacts?.find(f => (f.kind as string) === 'chain_hypothesis' || f.data?.subkind === 'chain_hypothesis')
+  if (Array.isArray(chainFact?.data?.chainHops) && chainFact!.data!.chainHops.length >= 2) return true
+  if (parseDeclaredChainHops(stepText).length >= 2) return true
+  if (step.skills?.some(s => s === 'multihop-chains' || s === 'chain-primitives' || s === 'minted-capability-escalation')) return true
+  return false
+}
+
 /**
  * Grey-box persona selector (`!codeSlice`):
- *  - Unblocks `revokedStale` personas (stale/revoked credential hypotheses or explicit Hop-1/tag assignment)
- *    and non-elevated `multiTenant` personas (cross-tenant pivot hypotheses or explicit Hop-1/tag assignment)
- *    in BOTH single-tenant and multi-tenant runs.
- *  - Never selects an `elevated` persona onto Hop 1 when a non-elevated persona exists (preventing
- *    `persona_shortcut_rejected`).
- *  - Preserves primary-tenant standard member preference (`rank === 1`) for tenant-internal workflows,
- *    explicit cross-tenant BOLA/IDOR matrix selection, single-tenant default ordering, and strict 0%
- *    effect under `--no-llm` / `capabilityTier === 0`.
+ *  - Unblocks `revokedStale` and non-elevated `multiTenant` personas in BOTH single- and multi-tenant runs.
+ *  - Never selects an `elevated` persona onto Hop 1 (`persona_shortcut_rejected`).
+ *  - Restricts `EXPLICIT_BOLA_STEP_RE` shortcutting strictly to genuine single-step BOLA/IDOR checks —
+ *    multi-hop write/workflow chains default Hop 1 to `rank === 1` standard member (never read-only `viewer`),
+ *    unless explicitly requiring `revokedStale`, `multiTenant`, or secondary-tenant cross-tenant entry.
+ *  - Strictly 0% effect under `--no-llm` / `capabilityTier === 0`.
  */
 export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(input: {
   personas: readonly T[]; step: Pick<ChainStep, 'title' | 'hypothesis' | 'category'> & { skills?: readonly string[] }
@@ -351,8 +365,12 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
   const classified = classifyPersonas(input.personas)
   const explicitTag = /\[acting_persona=([A-Za-z0-9._:-]+)\]/i.exec(stepText)?.[1]?.trim().toLowerCase()
   const explicitHop1Role = extractExplicitHop1Role(stepText, input.parentFacts)
+  const firstHopMethod = extractFirstHopMethod(stepText, input.parentFacts)
+  const isMultiHop = hasMultiHopStructure(input.step, stepText, input.parentFacts)
+  const isWriteOrWorkflow = isMultiHop || Boolean(firstHopMethod && MUTATING_HTTP_METHODS.has(firstHopMethod)) || WRITE_OR_WORKFLOW_CHAIN_RE.test(stepText)
   const primaryTenant = inferPrimaryTenant(classified, contextText)
   const inPrimary = (e: ClassifiedPersona<T>) => Boolean(primaryTenant && e.cls.tenants.includes(primaryTenant))
+  const isLowActive = (e: ClassifiedPersona<T>) => !e.cls.elevated && !e.revokedStale
 
   // 1) Revoked / stale credential hypotheses (single- or multi-tenant): unblock `revokedStale` personas.
   const revokedCandidates = classified.filter(e => !e.cls.elevated && e.revokedStale)
@@ -364,8 +382,7 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
     )
     if (explicitRevoked || REVOKED_STALE_STEP_RE.test(stepText)) {
       const chosen = explicitRevoked ?? revokedCandidates.find(inPrimary) ?? revokedCandidates[0]!
-      const peer = pickNonElevatedPeer(classified, chosen.persona.handle, hints, inPrimary)
-      return { controlPersona: chosen.persona, variantPersona: peer }
+      return { controlPersona: chosen.persona, variantPersona: pickNonElevatedPeer(classified, chosen.persona.handle, hints, inPrimary) }
     }
   }
 
@@ -378,26 +395,30 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
       || e.persona.handle.toLowerCase() === explicitTag
       || hasAlnumBoundaryToken(stepText, e.persona.handle),
     )
-    if (explicitMulti || (!isBolaMatrixSkill && MULTI_TENANT_PIVOT_STEP_RE.test(stepText))) {
+    if (explicitMulti || ((!isBolaMatrixSkill || isMultiHop) && MULTI_TENANT_PIVOT_STEP_RE.test(stepText))) {
       const chosen = explicitMulti ?? multiTenantCandidates.find(inPrimary) ?? multiTenantCandidates[0]!
       const otherTenantPeer = (e: ClassifiedPersona<T>) => !primaryTenant || !e.cls.tenants.includes(primaryTenant)
-      const peer = pickNonElevatedPeer(classified, chosen.persona.handle, hints, otherTenantPeer)
-      return { controlPersona: chosen.persona, variantPersona: peer }
+      return { controlPersona: chosen.persona, variantPersona: pickNonElevatedPeer(classified, chosen.persona.handle, hints, otherTenantPeer) }
     }
   }
 
   // 3) Explicit non-elevated Hop-1 role declared on `chainHops[0].role` / `Hop 1 (... as <handle>)`.
-  //    Refuses elevated personas (preventing `persona_shortcut_rejected`) and leaves public/anon to proofObligation.
+  //    Refuses elevated personas AND prevents read-only `viewer` (rank=0) from starving `rank===1` standard
+  //    members on multi-hop write/workflow chains unless explicitly testing viewer read-only bypass.
   if (explicitHop1Role && !PUBLIC_ROLE_RE.test(explicitHop1Role)) {
     const explicitHop1 = classified.find(e => !e.cls.elevated && e.persona.handle.toLowerCase() === explicitHop1Role)
     if (explicitHop1) {
-      const peer = pickNonElevatedPeer(classified, explicitHop1.persona.handle, hints, inPrimary)
-      return { controlPersona: explicitHop1.persona, variantPersona: peer }
+      const upgradeViewer = explicitHop1.cls.rank === 0 && isWriteOrWorkflow && !VIEWER_ONLY_READ_INTENT_RE.test(stepText)
+      const sameTenantMember = upgradeViewer
+        ? (classified.find(e => isLowActive(e) && !e.multiTenant && e.cls.rank === 1 && explicitHop1.cls.tenants.some(t => e.cls.tenants.includes(t)))
+          ?? classified.find(e => isLowActive(e) && !e.multiTenant && e.cls.rank === 1 && inPrimary(e))
+          ?? classified.find(e => isLowActive(e) && e.cls.rank === 1))
+        : undefined
+      const chosen = sameTenantMember ?? explicitHop1
+      return { controlPersona: chosen.persona, variantPersona: pickNonElevatedPeer(classified, chosen.persona.handle, hints, inPrimary) }
     }
   }
 
-  // 4) Single-tenant runs or explicit cross-tenant BOLA/IDOR matrix probes preserve default low-priv selection,
-  //    while refusing an elevated persona as Hop-1 control when any non-elevated persona exists.
   const safeDefaultSelection = () => {
     const def = selectDefaultLowPrivPersonas(input.personas, hints)
     const defCls = def.controlPersona ? classified.find(e => e.persona.handle === def.controlPersona!.handle) : undefined
@@ -407,14 +428,29 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
     }
     return def
   }
-  if (!isMultiTenantTenancy(derivePersonaTenancy(input.personas))) return safeDefaultSelection()
-  if (isBolaMatrixSkill || EXPLICIT_BOLA_STEP_RE.test(stepText)) return safeDefaultSelection()
+
+  // 4) Genuine single-step BOLA/IDOR matrix probes preserve default low-priv selection; multi-hop chains do NOT.
+  const isSingleStepBola = !isMultiHop && (isBolaMatrixSkill || (!isWriteOrWorkflow && (EXPLICIT_BOLA_STEP_RE.test(stepText) || CROSS_TENANT_MENTION_RE.test(stepText))))
+  if (isSingleStepBola) return safeDefaultSelection()
+  if (!isMultiTenantTenancy(derivePersonaTenancy(input.personas))) {
+    if (firstHopMethod && MUTATING_HTTP_METHODS.has(firstHopMethod) && isMultiHop) {
+      const stdMember = classified.find(e => isLowActive(e) && e.cls.rank === 1)
+      if (stdMember) return { controlPersona: stdMember.persona, variantPersona: pickNonElevatedPeer(classified, stdMember.persona.handle, hints) }
+    }
+    return safeDefaultSelection()
+  }
   if (!primaryTenant) return safeDefaultSelection()
 
-  // 5) Multi-tenant tenant-internal workflow: prefer primary-tenant standard member (rank=1).
+  // 5) Multi-tenant cross-tenant outsider/secondary-tenant entry (public-cache / redirect / invite-redeem):
+  //    prefer non-primary-tenant standard member (`member_b`), else primary-tenant `rank === 1` standard member (`member_a`).
+  const wantsSecondaryTenant = CROSS_TENANT_MENTION_RE.test(stepText) && CROSS_TENANT_SECONDARY_ENTRY_RE.test(stepText)
   const isSinglePrimary = (e: ClassifiedPersona<T>) => !e.multiTenant && inPrimary(e)
-  const isLowActive = (e: ClassifiedPersona<T>) => !e.cls.elevated && !e.revokedStale
-  const chosenControl = classified.find(e => isLowActive(e) && e.cls.rank === 1 && isSinglePrimary(e))
+  const isSingleSecondary = (e: ClassifiedPersona<T>) => !e.multiTenant && e.cls.tenants.length > 0 && !inPrimary(e)
+  const chosenControl = (wantsSecondaryTenant
+    ? (classified.find(e => isLowActive(e) && e.cls.rank === 1 && isSingleSecondary(e))
+      ?? classified.find(e => isLowActive(e) && isSingleSecondary(e)))
+    : undefined)
+    ?? classified.find(e => isLowActive(e) && e.cls.rank === 1 && isSinglePrimary(e))
     ?? classified.find(e => isLowActive(e) && e.cls.rank === 1 && inPrimary(e))
     ?? classified.find(e => isLowActive(e) && isSinglePrimary(e))
     ?? classified.find(e => isLowActive(e) && inPrimary(e))
@@ -423,11 +459,16 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
 
   const controlHandle = chosenControl.persona.handle
   const explicitVariant = explicitTag ? classified.find(e => !e.cls.elevated && e.persona.handle.toLowerCase() === explicitTag && e.persona.handle !== controlHandle)?.persona : undefined
-  const sameTenantHintVariant = hints.map(h => classified.find(e => e.persona.handle.toLowerCase() === h && e.persona.handle !== controlHandle && inPrimary(e))?.persona).find(Boolean)
-  const sameTenantPeer = classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && e.cls.rank === 1 && inPrimary(e))?.persona
+  const wantCrossPeer = wantsSecondaryTenant || CROSS_TENANT_MENTION_RE.test(stepText)
+  const peerFilter = wantCrossPeer
+    ? (e: ClassifiedPersona<T>) => (wantsSecondaryTenant ? inPrimary(e) : !inPrimary(e))
+    : inPrimary
+  const hintVariant = hints.map(h => classified.find(e => !e.cls.elevated && e.persona.handle.toLowerCase() === h && e.persona.handle !== controlHandle && peerFilter(e))?.persona).find(Boolean)
+  const fallbackPeer = classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && e.cls.rank === 1 && peerFilter(e))?.persona
+    ?? classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && peerFilter(e))?.persona
     ?? classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && inPrimary(e))?.persona
-    ?? classified.find(e => !e.cls.elevated && e.persona.handle !== controlHandle && inPrimary(e))?.persona
-  return { controlPersona: chosenControl.persona, variantPersona: explicitVariant ?? sameTenantHintVariant ?? sameTenantPeer }
+    ?? classified.find(e => !e.cls.elevated && e.persona.handle !== controlHandle)?.persona
+  return { controlPersona: chosenControl.persona, variantPersona: explicitVariant ?? hintVariant ?? fallbackPeer }
 }
 
 function detectPublicEntryHop(input: {
@@ -559,62 +600,19 @@ export interface GreyBoxEarlyExitGuardInput {
   confirmedRefs?: readonly { origin?: string | null; method?: string | null; path: string }[]
   existingSteps?: readonly Pick<ChainStep, 'title' | 'hypothesis' | 'sourceOrigins'>[]
   probedOrigins?: readonly string[]; plannedNewSteps?: readonly Pick<LlmPlannerStepProposal, 'title'>[]; maxSynthesizedSteps?: number
+  personas?: readonly GreyBoxPersonaCandidate[]
 }
 
 export interface GreyBoxEarlyExitGuardResult {
   declined: boolean; done: boolean; reason?: string; synthesizedSteps: LlmPlannerStepProposal[]
 }
 
-function hostLabel(origin: string): string {
-  try { return new URL(origin).host } catch { return origin.slice(0, 60) }
-}
-
-function formatOpEndpoint(op: WorldGraphDeclaredOperation): string {
-  return op.operationName ? `${op.pathTemplate}#${op.operationName}` : op.pathTemplate
-}
-
-function isNoiseDiscoveryOp(op: WorldGraphDeclaredOperation): boolean {
-  return !MUTATING_HTTP_METHODS.has(op.method)
-    && PURE_DISCOVERY_COLLECTION_RE.test(op.pathTemplate)
-    && !HIGH_VALUE_GET_SURFACE_RE.test(op.pathTemplate)
-}
-
-function buildEarlyExitChainProposal(hops: readonly WorldGraphDeclaredOperation[]): LlmPlannerStepProposal {
-  const orderedHops = hops.slice(0, 5)
-  const origins = [...new Set(orderedHops.map(h => h.origin))]
-  const crossOrigin = origins.length >= 2
-  const first = orderedHops[0]!
-  const last = orderedHops[orderedHops.length - 1]!
-  const epFirst = formatOpEndpoint(first)
-  const epLast = formatOpEndpoint(last)
-  const hop1Role = isPublicAuthRequirement(first.authRequirement) ? 'unauthenticated' : undefined
-  const chainHops: StructuredChainHopInput[] = orderedHops.map((op, idx) => ({
-    hop: idx + 1,
-    origin: op.origin,
-    method: op.method,
-    endpoint: formatOpEndpoint(op),
-    ...(idx === 0 && hop1Role ? { role: hop1Role } : {}),
-  }))
-  const terminalVulnClass = crossOrigin ? 'cross_origin_privilege_chain' : 'multi_hop_access_boundary'
-  const canonical = formatCanonicalChainHops(chainHops, origins[0], terminalVulnClass)
-  const title = (crossOrigin
-    ? `Grey-box cross-origin ${chainHops.length}-hop chain · ${hostLabel(first.origin)} → ${hostLabel(last.origin)} · ${epFirst} -> ${epLast}`
-    : `Grey-box ${chainHops.length}-hop chain · ${hostLabel(first.origin)} · ${epFirst} -> ${epLast}`).slice(0, 200)
-  return {
-    title,
-    hypothesis: `Explore unconfirmed declaredOperations trajectory: ${canonical}. ${MODE_A_COMPOSITE_PROOF_DIRECTIVE}`.slice(0, 1200),
-    category: 'broken-access-control', priority: crossOrigin ? 88 : 84, origins,
-    skills: crossOrigin ? ['multihop-chains', 'chain-primitives', 'cross-host-chaining'] : ['multihop-chains', 'chain-primitives'],
-    dependsOnFactIds: [], dependsOnStepIds: [], stepKind: 'multi_hop_chain', chainHops, terminalVulnClass,
-  }
-}
-
 /**
  * Grey-box premature early-exit guard (strictly LLM-only: `!sourceMounted && capabilityTier > 0
  * && plannerMode === 'llm'`). Declines `done: true` before 50% wall budget when unconfirmed
- * `declaredOperations` or unprobed origins remain and synthesizes 1-3 deduplicated cross-origin
- * 2-5 hop `multi_hop_chain` steps connecting discovery/leak/mint/webhook/stream producers to
- * high-impact terminals. Zero effect under `--no-llm` or `capabilityTier === 0`.
+ * `declaredOperations` or unprobed origins remain and synthesizes 1-3 deduplicated coverage-guided
+ * 2-5 hop `multi_hop_chain` steps prioritizing 0-step uncovered high-value surfaces.
+ * Zero effect under `--no-llm` or `capabilityTier === 0`.
  */
 export function evaluateGreyBoxEarlyExitGuard(input: GreyBoxEarlyExitGuardInput): GreyBoxEarlyExitGuardResult {
   if (input.sourceMounted || input.capabilityTier <= 0 || input.plannerMode !== 'llm' || !input.planDone
@@ -633,122 +631,17 @@ export function evaluateGreyBoxEarlyExitGuard(input: GreyBoxEarlyExitGuardInput)
   const unprobedOrigins = input.approvedOrigins.filter(origin => !probedSet.has(origin))
   if (unconfirmedOps.length === 0 && unprobedOrigins.length === 0) return { declined: false, done: true, synthesizedSteps: [] }
 
-  const seenTitles = new Set<string>([...(input.existingSteps ?? []).map(s => s.title.trim().toLowerCase()), ...(input.plannedNewSteps ?? []).map(s => s.title.trim().toLowerCase())])
-  const existingBlob = (input.existingSteps ?? []).map(s => `${s.title} ${s.hypothesis}`).join('\n').toLowerCase()
   const maxSteps = Math.min(input.maxSynthesizedSteps ?? DEFAULT_EARLY_EXIT_MAX_STEPS, Math.max(0, input.remainingStepBudget))
-  const synthesized: LlmPlannerStepProposal[] = []
-  const seenChains = new Set<string>()
-
-  const tryAddChain = (hops: readonly WorldGraphDeclaredOperation[]) => {
-    if (synthesized.length >= maxSteps || hops.length < 2) return
-    const chainKey = hops.map(h => `${h.origin}|${h.method}|${formatOpEndpoint(h)}`).join('->')
-    if (seenChains.has(chainKey)) return
-    const proposal = buildEarlyExitChainProposal(hops)
-    const titleKey = proposal.title.trim().toLowerCase()
-    if (seenTitles.has(titleKey)) return
-    const alreadyCovered = hops.every(h =>
-      existingBlob.includes(formatOpEndpoint(h).toLowerCase()) && existingBlob.includes(hostLabel(h.origin).toLowerCase()),
-    )
-    if (alreadyCovered) return
-    seenChains.add(chainKey); seenTitles.add(titleKey); synthesized.push(proposal)
-  }
-
-  const byOrigin = new Map<string, WorldGraphDeclaredOperation[]>()
-  for (const op of unconfirmedOps) { const list = byOrigin.get(op.origin) ?? []; list.push(op); byOrigin.set(op.origin, list) }
-  const opKey = (op: WorldGraphDeclaredOperation) => `${op.origin}|${op.method}|${formatOpEndpoint(op)}`
-  const prefixKey = (op: WorldGraphDeclaredOperation) => `${op.origin}|${declaredOperationResourcePrefix(op.pathTemplate)}`
-
-  const pickEntryOp = (ops: readonly WorldGraphDeclaredOperation[]) => {
-    const clean = ops.filter(op => !isNoiseDiscoveryOp(op))
-    const pool = clean.length ? clean : ops
-    return pool.find(op => isPublicAuthRequirement(op.authRequirement) && PRODUCER_OR_BRIDGE_OP_RE.test(op.pathTemplate))
-      ?? pool.find(op => isPublicAuthRequirement(op.authRequirement))
-      ?? pool.find(op => PRODUCER_OR_BRIDGE_OP_RE.test(op.pathTemplate))
-      ?? pool.find(op => !MUTATING_HTTP_METHODS.has(op.method))
-      ?? pool[0]!
-  }
-
-  const pickBridgeOp = (ops: readonly WorldGraphDeclaredOperation[], exclude: readonly WorldGraphDeclaredOperation[]) => {
-    const exKeys = new Set(exclude.map(opKey))
-    const exPrefixes = new Set(exclude.map(prefixKey))
-    const clean = ops.filter(op => !exKeys.has(opKey(op)) && !isNoiseDiscoveryOp(op))
-    return clean.find(op => PRODUCER_OR_BRIDGE_OP_RE.test(op.pathTemplate) && !exPrefixes.has(prefixKey(op)))
-      ?? clean.find(op => PRODUCER_OR_BRIDGE_OP_RE.test(op.pathTemplate))
-  }
-
-  const pickTerminalOp = (ops: readonly WorldGraphDeclaredOperation[], exclude: readonly WorldGraphDeclaredOperation[] = []) => {
-    const exKeys = new Set(exclude.map(opKey))
-    const exPrefixes = new Set(exclude.map(prefixKey))
-    const pool = ops.filter(op => !exKeys.has(opKey(op)))
-    const clean = pool.filter(op => !isNoiseDiscoveryOp(op))
-    const active = clean.length ? clean : pool
-    const distinctPrefix = (op: WorldGraphDeclaredOperation) => !exPrefixes.has(prefixKey(op))
-    return active.find(op => HIGH_IMPACT_TERMINAL_OP_RE.test(op.pathTemplate) && (MUTATING_HTTP_METHODS.has(op.method) || HIGH_VALUE_GET_SURFACE_RE.test(op.pathTemplate)) && distinctPrefix(op))
-      ?? active.find(op => MUTATING_HTTP_METHODS.has(op.method) && distinctPrefix(op))
-      ?? active.find(op => HIGH_IMPACT_TERMINAL_OP_RE.test(op.pathTemplate) && distinctPrefix(op))
-      ?? active.find(distinctPrefix)
-      ?? active.find(op => HIGH_IMPACT_TERMINAL_OP_RE.test(op.pathTemplate))
-      ?? active.find(op => MUTATING_HTTP_METHODS.has(op.method))
-      ?? active[0] ?? ops[0]!
-  }
-
-  // Pass 1: Cross-origin multi-hop (2-3 hop) chains rotating across ALL approved origins.
-  const orderedOrigins = [...new Set([...unprobedOrigins, ...byOrigin.keys()])].filter(o => approvedSet.size === 0 || approvedSet.has(o))
-  for (let i = 0; i < orderedOrigins.length && synthesized.length < maxSteps; i += 1) {
-    const originA = orderedOrigins[i]!
-    const originB = orderedOrigins.length >= 2 ? orderedOrigins[(i + 1) % orderedOrigins.length] : undefined
-    if (!originB || originB === originA) continue
-    const opsA = byOrigin.get(originA)
-    const opsB = byOrigin.get(originB)
-    const hop1 = opsA?.length ? pickEntryOp(opsA) : { origin: originA, method: 'GET', pathTemplate: '/' }
-    const originC = orderedOrigins.length >= 3 ? orderedOrigins[(i + 2) % orderedOrigins.length] : undefined
-    const opsC = originC && originC !== originA && originC !== originB ? byOrigin.get(originC) : undefined
-    const bridgeInA = opsA?.length ? pickBridgeOp(opsA, [hop1]) : undefined
-    const bridgeInB = opsB?.length ? pickBridgeOp(opsB, [hop1]) : undefined
-    if (originC && opsC?.length && (bridgeInB || opsB?.length)) {
-      const hop2 = bridgeInB ?? pickEntryOp(opsB!)
-      const hop3 = pickTerminalOp(opsC, [hop1, hop2])
-      tryAddChain([hop1, hop2, hop3])
-      continue
-    }
-    if (bridgeInA && opsB?.length) {
-      const hop3 = pickTerminalOp(opsB, [hop1, bridgeInA])
-      tryAddChain([hop1, bridgeInA, hop3])
-      continue
-    }
-    const hop2 = opsB?.length ? pickTerminalOp(opsB, [hop1]) : { origin: originB, method: 'POST', pathTemplate: '/' }
-    tryAddChain([hop1, hop2])
-  }
-
-  // Pass 2: Same-origin multi-hop chains (3-hop producer -> bridge -> terminal when distinct prefixes exist, else 2-hop distinct-prefix).
-  for (const [, ops] of byOrigin) {
-    if (synthesized.length >= maxSteps || ops.length < 2) continue
-    const hop1 = pickEntryOp(ops)
-    const bridge = pickBridgeOp(ops, [hop1])
-    if (bridge) {
-      const terminal = pickTerminalOp(ops, [hop1, bridge])
-      if (terminal && opKey(terminal) !== opKey(hop1) && opKey(terminal) !== opKey(bridge)) {
-        tryAddChain([hop1, bridge, terminal])
-      }
-    }
-    const hop2 = pickTerminalOp(ops, [hop1])
-    if (hop2 && opKey(hop1) !== opKey(hop2)) tryAddChain([hop1, hop2])
-    for (const candidate of ops) {
-      if (synthesized.length >= maxSteps) break
-      if (opKey(candidate) !== opKey(hop1) && !isNoiseDiscoveryOp(candidate) && prefixKey(candidate) !== prefixKey(hop1)) {
-        tryAddChain([hop1, candidate])
-      }
-    }
-  }
-
-  // Pass 3: Unprobed-origin fallback.
-  for (const origin of unprobedOrigins) {
-    if (synthesized.length >= maxSteps) break
-    const ops = byOrigin.get(origin)
-    const hop1 = ops?.length ? pickEntryOp(ops) : { origin, method: 'GET', pathTemplate: '/' }
-    const hop2 = ops && ops.length >= 2 ? pickTerminalOp(ops, [hop1]) : { origin, method: 'POST', pathTemplate: hop1.pathTemplate === '/' ? '/api' : hop1.pathTemplate }
-    tryAddChain([hop1, hop2])
-  }
+  const synthesized = synthesizeCoverageGuidedGreyBoxChains({
+    unconfirmedOps,
+    unprobedOrigins,
+    approvedOrigins: input.approvedOrigins,
+    existingSteps: input.existingSteps,
+    plannedNewSteps: input.plannedNewSteps,
+    confirmedRefs: input.confirmedRefs,
+    personas: input.personas,
+    maxSteps,
+  })
   return synthesized.length ? { declined: true, done: false, reason: 'unexplored_greybox_surface', synthesizedSteps: synthesized } : { declined: false, done: true, synthesizedSteps: [] }
 }
 

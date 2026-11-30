@@ -41,7 +41,7 @@ export interface PersonaPrivilegeClassification {
   rank: number
 }
 
-const REVOKED_TOKEN_RE = /(?:^|[^a-z0-9])(?:revoked|demoted|disabled|suspended|former|expired)(?:[^a-z0-9]|$)/i
+const REVOKED_TOKEN_RE = /(?:^|[^a-z0-9])(?:revoked|demoted|stale|disabled|suspended|former|expired)(?:[^a-z0-9]|$)/i
 const HIGH_ADMIN_TOKEN_RE = /(?:^|[^a-z0-9])(?:owner|admin|superadmin|superuser|root)(?:[^a-z0-9]|$)/i
 const ELEVATED_ROLE_TOKEN_RE = /(?:^|[^a-z0-9])(?:owner|admin|superadmin|superuser|root|elevated|bot|service|svc|system|internal|moderator|mod|staff|operator)(?:[^a-z0-9]|$)/i
 /**
@@ -224,10 +224,14 @@ export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPri
   const tenants = [...tenantSet]
   const hasExplicitMultiTenants = memberships.length >= 2 || explicitTenantsCount >= 2
 
-  // 1. Explicit structured revoked status: privilege field first, then roleLabel when no privilege is set OR the
-  //    privilege is a non-elevated enum value (`viewer`/`member`/...), which cannot itself express revocation.
+  // 1. Revoked/stale status: privilege field first, then roleLabel or handle whenever not elevated
+  //    (a non-elevated privilege enum like `viewer`/`member` cannot itself express revocation).
   const roleLabelRevoked = Boolean(roleLabel) && REVOKED_TOKEN_RE.test(roleLabel)
-  if (explicitPriv ? (REVOKED_TOKEN_RE.test(explicitPriv) || (roleLabelRevoked && !ELEVATED_ROLE_TOKEN_RE.test(explicitPriv))) : roleLabelRevoked) {
+  const handleRevoked = Boolean(handle) && REVOKED_TOKEN_RE.test(handle)
+  const nonElevatedRevokedMeta = roleLabelRevoked || handleRevoked
+  if (explicitPriv
+    ? (REVOKED_TOKEN_RE.test(explicitPriv) || (nonElevatedRevokedMeta && !ELEVATED_ROLE_TOKEN_RE.test(explicitPriv)))
+    : (roleLabelRevoked || (handleRevoked && !ELEVATED_ROLE_TOKEN_RE.test(roleLabel)))) {
     return makeClassification('revoked', 'revoked_stale', 3, tenants, false)
   }
 

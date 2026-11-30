@@ -42,6 +42,61 @@ import {
   type WorkspaceSummary,
 } from './store-session.ts'
 
+const YAML_SPEC_PATH_KEY_LINE_RE = /^(\s*["']?\/[A-Za-z0-9_/{}:.#-]+["']?\s*:)([\s\S]*)$/
+
+function redactJsonSpecValues(value: unknown, depth = 0): unknown {
+  if (typeof value === 'string') return redact(value)
+  if (depth >= 64 || value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return value.map(item => redactJsonSpecValues(item, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = redactJsonSpecValues(entry, depth + 1)
+  }
+  return out
+}
+
+function redactNonJsonSpecContent(content: string): string {
+  const lines = content.split('\n')
+  const out: string[] = []
+  let plainChunk: string[] = []
+  const flushPlain = () => {
+    if (!plainChunk.length) return
+    out.push(redact(plainChunk.join('\n')))
+    plainChunk = []
+  }
+  for (const line of lines) {
+    const match = YAML_SPEC_PATH_KEY_LINE_RE.exec(line)
+    if (!match) {
+      plainChunk.push(line)
+      continue
+    }
+    flushPlain()
+    const rest = match[2] ?? ''
+    out.push(rest.trim() ? `${match[1]!}${redact(rest)}` : line)
+  }
+  flushPlain()
+  return out.join('\n')
+}
+
+function redactProjectSpecContent(content: string): string {
+  const trimmed = content.trimStart()
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsed: unknown
+    let validJson = false
+    try {
+      parsed = JSON.parse(content)
+      validJson = true
+    } catch {
+      validJson = false
+    }
+    if (validJson) {
+      const sanitized = redactJsonSpecValues(parsed)
+      return content.includes('\n') ? JSON.stringify(sanitized, null, 2) : JSON.stringify(sanitized)
+    }
+  }
+  return redactNonJsonSpecContent(content)
+}
+
 export class ProjectsRepository {
   private readonly session: DbSession
 
@@ -252,7 +307,7 @@ export class ProjectsRepository {
   }): ProjectSpec {
     this.project(projectId)
     const cleanName = redact(input.name)
-    const cleanContent = redact(input.content)
+    const cleanContent = redactProjectSpecContent(input.content)
     const existing = this.session.db.select().from(tables.projectSpecs).where(and(
       eq(tables.projectSpecs.projectId, projectId), eq(tables.projectSpecs.name, cleanName),
     )).get()
