@@ -1,0 +1,115 @@
+{
+  "id": "wbcp-single-hop-undeclared-export-hop-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "composite-chain-completeness",
+  "description": "R3-05 #31 (1-hop export-hop class, non-export label): the same 1-hop edgeless receipt (POST /v1/projects/:id/transfer) labeled broken_access_control, whose only post-chain readback is a 2xx archive/export read on a different top-level resource family (GET /repos/:id/archive). A cross-route export readback is an undeclared downstream hop, not a same-resource readback of hop 1, so it must reject with multi_hop_chain_incomplete.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/conversion-guards.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "authorization",
+    "title": "Project transfer with an undeclared downstream repository archive export",
+    "impact": "A one-hop receipt that omits the upstream hops that produced the archive handle does not prove a causal multi-hop export chain.",
+    "claimedImpact": "data_exposure",
+    "claimedBoundary": "tenant",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Project transfer with an undeclared downstream repository archive export"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-wbcp-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "xfer_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/prj_48213/transfer",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "targetOrg": "org_a"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/projects/prj_48213/transfer",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48213\",\"previousOrg\":\"org_b\",\"ownerOrg\":\"org_a\",\"status\":\"transferred\",\"repoId\":\"repo_77c1\"}",
+      "requestJson": {
+        "targetOrg": "org_a"
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/repos/repo_77c1/archive",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"repoId\":\"repo_77c1\",\"tenantId\":\"org_b\",\"name\":\"billing-core\",\"files\":[{\"path\":\"billing/payouts.csv\",\"content\":\"payout_id,amount_cents\\npo_5512,1840000\\npo_5513,775500\"},{\"path\":\"README.md\",\"content\":\"Billing core service for org_b payouts.\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "WBCP-SINGLE-HOP-UNDECLARED-EXPORT-HOP-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Transferred a foreign project into the attacker org and downloaded the foreign repository archive.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "xfer_ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ],
+    "expectedFailedStage": "dag_topology"
+  }
+}

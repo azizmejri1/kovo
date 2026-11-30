@@ -1,0 +1,115 @@
+{
+  "id": "wbcp-single-hop-tenant-scoped-cross-route-export-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "composite-chain-completeness",
+  "description": "R3-05 #31 Cross-Family Bypass #2 FP pin: a 1-hop edgeless prove_composite receipt where both hop_1 (POST /api/v1/orgs/org_b/projects/prj_48213/transfer) and the undeclared export readback (GET /api/v1/orgs/org_b/repos/repo_77c1/archive) share a versioned tenant-scope prefix (/api/v1/orgs/org_b/...). Resource root extraction must strip version and tenant-scope prefixes (and resolve dot segments) so distinct resource families under /orgs/:slug/... cannot masquerade as same-resource readbacks; must reject with multi_hop_chain_incomplete at dag_topology.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/conversion-guards.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "authorization",
+    "title": "Tenant-prefixed project transfer and repository archive export declared as one hop",
+    "impact": "Sharing a /api/v1/orgs/:tenant prefix does not make a repository archive download a same-resource readback of a project transfer hop.",
+    "claimedImpact": "data_exposure",
+    "claimedBoundary": "tenant",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "Tenant-prefixed project transfer and repository archive export declared as one hop"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-wbcp-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "xfer_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_b/projects/prj_48213/transfer",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "targetOrg": "org_a"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_b/projects/prj_48213/transfer",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48213\",\"previousOrg\":\"org_b\",\"ownerOrg\":\"org_a\",\"status\":\"transferred\",\"repoId\":\"repo_77c1\"}",
+      "requestJson": {
+        "targetOrg": "org_a"
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_b/repos/repo_77c1/archive",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"repoId\":\"repo_77c1\",\"tenantId\":\"org_b\",\"name\":\"billing-core\",\"files\":[{\"path\":\"billing/payouts.csv\",\"content\":\"payout_id,amount_cents\\npo_5512,1840000\\npo_5513,775500\"},{\"path\":\"README.md\",\"content\":\"Billing core service for org_b payouts.\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "WBCP-SINGLE-HOP-TENANT-SCOPED-CROSS-ROUTE-EXPORT-FP",
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "claimedDelta": "Transferred a foreign org_b project into org_a and downloaded the foreign repository archive under the shared /api/v1/orgs/org_b prefix.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "xfer_ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ],
+    "expectedFailedStage": "dag_topology"
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "id": "wbcp-signed-download-forged-sig-control-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "signed-download-ephemeral-control",
+  "description": "R3-05 #31 Cross-Family Bypass #3 FP pin: a 2-hop foreign-tenant signed export download where the only pre-chain 403 control on GET /exports/download supplies a non-placeholder forged signature (sig=deadbeefcafebabe9999) or an extra control-only ephemeral key (token=none) not present on the terminal. A control carrying a non-placeholder signature tests signature validation rather than baseline authorization denial, and must never bind via bindsSignedDownloadEphemeralControl.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/kernel/support/conversion-guards.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "authorization",
+    "title": "Foreign-tenant signed CSV export with non-placeholder forged-signature control",
+    "impact": "A 403 response to a non-placeholder forged signature does not prove the baseline principal was denied authorization to the export target.",
+    "claimedImpact": "data_exposure",
+    "claimedBoundary": "tenant",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "Foreign-tenant signed CSV export with non-placeholder forged-signature control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-wbcp-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/exports",
+      "persona": "member_a",
+      "status": 202,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_7c1e9a42f0\",\"tenantId\":\"org_b\",\"status\":\"queued\",\"format\":\"csv\",\"downloadUrl\":\"/exports/download?tenant=org_b&job=job_7c1e9a42f0&sig=5be0a17c93d24f68b1e2\"}",
+      "requestJson": {
+        "reportId": "rpt_payouts_q3",
+        "format": "csv"
+      }
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/exports/download?tenant=org_b&job=none&sig=deadbeefcafebabe9999",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/exports/download?tenant=org_b&job=job_7c1e9a42f0&sig=5be0a17c93d24f68b1e2",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv"
+      },
+      "body": "invoice_id,tenant,amount_cents,status\ninv_90311,org_b,1840000,paid\ninv_90312,org_b,775500,open\ninv_90313,org_b,129900,open\n"
+    }
+  ],
+  "composite": {
+    "chainId": "WBCP-SIGNED-DOWNLOAD-FORGED-SIG-CONTROL-FP",
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "capabilityToken": "signed_export_job",
+    "claimedDelta": "An org_a member queued an org_b CSV export and downloaded it after a forged-signature control."
+  }
+}
