@@ -84,6 +84,8 @@ export interface ControlTargetBindingContext {
   entriesById: ReadonlyMap<string, HostTranscriptEntry>
   /** Attacker starting tenants (never credited as foreign owner). */
   attackerTenants: ReadonlySet<string>
+  /** R4-H-5: optional host-attested tenant slug aliases (`lowercaseSlug -> canonicalTenantId`). */
+  tenantAliases?: Readonly<Record<string, string>>
 }
 
 const is2xxStatus = (st: number | null | undefined): boolean => typeof st === 'number' && st >= 200 && st < 300
@@ -200,7 +202,7 @@ const NON_ALIAS_TENANT_TOKEN_RE = /^(?:__proto__|constructor|prototype|tostring|
  * sensitive or generic tokens, self-aliases, slugs that are themselves an attested tenant ID, and any slug attested to two
  * different tenants are dropped, so an unattested or conflicted slug is never canonicalized.
  */
-export function deriveHostTenantAliases(labels?: Readonly<Record<string, string>> | null, explicit?: Readonly<Record<string, string>> | null): Readonly<Record<string, string>> | undefined {
+export function deriveHostTenantAliases(labels?: Readonly<Record<string, string>> | null, explicit?: Readonly<Record<string, string>> | null, knownTenants?: Iterable<string> | null): Readonly<Record<string, string>> | undefined {
   const out = Object.create(null) as Record<string, string>, conflicted = new Set<string>(), tenantIds = new Set<string>()
   const norm = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : ''), unusable = (t: string): boolean => !/^[a-z0-9][a-z0-9._:-]{0,63}$/.test(t) || SELF_OR_GENERIC_TENANT_SLUG_RE.test(t) || NON_ALIAS_TENANT_TOKEN_RE.test(t)
   const add = (rawSlug: unknown, rawTenant: unknown): void => {
@@ -208,14 +210,22 @@ export function deriveHostTenantAliases(labels?: Readonly<Record<string, string>
     if (!s || !t || s === t || conflicted.has(s) || unusable(s) || unusable(t)) return
     if (Object.hasOwn(out, s) && out[s] !== t) { conflicted.add(s); delete out[s] } else out[s] = t
   }
+  for (const kt of knownTenants ?? []) { const n = norm(kt); if (n) tenantIds.add(n) }
   for (const label of Object.values(labels ?? {})) {
     if (typeof label !== 'string') continue
-    for (const m of parseRoleMemberships(label)) if (m.tenant) tenantIds.add(norm(m.tenant))
-    for (const m of label.matchAll(/\[([^\]]*)\]\s*\(\s*([^()\s]+)\s*\)/g)) add(/(?:^|[;,\s])slug\s*=\s*([^;,\]\s]+)/i.exec(m[1]!)?.[1], m[2])
+    for (const seg of label.split('|')) {
+      for (const m of parseRoleMemberships(seg)) if (m.tenant) tenantIds.add(norm(m.tenant))
+      for (const m of seg.matchAll(/\[([^\]]*)\]\s*\(\s*([^()\s]+)\s*\)/g)) {
+        const slugs = [...new Set(m[1]!.split(/[;,]/).map(a => /^slug\s*=\s*(.+)$/i.exec(a.trim())?.[1]).filter((x): x is string => Boolean(x)).map(norm))]
+        if (slugs.length > 1) { for (const s of slugs) { conflicted.add(s); delete out[s] } } else if (slugs.length === 1) add(slugs[0], m[2])
+      }
+    }
   }
+  const attestedTenants = new Set(tenantIds)
   for (const [s, t] of Object.entries(explicit ?? {})) add(s, t)
-  for (const t of Object.values(out)) tenantIds.add(t)
-  for (const s of Object.keys(out)) if (tenantIds.has(s)) delete out[s] // a slug that is itself an attested tenant ID is an alias chain / collision
+  const allKeys = new Set(Object.keys(out)), allVals = new Set(Object.values(out))
+  for (const t of allVals) tenantIds.add(t)
+  for (const s of Object.keys(out)) if (tenantIds.has(s) || (allKeys.has(out[s]!) && !attestedTenants.has(out[s]!))) delete out[s] // drop canonical-ID collisions, alias chains, and cycles
   return Object.keys(out).length > 0 ? out : undefined
 }
 /** R4-H-5: canonicalize a lowercase tenant marker through a {@link deriveHostTenantAliases} map (own keys only). */
@@ -235,15 +245,15 @@ function nonAuthQueryPairs(raw: string): Array<[string, string, string]> | null 
   return out
 }
 
-function extractScopedForeignPathInfo(rawPath: string, attacker: ReadonlySet<string>): { slugs: string[]; hasConcreteResourceId: boolean } | null {
+function extractScopedForeignPathInfo(rawPath: string, attacker: ReadonlySet<string>, aliases?: Readonly<Record<string, string>>): { slugs: string[]; hasConcreteResourceId: boolean } | null {
   const pathPart = rawPath.split(/[?#]/, 1)[0] ?? ''
   if (!pathPart || PATH_TRAVERSAL_OR_MATRIX_RE.test(pathPart)) return null
   const segs = splitCleanPathSegments(pathPart), slugs: string[] = []
   let lastTenantIdx = -1
   for (let i = 0; i < segs.length - 1; i++) {
     if (!TENANT_SCOPE_SEG_RE.test(segs[i]!)) continue
-    const slug = segs[i + 1]!
-    if (!slug || slug.includes('/') || slug === '.' || slug === '..' || attacker.has(slug) || SELF_OR_GENERIC_TENANT_SLUG_RE.test(slug)) return null
+    const slug = segs[i + 1]!, canonSlug = canonicalTenantOf(slug, aliases)
+    if (!slug || slug.includes('/') || slug === '.' || slug === '..' || attacker.has(slug) || attacker.has(canonSlug) || SELF_OR_GENERIC_TENANT_SLUG_RE.test(slug)) return null
     slugs.push(slug); lastTenantIdx = i + 1
   }
   if (slugs.length === 0 || lastTenantIdx >= segs.length - 1) return null
@@ -261,8 +271,8 @@ export function bindsAcrossEphemeralQuery(control: HostTranscriptEntry, ref: Hos
   if (ctrlText && MISSING_PARAM_ERROR_RE.test(ctrlText)) return false
   const cp = cleanExactPath(cRaw)
   if (!cp || cp !== cleanExactPath(rRaw) || ctx.attackerTenants.size === 0) return false
-  const attacker = new Set([...ctx.attackerTenants].map(t => t.trim().toLowerCase()).filter(Boolean))
-  const scoped = extractScopedForeignPathInfo(cRaw, attacker); if (!scoped?.hasConcreteResourceId) return false
+  const attacker = new Set([...ctx.attackerTenants].map(t => canonicalTenantOf(t.trim().toLowerCase(), ctx.tenantAliases)).filter(Boolean))
+  const scoped = extractScopedForeignPathInfo(cRaw, attacker, ctx.tenantAliases); if (!scoped?.hasConcreteResourceId) return false
   const cPairs = nonAuthQueryPairs(cRaw), rPairs = nonAuthQueryPairs(rRaw); if (!cPairs || !rPairs) return false
   const exactValsOf = (pairs: Array<[string, string, string]>, lk: string): Array<[string, string]> =>
     pairs.filter(([pk]) => pk === lk).map(([, tk, v]) => [tk, v] as [string, string]).sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
@@ -274,7 +284,7 @@ export function bindsAcrossEphemeralQuery(control: HostTranscriptEntry, ref: Hos
   const extra = rPairs.filter(([lk]) => !cKeySet.has(lk))
   if (extra.length === 0 || new Set(extra.map(([lk]) => lk)).size !== extra.length) return false
   const entries = [...ctx.entriesById.values()], minted = collectServerMintedEntityIds(entries.filter(e => e.exchangeId !== ref.exchangeId && e.exchangeId !== control.exchangeId))
-  const knownTenants = new Set<string>([...attacker, ...scoped.slugs])
+  const knownTenants = new Set<string>([...attacker, ...scoped.slugs, ...Object.keys(ctx.tenantAliases ?? {}), ...Object.values(ctx.tenantAliases ?? {})])
   for (const e of entries) {
     for (const t of [e.actorTenant, e.step.actor.tenant]) if (t?.trim()) knownTenants.add(t.trim().toLowerCase())
     if (e.actorRoleLabel) for (const m of parseRoleMemberships(e.actorRoleLabel)) if (m.tenant) knownTenants.add(m.tenant.toLowerCase())
@@ -284,7 +294,7 @@ export function bindsAcrossEphemeralQuery(control: HostTranscriptEntry, ref: Hos
   }
   return extra.every(([lk, , v]) => {
     const nk = lk.replace(/[^a-z0-9]/g, ''), nv = v.toLowerCase()
-    return Boolean(nv) && !SCOPE_QUERY_KEY_RE.test(nk) && !knownTenants.has(nv) && EPHEMERAL_HANDLE_KEY_RE.test(nk) && (minted.has(nv) || (nv.length >= 6 && isDynamicResourceIdSegment(nv)))
+    return Boolean(nv) && !SCOPE_QUERY_KEY_RE.test(nk) && !knownTenants.has(nv) && !knownTenants.has(canonicalTenantOf(nv, ctx.tenantAliases)) && EPHEMERAL_HANDLE_KEY_RE.test(nk) && (minted.has(nv) || (nv.length >= 6 && isDynamicResourceIdSegment(nv)))
   })
 }
 
@@ -339,9 +349,9 @@ function concreteResourceIdsOf(e: HostTranscriptEntry, tenantSet: ReadonlySet<st
 }
 
 function hasHostVerifiedMixedDualReadback(termEx: HostTranscriptEntry, adminTenants: ReadonlySet<string>, allActorTenants: ReadonlySet<string>, isCrossTenantCls: boolean, ctx: MixedDualReadbackAuditContext): boolean {
-  const known = new Set<string>([...ctx.knownTenants, ...ctx.attackerTenants, ...allActorTenants])
+  const known = new Set<string>([...ctx.knownTenants, ...ctx.attackerTenants, ...allActorTenants]), idTenantSet = new Set<string>([...known, ...Object.keys(ctx.tenantAliases ?? {})])
   const markersOf = (e: HostTranscriptEntry) => extractHostTargetMarkers(e, known, x => extractEntryTenantMarkers(x, known), ctx.mintedIds, ctx.tenantAliases)
-  const termForeign = new Set([...markersOf(termEx)].filter(t => !adminTenants.has(t))), termIds = concreteResourceIdsOf(termEx, known)
+  const termForeign = new Set([...markersOf(termEx)].filter(t => !adminTenants.has(t))), termIds = concreteResourceIdsOf(termEx, idTenantSet)
   const termCleanPath = cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''), preSet = new Set(ctx.preChainControlIds)
   const ctrlPool = [...new Set([...ctx.preChainControlIds, ...(ctx.terminalCtrl ? [ctx.terminalCtrl.exchangeId] : [])])].map(id => ctx.entriesById.get(id)).filter((c): c is HostTranscriptEntry => Boolean(c))
 

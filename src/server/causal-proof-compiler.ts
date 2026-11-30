@@ -288,15 +288,17 @@ export function analyzeCrossTenantTerminalEvidence(
   upstreamEntries: readonly HostTranscriptEntry[],
   hasPostMutation: boolean,
   hasVerifiedMultiHopTermEdge: boolean,
+  tenantAliases?: Readonly<Record<string, string>>,
 ): CrossTenantTerminalAnalysis {
   if (!termEx) {
     return { ownTenantOnly: false, hasForeignTenantData: false, reflectedTenantOnly: false, crossTenantSatisfied: hasPostMutation }
   }
+  const canon = (t: string): string => (tenantAliases && Object.hasOwn(tenantAliases, t) ? tenantAliases[t]! : t)
   const isStaticAsset = isStaticWebAssetEntry(termEx)
   const jsonMarkers = extractTenantMarkers(termEx.step.json, termEx.step.body)
   const textMarkers = termEx.step.json === undefined && !isStaticAsset ? extractCsvOrKvTenantMarkers(termEx.step.body) : new Set<string>()
-  const allMarkers = new Set<string>([...jsonMarkers, ...textMarkers])
-  const { pathTokens, queryAndBodyTokens } = collectRequestTokensBySource(termEx)
+  const allMarkers = new Set<string>([...jsonMarkers, ...textMarkers].map(canon))
+  const rawToks = collectRequestTokensBySource(termEx), pathTokens = new Set<string>([...rawToks.pathTokens].map(canon)), queryAndBodyTokens = new Set<string>([...rawToks.queryAndBodyTokens].map(canon))
   const reqCitesOwnTenant = attackerTenants.size > 0
     && ([...pathTokens, ...queryAndBodyTokens].some(t => attackerTenants.has(t)))
   const stripPathTokens = termEx.step.json === undefined || reqCitesOwnTenant || !hasSubstantiveJsonRecords(termEx.step.json)
@@ -312,10 +314,10 @@ export function analyzeCrossTenantTerminalEvidence(
   const upstreamNonReflectedForeign = Boolean(
     !isStub && hasBody && !ownTenantOnly && attackerTenants.size > 0
     && upstreamEntries.some(e => {
-      const m = extractTenantMarkers(e.step.json, e.step.body, true)
+      const m = new Set([...extractTenantMarkers(e.step.json, e.step.body, true)].map(canon))
       if (m.size === 0) return false
-      const u = collectRequestTokensBySource(e)
-      return [...m].some(t => !u.pathTokens.has(t) && !u.queryAndBodyTokens.has(t) && !attackerTenants.has(t))
+      const u = collectRequestTokensBySource(e), uP = new Set([...u.pathTokens].map(canon)), uQ = new Set([...u.queryAndBodyTokens].map(canon))
+      return [...m].some(t => !uP.has(t) && !uQ.has(t) && !attackerTenants.has(t))
     }),
   )
 

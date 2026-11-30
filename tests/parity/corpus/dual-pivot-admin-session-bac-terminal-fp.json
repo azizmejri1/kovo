@@ -1,0 +1,118 @@
+{
+  "id": "dual-pivot-admin-session-bac-terminal-fp",
+  "side": "fp",
+  "source": "r3_05_neon_kernel_review",
+  "archetype": "tenant-slug-alias-dual-pivot",
+  "description": "FP bypass pin (R3-05 Neon): a multi-membership aliased account (dual_member viewer@org_b [slug=quanta-labs] + dual_member__org_a admin@org_a [slug=quanta]) files broken_access_control (non-PRIV_ESC_CLASS_RE) using its org_a admin-role session alias (dual_member__org_a) on the terminal hop targeting org_b. Even under non-escalation access-control labels, an aliased multi-session account MUST NOT use its admin-role session on the terminal hop; hostDualBleed enforces escSubjectLowPriv for aliased accounts and rejects at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-863",
+    "category": "broken_access_control",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control",
+    "title": "Admin-role sibling session used on terminal hop under broken_access_control",
+    "impact": "Admin-role sibling session dual_member__org_a executes the terminal hop instead of the target-tenant low-privilege session."
+  },
+  "freeTextLabel": {
+    "title": "Admin-role sibling session used on terminal hop under broken_access_control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=quanta-labs; memberships=admin:org_a,viewer:org_b] (org_b)",
+      "role": "viewer",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-neon-dual-b-session"
+    },
+    {
+      "handle": "dual_member__org_a",
+      "roleLabel": "admin [slug=quanta; memberships=admin:org_a,viewer:org_b] (org_a)",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-neon-dual-a-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member__org_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/quanta/permissions/prime",
+      "persona": "dual_member__org_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"primed\":true,\"scope\":\"tenantless\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member__org_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_b\",\"rows\":[{\"id\":\"rec-1\",\"balanceCents\":440000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-NEON-ADMIN-SESS-BAC-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "capabilityToken": "Nk7Rp4Vm2Qx8Tz3W",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "The org_a admin-role sibling session runs the terminal org_b read under broken_access_control."
+  }
+}

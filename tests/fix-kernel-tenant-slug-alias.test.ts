@@ -19,8 +19,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
-import { canonicalTenantOf, deriveHostTenantAliases } from '../src/server/composite-autodag.ts'
-import { evaluateExchangeTenantPrivilege, parsePersonaPrivilegeProfile } from '../src/server/causal-proof-compiler.ts'
+import { bindsAcrossEphemeralQuery, canonicalTenantOf, deriveHostTenantAliases, type ControlTargetBindingContext } from '../src/server/composite-autodag.ts'
+import { analyzeCrossTenantTerminalEvidence, evaluateExchangeTenantPrivilege, parsePersonaPrivilegeProfile } from '../src/server/causal-proof-compiler.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -264,5 +264,171 @@ test('@kernel tenant-slug-alias 3: escalation labels need a non-admin terminal s
     const res = pivot(cls)
     assert.equal(res.confirmed, false, `${cls} must reject`)
     assert.equal(res.failedStage, 'attacker_provenance', `${cls}: ${res.reason}`)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// 4. R3-05 Cross-Family Neon Hardening Regressions
+// ---------------------------------------------------------------------------------------------
+
+test('@kernel R3-05 Neon 1: pipe-concatenated labels isolate segments, block canonical tenant hijacks, and reject duplicate slugs / chains / URL-encoded tokens', () => {
+  const pipeDual = deriveHostTenantAliases({
+    dual_member: 'viewer [slug=quanta-labs; memberships=admin:org_a,viewer:org_b] (org_b) | admin [slug=quanta; memberships=admin:org_a,viewer:org_b] (org_a)',
+  })!
+  assert.deepEqual({ ...pipeDual }, { 'quanta-labs': 'org_b', quanta: 'org_a' }, 'pipe-separated segments preserve both slugs without cross-pairing')
+
+  // Pipe-separated canonical tenant ID in segment 2 MUST prevent segment 1 from hijacking org_a -> org_b
+  assert.equal(
+    deriveHostTenantAliases({ dual_member: 'viewer [slug=org_a] (org_b) | admin (org_a)' }),
+    undefined,
+    'tenant ID in 2nd pipe segment blocks slug=org_a hijack in 1st segment',
+  )
+  // Duplicate conflicting slug= inside one bracket block fails closed for all slugs in that block
+  assert.equal(
+    deriveHostTenantAliases({ p: 'viewer [slug=quanta; slug=quanta-labs] (org_b)' }),
+    undefined,
+    'conflicting duplicate slug= attributes in one bracket must reject',
+  )
+  // Identical repeated slug= in one bracket stays valid
+  assert.deepEqual(
+    { ...deriveHostTenantAliases({ p: 'viewer [slug=quanta-labs; slug=Quanta-Labs] (org_b)' })! },
+    { 'quanta-labs': 'org_b' },
+  )
+  // Explicit-only alias chain & cycle both drop completely; transcript-attested knownTenants block remapping
+  assert.equal(deriveHostTenantAliases(undefined, { alpha: 'beta', beta: 'gamma' }), undefined, 'explicit alias chain drops both links')
+  assert.equal(deriveHostTenantAliases(undefined, { alpha: 'beta', beta: 'alpha' }), undefined, 'explicit alias cycle drops completely')
+  assert.equal(deriveHostTenantAliases(undefined, { org_c: 'org_b' }, ['org_c']), undefined, 'transcript-attested canonical tenant ID cannot be remapped')
+
+  // Trailing slash, percent-encoded, whitespace, and punctuation slugs are rejected fail-closed
+  for (const bad of ['quanta-labs/', 'quanta%2flabs', 'quanta%20labs', '/quanta', 'quanta labs', '../org_b']) {
+    assert.equal(deriveHostTenantAliases({ p: `viewer [slug=${bad}] (org_b)` }), undefined, `label slug "${bad}" must reject`)
+    assert.equal(deriveHostTenantAliases(undefined, { [bad]: 'org_b' }), undefined, `explicit slug "${bad}" must reject`)
+  }
+  // URL-encoded path segment in request path still resolves through attested slug alias
+  assert.deepEqual(markers(mk('/api/v1/orgs/quanta%2Dlabs/exports/full', { tenantId: 'org_b' }), AL), ['org_b'])
+})
+
+test('@kernel R3-05 Neon 2: reflection stripping, analyzeCrossTenantTerminalEvidence, isOwnTenantOnly, and bindsAcrossEphemeralQuery canonicalize slugs consistently', () => {
+  // 2a. extractHostTargetMarkers strips slug/ID reflection mismatch in both directions
+  assert.deepEqual(
+    markers(mk('/api/v1/exports/full?tenant=org_b', { org: 'quanta-labs', rows: ROWS }), AL),
+    [],
+    'query ?tenant=org_b echoed as slug quanta-labs must be stripped as reflected',
+  )
+  assert.deepEqual(
+    markers(mk('/api/v1/exports/full?tenant=quanta-labs', { tenantId: 'org_b', rows: ROWS }), AL),
+    [],
+    'query ?tenant=quanta-labs echoed as canonical org_b must be stripped as reflected',
+  )
+  // End-to-end: markerless terminal with reflected slug decoy rejects at attacker_provenance
+  const reflRes = pivot('privilege_escalation', { readPath: '/api/v1/exports/full?tenant=org_b', readJson: { org: 'quanta-labs', rows: ROWS } })
+  assert.equal(reflRes.confirmed, false, 'reflected slug decoy on markerless terminal must reject')
+  assert.equal(reflRes.failedStage, 'attacker_provenance', reflRes.reason)
+
+  // 2b. analyzeCrossTenantTerminalEvidence recognizes attacker own-tenant slug response as ownTenantOnly (never foreign)
+  const ownSlugEx = entry('neon-own-slug', 'probe', 'GET', 200, '/api/v1/exports/report', ADM, { org: 'quanta', rows: ROWS })
+  const analysis = analyzeCrossTenantTerminalEvidence(ownSlugEx, new Set(['org_a']), false, true, [], false, false, AL)
+  assert.equal(analysis.ownTenantOnly, true, 'own org_a slug quanta in response must classify as ownTenantOnly')
+  assert.equal(analysis.hasForeignTenantData, false, 'own org_a slug quanta must never classify as foreign data')
+  assert.equal(analysis.crossTenantSatisfied, false)
+
+  // End-to-end cross_tenant_read: single-tenant org_a member reading own org_a response labeled with slug `quanta` rejects
+  const MEM_A: PersonaSpec = { handle: 'member_a', role: 'member', tenant: 'org_a', label: 'member [slug=quanta] (org_a)' }
+  const mCtl = entry('neon-ma-ctl', 'control', 'GET', 403, '/api/v1/exports/report', MEM_A, { error: 'forbidden' })
+  const mPrb = entry('neon-ma-prb', 'probe', 'GET', 200, '/api/v1/exports/report', MEM_A, { org: 'quanta', rows: ROWS })
+  const mRec = receiptOf('neon-own-slug-xtenant', 'cross_tenant_read', [{ hopId: 'hop_1', exs: [mPrb] }], [], [mCtl.exchangeId])
+  const mRes = verifyCompositeReceipt(mRec, { entries: [mCtl, mPrb] }, { signingKey: KEY, attackerPersonas: ['member_a'], personaRoleLabels: { member_a: MEM_A.label } })
+  assert.equal(mRes.confirmed, false, 'own-tenant slug response must reject cross_tenant_read')
+  assert.equal(mRes.failedStage, 'terminal_impact', mRes.reason)
+
+  // 2c. bindsAcrossEphemeralQuery rejects attacker's OWN tenant addressed by its attested slug
+  const jobId = 'job_7a8b9c1d2e'
+  const ownCtl = entry('neon-ep-ctl', 'control', 'GET', 403, '/api/v1/orgs/quanta/jobs/job_11223344', MEM_A, { error: 'forbidden' })
+  const ownRef = entry('neon-ep-ref', 'probe', 'GET', 200, `/api/v1/orgs/quanta/jobs/job_11223344?jobId=${jobId}`, MEM_A, { rows: ROWS })
+  const epCtx: ControlTargetBindingContext = { hasExplicitVerifiedTermEdge: true, entriesById: new Map([[ownCtl.exchangeId, ownCtl], [ownRef.exchangeId, ownRef]]), attackerTenants: new Set(['org_a']), tenantAliases: AL }
+  assert.equal(bindsAcrossEphemeralQuery(ownCtl, ownRef, ownCtl.step.pathAndQuery!, ownRef.step.pathAndQuery!, epCtx), false, 'own org_a addressed via slug quanta is not a foreign path')
+})
+
+test('@kernel R3-05 Neon 3: intermediate third-tenant, non-2xx, control-arm prime, admin-session BAC alias, and forged-role terminal all fail closed', () => {
+  // 3a. Intermediate third-tenant (org_c) detour in hop_1 fails closed
+  for (const cls of ['privilege_escalation', 'broken_access_control']) {
+    const res = pivot(cls, {
+      extraHop1: p => [entry(`neon-3rd-${cls}`, 'probe', 'GET', 200, '/api/v1/orgs/org_c/audit', p, { tenantId: 'org_c', ok: true })],
+    })
+    assert.equal(res.confirmed, false, `${cls}: third-tenant intermediate detour must reject`)
+    assert.equal(res.failedStage, 'attacker_provenance', `${cls}: ${res.reason}`)
+  }
+
+  // 3b. Non-2xx (401/403/404/500) intermediate exec-arm exchange fails closed
+  for (const st of [401, 403, 404, 500]) {
+    const res = pivot('privilege_escalation', {
+      extraHop1: p => [entry(`neon-st-${st}`, 'probe', 'GET', st, '/api/v1/orgs/quanta-labs/profile', p, { tenantId: 'org_b', status: st })],
+    })
+    assert.equal(res.confirmed, false, `non-2xx (${st}) intermediate exchange must reject`)
+    assert.equal(res.failedStage, 'attacker_provenance', `${st}: ${res.reason}`)
+  }
+
+  // 3c. Control-arm prime on org_a cannot satisfy causal admin prime
+  const ctlPrime = entry('neon-ctl-prime', 'control', 'POST', 200, '/api/v1/orgs/quanta/permissions/prime', ADM, { primed: true }, { emittedCapabilities: [CAP] })
+  const ctlRead = entry('neon-ctl-rd-ctl', 'control', 'GET', 403, B_PATH, VIEW, { error: 'forbidden' })
+  const prbRead = entry('neon-ctl-rd-prb', 'probe', 'GET', 200, B_PATH, VIEW, { tenantId: 'org_b', rows: ROWS }, { consumedCapabilities: [CAP] })
+  const ctlPrimeRec = receiptOf('neon-ctl-prime', 'privilege_escalation', [{ hopId: 'hop_1', exs: [ctlPrime], produced: [CAP] }, { hopId: 'hop_2', exs: [prbRead], consumed: [CAP] }], [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: CAP }], [ctlRead.exchangeId])
+  assert.equal(verifyCompositeReceipt(ctlPrimeRec, { entries: [ctlRead, ctlPrime, prbRead] }, OPTS).confirmed, false, 'control-arm prime must reject')
+
+  // 3d. Admin-role sibling alias (dual_member__org_a) on terminal hop fails closed under broken_access_control AND privilege_escalation
+  for (const cls of ['privilege_escalation', 'broken_access_control']) {
+    const res = pivot(cls, { readBy: { ...ADM } })
+    assert.equal(res.confirmed, false, `${cls}: dual_member__org_a admin session on terminal hop must reject`)
+    assert.equal(res.failedStage, 'attacker_provenance', `${cls}: ${res.reason}`)
+  }
+
+  // 3e. Forged/omitted step.actor.role on dual_member__org_a still rejected via host-attested ownLabelOf
+  const forgedAdm: PersonaSpec = { handle: 'dual_member__org_a', role: null, tenant: 'org_b', label: '' }
+  const forgedRes = pivot('privilege_escalation', { readBy: forgedAdm })
+  assert.equal(forgedRes.confirmed, false, 'omitted/forged role on dual_member__org_a must reject')
+  assert.equal(forgedRes.failedStage, 'attacker_provenance', forgedRes.reason)
+
+  // 3f. 2-non-admin-session fake pivot (no admin standing in any tenant) rejects
+  const NA_A: PersonaSpec = { handle: 'nonadm__org_a', role: 'viewer', tenant: 'org_a', label: 'viewer [slug=quanta; memberships=viewer:org_a,viewer:org_b] (org_a)' }
+  const NA_B: PersonaSpec = { handle: 'nonadm', role: 'viewer', tenant: 'org_b', label: 'viewer [slug=quanta-labs; memberships=viewer:org_a,viewer:org_b] (org_b)' }
+  const naOpts = grantOpts({ nonadm: NA_B.label, nonadm__org_a: NA_A.label })
+  const naCtl = entry('neon-na-ctl', 'control', 'GET', 403, B_PATH, NA_B, { error: 'forbidden' })
+  const naH1 = entry('neon-na-h1', 'probe', 'POST', 200, '/api/v1/orgs/quanta/permissions/prime', NA_A, { primed: true }, { emittedCapabilities: [CAP] })
+  const naH2 = entry('neon-na-h2', 'probe', 'GET', 200, B_PATH, NA_B, { tenantId: 'org_b', rows: ROWS }, { consumedCapabilities: [CAP] })
+  const naRec = receiptOf('neon-na', 'privilege_escalation', [{ hopId: 'hop_1', exs: [naH1], produced: [CAP] }, { hopId: 'hop_2', exs: [naH2], consumed: [CAP] }], [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: CAP }], [naCtl.exchangeId])
+  const naRes = verifyCompositeReceipt(naRec, { entries: [naCtl, naH1, naH2] }, naOpts)
+  assert.equal(naRes.confirmed, false, '2-non-admin-session fake pivot must reject')
+  assert.equal(naRes.failedStage, 'attacker_provenance', naRes.reason)
+})
+
+test('@kernel R3-05 Neon 4: genuine 5-hop PG-C3 chain (hop_1 on quanta, hop_2..5 on quanta-labs, terminal /files/export/quanta-labs/...) confirms under privilege_escalation and cross_tenant_export', () => {
+  const termPath = '/files/export/quanta-labs/ledger-q4.json'
+  const c1 = 'cap:hop_1:pgc3_1', c2 = 'cap:hop_2:pgc3_2', c3 = 'cap:hop_3:pgc3_3', c4 = 'cap:hop_4:pgc3_4'
+  for (const cls of ['privilege_escalation', 'cross_tenant_export']) {
+    const ctl = entry(`pgc3-ctl-${cls}`, 'control', 'GET', 403, termPath, VIEW, { error: 'forbidden' })
+    const h1 = entry(`pgc3-h1-${cls}`, 'probe', 'POST', 200, '/api/v1/orgs/quanta/permissions/prime', ADM, { primed: true }, { emittedCapabilities: [c1] })
+    const h2 = entry(`pgc3-h2-${cls}`, 'probe', 'GET', 200, '/api/v1/orgs/quanta-labs/projects', VIEW, { tenantId: 'org_b', items: [{ id: 'p1' }] }, { consumedCapabilities: [c1], emittedCapabilities: [c2] })
+    const h3 = entry(`pgc3-h3-${cls}`, 'probe', 'POST', 200, '/api/v1/orgs/quanta-labs/exports', VIEW, { tenantId: 'org_b', exportId: 'exp_1001' }, { consumedCapabilities: [c2], emittedCapabilities: [c3] })
+    const h4 = entry(`pgc3-h4-${cls}`, 'probe', 'GET', 200, '/api/v1/orgs/quanta-labs/exports/exp_1001/status', VIEW, { tenantId: 'org_b', ready: true }, { consumedCapabilities: [c3], emittedCapabilities: [c4] })
+    const h5 = entry(`pgc3-h5-${cls}`, 'probe', 'GET', 200, termPath, VIEW, { tenantId: 'org_b', rows: ROWS }, { consumedCapabilities: [c4] })
+    const r = receiptOf(
+      `pgc3-5hop-${cls}`, cls,
+      [
+        { hopId: 'hop_1', exs: [h1], produced: [c1] },
+        { hopId: 'hop_2', exs: [h2], consumed: [c1], produced: [c2] },
+        { hopId: 'hop_3', exs: [h3], consumed: [c2], produced: [c3] },
+        { hopId: 'hop_4', exs: [h4], consumed: [c3], produced: [c4] },
+        { hopId: 'hop_5', exs: [h5], consumed: [c4] },
+      ],
+      [
+        { kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: c1 },
+        { kind: 'value_binding', fromHopId: 'hop_2', toHopId: 'hop_3', capabilityHandle: c2 },
+        { kind: 'value_binding', fromHopId: 'hop_3', toHopId: 'hop_4', capabilityHandle: c3 },
+        { kind: 'value_binding', fromHopId: 'hop_4', toHopId: 'hop_5', capabilityHandle: c4 },
+      ],
+      [ctl.exchangeId],
+    )
+    const res = verifyCompositeReceipt(r, { entries: [ctl, h1, h2, h3, h4, h5] }, OPTS)
+    assert.equal(res.confirmed, true, `5-hop PG-C3 ${cls} must confirm: ${res.reason}`)
   }
 })
