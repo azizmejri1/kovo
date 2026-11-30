@@ -211,7 +211,7 @@ test('BOLA queue instantiates bounded GET/PUT/PATCH/DELETE consumer item endpoin
   assert.equal(queue.length, 2)
   const invoice = queue.find(item => item.resourceKey === 'invoiceId')
   assert.ok(invoice)
-  assert.deepEqual(invoice.testAsPersonas, ['user_b', 'anonymous'])
+  assert.deepEqual(invoice.testAsPersonas, ['anonymous', 'user_b'])
   assert.deepEqual(new Set(invoice.variants.map(v => v.method)), new Set(['GET', 'PUT', 'PATCH', 'DELETE']))
   assert.equal(invoice.variants.find(v => v.method === 'GET')?.endpoint, '/api/invoices/42')
   assert.equal(invoice.variants.find(v => v.method === 'DELETE')?.destructive, true)
