@@ -599,6 +599,10 @@ test('Mode-B (one_shot_transcript): allowed on genuine 409/410/consumed-token, r
   ) => {
     const transcript: HostSignedTranscript = {
       entries: [
+        makeEntry('ex-vault-ctrl', makeStep({ id: 'ex-vault-ctrl', arm: 'control', method: 'GET', status: 403, route: '/api/audit/vault', pathAndQuery: '/api/audit/vault', json: { error: 'forbidden' } }), {
+          timestampMs: 850,
+          actorPersona: 'member_a',
+        }),
         makeEntry('ex-pre-ctrl', makeStep({ id: 'ex-pre-ctrl', arm: 'control', method: 'GET', status: 403, route: '/api/org/roles', pathAndQuery: '/api/org/roles' }), {
           timestampMs: 900,
           actorPersona: 'member_a',
@@ -615,6 +619,10 @@ test('Mode-B (one_shot_transcript): allowed on genuine 409/410/consumed-token, r
         }),
         makeEntry('ex-readback', makeStep({ id: 'ex-readback', arm: 'control', method: 'GET', status: 200, pathAndQuery: '/api/org/roles', json: { role: 'admin' } }), {
           timestampMs: 1800,
+          actorPersona: 'member_a',
+        }),
+        makeEntry('ex-vault-rb', makeStep({ id: 'ex-vault-rb', arm: 'probe', method: 'GET', status: 200, route: '/api/audit/vault', pathAndQuery: '/api/audit/vault', json: { tenant: 'org-a', entries: [{ id: 'aud-1', action: 'policy.export' }] } }), {
+          timestampMs: 1850,
           actorPersona: 'member_a',
         }),
         makeEntry('ex-modea-fail', makeStep({ id: 'ex-modea-fail', arm: 'probe', method: 'POST', status: modeAStatus, body: modeABody, pathAndQuery: '/api/org/roles' }), {
@@ -636,9 +644,9 @@ test('Mode-B (one_shot_transcript): allowed on genuine 409/410/consumed-token, r
       causalEdges: [{ kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', capabilityHandle: cap }],
       terminalImpact: {
         terminalHopId: 'h2',
-        claimedImpact: 'Role upgraded via one-shot invite',
-        preChainControlExchangeIds: opts?.dropPreControl ? [] : ['ex-pre-ctrl'],
-        postChainReadbackExchangeIds: opts?.dropReadback ? [] : ['ex-readback'],
+        claimedImpact: 'Role upgraded via one-shot invite and exercised against protected audit vault',
+        preChainControlExchangeIds: opts?.dropPreControl ? [] : ['ex-pre-ctrl', 'ex-vault-ctrl'],
+        postChainReadbackExchangeIds: opts?.dropReadback ? [] : ['ex-readback', 'ex-vault-rb'],
         modeAFailureExchangeId: 'ex-modea-fail',
       },
       replayMode: 'one_shot_transcript',
