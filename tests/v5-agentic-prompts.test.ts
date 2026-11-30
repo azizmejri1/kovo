@@ -119,7 +119,9 @@ test('brief: highest-signal ordering puts det_lead first and sorts routes by sig
   assert.ok(text.indexOf('"routes"') < text.indexOf('"linkedRoutes"'), 'primary routes before linked routes')
   assert.deepEqual(parsed.routes.map(r => r.path), ['/api/high', '/api/mid', '/api/low'])
   assert.deepEqual(parsed.linkedRoutes.map(r => r.path), ['/api/linked'])
-  assert.deepEqual(parsed.personas.map(p => p.handle), ['user_a', 'anon'])
+  // Universal ladder (fix-persona-spine): `anon` is lowest tier (rank 0), strictly below standard `user_a` (rank 1);
+  // the old ladder inverted this (user=0, anon=1).
+  assert.deepEqual(parsed.personas.map(p => p.handle), ['anon', 'user_a'])
   assert.deepEqual(parsed.alreadyConfirmedOnOrigin.map(r => r.path), ['/api/already'])
 })
 

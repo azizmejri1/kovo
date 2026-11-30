@@ -350,11 +350,3 @@ export function rankPersonasLowestPrivFirst<T>(
 export function sortPersonasLowestPrivFirst<T extends PersonaMetadataInput & { configIndex?: number | null }>(items: Iterable<T>): T[] {
   return rankPersonasLowestPrivFirst(items, item => item).map(entry => entry.item)
 }
-
-/** Lowest-ranked default low-privilege persona (`isDefaultLowPrivPersona`), or `undefined` when none qualifies. */
-export function pickLowestPrivPersona<T>(
-  items: Iterable<T>,
-  metadataOf: (item: T) => PersonaMetadataInput & { configIndex?: number | null },
-): T | undefined {
-  return rankPersonasLowestPrivFirst(items, metadataOf).find(entry => isDefaultLowPrivPersona(entry.cls))?.item
-}

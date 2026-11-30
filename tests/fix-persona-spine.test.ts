@@ -20,7 +20,6 @@ import { publicPersonasFromGrant } from '../src/server/orchestration/exec-exchan
 import {
   classifyPersonaMetadata,
   isDefaultLowPrivPersona,
-  pickLowestPrivPersona,
   rankPersonasLowestPrivFirst,
   sortPersonasLowestPrivFirst,
 } from '../src/server/persona-privilege.ts'
@@ -105,8 +104,8 @@ describe('lowest-privilege ordering spine', () => {
     const ranked = rankPersonasLowestPrivFirst(personas.map(p => p.handle), h => personas.find(p => p.handle === h)!)
     const lowPriv = ranked.filter(entry => isDefaultLowPrivPersona(entry.cls)).map(entry => entry.item)
     assert.deepEqual(lowPriv, ['outsider', 'member_b', 'member_a'])
-    assert.equal(pickLowestPrivPersona(personas, p => p), personas[4])
-    assert.equal(pickLowestPrivPersona([personas[0]!, personas[2]!, personas[3]!], p => p), undefined)
+    const nonDefault = rankPersonasLowestPrivFirst([personas[0]!, personas[2]!, personas[3]!], p => p)
+    assert.equal(nonDefault.some(entry => isDefaultLowPrivPersona(entry.cls)), false)
   })
 })
 
