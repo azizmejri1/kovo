@@ -1,0 +1,111 @@
+{
+  "id": "kpv2-precreation-404-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kpv2-pre-creation-nonexistence-404",
+  "description": "R4-H-5 soundness pin (pre_creation_nonexistence_404): the denied 404 control on the project route ran BEFORE the member's own creation hop minted that project id, so it proves the entity did not exist yet, not that authorization denied it. The post-creation 200 on the same route is the member's normal create-then-update lifecycle and must never confirm as a broken-access-control flip.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Project update accepted after a 404 control",
+    "impact": "A member updates a project only after a pre-creation 404 control on the predicted id.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Project update accepted after a 404 control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kpv2-member_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_48213",
+      "persona": "member_a",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/projects",
+      "persona": "member_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48213\",\"name\":\"roadmap\",\"visibility\":\"private\"}",
+      "requestJson": {
+        "name": "roadmap"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_48213",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_48213\",\"name\":\"roadmap\",\"visibility\":\"public\"}",
+      "requestJson": {
+        "visibility": "public"
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KPV2-PRECREATION-404-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "Project visibility changed after the 404 control."
+  }
+}

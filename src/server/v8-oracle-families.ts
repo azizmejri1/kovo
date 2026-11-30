@@ -57,7 +57,7 @@ const MIN_SIG_LEN = 8
 const DEFAULT_TOL = 1e-6
 const FINALIZED_STATES = new Set(['fulfilled', 'completed', 'captured', 'released', 'settled', 'paid', 'shipped', 'delivered', 'disbursed'])
 const ERROR_ONLY_KEYS = new Set(['error', 'errors', 'message', 'detail', 'code', 'status', 'statusCode', 'ok', 'success'])
-const TENANT_MARKER_KEYS = new Set(['tenant', 'tenantid', 'tenant_id', 'org', 'orgid', 'org_id', 'organizationid', 'organization_id', 'workspaceid', 'workspace_id', 'ownertenant', 'ownertenantid', 'owner_tenant_id', 'merchantid', 'merchant_id'])
+const TENANT_MARKER_KEYS = new Set(['tenant', 'tenantid', 'tenant_id', 'org', 'orgid', 'org_id', 'organizationid', 'organization_id', 'workspaceid', 'workspace_id', 'ownertenant', 'ownertenantid', 'owner_tenant_id', 'merchantid', 'merchant_id']), TEXT_TENANT_PAIR_RE = /^\s*["']?([A-Za-z][\w-]{1,40})["']?\s*[,:=]\s*["']?([\w.@-]{2,64})["']?\s*$/
 const BATCH_DENIAL_KEY_RE = /^(?:error|errors|err|denied|forbidden|unauthorized|unauthorised|rejected|refused|failed|failures|blocked|disallowed|skipped|missing|not_?found|inaccessible|unaccessible|invalid|requested_?ids?|input_?ids?)$/i
 const BATCH_ID_KEY_RE = /^(?:id|record_?id|item_?id|entity_?id|object_?id|secret_?id|resource_?id|doc_?id|document_?id|file_?id|project_?id|key|uid|uuid|slug|ref)$|(?:_id|Id)$/i
 const BATCH_NON_DATA_KEY_RE = /^(?:id|record_?id|item_?id|entity_?id|object_?id|secret_?id|resource_?id|error|errors|err|message|detail|details|reason|code|status|status_?code|http_?status|ok|success|allowed|authorized|permitted|granted|denied|forbidden|unauthorized|unauthorised|rejected|refused|failed|skipped|missing|found|exists|index|idx)$/i
@@ -174,7 +174,7 @@ export function findNonErrorBatchRecord(json: unknown, body: string | undefined,
   }
   return walk(root, 0)
 }
-export function extractTenantMarkers(json: unknown, body?: string, skipDenied = false): Set<string> {
+export function extractTenantMarkers(json: unknown, body?: string, skipDenied = false, known?: ReadonlySet<string>): Set<string> {
   const out = new Set<string>(), val = parseJsonOrBody(json, body)
   const walk = (v: unknown, d: number): void => {
     if (d > 4 || out.size > 32 || v == null || typeof v !== 'object') return
@@ -182,7 +182,7 @@ export function extractTenantMarkers(json: unknown, body?: string, skipDenied = 
     const obj = v as Record<string, unknown>; if (skipDenied && isErrorOrDeniedBatchObj(obj)) return
     for (const [k, x] of Object.entries(obj)) { if (skipDenied && BATCH_DENIAL_KEY_RE.test(k)) continue; if (typeof x === 'string' && x.trim() && TENANT_MARKER_KEYS.has(k.toLowerCase())) out.add(x.trim().toLowerCase()); else if (x && typeof x === 'object') walk(x, d + 1) }
   }
-  walk(val, 0); return out
+  walk(val, 0); if (val === undefined && known?.size && typeof body === 'string') { const kn = new Set([...known].map(normKey)); for (const seg of body.slice(0, 65536).split(/\r?\n|[;&]/).slice(0, 256)) { const m = TEXT_TENANT_PAIR_RE.exec(seg), v = m ? m[2]!.toLowerCase() : ''; if (m && kn.has(v) && TENANT_MARKER_KEYS.has(m[1]!.toLowerCase().replace(/-/g, '_'))) out.add(v) } } return out // R4-H-6: plain-text/CSV `tenantKey[,:=]hostKnownTenant` pairs (never free prose or unknown values)
 }
 const SIGNED_AUTH_QUERY_KEYS = new Set(['sig', 'signature', 'hmac', 'mac', 'token', 'access_token', 'code', 'state', 'nonce', 'ts', 'timestamp', 'expires', 'exp', 'googleaccessid', 'x-amz-signature', 'x-amz-credential', 'x-amz-date', 'x-amz-expires', 'x-amz-signedheaders', 'x-amz-security-token', 'x-amz-algorithm', 'x-goog-signature', 'x-goog-credential', 'x-goog-date', 'x-goog-expires', 'x-goog-signedheaders', 'x-goog-algorithm'])
 const SIGNED_URL_PRIMARY_KEYS = new Set(['signedurl', 'signed_url', 'presignedurl', 'presigned_url', 'downloadurl', 'download_url', 'shareurl', 'share_url', 'exporturl', 'export_url', 'verifyurl', 'verify_url', 'inviteurl', 'invite_url', 'redemptionurl', 'redemption_url'])
@@ -434,7 +434,7 @@ function edgeBindingError(e: CausalDagEdge, from: HostSignedRecord, to: HostSign
     if (ablErr) return ablErr
     if (abl!.id === from.id || abl!.id === to.id) return 'ablation_control_reuses_hop_exchange'
     const ablOrigin = evaluateOriginParity(abl, to); if (!ablOrigin.ok) return `ablation_${ablOrigin.rejectedBy}`
-    if (!isDenied(abl!.status) && abl!.status !== 404) return 'ablation_control_not_denied'
+    if (!isDenied(abl!.status) && abl!.status !== 404) return 'ablation_control_not_denied'; if (isPreCreationNonexistenceControl(recAsEntry(abl!), v, [from, to].map(recAsEntry))) return 'pre_creation_nonexistence_404'
     const aRt = normRoute(abl!.route), tRt = normRoute(to.route)
     if (aRt && tRt && aRt !== tRt) return 'ablation_control_route_mismatch'
     return `${recordRequestText(from)}\n${recordResponseText(from)}`.includes(v) && `${recordRequestText(to)}\n${recordResponseText(to)}`.includes(v) ? null : 'unbound_state_transition_edge'
@@ -862,7 +862,7 @@ function mintedSession(e: HydratableEntry): { respTenant: string; reqTenant: str
 }
 /** Singleton identity/health read (no dynamic segment, non-collection, no sensitive keys): never compromise provenance. */
 const isSelfServiceRead = (e: HydratableEntry): boolean => { const sh = scanPayloadShape(guardJson(e)); return stepReadsState(e.step) && !normalizeGuardPath(e.step.route ?? e.step.pathAndQuery).split('/').some(seg => DYNAMIC_SEG_RE.test(seg)) && !sh.hasArray && !sh.hasSensitive }
-const hasDeniedControlFor = (t: HydratableEntry, ids: readonly string[] | undefined, byId: ReadonlyMap<string, HydratableEntry> | undefined): boolean => { const fam = routeFamily(t.step.route ?? t.step.pathAndQuery); return Boolean(fam && ids?.some(id => { const c = byId?.get(id); return Boolean(c && c.exchangeId !== t.exchangeId && c.step.arm === 'control' && isDenied(c.step.status) && originsAgree(c, t) && c.step.method.toUpperCase() === t.step.method.toUpperCase() && routeFamily(c.step.route ?? c.step.pathAndQuery) === fam) })) }
+export const hasDeniedControlFor = (t: HydratableEntry, ids: readonly string[] | undefined, byId: ReadonlyMap<string, HydratableEntry> | undefined): boolean => { const fam = routeFamily(t.step.route ?? t.step.pathAndQuery); return Boolean(fam && ids?.some(id => { const c = byId?.get(id); return Boolean(c && c.exchangeId !== t.exchangeId && c.step.arm === 'control' && isDenied(c.step.status) && originsAgree(c, t) && c.step.method.toUpperCase() === t.step.method.toUpperCase() && routeFamily(c.step.route ?? c.step.pathAndQuery) === fam) })) }
 /** A boundary flip achieved with a credential the principal minted for its OWN tenant is legitimate capability acquisition unless the minting operation itself was denied under a clean control, a substantive upstream leak/compromise hop precedes it, foreign-tenant data is exposed, or (terminal mint) a verified tier escalation. */
 function selfMintedCapabilityError(p: OwnScopeGuardParams, own: ReadonlySet<string>, ownOrgScoped: boolean): string | null {
   const term = p.termEx!, upstream = p.upstreamEntries ?? [], substantiveUpstream = upstream.some(u => !mintedSession(u) && !isSelfServiceRead(u))
@@ -879,7 +879,7 @@ export interface OwnScopeGuardParams {
   termEx: HydratableEntry | undefined; terminalCtrl: HydratableEntry | undefined; attackerTenants: ReadonlySet<string>; personaRoleLabels?: Readonly<Record<string, string>>
   ownTenantOnly: boolean; hasForeignTenantData: boolean; reflectedTenantOnly?: boolean; hasPostMutation: boolean; hasV8Oracle: boolean; isReadOnlyDir: boolean
   hasTermDerivedCrypto: boolean; hasVerifiedTermStateTransition: boolean; hasVerifiedTermValueBinding: boolean
-  hopCount?: number; upstreamEntries?: readonly HydratableEntry[]; preChainControlIds?: readonly string[]; entriesById?: ReadonlyMap<string, HydratableEntry>
+  hopCount?: number; upstreamEntries?: readonly HydratableEntry[]; preChainControlIds?: readonly string[]; entriesById?: ReadonlyMap<string, HydratableEntry>; /* R4-H-6: credential identity, DAG-minted terminal credential, `state_precondition` ablation ids */ sameCred?: (a: HydratableEntry, b: HydratableEntry) => boolean; termMintedCred?: boolean; statePreconditionCtrlIds?: ReadonlySet<string>
 }
 /** access_differential own-scope guard: rejects own-tenant directory/collection reads, reflected-only tenant reads, plain self-service collection creates, and own-org business_logic without an explicit delta, unless a v8/primitive oracle or a post-mutation readback already proved out-of-scope impact. */
 export function evaluateOwnScopeTerminalGuard(p: OwnScopeGuardParams): string | null {
@@ -899,14 +899,14 @@ export function evaluateOwnScopeTerminalGuard(p: OwnScopeGuardParams): string | 
   const pathTargetsForeignTenant = Boolean(scopeTenant && own.size > 0 && !matchesAnyOwnTenant(scopeTenant, own))
   const ownOrgScoped = p.ownTenantOnly || pathTargetsOwnTenant
   const mintErr = selfMintedCapabilityError(p, own, ownOrgScoped); if (mintErr) return mintErr
+  const sameCred = p.sameCred ?? ((a: HydratableEntry, b: HydratableEntry) => guardActorOf(a) === guardActorOf(b)), all = [...(p.entriesById?.values() ?? [])], termFam = routeFamily(term.step.route ?? term.step.pathAndQuery), creator = ownOrgScoped && !p.hasForeignTenantData && !pathTargetsForeignTenant && !p.isCrossTenantCls && !p.termMintedCred ? [term.entityId, ...segs.filter(x => DYNAMIC_SEG_RE.test(x))].map(id => findEntityCreationExchange(normKey(id), all)).find(Boolean) : null; if (creator && creator.exchangeId !== term.exchangeId && sameCred(creator, term) && !all.some(c => (c.step.status === 401 || c.step.status === 403) && (c.step.arm === 'control' || (c as GuardChronoEntry).replayAttempt === 'ablation_control') && sameCred(c, term) && isChronoBefore(creator, c) && routeFamily(c.step.route ?? c.step.pathAndQuery) === termFam)) return 'terminal_impact_unproven: self_owned_entity_lifecycle — the terminal entity was created in-chain by the SAME credential inside its own org and no post-creation 401/403 control denies that credential, so create-then-use is the normal own-tenant lifecycle, not a broken-access-control flip.'
   if (p.hasPostMutation) return null
   if (p.isReadOnlyDir) return 'terminal_impact_unproven: privilege_escalation/bfla/cross-tenant/access-control/business-logic cannot confirm on a read-only directory/roster/metadata listing GET without private payload content, a state-mutating terminal action + postChainReadbackExchangeIds, or a verified v8 oracle family.'
   if (reads && p.reflectedTenantOnly && !p.hasForeignTenantData && requestCitesOwnTenantToken(term, own)) return 'terminal_impact_unproven: read-only terminal response contained only request-reflected tenant markers on an own-tenant-scoped request with zero host-verified non-reflected foreign-tenant evidence.'
   const ctrlStatus = p.terminalCtrl?.step.status ?? null
-  const ctrlAuthzDenied = ctrlStatus === 401 || ctrlStatus === 403 || ctrlStatus === 409 || ctrlStatus === 412 || ctrlStatus === 422
+  const ctrlAuthzDenied = ctrlStatus === 401 || ctrlStatus === 403 || ((ctrlStatus === 409 || ctrlStatus === 412 || ctrlStatus === 422) && !p.statePreconditionCtrlIds?.has(p.terminalCtrl!.exchangeId))
   const hasEscalatedCapDelta = Boolean(p.hasVerifiedTermValueBinding && ctrlAuthzDenied && (Boolean(termActor?.startsWith('cap:')) || (term.consumedCapabilities?.length ?? 0) > 0) && termActor !== ctrlActor)
-  // Chain-induced boundary flip: a clean same-op authz denial + a verified causal edge INTO the terminal (value binding,
-  // derived crypto, or state-transition ablation) proves out-of-baseline-scope impact (replaces REST path-noun lists).
+  // Chain-induced flip: a clean same-op authz denial + a verified causal edge INTO the terminal proves out-of-baseline-scope impact (`state_precondition` edges are excluded upstream).
   const chainInducedFlip = (ctrlStatus === 401 || ctrlStatus === 403) && (p.hasVerifiedTermValueBinding || p.hasTermDerivedCrypto || p.hasVerifiedTermStateTransition)
   if (reads && lastSeg && !DYNAMIC_SEG_RE.test(lastSeg) && !chainInducedFlip && !p.hasVerifiedTermStateTransition && isNonSensitiveCollectionPayload(guardJson(term))) {
     const unattributedOwnCollection = !p.hasForeignTenantData && !pathTargetsForeignTenant && p.attackerTenants.size > 0 && !hasEscalatedCapDelta
@@ -1025,7 +1025,13 @@ const finiteNum = (v: unknown): v is number => typeof v === 'number' && Number.i
 const isChronoBefore = (a: GuardChronoEntry, b: GuardChronoEntry): boolean => finiteNum(a.timestampMs) && finiteNum(b.timestampMs) && (a.timestampMs < b.timestampMs || (a.timestampMs === b.timestampMs && finiteNum(a.seq) && finiteNum(b.seq) && a.seq < b.seq))
 export const compareChronoAsc = (a: GuardChronoEntry, b: GuardChronoEntry): number => ((finiteNum(a.timestampMs) ? a.timestampMs : Number.MAX_SAFE_INTEGER) - (finiteNum(b.timestampMs) ? b.timestampMs : Number.MAX_SAFE_INTEGER)) || ((finiteNum(a.seq) ? a.seq : Number.MAX_SAFE_INTEGER) - (finiteNum(b.seq) ? b.seq : Number.MAX_SAFE_INTEGER))
 const originsCompatible = (a?: string, b?: string): boolean => evaluateOriginParity({ origin: a }, { origin: b }).ok
-const isCleanDeniedControl = (c: GuardChronoEntry): boolean => c.cleanSession === true && (c.step.arm === 'control' || c.replayAttempt === 'ablation_control') && ABLATION_DENIED_STATUSES.has(c.step.status ?? 0)
+const isCleanDeniedControl = <T extends GuardChronoEntry>(c: T, all: Iterable<T>, eid?: string): boolean => c.cleanSession === true && (c.step.arm === 'control' || c.replayAttempt === 'ablation_control') && ABLATION_DENIED_STATUSES.has(c.step.status ?? 0) && !isPreCreationNonexistenceControl(c, c.entityId ?? eid, all, Boolean(eid && c.entityId && normKey(c.entityId) !== normKey(eid)))
+const idSegsOf = (e: HydratableEntry): string[] => { const [p = '', q = ''] = (e.step.pathAndQuery ?? e.step.route ?? '').split('#', 1)[0]!.split('?', 2), dec = (x: string): string => { try { return decodeURIComponent(x).trim().toLowerCase() } catch { return x.trim().toLowerCase() } }; return [...p.split('/').filter(Boolean).map(dec), ...(q ? [...new URLSearchParams(q).values()].map(normKey) : [])] }, jsonHasLeaf = (v: unknown, id: string, d = 0): boolean => d <= 5 && v != null && (typeof v === 'object' ? (Array.isArray(v) ? v.slice(0, 64) : Object.values(v as Record<string, unknown>)).some(x => jsonHasLeaf(x, id, d + 1)) : String(v).trim().toLowerCase() === id), respRefsEntity = (e: HydratableEntry, id: string): boolean => { const loc = Object.entries(e.step.responseHeaders ?? {}).find(([k]) => k.toLowerCase() === 'location')?.[1]; return jsonHasLeaf(parseJsonOrBody(e.step.json, e.step.body), id) || Boolean(loc && idSegsOf({ ...e, step: { ...e.step, pathAndQuery: loc.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, '') } }).includes(id)) || (typeof e.step.body === 'string' && e.step.body.slice(0, 65536).toLowerCase().split(/[^a-z0-9_-]+/).includes(id)) }, entityRefs = (e: HydratableEntry, id: string): boolean => normKey(e.entityId) === id || idSegsOf(e).includes(id) || respRefsEntity(e, id), recAsEntry = (r: HostSignedRecord): GuardChronoEntry => ({ exchangeId: r.id, timestampMs: r.timestampMs, ...(r.entityId ? { entityId: r.entityId } : {}), step: { arm: '', method: r.method ?? 'GET', ...(r.route ? { route: r.route } : {}), ...(r.pathAndQuery ? { pathAndQuery: r.pathAndQuery } : {}), status: r.status ?? null, actor: {}, ...(r.body !== undefined ? { body: r.body } : {}), json: r.json, responseHeaders: (r.responseHeaders ?? null) as Record<string, string> | null } })
+/** R4-H-5 in-chain creation of `id`: earliest succeeding non-read exchange whose RESPONSE (JSON leaf / Location / body) first surfaces it while its request path/query does not already name it (unless 201); null when an earlier 2xx sighting shows it pre-existed. */ export function findEntityCreationExchange<T extends HydratableEntry>(id: string, entries: Iterable<T>): T | null { if (!id) return null; for (const e of [...entries].sort(compareChronoAsc)) { if (!isOk(e.step.status) || !entityRefs(e, id)) continue; const inReq = idSegsOf(e).includes(id); return !stepReadsState(e.step) && respRefsEntity(e, id) && (e.step.status === 201 || !inReq) ? e : null } return null }
+/** R4-H-5 `pre_creation_nonexistence_404`: a 404 control not provably AFTER the in-chain creation of its entity (missing timestamps fail closed) proves nonexistence, not authorization denial; `requireSighting` (untouched siblings) also demands a prior host 2xx sighting of the entity. 401/403 controls are never affected. */
+export function isPreCreationNonexistenceControl<T extends HydratableEntry>(control: T, entityId: string | null | undefined, entries: Iterable<T>, requireSighting = false): boolean {
+  if (control.step.status !== 404) return false; const others = [...entries].filter(e => e.exchangeId !== control.exchangeId), eid = normKey(entityId), dyn = idSegsOf(control).filter(s => DYNAMIC_SEG_RE.test(s)), ids = [...new Set([eid, normKey(control.entityId), ...dyn])].filter(Boolean)
+  return ids.some(id => { const cr = findEntityCreationExchange(id, others); return Boolean(cr && !isChronoBefore(cr, control)) }) || (requireSighting && !(eid ? [eid] : dyn).some(id => others.some(e => isOk(e.step.status) && entityRefs(e, id) && isChronoBefore(e, control)))) }
 function hasPrivilegeMutationPayloadKey(node: unknown, depth = 0): boolean {
   if (depth > 2 || !node || typeof node !== 'object') return false
   if (Array.isArray(node)) return node.slice(0, 16).some(x => hasPrivilegeMutationPayloadKey(x, depth + 1))
@@ -1048,7 +1054,7 @@ export function resolveEntityLessReadStateTransition<T extends GuardChronoEntry>
   const toFam = normRouteFam(toEx.step.route ?? toEx.step.pathAndQuery), toQuery = canonicalNonAuthQuery(toEx.step.pathAndQuery ?? toEx.step.route)
   if (!toFam) return null
   const cands = params.allEntries.filter(ab => {
-    if (params.pairExIds.has(ab.exchangeId) || (!params.preCtrlIds.has(ab.exchangeId) && params.allHopExIds.has(ab.exchangeId)) || !isCleanDeniedControl(ab)) return false
+    if (params.pairExIds.has(ab.exchangeId) || (!params.preCtrlIds.has(ab.exchangeId) && params.allHopExIds.has(ab.exchangeId)) || !isCleanDeniedControl(ab, params.allEntries)) return false
     if (ab.step.method.toUpperCase() !== toEx.step.method.toUpperCase() || !originsCompatible(ab.origin, toEx.origin) || !isChronoBefore(ab, fromEx) || canonicalNonAuthQuery(ab.step.pathAndQuery ?? ab.step.route) !== toQuery) return false
     const abRaw = guardActorOf(ab)
     if (!abRaw || GUARD_ANON_ACTOR_RE.test(abRaw) || (abRaw.startsWith('cap:') && abRaw !== toRaw && !params.isLoginCap(abRaw)) || !params.sameCredIdentity(ab, toEx)) return false
@@ -1066,7 +1072,7 @@ export function findPreMutationDeniedControl<T extends GuardChronoEntry>(params:
   const citedAfterMutation = isChronoBefore(mutationEx, citedTwoXx), mutFam = normRouteFam(mutationEx.step.route ?? mutationEx.step.pathAndQuery, entityId), all = [...params.entriesById.values()]
   const hasInterveningMutation = (cand: T): boolean => citedAfterMutation || (Boolean(mutFam) && all.some(m => m.exchangeId !== cand.exchangeId && m.exchangeId !== citedTwoXx.exchangeId && !stepReadsState(m.step) && isOk(m.step.status) && isChronoBefore(cand, m) && isChronoBefore(m, citedTwoXx) && normRouteFam(m.step.route ?? m.step.pathAndQuery, m.entityId ?? entityId) === mutFam))
   const cands = all.filter(c => {
-    if (params.excludedIds.has(c.exchangeId) || [citedTwoXx.exchangeId, toEx.exchangeId, mutationEx.exchangeId].includes(c.exchangeId) || !isCleanDeniedControl(c)) return false
+    if (params.excludedIds.has(c.exchangeId) || [citedTwoXx.exchangeId, toEx.exchangeId, mutationEx.exchangeId].includes(c.exchangeId) || !isCleanDeniedControl(c, all, entityId)) return false
     if (c.step.method.toUpperCase() !== toEx.step.method.toUpperCase() || !originsCompatible(c.origin, toEx.origin) || normRouteFam(c.step.route ?? c.step.pathAndQuery, c.entityId ?? entityId) !== toFam) return false
     if (canonicalNonAuthQuery(c.step.pathAndQuery ?? c.step.route) !== toQuery || !isChronoBefore(c, mutationEx) || !isChronoBefore(c, citedTwoXx)) return false
     const cRaw = guardActorOf(c)

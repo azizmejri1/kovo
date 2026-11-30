@@ -1178,6 +1178,7 @@ function collectSafeLeaves(value: unknown, out: Set<string>, depth = 0): void {
   else if (Array.isArray(value)) for (const x of value) collectSafeLeaves(x, out, depth + 1)
   else if (typeof value === 'object') for (const [k, x] of Object.entries(value as Record<string, unknown>)) if (!SECRET_LEAF_KEY_RE.test(k)) collectSafeLeaves(x, out, depth + 1)
 }
+export { findEntityCreationExchange, isPreCreationNonexistenceControl } from './v8-oracle-families.ts' // R4-H-5: a 404 control before the in-chain creation of its entity (or an unsighted untouched sibling) is nonexistence, never authorization denial
 export function entryMatchesEntity(entry: HydratableEntry, entityId: string): boolean {
   const eid = entityId.trim(), lid = eid.toLowerCase(), pq = entry.step.pathAndQuery ?? entry.step.route ?? ''; if (!eid) return false
   if (entry.entityId?.trim().toLowerCase() === lid || entry.correlationIds?.some(c => c.trim().toLowerCase() === lid)) return true

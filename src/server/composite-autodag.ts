@@ -8,7 +8,7 @@ import type { CompositeProofReceipt, HostTranscriptEntry } from './composite-rec
 import type { HostFactLog } from './host-fact-log.ts'
 import { compileCausalChainFromTranscript, isDynamicResourceIdSegment } from './causal-proof-compiler.ts'
 import { extractTenantMarkers, originsAgree } from './v8-oracle-families.ts'
-import { canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity } from './v8-oracle-hydrate.ts'
+import { canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, isPreCreationNonexistenceControl } from './v8-oracle-hydrate.ts'
 
 export { isDynamicResourceIdSegment }
 
@@ -175,6 +175,7 @@ export function matchesBoundTerminalControl(
   if (exactPath) {
     if (hostEid && ctrlEid && ctrlEid.toLowerCase() !== hostEid.toLowerCase()) return false
     if (control.step.status === 404 && hostEid && !entryMatchesEntity(control, hostEid)) return false
+    if (isPreCreationNonexistenceControl(control, hostEid || ctrlEid, ctx.entriesById.values())) return false // R4-H-5: a 404 before the in-chain creation of its entity proves nonexistence, not denial
     return true
   }
 
