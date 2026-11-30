@@ -310,6 +310,16 @@ export function chainFindingHopActors(f: RootViolationFindingLike | null | undef
   return hopActorsOf(evidenceOf(f))
 }
 
+/** Host-observed caller denials (`evidence.callerDenials`) recorded on a chain finding, or `null`. */
+export function chainFindingCallerDenials(f: RootViolationFindingLike | null | undefined): readonly CallerDenial[] | null {
+  return callerDenialsOf(evidenceOf(f))
+}
+
+/** Host-observed per-hop principals (`evidence.hopPrincipals`) recorded on a chain finding, or `null`. */
+export function chainFindingHopPrincipals(f: RootViolationFindingLike | null | undefined): HopPrincipalMap | null {
+  return hopPrincipalsOf(evidenceOf(f))
+}
+
 /** Dedup subject for a chain finding (root-violation quotient + blast-radius projection), threading host `hopActors`. */
 function chainFindingSubject(f: RootViolationFindingLike): RootMintSubject {
   const ev = f.evidence ?? undefined
@@ -1109,6 +1119,8 @@ export function resolveCompositeSupersessionMatch<T extends UpstreamSupersession
   earlierHopActors?: Readonly<Record<string, string | null>> | null
   incomingCallerDenials?: readonly CallerDenial[] | null
   earlierCallerDenials?: readonly CallerDenial[] | null
+  incomingHopPrincipals?: HopPrincipalMap | null
+  earlierHopPrincipals?: HopPrincipalMap | null
   /** Transcript-witnessed origin policy (default: D2=B, no declared aliases). */
   originPolicy?: OriginPolicy
 }): { direction: 'none' | 'incoming_supersedes_earlier' | 'earlier_supersedes_incoming'; matched: T[]; sameTerminal?: boolean; sharedMintRoot?: boolean; rootViolationQuotient?: boolean } {
