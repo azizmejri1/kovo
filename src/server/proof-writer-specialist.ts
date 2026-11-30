@@ -107,7 +107,7 @@ export function buildProofWriterSystemPrompt(): string {
     'return ctx.result({ title: "t" })',
     '```',
     '`ch.seal` returns handle STRING directly, NEVER write `cap.handle` (`ctx.seal_capability`->{handle}; no regex). `jsonPath|header|setCookie|locationQuery`; `kind`: `bearer_token|signed_url|cookie|api_token|header_secret|hmac_key|jwt|generic_secret`. `body`, not `jsonBody`/`textBody`.',
-    'Helpers: `ch.race`/`ctx.race_burst`, `ctx.hmac_sign`, `ctx.jwt_sign`, `ctx.await_async`, `ch.stateTransition`, `ch.edge`.',
+    'Helpers: `ch.race`/`ctx.race_burst`, `ctx.hmac_sign`, `ctx.hash`, `ctx.jwt_sign`, `ctx.await_async`, `ch.stateTransition`, `ch.edge`.',
     `Classes: ${VALID_TERMINAL_CLASSES}. No \`cross_tenant_data_access\`.`,
     'Rules: 1. Link hops to `terminalHopId`; prune orphan `hop_*`. 2. `ch.control` BEFORE mutations, OUTSIDE any hop (strictly for denied controls); MUST hit exact terminal route path + identical non-auth query params (strip ONLY `sig`/`signature`/`hmac`/`token`/`expires`/`ts`/`nonce` — NEVER drop/swap non-auth params -> `query_mismatch`). 3. Call `ctx.hmac_sign(...)` BEFORE/OUTSIDE `ch.step`/`ch.hop`, NEVER inside a hop (else `HMAC_SIGN`, not `POST`). 4. `webhook_forgery`/`forged_settlement`: add `ch.readback(...)` after forged POST proving state changed (or `cross_tenant_write` + control + readback). 5. `economic_conservation`: `await ch.readback(balanceTarget, { as: attacker })` BEFORE hop 1 AND AFTER `ch.race(...)`. 6. Patch `draftScript` for `compilerFailure`; use `ctx.nonce`; stop on `confirmed: true`; `complete_intent` only if unconfirmable.',
   ].join('\n')

@@ -886,7 +886,7 @@ export const MULTIHOP_CONTINUE_CHAIN_RULE =
 export const RECORD_COVERAGE_BRIEF_GUIDANCE = buildRecordCoverageBriefGuidance()
 
 export const MULTIHOP_OPTIONAL_HELPERS_NOTE =
-  'Crypto/async hops: ctx.hmac_sign({ secretHandle, payload, alg: "sha256", encoding: "hex" }) | ctx.jwt_sign({ secretHandle, claims, alg: "HS256", hopReceiptId, slot }) -> derived_crypto_binding; ctx.await_async({ pollRequest, matchPredicate, triggerExchangeId, correlationId }) -> async_pivot_binding; state mutation -> state_transition_binding (entityId, ablationExchangeIds as SAME actor as toHop).'
+  'Crypto/async hops: ctx.hmac_sign({ secretHandle, payload, alg: "sha256", encoding: "hex" }) | ctx.jwt_sign({ secretHandle, claims, alg: "HS256", hopReceiptId, slot }) | ctx.hash(handle, "sha256", "hex") (or { inputHandle, alg, encoding, prefix, suffix }; returns { handle, digest }) -> derived_crypto_binding; never copy [redacted:...] response placeholders into requests — seal the field and pass { capability: { handle, target: "json", bodyField } } or interpolate the cap:... handle; ctx.await_async({ pollRequest, matchPredicate, triggerExchangeId, correlationId }) -> async_pivot_binding; state mutation -> state_transition_binding (entityId, ablationExchangeIds as SAME actor as toHop).'
 
 /** Exact Mode-A TypeScript kovo_verify recipe (<= 18 lines, live SDK parameter names). */
 export const MULTIHOP_MODE_A_TS_RECIPE = [

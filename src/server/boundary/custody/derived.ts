@@ -293,6 +293,7 @@ export class DerivedCapabilityVault {
   injectCapabilityIntoRequest(options: Omit<InjectCapabilityOptions, 'vault'>): InjectCapabilityResult { return injectCapabilityIntoRequest({ ...options, vault: this }) }
   hostHmacSign(options: Omit<HostHmacSignOptions, 'vault'>): HostHmacSignResult { return hostHmacSign({ ...options, vault: this }) }
   hostJwtSign(options: Omit<HostJwtSignOptions, 'vault'>): HostJwtSignResult { return hostJwtSign({ ...options, vault: this }) }
+  hostHashDerive(options: Omit<HostHashDeriveOptions, 'vault'>): HostHashDeriveResult { return hostHashDerive({ ...options, vault: this }) }
   matchSealedHandlesInRequest(input: MatchSealedHandlesInput): MatchedSealedHandle[] {
     const state = getInternals(this)
     if (input.runId !== undefined && input.runId !== state.runId) return []
@@ -537,6 +538,69 @@ export function hostJwtSign(options: HostJwtSignOptions, vaultArg?: DerivedCapab
     attestation: {
       derivedFromCapabilityId: entry.meta.handle, derivedHandle: sealedMeta.handle, alg: options.alg,
       claimsDigest: sha256Hex(claimsJson), tokenDigest: sealedMeta.sha256, sourceSecretDigest: entry.meta.sha256, runId: state.runId, timestampMs,
+    },
+  }
+}
+
+// --- Host-attested hash derivation (`crypto.hash`) ---
+export type HostHashAlg = 'sha256' | 'sha512' | 'sha1'
+const ALLOWED_HASH_ALGS = new Set<HostHashAlg>(['sha256', 'sha512', 'sha1'])
+/** Host redaction sentinel (`[redacted]`, `[redacted:<handle>]`, `[pii:redacted]`) — never a real secret value. */
+export const REDACTION_SENTINEL_RE = /\[(?:pii:)?redacted(?::[^\]\r\n]{0,256})?\]/i
+export interface HashAffixOptions { alg?: HostHashAlg; encoding?: HostHmacEncoding; prefix?: string; suffix?: string }
+export interface HostHashDeriveOptions extends HashAffixOptions {
+  vault?: DerivedCapabilityVault; inputHandle: string; runId?: string
+  hopReceiptId?: string; slot?: string; ttlMs?: number | null; allowedOrigins?: readonly string[]
+}
+export interface HashDerivationAttestation {
+  derivedFromCapabilityId: DerivedCapabilityHandle; derivedHandle: DerivedCapabilityHandle; alg: HostHashAlg; encoding: HostHmacEncoding
+  affixDigest: string; digestSha256: string; sourceSecretDigest: string; runId: string; timestampMs: number
+}
+export interface HostHashDeriveResult { digest: string; derivedHandle: DerivedCapabilityHandle; attestation: HashDerivationAttestation }
+
+/** Pure: `hash(alg, (prefix ?? '') + value + (suffix ?? '')).digest(encoding)`; defaults `sha256` / `hex`. */
+export function computeAffixedHash(value: string, options: HashAffixOptions = {}): string {
+  const alg = options.alg ?? 'sha256', encoding = options.encoding ?? 'hex'
+  assertCustody(ALLOWED_HASH_ALGS.has(alg), 'INVALID_INPUT', `Unsupported hash alg "${String(alg)}" (use sha256 | sha512 | sha1).`)
+  assertCustody(ALLOWED_HMAC_ENC.has(encoding), 'INVALID_INPUT', `Unsupported hash encoding "${String(encoding)}" (use hex | base64 | base64url).`)
+  return createHash(alg).update(`${options.prefix ?? ''}${value}${options.suffix ?? ''}`).digest(encoding)
+}
+
+/**
+ * Derive a digest of a sealed capability host-side, seal it as a new derived capability, and return the
+ * attestation. Fails closed on redaction sentinels, unsealed literals, unknown/expired handles, empty values,
+ * and affixes carrying handles, sentinels, or sealed secret material.
+ */
+export function hostHashDerive(options: HostHashDeriveOptions & { vault: DerivedCapabilityVault }): HostHashDeriveResult
+export function hostHashDerive(options: HostHashDeriveOptions, vault: DerivedCapabilityVault): HostHashDeriveResult
+export function hostHashDerive(options: HostHashDeriveOptions, vaultArg?: DerivedCapabilityVault): HostHashDeriveResult {
+  const vault = resolveVault(options.vault, vaultArg)
+  const state = getInternals(vault)
+  const inputHandle = typeof options.inputHandle === 'string' ? options.inputHandle.trim() : ''
+  assertCustody(inputHandle, 'INVALID_INPUT', 'crypto.hash requires inputHandle (a sealed cap:... handle from ctx.seal_capability).')
+  assertCustody(!REDACTION_SENTINEL_RE.test(inputHandle), 'INVALID_INPUT', 'crypto.hash received a redacted response placeholder, not a capability; seal the field with ctx.seal_capability({ exchangeId, jsonPath }) and pass the returned cap:... handle.')
+  assertCustody(isDerivedCapabilityHandle(inputHandle), 'INVALID_HANDLE', 'crypto.hash inputHandle must be a sealed cap:hop_<id>:<slot> handle; unsealed literal values are refused.')
+  for (const [label, affix] of [['prefix', options.prefix], ['suffix', options.suffix]] as const) {
+    if (affix === undefined) continue
+    assertCustody(typeof affix === 'string' && Buffer.byteLength(affix, 'utf8') <= MAX_SECRET_BYTES, 'INVALID_INPUT', `crypto.hash ${label} must be a string of at most ${MAX_SECRET_BYTES} bytes.`)
+    assertCustody(!REDACTION_SENTINEL_RE.test(affix) && !/cap(?::|%3[aA])hop_/.test(affix) && vault.matchSealedHandlesInRequest({ runId: state.runId, parts: [affix], minLength: 4 }).length === 0, 'INVALID_INPUT', `crypto.hash ${label} must be a non-secret literal (no cap:... handles, redaction placeholders, or sealed values).`)
+  }
+  const entry = resolveActiveEntry(vault, inputHandle, { runId: options.runId })
+  assertCustody(entry.rawValue.length > 0, 'INVALID_INPUT', `Capability "${inputHandle}" holds an empty value; refusing to hash.`)
+  const alg = options.alg ?? 'sha256', encoding = options.encoding ?? 'hex'
+  const digest = computeAffixedHash(entry.rawValue, { alg, encoding, ...(options.prefix !== undefined ? { prefix: options.prefix } : {}), ...(options.suffix !== undefined ? { suffix: options.suffix } : {}) })
+  const timestampMs = state.now()
+  const derivedHandle = vault.seal({
+    hopReceiptId: options.hopReceiptId ?? entry.meta.hopReceiptId, slot: options.slot ?? `hash_${sha256Hex(`${entry.meta.handle}:${digest}`).slice(0, 12)}`,
+    rawValue: digest, kind: 'header_secret', ttlMs: options.ttlMs, derivedFromCapabilityId: entry.meta.handle,
+    allowedOrigins: options.allowedOrigins ?? entry.meta.allowedOrigins, ...(entry.sourceProvenance ? { sourceProvenance: entry.sourceProvenance } : {}),
+  }).handle
+  return {
+    digest, derivedHandle,
+    attestation: {
+      derivedFromCapabilityId: entry.meta.handle, derivedHandle, alg, encoding,
+      affixDigest: sha256Hex(`${options.prefix ?? ''}\u0000${options.suffix ?? ''}`), digestSha256: sha256Hex(digest),
+      sourceSecretDigest: entry.meta.sha256, runId: state.runId, timestampMs,
     },
   }
 }
