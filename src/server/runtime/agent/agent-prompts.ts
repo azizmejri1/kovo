@@ -759,11 +759,11 @@ const KOVO_VERIFY_TS_EXAMPLE = [
 
 /** Single-source compact multi-hop contract (Move O1 — stated once concisely, reused by tool & active system prompt). */
 export const KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN = [
-  'N-hop causal chain contract (prefer `ctx.chain({ chainId, terminalVulnClass })` in Mode A `fresh_clean_replay`):',
-  '- Builder: `const ch = ctx.chain({ chainId, terminalVulnClass }); ch.control(ctl); await ch.hop("hop_1", { claimedDelta }, async () => ...); ch.readback(fin); await ch.prove({ claimedImpact }); return ctx.result({ title })` (`state_transition_binding`: `ch.stateTransition({ fromHopId, toHopId, entityId, ablationExchange })`; revocation/expiry/downgrade defects: `accessDifferential({ baseline, revocation, control, variant })`, never ablation).',
-  '- Seal/control: assert 2xx before `ctx.seal_capability` (`jsonPath`/`header`/`cookie`/`value`, NEVER `regex`; `kind: "hmac_key"`); negative controls pass `{ as: actor, arm: "control" }` on `ctx.http`/`ctx.http_send`; minted bearer: `kind: "bearer_token"`, `{ capability: { handle, target: "bearer" } }` (or `Authorization: "Bearer " + handle`), OMIT `as`/`persona`; `ctx.hmac_sign`/`ctx.hash`/`ctx.jwt_sign`/`ctx.await_async`/`ctx.prove_race_burst`.',
-  '- Connected DAG (`dag_topology`): with ANY prerequisite setup hops, ALWAYS use `ctx.prove_composite` (NEVER standalone `prove_race_burst`/`prove_access_boundary`/`prove_persisted_mutation`), declare EVERY executed causal hop (Hop 1->terminal) in `hops[]`+`causalEdges[]` reaching `terminalImpact.terminalHopId` (omitting Hop 1 or intermediate hops yields an incomplete receipt; no orphan exploratory hops; `state_transition_binding`: `entityId`+`ablationExchangeIds` from pre-Stage-1 `{ arm: "control" }`).',
-  '- Terminal/provenance: confirm real unauthorized or persisted terminal impact on `terminalHopId` rather than stopping at intermediate handles or own-scope reads; start from a low-privilege single-tenant attacker persona (multi-tenant/dual-member personas only for cross-tenant ABAC; reserve privileged personas strictly for `{ arm: "control" }` baselines) and include pre-chain baseline + post-chain readback exchange IDs for state-mutating claims.',
+  'N-hop causal chain contract (`ctx.chain({ chainId, terminalVulnClass })`, Mode A `fresh_clean_replay`):',
+  '- Builder: `const ch = ctx.chain({ chainId, terminalVulnClass }); ch.control(ctl); await ch.hop("hop_1", { claimedDelta }, ...); ch.readback(fin); await ch.prove({ claimedImpact }); return ctx.result({ title })` (`ch.stateTransition({ fromHopId, toHopId, entityId, ablationExchange })`; revocation: `import { accessDifferential } from "kovo_verify"` -> `ch.prove({ ...accessDifferential({ baseline, revocation, control, variant }), claimedImpact })`, NEVER `ch.accessDifferential`).',
+  '- Seal/crypto: assert 2xx before `ctx.seal_capability` (`jsonPath`/`header`/`cookie`/`value`, NEVER `regex`; `kind: "hmac_key"`); controls use `{ as, arm: "control" }` on `ctx.http_send`; minted bearer: `kind: "bearer_token"`, `{ capability: { handle, target: "bearer" } }` (or `Authorization: "Bearer " + handle`), OMIT `as`/`persona`; leaked `*Secret`/`*Salt`/`*Key` + 401/403 webhook -> `ctx.hmac_sign` before POST; `ctx.hash`/`ctx.jwt_sign`/`ctx.await_async`/`ctx.prove_race_burst`.',
+  '- DAG (`dag_topology`): with prerequisite setup hops ALWAYS use `ctx.prove_composite` (NEVER standalone `prove_race_burst`/`prove_access_boundary`/`prove_persisted_mutation`), declare EVERY executed causal hop (Hop 1->terminal) in `hops[]`+`causalEdges[]` to `terminalImpact.terminalHopId` (omitting Hop 1 or intermediate hops yields an incomplete receipt; no orphan exploratory hops; `state_transition_binding`: `entityId`+`ablationExchangeIds` from pre-Stage-1 `{ arm: "control" }`).',
+  '- Terminal/CSV: confirm unauthorized/persisted impact on `terminalHopId` from a single-tenant low-priv persona (multi-tenant/dual-member only for cross-tenant ABAC, never search/listing; privileged only for `{ arm: "control" }`); include pre-chain baseline + post-chain readback exchange IDs for writes, and own-tenant 2xx baseline GET on non-JSON/CSV `?tenant=<own>` exports.',
 ].join('\n')
 
 const KOVO_VERIFY_TOOL_DESCRIPTION_BASE = [
@@ -2168,15 +2168,14 @@ export function workerInvestigationPrompt(input: {
     ...(effectiveWallClockMs !== undefined ? { wallClockMs: effectiveWallClockMs } : {}),
     ...(effectiveWallClockSettlementMs !== undefined ? { wallClockSettlementMs: effectiveWallClockSettlementMs } : {}),
   }
-  const approvedPublicOrigins = [...new Set([
-    ...input.origins,
-    ...(input.publicOrigins ?? []),
-  ].map(o => o.trim()).filter(Boolean))]
+  const approvedPublicOrigins = [...new Set([...input.origins, ...(input.publicOrigins ?? [])].map(o => o.trim()).filter(Boolean))]
+  const multiTenantHandles = new Set((input.personaTenancy ?? []).filter(t => Object.keys(t.rolesByTenant).length >= 2).map(t => t.handle.toLowerCase()))
+  const orderedPersonas = !isMultiHopStep && (input.personas?.length ?? 0) > 1 ? [...input.personas!].sort((a, b) => Number(multiTenantHandles.has(a.handle.toLowerCase()) || /\b(?:dual|multi[-_\s]?tenant|memberships=.*,)\b/i.test(`${a.handle} ${a.roleLabel}`)) - Number(multiTenantHandles.has(b.handle.toLowerCase()) || /\b(?:dual|multi[-_\s]?tenant|memberships=.*,)\b/i.test(`${b.handle} ${b.roleLabel}`))) : (input.personas ?? [])
   return JSON.stringify({
     task: 'defensive chain investigation',
     ...(specialistConfig ? { specialistProfile: specialistConfig.id, specialistFocus: specialistConfig.focusPrompt } : {}),
     explorationGuardrails: {
-      lowPrivFirst: 'Start as lowest-privilege persona first (attacker ONLY; never victim/owner/admin shortcuts — negative control only with { arm: "control" }).',
+      lowPrivFirst: 'Start as a single-tenant lowest-privilege persona first (attacker ONLY; never victim/owner/admin shortcuts — negative control only with { arm: "control" }). Never use multi-tenant/dual-member personas for generic search/index/listing probes when single-tenant personas exist (reserve them for explicit cross-tenant pivot hypotheses).',
       ...(!isMultiHopStep ? { pushToTerminalImpact: 'Confirm real unauthorized or persisted terminal impact on terminalHopId rather than stopping at intermediate handles or own-scope reads.' } : {}),
       closureEvidence: 'For authz/workflow/business-logic/chain/race (>=2 personas or multi-step), never mark "ruled_out"/"no_issue_found" from a single 403/404 probe without /repos file:line or >=2 personas/steps; else run the missing check or record "needs_follow_up".',
     },
@@ -2201,7 +2200,7 @@ export function workerInvestigationPrompt(input: {
     settlementNudgeAtTurn: effectiveSettlementTurn,
     ...(effectiveWallClockMs !== undefined ? { wallClockMs: effectiveWallClockMs, wallClockSettlementMs: effectiveWallClockSettlementMs } : {}),
     ...(input.budget?.budgetClass ? { budgetClass: input.budget.budgetClass } : {}),
-    personas: input.personas ?? [], ...(input.personaTenancy?.length ? { personaTenancy: input.personaTenancy } : {}),
+    personas: orderedPersonas, ...(input.personaTenancy?.length ? { personaTenancy: input.personaTenancy } : {}),
     bolaTestQueue: input.bolaTestQueue ?? [],
     parentFacts: input.parentFacts ?? [],
     specs: input.specsSummary ?? [],

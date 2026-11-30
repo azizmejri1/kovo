@@ -4746,16 +4746,18 @@ export function instantiateConsumerEndpoints(
   return variants.sort((a, b) => Number(b.method === requested) - Number(a.method === requested))
 }
 
-function testPersonasForOwner(ownerPersona: string, origin: string, personas: readonly { handle: string; roleLabel?: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number; originAllowlist: readonly string[] }[]): string[] {
+function testPersonasForOwner(ownerPersona: string, origin: string, personas: readonly { handle: string; roleLabel?: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number; originAllowlist: readonly string[] }[], endpoint = '', method = 'GET'): string[] {
+  const isSearchGet = method.toUpperCase() === 'GET' && /\/(?:search|query|find|filter|facets?|lookup|suggest|index|discover)(?:\/|\?|$)/i.test(endpoint)
   const ranked = personas.flatMap((p, idx) => {
     if (!p.originAllowlist.includes(origin) || (ownerPersona !== 'anonymous' && p.handle === ownerPersona)) return []
     const cls = classifyPersonaPrivilege({ handle: p.handle, roleLabel: p.roleLabel, tenantRef: p.tenantRef, privilege: p.privilege })
     if (cls.elevated || cls.revokedStale) return []
     const rank = /^(?:anon|anonymous|unauthenticated|outsider)$/i.test(p.handle.trim()) ? 0 : cls.rank
-    return [{ handle: p.handle, rank, configIndex: typeof p.configIndex === 'number' && Number.isFinite(p.configIndex) ? p.configIndex : idx }]
+    return [{ handle: p.handle, multi: Number(cls.multiTenant || cls.tenants.length >= 2), rank, configIndex: typeof p.configIndex === 'number' && Number.isFinite(p.configIndex) ? p.configIndex : idx }]
   })
-  if (ownerPersona !== 'anonymous' && !ranked.some(r => r.handle === 'anonymous')) ranked.push({ handle: 'anonymous', rank: 0, configIndex: personas.length })
-  return [...new Set(ranked.sort((a, b) => (a.rank - b.rank) || (a.configIndex - b.configIndex)).map(r => r.handle))]
+  const pool = isSearchGet && ranked.some(r => r.multi === 0) ? ranked.filter(r => r.multi === 0) : ranked
+  if (ownerPersona !== 'anonymous' && !pool.some(r => r.handle === 'anonymous')) pool.push({ handle: 'anonymous', multi: 0, rank: 0, configIndex: personas.length })
+  return [...new Set(pool.sort((a, b) => (a.multi - b.multi) || (a.rank - b.rank) || (a.configIndex - b.configIndex)).map(r => r.handle))]
 }
 
 export function buildBolaTestQueue(
@@ -4778,13 +4780,11 @@ export function buildBolaTestQueue(
     const used = perTypeCount.get(typeKey) ?? 0
     if (used >= perTypeBudget) return
     if (!item.resourceId || item.resourceId === '[redacted]') return
-    const testAsPersonas = testPersonasForOwner(item.ownerPersona, item.origin, personas)
+    const testAsPersonas = testPersonasForOwner(item.ownerPersona, item.origin, personas, item.endpoint, item.method ?? 'GET')
     if (!testAsPersonas.length) return
-    seen.add(key)
-    perTypeCount.set(typeKey, used + 1)
+    seen.add(key); perTypeCount.set(typeKey, used + 1)
     queue.push({
-      ...item,
-      testAsPersonas,
+      ...item, testAsPersonas,
       variants: instantiateConsumerEndpoints(item.endpoint, item.resourceId, item.method ?? 'GET'),
     })
   }
