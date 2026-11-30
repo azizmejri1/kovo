@@ -8,15 +8,18 @@
  * anchors), ranks terminal impact so the highest-impact effect becomes the primary finding, and rolls the
  * remaining lateral effects up into a bounded, deterministic blast radius.
  *
- * Root-hop identity is terminal-independent: the root is the LAST capability-minting hop in the terminal's
- * causal ancestry, its family comes from that hop's own `proofReceipt.vulnClass` (wildcard when absent),
- * and its anchors are host-verified only (`hopActors` principal, hop `entityId`, concrete root target) —
- * never per-run opaque capability handles or digests.
+ * Root-hop identity is terminal-independent: the root is the EARLIEST persona-originated privilege-crossing
+ * capability mint in the terminal's causal ancestry (`selectPersonaRootMintHop`, shared with the composite
+ * `rootMintSpec`), else the LAST capability-minting ancestor; its family comes from that hop's own
+ * `proofReceipt.vulnClass` (wildcard when absent), and its anchors are host-verified only (`hopActors`
+ * principal, hop `entityId`, concrete root target, with in-chain response-minted ids scrubbed) — never
+ * per-run opaque capability handles or digests.
  *
  * Pure: zero I/O, zero module-level mutable state, no app- or route-specific knowledge.
  */
 import { dedupeCweFamiliesFor, lookupVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 import { normalizeEndpointTemplate, normalizeOrigin } from './finding-fingerprint.ts'
+import type { VerifyTranscriptLike } from './origin-policy.ts'
 import type { DedupPolicy, DedupSubject } from './spi.ts'
 
 export type RootViolationBoundaryClass =
@@ -175,11 +178,12 @@ function capabilitySourceHopIds(receipt: ReceiptLike): { minted: Set<string>; de
 }
 
 /**
- * Root-hop candidates, most authoritative first: the LAST capability-minting hop in the terminal's causal
- * ancestry wins over earlier hops, and a hop that only sources a `derived_crypto_binding` (a prerequisite
- * key/material lookup) ranks behind every real capability/session mint.
+ * Root-hop candidates, most authoritative first: the earliest persona-originated privilege-crossing mint
+ * (`selectPersonaRootMintHop`), then the LAST capability-minting hop in the terminal's causal ancestry over
+ * earlier hops, and a hop that only sources a `derived_crypto_binding` (a prerequisite key/material lookup)
+ * ranks behind every real capability/session mint.
  */
-function rootHopCandidates(receipt: ReceiptLike, terminal: HopLike | undefined): HopLike[] {
+function rootHopCandidates(receipt: ReceiptLike, terminal: HopLike | undefined, subject: RootMintSubject): HopLike[] {
   const ancestry = terminalAncestorHopIds(receipt, terminal)
   const { minted, derivedOnly } = capabilitySourceHopIds(receipt)
   const mints: HopLike[] = [], lookups: HopLike[] = []
@@ -190,15 +194,127 @@ function rootHopCandidates(receipt: ReceiptLike, terminal: HopLike | undefined):
     if (producedCapabilityKind(hop) !== null || minted.has(id)) mints.push(hop)
     else if (derivedOnly.has(id)) lookups.push(hop)
   }
-  return [...mints.reverse(), ...lookups.reverse()]
+  const persona = selectPersonaRootMintHop(receipt, subject.hopActors, subject.callerDenials)
+  return [...(persona ? [persona] : []), ...mints.reverse().filter(h => h !== persona), ...lookups.reverse()]
 }
 
+type HopActorsLike = Readonly<Record<string, string | null>> | null | undefined
+
 /** Host-resolved persona of a hop; per-run opaque capability handles (`cap:*`) are never an identity anchor. */
-function hostPrincipalOf(subject: DedupSubject, hop: HopLike): string | null {
-  const id = text(hop.hopId)
-  const actors = subject.hopActors
+function hostPrincipalOfActors(actors: HopActorsLike, hop: HopLike | undefined): string | null {
+  const id = text(hop?.hopId)
   const raw = id && actors && typeof actors === 'object' ? text((actors as Record<string, unknown>)[id]) : null
   return raw && !/^cap:/i.test(raw) ? raw.toLowerCase() : null
+}
+const hostPrincipalOf = (subject: DedupSubject, hop: HopLike): string | null => hostPrincipalOfActors(subject.hopActors, hop)
+
+/** A host-observed clean `401`/`403` for `principal` on `METHOD route` (privilege-crossing evidence, R3-iii). */
+export interface CallerDenial {
+  readonly principal: string
+  readonly method?: string | null
+  readonly route: string
+}
+
+/** Dedup subject plus the optional host-observed caller denials the root-mint selector reads. */
+export interface RootMintSubject extends DedupSubject {
+  readonly callerDenials?: readonly CallerDenial[] | null
+}
+
+/** Hop ids reachable from `fromId` over `value_binding` edges only (the minted credential's lineage). */
+function valueBindingDescendants(receipt: ReceiptLike, fromId: string): Set<string> {
+  const out = new Set<string>(), queue = [fromId]
+  while (queue.length > 0) {
+    const id = queue.shift()!
+    for (const e of causalEdgesOf(receipt)) {
+      const to = text(e.toHopId)
+      if (e.kind === 'value_binding' && text(e.fromHopId) === id && to && to !== fromId && !out.has(to)) { out.add(to); queue.push(to) }
+    }
+  }
+  return out
+}
+
+/**
+ * Earliest persona-originated privilege-crossing root mint: walking the terminal's causal ancestry earliest-first,
+ * the first non-generic hop `H` that (R1) mints a capability, (R2) is called by a host persona (never a `cap:`
+ * DAG-minted credential, so downstream signed-URL / secondary mints are skipped), and (R3) is the `value_binding`
+ * ancestor of the terminal's credential with privilege-crossing evidence: (i) a verified `proofReceipt.vulnClass`,
+ * (ii) a minted-credential consumer resolving to a different host principal, or (iii) a clean 401/403 for `H`'s
+ * caller on a downstream route the minted credential passes. `null` when `hopActors` is absent or nothing qualifies.
+ */
+export function selectPersonaRootMintHop(rawReceipt: unknown, hopActors: HopActorsLike, callerDenials?: readonly CallerDenial[] | null): HopLike | null {
+  const receipt = receiptOf({ origin: null, compositeReceipt: rawReceipt })
+  if (!receipt || !hopActors || typeof hopActors !== 'object') return null
+  const terminal = terminalHopOf(receipt)
+  const ancestry = terminalAncestorHopIds(receipt, terminal)
+  const { minted } = capabilitySourceHopIds(receipt)
+  const byId = new Map(receipt.hops.filter(h => text(h?.hopId)).map(h => [text(h.hopId)!, h]))
+  const termId = text(terminal?.hopId)
+  for (const hop of receipt.hops) {
+    const id = text(hop?.hopId)
+    if (!id || hop === terminal || !ancestry.has(id) || !(minted.has(id) || producedCapabilityKind(hop) !== null)) continue // R1
+    const parsed = parseRoute(hop.target?.pathAndQuery, hop.target?.method)
+    if (!parsed || isGenericSharedAuthOrUtilityEndpoint(parsed.route)) continue
+    const caller = hostPrincipalOfActors(hopActors, hop)
+    if (!caller) continue // R2
+    const lineage = valueBindingDescendants(receipt, id)
+    if (!termId || !lineage.has(termId)) continue // R3: the terminal's credential descends from H
+    if (text(hop.proofReceipt?.vulnClass)) return hop // R3-i
+    const crossesPrincipal = causalEdgesOf(receipt).some(e => e.kind === 'value_binding' && text(e.fromHopId) === id && text(e.capabilityHandle)
+      && (p => p !== null && p !== caller)(hostPrincipalOfActors(hopActors, byId.get(text(e.toHopId) ?? ''))))
+    if (crossesPrincipal) return hop // R3-ii
+    const deniedDownstream = (callerDenials ?? []).some(d => text(d?.principal)?.toLowerCase() === caller && [...lineage].some(down => {
+      const r = parseRoute(byId.get(down)?.target?.pathAndQuery, byId.get(down)?.target?.method)
+      const dm = methodToken(d.method)
+      return Boolean(r && r.route === normalizeEndpointTemplate(d.route) && (!dm || !r.method || dm === r.method))
+    }))
+    if (deniedDownstream) return hop // R3-iii
+  }
+  return null
+}
+
+const MAX_CALLER_DENIALS = 32
+
+/** Host-observed clean 401/403 responses per host persona (never `cap:` handles), deduplicated and bounded. */
+function callerDenialsFromTranscript(proof: VerifyTranscriptLike | null | undefined): CallerDenial[] {
+  const out = new Map<string, CallerDenial>()
+  for (const rec of proof?.transcriptRecords ?? []) {
+    const principal = text(rec?.request?.personaHandle)?.toLowerCase()
+    const parsed = parseRoute(rec?.request?.pathAndQuery, rec?.request?.method)
+    if (!principal || /^cap:/i.test(principal) || !parsed || (rec?.response?.status !== 401 && rec?.response?.status !== 403)) continue
+    out.set(`${principal} ${parsed.method ?? ''} ${parsed.route}`, Object.freeze({ principal, method: parsed.method, route: parsed.route }))
+  }
+  return [...out.entries()].sort(([a], [b]) => cmp(a, b)).slice(0, MAX_CALLER_DENIALS).map(([, d]) => d)
+}
+
+/** `evidence` plus the proof transcript's host-observed caller denials (`evidence.callerDenials`, R3-iii) when any exist. */
+export function withCallerDenials<E extends Record<string, unknown>>(evidence: E, proof: VerifyTranscriptLike | null | undefined): E {
+  const callerDenials = callerDenialsFromTranscript(proof)
+  return callerDenials.length > 0 ? { ...evidence, callerDenials } : evidence
+}
+
+/**
+ * Ids minted in-chain by a response (per-run): `entityId` of another hop listed before the root that mutates or
+ * mints a capability and whose id does not appear in its own request path (so it came from the response).
+ */
+function inChainMintedIds(receipt: ReceiptLike, root: HopLike): Set<string> {
+  const out = new Set<string>()
+  for (const hop of receipt.hops.slice(0, Math.max(0, receipt.hops.indexOf(root)))) {
+    const entity = text(hop?.entityId)?.toLowerCase()
+    const parsed = parseRoute(hop?.target?.pathAndQuery, hop?.target?.method)
+    if (!entity || !parsed || parsed.concrete.split('/').includes(entity)) continue
+    if (MUTATING_METHODS.has(parsed.method ?? '') || producedCapabilityKind(hop) !== null) out.add(entity)
+  }
+  return out
+}
+
+/** Root target authority with in-chain response-minted ids scrubbed (route-template placeholders kept instead). */
+function scrubbedTargetAuthority(hop: HopLike, parsed: { route: string; concrete: string }, minted: ReadonlySet<string>): string | null {
+  const entity = text(hop.entityId)?.toLowerCase()
+  if (entity && !minted.has(entity)) return entity
+  if (parsed.concrete === parsed.route) return null
+  const concrete = parsed.concrete.split('/'), route = parsed.route.split('/')
+  const scrubbed = concrete.length === route.length ? concrete.map((seg, i) => (minted.has(seg) ? route[i]! : seg)).join('/') : parsed.concrete
+  return scrubbed === parsed.route ? null : `path:${scrubbed}`
 }
 
 function producedCapabilityKind(hop: HopLike): string | null {
@@ -230,24 +346,24 @@ function normalizeExplicitEdge(edge: RootViolationEdge, subject: DedupSubject): 
 
 /**
  * Extract the root boundary violation a subject's effect flows from: an explicit `rootViolationEdge`, else
- * the LAST non-generic capability-minting hop in the terminal's causal ancestry (see `rootHopCandidates`).
- * Null for plain single-hop findings and receipts without a minting ancestor.
+ * the earliest persona-originated privilege-crossing mint, else the LAST non-generic capability-minting hop
+ * in the terminal's causal ancestry (see `rootHopCandidates`). Null for plain single-hop findings and
+ * receipts without a minting ancestor.
  */
-export function extractRootViolationEdge(subject: DedupSubject): RootViolationEdge | null {
+export function extractRootViolationEdge(subject: RootMintSubject): RootViolationEdge | null {
   if (subject.rootViolationEdge) return normalizeExplicitEdge(subject.rootViolationEdge, subject)
   const receipt = receiptOf(subject)
   if (!receipt) return null
-  for (const hop of rootHopCandidates(receipt, terminalHopOf(receipt))) {
+  for (const hop of rootHopCandidates(receipt, terminalHopOf(receipt), subject)) {
     const parsed = parseRoute(hop.target?.pathAndQuery, hop.target?.method)
     if (!parsed) continue
-    const entity = text(hop.entityId)?.toLowerCase() ?? (parsed.concrete !== parsed.route ? `path:${parsed.concrete}` : null)
     const edge = finalizeEdge({
       origin: normalizeOrigin(text(hop.target?.origin) ?? text(subject.origin) ?? ''),
       rootStepMethod: parsed.method,
       rootStepRouteTemplate: parsed.route,
       boundaryClass: 'acquired_capability_lineage',
       sourcePrincipal: hostPrincipalOf(subject, hop),
-      targetAuthority: entity,
+      targetAuthority: scrubbedTargetAuthority(hop, parsed, inChainMintedIds(receipt, hop)),
       acquiredCapabilityKind: producedCapabilityKind(hop),
       vulnFamily: canonicalVulnFamily(hop.proofReceipt?.vulnClass),
       identityEvidenceKey: null,

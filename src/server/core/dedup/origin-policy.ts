@@ -11,6 +11,10 @@
  *      (and its `isLoopbackOrigin` helper) that collapsed distinct loopback ports on non-root routes is
  *      retired (W2-P2 behavioral cutover).
  *
+ *   3. `deriveTranscriptOriginAliases` — declared aliases witnessed by the run's own host transcript (a transparent
+ *      proxy and its upstream answering one request identically, with zero contradicting pair), fed by a proof's
+ *      signed transcript records and/or the run's `broker_exchanges` rows (`originPolicyFromBrokerExchanges`).
+ *
  * Zero I/O, zero module-level mutable state, zero runtime dependencies.
  */
 
@@ -180,4 +184,213 @@ export function originsEquivalentForAgentProofDedupe(
   policy: OriginPolicy = DEFAULT_ORIGIN_POLICY,
 ): boolean {
   return originsEquivalent(originA, originB, policy)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transcript-witnessed transparent-proxy aliases (P2 Fix 2a)
+// ---------------------------------------------------------------------------------------------
+
+/** One host-recorded exchange reduced to what transcript-witnessed origin aliasing reads. */
+export interface TranscriptOriginExchange {
+  readonly origin: string
+  readonly method: string | null
+  readonly pathAndQuery: string
+  /** Host-resolved credential identity (persona / consumed capability handle); `null` = anonymous. */
+  readonly credentialIdentity: string | null
+  readonly status: number | null
+  /** Digest of the response body (e.g. sha256); `null` when unrecorded. */
+  readonly bodyDigest: string | null
+  readonly bodyBytes?: number | null
+  readonly mediaType?: string | null
+  /** Run-minted ids / capabilities the host extracted from this response. */
+  readonly mintedIds?: readonly string[] | null
+}
+
+/** Shared utility routes (root, health/status/metrics, static assets, shared auth) never witness an alias. */
+const ALIAS_UTILITY_ROUTE_RE =
+  /^(?:\/(?:api|v\d+)(?:\/v\d+)?)?\/?(?:(?:login|logout|me|token|session|oauth(?:\/[^/]*)?|auth(?:\/[^/]*)?|health[a-z]*|readyz|livez|ping|status|metrics|version|favicon\.ico|robots\.txt|sitemap\.xml|\.well-known(?:\/.*)?|static(?:\/.*)?|assets(?:\/.*)?|public(?:\/.*)?))?\/?$/i
+const STATIC_ASSET_RE = /\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|woff2?|ttf|txt|html?)$/i
+const STRUCTURED_MEDIA_RE = /(?:^|[/+])(?:json|xml)(?:$|[;\s])/i
+/** Minimum structured body size that is not a trivial `{}` / `[]` / `{"ok":true}` constant. */
+const NONTRIVIAL_STRUCTURED_BODY_BYTES = 24
+
+function exchangePath(pathAndQuery: string): string {
+  return pathAndQuery.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]+/i, '').split('#', 1)[0]!.trim()
+}
+
+function isAliasUtilityRoute(pathAndQuery: string): boolean {
+  const path = exchangePath(pathAndQuery).split('?', 1)[0]!.replace(/\/{2,}/g, '/')
+  return !path || ALIAS_UTILITY_ROUTE_RE.test(path) || STATIC_ASSET_RE.test(path)
+}
+
+/** 2xx with a recorded digest and a non-trivial body: run-minted ids, or a non-trivial structured payload. */
+function isAliasWitnessResponse(ex: TranscriptOriginExchange): boolean {
+  if (typeof ex.status !== 'number' || ex.status < 200 || ex.status > 299 || !ex.bodyDigest?.trim()) return false
+  if ((ex.mintedIds ?? []).some(id => typeof id === 'string' && id.trim())) return true
+  return STRUCTURED_MEDIA_RE.test(ex.mediaType ?? '') && (ex.bodyBytes ?? 0) >= NONTRIVIAL_STRUCTURED_BODY_BYTES
+}
+
+/**
+ * Derive declared origin aliases from a run's host transcript. Origins `A` and `B` alias iff the host witnessed
+ * the same `(method, exact path+query, credential identity)` on both, both answered 2xx with identical, non-trivial
+ * response-body digests on a non-utility route, AND no contradicting pair exists anywhere in the transcript (any
+ * shared key where `A` and `B` disagree on status or body digest). Groups are merged transitively only when no
+ * cross-member contradiction exists, so distinct apps and hardened twins are never aliased. Deterministic.
+ */
+export function deriveTranscriptOriginAliases(exchanges: readonly TranscriptOriginExchange[]): OriginAliasRule[] {
+  const byKey = new Map<string, Map<string, TranscriptOriginExchange[]>>()
+  for (const ex of exchanges) {
+    const parsed = parseStrictHttpOrigin(ex?.origin)
+    const method = typeof ex?.method === 'string' ? ex.method.trim().toUpperCase() : ''
+    const path = typeof ex?.pathAndQuery === 'string' ? exchangePath(ex.pathAndQuery) : ''
+    if (!parsed || !method || !path) continue
+    const key = `${method} ${path} ${(ex.credentialIdentity ?? '').trim().toLowerCase() || 'anonymous'}`
+    const perOrigin = byKey.get(key) ?? new Map<string, TranscriptOriginExchange[]>()
+    perOrigin.set(parsed.origin, [...(perOrigin.get(parsed.origin) ?? []), ex])
+    byKey.set(key, perOrigin)
+  }
+  const pairKey = (a: string, b: string): string => (a < b ? `${a} ${b}` : `${b} ${a}`)
+  const witnessed = new Set<string>(), contradicted = new Set<string>()
+  for (const [key, perOrigin] of byKey) {
+    const origins = [...perOrigin.keys()].sort()
+    const utility = isAliasUtilityRoute(key.split(' ')[1]!)
+    for (let i = 0; i < origins.length; i += 1) {
+      for (let j = i + 1; j < origins.length; j += 1) {
+        const xs = perOrigin.get(origins[i]!)!, ys = perOrigin.get(origins[j]!)!
+        const pair = pairKey(origins[i]!, origins[j]!)
+        const conflict = xs.some(x => ys.some(y => x.status !== y.status || (x.bodyDigest ?? '') !== (y.bodyDigest ?? '')))
+        if (conflict) contradicted.add(pair)
+        else if (!utility && xs.some(isAliasWitnessResponse) && ys.some(isAliasWitnessResponse)) witnessed.add(pair)
+      }
+    }
+  }
+  const groups = new Map<string, Set<string>>()
+  const groupOf = (o: string): Set<string> => groups.get(o) ?? new Set([o])
+  for (const pair of [...witnessed].filter(p => !contradicted.has(p)).sort()) {
+    const [a, b] = pair.split(' ') as [string, string]
+    const ga = groupOf(a), gb = groupOf(b)
+    if (ga === gb || DEFAULT_ORIGIN_POLICY.equivalent(a, b)) continue
+    if ([...ga].some(x => [...gb].some(y => contradicted.has(pairKey(x, y))))) continue
+    const merged = new Set([...ga, ...gb])
+    for (const o of merged) groups.set(o, merged)
+  }
+  const rules = new Map<string, OriginAliasRule>()
+  for (const group of groups.values()) {
+    const origins = [...group].sort()
+    rules.set(origins.join(' '), { origins, reason: 'transcript-witnessed transparent proxy alias' })
+  }
+  return [...rules.entries()].sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)).map(([, rule]) => rule)
+}
+
+/**
+ * Deterministic canonical origin for fingerprints: the lexicographically smallest declared-alias origin
+ * equivalent to `origin` under `policy`; `origin` itself (unchanged) when it is not in a declared alias group.
+ */
+export function canonicalAliasOrigin(origin: string, policy: OriginPolicy = DEFAULT_ORIGIN_POLICY): string {
+  const members = policy.declaredAliases.flatMap(rule => rule.origins)
+    .filter(o => policy.equivalent(origin, o))
+    .map(o => parseStrictHttpOrigin(o)?.origin ?? '').filter(Boolean).sort()
+  return members.length > 0 ? members[0]! : origin
+}
+
+/** Structural host transcript of a script proof (`AgentScriptProofResult` subset); no runtime import. */
+export interface VerifyTranscriptLike {
+  readonly transcriptRecords?: ReadonlyArray<{
+    readonly exchangeId?: string
+    readonly request?: { readonly origin?: string; readonly method?: string; readonly pathAndQuery?: string; readonly personaHandle?: string | null; readonly consumedCapabilityId?: string | null } | null
+    readonly response?: { readonly status?: number; readonly bodyBytes?: number; readonly bodySha256?: string; readonly mediaType?: string } | null
+  }> | null
+  readonly hostTranscript?: { readonly entries?: ReadonlyArray<{ readonly exchangeId?: string; readonly emittedCapabilities?: readonly string[]; readonly entityId?: string; readonly actorPersona?: string | null }> } | null
+}
+
+/** Reduce signed transcript records (+ host entries' emitted capabilities / entity ids) to alias-witness exchanges. */
+export function transcriptOriginExchangesOf(proof: VerifyTranscriptLike | null | undefined): TranscriptOriginExchange[] {
+  const entries = new Map((proof?.hostTranscript?.entries ?? []).filter(e => e?.exchangeId).map(e => [e.exchangeId!, e]))
+  const out: TranscriptOriginExchange[] = []
+  for (const rec of proof?.transcriptRecords ?? []) {
+    const req = rec?.request, res = rec?.response
+    if (!req?.origin || !req.method || !req.pathAndQuery || !res) continue
+    const entry = rec.exchangeId ? entries.get(rec.exchangeId) : undefined
+    out.push({
+      origin: req.origin, method: req.method, pathAndQuery: req.pathAndQuery,
+      credentialIdentity: req.personaHandle ?? req.consumedCapabilityId ?? entry?.actorPersona ?? null,
+      status: typeof res.status === 'number' ? res.status : null, bodyDigest: res.bodySha256 ?? null,
+      bodyBytes: res.bodyBytes ?? null, mediaType: res.mediaType ?? null,
+      mintedIds: [...(entry?.emittedCapabilities ?? []), ...(entry?.entityId ? [entry.entityId] : [])],
+    })
+  }
+  return out
+}
+
+/**
+ * Run-level host-witnessed exchange (`broker_exchanges` row subset) for transcript-witnessed aliasing. Every
+ * exchange the broker recorded for the run, across all workers / proof scripts, so a proxy and its upstream
+ * verified by DIFFERENT scripts still witness (and contradict) each other.
+ */
+export interface BrokerExchangeOriginLike {
+  readonly origin: string
+  /** Origin that actually answered; an exchange redirected to ANOTHER origin never witnesses its request origin. */
+  readonly finalOrigin?: string | null
+  /** Redirect chain origins (the broker records the request origin itself here too). */
+  readonly redirectOrigins?: readonly string[] | null
+  readonly method: string
+  readonly pathAndQuery: string
+  /** Host-injected persona; `null` = no host credential (ad-hoc request headers are NOT an identity). */
+  readonly personaHandle?: string | null
+  readonly status: number | null
+  readonly mediaType?: string | null
+  /** Recorded (redacted) request headers; only header NAMES are read. */
+  readonly reqHeaders?: Readonly<Record<string, unknown>> | null
+  readonly bodyPreview?: string | null
+  readonly bodyBytes?: number | null
+  readonly bodySha256?: string | null
+}
+
+/** Request headers that carry a credential; their recorded values are redacted, so identity is unknowable. */
+const CREDENTIAL_REQUEST_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token)$/i
+
+function sameStrictOrigin(a: string | null | undefined, b: string | null | undefined): boolean {
+  const pa = parseStrictHttpOrigin(a), pb = parseStrictHttpOrigin(b)
+  return Boolean(pa && pb && pa.origin === pb.origin)
+}
+
+/**
+ * Reduce run `broker_exchanges` rows to alias-witness exchanges. Fail-closed credential attribution: a non-empty
+ * `personaHandle` is the identity; with no persona, a row carrying any credential-bearing request header is
+ * SKIPPED (redacted ad-hoc bearer/cookie credentials must never lump into `anonymous`); otherwise anonymous.
+ * Rows answered by another origin (cross-origin redirects) are skipped. Deterministic; malformed rows are dropped.
+ */
+export function brokerOriginExchangesOf(rows: readonly BrokerExchangeOriginLike[] | null | undefined): TranscriptOriginExchange[] {
+  const out: TranscriptOriginExchange[] = []
+  for (const row of rows ?? []) {
+    if (!row || typeof row.origin !== 'string' || typeof row.method !== 'string' || typeof row.pathAndQuery !== 'string') continue
+    if ([row.finalOrigin, ...(row.redirectOrigins ?? [])].some(o => o != null && !sameStrictOrigin(row.origin, o))) continue
+    const persona = typeof row.personaHandle === 'string' ? row.personaHandle.trim() : ''
+    if (!persona && Object.keys(row.reqHeaders ?? {}).some(name => CREDENTIAL_REQUEST_HEADER_RE.test(name.trim()))) continue
+    out.push({
+      origin: row.origin, method: row.method, pathAndQuery: row.pathAndQuery, credentialIdentity: persona || null,
+      status: typeof row.status === 'number' ? row.status : null, bodyDigest: row.bodySha256 ?? null,
+      bodyBytes: typeof row.bodyBytes === 'number' ? row.bodyBytes : typeof row.bodyPreview === 'string' ? row.bodyPreview.length : null,
+      mediaType: row.mediaType ?? null,
+    })
+  }
+  return out
+}
+
+/** D2=B origin policy extended with the transparent-proxy aliases witnessed by a run's `broker_exchanges`. */
+export function originPolicyFromBrokerExchanges(rows: readonly BrokerExchangeOriginLike[] | null | undefined): OriginPolicy {
+  const aliases = deriveTranscriptOriginAliases(brokerOriginExchangesOf(rows))
+  return aliases.length > 0 ? createOriginPolicy(aliases) : DEFAULT_ORIGIN_POLICY
+}
+
+/**
+ * D2=B origin policy extended with the transcript-witnessed transparent-proxy aliases of `proof`, unioned with the
+ * run-level host-witnessed `brokerRows` (a contradiction in EITHER source blocks the alias run-wide).
+ */
+export function originPolicyFromVerifyTranscript(
+  proof: VerifyTranscriptLike | null | undefined,
+  brokerRows?: readonly BrokerExchangeOriginLike[] | null,
+): OriginPolicy {
+  const aliases = deriveTranscriptOriginAliases([...transcriptOriginExchangesOf(proof), ...brokerOriginExchangesOf(brokerRows)])
+  return aliases.length > 0 ? createOriginPolicy(aliases) : DEFAULT_ORIGIN_POLICY
 }
