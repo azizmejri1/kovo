@@ -38,12 +38,12 @@ import {
 } from '../../boundary/egress/sanitizer.ts'
 import { defaultRequestAdmissionEngine, type RequestAdmissionEngine } from '../../boundary/transport/request-admission.ts'
 import {
-  DerivedCapabilityVault, SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR, awaitAsyncConvergence,
-  computeNonSecretLiteralHmac, consumeRunCompositeVerifyBudget, consumeRunSealBudget, formatDerivedHandle, isDerivedCapabilityHandle, resolveVerifyRpcScratchRoot,
+  DerivedCapabilityVault, REDACTION_SENTINEL_RE, SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR, awaitAsyncConvergence,
+  computeNonSecretLiteralHmac, consumeRunCompositeVerifyBudget, consumeRunSealBudget, formatDerivedHandle, hostHashDerive, isDerivedCapabilityHandle, resolveVerifyRpcScratchRoot,
 } from '../../boundary/custody/derived.ts'
 import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety-budgets.ts'
 import type {
-  AsyncPollProfile, CapabilityConsumptionAttestation, CapabilitySourceProvenance, HostHmacAlg, HostHmacEncoding, HostJwtAlg, InjectCapabilityTarget,
+  AsyncPollProfile, CapabilityConsumptionAttestation, CapabilitySourceProvenance, HostHashAlg, HostHmacAlg, HostHmacEncoding, HostJwtAlg, InjectCapabilityTarget,
 } from '../../boundary/custody/derived.ts'
 import {
   resolveTranscriptReplayMode, signHostRecord, verifyHostRecordSignature, type CompositeReceiptVerification, type CompositeVerifyOptions, type HostAsyncPollRecord, type HostBrowserTrace,
@@ -295,6 +295,22 @@ function parseCapBodyPath(raw: unknown): string[] {
   if (!s || segs.length > 16 || segs.some(seg => !CAP_BODY_KEY_RE.test(seg) || CAP_BODY_FORBIDDEN_KEYS.has(seg))) throw new Error(`capability target "json"/"body" requires bodyField/jsonPath naming a JSON object field (e.g. "token", "$.a.b": dot-separated [A-Za-z0-9_-] keys; no brackets, wildcards, empty segments, or __proto__/constructor/prototype); got ${s ? `"${s.slice(0, 64)}"` : 'none'}.`)
   return segs
 }
+/** `query: { k: v | v[] }` → URL-encoded query appended to the path (exact `cap:` paths untouched; non-scalar values fail closed). */ function appendQueryArg(path: unknown, query: unknown): unknown {
+  if (query === undefined || query === null || typeof path !== 'string' || isDerivedCapabilityHandle(path.trim())) return path; if (!isJsonObject(query)) throw new Error('query must be a plain object of string/number/boolean values (or arrays of them).')
+  const qs = new URLSearchParams(); for (const [k, v] of Object.entries(query)) for (const item of Array.isArray(v) ? v : [v]) { if (!['string', 'number', 'boolean'].includes(typeof item)) throw new Error('query values must be strings, numbers, booleans, or arrays of them.'); qs.append(k, String(item)) }; const enc = qs.toString(); return enc ? `${path}${path.includes('?') ? '&' : '?'}${enc}` : path
+}
+/** Locate a literal host redaction sentinel the worker copied into its own request (json field / body / header / query / path); null when absent. */ function findRedactedSentinel(args: Record<string, unknown>): { location: string; target: 'json' | 'header' | 'url' | null; field: string | null } | null {
+  const walk = (n: unknown, at: string[], d: number): string[] | null => { if (typeof n === 'string') return REDACTION_SENTINEL_RE.test(n) ? at : null; if (d > 16 || !n || typeof n !== 'object') return null; for (const [k, v] of Object.entries(n)) { const hit = walk(v, [...at, k], d + 1); if (hit) return hit } return null }
+  let doc: unknown = args.json; if (doc === undefined && typeof args.body === 'string' && /^\s*[[{]/.test(args.body)) try { doc = JSON.parse(args.body) } catch { doc = undefined }
+  const jsonHit = doc !== null && typeof doc === 'object' ? walk(doc, [], 0) : null, objPath = (segs: string[]) => (segs.length > 0 && segs.every(g => CAP_BODY_KEY_RE.test(g) && !CAP_BODY_FORBIDDEN_KEYS.has(g)) ? segs.join('.') : null)
+  if (jsonHit) return { location: ['json', ...jsonHit].join('.'), target: 'json', field: Array.isArray(doc) ? null : objPath(jsonHit) }; if (typeof args.body === 'string' && REDACTION_SENTINEL_RE.test(args.body)) return { location: 'body', target: null, field: null }
+  for (const [loc, target, v] of [['headers', 'header', args.headers], ['query', 'url', args.query]] as const) { const hit = walk(v, [], 0); if (hit) return { location: [loc, ...hit].join('.'), target, field: hit[0] ?? null } }
+  const path = [args.path, args.pathAndQuery, args.url].find((v): v is string => typeof v === 'string') ?? ''; return REDACTION_SENTINEL_RE.test(path.replace(/%5B/gi, '[').replace(/%5D/gi, ']').replace(/%3A/gi, ':')) ? { location: 'path', target: null, field: null } : null
+}
+/** Actionable, non-breaking `redactedSentinelWarning` for an http.send whose request carried a redaction placeholder instead of the real value. */ function formatRedactedSentinelWarning(hit: { location: string; target: 'json' | 'header' | 'url' | null; field: string | null }): string {
+  const safe = (v: string) => v.replace(/[^\w.$-]/g, '_').slice(0, 96), f = safe(hit.field ?? '<field>'), carrier = hit.target === 'header' ? `{ capability: { handle, target: 'header', headerName: '${f}' } }` : hit.target === 'url' ? `{ capability: { handle, target: 'url', queryParam: '${f}' } }` : `{ capability: { handle, target: 'json', bodyField: '${f}' } }`
+  return `Request contained a redacted response placeholder ([redacted:...]) at ${safe(hit.location)}; the target received the placeholder text, not the real value. Seal the field from the prior hop with ctx.seal_capability({ exchangeId: <prior exchange>, jsonPath: '$.<field>', slot: '<name>' }) and pass ${carrier} (or interpolate the cap:... handle).`
+}
 /** Whole-body JSON → `[doc]`; otherwise SSE (`text/event-stream`, or empty mediaType with `data:` lines) → bounded JSON `data:` frames in order (non-SSE content-types rejected; comments/event/id/retry/`[DONE]` ignored). */
 function parseJsonOrSseFrames(body: string, mediaType: string): unknown[] {
   const c = body.replace(/^\uFEFF/, ''), mt = mediaType.split(';', 1)[0]?.trim() ?? '', out: unknown[] = []
@@ -544,7 +560,7 @@ export class VerifyRpcServer {
     if (op === 'oob') return this.handleOob(args)
     if (op === 'race' || op === 'race.burst') return this.handleRace(args, nonce)
     if (op === 'capability.seal') return this.handleCapabilitySeal(args, nonce)
-    if (op === 'crypto.hmacSign') return this.handleCryptoHmacSign(args, nonce)
+    if (op === 'crypto.hmacSign') return this.handleCryptoHmacSign(args, nonce); if (op === 'crypto.hash' || op === 'crypto.digest') return this.handleCryptoHash(args, nonce)
     if (op === 'crypto.jwtSign') return this.handleCryptoJwtSign(args, nonce)
     if (op === 'async.awaitResult') return this.handleAsyncAwaitResult(args, nonce)
     if (op === 'composite.verify') return this.handleCompositeVerify(args)
@@ -620,7 +636,7 @@ export class VerifyRpcServer {
     }
     const { origin } = this.scopeOrigin(originArg)
     if (originArg !== undefined && typeof originArg !== 'string') throw new Error('origin must be a string.')
-    const rawPath = rawPathInput ?? '/'
+    const rawPath = appendQueryArg(rawPathInput ?? '/', args.query)
     const isExactCapPath = typeof rawPath === 'string' && isDerivedCapabilityHandle(rawPath.trim())
     if (typeof rawPath !== 'string' || (!isExactCapPath && (!rawPath.startsWith('/') || rawPath.startsWith('//'))) || rawPath.length > MAX_PATH_LENGTH || /[\r\n\0]/.test(rawPath)) {
       throw new Error('Request path is invalid or exceeds the 8 KiB limit.')
@@ -636,7 +652,7 @@ export class VerifyRpcServer {
       if (k.trimStart().startsWith(':')) continue
       headers[k] = v
     }
-    const body = typeof args.body === 'string' ? args.body : undefined
+    if (typeof args.body === 'string' && args.json !== undefined) throw new Error('Pass either body or json, not both.'); const body = typeof args.body === 'string' ? args.body : args.json !== undefined ? JSON.stringify(args.json) : undefined; if (typeof args.body !== 'string' && body !== undefined && !Object.keys(headers).some(k => /^content-type$/i.test(k))) headers['content-type'] = 'application/json'
     if (body !== undefined && Buffer.byteLength(body) > 2 * 1024 * 1024) throw new Error('Request body exceeds 2 MiB.')
     const rawPersona = (typeof args.persona === 'string' && args.persona.trim()) || (typeof args.as === 'string' && args.as.trim()) || undefined
     let liftedCap: ParsedCapabilityArg | null = null
@@ -1266,12 +1282,13 @@ export class VerifyRpcServer {
         prep.applied.attestations, prep.cryptoAttestations, prep.cleanSession, prep.applied.authCapabilityActor,
         result.wireCredentialProvenance, authPlacement,
       )
-      return this.exchangeView(record, result, {
+      const view = this.exchangeView(record, result, {
         consumedCapabilityId: prep.applied.attestation?.consumedCapabilityId ?? null,
         consumedCapabilities: prep.consumedIds,
         derivedFromCapabilityIds: prep.derivedFromCapabilityIds,
         ...(proto === 'http2' ? { protocol: 'h2' as const } : {}),
-      })
+      }), sentinel = findRedactedSentinel(args)
+      return sentinel ? { ...view, redactedSentinelWarning: formatRedactedSentinelWarning(sentinel) } : view
     } catch (error) {
       const msg = this.scrub(error instanceof Error ? error.message : (proto === 'http2' ? 'HTTP/2 exchange failed.' : 'HTTP exchange failed.'))
       const isPolicyDeny = error instanceof BrokerDenied
@@ -1742,63 +1759,46 @@ export class VerifyRpcServer {
     }
 
     // R2-C-4: Sealed capability custody path — enforce key entropy floor and return ONLY an opaque derived handle (NEVER raw HMAC output!).
-    const ttlMs = args.ttlMs === null ? null : typeof args.ttlMs === 'number' ? args.ttlMs : undefined
-    const allowedOrigins = Array.isArray(args.allowedOrigins) ? args.allowedOrigins.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : undefined
-    const requestedHopId = typeof args.hopReceiptId === 'string' && args.hopReceiptId.trim() ? args.hopReceiptId.trim() : undefined
-    const requestedSlot = typeof args.slot === 'string' && args.slot.trim() ? args.slot.trim() : undefined
-    const sourceMeta = this.capabilityVault.getMeta(secretHandle)
-    const effectiveHopId = requestedHopId ?? sourceMeta?.hopReceiptId
-    const effectiveSlot = requestedSlot && effectiveHopId
-      ? this.resolveImmutableSlot(effectiveHopId, requestedSlot)
-      : (requestedSlot ?? `hmac_${randomBytes(6).toString('hex')}`)
-
-    const signed = this.capabilityVault.hostHmacSign({
-      secretHandle, payload, alg, encoding, runId: this.capabilityVault.runId,
-      ...(requestedHopId ? { hopReceiptId: requestedHopId } : {}), slot: effectiveSlot,
-      ...(ttlMs !== undefined ? { ttlMs } : {}), ...(allowedOrigins?.length ? { allowedOrigins } : {}),
-      sealOutput: true, enforceKeyEntropy: true,
+    const slotArgs = this.resolveDerivedSlotArgs(args, secretHandle, 'hmac'), signed = this.capabilityVault.hostHmacSign({ secretHandle, payload, alg, encoding, runId: this.capabilityVault.runId, ...slotArgs.sealArgs, sealOutput: true, enforceKeyEntropy: true })
+    const derivedHandle = signed.derivedHandle!, { exchangeId, ts } = this.recordDerivedCrypto({
+      method: 'HMAC_SIGN', pathAndQuery: `/crypto/hmac/${alg}`, derivedFromCapabilityId: signed.attestation.derivedFromCapabilityId, derivedHandle, alg: signed.attestation.alg,
+      artifactDigest: signed.attestation.signatureDigest, wireLiteral: signed.signature, bodyBytes: Buffer.byteLength(payload), bodySha256: signed.attestation.payloadDigest, nonce, reservedHandle: slotArgs.reservedHandle,
     })
-    const derivedHandle = signed.derivedHandle!
-    if (requestedSlot && effectiveHopId) this.sessionSealedHandles.add(`cap:hop_${effectiveHopId}:${requestedSlot}`)
-    this.sessionSealedHandles.add(derivedHandle)
-    const ts = this.nextHostTimestampMs()
-    const hostAttestation: HostCryptoAttestation = {
-      derivedFromCapabilityId: signed.attestation.derivedFromCapabilityId,
-      derivedCapabilityId: derivedHandle,
-      alg: signed.attestation.alg,
-      artifactDigest: signed.attestation.signatureDigest,
-      timestampMs: ts,
-    }
-    this.jwtDerivations.set(derivedHandle, hostAttestation)
-    this.hmacDerivations.set(signed.signature, hostAttestation)
-    const opaqueHandleDigest = createHash('sha256').update(`${this.compositeSigningKey}:${derivedHandle}`).digest('hex')
-
-    const record = this.transcript.record({
-      op: 'crypto', startedAt: ts, durationMs: 0,
-      request: {
-        origin: this.options.targetOrigins?.[0] ?? '', method: 'HMAC_SIGN', pathAndQuery: `/crypto/hmac/${alg}`,
-        headers: {}, bodyBytes: Buffer.byteLength(payload), bodySha256: signed.attestation.payloadDigest,
-        personaHandle: null, sessionRole: 'probe', actorRoleLabel: null,
-        derivedFromCapabilityId: signed.attestation.derivedFromCapabilityId, nonce,
-      },
-      artifact: {
-        kind: 'crypto', derivedFromCapabilityId: signed.attestation.derivedFromCapabilityId,
-        derivedCapabilityId: derivedHandle, alg: signed.attestation.alg, artifactDigest: opaqueHandleDigest,
-      },
-    })
-    const prov = this.getOrCreateProvenance(record.exchangeId, ts)
-    prov.emittedCapabilities.add(derivedHandle)
-    prov.cryptoAttestations.push(hostAttestation)
-    prov.observedResponseDigests.add(signed.attestation.signatureDigest)
-    prov.cleanSession = true
-
     const { sourceSecretDigest: _omitSrc, signatureDigest: _omitSig, ...publicAtt } = signed.attestation
-    return this.scrubRecord({
-      exchangeId: record.exchangeId,
-      derivedHandle,
-      handle: derivedHandle,
-      attestation: { ...publicAtt, derivedCapabilityId: derivedHandle, timestampMs: ts },
+    return this.scrubRecord({ exchangeId, derivedHandle, handle: derivedHandle, attestation: { ...publicAtt, derivedCapabilityId: derivedHandle, timestampMs: ts } })
+  }
+
+  /** `crypto.hash`: digest a sealed capability host-side (fail-closed on redaction placeholders/literals/unknown handles), seal it, and attest it exactly like `crypto.hmacSign`. */ private handleCryptoHash(args: Record<string, unknown>, nonce: string): unknown {
+    const rawHandle = args.inputHandle ?? args.handle ?? args.secretHandle, inputHandle = typeof rawHandle === 'string' ? rawHandle.trim() : '', alg = (typeof args.alg === 'string' ? args.alg.trim().toLowerCase() : 'sha256') as HostHashAlg, encoding = (typeof args.encoding === 'string' ? args.encoding.trim().toLowerCase() : 'hex') as HostHmacEncoding
+    if ((args.prefix !== undefined && typeof args.prefix !== 'string') || (args.suffix !== undefined && typeof args.suffix !== 'string')) throw new Error('crypto.hash prefix/suffix must be strings.'); const affixes = { ...(typeof args.prefix === 'string' ? { prefix: args.prefix } : {}), ...(typeof args.suffix === 'string' ? { suffix: args.suffix } : {}) }
+    // R2-C-4: Charge the run-scoped seal budget only for live sealed inputs (rejected placeholders/literals/unknown handles fail closed without burning budget).
+    if (this.capabilityVault.hasActive(inputHandle)) consumeRunSealBudget(this.options.runId, undefined, { maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun })
+    const slotArgs = this.resolveDerivedSlotArgs(args, inputHandle, 'hash'), derived = hostHashDerive({ inputHandle, alg, encoding, ...affixes, runId: this.capabilityVault.runId, ...slotArgs.sealArgs }, this.capabilityVault)
+    const { derivedHandle, attestation: att } = derived, { exchangeId, ts } = this.recordDerivedCrypto({
+      method: 'HASH', pathAndQuery: `/crypto/hash/${att.alg}`, derivedFromCapabilityId: att.derivedFromCapabilityId, derivedHandle, alg: att.alg,
+      artifactDigest: att.digestSha256, wireLiteral: derived.digest, bodyBytes: 0, bodySha256: att.affixDigest, nonce, reservedHandle: slotArgs.reservedHandle,
     })
+    const out = this.scrubRecord({ exchangeId, attestationId: exchangeId, handle: derivedHandle, derivedHandle, alg: att.alg, encoding: att.encoding, derivedFromCapabilityId: att.derivedFromCapabilityId, attestation: { derivedFromCapabilityId: att.derivedFromCapabilityId, derivedCapabilityId: derivedHandle, alg: att.alg, encoding: att.encoding, runId: att.runId, timestampMs: ts } })
+    return { ...out, digest: derived.digest } // one-way digest returned verbatim (also sealed, so echoes elsewhere stay redacted); the cap:... handle is the custody-preserving carrier
+  }
+
+  /** Shared hop/slot/ttl/origin seal args for sealed crypto derivations (hmac/hash); callers charge the seal budget. */ private resolveDerivedSlotArgs(args: Record<string, unknown>, sourceHandle: string, slotPrefix: string): { sealArgs: { hopReceiptId?: string; slot: string; ttlMs?: number | null; allowedOrigins?: string[] }; reservedHandle: string | null } {
+    const ttlMs = args.ttlMs === null ? null : typeof args.ttlMs === 'number' ? args.ttlMs : undefined, allowedOrigins = Array.isArray(args.allowedOrigins) ? args.allowedOrigins.filter((v): v is string => typeof v === 'string' && v.trim().length > 0) : undefined
+    const requestedHopId = typeof args.hopReceiptId === 'string' && args.hopReceiptId.trim() ? args.hopReceiptId.trim() : undefined, requestedSlot = typeof args.slot === 'string' && args.slot.trim() ? args.slot.trim() : undefined
+    const effectiveHopId = requestedHopId ?? this.capabilityVault.getMeta(sourceHandle)?.hopReceiptId, slot = requestedSlot && effectiveHopId ? this.resolveImmutableSlot(effectiveHopId, requestedSlot) : (requestedSlot ?? `${slotPrefix}_${randomBytes(6).toString('hex')}`)
+    return { sealArgs: { ...(requestedHopId ? { hopReceiptId: requestedHopId } : {}), slot, ...(ttlMs !== undefined ? { ttlMs } : {}), ...(allowedOrigins?.length ? { allowedOrigins } : {}) }, reservedHandle: requestedSlot && effectiveHopId ? `cap:hop_${effectiveHopId}:${requestedSlot}` : null }
+  }
+
+  /** Shared host bookkeeping for sealed crypto derivations: attestation maps (handle + wire literal), signed transcript record, and provenance. */ private recordDerivedCrypto(i: { method: string; pathAndQuery: string; derivedFromCapabilityId: string; derivedHandle: string; alg: string; artifactDigest: string; wireLiteral: string; bodyBytes: number; bodySha256: string; nonce: string; reservedHandle: string | null }): { exchangeId: string; ts: number } {
+    if (i.reservedHandle) this.sessionSealedHandles.add(i.reservedHandle); this.sessionSealedHandles.add(i.derivedHandle)
+    const ts = this.nextHostTimestampMs(), hostAttestation: HostCryptoAttestation = { derivedFromCapabilityId: i.derivedFromCapabilityId, derivedCapabilityId: i.derivedHandle, alg: i.alg, artifactDigest: i.artifactDigest, timestampMs: ts }
+    this.jwtDerivations.set(i.derivedHandle, hostAttestation); this.hmacDerivations.set(i.wireLiteral, hostAttestation)
+    const opaqueHandleDigest = createHash('sha256').update(`${this.compositeSigningKey}:${i.derivedHandle}`).digest('hex'), record = this.transcript.record({ op: 'crypto', startedAt: ts, durationMs: 0,
+      request: { origin: this.options.targetOrigins?.[0] ?? '', method: i.method, pathAndQuery: i.pathAndQuery, headers: {}, bodyBytes: i.bodyBytes, bodySha256: i.bodySha256, personaHandle: null, sessionRole: 'probe', actorRoleLabel: null, derivedFromCapabilityId: i.derivedFromCapabilityId, nonce: i.nonce },
+      artifact: { kind: 'crypto', derivedFromCapabilityId: i.derivedFromCapabilityId, derivedCapabilityId: i.derivedHandle, alg: i.alg, artifactDigest: opaqueHandleDigest },
+    })
+    const prov = this.getOrCreateProvenance(record.exchangeId, ts); prov.emittedCapabilities.add(i.derivedHandle); prov.cryptoAttestations.push(hostAttestation); prov.observedResponseDigests.add(i.artifactDigest); prov.cleanSession = true
+    return { exchangeId: record.exchangeId, ts }
   }
 
   private handleCryptoJwtSign(args: Record<string, unknown>, nonce: string): unknown {
