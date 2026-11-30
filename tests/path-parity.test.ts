@@ -1531,6 +1531,31 @@ test('parity corpus: R3-05 Neon tenant-slug alias + dual-pivot bypass FP cases a
   }
 })
 
+/** R4-H-5/R4-H-6 role-mint protected-effect cases: [id, expected confirmed]; FPs must reject via the role-mint guard (not an unrelated gate). */
+const ROLE_MUTATION_PROTECTED_EFFECT_CASES: ReadonlyArray<readonly [string, boolean]> = [
+  ['role-mutation-self-me-readback-fp', false],
+  ['role-mutation-protected-effect-tp', true],
+  ['role-mutation-protected-no-control-fp', false],
+  ['role-mutation-minted-cap-me-only-fp', false],
+  ['role-mutation-encoded-me-and-docs-fp', false],
+  ['role-mutation-anon-control-spoof-fp', false],
+  ['role-mutation-different-actor-readback-fp', false],
+]
+
+test('parity corpus: R4-H-5/R4-H-6 role-mutation protected-effect cases are present with pinned verdicts and rejection reason', () => {
+  const byId = new Map(loadCorpus().map(c => [c.id, c]))
+  for (const [id, confirmed] of ROLE_MUTATION_PROTECTED_EFFECT_CASES) {
+    const c = byId.get(id)
+    assert.ok(c?.paths.composite, `${id} must be a composite parity corpus case`)
+    assert.equal(c.expected.confirmed, confirmed, `${id} expected verdict`)
+    assert.equal(c.side, confirmed ? 'tp' : 'fp', `${id} side`)
+    const { receipt, transcript, options } = buildCompositeFixture(c, 'http://127.0.0.1:4300')
+    const res = verifyCompositeReceipt(receipt, transcript, options)
+    assert.equal(res.confirmed, confirmed, `${id}: ${res.reason}`)
+    if (!confirmed) assert.ok(res.reason.includes('role_mutation_requires_protected_effect'), `${id} must reject via role_mutation_requires_protected_effect (got: ${res.reason})`)
+  }
+})
+
 // ============================================================================
 // 5a. Entry point 6: agent-script single-hop receipt via the production envelope (R3-05 Classes A/B/C)
 // ============================================================================

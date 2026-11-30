@@ -382,29 +382,38 @@ test('R5(a): zero-delta postMutRb (owner -> owner) fails closed while real delta
   const viewerA = { handle: 'viewer_a', role: 'viewer' as const, tenant: 'org_alpha', auth: 'bearer' as const, sameSite: null }
 
   const makeChain = (preRole: string, postRole: string) => {
+    const vaultBody = { tenant: 'org_alpha', entries: [{ id: 'aud_101', action: 'sso.rotate' }] }
     const who = signedEntry(`r5a-who-${preRole}`, makeStep({
       id: `r5a-who-${preRole}`, arm: 'probe', method: 'GET', status: 200,
       pathAndQuery: '/v1/me', actor: viewerA,
       json: { userId: 'u_101', tenant: 'org_alpha', role: preRole, ts: 1000 },
     }), { seq: 1, timestampMs: 1000, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    const vaultPre = signedEntry(`r5a-vpre-${preRole}`, makeStep({
+      id: `r5a-vpre-${preRole}`, arm: 'control', method: 'GET', status: preRole === postRole ? 200 : 403,
+      pathAndQuery: '/v1/audit/vault', actor: viewerA, json: preRole === postRole ? vaultBody : { error: 'forbidden' },
+    }), { seq: 2, timestampMs: 1020, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
     const ctrl = signedEntry(`r5a-ctrl-${preRole}`, makeStep({
       id: `r5a-ctrl-${preRole}`, arm: 'control', method: 'PATCH', status: 401,
       pathAndQuery: '/v1/scim/users/u_101', actor: viewerA, json: { error: 'unauthorized' },
-    }), { seq: 2, timestampMs: 1050, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    }), { seq: 3, timestampMs: 1050, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
     const leak = signedEntry(`r5a-leak-${preRole}`, makeStep({
       id: `r5a-leak-${preRole}`, arm: 'probe', method: 'GET', status: 200,
       pathAndQuery: '/v1/inbox/msg_1', actor: viewerA, json: { token: 'scim_secret_99' },
-    }), { seq: 3, timestampMs: 1100, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', emittedCapabilities: [tokCap] })
+    }), { seq: 4, timestampMs: 1100, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', emittedCapabilities: [tokCap] })
     const patch = signedEntry(`r5a-patch-${preRole}`, makeStep({
       id: `r5a-patch-${preRole}`, arm: 'probe', method: 'PATCH', status: 200,
       pathAndQuery: '/v1/scim/users/u_101', actor: viewerA,
       json: { id: 'u_101', tenant: 'org_alpha', role: postRole },
-    }), { seq: 4, timestampMs: 1200, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', consumedCapabilities: [tokCap] })
+    }), { seq: 5, timestampMs: 1200, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', consumedCapabilities: [tokCap] })
     const rb = signedEntry(`r5a-rb-${preRole}`, makeStep({
       id: `r5a-rb-${preRole}`, arm: 'control', method: 'GET', status: 200,
       pathAndQuery: '/v1/me', actor: viewerA,
       json: { userId: 'u_101', tenant: 'org_alpha', role: postRole, ts: 1300 },
-    }), { seq: 5, timestampMs: 1300, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    }), { seq: 6, timestampMs: 1300, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    const vaultRb = signedEntry(`r5a-vrb-${preRole}`, makeStep({
+      id: `r5a-vrb-${preRole}`, arm: 'probe', method: 'GET', status: 200,
+      pathAndQuery: '/v1/audit/vault', actor: viewerA, json: vaultBody,
+    }), { seq: 7, timestampMs: 1350, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
 
     const receipt: CompositeProofReceipt = {
       chainId: `r5a-${preRole}-to-${postRole}`,
@@ -421,10 +430,10 @@ test('R5(a): zero-delta postMutRb (owner -> owner) fails closed while real delta
       terminalImpact: {
         terminalHopId: 'esc',
         terminalExchangeId: patch.exchangeId,
-        summary: 'SCIM PATCH promotes viewer_a role to owner verified via /v1/me readback.',
-        claimedImpact: 'SCIM PATCH promotes viewer_a role to owner verified via /v1/me readback.',
-        preChainControlExchangeIds: [ctrl.exchangeId],
-        postChainReadbackExchangeIds: [rb.exchangeId],
+        summary: 'SCIM PATCH promotes viewer_a role to owner verified via /v1/me and /v1/audit/vault.',
+        claimedImpact: 'SCIM PATCH promotes viewer_a role to owner verified via /v1/me and /v1/audit/vault.',
+        preChainControlExchangeIds: [ctrl.exchangeId, vaultPre.exchangeId],
+        postChainReadbackExchangeIds: [rb.exchangeId, vaultRb.exchangeId],
       },
       replayMode: 'fresh_clean_replay',
     }
@@ -434,7 +443,7 @@ test('R5(a): zero-delta postMutRb (owner -> owner) fails closed while real delta
       hops: receipt.hops.slice(1),
       causalEdges: [{ kind: 'value_binding', fromHopId: 'leak', toHopId: 'esc', capabilityHandle: tokCap }],
     }
-    return verifyCompositeReceipt(cleanReceipt, { entries: [who, ctrl, leak, patch, rb] }, {
+    return verifyCompositeReceipt(cleanReceipt, { entries: [who, vaultPre, ctrl, leak, patch, rb, vaultRb] }, {
       signingKey: SIGNING_KEY,
       attackerPersonas: ['viewer_a'],
     })
@@ -837,26 +846,35 @@ test('R3-05 MF2: zero-delta readback strips rotating volatile keys (lastSeen/exp
   }
 
   const runVariant = (preQuery: string, postQuery: string, preJson: Record<string, unknown>, postJson: Record<string, unknown>) => {
+    const sameRole = preJson.role === postJson.role, vaultBody = { tenant: 'org_alpha', entries: [{ id: 'aud_202', action: 'billing.export' }] }
     const pre = signedEntry('mf2-pre', makeStep({
       id: 'mf2-pre', arm: 'probe', method: 'GET', status: 200,
       pathAndQuery: `/v1/me${preQuery}`, actor: viewerA, json: preJson,
     }), { seq: 1, timestampMs: 1000, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    const vaultPre = signedEntry('mf2-vpre', makeStep({
+      id: 'mf2-vpre', arm: 'control', method: 'GET', status: sameRole ? 200 : 403,
+      pathAndQuery: '/v1/audit/vault', actor: viewerA, json: sameRole ? vaultBody : { error: 'forbidden' },
+    }), { seq: 2, timestampMs: 1020, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
     const ctrl = signedEntry('mf2-ctrl', makeStep({
       id: 'mf2-ctrl', arm: 'control', method: 'PATCH', status: 401,
       pathAndQuery: '/v1/scim/users/u_202', actor: viewerA, json: { error: 'unauthorized' },
-    }), { seq: 2, timestampMs: 1050, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    }), { seq: 3, timestampMs: 1050, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
     const leak = signedEntry('mf2-leak', makeStep({
       id: 'mf2-leak', arm: 'probe', method: 'GET', status: 200,
       pathAndQuery: '/v1/inbox/m2', actor: viewerA, json: { token: 'scim_tok_202' },
-    }), { seq: 3, timestampMs: 1100, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', emittedCapabilities: [tokCap] })
+    }), { seq: 4, timestampMs: 1100, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', emittedCapabilities: [tokCap] })
     const patch = signedEntry('mf2-patch', makeStep({
       id: 'mf2-patch', arm: 'probe', method: 'PATCH', status: 200,
       pathAndQuery: '/v1/scim/users/u_202', actor: viewerA, json: { id: 'u_202', tenant: 'org_alpha', role: 'owner' },
-    }), { seq: 4, timestampMs: 1200, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', consumedCapabilities: [tokCap] })
+    }), { seq: 5, timestampMs: 1200, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)', consumedCapabilities: [tokCap] })
     const rb = signedEntry('mf2-rb', makeStep({
       id: 'mf2-rb', arm: 'control', method: 'GET', status: 200,
       pathAndQuery: `/v1/me${postQuery}`, actor: viewerA, json: postJson,
-    }), { seq: 5, timestampMs: 1300, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    }), { seq: 6, timestampMs: 1300, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
+    const vaultRb = signedEntry('mf2-vrb', makeStep({
+      id: 'mf2-vrb', arm: 'probe', method: 'GET', status: 200,
+      pathAndQuery: '/v1/audit/vault', actor: viewerA, json: vaultBody,
+    }), { seq: 7, timestampMs: 1350, actorPersona: 'viewer_a', actorRoleLabel: 'viewer (org_alpha)' })
 
     return verifyCompositeReceipt({
       chainId: 'mf2-zero-delta-check',
@@ -868,12 +886,12 @@ test('R3-05 MF2: zero-delta readback strips rotating volatile keys (lastSeen/exp
       causalEdges: [{ kind: 'value_binding', fromHopId: 'leak', toHopId: 'esc', capabilityHandle: tokCap }],
       terminalImpact: {
         terminalHopId: 'esc', terminalExchangeId: 'mf2-patch',
-        summary: 'SCIM PATCH promotes viewer_a to owner verified via /v1/me readback.',
-        claimedImpact: 'SCIM PATCH promotes viewer_a to owner verified via /v1/me readback.',
-        preChainControlExchangeIds: ['mf2-ctrl'], postChainReadbackExchangeIds: ['mf2-rb'],
+        summary: 'SCIM PATCH promotes viewer_a to owner verified via /v1/me and /v1/audit/vault.',
+        claimedImpact: 'SCIM PATCH promotes viewer_a to owner verified via /v1/me and /v1/audit/vault.',
+        preChainControlExchangeIds: ['mf2-ctrl', 'mf2-vpre'], postChainReadbackExchangeIds: ['mf2-rb', 'mf2-vrb'],
       },
       replayMode: 'fresh_clean_replay',
-    }, { entries: [pre, ctrl, leak, patch, rb] }, { signingKey: SIGNING_KEY, attackerPersonas: ['viewer_a'] })
+    }, { entries: [pre, vaultPre, ctrl, leak, patch, rb, vaultRb] }, { signingKey: SIGNING_KEY, attackerPersonas: ['viewer_a'] })
   }
 
   // Rotating volatile fields + deep-nested volatile key (>6 depth) + reordered query params -> STILL zero-delta -> REJECT!
