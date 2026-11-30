@@ -81,7 +81,7 @@ import {
   type ExecCoordinatorTask,
   type ExecCoreServices,
 } from '../exec-exchange.ts'
-import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, evaluateGreyBoxEarlyExitGuard, filterBolaQueueForCollectionDiscovery, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
+import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, collectAndPersistGreyBoxBehavioralDossier, evaluateGreyBoxEarlyExitGuard, filterBolaQueueForCollectionDiscovery, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
 import {
   MAX_CHECKPOINT_BRIEF_BYTES,
   type VerifiedHopReceiptEvent,
@@ -3968,7 +3968,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       if (profiles.length && freshRun.capabilityTier > 0 && approvedAssets.length > 0) {
         try {
           const personasPub = sortPersonasLowPrivFirst(structuredPersonasFromGrant(grant))
-          const graphCatalog = this.host.endpointGraphCatalog(freshRun.id); const gbCtx = buildGreyBoxThreatModelContext({ sourceMounted: mountedRepos.length > 0, capabilityTier: freshRun.capabilityTier, profilesCount: profiles.length, approvedOrigins: [...approvedOrigins], specs, endpoints: this.storage.listEndpoints(freshRun.id, { limit: 250 }), endpointParams: graphCatalog.endpointParams, apiDependencies: graphCatalog.apiDependencies, personas: personasPub })
+          const graphCatalog = this.host.endpointGraphCatalog(freshRun.id); const tmEndpoints = this.storage.listEndpoints(freshRun.id, { limit: 250 }); const behavioralDossier = await collectAndPersistGreyBoxBehavioralDossier({ sourceMounted: mountedRepos.length > 0, capabilityTier: freshRun.capabilityTier, noLlm: profiles.length === 0, approvedOrigins: [...approvedOrigins], specs, endpoints: tmEndpoints, personas: personasPub, broker: this.broker, grant, signal: task.controller.signal, runId: freshRun.id, assignmentId: claimed.id, scopeRevision: freshRun.scopeRevision, secrets, storage: this.storage, run: freshRun, anchorWorker: claimed }); const gbCtx = buildGreyBoxThreatModelContext({ sourceMounted: mountedRepos.length > 0, capabilityTier: freshRun.capabilityTier, profilesCount: profiles.length, approvedOrigins: [...approvedOrigins], specs, endpoints: tmEndpoints, endpointParams: graphCatalog.endpointParams, apiDependencies: graphCatalog.apiDependencies, personas: personasPub, behavioralDossier })
           const answer = await agentTurn({
             directory: this.storage.directory,
             sessionId: `tm-${freshRun.id}-${freshRun.goalRevision}-${freshRun.scopeRevision}`,

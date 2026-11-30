@@ -6,6 +6,13 @@
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { extractDeclaredOperations, parseDeclaredChainHops, type WorldGraphDeclaredOperation, type WorldGraphSpecInput } from '../../discovery/graph/world-graph.ts'
+import {
+  BEHAV_DOSSIER_PROMPT_MAX_BYTES,
+  collectGreyBoxBehavioralDossier,
+  compactBehavioralDossierForPrompt,
+  type BehavioralDossierInput,
+  type GreyBoxBehavioralDossier,
+} from '../../discovery/providers/greybox-behavioral-dossier.ts'
 import { derivePersonaTenancy, isMultiTenantTenancy, type LlmPlannerStepProposal, type PersonaTenancy, type PersonaTenancyInput } from '../../llm-planner.ts'
 import { classifyPersonaMetadata, type PersonaPrivilegeClassification } from '../../persona-privilege.ts'
 import { summarizeKovoVerifyOutcome, type KovoVerifyToolResult } from '../../runtime/agent/agent-prompts.ts'
@@ -56,14 +63,47 @@ export function isStructuredMultiHopStep(step: StructuredMultiHopStepFields): bo
 }
 
 /**
+ * Phase-0 pre-Round-0 Grey-Box behavioral recon orchestrator: runs `collectGreyBoxBehavioralDossier`
+ * only when `!sourceMounted && capabilityTier > 0 && !noLlm`, compacts to <= 6 KB, persists as a
+ * non-secret `greybox_behavioral_dossier` run fact (so WorldGraph picks it up on Round 1+), and
+ * returns the compact dossier for Round-0 threat-model synthesis. Never emits findings directly.
+ */
+export async function collectAndPersistGreyBoxBehavioralDossier(
+  input: BehavioralDossierInput & { storage: Store; run: Run; anchorWorker: Assignment },
+): Promise<GreyBoxBehavioralDossier | null> {
+  if (input.sourceMounted || input.capabilityTier <= 0 || input.noLlm) return null
+  const raw = await collectGreyBoxBehavioralDossier(input)
+  if (!raw) return null
+  const compact = compactBehavioralDossierForPrompt(raw, BEHAV_DOSSIER_PROMPT_MAX_BYTES)
+  const defaultOrigin = input.approvedOrigins[0] ?? input.run.candidates[0]?.origin ?? ''
+  if (defaultOrigin) {
+    const elicitedCount = compact.routes.filter(r => Boolean(r.elicitedError)).length
+    const summary = `Grey-box Stage-1 behavioral dossier (${compact.probesExecuted} probes): ${compact.anomalies.length} anomalies, ${compact.producerConsumerLinks.length} producer->consumer links, ${elicitedCount} elicited schemas, ${compact.graphql.length} graphql.`
+    try {
+      input.storage.addFact(input.run, input.anchorWorker, {
+        kind: 'note',
+        origin: defaultOrigin,
+        summary: summary.slice(0, 580),
+        sourceOrigins: [...input.approvedOrigins],
+        data: { subkind: 'greybox_behavioral_dossier', producer: 'phase0_behavioral_dossier', dossier: compact },
+      })
+    } catch {
+      // Advisory persistence failure must never block Round-0 threat-model synthesis
+    }
+  }
+  return compact
+}
+
+/**
  * Grey-box Round-0 threat-model synthesis input: strictly LLM-only (`!sourceMounted && capabilityTier > 0 && profilesCount > 0`).
  * Projects a compact schema-only OpenAPI operation catalog across all approved origins + persona tenancy/profiles
- * + Phase-0 endpointParams/apiDependencies instead of raw truncated spec blobs.
+ * + Phase-0 endpointParams/apiDependencies + optional compact <= 6 KB Stage-1 behavioral dossier.
  */
 export function buildGreyBoxThreatModelContext(input: {
   sourceMounted: boolean; capabilityTier: number; profilesCount: number; approvedOrigins: readonly string[]
   specs: readonly WorldGraphSpecInput[]; endpoints: readonly { origin: string; method: string; pathTemplate: string }[]
   endpointParams: readonly unknown[]; apiDependencies: readonly unknown[]; personas: readonly PersonaTenancyInput[]
+  behavioralDossier?: GreyBoxBehavioralDossier | null
 }): { specs: Array<{ name: string; kind: string; origin?: string | null; preview: string }>; personaTenancy: PersonaTenancy[]; observation: Record<string, unknown> } | null {
   if (input.sourceMounted || input.capabilityTier <= 0 || input.profilesCount <= 0) return null
   const normalizedParams = input.endpointParams.flatMap(raw => {
@@ -114,6 +154,12 @@ export function buildGreyBoxThreatModelContext(input: {
     personas: personaProfiles,
     maxEntries: 36,
   })
+  const compactDossier = input.behavioralDossier
+    ? compactBehavioralDossierForPrompt(input.behavioralDossier, BEHAV_DOSSIER_PROMPT_MAX_BYTES)
+    : null
+  const dossierDirective = compactDossier
+    ? 'Stage-1 live behavioralDossier attached (keys/statuses/headers only; never emit findings directly — every finding still requires full Mode-A kovo_verify fresh_clean_replay confirmation): prioritize observed behavioral anomalies (revoked_persona_2xx, public_cache_with_custom_header, dual_tenant_cross_org_diff, cross_tenant_or_unauth_2xx, redirect_3xx_location), elicited 400/403/422 required field/header contracts (elicitedError), GraphQL/SSE schemas, and cross-origin producerConsumerLinks when synthesizing multi-hop chains.'
+    : ''
   const observation: Record<string, unknown> = {
     kind: 'greybox_multihop_synthesis', approvedOrigins: [...input.approvedOrigins],
     operationsByOrigin: Object.fromEntries(countsByOrigin.entries()),
@@ -128,11 +174,13 @@ export function buildGreyBoxThreatModelContext(input: {
       uncoveredBySurface: coverage.uncoveredBySurface,
       availablePersonaTiers: coverage.availablePersonaTiers,
     } : {}),
+    ...(compactDossier ? { behavioralDossier: compactDossier } : {}),
     apiDependenciesCount: input.apiDependencies.length,
     directive: [
       'Grey-box multi-hop synthesis (no mounted source): synthesize 3-6 end-to-end 2-5 hop initialSteps with stepKind="multi_hop_chain", ordered chainHops=[{hop,origin,method,endpoint,role}], and terminalVulnClass. Connect discovery/leak/mint/webhook/stream/search/cache/export producers across ANY approved origins to privileged/cross-tenant/export/admin/mutating terminals (do NOT emit fixed 2-hop same-prefix pairs ending on intermediate stubs).',
       ...personaGuidanceParts,
       coverage.directive,
+      dossierDirective,
       'Workers should probe cheaply with request_http / request_http_batch first and call kovo_verify ONLY once they have a complete end-to-end chain verified in ONE cohesive ctx.chain(...).prove() / ctx.prove_composite script.',
     ].filter(Boolean).join(' '),
   }
