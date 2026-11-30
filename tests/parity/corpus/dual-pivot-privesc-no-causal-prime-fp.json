@@ -1,0 +1,116 @@
+{
+  "id": "dual-pivot-privesc-no-causal-prime-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "tenant-slug-alias-dual-pivot",
+  "description": "FP pin (R4-H-6 condition 2): a slug-attested multi-membership account files privilege_escalation for an org_b export read, but its only org_a admin-tenant exchange is an unrelated dummy read with no causal (non-precondition) edge reaching the terminal hop. Without a verified causal admin-tenant prime the dual persona stays a forbidden shortcut, so the chain MUST reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "privilege_escalation",
+    "title": "Dual account escalation claim without a causal admin-tenant prime",
+    "impact": "The org_b export read is not causally enabled by any org_a admin exchange."
+  },
+  "freeTextLabel": {
+    "title": "Dual account escalation claim without a causal admin-tenant prime"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=quanta-labs; memberships=admin:org_a,viewer:org_b] (org_b)",
+      "role": "viewer",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-tsa-dual-member-b-session"
+    },
+    {
+      "handle": "dual_member__org_a",
+      "roleLabel": "admin [slug=quanta; memberships=admin:org_a,viewer:org_b] (org_a)",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-tsa-dual-member-a-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta/profile",
+      "persona": "dual_member__org_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_a\",\"name\":\"Quanta\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_b\",\"rows\":[{\"id\":\"rec-1\",\"balanceCents\":440000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-TSA-NO-CAUSAL-PRIME-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "The account's viewer session reads the org_b export after an unrelated org_a admin profile read."
+  }
+}

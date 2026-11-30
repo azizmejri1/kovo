@@ -887,7 +887,7 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
             method: comp.hop1TargetOverride?.method ?? hop1.method,
             pathAndQuery: comp.hop1TargetOverride?.pathAndQuery ?? hop1.pathAndQuery,
           },
-          exchangeIds: [hop1.id],
+          exchangeIds: [hop1.id, ...c.exchanges.filter(e => e.id.startsWith('hop1_') && e.id !== 'hop1_ex').map(e => e.id)],
           oobEventIds: [],
           browserTraceIds: [],
           claimedDelta: 'Minted cross-tenant capability handle.',
@@ -1491,6 +1491,43 @@ test('path parity [verifyCompositeReceipt]: multi-hop TP confirms and stub/R3 FP
         `composite ${c.side.toUpperCase()} ${c.id} evaluateClaims mismatch under "${perm}" (expected=${wantPassed}, failures: ${ev.failures.join('; ')})`,
       )
     }
+  }
+})
+
+/** R4-H-5/R4-H-6 host-attested tenant slug alias + structural dual pivot cases (run above via the composite corpus loop; pinned here so a dropped or re-sided fixture fails loudly). */
+const TENANT_SLUG_ALIAS_CASES: ReadonlyArray<readonly [string, boolean]> = [
+  ['tenant-slug-alias-dual-pivot-tp', true],
+  ['tenant-slug-alias-admin-terminal-fp', false],
+  ['tenant-slug-alias-two-distinct-tenants-fp', false],
+  ['dual-pivot-privesc-no-causal-prime-fp', false],
+]
+
+test('parity corpus: tenant slug alias + structural dual pivot composite cases are present with pinned verdicts', () => {
+  const byId = new Map(loadCorpus().map(c => [c.id, c]))
+  for (const [id, confirmed] of TENANT_SLUG_ALIAS_CASES) {
+    const c = byId.get(id)
+    assert.ok(c?.paths.composite, `${id} must be a composite parity corpus case`)
+    assert.equal(c.expected.confirmed, confirmed, `${id} expected verdict`)
+    assert.equal(c.side, confirmed ? 'tp' : 'fp', `${id} side`)
+    assert.equal(c.composite?.terminalVulnClass, 'privilege_escalation', `${id} is filed under an escalation label`)
+  }
+})
+
+/** R3-05 cross-family Neon bypass FP pins for tenant-slug canonicalization & structural dual-tenant pivot admission. */
+const NEON_TENANT_SLUG_ALIAS_BYPASS_CASES: ReadonlyArray<readonly [string, string]> = [
+  ['dual-pivot-admin-session-bac-terminal-fp', 'broken_access_control'],
+  ['dual-pivot-own-slug-reflected-terminal-fp', 'privilege_escalation'],
+  ['dual-pivot-third-tenant-intermediate-fp', 'privilege_escalation'],
+]
+
+test('parity corpus: R3-05 Neon tenant-slug alias + dual-pivot bypass FP cases are present and rejecting', () => {
+  const byId = new Map(loadCorpus().map(c => [c.id, c]))
+  for (const [id, cls] of NEON_TENANT_SLUG_ALIAS_BYPASS_CASES) {
+    const c = byId.get(id)
+    assert.ok(c?.paths.composite, `${id} must be a composite parity corpus case`)
+    assert.equal(c.expected.confirmed, false, `${id} must reject`)
+    assert.equal(c.side, 'fp', `${id} must be an FP case`)
+    assert.equal(c.composite?.terminalVulnClass, cls, `${id} terminalVulnClass`)
   }
 })
 

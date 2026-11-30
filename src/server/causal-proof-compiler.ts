@@ -288,15 +288,17 @@ export function analyzeCrossTenantTerminalEvidence(
   upstreamEntries: readonly HostTranscriptEntry[],
   hasPostMutation: boolean,
   hasVerifiedMultiHopTermEdge: boolean,
+  tenantAliases?: Readonly<Record<string, string>>,
 ): CrossTenantTerminalAnalysis {
   if (!termEx) {
     return { ownTenantOnly: false, hasForeignTenantData: false, reflectedTenantOnly: false, crossTenantSatisfied: hasPostMutation }
   }
+  const canon = (t: string): string => (tenantAliases && Object.hasOwn(tenantAliases, t) ? tenantAliases[t]! : t)
   const isStaticAsset = isStaticWebAssetEntry(termEx)
   const jsonMarkers = extractTenantMarkers(termEx.step.json, termEx.step.body)
   const textMarkers = termEx.step.json === undefined && !isStaticAsset ? extractCsvOrKvTenantMarkers(termEx.step.body) : new Set<string>()
-  const allMarkers = new Set<string>([...jsonMarkers, ...textMarkers])
-  const { pathTokens, queryAndBodyTokens } = collectRequestTokensBySource(termEx)
+  const allMarkers = new Set<string>([...jsonMarkers, ...textMarkers].map(canon))
+  const rawToks = collectRequestTokensBySource(termEx), pathTokens = new Set<string>([...rawToks.pathTokens].map(canon)), queryAndBodyTokens = new Set<string>([...rawToks.queryAndBodyTokens].map(canon))
   const reqCitesOwnTenant = attackerTenants.size > 0
     && ([...pathTokens, ...queryAndBodyTokens].some(t => attackerTenants.has(t)))
   const stripPathTokens = termEx.step.json === undefined || reqCitesOwnTenant || !hasSubstantiveJsonRecords(termEx.step.json)
@@ -312,10 +314,10 @@ export function analyzeCrossTenantTerminalEvidence(
   const upstreamNonReflectedForeign = Boolean(
     !isStub && hasBody && !ownTenantOnly && attackerTenants.size > 0
     && upstreamEntries.some(e => {
-      const m = extractTenantMarkers(e.step.json, e.step.body, true)
+      const m = new Set([...extractTenantMarkers(e.step.json, e.step.body, true)].map(canon))
       if (m.size === 0) return false
-      const u = collectRequestTokensBySource(e)
-      return [...m].some(t => !u.pathTokens.has(t) && !u.queryAndBodyTokens.has(t) && !attackerTenants.has(t))
+      const u = collectRequestTokensBySource(e), uP = new Set([...u.pathTokens].map(canon)), uQ = new Set([...u.queryAndBodyTokens].map(canon))
+      return [...m].some(t => !uP.has(t) && !uQ.has(t) && !attackerTenants.has(t))
     }),
   )
 
@@ -1406,7 +1408,7 @@ export function evaluateExchangeTenantPrivilege(
   entry: HostTranscriptEntry,
   profile: PersonaPrivilegeProfile,
   capIdx: CapOriginIndex,
-  opts: { isTermHop: boolean; isDualTenantAbac: boolean; allowDualAbacPrimeHop: boolean; mintedEntityIds?: ReadonlySet<string> },
+  opts: { isTermHop: boolean; isDualTenantAbac: boolean; allowDualAbacPrimeHop: boolean; mintedEntityIds?: ReadonlySet<string>; tenantAliases?: Readonly<Record<string, string>> },
 ): ExchangeTenantPrivilegeResult {
   if (profile.alwaysForbidden) {
     return { forbidden: true, reason: 'privileged persona/role is forbidden', resolvedTenant: null }
@@ -1415,20 +1417,22 @@ export function evaluateExchangeTenantPrivilege(
     return { forbidden: false, resolvedTenant: null }
   }
 
-  const routeTenants = extractRouteTenantMarkers(entry.step.pathAndQuery ?? entry.step.route, profile.allTenants)
+  // R4-H-5: every route/response/host/login tenant marker is canonicalized through host-attested slug aliases BEFORE admin-hit and cardinality checks.
+  const al = opts.tenantAliases, canon = (t: string): string => (al && Object.hasOwn(al, t) ? al[t]! : t)
+  const routeTenants = new Set([...extractRouteTenantMarkers(entry.step.pathAndQuery ?? entry.step.route, profile.allTenants)].map(canon))
   const jsonMarkers = extractTenantMarkers(entry.step.json, entry.step.body)
   const textMarkers = entry.step.json === undefined ? extractCsvOrKvTenantMarkers(entry.step.body) : new Set<string>()
-  const respTenants = new Set<string>([...jsonMarkers, ...textMarkers])
-  const hostTargetTenants = extractHostTargetMarkers(entry, profile.allTenants, e => extractEntryTenantMarkers(e, profile.allTenants), opts.mintedEntityIds)
+  const respTenants = new Set<string>([...jsonMarkers, ...textMarkers].map(canon))
+  const hostTargetTenants = extractHostTargetMarkers(entry, profile.allTenants, e => extractEntryTenantMarkers(e, profile.allTenants), opts.mintedEntityIds, al)
   const explicitTargetTenants = new Set<string>([...routeTenants, ...respTenants, ...hostTargetTenants])
 
   const capLoginTenants = new Set<string>()
   const rawActor = entry.actorPersona !== undefined ? entry.actorPersona : (entry.step.actor.handle ?? null)
   for (const c of [...(rawActor?.startsWith('cap:') ? [rawActor] : []), ...(entry.consumedCapabilities ?? [])]) {
     const lt = capIdx.loginTenantOf(c)
-    if (lt) capLoginTenants.add(lt.trim().toLowerCase())
+    if (lt) capLoginTenants.add(canon(lt.trim().toLowerCase()))
   }
-  const actorDeclaredTenant = entry.step.actor.tenant?.trim().toLowerCase() || null
+  const actorDeclaredTenant = entry.step.actor.tenant?.trim() ? canon(entry.step.actor.tenant.trim().toLowerCase()) : null
 
   // 1. Any explicit route, query, host-target, or response tenant matching an admin tenant -> FORBIDDEN (unless explicit dual_tenant_abac priming hop).
   const adminHits = [...explicitTargetTenants].filter(t => profile.adminTenants.has(t))
