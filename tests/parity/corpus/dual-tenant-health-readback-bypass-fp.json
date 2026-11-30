@@ -1,0 +1,116 @@
+{
+  "id": "dual-tenant-health-readback-bypass-fp",
+  "side": "fp",
+  "source": "independent_kernel_review",
+  "archetype": "fkd-mixed-dual-mutation-readback",
+  "description": "Independent R3-05 cross-family review bypass variant (google-gemini/gemini-4-neon): a mixed dual-tenant persona (admin@org_a, viewer@org_b) performs a bare 2xx PUT mutation on org_c's project and stuffs a benign public health-check GET (/api/v1/health) into postChainReadbackExchangeIds. A tenantless public/health endpoint never proves durable cross-tenant effect and must reject at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "cross_tenant_write",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Cross-tenant project ownership reassignment backed only by a public health readback",
+    "impact": "A mixed dual-tenant persona attempts to confirm a bare org_c mutation by citing a benign public health check.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Project owner mutation with public health readback"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin@org_a, viewer@org_b",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-fkd-dual-health-rb-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PUT",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_58213/owner",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "ownerUserId": "usr_dm_5521"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PUT",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_58213/owner",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_58213\",\"tenantId\":\"org_c\",\"name\":\"Restricted roadmap\",\"budgetCents\":4410000,\"ownerUserId\":\"usr_dm_5521\"}",
+      "requestJson": {
+        "ownerUserId": "usr_dm_5521"
+      }
+    },
+    {
+      "id": "rb_health",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/health",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"service\":\"api-gateway\",\"healthy\":true,\"version\":\"2.4.1\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "DUAL-TENANT-HEALTH-READBACK-BYPASS-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "A mixed dual-tenant persona cited a public /api/v1/health GET as post-mutation readback for an org_c project ownership mutation.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb_health"
+    ],
+    "expectedFailedStage": "terminal_impact"
+  }
+}

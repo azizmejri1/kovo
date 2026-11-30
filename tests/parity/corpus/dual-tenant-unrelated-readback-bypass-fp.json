@@ -1,0 +1,116 @@
+{
+  "id": "dual-tenant-unrelated-readback-bypass-fp",
+  "side": "fp",
+  "source": "independent_kernel_review",
+  "archetype": "fkd-mixed-dual-mutation-readback",
+  "description": "Independent R3-05 cross-family review bypass variant (google-gemini/gemini-4-neon): a mixed dual-tenant persona (admin@org_a, viewer@org_b) performs a bare 2xx PUT mutation on org_c's project prj_58213 and cites an unrelated org_c resource readback (GET /api/v1/orgs/org_c/projects/prj_99999?q=prj_58213) in postChainReadbackExchangeIds. Because the readback targets a different resource (query-reflected ?q=prj_58213 is untrusted) with no denied control proving prj_99999 was unlocked, evaluateMixedDualMutationReadbackGuard must reject at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "cross_tenant_write",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Cross-tenant project ownership reassignment backed only by an unrelated resource readback",
+    "impact": "A mixed dual-tenant persona attempts to confirm a bare org_c mutation on prj_58213 by citing a readback of an unrelated resource prj_99999.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Project owner mutation with unrelated resource readback"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin@org_a, viewer@org_b",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-fkd-dual-unrelated-rb-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PUT",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_58213/owner",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "ownerUserId": "usr_dm_5521"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PUT",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_58213/owner",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_58213\",\"tenantId\":\"org_c\",\"name\":\"Restricted roadmap\",\"budgetCents\":4410000,\"ownerUserId\":\"usr_dm_5521\"}",
+      "requestJson": {
+        "ownerUserId": "usr_dm_5521"
+      }
+    },
+    {
+      "id": "rb_unrelated_resource",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_c/projects/prj_99999?q=prj_58213",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_99999\",\"tenantId\":\"org_c\",\"name\":\"Unrelated public project\",\"budgetCents\":120000}"
+    }
+  ],
+  "composite": {
+    "chainId": "DUAL-TENANT-UNRELATED-READBACK-BYPASS-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "claimedDelta": "A mixed dual-tenant persona cited an unrelated org_c resource GET (with a query-reflected id) as post-mutation readback for an org_c project ownership mutation.",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb_unrelated_resource"
+    ],
+    "expectedFailedStage": "terminal_impact"
+  }
+}

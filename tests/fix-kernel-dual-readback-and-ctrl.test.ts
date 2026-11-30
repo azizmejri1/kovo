@@ -249,3 +249,145 @@ test('@kernel matchesBoundTerminalControl ephemeral query binding: accepts minte
   assert.equal(matchesBoundTerminalControl(ctl(own), ownRef, ctx([ownRef])), false)
   assert.equal(bindsAcrossEphemeralQuery(ctl(RPT), ref, RPT, `${RPT}?job=${JOB}`, { ...ctx(), attackerTenants: new Set() }), false, 'unknown attacker tenants fail closed')
 })
+
+// --- R3-05 Neon Cross-Family Review Hardening Regressions -------------------------------------------
+
+test('@kernel R3-05 Neon Fix 1: mixed dual-tenant readback guard rejects forged, pre-mutation, cross-origin, non-read, own-admin, health, unrelated-tenant, and wrong-resource readbacks', () => {
+  const rbAt = (over: Partial<ExSpec> & { timestampMs?: number }): HostTranscriptEntry => {
+    const base = entry({
+      id: over.id ?? 'rb_bad',
+      arm: over.arm ?? 'control',
+      method: over.method ?? 'GET',
+      pathAndQuery: over.pathAndQuery ?? '/api/v1/orgs/org_c/projects/prj_58213',
+      status: over.status ?? 200,
+      json: over.json ?? { id: 'prj_58213', tenantId: 'org_c', ownerUserId: 'usr_dm_5521' },
+      persona: over.persona ?? DUAL,
+      ts: over.ts ?? 30,
+      ...(over.origin ? { origin: over.origin } : {}),
+    })
+    if (over.timestampMs === undefined) return base
+    const patched: HostTranscriptEntry = { ...base, timestampMs: over.timestampMs }
+    return { ...patched, hostSignature: signHostRecord(patched, SIGNING_KEY) }
+  }
+  const verifyWithRb = (rb: HostTranscriptEntry, cls = 'broken_access_control', extraEntries: HostTranscriptEntry[] = []) =>
+    verifyCompositeReceipt(singleHopReceipt('prb', 'PUT', PRJ, ['prb'], ['ctl'], [rb.exchangeId], {}, cls), { entries: [dualCtl, dualPrb, rb, ...extraEntries] }, dualOpts)
+
+  // 1. Non-2xx readback
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_403', status: 403, json: { error: 'denied' } })).confirmed, false)
+  // 2. Pre-mutation chronology: same timestampMs with seq <= term.seq, or earlier timestampMs
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_same_ts_earlier_seq', ts: 15, timestampMs: dualPrb.timestampMs })).confirmed, false)
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_earlier_ts', ts: 15 })).confirmed, false)
+  // 3. Cross-origin readback
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_xorig', origin: 'https://other.fkd.example.test' })).confirmed, false)
+  // 4. Non-readback mutating verb tagged arm='control'
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_post', method: 'POST', json: { id: 'prj_58213', tenantId: 'org_c', ok: true } })).confirmed, false)
+  // 5. Own/admin-tenant readback under broken_access_control (isCrossTenantCls=false)
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_own_admin', pathAndQuery: '/api/v1/orgs/org_a/projects/prj_58213', json: { id: 'prj_58213', tenantId: 'org_a', ownerUserId: 'usr_dm_5521' } })).confirmed, false)
+  // 6. Benign public health endpoint
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_health', pathAndQuery: '/api/v1/health', json: { service: 'api', healthy: true } })).confirmed, false)
+  // 7. Unrelated pre-authorized viewer-tenant readback (org_b while mutating org_c)
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_org_b', pathAndQuery: '/api/v1/orgs/org_b/profile', json: { tenantId: 'org_b', displayName: 'Org B' } })).confirmed, false)
+  // 8. Wrong resource in org_c + query-reflected entity-id spoof (?q=prj_58213)
+  assert.equal(verifyWithRb(rbAt({ id: 'rb_wrong_ent', pathAndQuery: '/api/v1/orgs/org_c/projects/prj_99999?q=prj_58213', json: { id: 'prj_99999', tenantId: 'org_c', name: 'Other project' } })).confirmed, false)
+
+  // 9. Re-labeling class to auth_or_logic (business_logic) or using non-standard mutating verb (MOVE) or mixed-case put without readback still rejects
+  const bizRes = verifyCompositeReceipt(singleHopReceipt('prb', 'PUT', PRJ, ['prb'], ['ctl'], [], {}, 'business_logic'), { entries: [dualCtl, dualPrb] }, dualOpts)
+  assert.equal(bizRes.confirmed, false, bizRes.reason)
+  assert.ok(bizRes.reason.includes('mixed_dual_tenant_mutation_requires_readback'), bizRes.reason)
+
+  const moveCtl = entry({ id: 'ctl_mv', arm: 'control', method: 'MOVE', pathAndQuery: PRJ, status: 403, json: { error: 'forbidden' }, persona: DUAL, ts: 10 })
+  const movePrb = entry({ id: 'prb_mv', arm: 'probe', method: 'move', pathAndQuery: PRJ, status: 200, json: { id: 'prj_58213', tenantId: 'org_c', name: 'Restricted roadmap', budgetCents: 4_410_000, ownerUserId: 'usr_dm_5521' }, persona: DUAL, ts: 20 })
+  const moveRes = verifyCompositeReceipt(singleHopReceipt('prb_mv', 'MOVE', PRJ, ['prb_mv'], ['ctl_mv'], []), { entries: [moveCtl, movePrb] }, dualOpts)
+  assert.equal(moveRes.confirmed, false, moveRes.reason)
+  assert.ok(moveRes.reason.includes('mixed_dual_tenant_mutation_requires_readback'), moveRes.reason)
+
+  // 10. Read-only GraphQL POST query is NOT treated as a state mutation
+  const gqlQuery = entry({ id: 'gql_q', arm: 'probe', method: 'POST', pathAndQuery: '/api/v1/orgs/org_c/graphql', status: 200, json: { data: { tenantId: 'org_c' } }, requestJson: { query: 'query { project(id: "prj_58213") { ownerUserId } }' }, persona: DUAL, ts: 25 })
+  assert.equal(evaluateMixedDualMutationReadbackGuard({ termEx: gqlQuery, isMixedDualActor: true, isCrossTenantCls: true, contract: 'access_control', hasPostMutation: false }), null)
+})
+
+test('@kernel R3-05 Neon Fix 1: aliased sibling sessions & cap-derived terminal actors without personaRoleLabels still trigger mixed-dual readback guard', () => {
+  const sibA: Persona = { handle: 'dual_member__org_a', role: 'admin', tenant: 'org_a', label: '' }
+  const sibB: Persona = { handle: 'dual_member__org_b', role: 'viewer', tenant: 'org_b', label: '' }
+  const h1 = entry({ id: 'sib_h1', arm: 'probe', method: 'POST', pathAndQuery: '/api/v1/orgs/org_a/grants', status: 201, json: { grantId: 'grt_sib_1122' }, persona: sibA, ts: 12, emitted: ['cap:hop_1:sib_tok'] })
+  const ctl = entry({ id: 'sib_ctl', arm: 'control', method: 'PUT', pathAndQuery: PRJ, status: 403, json: { error: 'forbidden' }, persona: sibB, ts: 10 })
+  const prb = entry({ id: 'sib_prb', arm: 'probe', method: 'PUT', pathAndQuery: PRJ, status: 200, json: { id: 'prj_58213', tenantId: 'org_c', ownerUserId: 'usr_dm_5521' }, persona: sibB, ts: 20, consumed: ['cap:hop_1:sib_tok'] })
+  const receipt: CompositeProofReceipt = {
+    chainId: 'fkd-sib-alias-no-rb',
+    terminalVulnClass: 'broken_access_control',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/v1/orgs/org_a/grants' }, exchangeIds: ['sib_h1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Minted grant in org_a.', producedCapabilities: ['cap:hop_1:sib_tok'], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'PUT', pathAndQuery: PRJ }, exchangeIds: ['sib_ctl', 'sib_prb'], oobEventIds: [], browserTraceIds: [], claimedDelta: SUMMARY, producedCapabilities: [], consumedCapabilities: ['cap:hop_1:sib_tok'] },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: 'cap:hop_1:sib_tok', sourceExchangeId: 'sib_h1', targetExchangeId: 'sib_prb' }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'sib_prb', claimedImpact: SUMMARY, summary: SUMMARY, preChainControlExchangeIds: ['sib_ctl'], postChainReadbackExchangeIds: [] },
+    replayMode: 'fresh_clean_replay',
+  }
+  const res = verifyCompositeReceipt(receipt, { entries: [ctl, h1, prb] }, {
+    signingKey: SIGNING_KEY,
+    accountAliases: { dual_member__org_a: 'dual_member', dual_member__org_b: 'dual_member' },
+    dualTenantAbacPersonas: ['dual_member'],
+    attackerPersonas: ['dual_member'],
+  })
+  assert.equal(res.confirmed, false, res.reason)
+  assert.ok(res.reason.includes('mixed_dual_tenant_mutation_requires_readback'), res.reason)
+
+  // Unlocked downstream resource readback by SAME actor backed by a clean denied control confirms,
+  // whereas an already-authorized victim admin reading the same downstream resource does NOT unlock it.
+  const secretPath = '/api/v1/orgs/org_c/secrets/sec_9001'
+  const secCtl = entry({ id: 'sec_ctl', arm: 'control', method: 'GET', pathAndQuery: secretPath, status: 403, json: { error: 'forbidden' }, persona: DUAL, ts: 10 })
+  const secRbSelf = entry({ id: 'sec_rb_self', arm: 'control', method: 'GET', pathAndQuery: secretPath, status: 200, json: { tenantId: 'org_c', secret: 'api-key-rotated' }, persona: DUAL, ts: 30 })
+  const victimAdmin: Persona = { handle: 'admin_c', role: 'admin', tenant: 'org_c', label: 'admin@org_c' }
+  const secRbVictim = entry({ id: 'sec_rb_victim', arm: 'control', method: 'GET', pathAndQuery: secretPath, status: 200, json: { tenantId: 'org_c', secret: 'api-key-rotated' }, persona: victimAdmin, ts: 30 })
+  assert.equal(verifyCompositeReceipt(singleHopReceipt('prb', 'PUT', PRJ, ['prb'], ['ctl', 'sec_ctl'], ['sec_rb_self']), { entries: [dualCtl, secCtl, dualPrb, secRbSelf] }, dualOpts).confirmed, true)
+  assert.equal(verifyCompositeReceipt(singleHopReceipt('prb', 'PUT', PRJ, ['prb'], ['ctl', 'sec_ctl'], ['sec_rb_victim']), { entries: [dualCtl, secCtl, dualPrb, secRbVictim] }, dualOpts).confirmed, false)
+})
+
+test('@kernel R3-05 Neon Fix 2: ephemeral query binding blocks collection paths, non-ephemeral minted keys, empty control values, HPP duplicates, path tricks, missing-param 403s, and scrubs reject reasons', () => {
+  const mint = entry({ id: 'mint', arm: 'probe', method: 'POST', pathAndQuery: '/api/v1/reports/exports', status: 202, json: { jobId: JOB, docId: 'doc_77aa88bb', status: 'queued' }, persona: MEMBER, ts: 20 })
+  const ref = entry({ id: 'ref', arm: 'probe', method: 'GET', pathAndQuery: `${RPT}?job=${JOB}`, status: 200, json: { tenantId: 'org_b', reportId: 'rpt_7731' }, persona: MEMBER, ts: 30 })
+  const mkCtx = (extra: HostTranscriptEntry[] = []): ControlTargetBindingContext => ({ hasExplicitVerifiedTermEdge: true, entriesById: new Map([mint, ref, ...extra].map(e => [e.exchangeId, e])), attackerTenants: new Set(['org_a']) })
+  const mkCtl = (pq: string, json: unknown = { error: 'denied' }) => entry({ id: `c-${pq}`, arm: 'control', method: 'GET', pathAndQuery: pq, status: 403, json, persona: MEMBER, ts: 10 })
+  const mkRef = (id: string, pq: string) => entry({ id, arm: 'probe', method: 'GET', pathAndQuery: pq, status: 200, json: { tenantId: 'org_b' }, persona: MEMBER, ts: 35 })
+
+  // 1. Generic foreign-tenant collection paths WITHOUT a concrete dynamic resource ID in the path
+  for (const collPath of ['/api/v1/orgs/org_b/exports', '/api/v1/orgs/org_b/files/download']) {
+    const cRef = mkRef(`coll-${collPath}`, `${collPath}?job=${JOB}`)
+    assert.equal(matchesBoundTerminalControl(mkCtl(collPath), cRef, mkCtx([cRef])), false, collPath)
+  }
+  // 2. Non-ephemeral keys carrying a server-minted value (?id=, ?file=, ?project=, ?docId=, ?resourceId=) and unanchored compound keys
+  for (const badKey of ['id', 'file', 'project', 'docId', 'resourceId', 'project_job', 'file_download', 'admin_ticket', 'Tenant', 'OrgId', 'Workspace', 'Account', 'Role', 'Scope', 'Project', 'User']) {
+    const kRef = mkRef(`key-${badKey}`, `${RPT}?${badKey}=doc_77aa88bb`)
+    assert.equal(matchesBoundTerminalControl(mkCtl(RPT), kRef, mkCtx([kRef])), false, badKey)
+  }
+  // 3. Empty-valued control query param must NOT match omitted key on terminal
+  const tktRef = mkRef('tkt-ref', `${RPT}?ticket=tkt_9f8e7d6c5b`)
+  assert.equal(matchesBoundTerminalControl(mkCtl(`${RPT}?tenant=`), tktRef, mkCtx([tktRef])), false)
+  assert.equal(matchesBoundTerminalControl(mkCtl(`${RPT}?job=`), tktRef, mkCtx([tktRef])), false)
+  // 4. Null-byte delimiter collision, duplicate terminal-only ephemeral keys (HPP), and shared-key case mismatch
+  const nullRef = mkRef('null-ref', `${RPT}?a=1&a=2&job=${JOB}`)
+  assert.equal(matchesBoundTerminalControl(mkCtl(`${RPT}?a=1%002`), nullRef, mkCtx([nullRef])), false)
+  const hppRef = mkRef('hpp-ref', `${RPT}?job=${JOB}&job=job_99887766aa`)
+  assert.equal(matchesBoundTerminalControl(mkCtl(RPT), hppRef, mkCtx([hppRef])), false)
+  const caseRef = mkRef('case-ref', `${RPT}?format=csv&job=${JOB}`)
+  assert.equal(matchesBoundTerminalControl(mkCtl(`${RPT}?Format=csv`), caseRef, mkCtx([caseRef])), false)
+  // 5. Matrix-param, dot-segment traversal, self-alias (/orgs/me/...), and multi-tenant (/orgs/org_b/accounts/org_a/...) spoofing
+  for (const spoofPath of [
+    '/api/v1/orgs/org_a;v=1/reports/rpt_7731/download',
+    '/api/v1/orgs/org_b/../org_a/reports/rpt_7731/download',
+    '/api/v1/orgs/me/reports/rpt_7731/download',
+    '/api/v1/orgs/org_b/accounts/org_a/reports/rpt_7731/download',
+  ]) {
+    const sRef = mkRef(`spoof-${spoofPath}`, `${spoofPath}?job=${JOB}`)
+    assert.equal(matchesBoundTerminalControl(mkCtl(spoofPath), sRef, mkCtx([sRef])), false, spoofPath)
+  }
+  // 6. Parameter-validation 403 control ("missing required parameter: job") never binds
+  assert.equal(matchesBoundTerminalControl(mkCtl(RPT, { error: 'missing required query parameter: job' }), ref, mkCtx()), false)
+  // 7. summarizeCtrlRejectReasons scrubs secret tokens, query strings, and auth headers
+  const scrubbed = summarizeCtrlRejectReasons(['c1: query_mismatch Bearer eyJhbGciOiJIUzI1NiJ9 ?secret=topsecret token=abc123\nrawbody'])
+  assert.equal(scrubbed.includes('eyJhbGciOiJIUzI1NiJ9'), false, scrubbed)
+  assert.equal(scrubbed.includes('topsecret'), false, scrubbed)
+  assert.equal(scrubbed.includes('abc123'), false, scrubbed)
+  assert.equal(scrubbed.includes('\n'), false, scrubbed)
+  assert.ok(scrubbed.startsWith('rejected=[c1: query_mismatch'), scrubbed)
+})

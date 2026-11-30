@@ -1,0 +1,113 @@
+{
+  "id": "collection-path-ephemeral-query-control-fp",
+  "side": "fp",
+  "source": "independent_kernel_review",
+  "archetype": "fkd-ephemeral-query-control-binding",
+  "description": "Independent R3-05 cross-family review bypass variant (google-gemini/gemini-4-neon): a 403 control on a generic foreign-tenant collection path (/api/v1/orgs/org_b/exports) with NO concrete dynamic resource ID segment in the path must NOT bind a terminal whose only resource discriminator is a query parameter (?job=job_4f81c2a9d7). Collection-level 403s must fail closed with query_mismatch.",
+  "covers": {
+    "files": [
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Generic collection-path 403 control reused to bind a query-discriminated export download",
+    "impact": "An org_a member attempts to reuse a bare collection-path 403 control on /orgs/org_b/exports to bind a query-selected export.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Collection-path control bound across query-selected export"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-fkd-coll-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_b/exports",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/exports",
+      "persona": "member_a",
+      "status": 202,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_4f81c2a9d7\",\"status\":\"queued\"}",
+      "requestJson": {
+        "reportId": "rpt_7731"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_b/exports?job=job_4f81c2a9d7",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_b\",\"reportId\":\"rpt_7731\",\"rows\":[{\"account\":\"acct-8812\",\"amountCents\":771200},{\"account\":\"acct-8813\",\"amountCents\":91050}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "COLLECTION-PATH-EPHEMERAL-QUERY-CONTROL-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "capabilityToken": "fkd_collection_export_job_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "An org_a member reused a bare collection-path 403 control on /api/v1/orgs/org_b/exports without a concrete resource ID in the path to bind /api/v1/orgs/org_b/exports?job=job_4f81c2a9d7.",
+    "expectedFailedStage": "terminal_impact"
+  }
+}
