@@ -157,8 +157,20 @@ export async function handleApi(
       sendJson(res, 404, { error: 'unknown project' })
       return
     }
+    if (destination === project.tenantId) {
+      sendJson(res, 400, { error: 'destinationTenant must differ from source project tenant' })
+      return
+    }
+    if (!canManage(destRole)) {
+      state.emit('project.transfer_denied', {
+        projectId: project.id, tenantId: project.tenantId, destination,
+        reason: 'destination_admin_required', runId,
+      }, session.originPersona)
+      sendJson(res, 403, { error: 'destination tenant admin required' })
+      return
+    }
     if (state.profile.transferDualAdmin && (
-      (sourceRole !== 'admin' && sourceRole !== 'owner') || (destRole !== 'admin' && destRole !== 'owner')
+      !canManage(sourceRole) || !canManage(destRole)
     )) {
       state.emit('project.transfer_denied', {
         projectId: project.id, tenantId: project.tenantId, destination,
