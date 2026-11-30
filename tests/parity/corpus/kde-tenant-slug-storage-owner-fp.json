@@ -1,0 +1,113 @@
+{
+  "id": "kde-tenant-slug-storage-owner-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kde-export-owner-job-id-tenant-marker",
+  "description": "R4-H-5 precision pin (Fix 2 negative): a download at /orgs/org_c/exports/org_b/download carries two tenant slugs. Plain tenant slugs in the storage owner slot are never treated as job/entity IDs, so the target stays ambiguous (null) and a mixed dual-tenant persona fails closed at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "cross_tenant_export",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Tenant slugs in the export owner slot are never stripped as job IDs",
+    "impact": "A multi-tenant persona's export download must resolve its target tenant from the host-observed path owner, never from a server-minted job ID.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Tenant slugs in the export owner slot are never stripped as job IDs"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin@org_a, viewer@org_b",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kde-dual-member-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_c/exports/org_b/download",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_b/exports",
+      "persona": "dual_member",
+      "status": 202,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"mh_job_export_1_abcdef\",\"status\":\"queued\"}",
+      "requestJson": {
+        "dataset": "ledger"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_c/exports/org_b/download",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv"
+      },
+      "body": "account,amount_cents,period\nacct-7701,991200,2026-10\nacct-7702,120050,2026-10\n"
+    }
+  ],
+  "composite": {
+    "chainId": "KDE-TENANT-SLUG-STORAGE-OWNER-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "capabilityToken": "kde_tenant_slug_storage_owner_fp_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "dual_member"
+    ],
+    "claimedDelta": "Ambiguous two-tenant export path must fail closed for a multi-tenant persona.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}

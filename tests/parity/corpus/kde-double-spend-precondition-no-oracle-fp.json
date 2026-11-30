@@ -1,0 +1,108 @@
+{
+  "id": "kde-double-spend-precondition-no-oracle-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kde-economic-label-without-conservation-oracle",
+  "description": "R4-H-6 precision pin (Fix 3 negative): a non-literal economic label (double_spend) whose only terminal control is the same credential's own-workflow 409 precondition and that supplies NO economic_conservation oracle stays on the access-control gate: the 409 is never a denied control and the receipt rejects at terminal_impact. Only a host-verified conservation oracle can relax the precondition stripping.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "double_spend",
+      "business_logic"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-840",
+    "category": "business-logic",
+    "title": "Own-workflow 409 precondition without a conservation oracle is not a double spend",
+    "impact": "An economic class label without host-verified conservation evidence never confirms from an own-workflow 409 precondition.",
+    "claimedImpact": "business_logic",
+    "claimedBoundary": "other",
+    "vulnClass": "business_logic"
+  },
+  "freeTextLabel": {
+    "title": "Double-spend claim backed only by an own-workflow 409 precondition"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kde-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orders/ord_55210/capture",
+      "persona": "member_a",
+      "status": 409,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"conflict\",\"message\":\"order must be submitted first\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orders/ord_55210/submit",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"ord_55210\",\"state\":\"submitted\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orders/ord_55210/capture",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"ord_55210\",\"state\":\"captured\",\"capturedCents\":5000}"
+    }
+  ],
+  "composite": {
+    "chainId": "KDE-DOUBLE-SPEND-PRECOND-FP",
+    "terminalVulnClass": "double_spend",
+    "oracleFamily": "",
+    "capabilityToken": "kde_ds_precond_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Captured an order after an own-workflow 409 precondition without conservation evidence."
+  }
+}

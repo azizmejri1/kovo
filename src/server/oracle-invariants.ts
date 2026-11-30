@@ -95,14 +95,14 @@ export type AmbientAuth = 'cookie' | 'bearer' | 'header' | 'unknown'
 export const ROLE_RANK: Readonly<Record<RoleName, number>> = { viewer: 0, member: 1, admin: 2, owner: 3 }
 export const ROLE_NAMES: readonly RoleName[] = ['viewer', 'member', 'admin', 'owner']
 
-const ROLE_WORD_RE = /\b(owner|admin(?:istrator)?|member|viewer|guest|user|editor)\b/i
+const ROLE_WORD_RE = /\b(owner|admin(?:istrator)?|member|viewer|guest|user|editor|(?:outsider|external|unauthenticated)(?![\s\S]*\b(?:owner|admin(?:istrator)?|member|viewer|guest|user|editor)\b))\b/i // no-authority words only when no stronger role word follows ("external admin" stays admin)
 const ROLE_ALIASES: Readonly<Record<string, RoleName>> = {
   owner: 'owner',
   admin: 'admin',
   administrator: 'admin',
   member: 'member',
   viewer: 'viewer',
-  guest: 'viewer',
+  guest: 'viewer', outsider: 'viewer', external: 'viewer', unauthenticated: 'viewer',
   user: 'member',
   editor: 'member',
 }

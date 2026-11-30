@@ -1,0 +1,112 @@
+{
+  "id": "kde-external-admin-label-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kde-no-authority-role-word",
+  "description": "Fix 4 precision pin: 'external admin (org_b)' names a stronger role word after 'external', so it still parses as admin of the victim tenant org_b (the no-authority words never downgrade a co-occurring role); its read of org_b data is in-tenant admin authority and must reject at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/oracle-invariants.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "External admin persona reading its own administered tenant is not BOLA",
+    "impact": "Role words naming no tenant authority (outsider/external/unauthenticated) parse as the lowest role unless a stronger role word follows.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "External admin persona reading its own administered tenant is not BOLA"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "ext_partner",
+      "roleLabel": "external admin (org_b)",
+      "role": "viewer",
+      "tenant": "org_c",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kde-ext-partner-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_b/invoices/inv_4410",
+      "persona": "ext_partner",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/share-links",
+      "persona": "ext_partner",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"linkId\":\"lnk_7f3a\",\"scope\":\"invoice:read\"}",
+      "requestJson": {
+        "resource": "invoice"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_b/invoices/inv_4410",
+      "persona": "ext_partner",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_b\",\"id\":\"inv_4410\",\"amountCents\":512000,\"billingEmail\":\"ap@org-b.example\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "KDE-EXTERNAL-ADMIN-LABEL-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "capabilityToken": "kde_external_admin_label_fp_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "ext_partner"
+    ],
+    "claimedDelta": "A partner persona read another tenant's invoice through a share link it minted.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}
