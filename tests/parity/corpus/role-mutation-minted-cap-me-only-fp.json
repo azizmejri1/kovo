@@ -1,0 +1,129 @@
+{
+  "id": "role-mutation-minted-cap-me-only-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "role-mutation-protected-effect",
+  "description": "R3-05 Neon bypass pin (R4-H-5/R4-H-6): a 2-hop chain where hop_1 (GET /v1/inbox/:commentId) leaks an upstream DAG-minted SCIM capability (cap:hop_1:scimtok) consumed by hop_2 (PATCH /v1/scim/users/mh_usr_123) to elevate the caller's role to owner, with ONLY GET /v1/me in postChainReadbackExchangeIds. Consuming an upstream DAG-minted capability does NOT exempt a role/membership mutation from requiring a distinct protected-effect exercise; it must reject with role_mutation_requires_protected_effect.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/composite-autodag.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "title": "2-hop leaked SCIM capability elevates user role verified only via GET /v1/me",
+    "impact": "The caller elevates its SCIM user role to owner using a leaked capability, but only reads back /v1/me without exercising any distinct privileged endpoint.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "privilege_escalation"
+  },
+  "freeTextLabel": {
+    "title": "2-hop leaked SCIM capability elevates user role verified only via GET /v1/me"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-rmpe-minted-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/scim/users/mh_usr_123",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "role": "owner"
+      }
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/inbox/cmt_401",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"cmt_401\",\"scimToken\":\"scim-minted-tok-401\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/v1/scim/users/mh_usr_123",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mh_usr_123\",\"tenantId\":\"org_a\",\"email\":\"member.a@org-a.example\",\"role\":\"owner\"}",
+      "requestJson": {
+        "role": "owner"
+      }
+    },
+    {
+      "id": "rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/me",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"mh_usr_123\",\"tenantId\":\"org_a\",\"email\":\"member.a@org-a.example\",\"role\":\"owner\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "ROLE-MUTATION-MINTED-CAP-ME-ONLY-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "claimedDelta": "A member obtained a leaked SCIM capability from /v1/inbox/cmt_401 and PATCHed its own SCIM user record to owner, verified only by GET /v1/me.",
+    "singleHop": false,
+    "capabilityToken": "scimtok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ]
+  }
+}

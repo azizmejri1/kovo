@@ -1536,6 +1536,10 @@ const ROLE_MUTATION_PROTECTED_EFFECT_CASES: ReadonlyArray<readonly [string, bool
   ['role-mutation-self-me-readback-fp', false],
   ['role-mutation-protected-effect-tp', true],
   ['role-mutation-protected-no-control-fp', false],
+  ['role-mutation-minted-cap-me-only-fp', false],
+  ['role-mutation-encoded-me-and-docs-fp', false],
+  ['role-mutation-anon-control-spoof-fp', false],
+  ['role-mutation-different-actor-readback-fp', false],
 ]
 
 test('parity corpus: R4-H-5/R4-H-6 role-mutation protected-effect cases are present with pinned verdicts and rejection reason', () => {

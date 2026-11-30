@@ -448,6 +448,10 @@ test('Fix 1c (anti-bypass): snake_case attacker-action exchange in oracleInput c
 
 test('Fix 2a: host-verified control & post-chain readback hops do not break dag_topology and never count toward hopCount', () => {
   const cap = 'cap:hop_1:elev_tok'
+  const vaultCtrl = signedEntry('dh-vctrl', makeStep({
+    id: 'dh-vctrl', arm: 'control', method: 'GET', status: 403, pathAndQuery: '/api/v1/audit/vault',
+    json: { error: 'forbidden' },
+  }), { seq: 0, timestampMs: 850 })
   const ctrl = signedEntry('dh-ctrl', makeStep({
     id: 'dh-ctrl', arm: 'control', method: 'POST', status: 403, pathAndQuery: '/api/v1/roles/assign',
     json: { error: 'forbidden' },
@@ -464,6 +468,10 @@ test('Fix 2a: host-verified control & post-chain readback hops do not break dag_
     id: 'dh-rb', arm: 'control', method: 'GET', status: 200, pathAndQuery: '/api/v1/users/member_a/roles',
     json: { userId: 'member_a', role: 'admin', permissions: ['manage_org'] },
   }), { seq: 4, timestampMs: 1200, evidenceRole: 'post_chain_readback' })
+  const vaultRb = signedEntry('dh-vrb', makeStep({
+    id: 'dh-vrb', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/api/v1/audit/vault',
+    json: { tenant: 'org_a', entries: [{ id: 'aud-1', action: 'policy.export' }] },
+  }), { seq: 5, timestampMs: 1250, evidenceRole: 'post_chain_readback' })
 
   const receipt: CompositeProofReceipt = {
     chainId: 'fix2a-ctrl-and-readback-hops',
@@ -478,15 +486,15 @@ test('Fix 2a: host-verified control & post-chain readback hops do not break dag_
     terminalImpact: {
       terminalHopId: 'hop_2',
       terminalExchangeId: 'dh-h2',
-      summary: 'Escalated member role to admin and confirmed persisted state via readback.',
-      claimedImpact: 'Escalated member role to admin and confirmed persisted state via readback.',
-      preChainControlExchangeIds: [], // intentionally omitted to also verify denied control promotion from hop_0_ctrl
-      postChainReadbackExchangeIds: ['dh-rb'],
+      summary: 'Escalated member role to admin and confirmed persisted state via readback and audit vault.',
+      claimedImpact: 'Escalated member role to admin and confirmed persisted state via readback and audit vault.',
+      preChainControlExchangeIds: ['dh-vctrl'], // dh-ctrl intentionally omitted to verify denied control promotion from hop_0_ctrl
+      postChainReadbackExchangeIds: ['dh-rb', 'dh-vrb'],
     },
     replayMode: 'fresh_clean_replay',
   }
 
-  const res = verifyCompositeReceipt(receipt, { entries: [ctrl, h1, h2, rb] }, {
+  const res = verifyCompositeReceipt(receipt, { entries: [vaultCtrl, ctrl, h1, h2, rb, vaultRb] }, {
     signingKey: SIGNING_KEY, attackerPersonas: ['member_a'],
   })
   assert.equal(res.confirmed, true, `Expected control + readback hops to be excluded cleanly, got: ${res.reason}`)

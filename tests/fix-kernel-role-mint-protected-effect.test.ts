@@ -107,12 +107,11 @@ const OPTS = { signingKey: SIGNING_KEY, personaRoleLabels: { [MEMBER.handle]: ME
 const verify = (r: CompositeProofReceipt, entries: HostTranscriptEntry[]) => verifyCompositeReceipt(r, { entries }, OPTS)
 
 /** Direct guard harness: entries are cited as pre-chain controls / chain exchanges / post-chain readbacks by id. */
-function guard(entries: HostTranscriptEntry[], o: { pre?: string[]; chain?: string[]; post?: string[]; term?: HostTranscriptEntry; normCls?: string; contract?: string | null; minted?: boolean } = {}): string | null {
+function guard(entries: HostTranscriptEntry[], o: { pre?: string[]; chain?: string[]; post?: string[]; term?: HostTranscriptEntry; normCls?: string; contract?: string | null } = {}): string | null {
   const ctx: RoleMutationProtectedEffectContext = {
     termEx: o.term ?? userPrb,
     normCls: o.normCls ?? 'privilege_escalation',
     contract: o.contract === undefined ? 'access_control' : o.contract,
-    termUsesMintedCred: o.minted ?? false,
     postRbIds: o.post ?? ['rb'],
     preChainControlIds: o.pre ?? ['vault_ctl'],
     chainExchangeIds: o.chain ?? [(o.term ?? userPrb).exchangeId],
@@ -289,9 +288,44 @@ test('adversarial terminal path forms (traversal, query, trailing slash, case) s
   }
 })
 
-test('exemption: a terminal authenticated with an upstream DAG-minted credential/capability is not a self-mint', () => {
-  const me = entry({ id: 'rb', path: '/v1/me', status: 200, json: ELEVATED, ts: 40 })
-  assert.equal(guard([userPrb, me], { minted: true, pre: [] }), null)
+test('@kernel R3-05 Neon Check 1: 2-hop DAG-minted cap -> PATCH /v1/scim/users/:id + GET /v1/me ONLY rejects; confirms with distinct protected effect', () => {
+  const cap = 'cap:hop_hop_1:scimtok'
+  const scimPath = '/v1/scim/users/mh_usr_123'
+  const inbox = entry({ id: 'h1', path: '/v1/inbox/cmt_99', status: 200, json: { id: 'cmt_99', token: 'scim-tok-99' }, emitted: [cap], ts: 25 })
+  const ctl = entry({ id: 'ctl', arm: 'control', method: 'PATCH', path: scimPath, status: 403, json: DENIED, requestJson: { role: 'owner' }, ts: 15 })
+  const vCtl = vaultCtl({ ts: 10 })
+  const me = entry({ id: 'rb_me', path: '/v1/me', status: 200, json: { id: 'mh_usr_123', tenantId: 'org_a', role: 'owner' }, ts: 40 })
+  const vault = postRb({ id: 'rb_vault', ts: 45 })
+
+  const make2Hop = (termPersona: string, preIds: string[], postIds: string[], entries: HostTranscriptEntry[]) => {
+    const patch = entry({ id: 'h2', method: 'PATCH', path: scimPath, status: 200, json: { id: 'mh_usr_123', tenantId: 'org_a', role: 'owner' }, requestJson: { role: 'owner' }, consumed: [cap], ts: 30 })
+    const signedPatch: HostTranscriptEntry = termPersona === cap
+      ? (() => { const b: HostTranscriptEntry = { ...patch, actorPersona: cap, hostSignature: undefined }; return { ...b, hostSignature: signHostRecord(b, SIGNING_KEY) } })()
+      : patch
+    const receipt: CompositeProofReceipt = {
+      chainId: `rmpe-2hop-${termPersona}-${postIds.join('-')}`,
+      terminalVulnClass: 'privilege_escalation',
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/inbox/cmt_99' }, exchangeIds: ['h1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Obtained SCIM token from inbox.', producedCapabilities: [cap], consumedCapabilities: [] },
+        { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'PATCH', pathAndQuery: scimPath }, exchangeIds: ['h2'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Elevated caller role to owner.', producedCapabilities: [], consumedCapabilities: [cap] },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap, sourceExchangeId: 'h1', targetExchangeId: 'h2' }],
+      terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'h2', claimedImpact: SUMMARY, summary: SUMMARY, preChainControlExchangeIds: preIds, postChainReadbackExchangeIds: postIds },
+      replayMode: 'fresh_clean_replay',
+    }
+    return verify(receipt, [ctl, inbox, signedPatch, ...entries])
+  }
+
+  for (const termActor of [MEMBER.handle, cap]) {
+    const meOnly = make2Hop(termActor, ['ctl'], ['rb_me'], [me])
+    assert.equal(meOnly.confirmed, false, `2-hop minted cap (${termActor}) + /v1/me MUST reject: ${meOnly.reason}`)
+    assert.ok(meOnly.reason.includes(CODE), meOnly.reason)
+    const noRb = make2Hop(termActor, ['ctl'], [], [])
+    assert.equal(noRb.confirmed, false, `2-hop minted cap (${termActor}) + empty readbacks MUST reject`)
+    assert.ok(noRb.reason.includes(CODE), noRb.reason)
+    const withVault = make2Hop(termActor, ['vCtl', 'ctl'].map(x => (x === 'vCtl' ? 'vault_ctl' : x)), ['rb_vault'], [vCtl, vault])
+    assert.equal(withVault.confirmed, true, `2-hop minted cap (${termActor}) + verified vault exercise MUST confirm: ${withVault.reason}`)
+  }
 })
 
 test('exemption: a third-party record mutation independently observed (before/after) by a different principal is terminal; self-linked records are not exempt', () => {
@@ -307,8 +341,108 @@ test('exemption: a third-party record mutation independently observed (before/af
   assert.equal(guard([selfBefore, term, selfAfter], { term, pre: [], chain: ['before', 'prb', 'after'], post: [] }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'observer must be a different principal')
   const whoami = entry({ id: 'who', path: '/v1/me', status: 200, json: { id: 'usr_target_55', role: 'member' }, ts: 5 })
   assert.equal(guard([whoami, before, term, after], { term, pre: [], chain: ['who', 'before', 'prb', 'after'], post: [] }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'record host-linked to the actor via its own self-identity read is a self-mint')
+  assert.equal(guard([whoami, before, term, after], { term, pre: [], chain: ['before', 'prb', 'after'], post: [] }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'uncited /v1/me in transcript still links record to caller')
   const meTerm = entry({ id: 'prb', method: 'PATCH', path: '/v1/users/me', status: 200, json: { id: 'usr_target_55', role: 'admin' }, ts: 30 })
   const meBefore = entry({ id: 'before', arm: 'control', path: '/v1/users/me', status: 200, json: { role: 'member' }, persona: ADMIN, ts: 10 })
   const meAfter = entry({ id: 'after', arm: 'control', path: '/v1/users/me', status: 200, json: { role: 'admin' }, persona: ADMIN, ts: 40 })
   assert.equal(guard([meBefore, meTerm, meAfter], { term: meTerm, pre: [], chain: ['before', 'prb', 'after'], post: [] }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'self-pronoun record is never third-party')
+})
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 6. R3-05 Neon Adversarial Hardening: auth/actor binding, encoding, docs/stubs, seq spoofing, collection mutations
+// ---------------------------------------------------------------------------------------------------------------------
+
+test('@kernel R3-05 Neon Check 2a: anonymous controls/readbacks and different-actor readbacks are rejected', () => {
+  const anon = (x: ExSpec): HostTranscriptEntry => {
+    const e = entry(x)
+    const base: HostTranscriptEntry = { ...e, actorPersona: 'anonymous', actorRoleLabel: null, step: { ...e.step, actor: { handle: 'anonymous', role: null, tenant: null, auth: 'unknown', sameSite: null }, requestHeaders: {} }, hostSignature: undefined }
+    return { ...base, hostSignature: signHostRecord(base, SIGNING_KEY) }
+  }
+  const memberB: Persona = { handle: 'member_b', role: 'member', tenant: 'org_a', label: 'member (org_a)' }
+
+  // Anonymous 401 control paired with authenticated member_a 200 readback -> REJECT
+  const anon401 = anon({ id: 'vault_ctl', arm: 'control', path: VAULT, status: 401, json: { error: 'unauthenticated' }, ts: 10 })
+  const resAnonCtl = verify(receiptOf(['prb'], ['vault_ctl', 'ctl'], ['rb']), [anon401, userCtl, userPrb, postRb()])
+  assert.equal(resAnonCtl.confirmed, false, resAnonCtl.reason)
+  assert.ok(resAnonCtl.reason.includes(CODE), resAnonCtl.reason)
+
+  // Anonymous 401 control + anonymous 200 readback (sameCredIdentity anon==anon bypass) -> REJECT
+  const anonRb = anon({ id: 'rb', path: VAULT, status: 200, json: VAULT_BODY, ts: 40 })
+  const resBothAnon = verify(receiptOf(['prb'], ['vault_ctl', 'ctl'], ['rb']), [anon401, userCtl, userPrb, anonRb])
+  assert.equal(resBothAnon.confirmed, false, resBothAnon.reason)
+  assert.ok(resBothAnon.reason.includes(CODE), resBothAnon.reason)
+
+  // Different-actor readback (member_b 403 -> member_b 200) after member_a role mutation -> REJECT
+  const bCtl = vaultCtl({ persona: memberB })
+  const bRb = postRb({ persona: memberB })
+  const resDiffActor = verify(receiptOf(['prb'], ['vault_ctl', 'ctl'], ['rb']), [bCtl, userCtl, userPrb, bRb])
+  assert.equal(resDiffActor.confirmed, false, resDiffActor.reason)
+  assert.ok(resDiffActor.reason.includes(CODE), resDiffActor.reason)
+
+  // Admin readback stuffed into postChainReadbackExchangeIds -> REJECT
+  const adminCtl = vaultCtl({ persona: ADMIN })
+  const adminRb = postRb({ persona: ADMIN })
+  assert.equal(guard([adminCtl, userCtl, userPrb, adminRb]), ROLE_MUTATION_PROTECTED_EFFECT_HINT)
+})
+
+test('@kernel R3-05 Neon Check 2b: encoded/case/dot/double-slash/extension self-profile, docs/openapi, and same-record sub-resources reject', () => {
+  const badPaths = [
+    '/ME/', '/v1/Me?foo=1', '/v1/users/me', `/v1/scim/Users/${USER_ID}`,
+    '/v1/%6de', '/v1/users/%6d%65', '/v1/%256de', '/v1/%2525256de', '//v1//me', '/v1/./me',
+    '/v1/me.json', '/v1/profile.json', `${ORIGIN}/v1/profile`,
+    `/v1/scim/users/${USER_ID}.json`, `/v1/users/${USER_ID}/profile`, `/v1/users/${USER_ID}/settings`,
+    '/docs', '/v1/docs', '/openapi.json', '/v1/openapi.json', '/swagger.json', '/swagger-ui',
+    '/.well-known/openid-configuration', '/v1/health.json', '/v1/metrics', '/v1/version',
+  ]
+  for (const path of badPaths) {
+    assert.equal(guard([vaultCtl({ path }), userCtl, userPrb, postRb({ path })]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, `${path} must reject`)
+  }
+})
+
+test('@kernel R3-05 Neon Check 2c: trivial/error stubs, HEAD/OPTIONS, probe-arm/dirty controls, seq contradiction, and zero-delta readbacks reject', () => {
+  // Trivial/empty/error stubs
+  for (const json of [{}, [], { ok: true }, { status: 'ok' }, { success: true }, { ok: false }, { error: 'denied' }]) {
+    assert.equal(guard([vaultCtl(), userCtl, userPrb, postRb({ json })]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, `stub ${JSON.stringify(json)} must reject`)
+  }
+  const okText = postRb(); delete (okText.step as { json?: unknown }).json; okText.step.body = 'ok'
+  assert.equal(guard([vaultCtl(), userCtl, userPrb, okText]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'plain "ok" body must reject')
+
+  // HEAD / OPTIONS readbacks
+  for (const method of ['HEAD', 'OPTIONS']) {
+    assert.equal(guard([vaultCtl({ method }), userCtl, userPrb, postRb({ method })]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, `${method} must reject`)
+  }
+
+  // Probe-arm 403 stuffed into preChainControlIds, or dirty control (cleanSession: false)
+  assert.equal(guard([vaultCtl({ arm: 'probe' }), userCtl, userPrb, postRb()]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'probe-arm control must reject')
+  const dirtyCtl = { ...vaultCtl(), cleanSession: false }
+  assert.equal(guard([dirtyCtl, userCtl, userPrb, postRb()]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'dirty control must reject')
+
+  // Sequence-number contradiction: rb.seq <= term.seq even if rb.timestampMs > term.timestampMs
+  const backSeqRb = { ...postRb({ ts: 50 }), seq: 25 }
+  assert.equal(guard([vaultCtl(), userCtl, userPrb, backSeqRb]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'rb.seq <= term.seq must reject')
+  const lateSeqCtl = { ...vaultCtl({ ts: 10 }), seq: 35 }
+  assert.equal(guard([lateSeqCtl, userCtl, userPrb, postRb()]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'ctrl.seq >= term.seq must reject')
+
+  // Zero-delta post-mutation readback (same 200 vault body already readable before mutation)
+  const preVaultOk = entry({ id: 'pre_ok', path: VAULT, status: 200, json: VAULT_BODY, ts: 15 })
+  assert.equal(guard([vaultCtl(), preVaultOk, userCtl, userPrb, postRb()]), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'zero-delta vault readback must reject')
+})
+
+test('@kernel R3-05 Neon Check 2d: collection-level memberships/roles, self /me mutations, non-self unverified mutations, and auth_bypass class all trigger', () => {
+  for (const [method, path] of [['POST', '/v1/memberships'], ['POST', '/v1/orgs/org_a/memberships'], ['POST', '/v1/roles'], ['PATCH', '/v1/me'], ['PATCH', '/v1/scim/users/other_user'], ['PATCH', '/v1/users/other_user']] as const) {
+    const term = entry({ id: 'prb', method, path, status: 200, json: { id: 'other_user', role: 'admin' }, requestJson: { role: 'admin' }, ts: 30 })
+    const me = entry({ id: 'rb', path: '/v1/me', status: 200, json: ELEVATED, ts: 40 })
+    assert.equal(guard([term, me], { term, pre: [] }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, `${method} ${path} + /v1/me must reject`)
+    const sameColRb = entry({ id: 'rb', path: method === 'POST' ? path : '/v1/users/other_user', status: 200, json: { id: 'other_user', role: 'admin' }, ts: 40 })
+    assert.equal(guard([vaultCtl({ path: sameColRb.step.pathAndQuery! }), term, sameColRb], { term }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, `${method} ${path} + same-record/collection readback must reject`)
+  }
+  for (const normCls of ['auth_bypass', 'authentication_bypass', 'rbac_bypass', 'role_escalation']) {
+    assert.equal(guard([userPrb], { normCls, contract: 'auth_or_logic', post: [], pre: [] }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, `${normCls} must trigger`)
+  }
+  // Third-party exemption rejects volatile-only rotation & anonymous observers
+  const target = '/v1/users/usr_target_77'
+  const term = entry({ id: 'prb', method: 'PATCH', path: `${target}/role`, status: 200, json: { id: 'usr_target_77', role: 'admin' }, ts: 30 })
+  const beforeVol = entry({ id: 'before', arm: 'control', path: target, status: 200, json: { id: 'usr_target_77', role: 'member', updatedAt: '2026-11-01T00:00:00Z' }, persona: ADMIN, ts: 10 })
+  const afterVol = entry({ id: 'after', arm: 'control', path: target, status: 200, json: { id: 'usr_target_77', role: 'member', updatedAt: '2026-11-01T00:05:00Z' }, persona: ADMIN, ts: 40 })
+  assert.equal(guard([beforeVol, term, afterVol], { term, pre: [], chain: ['before', 'prb', 'after'], post: [] }), ROLE_MUTATION_PROTECTED_EFFECT_HINT, 'volatile timestamp rotation is not a third-party state delta')
 })

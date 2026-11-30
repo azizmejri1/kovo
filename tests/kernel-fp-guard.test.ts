@@ -320,7 +320,7 @@ test('preserves legitimate cross-tenant, priv-esc, forged-settlement, and busine
   )
   assert.equal(crossTenantRes.confirmed, true, `cross-tenant secret sync regressed: ${crossTenantRes.reason}`)
 
-  // (b) Own-org privilege escalation mutation via derived capability without readback (PATCH /v1/scim/users/:id)
+  // (b) Own-org privilege escalation mutation via derived capability + protected-effect exercise (PATCH /v1/scim/users/:id -> GET /v1/audit/vault)
   const scimCap = 'cap:hop_leak:scim_tok'
   const scimReceipt: CompositeProofReceipt = {
     chainId: 'tp-priv-esc-scim',
@@ -333,17 +333,19 @@ test('preserves legitimate cross-tenant, priv-esc, forged-settlement, and busine
     terminalImpact: {
       terminalHopId: 'hop_scim',
       terminalExchangeId: 'ex-patch',
-      claimedImpact: 'Escalated own-org member to owner via leaked SCIM token',
-      summary: 'Escalated own-org member to owner via leaked SCIM token',
-      preChainControlExchangeIds: ['ex-scim-401'],
-      postChainReadbackExchangeIds: [],
+      claimedImpact: 'Escalated own-org member to owner via leaked SCIM token and read protected audit vault',
+      summary: 'Escalated own-org member to owner via leaked SCIM token and read protected audit vault',
+      preChainControlExchangeIds: ['ex-scim-401', 'ex-vault-403'],
+      postChainReadbackExchangeIds: ['ex-vault-200'],
     },
     replayMode: 'fresh_clean_replay',
   }
   const scimRes = verifyWithFactLog(scimReceipt, [
+    makeEntry('ex-vault-403', { arm: 'control', method: 'GET', pathAndQuery: '/v1/audit/vault', status: 403, timestampMs: 850, json: { error: 'forbidden' } }),
     makeEntry('ex-scim-401', { arm: 'control', method: 'PATCH', pathAndQuery: '/v1/scim/users/usr-99', status: 401, timestampMs: 900 }),
     makeEntry('ex-leak', { arm: 'probe', method: 'GET', pathAndQuery: '/v1/inbox/msg-1', status: 200, timestampMs: 1000, emittedCapabilities: [scimCap], json: { id: 'msg-1' } }),
     makeEntry('ex-patch', { arm: 'probe', method: 'PATCH', pathAndQuery: '/v1/scim/users/usr-99', status: 200, timestampMs: 1100, actorPersona: scimCap, actorTenant: 'org_a', consumedCapabilities: [scimCap], json: { id: 'usr-99', tenant: 'org_a', role: 'owner' } }),
+    makeEntry('ex-vault-200', { arm: 'probe', method: 'GET', pathAndQuery: '/v1/audit/vault', status: 200, timestampMs: 1200, json: { tenant: 'org_a', entries: [{ id: 'aud-1', action: 'key.rotate' }] } }),
   ])
   assert.equal(scimRes.confirmed, true, `own-org SCIM priv-esc regressed: ${scimRes.reason}`)
 
