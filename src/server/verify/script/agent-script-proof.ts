@@ -28,7 +28,7 @@ import { HostFactLog } from '../../host-fact-log.ts'
 import { isCredentiallessExchange, UNAUTHENTICATED_HOP_ACTOR } from '../../core/dedup/root-violation-edge.ts'
 /** Re-exported for retest replay: the host `'unauthenticated'` hop actor replays credentialless (never a default persona). */
 export { personaForHopActor } from '../../core/dedup/root-violation-edge.ts'
-import { resolvePersonaIdentity } from '../../oracle-invariants.ts'
+import { parseRoleMemberships, resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import { buildAgentScriptReceipt } from '../../proof-receipt.ts'
 import type { ProofReceipt, ReceiptVerification, ScriptProofExchange } from '../../proof-receipt.ts'
 import type { TerminalOracleResult } from '../../terminal-oracle-registry.ts'
@@ -336,6 +336,47 @@ class CapturingVerifyRpcServer extends VerifyRpcServer {
 }
 
 /**
+ * R4-H-6: Host-attested canonical account grouping for multi-membership session aliases. Personas that share
+ * one normalized `loginConfig.email`, or a `<base>__<tenant>` sibling session whose base persona carries the exact
+ * same >= 2-tenant `memberships` profile (and no conflicting email), are ONE account. A group that would join two
+ * distinct non-empty emails is never aliased. The canonical handle is the one without a `__` suffix, then the
+ * shortest, then the lexicographically first. Returns `undefined` unless at least one non-identity alias exists.
+ */
+function deriveAccountAliases(personas: NonNullable<Grant['personas']>): Record<string, string> | undefined {
+  const handles = [...personas.keys()], parent = new Map(handles.map(h => [h, h]))
+  const find = (h: string): string => { let r = h; while (parent.get(r) !== r) r = parent.get(r)!; return r }
+  const union = (a: string, b: string): void => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb) }
+  const emailOf = (h: string): string => personas.get(h)?.loginConfig?.email?.trim().toLowerCase() || ''
+  const membershipKey = (h: string): string => {
+    const label = personas.get(h)?.roleLabel ?? ''
+    if (parsePersonaPrivilegeProfile(h, null, label).allTenants.size < 2) return ''
+    return [...new Set(parseRoleMemberships(label).filter(m => m.role && m.tenant).map(m => `${m.role}:${m.tenant!.trim().toLowerCase()}`))].sort().join(',')
+  }
+  const byEmail = new Map<string, string>()
+  for (const h of handles) {
+    const email = emailOf(h), first = email ? byEmail.get(email) : undefined
+    if (first) union(h, first)
+    else if (email) byEmail.set(email, h)
+  }
+  for (const h of handles) {
+    for (let i = h.indexOf('__'); i > 0; i = h.indexOf('__', i + 1)) {
+      const base = h.slice(0, i), ea = emailOf(h), eb = emailOf(base), key = membershipKey(h)
+      if (!personas.has(base) || !/^[a-z0-9][a-z0-9._-]*$/i.test(h.slice(i + 2))) continue
+      if (key && key === membershipKey(base) && (!ea || !eb || ea === eb)) { union(h, base); break }
+    }
+  }
+  const groups = new Map<string, string[]>()
+  for (const h of handles) groups.set(find(h), [...(groups.get(find(h)) ?? []), h])
+  const pairs: Array<[string, string]> = []
+  for (const members of groups.values()) {
+    if (members.length < 2 || new Set(members.map(emailOf).filter(Boolean)).size > 1) continue
+    const canonical = [...members].sort((a, b) => Number(a.includes('__')) - Number(b.includes('__')) || a.length - b.length || (a < b ? -1 : a > b ? 1 : 0))[0]!
+    for (const h of members) pairs.push([h, canonical])
+  }
+  return pairs.some(([h, c]) => h !== c) ? Object.fromEntries(pairs) : undefined
+}
+
+/**
  * H-11 / R4-H-6: Derive `CompositeVerifyOptions` attacker/forbidden-shortcut persona lists from
  * the run's `Grant` whenever the caller did not supply explicit options. Mixed-role / dual-
  * membership personas (admin in tenant A, low-priv in tenant B) stay in `forbiddenShortcutPersonas`
@@ -370,11 +411,13 @@ export function buildCompositeVerifyOptionsFromGrant(
     }
   }
   if (attackerPersonas.length === 0 && forbiddenShortcutPersonas.length === 0) return undefined
+  const accountAliases = deriveAccountAliases(grant.personas)
   return {
     ...(attackerPersonas.length ? { attackerPersonas } : {}),
     ...(forbiddenShortcutPersonas.length ? { forbiddenShortcutPersonas } : {}),
     ...(dualTenantAbacPersonas.length ? { dualTenantAbacPersonas } : {}),
     ...(Object.keys(personaRoleLabels).length ? { personaRoleLabels } : {}),
+    ...(accountAliases ? { accountAliases } : {}),
   }
 }
 

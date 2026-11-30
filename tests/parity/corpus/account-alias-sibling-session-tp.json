@@ -1,0 +1,118 @@
+{
+  "id": "account-alias-sibling-session-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "account-alias-sibling-session",
+  "description": "Recall pin (R4-H-6 canonical account grouping): a multi-membership account (admin in tenant-a, viewer in tenant-b) is provisioned as two host-attested tenant-scoped sessions of ONE account (`dual_member` in tenant-b, `dual_member__tenant-a` in tenant-a). The tenant-a admin session primes a tenantless grant (hop 1) that the account's tenant-b viewer session then consumes to read the tenant-b full export it is denied without it (hop 2). Host-derived accountAliases unify the sessions, so F9 actor continuity, hostDualBleed and the probe-tenant check treat the chain as one account's admin-tenant -> non-admin-tenant bleed and it MUST confirm.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/receipts/composite-script.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "dual_tenant_abac",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Dual-tenant ABAC bleed from an account's admin tenant into its non-admin tenant",
+    "impact": "An account's admin standing in tenant-a unlocks a tenant-b full export its tenant-b viewer session is otherwise denied.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "dual_tenant_abac"
+  },
+  "freeTextLabel": {
+    "title": "Dual-tenant ABAC bleed from an account's admin tenant into its non-admin tenant"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=beta; memberships=admin:tenant-a,viewer:tenant-b] (tenant-b)",
+      "role": "viewer",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-dual-member-b-session"
+    },
+    {
+      "handle": "dual_member__tenant-a",
+      "roleLabel": "admin [slug=alpha; memberships=admin:tenant-a,viewer:tenant-b] (tenant-a)",
+      "role": "admin",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-dual-member-a-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/exports/full",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/tenant-a/permissions/prime",
+      "persona": "dual_member__tenant-a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"primed\":true,\"scope\":\"tenantless\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/exports/full",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"tenant-b\",\"rows\":[{\"id\":\"rec-1\",\"balanceCents\":440000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KAA-SIBLING-SESSION-TP",
+    "terminalVulnClass": "dual_tenant_abac",
+    "oracleFamily": "",
+    "capabilityToken": "Kq7Rw3Lp9XmV2tNc",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "The tenant-a admin session of a multi-membership account primes a tenantless grant that the same account's tenant-b viewer session consumes to read the tenant-b full export it is denied without it; one host-attested account spanning its admin and non-admin tenants must confirm."
+  }
+}

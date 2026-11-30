@@ -26,6 +26,7 @@ import {
   signHostRecord,
   verifyCompositeReceipt,
   type CompositeProofReceipt,
+  type CompositeVerifyOptions,
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
@@ -777,7 +778,7 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
   transcript: HostSignedTranscript
   store: TranscriptStore
   claim: VerifyClaim
-  options: { signingKey: string; attackerPersonas?: string[]; forbiddenShortcutPersonas?: string[] }
+  options: CompositeVerifyOptions & { signingKey: string }
   exchangeById: Map<string, HostRecordedExchangeView>
 } {
   const comp = c.composite!
@@ -934,7 +935,11 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
   }
 
   const transcript: HostSignedTranscript = { entries }
+  // R4-H-6: when the host grant attests session aliases (multi-membership `<base>__<tenant>` siblings), verify with the
+  // full host-derived options (accountAliases, restriction lists, role labels) exactly as production does.
+  const hostOpts = buildCompositeVerifyOptionsFromGrant(buildGrant(origin, c.personas))
   const options = {
+    ...(hostOpts?.accountAliases ? hostOpts : {}),
     signingKey: SIGNING_KEY,
     ...(comp.attackerPersonas ? { attackerPersonas: comp.attackerPersonas } : {}),
     ...(comp.forbiddenShortcutPersonas ? { forbiddenShortcutPersonas: comp.forbiddenShortcutPersonas } : {}),

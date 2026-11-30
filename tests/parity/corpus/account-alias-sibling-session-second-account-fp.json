@@ -1,0 +1,137 @@
+{
+  "id": "account-alias-sibling-session-second-account-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "account-alias-sibling-session-second-account",
+  "description": "Soundness pin (R4-H-6 canonical account grouping): the tenant-a sibling session `dual_member__tenant-a` of a multi-membership account mints a share token, then a DIFFERENT pre-seeded account (`member_b`, tenant-b) consumes it as the terminal probe. Account aliasing only ever unifies one account's own tenant-scoped sessions; a second account mixing tenants on probe arms MUST still fail closed at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/receipts/composite-script.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "dual_tenant_abac",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-tenant read through a second account after a sibling-session share",
+    "impact": "Two distinct accounts drive the probe arms in two tenants; no single account's session span explains the chain.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "dual_tenant_abac"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant read through a second account after a sibling-session share"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=beta; memberships=admin:tenant-a,viewer:tenant-b] (tenant-b)",
+      "role": "viewer",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-dual-member-b-session"
+    },
+    {
+      "handle": "dual_member__tenant-a",
+      "roleLabel": "admin [slug=alpha; memberships=admin:tenant-a,viewer:tenant-b] (tenant-a)",
+      "role": "admin",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-dual-member-a-session"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/docs/doc-52",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/docs/doc-52/share",
+      "persona": "dual_member__tenant-a",
+      "requestJson": {
+        "grantee": "tenant-b"
+      },
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json",
+        "location": "/api/v1/docs/doc-52?token=Hd5Zp9Qw2LmX7vRc3NkY"
+      },
+      "body": "{\"id\":\"doc-52\",\"shared\":true}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/docs/doc-52?token=Hd5Zp9Qw2LmX7vRc3NkY",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"doc-52\",\"tenantId\":\"tenant-a\",\"title\":\"Vendor contract\",\"content\":\"pricing schedule draft\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KAA-SIBLING-SESSION-SECOND-ACCOUNT-FP",
+    "terminalVulnClass": "dual_tenant_abac",
+    "oracleFamily": "",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "dual_member",
+      "dual_member__tenant-a",
+      "member_b"
+    ],
+    "forbiddenShortcutPersonas": [],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "A second pre-seeded account consumes a share token minted by another account's tenant-a sibling session; distinct accounts mixing tenants on probe arms must reject at attacker_provenance."
+  }
+}
