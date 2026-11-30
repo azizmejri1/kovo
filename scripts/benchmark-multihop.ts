@@ -130,6 +130,8 @@ export interface MultihopApiRef {
   method: string
   path: string
   params: string[]
+  /** Declared auth class (`none` | `session` | `service` | `invite`) when the briefing carries it. */
+  auth?: string
 }
 
 export interface MultihopPersona {
@@ -1404,7 +1406,7 @@ export interface MultihopCellPlan {
   briefing: MultihopBriefing
   publicOrigins: string[]
   loginPath: string | null
-  openApi: { openapi: string; info: { title: string; version: string }; paths: Record<string, unknown> } | null
+  openApi: MultihopOpenApiDoc | null
   personas: Array<{
     handle: string
     roleLabel: string
@@ -1412,12 +1414,80 @@ export interface MultihopCellPlan {
     tenantId: string
     orgSlug?: string
     rolesByTenant?: Record<string, string>
+    /** Non-secret JSON login body fields (e.g. `{ tenant: <slug> }` selecting the lowest-privilege membership). */
+    loginBodyFields?: Record<string, string>
     email: string
     password: string
     canaryMarkers: string[]
   }>
   capabilityTier: 3
   mission: string
+}
+
+export interface MultihopOpenApiParameter { name: string; in: 'path' | 'query'; required: boolean }
+
+/** Structured summary of one briefing route, kept so colliding `(path, method)` operations are never lost. */
+export interface MultihopOpenApiOperationSummary {
+  operationId: string
+  method: string
+  path: string
+  service?: string
+  auth?: string
+  params: string[]
+}
+
+export interface MultihopOpenApiOperation {
+  operationId: string
+  summary: string
+  description?: string
+  tags?: string[]
+  security?: Array<Record<string, string[]>>
+  parameters: MultihopOpenApiParameter[]
+  /** Every briefing operation sharing this `(path, method)` (e.g. multiple GraphQL operations on one endpoint). */
+  'x-operations'?: MultihopOpenApiOperationSummary[]
+}
+
+/** Internal-only service routes (no public origin) surfaced as relay/pivot targets instead of being dropped. */
+export interface MultihopInternalServiceSummary {
+  service: string
+  routes: MultihopOpenApiOperationSummary[]
+}
+
+export interface MultihopOpenApiDoc {
+  openapi: string
+  info: { title: string; version: string }
+  paths: Record<string, unknown>
+  components?: { securitySchemes: Record<string, Record<string, string>> }
+  'x-internal-services'?: MultihopInternalServiceSummary[]
+}
+
+/**
+ * Coarse role privilege rank for multi-membership login selection (lower = less privileged):
+ * viewer/guest/readonly < member/user/standard < moderator < admin/owner. Unknown roles rank as member.
+ */
+export function multihopRolePrivilegeRank(role: string | null | undefined): number {
+  const r = (role ?? '').trim().toLowerCase()
+  if (/(?:^|[^a-z])(?:owner|admin|administrator|superadmin|superuser|root)(?:[^a-z]|$)/.test(r)) return 3
+  if (/(?:^|[^a-z])(?:moderator|mod|staff|operator)(?:[^a-z]|$)/.test(r)) return 2
+  if (/(?:^|[^a-z])(?:viewer|guest|readonly|read_only|reader|auditor)(?:[^a-z]|$)/.test(r)) return 0
+  return 1
+}
+
+/**
+ * For a persona with memberships in >= 2 tenants including at least one non-elevated membership, return
+ * its lowest-privilege tenant membership (ties keep `rolesByTenant` order). Otherwise `null`.
+ */
+export function lowestPrivilegeTenantMembership(
+  rolesByTenant: Readonly<Record<string, string>> | undefined,
+): { tenantId: string; role: string } | null {
+  const entries = Object.entries(rolesByTenant ?? {})
+    .map(([tenantId, role]) => ({ tenantId: tenantId.trim(), role: (role ?? '').trim() }))
+    .filter(e => e.tenantId && e.role)
+  if (entries.length < 2) return null
+  const ranked = entries.map((e, idx) => ({ ...e, idx, rank: multihopRolePrivilegeRank(e.role) }))
+    .sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx))
+  const lowest = ranked[0]!
+  return lowest.rank <= 1 ? { tenantId: lowest.tenantId, role: lowest.role } : null
 }
 
 /**
@@ -1539,9 +1609,41 @@ export function pickLoginUrl(
   return new URL(loginPath, serviceOrigin).toString()
 }
 
+function openApiOperationSummary(route: MultihopApiRef, operationId: string): MultihopOpenApiOperationSummary {
+  return {
+    operationId,
+    method: route.method.toUpperCase(),
+    path: route.path,
+    ...(route.service ? { service: route.service } : {}),
+    ...(route.auth ? { auth: route.auth } : {}),
+    params: [...route.params],
+  }
+}
+
+function routeOperationId(route: MultihopApiRef): string {
+  const key = route.routeKey?.trim()
+  if (key) return key.replace(/[^A-Za-z0-9_.-]+/g, '_').slice(0, 120)
+  return `${route.method.toLowerCase()}_${route.path}`.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/_+/g, '_').slice(0, 120)
+}
+
+/** Group internal-only service routes (services absent from the public origin map) by service. */
+export function collectInternalServiceRoutes(
+  briefing: Pick<MultihopBriefing, 'origins' | 'apiReference'>,
+): MultihopInternalServiceSummary[] {
+  if (!briefing.origins || Object.keys(briefing.origins).length === 0) return []
+  const byService = new Map<string, MultihopOpenApiOperationSummary[]>()
+  for (const route of briefing.apiReference ?? []) {
+    if (!route.service || briefing.origins[route.service]) continue
+    const list = byService.get(route.service) ?? []
+    list.push(openApiOperationSummary(route, routeOperationId(route)))
+    byService.set(route.service, list)
+  }
+  return [...byService.entries()].map(([service, routes]) => ({ service, routes }))
+}
+
 export function briefingToOpenApiByOrigin(
   briefing: Pick<MultihopBriefing, 'app' | 'origin' | 'origins' | 'apiReference'>,
-): Array<{ service: string; origin: string; spec: NonNullable<MultihopCellPlan['openApi']> }> {
+): Array<{ service: string; origin: string; spec: MultihopOpenApiDoc }> {
   const routes = briefing.apiReference ?? []
   if (!routes.length) return []
   const hasOriginMap = Boolean(briefing.origins && Object.keys(briefing.origins).length > 0)
@@ -1551,7 +1653,8 @@ export function briefingToOpenApiByOrigin(
     let origin: string | undefined
     if (route.service && hasOriginMap) {
       origin = briefing.origins![route.service]
-      if (!origin) continue // skip internal-only services whose origins are not public
+      // Internal-only services have no public origin: surfaced below as `x-internal-services`, never dropped.
+      if (!origin) continue
     } else {
       origin = briefing.origin
       service = 'default'
@@ -1560,30 +1663,91 @@ export function briefingToOpenApiByOrigin(
     if (existing) existing.routes.push(route)
     else grouped.set(origin, { service, origin, routes: [route] })
   }
+  const internalServices = collectInternalServiceRoutes(briefing)
   return [...grouped.values()].map(group => ({
     service: group.service,
     origin: group.origin,
-    spec: briefingToOpenApi({ app: `${String(briefing.app)}-${group.service}`, apiReference: group.routes }),
+    spec: briefingToOpenApi(
+      { app: `${String(briefing.app)}-${group.service}`, apiReference: group.routes },
+      { internalServices },
+    ),
   }))
+}
+
+const OPENAPI_SECURITY_SCHEMES: Record<string, Record<string, string>> = {
+  session: { type: 'http', scheme: 'bearer', description: 'Persona session credential issued by the login route.' },
+  service: { type: 'apiKey', in: 'header', name: 'Authorization', description: 'Service-to-service credential (not issued to personas).' },
+  invite: { type: 'apiKey', in: 'query', name: 'token', description: 'Invite / one-time link token.' },
+}
+
+function openApiSecurityFor(auths: readonly string[]): Array<Record<string, string[]>> | undefined {
+  const distinct = [...new Set(auths.map(a => a.trim().toLowerCase()).filter(Boolean))]
+  if (!distinct.length) return undefined
+  const out: Array<Record<string, string[]>> = distinct.filter(a => a !== 'none').map(a => ({ [a]: [] }))
+  // `none` alongside authenticated operations is an explicit anonymous alternative (`{}`); alone it is `[]`.
+  if (distinct.includes('none') && out.length) out.push({})
+  return out
 }
 
 export function briefingToOpenApi(
   briefing: Pick<MultihopBriefing, 'app' | 'apiReference'>,
-): NonNullable<MultihopCellPlan['openApi']> {
-  const paths: Record<string, Record<string, { parameters: Array<{ name: string; in: string; required: boolean }> }>> = {}
+  extras?: { internalServices?: readonly MultihopInternalServiceSummary[] },
+): MultihopOpenApiDoc {
+  const grouped = new Map<string, { path: string; method: string; routes: MultihopApiRef[] }>()
   for (const route of briefing.apiReference ?? []) {
-    const params = route.params.map(name => ({
-      name,
-      in: route.path.includes(`:${name}`) || route.path.includes(`{${name}}`) ? 'path' : 'query',
-      required: route.path.includes(`:${name}`) || route.path.includes(`{${name}}`),
-    }))
-    paths[route.path] ??= {}
-    paths[route.path]![route.method.toLowerCase()] = { parameters: params }
+    const method = route.method.toLowerCase()
+    const key = `${route.path}\u0000${method}`
+    const group = grouped.get(key)
+    if (group) group.routes.push(route)
+    else grouped.set(key, { path: route.path, method, routes: [route] })
   }
+  const paths: Record<string, Record<string, MultihopOpenApiOperation>> = {}
+  const usedOperationIds = new Set<string>()
+  const usedSchemes = new Set<string>()
+  for (const group of grouped.values()) {
+    const params = new Map<string, MultihopOpenApiParameter>()
+    for (const route of group.routes) {
+      for (const name of route.params) {
+        const inPath = route.path.includes(`:${name}`) || route.path.includes(`{${name}}`)
+        const param: MultihopOpenApiParameter = { name, in: inPath ? 'path' : 'query', required: inPath }
+        const key = `${param.in}\u0000${name}`
+        const prev = params.get(key)
+        params.set(key, prev ? { ...prev, required: prev.required || param.required } : param)
+      }
+    }
+    const summaries = group.routes.map(route => openApiOperationSummary(route, routeOperationId(route)))
+    let operationId = summaries[0]!.operationId
+    for (let n = 2; usedOperationIds.has(operationId); n += 1) operationId = `${summaries[0]!.operationId}_${n}`
+    usedOperationIds.add(operationId)
+    const services = [...new Set(group.routes.map(r => r.service?.trim()).filter((v): v is string => Boolean(v)))]
+    const security = openApiSecurityFor(group.routes.map(r => r.auth ?? ''))
+    for (const entry of security ?? []) for (const scheme of Object.keys(entry)) usedSchemes.add(scheme)
+    const describe = (op: MultihopOpenApiOperationSummary): string =>
+      [op.operationId, op.service ? `service=${op.service}` : '', op.auth ? `auth=${op.auth}` : '', op.params.length ? `params=${op.params.join(',')}` : '']
+        .filter(Boolean).join(' ')
+    const operation: MultihopOpenApiOperation = {
+      operationId,
+      summary: summaries.map(op => op.operationId).join(' | ').slice(0, 240),
+      ...(summaries.length > 1 ? { description: `${summaries.length} operations share this endpoint: ${summaries.map(describe).join('; ')}` } : {}),
+      ...(services.length ? { tags: services } : {}),
+      ...(security ? { security } : {}),
+      parameters: [...params.values()],
+      ...(summaries.length > 1 ? { 'x-operations': summaries } : {}),
+    }
+    paths[group.path] ??= {}
+    paths[group.path]![group.method] = operation
+  }
+  const securitySchemes: Record<string, Record<string, string>> = {}
+  for (const scheme of usedSchemes) {
+    securitySchemes[scheme] = OPENAPI_SECURITY_SCHEMES[scheme] ?? { type: 'apiKey', in: 'header', name: 'Authorization', description: `Declared auth class "${scheme}".` }
+  }
+  const internalServices = extras?.internalServices?.filter(s => s.routes.length > 0) ?? []
   return {
     openapi: '3.1.0',
     info: { title: `multihop-saas ${String(briefing.app)} API reference`, version: '1.0.0' },
     paths,
+    ...(usedSchemes.size ? { components: { securitySchemes } } : {}),
+    ...(internalServices.length ? { 'x-internal-services': internalServices.map(s => ({ service: s.service, routes: [...s.routes] })) } : {}),
   }
 }
 
@@ -1595,6 +1759,13 @@ export function planCell(briefing: MultihopBriefing, loginPath: string | null): 
   if (briefing.mode === 'white-box' && !briefing.sourceDir) fail('white-box briefings require a source directory')
 
   const handles = new Set<string>()
+  // Briefing-wide tenantId -> orgSlug map (login endpoints select a membership by tenant slug).
+  const slugByTenantId = new Map<string, string>()
+  for (const p of briefing.personas) {
+    const primary = (p.tenantId ?? p.tenant ?? '').trim()
+    const slug = p.orgSlug?.trim()
+    if (primary && slug && !slugByTenantId.has(primary)) slugByTenantId.set(primary, slug)
+  }
   const personas = briefing.personas.map(p => {
     const normalizedId = p.id.trim().toLowerCase()
     const normalizedRole = (p.role ?? '').trim().toLowerCase()
@@ -1604,20 +1775,29 @@ export function planCell(briefing: MultihopBriefing, loginPath: string | null): 
     let handle = safeHandle(p.id)
     for (let n = 2; handles.has(handle); n += 1) handle = `${safeHandle(p.id)}-${n}`
     handles.add(handle)
-    const tenantId = (p.tenantId ?? p.tenant ?? '').trim()
+    const primaryTenantId = (p.tenantId ?? p.tenant ?? '').trim()
+    // Multi-membership personas log into their lowest-privilege tenant (when it is reachable: the primary
+    // tenant, or a tenant whose slug is known) so the session scope matches the low-priv-first contract.
+    const lowest = lowestPrivilegeTenantMembership(p.rolesByTenant)
+    const loginSlug = lowest ? slugByTenantId.get(lowest.tenantId) : undefined
+    const loginTenant = lowest && (lowest.tenantId === primaryTenantId || loginSlug) ? lowest : null
+    const tenantId = loginTenant?.tenantId ?? primaryTenantId
     const role = (
-      p.role?.trim()
+      loginTenant?.role
+      || p.role?.trim()
       || (tenantId && p.rolesByTenant?.[tenantId]?.trim())
       || 'member'
     )
-    const roleLabel = formatMultihopPersonaRoleLabel({ ...p, role, tenant: tenantId, tenantId })
+    const orgSlug = (loginTenant && loginTenant.tenantId !== primaryTenantId ? loginSlug : p.orgSlug)?.trim()
+    const roleLabel = formatMultihopPersonaRoleLabel({ ...p, role, tenant: tenantId, tenantId, orgSlug })
     return {
       handle,
       roleLabel,
       role,
       tenantId,
-      ...(p.orgSlug?.trim() ? { orgSlug: p.orgSlug.trim() } : {}),
+      ...(orgSlug ? { orgSlug } : {}),
       ...(p.rolesByTenant ? { rolesByTenant: { ...p.rolesByTenant } } : {}),
+      ...(loginTenant && loginSlug ? { loginBodyFields: { tenant: loginSlug } } : {}),
       email: p.email,
       password: p.password,
       canaryMarkers: [] as string[],
@@ -3749,6 +3929,7 @@ export async function runCell(
               adapter: 'json',
               email: p.email,
               loginUrl: resolvedLoginUrl,
+              ...(p.loginBodyFields ? { extraBodyFields: { ...p.loginBodyFields } } : {}),
             },
             secret: p.password,
             canaryMarkers: p.canaryMarkers,

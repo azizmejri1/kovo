@@ -855,6 +855,9 @@ export const personaLoginConfigSchema = z.object({
     'Verify path must start with "/".',
   ).optional(),
   idpOrigins: z.array(scopedAssetOrigin).max(32).optional(),
+  // Optional non-secret JSON login body fields (e.g. tenant selector for multi-membership personas);
+  // the email/password fields always win and can never be overridden by these.
+  extraBodyFields: z.record(z.string().trim().min(1).max(64), z.string().trim().max(512)).optional(),
 }).superRefine((val, ctx) => {
   if (val.adapter !== 'clerk_client' && !val.email) {
     ctx.addIssue({

@@ -179,7 +179,8 @@ describe('Move 1b: Elevated-persona guard and purpose controls in exploiter requ
       'dual_member',
     )
 
-    // Structured tenant metadata selects an outsider when the step explicitly names the primary persona's tenant
+    // Naming a tenant in step text never swaps the actor to an outsider (the tenant may be the actor's own scope);
+    // only explicit `as <tenant>` / `from <tenant>` / handle directives select a non-primary actor.
     const tenantLabeledPersonas = [
       { handle: 'owner_a', roleLabel: 'owner [quanta] (org_a)', originAllowlist: [API_ORIGIN] },
       { handle: 'member_a', roleLabel: 'member [quanta] (org_a)', originAllowlist: [API_ORIGIN] },
@@ -191,16 +192,16 @@ describe('Move 1b: Elevated-persona guard and purpose controls in exploiter requ
         personas: tenantLabeledPersonas,
         step: { title: 'Cross-tenant takeover', hypothesis: 'Access org_a billing records from outside', category: 'broken-access-control' },
       }),
-      'member_b',
-      'step naming structured tenant org_a selects outsider member_b',
+      'member_a',
+      'step naming structured tenant org_a keeps primary member_a (no outsider inversion)',
     )
     assert.equal(
       resolveExploiterActingPersona({
         personas: tenantLabeledPersonas,
         step: { title: 'Cross-tenant workspace read', hypothesis: 'Access quanta workspace billing records from outside', category: 'bola' },
       }),
-      'member_b',
-      'step naming structured tenant [quanta] selects outsider member_b',
+      'member_a',
+      'step naming structured tenant [quanta] keeps primary member_a (no outsider inversion)',
     )
     assert.equal(
       resolveExploiterActingPersona({
@@ -244,8 +245,8 @@ describe('Move 1b: Elevated-persona guard and purpose controls in exploiter requ
         personas: explicitTenantFieldPersonas,
         step: { title: 'Tenant alpha takeover', hypothesis: 'Redeem invite for tenant_alpha resource', category: 'auth' },
       }),
-      'bob',
-      'explicit tenant field picks outsider bob over tenant_alpha insider alice',
+      'alice',
+      'explicit tenant field mention keeps primary alice (no outsider inversion)',
     )
   })
 

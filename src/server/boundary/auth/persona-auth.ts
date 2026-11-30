@@ -3451,7 +3451,7 @@ export class PersonaAuthManager {
       {
         method: 'POST',
         headers: loginHeaders,
-        body: JSON.stringify({ [emailField]: email, [passwordField]: password }),
+        body: JSON.stringify({ ...(config.extraBodyFields ?? {}), [emailField]: email, [passwordField]: password }),
       },
       loginTarget,
       signal,

@@ -5155,12 +5155,12 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       // Exact control/variant actors for the differential: low-privilege-first order so the
       // default/starting persona is always the lowest-privilege actor when one exists.
       const tierAPersonas = sortPersonasLowPrivFirst(input.personas)
-      const tenantOfPersona = (label: string): string => /\(([^()]+)\)\s*$/.exec(label)?.[1]?.trim() ?? ''
       const controlPersona = tierAPersonas[0]
+      // Variant actor: explicit step `[acting_persona=...]` tag, then latest prior-hop actor, then low-priv rank order.
+      const variantHints = [/\[acting_persona=([A-Za-z0-9._:-]+)\]/i.exec(`${input.step.title} ${input.step.hypothesis}`)?.[1],
+        ...parentChainHops.map(hop => hop.persona).reverse()].map(h => h?.trim().toLowerCase()).filter(Boolean)
       const variantPersona = controlPersona
-        ? tierAPersonas.find(persona => persona.handle !== controlPersona.handle &&
-            tenantOfPersona(persona.roleLabel) !== tenantOfPersona(controlPersona.roleLabel))
-          ?? tierAPersonas.find(persona => persona.handle !== controlPersona.handle)
+        ? variantHints.map(h => tierAPersonas.find(p => p.handle.toLowerCase() === h && p.handle !== controlPersona.handle)).find(Boolean) ?? tierAPersonas.find(persona => persona.handle !== controlPersona.handle)
         : undefined
       const hopChainSummary = parentChainHops.length > 0
         ? parentChainHops.slice(0, 4).map(hop =>

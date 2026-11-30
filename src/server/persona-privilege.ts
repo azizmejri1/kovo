@@ -54,6 +54,17 @@ const GENERIC_TENANT_TOKENS = new Set([
   'anon', 'anonymous', 'dual', 'multi', 'tenant', 'org', 'workspace', 'account', 'team', 'company', 'role',
 ])
 
+/**
+ * Non-tenant `key=value` annotations (e.g. `[slug=acme]`, `id=...`, `email=...`) carried in role labels.
+ * They describe display/lookup metadata, never a tenant membership, so they are stripped before any
+ * tenant or membership parsing (`tenant_id=` / `tenant=` / `org=` stay intact).
+ */
+const NON_TENANT_META_RE = /(^|[\s[;,])(?:(?:org|tenant|workspace|team|account)[_-]?slug|slug|id|uid|uuid|email|handle|name|display[_-]?name|user[_-]?id|sub)\s*=\s*[^\s;,\]]*/gi
+
+function stripNonTenantMetadata(label: string): string {
+  return label.replace(NON_TENANT_META_RE, '$1 ')
+}
+
 function normalizeTenantToken(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
   const norm = raw.trim().toLowerCase().replace(/[\s-]+/g, '_')
@@ -72,10 +83,12 @@ interface ParsedMembership {
 }
 
 function parseRoleLabelMemberships(roleLabel: string): ParsedMembership[] {
-  const raw = roleLabel.trim()
+  const raw = stripNonTenantMetadata(roleLabel).trim()
   if (!raw) return []
-  const stripped = raw.replace(/^.*?\bmemberships?\s*[:=]\s*/i, '')
+  let stripped = raw.replace(/^.*?\bmemberships?\s*[:=]\s*/i, '')
   const hadPrefix = stripped !== raw
+  // `memberships=...` embedded in a bracket annotation ends at the closing `]` (drop the `(<tenantId>)` suffix).
+  if (hadPrefix) stripped = stripped.replace(/\].*$/s, '').replace(/\s*\([^()]*\)\s*$/, '')
   const parts = stripped.split(/[,;]+/).map(s => s.trim()).filter(Boolean)
   if (parts.length < 2) return []
   const pairCount = parts.filter(part => MEMBERSHIP_PAIR_RE.test(part)).length
@@ -148,7 +161,7 @@ function extractStructuredTenants(input: PersonaMetadataInput, tenants: Set<stri
   if (Array.isArray(input.tenants)) {
     for (const t of input.tenants) addTenant(tenants, t)
   }
-  const roleLabel = (input.roleLabel ?? input.role ?? '').trim()
+  const roleLabel = stripNonTenantMetadata(input.roleLabel ?? input.role ?? '').trim()
   if (!roleLabel) return
   for (const m of roleLabel.matchAll(/(?:tenant|org|workspace|account|team)\s*[:=]\s*([a-z0-9][a-z0-9._-]{1,40})/gi)) {
     addTenant(tenants, m[1])
@@ -182,10 +195,13 @@ function makeClassification(
 /**
  * Authoritative structured persona metadata classifier.
  * Precedence:
- *   1. Explicit `privilege` config field
- *   2. Explicit `memberships` (structured array/map or `memberships=...` in `roleLabel`)
- *   3. Explicit `role` / `roleLabel`
- *   4. Minimal safe fallback on `handle` ONLY when structured fields are absent
+ *   1. Explicit revoked `privilege` / revoked `roleLabel`
+ *   2. Explicit multi-tenant `memberships` (structured array/map or `memberships=...` in `roleLabel`):
+ *      any non-elevated membership => `multi_tenant` (even when the primary `privilege` is `admin`,
+ *      since a single-tenant privilege field cannot describe a persona's other memberships)
+ *   3. Explicit single-tenant `privilege` config field
+ *   4. Explicit `role` / `roleLabel`
+ *   5. Minimal safe fallback on `handle` ONLY when structured fields are absent
  */
 export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPrivilegeClassification {
   const handle = (input.handle ?? '').trim()
@@ -199,26 +215,12 @@ export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPri
   const tenants = [...tenantSet]
   const hasExplicitMultiTenants = memberships.length >= 2 || explicitTenantsCount >= 2
 
-  // 1. Explicit structured `privilege` field always wins (never overridden by handle substrings).
-  if (explicitPriv) {
-    if (REVOKED_TOKEN_RE.test(explicitPriv)) {
-      return makeClassification('revoked', 'revoked_stale', 3, tenants, false)
-    }
-    if (HIGH_ADMIN_TOKEN_RE.test(explicitPriv) || explicitPriv === 'elevated') {
-      return makeClassification('elevated', 'elevated', 5, tenants, false)
-    }
-    if (ELEVATED_ROLE_TOKEN_RE.test(explicitPriv)) {
-      return makeClassification('elevated', 'elevated', 4, tenants, false)
-    }
-    return makeClassification('low', hasExplicitMultiTenants ? 'multi_tenant' : 'low', hasExplicitMultiTenants ? 2 : 0, tenants, hasExplicitMultiTenants)
-  }
-
-  // 2. Explicit structured revoked status in roleLabel.
-  if (roleLabel && REVOKED_TOKEN_RE.test(roleLabel)) {
+  // 1. Explicit structured revoked status (privilege field first, then roleLabel when no privilege is set).
+  if (explicitPriv ? REVOKED_TOKEN_RE.test(explicitPriv) : (roleLabel && REVOKED_TOKEN_RE.test(roleLabel))) {
     return makeClassification('revoked', 'revoked_stale', 3, tenants, false)
   }
 
-  // 3. Explicit multi-tenant memberships (structured or `memberships=...` / multi-bracket).
+  // 2. Explicit multi-tenant memberships win over a single-tenant `privilege` field.
   if (memberships.length >= 2) {
     const hasNonElevated = memberships.some(
       m => LOW_PRIV_ROLE_TOKEN_RE.test(m.roleText) || !ELEVATED_ROLE_TOKEN_RE.test(m.roleText),
@@ -227,6 +229,18 @@ export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPri
       return makeClassification('low', 'multi_tenant', 2, tenants, true)
     }
     return makeClassification('elevated', 'elevated', 5, tenants, false)
+  }
+
+  // 3. Explicit single-tenant `privilege` field (never overridden by handle substrings). Without structured
+  //    memberships an elevated privilege over bare `tenants: [a, b]` stays elevated (no non-elevated proof).
+  if (explicitPriv) {
+    if (HIGH_ADMIN_TOKEN_RE.test(explicitPriv) || explicitPriv === 'elevated') {
+      return makeClassification('elevated', 'elevated', 5, tenants, false)
+    }
+    if (ELEVATED_ROLE_TOKEN_RE.test(explicitPriv)) {
+      return makeClassification('elevated', 'elevated', 4, tenants, false)
+    }
+    return makeClassification('low', hasExplicitMultiTenants ? 'multi_tenant' : 'low', hasExplicitMultiTenants ? 2 : 0, tenants, hasExplicitMultiTenants)
   }
 
   // 4. Explicit `role` / `roleLabel` (authoritative over handle substrings such as `support_bot_free`).

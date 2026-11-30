@@ -595,9 +595,11 @@ describe('v8 multihop-saas product runner (scripts/benchmark-multihop.ts)', () =
             assert.match(p.roleLabel, /\((?:org_a|org_b)\)$/, `${appName}/${p.handle} roleLabel must end with (tenantId)`)
             assert.ok(p.orgSlug && p.roleLabel.includes(`slug=${p.orgSlug}`), `${appName}/${p.handle} should include orgSlug`)
           }
+          // Multi-membership persona logs into its lowest-privilege tenant (viewer in org_b) and keeps all memberships.
           const dual = planned.personas.find(p => p.handle === 'dual_member')!
-          assert.equal(dual.tenantId, 'org_a')
-          assert.match(dual.roleLabel, /^admin \[.*memberships=admin:org_a,viewer:org_b\] \(org_a\)$/)
+          assert.equal(dual.tenantId, 'org_b')
+          assert.match(dual.roleLabel, /^viewer \[.*memberships=admin:org_a,viewer:org_b\] \(org_b\)$/)
+          assert.deepEqual(dual.loginBodyFields, { tenant: dual.orgSlug })
 
           // Defense-in-depth: injecting admin_bot into a briefing fails closed in planCell
           assert.throws(
