@@ -391,7 +391,7 @@ test('Full Stage-1 behavioral dossier: excludes elevated personas, detects all 5
   }
 })
 
-test('Bounded budget (maxProbes), wall timeout (wallTimeoutMs), and <= 6 KB prompt compactor', async () => {
+test('Bounded budget (maxProbes), wall timeout (wallTimeoutMs), and <= 10 KB prompt compactor', async () => {
   const paths: Record<string, unknown> = {}
   for (let i = 0; i < 60; i += 1) paths[`/api/resource-${i}`] = { get: { security: [{ bearer: [] }] } }
   const bigSpec = [{ name: 'big.json', kind: 'openapi', origin: ORIGIN_API, content: JSON.stringify({ openapi: '3.0.3', paths }) }]
@@ -502,4 +502,217 @@ test('End-to-end persistence & injection: collectAndPersistGreyBoxBehavioralDoss
   assert.ok(wg.behavioralDossier.producerConsumerLinks.some(l => l.signal === 'x-delegation-key'))
   const tightJson = serializeWorldGraph(wg, 1024)
   assert.ok(Buffer.byteLength(tightJson, 'utf8') <= 1024, 'serializeWorldGraph strictly honors byte budget')
+})
+
+test('Bug 1: balanced compaction preserves routes, elicitedErrors, GraphQL, and SSE under noisy anomalies + de-noises public-200 revoked_persona_2xx', async () => {
+  assert.equal(BEHAV_DOSSIER_PROMPT_MAX_BYTES, 10_240)
+
+  // 1a) Bloated dossier with 22 noisy revoked_persona_2xx anomalies + 20 links + routes (elicitedError, SSE, CSS cache) + GraphQL
+  const bloated: GreyBoxBehavioralDossier = {
+    version: 1, probesExecuted: 280, budgetLimit: 320, timedOut: false,
+    personaTiers: { primaryMember: 'member_alpha', revokedStale: 'former_alpha', elevatedExcluded: ['owner_alpha'] },
+    anomalies: [
+      ...Array.from({ length: 18 }, (_, i) => ({
+        kind: 'revoked_persona_2xx' as const, origin: ORIGIN_API, method: 'GET', path: `/api/generic-items-${i}`,
+        persona: 'former_alpha', status: 200, detail: `revoked persona got 200 while anonymous got 401 on generic collection ${i}`,
+      })),
+      { kind: 'revoked_persona_2xx', origin: ORIGIN_API, method: 'GET', path: '/api/events/stream', persona: 'former_alpha', status: 200, detail: 'revoked persona got 200 on stream' },
+      { kind: 'revoked_persona_2xx', origin: ORIGIN_API, method: 'GET', path: '/api/search/facets', persona: 'former_alpha', status: 200, detail: 'revoked persona got 200 on search' },
+      { kind: 'revoked_persona_2xx', origin: ORIGIN_API, method: 'GET', path: '/api/exports/files', persona: 'former_alpha', status: 200, detail: 'revoked persona got 200 on export' },
+      { kind: 'revoked_persona_2xx', origin: ORIGIN_API, method: 'GET', path: '/api/permissions/tokens', persona: 'former_alpha', status: 200, detail: 'revoked persona got 200 on permissions' },
+      { kind: 'public_cache_with_custom_header', origin: ORIGIN_API, method: 'GET', path: '/public/profile/:id.css', persona: 'member_alpha', status: 200, detail: 'Cache-Control=public, max-age=300 with x-delegation-key' },
+      { kind: 'redirect_3xx_location', origin: ORIGIN_AUTH, method: 'GET', path: '/api/auth/callback', persona: 'anonymous', status: 302, detail: 'redirect 302 -> https://auth.service.example.invalid/login?<query>' },
+    ],
+    routes: [
+      ...Array.from({ length: 20 }, (_, i) => ({
+        origin: ORIGIN_API, method: 'GET', path: `/api/generic-items-${i}`, statuses: { member_alpha: 200, anonymous: 401 },
+        responseKeys: { id: 'string', name: 'string', status: 'string' },
+      })),
+      { origin: ORIGIN_WORKER, method: 'POST', path: '/api/promotions', statuses: { member_alpha: 403 }, elicitedError: 'promotion requires runnerToken and x-delegation-key header' },
+      { origin: ORIGIN_WORKER, method: 'PATCH', path: '/api/exports/:id', statuses: { member_alpha: 422 }, elicitedError: 'required: destinationTenant, exportHandle' },
+      { origin: ORIGIN_API, method: 'GET', path: '/api/events/stream', statuses: { member_alpha: 200, former_alpha: 200 }, streamEventKeys: { runnerToken: 'string', jobId: 'string' } },
+      { origin: ORIGIN_API, method: 'GET', path: '/public/profile/:id.css', statuses: { member_alpha: 200, anonymous: 200 }, headers: { 'cache-control': 'public, max-age=300', 'content-type': 'text/css', 'x-delegation-key': '<present>' } },
+    ],
+    graphql: [{ origin: ORIGIN_API, path: '/graphql', queries: ['exportAuditLog(orgSlug)'], mutations: ['rotateKeys(projectId)'], probedOperations: { exportAuditLog: 200 } }],
+    producerConsumerLinks: Array.from({ length: 20 }, (_, i) => ({
+      producerOrigin: ORIGIN_API, producerMethod: 'GET', producerPath: `/api/producer-${i}`,
+      consumerOrigin: ORIGIN_WORKER, consumerMethod: 'POST', consumerPath: `/api/consumer-${i}`,
+      signal: `signalKey${i}`, matchedIn: 'body_key' as const,
+    })),
+  }
+
+  for (const limit of [BEHAV_DOSSIER_PROMPT_MAX_BYTES, 6_144]) {
+    const compacted = compactBehavioralDossierForPrompt(bloated, limit)
+    assert.ok(Buffer.byteLength(JSON.stringify(compacted), 'utf8') <= limit, `strictly <= ${limit} bytes`)
+    assert.ok(compacted.routes.length > 0, `routes preserved under ${limit} bytes`)
+    assert.ok(compacted.routes.some(r => Boolean(r.elicitedError)), `elicitedError preserved under ${limit} bytes`)
+    assert.ok(compacted.routes.some(r => Boolean(r.streamEventKeys)), `SSE streamEventKeys preserved under ${limit} bytes`)
+    assert.equal(compacted.graphql.length, 1, `GraphQL preserved under ${limit} bytes`)
+    assert.ok(compacted.producerConsumerLinks.length > 0, `producerConsumerLinks preserved under ${limit} bytes`)
+    assert.ok(compacted.anomalies.length <= 10, `redundant anomalies trimmed to <= 10 under ${limit} bytes`)
+    const kinds = new Set(compacted.anomalies.map(a => a.kind))
+    assert.ok(kinds.has('public_cache_with_custom_header'), 'kind diversity keeps public_cache_with_custom_header')
+    assert.ok(kinds.has('redirect_3xx_location'), 'kind diversity keeps redirect_3xx_location')
+    assert.ok(kinds.has('revoked_persona_2xx'), 'kind diversity keeps revoked_persona_2xx')
+    const revPaths = compacted.anomalies.filter(a => a.kind === 'revoked_persona_2xx').map(a => a.path)
+    assert.ok(revPaths.includes('/api/events/stream'), 'high-signal stream route prioritized in revoked_persona_2xx')
+  }
+
+  // 1b) Public route returning 200 to anonymous is NEVER flagged as revoked_persona_2xx
+  const publicAndPrivateSpec = [{
+    name: 'pub-priv.json', kind: 'openapi', origin: ORIGIN_API,
+    content: JSON.stringify({
+      openapi: '3.0.3',
+      paths: {
+        '/api/public/docs': { get: { security: [] } },
+        '/api/public/events': { get: { security: [] } },
+        '/api/protected/tokens': { get: { security: [{ bearer: [] }] } },
+      },
+    }),
+  }]
+  const broker = {
+    executeHttp: async (req: BrokerHttpRequest) => {
+      if (req.pathAndQuery === '/api/public/docs') return mkExchange(req, { status: 200, body: JSON.stringify({ title: 'Public Docs' }) })
+      if (req.pathAndQuery === '/api/public/events') return mkExchange(req, { status: 200, respHeaders: { 'content-type': 'text/event-stream' }, body: 'data: {"status":"ok"}\n' })
+      if (req.pathAndQuery === '/api/protected/tokens') {
+        if (!req.persona) return mkExchange(req, { status: 401, body: JSON.stringify({ error: 'unauthorized' }) })
+        return mkExchange(req, { status: 200, body: JSON.stringify({ tokenName: 'pat-1' }) })
+      }
+      return mkExchange(req, { status: 404 })
+    },
+  }
+  const d = await collectGreyBoxBehavioralDossier({
+    sourceMounted: false, capabilityTier: 2, noLlm: false, approvedOrigins: [ORIGIN_API],
+    specs: publicAndPrivateSpec, personas: TEST_PERSONAS, broker, grant: mkGrant([ORIGIN_API]),
+  })
+  assert.ok(d)
+  const revAnoms = d.anomalies.filter(a => a.kind === 'revoked_persona_2xx').map(a => a.path)
+  assert.ok(!revAnoms.includes('/api/public/docs'), 'public route returning 200 to anonymous must NOT trigger revoked_persona_2xx')
+  assert.ok(!revAnoms.includes('/api/public/events'), 'public SSE route returning 200 to anonymous must NOT trigger revoked_persona_2xx')
+  assert.ok(revAnoms.includes('/api/protected/tokens'), 'protected route returning 401 to anonymous and 200 to revokedStale triggers revoked_persona_2xx')
+})
+
+test('Bug 2: dedicated discovery probe budget prevents read-matrix starvation of {} write elicitation, SSE sampling (including revokedStale), and GraphQL', async () => {
+  const paths: Record<string, unknown> = {}
+  const alphaTag = (i: number) => `${String.fromCharCode(97 + Math.floor(i / 26))}${String.fromCharCode(97 + (i % 26))}`
+  for (let i = 0; i < 45; i += 1) paths[`/api/catalog/${alphaTag(i)}`] = { get: { security: [{ bearer: [] }] } }
+  for (let i = 0; i < 6; i += 1) paths[`/api/workflow/${alphaTag(i)}`] = { post: { security: [{ bearer: [] }] } }
+  paths['/api/events/stream'] = { get: { security: [{ bearer: [] }] } }
+  paths['/graphql#exportReport'] = { post: { security: [{ bearer: [] }] } }
+  paths['/graphql#rotateToken'] = { post: { security: [{ bearer: [] }] } }
+  const bigSpec = [{ name: 'starvation.json', kind: 'openapi', origin: ORIGIN_API, content: JSON.stringify({ openapi: '3.0.3', paths }) }]
+
+  const broker = {
+    executeHttp: async (req: BrokerHttpRequest) => {
+      if (req.method === 'POST' && req.pathAndQuery === '/graphql') {
+        const body = JSON.parse(req.body ?? '{}') as { query?: string }
+        if (body.query?.includes('__schema')) {
+          return mkExchange(req, {
+            status: 200,
+            body: JSON.stringify({ data: { __schema: { queryType: { fields: [{ name: 'exportReport', args: [{ name: 'orgId' }] }] }, mutationType: { fields: [{ name: 'rotateToken', args: [] }] } } } }),
+          })
+        }
+        return mkExchange(req, { status: 200, body: JSON.stringify({ data: { __typename: 'Query' } }) })
+      }
+      if (req.method === 'GET' && req.pathAndQuery === '/api/events/stream') {
+        if (!req.persona) return mkExchange(req, { status: 401, body: JSON.stringify({ error: 'auth required' }) })
+        if (req.persona === 'former_alpha') {
+          return mkExchange(req, { status: 200, respHeaders: { 'content-type': 'text/event-stream' }, body: 'data: {"revokedStreamSecretKey":"redacted-val","jobId":"j-1"}\n' })
+        }
+        return mkExchange(req, { status: 200, respHeaders: { 'content-type': 'text/event-stream' }, body: 'data: {"primaryStreamKey":"ok","jobId":"j-1"}\n' })
+      }
+      if (req.method === 'POST' && req.pathAndQuery.startsWith('/api/workflow/')) {
+        return mkExchange(req, { status: 400, body: JSON.stringify({ error: `required payload for ${req.pathAndQuery}` }) })
+      }
+      return mkExchange(req, { status: 200, body: JSON.stringify({ ok: true }) })
+    },
+  }
+
+  // Tight maxProbes=120 where 45 reads * 4 personas = 180 would otherwise starve all writes, SSE, and GraphQL
+  const dossier = await collectGreyBoxBehavioralDossier({
+    sourceMounted: false, capabilityTier: 2, noLlm: false, approvedOrigins: [ORIGIN_API],
+    specs: bigSpec, personas: TEST_PERSONAS, broker, grant: mkGrant([ORIGIN_API]), maxProbes: 120,
+  })
+  assert.ok(dossier)
+  assert.ok(dossier.probesExecuted <= 120, `respected maxProbes=120 (got ${dossier.probesExecuted})`)
+  assert.equal(dossier.graphql.length, 1, 'GraphQL introspection guaranteed despite 45 read routes')
+  assert.deepEqual(dossier.graphql[0]!.queries, ['exportReport(orgId)'])
+  assert.equal(dossier.graphql[0]!.probedOperations?.exportReport, 200)
+  assert.equal(dossier.graphql[0]!.probedOperations?.rotateToken, 200)
+  const sseRoute = dossier.routes.find(r => r.path === '/api/events/stream')
+  assert.ok(sseRoute?.streamEventKeys?.primaryStreamKey, 'SSE sampled for primaryMember')
+  assert.ok(sseRoute?.streamEventKeys?.revokedStreamSecretKey, 'SSE also sampled for revokedStale when it got 200')
+  const elicited = dossier.routes.filter(r => r.method === 'POST' && r.path.startsWith('/api/workflow/') && Boolean(r.elicitedError))
+  assert.equal(elicited.length, 6, 'all 6 write {} schema-elicitation probes ran in reserved budget')
+})
+
+test('Bug 3: authenticated-first order avoids public CDN cache poisoning on non-JSON CSS, detects Cache-Control: public + X-* on text/css, and skips crossTenantMember on search/query/filter/list routes', async () => {
+  const calls: BrokerHttpRequest[] = []
+  let cachedCssHeaders: Record<string, string> | null = null
+
+  const spec = [{
+    name: 'cache-search.json', kind: 'openapi', origin: ORIGIN_API,
+    content: JSON.stringify({
+      openapi: '3.0.3',
+      paths: {
+        '/v1/projects': { get: { security: [{ bearer: [] }] } },
+        '/v1/search/projects': { get: { security: [{ bearer: [] }] } },
+        '/v1/query/records': { get: { security: [{ bearer: [] }] } },
+        '/v1/filter/items': { get: { security: [{ bearer: [] }] } },
+        '/public/profile/{slug}.css': { get: { security: [] } },
+        '/api/invites/preview': { get: { security: [] } },
+      },
+    }),
+  }]
+
+  const broker = {
+    executeHttp: async (req: BrokerHttpRequest) => {
+      calls.push(req)
+      if (req.pathAndQuery === '/v1/projects') {
+        if (!req.persona) return mkExchange(req, { status: 401, body: JSON.stringify({ error: 'auth required' }) })
+        return mkExchange(req, { status: 200, body: JSON.stringify({ items: [{ id: 'p-1', slug: 'acme' }] }) })
+      }
+      if (req.pathAndQuery.startsWith('/public/profile/') && req.pathAndQuery.endsWith('.css')) {
+        // Stateful CDN cache: FIRST caller determines cached X-Delegation-Key header!
+        if (!cachedCssHeaders) {
+          cachedCssHeaders = req.persona === 'member_alpha'
+            ? { 'content-type': 'text/css', 'cache-control': 'public, max-age=300', 'x-delegation-key': 'tok_live_css_deleg_secret_001122334455' }
+            : { 'content-type': 'text/css', 'cache-control': 'public, max-age=300' }
+        }
+        return mkExchange(req, { status: 200, respHeaders: cachedCssHeaders, body: 'body { color: #333; }' })
+      }
+      if (req.pathAndQuery === '/api/invites/preview') {
+        return mkExchange(req, { status: 200, body: JSON.stringify({ inviteToken: 'inv-123' }) })
+      }
+      return mkExchange(req, { status: req.persona ? 200 : 401, body: JSON.stringify({ items: [] }) })
+    },
+  }
+
+  const dossier = await collectGreyBoxBehavioralDossier({
+    sourceMounted: false, capabilityTier: 2, noLlm: false, approvedOrigins: [ORIGIN_API],
+    specs: spec, personas: TEST_PERSONAS, broker, grant: mkGrant([ORIGIN_API]),
+  })
+  assert.ok(dossier)
+
+  // 1) Authenticated-first: member_alpha hit /public/profile/acme.css BEFORE anonymous or member_beta
+  const cssCalls = calls.filter(c => c.pathAndQuery.endsWith('.css'))
+  assert.ok(cssCalls.length >= 2, 'CSS route probed across personas')
+  assert.equal(cssCalls[0]!.persona, 'member_alpha', 'primaryMember probed public CSS route FIRST before anonymous')
+
+  // 2) public_cache_with_custom_header detected on non-JSON text/css response and secret redacted
+  const cssAnom = dossier.anomalies.find(a => a.kind === 'public_cache_with_custom_header' && a.path.endsWith('.css'))
+  assert.ok(cssAnom, 'detected public_cache_with_custom_header on non-JSON text/css route')
+  const cssRoute = dossier.routes.find(r => r.path.endsWith('.css'))
+  assert.equal(cssRoute?.headers?.['x-delegation-key'], '<present>')
+  assert.equal(cssRoute?.headers?.['content-type'], 'text/css')
+  assert.ok(!JSON.stringify(dossier).includes('tok_live_css_deleg_secret_001122334455'), 'raw CSS delegation key never stored')
+
+  // 3) crossTenantMember (member_beta) NEVER probed search/query/filter/list routes, only public/cache/invite AFTER primaryMember
+  const crossCalls = calls.filter(c => c.persona === 'member_beta').map(c => c.pathAndQuery)
+  assert.ok(!crossCalls.includes('/v1/search/projects'), 'crossTenantMember skipped on /v1/search/projects')
+  assert.ok(!crossCalls.includes('/v1/query/records'), 'crossTenantMember skipped on /v1/query/records')
+  assert.ok(!crossCalls.includes('/v1/filter/items'), 'crossTenantMember skipped on /v1/filter/items')
+  assert.ok(!crossCalls.includes('/v1/projects'), 'crossTenantMember skipped on protected /v1/projects collection')
+  assert.ok(crossCalls.some(p => p.endsWith('.css')), 'crossTenantMember allowed on public/cache CSS route AFTER primaryMember')
+  assert.ok(crossCalls.includes('/api/invites/preview'), 'crossTenantMember allowed on public invite route AFTER primaryMember')
 })

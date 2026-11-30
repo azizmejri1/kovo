@@ -2,7 +2,7 @@
  * Stage-1 Active Behavioral Recon Dossier for Grey-Box (`!sourceMounted && capabilityTier > 0 && !noLlm`).
  *
  * Bounded read + empty-`{}` schema-elicitation HTTP pass through the run's scoped broker before
- * Round-0 threat-model synthesis ($0 LLM cost, <= 240 probes, <= 15s wall timeout).
+ * Round-0 threat-model synthesis ($0 LLM cost, <= 320 default / <= 360 hard probes, <= 15s wall timeout).
  * Zero app/route hardcoding, zero exploit/injection payloads, zero raw secret/body storage,
  * zero elevated-persona probes, and strictly 0% execution under `--no-llm` / `capabilityTier === 0`.
  */
@@ -60,18 +60,21 @@ export interface GreyBoxBehavioralDossierSummary {
   graphql: BehavioralGraphqlSummary[]
 }
 
-export const BEHAV_DOSSIER_PROMPT_MAX_BYTES = 6_144
-const DEFAULT_MAX_PROBES = 216, HARD_MAX_PROBES = 240, DEFAULT_WALL_TIMEOUT_MS = 15_000, DEFAULT_CONCURRENCY = 10, HARD_MAX_CONCURRENCY = 12, DEFAULT_REQUEST_TIMEOUT_MS = 3_500, DEFAULT_STREAM_TIMEOUT_MS = 1_500, ELICITED_ERROR_MAX_CHARS = 120, MAX_SCHEMA_KEYS = 24, MAX_LINKS = 24
+export const BEHAV_DOSSIER_PROMPT_MAX_BYTES = 10_240
+const DEFAULT_MAX_PROBES = 320, HARD_MAX_PROBES = 360, RESERVED_DISCOVERY_PROBES = 90, DEFAULT_WALL_TIMEOUT_MS = 15_000, DEFAULT_CONCURRENCY = 10, HARD_MAX_CONCURRENCY = 12, DEFAULT_REQUEST_TIMEOUT_MS = 3_500, DEFAULT_STREAM_TIMEOUT_MS = 1_500, ELICITED_ERROR_MAX_CHARS = 120, MAX_SCHEMA_KEYS = 24, MAX_LINKS = 24
 const READ_METHODS = new Set(['GET', 'HEAD']), SAFE_ELICIT_METHODS = new Set(['POST', 'PATCH', 'PUT'])
 const STREAM_PATH_RE = /\/(?:events?|streams?|sse|subscribe|watch|feed|notifications?)(?:\/|$)/i
 const GRAPHQL_PATH_RE = /\/graphql(?:\/|$)/i, HEALTH_PATH_RE = /\/(?:health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
+const HIGH_SIGNAL_PATH_RE = /\/(?:events?|streams?|sse|search|facets?|query|exports?|files?|downloads?|artifacts?|permissions?|roles?|tokens?|keys?|secrets?|metadata|admin|audit|docs?|invites?|webhooks?|delegat\w*|billing|invoices?|payouts?|profiles?|cache|credentials?|runners?)(?:\/|\.|$)/i
+const SEARCH_OR_LIST_PATH_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest|list)(?:\/|$)/i
+const CROSS_TENANT_SAFE_PATH_RE = /\/(?:public|static|assets?|cdn|cache|directory|catalog|invites?|share|shared|profiles?|well-known|embed)(?:\/|\.|$)|\.(?:css|js|txt|json|xml|svg|ico|html)$/i
 const PATH_PARAM_RE = /(?::([A-Za-z_][A-Za-z0-9_-]*)|\{([A-Za-z_][A-Za-z0-9_-]*)\})/g, HAS_PATH_PARAM_RE = /(?::[A-Za-z_][A-Za-z0-9_-]*|\{[A-Za-z_][A-Za-z0-9_-]*\})/
 const TENANT_PARAM_RE = /^(?:org|org[_-]?id|org[_-]?slug|tenant|tenant[_-]?id|tenant[_-]?slug|workspace|workspace[_-]?id|workspace[_-]?slug|account[_-]?id)$/i
 const SAFE_BENIGN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/, SAFE_SHORT_HEADER_VAL_RE = /^[A-Za-z0-9._:/ ,;=-]{1,32}$/
 const TOKEN_LIKE_VALUE_RE = /(?:^eyJ[A-Za-z0-9_-]{8,}\.|^[A-Za-z0-9+/_-]{24,}={0,2}$|^[0-9a-f]{24,}$|\bBearer\s+\S+)/i
 const SECRET_HEADER_NAME_RE = /(?:token|secret|key|sig|signature|auth|cred|ticket|nonce|cookie|session|jwt|bearer|hash|hmac|digest|delegat)/i
 const SENSITIVE_DATA_KEY_RE = /(?:user|email|org|tenant|invite|member|account|role|permission|token|secret|key|export|artifact|webhook|audit|billing|invoice|metadata|session|profile|credential|runner|delegat)/i
-const CACHE_PUBLIC_RE = /\b(?:public|s-maxage)\b/i, ELEVATED_PERM_RE = /\b(?:admin|owner|superadmin|write|delete|manage|approve|promote|rotate|export)\b/i, PUBLIC_AUTH_RE = /^(?:none|optional|public|anonymous|unauthenticated)$/i
+const CACHE_PUBLIC_RE = /\b(?:public|s-maxage|shared)\b/i, ELEVATED_PERM_RE = /\b(?:admin|owner|superadmin|write|delete|manage|approve|promote|rotate|export)\b/i, PUBLIC_AUTH_RE = /^(?:none|optional|public|anonymous|unauthenticated)$/i
 const REVOKED_META_RE = /(?:^|[^a-z0-9])(?:revoked|demoted|stale|expired|disabled|suspended|former|deactivated|terminated)(?:[^a-z0-9]|$)/i
 const INFRA_X_HEADERS = new Set(['x-powered-by', 'x-request-id', 'x-correlation-id', 'x-content-type-options', 'x-frame-options', 'x-xss-protection', 'x-dns-prefetch-control', 'x-download-options', 'x-permitted-cross-domain-policies', 'x-runtime', 'x-response-time', 'x-trace-id', 'x-span-id'])
 const GENERIC_KEYS = new Set(['id', 'ok', 'status', 'error', 'message', 'data', 'items', 'results', 'result', 'type', 'name', 'value', 'count', 'total', 'page', 'limit', 'offset', 'next', 'prev', 'createdat', 'updatedat', 'timestamp', 'version', 'success', 'code', 'detail', 'meta', 'links', 'rows', 'list', 'entries', '$root'])
@@ -87,9 +90,9 @@ interface RouteRuntimeMeta {
   rawCacheKeysByPersona: Map<string, string>; permSignatureByPersona: Map<string, string>; hasElevatedPermByPersona: Map<string, boolean>
 }
 interface ProbeContext {
-  personas: SelectedPersona[]; primaryPersona: SelectedPersona; multiPersona?: SelectedPersona
+  personas: SelectedPersona[]; primaryPersona: SelectedPersona; revokedPersona?: SelectedPersona; multiPersona?: SelectedPersona
   secrets?: readonly NamedSecret[]; requestTimeoutMs: number; streamTimeoutMs: number; concurrency: number
-  idBag: Map<string, string>; rawPaths: ReadonlyMap<string, string>; streamCandidates: Map<string, { origin: string; path: string; resolvedPath: string }>
+  idBag: Map<string, string>; rawPaths: ReadonlyMap<string, string>; streamCandidates: Map<string, { origin: string; path: string; rawPath: string; resolvedPath?: string }>
   getOrCreateMeta: (origin: string, method: string, path: string, authRequirement?: string) => RouteRuntimeMeta
   probe: (args: { origin: string; method: HttpMethod; pathAndQuery: string; persona?: SelectedPersona; headers?: Record<string, string>; body?: string; timeoutMs?: number }) => Promise<BrokerExchangeResult | null>
   absorbReadResult: (meta: RouteRuntimeMeta, persona: SelectedPersona, ex: BrokerExchangeResult, harvestIds: boolean, tenantTag?: string) => void
@@ -121,11 +124,12 @@ function classifyDossierPersonas(personas: readonly BehavioralDossierPersonaInpu
   const crossTenant = primary ? (classified.find(c => isCross(c) && c.cls.rank === 1) ?? classified.find(isCross)) : undefined
   const revoked = classified.find(c => c.revoked)
   const multi = classified.find(c => c.multi && c.p.handle !== primary?.p.handle && c.p.handle !== crossTenant?.p.handle)
-  const selected: SelectedPersona[] = [{ slot: 'anonymous', handle: 'anonymous', tenants: [], originAllowlist: null }]
+  const selected: SelectedPersona[] = []
   if (primary) selected.push(toEntry('primaryMember', primary))
-  if (crossTenant) selected.push(toEntry('crossTenantMember', crossTenant))
   if (revoked) selected.push(toEntry('revokedStale', revoked))
   if (multi) selected.push(toEntry('multiTenant', multi))
+  selected.push({ slot: 'anonymous', handle: 'anonymous', tenants: [], originAllowlist: null })
+  if (crossTenant) selected.push(toEntry('crossTenantMember', crossTenant))
   return {
     selected,
     summary: { ...(primary ? { primaryMember: primary.p.handle } : {}), ...(crossTenant ? { crossTenantMember: crossTenant.p.handle } : {}), ...(revoked ? { revokedStale: revoked.p.handle } : {}), ...(multi ? { multiTenant: multi.p.handle } : {}), elevatedExcluded },
@@ -154,7 +158,7 @@ function extractNotableHeaders(respHeaders: Record<string, string>, secrets: rea
   for (const [rawKey, rawVal] of Object.entries(respHeaders)) {
     const key = rawKey.toLowerCase().trim(), val = String(rawVal ?? '').trim()
     if (!key || !val) continue
-    if (key === 'cache-control' || key === 'vary') out[key] = scrubText(val, secrets, 80)
+    if (key === 'cache-control' || key === 'cdn-cache-control' || key === 'surrogate-control' || key === 'vary') out[key] = scrubText(val, secrets, 80)
     else if (key === 'content-type') out[key] = cleanOneLine(val.split(';')[0] ?? val, 60)
     else if (key === 'location') { const q = val.indexOf('?'); out[key] = scrubText(q >= 0 ? `${val.slice(0, q)}?<query>` : val, secrets, 100) }
     else if (key.startsWith('x-') && !INFRA_X_HEADERS.has(key) && !key.startsWith('x-ratelimit-') && !key.startsWith('x-envoy-') && !key.startsWith('x-amzn-') && !key.startsWith('x-cf-')) {
@@ -288,43 +292,53 @@ function buildProducerConsumerLinks(routeMetas: readonly RouteRuntimeMeta[], dec
   return scored.sort((a, b) => b.score - a.score).slice(0, MAX_LINKS).map(s => s.link)
 }
 
+const ANOMALY_BASE_SCORE: Record<BehavioralAnomalyKind, number> = {
+  public_cache_with_custom_header: 100, dual_tenant_cross_org_diff: 95, cross_tenant_or_unauth_2xx: 90, redirect_3xx_location: 85, revoked_persona_2xx: 60,
+}
+const scoreAnomaly = (a: BehavioralDossierAnomaly): number =>
+  ANOMALY_BASE_SCORE[a.kind] + (STREAM_PATH_RE.test(a.path) ? 30 : 0) + (HIGH_SIGNAL_PATH_RE.test(a.path) ? 20 : 0) - (HEALTH_PATH_RE.test(a.path) ? 40 : 0)
+
+function selectPrioritizedAnomalies(anomalies: readonly BehavioralDossierAnomaly[], cap: number): BehavioralDossierAnomaly[] {
+  if (cap <= 0 || !anomalies.length) return []
+  const ordered = anomalies.map((a, idx) => ({ a, idx, score: scoreAnomaly(a) })).sort((x, y) => (y.score - x.score) || (x.idx - y.idx))
+  const picked: BehavioralDossierAnomaly[] = [], used = new Set<number>(), seenKinds = new Set<BehavioralAnomalyKind>()
+  for (const item of ordered) { if (picked.length < cap && !seenKinds.has(item.a.kind)) { seenKinds.add(item.a.kind); used.add(item.idx); picked.push(item.a) } }
+  for (const item of ordered) { if (picked.length < cap && !used.has(item.idx)) { used.add(item.idx); picked.push(item.a) } }
+  return picked
+}
+
 function detectRouteAnomalies(metas: readonly RouteRuntimeMeta[], tiers: GreyBoxBehavioralDossier['personaTiers']): BehavioralDossierAnomaly[] {
   const anomalies: BehavioralDossierAnomaly[] = [], seen = new Set<string>()
-  const push = (a: BehavioralDossierAnomaly) => {
-    const k = `${a.kind}|${a.origin}|${a.method}|${a.path}|${a.persona}`
-    if (!seen.has(k) && anomalies.length < 32) { seen.add(k); anomalies.push(a) }
-  }
+  const push = (a: BehavioralDossierAnomaly) => { const k = `${a.kind}|${a.origin}|${a.method}|${a.path}|${a.persona}`; if (!seen.has(k)) { seen.add(k); anomalies.push(a) } }
   for (const meta of metas) {
     const p = meta.profile, isHealth = HEALTH_PATH_RE.test(p.path), headers = p.headers ?? {}
     const sensKeys = Object.keys(p.responseKeys ?? {}).filter(k => SENSITIVE_DATA_KEY_RE.test(k))
     const customX = Object.keys(headers).filter(h => h.startsWith('x-')), anonStatus = p.statuses.anonymous
+    const anonGot2xx = anonStatus !== undefined && anonStatus >= 200 && anonStatus < 300
     const isPublicSpec = Boolean(meta.authRequirement && PUBLIC_AUTH_RE.test(meta.authRequirement))
+    const cacheHeader = headers['cache-control'] ?? headers['cdn-cache-control'] ?? headers['surrogate-control'] ?? ''
 
-    if (tiers.revokedStale) {
+    if (tiers.revokedStale && !anonGot2xx) {
       const revStatus = p.statuses[tiers.revokedStale]
       if (revStatus !== undefined && revStatus >= 200 && revStatus < 300) {
-        const anonBlocked = anonStatus === 401 || anonStatus === 403
-        const isStream = Boolean(p.streamEventKeys) || headers['content-type']?.includes('text/event-stream')
+        const anonBlocked = anonStatus === 401 || anonStatus === 403, isStream = Boolean(p.streamEventKeys) || headers['content-type']?.includes('text/event-stream')
         if (anonBlocked || isStream || (!isPublicSpec && !isHealth && (anonStatus === undefined || anonStatus >= 400))) {
           push({ kind: 'revoked_persona_2xx', origin: p.origin, method: p.method, path: p.path, persona: tiers.revokedStale, status: revStatus, detail: anonBlocked ? `revoked persona got ${revStatus} while anonymous got ${anonStatus}` : `revoked persona got ${revStatus} on protected/stream route` })
         }
       }
     }
-    if (headers['cache-control'] && CACHE_PUBLIC_RE.test(headers['cache-control']) && (customX.length > 0 || sensKeys.length > 0)) {
+    if (cacheHeader && CACHE_PUBLIC_RE.test(cacheHeader) && (customX.length > 0 || sensKeys.length > 0)) {
       const actor = tiers.primaryMember ?? 'anonymous'
-      push({ kind: 'public_cache_with_custom_header', origin: p.origin, method: p.method, path: p.path, persona: actor, status: p.statuses[actor] ?? 200, detail: `Cache-Control=${headers['cache-control']}${customX.length ? ` with ${customX.slice(0, 3).join(',')}` : ' with user/tenant keys'}` })
+      push({ kind: 'public_cache_with_custom_header', origin: p.origin, method: p.method, path: p.path, persona: actor, status: p.statuses[actor] ?? 200, detail: `Cache-Control=${cacheHeader}${customX.length ? ` with ${customX.slice(0, 3).join(',')}` : ' with user/tenant keys'}` })
     }
     for (const [persona, status] of Object.entries(p.statuses)) {
       if (status >= 300 && status < 400 && headers.location) { push({ kind: 'redirect_3xx_location', origin: p.origin, method: p.method, path: p.path, persona, status, detail: `redirect ${status} -> ${headers.location}` }); break }
     }
     if (!isHealth && sensKeys.length > 0) {
-      if (anonStatus !== undefined && anonStatus >= 200 && anonStatus < 300) {
-        push({ kind: 'cross_tenant_or_unauth_2xx', origin: p.origin, method: p.method, path: p.path, persona: 'anonymous', status: anonStatus, detail: `unauthenticated ${anonStatus} exposing keys [${sensKeys.slice(0, 4).join(',')}]` })
-      } else if (tiers.crossTenantMember) {
+      if (anonGot2xx) push({ kind: 'cross_tenant_or_unauth_2xx', origin: p.origin, method: p.method, path: p.path, persona: 'anonymous', status: anonStatus!, detail: `unauthenticated ${anonStatus} exposing keys [${sensKeys.slice(0, 4).join(',')}]` })
+      else if (tiers.crossTenantMember) {
         const ctStatus = p.statuses[tiers.crossTenantMember]
-        if (ctStatus !== undefined && ctStatus >= 200 && ctStatus < 300 && HAS_PATH_PARAM_RE.test(p.path)) {
-          push({ kind: 'cross_tenant_or_unauth_2xx', origin: p.origin, method: p.method, path: p.path, persona: tiers.crossTenantMember, status: ctStatus, detail: `cross-tenant member got ${ctStatus} exposing [${sensKeys.slice(0, 4).join(',')}]` })
-        }
+        if (ctStatus !== undefined && ctStatus >= 200 && ctStatus < 300 && HAS_PATH_PARAM_RE.test(p.path)) push({ kind: 'cross_tenant_or_unauth_2xx', origin: p.origin, method: p.method, path: p.path, persona: tiers.crossTenantMember, status: ctStatus, detail: `cross-tenant member got ${ctStatus} exposing [${sensKeys.slice(0, 4).join(',')}]` })
       }
     }
     if (tiers.multiTenant) {
@@ -332,14 +346,11 @@ function detectRouteAnomalies(metas: readonly RouteRuntimeMeta[], tiers: GreyBox
       const ck0 = meta.rawCacheKeysByPersona.get(k0), ck1 = meta.rawCacheKeysByPersona.get(k1)
       const perm0 = meta.permSignatureByPersona.get(k0), perm1 = meta.permSignatureByPersona.get(k1)
       const e0 = meta.hasElevatedPermByPersona.get(k0) ?? false, e1 = meta.hasElevatedPermByPersona.get(k1) ?? false
-      if (ck0 && ck1 && ck0 === ck1) {
-        push({ kind: 'dual_tenant_cross_org_diff', origin: p.origin, method: p.method, path: p.path, persona: tiers.multiTenant, status: p.statuses[tiers.multiTenant] ?? 200, detail: 'multi-tenant persona observed identical cacheKey across two distinct org scopes' })
-      } else if ((perm0 && perm1 && perm0 !== perm1) || (e0 !== e1) || (e0 && e1)) {
-        push({ kind: 'dual_tenant_cross_org_diff', origin: p.origin, method: p.method, path: p.path, persona: tiers.multiTenant, status: p.statuses[tiers.multiTenant] ?? 200, detail: 'multi-tenant persona observed divergent or elevated permissions across org scopes' })
-      }
+      if (ck0 && ck1 && ck0 === ck1) push({ kind: 'dual_tenant_cross_org_diff', origin: p.origin, method: p.method, path: p.path, persona: tiers.multiTenant, status: p.statuses[tiers.multiTenant] ?? 200, detail: 'multi-tenant persona observed identical cacheKey across two distinct org scopes' })
+      else if ((perm0 && perm1 && perm0 !== perm1) || (e0 !== e1) || (e0 && e1)) push({ kind: 'dual_tenant_cross_org_diff', origin: p.origin, method: p.method, path: p.path, persona: tiers.multiTenant, status: p.statuses[tiers.multiTenant] ?? 200, detail: 'multi-tenant persona observed divergent or elevated permissions across org scopes' })
     }
   }
-  return anomalies
+  return selectPrioritizedAnomalies(anomalies, 24)
 }
 
 async function runPool(tasks: ReadonlyArray<() => Promise<void>>, concurrency: number): Promise<void> {
@@ -362,50 +373,55 @@ function recordInMemoryTenantIndicators(meta: RouteRuntimeMeta, key: string, par
   }
 }
 
-async function probeReadMatrix(ctx: ProbeContext, readOps: readonly WorldGraphDeclaredOperation[]): Promise<void> {
-  const bareReads = readOps.filter(op => !op.pathTemplate.includes(':') && !op.pathTemplate.includes('{'))
-  const paramReads = readOps.filter(op => op.pathTemplate.includes(':') || op.pathTemplate.includes('{'))
-  const phaseATasks: Array<() => Promise<void>> = []
-  for (const op of bareReads) {
-    const normPath = normalizeRouteTemplate(op.pathTemplate), isStream = STREAM_PATH_RE.test(normPath)
-    const meta = ctx.getOrCreateMeta(op.origin, op.method, normPath, op.authRequirement)
-    for (const persona of ctx.personas) {
-      phaseATasks.push(async () => {
-        const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: op.pathTemplate, persona, headers: isStream ? { accept: 'text/event-stream, application/json' } : { accept: 'application/json' }, timeoutMs: isStream ? ctx.streamTimeoutMs : ctx.requestTimeoutMs })
-        if (!ex) return
-        ctx.absorbReadResult(meta, persona, ex, persona.slot === 'primaryMember')
-        if ((isStream || (ex.respHeaders['content-type'] ?? '').toLowerCase().includes('text/event-stream')) && !meta.profile.streamEventKeys) {
-          ctx.streamCandidates.set(`${op.origin}|${normPath}`, { origin: op.origin, path: normPath, resolvedPath: op.pathTemplate })
-        }
-      })
-    }
+const CACHE_HEADER_KEYS = new Set(['cache-control', 'cdn-cache-control', 'surrogate-control'])
+function mergeNotableHeaders(prev: Record<string, string> | undefined, notable: Record<string, string> | undefined, status: number): Record<string, string> | undefined {
+  if (!notable) return prev
+  const merged = { ...(prev ?? {}) }
+  for (const [hk, hv] of Object.entries(notable)) {
+    if (CACHE_HEADER_KEYS.has(hk) && merged[hk] && CACHE_PUBLIC_RE.test(merged[hk]!) && !CACHE_PUBLIC_RE.test(hv)) continue
+    if (merged[hk] && !(status >= 200 && status < 300) && hk !== 'location') continue
+    merged[hk] = hv
   }
-  await runPool(phaseATasks, ctx.concurrency)
+  return merged
+}
+const canProbeCrossTenantOnRoute = (normPath: string, authRequirement: string | undefined, meta: RouteRuntimeMeta): boolean => {
+  if (SEARCH_OR_LIST_PATH_RE.test(normPath) || HEALTH_PATH_RE.test(normPath)) return false
+  if ((authRequirement && PUBLIC_AUTH_RE.test(authRequirement)) || CROSS_TENANT_SAFE_PATH_RE.test(normPath)) return true
+  const h = meta.profile.headers ?? {}
+  return CACHE_PUBLIC_RE.test(h['cache-control'] ?? h['cdn-cache-control'] ?? h['surrogate-control'] ?? '') || Boolean(h.vary)
+}
+const readOpPriority = (op: WorldGraphDeclaredOperation): number => {
+  const p = normalizeRouteTemplate(op.pathTemplate)
+  return (STREAM_PATH_RE.test(p) ? 40 : 0) + (CROSS_TENANT_SAFE_PATH_RE.test(p) ? 30 : 0) + (HIGH_SIGNAL_PATH_RE.test(p) ? 20 : 0) - (HEALTH_PATH_RE.test(p) ? 50 : 0)
+}
 
-  const phaseBTasks: Array<() => Promise<void>> = [], primaryTenant = ctx.primaryPersona.tenants[0]
-  for (const op of paramReads) {
-    const normPath = normalizeRouteTemplate(op.pathTemplate), rawPath = ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate
-    const isStream = STREAM_PATH_RE.test(normPath), meta = ctx.getOrCreateMeta(op.origin, op.method, normPath, op.authRequirement)
-    const resolved = resolveBenignPath(rawPath, ctx.idBag, primaryTenant)
-    const hasTenantParam = [...rawPath.matchAll(PATH_PARAM_RE)].some(m => TENANT_PARAM_RE.test(m[1] ?? m[2] ?? ''))
+async function probeReadMatrix(ctx: ProbeContext, readOps: readonly WorldGraphDeclaredOperation[]): Promise<void> {
+  const orderedReads = [...readOps].sort((a, b) => readOpPriority(b) - readOpPriority(a))
+  const bareReads = orderedReads.filter(op => !op.pathTemplate.includes(':') && !op.pathTemplate.includes('{'))
+  const paramReads = orderedReads.filter(op => op.pathTemplate.includes(':') || op.pathTemplate.includes('{'))
+  const runRoutePersonas = async (op: WorldGraphDeclaredOperation, rawPath: string, resolved: string, hasTenantParam: boolean) => {
+    const normPath = normalizeRouteTemplate(op.pathTemplate), isStream = STREAM_PATH_RE.test(normPath), isHealth = HEALTH_PATH_RE.test(normPath)
+    const meta = ctx.getOrCreateMeta(op.origin, op.method, normPath, op.authRequirement)
+    const reqHeaders = isStream ? { accept: 'text/event-stream, application/json' } : { accept: 'application/json, */*;q=0.8' }
+    const timeoutMs = isStream ? ctx.streamTimeoutMs : ctx.requestTimeoutMs
     for (const persona of ctx.personas) {
+      if ((isHealth && persona.slot !== 'primaryMember' && persona.slot !== 'anonymous') || (persona.slot === 'crossTenantMember' && !canProbeCrossTenantOnRoute(normPath, op.authRequirement, meta))) continue
       if (persona.slot === 'multiTenant' && hasTenantParam && persona.tenants.length >= 2) {
-        for (let ti = 0; ti < 2; ti += 1) {
-          const tPath = resolveBenignPath(rawPath, ctx.idBag, persona.tenants[ti]!)
-          phaseBTasks.push(async () => { const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: tPath, persona, headers: { accept: 'application/json' }, timeoutMs: isStream ? ctx.streamTimeoutMs : ctx.requestTimeoutMs }); if (ex) ctx.absorbReadResult(meta, persona, ex, false, `${persona.handle}@${ti}`) })
-        }
-      } else {
-        phaseBTasks.push(async () => {
-          const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolved, persona, headers: isStream ? { accept: 'text/event-stream, application/json' } : { accept: 'application/json' }, timeoutMs: isStream ? ctx.streamTimeoutMs : ctx.requestTimeoutMs })
-          if (!ex) return
-          ctx.absorbReadResult(meta, persona, ex, persona.slot === 'primaryMember')
-          if ((isStream || (ex.respHeaders['content-type'] ?? '').toLowerCase().includes('text/event-stream')) && !meta.profile.streamEventKeys) {
-            ctx.streamCandidates.set(`${op.origin}|${normPath}`, { origin: op.origin, path: normPath, resolvedPath: resolved })
-          }
-        })
+        for (let ti = 0; ti < 2; ti += 1) { const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolveBenignPath(rawPath, ctx.idBag, persona.tenants[ti]!), persona, headers: reqHeaders, timeoutMs }); if (ex) ctx.absorbReadResult(meta, persona, ex, false, `${persona.handle}@${ti}`) }
+        continue
       }
+      const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolved, persona, headers: reqHeaders, timeoutMs })
+      if (!ex) continue
+      ctx.absorbReadResult(meta, persona, ex, persona.slot === 'primaryMember')
+      if ((isStream || (ex.respHeaders['content-type'] ?? '').toLowerCase().includes('text/event-stream')) && !ctx.streamCandidates.has(`${op.origin}|${normPath}`)) ctx.streamCandidates.set(`${op.origin}|${normPath}`, { origin: op.origin, path: normPath, rawPath, resolvedPath: resolved })
     }
   }
+  await runPool(bareReads.map(op => () => runRoutePersonas(op, op.pathTemplate, op.pathTemplate, false)), ctx.concurrency)
+  const primaryTenant = ctx.primaryPersona.tenants[0]
+  const phaseBTasks: Array<() => Promise<void>> = paramReads.map(op => async () => {
+    const normPath = normalizeRouteTemplate(op.pathTemplate), rawPath = ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate
+    await runRoutePersonas(op, rawPath, resolveBenignPath(rawPath, ctx.idBag, primaryTenant), [...rawPath.matchAll(PATH_PARAM_RE)].some(m => TENANT_PARAM_RE.test(m[1] ?? m[2] ?? '')))
+  })
   if (ctx.multiPersona && ctx.multiPersona.tenants.length >= 2) {
     for (const op of bareReads.filter(o => !HEALTH_PATH_RE.test(o.pathTemplate)).slice(0, 6)) {
       const meta = ctx.getOrCreateMeta(op.origin, op.method, normalizeRouteTemplate(op.pathTemplate), op.authRequirement)
@@ -420,58 +436,59 @@ async function probeReadMatrix(ctx: ProbeContext, readOps: readonly WorldGraphDe
 
 async function probeMutatingAndDiscovery(
   ctx: ProbeContext, writeOps: readonly WorldGraphDeclaredOperation[],
-  graphqlOps: ReadonlyMap<string, { origin: string; path: string; opNames: string[] }>,
+  graphqlOps: ReadonlyMap<string, { origin: string; path: string; opNames: string[] }>, streamReadOps: readonly WorldGraphDeclaredOperation[],
 ): Promise<BehavioralGraphqlSummary[]> {
   const primaryTenant = ctx.primaryPersona.tenants[0]
-  await runPool(writeOps.map(op => async () => {
-    const normPath = normalizeRouteTemplate(op.pathTemplate), rawPath = ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate
-    const meta = ctx.getOrCreateMeta(op.origin, op.method, normPath, op.authRequirement)
-    const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolveBenignPath(rawPath, ctx.idBag, primaryTenant), persona: ctx.primaryPersona, headers: { 'content-type': 'application/json', accept: 'application/json' }, body: '{}' })
-    if (!ex) return
-    meta.profile.statuses[ctx.primaryPersona.handle] = ex.status
-    const notable = extractNotableHeaders(ex.respHeaders, ctx.secrets)
-    if (notable) meta.profile.headers = { ...(meta.profile.headers ?? {}), ...notable }
-    if (ex.status === 400 || ex.status === 401 || ex.status === 403 || ex.status === 422) {
-      const msg = extractElicitedErrorMessage(ex.body, ctx.secrets); if (msg) meta.profile.elicitedError = msg
-    } else if (ex.status >= 200 && ex.status < 300) {
-      const parsed = parseJsonSafe(ex.body), schema = parsed !== undefined ? extractJsonKeySchema(parsed) : undefined
-      if (schema) meta.profile.responseKeys = { ...(meta.profile.responseKeys ?? {}), ...schema }
-    }
-  }), ctx.concurrency)
-
+  for (const op of streamReadOps) {
+    const normPath = normalizeRouteTemplate(op.pathTemplate), k = `${op.origin}|${normPath}`
+    if (!ctx.streamCandidates.has(k)) ctx.streamCandidates.set(k, { origin: op.origin, path: normPath, rawPath: ctx.rawPaths.get(k) ?? op.pathTemplate })
+  }
   const graphqlResults: BehavioralGraphqlSummary[] = [], discoveryTasks: Array<() => Promise<void>> = []
   for (const cand of ctx.streamCandidates.values()) {
-    const meta = ctx.getOrCreateMeta(cand.origin, 'GET', cand.path)
+    const meta = ctx.getOrCreateMeta(cand.origin, 'GET', cand.path), resolvedPath = cand.resolvedPath ?? resolveBenignPath(cand.rawPath, ctx.idBag, primaryTenant)
     discoveryTasks.push(async () => {
-      const ex = await ctx.probe({ origin: cand.origin, method: 'GET', pathAndQuery: cand.resolvedPath, persona: ctx.primaryPersona, headers: { accept: 'text/event-stream' }, timeoutMs: ctx.streamTimeoutMs })
-      const evKeys = ex ? extractSseEventKeys(ex.body) : undefined
-      if (evKeys) meta.profile.streamEventKeys = { ...(meta.profile.streamEventKeys ?? {}), ...evKeys }
+      if (!meta.profile.streamEventKeys || meta.profile.statuses[ctx.primaryPersona.handle] === undefined) {
+        const ex = await ctx.probe({ origin: cand.origin, method: 'GET', pathAndQuery: resolvedPath, persona: ctx.primaryPersona, headers: { accept: 'text/event-stream' }, timeoutMs: ctx.streamTimeoutMs })
+        if (ex) ctx.absorbReadResult(meta, ctx.primaryPersona, ex, false)
+      }
+      const revStatus = ctx.revokedPersona ? meta.profile.statuses[ctx.revokedPersona.handle] : -1
+      if (ctx.revokedPersona && (revStatus === undefined || (revStatus >= 200 && revStatus < 300))) {
+        const revEx = await ctx.probe({ origin: cand.origin, method: 'GET', pathAndQuery: resolvedPath, persona: ctx.revokedPersona, headers: { accept: 'text/event-stream' }, timeoutMs: ctx.streamTimeoutMs })
+        if (revEx) ctx.absorbReadResult(meta, ctx.revokedPersona, revEx, false)
+      }
     })
   }
   for (const gql of graphqlOps.values()) {
     discoveryTasks.push(async () => {
       const summary: BehavioralGraphqlSummary = { origin: gql.origin, path: gql.path, queries: [], mutations: [] }
       const ex = await ctx.probe({ origin: gql.origin, method: 'POST', pathAndQuery: gql.path, persona: ctx.primaryPersona, headers: { 'content-type': 'application/json', accept: 'application/json' }, body: GRAPHQL_INTROSPECTION_BODY })
-    if (ex && ex.status >= 200 && ex.status < 300) {
-      const parsed = parseJsonSafe(ex.body) as { data?: { __schema?: { queryType?: { fields?: Array<{ name?: string; args?: Array<{ name?: string }> }> }; mutationType?: { fields?: Array<{ name?: string; args?: Array<{ name?: string }> }> } } } } | undefined
-      const fmt = (fields?: Array<{ name?: string; args?: Array<{ name?: string }> }>) => (fields ?? []).slice(0, 20).flatMap(f => {
-        if (typeof f?.name !== 'string' || f.name.startsWith('__')) return []
-        const args = (f.args ?? []).map(a => a?.name).filter((n): n is string => typeof n === 'string').slice(0, 5)
-        return [args.length ? `${f.name}(${args.join(',')})` : f.name]
-      })
-      summary.queries = fmt(parsed?.data?.__schema?.queryType?.fields); summary.mutations = fmt(parsed?.data?.__schema?.mutationType?.fields)
-    }
+      if (ex && ex.status >= 200 && ex.status < 300) {
+        const parsed = parseJsonSafe(ex.body) as { data?: { __schema?: { queryType?: { fields?: Array<{ name?: string; args?: Array<{ name?: string }> }> }; mutationType?: { fields?: Array<{ name?: string; args?: Array<{ name?: string }> }> } } } } | undefined
+        const fmt = (fields?: Array<{ name?: string; args?: Array<{ name?: string }> }>) => (fields ?? []).slice(0, 20).flatMap(f => {
+          if (typeof f?.name !== 'string' || f.name.startsWith('__')) return []
+          const args = (f.args ?? []).map(a => a?.name).filter((n): n is string => typeof n === 'string').slice(0, 5)
+          return [args.length ? `${f.name}(${args.join(',')})` : f.name]
+        })
+        summary.queries = fmt(parsed?.data?.__schema?.queryType?.fields); summary.mutations = fmt(parsed?.data?.__schema?.mutationType?.fields)
+      }
       if (gql.opNames.length > 0) {
         summary.probedOperations = {}
-        for (const opName of gql.opNames.slice(0, 8)) {
-          const opEx = await ctx.probe({ origin: gql.origin, method: 'POST', pathAndQuery: gql.path, persona: ctx.primaryPersona, headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ operationName: opName, query: `query ${opName} { __typename }` }) })
-          if (opEx) summary.probedOperations[opName] = opEx.status
-        }
+        for (const opName of gql.opNames.slice(0, 8)) { const opEx = await ctx.probe({ origin: gql.origin, method: 'POST', pathAndQuery: gql.path, persona: ctx.primaryPersona, headers: { 'content-type': 'application/json', accept: 'application/json' }, body: JSON.stringify({ operationName: opName, query: `query ${opName} { __typename }` }) }); if (opEx) summary.probedOperations[opName] = opEx.status }
       }
       if (summary.queries.length || summary.mutations.length || Object.keys(summary.probedOperations ?? {}).length) graphqlResults.push(summary)
     })
   }
   await runPool(discoveryTasks, ctx.concurrency)
+  await runPool(writeOps.map(op => async () => {
+    const normPath = normalizeRouteTemplate(op.pathTemplate), rawPath = ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate
+    const meta = ctx.getOrCreateMeta(op.origin, op.method, normPath, op.authRequirement)
+    const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolveBenignPath(rawPath, ctx.idBag, primaryTenant), persona: ctx.primaryPersona, headers: { 'content-type': 'application/json', accept: 'application/json' }, body: '{}' })
+    if (!ex) return
+    meta.profile.statuses[ctx.primaryPersona.handle] = ex.status
+    meta.profile.headers = mergeNotableHeaders(meta.profile.headers, extractNotableHeaders(ex.respHeaders, ctx.secrets), ex.status)
+    if (ex.status === 400 || ex.status === 401 || ex.status === 403 || ex.status === 422) { const msg = extractElicitedErrorMessage(ex.body, ctx.secrets); if (msg) meta.profile.elicitedError = msg }
+    else if (ex.status >= 200 && ex.status < 300) { const parsed = parseJsonSafe(ex.body), schema = parsed !== undefined ? extractJsonKeySchema(parsed) : undefined; if (schema) meta.profile.responseKeys = { ...(meta.profile.responseKeys ?? {}), ...schema } }
+  }), ctx.concurrency)
   return graphqlResults
 }
 
@@ -489,13 +506,13 @@ export async function collectGreyBoxBehavioralDossier(input: BehavioralDossierIn
   const declaredOps = extractDeclaredOperations({ specs: input.specs, endpoints: input.endpoints, approvedOrigins: input.approvedOrigins, maxOperations: HARD_MAX_PROBES })
   if (!declaredOps.length) return { version: 1, probesExecuted: 0, budgetLimit, timedOut: false, personaTiers, anomalies: [], routes: [], graphql: [], producerConsumerLinks: [] }
   const deadline = Date.now() + wallTimeoutMs, controller = new AbortController()
-  let timedOut = false, probesExecuted = 0
+  let timedOut = false, probesExecuted = 0, activeBudgetLimit = budgetLimit
   const onParentAbort = () => controller.abort(input.signal?.reason)
   if (input.signal?.aborted) controller.abort(input.signal.reason)
   else input.signal?.addEventListener('abort', onParentAbort, { once: true })
   const timer = setTimeout(() => { timedOut = true; controller.abort(new Error('behavioral dossier wall timeout')) }, wallTimeoutMs)
   if (typeof timer.unref === 'function') timer.unref()
-  const routeMetas = new Map<string, RouteRuntimeMeta>(), idBag = new Map<string, string>(), streamCandidates = new Map<string, { origin: string; path: string; resolvedPath: string }>()
+  const routeMetas = new Map<string, RouteRuntimeMeta>(), idBag = new Map<string, string>(), streamCandidates = new Map<string, { origin: string; path: string; rawPath: string; resolvedPath?: string }>()
   const getOrCreateMeta = (origin: string, method: string, path: string, authRequirement?: string): RouteRuntimeMeta => {
     const k = `${origin}|${method}|${path}`, existing = routeMetas.get(k)
     if (existing) return existing
@@ -503,7 +520,7 @@ export async function collectGreyBoxBehavioralDossier(input: BehavioralDossierIn
     routeMetas.set(k, created); return created
   }
   const probe: ProbeContext['probe'] = async args => {
-    if (controller.signal.aborted || Date.now() >= deadline || probesExecuted >= budgetLimit || !approvedSet.has(args.origin) || !input.grant.canRead(args.origin)) return null
+    if (controller.signal.aborted || Date.now() >= deadline || probesExecuted >= activeBudgetLimit || !approvedSet.has(args.origin) || !input.grant.canRead(args.origin)) return null
     if (args.persona?.originAllowlist && !args.persona.originAllowlist.has(args.origin)) return null
     probesExecuted += 1
     try {
@@ -520,8 +537,7 @@ export async function collectGreyBoxBehavioralDossier(input: BehavioralDossierIn
   }
   const absorbReadResult: ProbeContext['absorbReadResult'] = (meta, persona, ex, harvestIds, tenantTag) => {
     meta.profile.statuses[persona.handle] = ex.status
-    const notable = extractNotableHeaders(ex.respHeaders, input.secrets)
-    if (notable) meta.profile.headers = { ...(meta.profile.headers ?? {}), ...notable }
+    meta.profile.headers = mergeNotableHeaders(meta.profile.headers, extractNotableHeaders(ex.respHeaders, input.secrets), ex.status)
     if ((ex.respHeaders['content-type'] ?? ex.mediaType ?? '').toLowerCase().includes('text/event-stream')) {
       const evKeys = extractSseEventKeys(ex.body); if (evKeys) meta.profile.streamEventKeys = { ...(meta.profile.streamEventKeys ?? {}), ...evKeys }; return
     }
@@ -551,9 +567,17 @@ export async function collectGreyBoxBehavioralDossier(input: BehavioralDossierIn
       }
     }
     const rawPaths = extractRawSpecPathMap(input.specs, input.approvedOrigins)
-    const ctx: ProbeContext = { personas, primaryPersona: personas.find(p => p.slot === 'primaryMember') ?? personas[0]!, multiPersona: personas.find(p => p.slot === 'multiTenant'), secrets: input.secrets, requestTimeoutMs, streamTimeoutMs, concurrency, idBag, rawPaths, streamCandidates, getOrCreateMeta, probe, absorbReadResult }
+    const revokedPersona = personas.find(p => p.slot === 'revokedStale')
+    const streamReadOps = readOps.filter(op => STREAM_PATH_RE.test(normalizeRouteTemplate(op.pathTemplate)))
+    const discoveryDemand = writeOps.length + streamReadOps.length * (revokedPersona ? 2 : 1) + [...graphqlOps.values()].reduce((n, g) => n + 1 + Math.min(8, g.opNames.length), 0)
+    const reservedDiscovery = discoveryDemand === 0 ? 0
+      : budgetLimit >= 160 ? Math.min(Math.max(RESERVED_DISCOVERY_PROBES, Math.min(120, discoveryDemand + 8)), Math.floor(budgetLimit * 0.5))
+      : Math.min(discoveryDemand + 2, Math.max(1, Math.floor(budgetLimit * 0.45)))
+    const ctx: ProbeContext = { personas, primaryPersona: personas.find(p => p.slot === 'primaryMember') ?? personas[0]!, revokedPersona, multiPersona: personas.find(p => p.slot === 'multiTenant'), secrets: input.secrets, requestTimeoutMs, streamTimeoutMs, concurrency, idBag, rawPaths, streamCandidates, getOrCreateMeta, probe, absorbReadResult }
+    activeBudgetLimit = Math.max(1, budgetLimit - reservedDiscovery)
     await probeReadMatrix(ctx, readOps)
-    const graphql = await probeMutatingAndDiscovery(ctx, writeOps, graphqlOps)
+    activeBudgetLimit = budgetLimit
+    const graphql = await probeMutatingAndDiscovery(ctx, writeOps, graphqlOps, streamReadOps)
     const allMetas = [...routeMetas.values()].filter(m => Object.keys(m.profile.statuses).length > 0)
     const anomalies = detectRouteAnomalies(allMetas, personaTiers)
     const producerConsumerLinks = buildProducerConsumerLinks(allMetas, declaredOps, rawPaths)
@@ -569,7 +593,23 @@ export async function collectGreyBoxBehavioralDossier(input: BehavioralDossierIn
   }
 }
 
-/** Deterministically compact a dossier to fit strictly within `maxBytes` UTF-8 JSON bytes (default 6 KB). */
+const isProtectedRoute = (r: BehavioralRouteProfile): boolean => Boolean(r.elicitedError || r.streamEventKeys || Object.keys(r.headers ?? {}).some(h => h.startsWith('x-') || h === 'location' || ((h === 'cache-control' || h === 'cdn-cache-control' || h === 'surrogate-control') && CACHE_PUBLIC_RE.test(r.headers?.[h] ?? ''))))
+
+function prioritizeInformativeRoutes(routes: readonly BehavioralRouteProfile[], anomalies: readonly BehavioralDossierAnomaly[], cap: number): BehavioralRouteProfile[] {
+  const anomKeys = new Set(anomalies.map(a => `${a.origin}|${a.method}|${a.path}`))
+  const score = (r: BehavioralRouteProfile) => (r.streamEventKeys ? 60 : 0) + (r.elicitedError ? 55 : 0) + (Object.keys(r.headers ?? {}).some(h => h.startsWith('x-') || h === 'location') ? 45 : 0) + (anomKeys.has(`${r.origin}|${r.method}|${r.path}`) ? 35 : 0) + (HIGH_SIGNAL_PATH_RE.test(r.path) ? 15 : 0) + (Object.keys(r.responseKeys ?? {}).length > 0 ? 10 : 0)
+  const informative = routes.filter(r => isProtectedRoute(r) || Object.keys(r.responseKeys ?? {}).length > 0)
+  const ordered = (informative.length ? informative : [...routes]).map((r, idx) => ({ r, idx, score: score(r) })).sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+  const pinned: BehavioralRouteProfile[] = [], used = new Set<number>()
+  for (const pred of [(r: BehavioralRouteProfile) => Boolean(r.streamEventKeys), (r: BehavioralRouteProfile) => Boolean(r.elicitedError), (r: BehavioralRouteProfile) => Object.keys(r.headers ?? {}).some(h => h.startsWith('x-') || h === 'location')]) {
+    const hit = ordered.find(item => !used.has(item.idx) && pred(item.r))
+    if (hit && pinned.length < cap) { used.add(hit.idx); pinned.push(hit.r) }
+  }
+  for (const item of ordered) { if (pinned.length < cap && !used.has(item.idx)) { used.add(item.idx); pinned.push(item.r) } }
+  return pinned
+}
+
+/** Deterministically compact a dossier to fit strictly within `maxBytes` UTF-8 JSON bytes (default 10 KB) with balanced per-section preservation. */
 export function compactBehavioralDossierForPrompt(dossier: GreyBoxBehavioralDossier, maxBytes = BEHAV_DOSSIER_PROMPT_MAX_BYTES): GreyBoxBehavioralDossier {
   const out: GreyBoxBehavioralDossier = {
     version: 1, probesExecuted: dossier.probesExecuted, budgetLimit: dossier.budgetLimit, timedOut: dossier.timedOut,
@@ -579,16 +619,30 @@ export function compactBehavioralDossierForPrompt(dossier: GreyBoxBehavioralDoss
     producerConsumerLinks: [...dossier.producerConsumerLinks],
   }
   const fits = () => Buffer.byteLength(JSON.stringify(out), 'utf8') <= maxBytes
-  for (const [list, floor] of [[out.routes, 0], [out.graphql, 0], [out.producerConsumerLinks, 8], [out.anomalies, 8], [out.producerConsumerLinks, 0], [out.anomalies, 0]] as const) while (list.length > floor && !fits()) (list as unknown[]).pop()
+  if (fits()) return out
+  out.anomalies = selectPrioritizedAnomalies(out.anomalies, 10)
+  out.routes = prioritizeInformativeRoutes(out.routes, out.anomalies, 16)
+  if (out.producerConsumerLinks.length > 10) out.producerConsumerLinks = out.producerConsumerLinks.slice(0, 10)
+  if (fits()) return out
+  const trimTo = (anoms: number, links: number, routes: number) => {
+    if (!fits() && out.anomalies.length > anoms) out.anomalies = selectPrioritizedAnomalies(out.anomalies, anoms)
+    if (!fits() && out.producerConsumerLinks.length > links) out.producerConsumerLinks.length = links
+    if (!fits() && out.routes.length > routes) out.routes.length = routes
+  }
+  const kindFloor = Math.min(out.anomalies.length, new Set(out.anomalies.map(a => a.kind)).size)
+  trimTo(Math.max(kindFloor, 6), 6, 10); trimTo(Math.max(kindFloor, 4), 4, 6)
+  if (!fits()) for (const g of out.graphql) { if (g.queries.length > 8) g.queries.length = 8; if (g.mutations.length > 8) g.mutations.length = 8 }
+  trimTo(Math.min(out.anomalies.length, Math.max(2, kindFloor)), 3, 4)
+  for (const [list, floor] of [[out.routes, 2], [out.producerConsumerLinks, 2], [out.anomalies, 2], [out.graphql, 1], [out.routes, 1], [out.producerConsumerLinks, 1], [out.anomalies, 1], [out.routes, 0], [out.producerConsumerLinks, 0], [out.anomalies, 0], [out.graphql, 0]] as const) while (list.length > floor && !fits()) (list as unknown[]).pop()
   return out
 }
 
 /** Ultra-compact projection for `WorldGraphSnapshot` (Round-1+ planner turns). */
-export function summarizeBehavioralDossierForWorldGraph(dossier: GreyBoxBehavioralDossier, maxBytes = 2_048): GreyBoxBehavioralDossierSummary | undefined {
+export function summarizeBehavioralDossierForWorldGraph(dossier: GreyBoxBehavioralDossier, maxBytes = 3_072): GreyBoxBehavioralDossierSummary | undefined {
   const elicitedErrors = dossier.routes.filter((r): r is BehavioralRouteProfile & { elicitedError: string } => Boolean(r.elicitedError)).slice(0, 12).map(r => ({ origin: r.origin, method: r.method, path: r.path, error: r.elicitedError }))
   if (!dossier.anomalies.length && !dossier.producerConsumerLinks.length && !elicitedErrors.length && !dossier.graphql.length) return undefined
-  const summary: GreyBoxBehavioralDossierSummary = { probesExecuted: dossier.probesExecuted, anomalies: dossier.anomalies.slice(0, 12), producerConsumerLinks: dossier.producerConsumerLinks.slice(0, 12), elicitedErrors, graphql: dossier.graphql.slice(0, 4) }
+  const summary: GreyBoxBehavioralDossierSummary = { probesExecuted: dossier.probesExecuted, anomalies: selectPrioritizedAnomalies(dossier.anomalies, 10), producerConsumerLinks: dossier.producerConsumerLinks.slice(0, 10), elicitedErrors, graphql: dossier.graphql.slice(0, 4) }
   const fits = () => Buffer.byteLength(JSON.stringify(summary), 'utf8') <= maxBytes
-  for (const list of [summary.elicitedErrors, summary.graphql, summary.producerConsumerLinks, summary.anomalies]) while (list.length > 0 && !fits()) list.pop()
+  for (const [list, floor] of [[summary.anomalies, 4], [summary.producerConsumerLinks, 4], [summary.elicitedErrors, 4], [summary.graphql, 2], [summary.anomalies, 1], [summary.producerConsumerLinks, 1], [summary.elicitedErrors, 1], [summary.graphql, 1], [summary.elicitedErrors, 0], [summary.graphql, 0], [summary.producerConsumerLinks, 0], [summary.anomalies, 0]] as const) while (list.length > floor && !fits()) (list as unknown[]).pop()
   return fits() ? summary : undefined
 }

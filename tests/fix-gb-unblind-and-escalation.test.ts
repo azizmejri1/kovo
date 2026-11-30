@@ -20,6 +20,7 @@ import {
   buildGreyBoxOperationPersonaCoverage,
   capUnproductiveGreyBoxContinuations,
   escalateMintedCapabilityReadOnlyFindings,
+  maintainGreyBoxDispatchQueue,
   MAX_UNPRODUCTIVE_GREYBOX_CONTINUATIONS,
 } from '../src/server/orchestration/planner/greybox-coverage.ts'
 import {
@@ -711,4 +712,109 @@ test('Fix 4.3: escalateMintedCapabilityReadOnlyFindings chains confirmed read-on
     hasLlmProfile: true,
   })
   assert.equal(second.length, 0, 'idempotent: same finding is never escalated twice')
+})
+
+test('Bug 4: maintainGreyBoxDispatchQueue fires escalateMintedCapabilityReadOnlyFindings unconditionally even when freeSlots <= 0 (idempotent, 0% under --no-llm/white-box)', async (t: TestContext) => {
+  const { storage } = makeStore(t)
+  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], tier: 2 })
+  const asset = run.candidates.find(c => run.approved.includes(c.id))!
+  const worker = storage.makeWorker(run, 'investigation', asset, 'Grey-box worker', 'Verify invite chain')
+
+  storage.upsertProjectSpecRaw(run.projectId, {
+    name: 'billing-openapi.json',
+    kind: 'openapi',
+    origin: ORIGIN_API,
+    content: JSON.stringify({
+      openapi: '3.0.3',
+      paths: {
+        '/v1/invites/resolve': { post: { security: [] } },
+        '/v1/invoices': { get: { security: [{ bearer: [] }] } },
+        '/v1/payouts/{id}/approve': {
+          post: {
+            security: [{ bearer: [] }],
+            requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { approved: { type: 'boolean' } } } } } },
+          },
+        },
+      },
+    }),
+  })
+
+  // Queue 12 ready lower-priority steps so freeSlots = 6 - 3 - 12 = -9 <= 0!
+  for (let i = 0; i < 12; i += 1) {
+    storage.addChainStep(run, {
+      title: `Queued exploration step #${i}`,
+      hypothesis: `Explore route ${i}`,
+      category: 'broken-access-control',
+      priority: 60,
+      targetAssetIds: [asset.id],
+      skills: ['multihop-chains'],
+      sourceOrigins: [ORIGIN_API],
+    })
+  }
+
+  const readOnlyComposite = {
+    chainId: 'chain-invite-ro-busy-queue',
+    terminalVulnClass: 'cross_tenant_data_exposure',
+    replayMode: 'fresh_clean_replay',
+    hops: [
+      {
+        hopId: 'hop-1', surface: 'http',
+        target: { origin: ORIGIN_API, method: 'POST', pathAndQuery: '/v1/invites/resolve' },
+        exchangeIds: ['ex-1'], claimedDelta: 'Minted finance bearer token',
+        producedCapabilities: ['cap:hop_1:minted_finance'], consumedCapabilities: [],
+      },
+      {
+        hopId: 'hop-2', surface: 'http',
+        target: { origin: ORIGIN_API, method: 'GET', pathAndQuery: '/v1/invoices' },
+        exchangeIds: ['ex-2'], claimedDelta: 'Read cross-tenant invoices',
+        producedCapabilities: [], consumedCapabilities: ['cap:hop_1:minted_finance'],
+      },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop-1', toHopId: 'hop-2', capabilityHandle: 'cap:hop_1:minted_finance' }],
+    terminalImpact: { terminalHopId: 'hop-2', claimedImpact: 'Unauthorized read', preChainControlExchangeIds: ['ex-ctrl'], postChainReadbackExchangeIds: ['ex-2'] },
+  }
+  const findingId = 'finding-ro-busy-queue'
+  const spec = storage.createReplaySpec(
+    run, worker, findingId,
+    {
+      version: 1, origin: ORIGIN_API, title: 'replay-ro', category: 'broken-access-control',
+      cwe: 'CWE-863', severity: 'high', severityRationale: 'Minted token crosses tenant boundary.',
+      impact: 'Unauthorized tenant access.', remediation: 'Enforce scope checks.',
+      class: 'access_control_differential', steps: [{ id: 's1', method: 'GET', url: `${ORIGIN_API}/v1/invoices` }], expect: { status: [200] },
+    } as unknown as Parameters<typeof storage.createReplaySpec>[3],
+    [ORIGIN_API],
+    { verifiedInline: true, lastVerificationDiff: { verdict: 'confirmed', summary: 'Confirmed', expected: { status: 403 }, observed: { status: 200 }, stepDiffs: [] } as unknown as NonNullable<Parameters<typeof storage.createReplaySpec>[5]>['lastVerificationDiff'] },
+  )
+  storage.setReplaySpecProof(run.id, spec.id, {
+    replaySpecId: spec.id, findingId, verdict: 'confirmed', runtime: 'ts',
+    scriptSha256: 'c'.repeat(64), artifactId: 'art-busy', createdAt: Date.now(), compositeReceipt: readOnlyComposite,
+  } as unknown as Parameters<typeof storage.setReplaySpecProof>[2])
+  storage.upsertChainFinding(
+    run, asset.id,
+    {
+      id: findingId, checkId: 'chain', caseId: 'ro-busy-1', origin: ORIGIN_API,
+      category: 'broken-access-control', severity: 'high', status: 'confirmed',
+      title: 'Invite resolve mints token reading invoices', summary: '2-hop read-only proof.',
+      reason: 'Confirmed read-only composite proof.', remediation: 'Restrict invite scope.',
+      cwe: 'CWE-863', evidenceIds: [], scopeRevision: run.scopeRevision,
+      evidence: { compositeReceipt: readOnlyComposite },
+    } as unknown as Parameters<typeof storage.upsertChainFinding>[2],
+    spec.id, [ORIGIN_API], { verificationClass: 'runtime_confirmed' },
+  )
+
+  // Strict 0% under --no-llm, tier 0, and white-box
+  assert.deepEqual(maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 3, noLlm: true, hasLlmProfile: true }), [])
+  assert.deepEqual(maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 3, capabilityTier: 0, hasLlmProfile: true }), [])
+  assert.deepEqual(maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 3, sourceMounted: true, hasLlmProfile: true }), [])
+
+  // Grey-Box LLM-active with freeSlots = 6 - 3 - 12 = -9 <= 0 MUST still fire priority-95 escalation!
+  const escalated = maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 3, sourceMounted: false, hasLlmProfile: true })
+  assert.equal(escalated.length, 1, 'fires minted-capability escalation even when freeSlots <= 0')
+  assert.equal(escalated[0]!.priority, 95, 'queues priority-95 preemption step')
+  assert.ok(escalated[0]!.hypothesis.includes(`[mint_escalation:${findingId}]`))
+  assert.ok(escalated[0]!.hypothesis.includes('/v1/payouts/:id/approve'))
+
+  // Idempotent on subsequent busy-queue ticks
+  const again = maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 3, sourceMounted: false, hasLlmProfile: true })
+  assert.equal(again.length, 0, 'idempotent on subsequent ticks with freeSlots <= 0')
 })

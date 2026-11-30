@@ -64,7 +64,7 @@ export function isStructuredMultiHopStep(step: StructuredMultiHopStepFields): bo
 
 /**
  * Phase-0 pre-Round-0 Grey-Box behavioral recon orchestrator: runs `collectGreyBoxBehavioralDossier`
- * only when `!sourceMounted && capabilityTier > 0 && !noLlm`, compacts to <= 6 KB, persists as a
+ * only when `!sourceMounted && capabilityTier > 0 && !noLlm`, compacts to <= 10 KB, persists as a
  * non-secret `greybox_behavioral_dossier` run fact (so WorldGraph picks it up on Round 1+), and
  * returns the compact dossier for Round-0 threat-model synthesis. Never emits findings directly.
  */
@@ -97,7 +97,7 @@ export async function collectAndPersistGreyBoxBehavioralDossier(
 /**
  * Grey-box Round-0 threat-model synthesis input: strictly LLM-only (`!sourceMounted && capabilityTier > 0 && profilesCount > 0`).
  * Projects a compact schema-only OpenAPI operation catalog across all approved origins + persona tenancy/profiles
- * + Phase-0 endpointParams/apiDependencies + optional compact <= 6 KB Stage-1 behavioral dossier.
+ * + Phase-0 endpointParams/apiDependencies + optional compact <= 10 KB Stage-1 behavioral dossier.
  */
 export function buildGreyBoxThreatModelContext(input: {
   sourceMounted: boolean; capabilityTier: number; profilesCount: number; approvedOrigins: readonly string[]

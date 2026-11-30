@@ -759,15 +759,15 @@ export function synthesizeGreyBoxStalledPlannerFallback(storage: Store, run: Run
   return created
 }
 
-/** Unified Grey-Box LLM dispatch tick maintenance: cap spin/HRC flood, escalate minted caps, and synthesize fallback chains when stalled. */
+/** Unified Grey-Box LLM dispatch tick maintenance: cap spin/HRC flood, unconditionally escalate minted caps, and synthesize fallback chains when stalled. */
 export function maintainGreyBoxDispatchQueue(storage: Store, run: Run, input: GreyBoxQueueOptions & { concurrency: number; activeAssignments: number }): ChainStep[] {
   if (!isGreyBoxLlmActive(storage, run, input)) return []
   capUnproductiveGreyBoxContinuations(storage, run, input)
   capGreyBoxHrcStubFlood(storage, run, input)
+  // Always invoke idempotent priority-95 minted-capability escalation before any freeSlots <= 0 gate so it preempts lower-priority queued work
+  const escalated = escalateMintedCapabilityReadOnlyFindings(storage, run, { ...input, maxSteps: Math.min(2, Math.max(1, Math.floor(input.maxSteps ?? 2))) })
   const readyCount = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length
   const freeSlots = Math.max(0, input.concurrency - input.activeAssignments - readyCount)
-  if (freeSlots <= 0) return []
-  const escalated = escalateMintedCapabilityReadOnlyFindings(storage, run, { ...input, maxSteps: Math.min(2, freeSlots) })
-  if (escalated.length > 0 || readyCount > 0) return escalated
+  if (escalated.length > 0 || readyCount > 0 || freeSlots <= 0) return escalated
   return synthesizeGreyBoxStalledPlannerFallback(storage, run, { ...input, maxSteps: Math.min(3, freeSlots) })
 }
