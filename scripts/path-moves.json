@@ -545,7 +545,7 @@
       "wave": "W4",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "1e3fda3d3da6492dbf4772f9effb4d7f77267e31fb5286b2c6a6f28d9d66446d"
+      "astFingerprint": "27ab32f52cee7f4f3f3bfe072581ea22a3e6077beccf6cf9131f2173dc5f3b97"
     },
     {
       "from": "src/server/verify-rpc.ts",

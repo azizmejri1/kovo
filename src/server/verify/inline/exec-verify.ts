@@ -648,6 +648,27 @@ function parseEndpointAndMethodCandidate(raw: unknown): { endpoint: string; meth
   return { endpoint: trimmed, method: null }
 }
 
+function originFromEndpointUrl(raw: unknown): string | null {
+  const endpoint = parseEndpointAndMethodCandidate(raw)?.endpoint
+  if (!endpoint || !/^https?:\/\//i.test(endpoint)) return null
+  try { return new URL(endpoint).origin } catch { return null }
+}
+
+/** Resolve terminal origin for composite supersession: explicit -> terminal URL -> host-signed terminal exchange -> terminal hop -> finding -> last fallback. */
+function resolveCompositeTerminalOrigin(input: {
+  explicitOrigin?: unknown; endpointCandidates?: readonly unknown[]; receipt?: CompositeProofReceipt | null
+  hostExchanges?: ReadonlyMap<string, HostRecordedExchangeView>; findingOrigin?: string | null; fallbackOrigin?: string | null
+}): string {
+  if (typeof input.explicitOrigin === 'string' && input.explicitOrigin.trim()) return input.explicitOrigin.trim()
+  for (const candidate of input.endpointCandidates ?? []) { const parsed = originFromEndpointUrl(candidate); if (parsed) return parsed }
+  const signedOrigin = input.receipt && input.hostExchanges ? resolveCompositeTerminalExchange(input.receipt, input.hostExchanges)?.origin?.trim() ?? '' : ''
+  if (signedOrigin) return signedOrigin
+  const hops = input.receipt?.hops
+  const termHop = Array.isArray(hops) && hops.length ? (hops.find(h => h.hopId === input.receipt?.terminalImpact?.terminalHopId) ?? hops[hops.length - 1]) : undefined
+  const hopOrigin = (typeof termHop?.target?.origin === 'string' ? termHop.target.origin.trim() : '') || originFromEndpointUrl(termHop?.target?.pathAndQuery) || ''
+  return hopOrigin || input.findingOrigin?.trim() || input.fallbackOrigin?.trim() || ''
+}
+
 export function methodsCompatibleForAgentProofDedupe(
   methodA: string | null | undefined,
   methodB: string | null | undefined,
@@ -770,61 +791,34 @@ function agentProofFindingEvidence(composite: V8CompositeProofBundle | null, gat
   }
 }
 
-function extractExistingFindingTargetMeta(
-  row: typeof findings.$inferSelect,
-  specRow?: ReplaySpecRow,
-): AgentProofTargetInfo {
+function extractExistingFindingTargetMeta(row: typeof findings.$inferSelect, specRow?: ReplaySpecRow): AgentProofTargetInfo {
   const findingObj = row.finding as Finding & { evidence?: Record<string, unknown> }
   const ev = findingObj.evidence && typeof findingObj.evidence === 'object' ? findingObj.evidence : undefined
-  const proofReceiptObj = specRow?.proofReceipt && typeof specRow.proofReceipt === 'object'
-    ? specRow.proofReceipt as unknown as Record<string, unknown>
-    : undefined
+  const proofReceiptObj = specRow?.proofReceipt && typeof specRow.proofReceipt === 'object' ? specRow.proofReceipt as unknown as Record<string, unknown> : undefined
   const compReceipt = (ev?.compositeReceipt ?? proofReceiptObj?.compositeReceipt) as CompositeProofReceipt | undefined
   const compVer = (ev?.compositeVerification ?? proofReceiptObj?.compositeVerification) as CompositeReceiptVerification | undefined
   const terminalHop = compReceipt && Array.isArray(compReceipt.hops)
-    ? (compReceipt.hops.find(h => h.hopId === compReceipt.terminalImpact?.terminalHopId)
-        ?? compReceipt.hops[compReceipt.hops.length - 1])
+    ? (compReceipt.hops.find(h => h.hopId === compReceipt.terminalImpact?.terminalHopId) ?? compReceipt.hops[compReceipt.hops.length - 1])
     : undefined
   const singleReceipt = specRow?.proofReceipt?.receipt
-  const specStep = specRow?.spec && specRow.spec.kind === 'http_chain'
-    ? (specRow.spec.steps.find(step => step.role === 'probe') ?? specRow.spec.steps[0])
-    : undefined
-
-  const endpointCandidates: unknown[] = [
-    ev?.terminalEndpoint,
-    compVer?.terminalEndpoint,
-    terminalHop?.target?.pathAndQuery,
-    singleReceipt?.target?.pathAndQuery,
-    specStep?.request?.pathAndQuery,
-  ]
+  const specStep = specRow?.spec?.kind === 'http_chain' ? (specRow.spec.steps.find(step => step.role === 'probe') ?? specRow.spec.steps[0]) : undefined
   let parsedEndpoint: { endpoint: string; method: string | null } | null = null
-  for (const candidate of endpointCandidates) {
+  for (const candidate of [ev?.terminalEndpoint, compVer?.terminalEndpoint, terminalHop?.target?.pathAndQuery, singleReceipt?.target?.pathAndQuery, specStep?.request?.pathAndQuery]) {
     parsedEndpoint = parseEndpointAndMethodCandidate(candidate)
     if (parsedEndpoint) break
   }
   const endpoint = parsedEndpoint?.endpoint ?? null
   const normalizedEndpoint = endpoint ? normalizeEndpointTemplate(endpoint) : null
-
-  const specMethod = specStep && (
-    !normalizedEndpoint || normalizeEndpointTemplate(specStep.request.pathAndQuery) === normalizedEndpoint
-  )
-    ? normalizeMethodToken(specStep.request.method)
-    : null
-  const method = parsedEndpoint?.method
-    ?? normalizeMethodToken(terminalHop?.target?.method)
-    ?? normalizeMethodToken(singleReceipt?.target?.method)
-    ?? specMethod
-    ?? null
-
-  const rawFamily = ev?.terminalOracleFamily
-    ?? compVer?.terminalOracleFamily
-    ?? compReceipt?.terminalImpact?.oracleFamily
-    ?? null
-  const terminalOracleFamily = typeof rawFamily === 'string' && rawFamily.trim()
-    ? rawFamily.trim().toLowerCase()
-    : null
-
-  return { origin: row.finding.origin || null, endpoint, normalizedEndpoint, method, terminalOracleFamily }
+  const specMethod = specStep && (!normalizedEndpoint || normalizeEndpointTemplate(specStep.request.pathAndQuery) === normalizedEndpoint) ? normalizeMethodToken(specStep.request.method) : null
+  const method = parsedEndpoint?.method ?? normalizeMethodToken(terminalHop?.target?.method) ?? normalizeMethodToken(singleReceipt?.target?.method) ?? specMethod ?? null
+  const rawFamily = ev?.terminalOracleFamily ?? compVer?.terminalOracleFamily ?? compReceipt?.terminalImpact?.oracleFamily ?? null
+  const terminalOracleFamily = typeof rawFamily === 'string' && rawFamily.trim() ? rawFamily.trim().toLowerCase() : null
+  const origin = resolveCompositeTerminalOrigin({
+    explicitOrigin: ev?.terminalOrigin ?? compVer?.terminalOrigin,
+    endpointCandidates: [ev?.terminalEndpoint, compVer?.terminalEndpoint],
+    receipt: compReceipt, findingOrigin: row.finding.origin,
+  }) || null
+  return { origin, endpoint, normalizedEndpoint, method, terminalOracleFamily }
 }
 
 function existingRowHasCompositeProof(
@@ -2788,6 +2782,12 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
 
     const compositeOracleFamily = verification?.terminalOracleFamily ?? receipt.terminalImpact?.oracleFamily ?? null
     const upstreamNonGeneric = upstreamEndpoints.filter(up => !isGenericSharedAuthOrUtilityEndpoint(up.normalizedEndpoint))
+    const incomingEv = (incomingRow?.finding as (Finding & { evidence?: Record<string, unknown> }) | undefined)?.evidence
+    const incomingOrigin = resolveCompositeTerminalOrigin({
+      explicitOrigin: verification?.terminalOrigin ?? incomingEv?.terminalOrigin,
+      endpointCandidates: [verification?.terminalEndpoint, incomingEv?.terminalEndpoint],
+      receipt, hostExchanges, findingOrigin: incomingRow?.finding.origin, fallbackOrigin: upstreamEndpoints[upstreamEndpoints.length - 1]?.origin,
+    })
     const supersededIds: string[] = []
     for (const row of rows) {
       if (row.id === newFindingId || row.supersededByFindingId || row.finding.supersededByFindingId || row.finding.status !== 'confirmed' || row.provenance === 'floor') continue
@@ -2833,9 +2833,9 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
         matchedUpstreamSpecs.push(...directMatchedUpstream)
       } else {
         const resSup = resolveCompositeSupersessionMatch({
-          incomingReceipt: receipt, incomingOrigin: verification?.terminalOrigin ?? upstreamEndpoints[0]?.origin ?? '',
+          incomingReceipt: receipt, incomingOrigin,
           incomingTerminalEndpoint: verification?.terminalEndpoint ?? null, incomingOracleFamily: compositeOracleFamily,
-          incomingUpstreamNonGeneric: upstreamNonGeneric, earlierCompReceipt, earlierOrigin: row.finding.origin,
+          incomingUpstreamNonGeneric: upstreamNonGeneric, earlierCompReceipt, earlierOrigin: earlierMeta.origin || earlierEndpoints[earlierEndpoints.length - 1]?.origin || row.finding.origin,
           earlierTerminalEndpoint: earlierMeta.normalizedEndpoint ? `${earlierMeta.method ?? ''} ${earlierMeta.normalizedEndpoint}`.trim() : null,
           earlierOracleFamily: earlierMeta.terminalOracleFamily, earlierEndpoints, endpointsMatchExact: supersessionEndpointsMatchExact, earlierCwe: row.finding.cwe,
           incomingVulnClass: receipt.terminalVulnClass, incomingCwe: incomingRow?.finding.cwe ?? null, incomingHopActors: chainFindingHopActors(incomingRow?.finding),
