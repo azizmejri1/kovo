@@ -531,11 +531,11 @@ export const isAnchoredRootEdge = (edge: RootViolationEdge | null | undefined): 
  * Two root edges are the same root violation: strict D2=B root-hop origin, compatible root-hop family
  * (absent = wildcard), same boundary class + root route + method, and no conflicting identity anchors.
  *
- * On credential/session mint roots (`acquired_capability_lineage`, `cross_tenant_mint`) sharing the exact
- * `(origin, method, rootStepRouteTemplate, boundaryClass)`:
- *  - a credentialless caller (`'unauthenticated'`) is compatible with an authenticated caller when both edges
- *    are host-anchored (calling a credentialless-capable broken mint route with or without a low-priv session
- *    exercises the same root vulnerability); and
+ * On host-anchored credential/session mint roots (`acquired_capability_lineage`, `cross_tenant_mint`)
+ * sharing the exact `(origin, method, rootStepRouteTemplate, boundaryClass)`:
+ *  - any two callers (`sourcePrincipal`, whether `'unauthenticated'`, `'viewer_a'`, or `'member_b'`) are
+ *    equivalent callers of the same broken mint root when both edges are host-anchored and target
+ *    authorities are compatible; and
  *  - `principal:<tenant>:<role>` target authorities compare by their `principal:<tenant>` tenant scope so
  *    minting different roles inside the same target tenant collapses while distinct target tenants stay separate.
  */
@@ -545,7 +545,7 @@ export function rootViolationEdgesEquivalent(a: RootViolationEdge, b: RootViolat
   const sourceCompatible = (): boolean => {
     const sa = text(a.sourcePrincipal), sb = text(b.sourcePrincipal)
     if (!sa || !sb || sa === sb) return true
-    return isMint && (isUnauthenticatedActor(sa) || isUnauthenticatedActor(sb)) && isAnchoredRootEdge(a) && isAnchoredRootEdge(b)
+    return isMint && isAnchoredRootEdge(a) && isAnchoredRootEdge(b)
   }
   const targetCompatible = (): boolean => {
     const ta = isMint ? canonicalMintAuthority(a.targetAuthority) : text(a.targetAuthority)
@@ -601,9 +601,11 @@ export function rootViolationQuotientMatches(a: DedupSubject, b: DedupSubject, p
 export function rootViolationEdgeKey(edge: RootViolationEdge | null | undefined): string | null {
   if (!isAnchoredRootEdge(edge)) return null
   const part = (v: string | null | undefined): string => (text(v) ?? '*').toLowerCase().replace(/[\s|]+/g, '_')
-  const target = MINT_BOUNDARY_CLASSES.has(edge.boundaryClass) ? canonicalMintAuthority(edge.targetAuthority) : edge.targetAuthority
+  const isMint = MINT_BOUNDARY_CLASSES.has(edge.boundaryClass)
+  const target = isMint ? canonicalMintAuthority(edge.targetAuthority) : edge.targetAuthority
+  const source = isMint ? null : edge.sourcePrincipal
   return ['rve', part(normalizeOrigin(edge.origin)), part(methodToken(edge.rootStepMethod)), part(normalizeEndpointTemplate(edge.rootStepRouteTemplate)),
-    part(edge.boundaryClass), part(target), part(edge.sourcePrincipal), part(edge.identityEvidenceKey)].join('|')
+    part(edge.boundaryClass), part(target), part(source), part(edge.identityEvidenceKey)].join('|')
 }
 
 function terminalOf(subject: DedupSubject): { origin: string; method: string | null; route: string } {

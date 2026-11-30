@@ -276,10 +276,15 @@ test('rootViolationEdgesEquivalent: strict origin/family/class/route and no conf
   assert.equal(rootViolationEdgesEquivalent(edge, { ...edge, rootStepRouteTemplate: '/v1/invites' }, p), false)
   assert.equal(rootViolationEdgesEquivalent(edge, { ...edge, rootStepMethod: 'PUT' }, p), false)
   assert.equal(rootViolationEdgesEquivalent(edge, { ...edge, rootStepMethod: null }, p), true)
-  for (const field of ['sourcePrincipal', 'targetAuthority', 'acquiredCapabilityKind', 'identityEvidenceKey'] as const) {
+  for (const field of ['targetAuthority', 'acquiredCapabilityKind', 'identityEvidenceKey'] as const) {
     assert.equal(rootViolationEdgesEquivalent({ ...edge, [field]: 'x-1' }, { ...edge, [field]: 'x-2' }, p), false, `${field} conflict`)
     assert.equal(rootViolationEdgesEquivalent({ ...edge, [field]: 'x-1' }, { ...edge, [field]: null }, p), true, `${field} one-sided`)
   }
+  // Distinct authenticated callers on a host-anchored mint route share the broken mint root; non-mint boundaries stay strict.
+  assert.equal(rootViolationEdgesEquivalent({ ...edge, sourcePrincipal: 'x-1' }, { ...edge, sourcePrincipal: 'x-2' }, p), true, 'anchored mint sourcePrincipal equivalence')
+  const nonMintEdge: RootViolationEdge = { ...edge, boundaryClass: 'authz_boundary' }
+  assert.equal(rootViolationEdgesEquivalent({ ...nonMintEdge, sourcePrincipal: 'x-1' }, { ...nonMintEdge, sourcePrincipal: 'x-2' }, p), false, 'non-mint sourcePrincipal conflict')
+  assert.equal(rootViolationEdgesEquivalent({ ...nonMintEdge, sourcePrincipal: 'x-1' }, { ...nonMintEdge, sourcePrincipal: null }, p), true, 'non-mint sourcePrincipal one-sided')
 })
 
 // ---------------------------------------------------------------------------------------------

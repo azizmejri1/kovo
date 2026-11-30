@@ -8,9 +8,10 @@
  *  1. Opaque `cap:*` handles never leak into `acquiredCapabilityKind`; distinct per-script handles
  *     (`cap:hop_2:finTok` vs `cap:h1:ownTok`) collapse into 1 finding with `blastRadius[]` rolled up,
  *     while semantic capability kinds remain distinct and cap-only hops still count as mints.
- *  2. Credentialless (`'unauthenticated'`) vs low-priv persona (`'member_b'`) on the same broken mint
- *     route collapse cleanly, while non-mint boundaries, unanchored edges, distinct authenticated
- *     callers, and distinct routes stay separate.
+ *  2. Any two callers (`'unauthenticated'`, `'viewer_a'`, `'member_b'`) on the same host-anchored
+ *     broken mint route collapse cleanly and share one `rootViolationEdgeKey`, while non-mint
+ *     boundaries (`authz_boundary`, `forged_principal`, `revoked_credential_reuse`), unanchored
+ *     edges, distinct target tenants, and distinct routes stay separate.
  *  3. Same target tenant across roles (`principal:org_a:finance` vs `principal:org_a:owner`) collapses
  *     and shares one `rootViolationEdgeKey`, while distinct target tenants (`principal:org_a:owner` vs
  *     `principal:org_b:owner`) and distinct `rootStepRouteTemplate` stay separate; authenticated mint
@@ -410,15 +411,52 @@ test('2/3: unauthenticated vs low-priv persona and finance vs owner in same tena
       false,
       `${nonMint} keeps unauthenticated vs authenticated distinct`,
     )
+    assert.equal(
+      rootViolationEdgesEquivalent(
+        { ...baseEdge, boundaryClass: nonMint, sourcePrincipal: 'member_a' },
+        { ...baseEdge, boundaryClass: nonMint, sourcePrincipal: 'member_b' },
+        DEFAULT_DEDUP_POLICY,
+      ),
+      false,
+      `${nonMint} keeps distinct authenticated personas distinct`,
+    )
   }
   assert.equal(
     rootViolationEdgesEquivalent(
-      { ...baseEdge, sourcePrincipal: 'member_a', targetAuthority: 'principal:org_a:owner' },
+      { ...baseEdge, sourcePrincipal: 'viewer_a', targetAuthority: 'principal:org_a:owner' },
       { ...baseEdge, sourcePrincipal: 'member_b', targetAuthority: 'principal:org_a:owner' },
       DEFAULT_DEDUP_POLICY,
     ),
+    true,
+    'two distinct authenticated callers hitting the same host-anchored broken mint route & tenant collapse',
+  )
+  assert.equal(
+    rootViolationEdgesEquivalent(
+      { ...baseEdge, sourcePrincipal: 'viewer_a', targetAuthority: null },
+      { ...baseEdge, sourcePrincipal: 'member_b', targetAuthority: null },
+      DEFAULT_DEDUP_POLICY,
+    ),
+    true,
+    'two distinct authenticated callers hitting the same broken mint route with null targetAuthority collapse',
+  )
+  assert.equal(
+    rootViolationEdgesEquivalent(
+      { ...baseEdge, sourcePrincipal: 'viewer_a', targetAuthority: 'principal:org_a:owner' },
+      { ...baseEdge, sourcePrincipal: 'member_b', targetAuthority: 'principal:org_b:owner' },
+      DEFAULT_DEDUP_POLICY,
+    ),
     false,
-    'two distinct authenticated personas stay distinct',
+    'distinct target tenants stay separate across callers on a mint route',
+  )
+  assert.equal(
+    rootViolationEdgeKey({ ...baseEdge, sourcePrincipal: 'viewer_a', targetAuthority: 'principal:org_a:owner' }),
+    rootViolationEdgeKey({ ...baseEdge, sourcePrincipal: 'member_b', targetAuthority: 'principal:org_a:finance' }),
+    'host-anchored mint rootViolationEdgeKey omits sourcePrincipal so distinct callers share one canonical key',
+  )
+  assert.notEqual(
+    rootViolationEdgeKey({ ...baseEdge, boundaryClass: 'authz_boundary', sourcePrincipal: 'viewer_a' }),
+    rootViolationEdgeKey({ ...baseEdge, boundaryClass: 'authz_boundary', sourcePrincipal: 'member_b' }),
+    'non-mint rootViolationEdgeKey retains sourcePrincipal',
   )
 
   // End-to-end store chokepoint: unauthFin + memberOwn collapse to 1, while distinctTenant & distinctRoute stay separate (3 total).

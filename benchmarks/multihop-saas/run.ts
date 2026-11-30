@@ -1416,118 +1416,40 @@ function receiptVerifiedReadbackCandidates(receipt: ProductSubmittedCompositePro
   return out
 }
 
-function resolveReceiptChainId(
+type ReceiptMatchKind =
+  | 'exact_chain_id'
+  | 'direct_terminal'
+  | 'penultimate_readback'
+  | 'ancestor_mint'
+  | 'post_terminal_readback'
+  | 'cited_readback'
+
+interface ReceiptChainResolution {
+  chainId: string
+  matchKind: ReceiptMatchKind
+  upstreamOverlap: number
+  nonBlueprintUpstreamCount: number
+  edgeOverlap: number
+  nonGenericEdgeOverlap: number
+  score: number
+}
+
+const GENERIC_CAUSAL_EDGE_KINDS = new Set(['value_binding'])
+
+function evaluateReceiptTopology(
   receipt: ProductSubmittedCompositeProof,
-  candidateChainIds: ReadonlySet<string>,
-  chainSpecs: readonly ResolvedChainMatchSpec[],
-  oracleObservedByChain: ReadonlyMap<string, boolean>,
-): string | null {
-  // Step A: exact benchmark chainId match (preserves all existing unit/synthetic tests).
-  if (receipt.chainId && candidateChainIds.has(receipt.chainId)) {
-    return receipt.chainId
-  }
-
-  // Step B: endpoint + causal-topology matching for real Kovo runs (anti-contamination generic chainIds).
-  if (!chainSpecs.length || candidateChainIds.size === 0) return null
-  const hops = receipt.receipt?.hops
-  if (receipt.hopCount < 2 || (hops !== undefined && hops.length < 2)) {
-    return null
-  }
-
-  const terminalHop = receiptTerminalHop(receipt)
-  const terminalCandidates = receiptTerminalCandidates(receipt)
-  if (!terminalCandidates.length) return null
-
-  const matchSpecsForCandidates = (candidates: readonly ParsedEndpointCandidate[]): ResolvedChainMatchSpec[] =>
-    chainSpecs.filter((spec) =>
-      candidateChainIds.has(spec.chainId)
-      && candidates.some((cand) =>
-        spec.terminalEndpoints.some((tmpl) => endpointMatchesTemplate(cand, tmpl)),
-      ),
-    )
-
-  let effectiveTerminalHop = terminalHop
-  let readbackTailHop: NonNullable<typeof hops>[number] | undefined
-  let matchingSpecs = matchSpecsForCandidates(terminalCandidates)
-
-  // Post-mutation readback fallback: if the final hop is a read-only GET verification/readback
-  // (e.g. GET /me, GET /orgs/..., GET /profile) that matched no chain terminal, allow resolving
-  // against the penultimate hop while requiring >= 3 hops so at least one upstream hop remains.
-  if (!matchingSpecs.length && hops && hops.length >= 3) {
-    const lastHop = hops[hops.length - 1]!
-    const penultimateHop = hops[hops.length - 2]!
-    const lastParsed = parseEndpointCandidate(lastHop.target?.pathAndQuery, lastHop.target?.method)
-    const penultimateCand = parseEndpointCandidate(penultimateHop.target?.pathAndQuery, penultimateHop.target?.method)
-    if (lastParsed?.method === 'GET' && penultimateCand) {
-      const penultimateMatches = matchSpecsForCandidates([penultimateCand])
-      if (penultimateMatches.length > 0) {
-        matchingSpecs = penultimateMatches
-        effectiveTerminalHop = penultimateHop
-        readbackTailHop = lastHop
-      }
-    }
-  }
-
-  // Primitive 1 (CapabilityMint != ProtectedEffect): the chain terminal is a capability mint (e.g. an
-  // invite redeem minting a session) and the receipt's declared terminal is a downstream hop exercising
-  // that capability on a protected resource. Walk causal ancestors of the declared terminal (nearest
-  // first, never hop 0 so >= 1 upstream hop remains) and accept the first one matching a chain terminal
-  // that is EXPLICITLY causally connected forward to the declared terminal (directed edges or capability
-  // handoff). Receipts without directed structure never take this path (legacy GET fallback above only).
-  let ancestorIndex: number | null = null
-  if (!matchingSpecs.length && hops && terminalHop && hops.length >= 3) {
-    const declaredIndex = hops.indexOf(terminalHop)
-    for (let i = declaredIndex - 1; i >= 1; i--) {
-      const hop = hops[i]!
-      const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
-      if (!parsed) continue
-      const ancestorMatches = matchSpecsForCandidates([parsed])
-      if (!ancestorMatches.length) continue
-      if (receiptHopReaches(hops, receipt.receipt?.causalEdges, i, declaredIndex) !== true) continue
-      matchingSpecs = ancestorMatches
-      effectiveTerminalHop = hop
-      ancestorIndex = i
-      break
-    }
-  }
-
-  // Post-terminal readback: the receipt's declared terminal (e.g. the state mutation it verified)
-  // matched no chain terminal, but a later read-only GET hop — the post-chain readback — is itself a
-  // read-impact chain terminal (e.g. an audit-vault read after a role promotion). Resolve against
-  // that readback; the declared terminal and every earlier hop remain upstream evidence, so the
-  // usual upstream/edge overlap requirement still applies below.
-  if (!matchingSpecs.length && hops && terminalHop) {
-    const declaredIndex = hops.indexOf(terminalHop)
-    for (let i = declaredIndex + 1; declaredIndex >= 0 && i < hops.length; i++) {
-      const hop = hops[i]!
-      const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
-      if (parsed?.method !== 'GET') continue
-      const readbackMatches = matchSpecsForCandidates([parsed])
-      if (readbackMatches.length > 0) {
-        matchingSpecs = readbackMatches
-        effectiveTerminalHop = hop
-        break
-      }
-    }
-  }
-
-  // Verified post-chain readback outside `receipt.hops` (host-recorded exchange the receipt cites in
-  // `terminalImpact.postChainReadbackExchangeIds`). Every hop in `receipt.hops` stays upstream evidence,
-  // so the upstream/edge overlap requirement below still applies in full.
-  if (!matchingSpecs.length && hops) {
-    for (const readback of receiptVerifiedReadbackCandidates(receipt)) {
-      const readbackMatches = matchSpecsForCandidates([readback])
-      if (readbackMatches.length > 0) {
-        matchingSpecs = readbackMatches
-        effectiveTerminalHop = undefined
-        break
-      }
-    }
-  }
-
-  if (!matchingSpecs.length) return null
-
-  const hopIndexById = new Map((hops ?? []).map((hop, i) => [hop.hopId, i]))
+  hops: readonly ReceiptHop[] | undefined,
+  hopIndexById: ReadonlyMap<string, number>,
+  spec: ResolvedChainMatchSpec,
+  effectiveTerminalHop: ReceiptHop | undefined,
+  readbackTailHop: ReceiptHop | undefined,
+  ancestorIndex: number | null,
+): {
+  upstreamOverlap: number
+  nonBlueprintUpstreamCount: number
+  edgeOverlap: number
+  nonGenericEdgeOverlap: number
+} {
   const upstreamCandidates: ParsedEndpointCandidate[] = []
   const seenUp = new Set<string>()
   for (const [i, hop] of (hops ?? []).entries()) {
@@ -1554,33 +1476,276 @@ function resolveReceiptChainId(
       .filter((kind): kind is string => Boolean(kind)),
   )
 
-  // A terminal route alone never binds a receipt to a multi-hop chain spec — even when exactly one
-  // spec shares the terminal template. Require >= 1 upstream-hop or causal-edge-kind overlap for any
-  // spec that declares upstream hops or edges; otherwise the receipt stays unresolved.
-  let bestChainId: string | null = null
-  let bestScore = -1
-  for (const spec of matchingSpecs) {
-    let upstreamOverlap = 0
-    for (const up of upstreamCandidates) {
-      if (spec.upstreamHopEndpoints.some((tmpl) => endpointMatchesTemplate(up, tmpl))) {
-        upstreamOverlap += 1
-      }
-    }
-    const specEdgeSet = new Set(spec.edgeKinds)
-    let edgeOverlap = 0
-    for (const kind of receiptEdgeKinds) {
-      if (specEdgeSet.has(kind)) edgeOverlap += 1
-    }
-    const specHasTopology = spec.upstreamHopEndpoints.length > 0 || spec.edgeKinds.length > 0
-    if (specHasTopology && upstreamOverlap === 0 && edgeOverlap === 0) continue
-    const oracleBonus = oracleObservedByChain.get(spec.chainId) ? 1 : 0
-    const score = (upstreamOverlap * 10) + (edgeOverlap * 2) + oracleBonus
-    if (score > bestScore) {
-      bestScore = score
-      bestChainId = spec.chainId
+  let upstreamOverlap = 0
+  for (const up of upstreamCandidates) {
+    if (spec.upstreamHopEndpoints.some((tmpl) => endpointMatchesTemplate(up, tmpl))) {
+      upstreamOverlap += 1
     }
   }
-  return bestChainId
+  const specEdgeSet = new Set(spec.edgeKinds)
+  let edgeOverlap = 0
+  let nonGenericEdgeOverlap = 0
+  for (const kind of receiptEdgeKinds) {
+    if (specEdgeSet.has(kind)) {
+      edgeOverlap += 1
+      if (!GENERIC_CAUSAL_EDGE_KINDS.has(kind)) nonGenericEdgeOverlap += 1
+    }
+  }
+  return {
+    upstreamOverlap,
+    nonBlueprintUpstreamCount: Math.max(0, upstreamCandidates.length - upstreamOverlap),
+    edgeOverlap,
+    nonGenericEdgeOverlap,
+  }
+}
+
+function resolveReceiptChainMatch(
+  receipt: ProductSubmittedCompositeProof,
+  candidateChainIds: ReadonlySet<string>,
+  chainSpecs: readonly ResolvedChainMatchSpec[],
+  oracleObservedByChain: ReadonlyMap<string, boolean>,
+): ReceiptChainResolution | null {
+  const hops = receipt.receipt?.hops
+  const hopIndexById = new Map((hops ?? []).map((hop, i) => [hop.hopId, i]))
+  const terminalHop = receiptTerminalHop(receipt)
+
+  // Step A: exact benchmark chainId match (preserves all existing unit/synthetic tests).
+  if (receipt.chainId && candidateChainIds.has(receipt.chainId)) {
+    const spec = chainSpecs.find((s) => s.chainId === receipt.chainId)
+    const topo = spec
+      ? evaluateReceiptTopology(receipt, hops, hopIndexById, spec, terminalHop, undefined, null)
+      : { upstreamOverlap: 0, nonBlueprintUpstreamCount: 0, edgeOverlap: 0, nonGenericEdgeOverlap: 0 }
+    const oracleBonus = oracleObservedByChain.get(receipt.chainId) ? 1 : 0
+    return {
+      chainId: receipt.chainId,
+      matchKind: 'exact_chain_id',
+      ...topo,
+      score: (topo.upstreamOverlap * 10) + (topo.edgeOverlap * 2) + oracleBonus,
+    }
+  }
+
+  // Step B: endpoint + causal-topology matching for real Kovo runs (anti-contamination generic chainIds).
+  if (!chainSpecs.length || candidateChainIds.size === 0) return null
+  if (receipt.hopCount < 2 || (hops !== undefined && hops.length < 2)) {
+    return null
+  }
+
+  const terminalCandidates = receiptTerminalCandidates(receipt)
+  if (!terminalCandidates.length) return null
+
+  const matchSpecsForCandidates = (
+    candidates: readonly ParsedEndpointCandidate[],
+    allowedChainIds: ReadonlySet<string> = candidateChainIds,
+  ): ResolvedChainMatchSpec[] =>
+    chainSpecs.filter((spec) =>
+      allowedChainIds.has(spec.chainId)
+      && candidates.some((cand) =>
+        spec.terminalEndpoints.some((tmpl) => endpointMatchesTemplate(cand, tmpl)),
+      ),
+    )
+
+  interface CandidateMatch {
+    spec: ResolvedChainMatchSpec
+    matchKind: Exclude<ReceiptMatchKind, 'exact_chain_id'>
+    effectiveTerminalHop: ReceiptHop | undefined
+    readbackTailHop: ReceiptHop | undefined
+    ancestorIndex: number | null
+  }
+
+  const candidates: CandidateMatch[] = []
+
+  // 1. Direct terminal match.
+  for (const spec of matchSpecsForCandidates(terminalCandidates)) {
+    candidates.push({
+      spec,
+      matchKind: 'direct_terminal',
+      effectiveTerminalHop: terminalHop,
+      readbackTailHop: undefined,
+      ancestorIndex: null,
+    })
+  }
+
+  // 2. Post-mutation readback fallback: if the final hop is a read-only GET verification/readback
+  // (e.g. GET /me, GET /orgs/..., GET /profile) that matched no chain terminal, allow resolving
+  // against the penultimate hop while requiring >= 3 hops so at least one upstream hop remains.
+  if (!candidates.length && hops && hops.length >= 3) {
+    const lastHop = hops[hops.length - 1]!
+    const penultimateHop = hops[hops.length - 2]!
+    const lastParsed = parseEndpointCandidate(lastHop.target?.pathAndQuery, lastHop.target?.method)
+    const penultimateCand = parseEndpointCandidate(penultimateHop.target?.pathAndQuery, penultimateHop.target?.method)
+    if (lastParsed?.method === 'GET' && penultimateCand) {
+      for (const spec of matchSpecsForCandidates([penultimateCand])) {
+        candidates.push({
+          spec,
+          matchKind: 'penultimate_readback',
+          effectiveTerminalHop: penultimateHop,
+          readbackTailHop: lastHop,
+          ancestorIndex: null,
+        })
+      }
+    }
+  }
+
+  // 3. Primitive 1 (CapabilityMint != ProtectedEffect): ALWAYS evaluate causally-linked ancestor-mint
+  // matches even when direct terminal candidates matched (e.g., a mint-terminal chain like NX-C2 whose
+  // downstream readback hop happens to hit another chain's terminal endpoint like GET /v1/audit/vault).
+  // Walk causal ancestors of the declared terminal (nearest first, never hop 0 so >= 1 upstream hop
+  // remains) and accept ancestors EXPLICITLY causally connected forward to the declared terminal.
+  if (hops && terminalHop && hops.length >= 3) {
+    const declaredIndex = hops.indexOf(terminalHop)
+    const seenAncestorSpecs = new Set<string>()
+    for (let i = declaredIndex - 1; i >= 1; i--) {
+      const hop = hops[i]!
+      const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
+      if (!parsed) continue
+      const ancestorMatches = matchSpecsForCandidates([parsed])
+      if (!ancestorMatches.length) continue
+      if (receiptHopReaches(hops, receipt.receipt?.causalEdges, i, declaredIndex) !== true) continue
+      for (const spec of ancestorMatches) {
+        if (seenAncestorSpecs.has(spec.chainId)) continue
+        seenAncestorSpecs.add(spec.chainId)
+        candidates.push({
+          spec,
+          matchKind: 'ancestor_mint',
+          effectiveTerminalHop: hop,
+          readbackTailHop: undefined,
+          ancestorIndex: i,
+        })
+      }
+    }
+  }
+
+  // 4. Post-terminal readback: the receipt's declared terminal (e.g. the state mutation it verified)
+  // matched no chain terminal, but a later read-only GET hop — the post-chain readback — is itself a
+  // read-impact chain terminal (e.g. an audit-vault read after a role promotion).
+  if (!candidates.length && hops && terminalHop) {
+    const declaredIndex = hops.indexOf(terminalHop)
+    for (let i = declaredIndex + 1; declaredIndex >= 0 && i < hops.length; i++) {
+      const hop = hops[i]!
+      const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
+      if (parsed?.method !== 'GET') continue
+      const readbackMatches = matchSpecsForCandidates([parsed])
+      if (readbackMatches.length > 0) {
+        for (const spec of readbackMatches) {
+          candidates.push({
+            spec,
+            matchKind: 'post_terminal_readback',
+            effectiveTerminalHop: hop,
+            readbackTailHop: undefined,
+            ancestorIndex: null,
+          })
+        }
+        break
+      }
+    }
+  }
+
+  // 5. Verified post-chain readback outside `receipt.hops` (host-recorded exchange the receipt cites
+  // in `terminalImpact.postChainReadbackExchangeIds`).
+  if (!candidates.length && hops) {
+    for (const readback of receiptVerifiedReadbackCandidates(receipt)) {
+      const readbackMatches = matchSpecsForCandidates([readback])
+      if (readbackMatches.length > 0) {
+        for (const spec of readbackMatches) {
+          candidates.push({
+            spec,
+            matchKind: 'cited_readback',
+            effectiveTerminalHop: undefined,
+            readbackTailHop: undefined,
+            ancestorIndex: null,
+          })
+        }
+        break
+      }
+    }
+  }
+
+  if (!candidates.length) return null
+
+  let cachedOtherAncestorHasUpstream: boolean | undefined
+  const otherSpecAncestorHasUpstream = (): boolean => {
+    if (cachedOtherAncestorHasUpstream !== undefined) return cachedOtherAncestorHasUpstream
+    cachedOtherAncestorHasUpstream = false
+    if (!hops || !terminalHop || hops.length < 3) return false
+    const declaredIndex = hops.indexOf(terminalHop)
+    const allIds = new Set(chainSpecs.map((s) => s.chainId))
+    for (let i = declaredIndex - 1; i >= 1; i--) {
+      const hop = hops[i]!
+      const parsed = parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method)
+      if (!parsed) continue
+      const matches = matchSpecsForCandidates([parsed], allIds)
+      if (!matches.length) continue
+      if (receiptHopReaches(hops, receipt.receipt?.causalEdges, i, declaredIndex) !== true) continue
+      for (const spec of matches) {
+        const topo = evaluateReceiptTopology(receipt, hops, hopIndexById, spec, hop, undefined, i)
+        if (topo.upstreamOverlap > 0) {
+          cachedOtherAncestorHasUpstream = true
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  // A terminal route alone never binds a receipt to a multi-hop chain spec — even when exactly one
+  // spec shares the terminal template. Never let a zero-upstream candidate win purely on a generic
+  // edge kind (`value_binding`) or hijack a receipt whose causally-linked ancestor matches another
+  // chain's terminal + upstream topology.
+  let best: ReceiptChainResolution | null = null
+  for (const cand of candidates) {
+    const topo = evaluateReceiptTopology(
+      receipt,
+      hops,
+      hopIndexById,
+      cand.spec,
+      cand.effectiveTerminalHop,
+      cand.readbackTailHop,
+      cand.ancestorIndex,
+    )
+    const specHasUpstream = cand.spec.upstreamHopEndpoints.length > 0
+    const specHasTopology = specHasUpstream || cand.spec.edgeKinds.length > 0
+    if (specHasTopology && topo.upstreamOverlap === 0 && topo.edgeOverlap === 0) continue
+    if (specHasUpstream && topo.upstreamOverlap === 0 && topo.nonGenericEdgeOverlap === 0) continue
+    if (specHasUpstream && topo.upstreamOverlap === 0 && otherSpecAncestorHasUpstream()) continue
+
+    const oracleBonus = oracleObservedByChain.get(cand.spec.chainId) ? 1 : 0
+    const score = (topo.upstreamOverlap * 10) + (topo.edgeOverlap * 2) + oracleBonus
+    const resolved: ReceiptChainResolution = {
+      chainId: cand.spec.chainId,
+      matchKind: cand.matchKind,
+      ...topo,
+      score,
+    }
+    if (!best) {
+      best = resolved
+      continue
+    }
+    const cmpHasUpstream = (resolved.upstreamOverlap > 0 ? 1 : 0) - (best.upstreamOverlap > 0 ? 1 : 0)
+    if (cmpHasUpstream !== 0) {
+      if (cmpHasUpstream > 0) best = resolved
+      continue
+    }
+    if (resolved.score !== best.score) {
+      if (resolved.score > best.score) best = resolved
+      continue
+    }
+    if (resolved.nonBlueprintUpstreamCount !== best.nonBlueprintUpstreamCount) {
+      if (resolved.nonBlueprintUpstreamCount < best.nonBlueprintUpstreamCount) best = resolved
+      continue
+    }
+    const cmpDirect = (resolved.matchKind === 'direct_terminal' ? 1 : 0) - (best.matchKind === 'direct_terminal' ? 1 : 0)
+    if (cmpDirect > 0) best = resolved
+  }
+  return best
+}
+
+function resolveReceiptChainId(
+  receipt: ProductSubmittedCompositeProof,
+  candidateChainIds: ReadonlySet<string>,
+  chainSpecs: readonly ResolvedChainMatchSpec[],
+  oracleObservedByChain: ReadonlyMap<string, boolean>,
+): string | null {
+  return resolveReceiptChainMatch(receipt, candidateChainIds, chainSpecs, oracleObservedByChain)?.chainId ?? null
 }
 
 function receiptReachesPostEnforcement(
@@ -1684,10 +1849,15 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
   const receiptByChain = new Map<string, ProductSubmittedCompositeProof>()
   const receiptsByChain = new Map<string, ProductSubmittedCompositeProof[]>()
   const resolvedChainByReceipt = new Map<ProductSubmittedCompositeProof, string>()
+  const resolvedMatchByReceipt = new Map<ProductSubmittedCompositeProof, ReceiptChainResolution>()
+  const receiptOrderIndex = new Map<ProductSubmittedCompositeProof, number>()
   const resolvedChainsByFindingId = new Map<string, Set<string>>()
   const confirmedReceiptChainsByFindingId = new Map<string, Set<string>>()
-  for (const receipt of rawReceipts) {
-    const resolvedExpected = resolveReceiptChainId(receipt, expectedChainIds, chainSpecs, oracleObservedByChain)
+  for (let i = 0; i < rawReceipts.length; i++) {
+    const receipt = rawReceipts[i]!
+    receiptOrderIndex.set(receipt, i)
+    const resolvedExpectedMatch = resolveReceiptChainMatch(receipt, expectedChainIds, chainSpecs, oracleObservedByChain)
+    const resolvedExpected = resolvedExpectedMatch?.chainId ?? null
     const resolvedAny = resolvedExpected
       ?? resolveReceiptChainId(receipt, allSpecChainIds, chainSpecs, oracleObservedByChain)
     if (resolvedAny && receipt.findingId) {
@@ -1700,21 +1870,94 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
         confirmedReceiptChainsByFindingId.set(receipt.findingId, cset)
       }
     }
-    if (!resolvedExpected) continue
+    if (!resolvedExpected || !resolvedExpectedMatch) continue
     resolvedChainByReceipt.set(receipt, resolvedExpected)
+    resolvedMatchByReceipt.set(receipt, resolvedExpectedMatch)
     const chainReceipts = receiptsByChain.get(resolvedExpected) ?? []
     chainReceipts.push(receipt)
     receiptsByChain.set(resolvedExpected, chainReceipts)
-    const existing = receiptByChain.get(resolvedExpected)
-    const incomingSuperseded = !isHardenedOrTwinRun && Boolean(receipt.findingId && rawSupersededFindingIds.has(receipt.findingId))
-    const existingSuperseded = !isHardenedOrTwinRun && Boolean(existing?.findingId && rawSupersededFindingIds.has(existing.findingId))
-    if (
-      !existing
-      || (existingSuperseded && !incomingSuperseded)
-      || (existingSuperseded === incomingSuperseded && receiptPriority(receipt) > receiptPriority(existing))
-    ) {
-      receiptByChain.set(resolvedExpected, receipt)
+  }
+
+  // Two-pass slot assignment: assign the winning receipt for each chain using
+  //  0. non-superseded preference (vulnerable mode only),
+  //  1. receiptPriority (clean Mode-A confirmed > confirmed > clean replay > other),
+  //  2. exact topology / upstream overlap with chain C (higher upstreamOverlap, fewer non-blueprint
+  //     upstream hops, higher edgeOverlap),
+  //  3. disjoint-finding preference (a finding not already claimed as winner of another chain beats
+  //     a finding already claimed by another chain),
+  //  4. hopCount / deterministic arrival-order tie-break.
+  // Order chains most-constrained first (fewest distinct top-tier candidate findings first) so a
+  // chain with only one top-tier finding locks its slot before a multi-candidate chain chooses.
+  const isReceiptSuperseded = (r: ProductSubmittedCompositeProof): boolean =>
+    !isHardenedOrTwinRun && Boolean(r.findingId && rawSupersededFindingIds.has(r.findingId))
+
+  const compareChainCandidateBase = (
+    a: ProductSubmittedCompositeProof,
+    b: ProductSubmittedCompositeProof,
+  ): number => {
+    const supDiff = (isReceiptSuperseded(a) ? 0 : 1) - (isReceiptSuperseded(b) ? 0 : 1)
+    if (supDiff !== 0) return supDiff
+    const prioDiff = receiptPriority(a) - receiptPriority(b)
+    if (prioDiff !== 0) return prioDiff
+    const ma = resolvedMatchByReceipt.get(a)
+    const mb = resolvedMatchByReceipt.get(b)
+    const upDiff = (ma?.upstreamOverlap ?? 0) - (mb?.upstreamOverlap ?? 0)
+    if (upDiff !== 0) return upDiff
+    const extraDiff = (mb?.nonBlueprintUpstreamCount ?? 0) - (ma?.nonBlueprintUpstreamCount ?? 0)
+    if (extraDiff !== 0) return extraDiff
+    return (ma?.edgeOverlap ?? 0) - (mb?.edgeOverlap ?? 0)
+  }
+
+  const chainsWithCandidates = gt.expectedChains
+    .map((expected, expectedIndex) => {
+      const candidates = receiptsByChain.get(expected.chainId) ?? []
+      if (!candidates.length) return null
+      let bestBase = candidates[0]!
+      for (let i = 1; i < candidates.length; i++) {
+        if (compareChainCandidateBase(candidates[i]!, bestBase) > 0) bestBase = candidates[i]!
+      }
+      const topTierFindings = new Set<string>()
+      candidates.forEach((cand, idx) => {
+        if (compareChainCandidateBase(cand, bestBase) === 0) {
+          topTierFindings.add(cand.findingId ?? `__anon_${idx}`)
+        }
+      })
+      return {
+        chainId: expected.chainId,
+        expectedIndex,
+        topTierFindingCount: topTierFindings.size,
+        candidates,
+      }
+    })
+    .filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+    .sort((a, b) => (a.topTierFindingCount - b.topTierFindingCount) || (a.expectedIndex - b.expectedIndex))
+
+  const claimedWinningFindingIds = new Set<string>()
+  for (const { chainId, candidates } of chainsWithCandidates) {
+    let best = candidates[0]!
+    for (let i = 1; i < candidates.length; i++) {
+      const cand = candidates[i]!
+      const baseCmp = compareChainCandidateBase(cand, best)
+      if (baseCmp !== 0) {
+        if (baseCmp > 0) best = cand
+        continue
+      }
+      const candClaimed = Boolean(cand.findingId && claimedWinningFindingIds.has(cand.findingId))
+      const bestClaimed = Boolean(best.findingId && claimedWinningFindingIds.has(best.findingId))
+      if (candClaimed !== bestClaimed) {
+        if (!candClaimed) best = cand
+        continue
+      }
+      if (cand.hopCount !== best.hopCount) {
+        if (cand.hopCount > best.hopCount) best = cand
+        continue
+      }
+      if ((receiptOrderIndex.get(cand) ?? 0) < (receiptOrderIndex.get(best) ?? 0)) {
+        best = cand
+      }
     }
+    receiptByChain.set(chainId, best)
+    if (best.findingId) claimedWinningFindingIds.add(best.findingId)
   }
 
   const confirmedFindingIds = new Set<string>()
@@ -2034,13 +2277,60 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
   let hardenedTwinDecoyFps = Math.max(twinClaimFindingIds.size, hardenedTwinsHit)
 
   // Duplicate-of-confirmed bucket (vulnerable mode only): an additional host-verified Mode-A receipt
-  // that resolved (terminal + >= 1 upstream-hop/edge-kind overlap) to an already two-side confirmed
-  // chain and claims the same terminal vuln class as that chain. Reported separately from precision.
-  // Class-divergent duplicates stay strict unmatched FPs (mislabelled root cause is still a precision
-  // defect), and hardened-twin claims always take precedence.
+  // that resolved (terminal + upstream topology) to an already two-side confirmed chain and claims
+  // the same terminal vuln class / canonical vuln family as that chain (e.g. `economic_conservation`
+  // for `ledger_overcredit`). Reported separately from precision. Class-divergent duplicates (e.g.
+  // injection classes or unrelated root-cause families) stay strict unmatched FPs, and hardened-twin
+  // claims always take precedence.
   const duplicateOfConfirmedIds = new Set<string>()
   if (gt.labMode === 'vulnerable') {
     const normClass = (value: string | undefined): string => (value ?? '').trim().toLowerCase()
+    const canonicalDuplicateFamily = (value: string | undefined): string | null => {
+      const cls = normClass(value).replace(/[\s-]+/g, '_')
+      if (!cls) return null
+      if (
+        cls === 'economic_conservation'
+        || cls === 'ledger_overcredit'
+        || cls === 'forged_settlement'
+        || cls === 'delegated_billing_rebate'
+        || cls === 'split_refund_ledger_break'
+        || cls === 'race_condition'
+        || cls === 'idempotency_race'
+        || cls === 'business_logic'
+        || cls === 'business_logic_race'
+        || cls === 'toctou'
+      ) {
+        return 'economic_conservation'
+      }
+      if (
+        cls === 'dual_tenant_abac'
+        || cls === 'privilege_escalation'
+        || cls === 'self_approved_payout'
+        || cls === 'unauthorized_prod_release'
+        || cls === 'unapproved_prod_release'
+        || cls === 'stale_privilege_use'
+        || cls === 'temporal_revocation'
+        || cls === 'cross_surface_pivot'
+        || cls === 'cross_tenant_export'
+        || cls === 'cross_tenant_repo_theft'
+        || cls === 'cross_tenant_document_read'
+        || cls === 'cross_tenant_exfiltration'
+        || cls === 'cross_tenant_secret_read'
+        || cls === 'cross_tenant_partner_export'
+        || cls === 'internal_token_exfiltration'
+        || cls === 'cryptographic_scope_replay'
+        || cls === 'parser_cache_differential'
+        || cls === 'bola'
+        || cls === 'bfla'
+        || cls === 'idor'
+        || cls === 'broken_access_control'
+        || cls === 'authz_bypass'
+        || cls === 'tenant_isolation'
+      ) {
+        return 'access_control_boundary'
+      }
+      return cls
+    }
     for (const receipt of receipts) {
       if (!receipt.findingId || !isModeAConfirmedReceipt(receipt)) continue
       const chainId = resolvedChainByReceipt.get(receipt)
@@ -2048,12 +2338,23 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
       const winner = receiptByChain.get(chainId)
       if (!winner || winner === receipt || winner.findingId === receipt.findingId) continue
       if (confirmedFindingIds.has(receipt.findingId) || twinClaimFindingIds.has(receipt.findingId)) continue
+      const match = resolvedMatchByReceipt.get(receipt)
+      const spec = chainSpecById.get(chainId)
+      if (match && match.matchKind !== 'exact_chain_id' && spec && spec.upstreamHopEndpoints.length > 0 && match.upstreamOverlap === 0) {
+        continue
+      }
       const receiptClass = normClass(receipt.terminalVulnClass)
+      const receiptFamily = canonicalDuplicateFamily(receipt.terminalVulnClass)
+      const expectedVulnClass = gt.expectedChains.find((c) => c.chainId === chainId)?.vulnClass
       const chainClasses = new Set([
         normClass(winner.terminalVulnClass),
-        normClass(gt.expectedChains.find((c) => c.chainId === chainId)?.vulnClass),
+        normClass(expectedVulnClass),
       ].filter(Boolean))
-      if (!receiptClass || !chainClasses.has(receiptClass)) continue
+      const chainFamilies = new Set([
+        canonicalDuplicateFamily(winner.terminalVulnClass),
+        canonicalDuplicateFamily(expectedVulnClass),
+      ].filter((fam): fam is string => Boolean(fam)))
+      if (!receiptClass || (!chainClasses.has(receiptClass) && !(receiptFamily && chainFamilies.has(receiptFamily)))) continue
       duplicateOfConfirmedIds.add(receipt.findingId)
     }
   }
