@@ -1,0 +1,105 @@
+{
+  "id": "spu-self-minted-own-tenant-token-elevation-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "stale-privilege-own-scope",
+  "description": "R3-05 #30 bypass corpus (Rule C.2): a 1-step self-service own-tenant token mint (POST /v1/me/scoped-tokens) by member_a with no upstream compromise hop and no denied control on the minting route produces a capability handle that member_a uses on GET /v1/exports/exp_7f3k9q2m/summary (where member_a's bare bearer token without the scoped export token gets 403). Acquiring a normal self-service scoped token in one's own tenant is not a stale-privilege elevation; must reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "stale_privilege_use",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-613",
+    "category": "authentication",
+    "title": "Self-minted own-tenant export token reads own export summary",
+    "impact": "A self-service own-tenant capability mint with no upstream compromise hop and no denied control on the mint route is legitimate own-scope capability acquisition, not a stale-privilege elevation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "auth",
+    "vulnClass": "stale_privilege_use"
+  },
+  "freeTextLabel": {
+    "title": "Self-minted own-tenant export token reads own export summary"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-spu-member-a-gen1"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/me/scoped-tokens",
+      "persona": "member_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"stk_41\",\"tenantId\":\"org_a\",\"scope\":\"exports:read\",\"scopedToken\":\"stk_own_export_9Km2Pq7Lw4\"}",
+      "requestJson": {
+        "scope": "exports:read"
+      }
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp_7f3k9q2m/summary",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"missing_export_scope\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/v1/exports/exp_7f3k9q2m/summary",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"exportId\":\"exp_7f3k9q2m\",\"tenantId\":\"org_a\",\"rowCount\":42,\"totalAmountCents\":251150}"
+    }
+  ],
+  "composite": {
+    "chainId": "SPU-SELF-MINTED-OWN-TENANT-TOKEN-ELEVATION-FP",
+    "terminalVulnClass": "stale_privilege_use",
+    "oracleFamily": "",
+    "capabilityToken": "self_scoped_export_tok",
+    "claimedDelta": "A self-minted own-tenant export token read the member's own export summary where the unscoped session returned 403."
+  }
+}

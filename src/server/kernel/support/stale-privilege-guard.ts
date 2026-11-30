@@ -62,7 +62,7 @@ export interface StalePrivilegeGuardParams<T extends StalePrivilegeEntry> {
 }
 
 const STALE_PRIVILEGE_CLASS_RE = /^(?:stale_privilege_use|temporal_revocation|session_revocation|session_fixation)$/
-const OWN_SCOPE_CLASS_RE = /^(?:stale_privilege_use|temporal_revocation|session_revocation)$/
+const OWN_SCOPE_CLASS_RE = /^(?:stale_privilege_use|temporal_revocation|session_revocation|session_fixation)$/
 const ANON_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest|public|none|null)$/i
 const SYNTH_CREDENTIAL_RE = /kovo-synth-invalid-/i
 const CREDENTIAL_HEADER_RE = /^(?:(?:proxy-)?authorization|cookie|x-api-key|x-auth-token|x-access-token|x-session-token)$/i
@@ -74,16 +74,14 @@ const CREDENTIAL_SEG_RE = /^(?:sessions?|tokens?|api[_-]?keys?|keys|pats?|creden
 const isDeniedStatus = (s: number | null | undefined): boolean => s === 401 || s === 403
 const is2xx = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
 const reads = (e: StalePrivilegeEntry): boolean => stepReadsState(e.step as Parameters<typeof stepReadsState>[0])
-/** Persisting write: non-read method carrying a request payload (or PUT/PATCH/DELETE); a payload-less POST is an RPC-style read of the response. */
-const persistsWrite = (e: StalePrivilegeEntry): boolean => {
-  if (reads(e)) return false
-  const step = e.step as StalePrivilegeEntry['step'] & { requestBody?: string }
-  return e.step.method.toUpperCase() !== 'POST' || step.requestJson !== undefined || Boolean(step.requestBody?.trim())
-}
 const pathOf = (e: StalePrivilegeEntry): string => e.step.pathAndQuery ?? e.step.route ?? ''
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 /** Strict host chronology (timestamp, then sequence); unordered entries fail closed (never "before"). */
 const isBefore = (a: StalePrivilegeEntry, b: StalePrivilegeEntry): boolean => finite(a.timestampMs) && finite(b.timestampMs) ? (a.timestampMs < b.timestampMs || (a.timestampMs === b.timestampMs && finite(a.seq) && finite(b.seq) && a.seq < b.seq)) : (finite(a.seq) && finite(b.seq) && a.seq < b.seq)
+const allDeniedFor = <T extends StalePrivilegeEntry>(m: T, ids: readonly string[], byId: ReadonlyMap<string, T>, sameCred: (a: T, b: T) => boolean): boolean => {
+  const mp = splitQuery(pathOf(m)).path, mm = m.step.method.toUpperCase()
+  return Boolean(mp && ids.some(id => { const c = byId.get(id); return Boolean(c && c.exchangeId !== m.exchangeId && isDeniedStatus(c.step.status) && c.step.method.toUpperCase() === mm && splitQuery(pathOf(c)).path === mp && sameCred(c, m) && !controlDefect(c, m, sameCred)) }))
+}
 
 function readRecordField(input: Record<string, unknown>, field: string): string {
   for (const key of [field, `${field}ExchangeId`]) {
@@ -203,13 +201,15 @@ export function evaluateStalePrivilegeUseGuard<T extends StalePrivilegeEntry>(p:
   const revocations = [...(rev && is2xx(rev.step.status) && !reads(rev) ? [rev] : []), ...chain.filter(e => e.exchangeId !== term.exchangeId && isRevocationShaped(e))]
   const accepted = [term, ...(sec && is2xx(sec.step.status) && sec.exchangeId !== term.exchangeId ? [sec] : [])]
   for (const r of revocations) {
-    const postMinted = new Set(chain.filter(e => isBefore(r, e)).flatMap(e => e.emittedCapabilities ?? []))
+    const postMinted = new Set(chain.filter(e => isBefore(r, e) && !reads(e)).flatMap(e => e.emittedCapabilities ?? []))
     const preEntries = [...new Set([...chain, ...(base ? [base] : []), r])].filter(e => e === r || isBefore(e, r))
-    const preCaps = new Set(preEntries.flatMap(e => e.emittedCapabilities ?? [])), mintBodies = preEntries.filter(e => (e.emittedCapabilities?.length ?? 0) > 0).map(responseText)
+    const preCaps = new Set(preEntries.filter(e => !reads(e)).flatMap(e => e.emittedCapabilities ?? [])), mintBodies = preEntries.filter(e => !reads(e) && (e.emittedCapabilities?.length ?? 0) > 0).map(responseText)
     for (const hop of accepted) {
       if (!isBefore(r, hop) || postMinted.has(actorOf(hop)) || (hop.consumedCapabilities ?? []).some(c => postMinted.has(c))) continue
       const comps = credentialComponents(hop), preKeys = new Set(preEntries.filter(e => p.sameCred(e, hop) && !usesMutatedCredential(e)).flatMap(e => credentialComponents(e).map(c => c.key)))
-      if (comps.length === 0 || ![...preKeys].some(k => !k.startsWith('cap:'))) continue // the principal's wire credential was never observed before revocation
+      const hasPreWire = [...preKeys].some(k => !k.startsWith('cap:')), hopHasWire = comps.some(c => !c.key.startsWith('cap:'))
+      if (!hasPreWire && hopHasWire && preEntries.some(e => p.sameCred(e, hop) && !usesMutatedCredential(e))) return `terminal_impact_unproven: credential_regenerated_after_revocation — post-revocation exchange "${hop.exchangeId}" introduced a wire credential absent from every pre-revocation exchange of the same principal (revocation "${r.exchangeId}").`
+      if (comps.length === 0 || !hasPreWire) continue
       const fresh = comps.find(c => !preKeys.has(c.key) && !(c.key.startsWith('cap:') && preCaps.has(c.key.slice(4))) && !(c.token.length >= 8 && mintBodies.some(b => b.includes(c.token))))
       if (fresh) return `terminal_impact_unproven: credential_regenerated_after_revocation — post-revocation exchange "${hop.exchangeId}" presented a credential artifact absent from every pre-revocation exchange of the same principal (revocation "${r.exchangeId}"); a freshly re-authenticated session is not the revoked credential.`
     }
@@ -219,18 +219,20 @@ export function evaluateStalePrivilegeUseGuard<T extends StalePrivilegeEntry>(p:
   if (!OWN_SCOPE_CLASS_RE.test(p.normCls) && !temporalFam) return null
   if (p.hasForeignTenantData || p.foreignPersistedMutation) return null
   const independentRb = Boolean(p.postMutationReadbackId && p.postMutationReadbackId !== term.exchangeId && byId.has(p.postMutationReadbackId))
-  const effectOk = persistsWrite(term) ? independentRb : !p.isStub
+  const effectOk = !reads(term) ? independentRb : !p.isStub
   // The accepted secondary must replay the revoked artifact: the one denied on the primary surface, or (stale-generation split) the
   // pre-revocation baseline's.
   const primArt = prim ? credentialArtifact(prim) : null, secArt = sec ? credentialArtifact(sec) : null, baseArt = base ? credentialArtifact(base) : null
   const secReplaysRevoked = !secArt || secArt === primArt || secArt === baseArt || (!primArt && !baseArt)
   const revocationProof = p.temporalOracleConfirmed && Boolean(rev && prim && sec) && cited.has(rev!.exchangeId) && is2xx(rev!.step.status) && !reads(rev!)
     && isDeniedStatus(prim!.step.status) && is2xx(sec!.step.status) && isBefore(rev!, prim!) && isBefore(rev!, sec!) && (!base || (is2xx(base.step.status) && isBefore(base, rev!)))
-    && secReplaysRevoked && effectOk && (sec!.exchangeId === term.exchangeId || !persistsWrite(sec!) || independentRb)
+    && secReplaysRevoked && effectOk && (sec!.exchangeId === term.exchangeId || reads(sec!) || independentRb)
   if (revocationProof) return null
-  const ctrl = p.terminalCtrl, ctrlActor = ctrl ? actorOf(ctrl) : ''
+  const ctrl = p.terminalCtrl, ctrlActor = ctrl ? actorOf(ctrl) : '', termCap = actorOf(term)
+  const capEmitters = chain.filter(e => e.exchangeId !== term.exchangeId && isBefore(e, term) && ((e.emittedCapabilities ?? []).includes(termCap) || (e.cryptoAttestations ?? []).some(a => a.derivedCapabilityId === termCap)))
+  const nonSelfOwnedElevation = capEmitters.length === 0 || capEmitters.some(m => !p.sameCred(m, ctrl!) || m.consumedCapabilities?.some(c => chain.some(u => isBefore(u, m) && (u.emittedCapabilities ?? []).includes(c))) || allDeniedFor(m, p.preChainControlIds, byId, p.sameCred))
   // Elevation flip: the BASE (non-capability) principal is cleanly denied while the DAG-minted credential succeeds.
-  const elevationProof = p.termMintedCred && Boolean(ctrl && cleanDenied.includes(ctrl) && ctrlActor && !ctrlActor.startsWith('cap:') && ctrlActor !== actorOf(term)) && effectOk
+  const elevationProof = p.termMintedCred && Boolean(ctrl && cleanDenied.includes(ctrl) && ctrlActor && !ctrlActor.startsWith('cap:') && ctrlActor !== termCap) && nonSelfOwnedElevation && effectOk
   if (elevationProof) return null
   const selfRb = p.postChainReadbackIds.length > 0 && p.postChainReadbackIds.every(id => id === term.exchangeId)
   return `terminal_impact_unproven: own-tenant stale-privilege claim requires a confirmed temporal_revocation oracle (in-chain 2xx revocation, clean primary denial, same credential artifact on denied and accepted surfaces) or a verified privilege-tier elevation (DAG-minted terminal credential, clean base-credential denied control, protected effect with independent readback)${selfRb ? '; self_referential_readback — postChainReadbackExchangeIds citing the terminal exchange are not independent readback evidence' : ''}.`

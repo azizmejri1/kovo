@@ -347,5 +347,43 @@ test('@kernel scope (helper): out-of-scope classes are untouched; temporal_revoc
   const p = params(term, { hasForeignTenantData: false, normCls: 'business_logic_unrelated' })
   assert.equal(evaluateStalePrivilegeUseGuard(p), null)
   assert.ok(evaluateStalePrivilegeUseGuard({ ...p, oracleFamily: 'temporal_revocation' })?.startsWith('terminal_impact_unproven'))
-  for (const normCls of ['stale_privilege_use', 'temporal_revocation', 'session_revocation']) assert.ok(evaluateStalePrivilegeUseGuard({ ...p, normCls })?.startsWith('terminal_impact_unproven'), normCls)
+  for (const normCls of ['stale_privilege_use', 'temporal_revocation', 'session_revocation', 'session_fixation']) assert.ok(evaluateStalePrivilegeUseGuard({ ...p, normCls })?.startsWith('terminal_impact_unproven'), normCls)
+})
+
+test('@kernel B/C/D (hardened): post-revocation read-echo capability seal, unrecorded pre-revocation wire credential, self-minted own-tenant token, and payload-less mutating POST without readback all reject', () => {
+  // 1. Sealing an echoed token from a post-revocation GET never exempts a regenerated session (and relabeling as session_fixation does not bypass Rule C).
+  const capRead = 'cap:hop_1:echoed_read_session'
+  const rev = ex('hr-rev', 'probe', 'POST', 200, '/v1/sessions/revoke', { requestJson: { sessionId: 'ses_1' }, json: { revoked: true } })
+  const echoRead = ex('hr-echo', 'probe', 'GET', 200, '/v1/me/session', { headers: { authorization: 'Bearer spu-member-a-gen2-fresh' }, json: { userId: 'usr_member_a', tenantId: 'org_a', currentSessionToken: 'spu-member-a-gen2-fresh' }, extra: { emittedCapabilities: [capRead] } })
+  const approveCtl = ex('hr-ctl', 'control', 'POST', 403, '/v1/payouts/pay_91/approve', { json: { error: 'forbidden' } })
+  const approvePrb = ex('hr-prb', 'probe', 'POST', 200, '/v1/payouts/pay_91/approve', { headers: { authorization: 'Bearer spu-member-a-gen2-fresh' }, json: { payoutId: 'pay_91', tenantId: 'org_a', status: 'approved' }, extra: { consumedCapabilities: [capRead] } })
+  const rFix = receiptOf('spu-fixation-relabel', 'session_fixation', [{ hopId: 'hop_1', exs: [rev, echoRead], produced: [capRead] }, { hopId: 'hop_2', exs: [approvePrb], consumed: [capRead] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: capRead }], [approveCtl.exchangeId])
+  const resFix = verify(rFix, [rev, echoRead, approveCtl, approvePrb])
+  assert.equal(resFix.confirmed, false)
+  assert.ok(resFix.reason.includes('credential_regenerated_after_revocation'), resFix.reason)
+
+  // 2. Pre-revocation exchanges with unrecorded/redacted wire headers followed by a post-revocation explicit wire credential reject under Rule B.
+  const revUnrec = ex('hu-rev', 'probe', 'POST', 200, '/v1/sessions/revoke', { headers: { authorization: '[REDACTED]' }, json: { revoked: true } })
+  const postFresh = ex('hu-post', 'probe', 'GET', 200, '/v1/billing/invoices/inv_9', { headers: { authorization: 'Bearer spu-member-a-gen4' }, json: { id: 'inv_9', tenantId: 'org_b', amountCents: 9900 } })
+  const unrecErr = evaluateStalePrivilegeUseGuard(params(postFresh, { chainExchangeIds: [revUnrec.exchangeId, postFresh.exchangeId], entries: [revUnrec] }))
+  assert.ok(unrecErr?.includes('credential_regenerated_after_revocation'), String(unrecErr))
+
+  // 3. Payload-less state-mutating POST (e.g. POST /v1/payouts/:id/approve with no requestJson) requires an independent post-mutation readback under Rule C.2.
+  const c4 = 'cap:hop_4:spu_admin_session'
+  const payTerm = ex('hp-term', 'probe', 'POST', 200, '/v1/payouts/pay_91/approve', { persona: null, json: { payoutId: 'pay_91', tenantId: 'org_a', status: 'approved' }, extra: { consumedCapabilities: [c4] } })
+  const payCtl = ex('hp-ctl', 'control', 'POST', 403, '/v1/payouts/pay_91/approve', { json: { error: 'forbidden' } })
+  const noRbErr = evaluateStalePrivilegeUseGuard(params(payTerm, { hasForeignTenantData: false, termMintedCred: true, terminalCtrl: payCtl, preChainControlIds: [payCtl.exchangeId], entries: [payCtl] }))
+  assert.ok(noRbErr?.startsWith('terminal_impact_unproven'), String(noRbErr))
+
+  // 4. 1-step self-service own-tenant token mint with no upstream compromise hop and no denied control on the mint route rejects under Rule C.2.
+  const capSelf = 'cap:hop_1:self_scoped_export_tok'
+  const selfMint = ex('hs-mint', 'probe', 'POST', 201, '/v1/me/scoped-tokens', { requestJson: { scope: 'exports:read' }, json: { id: 'stk_41', tenantId: 'org_a', scopedToken: 'stk_own_export_9Km2Pq7Lw4' }, extra: { emittedCapabilities: [capSelf] } })
+  const expCtl = ex('hs-ctl', 'control', 'GET', 403, '/v1/exports/exp_7f3k9q2m/summary', { json: { error: 'missing_export_scope' } })
+  const expPrb = ex('hs-prb', 'probe', 'GET', 200, '/v1/exports/exp_7f3k9q2m/summary', { persona: null, json: { exportId: 'exp_7f3k9q2m', tenantId: 'org_a', rowCount: 42 }, extra: { consumedCapabilities: [capSelf] } })
+  const rSelf = receiptOf('spu-self-mint', 'stale_privilege_use', [{ hopId: 'hop_1', exs: [selfMint], produced: [capSelf] }, { hopId: 'hop_2', exs: [expPrb], consumed: [capSelf] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: capSelf }], [expCtl.exchangeId])
+  const resSelf = verify(rSelf, [selfMint, expCtl, expPrb])
+  assert.equal(resSelf.confirmed, false)
+  assert.equal(resSelf.rejectedBy, 'terminal_impact_unproven', resSelf.reason)
 })
