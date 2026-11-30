@@ -17,6 +17,11 @@ import {
   type WorldGraphEndpointParamSeed,
   type WorldGraphSpecInput,
 } from './world-graph-openapi.ts'
+import {
+  summarizeBehavioralDossierForWorldGraph,
+  type GreyBoxBehavioralDossier,
+  type GreyBoxBehavioralDossierSummary,
+} from '../providers/greybox-behavioral-dossier.ts'
 
 export { extractDeclaredOperations, type WorldGraphDeclaredOperation, type WorldGraphSpecInput }
 
@@ -92,6 +97,7 @@ export interface WorldGraphSnapshot {
   openChains: WorldGraphOpenChain[]
   capabilities?: WorldGraphCapability[]
   declaredOperations?: WorldGraphDeclaredOperation[]
+  behavioralDossier?: GreyBoxBehavioralDossierSummary
   stats: { endpoints: number; exchangesSampled: number; apiDependencies: number; ledgerEdges: number; factsSeen: number; degraded?: string[] }
   truncation: WorldGraphTruncation
 }
@@ -126,6 +132,7 @@ export interface BuildWorldGraphInput extends Omit<CollectWorldGraphOptions, 'on
   apiDependencies?: readonly WorldGraphApiDependencyInput[]; ledgerEdges?: readonly WorldGraphLedgerEdgeInput[]
   capabilities?: readonly WorldGraphCapability[]
   declaredOperations?: readonly WorldGraphDeclaredOperation[]
+  behavioralDossier?: GreyBoxBehavioralDossier | null
   endpointParams?: readonly WorldGraphEndpointParamSeed[]
   facts?: readonly WorldGraphFactInput[]; degraded?: readonly string[]
   /** Audit/chain suspects for open-chain derivation (defaults to `code_audit_suspect` & `chain_hypothesis` entries in `facts`). */
@@ -443,11 +450,16 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
     verifiedEndpoints: (input.ledgerEdges ?? []).flatMap(e => (e.endpoint ? [e.endpoint] : [])),
     steps: input.chainSteps,
   }).filter(c => !c.exhausted).map(({ converted: _c, active: _a, exhausted: _e, ...chain }) => chain)
+  const rawDossier = !input.programGraph
+    ? (input.behavioralDossier ?? (input.facts ?? []).find(f => f.data?.subkind === 'greybox_behavioral_dossier' && f.data?.dossier && typeof f.data.dossier === 'object')?.data?.dossier as GreyBoxBehavioralDossier | undefined)
+    : undefined
+  const behavioralDossier = rawDossier ? summarizeBehavioralDossierForWorldGraph(rawDossier) : undefined
   return {
     version: 1, runId: input.runId, principals, groups: groups.slice(0, GROUP_CAP), edges: edges.slice(0, EDGE_CAP),
     facts: facts.slice(0, FACT_CAP), codeRoutes: codeRoutes.slice(0, CODE_ROUTE_CAP), openChains: openChains.slice(0, OPEN_CHAIN_CAP),
     ...(capabilities.length ? { capabilities: capabilities.slice(0, CAPABILITY_CAP) } : {}),
     ...(declaredOperations.length ? { declaredOperations: declaredOperations.slice(0, DECLARED_OPERATION_CAP) } : {}),
+    ...(behavioralDossier ? { behavioralDossier } : {}),
     stats: {
       endpoints: input.endpoints.length, exchangesSampled: input.exchanges.length,
       apiDependencies: input.apiDependencies?.length ?? 0, ledgerEdges: input.ledgerEdges?.length ?? 0,
@@ -529,6 +541,7 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
     () => pruneTo('declaredOperations', 24),
     () => pruneTo('declaredOperations', 12),
     () => pruneTo('declaredOperations', 0),
+    () => { if (!snap.behavioralDossier) return false; delete snap.behavioralDossier; return fits() },
     ...Array.from({ length: Math.max(0, SAMPLE_TEMPLATE_CAP - 1) }, (_, i) => () => trimSamplesTo(SAMPLE_TEMPLATE_CAP - 1 - i)),
     () => pruneTo('codeRoutes', 4),
     () => pruneTo('capabilities', 6),
