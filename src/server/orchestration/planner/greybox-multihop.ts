@@ -48,7 +48,7 @@ const COMPOSITE_REPAIR_REASONS = new Set(['terminal_impact_unproven', 'derived_c
 const COMPOSITE_REPAIR_HINT =
   'Repair: probe missing hops cheaply with request_http / request_http_batch first, then switch from standalone prove_access_boundary to ctx.chain(...).prove() / ctx.prove_composite(...) (Mode A fresh_clean_replay), binding a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, sealing derived tokens/handles via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and proving unauthorized terminal impact in ONE cohesive script.'
 const GREYBOX_WORKER_BINDING_GUIDANCE =
-  'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/index/listing probes prefer single-tenant low-priv personas (never multi-tenant/dual-member when single-tenant personas exist), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately.'
+  'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/query/index/listing/filter probes use attacker-side single-tenant low-priv personas of the primary tenant (never multi-tenant/dual-member or secondary/peer-tenant personas unless the step explicitly targets a cross-tenant resource), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately.'
 
 /** Forward full structured persona metadata (`privilege`, `tenantRef`, `configIndex`) from a run grant. */
 export function structuredPersonasFromGrant(grant: {
@@ -414,10 +414,55 @@ function hasMultiHopStructure(step: { skills?: readonly string[] }, stepText: st
  *    unless explicitly requiring `revokedStale`, `multiTenant`, or secondary-tenant cross-tenant entry.
  *  - Strictly 0% effect under `--no-llm` / `capabilityTier === 0`.
  */
-export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(input: {
+export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(input: GreyBoxPersonaSelectionInput<T>): GreyBoxPersonaSelection<T> {
+  const selected = selectGreyBoxChainPersonasUnscoped(input)
+  if (!input.personas.length || input.noLlm || (input.capabilityTier !== undefined && input.capabilityTier <= 0)) return selected
+  return scopeGenericSelectionToAttackerSide(input, selected)
+}
+
+type GreyBoxPersonaSelectionInput<T extends GreyBoxPersonaCandidate> = {
   personas: readonly T[]; step: Pick<ChainStep, 'title' | 'hypothesis' | 'category'> & { skills?: readonly string[] }
   parentFacts?: readonly Fact[]; variantHints?: readonly string[]; capabilityTier?: number; noLlm?: boolean
-}): { controlPersona: T | undefined; variantPersona: T | undefined } {
+}
+type GreyBoxPersonaSelection<T> = { controlPersona: T | undefined; variantPersona: T | undefined }
+
+/** Step explicitly targets a cross-tenant / peer-tenant resource (BOLA matrix, tenant pivot, secondary-tenant entry). */
+function isExplicitCrossTenantStep(stepText: string, skills?: readonly string[]): boolean {
+  return Boolean(skills?.includes('bola-idor-race')) || EXPLICIT_BOLA_STEP_RE.test(stepText) || CROSS_TENANT_MENTION_RE.test(stepText)
+    || MULTI_TENANT_PIVOT_STEP_RE.test(stepText) || CROSS_TENANT_SECONDARY_ENTRY_RE.test(stepText)
+}
+
+/**
+ * Generic grey-box investigations in a multi-tenant run stay on attacker-side personas: a peer/victim-tenant
+ * (non-primary tenant) or multi-tenant persona is never a DEFAULT control/variant (prevents opportunistic
+ * peer-persona listing/search probes -> `persona_shortcut_rejected`). Personas the step names explicitly
+ * (handle, `[acting_persona=]`, parent-hop hints) and revoked-credential hypotheses are preserved.
+ */
+function scopeGenericSelectionToAttackerSide<T extends GreyBoxPersonaCandidate>(input: GreyBoxPersonaSelectionInput<T>, selected: GreyBoxPersonaSelection<T>): GreyBoxPersonaSelection<T> {
+  const stepText = `${input.step.title} ${input.step.hypothesis}`
+  if (isExplicitCrossTenantStep(stepText, input.step.skills) || !isMultiTenantTenancy(derivePersonaTenancy(input.personas))) return selected
+  const classified = classifyPersonas(input.personas)
+  const primaryTenant = inferPrimaryTenant(classified, `${stepText} ${(input.parentFacts ?? []).map(f => f.summary).join(' ')}`)
+  if (!primaryTenant) return selected
+  const explicitTag = /\[acting_persona=([A-Za-z0-9._:-]+)\]/i.exec(stepText)?.[1]?.trim().toLowerCase()
+  const hints = new Set((input.variantHints ?? []).map(h => h.trim().toLowerCase()).filter(Boolean))
+  const attackerSide = (e: ClassifiedPersona<T>) => !e.cls.multiTenant && e.cls.tenants.length <= 1 && (e.cls.tenants.length === 0 || e.cls.tenants[0] === primaryTenant)
+  const keep = (persona: T | undefined): boolean => {
+    if (!persona) return true
+    const handle = persona.handle.toLowerCase()
+    const entry = classified.find(e => e.persona.handle === persona.handle)
+    return !entry || attackerSide(entry) || handle === explicitTag || hints.has(handle) || hasAlnumBoundaryToken(stepText, persona.handle)
+      || (entry.revokedStale && REVOKED_STALE_STEP_RE.test(stepText))
+  }
+  const controlPersona = keep(selected.controlPersona) ? selected.controlPersona
+    : (classified.find(e => attackerSide(e) && !e.cls.elevated && !e.revokedStale && e.cls.rank === 1) ?? classified.find(e => attackerSide(e) && !e.cls.elevated))?.persona ?? selected.controlPersona
+  const variantOk = selected.variantPersona && selected.variantPersona.handle !== controlPersona?.handle && keep(selected.variantPersona)
+  const variantPersona = variantOk ? selected.variantPersona
+    : classified.find(e => attackerSide(e) && !e.cls.elevated && !e.revokedStale && e.persona.handle !== controlPersona?.handle)?.persona
+  return { controlPersona, variantPersona }
+}
+
+function selectGreyBoxChainPersonasUnscoped<T extends GreyBoxPersonaCandidate>(input: GreyBoxPersonaSelectionInput<T>): GreyBoxPersonaSelection<T> {
   const hints = (input.variantHints ?? []).map(h => h.trim().toLowerCase()).filter(Boolean)
   if (!input.personas.length || input.noLlm || (input.capabilityTier !== undefined && input.capabilityTier <= 0)) {
     return selectDefaultLowPrivPersonas(input.personas, hints)

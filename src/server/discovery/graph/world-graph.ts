@@ -35,6 +35,13 @@ const EDGE_CAP = 16
 const FACT_CAP = 16
 const CODE_ROUTE_CAP = 12
 const CAPABILITY_CAP = 16
+/** Max `opaque_object_ref` entries surfaced to the planner: plain leaked IDs never crowd out sealed capabilities. */
+const PLANNER_OPAQUE_CAP = 4
+/** Planner kind priority: sealed authority/reach capabilities first, every other kind next, plain leaked IDs strictly last. */
+const PLANNER_KIND_RANK: Readonly<Record<string, number>> = {
+  signing_material: 0, identity_session: 1, scoped_token: 2, signed_artifact_or_url: 3, internal_reach_handle: 4,
+  state_handle: 5, write_sink_handle: 6, parser_or_cache_primitive: 7, policy_asymmetry: 8, opaque_object_ref: 99,
+}
 const DECLARED_OPERATION_CAP = 48
 const SAMPLE_TEMPLATE_CAP = 3
 const FACT_SUMMARY_MAX = 120
@@ -406,6 +413,21 @@ function buildCodeRoutes(graph: WorldGraphProgramGraphInput | null | undefined):
     .map(r => r.out)
 }
 
+/**
+ * Pure planner ranking: every non-opaque capability kind strictly before `opaque_object_ref` (ties keep input
+ * order), opaque refs capped at `opaqueCap`, then `limit`. Shared by the ledger projection and the planner turn.
+ */
+export function rankCapabilitiesForPlanner<T extends { kind: string }>(items: readonly T[], options: { limit?: number; opaqueCap?: number } = {}): T[] {
+  const opaqueCap = Math.max(0, Math.floor(options.opaqueCap ?? PLANNER_OPAQUE_CAP))
+  let opaque = 0
+  return items
+    .map((item, idx) => ({ item, idx, rank: PLANNER_KIND_RANK[item.kind] ?? 50 }))
+    .sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx))
+    .filter(entry => entry.item.kind !== 'opaque_object_ref' || (opaque += 1) <= opaqueCap)
+    .slice(0, Math.max(0, Math.floor(options.limit ?? Number.MAX_SAFE_INTEGER)))
+    .map(entry => entry.item)
+}
+
 function buildCapabilities(input: BuildWorldGraphInput, inScope: (origin: string) => boolean): WorldGraphCapability[] {
   const seen = new Set<string>()
   const out: WorldGraphCapability[] = []
@@ -622,9 +644,15 @@ export function collectWorldGraphFromStore(
           toOrigin, to: post ? `${post.kind} ${post.surface}` : (edge.terminalImpact ?? 'terminal'), ...(endpoint ? { endpoint } : {}),
         }]
       })
-      const caps: WorldGraphCapability[] = ledger.listCapabilities()
-        .filter(node => node.provenance !== 'static_analysis' && node.provenance !== 'attacker_seed')
-        .slice(-CAPABILITY_CAP * 2)
+      // One node per canonical (kind, artifact, tenant, actor, origin) tuple (latest wins), high-value kinds first.
+      const nodes = ledger.listCapabilities().reverse()
+      const canonical = new Map<string, (typeof nodes)[number]>()
+      for (const node of nodes) {
+        if (node.provenance === 'static_analysis' || node.provenance === 'attacker_seed') continue
+        const key = [node.kind, node.artifactDigest, node.tenantScope, node.actorPersona, node.serviceOrigin].join('|')
+        if (!canonical.has(key)) canonical.set(key, node)
+      }
+      const caps: WorldGraphCapability[] = rankCapabilitiesForPlanner([...canonical.values()], { limit: CAPABILITY_CAP * 2 })
         .map(node => {
           const endpoint = ledgerEdgeEndpoint(node.metadata)
           return {

@@ -3911,7 +3911,7 @@ export async function runAgentSession(options: RunAgentSessionOptions): Promise<
       repairInFlight: repairTurn !== undefined && specSubmissionPending(snapshot),
       unresolvedProofGap: snapshot.proofGaps.some(gap => !gap.code),
       unprobedAssignedRoutes: snapshot.obligations.some(o => o.assigned && o.attempts === 0 && !o.covered && !o.gap),
-      proofConfirmed,
+      proofConfirmed, assignmentText: options.prompt,
     })
     if (!decision.eligible) return
     earlyExit = buildEarlyExitEvent({ reason: decision.reason, evidence, turnsUsed, maxTurns })

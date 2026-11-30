@@ -636,6 +636,9 @@ export class CapabilityLedger {
 
     const createdAtMs = reqTimestamp(input.createdAtMs ?? Date.now(), 'createdAtMs')
     if (this.getCapability(capId)) fail('DUPLICATE_CAPABILITY', `Capability '${capId}' already exists.`)
+    // Canonical dedup: a re-sealed plain object ref (same kind/artifact/tenant/actor/origin) IS the existing node — never one quarantined row per hop.
+    const canonical = kind === 'opaque_object_ref' ? this.db.prepare('SELECT * FROM capability_nodes WHERE run_id = ? AND kind = ? AND artifact_digest = ? AND tenant_scope = ? AND actor_persona = ? AND service_origin = ? ORDER BY created_at_ms ASC, cap_id ASC LIMIT 1').get(this.runId, kind, artifactDigest, tenantScope, actorPersona, serviceOrigin) as DbRow | undefined : undefined
+    if (canonical) return rowToNode(canonical)
 
     this.db.prepare(`
       INSERT INTO capability_nodes (
