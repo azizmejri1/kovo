@@ -11,7 +11,7 @@ import { plannerResponseSchema as dispatchPlannerResponseSchema, stripJsonFences
 import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
 import { providerOptionsFor } from './provider-runtime-policy.ts'
 import { providerPool, type UsageCallback } from './runtime/llm/provider.ts'
-import { classifyPersonaMetadata } from './persona-privilege.ts'
+import { classifyPersonaMetadata, classifyPersonaPrivilege } from './persona-privilege.ts'
 import {
   serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
 } from './discovery/graph/world-graph.ts'
@@ -22,7 +22,7 @@ const PLANNER_MAX_PROVIDER_CALLS = 2
 const RAW_PREVIEW_CHARS = 160
 const TENANCY_PERSONA_CAP = 8
 const TENANCY_TENANT_CAP = 6
-const TENANCY_ROLE_RE = /(?:^|[^a-z])(owner|admin|administrator|maintainer|manager|editor|developer|operator|support|billing|analyst|contributor|member|reader|viewer|readonly|guest)(?=$|[^a-z])/i
+const TENANCY_ROLE_RE = /(?:^|[^a-z])(owner|admin|administrator|maintainer|manager|editor|developer|operator|support|billing|analyst|contributor|member|reader|viewer|readonly|guest|outsider|external|unauthenticated|anonymous|anon)(?=$|[^a-z])/i
 
 /** Single authoritative planner response contract (shared with `applyPlannerNewSteps`). */
 export const plannerResponseSchema = dispatchPlannerResponseSchema
@@ -86,7 +86,15 @@ export interface PersonaTenancy { handle: string; rolesByTenant: Record<string, 
  * for single-tenant personas. Only labels are read — secrets, login config and sessions are never accepted.
  */
 export function derivePersonaTenancy(personas: readonly PersonaTenancyInput[]): PersonaTenancy[] {
-  return personas.slice(0, TENANCY_PERSONA_CAP).flatMap(persona => {
+  const ordered = personas
+    .map((persona, idx) => ({
+      persona,
+      rank: classifyPersonaPrivilege({ handle: persona.handle, roleLabel: persona.roleLabel, tenantRef: persona.tenantRef, privilege: persona.privilege }).rank,
+      idx,
+    }))
+    .sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx))
+    .map(entry => entry.persona)
+  return ordered.slice(0, TENANCY_PERSONA_CAP).flatMap(persona => {
     const rolesByTenant: Record<string, string> = {}
     if (persona.rolesByTenant && typeof persona.rolesByTenant === 'object') {
       for (const [rawTenant, rawRole] of Object.entries(persona.rolesByTenant).slice(0, TENANCY_TENANT_CAP)) {
@@ -98,7 +106,10 @@ export function derivePersonaTenancy(personas: readonly PersonaTenancyInput[]): 
     }
     const roleLabel = persona.roleLabel ?? ''
     const { tenants } = classifyPersonaMetadata({ handle: persona.handle, roleLabel, tenantRef: persona.tenantRef, privilege: persona.privilege })
-    if (!tenants.length) return []
+    if (!tenants.length) {
+      const role = (persona.privilege ?? TENANCY_ROLE_RE.exec(roleLabel)?.[1] ?? TENANCY_ROLE_RE.exec(persona.handle)?.[1] ?? 'unknown').trim().toLowerCase() || 'unknown'
+      return [{ handle: clip(persona.handle, 48), rolesByTenant: { _none: clip(role, 32) } }]
+    }
     const membershipBlock = /\bmemberships?\s*[:=]\s*([^\])]+)/i.exec(roleLabel)?.[1] ?? roleLabel
     const segments = membershipBlock.split(/[,;|]+/).map(seg => ({ seg, norm: seg.trim().toLowerCase().replace(/[\s-]+/g, '_') }))
     const fallback = tenants.length === 1 ? (persona.privilege ?? TENANCY_ROLE_RE.exec(roleLabel)?.[1]) : undefined
@@ -110,10 +121,11 @@ export function derivePersonaTenancy(personas: readonly PersonaTenancyInput[]): 
   })
 }
 
-/** Multi-tenant run: some persona holds roles in >1 tenant, or personas span >1 distinct tenant. */
+/** Multi-tenant run: some persona holds roles in >1 real tenant, or personas span >1 distinct real tenant. */
 export function isMultiTenantTenancy(tenancy: readonly PersonaTenancy[]): boolean {
-  if (tenancy.some(p => Object.keys(p.rolesByTenant).length > 1)) return true
-  return new Set(tenancy.flatMap(p => Object.keys(p.rolesByTenant))).size > 1
+  const realTenants = (p: PersonaTenancy) => Object.keys(p.rolesByTenant).filter(t => t !== '_none')
+  if (tenancy.some(p => realTenants(p).length > 1)) return true
+  return new Set(tenancy.flatMap(realTenants)).size > 1
 }
 
 const MULTI_TENANT_PLANNER_GUIDANCE = [
@@ -231,13 +243,18 @@ export function buildDeterministicFallbackPlan(input: {
 export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: string, cap: number): { systemPrompt: string; user: string } {
   const tenancy = input.personaTenancy ?? []
   const multiTenant = isMultiTenantTenancy(tenancy)
+  const isGreyBox = input.snapshot.codeRoutes.length === 0
   const systemPrompt = [
     'You are the chain planner for Kovo, a defensive web-application QA and security verification scanner running an authorized assessment.',
-    'You receive a bounded pure-fact World Graph of already-observed run state: endpoint groups with per-principal status matrices, causal edges (capability-ledger edges carry the endpoint each verified hop landed on), facts/leads, controller routes, and openChains (source-predicted chain hypotheses with declaredHops, maxVerifiedHop, and the stalledEndpoint/nextHop where verification stopped).',
+    'You receive a bounded pure-fact World Graph of already-observed run state: endpoint groups with per-principal status matrices, causal edges (capability-ledger edges carry the endpoint each verified hop landed on), derived capabilities, declaredOperations (OpenAPI/discovered operation schemas when codeRoutes is empty), facts/leads, controller routes, and openChains (chain hypotheses with declaredHops, maxVerifiedHop, and the stalledEndpoint/nextHop where verification stopped).',
     'Propose verification steps that target observed, unconfirmed surfaces (auth-asymmetric or mutating groups, unconfirmed leads, cross-origin edges).',
-    'Next-hop steps may target source-predicted / code-audit endpoints (openChains stalledEndpoint/nextHop, code-audit lead routes) even when no runtime exchange has observed them yet; for each open chain, prefer one step that continues from its verified hops to the next declared hop and cite the chain id in dependsOnFactIds.',
+    'Next-hop steps may target source-predicted / code-audit / declared endpoints (openChains stalledEndpoint/nextHop, declaredOperations, code-audit lead routes) even when no runtime exchange has observed them yet; for each open chain, prefer one step that continues from its verified hops to the next declared hop and cite the chain id in dependsOnFactIds.',
+    ...(isGreyBox ? [
+      'Grey-box multi-hop synthesis (codeRoutes is empty): compose observed facts, capabilities, causal edges, and declaredOperations across all approved origins into structured stepKind="multi_hop_chain" steps with ordered chainHops=[{hop, origin, method, endpoint, role}] and terminalVulnClass. Push past intermediate handles, jobs, or derived tokens to terminal protected impact.',
+      'End-to-end consolidation: once hops 1..K of a trajectory are observed in facts/capabilities/edges, emit ONE end-to-end stepKind="multi_hop_chain" consolidation step targeting Hop 1 -> ... -> Terminal in a single ctx.prove_composite script (Mode A fresh_clean_replay) rather than isolated single-hop retries.',
+    ] : []),
     ...(multiTenant ? MULTI_TENANT_PLANNER_GUIDANCE : []),
-    'Describe hypotheses by verification class and route template only; never include exploit payloads, raw probe strings, or credentials.',
+    'Describe hypotheses by verification class and route template only; never include raw probe strings or credentials.',
     'Respond with ONLY one JSON object, no prose.',
   ].join('\n')
   const header = JSON.stringify({
@@ -249,9 +266,9 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
     ...(multiTenant ? { personaTenancy: tenancy } : {}),
     responseContract: {
       summary: 'string',
-      newSteps: `array (<= ${cap}) of {title, hypothesis, category, priority 0-100, origins (subset of approvedOrigins), skills, dependsOnFactIds (World Graph fact ids), dependsOnStepIds}`,
+      newSteps: `array (<= ${cap}) of {title, hypothesis, category, priority 0-100, origins (subset of approvedOrigins), skills, dependsOnFactIds (World Graph fact ids), dependsOnStepIds, stepKind?: "single_surface"|"multi_hop_chain", chainHops?: [{hop?, origin?, method?, endpoint, role?}], terminalVulnClass?: string}`,
       cancelStepIds: 'array of step ids (usually empty)',
-      done: 'boolean: true only when no observed unconfirmed surface remains worth verifying AND openChains is empty (an open source-predicted chain hypothesis is not done)',
+      done: 'boolean: true only when no observed unconfirmed surface remains worth verifying AND openChains is empty (an open chain hypothesis is not done)',
     },
   })
   return { systemPrompt, user: `${header}\nWORLD_GRAPH=${snapshotJson}` }

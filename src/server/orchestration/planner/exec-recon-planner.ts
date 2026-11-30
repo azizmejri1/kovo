@@ -75,13 +75,13 @@ import {
 import {
   ExecServiceModule,
   llmRunHooks,
-  publicPersonasFromGrant,
   recordBrokerExchange,
   type ExecActiveJob,
   type ExecCapture,
   type ExecCoordinatorTask,
   type ExecCoreServices,
 } from '../exec-exchange.ts'
+import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, prepareMultiHopChainStepForPersistence, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
 import {
   MAX_CHECKPOINT_BRIEF_BYTES,
   type VerifiedHopReceiptEvent,
@@ -1775,11 +1775,11 @@ export interface HopContinuationExchangeRef {
 }
 
 /** Sort personas lowest-privilege-first via `classifyPersonaPrivilege`, preserving configured order (`configIndex` ASC). */
-export function sortPersonasLowPrivFirst<T extends { handle: string; roleLabel?: string; configIndex?: number }>(personas: readonly T[]): T[] {
+export function sortPersonasLowPrivFirst<T extends { handle: string; roleLabel?: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number }>(personas: readonly T[]): T[] {
   return personas
     .map((persona, idx) => ({
       persona,
-      rank: classifyPersonaPrivilege(persona.handle, persona.roleLabel).rank,
+      rank: classifyPersonaPrivilege({ handle: persona.handle, roleLabel: persona.roleLabel, tenantRef: persona.tenantRef, privilege: persona.privilege }).rank,
       configIndex: typeof persona.configIndex === 'number' && Number.isFinite(persona.configIndex) ? persona.configIndex : idx,
     }))
     .sort((a, b) => (a.rank - b.rank) || (a.configIndex - b.configIndex))
@@ -2998,9 +2998,9 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       return []
     }
 
-    const personas = [...resolveRunPersonas(this.storage, run.projectId, run.approvedPersonaIds).values()]
-      .sort((a, b) => a.handle.localeCompare(b.handle))
-      .slice(0, 6)
+    const personas = sortPersonasLowPrivFirst(
+      [...resolveRunPersonas(this.storage, run.projectId, run.approvedPersonaIds).values()],
+    ).slice(0, 6)
     const personasSummary = personas.length
       ? personas.map(p => `${p.handle} (${p.roleLabel})`).join(', ')
       : 'unauthenticated / active run personas'
@@ -3963,12 +3963,12 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         priority: number
         origins: string[]
         skills: string[]
-      }> = []
+      } & StructuredMultiHopStepFields> = []
 
       if (profiles.length && freshRun.capabilityTier > 0 && approvedAssets.length > 0) {
         try {
-          const personasPub = publicPersonasFromGrant(grant)
-          const graphCatalog = this.host.endpointGraphCatalog(freshRun.id)
+          const personasPub = sortPersonasLowPrivFirst(structuredPersonasFromGrant(grant))
+          const graphCatalog = this.host.endpointGraphCatalog(freshRun.id); const gbCtx = buildGreyBoxThreatModelContext({ sourceMounted: mountedRepos.length > 0, capabilityTier: freshRun.capabilityTier, profilesCount: profiles.length, approvedOrigins: [...approvedOrigins], specs, endpoints: this.storage.listEndpoints(freshRun.id, { limit: 250 }), endpointParams: graphCatalog.endpointParams, apiDependencies: graphCatalog.apiDependencies, personas: personasPub })
           const answer = await agentTurn({
             directory: this.storage.directory,
             sessionId: `tm-${freshRun.id}-${freshRun.goalRevision}-${freshRun.scopeRevision}`,
@@ -3981,13 +3981,13 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
               capabilityTier: freshRun.capabilityTier,
               approvedOrigins: [...approvedOrigins],
               hostTiers: initialHostTiers,
-              personas: personasPub,
-              specs: specs.slice(0, 12).map(s => ({
+              personas: personasPub, ...(gbCtx ? { personaTenancy: gbCtx.personaTenancy } : {}),
+              specs: gbCtx ? gbCtx.specs : specs.slice(0, 12).map(s => ({
                 name: s.name, kind: s.kind, origin: s.origin, preview: s.content.slice(0, 1200),
               })),
               mountedRepos,
               observations: [
-                ...observations.slice(0, 38),
+                ...observations.slice(0, 38), ...(gbCtx ? [gbCtx.observation] : []),
                 ...(graphCatalog.endpointParams.length || graphCatalog.apiDependencies.length
                   ? [{
                       kind: 'endpoint_graph_catalog',
@@ -4127,22 +4127,22 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
           const validOrigins = step.origins.filter(o => activeOrigins.has(o))
           const assetIds = current.candidates.filter(c => validOrigins.includes(c.origin) && current.approved.includes(c.id)).map(c => c.id)
           if (!assetIds.length) continue
-          const specialistProfile = routeStepToSpecialist({
+          const mh = prepareMultiHopChainStepForPersistence({ storage: this.storage, run: current, anchorWorker: claimed, step, validOrigins })
+          const specialistProfile = routeStepToSpecialist({ title: step.title, hypothesis: mh.hypothesis, category: step.category, skills: mh.skills })
+          const createdInitial = this.storage.addChainStep(current, {
             title: step.title,
-            hypothesis: step.hypothesis,
-            category: step.category,
-            skills: step.skills,
-          })
-          this.storage.addChainStep(current, {
-            title: step.title,
-            hypothesis: step.hypothesis,
+            hypothesis: mh.hypothesis,
             category: step.category,
             priority: step.priority,
             targetAssetIds: assetIds,
-            skills: step.skills,
+            skills: mh.skills,
+            dependsOnFactIds: mh.dependsOnFactIds,
             sourceOrigins: validOrigins,
             specialistProfile,
           })
+          if (mh.isMultiHop) {
+            this.frontierDispatcherFor(current.id).registerStepMeta(createdInitial.id, { lane: 'chain', budgetClass: 'multi_hop_chain', multiHop: true, hopDepth: mh.hopDepth })
+          }
           addedInitial += 1
         }
         this.host.expandEligibleMultiTrialSteps(current)
@@ -5064,12 +5064,12 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
   }
 
 
-  missionKindForStep(step: ChainStep, hasDetLead: boolean): MissionKind {    if (/second.order|stored|canary/i.test(`${step.title} ${step.hypothesis}`)) return 'second_order'
+  missionKindForStep(step: ChainStep, hasDetLead: boolean): MissionKind {
+    if (/second.order|stored|canary/i.test(`${step.title} ${step.hypothesis}`)) return 'second_order'
     if (step.dependsOnStepIds.length > 0) return 'chain_step_2'
+    if (isMultiHopChainStep(step)) return 'multihop_chain'
     if (/workflow|race|double.spend|business|quantity|price/i.test(`${step.title} ${step.hypothesis} ${step.category}`)) return 'business_logic'
-    if (step.dependsOnFactIds.length > 0 && hasDetLead) return 'det_lead_upgrade'
-    return 'class_scan'
-  }
+    return (step.dependsOnFactIds.length > 0 && hasDetLead) ? 'det_lead_upgrade' : 'class_scan' }
 
 
   /** Pre-packaged <=1.5 KB evidence brief for one assignment (routes/params/personas/IDs). */
@@ -5077,7 +5077,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     run: Run
     step: ChainStep
     targetOrigins: readonly string[]
-    personas: readonly { handle: string; roleLabel: string }[]
+    personas: readonly { handle: string; roleLabel: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number }[]
     parentFacts: readonly Fact[]
     confirmed: readonly AlreadyConfirmedRef[]
     detLeads: readonly DetLeadSummary[]
@@ -5118,7 +5118,8 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       const hopLeakedIds = parentChainHops
         .filter(hop => hop.artifactKind === 'leaked_id' || hop.artifactKind === 'workflow_state_handle')
         .map(hop => hop.artifactRef)
-      const personas = input.personas.map(persona => {
+      const tierAPersonas = sortPersonasLowPrivFirst(input.personas)
+      const personas = tierAPersonas.map(persona => {
         const hopIdsForPersona = parentChainHops
           .filter(hop =>
             (hop.artifactKind === 'leaked_id' || hop.artifactKind === 'workflow_state_handle')
@@ -5154,7 +5155,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         ? 'full' : 'compact'
       // Exact control/variant actors for the differential: low-privilege-first order so the
       // default/starting persona is always the lowest-privilege actor when one exists.
-      const tierAPersonas = sortPersonasLowPrivFirst(input.personas)
       const controlPersona = tierAPersonas[0]
       // Variant actor: explicit step `[acting_persona=...]` tag, then latest prior-hop actor, then low-priv rank order.
       const variantHints = [/\[acting_persona=([A-Za-z0-9._:-]+)\]/i.exec(`${input.step.title} ${input.step.hypothesis}`)?.[1],
@@ -5269,27 +5269,27 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
                 }),
               },
             }
-          : parentChainHops.length > 0
+          : isMultiHopChainStep(input.step)
             ? {
-                proofObligation: {
-                  route: hopLinkedRoutes[hopLinkedRoutes.length - 1]
-                    ? `${hopLinkedRoutes[hopLinkedRoutes.length - 1]!.method} ${hopLinkedRoutes[hopLinkedRoutes.length - 1]!.path}`
-                    : routes[0] ? `${routes[0].method} ${routes[0].path}` : 'ANY /',
-                  chain: formatChainHopsBrief(parentChainHops, 200),
-                  ...(controlPersona
-                    ? {
-                        controlPersona: controlPersona.handle,
-                        variantPersona: (variantPersona ?? controlPersona).handle,
-                      }
-                    : {}),
-                  deliverable: this.tierAProofDeliverable({
-                    category: input.step.category,
-                    title: input.step.title,
-                    hypothesis: input.step.hypothesis,
-                  }),
-                },
+                proofObligation: buildGreyBoxMultiHopProofObligation({
+                  step: input.step,
+                  parentFacts: input.parentFacts,
+                  routes,
+                  controlPersona, variantPersona,
+                }),
               }
-            : {}),
+            : parentChainHops.length > 0
+              ? {
+                  proofObligation: {
+                    route: hopLinkedRoutes[hopLinkedRoutes.length - 1]
+                      ? `${hopLinkedRoutes[hopLinkedRoutes.length - 1]!.method} ${hopLinkedRoutes[hopLinkedRoutes.length - 1]!.path}`
+                      : routes[0] ? `${routes[0].method} ${routes[0].path}` : 'ANY /',
+                    chain: formatChainHopsBrief(parentChainHops, 200),
+                    ...(controlPersona ? { controlPersona: controlPersona.handle, variantPersona: (variantPersona ?? controlPersona).handle } : {}),
+                    deliverable: this.tierAProofDeliverable({ category: input.step.category, title: input.step.title, hypothesis: input.step.hypothesis }),
+                  },
+                }
+              : {}),
         targetCount: routes.length > 1 ? 2 : 1,
         turnBudget: input.maxTurns,
       })
@@ -6114,16 +6114,16 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       // F2: a planner re-emission of a det_lead upgrade must not jump back above class steps.
       const leadBound = parentFactIds.some(id => detLeadFactIds.has(id)) ||
         isDetLeadDispatchStep({ title: step.title, hypothesis: step.hypothesis })
-      const specialistProfile = routeStepToSpecialist({
-        title: step.title, hypothesis: step.hypothesis, category: step.category, skills: step.skills,
-      })
-      const tierABound = parentFactIds.some(id => this.host.tierAFactIds.has(id))
+      const mh = prepareMultiHopChainStepForPersistence({ storage: this.storage, run: currentRun, step, validOrigins, parentFactIds })
+      const specialistProfile = routeStepToSpecialist({ title: step.title, hypothesis: mh.hypothesis, category: step.category, skills: mh.skills })
+      const tierABound = mh.dependsOnFactIds.some(id => this.host.tierAFactIds.has(id))
       const created = this.storage.addChainStep(currentRun, {
-        title: step.title, hypothesis: step.hypothesis, category: step.category,
+        title: step.title, hypothesis: mh.hypothesis, category: step.category,
         priority: tierABound ? TIER_A_STEP_PRIORITY : leadBound ? Math.min(step.priority, DET_LEAD_STEP_PRIORITY) : step.priority,
-        targetAssetIds: assetIds, skills: step.skills, dependsOnFactIds: parentFactIds,
+        targetAssetIds: assetIds, skills: mh.skills, dependsOnFactIds: mh.dependsOnFactIds,
         dependsOnStepIds: parentStepIds, sourceOrigins: validOrigins, specialistProfile,
       })
+      if (mh.isMultiHop) { this.frontierDispatcherFor(currentRun.id).registerStepMeta(created.id, { lane: 'chain', budgetClass: 'multi_hop_chain', multiHop: true, hopDepth: mh.hopDepth }); if (mh.chainFactId) liveFactIds.add(mh.chainFactId) }
       if (parentStepIds.length > 0 && (created.status === 'pending' || created.status === 'blocked')) {
         const existingStepById = new Map(existingSteps.map(s => [s.id, s]))
         const allParentsContinuable = parentStepIds.every(sid => {
@@ -6245,8 +6245,8 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const detLeadFactIds = new Set(allUntaintedFacts
       .filter(fact => isTrustedHostControlFact(fact, 'det_lead'))
       .map(fact => fact.id))
-    const personas = [...resolveRunPersonas(this.storage, updated.projectId, updated.approvedPersonaIds).values()]
-      .map(persona => ({ handle: persona.handle, roleLabel: persona.roleLabel, originAllowlist: persona.originAllowlist, tenantRef: persona.tenantRef ?? null, privilege: persona.privilege ?? null }))
+    const personas = sortPersonasLowPrivFirst([...resolveRunPersonas(this.storage, updated.projectId, updated.approvedPersonaIds).values()]
+      .map((persona, configIndex) => ({ handle: persona.handle, roleLabel: persona.roleLabel, originAllowlist: persona.originAllowlist, tenantRef: persona.tenantRef ?? null, privilege: persona.privilege ?? null, configIndex })))
 
     // Priority #3: bounded cross-persona BOLA/IDOR matrix per discovered resource type (excluding floor-confirmed BOLA routes).
     const confirmedForPlanner = this.alreadyConfirmedRefs(updated, 100)

@@ -11,6 +11,14 @@ import { isTerminalStepStatus } from '../../../step-status.ts'
 import { DEAD_END_STRIKE_LIMIT } from '../../frontier-scheduler.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import type { Run, Store } from '../../store.ts'
+import {
+  extractDeclaredOperations,
+  type WorldGraphDeclaredOperation,
+  type WorldGraphEndpointParamSeed,
+  type WorldGraphSpecInput,
+} from './world-graph-openapi.ts'
+
+export { extractDeclaredOperations, type WorldGraphDeclaredOperation, type WorldGraphSpecInput }
 
 const EXCHANGE_SAMPLE_LIMIT = 250
 const API_DEPENDENCY_SAMPLE_LIMIT = 250
@@ -21,6 +29,8 @@ const GROUP_CAP = 40
 const EDGE_CAP = 16
 const FACT_CAP = 16
 const CODE_ROUTE_CAP = 12
+const CAPABILITY_CAP = 16
+const DECLARED_OPERATION_CAP = 48
 const SAMPLE_TEMPLATE_CAP = 3
 const FACT_SUMMARY_MAX = 120
 /** Multi-hop audit facts keep their `Hop 1 -> Hop 2 -> ...` skeleton within this bound. */
@@ -37,7 +47,7 @@ const DEFAULT_BYTE_BUDGET = 4096
  */
 export const GREY_BOX_WORLD_GRAPH_BYTE_BUDGET = 12_288
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-const LEAD_SUBKINDS: ReadonlySet<string> = new Set(['det_lead', 'code_audit_suspect', 'lead', 'invariant_hypothesis'])
+const LEAD_SUBKINDS: ReadonlySet<string> = new Set(['det_lead', 'code_audit_suspect', 'chain_hypothesis', 'lead', 'invariant_hypothesis'])
 
 export type WorldGraphStatusClass = '2xx' | '401' | '403' | 'other'
 export type WorldGraphAuthCounts = Record<WorldGraphStatusClass, number>
@@ -65,9 +75,14 @@ export interface WorldGraphOpenChain {
 
 export interface WorldGraphFact { id: string; origin: string; kind: string; summary: string; route?: string; lead: boolean; confirmed: boolean }
 export interface WorldGraphCodeRoute { method: string; path: string; file: string; guards: string[]; sinks: string[] }
+/** Non-secret derived capability node projected from the run's CapabilityLedger. */
+export interface WorldGraphCapability {
+  capId: string; kind: string; surface: string; serviceOrigin: string; tenantScope: string; endpoint?: string
+}
 
 export interface WorldGraphTruncation {
   omittedGroups: number; omittedEdges: number; omittedFacts: number; omittedCodeRoutes: number; omittedOpenChains: number
+  omittedCapabilities?: number; omittedDeclaredOperations?: number
   byteBudget: number; serializedBytes?: number
 }
 
@@ -75,6 +90,8 @@ export interface WorldGraphSnapshot {
   version: 1; runId: string; principals: string[]
   groups: WorldGraphEndpointGroup[]; edges: WorldGraphCausalEdge[]; facts: WorldGraphFact[]; codeRoutes: WorldGraphCodeRoute[]
   openChains: WorldGraphOpenChain[]
+  capabilities?: WorldGraphCapability[]
+  declaredOperations?: WorldGraphDeclaredOperation[]
   stats: { endpoints: number; exchangesSampled: number; apiDependencies: number; ledgerEdges: number; factsSeen: number; degraded?: string[] }
   truncation: WorldGraphTruncation
 }
@@ -100,14 +117,18 @@ export interface WorldGraphProgramGraphInput {
 export interface CollectWorldGraphOptions {
   approvedOrigins?: readonly string[]; confirmedRefs?: readonly WorldGraphConfirmedRef[]
   programGraph?: WorldGraphProgramGraphInput | null; byteBudget?: number
+  specs?: readonly WorldGraphSpecInput[]
   onWarning?: (stage: string, error: unknown) => void
 }
 
 export interface BuildWorldGraphInput extends Omit<CollectWorldGraphOptions, 'onWarning'> {
   runId: string; endpoints: readonly WorldGraphEndpointInput[]; exchanges: readonly WorldGraphExchangeInput[]
   apiDependencies?: readonly WorldGraphApiDependencyInput[]; ledgerEdges?: readonly WorldGraphLedgerEdgeInput[]
+  capabilities?: readonly WorldGraphCapability[]
+  declaredOperations?: readonly WorldGraphDeclaredOperation[]
+  endpointParams?: readonly WorldGraphEndpointParamSeed[]
   facts?: readonly WorldGraphFactInput[]; degraded?: readonly string[]
-  /** Audit suspects for open-chain derivation (defaults to `code_audit_suspect` entries in `facts`). */
+  /** Audit/chain suspects for open-chain derivation (defaults to `code_audit_suspect` & `chain_hypothesis` entries in `facts`). */
   chainSuspects?: readonly WorldGraphFactInput[]
   /** Chain steps used to count attempts per open chain hypothesis. */
   chainSteps?: readonly OpenChainStepInput[]
@@ -211,7 +232,11 @@ function factSummary(fact: WorldGraphFactInput): string {
 
 export interface OpenChainHypothesis extends WorldGraphOpenChain { converted: boolean; active: boolean; exhausted: boolean }
 
-const isAuditSuspect = (fact: WorldGraphFactInput) => fact.kind === 'code_audit_suspect' || fact.data?.subkind === 'code_audit_suspect'
+const isAuditSuspect = (fact: WorldGraphFactInput) =>
+  fact.kind === 'code_audit_suspect'
+  || fact.data?.subkind === 'code_audit_suspect'
+  || fact.kind === 'chain_hypothesis'
+  || fact.data?.subkind === 'chain_hypothesis'
 
 /**
  * Derive open chain hypotheses: audit suspects whose declared hop count exceeds the max hop whose
@@ -374,6 +399,24 @@ function buildCodeRoutes(graph: WorldGraphProgramGraphInput | null | undefined):
     .map(r => r.out)
 }
 
+function buildCapabilities(input: BuildWorldGraphInput, inScope: (origin: string) => boolean): WorldGraphCapability[] {
+  const seen = new Set<string>()
+  const out: WorldGraphCapability[] = []
+  for (const cap of input.capabilities ?? []) {
+    if (!cap.capId || seen.has(cap.capId) || (cap.serviceOrigin && !inScope(cap.serviceOrigin))) continue
+    seen.add(cap.capId)
+    out.push({
+      capId: cleanText(cap.capId, 64),
+      kind: cleanText(cap.kind, 32),
+      surface: cleanText(cap.surface, 32),
+      serviceOrigin: cap.serviceOrigin,
+      tenantScope: cleanText(cap.tenantScope, 40),
+      ...(cap.endpoint ? { endpoint: cleanText(normalizeRouteTemplate(cap.endpoint), 72) } : {}),
+    })
+  }
+  return out
+}
+
 /** Pure, deterministic snapshot builder over already-collected facts (no I/O, no LLM). */
 export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraphSnapshot {
   const approved = new Set(input.approvedOrigins ?? [])
@@ -382,6 +425,18 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
   const edges = buildEdges(input, inScope)
   const facts = buildFacts(input, inScope)
   const codeRoutes = buildCodeRoutes(input.programGraph)
+  const capabilities = buildCapabilities(input, inScope)
+  const declaredOperations = input.programGraph
+    ? []
+    : (input.declaredOperations
+        ? [...input.declaredOperations].filter(op => inScope(op.origin))
+        : extractDeclaredOperations({
+            specs: input.specs,
+            endpoints: input.endpoints,
+            endpointParams: input.endpointParams,
+            approvedOrigins: input.approvedOrigins,
+            maxOperations: DECLARED_OPERATION_CAP + 32,
+          }))
   const principals = [...new Set(groups.flatMap(g => Object.keys(g.authMatrix)))].sort()
   const openChains = deriveOpenChainHypotheses({
     suspects: (input.chainSuspects ?? (input.facts ?? []).filter(isAuditSuspect)).filter(f => inScope(f.origin)),
@@ -391,6 +446,8 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
   return {
     version: 1, runId: input.runId, principals, groups: groups.slice(0, GROUP_CAP), edges: edges.slice(0, EDGE_CAP),
     facts: facts.slice(0, FACT_CAP), codeRoutes: codeRoutes.slice(0, CODE_ROUTE_CAP), openChains: openChains.slice(0, OPEN_CHAIN_CAP),
+    ...(capabilities.length ? { capabilities: capabilities.slice(0, CAPABILITY_CAP) } : {}),
+    ...(declaredOperations.length ? { declaredOperations: declaredOperations.slice(0, DECLARED_OPERATION_CAP) } : {}),
     stats: {
       endpoints: input.endpoints.length, exchangesSampled: input.exchanges.length,
       apiDependencies: input.apiDependencies?.length ?? 0, ledgerEdges: input.ledgerEdges?.length ?? 0,
@@ -402,6 +459,8 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
       omittedFacts: Math.max(0, facts.length - FACT_CAP),
       omittedCodeRoutes: Math.max(0, codeRoutes.length - CODE_ROUTE_CAP),
       omittedOpenChains: Math.max(0, openChains.length - OPEN_CHAIN_CAP),
+      ...(capabilities.length ? { omittedCapabilities: Math.max(0, capabilities.length - CAPABILITY_CAP) } : {}),
+      ...(declaredOperations.length ? { omittedDeclaredOperations: Math.max(0, declaredOperations.length - DECLARED_OPERATION_CAP) } : {}),
       byteBudget: input.byteBudget ?? DEFAULT_BYTE_BUDGET,
     },
   }
@@ -418,16 +477,23 @@ function stringifyWithBytes(snap: WorldGraphSnapshot): { json: string; bytes: nu
   return { json, bytes: Buffer.byteLength(json, 'utf8') }
 }
 
-type PruneList = 'codeRoutes' | 'facts' | 'edges' | 'groups' | 'openChains'
+type PruneList = 'codeRoutes' | 'facts' | 'edges' | 'groups' | 'openChains' | 'capabilities' | 'declaredOperations'
 const OMITTED_KEY: Record<PruneList, keyof Omit<WorldGraphTruncation, 'byteBudget' | 'serializedBytes'>> = {
-  codeRoutes: 'omittedCodeRoutes', facts: 'omittedFacts', edges: 'omittedEdges', groups: 'omittedGroups', openChains: 'omittedOpenChains',
+  codeRoutes: 'omittedCodeRoutes',
+  facts: 'omittedFacts',
+  edges: 'omittedEdges',
+  groups: 'omittedGroups',
+  openChains: 'omittedOpenChains',
+  capabilities: 'omittedCapabilities',
+  declaredOperations: 'omittedDeclaredOperations',
 }
 
 /**
- * Deterministic UTF-8 byte-budget serializer. Ordered pruning ladder: trim sample templates one
- * per group at a time, lowest-priority group first (stopping as soon as the snapshot fits) →
- * prune lowest-priority code routes / facts / edges / groups down to floors → tighten summaries →
- * prune each list to zero → drop stats. `truncation.*` counts stay exact on the serialized output.
+ * Deterministic UTF-8 byte-budget serializer. Ordered pruning ladder: trim declaredOperations →
+ * trim sample templates one per group at a time, lowest-priority group first (stopping as soon as
+ * the snapshot fits) → prune lowest-priority code routes / capabilities / facts / edges / groups
+ * down to floors → tighten summaries → prune each list to zero → drop stats. `truncation.*` counts
+ * stay exact on the serialized output.
  */
 export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEFAULT_BYTE_BUDGET): string {
   const snap: WorldGraphSnapshot = structuredClone(snapshot)
@@ -439,9 +505,12 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
   const fits = () => (current = stringifyWithBytes(snap)).bytes <= maxBytes
   if (current.bytes <= maxBytes) return current.json
   const pruneTo = (list: PruneList, floor: number): boolean => {
-    while (snap[list].length > floor) {
-      snap[list].pop()
-      snap.truncation[OMITTED_KEY[list]] += 1
+    const arr = snap[list]
+    if (!Array.isArray(arr)) return false
+    const key = OMITTED_KEY[list]
+    while (arr.length > floor) {
+      arr.pop()
+      snap.truncation[key] = (snap.truncation[key] ?? 0) + 1
       if (fits()) return true
     }
     return false
@@ -457,8 +526,12 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
     return false
   }
   const ladder: Array<() => boolean> = [
+    () => pruneTo('declaredOperations', 24),
+    () => pruneTo('declaredOperations', 12),
+    () => pruneTo('declaredOperations', 0),
     ...Array.from({ length: Math.max(0, SAMPLE_TEMPLATE_CAP - 1) }, (_, i) => () => trimSamplesTo(SAMPLE_TEMPLATE_CAP - 1 - i)),
     () => pruneTo('codeRoutes', 4),
+    () => pruneTo('capabilities', 6),
     () => pruneTo('facts', 6),
     () => pruneTo('edges', 6),
     () => pruneTo('groups', 8),
@@ -468,6 +541,7 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
       return fits()
     },
     () => pruneTo('codeRoutes', 0),
+    () => pruneTo('capabilities', 0),
     () => pruneTo('facts', 0),
     () => pruneTo('edges', 0),
     () => pruneTo('openChains', 0),
@@ -493,7 +567,11 @@ function readStage<T>(stage: string, fallback: T, degraded: string[], opts: Coll
  * Collect a World Graph snapshot from the store via read-only SELECTs / read-only getters only.
  * Every projection is bounded (`broker_exchanges` / `api_dependencies` / facts `LIMIT 250`).
  */
-export function collectWorldGraphFromStore(storage: Store, run: Pick<Run, 'id'>, opts: CollectWorldGraphOptions = {}): WorldGraphSnapshot {
+export function collectWorldGraphFromStore(
+  storage: Store,
+  run: Pick<Run, 'id'> & { projectId?: string },
+  opts: CollectWorldGraphOptions = {},
+): WorldGraphSnapshot {
   const degraded: string[] = []
   const endpoints = readStage('endpoints', [] as WorldGraphEndpointInput[], degraded, opts, () =>
     storage.listEndpoints(run.id, { orderBy: 'risk', limit: ENDPOINT_SAMPLE_LIMIT }))
@@ -513,28 +591,56 @@ export function collectWorldGraphFromStore(storage: Store, run: Pick<Run, 'id'>,
         WHERE d.run_id = ? ORDER BY d.created_at DESC, d.id ASC LIMIT ${API_DEPENDENCY_SAMPLE_LIMIT}`,
     ).all(run.id) as unknown as Array<WorldGraphApiDependencyInput & { testedBola: number | boolean }>)
       .map(dep => ({ ...dep, testedBola: Boolean(dep.testedBola) })))
-  const ledgerEdges = readStage('capability_ledger', [] as WorldGraphLedgerEdgeInput[], degraded, opts, () => {
-    const ledger = storage.capabilityLedger(run.id)
-    return ledger.listCausalEdges().slice(-LEDGER_EDGE_SAMPLE_LIMIT).flatMap(edge => {
-      const post = edge.postconditionCapId ? ledger.getCapability(edge.postconditionCapId) : null
-      const fromOrigin = edge.actorContext.serviceOrigin ?? ''
-      const toOrigin = post?.serviceOrigin ?? fromOrigin
-      if (!fromOrigin || !toOrigin) return []
-      const endpoint = ledgerEdgeEndpoint(edge.metadata, post?.metadata)
-      return [{
-        edgeId: edge.edgeId, fromOrigin, from: `${edge.actorContext.roleLabel ?? edge.actorContext.persona} ${edge.edgeBindingKind}`,
-        toOrigin, to: post ? `${post.kind} ${post.surface}` : (edge.terminalImpact ?? 'terminal'), ...(endpoint ? { endpoint } : {}),
-      }]
-    })
-  })
+  const { ledgerEdges, capabilities } = readStage(
+    'capability_ledger',
+    { ledgerEdges: [] as WorldGraphLedgerEdgeInput[], capabilities: [] as WorldGraphCapability[] },
+    degraded,
+    opts,
+    () => {
+      const ledger = storage.capabilityLedger(run.id)
+      const edges = ledger.listCausalEdges().slice(-LEDGER_EDGE_SAMPLE_LIMIT).flatMap(edge => {
+        const post = edge.postconditionCapId ? ledger.getCapability(edge.postconditionCapId) : null
+        const fromOrigin = edge.actorContext.serviceOrigin ?? ''
+        const toOrigin = post?.serviceOrigin ?? fromOrigin
+        if (!fromOrigin || !toOrigin) return []
+        const endpoint = ledgerEdgeEndpoint(edge.metadata, post?.metadata)
+        return [{
+          edgeId: edge.edgeId, fromOrigin, from: `${edge.actorContext.roleLabel ?? edge.actorContext.persona} ${edge.edgeBindingKind}`,
+          toOrigin, to: post ? `${post.kind} ${post.surface}` : (edge.terminalImpact ?? 'terminal'), ...(endpoint ? { endpoint } : {}),
+        }]
+      })
+      const caps: WorldGraphCapability[] = ledger.listCapabilities()
+        .filter(node => node.provenance !== 'static_analysis' && node.provenance !== 'attacker_seed')
+        .slice(-CAPABILITY_CAP * 2)
+        .map(node => {
+          const endpoint = ledgerEdgeEndpoint(node.metadata)
+          return {
+            capId: node.capId,
+            kind: node.kind,
+            surface: node.surface,
+            serviceOrigin: node.serviceOrigin,
+            tenantScope: node.tenantScope,
+            ...(endpoint ? { endpoint } : {}),
+          }
+        })
+      return { ledgerEdges: edges, capabilities: caps }
+    },
+  )
   const facts = readStage('facts', [] as WorldGraphFactInput[], degraded, opts, () =>
     storage.listFacts(run.id, { includeTainted: false, limit: FACT_SAMPLE_LIMIT }))
-  const chainSuspects = readStage('code_audit_suspects', [] as WorldGraphFactInput[], degraded, opts, () =>
-    storage.listFacts(run.id, { includeTainted: false, kind: 'code_audit_suspect', limit: FACT_SAMPLE_LIMIT }))
+  const chainSuspects = readStage('code_audit_suspects', [] as WorldGraphFactInput[], degraded, opts, () => [
+    ...storage.listFacts(run.id, { includeTainted: false, kind: 'code_audit_suspect', limit: FACT_SAMPLE_LIMIT }),
+    ...storage.listFacts(run.id, { includeTainted: false, kind: 'chain_hypothesis', limit: FACT_SAMPLE_LIMIT }),
+  ])
   const chainSteps = readStage('chain_steps', [] as OpenChainStepInput[], degraded, opts, () => storage.listChainSteps(run.id))
+  const specs = opts.programGraph
+    ? undefined
+    : opts.specs ?? (run.projectId
+        ? readStage('specs', [] as WorldGraphSpecInput[], degraded, opts, () => storage.listProjectSpecsFull(run.projectId!))
+        : undefined)
   return buildWorldGraphSnapshot({
-    runId: run.id, approvedOrigins: opts.approvedOrigins, endpoints, exchanges, apiDependencies, ledgerEdges, facts,
-    chainSuspects: [...chainSuspects, ...facts.filter(isAuditSuspect)], chainSteps,
+    runId: run.id, approvedOrigins: opts.approvedOrigins, endpoints, exchanges, apiDependencies, ledgerEdges, capabilities, facts,
+    specs, chainSuspects: [...chainSuspects, ...facts.filter(isAuditSuspect)], chainSteps,
     confirmedRefs: opts.confirmedRefs, programGraph: opts.programGraph, byteBudget: opts.byteBudget, degraded,
   })
 }
@@ -551,11 +657,14 @@ function ledgerEdgeEndpoint(...sources: Array<Record<string, unknown> | null | u
 }
 
 /**
- * Store-backed open chain hypotheses for the stop guard: every untainted audit suspect of the run
- * (bounded page), matched against every host-verified CapabilityLedger hop endpoint.
+ * Store-backed open chain hypotheses for the stop guard: every untainted audit or LLM chain
+ * hypothesis of the run (bounded page), matched against every host-verified CapabilityLedger hop.
  */
 export function collectOpenChainHypotheses(storage: Store, run: Pick<Run, 'id' | 'goalRevision'>): OpenChainHypothesis[] {
-  const suspects = storage.listFacts(run.id, { includeTainted: false, kind: 'code_audit_suspect', limit: OPEN_CHAIN_SUSPECT_SAMPLE_LIMIT })
+  const suspects = [
+    ...storage.listFacts(run.id, { includeTainted: false, kind: 'code_audit_suspect', limit: OPEN_CHAIN_SUSPECT_SAMPLE_LIMIT }),
+    ...storage.listFacts(run.id, { includeTainted: false, kind: 'chain_hypothesis', limit: OPEN_CHAIN_SUSPECT_SAMPLE_LIMIT }),
+  ]
   if (!suspects.length) return []
   const ledger = storage.capabilityLedger(run.id)
   const verifiedEndpoints = ledger.listCausalEdges().flatMap(edge => {

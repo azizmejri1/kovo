@@ -34,11 +34,11 @@ import {
 } from './exec-dispatch.ts'
 import {
   ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder,
-  findFindingRow, llmRunHooks, publicPersonasFromGrant, retryLimitExceededFeedback,
+  findFindingRow, llmRunHooks, retryLimitExceededFeedback,
   type ExecActiveJob, type ExecCoreServices,
 } from '../exec-exchange.ts'
 import { DETERMINISTIC_PARAM_HINT_RE } from './exec-floor-lane.ts'
-import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'
+import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'; import { applyCompositeRejectionRepairHint, preflightSealOnlyKovoVerifyScript, structuredPersonasFromGrant } from '../planner/greybox-multihop.ts'
 import { FindingsRepository } from '../../storage/repos/findings.ts'
 import { STATIC_AST_LIVE_TARGET_REJECT_MESSAGE, guardConfirmedFindingMutation, isLiveRuntimeVerificationRun, type ExecVerifier, type InlineDeferredFindingCandidate } from '../../verify/inline/exec-verify.ts'
 import { extractVerifiedNegativeEdge } from '../../runtime/tools/exploiter-tools.ts'
@@ -1546,7 +1546,7 @@ export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
           },
         })
 
-      const personasPub = sortPersonasLowPrivFirst(publicPersonasFromGrant(grant))
+      const personasPub = sortPersonasLowPrivFirst(structuredPersonasFromGrant(grant))
       const multiPersonaAuthzRe = /\b(?:authz|bola|bfla|idor|abac|broken[_ -]?access[_ -]?control|access[_ -]?control|cross[_ -]?tenant)\b/i
       const multiStepWorkflowRe = /\b(?:workflow|business[_ -]?logic|lifecycle|chain|race|state[_ -]?machine|multi[_ -]?hop|multihop)\b/i
       const whiteboxFileLineRe = /(?:\/repos\/[^\s:,)'"`]+|(?:^|[\s(`'"])[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rb|java|kt|rs|php|cs|sql|yaml|yml|tf|hcl|rego)):[1-9]\d*/
@@ -2442,9 +2442,9 @@ export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
             if (!script) {
               throw new Error('kovo_verify requires `script` (inline) or `scriptPath` (a file in the mounted workspace).')
             }
-            if (checkpointOnlyGuard.shouldBlockCheckpointOnlyScript(script)) {
-              return checkpointOnlyGuard.buildBlockedOutcome()
-            }
+            if (checkpointOnlyGuard.shouldBlockCheckpointOnlyScript(script)) return checkpointOnlyGuard.buildBlockedOutcome()
+            const preflightBlocked = preflightSealOnlyKovoVerifyScript(script)
+            if (preflightBlocked) return preflightBlocked
             enteredKovoVerify = true
             return trackProofCall(async () => {
             const aliasHits: KovoVerifyAliasKey[] = [
@@ -2510,9 +2510,9 @@ export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
               proofHandoff.recordNearMiss({ script, rejectedBy: proof.verdict.rejectedBy, failedStage: proof.compositeReceipt?.verification.failedStage ?? null, missingEvidence: proof.verdict.missingEvidence, transcript: proof.verdict.transcriptSummary, ...(proof.compositeReceipt && !proof.compositeReceipt.verification.confirmed ? { reason: proof.compositeReceipt.verification.reason } : {}) })
               const negEdge = extractVerifiedNegativeEdge({ result: proof as unknown as Record<string, unknown>, transcriptRecords: proof.transcriptRecords, script, defaultOrigin: [...approved][0] ?? '', fallbackCategory: step.category })
               if (negEdge) this.recordNegativeEdgeCoverage(curRun.id, { ...negEdge, assignmentId: job.assignment.id })
-              const summarized = checkpointOnlyGuard.summarizeOutcome({
+              const summarized = applyCompositeRejectionRepairHint(checkpointOnlyGuard.summarizeOutcome({
                 verdict: proof.verdict, sealedCapabilities: ledgerSync.sealedCapabilities, verifiedHops: ledgerSync.verifiedHops, ...(compositeReceipt ? { compositeReceipt } : {}),
-              })
+              }), proof.verdict.rejectedBy, proof.compositeReceipt?.verification.rejectedBy)
               return proof.compositeReceipt?.verification.rejectedBy ? { ...summarized, compositeRejectedBy: proof.compositeReceipt.verification.rejectedBy, ...(negEdge ? { negativeEdgeRecorded: true } : {}) } : (negEdge ? { ...summarized, negativeEdgeRecorded: true } : summarized)
             }
             const persisted = proofHandoff.commitPersistence(() => this.host.persistAgentScriptProof({

@@ -26,8 +26,8 @@ import {
   type NegativeEdgeReason as LedgerNegativeEdgeReason,
 } from '../../capability-ledger.ts'
 import { isClosedRootViolationStep, normalizeEndpointTemplate } from '../../core/dedup/index.ts'
-import { registerRunDisposer } from '../../run-disposers.ts'
-import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
+import { registerRunDisposer } from '../../run-disposers.ts'; import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
+import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
 import type { ExecCoordinatorTask } from '../exec-exchange.ts'
 import { classifyProviderFailure, type ProviderFailureError, type ProviderFailureKind } from '../../runtime/llm/provider.ts'
@@ -3488,6 +3488,7 @@ export function countConsecutiveDrySteps(
   return dry
 }
 
+const chainHopStepFields = { stepKind: z.enum(['single_surface', 'multi_hop_chain']).optional(), chainHops: z.array(z.object({ hop: z.number().optional(), origin: z.string().optional(), method: z.string().optional(), endpoint: z.string(), role: z.string().optional() })).max(8).optional(), terminalVulnClass: z.string().optional() }
 export const threatModelResponseSchema = z.object({
   summary: z.string().min(1).max(2000),
   entries: z.array(z.object({
@@ -3503,10 +3504,9 @@ export const threatModelResponseSchema = z.object({
     category: z.string().default('misconfig-exposure'),
     priority: z.number().min(0).max(100).default(70),
     origins: z.array(z.string()).min(1),
-    skills: z.array(z.string()).default([]),
+    skills: z.array(z.string()).default([]), ...chainHopStepFields,
   })).default([]),
 })
-
 export const plannerResponseSchema = z.object({
   summary: z.string().default(''),
   newSteps: z.array(z.object({
@@ -3517,7 +3517,7 @@ export const plannerResponseSchema = z.object({
     origins: z.array(z.string()).min(1),
     skills: z.array(z.string()).default([]),
     dependsOnFactIds: z.array(z.string()).default([]),
-    dependsOnStepIds: z.array(z.string()).default([]),
+    dependsOnStepIds: z.array(z.string()).default([]), ...chainHopStepFields,
   })).default([]),
   cancelStepIds: z.array(z.string()).default([]),
   done: z.boolean().default(false),
@@ -4746,21 +4746,21 @@ export function instantiateConsumerEndpoints(
   return variants.sort((a, b) => Number(b.method === requested) - Number(a.method === requested))
 }
 
-function testPersonasForOwner(
-  ownerPersona: string,
-  origin: string,
-  personas: readonly { handle: string; originAllowlist: readonly string[] }[],
-): string[] {
-  const eligible = personas
-    .filter(p => p.originAllowlist.includes(origin))
-    .map(p => p.handle)
-  if (ownerPersona === 'anonymous') return [...new Set(eligible)]
-  return [...new Set([...eligible.filter(handle => handle !== ownerPersona), 'anonymous'])]
+function testPersonasForOwner(ownerPersona: string, origin: string, personas: readonly { handle: string; roleLabel?: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number; originAllowlist: readonly string[] }[]): string[] {
+  const ranked = personas.flatMap((p, idx) => {
+    if (!p.originAllowlist.includes(origin) || (ownerPersona !== 'anonymous' && p.handle === ownerPersona)) return []
+    const cls = classifyPersonaPrivilege({ handle: p.handle, roleLabel: p.roleLabel, tenantRef: p.tenantRef, privilege: p.privilege })
+    if (cls.elevated || cls.revokedStale) return []
+    const rank = /^(?:anon|anonymous|unauthenticated|outsider)$/i.test(p.handle.trim()) ? 0 : cls.rank
+    return [{ handle: p.handle, rank, configIndex: typeof p.configIndex === 'number' && Number.isFinite(p.configIndex) ? p.configIndex : idx }]
+  })
+  if (ownerPersona !== 'anonymous' && !ranked.some(r => r.handle === 'anonymous')) ranked.push({ handle: 'anonymous', rank: 0, configIndex: personas.length })
+  return [...new Set(ranked.sort((a, b) => (a.rank - b.rank) || (a.configIndex - b.configIndex)).map(r => r.handle))]
 }
 
 export function buildBolaTestQueue(
   facts: readonly Fact[],
-  personas: readonly { handle: string; originAllowlist: readonly string[] }[],
+  personas: readonly { handle: string; roleLabel?: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number; originAllowlist: readonly string[] }[],
   approvedOrigins: ReadonlySet<string>,
   samples: readonly ResourceSampleRow[] = [],
 ): BolaTestQueueItem[] {

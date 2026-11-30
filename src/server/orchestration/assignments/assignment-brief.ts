@@ -1356,6 +1356,7 @@ export function renderSettlementSpecDirective(
   target: SettlementSpecTarget | undefined,
   specShape: string,
   proofGapCodes: readonly string[],
+  options?: { multiHop?: boolean },
 ): string {
   const method = (target?.method || 'GET').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 10) || 'GET'
   const path = cleanPath(target?.path ?? '/')
@@ -1364,9 +1365,12 @@ export function renderSettlementSpecDirective(
   const origin = target?.origin ? cleanText(target.origin.split(/[?#]/, 1)[0], 120) : ''
   const route = `${method} ${path}${paramText}${origin ? ` on ${origin}` : ''}`
   const codes = proofGapCodes.map(code => cleanText(code, 40)).filter(Boolean).slice(0, 8).join(', ')
+  const scriptGuidance = options?.multiHop
+    ? 'This wrap-up turn is reserved: submit ONE end-to-end kovo_verify multi-hop script calling ctx.chain(...).prove() or ctx.prove_composite(...) (Mode A fresh_clean_replay with pre-chain { arm: "control" } on the terminal route) before complete_intent.'
+    : 'This wrap-up turn is reserved: submit ONE kovo_verify inline script (ctx.prove_*) — or ctx.chain(...).prove() / ctx.prove_composite(...) for multi-hop chains — or replay spec for that route before complete_intent.'
   return [
     `[PROOF OBLIGATION — settlement] Your route evidence is ${route}.`,
-    'This wrap-up turn is reserved: submit ONE kovo_verify inline script (ctx.prove_*) or replay spec for that route before complete_intent.',
+    scriptGuidance,
     `Smallest valid spec: ${specShape}`,
     `If no valid spec can be built, call record_coverage(status="needs_follow_up", proofGapReason="<code>") with a machine-readable code (${codes}) instead of silently skipping. ${RECORD_COVERAGE_BRIEF_GUIDANCE}`,
   ].join(' ')
