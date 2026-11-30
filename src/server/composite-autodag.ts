@@ -8,7 +8,7 @@ import type { CompositeProofReceipt, HostTranscriptEntry } from './composite-rec
 import type { HostFactLog } from './host-fact-log.ts'
 import { compileCausalChainFromTranscript, isDynamicResourceIdSegment } from './causal-proof-compiler.ts'
 import { extractTenantMarkers, originsAgree } from './v8-oracle-families.ts'
-import { canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, isPreCreationNonexistenceControl } from './v8-oracle-hydrate.ts'
+import { canonicalNonAuthQuery, cleanExactPath, collectServerMintedEntityIds, entryMatchesEntity, isPreCreationNonexistenceControl } from './v8-oracle-hydrate.ts'
 
 export { isDynamicResourceIdSegment }
 
@@ -167,7 +167,7 @@ export function matchesBoundTerminalControl(
   const rRaw = ref.step.pathAndQuery ?? ref.step.route ?? ''
   if (!originsAgree(control, ref)) return false // D2=B: cross-origin or one-sided-origin controls never bind the terminal target
   if (control.step.method.toUpperCase() !== ref.step.method.toUpperCase()) return false
-  if (canonicalNonAuthQuery(cRaw) !== canonicalNonAuthQuery(rRaw)) return false
+  if (canonicalNonAuthQuery(cRaw) !== canonicalNonAuthQuery(rRaw) && !bindsAcrossEphemeralQuery(control, ref, cRaw, rRaw, ctx)) return false
 
   const hostEid = ref.entityId?.trim() ?? ''
   const ctrlEid = control.entityId?.trim() ?? ''
@@ -184,4 +184,73 @@ export function matchesBoundTerminalControl(
   if (!ctx.hasExplicitVerifiedTermEdge) return false
   const dynIds = extractDifferingDynamicIds(cRaw, rRaw)
   return hasPositiveSameOwnerReadback(control, ref, dynIds, ctx)
+}
+
+/** Tenant / owner / principal / privilege query keys: a control-vs-terminal difference on these always re-scopes the request. */
+const SCOPE_QUERY_KEY_RE = /tenant|org|organi[sz]ation|workspace|account|merchant|compan(?:y|ies)|team|customer|realm|owner|group|partner|client|domain|user|member|principal|role|perm|scope|acl/i
+/** Server-minted ephemeral handle keys (job / task / run / ticket / request / batch / export / download / cursor handles). */
+const EPHEMERAL_HANDLE_KEY_RE = /(?:job|task|run|handle|ticket|nonce|request|batch|export|download|upload|cursor|attempt|operation)(?:ids?)?$/
+const FOREIGN_SCOPED_PATH_RE = /(?:^|\/)(?:tenants?|orgs?|organi[sz]ations?|workspaces?|accounts?|merchants?)\/([^/]+)\/[^/]+/
+
+function nonAuthQueryPairs(raw: string): Array<[string, string]> {
+  const q = raw.indexOf('?'); if (q < 0) return []
+  const out: Array<[string, string]> = []
+  for (const [k, v] of new URLSearchParams(raw.slice(q + 1).split('#', 1)[0]!).entries()) {
+    const lk = k.trim().toLowerCase()
+    if (lk && canonicalNonAuthQuery(`?${encodeURIComponent(lk)}=x`) !== '') out.push([lk, v.trim()]) // auth/signature keys are already excluded from control binding
+  }
+  return out
+}
+
+/**
+ * R4-H-5 ephemeral query-param control binding. A clean 401/403 control on the EXACT same origin + method + path
+ * binds a terminal whose query differs ONLY by terminal-only server-minted ephemeral handles (job/ticket/run IDs),
+ * provided the path itself already scopes a foreign (non-attacker) tenant AND a resource beneath it. Fail-closed:
+ * any control-side query key must match the terminal exactly, and tenant/owner/principal/privilege keys or values
+ * naming a host-known tenant never qualify — so `?orgId=<a>` vs `?orgId=<b>` or an added `?tenant=` stays `query_mismatch`.
+ */
+export function bindsAcrossEphemeralQuery(control: HostTranscriptEntry, ref: HostTranscriptEntry, cRaw: string, rRaw: string, ctx: ControlTargetBindingContext): boolean {
+  if (control.step.status !== 401 && control.step.status !== 403) return false
+  const cp = cleanExactPath(cRaw)
+  if (!cp || cp !== cleanExactPath(rRaw) || ctx.attackerTenants.size === 0) return false
+  const scoped = FOREIGN_SCOPED_PATH_RE.exec(cp)
+  let slug = scoped?.[1] ?? ''
+  try { slug = decodeURIComponent(slug) } catch { /* keep raw */ }
+  slug = slug.trim().toLowerCase()
+  const attacker = new Set([...ctx.attackerTenants].map(t => t.trim().toLowerCase()))
+  if (!slug || attacker.has(slug)) return false
+  const cPairs = nonAuthQueryPairs(cRaw), rPairs = nonAuthQueryPairs(rRaw)
+  const valuesOf = (pairs: Array<[string, string]>, k: string): string => pairs.filter(([pk]) => pk === k).map(([, v]) => v).sort().join('\u0000')
+  for (const k of new Set(cPairs.map(([pk]) => pk))) if (valuesOf(cPairs, k) !== valuesOf(rPairs, k)) return false
+  const extra = rPairs.filter(([k]) => !cPairs.some(([ck]) => ck === k))
+  if (extra.length === 0) return false
+  const entries = [...ctx.entriesById.values()], minted = collectServerMintedEntityIds(entries)
+  const knownTenants = new Set<string>([...attacker, slug])
+  for (const e of entries) {
+    for (const t of [e.actorTenant, e.step.actor.tenant]) if (t?.trim()) knownTenants.add(t.trim().toLowerCase())
+    const m = FOREIGN_SCOPED_PATH_RE.exec(cleanExactPath(e.step.pathAndQuery ?? e.step.route ?? ''))
+    if (m?.[1]) knownTenants.add(m[1].toLowerCase())
+  }
+  for (const t of extractTenantMarkers(ref.step.json, ref.step.body)) knownTenants.add(t.trim().toLowerCase())
+  return extra.every(([k, v]) => {
+    const nk = k.replace(/[^a-z0-9]/g, ''), nv = v.toLowerCase()
+    if (!nv || SCOPE_QUERY_KEY_RE.test(nk) || knownTenants.has(nv)) return false
+    return minted.has(nv) || (EPHEMERAL_HANDLE_KEY_RE.test(nk) && nv.length >= 6 && isDynamicResourceIdSegment(nv))
+  })
+}
+
+/** R4-H-5/R4-H-6 diagnostic: compact summary of why candidate denied controls failed to bind the terminal target. */
+export const summarizeCtrlRejectReasons = (reasons: readonly string[]): string => (reasons.length > 0 ? `rejected=[${reasons.slice(0, 3).join('; ')}]` : '')
+
+export const MIXED_DUAL_MUTATION_READBACK_HINT = "terminal_impact_unproven: mixed_dual_tenant_mutation_requires_readback — a state-mutating terminal (POST/PUT/PATCH/DELETE) by a multi-tenant persona holding mixed admin/member standing is only a bare 2xx intermediate acknowledgement; cite postChainReadbackExchangeIds with a host-verified post-mutation readback proving the durable cross-tenant effect (ownership/authorization state change or unlocked downstream foreign-tenant access) backed by a clean denied control on the target/downstream resource, or settle with record_coverage(status='ruled_out', proofGapReason='invariant_enforced_hardened') if blocked"
+
+/**
+ * R4-H-5/R4-H-6 universal persisted-readback invariant: a mixed dual-tenant actor's state-mutating terminal under any
+ * cross-tenant / access-control class requires a host-verified post-mutation readback, regardless of whether the
+ * receipt declares `oracleFamily: 'dual_tenant_abac'`. Returns the rejection hint, or null when the invariant holds.
+ */
+export function evaluateMixedDualMutationReadbackGuard(p: { termEx: HostTranscriptEntry | undefined; isMixedDualActor: boolean; isCrossTenantCls: boolean; contract: string | null; hasPostMutation: boolean }): string | null {
+  if (!p.termEx || !p.isMixedDualActor || p.hasPostMutation) return null
+  if (!/^(?:POST|PUT|PATCH|DELETE)$/i.test(p.termEx.step.method.trim())) return null
+  return p.isCrossTenantCls || p.contract === 'access_control' ? MIXED_DUAL_MUTATION_READBACK_HINT : null
 }

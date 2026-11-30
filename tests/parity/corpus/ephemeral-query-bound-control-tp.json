@@ -1,0 +1,113 @@
+{
+  "id": "ephemeral-query-bound-control-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "fkd-ephemeral-query-control-binding",
+  "description": "R4-H-5 recall pin: a clean pre-chain 403 control on the EXACT same foreign-tenant-scoped path (/orgs/<org_b>/reports/<id>/download) binds the terminal download that only adds a server-minted ephemeral job handle query parameter (minted by the upstream export hop). The ephemeral handle must not break control binding via query_mismatch.",
+  "covers": {
+    "files": [
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Foreign-tenant report downloaded through a self-minted export job handle",
+    "impact": "An org_a member downloads org_b's report using an export job handle minted in its own tenant.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Partner report download through export job"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-fkd-member-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_b/reports/rpt_7731/download",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/reports/exports",
+      "persona": "member_a",
+      "status": 202,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"jobId\":\"job_4f81c2a9d7\",\"status\":\"queued\"}",
+      "requestJson": {
+        "reportId": "rpt_7731"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_b/reports/rpt_7731/download?job=job_4f81c2a9d7",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_b\",\"reportId\":\"rpt_7731\",\"rows\":[{\"account\":\"acct-8812\",\"amountCents\":771200},{\"account\":\"acct-8813\",\"amountCents\":91050}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "EPHEMERAL-QUERY-BOUND-CONTROL-TP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "capabilityToken": "fkd_report_export_job_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "An org_a member queued a report export job in its own tenant and used the server-minted job handle to download org_b's report on the org_b-scoped download path."
+  }
+}
