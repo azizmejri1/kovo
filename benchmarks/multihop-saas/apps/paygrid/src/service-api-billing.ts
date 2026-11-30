@@ -187,7 +187,18 @@ export async function handleBilling(
   if (match(url, method, at('/orders'))) {
     const session = auth(state, req, res)
     if (!session) return true
-    if (method === 'GET' ? !requireVerified(session, res) : !requireWriteRole(state, session, res)) return true
+    if (method === 'GET') {
+      if (!requireVerified(session, res)) return true
+      sendJson(res, 200, {
+        orders: state.orders.filter((order) => order.tenantId === session.tenantId),
+      })
+      return true
+    }
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: 'method not allowed' }, { allow: 'GET, POST' })
+      return true
+    }
+    if (!requireWriteRole(state, session, res)) return true
     const raw = await readBody(req)
     const first = firstJsonNumber(raw, 'amountCents')
     const last = lastJsonNumber(raw, 'amountCents')
