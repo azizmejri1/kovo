@@ -1494,6 +1494,25 @@ test('path parity [verifyCompositeReceipt]: multi-hop TP confirms and stub/R3 FP
   }
 })
 
+/** R4-H-5/R4-H-6 host-attested tenant slug alias + structural dual pivot cases (run above via the composite corpus loop; pinned here so a dropped or re-sided fixture fails loudly). */
+const TENANT_SLUG_ALIAS_CASES: ReadonlyArray<readonly [string, boolean]> = [
+  ['tenant-slug-alias-dual-pivot-tp', true],
+  ['tenant-slug-alias-admin-terminal-fp', false],
+  ['tenant-slug-alias-two-distinct-tenants-fp', false],
+  ['dual-pivot-privesc-no-causal-prime-fp', false],
+]
+
+test('parity corpus: tenant slug alias + structural dual pivot composite cases are present with pinned verdicts', () => {
+  const byId = new Map(loadCorpus().map(c => [c.id, c]))
+  for (const [id, confirmed] of TENANT_SLUG_ALIAS_CASES) {
+    const c = byId.get(id)
+    assert.ok(c?.paths.composite, `${id} must be a composite parity corpus case`)
+    assert.equal(c.expected.confirmed, confirmed, `${id} expected verdict`)
+    assert.equal(c.side, confirmed ? 'tp' : 'fp', `${id} side`)
+    assert.equal(c.composite?.terminalVulnClass, 'privilege_escalation', `${id} is filed under an escalation label`)
+  }
+})
+
 // ============================================================================
 // 5a. Entry point 6: agent-script single-hop receipt via the production envelope (R3-05 Classes A/B/C)
 // ============================================================================

@@ -161,20 +161,20 @@ function collectReflectedRequestTokens(rawUrl: string, requestJson: unknown): Se
   return out
 }
 /** Tamper-resistant host target markers: dot/matrix-normalized URL path segments (never `?query`) unioned with non-request-reflected response markers; export/file/download/blob/bucket path owners name third tenants even outside persona labels. */
-export function extractHostTargetMarkers<T extends HydratableEntry>(entry: T, knownTenants: ReadonlySet<string>, entryMarkersOf?: (e: T) => ReadonlySet<string>, mintedEntityIds?: ReadonlySet<string>): Set<string> {
+export function extractHostTargetMarkers<T extends HydratableEntry>(entry: T, knownTenants: ReadonlySet<string>, entryMarkersOf?: (e: T) => ReadonlySet<string>, mintedEntityIds?: ReadonlySet<string>, tenantAliases?: Readonly<Record<string, string>>): Set<string> { // R4-H-5: host-attested slug aliases are path-known and every marker is canonicalized BEFORE callers count tenants
   const rawUrl = (entry.step.pathAndQuery ?? entry.step.route ?? '').trim(), rawPath = rawUrl.split('?', 1)[0]!.split('#', 1)[0]!, normPath = normalizeGuardPath(rawUrl), pathMarkers = new Set<string>()
-  const addPath = (raw: string, allowUnknown: boolean, storageOwner = false): void => { let seg = raw; try { seg = decodeURIComponent(raw) } catch { /* keep */ } const n = seg.split(';', 1)[0]!.trim().toLowerCase(); if (n && (knownTenants.has(n) || (allowUnknown && !/^(?:[0-9]+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{24,}|(?:id|rec|doc|inv|usr|user|item|obj|job|exp|tok)[_-][a-z0-9]{4,})$/i.test(n) && !STRUCTURED_ENTITY_ID_SEG_RE.test(n) && !(storageOwner && mintedEntityIds?.has(n))))) pathMarkers.add(n) } // R4-H-5: structured job/entity IDs (and, in a storage owner slot, server-minted entity IDs) are resource handles, never unknown tenant markers
+  const addPath = (raw: string, allowUnknown: boolean, storageOwner = false): void => { let seg = raw; try { seg = decodeURIComponent(raw) } catch { /* keep */ } const n = seg.split(';', 1)[0]!.trim().toLowerCase(); if (n && (knownTenants.has(n) || Boolean(tenantAliases && Object.hasOwn(tenantAliases, n)) || (allowUnknown && !/^(?:[0-9]+|[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{24,}|(?:id|rec|doc|inv|usr|user|item|obj|job|exp|tok)[_-][a-z0-9]{4,})$/i.test(n) && !STRUCTURED_ENTITY_ID_SEG_RE.test(n) && !(storageOwner && mintedEntityIds?.has(n))))) pathMarkers.add(n) } // R4-H-5: structured job/entity IDs (and, in a storage owner slot, server-minted entity IDs) are resource handles, never unknown tenant markers
   for (const m of normPath.matchAll(/(?:^|\/)(?:tenants?|orgs?|organizations?|workspaces?|accounts?|merchants?)\/([a-z0-9][a-z0-9._-]{1,63})(?:\/|$)/gi)) addPath(m[1]!, true)
   for (const m of normPath.matchAll(/(?:^|\/)(?:files\/)?(?:exports?|downloads?|buckets?|blobs?)\/([a-z0-9][a-z0-9_-]{1,63})(?=\/)/gi)) if (!GENERIC_STORAGE_SEG_RE.test(m[1]!)) addPath(m[1]!, true, true) // owner slug must precede a further segment (never the file name itself)
-  if (knownTenants.size > 0) { for (const s of normPath.split('/')) if (s) addPath(s, false); for (const s of rawPath.split('/')) if (s) addPath(s, false) }
+  if (knownTenants.size > 0 || tenantAliases) { for (const s of normPath.split('/')) if (s) addPath(s, false); for (const s of rawPath.split('/')) if (s) addPath(s, false) }
   const reflected = collectReflectedRequestTokens(rawUrl, entry.step.requestJson)
   const resp = new Set<string>(extractTenantMarkers(entry.step.json, entry.step.body))
   if (resp.size === 0 && entry.step.json === undefined && typeof entry.step.body === 'string' && entry.step.body.trim() && entryMarkersOf) for (const t of entryMarkersOf(entry)) if (!reflected.has(t) || pathMarkers.has(t)) resp.add(t)
   const out = new Set<string>(pathMarkers); for (const t of resp) if (!reflected.has(t) || pathMarkers.has(t)) out.add(t)
-  return out
+  return tenantAliases ? new Set([...out].map(t => (Object.hasOwn(tenantAliases, t) ? tenantAliases[t]! : t))) : out
 }
-export function resolveHostTargetTenant<T>(tiers: readonly (readonly (T | undefined)[])[], markersOf: (e: T) => ReadonlySet<string>): string | null {
-  const all = new Set<string>(); for (const tier of tiers) for (const e of tier) if (e) for (const t of markersOf(e)) all.add(t)
+export function resolveHostTargetTenant<T>(tiers: readonly (readonly (T | undefined)[])[], markersOf: (e: T) => ReadonlySet<string>, tenantAliases?: Readonly<Record<string, string>>): string | null {
+  const all = new Set<string>(); for (const tier of tiers) for (const e of tier) if (e) for (const t of markersOf(e)) all.add(tenantAliases && Object.hasOwn(tenantAliases, t) ? tenantAliases[t]! : t)
   return all.size === 1 ? [...all][0]! : null
 }
 export const collectHostKnownTenants = <T>(labels: Readonly<Record<string, string>> | undefined, entries: Iterable<T>, tenantsOf: (e: T) => readonly string[]): ReadonlySet<string> => new Set([...Object.values(labels ?? {}).flatMap(l => parseTenantMemberships(l).flatMap(m => (m.tenant ? [m.tenant] : []))), ...[...entries].flatMap(e => [...tenantsOf(e), ...parseTenantMemberships((e as { actorRoleLabel?: string | null }).actorRoleLabel).flatMap(m => (m.tenant ? [m.tenant] : []))])])

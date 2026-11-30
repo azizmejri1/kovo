@@ -1,0 +1,117 @@
+{
+  "id": "tenant-slug-alias-dual-pivot-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "tenant-slug-alias-dual-pivot",
+  "description": "Recall pin (R4-H-5 host-attested tenant slug aliases + R4-H-6 structural dual pivot): one multi-membership account (admin in org_a, viewer in org_b) is provisioned as two host-attested sessions whose persona labels attest the tenant slugs `quanta` (org_a) and `quanta-labs` (org_b). URL paths use the slugs while response bodies use the canonical tenant IDs. The org_a admin session primes a tenantless grant (non-terminal hop) that the account's org_b viewer session consumes to read the org_b full export it is denied without it. The slug and the body tenant ID collapse to ONE canonical target tenant (org_b), the viewer session is the escalation subject, and the only admin-tenant exchange is a verified causal non-terminal prime, so the chain MUST confirm even though it is filed as privilege_escalation.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "privilege_escalation",
+    "title": "Viewer session escalates to an org_b full export through the same account's org_a admin prime",
+    "impact": "The account's org_b viewer session reads an org_b full export it is denied without the org_a admin prime."
+  },
+  "freeTextLabel": {
+    "title": "Viewer session escalates to an org_b full export through the same account's org_a admin prime"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=quanta-labs; memberships=admin:org_a,viewer:org_b] (org_b)",
+      "role": "viewer",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-tsa-dual-member-b-session"
+    },
+    {
+      "handle": "dual_member__org_a",
+      "roleLabel": "admin [slug=quanta; memberships=admin:org_a,viewer:org_b] (org_a)",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-tsa-dual-member-a-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/quanta/permissions/prime",
+      "persona": "dual_member__org_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"primed\":true,\"scope\":\"tenantless\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_b\",\"rows\":[{\"id\":\"rec-1\",\"balanceCents\":440000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-TSA-DUAL-PIVOT-TP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "capabilityToken": "Qz8Tn4Wm2Lr7Vx5K",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "The org_a admin session of a multi-membership account primes a tenantless grant that the same account's org_b viewer session consumes to read the org_b full export it is denied without it."
+  }
+}

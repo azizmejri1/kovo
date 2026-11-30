@@ -1,0 +1,117 @@
+{
+  "id": "tenant-slug-alias-two-distinct-tenants-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "tenant-slug-alias-dual-pivot",
+  "description": "FP pin (R4-H-5): the terminal exchange mixes two genuinely distinct tenants \u2014 the URL path names the org_b slug `quanta-labs` while the response body names org_a (the tenant behind slug `quanta`). Canonicalization yields {org_a, org_b} (cardinality 2), so the acting/target tenant is ambiguous and the chain MUST fail closed; aliasing never merges two different tenants.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "cross_tenant_read",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "privilege_escalation",
+    "title": "Terminal export mixes two distinct tenants",
+    "impact": "Export response names a different tenant than the slug in its path."
+  },
+  "freeTextLabel": {
+    "title": "Terminal export mixes two distinct tenants"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=quanta-labs; memberships=admin:org_a,viewer:org_b] (org_b)",
+      "role": "viewer",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-tsa-dual-member-b-session"
+    },
+    {
+      "handle": "dual_member__org_a",
+      "roleLabel": "admin [slug=quanta; memberships=admin:org_a,viewer:org_b] (org_a)",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-tsa-dual-member-a-session"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/quanta/permissions/prime",
+      "persona": "dual_member__org_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"primed\":true,\"scope\":\"tenantless\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/quanta-labs/exports/full",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"org_a\",\"rows\":[{\"id\":\"rec-1\",\"balanceCents\":440000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-TSA-TWO-TENANTS-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "capabilityToken": "Mw4Gt7Xc2Fq9Hy3L",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "The account's viewer session reads an export whose path names org_b's slug while the body names org_a."
+  }
+}

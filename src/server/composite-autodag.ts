@@ -193,6 +193,33 @@ const SCOPE_QUERY_KEY_RE = /tenant|org|organi[sz]ation|workspace|account|merchan
 const EPHEMERAL_HANDLE_KEY_RE = /^(?:job|task|run|handle|ticket|nonce|request|batch|export|download|upload|cursor|attempt|operation)(?:ids?)?$/
 const TENANT_SCOPE_SEG_RE = /^(?:tenants?|orgs?|organi[sz]ations?|workspaces?|accounts?|merchants?)$/
 const SELF_OR_GENERIC_TENANT_SLUG_RE = /^(?:me|self|mine|my|current|default|public|shared|all|any|global|system|internal|none|null|undefined|active|primary)$/
+const NON_ALIAS_TENANT_TOKEN_RE = /^(?:__proto__|constructor|prototype|tostring|tolocalestring|valueof|hasownproperty|isprototypeof|propertyisenumerable|__(?:define|lookup)[gs]etter__|admin|owner|root|api|v\d{1,3}|tenants?|orgs?|organi[sz]ations?|workspaces?|accounts?|merchants?)$/
+/**
+ * R4-H-5: host-attested tenant slug aliases (`lowercaseSlug -> canonicalTenantId`) parsed from persona labels of the form
+ * `role [...; slug=<slug>; ...] (<tenantId>)` and merged with explicit host aliases. Fail-closed: null-prototype map; prototype-
+ * sensitive or generic tokens, self-aliases, slugs that are themselves an attested tenant ID, and any slug attested to two
+ * different tenants are dropped, so an unattested or conflicted slug is never canonicalized.
+ */
+export function deriveHostTenantAliases(labels?: Readonly<Record<string, string>> | null, explicit?: Readonly<Record<string, string>> | null): Readonly<Record<string, string>> | undefined {
+  const out = Object.create(null) as Record<string, string>, conflicted = new Set<string>(), tenantIds = new Set<string>()
+  const norm = (v: unknown): string => (typeof v === 'string' ? v.trim().toLowerCase() : ''), unusable = (t: string): boolean => !/^[a-z0-9][a-z0-9._:-]{0,63}$/.test(t) || SELF_OR_GENERIC_TENANT_SLUG_RE.test(t) || NON_ALIAS_TENANT_TOKEN_RE.test(t)
+  const add = (rawSlug: unknown, rawTenant: unknown): void => {
+    const s = norm(rawSlug), t = norm(rawTenant)
+    if (!s || !t || s === t || conflicted.has(s) || unusable(s) || unusable(t)) return
+    if (Object.hasOwn(out, s) && out[s] !== t) { conflicted.add(s); delete out[s] } else out[s] = t
+  }
+  for (const label of Object.values(labels ?? {})) {
+    if (typeof label !== 'string') continue
+    for (const m of parseRoleMemberships(label)) if (m.tenant) tenantIds.add(norm(m.tenant))
+    for (const m of label.matchAll(/\[([^\]]*)\]\s*\(\s*([^()\s]+)\s*\)/g)) add(/(?:^|[;,\s])slug\s*=\s*([^;,\]\s]+)/i.exec(m[1]!)?.[1], m[2])
+  }
+  for (const [s, t] of Object.entries(explicit ?? {})) add(s, t)
+  for (const t of Object.values(out)) tenantIds.add(t)
+  for (const s of Object.keys(out)) if (tenantIds.has(s)) delete out[s] // a slug that is itself an attested tenant ID is an alias chain / collision
+  return Object.keys(out).length > 0 ? out : undefined
+}
+/** R4-H-5: canonicalize a lowercase tenant marker through a {@link deriveHostTenantAliases} map (own keys only). */
+export const canonicalTenantOf = (t: string, aliases?: Readonly<Record<string, string>>): string => (aliases && Object.hasOwn(aliases, t) ? aliases[t]! : t)
 const PATH_TRAVERSAL_OR_MATRIX_RE = /(?:^|\/)\.\.?(?:\/|$)|;|%2e|%2f|%5c/i
 const MISSING_PARAM_ERROR_RE = /\b(?:missing[_\s-]?(?:required[_\s-]?)?(?:query[_\s-]?)?param(?:eter)?|required[_\s-]?(?:query[_\s-]?)?param(?:eter)?|param(?:eter)?\s+[a-z0-9_.-]+\s+(?:is\s+)?required)\b/i
 const CTRL_REASON_SECRET_RE = /\b(?:bearer|basic|token|apikey)\s+[a-z0-9._~+/=-]+|\?[^\s,;)\]]+|(?:authorization|cookie|x-api-key|secret|password|token|sig(?:nature)?)\s*[:=]\s*[^\s,;)\]]+/gi
@@ -272,7 +299,7 @@ export const MIXED_DUAL_MUTATION_READBACK_HINT = "terminal_impact_unproven: mixe
 
 export interface MixedDualReadbackAuditContext {
   postRbCandidateIds: readonly string[]; entriesById: ReadonlyMap<string, HostTranscriptEntry>; preChainControlIds: readonly string[]
-  attackerTenants: ReadonlySet<string>; knownTenants: ReadonlySet<string>; mintedIds: ReadonlySet<string>; ctrlCtx: ControlTargetBindingContext
+  attackerTenants: ReadonlySet<string>; knownTenants: ReadonlySet<string>; mintedIds: ReadonlySet<string>; ctrlCtx: ControlTargetBindingContext; tenantAliases?: Readonly<Record<string, string>>
   terminalCtrl?: HostTranscriptEntry; hasEntryBody: (e: HostTranscriptEntry) => boolean; isStubEntry: (e: HostTranscriptEntry) => boolean
   probeActorOf: (e: HostTranscriptEntry) => string | null; roleOf: (e: HostTranscriptEntry) => string | null; sameCred: (a: HostTranscriptEntry, b: HostTranscriptEntry) => boolean
   alias: { canonKey: (h: string | null | undefined) => string | null; handlesOf: (h: string | null | undefined) => string[]; sameAccount: (a: HostTranscriptEntry, b: HostTranscriptEntry) => boolean; labelOf: (a: string | null | undefined, rl?: string | null) => string | null }
@@ -313,7 +340,7 @@ function concreteResourceIdsOf(e: HostTranscriptEntry, tenantSet: ReadonlySet<st
 
 function hasHostVerifiedMixedDualReadback(termEx: HostTranscriptEntry, adminTenants: ReadonlySet<string>, allActorTenants: ReadonlySet<string>, isCrossTenantCls: boolean, ctx: MixedDualReadbackAuditContext): boolean {
   const known = new Set<string>([...ctx.knownTenants, ...ctx.attackerTenants, ...allActorTenants])
-  const markersOf = (e: HostTranscriptEntry) => extractHostTargetMarkers(e, known, x => extractEntryTenantMarkers(x, known), ctx.mintedIds)
+  const markersOf = (e: HostTranscriptEntry) => extractHostTargetMarkers(e, known, x => extractEntryTenantMarkers(x, known), ctx.mintedIds, ctx.tenantAliases)
   const termForeign = new Set([...markersOf(termEx)].filter(t => !adminTenants.has(t))), termIds = concreteResourceIdsOf(termEx, known)
   const termCleanPath = cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''), preSet = new Set(ctx.preChainControlIds)
   const ctrlPool = [...new Set([...ctx.preChainControlIds, ...(ctx.terminalCtrl ? [ctx.terminalCtrl.exchangeId] : [])])].map(id => ctx.entriesById.get(id)).filter((c): c is HostTranscriptEntry => Boolean(c))
