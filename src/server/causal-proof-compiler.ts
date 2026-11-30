@@ -20,7 +20,7 @@ import type {
   HostTranscriptEntry,
 } from './composite-receipt.ts'
 import { HostFactLog, type HostExchangeFact } from './host-fact-log.ts'
-import { hasOwnTenantTextBaselineDifferential } from './kernel/support/text-export-evidence.ts'
+import { hasOwnTenantTextBaselineDifferential, isCleanDeniedExactTextTerminalControl, toTextExportView } from './kernel/support/text-export-evidence.ts'; export { isCleanDeniedExactTextTerminalControl }
 import { isReadMethod, parseRoleMemberships, ROLE_RANK, routeFamily, stepReadsState } from './oracle-invariants.ts'
 import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, isPreCreationNonexistenceControl, normalizeGuardPath, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
 import { buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, extractHostTargetMarkers, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
@@ -302,7 +302,7 @@ export function analyzeCrossTenantTerminalEvidence(
   const rawToks = collectRequestTokensBySource(termEx), pathTokens = new Set<string>([...rawToks.pathTokens].map(canon)), queryAndBodyTokens = new Set<string>([...rawToks.queryAndBodyTokens].map(canon))
   const reqCitesOwnTenant = attackerTenants.size > 0
     && ([...pathTokens, ...queryAndBodyTokens].some(t => attackerTenants.has(t)))
-  const foreignPathTextExport = hasCleanDeniedTerminalControl && termEx.step.json === undefined && !isStaticAsset && !isStub && hasBody && attackerTenants.size > 0 && ![...pathTokens].some(t => attackerTenants.has(t)) && hasOwnTenantTextBaselineDifferential(termEx.step, upstreamEntries.map(e => e.step), new Set([...pathTokens].filter(t => allMarkers.has(t) && !attackerTenants.has(t) && !queryAndBodyTokens.has(t))), attackerTenants, canon)
+  const foreignPathTextExport = hasCleanDeniedTerminalControl && termEx.step.json === undefined && !isStaticAsset && !isStub && hasBody && attackerTenants.size > 0 && ![...pathTokens].some(t => attackerTenants.has(t)) && hasOwnTenantTextBaselineDifferential(toTextExportView(termEx), upstreamEntries.map(toTextExportView), new Set([...pathTokens].filter(t => allMarkers.has(t) && !attackerTenants.has(t) && !queryAndBodyTokens.has(t))), attackerTenants, canon)
   const stripPathTokens = !foreignPathTextExport && (termEx.step.json === undefined || reqCitesOwnTenant || !hasSubstantiveJsonRecords(termEx.step.json))
   const strippedTokens = stripPathTokens
     ? new Set<string>([...pathTokens, ...queryAndBodyTokens])

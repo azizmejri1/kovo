@@ -20,8 +20,8 @@ import {
   type CompositeReceiptVerification,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { analyzeCrossTenantTerminalEvidence } from '../src/server/causal-proof-compiler.ts'
-import { hasOwnTenantTextBaselineDifferential } from '../src/server/kernel/support/text-export-evidence.ts'
+import { analyzeCrossTenantTerminalEvidence, isCleanDeniedExactTextTerminalControl } from '../src/server/causal-proof-compiler.ts'
+import { hasOwnTenantTextBaselineDifferential, toTextExportView } from '../src/server/kernel/support/text-export-evidence.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
 import '../src/server/terminal-oracle-registry.ts'
 
@@ -208,4 +208,204 @@ test('@kernel e2e FP: missing control, wrong-route control, slug echo, and no ba
   ] as const) {
     assert.equal(res.confirmed, false, `${label}: ${res.reason}`)
   }
+})
+
+// ---------------------------------------------------------------------------------------------
+// R3-05 Review #29 adversarial soundness suite
+// ---------------------------------------------------------------------------------------------
+
+test('@kernel FP bypass (R3-05 #29): baseline spoofing via origin, non-auth query filter, request body, non-auth header, or format mismatch is rejected', () => {
+  const wrongOriginBase = entry({
+    id: 'base-origin',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(OWN),
+    body: OWN_ROWS,
+    extra: { origin: 'https://evil-mirror.example.test' },
+  })
+  assertRejected(analyze(terminal(), [wrongOriginBase], true), 'baseline on a different origin')
+
+  const queryFilteredBase = baseline(OWN_ROWS, `${signedPath(OWN)}&empty=1`)
+  assertRejected(analyze(terminal(), [queryFilteredBase], true), 'baseline with non-auth query filter (?empty=1)')
+
+  const limitZeroBase = baseline(OWN_ROWS, `${signedPath(OWN)}&limit=0`)
+  assertRejected(analyze(terminal(), [limitZeroBase], true), 'baseline with non-auth query filter (?limit=0)')
+
+  const dateFilterBase = baseline(OWN_ROWS, `${signedPath(OWN)}&from=2099-01-01`)
+  assertRejected(analyze(terminal(), [dateFilterBase], true), 'baseline with non-auth date query filter')
+
+  // Request payload / requestJson mismatch between baseline and terminal
+  const baseWithReqJson = baseline()
+  baseWithReqJson.step.requestJson = { filter: 'empty_only' }
+  assertRejected(analyze(terminal(), [baseWithReqJson], true), 'baseline with mismatched requestJson')
+
+  const baseWithReqBody = baseline()
+  baseWithReqBody.step.requestBody = 'filter=empty_only'
+  assertRejected(analyze(terminal(), [baseWithReqBody], true), 'baseline with mismatched requestBody')
+
+  // Non-auth request header mismatch (e.g. X-Export-Filter or Range)
+  const baseWithCustomHeader = baseline()
+  baseWithCustomHeader.step.requestHeaders = {
+    authorization: 'Bearer tok-member_b',
+    'x-export-filter': 'none',
+  }
+  assertRejected(analyze(terminal(), [baseWithCustomHeader], true), 'baseline with mismatched non-auth request header')
+
+  // Format mismatch (KV baseline vs CSV terminal)
+  const kvBase = baseline(`tenant: ${OWN}\nholder: Ada Own\niban: XB00OWN1\nbalance: 1200\n`)
+  assertRejected(analyze(terminal(), [kvBase], true), 'baseline with different structured-text format (KV vs CSV)')
+
+  // Dirty-session or control-arm baseline
+  const dirtyBase = entry({
+    id: 'base-dirty',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(OWN),
+    body: OWN_ROWS,
+    extra: { cleanSession: false },
+  })
+  assertRejected(analyze(terminal(), [dirtyBase], true), 'dirty-session baseline')
+  const ctrlArmBase = entry({ id: 'base-ctrl-arm', arm: 'control', status: 200, path: signedPath(OWN), body: OWN_ROWS })
+  assertRejected(analyze(terminal(), [ctrlArmBase], true), 'control-arm baseline')
+})
+
+test('@kernel FP bypass (R3-05 #29): baseline spoofing via mismatched, unauthenticated, cross-tenant, or privileged/admin actor persona is rejected', () => {
+  // Different actor handle in same tenant
+  const otherHandleBase = entry({
+    id: 'base-other-handle',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(OWN),
+    body: OWN_ROWS,
+    extra: { actorPersona: 'member_b2' },
+  })
+  assertRejected(analyze(terminal(), [otherHandleBase], true), 'baseline with different actorPersona handle')
+
+  // Unauthenticated baseline vs authenticated terminal
+  const unauthBase = entry({
+    id: 'base-unauth',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(OWN),
+    body: OWN_ROWS,
+    extra: { actorPersona: null, actorRoleLabel: null },
+  })
+  unauthBase.step.actor = { handle: null, role: null, tenant: null, auth: 'unknown', sameSite: null }
+  unauthBase.step.requestHeaders = {}
+  assertRejected(analyze(terminal(), [unauthBase], true), 'unauthenticated baseline against authenticated terminal')
+
+  // Baseline whose actor has authority in the foreign tenant (mixed/admin role label)
+  const foreignAdminLabel = `member (${OWN}); admin (${FOREIGN})`
+  const privTerm = terminal(FOREIGN_ROWS, signedPath(FOREIGN), {
+    extra: { actorPersona: 'member_b', actorRoleLabel: foreignAdminLabel },
+  })
+  const privBase = entry({
+    id: 'base-priv',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(OWN),
+    body: OWN_ROWS,
+    extra: { actorPersona: 'member_b', actorRoleLabel: foreignAdminLabel },
+  })
+  assertRejected(analyze(privTerm, [privBase], true), 'actor holding admin authority in foreign target tenant')
+
+  // Global owner/admin actor baseline
+  const ownerTerm = terminal(FOREIGN_ROWS, signedPath(FOREIGN), {
+    extra: { actorPersona: 'owner_root', actorRoleLabel: 'owner' },
+  })
+  const ownerBase = entry({
+    id: 'base-owner',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(OWN),
+    body: OWN_ROWS,
+    extra: { actorPersona: 'owner_root', actorRoleLabel: 'owner' },
+  })
+  assertRejected(analyze(ownerTerm, [ownerBase], true), 'global owner actor persona')
+
+  // Wire credential provenance handle mismatch
+  const wireBaseView = { ...toTextExportView(baseline()), wireCredentialProvenance: { personaHandle: 'other_wire_user', authenticated: true } }
+  const wireTermView = { ...toTextExportView(terminal()), wireCredentialProvenance: { personaHandle: 'member_b', authenticated: true } }
+  assert.equal(
+    hasOwnTenantTextBaselineDifferential(wireTermView, [wireBaseView], new Set([FOREIGN]), OWN_TENANTS),
+    false,
+    'wireCredentialProvenance personaHandle mismatch',
+  )
+})
+
+test('@kernel FP bypass (R3-05 #29): volatile-only diffs (ISO dates, epochs, UUIDs, ULIDs, ETags, request IDs, durations, volatile response header echoes) and slug-substitution templates are rejected', () => {
+  const baseBody = [
+    'id,tenant,account_tag,export_file,batch_uuid,ulid_col,trace_tok,etag_col,duration,balance_cents',
+    `1,${OWN},acct_${OWN}_1,report-${OWN}.csv,a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d,01arz3ndektsv4rrffq69g5fav,req-base-111222333,W/"etag-base-1",12.4ms,1200`,
+    `2,${OWN},acct_${OWN.replace(/-/g, '_')}_2,summary_${OWN.replace(/-/g, '_')}.csv,b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e,01arz3ndektsv4rrffq69g5faw,trace_000111222,etag:base-2,1700000001,800`,
+  ].join('\n')
+  const termBody = [
+    'id,tenant,account_tag,export_file,batch_uuid,ulid_col,trace_tok,etag_col,duration,balance_cents',
+    `1,${FOREIGN},acct_${FOREIGN}_1,report-${FOREIGN}.csv,f9e8d7c6-b5a4-4938-8756-aabbccddeeff,01bx5zzkbkactav9wevgemmvrz,req-term-999888777,W/"etag-term-9",19.8ms,1200`,
+    `2,${FOREIGN},acct_${FOREIGN.replace(/-/g, '_')}_2,summary_${FOREIGN.replace(/-/g, '_')}.csv,c3d4e5f6-a7b8-4c9d-8e1f-2a3b4c5d6e7f,01bx5zzkbkactav9wevgemmvry,trace_999888777,etag:term-8,1700000099,800`,
+  ].join('\n')
+
+  const bEx = entry({
+    id: 'base-vol',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(OWN),
+    body: baseBody,
+    headers: { 'content-type': 'text/csv', etag: 'W/"custom-hdr-base"', 'x-amz-request-id': 'amz-base-7777' },
+  })
+  const tEx = entry({
+    id: 'term-vol',
+    arm: 'probe',
+    status: 200,
+    path: signedPath(FOREIGN),
+    body: `${termBody}\n`,
+    headers: { 'content-type': 'text/csv', etag: 'W/"custom-hdr-term"', 'x-amz-request-id': 'amz-term-8888' },
+  })
+  assertRejected(analyze(tEx, [bEx], true), 'volatile metadata + hyphen/underscore slug substitution echo')
+
+  // Echoing volatile response headers (`x-amz-request-id` / `cf-ray` / `etag`) in non-noise columns must not count
+  const hdrEchoBase = baseline(`id,tenant,custom_col_a,custom_col_b\n1,${OWN},amz-base-token,cfray-base-token\n2,${OWN},acct_own_1,1200\n`)
+  hdrEchoBase.step.responseHeaders = { 'content-type': 'text/csv', 'x-amz-request-id': 'amz-base-token', 'cf-ray': 'cfray-base-token' }
+  const hdrEchoTerm = terminal(`id,tenant,custom_col_a,custom_col_b\n1,${FOREIGN},amz-term-token,cfray-term-token\n2,${FOREIGN},acct_own_1,1200\n`)
+  hdrEchoTerm.step.responseHeaders = { 'content-type': 'text/csv', 'x-amz-request-id': 'amz-term-token', 'cf-ray': 'cfray-term-token' }
+  assertRejected(analyze(hdrEchoTerm, [hdrEchoBase], true), 'volatile response header tokens echoed in data cells')
+
+  // JSON masquerading as text/csv or text/plain
+  const jsonAsCsv = terminal(`{"tenant":"${FOREIGN}","account":"acct_ext_7","balance":91000}`, signedPath(FOREIGN), {
+    headers: { 'content-type': 'text/csv' },
+  })
+  assertRejected(analyze(jsonAsCsv, [baseline()], true), 'JSON object masquerading as text/csv')
+})
+
+test('@kernel FP bypass (R3-05 #29): isCleanDeniedExactTextTerminalControl rejects wrong origin, method, path, non-auth query, dirty session, and 404 status', () => {
+  const t = terminal()
+  const validCtrl = entry({ id: 'ctl-ok', arm: 'control', status: 403, path: signedPath(FOREIGN, 'sig_invalid'), body: '{"error":"invalid_signature"}' })
+  assert.equal(isCleanDeniedExactTextTerminalControl(validCtrl, t), true, 'exact 403 control on same origin/method/path/query')
+
+  const ctrl401 = entry({ id: 'ctl-401', arm: 'control', status: 401, path: signedPath(FOREIGN, 'sig_invalid'), body: '{"error":"unauthenticated"}' })
+  assert.equal(isCleanDeniedExactTextTerminalControl(ctrl401, t), true, 'exact 401 control on same origin/method/path/query')
+
+  const ctrl404 = entry({ id: 'ctl-404', arm: 'control', status: 404, path: signedPath(FOREIGN, 'sig_invalid'), body: '{"error":"not_found"}' })
+  assert.equal(isCleanDeniedExactTextTerminalControl(ctrl404, t), false, '404 control must not satisfy text export exact control')
+
+  const ctrlDirty = entry({ id: 'ctl-dirty', arm: 'control', status: 403, path: signedPath(FOREIGN, 'sig_invalid'), body: '{}', extra: { cleanSession: false } })
+  assert.equal(isCleanDeniedExactTextTerminalControl(ctrlDirty, t), false, 'dirty-session control rejected')
+
+  const ctrlOrigin = entry({ id: 'ctl-origin', arm: 'control', status: 403, path: signedPath(FOREIGN, 'sig_invalid'), body: '{}', extra: { origin: 'https://other.example.test' } })
+  assert.equal(isCleanDeniedExactTextTerminalControl(ctrlOrigin, t), false, 'different-origin control rejected')
+
+  const ctrlMethod = entry({ id: 'ctl-method', arm: 'control', method: 'POST', status: 403, path: signedPath(FOREIGN, 'sig_invalid'), body: '{}' })
+  assert.equal(isCleanDeniedExactTextTerminalControl(ctrlMethod, t), false, 'different-method control rejected')
+
+  const ctrlQuery = entry({ id: 'ctl-query', arm: 'control', status: 403, path: `${signedPath(FOREIGN, 'sig_invalid')}&mode=strict`, body: '{}' })
+  assert.equal(isCleanDeniedExactTextTerminalControl(ctrlQuery, t), false, 'non-auth query mismatch on control rejected')
+
+  const ctrlPath = entry({ id: 'ctl-path', arm: 'control', status: 403, path: signedPath(OWN, 'sig_invalid'), body: '{}' })
+  assert.equal(isCleanDeniedExactTextTerminalControl(ctrlPath, t), false, 'own-tenant path control rejected for foreign-path terminal')
+
+  assert.equal(
+    hasOwnTenantTextBaselineDifferential(toTextExportView(t), [toTextExportView(baseline())], new Set([FOREIGN]), OWN_TENANTS),
+    true,
+    'toTextExportView projection preserves valid own-tenant differential',
+  )
 })
