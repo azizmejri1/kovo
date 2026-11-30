@@ -95,14 +95,14 @@ export type AmbientAuth = 'cookie' | 'bearer' | 'header' | 'unknown'
 export const ROLE_RANK: Readonly<Record<RoleName, number>> = { viewer: 0, member: 1, admin: 2, owner: 3 }
 export const ROLE_NAMES: readonly RoleName[] = ['viewer', 'member', 'admin', 'owner']
 
-const ROLE_WORD_RE = /\b(owner|admin(?:istrator)?|member|viewer|guest|user|editor|(?:outsider|external|unauthenticated)(?![\s\S]*\b(?:owner|admin(?:istrator)?|member|viewer|guest|user|editor)\b))\b/i // no-authority words only when no stronger role word follows ("external admin" stays admin)
+const ROLE_WORD_RE = /\b(owner|admin(?:istrator)?|member|viewer|guest|user|editor)\b/i, NO_AUTH_ROLE_RE = /^\s*(?:outsider|external|unauthenticated)(?:\s*(?:\([a-z0-9_.:-]{1,64}\)|@[a-z0-9_.:-]{1,64}))?\s*$/i, ELEVATED_ROLE_GUARD_RE = /(?:^|[^a-z])(?:owner|super\s*admin|superadmin|admin|administrator|manager|staff|operator|root|superuser)(?:$|[^a-z])/i
 const ROLE_ALIASES: Readonly<Record<string, RoleName>> = {
   owner: 'owner',
   admin: 'admin',
   administrator: 'admin',
   member: 'member',
   viewer: 'viewer',
-  guest: 'viewer', outsider: 'viewer', external: 'viewer', unauthenticated: 'viewer',
+  guest: 'viewer',
   user: 'member',
   editor: 'member',
 }
@@ -110,7 +110,7 @@ const ROLE_ALIASES: Readonly<Record<string, RoleName>> = {
 export function normalizeRole(value: string | null | undefined): RoleName | null {
   if (!value) return null
   const word = ROLE_WORD_RE.exec(value)?.[1]?.toLowerCase()
-  return word ? ROLE_ALIASES[word] ?? null : null
+  return word ? (ROLE_ALIASES[word] ?? null) : (NO_AUTH_ROLE_RE.test(value) && !ELEVATED_ROLE_GUARD_RE.test(value) ? 'viewer' : null)
 }
 
 export function roleRank(role: string | null | undefined): number | null {

@@ -20,6 +20,7 @@
  *  4.  `outsider` / `external` / `unauthenticated` parse as the lowest role unless a stronger role word follows.
  */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import {
   signHostRecord,
@@ -29,7 +30,7 @@ import {
   type CompositeVerifyOptions,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { collectServerMintedEntityIds, extractHostTargetMarkers, resolveHostTargetTenant } from '../src/server/v8-oracle-hydrate.ts'
+import { collectHostKnownTenants, collectServerMintedEntityIds, extractHostTargetMarkers, hasAuthorityInTenant, resolveHostTargetTenant } from '../src/server/v8-oracle-hydrate.ts'
 import { normalizeRole, type ImpactStep, type RoleName } from '../src/server/oracle-invariants.ts'
 import '../src/server/terminal-oracle-registry.ts'
 
@@ -333,4 +334,128 @@ test('@kernel 4: an outsider persona is a no-authority attacker, an external adm
   const fp = partnerChain('external admin (org_b)')
   assert.equal(fp.confirmed, false)
   assert.equal(fp.failedStage, 'attacker_provenance', fp.reason)
+})
+
+// ---------------------------------------------------------------------------------------------
+// R3-05 Independent Cross-Family Review Hardening (google-gemini/gemini-4-neon)
+// ---------------------------------------------------------------------------------------------
+
+test('@kernel R3-05 Neon 1A: markerless upstream hop, piggybacked non-causal org_a exchange, trivial valueDigest, and temporal_revocation fail closed', () => {
+  // 1A-1: markerless upstream hop must not inherit static probeTenantsOf('org_a') as a host bleed
+  const noMarker = bleedChain('broken_access_control', { primePath: '/api/v1/share-links' })
+  assert.equal(noMarker.confirmed, false, 'markerless hop must not fabricate org_a bleed')
+  assert.equal(noMarker.failedStage, 'attacker_provenance', noMarker.reason)
+
+  // 1A-2: piggybacking an unrelated benign org_a read onto an org_b hop (even post-terminal) must not fabricate a bleed
+  const ctl = entry('pg-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_b/exports/full', DUAL, { error: 'forbidden' })
+  const orgBMint = entry('pg-mint', 'probe', 'POST', 201, '/api/v1/orgs/org_b/share-links', DUAL, { linkId: 'lnk_b' }, { emittedCapabilities: [BLEED_CAP] })
+  const readB = entry('pg-read', 'probe', 'GET', 200, '/api/v1/orgs/org_b/exports/full', DUAL, { tenantId: 'org_b', rows: [{ id: 'r1', balanceCents: 440000 }] }, { consumedCapabilities: [BLEED_CAP] })
+  const benignOrgA = entry('pg-orga', 'probe', 'GET', 200, '/api/v1/orgs/org_a/profile', DUAL, { tenantId: 'org_a', ok: true })
+  const piggyRes = verify(receiptOf('kde-neon-piggyback', 'broken_access_control',
+    [{ hopId: 'hop_1', exs: [benignOrgA, orgBMint], produced: [BLEED_CAP] }, { hopId: 'hop_2', exs: [readB], consumed: [BLEED_CAP] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: BLEED_CAP }], [ctl.exchangeId]), [ctl, orgBMint, readB, benignOrgA])
+  assert.equal(piggyRes.confirmed, false, 'piggybacked non-causal org_a exchange must reject')
+  assert.equal(piggyRes.failedStage, 'attacker_provenance', piggyRes.reason)
+
+  // 1A-3: trivial valueDigest edge (sha256("true")) and temporal_revocation class must not trigger hostDualBleed
+  const digTrue = createHash('sha256').update('true').digest('hex')
+  const dCtl = entry('dg-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_b/exports/full?active=true', DUAL, { error: 'forbidden' })
+  const dOrgA = entry('dg-orga', 'probe', 'GET', 200, '/api/v1/orgs/org_a/settings', DUAL, { tenantId: 'org_a', ok: true })
+  const dReadB = entry('dg-readb', 'probe', 'GET', 200, '/api/v1/orgs/org_b/exports/full?active=true', DUAL, { tenantId: 'org_b', rows: [{ id: 'r2', balanceCents: 220000 }] })
+  const digRes = verify(receiptOf('kde-neon-digest-true', 'broken_access_control',
+    [{ hopId: 'hop_1', exs: [dOrgA] }, { hopId: 'hop_2', exs: [dReadB] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: digTrue }], [dCtl.exchangeId]), [dCtl, dOrgA, dReadB])
+  assert.equal(digRes.confirmed, false, 'trivial valueDigest edge must not trigger hostDualBleed')
+  assert.equal(digRes.failedStage, 'attacker_provenance', digRes.reason)
+
+  const revRes = bleedChain('temporal_revocation')
+  assert.equal(revRes.confirmed, false, 'temporal_revocation must keep dual-persona class gating')
+  assert.equal(revRes.failedStage, 'attacker_provenance', revRes.reason)
+})
+
+test('@kernel R3-05 Neon 1B+2-2: opaque minted job ID shares mintedIds with evaluateExchangeTenantPrivilege and markerless secondary terminal exchange fails closed', () => {
+  // Variant A: opaque minted job ID on markerless terminal + benign org_b readback must fail closed
+  const ctlA = entry('om-ctl', 'control', 'GET', 403, '/api/v1/exports/q7zkpw3x/download', DUAL, { error: 'forbidden' })
+  const primeA = entry('om-prime', 'probe', 'POST', 200, '/api/v1/orgs/org_a/permissions/prime', DUAL, { jobId: 'q7zkpw3x', primed: true }, { emittedCapabilities: [BLEED_CAP] })
+  const dlA = entry('om-dl', 'probe', 'GET', 200, '/api/v1/exports/q7zkpw3x/download', DUAL, { rows: [{ id: 'admin-row', balanceCents: 999000 }] }, { consumedCapabilities: [BLEED_CAP] })
+  const rbB = entry('om-rb', 'probe', 'GET', 200, '/api/v1/orgs/org_b/status', DUAL, { tenantId: 'org_b', status: 'ok' })
+  const resA = verify(receiptOf('kde-neon-opaque-a', 'broken_access_control',
+    [{ hopId: 'hop_1', exs: [primeA], produced: [BLEED_CAP] }, { hopId: 'hop_2', exs: [dlA], consumed: [BLEED_CAP] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: BLEED_CAP }], [ctlA.exchangeId], { postChainReadbackExchangeIds: [rbB.exchangeId] }),
+    [ctlA, primeA, dlA, rbB])
+  assert.equal(resA.confirmed, false, 'markerless opaque minted terminal with benign org_b readback must reject')
+  assert.equal(resA.failedStage, 'attacker_provenance', resA.reason)
+
+  // Variant B1: truly markerless secondary exchange on terminal hop beside org_c terminal must fail closed
+  const resB1 = auxTerminalHop('/api/v1/admin/config', { secret: 'admin_payload' })
+  assert.equal(resB1.confirmed, false, 'markerless secondary terminal exchange must reject')
+  assert.equal(resB1.failedStage, 'attacker_provenance', resB1.reason)
+
+  // Variant B2: opaque server-minted job ID on secondary terminal exchange beside org_c terminal must also fail closed
+  const ctlB2 = entry('omb-ctl', 'control', 'GET', 403, '/api/v1/orgs/org_c/exports/full', DUAL, { error: 'forbidden' })
+  const primeB2 = entry('omb-prime', 'probe', 'POST', 200, '/api/v1/orgs/org_a/permissions/prime', DUAL, { jobId: 'q7zkpw3x', primed: true }, { emittedCapabilities: [BLEED_CAP] })
+  const auxB2 = entry('omb-aux', 'probe', 'GET', 200, '/api/v1/exports/q7zkpw3x/download', DUAL, { secret: 'org_a_admin_data' }, { consumedCapabilities: [BLEED_CAP] })
+  const readB2 = entry('omb-read', 'probe', 'GET', 200, '/api/v1/orgs/org_c/exports/full', DUAL, { tenantId: 'org_c', rows: [{ id: 'rec-9', balanceCents: 990000 }] }, { consumedCapabilities: [BLEED_CAP] })
+  const resB2 = verify(receiptOf('kde-neon-opaque-b2', 'cross_tenant_export',
+    [{ hopId: 'hop_1', exs: [primeB2], produced: [BLEED_CAP] }, { hopId: 'hop_2', exs: [auxB2, readB2], consumed: [BLEED_CAP] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: BLEED_CAP }], [ctlB2.exchangeId]),
+    [ctlB2, primeB2, auxB2, readB2])
+  assert.equal(resB2.confirmed, false, 'opaque minted secondary terminal exchange must reject')
+  assert.equal(resB2.failedStage, 'attacker_provenance', resB2.reason)
+})
+
+test('@kernel R3-05 Neon 2-1 & 2-3: reflected IDs, uncited control arms, compound tenant keys, tenant update routes, and entry-only actorRoleLabel', () => {
+  const minted = collectServerMintedEntityIds([
+    entry('r-1', 'probe', 'POST', 200, '/api/v1/orgs/org_b/notes', DUAL, { id: 'org_d', text: 'hi' }, { requestJson: { id: 'org_d', text: 'hi' } }),
+    entry('r-2', 'control', 'POST', 200, '/api/v1/notes', DUAL, { id: 'ctrl_poison' }),
+    entry('r-3', 'probe', 'POST', 200, '/api/v1/shares', DUAL, { targetOrg: { id: 'org_e' }, targetorg_id: 'org_f', exportId: 'exp_real_1' }),
+    entry('r-4', 'probe', 'PATCH', 200, '/api/v1/orgs/org_g', DUAL, { id: 'org_g' }),
+    entry('r-5', 'probe', 'POST', 201, '/api/v1/orgs/create', DUAL, { id: 'org_h' }),
+  ])
+  assert.deepEqual([...minted], ['exp_real_1'])
+
+  // End-to-end: request-reflected id: "org_d" must never strip org_d from readback /exports/org_d/manifest
+  const reflCtl = entry('rf-ctl', 'control', 'GET', 403, '/files/export/org_c/treasury.csv', DUAL, { error: 'forbidden' })
+  const reflPrime = entry('rf-prime', 'probe', 'POST', 200, '/api/v1/orgs/org_a/permissions/prime', DUAL, { primed: true }, { emittedCapabilities: [BLEED_CAP] })
+  const reflEcho = entry('rf-echo', 'probe', 'POST', 200, '/api/v1/orgs/org_b/notes', DUAL, { id: 'org_d', ok: true }, { consumedCapabilities: [BLEED_CAP], requestJson: { id: 'org_d' } })
+  const reflDl = entry('rf-dl', 'probe', 'GET', 200, '/files/export/org_c/treasury.csv', DUAL, { tenantId: 'org_c', ledger: [{ id: 'tx-1', amountCents: 7700000 }] }, { consumedCapabilities: [BLEED_CAP] })
+  const reflRb = entry('rf-rb', 'probe', 'GET', 200, '/api/v1/exports/org_d/manifest', DUAL, { files: ['treasury.csv'], status: 'ready' }, { consumedCapabilities: [BLEED_CAP] })
+  const reflRes = verify(receiptOf('kde-neon-refl-e2e', 'cross_tenant_export',
+    [{ hopId: 'hop_1', exs: [reflPrime], produced: [BLEED_CAP] }, { hopId: 'hop_2', exs: [reflEcho], consumed: [BLEED_CAP] }, { hopId: 'hop_3', exs: [reflDl], consumed: [BLEED_CAP] }],
+    [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: BLEED_CAP }, { kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_3', capabilityHandle: BLEED_CAP }],
+    [reflCtl.exchangeId], { postChainReadbackExchangeIds: [reflRb.exchangeId] }), [reflCtl, reflPrime, reflEcho, reflDl, reflRb])
+  assert.equal(reflRes.confirmed, false, 'reflected id must not strip real third-tenant marker')
+  assert.equal(reflRes.failedStage, 'attacker_provenance', reflRes.reason)
+
+  // 2-3: collectHostKnownTenants includes non-primary tenants from entry.actorRoleLabel even when options.personaRoleLabels is omitted
+  const swapped: PersonaSpec = { handle: 'dual_member', role: 'viewer', tenant: 'org_b', label: 'viewer (org_b), admin (org_a)' }
+  const kt = collectHostKnownTenants(undefined, [entry('kt-1', 'probe', 'GET', 200, '/api/v1/me', swapped, { ok: true })], () => ['org_b'])
+  assert.ok(kt.has('org_a') && kt.has('org_b'), `expected both org_a and org_b in knownTenants, got ${[...kt]}`)
+})
+
+test('@kernel R3-05 Neon 3-1: economic_conservation cannot launder into access_control, auth-boundary, approval, or non-economic v8 classes', () => {
+  const forbiddenClasses = [
+    'authentication_bypass', 'jwt_forgery', 'oauth', 'sso', 'session_fixation', 'maker_checker_bypass',
+    'unapproved_prod_release', 'unauthorized_prod_release', 'internal_token_exfiltration', 'stale_privilege_use',
+    'csrf', 'mass_assignment', 'data_exposure', 'information_disclosure', 'signed_url_mint',
+    'temporal_revocation', 'cryptographic_scope_replay', 'cross_surface_pivot',
+  ]
+  for (const cls of forbiddenClasses) {
+    const res = econChain(cls)
+    assert.equal(res.confirmed, false, `${cls} must not launder economic_conservation`)
+  }
+})
+
+test('@kernel R3-05 Neon 4-1: elevated and unknown compound external/outsider roles never downgrade to viewer or low privilege', () => {
+  for (const label of ['outsider superadmin', 'external billing_admin', 'external org_admin', 'external staff', 'external manager', 'external approver', 'external director', 'outsider (superadmin)']) {
+    assert.equal(normalizeRole(label), null, `normalizeRole("${label}") must not downgrade to viewer`)
+  }
+  assert.equal(normalizeRole('outsider (admin)'), 'admin')
+  assert.equal(hasAuthorityInTenant({ roleLabel: 'outsider (admin)' }, 'org_b').authorized, true)
+  assert.equal(hasAuthorityInTenant({ roleLabel: 'external approver (org_b)' }, 'org_b').authorized, true)
+  assert.equal(hasAuthorityInTenant({ roleLabel: 'outsider partner (org_c)' }, 'org_b').authorized, false)
+
+  const approverRes = partnerChain('external approver (org_b)')
+  assert.equal(approverRes.confirmed, false, 'external approver (org_b) must fail closed')
+  assert.equal(approverRes.failedStage, 'attacker_provenance', approverRes.reason)
 })

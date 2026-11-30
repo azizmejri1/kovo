@@ -1406,7 +1406,7 @@ export function evaluateExchangeTenantPrivilege(
   entry: HostTranscriptEntry,
   profile: PersonaPrivilegeProfile,
   capIdx: CapOriginIndex,
-  opts: { isTermHop: boolean; isDualTenantAbac: boolean; allowDualAbacPrimeHop: boolean },
+  opts: { isTermHop: boolean; isDualTenantAbac: boolean; allowDualAbacPrimeHop: boolean; mintedEntityIds?: ReadonlySet<string> },
 ): ExchangeTenantPrivilegeResult {
   if (profile.alwaysForbidden) {
     return { forbidden: true, reason: 'privileged persona/role is forbidden', resolvedTenant: null }
@@ -1419,7 +1419,7 @@ export function evaluateExchangeTenantPrivilege(
   const jsonMarkers = extractTenantMarkers(entry.step.json, entry.step.body)
   const textMarkers = entry.step.json === undefined ? extractCsvOrKvTenantMarkers(entry.step.body) : new Set<string>()
   const respTenants = new Set<string>([...jsonMarkers, ...textMarkers])
-  const hostTargetTenants = extractHostTargetMarkers(entry, profile.allTenants, e => extractEntryTenantMarkers(e, profile.allTenants))
+  const hostTargetTenants = extractHostTargetMarkers(entry, profile.allTenants, e => extractEntryTenantMarkers(e, profile.allTenants), opts.mintedEntityIds)
   const explicitTargetTenants = new Set<string>([...routeTenants, ...respTenants, ...hostTargetTenants])
 
   const capLoginTenants = new Set<string>()

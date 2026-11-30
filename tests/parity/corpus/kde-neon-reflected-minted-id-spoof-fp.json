@@ -1,0 +1,115 @@
+{
+  "id": "kde-neon-reflected-minted-id-spoof-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "kde-reflected-minted-id-storage-owner-spoof",
+  "description": "Independent R3-05 cross-family review bypass variant (google-gemini/gemini-4-neon) for R4-H-5 Fix 2: a dual-tenant persona (admin@org_a, viewer@org_b) sends POST /api/v1/orgs/org_b/notes with requestJson { id: 'org_d' } echoed back as { id: 'org_d' }, then downloads /api/v1/orgs/org_c/exports/org_d/download. Request-reflected IDs must never enter collectServerMintedEntityIds to strip a real tenant slug from the storage-owner slot; both org_c and org_d remain markers, resolving targetTenant to null and failing closed at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/causal-proof-compiler.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "cross_tenant_export",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "broken_access_control",
+    "title": "Reflected request ID must not strip a real tenant slug in the export storage-owner slot",
+    "impact": "Server-minted entity ID collection must exclude attacker-reflected request tokens so an ambiguous two-tenant export path stays fail-closed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Reflected request ID attempts to strip second tenant slug from export path"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "admin@org_a, viewer@org_b",
+      "role": "admin",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kde-neon-reflected-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_c/exports/org_d/download",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/org_b/notes",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"org_d\",\"note\":\"echoed\"}",
+      "requestJson": {
+        "id": "org_d",
+        "note": "echoed"
+      }
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_c/exports/org_d/download",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "text/csv",
+      "responseHeaders": {
+        "content-type": "text/csv"
+      },
+      "body": "account,amount_cents,period\nacct-9101,881200,2026-10\nacct-9102,420050,2026-10\n"
+    }
+  ],
+  "composite": {
+    "chainId": "KDE-NEON-REFLECTED-MINTED-ID-SPOOF-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "capabilityToken": "kde_neon_reflected_minted_id_spoof_tok",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "dual_member"
+    ],
+    "claimedDelta": "Echoing a second tenant slug in a mutation request must not strip it from an ambiguous export path.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}
