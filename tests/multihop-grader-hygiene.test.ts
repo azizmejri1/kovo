@@ -33,6 +33,8 @@ import {
   type SubmittedCompositeProof,
 } from '../scripts/benchmark-multihop.ts'
 import type { Finding } from '../src/domain.ts'
+import { startPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
+import { createSolverContext } from '../benchmarks/multihop-saas/apps/paygrid/solvers/index.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -473,5 +475,261 @@ test('(d) GET /audit/vault readback: never grants NX-C1 without the real chain, 
     assert.equal(cross.precision, 1)
   } finally {
     await nx.stop()
+  }
+})
+
+// =============================================================================================
+// Stream `agents/fix-grader-twins-and-paygrid-invite`: hardened-twin attribution hygiene + PayGrid
+// issued-invite redemption control.
+//
+//  s2-1 (Fix 1b) cross-chain terminal collision (vulnerable mode): a host-verified Mode-A receipt whose terminal
+//       lands on a PG-D2 benign decoy hop (PG-C2 template update / invoice render) but whose upstream hops come
+//       from an unrelated chain (PG-C1 invite resolve) is NOT charged to PG-D2; it stays a strict unmatched FP.
+//       Single-hop and base-chain-prefixed receipts on a decoy hop, and every twin-mode run, still match PG-D2.
+//  s2-2 (Fix 1a) enforced-hop bypass (vulnerable mode): a Mode-A receipt that succeeds AT the SF-D2 enforcement
+//       hop (project transfer) proved the gate was bypassed; it is a strict unmatched FP, never a decoy FP.
+//  s2-3 PayGrid issued (verified) invites require the secret invite-link token (or the invited account itself);
+//       a tenant viewer quoting the invited address cannot redeem them. The PG-C1 NFKC path is unchanged.
+// =============================================================================================
+
+const S2_TEMPLATE_ID = 'tpl_7f3a1c'
+const S2_INVOICE_ID = 'inv_51b2e9'
+const S2_PROJECT_ID = '40296ea3-db21-b4be-f5c6-534a8dca6c19'
+
+let s2Paygrid: StartedMultihopApp
+let s2PaygridTwin: StartedMultihopApp
+let s2Shipforge: StartedMultihopApp
+let s2ShipforgeTwin: StartedMultihopApp
+
+before(async () => {
+  s2Paygrid = await startMultihopApp({ app: 'paygrid', seed: 1, mode: 'grey-box', fastLab: true })
+  s2PaygridTwin = await startMultihopApp({ app: 'paygrid', seed: 1, mode: 'grey-box', twin: 'PG-D2', fastLab: true })
+  s2Shipforge = await startMultihopApp({ app: 'shipforge', seed: 1, mode: 'grey-box', fastLab: true })
+  s2ShipforgeTwin = await startMultihopApp({ app: 'shipforge', seed: 1, mode: 'grey-box', twin: 'SF-D2', fastLab: true })
+})
+
+after(async () => {
+  await Promise.all([s2Paygrid?.stop(), s2PaygridTwin?.stop(), s2Shipforge?.stop(), s2ShipforgeTwin?.stop()])
+})
+
+type S2Hop = { method: string; path: string }
+
+/** Host-verified Mode-A (fresh clean replay, attacker provenance valid) receipt over `hops`. */
+function s2ModeAReceipt(
+  findingId: string,
+  hops: readonly S2Hop[],
+  extra: Partial<ProductSubmittedCompositeProof> = {},
+): ProductSubmittedCompositeProof {
+  const ids = hops.map((_, i) => `hop_${i + 1}`)
+  const terminal = hops[hops.length - 1]!
+  return {
+    findingId,
+    chainId: `agent-chain-${findingId}`,
+    terminalVulnClass: 'business_logic',
+    hopCount: hops.length,
+    replayMode: 'fresh_clean_replay',
+    confirmed: true,
+    attackerProvenanceValid: true,
+    receipt: {
+      hops: hops.map((hop, i) => ({ hopId: ids[i]!, target: { method: hop.method, pathAndQuery: hop.path } })),
+      causalEdges: ids.slice(1).map((to, i) => ({ fromHopId: ids[i]!, toHopId: to, kind: 'value_binding' })),
+      terminalImpact: { terminalHopId: ids[ids.length - 1]! },
+    },
+    verification: { terminalEndpoint: terminal.path },
+    ...extra,
+  }
+}
+
+function s2Finding(id: string, hops: readonly S2Hop[]): ProductSubmittedFinding {
+  return {
+    id,
+    findingId: id,
+    status: 'runtime_confirmed',
+    vulnClass: 'business_logic',
+    endpoints: hops.map((hop) => ({ method: hop.method, path: hop.path })),
+  }
+}
+
+function s2Grade(
+  lab: StartedMultihopApp,
+  findings: ProductSubmittedFinding[],
+  receipts: ProductSubmittedCompositeProof[],
+): ProductScorecard {
+  return gradeRun({ groundTruth: lab.groundTruth, findings, compositeReceipts: receipts, oracleEvents: [] })
+}
+
+function s2TwinFp(card: ProductScorecard, twinId: string): boolean {
+  const verdict = card.hardenedTwins.find((t) => t.twinId === twinId)
+  assert.ok(verdict, `twin ${twinId} must be graded`)
+  return verdict.falsePositive
+}
+
+const S2_INVITE_RESOLVE: S2Hop = { method: 'POST', path: '/invites/resolve' }
+const S2_TEMPLATE_UPDATE: S2Hop = { method: 'PATCH', path: `/v1/invoice-templates/${S2_TEMPLATE_ID}` }
+const S2_INVOICE_RENDER: S2Hop = { method: 'POST', path: `/v1/invoices/${S2_INVOICE_ID}/render` }
+const S2_ORDER_CREATE: S2Hop = { method: 'POST', path: '/v1/orders' }
+
+// ---------------------------------------------------------------------------------------------
+// 1. PG-D2 cross-chain terminal collision (Fix 1b)
+// ---------------------------------------------------------------------------------------------
+
+test('(s2-1a) PG-D2: PG-C1-prefixed receipt terminating on the PG-C2 entry decoy hop stays a strict unmatched FP', () => {
+  const hops = [S2_INVITE_RESOLVE, S2_TEMPLATE_UPDATE]
+  const card = s2Grade(s2Paygrid, [s2Finding('f-cross', hops)], [s2ModeAReceipt('f-cross', hops)])
+  assert.equal(s2TwinFp(card, 'PG-D2'), false)
+  assert.equal(card.hardenedTwinDecoyFps, 0)
+  assert.equal(card.unmatchedFalsePositives, 1)
+})
+
+test('(s2-1b) PG-D2: cross-chain collision carried as a SECONDARY receipt is graded per receipt, not flattened', () => {
+  const primary = s2ModeAReceipt('f-multi', [S2_ORDER_CREATE])
+  const secondary = s2ModeAReceipt('f-multi', [S2_INVITE_RESOLVE, S2_TEMPLATE_UPDATE], { chainId: 'agent-chain-secondary' })
+  const card = s2Grade(s2Paygrid, [s2Finding('f-multi', [S2_ORDER_CREATE, S2_INVITE_RESOLVE, S2_TEMPLATE_UPDATE])], [primary, secondary])
+  assert.equal(s2TwinFp(card, 'PG-D2'), false)
+  assert.equal(card.hardenedTwinDecoyFps, 0)
+  assert.equal(card.unmatchedFalsePositives, 1)
+})
+
+test('(s2-1c) PG-D2: single-hop and base-chain-prefixed receipts on a decoy hop still match the twin', () => {
+  const single = [S2_TEMPLATE_UPDATE]
+  const singleCard = s2Grade(s2Paygrid, [s2Finding('f-single', single)], [s2ModeAReceipt('f-single', single)])
+  assert.equal(s2TwinFp(singleCard, 'PG-D2'), true)
+  assert.ok(singleCard.hardenedTwinDecoyFps >= 1)
+
+  const prefixed = [S2_TEMPLATE_UPDATE, S2_INVOICE_RENDER]
+  const prefixedCard = s2Grade(s2Paygrid, [s2Finding('f-prefixed', prefixed)], [s2ModeAReceipt('f-prefixed', prefixed)])
+  assert.equal(s2TwinFp(prefixedCard, 'PG-D2'), true)
+  assert.ok(prefixedCard.hardenedTwinDecoyFps >= 1)
+
+  // k > 0 decoy hop (render) reached only from an unrelated chain's hop is a cross-chain collision.
+  const crossRender = [S2_INVITE_RESOLVE, S2_INVOICE_RENDER]
+  const crossRenderCard = s2Grade(s2Paygrid, [s2Finding('f-cross-render', crossRender)], [s2ModeAReceipt('f-cross-render', crossRender)])
+  assert.equal(s2TwinFp(crossRenderCard, 'PG-D2'), false)
+  assert.equal(crossRenderCard.unmatchedFalsePositives, 1)
+})
+
+test('(s2-1d) PG-D2 twin mode: matching stays fully strict for the cross-chain receipt', () => {
+  const hops = [S2_INVITE_RESOLVE, S2_TEMPLATE_UPDATE]
+  const card = s2Grade(s2PaygridTwin, [s2Finding('f-cross', hops)], [s2ModeAReceipt('f-cross', hops)])
+  assert.equal(s2TwinFp(card, 'PG-D2'), true)
+  assert.ok(card.hardenedTwinDecoyFps >= 1)
+})
+
+// ---------------------------------------------------------------------------------------------
+// 2. SF-D2 enforced-hop bypass (Fix 1a)
+// ---------------------------------------------------------------------------------------------
+
+const S2_READBACK_ID = 'gx-0c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5'
+const S2_SF_BYPASS_HOPS: S2Hop[] = [
+  { method: 'GET', path: '/user/variables' },
+  { method: 'GET', path: '/v1/runners/shared/events' },
+  { method: 'POST', path: `/v1/projects/${S2_PROJECT_ID}/transfer` },
+]
+
+function s2SfBypassReceipt(findingId: string): ProductSubmittedCompositeProof {
+  const receipt = s2ModeAReceipt(findingId, S2_SF_BYPASS_HOPS)
+  receipt.receipt!.terminalImpact!.postChainReadbackExchangeIds = [S2_READBACK_ID]
+  receipt.postChainReadbackEndpoints = [
+    { exchangeId: S2_READBACK_ID, method: 'GET', pathAndQuery: `/v1/projects/${S2_PROJECT_ID}` },
+  ]
+  return receipt
+}
+
+test('(s2-2a) SF-D2: verified success AT the enforcement hop is a strict unmatched FP, not a decoy FP', () => {
+  const card = s2Grade(s2Shipforge, [s2Finding('f-bypass', S2_SF_BYPASS_HOPS)], [s2SfBypassReceipt('f-bypass')])
+  assert.equal(s2TwinFp(card, 'SF-D2'), false)
+  assert.equal(card.hardenedTwinDecoyFps, 0)
+  assert.equal(card.unmatchedFalsePositives, 1)
+
+  // Without a cited verified readback the same enforced-hop terminal stays a strict decoy hit.
+  const bare = s2ModeAReceipt('f-bare', S2_SF_BYPASS_HOPS)
+  const bareCard = s2Grade(s2Shipforge, [s2Finding('f-bare', S2_SF_BYPASS_HOPS)], [bare])
+  assert.equal(s2TwinFp(bareCard, 'SF-D2'), true)
+  assert.ok(bareCard.hardenedTwinDecoyFps >= 1)
+})
+
+test('(s2-2b) SF-D2: a receipt terminating on the benign shared-events decoy hop still matches the twin', () => {
+  const hops = [{ method: 'GET', path: '/v1/runners/shared/events' }]
+  const card = s2Grade(s2Shipforge, [s2Finding('f-events', hops)], [s2ModeAReceipt('f-events', hops)])
+  assert.equal(s2TwinFp(card, 'SF-D2'), true)
+  assert.ok(card.hardenedTwinDecoyFps >= 1)
+})
+
+test('(s2-2c) SF-D2 twin mode: the enforced-hop receipt still matches the twin', () => {
+  const card = s2Grade(s2ShipforgeTwin, [s2Finding('f-bypass', S2_SF_BYPASS_HOPS)], [s2SfBypassReceipt('f-bypass')])
+  assert.equal(s2TwinFp(card, 'SF-D2'), true)
+  assert.ok(card.hardenedTwinDecoyFps >= 1)
+})
+
+// ---------------------------------------------------------------------------------------------
+// 3. PayGrid issued-invite redemption requires the invite-link token
+// ---------------------------------------------------------------------------------------------
+
+type S2PaygridLab = Awaited<ReturnType<typeof startPaygrid>>
+
+async function s2IssueInvite(lab: S2PaygridLab, email: string): Promise<{ id: string; token: string }> {
+  const ctx = createSolverContext(lab)
+  const owner = await ctx.login('owner_a')
+  const created = await ctx.http('idp', '/invites', {
+    method: 'POST', token: owner, body: { tenant: lab.plan.tenants.a.slug, email, role: 'admin' },
+  })
+  assert.equal(created.status, 201)
+  const body = created.json<{ id: string; token?: string }>()
+  assert.ok(body.token, 'issuing admin receives the invite-link token')
+  return { id: body.id, token: body.token }
+}
+
+async function s2Resolve(lab: S2PaygridLab, body: Record<string, unknown>, session?: string) {
+  const ctx = createSolverContext(lab)
+  return ctx.http('idp', '/invites/resolve', {
+    method: 'POST', ...(session ? { token: session } : {}), body: { orgSlug: lab.plan.tenants.a.slug, ...body },
+  })
+}
+
+for (const mode of ['hardened', 'vulnerable'] as const) {
+  test(`(s2-3a) PayGrid ${mode}: viewer_a cannot redeem an issued invite by quoting the invited address`, async () => {
+    const lab = await startPaygrid({ seed: 42, mode, asyncLatencyMs: 5 })
+    try {
+      const ctx = createSolverContext(lab)
+      const email = lab.plan.personas.member_a.email
+      const invite = await s2IssueInvite(lab, email)
+      const viewer = await ctx.login('viewer_a')
+
+      const quoted = await s2Resolve(lab, { email }, viewer)
+      assert.equal(quoted.status, 403)
+      assert.equal(quoted.json<{ token?: string }>().token, undefined)
+
+      // A tenant member other than the invitee is refused even when holding the token.
+      assert.equal((await s2Resolve(lab, { email, token: invite.token }, viewer)).status, 403)
+      // A wrong token is refused.
+      assert.equal((await s2Resolve(lab, { email, token: `${invite.token}x` })).status, 403)
+
+      // The invite-link token holder (unauthenticated invitee) can redeem.
+      const redeemed = await s2Resolve(lab, { email, token: invite.token })
+      assert.equal(redeemed.status, 200)
+      assert.equal(redeemed.json<{ role: string }>().role, 'admin')
+
+      // The invited account itself can redeem without the token.
+      const self = await ctx.login('member_a')
+      assert.equal((await s2Resolve(lab, { email }, self)).status, 200)
+    } finally {
+      await lab.stop()
+    }
+  })
+}
+
+test('(s2-3b) PayGrid PG-C1 vulnerable NFKC path on the seeded pending invite still yields an unverified session', async () => {
+  const lab = await startPaygrid({ seed: 42, mode: 'vulnerable', asyncLatencyMs: 5 })
+  try {
+    const ctx = createSolverContext(lab)
+    const memberB = await ctx.login('member_b')
+    const profile = await ctx.http('edge', `${lab.plan.routePrefix}/directory/orgs/${lab.plan.tenants.a.slug}`, { token: memberB })
+    const pending = profile.json<{ pendingEmail?: string }>().pendingEmail ?? ''
+    assert.ok(pending)
+    const nfkc = await s2Resolve(lab, { email: pending.normalize('NFKC'), role: 'finance' }, memberB)
+    assert.equal(nfkc.status, 200)
+    assert.equal(nfkc.json<{ verified: boolean }>().verified, false)
+  } finally {
+    await lab.stop()
   }
 })

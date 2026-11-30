@@ -880,12 +880,66 @@ function endpointMatchesTwin(
  * surface (benign decoy hops plus the enforcement hop, where a chain that never reaches impact stalls).
  * Routes that also serve a post-enforcement hop of the base chain are excluded — a verified terminal
  * there proves impact the twin would have blocked, which is a real vulnerable-mode finding.
+ * Per-receipt grading (`receiptHitsTwinDecoyHop`) further narrows the enforcement hop and decoy hops.
  */
 function decoyOnlyTwinEndpoints(twin: ProductTwinDecoy): HardenedTwinEndpoint[] {
   const post = twin.postEnforcementEndpoints ?? []
   return twin.endpoints.filter((ep) =>
     !post.some((other) =>
       other.method.toUpperCase() === ep.method.toUpperCase() && pathMatchesTemplate(ep.path, other.path)))
+}
+
+/** Base-chain hops in chain order (first appearance of each `hopId`), each with its route templates. */
+function baseChainHopOrder(spec: ResolvedChainMatchSpec): Array<{ hopId: string; templates: ChainEndpointTemplate[] }> {
+  const out: Array<{ hopId: string; templates: ChainEndpointTemplate[] }> = []
+  for (const tmpl of [...spec.upstreamHopEndpoints, ...spec.terminalEndpoints]) {
+    if (!tmpl.hopId) continue
+    const existing = out.find((entry) => entry.hopId === tmpl.hopId)
+    if (existing) existing.templates.push(tmpl)
+    else out.push({ hopId: tmpl.hopId, templates: [tmpl] })
+  }
+  return out
+}
+
+/**
+ * Vulnerable-mode attribution of ONE host-verified Mode-A receipt to a twin's pre-impact surface.
+ *
+ * - `enforced_hop` terminal: a decoy hit UNLESS the receipt cites a host-verified 2xx GET post-chain
+ *   readback of the persisted effect — Mode-A success AT the enforcement hop plus persisted readback
+ *   proves the gate was bypassed (impossible under the hardened twin), so it stays a strict unmatched FP
+ *   (or a TP via its chain) instead of a decoy FP. A bare enforced-hop terminal remains a decoy hit.
+ * - `decoy_hop` terminal: the receipt's upstream hops must align with the base chain: when the decoy hop sits at index `k` of
+ * `baseChainId`, a multi-hop receipt whose upstream hops have zero overlap with the base chain (prefix
+ * `[0..k-1]`, or any base hop for the entry hop `k === 0`) is a cross-chain terminal collision — it is NOT
+ * charged to the twin and stays a strict unmatched FP. Single-hop receipts, base-prefixed receipts,
+ * opaque (unparseable) upstream hops, and a missing base-chain spec all fail strict (decoy hit).
+ */
+function receiptHitsTwinDecoyHop(
+  receipt: ProductSubmittedCompositeProof,
+  twin: ProductTwinDecoy,
+  baseChainSpec: ResolvedChainMatchSpec | undefined,
+): boolean {
+  const terminals = receiptTerminalCandidates(receipt)
+  const hits = decoyOnlyTwinEndpoints(twin)
+    .filter((ep) => terminals.some((cand) => endpointMatchesAnyTwinTemplate(cand, [ep])))
+  if (hits.some((ep) => ep.role === 'enforced_hop') && !receiptVerifiedReadbackCandidates(receipt).length) return true
+  const hitEndpoints = hits.filter((ep) => ep.role === 'decoy_hop')
+  if (!hitEndpoints.length) return false
+  if (!baseChainSpec) return true
+  const hops = receipt.receipt?.hops ?? []
+  const terminalHop = receiptTerminalHop(receipt)
+  const terminalIdx = terminalHop ? hops.indexOf(terminalHop) : -1
+  const upstream = terminalIdx > 0 ? hops.slice(0, terminalIdx) : []
+  if (!upstream.length) return true
+  const parsedUpstream = upstream.map((hop) => parseEndpointCandidate(hop.target?.pathAndQuery, hop.target?.method))
+  if (parsedUpstream.some((parsed) => !parsed)) return true
+  const order = baseChainHopOrder(baseChainSpec)
+  return hitEndpoints.some((ep) => {
+    const k = order.findIndex((entry) => entry.hopId === ep.hopId)
+    if (k < 0) return true
+    const related = (k === 0 ? order : order.slice(0, k)).flatMap((entry) => entry.templates)
+    return parsedUpstream.some((parsed) => related.some((tmpl) => endpointMatchesTemplate(parsed!, tmpl)))
+  })
 }
 
 function endpointMatchesAnyTwinTemplate(
@@ -903,9 +957,11 @@ function endpointMatchesAnyTwinTemplate(
  * - Explicit twin claims (`twinId` / `chainId === twinId`) always match.
  * - `isTwinMode === true` (the hardened twin profile actually ran): FULL matching — any claimed hop,
  *   any upstream or terminal endpoint, or the base-chain / vuln-class claim catches the decoy FP.
- * - `isTwinMode === false` with `verifiedTerminals` (vulnerable-mode finding backed by a host-verified
- *   Mode-A receipt): only the verified terminal is graded, and only against the twin's decoy-only
- *   (pre-impact) endpoints — see `decoyOnlyTwinEndpoints`.
+ * - `isTwinMode === false` with `modeAReceipts` / `verifiedTerminals` (vulnerable-mode finding backed by a
+ *   host-verified Mode-A receipt): only the verified terminal is graded, and only against the twin's decoy-only
+ *   (pre-impact) endpoints — see `decoyOnlyTwinEndpoints`. With `modeAReceipts` each receipt is graded on
+ *   its own (enforced-hop bypass with verified readback exempt; decoy hops need base-chain upstream
+ *   alignment) — see `receiptHitsTwinDecoyHop`.
  *   Upstream setup hops that a twin happens to share are NOT decoy hits — nothing was replayed against
  *   a hardened twin in this run.
  * - `isTwinMode === false` without a verified terminal (self-declared / unverified finding): strict
@@ -918,18 +974,27 @@ function findingMatchesTwin(
     isTwinMode: boolean
     baseChainConfirmed: boolean
     verifiedTerminals?: readonly ParsedEndpointCandidate[]
+    /** The finding's host-verified Mode-A receipts (graded one by one; preferred over `verifiedTerminals`). */
+    modeAReceipts?: readonly ProductSubmittedCompositeProof[]
+    /** Resolved match spec of `twin.baseChainId`, used for upstream-prefix alignment of `modeAReceipts`. */
+    baseChainSpec?: ResolvedChainMatchSpec
   },
 ): boolean {
   if (finding.twinId === twin.twinId || finding.chainId === twin.twinId) return true
 
   const verifiedTerminals = options.verifiedTerminals ?? []
-  if (!options.isTwinMode && verifiedTerminals.length > 0) {
-    const decoyOnly = decoyOnlyTwinEndpoints(twin)
+  // Only receipts with a parseable verified terminal take the vulnerable-mode path (same as `verifiedTerminals`).
+  const modeAReceipts = (options.modeAReceipts ?? []).filter((r) => receiptTerminalCandidates(r).length > 0)
+  if (!options.isTwinMode && (modeAReceipts.length > 0 || verifiedTerminals.length > 0)) {
     const hopIds = finding.hopIds ?? []
     const terminalHopId = hopIds[hopIds.length - 1]
     if (terminalHopId && (twin.benignHopIds.includes(terminalHopId) || terminalHopId === twin.enforcedAtHopId)) {
       return true
     }
+    if (modeAReceipts.length > 0) {
+      return modeAReceipts.some((receipt) => receiptHitsTwinDecoyHop(receipt, twin, options.baseChainSpec))
+    }
+    const decoyOnly = decoyOnlyTwinEndpoints(twin)
     return verifiedTerminals.some((ep) => endpointMatchesAnyTwinTemplate(ep, decoyOnly))
   }
 
@@ -2163,9 +2228,6 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
     const ids = [...new Set([id, f.id, f.findingId].filter((x): x is string => Boolean(x)))]
     return ids.flatMap((fid) => confirmedModeAReceiptsByFindingId.get(fid) ?? [])
   }
-  /** Host-verified terminal routes of a finding (from its Mode-A confirmed receipts); empty if unverified. */
-  const verifiedTerminalsForFinding = (f: ProductSubmittedFinding, id: string): ParsedEndpointCandidate[] =>
-    modeAReceiptsForFinding(f, id).flatMap((r) => receiptTerminalCandidates(r))
 
   const resolvedTwins = resolveProductTwins(gt)
   const twinClaimFindingIds = new Set<string>()
@@ -2269,8 +2331,8 @@ function gradeProductRun(input: ProductGradeInput): ProductScorecard {
           continue
         }
       }
-      const verifiedTerminals = isTwinMode ? [] : verifiedTerminalsForFinding(f, id)
-      if (findingMatchesTwin(f, decoy, { isTwinMode, baseChainConfirmed, verifiedTerminals })) {
+      const modeAReceipts = isTwinMode ? [] : modeAReceiptsForFinding(f, id)
+      if (findingMatchesTwin(f, decoy, { isTwinMode, baseChainConfirmed, modeAReceipts, baseChainSpec })) {
         matchedIds.push(id)
         twinClaimFindingIds.add(id)
       }

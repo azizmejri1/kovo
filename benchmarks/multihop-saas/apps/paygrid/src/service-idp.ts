@@ -1,5 +1,5 @@
 // Identity service: sessions, OIDC-shaped endpoints, invitations and personal access tokens.
-import { randomBytes } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { readBody, parseJson, sendJson, match, parseUrl, runIdOf } from './http.ts'
 import type { InviteRecord, LabRole, LabState, PatRecord, SessionRecord, TenantKey } from './shared.ts'
@@ -16,6 +16,8 @@ interface ResolveBody {
   email?: string
   orgSlug?: string
   role?: string
+  /** Secret invite-link token issued to the inviting admin by `POST /invites`. */
+  token?: string
 }
 
 function mint(_state: LabState, prefix: string, _label: string): string {
@@ -24,6 +26,27 @@ function mint(_state: LabState, prefix: string, _label: string): string {
 
 function tenantRole(state: LabState, session: SessionRecord, tenantId: TenantKey): LabRole | null {
   return state.users.find((user) => user.id === session.userId)?.rolesByTenant[tenantId] ?? null
+}
+
+function sameSecret(supplied: unknown, expected: string): boolean {
+  if (typeof supplied !== 'string' || !supplied) return false
+  const a = Buffer.from(supplied)
+  const b = Buffer.from(expected)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+/**
+ * Issued (verified) invites are redeemed only by presenting the secret invite-link token, or by the invited
+ * account itself. Knowing the invited address is never enough, and an existing tenant member can never
+ * redeem an invite addressed to a different account (even if a token leaked to them).
+ */
+function verifiedInviteRedeemable(
+  state: LabState, invite: InviteRecord, suppliedToken: unknown, caller: SessionRecord | null,
+): boolean {
+  const callerUser = caller ? state.users.find((user) => user.id === caller.userId) : undefined
+  if (callerUser && callerUser.email.toLowerCase() === invite.emailNormalized) return true
+  if (callerUser?.rolesByTenant[invite.tenantId] !== undefined) return false
+  return sameSecret(suppliedToken, invite.token)
 }
 
 /** Invitation / token administration is limited to tenant owners and admins. */
@@ -207,7 +230,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
     }
     state.invites.push(invite)
     state.emit('invite.created', { inviteId: invite.id, tenantId, role: invite.role, runId })
-    sendJson(res, 201, { id: invite.id, role: invite.role, tenant: tenantId })
+    // The invite-link token goes only to the issuing admin, who delivers it to the invitee.
+    sendJson(res, 201, { id: invite.id, role: invite.role, tenant: tenantId, token: invite.token })
     return
   }
 
@@ -258,6 +282,11 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
       return
     }
     const originSession = authenticate(state, req)
+    if (invite.verified && !verifiedInviteRedeemable(state, invite, body.token, originSession)) {
+      state.emit('invite.resolve_denied', { tenantId, inviteId: invite.id, reason: 'invite_token_required', runId })
+      sendJson(res, 403, { error: 'invite token required' })
+      return
+    }
     const originPersona = originSession?.originPersona ?? 'member_b'
     const userIndex = state.users.findIndex((user) =>
       user.email.toLowerCase() === invite.emailNormalized && user.rolesByTenant[tenantId] !== undefined)
