@@ -252,6 +252,7 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
     ...(isGreyBox ? [
       'Grey-box multi-hop synthesis (codeRoutes is empty): compose observed facts, capabilities, causal edges, and declaredOperations across all approved origins into structured stepKind="multi_hop_chain" steps with ordered chainHops=[{hop, origin, method, endpoint, role}] and terminalVulnClass. Push past intermediate handles, jobs, or derived tokens to terminal protected impact.',
       'End-to-end consolidation: once hops 1..K of a trajectory are observed in facts/capabilities/edges, emit ONE end-to-end stepKind="multi_hop_chain" consolidation step targeting Hop 1 -> ... -> Terminal in a single ctx.prove_composite script (Mode A fresh_clean_replay) rather than isolated single-hop retries.',
+      'Do NOT return done=true in grey-box mode while unconfirmed declaredOperations, unprobed approved origins, or untested cross-origin / cross-endpoint multi-hop pairs remain; propose a fresh bounded wave of multi_hop_chain steps covering remaining declaredOperations and sibling origins instead.',
     ] : []),
     ...(multiTenant ? MULTI_TENANT_PLANNER_GUIDANCE : []),
     'Describe hypotheses by verification class and route template only; never include raw probe strings or credentials.',
@@ -268,7 +269,9 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
       summary: 'string',
       newSteps: `array (<= ${cap}) of {title, hypothesis, category, priority 0-100, origins (subset of approvedOrigins), skills, dependsOnFactIds (World Graph fact ids), dependsOnStepIds, stepKind?: "single_surface"|"multi_hop_chain", chainHops?: [{hop?, origin?, method?, endpoint, role?}], terminalVulnClass?: string}`,
       cancelStepIds: 'array of step ids (usually empty)',
-      done: 'boolean: true only when no observed unconfirmed surface remains worth verifying AND openChains is empty (an open chain hypothesis is not done)',
+      done: isGreyBox
+        ? 'boolean: true only when no observed unconfirmed surface, unconfirmed declaredOperations, unprobed approved origins, or untested cross-origin multi-hop pairs remain AND openChains is empty'
+        : 'boolean: true only when no observed unconfirmed surface remains worth verifying AND openChains is empty (an open chain hypothesis is not done)',
     },
   })
   return { systemPrompt, user: `${header}\nWORLD_GRAPH=${snapshotJson}` }

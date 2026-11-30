@@ -81,7 +81,7 @@ import {
   type ExecCoordinatorTask,
   type ExecCoreServices,
 } from '../exec-exchange.ts'
-import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, prepareMultiHopChainStepForPersistence, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
+import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, evaluateGreyBoxEarlyExitGuard, filterBolaQueueForCollectionDiscovery, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
 import {
   MAX_CHECKPOINT_BRIEF_BYTES,
   type VerifiedHopReceiptEvent,
@@ -5153,15 +5153,15 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         input.step.dependsOnStepIds.length > 0 || parentChainHops.length > 0 || publicOrigins.length >= 2 ||
         sealedCapabilityCount > 0 || ((codeSlice?.hops.length ?? 0) >= 4 && input.personas.length > 0)
         ? 'full' : 'compact'
-      // Exact control/variant actors for the differential: low-privilege-first order so the
-      // default/starting persona is always the lowest-privilege actor when one exists.
-      const controlPersona = tierAPersonas[0]
-      // Variant actor: explicit step `[acting_persona=...]` tag, then latest prior-hop actor, then low-priv rank order.
+      // Exact control/variant actors for the differential: tenant/auth-aware in grey-box, low-priv-first otherwise.
       const variantHints = [/\[acting_persona=([A-Za-z0-9._:-]+)\]/i.exec(`${input.step.title} ${input.step.hypothesis}`)?.[1],
-        ...parentChainHops.map(hop => hop.persona).reverse()].map(h => h?.trim().toLowerCase()).filter(Boolean)
-      const variantPersona = controlPersona
-        ? variantHints.map(h => tierAPersonas.find(p => p.handle.toLowerCase() === h && p.handle !== controlPersona.handle)).find(Boolean) ?? tierAPersonas.find(persona => persona.handle !== controlPersona.handle)
-        : undefined
+        ...parentChainHops.map(hop => hop.persona).reverse()].map(h => h?.trim().toLowerCase()).filter((h): h is string => Boolean(h))
+      const { controlPersona, variantPersona } = !codeSlice
+        ? selectGreyBoxChainPersonas({ personas: tierAPersonas, step: input.step, parentFacts: input.parentFacts, variantHints, capabilityTier: input.run.capabilityTier })
+        : {
+            controlPersona: tierAPersonas[0],
+            variantPersona: tierAPersonas[0] ? (variantHints.map(h => tierAPersonas.find(p => p.handle.toLowerCase() === h && p.handle !== tierAPersonas[0]!.handle)).find(Boolean) ?? tierAPersonas.find(persona => persona.handle !== tierAPersonas[0]!.handle)) : undefined,
+          }
       const hopChainSummary = parentChainHops.length > 0
         ? parentChainHops.slice(0, 4).map(hop =>
             `${hop.artifactKind}:${hop.artifactRef}${hop.stateAfter ? `[${hop.stateBefore ?? '*'}->${hop.stateAfter}]` : ''}`).join('→')
@@ -5272,10 +5272,10 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
           : isMultiHopChainStep(input.step)
             ? {
                 proofObligation: buildGreyBoxMultiHopProofObligation({
-                  step: input.step,
-                  parentFacts: input.parentFacts,
-                  routes,
-                  controlPersona, variantPersona,
+                  step: input.step, parentFacts: input.parentFacts, routes,
+                  controlPersona, variantPersona, personas: tierAPersonas, capabilityTier: input.run.capabilityTier,
+                  specs: input.run.projectId ? this.storage.listProjectSpecsFull(input.run.projectId) : [],
+                  approvedOrigins: publicOrigins,
                 }),
               }
             : parentChainHops.length > 0
@@ -6276,7 +6276,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     }
     if (deterministicFloor && updated.capabilityTier >= 2 && personas.length >= 2 && allSteps.length < dynamicStepBudget) {
       const typeGroups = new Map<string, BolaTestQueueItem[]>()
-      for (const item of buildBolaTestQueue(allUntaintedFacts, personas, activeOrigins, this.storage.listResourceSamples(run.id))) {
+      for (const item of filterBolaQueueForCollectionDiscovery(buildBolaTestQueue(allUntaintedFacts, personas, activeOrigins, this.storage.listResourceSamples(run.id)), { sourceMounted, capabilityTier: updated.capabilityTier })) {
         const remainingVariants = item.variants.filter(v =>
           (!v.destructive || updated.capabilityTier >= 3) &&
           !isRouteConfirmed({ method: v.method, path: v.endpoint }, confirmedBolaSets),
@@ -6447,8 +6447,8 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const currentRun = this.storage.run(run.id)
     const currentApproved = this.host.approvedOriginsSet(currentRun)
     const existingSteps = this.storage.listChainSteps(run.id, currentRun.goalRevision)
+    const gbEarlyExit = evaluateGreyBoxEarlyExitGuard({ sourceMounted, capabilityTier: currentRun.capabilityTier, plannerMode: plan.mode, planDone: plan.done, maxDurationMs: this.host.maxDurationMs, elapsedMs: Math.max(0, Date.now() - currentRun.createdAt), remainingStepBudget: Math.max(0, dynamicStepBudget - existingSteps.length), approvedOrigins: [...activeOrigins], declaredOperations: worldGraph.declaredOperations ?? [], confirmedRefs: confirmedForPlanner, existingSteps, probedOrigins: worldGraph.groups.filter(g => Object.keys(g.authMatrix).length > 0).map(g => g.origin), plannedNewSteps: plan.newSteps })
     let addedCount = tierAPlannerSteps + detLeadSteps + bolaAutoSteps + secondOrderAutoSteps
-
     for (const cancelId of plan.cancelStepIds) {
       const target = existingSteps.find(step => step.id === cancelId)
       if (target && ['pending', 'ready'].includes(target.status)) this.storage.updateChainStep(target.id, { status: 'canceled' })
@@ -6456,7 +6456,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     funnel.planned += plan.droppedSteps
     funnel.filteredBudget += plan.droppedSteps
     addedCount += this.applyPlannerNewSteps({
-      run: currentRun, newSteps: plan.newSteps, approvedOrigins: currentApproved, existingSteps, dynamicStepBudget, factIds, detLeadFactIds, funnel,
+      run: currentRun, newSteps: [...plan.newSteps, ...gbEarlyExit.synthesizedSteps], approvedOrigins: currentApproved, existingSteps, dynamicStepBudget, factIds, detLeadFactIds, funnel,
     })
     // Round-1 2-wave pipeline top-up: ensure Wave 1 + Wave 2 stay buffered when uncovered
     // high-risk routes remain so fast workers never sit idle waiting for Round 2.
@@ -6576,7 +6576,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       startedAt: latest.createdAt,
       maxDurationMs: this.host.maxDurationMs,
       emptyRounds,
-      coordinatorDone: plan.done,
+      coordinatorDone: gbEarlyExit.done,
       pendingOob: countPendingOob(),
       highPriorityQueueEmpty: queueDrained,
       consecutiveDryRounds: dryRounds,
@@ -6730,7 +6730,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     })
     this.storage.event(run.id, 'planner.round', `Planner round ${roundNo}: added ${addedCount} steps.`, {
       roundNo, addedCount, bolaAutoSteps, secondOrderAutoSteps, detLeadSteps,
-      done: plan.done, plannerMode: plan.mode, providerCalls: plan.providerCalls, worldGraphBytes: plan.snapshotBytes,
+      done: gbEarlyExit.done, plannerMode: plan.mode, providerCalls: plan.providerCalls, worldGraphBytes: plan.snapshotBytes,
       decision: stopEval.decision, reason: stopEval.decision === 'stop' ? decision.reason : 'continue',
       terminationReason: stopEval.decision === 'stop' ? decision.reason : null,
       deferredStopReason: stopEval.deferred ? decision.reason : null,
