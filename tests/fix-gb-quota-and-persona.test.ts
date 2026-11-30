@@ -26,6 +26,7 @@ import {
   evaluateGreyBoxEarlyExitGuard,
   filterBolaQueueForCollectionDiscovery,
   formatCanonicalChainHops,
+  hasAlnumBoundaryToken,
   MODE_A_COMPOSITE_PROOF_DIRECTIVE,
   selectGreyBoxChainPersonas,
 } from '../src/server/orchestration/planner/greybox-multihop.ts'
@@ -501,4 +502,70 @@ test('Fix 3: grey-box plannerMessages + evaluateGreyBoxEarlyExitGuard declines p
   assert.equal(whiteBoxRes.declined, false)
   assert.equal(whiteBoxRes.done, true)
   assert.equal(whiteBoxRes.synthesizedSteps.length, 0)
+})
+
+test('hasAlnumBoundaryToken & inferPrimaryTenant: boundary matching edge cases (alnum non-match, punctuation boundary, case-insensitivity, literal metachars)', () => {
+  // Exact start/end match and empty needle
+  assert.equal(hasAlnumBoundaryToken('org_a', 'org_a'), true)
+  assert.equal(hasAlnumBoundaryToken('org_a', ''), false)
+  assert.equal(hasAlnumBoundaryToken('', 'org_a'), false)
+
+  // Prefix / suffix alphanumeric non-matches
+  assert.equal(hasAlnumBoundaryToken('myorg_a', 'org_a'), false, 'alpha prefix must not match')
+  assert.equal(hasAlnumBoundaryToken('9org_a', 'org_a'), false, 'digit prefix must not match')
+  assert.equal(hasAlnumBoundaryToken('org_a2', 'org_a'), false, 'digit suffix must not match')
+  assert.equal(hasAlnumBoundaryToken('org_ab', 'org_a'), false, 'alpha suffix must not match')
+  assert.equal(hasAlnumBoundaryToken('xorg_ay', 'org_a'), false, 'both alnum boundaries must not match')
+
+  // Punctuation / whitespace boundaries
+  assert.equal(hasAlnumBoundaryToken('/v1/org_a/settings', 'org_a'), true, 'slash boundaries match')
+  assert.equal(hasAlnumBoundaryToken('tenant (org_a) workflow', 'org_a'), true, 'paren boundaries match')
+  assert.equal(hasAlnumBoundaryToken('org_a:admin', 'org_a'), true, 'colon suffix boundary matches')
+  assert.equal(hasAlnumBoundaryToken('foo-org_a-bar', 'org_a'), true, 'hyphen boundaries match')
+  assert.equal(hasAlnumBoundaryToken('prefix org_a!', 'org_a'), true, 'punctuation suffix boundary matches')
+
+  // Case-insensitivity
+  assert.equal(hasAlnumBoundaryToken('Access ORG_A Dashboard', 'org_a'), true)
+  assert.equal(hasAlnumBoundaryToken('access org_a dashboard', 'ORG_A'), true)
+  assert.equal(hasAlnumBoundaryToken('MYORG_A', 'org_a'), false)
+
+  // Scans past an earlier non-boundary hit to find a later valid boundary hit
+  assert.equal(hasAlnumBoundaryToken('myorg_a and org_a2 then /org_a/', 'org_a'), true)
+  assert.equal(hasAlnumBoundaryToken('myorg_a and org_a2 only', 'org_a'), false)
+
+  // Regex metacharacters matched literally (no RegExp interpretation)
+  assert.equal(hasAlnumBoundaryToken('orgXa1', 'org.a+1'), false)
+  assert.equal(hasAlnumBoundaryToken('tenant [org.a+1] check', 'org.a+1'), true)
+
+  // End-to-end inferPrimaryTenant via selectGreyBoxChainPersonas:
+  // org_a has higher default weight (viewer_a + member_a + admin_a) than org_b (member_b)
+  const multiTenant = sortPersonasLowPrivFirst([
+    { handle: 'viewer_a', roleLabel: 'viewer', tenantRef: 'org_a', privilege: 'viewer', configIndex: 0 },
+    { handle: 'member_b', roleLabel: 'member', tenantRef: 'org_b', privilege: 'member', configIndex: 1 },
+    { handle: 'member_a', roleLabel: 'member', tenantRef: 'org_a', privilege: 'member', configIndex: 2 },
+    { handle: 'admin_a', roleLabel: 'admin', tenantRef: 'org_a', privilege: 'elevated', configIndex: 3 },
+  ])
+  const mentionedHyphenUpper = selectGreyBoxChainPersonas({
+    personas: multiTenant,
+    step: {
+      title: 'Inspect (ORG-B) project settings',
+      hypothesis: 'Check tenant workflow in /v1/ORG-B/projects',
+      category: 'broken-access-control',
+      skills: ['multihop-chains'],
+    },
+    capabilityTier: 2,
+  })
+  assert.equal(mentionedHyphenUpper.controlPersona?.handle, 'member_b', 'case-insensitive hyphenated punctuation-bounded mention selects org_b')
+
+  const falseSubstring = selectGreyBoxChainPersonas({
+    personas: multiTenant,
+    step: {
+      title: 'Inspect superorg_b2 project settings',
+      hypothesis: 'Check tenant workflow in myorg-b9 catalog',
+      category: 'broken-access-control',
+      skills: ['multihop-chains'],
+    },
+    capabilityTier: 2,
+  })
+  assert.equal(falseSubstring.controlPersona?.handle, 'member_a', 'alnum-embedded org_b substring does not override weighted primary tenant org_a')
 })

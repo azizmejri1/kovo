@@ -291,6 +291,28 @@ function classifyPersonas<T extends GreyBoxPersonaCandidate>(personas: readonly 
   }))
 }
 
+function isAsciiAlnum(ch: string): boolean {
+  const code = ch.charCodeAt(0)
+  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122)
+}
+
+export function hasAlnumBoundaryToken(haystack: string, needle: string): boolean {
+  if (!needle) return false
+  const haystackLower = haystack.toLowerCase()
+  const needleLower = needle.toLowerCase()
+  let from = 0
+  while (from <= haystackLower.length - needleLower.length) {
+    const idx = haystackLower.indexOf(needleLower, from)
+    if (idx === -1) return false
+    const beforeOk = idx === 0 || !isAsciiAlnum(haystackLower[idx - 1]!)
+    const afterIdx = idx + needleLower.length
+    const afterOk = afterIdx === haystackLower.length || !isAsciiAlnum(haystackLower[afterIdx]!)
+    if (beforeOk && afterOk) return true
+    from = idx + 1
+  }
+  return false
+}
+
 function inferPrimaryTenant<T extends GreyBoxPersonaCandidate>(classified: readonly ClassifiedPersona<T>[], contextText: string): string | null {
   const stats = new Map<string, { count: number; hasElevated: boolean; minIndex: number }>()
   for (const entry of classified) {
@@ -303,10 +325,10 @@ function inferPrimaryTenant<T extends GreyBoxPersonaCandidate>(classified: reado
     }
   }
   if (stats.size === 0) return null
-  const mentioned = [...stats.keys()].filter(tenant => {
-    const escaped = tenant.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/_/g, '[_-]')
-    return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:[^a-z0-9]|$)`, 'i').test(contextText)
-  })
+  const normalizedContext = contextText.toLowerCase().replaceAll('-', '_')
+  const mentioned = [...stats.keys()].filter(tenant =>
+    hasAlnumBoundaryToken(normalizedContext, tenant.replaceAll('-', '_')),
+  )
   if (mentioned.length === 1) return mentioned[0]!
   return [...stats.entries()].sort((a, b) =>
     (((b[1].hasElevated ? 10 : 0) + b[1].count * 2) - ((a[1].hasElevated ? 10 : 0) + a[1].count * 2))
