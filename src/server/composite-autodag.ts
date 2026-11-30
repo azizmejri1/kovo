@@ -6,9 +6,10 @@
  */
 import type { CompositeProofReceipt, HostTranscriptEntry } from './composite-receipt.ts'
 import type { HostFactLog } from './host-fact-log.ts'
-import { compileCausalChainFromTranscript, isDynamicResourceIdSegment } from './causal-proof-compiler.ts'
-import { extractTenantMarkers, originsAgree } from './v8-oracle-families.ts'
-import { canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, isPreCreationNonexistenceControl } from './v8-oracle-hydrate.ts'
+import { compileCausalChainFromTranscript, extractEntryTenantMarkers, isDynamicResourceIdSegment, parsePersonaPrivilegeProfile } from './causal-proof-compiler.ts'
+import { parseRoleMemberships, stepReadsState } from './oracle-invariants.ts'
+import { extractTenantMarkers, isZeroDeltaPostMutationReadback, originsAgree } from './v8-oracle-families.ts'
+import { canonicalNonAuthQuery, cleanExactPath, collectServerMintedEntityIds, entryMatchesEntity, extractHostTargetMarkers, isPreCreationNonexistenceControl } from './v8-oracle-hydrate.ts'
 
 export { isDynamicResourceIdSegment }
 
@@ -167,7 +168,7 @@ export function matchesBoundTerminalControl(
   const rRaw = ref.step.pathAndQuery ?? ref.step.route ?? ''
   if (!originsAgree(control, ref)) return false // D2=B: cross-origin or one-sided-origin controls never bind the terminal target
   if (control.step.method.toUpperCase() !== ref.step.method.toUpperCase()) return false
-  if (canonicalNonAuthQuery(cRaw) !== canonicalNonAuthQuery(rRaw)) return false
+  if (canonicalNonAuthQuery(cRaw) !== canonicalNonAuthQuery(rRaw) && !bindsAcrossEphemeralQuery(control, ref, cRaw, rRaw, ctx)) return false
 
   const hostEid = ref.entityId?.trim() ?? ''
   const ctrlEid = control.entityId?.trim() ?? ''
@@ -184,4 +185,171 @@ export function matchesBoundTerminalControl(
   if (!ctx.hasExplicitVerifiedTermEdge) return false
   const dynIds = extractDifferingDynamicIds(cRaw, rRaw)
   return hasPositiveSameOwnerReadback(control, ref, dynIds, ctx)
+}
+
+/** Tenant / owner / principal / privilege / resource-selector query keys: a control-vs-terminal difference on these always re-scopes the request. */
+const SCOPE_QUERY_KEY_RE = /tenant|org|organi[sz]ation|workspace|account|merchant|compan(?:y|ies)|team|customer|realm|owner|group|partner|client|domain|user|member|principal|role|perm|scope|acl|project|namespace|env|admin|priv|subject|actor|grant|entitlement|file|path|resource|entity|object|record|doc|target|bucket|repo|folder/i
+/** Anchored allowlist of server-minted ephemeral handle keys (job / task / run / ticket / request / batch / export / download / cursor handles). */
+const EPHEMERAL_HANDLE_KEY_RE = /^(?:job|task|run|handle|ticket|nonce|request|batch|export|download|upload|cursor|attempt|operation)(?:ids?)?$/
+const TENANT_SCOPE_SEG_RE = /^(?:tenants?|orgs?|organi[sz]ations?|workspaces?|accounts?|merchants?)$/
+const SELF_OR_GENERIC_TENANT_SLUG_RE = /^(?:me|self|mine|my|current|default|public|shared|all|any|global|system|internal|none|null|undefined|active|primary)$/
+const PATH_TRAVERSAL_OR_MATRIX_RE = /(?:^|\/)\.\.?(?:\/|$)|;|%2e|%2f|%5c/i
+const MISSING_PARAM_ERROR_RE = /\b(?:missing[_\s-]?(?:required[_\s-]?)?(?:query[_\s-]?)?param(?:eter)?|required[_\s-]?(?:query[_\s-]?)?param(?:eter)?|param(?:eter)?\s+[a-z0-9_.-]+\s+(?:is\s+)?required)\b/i
+const CTRL_REASON_SECRET_RE = /\b(?:bearer|basic|token|apikey)\s+[a-z0-9._~+/=-]+|\?[^\s,;)\]]+|(?:authorization|cookie|x-api-key|secret|password|token|sig(?:nature)?)\s*[:=]\s*[^\s,;)\]]+/gi
+const MIXED_DUAL_EXEMPT_CONTRACT_RE = /^(?:injection_or_redirect|oob|browser|v8_economic)$/
+
+function nonAuthQueryPairs(raw: string): Array<[string, string, string]> | null {
+  const q = raw.indexOf('?'); if (q < 0) return []
+  const out: Array<[string, string, string]> = []
+  for (const [k, v] of new URLSearchParams(raw.slice(q + 1).split('#', 1)[0]!).entries()) {
+    const tk = k.trim(), lk = tk.toLowerCase(); if (!lk) return null // malformed empty query key fails closed
+    if (canonicalNonAuthQuery(`?${encodeURIComponent(lk)}=x`) !== '') out.push([lk, tk, v.trim()])
+  }
+  return out
+}
+
+function extractScopedForeignPathInfo(rawPath: string, attacker: ReadonlySet<string>): { slugs: string[]; hasConcreteResourceId: boolean } | null {
+  const pathPart = rawPath.split(/[?#]/, 1)[0] ?? ''
+  if (!pathPart || PATH_TRAVERSAL_OR_MATRIX_RE.test(pathPart)) return null
+  const segs = splitCleanPathSegments(pathPart), slugs: string[] = []
+  let lastTenantIdx = -1
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (!TENANT_SCOPE_SEG_RE.test(segs[i]!)) continue
+    const slug = segs[i + 1]!
+    if (!slug || slug.includes('/') || slug === '.' || slug === '..' || attacker.has(slug) || SELF_OR_GENERIC_TENANT_SLUG_RE.test(slug)) return null
+    slugs.push(slug); lastTenantIdx = i + 1
+  }
+  if (slugs.length === 0 || lastTenantIdx >= segs.length - 1) return null
+  return { slugs, hasConcreteResourceId: segs.slice(lastTenantIdx + 1).some(s => isDynamicResourceIdSegment(s)) }
+}
+
+/**
+ * R4-H-5 ephemeral query-param control binding. A clean 401/403 control on the EXACT same origin + method + path
+ * binds a terminal whose query differs ONLY by terminal-only server-minted ephemeral handles (job/ticket/run IDs),
+ * provided the path itself scopes a foreign (non-attacker) tenant AND pins a concrete dynamic resource ID beneath it.
+ */
+export function bindsAcrossEphemeralQuery(control: HostTranscriptEntry, ref: HostTranscriptEntry, cRaw: string, rRaw: string, ctx: ControlTargetBindingContext): boolean {
+  if (control.step.status !== 401 && control.step.status !== 403) return false
+  const ctrlText = typeof control.step.body === 'string' ? control.step.body : (control.step.json !== undefined ? JSON.stringify(control.step.json) : '')
+  if (ctrlText && MISSING_PARAM_ERROR_RE.test(ctrlText)) return false
+  const cp = cleanExactPath(cRaw)
+  if (!cp || cp !== cleanExactPath(rRaw) || ctx.attackerTenants.size === 0) return false
+  const attacker = new Set([...ctx.attackerTenants].map(t => t.trim().toLowerCase()).filter(Boolean))
+  const scoped = extractScopedForeignPathInfo(cRaw, attacker); if (!scoped?.hasConcreteResourceId) return false
+  const cPairs = nonAuthQueryPairs(cRaw), rPairs = nonAuthQueryPairs(rRaw); if (!cPairs || !rPairs) return false
+  const exactValsOf = (pairs: Array<[string, string, string]>, lk: string): Array<[string, string]> =>
+    pairs.filter(([pk]) => pk === lk).map(([, tk, v]) => [tk, v] as [string, string]).sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+  const cKeySet = new Set(cPairs.map(([pk]) => pk))
+  for (const lk of cKeySet) {
+    const cv = exactValsOf(cPairs, lk), rv = exactValsOf(rPairs, lk)
+    if (cv.length !== rv.length || cv.some(([ck, val], i) => ck !== rv[i]![0] || val !== rv[i]![1])) return false
+  }
+  const extra = rPairs.filter(([lk]) => !cKeySet.has(lk))
+  if (extra.length === 0 || new Set(extra.map(([lk]) => lk)).size !== extra.length) return false
+  const entries = [...ctx.entriesById.values()], minted = collectServerMintedEntityIds(entries.filter(e => e.exchangeId !== ref.exchangeId && e.exchangeId !== control.exchangeId))
+  const knownTenants = new Set<string>([...attacker, ...scoped.slugs])
+  for (const e of entries) {
+    for (const t of [e.actorTenant, e.step.actor.tenant]) if (t?.trim()) knownTenants.add(t.trim().toLowerCase())
+    if (e.actorRoleLabel) for (const m of parseRoleMemberships(e.actorRoleLabel)) if (m.tenant) knownTenants.add(m.tenant.toLowerCase())
+    for (const t of extractTenantMarkers(e.step.json, e.step.body)) knownTenants.add(t.trim().toLowerCase())
+    const segs = splitCleanPathSegments(e.step.pathAndQuery ?? e.step.route ?? '')
+    for (let i = 0; i < segs.length - 1; i++) if (TENANT_SCOPE_SEG_RE.test(segs[i]!) && segs[i + 1]) knownTenants.add(segs[i + 1]!)
+  }
+  return extra.every(([lk, , v]) => {
+    const nk = lk.replace(/[^a-z0-9]/g, ''), nv = v.toLowerCase()
+    return Boolean(nv) && !SCOPE_QUERY_KEY_RE.test(nk) && !knownTenants.has(nv) && EPHEMERAL_HANDLE_KEY_RE.test(nk) && (minted.has(nv) || (nv.length >= 6 && isDynamicResourceIdSegment(nv)))
+  })
+}
+
+/** R4-H-5/R4-H-6 diagnostic: compact, secret-scrubbed summary of why candidate denied controls failed to bind the terminal target. */
+export function summarizeCtrlRejectReasons(reasons: readonly string[]): string {
+  if (reasons.length === 0) return ''
+  const clean = reasons.slice(0, 3).map(r => r.replace(/[\r\n]+/g, ' ').replace(CTRL_REASON_SECRET_RE, '[redacted]').trim().slice(0, 120)).filter(Boolean)
+  return clean.length > 0 ? `rejected=[${clean.join('; ')}]` : ''
+}
+
+export const MIXED_DUAL_MUTATION_READBACK_HINT = "terminal_impact_unproven: mixed_dual_tenant_mutation_requires_readback — a state-mutating terminal (POST/PUT/PATCH/DELETE) by a multi-tenant persona holding mixed admin/member standing is only a bare 2xx intermediate acknowledgement; cite postChainReadbackExchangeIds with a host-verified post-mutation readback proving the durable cross-tenant effect (ownership/authorization state change or unlocked downstream foreign-tenant access) backed by a clean denied control on the target/downstream resource, or settle with record_coverage(status='ruled_out', proofGapReason='invariant_enforced_hardened') if blocked"
+
+export interface MixedDualReadbackAuditContext {
+  postRbCandidateIds: readonly string[]; entriesById: ReadonlyMap<string, HostTranscriptEntry>; preChainControlIds: readonly string[]
+  attackerTenants: ReadonlySet<string>; knownTenants: ReadonlySet<string>; mintedIds: ReadonlySet<string>; ctrlCtx: ControlTargetBindingContext
+  terminalCtrl?: HostTranscriptEntry; hasEntryBody: (e: HostTranscriptEntry) => boolean; isStubEntry: (e: HostTranscriptEntry) => boolean
+  probeActorOf: (e: HostTranscriptEntry) => string | null; roleOf: (e: HostTranscriptEntry) => string | null; sameCred: (a: HostTranscriptEntry, b: HostTranscriptEntry) => boolean
+  alias: { canonKey: (h: string | null | undefined) => string | null; handlesOf: (h: string | null | undefined) => string[]; sameAccount: (a: HostTranscriptEntry, b: HostTranscriptEntry) => boolean; labelOf: (a: string | null | undefined, rl?: string | null) => string | null }
+}
+
+const isFiniteNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const isStrictlyAfter = (later: HostTranscriptEntry, earlier: HostTranscriptEntry): boolean => {
+  if (isFiniteNum(later.timestampMs) && isFiniteNum(earlier.timestampMs)) return later.timestampMs > earlier.timestampMs || (later.timestampMs === earlier.timestampMs && isFiniteNum(later.seq) && isFiniteNum(earlier.seq) && later.seq > earlier.seq)
+  return isFiniteNum(later.seq) && isFiniteNum(earlier.seq) && later.seq > earlier.seq
+}
+
+function resolveCanonicalMixedDualProfile(termEx: HostTranscriptEntry, ctx: MixedDualReadbackAuditContext) {
+  const actor = ctx.probeActorOf(termEx), key = ctx.alias.canonKey(actor), labelParts = new Set<string>(), structured: Array<{ role: string; tenant: string }> = []
+  const baseLabel = ctx.alias.labelOf(actor, termEx.actorRoleLabel); if (baseLabel?.trim()) labelParts.add(baseLabel.trim())
+  if (key) for (const e of ctx.entriesById.values()) {
+    if (ctx.alias.canonKey(ctx.probeActorOf(e)) !== key) continue
+    if (e.actorRoleLabel?.trim()) labelParts.add(e.actorRoleLabel.trim())
+    const rawA = e.actorPersona !== undefined ? e.actorPersona : (e.step.actor.handle ?? null)
+    if (rawA && !rawA.startsWith('cap:')) {
+      const er = (e.actorPrivilege ?? e.step.actor.role ?? '').trim().toLowerCase(), et = (e.actorTenant ?? e.step.actor.tenant ?? '').trim().toLowerCase()
+      if (er && et && !structured.some(x => x.role === er && x.tenant === et)) structured.push({ role: er, tenant: et })
+    }
+  }
+  const mergedBase = [...labelParts].join('; '), existing = mergedBase ? parsePersonaPrivilegeProfile(actor, null, mergedBase).allTenants : new Set<string>()
+  const extra = structured.filter(p => !existing.has(p.tenant)).map(p => `${p.role}@${p.tenant}`)
+  const effLabel = extra.length > 0 ? (mergedBase ? `${mergedBase}; ${extra.join(', ')}` : extra.join(', ')) : (mergedBase || null)
+  const prof = parsePersonaPrivilegeProfile(actor, ctx.roleOf(termEx), effLabel)
+  const anyForbid = Boolean(actor && ctx.alias.handlesOf(actor).some(h => h !== actor && parsePersonaPrivilegeProfile(h, ctx.roleOf(termEx), effLabel).alwaysForbidden))
+  return (prof.alwaysForbidden || !anyForbid) ? prof : { ...prof, alwaysForbidden: true, isMixedDual: false }
+}
+
+function concreteResourceIdsOf(e: HostTranscriptEntry, tenantSet: ReadonlySet<string>): Set<string> {
+  const out = new Set<string>(), eid = e.entityId?.trim().toLowerCase(); if (eid && !tenantSet.has(eid)) out.add(eid)
+  const segs = splitCleanPathSegments(e.step.pathAndQuery ?? e.step.route ?? '')
+  for (let i = 0; i < segs.length; i++) if (!(i > 0 && TENANT_SCOPE_SEG_RE.test(segs[i - 1]!)) && isDynamicResourceIdSegment(segs[i]!) && !tenantSet.has(segs[i]!)) out.add(segs[i]!)
+  return out
+}
+
+function hasHostVerifiedMixedDualReadback(termEx: HostTranscriptEntry, adminTenants: ReadonlySet<string>, allActorTenants: ReadonlySet<string>, isCrossTenantCls: boolean, ctx: MixedDualReadbackAuditContext): boolean {
+  const known = new Set<string>([...ctx.knownTenants, ...ctx.attackerTenants, ...allActorTenants])
+  const markersOf = (e: HostTranscriptEntry) => extractHostTargetMarkers(e, known, x => extractEntryTenantMarkers(x, known), ctx.mintedIds)
+  const termForeign = new Set([...markersOf(termEx)].filter(t => !adminTenants.has(t))), termIds = concreteResourceIdsOf(termEx, known)
+  const termCleanPath = cleanExactPath(termEx.step.pathAndQuery ?? termEx.step.route ?? ''), preSet = new Set(ctx.preChainControlIds)
+  const ctrlPool = [...new Set([...ctx.preChainControlIds, ...(ctx.terminalCtrl ? [ctx.terminalCtrl.exchangeId] : [])])].map(id => ctx.entriesById.get(id)).filter((c): c is HostTranscriptEntry => Boolean(c))
+
+  for (const id of ctx.postRbCandidateIds) {
+    if (preSet.has(id) || id === termEx.exchangeId) continue
+    const rb = ctx.entriesById.get(id)
+    if (!rb || !is2xxStatus(rb.step.status) || !stepReadsState({ method: rb.step.method.trim(), requestJson: rb.step.requestJson })) continue
+    if (!originsAgree(rb, termEx) || !isStrictlyAfter(rb, termEx) || !ctx.hasEntryBody(rb) || ctx.isStubEntry(rb) || isZeroDeltaPostMutationReadback(rb, termEx, ctx.entriesById)) continue
+    const rbMarkers = markersOf(rb), rbNonAdmin = [...rbMarkers].filter(t => !adminTenants.has(t))
+    if (rbNonAdmin.length === 0 || (isCrossTenantCls && ctx.attackerTenants.size > 0 && [...rbMarkers].every(t => ctx.attackerTenants.has(t)))) continue
+    const sameTargetTenant = termForeign.size === 0 || rbNonAdmin.some(t => termForeign.has(t))
+    const rbCleanPath = cleanExactPath(rb.step.pathAndQuery ?? rb.step.route ?? '')
+    const sharesTree = Boolean(termCleanPath && rbCleanPath && (termCleanPath === rbCleanPath || termCleanPath.startsWith(`${rbCleanPath}/`) || rbCleanPath.startsWith(`${termCleanPath}/`)) && rbCleanPath.split('/').filter(Boolean).length >= 2)
+    const rbIds = concreteResourceIdsOf(rb, known)
+    const sharesResource = termIds.size > 0 ? [...termIds].some(tid => rbIds.has(tid) || collectJsonLeavesForId(rb.step.json, tid)) : sharesTree
+    if (sameTargetTenant && sharesResource) return true
+    if ((ctx.sameCred(rb, termEx) || ctx.alias.sameAccount(rb, termEx)) && ctrlPool.some(c =>
+      c.exchangeId !== rb.exchangeId && c.exchangeId !== termEx.exchangeId && (c.step.arm === 'control' || c.replayAttempt === 'ablation_control') &&
+      (c.step.status === 401 || c.step.status === 403 || c.step.status === 404) && isStrictlyAfter(rb, c) &&
+      (c.exchangeId === ctx.terminalCtrl?.exchangeId || ctx.sameCred(c, rb) || ctx.sameCred(c, termEx)) && matchesBoundTerminalControl(c, rb, ctx.ctrlCtx),
+    )) return true
+  }
+  return false
+}
+
+/** R4-H-5/R4-H-6 universal persisted-readback invariant for mixed dual-tenant state-mutating terminals. */
+export function evaluateMixedDualMutationReadbackGuard(p: {
+  termEx: HostTranscriptEntry | undefined; isMixedDualActor: boolean; isCrossTenantCls: boolean; contract: string | null; hasPostMutation: boolean; readbackCheck?: MixedDualReadbackAuditContext
+}): string | null {
+  if (!p.termEx || stepReadsState({ method: p.termEx.step.method.trim(), requestJson: p.termEx.step.requestJson })) return null
+  if (!p.isCrossTenantCls && (p.contract === null || MIXED_DUAL_EXEMPT_CONTRACT_RE.test(p.contract))) return null
+  if (p.readbackCheck) {
+    const prof = resolveCanonicalMixedDualProfile(p.termEx, p.readbackCheck)
+    if (!p.isMixedDualActor && !prof.isMixedDual) return null
+    return hasHostVerifiedMixedDualReadback(p.termEx, prof.adminTenants, prof.allTenants, p.isCrossTenantCls, p.readbackCheck) ? null : MIXED_DUAL_MUTATION_READBACK_HINT
+  }
+  return p.isMixedDualActor && !p.hasPostMutation ? MIXED_DUAL_MUTATION_READBACK_HINT : null
 }
