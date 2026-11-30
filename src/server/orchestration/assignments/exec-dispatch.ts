@@ -85,7 +85,7 @@ import {
   type Run,
   type Store,
 } from '../../store.ts'
-import { createAssignmentLedger, createAssignmentPipeline } from './index.ts'; import { capUnproductiveGreyBoxContinuations, escalateMintedCapabilityReadOnlyFindings, hasActiveSourceAuditContext, isClosedOrRefutedAuditFact } from '../planner/greybox-coverage.ts'
+import { createAssignmentLedger, createAssignmentPipeline } from './index.ts'; import { hasActiveSourceAuditContext, isClosedOrRefutedAuditFact, isSingleRouteHrcStub, maintainGreyBoxDispatchQueue } from '../planner/greybox-coverage.ts'
 
 /** Bounded probe breadth per lane. The cap is a request-budget decision, not a store-read limit. */
 export const DETERMINISTIC_PROBE_CAP = 150
@@ -1384,6 +1384,7 @@ export interface MultiTrialExpansion<T> {
 export function planMultiTrialExpansion<T extends DispatchFunnelStep & {
   priority: number
   trialGroupId?: string | null
+  title?: string
 }>(input: {
   steps: readonly T[]
   concurrency: number
@@ -1405,6 +1406,7 @@ export function planMultiTrialExpansion<T extends DispatchFunnelStep & {
   if (surplus <= 0) return []
   const expansions: MultiTrialExpansion<T>[] = []
   for (const step of queued) {
+    if (isSingleRouteHrcStub(step)) continue
     const requested = computeMultiTrialFanout(
       { multiTrialEnabled: true, workerConcurrency: concurrency },
       { priority: step.priority, dependsOnFactIds: [...(step.dependsOnFactIds ?? [])], trialGroupId: step.trialGroupId ?? null },
@@ -4627,13 +4629,11 @@ export function deferredCodeAuditSuspectPool(storage: Store, run: Pick<Run, 'id'
   return dedupePromotableCodeAuditFacts([...explicit, ...carried.filter(f => isPromotableCodeAuditFact(f, { sourceMounted: true }) && !explicit.some(e => e.id === f.id))])
 }
 
-/** Promote deferred audit suspects in white-box; in grey-box, cap unproductive continuations & escalate read-only minted caps. */
-export function promoteDeferredCodeAuditSuspects(storage: Store, run: Run, input: { activeAssignments: number; carried?: readonly Fact[]; configuredConcurrency?: number; sourceMounted?: boolean; noLlm?: boolean; hasLlmProfile?: boolean }): ChainStep[] {
+/** Promote deferred audit suspects in white-box; in grey-box, cap spin/HRC flood, escalate minted caps & run stalled-planner fallback. */
+export function promoteDeferredCodeAuditSuspects(storage: Store, run: Run, input: { activeAssignments: number; carried?: readonly Fact[]; configuredConcurrency?: number; sourceMounted?: boolean; noLlm?: boolean; hasLlmProfile?: boolean; maxDurationMs?: number; nowMs?: number }): ChainStep[] {
   const conc = input.configuredConcurrency ?? Math.max(1, Math.min(maxWorkerConcurrency, run.workerConcurrency || defaultWorkerConcurrency))
   if (!hasActiveSourceAuditContext(storage, run, input.sourceMounted)) {
-    capUnproductiveGreyBoxContinuations(storage, run, { sourceMounted: false, noLlm: input.noLlm, hasLlmProfile: input.hasLlmProfile })
-    const gbSlots = Math.min(2, conc - input.activeAssignments - storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length)
-    return gbSlots > 0 ? escalateMintedCapabilityReadOnlyFindings(storage, run, { sourceMounted: false, noLlm: input.noLlm, hasLlmProfile: input.hasLlmProfile, maxSteps: gbSlots }) : []
+    return maintainGreyBoxDispatchQueue(storage, run, { concurrency: conc, activeAssignments: input.activeAssignments, sourceMounted: false, noLlm: input.noLlm, hasLlmProfile: input.hasLlmProfile, maxDurationMs: input.maxDurationMs, nowMs: input.nowMs })
   }
   const freeSlots = Math.min(CODE_AUDIT_WAVE1_MAX_STEPS, conc - input.activeAssignments - storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length)
   const pool = freeSlots > 0 ? deferredCodeAuditSuspectPool(storage, run, input.carried, { sourceMounted: true }) : []

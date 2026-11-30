@@ -1058,7 +1058,7 @@ function makeFetch(
     } else {
       headers.set('x-api-key', settings.key)
     }
-    applySessionAffinityHeaders(headers, actual, internal.sessionId ?? options.sessionId)
+    applySessionAffinityHeaders(headers, actual, (internal.sessionId ?? options.sessionId)?.trim() || (actual.hostname.toLowerCase() === 'opencode.ai' || actual.hostname.toLowerCase().endsWith('.opencode.ai') ? `kovo:${options.runId || 'global'}:${scenario}` : undefined))
 
     const raw = await request.text()
     if (Buffer.byteLength(raw) > maxRequestBytes) throw new Error('The model request exceeded Kovo’s size limit.')
@@ -1172,10 +1172,9 @@ function makeFetch(
           const morphBurst429 = response.status === 429 ? inspectMorphBurstCooldown(response.headers) : null
           const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after')) ?? morphBurst429?.retryAfterMs
           const effectiveStatus = response.status === 429 && isQuotaBody(errText) ? 402 : response.status
-          const localMutationDiagnostic = effectiveStatus === 400
-            ? diagnoseLocalMutation400(errText, locallyMutated, settings.key, currentSecrets)
-            : null
-          const message = resolveStatusFailureRule(effectiveStatus)?.message ?? localMutationDiagnostic ?? `The model provider returned HTTP ${effectiveStatus}.`
+          const localMutationDiagnostic = effectiveStatus === 400 ? diagnoseLocalMutation400(errText, locallyMutated, settings.key, currentSecrets) : null
+          const detail400 = effectiveStatus === 400 && !localMutationDiagnostic ? extractConciseProviderErrorDetail(errText, settings.key, currentSecrets) : ''
+          const message = resolveStatusFailureRule(effectiveStatus)?.message ?? localMutationDiagnostic ?? (detail400 ? `The model provider returned HTTP 400: ${detail400}` : `The model provider returned HTTP ${effectiveStatus}.`)
           const typedFailure = localMutationDiagnostic
             ? null
             : classifyProviderFailure(message, {
@@ -1721,20 +1720,21 @@ function buildSingleStreamImpl(
     ? candidatePolicy.totalTimeoutMs
     : (options.totalTimeoutMs ?? defaultTotalTimeoutMs)
   const makeCallContext = (effectiveSessionId?: string) => {
+    const resolvedSessionId = effectiveSessionId?.trim() || ((() => { try { const h = new URL(settings.endpoint).hostname.toLowerCase(); return h === 'opencode.ai' || h.endsWith('.opencode.ai') ? `kovo:${options.runId || 'global'}:${scenario}` : undefined } catch { return undefined } })())
     options.onCandidatePolicy?.(candidatePolicy, settings)
     const tracker = new SseToolCallArgTracker()
     const send = makeFetch(settings, scenario, options, callCounter, profileId, {
       ...fetchInternal,
       argTracker: tracker,
       candidatePolicy,
-      ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
     })
     const streamOpts = {
       fetch: send,
       maxTokens: candidatePolicy.maxTokens,
       maxRetries: 0,
       timeoutMs: effectiveTotalTimeoutMs,
-      ...(effectiveSessionId ? { sessionId: effectiveSessionId } : {}),
+      ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
       // R2-H-2: Applied LAST so primary/caller `sOpts.apiKey` can never overwrite it.
       apiKey: settings.key,
     }

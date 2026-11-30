@@ -22,6 +22,19 @@ export const MODE_A_COMPOSITE_PROOF_DIRECTIVE =
 
 /** Maximum unproductive continuations per lineage root in Grey-Box without new verified capability/edge progress. */
 export const MAX_UNPRODUCTIVE_GREYBOX_CONTINUATIONS = 2
+/** Maximum total non-canceled single-route High-risk route coverage (HRC) stubs per Grey-Box LLM run. */
+export const MAX_GREYBOX_HRC_STUBS = 14
+/** Wall-clock budget share below which stalled-planner Grey-Box coverage synthesis fallback stays active. */
+export const GREYBOX_COVERAGE_FALLBACK_WALL_RATIO = 0.75
+/** Minimum cooldown between stalled-planner Grey-Box coverage synthesis fallback bursts (ms). */
+export const GREYBOX_COVERAGE_FALLBACK_COOLDOWN_MS = 30_000
+const DEFAULT_GREYBOX_MAX_DURATION_MS = 20 * 60_000
+const HRC_STUB_TITLE_RE = /^High-risk route coverage\b/i
+
+/** True when a chain step is a single-route High-risk route coverage (HRC) stub (or its continuation). */
+export function isSingleRouteHrcStub(step: { title?: string | null }): boolean {
+  return typeof step.title === 'string' && HRC_STUB_TITLE_RE.test(step.title.trim())
+}
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const READ_ONLY_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
@@ -663,4 +676,98 @@ export function escalateMintedCapabilityReadOnlyFindings(
     storage.event(run.id, 'greybox.minted_capability_escalated', `Escalated read-only minted-capability finding ${finding.id} onto mutating terminal ${termLabel}.`, { findingId: finding.id, stepId: step.id, terminal: termLabel, candidates: topTargets.map(formatDeclaredOpTarget) })
   }
   return created
+}
+
+interface GreyBoxQueueOptions {
+  sourceMounted?: boolean; capabilityTier?: number; noLlm?: boolean; hasLlmProfile?: boolean
+  maxHrcStubs?: number; maxDurationMs?: number; nowMs?: number; cooldownMs?: number; maxSteps?: number
+}
+
+/** Cap single-route HRC stubs in Grey-Box LLM runs (`!sourceMounted && tier>0 && !noLlm`) to `maxHrcStubs` (default 14). */
+export function capGreyBoxHrcStubFlood(storage: Store, run: Run, options: GreyBoxQueueOptions = {}): { canceledStepIds: string[]; keptCount: number; cap: number } {
+  const cap = Math.max(1, Math.floor(options.maxHrcStubs ?? MAX_GREYBOX_HRC_STUBS))
+  if (!isGreyBoxLlmActive(storage, run, options)) return { canceledStepIds: [], keptCount: 0, cap }
+  const hrcSteps = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status !== 'canceled' && isSingleRouteHrcStub(s))
+  if (hrcSteps.length <= cap) return { canceledStepIds: [], keptCount: hrcSteps.length, cap }
+  const queueable = hrcSteps.filter(s => s.status === 'ready' || s.status === 'pending')
+  const committedCount = hrcSteps.length - queueable.length, keepQueueable = Math.max(0, cap - committedCount)
+  const ordered = [...queueable].sort((a, b) => (Number(stepContinuationDepth(a) > 0) - Number(stepContinuationDepth(b) > 0)) || (a.createdAt - b.createdAt) || a.id.localeCompare(b.id))
+  const canceledStepIds: string[] = []
+  for (const step of ordered.slice(keepQueueable)) { storage.updateChainStep(step.id, { status: 'canceled' }); canceledStepIds.push(step.id) }
+  const keptCount = committedCount + Math.min(keepQueueable, ordered.length)
+  if (canceledStepIds.length > 0) {
+    storage.event(run.id, 'greybox.hrc_flood_capped', `Capped ${canceledStepIds.length} excess single-route HRC stub(s) in grey-box mode (kept=${keptCount}, cap=${cap}).`, { canceledStepIds, committedCount, keptCount, cap })
+  }
+  return { canceledStepIds, keptCount, cap }
+}
+
+function readStalledPlannerEventState(storage: Store, runId: string): { trigger: 'planner_parse_failed' | 'zero_new_steps' | null; roundNo: number; lastFallbackAt: number } {
+  let after = 0, lastRoundNo = 0, lastRoundAdded = -1, lastRoundId = 0, lastFailRoundNo = 0, lastFailId = 0, lastFallbackAt = 0
+  for (let page = 0; page < 25; page += 1) {
+    const rows = storage.eventsAfter(runId, after, 1000)
+    if (!rows.length) break
+    for (const ev of rows) {
+      const d = asRecord(ev.detail)
+      if (ev.kind === 'planner.round') {
+        lastRoundId = ev.id; if (typeof d?.roundNo === 'number') lastRoundNo = d.roundNo
+        lastRoundAdded = typeof d?.addedCount === 'number' ? d.addedCount : -1
+      } else if (ev.kind === 'planner_parse_failed') {
+        lastFailId = ev.id; if (typeof d?.roundNo === 'number') lastFailRoundNo = d.roundNo
+      } else if (ev.kind === 'greybox.coverage_fallback_synthesized') {
+        lastFallbackAt = Math.max(lastFallbackAt, typeof d?.synthesizedAt === 'number' ? d.synthesizedAt : ev.createdAt)
+      }
+    }
+    if (rows.length < 1000) break
+    after = rows[rows.length - 1]!.id
+  }
+  if (lastFailId > 0 && (lastFailRoundNo >= lastRoundNo || lastFailId >= lastRoundId)) return { trigger: 'planner_parse_failed', roundNo: Math.max(lastRoundNo, lastFailRoundNo, 1), lastFallbackAt }
+  if (lastRoundNo > 0 && lastRoundAdded === 0) return { trigger: 'zero_new_steps', roundNo: lastRoundNo, lastFallbackAt }
+  return { trigger: null, roundNo: lastRoundNo, lastFallbackAt }
+}
+
+/** Stalled-planner Grey-Box fallback: synthesizes multi-hop chains when planner failed or added 0 steps with ready=0 and <75% wall elapsed. */
+export function synthesizeGreyBoxStalledPlannerFallback(storage: Store, run: Run, options: GreyBoxQueueOptions = {}): ChainStep[] {
+  if (!isGreyBoxLlmActive(storage, run, options)) return []
+  const nowMs = options.nowMs ?? Date.now(), maxDurationMs = options.maxDurationMs ?? DEFAULT_GREYBOX_MAX_DURATION_MS
+  if (!(maxDurationMs > 0 && Math.max(0, nowMs - run.createdAt) < maxDurationMs * GREYBOX_COVERAGE_FALLBACK_WALL_RATIO)) return []
+  const steps = storage.listChainSteps(run.id, run.goalRevision)
+  if (steps.some(s => s.status === 'ready')) return []
+  const state = readStalledPlannerEventState(storage, run.id)
+  const cooldownMs = Math.max(0, Math.floor(options.cooldownMs ?? GREYBOX_COVERAGE_FALLBACK_COOLDOWN_MS))
+  if (!state.trigger || (state.lastFallbackAt > 0 && (nowMs - state.lastFallbackAt) < cooldownMs)) return []
+
+  const approvedAssets = run.candidates.filter(c => run.approved.includes(c.id)), approvedOrigins = approvedAssets.map(c => c.origin)
+  if (!approvedOrigins.length) return []
+  const assetByOrigin = new Map(approvedAssets.map(c => [c.origin, c]))
+  const confirmedRefs = storage.queryFindings(run.id).filter(f => f.status === 'confirmed' && !f.supersededByFindingId).map(f => ({ origin: f.origin, path: resolveFindingEndpointHint(f) || '/' }))
+  const confirmedSet = new Set(confirmedRefs.map(r => `${r.origin}|${normalizeRouteTemplate(r.path)}`))
+  const declaredOps = extractDeclaredOperations({ specs: storage.listProjectSpecsFull(run.projectId), endpoints: storage.listEndpoints(run.id, { limit: 250 }), approvedOrigins, maxOperations: Math.min(240, Math.max(160, approvedOrigins.length * 48)) })
+  const unconfirmedOps = declaredOps.filter(op => !confirmedSet.has(`${op.origin}|${normalizeRouteTemplate(op.pathTemplate)}`))
+  const probedOrigins = new Set(steps.flatMap(s => s.sourceOrigins)), unprobedOrigins = approvedOrigins.filter(o => !probedOrigins.has(o))
+  if (!unconfirmedOps.length && !unprobedOrigins.length) return []
+  const personas = (storage.projectDetail(run.projectId)?.personas ?? []).map(p => ({ handle: p.handle, roleLabel: p.roleLabel, tenantRef: p.tenantRef, privilege: p.privilege }))
+  const proposals = synthesizeCoverageGuidedGreyBoxChains({ unconfirmedOps, unprobedOrigins, approvedOrigins, existingSteps: steps, confirmedRefs, personas, maxSteps: Math.max(1, Math.min(3, Math.floor(options.maxSteps ?? 3))) })
+  const created: ChainStep[] = []
+  for (const prop of proposals) {
+    const targetAssetIds = prop.origins.map(o => assetByOrigin.get(o)?.id).filter((id): id is string => Boolean(id))
+    if (!targetAssetIds.length) continue
+    created.push(storage.addChainStep(run, { title: prop.title, hypothesis: prop.hypothesis, category: prop.category, priority: prop.priority, targetAssetIds, skills: prop.skills, dependsOnFactIds: prop.dependsOnFactIds, sourceOrigins: prop.origins }))
+  }
+  if (created.length > 0) {
+    storage.event(run.id, 'greybox.coverage_fallback_synthesized', `Synthesized ${created.length} coverage-guided grey-box multi-hop chain(s) after ${state.trigger} on round ${state.roundNo}.`, { roundNo: state.roundNo, trigger: state.trigger, count: created.length, stepIds: created.map(s => s.id), synthesizedAt: nowMs })
+  }
+  return created
+}
+
+/** Unified Grey-Box LLM dispatch tick maintenance: cap spin/HRC flood, escalate minted caps, and synthesize fallback chains when stalled. */
+export function maintainGreyBoxDispatchQueue(storage: Store, run: Run, input: GreyBoxQueueOptions & { concurrency: number; activeAssignments: number }): ChainStep[] {
+  if (!isGreyBoxLlmActive(storage, run, input)) return []
+  capUnproductiveGreyBoxContinuations(storage, run, input)
+  capGreyBoxHrcStubFlood(storage, run, input)
+  const readyCount = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length
+  const freeSlots = Math.max(0, input.concurrency - input.activeAssignments - readyCount)
+  if (freeSlots <= 0) return []
+  const escalated = escalateMintedCapabilityReadOnlyFindings(storage, run, { ...input, maxSteps: Math.min(2, freeSlots) })
+  if (escalated.length > 0 || readyCount > 0) return escalated
+  return synthesizeGreyBoxStalledPlannerFallback(storage, run, { ...input, maxSteps: Math.min(3, freeSlots) })
 }
