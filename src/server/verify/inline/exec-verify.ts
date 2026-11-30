@@ -108,7 +108,7 @@ import { canaries, findings, type ReplayProofReceiptRow } from '../../storage/sc
 
 export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
 import { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, sortChainDuplicateRows, type CompositeChainDedupSignature } from '../../storage/repos/findings.ts'
-import { canonicalAliasOrigin, chainFindingHopActors, chainFindingRootViolationKey, classifyRootViolationQuotientPair, isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, matchRootViolationQuotientFindings, personaForHopActor, originPolicyFromVerifyTranscript, originsEquivalentForAgentProofDedupe, planRestoredChainRededup, resolveCompositeSupersessionMatch, rollupRootViolationBlastRadius, withCallerDenials, withSecondaryConfirmedCompositeReceipt, type OriginPolicy } from '../../core/dedup/index.ts'
+import { canonicalAliasOrigin, chainFindingCallerDenials, chainFindingHopActors, chainFindingHopPrincipals, chainFindingRootViolationKey, classifyRootViolationQuotientPair, isAuthzPrivescClassSupersessionCompatible, isSameTerminalCompositeClassCompatible, matchRootViolationQuotientFindings, personaForHopActor, originPolicyFromVerifyTranscript, originsEquivalentForAgentProofDedupe, planRestoredChainRededup, resolveCompositeSupersessionMatch, rollupRootViolationBlastRadius, withCallerDenials, withSecondaryConfirmedCompositeReceipt, type OriginPolicy } from '../../core/dedup/index.ts'
 export { originsEquivalentForAgentProofDedupe }
 import { citedProofExchangeIds, evaluateProofPromotion } from '../../oracle-spec.ts'
 export { isGenericSharedAuthOrUtilityEndpoint }
@@ -2839,7 +2839,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
           earlierTerminalEndpoint: earlierMeta.normalizedEndpoint ? `${earlierMeta.method ?? ''} ${earlierMeta.normalizedEndpoint}`.trim() : null,
           earlierOracleFamily: earlierMeta.terminalOracleFamily, earlierEndpoints, endpointsMatchExact: supersessionEndpointsMatchExact, earlierCwe: row.finding.cwe,
           incomingVulnClass: receipt.terminalVulnClass, incomingCwe: incomingRow?.finding.cwe ?? null, incomingHopActors: chainFindingHopActors(incomingRow?.finding),
-          earlierVulnClass, earlierHopActors: chainFindingHopActors(row.finding), originPolicy,
+          earlierVulnClass, earlierHopActors: chainFindingHopActors(row.finding), incomingCallerDenials: chainFindingCallerDenials(incomingRow?.finding), earlierCallerDenials: chainFindingCallerDenials(row.finding), incomingHopPrincipals: chainFindingHopPrincipals(incomingRow?.finding), earlierHopPrincipals: chainFindingHopPrincipals(row.finding), originPolicy,
         })
         if (resSup.direction !== 'none') {
           supersessionDir = resSup.direction; isSameTerminalMatch = Boolean(resSup.sameTerminal || resSup.sharedMintRoot); matchedUpstreamSpecs.push(...resSup.matched); isRootViolationQuotient = Boolean(resSup.rootViolationQuotient)
@@ -3255,13 +3255,7 @@ export class ExecVerifier extends ExecServiceModule<ExecVerifyHost> {
         exchangeIds: rawConfirmed ? citedProofExchangeIds({ compositeReceipt: confirmedReverifyComposite?.receipt ?? null, receipt: confirmedReverifyReceipt?.receipt ?? null }) : result.exchanges.map(exchange => exchange.exchangeId),
         replaySpecId: updatedSpec.id,
         // E1 / A4: refreshed verified terminal + hop count; composite bundle when re-confirmed as a composite.
-        ...(confirmed && reverifyGate ? {
-          evidence: agentProofFindingEvidence(
-            cleanReverifyComposite,
-            reverifyGate,
-            reverifySecrets,
-          ),
-        } : {}),
+        ...(confirmed && reverifyGate ? { evidence: withCallerDenials(agentProofFindingEvidence(cleanReverifyComposite, reverifyGate, reverifySecrets), result) } : {}),
         scopeRevision: run.scopeRevision,
       }
       if (confirmed) {

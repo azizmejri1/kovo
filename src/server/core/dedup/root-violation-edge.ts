@@ -56,6 +56,15 @@ const BOUNDARY_CLASSES: ReadonlySet<string> = new Set<RootViolationBoundaryClass
 ])
 /** Boundary classes whose identity is the credential itself, so a shared auth route may still be the root. */
 const CREDENTIAL_LINEAGE_CLASSES: ReadonlySet<string> = new Set(['revoked_credential_reuse', 'forged_principal'])
+/** Boundary classes representing a credential / session mint root. */
+const MINT_BOUNDARY_CLASSES: ReadonlySet<string> = new Set<RootViolationBoundaryClass>([
+  'acquired_capability_lineage',
+  'cross_tenant_mint',
+])
+/** Per-run opaque capability handle prefix (`cap:hop_<id>:<slot>`), never a semantic capability kind. */
+const OPAQUE_CAP_HANDLE_RE = /^cap:/i
+/** Host-bound principal authority token (`principal:<tenant>:<role>` -> tenant scope `principal:<tenant>`). */
+const PRINCIPAL_TENANT_SCOPE_RE = /^principal:([^:\s]+)(?::.*)?$/i
 const SHARED_AUTH_UTILITY_ROUTE_RE =
   /^(?:\/(?:api|v\d+)(?:\/v\d+)?)?(?:\/(?:login|logout|me|health|healthz|token|session)|\/oauth\/token|\/auth(?:\/(?:login|logout|callback|token|session|me|refresh))?)$/i
 const LEADING_VERB_RE = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|TRACE)\s+(.+)$/i
@@ -223,7 +232,7 @@ function rootHopCandidates(receipt: ReceiptLike, terminal: HopLike | undefined, 
     if (!hop || typeof hop !== 'object' || hop === terminal) continue
     const id = text(hop.hopId) ?? ''
     if (!ancestry.has(id)) continue
-    if (producedCapabilityKind(hop) !== null || minted.has(id)) mints.push(hop)
+    if (hasProducedCapability(hop) || minted.has(id)) mints.push(hop)
     else if (derivedOnly.has(id)) lookups.push(hop)
   }
   const persona = selectPersonaRootMintHop(receipt, subject.hopActors, subject.callerDenials)
@@ -287,7 +296,7 @@ export function selectPersonaRootMintHop(rawReceipt: unknown, hopActors: HopActo
   const termId = text(terminal?.hopId)
   for (const hop of receipt.hops) {
     const id = text(hop?.hopId)
-    if (!id || hop === terminal || !ancestry.has(id) || !(minted.has(id) || producedCapabilityKind(hop) !== null)) continue // R1
+    if (!id || hop === terminal || !ancestry.has(id) || !(minted.has(id) || hasProducedCapability(hop))) continue // R1
     const parsed = parseRoute(hop.target?.pathAndQuery, hop.target?.method)
     if (!parsed || isGenericSharedAuthOrUtilityEndpoint(parsed.route)) continue
     const caller = hostPrincipalOfActors(hopActors, hop)
@@ -382,15 +391,23 @@ export function withCallerDenials<E extends Record<string, unknown>>(evidence: E
 }
 
 /**
- * Host-observed target authority of an UNAUTHENTICATED root mint: the root hop's own host principal, else the first
- * (hop order) `value_binding` descendant of the root carrying one — the session the minted credential resolved to.
+ * Host-observed target authority of a root capability mint (`principal:<tenant>:<role>`):
+ * for an unauthenticated root mint, the root hop's own host principal else the first (hop order)
+ * `value_binding` descendant carrying one; for an authenticated caller, only a `value_binding`
+ * descendant carrying one (never the root hop's own principal, which is the caller's tenant).
  */
-function unauthenticatedMintAuthority(receipt: ReceiptLike, root: HopLike, hopPrincipals: HopPrincipalMap | null | undefined): string | null {
+function mintedTargetAuthority(
+  receipt: ReceiptLike,
+  root: HopLike,
+  hopPrincipals: HopPrincipalMap | null | undefined,
+  sourcePrincipal: string | null,
+): string | null {
   const rootId = text(root.hopId)
-  if (!rootId || !hopPrincipals || typeof hopPrincipals !== 'object') return null
+  if (!rootId || !sourcePrincipal || !hopPrincipals || typeof hopPrincipals !== 'object') return null
   const principalOf = (id: string | null): string | null => (id ? text((hopPrincipals as Record<string, unknown>)[id]) : null)
   const lineage = valueBindingDescendants(receipt, rootId)
-  return principalOf(rootId) ?? receipt.hops.map(h => text(h?.hopId)).filter(id => id && lineage.has(id)).map(principalOf).find(Boolean) ?? null
+  const lineagePrincipal = receipt.hops.map(h => text(h?.hopId)).filter(id => id && lineage.has(id)).map(principalOf).find(Boolean) ?? null
+  return isUnauthenticatedActor(sourcePrincipal) ? (principalOf(rootId) ?? lineagePrincipal) : lineagePrincipal
 }
 
 /**
@@ -403,7 +420,7 @@ function inChainMintedIds(receipt: ReceiptLike, root: HopLike): Set<string> {
     const entity = text(hop?.entityId)?.toLowerCase()
     const parsed = parseRoute(hop?.target?.pathAndQuery, hop?.target?.method)
     if (!entity || !parsed || parsed.concrete.split('/').includes(entity)) continue
-    if (MUTATING_METHODS.has(parsed.method ?? '') || producedCapabilityKind(hop) !== null) out.add(entity)
+    if (MUTATING_METHODS.has(parsed.method ?? '') || hasProducedCapability(hop)) out.add(entity)
   }
   return out
 }
@@ -418,9 +435,33 @@ function scrubbedTargetAuthority(hop: HopLike, parsed: { route: string; concrete
   return scrubbed === parsed.route ? null : `path:${scrubbed}`
 }
 
+/** True when the hop minted any capability (including an opaque per-run `cap:*` handle). */
+function hasProducedCapability(hop: HopLike): boolean {
+  return Array.isArray(hop.producedCapabilities) && hop.producedCapabilities.some(c => Boolean(text(c)))
+}
+
+/** Normalize a semantic capability kind label, stripping per-run opaque `cap:*` handles. */
+function normalizeCapabilityKind(raw: unknown): string | null {
+  const val = text(raw)
+  if (!val) return null
+  const parts = val.split(',').map(p => p.trim()).filter(p => p.length > 0 && !OPAQUE_CAP_HANDLE_RE.test(p))
+  return parts.length > 0 ? [...new Set(parts)].sort().join(',') : null
+}
+
+/** Semantic capability kind labels produced by `hop`; per-run opaque `cap:*` handles are filtered out. */
 function producedCapabilityKind(hop: HopLike): string | null {
-  const caps = Array.isArray(hop.producedCapabilities) ? hop.producedCapabilities.map(text).filter((c): c is string => Boolean(c)) : []
+  const caps = Array.isArray(hop.producedCapabilities)
+    ? hop.producedCapabilities.map(text).filter((c): c is string => c !== null && !OPAQUE_CAP_HANDLE_RE.test(c))
+    : []
   return caps.length > 0 ? [...new Set(caps)].sort().join(',') : null
+}
+
+/** Normalize a `principal:<tenant>:<role>` authority token to its tenant scope `principal:<tenant>`; other tokens stay exact. */
+function canonicalMintAuthority(authority: string | null | undefined): string | null {
+  const raw = text(authority)
+  if (!raw) return null
+  const match = PRINCIPAL_TENANT_SCOPE_RE.exec(raw)
+  return match ? `principal:${match[1]!.toLowerCase()}` : raw
 }
 
 /** Reject generic shared auth/utility roots unless they carry concrete credential-lineage identity. */
@@ -439,7 +480,7 @@ function normalizeExplicitEdge(edge: RootViolationEdge, subject: DedupSubject): 
     boundaryClass: edge.boundaryClass,
     sourcePrincipal: text(edge.sourcePrincipal),
     targetAuthority: text(edge.targetAuthority),
-    acquiredCapabilityKind: text(edge.acquiredCapabilityKind),
+    acquiredCapabilityKind: normalizeCapabilityKind(edge.acquiredCapabilityKind),
     vulnFamily: canonicalVulnFamily(edge.vulnFamily),
     identityEvidenceKey: text(edge.identityEvidenceKey),
   })
@@ -465,9 +506,9 @@ export function extractRootViolationEdge(subject: RootMintSubject): RootViolatio
       rootStepRouteTemplate: parsed.route,
       boundaryClass: 'acquired_capability_lineage',
       sourcePrincipal,
-      // An unauthenticated root mint is anchored by the host-observed principal its credential resolved to.
+      // Anchor on scrubbed root target entity/path, else the host-observed principal the minted credential resolved to.
       targetAuthority: scrubbedTargetAuthority(hop, parsed, inChainMintedIds(receipt, hop))
-        ?? (isUnauthenticatedActor(sourcePrincipal) ? unauthenticatedMintAuthority(receipt, hop, subject.hopPrincipals) : null),
+        ?? mintedTargetAuthority(receipt, hop, subject.hopPrincipals, sourcePrincipal),
       acquiredCapabilityKind: producedCapabilityKind(hop),
       vulnFamily: canonicalVulnFamily(hop.proofReceipt?.vulnClass),
       identityEvidenceKey: null,
@@ -489,9 +530,28 @@ export const isAnchoredRootEdge = (edge: RootViolationEdge | null | undefined): 
 /**
  * Two root edges are the same root violation: strict D2=B root-hop origin, compatible root-hop family
  * (absent = wildcard), same boundary class + root route + method, and no conflicting identity anchors.
+ *
+ * On credential/session mint roots (`acquired_capability_lineage`, `cross_tenant_mint`) sharing the exact
+ * `(origin, method, rootStepRouteTemplate, boundaryClass)`:
+ *  - a credentialless caller (`'unauthenticated'`) is compatible with an authenticated caller when both edges
+ *    are host-anchored (calling a credentialless-capable broken mint route with or without a low-priv session
+ *    exercises the same root vulnerability); and
+ *  - `principal:<tenant>:<role>` target authorities compare by their `principal:<tenant>` tenant scope so
+ *    minting different roles inside the same target tenant collapses while distinct target tenants stay separate.
  */
 export function rootViolationEdgesEquivalent(a: RootViolationEdge, b: RootViolationEdge, policy: DedupPolicy): boolean {
   const compatible = (x: string | null | undefined, y: string | null | undefined): boolean => !text(x) || !text(y) || text(x) === text(y)
+  const isMint = MINT_BOUNDARY_CLASSES.has(a.boundaryClass)
+  const sourceCompatible = (): boolean => {
+    const sa = text(a.sourcePrincipal), sb = text(b.sourcePrincipal)
+    if (!sa || !sb || sa === sb) return true
+    return isMint && (isUnauthenticatedActor(sa) || isUnauthenticatedActor(sb)) && isAnchoredRootEdge(a) && isAnchoredRootEdge(b)
+  }
+  const targetCompatible = (): boolean => {
+    const ta = isMint ? canonicalMintAuthority(a.targetAuthority) : text(a.targetAuthority)
+    const tb = isMint ? canonicalMintAuthority(b.targetAuthority) : text(b.targetAuthority)
+    return !ta || !tb || ta === tb
+  }
   const ma = methodToken(a.rootStepMethod)
   const mb = methodToken(b.rootStepMethod)
   return policy.origin.equivalent(a.origin, b.origin)
@@ -499,9 +559,9 @@ export function rootViolationEdgesEquivalent(a: RootViolationEdge, b: RootViolat
     && a.boundaryClass === b.boundaryClass
     && (!ma || !mb || ma === mb)
     && normalizeEndpointTemplate(a.rootStepRouteTemplate) === normalizeEndpointTemplate(b.rootStepRouteTemplate)
-    && compatible(a.sourcePrincipal, b.sourcePrincipal)
-    && compatible(a.targetAuthority, b.targetAuthority)
-    && compatible(a.acquiredCapabilityKind, b.acquiredCapabilityKind)
+    && sourceCompatible()
+    && targetCompatible()
+    && compatible(normalizeCapabilityKind(a.acquiredCapabilityKind), normalizeCapabilityKind(b.acquiredCapabilityKind))
     && compatible(a.identityEvidenceKey, b.identityEvidenceKey)
 }
 
@@ -541,8 +601,9 @@ export function rootViolationQuotientMatches(a: DedupSubject, b: DedupSubject, p
 export function rootViolationEdgeKey(edge: RootViolationEdge | null | undefined): string | null {
   if (!isAnchoredRootEdge(edge)) return null
   const part = (v: string | null | undefined): string => (text(v) ?? '*').toLowerCase().replace(/[\s|]+/g, '_')
+  const target = MINT_BOUNDARY_CLASSES.has(edge.boundaryClass) ? canonicalMintAuthority(edge.targetAuthority) : edge.targetAuthority
   return ['rve', part(normalizeOrigin(edge.origin)), part(methodToken(edge.rootStepMethod)), part(normalizeEndpointTemplate(edge.rootStepRouteTemplate)),
-    part(edge.boundaryClass), part(edge.targetAuthority), part(edge.sourcePrincipal), part(edge.identityEvidenceKey)].join('|')
+    part(edge.boundaryClass), part(target), part(edge.sourcePrincipal), part(edge.identityEvidenceKey)].join('|')
 }
 
 function terminalOf(subject: DedupSubject): { origin: string; method: string | null; route: string } {

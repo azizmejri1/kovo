@@ -264,8 +264,12 @@ test('1c: isAnchoredRootEdge safety invariant for the unauthenticated source mar
   assert.equal(isAnchoredRootEdge({ ...base, targetAuthority: 'path:/v1/workspaces/ws_1' }), true)
   assert.equal(isAnchoredRootEdge({ ...base, identityEvidenceKey: 'jwt:kid-1' }), true)
   assert.equal(isAnchoredRootEdge({ ...base, sourcePrincipal: 'alice' }), true, 'a host persona still anchors')
-  assert.equal(rootViolationEdgesEquivalent({ ...base, targetAuthority: 'principal:org_a:admin' }, { ...base, sourcePrincipal: 'alice', targetAuthority: 'principal:org_a:admin' }, DEFAULT_DEDUP_POLICY), false,
-    'unauthenticated and authenticated roots are different principals')
+  assert.equal(rootViolationEdgesEquivalent({ ...base, targetAuthority: 'principal:org_a:admin' }, { ...base, sourcePrincipal: 'alice', targetAuthority: 'principal:org_a:admin' }, DEFAULT_DEDUP_POLICY), true,
+    'unauthenticated and authenticated callers hitting the exact same broken mint route for the same tenant share one root')
+  assert.equal(rootViolationEdgesEquivalent({ ...base, targetAuthority: 'principal:org_a:admin' }, { ...base, sourcePrincipal: 'alice', targetAuthority: 'principal:org_b:admin' }, DEFAULT_DEDUP_POLICY), false,
+    'distinct target tenants stay separate even on the same mint route')
+  assert.equal(rootViolationEdgesEquivalent({ ...base, boundaryClass: 'authz_boundary', targetAuthority: 'principal:org_a:admin' }, { ...base, boundaryClass: 'authz_boundary', sourcePrincipal: 'alice', targetAuthority: 'principal:org_a:admin' }, DEFAULT_DEDUP_POLICY), false,
+    'non-mint boundaries keep unauthenticated and authenticated principals distinct')
 })
 
 test('1c: withCallerDenials records unauthenticated denials and host hop principals from signed records only', () => {
