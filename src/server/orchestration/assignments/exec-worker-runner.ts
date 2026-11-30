@@ -6,13 +6,7 @@ import { maxInlineVerifyRetries, type CheckCoverage, type CodeLocation } from '.
 import { declarativeReplaySpecSchema, replaySpecOrigins, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
 import { ActiveClock, getRunClock, registerAssignmentClock, type DeadlineTimerHandle } from '../scope/active-clock.ts'
 import { createCheckpointOnlySessionGuard } from '../../runtime/agent/agent-prompts.ts'
-import {
-  KOVO_VERIFY_TS_ONLY_ERROR, createBoardTools, filterHandlersForSpecialist, injectBoardTurnInstructions,
-  listSkills, loadSkill, parseNegativeEdgeGapReason, resolveSpecialistProfile, routeStepToSpecialist,
-  runAgentSession, selectPreInjectionSkills, summarizeKovoVerifyOutcome, workerInvestigationPrompt,
-  type AgentSessionHandle, type GapValidationEvent, type KovoVerifyArgs, type KovoVerifyRuntime,
-  type ProofObligationEvent, type WorkerToolHandlers,
-} from '../../runtime/agent/agent-session.ts'
+import { KOVO_VERIFY_TS_ONLY_ERROR, createBoardTools, filterHandlersForSpecialist, injectBoardTurnInstructions, listSkills, loadSkill, parseNegativeEdgeGapReason, resolveSpecialistProfile, routeStepToSpecialist, runAgentSession, selectPreInjectionSkills, summarizeKovoVerifyOutcome, workerInvestigationPrompt, type AgentSessionHandle, type GapValidationEvent, type KovoVerifyArgs, type KovoVerifyRuntime, type ProofObligationEvent, type WorkerToolHandlers } from '../../runtime/agent/agent-session.ts'
 import { detectKovoVerifyScriptAliases, recordKovoVerifyAliasUsage, type KovoVerifyAliasKey } from '../../verify/script/verify-runner.ts'
 import type { AgentTrace } from '../../runtime/agent/agent-trace.ts'
 import { BrokerDenied, type BrokerExchangeResult, type Grant } from '../../boundary/transport/broker.ts'
@@ -20,23 +14,13 @@ import { AssignmentProofHandoffState, DERIVED_CAPABILITY_HANDLE_RE, isActiveProo
 import type { CompositeProofReceipt, CompositeReceiptVerification, HostSignedTranscript } from '../../composite-receipt.ts'
 import { extractCoverageEvidenceMetadata } from '../../coverage-category.ts'
 import { queryCves } from '../../cve-broker.ts'
+import { classifyPersonaPrivilege } from './assignment-brief.ts'
 import { DerivedCapabilityVault, vaultScrubDescriptors } from '../../boundary/custody/derived.ts'
 import { createEgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 import { createProviderLlmCall, evaluateSubmissionDedupe, extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import type { ExecBoardManager } from '../frontier/exec-board.ts'
-import {
-  ProviderNoTokenWatchdog, createAutoDisposedRunState, type RunOrchestrationStateStore,
-  buildBolaTestQueue, classifyWorkerErrorToStepStatus, collectAllPages, compactText, computeDynamicStepBudget,
-  evaluateTransientProviderRetry, extractAssignedTargetRoutes, hardChainStepsCeiling,
-  isMultiHopChainStep, isRetryableChainStepStatus, mapSessionStatusToStepStatus,
-  percentile, providerStallAbortMs, reinvestigationKey, resolveWorkerSettlementMs,
-  selectAssignmentBolaQueueItems, shouldRetryStalledAssignment, type AssignmentBudget,
-} from './exec-dispatch.ts'
-import {
-  ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder,
-  findFindingRow, llmRunHooks, retryLimitExceededFeedback,
-  type ExecActiveJob, type ExecCoreServices,
-} from '../exec-exchange.ts'
+import { ProviderNoTokenWatchdog, createAutoDisposedRunState, type RunOrchestrationStateStore, buildBolaTestQueue, classifyWorkerErrorToStepStatus, collectAllPages, compactText, computeDynamicStepBudget, evaluateTransientProviderRetry, extractAssignedTargetRoutes, hardChainStepsCeiling, isMultiHopChainStep, isRetryableChainStepStatus, mapSessionStatusToStepStatus, percentile, providerStallAbortMs, reinvestigationKey, resolveWorkerSettlementMs, selectAssignmentBolaQueueItems, shouldRetryStalledAssignment, type AssignmentBudget } from './exec-dispatch.ts'
+import { ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder, findFindingRow, llmRunHooks, retryLimitExceededFeedback, type ExecActiveJob, type ExecCoreServices } from '../exec-exchange.ts'
 import { DETERMINISTIC_PARAM_HINT_RE } from './exec-floor-lane.ts'
 import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'; import { applyCompositeRejectionRepairHint, preflightSealOnlyKovoVerifyScript, structuredPersonasFromGrant } from '../planner/greybox-multihop.ts'
 import { FindingsRepository } from '../../storage/repos/findings.ts'
@@ -96,6 +80,22 @@ function scrubCorpusValue(value: unknown, secrets: readonly NamedSecret[], depth
 }
 
 /** Opt-in (`KOVO_CAPTURE_VERIFY_CORPUS_DIR`) sanitized CompositeProofReceipt + HostSignedTranscript corpus writer. */
+const GENERIC_SINGLE_TENANT_AC_CLASS_RE = /^(?:broken_access_control|access_control|bola|idor|bfla|authorization_bypass|authz_bypass|auth_bypass|missing_authorization|insecure_direct_object_reference)$/, ELEVATED_MEMBERSHIP_ROLE_RE = /\b(?:admin|owner|superadmin|root|org_admin|billing_admin|workspace_admin|maintainer|manager|operator)\b/i
+/**
+ * R4-H-6: actionable worker repair hint (never relaxes the verifier) when `kovo_verify` rejects a composite at
+ * attacker provenance because a mixed dual-tenant persona is a forbidden shortcut under a generic single-tenant
+ * access-control class. No-op on confirmed proofs, other stages/reasons, cross-/dual-tenant classes, or non-dual personas.
+ */
+export function applyDualTenantClassRepairHint<T extends { detail?: unknown; usageHint?: unknown }>(outcome: T, personas: Grant['personas'] | undefined,
+  composite: { receipt: { terminalVulnClass: string }; verification: { confirmed: boolean; failedStage?: string; reason: string } } | null | undefined): T {
+  const v = composite?.verification, cls = (composite?.receipt.terminalVulnClass ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_')
+  if (!v || v.confirmed || v.failedStage !== 'attacker_provenance' || !/forbidden/i.test(v.reason) || !GENERIC_SINGLE_TENANT_AC_CLASS_RE.test(cls)) return outcome
+  const dual = [...(personas?.entries() ?? [])].find(([h, p]) => v.reason.includes(`"${h}"`) && classifyPersonaPrivilege(h, p.roleLabel).tier === 'multi_tenant' && ((rs: string[]) => rs.some(r => ELEVATED_MEMBERSHIP_ROLE_RE.test(r)) && rs.some(r => !ELEVATED_MEMBERSHIP_ROLE_RE.test(r)))((/memberships=([^\]);]+)/i.exec(p.roleLabel ?? '')?.[1] ?? '').split(',').map(m => m.split(':')[0]!.trim()).filter(Boolean)))?.[0] // mixed dual: multi-tenant with an elevated AND a non-elevated membership
+  const hint = !dual ? '' : `Repair: mixed dual-tenant persona "${dual}" is a restricted shortcut persona under the generic single-tenant class "${cls}". `
+    + 'Either (i) classify the terminal impact accurately with a cross-tenant / dual-tenant class (e.g. dual_tenant_abac or cross_tenant_export) when proving a causal chain from its admin tenant into a non-admin tenant, or (ii) use a strictly single-tenant non-admin persona for generic BOLA/BAC checks.'
+  const add = (x: unknown): string => (typeof x === 'string' && x.trim() ? (x.includes(hint) ? x : `${x.trim()} ${hint}`) : hint)
+  return hint ? { ...outcome, detail: add(outcome.detail), usageHint: add(outcome.usageHint) } : outcome
+}
 export function captureVerifyCorpusRecord(params: {
   captureDir?: string
   app: string
@@ -2510,9 +2510,9 @@ export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
               proofHandoff.recordNearMiss({ script, rejectedBy: proof.verdict.rejectedBy, failedStage: proof.compositeReceipt?.verification.failedStage ?? null, missingEvidence: proof.verdict.missingEvidence, transcript: proof.verdict.transcriptSummary, ...(proof.compositeReceipt && !proof.compositeReceipt.verification.confirmed ? { reason: proof.compositeReceipt.verification.reason } : {}) })
               const negEdge = extractVerifiedNegativeEdge({ result: proof as unknown as Record<string, unknown>, transcriptRecords: proof.transcriptRecords, script, defaultOrigin: [...approved][0] ?? '', fallbackCategory: step.category })
               if (negEdge) this.recordNegativeEdgeCoverage(curRun.id, { ...negEdge, assignmentId: job.assignment.id })
-              const summarized = applyCompositeRejectionRepairHint(checkpointOnlyGuard.summarizeOutcome({
+              const summarized = applyDualTenantClassRepairHint(applyCompositeRejectionRepairHint(checkpointOnlyGuard.summarizeOutcome({
                 verdict: proof.verdict, sealedCapabilities: ledgerSync.sealedCapabilities, verifiedHops: ledgerSync.verifiedHops, ...(compositeReceipt ? { compositeReceipt } : {}),
-              }), proof.verdict.rejectedBy, proof.compositeReceipt?.verification.rejectedBy)
+              }), proof.verdict.rejectedBy, proof.compositeReceipt?.verification.rejectedBy), grant.personas, proof.compositeReceipt)
               return proof.compositeReceipt?.verification.rejectedBy ? { ...summarized, compositeRejectedBy: proof.compositeReceipt.verification.rejectedBy, ...(negEdge ? { negativeEdgeRecorded: true } : {}) } : (negEdge ? { ...summarized, negativeEdgeRecorded: true } : summarized)
             }
             const persisted = proofHandoff.commitPersistence(() => this.host.persistAgentScriptProof({

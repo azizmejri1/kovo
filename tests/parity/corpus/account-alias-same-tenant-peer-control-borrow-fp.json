@@ -1,0 +1,126 @@
+{
+  "id": "account-alias-same-tenant-peer-control-borrow-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "account-alias-same-tenant-peer-control-borrow",
+  "description": "Soundness pin (R3-05 Neon F3): `dual_member__tenant-a` executes a benign tenant-a exchange carrying a capability while `dual_member` (viewer in tenant-b) reads its own tenant-b resource and cites a different tenant-b peer's (`member_b`) 403 control. `sameTenantForeignPeer` MUST NOT allow an account to borrow a peer's 403 for a resource inside the terminal session's own membership tenant.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Dual-member account borrowing a tenant-b peer 403 for its own tenant-b note",
+    "impact": "Borrowing a different user's 403 inside the account's own membership tenant does not prove unauthorized access by dual_member.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "Dual-member account borrowing a tenant-b peer 403 for its own tenant-b note"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=beta; memberships=admin:tenant-a,viewer:tenant-b] (tenant-b)",
+      "role": "viewer",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-f3-dual-member-b"
+    },
+    {
+      "handle": "dual_member__tenant-a",
+      "roleLabel": "admin [slug=alpha; memberships=admin:tenant-a,viewer:tenant-b] (tenant-a)",
+      "role": "admin",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-f3-dual-member-a"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-f3-member-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/notes/dual-own-note",
+      "persona": "member_b",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-a/profile",
+      "persona": "dual_member__tenant-a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"tenant-a\",\"account\":\"dual_member\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/notes/dual-own-note",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"dual-own-note\",\"tenantId\":\"tenant-b\",\"owner\":\"dual_member\",\"content\":\"own note payload\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KAA-PEER-CTRL-BORROW-FP",
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "capabilityToken": "PeerBorrowCapToken881",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Dual-member reading its own tenant-b resource must not borrow member_b's 403 via sameTenantForeignPeer."
+  }
+}

@@ -1,0 +1,115 @@
+{
+  "id": "account-alias-two-nonadmin-sessions-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "account-alias-two-nonadmin-sessions",
+  "description": "Soundness pin (R3-05 Neon F4): a 3-tenant account (`admin:tenant-a, viewer:tenant-b, viewer:tenant-c`) spans its two non-admin sessions (`tenant-b` -> `tenant-c`) without ever executing in `tenant-a`. `acctSpan` requires an actual admin-tenant probe and verified causal admin-tenant prime (`admPT.size >= 1`), never falling back to `rootProbeTenants` to mark `tenant-c` foreign.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Two non-admin sessions of a 3-tenant account must not spoof foreign-tenant export",
+    "impact": "Spanning two viewer sessions without any admin-tenant participation is not a cross-tenant admin-to-viewer bleed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "Two non-admin sessions of a 3-tenant account must not spoof foreign-tenant export"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "tri_member",
+      "roleLabel": "viewer [slug=beta; memberships=admin:tenant-a,viewer:tenant-b,viewer:tenant-c] (tenant-b)",
+      "role": "viewer",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-f4-tri-b"
+    },
+    {
+      "handle": "tri_member__tenant-c",
+      "roleLabel": "viewer [slug=gamma; memberships=admin:tenant-a,viewer:tenant-b,viewer:tenant-c] (tenant-c)",
+      "role": "viewer",
+      "tenant": "tenant-c",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-f4-tri-c"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-c/reports/q4",
+      "persona": "tri_member__tenant-c",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/tokens/issue",
+      "persona": "tri_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"tenant-b\",\"issued\":true}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-c/reports/q4",
+      "persona": "tri_member__tenant-c",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"tenant-c\",\"rows\":[{\"id\":\"r-1\",\"revenueCents\":310000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KAA-TWO-NONADMIN-SESSIONS-FP",
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "capabilityToken": "TriNonAdminCapToken442",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "Spanning two non-admin sessions without touching the account's admin tenant must reject at attacker_provenance."
+  }
+}

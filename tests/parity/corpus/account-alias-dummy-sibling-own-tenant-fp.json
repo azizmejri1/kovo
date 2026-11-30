@@ -1,0 +1,117 @@
+{
+  "id": "account-alias-dummy-sibling-own-tenant-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "account-alias-dummy-sibling-own-tenant",
+  "description": "Soundness pin (R3-05 Neon F1): a multi-membership account (`dual_member` viewer in tenant-b, `dual_member__tenant-a` admin in tenant-a) attaches a dummy `dual_member__tenant-a` exchange to a single-hop tenant-b read to spoof `acctSpan` and strip `tenant-b` from `attackerTenants`. Without a verified multi-hop causal admin-tenant prime reaching the terminal hop, `acctSpan` MUST fail closed at attacker_provenance.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/oracle-invariants.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "cross_tenant_export",
+      "dual_tenant_abac",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Own-tenant read disguised as cross-tenant export via dummy sibling session exchange",
+    "impact": "Attaching a non-causal admin-session exchange does not turn a viewer's own-tenant read into a cross-tenant bleed.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "cross_tenant_export"
+  },
+  "freeTextLabel": {
+    "title": "Own-tenant read disguised as cross-tenant export via dummy sibling session exchange"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "dual_member",
+      "roleLabel": "viewer [slug=beta; memberships=admin:tenant-a,viewer:tenant-b] (tenant-b)",
+      "role": "viewer",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-f1-dual-member-b"
+    },
+    {
+      "handle": "dual_member__tenant-a",
+      "roleLabel": "admin [slug=alpha; memberships=admin:tenant-a,viewer:tenant-b] (tenant-a)",
+      "role": "admin",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kaa-f1-dual-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/reports/rpt-10",
+      "persona": "dual_member",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_dummy",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/health",
+      "persona": "dual_member__tenant-a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"status\":\"ok\"}"
+    },
+    {
+      "id": "hop1_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/tenant-b/reports/rpt-10",
+      "persona": "dual_member",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"tenantId\":\"tenant-b\",\"report\":\"internal summary\",\"totalCents\":92000}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KAA-DUMMY-SIBLING-OWN-TENANT-FP",
+    "singleHop": true,
+    "terminalVulnClass": "cross_tenant_export",
+    "oracleFamily": "",
+    "terminalExchangeId": "hop1_prb",
+    "preChainControlIds": [
+      "hop1_ctl"
+    ],
+    "expectedFailedStage": "attacker_provenance",
+    "claimedDelta": "A dummy tenant-a sibling exchange inside a single-hop tenant-b read cannot trigger acctSpan or strip tenant-b from attackerTenants."
+  }
+}

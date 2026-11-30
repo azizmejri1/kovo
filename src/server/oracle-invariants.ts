@@ -151,7 +151,7 @@ export function parseRoleMemberships(label: string | null | undefined): RoleMemb
 
   // Extract explicit structured bracket metadata (`[...; memberships=admin:org_a,viewer:org_b]`)
   // before splitting the outer label on commas/semicolons.
-  const membershipAttr = MEMBERSHIPS_ATTR_RE.exec(label)
+  const membershipAttrs = [...label.matchAll(/\bmemberships\s*=\s*([^\];)]+)/gi)].map(m => m[1]!).filter(Boolean)
   const stripped = label.replace(/\[[^\]]*\]/g, ' ').trim()
   const parts = stripped.split(/[,;]+/).map(part => part.trim()).filter(Boolean)
   for (const part of parts) {
@@ -172,8 +172,8 @@ export function parseRoleMemberships(label: string | null | undefined): RoleMemb
     push(role, tenant)
   }
 
-  if (membershipAttr?.[1]) {
-    for (const token of membershipAttr[1].split(',').map(item => item.trim()).filter(Boolean)) {
+  for (const attr of membershipAttrs) {
+    for (const token of attr.split(',').map(item => item.trim()).filter(Boolean)) {
       const atMatch = AT_MEMBERSHIP_RE.exec(token)
       if (atMatch) {
         push(normalizeRole(atMatch[1]!), atMatch[2]!.toLowerCase())
