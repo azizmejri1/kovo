@@ -85,7 +85,7 @@ import {
   type Run,
   type Store,
 } from '../../store.ts'
-import { createAssignmentLedger, createAssignmentPipeline } from './index.ts'
+import { createAssignmentLedger, createAssignmentPipeline } from './index.ts'; import { capUnproductiveGreyBoxContinuations, escalateMintedCapabilityReadOnlyFindings, hasActiveSourceAuditContext, isClosedOrRefutedAuditFact } from '../planner/greybox-coverage.ts'
 
 /** Bounded probe breadth per lane. The cap is a request-budget decision, not a store-read limit. */
 export const DETERMINISTIC_PROBE_CAP = 150
@@ -4309,13 +4309,8 @@ const CODE_AUDIT_NON_DEFECT_SUBKINDS = new Set(['hop_checkpoint', 'chain_hop'])
  * security defect, authz asymmetry, trust-boundary leak, secret/token exposure, or multi-service
  * sink — even when recorded under a general fact kind rather than `code_audit_suspect`.
  */
-export function isPromotableCodeAuditFact(fact: {
-  kind: string
-  summary: string
-  data: unknown
-  tainted?: boolean
-}): boolean {
-  if (fact.tainted) return false
+export function isPromotableCodeAuditFact(fact: { kind: string; summary: string; data: unknown; tainted?: boolean }, options?: { sourceMounted?: boolean }): boolean {
+  if (fact.tainted || options?.sourceMounted === false || isClosedOrRefutedAuditFact(fact)) return false
   const kind = String(fact.kind)
   const data = (fact.data && typeof fact.data === 'object' ? fact.data : {}) as Record<string, unknown>
   if (data.source === 'deterministic_engine') return false
@@ -4566,9 +4561,8 @@ interface PlannedCodeAuditSuspect { item: NormalizedCodeAuditSuspect; title: str
  * converted once a step cites it as its primary dependency (sibling-lead mentions do not count), so
  * overflow suspects stay queued until promoted. Empty once the hard chain-step ceiling is reached.
  */
-function planCodeAuditSuspectConversion(
-  storage: Store, run: Run, suspects: readonly Fact[], hostTiers?: Record<string, HostTier>,
-): { planned: PlannedCodeAuditSuspect[]; normalized: NormalizedCodeAuditSuspect[]; totalSteps: number } {
+function planCodeAuditSuspectConversion(storage: Store, run: Run, suspects: readonly Fact[], hostTiers?: Record<string, HostTier>, options?: { sourceMounted?: boolean }): { planned: PlannedCodeAuditSuspect[]; normalized: NormalizedCodeAuditSuspect[]; totalSteps: number } {
+  if (options?.sourceMounted === false) return { planned: [], normalized: [], totalSteps: storage.listChainSteps(run.id, run.goalRevision).length }
   const approvedOrigins = new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin))
   const existingSteps = storage.listChainSteps(run.id, run.goalRevision)
   const existingTitles = new Set(existingSteps.map(s => s.title.trim().toLowerCase()))
@@ -4576,7 +4570,7 @@ function planCodeAuditSuspectConversion(
   const text = (value: unknown): string => (typeof value === 'string' && value.trim() ? value.trim() : '')
 
   const normalized: NormalizedCodeAuditSuspect[] = []
-  for (const fact of dedupePromotableCodeAuditFacts(suspects)) {
+  for (const fact of dedupePromotableCodeAuditFacts(suspects.filter(f => isPromotableCodeAuditFact(f, options)))) {
     const asset = !fact.tainted && approvedOrigins.has(fact.origin) ? run.candidates.find(c => c.origin === fact.origin && run.approved.includes(c.id)) : undefined
     if (!asset) continue
     const data = fact.data as Partial<CodeAuditSuspectData> & Record<string, unknown>
@@ -4626,20 +4620,26 @@ export function queueDeferredCodeAuditSuspects(storage: Store, run: Run, suspect
   return deferred
 }
 
-/** Durable deferred-suspect pool: every untainted explicit audit suspect plus carried Wave-1 overflow. */
-export function deferredCodeAuditSuspectPool(storage: Store, run: Pick<Run, 'id'>, carried: readonly Fact[] = []): Fact[] {
-  const explicit = collectAllPages((offset, limit) => storage.listFacts(run.id, { includeTainted: false, kind: 'code_audit_suspect', limit, offset })).filter(isPromotableCodeAuditFact)
-  return dedupePromotableCodeAuditFacts([...explicit, ...carried.filter(f => !explicit.some(e => e.id === f.id))])
+/** Durable deferred-suspect pool: every untainted open audit suspect plus carried Wave-1 overflow (white-box only). */
+export function deferredCodeAuditSuspectPool(storage: Store, run: Pick<Run, 'id' | 'projectId'>, carried: readonly Fact[] = [], options?: { sourceMounted?: boolean }): Fact[] {
+  if (!hasActiveSourceAuditContext(storage, run, options?.sourceMounted)) return []
+  const explicit = collectAllPages((offset, limit) => storage.listFacts(run.id, { includeTainted: false, kind: 'code_audit_suspect', limit, offset })).filter(f => isPromotableCodeAuditFact(f, { sourceMounted: true }))
+  return dedupePromotableCodeAuditFacts([...explicit, ...carried.filter(f => isPromotableCodeAuditFact(f, { sourceMounted: true }) && !explicit.some(e => e.id === f.id))])
 }
 
-/** Promote priority-ordered deferred suspects into chain steps as worker slots open (<= Wave-1 cap per tick). */
-export function promoteDeferredCodeAuditSuspects(storage: Store, run: Run, input: { activeAssignments: number; carried?: readonly Fact[]; configuredConcurrency?: number }): ChainStep[] {
+/** Promote deferred audit suspects in white-box; in grey-box, cap unproductive continuations & escalate read-only minted caps. */
+export function promoteDeferredCodeAuditSuspects(storage: Store, run: Run, input: { activeAssignments: number; carried?: readonly Fact[]; configuredConcurrency?: number; sourceMounted?: boolean; noLlm?: boolean; hasLlmProfile?: boolean }): ChainStep[] {
   const conc = input.configuredConcurrency ?? Math.max(1, Math.min(maxWorkerConcurrency, run.workerConcurrency || defaultWorkerConcurrency))
+  if (!hasActiveSourceAuditContext(storage, run, input.sourceMounted)) {
+    capUnproductiveGreyBoxContinuations(storage, run, { sourceMounted: false, noLlm: input.noLlm, hasLlmProfile: input.hasLlmProfile })
+    const gbSlots = Math.min(2, conc - input.activeAssignments - storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length)
+    return gbSlots > 0 ? escalateMintedCapabilityReadOnlyFindings(storage, run, { sourceMounted: false, noLlm: input.noLlm, hasLlmProfile: input.hasLlmProfile, maxSteps: gbSlots }) : []
+  }
   const freeSlots = Math.min(CODE_AUDIT_WAVE1_MAX_STEPS, conc - input.activeAssignments - storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length)
-  const pool = freeSlots > 0 ? deferredCodeAuditSuspectPool(storage, run, input.carried) : []
+  const pool = freeSlots > 0 ? deferredCodeAuditSuspectPool(storage, run, input.carried, { sourceMounted: true }) : []
   if (!pool.length) return []
   const hostTiers = computeHostTiers(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin), storage.latestThreatModel(run.id, run.goalRevision)?.entries)
-  const promoted = convertCodeAuditSuspectsToChainSteps(storage, run, pool, hostTiers, { maxSteps: freeSlots, promoteMultiHop: true })
+  const promoted = convertCodeAuditSuspectsToChainSteps(storage, run, pool, hostTiers, { maxSteps: freeSlots, promoteMultiHop: true, sourceMounted: true })
   if (promoted.length) storage.event(run.id, 'code_audit.deferred_promoted', `Promoted ${promoted.length} deferred audit suspect(s) into chain steps.`, { stepIds: promoted.map(s => s.id) })
   return promoted
 }
@@ -4652,9 +4652,9 @@ export function openChainHoldForRun(storage: Store, run: Run, opts: { maxDuratio
 }
 
 export function convertCodeAuditSuspectsToChainSteps(
-  storage: Store, run: Run, suspects: readonly Fact[], hostTiers?: Record<string, HostTier>, options: { maxSteps?: number; promoteMultiHop?: boolean } = {},
+  storage: Store, run: Run, suspects: readonly Fact[], hostTiers?: Record<string, HostTier>, options: { maxSteps?: number; promoteMultiHop?: boolean; sourceMounted?: boolean } = {},
 ): ChainStep[] {
-  const { planned, normalized, totalSteps: existingCount } = planCodeAuditSuspectConversion(storage, run, suspects, hostTiers)
+  const { planned, normalized, totalSteps: existingCount } = planCodeAuditSuspectConversion(storage, run, suspects, hostTiers, { sourceMounted: options.sourceMounted })
   const created: ChainStep[] = []
   let totalSteps = existingCount
   const maxSteps = options.maxSteps !== undefined ? Math.max(0, Math.floor(options.maxSteps)) : Number.POSITIVE_INFINITY

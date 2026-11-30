@@ -465,7 +465,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "798903c79dc64e44387a5a1bb2b6b3a46fb9a1bc30bf50317572c6a623bd331e"
+      "astFingerprint": "e7d4547dce29127fcec70d9c73c85f83c8452a157b11c0eaf6020204ad1290a3"
     },
     {
       "from": "src/server/exec-worker-runner.ts",
