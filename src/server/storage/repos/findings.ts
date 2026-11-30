@@ -12,111 +12,208 @@ import { lstatSync, rmdirSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm'
-import type {
-  BenchmarkFunnel,
-  CallerCompatibility,
-  CodeLocation,
-  DynamicRetestVerdict,
-  EndpointSource,
-  FailureTaxonomyBucket,
-  Finding,
-  InlineVerifyFeedback,
-  OwaspCategory,
-  ParamLocation,
-  PatchProposalStatus,
-  SecondOrderCanaryStatus,
-  VerificationTier,
-} from '../../../domain.ts'
+import type { BenchmarkFunnel, CallerCompatibility, CodeLocation, DynamicRetestVerdict, EndpointSource, FailureTaxonomyBucket, Finding, InlineVerifyFeedback, OwaspCategory, ParamLocation, PatchProposalStatus, SecondOrderCanaryStatus, VerificationTier } from '../../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../../replay-spec.ts'
-import { chainFindingDedupKey } from '../../../report-summary.ts'
+import { chainFindingDedupKey, type FindingProvenance, type FindingVerificationClass } from '../../../report-summary.ts'
 import { canonicalAliasOrigin, classifyCompositeChainOverlap, classifyRootViolationQuotientPair, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, matchesSameClassCompositeDuplicateRow, matchesSameTerminalCrossClassCompositeRow, mergeChainFindingWithCompositeUpgrade, originPolicyFromBrokerExchanges, sortChainDuplicateRows, type BrokerExchangeOriginLike, type CompositeChainDedupSignature, type OriginPolicy } from '../../core/dedup/composite-chain-dedup.ts'
 export { classifyCompositeChainOverlap, compositeChainOriginsEquivalent, compositeChainRichnessScore, extractCompositeChainDedupSignature, extractRowCompositeSignature, isGenericSharedAuthOrUtilityEndpoint, matchSubstantialUpstreamCompositeOverlap, sortChainDuplicateRows, type CompositeChainDedupSignature }
-import type { FindingProvenance, FindingVerificationClass } from '../../../report-summary.ts'
 import { isTerminalRunStatus } from '../../run-status.ts'
-import {
-  RECORD_COVERAGE_CONTRACT,
-  appendCoverageEvidenceMetadata,
-  categoryToOwaspCoverageCategory,
-  extractCoverageEvidenceMetadata,
-  mergeRouteCoverageStatuses,
-  normalizeOriginForCoverage,
-  normalizeRouteForCoverage,
-  validateRecordCoverageContractInput,
-} from '../../coverage-category.ts'
-import {
-  FindingCodec,
-  operatorSeverityOverrides,
-  operatorTriageStatuses,
-  type FindingQueryFilter,
-  type OperatorSeverityOverride,
-  type OperatorTriage,
-  type OperatorTriageStatus,
-  type RawFindingRow,
-  type RunFindingRollup,
-  type TriagedFinding,
-} from '../../core/dedup/finding-codec.ts'
+import { RECORD_COVERAGE_CONTRACT, appendCoverageEvidenceMetadata, categoryToOwaspCoverageCategory, extractCoverageEvidenceMetadata, mergeRouteCoverageStatuses, normalizeOriginForCoverage, normalizeRouteForCoverage, validateRecordCoverageContractInput } from '../../coverage-category.ts'
+import { FindingCodec, operatorSeverityOverrides, operatorTriageStatuses, type FindingQueryFilter, type OperatorSeverityOverride, type OperatorTriage, type OperatorTriageStatus, type RawFindingRow, type RunFindingRollup, type TriagedFinding } from '../../core/dedup/finding-codec.ts'
 import { computeFindingFingerprint, isOriginWideCwe, normalizeEndpointTemplate } from '../../core/dedup/finding-fingerprint.ts'
-import { redact, redactHeaders, redactJsonValue } from '../../redact.ts'
-import type { NamedSecret, SecretMatch } from '../../redact.ts'
-import {
-  RESOURCE_STATIC_ASSET_RE,
-  collectionPathFor,
-  extractResourceRefsFromExchange,
-  isOpaqueResourceId,
-  type ExtractedResourceRef,
-  type ResourceHarvestExchange,
-  type ResourceSampleRow,
-} from '../../resource-harvest.ts'
+import { redact, redactHeaders, redactJsonValue, type NamedSecret, type SecretMatch } from '../../redact.ts'
+import { RESOURCE_STATIC_ASSET_RE, collectionPathFor, extractResourceRefsFromExchange, isOpaqueResourceId, type ExtractedResourceRef, type ResourceHarvestExchange, type ResourceSampleRow } from '../../resource-harvest.ts'
 import * as tables from '../schema.ts'
-import {
-  DEFAULT_EXCHANGE_RETENTION_DAYS,
-  InvariantError,
-  artifactBucket,
-  artifactShardFile,
-  assertConfirmedVerificationClass,
-  boundedArtifactSize,
-  capUtf8Bytes,
-  clampInteger,
-  evidenceTitle,
-  normalizeFactKind,
-  proofColumns,
-  proofRecordOf,
-  replayVerdictConfirmsRuntime,
-  resolvePageLimit,
-  resolvePageOffset,
-  safeFileSize,
-  sanitizeSecretMatches,
-  tenantBlobFile,
-  verificationClassForFinding,
-  type AgentScriptProofRecord, type ApiDependencyRow, type Assignment, type BenchmarkRunRow,
-  type BrokerExchange, type ConfirmationBackingKind, type ConfirmationEvidence, type CoverageEntry,
-  type DbSession, type EndpointParamRow, type EndpointRow, type Fact, type FactKind,
-  type FindingProvenanceOptions,
-  type GraphEdge,
-  type LabTelemetryRow,
-  type PatchProposal,
-  type PruneExchangesOptions,
-  type PruneExchangesResult,
-  type PruneOptions,
-  type PruneResult,
-  type ReplaySpecRow,
-  type RetestRun,
-  type Run,
-  type SastRun,
-  type SecondOrderCanaryRow,
-  type StoreFootprint,
-  type SurfaceProbe,
-} from '../store-session.ts'
+import { DEFAULT_EXCHANGE_RETENTION_DAYS, InvariantError, artifactBucket, artifactShardFile, assertConfirmedVerificationClass, boundedArtifactSize, capUtf8Bytes, clampInteger, evidenceTitle, normalizeFactKind, proofColumns, proofRecordOf, replayVerdictConfirmsRuntime, resolvePageLimit, resolvePageOffset, safeFileSize, sanitizeSecretMatches, tenantBlobFile, verificationClassForFinding, type AgentScriptProofRecord, type ApiDependencyRow, type Assignment, type BenchmarkRunRow, type BrokerExchange, type ConfirmationBackingKind, type ConfirmationEvidence, type CoverageEntry, type DbSession, type EndpointParamRow, type EndpointRow, type Fact, type FactKind, type FindingProvenanceOptions, type GraphEdge, type LabTelemetryRow, type PatchProposal, type PruneExchangesOptions, type PruneExchangesResult, type PruneOptions, type PruneResult, type ReplaySpecRow, type RetestRun, type Run, type SastRun, type SecondOrderCanaryRow, type StoreFootprint, type SurfaceProbe } from '../store-session.ts'
 
-export {
-  operatorTriageStatuses,
-  operatorSeverityOverrides,
-  type OperatorTriageStatus,
-  type OperatorSeverityOverride,
-  type OperatorTriage,
-  type TriagedFinding,
-  type FindingQueryFilter,
-  type RunFindingRollup,
+export { operatorTriageStatuses, operatorSeverityOverrides, type OperatorTriageStatus, type OperatorSeverityOverride, type OperatorTriage, type TriagedFinding, type FindingQueryFilter, type RunFindingRollup }
+
+const MAX_SECONDARY_COMPOSITE_RECEIPTS = 8
+interface PreservedReadbackEndpoint { exchangeId: string; method: string; pathAndQuery: string; status?: number }
+interface SecondaryReceiptSource { finding: Finding; replaySpecId?: string | null }
+type SpecLookup = (specId: string) => { spec: unknown; proofReceipt?: unknown } | undefined
+type ExchangeLookup = (exchangeId: string) => { id: string; method: string; pathAndQuery: string; status: number } | undefined
+
+function isValidCompositeReceiptObj(raw: unknown): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== 'object') return false
+  const r = raw as { chainId?: unknown; hops?: unknown }
+  return typeof r.chainId === 'string' && r.chainId.trim().length > 0 && Array.isArray(r.hops) && r.hops.length >= 1
+}
+
+function normalizeReadbackPathForSecondary(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const t = raw.trim()
+  if (!t) return ''
+  if (/^https?:\/\//i.test(t)) { try { return new URL(t).pathname.trim() } catch { return '' } }
+  return t.split('#')[0]!.split('?')[0]!.trim()
+}
+
+function extractVerified2xxReadbacksForSecondary(
+  receipt: Record<string, unknown>,
+  ev: Record<string, unknown> | null | undefined,
+  specRow: { spec: unknown; proofReceipt?: unknown } | undefined,
+  lookupExchange: ExchangeLookup,
+): { readbacks: PreservedReadbackEndpoint[]; transcriptSummary: PreservedReadbackEndpoint[] } {
+  const rawIds = (receipt.terminalImpact as { postChainReadbackExchangeIds?: unknown } | undefined)?.postChainReadbackExchangeIds
+  const citedIds = [...new Set((Array.isArray(rawIds) ? rawIds : []).filter((id): id is string => typeof id === 'string' && id.trim().length > 0))]
+  if (!citedIds.length) return { readbacks: [], transcriptSummary: [] }
+  const resolved = new Map<string, PreservedReadbackEndpoint>()
+  const rejected = new Set<string>()
+  const indexItems = (items: unknown, requireExplicit2xx: boolean, ignoreProofStepIds = false): void => {
+    if (!Array.isArray(items)) return
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      const id = typeof rec.exchangeId === 'string' && rec.exchangeId.trim() ? rec.exchangeId.trim() : typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : ''
+      if (!id || (ignoreProofStepIds && /^proof_\d+$/i.test(id))) continue
+      const resp = rec.response && typeof rec.response === 'object' ? rec.response as Record<string, unknown> : null
+      const st = [rec.status, rec.statusCode, rec.expectedStatus, resp?.status, resp?.statusCode].find(v => typeof v === 'number' && Number.isFinite(v)) as number | undefined
+      if (st !== undefined ? (st < 200 || st >= 300) : requireExplicit2xx) { rejected.add(id); resolved.delete(id); continue }
+      const req = rec.request && typeof rec.request === 'object' ? rec.request as Record<string, unknown> : null
+      const method = typeof (rec.method ?? req?.method) === 'string' ? String(rec.method ?? req?.method).trim().toUpperCase() : ''
+      const path = normalizeReadbackPathForSecondary(rec.pathAndQuery ?? rec.path ?? rec.route ?? rec.url ?? req?.pathAndQuery ?? req?.path ?? req?.route ?? req?.url)
+      if (!method || !path) { rejected.add(id); resolved.delete(id); continue }
+      if (!rejected.has(id) && !resolved.has(id)) resolved.set(id, { exchangeId: id, method, pathAndQuery: path, ...(st !== undefined ? { status: st } : {}) })
+    }
+  }
+  const scan = (c: unknown, seen = new Set<object>()): void => {
+    if (!c || typeof c !== 'object' || seen.has(c)) return
+    seen.add(c)
+    const o = c as Record<string, unknown>
+    indexItems(o.steps, true, true)
+    indexItems(o.transcriptSummary, true)
+    indexItems(o.exchanges, true)
+    indexItems(o.postChainReadbackEndpoints, false)
+    for (const k of ['receipt', 'evidence', 'verification', 'compositeVerification']) scan(o[k], seen)
+  }
+  scan(ev); scan(specRow?.spec); scan(specRow?.proofReceipt)
+  const readbacks: PreservedReadbackEndpoint[] = []
+  const transcriptSummary: PreservedReadbackEndpoint[] = []
+  for (const id of citedIds) {
+    if (rejected.has(id)) continue
+    let hit = resolved.get(id)
+    if (!hit) {
+      const ex = lookupExchange(id)
+      if (ex) {
+        if (ex.status < 200 || ex.status >= 300) { rejected.add(id); continue }
+        const path = normalizeReadbackPathForSecondary(ex.pathAndQuery)
+        const method = ex.method.trim().toUpperCase()
+        if (method && path) hit = { exchangeId: id, method, pathAndQuery: path, status: ex.status }
+      }
+    }
+    if (hit) {
+      readbacks.push(hit)
+      if (typeof hit.status === 'number') transcriptSummary.push(hit)
+    }
+  }
+  return { readbacks, transcriptSummary }
+}
+
+function computeSecondaryReceiptKey(ev: Record<string, unknown> | null | undefined, receipt: Record<string, unknown>, readbacks: readonly PreservedReadbackEndpoint[]): string {
+  const sig = extractCompositeChainDedupSignature({ origin: null, evidence: { ...(ev ?? {}), compositeReceipt: receipt } })
+  const hops = receipt.hops as Array<Record<string, unknown>>
+  const hopKeyOf = (h: Record<string, unknown> | undefined): string => {
+    const t = h?.target && typeof h.target === 'object' ? h.target as Record<string, unknown> : null
+    const p = normalizeReadbackPathForSecondary(t?.pathAndQuery ?? t?.path ?? t?.url)
+    if (!p) return ''
+    const m = typeof t?.method === 'string' && t.method.trim() ? t.method.trim().toUpperCase() : '*'
+    return `${m} ${normalizeEndpointTemplate(p)}`
+  }
+  const termHopId = (receipt.terminalImpact as { terminalHopId?: unknown } | undefined)?.terminalHopId
+  const termHop = (typeof termHopId === 'string' ? hops.find(h => h?.hopId === termHopId) : undefined) ?? hops[hops.length - 1]
+  const termKey = sig?.terminalKey ?? hopKeyOf(termHop)
+  const hopKeys = sig && sig.nonGenericHopKeys.size > 0
+    ? [...sig.nonGenericHopKeys].sort().join(',')
+    : [...new Set(hops.map(hopKeyOf).filter(Boolean))].sort().join(',')
+  const baseSig = `${hops.length}|${termKey}|${hopKeys}`
+  const rawIds = (receipt.terminalImpact as { postChainReadbackExchangeIds?: unknown } | undefined)?.postChainReadbackExchangeIds
+  const rbKey = readbacks.length > 0
+    ? [...new Set(readbacks.map(r => `${r.method} ${normalizeEndpointTemplate(r.pathAndQuery)}`))].sort().join(',')
+    : [...new Set((Array.isArray(rawIds) ? rawIds : []).filter((id): id is string => typeof id === 'string' && id.trim().length > 0))].sort().join(',')
+  return rbKey ? `${baseSig}|rb:${rbKey}` : baseSig
+}
+
+function preserveSecondaryCompositeReceipts(
+  winner: Finding,
+  sources: readonly SecondaryReceiptSource[],
+  lookupSpec: SpecLookup,
+  lookupExchange: ExchangeLookup,
+): Finding {
+  if (winner.status !== 'confirmed') return winner
+  const winnerEv = (winner as Finding & { evidence?: Record<string, unknown> }).evidence
+  if (!winnerEv || typeof winnerEv !== 'object') return winner
+  const primarySpecId = winner.replaySpecId ?? null
+  const primarySpec = primarySpecId ? lookupSpec(primarySpecId) : undefined
+  const primaryReceipt = isValidCompositeReceiptObj(winnerEv.compositeReceipt) ? winnerEv.compositeReceipt : null
+  const primaryReadbacks = primaryReceipt ? extractVerified2xxReadbacksForSecondary(primaryReceipt, winnerEv, primarySpec, lookupExchange).readbacks : []
+  const primaryKey = primaryReceipt ? computeSecondaryReceiptKey(winnerEv, primaryReceipt, primaryReadbacks) : null
+  const seen = new Set<string>(primaryKey ? [primaryKey] : [])
+  const currentList = Array.isArray(winnerEv.secondaryCompositeReceipts) ? winnerEv.secondaryCompositeReceipts : []
+  const collected: Array<Record<string, unknown>> = []
+  let addedCount = 0
+  const ingestExisting = (list: unknown): void => {
+    if (!Array.isArray(list)) return
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      if (!isValidCompositeReceiptObj(rec.compositeReceipt)) continue
+      const ver = rec.compositeVerification as { confirmed?: unknown } | undefined
+      if (ver && typeof ver === 'object' && ver.confirmed === false) continue
+      const specId = typeof rec.replaySpecId === 'string' && rec.replaySpecId.trim() ? rec.replaySpecId.trim() : null
+      const rb = extractVerified2xxReadbacksForSecondary(rec.compositeReceipt, rec, specId ? lookupSpec(specId) : undefined, lookupExchange).readbacks
+      const key = computeSecondaryReceiptKey(rec, rec.compositeReceipt, rb)
+      if (seen.has(key)) continue
+      seen.add(key)
+      collected.push(typeof rec.chainSignature === 'string' && rec.chainSignature ? rec : { ...rec, chainSignature: key })
+    }
+  }
+  ingestExisting(currentList)
+  const initialCount = collected.length
+  for (const src of sources) {
+    if (src.finding.status !== 'confirmed') continue
+    const srcEv = (src.finding as Finding & { evidence?: Record<string, unknown> }).evidence
+    ingestExisting(srcEv?.secondaryCompositeReceipts)
+    const specId = src.replaySpecId ?? src.finding.replaySpecId ?? null
+    const specRow = specId ? lookupSpec(specId) : undefined
+    const receipt = isValidCompositeReceiptObj(srcEv?.compositeReceipt)
+      ? srcEv.compositeReceipt
+      : isValidCompositeReceiptObj((specRow?.proofReceipt as Record<string, unknown> | null)?.compositeReceipt)
+        ? (specRow!.proofReceipt as Record<string, unknown>).compositeReceipt as Record<string, unknown>
+        : isValidCompositeReceiptObj((specRow?.spec as Record<string, unknown> | null)?.compositeReceipt)
+          ? (specRow!.spec as Record<string, unknown>).compositeReceipt as Record<string, unknown>
+          : null
+    if (!receipt) continue
+    let ver: unknown = srcEv?.compositeVerification ?? srcEv?.verification
+    if (ver && typeof ver === 'object' && (ver as { confirmed?: unknown }).confirmed === false) continue
+    if (!ver && specRow) {
+      const sv = (specRow.proofReceipt as Record<string, unknown> | null)?.compositeVerification ?? (specRow.spec as Record<string, unknown> | null)?.compositeVerification
+      if (sv && typeof sv === 'object' && (sv as { confirmed?: unknown }).confirmed === true) ver = sv
+    }
+    const { readbacks, transcriptSummary } = extractVerified2xxReadbacksForSecondary(receipt, srcEv, specRow, lookupExchange)
+    const key = computeSecondaryReceiptKey(srcEv, receipt, readbacks)
+    if (seen.has(key)) continue
+    seen.add(key)
+    addedCount += 1
+    const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
+    collected.push({
+      chainSignature: key,
+      chainId: str(receipt.chainId),
+      hopCount: (receipt.hops as unknown[]).length,
+      compositeReceipt: receipt,
+      ...(ver ? { compositeVerification: ver } : {}),
+      ...(specId ? { replaySpecId: specId } : {}),
+      ...(readbacks.length ? { postChainReadbackEndpoints: readbacks } : {}),
+      ...(transcriptSummary.length ? { transcriptSummary } : {}),
+      ...(srcEv?.hopActors !== undefined ? { hopActors: srcEv.hopActors } : {}),
+      ...(str(srcEv?.terminalEndpoint) ? { terminalEndpoint: str(srcEv?.terminalEndpoint) } : {}),
+      ...(str(srcEv?.terminalOracleFamily) ? { terminalOracleFamily: str(srcEv?.terminalOracleFamily) } : {}),
+    })
+  }
+  if (addedCount === 0 && collected.length === initialCount && currentList.length === collected.length) return winner
+  const secondaryCompositeReceipts = collected
+    .sort((a, b) => ((Array.isArray(b.postChainReadbackEndpoints) && b.postChainReadbackEndpoints.length ? 1 : 0) - (Array.isArray(a.postChainReadbackEndpoints) && a.postChainReadbackEndpoints.length ? 1 : 0)) || (Number(b.hopCount ?? 0) - Number(a.hopCount ?? 0)) || String(a.chainSignature ?? '').localeCompare(String(b.chainSignature ?? '')))
+    .slice(0, MAX_SECONDARY_COMPOSITE_RECEIPTS)
+  return { ...winner, evidence: { ...winnerEv, secondaryCompositeReceipts } } as Finding
 }
 
 export interface TriageFindingInput {
@@ -1829,7 +1926,7 @@ export class FindingsRepository {
       const effectiveReplaySpecId = staysConfirmed && existing.replaySpecId
         ? existing.replaySpecId
         : (patch.replaySpecId ?? existing.replaySpecId)
-      const mergedFinding: Finding = {
+      const mergedFinding: Finding = this.preserveMergedSecondaryReceipts(run.id, {
         ...existing.finding,
         ...rawIncomingFinding,
         id: existing.id,
@@ -1845,7 +1942,7 @@ export class FindingsRepository {
         exchangeIds: [...new Set([...(existing.finding.exchangeIds ?? []), ...(patch.finding?.exchangeIds ?? [])])],
         chainFactIds: [...new Set([...(existing.finding.chainFactIds ?? []), ...(patch.finding?.chainFactIds ?? [])])],
         scopeRevision: Math.max(existing.finding.scopeRevision, currentScopeRevision),
-      }
+      }, [{ finding: existing.finding, replaySpecId: existing.replaySpecId }, { finding: { ...existing.finding, ...rawIncomingFinding } as Finding, replaySpecId: patch.replaySpecId ?? rawIncomingFinding.replaySpecId ?? null }])
 
       const cleanOrigins = [...new Set([
         ...existing.sourceOrigins,
@@ -2398,7 +2495,7 @@ export class FindingsRepository {
       }
 
       const rawStoredFinding: Finding = targetRow
-        ? mergeChainFindingWithCompositeUpgrade(targetRow.finding, incoming, originPolicy)
+        ? this.preserveMergedSecondaryReceipts(run.id, mergeChainFindingWithCompositeUpgrade(targetRow.finding, incoming, originPolicy), [{ finding: targetRow.finding, replaySpecId: targetRow.replaySpecId }, { finding: incoming, replaySpecId }, ...(redundantRow ? [{ finding: redundantRow.finding, replaySpecId: redundantRow.replaySpecId }] : [])])
         : incoming
       const targetIsConfirmed = Boolean(targetRow && targetRow.finding.status === 'confirmed')
       const preservesConfirmedIdentity = targetIsConfirmed && targetRow!.finding.status === rawStoredFinding.status
@@ -3230,177 +3327,60 @@ export class FindingsRepository {
       .orderBy(desc(tables.labTelemetry.createdAt)).all()
   }
 
-  insertBenchmarkRun(input: {
-    id?: string
-    suite: string
-    gitSha: string
-    modelRoutingConfig?: Record<string, unknown>
-    targetsTotal: number
-    confirmedCount: number
-    falsePositiveCount: number
-    funnelCounts: BenchmarkFunnel
-    failureTaxonomy: Record<FailureTaxonomyBucket, number>
-    totalCostUsd?: number
-    durationMs?: number
-  }): BenchmarkRunRow {
-    const cleanRouting = input.modelRoutingConfig
-      ? redactJsonValue(input.modelRoutingConfig)
-      : {}
-    const nonNegInt = (v: number | undefined) =>
-      typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0
-    const nonNegNum = (v: number | undefined) =>
-      typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0
+  private preserveMergedSecondaryReceipts(runId: string, winner: Finding, sources: readonly SecondaryReceiptSource[]): Finding {
+    const specCache = new Map<string, { spec: unknown; proofReceipt?: unknown } | undefined>()
+    const exCache = new Map<string, { id: string; method: string; pathAndQuery: string; status: number } | undefined>()
+    return preserveSecondaryCompositeReceipts(
+      winner,
+      sources,
+      specId => { if (!specCache.has(specId)) specCache.set(specId, this.session.db.select({ spec: tables.replaySpecs.spec, proofReceipt: tables.replaySpecs.proofReceipt }).from(tables.replaySpecs).where(and(eq(tables.replaySpecs.runId, runId), eq(tables.replaySpecs.id, specId))).get()); return specCache.get(specId) },
+      exId => { if (!exCache.has(exId)) exCache.set(exId, this.session.db.select({ id: tables.brokerExchanges.id, method: tables.brokerExchanges.method, pathAndQuery: tables.brokerExchanges.pathAndQuery, status: tables.brokerExchanges.status }).from(tables.brokerExchanges).where(and(eq(tables.brokerExchanges.runId, runId), eq(tables.brokerExchanges.id, exId))).get()); return exCache.get(exId) },
+    )
+  }
+
+  insertBenchmarkRun(input: { id?: string; suite: string; gitSha: string; modelRoutingConfig?: Record<string, unknown>; targetsTotal: number; confirmedCount: number; falsePositiveCount: number; funnelCounts: BenchmarkFunnel; failureTaxonomy: Record<FailureTaxonomyBucket, number>; totalCostUsd?: number; durationMs?: number }): BenchmarkRunRow {
+    const cleanRouting = input.modelRoutingConfig ? redactJsonValue(input.modelRoutingConfig) : {}
+    const nonNegInt = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0)
+    const nonNegNum = (v: number | undefined) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0)
     return this.session.db.insert(tables.benchmarkRuns).values({
-      id: input.id ?? randomUUID(),
-      suite: input.suite,
-      gitSha: input.gitSha,
-      modelRoutingConfig: cleanRouting,
-      targetsTotal: nonNegInt(input.targetsTotal),
-      confirmedCount: nonNegInt(input.confirmedCount),
-      falsePositiveCount: nonNegInt(input.falsePositiveCount),
-      funnelCounts: input.funnelCounts,
-      failureTaxonomy: input.failureTaxonomy,
-      totalCostUsd: nonNegNum(input.totalCostUsd),
-      durationMs: nonNegInt(input.durationMs),
-      createdAt: Date.now(),
+      id: input.id ?? randomUUID(), suite: input.suite, gitSha: input.gitSha, modelRoutingConfig: cleanRouting,
+      targetsTotal: nonNegInt(input.targetsTotal), confirmedCount: nonNegInt(input.confirmedCount), falsePositiveCount: nonNegInt(input.falsePositiveCount),
+      funnelCounts: input.funnelCounts, failureTaxonomy: input.failureTaxonomy, totalCostUsd: nonNegNum(input.totalCostUsd), durationMs: nonNegInt(input.durationMs), createdAt: Date.now(),
     }).returning().get()
   }
 
   listBenchmarkRuns(suite?: string, limit = 50): BenchmarkRunRow[] {
-    const capped = typeof limit === 'number' && Number.isFinite(limit)
-      ? Math.min(Math.max(1, Math.round(limit)), 500)
-      : 50
-    const query = suite
-      ? this.session.db.select().from(tables.benchmarkRuns).where(eq(tables.benchmarkRuns.suite, suite))
-      : this.session.db.select().from(tables.benchmarkRuns)
+    const capped = typeof limit === 'number' && Number.isFinite(limit) ? Math.min(Math.max(1, Math.round(limit)), 500) : 50
+    const query = suite ? this.session.db.select().from(tables.benchmarkRuns).where(eq(tables.benchmarkRuns.suite, suite)) : this.session.db.select().from(tables.benchmarkRuns)
     return query.orderBy(desc(tables.benchmarkRuns.createdAt)).limit(capped).all()
   }
 
   getLatestBenchmarkRun(suite: string): BenchmarkRunRow | null {
-    return this.session.db.select().from(tables.benchmarkRuns).where(eq(tables.benchmarkRuns.suite, suite))
-      .orderBy(desc(tables.benchmarkRuns.createdAt)).limit(1).get() ?? null
+    return this.session.db.select().from(tables.benchmarkRuns).where(eq(tables.benchmarkRuns.suite, suite)).orderBy(desc(tables.benchmarkRuns.createdAt)).limit(1).get() ?? null
   }
 
-  /**
-   * Persist or update a baseline or OOB-confirmed finding through the repository boundary.
-   * Enforces tenant isolation, confirmation-evidence invariants, `FindingCodec` promoted-column
-   * sync, and an explicit `run_id` predicate on every UPDATE.
-   */
-  upsertFindingRecord(input: {
-    runId: string
-    assetId: string
-    goalRevision: number
-    findingId: string
-    existingId?: string | null
-    checkId: string
-    caseId: string
-    findingKind: 'baseline_check' | 'multi_step_chain'
-    replaySpecId?: string | null
-    sourceOrigins: string[]
-    verificationTier: VerificationTier | null
-    provenance?: FindingProvenance
-    verificationClass: FindingVerificationClass
-    finding: Finding
-  }): TriagedFinding {
+  /** Persist or update a baseline or OOB-confirmed finding through the repository boundary. */
+  upsertFindingRecord(input: { runId: string; assetId: string; goalRevision: number; findingId: string; existingId?: string | null; checkId: string; caseId: string; findingKind: 'baseline_check' | 'multi_step_chain'; replaySpecId?: string | null; sourceOrigins: string[]; verificationTier: VerificationTier | null; provenance?: FindingProvenance; verificationClass: FindingVerificationClass; finding: Finding }): TriagedFinding {
     this.assertTenantRun(input.runId)
     return this.session.transaction(() => {
       const provenance = input.provenance ?? 'agent_only'
       const verificationClass = verificationClassForFinding(input.finding, input.verificationClass)
       assertConfirmedVerificationClass(input.finding.status, verificationClass)
       if (input.finding.status === 'confirmed') {
-        this.assertConfirmationEvidence(input.runId, {
-          findingId: input.findingId,
-          replaySpecId: input.replaySpecId ?? null,
-          verification: input.finding.verification,
-          findingKind: input.findingKind,
-          verificationTier: input.verificationTier,
-          provenance,
-          status: input.finding.status,
-        })
+        this.assertConfirmationEvidence(input.runId, { findingId: input.findingId, replaySpecId: input.replaySpecId ?? null, verification: input.finding.verification, findingKind: input.findingKind, verificationTier: input.verificationTier, provenance, status: input.finding.status })
       }
       if (input.existingId) {
-        const encoded = FindingCodec.toUpdateColumns({
-          finding: input.finding,
-          verificationTier: input.verificationTier,
-          verificationClass,
-        })
-        this.session.client.prepare(`
-          UPDATE findings
-          SET verification_tier = ?, verification_class = ?,
-              status = ?, severity = ?, cwe = ?, origin = ?, triage_status = ?,
-              finding = ?
-          WHERE run_id = ? AND id = ?
-        `).run(
-          encoded.verification_tier ?? null,
-          encoded.verification_class,
-          encoded.status,
-          encoded.severity,
-          encoded.cwe,
-          encoded.origin,
-          encoded.triage_status,
-          encoded.finding,
-          input.runId,
-          input.existingId,
-        )
+        const encoded = FindingCodec.toUpdateColumns({ finding: input.finding, verificationTier: input.verificationTier, verificationClass })
+        this.session.client.prepare('UPDATE findings SET verification_tier = ?, verification_class = ?, status = ?, severity = ?, cwe = ?, origin = ?, triage_status = ?, finding = ? WHERE run_id = ? AND id = ?')
+          .run(encoded.verification_tier ?? null, encoded.verification_class, encoded.status, encoded.severity, encoded.cwe, encoded.origin, encoded.triage_status, encoded.finding, input.runId, input.existingId)
         return encoded.canonical
       }
       const encoded = FindingCodec.toRow({
-        id: input.findingId,
-        runId: input.runId,
-        assetId: input.assetId,
-        goalRevision: input.goalRevision,
-        checkId: input.checkId,
-        caseId: input.caseId,
-        findingKind: input.findingKind,
-        replaySpecId: input.replaySpecId ?? null,
-        provenance,
-        parentFindingIds: null,
-        verificationClass,
-        sourceOrigins: input.sourceOrigins,
-        verificationTier: input.verificationTier,
-        fingerprintHash: null,
-        supersededByFindingId: null,
-        counterevidence: null,
-        confidenceRationale: null,
-        severityChangeConditions: null,
-        codeLocations: null,
-        finding: input.finding,
+        id: input.findingId, runId: input.runId, assetId: input.assetId, goalRevision: input.goalRevision, checkId: input.checkId, caseId: input.caseId, findingKind: input.findingKind, replaySpecId: input.replaySpecId ?? null,
+        provenance, parentFindingIds: null, verificationClass, sourceOrigins: input.sourceOrigins, verificationTier: input.verificationTier, fingerprintHash: null, supersededByFindingId: null, counterevidence: null, confidenceRationale: null, severityChangeConditions: null, codeLocations: null, finding: input.finding,
       })
-      this.session.client.prepare(`
-        INSERT INTO findings (
-          id, run_id, asset_id, goal_revision, check_id, case_id, finding_kind,
-          replay_spec_id, provenance, parent_finding_ids, verification_class,
-          source_origins, verification_tier, fingerprint_hash, superseded_by_finding_id,
-          counterevidence, confidence_rationale, severity_change_conditions, code_locations,
-          status, severity, cwe, origin, triage_status, finding
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        encoded.id,
-        encoded.run_id,
-        encoded.asset_id,
-        encoded.goal_revision,
-        encoded.check_id,
-        encoded.case_id,
-        encoded.finding_kind,
-        encoded.replay_spec_id,
-        encoded.provenance,
-        encoded.parent_finding_ids,
-        encoded.verification_class,
-        encoded.source_origins,
-        encoded.verification_tier,
-        encoded.fingerprint_hash,
-        encoded.superseded_by_finding_id,
-        encoded.counterevidence,
-        encoded.confidence_rationale,
-        encoded.severity_change_conditions,
-        encoded.code_locations,
-        encoded.status,
-        encoded.severity,
-        encoded.cwe,
-        encoded.origin,
-        encoded.triage_status,
-        encoded.finding,
-      )
+      this.session.client.prepare('INSERT INTO findings (id, run_id, asset_id, goal_revision, check_id, case_id, finding_kind, replay_spec_id, provenance, parent_finding_ids, verification_class, source_origins, verification_tier, fingerprint_hash, superseded_by_finding_id, counterevidence, confidence_rationale, severity_change_conditions, code_locations, status, severity, cwe, origin, triage_status, finding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(encoded.id, encoded.run_id, encoded.asset_id, encoded.goal_revision, encoded.check_id, encoded.case_id, encoded.finding_kind, encoded.replay_spec_id, encoded.provenance, encoded.parent_finding_ids, encoded.verification_class, encoded.source_origins, encoded.verification_tier, encoded.fingerprint_hash, encoded.superseded_by_finding_id, encoded.counterevidence, encoded.confidence_rationale, encoded.severity_change_conditions, encoded.code_locations, encoded.status, encoded.severity, encoded.cwe, encoded.origin, encoded.triage_status, encoded.finding)
       return encoded.canonical
     }, { behavior: 'immediate' })
   }

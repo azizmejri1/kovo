@@ -1892,7 +1892,9 @@ export function extractCompositeReceipts(input: {
     }
   }
   const replaySpecsByFindingId = new Map<string, Array<{ id: string; findingId: string | null; spec: unknown; proofReceipt?: unknown }>>()
+  const replaySpecsById = new Map<string, { id: string; findingId: string | null; spec: unknown; proofReceipt?: unknown }>()
   for (const row of input.replaySpecs) {
+    if (row.id) replaySpecsById.set(row.id, row)
     if (!row.findingId) continue
     const list = replaySpecsByFindingId.get(row.findingId) ?? []
     list.push(row)
@@ -2106,6 +2108,7 @@ export function extractCompositeReceipts(input: {
     findingId: string | undefined,
     raw: unknown,
     owningSpec?: unknown,
+    linkedSpecId?: string,
   ): SubmittedPostChainReadbackEndpoint[] => {
     const ti = candidate.terminalImpact as {
       postChainReadbackExchangeIds?: unknown
@@ -2120,6 +2123,13 @@ export function extractCompositeReceipts(input: {
     const seenContainers = new Set<object>()
     collectExplicitSources(raw, idx, seenContainers)
     if (owningSpec && owningSpec !== raw) collectExplicitSources(owningSpec, idx, seenContainers)
+    const linkedSpecRow = linkedSpecId ? replaySpecsById.get(linkedSpecId) : undefined
+    if (linkedSpecRow) {
+      collectExplicitSources(linkedSpecRow.spec, idx, seenContainers)
+      if (linkedSpecRow.proofReceipt !== undefined && linkedSpecRow.proofReceipt !== null) {
+        collectExplicitSources(linkedSpecRow.proofReceipt, idx, seenContainers)
+      }
+    }
     const findingSpecs = findingId ? (replaySpecsByFindingId.get(findingId) ?? []) : []
     for (const row of findingSpecs) {
       collectExplicitSources(row.spec, idx, seenContainers)
@@ -2167,10 +2177,11 @@ export function extractCompositeReceipts(input: {
           candidateSpecs.push(s as Record<string, unknown>)
         }
       }
+      addSpec(linkedSpecRow?.spec)
       addSpec(owningSpec)
       addSpec(raw)
       for (const row of findingSpecs) addSpec(row.spec)
-      endpoints.push(...resolvePositionalStepsReadbacks(candidate, unresolvedDistinctIds, candidateSpecs, owningSpec ?? raw))
+      endpoints.push(...resolvePositionalStepsReadbacks(candidate, unresolvedDistinctIds, candidateSpecs, linkedSpecRow?.spec ?? owningSpec ?? raw))
     }
 
     return endpoints
@@ -2183,15 +2194,43 @@ export function extractCompositeReceipts(input: {
       + (item.verification?.terminalEndpoint ? 1 : 0)
   }
 
+  const mergeCitedReadbacks = (
+    target: SubmittedCompositeProof,
+    extra: readonly SubmittedPostChainReadbackEndpoint[] | undefined,
+  ): SubmittedCompositeProof => {
+    if (!extra?.length) return target
+    const rawCited = (target.receipt?.terminalImpact as { postChainReadbackExchangeIds?: unknown } | undefined)?.postChainReadbackExchangeIds
+    const citedSet = new Set(Array.isArray(rawCited) ? rawCited.filter((id): id is string => typeof id === 'string' && id.trim().length > 0) : [])
+    if (!citedSet.size) return target
+    const existing = target.postChainReadbackEndpoints ?? []
+    const haveIds = new Set(existing.map(ep => ep.exchangeId))
+    const added = extra.filter(ep => citedSet.has(ep.exchangeId) && !haveIds.has(ep.exchangeId))
+    return added.length ? { ...target, postChainReadbackEndpoints: [...existing, ...added] } : target
+  }
+
   // `secondary`: a distinct confirmed receipt preserved on a surviving finding (`evidence.secondaryCompositeReceipts[]`) —
   // only confirmed entries count, and they never overwrite an already-indexed (primary) receipt for the same chain.
-  const inspectRecord = (findingId: string | undefined, raw: unknown, secondary = false, owningSpec?: unknown): void => {
+  const inspectRecord = (
+    findingId: string | undefined,
+    raw: unknown,
+    secondary = false,
+    owningSpec?: unknown,
+    fallbackReplaySpecId?: string,
+  ): void => {
     if (findingId && skippedFindingIds.has(findingId)) return
     if (!raw || typeof raw !== 'object') return
     const obj = raw as Record<string, unknown>
     const candidate = (obj.compositeReceipt ?? obj.compositeProofReceipt ?? (secondary ? null : obj)) as Record<string, unknown> | null
     if (!candidate || typeof candidate !== 'object') return
-    const verification = (obj.compositeVerification ?? obj.verification) as Partial<CompositeReceiptVerification> | undefined
+    const linkedSpecId = typeof obj.replaySpecId === 'string' && obj.replaySpecId.trim()
+      ? obj.replaySpecId.trim()
+      : fallbackReplaySpecId
+    const linkedSpecRow = linkedSpecId ? replaySpecsById.get(linkedSpecId) : undefined
+    const specVerification = linkedSpecRow
+      ? (((linkedSpecRow.proofReceipt as Record<string, unknown> | null)?.compositeVerification
+        ?? (linkedSpecRow.spec as Record<string, unknown> | null)?.compositeVerification) as Partial<CompositeReceiptVerification> | undefined)
+      : undefined
+    const verification = (obj.compositeVerification ?? obj.verification ?? specVerification) as Partial<CompositeReceiptVerification> | undefined
     if (secondary && verification?.confirmed !== true) return
     if (
       typeof candidate.chainId === 'string'
@@ -2200,7 +2239,7 @@ export function extractCompositeReceipts(input: {
       && candidate.hops.length >= 1
     ) {
       const replayMode = candidate.replayMode === 'one_shot_transcript' ? 'one_shot_transcript' : 'fresh_clean_replay'
-      const postChainReadbackEndpoints = readbackEndpointsOf(candidate, findingId, raw, owningSpec)
+      const postChainReadbackEndpoints = readbackEndpointsOf(candidate, findingId, raw, owningSpec ?? linkedSpecRow?.spec, linkedSpecId)
       const confirmed = verification ? Boolean(verification.confirmed) : false
       const attackerProvenanceValid = verification
         ? verification.failedStage !== 'attacker_provenance'
@@ -2222,7 +2261,9 @@ export function extractCompositeReceipts(input: {
       const existingIdx = indexByKey.get(key)
       if (existingIdx !== undefined) {
         if (!secondary && candidateScore(entry) > candidateScore(out[existingIdx]!)) {
-          out[existingIdx] = entry
+          out[existingIdx] = mergeCitedReadbacks(entry, out[existingIdx]!.postChainReadbackEndpoints)
+        } else if (entry.postChainReadbackEndpoints?.length) {
+          out[existingIdx] = mergeCitedReadbacks(out[existingIdx]!, entry.postChainReadbackEndpoints)
         }
         return
       }
@@ -2234,15 +2275,15 @@ export function extractCompositeReceipts(input: {
   for (const row of input.replaySpecs) {
     const findingId = row.findingId ?? undefined
     if (findingId && skippedFindingIds.has(findingId)) continue
-    inspectRecord(findingId, row.spec, false, row.spec)
+    inspectRecord(findingId, row.spec, false, row.spec, row.id)
     if (row.proofReceipt !== undefined && row.proofReceipt !== null) {
-      inspectRecord(findingId, row.proofReceipt, false, row.spec)
+      inspectRecord(findingId, row.proofReceipt, false, row.spec, row.id)
     }
   }
   for (const finding of input.findings) {
     if (finding.id && skippedFindingIds.has(finding.id)) continue
     const evidence = (finding as unknown as { evidence?: unknown }).evidence
-    inspectRecord(finding.id, evidence)
+    inspectRecord(finding.id, evidence, false, undefined, finding.replaySpecId ?? undefined)
     const secondaries = evidence && typeof evidence === 'object' ? (evidence as { secondaryCompositeReceipts?: unknown }).secondaryCompositeReceipts : undefined
     for (const secondary of Array.isArray(secondaries) ? secondaries : []) inspectRecord(finding.id, secondary, true)
   }
