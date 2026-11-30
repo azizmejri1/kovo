@@ -11,32 +11,23 @@ import {
 export { DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN, DEFAULT_MAX_SEAL_ATTEMPTS, DEFAULT_MAX_SEALS_PER_ENDPOINT, DEFAULT_MAX_SEALS_PER_RUN, DEFAULT_MAX_VAULT_ENTRIES }
 
 export type DerivedCapabilityHandle = `cap:hop_${string}:${string}`
-export type DerivedSecretKind =
-  | 'bearer_token' | 'api_token' | 'cookie' | 'signed_url' | 'oidc_assertion'
-  | 'signing_salt' | 'hmac_key' | 'jwt' | 'header_secret' | 'generic_secret'
-export type DerivedCustodyErrorCode =
-  | 'INVALID_HANDLE' | 'UNKNOWN_HANDLE' | 'EXPIRED_HANDLE' | 'RUN_MISMATCH'
-  | 'ORIGIN_NOT_ALLOWED' | 'INVALID_INPUT' | 'UNSAFE_HEADER' | 'PERSISTENCE_ERROR'
-  | 'CAPACITY_EXCEEDED' | 'MONOTONIC_VIOLATION' | 'HANDLE_IMMUTABLE'
+export type DerivedSecretKind = 'bearer_token' | 'api_token' | 'cookie' | 'signed_url' | 'oidc_assertion' | 'signing_salt' | 'hmac_key' | 'jwt' | 'header_secret' | 'generic_secret'
+export type DerivedCustodyErrorCode = 'INVALID_HANDLE' | 'UNKNOWN_HANDLE' | 'EXPIRED_HANDLE' | 'RUN_MISMATCH' | 'ORIGIN_NOT_ALLOWED' | 'INVALID_INPUT' | 'UNSAFE_HEADER' | 'PERSISTENCE_ERROR' | 'CAPACITY_EXCEEDED' | 'MONOTONIC_VIOLATION' | 'HANDLE_IMMUTABLE'
 
 export class DerivedCustodyError extends Error {
   readonly code: DerivedCustodyErrorCode
-  constructor(code: DerivedCustodyErrorCode, message: string) {
-    super(message); this.name = 'DerivedCustodyError'; this.code = code
-  }
+  constructor(code: DerivedCustodyErrorCode, message: string) { super(message); this.name = 'DerivedCustodyError'; this.code = code }
 }
 
 export interface CapabilitySourceProvenance { sourceExchangeId?: string; sourcePersonaHandle?: string | null; sourceActorRoleLabel?: string | null; sourceActorRole?: string | null; sourceActorTenant?: string | null }
 export interface DerivedCapabilityMeta {
-  handle: DerivedCapabilityHandle; runId: string; hopReceiptId: string; slot: string
-  kind: DerivedSecretKind; sha256: string; sha256Prefix: string; createdAtMs: number; expiresAtMs: number | null
+  handle: DerivedCapabilityHandle; runId: string; hopReceiptId: string; slot: string; kind: DerivedSecretKind; sha256: string; sha256Prefix: string; createdAtMs: number; expiresAtMs: number | null
   derivedFromCapabilityId?: DerivedCapabilityHandle; defaultHeaderName?: string; defaultCookieName?: string; allowedOrigins?: readonly string[]
 }
 export interface DerivedCapabilityVaultOptions { runId: string; persistPath?: string; defaultTtlMs?: number | null; maxEntries?: number; maxSealAttempts?: number; now?: () => number }
 export interface SealDerivedCapabilityInput {
-  hopReceiptId: string; slot: string; rawValue: string; kind?: DerivedSecretKind; ttlMs?: number | null
-  derivedFromCapabilityId?: DerivedCapabilityHandle; defaultHeaderName?: string; defaultCookieName?: string
-  allowedOrigins?: readonly string[]; sourceProvenance?: CapabilitySourceProvenance
+  hopReceiptId: string; slot: string; rawValue: string; kind?: DerivedSecretKind; ttlMs?: number | null; derivedFromCapabilityId?: DerivedCapabilityHandle
+  defaultHeaderName?: string; defaultCookieName?: string; allowedOrigins?: readonly string[]; sourceProvenance?: CapabilitySourceProvenance
 }
 export interface MatchedSealedHandle { handleId: DerivedCapabilityHandle; rawDigest: string }
 export interface MatchSealedHandlesInput { runId?: string; targetOrigin?: string; parts: readonly string[]; minLength?: number }
@@ -293,7 +284,6 @@ export class DerivedCapabilityVault {
   injectCapabilityIntoRequest(options: Omit<InjectCapabilityOptions, 'vault'>): InjectCapabilityResult { return injectCapabilityIntoRequest({ ...options, vault: this }) }
   hostHmacSign(options: Omit<HostHmacSignOptions, 'vault'>): HostHmacSignResult { return hostHmacSign({ ...options, vault: this }) }
   hostJwtSign(options: Omit<HostJwtSignOptions, 'vault'>): HostJwtSignResult { return hostJwtSign({ ...options, vault: this }) }
-  hostHashDerive(options: Omit<HostHashDeriveOptions, 'vault'>): HostHashDeriveResult { return hostHashDerive({ ...options, vault: this }) }
   matchSealedHandlesInRequest(input: MatchSealedHandlesInput): MatchedSealedHandle[] {
     const state = getInternals(this)
     if (input.runId !== undefined && input.runId !== state.runId) return []
@@ -448,14 +438,11 @@ const ALLOWED_HMAC_ALGS = new Set<HostHmacAlg>(['sha256', 'sha384', 'sha512'])
 const ALLOWED_HMAC_ENC = new Set<HostHmacEncoding>(['hex', 'base64', 'base64url'])
 
 export interface HostHmacSignOptions {
-  vault?: DerivedCapabilityVault; secretHandle: string; payload: string | Uint8Array
-  alg: HostHmacAlg; encoding?: HostHmacEncoding; runId?: string
-  hopReceiptId?: string; slot?: string; ttlMs?: number | null; allowedOrigins?: readonly string[]
-  sealOutput?: boolean; enforceKeyEntropy?: boolean
+  vault?: DerivedCapabilityVault; secretHandle: string; payload: string | Uint8Array; alg: HostHmacAlg; encoding?: HostHmacEncoding; runId?: string
+  hopReceiptId?: string; slot?: string; ttlMs?: number | null; allowedOrigins?: readonly string[]; sealOutput?: boolean; enforceKeyEntropy?: boolean
 }
 export interface HmacDerivationAttestation {
-  derivedFromCapabilityId: DerivedCapabilityHandle; derivedHandle?: DerivedCapabilityHandle
-  alg: HostHmacAlg; encoding: HostHmacEncoding
+  derivedFromCapabilityId: DerivedCapabilityHandle; derivedHandle?: DerivedCapabilityHandle; alg: HostHmacAlg; encoding: HostHmacEncoding
   payloadDigest: string; signatureDigest: string; sourceSecretDigest: string; runId: string; timestampMs: number
 }
 export interface HostHmacSignResult { signature: string; derivedHandle?: DerivedCapabilityHandle; attestation: HmacDerivationAttestation }
@@ -495,13 +482,11 @@ export type HostJwtAlg = 'HS256' | 'HS384' | 'HS512'
 const JWT_ALG_TO_NODE: Record<HostJwtAlg, HostHmacAlg> = { HS256: 'sha256', HS384: 'sha384', HS512: 'sha512' }
 
 export interface HostJwtSignOptions {
-  vault?: DerivedCapabilityVault; secretHandle: string; claims: Record<string, unknown>
-  header?: Record<string, unknown>; alg: HostJwtAlg; hopReceiptId?: string; slot?: string
+  vault?: DerivedCapabilityVault; secretHandle: string; claims: Record<string, unknown>; header?: Record<string, unknown>; alg: HostJwtAlg; hopReceiptId?: string; slot?: string
   ttlMs?: number | null; allowedOrigins?: readonly string[]; runId?: string; enforceKeyEntropy?: boolean
 }
 export interface JwtDerivationAttestation {
-  derivedFromCapabilityId: DerivedCapabilityHandle; derivedHandle: DerivedCapabilityHandle; alg: HostJwtAlg
-  claimsDigest: string; tokenDigest: string; sourceSecretDigest: string; runId: string; timestampMs: number
+  derivedFromCapabilityId: DerivedCapabilityHandle; derivedHandle: DerivedCapabilityHandle; alg: HostJwtAlg; claimsDigest: string; tokenDigest: string; sourceSecretDigest: string; runId: string; timestampMs: number
 }
 export interface HostJwtSignResult { token: string; derivedHandle: DerivedCapabilityHandle; attestation: JwtDerivationAttestation }
 
@@ -543,66 +528,21 @@ export function hostJwtSign(options: HostJwtSignOptions, vaultArg?: DerivedCapab
 }
 
 // --- Host-attested hash derivation (`crypto.hash`) ---
-export type HostHashAlg = 'sha256' | 'sha512' | 'sha1'
-const ALLOWED_HASH_ALGS = new Set<HostHashAlg>(['sha256', 'sha512', 'sha1'])
-/** Host redaction sentinel (`[redacted]`, `[redacted:<handle>]`, `[pii:redacted]`) — never a real secret value. */
-export const REDACTION_SENTINEL_RE = /\[(?:pii:)?redacted(?::[^\]\r\n]{0,256})?\]/i
-export interface HashAffixOptions { alg?: HostHashAlg; encoding?: HostHmacEncoding; prefix?: string; suffix?: string }
-export interface HostHashDeriveOptions extends HashAffixOptions {
-  vault?: DerivedCapabilityVault; inputHandle: string; runId?: string
-  hopReceiptId?: string; slot?: string; ttlMs?: number | null; allowedOrigins?: readonly string[]
+export type HostHashAlg = 'sha256' | 'sha512' | 'sha1'; const ALLOWED_HASH_ALGS = new Set<HostHashAlg>(['sha256', 'sha512', 'sha1']); /** Host redaction sentinel (`[redacted]`, `[redacted:<handle>]`, `[pii:redacted]`) — never a real secret value. */ export const REDACTION_SENTINEL_RE = /\[(?:pii:)?redacted(?::[^\]\r\n]{0,256})?\]/i
+export interface HashAffixOptions { alg?: HostHashAlg; encoding?: HostHmacEncoding; prefix?: string; suffix?: string }; export interface HostHashDeriveOptions extends HashAffixOptions { inputHandle: string; runId?: string; hopReceiptId?: string; slot?: string; ttlMs?: number | null; allowedOrigins?: readonly string[] }
+export interface HostHashDeriveResult { digest: string; derivedHandle: DerivedCapabilityHandle; attestation: { derivedFromCapabilityId: DerivedCapabilityHandle; derivedHandle: DerivedCapabilityHandle; alg: HostHashAlg; encoding: HostHmacEncoding; affixDigest: string; digestSha256: string; sourceSecretDigest: string; runId: string; timestampMs: number } }
+/** Pure: `hash(alg, (prefix ?? '') + value + (suffix ?? '')).digest(encoding)`; defaults `sha256` / `hex`. */ export function computeAffixedHash(value: string, o: HashAffixOptions = {}): string {
+  const alg = o.alg ?? 'sha256', encoding = o.encoding ?? 'hex'; assertCustody(ALLOWED_HASH_ALGS.has(alg), 'INVALID_INPUT', `Unsupported hash alg "${String(alg)}" (use sha256 | sha512 | sha1).`); assertCustody(ALLOWED_HMAC_ENC.has(encoding), 'INVALID_INPUT', `Unsupported hash encoding "${String(encoding)}" (use hex | base64 | base64url).`); return createHash(alg).update(`${o.prefix ?? ''}${value}${o.suffix ?? ''}`).digest(encoding)
 }
-export interface HashDerivationAttestation {
-  derivedFromCapabilityId: DerivedCapabilityHandle; derivedHandle: DerivedCapabilityHandle; alg: HostHashAlg; encoding: HostHmacEncoding
-  affixDigest: string; digestSha256: string; sourceSecretDigest: string; runId: string; timestampMs: number
-}
-export interface HostHashDeriveResult { digest: string; derivedHandle: DerivedCapabilityHandle; attestation: HashDerivationAttestation }
-
-/** Pure: `hash(alg, (prefix ?? '') + value + (suffix ?? '')).digest(encoding)`; defaults `sha256` / `hex`. */
-export function computeAffixedHash(value: string, options: HashAffixOptions = {}): string {
-  const alg = options.alg ?? 'sha256', encoding = options.encoding ?? 'hex'
-  assertCustody(ALLOWED_HASH_ALGS.has(alg), 'INVALID_INPUT', `Unsupported hash alg "${String(alg)}" (use sha256 | sha512 | sha1).`)
-  assertCustody(ALLOWED_HMAC_ENC.has(encoding), 'INVALID_INPUT', `Unsupported hash encoding "${String(encoding)}" (use hex | base64 | base64url).`)
-  return createHash(alg).update(`${options.prefix ?? ''}${value}${options.suffix ?? ''}`).digest(encoding)
-}
-
-/**
- * Derive a digest of a sealed capability host-side, seal it as a new derived capability, and return the
- * attestation. Fails closed on redaction sentinels, unsealed literals, unknown/expired handles, empty values,
- * and affixes carrying handles, sentinels, or sealed secret material.
- */
-export function hostHashDerive(options: HostHashDeriveOptions & { vault: DerivedCapabilityVault }): HostHashDeriveResult
-export function hostHashDerive(options: HostHashDeriveOptions, vault: DerivedCapabilityVault): HostHashDeriveResult
-export function hostHashDerive(options: HostHashDeriveOptions, vaultArg?: DerivedCapabilityVault): HostHashDeriveResult {
-  const vault = resolveVault(options.vault, vaultArg)
-  const state = getInternals(vault)
-  const inputHandle = typeof options.inputHandle === 'string' ? options.inputHandle.trim() : ''
-  assertCustody(inputHandle, 'INVALID_INPUT', 'crypto.hash requires inputHandle (a sealed cap:... handle from ctx.seal_capability).')
-  assertCustody(!REDACTION_SENTINEL_RE.test(inputHandle), 'INVALID_INPUT', 'crypto.hash received a redacted response placeholder, not a capability; seal the field with ctx.seal_capability({ exchangeId, jsonPath }) and pass the returned cap:... handle.')
-  assertCustody(isDerivedCapabilityHandle(inputHandle), 'INVALID_HANDLE', 'crypto.hash inputHandle must be a sealed cap:hop_<id>:<slot> handle; unsealed literal values are refused.')
-  for (const [label, affix] of [['prefix', options.prefix], ['suffix', options.suffix]] as const) {
-    if (affix === undefined) continue
-    assertCustody(typeof affix === 'string' && Buffer.byteLength(affix, 'utf8') <= MAX_SECRET_BYTES, 'INVALID_INPUT', `crypto.hash ${label} must be a string of at most ${MAX_SECRET_BYTES} bytes.`)
-    assertCustody(!REDACTION_SENTINEL_RE.test(affix) && !/cap(?::|%3[aA])hop_/.test(affix) && vault.matchSealedHandlesInRequest({ runId: state.runId, parts: [affix], minLength: 4 }).length === 0, 'INVALID_INPUT', `crypto.hash ${label} must be a non-secret literal (no cap:... handles, redaction placeholders, or sealed values).`)
-  }
-  const entry = resolveActiveEntry(vault, inputHandle, { runId: options.runId })
-  assertCustody(entry.rawValue.length > 0, 'INVALID_INPUT', `Capability "${inputHandle}" holds an empty value; refusing to hash.`)
-  const alg = options.alg ?? 'sha256', encoding = options.encoding ?? 'hex'
-  const digest = computeAffixedHash(entry.rawValue, { alg, encoding, ...(options.prefix !== undefined ? { prefix: options.prefix } : {}), ...(options.suffix !== undefined ? { suffix: options.suffix } : {}) })
-  const timestampMs = state.now()
-  const derivedHandle = vault.seal({
-    hopReceiptId: options.hopReceiptId ?? entry.meta.hopReceiptId, slot: options.slot ?? `hash_${sha256Hex(`${entry.meta.handle}:${digest}`).slice(0, 12)}`,
-    rawValue: digest, kind: 'header_secret', ttlMs: options.ttlMs, derivedFromCapabilityId: entry.meta.handle,
-    allowedOrigins: options.allowedOrigins ?? entry.meta.allowedOrigins, ...(entry.sourceProvenance ? { sourceProvenance: entry.sourceProvenance } : {}),
-  }).handle
-  return {
-    digest, derivedHandle,
-    attestation: {
-      derivedFromCapabilityId: entry.meta.handle, derivedHandle, alg, encoding,
-      affixDigest: sha256Hex(`${options.prefix ?? ''}\u0000${options.suffix ?? ''}`), digestSha256: sha256Hex(digest),
-      sourceSecretDigest: entry.meta.sha256, runId: state.runId, timestampMs,
-    },
-  }
+/** Digest a sealed capability host-side and seal the digest as a derived capability (lineage + attestation). Fails closed on redaction placeholders, unsealed literals, unknown/expired handles, empty values, and affixes carrying handles, placeholders, or sealed values. */ export function hostHashDerive(o: HostHashDeriveOptions, vault: DerivedCapabilityVault): HostHashDeriveResult {
+  const state = getInternals(vault), inputHandle = typeof o.inputHandle === 'string' ? o.inputHandle.trim() : ''
+  assertCustody(inputHandle, 'INVALID_INPUT', 'crypto.hash requires inputHandle (a sealed cap:... handle from ctx.seal_capability).'); assertCustody(!REDACTION_SENTINEL_RE.test(inputHandle), 'INVALID_INPUT', 'crypto.hash received a redacted response placeholder, not a capability; seal the field with ctx.seal_capability({ exchangeId, jsonPath }) and pass the returned cap:... handle.')
+  assertCustody(isDerivedCapabilityHandle(inputHandle), 'INVALID_HANDLE', 'crypto.hash inputHandle must be a sealed cap:hop_<id>:<slot> handle; unsealed literal values are refused.'); for (const [label, affix] of [['prefix', o.prefix], ['suffix', o.suffix]] as const) assertCustody(affix === undefined || (typeof affix === 'string' && Buffer.byteLength(affix, 'utf8') <= MAX_SECRET_BYTES && !REDACTION_SENTINEL_RE.test(affix) && !/cap(?::|%3[aA])hop_/.test(affix) && vault.matchSealedHandlesInRequest({ runId: state.runId, parts: [affix], minLength: 4 }).length === 0), 'INVALID_INPUT', `crypto.hash ${label} must be a non-secret literal string (no cap:... handles, redaction placeholders, or sealed values).`)
+  const entry = resolveActiveEntry(vault, inputHandle, { runId: o.runId }), alg = o.alg ?? 'sha256', encoding = o.encoding ?? 'hex'; assertCustody(entry.rawValue.length > 0, 'INVALID_INPUT', `Capability "${inputHandle}" holds an empty value; refusing to hash.`)
+  const digest = computeAffixedHash(entry.rawValue, { ...o, alg, encoding }), timestampMs = state.now(), derivedHandle = vault.seal({
+    hopReceiptId: o.hopReceiptId ?? entry.meta.hopReceiptId, slot: o.slot ?? `hash_${sha256Hex(`${entry.meta.handle}:${digest}`).slice(0, 12)}`, rawValue: digest, kind: 'header_secret', ttlMs: o.ttlMs, derivedFromCapabilityId: entry.meta.handle,
+    allowedOrigins: o.allowedOrigins ?? entry.meta.allowedOrigins, ...(entry.sourceProvenance ? { sourceProvenance: entry.sourceProvenance } : {}) }).handle
+  return { digest, derivedHandle, attestation: { derivedFromCapabilityId: entry.meta.handle, derivedHandle, alg, encoding, affixDigest: sha256Hex(`${o.prefix ?? ''}\u0000${o.suffix ?? ''}`), digestSha256: sha256Hex(digest), sourceSecretDigest: entry.meta.sha256, runId: state.runId, timestampMs } }
 }
 
 // --- Bounded Async Poll-Convergence ---
@@ -615,21 +555,17 @@ export const ASYNC_CONVERGENCE_PROFILES: Record<AsyncPollProfile, { defaultTimeo
 export interface AsyncPollAttemptContext { attempt: number; elapsedMs: number; signal: AbortSignal }
 export interface AsyncMatchContext { attempt: number; observedAtMs: number }
 export interface AsyncConvergenceAttemptRecord {
-  attempt: number; startedAtMs: number; completedAtMs: number; observedAtMs: number; matched: boolean
-  error?: string; rejectedReason?: 'non_monotonic_observed_timestamp' | 'clock_before_trigger'
+  attempt: number; startedAtMs: number; completedAtMs: number; observedAtMs: number; matched: boolean; error?: string; rejectedReason?: 'non_monotonic_observed_timestamp' | 'clock_before_trigger'
 }
 export interface AsyncConvergenceEvidence {
-  profile: AsyncPollProfile; tTriggerMs: number; tObservedMs: number | null; elapsedMs: number
-  attempts: number; timeoutMs: number; intervalMs: number; maxAttempts: number
+  profile: AsyncPollProfile; tTriggerMs: number; tObservedMs: number | null; elapsedMs: number; attempts: number; timeoutMs: number; intervalMs: number; maxAttempts: number
   aborted: boolean; timedOut: boolean; attemptLog: AsyncConvergenceAttemptRecord[]
 }
 export type AsyncConvergenceStatus = 'converged' | 'timeout' | 'aborted' | 'max_attempts' | 'monotonic_violation'
 export interface AsyncConvergenceResult<T> { converged: boolean; status: AsyncConvergenceStatus; value?: T; evidence: AsyncConvergenceEvidence }
 export interface AwaitAsyncConvergenceOptions<T> {
-  pollFn: (ctx: AsyncPollAttemptContext) => Promise<T> | T
-  matchPredicate: (value: T, ctx: AsyncMatchContext) => boolean | Promise<boolean>
-  profile?: AsyncPollProfile; timeoutMs?: number; intervalMs?: number; maxAttempts?: number
-  signal?: AbortSignal; tTriggerMs?: number; extractObservedAtMs?: (value: T) => number | undefined; now?: () => number
+  pollFn: (ctx: AsyncPollAttemptContext) => Promise<T> | T; matchPredicate: (value: T, ctx: AsyncMatchContext) => boolean | Promise<boolean>
+  profile?: AsyncPollProfile; timeoutMs?: number; intervalMs?: number; maxAttempts?: number; signal?: AbortSignal; tTriggerMs?: number; extractObservedAtMs?: (value: T) => number | undefined; now?: () => number
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {

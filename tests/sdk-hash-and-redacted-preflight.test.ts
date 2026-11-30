@@ -58,7 +58,7 @@ test('hostHashDerive seals the digest as a derived capability with a derivedFrom
   assert.equal(out.attestation.derivedHandle, out.derivedHandle)
   assert.equal(out.attestation.digestSha256, createHash('sha256').update(out.digest).digest('hex'))
   assert.equal(vault.getMeta(out.derivedHandle)?.derivedFromCapabilityId, src, 'derived digest is sealed in the vault with lineage')
-  assert.equal(vault.hostHashDerive({ inputHandle: src, slot: 'again' }).digest, expectDigest(raw, 'sha256', 'hex'), 'vault method defaults to sha256/hex')
+  assert.equal(hostHashDerive({ inputHandle: src, slot: 'again' }, vault).digest, expectDigest(raw, 'sha256', 'hex'), 'defaults to sha256/hex')
 
   const rejects: Array<[string, Record<string, unknown>, RegExp]> = [
     ['redaction placeholder', { inputHandle: `[redacted:${src}]` }, /redacted response placeholder/],

@@ -39,7 +39,7 @@ import {
 import { defaultRequestAdmissionEngine, type RequestAdmissionEngine } from '../../boundary/transport/request-admission.ts'
 import {
   DerivedCapabilityVault, REDACTION_SENTINEL_RE, SEAL_FIELD_NOT_FOUND_ERROR, SEAL_REGEX_RETIRED_ERROR, awaitAsyncConvergence,
-  computeNonSecretLiteralHmac, consumeRunCompositeVerifyBudget, consumeRunSealBudget, formatDerivedHandle, isDerivedCapabilityHandle, resolveVerifyRpcScratchRoot,
+  computeNonSecretLiteralHmac, consumeRunCompositeVerifyBudget, consumeRunSealBudget, formatDerivedHandle, hostHashDerive, isDerivedCapabilityHandle, resolveVerifyRpcScratchRoot,
 } from '../../boundary/custody/derived.ts'
 import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety-budgets.ts'
 import type {
@@ -1773,7 +1773,7 @@ export class VerifyRpcServer {
     if ((args.prefix !== undefined && typeof args.prefix !== 'string') || (args.suffix !== undefined && typeof args.suffix !== 'string')) throw new Error('crypto.hash prefix/suffix must be strings.'); const affixes = { ...(typeof args.prefix === 'string' ? { prefix: args.prefix } : {}), ...(typeof args.suffix === 'string' ? { suffix: args.suffix } : {}) }
     // R2-C-4: Charge the run-scoped seal budget only for live sealed inputs (rejected placeholders/literals/unknown handles fail closed without burning budget).
     if (this.capabilityVault.hasActive(inputHandle)) consumeRunSealBudget(this.options.runId, undefined, { maxPerRun: this.options.maxSealsPerRun ?? this.options.safetyBudgets?.maxSealsPerRun })
-    const slotArgs = this.resolveDerivedSlotArgs(args, inputHandle, 'hash'), derived = this.capabilityVault.hostHashDerive({ inputHandle, alg, encoding, ...affixes, runId: this.capabilityVault.runId, ...slotArgs.sealArgs })
+    const slotArgs = this.resolveDerivedSlotArgs(args, inputHandle, 'hash'), derived = hostHashDerive({ inputHandle, alg, encoding, ...affixes, runId: this.capabilityVault.runId, ...slotArgs.sealArgs }, this.capabilityVault)
     const { derivedHandle, attestation: att } = derived, { exchangeId, ts } = this.recordDerivedCrypto({
       method: 'HASH', pathAndQuery: `/crypto/hash/${att.alg}`, derivedFromCapabilityId: att.derivedFromCapabilityId, derivedHandle, alg: att.alg,
       artifactDigest: att.digestSha256, wireLiteral: derived.digest, bodyBytes: 0, bodySha256: att.affixDigest, nonce, reservedHandle: slotArgs.reservedHandle,
