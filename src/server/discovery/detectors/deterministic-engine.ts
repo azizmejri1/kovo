@@ -54,6 +54,7 @@ import {
   withoutIdentityFields,
 } from '../../floor-heuristics.ts'
 import { resolvePersonaIdentity, type RoleName } from '../../oracle-invariants.ts'
+import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 
 export type { EngineEndpoint, EngineHypothesis, EngineParam } from '../../floor-heuristics.ts'
 export {
@@ -1472,34 +1473,33 @@ function personasAreDisjointTenants(a: EnginePersona, b: EnginePersona): boolean
 }
 
 export function personaPicks(personas: readonly EnginePersona[]): {
-  owner?: EnginePersona
-  crossTenant?: EnginePersona
-  lower?: EnginePersona
-  admin?: EnginePersona
+  owner?: EnginePersona; crossTenant?: EnginePersona; lower?: EnginePersona; admin?: EnginePersona
+  /** `lowestPriv`: lowest-rank default persona (`classifyPersonaMetadata`, input order breaks ties). `passiveReader`: `lowestPriv` if it is
+   *  the owner or shares its tenant (reads stay owner-tenant ids for BOLA pairs), else the owner — actor for passive GET harvests/probes. */
+  lowestPriv?: EnginePersona; passiveReader?: EnginePersona
 } {
-  const members = personas.filter(p => p.privilege !== 'admin')
-  const owner = members.find(p => p.privilege === 'member' || p.privilege === 'owner') ?? members[0] ?? personas[0]
+  const ranked = rankPersonasLowestPrivFirst(personas, p => ({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenant: p.tenant }))
+  // Lowest-tier personas (outsider / guest / no-org) own no tenant resources: never the BOLA owner or tenant-less
+  // cross pair while a standard persona exists, so low-priv-first input order keeps owner/crossTenant stable.
+  const standing = (p: EnginePersona): boolean => ranked.find(entry => entry.item === p)?.cls.tier !== 'low'
+  const ownerLike = (p: EnginePersona): boolean => p.privilege === 'member' || p.privilege === 'owner', members = personas.filter(p => p.privilege !== 'admin')
+  const owner = members.find(p => ownerLike(p) && standing(p)) ?? members.find(ownerLike) ?? members.find(standing) ?? members[0] ?? personas[0]
   const ownerTenants = owner ? personaTenantsOf(owner) : []
-  const disjointCrossTenant = owner
-    ? personas.find(p => p.handle !== owner.handle && p.privilege !== 'admin' && personasAreDisjointTenants(owner, p))
-      ?? personas.find(p => p.handle !== owner.handle && personasAreDisjointTenants(owner, p))
-    : undefined
-  // Only fall back to an arbitrary second persona when the app carries no tenant metadata at all
-  // (single-tenant user-vs-user apps). When personas carry tenant memberships, never pair two
-  // personas that share a tenant as a cross-tenant BOLA pair.
-  const crossTenant = disjointCrossTenant ?? (
-    owner && ownerTenants.length === 0
-      ? personas.find(p => p.handle !== owner.handle && !personasShareTenant(owner, p))
-      : undefined
-  )
-  const lower = owner
-    ? personas.find(p =>
-        p.handle !== owner.handle &&
-        p.privilege === 'viewer' &&
-        (ownerTenants.length > 0 ? personasShareTenant(owner, p) : personaTenantsOf(p).length === 0))
-    : undefined
+  const disjoint = (p: EnginePersona): boolean => Boolean(owner) && p.handle !== owner!.handle && personasAreDisjointTenants(owner!, p)
+  const disjointCrossTenant = personas.find(p => disjoint(p) && p.privilege !== 'admin' && standing(p))
+    ?? personas.find(p => disjoint(p) && p.privilege !== 'admin')
+    ?? personas.find(disjoint)
+  // Only fall back to an arbitrary second persona when the app carries no tenant metadata at all (single-tenant
+  // user-vs-user apps). When personas carry tenant memberships, never pair two same-tenant personas as a BOLA pair.
+  const tenantlessPair = (p: EnginePersona): boolean => Boolean(owner) && p.handle !== owner!.handle && !personasShareTenant(owner!, p)
+  const crossTenant = disjointCrossTenant ??
+    (owner && ownerTenants.length === 0 ? personas.find(p => tenantlessPair(p) && standing(p)) ?? personas.find(tenantlessPair) : undefined)
+  const lower = owner ? personas.find(p => p.handle !== owner.handle && p.privilege === 'viewer' &&
+    (ownerTenants.length > 0 ? personasShareTenant(owner, p) : personaTenantsOf(p).length === 0)) : undefined
   const admin = personas.find(p => p.privilege === 'admin')
-  return { owner, crossTenant, lower, admin }
+  const lowestPriv = ranked.find(entry => isDefaultLowPrivPersona(entry.cls))?.item
+  const passiveReader = lowestPriv && (!owner || lowestPriv.handle === owner.handle || personasShareTenant(owner, lowestPriv)) ? lowestPriv : owner
+  return { owner, crossTenant, lower, admin, lowestPriv, passiveReader }
 }
 
 function semanticValue(name: string, observed?: string): string | number | boolean {
@@ -1926,7 +1926,7 @@ export function enumerateHypotheses(
           pathAndQuery: resolvedPath,
           param,
           location: param.location,
-          ownerPersona: picks.owner?.handle,
+          ownerPersona: method === 'GET' ? picks.passiveReader?.handle : picks.owner?.handle,
           jsonBody: method === 'GET' ? undefined : siblingBody(harvest?.fields ?? [], harvest?.values ?? {}, param.name, coerceNumericBodies),
           baselineValue,
           risk: endpointRiskScore(endpoint) + 12 + (pathHasSearchHint(bare) ? 12 : 0),
@@ -1965,7 +1965,7 @@ export function enumerateHypotheses(
           pathAndQuery: resolvedPath,
           param,
           location: 'query',
-          ownerPersona: picks.owner?.handle,
+          ownerPersona: picks.passiveReader?.handle,
           baselineValue: observed,
           risk: endpointRiskScore(endpoint) + (/(?:^|\/)(?:download|downloads|file|files|export|exports)(?:\/|$)/i.test(bare) ? 44 : pathHasFileHint(bare) ? 26 : 12) + (/^(?:filepath|path|document|file|name)$/i.test(param.name) ? 8 : 0),
         })
@@ -2285,7 +2285,7 @@ export function enumerateHypotheses(
           pathAndQuery: resolvedPath,
           param,
           location: 'query',
-          ownerPersona: picks.owner?.handle,
+          ownerPersona: picks.passiveReader?.handle,
           risk: endpointRiskScore(endpoint) + (pathHasRedirectHint(bare) ? 26 : 10),
         })
       }
@@ -2316,7 +2316,7 @@ export function enumerateHypotheses(
           pathAndQuery: resolvedPath,
           param,
           location: 'query',
-          ownerPersona: picks.owner?.handle,
+          ownerPersona: picks.passiveReader?.handle,
           risk: endpointRiskScore(endpoint) + (pathHasSearchHint(bare) || activeQuery.has(param.name) ? 30 : 8) + (pathHasSearchHint(bare) && !hasIdPath ? 12 : 0),
         })
       }
@@ -3001,7 +3001,7 @@ export async function harvestSurface(
   // Privileged routes publish records only to entitled callers; use admin when available.
   const harvestPersonaFor = (endpoint: EngineEndpoint): string | undefined => {
     const bare = endpoint.pathTemplate.split('?')[0] || '/'
-    return pathHasPrivilegedHint(bare) && picks.admin?.handle ? picks.admin.handle : owner
+    return pathHasPrivilegedHint(bare) && picks.admin?.handle ? picks.admin.handle : (picks.passiveReader?.handle ?? owner)
   }
   const limit = Math.min(budget.maxRequests, ceiling)
 

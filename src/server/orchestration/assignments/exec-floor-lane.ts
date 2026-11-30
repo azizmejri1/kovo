@@ -36,6 +36,7 @@ import { bogusIdFor } from '../../floor-heuristics.ts'
 import { TYPED_RECIPE_ASSERTION, floorActorFor } from '../../verify/floor/floor-recipe-engine.ts'
 import { resolvePersonaIdentity } from '../../oracle-invariants.ts'
 import { resolveRunPersonas } from '../../boundary/custody/vault.ts'
+import { sortPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import { listEndpointsPaged } from '../../discovery/providers/phase0-recon.ts'
 import type { ProbePlanRegistry } from '../frontier/probe-plan.ts'
 import { BudgetExceededError } from '../../runtime/llm/provider.ts'
@@ -553,8 +554,8 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
     this.emitProbeSelectionTelemetry(current.id, 'deterministic_probe.selection', probeSelection)
 
     const paramsByEndpoint = indexEndpointParams(this.storage, current.id)
-    const personas = [...resolveRunPersonas(this.storage, current.projectId, current.approvedPersonaIds).values()]
-    const personaHandles = personas.map(p => p.handle)
+    const personas = sortPersonasLowestPrivFirst(resolveRunPersonas(this.storage, current.projectId, current.approvedPersonaIds).values())
+    const personaHandles = personas.map(p => p.handle) // lowest-privilege first (configured order breaks ties)
     const tier = current.capabilityTier
 
     if (tier < 2 || personaHandles.length < 2) {
@@ -983,7 +984,7 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
       }
       if (!endpoints.length) return
 
-      const personas: EnginePersona[] = [...resolveRunPersonas(this.storage, current.projectId, current.approvedPersonaIds).values()]
+      const personas: EnginePersona[] = sortPersonasLowestPrivFirst(resolveRunPersonas(this.storage, current.projectId, current.approvedPersonaIds).values())
         .filter(persona => persona.originAllowlist.some(origin => approvedOrigins.has(origin)))
         .map(persona => {
           const identity = resolvePersonaIdentity({

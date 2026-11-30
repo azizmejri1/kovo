@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { classifyPersonaPrivilege } from '../../orchestration/assignments/assignment-brief.ts'
+import { rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import { BrokerCircuitOpen, BrokerDenied } from '../../boundary/transport/broker.ts'
 import type { BrokerExchangeResult, Grant, RequestBroker } from '../../boundary/transport/broker.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
@@ -576,33 +576,19 @@ function selectLowPrivilegePersona(
   preferredPersona?: string,
 ): string | undefined {
   if ((grant.tier ?? 0) < 2) return undefined
-  const classifyHandle = (handle: string) => {
-    const entry = grant.personas?.get(handle)
-    const roleText = [entry?.roleLabel, entry?.privilege].filter(Boolean).join(' ')
-    return classifyPersonaPrivilege(handle, roleText)
-  }
-  const isAllowedLowPriv = (handle: string | undefined): handle is string => {
-    if (!handle) return false
-    const entry = grant.personas?.get(handle)
-    if (!entry || !entry.originAllowlist.includes(origin)) return false
-    const priv = classifyHandle(handle)
-    return !priv.elevated && !priv.revokedStale
-  }
-  if (isAllowedLowPriv(preferredPersona)) return preferredPersona
   const grantOrder = new Map<string, number>()
-  let orderIdx = 0
-  for (const key of grant.personas?.keys() ?? []) {
-    grantOrder.set(key, orderIdx++)
-  }
-  const eligible = [...new Set(personas ?? [])]
-    .filter(isAllowedLowPriv)
-    .map((handle, pos) => ({
-      handle,
-      rank: classifyHandle(handle).rank,
-      configIndex: grantOrder.get(handle) ?? (orderIdx + pos),
-    }))
-    .sort((a, b) => (a.rank - b.rank) || (a.configIndex - b.configIndex))
-  return eligible[0]?.handle
+  for (const key of grant.personas?.keys() ?? []) grantOrder.set(key, grantOrder.size)
+  const candidates = [...new Set([...(preferredPersona ? [preferredPersona] : []), ...(personas ?? [])])]
+    .filter(handle => Boolean(grant.personas?.get(handle)?.originAllowlist.includes(origin)))
+  // Structured persona fields feed the authoritative classifier; configured (grant) order breaks rank ties.
+  const eligible = rankPersonasLowestPrivFirst(candidates, handle => {
+    const entry = grant.personas?.get(handle)
+    return { handle, roleLabel: entry?.roleLabel, privilege: entry?.privilege, tenantRef: entry?.tenantRef, configIndex: grantOrder.get(handle) ?? grantOrder.size + candidates.indexOf(handle) }
+  }).filter(entry => !entry.cls.elevated && !entry.cls.revokedStale)
+  const preferred = eligible.find(entry => entry.item === preferredPersona)
+  // The preferred persona wins unless an eligible persona has a strictly lower privilege rank.
+  if (preferred && !eligible.some(entry => entry.cls.rank < preferred.cls.rank)) return preferred.item
+  return eligible[0]?.item
 }
 
 function parseAllowHeaderMethods(respHeaders: Record<string, string> | undefined | null): string[] {

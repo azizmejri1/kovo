@@ -101,7 +101,8 @@ describe('F1: multi-tenant persona classification over single-tenant privilege',
   test('[slug=...] / id= annotations never add tenants or phantom memberships', () => {
     const slugOnly = classifyPersonaPrivilege('member_a', 'member [slug=acme] (org_a)')
     assert.deepEqual(slugOnly.tenants, ['org_a'])
-    assert.equal(slugOnly.tier, 'low')
+    // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
+    assert.equal(slugOnly.tier, 'standard')
     const slugAndId = classifyPersonaPrivilege('member_a', 'member [slug=acme; id=usr_123]')
     assert.deepEqual(slugAndId.tenants, [])
     assert.equal(slugAndId.multiTenant, false)
@@ -219,8 +220,9 @@ describe('F3: privilege-ordered control/variant pairing', () => {
     const plain = brief(storage.addChainStep(run, { ...base, title: 'BOLA read', hypothesis: 'Verify GET /api/orders/9 enforces ownership', dependsOnFactIds: [anonHopFact.id] }), [anonHopFact])
     assert.ok(plain)
     const control = plain!.controlPersona
-    assert.equal(control, 'member_a')
-    assert.equal(plain!.variantPersona, 'viewer_a2', 'rank order picks the next low-priv persona (same tenant allowed, never forced to org_b)')
+    // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
+    assert.equal(control, 'viewer_a2')
+    assert.equal(plain!.variantPersona, 'member_a', 'rank order picks the next low-priv persona (same tenant allowed, never forced to org_b)')
 
     const lastHop = brief(storage.addChainStep(run, { ...base, title: 'BOLA follow-up', hypothesis: 'Reuse order_9 from hop 1', dependsOnFactIds: [hopFact.id] }), [hopFact])
     assert.equal(lastHop?.controlPersona, control)

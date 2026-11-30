@@ -44,7 +44,16 @@ export interface PersonaPrivilegeClassification {
 const REVOKED_TOKEN_RE = /(?:^|[^a-z0-9])(?:revoked|demoted|disabled|suspended|former|expired)(?:[^a-z0-9]|$)/i
 const HIGH_ADMIN_TOKEN_RE = /(?:^|[^a-z0-9])(?:owner|admin|superadmin|superuser|root)(?:[^a-z0-9]|$)/i
 const ELEVATED_ROLE_TOKEN_RE = /(?:^|[^a-z0-9])(?:owner|admin|superadmin|superuser|root|elevated|bot|service|svc|system|internal|moderator|mod|staff|operator)(?:[^a-z0-9]|$)/i
-const LOW_PRIV_ROLE_TOKEN_RE = /(?:^|[^a-z0-9])(?:low|viewer|guest|readonly|read_only|limited|basic|member|user|standard|customer|employee|external|unprivileged|analyst|contributor|reader|free)(?:[^a-z0-9]|$)/i
+/**
+ * Universal privilege rank ladder (aligned with `principal.ts` `EXPLICIT_PRIVILEGE_RANK`):
+ *   rank 0 `low`      — anonymous / outsider / non-member / guest / viewer / read-only personas;
+ *   rank 1 `standard` — ordinary tenant members / users;
+ *   rank 2 `multi_tenant`, rank 3 `revoked_stale`, rank 4-5 `elevated`.
+ */
+const LOWEST_PRIV_ROLE_TOKEN_RE = /(?:^|[^a-z0-9])(?:anon|anonymous|unauthenticated|public|outsider|non[_-]?member|no[_-]?org|external|guest|viewer|readonly|read[_-]?only|observer|limited|basic|free|low|unprivileged)(?:[^a-z0-9]|$)/i
+const STANDARD_ROLE_TOKEN_RE = /(?:^|[^a-z0-9])(?:member|user|standard|customer|employee|analyst|contributor|reader)(?:[^a-z0-9]|$)/i
+const isNonElevatedRoleToken = (text: string): boolean => LOWEST_PRIV_ROLE_TOKEN_RE.test(text) || STANDARD_ROLE_TOKEN_RE.test(text)
+const isRoleToken = (text: string): boolean => ELEVATED_ROLE_TOKEN_RE.test(text) || isNonElevatedRoleToken(text)
 const MULTI_TENANT_ROLE_RE = /(?:^|[^a-z0-9])(?:multi[_-]?tenant|cross[_-]?tenant|shared[_-]?tenant)(?:[^a-z0-9]|$)/i
 const MEMBERSHIP_PAIR_RE = /(?:\[[^\]]+\]|[^,;\s]+[:@][^,;\s]+)/
 const GENERIC_TENANT_TOKENS = new Set([
@@ -101,8 +110,8 @@ function parseRoleLabelMemberships(roleLabel: string): ParsedMembership[] {
     const colon = /^([^:@\s]+)\s*[:@]\s*([^:@\s]+)$/.exec(part)
     if (colon) {
       const left = colon[1]!, right = colon[2]!
-      const leftIsRole = ELEVATED_ROLE_TOKEN_RE.test(left) || LOW_PRIV_ROLE_TOKEN_RE.test(left)
-      const rightIsRole = ELEVATED_ROLE_TOKEN_RE.test(right) || LOW_PRIV_ROLE_TOKEN_RE.test(right)
+      const leftIsRole = isRoleToken(left)
+      const rightIsRole = isRoleToken(right)
       if (rightIsRole && !leftIsRole) return { tenant: normalizeTenantToken(left), roleText: right }
       return { tenant: normalizeTenantToken(right), roleText: left }
     }
@@ -122,8 +131,8 @@ function collectStructuredMemberships(input: PersonaMetadataInput, tenants: Set<
           const colon = /^([^:@\s]+)\s*[:@]\s*([^:@\s]+)$/.exec(item.trim())
           if (colon) {
             const left = colon[1]!, right = colon[2]!
-            const rightIsRole = ELEVATED_ROLE_TOKEN_RE.test(right) || LOW_PRIV_ROLE_TOKEN_RE.test(right)
-            const leftIsRole = ELEVATED_ROLE_TOKEN_RE.test(left) || LOW_PRIV_ROLE_TOKEN_RE.test(left)
+            const rightIsRole = isRoleToken(right)
+            const leftIsRole = isRoleToken(left)
             const tenant = normalizeTenantToken(rightIsRole && !leftIsRole ? left : right)
             const roleText = rightIsRole && !leftIsRole ? right : left
             if (tenant) tenants.add(tenant)
@@ -215,15 +224,17 @@ export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPri
   const tenants = [...tenantSet]
   const hasExplicitMultiTenants = memberships.length >= 2 || explicitTenantsCount >= 2
 
-  // 1. Explicit structured revoked status (privilege field first, then roleLabel when no privilege is set).
-  if (explicitPriv ? REVOKED_TOKEN_RE.test(explicitPriv) : (roleLabel && REVOKED_TOKEN_RE.test(roleLabel))) {
+  // 1. Explicit structured revoked status: privilege field first, then roleLabel when no privilege is set OR the
+  //    privilege is a non-elevated enum value (`viewer`/`member`/...), which cannot itself express revocation.
+  const roleLabelRevoked = Boolean(roleLabel) && REVOKED_TOKEN_RE.test(roleLabel)
+  if (explicitPriv ? (REVOKED_TOKEN_RE.test(explicitPriv) || (roleLabelRevoked && !ELEVATED_ROLE_TOKEN_RE.test(explicitPriv))) : roleLabelRevoked) {
     return makeClassification('revoked', 'revoked_stale', 3, tenants, false)
   }
 
   // 2. Explicit multi-tenant memberships win over a single-tenant `privilege` field.
   if (memberships.length >= 2) {
     const hasNonElevated = memberships.some(
-      m => LOW_PRIV_ROLE_TOKEN_RE.test(m.roleText) || !ELEVATED_ROLE_TOKEN_RE.test(m.roleText),
+      m => isNonElevatedRoleToken(m.roleText) || !ELEVATED_ROLE_TOKEN_RE.test(m.roleText),
     )
     if (hasNonElevated) {
       return makeClassification('low', 'multi_tenant', 2, tenants, true)
@@ -240,13 +251,19 @@ export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPri
     if (ELEVATED_ROLE_TOKEN_RE.test(explicitPriv)) {
       return makeClassification('elevated', 'elevated', 4, tenants, false)
     }
-    return makeClassification('low', hasExplicitMultiTenants ? 'multi_tenant' : 'low', hasExplicitMultiTenants ? 2 : 0, tenants, hasExplicitMultiTenants)
+    if (hasExplicitMultiTenants) return makeClassification('low', 'multi_tenant', 2, tenants, true)
+    // `viewer`/`guest`/`low`-style privileges (or a generic `member` privilege whose role label marks an
+    // outsider / non-member / read-only persona) are the lowest rung; every other non-elevated privilege
+    // (`member`, `user`, ...) is a standard tenant member.
+    const lowestExplicit = LOWEST_PRIV_ROLE_TOKEN_RE.test(explicitPriv) ||
+      (!ELEVATED_ROLE_TOKEN_RE.test(roleLabel) && LOWEST_PRIV_ROLE_TOKEN_RE.test(roleLabel))
+    return lowestExplicit ? makeClassification('low', 'low', 0, tenants, false) : makeClassification('low', 'standard', 1, tenants, false)
   }
 
   // 4. Explicit `role` / `roleLabel` (authoritative over handle substrings such as `support_bot_free`).
   if (roleLabel) {
     if (MULTI_TENANT_ROLE_RE.test(roleLabel) || explicitTenantsCount >= 2) {
-      if (!ELEVATED_ROLE_TOKEN_RE.test(roleLabel) || LOW_PRIV_ROLE_TOKEN_RE.test(roleLabel)) {
+      if (!ELEVATED_ROLE_TOKEN_RE.test(roleLabel) || isNonElevatedRoleToken(roleLabel)) {
         return makeClassification('low', 'multi_tenant', 2, tenants, true)
       }
     }
@@ -256,7 +273,7 @@ export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPri
     if (ELEVATED_ROLE_TOKEN_RE.test(roleLabel)) {
       return makeClassification('elevated', 'elevated', 4, tenants, false)
     }
-    if (LOW_PRIV_ROLE_TOKEN_RE.test(roleLabel)) {
+    if (LOWEST_PRIV_ROLE_TOKEN_RE.test(roleLabel)) {
       return makeClassification('low', 'low', 0, tenants, false)
     }
     return makeClassification('low', 'standard', 1, tenants, false)
@@ -273,7 +290,7 @@ export function classifyPersonaMetadata(input: PersonaMetadataInput): PersonaPri
   if (explicitTenantsCount >= 2) {
     return makeClassification('low', 'multi_tenant', 2, tenants, true)
   }
-  if (LOW_PRIV_ROLE_TOKEN_RE.test(handle)) {
+  if (LOWEST_PRIV_ROLE_TOKEN_RE.test(handle)) {
     return makeClassification('low', 'low', 0, tenants, false)
   }
   return makeClassification('low', 'standard', 1, tenants, false)
@@ -293,4 +310,43 @@ export function classifyPersonaPrivilege(
     roleLabel,
     ...extras,
   })
+}
+
+/** A persona classification paired with its stable configured position (lower = earlier in config). */
+export interface RankedPersona<T> {
+  item: T
+  cls: PersonaPrivilegeClassification
+  configIndex: number
+}
+
+/**
+ * Default low-privilege origin persona: never elevated, revoked/stale, or multi-tenant. Those personas
+ * stay available as explicit fallbacks, but they must never be the default passive/discovery actor.
+ */
+export function isDefaultLowPrivPersona(cls: PersonaPrivilegeClassification): boolean {
+  return !cls.elevated && !cls.revokedStale && !cls.multiTenant
+}
+
+/**
+ * Single authoritative lowest-privilege-first persona ordering spine: `classifyPersonaMetadata` rank ASC,
+ * tie-broken by `configIndex` ASC (the caller-supplied configured order, else the input position).
+ * Never alphabetical — handle spelling carries no privilege meaning.
+ */
+export function rankPersonasLowestPrivFirst<T>(
+  items: Iterable<T>,
+  metadataOf: (item: T) => PersonaMetadataInput & { configIndex?: number | null },
+): RankedPersona<T>[] {
+  return [...items]
+    .map((item, position) => {
+      const meta = metadataOf(item)
+      const configIndex = typeof meta.configIndex === 'number' && Number.isFinite(meta.configIndex) ? meta.configIndex : position
+      return { item, cls: classifyPersonaMetadata(meta), configIndex, position }
+    })
+    .sort((a, b) => (a.cls.rank - b.cls.rank) || (a.configIndex - b.configIndex) || (a.position - b.position))
+    .map(({ item, cls, configIndex }) => ({ item, cls, configIndex }))
+}
+
+/** Sort structured personas lowest-privilege-first (see `rankPersonasLowestPrivFirst`). */
+export function sortPersonasLowestPrivFirst<T extends PersonaMetadataInput & { configIndex?: number | null }>(items: Iterable<T>): T[] {
+  return rankPersonasLowestPrivFirst(items, item => item).map(entry => entry.item)
 }

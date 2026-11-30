@@ -227,8 +227,10 @@ describe('M2 R5: assignment-brief & exploiter-tools persona ordering, precheck, 
       personas: Array<{ handle: string; roleTier: string; elevated?: boolean; multiTenant?: boolean; harvestedIds?: string[] }>
     }
     const handles = parsed.personas.map(p => p.handle)
-    assert.deepEqual(handles.slice(0, 2), ['member_b', 'viewer_c'], 'low-priv personas must come first in configured order before multi-tenant and elevated personas')
+    // Universal ladder (fix-persona-spine): ordinary `member` is `standard` (rank 1), strictly above lowest-tier viewer/guest/outsider (rank 0).
+    assert.deepEqual(handles.slice(0, 2), ['viewer_c', 'member_b'], 'low-priv personas must come first (rank, then configured order) before multi-tenant and elevated personas')
     assert.equal(parsed.personas[0]!.roleTier, 'low')
+    assert.equal(parsed.personas[1]!.roleTier, 'standard')
     assert.equal(parsed.personas[0]!.elevated, undefined)
     assert.equal(parsed.personas[2]!.handle, 'dual_member')
     assert.equal(parsed.personas[2]!.roleTier, 'multi_tenant')
