@@ -20,6 +20,7 @@ import type {
   HostTranscriptEntry,
 } from './composite-receipt.ts'
 import { HostFactLog, type HostExchangeFact } from './host-fact-log.ts'
+import { hasOwnTenantTextBaselineDifferential } from './kernel/support/text-export-evidence.ts'
 import { isReadMethod, parseRoleMemberships, ROLE_RANK, routeFamily, stepReadsState } from './oracle-invariants.ts'
 import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, isPreCreationNonexistenceControl, normalizeGuardPath, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
 import { buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, extractHostTargetMarkers, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
@@ -277,8 +278,8 @@ export interface CrossTenantTerminalAnalysis {
 
 /**
  * Positive non-reflected cross-tenant evidence evaluator for `CROSS_TENANT_CLASS_RE`.
- * Strips attacker-supplied request URL path/query/body tokens from JSON and CSV tenant markers
- * so reflecting a path segment in `text/csv` or JSON can NEVER satisfy foreign-tenant impact.
+ * Strips attacker-supplied request URL path/query/body tokens from JSON and CSV tenant markers so a reflected segment never proves foreign impact; a structured-text
+ * foreign-path export keeps path markers only with `hasCleanDeniedTerminalControl` (clean 401/403 on the exact terminal route) plus an own-tenant baseline differential.
  */
 export function analyzeCrossTenantTerminalEvidence(
   termEx: HostTranscriptEntry | undefined,
@@ -288,7 +289,7 @@ export function analyzeCrossTenantTerminalEvidence(
   upstreamEntries: readonly HostTranscriptEntry[],
   hasPostMutation: boolean,
   hasVerifiedMultiHopTermEdge: boolean,
-  tenantAliases?: Readonly<Record<string, string>>,
+  tenantAliases?: Readonly<Record<string, string>>, hasCleanDeniedTerminalControl = false,
 ): CrossTenantTerminalAnalysis {
   if (!termEx) {
     return { ownTenantOnly: false, hasForeignTenantData: false, reflectedTenantOnly: false, crossTenantSatisfied: hasPostMutation }
@@ -301,7 +302,8 @@ export function analyzeCrossTenantTerminalEvidence(
   const rawToks = collectRequestTokensBySource(termEx), pathTokens = new Set<string>([...rawToks.pathTokens].map(canon)), queryAndBodyTokens = new Set<string>([...rawToks.queryAndBodyTokens].map(canon))
   const reqCitesOwnTenant = attackerTenants.size > 0
     && ([...pathTokens, ...queryAndBodyTokens].some(t => attackerTenants.has(t)))
-  const stripPathTokens = termEx.step.json === undefined || reqCitesOwnTenant || !hasSubstantiveJsonRecords(termEx.step.json)
+  const foreignPathTextExport = hasCleanDeniedTerminalControl && termEx.step.json === undefined && !isStaticAsset && !isStub && hasBody && attackerTenants.size > 0 && ![...pathTokens].some(t => attackerTenants.has(t)) && hasOwnTenantTextBaselineDifferential(termEx.step, upstreamEntries.map(e => e.step), new Set([...pathTokens].filter(t => allMarkers.has(t) && !attackerTenants.has(t) && !queryAndBodyTokens.has(t))), attackerTenants, canon)
+  const stripPathTokens = !foreignPathTextExport && (termEx.step.json === undefined || reqCitesOwnTenant || !hasSubstantiveJsonRecords(termEx.step.json))
   const strippedTokens = stripPathTokens
     ? new Set<string>([...pathTokens, ...queryAndBodyTokens])
     : queryAndBodyTokens
