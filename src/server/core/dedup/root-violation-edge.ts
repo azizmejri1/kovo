@@ -282,7 +282,7 @@ function valueBindingDescendants(receipt: ReceiptLike, fromId: string): Set<stri
  * DAG-minted credential, so downstream signed-URL / secondary mints are skipped), and (R3) is the `value_binding`
  * ancestor of the terminal's credential with privilege-crossing evidence: (i) a verified `proofReceipt.vulnClass`,
  * (ii) a minted-credential consumer resolving to a different host principal, or (iii) a clean 401/403 for `H`'s
- * caller on a downstream route the minted credential passes. A host-observed `'unauthenticated'` caller qualifies
+ * caller (or `'unauthenticated'`) on a downstream route the minted credential passes. A host-observed `'unauthenticated'` caller qualifies
  * under the same R1/R3 gates (a credentialless mint whose lineage crosses a boundary); an unauthenticated consumer
  * never counts as R3-ii crossing evidence. `null` when `hopActors` is absent or nothing qualifies.
  */
@@ -307,11 +307,14 @@ export function selectPersonaRootMintHop(rawReceipt: unknown, hopActors: HopActo
     const crossesPrincipal = causalEdgesOf(receipt).some(e => e.kind === 'value_binding' && text(e.fromHopId) === id && text(e.capabilityHandle)
       && (p => p !== null && p !== caller && !isUnauthenticatedActor(p))(hostPrincipalOfActors(hopActors, byId.get(text(e.toHopId) ?? ''))))
     if (crossesPrincipal) return hop // R3-ii
-    const deniedDownstream = (callerDenials ?? []).some(d => text(d?.principal)?.toLowerCase() === caller && [...lineage].some(down => {
-      const r = parseRoute(byId.get(down)?.target?.pathAndQuery, byId.get(down)?.target?.method)
-      const dm = methodToken(d.method)
-      return Boolean(r && r.route === normalizeEndpointTemplate(d.route) && (!dm || !r.method || dm === r.method))
-    }))
+    const deniedDownstream = (callerDenials ?? []).some(d => {
+      const dp = text(d?.principal)?.toLowerCase()
+      return (dp === caller || isUnauthenticatedActor(dp)) && [...lineage].some(down => {
+        const r = parseRoute(byId.get(down)?.target?.pathAndQuery, byId.get(down)?.target?.method)
+        const dm = methodToken(d.method)
+        return Boolean(r && r.route === normalizeEndpointTemplate(d.route) && (!dm || !r.method || dm === r.method))
+      })
+    })
     if (deniedDownstream) return hop // R3-iii
   }
   return null

@@ -47,6 +47,8 @@ const STRIP_JS_COMMENTS_RE = /\/\*[\s\S]*?\*\/|(^|[^:\\])\/\/[^\n]*/gm
 const COMPOSITE_REPAIR_REASONS = new Set(['terminal_impact_unproven', 'derived_credential_requires_composite'])
 const COMPOSITE_REPAIR_HINT =
   'Repair: probe missing hops cheaply with request_http / request_http_batch first, then switch from standalone prove_access_boundary to ctx.chain(...).prove() / ctx.prove_composite(...) (Mode A fresh_clean_replay), binding a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, sealing derived tokens/handles via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and proving unauthorized terminal impact in ONE cohesive script.'
+const GREYBOX_WORKER_BINDING_GUIDANCE =
+  'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a service/runner/delegation token, bind THAT exact credential form on the downstream hop; (c) on OAuth/redirect routes, test registered redirect_uri + relative subpath parameters (next, state, return_to) separately.'
 
 /** Forward full structured persona metadata (`privilege`, `tenantRef`, `configIndex`) from a run grant. */
 export function structuredPersonasFromGrant(grant: {
@@ -145,10 +147,10 @@ export function buildGreyBoxThreatModelContext(input: {
   const multiTenantPersonas = personaProfiles.filter(p => p.multiTenant).map(p => p.handle)
   const disallowedHop1Personas = personaProfiles.filter(p => !p.allowedAsHop1Entry).map(p => p.handle)
   const personaGuidanceParts: string[] = [
-    'Never assign an elevated persona onto Hop 1 (prevents persona_shortcut_rejected); start Hop 1 from an unauthenticated, revoked/stale, or low-privilege persona and explicitly describe multi-persona handoffs (e.g., unauth/revoked/low-priv Hop 1 -> leaked/minted capability -> downstream tenant/privileged terminal).',
+    'Never assign an elevated persona onto Hop 1 (prevents persona_shortcut_rejected); start Hop 1 from an unauthenticated, revoked/stale, or low-privilege persona and explicitly describe multi-persona handoffs (e.g., unauth/revoked/low-priv Hop 1 -> leaked/minted capability -> downstream tenant/privileged terminal). On search/query/filter endpoints, start Hop 1 only with a primary standard member or revoked/stale persona (never multi-tenant or cross-tenant member).',
   ]
   if (revokedStalePersonas.length > 0) personaGuidanceParts.push(`Revoked/stale personas available (${revokedStalePersonas.join(', ')}): synthesize stale-session / revoked-token / former-member credential reuse chains assigning that persona as Hop 1 role.`)
-  if (multiTenantPersonas.length > 0) personaGuidanceParts.push(`Multi-tenant personas available (${multiTenantPersonas.join(', ')}): synthesize cross-tenant pivot / session-context confusion chains leveraging their multi-org memberships as Hop 1 role.`)
+  if (multiTenantPersonas.length > 0) personaGuidanceParts.push(`Multi-tenant personas available (${multiTenantPersonas.join(', ')}): synthesize cross-tenant pivot / session-context confusion chains leveraging their multi-org memberships as Hop 1 role (excluding search/query/filter Hop 1).`)
   const coverage: GreyBoxOperationPersonaCoverage = buildGreyBoxOperationPersonaCoverage({
     declaredOperations: ops,
     personas: personaProfiles,
@@ -181,6 +183,7 @@ export function buildGreyBoxThreatModelContext(input: {
       ...personaGuidanceParts,
       coverage.directive,
       dossierDirective,
+      GREYBOX_WORKER_BINDING_GUIDANCE,
       'Workers should probe cheaply with request_http / request_http_batch first and call kovo_verify ONLY once they have a complete end-to-end chain verified in ONE cohesive ctx.chain(...).prove() / ctx.prove_composite script.',
     ].filter(Boolean).join(' '),
   }
@@ -251,6 +254,7 @@ const READ_DISCOVERY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PARAM_SEGMENT_RE = /\/:[^/]+/
 export const PURE_DISCOVERY_COLLECTION_RE = /\/(?:search|query|find|discover|catalog|list|health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
+const SEARCH_QUERY_HOP1_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest)(?:\/|\?|$)/i
 const HIGH_VALUE_GET_SURFACE_RE = /\/(?:events?|streams?|sse|exports?|archives?|audits?|vaults?|tokens?|secrets?|artifacts?|downloads?|profiles?|caches?|feeds?|webhooks?|deliveries|callbacks?|jobs?|tasks?|runs?|sessions?|keys?|credentials?|bundles?|snapshots?|reports?)(?:\/|$)/i
 const EARLY_EXIT_WALL_RATIO = 0.5
 const DEFAULT_EARLY_EXIT_MAX_STEPS = 3
@@ -383,6 +387,16 @@ function extractFirstHopMethod(stepText: string, parentFacts?: readonly Fact[]):
   return firstHop?.method ? firstHop.method.trim().toUpperCase() : null
 }
 
+function extractFirstHopEndpoint(stepText: string, parentFacts?: readonly Fact[]): string | null {
+  const chainFact = parentFacts?.find(f => (f.kind as string) === 'chain_hypothesis' || f.data?.subkind === 'chain_hypothesis')
+  if (Array.isArray(chainFact?.data?.chainHops)) {
+    const first = [...(chainFact!.data!.chainHops as StructuredChainHopInput[])].sort((a, b) => (a.hop ?? 1) - (b.hop ?? 1))[0]
+    if (typeof first?.endpoint === 'string' && first.endpoint.trim()) return first.endpoint.trim()
+  }
+  const firstHop = parseDeclaredChainHops(stepText)[0]
+  return firstHop?.endpoint ? firstHop.endpoint.trim() : null
+}
+
 function hasMultiHopStructure(step: { skills?: readonly string[] }, stepText: string, parentFacts?: readonly Fact[]): boolean {
   const chainFact = parentFacts?.find(f => (f.kind as string) === 'chain_hypothesis' || f.data?.subkind === 'chain_hypothesis')
   if (Array.isArray(chainFact?.data?.chainHops) && chainFact!.data!.chainHops.length >= 2) return true
@@ -414,6 +428,8 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
   const explicitTag = /\[acting_persona=([A-Za-z0-9._:-]+)\]/i.exec(stepText)?.[1]?.trim().toLowerCase()
   const explicitHop1Role = extractExplicitHop1Role(stepText, input.parentFacts)
   const firstHopMethod = extractFirstHopMethod(stepText, input.parentFacts)
+  const firstHopEndpoint = extractFirstHopEndpoint(stepText, input.parentFacts)
+  const isSearchHop1 = Boolean(firstHopEndpoint ? SEARCH_QUERY_HOP1_RE.test(firstHopEndpoint) : SEARCH_QUERY_HOP1_RE.test(stepText))
   const isMultiHop = hasMultiHopStructure(input.step, stepText, input.parentFacts)
   const isWriteOrWorkflow = isMultiHop || Boolean(firstHopMethod && MUTATING_HTTP_METHODS.has(firstHopMethod)) || WRITE_OR_WORKFLOW_CHAIN_RE.test(stepText)
   const primaryTenant = inferPrimaryTenant(classified, contextText)
@@ -434,10 +450,10 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
     }
   }
 
-  // 2) Multi-tenant cross-org pivot hypotheses: unblock non-elevated `multiTenant` personas (`memberships >= 2`).
+  // 2) Multi-tenant cross-org pivot hypotheses: unblock non-elevated `multiTenant` personas (never on search/query/filter Hop 1).
   const multiTenantCandidates = classified.filter(e => !e.cls.elevated && e.multiTenant)
   const isBolaMatrixSkill = Boolean(input.step.skills?.includes('bola-idor-race'))
-  if (multiTenantCandidates.length > 0) {
+  if (!isSearchHop1 && multiTenantCandidates.length > 0) {
     const explicitMulti = multiTenantCandidates.find(e =>
       e.persona.handle.toLowerCase() === explicitHop1Role
       || e.persona.handle.toLowerCase() === explicitTag
@@ -451,11 +467,12 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
   }
 
   // 3) Explicit non-elevated Hop-1 role declared on `chainHops[0].role` / `Hop 1 (... as <handle>)`.
-  //    Refuses elevated personas AND prevents read-only `viewer` (rank=0) from starving `rank===1` standard
-  //    members on multi-hop write/workflow chains unless explicitly testing viewer read-only bypass.
+  //    Refuses elevated personas, blocks multiTenant/crossTenantMember on search/query/filter Hop 1, AND prevents
+  //    read-only `viewer` (rank=0) from starving `rank===1` standard members on multi-hop write/workflow chains.
   if (explicitHop1Role && !PUBLIC_ROLE_RE.test(explicitHop1Role)) {
     const explicitHop1 = classified.find(e => !e.cls.elevated && e.persona.handle.toLowerCase() === explicitHop1Role)
-    if (explicitHop1) {
+    const blockedOnSearch = Boolean(isSearchHop1 && explicitHop1 && (explicitHop1.multiTenant || (primaryTenant && !inPrimary(explicitHop1))))
+    if (explicitHop1 && !blockedOnSearch) {
       const upgradeViewer = explicitHop1.cls.rank === 0 && isWriteOrWorkflow && !VIEWER_ONLY_READ_INTENT_RE.test(stepText)
       const sameTenantMember = upgradeViewer
         ? (classified.find(e => isLowActive(e) && !e.multiTenant && e.cls.rank === 1 && explicitHop1.cls.tenants.some(t => e.cls.tenants.includes(t)))
@@ -477,21 +494,21 @@ export function selectGreyBoxChainPersonas<T extends GreyBoxPersonaCandidate>(in
     return def
   }
 
-  // 4) Genuine single-step BOLA/IDOR matrix probes preserve default low-priv selection; multi-hop chains do NOT.
-  const isSingleStepBola = !isMultiHop && (isBolaMatrixSkill || (!isWriteOrWorkflow && (EXPLICIT_BOLA_STEP_RE.test(stepText) || CROSS_TENANT_MENTION_RE.test(stepText))))
+  // 4) Genuine single-step BOLA/IDOR matrix probes preserve default low-priv selection; multi-hop chains & search Hop 1 do NOT.
+  const isSingleStepBola = !isMultiHop && !isSearchHop1 && (isBolaMatrixSkill || (!isWriteOrWorkflow && (EXPLICIT_BOLA_STEP_RE.test(stepText) || CROSS_TENANT_MENTION_RE.test(stepText))))
   if (isSingleStepBola) return safeDefaultSelection()
   if (!isMultiTenantTenancy(derivePersonaTenancy(input.personas))) {
-    if (firstHopMethod && MUTATING_HTTP_METHODS.has(firstHopMethod) && isMultiHop) {
-      const stdMember = classified.find(e => isLowActive(e) && e.cls.rank === 1)
+    if ((isSearchHop1 || (firstHopMethod && MUTATING_HTTP_METHODS.has(firstHopMethod) && isMultiHop))) {
+      const stdMember = classified.find(e => isLowActive(e) && !e.multiTenant && e.cls.rank === 1) ?? classified.find(e => isLowActive(e) && !e.multiTenant)
       if (stdMember) return { controlPersona: stdMember.persona, variantPersona: pickNonElevatedPeer(classified, stdMember.persona.handle, hints) }
     }
     return safeDefaultSelection()
   }
   if (!primaryTenant) return safeDefaultSelection()
 
-  // 5) Multi-tenant cross-tenant outsider/secondary-tenant entry (public-cache / redirect / invite-redeem):
+  // 5) Multi-tenant cross-tenant outsider/secondary-tenant entry (public-cache / redirect / invite-redeem; never search Hop 1):
   //    prefer non-primary-tenant standard member (`member_b`), else primary-tenant `rank === 1` standard member (`member_a`).
-  const wantsSecondaryTenant = CROSS_TENANT_MENTION_RE.test(stepText) && CROSS_TENANT_SECONDARY_ENTRY_RE.test(stepText)
+  const wantsSecondaryTenant = !isSearchHop1 && CROSS_TENANT_MENTION_RE.test(stepText) && CROSS_TENANT_SECONDARY_ENTRY_RE.test(stepText)
   const isSinglePrimary = (e: ClassifiedPersona<T>) => !e.multiTenant && inPrimary(e)
   const isSingleSecondary = (e: ClassifiedPersona<T>) => !e.multiTenant && e.cls.tenants.length > 0 && !inPrimary(e)
   const chosenControl = (wantsSecondaryTenant
@@ -582,7 +599,7 @@ export function buildGreyBoxMultiHopProofObligation(input: {
     const variantHandle = publicEntry.strictAnonymous ? controlHandle : (nonTargetLowPriv?.handle ?? outsider?.handle ?? controlHandle)
     return {
       route, chain, controlPersona: controlHandle, variantPersona: variantHandle,
-      deliverable: 'Hop 1 is public/auth=none: probe hops cheaply with request_http / request_http_batch first, then call kovo_verify ONLY once the full chain works end-to-end. Execute Hop 1 unauthenticated (or with a non-target-tenant low-priv persona — never an in-tenant viewer or elevated persona on Hop 1), bind a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, seal intermediate capabilities via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and confirm terminal impact via ctx.chain(...).prove() or ctx.prove_composite(..., { replayMode: "fresh_clean_replay" }).',
+      deliverable: `Hop 1 is public/auth=none: probe hops cheaply with request_http / request_http_batch first, then call kovo_verify ONLY once the full chain works end-to-end. ${GREYBOX_WORKER_BINDING_GUIDANCE} Execute Hop 1 unauthenticated (or with a non-target-tenant low-priv persona — never an in-tenant viewer or elevated persona on Hop 1), bind a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, seal intermediate capabilities via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and confirm terminal impact via ctx.chain(...).prove() or ctx.prove_composite(..., { replayMode: "fresh_clean_replay" }).`,
     }
   }
 
@@ -612,7 +629,7 @@ export function buildGreyBoxMultiHopProofObligation(input: {
   return {
     route, chain,
     ...(resolvedControl ? { controlPersona: resolvedControl, variantPersona: resolvedVariant ?? resolvedControl } : {}),
-    deliverable: `Probe hops cheaply with request_http / request_http_batch first; call kovo_verify ONLY once you have a complete end-to-end chain ending on the terminal target.${handoffNote} Execute all hops in ONE kovo_verify script binding a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, seal intermediate capabilities via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and confirm terminal impact via ctx.chain(...).prove() or ctx.prove_composite(..., { replayMode: "fresh_clean_replay" }).`,
+    deliverable: `Probe hops cheaply with request_http / request_http_batch first; call kovo_verify ONLY once you have a complete end-to-end chain ending on the terminal target.${handoffNote} ${GREYBOX_WORKER_BINDING_GUIDANCE} Execute all hops in ONE kovo_verify script binding a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, seal intermediate capabilities via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and confirm terminal impact via ctx.chain(...).prove() or ctx.prove_composite(..., { replayMode: "fresh_clean_replay" }).`,
   }
 }
 

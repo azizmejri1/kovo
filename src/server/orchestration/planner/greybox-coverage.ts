@@ -54,14 +54,19 @@ const CODE_AUDIT_CLOSED_STATUSES = new Set([
 const NOISE_HEALTH_PATH_RE = /\/(?:health|healthz|ready|readyz|livez|metrics|ping|version)(?:\/|$)/i
 const PURE_NOISE_DISCOVERY_RE = /\/(?:search|query|find|discover|catalog|list|health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
 const STREAM_EVENT_SURFACE_RE = /\/(?:events?|streams?|sse|feeds?|subscribe|notifications?|webhooks?|deliveries|callbacks?)(?:\/|$)/i
-const SEARCH_QUERY_SURFACE_RE = /\/(?:search|query|find|filter|lookup|index|discover)(?:\/|$)/i
+const SEARCH_QUERY_SURFACE_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest|index|discover)(?:\/|$)/i
 const CACHE_EXPORT_SURFACE_RE = /\/(?:caches?|exports?|archives?|downloads?|reports?|snapshots?|bundles?|artifacts?|files?|backups?)(?:\/|$)/i
 const AUTH_TOKEN_SURFACE_RE = /\/(?:auth|oauth|tokens?|invites?|sessions?|keys?|pats?|credentials?|login|register|exchange|mint|sign|grants?|tickets?|redirects?)(?:\/|$)/i
 const HIGH_VALUE_GET_OP_RE = /\/(?:events?|streams?|sse|exports?|archives?|audits?|vaults?|tokens?|secrets?|artifacts?|downloads?|profiles?|caches?|feeds?|webhooks?|deliveries|callbacks?|jobs?|tasks?|runs?|sessions?|keys?|credentials?|bundles?|snapshots?|reports?)(?:\/|$)/i
 const PRODUCER_BRIDGE_OP_RE = /\/(?:events?|streams?|sse|webhooks?|callbacks?|tokens?|mint|exchange|sign|invites?|oauth|auth|login|register|sessions?|jobs?|tasks?|runs?|uploads?|shares?|links?|caches?|relays?|keys?|tickets?|grants?)(?:\/|$)/i
 const HIGH_IMPACT_TERM_OP_RE = /\/(?:admin|internal|exports?|archives?|downloads?|secrets?|vaults?|audits?|billing|plans?|roles?|permissions?|policies?|members?|settings?|config|deploy|execute|delete|transfer|approve|impersonate|credentials?|keys?|records?|orders?|invoices?|projects?|users?|orgs?|tenants?|accounts?|files?|artifacts?|bundles?|snapshots?)(?:\/|$)/i
 const MINTED_CAPABILITY_HOP_RE = /\b(?:mint(?:ed|s|ing)?|issu(?:e|ed|es|ing)|exchang(?:e|ed|ing)|resolv(?:e|ed|ing)|redeem(?:ed|ing)?|forg(?:e|ed|ing)|impersonat(?:e|ed|ing)|token|jwt|session|cookie|credential|invite|oauth|bearer|pat|api[-_\s]?key|grant|elevat(?:e|ed|ion)|privilege|scope)\b/i
-const HIGH_IMPACT_MUTATION_TERMINAL_RE = /\/(?:approve|approval|transfer|transfers|payout|payouts|withdraw|disburse|roles?|permissions?|policies?|billing|plans?|admin|internal|execute|deploy|delete|revoke|impersonate|secrets?|vaults?|keys?|tokens?|members?|invites?|settings?|config|exports?|webhooks?|automations?|orders?|invoices?|records?|projects?|accounts?|orgs?|tenants?)(?:\/|$)/i
+const FINALIZE_PRIVILEGED_ACTION_RE = /\/(?:approve|approval|release|transfer|transfers|capture|settle|promote|sync|deploy|execute|grant|escalate|admin|vaults?|audits?|exports?|disburse|complete|finalize)(?:\/|$)/i
+const TERMINAL_FINALIZE_LEAF_RE = /\/(?:approve|approval|release|transfer|capture|settle|sync|deploy|execute|grant|escalate|disburse|complete|finalize|publish|activate|exports?|audits?|vaults?)$/i
+const GENERIC_SETUP_LEAF_RE = /\/(?:rebind|revoke|update|edit|patch|prepare|stage|draft|configure|bind|attach|link|setup)$/i
+const SETUP_OR_STAGE_POST_LEAF_RE = /\/(?:rebind|promote|stage|prepare|draft|configure|bind|attach|link|setup|submit|request|update|edit|queue|schedule|init)$/i
+const RESOURCE_ACTION_PATH_RE = /^(\/.+\/:[^/]+)\/([^/]+)$/
+const HIGH_IMPACT_MUTATION_TERMINAL_RE = /\/(?:approve|approval|release|transfer|transfers|capture|settle|promote|sync|payout|payouts|withdraw|disburse|roles?|permissions?|policies?|billing|plans?|admin|internal|execute|deploy|grant|escalate|delete|revoke|impersonate|secrets?|vaults?|audits?|keys?|tokens?|members?|invites?|settings?|config|exports?|webhooks?|automations?|orders?|invoices?|records?|projects?|accounts?|orgs?|tenants?)(?:\/|$)/i
 
 export function normalizeHopEndpoint(raw: string): { origin?: string; path: string } {
   const trimmed = raw.trim()
@@ -329,7 +334,7 @@ export function buildGreyBoxOperationPersonaCoverage(input: {
     if (isPublicAuthSpec(op.authRequirement)) recommended.push('unauthenticated')
     if (tiers.standard_member.length > 0 && (surfaceKind !== 'other_read' || stepCount === 0)) recommended.push('standard_member')
     if (tiers.revoked_stale.length > 0 && surfaceKind !== 'other_read') recommended.push('revoked_stale')
-    if (tiers.cross_tenant_member.length > 0 && surfaceKind !== 'other_read') recommended.push('cross_tenant_member')
+    if (tiers.cross_tenant_member.length > 0 && surfaceKind !== 'other_read' && surfaceKind !== 'search_query') recommended.push('cross_tenant_member')
     if (tiers.multi_tenant.length > 0 && surfaceKind !== 'other_read' && surfaceKind !== 'search_query') recommended.push('multi_tenant')
     uncoveredBySurface[surfaceKind] += 1
     entries.push({ origin: op.origin, method: op.method.toUpperCase(), endpoint, pathTemplate: norm, surfaceKind, ...(op.authRequirement ? { authRequirement: op.authRequirement } : {}), stepCount, recommendedPersonaTiers: recommended })
@@ -484,9 +489,9 @@ export function synthesizeCoverageGuidedGreyBoxChains(input: {
   return synthesized
 }
 
-interface MintedReadOnlyLineage {
-  findingId: string; entryHops: StructuredChainHopInput[]; readOnlyTerminal: StructuredChainHopInput
-  sealedCapabilities: string[]; lineageOrigin: string
+interface MintedEscalationLineage {
+  findingId: string; entryHops: StructuredChainHopInput[]; terminalHop: StructuredChainHopInput
+  isReadOnly: boolean; sealedCapabilities: string[]; lineageOrigin: string
 }
 
 const asRecord = (v: unknown): Record<string, unknown> | null =>
@@ -496,35 +501,31 @@ type StoredFindingRow = ReturnType<Store['queryFindings']>[number]
 type StoredReplaySpec = ReturnType<Store['listReplaySpecs']>[number]
 
 function extractCompositeReceiptForFinding(finding: StoredFindingRow, replaySpec?: StoredReplaySpec): Record<string, unknown> | null {
-  const specProof = asRecord(replaySpec?.proofReceipt)
-  const ev = asRecord((finding as unknown as Record<string, unknown>).evidence)
-  const pr = asRecord(ev?.proofReceipt)
-  return asRecord(specProof?.compositeReceipt) ?? asRecord(ev?.compositeReceipt) ?? asRecord(pr?.compositeReceipt)
+  const specProof = asRecord(replaySpec?.proofReceipt), ev = asRecord((finding as unknown as Record<string, unknown>).evidence)
+  return asRecord(specProof?.compositeReceipt) ?? asRecord(ev?.compositeReceipt) ?? asRecord(asRecord(ev?.proofReceipt)?.compositeReceipt)
 }
 
 function resolveFindingEndpointHint(finding: StoredFindingRow): string {
   const raw = finding as unknown as Record<string, unknown>
-  if (typeof raw.endpoint === 'string' && raw.endpoint.trim()) return raw.endpoint.trim()
-  if (typeof raw.url === 'string' && raw.url.trim()) return raw.url.trim()
-  return ''
+  return typeof raw.endpoint === 'string' && raw.endpoint.trim() ? raw.endpoint.trim() : (typeof raw.url === 'string' && raw.url.trim() ? raw.url.trim() : '')
 }
 
-function extractMintedReadOnlyLineage(finding: StoredFindingRow, replaySpec?: StoredReplaySpec): MintedReadOnlyLineage | null {
+function extractMintedEscalationLineage(finding: StoredFindingRow, replaySpec?: StoredReplaySpec): MintedEscalationLineage | null {
   const receipt = extractCompositeReceiptForFinding(finding, replaySpec)
   if (!receipt || !Array.isArray(receipt.hops) || receipt.hops.length < 2) return null
   const rawHops = receipt.hops.map(asRecord).filter((h): h is Record<string, unknown> => Boolean(h))
   if (rawHops.length < 2) return null
-
   const terminalHopId = typeof asRecord(receipt.terminalImpact)?.terminalHopId === 'string' ? (asRecord(receipt.terminalImpact)!.terminalHopId as string) : null
   const idx = terminalHopId ? rawHops.findIndex(h => h.hopId === terminalHopId) : rawHops.length - 1
-  const termIdx = idx >= 0 ? idx : rawHops.length - 1
-  const termHop = rawHops[termIdx]!, termTarget = asRecord(termHop.target)
+  const termIdx = idx >= 0 ? idx : rawHops.length - 1, termHop = rawHops[termIdx]!, termTarget = asRecord(termHop.target)
   const endpointHint = resolveFindingEndpointHint(finding)
   const termMethod = (typeof termTarget?.method === 'string' && termTarget.method.trim()
     ? termTarget.method.trim().toUpperCase()
     : (/^(GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE)\b/i.exec(endpointHint)?.[1]?.toUpperCase() ?? 'GET'))
-  if (!READ_ONLY_HTTP_METHODS.has(termMethod)) return null
-
+  const termPath = normalizeHopEndpoint(typeof termTarget?.pathAndQuery === 'string' && termTarget.pathAndQuery.trim() ? termTarget.pathAndQuery.trim() : '/').path
+  const isReadOnly = READ_ONLY_HTTP_METHODS.has(termMethod)
+  const isSetupMutation = termMethod === 'PATCH' || termMethod === 'PUT' || (termMethod === 'POST' && SETUP_OR_STAGE_POST_LEAF_RE.test(termPath))
+  if (!isReadOnly && !isSetupMutation) return null
   const entryRawHops = rawHops.filter((_, i) => i !== termIdx)
   if (!entryRawHops.length) return null
   const sealedCaps = new Set<string>()
@@ -543,34 +544,32 @@ function extractMintedReadOnlyLineage(finding: StoredFindingRow, replaySpec?: St
     }
   }
   if (!hasMintedSignal) return null
-
   const toHopInput = (h: Record<string, unknown>, hopNum: number): StructuredChainHopInput => {
     const target = asRecord(h.target)
     return {
-      hop: hopNum,
-      origin: typeof target?.origin === 'string' && target.origin.trim() ? target.origin.trim() : finding.origin,
+      hop: hopNum, origin: typeof target?.origin === 'string' && target.origin.trim() ? target.origin.trim() : finding.origin,
       method: typeof target?.method === 'string' && target.method.trim() ? target.method.trim().toUpperCase() : 'POST',
       endpoint: normalizeHopEndpoint(typeof target?.pathAndQuery === 'string' && target.pathAndQuery.trim() ? target.pathAndQuery.trim() : '/').path,
     }
   }
   const entryHops = entryRawHops.map((h, i) => toHopInput(h, i + 1))
-  const readOnlyTerminal = { ...toHopInput(termHop, entryHops.length + 1), method: termMethod }
-  return { findingId: finding.id, entryHops, readOnlyTerminal, sealedCapabilities: [...sealedCaps].slice(0, 6), lineageOrigin: entryHops[0]?.origin ?? finding.origin }
+  const terminalHop = { ...toHopInput(termHop, entryHops.length + 1), method: termMethod }
+  return { findingId: finding.id, entryHops, terminalHop, isReadOnly, sealedCapabilities: [...sealedCaps].slice(0, 6), lineageOrigin: entryHops[0]?.origin ?? finding.origin }
 }
 
-function selectUncoveredMutatingTerminals(
-  mutatingOps: readonly WorldGraphDeclaredOperation[],
-  lineage: MintedReadOnlyLineage,
-  fallbackOrigin: string,
-): WorldGraphDeclaredOperation[] {
+const scoreMutatingTerminal = (op: WorldGraphDeclaredOperation, lineage: MintedEscalationLineage): number => {
+  const norm = normalizeRouteTemplate(op.pathTemplate), isPost = op.method.toUpperCase() === 'POST'
+  return (FINALIZE_PRIVILEGED_ACTION_RE.test(norm) ? 20 : 0) + (isPost && TERMINAL_FINALIZE_LEAF_RE.test(norm) ? 6 : 0)
+    + (HIGH_IMPACT_MUTATION_TERMINAL_RE.test(norm) ? 10 : 0) - (GENERIC_SETUP_LEAF_RE.test(norm) ? 8 : 0)
+    + (op.origin === lineage.terminalHop.origin ? 4 : op.origin === lineage.lineageOrigin ? 3 : 0)
+    + (/\/:[^/]+/.test(norm) ? 2 : 0) + ((op.bodyKeys?.length ?? 0) > 0 ? 1 : 0)
+}
+
+function selectUncoveredMutatingTerminals(mutatingOps: readonly WorldGraphDeclaredOperation[], lineage: MintedEscalationLineage, fallbackOrigin: string): WorldGraphDeclaredOperation[] {
   const entryKeys = new Set(lineage.entryHops.map(h => `${h.origin ?? fallbackOrigin}|${(h.method ?? 'POST').toUpperCase()}|${normalizeRouteTemplate(h.endpoint)}`))
-  const score = (op: WorldGraphDeclaredOperation) =>
-    (HIGH_IMPACT_MUTATION_TERMINAL_RE.test(op.pathTemplate) ? 10 : 0)
-    + (op.origin === lineage.readOnlyTerminal.origin ? 4 : op.origin === lineage.lineageOrigin ? 3 : 0)
-    + (/\/:[^/]+/.test(op.pathTemplate) ? 2 : 0) + ((op.bodyKeys?.length ?? 0) > 0 ? 1 : 0)
   const candidates = mutatingOps
     .filter(op => !entryKeys.has(`${op.origin}|${op.method.toUpperCase()}|${normalizeRouteTemplate(op.pathTemplate)}`))
-    .sort((a, b) => (score(b) - score(a)) || a.pathTemplate.localeCompare(b.pathTemplate))
+    .sort((a, b) => (scoreMutatingTerminal(b, lineage) - scoreMutatingTerminal(a, lineage)) || a.pathTemplate.localeCompare(b.pathTemplate))
   const top: WorldGraphDeclaredOperation[] = [], seenPrefixes = new Set<string>()
   for (const op of candidates) {
     const pfx = prefixKeyOf(op)
@@ -579,6 +578,20 @@ function selectUncoveredMutatingTerminals(
     if (top.length >= 3) break
   }
   return top
+}
+
+function selectSiblingFinalizationTerminals(mutatingOps: readonly WorldGraphDeclaredOperation[], lineage: MintedEscalationLineage): WorldGraphDeclaredOperation[] {
+  const termNorm = normalizeRouteTemplate(lineage.terminalHop.endpoint), termOrigin = lineage.terminalHop.origin ?? lineage.lineageOrigin
+  const actionMatch = RESOURCE_ACTION_PATH_RE.exec(termNorm)
+  const familyPrefix = actionMatch?.[1] ?? (/^(\/.+\/:[^/]+)$/.exec(termNorm)?.[1] ?? null), curAction = actionMatch?.[2]?.toLowerCase() ?? ''
+  if (!familyPrefix) return []
+  const isPostSetup = (lineage.terminalHop.method ?? '').toUpperCase() === 'POST'
+  return mutatingOps.filter(op => {
+    if (op.origin !== termOrigin || op.method.toUpperCase() !== 'POST') return false
+    const m = RESOURCE_ACTION_PATH_RE.exec(normalizeRouteTemplate(op.pathTemplate))
+    if (!m || m[1] !== familyPrefix || m[2]!.toLowerCase() === curAction) return false
+    return isPostSetup ? TERMINAL_FINALIZE_LEAF_RE.test(normalizeRouteTemplate(op.pathTemplate)) : FINALIZE_PRIVILEGED_ACTION_RE.test(normalizeRouteTemplate(op.pathTemplate))
+  }).sort((a, b) => (scoreMutatingTerminal(b, lineage) - scoreMutatingTerminal(a, lineage)) || a.pathTemplate.localeCompare(b.pathTemplate)).slice(0, 3)
 }
 
 /**
@@ -636,14 +649,16 @@ export function escalateMintedCapabilityReadOnlyFindings(
     if (created.length >= maxSteps) break
     const tag = `[mint_escalation:${finding.id}]`
     if (existingBlob.includes(tag)) continue
-    const lineage = extractMintedReadOnlyLineage(finding, finding.replaySpecId ? specById.get(finding.replaySpecId) : undefined)
+    const lineage = extractMintedEscalationLineage(finding, finding.replaySpecId ? specById.get(finding.replaySpecId) : undefined)
     if (!lineage) continue
-    const topTargets = selectUncoveredMutatingTerminals(mutatingOps, lineage, finding.origin)
+    const topTargets = lineage.isReadOnly
+      ? selectUncoveredMutatingTerminals(mutatingOps, lineage, finding.origin)
+      : selectSiblingFinalizationTerminals(mutatingOps, lineage)
     if (!topTargets.length) continue
-    const primary = topTargets[0]!
+    const primary = topTargets[0]!, baseHops = lineage.isReadOnly ? lineage.entryHops : [...lineage.entryHops, lineage.terminalHop]
     const chainHops: StructuredChainHopInput[] = [
-      ...lineage.entryHops,
-      { hop: lineage.entryHops.length + 1, origin: primary.origin, method: primary.method.toUpperCase(), endpoint: formatDeclaredOpTarget(primary) },
+      ...baseHops,
+      { hop: baseHops.length + 1, origin: primary.origin, method: primary.method.toUpperCase(), endpoint: formatDeclaredOpTarget(primary) },
     ]
     const origins = [...new Set(chainHops.map(h => h.origin ?? finding.origin).filter(o => assetByOrigin.has(o)))]
     const targetAssetIds = origins.map(o => assetByOrigin.get(o)!.id)
@@ -652,12 +667,10 @@ export function escalateMintedCapabilityReadOnlyFindings(
     const termLabel = `${primary.method.toUpperCase()} ${formatDeclaredOpTarget(primary)}`
     const title = `Minted-capability escalation · ${lineage.entryHops[0]!.method ?? 'POST'} ${lineage.entryHops[0]!.endpoint} -> ${termLabel} (${originHost(primary.origin)})`.slice(0, 200)
     const alternates = topTargets.slice(1).map(op => `${op.method.toUpperCase()} ${formatDeclaredOpTarget(op)} (${originHost(op.origin)})`).join(', ')
-    const hypothesis = [
-      `${tag} Escalate confirmed read-only finding (${lineage.readOnlyTerminal.method} ${lineage.readOnlyTerminal.endpoint}) by chaining the exact minted capability lineage onto uncovered state-mutating OpenAPI terminal(s): ${canonical}.`,
-      alternates ? `Additional uncovered mutating terminals: ${alternates}.` : '',
-      lineage.sealedCapabilities.length ? `Minted capability refs: ${lineage.sealedCapabilities.join(', ')}.` : '',
-      MODE_A_COMPOSITE_PROOF_DIRECTIVE,
-    ].filter(Boolean).join(' ').slice(0, 1200)
+    const lead = lineage.isReadOnly
+      ? `${tag} Escalate confirmed read-only finding (${lineage.terminalHop.method} ${lineage.terminalHop.endpoint}) by chaining the exact minted capability lineage onto uncovered state-mutating OpenAPI terminal(s): ${canonical}.`
+      : `${tag} Escalate confirmed setup/rebind mutation (${lineage.terminalHop.method} ${lineage.terminalHop.endpoint}) to sibling finalization terminal (${termLabel}) — prove the full end-to-end chain from minted root through setup mutation to finalization in ONE Mode-A kovo_verify script: ${canonical}.`
+    const hypothesis = [lead, alternates ? `Additional uncovered mutating terminals: ${alternates}.` : '', lineage.sealedCapabilities.length ? `Minted capability refs: ${lineage.sealedCapabilities.join(', ')}.` : '', MODE_A_COMPOSITE_PROOF_DIRECTIVE].filter(Boolean).join(' ').slice(0, 1200)
     let chainFactId: string | null = null
     if (anchorWorker) {
       try {

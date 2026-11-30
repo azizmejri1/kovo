@@ -53,19 +53,26 @@ export interface GreyBoxBehavioralDossier {
   anomalies: BehavioralDossierAnomaly[]; routes: BehavioralRouteProfile[]
   graphql: BehavioralGraphqlSummary[]; producerConsumerLinks: BehavioralProducerConsumerLink[]
 }
+export interface BehavioralRouteCompact {
+  origin: string; method: string; path: string; statuses: Record<string, number>
+  elicitedError?: string; streamEventKeys?: Record<string, string>; headers?: Record<string, string>
+}
 export interface GreyBoxBehavioralDossierSummary {
   probesExecuted: number; anomalies: BehavioralDossierAnomaly[]
   producerConsumerLinks: BehavioralProducerConsumerLink[]
   elicitedErrors: Array<{ origin: string; method: string; path: string; error: string }>
   graphql: BehavioralGraphqlSummary[]
+  routes?: BehavioralRouteCompact[]
 }
 
 export const BEHAV_DOSSIER_PROMPT_MAX_BYTES = 10_240
 const DEFAULT_MAX_PROBES = 320, HARD_MAX_PROBES = 360, RESERVED_DISCOVERY_PROBES = 90, DEFAULT_WALL_TIMEOUT_MS = 15_000, DEFAULT_CONCURRENCY = 10, HARD_MAX_CONCURRENCY = 12, DEFAULT_REQUEST_TIMEOUT_MS = 3_500, DEFAULT_STREAM_TIMEOUT_MS = 1_500, ELICITED_ERROR_MAX_CHARS = 120, MAX_SCHEMA_KEYS = 24, MAX_LINKS = 24
 const READ_METHODS = new Set(['GET', 'HEAD']), SAFE_ELICIT_METHODS = new Set(['POST', 'PATCH', 'PUT'])
 const STREAM_PATH_RE = /\/(?:events?|streams?|sse|subscribe|watch|feed|notifications?)(?:\/|$)/i
+const AUTH_REDIRECT_PATH_RE = /\/(?:auth|oauth|authorize|callback|redirect|login|sso|oidc|saml)(?:\/|$)/i
 const GRAPHQL_PATH_RE = /\/graphql(?:\/|$)/i, HEALTH_PATH_RE = /\/(?:health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
-const HIGH_SIGNAL_PATH_RE = /\/(?:events?|streams?|sse|search|facets?|query|exports?|files?|downloads?|artifacts?|permissions?|roles?|tokens?|keys?|secrets?|metadata|admin|audit|docs?|invites?|webhooks?|delegat\w*|billing|invoices?|payouts?|profiles?|cache|credentials?|runners?)(?:\/|\.|$)/i
+const HIGH_SIGNAL_PATH_RE = /\/(?:events?|streams?|sse|search|facets?|query|exports?|files?|downloads?|artifacts?|permissions?|roles?|tokens?|keys?|secrets?|metadata|admin|audit|docs?|invites?|webhooks?|delegat\w*|billing|invoices?|payouts?|profiles?|cache|credentials?|runners?|auth|oauth|authorize|redirect)(?:\/|\.|$)/i
+const WRITE_PRIORITY_PATH_RE = /\/(?:auth|oauth|authorize|token|invite|approve|release|transfer|capture|settle|promote|sync|deploy|execute|grant|escalate|admin|vault|audit|export|webhook|automation|payout|order|redirect)(?:\/|$)/i
 const SEARCH_OR_LIST_PATH_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest|list)(?:\/|$)/i
 const CROSS_TENANT_SAFE_PATH_RE = /\/(?:public|static|assets?|cdn|cache|directory|catalog|invites?|share|shared|profiles?|well-known|embed)(?:\/|\.|$)|\.(?:css|js|txt|json|xml|svg|ico|html)$/i
 const PATH_PARAM_RE = /(?::([A-Za-z_][A-Za-z0-9_-]*)|\{([A-Za-z_][A-Za-z0-9_-]*)\})/g, HAS_PATH_PARAM_RE = /(?::[A-Za-z_][A-Za-z0-9_-]*|\{[A-Za-z_][A-Za-z0-9_-]*\})/
@@ -392,46 +399,56 @@ const canProbeCrossTenantOnRoute = (normPath: string, authRequirement: string | 
 }
 const readOpPriority = (op: WorldGraphDeclaredOperation): number => {
   const p = normalizeRouteTemplate(op.pathTemplate)
-  return (STREAM_PATH_RE.test(p) ? 40 : 0) + (CROSS_TENANT_SAFE_PATH_RE.test(p) ? 30 : 0) + (HIGH_SIGNAL_PATH_RE.test(p) ? 20 : 0) - (HEALTH_PATH_RE.test(p) ? 50 : 0)
+  return (STREAM_PATH_RE.test(p) ? 45 : 0) + (AUTH_REDIRECT_PATH_RE.test(p) ? 40 : 0) + (CROSS_TENANT_SAFE_PATH_RE.test(p) ? 35 : 0) + (SEARCH_OR_LIST_PATH_RE.test(p) ? 30 : 0) + (HIGH_SIGNAL_PATH_RE.test(p) ? 20 : 0) - (HEALTH_PATH_RE.test(p) ? 50 : 0)
+}
+const writeOpPriority = (op: WorldGraphDeclaredOperation): number => {
+  const p = normalizeRouteTemplate(op.pathTemplate)
+  return (AUTH_REDIRECT_PATH_RE.test(p) ? 40 : 0) + (WRITE_PRIORITY_PATH_RE.test(p) ? 30 : 0) + (HIGH_SIGNAL_PATH_RE.test(p) ? 15 : 0)
 }
 
 async function probeReadMatrix(ctx: ProbeContext, readOps: readonly WorldGraphDeclaredOperation[]): Promise<void> {
-  const orderedReads = [...readOps].sort((a, b) => readOpPriority(b) - readOpPriority(a))
-  const bareReads = orderedReads.filter(op => !op.pathTemplate.includes(':') && !op.pathTemplate.includes('{'))
-  const paramReads = orderedReads.filter(op => op.pathTemplate.includes(':') || op.pathTemplate.includes('{'))
-  const runRoutePersonas = async (op: WorldGraphDeclaredOperation, rawPath: string, resolved: string, hasTenantParam: boolean) => {
-    const normPath = normalizeRouteTemplate(op.pathTemplate), isStream = STREAM_PATH_RE.test(normPath), isHealth = HEALTH_PATH_RE.test(normPath)
-    const meta = ctx.getOrCreateMeta(op.origin, op.method, normPath, op.authRequirement)
-    const reqHeaders = isStream ? { accept: 'text/event-stream, application/json' } : { accept: 'application/json, */*;q=0.8' }
-    const timeoutMs = isStream ? ctx.streamTimeoutMs : ctx.requestTimeoutMs
-    for (const persona of ctx.personas) {
-      if ((isHealth && persona.slot !== 'primaryMember' && persona.slot !== 'anonymous') || (persona.slot === 'crossTenantMember' && !canProbeCrossTenantOnRoute(normPath, op.authRequirement, meta))) continue
-      if (persona.slot === 'multiTenant' && hasTenantParam && persona.tenants.length >= 2) {
-        for (let ti = 0; ti < 2; ti += 1) { const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolveBenignPath(rawPath, ctx.idBag, persona.tenants[ti]!), persona, headers: reqHeaders, timeoutMs }); if (ex) ctx.absorbReadResult(meta, persona, ex, false, `${persona.handle}@${ti}`) }
-        continue
-      }
-      const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolved, persona, headers: reqHeaders, timeoutMs })
-      if (!ex) continue
-      ctx.absorbReadResult(meta, persona, ex, persona.slot === 'primaryMember')
-      if ((isStream || (ex.respHeaders['content-type'] ?? '').toLowerCase().includes('text/event-stream')) && !ctx.streamCandidates.has(`${op.origin}|${normPath}`)) ctx.streamCandidates.set(`${op.origin}|${normPath}`, { origin: op.origin, path: normPath, rawPath, resolvedPath: resolved })
-    }
-  }
-  await runPool(bareReads.map(op => () => runRoutePersonas(op, op.pathTemplate, op.pathTemplate, false)), ctx.concurrency)
   const primaryTenant = ctx.primaryPersona.tenants[0]
-  const phaseBTasks: Array<() => Promise<void>> = paramReads.map(op => async () => {
-    const normPath = normalizeRouteTemplate(op.pathTemplate), rawPath = ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate
-    await runRoutePersonas(op, rawPath, resolveBenignPath(rawPath, ctx.idBag, primaryTenant), [...rawPath.matchAll(PATH_PARAM_RE)].some(m => TENANT_PARAM_RE.test(m[1] ?? m[2] ?? '')))
+  const ordered = [...readOps].sort((a, b) => readOpPriority(b) - readOpPriority(a)).map(op => {
+    const normPath = normalizeRouteTemplate(op.pathTemplate), isParam = op.pathTemplate.includes(':') || op.pathTemplate.includes('{')
+    const rawPath = isParam ? (ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate) : op.pathTemplate
+    const isStream = STREAM_PATH_RE.test(normPath), isHealth = HEALTH_PATH_RE.test(normPath)
+    const hasTenantParam = isParam && [...rawPath.matchAll(PATH_PARAM_RE)].some(m => TENANT_PARAM_RE.test(m[1] ?? m[2] ?? ''))
+    return { op, normPath, rawPath, isParam, isStream, isHealth, hasTenantParam, reqHeaders: isStream ? { accept: 'text/event-stream, application/json' } : { accept: 'application/json, */*;q=0.8' }, timeoutMs: isStream ? ctx.streamTimeoutMs : ctx.requestTimeoutMs }
   })
-  if (ctx.multiPersona && ctx.multiPersona.tenants.length >= 2) {
-    for (const op of bareReads.filter(o => !HEALTH_PATH_RE.test(o.pathTemplate)).slice(0, 6)) {
-      const meta = ctx.getOrCreateMeta(op.origin, op.method, normalizeRouteTemplate(op.pathTemplate), op.authRequirement)
-      for (let ti = 0; ti < 2; ti += 1) {
-        const tenantVal = ctx.multiPersona.tenants[ti]!
-        phaseBTasks.push(async () => { const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: op.pathTemplate, persona: ctx.multiPersona, headers: { accept: 'application/json', 'x-org-slug': tenantVal, 'x-tenant-id': tenantVal } }); if (ex) ctx.absorbReadResult(meta, ctx.multiPersona!, ex, false, `${ctx.multiPersona!.handle}@${ti}`) })
+  const runSingle = async (item: (typeof ordered)[number], persona: SelectedPersona) => {
+    const meta = ctx.getOrCreateMeta(item.op.origin, item.op.method, item.normPath, item.op.authRequirement)
+    if ((item.isHealth && persona.slot !== 'primaryMember' && persona.slot !== 'anonymous') || (persona.slot === 'crossTenantMember' && !canProbeCrossTenantOnRoute(item.normPath, item.op.authRequirement, meta))) return
+    if (persona.slot === 'multiTenant' && item.hasTenantParam && persona.tenants.length >= 2) {
+      for (let ti = 0; ti < 2; ti += 1) { const ex = await ctx.probe({ origin: item.op.origin, method: item.op.method as HttpMethod, pathAndQuery: resolveBenignPath(item.rawPath, ctx.idBag, persona.tenants[ti]!), persona, headers: item.reqHeaders, timeoutMs: item.timeoutMs }); if (ex) ctx.absorbReadResult(meta, persona, ex, false, `${persona.handle}@${ti}`) }
+      return
+    }
+    const resolved = item.isParam ? resolveBenignPath(item.rawPath, ctx.idBag, primaryTenant) : item.rawPath
+    const ex = await ctx.probe({ origin: item.op.origin, method: item.op.method as HttpMethod, pathAndQuery: resolved, persona, headers: item.reqHeaders, timeoutMs: item.timeoutMs })
+    if (!ex) return
+    ctx.absorbReadResult(meta, persona, ex, persona.slot === 'primaryMember')
+    if ((item.isStream || (ex.respHeaders['content-type'] ?? '').toLowerCase().includes('text/event-stream')) && !ctx.streamCandidates.has(`${item.op.origin}|${item.normPath}`)) ctx.streamCandidates.set(`${item.op.origin}|${item.normPath}`, { origin: item.op.origin, path: item.normPath, rawPath: item.rawPath, resolvedPath: resolved })
+  }
+  // Wave 1 (round-robin fairness): 1 primaryMember probe across ALL declared read ops (bare -> param -> health) before secondary personas
+  await runPool(ordered.filter(i => !i.isHealth && !i.isParam).map(i => () => runSingle(i, ctx.primaryPersona)), ctx.concurrency)
+  await runPool(ordered.filter(i => !i.isHealth && i.isParam).map(i => () => runSingle(i, ctx.primaryPersona)), ctx.concurrency)
+  await runPool(ordered.filter(i => i.isHealth).map(i => () => runSingle(i, ctx.primaryPersona)), ctx.concurrency)
+  // Wave 2: secondary persona variants round-robin by persona (anonymous first to prevent public-200 revoked FP)
+  const slotRank: Record<SelectedPersona['slot'], number> = { primaryMember: 0, anonymous: 1, revokedStale: 2, multiTenant: 3, crossTenantMember: 4 }
+  const secondaries = ctx.personas.filter(p => p !== ctx.primaryPersona).sort((a, b) => slotRank[a.slot] - slotRank[b.slot])
+  for (const persona of secondaries) {
+    await runPool(ordered.map(i => () => runSingle(i, persona)), ctx.concurrency)
+    if (persona.slot === 'multiTenant' && persona.tenants.length >= 2) {
+      const headerTasks: Array<() => Promise<void>> = []
+      for (const i of ordered.filter(o => !o.isParam && !o.isHealth).slice(0, 6)) {
+        const meta = ctx.getOrCreateMeta(i.op.origin, i.op.method, i.normPath, i.op.authRequirement)
+        for (let ti = 0; ti < 2; ti += 1) {
+          const tenantVal = persona.tenants[ti]!
+          headerTasks.push(async () => { const ex = await ctx.probe({ origin: i.op.origin, method: i.op.method as HttpMethod, pathAndQuery: i.rawPath, persona, headers: { accept: 'application/json', 'x-org-slug': tenantVal, 'x-tenant-id': tenantVal } }); if (ex) ctx.absorbReadResult(meta, persona, ex, false, `${persona.handle}@${ti}`) })
+        }
       }
+      await runPool(headerTasks, ctx.concurrency)
     }
   }
-  await runPool(phaseBTasks, ctx.concurrency)
 }
 
 async function probeMutatingAndDiscovery(
@@ -479,7 +496,8 @@ async function probeMutatingAndDiscovery(
     })
   }
   await runPool(discoveryTasks, ctx.concurrency)
-  await runPool(writeOps.map(op => async () => {
+  const orderedWrites = [...writeOps].sort((a, b) => writeOpPriority(b) - writeOpPriority(a))
+  await runPool(orderedWrites.map(op => async () => {
     const normPath = normalizeRouteTemplate(op.pathTemplate), rawPath = ctx.rawPaths.get(`${op.origin}|${normPath}`) ?? op.pathTemplate
     const meta = ctx.getOrCreateMeta(op.origin, op.method, normPath, op.authRequirement)
     const ex = await ctx.probe({ origin: op.origin, method: op.method as HttpMethod, pathAndQuery: resolveBenignPath(rawPath, ctx.idBag, primaryTenant), persona: ctx.primaryPersona, headers: { 'content-type': 'application/json', accept: 'application/json' }, body: '{}' })
@@ -637,12 +655,22 @@ export function compactBehavioralDossierForPrompt(dossier: GreyBoxBehavioralDoss
   return out
 }
 
-/** Ultra-compact projection for `WorldGraphSnapshot` (Round-1+ planner turns). */
-export function summarizeBehavioralDossierForWorldGraph(dossier: GreyBoxBehavioralDossier, maxBytes = 3_072): GreyBoxBehavioralDossierSummary | undefined {
+/** Ultra-compact projection for `WorldGraphSnapshot` (Round-1+ planner turns), retaining high-signal routes. */
+export function summarizeBehavioralDossierForWorldGraph(dossier: GreyBoxBehavioralDossier, maxBytes = 4_096): GreyBoxBehavioralDossierSummary | undefined {
   const elicitedErrors = dossier.routes.filter((r): r is BehavioralRouteProfile & { elicitedError: string } => Boolean(r.elicitedError)).slice(0, 12).map(r => ({ origin: r.origin, method: r.method, path: r.path, error: r.elicitedError }))
-  if (!dossier.anomalies.length && !dossier.producerConsumerLinks.length && !elicitedErrors.length && !dossier.graphql.length) return undefined
-  const summary: GreyBoxBehavioralDossierSummary = { probesExecuted: dossier.probesExecuted, anomalies: selectPrioritizedAnomalies(dossier.anomalies, 10), producerConsumerLinks: dossier.producerConsumerLinks.slice(0, 10), elicitedErrors, graphql: dossier.graphql.slice(0, 4) }
+  const routes: BehavioralRouteCompact[] = prioritizeInformativeRoutes(dossier.routes, dossier.anomalies, 12).map(r => {
+    const notable = r.headers ? Object.fromEntries(Object.entries(r.headers).filter(([k, v]) => k !== 'content-type' || v === 'text/css' || v === 'text/event-stream')) : undefined
+    return {
+      origin: r.origin, method: r.method, path: r.path, statuses: r.statuses,
+      ...(r.elicitedError ? { elicitedError: r.elicitedError } : {}),
+      ...(r.streamEventKeys ? { streamEventKeys: r.streamEventKeys } : {}),
+      ...(notable && Object.keys(notable).length ? { headers: notable } : {}),
+    }
+  })
+  if (!dossier.anomalies.length && !dossier.producerConsumerLinks.length && !elicitedErrors.length && !dossier.graphql.length && !routes.length) return undefined
+  const summary: GreyBoxBehavioralDossierSummary = { probesExecuted: dossier.probesExecuted, anomalies: selectPrioritizedAnomalies(dossier.anomalies, 10), producerConsumerLinks: dossier.producerConsumerLinks.slice(0, 10), elicitedErrors, graphql: dossier.graphql.slice(0, 4), routes }
   const fits = () => Buffer.byteLength(JSON.stringify(summary), 'utf8') <= maxBytes
-  for (const [list, floor] of [[summary.anomalies, 4], [summary.producerConsumerLinks, 4], [summary.elicitedErrors, 4], [summary.graphql, 2], [summary.anomalies, 1], [summary.producerConsumerLinks, 1], [summary.elicitedErrors, 1], [summary.graphql, 1], [summary.elicitedErrors, 0], [summary.graphql, 0], [summary.producerConsumerLinks, 0], [summary.anomalies, 0]] as const) while (list.length > floor && !fits()) (list as unknown[]).pop()
+  for (const [list, floor] of [[summary.routes!, 6], [summary.anomalies, 4], [summary.producerConsumerLinks, 4], [summary.elicitedErrors, 4], [summary.graphql, 2], [summary.routes!, 3], [summary.anomalies, 1], [summary.producerConsumerLinks, 1], [summary.elicitedErrors, 1], [summary.graphql, 1], [summary.routes!, 1], [summary.routes!, 0], [summary.elicitedErrors, 0], [summary.graphql, 0], [summary.producerConsumerLinks, 0], [summary.anomalies, 0]] as const) while (list.length > floor && !fits()) (list as unknown[]).pop()
+  if (!summary.routes?.length) delete summary.routes
   return fits() ? summary : undefined
 }

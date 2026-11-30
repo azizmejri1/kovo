@@ -43,6 +43,7 @@ import {
   rootViolationEdgeKey,
   rootViolationEdgesEquivalent,
   rootViolationQuotientMatches,
+  selectPersonaRootMintHop,
   UNAUTHENTICATED_HOP_ACTOR,
   type BlastRadiusImpact,
   type CallerDenial,
@@ -607,4 +608,87 @@ test('4: ExecVerifier.supersedeUpstreamCompositeFindings threads hopPrincipals &
   assert.equal(rowOf(ctx.storage, lateral.id).supersededByFindingId, primary.id, 'unauth POST primary supersedes low-priv GET lateral via threaded hopPrincipals + callerDenials')
   assert.equal(rowOf(ctx.storage, otherTenant.id).supersededByFindingId ?? null, null, 'distinct target tenant is never superseded')
   assert.deepEqual(blastOf(rowOf(ctx.storage, primary.id).finding).map(e => [e.origin, e.method, e.routeTemplate]), [[API, 'GET', '/v1/invoices/:id']])
+})
+
+// ---------------------------------------------------------------------------------------------
+// 5. Stream J Fix 4: R3-iii Cross-Principal Mint-Root Denial Equivalence
+// ---------------------------------------------------------------------------------------------
+
+test('5: R3-iii accepts unauthenticated auth-denial witness on value_binding lineage for authenticated mint caller, collapsing multi-mint chains cleanly while keeping non-mint & distinct tenants strict', async t => {
+  const mkMultiMintReceipt = (chainId: string, secondaryMintPath: string, terminalMethod: string, terminalPath: string, cap1: string, cap2: string): CompositeProofReceipt => ({
+    chainId,
+    terminalVulnClass: terminalMethod === 'POST' ? 'business_logic' : 'bola',
+    replayMode: 'fresh_clean_replay',
+    hops: [
+      {
+        hopId: 'h1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/invites/resolve' },
+        exchangeIds: [`${chainId}-h1`], oobEventIds: [], browserTraceIds: [],
+        claimedDelta: 'minted tenant capability', producedCapabilities: [cap1], consumedCapabilities: [],
+      },
+      {
+        hopId: 'h2', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: secondaryMintPath },
+        exchangeIds: [`${chainId}-h2`], oobEventIds: [], browserTraceIds: [],
+        claimedDelta: 'derived secondary capability', producedCapabilities: [cap2], consumedCapabilities: [cap1],
+      },
+      {
+        hopId: 'h3', surface: 'http', target: { origin: ORIGIN, method: terminalMethod, pathAndQuery: terminalPath },
+        exchangeIds: [`${chainId}-h3`], oobEventIds: [], browserTraceIds: [],
+        claimedDelta: 'terminal effect', producedCapabilities: [], consumedCapabilities: [cap2],
+      },
+    ],
+    causalEdges: [
+      { kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', capabilityHandle: cap1 },
+      { kind: 'value_binding', fromHopId: 'h2', toHopId: 'h3', capabilityHandle: cap2 },
+    ],
+    terminalImpact: {
+      terminalHopId: 'h3', claimedImpact: 'Verified.', summary: 'Verified.',
+      terminalExchangeId: `${chainId}-h3`, preChainControlExchangeIds: [], postChainReadbackExchangeIds: [],
+    },
+  } as CompositeProofReceipt)
+
+  // Chain A (58b942fb pattern): authenticated caller member_b on h1, pre-chain control denial recorded as 'unauthenticated' on h3
+  const recA = mkMultiMintReceipt('chain-58b942fb', '/v1/payouts/77/sign', 'POST', '/v1/payouts/77/approve', 'cap:h1:tokA', 'cap:h2:sigA')
+  const actorsA = { h1: 'member_b', h2: 'cap:h1:tokA', h3: 'cap:h2:sigA' }
+  const denialsA: CallerDenial[] = [{ principal: UNAUTHENTICATED_HOP_ACTOR, method: 'POST', route: '/v1/payouts/:id/approve' }]
+  const principalsA: HopPrincipalMap = { h1: 'principal:org_b:member', h3: 'principal:org_a:finance' }
+
+  // Chain B (baa06472 pattern): unauthenticated caller on same h1 mint root, unauthenticated denial on different downstream terminal
+  const recB = mkMultiMintReceipt('chain-baa06472', '/v1/exports/12/url', 'GET', '/v1/invoices/12', 'cap:h1:tokB', 'cap:h2:urlB')
+  const actorsB = { h1: UNAUTHENTICATED_HOP_ACTOR, h2: 'cap:h1:tokB', h3: 'cap:h2:urlB' }
+  const denialsB: CallerDenial[] = [{ principal: UNAUTHENTICATED_HOP_ACTOR, method: 'GET', route: '/v1/invoices/:id' }]
+  const principalsB: HopPrincipalMap = { h3: 'principal:org_a:owner' }
+
+  // R3-iii selects h1 (/v1/invites/resolve) for Chain A despite caller='member_b' and denial.principal='unauthenticated'
+  assert.equal(selectPersonaRootMintHop(recA, actorsA, denialsA)?.hopId, 'h1', 'R3-iii accepts unauthenticated denial on value_binding lineage')
+  assert.equal(selectPersonaRootMintHop(recB, actorsB, denialsB)?.hopId, 'h1')
+
+  // Negative guards: another authenticated persona denied OR off-lineage unauthenticated denial STILL rejected!
+  assert.equal(selectPersonaRootMintHop(recA, actorsA, [{ principal: 'viewer_c', method: 'POST', route: '/v1/payouts/:id/approve' }]), null, 'different authenticated persona denial rejected')
+  assert.equal(selectPersonaRootMintHop(recA, actorsA, [{ principal: UNAUTHENTICATED_HOP_ACTOR, method: 'GET', route: '/v1/unrelated' }]), null, 'off-lineage unauthenticated denial rejected')
+
+  const subjA: RootMintSubject = { origin: ORIGIN, method: 'POST', endpoint: '/v1/payouts/77/approve', vulnClass: 'business_logic', compositeReceipt: recA, hopActors: actorsA, hopPrincipals: principalsA, callerDenials: denialsA }
+  const subjB: RootMintSubject = { origin: ORIGIN, method: 'GET', endpoint: '/v1/invoices/12', vulnClass: 'bola', compositeReceipt: recB, hopActors: actorsB, hopPrincipals: principalsB, callerDenials: denialsB }
+  const subjOtherTenant: RootMintSubject = { ...subjB, hopPrincipals: { h3: 'principal:org_b:owner' } }
+
+  assert.equal(extractRootViolationEdge(subjA)?.rootStepRouteTemplate, '/v1/invites/resolve')
+  assert.equal(extractRootViolationEdge(subjB)?.rootStepRouteTemplate, '/v1/invites/resolve')
+  assert.equal(rootViolationQuotientMatches(subjA, subjB, DEFAULT_DEDUP_POLICY), true, 'Chain A and Chain B collapse into 1 root finding')
+  assert.equal(rootViolationQuotientMatches(subjA, subjOtherTenant, DEFAULT_DEDUP_POLICY), false, 'distinct target tenant stays strictly separate')
+
+  // End-to-end store chokepoint collapses Chain A + Chain B into 1 finding with blastRadius[] rolled up, keeping org_b separate
+  const ctx = await setup(t)
+  const mkRow = (id: string, s: RootMintSubject, cwe: string, sev: Finding['severity']): EvidenceFinding => ({
+    id, origin: ORIGIN, title: `chain ${id}`, status: 'confirmed', severity: sev, category: 'broken-access-control', cwe,
+    reason: `${id} reason`, remediation: 'Enforce authorization on invite resolution.', confidence: 'high',
+    evidenceIds: [`ev-${id}`], exchangeIds: [], scopeRevision: 1, findingKind: 'multi_step_chain', fingerprintHash: `fp-${id}`,
+    evidence: { compositeReceipt: s.compositeReceipt, hopActors: s.hopActors, hopPrincipals: s.hopPrincipals, callerDenials: s.callerDenials, terminalEndpoint: `${s.method} ${s.endpoint}`, hopCount: 3, multiStepChain: true },
+  } as EvidenceFinding)
+
+  const fA = upsert(ctx, mkRow(randomUUID(), subjA, 'CWE-840', 'critical'))
+  const fB = upsert(ctx, mkRow(randomUUID(), subjB, 'CWE-639', 'high'))
+  const fOther = upsert(ctx, mkRow(randomUUID(), subjOtherTenant, 'CWE-639', 'high'))
+  assert.equal(fB.id, fA.id, '58b942fb and baa06472 collapse cleanly into 1 canonical root finding')
+  assert.notEqual(fOther.id, fA.id, 'distinct target tenant stays separate')
+  assert.equal(chainRows(ctx.storage, ctx.run.id).length, 2)
+  assert.deepEqual(blastOf(rowOf(ctx.storage, fA.id).finding).map(e => e.routeTemplate), ['/v1/invoices/:id'])
 })

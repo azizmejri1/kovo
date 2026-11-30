@@ -24,6 +24,7 @@ import {
   MAX_UNPRODUCTIVE_GREYBOX_CONTINUATIONS,
 } from '../src/server/orchestration/planner/greybox-coverage.ts'
 import {
+  buildGreyBoxMultiHopProofObligation,
   buildGreyBoxThreatModelContext,
   evaluateGreyBoxEarlyExitGuard,
   selectGreyBoxChainPersonas,
@@ -817,4 +818,189 @@ test('Bug 4: maintainGreyBoxDispatchQueue fires escalateMintedCapabilityReadOnly
   // Idempotent on subsequent busy-queue ticks
   const again = maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 3, sourceMounted: false, hasLlmProfile: true })
   assert.equal(again.length, 0, 'idempotent on subsequent ticks with freeSlots <= 0')
+})
+
+test('Stream J Fix 2: impact-tier ranking prefers finalize/privileged actions over rebind/revoke/update AND escalates setup/rebind mutations to sibling finalization POST', async (t: TestContext) => {
+  const { storage } = makeStore(t)
+  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], tier: 2 })
+  const asset = run.candidates.find(c => run.approved.includes(c.id))!
+  const worker = storage.makeWorker(run, 'investigation', asset, 'Grey-box worker', 'Verify minted escalations')
+
+  storage.upsertProjectSpecRaw(run.projectId, {
+    name: 'ops-openapi.json',
+    kind: 'openapi',
+    origin: ORIGIN_API,
+    content: JSON.stringify({
+      openapi: '3.0.3',
+      paths: {
+        '/v1/invites/resolve': { post: { security: [] } },
+        '/v1/tokens/mint': { post: { security: [{ bearer: [] }] } },
+        '/v1/invoices': { get: { security: [{ bearer: [] }] } },
+        '/v1/accounts/{id}/update': { patch: { security: [{ bearer: [] }] } },
+        '/v1/sessions/{id}/revoke': { post: { security: [{ bearer: [] }] } },
+        '/v1/payouts/{id}/rebind': { patch: { security: [{ bearer: [] }] } },
+        '/v1/payouts/{id}/approve': { post: { security: [{ bearer: [] }] } },
+        '/v1/deployments/{id}/promote': { post: { security: [{ bearer: [] }] } },
+        '/v1/deployments/{id}/release': { post: { security: [{ bearer: [] }] } },
+      },
+    }),
+  })
+
+  const recordFinding = (id: string, entryPath: string, termMethod: 'GET' | 'PATCH' | 'POST', termPath: string, cap: string) => {
+    const receipt = {
+      chainId: `chain-${id}`, terminalVulnClass: 'privilege_escalation', replayMode: 'fresh_clean_replay',
+      hops: [
+        { hopId: 'h1', surface: 'http', target: { origin: ORIGIN_API, method: 'POST', pathAndQuery: entryPath }, exchangeIds: [`${id}-1`], claimedDelta: 'minted token', producedCapabilities: [cap], consumedCapabilities: [] },
+        { hopId: 'h2', surface: 'http', target: { origin: ORIGIN_API, method: termMethod, pathAndQuery: termPath }, exchangeIds: [`${id}-2`], claimedDelta: 'terminal effect', producedCapabilities: [], consumedCapabilities: [cap] },
+      ],
+      causalEdges: [{ kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', capabilityHandle: cap }],
+      terminalImpact: { terminalHopId: 'h2', claimedImpact: 'Confirmed', preChainControlExchangeIds: ['ctrl'], postChainReadbackExchangeIds: [`${id}-2`] },
+    }
+    const spec = storage.createReplaySpec(run, worker, id, {
+      version: 1, origin: ORIGIN_API, title: `replay-${id}`, category: 'broken-access-control', cwe: 'CWE-863', severity: 'high',
+      severityRationale: 'mint', impact: 'impact', remediation: 'fix', class: 'access_control_differential',
+      steps: [{ id: 's1', method: termMethod, url: `${ORIGIN_API}${termPath}` }], expect: { status: [200] },
+    } as unknown as Parameters<typeof storage.createReplaySpec>[3], [ORIGIN_API], {
+      verifiedInline: true,
+      lastVerificationDiff: { verdict: 'confirmed', summary: 'ok', expected: { status: 403 }, observed: { status: 200 }, stepDiffs: [] } as unknown as NonNullable<Parameters<typeof storage.createReplaySpec>[5]>['lastVerificationDiff'],
+    })
+    storage.setReplaySpecProof(run.id, spec.id, {
+      replaySpecId: spec.id, findingId: id, verdict: 'confirmed', runtime: 'ts', scriptSha256: 'd'.repeat(64), artifactId: `art-${id}`, createdAt: Date.now(), compositeReceipt: receipt,
+    } as unknown as Parameters<typeof storage.setReplaySpecProof>[2])
+    storage.upsertChainFinding(run, asset.id, {
+      id, checkId: 'chain', caseId: id, origin: ORIGIN_API, category: 'broken-access-control', severity: 'high', status: 'confirmed',
+      title: `Finding ${id}`, summary: 'ok', reason: 'ok', remediation: 'fix', cwe: 'CWE-863', evidenceIds: [], scopeRevision: run.scopeRevision,
+      evidence: { compositeReceipt: receipt },
+    } as unknown as Parameters<typeof storage.upsertChainFinding>[2], spec.id, [ORIGIN_API], { verificationClass: 'runtime_confirmed' })
+  }
+
+  // 1) Read-only minted finding should rank POST /v1/payouts/:id/approve (or release) ahead of generic update/revoke/rebind
+  recordFinding('f-ro-rank', '/v1/invites/resolve', 'GET', '/v1/invoices', 'cap:h1:fin_tok')
+  // 2) Setup PATCH /v1/payouts/p-1/rebind should escalate through rebind to sibling POST /v1/payouts/:id/approve
+  recordFinding('f-rebind', '/v1/invites/resolve', 'PATCH', '/v1/payouts/p-1/rebind', 'cap:h1:payout_tok')
+  // 3) Intermediate POST /v1/deployments/d-1/promote should escalate through promote to sibling POST /v1/deployments/:id/release
+  recordFinding('f-promote', '/v1/tokens/mint', 'POST', '/v1/deployments/d-1/promote', 'cap:h1:deploy_tok')
+
+  // Strict 0% under --no-llm, tier 0, white-box
+  assert.deepEqual(escalateMintedCapabilityReadOnlyFindings(storage, run, { noLlm: true, hasLlmProfile: true, maxSteps: 4 }), [])
+  assert.deepEqual(escalateMintedCapabilityReadOnlyFindings(storage, run, { capabilityTier: 0, hasLlmProfile: true, maxSteps: 4 }), [])
+  assert.deepEqual(escalateMintedCapabilityReadOnlyFindings(storage, run, { sourceMounted: true, hasLlmProfile: true, maxSteps: 4 }), [])
+
+  const escalated = escalateMintedCapabilityReadOnlyFindings(storage, run, { sourceMounted: false, hasLlmProfile: true, maxSteps: 4 })
+  assert.equal(escalated.length, 3, 'escalates read-only finding + both intermediate setup/promote findings')
+
+  const roStep = escalated.find(s => s.hypothesis.includes('[mint_escalation:f-ro-rank]'))!
+  assert.ok(roStep, 'read-only finding escalated')
+  assert.equal(roStep.priority, 95)
+  assert.ok(
+    roStep.title.includes('/v1/payouts/:id/approve') || roStep.title.includes('/v1/deployments/:id/release'),
+    `impact-tier ranking selects finalize action ahead of update/revoke/rebind (got ${roStep.title})`,
+  )
+
+  const rebindStep = escalated.find(s => s.hypothesis.includes('[mint_escalation:f-rebind]'))!
+  assert.ok(rebindStep, 'PATCH rebind escalated to sibling POST approve')
+  assert.equal(rebindStep.priority, 95)
+  assert.ok(rebindStep.hypothesis.includes('Hop 1 (POST /v1/invites/resolve) -> Hop 2 (PATCH /v1/payouts/:id/rebind) -> Hop 3 (POST /v1/payouts/:id/approve)'))
+  assert.ok(rebindStep.hypothesis.includes('ONE Mode-A kovo_verify script'))
+
+  const promoteStep = escalated.find(s => s.hypothesis.includes('[mint_escalation:f-promote]'))!
+  assert.ok(promoteStep, 'POST promote escalated to sibling POST release')
+  assert.equal(promoteStep.priority, 95)
+  assert.ok(promoteStep.hypothesis.includes('Hop 1 (POST /v1/tokens/mint) -> Hop 2 (POST /v1/deployments/:id/promote) -> Hop 3 (POST /v1/deployments/:id/release)'))
+
+  // Confirmed finalization terminal (POST /v1/deployments/d-2/release) must NOT escalate backwards to promote
+  recordFinding('f-already-released', '/v1/tokens/mint', 'POST', '/v1/deployments/d-2/release', 'cap:h1:rel_tok')
+  const nextTick = escalateMintedCapabilityReadOnlyFindings(storage, run, { sourceMounted: false, hasLlmProfile: true, maxSteps: 4 })
+  assert.equal(nextTick.length, 0, 'idempotent and never escalates backwards from finalization terminal')
+})
+
+test('Stream J Fix 3: search-route Hop-1 guard blocks multiTenant/crossTenantMember and Grey-Box directives carry universal credential-form & entity-binding hygiene', () => {
+  const ops: WorldGraphDeclaredOperation[] = [
+    { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/search/orders', authRequirement: 'bearer' },
+    { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/search/facets', authRequirement: 'bearer' },
+    { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/filter/items', authRequirement: 'bearer' },
+    { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/events/stream', authRequirement: 'bearer' },
+  ]
+  const roster = sortPersonasLowPrivFirst([
+    { handle: 'viewer_a', roleLabel: 'viewer (org_a)', tenantRef: 'org_a', privilege: 'viewer', configIndex: 0 },
+    { handle: 'member_a', roleLabel: 'member (org_a)', tenantRef: 'org_a', privilege: 'member', configIndex: 1 },
+    { handle: 'member_b', roleLabel: 'member (org_b)', tenantRef: 'org_b', privilege: 'member', configIndex: 2 },
+    { handle: 'revoked_or_demoted', roleLabel: 'viewer (org_a)', tenantRef: 'org_a', privilege: 'viewer', configIndex: 3 },
+    { handle: 'dual_member', roleLabel: 'memberships=org_a:member,org_b:viewer', tenantRef: null, privilege: null, configIndex: 4 },
+  ])
+
+  // 1) Coverage matrix NEVER recommends cross_tenant_member or multi_tenant on search/query/filter routes
+  const cov = buildGreyBoxOperationPersonaCoverage({ declaredOperations: ops, personas: roster })
+  for (const path of ['/v1/search/orders', '/v1/search/facets', '/v1/filter/items']) {
+    const entry = cov.uncoveredOperations.find(e => e.pathTemplate === path)!
+    assert.ok(entry, `coverage entry present for ${path}`)
+    assert.equal(entry.surfaceKind, 'search_query')
+    assert.ok(!entry.recommendedPersonaTiers.includes('cross_tenant_member'), `${path} excludes cross_tenant_member`)
+    assert.ok(!entry.recommendedPersonaTiers.includes('multi_tenant'), `${path} excludes multi_tenant`)
+    assert.ok(entry.recommendedPersonaTiers.includes('standard_member'), `${path} recommends standard_member`)
+    assert.ok(entry.recommendedPersonaTiers.includes('revoked_stale'), `${path} recommends revoked_stale`)
+  }
+  const streamEntry = cov.uncoveredOperations.find(e => e.pathTemplate === '/v1/events/stream')!
+  assert.ok(streamEntry.recommendedPersonaTiers.includes('cross_tenant_member'), 'non-search stream route retains cross_tenant_member')
+
+  // 2) selectGreyBoxChainPersonas NEVER picks dual_member or member_b on search/query/filter Hop 1 (even if explicitly requested)
+  const searchDualFact = mkFact({
+    summary: 'Hop 1 (GET /v1/search/facets as dual_member) -> Hop 2 (GET /v1/exports)',
+    data: { subkind: 'chain_hypothesis', chainHops: [{ hop: 1, origin: ORIGIN_API, method: 'GET', endpoint: '/v1/search/facets', role: 'dual_member' }, { hop: 2, origin: ORIGIN_API, method: 'GET', endpoint: '/v1/exports' }] },
+  })
+  const selDual = selectGreyBoxChainPersonas({
+    personas: roster,
+    step: { title: 'Cross-tenant pivot via search facets with dual_member', hypothesis: searchDualFact.summary, category: 'broken-access-control', skills: ['multihop-chains'] },
+    parentFacts: [searchDualFact],
+    capabilityTier: 2,
+  })
+  assert.equal(selDual.controlPersona?.handle, 'member_a', 'search Hop 1 overrides dual_member to primaryMember member_a')
+
+  const searchCrossFact = mkFact({
+    summary: 'Hop 1 (GET /v1/filter/items as member_b) -> Hop 2 (GET /v1/exports)',
+    data: { subkind: 'chain_hypothesis', chainHops: [{ hop: 1, origin: ORIGIN_API, method: 'GET', endpoint: '/v1/filter/items', role: 'member_b' }, { hop: 2, origin: ORIGIN_API, method: 'GET', endpoint: '/v1/exports' }] },
+  })
+  const selCross = selectGreyBoxChainPersonas({
+    personas: roster,
+    step: { title: 'Cross-tenant redirect search filter as member_b', hypothesis: searchCrossFact.summary, category: 'broken-access-control', skills: ['multihop-chains'] },
+    parentFacts: [searchCrossFact],
+    capabilityTier: 2,
+  })
+  assert.equal(selCross.controlPersona?.handle, 'member_a', 'search Hop 1 overrides crossTenantMember member_b to primaryMember member_a')
+
+  // Revoked/stale persona IS still allowed on search Hop 1
+  const selRevoked = selectGreyBoxChainPersonas({
+    personas: roster,
+    step: { title: 'Stale token reuse on search facets', hypothesis: 'Hop 1 (GET /v1/search/facets) -> Hop 2 (GET /v1/exports) using revoked token reuse.', category: 'broken-access-control', skills: ['multihop-chains'] },
+    capabilityTier: 2,
+  })
+  assert.equal(selRevoked.controlPersona?.handle, 'revoked_or_demoted', 'revokedStale remains allowed on search Hop 1')
+
+  // 3) Universal Grey-Box threat-model directive and Mode-A proofObligation carry credential-form, entity-harvesting, and OAuth subpath guidance
+  const gbCtx = buildGreyBoxThreatModelContext({
+    sourceMounted: false, capabilityTier: 2, profilesCount: 1,
+    approvedOrigins: [ORIGIN_API], specs: [],
+    endpoints: ops.map(o => ({ origin: o.origin, method: o.method, pathTemplate: o.pathTemplate })),
+    endpointParams: [], apiDependencies: [], personas: roster,
+  })
+  assert.ok(gbCtx)
+  const directive = String(gbCtx!.observation.directive)
+  assert.match(directive, /harvest concrete entity IDs/i)
+  assert.match(directive, /never fabricate placeholder IDs/i)
+  assert.match(directive, /exact credential form/i)
+  assert.match(directive, /redirect_uri/i)
+  assert.match(directive, /next,\s*state,\s*return_to/i)
+
+  const obl = buildGreyBoxMultiHopProofObligation({
+    step: { title: 'OAuth redirect chain', hypothesis: 'Hop 1 (GET /oauth/authorize) -> Hop 2 (POST /v1/payouts/:id/approve)', category: 'broken-access-control' },
+    parentFacts: [],
+    routes: [{ method: 'GET', path: '/oauth/authorize' }, { method: 'POST', path: '/v1/payouts/:id/approve' }],
+    controlPersona: { handle: 'member_a' },
+    variantPersona: { handle: 'member_b' },
+    personas: roster,
+    capabilityTier: 2,
+  })
+  assert.match(obl.deliverable, /harvest concrete entity IDs/i)
+  assert.match(obl.deliverable, /exact credential form/i)
+  assert.match(obl.deliverable, /redirect_uri/i)
 })

@@ -9,6 +9,7 @@ import {
   BEHAV_DOSSIER_PROMPT_MAX_BYTES,
   collectGreyBoxBehavioralDossier,
   compactBehavioralDossierForPrompt,
+  summarizeBehavioralDossierForWorldGraph,
   type BehavioralDossierPersonaInput,
   type GreyBoxBehavioralDossier,
 } from '../src/server/discovery/providers/greybox-behavioral-dossier.ts'
@@ -715,4 +716,73 @@ test('Bug 3: authenticated-first order avoids public CDN cache poisoning on non-
   assert.ok(!crossCalls.includes('/v1/projects'), 'crossTenantMember skipped on protected /v1/projects collection')
   assert.ok(crossCalls.some(p => p.endsWith('.css')), 'crossTenantMember allowed on public/cache CSS route AFTER primaryMember')
   assert.ok(crossCalls.includes('/api/invites/preview'), 'crossTenantMember allowed on public invite route AFTER primaryMember')
+})
+
+test('Stream J Fix 1: round-robin 1-probe read coverage precedes secondary personas + summarizeBehavioralDossierForWorldGraph retains high-signal routes', async () => {
+  const calls: BrokerHttpRequest[] = []
+  const paths: Record<string, unknown> = {}
+  const tag = (i: number) => `${String.fromCharCode(97 + Math.floor(i / 26))}${String.fromCharCode(97 + (i % 26))}`
+  for (let i = 0; i < 16; i += 1) paths[`/v1/generic/${tag(i)}`] = { get: { security: [{ bearer: [] }] } }
+  paths['/oauth/authorize'] = { get: { security: [] } }
+  paths['/v1/events/stream'] = { get: { security: [{ bearer: [] }] } }
+  paths['/v1/search/facets'] = { get: { security: [{ bearer: [] }] } }
+  paths['/static/profile/{slug}.css'] = { get: { security: [] } }
+  paths['/v1/payouts/{id}/approve'] = { post: { security: [{ bearer: [] }] } }
+  paths['/v1/items/update'] = { patch: { security: [{ bearer: [] }] } }
+  const spec = [{ name: 'fair-rr.json', kind: 'openapi', origin: ORIGIN_API, content: JSON.stringify({ openapi: '3.0.3', paths }) }]
+
+  const broker = {
+    executeHttp: async (req: BrokerHttpRequest) => {
+      calls.push(req)
+      if (req.pathAndQuery === '/oauth/authorize') {
+        return mkExchange(req, { status: 302, respHeaders: { location: 'https://api.service.example.invalid/login?next=/app' }, body: '' })
+      }
+      if (req.pathAndQuery === '/v1/events/stream') {
+        return mkExchange(req, { status: 200, respHeaders: { 'content-type': 'text/event-stream' }, body: 'data: {"streamToken":"val","eventId":"e1"}\n' })
+      }
+      if (req.pathAndQuery.endsWith('.css')) {
+        return mkExchange(req, { status: 200, respHeaders: { 'content-type': 'text/css', 'cache-control': 'public, max-age=120', 'x-cache-tag': 'tenant-a' }, body: 'body{}' })
+      }
+      if (req.method === 'POST' || req.method === 'PATCH') {
+        return mkExchange(req, { status: 400, body: JSON.stringify({ error: `missing required fields for ${req.pathAndQuery}` }) })
+      }
+      return mkExchange(req, { status: req.persona ? 200 : 401, body: JSON.stringify({ items: [{ id: 'p-9', slug: 'acme' }] }) })
+    },
+  }
+
+  // Tight budget (30 probes) with 20 read ops + 2 write ops: without round-robin Wave 1,
+  // 20 reads * 4 personas would starve later reads (param CSS / facets / authorize).
+  const dossier = await collectGreyBoxBehavioralDossier({
+    sourceMounted: false, capabilityTier: 2, noLlm: false, approvedOrigins: [ORIGIN_API],
+    specs: spec, personas: TEST_PERSONAS, broker, grant: mkGrant([ORIGIN_API]), maxProbes: 30, concurrency: 1,
+  })
+  assert.ok(dossier)
+  assert.ok(dossier.probesExecuted <= 30)
+
+  // Every high-signal read op was probed by primaryMember BEFORE any secondary persona ran!
+  const firstSecondaryIdx = calls.findIndex(c => c.method === 'GET' && c.persona !== 'member_alpha')
+  const wave1Paths = (firstSecondaryIdx === -1 ? calls : calls.slice(0, firstSecondaryIdx)).filter(c => c.method === 'GET').map(c => c.pathAndQuery)
+  assert.ok(wave1Paths.includes('/oauth/authorize'), 'auth/oauth/authorize covered in Wave 1 before secondary personas')
+  assert.ok(wave1Paths.includes('/v1/events/stream'), 'stream/events covered in Wave 1 before secondary personas')
+  assert.ok(wave1Paths.includes('/v1/search/facets'), 'search/facets covered in Wave 1 before secondary personas')
+  assert.ok(wave1Paths.some(p => p.endsWith('.css')), 'cache/static param route covered in Wave 1 before secondary personas')
+  // High-priority auth/stream/search routes appear ahead of generic routes in Wave 1
+  const idxAuth = wave1Paths.indexOf('/oauth/authorize')
+  const idxGeneric = wave1Paths.indexOf('/v1/generic/aa')
+  assert.ok(idxAuth >= 0 && (idxGeneric === -1 || idxAuth < idxGeneric), 'auth/oauth/authorize prioritized ahead of generic read')
+
+  // Reserved discovery budget still ran mutating {} elicitation
+  assert.ok(dossier.routes.some(r => r.method === 'POST' && r.path === '/v1/payouts/:id/approve' && Boolean(r.elicitedError)), 'POST {} elicitation ran')
+
+  // Round-1+ WorldGraph summary retains compact high-signal routes (statuses, elicitedError, streamEventKeys, headers)
+  const wgSummary = summarizeBehavioralDossierForWorldGraph(dossier)
+  assert.ok(wgSummary, 'WorldGraph summary returned')
+  assert.ok(Array.isArray(wgSummary.routes) && wgSummary.routes.length > 0, 'compact high-signal routes retained for Round 1+')
+  assert.ok(wgSummary.routes!.some(r => r.path === '/v1/events/stream' && Boolean(r.streamEventKeys?.streamToken)), 'SSE streamEventKeys retained in Round-1+ routes')
+  assert.ok(wgSummary.routes!.some(r => r.method === 'POST' && r.path === '/v1/payouts/:id/approve' && Boolean(r.elicitedError)), 'elicitedError retained in Round-1+ routes')
+  assert.ok(wgSummary.routes!.some(r => r.path === '/oauth/authorize' && Boolean(r.headers?.location) && r.statuses.member_alpha === 302), 'notable headers and statuses retained in Round-1+ routes')
+
+  // Strictly bounded under tight maxBytes
+  const tight = summarizeBehavioralDossierForWorldGraph(dossier, 1024)
+  assert.ok(!tight || Buffer.byteLength(JSON.stringify(tight), 'utf8') <= 1024, 'WorldGraph summary strictly respects tight byte budget')
 })
