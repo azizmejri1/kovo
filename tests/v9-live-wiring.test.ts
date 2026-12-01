@@ -31,7 +31,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanStats } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { extractMintedCandidates, matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
 import { buildVerifyRecoveryHint, type DiscoveredCapabilitySummary } from '../src/server/v9/option7-tools.ts'
@@ -1453,6 +1453,12 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
     assert.equal(wbPlanEv.detail?.filesPacked, 1)
     assert.equal(wbPlanEv.detail?.hypothesesCount, 1)
     assert.ok(Number(wbPlanEv.detail?.sourceChars ?? 0) > 0 && typeof wbPlanEv.detail?.elapsedMs === 'number')
+    // V9-C1 chunk telemetry is forwarded from WhiteBoxPlanStats onto the wb_plan event.
+    assert.equal(wbPlanEv.detail?.chunksTotal, 1)
+    assert.equal(wbPlanEv.detail?.chunksSucceeded, 1)
+    assert.equal(wbPlanEv.detail?.parseFailures, 0)
+    assert.ok(Array.isArray(wbPlanEv.detail?.chunkResults) && (wbPlanEv.detail.chunkResults as unknown[]).length === 1,
+      `expected 1 chunkResult on wb_plan event, got: ${JSON.stringify(wbPlanEv.detail?.chunkResults)}`)
     const facts = storage.runDetail(setup.runId).facts
     assert.ok(facts.some(f => f.summary.includes('White-box planner') && f.summary.includes('1 hypothesis(es)')),
       `expected persisted concise white-box planner fact in Store, got: ${facts.map(f => f.summary).join(' | ')}`)
@@ -1600,7 +1606,7 @@ test('14: V9-B9 v9.option7.verify_result logs primary scriptReason + floorReason
   }
 })
 
-test('15: V9-B9 createV9TurnDriver with toolNames: [] omits tools and preserves full >1KB pure-text JSON for whitebox-planner', async () => {
+test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses schema and preserves full >1KB pure-text JSON fallback for whitebox-planner', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-wb-text-'))
   const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
@@ -1663,13 +1669,20 @@ test('15: V9-B9 createV9TurnDriver with toolNames: [] omits tools and preserves 
       personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
       canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage), signal: new AbortController().signal, permitted: () => true,
     }, storage.run(setup.runId))
+    // Wave-2 continuation wiring: the live seam must forward its finite run deadline.
+    assert.ok(typeof seam.deadlineMs === 'number' && Number.isFinite(seam.deadlineMs) && seam.deadlineMs > Date.now() && seam.deadlineMs <= Date.now() + 600_000,
+      `buildV9LiveSeam must return a finite deadlineMs within the 600s run window, got: ${String(seam.deadlineMs)}`)
 
     const planned = await planWhiteBoxHypotheses({
       repoDir, allowedOrigins: [apiOrigin], allowedPersonas: ['member_a', 'dual_member'], turnDriver: seam.v9TurnDriver!,
     })
     assert.equal(planned.length, 2, `expected both hypotheses parsed from >600-char pure text JSON response, got: ${JSON.stringify(planned)}`)
     const sentTools = (seenRequestBody as { tools?: unknown[] } | null)?.tools
-    assert.ok(!sentTools || sentTools.length === 0, `expected zero tool schemas sent when toolNames: [], got: ${JSON.stringify(sentTools)}`)
+    const sentToolNames = (sentTools ?? []).map(t => {
+      const tool = t as { name?: unknown; function?: { name?: unknown } }
+      return typeof tool.name === 'string' ? tool.name : typeof tool.function?.name === 'string' ? tool.function.name : ''
+    })
+    assert.deepEqual(sentToolNames, ['submit_whitebox_hypotheses'], `V9-C1 planner must send exactly the structured submit_whitebox_hypotheses tool schema, got: ${JSON.stringify(sentToolNames)}`)
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
     try { storage.close() } catch { /* ignore */ }
@@ -2299,29 +2312,35 @@ test('19: V9-B12 live PayGrid consumed-entity replay (directory -> invites/resol
   }
 })
 
-test('20: V9-B13/B14 single wb_plan stall fails over fast (35s/75s) without poisoning primary, whitebox-planner preserves <=120K untruncated & compacts >120K, and temporal_revocation matcher extracts revocation+control', async () => {
+test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/75s) without poisoning primary, whitebox-planner preserves <=120K untruncated & compacts >120K, and temporal_revocation matcher extracts revocation+control', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b13-wb-isolation-'))
   const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
-  let primaryCalls = 0
+  // Primary stalls on EVERY white-box planner chunk (requests carrying the submit_whitebox_hypotheses schema)
+  // but stays healthy for normal exploration turns.
+  let primaryPlannerCalls = 0
+  let primaryNormalCalls = 0
   let backupCalls = 0
-  let primaryFailNext = true
   const primaryServer = createServer((req, res) => {
     const chunks: Buffer[] = []
     req.on('data', c => chunks.push(c))
     req.on('end', () => {
-      primaryCalls += 1
+      let toolNames: string[] = []
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { tools?: Array<{ name?: unknown; function?: { name?: unknown } }> }
+        toolNames = (body.tools ?? []).map(t => (typeof t.name === 'string' ? t.name : typeof t.function?.name === 'string' ? t.function.name : ''))
+      } catch { /* malformed body counts as a normal turn */ }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'close' })
       const ev = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
-      if (primaryFailNext) {
-        // Stall on the wb_plan turn only!
-        primaryFailNext = false
-        res.write(ev('response.created', { response: { id: 'resp_stall_wb', status: 'in_progress' } }))
+      if (toolNames.includes('submit_whitebox_hypotheses')) {
+        primaryPlannerCalls += 1
+        res.write(ev('response.created', { response: { id: `resp_stall_wb_${primaryPlannerCalls}`, status: 'in_progress' } }))
         return
       }
+      primaryNormalCalls += 1
       res.write(ev('response.created', { response: { id: 'resp_ok_norm', status: 'in_progress' } }))
       res.write(ev('response.output_item.added', { output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_prim_1', name: 'complete', arguments: '{"summary":"primary healthy"}' } }))
       res.write(ev('response.output_item.done', { output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_prim_1', name: 'complete', arguments: '{"summary":"primary healthy"}' } }))
@@ -2395,17 +2414,29 @@ test('20: V9-B13/B14 single wb_plan stall fails over fast (35s/75s) without pois
     }
     writeFileSync(join(repoDir, 'services', 'idp', 'auth.ts'), `${bigComments}\napp.post('/api/v1/sessions/revoke', (req, res) => res.json({ revoked: true }))\n`, 'utf8')
 
-    const statsBox: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number } | null } = { current: null }
+    const statsBox: { current: WhiteBoxPlanStats | null } = { current: null }
     const planned = await planWhiteBoxHypotheses({
       repoDir, allowedOrigins: ['http://127.0.0.1:49991'], allowedPersonas: ['member_a'],
       onStats: s => { statsBox.current = s },
       turnDriver: driver,
     })
-    assert.ok(statsBox.current !== null && statsBox.current.sourceChars > 56_000 && statsBox.current.sourceChars <= 120_000,
-      `expected untruncated 56K..120K whitebox packing under restored 120K budget, got: ${JSON.stringify(statsBox.current)}`)
-    assert.equal(planned.length, 1, 'backup should serve the single stalled wb_plan turn')
-    assert.equal(primaryCalls, 1, 'primary should be attempted once on wb_plan')
-    assert.equal(backupCalls, 1, 'backup should serve wb_plan after primary stall')
+    const wbStats = statsBox.current as WhiteBoxPlanStats | null
+    assert.ok(wbStats !== null && wbStats.sourceChars > 56_000 && wbStats.sourceChars <= 120_000,
+      `expected untruncated 56K..120K whitebox packing under restored 120K budget, got: ${JSON.stringify(wbStats)}`)
+    // V9-C1: the ~75KB repo is split into parallel <=28K planner chunks; every chunk's primary attempt stalls,
+    // fails over to backup in isolation, and backup completes ALL chunks.
+    const chunksTotal = wbStats?.chunksTotal ?? 0
+    assert.ok(chunksTotal >= 2, `expected >=2 parallel <=28K planner chunks for a ~75KB repo, got: ${chunksTotal}`)
+    for (const cr of wbStats?.chunkResults ?? []) {
+      assert.ok(cr.sourceChars <= 28_000, `planner chunk ${cr.chunkIndex} must stay <=28K chars, got ${cr.sourceChars}`)
+    }
+    assert.equal(wbStats?.chunkResults?.length, chunksTotal, 'every planner chunk must report a chunkResult')
+    assert.equal(wbStats?.chunksSucceeded, chunksTotal, `backup must complete every stalled planner chunk, got: ${JSON.stringify(wbStats?.chunkResults?.map(c => c.status))}`)
+    assert.equal(wbStats?.parseFailures, 0)
+    assert.equal(planned.length, 1, 'identical backup hypotheses across chunks must dedupe to one')
+    assert.equal(primaryPlannerCalls, chunksTotal, 'primary should be attempted exactly once per wb_plan chunk')
+    assert.equal(backupCalls, chunksTotal, 'backup should serve every wb_plan chunk after its primary stall')
+    assert.equal(primaryNormalCalls, 0, 'no normal exploration turn has run yet')
 
     // Adding enough extra boilerplate to push raw source >120K triggers compaction and stays <=120,000 chars.
     for (let f = 6; f < 14; f += 1) {
@@ -2426,8 +2457,9 @@ test('20: V9-B13/B14 single wb_plan stall fails over fast (35s/75s) without pois
     assert.ok(!compactPrompt.includes('boilerplate comment line 0'), 'compaction should trim comment boilerplate once >120K threshold is exceeded')
     assert.ok(compactPrompt.includes('/api/v1/payouts/:id/approve_0'), 'compaction must preserve route handler lines')
 
-    const failoverEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.provider_failover')
-    assert.equal(failoverEv?.detail?.oneShotPlannerIsolated, true, 'wb_plan failover must be flagged as isolated')
+    const failoverEvs = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.provider_failover')
+    assert.equal(failoverEvs.length, chunksTotal, 'each stalled wb_plan chunk must record exactly one failover')
+    assert.ok(failoverEvs.every(e => e.detail?.oneShotPlannerIsolated === true), 'every wb_plan chunk failover must be flagged as isolated')
 
     // 3) Next normal exploration turn MUST route directly to PRIMARY (primary circuit NOT poisoned!).
     const normActions = await driver({
@@ -2436,8 +2468,9 @@ test('20: V9-B13/B14 single wb_plan stall fails over fast (35s/75s) without pois
       messages: [{ role: 'system', content: 'Verify.' }, { role: 'user', content: 'Go.' }],
     })
     assert.equal(normActions[0]?.tool, 'complete')
-    assert.equal(primaryCalls, 2, 'primary MUST remain healthy and serve subsequent normal exploration turns')
-    assert.equal(backupCalls, 1, 'backup MUST NOT hijack subsequent normal exploration turns after isolated wb_plan stall')
+    assert.equal(primaryNormalCalls, 1, 'primary MUST remain healthy and serve subsequent normal exploration turns')
+    assert.equal(primaryPlannerCalls, chunksTotal, 'normal exploration turn must not be routed as a planner turn')
+    assert.equal(backupCalls, chunksTotal, 'backup MUST NOT hijack subsequent normal exploration turns after isolated wb_plan stalls')
 
     // 4) matchHostExchangeIds extracts revocationExchangeId + post-revocation distinct-route controlExchangeId when present.
     const matchedRev = matchHostExchangeIds(

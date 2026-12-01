@@ -1420,7 +1420,7 @@ test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_
       },
     })
 
-    assert.deepEqual(seenToolNames, [], 'planner must use pure JSON text mode (toolNames: []) with zero tool-call schema overhead')
+    assert.deepEqual(seenToolNames, ['submit_whitebox_hypotheses'], 'V9-C1 planner must expose exactly the structured submit_whitebox_hypotheses tool (fenced JSON text stays a parse fallback)')
     assert.ok(seenUserPrompt.includes('services/api/exports.ts'), 'planner must pack application source files')
     assert.ok(!seenUserPrompt.includes('TEST_ONLY_CANARY'), 'planner must skip tests/ files')
     assert.ok(!seenUserPrompt.includes('NODE_MODULES_CANARY'), 'planner must skip node_modules/ files')

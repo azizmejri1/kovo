@@ -278,7 +278,14 @@ async function runNativeWhiteBoxPlan(
       runId,
       'v9.option7.wb_plan',
       `Option 7 white-box planner packed ${stats.filesPacked} file(s) (${stats.sourceChars} chars) and planned ${stats.hypothesesCount} hypothesis(es) in ${stats.elapsedMs}ms.`,
-      { filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs },
+      {
+        filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs,
+        ...(stats.chunksTotal !== undefined ? { chunksTotal: stats.chunksTotal } : {}),
+        ...(stats.chunksSucceeded !== undefined ? { chunksSucceeded: stats.chunksSucceeded } : {}),
+        ...(stats.parseFailures !== undefined ? { parseFailures: stats.parseFailures } : {}),
+        ...(stats.chunkResults !== undefined ? { chunkResults: stats.chunkResults } : {}),
+        ...(stats.error !== undefined ? { error: stats.error } : {}),
+      },
     )
   } catch { /* ignore */ }
   if (stats.filesPacked > 0) {
