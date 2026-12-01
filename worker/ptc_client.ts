@@ -5,63 +5,10 @@
 import { readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 
-export interface PtcClientOptions {
-  socketPath?: string
-  tokenFile?: string
-  timeoutMs?: number
-}
-
-export interface PtcHttpOptions {
-  as?: string
-  persona?: string
-  origin?: string
-  headers?: Record<string, string>
-  body?: unknown
-  followRedirects?: boolean
-  timeoutMs?: number
-  [key: string]: unknown
-}
-
-export interface PtcHttpRequest extends PtcHttpOptions {
-  method?: string
-  pathAndQuery?: string
-  path?: string
-  url?: string
-}
-
-export interface PtcHttpResponse {
-  exchangeId?: string
-  stagedPath?: string | null
-  origin?: string
-  finalOrigin?: string
-  redirectOrigins?: string[]
-  status?: number
-  mediaType?: string
-  respHeaders?: Record<string, string | string[]>
-  setCookies?: string[]
-  bodyBytes?: number
-  bodySha256?: string
-  bodyPreview?: string
-  durationMs?: number
-  originHint?: string
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  json?: any
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  body?: any
-  text?: string
-  [key: string]: unknown
-}
-
-export interface PtcBatchResponse {
-  count?: number
-  stagedPath?: string | null
-  results?: PtcHttpResponse[]
-  [key: string]: unknown
-}
-
-export interface PtcRaceResponse extends PtcBatchResponse {
-  summary?: Record<string, unknown>
-}
+/* Wire types live in the canonical host↔worker contract `./rpc-contract.ts`. TYPE-ONLY import + re-export:
+ * Node type stripping erases both, so this client still runs standalone when `runPtcScript` stages it alone. */
+import type { PtcClientOptions, PtcHttpOptions, PtcHttpRequest, PtcHttpResponse, PtcBatchResponse, PtcRaceResponse, PtcRaceBurstRequest, PtcRaceBurstResponse, RpcEnvelope } from './rpc-contract.ts'
+export type { PtcClientOptions, PtcHttpOptions, PtcHttpRequest, PtcHttpResponse, PtcBatchResponse, PtcRaceResponse, PtcRaceBurstRequest, PtcRaceBurstResponse }
 
 export interface KovoPtcClient {
   http(method: string, pathAndQuery: string, opts?: PtcHttpOptions): Promise<unknown>
@@ -82,12 +29,6 @@ export interface KovoPtcClient {
   record_fact(args: Record<string, unknown>): Promise<unknown>
   queryCves(args: Record<string, unknown>): Promise<unknown>
   query_cves(args: Record<string, unknown>): Promise<unknown>
-}
-
-interface RpcEnvelope {
-  ok: boolean
-  result?: unknown
-  error?: string
 }
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
