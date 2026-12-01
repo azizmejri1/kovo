@@ -43,6 +43,7 @@ export interface PtcHttpResponse {
   bodySha256?: string
   bodyPreview?: string
   durationMs?: number
+  originHint?: string
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   json?: any
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -12,6 +12,7 @@ import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile 
 import { providerOptionsFor } from './provider-runtime-policy.ts'
 import { providerPool, type UsageCallback } from './runtime/llm/provider.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from './persona-privilege.ts'
+import { formatBoundRoute, observedAuthFromMatrix } from './boundary/transport/route-binding.ts'
 import {
   rankCapabilitiesForPlanner, serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
 } from './discovery/graph/world-graph.ts'
@@ -161,10 +162,16 @@ function matrixSummary(group: WorldGraphEndpointGroup): string {
     .map(([principal, c]) => `${principal}: 2xx=${c['2xx']} 401=${c['401']} 403=${c['403']} other=${c.other}`).join('; ')
 }
 
+/** `/path` → `https://host:port/path` (non-path labels pass through) so every proposal binds routes to their origin. */
+function boundPath(origin: string, route: string): string {
+  return route.startsWith('/') ? formatBoundRoute({ origin, pathTemplate: route }) : route
+}
+
 function groupProposal(group: WorldGraphEndpointGroup): LlmPlannerStepProposal {
+  const auth = observedAuthFromMatrix(group.authMatrix)
   return {
     title: clip(`World-graph access boundary · ${hostOf(group.origin)} · ${group.prefix}`, 200),
-    hypothesis: clip(`Observed per-principal status asymmetry on ${group.methods.join('/')} ${group.sampleTemplates.join(', ')} (${matrixSummary(group)}). ` +
+    hypothesis: clip(`Observed per-principal status asymmetry on ${group.methods.join('/')} ${group.sampleTemplates.map(t => boundPath(group.origin, t)).join(', ')}${auth ? ` [auth=${auth}]` : ''} (${matrixSummary(group)}). ` +
       'Verify whether the access boundary holds for every approved principal with control-vs-variant replays; read-only first, reversible benign deltas only for mutating routes.', 1200),
     category: 'broken-access-control', priority: group.mutating ? 88 : 84, origins: [group.origin],
     skills: ['access-control-bola-bfla', 'false-positive-elimination'], dependsOnFactIds: [], dependsOnStepIds: [],
@@ -180,7 +187,7 @@ function factCategory(fact: WorldGraphFact): string {
 function factProposal(fact: WorldGraphFact): LlmPlannerStepProposal {
   return {
     title: clip(`World-graph lead follow-up · ${hostOf(fact.origin)} · ${fact.route ?? fact.kind}`, 200),
-    hypothesis: clip(`Verify unconfirmed ${fact.kind} observation${fact.route ? ` on ${fact.route}` : ''}: ${fact.summary}. Confirm or refute with a benign host-verified differential.`, 1200),
+    hypothesis: clip(`Verify unconfirmed ${fact.kind} observation${fact.route ? ` on ${boundPath(fact.origin, fact.route)}` : ''}: ${fact.summary}. Confirm or refute with a benign host-verified differential.`, 1200),
     category: factCategory(fact), priority: 80, origins: [fact.origin],
     skills: ['false-positive-elimination'], dependsOnFactIds: [fact.id], dependsOnStepIds: [],
   }
@@ -198,7 +205,7 @@ function edgeProposal(edge: WorldGraphCausalEdge): LlmPlannerStepProposal {
 }
 
 function openChainProposal(chain: WorldGraphOpenChain): LlmPlannerStepProposal {
-  const target = chain.stalledEndpoint ?? chain.nextHop ?? 'next declared hop'
+  const target = boundPath(chain.origin, chain.stalledEndpoint ?? chain.nextHop ?? 'next declared hop')
   return {
     title: clip(`World-graph open chain continuation · ${hostOf(chain.origin)} · Hop ${chain.maxVerifiedHop + 1}/${chain.declaredHops} · ${target}`, 200),
     hypothesis: clip(`Source-predicted chain hypothesis ${chain.id} verified ${chain.maxVerifiedHop}/${chain.declaredHops} hop(s) and stalled at ${target}` +
@@ -451,6 +458,8 @@ function suppressedPlannerDecision(runId: string, observation: PlannerEvidenceOb
   }
 }
 
+const ORIGIN_AUTH_BINDING_GUIDANCE = 'Origin + auth binding (multi-origin run): boundRoutes / declaredOperations bind every route to its full origin and discovered auth scheme (authScheme/authRequirement, observed [auth=...]). Copy that exact origin into chainHops[].origin and the route verbatim into chainHops[].endpoint, and present the matching credential kind for that scheme; never retarget a route onto a sibling origin it was not discovered on.'
+
 const EVIDENCE_WAKE_GUIDANCE = 'EVIDENCE WAKE: header.evidenceDelta lists capabilities, verified hops, or anomalies acquired since your previous (empty) round. Re-plan from them first: propose the next hop that presents each newly sealed capability (signing material, minted session, scoped token, signed URL, state/internal handle) to its downstream consumer, or continues the advanced chain to its next declared hop, with a control-vs-variant verification.'
 
 /** Planner prompt (exported for prompt-contract tests); pure, no provider calls. */
@@ -468,8 +477,10 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
     ...(isGreyBox ? [
       'Grey-box multi-hop synthesis (codeRoutes is empty): compose observed facts, capabilities, causal edges, and declaredOperations across all approved origins into structured stepKind="multi_hop_chain" steps with ordered chainHops=[{hop, origin, method, endpoint, role}] and terminalVulnClass. Push past intermediate handles, jobs, or derived tokens to terminal protected impact.',
       'End-to-end consolidation: once hops 1..K of a trajectory are observed in facts/capabilities/edges, emit ONE end-to-end stepKind="multi_hop_chain" consolidation step targeting Hop 1 -> ... -> Terminal in a single ctx.prove_composite script (Mode A fresh_clean_replay) rather than isolated single-hop retries.',
+      'Dual-terminal capability fan-out: when a newly minted session or scoped token capability is recorded in capabilities, fan out across BOTH privileged state-mutation routes (PATCH/POST/PUT on billing, payout, user/role, deployment, settings) AND read/export routes on the matching origin rather than locking onto a single terminal family.',
       'Do NOT return done=true in grey-box mode while unconfirmed declaredOperations, unprobed approved origins, or untested cross-origin / cross-endpoint multi-hop pairs remain; propose a fresh bounded wave of multi_hop_chain steps covering remaining declaredOperations and sibling origins instead.',
     ] : []),
+    ...(input.snapshot.boundRoutes?.length ? [ORIGIN_AUTH_BINDING_GUIDANCE] : []),
     ...(multiTenant ? MULTI_TENANT_PLANNER_GUIDANCE : []),
     ...(evidenceDelta ? [EVIDENCE_WAKE_GUIDANCE] : []),
     'Describe hypotheses by verification class and route template only; never include raw probe strings or credentials.',

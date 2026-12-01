@@ -22,6 +22,7 @@ import {
   type GreyBoxBehavioralDossier,
   type GreyBoxBehavioralDossierSummary,
 } from '../providers/greybox-behavioral-dossier.ts'
+import { buildWorldGraphBoundRoutes } from './world-graph-bound-routes.ts'
 
 export { extractDeclaredOperations, type WorldGraphDeclaredOperation, type WorldGraphSpecInput }
 
@@ -97,7 +98,7 @@ export interface WorldGraphObservedHeader { origin: string; route: string; heade
 
 export interface WorldGraphTruncation {
   omittedGroups: number; omittedEdges: number; omittedFacts: number; omittedCodeRoutes: number; omittedOpenChains: number
-  omittedCapabilities?: number; omittedDeclaredOperations?: number
+  omittedCapabilities?: number; omittedDeclaredOperations?: number; omittedBoundRoutes?: number
   byteBudget: number; serializedBytes?: number
 }
 
@@ -108,12 +109,14 @@ export interface WorldGraphSnapshot {
   capabilities?: WorldGraphCapability[]
   observedHeaders?: WorldGraphObservedHeader[]
   declaredOperations?: WorldGraphDeclaredOperation[]
+  /** Multi-origin only: `METHOD https://host:port/path [auth=<scheme>]` lines binding each route to its full origin + auth scheme. */
+  boundRoutes?: string[]
   behavioralDossier?: GreyBoxBehavioralDossierSummary
   stats: { endpoints: number; exchangesSampled: number; apiDependencies: number; ledgerEdges: number; factsSeen: number; degraded?: string[] }
   truncation: WorldGraphTruncation
 }
 
-export interface WorldGraphEndpointInput { origin: string; method: string; pathTemplate: string }
+export interface WorldGraphEndpointInput { origin: string; method: string; pathTemplate: string; authRequirement?: string | null }
 export interface WorldGraphExchangeInput { origin: string; method: string; pathAndQuery: string; personaHandle: string | null; status: number }
 export interface WorldGraphApiDependencyInput {
   id: string; resourceKey: string; testedBola?: boolean
@@ -553,12 +556,14 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
     : undefined
   const behavioralDossier = rawDossier ? summarizeBehavioralDossierForWorldGraph(rawDossier) : undefined
   const observedHeaders = buildObservedHeaders(rawDossier, input.facts, inScope)
+  const bound = buildWorldGraphBoundRoutes({ groups, declaredOperations })
   return {
     version: 1, runId: input.runId, principals, groups: groups.slice(0, GROUP_CAP), edges: edges.slice(0, EDGE_CAP),
     facts: facts.slice(0, FACT_CAP), codeRoutes: codeRoutes.slice(0, CODE_ROUTE_CAP), openChains: openChains.slice(0, OPEN_CHAIN_CAP),
     ...(capabilities.length ? { capabilities: capabilities.slice(0, CAPABILITY_CAP) } : {}),
     ...(observedHeaders.length ? { observedHeaders } : {}),
     ...(declaredOperations.length ? { declaredOperations: declaredOperations.slice(0, DECLARED_OPERATION_CAP) } : {}),
+    ...(bound.boundRoutes.length ? { boundRoutes: bound.boundRoutes } : {}),
     ...(behavioralDossier ? { behavioralDossier } : {}),
     stats: {
       endpoints: input.endpoints.length, exchangesSampled: input.exchanges.length,
@@ -573,6 +578,7 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
       omittedOpenChains: Math.max(0, openChains.length - OPEN_CHAIN_CAP),
       ...(capabilities.length ? { omittedCapabilities: Math.max(0, capabilities.length - CAPABILITY_CAP) } : {}),
       ...(declaredOperations.length ? { omittedDeclaredOperations: Math.max(0, declaredOperations.length - DECLARED_OPERATION_CAP) } : {}),
+      ...(bound.boundRoutes.length ? { omittedBoundRoutes: bound.omitted } : {}),
       byteBudget: input.byteBudget ?? DEFAULT_BYTE_BUDGET,
     },
   }
@@ -589,7 +595,7 @@ function stringifyWithBytes(snap: WorldGraphSnapshot): { json: string; bytes: nu
   return { json, bytes: Buffer.byteLength(json, 'utf8') }
 }
 
-type PruneList = 'codeRoutes' | 'facts' | 'edges' | 'groups' | 'openChains' | 'capabilities' | 'declaredOperations'
+type PruneList = 'codeRoutes' | 'facts' | 'edges' | 'groups' | 'openChains' | 'capabilities' | 'declaredOperations' | 'boundRoutes'
 const OMITTED_KEY: Record<PruneList, keyof Omit<WorldGraphTruncation, 'byteBudget' | 'serializedBytes'>> = {
   codeRoutes: 'omittedCodeRoutes',
   facts: 'omittedFacts',
@@ -598,6 +604,7 @@ const OMITTED_KEY: Record<PruneList, keyof Omit<WorldGraphTruncation, 'byteBudge
   openChains: 'omittedOpenChains',
   capabilities: 'omittedCapabilities',
   declaredOperations: 'omittedDeclaredOperations',
+  boundRoutes: 'omittedBoundRoutes',
 }
 
 /**
@@ -638,9 +645,11 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
     return false
   }
   const ladder: Array<() => boolean> = [
+    () => pruneTo('boundRoutes', 16),
     () => pruneTo('declaredOperations', 24),
     () => pruneTo('declaredOperations', 12),
     () => pruneTo('declaredOperations', 0),
+    () => pruneTo('boundRoutes', 0),
     () => { if (!snap.behavioralDossier) return false; delete snap.behavioralDossier; return fits() },
     ...Array.from({ length: Math.max(0, SAMPLE_TEMPLATE_CAP - 1) }, (_, i) => () => trimSamplesTo(SAMPLE_TEMPLATE_CAP - 1 - i)),
     () => pruneTo('codeRoutes', 4),

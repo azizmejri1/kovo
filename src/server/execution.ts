@@ -57,7 +57,7 @@ import {
 } from './discovery/detectors/deterministic-engine.ts'
 import { proofReceiptMode } from './proof-receipt.ts'
 import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
-import { buildBrokeredTransportHandlers } from './boundary/transport/exec-brokered-transport.ts'
+import { buildBrokeredTransportHandlers } from './boundary/transport/exec-brokered-transport.ts'; import { MAX_ORIGIN_HINT_ROUTES } from './boundary/transport/origin-route-hint.ts'
 import {
   createExchangeRecorder,
   findFindingRow,
@@ -3765,7 +3765,7 @@ export class Execution {
       check: job => this.check(job),
       approvedOriginsSet: run => this.approvedOriginsSet(run),
       parseOriginForRun: (run, raw) => this.parseOriginForRun(run, raw),
-      markEndpointCoverage: (run, o, m, p, c) => this.markEndpointCoverage(run, o, m, p, c),
+      markEndpointCoverage: (run, o, m, p, c) => this.markEndpointCoverage(run, o, m, p, c), discoveredRoutes: run => this.storage.listEndpoints(run.id, { orderBy: 'updated', limit: MAX_ORIGIN_HINT_ROUTES }),
       scanSecondOrderExchange: (run, aid, res, exId, mt) => this.scanSecondOrderExchange(run, aid, res, exId, mt),
       postCanaryLead: (run, input) => this.postCanaryLead(run, input),
       stagingTagAgentRequest: input => this.stagingTagAgentRequest(input),
