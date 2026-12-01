@@ -12,15 +12,14 @@ import type { HydratableEntry } from './v8-oracle-hydrate.ts'
 export {
   containsExactTenantToken,
   evaluateOwnScopeTerminalGuard as evaluateOwnOrgTerminalGuard,
-  evaluateSignatureProvenanceGuard as evaluateForgedWebhookProvenanceGuard,
   findPreMutationDeniedControl,
-  isZeroDeltaPostMutationReadback,
   matchesExactTenantIdentifier,
   normalizeTerminalVulnClass,
   resolveCompositeTerminalContract,
   resolveEntityLessReadStateTransition,
-  selectVerifiedPostMutationReadback,
 } from './v8-oracle-families.ts'
+export { evaluateSignatureProvenanceGuard as evaluateForgedWebhookProvenanceGuard } from './kernel/invariants/crypto-forgery.ts'
+export { isZeroDeltaPostMutationReadback, selectVerifiedPostMutationReadback } from './kernel/invariants/state-witness.ts'
 export {
   deriveBalanceConservationOperands as hydrateBalanceMintingOperands,
   extractLedgerBalanceMap,

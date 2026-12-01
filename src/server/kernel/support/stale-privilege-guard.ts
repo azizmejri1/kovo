@@ -26,7 +26,8 @@
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */
 import { stepReadsState } from '../../oracle-invariants.ts'
-import { isSignatureCarrierKey, normalizeGuardPath } from '../../v8-oracle-families.ts'
+import { normalizeGuardPath } from '../../v8-oracle-families.ts'
+import { isSignatureCarrierKey } from '../invariants/crypto-forgery.ts'
 import { normalizeV8OracleInputKeys, type HydratableEntry } from '../../v8-oracle-hydrate.ts'
 
 /** Host transcript view consumed by the guard (a `HydratableEntry` plus optional composite metadata). */
@@ -132,8 +133,9 @@ function isSignatureOnlyVariation<T extends StalePrivilegeEntry>(c: T, term: T, 
   return Boolean((cSig || tSig) && cSig !== tSig && restOf(cq.params) === restOf(tq.params))
 }
 
-/** Defect that disqualifies a denied control from proving the unmodified credential was refused (null = clean). */
-function controlDefect<T extends StalePrivilegeEntry>(c: T, term: T, sameCred: (a: T, b: T) => boolean): string | null {
+export type ControlCredentialDefect = 'mutated_or_synthetic_credential' | 'unauthenticated_control' | 'url_signature_only_variation'
+/** Defect that disqualifies a denied control from proving the unmodified credential was refused (null = clean); shared with `kernel/invariants/credential-provenance.ts`. */
+export function controlDefect<T extends StalePrivilegeEntry>(c: T, term: T, sameCred: (a: T, b: T) => boolean): ControlCredentialDefect | null {
   if (usesMutatedCredential(c)) return 'mutated_or_synthetic_credential'
   if (isAuthenticated(term) && !isAuthenticated(c)) return 'unauthenticated_control'
   if (isSignatureOnlyVariation(c, term, sameCred)) return 'url_signature_only_variation'

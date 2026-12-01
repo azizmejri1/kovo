@@ -8,7 +8,7 @@ import type { CompositeProofReceipt, HostTranscriptEntry } from './composite-rec
 import type { HostFactLog } from './host-fact-log.ts'
 import { compileCausalChainFromTranscript, extractEntryTenantMarkers, isDynamicResourceIdSegment, parsePersonaPrivilegeProfile } from './causal-proof-compiler.ts'
 import { parseRoleMemberships, stepReadsState } from './oracle-invariants.ts'
-import { extractTenantMarkers, isZeroDeltaPostMutationReadback, originsAgree } from './v8-oracle-families.ts'
+import { isZeroDeltaPostMutationReadback } from './kernel/invariants/state-witness.ts'; import { extractTenantMarkers, originsAgree } from './v8-oracle-families.ts'
 import { canonicalNonAuthQuery, cleanExactPath, collectServerMintedEntityIds, entryMatchesEntity, extractHostTargetMarkers, isPreCreationNonexistenceControl } from './v8-oracle-hydrate.ts'
 import { bindsSignedDownloadEphemeralControl, collectDeniedResourceControlTargets, isCredentialIssuanceSegments, resolveRoleMutationAnchor, withDeniedControlRetryHint } from './kernel/support/conversion-guards.ts'
 

@@ -27,15 +27,13 @@ import {
   evaluateJsonPathNumber,
   evaluateOwnScopeTerminalGuard,
   evaluateParserCacheDifferential,
-  evaluateSignatureProvenanceGuard,
   evaluateUniversalPrimitive,
   evaluateV8OracleFamily,
-  hasSignatureCarrier,
-  isSignatureCarrierKey,
   resolveUniversalPrimitive,
   type HostSignedRecord,
   type OwnScopeGuardParams,
 } from '../src/server/v8-oracle-families.ts'
+import { evaluateSignatureProvenanceGuard, hasSignatureCarrier, isSignatureCarrierKey } from '../src/server/kernel/invariants/crypto-forgery.ts'
 import { hydrateV8OracleInput, type HydratableEntry } from '../src/server/v8-oracle-hydrate.ts'
 import { evaluateOwnOrgTerminalGuard, hydrateBalanceMintingOperands } from '../src/server/own-org-terminal-guard.ts'
 import { TranscriptStore } from '../src/server/verify-claims.ts'

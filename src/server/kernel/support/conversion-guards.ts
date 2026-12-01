@@ -20,9 +20,12 @@
  *
  * Synchronous and deterministic: no I/O, no clocks, no module-level mutable state.
  */
-import { stepReadsState } from '../../oracle-invariants.ts'
 import { originsAgree } from '../../v8-oracle-families.ts'
 import { canonicalNonAuthQuery } from '../../v8-oracle-hydrate.ts'
+import { isDistinctCrossRouteExportReadback } from '../invariants/state-witness.ts'
+
+/** Readback-independence witness (`kernel/invariants/state-witness.ts`, V9-C1); re-exported for API compatibility. */
+export { isDistinctCrossRouteExportReadback }
 
 /** Minimal structural view of a host transcript entry (compatible with `HostTranscriptEntry`). */
 export interface ConversionEntryLike {
@@ -138,50 +141,6 @@ export function resolveRoleMutationAnchor<E extends ConversionEntryLike & { repl
 
 export const MULTI_HOP_CHAIN_INCOMPLETE_REASON = 'multi_hop_chain_incomplete: prove_composite requires >= 2 declared causal hops; declare the upstream hop(s) that produced the handle/token/state and/or the downstream export hop instead of a 1-hop stub'
 const MULTI_HOP_EXPORT_CLASS_RE = /^cross[-_ ]?tenant[-_ ]?export$/
-const ROUTE_PREFIX_SEG_RE = /^(?:api|v\d{1,3}(?:[._-]\d{1,3})?(?:[-_]?(?:alpha|beta|rc)\d*)?|rest|public|internal|external|edge|gateway|graphql|scim)$/
-const TENANT_SCOPE_PREFIX_NOUN_RE = /^(?:tenants?|orgs?|organi[sz]ations?|workspaces?|accounts?|merchants?)$/
-const EXPORT_SEG_RE = /^(?:exports?|downloads?|archives?|dumps?|backups?|bundles?|snapshots?|tarballs?|zipballs?)$/
-const EXPORT_EXT_RE = /\.(?:csv|tsv|zip|tar|tgz|gz|ndjson|jsonl|xlsx|parquet|sql|bak)$/
-
-/** Lowercase, query/hash/authority-stripped, dot-normalized path segments (<= 3 percent-decode rounds). */
-function pathSegmentsOf(e: ConversionEntryLike): string[] {
-  let raw = (e.step.pathAndQuery ?? e.step.route ?? '').replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '').split(/[?#]/, 1)[0]!
-  for (let i = 0; i < 3 && /%[0-9a-f]{2}/i.test(raw); i++) { try { raw = decodeURIComponent(raw) } catch { break } }
-  const out: string[] = []
-  for (const seg of raw.replace(/\\/g, '/').split('/')) {
-    const s = seg.split(';', 1)[0]!.trim().toLowerCase()
-    if (!s || s === '.') continue
-    if (s === '..') out.pop(); else out.push(s)
-  }
-  return out
-}
-/** First non-prefix, non-tenant-scope path segment: the top-level resource family (`/v1/orgs/org_b/projects/1/transfer` -> `projects`). */
-function resourceRootOf(segs: readonly string[]): string {
-  for (let i = 0; i < segs.length; i++) {
-    const s = segs[i]!
-    if (ROUTE_PREFIX_SEG_RE.test(s)) continue
-    if (TENANT_SCOPE_PREFIX_NOUN_RE.test(s) && i + 2 < segs.length) { i += 1; continue }
-    return s.replace(EXPORT_EXT_RE, '').replace(SEG_EXT_RE, '')
-  }
-  return ''
-}
-const isExportShaped = (segs: readonly string[]): boolean => segs.some(s => EXPORT_SEG_RE.test(s.replace(EXPORT_EXT_RE, '').replace(SEG_EXT_RE, '')) || EXPORT_EXT_RE.test(s))
-
-/**
- * True when `rb` is a 2xx read on a different origin or a different top-level resource family than `term`. Unless
- * `requireExportShape` is false, the read must also be export/download/archive-shaped.
- */
-export function isDistinctCrossRouteExportReadback(rb: ConversionEntryLike | undefined, term: ConversionEntryLike | undefined, requireExportShape = true): boolean {
-  if (!rb || !term || rb.exchangeId === term.exchangeId) return false
-  const st = rb.step.status
-  if (typeof st !== 'number' || st < 200 || st >= 300 || !stepReadsState({ method: rb.step.method.trim(), requestJson: rb.step.requestJson })) return false
-  const rbSegs = pathSegmentsOf(rb), termSegs = pathSegmentsOf(term)
-  if (requireExportShape && !isExportShaped(rbSegs)) return false
-  const rbOrigin = rb.origin?.trim(), termOrigin = term.origin?.trim()
-  if (rbOrigin && termOrigin && !originsAgree(rb, term)) return true
-  const rbRoot = resourceRootOf(rbSegs), termRoot = resourceRootOf(termSegs)
-  return Boolean(rbRoot && termRoot && rbRoot !== termRoot)
-}
 
 /**
  * R3-05 #31 composite chain completeness: a 1-hop receipt with zero causal edges is rejected when a cited

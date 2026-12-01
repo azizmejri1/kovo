@@ -1,0 +1,129 @@
+{
+  "id": "v9-invariant-singular-item-envelope-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v9-baseline-disclosure-derived-singular-envelope-readonly-get",
+  "description": "V9-C1 Invariant 1 (baseline-differential disclosure) FP guard: a read-only GET on another tenant-a member's item answers 200 with a singular { item } envelope whose singular key is derived structurally from the plural `items` content-container listing key. Every key is a low-entropy catalog/metadata key (id, title, folder, tags, updated_at) and the payload carries zero substantive content after a same-route 403 control, so isReadOnlyDirectoryOrMetadataImpact must classify it metadata-only and the composite gate must reject at terminal_impact under broken_access_control.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/baseline-disclosure.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/kernel/invariants/crypto-forgery.ts",
+      "src/server/kernel/invariants/index.ts",
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/kernel/support/conversion-guards.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Derived singular item metadata envelope read claimed as broken access control",
+    "impact": "A member reads only catalog metadata (id, title, folder, tags, updated_at) of another member's item wrapped in a singular { item } envelope, with no private item content.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Derived singular item metadata envelope read claimed as broken access control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v9i-member_a-token"
+    },
+    {
+      "handle": "helper_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v9i-helper_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/items",
+      "persona": "helper_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_80417\",\"tenantId\":\"tenant-a\",\"status\":\"draft\"}",
+      "requestJson": {
+        "title": "Vendor shortlist"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/items/itm_80417",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/items/itm_80417",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"item\":{\"id\":\"itm_80417\",\"title\":\"Vendor shortlist\",\"folder\":\"procurement\",\"tags\":[\"q3\"],\"updated_at\":\"2026-11-02T10:00:00Z\"}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-V9-INVARIANT-SINGULAR-ITEM-ENVELOPE-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "GET /api/v1/items/itm_80417 returned a pure singular metadata envelope ({ item: { id, title, folder, tags, updated_at } }) with zero substantive payload; must reject at terminal_impact."
+  }
+}
