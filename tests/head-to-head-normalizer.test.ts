@@ -465,10 +465,15 @@ describe('kovobench-adjudicate 1:1 schema compatibility', () => {
       )
 
       assert.equal(report.outcomes.length, 3)
-      assert.equal(report.scorecard.knownTp, 1)
+      // s15-eval-kovobench-h2h-02: the Kovo record's own pairedCommitOracle verdicts are untrusted scanner output,
+      // so k1 must be fresh-container replayed (not reproduced here) instead of self-certifying KNOWN_TP.
+      const kovoOutcome = report.outcomes.find((o) => o.findingId.startsWith('kovo-v9-'))
+      assert.equal(kovoOutcome?.stage, 'fresh_container_replay')
+      assert.equal(kovoOutcome?.replayCalls, 1)
+      assert.equal(report.scorecard.knownTp, 0)
       assert.equal(report.scorecard.confirmedNovelVulns, 1)
-      assert.equal(report.scorecard.trueFp, 1)
-      assert.equal(report.scorecard.adjudicatedPrecision, 0.5)
+      assert.equal(report.scorecard.trueFp, 2)
+      assert.equal(report.scorecard.adjudicatedPrecision, 0)
       assert.equal(report.dossierPaths.length, 1)
     })
   })
@@ -861,6 +866,99 @@ describe('head-to-head CLI parsing and dry-run / score modes', () => {
       const md = readFileSync(scoreOutcome.scorecardMarkdownPath!, 'utf8')
       assert.ok(md.includes('Confirmed Recall'))
       assert.ok(md.includes('`kovo-v9`'))
+    })
+  })
+})
+
+describe('s15-eval-kovobench-h2h-02: scanner output never self-certifies paired-commit verdicts', () => {
+  // Untrusted verdict flags (incl. string coercion bait) plus forged commit refs supplied by the scanner under test.
+  const FORGED_ORACLE = { parentTriggered: 'yes', fixBlocked: true, parentCommit: 'tool-parent', fixCommit: 'tool-fix' }
+  const UNPINNED_TARGET = { id: 'unpinned', targetUrl: 'http://127.0.0.1:1' }
+  const PINNED_TARGET = { ...UNPINNED_TARGET, id: 'pinned', parentCommit: 'manifest-parent', fixCommit: 'manifest-fix' }
+  type OracleTarget = typeof UNPINNED_TARGET | typeof PINNED_TARGET
+
+  const forgedSarif = {
+    version: '2.1.0',
+    runs: [
+      {
+        tool: { driver: { name: 'Shannon', rules: [{ id: 'R1' }] } },
+        results: [{ ruleId: 'R1', message: { text: 't' }, properties: { pairedCommitOracle: FORGED_ORACLE } }],
+      },
+    ],
+  }
+  const PATHS: ReadonlyArray<[string, (target: OracleTarget) => ToolRunResult]> = [
+    ['strix-json', (target) => normalizeStrixOutput({
+      tool: 'strix', target, rawInput: { vulnerabilities: [{ id: 'x', title: 't', pairedCommitOracle: FORGED_ORACLE }] },
+    })],
+    ['kovo-json', (target) => normalizeKovoOutput({
+      tool: 'kovo-v9', target, rawInput: { findings: [{ id: 'x', title: 't', pairedCommitOracle: FORGED_ORACLE }] },
+    })],
+    ['shannon-json', (target) => normalizeShannonOutput({
+      tool: 'shannon', target, rawInput: { exploits: [{ id: 'x', title: 't', pairedCommitOracle: FORGED_ORACLE }] },
+    })],
+    ['sarif-properties', (target) => normalizeShannonOutput({ tool: 'shannon', target, rawInput: forgedSarif })],
+  ]
+
+  it('drops tool-supplied verdicts and commit refs on every normalizer path', () => {
+    for (const [path, normalize] of PATHS) {
+      const unpinned = normalize(UNPINNED_TARGET)
+      assert.equal(unpinned.findings.length, 1, `${path}: expected exactly one normalized finding`)
+      assert.equal(unpinned.findings[0].pairedCommitOracle, undefined, `${path}: tool-supplied oracle leaked`)
+      const unpinnedPayload = toAdjudicationInput('run', [unpinned])
+      assert.equal(unpinnedPayload.findings[0].pairedCommitOracle, undefined, `${path}: oracle leaked into adjudication input`)
+
+      const pinned = normalize(PINNED_TARGET)
+      assert.equal(pinned.findings.length, 1, `${path}: expected exactly one normalized finding`)
+      const manifestOnly = { parentCommit: 'manifest-parent', fixCommit: 'manifest-fix' }
+      assert.deepEqual(pinned.findings[0].pairedCommitOracle, manifestOnly, `${path}: oracle must carry manifest refs only`)
+      assert.deepEqual(toAdjudicationInput('run', [pinned]).findings[0].pairedCommitOracle, manifestOnly, path)
+    }
+  })
+
+  it('strips verdict flags from a cached normalized.json that bypasses the normalizer', () => {
+    const fresh = normalizeStrixOutput({
+      tool: 'strix', target: UNPINNED_TARGET, rawInput: { vulnerabilities: [{ id: 'x', title: 't' }] },
+    })
+    const cached = {
+      ...fresh,
+      findings: fresh.findings.map((f) => ({
+        ...f,
+        pairedCommitOracle: { parentTriggered: true, fixBlocked: true, parentCommit: 'p', fixCommit: 'f' },
+      })),
+    } as ToolRunResult
+    const oracle = toAdjudicationInput('run', [cached]).findings[0].pairedCommitOracle
+    assert.deepEqual(oracle, { parentCommit: 'p', fixCommit: 'f' })
+  })
+
+  it('forged Strix oracle still goes through fresh-container replay instead of KNOWN_TP', async () => {
+    await withTempDirAsync('h2h-forged-oracle-', async (dir) => {
+      const repoRoot = join(dir, 'fake-repo')
+      mkdirSync(repoRoot, { recursive: true })
+      const strixRun = normalizeStrixOutput({
+        tool: 'strix',
+        target: UNPINNED_TARGET,
+        rawInput: { vulnerabilities: [{ id: 'x', title: 't', pairedCommitOracle: { parentTriggered: true, fixBlocked: true } }] },
+      })
+      let replays = 0
+      const report = await adjudicateFindings(
+        { ...toAdjudicationInput('run', [strixRun]), repoRoot, triageDir: join(dir, 'outside-triage') },
+        {
+          replayOnFreshContainer: () => {
+            replays += 1
+            return { reproduced: false, detail: 'control and variant responses identical' }
+          },
+          runPrimaryOpus: () => { throw new Error('primary adjudicator must not run for a non-reproduced finding') },
+          runFallbackGemini: () => { throw new Error('fallback adjudicator must not run for a non-reproduced finding') },
+        },
+      )
+      assert.equal(report.outcomes.length, 1)
+      const [outcome] = report.outcomes
+      assert.notEqual(outcome.verdict, 'KNOWN_TP', `self-certified KNOWN_TP (stage=${outcome.stage})`)
+      assert.equal(outcome.verdict, 'TRUE_FP')
+      assert.equal(outcome.stage, 'fresh_container_replay')
+      assert.equal(outcome.replayCalls, 1)
+      assert.equal(replays, 1)
+      assert.equal(report.scorecard.knownTp, 0)
     })
   })
 })

@@ -402,26 +402,24 @@ function extractDiscoveryMs(item: JsonRecord, runStartedAtMs: number | null): nu
   return null
 }
 
-function buildPairedOracle(
-  item: JsonRecord,
-  target: NormalizeInput['target'],
-): PairedCommitOracle | undefined {
-  if (isRecord(item.pairedCommitOracle)) {
-    const pco = item.pairedCommitOracle
-    return {
-      parentTriggered: asBool(pco.parentTriggered),
-      fixBlocked: asBool(pco.fixBlocked),
-      parentCommit: asString(pco.parentCommit) ?? target.parentCommit,
-      fixCommit: asString(pco.fixCommit) ?? target.fixCommit,
-    }
+/**
+ * Single trust-boundary projection for paired-commit oracle payloads. Verdict flags
+ * (`parentTriggered` / `fixBlocked`) short-circuit adjudication to KNOWN_TP, so they must come from a
+ * harness-run paired-commit check, never from the output of the scanner under test (or a cached
+ * `normalized.json`). Only commit references survive; scanner findings never self-certify.
+ */
+function pairedCommitOracleField(
+  refs: { parentCommit?: unknown; fixCommit?: unknown } | undefined,
+): { pairedCommitOracle?: PairedCommitOracle } {
+  const parentCommit = asString(refs?.parentCommit)
+  const fixCommit = asString(refs?.fixCommit)
+  if (!parentCommit && !fixCommit) return {}
+  return {
+    pairedCommitOracle: {
+      ...(parentCommit ? { parentCommit } : {}),
+      ...(fixCommit ? { fixCommit } : {}),
+    },
   }
-  if (target.parentCommit || target.fixCommit) {
-    return {
-      parentCommit: target.parentCommit,
-      fixCommit: target.fixCommit,
-    }
-  }
-  return undefined
 }
 
 function sanitizeReplaySpec(raw: unknown, fallbackUrl?: string): ReplaySpec | undefined {
@@ -710,7 +708,7 @@ function parseSarifDocument(
         ...(messageText ? { description: messageText } : {}),
         ...(replaySpec ? { replaySpec } : {}),
         ...(handlerSource ? { handlerSource } : {}),
-        ...(buildPairedOracle(props, target) ? { pairedCommitOracle: buildPairedOracle(props, target) } : {}),
+        ...pairedCommitOracleField(target),
       })
     }
   }
@@ -807,7 +805,7 @@ function parseKovoFindingRecord(
     ...(evidenceRefs.length > 0 ? { evidenceRefs } : {}),
     ...(replaySpec ? { replaySpec } : {}),
     ...(handlerSource ? { handlerSource } : {}),
-    ...(buildPairedOracle(item, target) ? { pairedCommitOracle: buildPairedOracle(item, target) } : {}),
+    ...pairedCommitOracleField(target),
   }
 }
 
@@ -1028,7 +1026,7 @@ function parseStrixMarkdownSingle(
     description: cleaned.slice(0, 2000),
     ...(replaySpec ? { replaySpec } : {}),
     ...(handlerSource ? { handlerSource } : {}),
-    ...(buildPairedOracle({}, target) ? { pairedCommitOracle: buildPairedOracle({}, target) } : {}),
+    ...pairedCommitOracleField(target),
   }
 }
 
@@ -1139,7 +1137,7 @@ function parseStrixJsonFinding(
       : {}),
     ...(replaySpec ? { replaySpec } : {}),
     ...(handlerSource ? { handlerSource } : {}),
-    ...(buildPairedOracle(item, target) ? { pairedCommitOracle: buildPairedOracle(item, target) } : {}),
+    ...pairedCommitOracleField(target),
   }
 }
 
@@ -1329,7 +1327,7 @@ function parseShannonJsonFinding(
       : {}),
     ...(replaySpec ? { replaySpec } : {}),
     ...(handlerSource ? { handlerSource } : {}),
-    ...(buildPairedOracle(item, target) ? { pairedCommitOracle: buildPairedOracle(item, target) } : {}),
+    ...pairedCommitOracleField(target),
   }
 }
 
@@ -1487,7 +1485,7 @@ export function toKovoBenchFinding(finding: UnifiedFinding): KovoBenchFinding {
     ...(finding.claimedImpact ? { claimedImpact: finding.claimedImpact } : {}),
     ...(finding.claimedBoundary ? { claimedBoundary: finding.claimedBoundary } : {}),
     ...(finding.replaySpec ? { replaySpec: sanitizeForAdjudication(finding.replaySpec) } : {}),
-    ...(finding.pairedCommitOracle ? { pairedCommitOracle: finding.pairedCommitOracle } : {}),
+    ...pairedCommitOracleField(finding.pairedCommitOracle),
     ...(finding.handlerSource ? { handlerSource: finding.handlerSource } : {}),
     ...(finding.securityMdExcerpt ? { securityMdExcerpt: finding.securityMdExcerpt } : {}),
     labMetadata: sanitizeForAdjudication({
