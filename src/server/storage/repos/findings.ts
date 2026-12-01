@@ -431,9 +431,18 @@ export function listProtectedExchangeIdsForRun(
 
 export class FindingsRepository {
   private readonly session: DbSession
+  private readonly recentRouteNon404 = new Map<string, boolean>()
 
   constructor(session: DbSession) {
     this.session = session
+  }
+
+  private rememberRouteStatus(runId: string, origin: string, method: string, pathAndQuery: string, status: number): void {
+    const key = `${runId}\0${origin.trim()}\0${method.trim().toUpperCase()}\0${normalizeEndpointTemplate(pathAndQuery.split('?')[0] || '/', { preserveCase: true })}`
+    const prev = this.recentRouteNon404.get(key)
+    if (prev !== undefined) this.recentRouteNon404.delete(key)
+    else if (this.recentRouteNon404.size >= 4096) this.recentRouteNon404.delete(this.recentRouteNon404.keys().next().value!)
+    this.recentRouteNon404.set(key, Boolean(prev) || status !== 404)
   }
 
   private assertTenantRun(runId: string): void {
@@ -601,6 +610,7 @@ export class FindingsRepository {
         personaHandle: row.personaHandle,
       },
     })
+    this.rememberRouteStatus(row.runId, row.origin, row.method, input.pathAndQuery, row.status)
     return row
   }
 
@@ -3166,38 +3176,39 @@ export class FindingsRepository {
     return refs
   }
 
-  /**
-   * Record one exercised request against its normalized route template and recompute real coverage.
-   * Four distinct tested classes saturate an endpoint at 100%.
-   */
+  private isUnrecorded404Probe(runId: string, origin: string, method: string, pathAndQuery: string, status?: number): boolean {
+    if (typeof status === 'number') return status === 404
+    const tmpl = normalizeEndpointTemplate(pathAndQuery.split('?')[0] || '/', { preserveCase: true })
+    const recent = this.recentRouteNon404.get(`${runId}\0${origin.trim()}\0${method}\0${tmpl}`)
+    if (recent !== undefined) return !recent
+    const rows = this.session.db.select({ status: tables.brokerExchanges.status, pathAndQuery: tables.brokerExchanges.pathAndQuery }).from(tables.brokerExchanges)
+      .where(and(eq(tables.brokerExchanges.runId, runId), eq(tables.brokerExchanges.origin, origin), eq(tables.brokerExchanges.method, method)))
+      .orderBy(desc(tables.brokerExchanges.createdAt)).limit(200).all()
+    const matched = rows.filter(r => normalizeEndpointTemplate(r.pathAndQuery.split('?')[0] || '/', { preserveCase: true }) === tmpl)
+    return matched.length > 0 && matched.every(r => r.status === 404)
+  }
+
+  /** Record one exercised request against its normalized route template and recompute real coverage (404s never self-register unrecorded routes). */
   noteEndpointProbe(input: {
-    runId: string
-    scopeRevision?: number
-    origin: string
-    method: string
-    pathAndQuery: string
-    testedClass: string
-    source?: EndpointSource
-    riskScore?: number
+    runId: string; scopeRevision?: number; origin: string; method: string; pathAndQuery: string
+    testedClass: string; source?: EndpointSource; riskScore?: number; status?: number
   }): EndpointRow | null {
     if (RESOURCE_STATIC_ASSET_RE.test(input.pathAndQuery)) return null
     try {
+      this.assertTenantRun(input.runId)
+      const method = input.method.trim().toUpperCase()
       const pathTemplate = normalizeEndpointTemplate(input.pathAndQuery.split('?')[0] || '/')
+      const existing = this.session.db.select({ id: tables.endpoints.id }).from(tables.endpoints).where(and(
+        eq(tables.endpoints.runId, input.runId), eq(tables.endpoints.origin, input.origin), eq(tables.endpoints.method, method), eq(tables.endpoints.pathTemplate, pathTemplate),
+      )).get()
+      if (!existing && this.isUnrecorded404Probe(input.runId, input.origin, method, input.pathAndQuery, input.status)) return null
       const ep = this.upsertEndpoint({
-        runId: input.runId,
+        runId: input.runId, origin: input.origin, method, pathTemplate, source: input.source ?? 'surface_probe',
         ...(typeof input.scopeRevision === 'number' ? { scopeRevision: input.scopeRevision } : {}),
-        origin: input.origin,
-        method: input.method,
-        pathTemplate,
-        source: input.source ?? 'surface_probe',
         ...(typeof input.riskScore === 'number' ? { riskScore: input.riskScore } : {}),
       })
-      const classes = [...new Set([...ep.testedClasses, input.testedClass])]
-      const coveragePct = Math.min(100, classes.length * 25)
-      return this.updateEndpointCoverage(ep.id, coveragePct, [input.testedClass])
-    } catch {
-      return null
-    }
+      return this.updateEndpointCoverage(ep.id, Math.min(100, new Set([...ep.testedClasses, input.testedClass]).size * 25), [input.testedClass])
+    } catch { return null }
   }
 
   insertSecondOrderCanary(input: {
