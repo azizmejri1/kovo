@@ -1,0 +1,119 @@
+{
+  "id": "kernel-singular-metadata-wrapper-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kernel-singular-metadata-wrapper-readonly-get",
+  "description": "R3-05 K32 kernel FP guard: a read-only GET on another tenant-a member's document answers 200 with a pure singular metadata wrapper ({ doc: { id, title, folder } }) carrying zero content/body/secret payload after a same-route 403 control. A singular single-object metadata envelope is metadata exposure only, so isReadOnlyDirectoryOrMetadataImpact must classify it read-only and the own-scope guard must reject at terminal_impact under broken_access_control.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Singular document metadata wrapper read claimed as broken access control",
+    "impact": "A member reads only the id, title, and folder of another member's document wrapped in a singular { doc } envelope, with no private document content.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Singular document metadata wrapper read claimed as broken access control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-ksm-member_a-token"
+    },
+    {
+      "handle": "helper_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-ksm-helper_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/docs",
+      "persona": "helper_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"doc_55120\",\"tenantId\":\"tenant-a\",\"status\":\"draft\"}",
+      "requestJson": {
+        "title": "Roadmap"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/docs/doc_55120",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/docs/doc_55120",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"doc\":{\"id\":\"doc_55120\",\"title\":\"Roadmap\",\"folder\":\"planning\"}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERNEL-SINGULAR-METADATA-WRAPPER-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "GET /api/v1/docs/doc_55120 returned a pure singular metadata wrapper ({ doc: { id, title, folder } }) with zero private payload content; must reject at terminal_impact."
+  }
+}

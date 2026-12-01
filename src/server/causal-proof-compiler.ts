@@ -99,10 +99,11 @@ export function normalizeCompositeTerminalEndpoint(endpoint: string | null | und
 // Generic Grey-Box Precision Guards
 // ---------------------------------------------------------------------------
 
-const PRIVILEGED_SENSITIVE_PATH_RE =
-  /(?:^|\/)(?:vault|audit|secrets?|credentials?|keys?|tokens?|billing|payouts?|ledger|settlements?|treasury|backups?|exports?|downloads?|records?|admin|owner|internal|webhooks?|deployments?|releases?)(?:\/|$)/i
+const PRIVILEGED_SENSITIVE_PATH_RE = /(?:^|\/)(?:vault|audit|secrets?|credentials?|keys?|tokens?|billing|payouts?|ledger|settlements?|treasury|backups?|exports?|downloads?|records?|admin|owner|internal|webhooks?|deployments?|releases?)(?:\/|$)/i
 const READONLY_DIRECTORY_PATH_RE =
   /(?:^|\/)(?:members?|roster|directory|org_?directory|users|people|teams?|groups?|metadata|profiles?|orgs?|organizations?|workspaces?)(?:\/[^/]+)?(?:\/(?:members?|roster|directory|users|metadata|profile|info|summary))?$/i
+/** Singular single-object metadata wrappers (`{ doc: { id, title, folder } }`): allowlisted directory markers only when wrapping a plain object, never listing keys. */
+const DIRECTORY_SINGULAR_WRAPPER_KEYS: ReadonlySet<string> = new Set(['doc', 'document', 'file', 'item', 'project'])
 const DIRECTORY_KEY_ALLOWLIST = new Set([
   'id', 'userid', 'user_id', 'memberid', 'member_id', 'email', 'pendingemail', 'pending_email',
   'name', 'displayname', 'display_name', 'username', 'handle', 'role', 'roles', 'slug', 'region',
@@ -111,7 +112,7 @@ const DIRECTORY_KEY_ALLOWLIST = new Set([
   'active', 'createdat', 'created_at', 'updatedat', 'updated_at', 'modifiedat', 'modified_at',
   'createdby', 'created_by', 'updatedby', 'updated_by', 'count', 'total', 'members',
   'users', 'roster', 'directory', 'teams', 'groups', 'orgs', 'organizations', 'metadata', 'profile',
-  'title', 'folder', 'folders', 'docs', 'documents', 'items', 'files', 'projects', 'workspaces',
+  'title', 'folder', 'folders', 'docs', 'documents', 'items', 'files', 'projects', 'workspaces', ...DIRECTORY_SINGULAR_WRAPPER_KEYS,
   'category', 'type', 'kind', 'label', 'labels', 'tag', 'tags', 'visibility', 'public', 'shared',
   'parentid', 'parent_id', 'folderid', 'folder_id', 'page', 'limit', 'offset', 'cursor',
   'nextcursor', 'next_cursor', 'hasmore', 'has_more', 'archived', 'pinned', 'starred', 'version',
@@ -122,15 +123,14 @@ const DIRECTORY_KEY_ALLOWLIST = new Set([
 const DIRECTORY_MARKER_KEYS = new Set([
   'members', 'roster', 'directory', 'users', 'pendingemail', 'pending_email', 'email', 'role', 'roles',
   'org', 'orgs', 'metadata', 'profile', 'docs', 'documents', 'folders', 'files', 'items', 'workspaces',
-  'workspace', 'projects', 'teams', 'groups', 'folder',
+  'workspace', 'projects', 'teams', 'groups', 'folder', ...DIRECTORY_SINGULAR_WRAPPER_KEYS,
 ])
 /** Explicit read-only directory/metadata path prefixes where a single-object allowlisted payload on PATCH/POST/PUT without corroborated readback stays read-only. */
 const EXPLICIT_DIRECTORY_METADATA_PATH_RE = /(?:^|\/)(?:directory|org_?directory|roster|metadata|profiles?)(?:\/|$)/i
 const ELEVATED_ROLE_OUTCOME_RE = /\b(?:owner|admin|super_?admin|root|finance|billing|security|operator|maintainer|manager)\b/i
 /** Keys whose object/array value makes a payload a directory LISTING or metadata document (not a single-entity write acknowledgement). */
 const DIRECTORY_LISTING_KEYS: ReadonlySet<string> = new Set(['members', 'roster', 'directory', 'users', 'orgs', 'organizations', 'teams', 'groups', 'workspaces', 'projects', 'docs', 'documents', 'folders', 'files', 'items', 'metadata', 'profile'])
-const SENSITIVE_PAYLOAD_KEY_RE =
-  /secret|passw|private|credential|api_?key|vault|audit|ledger|balance|amount|payout|settlement|token|signing|canary|ssn|card|iban/i
+const SENSITIVE_PAYLOAD_KEY_RE = /secret|passw|private|credential|api_?key|vault|audit|ledger|balance|amount|payout|settlement|token|signing|canary|ssn|card|iban/i
 
 /**
  * True when a terminal exchange only exposes a directory/roster/member/metadata listing (never
@@ -165,7 +165,7 @@ export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry 
     for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
       visited += 1
       const lk = k.toLowerCase()
-      if (SENSITIVE_PAYLOAD_KEY_RE.test(lk) || !DIRECTORY_KEY_ALLOWLIST.has(lk)) { allAllowed = false; return }
+      if (SENSITIVE_PAYLOAD_KEY_RE.test(lk) || !DIRECTORY_KEY_ALLOWLIST.has(lk) || (DIRECTORY_SINGULAR_WRAPPER_KEYS.has(lk) && (!v || typeof v !== 'object' || Array.isArray(v)))) { allAllowed = false; return }
       if (DIRECTORY_MARKER_KEYS.has(lk)) hasDirMarker = true
       if (DIRECTORY_LISTING_KEYS.has(lk) && v && typeof v === 'object') hasListing = true
       if ((lk === 'role' || lk === 'roles') && ((typeof v === 'string' && ELEVATED_ROLE_OUTCOME_RE.test(v)) || (Array.isArray(v) && v.some(x => typeof x === 'string' && ELEVATED_ROLE_OUTCOME_RE.test(x))))) hasElevatedRoleOutcome = true
