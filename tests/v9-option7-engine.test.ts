@@ -1245,3 +1245,123 @@ test('14: V9-B6 preserves opaque cap:cap<N> handles in redact(), substitutes han
     }
   }
 })
+
+test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 GET 0ms short-circuit + post-mutation invalidation, and 401/403 write-persona retryHint', async () => {
+  const origin = 'http://127.0.0.1:42071'
+  const principals: GridPrincipal[] = [
+    { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+    { id: 'viewer_a', tenantId: 'org_a', role: 'viewer (org_a)', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    { id: 'member_a', tenantId: 'org_a', role: 'member (org_a)', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    { id: 'member_b', tenantId: 'org_b', role: 'member (org_b)', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    { id: 'dual_member', tenantId: 'org_b', role: 'viewer [memberships=admin:org_a,viewer:org_b] (org_b)', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    { id: 'revoked_or_demoted', tenantId: 'org_a', role: 'viewer (demoted)', privilegeTier: 'low', authState: 'revoked', multiTenant: false },
+  ]
+  const routes: GridRoute[] = [
+    { routeKey: `${origin} POST /v1/payouts`, origin, method: 'POST', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} PATCH /v1/payouts/:id`, origin, method: 'PATCH', pathTemplate: '/v1/payouts/:id', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /v1/payouts`, origin, method: 'GET', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /v1/exports/:id`, origin, method: 'GET', pathTemplate: '/v1/exports/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+  ]
+  const codeAuditHypotheses = [
+    {
+      id: 'hyp_export', origin, method: 'GET', routeOrAction: 'GET /v1/exports/:id',
+      file: 'services/api/exports.ts', line: 55, sinkKind: 'upload_storage', authCheck: 'session', ownershipCheck: 'missing',
+      priority: 95, summary: 'Cross-tenant export download omits org check',
+      detail: 'Hop 1 (POST /v1/exports) -> Hop 2 (GET /v1/exports/:id) leaks org_a archive to dual_member.',
+    },
+    {
+      id: 'hyp_unmapped', origin, sinkKind: 'other', priority: 88,
+      summary: 'Unmapped cross-service hypothesis should attach to the top-ranked asset',
+    },
+  ]
+
+  // 1. Triage ranks asset with white-box hypothesis strictly ahead of non-hypothesis write cluster & attaches unmapped hypotheses to top asset
+  const triaged = triageCrownJewelAssets({ routes, principals, codeAuditHypotheses, maxAssets: 6 })
+  assert.equal(triaged[0]?.category, 'documents_storage', `expected hypothesis-backed documents_storage first, got: ${triaged.map(a => a.category).join(', ')}`)
+  assert.ok(triaged[0]!.score > triaged[1]!.score + 5000, 'hypothesis-backed asset must rank strictly in Wave 1 ahead of non-hypothesis clusters')
+  assert.ok((triaged[0]!.codeAuditHypotheses ?? []).some(h => h.id === 'hyp_export'), 'matched hypothesis must attach to documents_storage')
+  assert.ok((triaged[0]!.codeAuditHypotheses ?? []).some(h => h.id === 'hyp_unmapped'), 'unmapped hypothesis must attach to top-ranked asset')
+
+  // 2. End-to-end Option 7: duplicate 200 GET short-circuit, post-mutation invalidation, and 401/403 write-persona retryHint
+  const wireCalls: Array<{ principalId?: string; method: string; path: string }> = []
+  const toolOutputs: Array<Record<string, unknown>> = []
+  let seenTopSystemPrompt = ''
+  let turn = 0
+
+  await runOption7V9Engine({
+    runId: 'run_v9_b7_dedup_and_hints',
+    routes,
+    principals,
+    codeAuditHypotheses,
+    allowedOrigins: [origin],
+    assetConcurrency: 1,
+    maxAssets: 1,
+    transport: async req => {
+      wireCalls.push({ principalId: req.principalId, method: req.method, path: req.path })
+      if (req.method === 'PATCH' && req.principalId === 'viewer_a') {
+        return { status: 403, exchangeId: `wire_${wireCalls.length}`, bodyText: '{"error":"viewer read-only"}' }
+      }
+      if (req.method === 'POST' && req.principalId === 'anon') {
+        return { status: 401, exchangeId: `wire_${wireCalls.length}`, bodyText: '{"error":"auth required"}' }
+      }
+      return { status: 200, exchangeId: `wire_${wireCalls.length}`, bodyText: '{"ok":true}', stateMutated: req.method === 'PATCH' }
+    },
+    verifier: async () => ({ verified: false, reason: 'none' }),
+    turnDriver: async req => {
+      if (!seenTopSystemPrompt) seenTopSystemPrompt = req.messages[0]?.content ?? ''
+      for (const m of req.messages) {
+        if (m.role === 'tool') {
+          try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+        }
+      }
+      turn += 1
+      if (turn === 1) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/payouts' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/payouts' },
+        ]
+      }
+      if (turn === 2) {
+        return [
+          { tool: 'http_send', principalId: 'viewer_a', origin, method: 'PATCH', path: '/v1/payouts/p1', body: '{"status":"approved"}' },
+          { tool: 'http_send', principalId: 'anon', origin, method: 'POST', path: '/v1/payouts', body: '{"amount":100}' },
+        ]
+      }
+      if (turn === 3) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'PATCH', path: '/v1/payouts/p1', body: '{"status":"approved"}' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/payouts' },
+        ]
+      }
+      return [{ tool: 'complete', summary: 'b7 checks done' }]
+    },
+  })
+
+  // System prompt contains white-box hypotheses and labels dual_member as write-capable multi-tenant member
+  assert.ok(seenTopSystemPrompt.includes('## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)'), 'system prompt must include White-Box Code-Audit Hypotheses section')
+  assert.ok(seenTopSystemPrompt.includes('GET /v1/exports/:id') && seenTopSystemPrompt.includes('Unmapped cross-service hypothesis'), 'system prompt must include both matched and unmapped hypotheses')
+  assert.ok(seenTopSystemPrompt.includes('dual_member:') && seenTopSystemPrompt.includes('WRITE-CAPABLE MULTI-TENANT MEMBER'), 'system prompt must label dual_member as write-capable multi-tenant member')
+
+  // Duplicate 200 GET short-circuited on Turn 1, then hit wire again on Turn 3 after PATCH succeeded
+  const getWireCalls = wireCalls.filter(c => c.method === 'GET' && c.path === '/v1/payouts' && c.principalId === 'member_a')
+  assert.equal(getWireCalls.length, 2, `expected exactly 2 wire GET /v1/payouts calls (initial + post-PATCH readback), got ${getWireCalls.length}`)
+  const cachedDup = toolOutputs.find(o => o.cachedDuplicateGet === true)
+  assert.ok(cachedDup, 'expected cachedDuplicateGet: true on repeated 200 GET with no intervening mutation')
+  assert.equal(cachedDup.ok, true)
+  assert.equal(cachedDup.status, 200)
+  assert.equal(cachedDup.wireSent, false)
+  assert.ok(typeof cachedDup.exchangeId === 'string' && cachedDup.exchangeId.length > 0)
+  assert.ok(typeof cachedDup.hint === 'string' && cachedDup.hint.includes('Do NOT repeat passive GETs'))
+
+  // 403 as viewer_a on PATCH and 401 as anon on POST both return retryHint suggesting write-capable allowed personas
+  const viewer403 = toolOutputs.find(o => o.status === 403 && typeof o.retryHint === 'string')
+  assert.ok(viewer403, 'expected retryHint when viewer_a receives 403 on PATCH')
+  const viewerHint = String(viewer403.retryHint)
+  assert.ok(viewerHint.includes('member_a') && viewerHint.includes('member_b') && viewerHint.includes('dual_member'), `expected write-capable personas in 403 retryHint, got: ${viewerHint}`)
+  assert.ok(!viewerHint.includes('revoked_or_demoted'), `revoked persona must not be suggested as write-capable retry: ${viewerHint}`)
+
+  const anon401 = toolOutputs.find(o => o.status === 401 && typeof o.retryHint === 'string')
+  assert.ok(anon401, 'expected retryHint when anon receives 401 on POST')
+  const anonHint = String(anon401.retryHint)
+  assert.ok(anonHint.includes('member_a') && anonHint.includes('member_b') && anonHint.includes('dual_member'), `expected write-capable personas in 401 retryHint, got: ${anonHint}`)
+})

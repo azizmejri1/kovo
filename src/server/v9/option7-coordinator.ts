@@ -5,7 +5,7 @@
  * jailed source tools, approved-origin service mapping, and clean tool-call turn ordering.
  */
 import { createHash } from 'node:crypto'
-import { triageCrownJewelAssets, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
+import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief } from './auth-xray.ts'
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
@@ -90,6 +90,7 @@ export interface Option7EngineDeps {
   readonly turnDriver?: Option7TurnDriver | null; readonly modelEndpoint?: string | null; readonly modelName?: string
   readonly modelTransport?: Option7HttpTransport | null; readonly modelProviderIds?: readonly string[]
   readonly repoDir?: string | null; readonly browser?: Option7BrowserLaunch | null
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
   readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
   readonly maxConcurrentBranches?: number; readonly maxForkDepth?: number; readonly compileMaxDepth?: number
@@ -165,6 +166,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, { sourceCalls: number; mutations: number; verifyCalls: number; nudged: boolean }>()
+  private readonly succeededGets = new Map<string, Map<string, Map<string, { status: number; exchangeId: string }>>>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0
@@ -220,6 +222,7 @@ class Option7Engine implements Option7ToolContext {
       })
       const assets = triageCrownJewelAssets({
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
+        ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
         principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
       })
       let assetsSucceeded = 0, nextIdx = 0
@@ -249,7 +252,7 @@ class Option7Engine implements Option7ToolContext {
       return this.buildResult(assets, browserSnapshot)
     } finally {
       this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose()
-      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear()
+      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.succeededGets.clear()
       this.exchanges.length = 0; this.capabilityNodes.length = 0
     }
   }
@@ -329,7 +332,9 @@ class Option7Engine implements Option7ToolContext {
     const systemPrompt = renderAssetOwnerSystemPrompt({
       asset, principals: this.deps.principals, allowedPrincipalIds, allowedOrigins: this.allowedOrigins,
       serviceOriginMap: this.serviceOriginMap, hasSourceTools: this.hasSourceTools,
-      authXRayBrief: this.authXRayState.brief, preInlinedCodeSlices, browserEndpointsCount: this.browserEndpointCount,
+      authXRayBrief: this.authXRayState.brief,
+      ...(asset.codeAuditHypotheses?.length ? { codeAuditHypotheses: asset.codeAuditHypotheses } : {}),
+      preInlinedCodeSlices, browserEndpointsCount: this.browserEndpointCount,
     })
     const kickoff: ContextMessage = { role: 'user', content: `Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.` }
     const root = this.forks.createRootBranch(asset.assetId, [{ role: 'system', content: systemPrompt }, kickoff])
@@ -410,6 +415,27 @@ class Option7Engine implements Option7ToolContext {
 
   principalPolicy(): PrincipalScopePolicy | readonly string[] {
     return this.deps.principalScopePolicy !== undefined ? this.deps.principalScopePolicy : this.deps.principals.map(p => p.id)
+  }
+
+  allowedPrincipalIds(): readonly string[] {
+    const policy = this.principalPolicy()
+    return 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
+  }
+
+  checkDuplicateGet(assetId: string, origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined {
+    return this.succeededGets.get(assetId)?.get(origin)?.get(dedupKey)
+  }
+
+  recordSucceededGet(assetId: string, origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void {
+    let byOrigin = this.succeededGets.get(assetId)
+    if (!byOrigin) { byOrigin = new Map(); this.succeededGets.set(assetId, byOrigin) }
+    let byKey = byOrigin.get(origin)
+    if (!byKey) { byKey = new Map(); byOrigin.set(origin, byKey) }
+    byKey.set(dedupKey, entry)
+  }
+
+  invalidateOriginGets(origin: string): void {
+    for (const byOrigin of this.succeededGets.values()) byOrigin.delete(origin)
   }
 
   capabilityHeaders(capabilityId: string | undefined): Record<string, string> {

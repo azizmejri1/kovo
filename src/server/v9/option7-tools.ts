@@ -18,7 +18,7 @@ import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
-import { renderCompiledDraftHint, renderForkDirective } from './prompt-views.ts'
+import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHint } from './prompt-views.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
 import type { ResourceIsolationLedger } from './resource-isolation.ts'
 import { redact, type NamedSecret } from '../redact.ts'
@@ -67,6 +67,10 @@ export interface Option7ToolContext {
   readonly counts: Option7ToolCounts
   readonly allowedOrigins: readonly string[]
   principalPolicy(): PrincipalScopePolicy | readonly string[]
+  allowedPrincipalIds(): readonly string[]
+  checkDuplicateGet(assetId: string, origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined
+  recordSucceededGet(assetId: string, origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void
+  invalidateOriginGets(origin: string): void
   capabilityHeaders(capabilityId: string | undefined): Record<string, string>
   rawCapture(response: EngineHttpResponse): RawResponseCapture | undefined
   enqueueBranchHint(branchId: string, content: string): void
@@ -89,6 +93,10 @@ const BODY_PREVIEW_CHARS = 600
 const LEASE_TTL_MS = 30_000
 
 const outcomeSummary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
+const canonicalEntries = (rec?: Readonly<Record<string, string>>): string =>
+  rec ? Object.entries(rec).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k.toLowerCase()}=${v}`).join('&') : ''
+const buildGetDedupKey = (cred: string, origin: string, path: string, query?: Readonly<Record<string, string>>, headers?: Readonly<Record<string, string>>): string =>
+  `${cred}\0${origin}\0${path}\0${canonicalEntries(query)}\0${canonicalEntries(headers)}`
 
 /** Caller headers overlaid by capability headers, case-insensitively (no duplicate `Authorization`/`authorization`). */
 function withCapabilityHeaders(ctx: Option7ToolContext, raw: unknown, capabilityId: string | undefined): Record<string, string> {
@@ -277,6 +285,14 @@ async function executeHttpSend(
       origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
     })
   }
+  const getDedupKey = method === 'GET' ? buildGetDedupKey(credentialKey, origin, sub.path, sub.query, sub.headers) : ''
+  const cachedGet = method === 'GET' ? ctx.checkDuplicateGet(asset.assetId, origin, getDedupKey) : undefined
+  if (cachedGet !== undefined) {
+    return outcomeSummary({
+      ok: true, cachedDuplicateGet: true, status: cachedGet.status, exchangeId: cachedGet.exchangeId, wireSent: false, durationMs: 0,
+      hint: 'Already fetched this exact GET (200) with no intervening mutation. Do NOT repeat passive GETs; advance to POST/PATCH/PUT mutations, a different persona, race_burst, or verify_chain!',
+    })
+  }
   const response = await ctx.deps.transport({
     origin: rawOriginTrimmed, method, path: sub.path, headers: sub.headers, ...(sub.query ? { query: sub.query } : {}),
     ...(sub.body !== undefined ? { body: sub.body } : {}), principalId,
@@ -288,6 +304,8 @@ async function executeHttpSend(
     ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
     ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
   })
+  if (method === 'GET' && response.status === 200) ctx.recordSucceededGet(asset.assetId, origin, getDedupKey, { status: 200, exchangeId })
+  else if (MUTATING_METHODS.has(method) && response.status >= 200 && response.status < 300) ctx.invalidateOriginGets(origin)
   const usedAt = ctx.now()
   if (capabilityId !== undefined) {
     ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId, location: 'transport', usedAt })
@@ -333,11 +351,13 @@ async function executeHttpSend(
     }
   }
   const verifyHint = buildVerifyHint(method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId)
+  const retryHint = renderWritePersonaRetryHint({ method, pathTemplate, status: response.status, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds() })
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,
     ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
     ...(verifyHint !== undefined ? { verifyHint } : {}),
+    ...(retryHint !== undefined ? { retryHint } : {}),
     bodyPreview: redactForPreview(response, ctx),
   })
 }
@@ -416,6 +436,7 @@ async function executeRaceBurst(
     const statusCounts: Record<string, number> = {}
     for (const r of responses) statusCounts[String(r.status)] = (statusCounts[String(r.status)] ?? 0) + 1
     const successes = responses.filter(r => r.status >= 200 && r.status < 300)
+    if (MUTATING_METHODS.has(method) && successes.length > 0) ctx.invalidateOriginGets(origin)
     const duplicateSuccessCount = successes.length >= 2 ? successes.length : 0
     const anomalyDetected = MUTATING_METHODS.has(method) && duplicateSuccessCount >= 2
     const durations = responses.map(r => r.durationMs).filter((d): d is number => typeof d === 'number' && Number.isFinite(d))

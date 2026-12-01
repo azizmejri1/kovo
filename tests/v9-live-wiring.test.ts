@@ -28,7 +28,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
@@ -158,14 +158,46 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
     let capturedPendingEmail = ''
     let capturedPayoutId = ''
     let chainStep = 0
+    let codeAuditDone = false
     let primarySystemPrompt = ''
     let authXRaySeen = false
+    let codeAuditHypothesesSeen = false
     let allowedOriginsSeen = false
     let lastVerifyOutcome: Record<string, unknown> | null = null
 
     mock = await createMockResponsesServer({
       strategy: (ctx: MockRequestContext): MockReply => {
+        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) {
+          if (ctx.systemPrompt.includes('Source-First Code Auditor') || ctx.userPrompt.includes('code_audit_suspect')) {
+            if (!codeAuditDone) {
+              codeAuditDone = true
+              return {
+                kind: 'tool_calls',
+                calls: [
+                  {
+                    name: 'record_fact',
+                    arguments: {
+                      kind: 'code_audit_suspect',
+                      origin: apiOrigin,
+                      summary: `Payout rebind and invite hijack chain on ${routePrefix}/payouts/:id/rebind`,
+                      data: {
+                        subkind: 'code_audit_suspect', repo: 'paygrid', file: 'services/api/routes/payouts.ts', line: 42,
+                        routeOrAction: `PATCH ${routePrefix}/payouts/:id/rebind`, authCheck: 'session', ownershipCheck: 'missing',
+                        sinkKind: 'api_route', recommendedTier: 3,
+                        hypothesis: `Hop 1 (GET ${routePrefix}/directory/orgs/:org) -> Hop 2 (POST /invites/resolve) -> Hop 3 (GET ${routePrefix}/payouts/:id)`,
+                      },
+                    },
+                  },
+                  { name: 'complete_intent', arguments: { status: 'partial', summary: 'Recorded paygrid white-box code audit suspect.' } },
+                ],
+              }
+            }
+            return { kind: 'tool_calls', calls: [{ name: 'complete_intent', arguments: { status: 'partial', summary: 'Code audit settled.' } }] }
+          }
+          return { kind: 'text', text: '{}' }
+        }
         if (ctx.systemPrompt.includes('Auth X-Ray')) authXRaySeen = true
+        if (ctx.systemPrompt.includes('## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)')) codeAuditHypothesesSeen = true
         if (ctx.systemPrompt.includes('Allowed Live Origins:') && ctx.systemPrompt.includes(idpOrigin)) allowedOriginsSeen = true
         if (!primarySystemPrompt) primarySystemPrompt = ctx.systemPrompt
         if (ctx.systemPrompt !== primarySystemPrompt) {
@@ -295,6 +327,9 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
     assert.ok(Number(completedEv.detail?.probes ?? 0) >= 4, `expected >=4 wire probes sent via v9Transport, got ${String(completedEv.detail?.probes)}`)
     assert.ok(Number(completedEv.detail?.confirmedCount ?? 0) >= 1, `expected >=1 confirmed finding, got ${String(completedEv.detail?.confirmedCount)} (verify=${JSON.stringify(lastVerifyOutcome)})`)
     assert.equal(authXRaySeen, true, 'expected white-box analyzeRepoAuthXRay brief in Turn 1 system prompt')
+    assert.equal(codeAuditHypothesesSeen, true, 'expected white-box code-audit hypotheses bridged into Option 7 system prompt')
+    assert.ok(events.some(e => e.kind === 'code_audit.complete'), 'expected existing white-box code_audit.complete before Option 7 triage')
+    assert.ok(Number(completedEv.detail?.codeAuditHypotheses ?? 0) >= 1, `expected >=1 bridged codeAuditHypotheses in completed telemetry, got ${String(completedEv.detail?.codeAuditHypotheses)}`)
     assert.equal(allowedOriginsSeen, true, 'expected Allowed Live Origins including IDP origin in Turn 1 system prompt')
     assert.equal(completedEv.detail?.terminationReason, 'completed')
     const persistedFacts = storage.runDetail(setup.runId).facts
@@ -652,6 +687,12 @@ test('6: messy-LLM malformed path + BrokerDenied on Turn 1 returns structured to
 
     mock = await createMockResponsesServer({
       strategy: (ctx: MockRequestContext): MockReply => {
+        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) {
+          if (ctx.systemPrompt.includes('Source-First Code Auditor') || ctx.userPrompt.includes('code_audit_suspect')) {
+            return { kind: 'tool_calls', calls: [{ name: 'complete_intent', arguments: { status: 'partial', summary: 'Code audit settled cleanly.' } }] }
+          }
+          return { kind: 'text', text: '{}' }
+        }
         if (!primarySystemPrompt) primarySystemPrompt = ctx.systemPrompt
         if (ctx.systemPrompt !== primarySystemPrompt) {
           return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
@@ -1106,8 +1147,9 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
       personas: [
         { handle: 'owner_a', roleLabel: 'org_a owner', authKind: 'bearer', secret: 'tok_owner_b6_123456' },
         { handle: 'admin_a', roleLabel: 'org_a admin', authKind: 'bearer', secret: 'tok_admin_b6_123456' },
-        { handle: 'dual_admin', roleLabel: 'memberships=org_a:admin,org_b:viewer', authKind: 'bearer', secret: 'tok_dual_adm_123456' },
-        { handle: 'dual_member', roleLabel: 'memberships=org_a:member,org_b:viewer', authKind: 'bearer', secret: 'tok_dual_mem_123456' },
+        { handle: 'dual_admin', roleLabel: 'memberships=org_a:admin,org_b:owner', authKind: 'bearer', secret: 'tok_dual_adm_123456' },
+        { handle: 'dual_member', roleLabel: 'viewer [slug=org_b; memberships=admin:org_a,viewer:org_b] (org_b)', authKind: 'bearer', secret: 'tok_dual_mem_123456' },
+        { handle: 'dual_member_low', roleLabel: 'memberships=org_a:member,org_b:viewer', authKind: 'bearer', secret: 'tok_dual_low_123456' },
         { handle: 'revoked_or_demoted', roleLabel: 'org_a viewer (demoted)', authKind: 'bearer', secret: 'tok_revoked_b6_123456' },
         { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: 'tok_member_a_b6_1234' },
         { handle: 'member_b', roleLabel: 'org_b member', authKind: 'bearer', secret: 'tok_member_b_b6_1234' },
@@ -1128,13 +1170,14 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
     assert.ok(policy && 'allowedPrincipalIds' in policy, 'expected structured PrincipalScopePolicy')
     const allowed = new Set(policy.allowedPrincipalIds)
     assert.ok(allowed.has('member_a') && allowed.has('member_b') && allowed.has('anon'), 'active low-priv & anon personas must remain allowed')
-    assert.ok(allowed.has('dual_member'), 'non-admin multi-tenant test account must be allowed in allowedPrincipalIds')
+    assert.ok(allowed.has('dual_member'), 'paygrid-style mixed-role dual_member (admin in org_a, viewer in org_b) must be allowed in allowedPrincipalIds')
+    assert.ok(allowed.has('dual_member_low'), 'non-admin multi-tenant test account must be allowed in allowedPrincipalIds')
     assert.ok(allowed.has('revoked_or_demoted'), 'revoked-state test account must be allowed in allowedPrincipalIds for revocation-boundary verification')
     assert.ok(!allowed.has('owner_a'), 'elevated owner_a control account must remain excluded when non-admin accounts exist')
     assert.ok(!allowed.has('admin_a'), 'elevated admin_a control account must remain excluded when non-admin accounts exist')
-    assert.ok(!allowed.has('dual_admin'), 'multi-tenant account with admin role must remain excluded when non-admin accounts exist')
+    assert.ok(!allowed.has('dual_admin'), 'all-admin multi-tenant account must remain excluded when non-admin accounts exist')
 
-    // Verify prompt-views labels authState=revoked clearly and documents hmac_sign / cap:cap<N> / duplicateKeyEntries
+    // Verify prompt-views labels authState=revoked and dual_member clearly and documents hmac_sign / cap:cap<N> / duplicateKeyEntries
     const prompt = renderAssetOwnerSystemPrompt({
       asset: {
         assetId: 'asset_financial_ledger', category: 'financial_ledger', title: 'financial_ledger',
@@ -1147,6 +1190,8 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
     })
     assert.ok(prompt.includes('revoked_or_demoted:') && prompt.includes('auth=revoked') && prompt.includes('revocation-boundary verification'),
       `expected revoked persona to be clearly labeled for revocation-boundary verification:\n${prompt}`)
+    assert.ok(prompt.includes('dual_member:') && prompt.includes('WRITE-CAPABLE MULTI-TENANT MEMBER'),
+      `expected dual_member to be clearly labeled as a write-capable multi-tenant member:\n${prompt}`)
     assert.ok(prompt.includes('hmac_sign') && prompt.includes('cap:cap<N>') && prompt.includes('duplicateKeyEntries'),
       'system prompt must concisely document hmac_sign, cap:cap<N>, and duplicateKeyEntries')
 
@@ -1169,6 +1214,80 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
     }, storage.run(revokedOnly.runId))
     const revokedAllowed = new Set((revokedSeam.principalScopePolicy as { allowedPrincipalIds: readonly string[] }).allowedPrincipalIds)
     assert.ok(revokedAllowed.has('revoked_or_demoted'), 'revoked-only run should include the provisioned revoked persona')
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into Wave 1 + system prompt and skips cleanly when codeAudit fails', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b7-bridge-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  try {
+    const apiOrigin = 'http://127.0.0.1:49961'
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [apiOrigin],
+      tier: 3, budgetUsd: 5, budgetRequests: 200,
+      personas: [
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: 'tok_b7_mem_a_123456' },
+      ],
+    })
+    const run = storage.run(setup.runId)
+    const worker = storage.makeWorker(run, 'threat_model', run.candidates[0], 'Code Audit Test', 'Seed white-box suspect.')
+    storage.addFact(run, worker, {
+      kind: 'code_audit_suspect',
+      origin: apiOrigin,
+      summary: 'Cross-tenant export download omits tenant check on GET /v1/exports/:id',
+      data: {
+        subkind: 'code_audit_suspect', repo: 'bench', file: 'services/api/exports.ts', line: 91,
+        routeOrAction: 'GET /v1/exports/:id', authCheck: 'session', ownershipCheck: 'missing',
+        sinkKind: 'upload_storage', recommendedTier: 3,
+        hypothesis: 'member_a primes permission cache then downloads org_b export via /v1/exports/:id',
+      },
+    })
+
+    const loaded = loadCodeAuditHypothesesFromStorage(storage, setup.runId)
+    assert.equal(loaded.length, 1, 'expected 1 structured hypothesis loaded from Store')
+    assert.equal(loaded[0]?.routeOrAction, 'GET /v1/exports/:id')
+
+    const seenOrder: string[] = []
+    const promptByAsset = new Map<string, string>()
+    const ok = await maybeRunV9Option7Engine({
+      storage,
+      v9RepoDir: dataDir,
+      v9RunCodeAudit: async () => { throw new Error('simulated transient code-audit timeout') },
+      allowedOrigins: [apiOrigin],
+      assetConcurrency: 1,
+      routes: [
+        { routeKey: `${apiOrigin} POST /v1/payouts`, origin: apiOrigin, method: 'POST', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+        { routeKey: `${apiOrigin} PATCH /v1/payouts/:id/approve`, origin: apiOrigin, method: 'PATCH', pathTemplate: '/v1/payouts/:id/approve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+        { routeKey: `${apiOrigin} GET /v1/exports/:id`, origin: apiOrigin, method: 'GET', pathTemplate: '/v1/exports/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      ],
+      principals: [
+        { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+      ],
+      v9Transport: async () => ({ status: 200, exchangeId: 'ex_b7_1', bodyText: '{"ok":true}' }),
+      v9Verifier: async () => ({ verified: false, reason: 'none' }),
+      v9TurnDriver: async req => {
+        if (!seenOrder.includes(req.asset.assetId)) seenOrder.push(req.asset.assetId)
+        promptByAsset.set(req.asset.assetId, req.messages[0]?.content ?? '')
+        return [{ tool: 'complete', summary: 'settled' }]
+      },
+    }, { id: setup.runId })
+
+    assert.equal(ok, true, 'Option 7 must still run cleanly when v9RunCodeAudit fails')
+    const events = listEventKinds(storage, setup.runId)
+    assert.ok(events.some(e => e.kind === 'v9.option7.code_audit_skipped'), 'expected v9.option7.code_audit_skipped event on codeAudit failure')
+    assert.equal(seenOrder[0], 'asset_documents_storage', `asset with white-box hypothesis must rank first in Wave 1 ahead of non-hypothesis write cluster, got order: ${seenOrder.join(', ')}`)
+    const docPrompt = promptByAsset.get('asset_documents_storage') ?? ''
+    assert.ok(docPrompt.includes('## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)'), 'expected hypothesis section in matching asset prompt')
+    assert.ok(docPrompt.includes('GET /v1/exports/:id') && docPrompt.includes('services/api/exports.ts:91'), 'expected structured endpoint + file:line inside matching asset prompt')
   } finally {
     try { storage.close() } catch { /* ignore */ }
     restoreEnv()

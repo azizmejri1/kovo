@@ -38,6 +38,23 @@ export interface CrossServiceSecretFlow {
   readonly services: readonly string[]
 }
 
+export interface CodeAuditHypothesis {
+  readonly id: string
+  readonly origin?: string
+  readonly method?: string
+  readonly pathTemplate?: string
+  readonly routeOrAction?: string
+  readonly file?: string
+  readonly line?: number
+  readonly sinkKind?: string
+  readonly authCheck?: string
+  readonly ownershipCheck?: string
+  readonly category?: string
+  readonly priority?: number
+  readonly summary: string
+  readonly detail?: string
+}
+
 export interface CrownJewelAsset {
   readonly assetId: string
   readonly category: string
@@ -47,6 +64,7 @@ export interface CrownJewelAsset {
   readonly principals: readonly GridPrincipal[]
   readonly invariants: readonly SecurityInvariant[]
   readonly crossServiceSecretFlows: readonly CrossServiceSecretFlow[]
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly asymmetryCount: number
   readonly score: number
 }
@@ -55,6 +73,7 @@ export interface AssetTriageInput {
   readonly routes: readonly GridRoute[]
   readonly authXRay?: AuthXRayReport | null
   readonly browserSnapshot?: BrowserCaptureSnapshot | null
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly principals: readonly GridPrincipal[]
   readonly maxAssets?: number
 }
@@ -89,6 +108,14 @@ const CATEGORY_TOKENS: ReadonlyArray<readonly [string, readonly string[]]> = [
 ]
 
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const SINK_CATEGORY_FALLBACK: Readonly<Record<string, string>> = {
+  webhook: 'secrets_vault',
+  auth_config: 'identity_access',
+  upload_storage: 'documents_storage',
+  outbound_fetch: 'compute_deploy',
+  redirect: 'identity_access',
+}
 /** Stems that make a mutation family concurrency-sensitive (duplicate-success anomalies). */
 const RACE_PRONE_STEMS: ReadonlySet<string> = new Set([
   'settle', 'settlement', 'capture', 'withdraw', 'transfer', 'approve', 'rebind', 'close', 'redeem', 'claim', 'refund',
@@ -175,6 +202,53 @@ function routeKeyOf(origin: string, method: string, pathTemplate: string): strin
   return `${origin.trim().toLowerCase()} ${method.trim().toUpperCase()} ${normalizePathTemplate(pathTemplate)}`
 }
 
+function extractHypothesisRoute(h: CodeAuditHypothesis): { method?: string; pathTemplate?: string } {
+  const explicitMethod = typeof h.method === 'string' && HTTP_METHODS.has(h.method.trim().toUpperCase())
+    ? h.method.trim().toUpperCase() : undefined
+  if (typeof h.pathTemplate === 'string' && h.pathTemplate.trim().startsWith('/')) {
+    return { ...(explicitMethod ? { method: explicitMethod } : {}), pathTemplate: normalizePathTemplate(h.pathTemplate.trim()) }
+  }
+  const raw = typeof h.routeOrAction === 'string' ? h.routeOrAction.trim() : ''
+  if (raw.length === 0) return explicitMethod ? { method: explicitMethod } : {}
+  const tokens = raw.split(/\s+/).filter(Boolean)
+  let method = explicitMethod
+  let pathToken: string | undefined
+  for (const tok of tokens) {
+    const upper = tok.toUpperCase()
+    if (!method && HTTP_METHODS.has(upper)) { method = upper; continue }
+    if (tok.startsWith('/')) { pathToken = tok; break }
+    if (tok.startsWith('http://') || tok.startsWith('https://')) {
+      try { pathToken = new URL(tok).pathname; break } catch { /* ignore */ }
+    }
+  }
+  return {
+    ...(method ? { method } : {}),
+    ...(pathToken ? { pathTemplate: normalizePathTemplate(pathToken) } : {}),
+  }
+}
+
+function hypothesisCategory(
+  h: CodeAuditHypothesis,
+  routeCategoryByPath: ReadonlyMap<string, string>,
+  knownCategories: ReadonlySet<string>,
+): string | null {
+  const extracted = extractHypothesisRoute(h)
+  if (extracted.pathTemplate) {
+    const exact = routeCategoryByPath.get(extracted.pathTemplate)
+    if (exact) return exact
+    const fromPath = categoryForStems(stemTokens(extracted.pathTemplate))
+    if (fromPath.matched || knownCategories.has(fromPath.category)) return fromPath.category
+  }
+  if (typeof h.file === 'string' && h.file.trim().length > 0) {
+    const fromFile = categoryForStems(stemTokens(`/${h.file.trim()}`))
+    if (fromFile.matched || knownCategories.has(fromFile.category)) return fromFile.category
+  }
+  const sink = typeof h.sinkKind === 'string' ? h.sinkKind.trim().toLowerCase() : ''
+  const sinkCat = SINK_CATEGORY_FALLBACK[sink]
+  if (sinkCat && knownCategories.has(sinkCat)) return sinkCat
+  return null
+}
+
 function mergeRoutes(input: AssetTriageInput): GridRoute[] {
   const byKey = new Map<string, GridRoute>()
   const add = (route: GridRoute): void => {
@@ -232,6 +306,21 @@ function mergeRoutes(input: AssetTriageInput): GridRoute[] {
       candidate.isAuthInfra = isAuthInfraRoute(candidate)
       add(candidate)
     }
+  }
+  for (const hyp of input.codeAuditHypotheses ?? []) {
+    const extracted = extractHypothesisRoute(hyp)
+    const origin = typeof hyp.origin === 'string' && hyp.origin.trim().length > 0 ? hyp.origin.trim().toLowerCase() : ''
+    if (!extracted.pathTemplate || !origin) continue
+    const method = extracted.method ?? 'GET'
+    const candidate: GridRoute = {
+      routeKey: routeKeyOf(origin, method, extracted.pathTemplate),
+      origin, method, pathTemplate: extracted.pathTemplate,
+      authSchemes: typeof hyp.authCheck === 'string' && hyp.authCheck.trim().length > 0 && hyp.authCheck.trim().toLowerCase() !== 'none' ? [hyp.authCheck.trim()] : [],
+      isMutation: MUTATING_METHODS.has(method),
+      isAuthInfra: false, authoritative: isHttpOrigin(origin),
+    }
+    candidate.isAuthInfra = isAuthInfraRoute(candidate)
+    add(candidate)
   }
   return [...byKey.values()].sort((a, b) => (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
 }
@@ -330,10 +419,25 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const secretEdges = (report?.secretEdges ?? []).filter(edge => edge.crossService)
 
   const routesByCategory = new Map<string, GridRoute[]>()
+  const routeCategoryByPath = new Map<string, string>()
   for (const route of routes) {
     const stems = stemTokens(route.pathTemplate)
     const { category } = categoryForStems(stems)
     routesByCategory.set(category, [...(routesByCategory.get(category) ?? []), route])
+    const norm = normalizePathTemplate(route.pathTemplate)
+    if (!routeCategoryByPath.has(norm)) routeCategoryByPath.set(norm, category)
+  }
+
+  const knownCategories = new Set(routesByCategory.keys())
+  const hypothesesByCategory = new Map<string, CodeAuditHypothesis[]>()
+  const unmappedHypotheses: CodeAuditHypothesis[] = []
+  for (const hyp of input.codeAuditHypotheses ?? []) {
+    const cat = hypothesisCategory(hyp, routeCategoryByPath, knownCategories)
+    if (cat && knownCategories.has(cat)) {
+      hypothesesByCategory.set(cat, [...(hypothesesByCategory.get(cat) ?? []), hyp])
+    } else {
+      unmappedHypotheses.push(hyp)
+    }
   }
 
   const assets: CrownJewelAsset[] = []
@@ -341,6 +445,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   for (const [category, rawCategoryRoutes] of [...routesByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const assetId = `asset_${category}`
     const categoryRoutes = [...rawCategoryRoutes].sort((a, b) => routePriorityRank(a) - routePriorityRank(b) || (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
+    const matchedHypotheses = [...(hypothesesByCategory.get(category) ?? [])].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (a.id < b.id ? -1 : 1))
     const asymmetryCount = asymmetries.filter(
       finding => !isReadOnlyMetadataAsymmetry(finding) && categoryForStems(stemTokens(finding.path)).category === category,
     ).length
@@ -356,19 +461,23 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     const mutationCount = categoryRoutes.filter(route => route.isMutation).length
     const authInfraCount = categoryRoutes.filter(route => route.isAuthInfra && !isTelemetryOnlyRoute(route)).length
     const explicitMutationCount = categoryRoutes.filter(route => MUTATING_METHODS.has(route.method)).length
-    const isTelemetryOnly = crossFlows.length === 0 && (
+    const hasHypotheses = matchedHypotheses.length > 0
+    const isTelemetryOnly = !hasHypotheses && crossFlows.length === 0 && (
       (isTelemetryCategory(category) && explicitMutationCount === 0)
       || (asymmetryCount === 0 && mutationCount === 0 && categoryRoutes.length > 0 && categoryRoutes.every(isTelemetryOnlyRoute))
     )
     if (isTelemetryOnly) telemetryAssetIds.add(assetId)
     const hasWriteOrCrossEdge = mutationCount > 0 || explicitMutationCount > 0 || crossFlows.length > 0
-    const isReadOnlyMetadataCluster = !hasWriteOrCrossEdge && categoryRoutes.length > 0 && categoryRoutes.every(isReadOnlyPublicMetadataRoute)
+    const isReadOnlyMetadataCluster = !hasHypotheses && !hasWriteOrCrossEdge && categoryRoutes.length > 0 && categoryRoutes.every(isReadOnlyPublicMetadataRoute)
     const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(category) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
+    const maxHypPriority = matchedHypotheses.reduce((acc, h) => Math.max(acc, typeof h.priority === 'number' && Number.isFinite(h.priority) ? Math.min(100, Math.max(0, h.priority)) : 80), 0)
+    const hypothesisBoost = hasHypotheses ? 10_000 + matchedHypotheses.length * 250 + maxHypPriority * 10 : 0
     const score = isTelemetryOnly
       ? 1
       : isReadOnlyMetadataCluster
         ? 20 + categoryRoutes.length
-        : (hasWriteOrCrossEdge ? 2000 : 0)
+        : hypothesisBoost
+          + (hasWriteOrCrossEdge ? 2000 : 0)
           + (asymmetryCount > 0 ? (hasWriteOrCrossEdge ? 1000 : 500) : 0)
           + (hasHighValueSurface ? 100 : 10)
           + asymmetryCount * 25
@@ -385,6 +494,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
       principals: [...input.principals],
       invariants: deriveInvariants(assetId, category, categoryRoutes, input.principals, crossFlows, asymmetryCount),
       crossServiceSecretFlows: crossFlows,
+      ...(hasHypotheses ? { codeAuditHypotheses: matchedHypotheses } : {}),
       asymmetryCount,
       score,
     })
@@ -395,6 +505,11 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     : DEFAULT_MAX_ASSETS
   const sorted = assets.sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
   const nonTelemetry = sorted.filter(asset => !telemetryAssetIds.has(asset.assetId))
-  const selected = nonTelemetry.length > 0 ? nonTelemetry : sorted.slice(0, 1)
-  return selected.slice(0, maxAssets)
+  const selected = (nonTelemetry.length > 0 ? nonTelemetry : sorted.slice(0, 1)).slice(0, maxAssets)
+  if (unmappedHypotheses.length > 0 && selected.length > 0) {
+    const top = selected[0]!
+    const merged = [...(top.codeAuditHypotheses ?? []), ...unmappedHypotheses]
+    selected[0] = { ...top, codeAuditHypotheses: merged }
+  }
+  return selected
 }

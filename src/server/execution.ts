@@ -2092,7 +2092,7 @@ export class Execution {
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
       try {
-        const v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.maxDurationMs, profiles, signal, permitted: (r, o) => this.permitted(r, o) }, run), run) : null
+        const v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.maxDurationMs, profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s) }, run), run) : null
         await (v9Run ?? this.reconPlanner.runThreatModel(run, profiles, task))
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return

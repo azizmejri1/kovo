@@ -10,6 +10,7 @@
  * structural — no orchestration-layer imports (layer map: `orchestration` may import `v9`,
  * never the reverse).
  */
+import type { CodeAuditHypothesis } from './asset-triage.ts'
 import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
@@ -26,7 +27,7 @@ export type {
   Option7Verifier, Option7VerifyVerdict,
 }
 export { triageCrownJewelAssets } from './asset-triage.ts'
-export type { AssetTriageInput, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
+export type { AssetTriageInput, CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
 export { EvidenceBus } from './evidence-bus.ts'
 export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'
 export { ContextForkManager, hashContextPrefix } from './context-fork.ts'
@@ -46,7 +47,14 @@ export interface V9Option7RunRef {
 export interface V9Option7StorageSeam {
   event(runId: string | null, kind: string, message: string, detail?: Record<string, unknown>): unknown
   listEndpoints(runId: string, filter?: { limit?: number }): ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>
-  run(runId: string): { id: string; approvedPersonaIds: readonly string[] }
+  run(runId: string): { id: string; approvedPersonaIds: readonly string[]; goalRevision?: number }
+  listFacts?(runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }): ReadonlyArray<{
+    id: string; kind: string; origin?: string | null; summary: string; data?: Record<string, unknown> | null; tainted?: boolean
+  }>
+  listChainSteps?(runId: string, goalRevision?: number): ReadonlyArray<{
+    id: string; title: string; hypothesis: string; priority?: number; category?: string | null
+    sourceOrigins?: readonly string[] | null; status?: string; dependsOnFactIds?: readonly string[] | null
+  }>
 }
 
 /** Structural execution seam satisfied by `Execution` plus optional v9 execution callbacks. */
@@ -58,6 +66,10 @@ export interface V9Option7ExecutionSeam {
   readonly v9RaceTransport?: Option7RaceTransport | null
   readonly v9Verifier?: Option7Verifier | null
   readonly v9RepoDir?: string | null
+  /** Optional white-box code-audit pre-pass executed before Crown-Jewel Asset triage (capped <= 120s). */
+  readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
+  readonly v9CodeAuditTimeoutMs?: number
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly routes?: Option7EngineDeps['routes']
   readonly allowedOrigins?: Option7EngineDeps['allowedOrigins']
   readonly assetConcurrency?: Option7EngineDeps['assetConcurrency']
@@ -77,6 +89,91 @@ export interface V9Option7ExecutionSeam {
   }
   readonly onComplete?: (result: Option7RunResult) => void
   readonly onError?: (err: unknown) => void
+}
+
+const DEFAULT_V9_CODE_AUDIT_CAP_MS = 120_000
+
+const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
+
+/** Read structured white-box code-audit suspects & chain hypotheses from storage without prose regexes. */
+export function loadCodeAuditHypothesesFromStorage(storage: V9Option7StorageSeam, runId: string): CodeAuditHypothesis[] {
+  const out: CodeAuditHypothesis[] = []
+  const seenFactIds = new Set<string>()
+  try {
+    const explicitFacts = storage.listFacts?.(runId, { includeTainted: false, kind: 'code_audit_suspect', limit: 200 }) ?? []
+    const generalFacts = storage.listFacts?.(runId, { includeTainted: false, limit: 200 }) ?? []
+    for (const fact of [...explicitFacts, ...generalFacts]) {
+      if (fact.tainted || seenFactIds.has(fact.id)) continue
+      const data = fact.data && typeof fact.data === 'object' ? fact.data : {}
+      const isSuspect = fact.kind === 'code_audit_suspect' || data.subkind === 'code_audit_suspect'
+      if (!isSuspect) continue
+      seenFactIds.add(fact.id)
+      const tier = typeof data.recommendedTier === 'number' && Number.isFinite(data.recommendedTier) ? data.recommendedTier : 2
+      const priority = typeof data.priority === 'number' && Number.isFinite(data.priority)
+        ? data.priority : (tier >= 3 ? 95 : tier === 2 ? 85 : 80)
+      const origin = nonEmptyStr(fact.origin)
+      const method = nonEmptyStr(data.method)
+      const pathTemplate = nonEmptyStr(data.pathTemplate) ?? nonEmptyStr(data.path)
+      const routeOrAction = nonEmptyStr(data.routeOrAction) ?? nonEmptyStr(data.endpoint)
+      const file = nonEmptyStr(data.file)
+      const line = typeof data.line === 'number' && Number.isFinite(data.line) ? data.line : undefined
+      const sinkKind = nonEmptyStr(data.sinkKind)
+      const authCheck = nonEmptyStr(data.authCheck)
+      const ownershipCheck = nonEmptyStr(data.ownershipCheck)
+      const category = nonEmptyStr(data.category)
+      const detail = nonEmptyStr(data.hypothesis)
+      out.push({
+        id: fact.id,
+        ...(origin ? { origin } : {}), ...(method ? { method } : {}), ...(pathTemplate ? { pathTemplate } : {}),
+        ...(routeOrAction ? { routeOrAction } : {}), ...(file ? { file } : {}), ...(line !== undefined ? { line } : {}),
+        ...(sinkKind ? { sinkKind } : {}), ...(authCheck ? { authCheck } : {}), ...(ownershipCheck ? { ownershipCheck } : {}),
+        ...(category ? { category } : {}), priority, summary: fact.summary, ...(detail ? { detail } : {}),
+      })
+    }
+  } catch { /* storage facts are additive */ }
+  try {
+    const goalRev = storage.run(runId)?.goalRevision
+    const steps = storage.listChainSteps?.(runId, goalRev) ?? []
+    for (const step of steps) {
+      if (step.status === 'canceled') continue
+      const deps = step.dependsOnFactIds ?? []
+      if (deps.length > 0 && deps.some(id => seenFactIds.has(id))) continue
+      const origin = nonEmptyStr(step.sourceOrigins?.[0])
+      const category = nonEmptyStr(step.category)
+      const detail = nonEmptyStr(step.hypothesis)
+      out.push({
+        id: `step:${step.id}`,
+        ...(origin ? { origin } : {}),
+        ...(category ? { category } : {}),
+        priority: typeof step.priority === 'number' && Number.isFinite(step.priority) ? step.priority : 85,
+        summary: step.title,
+        ...(detail ? { detail } : {}),
+      })
+    }
+  } catch { /* chain steps are additive */ }
+  return out
+}
+
+async function runCappedV9CodeAudit(seam: V9Option7ExecutionSeam, runId: string): Promise<void> {
+  if (!seam.v9RepoDir || !seam.v9RunCodeAudit || seam.signal?.aborted) return
+  const capMs = Math.min(DEFAULT_V9_CODE_AUDIT_CAP_MS, Math.max(2_000, Math.floor(seam.v9CodeAuditTimeoutMs ?? DEFAULT_V9_CODE_AUDIT_CAP_MS)))
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort(seam.signal?.reason)
+  seam.signal?.addEventListener('abort', onParentAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(new Error(`v9 white-box code audit time cap (${capMs}ms) reached`)), capMs)
+  timer.unref?.()
+  try {
+    await seam.v9RunCodeAudit(controller.signal)
+  } catch (err) {
+    if (seam.signal?.aborted) return
+    const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240)
+    try {
+      seam.storage.event(runId, 'v9.option7.code_audit_skipped', `Option 7 white-box code audit skipped cleanly: ${msg}`, { error: msg, capMs })
+    } catch { /* ignore */ }
+  } finally {
+    clearTimeout(timer)
+    seam.signal?.removeEventListener('abort', onParentAbort)
+  }
 }
 
 function routesFromEndpoints(
@@ -131,25 +228,31 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     return null
   }
   const startedAt = Date.now()
-  const execution = runOption7V9Engine({
-    runId: runRef.id,
-    routes: seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 })),
-    ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
-    ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
-    ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
-    principals: seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
-    ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
-    transport: seam.v9Transport!,
-    ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
-    verifier: seam.v9Verifier!,
-    turnDriver: seam.v9TurnDriver!,
-    ...(seam.v9RepoDir !== undefined && seam.v9RepoDir !== null ? { repoDir: seam.v9RepoDir } : {}),
-    ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
-    ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
-    ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
-  })
+  const execution = (async () => {
+    await runCappedV9CodeAudit(seam, runRef.id)
+    const codeAuditHypotheses = seam.codeAuditHypotheses ?? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id)
+    const result = await runOption7V9Engine({
+      runId: runRef.id,
+      routes: seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 })),
+      ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
+      ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
+      ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
+      principals: seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
+      ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
+      ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
+      transport: seam.v9Transport!,
+      ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
+      verifier: seam.v9Verifier!,
+      turnDriver: seam.v9TurnDriver!,
+      ...(seam.v9RepoDir !== undefined && seam.v9RepoDir !== null ? { repoDir: seam.v9RepoDir } : {}),
+      ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
+      ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
+      ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
+    })
+    return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
+  })()
   return execution
-    .then(result => {
+    .then(({ result, codeAuditHypothesesCount }) => {
       const m = seam.getMetrics?.()
       const elapsedMs = m?.elapsedMs ?? (Date.now() - startedAt)
       const confirmedCount = m?.confirmedPersisted ?? result.confirmedFindings.length
@@ -164,6 +267,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           confirmedCount, confirmedFindings: result.confirmedFindings.length,
           costUsd, tokens: m?.tokens ?? 0, elapsedMs, terminationReason: m?.terminationReason ?? 'completed',
           turnsExecuted: result.turnsExecuted, repoDirResolved: Boolean(seam.v9RepoDir),
+          codeAuditHypotheses: codeAuditHypothesesCount,
           authXRayRoutes: result.authXRaySummary?.totalRoutes ?? 0,
           authXRayAsymmetries: result.authXRaySummary?.asymmetryCount ?? 0,
           prefixCachePreservedCount: result.prefixCachePreservedCount, capabilityUnlocks: result.capabilityUnlocks,

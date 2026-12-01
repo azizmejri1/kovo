@@ -6,7 +6,7 @@
  * All copy is framed in defensive QA / verification terminology. Every renderer clamps its
  * output to an explicit `maxChars` budget by trimming whole lines (never mid-semantic splices).
  */
-import type { CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import type { EvidenceBusEvent } from './evidence-bus.ts'
@@ -22,9 +22,19 @@ export interface AssetOwnerSystemPromptInput {
   readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
   readonly hasSourceTools?: boolean
   readonly authXRayBrief?: string
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly preInlinedCodeSlices?: readonly AuthXRayCodeSlice[]
   readonly browserEndpointsCount?: number
   readonly maxChars?: number
+}
+
+export interface WritePersonaRetryHintInput {
+  readonly method: string
+  readonly pathTemplate: string
+  readonly status: number
+  readonly principalId: string
+  readonly principals: readonly GridPrincipal[]
+  readonly allowedPrincipalIds: readonly string[]
 }
 
 export interface ServiceOriginCorrelationInput {
@@ -44,13 +54,75 @@ export interface ForkDirectiveInput {
 }
 
 const DEFAULT_SYSTEM_BUDGET = 6800
-const DEFAULT_WHITEBOX_SYSTEM_BUDGET = 12_800
+const DEFAULT_WHITEBOX_SYSTEM_BUDGET = 14_400
 const DEFAULT_DIGEST_BUDGET = 1800
 const DEFAULT_DRAFT_BUDGET = 1200
 const DEFAULT_DIRECTIVE_BUDGET = 900
 const MAX_ROUTES_RENDERED = 14
 const MAX_INVARIANTS_RENDERED = 6
+const MAX_HYPOTHESES_RENDERED = 8
 const GENERIC_PATH_SEGMENTS: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'svc', 'service', 'services', ':id'])
+const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const READONLY_ROLE_TOKENS: ReadonlySet<string> = new Set([
+  'viewer', 'readonly', 'guest', 'observer', 'outsider', 'unauthenticated', 'public', 'anonymous', 'anon', 'limited',
+])
+
+function isAnonId(id: string): boolean {
+  const lower = id.trim().toLowerCase()
+  return lower === 'anon' || lower === 'anonymous'
+}
+
+function isReadOnlyPrincipal(principal: GridPrincipal | undefined, principalId?: string): boolean {
+  if (principal?.multiTenant) return false
+  const id = principal?.id ?? principalId ?? ''
+  if (isAnonId(id) || principal?.privilegeTier === 'anon') return true
+  const roleTokens = splitIdentifierTokens(principal?.role ?? '')
+  const idTokens = splitIdentifierTokens(id)
+  return roleTokens.some(t => READONLY_ROLE_TOKENS.has(t)) || idTokens.some(t => READONLY_ROLE_TOKENS.has(t))
+}
+
+function isWriteCapablePrincipal(principal: GridPrincipal): boolean {
+  if (principal.authState === 'revoked' || principal.privilegeTier === 'anon' || isAnonId(principal.id)) return false
+  return principal.multiTenant || !isReadOnlyPrincipal(principal)
+}
+
+/** Crisp escalation hint when anon gets 401 or a read-only/viewer persona gets 403 on a mutating HTTP method. */
+export function renderWritePersonaRetryHint(input: WritePersonaRetryHintInput): string | undefined {
+  const method = input.method.trim().toUpperCase()
+  if (!MUTATING_METHODS.has(method)) return undefined
+  const acting = input.principals.find(p => p.id === input.principalId)
+  const anonDenied = input.status === 401 && (isAnonId(input.principalId) || acting?.privilegeTier === 'anon')
+  const viewerDenied = input.status === 403 && isReadOnlyPrincipal(acting, input.principalId)
+  if (!anonDenied && !viewerDenied) return undefined
+  const allowSet = input.allowedPrincipalIds.length > 0 ? new Set(input.allowedPrincipalIds) : null
+  const writeCandidates = input.principals
+    .filter(p => p.id !== input.principalId && (!allowSet || allowSet.has(p.id)) && isWriteCapablePrincipal(p))
+    .map(p => p.id)
+  if (writeCandidates.length === 0) return undefined
+  return `HTTP ${input.status} on ${method} ${input.pathTemplate} as '${input.principalId}'. Retry this mutation with a write-capable allowed persona: ${writeCandidates.join(', ')}.`
+}
+
+function renderCodeAuditHypothesisLines(hypotheses: readonly CodeAuditHypothesis[]): string[] {
+  if (hypotheses.length === 0) return []
+  const lines: string[] = [
+    '## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)',
+    'Prioritize verifying these concrete white-box hypotheses IMMEDIATELY with http_send, hmac_sign, duplicateKeyEntries, race_burst, and verify_chain:',
+  ]
+  for (let i = 0; i < Math.min(hypotheses.length, MAX_HYPOTHESES_RENDERED); i += 1) {
+    const h = hypotheses[i]!
+    const routePart = h.routeOrAction || (h.pathTemplate ? `${h.method ?? ''} ${h.pathTemplate}`.trim() : '')
+    const locPart = h.file ? `${h.file}${typeof h.line === 'number' && h.line > 0 ? `:${h.line}` : ''}` : ''
+    const meta: string[] = []
+    if (locPart) meta.push(locPart)
+    if (h.sinkKind) meta.push(`sink=${h.sinkKind}`)
+    if (h.authCheck) meta.push(`auth=${h.authCheck}`)
+    if (h.ownershipCheck) meta.push(`owner=${h.ownershipCheck}`)
+    const header = [routePart, meta.length > 0 ? `(${meta.join('; ')})` : ''].filter(Boolean).join(' ')
+    const body = (h.detail && h.detail.trim().length > h.summary.trim().length ? h.detail : h.summary).trim().slice(0, 280)
+    lines.push(`- [H${i + 1}] ${header ? `${header} — ` : ''}${body}`)
+  }
+  return lines
+}
 
 function isHttpOrigin(origin: string): boolean {
   const lower = origin.trim().toLowerCase()
@@ -197,8 +269,16 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
     `Available principalIds: ${chosen.map(p => p.id).join(', ')}`,
   ]
   for (const p of chosen) {
-    const note = p.authState === 'revoked' ? ' [REVOKED — strictly for revocation-boundary verification]' : ''
-    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${note}`)
+    const tag = p.authState === 'revoked'
+      ? ' [REVOKED — strictly for revocation-boundary verification]'
+      : p.multiTenant
+        ? ' [WRITE-CAPABLE MULTI-TENANT MEMBER — use for cross-tenant/cache-bleed & mutation probes]'
+        : isWriteCapablePrincipal(p)
+          ? ' [WRITE-CAPABLE MEMBER]'
+          : p.privilegeTier !== 'anon'
+            ? ' [READ-ONLY — use write-capable members for POST/PATCH/PUT/DELETE]'
+            : ''
+    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${tag}`)
   }
   return lines
 }
@@ -221,8 +301,9 @@ function fitLinesToBudget(lines: readonly string[], budget: number, suffixWhenTr
 
 /** One-way system prompt for one focused Asset Owner investigator. */
 export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput): string {
+  const hypotheses = input.codeAuditHypotheses ?? input.asset.codeAuditHypotheses ?? []
   const hasInlinedSlices = input.hasSourceTools === true && Array.isArray(input.preInlinedCodeSlices) && input.preInlinedCodeSlices.length > 0
-  const budget = clampBudget(input.maxChars, hasInlinedSlices ? DEFAULT_WHITEBOX_SYSTEM_BUDGET : DEFAULT_SYSTEM_BUDGET)
+  const budget = clampBudget(input.maxChars, (hasInlinedSlices || hypotheses.length > 0) ? DEFAULT_WHITEBOX_SYSTEM_BUDGET : DEFAULT_SYSTEM_BUDGET)
   const asset = input.asset
   const liveOrigins = [...new Set([
     ...(input.allowedOrigins ?? []),
@@ -249,6 +330,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
   if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
   lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds))
+  if (hypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(hypotheses))
   lines.push('## Falsifiable security invariants (confirm or refute each)')
   const invariantLines = renderInvariantLines(asset.invariants)
   if (invariantLines.length > 0) lines.push(...invariantLines)

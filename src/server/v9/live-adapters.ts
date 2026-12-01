@@ -55,13 +55,12 @@ export interface V9LiveSeamHost {
   readonly canaryBroker: CanaryBroker; readonly backend?: WorkerBackend; readonly maxDurationMs: number
   readonly profiles: readonly ResolvedModelProfile[]; readonly signal: AbortSignal
   readonly permitted: (run: Run, origin: string) => boolean
-  readonly turnTimeouts?: V9TurnTimeoutOverrides
+  readonly turnTimeouts?: V9TurnTimeoutOverrides; readonly runCodeAudit?: (run: Run, signal: AbortSignal) => Promise<unknown>
 }
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PERSONA_OWNED_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie'])
-const ADMIN_ROLE_TOKEN_RE = /(?:^|[^a-z0-9])(?:owner|admin|superadmin|superuser|root)(?:[^a-z0-9]|$)/i
 const SDK_DIR = resolve(fileURLToPath(new URL('../../../worker/kovo_verify', import.meta.url)))
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
@@ -173,9 +172,10 @@ export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
   return routes
 }
 
-function mapPrivilegeTier(p: ResolvedPersona, elevated: boolean): GridPrincipal['privilegeTier'] {
+function mapPrivilegeTier(p: ResolvedPersona, elevated: boolean, multiTenant: boolean): GridPrincipal['privilegeTier'] {
   const handle = p.handle.trim().toLowerCase()
   if (handle === 'anon' || handle === 'anonymous') return 'anon'
+  if (multiTenant && !elevated) return 'low'
   return (p.privilege === 'admin' || p.privilege === 'owner' || elevated) ? 'high' : 'low'
 }
 
@@ -209,11 +209,11 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   )
   const authPrincipals: GridPrincipal[] = [...personas.values()].map(p => {
     const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
-    return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant }
+    return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated, cls.multiTenant), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant }
   })
   const hasAnon = authPrincipals.some(p => { const id = p.id.toLowerCase(); return id === 'anon' || id === 'anonymous' })
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
-  const nonAdminAuthIds = authPrincipals.filter(p => p.authState === 'revoked' || (p.privilegeTier !== 'high' && !ADMIN_ROLE_TOKEN_RE.test(p.role))).map(p => p.id)
+  const nonAdminAuthIds = authPrincipals.filter(p => p.authState === 'revoked' || p.multiTenant || p.privilegeTier !== 'high').map(p => p.id)
   const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(nonAdminAuthIds.length > 0 ? nonAdminAuthIds : authPrincipals.map(p => p.id))])]
   return {
     personas, principals,
@@ -425,7 +425,7 @@ function createV9KernelVerifier(
   const targetOrigins = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin)
   const personaMetadata: PersonaMetadataInput[] = [...(grant.personas?.values() ?? [])].map(p => ({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef }))
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)
-  const allowedPersonas: string[] = [...(compositeOpts?.attackerPersonas ?? [...(grant.personas?.keys() ?? [])])]
+  const allowedPersonas: string[] = [...new Set([...(compositeOpts?.attackerPersonas ?? [...(grant.personas?.keys() ?? [])]), ...(compositeOpts?.dualTenantAbacPersonas ?? [])])]
 
   return async ({ draft, invariant }) => {
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
@@ -570,9 +570,9 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
   return {
     storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, v9Verifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
+    ...(v9RepoDir && host.runCodeAudit ? { v9RunCodeAudit: s => host.runCodeAudit!(host.storage.run(run.id), s), v9CodeAuditTimeoutMs: Math.min(120_000, Math.max(15_000, Math.floor(maxDurationMs * 0.25))) } : {}),
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
-    shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs),
-    onFact,
+    shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact,
     getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
     onComplete: result => finalizeRun(result),
     onError: err => finalizeRun(null, err instanceof Error ? err.message : String(err)),
