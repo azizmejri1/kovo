@@ -7,7 +7,9 @@ export interface NamedSecret {
 
 export const SENSITIVE_HTTP_HEADER_RE = /^(?:authorization|proxy-authorization|www-authenticate|proxy-authenticate|cookie|set-cookie|set-cookie2|x-forwarded-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-refresh-token|x-session-token|x-session-id|x-csrf-token|x-xsrf-token|csrf-token|xsrf-token|x-amz-security-token|x-forwarded-authorization|private-token|x-vault-token)$/i
 
-const SECRET_KEY_CORE = '(?:[A-Za-z0-9_-]*(?:password|passwd|api[_-]?key|signing[_-]?key|private[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|jwt[_-]?key|secret[_-]?key(?:[_-]?base)?|secret[_-]?access[_-]?key|token|secret|session[_-]?(?:id|key|cookie)|service[_-]?role[_-]?key)|authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)'
+const SECRET_KEY_SUFFIX_CORE = '(?:password|passwd|api[_-]?key|signing[_-]?key|webhook[_-]?key|delegation[_-]?key|private[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|jwt[_-]?key|secret[_-]?key(?:[_-]?base)?|secret[_-]?access[_-]?key|(?:webhook|hmac|sign(?:ing)?|mac|password|passwd|secret|token|auth|session|encryption|master|jwt|api|hash|crypto|kdf|cookie|csrf|key)[_-]?salt|token|secret|session[_-]?(?:id|key|cookie)|service[_-]?role[_-]?key)'
+
+const SECRET_KEY_CORE = `(?:[A-Za-z0-9_-]*${SECRET_KEY_SUFFIX_CORE}|authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)`
 
 const credentialPatterns = [
   /\b(?:sk-or-v1-[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]+|sk-proj-[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|whsec_[0-9A-Za-z]{16,}|xox[baprs]-[0-9A-Za-z-]{10,}|glpat-[0-9A-Za-z_-]{16,}|SG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}|AIza[0-9A-Za-z_-]{35}|npm_[0-9A-Za-z]{20,}|pypi-[0-9A-Za-z_-]{20,}|hf_[0-9A-Za-z]{20,})\b/g,
@@ -1099,7 +1101,10 @@ function scrubSensitiveSubtree(value: unknown): unknown {
   return value
 }
 
-const sensitiveCredentialKeyPattern = /^(?:[A-Za-z0-9_-]*(?:password|passwd|api[_-]?key|signing[_-]?key|private[_-]?key|token|secret|session[_-]?(?:id|key)|service[_-]?role[_-]?key)|credentials?|authorization|cookie|set-cookie)$/i
+const sensitiveCredentialKeyPattern = new RegExp(
+  `^(?:[A-Za-z0-9_-]*${SECRET_KEY_SUFFIX_CORE}|credentials?|authorization|cookie|set-cookie)$`,
+  'i',
+)
 
 function redactJsonNode<T>(value: T, matcher?: SecretMatcher): T {
   if (typeof value === 'string') return redactWithMatcher(value, matcher) as unknown as T

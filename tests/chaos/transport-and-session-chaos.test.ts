@@ -39,6 +39,7 @@ import {
 import { collectWorldGraphFromStore, serializeWorldGraph } from '../../src/server/discovery/graph/world-graph.ts'
 import { promoteExchangeSecretCapabilities } from '../../src/server/orchestration/exec-exchange.ts'
 import { maintainGreyBoxDispatchQueue } from '../../src/server/orchestration/planner/greybox-coverage.ts'
+import { redact, redactJsonValue, redactZdrJsonValue } from '../../src/server/redact.ts'
 import { SseToolCallArgTracker, TOOL_CALL_JSON_REPAIR_HINT } from '../../src/server/runtime/llm/provider.ts'
 import { detectMalformedToolCallArgs, formatMalformedToolArgsError } from '../../src/server/runtime/agent/session-middleware.ts'
 import type { Run, Store as StoreType } from '../../src/server/store.ts'
@@ -402,15 +403,15 @@ function buildChaosShapeCore(id: number): Omit<ChaosShape, 'headerCanaries'> {
 
 test('2: 32+ seeded response shapes — raw canaries never reach planner/ledger/world-graph, field & header names survive', async () => {
   const SHAPES = Array.from({ length: 36 }, (_, i) => buildChaosShape(i))
-  // Strict leak set: every body canary + canaries carried in headers the redaction layer is contracted to
-  // scrub (x-api-key). Other fingerprinted secret headers are pinned by the known-gap test 2b below.
-  // `*Salt`-keyed body values are pinned by the known-gap test 2c below.
+  // Strict leak set: every body canary (including `*Salt`-keyed signing material) + canaries carried in
+  // headers the redaction layer is contracted to scrub (x-api-key). Other fingerprinted secret headers are
+  // pinned by the known-gap test 2b below.
   const saltKeyed = (s: ChaosShape, c: string): boolean => new RegExp(`Salt["']?\\s*[:=]\\s*["']?${c}`).test(s.body)
   const strictLeakSet = (s: ChaosShape): string[] => [
-    ...s.canaries.filter(c => !saltKeyed(s, c)),
+    ...s.canaries,
     ...s.headerCanaries.filter(h => STRICT_REDACTED_HEADERS.has(h.header.toLowerCase())).map(h => h.value),
   ]
-  assert.ok(SHAPES.some(s => s.canaries.some(c => saltKeyed(s, c))), 'corpus exercises salt-keyed fields (field-name fidelity still strict)')
+  assert.ok(SHAPES.some(s => s.canaries.some(c => saltKeyed(s, c))), 'corpus exercises salt-keyed fields (redaction + field-name fidelity strict)')
   assert.ok(SHAPES.length >= 32)
   assert.ok(SHAPES.some(s => s.body.length > 4096), 'chaos corpus includes multi-KB bodies')
 
@@ -539,14 +540,13 @@ test('2b: KNOWN GAP — every fingerprinted secret response header is also value
   }
 })
 
-test('2c: KNOWN GAP — *Salt-keyed signing material is value-redacted in JSON / HTML / CSS / inline-JS bodies', {
-  todo: 'broker SIGNING_KV_KEY_RE + classifySecretMatchCapabilityKind treat *Salt keys as signing_material, but redact.ts SECRET_KEY_CORE has no salt term, so raw salt values survive body redaction (dual-classifier drift).',
-}, async () => {
+test('2c: *Salt-keyed signing material is value-redacted in JSON / HTML / CSS / inline-JS bodies without benign-word FPs', async () => {
   const rng = mulberry32(0x2c2c)
   const value = syntheticCanary(rng)
   const bodies: Array<{ kind: string; contentType: string; body: string }> = [
     { kind: 'json', contentType: 'application/json', body: JSON.stringify({ webhookSigningSalt: value }) },
     { kind: 'nested_json', contentType: 'application/json', body: JSON.stringify({ config: { hooks: { signingSalt: value } } }) },
+    { kind: 'snake_json', contentType: 'application/json', body: JSON.stringify({ webhook_salt: value, hmac_salt: value, signing_salt: value }) },
     { kind: 'html_comment', contentType: 'text/html', body: `<html><!-- webhookSigningSalt=${value} --></html>` },
     { kind: 'css_custom_prop', contentType: 'text/css', body: `:root{--kovo-webhookSigningSalt: ${value};}` },
     { kind: 'inline_js', contentType: 'text/html', body: `<script>window.__CFG=${JSON.stringify({ webhookSigningSalt: value })}</script>` },
@@ -566,6 +566,39 @@ test('2c: KNOWN GAP — *Salt-keyed signing material is value-redacted in JSON /
       if (JSON.stringify(r).includes(value) || storage.getExchange(run.id, r.exchangeId).body.includes(value)) leaked.push(b.kind)
     }
     assert.deepEqual(leaked, [], `raw salt value leaked in: ${leaked.join(', ')}`)
+
+    // Parity across redact(), redactJsonValue(), and redactZdrJsonValue() + zero benign-English-word FPs.
+    const benignObj = {
+      salt: '2g',
+      basalt: 'volcanic',
+      desalt: false,
+      seaSalt: 'coarse',
+      table_salt: '1tsp',
+      saltLength: 16,
+      signingSaltMode: 'hex',
+      salted: true,
+    }
+    assert.deepEqual(JSON.parse(redact(JSON.stringify(benignObj))), benignObj)
+    assert.deepEqual(redactJsonValue(benignObj), benignObj)
+    assert.deepEqual(redactZdrJsonValue(benignObj), benignObj)
+    const benignText = 'salt=2g basalt=volcanic desalt=false seaSalt=coarse table_salt=1tsp saltLength=16 signingSaltMode=hex salted=true'
+    assert.equal(redact(benignText), benignText)
+
+    const secretObj = { webhookSigningSalt: value, signingSalt: value, webhook_salt: value, hmac_salt: value, macSalt: value }
+    assert.deepEqual(redactJsonValue(secretObj), {
+      webhookSigningSalt: '[redacted]',
+      signingSalt: '[redacted]',
+      webhook_salt: '[redacted]',
+      hmac_salt: '[redacted]',
+      macSalt: '[redacted]',
+    })
+    assert.deepEqual(redactZdrJsonValue(secretObj), {
+      webhookSigningSalt: '[redacted]',
+      signingSalt: '[redacted]',
+      webhook_salt: '[redacted]',
+      hmac_salt: '[redacted]',
+      macSalt: '[redacted]',
+    })
   } finally {
     dispose()
     await closeLoopback(target.server)
