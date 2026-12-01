@@ -1,0 +1,288 @@
+/**
+ * V9-B2 Live Turn Driver — wraps `providerPool` + `ProviderCircuitBreakerRouter` for the Option 7
+ * investigator loop with bounded per-turn stall timeouts (derived from `resolveProviderRuntimePolicy`
+ * `noTokenWatchdogMs`, never the 180s worker ceiling) and full-turn failover across all candidate
+ * profiles (including mid-stream SSE stalls after `start` / partial deltas).
+ */
+import type { JsonObject, Message, Tool } from '@earendil-works/pi-ai'
+import { arr, map, num, obj, opt, str, unknown } from '@earendil-works/pi-schema'
+import { providerOptionsFor, resolveProviderRuntimePolicy } from '../provider-runtime-policy.ts'
+import { redact, type NamedSecret } from '../redact.ts'
+import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
+import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
+import type { Run, Store } from '../store.ts'
+import type { ContextMessage } from './context-fork.ts'
+import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
+import { ProviderCircuitBreakerRouter, type ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
+
+export interface V9TurnTimeoutOverrides {
+  readonly firstEventTimeoutMs?: number
+  readonly idleTimeoutMs?: number
+  readonly totalTimeoutMs?: number
+}
+
+export interface V9TurnDriverMetrics {
+  costUsd: number
+  tokens: number
+  terminationReason: 'completed' | 'budget_exhausted' | 'timed_out' | 'aborted'
+}
+
+export interface V9TurnDriverDeps {
+  readonly storage: Store
+  readonly signal: AbortSignal
+  readonly run: Run
+  readonly pool: readonly ResolvedModelProfile[]
+  readonly secrets: readonly NamedSecret[]
+  readonly metrics: V9TurnDriverMetrics
+  readonly deadlineMs: number
+  readonly turnTimeouts?: V9TurnTimeoutOverrides
+  readonly checkRunLimit: () => V9TurnDriverMetrics['terminationReason'] | null
+  readonly assertRunLimit: () => void
+}
+
+const MAX_V9_LLM_TURNS = 240
+const MAX_NON_REASONING_IDLE_MS = 30_000
+const MAX_TURN_TOTAL_MS = 180_000
+const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+
+const OPTION7_PI_TOOLS: Tool[] = [
+  { name: 'http_send', description: 'Send one scoped HTTP probe as an approved principal or minted capability.', parameters: obj({ principalId: str(), origin: str(), method: str(), path: str(), headers: opt(map(str())), query: opt(map(str())), body: opt(str()), capabilityId: opt(str()) }) },
+  { name: 'race_burst', description: 'Send a synchronized concurrent HTTP burst against one target URL.', parameters: obj({ principalId: str(), url: str(), method: opt(str()), headers: opt(map(str())), body: opt(str()), count: opt(num()), duplicateKeyEntries: opt(arr(arr(unknown()))) }) },
+  { name: 'fork_branch', description: 'Fork the current context prefix to explore a focused verification branch.', parameters: obj({ reason: str(), directive: opt(str()) }) },
+  { name: 'verify_chain', description: 'Compile recorded exchanges and validate the candidate chain through the confirmation kernel.', parameters: obj({ terminalExchangeId: opt(str()) }) },
+  { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
+]
+
+function tryJson(raw?: string): unknown {
+  const t = raw?.trim()
+  if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
+  try { return JSON.parse(t) } catch { return undefined }
+}
+
+function clampTimeoutMs(raw: number, remainingMs: number): number {
+  return Math.max(50, Math.floor(Math.min(Math.max(50, remainingMs), raw)))
+}
+
+/** Resolve bounded per-turn timeouts for a v9 candidate from `resolveProviderRuntimePolicy`. */
+export function resolveV9TurnTimeouts(
+  candidate: ResolvedModelProfile,
+  remainingMs: number,
+  overrides?: V9TurnTimeoutOverrides,
+): { firstEventTimeoutMs: number; idleTimeoutMs: number; totalTimeoutMs: number } {
+  const policy = resolveProviderRuntimePolicy(candidate, { role: 'tactical', purpose: 'worker' })
+  const baseFirst = policy.noTokenWatchdogMs
+  const baseIdle = policy.reasoningCapable ? policy.noTokenWatchdogMs : Math.min(MAX_NON_REASONING_IDLE_MS, policy.noTokenWatchdogMs)
+  const baseTotal = Math.min(MAX_TURN_TOTAL_MS, Math.max(policy.noTokenWatchdogMs * 2, 90_000))
+  const firstRaw = typeof overrides?.firstEventTimeoutMs === 'number' && overrides.firstEventTimeoutMs > 0 ? overrides.firstEventTimeoutMs : baseFirst
+  const idleRaw = typeof overrides?.idleTimeoutMs === 'number' && overrides.idleTimeoutMs > 0 ? overrides.idleTimeoutMs : baseIdle
+  const totalRaw = typeof overrides?.totalTimeoutMs === 'number' && overrides.totalTimeoutMs > 0 ? overrides.totalTimeoutMs : baseTotal
+  const firstEventTimeoutMs = clampTimeoutMs(firstRaw, remainingMs)
+  const idleTimeoutMs = clampTimeoutMs(idleRaw, remainingMs)
+  const totalTimeoutMs = Math.max(firstEventTimeoutMs, idleTimeoutMs, clampTimeoutMs(totalRaw, remainingMs))
+  return { firstEventTimeoutMs, idleTimeoutMs, totalTimeoutMs }
+}
+
+function normalizeCallIdForApi(rawId: string, api: string): string {
+  if (api === 'openai-responses') return rawId
+  const sep = rawId.indexOf('|')
+  return sep > 0 ? rawId.slice(0, sep) : rawId
+}
+
+/** Convert v9 context messages into pi-ai messages aligned to the active candidate's API/model. */
+export function toV9PiMessages(
+  messages: readonly ContextMessage[],
+  model: { api: string; provider: string; id: string },
+): { systemPrompt: string; piMessages: Message[] } {
+  const systemPrompt = messages.find(m => m.role === 'system')?.content ?? ''
+  const piMessages: Message[] = []
+  const callNames = new Map<string, string>()
+  const now = Date.now()
+  type ApiT = Extract<Message, { role: 'assistant' }>['api']
+  for (const msg of messages) {
+    if (msg.role === 'system') continue
+    if (msg.role === 'user') { piMessages.push({ role: 'user', content: msg.content, timestamp: now }); continue }
+    if (msg.role === 'assistant') {
+      const parsed = tryJson(msg.content) as { tool?: unknown; arguments?: unknown } | null
+      const callId = normalizeCallIdForApi(msg.name ?? `call_${piMessages.length + 1}`, model.api)
+      if (parsed && typeof parsed.tool === 'string') {
+        callNames.set(callId, parsed.tool)
+        const args = (parsed.arguments && typeof parsed.arguments === 'object' && !Array.isArray(parsed.arguments) ? parsed.arguments : {}) as JsonObject
+        piMessages.push({ role: 'assistant', content: [{ type: 'toolCall', id: callId, name: parsed.tool, arguments: args }], api: model.api as ApiT, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: 'toolUse', timestamp: now })
+      } else {
+        piMessages.push({ role: 'assistant', content: [{ type: 'text', text: msg.content }], api: model.api as ApiT, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: 'stop', timestamp: now })
+      }
+      continue
+    }
+    const callId = normalizeCallIdForApi(msg.name ?? `call_${piMessages.length}`, model.api)
+    piMessages.push({ role: 'toolResult', toolCallId: callId, toolName: callNames.get(callId) ?? 'http_send', content: [{ type: 'text', text: msg.content }], isError: false, timestamp: now })
+  }
+  return { systemPrompt, piMessages }
+}
+
+function extractActionsFromContent(content: ReadonlyArray<{ type: string; name?: string; id?: string; arguments?: unknown; text?: string }>): InvestigatorAction[] {
+  const actions: InvestigatorAction[] = [], textParts: string[] = []
+  for (const part of content) {
+    if (part.type === 'toolCall' && typeof part.name === 'string') {
+      const args = (part.arguments && typeof part.arguments === 'object' && !Array.isArray(part.arguments)) ? part.arguments as Record<string, unknown> : {}
+      actions.push({ ...args, tool: part.name, callId: part.id } as InvestigatorAction)
+    } else if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+      textParts.push(part.text.trim())
+    }
+  }
+  return actions.length > 0 ? actions : [{ tool: 'complete', summary: textParts.join(' ').slice(0, 200) || 'investigator settled' }]
+}
+
+function toCircuitFailureKind(typed: ProviderFailureError | null): ProviderCircuitFailureKind {
+  if (!typed) return 'other'
+  if (typed.kind === 'stall') return 'stall_timeout'
+  if (typed.kind === 'rate_limited' || typed.kind === 'quota' || typed.kind === 'auth' || typed.kind === 'server' || typed.kind === 'stream_drop' || typed.kind === 'context_overflow') {
+    return typed.kind
+  }
+  return 'other'
+}
+
+interface CandidateAttemptOutcome {
+  readonly ok: boolean
+  readonly terminated: boolean
+  readonly actions?: readonly InvestigatorAction[]
+  readonly failureKind?: ProviderCircuitFailureKind
+  readonly failureMessage?: string
+  readonly retryable?: boolean
+  readonly status?: number | null
+  readonly retryAfterMs?: number | null
+  readonly hard?: boolean
+  readonly profileFailureRecorded?: boolean
+  readonly elapsedMs: number
+}
+
+async function runCandidateAttempt(
+  deps: V9TurnDriverDeps,
+  candidate: ResolvedModelProfile,
+  req: Option7TurnRequest,
+  sessionKey: string,
+  remainingMs: number,
+  assertTurnBudget: () => void,
+): Promise<CandidateAttemptOutcome> {
+  const attemptStartMs = Date.now()
+  const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts)
+  const turnController = new AbortController()
+  const hardGuardMs = Math.max(100, Math.min(remainingMs, timeouts.totalTimeoutMs + 500))
+  const hardTimer = setTimeout(() => {
+    turnController.abort(new ProviderFailureError('The v9 model turn timed out.', { kind: 'stall', emitted: false, retryable: true, hard: false, profileId: candidate.id }))
+  }, hardGuardMs)
+  hardTimer.unref?.()
+  const attemptSignal = AbortSignal.any([deps.signal, turnController.signal])
+  let profileFailureRecorded = false
+
+  try {
+    const { models, model } = providerPool([candidate], 'v9-option7', providerOptionsFor(deps.run.id, 'tactical', 'worker', {
+      profile: candidate, signal: attemptSignal, secrets: deps.secrets, maxCalls: 2, maxTransportRetries: 0,
+      firstEventTimeoutMs: timeouts.firstEventTimeoutMs, idleTimeoutMs: timeouts.idleTimeoutMs, totalTimeoutMs: timeouts.totalTimeoutMs,
+      beforeCall: assertTurnBudget,
+      onUsage: u => {
+        const tokens = u.inputTokens + u.outputTokens
+        deps.metrics.costUsd += u.costUsd; deps.metrics.tokens += tokens
+        try { deps.storage.recordLlmSpend(deps.run.id, { usd: u.costUsd, tokens, turns: 1 }) } catch { /* ignore */ }
+      },
+      onProfileSuccess: id => { try { recordProfileSuccess(id, deps.storage) } catch { /* ignore */ } },
+      onProfileFailure: (id, err, hard) => {
+        profileFailureRecorded = true
+        try { recordProfileFailure(id, err, hard, deps.storage) } catch { /* ignore */ }
+      },
+    }))
+    const { systemPrompt, piMessages } = toV9PiMessages(req.messages, model)
+    const stream = models.stream(model, { systemPrompt, messages: piMessages, tools: OPTION7_PI_TOOLS }, { sessionId: sessionKey, signal: attemptSignal })
+    for await (const _ev of stream) { /* drain */ }
+    const result = await stream.result()
+    const elapsedMs = Date.now() - attemptStartMs
+    if (result.stopReason === 'aborted') {
+      if (deps.signal.aborted || Date.now() >= deps.deadlineMs) {
+        if (deps.metrics.terminationReason === 'completed') deps.metrics.terminationReason = Date.now() >= deps.deadlineMs ? 'timed_out' : 'aborted'
+        return { ok: false, terminated: true, elapsedMs }
+      }
+      return { ok: false, terminated: false, failureKind: 'stall_timeout', failureMessage: 'The v9 model turn timed out.', retryable: true, hard: false, profileFailureRecorded, elapsedMs }
+    }
+    if (result.stopReason === 'error') {
+      const rawMsg = result.errorMessage ?? 'v9 provider turn failed'
+      const attached = (result as { providerFailure?: ProviderFailureError }).providerFailure
+      const typed = attached ?? classifyProviderFailure(rawMsg, { profileId: candidate.id })
+      return {
+        ok: false, terminated: false, failureKind: toCircuitFailureKind(typed), failureMessage: rawMsg,
+        retryable: typed ? (typed.retryable || typed.kind === 'stall' || typed.kind === 'stream_drop') : true,
+        status: typed?.status ?? null, retryAfterMs: typed?.retryAfterMs ?? null, hard: typed?.hard ?? false,
+        profileFailureRecorded, elapsedMs,
+      }
+    }
+    return { ok: true, terminated: false, actions: extractActionsFromContent(result.content as ReadonlyArray<{ type: string; name?: string; id?: string; arguments?: unknown; text?: string }>), elapsedMs }
+  } catch (err) {
+    const elapsedMs = Date.now() - attemptStartMs
+    if (err instanceof BudgetExceededError) { deps.metrics.terminationReason = 'budget_exhausted'; return { ok: false, terminated: true, elapsedMs } }
+    if (deps.signal.aborted || Date.now() >= deps.deadlineMs) { deps.metrics.terminationReason = Date.now() >= deps.deadlineMs ? 'timed_out' : 'aborted'; return { ok: false, terminated: true, elapsedMs } }
+    const typed = err instanceof ProviderFailureError ? err : classifyProviderFailure(err, { profileId: candidate.id })
+    const rawMsg = err instanceof Error ? err.message : String(err)
+    return {
+      ok: false, terminated: false, failureKind: toCircuitFailureKind(typed), failureMessage: rawMsg,
+      retryable: typed ? (typed.retryable || typed.kind === 'stall' || typed.kind === 'stream_drop') : true,
+      status: typed?.status ?? null, retryAfterMs: typed?.retryAfterMs ?? null, hard: typed?.hard ?? false,
+      profileFailureRecorded, elapsedMs,
+    }
+  } finally {
+    clearTimeout(hardTimer)
+  }
+}
+
+/** Build the resilient Option 7 turn driver with circuit-breaker failover and bounded turn timeouts. */
+export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
+  const circuitRouter = new ProviderCircuitBreakerRouter()
+  let logicalTurns = 0
+  const assertTurnBudget = () => {
+    deps.assertRunLimit()
+    if (logicalTurns > MAX_V9_LLM_TURNS) throw new BudgetExceededError('The v9 turn budget for this run was reached.')
+  }
+
+  return async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
+    if (deps.checkRunLimit() !== null) return []
+    if (logicalTurns >= MAX_V9_LLM_TURNS) { deps.metrics.terminationReason = 'budget_exhausted'; return [] }
+    logicalTurns += 1
+    const sessionKey = `kovo:${deps.run.id}:v9:${req.asset.assetId}`
+    const { ordered } = circuitRouter.orderCandidates(deps.pool, { sessionId: sessionKey })
+    const plan = ordered.length === 1 ? [ordered[0]!, ordered[0]!] : ordered
+    const failureSummaries: string[] = []
+
+    for (let i = 0; i < plan.length; i += 1) {
+      if (deps.checkRunLimit() !== null) return []
+      const remainingMs = deps.deadlineMs - Date.now()
+      if (remainingMs <= 0) { deps.metrics.terminationReason = 'timed_out'; return [] }
+      const candidate = plan[i]!
+      const outcome = await runCandidateAttempt(deps, candidate, req, sessionKey, remainingMs, assertTurnBudget)
+      if (outcome.terminated) return []
+      if (outcome.ok && outcome.actions) {
+        circuitRouter.recordSuccess(candidate.id, sessionKey)
+        return outcome.actions
+      }
+      const kind = outcome.failureKind ?? 'other'
+      const cleanMsg = redact(outcome.failureMessage ?? 'v9 provider turn failed', deps.secrets).slice(0, 180)
+      circuitRouter.recordFailure(candidate.id, {
+        kind, status: outcome.status ?? null, retryAfterMs: outcome.retryAfterMs ?? null,
+        ...(kind === 'stall_timeout' ? { isStallTimeout: true, stallDurationMs: outcome.elapsedMs } : {}),
+        hard: outcome.hard ?? false,
+      }, sessionKey)
+      if (!outcome.profileFailureRecorded) {
+        try { recordProfileFailure(candidate.id, cleanMsg, outcome.hard ?? false, deps.storage) } catch { /* ignore */ }
+      }
+      failureSummaries.push(`${candidate.name} [${kind}, ${outcome.elapsedMs}ms]: ${cleanMsg}`)
+      const nextCandidate = plan[i + 1]
+      if (ordered.length === 1 && !outcome.retryable) break
+      if (nextCandidate) {
+        try {
+          deps.storage.event(deps.run.id, 'v9.option7.provider_failover', `Option 7 v9 failover on ${req.asset.assetId} turn ${req.turn}: ${candidate.name} (${kind}) -> ${nextCandidate.name}.`, {
+            assetId: req.asset.assetId, turn: req.turn, fromProfileId: candidate.id, fromProfileName: candidate.name,
+            toProfileId: nextCandidate.id, toProfileName: nextCandidate.name, failureKind: kind,
+            attemptElapsedMs: outcome.elapsedMs, reason: cleanMsg,
+          })
+        } catch { /* ignore */ }
+      }
+    }
+    throw new Error(`v9 turn ${req.turn} (${req.asset.assetId}) failed across ${ordered.length} profile(s): ${failureSummaries.join(' | ')}`)
+  }
+}

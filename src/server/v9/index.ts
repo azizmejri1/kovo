@@ -159,10 +159,23 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
       return true
     })
     .catch((err: unknown) => {
+      const m = seam.getMetrics?.()
+      const elapsedMs = m?.elapsedMs ?? (Date.now() - startedAt)
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 400)
       seam.storage.event(
         runRef.id,
         'v9.option7.failed',
-        `Option 7 v9 engine failed: ${err instanceof Error ? err.message : String(err)}`,
+        `Option 7 v9 engine failed: ${message}`,
+        {
+          errorName: err instanceof Error ? err.name : typeof err,
+          error: message,
+          elapsedMs,
+          probes: m?.probesSent ?? 0,
+          costUsd: Math.round((m?.costUsd ?? 0) * 1_000_000) / 1_000_000,
+          tokens: m?.tokens ?? 0,
+          confirmedCount: m?.confirmedPersisted ?? 0,
+          terminationReason: m?.terminationReason ?? 'failed',
+        },
       )
       seam.onError?.(err)
       return false

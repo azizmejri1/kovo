@@ -9,8 +9,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { JsonObject, Message, Tool } from '@earendil-works/pi-ai'
-import { arr, map, num, obj, opt, str, unknown } from '@earendil-works/pi-schema'
 import type { Finding, HttpMethod } from '../../domain.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '../boundary/custody/principal.ts'
@@ -19,11 +17,10 @@ import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } fr
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import type { RoleName } from '../oracle-invariants.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
-import { providerOptionsFor } from '../provider-runtime-policy.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { listMountedRepos, projectReposDir } from '../remediation/github-connector.ts'
-import { recordProfileFailure, recordProfileSuccess, resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
-import { BudgetExceededError, providerPool } from '../runtime/llm/provider.ts'
+import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
+import { BudgetExceededError } from '../runtime/llm/provider.ts'
 import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend } from '../runtime/sandbox/worker-backend.ts'
 import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
@@ -37,10 +34,10 @@ import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../ve
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
-import type { ContextMessage } from './context-fork.ts'
+import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import type {
-  EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport,
-  Option7RunResult, Option7TurnDriver, Option7TurnRequest, Option7Verifier,
+  EngineHttpRequest, EngineHttpResponse, Option7HttpTransport,
+  Option7RunResult, Option7Verifier,
 } from './option7-coordinator.ts'
 import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
@@ -57,20 +54,12 @@ export interface V9LiveSeamHost {
   readonly canaryBroker: CanaryBroker; readonly backend?: WorkerBackend; readonly maxDurationMs: number
   readonly profiles: readonly ResolvedModelProfile[]; readonly signal: AbortSignal
   readonly permitted: (run: Run, origin: string) => boolean
+  readonly turnTimeouts?: V9TurnTimeoutOverrides
 }
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 const SDK_DIR = resolve(fileURLToPath(new URL('../../../worker/kovo_verify', import.meta.url)))
-
-const OPTION7_PI_TOOLS: Tool[] = [
-  { name: 'http_send', description: 'Send one scoped HTTP probe as an approved principal or minted capability.', parameters: obj({ principalId: str(), origin: str(), method: str(), path: str(), headers: opt(map(str())), query: opt(map(str())), body: opt(str()), capabilityId: opt(str()) }) },
-  { name: 'race_burst', description: 'Send a synchronized concurrent HTTP burst against one target URL.', parameters: obj({ principalId: str(), url: str(), method: opt(str()), headers: opt(map(str())), body: opt(str()), count: opt(num()), duplicateKeyEntries: opt(arr(arr(unknown()))) }) },
-  { name: 'fork_branch', description: 'Fork the current context prefix to explore a focused verification branch.', parameters: obj({ reason: str(), directive: opt(str()) }) },
-  { name: 'verify_chain', description: 'Compile recorded exchanges and validate the candidate chain through the confirmation kernel.', parameters: obj({ terminalExchangeId: opt(str()) }) },
-  { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
-]
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
 const mapRoleName = (p: ResolvedPersona): RoleName => (p.privilege === 'owner' || p.privilege === 'admin' || p.privilege === 'viewer' ? p.privilege : 'member')
@@ -286,72 +275,6 @@ function createV9BrokerTransport(
   }
 }
 
-function toPiMessages(messages: readonly ContextMessage[], model: { api: string; provider: string; id: string }): { systemPrompt: string; piMessages: Message[] } {
-  const systemPrompt = messages.find(m => m.role === 'system')?.content ?? ''
-  const piMessages: Message[] = []
-  const callNames = new Map<string, string>()
-  const now = Date.now()
-  type ApiT = Extract<Message, { role: 'assistant' }>['api']
-  for (const msg of messages) {
-    if (msg.role === 'system') continue
-    if (msg.role === 'user') { piMessages.push({ role: 'user', content: msg.content, timestamp: now }); continue }
-    if (msg.role === 'assistant') {
-      const parsed = tryJson(msg.content) as { tool?: unknown; arguments?: unknown } | null
-      const callId = msg.name ?? `call_${piMessages.length + 1}`
-      if (parsed && typeof parsed.tool === 'string') {
-        callNames.set(callId, parsed.tool)
-        const args = (parsed.arguments && typeof parsed.arguments === 'object' && !Array.isArray(parsed.arguments) ? parsed.arguments : {}) as JsonObject
-        piMessages.push({ role: 'assistant', content: [{ type: 'toolCall', id: callId, name: parsed.tool, arguments: args }], api: model.api as ApiT, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: 'toolUse', timestamp: now })
-      } else {
-        piMessages.push({ role: 'assistant', content: [{ type: 'text', text: msg.content }], api: model.api as ApiT, provider: model.provider, model: model.id, usage: ZERO_USAGE, stopReason: 'stop', timestamp: now })
-      }
-      continue
-    }
-    const callId = msg.name ?? `call_${piMessages.length}`
-    piMessages.push({ role: 'toolResult', toolCallId: callId, toolName: callNames.get(callId) ?? 'http_send', content: [{ type: 'text', text: msg.content }], isError: false, timestamp: now })
-  }
-  return { systemPrompt, piMessages }
-}
-
-function createV9TurnDriver(
-  host: V9LiveSeamHost, run: Run, pool: readonly ResolvedModelProfile[], secrets: readonly NamedSecret[], metrics: V9LiveMetrics, deadlineMs: number,
-): Option7TurnDriver {
-  const { models, model } = providerPool(pool, 'v9-option7', providerOptionsFor(run.id, 'tactical', 'worker', {
-    profile: pool[0]!, signal: host.signal, secrets, maxCalls: 240,
-    beforeCall: () => assertRunLimit(host, run.id, metrics, deadlineMs),
-    onUsage: u => {
-      const tokens = u.inputTokens + u.outputTokens
-      metrics.costUsd += u.costUsd; metrics.tokens += tokens
-      try { host.storage.recordLlmSpend(run.id, { usd: u.costUsd, tokens, turns: 1 }) } catch { /* ignore */ }
-    },
-    onProfileSuccess: id => { try { recordProfileSuccess(id, host.storage) } catch { /* ignore */ } },
-    onProfileFailure: (id, err, hard) => { try { recordProfileFailure(id, err, hard, host.storage) } catch { /* ignore */ } },
-  }))
-  return async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
-    if (checkRunLimit(host, run.id, metrics, deadlineMs) !== null) return []
-    const { systemPrompt, piMessages } = toPiMessages(req.messages, model)
-    try {
-      const stream = models.stream(model, { systemPrompt, messages: piMessages, tools: OPTION7_PI_TOOLS }, { sessionId: `kovo:${run.id}:v9:${req.asset.assetId}` })
-      for await (const _ev of stream) { /* drain */ }
-      const result = await stream.result()
-      if (result.stopReason === 'aborted') { if (metrics.terminationReason === 'completed') metrics.terminationReason = Date.now() >= deadlineMs ? 'timed_out' : 'aborted'; return [] }
-      if (result.stopReason === 'error') throw new Error(result.errorMessage ?? 'v9 provider turn failed')
-      const actions: InvestigatorAction[] = [], textParts: string[] = []
-      for (const part of result.content) {
-        if (part.type === 'toolCall') {
-          const args = (part.arguments && typeof part.arguments === 'object' && !Array.isArray(part.arguments)) ? part.arguments as Record<string, unknown> : {}
-          actions.push({ ...args, tool: part.name, callId: part.id } as InvestigatorAction)
-        } else if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) textParts.push(part.text.trim())
-      }
-      return actions.length > 0 ? actions : [{ tool: 'complete', summary: textParts.join(' ').slice(0, 200) || 'investigator settled' }]
-    } catch (err) {
-      if (err instanceof BudgetExceededError) { metrics.terminationReason = 'budget_exhausted'; return [] }
-      if (host.signal.aborted || Date.now() >= deadlineMs) { metrics.terminationReason = Date.now() >= deadlineMs ? 'timed_out' : 'aborted'; return [] }
-      throw err
-    }
-  }
-}
-
 function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: boolean): WorkerBackend | null {
   if (!allowLocalLab || process.env.KOVO_ALLOW_LOCAL_LAB !== '1') return base ?? null
   const emptyAst = (r: { engine: 'opengrep' | 'ast-grep'; repo: string; file: string; startLine: number; endLine: number }) =>
@@ -551,7 +474,12 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const grant = buildV9Grant(host, run, assignment.id, personas, secrets)
   const recordedExchanges: RecordedRequestExchange[] = []
   const v9Transport = createV9BrokerTransport(host, run, assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs)
-  const v9TurnDriver = createV9TurnDriver(host, run, pool, secrets, metrics, deadlineMs)
+  const v9TurnDriver = createV9TurnDriver({
+    storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs,
+    ...(host.turnTimeouts ? { turnTimeouts: host.turnTimeouts } : {}),
+    checkRunLimit: () => checkRunLimit(host, run.id, metrics, deadlineMs),
+    assertRunLimit: () => assertRunLimit(host, run.id, metrics, deadlineMs),
+  })
   const v9Verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges)
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
 

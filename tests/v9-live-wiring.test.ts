@@ -15,6 +15,8 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -24,8 +26,10 @@ import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clea
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
-import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
+import { maybeRunV9Option7Engine } from '../src/server/v9/index.ts'
+import { createV9TurnDriver, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
@@ -420,6 +424,190 @@ test('3: KOVO_V9_ENGINE=1 on live fortress-clean runs end-to-end and persists EX
     if (storage) try { storage.close() } catch { /* already closed */ }
     if (mock) await mock.close().catch(() => undefined)
     if (fortress) await fortress.stop().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+async function startMidStreamStallingResponsesServer(): Promise<{ baseUrl: string; getCalls: () => number; close: () => Promise<void> }> {
+  let calls = 0
+  const openRes = new Set<import('node:http').ServerResponse>()
+  const server: Server = createServer((req, res) => {
+    calls += 1
+    openRes.add(res)
+    res.on('close', () => openRes.delete(res))
+    req.resume()
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' })
+    // Mirror the real OpenScale failure: emit response.created + partial reasoning delta, then stall forever.
+    res.write(`event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: `resp_stall_${calls}`, status: 'in_progress' } })}\n\n`)
+    res.write(`event: response.reasoning_text.delta\ndata: ${JSON.stringify({ type: 'response.reasoning_text.delta', output_index: 0, delta: 'thinking...' })}\n\n`)
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const addr = server.address() as AddressInfo
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+    getCalls: () => calls,
+    close: async () => {
+      for (const r of openRes) { try { r.destroy() } catch { /* ignore */ } }
+      openRes.clear()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    },
+  }
+}
+
+test('4: v9TurnDriver fails over cleanly on mid-stream SSE stall (bounded timeout + circuit trip + sticky backup + callId normalization)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-stall-failover-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const stalling = await startMidStreamStallingResponsesServer()
+  let backupCalls = 0
+  const backup = await createMockResponsesServer({
+    strategy: (): MockReply => {
+      backupCalls += 1
+      return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: `backup settled turn ${backupCalls}` } }] }
+    },
+  })
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'Primary-Stalling-Responses', endpoint: stalling.baseUrl, model: 'stall-model', protocol: 'responses',
+      key: `sk-v9-stall-${randomUUID().replace(/-/g, '')}`, priority: 350, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'any',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+    await saveModelProfile({
+      name: 'Backup-Healthy-Responses', endpoint: backup.baseUrl, model: 'backup-model', protocol: 'responses',
+      key: `sk-v9-backup-${randomUUID().replace(/-/g, '')}`, priority: 300, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'any',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const pool = resolveProfilePoolForRole('tactical', privateModelProfiles(storage))
+    assert.equal(pool.length, 2)
+    assert.equal(pool[0]!.name, 'Primary-Stalling-Responses')
+
+    // Verify default timeouts NEVER inherit the 180,000ms worker idle ceiling.
+    const prodTimeouts = resolveV9TurnTimeouts(pool[0]!, 300_000)
+    assert.ok(prodTimeouts.idleTimeoutMs <= 30_000, `expected medium idleTimeoutMs <= 30000ms, got ${prodTimeouts.idleTimeoutMs}`)
+    assert.ok(prodTimeouts.firstEventTimeoutMs <= 45_000, `expected medium firstEventTimeoutMs <= 45000ms, got ${prodTimeouts.firstEventTimeoutMs}`)
+    const clampedTimeouts = resolveV9TurnTimeouts(pool[0]!, 4_000)
+    assert.ok(clampedTimeouts.idleTimeoutMs <= 4_000 && clampedTimeouts.totalTimeoutMs <= 4_000, 'timeouts must clamp to remaining run deadline')
+
+    // Verify cross-protocol callId normalization strips `|item_id` for openai-completions.
+    const { piMessages } = toV9PiMessages([
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'start' },
+      { role: 'assistant', name: 'call_abc|fc_123', content: JSON.stringify({ tool: 'http_send', arguments: { method: 'GET', path: '/' } }) },
+      { role: 'tool', name: 'call_abc|fc_123', content: '{"status":200}' },
+    ], { api: 'openai-completions', provider: 'kovo', id: 'morph-fast' })
+    const toolCallMsg = piMessages[1] as { content: Array<{ id?: string }> }
+    const toolResMsg = piMessages[2] as { toolCallId?: string }
+    assert.equal(toolCallMsg.content[0]?.id, 'call_abc')
+    assert.equal(toolResMsg.toolCallId, 'call_abc')
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab', seeds: ['http://127.0.0.1:49999'], tier: 2, budgetUsd: 2, budgetRequests: 50,
+    })
+    const run = storage.run(setup.runId)
+    const ac = new AbortController()
+    const metrics = { costUsd: 0, tokens: 0, terminationReason: 'completed' as const }
+    const driver = createV9TurnDriver({
+      storage, signal: ac.signal, run, pool, secrets: [], metrics,
+      deadlineMs: Date.now() + 20_000,
+      turnTimeouts: { firstEventTimeoutMs: 250, idleTimeoutMs: 250, totalTimeoutMs: 1_500 },
+      checkRunLimit: () => null,
+      assertRunLimit: () => undefined,
+    })
+    const dummyAsset = {
+      assetId: 'asset_financial_ledger', title: 'Financial Ledger', score: 100,
+      routes: [], invariants: [], signals: [],
+    } as never
+    const baseReq = {
+      asset: dummyAsset, branchId: 'b1', turn: 1, toolNames: ['http_send', 'complete'],
+      messages: [{ role: 'system' as const, content: 'Verify.' }, { role: 'user' as const, content: 'Go.' }],
+    }
+
+    const t0 = Date.now()
+    const turn1Actions = await driver(baseReq)
+    const turn1Elapsed = Date.now() - t0
+    assert.ok(turn1Elapsed < 5_000, `expected bounded failover well under 5s, took ${turn1Elapsed}ms`)
+    assert.equal(turn1Actions[0]?.tool, 'complete')
+    assert.equal(stalling.getCalls(), 1, 'primary should be tried once on turn 1')
+    assert.equal(backupCalls, 1, 'backup should serve turn 1 after primary mid-stream stall')
+
+    const failoverEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.provider_failover')
+    assert.ok(failoverEv, 'expected v9.option7.provider_failover telemetry event')
+    assert.equal(failoverEv.detail?.fromProfileName, 'Primary-Stalling-Responses')
+    assert.equal(failoverEv.detail?.toProfileName, 'Backup-Healthy-Responses')
+    assert.equal(failoverEv.detail?.failureKind, 'stall_timeout')
+
+    // Turn 2 must route straight to the sticky backup (circuit OPEN on stalled primary).
+    const turn2Actions = await driver({ ...baseReq, turn: 2 })
+    assert.equal(turn2Actions[0]?.tool, 'complete')
+    assert.equal(stalling.getCalls(), 1, 'tripped stalled primary must NOT be retried on turn 2')
+    assert.equal(backupCalls, 2, 'sticky backup must serve turn 2 directly')
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    await stalling.close().catch(() => undefined)
+    await backup.close().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('5: v9.option7.failed records concise diagnostic message and structured detail when all profiles fail', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-all-fail-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const stalling = await startMidStreamStallingResponsesServer()
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'Only-Stalling-Profile', endpoint: stalling.baseUrl, model: 'stall-only', protocol: 'responses',
+      key: `sk-v9-only-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'any',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab', seeds: ['http://127.0.0.1:49998'], tier: 2, budgetUsd: 2, budgetRequests: 50,
+    })
+    const run = storage.run(setup.runId)
+    const pool = resolveProfilePoolForRole('tactical', privateModelProfiles(storage))
+    const ac = new AbortController()
+    const metrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt: Date.now(), terminationReason: 'completed' as const }
+    const driver = createV9TurnDriver({
+      storage, signal: ac.signal, run, pool, secrets: [], metrics,
+      deadlineMs: Date.now() + 10_000,
+      turnTimeouts: { firstEventTimeoutMs: 200, idleTimeoutMs: 200, totalTimeoutMs: 1_000 },
+      checkRunLimit: () => null,
+      assertRunLimit: () => undefined,
+    })
+    let onErrorMsg = ''
+    const ok = await maybeRunV9Option7Engine({
+      storage,
+      v9TurnDriver: driver,
+      v9Transport: async () => ({ status: 200, exchangeId: 'ex_0' }),
+      v9Verifier: async () => ({ verified: false, reason: 'none' }),
+      routes: [{ routeKey: 'http://127.0.0.1:49998 GET /api/payouts', origin: 'http://127.0.0.1:49998', method: 'GET', pathTemplate: '/api/payouts', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true }],
+      principals: [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
+      getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - metrics.startedAt }),
+      onError: err => { onErrorMsg = err instanceof Error ? err.message : String(err) },
+    }, { id: setup.runId })
+    assert.equal(ok, false)
+    assert.ok(onErrorMsg.includes('Only-Stalling-Profile') && onErrorMsg.includes('stall_timeout'), `expected per-profile diagnostic in onError, got: ${onErrorMsg}`)
+    const failedEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.failed')
+    assert.ok(failedEv, 'expected v9.option7.failed event')
+    assert.ok(failedEv.message.includes('Only-Stalling-Profile'), `expected profile name in failed event message: ${failedEv.message}`)
+    assert.equal(failedEv.detail?.errorName, 'Error')
+    assert.equal(typeof failedEv.detail?.elapsedMs, 'number')
+    assert.equal(stalling.getCalls(), 2, 'single-profile pool should perform 1 bounded retry before failing')
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    await stalling.close().catch(() => undefined)
     restoreEnv()
     rmSync(dataDir, { recursive: true, force: true })
   }
