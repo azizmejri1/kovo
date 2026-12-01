@@ -14,7 +14,7 @@ import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordina
 import type {
   EngineHttpRequest, EngineHttpResponse,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
-  Option7ModelClient, Option7RunResult, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7ModelClient, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict,
 } from './option7-coordinator.ts'
 
@@ -22,7 +22,7 @@ export { runOption7V9Engine, shouldUseV9Option7Engine }
 export type {
   EngineHttpRequest, EngineHttpResponse,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
-  Option7ModelClient, Option7RunResult, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7ModelClient, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict,
 }
 export { triageCrownJewelAssets } from './asset-triage.ts'
@@ -59,6 +59,7 @@ export interface V9Option7ExecutionSeam {
   readonly routes?: Option7EngineDeps['routes']
   readonly allowedOrigins?: Option7EngineDeps['allowedOrigins']
   readonly assetConcurrency?: Option7EngineDeps['assetConcurrency']
+  readonly maxTurnsPerBranch?: Option7EngineDeps['maxTurnsPerBranch']
   readonly principals?: Option7EngineDeps['principals']
   readonly principalScopePolicy?: Option7EngineDeps['principalScopePolicy']
   readonly signal?: AbortSignal
@@ -133,6 +134,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     routes: seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 })),
     ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
     ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
+    ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
     principals: seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
     ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
     transport: seam.v9Transport!,
@@ -163,7 +165,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           authXRayAsymmetries: result.authXRaySummary?.asymmetryCount ?? 0,
           prefixCachePreservedCount: result.prefixCachePreservedCount, capabilityUnlocks: result.capabilityUnlocks,
           raceBurstsExecuted: result.raceBurstsExecuted, autoCompiledDrafts: result.autoCompiledDrafts,
-          policyDenials: result.policyDenials,
+          policyDenials: result.policyDenials, toolCounts: result.toolCounts,
         },
       )
       seam.onComplete?.(result)

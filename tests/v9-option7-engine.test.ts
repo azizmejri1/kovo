@@ -866,3 +866,80 @@ test('11: capability extraction uses real transport headers (cookie, x-api-key, 
   const uniqueMintEvents = mintOutputs.filter(o => Array.isArray(o.mintedCapabilities) && o.mintedCapabilities.length > 0)
   assert.ok(uniqueMintEvents.length === 1, `echoed identical tokens on turn 3 must not re-mint capabilities; saw ${uniqueMintEvents.length} mint output(s)`)
 })
+
+test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure telemetry (/health, /metrics, /readyz, /livez) and tracks toolCounts + prompt discipline', async () => {
+  const origin = 'http://127.0.0.1:42050'
+  const principals: GridPrincipal[] = [
+    { id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+    { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+  ]
+  const routes: GridRoute[] = [
+    { routeKey: `${origin} GET /health`, origin, method: 'GET', pathTemplate: '/health', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /metrics`, origin, method: 'GET', pathTemplate: '/metrics', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /readyz`, origin, method: 'GET', pathTemplate: '/readyz', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /livez`, origin, method: 'GET', pathTemplate: '/livez', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /status`, origin, method: 'GET', pathTemplate: '/status', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /catalog/items`, origin, method: 'GET', pathTemplate: '/catalog/items', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} POST /webhooks/dispatch`, origin, method: 'POST', pathTemplate: '/webhooks/dispatch', authSchemes: ['hmac'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} POST /payouts/:id/approve`, origin, method: 'POST', pathTemplate: '/payouts/:id/approve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+  const authXRay = {
+    version: 1 as const, repoDir: '/tmp/v9-b4-triage', services: [], secretEdges: [],
+    summary: { filesScanned: 1, languages: ['typescript' as const], servicesDetected: 1, totalRoutes: 3, protectedRoutes: 1, publicRoutes: 2, asymmetryCount: 1, highSeverityAsymmetryCount: 1, crossServiceEdgeCount: 0, guardConsistencyRatio: 0.5, unreadableEntries: 0, truncated: false, durationMs: 1 },
+    routes: [
+      { id: 'r1', service: 'api', file: 'api.ts', line: 10, language: 'typescript' as const, method: 'GET' as const, methodFamily: 'read' as const, path: '/health', guards: [], skippedGuards: [], hasPublicHint: true },
+      { id: 'r2', service: 'api', file: 'api.ts', line: 20, language: 'typescript' as const, method: 'POST' as const, methodFamily: 'write' as const, path: '/payouts/:id/approve', guards: [], skippedGuards: [], hasPublicHint: false },
+    ],
+    asymmetries: [
+      { id: 'a1', kind: 'missing_guard' as const, severity: 'high' as const, service: 'api', file: 'api.ts', line: 20, language: 'typescript' as const, method: 'POST' as const, methodFamily: 'write' as const, path: '/payouts/:id/approve', expectedGuard: 'requireAdmin', expectedGuardKind: 'admin' as const, observedGuards: [], peerEnforcedCount: 3, peerTotalCount: 4, peerCoverageRatio: 0.75, peerExamples: ['POST /payouts'] },
+    ],
+  }
+
+  const triaged = triageCrownJewelAssets({ routes, authXRay, principals, maxAssets: 8 })
+  const categories = triaged.map(a => a.category)
+  assert.equal(categories[0], 'financial_ledger', `asset with authXRay asymmetry must rank #1, got: ${categories.join(', ')}`)
+  assert.equal(categories[1], 'secrets_vault', `mutating webhook/secrets asset must rank ahead of generic read-only catalog, got: ${categories.join(', ')}`)
+  assert.equal(categories[2], 'domain_catalog', `non-telemetry domain asset must rank after high-value assets, got: ${categories.join(', ')}`)
+  for (const telemetryCat of ['domain_health', 'domain_metrics', 'domain_readyz', 'domain_livez', 'domain_status']) {
+    assert.ok(!categories.includes(telemetryCat), `pure telemetry asset '${telemetryCat}' must be dropped when real business assets exist`)
+  }
+
+  // Pure telemetry-only input keeps at most 1 capped fallback asset instead of returning empty
+  const telemetryOnly = triageCrownJewelAssets({
+    routes: routes.slice(0, 5),
+    principals,
+    maxAssets: 8,
+  })
+  assert.equal(telemetryOnly.length, 1, 'pure telemetry-only target must cap to 1 asset')
+
+  // Verify white-box prompt discipline + toolCounts aggregation in Option7RunResult
+  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-b4-counts-'))
+  try {
+    writeFileSync(join(root, 'server.ts'), 'export const header = "x-sig"\n', 'utf8')
+    let wbPrompt = ''
+    const result = await runOption7V9Engine({
+      runId: 'run_v9_b4_tool_counts',
+      routes: [routes[7]!],
+      principals,
+      repoDir: root,
+      transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{"ok":true}' }),
+      verifier: async () => ({ verified: false, reason: 'clean control' }),
+      turnDriver: async req => {
+        if (!wbPrompt) wbPrompt = req.messages[0]?.content ?? ''
+        const isChild = req.messages.some(m => m.role === 'user' && m.content.includes('# Fork directive'))
+        if (isChild) return [{ tool: 'complete', summary: 'child done' }]
+        if (req.turn === 1) return [{ tool: 'read_source', path: 'server.ts' }, { tool: 'grep_source', query: 'x-sig' }]
+        if (req.turn === 2) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/payouts/1/approve' }, { tool: 'fork_branch', reason: 'alt check' }]
+        if (req.turn === 3) return [{ tool: 'verify_chain' }]
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    })
+    assert.ok(wbPrompt.includes('AT MOST 3-5 turns on read_source/grep_source'), 'white-box system prompt must enforce 3-5 turn source reading budget')
+    assert.ok(wbPrompt.includes('Available principalIds: anon, member_a'), 'system prompt must list available persona IDs')
+    assert.deepEqual(result.toolCounts, {
+      http_send: 1, read_source: 1, grep_source: 1, verify_chain: 1, fork_branch: 1, race_burst: 0,
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

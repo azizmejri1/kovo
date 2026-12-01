@@ -90,11 +90,17 @@ export interface Option7ConfirmedFinding {
   readonly verifierReason: string
 }
 
+export interface Option7ToolMixCounts {
+  readonly http_send: number; readonly read_source: number; readonly grep_source: number
+  readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
+}
+
 export interface Option7RunResult {
   readonly runId: string; readonly assets: readonly CrownJewelAsset[]
   readonly forksCreated: number; readonly prefixCachePreservedCount: number; readonly negativeCacheHits: number
   readonly capabilityUnlocks: number; readonly raceBurstsExecuted: number; readonly autoCompiledDrafts: number
   readonly confirmedFindings: readonly Option7ConfirmedFinding[]; readonly policyDenials: number
+  readonly toolCounts: Option7ToolMixCounts
   readonly authXRaySummary: {
     readonly filesScanned: number; readonly totalRoutes: number; readonly asymmetryCount: number
     readonly highSeverityAsymmetryCount: number; readonly crossServiceEdgeCount: number
@@ -138,6 +144,7 @@ class Option7Engine implements Option7ToolContext {
     forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0,
     raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0,
   }
+  private readonly toolCounts = { http_send: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
@@ -298,8 +305,10 @@ class Option7Engine implements Option7ToolContext {
   }
 
   private async runAssetOwner(asset: CrownJewelAsset): Promise<void> {
+    const policy = this.principalPolicy()
+    const allowedPrincipalIds = 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
     const systemPrompt = renderAssetOwnerSystemPrompt({
-      asset, principals: this.deps.principals, allowedOrigins: this.allowedOrigins,
+      asset, principals: this.deps.principals, allowedPrincipalIds, allowedOrigins: this.allowedOrigins,
       serviceOriginMap: this.serviceOriginMap, hasSourceTools: this.hasSourceTools,
       authXRayBrief: this.authXRayState.brief, browserEndpointsCount: this.browserEndpointCount,
     })
@@ -333,6 +342,7 @@ class Option7Engine implements Option7ToolContext {
       let settled = false
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
+        if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
         const summary = await executeInvestigatorAction(this, branchId, asset, action)
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: action }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
@@ -481,7 +491,7 @@ class Option7Engine implements Option7ToolContext {
       prefixCachePreservedCount: this.counts.prefixCachePreservedCount, negativeCacheHits: this.counts.negativeCacheHits,
       capabilityUnlocks: this.counts.capabilityUnlocks, raceBurstsExecuted: this.counts.raceBurstsExecuted,
       autoCompiledDrafts: this.counts.autoCompiledDrafts, confirmedFindings: [...this.confirmed],
-      policyDenials: this.counts.policyDenials, authXRaySummary,
+      policyDenials: this.counts.policyDenials, toolCounts: { ...this.toolCounts }, authXRaySummary,
       browserEndpointsDiscovered: browserSnapshot?.endpoints.length ?? 0,
       circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
       turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes],

@@ -931,6 +931,7 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
     seam.onComplete?.({
       runId: setup.runId, assets: [], forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0,
       capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, confirmedFindings: [], policyDenials: 0,
+      toolCounts: { http_send: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 },
       authXRaySummary: null, browserEndpointsDiscovered: 0,
       circuitBreakerSnapshot: { providers: {}, totals: { stickyHits: 0, trips: 0, probeAttempts: 0, probeSuccesses: 0 } } as never,
       busStats: { published: 0, byKind: { capability_minted: 0, access_unlocked: 0, auth_asymmetry: 0, browser_endpoint: 0, race_anomaly: 0, invariant_falsified: 0 }, activeAssets: 0 } as never,
@@ -941,6 +942,132 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
     assert.equal(transitionWarnings.length, 0, `expected zero illegal canceled -> complete lifecycle warnings, got: ${JSON.stringify(transitionWarnings)}`)
     assert.equal(storage.worker(invWorker.id)?.status, 'canceled', 'already-canceled worker must remain canceled')
     assert.equal(storage.worker(invWorker.id)?.turnsUsed, 3, 'turnsUsed telemetry should still persist')
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/anon personas on all approved routes, blocks control shortcuts/out-of-scope origins, and emits toolCounts', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b4-live-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'V9-B4-Mock', endpoint: 'http://127.0.0.1:49996/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b4-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const apiOrigin = 'http://127.0.0.1:49981'
+    const idpOrigin = 'http://127.0.0.1:49982'
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [apiOrigin, idpOrigin],
+      tier: 3, budgetUsd: 5, budgetRequests: 200,
+      personas: [
+        { handle: 'owner_a', roleLabel: 'org_a owner', authKind: 'bearer', secret: 'tok_owner_secret_123456' },
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: 'tok_member_a_secret_1234' },
+        { handle: 'viewer_a', roleLabel: 'org_a viewer', authKind: 'bearer', secret: 'tok_viewer_a_secret_1234' },
+        { handle: 'member_b', roleLabel: 'org_b member', authKind: 'bearer', secret: 'tok_member_b_secret_1234' },
+      ],
+    })
+    const baseRun = storage.run(setup.runId)
+    const profiles = privateModelProfiles(storage)
+    const makeHost = () => ({
+      storage,
+      broker: {} as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: {} as never,
+      maxDurationMs: 600_000,
+      profiles,
+      signal: new AbortController().signal,
+      permitted: () => true,
+    })
+
+    // 1. maxTurnsPerBranch derived from run workerMaxTurns and clamped to [24, 60]
+    const defaultSeam = buildV9LiveSeam(makeHost(), baseRun)
+    assert.ok(typeof defaultSeam.maxTurnsPerBranch === 'number' && defaultSeam.maxTurnsPerBranch >= 24 && defaultSeam.maxTurnsPerBranch <= 60,
+      `expected maxTurnsPerBranch in [24, 60], got ${String(defaultSeam.maxTurnsPerBranch)}`)
+    const lowSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 10 })
+    assert.equal(lowSeam.maxTurnsPerBranch, 24, 'workerMaxTurns below 24 must clamp to 24')
+    const midSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 42 })
+    assert.equal(midSeam.maxTurnsPerBranch, 42, 'workerMaxTurns=42 must pass through unclamped')
+    const highSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 180 })
+    assert.equal(highSeam.maxTurnsPerBranch, 60, 'workerMaxTurns above 60 must clamp to 60')
+
+    // 2. PrincipalScopePolicy allows low-priv & anon personas on admin/cross-tenant routes, blocks pre-seeded owner control shortcut
+    const policy = defaultSeam.principalScopePolicy
+    assert.ok(policy && 'allowedPrincipalIds' in policy, 'expected structured PrincipalScopePolicy')
+    const allowed = new Set(policy.allowedPrincipalIds)
+    for (const id of ['anon', 'anonymous', 'member_a', 'viewer_a', 'member_b']) {
+      assert.ok(allowed.has(id), `low-priv/anon persona '${id}' must be allowed by PrincipalScopePolicy`)
+    }
+    assert.ok(!allowed.has('owner_a'), 'pre-seeded owner_a control persona must be excluded when non-admin attacker personas exist')
+
+    // 3. End-to-end maybeRunV9Option7Engine forwards maxTurnsPerBranch (>8 turns), allows low-priv probes on /admin/* & /tenants/other/*, blocks out-of-scope origin, and emits toolCounts
+    const wireProbes: Array<{ principalId?: string; origin: string; path: string }> = []
+    let seenSystemPrompt = ''
+    let observedOutOfScopeError = false
+    const ran = await maybeRunV9Option7Engine({
+      storage,
+      allowedOrigins: defaultSeam.allowedOrigins,
+      maxTurnsPerBranch: lowSeam.maxTurnsPerBranch,
+      principals: defaultSeam.principals,
+      principalScopePolicy: defaultSeam.principalScopePolicy,
+      routes: [
+        { routeKey: `${apiOrigin} GET /admin/users`, origin: apiOrigin, method: 'GET', pathTemplate: '/admin/users', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+        { routeKey: `${apiOrigin} POST /tenants/:id/payouts`, origin: apiOrigin, method: 'POST', pathTemplate: '/tenants/:id/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      ],
+      v9Transport: async req => {
+        wireProbes.push({ principalId: req.principalId, origin: req.origin, path: req.path })
+        return { status: req.path.includes('/admin/') ? 403 : 200, exchangeId: `ex_${wireProbes.length}`, bodyText: '{"ok":true}' }
+      },
+      v9Verifier: async () => ({ verified: false, reason: 'control held' }),
+      v9TurnDriver: async req => {
+        if (!seenSystemPrompt) seenSystemPrompt = req.messages[0]?.content ?? ''
+        for (const m of req.messages) {
+          if (m.role === 'tool' && m.content.includes('ORIGIN_NOT_ALLOWED')) observedOutOfScopeError = true
+        }
+        if (req.asset.assetId !== 'asset_financial_ledger') return [{ tool: 'complete', summary: 'skip secondary' }]
+        if (req.turn === 1) return [{ tool: 'http_send', principalId: 'member_a', origin: apiOrigin, method: 'GET', path: '/admin/users' }]
+        if (req.turn === 2) return [{ tool: 'http_send', principalId: 'viewer_a', origin: apiOrigin, method: 'GET', path: '/internal/config' }]
+        if (req.turn === 3) return [{ tool: 'http_send', principalId: 'anon', origin: idpOrigin, method: 'GET', path: '/tenants/org_b/export' }]
+        if (req.turn === 4) return [{ tool: 'http_send', principalId: 'member_a', origin: 'http://127.0.0.1:1', method: 'GET', path: '/blocked-origin' }]
+        if (req.turn <= 10) return [{ tool: 'http_send', principalId: 'member_b', origin: apiOrigin, method: 'POST', path: `/tenants/org_a/payouts?step=${req.turn}` }]
+        if (req.turn === 11) return [{ tool: 'verify_chain' }]
+        return [{ tool: 'complete', summary: 'executed >8 turns cleanly' }]
+      },
+    }, { id: setup.runId })
+
+    assert.equal(ran, true, 'maybeRunV9Option7Engine must execute and return true')
+    assert.ok(wireProbes.some(p => p.principalId === 'member_a' && p.path === '/admin/users'), 'member_a must be allowed to probe /admin/users')
+    assert.ok(wireProbes.some(p => p.principalId === 'viewer_a' && p.path === '/internal/config'), 'viewer_a must be allowed to probe /internal/config')
+    assert.ok(wireProbes.some(p => p.principalId === 'anon' && p.path === '/tenants/org_b/export'), 'anon must be allowed to probe approved idp origin')
+    assert.equal(wireProbes.some(p => p.origin === 'http://127.0.0.1:1'), false, 'out-of-scope origin must never hit transport')
+    assert.equal(observedOutOfScopeError, true, 'out-of-scope origin must return ORIGIN_NOT_ALLOWED')
+    assert.ok(seenSystemPrompt.includes('Available principalIds:') && seenSystemPrompt.includes('anon') && seenSystemPrompt.includes('member_a') && seenSystemPrompt.includes('viewer_a'),
+      'system prompt must list available persona IDs')
+    assert.ok(!seenSystemPrompt.includes('tok_member_a_secret_1234') && !seenSystemPrompt.includes('owner_a'),
+      'system prompt must never leak secrets or advertise blocked owner_a as an attacker principalId')
+
+    const completed = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.completed')
+    assert.ok(completed, 'expected v9.option7.completed event')
+    assert.equal(completed.detail?.policyDenials, 0, 'low-priv/anon probing on approved origins must trigger 0 policyDenials')
+    assert.ok(Number(completed.detail?.turnsExecuted ?? 0) >= 12, `expected >8 turns executed via wired maxTurnsPerBranch, got ${String(completed.detail?.turnsExecuted)}`)
+    const tc = completed.detail?.toolCounts as Record<string, number> | undefined
+    assert.ok(tc && typeof tc === 'object', 'expected toolCounts object in v9.option7.completed')
+    assert.equal(tc.http_send, 10)
+    assert.equal(tc.verify_chain, 1)
+    assert.equal(tc.read_source, 0)
+    assert.equal(tc.grep_source, 0)
+    assert.equal(tc.fork_branch, 0)
+    assert.equal(tc.race_burst, 0)
   } finally {
     try { storage.close() } catch { /* ignore */ }
     restoreEnv()

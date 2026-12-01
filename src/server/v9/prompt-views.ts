@@ -16,6 +16,7 @@ import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 export interface AssetOwnerSystemPromptInput {
   readonly asset: CrownJewelAsset
   readonly principals: readonly GridPrincipal[]
+  readonly allowedPrincipalIds?: readonly string[]
   readonly allowedOrigins?: readonly string[]
   readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
   readonly hasSourceTools?: boolean
@@ -167,6 +168,37 @@ function renderInvariantLines(invariants: readonly SecurityInvariant[]): string[
   })
 }
 
+function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincipalIds?: readonly string[]): string[] {
+  const allowSet = allowedPrincipalIds && allowedPrincipalIds.length > 0 ? new Set(allowedPrincipalIds) : null
+  const selectable: GridPrincipal[] = []
+  const seen = new Set<string>()
+  for (const principal of principals) {
+    if (allowSet && !allowSet.has(principal.id)) continue
+    selectable.push(principal)
+    seen.add(principal.id)
+  }
+  if (allowSet) {
+    for (const id of allowSet) {
+      if (seen.has(id) || (id === 'anonymous' && seen.has('anon'))) continue
+      const isAnon = id === 'anon' || id === 'anonymous'
+      selectable.push({
+        id, tenantId: isAnon ? 'public' : 'unresolved', role: isAnon ? 'unauthenticated' : 'member',
+        privilegeTier: isAnon ? 'anon' : 'low', authState: 'active', multiTenant: false,
+      })
+      seen.add(id)
+    }
+  }
+  const chosen = (selectable.length > 0 ? selectable : [...principals]).slice(0, 10)
+  const lines: string[] = [
+    '## Available personas (pass exact principalId to http_send / race_burst / verify_chain; never invent secrets)',
+    `Available principalIds: ${chosen.map(p => p.id).join(', ')}`,
+  ]
+  for (const p of chosen) {
+    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}`)
+  }
+  return lines
+}
+
 function fitLinesToBudget(lines: readonly string[], budget: number, suffixWhenTrimmed: string): string {
   const kept: string[] = []
   let used = 0
@@ -211,30 +243,26 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Route surface (discovered)')
   for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
   if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
-  lines.push('## Acting principals (authorized personas for this run)')
-  for (const principal of input.principals.slice(0, 8)) {
-    lines.push(
-      `- ${principal.id}: tenant=${principal.tenantId} role=${principal.role} tier=${principal.privilegeTier} auth=${principal.authState} multiTenant=${principal.multiTenant}`,
-    )
-  }
+  lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds))
   lines.push('## Falsifiable security invariants (confirm or refute each)')
   const invariantLines = renderInvariantLines(asset.invariants)
   if (invariantLines.length > 0) lines.push(...invariantLines)
   else lines.push('- none derived; record observations and settle')
-  if (typeof input.authXRayBrief === 'string' && input.authXRayBrief.length > 0) {
-    lines.push('## White-box auth X-ray brief (static analysis)')
-    lines.push(input.authXRayBrief)
-  }
   if (typeof input.browserEndpointsCount === 'number' && input.browserEndpointsCount > 0) {
     lines.push(`## Browser discovery captured ${input.browserEndpointsCount} live endpoint observation(s) (already merged into the route surface above).`)
   }
   lines.push('## Operating rules')
-  lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above; attach capabilityId when replaying a minted capability; controls must omit it.')
+  lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above using exact Available principalIds; attach capabilityId when replaying a minted capability and omit it on controls.')
   if (input.hasSourceTools === true) {
-    lines.push('- White-box source tools (read_source, grep_source) are available: inspect exact route handlers, field names, signing headers, and auth checks in <5ms instead of guessing routes or payload schemas.')
+    lines.push('- White-box budget discipline: spend AT MOST 3-5 turns on read_source/grep_source to map exact request fields, signing headers, and auth-bypass chains, then IMMEDIATELY execute live http_send chains across the mapped Allowed Live Origins.')
   }
-  lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins, and invoke verify_chain immediately when an invariant violation is observed.')
+  lines.push('- Call verify_chain immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds.')
+  lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins.')
   lines.push('- Use race_burst only on isolated resources; duplicate-key JSON bodies are constructed via duplicateKeyEntries. Use fork_branch for focused hypotheses; settle with complete once invariants are confirmed or refuted.')
+  if (typeof input.authXRayBrief === 'string' && input.authXRayBrief.length > 0) {
+    lines.push('## White-box auth X-ray brief (static analysis)')
+    lines.push(input.authXRayBrief)
+  }
   return fitLinesToBudget(lines, budget, '... (system prompt trimmed to budget)')
 }
 

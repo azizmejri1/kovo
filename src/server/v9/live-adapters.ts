@@ -85,6 +85,12 @@ function effectiveDurationMs(run: Run, fallbackMaxMs: number): number {
   return Number.isFinite(cap) && cap > 0 ? cap : (Number.isFinite(fallbackMaxMs) && fallbackMaxMs > 0 ? fallbackMaxMs : 30 * 60_000)
 }
 
+/** Clamp run turn budget (`workerMaxTurns`) into a healthy live Option 7 per-branch turn allowance. */
+function computeV9MaxTurnsPerBranch(run: Run): number {
+  const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns)
+  return Math.max(24, Math.min(60, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 36))
+}
+
 /** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
 export function computeV9DeadlineMs(startedAt: number, maxDurationMs: number): number {
   const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000
@@ -164,9 +170,10 @@ export function bootstrapV9Routes(storage: Store, run: Run): GridRoute[] {
   return routes
 }
 
-function mapPrivilegeTier(p: ResolvedPersona): GridPrincipal['privilegeTier'] {
-  if (p.privilege === 'admin' || p.privilege === 'owner') return 'high'
-  return classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef }).elevated ? 'high' : 'low'
+function mapPrivilegeTier(p: ResolvedPersona, elevated: boolean): GridPrincipal['privilegeTier'] {
+  const handle = p.handle.trim().toLowerCase()
+  if (handle === 'anon' || handle === 'anonymous') return 'anon'
+  return (p.privilege === 'admin' || p.privilege === 'owner' || elevated) ? 'high' : 'low'
 }
 
 function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: string): {
@@ -197,13 +204,14 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
       return [handle, cloned.persona] as const
     }),
   )
-  const principals: GridPrincipal[] = [...personas.values()].map(p => {
+  const authPrincipals: GridPrincipal[] = [...personas.values()].map(p => {
     const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
-    return { id: p.handle, tenantId: p.tenantRef?.trim() || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant }
+    return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant }
   })
-  if (principals.length === 0) principals.push({ id: 'anonymous', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false })
-  const attackerIds = principals.filter(p => p.privilegeTier !== 'high' && !p.multiTenant).map(p => p.id)
-  const allowedPrincipalIds = attackerIds.length > 0 ? attackerIds : principals.map(p => p.id)
+  const hasAnon = authPrincipals.some(p => { const id = p.id.toLowerCase(); return id === 'anon' || id === 'anonymous' })
+  const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
+  const lowPrivAuthIds = authPrincipals.filter(p => p.privilegeTier !== 'high' && !p.multiTenant).map(p => p.id)
+  const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(lowPrivAuthIds.length > 0 ? lowPrivAuthIds : authPrincipals.map(p => p.id))])]
   return {
     personas, principals,
     scopePolicy: { allowedPrincipalIds, policyName: 'v9-live-run-scope', stage: 'option7' },
@@ -556,7 +564,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
   return {
     storage: host.storage, v9TurnDriver, v9Transport, v9Verifier, v9RepoDir,
-    routes, allowedOrigins: approvedOrigins, principals, principalScopePolicy: scopePolicy, signal: host.signal,
+    routes, allowedOrigins: approvedOrigins, maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run),
+    principals, principalScopePolicy: scopePolicy, signal: host.signal,
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs),
     onFact,
     getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),

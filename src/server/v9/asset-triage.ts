@@ -67,7 +67,7 @@ const CATEGORY_TOKENS: ReadonlyArray<readonly [string, readonly string[]]> = [
     'quote', 'disbursement', 'expense', 'remittance', 'payouts',
   ]],
   ['secrets_vault', [
-    'secret', 'vault', 'credential', 'certificate', 'cert', 'kms', 'signing', 'sign', 'hmac', 'webhook',
+    'secret', 'vault', 'credential', 'certificate', 'cert', 'kms', 'signing', 'sign', 'hmac', 'webhook', 'webhooks',
     'keyring', 'keystore', 'crypto', 'secrets',
   ]],
   ['identity_access', [
@@ -94,8 +94,18 @@ const RACE_PRONE_STEMS: ReadonlySet<string> = new Set([
   'settle', 'settlement', 'capture', 'withdraw', 'transfer', 'approve', 'rebind', 'close', 'redeem', 'claim', 'refund',
 ])
 const EXECUTION_STEMS: ReadonlySet<string> = new Set(['render', 'exec', 'upload', 'import', 'evaluate', 'compile', 'parse'])
+const TELEMETRY_STEMS: ReadonlySet<string> = new Set([
+  'health', 'healthz', 'metrics', 'status', 'ready', 'readyz', 'live', 'livez', 'ping', 'heartbeat', 'version',
+])
+const HIGH_VALUE_CATEGORIES: ReadonlySet<string> = new Set(CATEGORY_TOKENS.map(([name]) => name))
 const VERSION_LIKE: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'graphql', 'svc', 'service', 'services', 'internal'])
 const DEFAULT_MAX_ASSETS = 8
+
+function isTelemetryOnlyRoute(route: GridRoute): boolean {
+  if (route.isMutation) return false
+  const stems = stemTokens(route.pathTemplate)
+  return stems.length > 0 && stems.every(stem => TELEMETRY_STEMS.has(stem))
+}
 
 function stemTokens(pathTemplate: string): string[] {
   const out: string[] = []
@@ -246,7 +256,7 @@ function deriveInvariants(
       85,
     ))
   }
-  const credentialRoutes = routes.filter(route => route.isAuthInfra || category === 'identity_access')
+  const credentialRoutes = routes.filter(route => (route.isAuthInfra && !isTelemetryOnlyRoute(route)) || category === 'identity_access')
   if (credentialRoutes.length > 0 || asymmetryCount > 0) {
     out.push(buildInvariant(
       assetId, 'credential_revocation', credentialRoutes.map(route => route.routeKey),
@@ -290,23 +300,17 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const secretEdges = (report?.secretEdges ?? []).filter(edge => edge.crossService)
 
   const routesByCategory = new Map<string, GridRoute[]>()
-  const symbolicOriginsByCategory = new Map<string, Set<string>>()
   for (const route of routes) {
     const stems = stemTokens(route.pathTemplate)
     const { category } = categoryForStems(stems)
     routesByCategory.set(category, [...(routesByCategory.get(category) ?? []), route])
-    if (route.origin.startsWith('service:')) {
-      const set = symbolicOriginsByCategory.get(category) ?? new Set<string>()
-      set.add(route.origin)
-      symbolicOriginsByCategory.set(category, set)
-    }
   }
 
   const assets: CrownJewelAsset[] = []
+  const telemetryAssetIds = new Set<string>()
   for (const [category, categoryRoutes] of [...routesByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const assetId = `asset_${category}`
-    const symbolicOrigins = symbolicOriginsByCategory.get(category) ?? new Set<string>()
-    const asymmetryCount = asymmetries.filter(finding => symbolicOrigins.has(`service:${finding.service.toLowerCase()}`)).length
+    const asymmetryCount = asymmetries.filter(finding => categoryForStems(stemTokens(finding.path)).category === category).length
     const crossFlows: CrossServiceSecretFlow[] = []
     for (const edge of secretEdges) {
       const tokenSet = new Set(CATEGORY_TOKENS.find(([name]) => name === category)?.[1] ?? [])
@@ -317,7 +321,20 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     }
     const origins = [...new Set(categoryRoutes.map(route => route.origin))].sort()
     const mutationCount = categoryRoutes.filter(route => route.isMutation).length
-    const score = categoryRoutes.length + mutationCount * 3 + asymmetryCount * 5 + crossFlows.length * 4
+    const authInfraCount = categoryRoutes.filter(route => route.isAuthInfra && !isTelemetryOnlyRoute(route)).length
+    const isTelemetryOnly = asymmetryCount === 0 && crossFlows.length === 0 && mutationCount === 0
+      && categoryRoutes.length > 0 && categoryRoutes.every(isTelemetryOnlyRoute)
+    if (isTelemetryOnly) telemetryAssetIds.add(assetId)
+    const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(category) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
+    const score = isTelemetryOnly
+      ? 1
+      : (asymmetryCount > 0 ? 1000 : 0)
+        + (hasHighValueSurface ? 100 : 10)
+        + asymmetryCount * 25
+        + crossFlows.length * 15
+        + mutationCount * 8
+        + authInfraCount * 6
+        + categoryRoutes.length
     assets.push({
       assetId,
       category,
@@ -335,7 +352,8 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const maxAssets = typeof input.maxAssets === 'number' && Number.isFinite(input.maxAssets)
     ? Math.max(1, Math.floor(input.maxAssets))
     : DEFAULT_MAX_ASSETS
-  return assets
-    .sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
-    .slice(0, maxAssets)
+  const sorted = assets.sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
+  const nonTelemetry = sorted.filter(asset => !telemetryAssetIds.has(asset.assetId))
+  const selected = nonTelemetry.length > 0 ? nonTelemetry : sorted.slice(0, 1)
+  return selected.slice(0, maxAssets)
 }
