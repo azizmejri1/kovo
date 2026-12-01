@@ -3,13 +3,15 @@
  * (`Kovo v9 vs. Strix vs. Shannon`, DeepSeek V4.1 Flash ONLY).
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
 import { describe, it } from 'node:test'
-import { adjudicateFindings } from '../scripts/kovobench-adjudicate.ts'
+import { fileURLToPath } from 'node:url'
+import { adjudicateFindings, TriagePathInsideRepoError } from '../scripts/kovobench-adjudicate.ts'
 import type { AdjudicationReport } from '../scripts/kovobench-adjudicate.ts'
-import { parseCliArgs, runHeadToHeadCli } from '../scripts/head-to-head.ts'
+import { DEFAULT_OUT_SUBDIR, parseCliArgs, runHeadToHeadCli } from '../scripts/head-to-head.ts'
 import {
   normalizeKovoOutput,
   normalizeShannonOutput,
@@ -23,6 +25,7 @@ import {
   buildStrixCommand,
   buildToolCommand,
   buildZeroHintBriefing,
+  executeToolCommand,
   materializeRuntimeEnv,
   resolveProviderConfig,
   sanitizeCommandPlanForLog,
@@ -528,12 +531,14 @@ describe('model lock, dry-run command builders, and zero secret leakage', () => 
       assert.equal(morphCfg.modelId, 'morph-dsv41flash-1017')
       assert.equal(morphCfg.baseUrl, 'https://api.morphllm.com/v1')
 
-      // 3. OpenRouter fallback when ~/guardian-data/credentials/* exists.
+      // 3. OpenRouter fallback via an EXPLICITLY named Kovo profile credential (the store is never scanned).
       const orHome = join(fakeHome, 'or-home')
       mkdirSync(join(orHome, 'guardian-data', 'credentials'), { recursive: true })
       writeFileSync(join(orHome, 'guardian-data', 'credentials', 'profile-1'), 'sk-or-v1-canary-openrouter-000000\n')
-      const orCfg = resolveProviderConfig({ env: {}, homeDir: orHome })
+      assert.equal(resolveProviderConfig({ env: {}, homeDir: orHome }).credentialAvailable, false)
+      const orCfg = resolveProviderConfig({ env: { KOVO_H2H_OPENROUTER_CREDENTIAL_ID: 'profile-1' }, homeDir: orHome })
       assert.equal(orCfg.provider, 'openrouter')
+      assert.equal(orCfg.credentialAvailable, true)
       assert.equal(orCfg.modelId, 'deepseek/deepseek-v4.1-flash-1017')
 
       // 4. Generate command plans for all 3 tools and assert ZERO secret leakage anywhere.
@@ -862,5 +867,263 @@ describe('head-to-head CLI parsing and dry-run / score modes', () => {
       assert.ok(md.includes('Confirmed Recall'))
       assert.ok(md.includes('`kovo-v9`'))
     })
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// Regression guards: s15-eval-kovobench-h2h-01, x06-secret-hygiene-leakage-01, s15-eval-kovobench-h2h-03.
+// Hermetic and zero-LLM: tmp homes, inert canary values, a fake `strix` on PATH, no network.
+// ---------------------------------------------------------------------------------------------
+
+const GUARDIAN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const HOST_OPENAI_CANARY = 'canary-host-openai-key-not-a-real-key-0001'
+const OTHER_PROVIDER_CANARY = 'canary-other-provider-key-not-a-real-key-0002'
+const BLACKBOX_TARGET: HeadToHeadTarget = { id: 'h2h-hygiene-target', targetUrl: 'http://127.0.0.1:9' }
+const SECRET_SLOTS = ['OPENAI_API_KEY', 'LLM_API_KEY', 'SHANNON_API_KEY', 'OPENSCALE_API_KEY'] as const
+
+function buildAllPlans(cfg: ReturnType<typeof resolveProviderConfig>, home: string) {
+  const opts = {
+    budgetUsd: 1,
+    durationMin: 1,
+    outDir: join(home, 'out'),
+    providerConfig: cfg,
+    kovoDataDir: join(home, 'guardian-data'),
+    strixRuntime: 'docker' as const,
+  }
+  return [
+    buildKovoV9Command(SAMPLE_TARGET, opts),
+    buildStrixCommand(SAMPLE_TARGET, opts),
+    buildStrixCommand(SAMPLE_TARGET, { ...opts, strixRuntime: 'cli' }),
+    buildShannonCommand(SAMPLE_TARGET, opts),
+  ]
+}
+
+describe('head-to-head provider-credential hygiene (h2h-01 / x06)', () => {
+  it('never forwards a host OPENAI_API_KEY to the fallback provider endpoint and marks every plan preflight-failed', () => {
+    withTempDir('h2h-hyg-nocred-', (home) => {
+      const hostEnv = { PATH: '/usr/bin', OPENAI_API_KEY: HOST_OPENAI_CANARY, LLM_API_KEY: HOST_OPENAI_CANARY }
+      const cfg = resolveProviderConfig({ env: hostEnv, homeDir: home })
+      assert.equal(cfg.provider, 'openscale')
+      assert.equal(cfg.credentialAvailable, false)
+
+      for (const plan of buildAllPlans(cfg, home)) {
+        assert.match(plan.preflightError ?? '', /credential resolved/, `${plan.tool} plan must carry a credential preflightError`)
+        const childEnv = materializeRuntimeEnv(plan, hostEnv)
+        assert.equal(childEnv.OPENAI_API_BASE, 'https://api.openscale.ai/v1')
+        for (const slot of SECRET_SLOTS) {
+          assert.equal(childEnv[slot], undefined, `${plan.tool} child env must not carry inherited ${slot}`)
+        }
+        assert.equal(childEnv.PATH, '/usr/bin')
+
+        const exec = executeToolCommand(plan, SAMPLE_TARGET, { env: hostEnv })
+        assert.equal(exec.result.status, 'failed')
+        assert.ok(!existsSync(join(plan.outDir, 'plan.json')), `${plan.tool} must not spawn or write run output`)
+      }
+    })
+  })
+
+  it('binds secret slots only from the selected provider and drops unrelated host secrets via the env allowlist', () => {
+    withTempDir('h2h-hyg-allow-', (home) => {
+      const providerKey = 'canary-openscale-provider-key-0003'
+      const hostEnv = {
+        PATH: '/usr/bin',
+        HOME: home,
+        LC_ALL: 'C.UTF-8',
+        OPENSCALE_API_KEY: providerKey,
+        OPENAI_API_KEY: HOST_OPENAI_CANARY,
+        ANTHROPIC_API_KEY: OTHER_PROVIDER_CANARY,
+        GITHUB_TOKEN: OTHER_PROVIDER_CANARY,
+        KOVO_RB_HELDOUT_SALT: OTHER_PROVIDER_CANARY,
+        LD_PRELOAD: '/tmp/evil.so',
+        NODE_OPTIONS: '--require /tmp/evil.js',
+      }
+      const cfg = resolveProviderConfig({ env: hostEnv, homeDir: home })
+      assert.equal(cfg.credentialAvailable, true)
+      for (const plan of buildAllPlans(cfg, home)) {
+        assert.equal(plan.tool === 'shannon' ? undefined : plan.preflightError, undefined)
+        const childEnv = materializeRuntimeEnv(plan, hostEnv)
+        assert.equal(childEnv.OPENAI_API_KEY, providerKey, `${plan.tool} must bind the provider key, not the host key`)
+        for (const name of ['ANTHROPIC_API_KEY', 'GITHUB_TOKEN', 'KOVO_RB_HELDOUT_SALT', 'LD_PRELOAD', 'NODE_OPTIONS']) {
+          assert.equal(childEnv[name], undefined, `${plan.tool} child env must drop host ${name}`)
+        }
+        assert.ok(!Object.values(childEnv).includes(HOST_OPENAI_CANARY))
+        assert.ok(!Object.values(childEnv).includes(OTHER_PROVIDER_CANARY))
+        assert.equal(childEnv.PATH, '/usr/bin')
+        assert.equal(childEnv.HOME, home)
+        assert.equal(childEnv.LC_ALL, 'C.UTF-8')
+      }
+    })
+  })
+
+  it('refuses to spawn when the provider key disappears between plan build and spawn (no inherited fallback)', () => {
+    withTempDir('h2h-hyg-toctou-', (home) => {
+      const keyDir = join(home, '.config', 'guardian-fixtures')
+      mkdirSync(keyDir, { recursive: true })
+      writeFileSync(join(keyDir, 'openscale.key'), 'canary-openscale-file-key-0004\n', { mode: 0o600 })
+      const hostEnv = { PATH: '/usr/bin', OPENAI_API_KEY: HOST_OPENAI_CANARY }
+      const cfg = resolveProviderConfig({ env: hostEnv, homeDir: home })
+      assert.equal(cfg.credentialAvailable, true)
+      const plan = buildStrixCommand(BLACKBOX_TARGET, { budgetUsd: 1, durationMin: 1, outDir: join(home, 'out'), providerConfig: cfg })
+      rmSync(join(keyDir, 'openscale.key'))
+      const exec = executeToolCommand(plan, BLACKBOX_TARGET, { env: hostEnv })
+      assert.equal(exec.result.status, 'failed')
+      assert.match(exec.result.error ?? '', /unresolved at spawn time/)
+      assert.ok(!existsSync(join(plan.outDir, 'plan.json')))
+    })
+  })
+
+  it('never scans the multi-provider Kovo credential store; only an explicit safe credential id resolves', () => {
+    withTempDir('h2h-hyg-store-', (home) => {
+      const credDir = join(home, 'guardian-data', 'credentials')
+      mkdirSync(credDir, { recursive: true })
+      // Alphabetically-first entries hold unrelated credentials (another provider's model key, a GitHub PAT).
+      writeFileSync(join(credDir, 'github.pat'), `${OTHER_PROVIDER_CANARY}\n`, { mode: 0o600 })
+      writeFileSync(join(credDir, 'model-0000'), `${OTHER_PROVIDER_CANARY}\n`, { mode: 0o600 })
+      writeFileSync(join(credDir, 'model-or-1'), 'canary-openrouter-profile-key-0005\n', { mode: 0o600 })
+
+      const implicit = resolveProviderConfig({ env: { PATH: '/usr/bin' }, homeDir: home })
+      assert.equal(implicit.credentialAvailable, false)
+      assert.notEqual(implicit.provider, 'openrouter')
+      const implicitPlan = buildStrixCommand(BLACKBOX_TARGET, {
+        budgetUsd: 1, durationMin: 1, outDir: join(home, 'out'), providerConfig: implicit,
+      })
+      const implicitEnv = materializeRuntimeEnv(implicitPlan, { PATH: '/usr/bin' })
+      assert.ok(!Object.values(implicitEnv).includes(OTHER_PROVIDER_CANARY))
+
+      const explicitEnv = { PATH: '/usr/bin', KOVO_H2H_OPENROUTER_CREDENTIAL_ID: 'model-or-1' }
+      const explicit = resolveProviderConfig({ env: explicitEnv, homeDir: home })
+      assert.equal(explicit.provider, 'openrouter')
+      assert.equal(explicit.credentialAvailable, true)
+      const plan = buildStrixCommand(BLACKBOX_TARGET, { budgetUsd: 1, durationMin: 1, outDir: join(home, 'out'), providerConfig: explicit })
+      const childEnv = materializeRuntimeEnv(plan, explicitEnv)
+      assert.equal(childEnv.OPENAI_API_KEY, 'canary-openrouter-profile-key-0005')
+      assert.equal(childEnv.KOVO_H2H_OPENROUTER_CREDENTIAL_ID, undefined)
+      assert.ok(!JSON.stringify(sanitizeCommandPlanForLog(plan)).includes('canary-openrouter-profile-key-0005'))
+
+      // A custom --kovo-data-dir is honored; traversal / pin-file ids fail closed.
+      const altData = join(home, 'alt-data')
+      mkdirSync(join(altData, 'credentials'), { recursive: true })
+      writeFileSync(join(altData, 'credentials', 'model-or-1'), 'canary-alt-profile-key-0006\n', { mode: 0o600 })
+      const alt = resolveProviderConfig({ env: explicitEnv, homeDir: home, kovoDataDir: altData })
+      assert.equal(readSecretFromPlan(alt, home), 'canary-alt-profile-key-0006')
+      for (const bad of ['../github.pat', 'model-or-1.pin', '.hidden']) {
+        assert.throws(
+          () => resolveProviderConfig({ env: { KOVO_H2H_OPENROUTER_CREDENTIAL_ID: bad }, homeDir: home }),
+          /KOVO_H2H_OPENROUTER_CREDENTIAL_ID must name a single/,
+        )
+      }
+    })
+  })
+
+  it('--mode run fails preflight before spawning when no provider credential resolves', () => {
+    withTempDir('h2h-hyg-cli-', (dir) => {
+      const binDir = join(dir, 'bin')
+      mkdirSync(binDir, { recursive: true })
+      const spyPath = join(dir, 'spawn-spy.txt')
+      const fakeStrix = join(binDir, 'strix')
+      writeFileSync(
+        fakeStrix,
+        `#!/bin/sh\nprintf 'OPENAI_API_KEY=%s\\nANTHROPIC_API_KEY=%s\\n' "$OPENAI_API_KEY" "$ANTHROPIC_API_KEY" > '${spyPath}'\n`,
+      )
+      chmodSync(fakeStrix, 0o755)
+      const manifest = join(dir, 'targets.json')
+      writeFileSync(manifest, JSON.stringify([BLACKBOX_TARGET]))
+      const args = parseCliArgs([
+        '--mode', 'run', '--tools', 'strix', '--targets', manifest, '--out-dir', join(dir, 'out'), '--run-id', 'hyg-run',
+      ])
+      const hostEnv = { PATH: binDir, OPENAI_API_KEY: HOST_OPENAI_CANARY, ANTHROPIC_API_KEY: OTHER_PROVIDER_CANARY }
+
+      assert.throws(() => runHeadToHeadCli(args, { env: hostEnv, homeDir: dir }), /--mode run preflight failed/)
+      assert.ok(!existsSync(spyPath), 'strix must not be spawned without a provider credential')
+      assert.ok(!existsSync(join(dir, 'out')), 'preflight must fail before writing any run output')
+
+      // With a provider credential, the spawned child sees ONLY the provider key.
+      const providerKey = 'canary-openscale-provider-key-0007'
+      const outcome = runHeadToHeadCli(args, { env: { ...hostEnv, OPENSCALE_API_KEY: providerKey }, homeDir: dir })
+      assert.equal(outcome.results.length, 1)
+      const spy = readFileSync(spyPath, 'utf8')
+      assert.ok(spy.includes(`OPENAI_API_KEY=${providerKey}\n`))
+      assert.ok(spy.includes('ANTHROPIC_API_KEY=\n'))
+      assert.ok(!spy.includes(HOST_OPENAI_CANARY))
+    })
+  })
+})
+
+function readSecretFromPlan(cfg: ReturnType<typeof resolveProviderConfig>, home: string): string | undefined {
+  const plan = buildStrixCommand(BLACKBOX_TARGET, { budgetUsd: 1, durationMin: 1, outDir: join(home, 'out'), providerConfig: cfg })
+  return materializeRuntimeEnv(plan, { KOVO_H2H_OPENROUTER_CREDENTIAL_ID: 'model-or-1' }).OPENAI_API_KEY
+}
+
+describe('head-to-head output and triage confinement (h2h-03)', () => {
+  it('defaults --out-dir out of the repo, sanitizes --run-id, and gitignores legacy head-to-head-out/', () => {
+    const defaults = parseCliArgs(['--mode', 'run'])
+    assert.ok(defaults.outDir.startsWith(join(homedir(), DEFAULT_OUT_SUBDIR) + '/'), defaults.outDir)
+    assert.ok(relative(GUARDIAN_ROOT, defaults.outDir).startsWith('..'), 'default outDir must be outside the repo')
+    assert.equal(defaults.allowInRepoOutDir, false)
+    const traversal = parseCliArgs(['--run-id', '../../escape'])
+    assert.equal(dirname(traversal.outDir), join(homedir(), DEFAULT_OUT_SUBDIR))
+    assert.equal(parseCliArgs(['--allow-in-repo-out-dir']).allowInRepoOutDir, true)
+
+    const chk = spawnSync('git', ['check-ignore', '-q', 'head-to-head-out/h2h-x/adjudication-input.json'], {
+      cwd: GUARDIAN_ROOT,
+      encoding: 'utf8',
+    })
+    assert.equal(chk.status, 0, 'head-to-head-out/ must be gitignored as a backstop')
+  })
+
+  it('refuses run / --adjudicate payloads under an in-repo --out-dir and an in-repo --triage-dir', () => {
+    withTempDir('h2h-confine-', (dir) => {
+      const manifest = join(dir, 'targets.json')
+      writeFileSync(manifest, JSON.stringify([BLACKBOX_TARGET]))
+      const inRepoOut = join(GUARDIAN_ROOT, 'head-to-head-out', 'h2h-confine-never-written')
+      const env = { PATH: '/nonexistent', OPENSCALE_API_KEY: 'canary-openscale-provider-key-0008' }
+      const deps = { env, homeDir: dir, repoRoot: GUARDIAN_ROOT }
+      for (const mode of [['--mode', 'run'], ['--mode', 'score', '--adjudicate']]) {
+        const args = parseCliArgs([...mode, '--tools', 'strix', '--targets', manifest, '--out-dir', inRepoOut])
+        assert.throws(() => runHeadToHeadCli(args, deps), /Refusing --out-dir .*--allow-in-repo-out-dir/s)
+      }
+      assert.ok(!existsSync(inRepoOut))
+
+      const triageArgs = parseCliArgs([
+        '--mode', 'score', '--adjudicate', '--tools', 'strix', '--targets', manifest,
+        '--out-dir', join(dir, 'out'), '--triage-dir', join(GUARDIAN_ROOT, '.kovo', 'h2h-triage-never-written'),
+      ])
+      assert.throws(() => runHeadToHeadCli(triageArgs, deps), TriagePathInsideRepoError)
+    })
+  })
+
+  it('forwards --repo-root and cwd to kovobench-adjudicate so the KB-1 guard ignores the launch cwd', () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'h2h-adj-cwd-')))
+    const prevCwd = process.cwd()
+    try {
+      assert.notEqual(spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: tmp }).status, 0, 'tmp must be non-git')
+      const manifest = join(tmp, 'targets.json')
+      writeFileSync(manifest, JSON.stringify([BLACKBOX_TARGET]))
+      const triageDir = join(tmp, 'triage')
+
+      const dry = runHeadToHeadCli(
+        parseCliArgs(['--targets', manifest, '--out-dir', join(tmp, 'dry'), '--adjudicate', '--triage-dir', triageDir]),
+        { env: {}, homeDir: tmp, repoRoot: GUARDIAN_ROOT },
+      )
+      const plan = JSON.parse(readFileSync(dry.dryRunPlanPath!, 'utf8')) as { adjudicationCommand: { args: string[] } }
+      const cmdArgs = plan.adjudicationCommand.args
+      assert.equal(cmdArgs[cmdArgs.indexOf('--repo-root') + 1], GUARDIAN_ROOT)
+
+      // Launch from a non-git cwd that CONTAINS the triage dir: inferring the repo from cwd would refuse it.
+      process.chdir(tmp)
+      const scored = runHeadToHeadCli(
+        parseCliArgs([
+          '--mode', 'score', '--tools', 'kovo-v9', '--targets', manifest, '--out-dir', join(tmp, 'score'),
+          '--run-id', 'h2h-adj-cwd', '--adjudicate', '--triage-dir', triageDir,
+        ]),
+        { env: {}, homeDir: tmp, repoRoot: GUARDIAN_ROOT },
+      )
+      const report = JSON.parse(readFileSync(scored.adjudicationReportPath!, 'utf8')) as AdjudicationReport
+      assert.equal(report.repoRoot, GUARDIAN_ROOT)
+      assert.equal(report.outcomes.length, 0)
+    } finally {
+      process.chdir(prevCwd)
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 })
