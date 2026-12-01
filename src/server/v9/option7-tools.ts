@@ -85,6 +85,142 @@ function outcomeSummary(fields: Readonly<Record<string, unknown>>): string {
   return JSON.stringify(fields)
 }
 
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function coerceStringRecord(value: unknown): Record<string, string> {
+  if (!isPlainRecord(value)) return {}
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof k === 'string' && k.length > 0 && v !== undefined && v !== null) out[k] = String(v)
+  }
+  return out
+}
+
+/** True when an error represents run-level termination (budget/abort/deadline) rather than a recoverable tool error. */
+export function isRunStopError(ctx: Pick<Option7ToolContext, 'deps'>, err: unknown): boolean {
+  if (err instanceof Error && err.name === 'BudgetExceededError') return true
+  const stopped = ctx.deps.signal?.aborted === true || (ctx.deps.shouldStop?.() ?? null) !== null
+  if (!stopped) return false
+  if (err instanceof Error && (err.name === 'AbortError' || err.message === 'Run duration limit reached.' || err.message === 'Run aborted.')) return true
+  return false
+}
+
+function toolErrorSummary(
+  tool: string,
+  errorCode: string,
+  message: string,
+  hint: string,
+  extra?: Readonly<Record<string, unknown>>,
+): string {
+  return outcomeSummary({ ok: false, tool, errorCode, message: message.slice(0, 260), hint, wireSent: false, ...(extra ?? {}) })
+}
+
+/** Convert any operational or malformed-input error into a structured JSON tool error for LLM self-correction. */
+export function formatToolError(ctx: Option7ToolContext, tool: string, err: unknown): string {
+  if (err instanceof PrincipalScopeDeniedError) {
+    ctx.counts.policyDenials += 1
+    ctx.notes.push(`policy denial for principal '${err.principalId}'`)
+    return toolErrorSummary(tool, 'PRINCIPAL_SCOPE_DENIED', err.message, 'Use an allowed principalId from the system prompt.', {
+      denied: 'PRINCIPAL_SCOPE_DENIED', principalId: err.principalId, allowedPrincipalIds: err.allowedPrincipalIds,
+      ...(err.policyName !== undefined ? { policyName: err.policyName } : {}),
+    })
+  }
+  if (err instanceof CausalAutoCompileError) {
+    return toolErrorSummary(tool, err.code, err.message, 'Capture a valid multi-hop or differential exchange sequence before calling verify_chain.', {
+      compiled: false, code: err.code,
+    })
+  }
+  const name = err instanceof Error ? err.name : ''
+  const msg = err instanceof Error ? err.message : String(err)
+  const code = (err as { code?: unknown } | null)?.code
+  if (name === 'BrokerDenied') {
+    const isMalformed = msg.toLowerCase().includes('malformed')
+    return toolErrorSummary(
+      tool,
+      isMalformed ? 'MALFORMED_PATH' : 'BROKER_DENIED',
+      msg,
+      isMalformed
+        ? 'Pass an approved http(s) origin and a relative path starting with / without spaces or control characters.'
+        : 'Check that origin is in approved scope, path is valid, and the request complies with run tier/policy.',
+    )
+  }
+  if (name === 'BrokerCircuitOpen') {
+    return toolErrorSummary(tool, 'BROKER_CIRCUIT_OPEN', msg, 'Origin circuit breaker is open; pause probes to this origin or pivot to another route.')
+  }
+  if (err instanceof TypeError) {
+    return toolErrorSummary(tool, 'INVALID_TOOL_ARGS', msg, 'Check required tool argument names/types and retry.')
+  }
+  if (name === 'AbortError' || typeof code === 'string' && (code.startsWith('E') || code.startsWith('UND_ERR_'))) {
+    return toolErrorSummary(tool, 'TRANSPORT_ERROR', msg, 'Transient transport or timeout error; retry with a valid target or inspect another route.')
+  }
+  return toolErrorSummary(tool, 'TOOL_EXECUTION_ERROR', msg, 'Adjust tool arguments or try an alternative verification step.')
+}
+
+function normalizeHttpOriginAndPath(
+  rawOrigin: unknown,
+  rawPath: unknown,
+): { ok: true; origin: string; rawOriginTrimmed: string; path: string } | { ok: false; errorCode: 'MALFORMED_ORIGIN' | 'MALFORMED_PATH'; message: string; hint: string } {
+  if (typeof rawOrigin !== 'string' || rawOrigin.trim().length === 0) {
+    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: 'http_send requires a non-empty origin string.', hint: 'Pass a valid http(s) origin such as http://127.0.0.1:PORT.' }
+  }
+  const originTrimmed = rawOrigin.trim()
+  if (hasControlOrSpace(originTrimmed)) {
+    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Origin contains whitespace or control characters: ${summarizeText(originTrimmed)}`, hint: 'Pass only scheme://host[:port] with no spaces or control characters.' }
+  }
+  let parsedOrigin: URL
+  try {
+    parsedOrigin = new URL(originTrimmed)
+  } catch {
+    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Origin is not a valid URL: ${summarizeText(originTrimmed)}`, hint: 'Include scheme and host, e.g. http://127.0.0.1:PORT.' }
+  }
+  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Unsupported origin protocol '${parsedOrigin.protocol}'.`, hint: 'Use an approved http:// or https:// target origin.' }
+  }
+  if (typeof rawPath !== 'string') {
+    return { ok: false, errorCode: 'MALFORMED_PATH', message: 'http_send requires path to be a string.', hint: 'Pass a relative path starting with / (e.g. /v1/orgs).' }
+  }
+  let trimmedPath = rawPath.trim()
+  if (hasControlOrSpace(trimmedPath)) {
+    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path contains whitespace or control characters: ${summarizeText(trimmedPath)}`, hint: 'URL-encode spaces and remove control characters; pass a clean relative /path.' }
+  }
+  if (trimmedPath.length === 0) {
+    trimmedPath = '/'
+  } else if (trimmedPath.startsWith('http://') || trimmedPath.startsWith('https://')) {
+    try {
+      const full = new URL(trimmedPath)
+      if (full.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) {
+        return { ok: false, errorCode: 'MALFORMED_PATH', message: `Full URL path origin '${full.origin}' does not match origin '${parsedOrigin.origin}'.`, hint: 'Put scheme+host in origin and pass only the relative /path in path.' }
+      }
+      trimmedPath = `${full.pathname}${full.search}`
+    } catch {
+      return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path URL is malformed: ${summarizeText(trimmedPath)}`, hint: 'Pass a relative path starting with / (e.g. /v1/resource).' }
+    }
+  } else if (trimmedPath.startsWith('//')) {
+    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Protocol-relative path is not allowed: ${summarizeText(trimmedPath)}`, hint: 'Pass a single-slash relative path like /v1/resource.' }
+  } else if (!trimmedPath.startsWith('/')) {
+    trimmedPath = `/${trimmedPath}`
+  }
+  try {
+    const resolved = new URL(trimmedPath, parsedOrigin.origin)
+    if (resolved.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) {
+      return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path resolved outside origin '${parsedOrigin.origin}'.`, hint: 'Pass a relative path starting with / without host overrides.' }
+    }
+    return { ok: true, origin: parsedOrigin.origin.toLowerCase(), rawOriginTrimmed: parsedOrigin.origin, path: trimmedPath }
+  } catch {
+    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path is malformed: ${summarizeText(trimmedPath)}`, hint: 'Pass a valid relative path starting with / (e.g. /v1/resource).' }
+  }
+}
+
 function redactForPreview(bodyText: string | undefined, minted: readonly string[], ctx: Option7ToolContext): string {
   let out = typeof bodyText === 'string' ? bodyText.slice(0, BODY_PREVIEW_CHARS) : ''
   for (const capabilityId of minted) {
@@ -94,20 +230,27 @@ function redactForPreview(bodyText: string | undefined, minted: readonly string[
   return out
 }
 
-/** Dispatch one structured investigator action to its executor. */
+/** Dispatch one structured investigator action to its executor under a fail-safe structured error boundary. */
 export async function executeInvestigatorAction(
   ctx: Option7ToolContext,
   branchId: string,
   asset: CrownJewelAsset,
   action: InvestigatorAction,
 ): Promise<string> {
-  switch (action.tool) {
-    case 'http_send': return executeHttpSend(ctx, branchId, asset, action)
-    case 'race_burst': return executeRaceBurst(ctx, branchId, asset, action)
-    case 'fork_branch': return executeForkBranch(ctx, branchId, asset, action)
-    case 'verify_chain': return executeVerifyChain(ctx, branchId, asset, action)
-    case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
-    default: return outcomeSummary({ error: `unknown tool '${String((action as { tool: string }).tool)}'` })
+  const tool = isPlainRecord(action) && typeof action.tool === 'string' ? action.tool : 'unknown'
+  try {
+    switch (action.tool) {
+      case 'http_send': return await executeHttpSend(ctx, branchId, asset, action)
+      case 'race_burst': return await executeRaceBurst(ctx, branchId, asset, action)
+      case 'fork_branch': return await executeForkBranch(ctx, branchId, asset, action)
+      case 'verify_chain': return await executeVerifyChain(ctx, branchId, asset, action)
+      case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
+      default: return toolErrorSummary(tool, 'UNKNOWN_TOOL', `unknown tool '${tool}'`, 'Use one of: http_send, race_burst, fork_branch, verify_chain, complete.')
+    }
+  } catch (err) {
+    if (isRunStopError(ctx, err)) throw err
+    ctx.notes.push(`tool '${tool}' error on ${asset.assetId}: ${(err instanceof Error ? err.message : String(err)).slice(0, 180)}`)
+    return formatToolError(ctx, tool, err)
   }
 }
 
@@ -119,10 +262,14 @@ async function executeHttpSend(
 ): Promise<string> {
   void branchId
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
-  if (principalId.length === 0) return outcomeSummary({ error: 'http_send requires a non-empty principalId' })
-  const origin = action.origin.trim().toLowerCase()
-  const method = (action.method ?? 'GET').trim().toUpperCase()
-  const pathTemplate = normalizePathTemplate(action.path)
+  if (principalId.length === 0) {
+    return toolErrorSummary('http_send', 'MISSING_PRINCIPAL', 'http_send requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
+  }
+  const normalized = normalizeHttpOriginAndPath(action.origin, action.path)
+  if (!normalized.ok) return toolErrorSummary('http_send', normalized.errorCode, normalized.message, normalized.hint)
+  const { origin, rawOriginTrimmed, path } = normalized
+  const method = (typeof action.method === 'string' ? action.method : 'GET').trim().toUpperCase() || 'GET'
+  const pathTemplate = normalizePathTemplate(path)
   const routeKey = `${origin} ${method} ${pathTemplate}`
   try {
     assertPrincipalAllowed(principalId, ctx.principalPolicy(), { origin, routeKey })
@@ -131,7 +278,8 @@ async function executeHttpSend(
       ctx.counts.policyDenials += 1
       ctx.notes.push(`policy denial for principal '${err.principalId}' at ${origin}${pathTemplate}`)
       return outcomeSummary({
-        denied: 'PRINCIPAL_SCOPE_DENIED', principalId: err.principalId, allowedPrincipalIds: err.allowedPrincipalIds,
+        ok: false, errorCode: 'PRINCIPAL_SCOPE_DENIED', denied: 'PRINCIPAL_SCOPE_DENIED',
+        principalId: err.principalId, allowedPrincipalIds: err.allowedPrincipalIds,
         ...(err.policyName !== undefined ? { policyName: err.policyName } : {}), origin, method, pathTemplate, wireSent: false,
       })
     }
@@ -139,7 +287,7 @@ async function executeHttpSend(
   }
   const capabilityId = typeof action.capabilityId === 'string' && action.capabilityId.trim().length > 0 ? action.capabilityId.trim() : undefined
   if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
-    return outcomeSummary({ error: `unknown capabilityId '${capabilityId}'` })
+    return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   }
   const credentialKey = capabilityId !== undefined ? `cap:${capabilityId}` : principalId
   const negation = ctx.grid.negativeCache.checkNegativeCache(
@@ -153,15 +301,17 @@ async function executeHttpSend(
       origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
     })
   }
-  const headers = { ...(action.headers ?? {}), ...ctx.capabilityHeaders(capabilityId) }
+  const headers = { ...coerceStringRecord(action.headers), ...ctx.capabilityHeaders(capabilityId) }
+  const query = isPlainRecord(action.query) ? coerceStringRecord(action.query) : undefined
+  const body = typeof action.body === 'string' ? action.body : undefined
   const response = await ctx.deps.transport({
-    origin: action.origin.trim(), method, path: action.path, headers, query: action.query,
-    ...(action.body !== undefined ? { body: action.body } : {}), principalId,
+    origin: rawOriginTrimmed, method, path, headers, ...(query ? { query } : {}),
+    ...(body !== undefined ? { body } : {}), principalId,
     ...(capabilityId !== undefined ? { capabilityId } : {}),
   })
   const exchangeId = ctx.recordExchange({
-    origin, method, path: action.path, status: response.status, headers: { ...headers },
-    ...(action.body !== undefined ? { body: action.body } : {}), principalId,
+    origin, method, path, status: response.status, headers: { ...headers },
+    ...(body !== undefined ? { body } : {}), principalId,
     ...(capabilityId !== undefined ? { consumedCapabilities: [`cap:${capabilityId}`] } : {}),
   })
   if (!ctx.grid.getRoute(routeKey)) {
@@ -186,12 +336,17 @@ async function executeHttpSend(
     const capability = ctx.grid.getCapability(mintedId)
     const vaultRecord = ctx.vault.get(mintedId)
     if (!capability || !vaultRecord) continue
-    const sendFn = ctx.brokerSendFn(asset, principalId, mintedId)
-    const unlocks = await probeNewCapabilityAgainstGrid(
-      ctx.grid, { kind: 'capability', capability, transportValue: vaultRecord.value }, sendFn, AUTO_PROBE_OPTIONS,
-    )
-    ctx.publishUnlocks(asset, mintedId, principalId, unlocks)
-    unlockCount += unlocks.length
+    try {
+      const sendFn = ctx.brokerSendFn(asset, principalId, mintedId)
+      const unlocks = await probeNewCapabilityAgainstGrid(
+        ctx.grid, { kind: 'capability', capability, transportValue: vaultRecord.value }, sendFn, AUTO_PROBE_OPTIONS,
+      )
+      ctx.publishUnlocks(asset, mintedId, principalId, unlocks)
+      unlockCount += unlocks.length
+    } catch (err) {
+      if (isRunStopError(ctx, err)) throw err
+      ctx.notes.push(`capability matrix probe failed for '${mintedId}': ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`)
+    }
   }
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,
@@ -208,15 +363,24 @@ async function executeRaceBurst(
   action: Extract<InvestigatorAction, { tool: 'race_burst' }>,
 ): Promise<string> {
   const principalId = typeof action.principalId === 'string' ? action.principalId.trim() : ''
-  if (principalId.length === 0) return outcomeSummary({ error: 'race_burst requires a non-empty principalId' })
+  if (principalId.length === 0) {
+    return toolErrorSummary('race_burst', 'MISSING_PRINCIPAL', 'race_burst requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
+  }
+  const rawUrl = typeof action.url === 'string' ? action.url.trim() : ''
+  if (rawUrl.length === 0 || hasControlOrSpace(rawUrl)) {
+    return toolErrorSummary('race_burst', 'MALFORMED_PATH', `race_burst url is empty or contains whitespace/control characters: ${summarizeText(rawUrl)}`, 'Pass a valid http(s) URL without whitespace or control characters.')
+  }
   let target: URL
   try {
-    target = new URL(action.url)
+    target = new URL(rawUrl)
   } catch {
-    return outcomeSummary({ error: `race_burst url is not parseable: ${summarizeText(action.url)}` })
+    return toolErrorSummary('race_burst', 'MALFORMED_PATH', `race_burst url is not parseable: ${summarizeText(rawUrl)}`, 'Pass a full http(s) URL such as http://127.0.0.1:PORT/v1/resource.')
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    return toolErrorSummary('race_burst', 'MALFORMED_ORIGIN', `race_burst unsupported protocol '${target.protocol}'`, 'Use an approved http:// or https:// target URL.')
   }
   const origin = target.origin.toLowerCase()
-  const method = (action.method ?? 'POST').trim().toUpperCase()
+  const method = (typeof action.method === 'string' ? action.method : 'POST').trim().toUpperCase() || 'POST'
   const pathTemplate = normalizePathTemplate(target.pathname)
   const resourceId = `race:${origin} ${method} ${pathTemplate}`
   try {
@@ -224,24 +388,24 @@ async function executeRaceBurst(
   } catch (err) {
     if (err instanceof PrincipalScopeDeniedError) {
       ctx.counts.policyDenials += 1
-      return outcomeSummary({ denied: 'PRINCIPAL_SCOPE_DENIED', principalId: err.principalId, wireSent: false })
+      return outcomeSummary({ ok: false, errorCode: 'PRINCIPAL_SCOPE_DENIED', denied: 'PRINCIPAL_SCOPE_DENIED', principalId: err.principalId, wireSent: false })
     }
     throw err
   }
   const lease = ctx.ledger.acquireResourceLease(branchId, resourceId, { ttlMs: LEASE_TTL_MS, nowMs: ctx.now() })
   if (!lease.acquired) {
     return outcomeSummary({
-      denied: 'RESOURCE_LEASE_HELD', resourceId, ...(lease.holderInvestigatorId !== null ? { holder: lease.holderInvestigatorId } : {}),
-      reason: lease.reason,
+      ok: false, errorCode: 'RESOURCE_LEASE_HELD', denied: 'RESOURCE_LEASE_HELD', resourceId,
+      ...(lease.holderInvestigatorId !== null ? { holder: lease.holderInvestigatorId } : {}), reason: lease.reason,
     })
   }
   ctx.ledger.registerResource({ investigatorId: branchId, resourceType: 'race_burst_target', resourceId, origin, createdAt: ctx.now() })
   try {
-    const body = action.duplicateKeyEntries !== undefined ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : action.body
+    const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
     const requestedCount = action.count ?? ctx.deps.raceBurstCount ?? 4
     const count = Math.min(20, Math.max(2, Math.floor(Number.isFinite(requestedCount) ? requestedCount : 4)))
     const result = await executeSynchronizedRaceBurst(
-      { url: action.url, method, headers: { ...(action.headers ?? {}) }, ...(body !== undefined ? { body } : {}) },
+      { url: rawUrl, method, headers: coerceStringRecord(action.headers), ...(body !== undefined ? { body } : {}) },
       { count, timeoutMs: ctx.deps.raceTimeoutMs ?? 4000, expectSingleSuccess: MUTATING_METHODS.has(method) },
     )
     ctx.counts.raceBurstsExecuted += 1
@@ -249,7 +413,7 @@ async function executeRaceBurst(
       ctx.bus.publish({
         kind: 'race_anomaly', assetId: asset.assetId, origin, method, pathTemplate,
         successCount: result.successCount, totalSockets: result.count,
-        duplicateKeyUsed: action.duplicateKeyEntries !== undefined,
+        duplicateKeyUsed: Array.isArray(action.duplicateKeyEntries),
       })
     }
     if (result.successCount >= 2 && MUTATING_METHODS.has(method)) {
@@ -273,9 +437,11 @@ async function executeForkBranch(
   action: Extract<InvestigatorAction, { tool: 'fork_branch' }>,
 ): Promise<string> {
   const reason = typeof action.reason === 'string' ? action.reason.trim() : ''
-  if (reason.length === 0) return outcomeSummary({ error: 'fork_branch requires a non-empty reason' })
-  const fork = ctx.forks.forkBranch(branchId, { reason, directive: action.directive ?? '' })
-  if (!fork.ok) return outcomeSummary({ forked: false, code: fork.code, message: fork.message })
+  if (reason.length === 0) {
+    return toolErrorSummary('fork_branch', 'INVALID_TOOL_ARGS', 'fork_branch requires a non-empty reason', 'Provide a brief reason string describing the hypothesis for this branch.')
+  }
+  const fork = ctx.forks.forkBranch(branchId, { reason, directive: typeof action.directive === 'string' ? action.directive : '' })
+  if (!fork.ok) return outcomeSummary({ ok: false, errorCode: fork.code, forked: false, code: fork.code, message: fork.message })
   const child = fork.branch
   ctx.counts.forksCreated += 1
   let identityOk = false
@@ -294,11 +460,22 @@ async function executeForkBranch(
     }),
   })
   const confirmedBefore = ctx.confirmed.length
-  await ctx.runBranchLoop(child.branchId, asset, Math.min(ctx.maxTurns(), 6))
+  let branchError: string | undefined
+  try {
+    await ctx.runBranchLoop(child.branchId, asset, Math.min(ctx.maxTurns(), 6))
+  } catch (err) {
+    if (isRunStopError(ctx, err)) {
+      ctx.forks.pruneBranch(child.branchId, 'run stopped during child branch')
+      throw err
+    }
+    branchError = (err instanceof Error ? err.message : String(err)).slice(0, 200)
+    ctx.notes.push(`child branch '${child.branchId}' isolated error: ${branchError}`)
+  }
   const producedFinding = ctx.confirmed.length > confirmedBefore
   if (producedFinding) ctx.forks.completeBranch(child.branchId, 'fork produced a confirmed finding')
-  else ctx.forks.pruneBranch(child.branchId, 'dead end: no confirmed finding on this branch')
+  else ctx.forks.pruneBranch(child.branchId, branchError ? `branch error: ${branchError}` : 'dead end: no confirmed finding on this branch')
   return outcomeSummary({
+    ...(branchError ? { ok: false, errorCode: 'BRANCH_ERROR', message: branchError } : {}),
     forked: true, childBranchId: child.branchId, depth: child.depth, prefixCachePreserved: identityOk,
     pruned: !producedFinding,
   })
@@ -322,8 +499,12 @@ async function executeVerifyChain(
   asset: CrownJewelAsset,
   action: Extract<InvestigatorAction, { tool: 'verify_chain' }>,
 ): Promise<string> {
-  if (ctx.exchanges.length === 0) return outcomeSummary({ error: 'verify_chain: no recorded exchanges to compile yet' })
-  if (asset.invariants.length === 0) return outcomeSummary({ error: 'verify_chain: asset has no falsifiable invariants' })
+  if (ctx.exchanges.length === 0) {
+    return toolErrorSummary('verify_chain', 'NO_RECORDED_EXCHANGES', 'verify_chain: no recorded exchanges to compile yet', 'Send HTTP probes via http_send before calling verify_chain.')
+  }
+  if (asset.invariants.length === 0) {
+    return toolErrorSummary('verify_chain', 'NO_INVARIANTS', 'verify_chain: asset has no falsifiable invariants', 'Complete this asset or switch to an asset with security invariants.')
+  }
   const input: CausalChainCompileInput = {
     brokerExchanges: [...ctx.exchanges], capabilityNodes: [...ctx.capabilityNodes],
     ...(typeof action.terminalExchangeId === 'string' && action.terminalExchangeId.length > 0 ? { terminalExchangeId: action.terminalExchangeId } : {}),
@@ -335,7 +516,10 @@ async function executeVerifyChain(
     draft = compileDraft(input, options)
   } catch (err) {
     if (err instanceof CausalAutoCompileError) {
-      return outcomeSummary({ compiled: false, code: err.code, message: err.message })
+      return outcomeSummary({
+        ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message,
+        hint: 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.',
+      })
     }
     throw err
   }

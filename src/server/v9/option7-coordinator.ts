@@ -39,28 +39,18 @@ import { ResourceIsolationLedger } from './resource-isolation.ts'
 import type {
   AuthXRayState, GridCapabilityTransport, MintedCapabilityKind, Option7ToolContext, Option7ToolCounts,
 } from './option7-tools.ts'
-import { executeInvestigatorAction } from './option7-tools.ts'
+import { executeInvestigatorAction, isRunStopError } from './option7-tools.ts'
 
 
 export interface EngineHttpRequest {
-  readonly origin: string
-  readonly method: string
-  readonly path: string
-  readonly headers: Readonly<Record<string, string>>
-  readonly query?: Readonly<Record<string, string>>
-  readonly body?: string
-  readonly principalId?: string
-  readonly capabilityId?: string
+  readonly origin: string; readonly method: string; readonly path: string
+  readonly headers: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
+  readonly body?: string; readonly principalId?: string; readonly capabilityId?: string
 }
 
 export interface EngineHttpResponse {
-  readonly status: number
-  readonly exchangeId: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly bodyText?: string
-  readonly stateMutated?: boolean
-  readonly crossTenantData?: boolean
-  readonly durationMs?: number
+  readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>
+  readonly bodyText?: string; readonly stateMutated?: boolean; readonly crossTenantData?: boolean; readonly durationMs?: number
 }
 
 export type Option7HttpTransport = (req: EngineHttpRequest) => Promise<EngineHttpResponse>
@@ -73,48 +63,32 @@ export type InvestigatorAction =
   | { readonly tool: 'complete'; readonly callId?: string; readonly summary?: string }
 
 interface HttpSendArgs {
-  readonly principalId: string
-  readonly origin: string
-  readonly method: string
-  readonly path: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly query?: Readonly<Record<string, string>>
-  readonly body?: string
-  readonly capabilityId?: string
+  readonly principalId: string; readonly origin: string; readonly method: string; readonly path: string
+  readonly headers?: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
+  readonly body?: string; readonly capabilityId?: string
 }
 
 interface RaceBurstArgs {
-  readonly principalId: string
-  readonly url: string
-  readonly method?: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly body?: string
-  readonly count?: number
-  readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>
+  readonly principalId: string; readonly url: string; readonly method?: string
+  readonly headers?: Readonly<Record<string, string>>; readonly body?: string
+  readonly count?: number; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>
 }
 
 export interface Option7TurnRequest {
-  readonly asset: CrownJewelAsset
-  readonly branchId: string
-  readonly turn: number
-  readonly messages: readonly ContextMessage[]
-  readonly toolNames: readonly string[]
+  readonly asset: CrownJewelAsset; readonly branchId: string; readonly turn: number
+  readonly messages: readonly ContextMessage[]; readonly toolNames: readonly string[]
 }
 
 export type Option7TurnDriver = (request: Option7TurnRequest) => Promise<readonly InvestigatorAction[]>
 
 export interface Option7VerifyRequest {
-  readonly draft: CompiledReplayDraft
-  readonly asset: CrownJewelAsset
-  readonly invariant: SecurityInvariant
+  readonly draft: CompiledReplayDraft; readonly asset: CrownJewelAsset; readonly invariant: SecurityInvariant
   /** Capability-stripped re-send seam for differential control replays. */
   readonly replay: Option7HttpTransport
 }
 
 export interface Option7VerifyVerdict {
-  readonly verified: boolean
-  readonly reason: string
-  readonly evidence?: Readonly<Record<string, string | number | boolean>>
+  readonly verified: boolean; readonly reason: string; readonly evidence?: Readonly<Record<string, string | number | boolean>>
 }
 
 export type Option7Verifier = (request: Option7VerifyRequest) => Promise<Option7VerifyVerdict>
@@ -124,9 +98,7 @@ export interface Option7ModelClient {
 }
 
 export interface Option7BrowserLaunch {
-  readonly allowedOrigins: readonly string[]
-  readonly entryUrls: readonly string[]
-  readonly extraHTTPHeaders?: Readonly<Record<string, string>>
+  readonly allowedOrigins: readonly string[]; readonly entryUrls: readonly string[]; readonly extraHTTPHeaders?: Readonly<Record<string, string>>
 }
 
 export interface Option7EngineDeps {
@@ -282,9 +254,22 @@ class Option7Engine implements Option7ToolContext {
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
       })
+      let assetsSucceeded = 0
+      const assetErrors: Array<{ assetId: string; error: unknown }> = []
       for (const asset of assets) {
         if (this.checkStopReason() !== null) break
-        await this.runAssetOwner(asset)
+        try {
+          await this.runAssetOwner(asset)
+          assetsSucceeded += 1
+        } catch (err) {
+          if (isRunStopError(this, err)) break
+          const msg = (err instanceof Error ? err.message : String(err)).slice(0, 220)
+          this.notes.push(`asset '${asset.assetId}' isolated error: ${msg}`)
+          assetErrors.push({ assetId: asset.assetId, error: err })
+        }
+      }
+      if (assetsSucceeded === 0 && this.counts.turnsExecuted === 0 && assetErrors.length > 0 && this.checkStopReason() === null) {
+        throw assetErrors[0]!.error
       }
       return this.buildResult(assets, browserSnapshot)
     } finally {
@@ -369,7 +354,12 @@ class Option7Engine implements Option7ToolContext {
       content: `Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.`,
     }
     const root = this.forks.createRootBranch(asset.assetId, [{ role: 'system', content: systemPrompt }, kickoff])
-    await this.runBranchLoop(root.branchId, asset, this.maxTurns())
+    try {
+      await this.runBranchLoop(root.branchId, asset, this.maxTurns())
+    } finally {
+      const cur = this.forks.getBranch(root.branchId)
+      if (cur && cur.status === 'active') this.forks.pruneBranch(root.branchId, 'asset owner loop ended')
+    }
   }
 
   async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
@@ -492,18 +482,24 @@ class Option7Engine implements Option7ToolContext {
   brokerSendFn(asset: CrownJewelAsset, principalId: string | undefined, capabilityId: string): import('./capability-matrix-prober.ts').BrokerSendFn {
     return async probeReq => {
       const headers = { ...probeReq.headers, ...this.capabilityHeaders(capabilityId) }
-      const response = await this.deps.transport({
-        origin: probeReq.origin, method: probeReq.method, path: probeReq.path, headers,
-        query: probeReq.query, ...(principalId !== undefined ? { principalId } : {}), capabilityId,
-      })
-      this.recordExchange({
-        origin: probeReq.origin, method: probeReq.method, path: probeReq.path, status: response.status,
-        headers: { ...headers }, principalId, consumedCapabilities: [`cap:${capabilityId}`],
-      })
-      return {
-        status: response.status, exchangeId: response.exchangeId,
-        ...(response.stateMutated === true ? { stateMutated: true } : {}),
-        ...(response.crossTenantData === true ? { crossTenantData: true } : {}),
+      try {
+        const response = await this.deps.transport({
+          origin: probeReq.origin, method: probeReq.method, path: probeReq.path, headers,
+          query: probeReq.query, ...(principalId !== undefined ? { principalId } : {}), capabilityId,
+        })
+        this.recordExchange({
+          origin: probeReq.origin, method: probeReq.method, path: probeReq.path, status: response.status,
+          headers: { ...headers }, principalId, consumedCapabilities: [`cap:${capabilityId}`],
+        })
+        return {
+          status: response.status, exchangeId: response.exchangeId,
+          ...(response.stateMutated === true ? { stateMutated: true } : {}),
+          ...(response.crossTenantData === true ? { crossTenantData: true } : {}),
+        }
+      } catch (err) {
+        if (isRunStopError(this, err)) throw err
+        this.notes.push(`matrix probe skipped on ${asset.assetId} ${probeReq.method} ${probeReq.path}: ${(err instanceof Error ? err.message : String(err)).slice(0, 140)}`)
+        return { status: 0, exchangeId: '' }
       }
     }
   }

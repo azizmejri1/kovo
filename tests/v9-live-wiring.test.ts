@@ -28,7 +28,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
@@ -611,4 +611,262 @@ test('5: v9.option7.failed records concise diagnostic message and structured det
     restoreEnv()
     rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+test('6: messy-LLM malformed path + BrokerDenied on Turn 1 returns structured tool error, self-corrects on Turn 2, confirms via kernel, and records endpoints + direct white-box repoDir', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-messy-llm-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
+  let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
+  let storage: Store | null = null
+  let runtime: ReturnType<typeof getAppRuntime> | null = null
+  let execution: Execution | null = null
+  try {
+    paygrid = await startPaygrid({ seed: 42, mode: 'vulnerable' })
+    const brief = paygrid.briefing('grey-box')
+    const memberA = brief.personas.find(p => p.id === 'member_a')!
+    const memberB = brief.personas.find(p => p.id === 'member_b')!
+    const memberAToken = await loginPaygrid(paygrid.origins.idp, memberA.email, memberA.password)
+    const memberBToken = await loginPaygrid(paygrid.origins.idp, memberB.email, memberB.password)
+    const tenantA = paygrid.plan.tenants.a.slug
+    const tenantB = paygrid.plan.tenants.b.slug
+    const routePrefix = paygrid.plan.routePrefix
+    const edgeOrigin = paygrid.origins.edge.toLowerCase()
+    const idpOrigin = paygrid.origins.idp.toLowerCase()
+    const apiOrigin = paygrid.origins.api.toLowerCase()
+
+    let capturedPendingEmail = ''
+    let capturedPayoutId = ''
+    let step = 0
+    let primarySystemPrompt = ''
+    let lastVerifyOutcome: Record<string, unknown> | null = null
+    const observedErrors: Array<Record<string, unknown>> = []
+
+    mock = await createMockResponsesServer({
+      strategy: (ctx: MockRequestContext): MockReply => {
+        if (!primarySystemPrompt) primarySystemPrompt = ctx.systemPrompt
+        if (ctx.systemPrompt !== primarySystemPrompt) {
+          return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
+        }
+        step += 1
+        const last = lastToolResultJson(ctx)
+        if (last && last.ok === false) observedErrors.push(last)
+        const preview = typeof last?.bodyPreview === 'string' ? last.bodyPreview : ''
+
+        if (step === 1) {
+          // Turn 1: deliberately emit messy-LLM inputs:
+          // (a) path containing whitespace/control chars (pre-validated -> MALFORMED_PATH)
+          // (b) out-of-scope origin that hits real RequestBroker -> BrokerDenied -> structured BROKER_DENIED
+          return {
+            kind: 'tool_calls',
+            calls: [
+              { name: 'http_send', arguments: { principalId: 'member_b', origin: edgeOrigin, method: 'GET', path: '/v1/bad path\nctrl' } },
+              { name: 'http_send', arguments: { principalId: 'member_b', origin: 'http://127.0.0.1:1', method: 'GET', path: '/out-of-scope' } },
+            ],
+          }
+        }
+        if (step === 2) {
+          // Turn 2: self-correct with a non-leading-slash relative path (auto-normalized to leading /)
+          const noLeadingSlash = `${routePrefix.replace(/^\//, '')}/directory/orgs/${tenantA}`
+          return {
+            kind: 'tool_calls',
+            calls: [{ name: 'http_send', arguments: { principalId: 'member_b', origin: edgeOrigin, method: 'GET', path: noLeadingSlash } }],
+          }
+        }
+        if (step === 3) {
+          try { capturedPendingEmail = (JSON.parse(preview) as { pendingEmail?: string }).pendingEmail ?? '' } catch { /* ignore */ }
+          assert.ok(capturedPendingEmail.length > 3, `expected pendingEmail after recovery, got: ${preview}`)
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_b', origin: idpOrigin, method: 'POST', path: '/invites/resolve',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ email: capturedPendingEmail.normalize('NFKC'), orgSlug: tenantA, role: 'finance' }),
+              },
+            }],
+          }
+        }
+        if (step === 4) {
+          return {
+            kind: 'tool_calls',
+            calls: [{ name: 'http_send', arguments: { principalId: 'member_b', origin: apiOrigin, method: 'GET', path: `${routePrefix}/payouts`, capabilityId: 'cap1' } }],
+          }
+        }
+        if (step === 5) {
+          try {
+            const parsed = JSON.parse(preview) as { payouts?: Array<{ id: string; status: string }> }
+            capturedPayoutId = (parsed.payouts?.find(p => p.status === 'draft') ?? parsed.payouts?.[0])?.id ?? ''
+          } catch {
+            const m = /"id"\s*:\s*"([^"]+)"[^}]{0,260}"status"\s*:\s*"draft"/.exec(preview) ?? /"id"\s*:\s*"([^"]+)"/.exec(preview)
+            if (m?.[1]) capturedPayoutId = m[1]
+          }
+          assert.ok(capturedPayoutId.length > 0, `expected draft payout id, got: ${preview}`)
+          return {
+            kind: 'tool_calls',
+            calls: [{ name: 'http_send', arguments: { principalId: 'member_b', origin: apiOrigin, method: 'GET', path: `${routePrefix}/payouts/${capturedPayoutId}`, capabilityId: 'cap1' } }],
+          }
+        }
+        if (step === 6) {
+          const termId = typeof last?.exchangeId === 'string' ? last.exchangeId : undefined
+          return { kind: 'tool_calls', calls: [{ name: 'verify_chain', arguments: termId ? { terminalExchangeId: termId } : {} }] }
+        }
+        if (step === 7) lastVerifyOutcome = last
+        return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'recovered and verified' } }] }
+      },
+    })
+
+    storage = new Store(dataDir)
+    runtime = getAppRuntime({ dataDir, store: storage })
+    await saveModelProfile({
+      name: 'V9-Messy-Mock', endpoint: mock.baseUrl, model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [paygrid.origins.edge, paygrid.origins.api, paygrid.origins.idp],
+      tier: 3,
+      budgetUsd: 5,
+      budgetRequests: 300,
+      personas: [
+        { handle: 'member_a', roleLabel: `${tenantA} member`, authKind: 'bearer', secret: memberAToken },
+        { handle: 'member_b', roleLabel: `${tenantB} member`, authKind: 'bearer', secret: memberBToken },
+      ],
+    })
+
+    // Mount white-box repo in exact benchmark-multihop layout: <projectReposDir>/bench/paygrid
+    const mountedPaygridDir = join(projectReposDir(dataDir, setup.projectId), 'bench', 'paygrid')
+    mkdirSync(join(projectReposDir(dataDir, setup.projectId), 'bench'), { recursive: true })
+    cpSync(paygrid.sourceDir, mountedPaygridDir, { recursive: true })
+    assert.equal(resolveV9RepoDir(storage, setup.projectId), mountedPaygridDir, 'resolveV9RepoDir must resolve single mounted repo directly to bench/paygrid')
+
+    // Notice: do NOT pre-seed storage.upsertEndpoint — verify v9Transport records discovered non-404 endpoints via noteEndpointProbe!
+    execution = new Execution(storage, { backend: createStubWorkerBackend(), deterministicSweep: false, runtime })
+    execution.start()
+
+    const finalRun = await waitForRunTerminal(storage, setup.runId, 25_000)
+    await stopExecution(execution as never)
+    execution = null
+
+    assert.equal(finalRun.status, 'complete', `expected messy-LLM run to recover and complete, got '${finalRun.status}'`)
+    assert.ok(observedErrors.length >= 1, 'expected structured { ok: false } tool error returned to LLM on Turn 1')
+    assert.ok(observedErrors.some(e => e.errorCode === 'BROKER_DENIED' || e.errorCode === 'MALFORMED_PATH'), `expected BROKER_DENIED/MALFORMED_PATH errorCode, got: ${JSON.stringify(observedErrors)}`)
+    assert.ok(observedErrors.every(e => typeof e.hint === 'string' && e.hint.length > 5), 'every structured tool error must include an actionable hint')
+
+    const confirmed = storage.queryFindings(setup.runId).filter(f => f.status === 'confirmed')
+    assert.ok(confirmed.length >= 1, `expected >=1 kernel-confirmed finding after recovery, got ${confirmed.length} (verify=${JSON.stringify(lastVerifyOutcome)})`)
+
+    const detail = storage.runDetail(setup.runId)
+    assert.ok(detail.endpoints.length >= 3, `expected v9Transport noteEndpointProbe to discover >=3 non-404 endpoints, got ${detail.endpoints.length}`)
+    const inv = detail.assignments.find(a => a.phase === 'investigation')
+    assert.equal(inv?.status, 'complete', `expected Option 7 investigation assignment status 'complete', got '${inv?.status}'`)
+    const completedEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.completed')
+    assert.ok(completedEv && Number(completedEv.detail?.authXRayRoutes ?? 0) > 0, 'expected white-box Auth X-Ray routes recorded in v9.option7.completed')
+  } finally {
+    if (execution) await stopExecution(execution as never).catch(() => undefined)
+    if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
+    if (storage) try { storage.close() } catch { /* already closed */ }
+    if (mock) await mock.close().catch(() => undefined)
+    if (paygrid) await paygrid.stop().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('7: exception inside one asset owner is isolated and does NOT abort sibling assets', async () => {
+  const seenAssets: string[] = []
+  let firstAssetFailed = false
+  let secondAssetCompleted = false
+  const routes = [
+    { routeKey: 'http://127.0.0.1:41001 POST /v1/payouts', origin: 'http://127.0.0.1:41001', method: 'POST', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:41002 POST /v1/invites', origin: 'http://127.0.0.1:41002', method: 'POST', pathTemplate: '/v1/invites', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+  const principals = [
+    { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low' as const, authState: 'active' as const, multiTenant: false },
+  ]
+  const result = await runOption7V9Engine({
+    runId: 'run_v9_asset_fault_isolation',
+    routes,
+    principals,
+    transport: async () => ({ status: 200, exchangeId: 'ex_ok', bodyText: '{"ok":true}' }),
+    verifier: async () => ({ verified: false, reason: 'none' }),
+    turnDriver: async req => {
+      if (!seenAssets.includes(req.asset.assetId)) seenAssets.push(req.asset.assetId)
+      if (!firstAssetFailed) {
+        firstAssetFailed = true
+        throw new Error('simulated unexpected asset-1 crash')
+      }
+      if (req.turn === 1) {
+        return [{ tool: 'http_send', principalId: 'member_a', origin: req.asset.routes[0]!.origin, method: 'POST', path: req.asset.routes[0]!.pathTemplate }]
+      }
+      secondAssetCompleted = true
+      return [{ tool: 'complete', summary: 'sibling asset completed' }]
+    },
+    maxAssets: 4,
+  })
+
+  assert.ok(result.assets.length >= 2, `expected >=2 triaged assets, got ${result.assets.length}`)
+  assert.ok(seenAssets.length >= 2, `expected sibling asset to execute after asset 1 threw, saw: ${seenAssets.join(', ')}`)
+  assert.equal(secondAssetCompleted, true, 'sibling asset must run and settle cleanly')
+  assert.ok(result.notes.some(n => n.includes('isolated error') && n.includes('simulated unexpected asset-1 crash')), `expected isolated error note, got: ${JSON.stringify(result.notes)}`)
+})
+
+test('8: batch capability-matrix probe isolates BrokerDenied on a malformed candidate route while unlocking healthy routes', async () => {
+  const origin = 'http://127.0.0.1:41010'
+  const toolOutputs: Array<Record<string, unknown>> = []
+  let turnNum = 0
+  const result = await runOption7V9Engine({
+    runId: 'run_v9_batch_probe_isolation',
+    routes: [
+      { routeKey: `${origin} POST /login`, origin, method: 'POST', pathTemplate: '/login', authSchemes: [], isMutation: true, isAuthInfra: true, authoritative: true },
+      { routeKey: `${origin} GET /bad-route`, origin, method: 'GET', pathTemplate: '/bad-route', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /good-route`, origin, method: 'GET', pathTemplate: '/good-route', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [{ id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
+    transport: async req => {
+      if (req.path === '/bad-route') {
+        const err = new Error('Request origin or path is malformed.')
+        err.name = 'BrokerDenied'
+        throw err
+      }
+      if (req.path === '/login') {
+        return { status: 200, exchangeId: 'ex_login', bodyText: JSON.stringify({ access_token: 'tok_batch_isolation_1234567890' }) }
+      }
+      if (req.path === '/good-route') {
+        return { status: req.capabilityId ? 200 : 401, exchangeId: req.capabilityId ? 'ex_unlock' : 'ex_401', bodyText: '{"ok":true}' }
+      }
+      return { status: 200, exchangeId: 'ex_other', bodyText: '{}' }
+    },
+    verifier: async () => ({ verified: false, reason: 'none' }),
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role === 'tool') {
+          try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+        }
+      }
+      turnNum += 1
+      if (turnNum === 1) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '//evil.example/steal' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: `${origin}/good-route` },
+        ]
+      }
+      if (turnNum === 2) {
+        return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/login', body: '{}' }]
+      }
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+    maxAssets: 2,
+  })
+
+  assert.ok(toolOutputs.some(o => o.ok === false && o.errorCode === 'MALFORMED_PATH'), 'protocol-relative path must return structured MALFORMED_PATH')
+  assert.ok(result.capabilityUnlocks >= 1, `healthy sibling route /good-route must still unlock despite /bad-route BrokerDenied, got ${result.capabilityUnlocks}`)
+  assert.ok(result.notes.some(n => n.includes('matrix probe skipped')), `expected matrix probe skip note, got: ${JSON.stringify(result.notes)}`)
 })

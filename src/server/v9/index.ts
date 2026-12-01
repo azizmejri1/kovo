@@ -150,6 +150,9 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           probes: m?.probesSent ?? 0, negCacheHits: result.negativeCacheHits, negativeCacheHits: result.negativeCacheHits,
           confirmedCount, confirmedFindings: result.confirmedFindings.length,
           costUsd, tokens: m?.tokens ?? 0, elapsedMs, terminationReason: m?.terminationReason ?? 'completed',
+          turnsExecuted: result.turnsExecuted, repoDirResolved: Boolean(seam.v9RepoDir),
+          authXRayRoutes: result.authXRaySummary?.totalRoutes ?? 0,
+          authXRayAsymmetries: result.authXRaySummary?.asymmetryCount ?? 0,
           prefixCachePreservedCount: result.prefixCachePreservedCount, capabilityUnlocks: result.capabilityUnlocks,
           raceBurstsExecuted: result.raceBurstsExecuted, autoCompiledDrafts: result.autoCompiledDrafts,
           policyDenials: result.policyDenials,
@@ -174,6 +177,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           costUsd: Math.round((m?.costUsd ?? 0) * 1_000_000) / 1_000_000,
           tokens: m?.tokens ?? 0,
           confirmedCount: m?.confirmedPersisted ?? 0,
+          repoDirResolved: Boolean(seam.v9RepoDir),
           terminationReason: m?.terminationReason ?? 'failed',
         },
       )

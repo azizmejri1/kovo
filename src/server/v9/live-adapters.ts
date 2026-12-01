@@ -71,7 +71,9 @@ function tryJson(raw?: string): unknown {
 }
 
 function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>>): string {
-  const base = path.startsWith('/') ? path : `/${path}`
+  const raw = typeof path === 'string' ? path.trim() : ''
+  const base = raw.length === 0 ? '/' : (raw.startsWith('/') ? raw : `/${raw}`)
+  if (base.startsWith('//')) throw new TypeError(`Invalid protocol-relative path: ${base.slice(0, 80)}`)
   if (!query || Object.keys(query).length === 0) return base
   const u = new URL(base, 'http://kovo.local')
   for (const [k, v] of Object.entries(query)) u.searchParams.set(k, String(v))
@@ -105,7 +107,16 @@ function assertRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetr
 
 /** Resolve the mounted white-box repository directory for a project, if present. */
 export function resolveV9RepoDir(storage: Store, projectId: string): string | null {
-  try { const dir = projectReposDir(storage.directory, projectId); return listMountedRepos(dir).length > 0 ? dir : null } catch { return null }
+  try {
+    const dir = projectReposDir(storage.directory, projectId)
+    const mounted = listMountedRepos(dir)
+    if (mounted.length === 0) return null
+    if (mounted.length === 1) {
+      const rel = mounted[0]!.startsWith('/repos/') ? mounted[0]!.slice('/repos/'.length) : mounted[0]!
+      return join(dir, rel)
+    }
+    return dir
+  } catch { return null }
 }
 
 function extractOpenApiSpecRoutes(storage: Store, run: Run, approvedOrigins: readonly string[]): GridRoute[] {
@@ -254,6 +265,10 @@ function createV9BrokerTransport(
       redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery,
       personaHandle: res.personaHandle ?? req.principalId ?? null, status: res.status, mediaType: res.mediaType,
       reqHeaders: res.reqHeaders, respHeaders: res.respHeaders, body: res.body, durationMs: res.durationMs, secrets,
+    })
+    host.storage.noteEndpointProbe({
+      runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method,
+      pathAndQuery: res.pathAndQuery, testedClass: 'v9_option7', source: 'surface_probe', status: res.status,
     })
     const cap = rawCapture as { body: string; headers: Record<string, string> } | null
     const traceBody = cap?.body ?? res.body, traceHeaders = cap?.headers ?? res.respHeaders
@@ -416,24 +431,29 @@ function createV9KernelVerifier(
       })
       if (!compiled.ok) rejectReason = `compile: ${compiled.uncompilableReasons.join('; ') || 'failed'}`
       if (compiled.ok && compiled.script) {
-        const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
-        const orderedOrigins = [draft.terminal.origin, ...targetOrigins.filter(o => o.toLowerCase() !== draft.terminal.origin.toLowerCase())]
-        const proof = await runAgentScriptProof({
-          script: compiled.script, runtime: 'ts', title: `v9 ${vulnClass}`,
-          broker: host.broker, grant, backend: verifyBackend, runId: run.id, assignmentId: assignment.id,
-          targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker,
-          capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
-        })
-        const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
-        const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
-        if (proof.verdict.confirmed && (comp || single)) {
-          const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
-          const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
-          const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script: compiled.script, receiptRow, exchangeIds: matched.exchangeIds, secrets })
-          metrics.confirmedPersisted += 1
-          return { verified: true, reason, evidence: { findingId, kernelConfirmed: true, composite: Boolean(comp) } }
+        try {
+          const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
+          const orderedOrigins = [draft.terminal.origin, ...targetOrigins.filter(o => o.toLowerCase() !== draft.terminal.origin.toLowerCase())]
+          const proof = await runAgentScriptProof({
+            script: compiled.script, runtime: 'ts', title: `v9 ${vulnClass}`,
+            broker: host.broker, grant, backend: verifyBackend, runId: run.id, assignmentId: assignment.id,
+            targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker,
+            capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
+          })
+          const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
+          const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
+          if (proof.verdict.confirmed && (comp || single)) {
+            const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
+            const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
+            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script: compiled.script, receiptRow, exchangeIds: matched.exchangeIds, secrets })
+            metrics.confirmedPersisted += 1
+            return { verified: true, reason, evidence: { findingId, kernelConfirmed: true, composite: Boolean(comp) } }
+          }
+          rejectReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
+        } catch (err) {
+          if (err instanceof BudgetExceededError || host.signal.aborted) throw err
+          rejectReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`
         }
-        rejectReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
       }
     }
 
@@ -442,18 +462,23 @@ function createV9KernelVerifier(
     const probePersona = personas.find(p => p.handle === probeHandle) ?? personas[0]
     const ownerPersona = personas.find(p => p.handle !== probePersona?.handle && p.privilege === 'admin') ?? personas.find(p => p.handle !== probePersona?.handle)
     if (probePersona && ownerPersona) {
-      const toActor = (p: ResolvedPersona): FloorActor => ({ handle: p.handle, role: mapRoleName(p), tenant: p.tenantRef })
-      const args: AccessBoundaryArgs = {
-        origin: draft.terminal.origin, method: normalizeMethod(draft.terminal.method), pathAndQuery: draft.terminal.path, vulnClass,
-        owner: toActor(ownerPersona), probe: toActor(probePersona), denied: { handle: 'anonymous', role: null }, expectControlDenied: true,
-      }
-      const deps = brokerFloorRecipeDeps({ origin: draft.terminal.origin, broker: host.broker, grant, signal: host.signal, runId: run.id, assignmentId: assignment.id })
-      const gated = applyTier1Gate('access_boundary', args, await runFloorRecipe(floorRecipe('access_boundary', args), deps))
-      if (gated.result.confirmed && gated.result.verification.confirmed) {
-        const receiptRow = toSingleReceiptRow(gated.receipt, gated.result.verification)
-        const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass, reason: gated.result.verification.reason, script: draft.kovoVerifySnippet, receiptRow, exchangeIds: gated.result.exchangeIds, secrets })
-        metrics.confirmedPersisted += 1
-        return { verified: true, reason: gated.result.verification.reason, evidence: { findingId, kernelConfirmed: true, composite: false } }
+      try {
+        const toActor = (p: ResolvedPersona): FloorActor => ({ handle: p.handle, role: mapRoleName(p), tenant: p.tenantRef })
+        const args: AccessBoundaryArgs = {
+          origin: draft.terminal.origin, method: normalizeMethod(draft.terminal.method), pathAndQuery: draft.terminal.path, vulnClass,
+          owner: toActor(ownerPersona), probe: toActor(probePersona), denied: { handle: 'anonymous', role: null }, expectControlDenied: true,
+        }
+        const deps = brokerFloorRecipeDeps({ origin: draft.terminal.origin, broker: host.broker, grant, signal: host.signal, runId: run.id, assignmentId: assignment.id })
+        const gated = applyTier1Gate('access_boundary', args, await runFloorRecipe(floorRecipe('access_boundary', args), deps))
+        if (gated.result.confirmed && gated.result.verification.confirmed) {
+          const receiptRow = toSingleReceiptRow(gated.receipt, gated.result.verification)
+          const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass, reason: gated.result.verification.reason, script: draft.kovoVerifySnippet, receiptRow, exchangeIds: gated.result.exchangeIds, secrets })
+          metrics.confirmedPersisted += 1
+          return { verified: true, reason: gated.result.verification.reason, evidence: { findingId, kernelConfirmed: true, composite: false } }
+        }
+      } catch (err) {
+        if (err instanceof BudgetExceededError || host.signal.aborted) throw err
+        rejectReason = `${rejectReason}; floor recipe error: ${err instanceof Error ? err.message : String(err)}`
       }
     }
     return { verified: false, reason: `Confirmation kernel rejected candidate draft (${redact(rejectReason, secrets).slice(0, 240)}).` }
@@ -483,17 +508,26 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const v9Verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges)
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
 
-  const finalizeRun = (_result: Option7RunResult | null, failedError?: string): void => {
+  const finalizeRun = (result: Option7RunResult | null, failedError?: string): void => {
     try { disposeClones() } catch { /* ignore */ }
     try { host.personaAuth.stopRunRefreshers(run.id) } catch { /* ignore */ }
-    try { host.storage.updateWorker(assignment.id, { status: failedError ? 'failed' : 'complete', lease: null, leaseExpiresAt: null, outcome: failedError ?? `Option 7 v9 completed (${metrics.confirmedPersisted} confirmed finding(s)).` }) } catch { /* ignore */ }
+    const turns = result?.turnsExecuted ?? 0
+    const hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0
+    const softStop = metrics.terminationReason === 'budget_exhausted' || metrics.terminationReason === 'timed_out'
+    const markComplete = !failedError || softStop || hasProgress
+    const outcome = !failedError
+      ? `Option 7 v9 completed (${metrics.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s), ${metrics.terminationReason}).`
+      : markComplete
+        ? `Option 7 v9 finished with partial progress (${metrics.confirmedPersisted} confirmed, ${metrics.probesSent} probe(s)): ${failedError.slice(0, 180)}`
+        : failedError
+    try { host.storage.updateWorker(assignment.id, { status: markComplete ? 'complete' : 'failed', lease: null, leaseExpiresAt: null, ...(turns > 0 ? { turnsUsed: turns } : {}), outcome }) } catch { /* ignore */ }
     try {
       host.storage.transaction(() => {
         const fresh = host.storage.run(run.id)
         if (fresh.status !== 'running') return
-        if (failedError) { host.storage.setStatus(fresh, 'failed'); host.storage.writeReport(host.storage.run(run.id), true); return }
+        if (!markComplete) { host.storage.setStatus(fresh, 'failed'); host.storage.writeReport(host.storage.run(run.id), true); return }
         if (metrics.terminationReason === 'budget_exhausted') { host.storage.setStatus(fresh, 'budget_paused'); host.storage.writeReport(host.storage.run(run.id), true); return }
-        host.storage.updateRun(run.id, { phase: 'complete' }); host.storage.setStatus(host.storage.run(run.id), 'complete'); host.storage.writeReport(host.storage.run(run.id), metrics.terminationReason !== 'completed')
+        host.storage.updateRun(run.id, { phase: 'complete' }); host.storage.setStatus(host.storage.run(run.id), 'complete'); host.storage.writeReport(host.storage.run(run.id), Boolean(failedError) || metrics.terminationReason !== 'completed')
       })
     } catch { /* ignore if closed */ }
   }
