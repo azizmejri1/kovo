@@ -10,10 +10,7 @@
  *   2. Aggressive-hallucination clean-control FP torture on the REAL `fortress-clean` + `ledger-clean`.
  *   3. Wrong-origin 404 -> `originHint` -> recovery loop (and `noteEndpointProbe` 404 self-registration guard).
  *   4. Single-slot lane starvation prevention: priority-86 archetype preempts a priority-60 route backlog, and equal-priority single-slot ticks rotate lanes fairly.
- *   5. (todo) At-rest redaction rewrites runtime `scoped_token` capability fan-out idempotency tags.
- *
- * The `todo` tests assert the specified behaviour and currently fail on real engine defects outside this
- * file's lease; they flip to passing (reported as "todo pass") once the engine is fixed.
+ *   5. Persisted capability fan-out idempotency tags survive at-rest secret redaction while real secrets remain redacted.
  *
  * $0.00 model cost, zero Docker, zero external network. Defensive QA framing only: every probe is a
  * benign control/variant request and every credential is a synthetic, test-local value.
@@ -98,11 +95,7 @@ const FANOUT_TITLE_RE = /^Capability (?:dual-terminal )?fan-out\b/
 
 interface FanoutStepView { readonly id: string; readonly status: string; readonly title: string; readonly hypothesis: string; readonly variant: 'mutation' | 'read_export' | 'dual' }
 
-/**
- * Capability fan-out steps read from the persisted chain steps. Detection keys on the `[cap_fanout:` tag
- * prefix + title family, NOT the full tag: at-rest secret redaction currently rewrites the tag suffix of
- * runtime-discovered `...:scoped_token` capIds (see test 5), which `inspectRunState().capFanoutSteps` misses.
- */
+/** Capability fan-out steps read from the persisted chain steps (keyed on `[cap_fanout:` tag + title family). */
 function fanoutStepsOf(sim: FlightSim): FanoutStepView[] {
   return sim.store.listChainSteps(sim.runId)
     .filter(st => st.hypothesis.includes('[cap_fanout:') && FANOUT_TITLE_RE.test(st.title))
@@ -802,14 +795,13 @@ test('4: a ready priority-86 state_transition archetype preempts a priority-60 r
 })
 
 // ---------------------------------------------------------------------------------------------
-// Test 5 (todo) — persisted capability fan-out tag survives at-rest redaction (documented engine defect)
+// Test 5 — persisted capability fan-out tag survives at-rest redaction while real secrets scrub
 // ---------------------------------------------------------------------------------------------
 
-test('5: a runtime-discovered scoped_token fan-out step persists its exact [cap_fanout:<capId>:<variant>] idempotency tag', {
-  todo: 'Engine defect (Store chain-step at-rest secret redaction): "[cap_fanout:cap:hop_xsec_<digest>:scoped_token:mutation]" is persisted as "[cap_fanout:cap:hop_xsec_<digest>:[redacted]", dropping the variant and breaking the existingBlob.includes(tag) idempotency check in buildCapabilityDualTerminalFanoutProposals.',
-}, async t => {
+test('5: a runtime-discovered scoped_token fan-out step persists its exact [cap_fanout:<capId>:<variant>] idempotency tag', async t => {
   const { makeStore, setupApprovedRun } = await import('../v4-tier-helpers.ts')
   const { enqueueGreyBoxCapabilityFanoutAndArchetypes } = await import('../../src/server/orchestration/planner/greybox-fanout-archetypes.ts')
+  const { redact, scanSecrets } = await import('../../src/server/redact.ts')
   const prev = { lab: process.env.KOVO_ALLOW_LOCAL_LAB, model: process.env.KOVO_ALLOW_LOCAL_MODEL }
   process.env.KOVO_ALLOW_LOCAL_LAB = '1'
   process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
@@ -832,8 +824,40 @@ test('5: a runtime-discovered scoped_token fan-out step persists its exact [cap_
   const created = enqueueGreyBoxCapabilityFanoutAndArchetypes(storage, storage.run(run.id), { maxArchetypeSteps: 0 })
   assert.ok(created.length >= 1, 'fan-out enqueued')
   const persisted = storage.listChainSteps(run.id).filter(st => st.hypothesis.includes('[cap_fanout:'))
+  assert.equal(persisted.length, created.length)
   for (const st of persisted) {
     assert.match(st.hypothesis, /\[cap_fanout:cap:hop_xsec_0123456789abcdef01234567:scoped_token:(?:mutation|read_export|dual)\]/, `persisted tag was rewritten: ${st.hypothesis.slice(0, 90)}`)
   }
+  // Idempotency: re-running fan-out against persisted tags creates zero duplicate steps.
+  const second = enqueueGreyBoxCapabilityFanoutAndArchetypes(storage, storage.run(run.id), { maxArchetypeSteps: 0 })
+  assert.equal(second.length, 0, 'persisted [cap_fanout:<capId>:<variant>] tags prevent duplicate fan-out steps')
+
+  // Structured opaque capability tags/handles survive redact() and scanSecrets() cleanly.
+  const preservedTags = [
+    `[cap_fanout:${capId}:mutation]`,
+    `[cap_fanout:${capId}:read_export]`,
+    `[cap_fanout:${capId}:dual]`,
+    '[cap_fanout:cap:hop_xsec_0123456789abcdef01234567:cookie:mutation]',
+    '[cap_fanout:cap:hop_xsec_0123456789abcdef01234567:authorization:read_export]',
+    `[persona:${capId}:secret]`,
+    `${capId}:mutation`,
+    'cap:hop_session_token:scoped_token',
+  ]
+  for (const tag of preservedTags) {
+    assert.equal(redact(`Lead ${tag}.`), `Lead ${tag}.`, `opaque tag must survive redact(): ${tag}`)
+    assert.deepEqual(scanSecrets(`Lead ${tag}.`), [], `opaque tag must not register as secret: ${tag}`)
+  }
+
+  // Real secrets and non-enum suffixes remain strictly redacted and fingerprinted.
+  assert.equal(redact('scoped_token: sk_live_0123456789abcdef012345'), '[redacted]')
+  assert.equal(redact('scoped_token: synthetic_canary_secret_value'), '[redacted]')
+  assert.equal(redact('{"scoped_token": "synthetic_canary_secret_value"}'), '{"scoped_token": "[redacted]"}')
+  assert.equal(redact(`{"scoped_token": "[cap_fanout:${capId}:mutation]"}`), '{"scoped_token": "[redacted]"}')
+  assert.equal(redact(`[cap_fanout:${capId}:mutation] scoped_token: synthetic_canary_secret_value`), `[cap_fanout:${capId}:mutation] [redacted]`)
+  assert.equal(redact(`[cap_fanout:${capId}:mutation]token:synthetic_canary_secret_value`), `[cap_fanout:${capId}:mutation][redacted]`)
+  assert.ok(!redact(`[cap_fanout:${capId}:synthetic_canary_secret_value]`).includes('synthetic_canary_secret_value'), 'arbitrary non-enum suffix must still be redacted')
+  assert.ok(!redact(`${capId}:synthetic_canary_secret_value`).includes('synthetic_canary_secret_value'), 'bare handle with arbitrary :value suffix must still be redacted')
+  assert.ok(!redact(`${capId}=synthetic_canary_secret_value`).includes('synthetic_canary_secret_value'), 'bare handle with =value suffix must still be redacted')
+  assert.ok(scanSecrets('{"scoped_token": "synthetic_canary_secret_value"}').length >= 1)
 })
 

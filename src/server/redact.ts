@@ -22,6 +22,50 @@ const credentialPatterns = [
   ),
 ]
 
+/**
+ * Closed-grammar structured Kovo capability handles and fan-out tags carrying only opaque
+ * receipt/digest handles and closed enum labels (zero raw secret material):
+ *   - `[cap_fanout:cap:hop_<id>:<slot>:(?:mutation|read_export|dual)]`
+ *   - `[persona:cap:hop_<id>:<slot>:secret]`
+ *   - `cap:hop_<id>:<slot>` (and bare `cap:hop_<id>:<slot>:(?:mutation|read_export|dual)`)
+ *
+ * Masked strictly for heuristic header/key-value patterns (`credentialPatterns[2]` & `[4]`)
+ * AFTER exact secret matching, known credential prefixes, JWTs, PEM blocks, and Bearer tokens
+ * have already run unconditionally on the unmasked text.
+ */
+const STRUCTURED_CAPABILITY_TAG_RE =
+  /\[cap_fanout:cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{1,64}:(?:mutation|read_export|dual)\]|\[persona:cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{1,64}:secret\]|(?<![A-Za-z0-9_.-])cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{0,63}[A-Za-z0-9_-](?::(?:mutation|read_export|dual))?(?![A-Za-z0-9_:=-]|\.[A-Za-z0-9_-])/g
+
+const CAPABILITY_TAG_MASK_CHAR = '\uE000'
+
+function maskStructuredCapabilityTags(text: string): string {
+  if (!text.includes('cap:hop_')) return text
+  return text.replace(STRUCTURED_CAPABILITY_TAG_RE, m => CAPABILITY_TAG_MASK_CHAR.repeat(m.length))
+}
+
+function replacePatternOnView(
+  text: string,
+  view: string,
+  pattern: RegExp,
+  renderReplacement: (match: RegExpExecArray, origText: string) => string,
+): string {
+  const re = new RegExp(pattern.source, pattern.flags)
+  let match = re.exec(view)
+  if (!match) return text
+  const parts: string[] = []
+  let cursor = 0
+  while (match) {
+    const start = match.index
+    const end = start + match[0].length
+    parts.push(text.slice(cursor, start), renderReplacement(match, text))
+    cursor = end
+    if (match[0].length === 0) re.lastIndex += 1
+    match = re.exec(view)
+  }
+  parts.push(text.slice(cursor))
+  return parts.join('')
+}
+
 const PEM_BEGIN_PREFIX = '-----BEGIN '
 const PEM_END_PREFIX = '-----END '
 const PEM_SUFFIX = 'PRIVATE KEY-----'
@@ -683,13 +727,25 @@ function applyHeuristicRedaction(text: string): string {
   }
   out = redactPemPrivateKeys(out)
   if (out.includes(':')) {
-    out = out.replace(credentialPatterns[2]!, '[redacted]')
+    const view = maskStructuredCapabilityTags(out)
+    out = view === out
+      ? out.replace(credentialPatterns[2]!, '[redacted]')
+      : replacePatternOnView(out, view, credentialPatterns[2]!, () => '[redacted]')
   }
   out = out.replace(credentialPatterns[3]!, '[redacted]')
   if (out.includes(':') || out.includes('=')) {
-    out = out.replace(credentialPatterns[4]!, (_m, jsonPrefix?: string, preserved?: string) => (
-      jsonPrefix ? `${jsonPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}` : '[redacted]'
-    ))
+    const view = maskStructuredCapabilityTags(out)
+    out = view === out
+      ? out.replace(credentialPatterns[4]!, (_m, jsonPrefix?: string, preserved?: string) => (
+          jsonPrefix ? `${jsonPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}` : '[redacted]'
+        ))
+      : replacePatternOnView(out, view, credentialPatterns[4]!, (m, orig) => {
+          const jsonPrefix = m[1]
+          if (!jsonPrefix) return '[redacted]'
+          const origPrefix = orig.slice(m.index, m.index + jsonPrefix.length)
+          const preserved = m[2]
+          return `${origPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}`
+        })
   }
   return out
 }
@@ -760,6 +816,7 @@ interface CredentialDescriptor {
   pattern: RegExp
   extract?: (match: string) => string | null
   minValueLength: number
+  maskCapabilityTags?: boolean
 }
 
 /**
@@ -769,19 +826,22 @@ interface CredentialDescriptor {
 const credentialDescriptors: readonly CredentialDescriptor[] = [
   { kind: 'credential', pattern: credentialPatterns[0]!, minValueLength: 0 },
   { kind: 'jwt', pattern: credentialPatterns[1]!, minValueLength: 0 },
-  { kind: 'credential_header', pattern: credentialPatterns[2]!, extract: extractHeaderValue, minValueLength: 6 },
+  { kind: 'credential_header', pattern: credentialPatterns[2]!, extract: extractHeaderValue, minValueLength: 6, maskCapabilityTags: true },
   { kind: 'bearer', pattern: credentialPatterns[3]!, extract: extractBearerValue, minValueLength: 6 },
-  { kind: 'key_value', pattern: credentialPatterns[4]!, extract: extractKeyValue, minValueLength: 6 },
+  { kind: 'key_value', pattern: credentialPatterns[4]!, extract: extractKeyValue, minValueLength: 6, maskCapabilityTags: true },
 ]
 
 /** True when the text itself contains a redactable credential shape (used to keep field paths clean). */
 function containsSecretShape(text: string): boolean {
   if (!text) return false
   if (findPemPrivateKeySpans(text, 1).length > 0) return true
+  let maskedView: string | undefined
   for (const descriptor of credentialDescriptors) {
+    const view = descriptor.maskCapabilityTags ? (maskedView ??= maskStructuredCapabilityTags(text)) : text
     const pattern = new RegExp(descriptor.pattern.source, descriptor.pattern.flags)
-    for (const match of text.matchAll(pattern)) {
-      const raw = descriptor.extract ? descriptor.extract(match[0]) : match[0]
+    for (const match of view.matchAll(pattern)) {
+      const origMatch = view === text ? match[0] : text.slice(match.index, match.index + match[0].length)
+      const raw = descriptor.extract ? descriptor.extract(origMatch) : origMatch
       if (raw && raw.length >= descriptor.minValueLength) return true
     }
   }
@@ -908,10 +968,13 @@ function scanRegion(
     if (skipFingerprints?.has(fingerprint)) continue
     acc.add('private_key', fingerprint, safeFieldPath)
   }
+  let maskedView: string | undefined
   for (const descriptor of credentialDescriptors) {
+    const view = descriptor.maskCapabilityTags ? (maskedView ??= maskStructuredCapabilityTags(text)) : text
     const pattern = new RegExp(descriptor.pattern.source, descriptor.pattern.flags)
-    for (const match of text.matchAll(pattern)) {
-      const raw = descriptor.extract ? descriptor.extract(match[0]) : match[0]
+    for (const match of view.matchAll(pattern)) {
+      const origMatch = view === text ? match[0] : text.slice(match.index, match.index + match[0].length)
+      const raw = descriptor.extract ? descriptor.extract(origMatch) : origMatch
       if (!raw || raw.length < descriptor.minValueLength) continue
       const fingerprint = sha256Prefix(raw)
       if (skipFingerprints?.has(fingerprint)) continue
