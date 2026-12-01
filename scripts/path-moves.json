@@ -78,7 +78,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "a839d827f496c68cb481d7e455256b2d3efcb65d9f3e38dec263c3b9a935d42e"
+      "astFingerprint": "321c03285c22df0b7e4ab87406ff7e74d267501a7dcca4ec52ed14c7c8c5eaa5"
     },
     {
       "from": "src/server/subdomain-discovery.ts",
@@ -513,7 +513,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "b40a98050db1535728cf1224b5057c91806b4281e3be25f731da7921d3ce5f19"
+      "astFingerprint": "f6b1ba92f29a1caeb62542d3eace774516300bc8cb4a9a8882f0d3766067a4f3"
     },
     {
       "from": "src/server/floor-recipes.ts",

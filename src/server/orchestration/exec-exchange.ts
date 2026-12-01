@@ -159,21 +159,42 @@ export function createExchangeRecorder(
 
 export type ExchangeSecretCapabilityKind = 'signing_material' | 'scoped_token'
 
-/** Signing / HMAC / webhook secret / salt / secret-or-private key tokens in a (snake-cased) field path or route. */
-const SIGNING_SECRET_CONTEXT_RE = /(?:^|[^a-z])(?:hmac|webhook|signing|signature|(?:sign|salts?|secrets?|secret_?keys?|private_?keys?)(?:[^a-z]|$))/
-const snakeLower = (text: string): string => text.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().replace(/-/g, '_')
+/** Signing / HMAC / webhook secret / salt / secret-or-private-or-MAC key tokens in a preserved field/header name or route. */
+const SIGNING_SECRET_FIELD_RE = /(?:sign|hmac|webhook|salt|secret|private.?key|mac.?key)/i
+const SAFE_SECRET_FIELD_SEG_RE = /^[a-zA-Z0-9_.\-$]{1,64}$/
+const GENERIC_SECRET_FIELD_RE = /^(?:body|headers?)?$/i
+
+function parseSecretFieldLocation(fieldPath: string | undefined): { field: string; fieldName?: string; headerName?: string } {
+  const raw = (fieldPath ?? '').trim()
+  if (!raw || GENERIC_SECRET_FIELD_RE.test(raw)) return { field: raw.toLowerCase().startsWith('header') ? 'headers' : 'body' }
+  const hdrMatch = /^headers?\.(.+)$/i.exec(raw)
+  if (hdrMatch) {
+    const seg = hdrMatch[1]!.trim()
+    if (SAFE_SECRET_FIELD_SEG_RE.test(seg)) return { field: `header.${seg.toLowerCase()}`, headerName: seg.toLowerCase() }
+    return { field: 'headers' }
+  }
+  const bodyMatch = /^body\.(.+)$/i.exec(raw)
+  const candidate = (bodyMatch ? bodyMatch[1]! : raw).trim()
+  const segments = candidate.split('.').filter(Boolean)
+  if (segments.length > 0 && candidate.length <= 128 && segments.every(seg => SAFE_SECRET_FIELD_SEG_RE.test(seg))) {
+    const cleanField = bodyMatch ? `body.${candidate}` : candidate
+    return { field: cleanField, fieldName: segments[segments.length - 1] }
+  }
+  return { field: 'body' }
+}
 
 /**
  * Classify a redacted `SecretMatch` into a capability kind from its metadata only (never the raw value):
- * signing/HMAC/webhook-secret/salt/secret-key/private-key material -> `signing_material`; any other
+ * signing/HMAC/webhook/salt/secret/private-key/mac-key material -> `signing_material`; any other
  * PAT / bearer / API key / token / delegation key -> `scoped_token`. A generic `body` / `headers`
  * field path falls back to the route's own tokens (e.g. a webhook-settings route).
  */
 export function classifySecretMatchCapabilityKind(match: Pick<SecretMatch, 'kind' | 'fieldPath'>, route = ''): ExchangeSecretCapabilityKind {
   if (match.kind === 'private_key') return 'signing_material'
-  const field = snakeLower(match.fieldPath ?? '')
-  const context = /^(?:body|headers)?$/.test(field) ? `${field} ${snakeLower(route)}` : field
-  return SIGNING_SECRET_CONTEXT_RE.test(context) ? 'signing_material' : 'scoped_token'
+  const loc = parseSecretFieldLocation(match.fieldPath)
+  const target = loc.headerName ?? loc.fieldName ?? ''
+  const context = target ? target : route
+  return SIGNING_SECRET_FIELD_RE.test(context) ? 'signing_material' : 'scoped_token'
 }
 
 export interface ExchangeSecretPromotionInput {
@@ -185,9 +206,9 @@ export interface ExchangeSecretPromotionInput {
  * Promote a 2xx worker exchange's redacted `secretMatches` into quarantined `capability_only`
  * CapabilityLedger nodes (`signing_material` / `scoped_token`) so the World Graph evidence watermark
  * advances and EVIDENCE WAKE re-plans the downstream hop. Stores only redacted metadata (sha256 prefix,
- * field, kind, origin, route, actor) — never raw secret text — and never emits a finding. Deduplicated
- * on `(runId, kind, sha256Prefix, route, actor)`. Operator-configured `named_secret` echoes and the
- * actor's own `Set-Cookie` session issuance are not leaked capabilities and are skipped.
+ * sanitized field/header name, kind, origin, route, actor) — never raw secret text — and never emits
+ * a finding. Deduplicated on `(runId, kind, sha256Prefix, route, actor)`. Operator-configured
+ * `named_secret` echoes and the actor's own `Set-Cookie` session issuance are skipped.
  */
 export function promoteExchangeSecretCapabilities(ledger: CapabilityLedger, ex: ExchangeSecretPromotionInput): { promoted: string[]; rejected: number } {
   const promoted: string[] = []
@@ -197,21 +218,25 @@ export function promoteExchangeSecretCapabilities(ledger: CapabilityLedger, ex: 
   const actor = (ex.personaHandle ?? '').trim() || 'anonymous'
   const method = ex.method.trim().toUpperCase()
   for (const match of ex.secretMatches) {
-    if (match.kind === 'named_secret' || (match.fieldPath ?? '').toLowerCase().startsWith('headers.set-cookie')) continue
+    if (match.kind === 'named_secret' || /^headers?\.set-cookie\b/i.test((match.fieldPath ?? '').trim())) continue
     const sha256Prefix = match.sha256Prefix.trim().toLowerCase()
     if (!/^[a-f0-9]{6,64}$/.test(sha256Prefix)) continue
     const kind = classifySecretMatchCapabilityKind(match, route)
+    const loc = parseSecretFieldLocation(match.fieldPath)
     const dedupKey = [ex.runId, kind, sha256Prefix, route, actor].join('|')
     const digest = computeArtifactDigest(`exchange_secret_match|${dedupKey}`)
     const capId = formatDerivedCapabilityHandle(`xsec_${digest.slice(0, 24)}`, kind)
     if (ledger.getCapability(capId)) continue
+    const locationTag = loc.headerName ? `, header=${loc.headerName}` : loc.fieldName ? `, field=${loc.fieldName}` : ''
     try {
       ledger.addCapability({
         capId, kind, promotionStatus: 'capability_only', terminalImpactOracleVerified: false, provenance: 'runtime_discovery',
         tenantScope: 'unscoped_hypothesis', actorPersona: actor, serviceOrigin: ex.origin, surface: 'http', artifactDigest: digest,
-        artifactSummary: `Observed ${kind} (${match.kind}) in 2xx ${method} ${route} response (sha256:${sha256Prefix})`,
+        artifactSummary: `Observed ${kind} (${match.kind}${locationTag}) in 2xx ${method} ${route} response (sha256:${sha256Prefix})`,
         metadata: {
-          source: 'exchange_secret_match', sha256Prefix, field: match.fieldPath ?? 'body', secretMatchKind: match.kind,
+          source: 'exchange_secret_match', sha256Prefix, field: loc.field, secretMatchKind: match.kind,
+          ...(loc.fieldName ? { fieldName: loc.fieldName } : {}),
+          ...(loc.headerName ? { headerName: loc.headerName } : {}),
           origin: ex.origin, endpoint: route, method, actor, ...(ex.exchangeId ? { exchangeId: ex.exchangeId } : {}),
         },
       })

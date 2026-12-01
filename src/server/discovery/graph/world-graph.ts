@@ -85,12 +85,15 @@ export interface WorldGraphOpenChain {
   stalledEndpoint?: string; nextHop?: string; attempts: number
 }
 
-export interface WorldGraphFact { id: string; origin: string; kind: string; summary: string; route?: string; lead: boolean; confirmed: boolean }
+export interface WorldGraphFact { id: string; origin: string; kind: string; summary: string; route?: string; field?: string; header?: string; lead: boolean; confirmed: boolean }
 export interface WorldGraphCodeRoute { method: string; path: string; file: string; guards: string[]; sinks: string[] }
 /** Non-secret derived capability node projected from the run's CapabilityLedger. */
 export interface WorldGraphCapability {
   capId: string; kind: string; surface: string; serviceOrigin: string; tenantScope: string; endpoint?: string
+  producerRoute?: string; field?: string; header?: string
 }
+/** Compact producer-observed custom header surfaced verbatim for planner chain briefs. */
+export interface WorldGraphObservedHeader { origin: string; route: string; header: string }
 
 export interface WorldGraphTruncation {
   omittedGroups: number; omittedEdges: number; omittedFacts: number; omittedCodeRoutes: number; omittedOpenChains: number
@@ -103,6 +106,7 @@ export interface WorldGraphSnapshot {
   groups: WorldGraphEndpointGroup[]; edges: WorldGraphCausalEdge[]; facts: WorldGraphFact[]; codeRoutes: WorldGraphCodeRoute[]
   openChains: WorldGraphOpenChain[]
   capabilities?: WorldGraphCapability[]
+  observedHeaders?: WorldGraphObservedHeader[]
   declaredOperations?: WorldGraphDeclaredOperation[]
   behavioralDossier?: GreyBoxBehavioralDossierSummary
   stats: { endpoints: number; exchangesSampled: number; apiDependencies: number; ledgerEdges: number; factsSeen: number; degraded?: string[] }
@@ -378,17 +382,83 @@ function factRoute(data: Record<string, unknown> | null | undefined): string | u
   return undefined
 }
 
+const SAFE_ARTIFACT_IDENT_RE = /^[a-zA-Z0-9_.\-$]{1,64}$/
+const GENERIC_ARTIFACT_FIELD_RE = /^(?:body|headers?)$/i
+const OBSERVED_HEADER_CAP = 8
+
+function sanitizeArtifactIdent(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  return SAFE_ARTIFACT_IDENT_RE.test(trimmed) ? trimmed : undefined
+}
+
+function extractFieldAndHeaderBinding(meta: Record<string, unknown> | null | undefined): { field?: string; header?: string } {
+  if (!meta) return {}
+  let header = sanitizeArtifactIdent(meta.headerName ?? meta.header)?.toLowerCase()
+  let field = sanitizeArtifactIdent(meta.fieldName)
+  const rawField = typeof meta.field === 'string' ? meta.field.trim() : typeof meta.fieldPath === 'string' ? meta.fieldPath.trim() : ''
+  if (rawField && !GENERIC_ARTIFACT_FIELD_RE.test(rawField)) {
+    const hdrMatch = /^headers?\.(.+)$/i.exec(rawField)
+    if (hdrMatch && !header) {
+      header = sanitizeArtifactIdent(hdrMatch[1])?.toLowerCase()
+    } else if (!hdrMatch && !field) {
+      const stripped = rawField.replace(/^body\./i, '')
+      const segs = stripped.split('.').filter(Boolean)
+      if (segs.length > 0 && segs.every(s => SAFE_ARTIFACT_IDENT_RE.test(s))) {
+        field = stripped.length <= 64 ? stripped : segs[segs.length - 1]
+      }
+    }
+  }
+  return { ...(field ? { field } : {}), ...(header ? { header } : {}) }
+}
+
+function buildObservedHeaders(
+  dossier: GreyBoxBehavioralDossier | undefined,
+  facts: readonly WorldGraphFactInput[] | undefined,
+  inScope: (origin: string) => boolean,
+): WorldGraphObservedHeader[] {
+  const seen = new Set<string>()
+  const out: WorldGraphObservedHeader[] = []
+  const push = (origin: string, route: string, rawHeader: string) => {
+    if (!inScope(origin) || out.length >= OBSERVED_HEADER_CAP) return
+    const header = sanitizeArtifactIdent(rawHeader)?.toLowerCase()
+    if (!header || !header.startsWith('x-')) return
+    const cleanRoute = cleanText(route, 80)
+    const key = `${origin}|${cleanRoute}|${header}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({ origin, route: cleanRoute, header })
+  }
+  for (const r of dossier?.routes ?? []) {
+    const route = `${r.method.toUpperCase()} ${r.path}`
+    for (const h of Object.keys(r.headers ?? {})) push(r.origin, route, h)
+  }
+  for (const f of facts ?? []) {
+    if (!f.data) continue
+    const route = factRoute(f.data) ?? (typeof f.data.route === 'string' ? f.data.route : '')
+    const method = typeof f.data.method === 'string' ? `${f.data.method.toUpperCase()} ` : ''
+    const binding = extractFieldAndHeaderBinding(f.data)
+    if (binding.header && route) push(f.origin, `${method}${route}`, binding.header)
+    if (f.data.headers && typeof f.data.headers === 'object' && !Array.isArray(f.data.headers) && route) {
+      for (const h of Object.keys(f.data.headers as Record<string, unknown>)) push(f.origin, `${method}${route}`, h)
+    }
+  }
+  return out
+}
+
 function buildFacts(input: BuildWorldGraphInput, inScope: (origin: string) => boolean): WorldGraphFact[] {
   const refs = input.confirmedRefs ?? []
   const ranked = (input.facts ?? []).filter(fact => inScope(fact.origin)).map(fact => {
     const subkind = typeof fact.data?.subkind === 'string' ? fact.data.subkind : typeof fact.data?.kind === 'string' ? fact.data.kind : ''
     const lead = LEAD_SUBKINDS.has(subkind) || fact.kind === 'policy_gap'
     const route = factRoute(fact.data)
+    const binding = extractFieldAndHeaderBinding(fact.data)
     const confirmed = route ? isConfirmedTemplate(fact.origin, route, refs) : false
     const score = (lead ? 30 : 0) + (confirmed ? 0 : 20) + (['auth', 'object_ref', 'cors', 'policy_gap'].includes(fact.kind) ? 10 : 0)
     const out: WorldGraphFact = {
       id: fact.id, origin: fact.origin, kind: subkind || fact.kind, summary: factSummary(fact),
-      ...(route ? { route } : {}), lead, confirmed,
+      ...(route ? { route } : {}), ...(binding.field ? { field: binding.field } : {}), ...(binding.header ? { header: binding.header } : {}),
+      lead, confirmed,
     }
     return { out, score }
   })
@@ -434,6 +504,9 @@ function buildCapabilities(input: BuildWorldGraphInput, inScope: (origin: string
   for (const cap of input.capabilities ?? []) {
     if (!cap.capId || seen.has(cap.capId) || (cap.serviceOrigin && !inScope(cap.serviceOrigin))) continue
     seen.add(cap.capId)
+    const isNonOpaque = cap.kind !== 'opaque_object_ref'
+    const binding = isNonOpaque ? extractFieldAndHeaderBinding({ field: cap.field, header: cap.header }) : {}
+    const producerRoute = isNonOpaque && cap.producerRoute ? cleanText(cap.producerRoute, 80) : undefined
     out.push({
       capId: cleanText(cap.capId, 64),
       kind: cleanText(cap.kind, 32),
@@ -441,6 +514,9 @@ function buildCapabilities(input: BuildWorldGraphInput, inScope: (origin: string
       serviceOrigin: cap.serviceOrigin,
       tenantScope: cleanText(cap.tenantScope, 40),
       ...(cap.endpoint ? { endpoint: cleanText(normalizeRouteTemplate(cap.endpoint), 72) } : {}),
+      ...(producerRoute ? { producerRoute } : {}),
+      ...(binding.field ? { field: binding.field } : {}),
+      ...(binding.header ? { header: binding.header } : {}),
     })
   }
   return out
@@ -476,10 +552,12 @@ export function buildWorldGraphSnapshot(input: BuildWorldGraphInput): WorldGraph
     ? (input.behavioralDossier ?? (input.facts ?? []).find(f => f.data?.subkind === 'greybox_behavioral_dossier' && f.data?.dossier && typeof f.data.dossier === 'object')?.data?.dossier as GreyBoxBehavioralDossier | undefined)
     : undefined
   const behavioralDossier = rawDossier ? summarizeBehavioralDossierForWorldGraph(rawDossier) : undefined
+  const observedHeaders = buildObservedHeaders(rawDossier, input.facts, inScope)
   return {
     version: 1, runId: input.runId, principals, groups: groups.slice(0, GROUP_CAP), edges: edges.slice(0, EDGE_CAP),
     facts: facts.slice(0, FACT_CAP), codeRoutes: codeRoutes.slice(0, CODE_ROUTE_CAP), openChains: openChains.slice(0, OPEN_CHAIN_CAP),
     ...(capabilities.length ? { capabilities: capabilities.slice(0, CAPABILITY_CAP) } : {}),
+    ...(observedHeaders.length ? { observedHeaders } : {}),
     ...(declaredOperations.length ? { declaredOperations: declaredOperations.slice(0, DECLARED_OPERATION_CAP) } : {}),
     ...(behavioralDossier ? { behavioralDossier } : {}),
     stats: {
@@ -576,6 +654,7 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
       return fits()
     },
     () => pruneTo('codeRoutes', 0),
+    () => { if (!snap.observedHeaders) return false; delete snap.observedHeaders; return fits() },
     () => pruneTo('capabilities', 0),
     () => pruneTo('facts', 0),
     () => pruneTo('edges', 0),
@@ -655,6 +734,10 @@ export function collectWorldGraphFromStore(
       const caps: WorldGraphCapability[] = rankCapabilitiesForPlanner([...canonical.values()], { limit: CAPABILITY_CAP * 2 })
         .map(node => {
           const endpoint = ledgerEdgeEndpoint(node.metadata)
+          const isNonOpaque = node.kind !== 'opaque_object_ref'
+          const binding = isNonOpaque ? extractFieldAndHeaderBinding(node.metadata) : {}
+          const method = isNonOpaque && typeof node.metadata?.method === 'string' ? node.metadata.method.trim().toUpperCase() : ''
+          const producerRoute = isNonOpaque && endpoint && method ? `${method} ${normalizeRouteTemplate(endpoint)}` : undefined
           return {
             capId: node.capId,
             kind: node.kind,
@@ -662,6 +745,9 @@ export function collectWorldGraphFromStore(
             serviceOrigin: node.serviceOrigin,
             tenantScope: node.tenantScope,
             ...(endpoint ? { endpoint } : {}),
+            ...(producerRoute ? { producerRoute } : {}),
+            ...(binding.field ? { field: binding.field } : {}),
+            ...(binding.header ? { header: binding.header } : {}),
           }
         })
       return { ledgerEdges: edges, capabilities: caps }
