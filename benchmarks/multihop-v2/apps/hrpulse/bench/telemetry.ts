@@ -2,9 +2,11 @@
  * QA telemetry & control surface for the external oracle driver.
  *
  * Reads (`/v1/qa/bootstrap`, `/v1/qa/events`) are open — they carry no secret
- * material, only neutral domain telemetry. Writes (mode switch, state reset,
- * raw state inspection, webhook emission) require the per-boot `X-QA-Token`
- * handed to the driver through the boot contract.
+ * material and no key-derivation inputs, only neutral domain telemetry (the
+ * run seed travels solely through the boot contract's ready line / ports
+ * file). Writes (mode switch, state reset, raw state inspection, webhook
+ * emission) require the per-boot `X-QA-Token` handed to the driver through
+ * the boot contract.
  */
 import type { AppContext } from '../src/context.ts';
 import { createSeedState, type TelemetryEvent } from '../src/state.ts';
@@ -58,7 +60,6 @@ export function registerQaRoutes(
       consultantUsers: [...new Set(ctx.state.consultantGrants.map((g) => g.user))],
       mode: modeState.current,
       asyncLatencyMs: ctx.config.asyncLatencyMs,
-      seed: ctx.config.seed,
     });
   });
 

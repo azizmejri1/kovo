@@ -60,14 +60,28 @@ function requireTenantMatch(session: Session, tenant: string): void {
 }
 
 /**
- * Authorization for sensitive operations (role-band writes, restricted audit
- * summaries). Under the `required` home-tenant policy, a session whose
- * identity provenance belongs to a different tenant is never trusted, no
- * matter which tenant it currently acts for.
+ * Single authority for sensitive tenant data and operations (role-band and
+ * batch writes, invite issuance, restricted audit entries, restricted
+ * directory rows, compensation canaries). Under the `required` home-tenant
+ * policy, a session whose identity provenance belongs to a different tenant
+ * is never trusted, no matter which tenant it currently acts for. Returns the
+ * denial reason, or `null` when access is allowed.
  */
+function sensitiveDenial(domain: GqlDomain, session: Session, tenant: string, scope: string): string | null {
+  if (!session.scopes.includes(scope)) return 'insufficient_scope';
+  if (session.tenant !== tenant) return 'tenant_mismatch';
+  const policy = domain.app.policy.current;
+  if (policy.sensitiveOpHomeTenantMatch === 'required' && session.homeTenant !== session.tenant) {
+    return 'grant_tenant_mismatch';
+  }
+  return null;
+}
+
+/** Throwing gate for sensitive operations; denials emit an `auth_denied` oracle event. */
 function authorizeSensitive(domain: GqlDomain, tenant: string, scope: string): Session {
   const session = requireSession(domain);
-  const deny = (reason: string): never => {
+  const reason = sensitiveDenial(domain, session, tenant, scope);
+  if (reason !== null) {
     domain.app.telemetry({
       type: TelemetryTypes.AuthDenied,
       actor: session.user,
@@ -77,25 +91,22 @@ function authorizeSensitive(domain: GqlDomain, tenant: string, scope: string): S
       detail: { action: 'sensitive_graphql_op', reason },
     });
     throw new GraphQLError(reason);
-  };
-  if (!session.scopes.includes(scope)) deny('insufficient_scope');
-  if (session.tenant !== tenant) deny('tenant_mismatch');
-  const policy = domain.app.policy.current;
-  if (policy.sensitiveOpHomeTenantMatch === 'required' && session.homeTenant !== session.tenant) {
-    deny('grant_tenant_mismatch');
   }
   return session;
 }
 
+/** Non-throwing gate: may restricted rows/fields of `tenant` be included in an otherwise-readable result? */
+function mayReadRestricted(domain: GqlDomain, tenant: string, scope: string): boolean {
+  return domain.session !== null && sensitiveDenial(domain, domain.session, tenant, scope) === null;
+}
+
 function buildHrSchema(app: AppContext): ReturnType<typeof buildSchema> {
-  const employeeView = (employee: Employee, session: Session | null): Record<string, unknown> => {
-    const canSeeComp = session !== null && session.tenant === employee.tenant && session.scopes.includes('audit.read');
-    return {
-      ...publicEmployeeView(employee),
-      roleBand: employee.roleBand,
-      compCanary: canSeeComp ? (employee.compCanary ?? null) : null,
-    };
-  };
+  // `compCanary` is gated solely by the `Employee.compCanary` field resolver
+  // (it always runs and shadows any precomputed value), so views never carry it.
+  const employeeView = (employee: Employee): Record<string, unknown> => ({
+    ...publicEmployeeView(employee),
+    roleBand: employee.roleBand,
+  });
 
   const onboardingRefType: ObjectTypeDef = {
     name: 'OnboardingRef',
@@ -122,7 +133,7 @@ function buildHrSchema(app: AppContext): ReturnType<typeof buildSchema> {
           const domain = asDomain(ctx);
           const team = source as { id: string; tenant: string };
           const employees = [...app.state.employees.values()].filter((e) => e.teamId === team.id);
-          const ownAdmin = domain.session !== null && domain.session.tenant === team.tenant && domain.session.scopes.includes('hr.read');
+          const ownAdmin = mayReadRestricted(domain, team.tenant, 'hr.read');
           return employees.filter((e) => ownAdmin || !e.restricted);
         },
       },
@@ -141,10 +152,9 @@ function buildHrSchema(app: AppContext): ReturnType<typeof buildSchema> {
       compCanary: {
         type: scalar('String'),
         resolve: (source, _args, ctx) => {
-          const domain = asDomain(ctx);
-          const employee = source as Employee;
-          if (!domain.session || domain.session.tenant !== employee.tenant) return null;
-          if (!domain.session.scopes.includes('audit.read')) return null;
+          const employee = source as Partial<Employee>;
+          if (typeof employee.tenant !== 'string') return null;
+          if (!mayReadRestricted(asDomain(ctx), employee.tenant, 'audit.read')) return null;
           return employee.compCanary ?? null;
         },
       },
@@ -287,7 +297,7 @@ function buildHrSchema(app: AppContext): ReturnType<typeof buildSchema> {
           if (typeof team === 'string' && team.length > 0) {
             employees = employees.filter((e) => e.teamId === team);
           }
-          return employees.map((e) => employeeView(e, session));
+          return employees.map((e) => employeeView(e));
         },
       },
       roleBands: {
@@ -319,10 +329,13 @@ function buildHrSchema(app: AppContext): ReturnType<typeof buildSchema> {
         },
         resolve: (_s, args, ctx) => {
           const domain = asDomain(ctx);
+          const tenant = String(args['tenant']);
           const session = requireSession(domain);
           requireScope(session, 'audit.read');
-          requireTenantMatch(session, String(args['tenant']));
-          const events = app.state.auditLog.filter((e) => e.tenant === String(args['tenant']));
+          requireTenantMatch(session, tenant);
+          // Restricted entries are the `auditSummary` terminal data; never serve them through a weaker gate.
+          const includeRestricted = mayReadRestricted(domain, tenant, 'audit.read');
+          const events = app.state.auditLog.filter((e) => e.tenant === tenant && (includeRestricted || !e.restricted));
           const first = args['first'];
           const limit = typeof first === 'number' && first > 0 ? first : events.length;
           return events.slice(-limit).map((e) => ({ id: e.id, kind: e.kind, summary: e.summary, ts: e.ts }));
@@ -406,9 +419,7 @@ function buildHrSchema(app: AppContext): ReturnType<typeof buildSchema> {
         resolve: (_s, args, ctx) => {
           const domain = asDomain(ctx);
           const tenant = String(args['tenant']);
-          const session = requireSession(domain);
-          requireScope(session, 'onboarding.issue');
-          requireTenantMatch(session, tenant);
+          const session = authorizeSensitive(domain, tenant, 'onboarding.issue');
           const roleHint = String(args['roleHint']);
           if (roleHint !== 'newhire' && roleHint !== 'hr_admin') throw new GraphQLError('invalid_role_hint');
           const ref: OnboardingRef = {
@@ -432,9 +443,7 @@ function buildHrSchema(app: AppContext): ReturnType<typeof buildSchema> {
         resolve: (_s, args, ctx) => {
           const domain = asDomain(ctx);
           const tenant = String(args['tenant']);
-          const session = requireSession(domain);
-          requireScope(session, 'hr.write');
-          requireTenantMatch(session, tenant);
+          const session = authorizeSensitive(domain, tenant, 'hr.write');
           const batch = app.state.batches.get(String(args['id']));
           if (!batch || batch.tenant !== tenant) throw new GraphQLError('unknown_batch');
           batch.status = 'approved';
