@@ -83,6 +83,7 @@ import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
+import { maybeRunV9Option7Engine } from './v9/index.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -2086,6 +2087,7 @@ export class Execution {
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
+    if (maybeRunV9Option7Engine({ storage: this.storage }, run)) return
     const controller = new AbortController()
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
@@ -2106,9 +2108,7 @@ export class Execution {
         this.scheduleWake()
       }
     }, { controller })
-    if (!spawned.started) {
-      this.threatModeling.delete(run.id)
-    }
+    if (!spawned.started) this.threatModeling.delete(run.id)
   }
 
   /** Correlate dependencies from uploaded/synced specs via the CVE broker (curated + remote). */

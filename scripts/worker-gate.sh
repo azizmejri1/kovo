@@ -337,6 +337,7 @@ run "exhaustive union switch lint" node scripts/check-exhaustive.ts
 run "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
 run "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
 run "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
+run "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
 run "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
 CONTRACT_BASE="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
 if [[ -n "$CONTRACT_BASE" ]]; then
