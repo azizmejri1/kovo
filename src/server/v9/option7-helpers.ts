@@ -8,6 +8,10 @@
  * zero raw `fetch()`, zero dynamic `RegExp`, zero prose regexes.
  */
 
+import { hasDuplicateJsonKey, inferEconomicEquationFromJson, type ValidEconomicEquation } from '../trace-proof-compiler.ts'
+
+export { hasDuplicateJsonKey, inferEconomicEquationFromJson, type ValidEconomicEquation }
+
 export type MintedCapabilityKind = 'session' | 'scoped_token' | 'api_key' | 'signing_key'
 
 export type GridCapabilityTransport =
@@ -255,39 +259,6 @@ export function sanitizeQueryRecord(value: unknown): Record<string, string> | un
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-/** Zero-RegExp scanner returning true when a raw JSON object string repeats any key in the same object scope. */
-export function hasDuplicateJsonKey(raw?: string): boolean {
-  if (typeof raw !== 'string') return false
-  const s = raw.trim()
-  if (s.length < 7 || s[0] !== '{') return false
-  const scopes: Array<Set<string> | null> = []
-  for (let i = 0; i < s.length; i += 1) {
-    const c = s.charCodeAt(i)
-    if (c === 123 /* { */) { scopes.push(new Set()); continue }
-    if (c === 91 /* [ */) { scopes.push(null); continue }
-    if (c === 125 /* } */ || c === 93 /* ] */) { scopes.pop(); continue }
-    if (c !== 34 /* " */) continue
-    const start = i + 1
-    let end = start
-    while (end < s.length) {
-      const ch = s.charCodeAt(end)
-      if (ch === 92 /* \ */) { end += 2; continue }
-      if (ch === 34) break
-      end += 1
-    }
-    const str = s.slice(start, end)
-    i = end
-    let j = end + 1
-    while (j < s.length && (s.charCodeAt(j) === 32 || s.charCodeAt(j) === 9 || s.charCodeAt(j) === 10 || s.charCodeAt(j) === 13)) j += 1
-    const top = scopes[scopes.length - 1]
-    if (top && j < s.length && s.charCodeAt(j) === 58 /* : */) {
-      if (top.has(str)) return true
-      top.add(str)
-    }
-  }
-  return false
-}
-
 /** Detect 202 Accepted or async job/signed-URL JSON stubs so the investigator polls/fetches instead of verifying the stub. */
 export function buildAsyncNextStepHint(status: number, bodyText?: string): string | undefined {
   if (status === 202) return ASYNC_NEXT_STEP_HINT
@@ -371,16 +342,203 @@ function isSensitivePath(pathTemplate: string): boolean {
   return false
 }
 
-export function buildVerifyHint(method: string, pathTemplate: string, status: number, exchangeId: string, mintedCount: number, unlockCount: number, capabilityId: string | undefined, principalId: string): string | undefined {
+export interface CreatedResourceIdCandidate {
+  readonly value: string
+  readonly jsPath: string
+  readonly isIdKey: boolean
+}
+
+const CREATED_ID_KEY_RE = /^(?:id|.*_id|.*Id|slug|ref|handle|code)$/i
+const SAFE_JS_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+/** Extract string values (`length >= 4`) from a POST 200/201 response JSON that literally occur in downstream request path/query/body values. */
+export function extractCreatedResourceIds(responseJson: unknown, downstreamTokens: ReadonlySet<string>): CreatedResourceIdCandidate[] {
+  if (!responseJson || typeof responseJson !== 'object' || downstreamTokens.size === 0) return []
+  const byValue = new Map<string, CreatedResourceIdCandidate>()
+  const walk = (node: unknown, jsPath: string, depth: number, lastKey: string): void => {
+    if (depth > 4 || node === null || node === undefined) return
+    if (typeof node === 'string') {
+      const val = node.trim()
+      if (val.length < 4 || val.length > 128 || val.startsWith('cap:') || val.toLowerCase().includes('[redacted')) return
+      if (!downstreamTokens.has(val) || TOKEN_FIELD_SPECS.has(normalizeFieldKey(lastKey))) return
+      const isIdKey = CREATED_ID_KEY_RE.test(lastKey)
+      const prev = byValue.get(val)
+      if (!prev || (!prev.isIdKey && isIdKey)) byValue.set(val, { value: val, jsPath, isIdKey })
+      return
+    }
+    if (Array.isArray(node)) {
+      for (let i = 0; i < Math.min(node.length, 12); i += 1) walk(node[i], `${jsPath}?.[${i}]`, depth + 1, lastKey)
+      return
+    }
+    if (typeof node === 'object') {
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        const nextPath = SAFE_JS_IDENT_RE.test(k) ? `${jsPath}?.${k}` : `${jsPath}?.[${JSON.stringify(k)}]`
+        walk(v, nextPath, depth + 1, k)
+      }
+    }
+  }
+  walk(responseJson, 'json', 0, '')
+  return [...byValue.values()].sort((a, b) => Number(b.isIdKey) - Number(a.isIdKey) || b.value.length - a.value.length || (a.value < b.value ? -1 : 1))
+}
+
+export function buildVerifyHint(
+  method: string,
+  pathTemplate: string,
+  status: number,
+  exchangeId: string,
+  mintedCount: number,
+  unlockCount: number,
+  capabilityId: string | undefined,
+  principalId: string,
+  opts?: { readonly priorDeniedOnRoute?: boolean; readonly usedCapability?: boolean },
+): string | undefined {
   if (status < 200 || status >= 300 || status === 202) return undefined
+  const isMutating = MUTATING_METHODS.has(method)
+  const usedCap = capabilityId !== undefined || opts?.usedCapability === true
+  if (isMutating && opts?.priorDeniedOnRoute === true) {
+    return `Mutating 2xx (${status}) succeeded on ${method} ${pathTemplate} (exchangeId=${exchangeId}) ${usedCap ? 'using a capability ' : ''}after another persona/credential received 401/403 on this route template. Call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
+  }
   const lowerPrincipal = principalId.toLowerCase()
   const isLowPriv = lowerPrincipal !== 'anon' && lowerPrincipal !== 'anonymous'
-  if (!MUTATING_METHODS.has(method) && mintedCount === 0 && unlockCount === 0 && capabilityId === undefined && !(isLowPriv && isSensitivePath(pathTemplate))) return undefined
+  if (!isMutating && mintedCount === 0 && unlockCount === 0 && !usedCap && !(isLowPriv && isSensitivePath(pathTemplate))) return undefined
   return `2xx observed on ${method} ${pathTemplate} (exchangeId=${exchangeId}). If this violates a security invariant or completes a chain, call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
 }
 
+export interface AutoVerifyExchangeView {
+  readonly exchangeId: string
+  readonly seq: number
+  readonly origin: string
+  readonly method: string
+  readonly path: string
+  readonly status: number
+  readonly personaId?: string
+  readonly consumedCapabilities?: readonly string[]
+  readonly derivedCryptoBindings?: ReadonlyArray<{ readonly kind: string }>
+  readonly isRaceBurst?: boolean
+}
+
+export interface AutoVerifyCandidate {
+  readonly exchangeId: string
+  readonly reason: 'capability_bypass_mutation' | 'cross_persona_bypass_mutation' | 'race_burst_anomaly' | 'post_race_readback'
+  readonly invariant?: string
+}
+
+const isStateSnapshotPath = (path: string): boolean =>
+  path.split('?')[0]!.toLowerCase().split('/').filter(Boolean).some(s => STATE_SNAPSHOT_SEGMENTS.has(s))
+
+/** Select up to `maxCandidates` unverified high-signal terminal exchanges for the end-of-branch auto-verify safety net. */
+export function selectAutoVerifyCandidates(params: {
+  readonly allExchanges: readonly AutoVerifyExchangeView[]
+  readonly branchStartIndex: number
+  readonly alreadyVerifiedIds: ReadonlySet<string>
+  readonly normalizePathTemplate: (path: string) => string
+  readonly maxCandidates?: number
+}): AutoVerifyCandidate[] {
+  const { allExchanges, branchStartIndex, alreadyVerifiedIds, normalizePathTemplate } = params
+  const maxCandidates = Math.max(0, Math.min(2, params.maxCandidates ?? 2))
+  if (maxCandidates === 0 || branchStartIndex >= allExchanges.length) return []
+
+  // Index route templates where any exchange observed 401/403 (with persona/cap info).
+  const deniedByRoute = new Map<string, Array<{ persona: string; hasCap: boolean; seq: number }>>()
+  for (const ex of allExchanges) {
+    if (ex.status !== 401 && ex.status !== 403) continue
+    const key = `${ex.origin.toLowerCase()} ${ex.method.toUpperCase()} ${normalizePathTemplate(ex.path)}`
+    const list = deniedByRoute.get(key) ?? []
+    list.push({ persona: (ex.personaId ?? '').trim().toLowerCase(), hasCap: (ex.consumedCapabilities?.length ?? 0) > 0, seq: ex.seq })
+    deniedByRoute.set(key, list)
+  }
+
+  const branchEx = allExchanges.slice(Math.max(0, branchStartIndex))
+  const raceCounts = new Map<string, number>()
+  for (const ex of branchEx) {
+    if (ex.isRaceBurst === true && ex.status >= 200 && ex.status < 300 && MUTATING_METHODS.has(ex.method.toUpperCase())) {
+      const k = `${ex.origin.toLowerCase()}|${ex.method.toUpperCase()}|${ex.path.split('?')[0]}`
+      raceCounts.set(k, (raceCounts.get(k) ?? 0) + 1)
+    }
+  }
+  const ranked: Array<{ score: number; seq: number; dedupKey: string; candidate: AutoVerifyCandidate }> = []
+  for (let i = 0; i < branchEx.length; i += 1) {
+    const ex = branchEx[i]!
+    if (alreadyVerifiedIds.has(ex.exchangeId) || ex.status < 200 || ex.status >= 300 || ex.status === 202) continue
+    const method = ex.method.toUpperCase()
+    const origin = ex.origin.toLowerCase()
+    const pathTpl = normalizePathTemplate(ex.path)
+    const routeKey = `${origin} ${method} ${pathTpl}`
+    const persona = (ex.personaId ?? '').trim().toLowerCase()
+    const hasCap = (ex.consumedCapabilities?.length ?? 0) > 0 || (ex.derivedCryptoBindings?.length ?? 0) > 0
+    const hasDerived = (ex.derivedCryptoBindings?.length ?? 0) > 0
+
+    if (MUTATING_METHODS.has(method)) {
+      const denials = deniedByRoute.get(routeKey)
+      const hasDistinctDenial = Boolean(denials?.some(d => d.seq < ex.seq && (d.persona !== persona || (hasCap && !d.hasCap))))
+      if (hasDistinctDenial) {
+        ranked.push({
+          score: hasDerived ? 100 : (hasCap ? 95 : 85),
+          seq: ex.seq,
+          dedupKey: `mut:${routeKey}`,
+          candidate: {
+            exchangeId: ex.exchangeId,
+            reason: hasCap ? 'capability_bypass_mutation' : 'cross_persona_bypass_mutation',
+            ...(hasDerived ? { invariant: 'trust_boundary_forgery' } : {}),
+          },
+        })
+        continue
+      }
+      const clusterKey = `${origin}|${method}|${ex.path.split('?')[0]}`
+      if (ex.isRaceBurst === true && (raceCounts.get(clusterKey) ?? 0) >= 2) {
+        ranked.push({
+          score: 80,
+          seq: ex.seq,
+          dedupKey: `race:${clusterKey}`,
+          candidate: { exchangeId: ex.exchangeId, reason: 'race_burst_anomaly', invariant: 'state_conservation' },
+        })
+      }
+    } else if (method === 'GET' && isStateSnapshotPath(ex.path)) {
+      // Check if this GET immediately follows a duplicate-2xx race_burst in the same branch/account.
+      let prevRace: AutoVerifyExchangeView | undefined
+      for (let j = i - 1; j >= 0; j -= 1) {
+        const p = branchEx[j]!
+        if (p.method.toUpperCase() === 'GET') continue
+        const pk = `${p.origin.toLowerCase()}|${p.method.toUpperCase()}|${p.path.split('?')[0]}`
+        if (p.status >= 200 && p.status < 300 && MUTATING_METHODS.has(p.method.toUpperCase())
+          && p.isRaceBurst === true && (raceCounts.get(pk) ?? 0) >= 2
+          && sameAccountOrAnon(p.personaId, ex.personaId)) {
+          prevRace = p
+        }
+        break
+      }
+      if (prevRace && !alreadyVerifiedIds.has(prevRace.exchangeId)) {
+        const pk = `${prevRace.origin.toLowerCase()}|${prevRace.method.toUpperCase()}|${prevRace.path.split('?')[0]}`
+        ranked.push({
+          score: 75,
+          seq: ex.seq,
+          dedupKey: `race:${pk}`,
+          candidate: { exchangeId: ex.exchangeId, reason: 'post_race_readback', invariant: 'state_conservation' },
+        })
+      }
+    }
+  }
+
+  ranked.sort((a, b) => b.score - a.score || b.seq - a.seq)
+  const out: AutoVerifyCandidate[] = []
+  const seenKeys = new Set<string>()
+  for (const item of ranked) {
+    if (seenKeys.has(item.dedupKey)) continue
+    seenKeys.add(item.dedupKey)
+    out.push(item.candidate)
+    if (out.length >= maxCandidates) break
+  }
+  return out
+}
+
 export interface DerivedScriptDraftView {
-  readonly terminal: { readonly origin: string; readonly method: string; readonly path: string; readonly status?: number }
+  readonly terminal: {
+    readonly origin: string; readonly method: string; readonly path: string; readonly status?: number
+    readonly readbacks?: {
+      readonly preMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string } }
+      readonly postMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string } }
+    }
+  }
   readonly control?: { readonly source: 'observed' | 'synthesized'; readonly observedStatus?: number; readonly request: { readonly origin: string; readonly method: string; readonly path: string } }
   readonly hops: ReadonlyArray<{
     readonly hopId: string; readonly origin: string; readonly method: string; readonly path: string; readonly status: number
@@ -418,15 +576,48 @@ export function matchHostExchangeIds(
     }
     return undefined
   }
-  const terminalExchangeId = pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
-  const termIdx = terminalExchangeId ? recorded.findIndex(ex => ex.exchangeId === terminalExchangeId) : recorded.length - 1
-  const termEx = termIdx >= 0 ? recorded[termIdx] : undefined
+  let terminalExchangeId = pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
+  let termIdx = terminalExchangeId ? recorded.findIndex(ex => ex.exchangeId === terminalExchangeId) : recorded.length - 1
+  let termEx = termIdx >= 0 ? recorded[termIdx] : undefined
+  let readbackExchangeId: string | undefined
+
+  // If `economic_conservation` targets a GET balance/ledger readback immediately after a race_burst,
+  // pivot terminalExchangeId to that race_burst and use the GET exchange as readbackExchangeId.
+  if (vulnClass === 'economic_conservation' && termEx && termEx.method.toUpperCase() === 'GET' && termIdx > 0) {
+    let lastMutIdx = -1
+    for (let i = termIdx - 1; i >= 0; i -= 1) {
+      const cand = recorded[i]!
+      if (cand.method.toUpperCase() === 'GET') continue
+      if (MUTATING_METHODS.has(cand.method.toUpperCase()) && cand.status >= 200 && cand.status < 300 && sameAccountOrAnon(cand.persona, termEx.persona)) {
+        lastMutIdx = i
+      }
+      break
+    }
+    if (lastMutIdx >= 0) {
+      const raceRep = recorded[lastMutIdx]!
+      const raceSibs = recorded.slice(0, termIdx).filter(ex => ex.origin.toLowerCase() === raceRep.origin.toLowerCase()
+        && ex.method.toUpperCase() === raceRep.method.toUpperCase() && ex.pathAndQuery === raceRep.pathAndQuery
+        && sameAccountOrAnon(ex.persona, raceRep.persona))
+      if (raceSibs.length >= 2) {
+        readbackExchangeId = termEx.exchangeId
+        terminalExchangeId = raceRep.exchangeId
+        termIdx = lastMutIdx
+        termEx = raceRep
+        used.add(raceRep.exchangeId)
+      }
+    }
+  }
+
   const matchedHops: string[] = []
   for (let i = 0; i < draft.hops.length; i += 1) {
     const hop = draft.hops[i]!
-    const id = i === draft.hops.length - 1 && terminalExchangeId ? terminalExchangeId : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1)
-    if (id) matchedHops.push(id)
+    const id = i === draft.hops.length - 1 && terminalExchangeId && hop.method.toUpperCase() === termEx?.method.toUpperCase()
+      ? terminalExchangeId
+      : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1)
+    if (id && id !== readbackExchangeId && !matchedHops.includes(id)) matchedHops.push(id)
   }
+  if (terminalExchangeId && !matchedHops.includes(terminalExchangeId)) matchedHops.push(terminalExchangeId)
+
   if (vulnClass === 'economic_conservation' && termEx && MUTATING_METHODS.has(termEx.method.toUpperCase())) {
     const siblings = recorded.filter(ex => ex.exchangeId !== termEx.exchangeId && ex.origin.toLowerCase() === termEx.origin.toLowerCase()
       && ex.method.toUpperCase() === termEx.method.toUpperCase() && ex.pathAndQuery === termEx.pathAndQuery && sameAccountOrAnon(ex.persona, termEx.persona)).slice(-9)
@@ -439,21 +630,28 @@ export function matchHostExchangeIds(
     const denied = recorded.find(ex => (ex.status === 401 || ex.status === 403) && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.persona === termEx.persona)
     if (denied) controlExchangeId = denied.exchangeId
   }
-  let readbackExchangeId: string | undefined
-  if (vulnClass === 'economic_conservation' && termEx) {
-    const rbCands = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300
-      && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
-      .map(ex => {
-        const json = ex.responseJson ?? (() => { try { return ex.responseBody ? JSON.parse(ex.responseBody) : null } catch { return null } })()
-        const segs = ex.pathAndQuery.split('?')[0]!.toLowerCase().split('/').filter(Boolean)
-        const snap = segs.some(s => STATE_SNAPSHOT_SEGMENTS.has(s)), num = hasFiniteNum(json), singleObj = Boolean(json && typeof json === 'object' && !Array.isArray(json))
-        const score = (snap ? 6 : 0) + (num ? 3 : 0) + (singleObj ? 2 : 0) + (segs[1] && termEx.pathAndQuery.toLowerCase().includes(`/${segs[1]}`) ? 1 : 0)
-        return { id: ex.exchangeId, score }
-      }).filter(c => c.score >= 3).sort((a, b) => b.score - a.score)
-    readbackExchangeId = rbCands[0]?.id
+  if (vulnClass === 'economic_conservation' && termEx && !readbackExchangeId) {
+    const obsRb = draft.terminal.readbacks?.postMutation?.source === 'observed'
+      ? draft.terminal.readbacks.postMutation.request
+      : (draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation.request : undefined)
+    if (obsRb) {
+      readbackExchangeId = pick(obsRb.origin, obsRb.method, obsRb.path, 200)
+    }
+    if (!readbackExchangeId) {
+      const rbCands = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300
+        && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
+        .map(ex => {
+          const json = ex.responseJson ?? (() => { try { return ex.responseBody ? JSON.parse(ex.responseBody) : null } catch { return null } })()
+          const segs = ex.pathAndQuery.split('?')[0]!.toLowerCase().split('/').filter(Boolean)
+          const snap = segs.some(s => STATE_SNAPSHOT_SEGMENTS.has(s)), num = hasFiniteNum(json), singleObj = Boolean(json && typeof json === 'object' && !Array.isArray(json))
+          const score = (snap ? 6 : 0) + (num ? 3 : 0) + (singleObj ? 2 : 0) + (segs[1] && termEx.pathAndQuery.toLowerCase().includes(`/${segs[1]}`) ? 1 : 0)
+          return { id: ex.exchangeId, score }
+        }).filter(c => c.score >= 3).sort((a, b) => b.score - a.score)
+      readbackExchangeId = rbCands[0]?.id
+    }
   }
   const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded)
-    .filter(ex => ex.status >= 200 && ex.status < 300 && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
+    .filter(ex => ex.status >= 200 && ex.status < 300 && ex.exchangeId !== readbackExchangeId && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
   return {
     exchangeIds: matchedHops.length >= 2 ? matchedHops : allOk,
     ...(terminalExchangeId ? { terminalExchangeId } : {}),

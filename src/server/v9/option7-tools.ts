@@ -72,8 +72,9 @@ export interface Option7ToolContext {
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
-    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean
   }): string
+  markExchangeVerified(exchangeId: string): void
   detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[]
   brokerSendFn(asset: CrownJewelAsset, principalId: string | undefined, capabilityId: string): BrokerSendFn
   publishUnlocks(asset: CrownJewelAsset, capabilityId: string, principalId: string | undefined, unlocks: readonly CapabilityUnlockEvent[]): void
@@ -212,6 +213,59 @@ export async function executeInvestigatorAction(
   }
 }
 
+function hasPriorRouteDenial(
+  ctx: Option7ToolContext,
+  origin: string,
+  method: string,
+  pathTemplate: string,
+  lowerPrincipal: string,
+  usedCap: boolean,
+): boolean {
+  return ctx.exchanges.some(ex =>
+    (ex.status === 401 || ex.status === 403) && ex.origin.toLowerCase() === origin && ex.method.toUpperCase() === method
+    && normalizePathTemplate(ex.path) === pathTemplate
+    && ((ex.personaId ?? '').trim().toLowerCase() !== lowerPrincipal || (usedCap && (ex.consumedCapabilities?.length ?? 0) === 0)),
+  )
+}
+
+function tryParsePreviewJson(status: number, preview: string): unknown {
+  if (status < 200 || status >= 300 || !preview.trim().startsWith('{')) return undefined
+  try { return JSON.parse(preview) } catch { return undefined }
+}
+
+async function probeMintedCapabilities(
+  ctx: Option7ToolContext,
+  asset: CrownJewelAsset,
+  minted: readonly string[],
+  principalId: string,
+  exchangeId: string,
+  origin: string,
+  pathTemplate: string,
+): Promise<number> {
+  let unlockCount = 0
+  for (const mintedId of minted) {
+    ctx.bus.publish({
+      kind: 'capability_minted', assetId: asset.assetId, principalId, capabilityId: mintedId,
+      sourceExchangeId: exchangeId, origin, pathTemplate,
+    })
+    const capability = ctx.grid.getCapability(mintedId)
+    const vaultRecord = ctx.vault.get(mintedId)
+    if (!capability || !vaultRecord || vaultRecord.transport.kind === 'signing_key') continue
+    try {
+      const sendFn = ctx.brokerSendFn(asset, principalId, mintedId)
+      const unlocks = await probeNewCapabilityAgainstGrid(
+        ctx.grid, { kind: 'capability', capability, transportValue: vaultRecord.value }, sendFn, AUTO_PROBE_OPTIONS,
+      )
+      ctx.publishUnlocks(asset, mintedId, principalId, unlocks)
+      unlockCount += unlocks.length
+    } catch (err) {
+      if (isRunStopError(ctx, err)) throw err
+      ctx.notes.push(`capability matrix probe failed for '${mintedId}': ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`)
+    }
+  }
+  return unlockCount
+}
+
 async function executeHttpSend(
   ctx: Option7ToolContext,
   branchId: string,
@@ -296,11 +350,14 @@ async function executeHttpSend(
     ...(sub.body !== undefined ? { body: sub.body } : {}), principalId,
     ...(capabilityId !== undefined ? { capabilityId } : {}),
   })
+  const priorDeniedOnRoute = hasPriorRouteDenial(ctx, origin, method, pathTemplate, principalId.toLowerCase(), consumedCaps.length > 0)
+  const safeResponseJson = tryParsePreviewJson(response.status, redactForPreview(response, ctx))
   const exchangeId = ctx.recordExchange({
     origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}),
     ...(body !== undefined ? { body } : {}), principalId,
     ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
     ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
+    ...(safeResponseJson !== undefined ? { responseJson: safeResponseJson } : {}),
   })
   if (method === 'GET' && response.status === 200) ctx.recordSucceededGet(origin, getDedupKey, { status: 200, exchangeId })
   else if (MUTATING_METHODS.has(method) && response.status >= 200 && response.status < 300) ctx.invalidateOriginGets(origin)
@@ -325,29 +382,12 @@ async function executeHttpSend(
   })
   const minted = ctx.detectMintedCapabilities(response, origin, principalId, exchangeId)
   const { mintedTransports, capabilitiesMinted } = buildMintedCapabilitySummaries(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
-  let unlockCount = 0
-  for (const mintedId of minted) {
-    ctx.bus.publish({
-      kind: 'capability_minted', assetId: asset.assetId, principalId, capabilityId: mintedId,
-      sourceExchangeId: exchangeId, origin, pathTemplate,
-    })
-    const capability = ctx.grid.getCapability(mintedId)
-    const vaultRecord = ctx.vault.get(mintedId)
-    if (!capability || !vaultRecord || vaultRecord.transport.kind === 'signing_key') continue
-    try {
-      const sendFn = ctx.brokerSendFn(asset, principalId, mintedId)
-      const unlocks = await probeNewCapabilityAgainstGrid(
-        ctx.grid, { kind: 'capability', capability, transportValue: vaultRecord.value }, sendFn, AUTO_PROBE_OPTIONS,
-      )
-      ctx.publishUnlocks(asset, mintedId, principalId, unlocks)
-      unlockCount += unlocks.length
-    } catch (err) {
-      if (isRunStopError(ctx, err)) throw err
-      ctx.notes.push(`capability matrix probe failed for '${mintedId}': ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`)
-    }
-  }
+  const unlockCount = await probeMintedCapabilities(ctx, asset, minted, principalId, exchangeId, origin, pathTemplate)
   const asyncNextStepHint = buildAsyncNextStepHint(response.status, ctx.rawCapture(response)?.body ?? response.bodyText)
-  const verifyHint = asyncNextStepHint ? undefined : buildVerifyHint(method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId)
+  const verifyHint = asyncNextStepHint ? undefined : buildVerifyHint(
+    method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId,
+    { priorDeniedOnRoute, usedCapability: consumedCaps.length > 0 },
+  )
   const retryHint = renderWritePersonaRetryHint({ method, pathTemplate, status: response.status, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds() })
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,
@@ -446,15 +486,19 @@ async function executeRaceBurst(
         origin, method, path, status: r.status, headers: { ...headers }, ...(body !== undefined ? { body } : {}), principalId,
         ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
         ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
+        isRaceBurst: true,
       })
       if (capabilityId !== undefined) ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId: exId, location: 'transport', usedAt })
       for (const u of sub.usages) ctx.grid.recordCapabilityUsage({ capabilityId: u.capabilityId, handle: `cap:${u.capabilityId}`, exchangeId: exId, location: u.location, usedAt })
       return exId
     })
+    const raceVerifyHint = anomalyDetected && exchangeIds[0]
+      ? `Duplicate 2xx race burst (${successes.length}/${responses.length}) on ${method} ${pathTemplate}. Call verify_chain({"terminalExchangeId":"${exchangeIds[0]}","invariant":"state_conservation"}) now.`
+      : undefined
     return outcomeSummary({
       raceBurst: true, count: responses.length, successCount: successes.length, duplicateSuccessCount, anomalyDetected,
       spreadMs: durations.length >= 2 ? Math.max(...durations) - Math.min(...durations) : 0, statusCounts,
-      ...(exchangeIds.length > 0 ? { exchangeIds } : {}), wireSent: true,
+      ...(exchangeIds.length > 0 ? { exchangeIds } : {}), ...(raceVerifyHint ? { verifyHint: raceVerifyHint } : {}), wireSent: true,
     })
   } finally {
     ctx.ledger.releaseResourceLease(branchId, resourceId)
@@ -513,9 +557,13 @@ async function executeForkBranch(
   })
 }
 
-function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraft, preferredKind?: string): SecurityInvariant {
+function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraft, preferredKind?: string, terminalIsRaceBurst = false): SecurityInvariant {
   const pref = typeof preferredKind === 'string' ? preferredKind.trim().toLowerCase() : ''
   if (pref.length > 0) { const explicit = asset.invariants.find(inv => inv.kind === pref); if (explicit) return explicit }
+  if (terminalIsRaceBurst) {
+    const conservation = asset.invariants.find(inv => inv.kind === 'state_conservation')
+    if (conservation) return conservation
+  }
   const terminalKey = `${draft.terminal.origin.toLowerCase()} ${draft.terminal.method} ${normalizePathTemplate(draft.terminal.path)}`
   const targeted = asset.invariants.filter(invariant => invariant.targetRouteKeys.includes(terminalKey))
   if (targeted.length > 0) return targeted[0]!
@@ -544,17 +592,20 @@ async function executeVerifyChain(
   try {
     draft = compileDraft(input, options)
   } catch (err) {
+    if (matchedTerm) ctx.markExchangeVerified(matchedTerm)
     if (err instanceof CausalAutoCompileError) {
       return outcomeSummary({ ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message, hint: 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.' })
     }
     throw err
   }
+  ctx.markExchangeVerified(draft.terminal.exchangeId)
+  if (matchedTerm && matchedTerm !== draft.terminal.exchangeId) ctx.markExchangeVerified(matchedTerm)
   ctx.counts.autoCompiledDrafts += 1
   const draftId = `draft_${ctx.counts.autoCompiledDrafts}`
   ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
-  const invariant = pickInvariantForDraft(asset, draft, action.invariant)
-  const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport })
   const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
+  const invariant = pickInvariantForDraft(asset, draft, action.invariant, terminalExchange?.isRaceBurst === true)
+  const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport })
   const principalId = terminalExchange?.personaId ?? 'unknown'
   if (!verdict.verified) {
     return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason })

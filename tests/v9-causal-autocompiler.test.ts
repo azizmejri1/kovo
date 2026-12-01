@@ -522,4 +522,54 @@ describe('V9-A4 causal autocompiler — edge cases and security invariants', () 
     })
     assert.deepEqual(meDraft.hops.map(h => h.exchangeId), ['ex_me'])
   })
+
+  test('V9-B11: dynamic freshId extraction/substitution across POST -> PATCH -> ctx.race, valid economic_conservation schema & before/after readbacks, and GET-after-race pivot', () => {
+    const draft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_bal_pre', seq: 1, origin: PORTAL, method: 'GET', path: '/v1/balance', status: 200, personaId: 'member_a', responseJson: { balanceCents: 10000 } }),
+        mkEx({ exchangeId: 'ex_ord', seq: 2, origin: PUBLIC, method: 'POST', path: '/v1/orders', status: 201, personaId: 'member_a', body: { amountCents: 500 }, responseJson: { order: { id: 'ord_live_9001' } } }),
+        mkEx({ exchangeId: 'ex_reb', seq: 3, origin: PORTAL, method: 'PATCH', path: '/v1/orders/ord_live_9001/rebind', status: 200, personaId: 'member_a', body: { orderId: 'ord_live_9001', destination: 'acct_b' } }),
+        mkEx({ exchangeId: 'ex_r1', seq: 4, origin: PORTAL, method: 'POST', path: '/v1/orders/ord_live_9001/settle-race', status: 200, personaId: 'member_a', isRaceBurst: true }),
+        mkEx({ exchangeId: 'ex_r2', seq: 5, origin: PORTAL, method: 'POST', path: '/v1/orders/ord_live_9001/settle-race', status: 200, personaId: 'member_a', isRaceBurst: true }),
+        mkEx({ exchangeId: 'ex_bal_post', seq: 6, origin: PORTAL, method: 'GET', path: '/v1/balance', status: 200, personaId: 'member_a', responseJson: { balanceCents: 11000 } }),
+      ],
+      capabilityNodes: [],
+      // Target the post-race GET balance readback directly -> must pivot to the race_burst + prerequisites!
+      terminalExchangeId: 'ex_bal_post',
+    })
+
+    assert.equal(draft.terminal.exchangeId, 'ex_r2', 'GET balance right after race_burst must pivot terminal to race_burst')
+    assert.deepEqual(draft.hops.map(h => h.exchangeId), ['ex_ord', 'ex_reb', 'ex_r2'])
+    assert.equal(draft.terminal.readbacks.preMutation?.source, 'observed')
+    assert.equal(draft.terminal.readbacks.preMutation?.request.path, '/v1/balance')
+    assert.equal(draft.terminal.readbacks.postMutation?.source, 'observed')
+    assert.equal(draft.terminal.readbacks.postMutation?.request.path, '/v1/balance')
+
+    const snippet = draft.kovoVerifySnippet
+    assert.ok(snippet.includes('const freshId_1 ='), `snippet must extract freshId_1 from POST 201 response:\n${snippet}`)
+    assert.ok(snippet.includes('hop_1.json?.order?.id'), `freshId_1 must read nested order.id:\n${snippet}`)
+    assert.ok(snippet.includes('encodeURIComponent(freshId_1)'), `downstream PATCH and ctx.race URLs must substitute freshId_1:\n${snippet}`)
+    assert.ok(snippet.includes('orderId: freshId_1'), `downstream JSON body must substitute freshId_1:\n${snippet}`)
+    assert.ok(snippet.includes('ctx.race('), `race terminal must emit ctx.race(...):\n${snippet}`)
+    assert.ok(snippet.includes("oracleFamily: 'economic_conservation'") && snippet.includes('equation: "balance_minting"'),
+      `economic_conservation snippet must emit valid equation enum:\n${snippet}`)
+    const preIdx = snippet.indexOf('const readback_pre =')
+    const raceIdx = snippet.indexOf('await ctx.race(')
+    const postIdx = snippet.indexOf('const readback_post =')
+    assert.ok(preIdx >= 0 && raceIdx > preIdx && postIdx > raceIdx, `readback_pre must precede ctx.race and readback_post must follow it:\n${snippet}`)
+
+    // Uninterpolated signing_key consumed without derivedCryptoBindings must NOT emit bogus value_binding edge
+    const noBadEdge = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_m', seq: 1, method: 'GET', path: '/v1/debug', status: 200, mintedCapabilities: ['cap:sk1'] }),
+        mkEx({ exchangeId: 'ex_u', seq: 2, method: 'POST', path: '/v1/hooks', status: 200, consumedCapabilities: ['cap:sk1'] }),
+      ],
+      capabilityNodes: [
+        mkCap({ capabilityId: 'sk1', handle: 'cap:sk1', kind: 'signing_key', mintedByExchangeId: 'ex_m', bindingLocation: 'signing_key' }),
+      ],
+      terminalExchangeId: 'ex_u',
+    })
+    assert.equal(noBadEdge.causalEdges.length, 0, `signing_key without interpolation must never emit value_binding edge: ${JSON.stringify(noBadEdge.causalEdges)}`)
+    assert.ok(!noBadEdge.kovoVerifySnippet.includes('signing_key'), 'snippet must never emit signing_key header')
+  })
 })

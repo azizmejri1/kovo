@@ -1832,3 +1832,114 @@ test('19: V9-B10 asyncNextStepHint suppresses 202/signedUrl verifyHint, query st
   assert.ok(matched.exchangeIds.includes('ex_r1') && matched.exchangeIds.includes('ex_r2'), `expected race siblings included: ${JSON.stringify(matched)}`)
   assert.ok(!matched.exchangeIds.includes('ex_other'), 'must never mix distinct-tenant persona exchanges')
 })
+
+test('20: V9-B11 freshId substitution in trace-proof-compiler, post-race GET readback pivot, verifyHint on 403->200 bypass, and end-of-branch auto-verify safety net', async () => {
+  const origin = 'https://app.example.test'
+
+  // 1) trace-proof-compiler: POST 201 resource creation -> PATCH -> ch.race with duplicate-key JSON preservation + freshId_1 + valid economic_conservation equation + before/after readbacks
+  const dupBody = '{"amountCents":50000,"beneficiary":"acct_v","amountCents":100}'
+  const compiledEcon = compileTraceToKovoVerifyScript({
+    submission: {
+      title: 'Fresh resource ID race conservation',
+      vulnClass: 'economic_conservation',
+      oracleFamily: 'economic_conservation',
+      exchangeIds: ['e_post', 'e_patch', 'e_r1', 'e_r2', 'e_r3'],
+      terminalExchangeId: 'e_r1',
+      readbackExchangeId: 'e_bal',
+      attackerPersona: 'member_a',
+    },
+    exchanges: [
+      { exchangeId: 'e_bal', origin, method: 'GET', pathAndQuery: '/v1/balance', persona: 'member_a', status: 200, responseJson: { balanceCents: 100000 }, timestampMs: 10 },
+      { exchangeId: 'e_post', origin, method: 'POST', pathAndQuery: '/v1/orders', persona: 'member_a', requestHeaders: { 'content-type': 'application/json' }, requestBody: dupBody, status: 201, responseJson: { order: { id: 'ord_live_4242' } }, timestampMs: 20 },
+      { exchangeId: 'e_patch', origin, method: 'PATCH', pathAndQuery: '/v1/orders/ord_live_4242/rebind?ref=ord_live_4242', persona: 'member_a', requestJson: { orderId: 'ord_live_4242', beneficiary: 'acct_x' }, status: 200, responseJson: { ok: true }, timestampMs: 30 },
+      { exchangeId: 'e_r1', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_live_4242/settle-race', persona: 'member_a', status: 200, responseJson: { settled: true }, timestampMs: 40 },
+      { exchangeId: 'e_r2', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_live_4242/settle-race', persona: 'member_a', status: 200, responseJson: { settled: true }, timestampMs: 41 },
+      { exchangeId: 'e_r3', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_live_4242/settle-race', persona: 'member_a', status: 200, responseJson: { settled: true }, timestampMs: 42 },
+    ],
+    allowedPersonas: ['member_a'],
+    runOrigin: origin,
+  })
+  assert.equal(compiledEcon.ok, true)
+  const scr = compiledEcon.script!
+  assert.ok(scr.includes('const freshId_1 ='), `expected freshId_1 extraction from POST 201:\n${scr}`)
+  assert.ok(scr.includes('encodeURIComponent(String(freshId_1))'), `expected freshId_1 in downstream PATCH/race URLs:\n${scr}`)
+  assert.ok(scr.includes('orderId: freshId_1'), `expected freshId_1 in downstream JSON body:\n${scr}`)
+  assert.ok(scr.includes(JSON.stringify(dupBody)), `duplicate-key JSON body must be preserved verbatim:\n${scr}`)
+  assert.ok(scr.includes('equation: "balance_minting"') && scr.includes('baselineReadbackExchangeId: baseRb.exchangeId') && scr.includes('finalReadbackExchangeId: rb.exchangeId'),
+    `expected valid economic_conservation oracleInput with baseline+final readback IDs:\n${scr}`)
+  const baseIdx = scr.indexOf('const baseRb = await ch.readback(')
+  const raceIdx = scr.indexOf('await ch.race(')
+  const finIdx = scr.indexOf('const rb = await ch.readback(')
+  assert.ok(baseIdx >= 0 && raceIdx > baseIdx && finIdx > raceIdx, `baseline readback must run before ch.race and final readback after:\n${scr}`)
+
+  // 2) matchHostExchangeIds pivots post-race GET /v1/balance target to race_burst + uses GET as readback
+  const pivoted = matchHostExchangeIds(
+    {
+      terminal: { origin, method: 'GET', path: '/v1/balance', status: 200 },
+      hops: [{ hopId: 'hop_1', origin, method: 'GET', path: '/v1/balance', status: 200, personaId: 'member_a', derivations: [] }],
+    },
+    [
+      { exchangeId: 'x_post', origin, method: 'POST', pathAndQuery: '/v1/orders', persona: 'member_a', status: 201, responseJson: { order: { id: 'ord_99' } } },
+      { exchangeId: 'x_r1', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_99/settle-race', persona: 'member_a', status: 200 },
+      { exchangeId: 'x_r2', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_99/settle-race', persona: 'member_a', status: 200 },
+      { exchangeId: 'x_bal', origin, method: 'GET', pathAndQuery: '/v1/balance', persona: 'member_a', status: 200, responseJson: { balanceCents: 99999 } },
+    ],
+    'economic_conservation',
+  )
+  assert.equal(pivoted.terminalExchangeId, 'x_r2')
+  assert.equal(pivoted.readbackExchangeId, 'x_bal')
+  assert.ok(pivoted.exchangeIds.includes('x_r1') && pivoted.exchangeIds.includes('x_r2'))
+
+  // 3) verifyHint on 403 -> 200 capability-unlocked mutation + end-of-branch auto-verify safety net
+  const mintedTok = 'cap_v9b11_scoped_token_99887766'
+  const toolOutputs: Array<Record<string, unknown>> = []
+  let verifierCalls = 0
+  let verifiedTermPath = ''
+  let turn = 0
+
+  const result = await runOption7V9Engine({
+    runId: 'run-v9-b11-autoverify',
+    allowedOrigins: [origin],
+    routes: [
+      { routeKey: `${origin} POST /v1/payouts/:id/approve`, origin, method: 'POST', pathTemplate: '/v1/payouts/:id/approve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [
+      { id: 'member_b', tenantId: 'org_b', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    ],
+    transport: async req => {
+      if (req.method === 'POST' && req.path === '/v1/payouts/pay_1/approve') {
+        const hasCap = req.capabilityId !== undefined || Object.values(req.headers).some(v => v.includes(mintedTok))
+        return hasCap
+          ? { status: 200, exchangeId: 'w_approve_ok', bodyText: JSON.stringify({ approved: true }) }
+          : { status: 403, exchangeId: 'w_approve_403', bodyText: JSON.stringify({ error: 'forbidden' }) }
+      }
+      if (req.method === 'POST' && req.path === '/v1/invites/resolve') {
+        return { status: 200, exchangeId: 'w_invite_ok', bodyText: JSON.stringify({ accessToken: mintedTok }) }
+      }
+      return { status: 404, exchangeId: 'w_404', bodyText: '{}' }
+    },
+    verifier: async ({ draft }) => {
+      verifierCalls += 1
+      verifiedTermPath = draft.terminal.path
+      return { verified: true, reason: 'confirmed via end-of-branch auto-verify safety net' }
+    },
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role === 'tool') { try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ } }
+      }
+      turn += 1
+      if (turn === 1) return [{ tool: 'http_send', principalId: 'member_b', origin, method: 'POST', path: '/v1/payouts/pay_1/approve' }]
+      if (turn === 2) return [{ tool: 'http_send', principalId: 'member_b', origin, method: 'POST', path: '/v1/invites/resolve' }]
+      if (turn === 3) return [{ tool: 'http_send', principalId: 'member_b', origin, method: 'POST', path: '/v1/payouts/pay_1/approve', capabilityId: 'cap1' }]
+      // Investigator deliberately exits WITHOUT calling verify_chain!
+      return [{ tool: 'complete', summary: 'done without verify_chain' }]
+    },
+  })
+
+  const okApproveOut = toolOutputs.find(o => o.status === 200 && typeof o.verifyHint === 'string' && String(o.verifyHint).includes('401/403'))
+  assert.ok(okApproveOut, `expected explicit 401/403-prior verifyHint on 200 capability mutation, got: ${JSON.stringify(toolOutputs)}`)
+  assert.equal(verifierCalls, 1, 'end-of-branch auto-verify safety net must automatically invoke verify_chain on unverified 403->200 capability mutation')
+  assert.equal(verifiedTermPath, '/v1/payouts/pay_1/approve')
+  assert.equal(result.confirmedFindings.length, 1)
+  assert.ok(result.toolCounts.verify_chain >= 1 && result.toolCounts.verify_chain <= 2, `auto-verify must be bounded (<=2), got ${result.toolCounts.verify_chain}`)
+})

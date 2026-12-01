@@ -40,6 +40,7 @@ export interface BrokerExchangeRecord {
   exchangeId: string; seq: number; timestamp?: number; origin: string; method: string; path: string; status: number
   query?: Record<string, string>; headers?: Record<string, string>; body?: unknown; personaId?: string
   consumedCapabilities?: string[]; mintedCapabilities?: string[]; derivedCryptoBindings?: DerivedCryptoBindingRecord[]
+  responseJson?: unknown; isRaceBurst?: boolean
 }
 export interface CapabilityNodeRecord {
   capabilityId: string; handle?: string; kind?: string; mintedByExchangeId?: string; bindingLocation?: string; /** Extraction source on the minting hop: `$.json.path` or `header:<name>` (falls back to bindingLocation). */ sourceSelector?: string
@@ -249,8 +250,11 @@ function normalizeRun(input: CausalChainCompileInput): NormalizedRun {
   const exchanges = [...(input.brokerExchanges ?? [])].sort((a, b) => compareStr(chronologicalKey(a), chronologicalKey(b)))
   const nodes = input.capabilityNodes ?? [], secretTable = buildSecretTable(nodes), counter = { n: 0 }
   const scrubbed = exchanges.map(ex => {
-    const headers = scrubValue(ex.headers, secretTable, counter) as Record<string, string> | undefined, query = scrubValue(ex.query, secretTable, counter) as Record<string, string> | undefined, body = scrubValue(ex.body, secretTable, counter)
-    return { ...ex, ...(headers !== undefined ? { headers } : {}), ...(query !== undefined ? { query } : {}), ...(body !== undefined ? { body } : {}) }
+    const headers = scrubValue(ex.headers, secretTable, counter) as Record<string, string> | undefined
+    const query = scrubValue(ex.query, secretTable, counter) as Record<string, string> | undefined
+    const body = scrubValue(ex.body, secretTable, counter)
+    const responseJson = ex.responseJson !== undefined ? scrubValue(ex.responseJson, secretTable, counter) : undefined
+    return { ...ex, ...(headers !== undefined ? { headers } : {}), ...(query !== undefined ? { query } : {}), ...(body !== undefined ? { body } : {}), ...(responseJson !== undefined ? { responseJson } : {}) }
   })
   const capsByHandle = buildCapTable(nodes, scrubbed), byId = new Map(scrubbed.map(ex => [ex.exchangeId, ex]))
   if (input.terminalExchangeId !== undefined && !byId.has(input.terminalExchangeId)) throw new CausalAutoCompileError('invalid_input', `terminalExchangeId "${input.terminalExchangeId}" not found in brokerExchanges.`)
@@ -453,13 +457,64 @@ function assignExtracts(run: NormalizedRun, hops: readonly HopModel[], authBound
   }
 }
 
+function findPrecedingRaceBurst(run: NormalizedRun, readEx: BrokerExchangeRecord): { raceEx: BrokerExchangeRecord; concurrency: number } | null {
+  if (!READ_METHODS.has(readEx.method) || !is2xx(readEx.status)) return null
+  const idx = run.exchanges.findIndex(e => e.exchangeId === readEx.exchangeId)
+  if (idx <= 0) return null
+  let lastMut: BrokerExchangeRecord | undefined
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const cand = run.exchanges[i]!
+    if (READ_METHODS.has(cand.method)) continue
+    if (MUTATING_METHODS.has(cand.method) && is2xx(cand.status)) lastMut = cand
+    break
+  }
+  if (!lastMut) return null
+  const sibs = run.exchanges.slice(0, idx).filter(e =>
+    e.origin === lastMut!.origin && e.method === lastMut!.method && e.path === lastMut!.path
+    && is2xx(e.status) && (e.personaId === lastMut!.personaId || !e.personaId || !lastMut!.personaId),
+  )
+  if (!lastMut.isRaceBurst && sibs.length < 2) return null
+  return { raceEx: lastMut, concurrency: Math.max(2, Math.min(10, sibs.length)) }
+}
+
+function hopInterpolatesValueBinding(hop: HopModel, cap: CapInfo, authBoundHandles: ReadonlySet<string>): boolean {
+  if (cap.bindingLocation === 'signing_key') return false
+  if (authBoundHandles.has(cap.handle)) return true
+  if (hop.request.pathAndQuery.includes(cap.handle)) return true
+  if (Object.values(hop.request.headers).some(v => v.includes(cap.handle))) return true
+  if (hop.request.body !== undefined) {
+    try {
+      const text = typeof hop.request.body === 'string' ? hop.request.body : JSON.stringify(hop.request.body)
+      if (text.includes(cap.handle)) return true
+    } catch { /* ignore */ }
+  }
+  // If bindingLocation is omitted, buildSnippet injects `{ capability: { handle } }` directly.
+  return cap.bindingLocation === undefined && hop.consumed.some(c => c.cap.handle === cap.handle && c.edgeKind === 'value_binding')
+}
+
 // --- Orchestration -------------------------------------------------------------
 function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): CompiledReplayDraft {
   const run = normalizeRun(input)
   const ranking = rankTerminalCandidates(run)
   const forced = input.terminalExchangeId !== undefined
   if (!forced && ranking.length === 0) throw new CausalAutoCompileError('no_terminal_candidates', 'No 2xx capability-consuming exchange is available as a terminal candidate.')
-  const terminalEx = forced ? run.byId.get(input.terminalExchangeId!)! : run.byId.get(ranking[0]!.exchangeId)!
+  let terminalEx = forced ? run.byId.get(input.terminalExchangeId!)! : run.byId.get(ranking[0]!.exchangeId)!
+  let pivotedReadbackEx: BrokerExchangeRecord | undefined
+  let raceConcurrency = 0
+  if (forced) {
+    const racePivot = findPrecedingRaceBurst(run, terminalEx)
+    if (racePivot) {
+      pivotedReadbackEx = terminalEx
+      terminalEx = racePivot.raceEx
+      raceConcurrency = racePivot.concurrency
+    }
+  }
+  if (raceConcurrency === 0 && MUTATING_METHODS.has(terminalEx.method) && is2xx(terminalEx.status)) {
+    const sibs = run.exchanges.filter(e =>
+      e.origin === terminalEx.origin && e.method === terminalEx.method && e.path === terminalEx.path && is2xx(e.status),
+    )
+    if (terminalEx.isRaceBurst === true || sibs.length >= 2) raceConcurrency = Math.max(2, Math.min(10, sibs.length))
+  }
   const walk = walkProvenance(run, terminalEx.exchangeId, maxDepth)
   const hopIds = orderHops(run, walk.keptIds, walk.edges)
   const hopIdByExchange = new Map(hopIds.map((id, i) => [id, `hop_${i + 1}`]))
@@ -490,7 +545,19 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
   const control = pairControl(run, terminalEx, walk.keptIds, chainCaps, input.basePersonaId)
   const terminalClass = classifyExchange(terminalEx)
   const mutating = MUTATING_TIERS.has(terminalClass.tier)
-  const readbacks = mutating ? attachReadbacks(run, terminalEx, walk.keptIds, control) : {}
+  let readbacks = mutating ? attachReadbacks(run, terminalEx, walk.keptIds, control) : {}
+  if (pivotedReadbackEx) {
+    const obsRb: ReadbackDescriptor = {
+      source: 'observed', exchangeId: pivotedReadbackEx.exchangeId, expectedStatus: [200],
+      request: {
+        origin: pivotedReadbackEx.origin, method: pivotedReadbackEx.method, path: pivotedReadbackEx.path,
+        query: pivotedReadbackEx.query ? { ...pivotedReadbackEx.query } : undefined,
+        headers: cleanRequestHeaders(run, pivotedReadbackEx.exchangeId, pivotedReadbackEx.headers, false),
+        body: cloneJson(pivotedReadbackEx.body), personaId: validPersona(pivotedReadbackEx.personaId),
+      },
+    }
+    readbacks = { preMutation: obsRb, postMutation: obsRb }
+  }
   let elevatedFromReadExchangeId: string | undefined
   if (mutating) {
     elevatedFromReadExchangeId = run.exchanges
@@ -498,9 +565,17 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
         ex.exchangeId !== control.exchangeId && (run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)))
       .sort((a, b) => compareStr(chronologicalKey(a), chronologicalKey(b)))[0]?.exchangeId
   }
-  const causalEdges: CausalEdgeBinding[] = walk.edges.map(edge => edge.kind === 'derived_crypto_binding'
-    ? { kind: 'derived_crypto_binding' as const, fromHopId: hopIdByExchange.get(edge.fromExchangeId)!, toHopId: hopIdByExchange.get(edge.toExchangeId)!, sourceCapabilityId: edge.cap.handle, ...(edge.derivedHandle ? { derivedCapabilityId: edge.derivedHandle } : {}), ...(edge.alg ? { alg: edge.alg } : {}) }
-    : { kind: 'value_binding' as const, fromHopId: hopIdByExchange.get(edge.fromExchangeId)!, toHopId: hopIdByExchange.get(edge.toExchangeId)!, capabilityHandle: edge.cap.handle, sourceExchangeId: edge.fromExchangeId, targetExchangeId: edge.toExchangeId })
+  const hopByExchangeId = new Map(hops.map(h => [h.exchange.exchangeId, h]))
+  const causalEdges: CausalEdgeBinding[] = []
+  for (const edge of walk.edges) {
+    if (edge.kind === 'derived_crypto_binding') {
+      causalEdges.push({ kind: 'derived_crypto_binding' as const, fromHopId: hopIdByExchange.get(edge.fromExchangeId)!, toHopId: hopIdByExchange.get(edge.toExchangeId)!, sourceCapabilityId: edge.cap.handle, ...(edge.derivedHandle ? { derivedCapabilityId: edge.derivedHandle } : {}), ...(edge.alg ? { alg: edge.alg } : {}) })
+      continue
+    }
+    const toHop = hopByExchangeId.get(edge.toExchangeId)
+    if (!toHop || !hopInterpolatesValueBinding(toHop, edge.cap, authBoundHandles)) continue
+    causalEdges.push({ kind: 'value_binding' as const, fromHopId: hopIdByExchange.get(edge.fromExchangeId)!, toHopId: hopIdByExchange.get(edge.toExchangeId)!, capabilityHandle: edge.cap.handle, sourceExchangeId: edge.fromExchangeId, targetExchangeId: edge.toExchangeId })
+  }
   const terminal: TerminalSelection = {
     exchangeId: terminalEx.exchangeId, origin: terminalEx.origin, method: terminalEx.method, path: terminalEx.path, status: terminalEx.status,
     resourceFamily: resourceFamilyOf(terminalEx.path), impactTier: terminalClass.tier, forced,
@@ -523,9 +598,11 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
     path: hop.exchange.path, status: hop.exchange.status, ...(hop.exchange.personaId !== undefined ? { personaId: hop.exchange.personaId } : {}),
     consumedCapabilities: hop.consumed.map(entry => entry.cap.handle), mintedCapabilities: hop.mintedHandles, derivations: hop.derivations,
   }))
+  const rbExId = readbacks.postMutation?.exchangeId ?? readbacks.preMutation?.exchangeId
+  const readbackResponseJson = (rbExId ? run.byId.get(rbExId)?.responseJson : undefined) ?? pivotedReadbackEx?.responseJson
   return {
     replaySpec, causalEdges, hops: compiledHops, terminal, control,
-    kovoVerifySnippet: buildSnippet({ capsByHandle: run.capsByHandle, hops, hopIdByExchange, control, readbacks, title: replaySpec.title }), diagnostics,
+    kovoVerifySnippet: buildSnippet({ capsByHandle: run.capsByHandle, hops, hopIdByExchange, control, readbacks, title: replaySpec.title, raceConcurrency, readbackResponseJson }), diagnostics,
   }
 }
 

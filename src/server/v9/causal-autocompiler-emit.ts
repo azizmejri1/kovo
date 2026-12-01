@@ -10,6 +10,7 @@ import type {
   BrokerExchangeRecord, CompiledReplaySpec, ControlDescriptor, DerivedCryptoBindingRecord,
   ImpactTier, ReadbackDescriptor, ReplayRequestDescriptor, TerminalSelection,
 } from './causal-autocompiler.ts'
+import { extractCreatedResourceIds, inferEconomicEquationFromJson } from './option7-helpers.ts'
 
 type ReplayStepDraft = CompiledReplaySpec['steps'][number]
 
@@ -181,6 +182,83 @@ export function buildReplaySpec(params: {
   return spec
 }
 
+function collectRequestLiteralTokens(pathAndQuery: string, body: unknown, out: Set<string>): void {
+  const qIdx = pathAndQuery.indexOf('?')
+  const pathPart = qIdx >= 0 ? pathAndQuery.slice(0, qIdx) : pathAndQuery
+  const queryPart = qIdx >= 0 ? pathAndQuery.slice(qIdx + 1) : ''
+  for (const seg of pathPart.split('/')) {
+    if (seg.length >= 4) {
+      out.add(seg)
+      try { const dec = decodeURIComponent(seg); if (dec.length >= 4) out.add(dec) } catch { /* ignore */ }
+    }
+  }
+  if (queryPart) {
+    for (const [, v] of new URLSearchParams(queryPart).entries()) if (v.length >= 4) out.add(v)
+  }
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 4 || node === null || node === undefined) return
+    if (typeof node === 'string') { const t = node.trim(); if (t.length >= 4) out.add(t); return }
+    if (Array.isArray(node)) { for (let i = 0; i < Math.min(node.length, 16); i += 1) walk(node[i], depth + 1); return }
+    if (typeof node === 'object') for (const v of Object.values(node as Record<string, unknown>)) walk(v, depth + 1)
+  }
+  walk(body, 0)
+}
+
+function substituteUrlExpr(origin: string, pathAndQuery: string, activeIds: ReadonlyMap<string, string>): { expr: string; substituted: boolean } {
+  if (activeIds.size === 0) return { expr: JSON.stringify(`${origin}${pathAndQuery}`), substituted: false }
+  const qIdx = pathAndQuery.indexOf('?')
+  const rawPath = qIdx >= 0 ? pathAndQuery.slice(0, qIdx) : pathAndQuery
+  const rawQuery = qIdx >= 0 ? pathAndQuery.slice(qIdx + 1) : ''
+  const parts: Array<{ lit?: string; expr?: string }> = [{ lit: origin }]
+  let substituted = false
+  const segs = rawPath.split('/')
+  for (let i = 0; i < segs.length; i += 1) {
+    if (i > 0) parts.push({ lit: '/' })
+    const seg = segs[i]!
+    if (!seg) continue
+    let dec = seg
+    try { dec = decodeURIComponent(seg) } catch { /* ignore */ }
+    const varName = activeIds.get(dec) ?? activeIds.get(seg)
+    if (varName) { parts.push({ expr: `encodeURIComponent(${varName})` }); substituted = true }
+    else parts.push({ lit: seg })
+  }
+  if (rawQuery) {
+    parts.push({ lit: '?' })
+    const entries = [...new URLSearchParams(rawQuery).entries()]
+    entries.forEach(([k, v], idx) => {
+      if (idx > 0) parts.push({ lit: '&' })
+      const varName = activeIds.get(v)
+      if (varName) { parts.push({ lit: `${encodeURIComponent(k)}=` }, { expr: `encodeURIComponent(${varName})` }); substituted = true }
+      else parts.push({ lit: `${encodeURIComponent(k)}=${encodeURIComponent(v)}` })
+    })
+  }
+  if (!substituted) return { expr: JSON.stringify(`${origin}${pathAndQuery}`), substituted: false }
+  const tpl = parts.map(p => (p.expr !== undefined ? `\${${p.expr}}` : (p.lit ?? '').split('\\').join('\\\\').split('`').join('\\`').split('${').join('\\${'))).join('')
+  return { expr: `\`${tpl}\``, substituted: true }
+}
+
+const SAFE_JS_PROP_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+
+function substituteJsonExpr(node: unknown, activeIds: ReadonlyMap<string, string>): { expr: string; substituted: boolean } {
+  if (typeof node === 'string') {
+    const varName = activeIds.get(node.trim())
+    return varName ? { expr: varName, substituted: true } : { expr: JSON.stringify(node), substituted: false }
+  }
+  if (node === null || typeof node !== 'object') return { expr: JSON.stringify(node), substituted: false }
+  if (Array.isArray(node)) {
+    let substituted = false
+    const items = node.map(item => { const r = substituteJsonExpr(item, activeIds); if (r.substituted) substituted = true; return r.expr })
+    return { expr: `[${items.join(', ')}]`, substituted }
+  }
+  let substituted = false
+  const pairs = Object.entries(node as Record<string, unknown>).map(([k, v]) => {
+    const r = substituteJsonExpr(v, activeIds)
+    if (r.substituted) substituted = true
+    return `${SAFE_JS_PROP_RE.test(k) ? k : JSON.stringify(k)}: ${r.expr}`
+  })
+  return { expr: `{ ${pairs.join(', ')} }`, substituted }
+}
+
 /** Synthesize a sealed-handle-only `kovo_verify` JavaScript snippet for the compiled chain. */
 export function buildSnippet(params: {
   capsByHandle: ReadonlyMap<string, EmitCapInfo>
@@ -189,19 +267,61 @@ export function buildSnippet(params: {
   control: ControlDescriptor
   readbacks: { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor }
   title: string
+  raceConcurrency?: number
+  readbackResponseJson?: unknown
 }): string {
-  const { capsByHandle, hops, hopIdByExchange, control, readbacks, title } = params
+  const { capsByHandle, hops, hopIdByExchange, control, readbacks, title, raceConcurrency = 0, readbackResponseJson } = params
   const handleRef = (cap: EmitCapInfo): string => {
     const minterHop = cap.minterExchangeId !== undefined ? hopIdByExchange.get(cap.minterExchangeId) : undefined
     return cap.derivation !== undefined && minterHop !== undefined ? `${minterHop}_derived.${cap.derivation.kind === 'hash' ? 'handle' : 'derivedHandle'}` : JSON.stringify(cap.handle)
   }
-  const httpLine = (id: string, request: ReplayRequestDescriptor, role: string): string => {
+  const httpLine = (id: string, request: ReplayRequestDescriptor, role: string, activeIds: ReadonlyMap<string, string>): string => {
     const opts = [`method: ${JSON.stringify(request.method)}`, ...(request.personaId !== undefined ? [`as: ${JSON.stringify(request.personaId)}`] : []), `role: ${JSON.stringify(role)}`]
-    return `const ${id} = await ctx.http(${JSON.stringify(`${request.origin}${pathAndQueryOf(request.path, request.query)}`)}, { ${opts.join(', ')} })`
+    const url = substituteUrlExpr(request.origin, pathAndQueryOf(request.path, request.query), activeIds)
+    return `const ${id} = await ctx.http(${url.expr}, { ${opts.join(', ')} })`
   }
+
+  // Pre-compute created resource IDs from prerequisite POST 200/201 hops that appear in downstream hops/readbacks.
+  const freshIdsByHop = new Map<string, Array<{ varName: string; value: string; jsPath: string }>>()
+  let freshSeq = 0
+  const assignedValues = new Set<string>()
+  for (let i = 0; i < hops.length; i += 1) {
+    const hop = hops[i]!
+    if (hop.exchange.method !== 'POST' || (hop.exchange.status !== 200 && hop.exchange.status !== 201) || !hop.exchange.responseJson) continue
+    const downstream = new Set<string>()
+    for (let j = i + 1; j < hops.length; j += 1) collectRequestLiteralTokens(hops[j]!.request.pathAndQuery, hops[j]!.request.body, downstream)
+    if (readbacks.preMutation) collectRequestLiteralTokens(pathAndQueryOf(readbacks.preMutation.request.path, readbacks.preMutation.request.query), readbacks.preMutation.request.body, downstream)
+    if (readbacks.postMutation) collectRequestLiteralTokens(pathAndQueryOf(readbacks.postMutation.request.path, readbacks.postMutation.request.query), readbacks.postMutation.request.body, downstream)
+    const found = extractCreatedResourceIds(hop.exchange.responseJson, downstream)
+    const entries: Array<{ varName: string; value: string; jsPath: string }> = []
+    for (const cand of found) {
+      if (assignedValues.has(cand.value)) continue
+      assignedValues.add(cand.value)
+      entries.push({ varName: `freshId_${++freshSeq}`, value: cand.value, jsPath: cand.jsPath })
+    }
+    if (entries.length > 0) freshIdsByHop.set(hop.hopId, entries)
+  }
+
   const lines: string[] = ['// Auto-compiled causal replay draft (defensive differential verification; sealed cap:* handles only).']
-  lines.push(httpLine('control', control.request, 'control'))
-  for (const hop of hops) {
+  lines.push(httpLine('control', control.request, 'control', new Map()))
+
+  // Place preMutation baseline readback BEFORE mutations (unless its URL depends on a dynamically created freshId, in which case right before the terminal hop).
+  const allFreshValues = new Set<string>(assignedValues)
+  const preRbUsesFreshId = Boolean(readbacks.preMutation && [...allFreshValues].some(v => pathAndQueryOf(readbacks.preMutation!.request.path, readbacks.preMutation!.request.query).includes(v)))
+  let emittedPreRb = false
+  if (readbacks.preMutation !== undefined && !preRbUsesFreshId) {
+    lines.push(httpLine('readback_pre', readbacks.preMutation.request, 'readback', new Map()))
+    emittedPreRb = true
+  }
+
+  const activeIds = new Map<string, string>()
+  for (let i = 0; i < hops.length; i += 1) {
+    const hop = hops[i]!
+    const isTerminal = i === hops.length - 1
+    if (isTerminal && readbacks.preMutation !== undefined && !emittedPreRb) {
+      lines.push(httpLine('readback_pre', readbacks.preMutation.request, 'readback', activeIds))
+      emittedPreRb = true
+    }
     if (hop.derivations.length > 0) {
       for (const derivation of hop.derivations) {
         const inputHandle = derivation.inputHandles[0] !== undefined ? capsByHandle.get(derivation.inputHandles[0])?.handle ?? derivation.inputHandles[0] : derivation.outputHandle
@@ -214,7 +334,9 @@ export function buildSnippet(params: {
     }
     const opts: string[] = [`method: ${JSON.stringify(hop.exchange.method)}`]
     const headers = Object.fromEntries(Object.entries(hop.request.headers).filter(([name, value]) => !FORBIDDEN_HEADER_NAME_RE.test(name) && !value.includes('{{')))
-    const refs = hop.consumed.map(entry => ({ entry, ref: handleRef(entry.cap) }))
+    const refs = hop.consumed
+      .filter(entry => entry.cap.bindingLocation !== 'signing_key')
+      .map(entry => ({ entry, ref: handleRef(entry.cap) }))
     const primary = refs.find(({ entry }) => entry.cap.bindingLocation !== undefined && AUTHORIZATION_HEADER_RE.test(entry.cap.bindingLocation!))
       ?? refs.find(({ ref }) => !ref.startsWith('"'))
       ?? refs.find(({ entry }) => entry.cap.bindingLocation === undefined)
@@ -228,14 +350,38 @@ export function buildSnippet(params: {
       else { capabilityOpt = `capability: { handle: ${primary.ref}, target: 'header', headerName: ${JSON.stringify(location)} }`; delete headers[location] }
     }
     if (Object.keys(headers).length > 0) opts.push(`headers: ${JSON.stringify(headers)}`)
-    if (hop.request.body !== undefined) opts.push(typeof hop.request.body === 'string' ? `textBody: ${JSON.stringify(hop.request.body)}` : `json: ${JSON.stringify(hop.request.body)}`)
+    if (hop.request.body !== undefined) {
+      if (typeof hop.request.body === 'string') {
+        opts.push(`textBody: ${JSON.stringify(hop.request.body)}`)
+      } else {
+        const bodyRes = substituteJsonExpr(hop.request.body, activeIds)
+        opts.push(`json: ${bodyRes.expr}`)
+      }
+    }
     if (capabilityOpt !== null) opts.push(capabilityOpt)
     if (hop.request.personaId !== undefined) opts.push(`as: ${JSON.stringify(hop.request.personaId)}`)
     opts.push(`role: 'probe'`)
-    lines.push(`const ${hop.hopId} = await ctx.http(${JSON.stringify(`${hop.exchange.origin}${hop.request.pathAndQuery}`)}, { ${opts.join(', ')} })`)
+    const urlRes = substituteUrlExpr(hop.exchange.origin, hop.request.pathAndQuery, activeIds)
+    const isRaceTerminal = isTerminal && (raceConcurrency >= 2 || hop.exchange.isRaceBurst === true)
+    if (isRaceTerminal) {
+      const count = Math.max(2, Math.min(10, raceConcurrency >= 2 ? raceConcurrency : 4))
+      lines.push(`const ${hop.hopId} = await ctx.race({ request: { url: ${urlRes.expr}, ${opts.join(', ')} }, concurrency: ${count} })`)
+    } else {
+      lines.push(`const ${hop.hopId} = await ctx.http(${urlRes.expr}, { ${opts.join(', ')} })`)
+    }
+    for (const f of freshIdsByHop.get(hop.hopId) ?? []) {
+      const acc = `${hop.hopId}.${f.jsPath}`
+      lines.push(`const ${f.varName} = (typeof ${acc} === 'string' && ${acc}.length >= 4 ? ${acc} : ${JSON.stringify(f.value)})`)
+      activeIds.set(f.value, f.varName)
+    }
   }
-  if (readbacks.preMutation !== undefined) lines.push(httpLine('readback_pre', readbacks.preMutation.request, 'readback'))
-  if (readbacks.postMutation !== undefined) lines.push(httpLine('readback_post', readbacks.postMutation.request, 'readback'))
-  lines.push(`return ctx.result({ title: ${JSON.stringify(title)} })`)
+  if (readbacks.postMutation !== undefined) lines.push(httpLine('readback_post', readbacks.postMutation.request, 'readback', activeIds))
+  const isEconRace = (raceConcurrency >= 2 || hops[hops.length - 1]?.exchange.isRaceBurst === true) && readbacks.preMutation !== undefined && readbacks.postMutation !== undefined
+  if (isEconRace) {
+    const equation = inferEconomicEquationFromJson(readbackResponseJson)
+    lines.push(`return ctx.result({ title: ${JSON.stringify(title)}, oracleFamily: 'economic_conservation', oracleInput: { equation: ${JSON.stringify(equation)}, baselineReadbackExchangeId: readback_pre.exchangeId, finalReadbackExchangeId: readback_post.exchangeId } })`)
+  } else {
+    lines.push(`return ctx.result({ title: ${JSON.stringify(title)} })`)
+  }
   return lines.join('\n')
 }
