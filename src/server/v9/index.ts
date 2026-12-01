@@ -32,6 +32,8 @@ export { EvidenceBus } from './evidence-bus.ts'
 export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'
 export { ContextForkManager, hashContextPrefix } from './context-fork.ts'
 export type { ContextMessage, ContextMessageRole, ForkBranch, ForkBranchResult } from './context-fork.ts'
+export { buildV9LiveSeam, bootstrapV9Routes, resolveV9RepoDir } from './live-adapters.ts'
+export type { V9LiveMetrics, V9LiveSeamHost, V9TerminationReason } from './live-adapters.ts'
 
 /** Minimal structural run reference satisfied by the orchestration layer's `Run` rows. */
 export interface V9Option7RunRef {
@@ -52,6 +54,21 @@ export interface V9Option7ExecutionSeam {
   readonly v9Transport?: Option7HttpTransport | null
   readonly v9Verifier?: Option7Verifier | null
   readonly v9RepoDir?: string | null
+  readonly routes?: Option7EngineDeps['routes']
+  readonly principals?: Option7EngineDeps['principals']
+  readonly principalScopePolicy?: Option7EngineDeps['principalScopePolicy']
+  readonly signal?: AbortSignal
+  readonly shouldStop?: () => string | null
+  readonly getMetrics?: () => {
+    readonly probesSent: number
+    readonly costUsd: number
+    readonly tokens: number
+    readonly confirmedPersisted: number
+    readonly elapsedMs: number
+    readonly terminationReason: string
+  }
+  readonly onComplete?: (result: Option7RunResult) => void
+  readonly onError?: (err: unknown) => void
 }
 
 function routesFromEndpoints(
@@ -105,28 +122,40 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     }
     return null
   }
+  const startedAt = Date.now()
   const execution = runOption7V9Engine({
     runId: runRef.id,
-    routes: routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 })),
-    principals: principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
+    routes: seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 })),
+    principals: seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
+    ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
     transport: seam.v9Transport!,
     verifier: seam.v9Verifier!,
     turnDriver: seam.v9TurnDriver!,
     ...(seam.v9RepoDir !== undefined && seam.v9RepoDir !== null ? { repoDir: seam.v9RepoDir } : {}),
+    ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
+    ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
   })
   return execution
     .then(result => {
+      const m = seam.getMetrics?.()
+      const elapsedMs = m?.elapsedMs ?? (Date.now() - startedAt)
+      const confirmedCount = m?.confirmedPersisted ?? result.confirmedFindings.length
+      const costUsd = Math.round((m?.costUsd ?? 0) * 1_000_000) / 1_000_000
       seam.storage.event(
         runRef.id,
         'v9.option7.completed',
-        `Option 7 v9 engine completed: ${result.confirmedFindings.length} confirmed finding(s) across ${result.assets.length} crown-jewel asset(s).`,
+        `Option 7 v9 engine completed: ${confirmedCount} confirmed finding(s) across ${result.assets.length} crown-jewel asset(s).`,
         {
-          forksCreated: result.forksCreated, prefixCachePreservedCount: result.prefixCachePreservedCount,
-          negativeCacheHits: result.negativeCacheHits, capabilityUnlocks: result.capabilityUnlocks,
+          assets: result.assets.length, forks: result.forksCreated, forksCreated: result.forksCreated,
+          probes: m?.probesSent ?? 0, negCacheHits: result.negativeCacheHits, negativeCacheHits: result.negativeCacheHits,
+          confirmedCount, confirmedFindings: result.confirmedFindings.length,
+          costUsd, tokens: m?.tokens ?? 0, elapsedMs, terminationReason: m?.terminationReason ?? 'completed',
+          prefixCachePreservedCount: result.prefixCachePreservedCount, capabilityUnlocks: result.capabilityUnlocks,
           raceBurstsExecuted: result.raceBurstsExecuted, autoCompiledDrafts: result.autoCompiledDrafts,
-          confirmedFindings: result.confirmedFindings.length, policyDenials: result.policyDenials,
+          policyDenials: result.policyDenials,
         },
       )
+      seam.onComplete?.(result)
       return true
     })
     .catch((err: unknown) => {
@@ -135,6 +164,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         'v9.option7.failed',
         `Option 7 v9 engine failed: ${err instanceof Error ? err.message : String(err)}`,
       )
+      seam.onError?.(err)
       return false
     })
 }

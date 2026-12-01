@@ -83,7 +83,7 @@ import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
-import { maybeRunV9Option7Engine } from './v9/index.ts'
+import { buildV9LiveSeam, maybeRunV9Option7Engine, shouldUseV9Option7Engine } from './v9/index.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -2087,13 +2087,13 @@ export class Execution {
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
-    if (maybeRunV9Option7Engine({ storage: this.storage }, run)) return
-    const controller = new AbortController()
+    const useV9 = !this.deterministicOnly && shouldUseV9Option7Engine(), controller = new AbortController()
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
-    const spawned = this.spawnRunTask(run.id, 'threat-model', async () => {
+    const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
       try {
-        await this.reconPlanner.runThreatModel(run, profiles, task)
+        const v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.maxDurationMs, profiles, signal, permitted: (r, o) => this.permitted(r, o) }, run), run) : null
+        await (v9Run ?? this.reconPlanner.runThreatModel(run, profiles, task))
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return
         const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
