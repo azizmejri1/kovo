@@ -39,7 +39,7 @@ import {
 import { collectWorldGraphFromStore, serializeWorldGraph } from '../../src/server/discovery/graph/world-graph.ts'
 import { promoteExchangeSecretCapabilities } from '../../src/server/orchestration/exec-exchange.ts'
 import { maintainGreyBoxDispatchQueue } from '../../src/server/orchestration/planner/greybox-coverage.ts'
-import { redact, redactJsonValue, redactZdrJsonValue } from '../../src/server/redact.ts'
+import { redact, redactHeaders, redactJsonValue, redactZdrJsonValue, SENSITIVE_HTTP_HEADER_RE } from '../../src/server/redact.ts'
 import { SseToolCallArgTracker, TOOL_CALL_JSON_REPAIR_HINT } from '../../src/server/runtime/llm/provider.ts'
 import { detectMalformedToolCallArgs, formatMalformedToolArgsError } from '../../src/server/runtime/agent/session-middleware.ts'
 import type { Run, Store as StoreType } from '../../src/server/store.ts'
@@ -337,8 +337,6 @@ test('1b: createOriginRouteHintResolver lookup spy — lazy on 404 only, TTL-bou
 const SIGNING_FIELDS = ['webhookSigningSalt', 'signingKey', 'clientSecret', 'webhookSecret', 'hmacSecret', 'signingSecret'] as const
 const TOKEN_FIELDS = ['apiKey', 'accessToken', 'delegationToken', 'serviceToken'] as const
 const SECRET_HEADERS = ['x-delegation-key', 'X-Webhook-Signing-Secret', 'X-Api-Key', 'X-Signing-Key', 'X-Service-Token'] as const
-/** Header names the value-redaction contract already covers (strictly asserted). */
-const STRICT_REDACTED_HEADERS = new Set(['x-api-key'])
 
 interface ChaosShape {
   id: number
@@ -403,13 +401,11 @@ function buildChaosShapeCore(id: number): Omit<ChaosShape, 'headerCanaries'> {
 
 test('2: 32+ seeded response shapes — raw canaries never reach planner/ledger/world-graph, field & header names survive', async () => {
   const SHAPES = Array.from({ length: 36 }, (_, i) => buildChaosShape(i))
-  // Strict leak set: every body canary (including `*Salt`-keyed signing material) + canaries carried in
-  // headers the redaction layer is contracted to scrub (x-api-key). Other fingerprinted secret headers are
-  // pinned by the known-gap test 2b below.
+  // Strict leak set: every body canary (including `*Salt`-keyed signing material) + every secret response header canary.
   const saltKeyed = (s: ChaosShape, c: string): boolean => new RegExp(`Salt["']?\\s*[:=]\\s*["']?${c}`).test(s.body)
   const strictLeakSet = (s: ChaosShape): string[] => [
     ...s.canaries,
-    ...s.headerCanaries.filter(h => STRICT_REDACTED_HEADERS.has(h.header.toLowerCase())).map(h => h.value),
+    ...s.headerCanaries.map(h => h.value),
   ]
   assert.ok(SHAPES.some(s => s.canaries.some(c => saltKeyed(s, c))), 'corpus exercises salt-keyed fields (redaction + field-name fidelity strict)')
   assert.ok(SHAPES.length >= 32)
@@ -513,11 +509,17 @@ test('2: 32+ seeded response shapes — raw canaries never reach planner/ledger/
   }
 })
 
-test('2b: KNOWN GAP — every fingerprinted secret response header is also value-redacted (request_http + persisted row)', {
-  todo: 'broker SECRET_HEADER_NAME_RE fingerprints x-delegation-key / x-*-signing-* / x-service-token, but redact.ts SENSITIVE_HTTP_HEADER_RE only scrubs a narrower list, so those raw values reach request_http respHeaders and resp_headers_json (dual-classifier drift).',
-}, async () => {
+test('2b: every fingerprinted secret response header is value-redacted (request_http + persisted row) without benign-header FPs', async () => {
   const rng = mulberry32(0x2b2b)
-  const cases = SECRET_HEADERS.map(header => ({ header, value: syntheticCanary(rng) }))
+  const extraSecretHeaders = [
+    'X-Webhook-Signing-Salt',
+    'X-Hmac-Key',
+    'X-Hmac-Salt',
+    'X-Internal-Service-Secret',
+    'X-Custom-Signing-Token',
+    'X-Api-Secret',
+  ] as const
+  const cases = [...SECRET_HEADERS, ...extraSecretHeaders].map(header => ({ header, value: syntheticCanary(rng) }))
   const target = await listenLoopback((req, _b, res) => {
     const c = cases[Number(new URL(req.url ?? '/', 'http://x').pathname.split('/').at(-1))]
     if (!c) return sendJson(res, 404, {})
@@ -532,8 +534,33 @@ test('2b: KNOWN GAP — every fingerprinted secret response header is also value
       const r = await t.send(target.origin, 'GET', `/v1/hdr/${i}`)
       const row = storage.client.prepare('SELECT resp_headers AS rh FROM broker_exchanges WHERE id = ?').get(r.exchangeId) as { rh: string }
       if (JSON.stringify(r.respHeaders ?? {}).includes(c.value) || row.rh.includes(c.value)) leaked.push(c.header.toLowerCase())
+      assert.equal(r.respHeaders?.[c.header.toLowerCase()], '[redacted]', `${c.header} must be redacted to [redacted] in respHeaders`)
     }
     assert.deepEqual(leaked, [], `raw values leaked for fingerprinted secret headers: ${leaked.join(', ')}`)
+
+    // Benign metadata/routing headers stay intact (no false-positive redaction).
+    const benignHeaders: Record<string, string> = {
+      'content-type': 'application/json',
+      'cache-control': 'no-store',
+      'x-request-id': 'req_01928374',
+      'x-api-version': '2026-12-01',
+      'x-api-key-id': 'kid_public_01',
+      'x-signing-alg': 'hmac-sha256',
+      'x-signing-algorithm': 'ed25519',
+      'x-webhook-id': 'wh_evt_123',
+      'x-webhook-event': 'invoice.paid',
+      'x-webhook-timestamp': '1733000000',
+      'x-webhook-signature': 'v1=abcdef0123456789',
+      'x-service-name': 'billing-api',
+      'x-internal-trace': 'trace-987654',
+      'x-cache-key': 'pages:v2:home',
+      'x-idempotency-key': 'idem-abc-123',
+      'x-visible-header': 'ok-visible',
+    }
+    for (const key of Object.keys(benignHeaders)) {
+      assert.equal(SENSITIVE_HTTP_HEADER_RE.test(key), false, `benign header ${key} must not match SENSITIVE_HTTP_HEADER_RE`)
+    }
+    assert.deepEqual(redactHeaders(benignHeaders), benignHeaders)
   } finally {
     dispose()
     await closeLoopback(target.server)
