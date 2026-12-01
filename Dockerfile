@@ -54,6 +54,7 @@ COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/drizzle ./drizzle
 COPY --from=builder /app/worker/kovo_verify ./worker/kovo_verify
+COPY --from=builder /app/worker/analyzers.ts ./worker/analyzers.ts
 COPY --from=builder /app/LICENSE ./LICENSE
 
 RUN groupadd --gid 10001 kovo \

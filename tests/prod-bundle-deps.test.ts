@@ -5,12 +5,18 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import {
+  checkDockerfileCopies,
   checkProdDeps,
+  checkRepoDockerfileCopies,
   classifyPackage,
   collectProdImports,
   collectScanSources,
+  dockerignoreMatcher,
   extractBundleStaticImports,
+  extractRuntimeImports,
+  imagePathsOf,
   packageNameOf,
+  parseDockerfileStages,
 } from '../scripts/check-prod-deps.ts'
 import type { PackageJsonLike, PackageLockLike } from '../scripts/check-prod-deps.ts'
 
@@ -95,12 +101,12 @@ test('fails closed on lock drift: direct dependency still marked dev, devOptiona
   assert.equal(classifyPackage('zod', PKG, LOCK).reason, null)
 })
 
-test('ignores import type, type-only bindings, node:* and bare builtins, and relative paths', () => {
+test('ignores statement-level import type / export type, node:* and bare builtins, and relative paths', () => {
   const { staticImports, dynamicImports } = collectProdImports({
     rel: 'src/server/types.ts',
     text: [
       "import type ts from 'typescript'",
-      "import { type Plugin } from 'vite'",
+      "import type { Plugin } from 'vite'",
       "export type { UserConfig } from 'vite'",
       "import { readFileSync } from 'node:fs'",
       "import path from 'path'",
@@ -110,6 +116,28 @@ test('ignores import type, type-only bindings, node:* and bare builtins, and rel
   })
   assert.deepEqual(staticImports, [])
   assert.deepEqual(dynamicImports, [])
+})
+
+test('inline-only `{ type A }` import/export clauses still load the module under Node type stripping', () => {
+  const text = [
+    "import type { A } from 'erased-a'",
+    "import { type B } from 'kept-b'",
+    "import { type C, type D as E } from './kept-local.ts'",
+    "export type { F } from 'erased-f'",
+    "export { type G } from 'kept-g'",
+    "import { type H, value } from 'mixed-h'",
+  ].join('\n')
+  const kinds = extractRuntimeImports(text, 'src/server/x.ts').map(e => [e.specifier, e.kind])
+  assert.deepEqual(kinds, [
+    ['erased-a', 'typeOnly'],
+    ['kept-b', 'value'],
+    ['./kept-local.ts', 'value'],
+    ['erased-f', 'typeOnly'],
+    ['kept-g', 'value'],
+    ['mixed-h', 'value'],
+  ])
+  const report = checkProdDeps({ packageJson: PKG, lock: LOCK, sources: [{ rel: 'src/server/p.ts', text: "import { type Plugin } from 'vite'" }] })
+  assert.deepEqual(report.violations.map(v => [v.pkg, v.reason]), [['vite', 'dev-dependency']])
 })
 
 test('dynamic import()/require() are reported as optional, never as static violations', () => {
@@ -157,6 +185,21 @@ test('scan set: serve.ts closure + src/server/** (tests excluded) + build/server
     write('package.json', JSON.stringify({ name: 'fixture', dependencies: { zod: '4' }, devDependencies: { typescript: '5' } }))
     write('package-lock.json', JSON.stringify({ packages: { 'node_modules/zod': {}, 'node_modules/typescript': { dev: true } } }))
     write('scripts/serve.ts', "import { d } from '../src/domain.ts'\nexport const s = d")
+    write('scripts/cli.ts', "import { w } from '../worker/helper.ts'\nexport const c = w")
+    write('worker/helper.ts', "import type { T } from './types-only.ts'\nexport const w: T = 1")
+    write('worker/types-only.ts', 'export type T = number')
+    write('worker/uncopied.ts', 'export const u = 1')
+    write('src/server/worker-user.ts', "import { u } from '../../worker/uncopied.ts'\nexport const x = u")
+    write('Dockerfile', [
+      'FROM node:24 AS builder',
+      'WORKDIR /app',
+      'COPY . .',
+      'FROM node:24 AS runtime',
+      'WORKDIR /app',
+      'COPY --from=builder /app/scripts ./scripts',
+      'COPY --from=builder /app/src ./src',
+      'COPY --from=builder /app/worker/helper.ts ./worker/helper.ts',
+    ].join('\n'))
     write('src/domain.ts', "import * as z from 'zod'\nexport const d = z")
     write('src/unreached.ts', "import ts from 'typescript'\nexport const u = ts")
     write('src/server/runtime.ts', "import ts from 'typescript'\nexport const r = ts")
@@ -168,9 +211,13 @@ test('scan set: serve.ts closure + src/server/** (tests excluded) + build/server
     assert.equal(withBuild.buildScanned, true)
     assert.deepEqual(withBuild.sources.map(s => s.rel), [
       'build/server/server.js',
+      'scripts/cli.ts',
       'scripts/serve.ts',
       'src/domain.ts',
       'src/server/runtime.ts',
+      'src/server/worker-user.ts',
+      'worker/helper.ts',
+      'worker/uncopied.ts',
     ])
     const noBuild = collectScanSources(dir, { includeBuild: false })
     assert.equal(noBuild.buildScanned, false)
@@ -178,11 +225,26 @@ test('scan set: serve.ts closure + src/server/** (tests excluded) + build/server
 
     const cli = spawnSync(process.execPath, [join(ROOT, 'scripts', 'check-prod-deps.ts'), '--root', dir, '--json'], { encoding: 'utf8' })
     assert.equal(cli.status, 1, cli.stderr)
-    const parsed = JSON.parse(cli.stdout) as { violations: Array<{ file: string; pkg: string; reason: string }> }
+    const parsed = JSON.parse(cli.stdout) as {
+      violations: Array<{ file: string; pkg: string; reason: string }>
+      dockerfile: { stage: string; violations: Array<{ file: string; importedBy: string; line: number; reason: string }> }
+    }
     assert.deepEqual(parsed.violations.map(v => [v.file, v.pkg, v.reason]), [
       ['build/server/server.js', 'typescript', 'dev-dependency'],
       ['src/server/runtime.ts', 'typescript', 'dev-dependency'],
     ])
+    assert.equal(parsed.dockerfile.stage, 'runtime')
+    // worker/types-only.ts is reached only via `import type` (erased) -> not required in the image.
+    assert.deepEqual(parsed.dockerfile.violations.map(v => [v.file, v.importedBy, v.line, v.reason]), [
+      ['worker/uncopied.ts', 'src/server/worker-user.ts', 1, 'not-copied'],
+    ])
+
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'fixture', dependencies: { zod: '4', typescript: '5' } }))
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ packages: { 'node_modules/zod': {}, 'node_modules/typescript': {} } }))
+    writeFileSync(join(dir, 'Dockerfile'), `${readFileSync(join(dir, 'Dockerfile'), 'utf8')}\nCOPY --from=builder /app/worker ./worker\n`)
+    const fixed = spawnSync(process.execPath, [join(ROOT, 'scripts', 'check-prod-deps.ts'), '--root', dir], { encoding: 'utf8' })
+    assert.equal(fixed.status, 0, fixed.stdout + fixed.stderr)
+    assert.match(fixed.stdout, /check-prod-deps: PASS/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -201,6 +263,93 @@ test('real repo: every static runtime package import is reachable under npm ci -
   assert.equal(Object.hasOwn(packageJson.dependencies ?? {}, 'typescript'), true, 'typescript must be a production dependency')
   assert.equal(Object.hasOwn(packageJson.devDependencies ?? {}, 'typescript'), false)
   assert.equal(lock.packages?.['node_modules/typescript']?.dev, undefined, 'package-lock must not mark typescript dev:true')
+})
+
+test('Dockerfile model: stages, WORKDIR, COPY . ., --from chains, file vs dir dests, external images, unmodelled globs', () => {
+  const dirs = new Set(['src', 'worker', 'worker/kovo_verify', 'scripts'])
+  const stages = parseDockerfileStages([
+    '# syntax=docker/dockerfile:1',
+    'FROM docker:27-cli AS docker-cli',
+    'FROM node:24 AS builder',
+    'WORKDIR /app',
+    'COPY package.json package-lock.json ./',
+    'COPY . .',
+    'FROM builder AS mid',
+    'FROM node:24 AS runtime',
+    'WORKDIR /srv',
+    'WORKDIR app',
+    'COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker',
+    'COPY --from=mid /app/src ./src',
+    'COPY --from=builder /app/worker/analyzers.ts ./worker/analyzers.ts',
+    'COPY --from=builder /app/worker/kovo_verify \\',
+    '     ./worker/kovo_verify',
+    'COPY --from=builder ["/app/LICENSE", "/app/README.md", "./docs/"]',
+    'COPY --from=builder /app/scripts/*.ts ./scripts/',
+    'COPY --from=builder / /full',
+  ].join('\n'), rel => dirs.has(rel))
+  assert.deepEqual(stages.map(s => [s.name, s.workdir]), [['docker-cli', '/'], ['builder', '/app'], ['mid', '/app'], ['runtime', '/srv/app']])
+  const runtime = stages[3]
+  assert.deepEqual(imagePathsOf(runtime, 'src/server/x.ts'), ['/srv/app/src/server/x.ts', '/full/app/src/server/x.ts'])
+  assert.deepEqual(imagePathsOf(runtime, 'worker/analyzers.ts'), ['/srv/app/worker/analyzers.ts', '/full/app/worker/analyzers.ts'])
+  assert.deepEqual(imagePathsOf(runtime, 'worker/kovo_verify/a.py'), ['/srv/app/worker/kovo_verify/a.py', '/full/app/worker/kovo_verify/a.py'])
+  assert.deepEqual(imagePathsOf(runtime, 'LICENSE'), ['/srv/app/docs/LICENSE', '/full/app/LICENSE'])
+  assert.deepEqual(imagePathsOf(runtime, 'worker/bridge.ts'), ['/full/app/worker/bridge.ts'])
+  assert.deepEqual(imagePathsOf(runtime, 'package.json'), ['/full/app/package.json', '/full/app/package.json'])
+  assert.deepEqual(runtime.unmodelled.map(u => [u.source, u.line]), [['/app/scripts/*.ts', 17]])
+  // An unmodelled glob covers nothing (fail closed) — scripts/serve.ts is not placed under /srv/app.
+  assert.equal(imagePathsOf(runtime, 'scripts/serve.ts').includes('/srv/app/scripts/serve.ts'), false)
+})
+
+test('.dockerignore matcher follows Docker semantics (root-anchored, dir exclusion, **, ! re-include, last rule wins)', () => {
+  const ignored = dockerignoreMatcher(['# comment', 'tests', '*.log', '**/fixtures', 'docs/', '!docs/keep.md', '/build'].join('\n'))
+  assert.equal(ignored('tests/a.test.ts'), 'tests')
+  assert.equal(ignored('src/tests/a.ts'), null, 'non-** patterns are root-anchored')
+  assert.equal(ignored('boot.log'), '*.log')
+  assert.equal(ignored('logs/boot.log'), null, '`*` never crosses a directory separator')
+  assert.equal(ignored('src/server/fixtures/x.ts'), '**/fixtures')
+  assert.equal(ignored('docs/a.md'), 'docs/')
+  assert.equal(ignored('docs/keep.md'), null)
+  assert.equal(ignored('build/server/server.js'), '/build')
+  assert.equal(ignored('worker/analyzers.ts'), null)
+})
+
+test('Dockerfile COPY guard: fails closed on a dockerignored runtime file and on a missing runtime stage', () => {
+  const imp = { target: 'worker/analyzers.ts', from: 'src/server/a.ts', line: 3, specifier: '../../worker/analyzers.ts', syntax: 'import' as const }
+  const dockerfile = 'FROM node:24 AS builder\nWORKDIR /app\nCOPY . .\nFROM node:24 AS runtime\nWORKDIR /app\nCOPY --from=builder /app/worker ./worker\nCOPY --from=builder /app/src ./src\n'
+  const base = { dockerfile, roots: ['src/server/a.ts'], localImports: [imp], isDirectory: (rel: string) => rel === 'worker' || rel === 'src' }
+  assert.deepEqual(checkDockerfileCopies(base).violations, [])
+  const ignoredReport = checkDockerfileCopies({ ...base, dockerignore: 'worker/analyzers.ts\n' })
+  assert.deepEqual(ignoredReport.violations.map(v => [v.file, v.reason]), [['worker/analyzers.ts', 'dockerignored']])
+  const empty = checkDockerfileCopies({ ...base, dockerfile: '# no stages\n' })
+  assert.equal(empty.violations.length, 1)
+  assert.equal(empty.stage, '(none)')
+})
+
+test('real repo Dockerfile: the runtime stage carries every repo-local runtime file (and the guard catches a dropped COPY like worker/analyzers.ts)', () => {
+  const scan = collectScanSources(ROOT, { includeBuild: false })
+  assert.ok(scan.sources.some(s => s.rel === 'scripts/cli.ts'), 'scan set must include scripts/cli.ts')
+  assert.ok(scan.sources.some(s => s.rel === 'worker/analyzers.ts'), 'closure must follow src/server/** into worker/analyzers.ts')
+  const fixed = checkRepoDockerfileCopies(ROOT, scan)
+  assert.ok(fixed, 'repo root must have a Dockerfile')
+  assert.equal(fixed.stage, 'runtime')
+  assert.equal(fixed.appRoot, '/app')
+  assert.deepEqual(fixed.violations.map(v => v.detail), [])
+  assert.deepEqual(fixed.unmodelled, [])
+
+  const dockerfile = readFileSync(join(ROOT, 'Dockerfile'), 'utf8')
+  const copyLine = /^COPY --from=builder \/app\/worker\/analyzers\.ts \.\/worker\/analyzers\.ts\n/m
+  assert.match(dockerfile, copyLine)
+  const broken = checkDockerfileCopies({
+    dockerfile: dockerfile.replace(copyLine, ''),
+    dockerignore: readFileSync(join(ROOT, '.dockerignore'), 'utf8'),
+    roots: scan.sources.map(s => s.rel),
+    localImports: scan.localImports,
+    isDirectory: rel => ['src', 'scripts', 'build', 'public', 'drizzle', 'worker', 'worker/kovo_verify'].includes(rel),
+  })
+  assert.deepEqual(broken.violations.map(v => [v.file, v.reason, v.importedBy]), [
+    ['worker/analyzers.ts', 'not-copied', 'src/server/verify/floor/floor-recipe-engine.ts'],
+  ])
+  assert.match(broken.violations[0].detail, /COPY --from=builder \/app\/worker\/analyzers\.ts \.\/worker\/analyzers\.ts/)
 })
 
 function sanitizeBootLog(logs: string): { status: number | null; out: string; stderr: string } {
