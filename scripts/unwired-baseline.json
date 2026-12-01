@@ -140,6 +140,7 @@
     "src/server/tier3-approval.ts::bindBatchApprovalDecision",
     "src/server/tier3-approval.ts::registerBatchStateChangeGrants",
     "src/server/unified-diff.ts::validateUnifiedDiff",
+    "src/server/v9/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
     "src/server/verify-claims.ts::VERIFY_RESULT_MARKER",
     "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",
     "src/server/verify/floor/floor-recipes.ts::FLOOR_RECIPE_IDS",
@@ -176,6 +177,12 @@
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/v9/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
+      "owner": "bughunt-xhigh-batch-01",
+      "ticket": "S02-V9-RACE-BURST-RAW-SOCKET-RETIRE",
+      "expires": "2026-12-15"
     },
     {
       "key": "src/server/verify/floor/floor-recipe-engine.ts::buildReplayReceipt",

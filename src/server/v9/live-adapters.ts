@@ -13,7 +13,7 @@ import type { Finding, HttpMethod } from '../../domain.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '../boundary/custody/principal.ts'
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
-import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../boundary/transport/broker.ts'
+import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import type { RoleName } from '../oracle-invariants.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
@@ -35,9 +35,10 @@ import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
+import { attachRawCapture } from './option7-coordinator.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
-  Option7RunResult, Option7Verifier,
+  Option7RaceTransport, Option7RunResult, Option7Verifier, RawResponseCapture,
 } from './option7-coordinator.ts'
 import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
@@ -59,6 +60,7 @@ export interface V9LiveSeamHost {
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const PERSONA_OWNED_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie'])
 const SDK_DIR = resolve(fileURLToPath(new URL('../../../worker/kovo_verify', import.meta.url)))
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
@@ -85,10 +87,10 @@ function effectiveDurationMs(run: Run, fallbackMaxMs: number): number {
   return Number.isFinite(cap) && cap > 0 ? cap : (Number.isFinite(fallbackMaxMs) && fallbackMaxMs > 0 ? fallbackMaxMs : 30 * 60_000)
 }
 
-/** Clamp run turn budget (`workerMaxTurns`) into a healthy live Option 7 per-branch turn allowance. */
+/** Clamp run turn budget (`workerMaxTurns`) into a balanced per-asset Option 7 turn allowance [18, 28]. */
 function computeV9MaxTurnsPerBranch(run: Run): number {
   const raw = Number((run as { config?: { workerMaxTurns?: number } }).config?.workerMaxTurns ?? run.workerMaxTurns)
-  return Math.max(24, Math.min(60, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 36))
+  return Math.max(18, Math.min(28, Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 24))
 }
 
 /** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
@@ -210,7 +212,8 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   })
   const hasAnon = authPrincipals.some(p => { const id = p.id.toLowerCase(); return id === 'anon' || id === 'anonymous' })
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
-  const lowPrivAuthIds = authPrincipals.filter(p => p.privilegeTier !== 'high' && !p.multiTenant).map(p => p.id)
+  const activeLowPrivIds = authPrincipals.filter(p => p.privilegeTier !== 'high' && !p.multiTenant && p.authState !== 'revoked').map(p => p.id)
+  const lowPrivAuthIds = activeLowPrivIds.length > 0 ? activeLowPrivIds : authPrincipals.filter(p => p.privilegeTier !== 'high' && !p.multiTenant).map(p => p.id)
   const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(lowPrivAuthIds.length > 0 ? lowPrivAuthIds : authPrincipals.map(p => p.id))])]
   return {
     personas, principals,
@@ -253,55 +256,57 @@ function buildV9Grant(host: V9LiveSeamHost, run: Run, assignmentId: string, pers
   }
 }
 
-function createV9BrokerTransport(
-  host: V9LiveSeamHost, run: Run, assignmentId: string, grant: Grant, secrets: readonly NamedSecret[],
-  metrics: V9LiveMetrics, recordedExchanges: RecordedRequestExchange[], deadlineMs: number,
-): Option7HttpTransport {
-  return async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
-    assertRunLimit(host, run.id, metrics, deadlineMs)
-    const method = normalizeMethod(req.method), pathAndQuery = buildPathAndQuery(req.path, req.query)
-    const usePersona = Boolean(req.principalId && !req.capabilityId && grant.personas?.has(req.principalId))
-    const headers: Record<string, string> = {}
-    for (const [k, v] of Object.entries(req.headers)) {
-      const lower = k.toLowerCase()
-      if (!usePersona || (lower !== 'authorization' && lower !== 'proxy-authorization' && lower !== 'cookie')) headers[k] = v
-    }
-    let rawCapture: { body: string; headers: Record<string, string> } | null = null
-    const brokerReq: BrokerHttpRequest = {
-      origin: req.origin, method, pathAndQuery, headers, ...(req.body !== undefined ? { body: req.body } : {}),
-      ...(usePersona && req.principalId ? { persona: req.principalId } : {}),
-      runId: run.id, assignmentId, scopeRevision: run.scopeRevision, secrets, onRawResponse: raw => { rawCapture = raw },
-    }
-    const res: BrokerExchangeResult = await host.broker.executeHttp(brokerReq, grant, host.signal)
-    metrics.probesSent += 1
-    const saved = host.storage.recordExchange({
-      runId: run.id, assignmentId, scopeRevision: run.scopeRevision, origin: res.origin, finalOrigin: res.finalOrigin,
-      redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery,
-      personaHandle: res.personaHandle ?? req.principalId ?? null, status: res.status, mediaType: res.mediaType,
-      reqHeaders: res.reqHeaders, respHeaders: res.respHeaders, body: res.body, durationMs: res.durationMs, secrets,
-    })
-    host.storage.noteEndpointProbe({
-      runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method,
-      pathAndQuery: res.pathAndQuery, testedClass: 'v9_option7', source: 'surface_probe', status: res.status,
-    })
-    const cap = rawCapture as { body: string; headers: Record<string, string> } | null
-    const traceBody = cap?.body ?? res.body, traceHeaders = cap?.headers ?? res.respHeaders
-    const reqJson = tryJson(req.body), respJson = tryJson(traceBody)
-    const mergedReqHeaders: Record<string, string> = {}
-    for (const [k, v] of Object.entries(res.reqHeaders)) mergedReqHeaders[k.toLowerCase()] = v
-    for (const [k, v] of Object.entries(req.headers)) mergedReqHeaders[k.toLowerCase()] = v
-    recordedExchanges.push({
-      exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery,
-      ...(usePersona && req.principalId ? { persona: req.principalId } : {}), requestHeaders: mergedReqHeaders,
-      ...(req.body !== undefined ? { requestBody: req.body } : {}), ...(reqJson !== undefined ? { requestJson: reqJson } : {}),
-      status: res.status, mediaType: res.mediaType, responseHeaders: traceHeaders, responseBody: traceBody,
-      ...(respJson !== undefined ? { responseJson: respJson } : {}), timestampMs: Date.now(),
-    })
-    return {
-      status: res.status, exchangeId: saved.id, headers: traceHeaders, bodyText: stripNamedSecrets(traceBody, secrets), durationMs: res.durationMs,
-      stateMutated: MUTATION_METHODS.has(method) && res.status >= 200 && res.status < 300,
-    }
-  }
+interface V9EgressCtx {
+  readonly host: V9LiveSeamHost; readonly run: Run; readonly assignmentId: string; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
+  readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly deadlineMs: number }
+
+/** Engine request -> broker request (persona injection by the broker; raw bytes only via the host-only hook). */
+function toBrokerRequest(e: V9EgressCtx, req: EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
+  const usePersona = Boolean(req.principalId && !req.capabilityId && e.grant.personas?.has(req.principalId))
+  const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
+  return { usePersona, brokerReq: {
+    origin: req.origin, method: normalizeMethod(req.method), pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}),
+    ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}),
+    runId: e.run.id, assignmentId: e.assignmentId, scopeRevision: e.run.scopeRevision, secrets: e.secrets, onRawResponse: onRaw,
+  } }
+}
+
+/** Persist one broker exchange; the engine-visible response carries ONLY broker-redacted body/headers. */
+function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: boolean, res: BrokerExchangeResult, raw: RawResponseCapture | null): EngineHttpResponse {
+  const { host, run, assignmentId, secrets } = e; e.metrics.probesSent += 1
+  const saved = host.storage.recordExchange({
+    runId: run.id, assignmentId, scopeRevision: run.scopeRevision, origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery,
+    personaHandle: res.personaHandle ?? req.principalId ?? null, status: res.status, mediaType: res.mediaType, reqHeaders: res.reqHeaders, respHeaders: res.respHeaders, body: res.body, durationMs: res.durationMs, secrets,
+  })
+  host.storage.noteEndpointProbe({ runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, testedClass: 'v9_option7', source: 'surface_probe', status: res.status })
+  // Host-only kernel trace keeps the raw capture (never model-visible); minting reads it via attachRawCapture.
+  const traceBody = raw?.body ?? res.body, traceHeaders = { ...(raw?.headers ?? res.respHeaders) }
+  const reqJson = tryJson(req.body), respJson = tryJson(traceBody)
+  const mergedReqHeaders = Object.fromEntries([...Object.entries(res.reqHeaders), ...Object.entries(req.headers)].map(([k, v]) => [k.toLowerCase(), v]))
+  e.recordedExchanges.push({
+    exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, ...(usePersona && req.principalId ? { persona: req.principalId } : {}), requestHeaders: mergedReqHeaders,
+    ...(req.body !== undefined ? { requestBody: req.body } : {}), ...(reqJson !== undefined ? { requestJson: reqJson } : {}), status: res.status, mediaType: res.mediaType,
+    responseHeaders: traceHeaders, responseBody: traceBody, ...(respJson !== undefined ? { responseJson: respJson } : {}), timestampMs: Date.now() })
+  return attachRawCapture({ status: res.status, exchangeId: saved.id, headers: res.respHeaders, bodyText: stripNamedSecrets(res.body, secrets), durationMs: res.durationMs,
+    stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
+}
+
+const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
+  assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
+  let raw: RawResponseCapture | null = null
+  const { brokerReq, usePersona } = toBrokerRequest(e, req, r => { raw = r })
+  return recordV9Exchange(e, req, usePersona, await e.host.broker.executeHttp(brokerReq, e.grant, e.host.signal), raw)
+}
+
+/** Synchronized burst through broker `executeRaceBurst` (kill switch, scope, tier/approval, rps, audit) + up-front request-budget charge. */
+const createV9BrokerRaceTransport = (e: V9EgressCtx): Option7RaceTransport => async req => {
+  assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
+  const fresh = e.host.storage.run(e.run.id)
+  if (fresh.budgetRequests > 0 && fresh.spentRequests + req.count > fresh.budgetRequests) throw new BrokerDenied(`race_burst of ${req.count} request(s) would exceed the run request budget (${fresh.spentRequests}/${fresh.budgetRequests}).`)
+  const raws: Array<RawResponseCapture | null> = Array.from({ length: req.count }, () => null)
+  const built = raws.map((_, i) => toBrokerRequest(e, req, r => { raws[i] = r }, req.timeoutMs))
+  const { results } = await e.host.broker.executeRaceBurst(built.map(b => b.brokerReq), e.grant, e.host.signal)
+  return results.map((res, i) => recordV9Exchange(e, req, built[i]?.usePersona ?? false, res, raws[i] ?? null))
 }
 
 function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: boolean): WorkerBackend | null {
@@ -501,7 +506,7 @@ function createV9KernelVerifier(
 
 /** Build the complete live Option 7 v9 execution seam for an authorized `Execution` run. */
 export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam {
-  const startedAt = Date.now(), deadlineMs = computeV9DeadlineMs(startedAt, effectiveDurationMs(run, host.maxDurationMs))
+  const startedAt = Date.now(), maxDurationMs = effectiveDurationMs(run, host.maxDurationMs), deadlineMs = computeV9DeadlineMs(startedAt, maxDurationMs)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt, terminationReason: 'completed' }
   const pool = resolveProfilePoolForRole('tactical', host.profiles)
   if (pool.length === 0) return { storage: host.storage }
@@ -514,9 +519,10 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const routes = bootstrapV9Routes(host.storage, run)
   const grant = buildV9Grant(host, run, assignment.id, personas, secrets)
   const recordedExchanges: RecordedRequestExchange[] = []
-  const v9Transport = createV9BrokerTransport(host, run, assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs)
+  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs }
+  const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress)
   const v9TurnDriver = createV9TurnDriver({
-    storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs,
+    storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
     ...(host.turnTimeouts ? { turnTimeouts: host.turnTimeouts } : {}),
     checkRunLimit: () => checkRunLimit(host, run.id, metrics, deadlineMs),
     assertRunLimit: () => assertRunLimit(host, run.id, metrics, deadlineMs),
@@ -563,9 +569,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     } catch { /* ignore if closed */ }
   }
   return {
-    storage: host.storage, v9TurnDriver, v9Transport, v9Verifier, v9RepoDir,
-    routes, allowedOrigins: approvedOrigins, maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run),
-    principals, principalScopePolicy: scopePolicy, signal: host.signal,
+    storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, v9Verifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
+    maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs),
     onFact,
     getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),

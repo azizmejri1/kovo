@@ -18,7 +18,9 @@ import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
 import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
-import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type GridCapabilityTransport, type MintedCapabilityKind, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
+import { extractAuthXRayCodeSlices } from './source-tools.ts'
+import { bindingForTransport, extractMintedCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
+import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
 export interface EngineHttpRequest {
   readonly origin: string; readonly method: string; readonly path: string
@@ -32,12 +34,19 @@ export interface EngineHttpResponse {
 }
 
 export type Option7HttpTransport = (req: EngineHttpRequest) => Promise<EngineHttpResponse>
+export interface EngineRaceBurstRequest extends EngineHttpRequest { readonly count: number; readonly timeoutMs?: number }
+/** Scoped synchronized-burst seam (live: broker `executeRaceBurst`); returns one response per request actually sent. */
+export type Option7RaceTransport = (req: EngineRaceBurstRequest) => Promise<readonly EngineHttpResponse[]>
+export type RawResponseCapture = { readonly body: string; readonly headers: Readonly<Record<string, string>> }
+/** Host-private pre-redaction captures (capability minting only); a WeakMap is never serialized or model-visible. */
+const RAW_CAPTURES = new WeakMap<EngineHttpResponse, RawResponseCapture>()
+export function attachRawCapture(res: EngineHttpResponse, raw: RawResponseCapture | null): EngineHttpResponse { if (raw) RAW_CAPTURES.set(res, raw); return res }
 
 export type InvestigatorAction =
   | ({ readonly tool: 'http_send'; readonly callId?: string } & HttpSendArgs)
   | ({ readonly tool: 'race_burst'; readonly callId?: string } & RaceBurstArgs)
   | { readonly tool: 'fork_branch'; readonly callId?: string; readonly reason: string; readonly directive?: string }
-  | { readonly tool: 'verify_chain'; readonly callId?: string; readonly terminalExchangeId?: string }
+  | { readonly tool: 'verify_chain'; readonly callId?: string; readonly terminalExchangeId?: string; readonly invariant?: string; readonly hypothesis?: string }
   | { readonly tool: 'read_source'; readonly callId?: string; readonly path: string; readonly startLine?: number; readonly endLine?: number }
   | { readonly tool: 'grep_source'; readonly callId?: string; readonly query: string; readonly pathPrefix?: string; readonly maxMatches?: number }
   | { readonly tool: 'complete'; readonly callId?: string; readonly summary?: string }
@@ -50,7 +59,7 @@ interface HttpSendArgs {
 
 interface RaceBurstArgs {
   readonly principalId: string; readonly url: string; readonly method?: string
-  readonly headers?: Readonly<Record<string, string>>; readonly body?: string
+  readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly capabilityId?: string
   readonly count?: number; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>
 }
 
@@ -78,7 +87,7 @@ export interface Option7EngineDeps {
   readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
   readonly maxConcurrentBranches?: number; readonly maxForkDepth?: number; readonly compileMaxDepth?: number
   readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
-  readonly raceBurstCount?: number; readonly raceTimeoutMs?: number
+  readonly raceBurstCount?: number; readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
   readonly onFact?: (fact: Option7FactRecord) => void
 }
@@ -112,7 +121,8 @@ export interface Option7RunResult {
 
 const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'race_burst', 'fork_branch', 'verify_chain', 'complete']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source']
-const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16
+const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16, MAX_SOURCE_CALLS_PER_ASSET = 8
+const MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const valueDigest = (value: string): string => `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 12)}`
 
 function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
@@ -147,6 +157,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly toolCounts = { http_send: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
+  private readonly assetActivity = new Map<string, { sourceCalls: number; mutations: number; verifyCalls: number; nudged: boolean }>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0
@@ -231,7 +242,7 @@ class Option7Engine implements Option7ToolContext {
       return this.buildResult(assets, browserSnapshot)
     } finally {
       this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose()
-      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear()
+      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear()
       this.exchanges.length = 0; this.capabilityNodes.length = 0
     }
   }
@@ -250,9 +261,7 @@ class Option7Engine implements Option7ToolContext {
       this.grid.upsertRoute(candidate)
     }
     for (const origin of this.allowedOrigins) {
-      if (!coveredOrigins.has(origin)) {
-        this.grid.upsertRoute({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true })
-      }
+      if (!coveredOrigins.has(origin)) this.grid.upsertRoute({ routeKey: `${origin} GET /`, origin, method: 'GET', pathTemplate: '/', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true })
     }
   }
 
@@ -307,30 +316,41 @@ class Option7Engine implements Option7ToolContext {
   private async runAssetOwner(asset: CrownJewelAsset): Promise<void> {
     const policy = this.principalPolicy()
     const allowedPrincipalIds = 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
+    const preInlinedCodeSlices = this.hasSourceTools && this.authXRayState.report
+      ? extractAuthXRayCodeSlices(this.deps.repoDir!, asset, this.authXRayState.report) : undefined
     const systemPrompt = renderAssetOwnerSystemPrompt({
       asset, principals: this.deps.principals, allowedPrincipalIds, allowedOrigins: this.allowedOrigins,
       serviceOriginMap: this.serviceOriginMap, hasSourceTools: this.hasSourceTools,
-      authXRayBrief: this.authXRayState.brief, browserEndpointsCount: this.browserEndpointCount,
+      authXRayBrief: this.authXRayState.brief, preInlinedCodeSlices, browserEndpointsCount: this.browserEndpointCount,
     })
     const kickoff: ContextMessage = { role: 'user', content: `Begin the defensive verification sweep for asset '${asset.assetId}'. Falsify or refute each listed invariant with differential probes, then settle.` }
     const root = this.forks.createRootBranch(asset.assetId, [{ role: 'system', content: systemPrompt }, kickoff])
-    try {
-      await this.runBranchLoop(root.branchId, asset, this.maxTurns())
-    } finally {
+    try { await this.runBranchLoop(root.branchId, asset, this.maxTurns()) } finally {
       this.pendingBranchHints.delete(root.branchId)
       const cur = this.forks.getBranch(root.branchId)
       if (cur && cur.status === 'active') this.forks.pruneBranch(root.branchId, 'asset owner loop ended')
     }
   }
 
+  private activityFor(assetId: string) {
+    let act = this.assetActivity.get(assetId)
+    if (!act) { act = { sourceCalls: 0, mutations: 0, verifyCalls: 0, nudged: false }; this.assetActivity.set(assetId, act) }
+    return act
+  }
+
+  consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number } {
+    const act = this.activityFor(assetId)
+    if (act.sourceCalls >= MAX_SOURCE_CALLS_PER_ASSET) return { allowed: false, used: act.sourceCalls, limit: MAX_SOURCE_CALLS_PER_ASSET }
+    act.sourceCalls += 1
+    return { allowed: true, used: act.sourceCalls, limit: MAX_SOURCE_CALLS_PER_ASSET }
+  }
+
   async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
+    const act = this.activityFor(asset.assetId)
     for (let turn = 1; turn <= maxTurns; turn += 1) {
       if (this.checkStopReason() !== null) return
       const unread = this.bus.drainForAsset(asset.assetId)
-      if (unread.length > 0) {
-        const digest = renderEvidenceBusDigest(unread)
-        if (digest.length > 0) this.forks.appendDelta(branchId, { role: 'user', content: digest })
-      }
+      if (unread.length > 0) { const digest = renderEvidenceBusDigest(unread); if (digest.length > 0) this.forks.appendDelta(branchId, { role: 'user', content: digest }) }
       const branch = this.forks.getBranch(branchId)
       if (!branch || branch.status !== 'active') return
       const messages = this.forks.materializeMessages(branchId)
@@ -343,6 +363,8 @@ class Option7Engine implements Option7ToolContext {
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
+        if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
+        if (action.tool === 'verify_chain') act.verifyCalls += 1
         const summary = await executeInvestigatorAction(this, branchId, asset, action)
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: action }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
@@ -352,6 +374,10 @@ class Option7Engine implements Option7ToolContext {
       if (queuedHints && queuedHints.length > 0) {
         this.pendingBranchHints.delete(branchId)
         for (const hint of queuedHints) this.forks.appendDelta(branchId, { role: 'user', content: hint })
+      }
+      if (!settled && turn >= 10 && act.mutations === 0 && act.verifyCalls === 0 && !act.nudged) {
+        act.nudged = true
+        this.forks.appendDelta(branchId, { role: 'user', content: 'Action nudge: turn 10 reached with 0 state-changing requests and 0 verify_chain calls. Execute your concrete multi-step live chain (POST/PATCH/PUT/DELETE via http_send or race_burst) and call verify_chain({"terminalExchangeId":"..."}), or call complete.' })
       }
       if (settled) { this.forks.completeBranch(branchId, 'investigator settled the asset sweep'); return }
       const current = this.forks.getBranch(branchId)
@@ -406,8 +432,8 @@ class Option7Engine implements Option7ToolContext {
   }
 
   detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[] {
-    const minted: string[] = []
-    for (const c of extractMintedCandidates(response)) {
+    const minted: string[] = [], raw = RAW_CAPTURES.get(response)
+    for (const c of extractMintedCandidates(raw ? { ...response, bodyText: raw.body, headers: raw.headers } : response)) {
       if (c.value.length < 8 || c.value.length > 512 || minted.length >= 4 || this.mintedValues.has(c.value)) continue
       this.mintedValues.add(c.value)
       const capabilityId = `cap${++this.capabilitySeq}`
@@ -416,7 +442,8 @@ class Option7Engine implements Option7ToolContext {
         id: capabilityId, kind: c.kind, transport: c.transport, mintedOrigin: origin, mintedByExchangeId: exchangeId,
         parentExchangeIds: [], ...(principalId ? { ownerPrincipalId: principalId } : {}), valueDigest: valueDigest(c.value),
       })
-      this.capabilityNodes.push({ capabilityId, handle: `cap:${capabilityId}`, mintedByExchangeId: exchangeId, bindingLocation: c.binding, secretValueForRedaction: c.value })
+      this.capabilityNodes.push({ capabilityId, handle: `cap:${capabilityId}`, mintedByExchangeId: exchangeId, bindingLocation: bindingForTransport(c.transport),
+        ...(c.source !== undefined ? { sourceSelector: c.source } : {}), secretValueForRedaction: c.value })
       minted.push(capabilityId)
     }
     return minted
@@ -459,21 +486,10 @@ class Option7Engine implements Option7ToolContext {
     }
   }
 
-  maxTurns(): number {
-    return typeof this.deps.maxTurnsPerBranch === 'number' && Number.isFinite(this.deps.maxTurnsPerBranch) ? Math.max(1, Math.floor(this.deps.maxTurnsPerBranch)) : DEFAULT_TURNS_PER_BRANCH
-  }
-
-  private assetConcurrency(): number {
-    const raw = this.deps.assetConcurrency
-    return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(8, Math.max(1, Math.floor(raw))) : DEFAULT_ASSET_CONCURRENCY
-  }
-
-  private preferredOriginForAsset(asset: CrownJewelAsset): string {
-    return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1'
-  }
-
+  maxTurns(): number { return typeof this.deps.maxTurnsPerBranch === 'number' && Number.isFinite(this.deps.maxTurnsPerBranch) ? Math.max(1, Math.floor(this.deps.maxTurnsPerBranch)) : DEFAULT_TURNS_PER_BRANCH }
+  private assetConcurrency(): number { const raw = this.deps.assetConcurrency; return typeof raw === 'number' && Number.isFinite(raw) ? Math.min(8, Math.max(1, Math.floor(raw))) : DEFAULT_ASSET_CONCURRENCY }
+  private preferredOriginForAsset(asset: CrownJewelAsset): string { return asset.origins.find(o => o.startsWith('http://') || o.startsWith('https://')) ?? this.allowedOrigins[0] ?? 'http://127.0.0.1' }
   private emitFact(fact: Option7FactRecord): void { try { this.deps.onFact?.(fact) } catch { /* ignore */ } }
-
   private checkStopReason(): string | null {
     if (this.deps.signal?.aborted) { this.notes.push('aborted via signal'); return 'aborted' }
     const reason = this.deps.shouldStop?.() ?? null
@@ -500,67 +516,3 @@ class Option7Engine implements Option7ToolContext {
 }
 
 const systemOf = (messages: readonly ContextMessage[]): string => messages.find(m => m.role === 'system')?.content ?? ''
-
-interface MintedCandidate { readonly value: string; readonly kind: MintedCapabilityKind; readonly transport: GridCapabilityTransport; readonly binding: string }
-type MintedSpec = Omit<MintedCandidate, 'value'>
-
-const normalizeFieldKey = (raw: string): string => { let o = ''; for (const c of raw.toLowerCase()) if (c !== '_' && c !== '-') o += c; return o }
-
-const SESSION_BEARER: MintedSpec = { kind: 'session', transport: { kind: 'bearer' }, binding: 'Authorization' }
-const SCOPED_BEARER: MintedSpec = { kind: 'scoped_token', transport: { kind: 'bearer' }, binding: 'Authorization' }
-const API_KEY_HDR: MintedSpec = { kind: 'api_key', transport: { kind: 'header', headerName: 'x-api-key' }, binding: 'x-api-key' }
-const DELEGATION_HDR: MintedSpec = { kind: 'api_key', transport: { kind: 'header', headerName: 'x-delegation-key' }, binding: 'x-delegation-key' }
-const SIGNING_KEY_SPEC: MintedSpec = { kind: 'signing_key', transport: { kind: 'signing_key' }, binding: 'signing_key' }
-
-const TOKEN_FIELD_SPECS: ReadonlyMap<string, MintedSpec> = new Map<string, MintedSpec>([
-  ...(['token', 'sessiontoken', 'sessionid', 'authtoken', 'bearertoken'] as const).map(k => [k, SESSION_BEARER] as const),
-  ...(['accesstoken', 'idtoken', 'refreshtoken', 'pat', 'pattoken', 'scopedtoken', 'invitetoken', 'invitationtoken', 'delegationtoken'] as const).map(k => [k, SCOPED_BEARER] as const),
-  ...(['apikey', 'servicekey'] as const).map(k => [k, API_KEY_HDR] as const),
-  ['delegationkey', DELEGATION_HDR],
-  ...(['signingkey', 'signingsecret', 'signingsalt', 'hmacsecret', 'webhooksecret', 'secret', 'secrettoken', 'salt'] as const).map(k => [k, SIGNING_KEY_SPEC] as const),
-])
-
-const RESPONSE_HEADER_SPECS: Readonly<Record<string, MintedSpec>> = {
-  'x-api-key': API_KEY_HDR,
-  'x-delegation-key': DELEGATION_HDR,
-  'x-auth-token': { kind: 'session', transport: { kind: 'header', headerName: 'x-auth-token' }, binding: 'x-auth-token' },
-  'x-session-token': { kind: 'session', transport: { kind: 'header', headerName: 'x-session-token' }, binding: 'x-session-token' },
-}
-
-function extractMintedCandidates(response: EngineHttpResponse): MintedCandidate[] {
-  const out: MintedCandidate[] = []
-  if (typeof response.bodyText === 'string' && response.bodyText.length > 0) {
-    let parsed: unknown = null
-    try { parsed = JSON.parse(response.bodyText.slice(0, MAX_TRACE_BYTES)) } catch { parsed = null }
-    const queue: Array<{ node: unknown; depth: number }> = parsed !== null ? [{ node: parsed, depth: 0 }] : []
-    for (let visited = 0; queue.length > 0 && visited < 32 && out.length < 8; ) {
-      const { node, depth } = queue.shift()!
-      if (!node || typeof node !== 'object') continue
-      visited += 1
-      if (Array.isArray(node)) { if (depth < 3) for (const item of node.slice(0, 8)) queue.push({ node: item, depth: depth + 1 }); continue }
-      const rec = node as Record<string, unknown>
-      const hint = typeof rec.header === 'string' ? rec.header : (typeof rec.headerName === 'string' ? rec.headerName : '')
-      const customHdr = hint.trim().toLowerCase().startsWith('x-') ? hint.trim().toLowerCase() : null
-      for (const [key, val] of Object.entries(rec)) {
-        if (typeof val === 'string' && val.length >= 8 && val.length <= 512) {
-          const spec = TOKEN_FIELD_SPECS.get(normalizeFieldKey(key))
-          if (spec) {
-            const useCustom = customHdr !== null && spec.kind !== 'signing_key'
-            out.push({ value: val, kind: spec.kind, transport: useCustom ? { kind: 'header', headerName: customHdr } : spec.transport, binding: useCustom ? customHdr : spec.binding })
-          }
-        } else if (depth < 3 && val && typeof val === 'object') queue.push({ node: val, depth: depth + 1 })
-      }
-    }
-  }
-  for (const [k, v] of Object.entries(response.headers ?? {})) {
-    if (typeof v !== 'string' || v.length === 0) continue
-    const lower = k.toLowerCase()
-    if (lower === 'set-cookie') {
-      const pair = (v.split(';')[0] ?? '').trim()
-      if (pair.length >= 8 && pair.includes('=')) out.push({ value: pair, kind: 'session', transport: { kind: 'cookie' }, binding: 'Cookie' })
-    } else if (RESPONSE_HEADER_SPECS[lower] && v.trim().length >= 8) {
-      out.push({ value: v.trim(), ...RESPONSE_HEADER_SPECS[lower]! })
-    }
-  }
-  return out
-}

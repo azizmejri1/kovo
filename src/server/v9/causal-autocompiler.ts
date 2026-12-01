@@ -13,9 +13,10 @@
  * emitted artifact (raw material is scrubbed at normalization and replaced by sealed `cap:*`
  * handles); cycle-safe, depth-bounded (1..8) backwards provenance; deterministic output.
  */
-import { z } from 'zod'
-import { httpChainReplaySpecSchema } from '../../replay-spec.ts'
+import type { z } from 'zod'
+import type { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import type { CausalEdgeBinding } from '../composite-receipt.ts'
+import { buildReplaySpec, buildSnippet, clampText, compareStr, pathAndQueryOf } from './causal-autocompiler-emit.ts'
 
 // --- Constants (all literal; zero dynamic RegExp) ----------------------------
 const DEFAULT_MAX_DEPTH = 8, MAX_WALK_DEPTH = 8
@@ -41,7 +42,7 @@ export interface BrokerExchangeRecord {
   consumedCapabilities?: string[]; mintedCapabilities?: string[]; derivedCryptoBindings?: DerivedCryptoBindingRecord[]
 }
 export interface CapabilityNodeRecord {
-  capabilityId: string; handle?: string; kind?: string; mintedByExchangeId?: string; bindingLocation?: string
+  capabilityId: string; handle?: string; kind?: string; mintedByExchangeId?: string; bindingLocation?: string; /** Extraction source on the minting hop: `$.json.path` or `header:<name>` (falls back to bindingLocation). */ sourceSelector?: string
   consumedByExchangeIds?: string[]; consumedByExchangeId?: string; secretValueForRedaction?: string
   derivation?: { kind: 'hmac' | 'hash'; alg?: string; inputHandles: string[] }
 }
@@ -54,7 +55,6 @@ export interface CausalAutoCompilerOptions { maxDepth?: number }
 export type ImpactTier = 'privileged_state_mutation' | 'resource_mutation' | 'read_disclosure' | 'intermediate'
 /** The exact runtime `http_chain` replay spec type (`z.output` of Kovo's own zod schema). */
 export type CompiledReplaySpec = z.output<typeof httpChainReplaySpecSchema>
-type ReplayStepDraft = CompiledReplaySpec['steps'][number]
 
 export interface ReplayRequestDescriptor {
   origin: string; method: string; path: string; query?: Record<string, string>
@@ -91,7 +91,7 @@ export class CausalAutoCompileError extends Error {
   }
 }
 
-interface CapInfo { handle: string; minterExchangeId?: string; derivation?: { kind: 'hmac' | 'hash'; alg?: string; inputHandles: string[] }; bindingLocation?: string }
+interface CapInfo { handle: string; minterExchangeId?: string; derivation?: { kind: 'hmac' | 'hash'; alg?: string; inputHandles: string[] }; bindingLocation?: string; sourceSelector?: string }
 interface ConsumptionEntry { cap: CapInfo; edgeKind: 'value_binding' | 'derived_crypto_binding'; derivedHandle?: string; alg?: string }
 interface EdgeDraft { fromExchangeId: string; toExchangeId: string; kind: 'value_binding' | 'derived_crypto_binding'; cap: CapInfo; derivedHandle?: string; alg?: string }
 interface WalkResult { keptIds: Set<string>; edges: EdgeDraft[]; cycleBreaks: CycleBreakRecord[]; depthTruncations: DepthTruncationRecord[] }
@@ -105,10 +105,8 @@ interface NormalizedRun {
   consumed: Map<string, ConsumptionEntry[]>; secretTable: Map<string, string>
   redactedSecretCount: number; droppedCredentialHeaders: string[]
 }
-const compareStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 const chronologicalKey = (ex: Pick<BrokerExchangeRecord, 'seq' | 'timestamp' | 'exchangeId'>): string => `${String(ex.seq).padStart(12, '0')}:${String(ex.timestamp ?? ex.seq).padStart(16, '0')}:${ex.exchangeId}`
 const is2xx = (status: number): boolean => status >= 200 && status < 300
-const clampText = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, Math.max(1, max - 3))}...`)
 const cloneJson = (value: unknown): unknown => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
 const validPersona = (p: string | undefined): string | undefined => (typeof p === 'string' && PERSONA_HANDLE_RE.test(p) ? p : undefined)
 
@@ -140,12 +138,6 @@ function stripTrailingActionSegment(path: string): string {
   const segments = path.split('?')[0]!.split('/').filter(s => s.length > 0)
   if (segments.length > 1 && PRIVILEGED_ACTION_SEGMENTS.has(segments[segments.length - 1]!.toLowerCase())) segments.pop()
   return `/${segments.join('/')}`
-}
-
-function pathAndQueryOf(path: string, query?: Record<string, string>): string {
-  if (!query || Object.keys(query).length === 0) return path
-  const qs = Object.keys(query).sort(compareStr).map(k => `${encodeURIComponent(k)}=${encodeURIComponent(query[k]!)}`).join('&')
-  return qs.length > 0 ? `${path}?${qs}` : path
 }
 
 function setJsonPath(body: unknown, fieldPath: string, value: string): Record<string, unknown> {
@@ -218,7 +210,7 @@ function buildCapTable(nodes: readonly CapabilityNodeRecord[], exchanges: readon
   for (const node of [...nodes].sort((a, b) => compareStr(a.capabilityId, b.capabilityId))) {
     const info = intern(sealedHandleFor(node))
     if (typeof node.mintedByExchangeId === 'string') info.minterExchangeId = node.mintedByExchangeId
-    if (typeof node.bindingLocation === 'string') info.bindingLocation = node.bindingLocation
+    if (typeof node.bindingLocation === 'string') info.bindingLocation = node.bindingLocation; if (typeof node.sourceSelector === 'string') info.sourceSelector = node.sourceSelector
     if (node.derivation) info.derivation = { ...node.derivation }
   }
   for (const ex of exchanges) {
@@ -433,123 +425,11 @@ function assignExtracts(run: NormalizedRun, hops: readonly HopModel[], authBound
   for (const hop of hops) {
     for (const handle of hop.mintedHandles) {
       if (!authBoundHandles.has(handle)) continue
-      const location = run.capsByHandle.get(handle)?.bindingLocation
-      if (location) hop.request.extracts.push({ varName: varNameForHandle(handle), from: JSON_PATH_RE.test(location) ? 'json' : 'header', selector: location })
+      const cap = run.capsByHandle.get(handle), src = cap?.sourceSelector, location = src ?? cap?.bindingLocation, varName = varNameForHandle(handle)
+      if (location) hop.request.extracts.push(location.startsWith('header:') ? { varName, from: 'header', selector: location.slice(7) } : { varName, from: (src !== undefined ? location.startsWith('$') : JSON_PATH_RE.test(location)) ? 'json' : 'header', selector: location })
     }
     hop.request.extracts.sort((a, b) => compareStr(a.varName, b.varName))
   }
-}
-
-// --- ReplaySpec assembly ------------------------------------------------------
-function stepRequestOf(request: { origin: string; method: string; pathAndQuery: string; headers: Record<string, string>; body: unknown; personaId?: string }): ReplayStepDraft['request'] {
-  return {
-    origin: request.origin, method: request.method as ReplayStepDraft['request']['method'], pathAndQuery: request.pathAndQuery,
-    ...(Object.keys(request.headers).length > 0 ? { headers: request.headers } : {}),
-    ...(request.personaId !== undefined ? { persona: request.personaId } : {}),
-    ...(request.body !== undefined ? (typeof request.body === 'string' ? { textBody: clampText(request.body, 32_768) } : { jsonBody: request.body }) : {}),
-    followRedirects: false,
-  }
-}
-
-function hopStepOf(hop: HopModel, hopCtx: { index: number; total: number; tier: ImpactTier; family: string }): ReplayStepDraft {
-  const isTerminalStep = hop.hopId === `hop_${hopCtx.index + 1}`, shortPath = clampText(hop.exchange.path, 160)
-  const description = isTerminalStep ? `Terminal probe (${hopCtx.tier}): ${hop.exchange.method} ${shortPath} on resource family ${hopCtx.family}.`
-    : `Causal hop ${hopCtx.index + 1}/${hopCtx.total}: ${hop.exchange.method} ${shortPath} (observed ${hop.exchange.status}; consumed ${hop.consumed.length} sealed capability binding(s); minted ${hop.mintedHandles.length}).`
-  return {
-    id: hop.hopId, role: isTerminalStep ? 'probe' : 'setup', description: clampText(description, 400),
-    expectedStatus: hop.exchange.status, request: stepRequestOf(hop.request),
-    ...(hop.request.extracts.length > 0 ? { extract: hop.request.extracts } : {}),
-  }
-}
-
-function descriptorStepOf(id: string, role: ReplayStepDraft['role'], prefix: string, descriptor: { request: ReplayRequestDescriptor }, family: string): ReplayStepDraft {
-  const request = descriptor.request
-  return {
-    id, role, description: clampText(`${prefix} (${family}): ${request.method} ${clampText(request.path, 160)}.`, 400),
-    ...(role === 'control' ? { expectedStatus: [401, 403, 404] } : { expectedStatus: [200] }),
-    request: stepRequestOf({
-      origin: request.origin, method: request.method, pathAndQuery: pathAndQueryOf(request.path, request.query),
-      headers: Object.fromEntries(Object.entries(request.headers ?? {}).filter(([name]) => !FORBIDDEN_HEADER_NAME_RE.test(name)).sort(([a], [b]) => compareStr(a, b))),
-      body: request.body, personaId: request.personaId,
-    }),
-  }
-}
-
-function buildReplaySpec(params: { terminal: TerminalSelection; control: ControlDescriptor; hops: readonly HopModel[]; readbacks: { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor } }): CompiledReplaySpec {
-  const { terminal, control, hops, readbacks } = params
-  const mutating = MUTATING_TIERS.has(terminal.impactTier)
-  const capCount = new Set(hops.flatMap(hop => [...hop.consumed.map(entry => entry.cap.handle), ...hop.mintedHandles])).size
-  const title = clampText(`Auto-compiled causal chain: ${terminal.impactTier} via ${terminal.method} ${terminal.resourceFamily}`, 200)
-  const severityRationale = clampText(`The ${terminal.impactTier} terminal on resource family ${terminal.resourceFamily} is reachable only through a ${hops.length}-hop capability chain; the paired control request is expected to be denied (401/403/404).`, 800)
-  const impact = clampText(`A ${hops.length}-hop capability chain binding ${capCount} sealed capabilities unlocks ${terminal.method} ${terminal.resourceFamily}; the differential control on the same route fails with 401/403/404, demonstrating that the terminal lacks authorization enforcement.`, 1200)
-  const remediation = clampText(`Enforce server-side authorization on the ${terminal.resourceFamily} route family: validate the acting persona's role and the terminal precondition; never accept chain-derived handles or capability bindings as proof of authorization.`, 1500)
-  const recheckInstructions = clampText(`Replay the control step (${terminal.method} ${clampText(terminal.path, 120)}) with the base persona and confirm denial; then replay the hop chain and confirm the terminal no longer succeeds.`, 1000)
-  const steps: ReplayStepDraft[] = [descriptorStepOf('control', 'control', control.source === 'observed' ? 'Differential control (observed)' : 'Differential control (synthesized)', control, terminal.resourceFamily)]
-  for (let i = 0; i < hops.length; i += 1) {
-    if (i === hops.length - 1 && readbacks.preMutation !== undefined) steps.push(descriptorStepOf('readback_pre', 'setup', `Pre-mutation readback (${readbacks.preMutation.source})`, readbacks.preMutation, terminal.resourceFamily))
-    steps.push(hopStepOf(hops[i]!, { index: i, total: hops.length, tier: terminal.impactTier, family: terminal.resourceFamily }))
-  }
-  if (readbacks.postMutation !== undefined) steps.push(descriptorStepOf('readback_post', 'probe', `Post-mutation readback (${readbacks.postMutation.source})`, readbacks.postMutation, terminal.resourceFamily))
-  const spec: CompiledReplaySpec = {
-    version: 1, kind: 'http_chain', origin: terminal.origin, title, category: 'broken-access-control',
-    cwe: mutating ? 'CWE-862' : 'CWE-200', severity: mutating ? 'high' : 'medium',
-    severityRationale, impact, remediation, recheckInstructions, expectControlDenied: true, spaCatchallControl: false, steps,
-  }
-  const parsed = httpChainReplaySpecSchema.safeParse(spec)
-  if (!parsed.success) throw new CausalAutoCompileError('invalid_replay_spec', `Compiled replay draft failed Kovo's ReplaySpec validator (${parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ')}).`)
-  return spec
-}
-
-// --- kovo_verify snippet synthesis -------------------------------------------
-function buildSnippet(params: { run: NormalizedRun; hops: readonly HopModel[]; hopIdByExchange: Map<string, string>; control: ControlDescriptor; readbacks: { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor }; title: string }): string {
-  const { run, hops, hopIdByExchange, control, readbacks, title } = params
-  const handleRef = (cap: CapInfo): string => {
-    const minterHop = cap.minterExchangeId !== undefined ? hopIdByExchange.get(cap.minterExchangeId) : undefined
-    return cap.derivation !== undefined && minterHop !== undefined ? `${minterHop}_derived.${cap.derivation.kind === 'hash' ? 'handle' : 'derivedHandle'}` : JSON.stringify(cap.handle)
-  }
-  const httpLine = (id: string, request: ReplayRequestDescriptor, role: string): string => {
-    const opts = [`method: ${JSON.stringify(request.method)}`, ...(request.personaId !== undefined ? [`as: ${JSON.stringify(request.personaId)}`] : []), `role: ${JSON.stringify(role)}`]
-    return `const ${id} = await ctx.http(${JSON.stringify(`${request.origin}${pathAndQueryOf(request.path, request.query)}`)}, { ${opts.join(', ')} })`
-  }
-  const lines: string[] = ['// Auto-compiled causal replay draft (defensive differential verification; sealed cap:* handles only).']
-  lines.push(httpLine('control', control.request, 'control'))
-  for (const hop of hops) {
-    if (hop.derivations.length > 0) {
-      for (const derivation of hop.derivations) {
-        const inputHandle = derivation.inputHandles[0] !== undefined ? run.capsByHandle.get(derivation.inputHandles[0])?.handle ?? derivation.inputHandles[0] : derivation.outputHandle
-        const consumer = hops.find(h => h !== hop && h.consumed.some(entry => entry.cap.handle === derivation.outputHandle))
-        const payload = consumer?.request.body !== undefined && typeof consumer.request.body !== 'string' ? JSON.stringify(consumer.request.body) : 'null'
-        const inputRef = handleRef(run.capsByHandle.get(inputHandle) ?? { handle: inputHandle })
-        lines.push(derivation.kind === 'hash' ? `const ${hop.hopId}_derived = await ctx.hash({ inputHandle: ${inputRef}, alg: 'sha256', encoding: 'hex' })` : `const ${hop.hopId}_derived = await ctx.hmac_sign({ secretHandle: ${inputRef}, payload: ${payload}, alg: 'sha256', encoding: 'hex' })`)
-      }
-      continue
-    }
-    const opts: string[] = [`method: ${JSON.stringify(hop.exchange.method)}`]
-    const headers = Object.fromEntries(Object.entries(hop.request.headers).filter(([name, value]) => !FORBIDDEN_HEADER_NAME_RE.test(name) && !value.includes('{{')))
-    const refs = hop.consumed.map(entry => ({ entry, ref: handleRef(entry.cap) }))
-    const primary = refs.find(({ entry }) => entry.cap.bindingLocation !== undefined && AUTHORIZATION_HEADER_RE.test(entry.cap.bindingLocation!))
-      ?? refs.find(({ ref }) => !ref.startsWith('"'))
-      ?? refs.find(({ entry }) => entry.cap.bindingLocation === undefined)
-      ?? null
-    let capabilityOpt: string | null = null
-    if (primary !== null) {
-      const location = primary.entry.cap.bindingLocation
-      if (location === undefined) capabilityOpt = `capability: { handle: ${primary.ref} }`
-      else if (AUTHORIZATION_HEADER_RE.test(location)) capabilityOpt = `capability: { handle: ${primary.ref}, target: 'bearer' }`
-      else if (JSON_PATH_RE.test(location)) capabilityOpt = `capability: { handle: ${primary.ref}, target: 'json', bodyField: ${JSON.stringify(JSON_PATH_RE.exec(location)![1]!)} }`
-      else { capabilityOpt = `capability: { handle: ${primary.ref}, target: 'header', headerName: ${JSON.stringify(location)} }`; delete headers[location] }
-  }
-  if (Object.keys(headers).length > 0) opts.push(`headers: ${JSON.stringify(headers)}`)
-  if (hop.request.body !== undefined) opts.push(typeof hop.request.body === 'string' ? `textBody: ${JSON.stringify(hop.request.body)}` : `json: ${JSON.stringify(hop.request.body)}`)
-  if (capabilityOpt !== null) opts.push(capabilityOpt)
-  if (hop.request.personaId !== undefined) opts.push(`as: ${JSON.stringify(hop.request.personaId)}`)
-  opts.push(`role: 'probe'`)
-    lines.push(`const ${hop.hopId} = await ctx.http(${JSON.stringify(`${hop.exchange.origin}${hop.request.pathAndQuery}`)}, { ${opts.join(', ')} })`)
-  }
-  if (readbacks.preMutation !== undefined) lines.push(httpLine('readback_pre', readbacks.preMutation.request, 'readback'))
-  if (readbacks.postMutation !== undefined) lines.push(httpLine('readback_post', readbacks.postMutation.request, 'readback'))
-  lines.push(`return ctx.result({ title: ${JSON.stringify(title)} })`)
-  return lines.join('\n')
 }
 
 // --- Orchestration -------------------------------------------------------------
@@ -605,7 +485,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
     resourceFamily: resourceFamilyOf(terminalEx.path), impactTier: terminalClass.tier, forced,
     ...(elevatedFromReadExchangeId !== undefined ? { elevatedFromReadExchangeId } : {}), candidateRanking: ranking, readbacks,
   }
-  const replaySpec = buildReplaySpec({ terminal, control, hops, readbacks })
+  const replaySpec = buildReplaySpec({ terminal, control, hops, readbacks, onInvalidSpec: msg => new CausalAutoCompileError('invalid_replay_spec', msg) })
   const referenced = new Set(walk.keptIds)
   if (control.exchangeId !== undefined) referenced.add(control.exchangeId)
   for (const rb of [readbacks.preMutation, readbacks.postMutation]) if (rb?.exchangeId !== undefined) referenced.add(rb.exchangeId)
@@ -624,7 +504,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
   }))
   return {
     replaySpec, causalEdges, hops: compiledHops, terminal, control,
-    kovoVerifySnippet: buildSnippet({ run, hops, hopIdByExchange, control, readbacks, title: replaySpec.title }), diagnostics,
+    kovoVerifySnippet: buildSnippet({ capsByHandle: run.capsByHandle, hops, hopIdByExchange, control, readbacks, title: replaySpec.title }), diagnostics,
   }
 }
 

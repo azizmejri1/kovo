@@ -29,7 +29,7 @@ import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam } from '../src/server/v9/index.ts'
-import { createV9TurnDriver, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
+import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
@@ -990,16 +990,16 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
       permitted: () => true,
     })
 
-    // 1. maxTurnsPerBranch derived from run workerMaxTurns and clamped to [24, 60]
+    // 1. maxTurnsPerBranch derived from run workerMaxTurns and clamped to [18, 28]
     const defaultSeam = buildV9LiveSeam(makeHost(), baseRun)
-    assert.ok(typeof defaultSeam.maxTurnsPerBranch === 'number' && defaultSeam.maxTurnsPerBranch >= 24 && defaultSeam.maxTurnsPerBranch <= 60,
-      `expected maxTurnsPerBranch in [24, 60], got ${String(defaultSeam.maxTurnsPerBranch)}`)
+    assert.ok(typeof defaultSeam.maxTurnsPerBranch === 'number' && defaultSeam.maxTurnsPerBranch >= 18 && defaultSeam.maxTurnsPerBranch <= 28,
+      `expected maxTurnsPerBranch in [18, 28], got ${String(defaultSeam.maxTurnsPerBranch)}`)
     const lowSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 10 })
-    assert.equal(lowSeam.maxTurnsPerBranch, 24, 'workerMaxTurns below 24 must clamp to 24')
-    const midSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 42 })
-    assert.equal(midSeam.maxTurnsPerBranch, 42, 'workerMaxTurns=42 must pass through unclamped')
+    assert.equal(lowSeam.maxTurnsPerBranch, 18, 'workerMaxTurns below 18 must clamp to 18')
+    const midSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 22 })
+    assert.equal(midSeam.maxTurnsPerBranch, 22, 'workerMaxTurns=22 must pass through unclamped')
     const highSeam = buildV9LiveSeam(makeHost(), { ...baseRun, workerMaxTurns: 180 })
-    assert.equal(highSeam.maxTurnsPerBranch, 60, 'workerMaxTurns above 60 must clamp to 60')
+    assert.equal(highSeam.maxTurnsPerBranch, 28, 'workerMaxTurns above 28 must clamp to 28')
 
     // 2. PrincipalScopePolicy allows low-priv & anon personas on admin/cross-tenant routes, blocks pre-seeded owner control shortcut
     const policy = defaultSeam.principalScopePolicy
@@ -1068,6 +1068,86 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
     assert.equal(tc.grep_source, 0)
     assert.equal(tc.fork_branch, 0)
     assert.equal(tc.race_burst, 0)
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('11: V9-B5 scales global turn budget by duration (>240 for 10m/30m) and excludes revoked_or_demoted from default attacker pool', async () => {
+  // 1. Duration-scaled global turn ceiling never caps a 10m/30m run at 240 turns
+  assert.equal(computeV9MaxGlobalTurns(600_000), 720, '10m run should allow 720 global turns (>240)')
+  assert.equal(computeV9MaxGlobalTurns(1_800_000), 1200, '30m run should clamp at 1200 global turns (>240)')
+  assert.equal(computeV9MaxGlobalTurns(300_000), 480, '5m run should floor at 480 global turns (>240)')
+  assert.ok(computeV9MaxGlobalTurns(600_000) > 240 && computeV9MaxGlobalTurns(1_800_000) > 240)
+
+  // 2. bootstrapV9Personas excludes revoked_or_demoted, dual_member, and owner_a when active low-priv personas exist
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b5-persona-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'V9-B5-Mock', endpoint: 'http://127.0.0.1:49995/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b5-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const apiOrigin = 'http://127.0.0.1:49971'
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [apiOrigin],
+      tier: 3, budgetUsd: 5, budgetRequests: 200,
+      personas: [
+        { handle: 'owner_a', roleLabel: 'org_a owner', authKind: 'bearer', secret: 'tok_owner_b5_123456' },
+        { handle: 'dual_member', roleLabel: 'memberships=org_a:admin,org_b:viewer', authKind: 'bearer', secret: 'tok_dual_b5_123456' },
+        { handle: 'revoked_or_demoted', roleLabel: 'org_a viewer (demoted)', authKind: 'bearer', secret: 'tok_revoked_b5_123456' },
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: 'tok_member_a_b5_1234' },
+        { handle: 'member_b', roleLabel: 'org_b member', authKind: 'bearer', secret: 'tok_member_b_b5_1234' },
+      ],
+    })
+    const seam = buildV9LiveSeam({
+      storage,
+      broker: {} as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: {} as never,
+      maxDurationMs: 600_000,
+      profiles: privateModelProfiles(storage),
+      signal: new AbortController().signal,
+      permitted: () => true,
+    }, storage.run(setup.runId))
+
+    const policy = seam.principalScopePolicy
+    assert.ok(policy && 'allowedPrincipalIds' in policy, 'expected structured PrincipalScopePolicy')
+    const allowed = new Set(policy.allowedPrincipalIds)
+    assert.ok(allowed.has('member_a') && allowed.has('member_b') && allowed.has('anon'), 'active low-priv & anon personas must remain allowed')
+    assert.ok(!allowed.has('revoked_or_demoted'), 'revoked_or_demoted must NOT be handed out in default attacker pool when active low-priv personas exist')
+    assert.ok(!allowed.has('dual_member'), 'multi-tenant dual_member must remain excluded from default attacker pool')
+    assert.ok(!allowed.has('owner_a'), 'elevated owner_a must remain excluded from default attacker pool')
+
+    // Fallback check: when ONLY a revoked persona is provisioned, it remains usable instead of leaving zero auth personas
+    const revokedOnly = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [apiOrigin],
+      tier: 3, budgetUsd: 5, budgetRequests: 200,
+      personas: [{ handle: 'revoked_or_demoted', roleLabel: 'org_a viewer (demoted)', authKind: 'bearer', secret: 'tok_revoked_only_1234' }],
+    })
+    const revokedSeam = buildV9LiveSeam({
+      storage,
+      broker: {} as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: {} as never,
+      maxDurationMs: 600_000,
+      profiles: privateModelProfiles(storage),
+      signal: new AbortController().signal,
+      permitted: () => true,
+    }, storage.run(revokedOnly.runId))
+    const revokedAllowed = new Set((revokedSeam.principalScopePolicy as { allowedPrincipalIds: readonly string[] }).allowedPrincipalIds)
+    assert.ok(revokedAllowed.has('revoked_or_demoted'), 'revoked-only run should fall back cleanly to the provisioned persona')
   } finally {
     try { storage.close() } catch { /* ignore */ }
     restoreEnv()

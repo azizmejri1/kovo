@@ -12,6 +12,7 @@ import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import type { EvidenceBusEvent } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
+import type { AuthXRayCodeSlice } from './source-tools.ts'
 
 export interface AssetOwnerSystemPromptInput {
   readonly asset: CrownJewelAsset
@@ -21,6 +22,7 @@ export interface AssetOwnerSystemPromptInput {
   readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
   readonly hasSourceTools?: boolean
   readonly authXRayBrief?: string
+  readonly preInlinedCodeSlices?: readonly AuthXRayCodeSlice[]
   readonly browserEndpointsCount?: number
   readonly maxChars?: number
 }
@@ -42,6 +44,7 @@ export interface ForkDirectiveInput {
 }
 
 const DEFAULT_SYSTEM_BUDGET = 6800
+const DEFAULT_WHITEBOX_SYSTEM_BUDGET = 12_800
 const DEFAULT_DIGEST_BUDGET = 1800
 const DEFAULT_DRAFT_BUDGET = 1200
 const DEFAULT_DIRECTIVE_BUDGET = 900
@@ -217,7 +220,8 @@ function fitLinesToBudget(lines: readonly string[], budget: number, suffixWhenTr
 
 /** One-way system prompt for one focused Asset Owner investigator. */
 export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput): string {
-  const budget = clampBudget(input.maxChars, DEFAULT_SYSTEM_BUDGET)
+  const hasInlinedSlices = input.hasSourceTools === true && Array.isArray(input.preInlinedCodeSlices) && input.preInlinedCodeSlices.length > 0
+  const budget = clampBudget(input.maxChars, hasInlinedSlices ? DEFAULT_WHITEBOX_SYSTEM_BUDGET : DEFAULT_SYSTEM_BUDGET)
   const asset = input.asset
   const liveOrigins = [...new Set([
     ...(input.allowedOrigins ?? []),
@@ -254,14 +258,21 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Operating rules')
   lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above using exact Available principalIds; attach capabilityId when replaying a minted capability and omit it on controls.')
   if (input.hasSourceTools === true) {
-    lines.push('- White-box budget discipline: spend AT MOST 3-5 turns on read_source/grep_source to map exact request fields, signing headers, and auth-bypass chains, then IMMEDIATELY execute live http_send chains across the mapped Allowed Live Origins.')
+    lines.push('- White-box budget discipline: spend AT MOST 3-5 turns on read_source/grep_source (hard cap: 8 calls per asset; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.')
   }
-  lines.push('- Call verify_chain immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds.')
+  lines.push('- Call verify_chain({"terminalExchangeId":"..."}) immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds.')
   lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins.')
   lines.push('- Use race_burst only on isolated resources; duplicate-key JSON bodies are constructed via duplicateKeyEntries. Use fork_branch for focused hypotheses; settle with complete once invariants are confirmed or refuted.')
   if (typeof input.authXRayBrief === 'string' && input.authXRayBrief.length > 0) {
     lines.push('## White-box auth X-ray brief (static analysis)')
     lines.push(input.authXRayBrief)
+  }
+  if (hasInlinedSlices) {
+    lines.push('## Pre-inlined suspicious handler snippets (white-box)')
+    for (const slice of input.preInlinedCodeSlices!) {
+      lines.push(`### ${slice.file}:${slice.startLine}-${slice.endLine} (${slice.reason})`)
+      lines.push(...slice.code.split('\n'))
+    }
   }
   return fitLinesToBudget(lines, budget, '... (system prompt trimmed to budget)')
 }

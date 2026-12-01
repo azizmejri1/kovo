@@ -12,17 +12,17 @@
  */
 import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
 import type {
-  EngineHttpRequest, EngineHttpResponse,
+  EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
-  Option7ModelClient, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict,
 } from './option7-coordinator.ts'
 
 export { runOption7V9Engine, shouldUseV9Option7Engine }
 export type {
-  EngineHttpRequest, EngineHttpResponse,
+  EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
-  Option7ModelClient, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict,
 }
 export { triageCrownJewelAssets } from './asset-triage.ts'
@@ -54,6 +54,8 @@ export interface V9Option7ExecutionSeam {
   readonly storage: V9Option7StorageSeam
   readonly v9TurnDriver?: Option7TurnDriver | null
   readonly v9Transport?: Option7HttpTransport | null
+  /** Broker-mediated synchronized race seam (absent: race_burst fans out through `v9Transport`, never raw sockets). */
+  readonly v9RaceTransport?: Option7RaceTransport | null
   readonly v9Verifier?: Option7Verifier | null
   readonly v9RepoDir?: string | null
   readonly routes?: Option7EngineDeps['routes']
@@ -138,6 +140,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     principals: seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
     ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
     transport: seam.v9Transport!,
+    ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
     verifier: seam.v9Verifier!,
     turnDriver: seam.v9TurnDriver!,
     ...(seam.v9RepoDir !== undefined && seam.v9RepoDir !== null ? { repoDir: seam.v9RepoDir } : {}),

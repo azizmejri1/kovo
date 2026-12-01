@@ -27,6 +27,7 @@ import { startPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { runProseRegexCheck } from '../scripts/check-no-prose-regex.ts'
 import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
+import { extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
 import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
 import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
@@ -942,4 +943,135 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps per-asset source reads at 8, nudges at turn 10, emits verifyHint, and drops paygrid health/metrics', async () => {
+  await withLocalLabEnv(async () => {
+  // 1. Real paygrid multi-origin + auth-xray (ALL /health, /health/history, /metrics) drops domain_health & domain_metrics
+  const paygridSrc = join(REPO_ROOT, 'benchmarks', 'multihop-saas', 'apps', 'paygrid', 'src')
+  const xray = analyzeRepoAuthXRay(paygridSrc)
+  const principals: GridPrincipal[] = [
+    { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    { id: 'member_b', tenantId: 'org_b', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+  ]
+  const liveTelemetryRoutes: GridRoute[] = [
+    { routeKey: 'http://127.0.0.1:43001 GET /health', origin: 'http://127.0.0.1:43001', method: 'GET', pathTemplate: '/health', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:43002 GET /health', origin: 'http://127.0.0.1:43002', method: 'GET', pathTemplate: '/health', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:43003 GET /health', origin: 'http://127.0.0.1:43003', method: 'GET', pathTemplate: '/health', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:43001 GET /metrics', origin: 'http://127.0.0.1:43001', method: 'GET', pathTemplate: '/metrics', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:43002 GET /metrics', origin: 'http://127.0.0.1:43002', method: 'GET', pathTemplate: '/metrics', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:43003 GET /metrics', origin: 'http://127.0.0.1:43003', method: 'GET', pathTemplate: '/metrics', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+  ]
+  const paygridAssets = triageCrownJewelAssets({ routes: liveTelemetryRoutes, authXRay: xray, principals, maxAssets: 8 })
+  const paygridIds = paygridAssets.map(a => a.assetId)
+  assert.ok(!paygridIds.includes('asset_domain_health'), `asset_domain_health must be dropped when real business assets exist; got ${paygridIds.join(', ')}`)
+  assert.ok(!paygridIds.includes('asset_domain_metrics'), `asset_domain_metrics must be dropped when real business assets exist; got ${paygridIds.join(', ')}`)
+  const financialAsset = paygridAssets.find(a => a.category === 'financial_ledger')!
+  assert.ok(financialAsset, 'expected financial_ledger asset on paygrid')
+
+  // 2. extractAuthXRayCodeSlices extracts real code slices strictly inside repoDir and rejects traversal/symlinks
+  const slices = extractAuthXRayCodeSlices(paygridSrc, financialAsset, xray, 3, 40)
+  assert.ok(slices.length >= 1 && slices.length <= 3, `expected 1..3 code slices for financial_ledger, got ${slices.length}`)
+  assert.ok(slices.every(s => !s.file.startsWith('/') && !s.file.includes('..') && s.code.includes(': ')), 'slices must be repo-relative with numbered code lines')
+  assert.ok(slices.some(s => s.code.includes('webhooks/settlement') || s.code.includes('payouts')), 'expected financial handler code in slices')
+
+  const jailRoot = mkdtempSync(join(tmpdir(), 'kovo-v9-b5-slices-'))
+  const repoDir = join(jailRoot, 'repo')
+  const outsideFile = join(jailRoot, 'secret-outside.ts')
+  try {
+    mkdirSync(repoDir, { recursive: true })
+    writeFileSync(outsideFile, 'export const OUTSIDE_SECRET = "MUST_NEVER_BE_INLINED"\n', 'utf8')
+    writeFileSync(join(repoDir, 'api.ts'), 'app.post("/v1/payouts/:id/approve", (req: any, res: any) => {\n  return res.json({ approved: true })\n})\n', 'utf8')
+    symlinkSync(outsideFile, join(repoDir, 'escaped-handler.ts'))
+
+    const fakeReport = {
+      version: 1 as const, repoDir, services: [], secretEdges: [],
+      summary: { filesScanned: 1, languages: ['typescript' as const], servicesDetected: 1, totalRoutes: 2, protectedRoutes: 0, publicRoutes: 2, asymmetryCount: 2, highSeverityAsymmetryCount: 2, crossServiceEdgeCount: 0, guardConsistencyRatio: 0, unreadableEntries: 0, truncated: false, durationMs: 1 },
+      routes: [
+        { id: 'r1', service: 'api', file: 'api.ts', line: 2, language: 'typescript' as const, method: 'POST' as const, methodFamily: 'write' as const, path: '/v1/payouts/:id/approve', guards: [], skippedGuards: [], hasPublicHint: false },
+      ],
+      asymmetries: [
+        { id: 'a_trav', kind: 'missing_guard' as const, severity: 'high' as const, service: 'api', file: '../secret-outside.ts', line: 1, language: 'typescript' as const, method: 'POST' as const, methodFamily: 'write' as const, path: '/v1/payouts/:id/approve', expectedGuard: 'auth', expectedGuardKind: 'session' as const, observedGuards: [], peerEnforcedCount: 2, peerTotalCount: 3, peerCoverageRatio: 0.66, peerExamples: [] },
+        { id: 'a_sym', kind: 'missing_guard' as const, severity: 'high' as const, service: 'api', file: 'escaped-handler.ts', line: 1, language: 'typescript' as const, method: 'POST' as const, methodFamily: 'write' as const, path: '/v1/payouts/:id/approve', expectedGuard: 'auth', expectedGuardKind: 'session' as const, observedGuards: [], peerEnforcedCount: 2, peerTotalCount: 3, peerCoverageRatio: 0.66, peerExamples: [] },
+        { id: 'a_ok', kind: 'missing_guard' as const, severity: 'high' as const, service: 'api', file: 'api.ts', line: 2, language: 'typescript' as const, method: 'POST' as const, methodFamily: 'write' as const, path: '/v1/payouts/:id/approve', expectedGuard: 'auth', expectedGuardKind: 'session' as const, observedGuards: [], peerEnforcedCount: 2, peerTotalCount: 3, peerCoverageRatio: 0.66, peerExamples: [] },
+      ],
+    }
+    const syntheticAsset = {
+      assetId: 'asset_financial_ledger', category: 'financial_ledger', crossServiceSecretFlows: [],
+      routes: [{ routeKey: 'http://127.0.0.1:43010 POST /v1/payouts/:id/approve', origin: 'http://127.0.0.1:43010', method: 'POST', pathTemplate: '/v1/payouts/:id/approve', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
+    }
+    const jailedSlices = extractAuthXRayCodeSlices(repoDir, syntheticAsset, fakeReport, 3, 20)
+    assert.equal(jailedSlices.length, 1, 'traversal and symlink-escaping slices must be silently skipped')
+    assert.equal(jailedSlices[0]!.file, 'api.ts')
+    assert.ok(!jailedSlices[0]!.code.includes('MUST_NEVER_BE_INLINED'))
+
+    // 3. Per-asset SOURCE_READ_BUDGET_REACHED after 8 source calls, Turn-10 nudge (with adjacency intact), verifyHint, and verify_chain optional args
+    const origin = 'http://127.0.0.1:43010'
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} POST /v1/payouts/:id/approve`, origin, method: 'POST', pathTemplate: '/v1/payouts/:id/approve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /v1/invites/resolve`, origin, method: 'POST', pathTemplate: '/v1/invites/resolve', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const seenToolResults = new Map<string, Array<Record<string, unknown>>>()
+    let sawTurn10Nudge = false
+    let sawPreInlinedSnippet = false
+    let verifySawInvariant = ''
+
+    await runOption7V9Engine({
+      runId: 'run_v9_b5_action_loop',
+      routes,
+      principals,
+      repoDir,
+      maxTurnsPerBranch: 14,
+      assetConcurrency: 1,
+      transport: async () => ({ status: 200, exchangeId: 'wire_ok', bodyText: '{"approved":true}' }),
+      verifier: async ({ invariant }) => {
+        verifySawInvariant = invariant.kind
+        return { verified: true, reason: 'confirmed via test verifier' }
+      },
+      turnDriver: async req => {
+        assertToolCallAdjacency(req.messages, `b5 ${req.asset.assetId} turn=${req.turn}`)
+        if (req.messages[0]?.content.includes('## Pre-inlined suspicious handler snippets')) sawPreInlinedSnippet = true
+        const list = seenToolResults.get(req.asset.assetId) ?? []
+        const last = req.messages[req.messages.length - 1]
+        if (last?.role === 'tool') {
+          try { list.push(JSON.parse(last.content) as Record<string, unknown>) } catch { /* ignore */ }
+          seenToolResults.set(req.asset.assetId, list)
+        }
+        if (req.messages.some(m => m.role === 'user' && m.content.includes('Action nudge:'))) sawTurn10Nudge = true
+
+        // On first asset (financial_ledger): issue 9 source calls across turns 1..9, 1 GET on turn 10 -> triggers SOURCE_READ_BUDGET_REACHED on turn 9 & turn-10 nudge before turn 11!
+        if (req.asset.assetId === 'asset_financial_ledger') {
+          if (req.turn <= 5) return [{ tool: 'read_source', path: 'api.ts', startLine: 1, endLine: 4 }]
+          if (req.turn <= 9) return [{ tool: 'grep_source', query: 'approved' }]
+          if (req.turn === 10) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/health-check' }]
+          if (req.turn === 11) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/payouts/p1/approve', body: '{}' }]
+          if (req.turn === 12) {
+            const postRes = list[list.length - 1]
+            const exId = typeof postRes?.exchangeId === 'string' ? postRes.exchangeId : undefined
+            return [{ tool: 'verify_chain', terminalExchangeId: exId, invariant: 'privilege_boundary', hypothesis: 'low-priv member approved payout' }]
+          }
+          return [{ tool: 'complete', summary: 'done' }]
+        }
+        // On sibling asset (identity_access): must have its own fresh 8-call source budget (call #1 succeeds!)
+        if (req.turn === 1) return [{ tool: 'read_source', path: 'api.ts', startLine: 1, endLine: 4 }]
+        return [{ tool: 'complete', summary: 'sibling done' }]
+      },
+    })
+
+    const finResults = seenToolResults.get('asset_financial_ledger') ?? []
+    const budgetErr = finResults.find(r => r.errorCode === 'SOURCE_READ_BUDGET_REACHED')
+    assert.ok(budgetErr, `expected SOURCE_READ_BUDGET_REACHED on 9th source call, got: ${JSON.stringify(finResults.slice(0, 10))}`)
+    assert.ok(String(budgetErr.hint ?? '').includes('already inspected 8 source slices'), `expected actionable source budget hint, got: ${String(budgetErr.hint)}`)
+    assert.equal(sawTurn10Nudge, true, 'expected turn-10 live-execution nudge after 10 turns with 0 mutations and 0 verify_chain calls')
+    assert.equal(sawPreInlinedSnippet, true, 'expected white-box Turn 1 system prompt to pre-inline handler snippets')
+    const postRes = finResults.find(r => typeof r.verifyHint === 'string')
+    assert.ok(postRes && String(postRes.verifyHint).includes('verify_chain({"terminalExchangeId":'), `expected structured verifyHint on 2xx mutation, got: ${JSON.stringify(finResults)}`)
+    assert.equal(verifySawInvariant, 'privilege_boundary', 'verify_chain optional invariant should select matching asset invariant')
+
+    const idResults = seenToolResults.get('asset_identity_access') ?? []
+    assert.ok(idResults.some(r => r.ok === true && r.tool === 'read_source'), 'sibling asset must have its own independent 8-call source-read budget')
+  } finally {
+    rmSync(jailRoot, { recursive: true, force: true })
+  }
+  })
 })

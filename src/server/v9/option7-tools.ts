@@ -1,7 +1,7 @@
 /**
  * V9-B Option 7 investigator tool executors — the four structured actions the live loop serves:
  * `http_send` (broker-boundary + negative-cache + capability minting/probing), `race_burst`
- * (isolated lease + duplicate-key JSON + synchronized last-byte release), `fork_branch`
+ * (isolated lease + duplicate-key JSON + scoped broker race seam, never raw sockets), `fork_branch`
  * (cache-preserving fork + dead-end pruning) and `verify_chain` (autocompiled ReplaySpec ->
  * injected differential verifier). Pure orchestration over the shared `Option7ToolContext`;
  * every outcome is a structured one-way summary string, never parsed back.
@@ -20,17 +20,16 @@ import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective } from './prompt-views.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
 import type { ResourceIsolationLedger } from './resource-isolation.ts'
-import { buildDuplicateKeyJsonBody, executeSynchronizedRaceBurst } from './tcp-race-barrier.ts'
+import { redact } from '../redact.ts'
+import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
-import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps } from './option7-coordinator.ts'
+import {
+  buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath,
+  summarizeText, transportLabel, type GridCapabilityTransport,
+} from './option7-helpers.ts'
+import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport } from './option7-coordinator.ts'
 
-export type MintedCapabilityKind = 'session' | 'scoped_token' | 'api_key' | 'signing_key'
-
-export type GridCapabilityTransport =
-  | { readonly kind: 'bearer' }
-  | { readonly kind: 'cookie' }
-  | { readonly kind: 'header'; readonly headerName?: string }
-  | { readonly kind: 'signing_key' }
+export type { GridCapabilityTransport, MintedCapabilityKind } from './option7-helpers.ts'
 
 export interface AuthXRayState {
   readonly report: AuthXRayReport | null
@@ -69,6 +68,7 @@ export interface Option7ToolContext {
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   capabilityHeaders(capabilityId: string | undefined): Record<string, string>
   enqueueBranchHint(branchId: string, content: string): void
+  consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number }
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
@@ -86,23 +86,17 @@ const BODY_PREVIEW_CHARS = 600
 const LEASE_TTL_MS = 30_000
 
 const outcomeSummary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
-const isPlainRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
-const summarizeText = (value: string): string => (value.length <= 80 ? value : `${value.slice(0, 80)}...`)
 
-function hasControlOrSpace(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= 0x20 || code === 0x7f) return true
-  }
-  return false
+/** Caller headers overlaid by capability headers, case-insensitively (no duplicate `Authorization`/`authorization`). */
+function withCapabilityHeaders(ctx: Option7ToolContext, raw: unknown, capabilityId: string | undefined): Record<string, string> {
+  const cap = capabilityId !== undefined ? ctx.capabilityHeaders(capabilityId) : {}
+  const capNames = new Set(Object.keys(cap).map(k => k.toLowerCase()))
+  return { ...Object.fromEntries(Object.entries(coerceStringRecord(raw)).filter(([k]) => !capNames.has(k.toLowerCase()))), ...cap }
 }
 
-function coerceStringRecord(value: unknown): Record<string, string> {
-  if (!isPlainRecord(value)) return {}
-  const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(value)) if (typeof k === 'string' && k.length > 0 && v !== undefined && v !== null) out[k] = String(v)
-  return out
-}
+/** Default race seam: concurrent fan-out through the scoped (broker-backed) transport. The engine never dials raw sockets. */
+const fanOutRace = (transport: Option7HttpTransport): Option7RaceTransport => ({ count, timeoutMs: _perCallTimeoutUnsupported, ...one }) =>
+  Promise.all(Array.from({ length: count }, () => transport(one)))
 
 /** True when an error represents run-level termination (budget/abort/deadline) rather than a recoverable tool error. */
 export function isRunStopError(ctx: Pick<Option7ToolContext, 'deps'>, err: unknown): boolean {
@@ -145,68 +139,11 @@ export function formatToolError(ctx: Option7ToolContext, tool: string, err: unkn
   return toolErrorSummary(tool, 'TOOL_EXECUTION_ERROR', msg, 'Adjust tool arguments or try an alternative verification step.')
 }
 
-function normalizeHttpOriginAndPath(
-  rawOrigin: unknown,
-  rawPath: unknown,
-): { ok: true; origin: string; rawOriginTrimmed: string; path: string } | { ok: false; errorCode: 'MALFORMED_ORIGIN' | 'MALFORMED_PATH'; message: string; hint: string } {
-  if (typeof rawOrigin !== 'string' || rawOrigin.trim().length === 0) {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: 'http_send requires a non-empty origin string.', hint: 'Pass a valid http(s) origin such as http://127.0.0.1:PORT.' }
-  }
-  const originTrimmed = rawOrigin.trim()
-  if (hasControlOrSpace(originTrimmed)) {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Origin contains whitespace or control characters: ${summarizeText(originTrimmed)}`, hint: 'Pass only scheme://host[:port] with no spaces or control characters.' }
-  }
-  let parsedOrigin: URL
-  try {
-    parsedOrigin = new URL(originTrimmed)
-  } catch {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Origin is not a valid URL: ${summarizeText(originTrimmed)}`, hint: 'Include scheme and host, e.g. http://127.0.0.1:PORT.' }
-  }
-  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Unsupported origin protocol '${parsedOrigin.protocol}'.`, hint: 'Use an approved http:// or https:// target origin.' }
-  }
-  if (typeof rawPath !== 'string') {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: 'http_send requires path to be a string.', hint: 'Pass a relative path starting with / (e.g. /v1/orgs).' }
-  }
-  let trimmedPath = rawPath.trim()
-  if (hasControlOrSpace(trimmedPath)) {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path contains whitespace or control characters: ${summarizeText(trimmedPath)}`, hint: 'URL-encode spaces and remove control characters; pass a clean relative /path.' }
-  }
-  if (trimmedPath.length === 0) {
-    trimmedPath = '/'
-  } else if (trimmedPath.startsWith('http://') || trimmedPath.startsWith('https://')) {
-    try {
-      const full = new URL(trimmedPath)
-      if (full.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) {
-        return { ok: false, errorCode: 'MALFORMED_PATH', message: `Full URL path origin '${full.origin}' does not match origin '${parsedOrigin.origin}'.`, hint: 'Put scheme+host in origin and pass only the relative /path in path.' }
-      }
-      trimmedPath = `${full.pathname}${full.search}`
-    } catch {
-      return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path URL is malformed: ${summarizeText(trimmedPath)}`, hint: 'Pass a relative path starting with / (e.g. /v1/resource).' }
-    }
-  } else if (trimmedPath.startsWith('//')) {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Protocol-relative path is not allowed: ${summarizeText(trimmedPath)}`, hint: 'Pass a single-slash relative path like /v1/resource.' }
-  } else if (!trimmedPath.startsWith('/')) {
-    trimmedPath = `/${trimmedPath}`
-  }
-  try {
-    const resolved = new URL(trimmedPath, parsedOrigin.origin)
-    if (resolved.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) {
-      return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path resolved outside origin '${parsedOrigin.origin}'.`, hint: 'Pass a relative path starting with / without host overrides.' }
-    }
-    return { ok: true, origin: parsedOrigin.origin.toLowerCase(), rawOriginTrimmed: parsedOrigin.origin, path: trimmedPath }
-  } catch {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path is malformed: ${summarizeText(trimmedPath)}`, hint: 'Pass a valid relative path starting with / (e.g. /v1/resource).' }
-  }
-}
-
-function redactForPreview(bodyText: string | undefined, minted: readonly string[], ctx: Option7ToolContext): string {
-  let out = typeof bodyText === 'string' ? bodyText.slice(0, BODY_PREVIEW_CHARS) : ''
-  for (const capabilityId of minted) {
-    const record = ctx.vault.get(capabilityId)
-    if (record && out.includes(record.value)) out = out.split(record.value).join(`cap:${capabilityId}`)
-  }
-  return out
+/** Model-visible preview: every vault value -> `cap:<id>`, then heuristic secret redaction, THEN truncation (no split secrets). */
+function redactForPreview(bodyText: string | undefined, ctx: Option7ToolContext): string {
+  if (typeof bodyText !== 'string' || bodyText.length === 0) return ''
+  const vaultSecrets = [...ctx.vault].map(([capabilityId, record]) => ({ value: record.value, placeholder: `cap:${capabilityId}` }))
+  return redact(bodyText.slice(0, BODY_PREVIEW_CHARS + 1024), vaultSecrets).slice(0, BODY_PREVIEW_CHARS)
 }
 
 function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: string): string | null {
@@ -215,10 +152,6 @@ function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: strin
     tool, 'ORIGIN_NOT_ALLOWED', `Origin '${origin}' is not in the approved live origins for this run.`,
     'Retry using one of the approved live origins.', { allowedOrigins: [...ctx.allowedOrigins] },
   )
-}
-
-function transportLabel(t: GridCapabilityTransport): string {
-  return t.kind === 'header' ? `header:${t.headerName ?? 'x-api-key'}` : t.kind
 }
 
 /** Dispatch one structured investigator action to its executor under a fail-safe structured error boundary. */
@@ -239,6 +172,11 @@ export async function executeInvestigatorAction(
       case 'grep_source': {
         const repoDir = typeof ctx.deps.repoDir === 'string' ? ctx.deps.repoDir.trim() : ''
         if (repoDir.length === 0) return toolErrorSummary(tool, 'SOURCE_TOOLS_UNAVAILABLE', 'Source tools are only available in white-box mode.', 'Use http_send against approved live origins.')
+        const budget = ctx.consumeSourceReadBudget(asset.assetId)
+        if (!budget.allowed) {
+          return toolErrorSummary(tool, 'SOURCE_READ_BUDGET_REACHED', `Per-asset source read budget (${budget.limit}) reached for '${asset.assetId}'.`,
+            'You already inspected 8 source slices. Switch immediately to live http_send (POST/PATCH/PUT/GET), race_burst, and verify_chain!', { used: budget.used, limit: budget.limit })
+        }
         return action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
       }
       case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
@@ -303,7 +241,7 @@ async function executeHttpSend(
       origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
     })
   }
-  const headers = { ...coerceStringRecord(action.headers), ...ctx.capabilityHeaders(capabilityId) }
+  const headers = withCapabilityHeaders(ctx, action.headers, capabilityId)
   const query = isPlainRecord(action.query) ? coerceStringRecord(action.query) : undefined
   const body = typeof action.body === 'string' ? action.body : undefined
   const response = await ctx.deps.transport({
@@ -353,11 +291,13 @@ async function executeHttpSend(
       ctx.notes.push(`capability matrix probe failed for '${mintedId}': ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`)
     }
   }
+  const verifyHint = buildVerifyHint(method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId)
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,
     ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
-    bodyPreview: redactForPreview(response.bodyText, minted, ctx),
+    ...(verifyHint !== undefined ? { verifyHint } : {}),
+    bodyPreview: redactForPreview(response.bodyText, ctx),
   })
 }
 
@@ -399,6 +339,10 @@ async function executeRaceBurst(
     }
     throw err
   }
+  const capabilityId = typeof action.capabilityId === 'string' && action.capabilityId.trim().length > 0 ? action.capabilityId.trim() : undefined
+  if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
+    return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
+  }
   const lease = ctx.ledger.acquireResourceLease(branchId, resourceId, { ttlMs: LEASE_TTL_MS, nowMs: ctx.now() })
   if (!lease.acquired) {
     return outcomeSummary({
@@ -411,25 +355,31 @@ async function executeRaceBurst(
     const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
     const requestedCount = action.count ?? ctx.deps.raceBurstCount ?? 4
     const count = Math.min(20, Math.max(2, Math.floor(Number.isFinite(requestedCount) ? requestedCount : 4)))
-    const result = await executeSynchronizedRaceBurst(
-      { url: rawUrl, method, headers: coerceStringRecord(action.headers), ...(body !== undefined ? { body } : {}) },
-      { count, timeoutMs: ctx.deps.raceTimeoutMs ?? 4000, expectSingleSuccess: MUTATING_METHODS.has(method) },
-    )
+    const headers = withCapabilityHeaders(ctx, action.headers, capabilityId), path = `${target.pathname}${target.search}`
+    const race = ctx.deps.raceTransport ?? fanOutRace(ctx.deps.transport)
+    const responses = await race({
+      origin: target.origin, method, path, headers, ...(body !== undefined ? { body } : {}), principalId,
+      ...(capabilityId !== undefined ? { capabilityId } : {}), count, ...(ctx.deps.raceTimeoutMs !== undefined ? { timeoutMs: ctx.deps.raceTimeoutMs } : {}),
+    })
     ctx.counts.raceBurstsExecuted += 1
-    if (result.anomalyDetected) {
-      ctx.bus.publish({
-        kind: 'race_anomaly', assetId: asset.assetId, origin, method, pathTemplate,
-        successCount: result.successCount, totalSockets: result.count,
-        duplicateKeyUsed: Array.isArray(action.duplicateKeyEntries),
-      })
+    const statusCounts: Record<string, number> = {}
+    for (const r of responses) statusCounts[String(r.status)] = (statusCounts[String(r.status)] ?? 0) + 1
+    const successes = responses.filter(r => r.status >= 200 && r.status < 300)
+    const duplicateSuccessCount = successes.length >= 2 ? successes.length : 0
+    const anomalyDetected = MUTATING_METHODS.has(method) && duplicateSuccessCount >= 2
+    const durations = responses.map(r => r.durationMs).filter((d): d is number => typeof d === 'number' && Number.isFinite(d))
+    if (anomalyDetected) {
+      ctx.bus.publish({ kind: 'race_anomaly', assetId: asset.assetId, origin, method, pathTemplate, successCount: successes.length, totalSockets: responses.length, duplicateKeyUsed: Array.isArray(action.duplicateKeyEntries) })
     }
-    if (result.successCount >= 2 && MUTATING_METHODS.has(method)) {
-      ctx.recordExchange({ origin, method, path: target.pathname, status: 200, principalId })
-    }
+    // Record only real 2xx exchanges (true status, full path+query, sent headers); none when nothing succeeded.
+    const exchangeIds = successes.map(r => ctx.recordExchange({
+      origin, method, path, status: r.status, headers: { ...headers }, ...(body !== undefined ? { body } : {}), principalId,
+      ...(capabilityId !== undefined ? { consumedCapabilities: [`cap:${capabilityId}`] } : {}),
+    }))
     return outcomeSummary({
-      raceBurst: true, count: result.count, successCount: result.successCount,
-      duplicateSuccessCount: result.duplicateSuccessCount, anomalyDetected: result.anomalyDetected,
-      spreadMs: Math.round(result.spreadMs * 1000) / 1000, statusCounts: result.statusCounts, wireSent: true,
+      raceBurst: true, count: responses.length, successCount: successes.length, duplicateSuccessCount, anomalyDetected,
+      spreadMs: durations.length >= 2 ? Math.max(...durations) - Math.min(...durations) : 0, statusCounts,
+      ...(exchangeIds.length > 0 ? { exchangeIds } : {}), wireSent: true,
     })
   } finally {
     ctx.ledger.releaseResourceLease(branchId, resourceId)
@@ -488,15 +438,14 @@ async function executeForkBranch(
   })
 }
 
-function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraft): SecurityInvariant {
+function pickInvariantForDraft(asset: CrownJewelAsset, draft: CompiledReplayDraft, preferredKind?: string): SecurityInvariant {
+  const pref = typeof preferredKind === 'string' ? preferredKind.trim().toLowerCase() : ''
+  if (pref.length > 0) { const explicit = asset.invariants.find(inv => inv.kind === pref); if (explicit) return explicit }
   const terminalKey = `${draft.terminal.origin.toLowerCase()} ${draft.terminal.method} ${normalizePathTemplate(draft.terminal.path)}`
   const targeted = asset.invariants.filter(invariant => invariant.targetRouteKeys.includes(terminalKey))
   if (targeted.length > 0) return targeted[0]!
   const mutating = draft.terminal.impactTier === 'privileged_state_mutation' || draft.terminal.impactTier === 'resource_mutation'
-  if (mutating) {
-    const boundary = asset.invariants.find(invariant => invariant.kind === 'privilege_boundary')
-    if (boundary !== undefined) return boundary
-  }
+  if (mutating) { const boundary = asset.invariants.find(invariant => invariant.kind === 'privilege_boundary'); if (boundary !== undefined) return boundary }
   return asset.invariants[0]!
 }
 
@@ -506,15 +455,13 @@ async function executeVerifyChain(
   asset: CrownJewelAsset,
   action: Extract<InvestigatorAction, { tool: 'verify_chain' }>,
 ): Promise<string> {
-  if (ctx.exchanges.length === 0) {
-    return toolErrorSummary('verify_chain', 'NO_RECORDED_EXCHANGES', 'verify_chain: no recorded exchanges to compile yet', 'Send HTTP probes via http_send before calling verify_chain.')
-  }
-  if (asset.invariants.length === 0) {
-    return toolErrorSummary('verify_chain', 'NO_INVARIANTS', 'verify_chain: asset has no falsifiable invariants', 'Complete this asset or switch to an asset with security invariants.')
-  }
+  if (ctx.exchanges.length === 0) return toolErrorSummary('verify_chain', 'NO_RECORDED_EXCHANGES', 'verify_chain: no recorded exchanges to compile yet', 'Send HTTP probes via http_send before calling verify_chain.')
+  if (asset.invariants.length === 0) return toolErrorSummary('verify_chain', 'NO_INVARIANTS', 'verify_chain: asset has no falsifiable invariants', 'Complete this asset or switch to an asset with security invariants.')
+  const rawTerm = typeof action.terminalExchangeId === 'string' ? action.terminalExchangeId.trim() : ''
+  const matchedTerm = rawTerm.length > 0 && ctx.exchanges.some(ex => ex.exchangeId === rawTerm) ? rawTerm : undefined
   const input: CausalChainCompileInput = {
     brokerExchanges: [...ctx.exchanges], capabilityNodes: [...ctx.capabilityNodes],
-    ...(typeof action.terminalExchangeId === 'string' && action.terminalExchangeId.length > 0 ? { terminalExchangeId: action.terminalExchangeId } : {}),
+    ...(matchedTerm ? { terminalExchangeId: matchedTerm } : {}),
   }
   const options: CausalAutoCompilerOptions = { maxDepth: ctx.compiler.maxDepth }
   const compileDraft = ctx.deps.draftCompiler ?? ((draftInput: CausalChainCompileInput, draftOptions?: CausalAutoCompilerOptions) => compileCausalReplayDraft(draftInput, draftOptions ?? options))
@@ -523,17 +470,14 @@ async function executeVerifyChain(
     draft = compileDraft(input, options)
   } catch (err) {
     if (err instanceof CausalAutoCompileError) {
-      return outcomeSummary({
-        ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message,
-        hint: 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.',
-      })
+      return outcomeSummary({ ok: false, errorCode: err.code, compiled: false, code: err.code, message: err.message, hint: 'Record a valid differential or multi-hop exchange sequence before calling verify_chain.' })
     }
     throw err
   }
   ctx.counts.autoCompiledDrafts += 1
   const draftId = `draft_${ctx.counts.autoCompiledDrafts}`
   ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
-  const invariant = pickInvariantForDraft(asset, draft)
+  const invariant = pickInvariantForDraft(asset, draft, action.invariant)
   const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport })
   const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
   const principalId = terminalExchange?.personaId ?? 'unknown'

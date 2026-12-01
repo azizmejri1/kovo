@@ -101,10 +101,14 @@ const HIGH_VALUE_CATEGORIES: ReadonlySet<string> = new Set(CATEGORY_TOKENS.map((
 const VERSION_LIKE: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'graphql', 'svc', 'service', 'services', 'internal'])
 const DEFAULT_MAX_ASSETS = 8
 
+function isTelemetryCategory(category: string): boolean {
+  return category.startsWith('domain_') && TELEMETRY_STEMS.has(category.slice('domain_'.length))
+}
+
 function isTelemetryOnlyRoute(route: GridRoute): boolean {
-  if (route.isMutation) return false
+  if (MUTATING_METHODS.has(route.method)) return false
   const stems = stemTokens(route.pathTemplate)
-  return stems.length > 0 && stems.every(stem => TELEMETRY_STEMS.has(stem))
+  return stems.length > 0 && (stems.every(stem => TELEMETRY_STEMS.has(stem)) || isTelemetryCategory(categoryForStems(stems).category))
 }
 
 function stemTokens(pathTemplate: string): string[] {
@@ -176,13 +180,15 @@ function mergeRoutes(input: AssetTriageInput): GridRoute[] {
   const report = input.authXRay
   if (report) {
     for (const route of report.routes) {
+      const mappedMethod = route.method === 'ALL' ? 'GET' : route.method
+      const isTelemetryAll = route.method === 'ALL' && isTelemetryCategory(categoryForStems(stemTokens(route.path)).category)
       const candidate: GridRoute = {
         routeKey: routeKeyOf(`service:${route.service}`, route.method, route.path),
         origin: `service:${route.service.toLowerCase()}`,
-        method: route.method === 'ALL' ? 'GET' : route.method,
+        method: mappedMethod,
         pathTemplate: route.path,
         authSchemes: route.guards.map(guard => guard.name),
-        isMutation: route.methodFamily === 'write',
+        isMutation: isTelemetryAll ? false : route.methodFamily === 'write',
         isAuthInfra: false,
         authoritative: false,
       }
@@ -322,8 +328,11 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     const origins = [...new Set(categoryRoutes.map(route => route.origin))].sort()
     const mutationCount = categoryRoutes.filter(route => route.isMutation).length
     const authInfraCount = categoryRoutes.filter(route => route.isAuthInfra && !isTelemetryOnlyRoute(route)).length
-    const isTelemetryOnly = asymmetryCount === 0 && crossFlows.length === 0 && mutationCount === 0
-      && categoryRoutes.length > 0 && categoryRoutes.every(isTelemetryOnlyRoute)
+    const explicitMutationCount = categoryRoutes.filter(route => MUTATING_METHODS.has(route.method)).length
+    const isTelemetryOnly = crossFlows.length === 0 && (
+      (isTelemetryCategory(category) && explicitMutationCount === 0)
+      || (asymmetryCount === 0 && mutationCount === 0 && categoryRoutes.length > 0 && categoryRoutes.every(isTelemetryOnlyRoute))
+    )
     if (isTelemetryOnly) telemetryAssetIds.add(assetId)
     const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(category) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
     const score = isTelemetryOnly

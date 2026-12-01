@@ -35,21 +35,29 @@ export interface V9TurnDriverDeps {
   readonly secrets: readonly NamedSecret[]
   readonly metrics: V9TurnDriverMetrics
   readonly deadlineMs: number
+  readonly maxDurationMs?: number
   readonly turnTimeouts?: V9TurnTimeoutOverrides
   readonly checkRunLimit: () => V9TurnDriverMetrics['terminationReason'] | null
   readonly assertRunLimit: () => void
 }
 
-const MAX_V9_LLM_TURNS = 240
+const MIN_V9_LLM_TURNS = 480
+const MAX_V9_LLM_TURNS = 1200
 const MAX_NON_REASONING_IDLE_MS = 30_000
 const MAX_TURN_TOTAL_MS = 180_000
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 
+/** Scale the global v9 turn safety ceiling to run duration so USD budget and wall-clock deadline govern the run. */
+export function computeV9MaxGlobalTurns(maxDurationMs?: number): number {
+  const effective = typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000
+  return Math.max(MIN_V9_LLM_TURNS, Math.min(MAX_V9_LLM_TURNS, Math.floor((effective / 1000) * 1.2)))
+}
+
 const OPTION7_PI_TOOLS: Tool[] = [
   { name: 'http_send', description: 'Send one scoped HTTP probe as an approved principal or minted capability.', parameters: obj({ principalId: str(), origin: str(), method: str(), path: str(), headers: opt(map(str())), query: opt(map(str())), body: opt(str()), capabilityId: opt(str()) }) },
-  { name: 'race_burst', description: 'Send a synchronized concurrent HTTP burst against one target URL.', parameters: obj({ principalId: str(), url: str(), method: opt(str()), headers: opt(map(str())), body: opt(str()), count: opt(num()), duplicateKeyEntries: opt(arr(arr(unknown()))) }) },
+  { name: 'race_burst', description: 'Send a synchronized concurrent HTTP burst (broker-scoped) against one target URL as an approved principal or minted capability.', parameters: obj({ principalId: str(), url: str(), method: opt(str()), headers: opt(map(str())), body: opt(str()), count: opt(num()), duplicateKeyEntries: opt(arr(arr(unknown()))), capabilityId: opt(str()) }) },
   { name: 'fork_branch', description: 'Fork the current context prefix to explore a focused verification branch.', parameters: obj({ reason: str(), directive: opt(str()) }) },
-  { name: 'verify_chain', description: 'Compile recorded exchanges and validate the candidate chain through the confirmation kernel.', parameters: obj({ terminalExchangeId: opt(str()) }) },
+  { name: 'verify_chain', description: 'Validate a candidate single-hop or multi-hop finding through the confirmation kernel. Pass terminalExchangeId (from http_send) and optional invariant/hypothesis; omitted fields auto-default.', parameters: obj({ terminalExchangeId: opt(str()), invariant: opt(str()), hypothesis: opt(str()) }) },
   { name: 'read_source', description: 'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed).', parameters: obj({ path: str(), startLine: opt(num()), endLine: opt(num()) }) },
   { name: 'grep_source', description: 'Literal case-insensitive substring search across white-box repository source files (up to 25 hits).', parameters: obj({ query: str(), pathPrefix: opt(str()), maxMatches: opt(num()) }) },
   { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
@@ -238,15 +246,16 @@ async function runCandidateAttempt(
 /** Build the resilient Option 7 turn driver with circuit-breaker failover and bounded turn timeouts. */
 export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
   const circuitRouter = new ProviderCircuitBreakerRouter()
+  const maxGlobalTurns = computeV9MaxGlobalTurns(deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now()))
   let logicalTurns = 0
   const assertTurnBudget = () => {
     deps.assertRunLimit()
-    if (logicalTurns > MAX_V9_LLM_TURNS) throw new BudgetExceededError('The v9 turn budget for this run was reached.')
+    if (logicalTurns > maxGlobalTurns) throw new BudgetExceededError('The v9 turn budget for this run was reached.')
   }
 
   return async (req: Option7TurnRequest): Promise<readonly InvestigatorAction[]> => {
     if (deps.checkRunLimit() !== null) return []
-    if (logicalTurns >= MAX_V9_LLM_TURNS) { deps.metrics.terminationReason = 'budget_exhausted'; return [] }
+    if (logicalTurns >= maxGlobalTurns) { deps.metrics.terminationReason = 'budget_exhausted'; return [] }
     logicalTurns += 1
     const sessionKey = `kovo:${deps.run.id}:v9:${req.asset.assetId}`
     const { ordered } = circuitRouter.orderCandidates(deps.pool, { sessionId: sessionKey })
