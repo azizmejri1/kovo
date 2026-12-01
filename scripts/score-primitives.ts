@@ -12,6 +12,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import {
   LEDGER_SCHEMA_VERSION,
+  scrubLedgerRowSecrets,
   validateLedgerRow,
   type BenchmarkSuiteName,
   type EffectiveConfigSnapshot,
@@ -481,7 +482,8 @@ const DEFAULT_READER = new ScorecardReader()
  *    misclassified, and contract-leak claims) — NEVER blindly copied from headline `precision`.
  *  - `headlinePrecision` and `precision` are `null` on `ok_no_claims` and `failed_inert` (NEVER `1`).
  *  - `status` is `'INVALID'` and `recall` is `null` whenever `cell.state === 'failed_inert'`.
- *  - Validates the produced row via `validateLedgerRow(row)`.
+ *  - Scrubs credential material from every string leaf (`scrubLedgerRowSecrets`) before
+ *    validating the produced row via `validateLedgerRow(row)`.
  */
 export function buildLedgerRow(input: BuildLedgerRowInput): LedgerRow {
   const cell: NormalizedScorecardCell = isNormalizedScorecardCell(input.cell)
@@ -544,6 +546,7 @@ export function buildLedgerRow(input: BuildLedgerRowInput): LedgerRow {
     ...(input.notes && input.notes.length > 0 ? { notes: [...input.notes] } : {}),
   }
 
-  validateLedgerRow(row)
-  return row
+  const scrubbed = scrubLedgerRowSecrets(row)
+  validateLedgerRow(scrubbed)
+  return scrubbed
 }

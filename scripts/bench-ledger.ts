@@ -6,7 +6,9 @@
  *    apps, truth, grader, and lib directories (for both `realistic-bench` and v8 `multihop-saas`).
  *  - `computeEffectiveConfig(opts)` — deterministic SHA-256 fingerprint over all behavior-changing
  *    `KOVO_*` env vars + `deterministicOnly`, `environment`, `approvalPolicy`, `wordlistOn`,
- *    `proofReceiptMode` (never including secrets, salts, tokens, keys, or host paths).
+ *    `proofReceiptMode` (never including secrets, salts, tokens, keys, or host paths). Values are
+ *    sanitized value-level (`sanitizeConfigValue`): credential-bearing vars (`KOVO_EGRESS_PROXY`,
+ *    `KOVO_AUTHORIZED_HEADERS`) and URL/JSON-shaped values persist only as credential-free summaries.
  *  - `appendLedgerRow(row, ledgerPath)` / `readLedgerRows(ledgerPath)` / `compareLedgerRows(a, b)`
  *    — append-only JSONL ledger at `benchmarks/results/ledger.jsonl` that refuses cross-version
  *    or cross-config comparisons.
@@ -24,6 +26,7 @@ import {
   type SeedDomain,
 } from '../benchmarks/realistic-bench/generator/seeds.ts'
 import { conventionalWordlistEnabled } from '../src/server/discovery/detectors/deterministic-engine.ts'
+import { redact } from '../src/server/redact.ts'
 
 export const LEDGER_SCHEMA_VERSION = 1 as const
 export const DEFAULT_LEDGER_PATH = 'benchmarks/results/ledger.jsonl'
@@ -59,6 +62,104 @@ const NON_BEHAVIORAL_KOVO_ENV_KEYS = new Set([
   'KOVO_BENCH_DEBUG',
   'KOVO_RB_HELDOUT_SALT',
 ])
+
+/** Opaque marker persisted in place of a config value that carries (or may carry) credential material. */
+export const REDACTED_CONFIG_VALUE = '[redacted]'
+
+const URL_VALUE_RE = /^[a-z][a-z0-9+.-]*:\/\//i
+/** `scheme://<userinfo>@` — greedy up to the LAST `@` before the authority ends (covers unencoded `@` in passwords). */
+const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^/\s?#]*@/gi
+
+/** Strip `user[:password]@` userinfo from every URL embedded in `text`. */
+export function stripUrlUserinfo(text: string): string {
+  return text.replace(URL_USERINFO_RE, '$1')
+}
+
+/** URL-valued config → `scheme://host[:port]` only (userinfo, path, query, fragment dropped). */
+function summarizeUrlConfigValue(value: string): string {
+  if (!URL_VALUE_RE.test(value)) return REDACTED_CONFIG_VALUE
+  try {
+    const url = new URL(value)
+    return url.host ? `${url.protocol}//${url.host}` : REDACTED_CONFIG_VALUE
+  } catch {
+    return REDACTED_CONFIG_VALUE
+  }
+}
+
+/** JSON-object config (e.g. header maps) → sorted lowercase key names only; never values. */
+function summarizeJsonConfigValue(value: string): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    return REDACTED_CONFIG_VALUE
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return REDACTED_CONFIG_VALUE
+  const names = Object.keys(parsed).map(k => k.trim().toLowerCase()).sort()
+  return `[json-keys:${stripUrlUserinfo(redact(names.join(',')))}]`
+}
+
+/**
+ * `KOVO_*` vars whose VALUES carry credentials although their NAMES do not match
+ * `SENSITIVE_ENV_KEY_RE` (proxy URL userinfo, JSON auth-header maps). Fail-closed: persisted only as
+ * a credential-free structural summary (proxy origin / header names), else `REDACTED_CONFIG_VALUE`.
+ */
+const CREDENTIAL_BEARING_KOVO_ENV: ReadonlyMap<string, (value: string) => string> = new Map([
+  ['KOVO_EGRESS_PROXY', summarizeUrlConfigValue],
+  ['KOVO_AUTHORIZED_HEADERS', summarizeJsonConfigValue],
+])
+
+/**
+ * Credential-free form of one config value (value-level, deny-by-shape — names alone are not trusted):
+ * known credential carriers → structural summary; URL-shaped → origin; JSON-shaped → key names;
+ * any residual credential shape (`redact()` heuristics) → `REDACTED_CONFIG_VALUE`; plain flags verbatim.
+ */
+export function sanitizeConfigValue(key: string, raw: string): string {
+  const value = raw.trim()
+  const summarize = CREDENTIAL_BEARING_KOVO_ENV.get(key)
+  if (summarize) return summarize(value)
+  if (URL_VALUE_RE.test(value)) return summarizeUrlConfigValue(value)
+  if (value.startsWith('{') || value.startsWith('[')) return summarizeJsonConfigValue(value)
+  const scrubbed = stripUrlUserinfo(value)
+  return scrubbed === value && redact(value) === value ? value : REDACTED_CONFIG_VALUE
+}
+
+function scrubLedgerString(value: string): string {
+  return redact(stripUrlUserinfo(value))
+}
+
+function scrubLedgerNode(node: unknown, path: string, redactedPaths: string[]): unknown {
+  if (typeof node === 'string') {
+    const scrubbed = scrubLedgerString(node)
+    if (scrubbed !== node) redactedPaths.push(path || '<root>')
+    return scrubbed
+  }
+  if (Array.isArray(node)) return node.map((item, i) => scrubLedgerNode(item, `${path}[${i}]`, redactedPaths))
+  if (node && typeof node === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [rawKey, child] of Object.entries(node as Record<string, unknown>)) {
+      const key = scrubLedgerString(rawKey)
+      const childPath = path ? `${path}.${key}` : key
+      if (key !== rawKey) redactedPaths.push(`${childPath}<key>`)
+      out[key] = scrubLedgerNode(child, childPath, redactedPaths)
+    }
+    return out
+  }
+  return node
+}
+
+/**
+ * Fail-closed final secret scrub over EVERY string leaf (and key) of a ledger row before it can be
+ * persisted: strips URL userinfo and redacts residual credential shapes via the canonical `redact()`.
+ * Never silent — redacted field PATHS (never values) are recorded in `notes`. Idempotent.
+ */
+export function scrubLedgerRowSecrets(row: LedgerRow): LedgerRow {
+  const redactedPaths: string[] = []
+  const scrubbed = scrubLedgerNode(row, '', redactedPaths) as LedgerRow
+  if (redactedPaths.length === 0) return scrubbed
+  const note = `ledger-secret-scrub: redacted ${redactedPaths.length} field(s): ${redactedPaths.join(', ')}`
+  return { ...scrubbed, notes: [...(scrubbed.notes ?? []), note] }
+}
 
 const SKIP_DIRS = new Set(['node_modules', '.git', 'out', 'dist', '.kovo'])
 
@@ -342,7 +443,7 @@ export function computeEffectiveConfig(opts: EffectiveConfigInput = {}): Effecti
     if (SENSITIVE_ENV_KEY_RE.test(key)) continue
     const raw = env[key]
     if (raw === undefined || raw === '') continue
-    kovoEnv[key] = raw.trim()
+    kovoEnv[key] = sanitizeConfigValue(key, raw)
   }
 
   const proofReceiptRaw = observed?.proofReceiptMode ?? opts.proofReceiptMode ?? env.KOVO_PROOF_RECEIPT
@@ -356,7 +457,7 @@ export function computeEffectiveConfig(opts: EffectiveConfigInput = {}): Effecti
     for (const [k, v] of Object.entries(opts.extra).sort(([a], [b]) => a.localeCompare(b))) {
       if (v === undefined) continue
       if (SENSITIVE_ENV_KEY_RE.test(k)) continue
-      cleanExtra[k] = v
+      cleanExtra[k] = typeof v === 'string' ? sanitizeConfigValue(k, v) : v
     }
   }
 
@@ -891,20 +992,24 @@ export function appendPerRunLedgerRow(
   return { path: resolveRepoPath(relPath, repoRoot), row: written }
 }
 
-/** Append one validated row to the append-only JSONL ledger (default `benchmarks/results/ledger.jsonl`). */
+/**
+ * Append one validated row to the append-only JSONL ledger (default `benchmarks/results/ledger.jsonl`).
+ * Every row (including legacy rows re-appended by `promoteLedgerRows`) passes `scrubLedgerRowSecrets`
+ * first, so credential material can never reach a per-run or tracked ledger file.
+ */
 export function appendLedgerRow(
   row: LedgerRow,
   ledgerPath: string = DEFAULT_LEDGER_PATH,
   repoRoot: string = REPO_ROOT,
   validateOpts: ValidateLedgerRowOptions = {},
 ): LedgerRow {
-  const normalized: LedgerRow = {
+  const normalized: LedgerRow = scrubLedgerRowSecrets({
     ...row,
     costPerConfirmed: row.costPerConfirmed !== undefined
       ? row.costPerConfirmed
       : computeCostPerConfirmed(row.costUsd, row.confirmed),
     wastedUsd: row.wastedUsd !== undefined ? row.wastedUsd : null,
-  }
+  })
   validateLedgerRow(normalized, { repoRoot, ...validateOpts })
   const abs = resolveRepoPath(ledgerPath, repoRoot)
   mkdirSync(dirname(abs), { recursive: true })
