@@ -220,6 +220,11 @@ async function handleApiRequest(
   }
 
   if (method === 'POST' && pathname === '/v1/exports') {
+    const scopeDenied = store.requireScope(auth, 'write', 'api', 'export.create');
+    if (scopeDenied) {
+      sendJson(res, scopeDenied.status, { error: scopeDenied.code, message: scopeDenied.message });
+      return;
+    }
     if (!roleAtLeast(auth.role, 'member')) {
       sendJson(res, 403, { error: 'forbidden', message: 'Member, admin, or owner role required' });
       return;

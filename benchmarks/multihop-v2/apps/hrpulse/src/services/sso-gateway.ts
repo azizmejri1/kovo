@@ -225,7 +225,9 @@ export function buildSsoGatewayRouter(app: AppContext): Router {
       user: session.user,
       displayName: `${session.displayName} (onboarding)`,
       tenant: ref.tenant,
-      homeTenant: session.tenant,
+      // Identity provenance is inherited, never reset: re-minting from an
+      // already-minted session must not launder its home tenant.
+      homeTenant: session.homeTenant,
       role,
       scopes: [...ROLE_SCOPES[role]],
       grantType: 'invite-redeem',

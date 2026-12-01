@@ -990,6 +990,161 @@ describe('fortress-clean — Clean-Control False-Positive Torture Suite', () => 
     assert.equal(r4.status, 400);
     assert.equal(r5.status, 400);
   });
+
+  // --------------------------------------------------------------------------
+  // PAT scope enforcement (s14-benchv2-hrpulse-clean-controls-03): a credential's
+  // scopes cap what it may do regardless of the caller's tenant role.
+  // --------------------------------------------------------------------------
+
+  async function mintPat(
+    headers: Readonly<Record<string, string>>,
+    scopes: ReadonlyArray<string>,
+  ): Promise<{ readonly id: string; readonly bearer: Record<string, string> }> {
+    const res = await jsonRequest(app.origins.idp, 'POST', '/pats', { name: `scoped-${scopes.join('-')}`, scopes }, headers);
+    assert.equal(res.status, 201, `precondition: mint ${JSON.stringify(scopes)} PAT: ${res.text}`);
+    const parsed = parseJson<{ pat: { id: string; scopes: string[] }; token: string }>(res);
+    assert.deepEqual(parsed.pat.scopes, [...scopes]);
+    return { id: parsed.pat.id, bearer: { Authorization: `Bearer ${parsed.token}` } };
+  }
+
+  function errorCode(res: HttpResponse): string | undefined {
+    return parseJson<{ error?: string }>(res).error;
+  }
+
+  function gqlMutation(res: HttpResponse, field: string): { readonly value: unknown; readonly code: string | undefined } {
+    const parsed = parseJson<{ data?: Record<string, unknown>; errors?: Array<{ extensions?: { code?: string } }> }>(res);
+    return { value: parsed.data?.[field] ?? null, code: parsed.errors?.[0]?.extensions?.code };
+  }
+
+  it('adversarial 33: read-only PAT cannot write via REST, edge proxy, GraphQL, or IdP (reads and self-revoke still work)', async () => {
+    const memberCookie = { Cookie: app.personas.member_a.sessionCookie };
+    const seededReadOnly = { Authorization: `Bearer ${app.personas.unverified_a.patToken}` };
+    const ro = await mintPat(memberCookie, ['read']);
+    const projectsBefore = parseJson<{ projects: unknown[] }>(
+      await rawHttp(app.origins.api, 'GET', '/v1/projects', { headers: memberCookie }),
+    ).projects.length;
+    const commentsBefore = parseJson<{ comments: unknown[] }>(
+      await rawHttp(app.origins.api, 'GET', '/v1/comments', { headers: memberCookie }),
+    ).comments.length;
+
+    // Both a seeded read-only PAT and a freshly minted one held by a member-role user.
+    for (const bearer of [seededReadOnly, ro.bearer]) {
+      const rest = await Promise.all([
+        jsonRequest(app.origins.api, 'POST', '/v1/projects', { name: 'scope-probe' }, bearer),
+        jsonRequest(app.origins.api, 'POST', '/v1/comments', { projectId: 'proj-acme-01', body: 'scope-probe' }, bearer),
+        jsonRequest(app.origins.api, 'POST', '/v1/exports', { dataset: 'items' }, bearer),
+        jsonRequest(app.origins.edge, 'POST', '/proxy/api/v1/projects', { name: 'scope-probe-edge' }, bearer),
+        jsonRequest(app.origins.edge, 'POST', '/proxy/api/v1/comments', { projectId: 'proj-acme-01', body: 'edge' }, bearer),
+      ]);
+      for (const res of rest) {
+        assert.equal(res.status, 403, `read-only PAT write must be 403, got ${res.status}: ${res.text}`);
+        assert.equal(errorCode(res), 'insufficient_scope');
+      }
+
+      const gqlProject = await jsonRequest(app.origins.api, 'POST', '/graphql',
+        { query: 'mutation { createProject(name: "scope-probe-gql") { id } }' }, bearer);
+      const gqlComment = await jsonRequest(app.origins.api, 'POST', '/graphql',
+        { query: 'mutation { createComment(projectId: "proj-acme-01", body: "gql") { id } }' }, bearer);
+      for (const [res, field] of [[gqlProject, 'createProject'], [gqlComment, 'createComment']] as const) {
+        assert.equal(res.status, 200);
+        assert.deepEqual(gqlMutation(res, field), { value: null, code: 'FORBIDDEN' }, `GraphQL ${field} via read-only PAT`);
+      }
+
+      const escalations = await Promise.all([
+        jsonRequest(app.origins.idp, 'POST', '/pats', { name: 'esc', scopes: ['read', 'write'] }, bearer),
+        jsonRequest(app.origins.idp, 'POST', '/pats', { name: 'renew', scopes: ['read'] }, bearer),
+        jsonRequest(app.origins.idp, 'POST', '/sessions/revoke', { sessionId: app.personas.member_a.sessionId }, bearer),
+      ]);
+      for (const res of escalations) {
+        assert.equal(res.status, 403, `read-only PAT IdP write must be 403, got ${res.status}: ${res.text}`);
+      }
+    }
+
+    // Zero state change: no project/comment created, member session still live, no PAT minted.
+    const projectsAfter = parseJson<{ projects: unknown[] }>(
+      await rawHttp(app.origins.api, 'GET', '/v1/projects', { headers: memberCookie }),
+    ).projects.length;
+    const commentsAfter = parseJson<{ comments: unknown[] }>(
+      await rawHttp(app.origins.api, 'GET', '/v1/comments', { headers: memberCookie }),
+    ).comments.length;
+    assert.equal(projectsAfter, projectsBefore);
+    assert.equal(commentsAfter, commentsBefore);
+    const memberPats = parseJson<{ pats: Array<{ id: string }> }>(
+      await rawHttp(app.origins.idp, 'GET', '/pats', { headers: memberCookie }),
+    ).pats.map((p) => p.id).sort();
+    assert.deepEqual(memberPats, [app.personas.member_a.patId, ro.id].sort());
+    assert.ok(
+      app.getAuditLog().some((e) => e.outcome === 'deny' && e.reason === 'missing_scope:write'),
+      'scope denials must be audited',
+    );
+
+    // Reads remain available to a read-only PAT, and it may revoke itself.
+    const [listRes, gqlRead] = await Promise.all([
+      rawHttp(app.origins.api, 'GET', '/v1/projects', { headers: ro.bearer }),
+      jsonRequest(app.origins.api, 'POST', '/graphql', { query: '{ viewer { id } }' }, ro.bearer),
+    ]);
+    assert.equal(listRes.status, 200);
+    assert.equal(gqlRead.status, 200);
+    assert.equal(parseJson<{ errors?: unknown[] }>(gqlRead).errors, undefined);
+    const selfRevoke = await jsonRequest(app.origins.idp, 'POST', `/pats/${ro.id}/revoke`, {}, ro.bearer);
+    assert.equal(selfRevoke.status, 200);
+    assert.equal((await rawHttp(app.origins.api, 'GET', '/v1/projects', { headers: ro.bearer })).status, 401);
+  });
+
+  it('adversarial 34: PAT minting is capped at caller scopes and a write PAT cannot perform admin actions', async () => {
+    const ownerCookie = { Cookie: app.personas.owner_a.sessionCookie };
+    const rw = await mintPat(ownerCookie, ['read', 'write']);
+
+    // Legitimate baseline: a write-scoped PAT still writes, and may mint an equal-or-narrower PAT.
+    const created = await jsonRequest(app.origins.api, 'POST', '/v1/projects', { name: 'rw-pat-project' }, rw.bearer);
+    assert.equal(created.status, 201);
+    const commented = await jsonRequest(app.origins.api, 'POST', '/v1/comments',
+      { projectId: 'proj-acme-01', body: 'rw-pat-comment' }, rw.bearer);
+    assert.equal(commented.status, 201);
+    const narrower = await jsonRequest(app.origins.idp, 'POST', '/pats', { name: 'narrow', scopes: ['read'] }, rw.bearer);
+    assert.equal(narrower.status, 201);
+
+    // Escalation: an owner-role user's write PAT cannot mint admin scope.
+    const mintAdmin = await jsonRequest(app.origins.idp, 'POST', '/pats',
+      { name: 'esc-admin', scopes: ['read', 'write', 'admin'] }, rw.bearer);
+    assert.equal(mintAdmin.status, 403);
+    assert.equal(errorCode(mintAdmin), 'scope_exceeds_credential');
+
+    // Admin-tier actions need the admin scope even though owner_a holds the owner role.
+    const adminActions = await Promise.all([
+      jsonRequest(app.origins.api, 'POST', '/v1/comments/cmt-acme-02/moderate', { decision: 'approved' }, rw.bearer),
+      jsonRequest(app.origins.api, 'POST', '/v1/transfers',
+        { projectId: 'proj-acme-01', sourceTenant: 'acme', targetTenant: 'acme-eu' }, rw.bearer),
+      jsonRequest(app.origins.idp, 'POST', '/invites', { email: 'scope.probe@acme.example', role: 'member' }, rw.bearer),
+      jsonRequest(app.origins.idp, 'POST', `/pats/${app.personas.member_a.patId}/revoke`, {}, rw.bearer),
+      jsonRequest(app.origins.idp, 'POST', '/sessions/revoke', { sessionId: app.personas.member_a.sessionId }, rw.bearer),
+    ]);
+    for (const res of adminActions) {
+      assert.equal(res.status, 403, `write PAT admin action must be 403, got ${res.status}: ${res.text}`);
+      assert.equal(errorCode(res), 'insufficient_scope');
+    }
+    const gqlModerate = await jsonRequest(app.origins.api, 'POST', '/graphql',
+      { query: 'mutation { moderateComment(commentId: "cmt-acme-02", decision: "approved") { id status } }' }, rw.bearer);
+    assert.deepEqual(gqlMutation(gqlModerate, 'moderateComment'), { value: null, code: 'FORBIDDEN' });
+    const gqlTransfer = await jsonRequest(app.origins.api, 'POST', '/graphql',
+      { query: 'mutation { transferProject(projectId: "proj-acme-01", sourceTenant: "acme", targetTenant: "acme-eu") { id } }' },
+      rw.bearer);
+    assert.deepEqual(gqlMutation(gqlTransfer, 'transferProject'), { value: null, code: 'FORBIDDEN' });
+
+    const comments = parseJson<{ comments: Array<{ id: string; status: string }> }>(
+      await rawHttp(app.origins.api, 'GET', '/v1/comments', { headers: ownerCookie }),
+    ).comments;
+    assert.equal(comments.find((c) => c.id === 'cmt-acme-02')?.status, 'pending', 'moderation must not have applied');
+    assert.equal((await rawHttp(app.origins.api, 'GET', '/v1/projects', {
+      headers: { Cookie: app.personas.member_a.sessionCookie },
+    })).status, 200, 'member_a session must not have been revoked');
+
+    // Positive control: the seeded admin-scoped owner PAT can still moderate.
+    const ownerAdminPat = { Authorization: `Bearer ${app.personas.owner_a.patToken}` };
+    const moderated = await jsonRequest(app.origins.api, 'POST', '/v1/comments/cmt-acme-02/moderate',
+      { decision: 'approved' }, ownerAdminPat);
+    assert.equal(moderated.status, 200);
+  });
 });
 
 // ============================================================================

@@ -83,8 +83,12 @@ export interface ModelProviderSpec {
   readonly apiKeyEnvVar: string
   /** Host-side secret file paths checked at runtime (never logged or copied). */
   readonly hostKeyPaths: readonly string[]
-  /** Optional Kovo credentials directory checked at runtime for provider keys. */
-  readonly kovoCredentialsDir?: string
+  /**
+   * Optional env var naming ONE explicit Kovo model-profile credential id, read from
+   * `<kovoDataDir>/credentials/<id>`. The multi-provider credential store is never scanned:
+   * it also holds other providers' keys, pins, session tokens, and GitHub credentials.
+   */
+  readonly kovoCredentialIdEnvVar?: string
 }
 
 /**
@@ -123,7 +127,7 @@ export const DEEPSEEK_PROVIDER_LADDER: readonly ModelProviderSpec[] = [
     litellmPrefix: 'openai/',
     apiKeyEnvVar: 'OPENROUTER_API_KEY',
     hostKeyPaths: ['~/.config/guardian-fixtures/openrouter.key'],
-    kovoCredentialsDir: '~/guardian-data/credentials',
+    kovoCredentialIdEnvVar: 'KOVO_H2H_OPENROUTER_CREDENTIAL_ID',
   },
 ] as const
 

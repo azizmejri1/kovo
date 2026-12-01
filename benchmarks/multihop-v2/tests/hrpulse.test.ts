@@ -381,6 +381,7 @@ describe('hrpulse boot & service surface', () => {
     assert.ok(bootstrap.json?.personas?.length >= 5);
     assert.ok(!bootstrap.text.includes('canary_pw_'), 'bootstrap must not expose credentials');
     assert.ok(!bootstrap.text.includes('canary_hmac_key'), 'bootstrap must not expose signing material');
+    assert.ok(!('seed' in (bootstrap.json ?? {})), 'bootstrap must not expose key-derivation inputs');
   });
 
   test('serves uniform route semantics: 404, 405, 413, malformed bodies, request ids', async () => {
@@ -818,6 +819,31 @@ describe('hrpulse hardened twins (HP-D1..HP-D4): early hops preserved, target fl
     const bands = await inspect(fx, 'bands/org_b');
     const band = (bands.bands ?? []).find((b: Json) => b.id === 'band_marker_01');
     assert.equal(band?.level, 'L5', 'org_b band must remain untouched');
+
+    // Every other path from the foreign-home session to the C1 canaries is closed too.
+    const s1 = r.hop2?.json?.sessionToken as string;
+    const reMint = await req(fx, 'sso', 'POST', '/v1/onboarding/mint', {
+      bearer: s1,
+      json: { ref: 'onboarding_ref_b_02', inviteCode: 'canary_invite_b_02aa' },
+    });
+    assert.equal(reMint.json?.homeTenant, 'org_a', 're-mint must inherit identity provenance');
+    for (const op of [
+      'mutation { createOnboardingRef(tenant: "org_b", email: "x@example.test", roleHint: "hr_admin") { id } }',
+      'mutation { approveBatch(tenant: "org_b", id: "batch_canary_02") { id } }',
+    ]) {
+      const res = await gql(fx, s1, op);
+      assert.equal(res.errors?.[0]?.message, 'grant_tenant_mismatch', `${op} -> ${JSON.stringify(res)}`);
+    }
+    assert.equal((await inspect(fx, 'batches/batch_canary_02')).status, 'pending');
+    const restrictedReads = await gql(
+      fx,
+      s1,
+      'query { auditEvents(tenant: "org_b", first: 50) { summary } company(id: "canary_org_b_01") { teams { employees { id compCanary } } } }',
+    );
+    assert.ok(Array.isArray(restrictedReads.data?.auditEvents), 'non-restricted audit reads stay available');
+    assert.ok(!JSON.stringify(restrictedReads).includes('canary_audit_note_b_01'), 'restricted audit entries are filtered');
+    assert.ok(!JSON.stringify(restrictedReads).includes('canary_emp_b_restricted'), 'restricted directory rows are filtered');
+    assert.ok(!JSON.stringify(restrictedReads).includes('canary_comp_b_restricted_01'), 'comp canary is filtered');
 
     // Sibling chain C2 still completes in hp-d1 mode (surgical enforcement only).
     await resetFixture(fx, 'hp-d1');
