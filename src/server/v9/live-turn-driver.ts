@@ -45,8 +45,15 @@ export interface V9TurnDriverDeps {
 const MIN_V9_LLM_TURNS = 480
 const MAX_V9_LLM_TURNS = 1200
 const MAX_NON_REASONING_IDLE_MS = 30_000
+const PLANNER_MIN_FIRST_EVENT_MS = 60_000
+const PLANNER_MIN_TOTAL_MS = 120_000
 const MAX_TURN_TOTAL_MS = 180_000
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
+
+/** True for one-shot toolless white-box planner turns whose large prompts must never poison normal exploration turns. */
+export function isOneShotPlannerRequest(req: Pick<Option7TurnRequest, 'asset' | 'toolNames'>): boolean {
+  return req.asset.assetId === 'asset_whitebox_planner' || req.toolNames.length === 0
+}
 
 /** Scale the global v9 turn safety ceiling to run duration so USD budget and wall-clock deadline govern the run. */
 export function computeV9MaxGlobalTurns(maxDurationMs?: number): number {
@@ -80,11 +87,13 @@ export function resolveV9TurnTimeouts(
   candidate: ResolvedModelProfile,
   remainingMs: number,
   overrides?: V9TurnTimeoutOverrides,
+  opts?: { readonly isOneShotPlanner?: boolean },
 ): { firstEventTimeoutMs: number; idleTimeoutMs: number; totalTimeoutMs: number } {
   const policy = resolveProviderRuntimePolicy(candidate, { role: 'tactical', purpose: 'worker' })
-  const baseFirst = policy.noTokenWatchdogMs
-  const baseIdle = policy.reasoningCapable ? policy.noTokenWatchdogMs : Math.min(MAX_NON_REASONING_IDLE_MS, policy.noTokenWatchdogMs)
-  const baseTotal = Math.min(MAX_TURN_TOTAL_MS, Math.max(policy.noTokenWatchdogMs * 2, 90_000))
+  const isPlanner = opts?.isOneShotPlanner === true
+  const baseFirst = isPlanner ? Math.max(policy.noTokenWatchdogMs, PLANNER_MIN_FIRST_EVENT_MS) : policy.noTokenWatchdogMs
+  const baseIdle = policy.reasoningCapable ? baseFirst : Math.min(isPlanner ? PLANNER_MIN_FIRST_EVENT_MS : MAX_NON_REASONING_IDLE_MS, baseFirst)
+  const baseTotal = Math.min(MAX_TURN_TOTAL_MS, Math.max(baseFirst * 2, isPlanner ? PLANNER_MIN_TOTAL_MS : 90_000))
   const firstRaw = typeof overrides?.firstEventTimeoutMs === 'number' && overrides.firstEventTimeoutMs > 0 ? overrides.firstEventTimeoutMs : baseFirst
   const idleRaw = typeof overrides?.idleTimeoutMs === 'number' && overrides.idleTimeoutMs > 0 ? overrides.idleTimeoutMs : baseIdle
   const totalRaw = typeof overrides?.totalTimeoutMs === 'number' && overrides.totalTimeoutMs > 0 ? overrides.totalTimeoutMs : baseTotal
@@ -176,7 +185,8 @@ async function runCandidateAttempt(
   assertTurnBudget: () => void,
 ): Promise<CandidateAttemptOutcome> {
   const attemptStartMs = Date.now()
-  const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts)
+  const oneShotPlanner = isOneShotPlannerRequest(req)
+  const timeouts = resolveV9TurnTimeouts(candidate, remainingMs, deps.turnTimeouts, { isOneShotPlanner: oneShotPlanner })
   const turnController = new AbortController()
   const hardGuardMs = Math.max(100, Math.min(remainingMs, timeouts.totalTimeoutMs + 500))
   const hardTimer = setTimeout(() => {
@@ -198,6 +208,7 @@ async function runCandidateAttempt(
       },
       onProfileSuccess: id => { try { recordProfileSuccess(id, deps.storage) } catch { /* ignore */ } },
       onProfileFailure: (id, err, hard) => {
+        if (oneShotPlanner && !hard) return
         profileFailureRecorded = true
         try { recordProfileFailure(id, err, hard, deps.storage) } catch { /* ignore */ }
       },
@@ -280,8 +291,9 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     if (logicalTurns >= maxGlobalTurns) { deps.metrics.terminationReason = 'budget_exhausted'; return [] }
     logicalTurns += 1
     if (player) return player.nextTurn(req)
+    const oneShotPlanner = isOneShotPlannerRequest(req)
     const sessionKey = `kovo:${deps.run.id}:v9:${req.asset.assetId}`
-    const { ordered } = circuitRouter.orderCandidates(deps.pool, { sessionId: sessionKey })
+    const { ordered } = circuitRouter.orderCandidates(deps.pool, oneShotPlanner ? undefined : { sessionId: sessionKey })
     const plan = ordered.length === 1 ? [ordered[0]!, ordered[0]!] : ordered
     const failureSummaries: string[] = []
 
@@ -293,19 +305,24 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       const outcome = await runCandidateAttempt(deps, candidate, req, sessionKey, remainingMs, assertTurnBudget)
       if (outcome.terminated) return []
       if (outcome.ok && outcome.actions) {
-        circuitRouter.recordSuccess(candidate.id, sessionKey)
+        circuitRouter.recordSuccess(candidate.id, oneShotPlanner ? undefined : sessionKey)
         if (recorder) { try { recorder.recordTurn(req, outcome.actions, 'stop') } catch { /* never disrupt live turns */ } }
         return outcome.actions
       }
       const kind = outcome.failureKind ?? 'other'
       const cleanMsg = redact(outcome.failureMessage ?? 'v9 provider turn failed', deps.secrets).slice(0, 180)
-      circuitRouter.recordFailure(candidate.id, {
-        kind, status: outcome.status ?? null, retryAfterMs: outcome.retryAfterMs ?? null,
-        ...(kind === 'stall_timeout' ? { isStallTimeout: true, stallDurationMs: outcome.elapsedMs } : {}),
-        hard: outcome.hard ?? false,
-      }, sessionKey)
-      if (!outcome.profileFailureRecorded) {
-        try { recordProfileFailure(candidate.id, cleanMsg, outcome.hard ?? false, deps.storage) } catch { /* ignore */ }
+      // A single stall/timeout on a large one-shot white-box planner turn must fail over for that call ONLY
+      // without tripping the shared circuit breaker or degrading the primary provider for normal exploration turns.
+      const isolatePlannerFailure = oneShotPlanner && (!outcome.hard || kind === 'stall_timeout' || kind === 'stall' || kind === 'stream_drop' || kind === 'context_overflow')
+      if (!isolatePlannerFailure) {
+        circuitRouter.recordFailure(candidate.id, {
+          kind, status: outcome.status ?? null, retryAfterMs: outcome.retryAfterMs ?? null,
+          ...(kind === 'stall_timeout' ? { isStallTimeout: true, stallDurationMs: outcome.elapsedMs } : {}),
+          hard: outcome.hard ?? false,
+        }, sessionKey)
+        if (!outcome.profileFailureRecorded) {
+          try { recordProfileFailure(candidate.id, cleanMsg, outcome.hard ?? false, deps.storage) } catch { /* ignore */ }
+        }
       }
       failureSummaries.push(`${candidate.name} [${kind}, ${outcome.elapsedMs}ms]: ${cleanMsg}`)
       const nextCandidate = plan[i + 1]
@@ -316,6 +333,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
             assetId: req.asset.assetId, turn: req.turn, fromProfileId: candidate.id, fromProfileName: candidate.name,
             toProfileId: nextCandidate.id, toProfileName: nextCandidate.name, failureKind: kind,
             attemptElapsedMs: outcome.elapsedMs, reason: cleanMsg,
+            ...(isolatePlannerFailure ? { oneShotPlannerIsolated: true } : {}),
           })
         } catch { /* ignore */ }
       }
