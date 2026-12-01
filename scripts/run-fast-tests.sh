@@ -5,7 +5,8 @@
 #   1. npx tsc --noEmit                         (skipped with --suites-only or --check-only)
 #   2. bash scripts/worker-gate.sh              (skipped with --suites-only or --check-only)
 #   3. Per-case v2 QUARANTINE.json validation + recursive orphan-test check + all non-excluded
-#      fast zero-LLM tests/*.test.ts suites (INCLUDING files with per-case quarantine entries)
+#      fast zero-LLM tests/*.test.ts and tests/{sim,kernel-prop,chaos}/*.test.ts suites
+#      (INCLUDING files with per-case quarantine entries)
 #      in parallel via `node --test` under `scripts/runtime-profile.ts` hermetic env + hardened
 #      Node flags, with TAP per-case drift detection and 2-pass stale-entry verification.
 #
@@ -398,9 +399,13 @@ function loadPreviousQuarantineSnapshots(absQ) {
 const errors = []
 
 // 1. Discover all *.test.ts files recursively under tests/
+//    Fast discovery covers top-level tests/*.test.ts plus the approved nested suites
+//    tests/{sim,kernel-prop,chaos}/*.test.ts; any other nested *.test.ts must be categorized
+//    in EXCLUDE_TESTS or fails the M-35 orphan-test check.
+const FAST_DISCOVERED_RE = /^tests\/(?:(?:sim|kernel-prop|chaos)\/)?[^/]+\.test\.ts$/
 const allDiscovered = discoverTestFilesRecursive(testsDirAbs, testsDirAbs).sort()
-const topLevelGlob = allDiscovered.filter(f => /^tests\/[^/]+\.test\.ts$/.test(f))
-const nestedFiles = allDiscovered.filter(f => !/^tests\/[^/]+\.test\.ts$/.test(f))
+const fastCandidateFiles = allDiscovered.filter(f => FAST_DISCOVERED_RE.test(f))
+const unknownNestedFiles = allDiscovered.filter(f => !FAST_DISCOVERED_RE.test(f))
 const discoveredSet = new Set(allDiscovered)
 
 // 2. Validate QUARANTINE.json (schema v2: per-case entries + R3-06 hardened rules)
@@ -684,14 +689,14 @@ if (quarantinePath) {
 //    Skipped when `--file` scopes to an explicit narrow subset of touched test files.
 const orphanFiles = []
 if (!onlyFilesActive) {
-  for (const file of nestedFiles) {
+  for (const file of unknownNestedFiles) {
     if (!excludedMap.has(file)) {
       orphanFiles.push(file)
     }
   }
   if (orphanFiles.length > 0) {
     errors.push(
-      `Orphan test file(s) not executed by top-level fast glob and not categorized in EXCLUDE_TESTS: ${orphanFiles.join(', ')}`,
+      `Orphan test file(s) not executed by fast discovery glob and not categorized in EXCLUDE_TESTS: ${orphanFiles.join(', ')}`,
     )
   }
 
@@ -714,7 +719,7 @@ if (!onlyFilesActive) {
 }
 
 // ALWAYS execute all non-excluded fast files, INCLUDING those with per-case quarantine entries!
-const runFiles = topLevelGlob.filter(f => !excludedMap.has(f))
+const runFiles = fastCandidateFiles.filter(f => !excludedMap.has(f))
 const skippedByExclude = allDiscovered.filter(f => excludedMap.has(f))
 const quarantinedFileCount = quarantinedByFile.size
 

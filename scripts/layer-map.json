@@ -3,7 +3,7 @@
   "description": "Single authoritative layer schema (Wave 0 W0-C). Enforced by scripts/check-layer-boundaries.ts; seams by scripts/check-extension-footprint.ts. Resolution order: exact legacyAssign path > layer globs > legacyAssign globs (longest first).",
   "layers": {
     "ui": {
-      "rank": 10,
+      "rank": 11,
       "globs": [
         "src/routes/**",
         "src/components/**",
@@ -13,7 +13,7 @@
       "description": "React routes/components (browser + SSR)."
     },
     "actions": {
-      "rank": 9,
+      "rank": 10,
       "globs": [
         "src/actions/**",
         "src/actions.ts",
@@ -87,15 +87,22 @@
       ],
       "description": "Patch workflow and GitHub connectors."
     },
-    "orchestration": {
+    "v9": {
       "rank": 7,
+      "globs": [
+        "src/server/v9/**"
+      ],
+      "description": "v9 architecture primitives (proxy grid, negative knowledge, auth xray, TCP race, autocompiler, circuit breaker, browser bridge, persistent investigators)."
+    },
+    "orchestration": {
+      "rank": 8,
       "globs": [
         "src/server/orchestration/**"
       ],
       "description": "Execution, dispatch, run actors, schedulers."
     },
     "app": {
-      "rank": 8,
+      "rank": 9,
       "globs": [
         "src/server/app/**"
       ],
@@ -215,6 +222,22 @@
         "kernel"
       ]
     },
+    "v9": {
+      "value": [
+        "shared",
+        "core",
+        "storage",
+        "boundary",
+        "discovery",
+        "runtime",
+        "verify",
+        "remediation",
+        "v9"
+      ],
+      "typeOnly": [
+        "kernel"
+      ]
+    },
     "orchestration": {
       "value": [
         "shared",
@@ -225,6 +248,7 @@
         "runtime",
         "verify",
         "remediation",
+        "v9",
         "orchestration"
       ],
       "typeOnly": [
@@ -242,6 +266,7 @@
         "runtime",
         "verify",
         "remediation",
+        "v9",
         "orchestration",
         "app"
       ],
@@ -355,6 +380,7 @@
     "src/server/unified-diff.ts": "core",
     "src/server/v8-oracle-families.ts": "kernel",
     "src/server/v8-oracle-hydrate.ts": "kernel",
+    "src/server/v9/provider-circuit-breaker.ts": "runtime",
     "src/server/verify-claims.ts": "kernel",
     "src/server/verify-fix-predicate.ts": "kernel",
     "src/server/verify-prove-handlers.ts": "kernel",
