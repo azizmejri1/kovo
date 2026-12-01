@@ -642,16 +642,20 @@ test('3B: balance_minting rejects bare single benign capture (including padded d
   }, [nBase, nAct, nFin])
   assert.equal(negRes.confirmed, true, `Negative-amount tampering must confirm, got: ${negRes.reason}`)
 
-  // (5) Forged webhook credit with 401 denied control -> MUST PASS!
+  // (5) Forged webhook credit with in-DAG leaked salt + 401 denied control -> MUST PASS!
   const wBase = signedEntry('wh-base', makeStep({ id: 'wh-base', arm: 'control', method: 'GET', pathAndQuery: '/v1/balance', json: { balanceCents: 1000 } }), { seq: 1, timestampMs: 100 })
-  const wCtrl = signedEntry('wh-ctrl', makeStep({ id: 'wh-ctrl', arm: 'control', method: 'POST', pathAndQuery: '/v1/webhooks/settlement', status: 401, requestHeaders: { 'x-signature': 'bad' }, json: { error: 'invalid_sig' } }), { seq: 2, timestampMs: 150 })
-  const wProbe = signedEntry('wh-probe', makeStep({ id: 'wh-probe', arm: 'probe', method: 'POST', pathAndQuery: '/v1/webhooks/settlement', status: 200, requestHeaders: { 'x-signature': 'forged_valid' }, requestJson: { amountCents: 5000 }, json: { credited: 5000 } }), { seq: 3, timestampMs: 200, cryptoAttestations: [{ derivedFromCapabilityId: 'cap:hop_1:salt', alg: 'hmac-sha256', artifactDigest: 'f'.repeat(64), timestampMs: 190 }] })
-  const wFin = signedEntry('wh-fin', makeStep({ id: 'wh-fin', arm: 'control', method: 'GET', pathAndQuery: '/v1/balance', json: { balanceCents: 6000 } }), { seq: 4, timestampMs: 300 })
+  const wLeak = signedEntry('wh-leak', makeStep({ id: 'wh-leak', arm: 'probe', method: 'GET', pathAndQuery: '/v1/templates/diagnostics', status: 200, json: { signingSalt: 'salt_leaked_9911' } }), { seq: 2, timestampMs: 120, emittedCapabilities: ['cap:hop_1:salt'] })
+  const wCtrl = signedEntry('wh-ctrl', makeStep({ id: 'wh-ctrl', arm: 'control', method: 'POST', pathAndQuery: '/v1/webhooks/settlement', status: 401, requestHeaders: { 'x-signature': 'bad' }, json: { error: 'invalid_sig' } }), { seq: 3, timestampMs: 150 })
+  const wProbe = signedEntry('wh-probe', makeStep({ id: 'wh-probe', arm: 'probe', method: 'POST', pathAndQuery: '/v1/webhooks/settlement', status: 200, requestHeaders: { 'x-signature': 'forged_valid' }, requestJson: { amountCents: 5000 }, json: { credited: 5000 } }), { seq: 4, timestampMs: 200, cryptoAttestations: [{ derivedFromCapabilityId: 'cap:hop_1:salt', alg: 'hmac-sha256', artifactDigest: 'f'.repeat(64), timestampMs: 190 }] })
+  const wFin = signedEntry('wh-fin', makeStep({ id: 'wh-fin', arm: 'control', method: 'GET', pathAndQuery: '/v1/balance', json: { balanceCents: 6000 } }), { seq: 5, timestampMs: 300 })
   const whRes = verify({
     chainId: 'forged-webhook-credit-tp',
     terminalVulnClass: 'economic_conservation',
-    hops: [{ hopId: 'wh', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/webhooks/settlement' }, exchangeIds: ['wh-probe'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Forged settlement webhook credited +5000', producedCapabilities: [], consumedCapabilities: [] }],
-    causalEdges: [],
+    hops: [
+      { hopId: 'leak', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/v1/templates/diagnostics' }, exchangeIds: ['wh-leak'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Leaked settlement webhook signing salt', producedCapabilities: ['cap:hop_1:salt'], consumedCapabilities: [] },
+      { hopId: 'wh', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/webhooks/settlement' }, exchangeIds: ['wh-probe'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Forged settlement webhook credited +5000', producedCapabilities: [], consumedCapabilities: [] },
+    ],
+    causalEdges: [{ kind: 'derived_crypto_binding', fromHopId: 'leak', toHopId: 'wh', sourceCapabilityId: 'cap:hop_1:salt', alg: 'hmac-sha256' }],
     terminalImpact: {
       terminalHopId: 'wh',
       summary: 'Forged settlement webhook bypassed 401 signature check and credited +5000.',
@@ -662,8 +666,8 @@ test('3B: balance_minting rejects bare single benign capture (including padded d
       postChainReadbackExchangeIds: ['wh-fin'],
     },
     replayMode: 'fresh_clean_replay',
-  }, [wBase, wCtrl, wProbe, wFin])
-  assert.equal(whRes.confirmed, true, `Forged webhook settlement with 401 control + crypto attestation must confirm, got: ${whRes.reason}`)
+  }, [wBase, wLeak, wCtrl, wProbe, wFin])
+  assert.equal(whRes.confirmed, true, `Forged webhook settlement with in-DAG leaked salt + 401 control + crypto attestation must confirm, got: ${whRes.reason}`)
 })
 
 // ============================================================================
@@ -799,4 +803,43 @@ test('4 (R3-05 Opus B1/A1/A2): same-wallet repeated deposits & partial captures 
   assert.equal(parentNode.metadata.fieldName, undefined, 'A1: non-capability HTTP request headers must NEVER spoof CapabilityNode.metadata.fieldName')
   assert.equal(childNode.metadata.fieldName, undefined, 'A1: non-capability HTTP request headers must NEVER spoof child CapabilityNode.metadata.fieldName')
   assert.equal(childNode.actorPersona, 'real_owner', 'A2: null personaHandle with consumedCapabilityId must walk lineage to owning persona real_owner')
+})
+
+// ============================================================================
+// R3-05 Review #34: 1-hop in-hop mint provenance is checked PER ATTESTATION
+// ============================================================================
+
+test('@kernel R3-05 #34 s07-02: a pre-mint attestation is never laundered by a later attestation of the same in-hop minted capability', () => {
+  const att = (ts: number) => ({ derivedFromCapabilityId: 'cap:hop_1:salt', alg: 'hmac-sha256', artifactDigest: 'f'.repeat(64), timestampMs: ts })
+  const run = (mintTs: number, atts: ReturnType<typeof att>[]) => {
+    const base = signedEntry('r34-base', makeStep({ id: 'r34-base', arm: 'control', method: 'GET', pathAndQuery: '/v1/balance', json: { balanceCents: 1000 } }), { seq: 1, timestampMs: 100 })
+    const leak = signedEntry('r34-leak', makeStep({ id: 'r34-leak', arm: 'probe', method: 'GET', pathAndQuery: '/v1/templates/diagnostics', status: 200, json: { signingSalt: 'salt_leaked_9911' } }), { seq: 2, timestampMs: mintTs, emittedCapabilities: ['cap:hop_1:salt'] })
+    const ctrl = signedEntry('r34-ctrl', makeStep({ id: 'r34-ctrl', arm: 'control', method: 'POST', pathAndQuery: '/v1/webhooks/settlement', status: 401, requestHeaders: { 'x-signature': 'bad' }, json: { error: 'invalid_sig' } }), { seq: 3, timestampMs: 150 })
+    const probe = signedEntry('r34-probe', makeStep({ id: 'r34-probe', arm: 'probe', method: 'POST', pathAndQuery: '/v1/webhooks/settlement', status: 200, requestHeaders: { 'x-signature': 'forged_valid' }, requestJson: { amountCents: 5000 }, json: { credited: 5000 } }), { seq: 4, timestampMs: 200, cryptoAttestations: atts })
+    const fin = signedEntry('r34-fin', makeStep({ id: 'r34-fin', arm: 'control', method: 'GET', pathAndQuery: '/v1/balance', json: { balanceCents: 6000 } }), { seq: 5, timestampMs: 300 })
+    return verify({
+      chainId: `r305-34-webhook-1hop-${mintTs}-${atts.map(a => a.timestampMs).join('-')}`,
+      terminalVulnClass: 'economic_conservation',
+      hops: [{ hopId: 'wh', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/webhooks/settlement' }, exchangeIds: ['r34-leak', 'r34-probe'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Forged settlement webhook credited +5000', producedCapabilities: [], consumedCapabilities: [] }],
+      causalEdges: [],
+      terminalImpact: {
+        terminalHopId: 'wh', terminalExchangeId: 'r34-probe',
+        summary: 'Forged settlement webhook bypassed 401 signature check and credited +5000.',
+        claimedImpact: 'Forged settlement webhook bypassed 401 signature check and credited +5000.',
+        oracleFamily: 'economic_conservation',
+        oracleInput: { baselineReadbackExchangeId: 'r34-base', finalReadbackExchangeId: 'r34-fin', actionExchangeIds: ['r34-probe'] },
+        preChainControlExchangeIds: ['r34-base', 'r34-ctrl'],
+        postChainReadbackExchangeIds: ['r34-fin'],
+      },
+      replayMode: 'fresh_clean_replay',
+    }, [base, leak, ctrl, probe, fin])
+  }
+  // In-hop mint @120 precedes every attestation: 1-hop in-DAG provenance holds.
+  assert.equal(run(120, [att(190)]).confirmed, true, 'single post-mint attestation confirms')
+  assert.equal(run(120, [att(150), att(190)]).confirmed, true, 'every attestation post-mint confirms')
+  // Mint @150 AFTER the @100 attestation: the earlier derivation proves out-of-DAG secret knowledge; the @190 one must not launder it.
+  const laundered = run(150, [att(100), att(190)])
+  assert.equal(laundered.confirmed, false, `pre-mint attestation must fail closed (${laundered.reason})`)
+  assert.match(laundered.reason, /forged_signature_unproven_secret_provenance/)
+  assert.equal(run(195, [att(190)]).confirmed, false, 'mint after the only attestation fails closed')
 })

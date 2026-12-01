@@ -441,25 +441,48 @@ test('async_pivot_binding: verifies poll_convergence, oob_relay, and browser_tra
         actorPersona: 'member_a',
         correlationIds: [canary],
       }),
+      makeEntry('ex-poll-out', makeStep({ id: 'ex-poll-out', arm: 'probe', method: 'GET', status: 200, pathAndQuery: `/api/jobs/${canary}/output`, json: { correlationId: canary, tenantId: 'org-b', internalSecret: 'metadata-token-77' } }), {
+        timestampMs: 2450,
+        actorPersona: 'member_a',
+        correlationIds: [canary],
+      }),
     ],
     oobEvents: [oobRec],
     browserTraces: [traceRec],
     asyncPollRecords: [pollRec],
   }
 
-  // poll_convergence PASS
+  // poll_convergence PASS when terminal hop cites bound non-stub output exchange
   const pollReceipt: CompositeProofReceipt = {
     chainId: 'chain-async-poll',
     terminalVulnClass: 'ssrf',
     hops: [
       { hopId: 'h1', surface: 'http', target: { origin: ORIGIN_API }, exchangeIds: ['ex-trigger'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Queued async export', producedCapabilities: [], consumedCapabilities: [], canaryToken: canary },
-      { hopId: 'h2', surface: 'async_job', target: { origin: ORIGIN_API }, exchangeIds: [], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Worker converged with internal data', producedCapabilities: [leakedCap], consumedCapabilities: [] },
+      { hopId: 'h2', surface: 'async_job', target: { origin: ORIGIN_API, pathAndQuery: `/api/jobs/${canary}/output` }, exchangeIds: ['ex-poll-out'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Worker converged with internal data', producedCapabilities: [leakedCap], consumedCapabilities: [] },
     ],
     causalEdges: [{ kind: 'async_pivot_binding', fromHopId: 'h1', toHopId: 'h2', correlationId: canary, channel: 'poll_convergence', pollRecordId: 'poll-1' }],
-    terminalImpact: { terminalHopId: 'h2', claimedImpact: 'Async worker fetched restricted resource', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
+    terminalImpact: { terminalHopId: 'h2', terminalExchangeId: 'ex-poll-out', claimedImpact: 'Async worker fetched restricted resource', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
     replayMode: 'fresh_clean_replay',
   }
   assert.equal(verifyCompositeReceipt(pollReceipt, transcript, { attackerPersonas: ['member_a'] }).confirmed, true)
+
+  // R3-05 xhigh s08-01 / x05-03: poll_convergence with empty terminal hop, omitted pollRecordId, or foreign triggerExchangeId MUST fail closed
+  const emptyH2Poll: CompositeProofReceipt = {
+    ...pollReceipt,
+    hops: [pollReceipt.hops[0]!, { ...pollReceipt.hops[1]!, exchangeIds: [] }],
+    terminalImpact: { ...pollReceipt.terminalImpact, terminalExchangeId: undefined },
+  }
+  assert.equal(verifyCompositeReceipt(emptyH2Poll, transcript, { attackerPersonas: ['member_a'] }).confirmed, false, 'empty terminal hop must never confirm SSRF from poll alone')
+  const omittedPollId: CompositeProofReceipt = {
+    ...pollReceipt,
+    causalEdges: [{ kind: 'async_pivot_binding', fromHopId: 'h1', toHopId: 'h2', correlationId: canary, channel: 'poll_convergence' }],
+  }
+  assert.equal(verifyCompositeReceipt(omittedPollId, transcript, { attackerPersonas: ['member_a'] }).confirmed, false, 'poll_convergence without explicit pollRecordId must fail closed')
+  const foreignTriggerTx: HostSignedTranscript = {
+    ...transcript,
+    asyncPollRecords: [{ ...pollRec, triggerExchangeId: 'ex-unrelated' }],
+  }
+  assert.equal(verifyCompositeReceipt(pollReceipt, foreignTriggerTx, { attackerPersonas: ['member_a'] }).confirmed, false, 'poll with triggerExchangeId outside fromHop must fail closed')
 
   // oob_relay PASS
   const oobReceipt: CompositeProofReceipt = {
@@ -470,12 +493,13 @@ test('async_pivot_binding: verifies poll_convergence, oob_relay, and browser_tra
       { hopId: 'h2', surface: 'webhook', target: { origin: ORIGIN_API }, exchangeIds: [], oobEventIds: ['oob-1'], browserTraceIds: [], claimedDelta: 'OOB callback received', producedCapabilities: [], consumedCapabilities: [] },
     ],
     causalEdges: [{ kind: 'async_pivot_binding', fromHopId: 'h1', toHopId: 'h2', correlationId: canary, channel: 'oob_relay', oobEventId: 'oob-1' }],
+    terminalImpact: { ...pollReceipt.terminalImpact, terminalExchangeId: undefined },
   }
   assert.equal(verifyCompositeReceipt(oobReceipt, transcript, { attackerPersonas: ['member_a'] }).confirmed, true)
 
   // browser_trace PASS
   const browserReceipt: CompositeProofReceipt = {
-    ...pollReceipt,
+    ...oobReceipt,
     chainId: 'chain-async-browser',
     hops: [
       pollReceipt.hops[0]!,
@@ -937,6 +961,9 @@ test('combined 5-hop signed DAG exercising all 4 edge bindings + custom terminal
       makeEntry('ex-4', makeStep({ id: 'ex-4', arm: 'probe', method: 'POST', status: 202, pathAndQuery: `/api/jobs/${entityId}/run`, requestJson: { canary } }), {
         timestampMs: 1900, actorPersona: null, consumedCapabilities: [cap2], entityId, correlationIds: [canary],
       }),
+      makeEntry('ex-5', makeStep({ id: 'ex-5', arm: 'probe', method: 'GET', status: 200, pathAndQuery: `/api/jobs/${entityId}/status`, json: { jobId: entityId, status: 'queued' } }), {
+        timestampMs: 2450, actorPersona: null, consumedCapabilities: [cap2], entityId, correlationIds: [canary],
+      }),
       makeEntry('ex-ablation', makeStep({ id: 'ex-ablation', arm: 'control', method: 'POST', status: 403, pathAndQuery: `/api/jobs/${entityId}/run` }), {
         timestampMs: 2500, actorPersona: 'viewer_a', entityId, cleanSession: true, replayAttempt: 'ablation_control',
       }),
@@ -954,7 +981,7 @@ test('combined 5-hop signed DAG exercising all 4 edge bindings + custom terminal
       { hopId: 'h2', surface: 'idp', target: { origin: ORIGIN_IDP }, exchangeIds: ['ex-2'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Derived assertion via Layer-1', producedCapabilities: [cap2], consumedCapabilities: [] },
       { hopId: 'h3', surface: 'http', target: { origin: ORIGIN_API }, exchangeIds: ['ex-3'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Primed job state', producedCapabilities: [], consumedCapabilities: [cap2], entityId },
       { hopId: 'h4', surface: 'http', target: { origin: ORIGIN_API }, exchangeIds: ['ex-4'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Triggered async export', producedCapabilities: [], consumedCapabilities: [cap2], entityId, canaryToken: canary },
-      { hopId: 'h5', surface: 'async_job', target: { origin: ORIGIN_API }, exchangeIds: [], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Async worker converged with cross-tenant output', producedCapabilities: [], consumedCapabilities: [] },
+      { hopId: 'h5', surface: 'async_job', target: { origin: ORIGIN_API }, exchangeIds: ['ex-5'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Async worker converged with cross-tenant output', producedCapabilities: [], consumedCapabilities: [] },
     ],
     causalEdges: [
       { kind: 'derived_crypto_binding', fromHopId: 'h1', toHopId: 'h2', sourceCapabilityId: cap1, derivedCapabilityId: cap2, alg: 'HS256' },
@@ -1030,4 +1057,68 @@ test('combined 5-hop signed DAG exercising all 4 edge bindings + custom terminal
   })
   assert.equal(ssrfStubRes.confirmed, false, ssrfStubRes.reason)
   assert.equal(ssrfStubRes.failedStage, 'terminal_impact')
+})
+
+test('R3-05 xhigh s08-02 & x05-03: value_binding rejects trivial boolean leaf and same-exchange self-binding; benign export poll fails closed for ssrf/xxe', () => {
+  // s08-02 #1: trivial boolean leaf sha256('true') must not verify
+  const e1 = makeEntry('vb-triv-1', makeStep({ id: 'vb-triv-1', arm: 'probe', method: 'GET', status: 200, pathAndQuery: '/api/v1/projects', json: { ok: true } }), { timestampMs: 1000, actorPersona: 'member_a' })
+  const e2 = makeEntry('vb-triv-2', makeStep({ id: 'vb-triv-2', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/api/v1/export', requestJson: { includeArchived: true }, json: { exported: 3 } }), { timestampMs: 2000, actorPersona: 'member_a' })
+  const trivRes = verifyCompositeReceipt({
+    chainId: 'xhigh-s08-02-trivial-leaf',
+    terminalVulnClass: 'cross_tenant_read',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN_API, method: 'GET', pathAndQuery: '/api/v1/projects' }, exchangeIds: ['vb-triv-1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'listed projects', producedCapabilities: [], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN_API, method: 'POST', pathAndQuery: '/api/v1/export' }, exchangeIds: ['vb-triv-2'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'exported records', producedCapabilities: [], consumedCapabilities: [] },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: sha256Hex('true') }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'vb-triv-2', claimedImpact: 'Exported cross-tenant data', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
+    replayMode: 'fresh_clean_replay',
+  }, { entries: [e1, e2] }, { attackerPersonas: ['member_a'] })
+  assert.equal(trivRes.confirmed, false)
+  assert.equal(trivRes.failedStage, 'edge_binding')
+  assert.equal(trivRes.verifiedEdges[0]?.verified, false)
+
+  // s08-02 #2: single exchange cited by both hops must fail closed at dag_topology
+  const fileId = 'f_9a8b7c'
+  const selfEx = makeEntry('vb-self-1', makeStep({
+    id: 'vb-self-1', arm: 'probe', method: 'GET', status: 200, pathAndQuery: `/api/files/${fileId}/download`,
+    body: 'plain file contents', responseHeaders: { 'content-type': 'text/plain', 'content-disposition': `attachment; filename=${fileId}` },
+  }), { timestampMs: 1000, actorPersona: 'member_a' })
+  const selfRes = verifyCompositeReceipt({
+    chainId: 'xhigh-s08-02-self-bind',
+    terminalVulnClass: 'cross_tenant_read',
+    hops: [
+      { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN_API, method: 'GET', pathAndQuery: `/api/files/${fileId}/download` }, exchangeIds: ['vb-self-1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'obtained file id', producedCapabilities: [], consumedCapabilities: [] },
+      { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN_API, method: 'GET', pathAndQuery: `/api/files/${fileId}/download` }, exchangeIds: ['vb-self-1'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'downloaded file', producedCapabilities: [], consumedCapabilities: [] },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: sha256Hex(fileId) }],
+    terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: 'vb-self-1', claimedImpact: 'Downloaded file contents', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
+    replayMode: 'fresh_clean_replay',
+  }, { entries: [selfEx] }, { attackerPersonas: ['member_a'] })
+  assert.equal(selfRes.confirmed, false)
+  assert.equal(selfRes.failedStage, 'dag_topology')
+
+  // x05-03: benign export job poll convergence with empty terminal hop fails closed for both ssrf and xxe (unsigned and signed)
+  const jobId = 'exp_7f3a9c21d4'
+  const expTx: HostSignedTranscript = {
+    entries: [makeEntry('ex-exp', makeStep({ id: 'ex-exp', arm: 'probe', method: 'POST', status: 202, pathAndQuery: '/api/exports', requestJson: { format: 'csv' }, json: { jobId, status: 'queued' } }), { timestampMs: 1000, actorPersona: 'member_a' })],
+    oobEvents: [], browserTraces: [],
+    asyncPollRecords: [{ id: 'poll-exp', triggerExchangeId: 'ex-exp', tTriggerMs: 1000, tObservedMs: 2400, converged: true, correlationIds: [jobId] }],
+  }
+  const signedExpTx = signTranscript(expTx)
+  for (const cls of ['ssrf', 'xxe'] as const) {
+    const r: CompositeProofReceipt = {
+      chainId: `xhigh-x05-03-${cls}`,
+      terminalVulnClass: cls,
+      hops: [
+        { hopId: 'h1', surface: 'http', target: { origin: ORIGIN_API, pathAndQuery: '/api/exports' }, exchangeIds: ['ex-exp'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Queued benign export', producedCapabilities: [], consumedCapabilities: [] },
+        { hopId: 'h2', surface: 'async_job', target: { origin: ORIGIN_API }, exchangeIds: [], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Claimed worker fetch', producedCapabilities: [], consumedCapabilities: [] },
+      ],
+      causalEdges: [{ kind: 'async_pivot_binding', fromHopId: 'h1', toHopId: 'h2', correlationId: jobId, channel: 'poll_convergence' }],
+      terminalImpact: { terminalHopId: 'h2', claimedImpact: 'Benign export poll must not confirm OOB class', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
+      replayMode: 'fresh_clean_replay',
+    }
+    assert.equal(verifyCompositeReceipt(r, expTx, { attackerPersonas: ['member_a'] }).confirmed, false, `${cls} unsigned must reject`)
+    assert.equal(verifyCompositeReceipt(r, signedExpTx, { attackerPersonas: ['member_a'], signingKey: SIGNING_KEY }).confirmed, false, `${cls} signed must reject`)
+  }
 })

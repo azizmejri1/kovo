@@ -700,3 +700,54 @@ test('M3-2d: circular objects, prototype keys, non-plain objects, null-proto obj
   assert.equal(isCapabilityMintReadback(deepRb, [mint]), false, 'depth-overflow readback must not be treated as a stub readback')
   assert.equal(isCapabilityMintReadback({ json: { items: Array.from({ length: 65 }, () => AUTOMATION) }, status: 200, method: 'GET', route: AUTO_PATH }, [mint]), false, '>64-item readback must fail closed')
 })
+
+test('R3-05 xhigh x05-01: temporal_revocation rejects unbound invite-accept grant flow and different-entity routes on one REST surface (oracle + composite)', () => {
+  const proj2002 = { id: '2002', name: 'Roadmap', description: 'Q3 planning notes' }
+  const oracleRes = evaluateTemporalRevocation({
+    credentialKind: 'role', actorId: 'alice', primarySurface: 'http', secondarySurface: 'http',
+    revocationEvent: { id: 'ex-rev', hostSignature: 'host-verified-sig', timestampMs: 2000, status: 200, method: 'POST', route: '/api/invites/inv_77/accept', actorId: 'alice' },
+    primaryDeniedCheck: { id: 'ex-prim', hostSignature: 'host-verified-sig', timestampMs: 3000, status: 403, method: 'GET', route: '/api/projects/1001', actorId: 'alice' },
+    secondarySuccess: { id: 'ex-sec', hostSignature: 'host-verified-sig', timestampMs: 4000, status: 200, method: 'GET', route: '/api/projects/2002', actorId: 'alice', json: proj2002 },
+  })
+  assert.equal(oracleRes.satisfied, false, `benign invite-accept must not confirm temporal_revocation (${oracleRes.reason})`)
+
+  // Even with a non-grant mutation route, /api/projects/1001 vs /api/projects/2002 share one REST template
+  const sameTplRes = evaluateTemporalRevocation({
+    credentialKind: 'role', actorId: 'alice', primarySurface: 'http', secondarySurface: 'http',
+    revocationEvent: { id: 'ex-rev2', hostSignature: 'host-verified-sig', timestampMs: 2000, status: 200, method: 'POST', route: '/api/roles/revoke', actorId: 'alice' },
+    primaryDeniedCheck: { id: 'ex-prim2', hostSignature: 'host-verified-sig', timestampMs: 3000, status: 403, method: 'GET', route: '/api/projects/1001', actorId: 'alice' },
+    secondarySuccess: { id: 'ex-sec2', hostSignature: 'host-verified-sig', timestampMs: 4000, status: 200, method: 'GET', route: '/api/projects/2002', actorId: 'alice', json: proj2002 },
+  })
+  assert.equal(sameTplRes.satisfied, false, `different entity IDs on same REST template must not count as distinct surfaces (${sameTplRes.reason})`)
+  assert.equal(sameTplRes.reason, 'secondary_surface_not_distinct_from_primary')
+
+  // Composite verifyCompositeReceipt path with invite-accept + temporal_revocation oracle
+  const auth = { authorization: 'Bearer alice-session-gen1', cookie: 'session=alice_sess_7f3k2m' }
+  const mk = (id: string, ts: number, arm: ImpactStep['arm'], method: string, status: number, pathAndQuery: string, json: unknown, requestJson?: unknown): HostTranscriptEntry => {
+    const step: ImpactStep = {
+      id, arm, method, status, route: pathAndQuery.split('?')[0] ?? '/', pathAndQuery,
+      actor: { handle: 'alice', role: 'member', tenant: 'org_a', auth: 'bearer', sameSite: null },
+      json, body: JSON.stringify(json), ...(requestJson !== undefined ? { requestJson } : {}),
+      requestHeaders: { ...auth }, responseHeaders: { 'content-type': 'application/json' },
+    }
+    const base: HostTranscriptEntry = { exchangeId: id, seq: ts, origin: ORIGIN, timestampMs: ts, cleanSession: true, step, actorPersona: 'alice', actorRoleLabel: 'member (org_a)' }
+    return { ...base, hostSignature: signHostRecord(base, KEY) }
+  }
+  const ctrl0 = mk('x05-ctrl0', 1000, 'control', 'GET', 403, '/api/projects/2002', { error: 'forbidden' })
+  const rev = mk('x05-rev', 2000, 'probe', 'POST', 200, '/api/invites/inv_77/accept', { accepted: true, projectId: '2002' }, { inviteId: 'inv_77' })
+  const prim = mk('x05-prim', 3000, 'control', 'GET', 403, '/api/projects/1001', { error: 'forbidden' })
+  const sec = mk('x05-sec', 4000, 'probe', 'GET', 200, '/api/projects/2002', proj2002)
+  const compRes = verifyCompositeReceipt({
+    chainId: 'xhigh-x05-01-benign-grant', terminalVulnClass: 'stale_privilege_use', replayMode: 'fresh_clean_replay', causalEdges: [],
+    hops: [{ hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/projects/2002' }, exchangeIds: [sec.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'read joined project', producedCapabilities: [], consumedCapabilities: [] }],
+    terminalImpact: {
+      terminalHopId: 'hop_1', terminalExchangeId: sec.exchangeId,
+      claimedImpact: 'Benign invite accept must not confirm temporal_revocation.',
+      summary: 'Benign invite accept must not confirm temporal_revocation.',
+      preChainControlExchangeIds: [ctrl0.exchangeId, rev.exchangeId], postChainReadbackExchangeIds: [],
+      oracleFamily: 'temporal_revocation',
+      oracleInput: { credentialKind: 'role', revocationEventExchangeId: rev.exchangeId, primaryDeniedCheckExchangeId: prim.exchangeId, secondarySuccessExchangeId: sec.exchangeId },
+    },
+  }, { entries: [ctrl0, rev, prim, sec] }, { signingKey: KEY, attackerPersonas: ['alice'], personaRoleLabels: { alice: 'member (org_a)' } })
+  assert.equal(compRes.confirmed, false, `composite temporal_revocation must reject benign grant flow (${compRes.reason})`)
+})

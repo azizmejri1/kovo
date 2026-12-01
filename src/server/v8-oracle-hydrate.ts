@@ -913,10 +913,10 @@ function hydrateQuantityConservation(out: Record<string, unknown>, rawInput: Rec
   const inWinMut = [...c.idx.entriesById.values()].filter(e => !stepReadsState(e.step) && !isHostPseudoOpEntry(e) && isPosTs(e.timestampMs) && e.timestampMs > cb.timestampMs && e.timestampMs < cf.timestampMs)
   const okSerial = (e: HydratableEntry): boolean => e.step.arm === 'control' && !isRaceOpEntry(e) && (is2xx(e.step.status) || SERIAL_CTRL_DENY_STATUSES.has(e.step.status ?? 0)) && actKeySet.has(keyOf(e.step.method, e.step.route ?? e.step.pathAndQuery, actorOfEntry(e)))
   if (actKeys.length === 0 || inWinMut.length === 0 || !inWinMut.every(okSerial)) return
-  const serial = inWinMut.map(e => keyOf(e.step.method, e.step.route ?? e.step.pathAndQuery, actorOfEntry(e)))
-  if (actKeys.some(k => serial.filter(x => x === k).length < actKeys.filter(x => x === k).length)) return
+  const serial = inWinMut.map(e => keyOf(e.step.method, e.step.route ?? e.step.pathAndQuery, actorOfEntry(e))), serialOk = inWinMut.filter(e => is2xx(e.step.status)).length
+  if (serial.length !== actKeys.length || actKeys.some(k => serial.filter(x => x === k).length !== actKeys.filter(x => x === k).length)) return
   const qb = evaluateJsonPathNumber(parseRecJson(cb), sel), qf = evaluateJsonPathNumber(parseRecJson(cf), sel)
-  if (qb !== undefined && qf !== undefined) out.controlDelta = qf - qb
+  if (qb !== undefined && qf !== undefined && (qf === qb || serialOk > 0)) { out.controlDelta = qf - qb; out.controlSuccessCount = serialOk }
 }
 /* ─────── state_delta_and_conservation economic normalization (actions, ledgers, distinct-action accounting) ─────── */
 const LEDGER_ARRAY_KEYS = ['entries', 'transactions', 'ledger'] as const

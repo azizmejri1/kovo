@@ -49,6 +49,7 @@ import {
   type StateWitnessInput,
 } from '../src/server/kernel/invariants/index.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
+import '../src/server/terminal-oracle-registry.ts'
 
 type E = HostTranscriptEntry
 const ORIGIN = 'https://api.v9fm.example.test'
@@ -415,4 +416,133 @@ test('@kernel V9-C1 evaluateKernelInvariants: evaluates exactly the supplied inv
   const holding = evaluateKernelInvariants({ cryptoForgery: sigParams(forged, { hopCount: 2 }), stateWitness: witnessInput(forged, [pre, forged, rb], ['k-rb']) })
   assert.equal(holding.firstViolation, null)
   assert.equal(holding.outcomes.length, 2)
+})
+
+// ============================================================================
+// 6. R3-05 xhigh adversarial bug-hunt regressions (s07-01, s07-02)
+// ============================================================================
+
+test('@kernel xhigh s07-01: state-witness fails closed when termEx is undefined, non-2xx, or lacks a finite timestamp; refused mutation + victim read never confirms', () => {
+  const prj = '/api/v1/projects/prj_1'
+  const early = ex('rb-early', 'probe', 'GET', 200, prj, { ts: 1_500, json: { id: 'prj_1', visibility: 'public' } })
+  const vUndef = evaluateStateWitnessInvariant(witnessInput(undefined, [early], ['rb-early']))
+  assert.equal(vUndef.holds, false, 'unanchored readback with undefined termEx must fail closed')
+  assert.match(vUndef.reason ?? '', /terminal_probe_not_succeeded/)
+
+  const refused = ex('t403', 'probe', 'PATCH', 403, prj, { actor: 'attacker', ts: 2_000, requestJson: { visibility: 'public' }, json: { error: 'forbidden' } })
+  assert.equal(evaluateStateWitnessInvariant(witnessInput(refused, [refused, early], ['rb-early'])).holds, false, 'non-2xx termEx cannot anchor readback')
+  const noTs = { ...ex('t200-nots', 'probe', 'PATCH', 200, prj, { ts: 2_000 }), timestampMs: undefined }
+  assert.equal(evaluateStateWitnessInvariant(witnessInput(noTs, [noTs, early], ['rb-early'])).holds, false, 'termEx without finite timestampMs cannot anchor readback')
+
+  const c403 = ex('c403', 'control', 'GET', 403, prj, { actor: 'attacker', ts: 1_000, json: { error: 'forbidden' } })
+  const rb = ex('rb-owner', 'probe', 'GET', 200, prj, { actor: 'owner_b', tenant: 'org_b', ts: 3_000, json: { id: 'prj_1', org_id: 'org_b', visibility: 'public' } })
+  const sign = (e: E): E => ({ ...e, hostSignature: signHostRecord(e, KEY) })
+  const res = composite.verifyCompositeReceipt({
+    chainId: 'xhigh-s07-01-refused-mut',
+    terminalVulnClass: 'privilege_escalation',
+    hops: [{ hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'PATCH', pathAndQuery: prj }, exchangeIds: ['t403'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Attempted visibility change', producedCapabilities: [], consumedCapabilities: [] }],
+    causalEdges: [],
+    terminalImpact: { terminalHopId: 'hop_1', claimedImpact: 'Attempted visibility change on project.', summary: 'Attempted visibility change on project.', preChainControlExchangeIds: ['c403'], postChainReadbackExchangeIds: ['rb-owner'] },
+    replayMode: 'fresh_clean_replay',
+  }, { entries: [c403, refused, rb].map(sign) }, { signingKey: KEY, attackerPersonas: ['attacker'] })
+  assert.equal(res.confirmed, false, `refused mutation + owner readback must not confirm (${res.reason})`)
+})
+
+test('@kernel xhigh s07-02: out-of-DAG cryptoAttestation never bypasses 1-hop signature-provenance guard', () => {
+  const ownAtt = { derivedFromCapabilityId: 'cap:own_whsec', alg: 'hmac-sha256', artifactDigest: 'c'.repeat(64), timestampMs: 999 }
+  const forged = ex('w-att', 'probe', 'POST', 200, '/webhooks/payments', {
+    headers: { 'x-signature': 'sha256=deadbeef' }, requestJson: { event: 'paid' }, json: { ok: true },
+    extra: { cryptoAttestations: [ownAtt] },
+  })
+  const v = evaluateCryptoForgeryInvariant(sigParams(forged))
+  assert.equal(v.holds, false, 'out-of-DAG attestation without dagMintedCaps must fail closed')
+  assert.match(v.reason ?? '', /^forged_signature_unproven_secret_provenance/)
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(forged, { dagMintedCaps: new Set(['cap:other']) })).holds, false, 'non-matching dagMintedCaps must fail closed')
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(forged, { dagMintedCaps: new Set(['cap:own_whsec']) })).holds, true, 'in-DAG minted capability satisfies provenance')
+})
+
+// ============================================================================
+// 7. R3-05 Review #34 (independent different-family) bypass-variant regressions
+// ============================================================================
+
+test('@kernel R3-05 #34 s07-01 decoy anchor: a refused direct mutation is never laundered by a decoy 2xx anchor on another resource; exact-resource anchors and bracketed baselines still hold', () => {
+  const prj = '/api/v1/projects/prj_1'
+  const c403 = ex('d-c403', 'control', 'GET', 403, prj, { actor: 'attacker', ts: 1_000, json: { error: 'forbidden' } })
+  const refused = ex('d-t403', 'probe', 'PATCH', 403, prj, { actor: 'attacker', ts: 2_000, requestJson: { visibility: 'public' }, json: { error: 'forbidden' } })
+  const star = ex('d-star', 'probe', 'POST', 200, `${prj}/stars`, { actor: 'attacker', ts: 2_100, json: { starred: true, project_id: 'prj_1' } })
+  const ownPatch = ex('d-own', 'probe', 'PATCH', 200, '/api/v1/projects/prj_own7', { actor: 'attacker', ts: 2_100, requestJson: { visibility: 'public' }, json: { id: 'prj_own7', visibility: 'public' } })
+  const rb = ex('d-rb', 'control', 'GET', 200, prj, { actor: 'owner_b', tenant: 'org_b', ts: 3_000, json: { id: 'prj_1', org_id: 'org_b', visibility: 'public' } })
+
+  // Invariant level: decoy anchors (sibling sub-action or unrelated own resource) cannot witness the refused mutation's resource.
+  for (const decoy of [star, ownPatch]) {
+    const v = evaluateStateWitnessInvariant(witnessInput(decoy, [c403, refused, decoy, rb], ['d-rb']))
+    assert.equal(v.holds, false, `decoy anchor ${decoy.exchangeId} must not witness a refused-mutation readback`)
+    assert.equal(v.postMutRb, undefined)
+  }
+  // An exact-resource 2xx mutation (e.g. a method-override bypass after the refused attempt) is a direct witness.
+  const bypass = ex('d-bypass', 'probe', 'PATCH', 200, prj, { actor: 'attacker', ts: 2_100, requestJson: { visibility: 'public' }, json: { id: 'prj_1', visibility: 'public' } })
+  assert.equal(evaluateStateWitnessInvariant(witnessInput(bypass, [c403, refused, bypass, rb], ['d-rb'])).holds, true, 'exact-resource 2xx anchor still witnesses its readback')
+  // A host-observed pre-probe baseline delta (private -> public) brackets the readback even with a decoy anchor.
+  const base = ex('d-rb0', 'control', 'GET', 200, prj, { actor: 'owner_b', tenant: 'org_b', ts: 500, json: { id: 'prj_1', org_id: 'org_b', visibility: 'private' } })
+  assert.equal(evaluateStateWitnessInvariant(witnessInput(star, [base, c403, refused, star, rb], ['d-rb'])).holds, true, 'bracketing baseline delta keeps the readback attributable')
+  // A refused CONTROL (the standard pre-mutation denied control) never contaminates the readback.
+  const deniedCtrl = ex('d-ctl-patch', 'control', 'PATCH', 403, prj, { actor: 'attacker', ts: 1_500, json: { error: 'forbidden' } })
+  assert.equal(evaluateStateWitnessInvariant(witnessInput(star, [deniedCtrl, star, rb], ['d-rb'])).holds, true, 'refused control arms are not refused probe mutations')
+
+  // Composite level: implicit and explicit decoy terminal anchors both fail closed at terminal_impact.
+  const sign = (e: E): E => ({ ...e, hostSignature: signHostRecord(e, KEY) })
+  for (const explicit of [false, true]) {
+    const res = composite.verifyCompositeReceipt({
+      chainId: `r305-34-decoy-${explicit ? 'explicit' : 'implicit'}`,
+      terminalVulnClass: 'privilege_escalation',
+      hops: [{ hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: `${prj}/stars` }, exchangeIds: ['d-t403', 'd-star'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Attempted visibility change', producedCapabilities: [], consumedCapabilities: [] }],
+      causalEdges: [],
+      terminalImpact: { terminalHopId: 'hop_1', ...(explicit ? { terminalExchangeId: 'd-star' } : {}), claimedImpact: 'Project visibility changed by a non-member.', summary: 'Project visibility changed by a non-member.', preChainControlExchangeIds: ['d-c403'], postChainReadbackExchangeIds: ['d-rb'] },
+      replayMode: 'fresh_clean_replay',
+    }, { entries: [c403, refused, star, rb].map(sign) }, { signingKey: KEY, attackerPersonas: ['attacker'] })
+    assert.equal(res.confirmed, false, `decoy anchor (explicit=${explicit}) must not confirm (${res.reason})`)
+    assert.equal(res.failedStage, 'terminal_impact')
+  }
+})
+
+test('@kernel R3-05 #34 s07-02: in-DAG attestation provenance fails closed on missing/non-finite attestation or terminal timestamps', () => {
+  const forged = ex('w34-att', 'probe', 'POST', 200, '/webhooks/payments', {
+    ts: 1_000, headers: { 'x-signature': 'sha256=deadbeef' }, requestJson: { event: 'paid' }, json: { ok: true },
+    extra: { cryptoAttestations: [{ derivedFromCapabilityId: 'cap:hop_1:whsec', alg: 'hmac-sha256', artifactDigest: 'c'.repeat(64), timestampMs: 999 }] },
+  })
+  const minted = { dagMintedCaps: new Set(['cap:hop_1:whsec']) }
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(forged, minted)).holds, true, 'timestamped in-DAG attestation before the request holds')
+  const noTermTs = { ...forged, timestampMs: undefined }
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(noTermTs, minted)).holds, false, 'terminal without a finite timestamp cannot prove derivation-before-request ordering')
+  const nanTermTs = { ...forged, timestampMs: Number.NaN }
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(nanTermTs, minted)).holds, false, 'NaN terminal timestamp fails closed')
+  const noAttTs = { ...forged, cryptoAttestations: [{ derivedFromCapabilityId: 'cap:hop_1:whsec', alg: 'hmac-sha256', artifactDigest: 'c'.repeat(64) } as unknown as NonNullable<E['cryptoAttestations']>[number]] }
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(noAttTs, minted)).holds, false, 'attestation without a timestamp fails closed')
+  const lateAtt = { ...forged, cryptoAttestations: [{ derivedFromCapabilityId: 'cap:hop_1:whsec', alg: 'hmac-sha256', artifactDigest: 'c'.repeat(64), timestampMs: 1_001 }] }
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(lateAtt, minted)).holds, false, 'attestation after the request fails closed')
+})
+
+test('@kernel R3-05 #34 s08-01 poll ordering: a worker-supplied poll tTriggerMs never admits a toHop record that precedes the verified fromHop trigger', () => {
+  const corr = 'job_7f3a9c21e4b8'
+  const sign = <T extends object>(r: T): T => ({ ...r, hostSignature: signHostRecord(r as E, KEY) })
+  const trig = ex('p34-trig', 'probe', 'POST', 202, '/api/v1/imports', { actor: 'attacker', ts: 2_000, requestJson: { url: 'http://metadata.internal/latest/' }, json: { jobId: corr, status: 'queued' } })
+  const chain = (termTs: number, poll: Pick<composite.HostAsyncPollRecord, 'tTriggerMs' | 'triggerExchangeId'>) => {
+    const term = ex('p34-term', 'probe', 'GET', 200, `/api/v1/imports/${corr}/result`, { actor: 'attacker', ts: termTs, json: { jobId: corr, fetched: 'instance-id hostname local-ipv4' } })
+    return composite.verifyCompositeReceipt({
+      chainId: `r305-34-poll-${termTs}`, terminalVulnClass: 'ssrf',
+      hops: [
+        { hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/api/v1/imports' }, exchangeIds: [trig.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Queued import of an internal URL', producedCapabilities: [], consumedCapabilities: [] },
+        { hopId: 'hop_2', surface: 'http', target: { origin: ORIGIN, method: 'GET', pathAndQuery: `/api/v1/imports/${corr}/result` }, exchangeIds: [term.exchangeId], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Fetched internal content via the import job', producedCapabilities: [], consumedCapabilities: [] },
+      ],
+      causalEdges: [{ kind: 'async_pivot_binding', fromHopId: 'hop_1', toHopId: 'hop_2', channel: 'poll_convergence', correlationId: corr, pollRecordId: 'poll_34' }],
+      terminalImpact: { terminalHopId: 'hop_2', terminalExchangeId: term.exchangeId, claimedImpact: 'Server-side fetch of an internal URL returned instance data.', summary: 'Server-side fetch of an internal URL returned instance data.', preChainControlExchangeIds: [], postChainReadbackExchangeIds: [] },
+      replayMode: 'fresh_clean_replay',
+    }, { entries: [trig, term], asyncPollRecords: [sign({ id: 'poll_34', tObservedMs: 2_600, converged: true, entityId: corr, ...poll })] }, { signingKey: KEY, attackerPersonas: ['attacker'] })
+  }
+  const ok = chain(2_700, { tTriggerMs: 2_000, triggerExchangeId: trig.exchangeId })
+  assert.equal(ok.confirmed, true, `poll-bound terminal after the trigger confirms (${ok.reason})`)
+  const early = chain(1_500, { tTriggerMs: 0 })
+  assert.equal(early.confirmed, false, `toHop record preceding the fromHop trigger must not bind via a worker-supplied tTriggerMs (${early.reason})`)
+  assert.equal(early.failedStage, 'edge_binding')
+  assert.match(early.reason, /has no correlated host record/)
 })

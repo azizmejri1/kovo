@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { scopedAssetOrigin } from '../domain.ts'
 import { routeFamily, stepReadsState, type RoleName } from './oracle-invariants.ts'
 import { augmentCompositeReceiptWithAutoDag, canonicalPathSegments, canonicalTenantOf, deriveHostTenantAliases, evaluateMixedDualMutationReadbackGuard, evaluateRoleMutationProtectedEffectGuard, matchesBoundTerminalControl, matchesNormalizedCtrlPath, summarizeCtrlRejectReasons } from './composite-autodag.ts'
-import { collectCitedReceiptExchanges, deriveHostDualTenantRawInput, evaluateExchangeTenantPrivilege, extractEntryTenantMarkers, inferV8OracleFamilyFromInput, isCleanDeniedExactTextTerminalControl, normalizeCompositeTerminalEndpoint, parsePersonaPrivilegeProfile } from './causal-proof-compiler.ts'
+import { SKIP_HDR_NAMES, collectCitedReceiptExchanges, deriveHostDualTenantRawInput, evaluateExchangeTenantPrivilege, extractEntryTenantMarkers, inferV8OracleFamilyFromInput, isCleanDeniedExactTextTerminalControl, isDynamicResourceIdSegment, isHighEntropyBindingToken, normalizeCompositeTerminalEndpoint, parsePersonaPrivilegeProfile } from './causal-proof-compiler.ts'
 import { resolveCompositeTerminalExchange } from './composite-terminal.ts'; import { evaluateCompositeChainCompletenessGuard, isCredentialIssuanceSegments } from './kernel/support/conversion-guards.ts'
 import { HostFactLog } from './host-fact-log.ts'
 import { CROSS_TENANT_DISCLOSURE_UNPROVEN_REASON, collectMintedCapabilities, evaluateBaselineDisclosureInvariant, evaluateKernelInvariants, evaluateStateWitnessInvariant, isCredentiallessEntry, isDagMintedCredential, isReadOnlyDirectoryOrMetadataImpact, sha256Hex, signHostRecord, verifyDerivedCryptoBindingWitness, verifyHostRecordSignature, verifyStateTransitionWitness } from './kernel/invariants/index.ts'
@@ -134,34 +134,44 @@ function buildCanonicalAliasResolver(options: CompositeVerifyOptions, entries?: 
   const txKnown = entries ? collectHostKnownTenants(undefined, entries, e => probeTenantsOf(e)) : undefined
   return { canonKey, handlesOf: h => { const k = canonKey(h), n = normAct(h); return !k ? [] : [...new Set([k, ...(n ? [n] : []), ...(groupHandles.get(k) ?? [])])] }, hasNonTrivialAlias: root => [...flat.entries()].some(([k, v]) => k !== v && v === root), sameAccount: (a, b, capIdx) => { const ka = canonKey(probeActorOf(a, capIdx)), kb = canonKey(probeActorOf(b, capIdx)); return Boolean(ka && kb && ka === kb) }, grpLabels, labelOf: (a, rl) => mergePersonaRoleLabel(grpLabels, canonKey(a), rl), ownLabelOf: a => { const n = clean(a); return n ? (ownLabels.get(n) ?? null) : null }, tenantAliases: deriveHostTenantAliases(options.personaRoleLabels, options.tenantAliases, txKnown) }
 }
+const isBindingLeafToken = (raw: string): boolean => { const t = raw.trim(); return isHighEntropyBindingToken(t) || (t.length >= 5 && !/^\d+$/.test(t) && isDynamicResourceIdSegment(t)) }
 function collectLeaves(v: unknown, out: Set<string>, d = 0): void {
   if (d > 5 || out.size > 256 || v == null) return
   if (typeof v === 'string') { const t = v.trim(); if (t.length > 0 && t.length <= 2048) out.add(t) }
-  else if (typeof v === 'number' || typeof v === 'boolean') out.add(String(v))
   else if (typeof v === 'object') for (const x of Array.isArray(v) ? v : Object.values(v as Record<string, unknown>)) collectLeaves(x, out, d + 1)
 }
 function collectHeaderTokens(headers: Record<string, string> | null | undefined, out: Set<string>): void {
-  for (const raw of Object.values(headers ?? {})) {
+  for (const [k, raw] of Object.entries(headers ?? {})) {
+    if (SKIP_HDR_NAMES.has(k.trim().toLowerCase())) continue
     const t = raw.trim(); if (!t) continue; out.add(t)
     const m = /^(?:Bearer|Basic|Token|ApiKey)\s+(.+)$/i.exec(t); if (m?.[1]) out.add(m[1].trim())
     if (t.includes('=')) for (const p of t.split(';')) { const eq = p.indexOf('='); if (eq > 0 && p.slice(eq + 1).trim()) out.add(p.slice(eq + 1).trim()) }
     if ((t.startsWith('/') || /^https?:\/\//i.test(t)) && (t.includes('?') || t.includes('#'))) collectUrlParamTokens(t, out)
   }
 }
-function collectEntryDigests(entry: HostTranscriptEntry, side: 'response' | 'request'): Set<string> {
+function collectRequestLeaves(entry: HostTranscriptEntry, leaves: Set<string>): void {
+  collectLeaves(entry.step.requestJson, leaves); collectHeaderTokens(entry.step.requestHeaders, leaves)
+  const pq = entry.step.pathAndQuery ?? '', q = pq.indexOf('?')
+  if (pq) { leaves.add(pq); if (entry.origin) leaves.add(`${entry.origin.trim().replace(/\/+$/, '')}${pq}`) }
+  for (const seg of (q >= 0 ? pq.slice(0, q) : pq).split('/')) if (seg) { leaves.add(seg); try { const d = decodeURIComponent(seg); if (d !== seg) leaves.add(d) } catch {} }
+  if (q >= 0) for (const v of new URLSearchParams(pq.slice(q + 1)).values()) if (v) leaves.add(v)
+}
+function collectEntryDigests(entry: HostTranscriptEntry, side: 'response' | 'request', allowedEchoDigests?: ReadonlySet<string>): Set<string> {
   const digests = new Set<string>(), leaves = new Set<string>()
   if (side === 'response') {
     for (const d of [...(entry.observedResponseDigests ?? []), ...(entry.step.secretMatches ?? [])]) digests.add(d.toLowerCase())
+    const ownReq = new Set<string>(); collectRequestLeaves(entry, ownReq)
     collectLeaves(entry.step.json, leaves); collectHeaderTokens(entry.step.responseHeaders, leaves)
+    for (const leaf of leaves) {
+      if (!isBindingLeafToken(leaf)) continue
+      const dig = sha256Hex(leaf)
+      if (!ownReq.has(leaf) || allowedEchoDigests?.has(dig)) digests.add(dig)
+    }
   } else {
     for (const d of entry.injectedRequestDigests ?? []) digests.add(d.toLowerCase())
-    collectLeaves(entry.step.requestJson, leaves); collectHeaderTokens(entry.step.requestHeaders, leaves)
-    const pq = entry.step.pathAndQuery ?? '', q = pq.indexOf('?')
-    if (pq) { leaves.add(pq); if (entry.origin) leaves.add(`${entry.origin.trim().replace(/\/+$/, '')}${pq}`) }
-    for (const seg of (q >= 0 ? pq.slice(0, q) : pq).split('/')) if (seg) { leaves.add(seg); try { const d = decodeURIComponent(seg); if (d !== seg) leaves.add(d) } catch {} }
-    if (q >= 0) for (const v of new URLSearchParams(pq.slice(q + 1)).values()) if (v) leaves.add(v)
+    collectRequestLeaves(entry, leaves)
+    for (const leaf of leaves) if (isBindingLeafToken(leaf)) digests.add(sha256Hex(leaf))
   }
-  for (const leaf of leaves) digests.add(sha256Hex(leaf))
   return digests
 }
 const serializeBodyText = (e: HostTranscriptEntry): string => { try { return typeof e.step.body === 'string' && e.step.body.length > 0 ? e.step.body : e.step.json !== undefined ? JSON.stringify(e.step.json) : '' } catch { return '' } }
@@ -191,7 +201,14 @@ function validateDagTopology(receipt: CompositeProofReceipt): { ok: true; dag: D
   const reachesTerminal = new Set([receipt.terminalImpact.terminalHopId]), rq = [receipt.terminalImpact.terminalHopId]
   while (rq.length > 0) for (const prev of revAdj.get(rq.shift()!) ?? []) if (!reachesTerminal.has(prev)) { reachesTerminal.add(prev); rq.push(prev) }
   const orphan = receipt.hops.find(h => !reachesTerminal.has(h.hopId))
-  return orphan ? { ok: false, reason: `Hop "${orphan.hopId}" does not reach terminalHopId.` } : { ok: true, dag: { hopsById, topoOrder, roots, incomingByHop } }
+  if (orphan) return { ok: false, reason: `Hop "${orphan.hopId}" does not reach terminalHopId.` }
+  const seenEx = new Set<string>(), seenOob = new Set<string>(), seenTr = new Set<string>()
+  for (const hop of receipt.hops) {
+    for (const id of new Set(hop.exchangeIds)) { if (seenEx.has(id)) return { ok: false, reason: `Exchange "${id}" is cited by multiple hops.` }; seenEx.add(id) }
+    for (const id of new Set(hop.oobEventIds)) { if (seenOob.has(id)) return { ok: false, reason: `OOB event "${id}" is cited by multiple hops.` }; seenOob.add(id) }
+    for (const id of new Set(hop.browserTraceIds)) { if (seenTr.has(id)) return { ok: false, reason: `Browser trace "${id}" is cited by multiple hops.` }; seenTr.add(id) }
+  }
+  return { ok: true, dag: { hopsById, topoOrder, roots, incomingByHop } }
 }
 
 function indexAndVerifyCitations(receipt: CompositeProofReceipt, transcript: HostSignedTranscript, signingKey?: string): { ok: true; idx: IndexedTranscript } | { ok: false; reason: string } {
@@ -268,12 +285,12 @@ const EDGE_FIX_HINTS: Record<CausalEdgeKind, string> = {
 const edgeFail = ({ fromEx = [], toEx = [], ...pub }: EdgeBase, reason: string): VerifiedEdgeResult => ({ ...pub, verified: false, reason: `Edge #${pub.edgeIndex} (${pub.kind} ${pub.fromHopId}->${pub.toHopId}, from=[${fromEx.join(',') || 'none'}] to=[${toEx.join(',') || 'none'}]): ${reason} Fix: ${EDGE_FIX_HINTS[pub.kind]}` })
 const edgeOk = ({ fromEx: _f, toEx: _t, ...pub }: EdgeBase, reason: string, evidence?: Record<string, unknown>): VerifiedEdgeResult => ({ ...pub, verified: true, reason, ...(evidence ? { evidence } : {}) })
 
-function collectHopOutputs(hop: HopReceipt, idx: IndexedTranscript): HopOutputEvent[] {
+function collectHopOutputs(hop: HopReceipt, idx: IndexedTranscript, allowedEchoDigests?: ReadonlySet<string>): HopOutputEvent[] {
   const out: HopOutputEvent[] = []
   for (const id of hop.exchangeIds) {
     const e = idx.entriesById.get(id)!; if (!isExecArm(e) || !isFiniteTs(e.timestampMs)) continue
     const caps = new Set<string>(e.emittedCapabilities ?? []); for (const a of e.cryptoAttestations ?? []) if (a.derivedCapabilityId) caps.add(a.derivedCapabilityId)
-    out.push({ sourceId: id, timestampMs: e.timestampMs, capabilities: caps, digests: collectEntryDigests(e, 'response') })
+    out.push({ sourceId: id, timestampMs: e.timestampMs, capabilities: caps, digests: collectEntryDigests(e, 'response', allowedEchoDigests) })
   }
   for (const id of hop.oobEventIds) {
     const oob = idx.oobById.get(id)!; if (!oob.delivered || !isFiniteTs(oob.receivedAtMs)) continue
@@ -289,6 +306,7 @@ function collectHopOutputs(hop: HopReceipt, idx: IndexedTranscript): HopOutputEv
 function matchOrderedPair(outputs: readonly HopOutputEvent[], reqs: readonly HostTranscriptEntry[], matchOut: (o: HopOutputEvent) => boolean, matchReq: (r: HostTranscriptEntry, o: HopOutputEvent) => boolean | 'out_of_order'): { ok: true; pair: { from: string; to: string; tFrom: number; tTo: number } } | { ok: false; outOfOrder: boolean; missingTs?: string } {
   let outOfOrder = false
   for (const o of outputs) if (matchOut(o)) for (const r of reqs) {
+    if (o.sourceId === r.exchangeId) continue
     const hit = matchReq(r, o); if (!hit) continue
     if (!isFiniteTs(r.timestampMs)) return { ok: false, outOfOrder: false, missingTs: r.exchangeId }
     if (hit === true && o.timestampMs <= r.timestampMs) return { ok: true, pair: { from: o.sourceId, to: r.exchangeId, tFrom: o.timestampMs, tTo: r.timestampMs } }
@@ -296,8 +314,8 @@ function matchOrderedPair(outputs: readonly HopOutputEvent[], reqs: readonly Hos
   }
   return { ok: false, outOfOrder }
 }
-function verifyValueBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'value_binding' }>, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript): VerifiedEdgeResult {
-  const allOut = collectHopOutputs(fromHop, idx), sealRec = edge.sourceExchangeId && edge.capabilityHandle ? idx.entriesById.get(edge.sourceExchangeId) : undefined
+function verifyValueBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'value_binding' }>, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript, dagMintedDigests?: ReadonlySet<string>): VerifiedEdgeResult {
+  const allOut = collectHopOutputs(fromHop, idx, dagMintedDigests), sealRec = edge.sourceExchangeId && edge.capabilityHandle ? idx.entriesById.get(edge.sourceExchangeId) : undefined
   const directOut = edge.sourceExchangeId ? allOut.filter(o => o.sourceId === edge.sourceExchangeId) : allOut
   const outputs = directOut.length > 0 ? directOut : (sealRec?.evidenceRole === 'host_capability_op' && sealRec.emittedCapabilities?.includes(edge.capabilityHandle!)) ? allOut.filter(o => o.capabilities.has(edge.capabilityHandle!)) : directOut
   const reqs = toHop.exchangeIds.filter(id => !edge.targetExchangeId || id === edge.targetExchangeId).map(id => idx.entriesById.get(id)!)
@@ -331,6 +349,25 @@ function verifyStateTransitionBinding(base: EdgeBase, edge: Extract<CausalEdgeBi
   return w.ok ? edgeOk(base, w.reason, w.evidence) : edgeFail(base, w.reason)
 }
 
+/** `notBeforeMs` is max(poll.tTriggerMs, verified fromHop trigger): a worker-supplied (triggerExchangeId-less) poll tTriggerMs never admits a toHop record that precedes the edge's verified trigger (R3-05 #34). */
+function hasBoundToHopPollRecord(poll: HostAsyncPollRecord, toHop: HopReceipt, correlationId: string, idx: IndexedTranscript, isTermTo: boolean, notBeforeMs: number): boolean {
+  const pollDigests = new Set((poll.observedValueDigests ?? []).map(d => d.toLowerCase()))
+  for (const id of toHop.exchangeIds) {
+    const e = idx.entriesById.get(id)
+    if (!e || !isExecArm(e, isTermTo) || !is2xx(e.step.status) || !isFiniteTs(e.timestampMs) || e.timestampMs < notBeforeMs) continue
+    if (entryMatchesCorrelation(e, correlationId)) return true
+    if (pollDigests.size > 0 && [...collectEntryDigests(e, 'response')].some(d => pollDigests.has(d))) return true
+  }
+  for (const id of toHop.oobEventIds) {
+    const oob = idx.oobById.get(id)
+    if (oob?.delivered && isFiniteTs(oob.receivedAtMs) && oob.receivedAtMs >= notBeforeMs && (oob.token === correlationId || oob.canaryId === correlationId || oob.callbackId === correlationId || (oob.correlationIds?.includes(correlationId) ?? false))) return true
+  }
+  for (const id of toHop.browserTraceIds) {
+    const tr = idx.tracesById.get(id)
+    if (tr && isFiniteTs(tr.timestampMs) && tr.timestampMs >= notBeforeMs && ((tr.sinks?.length ?? 0) > 0 || (tr.emittedCapabilities?.length ?? 0) > 0) && (tr.correlationIds?.includes(correlationId) ?? false)) return true
+  }
+  return false
+}
 function verifyAsyncPivotBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding, { kind: 'async_pivot_binding' }>, fromHop: HopReceipt, toHop: HopReceipt, idx: IndexedTranscript, signingKey?: string, isTermTo = false): VerifiedEdgeResult {
   const triggers: number[] = []
   for (const id of fromHop.exchangeIds) { const e = idx.entriesById.get(id)!; if (is2xx(e.step.status) && isFiniteTs(e.timestampMs) && entryMatchesCorrelation(e, edge.correlationId)) triggers.push(e.timestampMs) }
@@ -355,10 +392,14 @@ function verifyAsyncPivotBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding
     }
     return edgeFail(base, `No browser trace in "${toHop.hopId}" matches "${edge.correlationId}".`)
   }
-  const polls = edge.pollRecordId ? [idx.pollsById.get(edge.pollRecordId)].filter((p): p is HostAsyncPollRecord => !!p) : idx.allPolls
+  if (edge.channel === 'poll_convergence' && !edge.pollRecordId) return edgeFail(base, 'poll_convergence requires explicit pollRecordId.')
+  const polls = edge.pollRecordId ? [idx.pollsById.get(edge.pollRecordId)].filter((p): p is HostAsyncPollRecord => !!p) : []
   for (const poll of polls) {
     if (!poll.converged || (signingKey && !verifyHostRecordSignature(poll, signingKey)) || (poll.entityId !== edge.correlationId && !poll.correlationIds?.includes(edge.correlationId)) || !isFiniteTs(poll.tTriggerMs) || !isFiniteTs(poll.tObservedMs)) continue
-    return (poll.tObservedMs < poll.tTriggerMs || poll.tObservedMs < minTrigger) ? edgeFail(base, `Async poll "${poll.id}" violated monotonic ordering.`) : edgeOk(base, `async_pivot_binding (${edge.channel}) verified via poll convergence.`, { correlationId: edge.correlationId, pollRecordId: poll.id, tTrigger: minTrigger, tObserved: poll.tObservedMs })
+    if (poll.triggerExchangeId && !fromHop.exchangeIds.includes(poll.triggerExchangeId)) return edgeFail(base, `Async poll "${poll.id}" triggerExchangeId "${poll.triggerExchangeId}" is not in fromHop "${fromHop.hopId}".`)
+    if (poll.tObservedMs < poll.tTriggerMs || poll.tObservedMs < minTrigger) return edgeFail(base, `Async poll "${poll.id}" violated monotonic ordering.`)
+    if (!hasBoundToHopPollRecord(poll, toHop, edge.correlationId, idx, isTermTo, Math.max(poll.tTriggerMs, minTrigger))) return edgeFail(base, `Async poll "${poll.id}" has no correlated host record in "${toHop.hopId}".`)
+    return edgeOk(base, `async_pivot_binding (${edge.channel}) verified via poll convergence.`, { correlationId: edge.correlationId, pollRecordId: poll.id, tTrigger: minTrigger, tObserved: poll.tObservedMs })
   }
   if (edge.channel === 'async_job') for (const id of toHop.exchangeIds) {
     const e = idx.entriesById.get(id)!, body = serializeBodyText(e)
@@ -612,14 +653,23 @@ function verifyTerminalImpactGate(
   const v8Default = customOracleOk ? null : dispatchDefaultV8Oracle(receipt, dag, idx, factLog, termEx, options, terminalCtrl, postMutRb, { termEndpoint, termFam, hasOob: hasBoundOob, hasBrowser: hasBoundBrowser, hasBody, isStub, ownTenantOnly, hasForeignTenantData, hasVerifiedTermEdge, asyncHopIds: new Set(verifiedEdges.filter(e => e.verified && e.kind === 'async_pivot_binding').map(e => e.toHopId)), upstreamEntries, capIdx, ctrlRejectReasons }, alias)
   if (v8Default && !v8Default.ok) return { ...v8Default, ...(terminalVerification ? { terminalVerification } : {}) }
   const okTerm = (rawFam?: V8OracleFamily | string) => { const fam = rawFam ?? customOracleFamily; return { ok: true as const, ...(terminalVerification ? { terminalVerification } : {}), ...(fam ? { terminalOracleFamily: fam } : {}), ...(termEndpoint ? { terminalEndpoint: termEndpoint } : {}) } }, customEvOk = customOracleOk && Boolean(termEx || hasPostMutation) && (!isStub || hasPostMutation)
-  if (contract === 'oob') return (hasBoundOob || hasPollEdge || hasBoundBrowser || customEvOk || Boolean(ti.proofReceipt && terminalVerification?.confirmed)) ? okTerm() : failUnproven(`Class "${receipt.terminalVulnClass}" requires a hop-bound OOB callback, converged poll, or verified proofReceipt.`)
+  if (contract === 'oob') return (hasBoundOob || hasBoundBrowser || (hasPollEdge && Boolean(termEx && hasBody && !isStub)) || customEvOk || Boolean(ti.proofReceipt && terminalVerification?.confirmed)) ? okTerm() : failUnproven(`Class "${receipt.terminalVulnClass}" requires a hop-bound OOB callback, converged poll with bound terminal evidence, or verified proofReceipt.`)
   if (contract === 'browser') return (hasBoundBrowser || customEvOk || Boolean(ti.proofReceipt && terminalVerification?.confirmed)) ? okTerm() : failUnproven(`Class "${receipt.terminalVulnClass}" requires a hop-bound browser sink trace or verified proofReceipt.`)
   if (contract === 'injection_or_redirect') return ((customEvOk || (ti.proofReceipt && terminalVerification?.confirmed)) && !isStub) ? okTerm() : failUnproven(`Class "${receipt.terminalVulnClass}" requires a verified class-matched proofReceipt.`)
-  if (!termEx && !hasPostMutation) return failUnproven(`Terminal hop "${termHop.hopId}" has no succeeding terminal evidence.`)
+  if (!termEx) return failUnproven(`Terminal hop "${termHop.hopId}" has no succeeding terminal evidence.`)
   if (rejectedZeroDelta) return failUnproven('terminal_impact_unproven: zero_delta_post_mutation_readback — post-chain readback state is identical to pre-chain baseline readback on the same route and actor.')
   if (isStub && !hasPostMutation) return failUnproven(roleMutErr ?? undefined)
   const crossOrReplay = isCrossTenantCls || contract === 'v8_pivot' || contract === 'v8_crypto', singleHopProofOk = Boolean(ti.proofReceipt && terminalVerification?.confirmed && receipt.hops.length === 1 && !v8Default)
-  const forgedWhErr = evaluateKernelInvariants({ cryptoForgery: { normCls, hopCount: receipt.hops.length, verifiedEdgeCount: verifiedEdges.length, singleHopProofOk, termEx, terminalCtrl, preChainControlIds: ti.preChainControlExchangeIds, entriesById: idx.entriesById, hasTermDerivedCrypto, hostVerifiedCryptoOracle: contract === 'v8_crypto' && Boolean(v8Default?.explicit) } }).firstViolation?.reason
+  // Per-attestation provenance (R3-05 #34): a capability counts as DAG-minted only when EVERY terminal attestation deriving from it is
+  // timestamped, no later than the terminal request, and preceded by a cited in-DAG mint — one late attestation never launders an earlier
+  // (pre-mint, i.e. out-of-DAG secret knowledge) attestation of the same capability.
+  const dagMintedCaps = new Set<string>(), unprovenAttCaps = new Set<string>()
+  for (const att of termEx.cryptoAttestations ?? []) {
+    const minted = isFiniteTs(att.timestampMs) && isFiniteTs(termEx.timestampMs) && att.timestampMs <= termEx.timestampMs && receipt.hops.some(h => h.exchangeIds.some(id => { const e = idx.entriesById.get(id); return Boolean(e && e.exchangeId !== termEx.exchangeId && isExecArm(e, h.hopId === termHop.hopId) && is2xx(e.step.status) && isFiniteTs(e.timestampMs) && e.timestampMs <= att.timestampMs && ((e.emittedCapabilities?.includes(att.derivedFromCapabilityId) ?? false) || (e.cryptoAttestations?.some(a => a.derivedCapabilityId === att.derivedFromCapabilityId) ?? false))) }))
+    ;(minted ? dagMintedCaps : unprovenAttCaps).add(att.derivedFromCapabilityId)
+  }
+  for (const cap of unprovenAttCaps) dagMintedCaps.delete(cap)
+  const forgedWhErr = evaluateKernelInvariants({ cryptoForgery: { normCls, hopCount: receipt.hops.length, verifiedEdgeCount: verifiedEdges.length, singleHopProofOk, termEx, terminalCtrl, preChainControlIds: ti.preChainControlExchangeIds, entriesById: idx.entriesById, hasTermDerivedCrypto, hostVerifiedCryptoOracle: contract === 'v8_crypto' && Boolean(v8Default?.explicit), dagMintedCaps } }).firstViolation?.reason
   if (forgedWhErr) return failUnproven(forgedWhErr)
   if (termEx && ownTenantOnly && !hasPostMutation && (crossOrReplay || !hasCleanDeniedCtrl)) return failUnproven()
   if (isEconomicTerminal && !customOracleOk) return (v8Default?.explicit && v8Default.family === 'economic_conservation') ? okTerm('economic_conservation') : failUnproven('economic_conservation requires verified host-derived conservation oracle input.')
@@ -650,15 +700,17 @@ export function verifyCompositeReceipt(rawReceipt: unknown, hostTranscript: Host
   const dagRes = validateDagTopology(receipt); if (!dagRes.ok) return fail('dag_topology', dagRes.reason)
   const fullIdxRes = indexAndVerifyCitations(autoReceipt, hostTranscript, options.signingKey); if (!fullIdxRes.ok) return fail('transcript_integrity', fullIdxRes.reason)
   const idxRes = indexAndVerifyCitations(receipt, hostTranscript, options.signingKey); if (!idxRes.ok) return fail('transcript_integrity', idxRes.reason)
-  const { dag } = dagRes, { idx } = idxRes, verifiedEdges: VerifiedEdgeResult[] = [], knownCaps = new Set<string>(), capIdx = buildCapOriginIndex(idx.entriesById.values(), ANON_ACTOR_RE), alias = buildCanonicalAliasResolver(options, idx.entriesById.values())
+  const { dag } = dagRes, { idx } = idxRes, verifiedEdges: VerifiedEdgeResult[] = [], knownCaps = new Set<string>(), dagMintedDigests = new Set<string>(), capIdx = buildCapOriginIndex(idx.entriesById.values(), ANON_ACTOR_RE), alias = buildCanonicalAliasResolver(options, idx.entriesById.values())
   for (const hopId of dag.topoOrder) {
     for (const { edgeIndex, edge } of dag.incomingByHop.get(hopId) ?? []) {
       const fromHop = dag.hopsById.get(edge.fromHopId)!, toHop = dag.hopsById.get(edge.toHopId)!
       const base: EdgeBase = { edgeIndex, kind: edge.kind, fromHopId: edge.fromHopId, toHopId: edge.toHopId, fromEx: [...fromHop.exchangeIds, ...fromHop.oobEventIds, ...fromHop.browserTraceIds], toEx: [...toHop.exchangeIds, ...toHop.oobEventIds, ...toHop.browserTraceIds] }
-      const res = edge.kind === 'value_binding' ? verifyValueBinding(base, edge, fromHop, toHop, idx) : edge.kind === 'derived_crypto_binding' ? verifyDerivedCryptoBinding(base, edge, fromHop, toHop, idx) : edge.kind === 'state_transition_binding' ? verifyStateTransitionBinding(base, edge, fromHop, toHop, idx, knownCaps, capIdx, receipt.terminalImpact.terminalHopId, alias) : verifyAsyncPivotBinding(base, edge, fromHop, toHop, idx, options.signingKey, toHop.hopId === receipt.terminalImpact.terminalHopId)
+      const res = edge.kind === 'value_binding' ? verifyValueBinding(base, edge, fromHop, toHop, idx, dagMintedDigests) : edge.kind === 'derived_crypto_binding' ? verifyDerivedCryptoBinding(base, edge, fromHop, toHop, idx) : edge.kind === 'state_transition_binding' ? verifyStateTransitionBinding(base, edge, fromHop, toHop, idx, knownCaps, capIdx, receipt.terminalImpact.terminalHopId, alias) : verifyAsyncPivotBinding(base, edge, fromHop, toHop, idx, options.signingKey, toHop.hopId === receipt.terminalImpact.terminalHopId)
       verifiedEdges.push(res); if (!res.verified) return fail('edge_binding', res.reason, verifiedEdges)
     }
-    recordHopCapabilities(dag.hopsById.get(hopId)!, idx, knownCaps, hopId === receipt.terminalImpact.terminalHopId)
+    const hopObj = dag.hopsById.get(hopId)!
+    recordHopCapabilities(hopObj, idx, knownCaps, hopId === receipt.terminalImpact.terminalHopId)
+    for (const out of collectHopOutputs(hopObj, idx, dagMintedDigests)) for (const d of out.digests) dagMintedDigests.add(d)
   }
   const targetRes = verifyHopTargetsAgainstExchanges(receipt, idx.entriesById, idx.tracesById, idx.oobById); if (!targetRes.ok) return fail('transcript_integrity', targetRes.reason, verifiedEdges)
   const provRes = verifyAttackerProvenance(receipt, dag, idx, options, capIdx, verifiedEdges, alias); if (!provRes.ok) return fail('attacker_provenance', provRes.reason, verifiedEdges, undefined, provRes.rejectedBy)

@@ -38,7 +38,7 @@ const STATIC_VERSION_PREFIX_RE = /^(?:v\d+|api|oauth\d*|http\d*|sha\d+|aes\d+|cw
 const UUID_SEG_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const HEX_ID_SEG_RE = /^(?:(?=[0-9a-f]*\d)[0-9a-f]{8,}|[0-9a-f]{16,})$/i
 const OPAQUE_ALNUM_ID_RE = /^(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{8,}$/i
-const SKIP_HDR_NAMES = new Set([
+export const SKIP_HDR_NAMES: ReadonlySet<string> = new Set([
   'date', 'server', 'content-type', 'content-length', 'cache-control', 'vary', 'connection',
   'keep-alive', 'accept', 'accept-encoding', 'accept-language', 'user-agent', 'host', 'origin',
   'referer', 'pragma', 'expires', 'transfer-encoding', 'strict-transport-security',
@@ -247,7 +247,7 @@ export function inferV8OracleFamilyFromInput(rawInput: Record<string, unknown>):
 // Host-Side Backwards Causal DAG Compiler + Ancestor-Cap Rewire (Move 1)
 // ---------------------------------------------------------------------------
 
-function isHighEntropyBindingToken(raw: string): boolean {
+export function isHighEntropyBindingToken(raw: string): boolean {
   const t = raw.trim()
   if (t.length < 8 || t.length > 2048 || /\s/.test(t) || /\[redacted/i.test(t) || ISO_DATE_RE.test(t)) return false
   if (t.startsWith('/') || /^https?:\/\//i.test(t)) {

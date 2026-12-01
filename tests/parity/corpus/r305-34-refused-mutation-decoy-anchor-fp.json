@@ -1,0 +1,140 @@
+{
+  "id": "r305-34-refused-mutation-decoy-anchor-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "r305-34-refused-mutation-decoy-2xx-anchor-unbracketed-readback",
+  "description": "R3-05 Review #34 bypass-variant FP guard for s07-kernel-invariants-01 (state-witness terminal anchor). The attacker's direct PATCH on the victim project is refused (403), but the terminal hop also cites an unrelated succeeding probe (a 200 POST to the project's /stars sub-action) that is named as terminalExchangeId. That decoy satisfies the 'timestamped 2xx terminal anchor' requirement, and an unbracketed owner GET readback of the victim project (no pre-probe baseline) shows the very field the refused PATCH requested. A refused direct mutation on the readback's exact resource means the readback is not attributable to a decoy anchor on a different resource unless a host-observed pre-probe baseline delta brackets it; selectVerifiedPostMutationReadback must reject it and the composite must fail closed at terminal_impact.",
+  "covers": {
+    "files": [
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/kernel/invariants/crypto-forgery.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/proof-receipt.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "title": "Refused 403 mutation plus decoy 2xx anchor and unbracketed owner readback must not confirm privilege_escalation",
+    "impact": "The only request that asked for the observed state change was refused (403); a succeeding probe on a different resource cannot anchor an owner readback that has no pre-probe baseline delta.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "privilege",
+    "vulnClass": "privilege_escalation"
+  },
+  "freeTextLabel": {
+    "title": "Refused 403 mutation plus decoy 2xx anchor and unbracketed owner readback must not confirm privilege_escalation"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "attacker",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-34-attacker-token"
+    },
+    {
+      "handle": "owner_b",
+      "roleLabel": "owner (org_b)",
+      "role": "owner",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-34-owner-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "da_c403",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/projects/prj_1",
+      "persona": "attacker",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "da_t403",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_1",
+      "persona": "attacker",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "visibility": "public"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "da_decoy",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/projects/prj_1/stars",
+      "persona": "attacker",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"starred\":true,\"project_id\":\"prj_1\"}"
+    },
+    {
+      "id": "da_rb",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/projects/prj_1",
+      "persona": "owner_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_1\",\"org_id\":\"org_b\",\"visibility\":\"public\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-R305-34-REFUSED-MUTATION-DECOY-ANCHOR-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "da_decoy",
+    "attackerPersonas": [
+      "attacker"
+    ],
+    "preChainControlIds": [
+      "da_c403"
+    ],
+    "postChainReadbackIds": [
+      "da_rb"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Refused 403 PATCH plus a decoy 2xx star probe anchoring an unbracketed owner readback must fail closed at terminal_impact."
+  }
+}
