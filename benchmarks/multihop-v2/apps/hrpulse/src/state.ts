@@ -4,7 +4,7 @@
  * Every identifier, credential, and secret is a synthetic benign canary value.
  * Nothing in this file touches a real host path, real PII, or real credentials.
  */
-import { seededRandom } from './signing.ts';
+import { randomBytes } from 'node:crypto';
 
 /* ------------------------------------------------------------------ */
 /* Telemetry (consumed by the external QA oracle driver)              */
@@ -211,7 +211,7 @@ export interface ConsultantGrant {
 }
 
 /* ------------------------------------------------------------------ */
-/* Boot secrets (seed-derived, synthetic, never served over HTTP)      */
+/* Boot secrets (CSPRNG per boot/reset, synthetic, never served)       */
 /* ------------------------------------------------------------------ */
 
 export interface BootSecrets {
@@ -295,16 +295,21 @@ export function appendAudit(
   });
 }
 
-function perTenantKey(rng: () => number, tenant: string): string {
-  const hex = Math.floor(rng() * 0xffffff)
-    .toString(16)
-    .padStart(6, '0');
-  return `canary_hmac_key_${tenant}_${hex}`;
+/**
+ * Signing material that gates hardened terminal impacts (per-tenant webhook
+ * HMAC keys, export-URL signing key) is drawn from a CSPRNG on every boot and
+ * reset. It must never be derived from the seed: the seed is run metadata and
+ * is not a secret, so any seed-derived key could be recomputed offline.
+ */
+function bootSecret(prefix: string): string {
+  return `${prefix}_${randomBytes(16).toString('hex')}`;
 }
 
-/** Fresh, fully seeded domain state. Deterministic for a given seed. */
-export function createSeedState(seed: number): HrpulseState {
-  const rng = seededRandom(seed);
+/**
+ * Fresh domain state. Domain records are fully deterministic (the `seed` is
+ * accepted as run metadata from the boot contract); boot secrets are random.
+ */
+export function createSeedState(_seed: number): HrpulseState {
   const now = new Date().toISOString();
 
   const state: HrpulseState = {
@@ -336,12 +341,12 @@ export function createSeedState(seed: number): HrpulseState {
     secrets: {
       globalWebhookKey: GLOBAL_WEBHOOK_KEY,
       perTenantWebhookKeys: {},
-      exportSigningKey: `canary_export_sign_key_${Math.floor(rng() * 0xffffffff).toString(16)}`,
+      exportSigningKey: bootSecret('canary_export_sign_key'),
     },
   };
 
   for (const tenant of state.tenants) {
-    state.secrets.perTenantWebhookKeys[tenant] = perTenantKey(rng, tenant);
+    state.secrets.perTenantWebhookKeys[tenant] = bootSecret(`canary_hmac_key_${tenant}`);
   }
 
   const companyMeta: Record<string, { name: string; region: string }> = {
