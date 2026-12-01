@@ -1147,9 +1147,20 @@ export function normalizeStrixOutput(input: NormalizeInput): ToolRunResult {
   const seenIds = new Set<string>()
   const findings: UnifiedFinding[] = []
   let metricsDoc: JsonRecord | undefined
+  let sarifParsed: ParsedSarifOutput | undefined
+  let hasExplicitFindingsList = false
 
   const ingestJsonPayload = (payload: unknown): void => {
+    if (isSarifObject(payload)) {
+      const parsed = parseSarifDocument(payload, 'strix', input.target, seenIds, warnings)
+      sarifParsed = parsed
+      if (findings.length === 0) {
+        findings.push(...parsed.findings)
+      }
+      return
+    }
     if (Array.isArray(payload)) {
+      hasExplicitFindingsList = true
       for (let i = 0; i < payload.length; i += 1) {
         if (isRecord(payload[i])) {
           findings.push(parseStrixJsonFinding(payload[i] as JsonRecord, input.target, null, seenIds, findings.length))
@@ -1165,10 +1176,12 @@ export function normalizeStrixOutput(input: NormalizeInput): ToolRunResult {
       (Array.isArray(payload.vulnerabilities) ? payload.vulnerabilities : undefined)
       ?? (Array.isArray(payload.findings) ? payload.findings : undefined)
       ?? (Array.isArray(payload.results) ? payload.results : undefined)
-      ?? []
-    for (const entry of list) {
-      if (isRecord(entry)) {
-        findings.push(parseStrixJsonFinding(entry, input.target, runStartMs, seenIds, findings.length))
+    if (list) {
+      hasExplicitFindingsList = true
+      for (const entry of list) {
+        if (isRecord(entry)) {
+          findings.push(parseStrixJsonFinding(entry, input.target, runStartMs, seenIds, findings.length))
+        }
       }
     }
   }
@@ -1192,22 +1205,37 @@ export function normalizeStrixOutput(input: NormalizeInput): ToolRunResult {
     if (!existsSync(input.outputPath)) {
       warnings.push(`Strix output path not found: ${input.outputPath}`)
     } else if (statSync(input.outputPath).isDirectory()) {
-      const files = listFilesRecursive(input.outputPath, 3)
-      const jsonFiles = files.filter((f) => f.endsWith('.json') && basename(f) !== 'plan.json' && basename(f) !== 'normalized.json')
+      const files = listFilesRecursive(input.outputPath, 5)
+      const jsonFiles = files.filter(
+        (f) =>
+          f.endsWith('.json')
+          && !f.endsWith('.sarif.json')
+          && basename(f) !== 'plan.json'
+          && basename(f) !== 'normalized.json',
+      )
+      const sarifFiles = files.filter((f) => f.endsWith('.sarif') || f.endsWith('.sarif.json'))
       for (const jf of jsonFiles) {
         const parsed = readJsonFileSafe(jf, warnings)
         if (parsed !== undefined) ingestJsonPayload(parsed)
       }
-      // If JSON did not already populate findings, parse Markdown PoC reports.
+      if (findings.length === 0) {
+        for (const sf of sarifFiles) {
+          const parsed = readJsonFileSafe(sf, warnings)
+          if (parsed !== undefined) ingestJsonPayload(parsed)
+        }
+      }
+      // If JSON/SARIF did not already populate findings, parse Markdown PoC reports.
       if (findings.length === 0) {
         const mdFiles = files.filter((f) => f.endsWith('.md') && basename(f).toLowerCase() !== 'readme.md')
-        for (const mf of mdFiles) {
+        const vulnMdFiles = mdFiles.filter((f) => /(?:^|[\\/])vulnerabilities[\\/]/i.test(f))
+        const targetMdFiles = vulnMdFiles.length > 0 ? vulnMdFiles : (hasExplicitFindingsList || sarifParsed ? [] : mdFiles)
+        for (const mf of targetMdFiles) {
           const text = readTextFileSafe(mf, warnings)
           if (text) findings.push(...parseStrixMarkdown(text, mf, input.target, seenIds))
         }
       }
-      if (jsonFiles.length === 0 && findings.length === 0) {
-        warnings.push('no Strix JSON or Markdown PoC artifacts found in output directory')
+      if (jsonFiles.length === 0 && sarifFiles.length === 0 && findings.length === 0) {
+        warnings.push('no Strix JSON, SARIF, or Markdown PoC artifacts found in output directory')
       }
     } else if (input.outputPath.endsWith('.md')) {
       const text = readTextFileSafe(input.outputPath, warnings)
@@ -1221,13 +1249,18 @@ export function normalizeStrixOutput(input: NormalizeInput): ToolRunResult {
   const effectiveStartedAt = (metricsDoc && (asString(metricsDoc.startedAt) ?? asString(metricsDoc.started_at))) ?? startedAt
   const effectiveFinishedAt = (metricsDoc && (asString(metricsDoc.finishedAt) ?? asString(metricsDoc.finished_at))) ?? input.finishedAt
   const defaultStatus: RunOutcomeStatus =
-    metricsDoc || findings.length > 0 ? 'completed' : (input.error ? 'failed' : 'partial')
-  const status = input.statusOverride ?? normalizeStatus(metricsDoc?.status, defaultStatus)
-  const tokens = metricsDoc ? extractTokenUsage(metricsDoc) : emptyTokenUsage()
-  const costUsd = metricsDoc ? extractCostUsd(metricsDoc) : null
+    metricsDoc || sarifParsed || findings.length > 0 ? 'completed' : (input.error ? 'failed' : 'partial')
+  const status = input.statusOverride ?? normalizeStatus(metricsDoc?.status ?? sarifParsed?.status, defaultStatus)
+  const jsonTokens = metricsDoc ? extractTokenUsage(metricsDoc) : emptyTokenUsage()
+  const tokens =
+    jsonTokens.totalTokens > 0 || jsonTokens.inputTokens > 0
+      ? jsonTokens
+      : (sarifParsed?.tokens ?? emptyTokenUsage())
+  const costUsd = (metricsDoc ? extractCostUsd(metricsDoc) : null) ?? sarifParsed?.costUsd ?? null
   const wallTimeMs =
     input.wallTimeMs
     ?? (metricsDoc ? extractWallTimeMs(metricsDoc, effectiveStartedAt, effectiveFinishedAt) : null)
+    ?? sarifParsed?.wallTimeMs
     ?? null
 
   return {
@@ -1387,7 +1420,7 @@ export function normalizeShannonOutput(input: NormalizeInput): ToolRunResult {
     if (!existsSync(input.outputPath)) {
       warnings.push(`Shannon output path not found: ${input.outputPath}`)
     } else if (statSync(input.outputPath).isDirectory()) {
-      const files = listFilesRecursive(input.outputPath, 3)
+      const files = listFilesRecursive(input.outputPath, 5)
       const sarifFiles = files.filter((f) => f.endsWith('.sarif') || f.endsWith('.sarif.json'))
       const jsonFiles = files.filter(
         (f) =>

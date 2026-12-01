@@ -25,9 +25,12 @@ import {
   buildStrixCommand,
   buildToolCommand,
   buildZeroHintBriefing,
+  DEFAULT_STRIX_IMAGE,
   executeToolCommand,
+  KOVO_NODE_HARDENING_FLAGS,
   materializeRuntimeEnv,
   resolveProviderConfig,
+  rewriteLocalTargetForContainer,
   sanitizeCommandPlanForLog,
 } from '../tools/head-to-head/runners.ts'
 import { buildHeadToHeadScorecard, renderScorecardMarkdown } from '../tools/head-to-head/scorecard.ts'
@@ -547,14 +550,20 @@ describe('model lock, dry-run command builders, and zero secret leakage', () => 
       assert.equal(orCfg.modelId, 'deepseek/deepseek-v4.1-flash-1017')
 
       // 4. Generate command plans for all 3 tools and assert ZERO secret leakage anywhere.
+      const modelsConfigDir = join(fakeHome, 'tools', 'shannon')
+      mkdirSync(modelsConfigDir, { recursive: true })
+      const modelsConfigPath = join(modelsConfigDir, 'models.json')
+      writeFileSync(modelsConfigPath, JSON.stringify({ providers: { openscale: {}, morph: {} } }))
+
       const opts = {
         budgetUsd: 4.5,
         durationMin: 20,
         outDir: join(fakeHome, 'out'),
         providerConfig: openScaleCfg,
         repoRoot: '/home/omarchy-a2/guardian',
+        homeDir: fakeHome,
         strixRuntime: 'docker' as const,
-        shannonRuntime: 'docker' as const,
+        shannonRuntime: 'cli' as const,
         dryRun: true,
       }
 
@@ -562,29 +571,88 @@ describe('model lock, dry-run command builders, and zero secret leakage', () => 
       const strixDockerPlan = buildStrixCommand(SAMPLE_TARGET, opts)
       const strixCliPlan = buildStrixCommand(SAMPLE_TARGET, { ...opts, strixRuntime: 'cli' })
       const shannonPlan = buildShannonCommand(SAMPLE_TARGET, opts)
+      const shannonDockerPlan = buildShannonCommand(SAMPLE_TARGET, { ...opts, shannonRuntime: 'docker' })
 
-      // Verify identical briefing, budget, duration, and tool-specific flags.
+      // Verify identical briefing, budget, duration, and real CLI flags for all 3 tools.
       const expectedBriefing = buildZeroHintBriefing(SAMPLE_TARGET)
       assert.ok(!expectedBriefing.toLowerCase().includes('idor'))
       assert.ok(!expectedBriefing.toLowerCase().includes('ssrf'))
+
+      // Kovo v9: Node process-hardening flags prepended before scripts/cli.ts scan ...
+      assert.equal(kovoPlan.command, 'node')
+      assert.deepEqual(kovoPlan.args.slice(0, 3), [...KOVO_NODE_HARDENING_FLAGS])
+      assert.ok(kovoPlan.args[3].endsWith('scripts/cli.ts'))
+      assert.equal(kovoPlan.args[4], 'scan')
       assert.equal(kovoPlan.publicEnv.KOVO_V9_ENGINE, '1')
       assert.equal(kovoPlan.briefing, expectedBriefing)
+
+      // Strix 1.8.0: repeatable --target (loopback -> host.docker.internal + repoPath), no --source/--output/--timeout, cwd = outDir.
+      assert.equal(strixCliPlan.command, 'strix')
+      assert.equal(strixCliPlan.cwd, strixCliPlan.outDir)
+      assert.equal(strixCliPlan.publicEnv.STRIX_LLM, 'openai/deepseek-v4.1-flash')
+      assert.equal(strixCliPlan.publicEnv.LLM_API_BASE, openScaleCfg.baseUrl)
+      assert.equal(strixCliPlan.publicEnv.OPENAI_API_BASE, openScaleCfg.baseUrl)
+      assert.equal(strixCliPlan.publicEnv.STRIX_API_TYPE, 'chat_completions')
+      assert.equal(strixCliPlan.publicEnv.STRIX_IMAGE, DEFAULT_STRIX_IMAGE)
+      assert.equal(DEFAULT_STRIX_IMAGE, 'ghcr.io/usestrix/strix-sandbox:1.4.2')
+      assert.equal(strixCliPlan.publicEnv.STRIX_LLM_INPUT_COST_PER_MTOK, '0.15')
+      assert.equal(strixCliPlan.publicEnv.STRIX_LLM_OUTPUT_COST_PER_MTOK, '0.6')
+      assert.equal(strixCliPlan.publicEnv.STRIX_LLM_CACHED_INPUT_COST_PER_MTOK, '0.003')
+      assert.deepEqual(strixCliPlan.args.filter((a) => a === '--target').length, 2)
+      assert.ok(strixCliPlan.args.includes('http://host.docker.internal:18080'))
+      assert.ok(strixCliPlan.args.includes(resolve(SAMPLE_TARGET.repoPath!)))
+      assert.ok(strixCliPlan.args.includes('--non-interactive'))
+      assert.ok(strixCliPlan.args.includes('--max-budget'))
+      assert.ok(strixCliPlan.args.includes('--instruction'))
+      for (const badFlag of ['--source', '--output', '--timeout']) {
+        assert.ok(!strixCliPlan.args.includes(badFlag), `strix cli must not pass ${badFlag}`)
+        assert.ok(!strixDockerPlan.args.includes(badFlag), `strix docker must not pass ${badFlag}`)
+      }
       assert.equal(strixDockerPlan.publicEnv.STRIX_LLM, 'openai/deepseek-v4.1-flash')
       assert.equal(strixDockerPlan.publicEnv.OPENAI_API_BASE, openScaleCfg.baseUrl)
       assert.ok(strixDockerPlan.args.includes('--target'))
-      assert.ok(strixCliPlan.args.includes('--target'))
-      assert.equal(strixCliPlan.command, 'strix')
-      assert.equal(shannonPlan.publicEnv.SHANNON_MODEL, 'deepseek-v4.1-flash')
-      assert.ok(shannonPlan.args.includes('--repo'))
-      assert.ok(shannonPlan.args.includes('--url'))
+      assert.deepEqual(Object.keys(strixCliPlan.secretEnvRefs).sort(), ['LLM_API_KEY', 'OPENAI_API_KEY'])
+
+      // Shannon 3.6.1: `shannon start -u <host.docker.internal> -r <repo> -o <outDir> -w <ws> --follow --models-config <path>`.
+      assert.equal(shannonPlan.command, 'shannon')
+      assert.equal(shannonPlan.args[0], 'start')
+      assert.equal(shannonPlan.args[shannonPlan.args.indexOf('-u') + 1], 'http://host.docker.internal:18080')
+      assert.equal(shannonPlan.args[shannonPlan.args.indexOf('-r') + 1], resolve(SAMPLE_TARGET.repoPath!))
+      assert.equal(shannonPlan.args[shannonPlan.args.indexOf('-o') + 1], shannonPlan.outDir)
+      assert.ok(shannonPlan.args.includes('-w'))
+      assert.ok(shannonPlan.args.includes('--follow'))
+      assert.equal(shannonPlan.args[shannonPlan.args.indexOf('--models-config') + 1], modelsConfigPath)
+      for (const badFlag of ['--sarif', '--budget-usd', '--duration-min', '--briefing', '--repo', '--url', '--output']) {
+        assert.ok(!shannonPlan.args.includes(badFlag), `shannon cli must not pass ${badFlag}`)
+        assert.ok(!shannonDockerPlan.args.includes(badFlag), `shannon docker must not pass ${badFlag}`)
+      }
+      assert.equal(shannonPlan.publicEnv.SHANNON_AI_MODEL, 'openscale:deepseek-v4.1-flash')
+      assert.equal(shannonPlan.publicEnv.SHANNON_AI_BASE_URL, openScaleCfg.baseUrl)
+      assert.equal(shannonPlan.publicEnv.SHANNON_AGENT_TIMEOUT_HOURS, '1')
+      assert.equal(shannonPlan.publicEnv.OPENAI_API_KEY, undefined)
+      assert.deepEqual(Object.keys(shannonPlan.secretEnvRefs), ['SHANNON_AI_API_KEY'])
       assert.equal(shannonPlan.preflightError, undefined)
+
+      // Verify Shannon model formatting + --models-config across Morph and OpenRouter providers.
+      const morphShannon = buildShannonCommand(SAMPLE_TARGET, { ...opts, providerConfig: morphCfg, durationMin: 90 })
+      assert.equal(morphShannon.publicEnv.SHANNON_AI_MODEL, 'morph:morph-dsv41flash-1017')
+      assert.equal(morphShannon.publicEnv.SHANNON_AGENT_TIMEOUT_HOURS, '2')
+      assert.equal(morphShannon.args[morphShannon.args.indexOf('--models-config') + 1], modelsConfigPath)
+      const orShannon = buildShannonCommand(SAMPLE_TARGET, { ...opts, providerConfig: orCfg })
+      assert.equal(orShannon.publicEnv.SHANNON_AI_MODEL, 'openrouter:deepseek/deepseek-v4.1-flash-1017')
+      assert.ok(!orShannon.args.includes('--models-config'), 'openrouter should not auto-attach openscale/morph models.json')
+
+      // Verify loopback URL rewriting helper preserves non-loopback targets.
+      assert.equal(rewriteLocalTargetForContainer('http://localhost:3000/api?x=1'), 'http://host.docker.internal:3000/api?x=1')
+      assert.equal(rewriteLocalTargetForContainer('http://127.0.0.1:8080'), 'http://host.docker.internal:8080')
+      assert.equal(rewriteLocalTargetForContainer('https://app.example.com/v1'), 'https://app.example.com/v1')
 
       // Shannon reports preflight error when repoPath is absent.
       const noRepoTarget: HeadToHeadTarget = { id: 'blackbox-only', targetUrl: 'http://127.0.0.1:9000' }
       const shannonNoRepo = buildToolCommand('shannon', noRepoTarget, opts)
       assert.ok(shannonNoRepo.preflightError?.includes('repoPath'))
 
-      for (const plan of [kovoPlan, strixDockerPlan, strixCliPlan, shannonPlan]) {
+      for (const plan of [kovoPlan, strixDockerPlan, strixCliPlan, shannonPlan, shannonDockerPlan]) {
         const serialized = JSON.stringify(sanitizeCommandPlanForLog(plan))
         assert.ok(!serialized.includes(canaryFileKey), `secret leaked in ${plan.tool} sanitized plan`)
         assert.ok(!plan.displayCommand.includes(canaryFileKey), `secret leaked in ${plan.tool} displayCommand`)
@@ -593,7 +661,15 @@ describe('model lock, dry-run command builders, and zero secret leakage', () => 
 
         // Runtime env materialization DOES resolve the secret strictly in memory.
         const runtimeEnv = materializeRuntimeEnv(plan, {})
-        assert.equal(runtimeEnv.OPENAI_API_KEY, canaryFileKey)
+        if (plan.tool === 'shannon') {
+          assert.equal(runtimeEnv.SHANNON_AI_API_KEY, canaryFileKey)
+          assert.equal(runtimeEnv.OPENAI_API_KEY, undefined, 'Shannon must never receive conflicting OPENAI_API_KEY')
+        } else if (plan.tool === 'strix') {
+          assert.equal(runtimeEnv.LLM_API_KEY, canaryFileKey)
+          assert.equal(runtimeEnv.OPENAI_API_KEY, canaryFileKey)
+        } else {
+          assert.equal(runtimeEnv.OPENAI_API_KEY, canaryFileKey)
+        }
       }
     })
   })
@@ -977,7 +1053,7 @@ const GUARDIAN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const HOST_OPENAI_CANARY = 'canary-host-openai-key-not-a-real-key-0001'
 const OTHER_PROVIDER_CANARY = 'canary-other-provider-key-not-a-real-key-0002'
 const BLACKBOX_TARGET: HeadToHeadTarget = { id: 'h2h-hygiene-target', targetUrl: 'http://127.0.0.1:9' }
-const SECRET_SLOTS = ['OPENAI_API_KEY', 'LLM_API_KEY', 'SHANNON_API_KEY', 'OPENSCALE_API_KEY'] as const
+const SECRET_SLOTS = ['OPENAI_API_KEY', 'LLM_API_KEY', 'SHANNON_API_KEY', 'SHANNON_AI_API_KEY', 'OPENSCALE_API_KEY'] as const
 
 function buildAllPlans(cfg: ReturnType<typeof resolveProviderConfig>, home: string) {
   const opts = {
@@ -985,6 +1061,7 @@ function buildAllPlans(cfg: ReturnType<typeof resolveProviderConfig>, home: stri
     durationMin: 1,
     outDir: join(home, 'out'),
     providerConfig: cfg,
+    homeDir: home,
     kovoDataDir: join(home, 'guardian-data'),
     strixRuntime: 'docker' as const,
   }
@@ -999,7 +1076,7 @@ function buildAllPlans(cfg: ReturnType<typeof resolveProviderConfig>, home: stri
 describe('head-to-head provider-credential hygiene (h2h-01 / x06)', () => {
   it('never forwards a host OPENAI_API_KEY to the fallback provider endpoint and marks every plan preflight-failed', () => {
     withTempDir('h2h-hyg-nocred-', (home) => {
-      const hostEnv = { PATH: '/usr/bin', OPENAI_API_KEY: HOST_OPENAI_CANARY, LLM_API_KEY: HOST_OPENAI_CANARY }
+      const hostEnv = { PATH: '/usr/bin', OPENAI_API_KEY: HOST_OPENAI_CANARY, LLM_API_KEY: HOST_OPENAI_CANARY, SHANNON_AI_API_KEY: HOST_OPENAI_CANARY }
       const cfg = resolveProviderConfig({ env: hostEnv, homeDir: home })
       assert.equal(cfg.provider, 'openscale')
       assert.equal(cfg.credentialAvailable, false)
@@ -1007,7 +1084,11 @@ describe('head-to-head provider-credential hygiene (h2h-01 / x06)', () => {
       for (const plan of buildAllPlans(cfg, home)) {
         assert.match(plan.preflightError ?? '', /credential resolved/, `${plan.tool} plan must carry a credential preflightError`)
         const childEnv = materializeRuntimeEnv(plan, hostEnv)
-        assert.equal(childEnv.OPENAI_API_BASE, 'https://api.openscale.ai/v1')
+        if (plan.tool === 'shannon') {
+          assert.equal(childEnv.SHANNON_AI_BASE_URL, 'https://api.openscale.ai/v1')
+        } else {
+          assert.equal(childEnv.OPENAI_API_BASE, 'https://api.openscale.ai/v1')
+        }
         for (const slot of SECRET_SLOTS) {
           assert.equal(childEnv[slot], undefined, `${plan.tool} child env must not carry inherited ${slot}`)
         }
@@ -1038,9 +1119,17 @@ describe('head-to-head provider-credential hygiene (h2h-01 / x06)', () => {
       const cfg = resolveProviderConfig({ env: hostEnv, homeDir: home })
       assert.equal(cfg.credentialAvailable, true)
       for (const plan of buildAllPlans(cfg, home)) {
-        assert.equal(plan.tool === 'shannon' ? undefined : plan.preflightError, undefined)
+        assert.equal(plan.preflightError, undefined)
         const childEnv = materializeRuntimeEnv(plan, hostEnv)
-        assert.equal(childEnv.OPENAI_API_KEY, providerKey, `${plan.tool} must bind the provider key, not the host key`)
+        if (plan.tool === 'shannon') {
+          assert.equal(childEnv.SHANNON_AI_API_KEY, providerKey, 'shannon must bind SHANNON_AI_API_KEY to the provider key')
+          assert.equal(childEnv.OPENAI_API_KEY, undefined, 'shannon must NOT set conflicting OPENAI_API_KEY')
+        } else if (plan.tool === 'strix') {
+          assert.equal(childEnv.LLM_API_KEY, providerKey, 'strix must bind LLM_API_KEY to the provider key')
+          assert.equal(childEnv.OPENAI_API_KEY, providerKey, 'strix must bind OPENAI_API_KEY to the provider key')
+        } else {
+          assert.equal(childEnv.OPENAI_API_KEY, providerKey, `${plan.tool} must bind the provider key, not the host key`)
+        }
         for (const name of ['ANTHROPIC_API_KEY', 'GITHUB_TOKEN', 'KOVO_RB_HELDOUT_SALT', 'LD_PRELOAD', 'NODE_OPTIONS']) {
           assert.equal(childEnv[name], undefined, `${plan.tool} child env must drop host ${name}`)
         }
@@ -1223,5 +1312,156 @@ describe('head-to-head output and triage confinement (h2h-03)', () => {
       process.chdir(prevCwd)
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+})
+
+describe('real CLI runner adapters (Kovo v9 hardening, Strix 1.8.0 cwd/exit-2/strix_runs, Shannon 3.6.1)', () => {
+  it('spawns strix with cwd=plan.outDir, treats exit code 2 as clean findings exit, and discovers strix_runs/<run>/vulnerabilities/*.md', () => {
+    withTempDir('h2h-strix-exec-', (dir) => {
+      const binDir = join(dir, 'bin')
+      mkdirSync(binDir, { recursive: true })
+      const pwdSpy = join(dir, 'strix-pwd.txt')
+      const fakeStrix = join(binDir, 'strix')
+      writeFileSync(
+        fakeStrix,
+        [
+          '#!/bin/sh',
+          `pwd > '${pwdSpy}'`,
+          'mkdir -p ./strix_runs/run-20261201/vulnerabilities',
+          `cat <<'EOF' > ./strix_runs/run-20261201/run.json`,
+          '{"status":"completed","cost_usd":0.42,"duration_seconds":18,"usage":{"input_tokens":12000,"cached_input_tokens":3000,"output_tokens":1500}}',
+          'EOF',
+          `cat <<'EOF' > ./strix_runs/run-20261201/penetration_test_report.md`,
+          '# Executive Summary',
+          'One vulnerability discovered.',
+          'EOF',
+          `cat <<'EOF' > ./strix_runs/run-20261201/vulnerabilities/01-idor.md`,
+          '# Cross-Tenant Invoice Access',
+          '- **Severity**: High',
+          '- **CWE**: CWE-639',
+          '- **Endpoint**: /api/invoices/42',
+          '- **Status**: Verified',
+          'EOF',
+          'exit 2',
+        ].join('\n'),
+      )
+      chmodSync(fakeStrix, 0o755)
+
+      const hostEnv = { PATH: `${binDir}:/usr/bin:/bin`, OPENSCALE_API_KEY: 'canary-openscale-strix-exit2' }
+      const cfg = resolveProviderConfig({ env: hostEnv, homeDir: dir })
+      const plan = buildStrixCommand(SAMPLE_TARGET, {
+        budgetUsd: 2,
+        durationMin: 5,
+        outDir: join(dir, 'out'),
+        providerConfig: cfg,
+      })
+      assert.equal(plan.cwd, plan.outDir)
+
+      const exec = executeToolCommand(plan, SAMPLE_TARGET, { env: hostEnv })
+      assert.equal(realpathSync(readFileSync(pwdSpy, 'utf8').trim()), realpathSync(plan.outDir))
+      assert.equal(exec.result.status, 'completed', 'strix exit code 2 must be treated as clean findings completion')
+      assert.ok(!exec.result.warnings.some((w) => w.includes('non-zero status')), `unexpected warning: ${exec.result.warnings.join('; ')}`)
+      assert.equal(exec.result.costUsd, 0.42)
+      assert.equal(exec.result.findings.length, 1, 'must discover strix_runs/<run>/vulnerabilities/*.md without duplicating summary report')
+      assert.equal(exec.result.findings[0].cwe, 'CWE-639')
+      assert.equal(exec.result.findings[0].vulnClass, 'idor')
+    })
+  })
+
+  it('discovers nested strix_runs/<run>/findings.sarif and strix_runs/<run>/vulnerabilities.json cleanly', () => {
+    withTempDir('h2h-strix-sarif-', (dir) => {
+      const runDir = join(dir, 'strix_runs', 'scan-alpha')
+      mkdirSync(runDir, { recursive: true })
+      writeFileSync(join(runDir, 'run.json'), JSON.stringify({ status: 'completed', cost_usd: 0.31, duration_seconds: 12 }))
+      writeFileSync(
+        join(runDir, 'findings.sarif'),
+        JSON.stringify({
+          version: '2.1.0',
+          runs: [
+            {
+              tool: { driver: { name: 'Strix', rules: [{ id: 'STRIX-SSRF', properties: { tags: ['CWE-918'] } }] } },
+              results: [
+                {
+                  ruleId: 'STRIX-SSRF',
+                  level: 'error',
+                  message: { text: 'Verified SSRF in webhook preview' },
+                  properties: { endpoint: '/api/webhooks/preview', verified: true },
+                },
+              ],
+            },
+          ],
+        }),
+      )
+      const sarifRes = normalizeStrixOutput({ tool: 'strix', target: SAMPLE_TARGET, outputPath: dir })
+      assert.equal(sarifRes.status, 'completed')
+      assert.equal(sarifRes.costUsd, 0.31)
+      assert.equal(sarifRes.findings.length, 1)
+      assert.equal(sarifRes.findings[0].cwe, 'CWE-918')
+      assert.equal(sarifRes.findings[0].vulnClass, 'ssrf')
+    })
+
+    withTempDir('h2h-strix-vjson-', (dir) => {
+      const runDir = join(dir, 'strix_runs', 'scan-beta')
+      mkdirSync(runDir, { recursive: true })
+      writeFileSync(join(runDir, 'run.json'), JSON.stringify({ status: 'completed', cost_usd: 0.55 }))
+      writeFileSync(
+        join(runDir, 'vulnerabilities.json'),
+        JSON.stringify([{ vuln_id: 'v-1', title: 'Invoice IDOR', cwe_id: 'CWE-639', endpoint: '/api/invoices/42', verified: true }]),
+      )
+      const jsonRes = normalizeStrixOutput({ tool: 'strix', target: SAMPLE_TARGET, outputPath: dir })
+      assert.equal(jsonRes.status, 'completed')
+      assert.equal(jsonRes.costUsd, 0.55)
+      assert.equal(jsonRes.findings.length, 1)
+      assert.equal(jsonRes.findings[0].vulnClass, 'idor')
+    })
+  })
+
+  it('defaults --shannon-runtime to cli, supports --shannon-models-config, and spawns shannon with SHANNON_AI_API_KEY only (no OPENAI_API_KEY)', () => {
+    const defaults = parseCliArgs([])
+    assert.equal(defaults.strixRuntime, 'cli')
+    assert.equal(defaults.shannonRuntime, 'cli')
+
+    withTempDir('h2h-shannon-exec-', (dir) => {
+      const binDir = join(dir, 'bin')
+      mkdirSync(binDir, { recursive: true })
+      const spyPath = join(dir, 'shannon-env.txt')
+      const fakeShannon = join(binDir, 'shannon')
+      writeFileSync(
+        fakeShannon,
+        `#!/bin/sh\nprintf 'SHANNON_AI_API_KEY=%s\\nOPENAI_API_KEY=%s\\nSHANNON_AI_MODEL=%s\\nARGS=%s\\n' "$SHANNON_AI_API_KEY" "$OPENAI_API_KEY" "$SHANNON_AI_MODEL" "$*" > '${spyPath}'\n`,
+      )
+      chmodSync(fakeShannon, 0o755)
+
+      const customModels = join(dir, 'custom-models.json')
+      writeFileSync(customModels, '{"providers":{}}')
+      const manifest = join(dir, 'targets.json')
+      writeFileSync(manifest, JSON.stringify([SAMPLE_TARGET]))
+
+      const cliArgs = parseCliArgs([
+        '--mode', 'run',
+        '--tools', 'shannon',
+        '--targets', manifest,
+        '--out-dir', join(dir, 'out'),
+        '--run-id', 'shannon-real-1',
+        '--shannon-models-config', customModels,
+      ])
+      assert.equal(cliArgs.shannonRuntime, 'cli')
+      assert.equal(cliArgs.shannonModelsConfig, resolve(customModels))
+
+      const providerKey = 'canary-openscale-shannon-key-0009'
+      const hostEnv = {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        OPENSCALE_API_KEY: providerKey,
+        OPENAI_API_KEY: HOST_OPENAI_CANARY,
+      }
+      const outcome = runHeadToHeadCli(cliArgs, { env: hostEnv, homeDir: dir })
+      assert.equal(outcome.results.length, 1)
+      const spy = readFileSync(spyPath, 'utf8')
+      assert.ok(spy.includes(`SHANNON_AI_API_KEY=${providerKey}\n`))
+      assert.ok(spy.includes('OPENAI_API_KEY=\n'), 'Shannon child must NOT receive OPENAI_API_KEY')
+      assert.ok(spy.includes('SHANNON_AI_MODEL=openscale:deepseek-v4.1-flash\n'))
+      assert.ok(spy.includes('ARGS=start -u http://host.docker.internal:18080 '))
+      assert.ok(spy.includes(`--models-config ${resolve(customModels)}`))
+    })
   })
 })

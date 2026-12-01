@@ -65,6 +65,7 @@ export interface HeadToHeadCliArgs {
   modelId?: string
   strixRuntime: ContainerOrCliRuntime
   shannonRuntime: ContainerOrCliRuntime
+  shannonModelsConfig?: string
   adjudicate: boolean
   adjudicationReports: string[]
   triageDir?: string
@@ -132,7 +133,7 @@ export function parseCliArgs(argv: readonly string[]): HeadToHeadCliArgs {
     outDir: defaultOutDir(runId),
     runId,
     strixRuntime: 'cli',
-    shannonRuntime: 'docker',
+    shannonRuntime: 'cli',
     adjudicate: false,
     adjudicationReports: [],
     allowInRepoOutDir: false,
@@ -256,6 +257,12 @@ export function parseCliArgs(argv: readonly string[]): HeadToHeadCliArgs {
         args.shannonRuntime = parseRuntime(val, '--shannon-runtime')
         break
       }
+      case '--shannon-models-config': {
+        const { val, nextIdx } = takeValue(flag, inline, i)
+        i = nextIdx
+        args.shannonModelsConfig = resolve(val)
+        break
+      }
       case '--adjudication-report': {
         const { val, nextIdx } = takeValue(flag, inline, i)
         i = nextIdx
@@ -304,7 +311,8 @@ export function formatUsage(): string {
     '  --base-url <url>                Override OpenAI-compatible API base URL',
     '  --model <id>                    DeepSeek V4.1 Flash model ID override (hard-locked)',
     '  --strix-runtime <cli|docker>    Strix invocation runtime (default: cli)',
-    '  --shannon-runtime <docker|cli>  Shannon invocation runtime (default: docker)',
+    '  --shannon-runtime <cli|docker>  Shannon invocation runtime (default: cli)',
+    '  --shannon-models-config <path>  Shannon pi models.json path (default: ~/tools/shannon/models.json for openscale/morph)',
     '  --adjudicate                    Pipe normalized findings into scripts/kovobench-adjudicate.ts',
     '  --adjudication-report <path>    Load pre-computed kovobench-adjudicate.ts report JSON (repeatable)',
     '  --triage-dir <dir>              Out-of-repo 0-day triage dir forwarded to kovobench-adjudicate.ts',
@@ -485,10 +493,13 @@ export function runHeadToHeadCli(
           durationMin: args.durationMin,
           outDir: args.outDir,
           providerConfig,
+          runId: args.runId,
           repoRoot,
+          homeDir: deps.homeDir,
           kovoDataDir: args.kovoDataDir,
           strixRuntime: args.strixRuntime,
           shannonRuntime: args.shannonRuntime,
+          shannonModelsConfig: args.shannonModelsConfig,
           dryRun: true,
         })
         plans.push(plan)
@@ -552,10 +563,13 @@ export function runHeadToHeadCli(
           durationMin: args.durationMin,
           outDir: args.outDir,
           providerConfig,
+          runId: args.runId,
           repoRoot,
+          homeDir: deps.homeDir,
           kovoDataDir: args.kovoDataDir,
           strixRuntime: args.strixRuntime,
           shannonRuntime: args.shannonRuntime,
+          shannonModelsConfig: args.shannonModelsConfig,
           dryRun: false,
         })
         plans.push(plan)

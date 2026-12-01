@@ -14,7 +14,7 @@
  *      and plans for a provider with no resolvable credential carry a `preflightError` and never spawn.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { redactSecretText } from '../../scripts/kovobench-adjudicate.ts'
@@ -74,12 +74,15 @@ export interface RunnerOptions {
   durationMin: number
   outDir: string
   providerConfig: ResolvedProviderConfig
+  runId?: string
   repoRoot?: string
+  homeDir?: string
   kovoDataDir?: string
   strixRuntime?: ContainerOrCliRuntime
   strixImage?: string
   shannonRuntime?: ContainerOrCliRuntime
   shannonImage?: string
+  shannonModelsConfig?: string
   dryRun?: boolean
 }
 
@@ -88,6 +91,8 @@ export interface CommandPlan {
   readonly targetId: string
   readonly targetUrl: string
   readonly outDir: string
+  /** Optional working directory for child spawn (e.g., `outDir` for Strix so `./strix_runs/` lands inside). */
+  readonly cwd?: string
   readonly command: string
   readonly args: readonly string[]
   /** Non-sensitive environment variables safe for dry-run logs and serialized plans. */
@@ -104,7 +109,13 @@ export interface CommandPlan {
   readonly preflightError?: string
 }
 
-export const DEFAULT_STRIX_IMAGE = 'ghcr.io/usestrix/strix:latest'
+export const KOVO_NODE_HARDENING_FLAGS = [
+  '--disable-proto=delete',
+  '--enable-experimental-regexp-engine-on-excessive-backtracks',
+  '--regexp-backtracks-before-fallback=10000',
+] as const
+
+export const DEFAULT_STRIX_IMAGE = 'ghcr.io/usestrix/strix-sandbox:1.4.2'
 export const DEFAULT_SHANNON_IMAGE = 'ghcr.io/keygraphhq/shannon:latest'
 
 const LOOPBACK_OR_PRIVATE_HOST_RE = /^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|host\.docker\.internal|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)$/i
@@ -310,6 +321,61 @@ function isLocalTargetUrl(targetUrl: string): boolean {
   }
 }
 
+/** Rewrites loopback target URLs (`127.0.0.1`, `localhost`, `[::1]`) to `host.docker.internal` for container sandboxes. */
+export function rewriteLocalTargetForContainer(targetUrl: string): string {
+  try {
+    const parsed = new URL(targetUrl)
+    const host = parsed.hostname.toLowerCase()
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '[::1]') {
+      return targetUrl
+    }
+    parsed.hostname = 'host.docker.internal'
+    const rewritten = parsed.toString()
+    if (!targetUrl.endsWith('/') && parsed.pathname === '/' && !parsed.search && !parsed.hash && rewritten.endsWith('/')) {
+      return rewritten.slice(0, -1)
+    }
+    return rewritten
+  } catch (err) {
+    void err
+    return targetUrl
+  }
+}
+
+function toShannonAiModel(provider: ModelProviderId | 'custom', modelId: string): string {
+  if (provider === 'openscale') {
+    const bare = modelId.replace(/^(?:openscale|openai)\//i, '')
+    return `openscale:${bare}`
+  }
+  if (provider === 'morph') {
+    const bare = modelId.replace(/^(?:morph|openai)\//i, '')
+    return `morph:${bare}`
+  }
+  if (provider === 'openrouter') {
+    const bare = modelId.replace(/^(?:openrouter|openai)\//i, '')
+    return `openrouter:${bare}`
+  }
+  return `openai:${modelId.replace(/^openai\//i, '')}`
+}
+
+function toShannonWorkspaceName(targetId: string, runId?: string): string {
+  const raw = runId ? `${runId}-${targetId}` : `h2h-${targetId}`
+  return raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'h2h-scan'
+}
+
+function resolveShannonModelsConfig(
+  provider: ModelProviderId | 'custom',
+  opts: Pick<RunnerOptions, 'shannonModelsConfig' | 'homeDir'>,
+): string | undefined {
+  if (opts.shannonModelsConfig && opts.shannonModelsConfig.trim().length > 0) {
+    return resolve(opts.shannonModelsConfig)
+  }
+  if (provider === 'openscale' || provider === 'morph') {
+    const defaultPath = join(opts.homeDir ?? homedir(), 'tools', 'shannon', 'models.json')
+    if (existsSync(defaultPath)) return defaultPath
+  }
+  return undefined
+}
+
 function shellQuote(arg: string): string {
   if (/^[A-Za-z0-9_./:@=+-]+$/.test(arg)) return arg
   return `'${arg.replace(/'/g, `'\\''`)}'`
@@ -337,6 +403,7 @@ export function buildKovoV9Command(target: HeadToHeadTarget, opts: RunnerOptions
   const cliScript = resolve(opts.repoRoot ?? process.cwd(), 'scripts/cli.ts')
 
   const args: string[] = [
+    ...KOVO_NODE_HARDENING_FLAGS,
     cliScript,
     'scan',
     '--origin',
@@ -392,23 +459,26 @@ export function buildKovoV9Command(target: HeadToHeadTarget, opts: RunnerOptions
 
 export function buildStrixCommand(target: HeadToHeadTarget, opts: RunnerOptions): CommandPlan {
   const lockedModel = assertDeepSeekV41FlashModel(opts.providerConfig.modelId)
-  const timeoutSec = Math.max(60, Math.round(opts.durationMin * 60))
   const outDir = resolve(opts.outDir, target.id, 'strix')
   const briefing = buildZeroHintBriefing(target)
   const runtime: ContainerOrCliRuntime = opts.strixRuntime ?? 'cli'
   const strixImage = opts.strixImage ?? DEFAULT_STRIX_IMAGE
+  const strixTargetUrl = rewriteLocalTargetForContainer(target.targetUrl)
 
   const publicEnv: Record<string, string> = {
     STRIX_LLM: opts.providerConfig.litellmModel,
+    LLM_API_BASE: opts.providerConfig.baseUrl,
     OPENAI_API_BASE: opts.providerConfig.baseUrl,
-    STRIX_MAX_BUDGET_USD: String(opts.budgetUsd),
-    STRIX_TIMEOUT_SECONDS: String(timeoutSec),
-    OPENAI_API_KEY: opts.providerConfig.secretRef.redactedSource,
+    STRIX_API_TYPE: 'chat_completions',
+    STRIX_IMAGE: strixImage,
+    STRIX_LLM_INPUT_COST_PER_MTOK: '0.15',
+    STRIX_LLM_OUTPUT_COST_PER_MTOK: '0.6',
+    STRIX_LLM_CACHED_INPUT_COST_PER_MTOK: '0.003',
   }
 
   const secretEnvRefs: Record<string, SecretRef> = {
-    OPENAI_API_KEY: opts.providerConfig.secretRef,
     LLM_API_KEY: opts.providerConfig.secretRef,
+    OPENAI_API_KEY: opts.providerConfig.secretRef,
   }
 
   let command: string
@@ -421,50 +491,54 @@ export function buildStrixCommand(target: HeadToHeadTarget, opts: RunnerOptions)
       '--rm',
       '--network',
       'host',
+      '--add-host',
+      'host.docker.internal:host-gateway',
+      '-w',
+      '/output',
       '-e',
       'STRIX_LLM',
       '-e',
+      'LLM_API_BASE',
+      '-e',
       'OPENAI_API_BASE',
       '-e',
-      'OPENAI_API_KEY',
+      'STRIX_API_TYPE',
+      '-e',
+      'STRIX_IMAGE',
+      '-e',
+      'STRIX_LLM_INPUT_COST_PER_MTOK',
+      '-e',
+      'STRIX_LLM_OUTPUT_COST_PER_MTOK',
+      '-e',
+      'STRIX_LLM_CACHED_INPUT_COST_PER_MTOK',
       '-e',
       'LLM_API_KEY',
       '-e',
-      'STRIX_MAX_BUDGET_USD',
-      '-e',
-      'STRIX_TIMEOUT_SECONDS',
+      'OPENAI_API_KEY',
       ...(target.repoPath ? ['-v', `${resolve(target.repoPath)}:/workspace:ro`] : []),
       '-v',
       `${outDir}:/output`,
       strixImage,
       '--target',
-      target.targetUrl,
-      ...(target.repoPath ? ['--source', '/workspace'] : []),
-      '--output',
-      '/output',
+      strixTargetUrl,
+      ...(target.repoPath ? ['--target', '/workspace'] : []),
+      '--non-interactive',
       '--max-budget',
       String(opts.budgetUsd),
-      '--timeout',
-      String(timeoutSec),
       '--instruction',
       briefing,
-      '--non-interactive',
     ]
   } else {
     command = 'strix'
     args = [
       '--target',
-      target.targetUrl,
-      ...(target.repoPath ? ['--source', resolve(target.repoPath)] : []),
-      '--output',
-      outDir,
+      strixTargetUrl,
+      ...(target.repoPath ? ['--target', resolve(target.repoPath)] : []),
+      '--non-interactive',
       '--max-budget',
       String(opts.budgetUsd),
-      '--timeout',
-      String(timeoutSec),
       '--instruction',
       briefing,
-      '--non-interactive',
     ]
   }
 
@@ -473,6 +547,7 @@ export function buildStrixCommand(target: HeadToHeadTarget, opts: RunnerOptions)
     targetId: target.id,
     targetUrl: target.targetUrl,
     outDir,
+    cwd: outDir,
     command,
     args,
     publicEnv,
@@ -491,8 +566,13 @@ export function buildShannonCommand(target: HeadToHeadTarget, opts: RunnerOption
   const lockedModel = assertDeepSeekV41FlashModel(opts.providerConfig.modelId)
   const outDir = resolve(opts.outDir, target.id, 'shannon')
   const briefing = buildZeroHintBriefing(target)
-  const runtime: ContainerOrCliRuntime = opts.shannonRuntime ?? 'docker'
+  const runtime: ContainerOrCliRuntime = opts.shannonRuntime ?? 'cli'
   const shannonImage = opts.shannonImage ?? DEFAULT_SHANNON_IMAGE
+  const shannonTargetUrl = rewriteLocalTargetForContainer(target.targetUrl)
+  const shannonAiModel = toShannonAiModel(opts.providerConfig.provider, lockedModel)
+  const workspace = toShannonWorkspaceName(target.id, opts.runId)
+  const modelsConfigPath = resolveShannonModelsConfig(opts.providerConfig.provider, opts)
+  const timeoutHours = Math.min(12, Math.max(1, Math.ceil(opts.durationMin / 60)))
 
   const repoPathError = target.repoPath
     ? undefined
@@ -500,17 +580,14 @@ export function buildShannonCommand(target: HeadToHeadTarget, opts: RunnerOption
   const resolvedRepo = target.repoPath ? resolve(target.repoPath) : '<missing-repo-path>'
 
   const publicEnv: Record<string, string> = {
-    OPENAI_API_BASE: opts.providerConfig.baseUrl,
-    OPENAI_MODEL: lockedModel,
-    SHANNON_MODEL: lockedModel,
-    SHANNON_MAX_BUDGET_USD: String(opts.budgetUsd),
-    SHANNON_TIMEOUT_MINUTES: String(opts.durationMin),
-    OPENAI_API_KEY: opts.providerConfig.secretRef.redactedSource,
+    SHANNON_AI_MODEL: shannonAiModel,
+    SHANNON_AI_BASE_URL: opts.providerConfig.baseUrl,
+    SHANNON_AGENT_TIMEOUT_HOURS: String(timeoutHours),
   }
 
+  // Shannon's preflight rejects conflicting provider credentials (e.g. OPENAI_API_KEY alongside SHANNON_AI_API_KEY).
   const secretEnvRefs: Record<string, SecretRef> = {
-    OPENAI_API_KEY: opts.providerConfig.secretRef,
-    SHANNON_API_KEY: opts.providerConfig.secretRef,
+    SHANNON_AI_API_KEY: opts.providerConfig.secretRef,
   }
 
   let command: string
@@ -523,57 +600,48 @@ export function buildShannonCommand(target: HeadToHeadTarget, opts: RunnerOption
       '--rm',
       '--network',
       'host',
+      '--add-host',
+      'host.docker.internal:host-gateway',
       '-e',
-      'OPENAI_API_BASE',
+      'SHANNON_AI_MODEL',
       '-e',
-      'OPENAI_MODEL',
+      'SHANNON_AI_BASE_URL',
       '-e',
-      'SHANNON_MODEL',
+      'SHANNON_AGENT_TIMEOUT_HOURS',
       '-e',
-      'OPENAI_API_KEY',
-      '-e',
-      'SHANNON_API_KEY',
-      '-e',
-      'SHANNON_MAX_BUDGET_USD',
-      '-e',
-      'SHANNON_TIMEOUT_MINUTES',
+      'SHANNON_AI_API_KEY',
       '-v',
       `${resolvedRepo}:/workspace:ro`,
       '-v',
       `${outDir}:/output`,
+      ...(modelsConfigPath ? ['-v', `${modelsConfigPath}:/models.json:ro`] : []),
       shannonImage,
-      '--repo',
+      'start',
+      '-u',
+      shannonTargetUrl,
+      '-r',
       '/workspace',
-      '--url',
-      target.targetUrl,
-      '--output',
+      '-o',
       '/output',
-      '--sarif',
-      '/output/shannon.sarif.json',
-      '--budget-usd',
-      String(opts.budgetUsd),
-      '--duration-min',
-      String(opts.durationMin),
-      '--briefing',
-      briefing,
+      '-w',
+      workspace,
+      '--follow',
+      ...(modelsConfigPath ? ['--models-config', '/models.json'] : []),
     ]
   } else {
     command = 'shannon'
     args = [
-      '--repo',
+      'start',
+      '-u',
+      shannonTargetUrl,
+      '-r',
       resolvedRepo,
-      '--url',
-      target.targetUrl,
-      '--output',
+      '-o',
       outDir,
-      '--sarif',
-      join(outDir, 'shannon.sarif.json'),
-      '--budget-usd',
-      String(opts.budgetUsd),
-      '--duration-min',
-      String(opts.durationMin),
-      '--briefing',
-      briefing,
+      '-w',
+      workspace,
+      '--follow',
+      ...(modelsConfigPath ? ['--models-config', modelsConfigPath] : []),
     ]
   }
 
@@ -619,6 +687,7 @@ export function sanitizeCommandPlanForLog(plan: CommandPlan): Record<string, unk
     targetId: plan.targetId,
     targetUrl: plan.targetUrl,
     outDir: plan.outDir,
+    ...(plan.cwd ? { cwd: plan.cwd } : {}),
     command: plan.command,
     args: plan.args.map((a) => redactSecretText(a)),
     publicEnv: plan.publicEnv,
@@ -713,9 +782,13 @@ export function executeToolCommand(
     { mode: 0o600 },
   )
 
-  const timeoutMs = Math.max(60_000, Math.round(plan.durationMin * 60_000) + 60_000)
+  const timeoutMs =
+    plan.tool === 'kovo-v9'
+      ? Math.max(60_000, Math.round(plan.durationMin * 60_000) + 60_000)
+      : Math.max(60_000, Math.round(plan.durationMin * 60_000))
   const t0 = Date.now()
   const proc = spawnSync(plan.command, [...plan.args], {
+    ...(plan.cwd ? { cwd: plan.cwd } : {}),
     env: runtimeEnv,
     encoding: 'utf8',
     timeout: timeoutMs,
@@ -740,9 +813,9 @@ export function executeToolCommand(
     statusOverride = 'failed'
     errorMsg = redactSecretText(`spawn error: ${proc.error.message}`)
   } else if (proc.status !== 0) {
-    // Kovo CLI uses exit code 2 to signal confirmed findings >= --fail-on threshold.
-    const kovoFindingsExit = plan.tool === 'kovo-v9' && proc.status === 2
-    if (!kovoFindingsExit) {
+    // Both Kovo CLI and Strix CLI use exit code 2 to signal confirmed findings discovered.
+    const cleanFindingsExit = (plan.tool === 'kovo-v9' || plan.tool === 'strix') && proc.status === 2
+    if (!cleanFindingsExit) {
       statusOverride = 'partial'
       warnings.push(`process exited with non-zero status ${proc.status}`)
     }
