@@ -46,6 +46,7 @@ export function isSingleRouteHrcStub(step: { title?: string | null }): boolean {
 /** True when a chain step is a revoked/stale-credential hypothesis (excluding minted-capability escalations). */
 export function isRevokedStaleStep(step: { title?: string | null; hypothesis?: string | null; skills?: readonly string[] }): boolean {
   if (step.skills?.includes('minted-capability-escalation')) return false
+  if (/\[(?:gb_archetype|cap_fanout):/.test(`${step.title ?? ''} ${step.hypothesis ?? ''}`)) return false
   return REVOKED_STALE_HYPOTHESIS_RE.test(stripModeADirective(`${step.title ?? ''} ${step.hypothesis ?? ''}`))
 }
 

@@ -3,7 +3,8 @@
  *
  * 1. Dual-terminal capability fan-out: when a session / scoped-token capability is recorded in the
  *    CapabilityLedger, plan verification of its authorization boundary on BOTH privileged
- *    state-mutation terminals and read/export terminals of the matching origin, interleaved so a
+ *    state-mutation terminals and read/export terminals (preferring domain API origins over IdP/auth
+ *    origins, OpenAPI-backed or live routes only, one step per route run-wide), interleaved so a
  *    bounded slot budget never collapses onto a single terminal family.
  * 2. Route-shape archetype hypotheses: SSE/event-stream, OAuth/OIDC/SSO redirect, numeric/ledger
  *    state-transition, and search/facet routes are recognized purely from generic HTTP methods,
@@ -35,6 +36,19 @@ export interface GreyBoxFanoutProposal {
   archetype?: GreyBoxRouteArchetype
 }
 
+/**
+ * Declared operation enriched with optional route provenance. Bare `WorldGraphDeclaredOperation`
+ * inputs (no provenance supplied) stay eligible; enriched inputs must be OpenAPI-backed or have a
+ * recorded live (non-404) response before they seed fan-out / archetype verification steps.
+ */
+export interface FanoutDeclaredOperation extends WorldGraphDeclaredOperation {
+  specBacked?: boolean
+  /** Endpoint discovery source (`openapi` / `graphql` / `spa_crawl` / `js_ast` / `repo_ast` / `surface_probe`). */
+  discoverySource?: string
+  /** HTTP statuses recorded for this (origin, method, pathTemplate). */
+  observedStatuses?: readonly number[]
+}
+
 export interface FanoutCapabilityInput {
   capId: string
   kind: string
@@ -58,20 +72,26 @@ const READS = new Set(['GET', 'HEAD'])
 const FANOUT_CAPABILITY_KINDS = new Set(['identity_session', 'scoped_token', 'signing_material'])
 const INACTIVE_CAPABILITY_STATES = new Set(['revoked', 'expired', 'demoted'])
 /** Per-run idempotent budgets + dispatch priorities (deduped against ALL existing steps via hypothesis tags). */
-export const MAX_GREYBOX_ARCHETYPE_STEPS_PER_RUN = 6
-export const MAX_GREYBOX_CAPABILITY_FANOUT_STEPS_PER_RUN = 8
-export const GREYBOX_ARCHETYPE_PRIORITY = 92
-export const GREYBOX_CAPABILITY_FANOUT_PRIORITY = 94
+export const MAX_GREYBOX_ARCHETYPE_STEPS_PER_RUN = 4
+export const MAX_GREYBOX_CAPABILITY_FANOUT_STEPS_PER_RUN = 4
+export const GREYBOX_ARCHETYPE_PRIORITY = 86
+export const GREYBOX_CAPABILITY_FANOUT_PRIORITY = 88
 const ARCHETYPE_TAG = '[gb_archetype:', FANOUT_TAG = '[cap_fanout:'
-const PRIVILEGED_MUTATION_RE = /\/(?:billing|payouts?|payments?|users?|members?|roles?|permissions?|deploy(?:ments?)?|releases?|settings?|config(?:uration)?|keys?|tokens?|credentials?|webhooks?|approv(?:e|als?)|admin|plans?|subscriptions?|policies?|secrets?)(?:\/|$)/i
-const READ_EXPORT_RE = /\/(?:data|exports?|reports?|secrets?|invoices?|profiles?|audits?|audit[-_]?logs?|downloads?|archives?|records?|statements?|backups?|snapshots?|vaults?)(?:\/|$)/i
+/** Auth / session / discovery / health infrastructure: never a capability fan-out terminal. */
+const AUTH_INFRA_PATH_RE = /\/(?:auth|token|tokens|oauth2?|oidc|login|logout|sign[-_]?(?:in|out|up)|register|sessions?|refresh|authorize|authorization|callback|sso|mfa|2fa|password|healthz?|readyz?|livez?|\.well-known|jwks)(?:\/|$)/i
+const PRIVILEGED_MUTATION_RE = /\/(?:billing|payouts?|payments?|users?|members?|roles?|permissions?|deploy(?:ments?)?|releases?|settings?|config(?:uration)?|keys?|credentials?|webhooks?|approv(?:e|als?)|admin|plans?|subscriptions?|policies?|secrets?|orders?|transfers?|automations?|workflows?|runners?)(?:\/|$)/i
+const READ_EXPORT_RE = /\/(?:data|exports?|reports?|secrets?|invoices?|profiles?|audits?|audit[-_]?logs?|downloads?|archives?|records?|statements?|backups?|snapshots?|vaults?|documents?|docs?|files?|contents?|artifacts?)(?:\/|$)/i
+/** Concrete resource-export terminals ranked strictly above generic audit-log reads. */
+const CONCRETE_EXPORT_RE = /\/(?:exports?|downloads?|secrets?|vaults?|documents?|docs?|files?|contents?|artifacts?|invoices?|archives?|backups?|snapshots?|reports?)(?:\/|$)/i
+const GENERIC_AUDIT_RE = /\/(?:audits?|audit[-_]?logs?)(?:\/|$)/i
+const IDP_HOST_RE = /^(?:id|idp|auth|oauth|sso|login|accounts?)(?:[.-]|$)/i
 const EVENT_STREAM_PATH_RE = /\/(?:events?|streams?|sse|subscribe|subscriptions?\/stream|notifications\/stream)(?:\/|$)/i
 const AUTH_REDIRECT_PATH_RE = /\/(?:authorize|authorization|oauth2?|oidc|openid|sso|login|signin|sign[-_]in|callback)(?:\/|$)/i
 const REDIRECT_PARAM_RE = /^(?:next|redirect(?:_?uri|_?url|_?to)?|return(?:_?to|_?url)?|continue|callback(?:_?url)?|dest(?:ination)?|target(?:_?url)?)$/i
 const STATE_TRANSITION_RE = /(?:balances?|transfers?|credits?|quotas?|orders?|refunds?|redeem|redemptions?|payouts?|vouchers?|coupons?|limits?|wallets?|ledgers?|points|amount|quantity|qty)/i
 const STATE_TRANSITION_PATH_RE = /\/(?:billing|invoices?|subscriptions?|automations?|deploy(?:ments?)?|approv(?:e|als?)|workflows?|releases?|transitions?|state|status|withdraw(?:als?)?)(?:\/|$)/i
 const STATE_TRANSITION_KEY_RE = /^(?:status|state|stage|phase)$/i
-const AUTH_FLOW_PATH_RE = /\/(?:login|logout|sign[-_]?(?:in|out|up)|register|oauth2?|oidc|token|sessions?|authorize|authorization|callback|sso|password|mfa|2fa)(?:\/|$)/i
+const AUTH_FLOW_PATH_RE = /\/(?:login|logout|sign[-_]?(?:in|out|up)|register|oauth2?|oidc|token|sessions?|authorize|authorization|callback|sso|password|mfa|2fa|invites?)(?:\/|$)/i
 const SEARCH_PATH_RE = /\/(?:search|query|facets?|autocomplete|suggest(?:ions)?|filters?)(?:\/|$)/i
 const SEARCH_PARAM_RE = /^(?:q|query|search|term|keyword|facets?|filters?)$/i
 const MAX_ARCHETYPE_TARGETS = 3
@@ -83,34 +103,95 @@ const opAuth = (op: WorldGraphDeclaredOperation) => op.authScheme ?? op.authRequ
 const boundOp = (op: WorldGraphDeclaredOperation) =>
   formatBoundRoute({ origin: op.origin, method: op.method, pathTemplate: op.operationName ? `${op.pathTemplate}#${op.operationName}` : op.pathTemplate, authScheme: opAuth(op) })
 const hostOf = (origin: string): string => { try { return new URL(origin).host } catch { return origin } }
+const originOf = (op: Pick<WorldGraphDeclaredOperation, 'origin'>) => canonicalOrigin(op.origin) || op.origin
+const isSpecBacked = (op: FanoutDeclaredOperation) => op.specBacked === true || op.discoverySource === 'openapi'
+const isLiveObserved = (op: FanoutDeclaredOperation) => (op.observedStatuses ?? []).some(s => s > 0 && s !== 404)
+/** 2 = spec-backed AND live, 1 = spec-backed OR live, 0 = unannotated. */
+const authorityRank = (op: FanoutDeclaredOperation) => Number(isSpecBacked(op)) + Number(isLiveObserved(op))
+/** `METHOD https://origin/path` references rendered into step titles / hypotheses (bound routes). */
+const BOUND_ROUTE_REF_RE = /\b(GET|HEAD|POST|PUT|PATCH|DELETE)\s+(https?:\/\/[^\s/]+)(\/[^\s,;)\]'"`]*)/g
+function boundRouteKeys(text: string): string[] {
+  return [...text.matchAll(BOUND_ROUTE_REF_RE)].map(m => `${canonicalOrigin(m[2]!) || m[2]!}|${m[1]!.toUpperCase()}|${normalizeRouteTemplate(m[3]!)}`)
+}
 
-/** Terminal family of a declared operation (`null` for neither privileged mutation nor read/export). */
+/** Terminal family of a declared operation (`null` for auth infrastructure or neither privileged mutation nor read/export). */
 export function classifyTerminalFamily(op: Pick<WorldGraphDeclaredOperation, 'method' | 'pathTemplate'>): GreyBoxTerminalFamily | null {
   const method = op.method.toUpperCase(), path = normalizeRouteTemplate(op.pathTemplate)
+  if (AUTH_INFRA_PATH_RE.test(path)) return null
   if (MUTATING.has(method) && PRIVILEGED_MUTATION_RE.test(path)) return 'mutation'
   if (READS.has(method) && READ_EXPORT_RE.test(path)) return 'read_export'
   return null
 }
 
 /**
- * Interleaved mutation / read-export terminal selection on the capability's origin (falling back to
- * other origins only when the matching origin lacks a family). Both families are represented
- * whenever both exist and `limit >= 2`.
+ * Route provenance gate: 404-only routes are never authoritative; OpenAPI-backed or live (non-404)
+ * routes are; routes carrying non-OpenAPI provenance without a live response (unconfirmed probe /
+ * crawl guesses) are not. Bare operations without provenance metadata stay eligible.
  */
-export function selectDualTerminalFanout(
-  ops: readonly WorldGraphDeclaredOperation[],
+export function isAuthoritativeFanoutOrArchetypeOp(op: FanoutDeclaredOperation): boolean {
+  const statuses = op.observedStatuses ?? []
+  const live = isLiveObserved(op)
+  if (statuses.length > 0 && !live) return false
+  if (isSpecBacked(op) || live) return true
+  return op.specBacked !== false && op.discoverySource === undefined
+}
+
+/**
+ * Identity-provider / auth-only origin: IdP-style hostname, or an origin exposing only auth
+ * infrastructure / redirect routes (zero domain mutation terminals) while another origin has some.
+ */
+export function isIdpOrAuthOrigin(origin: string, allOps: readonly WorldGraphDeclaredOperation[]): boolean {
+  const canon = canonicalOrigin(origin) || origin
+  let host = ''
+  try { host = new URL(canon).hostname } catch { host = '' }
+  if (IDP_HOST_RE.test(host)) return true
+  const own = allOps.filter(op => originOf(op) === canon)
+  if (own.some(op => classifyTerminalFamily(op) === 'mutation')) return false
+  if (!own.some(op => AUTH_INFRA_PATH_RE.test(normalizeRouteTemplate(op.pathTemplate)) || classifyRouteArchetypes(op).includes('auth_redirect'))) return false
+  return allOps.some(op => originOf(op) !== canon && classifyTerminalFamily(op) === 'mutation')
+}
+
+/** 0 = concrete resource export, 1 = other read/export, 2 = generic audit-log read (fallback only). */
+const readExportRank = (op: WorldGraphDeclaredOperation) => {
+  const path = normalizeRouteTemplate(op.pathTemplate)
+  return CONCRETE_EXPORT_RE.test(path) ? 0 : GENERIC_AUDIT_RE.test(path) ? 2 : 1
+}
+
+/**
+ * Interleaved mutation / read-export terminal selection across ALL authoritative origins. A
+ * capability minted on a domain origin prefers that origin; one minted on an IdP / auth origin
+ * prefers non-IdP domain API / edge / worker origins (never locked to the minting origin). Generic
+ * audit-log reads are only a fallback when no concrete resource-export terminal remains. Both
+ * families are represented whenever both exist and `limit >= 2`.
+ */
+export function selectDualTerminalFanout<T extends FanoutDeclaredOperation>(
+  ops: readonly T[],
   input: { origin: string; limit?: number; excludeKeys?: ReadonlySet<string> },
-): WorldGraphDeclaredOperation[] {
+): T[] {
   const limit = Math.max(0, Math.floor(input.limit ?? 4))
   const targetOrigin = canonicalOrigin(input.origin) || input.origin
+  const authoritative = ops.filter(isAuthoritativeFanoutOrArchetypeOp)
+  const idpMemo = new Map<string, boolean>()
+  const isIdp = (origin: string) => {
+    if (!idpMemo.has(origin)) idpMemo.set(origin, isIdpOrAuthOrigin(origin, authoritative))
+    return idpMemo.get(origin)!
+  }
+  const targetIsIdp = isIdp(targetOrigin)
+  const originRank = (op: T) => {
+    const origin = originOf(op)
+    if (!targetIsIdp && origin === targetOrigin) return 0
+    return isIdp(origin) ? 2 : 1
+  }
   const pick = (family: GreyBoxTerminalFamily) => {
-    const eligible = ops.filter(op => classifyTerminalFamily(op) === family && !input.excludeKeys?.has(opKey(op)))
-    const sameOrigin = eligible.filter(op => (canonicalOrigin(op.origin) || op.origin) === targetOrigin)
-    const pool = sameOrigin.length ? sameOrigin : eligible
-    return [...pool].sort((a, b) => Number((canonicalOrigin(b.origin) || b.origin) === targetOrigin) - Number((canonicalOrigin(a.origin) || a.origin) === targetOrigin) || a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method))
+    let eligible = authoritative.filter(op => classifyTerminalFamily(op) === family && !input.excludeKeys?.has(opKey(op)))
+    if (family === 'read_export' && eligible.some(op => readExportRank(op) < 2)) eligible = eligible.filter(op => readExportRank(op) < 2)
+    return eligible.sort((a, b) => originRank(a) - originRank(b)
+      || (family === 'read_export' ? readExportRank(a) - readExportRank(b) : 0)
+      || authorityRank(b) - authorityRank(a)
+      || a.pathTemplate.localeCompare(b.pathTemplate) || a.method.localeCompare(b.method) || originOf(a).localeCompare(originOf(b)))
   }
   const mutation = pick('mutation'), reads = pick('read_export')
-  const out: WorldGraphDeclaredOperation[] = []
+  const out: T[] = []
   for (let i = 0; out.length < limit && (i < mutation.length || i < reads.length); i += 1) {
     if (i < mutation.length) out.push(mutation[i]!)
     if (out.length < limit && i < reads.length) out.push(reads[i]!)
@@ -166,12 +247,36 @@ function classifyFanoutPersona(p: FanoutPersonaInput) {
   })
 }
 
+type FanoutPersonaClass = ReturnType<typeof classifyFanoutPersona>
+const personaText = (p: FanoutPersonaInput) => `${p.handle} ${p.roleLabel ?? ''}`
+const MULTI_TENANT_PERSONA_RE = /(?:^|[^a-z0-9])(?:dual|multi[_-]?(?:tenant|org|workspace|account)|cross[_-]?(?:tenant|org|workspace|account)|shared[_-]?(?:tenant|org)|both[_-]?(?:tenants?|orgs?))(?:[^a-z0-9]|$)/i
+const PRIVILEGED_OR_REVOKED_PERSONA_RE = /(?:^|[^a-z0-9])(?:owner|admin|superadmin|root|bot|service|svc|system|revoked|stale|expired|demoted|disabled|suspended)(?:[^a-z0-9]|$)/i
+const SECONDARY_HANDLE_SUFFIX_RE = /(?:^|[_-])(?:b|2|secondary|peer|victim|other)$/i
+const SECONDARY_TENANT_PERSONA_RE = /(?:^|[^a-z0-9])(?:tenant[_-]?b|org[_-]?b|secondary[_-]?tenant|peer[_-]?tenant|victim)(?:[^a-z0-9]|$)/i
+
+/** Multi-tenant / dual-membership persona (structured metadata OR handle/role vocabulary when metadata is sparse). */
+function isMultiTenantOrDualPersona(p: FanoutPersonaInput, cls: FanoutPersonaClass): boolean {
+  return cls.multiTenant || cls.tenants.length > 1 || MULTI_TENANT_PERSONA_RE.test(personaText(p))
+}
+
+/** Elevated, automation/service, or revoked/stale persona — never a search-discovery attacker. */
+function isPrivilegedOrRevokedSearchPersona(p: FanoutPersonaInput, cls: FanoutPersonaClass): boolean {
+  return cls.elevated || cls.revokedStale || cls.privilege !== 'low' || PRIVILEGED_OR_REVOKED_PERSONA_RE.test(`${personaText(p)} ${p.privilege ?? ''}`)
+}
+
+/** Secondary / peer / victim-tenant persona (foreign structured tenant, or secondary handle/role vocabulary). */
+function isSecondaryTenantPersona(p: FanoutPersonaInput, cls: FanoutPersonaClass, primaryTenants: readonly string[]): boolean {
+  return (primaryTenants.length > 0 && cls.tenants.some(t => !primaryTenants.includes(t)))
+    || SECONDARY_HANDLE_SUFFIX_RE.test(p.handle) || SECONDARY_TENANT_PERSONA_RE.test(personaText(p))
+}
+
+/** Primary single-tenant low-privilege persona (config order; explicit single tenant preferred; secondary-tenant handles only as a last resort). */
 function pickSingleTenantLowPrivPersona(personas: readonly FanoutPersonaInput[]): string | undefined {
-  const classified = personas.map(p => ({ p, cls: classifyFanoutPersona(p) }))
-  const eligible = classified.filter(x => x.cls.privilege === 'low' && !x.cls.multiTenant && !x.cls.revokedStale && x.cls.tenants.length <= 1)
-  if (!eligible.length) return undefined
-  const withTenant = eligible.find(x => x.cls.tenants.length === 1)
-  return (withTenant ?? eligible[0])!.p.handle
+  const eligible = personas.map(p => ({ p, cls: classifyFanoutPersona(p) }))
+    .filter(x => !isPrivilegedOrRevokedSearchPersona(x.p, x.cls) && !isMultiTenantOrDualPersona(x.p, x.cls))
+  const primaries = eligible.filter(x => !isSecondaryTenantPersona(x.p, x.cls, []))
+  const pool = primaries.length ? primaries : eligible
+  return (pool.find(x => x.cls.tenants.length === 1) ?? pool[0])?.p.handle
 }
 
 function pickRevokedStalePersona(personas: readonly FanoutPersonaInput[]): string | undefined {
@@ -183,12 +288,13 @@ function pickRevokedStalePersona(personas: readonly FanoutPersonaInput[]): strin
 
 /**
  * Dual-terminal capability fan-out proposals for recorded session / scoped-token capabilities.
- * Interleaves privileged state-mutation and read/export proposals on the capability's matching
- * origin so bounded slot budgets always cover both terminal families when both exist.
+ * Interleaves privileged state-mutation and read/export proposals so bounded slot budgets always
+ * cover both terminal families when both exist. Every `(origin, method, pathTemplate)` is claimed by
+ * at most ONE fan-out step run-wide (across capabilities and across ticks via existing steps).
  */
 export function buildCapabilityDualTerminalFanoutProposals(input: {
   capabilities: readonly FanoutCapabilityInput[]
-  declaredOperations: readonly WorldGraphDeclaredOperation[]
+  declaredOperations: readonly FanoutDeclaredOperation[]
   approvedOrigins?: readonly string[]
   existingSteps?: readonly { title: string; hypothesis: string }[]
   confirmedKeys?: ReadonlySet<string>
@@ -198,6 +304,12 @@ export function buildCapabilityDualTerminalFanoutProposals(input: {
   if (maxSteps === 0 || !input.capabilities.length || !input.declaredOperations.length) return []
   const approvedSet = input.approvedOrigins?.length ? new Set(input.approvedOrigins.map(o => canonicalOrigin(o) || o)) : null
   const existingBlob = (input.existingSteps ?? []).map(s => `${s.title} ${s.hypothesis}`).join('\n')
+  const claimedRouteKeys = new Set<string>(input.confirmedKeys ?? [])
+  for (const step of input.existingSteps ?? []) {
+    const text = `${step.title} ${step.hypothesis}`
+    if (text.includes(FANOUT_TAG)) for (const key of boundRouteKeys(text)) claimedRouteKeys.add(key)
+  }
+  const claim = (ops: readonly FanoutDeclaredOperation[]) => { for (const op of ops) claimedRouteKeys.add(opKey(op)) }
   const eligibleCaps = input.capabilities.filter(c =>
     FANOUT_CAPABILITY_KINDS.has(c.kind)
     && !INACTIVE_CAPABILITY_STATES.has(c.temporalState ?? 'active')
@@ -205,10 +317,13 @@ export function buildCapabilityDualTerminalFanoutProposals(input: {
     && c.provenance !== 'attacker_seed'
     && (!approvedSet || approvedSet.has(canonicalOrigin(c.serviceOrigin) || c.serviceOrigin)),
   )
+  const declared = approvedSet ? input.declaredOperations.filter(op => approvedSet.has(originOf(op))) : input.declaredOperations
   const seenOriginKind = new Set<string>()
   const mutationQueue: GreyBoxFanoutProposal[] = []
   const readQueue: GreyBoxFanoutProposal[] = []
   const combinedFallback: GreyBoxFanoutProposal[] = []
+  const skills = ['multihop-chains', 'chain-primitives', 'access-control-bola-bfla', 'false-positive-elimination']
+  const originsFor = (ops: readonly FanoutDeclaredOperation[], mintOrigin: string) => [...new Set([...ops.map(originOf), mintOrigin])]
 
   for (const cap of eligibleCaps) {
     const origin = canonicalOrigin(cap.serviceOrigin) || cap.serviceOrigin
@@ -216,19 +331,19 @@ export function buildCapabilityDualTerminalFanoutProposals(input: {
     const dedupeKey = `${origin}|${cap.kind}|${cap.capId}`
     if (seenOriginKind.has(dedupeKey)) continue
     seenOriginKind.add(dedupeKey)
-    const selected = selectDualTerminalFanout(input.declaredOperations, { origin, limit: MAX_FANOUT_TERMINALS_PER_FAMILY * 2, excludeKeys: input.confirmedKeys })
+    const selected = selectDualTerminalFanout(declared, { origin, limit: MAX_FANOUT_TERMINALS_PER_FAMILY * 2, excludeKeys: claimedRouteKeys })
     const mutOps = selected.filter(op => classifyTerminalFamily(op) === 'mutation').slice(0, MAX_FANOUT_TERMINALS_PER_FAMILY)
     const readOps = selected.filter(op => classifyTerminalFamily(op) === 'read_export').slice(0, MAX_FANOUT_TERMINALS_PER_FAMILY)
     if (!mutOps.length && !readOps.length) continue
     if (maxSteps === 1 && mutOps.length && readOps.length) {
       const tag = `[cap_fanout:${cap.capId}:dual]`
       if (!existingBlob.includes(tag)) {
-        const origins = [...new Set([origin, ...mutOps.map(o => o.origin), ...readOps.map(o => o.origin)])]
+        claim([...mutOps, ...readOps])
         combinedFallback.push({
-          tag, terminalFamily: 'dual', category: 'broken-access-control', priority: GREYBOX_CAPABILITY_FANOUT_PRIORITY, origins,
-          skills: ['multihop-chains', 'chain-primitives', 'access-control-bola-bfla', 'false-positive-elimination'],
-          title: `Capability dual-terminal fan-out (${cap.kind}) · ${hostOf(origin)} · mutation + read/export`.slice(0, 200),
-          hypothesis: `${tag} ${STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE} Present recorded ${cap.kind} capability (${cap.capId}) on ${origin} across BOTH privileged state-mutation routes (${mutOps.slice(0, 2).map(boundOp).join(', ')}) AND read/export routes (${readOps.slice(0, 2).map(boundOp).join(', ')}). Verify each terminal's authorization boundary with a pre-chain control vs. capability-bearing variant.`.slice(0, 1200),
+          tag, terminalFamily: 'dual', category: 'broken-access-control', priority: GREYBOX_CAPABILITY_FANOUT_PRIORITY,
+          origins: originsFor([...mutOps, ...readOps], origin), skills: [...skills],
+          title: `Capability dual-terminal fan-out (${cap.kind}) · ${hostOf(mutOps[0]!.origin)} · mutation + read/export`.slice(0, 200),
+          hypothesis: `${tag} ${STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE} Present recorded ${cap.kind} capability (${cap.capId}, minted on ${origin}) across BOTH privileged state-mutation routes (${mutOps.slice(0, 2).map(boundOp).join(', ')}) AND read/export routes (${readOps.slice(0, 2).map(boundOp).join(', ')}). Verify each terminal's authorization boundary with a pre-chain control vs. capability-bearing variant.`.slice(0, 1200),
         })
       }
       continue
@@ -236,24 +351,24 @@ export function buildCapabilityDualTerminalFanoutProposals(input: {
     if (mutOps.length) {
       const tag = `[cap_fanout:${cap.capId}:mutation]`
       if (!existingBlob.includes(tag)) {
-        const origins = [...new Set([origin, ...mutOps.map(o => o.origin)])]
+        claim(mutOps)
         mutationQueue.push({
-          tag, terminalFamily: 'mutation', category: 'broken-access-control', priority: GREYBOX_CAPABILITY_FANOUT_PRIORITY, origins,
-          skills: ['multihop-chains', 'chain-primitives', 'access-control-bola-bfla', 'false-positive-elimination'],
-          title: `Capability fan-out (state-mutation) · ${hostOf(origin)} · ${mutOps[0]!.method} ${mutOps[0]!.pathTemplate}`.slice(0, 200),
-          hypothesis: `${tag} ${STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE} Fan out recorded ${cap.kind} capability (${cap.capId}) onto privileged state-mutation terminal(s) on ${origin}: ${mutOps.map(boundOp).join(', ')}. Compare an unprivileged/pre-chain control against a benign reversible capability-bearing mutation and confirm whether scope/role checks hold.`.slice(0, 1200),
+          tag, terminalFamily: 'mutation', category: 'broken-access-control', priority: GREYBOX_CAPABILITY_FANOUT_PRIORITY,
+          origins: originsFor(mutOps, origin), skills: [...skills],
+          title: `Capability fan-out (state-mutation) · ${hostOf(mutOps[0]!.origin)} · ${mutOps[0]!.method} ${mutOps[0]!.pathTemplate}`.slice(0, 200),
+          hypothesis: `${tag} ${STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE} Fan out recorded ${cap.kind} capability (${cap.capId}, minted on ${origin}) onto privileged state-mutation terminal(s): ${mutOps.map(boundOp).join(', ')}. Compare an unprivileged/pre-chain control against a benign reversible capability-bearing mutation and confirm whether scope/role checks hold.`.slice(0, 1200),
         })
       }
     }
     if (readOps.length) {
       const tag = `[cap_fanout:${cap.capId}:read_export]`
       if (!existingBlob.includes(tag)) {
-        const origins = [...new Set([origin, ...readOps.map(o => o.origin)])]
+        claim(readOps)
         readQueue.push({
-          tag, terminalFamily: 'read_export', category: 'broken-access-control', priority: GREYBOX_CAPABILITY_FANOUT_PRIORITY, origins,
-          skills: ['multihop-chains', 'chain-primitives', 'access-control-bola-bfla', 'false-positive-elimination'],
-          title: `Capability fan-out (read/export) · ${hostOf(origin)} · ${readOps[0]!.method} ${readOps[0]!.pathTemplate}`.slice(0, 200),
-          hypothesis: `${tag} ${STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE} Fan out recorded ${cap.kind} capability (${cap.capId}) onto read/export terminal(s) on ${origin}: ${readOps.map(boundOp).join(', ')}. Compare an own-tenant/unprivileged control against the capability-bearing read/export request and confirm whether tenant/scope boundaries hold.`.slice(0, 1200),
+          tag, terminalFamily: 'read_export', category: 'broken-access-control', priority: GREYBOX_CAPABILITY_FANOUT_PRIORITY,
+          origins: originsFor(readOps, origin), skills: [...skills],
+          title: `Capability fan-out (read/export) · ${hostOf(readOps[0]!.origin)} · ${readOps[0]!.method} ${readOps[0]!.pathTemplate}`.slice(0, 200),
+          hypothesis: `${tag} ${STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE} Fan out recorded ${cap.kind} capability (${cap.capId}, minted on ${origin}) onto read/export terminal(s): ${readOps.map(boundOp).join(', ')}. Compare an own-tenant/unprivileged control against the capability-bearing read/export request and confirm whether tenant/scope boundaries hold.`.slice(0, 1200),
         })
       }
     }
@@ -270,39 +385,60 @@ export function buildCapabilityDualTerminalFanoutProposals(input: {
 /**
  * Generic route-shape-driven grey-box hypotheses across standard web-app archetypes:
  * SSE/event-stream, OAuth/OIDC/SSO redirect, numeric/ledger state-transition, and search/facet.
+ * Only authoritative routes (OpenAPI-backed or live non-404) qualify; each `(archetype, path)` is
+ * planned ONCE on its most authoritative origin (IdP origins for auth_redirect, domain origins
+ * otherwise) and never re-planned when an existing archetype step already references it.
  */
 export function buildGenericRouteArchetypeProposals(input: {
-  declaredOperations: readonly WorldGraphDeclaredOperation[]
+  declaredOperations: readonly FanoutDeclaredOperation[]
   approvedOrigins?: readonly string[]
   personas?: readonly FanoutPersonaInput[]
   existingSteps?: readonly { title: string; hypothesis: string }[]
   confirmedKeys?: ReadonlySet<string>
   maxSteps?: number
 }): GreyBoxFanoutProposal[] {
-  const maxSteps = Math.max(0, Math.floor(input.maxSteps ?? 4))
+  const maxSteps = Math.max(0, Math.floor(input.maxSteps ?? MAX_GREYBOX_ARCHETYPE_STEPS_PER_RUN))
   if (maxSteps === 0 || !input.declaredOperations.length) return []
   const approvedSet = input.approvedOrigins?.length ? new Set(input.approvedOrigins.map(o => canonicalOrigin(o) || o)) : null
   const existingBlob = (input.existingSteps ?? []).map(s => `${s.title} ${s.hypothesis}`).join('\n')
-  const byArchetype = new Map<GreyBoxRouteArchetype, WorldGraphDeclaredOperation[]>()
-  for (const op of input.declaredOperations) {
-    const origin = canonicalOrigin(op.origin) || op.origin
-    if (approvedSet && !approvedSet.has(origin)) continue
-    if (input.confirmedKeys?.has(opKey(op))) continue
-    for (const kind of classifyRouteArchetypes(op)) {
-      const list = byArchetype.get(kind) ?? []
-      if (!list.some(prev => opKey(prev) === opKey(op))) list.push(op)
-      byArchetype.set(kind, list)
+  const plannedPaths = new Set<string>()
+  for (const step of input.existingSteps ?? []) {
+    const text = `${step.title} ${step.hypothesis}`
+    const archetype = /\[gb_archetype:([a-z_]+):/.exec(text)?.[1]
+    if (archetype) for (const key of boundRouteKeys(text)) plannedPaths.add(`${archetype}|${key.split('|')[2]}`)
+  }
+  const eligible = input.declaredOperations.filter(op =>
+    (!approvedSet || approvedSet.has(originOf(op))) && !input.confirmedKeys?.has(opKey(op)) && isAuthoritativeFanoutOrArchetypeOp(op))
+  const idpMemo = new Map<string, boolean>()
+  const isIdp = (origin: string) => {
+    if (!idpMemo.has(origin)) idpMemo.set(origin, isIdpOrAuthOrigin(origin, eligible))
+    return idpMemo.get(origin)!
+  }
+  // Winner per (archetype, normalized path): authority tier (spec+live > spec|live > other), then the
+  // archetype-preferred origin kind (IdP for auth_redirect, domain otherwise), then origin / method.
+  const compare = (archetype: GreyBoxRouteArchetype, a: FanoutDeclaredOperation, b: FanoutDeclaredOperation) => {
+    const preferIdp = archetype === 'auth_redirect'
+    return authorityRank(b) - authorityRank(a)
+      || Number(isIdp(originOf(b)) === preferIdp) - Number(isIdp(originOf(a)) === preferIdp)
+      || originOf(a).localeCompare(originOf(b)) || a.method.localeCompare(b.method)
+  }
+  const winners = new Map<string, { archetype: GreyBoxRouteArchetype; op: FanoutDeclaredOperation }>()
+  for (const op of eligible) {
+    for (const archetype of classifyRouteArchetypes(op)) {
+      const key = `${archetype}|${normalizeRouteTemplate(op.pathTemplate)}`
+      const prev = winners.get(key)
+      if (!plannedPaths.has(key) && (!prev || compare(archetype, op, prev.op) < 0)) winners.set(key, { archetype, op })
     }
   }
   const singleTenantPersona = pickSingleTenantLowPrivPersona(input.personas ?? [])
   const revokedPersona = pickRevokedStalePersona(input.personas ?? [])
-  // One step per (archetype, origin); round-robin across archetypes so a bounded budget covers every
-  // archetype before a second origin of the same archetype. Tags are stable per origin (idempotent).
+  // One step per (archetype, origin) over deduplicated winners; round-robin across archetypes so a
+  // bounded budget covers every archetype before a second origin. Tags are stable per origin (idempotent).
   const pending = ARCHETYPE_ORDER.map(archetype => {
-    const byOrigin = new Map<string, WorldGraphDeclaredOperation[]>()
-    for (const op of byArchetype.get(archetype) ?? []) {
-      const origin = canonicalOrigin(op.origin) || op.origin
-      byOrigin.set(origin, [...(byOrigin.get(origin) ?? []), op])
+    const byOrigin = new Map<string, FanoutDeclaredOperation[]>()
+    for (const w of winners.values()) {
+      if (w.archetype !== archetype) continue
+      byOrigin.set(originOf(w.op), [...(byOrigin.get(originOf(w.op)) ?? []), w.op])
     }
     const groups = [...byOrigin.entries()].sort(([a], [b]) => a.localeCompare(b))
       .filter(([origin]) => !existingBlob.includes(`[gb_archetype:${archetype}:${hostOf(origin)}]`))
@@ -368,11 +504,23 @@ export function enqueueGreyBoxCapabilityFanoutAndArchetypes(
   const approvedOrigins = approvedAssets.map(c => c.origin)
   if (!approvedOrigins.length) return []
   const assetByOrigin = new Map(approvedAssets.map(c => [canonicalOrigin(c.origin) || c.origin, c]))
-  const declaredOperations = extractDeclaredOperations({
-    specs: storage.listProjectSpecsFull(run.projectId),
-    endpoints: storage.listEndpoints(run.id, { limit: 250 }),
-    approvedOrigins,
-    maxOperations: Math.min(240, Math.max(160, approvedOrigins.length * 48)),
+  const specs = storage.listProjectSpecsFull(run.projectId)
+  const endpoints = storage.listEndpoints(run.id, { limit: 250 })
+  const maxOperations = Math.min(240, Math.max(160, approvedOrigins.length * 48))
+  const specKeySet = new Set(extractDeclaredOperations({ specs, approvedOrigins, maxOperations }).map(opKey))
+  const endpointSourceByKey = new Map<string, string>(endpoints.map(ep => [opKey(ep), ep.source]))
+  const observedStatusesByKey = new Map<string, number[]>()
+  for (const ex of approvedOrigins.flatMap(origin => storage.searchExchanges(run.id, '', { origin, limit: 100 }))) {
+    if (typeof ex.status !== 'number') continue
+    const key = `${canonicalOrigin(ex.origin) || ex.origin}|${ex.method.toUpperCase()}|${normalizeRouteTemplate(ex.pathAndQuery.split(/[?#]/)[0] || '/')}`
+    observedStatusesByKey.set(key, [...(observedStatusesByKey.get(key) ?? []), ex.status])
+  }
+  const declaredOperations: FanoutDeclaredOperation[] = extractDeclaredOperations({ specs, endpoints, approvedOrigins, maxOperations }).map(op => {
+    const k = opKey(op), discoverySource = endpointSourceByKey.get(k), observedStatuses = observedStatusesByKey.get(k)
+    return {
+      ...op, specBacked: specKeySet.has(k) || discoverySource === 'openapi',
+      ...(discoverySource !== undefined ? { discoverySource } : {}), ...(observedStatuses ? { observedStatuses } : {}),
+    }
   })
   if (!declaredOperations.length) return []
   const existingSteps = storage.listChainSteps(run.id, run.goalRevision)
@@ -460,7 +608,7 @@ export function normalizeSearchHop1StepPersona<T extends SearchHop1PlannedStep>(
   const offenders = personas.filter(p => {
     if (p.handle === primary) return false
     const cls = classifyFanoutPersona(p)
-    return cls.multiTenant || cls.tenants.length > 1 || (primaryTenants.length > 0 && cls.tenants.some(t => !primaryTenants.includes(t)))
+    return isMultiTenantOrDualPersona(p, cls) || isSecondaryTenantPersona(p, cls, primaryTenants) || isPrivilegedOrRevokedSearchPersona(p, cls)
   }).map(p => p.handle).sort((a, b) => b.length - a.length)
   const offenderRe = offenders.length ? new RegExp(`(?<![A-Za-z0-9_-])(?:${offenders.map(escapeRe).join('|')})(?![A-Za-z0-9_-])`, 'g') : null
   const swap = (text: string) => offenderRe ? text.replace(offenderRe, primary) : text

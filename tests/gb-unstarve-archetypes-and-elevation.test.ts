@@ -2,9 +2,9 @@
  * Stream G2 — un-starved grey-box archetypes + dual-terminal capability fan-out, state-mutation
  * terminal elevation, and search Hop-1 persona discipline.
  *
- *  1. `maintainGreyBoxDispatchQueue` seeds route archetypes (priority 92) and capability fan-out
- *     (priority 94) every tick regardless of ready-queue depth / free slots / escalation, under
- *     idempotent per-run budgets (<= 6 archetype steps, <= 8 fan-out steps, 0 duplicate re-enqueues).
+ *  1. `maintainGreyBoxDispatchQueue` seeds route archetypes (priority 86) and capability fan-out
+ *     (priority 88) every tick regardless of ready-queue depth / free slots / escalation, under
+ *     idempotent per-run budgets (<= 4 archetype steps, <= 4 fan-out steps, 0 duplicate re-enqueues).
  *  2. `classifyRouteArchetypes` recognizes all 4 generic archetypes from standard route shapes.
  *  3. `normalizeSearchHop1StepPersona` rewrites secondary/peer-tenant persona references on search
  *     discovery Hop-1 steps while leaving object-ID differential steps untouched.
@@ -13,17 +13,24 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import type { WorldGraphDeclaredOperation } from '../src/server/discovery/graph/world-graph-openapi.ts'
-import { maintainGreyBoxDispatchQueue } from '../src/server/orchestration/planner/greybox-coverage.ts'
+import { capGreyBoxRevokedStaleSteps, isRevokedStaleStep, maintainGreyBoxDispatchQueue } from '../src/server/orchestration/planner/greybox-coverage.ts'
 import {
   buildCapabilityDualTerminalFanoutProposals,
+  buildGenericRouteArchetypeProposals,
   classifyRouteArchetypes,
+  classifyTerminalFamily,
+  type FanoutDeclaredOperation,
   GREYBOX_ARCHETYPE_PRIORITY,
   GREYBOX_CAPABILITY_FANOUT_PRIORITY,
+  isAuthoritativeFanoutOrArchetypeOp,
+  isIdpOrAuthOrigin,
+  enqueueGreyBoxCapabilityFanoutAndArchetypes,
   isSearchDiscoveryHop1Route,
   MAX_GREYBOX_ARCHETYPE_STEPS_PER_RUN,
   MAX_GREYBOX_CAPABILITY_FANOUT_STEPS_PER_RUN,
   normalizeSearchHop1PlannedSteps,
   normalizeSearchHop1StepPersona,
+  selectDualTerminalFanout,
 } from '../src/server/orchestration/planner/greybox-fanout-archetypes.ts'
 import { STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE, workerInvestigationPrompt } from '../src/server/runtime/agent/agent-prompts.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
@@ -103,7 +110,7 @@ function seedReadOnlyMintedFinding(storage: ReturnType<typeof makeStore>['storag
   )
 }
 
-test('1: archetypes (92) + capability fan-out (94) enqueue with a full ready queue and active escalation, bounded by idempotent per-run caps', async (t: TestContext) => {
+test('1: archetypes (86) + capability fan-out (88) enqueue with a full ready queue and active escalation, bounded by idempotent per-run caps', async (t: TestContext) => {
   const { storage } = makeStore(t)
   const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API, ORIGIN_ID], tier: 2 })
   seedSpecs(storage, run.projectId)
@@ -138,10 +145,10 @@ test('1: archetypes (92) + capability fan-out (94) enqueue with a full ready que
   const archetypes = created.filter(s => ARCHETYPE_TAG_RE.test(s.hypothesis))
   const fanout = created.filter(s => FANOUT_TAG_RE.test(s.hypothesis))
   assert.ok(escalated.length > 0, 'priority-95 escalation still fires on the same tick')
-  assert.equal(archetypes.length, MAX_GREYBOX_ARCHETYPE_STEPS_PER_RUN, '8 archetype×origin groups capped at 6')
-  assert.equal(fanout.length, MAX_GREYBOX_CAPABILITY_FANOUT_STEPS_PER_RUN, '5 eligible caps × 2 terminals capped at 8')
-  assert.ok(archetypes.every(s => s.priority === GREYBOX_ARCHETYPE_PRIORITY && s.priority === 92))
-  assert.ok(fanout.every(s => s.priority === GREYBOX_CAPABILITY_FANOUT_PRIORITY && s.priority === 94))
+  assert.equal(archetypes.length, MAX_GREYBOX_ARCHETYPE_STEPS_PER_RUN, '5 deduplicated archetype paths (4 archetype×origin groups) capped at 4')
+  assert.equal(fanout.length, MAX_GREYBOX_CAPABILITY_FANOUT_STEPS_PER_RUN, 'route-deduplicated fan-out across 5 eligible caps capped at 4')
+  assert.ok(archetypes.every(s => s.priority === GREYBOX_ARCHETYPE_PRIORITY && s.priority === 86))
+  assert.ok(fanout.every(s => s.priority === GREYBOX_CAPABILITY_FANOUT_PRIORITY && s.priority === 88))
   assert.equal(new Set(archetypes.map(s => /\[gb_archetype:([a-z_]+):/.exec(s.hypothesis)![1])).size, 4, 'round-robin covers all 4 archetypes before a second origin')
   assert.ok(fanout.some(s => s.hypothesis.includes(':mutation]')) && fanout.some(s => s.hypothesis.includes(':read_export]')))
   assert.equal(fanout.some(s => /cap:hop_0:(?:seed|static)/.test(s.hypothesis)), false, 'seed / static-analysis capabilities never fan out')
@@ -261,10 +268,212 @@ test('4: worker guardrails + capability fan-out hypotheses elevate to the highes
     const proposals = buildCapabilityDualTerminalFanoutProposals({ capabilities: caps, declaredOperations: ops, approvedOrigins: [ORIGIN_API], maxSteps })
     assert.ok(proposals.length >= 1)
     for (const p of proposals) {
-      assert.equal(p.priority, 94)
+      assert.equal(p.priority, 88)
       assert.ok(p.hypothesis.length <= 1200 && p.hypothesis.includes(STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE), 'elevation guidance survives the 1200-char hypothesis cap')
     }
   }
   const revoked = buildCapabilityDualTerminalFanoutProposals({ capabilities: [{ ...caps[0]!, temporalState: 'revoked' }], declaredOperations: ops, approvedOrigins: [ORIGIN_API], maxSteps: 2 })
   assert.equal(revoked.length, 0, 'revoked capabilities never fan out')
+})
+
+// ---------------------------------------------------------------------------
+// Stream G3 — fan-out route dedup + domain terminals, archetype provenance/dedup,
+// revoked-cap exemption, and search Hop-1 persona exclusion.
+// ---------------------------------------------------------------------------
+
+const ORIGIN_EDGE = 'https://edge.service.example.invalid'
+const spec = (origin: string, method: string, pathTemplate: string, extra: Partial<FanoutDeclaredOperation> = {}): FanoutDeclaredOperation =>
+  ({ ...op(origin, method, pathTemplate), specBacked: true, discoverySource: 'openapi', ...extra })
+const ghost = (origin: string, method: string, pathTemplate: string, extra: Partial<FanoutDeclaredOperation> = {}): FanoutDeclaredOperation =>
+  ({ ...op(origin, method, pathTemplate), specBacked: false, discoverySource: 'surface_probe', ...extra })
+/** `(origin|METHOD|path)` keys of every bound route rendered into a proposal hypothesis. */
+const routeKeysOf = (text: string) => [...text.matchAll(/\b(GET|HEAD|POST|PUT|PATCH|DELETE)\s+(https?:\/\/[^\s/]+)(\/[^\s,;)\]]*)/g)].map(m => `${m[2]}|${m[1]}|${m[3]}`)
+
+test('5a: classifyTerminalFamily excludes auth/session/health infrastructure and covers business-domain mutations + document reads', () => {
+  for (const [m, p] of [['POST', '/token'], ['POST', '/oauth/token'], ['POST', '/oauth2/token'], ['POST', '/v1/auth/refresh'], ['POST', '/login'],
+    ['POST', '/sessions'], ['GET', '/health'], ['GET', '/.well-known/openid-configuration'], ['DELETE', '/v1/sessions/:id'], ['POST', '/v1/tokens']] as const) {
+    assert.equal(classifyTerminalFamily(op(ORIGIN_ID, m, p)), null, `${m} ${p} is auth infrastructure`)
+  }
+  for (const p of ['/v1/orders', '/v1/transfers', '/v1/automations/:id/run', '/v1/workflows/:id', '/v1/runners', '/v1/users/:id/roles']) {
+    assert.equal(classifyTerminalFamily(op(ORIGIN_API, 'POST', p)), 'mutation', `POST ${p} is a privileged mutation terminal`)
+  }
+  for (const p of ['/v1/documents/:id', '/v1/files/:id', '/v1/artifacts/:id', '/v1/contents/:id', '/v1/audit-logs']) {
+    assert.equal(classifyTerminalFamily(op(ORIGIN_API, 'GET', p)), 'read_export', `GET ${p} is a read/export terminal`)
+  }
+})
+
+test('5b: generic audit-log reads are only a fallback behind concrete export/download/secret/vault/document terminals', () => {
+  const concrete = [op(ORIGIN_API, 'GET', '/v1/audit'), op(ORIGIN_API, 'GET', '/v1/audit-logs'), op(ORIGIN_API, 'GET', '/v1/vault/:id'), op(ORIGIN_API, 'GET', '/v1/documents/:id'), op(ORIGIN_API, 'GET', '/v1/downloads/:id')]
+  const picked = selectDualTerminalFanout(concrete, { origin: ORIGIN_API, limit: 6 }).map(o => o.pathTemplate)
+  assert.deepEqual(picked, ['/v1/documents/:id', '/v1/downloads/:id', '/v1/vault/:id'])
+  const auditOnly = selectDualTerminalFanout([op(ORIGIN_API, 'GET', '/v1/audit'), op(ORIGIN_API, 'POST', '/v1/orders')], { origin: ORIGIN_API, limit: 4 })
+  assert.deepEqual(auditOnly.map(o => o.pathTemplate), ['/v1/orders', '/v1/audit'], 'audit stays eligible when no concrete export exists')
+})
+
+test('5c: provenance gate keeps OpenAPI-backed / live routes and drops 404-only and unconfirmed probe routes', () => {
+  assert.equal(isAuthoritativeFanoutOrArchetypeOp(op(ORIGIN_API, 'POST', '/v1/orders')), true, 'bare operation without provenance stays eligible')
+  assert.equal(isAuthoritativeFanoutOrArchetypeOp(spec(ORIGIN_API, 'POST', '/v1/orders')), true)
+  assert.equal(isAuthoritativeFanoutOrArchetypeOp(ghost(ORIGIN_API, 'POST', '/v1/orders')), false)
+  assert.equal(isAuthoritativeFanoutOrArchetypeOp(ghost(ORIGIN_API, 'POST', '/v1/orders', { observedStatuses: [403] })), true, 'live non-404 response confirms a probe route')
+  assert.equal(isAuthoritativeFanoutOrArchetypeOp(spec(ORIGIN_API, 'POST', '/v1/orders', { observedStatuses: [404, 404] })), false, '404-only routes are skipped even when declared')
+  assert.equal(isAuthoritativeFanoutOrArchetypeOp(op(ORIGIN_API, 'GET', '/v1/x', { discoverySource: 'spa_crawl' } as Partial<FanoutDeclaredOperation>)), false)
+  assert.equal(isIdpOrAuthOrigin(ORIGIN_ID, []), true, 'IdP-style hostname')
+  const authOnly = 'https://gateway.service.example.invalid'
+  const graph = [op(authOnly, 'POST', '/oauth/token'), op(authOnly, 'GET', '/oauth/authorize'), op(ORIGIN_API, 'POST', '/v1/orders')]
+  assert.equal(isIdpOrAuthOrigin(authOnly, graph), true, 'auth-only origin beside a domain origin')
+  assert.equal(isIdpOrAuthOrigin(ORIGIN_API, graph), false)
+})
+
+test('5d: IdP-minted capability fans out to domain API terminals, skips ghost routes, and never repeats a route across capabilities or ticks', () => {
+  const ops: FanoutDeclaredOperation[] = [
+    spec(ORIGIN_ID, 'POST', '/oauth/token'), spec(ORIGIN_ID, 'POST', '/v1/users/:id/roles'), spec(ORIGIN_ID, 'GET', '/v1/audit'),
+    spec(ORIGIN_API, 'POST', '/v1/orders'), spec(ORIGIN_API, 'POST', '/v1/transfers'), spec(ORIGIN_API, 'PATCH', '/v1/billing/settings'),
+    spec(ORIGIN_API, 'POST', '/v1/automations/:id/run'), ghost(ORIGIN_API, 'POST', '/v1/payouts'), spec(ORIGIN_API, 'POST', '/v1/refunds/:id/approve', { observedStatuses: [404] }),
+    spec(ORIGIN_API, 'GET', '/v1/exports/:id'), spec(ORIGIN_API, 'GET', '/v1/documents/:id'), spec(ORIGIN_API, 'GET', '/v1/invoices'),
+    ghost(ORIGIN_API, 'GET', '/v1/files/:id', { observedStatuses: [200] }), spec(ORIGIN_API, 'GET', '/v1/reports'), ghost(ORIGIN_API, 'GET', '/v1/vaults'),
+  ]
+  const first = selectDualTerminalFanout(ops, { origin: ORIGIN_ID, limit: 6 })
+  assert.ok(first.slice(0, 2).every(o => o.origin === ORIGIN_API), 'IdP-minted capability targets domain API terminals first')
+  assert.equal(first.some(o => /\/(?:payouts|refunds|vaults|oauth)/.test(o.pathTemplate)), false, 'ghost / 404-only / auth routes never selected')
+  // Domain-minted capability keeps its own origin first.
+  assert.equal(selectDualTerminalFanout(ops, { origin: ORIGIN_API, limit: 2 })[0]!.origin, ORIGIN_API)
+
+  const caps = ['a', 'b', 'c'].map(id => ({ capId: `cap:hop_1:${id}`, kind: 'identity_session', serviceOrigin: ORIGIN_ID, provenance: 'derived_hop' }))
+  const tick1 = buildCapabilityDualTerminalFanoutProposals({ capabilities: caps, declaredOperations: ops, approvedOrigins: [ORIGIN_ID, ORIGIN_API], maxSteps: MAX_GREYBOX_CAPABILITY_FANOUT_STEPS_PER_RUN })
+  assert.equal(MAX_GREYBOX_CAPABILITY_FANOUT_STEPS_PER_RUN, 4)
+  assert.equal(GREYBOX_CAPABILITY_FANOUT_PRIORITY, 88)
+  assert.equal(tick1.length, 4)
+  assert.ok(tick1.every(p => p.priority === 88))
+  const keys1 = tick1.flatMap(p => routeKeysOf(p.hypothesis))
+  assert.equal(new Set(keys1).size, keys1.length, 'no two fan-out steps target the same (origin, method, path)')
+  assert.ok(tick1.slice(0, 2).every(p => p.title.includes(new URL(ORIGIN_API).host) && p.origins[0] === ORIGIN_API), 'title + origins lead with the domain API terminal origin')
+  assert.ok(tick1.every(p => p.origins.includes(ORIGIN_ID)), 'minting origin stays in scope for the capability hop')
+  assert.equal(keys1.some(k => /payouts|refunds|vaults|oauth/.test(k)), false)
+
+  // Next tick: a late capability plus a new route — only the unclaimed route is planned.
+  const tick2 = buildCapabilityDualTerminalFanoutProposals({
+    capabilities: [...caps, { capId: 'cap:hop_2:d', kind: 'scoped_token', serviceOrigin: ORIGIN_ID, provenance: 'derived_hop' }],
+    declaredOperations: [...ops, spec(ORIGIN_API, 'POST', '/v1/workflows/:id')], approvedOrigins: [ORIGIN_ID, ORIGIN_API], existingSteps: tick1, maxSteps: 4,
+  })
+  const keys2 = tick2.flatMap(p => routeKeysOf(p.hypothesis))
+  assert.equal(keys2.some(k => keys1.includes(k)), false, 'routes claimed by earlier ticks are never re-planned')
+  assert.ok(keys2.includes(`${ORIGIN_API}|POST|/v1/workflows/:id`))
+})
+
+test('5e: route archetypes skip ghost / 404-only routes, exclude invite onboarding, dedupe paths across origins, and cap at 4 (priority 86)', () => {
+  for (const p of ['/invites/redeem', '/v1/invites/redeem', '/invites/resolve', '/v1/invites/resolve']) {
+    assert.equal(classifyRouteArchetypes(op(ORIGIN_API, 'POST', p, { bodyKeys: ['quantity'] })).includes('state_transition'), false, `POST ${p} is invite onboarding`)
+  }
+  const ops: FanoutDeclaredOperation[] = [
+    spec(ORIGIN_ID, 'GET', '/v1/events', { eventStream: true }), spec(ORIGIN_API, 'GET', '/v1/events', { eventStream: true, observedStatuses: [200] }),
+    spec(ORIGIN_EDGE, 'GET', '/v2/stream'),
+    spec(ORIGIN_API, 'GET', '/oauth/authorize', { params: ['redirect_uri'] }), spec(ORIGIN_ID, 'GET', '/oauth/authorize', { params: ['redirect_uri'] }),
+    spec(ORIGIN_ID, 'POST', '/v1/orders', { bodyKeys: ['quantity'] }), spec(ORIGIN_API, 'POST', '/v1/orders', { bodyKeys: ['quantity'] }),
+    spec(ORIGIN_API, 'POST', '/v1/invites/redeem'), ghost(ORIGIN_API, 'POST', '/v1/transfers'), spec(ORIGIN_API, 'POST', '/v1/refunds', { observedStatuses: [404] }),
+    ghost(ORIGIN_API, 'GET', '/v1/search'), spec(ORIGIN_ID, 'GET', '/v1/search', { observedStatuses: [404] }), spec(ORIGIN_API, 'GET', '/v1/catalog/search'),
+  ]
+  const approvedOrigins = [ORIGIN_API, ORIGIN_ID, ORIGIN_EDGE]
+  assert.equal(MAX_GREYBOX_ARCHETYPE_STEPS_PER_RUN, 4)
+  assert.equal(GREYBOX_ARCHETYPE_PRIORITY, 86)
+  const proposals = buildGenericRouteArchetypeProposals({ declaredOperations: ops, approvedOrigins })
+  assert.equal(proposals.length, 4, '5 deduplicated (archetype, origin) groups capped at 4')
+  assert.deepEqual(proposals.map(p => p.archetype), ['event_stream', 'auth_redirect', 'state_transition', 'search_facet'])
+  assert.ok(proposals.every(p => p.priority === 86))
+  const byArch = Object.fromEntries(proposals.map(p => [p.archetype!, p]))
+  assert.deepEqual(byArch.event_stream!.origins, [ORIGIN_API], 'event stream planned on the live domain origin')
+  assert.deepEqual(byArch.auth_redirect!.origins, [ORIGIN_ID], 'auth redirect planned on the IdP origin')
+  assert.deepEqual(byArch.state_transition!.origins, [ORIGIN_API], 'state transition planned on the domain origin')
+  assert.deepEqual(routeKeysOf(byArch.state_transition!.hypothesis), [`${ORIGIN_API}|POST|/v1/orders`], 'no invite / ghost / 404-only routes')
+  assert.deepEqual(routeKeysOf(byArch.search_facet!.hypothesis), [`${ORIGIN_API}|GET|/v1/catalog/search`])
+  const paths = proposals.flatMap(p => routeKeysOf(p.hypothesis).map(k => `${p.archetype}|${k.split('|')[2]}`))
+  assert.equal(new Set(paths).size, paths.length, 'each (archetype, path) planned once across origins')
+
+  // Idempotent across ticks: the remaining edge event-stream group is planned; already-planned paths never repeat.
+  const tick2 = buildGenericRouteArchetypeProposals({ declaredOperations: ops, approvedOrigins, existingSteps: proposals })
+  assert.equal(tick2.length, 1)
+  assert.deepEqual(routeKeysOf(tick2[0]!.hypothesis), [`${ORIGIN_EDGE}|GET|/v2/stream`])
+  const existingOtherOrigin = [{ title: 'x', hypothesis: `[gb_archetype:state_transition:${new URL(ORIGIN_ID).host}] Discovered route(s): POST ${ORIGIN_ID}/v1/orders [auth=bearer].` }]
+  const skip = buildGenericRouteArchetypeProposals({ declaredOperations: ops, approvedOrigins, existingSteps: existingOtherOrigin })
+  assert.equal(skip.some(p => p.archetype === 'state_transition'), false, 'path already planned on another origin is not re-planned')
+})
+
+test('5f: capGreyBoxRevokedStaleSteps never cancels archetype / capability fan-out steps even with a full revoked cap', async (t: TestContext) => {
+  const { storage } = makeStore(t)
+  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], tier: 2 })
+  const asset = run.candidates.find(c => run.approved.includes(c.id))!
+  const add = (title: string, hypothesis: string, priority: number) => storage.addChainStep(run, {
+    title, hypothesis, category: 'broken-access-control', priority, targetAssetIds: [asset.id], skills: ['multihop-chains'], sourceOrigins: [asset.origin],
+  })
+  const plain = [0, 1, 2].map(i => add(`Revoked stale credential check #${i}`, `Test revoked_a stale token reuse on GET /v1/items/${i}.`, 70 + i))
+  const archetype = add('Grey-box event-stream session lifecycle', `[gb_archetype:event_stream:${new URL(ORIGIN_API).host}] Compare active vs revoked token and stale session subscriptions.`, 50)
+  const fanout = add('Capability fan-out (read/export)', '[cap_fanout:cap:hop_1:x:read_export] Replay the revoked token and expired session against the export terminal.', 50)
+  assert.equal(isRevokedStaleStep(archetype), false)
+  assert.equal(isRevokedStaleStep(fanout), false)
+  const res = capGreyBoxRevokedStaleSteps(storage, run, { maxRevokedSteps: 1, hasLlmProfile: true, sourceMounted: false })
+  assert.equal(res.canceledStepIds.length, 2, 'excess plain revoked/stale steps are still capped')
+  assert.equal(res.canceledStepIds.some(id => id === archetype.id || id === fanout.id), false)
+  const all = storage.listChainSteps(run.id, run.goalRevision)
+  assert.ok([archetype.id, fanout.id].every(id => all.find(s => s.id === id)!.status !== 'canceled'))
+  assert.ok(plain.some(s => all.find(x => x.id === s.id)!.status !== 'canceled'))
+})
+
+test('5g: search Hop-1 normalization excludes sparse dual, secondary-tenant, privileged, bot, and revoked personas', () => {
+  const personas = [
+    { handle: 'dual_member', roleLabel: 'member', tenantRef: null, privilege: 'member' },
+    { handle: 'admin_a', roleLabel: 'admin (tenant_a)', tenantRef: 'tenant_a', privilege: 'admin' },
+    { handle: 'owner_a', roleLabel: 'owner (tenant_a)', tenantRef: 'tenant_a', privilege: 'owner' },
+    { handle: 'bot_a', roleLabel: 'automation (tenant_a)', tenantRef: 'tenant_a', privilege: 'member' },
+    { handle: 'revoked_a', roleLabel: 'member (tenant_a)', tenantRef: 'tenant_a', privilege: 'member' },
+    { handle: 'member_b', roleLabel: 'member (tenant_b)', tenantRef: 'tenant_b', privilege: 'member' },
+    { handle: 'member_a', roleLabel: 'member (tenant_a)', tenantRef: 'tenant_a', privilege: 'member' },
+    { handle: 'viewer_a', roleLabel: 'viewer (tenant_a)', tenantRef: 'tenant_a', privilege: 'viewer' },
+  ]
+  const step = {
+    title: 'Search discovery as dual_member and member_b · GET /v1/search',
+    hypothesis: 'Hop 1: dual_member calls GET /v1/search?q=* ; member_b compares; admin_a and bot_a confirm.',
+    chainHops: [{ hop: 1, method: 'GET', endpoint: '/v1/search', role: 'dual_member' }, { hop: 2, method: 'GET', endpoint: '/v1/exports/:id', role: 'member_b' }],
+  }
+  const fixed = normalizeSearchHop1StepPersona(step, personas)
+  for (const h of ['dual_member', 'member_b', 'admin_a', 'bot_a']) {
+    assert.equal(`${fixed.title} ${fixed.hypothesis} ${fixed.chainHops!.map(x => x.role).join(' ')}`.includes(h), false, `${h} rewritten`)
+  }
+  assert.ok(fixed.chainHops!.every(h => h.role === 'member_a'))
+  assert.ok(fixed.hypothesis.includes('[search_hop1_persona=member_a]'))
+
+  // Sparse metadata: no structured tenants anywhere — dual + `_b` handles still excluded.
+  const sparse = [
+    { handle: 'dual_member', roleLabel: 'member', tenantRef: null, privilege: 'member' },
+    { handle: 'member_b', roleLabel: 'member', tenantRef: null, privilege: 'member' },
+    { handle: 'viewer_a', roleLabel: 'viewer', tenantRef: null, privilege: 'viewer' },
+  ]
+  const sparseFixed = normalizeSearchHop1StepPersona(step, sparse)
+  assert.ok(sparseFixed.chainHops!.every(h => h.role === 'viewer_a'))
+  assert.equal(/dual_member|member_b/.test(`${sparseFixed.title} ${sparseFixed.hypothesis}`), false)
+})
+
+test('5h: store-backed enqueue enriches provenance — probe routes need a live non-404 exchange before they become fan-out targets', async (t: TestContext) => {
+  const { storage } = makeStore(t)
+  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API, ORIGIN_ID], tier: 2 })
+  storage.upsertProjectSpecRaw(run.projectId, {
+    name: 'api.json', kind: 'openapi', origin: ORIGIN_API,
+    content: JSON.stringify({ openapi: '3.0.3', components: { securitySchemes: { jwt: { type: 'http', scheme: 'bearer' } } }, paths: { '/v1/orders': { post: { security: [{ jwt: [] }] } } } }),
+  })
+  for (const [method, pathTemplate] of [['POST', '/v1/transfers'], ['GET', '/v1/exports/{id}'], ['POST', '/v1/payouts']] as const) {
+    storage.upsertEndpoint({ runId: run.id, scopeRevision: run.scopeRevision, origin: ORIGIN_API, method, pathTemplate, source: 'surface_probe', riskScore: 80 })
+  }
+  const asset = run.candidates.find(c => run.approved.includes(c.id) && c.origin === ORIGIN_API)!
+  const worker = storage.makeWorker(run, 'investigation', asset, 'Grey-box worker', 'Route provenance')
+  const exBase = { runId: run.id, assignmentId: worker.id, scopeRevision: run.scopeRevision, origin: ORIGIN_API, finalOrigin: ORIGIN_API, redirectOrigins: [] as string[], mediaType: 'application/json', reqHeaders: {}, respHeaders: {}, durationMs: 5, body: '{}' }
+  storage.recordExchange({ ...exBase, method: 'GET', pathAndQuery: '/v1/exports/42?format=csv', status: 200 })
+  storage.recordExchange({ ...exBase, method: 'POST', pathAndQuery: '/v1/payouts', status: 404 })
+  storage.capabilityLedger(run.id).addCapability({
+    capId: 'cap:hop_1:idp', kind: 'identity_session', surface: 'http', serviceOrigin: ORIGIN_ID, tenantScope: 'tenant_a', actorPersona: 'member_a', artifactDigest: 'c'.repeat(64), provenance: 'derived_hop',
+  })
+  const created = enqueueGreyBoxCapabilityFanoutAndArchetypes(storage, run)
+  const fanout = created.filter(s => FANOUT_TAG_RE.test(s.hypothesis))
+  const text = fanout.map(s => s.hypothesis).join('\n')
+  assert.ok(text.includes(`POST ${ORIGIN_API}/v1/orders`), 'OpenAPI-backed domain mutation targeted from an IdP-minted capability')
+  assert.ok(/GET https:\/\/api\.service\.example\.invalid\/v1\/exports\//.test(text), 'probe route with a live 200 exchange targeted')
+  assert.equal(/\/v1\/(?:transfers|payouts)/.test(text), false, 'unconfirmed / 404-only probe routes never targeted')
+  assert.ok(fanout.every(s => s.sourceOrigins[0] === ORIGIN_API), 'worker targets the domain API origin first')
 })
