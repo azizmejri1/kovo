@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mandatory pre-handoff behavioral merge gate (`cq-3-merge-gate`).
 # Fast (<60s): typecheck (seeded incremental `tsc`) + v8 contamination lint +
+# fast static AST boundary check (`check-boundaries-fast.ts`, WS-20 RegExp/egress) +
 # contract-change trailer lint + wiring invariants + quarantine/orphan check +
 # all non-quarantined fast unit suites in parallel + optional targeted slice.
 #
@@ -335,6 +336,7 @@ run "empty-catch lifecycle settlement ratchet" node scripts/check-empty-catch.ts
 run "exhaustive union switch lint" node scripts/check-exhaustive.ts
 run "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
 run "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
+run "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
 run "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
 CONTRACT_BASE="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
 if [[ -n "$CONTRACT_BASE" ]]; then
