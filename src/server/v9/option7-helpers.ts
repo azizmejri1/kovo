@@ -395,45 +395,57 @@ export function extractCreatedResourceIds(responseJson: unknown, downstreamToken
   return [...byValue.values()].sort((a, b) => Number(b.isIdKey) - Number(a.isIdKey) || b.value.length - a.value.length || (a.value < b.value ? -1 : 1))
 }
 
+const API_VERSION_SEGMENTS: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3'])
+const TERMINAL_READ_STEMS: ReadonlySet<string> = new Set('file files export exports download downloads document documents vault vaults secret secrets artifact artifacts trace traces report reports archive backup'.split(' '))
+const isAnonId = (id: string): boolean => id === '' || id === 'anon' || id === 'anonymous'
+
+/** True for object/file/export/document/vault GET targets (>=2 non-version segments, terminal data stem, or non-empty query token); excludes bare collection GETs. */
+export function isTerminalReadTarget(rawPath: string, hasQueryToken = false): boolean {
+  const [pathname = '/', rawQuery = ''] = rawPath.split('?')
+  if (hasQueryToken || rawQuery.trim().length > 0) return true
+  const rawSegs = pathname.toLowerCase().split('/').filter(Boolean)
+  let start = 0
+  while (start < rawSegs.length && API_VERSION_SEGMENTS.has(rawSegs[start]!)) start += 1
+  const segs = rawSegs.slice(start)
+  return segs.length >= 2 || segs.some(s => TERMINAL_READ_STEMS.has(s))
+}
+
 export function buildVerifyHint(
-  method: string,
-  pathTemplate: string,
-  status: number,
-  exchangeId: string,
-  mintedCount: number,
-  unlockCount: number,
-  capabilityId: string | undefined,
-  principalId: string,
-  opts?: { readonly priorDeniedOnRoute?: boolean; readonly usedCapability?: boolean },
+  method: string, pathTemplate: string, status: number, exchangeId: string,
+  mintedCount: number, unlockCount: number, capabilityId: string | undefined, principalId: string,
+  opts?: { readonly priorDeniedOnRoute?: boolean; readonly usedCapability?: boolean; readonly hasQueryToken?: boolean },
 ): string | undefined {
   if (status < 200 || status >= 300 || status === 202) return undefined
-  const isMutating = MUTATING_METHODS.has(method)
+  const upperMethod = method.toUpperCase(), isMutating = MUTATING_METHODS.has(upperMethod)
   const usedCap = capabilityId !== undefined || opts?.usedCapability === true
   if (isMutating && opts?.priorDeniedOnRoute === true) {
-    return `Mutating 2xx (${status}) succeeded on ${method} ${pathTemplate} (exchangeId=${exchangeId}) ${usedCap ? 'using a capability ' : ''}after another persona/credential received 401/403 on this route template. Call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
+    return `Mutating 2xx (${status}) succeeded on ${upperMethod} ${pathTemplate} (exchangeId=${exchangeId}) ${usedCap ? 'using a capability ' : ''}after another persona/credential received 401/403 on this route template. Call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
   }
-  const lowerPrincipal = principalId.toLowerCase()
-  const isLowPriv = lowerPrincipal !== 'anon' && lowerPrincipal !== 'anonymous'
+  if (upperMethod === 'GET' && status === 200) {
+    const terminalTarget = isTerminalReadTarget(pathTemplate, opts?.hasQueryToken === true)
+    if (usedCap && (terminalTarget || pathTemplate.includes('cap:cap'))) {
+      return `Capability-unlocked GET 200 succeeded on ${pathTemplate} (exchangeId=${exchangeId}). Call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
+    }
+    if (opts?.priorDeniedOnRoute === true && terminalTarget) {
+      return `GET 200 succeeded on ${pathTemplate} (exchangeId=${exchangeId}) after a prior 400/401/403/404 on this route template. Call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
+    }
+    if ((mintedCount === 0 && unlockCount === 0) || !terminalTarget) return undefined
+  }
+  const isLowPriv = !isAnonId(principalId.toLowerCase())
   if (!isMutating && mintedCount === 0 && unlockCount === 0 && !usedCap && !(isLowPriv && isSensitivePath(pathTemplate))) return undefined
-  return `2xx observed on ${method} ${pathTemplate} (exchangeId=${exchangeId}). If this violates a security invariant or completes a chain, call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
+  return `2xx observed on ${upperMethod} ${pathTemplate} (exchangeId=${exchangeId}). If this violates a security invariant or completes a chain, call verify_chain({"terminalExchangeId":"${exchangeId}"}) now.`
 }
 
 export interface AutoVerifyExchangeView {
-  readonly exchangeId: string
-  readonly seq: number
-  readonly origin: string
-  readonly method: string
-  readonly path: string
-  readonly status: number
-  readonly personaId?: string
-  readonly consumedCapabilities?: readonly string[]
-  readonly derivedCryptoBindings?: ReadonlyArray<{ readonly kind: string }>
-  readonly isRaceBurst?: boolean
+  readonly exchangeId: string; readonly seq: number; readonly origin: string; readonly method: string; readonly path: string
+  readonly query?: Readonly<Record<string, string>>; readonly headers?: Readonly<Record<string, string>>; readonly status: number
+  readonly personaId?: string; readonly consumedCapabilities?: readonly string[]; readonly mintedCapabilities?: readonly string[]
+  readonly derivedCryptoBindings?: ReadonlyArray<{ readonly kind: string }>; readonly isRaceBurst?: boolean
 }
 
 export interface AutoVerifyCandidate {
   readonly exchangeId: string
-  readonly reason: 'capability_bypass_mutation' | 'cross_persona_bypass_mutation' | 'race_burst_anomaly' | 'post_race_readback'
+  readonly reason: 'capability_bypass_mutation' | 'cross_persona_bypass_mutation' | 'race_burst_anomaly' | 'post_race_readback' | 'capability_terminal_get' | 'prior_denied_terminal_get'
   readonly invariant?: string
 }
 
@@ -442,23 +454,20 @@ const isStateSnapshotPath = (path: string): boolean =>
 
 /** Select up to `maxCandidates` unverified high-signal terminal exchanges for the end-of-branch auto-verify safety net. */
 export function selectAutoVerifyCandidates(params: {
-  readonly allExchanges: readonly AutoVerifyExchangeView[]
-  readonly branchStartIndex: number
-  readonly alreadyVerifiedIds: ReadonlySet<string>
-  readonly normalizePathTemplate: (path: string) => string
-  readonly maxCandidates?: number
+  readonly allExchanges: readonly AutoVerifyExchangeView[]; readonly branchStartIndex: number
+  readonly alreadyVerifiedIds: ReadonlySet<string>; readonly normalizePathTemplate: (path: string) => string; readonly maxCandidates?: number
 }): AutoVerifyCandidate[] {
   const { allExchanges, branchStartIndex, alreadyVerifiedIds, normalizePathTemplate } = params
   const maxCandidates = Math.max(0, Math.min(2, params.maxCandidates ?? 2))
   if (maxCandidates === 0 || branchStartIndex >= allExchanges.length) return []
 
-  // Index route templates where any exchange observed 401/403 (with persona/cap info).
-  const deniedByRoute = new Map<string, Array<{ persona: string; hasCap: boolean; seq: number }>>()
+  // Index route templates where any exchange observed 400/401/403/404 (with persona/status/cap info).
+  const deniedByRoute = new Map<string, Array<{ persona: string; status: number; hasCap: boolean; seq: number }>>()
   for (const ex of allExchanges) {
-    if (ex.status !== 401 && ex.status !== 403) continue
+    if (ex.status !== 400 && ex.status !== 401 && ex.status !== 403 && ex.status !== 404) continue
     const key = `${ex.origin.toLowerCase()} ${ex.method.toUpperCase()} ${normalizePathTemplate(ex.path)}`
     const list = deniedByRoute.get(key) ?? []
-    list.push({ persona: (ex.personaId ?? '').trim().toLowerCase(), hasCap: (ex.consumedCapabilities?.length ?? 0) > 0, seq: ex.seq })
+    list.push({ persona: (ex.personaId ?? '').trim().toLowerCase(), status: ex.status, hasCap: (ex.consumedCapabilities?.length ?? 0) > 0, seq: ex.seq })
     deniedByRoute.set(key, list)
   }
 
@@ -474,61 +483,52 @@ export function selectAutoVerifyCandidates(params: {
   for (let i = 0; i < branchEx.length; i += 1) {
     const ex = branchEx[i]!
     if (alreadyVerifiedIds.has(ex.exchangeId) || ex.status < 200 || ex.status >= 300 || ex.status === 202) continue
-    const method = ex.method.toUpperCase()
-    const origin = ex.origin.toLowerCase()
-    const pathTpl = normalizePathTemplate(ex.path)
-    const routeKey = `${origin} ${method} ${pathTpl}`
-    const persona = (ex.personaId ?? '').trim().toLowerCase()
-    const hasCap = (ex.consumedCapabilities?.length ?? 0) > 0 || (ex.derivedCryptoBindings?.length ?? 0) > 0
+    const method = ex.method.toUpperCase(), origin = ex.origin.toLowerCase(), pathTpl = normalizePathTemplate(ex.path)
+    const routeKey = `${origin} ${method} ${pathTpl}`, persona = (ex.personaId ?? '').trim().toLowerCase()
     const hasDerived = (ex.derivedCryptoBindings?.length ?? 0) > 0
+    const hasCap = (ex.consumedCapabilities?.length ?? 0) > 0 || hasDerived
 
     if (MUTATING_METHODS.has(method)) {
       const denials = deniedByRoute.get(routeKey)
-      const hasDistinctDenial = Boolean(denials?.some(d => d.seq < ex.seq && (d.persona !== persona || (hasCap && !d.hasCap))))
+      const hasDistinctDenial = Boolean(denials?.some(d => (d.status === 401 || d.status === 403) && d.seq < ex.seq && (d.persona !== persona || (hasCap && !d.hasCap))))
       if (hasDistinctDenial) {
         ranked.push({
-          score: hasDerived ? 100 : (hasCap ? 95 : 85),
-          seq: ex.seq,
-          dedupKey: `mut:${routeKey}`,
-          candidate: {
-            exchangeId: ex.exchangeId,
-            reason: hasCap ? 'capability_bypass_mutation' : 'cross_persona_bypass_mutation',
-            ...(hasDerived ? { invariant: 'trust_boundary_forgery' } : {}),
-          },
+          score: hasDerived ? 100 : (hasCap ? 95 : 85), seq: ex.seq, dedupKey: `mut:${routeKey}`,
+          candidate: { exchangeId: ex.exchangeId, reason: hasCap ? 'capability_bypass_mutation' : 'cross_persona_bypass_mutation', ...(hasDerived ? { invariant: 'trust_boundary_forgery' } : {}) },
         })
         continue
       }
       const clusterKey = `${origin}|${method}|${ex.path.split('?')[0]}`
       if (ex.isRaceBurst === true && (raceCounts.get(clusterKey) ?? 0) >= 2) {
-        ranked.push({
-          score: 80,
-          seq: ex.seq,
-          dedupKey: `race:${clusterKey}`,
-          candidate: { exchangeId: ex.exchangeId, reason: 'race_burst_anomaly', invariant: 'state_conservation' },
-        })
+        ranked.push({ score: 80, seq: ex.seq, dedupKey: `race:${clusterKey}`, candidate: { exchangeId: ex.exchangeId, reason: 'race_burst_anomaly', invariant: 'state_conservation' } })
       }
-    } else if (method === 'GET' && isStateSnapshotPath(ex.path)) {
-      // Check if this GET immediately follows a duplicate-2xx race_burst in the same branch/account.
+    } else if (method === 'GET') {
+      if (ex.status === 200) {
+        const hasQuery = Boolean(ex.query && Object.keys(ex.query).length > 0)
+        const hasInlineCap = ex.path.includes('cap:cap') || Object.values(ex.query ?? {}).some(v => v.includes('cap:cap')) || Object.values(ex.headers ?? {}).some(v => v.includes('cap:cap'))
+        const terminalTarget = isTerminalReadTarget(ex.path, hasQuery)
+        if ((hasCap || hasInlineCap) && (terminalTarget || hasInlineCap)) {
+          ranked.push({ score: (ex.mintedCapabilities?.length ?? 0) > 0 ? 78 : 90, seq: ex.seq, dedupKey: `getcap:${routeKey}`, candidate: { exchangeId: ex.exchangeId, reason: 'capability_terminal_get' } })
+          continue
+        }
+        if (terminalTarget && deniedByRoute.get(routeKey)?.some(d => d.seq < ex.seq && !(d.status === 401 && isAnonId(d.persona) && !isAnonId(persona)))) {
+          ranked.push({ score: 82, seq: ex.seq, dedupKey: `getdeny:${routeKey}`, candidate: { exchangeId: ex.exchangeId, reason: 'prior_denied_terminal_get' } })
+          continue
+        }
+      }
+      if (!isStateSnapshotPath(ex.path)) continue
       let prevRace: AutoVerifyExchangeView | undefined
       for (let j = i - 1; j >= 0; j -= 1) {
         const p = branchEx[j]!
         if (p.method.toUpperCase() === 'GET') continue
         const pk = `${p.origin.toLowerCase()}|${p.method.toUpperCase()}|${p.path.split('?')[0]}`
         if (p.status >= 200 && p.status < 300 && MUTATING_METHODS.has(p.method.toUpperCase())
-          && p.isRaceBurst === true && (raceCounts.get(pk) ?? 0) >= 2
-          && sameAccountOrAnon(p.personaId, ex.personaId)) {
-          prevRace = p
-        }
+          && p.isRaceBurst === true && (raceCounts.get(pk) ?? 0) >= 2 && sameAccountOrAnon(p.personaId, ex.personaId)) prevRace = p
         break
       }
       if (prevRace && !alreadyVerifiedIds.has(prevRace.exchangeId)) {
         const pk = `${prevRace.origin.toLowerCase()}|${prevRace.method.toUpperCase()}|${prevRace.path.split('?')[0]}`
-        ranked.push({
-          score: 75,
-          seq: ex.seq,
-          dedupKey: `race:${pk}`,
-          candidate: { exchangeId: ex.exchangeId, reason: 'post_race_readback', invariant: 'state_conservation' },
-        })
+        ranked.push({ score: 75, seq: ex.seq, dedupKey: `race:${pk}`, candidate: { exchangeId: ex.exchangeId, reason: 'post_race_readback', invariant: 'state_conservation' } })
       }
     }
   }

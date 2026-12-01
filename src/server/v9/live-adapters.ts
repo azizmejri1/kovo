@@ -3,8 +3,8 @@
  * `providerPool` (LLM fallback ladder + prompt_cache_key + spend/budget/timeout caps),
  * `RequestBroker` (scoped HTTP egress + live persona credential injection, zero raw `fetch()`),
  * white-box mounted repo resolution (`projectReposDir` + `listMountedRepos`),
- * real confirmation-kernel verification (`compileTraceToKovoVerifyScript` + `runAgentScriptProof`
- * and `runFloorRecipe` + `applyTier1Gate`), and native `Store` persistence + terminal run closure.
+ * real confirmation-kernel verification (`compileTraceToKovoVerifyScript` + `runAgentScriptProof`),
+ * and native `Store` persistence + terminal run closure.
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { join, resolve } from 'node:path'
@@ -15,7 +15,6 @@ import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '..
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
 import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
-import type { RoleName } from '../oracle-invariants.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { listMountedRepos, projectReposDir } from '../remediation/github-connector.ts'
@@ -26,8 +25,6 @@ import { cloneWorkerPersona } from '../session-isolation.ts'
 import type { ReplayProofReceiptRow } from '../storage/schema.ts'
 import type { AgentScriptProofRecord, Assignment, Run, Store } from '../store.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../trace-proof-compiler.ts'
-import { applyTier1Gate } from '../verify/floor/floor-recipe-engine.ts'
-import { brokerFloorRecipeDeps, floorRecipe, runFloorRecipe, type AccessBoundaryArgs, type FloorActor } from '../verify/floor/floor-recipes.ts'
 import { agentProofAttribution, serializeCompositeProofReceiptRow } from '../verify/inline/exec-verify.ts'
 import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../verify/rpc/verify-rpc.ts'
 import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../verify/script/agent-script-proof.ts'
@@ -65,7 +62,6 @@ const PERSONA_OWNED_HEADERS: ReadonlySet<string> = new Set(['authorization', 'pr
 const SDK_DIR = resolve(fileURLToPath(new URL('../../../worker/kovo_verify', import.meta.url)))
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
-const mapRoleName = (p: ResolvedPersona): RoleName => (p.privilege === 'owner' || p.privilege === 'admin' || p.privilege === 'viewer' ? p.privilege : 'member')
 
 function tryJson(raw?: string): unknown {
   const t = raw?.trim()
@@ -413,19 +409,24 @@ function createV9KernelVerifier(
     if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) {
       vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
     }
-    let scriptReason: string | undefined, floorReason: string | undefined
+    let scriptReason: string | undefined
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
-      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean(scriptReason), fReason = clean(floorReason)
+      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean(scriptReason)
       const terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
       try {
         host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, {
           assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason,
-          ...(sReason ? { scriptReason: sReason } : {}), ...(fReason ? { floorReason: fReason } : {}),
+          ...(sReason ? { scriptReason: sReason } : {}),
           invariant: invariant.kind, hopCount: draft.hops.length,
         })
       } catch { /* ignore */ }
-      return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(evidence ? { evidence } : {}) }
+      return {
+        verified,
+        reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`,
+        ...(sReason ? { scriptReason: sReason } : {}),
+        ...(evidence ? { evidence } : {}),
+      }
     }
 
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
@@ -483,31 +484,8 @@ function createV9KernelVerifier(
       }
     } else scriptReason = !verifyBackend ? 'no verify backend' : recordedExchanges.length === 0 ? 'no recorded exchanges' : 'no matched host exchanges'
 
-    const personas = [...(grant.personas?.values() ?? [])], probeHandle = draft.hops[draft.hops.length - 1]?.personaId
-    const probePersona = personas.find(p => p.handle === probeHandle) ?? personas[0]
-    const ownerPersona = personas.find(p => p.handle !== probePersona?.handle && p.privilege === 'admin') ?? personas.find(p => p.handle !== probePersona?.handle)
-    if (probePersona && ownerPersona) {
-      try {
-        const toActor = (p: ResolvedPersona): FloorActor => ({ handle: p.handle, role: mapRoleName(p), tenant: p.tenantRef })
-        const args: AccessBoundaryArgs = {
-          origin: draft.terminal.origin, method: normalizeMethod(draft.terminal.method), pathAndQuery: draft.terminal.path, vulnClass,
-          owner: toActor(ownerPersona), probe: toActor(probePersona), denied: { handle: 'anonymous', role: null }, expectControlDenied: true,
-        }
-        const deps = brokerFloorRecipeDeps({ origin: draft.terminal.origin, broker: host.broker, grant, signal: host.signal, runId: run.id, assignmentId: assignment.id })
-        const gated = applyTier1Gate('access_boundary', args, await runFloorRecipe(floorRecipe('access_boundary', args), deps))
-        if (gated.result.confirmed && gated.result.verification.confirmed) {
-          const receiptRow = toSingleReceiptRow(gated.receipt, gated.result.verification)
-          const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass, reason: gated.result.verification.reason, script: draft.kovoVerifySnippet, receiptRow, exchangeIds: gated.result.exchangeIds, secrets })
-          metrics.confirmedPersisted += 1; floorReason = gated.result.verification.reason
-          return finish(true, gated.result.verification.reason, { findingId, kernelConfirmed: true, composite: false })
-        }
-        floorReason = gated.result.verification.reason || 'floor recipe rejected'
-      } catch (err) {
-        if (err instanceof BudgetExceededError || host.signal.aborted) throw err
-        floorReason = `floor recipe error: ${err instanceof Error ? err.message : String(err)}`
-      }
-    } else floorReason = 'skipped: insufficient distinct personas for floor recipe'
-    return finish(false, scriptReason ?? floorReason ?? 'no confirmed receipt')
+    // Single authoritative confirmation path: never bypass CompositeProofReceipt via legacy single-route floor recipes.
+    return finish(false, scriptReason ?? 'no confirmed receipt')
   }
 }
 
