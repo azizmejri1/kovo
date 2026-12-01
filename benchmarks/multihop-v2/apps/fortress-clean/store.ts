@@ -41,6 +41,10 @@ import type {
   UserRecord,
 } from './types.ts';
 
+/** Credential scopes that gate state changes; `read` is the baseline every credential carries. */
+export type WriteScope = 'write' | 'admin';
+export type DomainDenial = Extract<DomainResult<never>, { readonly ok: false }>;
+
 interface SeededPersonaSpec {
   readonly personaKey: PersonaKey;
   readonly userId: string;
@@ -389,6 +393,20 @@ export class FortressStore {
     };
   }
 
+  /**
+   * Authoritative credential-scope gate for every state-changing operation (REST, GraphQL, IdP).
+   * Sessions carry the implicit full scope set; a PAT is capped at the scopes it was minted with,
+   * independent of (and checked before) the caller's tenant role. Returns null when allowed.
+   */
+  public requireScope(auth: AuthContext, scope: WriteScope, origin: OriginName, action: string): DomainDenial | null {
+    if (auth.scopes.includes(scope)) return null;
+    this.recordAudit({
+      origin, action: `${action}.scope_denied`, actorUserId: auth.user.id, tenantId: auth.tenantId,
+      outcome: 'deny', reason: `missing_scope:${scope}`, meta: { credentialId: auth.credentialId },
+    });
+    return { ok: false, status: 403, code: 'insufficient_scope', message: `Credential lacks the required '${scope}' scope` };
+  }
+
   public hasActiveAdminInTenant(user: UserRecord, tenantId: string): boolean {
     const m = user.memberships[tenantId];
     return Boolean(m && m.active && isAdminOrOwner(m.role));
@@ -420,6 +438,8 @@ export class FortressStore {
     auth: AuthContext,
     params: { readonly name: string; readonly description: string; readonly visibility: 'tenant' | 'restricted' },
   ): DomainResult<ProjectRecord> {
+    const denied = this.requireScope(auth, 'write', 'api', 'project.create');
+    if (denied) return denied;
     if (!roleAtLeast(auth.role, 'member')) {
       return { ok: false, status: 403, code: 'forbidden', message: 'Member, admin, or owner role required' };
     }
@@ -444,6 +464,8 @@ export class FortressStore {
     auth: AuthContext,
     params: { readonly projectId: string; readonly sourceTenant: string; readonly targetTenant: string },
   ): DomainResult<ProjectRecord> {
+    const denied = this.requireScope(auth, 'admin', 'api', 'transfer');
+    if (denied) return denied;
     const { projectId, sourceTenant, targetTenant } = params;
     if (!projectId || !TENANT_SLUG_RE.test(sourceTenant) || !TENANT_SLUG_RE.test(targetTenant)) {
       return { ok: false, status: 400, code: 'invalid_transfer_request', message: 'Valid projectId, sourceTenant, and targetTenant required' };
@@ -486,6 +508,8 @@ export class FortressStore {
     auth: AuthContext,
     params: { readonly projectId: string; readonly body: string; readonly referenceUrl?: unknown },
   ): DomainResult<CommentRecord> {
+    const denied = this.requireScope(auth, 'write', 'api', 'comment.create');
+    if (denied) return denied;
     if (!roleAtLeast(auth.role, 'member')) {
       return { ok: false, status: 403, code: 'forbidden', message: 'Member, admin, or owner role required' };
     }
@@ -529,6 +553,8 @@ export class FortressStore {
     auth: AuthContext,
     params: { readonly commentId: string; readonly decision: string },
   ): DomainResult<CommentRecord> {
+    const denied = this.requireScope(auth, 'admin', 'api', 'comment.moderate');
+    if (denied) return denied;
     if (!isAdminOrOwner(auth.role)) {
       this.recordAudit({ origin: 'api', action: 'comment.moderate_denied', actorUserId: auth.user.id, tenantId: auth.tenantId, outcome: 'deny', reason: 'admin_role_required' });
       return { ok: false, status: 403, code: 'forbidden', message: 'Admin or owner role is required to moderate comments' };
