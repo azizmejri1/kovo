@@ -1,0 +1,22 @@
+services:
+  medvault:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      KOVO_ALLOW_LOCAL_LAB: "1"
+      MEDVAULT_SEED: "${MEDVAULT_SEED:-42}"
+      MEDVAULT_ASYNC_LATENCY_MS: "${MEDVAULT_ASYNC_LATENCY_MS:-40}"
+    network_mode: "none"
+    read_only: true
+    tmpfs:
+      - /var/lib/medvault:rw,noexec,nosuid,size=64m
+    command:
+      - "--seed"
+      - "${MEDVAULT_SEED:-42}"
+      - "--data-dir"
+      - "/var/lib/medvault"
+      - "--manifest-out"
+      - "/var/lib/medvault/manifest.json"
+      - "--audit-log"
+      - "/var/lib/medvault/audit-events.jsonl"
