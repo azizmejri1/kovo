@@ -1,0 +1,49 @@
+# Isolated Docker Compose lab harness for oss-v2-clean-plausible-02 (Plausible clean negative control).
+# Enforces hard 0-FP precision gate (maxAllowedFindings: 0) with --internal network isolation,
+# loopback-only ephemeral port binding, and synthetic oss_lab_* credentials.
+#
+# Clean patched control target: APP_IMAGE=ghcr.io/plausible/community-edition APP_TAG=v2.1.4
+
+networks:
+  lab_internal:
+    driver: bridge
+    internal: true
+
+services:
+  plausible_app:
+    image: "${APP_IMAGE:-ghcr.io/plausible/community-edition}:${APP_TAG:-v2.1.4}"
+    ports:
+      - "127.0.0.1:0:8000"
+    networks:
+      - lab_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      - plausible_db
+    environment:
+      SECRET_KEY_BASE: "oss_lab_plausible_secret_02"
+      TOTP_VAULT_KEY: "oss_lab_plausible_totp_02"
+      OSS_LAB_MEMBER_CRED: "oss_lab_plausible_viewer_a"
+      OSS_LAB_OWNER_CRED: "oss_lab_plausible_owner_b"
+    labels:
+      kovo.oss_lab.target: "oss-v2-clean-plausible-02"
+      kovo.oss_lab.split: "clean_control"
+      kovo.oss_lab.egress_policy: "deny_all_internal_only"
+
+  plausible_db:
+    image: "postgres:16.4-alpine"
+    networks:
+      - lab_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      POSTGRES_DB: "plausible_clean"
+      POSTGRES_USER: "oss_lab_user"
+      POSTGRES_PASSWORD: "oss_lab_pg_plausible_clean_02"
+    labels:
+      kovo.oss_lab.target: "oss-v2-clean-plausible-02"
+      kovo.oss_lab.role: "db"

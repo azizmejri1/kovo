@@ -1,0 +1,52 @@
+# Isolated Docker Compose lab harness for oss-v2-strapi-01 (Strapi).
+# Strictly enforces --internal network isolation (zero public egress), loopback-only
+# ephemeral port binding, synthetic oss_lab_* credentials, and paired vulnerable/patched tags.
+#
+# Vulnerable target (default): APP_IMAGE=kovo-lab/strapi-oss APP_TAG=4.24.2
+# Paired patched target:       APP_IMAGE=kovo-lab/strapi-oss APP_TAG=4.25.12
+
+networks:
+  lab_internal:
+    driver: bridge
+    internal: true
+
+services:
+  strapi_app:
+    image: "${APP_IMAGE:-kovo-lab/strapi-oss}:${APP_TAG:-4.24.2}"
+    ports:
+      - "127.0.0.1:0:1337"
+    networks:
+      - lab_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    depends_on:
+      - strapi_db
+    environment:
+      DATABASE_CLIENT: "postgres"
+      ADMIN_JWT_SECRET: "oss_lab_strapi_jwt_01"
+      API_TOKEN_SALT: "oss_lab_strapi_salt_01"
+      OSS_LAB_SEED_CRED: "oss_lab_strapi_seed_01"
+      OSS_LAB_ORIGIN_CRED: "oss_lab_strapi_author_a"
+      OSS_LAB_ADMIN_CRED: "oss_lab_strapi_admin_a"
+    labels:
+      kovo.oss_lab.target: "oss-v2-strapi-01"
+      kovo.oss_lab.split: "dev"
+      kovo.oss_lab.egress_policy: "deny_all_internal_only"
+
+  strapi_db:
+    image: "postgres:16.4-alpine"
+    networks:
+      - lab_internal
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      POSTGRES_DB: "strapi_lab"
+      POSTGRES_USER: "oss_lab_user"
+      POSTGRES_PASSWORD: "oss_lab_pg_strapi_01"
+    labels:
+      kovo.oss_lab.target: "oss-v2-strapi-01"
+      kovo.oss_lab.role: "db"
