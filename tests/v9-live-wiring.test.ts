@@ -16,7 +16,7 @@
  *      transitions cleanly to `'complete'`, and persists EXACTLY `0` confirmed findings.
  */
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -33,7 +33,8 @@ import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } fro
 import { Store } from '../src/server/store.ts'
 import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
-import { matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
+import { extractMintedCandidates, matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
+import { buildVerifyRecoveryHint, type DiscoveredCapabilitySummary } from '../src/server/v9/option7-tools.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
@@ -2471,4 +2472,247 @@ test('20: V9-B13/B14 single wb_plan stall fails over fast (35s/75s) without pois
     restoreEnv()
     rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+test('21: V9-C3 buildVerifyRecoveryHint maps all 5 kernel reject classes to exact nextActionHint and surfaces it in verify_chain tool outputs', async () => {
+  const expectedTerminal = 'Next step: you stopped at an intermediate handle/job/signed-URL/ack — follow/redeem that URL or handle to retrieve the actual protected data or verify final state mutation, then call verify_chain on that terminal 2xx exchange.'
+  const expectedMissingCtrl = "Next step: send the exact same request as 'anon' or a lower-privilege / cross-tenant persona to record a 401/403/404 denied control on that resource, then re-run verify_chain."
+  const expectedStateBinding = 'Next step: record a clean denied (401/403) control on the target resource BEFORE performing the state-changing/priming hop, then re-execute the transition and terminal hop.'
+  const expectedPreflight = 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.'
+  const expectedEconomic = 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.'
+
+  assert.equal(buildVerifyRecoveryHint('terminal_impact_unproven: stopped at export job stub'), expectedTerminal)
+  assert.equal(buildVerifyRecoveryHint('Missing clean denied control (401/403/404) on GET /v1/orgs/org_b/secrets'), expectedMissingCtrl)
+  assert.equal(buildVerifyRecoveryHint('state_transition_binding: priming hop occurred before clean denied control'), expectedStateBinding)
+  assert.equal(buildVerifyRecoveryHint('preflight 403 on replay hop_2'), expectedPreflight)
+  assert.equal(buildVerifyRecoveryHint('terminal exchange ex_7 is not a succeeding probe exchange'), expectedPreflight)
+  assert.equal(buildVerifyRecoveryHint('economic_conservation: invalid_balance_snapshot'), expectedEconomic)
+  assert.equal(buildVerifyRecoveryHint('unrelated custom verdict reason'), undefined)
+  assert.equal(buildVerifyRecoveryHint(''), undefined)
+
+  // End-to-end through executeVerifyChain inside runOption7V9Engine: verify nextActionHint appears in verify_chain JSON output.
+  const origin = 'https://api.v9-c3.example'
+  const rejectReasons = [
+    'terminal_impact_unproven: returned signedUrl stub without download',
+    'Missing clean denied control (401/403/404)',
+    'state_transition_binding: missing pre-transition denied control',
+    'preflight 403',
+    'economic_conservation: invalid_balance_snapshot',
+    'custom_unmapped_reject',
+  ]
+  let verifyIdx = 0
+  let memberExchangeId = ''
+  const verifyOutputs: Array<Record<string, unknown>> = []
+  const seenDraftIds = new Set<string>()
+
+  await runOption7V9Engine({
+    runId: 'run-v9-c3-verify-hints',
+    allowedOrigins: [origin],
+    principalScopePolicy: ['anon', 'member_a'],
+    routes: [
+      { routeKey: `${origin} POST /v1/exports`, origin, method: 'POST', pathTemplate: '/v1/exports', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [
+      { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+      { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    ],
+    maxAssets: 1,
+    assetConcurrency: 1,
+    maxTurnsPerBranch: 12,
+    transport: async req => ({
+      status: req.principalId === 'anon' ? 401 : 200,
+      exchangeId: `ex_h_${verifyIdx}`,
+      bodyText: JSON.stringify({ ok: true }),
+    }),
+    verifier: async () => ({ verified: false, reason: rejectReasons[verifyIdx++] ?? 'custom_unmapped_reject' }),
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role !== 'tool') continue
+        try {
+          const parsed = JSON.parse(m.content) as Record<string, unknown>
+          if (parsed.status === 200 && typeof parsed.exchangeId === 'string') memberExchangeId = parsed.exchangeId
+          if (parsed.compiled === true && parsed.verified === false && typeof parsed.draftId === 'string' && !seenDraftIds.has(parsed.draftId)) {
+            seenDraftIds.add(parsed.draftId)
+            verifyOutputs.push(parsed)
+          }
+        } catch { /* ignore */ }
+      }
+      if (req.turn === 1) {
+        return [
+          { tool: 'http_send', principalId: 'anon', origin, method: 'POST', path: '/v1/exports', body: '{}' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/exports', body: '{}' },
+        ]
+      }
+      if (req.turn >= 2 && req.turn <= 7) {
+        return [{ tool: 'verify_chain', terminalExchangeId: memberExchangeId }]
+      }
+      return [{ tool: 'complete', summary: 'checked all verify recovery hints' }]
+    },
+  })
+
+  assert.equal(verifyOutputs.length, 6, `expected 6 verify_chain reject outputs, got ${verifyOutputs.length}`)
+  assert.equal(verifyOutputs[0]?.nextActionHint, expectedTerminal)
+  assert.equal(verifyOutputs[1]?.nextActionHint, expectedMissingCtrl)
+  assert.equal(verifyOutputs[2]?.nextActionHint, expectedStateBinding)
+  assert.equal(verifyOutputs[3]?.nextActionHint, expectedPreflight)
+  assert.equal(verifyOutputs[4]?.nextActionHint, expectedEconomic)
+  assert.equal(verifyOutputs[5]?.nextActionHint, undefined, 'unmapped reject reason must omit nextActionHint')
+})
+
+test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, signing salts, signed URLs, and job handles + increment capabilityUnlocks across hops', async () => {
+  const origin = 'http://127.0.0.1:49812'
+  const rawScimTok = 'scim_live_tok_998877665544'
+  const rawSalt = 'wh_signing_salt_aabbccddeeff'
+  const rawSignedSig = 'signed_dl_sig_112233445566'
+  const rawLocationTok = 'loc_redir_tok_778899aabbcc'
+  const rawJobHandle = 'exp_job_handle_20261201'
+  const webhookPayload = JSON.stringify({ event: 'settlement.settled', amountCents: 50000 })
+  const expectedHmac = createHmac('sha256', rawSalt).update(webhookPayload, 'utf8').digest('hex')
+
+  // 1) Pure extraction unit checks across nested JSON, query-param signed URLs, Location headers, job handles, and signing salts
+  const extracted = extractMintedCandidates({
+    status: 200,
+    headers: { location: `/v1/files/download?token=${rawLocationTok}&exp=999999`, 'x-scim-token': rawScimTok },
+    bodyText: JSON.stringify({
+      data: {
+        jobId: rawJobHandle,
+        signedUrl: `${origin}/v1/exports/exp_1/download?sig=${rawSignedSig}`,
+        diagnostics: { webhookSigningSecret: rawSalt },
+      },
+    }),
+  })
+  const values = extracted.map(c => c.value)
+  assert.ok(values.includes(rawJobHandle), `expected jobId extraction, got: ${JSON.stringify(extracted)}`)
+  assert.ok(values.includes(rawSignedSig), `expected signedUrl ?sig extraction, got: ${JSON.stringify(extracted)}`)
+  assert.ok(values.includes(rawSalt), `expected nested webhookSigningSecret extraction, got: ${JSON.stringify(extracted)}`)
+  assert.ok(values.includes(rawLocationTok), `expected Location ?token extraction, got: ${JSON.stringify(extracted)}`)
+  assert.ok(values.includes(rawScimTok), `expected x-scim-token header extraction, got: ${JSON.stringify(extracted)}`)
+
+  // 2) Full engine cross-hop flow: minting surfaces discoveredCapabilities (handle, kind, passIn, usageHint),
+  //    subsequent cross-hop usage increments capabilityUnlocks across signing_key (hmac_sign), signed_url, job_handle, and bearer token.
+  let wireSeq = 0
+  const toolOutputs: Array<Record<string, unknown>> = []
+  const seenToolIds = new Set<string>()
+  let allTranscriptText = ''
+  const seenWirePaths: string[] = []
+
+  const result = await runOption7V9Engine({
+    runId: 'run-v9-c3-cap-unlocks',
+    allowedOrigins: [origin],
+    principalScopePolicy: ['anon', 'member_a'],
+    routes: [
+      { routeKey: `${origin} POST /v1/exports`, origin, method: 'POST', pathTemplate: '/v1/exports', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /v1/jobs/:id`, origin, method: 'GET', pathTemplate: '/v1/jobs/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /v1/exports/:id/download`, origin, method: 'GET', pathTemplate: '/v1/exports/:id/download', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /v1/webhooks/settlement`, origin, method: 'POST', pathTemplate: '/v1/webhooks/settlement', authSchemes: ['hmac'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /scim/v2/Users/:id`, origin, method: 'PATCH', pathTemplate: '/scim/v2/Users/:id', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [
+      { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+      { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    ],
+    maxAssets: 1,
+    assetConcurrency: 1,
+    maxTurnsPerBranch: 10,
+    transport: async req => {
+      seenWirePaths.push(req.path)
+      const exchangeId = `wire_c3_${++wireSeq}`
+      if (req.method === 'POST' && req.path === '/v1/exports') {
+        return {
+          status: 202, exchangeId,
+          bodyText: JSON.stringify({ jobId: rawJobHandle, status: 'queued' }),
+        }
+      }
+      if (req.method === 'GET' && req.path === `/v1/jobs/${rawJobHandle}`) {
+        return {
+          status: 200, exchangeId,
+          bodyText: JSON.stringify({
+            status: 'ready',
+            signedUrl: `/v1/exports/exp_1/download?sig=${rawSignedSig}`,
+            scimToken: rawScimTok,
+            signingSalt: rawSalt,
+          }),
+        }
+      }
+      if (req.method === 'GET' && req.path === `/v1/exports/exp_1/download?sig=${rawSignedSig}`) {
+        return { status: 200, exchangeId, bodyText: JSON.stringify({ rows: 42, tenant: 'org_b' }) }
+      }
+      if (req.method === 'POST' && req.path === '/v1/webhooks/settlement') {
+        const sig = req.headers['x-signature'] ?? req.headers['X-Signature']
+        return sig === expectedHmac
+          ? { status: 200, exchangeId, bodyText: JSON.stringify({ settled: true }), stateMutated: true }
+          : { status: 401, exchangeId, bodyText: JSON.stringify({ error: 'invalid_signature' }) }
+      }
+      if (req.method === 'PATCH' && req.path === '/scim/v2/Users/u_99') {
+        const auth = req.headers.authorization ?? req.headers.Authorization ?? ''
+        return auth === `Bearer ${rawScimTok}`
+          ? { status: 200, exchangeId, bodyText: JSON.stringify({ id: 'u_99', role: 'admin' }), stateMutated: true }
+          : { status: 403, exchangeId, bodyText: JSON.stringify({ error: 'forbidden' }) }
+      }
+      return { status: 404, exchangeId, bodyText: '{"error":"not_found"}' }
+    },
+    verifier: async () => ({ verified: false, reason: 'unused' }),
+    turnDriver: async req => {
+      allTranscriptText += JSON.stringify(req.messages)
+      for (const m of req.messages) {
+        if (m.role === 'tool' && m.name && !seenToolIds.has(m.name)) {
+          seenToolIds.add(m.name)
+          try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+        }
+      }
+      if (req.turn === 1) {
+        // Trigger 202 export job + record 401/403 controls on webhook & SCIM routes
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/exports', body: '{}' },
+          { tool: 'http_send', principalId: 'anon', origin, method: 'POST', path: '/v1/webhooks/settlement', body: webhookPayload },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'PATCH', path: '/scim/v2/Users/u_99', body: '{"role":"admin"}' },
+        ]
+      }
+      if (req.turn === 2) {
+        const expOut = toolOutputs.find(o => o.status === 202)
+        const disc = (expOut?.discoveredCapabilities as DiscoveredCapabilitySummary[] | undefined) ?? []
+        const jobCap = disc.find(d => d.kind === 'job_handle')
+        assert.ok(jobCap, `expected job_handle in discoveredCapabilities on 202 export response, got: ${JSON.stringify(expOut)}`)
+        assert.equal(jobCap.passIn, 'url')
+        // Poll the job using the opaque cap:capN handle in URL path -> unlocks job route + mints signed_url, bearer, signing_key
+        return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: `/v1/jobs/${jobCap.handle}` }]
+      }
+      if (req.turn === 3) {
+        const jobOut = toolOutputs.find(o => o.status === 200 && Array.isArray(o.discoveredCapabilities))
+        const disc = (jobOut?.discoveredCapabilities as DiscoveredCapabilitySummary[] | undefined) ?? []
+        const signedCap = disc.find(d => d.kind === 'signed_url')
+        const scimCap = disc.find(d => d.kind === 'bearer')
+        const saltCap = disc.find(d => d.kind === 'signing_key')
+        assert.ok(signedCap && signedCap.passIn === 'url', `expected signed_url (passIn=url), got: ${JSON.stringify(disc)}`)
+        assert.ok(scimCap && scimCap.passIn === 'headers' && scimCap.headerName === 'Authorization', `expected bearer (passIn=headers), got: ${JSON.stringify(disc)}`)
+        assert.ok(saltCap && saltCap.passIn === 'hmac_sign', `expected signing_key (passIn=hmac_sign), got: ${JSON.stringify(disc)}`)
+        return [
+          { tool: 'http_send', principalId: 'anon', origin, method: 'GET', path: `/v1/exports/exp_1/download?sig=${signedCap.handle}` },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'PATCH', path: '/scim/v2/Users/u_99', headers: { authorization: `Bearer ${scimCap.handle}` }, body: '{"role":"admin"}' },
+          { tool: 'hmac_sign', capabilityId: saltCap.handle, message: webhookPayload, algorithm: 'sha256', encoding: 'hex' },
+        ]
+      }
+      if (req.turn === 4) {
+        const hmacOut = toolOutputs.find(o => typeof o.signature === 'string' && typeof o.attestationId === 'string')
+        const sig = String(hmacOut?.signature ?? '')
+        assert.equal(sig, expectedHmac)
+        return [{
+          tool: 'http_send', principalId: 'anon', origin, method: 'POST', path: '/v1/webhooks/settlement',
+          headers: { 'x-signature': sig, 'content-type': 'application/json' },
+          body: webhookPayload,
+        }]
+      }
+      return [{ tool: 'complete', summary: 'verified capability discovery and cross-hop unlocks' }]
+    },
+  })
+
+  // Raw secrets must never leak into model transcripts
+  for (const secret of [rawScimTok, rawSalt, rawSignedSig, rawJobHandle]) {
+    assert.ok(!allTranscriptText.includes(secret), `raw capability '${secret}' must never leak into transcript`)
+  }
+  // Host substituted handles cleanly over the wire
+  assert.ok(seenWirePaths.includes(`/v1/jobs/${rawJobHandle}`), 'job handle cap:capN must resolve on the wire')
+  assert.ok(seenWirePaths.includes(`/v1/exports/exp_1/download?sig=${rawSignedSig}`), 'signed URL ?sig=cap:capN must resolve on the wire')
+  // All 4 cross-hop usages (job_handle -> GET /jobs, signed_url -> GET /download, scimToken -> PATCH /scim, signing_key -> HMAC webhook) unlocked!
+  assert.ok(result.capabilityUnlocks >= 4, `expected >=4 cross-hop capabilityUnlocks (job_handle + signed_url + scim bearer + hmac signing_key), got ${result.capabilityUnlocks}`)
 })
