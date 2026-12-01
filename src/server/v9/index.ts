@@ -13,13 +13,14 @@
  */
 import type { CodeAuditHypothesis } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
+import { computeV9DeadlineMs } from './live-adapters.ts'
 import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
 import { planWhiteBoxHypotheses, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
   Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
-  Option7Verifier, Option7VerifyVerdict,
+  Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 } from './option7-coordinator.ts'
 
 export { runOption7V9Engine, shouldUseV9Option7Engine }
@@ -27,7 +28,7 @@ export type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
   Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
-  Option7Verifier, Option7VerifyVerdict,
+  Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 }
 export { triageCrownJewelAssets } from './asset-triage.ts'
 export type { AssetTriageInput, CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
@@ -52,7 +53,7 @@ export interface V9Option7RunRef {
 export interface V9Option7StorageSeam {
   event(runId: string | null, kind: string, message: string, detail?: Record<string, unknown>): unknown
   listEndpoints(runId: string, filter?: { limit?: number }): ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>
-  run(runId: string): { id: string; approvedPersonaIds: readonly string[]; goalRevision?: number }
+  run(runId: string): { id: string; approvedPersonaIds: readonly string[]; goalRevision?: number; budgetUsd?: number; spentUsd?: number }
   listFacts?(runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }): ReadonlyArray<{
     id: string; kind: string; origin?: string | null; summary: string; data?: Record<string, unknown> | null; tainted?: boolean
   }>
@@ -81,6 +82,11 @@ export interface V9Option7ExecutionSeam {
   readonly maxTurnsPerBranch?: Option7EngineDeps['maxTurnsPerBranch']
   readonly principals?: Option7EngineDeps['principals']
   readonly principalScopePolicy?: Option7EngineDeps['principalScopePolicy']
+  /** Run wall-clock window (absolute `deadlineMs`, else `maxDurationMs`, else `KOVO_MAX_DURATION_MS`) arming the Wave-2 continuation pass. */
+  readonly deadlineMs?: number
+  readonly maxDurationMs?: number
+  /** Run USD ceiling override (default: the stored run row's `budgetUsd`). */
+  readonly budgetUsd?: number
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
   readonly onFact?: Option7EngineDeps['onFact']
@@ -97,6 +103,28 @@ export interface V9Option7ExecutionSeam {
 }
 
 const DEFAULT_V9_CODE_AUDIT_CAP_MS = 120_000
+
+const positiveNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined)
+
+/**
+ * Resolve the wall-clock window + USD budget the engine needs to arm its Wave-2 continuation pass. The start anchor is
+ * the live seam's own start (`now - getMetrics().elapsedMs`) so pre-pass time (code audit / white-box plan) counts.
+ */
+function resolveV9RunBudget(
+  seam: V9Option7ExecutionSeam, runId: string, fallbackStartedAt: number,
+): Pick<Option7EngineDeps, 'deadlineMs' | 'runStartedAtMs' | 'budgetUsd' | 'spentUsd'> {
+  const elapsed = seam.getMetrics?.().elapsedMs
+  const runStartedAtMs = typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 ? Date.now() - elapsed : fallbackStartedAt
+  const durationMs = positiveNum(seam.maxDurationMs) ?? positiveNum(Number(process.env.KOVO_MAX_DURATION_MS))
+  const deadlineMs = positiveNum(seam.deadlineMs) ?? (durationMs !== undefined ? computeV9DeadlineMs(runStartedAtMs, durationMs) : undefined)
+  const readRun = (): ReturnType<V9Option7StorageSeam['run']> | null => { try { return seam.storage.run(runId) } catch { return null } }
+  const budgetUsd = positiveNum(seam.budgetUsd) ?? positiveNum(readRun()?.budgetUsd)
+  const spentUsd = (): number => Math.max(positiveNum(seam.getMetrics?.().costUsd) ?? 0, positiveNum(readRun()?.spentUsd) ?? 0)
+  return {
+    ...(deadlineMs !== undefined ? { deadlineMs, runStartedAtMs } : {}),
+    ...(budgetUsd !== undefined ? { budgetUsd, spentUsd } : {}),
+  }
+}
 
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
 
@@ -323,6 +351,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     const result = await runOption7V9Engine({
       runId: runRef.id,
       routes,
+      ...resolveV9RunBudget(seam, runRef.id, startedAt),
       ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
       ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
@@ -363,6 +392,8 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
           prefixCachePreservedCount: result.prefixCachePreservedCount, capabilityUnlocks: result.capabilityUnlocks,
           raceBurstsExecuted: result.raceBurstsExecuted, autoCompiledDrafts: result.autoCompiledDrafts,
           policyDenials: result.policyDenials, toolCounts: result.toolCounts,
+          wave2Rounds: result.wave2?.rounds ?? 0, wave2Slices: result.wave2?.slices ?? 0, wave2Turns: result.wave2?.turns ?? 0,
+          wave2TurnCap: result.wave2?.turnCap ?? null, ...(result.wave2?.skippedReason ? { wave2SkippedReason: result.wave2.skippedReason } : {}),
         },
       )
       seam.onComplete?.(result)

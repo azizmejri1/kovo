@@ -8,43 +8,15 @@
  * zero raw `fetch()`, zero dynamic `RegExp`, zero prose regexes.
  */
 
-import {
-  extractEntityCollectionTargets,
-  findCollectionArrayMatch,
-  hasDuplicateJsonKey,
-  inferEconomicEquationFromJson,
-  NON_TERMINAL_ENTITY_STATUSES,
-  TERMINAL_ENTITY_STATUSES,
-  type CollectionArrayMatch,
-  type ValidEconomicEquation,
+export {
+  extractEntityCollectionTargets, findCollectionArrayMatch, hasDuplicateJsonKey, inferEconomicEquationFromJson,
+  NON_TERMINAL_ENTITY_STATUSES, TERMINAL_ENTITY_STATUSES, type CollectionArrayMatch, type ValidEconomicEquation,
 } from '../trace-proof-compiler.ts'
 
-export {
-  extractEntityCollectionTargets,
-  findCollectionArrayMatch,
-  hasDuplicateJsonKey,
-  inferEconomicEquationFromJson,
-  NON_TERMINAL_ENTITY_STATUSES,
-  TERMINAL_ENTITY_STATUSES,
-  type CollectionArrayMatch,
-  type ValidEconomicEquation,
-}
-
 export type MintedCapabilityKind = 'session' | 'scoped_token' | 'api_key' | 'signing_key'
-
-export type GridCapabilityTransport =
-  | { readonly kind: 'bearer' }
-  | { readonly kind: 'cookie' }
-  | { readonly kind: 'header'; readonly headerName?: string }
-  | { readonly kind: 'signing_key' }
-
+export type GridCapabilityTransport = { readonly kind: 'bearer' } | { readonly kind: 'cookie' } | { readonly kind: 'header'; readonly headerName?: string } | { readonly kind: 'signing_key' }
 /** Where a minted capability came from: JSON path (`$.a.b`, `$.items[0].token`) or `header:<name>`. */
-export interface MintedCandidate {
-  readonly value: string
-  readonly kind: MintedCapabilityKind
-  readonly transport: GridCapabilityTransport
-  readonly source?: string
-}
+export interface MintedCandidate { readonly value: string; readonly kind: MintedCapabilityKind; readonly transport: GridCapabilityTransport; readonly source?: string }
 
 type MintedSpec = Omit<MintedCandidate, 'value' | 'source'>
 
@@ -63,24 +35,26 @@ const SCOPED_BEARER: MintedSpec = { kind: 'scoped_token', transport: { kind: 'be
 const API_KEY_HDR: MintedSpec = { kind: 'api_key', transport: { kind: 'header', headerName: 'x-api-key' } }
 const DELEGATION_HDR: MintedSpec = { kind: 'api_key', transport: { kind: 'header', headerName: 'x-delegation-key' } }
 const SIGNING_KEY_SPEC: MintedSpec = { kind: 'signing_key', transport: { kind: 'signing_key' } }
+const URL_HANDLE_SPEC: MintedSpec = { kind: 'scoped_token', transport: { kind: 'signing_key' } }
+
+export const SIGNED_URL_KEYS: ReadonlySet<string> = new Set(['signedurl', 'downloadurl', 'presignedurl', 'exporturl', 'artifacturl', 'traceurl', 'redirecturl', 'inviteurl', 'callbackurl'])
+export const JOB_HANDLE_KEYS: ReadonlySet<string> = new Set(['jobid', 'exportid', 'jobhandle', 'exporthandle', 'downloadhandle', 'tracehandle', 'artifactid', 'batchid'])
+const URL_QUERY_SECRET_PARAMS: ReadonlySet<string> = new Set(['sig', 'signature', 'token', 'accesstoken', 'key', 'apikey', 'auth', 'hmac', 'downloadtoken', 'code'])
+const NON_AUTH_TOKEN_KEYS: ReadonlySet<string> = new Set(['pagetoken', 'nextpagetoken', 'prevpagetoken', 'continuationtoken', 'cursortoken'])
 
 const TOKEN_FIELD_SPECS: ReadonlyMap<string, MintedSpec> = new Map<string, MintedSpec>([
-  ...(['token', 'sessiontoken', 'sessionid', 'authtoken', 'bearertoken'] as const).map(k => [k, SESSION_BEARER] as const),
-  ...(['accesstoken', 'idtoken', 'refreshtoken', 'pat', 'pattoken', 'scopedtoken', 'invitetoken', 'invitationtoken', 'delegationtoken'] as const).map(k => [k, SCOPED_BEARER] as const),
+  ...(['token', 'sessiontoken', 'sessionid', 'authtoken', 'bearertoken', 'bearer', 'jwt'] as const).map(k => [k, SESSION_BEARER] as const),
+  ...(['accesstoken', 'idtoken', 'refreshtoken', 'pat', 'pattoken', 'scopedtoken', 'invitetoken', 'invitationtoken', 'delegationtoken', 'scimtoken'] as const).map(k => [k, SCOPED_BEARER] as const),
   ...(['apikey', 'servicekey'] as const).map(k => [k, API_KEY_HDR] as const),
   ['delegationkey', DELEGATION_HDR],
   ...(['signingkey', 'signingsecret', 'signingsalt', 'signingmaterial', 'hmacsecret', 'hmackey', 'webhooksecret', 'webhookkey', 'webhooksalt', 'leakedsecret', 'secret', 'secrettoken', 'salt'] as const).map(k => [k, SIGNING_KEY_SPEC] as const),
 ])
 
 const RESPONSE_HEADER_SPECS: Readonly<Record<string, MintedSpec>> = {
-  'x-api-key': API_KEY_HDR,
-  'x-delegation-key': DELEGATION_HDR,
+  'x-api-key': API_KEY_HDR, 'x-delegation-key': DELEGATION_HDR,
   'x-auth-token': { kind: 'session', transport: { kind: 'header', headerName: 'x-auth-token' } },
   'x-session-token': { kind: 'session', transport: { kind: 'header', headerName: 'x-session-token' } },
-  'x-signing-key': SIGNING_KEY_SPEC,
-  'x-signing-salt': SIGNING_KEY_SPEC,
-  'x-webhook-secret': SIGNING_KEY_SPEC,
-  'x-hmac-secret': SIGNING_KEY_SPEC,
+  'x-signing-key': SIGNING_KEY_SPEC, 'x-signing-salt': SIGNING_KEY_SPEC, 'x-webhook-secret': SIGNING_KEY_SPEC, 'x-hmac-secret': SIGNING_KEY_SPEC,
 }
 
 const NON_SECRET_DIAGNOSTIC_WORDS: ReadonlySet<string> = new Set([
@@ -95,10 +69,15 @@ const isWordBoundaryBreak = (code: number): boolean => !((code >= 48 && code <= 
 const isUnquotedStop = (code: number): boolean => code <= 0x20 || code === 0x7f || code === 44 || code === 59 || code === 125 || code === 93 || code === 41 || code === 34 || code === 39 || code === 60 || code === 62 || code === 38
 
 function lookupFieldSpec(rawKey: string): MintedSpec | undefined {
-  const direct = TOKEN_FIELD_SPECS.get(normalizeFieldKey(rawKey))
-  if (direct) return direct
   const lower = rawKey.toLowerCase()
-  return lower.startsWith('data-') ? TOKEN_FIELD_SPECS.get(normalizeFieldKey(lower.slice(5))) : undefined
+  const norm = normalizeFieldKey(lower.startsWith('data-') ? lower.slice(5) : lower)
+  const direct = TOKEN_FIELD_SPECS.get(norm)
+  if (direct) return direct
+  if (norm.endsWith('secret') || norm.endsWith('salt') || norm.endsWith('signingkey') || norm.endsWith('hmackey') || norm.endsWith('webhookkey') || norm.endsWith('signaturekey')) return SIGNING_KEY_SPEC
+  if (norm.endsWith('delegationkey')) return DELEGATION_HDR
+  if (norm.endsWith('apikey') || norm.endsWith('servicekey') || norm.endsWith('accesskey') || norm.endsWith('secretkey') || norm.endsWith('scimkey') || norm.endsWith('adminkey') || norm.endsWith('internalkey') || norm.endsWith('workerkey') || norm.endsWith('clientkey')) return API_KEY_HDR
+  if (norm.endsWith('token') && !NON_AUTH_TOKEN_KEYS.has(norm)) return SCOPED_BEARER
+  return undefined
 }
 
 function isUsableDiagnosticSecret(val: string): boolean {
@@ -107,6 +86,32 @@ function isUsableDiagnosticSecret(val: string): boolean {
   const lower = val.toLowerCase()
   if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('//')) return false
   return !NON_SECRET_DIAGNOSTIC_WORDS.has(lower)
+}
+
+function extractUrlCandidates(rawUrl: string, baseSource: string | null, explicitSignedField: boolean, seenValues: Set<string>, out: MintedCandidate[], maxOut: number): boolean {
+  const val = rawUrl.trim()
+  if (out.length >= maxOut || val.length < 8 || val.length > 1024 || hasControlOrSpace(val)) return false
+  const lower = val.toLowerCase()
+  if (!val.startsWith('/') && !lower.startsWith('http://') && !lower.startsWith('https://')) return false
+  let foundParam = false
+  if (val.includes('?')) {
+    try {
+      const parsed = new URL(val, 'http://local.invalid')
+      for (const [qpKey, qpVal] of parsed.searchParams.entries()) {
+        if (out.length >= maxOut) break
+        if (!URL_QUERY_SECRET_PARAMS.has(normalizeFieldKey(qpKey)) || !isUsableDiagnosticSecret(qpVal) || seenValues.has(qpVal)) continue
+        seenValues.add(qpVal)
+        foundParam = true
+        out.push({ value: qpVal, ...URL_HANDLE_SPEC, source: `${baseSource ?? 'url'}?${qpKey}` })
+      }
+    } catch { /* ignore malformed URL */ }
+  }
+  if (!foundParam && explicitSignedField && val.length <= 512 && !seenValues.has(val) && !val.startsWith('cap:')) {
+    seenValues.add(val)
+    out.push({ value: val, ...URL_HANDLE_SPEC, ...(baseSource ? { source: baseSource } : {}) })
+    return true
+  }
+  return foundParam
 }
 
 /** Zero-RegExp O(n) character scanner for key=value, key: value, CSS custom props, and diagnostic dumps. */
@@ -122,11 +127,12 @@ function scanDiagnosticText(text: string, seenValues: Set<string>, out: MintedCa
     const keyEnd = k + 1
     while (k >= 0 && isKeyIdentChar(text.charCodeAt(k))) k -= 1
     const keyStart = k + 1
-    if (keyEnd - keyStart < 4 || keyEnd - keyStart > 64) continue
+    if (keyEnd - keyStart < 3 || keyEnd - keyStart > 64) continue
     if (quote !== 0) { if (k < 0 || text.charCodeAt(k) !== quote) continue; k -= 1 }
     if (k >= 0 && !isWordBoundaryBreak(text.charCodeAt(k))) continue
     const rawKey = text.slice(keyStart, keyEnd)
-    const spec = lookupFieldSpec(rawKey)
+    const isSigParam = rawKey.toLowerCase() === 'sig'
+    const spec = isSigParam ? URL_HANDLE_SPEC : lookupFieldSpec(rawKey)
     if (!spec) continue
     let j = i + 1
     while (j < n && (text.charCodeAt(j) === 32 || text.charCodeAt(j) === 9)) j += 1
@@ -153,7 +159,7 @@ function scanDiagnosticText(text: string, seenValues: Set<string>, out: MintedCa
     if (!isUsableDiagnosticSecret(val) || seenValues.has(val)) continue
     seenValues.add(val)
     const prefix = rawKey.startsWith('--') ? 'css' : 'text'
-    out.push({ value: val, kind: spec.kind, transport: spec.transport, source: `${prefix}:${rawKey}` })
+    out.push({ value: val, kind: spec.kind, transport: spec.transport, source: isSigParam ? `${prefix}:url?sig` : `${prefix}:${rawKey}` })
   }
 }
 
@@ -171,45 +177,59 @@ export function extractMintedCandidates(response: { readonly status?: number; re
     let parsed: unknown = null
     try { parsed = JSON.parse(slice) } catch { parsed = null }
     const diagnosticTexts: string[] = []
-    const queue: Array<{ node: unknown; depth: number; path: string | null }> = parsed !== null ? [{ node: parsed, depth: 0, path: '$' }] : []
-    for (let visited = 0; queue.length > 0 && visited < 64 && out.length < maxOut; ) {
-      const { node, depth, path } = queue.shift()!
-      if (!node || typeof node !== 'object') continue
+    let visited = 0
+    const walk = (node: unknown, depth: number, path: string | null): void => {
+      if (!node || typeof node !== 'object' || visited >= 64 || out.length >= maxOut) return
       visited += 1
-      if (Array.isArray(node)) { if (depth < 5) node.slice(0, 8).forEach((item, i) => queue.push({ node: item, depth: depth + 1, path: path !== null && !path.endsWith(']') ? `${path}[${i}]` : null })); continue }
+      if (Array.isArray(node)) { if (depth < 5) node.slice(0, 8).forEach((item, i) => walk(item, depth + 1, path !== null && !path.endsWith(']') ? `${path}[${i}]` : null)); return }
       const rec = node as Record<string, unknown>
       const hint = typeof rec.header === 'string' ? rec.header : (typeof rec.headerName === 'string' ? rec.headerName : '')
       const customHdr = hint.trim().toLowerCase().startsWith('x-') ? hint.trim().toLowerCase() : null
       for (const [key, val] of Object.entries(rec)) {
+        if (out.length >= maxOut) break
         const childPath = path !== null && SAFE_JSON_KEY_RE.test(key) && path.length < 200 ? `${path}.${key}` : null
         if (typeof val === 'string') {
-          const spec = val.length >= 8 && val.length <= 512 ? TOKEN_FIELD_SPECS.get(normalizeFieldKey(key)) : undefined
+          const normKey = normalizeFieldKey(key)
+          const spec = isUsableDiagnosticSecret(val) ? lookupFieldSpec(key) : undefined
           if (spec && !seenValues.has(val)) {
             seenValues.add(val)
             const transport: GridCapabilityTransport = customHdr !== null && spec.kind !== 'signing_key' ? { kind: 'header', headerName: customHdr } : spec.transport
             out.push({ value: val, kind: spec.kind, transport, ...(childPath !== null ? { source: childPath } : {}) })
+          } else if (SIGNED_URL_KEYS.has(normKey) || (val.includes('?') && (val.startsWith('/') || val.toLowerCase().startsWith('http://') || val.toLowerCase().startsWith('https://')))) {
+            extractUrlCandidates(val, childPath, SIGNED_URL_KEYS.has(normKey), seenValues, out, maxOut)
+          } else if (JOB_HANDLE_KEYS.has(normKey) && isUsableDiagnosticSecret(val) && !seenValues.has(val)) {
+            seenValues.add(val)
+            out.push({ value: val, ...URL_HANDLE_SPEC, ...(childPath !== null ? { source: childPath } : {}) })
           } else if (!spec && diagnosticTexts.length < 24 && val.length >= 12 && (val.includes('=') || val.includes(':'))) {
             diagnosticTexts.push(val)
           }
-        } else if (depth < 5 && val && typeof val === 'object') queue.push({ node: val, depth: depth + 1, path: childPath })
+        } else if (depth < 5 && val && typeof val === 'object') walk(val, depth + 1, childPath)
       }
     }
+    if (parsed !== null) walk(parsed, 0, '$')
     if (parsed === null) scanDiagnosticText(slice, seenValues, out, maxOut)
     else for (const diag of diagnosticTexts) { if (out.length >= maxOut) break; scanDiagnosticText(diag, seenValues, out, maxOut) }
   }
   for (const [k, v] of Object.entries(response.headers ?? {})) {
     if (typeof v !== 'string' || v.length === 0 || out.length >= maxOut) continue
-    const lower = k.toLowerCase()
+    const lower = k.toLowerCase(), trimmed = v.trim()
     if (lower === 'set-cookie') {
       const pair = (v.split(';')[0] ?? '').trim()
-      if (pair.length >= 8 && pair.includes('=') && !seenValues.has(pair)) {
-        seenValues.add(pair)
-        out.push({ value: pair, kind: 'session', transport: { kind: 'cookie' }, source: 'header:set-cookie' })
+      if (pair.length >= 8 && pair.includes('=') && !seenValues.has(pair)) { seenValues.add(pair); out.push({ value: pair, kind: 'session', transport: { kind: 'cookie' }, source: 'header:set-cookie' }) }
+    } else if (lower === 'location') {
+      extractUrlCandidates(trimmed, 'header:location', false, seenValues, out, maxOut)
+    } else if (lower === 'authorization') {
+      const tok = trimmed.toLowerCase().startsWith('bearer ') ? trimmed.slice(7).trim() : trimmed
+      if (isUsableDiagnosticSecret(tok) && !seenValues.has(tok)) { seenValues.add(tok); out.push({ value: tok, ...SESSION_BEARER, source: 'header:authorization' }) }
+    } else if (RESPONSE_HEADER_SPECS[lower] && trimmed.length >= 8 && !seenValues.has(trimmed)) {
+      seenValues.add(trimmed); out.push({ value: trimmed, ...RESPONSE_HEADER_SPECS[lower]!, source: `header:${lower}` })
+    } else if (lower.startsWith('x-') && isUsableDiagnosticSecret(trimmed) && !seenValues.has(trimmed)) {
+      const hdrSpec = lookupFieldSpec(lower.slice(2))
+      if (hdrSpec) {
+        seenValues.add(trimmed)
+        const transport: GridCapabilityTransport = hdrSpec.kind === 'signing_key' ? hdrSpec.transport : { kind: 'header', headerName: lower }
+        out.push({ value: trimmed, kind: hdrSpec.kind, transport, source: `header:${lower}` })
       }
-    } else if (RESPONSE_HEADER_SPECS[lower] && v.trim().length >= 8 && !seenValues.has(v.trim())) {
-      const trimmed = v.trim()
-      seenValues.add(trimmed)
-      out.push({ value: trimmed, ...RESPONSE_HEADER_SPECS[lower]!, source: `header:${lower}` })
     }
   }
   return out
@@ -233,7 +253,7 @@ export function buildMintedCapabilitySummaries(
   for (const id of mintedIds) {
     const cap = getCapability(id), rec = vault.get(id)
     if (!cap || !rec) continue
-    const transport = transportLabel(rec.transport)
+    const transport = cap.kind !== 'signing_key' && rec.transport.kind === 'signing_key' ? 'url' : transportLabel(rec.transport)
     mintedTransports[id] = transport
     const source = nodes.find(n => n.capabilityId === id)?.sourceSelector
     capabilitiesMinted.push({ id: `cap:${id}`, kind: cap.kind, transport, ...(source ? { source } : {}) })
@@ -300,55 +320,31 @@ export function normalizeHttpOriginAndPath(
   rawOrigin: unknown,
   rawPath: unknown,
 ): { ok: true; origin: string; rawOriginTrimmed: string; path: string } | { ok: false; errorCode: 'MALFORMED_ORIGIN' | 'MALFORMED_PATH'; message: string; hint: string } {
-  if (typeof rawOrigin !== 'string' || rawOrigin.trim().length === 0) {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: 'http_send requires a non-empty origin string.', hint: 'Pass a valid http(s) origin such as http://127.0.0.1:PORT.' }
-  }
+  const errO = (message: string, hint: string) => ({ ok: false as const, errorCode: 'MALFORMED_ORIGIN' as const, message, hint })
+  const errP = (message: string, hint: string) => ({ ok: false as const, errorCode: 'MALFORMED_PATH' as const, message, hint })
+  if (typeof rawOrigin !== 'string' || rawOrigin.trim().length === 0) return errO('http_send requires a non-empty origin string.', 'Pass a valid http(s) origin such as http://127.0.0.1:PORT.')
   const originTrimmed = rawOrigin.trim()
-  if (hasControlOrSpace(originTrimmed)) {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Origin contains whitespace or control characters: ${summarizeText(originTrimmed)}`, hint: 'Pass only scheme://host[:port] with no spaces or control characters.' }
-  }
+  if (hasControlOrSpace(originTrimmed)) return errO(`Origin contains whitespace or control characters: ${summarizeText(originTrimmed)}`, 'Pass only scheme://host[:port] with no spaces or control characters.')
   let parsedOrigin: URL
-  try {
-    parsedOrigin = new URL(originTrimmed)
-  } catch {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Origin is not a valid URL: ${summarizeText(originTrimmed)}`, hint: 'Include scheme and host, e.g. http://127.0.0.1:PORT.' }
-  }
-  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
-    return { ok: false, errorCode: 'MALFORMED_ORIGIN', message: `Unsupported origin protocol '${parsedOrigin.protocol}'.`, hint: 'Use an approved http:// or https:// target origin.' }
-  }
-  if (typeof rawPath !== 'string') {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: 'http_send requires path to be a string.', hint: 'Pass a relative path starting with / (e.g. /v1/orgs).' }
-  }
+  try { parsedOrigin = new URL(originTrimmed) } catch { return errO(`Origin is not a valid URL: ${summarizeText(originTrimmed)}`, 'Include scheme and host, e.g. http://127.0.0.1:PORT.') }
+  if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') return errO(`Unsupported origin protocol '${parsedOrigin.protocol}'.`, 'Use an approved http:// or https:// target origin.')
+  if (typeof rawPath !== 'string') return errP('http_send requires path to be a string.', 'Pass a relative path starting with / (e.g. /v1/orgs).')
   let trimmedPath = rawPath.trim()
-  if (hasControlOrSpace(trimmedPath)) {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path contains whitespace or control characters: ${summarizeText(trimmedPath)}`, hint: 'URL-encode spaces and remove control characters; pass a clean relative /path.' }
-  }
-  if (trimmedPath.length === 0) {
-    trimmedPath = '/'
-  } else if (trimmedPath.startsWith('http://') || trimmedPath.startsWith('https://')) {
+  if (hasControlOrSpace(trimmedPath)) return errP(`Path contains whitespace or control characters: ${summarizeText(trimmedPath)}`, 'URL-encode spaces and remove control characters; pass a clean relative /path.')
+  if (trimmedPath.length === 0) trimmedPath = '/'
+  else if (trimmedPath.startsWith('http://') || trimmedPath.startsWith('https://')) {
     try {
       const full = new URL(trimmedPath)
-      if (full.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) {
-        return { ok: false, errorCode: 'MALFORMED_PATH', message: `Full URL path origin '${full.origin}' does not match origin '${parsedOrigin.origin}'.`, hint: 'Put scheme+host in origin and pass only the relative /path in path.' }
-      }
+      if (full.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) return errP(`Full URL path origin '${full.origin}' does not match origin '${parsedOrigin.origin}'.`, 'Put scheme+host in origin and pass only the relative /path in path.')
       trimmedPath = `${full.pathname}${full.search}`
-    } catch {
-      return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path URL is malformed: ${summarizeText(trimmedPath)}`, hint: 'Pass a relative path starting with / (e.g. /v1/resource).' }
-    }
-  } else if (trimmedPath.startsWith('//')) {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Protocol-relative path is not allowed: ${summarizeText(trimmedPath)}`, hint: 'Pass a single-slash relative path like /v1/resource.' }
-  } else if (!trimmedPath.startsWith('/')) {
-    trimmedPath = `/${trimmedPath}`
-  }
+    } catch { return errP(`Path URL is malformed: ${summarizeText(trimmedPath)}`, 'Pass a relative path starting with / (e.g. /v1/resource).') }
+  } else if (trimmedPath.startsWith('//')) return errP(`Protocol-relative path is not allowed: ${summarizeText(trimmedPath)}`, 'Pass a single-slash relative path like /v1/resource.')
+  else if (!trimmedPath.startsWith('/')) trimmedPath = `/${trimmedPath}`
   try {
     const resolved = new URL(trimmedPath, parsedOrigin.origin)
-    if (resolved.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) {
-      return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path resolved outside origin '${parsedOrigin.origin}'.`, hint: 'Pass a relative path starting with / without host overrides.' }
-    }
+    if (resolved.origin.toLowerCase() !== parsedOrigin.origin.toLowerCase()) return errP(`Path resolved outside origin '${parsedOrigin.origin}'.`, 'Pass a relative path starting with / without host overrides.')
     return { ok: true, origin: parsedOrigin.origin.toLowerCase(), rawOriginTrimmed: parsedOrigin.origin, path: trimmedPath }
-  } catch {
-    return { ok: false, errorCode: 'MALFORMED_PATH', message: `Path is malformed: ${summarizeText(trimmedPath)}`, hint: 'Pass a valid relative path starting with / (e.g. /v1/resource).' }
-  }
+  } catch { return errP(`Path is malformed: ${summarizeText(trimmedPath)}`, 'Pass a valid relative path starting with / (e.g. /v1/resource).') }
 }
 
 export function transportLabel(t: GridCapabilityTransport): string {
@@ -593,10 +589,17 @@ export function matchHostExchangeIds(
   vulnClass?: string,
 ): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string; revocationExchangeId?: string } {
   const used = new Set<string>()
+  const pathMatches = (recPath: string, draftPath: string): boolean => {
+    if (recPath === draftPath) return true
+    if (!draftPath.includes('cap:cap')) return false
+    const rs = recPath.split('/'), ds = draftPath.split('/')
+    if (ds.length === 2 && ds[1]!.startsWith('cap:cap')) return recPath.startsWith('/')
+    return rs.length === ds.length && ds.every((d, i) => d === rs[i] || (d.includes('cap:cap') && rs[i]!.length > 0))
+  }
   const pick = (origin: string, method: string, path: string, status?: number, maxIdx = recorded.length - 1, preferredPersona?: string): string | undefined => {
-    const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0], pref = (preferredPersona ?? '').trim().toLowerCase()
+    const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0] ?? '/', pref = (preferredPersona ?? '').trim().toLowerCase()
     const matches = (ex: DerivedScriptRecordedExchange): boolean =>
-      !used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && ex.pathAndQuery.split('?')[0] === p && (status === undefined || ex.status === status)
+      !used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && pathMatches(ex.pathAndQuery.split('?')[0] ?? '/', p) && (status === undefined || ex.status === status)
     if (pref && pref !== 'anon' && pref !== 'anonymous') {
       for (let i = Math.min(maxIdx, recorded.length - 1); i >= 0; i -= 1) {
         const ex = recorded[i]!
