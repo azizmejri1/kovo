@@ -12,6 +12,11 @@
     "src/server/kernel/floor/engine-verdicts.ts",
     "src/server/kernel/floor/recipe-verdicts.ts",
     "src/server/kernel/index.ts",
+    "src/server/kernel/invariants/baseline-disclosure.ts",
+    "src/server/kernel/invariants/credential-provenance.ts",
+    "src/server/kernel/invariants/crypto-forgery.ts",
+    "src/server/kernel/invariants/index.ts",
+    "src/server/kernel/invariants/state-witness.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/receipts/composite-host.ts",
     "src/server/kernel/receipts/composite-script.ts",
@@ -163,6 +168,57 @@
       "reachableFrom": [
         "src/server/kernel/oracles/effect-typing.ts::re-export",
         "src/server/kernel/spi.ts::re-export"
+      ]
+    },
+    {
+      "file": "src/server/kernel/invariants/baseline-disclosure.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/invariants/credential-provenance.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/invariants/crypto-forgery.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/invariants/index.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/invariants/state-witness.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/proof-receipt.ts::verifyReceipt",
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
     },
     {

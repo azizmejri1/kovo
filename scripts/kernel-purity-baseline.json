@@ -4,15 +4,15 @@
   "totals": {
     "disallowed-node-import": 0,
     "external-value-import": 10,
-    "module-level-mutable-state": 86,
+    "module-level-mutable-state": 82,
     "nondeterministic-call": 7,
     "async-in-verdict-core": 0,
     "async-in-runner": 10
   },
-  "total": 113,
+  "total": 109,
   "files": {
     "src/server/causal-proof-compiler.ts": {
-      "module-level-mutable-state": 12
+      "module-level-mutable-state": 9
     },
     "src/server/composite-receipt.ts": {
       "external-value-import": 1,
@@ -49,7 +49,7 @@
       "nondeterministic-call": 5
     },
     "src/server/v8-oracle-families.ts": {
-      "module-level-mutable-state": 8
+      "module-level-mutable-state": 7
     },
     "src/server/v8-oracle-hydrate.ts": {
       "module-level-mutable-state": 27

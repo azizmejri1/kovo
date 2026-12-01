@@ -83,7 +83,7 @@ import {
 import { evaluateMustBeNonPublicStage } from './proof-kernel/publicness.ts'
 export { normalizeRequestCarrier }
 export type { NormalizedRequestCarrier, RequestCarrierInput }
-import { evaluateOriginParity, extractTenantMarkers, hasBracketingBaselineDelta, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, normalizeExchangeOrigin, selectVerifiedPostMutationReadback } from './v8-oracle-families.ts'
+import { hasBracketingBaselineDelta, selectVerifiedPostMutationReadback } from './kernel/invariants/state-witness.ts'; import { evaluateOriginParity, extractTenantMarkers, intermediateLifecycleState, isCapabilityMintReadback, isJobOrHandleStub, normalizeExchangeOrigin } from './v8-oracle-families.ts'
 import { deriveBooleanRemediationCode, deriveImpactRemediationCode, type OracleFailureCode } from './retry-governor.ts'
 import { assessSignedUrlMintDifferential, type SignedUrlMintExchange } from './kernel/support/signed-url-mint.ts'
 import {

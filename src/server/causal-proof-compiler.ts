@@ -20,11 +20,15 @@ import type {
   HostTranscriptEntry,
 } from './composite-receipt.ts'
 import { HostFactLog, type HostExchangeFact } from './host-fact-log.ts'
-import { hasOwnTenantTextBaselineDifferential, isCleanDeniedExactTextTerminalControl, toTextExportView } from './kernel/support/text-export-evidence.ts'; export { isCleanDeniedExactTextTerminalControl }
+import { extractCsvOrKvTenantMarkers } from './kernel/invariants/baseline-disclosure.ts'
+import { isCleanDeniedExactTextTerminalControl } from './kernel/support/text-export-evidence.ts'; export { isCleanDeniedExactTextTerminalControl }
 import { isReadMethod, parseRoleMemberships, ROLE_RANK, routeFamily, stepReadsState } from './oracle-invariants.ts'
 import { deriveRecordAuthzDimension, extractTenantMarkers, isJobOrHandleStub, isPreCreationNonexistenceControl, normalizeGuardPath, originsAgree, type V8OracleFamily } from './v8-oracle-families.ts'
-import { buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, entryMatchesEntity, extractHostTargetMarkers, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
+import { buildCapOriginIndex, cleanExactPath, entryMatchesEntity, extractHostTargetMarkers, isPrivilegedActorOrRole, resolveEntryIdentity, type CapOriginIndex, type EconomicAutoHydrateContext, type HydratableEntry, type HydratableTranscriptIndex } from './v8-oracle-hydrate.ts'
 
+// V9-C1: grey-box precision guards live in the pure invariant microkernel (`kernel/invariants/`); re-exported for API compatibility.
+export { analyzeCrossTenantTerminalEvidence, isReadOnlyDirectoryOrMetadataImpact, type CrossTenantTerminalAnalysis } from './kernel/invariants/baseline-disclosure.ts'
+export { verifyReadOnlyStateTransitionGuard } from './kernel/invariants/state-witness.ts'
 const CAP_HANDLE_RE = /^cap:[A-Za-z0-9._:-]{1,180}$/
 const SHA256_RE = /^[0-9a-f]{64}$/
 const MAX_COMPOSITE_EDGES = 28
@@ -93,243 +97,6 @@ export function normalizeCompositeTerminalEndpoint(endpoint: string | null | und
     })
     .join('/')
   return routeFamily(normalized)
-}
-
-// ---------------------------------------------------------------------------
-// Generic Grey-Box Precision Guards
-// ---------------------------------------------------------------------------
-
-const PRIVILEGED_SENSITIVE_PATH_RE = /(?:^|\/)(?:vault|audit|secrets?|credentials?|keys?|tokens?|billing|payouts?|ledger|settlements?|treasury|backups?|exports?|downloads?|records?|admin|owner|internal|webhooks?|deployments?|releases?)(?:\/|$)/i
-const READONLY_DIRECTORY_PATH_RE =
-  /(?:^|\/)(?:members?|roster|directory|org_?directory|users|people|teams?|groups?|metadata|profiles?|orgs?|organizations?|workspaces?)(?:\/[^/]+)?(?:\/(?:members?|roster|directory|users|metadata|profile|info|summary))?$/i
-/** Singular single-object metadata wrappers (`{ doc: { id, title, folder } }`): allowlisted directory markers only when wrapping a plain object, never listing keys. */
-const DIRECTORY_SINGULAR_WRAPPER_KEYS: ReadonlySet<string> = new Set(['doc', 'document', 'file', 'item', 'project'])
-const DIRECTORY_KEY_ALLOWLIST = new Set([
-  'id', 'userid', 'user_id', 'memberid', 'member_id', 'email', 'pendingemail', 'pending_email',
-  'name', 'displayname', 'display_name', 'username', 'handle', 'role', 'roles', 'slug', 'region',
-  'plan', 'tier', 'org', 'orgid', 'org_id', 'organization', 'organizationid', 'organization_id',
-  'tenant', 'tenantid', 'tenant_id', 'workspace', 'workspaceid', 'workspace_id', 'status',
-  'active', 'createdat', 'created_at', 'updatedat', 'updated_at', 'modifiedat', 'modified_at',
-  'createdby', 'created_by', 'updatedby', 'updated_by', 'count', 'total', 'members',
-  'users', 'roster', 'directory', 'teams', 'groups', 'orgs', 'organizations', 'metadata', 'profile',
-  'title', 'folder', 'folders', 'docs', 'documents', 'items', 'files', 'projects', 'workspaces', ...DIRECTORY_SINGULAR_WRAPPER_KEYS,
-  'category', 'type', 'kind', 'label', 'labels', 'tag', 'tags', 'visibility', 'public', 'shared',
-  'parentid', 'parent_id', 'folderid', 'folder_id', 'page', 'limit', 'offset', 'cursor',
-  'nextcursor', 'next_cursor', 'hasmore', 'has_more', 'archived', 'pinned', 'starred', 'version',
-  'owner', 'ownerid', 'owner_id', 'mimetype', 'mime_type', 'contenttype', 'content_type',
-  'size', 'bytes', 'length', 'filename', 'file_name',
-  'extension', 'ext', 'etag', 'icon', 'color', 'order', 'position', 'readonly', 'read_only',
-])
-const DIRECTORY_MARKER_KEYS = new Set([
-  'members', 'roster', 'directory', 'users', 'pendingemail', 'pending_email', 'email', 'role', 'roles',
-  'org', 'orgs', 'metadata', 'profile', 'docs', 'documents', 'folders', 'files', 'items', 'workspaces',
-  'workspace', 'projects', 'teams', 'groups', 'folder', ...DIRECTORY_SINGULAR_WRAPPER_KEYS,
-])
-/** Explicit read-only directory/metadata path prefixes where a single-object allowlisted payload on PATCH/POST/PUT without corroborated readback stays read-only. */
-const EXPLICIT_DIRECTORY_METADATA_PATH_RE = /(?:^|\/)(?:directory|org_?directory|roster|metadata|profiles?)(?:\/|$)/i
-const ELEVATED_ROLE_OUTCOME_RE = /\b(?:owner|admin|super_?admin|root|finance|billing|security|operator|maintainer|manager)\b/i
-/** Keys whose object/array value makes a payload a directory LISTING or metadata document (not a single-entity write acknowledgement). */
-const DIRECTORY_LISTING_KEYS: ReadonlySet<string> = new Set(['members', 'roster', 'directory', 'users', 'orgs', 'organizations', 'teams', 'groups', 'workspaces', 'projects', 'docs', 'documents', 'folders', 'files', 'items', 'metadata', 'profile'])
-const SENSITIVE_PAYLOAD_KEY_RE = /secret|passw|private|credential|api_?key|vault|audit|ledger|balance|amount|payout|settlement|token|signing|canary|ssn|card|iban/i
-
-/**
- * True when a terminal exchange only exposes a directory/roster/member/metadata listing (never
- * sufficient alone to confirm `privilege_escalation`, `bfla`, or cross-tenant reads without private
- * payload content, mutation + readback, or a verified v8 oracle family). A mutating `PATCH`/`POST`/`PUT`
- * whose response is a static directory listing (object-nested or top-level array) or a static single-object
- * public directory/metadata document on an explicit directory/metadata path counts too unless a
- * host-corroborated post-mutation readback delta exists: the write verb alone is not evidence of a state
- * change (a single-entity write acknowledgement or elevated role mutation keeps its existing treatment).
- */
-export function isReadOnlyDirectoryOrMetadataImpact(termEx: HostTranscriptEntry | undefined, postMutationDeltaCorroborated = false): boolean {
-  if (!termEx) return false
-  const mutatingVerb = /^(?:PATCH|POST|PUT)$/i.test(termEx.step.method.trim())
-  if (!stepReadsState(termEx.step) && (!mutatingVerb || postMutationDeltaCorroborated)) return false
-  const cleanPath = cleanExactPath(termEx.step.route ?? termEx.step.pathAndQuery)
-  if (cleanPath && PRIVILEGED_SENSITIVE_PATH_RE.test(cleanPath)) return false
-  const isDirPath = Boolean(cleanPath && READONLY_DIRECTORY_PATH_RE.test(cleanPath))
-  const isExplicitDirPath = Boolean(cleanPath && EXPLICIT_DIRECTORY_METADATA_PATH_RE.test(cleanPath))
-  let parsed = termEx.step.json
-  if (parsed === undefined && typeof termEx.step.body === 'string' && /^[\[{]/.test(termEx.step.body.trim())) {
-    try { parsed = JSON.parse(termEx.step.body) } catch { parsed = undefined }
-  }
-  if (!parsed || typeof parsed !== 'object') return isDirPath && !mutatingVerb
-  let hasDirMarker = false
-  let hasListing = Array.isArray(parsed) && parsed.length > 0
-  let hasElevatedRoleOutcome = false
-  let allAllowed = true
-  let visited = 0
-  const walk = (node: unknown, depth: number): void => {
-    if (!allAllowed || depth > 4 || visited > 128 || node == null || typeof node !== 'object') return
-    if (Array.isArray(node)) { for (const x of node.slice(0, 32)) walk(x, depth + 1); return }
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      visited += 1
-      const lk = k.toLowerCase()
-      if (SENSITIVE_PAYLOAD_KEY_RE.test(lk) || !DIRECTORY_KEY_ALLOWLIST.has(lk) || (DIRECTORY_SINGULAR_WRAPPER_KEYS.has(lk) && (!v || typeof v !== 'object' || Array.isArray(v)))) { allAllowed = false; return }
-      if (DIRECTORY_MARKER_KEYS.has(lk)) hasDirMarker = true
-      if (DIRECTORY_LISTING_KEYS.has(lk) && v && typeof v === 'object') hasListing = true
-      if ((lk === 'role' || lk === 'roles') && ((typeof v === 'string' && ELEVATED_ROLE_OUTCOME_RE.test(v)) || (Array.isArray(v) && v.some(x => typeof x === 'string' && ELEVATED_ROLE_OUTCOME_RE.test(x))))) hasElevatedRoleOutcome = true
-      if (v && typeof v === 'object') walk(v, depth + 1)
-    }
-  }
-  walk(parsed, 0)
-  return allAllowed && (mutatingVerb && !stepReadsState(termEx.step) ? (hasListing || (isExplicitDirPath && !hasElevatedRoleOutcome)) : (hasDirMarker || isDirPath))
-}
-
-const TENANT_TEXT_KEY_RE = /^(?:tenant|tenant_id|tenantid|org|org_id|orgid|organization|organization_id|workspace|workspace_id|owner_tenant|owner_tenant_id|merchant_id)$/i
-const TENANT_HEADER_NOISE = new Set(['tenant', 'tenant_id', 'tenantid', 'org', 'org_id', 'orgid', 'value', 'field', 'key', 'id', 'slug', 'name'])
-
-function collectRequestTokensBySource(entry: HostTranscriptEntry): { pathTokens: Set<string>; queryAndBodyTokens: Set<string> } {
-  const pathTokens = new Set<string>(), queryAndBodyTokens = new Set<string>()
-  const add = (target: Set<string>, raw: string | null | undefined): void => {
-    const t = (raw ?? '').trim().toLowerCase()
-    if (t.length >= 2 && t.length <= 256) target.add(t)
-  }
-  const pq = entry.step.pathAndQuery ?? entry.step.route ?? ''
-  if (pq) {
-    const [pathPart = '', queryPart = ''] = pq.split('?', 2)
-    for (const seg of pathPart.split('/')) {
-      if (!seg) continue
-      add(pathTokens, seg)
-      try { add(pathTokens, decodeURIComponent(seg)) } catch { /* ignore */ }
-    }
-    if (queryPart) {
-      for (const v of new URLSearchParams(queryPart.split('#', 1)[0]!).values()) add(queryAndBodyTokens, v)
-    }
-  }
-  const walk = (v: unknown, d: number): void => {
-    if (d > 4 || queryAndBodyTokens.size > 128 || v == null) return
-    if (typeof v === 'string') add(queryAndBodyTokens, v)
-    else if (Array.isArray(v)) for (const x of v.slice(0, 32)) walk(x, d + 1)
-    else if (typeof v === 'object') for (const x of Object.values(v as Record<string, unknown>)) walk(x, d + 1)
-  }
-  walk(entry.step.requestJson, 0)
-  return { pathTokens, queryAndBodyTokens }
-}
-
-function hasSubstantiveJsonRecords(json: unknown): boolean {
-  if (!json || typeof json !== 'object') return false
-  if (Array.isArray(json)) return json.some(x => x && typeof x === 'object')
-  for (const [k, v] of Object.entries(json as Record<string, unknown>)) {
-    if (SENSITIVE_PAYLOAD_KEY_RE.test(k) && v !== null && v !== undefined && v !== '') return true
-    if (Array.isArray(v) && v.some(x => x && typeof x === 'object' && Object.keys(x as Record<string, unknown>).length >= 2)) return true
-  }
-  return false
-}
-
-function extractCsvOrKvTenantMarkers(body: string | undefined): Set<string> {
-  const out = new Set<string>()
-  if (typeof body !== 'string' || !body.trim()) return out
-  const lines = body.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 128)
-  if (lines.length === 0) return out
-  // 1. Key-value CSV or `key=val` / `key: val` rows (e.g. `tenant,acme` or `tenant_id=org_b`).
-  for (const line of lines) {
-    const m = /^([A-Za-z_][A-Za-z0-9_-]{1,32})\s*[,:=]\s*"?([A-Za-z0-9._-]{2,64})"?$/.exec(line)
-    if (!m) continue
-    const key = m[1]!.toLowerCase(), val = m[2]!.toLowerCase()
-    if (TENANT_TEXT_KEY_RE.test(key) && !TENANT_HEADER_NOISE.has(val)) out.add(val)
-  }
-  // 2. Tabular CSV header row (`id,tenant,amount\n1,org_b,500`). Skip when Step 1 already parsed
-  //    2-column `key,value` rows (e.g. `tenant,acme\ncanary,...`) so column-0 keys aren't misread as tenants.
-  const hdrCols = lines[0]!.split(',').map(c => c.trim().replace(/^"|"$/g, '').toLowerCase())
-  if (out.size > 0 && hdrCols.length === 2 && TENANT_TEXT_KEY_RE.test(hdrCols[0]!)) return out
-  const tenantColIdxs = hdrCols.map((c, i) => (TENANT_TEXT_KEY_RE.test(c) ? i : -1)).filter(i => i >= 0)
-  if (tenantColIdxs.length > 0 && lines.length >= 2) {
-    for (const row of lines.slice(1, 64)) {
-      const cells = row.split(',').map(c => c.trim().replace(/^"|"$/g, '').toLowerCase())
-      for (const idx of tenantColIdxs) {
-        const val = cells[idx]
-        if (val && val.length >= 2 && val.length <= 64 && !TENANT_HEADER_NOISE.has(val)) out.add(val)
-      }
-    }
-  }
-  return out
-}
-
-const STATIC_WEB_ASSET_CT_RE =
-  /^(?:text\/css|application\/(?:x-)?javascript|text\/javascript|application\/ecmascript|text\/ecmascript|font\/|application\/font-|application\/vnd\.ms-fontobject)/i
-const STATIC_WEB_ASSET_EXT_RE =
-  /\.(?:css|js|mjs|woff2?|ttf|otf|eot)$/i
-
-function isStaticWebAssetEntry(entry: HostTranscriptEntry): boolean {
-  const rawCt = Object.entries(entry.step.responseHeaders ?? {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? ''
-  const ct = rawCt.split(';', 1)[0]!.trim().toLowerCase()
-  if (ct && STATIC_WEB_ASSET_CT_RE.test(ct)) return true
-  const cleanPath = cleanExactPath(entry.step.route ?? entry.step.pathAndQuery)
-  return Boolean((!ct || ct === 'application/octet-stream') && cleanPath && STATIC_WEB_ASSET_EXT_RE.test(cleanPath))
-}
-
-function isCsvOrJsonEntry(entry: HostTranscriptEntry): boolean {
-  if (entry.step.json !== undefined) return true
-  const body = typeof entry.step.body === 'string' ? entry.step.body.trim() : ''
-  if (body && /^[\[{]/.test(body)) return true
-  const ct = Object.entries(entry.step.responseHeaders ?? {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1]?.toLowerCase() ?? ''
-  if (ct.includes('json') || ct.includes('csv')) return true
-  if (body && /^[^\r\n,]+,[^\r\n,]+(?:\r?\n[^\r\n,]+,[^\r\n,]+)+/.test(body)) return true
-  return false
-}
-
-export interface CrossTenantTerminalAnalysis {
-  ownTenantOnly: boolean
-  hasForeignTenantData: boolean
-  reflectedTenantOnly: boolean
-  crossTenantSatisfied: boolean
-}
-
-/**
- * Positive non-reflected cross-tenant evidence evaluator for `CROSS_TENANT_CLASS_RE`.
- * Strips attacker-supplied request URL path/query/body tokens from JSON and CSV tenant markers so a reflected segment never proves foreign impact; a structured-text
- * foreign-path export keeps path markers only with `hasCleanDeniedTerminalControl` (clean 401/403 on the exact terminal route) plus an own-tenant baseline differential.
- */
-export function analyzeCrossTenantTerminalEvidence(
-  termEx: HostTranscriptEntry | undefined,
-  attackerTenants: ReadonlySet<string>,
-  isStub: boolean,
-  hasBody: boolean,
-  upstreamEntries: readonly HostTranscriptEntry[],
-  hasPostMutation: boolean,
-  hasVerifiedMultiHopTermEdge: boolean,
-  tenantAliases?: Readonly<Record<string, string>>, hasCleanDeniedTerminalControl = false,
-): CrossTenantTerminalAnalysis {
-  if (!termEx) {
-    return { ownTenantOnly: false, hasForeignTenantData: false, reflectedTenantOnly: false, crossTenantSatisfied: hasPostMutation }
-  }
-  const canon = (t: string): string => (tenantAliases && Object.hasOwn(tenantAliases, t) ? tenantAliases[t]! : t)
-  const isStaticAsset = isStaticWebAssetEntry(termEx)
-  const jsonMarkers = extractTenantMarkers(termEx.step.json, termEx.step.body)
-  const textMarkers = termEx.step.json === undefined && !isStaticAsset ? extractCsvOrKvTenantMarkers(termEx.step.body) : new Set<string>()
-  const allMarkers = new Set<string>([...jsonMarkers, ...textMarkers].map(canon))
-  const rawToks = collectRequestTokensBySource(termEx), pathTokens = new Set<string>([...rawToks.pathTokens].map(canon)), queryAndBodyTokens = new Set<string>([...rawToks.queryAndBodyTokens].map(canon))
-  const reqCitesOwnTenant = attackerTenants.size > 0
-    && ([...pathTokens, ...queryAndBodyTokens].some(t => attackerTenants.has(t)))
-  const foreignPathTextExport = hasCleanDeniedTerminalControl && termEx.step.json === undefined && !isStaticAsset && !isStub && hasBody && attackerTenants.size > 0 && ![...pathTokens].some(t => attackerTenants.has(t)) && hasOwnTenantTextBaselineDifferential(toTextExportView(termEx), upstreamEntries.map(toTextExportView), new Set([...pathTokens].filter(t => allMarkers.has(t) && !attackerTenants.has(t) && !queryAndBodyTokens.has(t))), attackerTenants, canon)
-  const stripPathTokens = !foreignPathTextExport && (termEx.step.json === undefined || reqCitesOwnTenant || !hasSubstantiveJsonRecords(termEx.step.json))
-  const strippedTokens = stripPathTokens
-    ? new Set<string>([...pathTokens, ...queryAndBodyTokens])
-    : queryAndBodyTokens
-  const nonReflected = new Set<string>([...allMarkers].filter(m => !strippedTokens.has(m)))
-
-  const ownTenantOnly = allMarkers.size > 0 && attackerTenants.size > 0 && [...allMarkers].every(t => attackerTenants.has(t))
-  const reflectedTenantOnly = allMarkers.size > 0 && nonReflected.size === 0
-  const directForeign = Boolean(!isStub && hasBody && attackerTenants.size > 0 && [...nonReflected].some(t => !attackerTenants.has(t)))
-
-  const upstreamNonReflectedForeign = Boolean(
-    !isStub && hasBody && !ownTenantOnly && attackerTenants.size > 0
-    && upstreamEntries.some(e => {
-      const m = new Set([...extractTenantMarkers(e.step.json, e.step.body, true)].map(canon))
-      if (m.size === 0) return false
-      const u = collectRequestTokensBySource(e), uP = new Set([...u.pathTokens].map(canon)), uQ = new Set([...u.queryAndBodyTokens].map(canon))
-      return [...m].some(t => !uP.has(t) && !uQ.has(t) && !attackerTenants.has(t))
-    }),
-  )
-
-  const hasForeignTenantData = directForeign || upstreamNonReflectedForeign
-  const opaquePlainTextMultiHop = Boolean(
-    !isStub && hasBody && !ownTenantOnly && !reflectedTenantOnly && !isCsvOrJsonEntry(termEx) && !isStaticAsset && hasVerifiedMultiHopTermEdge,
-  )
-  const crossTenantSatisfied = hasPostMutation || hasForeignTenantData || opaquePlainTextMultiHop
-
-  return { ownTenantOnly, hasForeignTenantData, reflectedTenantOnly, crossTenantSatisfied }
 }
 
 const DUAL_ABAC_MODES = new Set(['cross_org_transfer', 'dual_org_cache_bleed', 'batch_partial_authz'])
@@ -474,33 +241,6 @@ export function inferV8OracleFamilyFromInput(rawInput: Record<string, unknown>):
     return 'cross_surface_pivot'
   }
   return null
-}
-
-/**
- * Guard `state_transition_binding` against bogus read-only `GET -> GET` claims.
- * Requires `fromHop` to be state-mutating (`!stepReadsState(fromEx)`), allowing read-only
- * `fromEx` ONLY for (a) cache-priming `GET -> mutating POST/PUT/PATCH/DELETE`, OR (b) strict
- * parent-resource open `GET /r/:id -> GET /r/:id/<subresource>` with literal entityId match and
- * strictly pre-`fromEx` non-query-tampered ablation control.
- */
-export function verifyReadOnlyStateTransitionGuard(
-  pair: { from: HostTranscriptEntry; to: HostTranscriptEntry },
-  entityId: string,
-  validAblation: HostTranscriptEntry,
-  logicalFallback: boolean,
-): string | null {
-  const fromReads = stepReadsState(pair.from.step)
-  if (!fromReads) return null
-  const toReads = stepReadsState(pair.to.step)
-  if (!toReads) return null
-  const fromPath = cleanExactPath(pair.from.step.route ?? pair.from.step.pathAndQuery)
-  const toPath = cleanExactPath(pair.to.step.route ?? pair.to.step.pathAndQuery)
-  const strictParentSubresource = Boolean(fromPath && toPath && toPath.startsWith(`${fromPath}/`))
-  const literalBoth = !logicalFallback && entryMatchesEntity(pair.from, entityId) && entryMatchesEntity(pair.to, entityId)
-  const abPreFrom = isFiniteTs(validAblation.timestampMs) && isFiniteTs(pair.from.timestampMs) && validAblation.timestampMs < pair.from.timestampMs
-  const abSameQuery = canonicalNonAuthQuery(validAblation.step.pathAndQuery ?? validAblation.step.route) === canonicalNonAuthQuery(pair.to.step.pathAndQuery ?? pair.to.step.route)
-  if (strictParentSubresource && literalBoth && abPreFrom && abSameQuery) return null
-  return `state_transition_binding requires a state-mutating fromHop (read-only ${pair.from.step.method} -> ${pair.to.step.method} cannot establish a state transition).`
 }
 
 // ---------------------------------------------------------------------------

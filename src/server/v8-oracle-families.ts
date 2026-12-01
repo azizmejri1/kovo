@@ -4,7 +4,7 @@
  * Defensive QA framing: every rule is a precision falsifier. Missing control arms, unsigned records, non-monotonic timestamps, or hardened responses always fail closed (`satisfied: false`).
  */
 
-import { ROLE_RANK, flattenJson, isReadMethod, normalizeRole, resolvePersonaIdentity, routeFamily, stepReadsState, type ImpactAssessment, type RoleName } from './oracle-invariants.ts'
+import { ROLE_RANK, flattenJson, normalizeRole, resolvePersonaIdentity, routeFamily, stepReadsState, type ImpactAssessment, type RoleName } from './oracle-invariants.ts'
 import type { HydratableEntry } from './v8-oracle-hydrate.ts'
 import { resolveTerminalContractKind } from './oracle-spec.ts'
 import { SENSITIVE_DATA_KEY_RE, SESSION_TOK_RE, classifyTerminalEffect, isVolatileStateKey } from './kernel/oracles/effect-typing.ts'
@@ -922,44 +922,7 @@ export function evaluateOwnScopeTerminalGuard(p: OwnScopeGuardParams): string | 
   return null
 }
 
-/* causal_dag signature-carrier provenance. Hardware MAC-address fields are NOT cryptographic carriers. */
-const SIG_CARRIER_KEY_RE = /(?:^|[-_])(?:sig|signature|hmac|digest|derivation)(?:$|[-_])|signature|hmac/i
-const MAC_CARRIER_KEY_RE = /^(?:(?:x|request|req|message|msg|auth|api|webhook|payload|body|content)[-_])?mac(?:[-_](?:sha\d+|md5|\d+))?$/i
-const SIGNED_URL_QUERY_KEY_RE = /^(?:x-)?sign$|^sig(?:\[\]|\d+)$/i
-/** Cryptographic signature/MAC carrier key (`x-signature`, `stripe-signature`, `hmac`, `x-mac`, ...); never `mac_address` / `device_mac`. */
-export const isSignatureCarrierKey = (key: string): boolean => { const k = key.trim(); return SIG_CARRIER_KEY_RE.test(k) || MAC_CARRIER_KEY_RE.test(k) }
-/** Host-side detector for signature carriers across headers, query params, and (for non-reads) JSON request bodies. */
-export function hasSignatureCarrier(entry: HydratableEntry | undefined, includeBody = true): boolean {
-  if (!entry) return false
-  for (const [k, v] of Object.entries(entry.step.requestHeaders ?? {})) if (isSignatureCarrierKey(k) && (includeBody || (typeof v === 'string' && v.trim().length > 0))) return true
-  const raw = entry.step.pathAndQuery ?? entry.step.route ?? '', q = raw.indexOf('?')
-  if (q >= 0) for (const [k, v] of new URLSearchParams(raw.slice(q + 1).split('#', 1)[0] ?? '').entries()) if ((isSignatureCarrierKey(k) || SIGNED_URL_QUERY_KEY_RE.test(k.trim())) && (includeBody || v.trim().length > 0)) return true
-  const body = entry.step.requestJson
-  return includeBody && Boolean(body && typeof body === 'object' && !Array.isArray(body) && Object.keys(body).some(isSignatureCarrierKey))
-}
-const SIG_DENIED_STATUSES = new Set([401, 403, 404]), SIG_CLASS_RE = /^(?:webhook_forgery|webhook|forged_signature.*)$/i
-export interface SignatureProvenanceGuardParams {
-  normCls: string; hopCount: number; verifiedEdgeCount: number; singleHopProofOk: boolean; termEx: HydratableEntry | undefined; terminalCtrl: HydratableEntry | undefined
-  preChainControlIds: readonly string[]; entriesById: ReadonlyMap<string, HydratableEntry>; hasTermDerivedCrypto: boolean
-  /** A primitive crypto oracle (cryptographic_scope_replay) already verified the in-transcript minting exchange. */
-  hostVerifiedCryptoOracle?: boolean
-}
-/** causal_dag provenance: a 1-hop (`hops < 2`, no verified edge) terminal carrying a signature carrier (or claiming a signature-forgery class) must prove in-DAG emitter/crypto provenance; otherwise fail closed. */
-export function evaluateSignatureProvenanceGuard(p: SignatureProvenanceGuardParams): string | null {
-  const term = p.termEx
-  if (p.singleHopProofOk || p.hopCount >= 2 || p.verifiedEdgeCount > 0 || !term) return null
-  const meth = term.step.method.toUpperCase(), isRead = isReadMethod(meth)
-  if ((isRead && p.hostVerifiedCryptoOracle) || p.hasTermDerivedCrypto || (term.cryptoAttestations?.length ?? 0) > 0) return null
-  const hasSigCarrier = hasSignatureCarrier(term, !isRead)
-  if (!hasSigCarrier && !(!isRead && SIG_CLASS_RE.test(p.normCls))) return null
-  const termFam = routeFamily(term.step.route ?? term.step.pathAndQuery)
-  const hasDeniedCtrl = SIG_DENIED_STATUSES.has(p.terminalCtrl?.step.status ?? 0) || p.preChainControlIds.some(cid => { const c = p.entriesById.get(cid); return Boolean(c && c.step.arm === 'control' && SIG_DENIED_STATUSES.has(c.step.status ?? 0) && c.step.method.toUpperCase() === meth && (!termFam || routeFamily(c.step.route ?? c.step.pathAndQuery) === termFam)) })
-  if (!hasDeniedCtrl && !hasSigCarrier) return null
-  return isRead
-    ? 'signed_url_unproven_capability_provenance: 1-hop signature-bearing read requires >= 2 hops with a verified causal edge or host-attested derived_crypto_binding proving in-DAG signature/capability provenance.'
-    : 'forged_signature_unproven_secret_provenance: 1-hop signature-bearing terminal exchange requires >= 2 hops with a verified causal edge or host-attested derived_crypto_binding proving in-DAG emitter/crypto provenance.'
-}
-
+/* V9-C1: signature-carrier provenance lives in kernel/invariants/crypto-forgery.ts; post-mutation readback witnesses in kernel/invariants/state-witness.ts. */
 /* state_delta_and_conservation readback delta: persisted state must differ from an earlier same-route baseline. */
 function canonicalReadbackState(node: unknown, depth = 0): unknown {
   if (node === null || typeof node !== 'object') return node
@@ -972,49 +935,6 @@ export function readbackStateFingerprint(json: unknown, body?: string): string |
   const parsed = parseJsonOrBody(json, body)
   if (parsed !== undefined) { try { return `json:${JSON.stringify(canonicalReadbackState(parsed))}` } catch { return null } }
   return normStr(body) ? `text:${normStr(body)}` : null
-}
-function normalizedReadbackRoute(e: HydratableEntry): string {
-  const raw = normStr(e.step.pathAndQuery ?? e.step.route); if (!raw) return ''
-  const [path = '', q = ''] = raw.split('?', 2), cleanP = normalizeGuardPath(path), qs = q.split('#', 1)[0] ?? ''
-  const pairs = [...new URLSearchParams(qs).entries()].map(([k, v]) => [k.trim().toLowerCase(), v.trim().toLowerCase()] as const).sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
-  return pairs.length > 0 ? `${cleanP}?${pairs.map(([k, v]) => `${k}=${v}`).join('&')}` : cleanP
-}
-/** Readback `rb`'s state fingerprint plus those of every earlier (pre-probe) same-route/method/actor 2xx baseline read; null when `rb` has no fingerprintable state. */
-function preProbeBaselineFingerprints(rb: HydratableEntry, termEx: HydratableEntry | undefined, entriesById: ReadonlyMap<string, HydratableEntry>): { rbFp: string; baselines: Array<string | null> } | null {
-  const rbFp = readbackStateFingerprint(rb.step.json, rb.step.body), rbRoute = normalizedReadbackRoute(rb)
-  if (!rbFp || !rbRoute) return null
-  const rbMeth = rb.step.method.toUpperCase(), rbActor = normKey(guardActorOf(rb)), baselines: Array<string | null> = []
-  const cutoff = typeof termEx?.timestampMs === 'number' && Number.isFinite(termEx.timestampMs) ? termEx.timestampMs : (typeof rb.timestampMs === 'number' && Number.isFinite(rb.timestampMs) ? rb.timestampMs : null)
-  for (const pre of entriesById.values()) {
-    if (pre.exchangeId === rb.exchangeId || pre.exchangeId === termEx?.exchangeId || !isOk(pre.step.status) || !stepReadsState(pre.step) || pre.step.method.toUpperCase() !== rbMeth) continue
-    if (cutoff !== null && (typeof pre.timestampMs !== 'number' || !Number.isFinite(pre.timestampMs) || pre.timestampMs >= cutoff)) continue
-    if (originsAgree(pre, rb) && normalizedReadbackRoute(pre) === rbRoute && normKey(guardActorOf(pre)) === rbActor) baselines.push(readbackStateFingerprint(pre.step.json, pre.step.body))
-  }
-  return { rbFp, baselines }
-}
-/** True when an earlier same-route/method/actor 2xx readback has IDENTICAL normalized state (zero persisted delta). */
-export function isZeroDeltaPostMutationReadback(rb: HydratableEntry, termEx: HydratableEntry | undefined, entriesById: ReadonlyMap<string, HydratableEntry>): boolean {
-  const b = preProbeBaselineFingerprints(rb, termEx, entriesById)
-  return Boolean(b && b.baselines.includes(b.rbFp))
-}
-/** C1: `rb` brackets the probe with a host-observed persisted delta — a pre-probe same-route/method/actor baseline read exists and EVERY such baseline differs from `rb`. */
-export function hasBracketingBaselineDelta(rb: HydratableEntry, termEx: HydratableEntry | undefined, entriesById: ReadonlyMap<string, HydratableEntry>): boolean {
-  const b = preProbeBaselineFingerprints(rb, termEx, entriesById)
-  return Boolean(b && b.baselines.some(fp => fp !== null) && !b.baselines.includes(b.rbFp))
-}
-/** First valid post-mutation readback with a non-zero persisted delta; `rejectedZeroDelta` when only zero-delta candidates exist. */
-export function selectVerifiedPostMutationReadback<T extends HydratableEntry>(postChainIds: readonly string[], termEx: T | undefined, entriesById: ReadonlyMap<string, T>, isCrossTenantCls: boolean, isOwnTenantOnly: (e: T) => boolean, hasEntryBody: (e: T) => boolean, isStubEntry: (e: T) => boolean): { postMutRb: T | undefined; rejectedZeroDelta: boolean } {
-  let sawZeroDelta = false
-  for (const id of postChainIds) {
-    const e = entriesById.get(id)
-    if (!e || (termEx && e.exchangeId === termEx.exchangeId) || !isOk(e.step.status)) continue
-    const termTs = termEx?.timestampMs
-    if (termEx && typeof termTs === 'number' && Number.isFinite(termTs) && !(typeof e.timestampMs === 'number' && Number.isFinite(e.timestampMs) && e.timestampMs >= termTs)) continue
-    if (!(stepReadsState(e.step) || e.step.arm === 'control' || e.step.evidenceRole === 'post_chain_readback') || !hasEntryBody(e) || (isCrossTenantCls && isOwnTenantOnly(e))) continue
-    if (isZeroDeltaPostMutationReadback(e, termEx, entriesById)) { sawZeroDelta = true; continue }
-    if (!isStubEntry(e)) return { postMutRb: e, rejectedZeroDelta: false }
-  }
-  return { postMutRb: undefined, rejectedZeroDelta: sawZeroDelta }
 }
 
 /* causal_dag ablation: clean pre-mutation denied control (403 -> mutation -> 2xx) on the dependent route. */

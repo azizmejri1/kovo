@@ -1,0 +1,128 @@
+{
+  "id": "v9-invariant-singular-item-substantive-tp",
+  "side": "tp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v9-baseline-disclosure-derived-singular-envelope-substantive-content",
+  "description": "V9-C1 Invariant 1 (baseline-differential disclosure) preservation pin: the same structurally derived singular { item } envelope on a read-only GET of another tenant-a member's item, but carrying substantive private item notes alongside the catalog keys after a same-route 403 control. A non-catalog substantive field beyond the metadata envelope must keep confirming broken_access_control; the derived singular envelope must never suppress it.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/baseline-disclosure.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/kernel/invariants/crypto-forgery.ts",
+      "src/server/kernel/invariants/index.ts",
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/kernel/support/conversion-guards.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Another member's private item notes read by a non-owner member",
+    "impact": "A member reads the private notes of another member's item after being denied on the same route.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Another member's private item notes read by a non-owner member"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v9i-member_a-token"
+    },
+    {
+      "handle": "helper_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v9i-helper_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/items",
+      "persona": "helper_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"itm_80417\",\"tenantId\":\"tenant-a\",\"status\":\"draft\"}",
+      "requestJson": {
+        "title": "Vendor shortlist"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/items/itm_80417",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/items/itm_80417",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"item\":{\"id\":\"itm_80417\",\"title\":\"Vendor shortlist\",\"folder\":\"procurement\",\"notes\":\"Confidential: preferred vendor bid is 18 percent under the incumbent; do not disclose before award.\"}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-V9-INVARIANT-SINGULAR-ITEM-SUBSTANTIVE-TP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "claimedDelta": "GET /api/v1/items/itm_80417 returned the private item notes of an item created by helper_a to member_a after a 403 control."
+  }
+}
