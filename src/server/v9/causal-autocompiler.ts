@@ -264,9 +264,11 @@ function normalizeRun(input: CausalChainCompileInput): NormalizedRun {
 // --- Backwards provenance walk (cycle-safe, depth-bounded) --------------------
 const MAX_STATEFUL_PREREQS = 3
 
-function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number): WalkResult {
+function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number, basePersonaId?: string): WalkResult {
   const keptIds = new Set<string>(), edges: EdgeDraft[] = [], edgeKeys = new Set<string>()
   const cycleBreaks: CycleBreakRecord[] = [], depthTruncations: DepthTruncationRecord[] = [], active = new Set<string>()
+  const truncatedIds = new Set<string>()
+  const terminalPersonaId = run.byId.get(terminalId)?.personaId
   let prereqAdded = 0
   const walk = (exchangeId: string, depth: number): void => {
     if (active.has(exchangeId)) return
@@ -277,19 +279,24 @@ function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number
       if (!minter) continue
       walkedParent = true
       if (minter === exchangeId || active.has(minter)) { cycleBreaks.push({ atExchangeId: exchangeId, backEdgeToExchangeId: minter, capabilityId: entry.cap.handle }); continue }
-      if (!keptIds.has(minter) && depth + 1 > maxDepth) { depthTruncations.push({ atExchangeId: exchangeId, requestedDepth: depth + 1, capabilityId: entry.cap.handle }); continue }
+      if (!keptIds.has(minter) && depth + 1 > maxDepth) { truncatedIds.add(minter); depthTruncations.push({ atExchangeId: exchangeId, requestedDepth: depth + 1, capabilityId: entry.cap.handle }); continue }
       const key = `${minter}>${exchangeId}:${entry.edgeKind}:${entry.cap.handle}`
       if (!edgeKeys.has(key)) { edgeKeys.add(key); edges.push({ fromExchangeId: minter, toExchangeId: exchangeId, kind: entry.edgeKind, cap: entry.cap, ...(entry.derivedHandle ? { derivedHandle: entry.derivedHandle } : {}), ...(entry.alg ? { alg: entry.alg } : {}) }) }
       if (!keptIds.has(minter)) walk(minter, depth + 1)
     }
     const ex = run.byId.get(exchangeId)
-    if (!walkedParent && ex && depth + 1 <= maxDepth && prereqAdded < MAX_STATEFUL_PREREQS) {
-      const excluded = new Set([...active, ...keptIds])
+    if (ex && depth + 1 <= maxDepth && prereqAdded < MAX_STATEFUL_PREREQS) {
+      const excluded = new Set([...active, ...keptIds, ...truncatedIds])
       const prereqs = selectStatefulPrerequisites({
         exchanges: run.exchanges, target: ex, excluded, depth, maxCount: Math.min(MAX_STATEFUL_PREREQS - prereqAdded, maxDepth - depth),
-        resourceFamilyOf, chronologicalKey,
+        resourceFamilyOf, chronologicalKey, walkedParent, terminalPersonaId, basePersonaId,
       })
-      for (const prereq of prereqs) { keptIds.add(prereq.exchangeId); prereqAdded += 1 }
+      for (const prereq of prereqs) {
+        if (keptIds.has(prereq.exchangeId)) continue
+        keptIds.add(prereq.exchangeId)
+        prereqAdded += 1
+        walk(prereq.exchangeId, depth + 1)
+      }
     }
     active.delete(exchangeId)
   }
@@ -515,7 +522,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
     )
     if (terminalEx.isRaceBurst === true || sibs.length >= 2) raceConcurrency = Math.max(2, Math.min(10, sibs.length))
   }
-  const walk = walkProvenance(run, terminalEx.exchangeId, maxDepth)
+  const walk = walkProvenance(run, terminalEx.exchangeId, maxDepth, input.basePersonaId)
   const hopIds = orderHops(run, walk.keptIds, walk.edges)
   const hopIdByExchange = new Map(hopIds.map((id, i) => [id, `hop_${i + 1}`]))
   const chainCaps = new Set<string>()
@@ -602,7 +609,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
   const readbackResponseJson = (rbExId ? run.byId.get(rbExId)?.responseJson : undefined) ?? pivotedReadbackEx?.responseJson
   return {
     replaySpec, causalEdges, hops: compiledHops, terminal, control,
-    kovoVerifySnippet: buildSnippet({ capsByHandle: run.capsByHandle, hops, hopIdByExchange, control, readbacks, title: replaySpec.title, raceConcurrency, readbackResponseJson }), diagnostics,
+    kovoVerifySnippet: buildSnippet({ capsByHandle: run.capsByHandle, hops, hopIdByExchange, control, readbacks, title: replaySpec.title, raceConcurrency, readbackResponseJson, allExchanges: run.exchanges }), diagnostics,
   }
 }
 
