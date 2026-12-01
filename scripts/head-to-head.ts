@@ -14,9 +14,15 @@
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { redactSecretText } from './kovobench-adjudicate.ts'
+import {
+  assertTriageDirOutsideRepo,
+  redactSecretText,
+  safePathSegment,
+  TriagePathInsideRepoError,
+} from './kovobench-adjudicate.ts'
 import { normalizeToolOutput, toAdjudicationInput } from '../tools/head-to-head/normalizer.ts'
 import {
   buildToolCommand,
@@ -63,13 +69,22 @@ export interface HeadToHeadCliArgs {
   adjudicationReports: string[]
   triageDir?: string
   kovoDataDir?: string
+  /** Explicit opt-in to write raw tool output / finding payloads under an in-repo `--out-dir`. */
+  allowInRepoOutDir: boolean
 }
 
 const DEFAULT_BUDGET_USD = 5
 const DEFAULT_DURATION_MIN = 30
+/** Out-of-repo default output root (host-side state, like the KB-1 0-day triage dir). */
+export const DEFAULT_OUT_SUBDIR = '.config/kovo/head-to-head'
 
 function defaultRunId(): string {
   return `h2h-${new Date().toISOString().replace(/[:.]/g, '-')}`
+}
+
+/** Default `--out-dir`: `~/.config/kovo/head-to-head/<runId>` — never cwd-relative, never inside the repo. */
+export function defaultOutDir(runId: string, home: string = homedir()): string {
+  return join(home, DEFAULT_OUT_SUBDIR, safePathSegment(runId))
 }
 
 function parseToolList(raw: string): ToolName[] {
@@ -114,12 +129,13 @@ export function parseCliArgs(argv: readonly string[]): HeadToHeadCliArgs {
     tools: [...TOOL_NAMES],
     budgetUsd: DEFAULT_BUDGET_USD,
     durationMin: DEFAULT_DURATION_MIN,
-    outDir: resolve('head-to-head-out', runId),
+    outDir: defaultOutDir(runId),
     runId,
     strixRuntime: 'cli',
     shannonRuntime: 'docker',
     adjudicate: false,
     adjudicationReports: [],
+    allowInRepoOutDir: false,
   }
   let explicitOutDir = false
 
@@ -143,6 +159,10 @@ export function parseCliArgs(argv: readonly string[]): HeadToHeadCliArgs {
     }
     if (raw === '--adjudicate') {
       args.adjudicate = true
+      continue
+    }
+    if (raw === '--allow-in-repo-out-dir') {
+      args.allowInRepoOutDir = true
       continue
     }
     const eq = raw.startsWith('--') ? raw.indexOf('=') : -1
@@ -200,7 +220,7 @@ export function parseCliArgs(argv: readonly string[]): HeadToHeadCliArgs {
         const { val, nextIdx } = takeValue(flag, inline, i)
         i = nextIdx
         args.runId = val
-        if (!explicitOutDir) args.outDir = resolve('head-to-head-out', val)
+        if (!explicitOutDir) args.outDir = defaultOutDir(val)
         break
       }
       case '--provider': {
@@ -276,7 +296,8 @@ export function formatUsage(): string {
     '  --targets <json-manifest>       Target manifest JSON (array or { "targets": [...] })',
     '  --budget-usd <n>                Identical per-target USD budget cap (default: 5)',
     '  --duration-min <n>              Identical per-target time limit in minutes (default: 30)',
-    '  --out-dir <dir>                 Output directory for plans, runs, and scorecards',
+    `  --out-dir <dir>                 Output directory for plans, runs, and scorecards (default: ~/${DEFAULT_OUT_SUBDIR}/<run-id>)`,
+    '  --allow-in-repo-out-dir         Allow run / --adjudicate payloads under an --out-dir inside the repo',
     '  --inputs <dir>                  Input run directory for --mode score (default: --out-dir)',
     '  --run-id <id>                   Run identifier for scorecards and adjudication',
     '  --provider <id>                 DeepSeek provider: openscale | morph | openrouter',
@@ -289,6 +310,12 @@ export function formatUsage(): string {
     '  --triage-dir <dir>              Out-of-repo 0-day triage dir forwarded to kovobench-adjudicate.ts',
     '  --kovo-data-dir <dir>           Kovo data dir (default: ~/guardian-data)',
     '  -h, --help                      Show this help message',
+    '',
+    'Credentials (provider-specific only; --mode run refuses to start when none resolves):',
+    '  openscale: $OPENSCALE_API_KEY | ~/.config/guardian-fixtures/openscale.key',
+    '  morph:     $MORPH_API_KEY | ~/.config/guardian-fixtures/morph.key',
+    '  openrouter: $OPENROUTER_API_KEY | ~/.config/guardian-fixtures/openrouter.key |',
+    '              <kovo-data-dir>/credentials/$KOVO_H2H_OPENROUTER_CREDENTIAL_ID',
   ].join('\n')
 }
 
@@ -378,9 +405,26 @@ function buildAdjudicateCommandArgs(
     reportOutPath,
     '--run-id',
     runId,
+    // The KB-1 triage guard must check the known guardian root, not whatever cwd the operator launched from.
+    '--repo-root',
+    repoRoot,
     ...(triageDir ? ['--triage-dir', triageDir] : []),
   ]
   return { command: 'node', args }
+}
+
+/** Refuses an `--out-dir` that would hold raw tool output / finding payloads inside the repo (KB-1 parity). */
+function assertOutDirOutsideRepo(outDir: string, repoRoot: string): void {
+  try {
+    assertTriageDirOutsideRepo(outDir, repoRoot)
+  } catch (err) {
+    if (!(err instanceof TriagePathInsideRepoError)) throw err
+    throw new Error(
+      `Refusing --out-dir ${outDir}: it holds unredacted finding payloads and resolves inside the repository `
+        + `(${repoRoot}) or cannot be resolved safely; choose an out-of-repo dir (default ~/${DEFAULT_OUT_SUBDIR}/<run-id>) `
+        + 'or pass --allow-in-repo-out-dir',
+    )
+  }
 }
 
 export interface HeadToHeadCliOutcome {
@@ -412,7 +456,22 @@ export function runHeadToHeadCli(
     modelId: args.modelId,
     env: deps.env,
     homeDir: deps.homeDir,
+    kovoDataDir: args.kovoDataDir,
   })
+
+  // Fail fast (before any directory or payload is written) on misconfiguration.
+  if (args.mode === 'run' && !providerConfig.credentialAvailable) {
+    throw new Error(
+      `--mode run preflight failed: no ${providerConfig.label} credential resolved `
+        + `(${providerConfig.secretRef.redactedSource}); refusing to spawn scanners without a provider-specific API key`,
+    )
+  }
+  if ((args.mode === 'run' || args.adjudicate) && !args.allowInRepoOutDir) {
+    assertOutDirOutsideRepo(args.outDir, repoRoot)
+  }
+  if (args.adjudicate && args.triageDir) {
+    assertTriageDirOutsideRepo(args.triageDir, repoRoot)
+  }
 
   mkdirSync(args.outDir, { recursive: true })
 
@@ -524,6 +583,7 @@ export function runHeadToHeadCli(
 
     const adjCmd = buildAdjudicateCommandArgs(repoRoot, adjInputPath, adjudicationReportPath, args.runId, args.triageDir)
     const res = spawnSync(adjCmd.command, adjCmd.args, {
+      cwd: repoRoot,
       encoding: 'utf8',
       maxBuffer: 32 * 1024 * 1024,
     })

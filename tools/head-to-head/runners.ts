@@ -9,9 +9,12 @@
  *   2. Equalized constraints: identical `--budget-usd`, `--duration-min`, and zero-hint target briefing.
  *   3. Zero secret leakage: API keys are NEVER placed in command args, `publicEnv`, logs, or dry-run plans.
  *      Keys are resolved strictly in memory inside `materializeRuntimeEnv()` at child-spawn time.
+ *   4. Provider-bound credentials only: the child env is built from a non-secret allowlist plus `publicEnv`;
+ *      secret slots are bound solely from the selected provider's `SecretRef` (never inherited host values),
+ *      and plans for a provider with no resolvable credential carry a `preflightError` and never spawn.
  */
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { redactSecretText } from '../../scripts/kovobench-adjudicate.ts'
@@ -36,8 +39,8 @@ export interface SecretRef {
   readonly envVar: string
   /** Ordered host-side key files checked at runtime if `envVar` is unset. */
   readonly keyFilePaths: readonly string[]
-  /** Optional directory containing credential files (e.g. `~/guardian-data/credentials`). */
-  readonly credentialsDir?: string
+  /** Explicit provider-specific Kovo credential file (`<kovoDataDir>/credentials/<id>`); never a directory scan. */
+  readonly credentialFile?: string
   /** Redacted human-readable source label (NEVER contains key material). */
   readonly redactedSource: string
 }
@@ -52,7 +55,7 @@ export interface ResolvedProviderConfig {
   readonly litellmModel: string
   /** Reference to where the runtime API key is loaded from (never the key value). */
   readonly secretRef: SecretRef
-  /** True when either env var or a host key file exists right now (metadata only). */
+  /** True when the provider-specific `secretRef` resolves to a non-empty key right now (metadata only). */
   readonly credentialAvailable: boolean
 }
 
@@ -62,6 +65,8 @@ export interface ProviderResolveOptions {
   modelId?: string
   env?: Readonly<Record<string, string | undefined>>
   homeDir?: string
+  /** Kovo data dir holding `credentials/<id>` (default: `<homeDir>/guardian-data`). */
+  kovoDataDir?: string
 }
 
 export interface RunnerOptions {
@@ -104,57 +109,77 @@ export const DEFAULT_SHANNON_IMAGE = 'ghcr.io/keygraphhq/shannon:latest'
 
 const LOOPBACK_OR_PRIVATE_HOST_RE = /^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|host\.docker\.internal|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)$/i
 
+/** Kovo credential ids are single safe path segments (mirrors the Kovo model-settings store). */
+const SAFE_CREDENTIAL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+const RUNTIME_SECRET_PLACEHOLDER_PREFIX = '<runtime-secret:'
+
+/**
+ * Non-secret host variables a scanner child may inherit (process runtime, locale, Docker, proxy, CA bundles).
+ * Everything else — unrelated `*_API_KEY`/token vars, `KOVO_*` secrets, `LD_*`/`NODE_OPTIONS` — is dropped.
+ */
+const CHILD_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'TMPDIR', 'TMP', 'TEMP',
+  'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+  'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'DOCKER_CERT_PATH', 'DOCKER_TLS_VERIFY',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE',
+])
+
+function isInheritableChildEnvName(name: string): boolean {
+  return CHILD_ENV_ALLOWLIST.has(name) || name.startsWith('LC_')
+}
+
 function expandHome(pathPattern: string, home: string): string {
   if (pathPattern.startsWith('~/')) return join(home, pathPattern.slice(2))
   if (pathPattern === '~') return home
   return pathPattern
 }
 
-function findFirstCredentialFileInDir(dirPath: string): string | undefined {
-  if (!existsSync(dirPath)) return undefined
-  let entries: string[]
+function readNonEmptyFile(filePath: string): string | undefined {
   try {
-    entries = readdirSync(dirPath).sort()
+    if (!statSync(filePath).isFile()) return undefined
+    const content = readFileSync(filePath, 'utf8').trim()
+    return content.length > 0 ? content : undefined
   } catch (err) {
     void err
     return undefined
   }
-  for (const name of entries) {
-    if (name.startsWith('.')) continue
-    const full = join(dirPath, name)
-    try {
-      const st = statSync(full)
-      if (st.isFile() && st.size > 0) return full
-    } catch (err) {
-      void err
-    }
-  }
-  return undefined
 }
 
-function hasSecretAvailable(
-  ref: SecretRef,
+/** Resolves ONLY the explicitly named Kovo profile credential; the multi-provider store is never scanned. */
+function resolveKovoCredentialFile(
+  spec: ModelProviderSpec,
   env: Readonly<Record<string, string | undefined>>,
-): boolean {
-  const fromEnv = env[ref.envVar]
-  if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) return true
-  for (const fp of ref.keyFilePaths) {
-    if (existsSync(fp)) return true
+  kovoDataDir: string,
+): string | undefined {
+  if (!spec.kovoCredentialIdEnvVar) return undefined
+  const credentialId = env[spec.kovoCredentialIdEnvVar]?.trim()
+  if (!credentialId) return undefined
+  if (!SAFE_CREDENTIAL_ID_RE.test(credentialId) || credentialId.endsWith('.pin')) {
+    throw new Error(
+      `${spec.kovoCredentialIdEnvVar} must name a single Kovo model-profile credential id `
+        + `(got ${JSON.stringify(credentialId.slice(0, 64))})`,
+    )
   }
-  if (ref.credentialsDir && findFirstCredentialFileInDir(ref.credentialsDir)) return true
-  return false
+  return join(kovoDataDir, 'credentials', credentialId)
 }
 
-function buildSecretRef(spec: ModelProviderSpec, home: string): SecretRef {
+function buildSecretRef(
+  spec: ModelProviderSpec,
+  home: string,
+  env: Readonly<Record<string, string | undefined>>,
+  kovoDataDir: string,
+): SecretRef {
   const expandedPaths = spec.hostKeyPaths.map((p) => expandHome(p, home))
-  const expandedCredDir = spec.kovoCredentialsDir ? expandHome(spec.kovoCredentialsDir, home) : undefined
+  const credentialFile = resolveKovoCredentialFile(spec, env, kovoDataDir)
   const sourceHints = [`env:${spec.apiKeyEnvVar}`, ...spec.hostKeyPaths]
-  if (spec.kovoCredentialsDir) sourceHints.push(`${spec.kovoCredentialsDir}/*`)
+  if (spec.kovoCredentialIdEnvVar) sourceHints.push(`kovo-credential:$${spec.kovoCredentialIdEnvVar}`)
   return {
     envVar: spec.apiKeyEnvVar,
     keyFilePaths: expandedPaths,
-    ...(expandedCredDir ? { credentialsDir: expandedCredDir } : {}),
-    redactedSource: `<runtime-secret:${sourceHints.join('|')}>`,
+    ...(credentialFile ? { credentialFile } : {}),
+    redactedSource: `${RUNTIME_SECRET_PLACEHOLDER_PREFIX}${sourceHints.join('|')}>`,
   }
 }
 
@@ -172,6 +197,8 @@ function toLitellmModel(modelId: string, prefix: string): string {
 export function resolveProviderConfig(options: ProviderResolveOptions = {}): ResolvedProviderConfig {
   const env = options.env ?? process.env
   const home = options.homeDir ?? homedir()
+  const kovoDataDir = options.kovoDataDir ?? join(home, 'guardian-data')
+  const secretRefFor = (spec: ModelProviderSpec): SecretRef => buildSecretRef(spec, home, env, kovoDataDir)
 
   let chosenSpec: ModelProviderSpec
   if (options.provider) {
@@ -182,11 +209,11 @@ export function resolveProviderConfig(options: ProviderResolveOptions = {}): Res
     chosenSpec = found
   } else {
     // Auto-select the highest-priority provider in OpenScale -> Morph -> OpenRouter with an available credential.
-    const available = DEEPSEEK_PROVIDER_LADDER.find((spec) => hasSecretAvailable(buildSecretRef(spec, home), env))
+    const available = DEEPSEEK_PROVIDER_LADDER.find((spec) => readSecretValueRuntimeOnly(secretRefFor(spec), env) !== undefined)
     chosenSpec = available ?? DEEPSEEK_PROVIDER_LADDER[0]
   }
 
-  const secretRef = buildSecretRef(chosenSpec, home)
+  const secretRef = secretRefFor(chosenSpec)
   const rawModel = options.modelId ?? chosenSpec.defaultModelId
   const lockedModel = assertDeepSeekV41FlashModel(rawModel)
   const baseUrl =
@@ -201,13 +228,13 @@ export function resolveProviderConfig(options: ProviderResolveOptions = {}): Res
     modelId: lockedModel,
     litellmModel: toLitellmModel(lockedModel, chosenSpec.litellmPrefix),
     secretRef,
-    credentialAvailable: hasSecretAvailable(secretRef, env),
+    credentialAvailable: readSecretValueRuntimeOnly(secretRef, env) !== undefined,
   }
 }
 
 /**
- * Reads a runtime API key strictly in memory from env or host secret file.
- * NEVER log or serialize the return value.
+ * Reads a runtime API key strictly in memory from the provider-specific env var, host key file,
+ * or explicitly named Kovo credential file. NEVER log or serialize the return value.
  */
 export function readSecretValueRuntimeOnly(
   ref: SecretRef,
@@ -215,34 +242,17 @@ export function readSecretValueRuntimeOnly(
 ): string | undefined {
   const direct = env[ref.envVar]
   if (typeof direct === 'string' && direct.trim().length > 0) return direct.trim()
-
-  for (const keyPath of ref.keyFilePaths) {
-    if (!existsSync(keyPath)) continue
-    try {
-      const content = readFileSync(keyPath, 'utf8').trim()
-      if (content.length > 0) return content
-    } catch (err) {
-      void err
-    }
-  }
-
-  if (ref.credentialsDir) {
-    const credFile = findFirstCredentialFileInDir(ref.credentialsDir)
-    if (credFile) {
-      try {
-        const content = readFileSync(credFile, 'utf8').trim()
-        if (content.length > 0) return content
-      } catch (err) {
-        void err
-      }
-    }
+  for (const keyPath of [...ref.keyFilePaths, ...(ref.credentialFile ? [ref.credentialFile] : [])]) {
+    const content = readNonEmptyFile(keyPath)
+    if (content) return content
   }
   return undefined
 }
 
 /**
- * Materializes the child process environment strictly at execution time.
- * Injects secret values into the child env without ever exposing them in argv or logs.
+ * Materializes the child process environment strictly at execution time from a non-secret host allowlist
+ * plus `publicEnv`. Every secret slot (and placeholder `publicEnv` key) is bound ONLY from the plan's
+ * provider-specific `SecretRef`; an unresolved slot stays unset — never filled with an inherited host value.
  */
 export function materializeRuntimeEnv(
   plan: CommandPlan,
@@ -250,20 +260,30 @@ export function materializeRuntimeEnv(
 ): Record<string, string> {
   const childEnv: Record<string, string> = {}
   for (const [k, v] of Object.entries(baseEnv)) {
-    if (typeof v === 'string') childEnv[k] = v
+    if (typeof v === 'string' && isInheritableChildEnvName(k)) childEnv[k] = v
   }
   for (const [k, v] of Object.entries(plan.publicEnv)) {
-    // Skip placeholder metadata entries; real values are bound via `secretEnvRefs`.
-    if (v.startsWith('<runtime-secret:')) continue
-    childEnv[k] = v
+    if (v.startsWith(RUNTIME_SECRET_PLACEHOLDER_PREFIX)) delete childEnv[k]
+    else childEnv[k] = v
   }
   for (const [envName, ref] of Object.entries(plan.secretEnvRefs)) {
+    delete childEnv[envName]
     const secretVal = readSecretValueRuntimeOnly(ref, baseEnv)
-    if (secretVal) {
-      childEnv[envName] = secretVal
-    }
+    if (secretVal) childEnv[envName] = secretVal
   }
   return childEnv
+}
+
+/** Fail-closed preflight: a plan whose provider has no resolvable credential must never spawn. */
+function credentialPreflightError(cfg: ResolvedProviderConfig): string | undefined {
+  if (cfg.credentialAvailable) return undefined
+  return `No ${cfg.label} credential resolved (${cfg.secretRef.redactedSource}); `
+    + 'refusing to spawn without a provider-specific API key'
+}
+
+function preflightErrorField(...errors: readonly (string | undefined)[]): { preflightError?: string } {
+  const present = errors.filter((e): e is string => typeof e === 'string' && e.length > 0)
+  return present.length > 0 ? { preflightError: present.join('; ') } : {}
 }
 
 /**
@@ -366,6 +386,7 @@ export function buildKovoV9Command(target: HeadToHeadTarget, opts: RunnerOptions
     durationMin: opts.durationMin,
     modelId: lockedModel,
     provider: opts.providerConfig.provider,
+    ...preflightErrorField(credentialPreflightError(opts.providerConfig)),
   }
 }
 
@@ -462,6 +483,7 @@ export function buildStrixCommand(target: HeadToHeadTarget, opts: RunnerOptions)
     durationMin: opts.durationMin,
     modelId: lockedModel,
     provider: opts.providerConfig.provider,
+    ...preflightErrorField(credentialPreflightError(opts.providerConfig)),
   }
 }
 
@@ -472,7 +494,7 @@ export function buildShannonCommand(target: HeadToHeadTarget, opts: RunnerOption
   const runtime: ContainerOrCliRuntime = opts.shannonRuntime ?? 'docker'
   const shannonImage = opts.shannonImage ?? DEFAULT_SHANNON_IMAGE
 
-  const preflightError = target.repoPath
+  const repoPathError = target.repoPath
     ? undefined
     : `Shannon requires a white-box local repoPath for target "${target.id}"`
   const resolvedRepo = target.repoPath ? resolve(target.repoPath) : '<missing-repo-path>'
@@ -570,7 +592,7 @@ export function buildShannonCommand(target: HeadToHeadTarget, opts: RunnerOption
     durationMin: opts.durationMin,
     modelId: lockedModel,
     provider: opts.providerConfig.provider,
-    ...(preflightError ? { preflightError } : {}),
+    ...preflightErrorField(repoPathError, credentialPreflightError(opts.providerConfig)),
   }
 }
 
@@ -653,7 +675,13 @@ export function executeToolCommand(
     }
   }
 
-  if (plan.preflightError) {
+  const runtimeEnv = plan.preflightError ? {} : materializeRuntimeEnv(plan, options.env ?? process.env)
+  const unresolvedSecrets = Object.keys(plan.secretEnvRefs).filter((name) => runtimeEnv[name] === undefined)
+  const refusal = plan.preflightError
+    ?? (unresolvedSecrets.length > 0
+      ? `provider credential unresolved at spawn time for ${unresolvedSecrets.join(', ')}; refusing to spawn`
+      : undefined)
+  if (refusal) {
     return {
       plan,
       result: {
@@ -672,8 +700,8 @@ export function executeToolCommand(
         timeToFirstFindingMs: null,
         findings: [],
         rawOutputPath: plan.outDir,
-        warnings: [plan.preflightError],
-        error: plan.preflightError,
+        warnings: [refusal],
+        error: refusal,
       },
     }
   }
@@ -685,7 +713,6 @@ export function executeToolCommand(
     { mode: 0o600 },
   )
 
-  const runtimeEnv = materializeRuntimeEnv(plan, options.env ?? process.env)
   const timeoutMs = Math.max(60_000, Math.round(plan.durationMin * 60_000) + 60_000)
   const t0 = Date.now()
   const proc = spawnSync(plan.command, [...plan.args], {
