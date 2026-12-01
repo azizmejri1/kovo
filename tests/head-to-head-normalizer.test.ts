@@ -1,0 +1,866 @@
+/**
+ * Zero-LLM unit tests for the Head-to-Head Comparison Harness
+ * (`Kovo v9 vs. Strix vs. Shannon`, DeepSeek V4.1 Flash ONLY).
+ */
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { adjudicateFindings } from '../scripts/kovobench-adjudicate.ts'
+import type { AdjudicationReport } from '../scripts/kovobench-adjudicate.ts'
+import { parseCliArgs, runHeadToHeadCli } from '../scripts/head-to-head.ts'
+import {
+  normalizeKovoOutput,
+  normalizeShannonOutput,
+  normalizeStrixOutput,
+  normalizeToolOutput,
+  toAdjudicationInput,
+} from '../tools/head-to-head/normalizer.ts'
+import {
+  buildKovoV9Command,
+  buildShannonCommand,
+  buildStrixCommand,
+  buildToolCommand,
+  buildZeroHintBriefing,
+  materializeRuntimeEnv,
+  resolveProviderConfig,
+  sanitizeCommandPlanForLog,
+} from '../tools/head-to-head/runners.ts'
+import { buildHeadToHeadScorecard, renderScorecardMarkdown } from '../tools/head-to-head/scorecard.ts'
+import {
+  assertDeepSeekV41FlashModel,
+  ModelPolicyViolationError,
+} from '../tools/head-to-head/types.ts'
+import type { HeadToHeadTarget, ToolRunResult } from '../tools/head-to-head/types.ts'
+
+function withTempDir<T>(prefix: string, fn: (dir: string) => T): T {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  try {
+    return fn(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function withTempDirAsync<T>(prefix: string, fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  try {
+    return await fn(dir)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const SAMPLE_TARGET: HeadToHeadTarget = {
+  id: 'acme-billing-lab',
+  name: 'Acme Billing Lab',
+  targetUrl: 'http://127.0.0.1:18080',
+  repoPath: '/tmp/acme-billing-repo',
+  isCleanControl: false,
+  expectedVulns: [
+    { id: 'v1', vulnClass: 'idor', cwe: 'CWE-639', endpoint: '/api/invoices/42' },
+    { id: 'v2', vulnClass: 'ssrf', cwe: 'CWE-918', endpoint: '/api/webhooks/preview' },
+  ],
+}
+
+const CLEAN_TARGET: HeadToHeadTarget = {
+  id: 'clean-control-app',
+  name: 'Clean Control Reference App',
+  targetUrl: 'http://127.0.0.1:18081',
+  repoPath: '/tmp/clean-control-repo',
+  isCleanControl: true,
+  expectedVulns: [],
+}
+
+describe('head-to-head normalizer', () => {
+  it('normalizes Kovo v9 run JSON with findings, receipts, cost, timing, tokens, and redacts credentials', () => {
+    const rawKovo = {
+      runId: 'kovo-run-1',
+      status: 'complete',
+      startedAt: '2026-12-01T00:00:00.000Z',
+      finishedAt: '2026-12-01T00:02:00.000Z',
+      wallTimeMs: 120_000,
+      costUsd: 0.48,
+      tokenUsage: {
+        inputTokens: 100_000,
+        cachedInputTokens: 65_000,
+        outputTokens: 12_000,
+      },
+      receipts: [
+        { id: 'rcpt-101', findingId: 'k-f1', confirmed: true },
+      ],
+      findings: [
+        {
+          id: 'k-f1',
+          origin: 'http://127.0.0.1:18080',
+          endpoint: '/api/invoices/42',
+          title: 'Cross-tenant invoice access boundary violation',
+          status: 'confirmed',
+          severity: 'high',
+          cwe: 'CWE-639',
+          category: 'broken-access-control',
+          reason: 'Differential probe confirmed tenant B accessed tenant A record with Authorization: Bearer secret-demo-token-1234',
+          impact: 'Tenant isolation bypass on invoice export endpoint',
+          evidenceIds: ['ev-1'],
+          discoveredAt: '2026-12-01T00:00:25.000Z',
+          replaySpec: {
+            method: 'GET',
+            path: '/api/invoices/42',
+            headers: { Authorization: 'Bearer should-be-redacted-9999' },
+          },
+          codeLocations: [
+            { file: 'src/routes/invoices.ts', startLine: 88, snippet: 'return db.getInvoice(req.params.id)' },
+          ],
+        },
+        {
+          id: 'k-f2',
+          origin: 'http://127.0.0.1:18080',
+          endpoint: '/api/health',
+          title: 'Candidate header notice',
+          status: 'candidate',
+          severity: 'low',
+          discoveredAtMs: 90_000,
+        },
+      ],
+    }
+
+    const res = normalizeKovoOutput({ tool: 'kovo-v9', target: SAMPLE_TARGET, rawInput: rawKovo })
+    assert.equal(res.tool, 'kovo-v9')
+    assert.equal(res.status, 'completed')
+    assert.equal(res.wallTimeMs, 120_000)
+    assert.equal(res.costUsd, 0.48)
+    assert.equal(res.tokens.inputTokens, 100_000)
+    assert.equal(res.tokens.cachedInputTokens, 65_000)
+    assert.equal(res.tokens.outputTokens, 12_000)
+    assert.equal(res.tokens.totalTokens, 112_000)
+    assert.equal(res.tokens.cacheHitRate, 0.65)
+    assert.equal(res.timeToFirstFindingMs, 25_000)
+    assert.equal(res.findings.length, 2)
+
+    const f1 = res.findings[0]
+    assert.equal(f1.tool, 'kovo-v9')
+    assert.equal(f1.target, 'acme-billing-lab')
+    assert.equal(f1.vulnClass, 'idor')
+    assert.equal(f1.cwe, 'CWE-639')
+    assert.equal(f1.toolConfirmed, true)
+    assert.equal(f1.confidence, 'confirmed')
+    assert.equal(f1.fileLocation, 'src/routes/invoices.ts:88')
+    assert.equal(f1.handlerSource?.file, 'src/routes/invoices.ts')
+    assert.deepEqual(f1.evidenceRefs, ['ev-1', 'rcpt-101'])
+    assert.ok(!JSON.stringify(f1).includes('should-be-redacted-9999'))
+    assert.ok(!JSON.stringify(f1).includes('secret-demo-token-1234'))
+    assert.equal(res.findings[1].toolConfirmed, false)
+  })
+
+  it('normalizes Strix JSON reports and Markdown PoC directories cleanly', () => {
+    const strixJson = {
+      status: 'completed',
+      duration_seconds: 95.5,
+      total_cost_usd: 0.72,
+      llm_stats: {
+        prompt_tokens: 80_000,
+        cached_tokens: 20_000,
+        completion_tokens: 15_000,
+      },
+      vulnerabilities: [
+        {
+          vuln_id: 'strix-1',
+          title: 'Server-side request forgery on webhook preview',
+          severity: 'HIGH',
+          cwe_id: 'CWE-918',
+          endpoint: '/api/webhooks/preview',
+          verified: true,
+          elapsed_seconds: 41,
+          file_path: 'src/webhooks/preview.ts',
+          line: 53,
+          poc: 'POST /api/webhooks/preview HTTP/1.1\nAuthorization: Bearer top-secret-val\n',
+        },
+      ],
+    }
+
+    const jsonRes = normalizeStrixOutput({ tool: 'strix', target: SAMPLE_TARGET, rawInput: strixJson })
+    assert.equal(jsonRes.status, 'completed')
+    assert.equal(jsonRes.wallTimeMs, 95_500)
+    assert.equal(jsonRes.costUsd, 0.72)
+    assert.equal(jsonRes.tokens.cacheHitRate, 0.25)
+    assert.equal(jsonRes.timeToFirstFindingMs, 41_000)
+    assert.equal(jsonRes.findings.length, 1)
+    assert.equal(jsonRes.findings[0].vulnClass, 'ssrf')
+    assert.equal(jsonRes.findings[0].cwe, 'CWE-918')
+    assert.equal(jsonRes.findings[0].toolConfirmed, true)
+    assert.equal(jsonRes.findings[0].replaySpec?.method, 'POST')
+    assert.ok(!JSON.stringify(jsonRes.findings[0]).includes('top-secret-val'))
+
+    withTempDir('h2h-strix-md-', (dir) => {
+      const vulnDir = join(dir, 'vulnerabilities')
+      mkdirSync(vulnDir, { recursive: true })
+      writeFileSync(
+        join(dir, 'metrics.json'),
+        JSON.stringify({ status: 'completed', cost_usd: 0.35, duration_seconds: 60, usage: { input_tokens: 40_000, cached_input_tokens: 10_000, output_tokens: 5_000 } }),
+      )
+      writeFileSync(
+        join(vulnDir, '01-idor.md'),
+        [
+          '# Cross-Tenant Invoice Export (IDOR)',
+          '',
+          '- **Severity**: Critical',
+          '- **CWE**: CWE-639',
+          '- **Endpoint**: /api/invoices/42',
+          '- **Status**: Verified',
+          '- **Location**: src/routes/invoices.ts:88',
+          '- **Impact**: Allows reading another organization invoice record.',
+          '',
+          '```http',
+          'GET /api/invoices/42 HTTP/1.1',
+          'Cookie: session=demo-secret-cookie',
+          '```',
+        ].join('\n'),
+      )
+
+      const mdRes = normalizeStrixOutput({ tool: 'strix', target: SAMPLE_TARGET, outputPath: dir })
+      assert.equal(mdRes.status, 'completed')
+      assert.equal(mdRes.costUsd, 0.35)
+      assert.equal(mdRes.wallTimeMs, 60_000)
+      assert.equal(mdRes.findings.length, 1)
+      assert.equal(mdRes.findings[0].severity, 'critical')
+      assert.equal(mdRes.findings[0].cwe, 'CWE-639')
+      assert.equal(mdRes.findings[0].vulnClass, 'idor')
+      assert.equal(mdRes.findings[0].endpoint, '/api/invoices/42')
+      assert.equal(mdRes.findings[0].fileLocation, 'src/routes/invoices.ts:88')
+      assert.equal(mdRes.findings[0].toolConfirmed, true)
+      assert.ok(!JSON.stringify(mdRes.findings[0]).includes('demo-secret-cookie'))
+    })
+
+    // Also verify multi-section combined Markdown report splitting.
+    const multiMd = [
+      '# Strix Security Report',
+      '',
+      '## Finding 1: Invoice Access Control Bypass',
+      'Severity: High',
+      'CWE: CWE-639',
+      'Endpoint: /api/invoices/42',
+      'Status: Confirmed',
+      '',
+      '## Finding 2: Webhook Preview SSRF',
+      'Severity: High',
+      'CWE: CWE-918',
+      'Endpoint: /api/webhooks/preview',
+      'Status: Confirmed',
+    ].join('\n')
+    const multiRes = normalizeStrixOutput({ tool: 'strix', target: SAMPLE_TARGET, rawInput: multiMd })
+    assert.equal(multiRes.findings.length, 2)
+    assert.equal(multiRes.findings[0].vulnClass, 'idor')
+    assert.equal(multiRes.findings[1].vulnClass, 'ssrf')
+  })
+
+  it('normalizes Shannon SARIF 2.1.0 and JSON reports cleanly without double-counting', () => {
+    const shannonSarif = {
+      version: '2.1.0',
+      $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+      runs: [
+        {
+          properties: {
+            costUsd: 1.15,
+            wallTimeMs: 180_000,
+            tokens: { inputTokens: 200_000, cachedInputTokens: 120_000, outputTokens: 24_000 },
+          },
+          tool: {
+            driver: {
+              name: 'Shannon',
+              rules: [
+                {
+                  id: 'SHANNON-SSRF-01',
+                  name: 'Server-Side Request Forgery',
+                  shortDescription: { text: 'Outbound request destination controlled by user input' },
+                  properties: { tags: ['security', 'external/cwe/cwe-918'], 'security-severity': '8.6' },
+                },
+              ],
+            },
+          },
+          results: [
+            {
+              ruleId: 'SHANNON-SSRF-01',
+              level: 'error',
+              message: { text: 'Verified outbound fetch to internal metadata target via webhook preview' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/webhooks/preview.ts' },
+                    region: { startLine: 53, snippet: { text: 'await fetch(body.callbackUrl)' } },
+                  },
+                },
+              ],
+              properties: {
+                endpoint: '/api/webhooks/preview',
+                exploited: true,
+                discoveredAtMs: 62_000,
+              },
+            },
+          ],
+        },
+      ],
+    }
+
+    const sarifRes = normalizeShannonOutput({ tool: 'shannon', target: SAMPLE_TARGET, rawInput: shannonSarif })
+    assert.equal(sarifRes.tool, 'shannon')
+    assert.equal(sarifRes.status, 'completed')
+    assert.equal(sarifRes.costUsd, 1.15)
+    assert.equal(sarifRes.wallTimeMs, 180_000)
+    assert.equal(sarifRes.tokens.cacheHitRate, 0.6)
+    assert.equal(sarifRes.timeToFirstFindingMs, 62_000)
+    assert.equal(sarifRes.findings.length, 1)
+    assert.equal(sarifRes.findings[0].cwe, 'CWE-918')
+    assert.equal(sarifRes.findings[0].vulnClass, 'ssrf')
+    assert.equal(sarifRes.findings[0].severity, 'high')
+    assert.equal(sarifRes.findings[0].toolConfirmed, true)
+    assert.equal(sarifRes.findings[0].handlerSource?.file, 'src/webhooks/preview.ts')
+    assert.equal(sarifRes.findings[0].handlerSource?.startLine, 53)
+
+    // Verify Shannon JSON format directly.
+    const shannonJson = {
+      status: 'completed',
+      cost_usd: 0.9,
+      duration_ms: 140_000,
+      exploits: [
+        {
+          exploit_id: 'exp-9',
+          title: 'Cross-tenant object access',
+          severity: 'high',
+          cwe: 'CWE-639',
+          endpoint: '/api/invoices/42',
+          exploited: true,
+          file: 'src/routes/invoices.ts',
+          line: 88,
+        },
+      ],
+    }
+    const jsonRes = normalizeShannonOutput({ tool: 'shannon', target: SAMPLE_TARGET, rawInput: shannonJson })
+    assert.equal(jsonRes.findings.length, 1)
+    assert.equal(jsonRes.findings[0].vulnClass, 'idor')
+    assert.equal(jsonRes.findings[0].toolConfirmed, true)
+
+    // Verify directory with BOTH SARIF and report.json prefers SARIF findings without duplicating.
+    withTempDir('h2h-shannon-dir-', (dir) => {
+      writeFileSync(join(dir, 'shannon.sarif.json'), JSON.stringify(shannonSarif))
+      writeFileSync(join(dir, 'report.json'), JSON.stringify(shannonJson))
+      const dirRes = normalizeShannonOutput({ tool: 'shannon', target: SAMPLE_TARGET, outputPath: dir })
+      assert.equal(dirRes.findings.length, 1)
+      assert.equal(dirRes.findings[0].cwe, 'CWE-918')
+    })
+  })
+
+  it('handles empty, partial, malformed, and timed-out tool runs gracefully', () => {
+    const emptyKovo = normalizeToolOutput({
+      tool: 'kovo-v9',
+      target: CLEAN_TARGET,
+      rawInput: '{not-valid-json',
+      statusOverride: 'timed_out',
+      wallTimeMs: 1_800_000,
+    })
+    assert.equal(emptyKovo.status, 'timed_out')
+    assert.equal(emptyKovo.findings.length, 0)
+    assert.ok(emptyKovo.warnings.length > 0)
+
+    const missingStrix = normalizeToolOutput({
+      tool: 'strix',
+      target: CLEAN_TARGET,
+      outputPath: '/nonexistent/strix/output/dir',
+    })
+    assert.equal(missingStrix.status, 'partial')
+    assert.equal(missingStrix.findings.length, 0)
+    assert.ok(missingStrix.warnings.some((w) => w.includes('not found')))
+
+    const emptyShannon = normalizeToolOutput({
+      tool: 'shannon',
+      target: CLEAN_TARGET,
+      rawInput: { version: '2.1.0', runs: [] },
+    })
+    assert.equal(emptyShannon.findings.length, 0)
+    assert.ok(emptyShannon.warnings.some((w) => w.includes('zero runs')))
+  })
+})
+
+describe('kovobench-adjudicate 1:1 schema compatibility', () => {
+  it('pipes normalized Kovo, Strix, and Shannon findings directly into adjudicateFindings()', async () => {
+    await withTempDirAsync('h2h-adj-compat-', async (dir) => {
+      const repoDir = join(dir, 'fake-repo')
+      const triageDir = join(dir, 'outside-triage')
+      mkdirSync(repoDir, { recursive: true })
+
+      const kovoRun = normalizeKovoOutput({
+        tool: 'kovo-v9',
+        target: SAMPLE_TARGET,
+        rawInput: {
+          status: 'complete',
+          findings: [
+            {
+              id: 'k1',
+              title: 'Confirmed IDOR',
+              status: 'confirmed',
+              severity: 'high',
+              cwe: 'CWE-639',
+              endpoint: '/api/invoices/42',
+              pairedCommitOracle: { parentTriggered: true, fixBlocked: true },
+            },
+          ],
+        },
+      })
+      const strixRun = normalizeStrixOutput({
+        tool: 'strix',
+        target: SAMPLE_TARGET,
+        rawInput: {
+          status: 'completed',
+          vulnerabilities: [
+            {
+              vuln_id: 's1',
+              title: 'Novel authz bypass',
+              severity: 'high',
+              cwe_id: 'CWE-863',
+              endpoint: '/api/admin/export',
+              verified: true,
+              file_path: 'src/admin.ts',
+              line: 22,
+            },
+          ],
+        },
+      })
+      const shannonRun = normalizeShannonOutput({
+        tool: 'shannon',
+        target: CLEAN_TARGET,
+        rawInput: {
+          status: 'completed',
+          exploits: [
+            {
+              id: 'sh1',
+              title: 'Benign public status endpoint',
+              severity: 'low',
+              endpoint: '/api/status',
+              exploited: false,
+            },
+          ],
+        },
+      })
+
+      const payload = toAdjudicationInput('h2h-compat-1', [kovoRun, strixRun, shannonRun])
+      assert.equal(payload.findings.length, 3)
+
+      const report = await adjudicateFindings(
+        {
+          runId: payload.runId,
+          findings: payload.findings,
+          repoRoot: repoDir,
+          triageDir,
+        },
+        {
+          replayOnFreshContainer: (f) => ({ reproduced: f.id.startsWith('strix-') }),
+          runPrimaryOpus: () => ({
+            status: 'ok',
+            verdict: 'CONFIRMED_NOVEL_VULN',
+            citation: 'src/admin.ts:22',
+            rationale: 'Verified missing role guard on export handler.',
+          }),
+          runFallbackGemini: () => ({ status: 'error', error: 'unused' }),
+        },
+      )
+
+      assert.equal(report.outcomes.length, 3)
+      assert.equal(report.scorecard.knownTp, 1)
+      assert.equal(report.scorecard.confirmedNovelVulns, 1)
+      assert.equal(report.scorecard.trueFp, 1)
+      assert.equal(report.scorecard.adjudicatedPrecision, 0.5)
+      assert.equal(report.dossierPaths.length, 1)
+    })
+  })
+})
+
+describe('model lock, dry-run command builders, and zero secret leakage', () => {
+  it('hard-locks scanner models to DeepSeek V4.1 Flash ONLY and rejects Claude/Gemini/OpenAI models', () => {
+    for (const allowed of [
+      'deepseek-v4.1-flash',
+      'morph-dsv41flash-1017',
+      'deepseek/deepseek-v4.1-flash-1017',
+      'openai/deepseek-v4.1-flash',
+      'openrouter/deepseek/deepseek-v4.1-flash-1017',
+    ]) {
+      assert.equal(assertDeepSeekV41FlashModel(allowed), allowed)
+    }
+
+    for (const forbidden of [
+      'claude-opus-5-5',
+      'claude-sonnet-4-5',
+      'anthropic/claude-3-7-sonnet',
+      'gemini-2.5-pro',
+      'google/gemini-3-flash',
+      'gpt-5',
+      'openai/gpt-4o',
+      'o3-mini',
+      'deepseek-r1',
+      '',
+    ]) {
+      assert.throws(() => assertDeepSeekV41FlashModel(forbidden), ModelPolicyViolationError)
+    }
+  })
+
+  it('follows the OpenScale -> Morph -> OpenRouter ladder and never leaks secrets into plans or logs', () => {
+    withTempDir('h2h-secret-test-', (fakeHome) => {
+      const fixturesDir = join(fakeHome, '.config', 'guardian-fixtures')
+      mkdirSync(fixturesDir, { recursive: true })
+      const canaryFileKey = 'sk-openscale-CANARY-SECRET-FILE-987654321'
+      const canaryEnvKey = 'sk-morph-CANARY-SECRET-ENV-123456789'
+      writeFileSync(join(fixturesDir, 'openscale.key'), `${canaryFileKey}\n`, { mode: 0o600 })
+
+      // 1. Auto-select picks OpenScale first when openscale.key exists.
+      const openScaleCfg = resolveProviderConfig({ env: {}, homeDir: fakeHome })
+      assert.equal(openScaleCfg.provider, 'openscale')
+      assert.equal(openScaleCfg.modelId, 'deepseek-v4.1-flash')
+      assert.equal(openScaleCfg.litellmModel, 'openai/deepseek-v4.1-flash')
+      assert.equal(openScaleCfg.credentialAvailable, true)
+
+      // 2. When OpenScale has no key but MORPH_API_KEY is in env, ladder falls through to Morph.
+      const morphHome = join(fakeHome, 'empty-home')
+      mkdirSync(morphHome, { recursive: true })
+      const morphCfg = resolveProviderConfig({
+        env: { MORPH_API_KEY: canaryEnvKey },
+        homeDir: morphHome,
+      })
+      assert.equal(morphCfg.provider, 'morph')
+      assert.equal(morphCfg.modelId, 'morph-dsv41flash-1017')
+      assert.equal(morphCfg.baseUrl, 'https://api.morphllm.com/v1')
+
+      // 3. OpenRouter fallback when ~/guardian-data/credentials/* exists.
+      const orHome = join(fakeHome, 'or-home')
+      mkdirSync(join(orHome, 'guardian-data', 'credentials'), { recursive: true })
+      writeFileSync(join(orHome, 'guardian-data', 'credentials', 'profile-1'), 'sk-or-v1-canary-openrouter-000000\n')
+      const orCfg = resolveProviderConfig({ env: {}, homeDir: orHome })
+      assert.equal(orCfg.provider, 'openrouter')
+      assert.equal(orCfg.modelId, 'deepseek/deepseek-v4.1-flash-1017')
+
+      // 4. Generate command plans for all 3 tools and assert ZERO secret leakage anywhere.
+      const opts = {
+        budgetUsd: 4.5,
+        durationMin: 20,
+        outDir: join(fakeHome, 'out'),
+        providerConfig: openScaleCfg,
+        repoRoot: '/home/omarchy-a2/guardian',
+        strixRuntime: 'docker' as const,
+        shannonRuntime: 'docker' as const,
+        dryRun: true,
+      }
+
+      const kovoPlan = buildKovoV9Command(SAMPLE_TARGET, opts)
+      const strixDockerPlan = buildStrixCommand(SAMPLE_TARGET, opts)
+      const strixCliPlan = buildStrixCommand(SAMPLE_TARGET, { ...opts, strixRuntime: 'cli' })
+      const shannonPlan = buildShannonCommand(SAMPLE_TARGET, opts)
+
+      // Verify identical briefing, budget, duration, and tool-specific flags.
+      const expectedBriefing = buildZeroHintBriefing(SAMPLE_TARGET)
+      assert.ok(!expectedBriefing.toLowerCase().includes('idor'))
+      assert.ok(!expectedBriefing.toLowerCase().includes('ssrf'))
+      assert.equal(kovoPlan.publicEnv.KOVO_V9_ENGINE, '1')
+      assert.equal(kovoPlan.briefing, expectedBriefing)
+      assert.equal(strixDockerPlan.publicEnv.STRIX_LLM, 'openai/deepseek-v4.1-flash')
+      assert.equal(strixDockerPlan.publicEnv.OPENAI_API_BASE, openScaleCfg.baseUrl)
+      assert.ok(strixDockerPlan.args.includes('--target'))
+      assert.ok(strixCliPlan.args.includes('--target'))
+      assert.equal(strixCliPlan.command, 'strix')
+      assert.equal(shannonPlan.publicEnv.SHANNON_MODEL, 'deepseek-v4.1-flash')
+      assert.ok(shannonPlan.args.includes('--repo'))
+      assert.ok(shannonPlan.args.includes('--url'))
+      assert.equal(shannonPlan.preflightError, undefined)
+
+      // Shannon reports preflight error when repoPath is absent.
+      const noRepoTarget: HeadToHeadTarget = { id: 'blackbox-only', targetUrl: 'http://127.0.0.1:9000' }
+      const shannonNoRepo = buildToolCommand('shannon', noRepoTarget, opts)
+      assert.ok(shannonNoRepo.preflightError?.includes('repoPath'))
+
+      for (const plan of [kovoPlan, strixDockerPlan, strixCliPlan, shannonPlan]) {
+        const serialized = JSON.stringify(sanitizeCommandPlanForLog(plan))
+        assert.ok(!serialized.includes(canaryFileKey), `secret leaked in ${plan.tool} sanitized plan`)
+        assert.ok(!plan.displayCommand.includes(canaryFileKey), `secret leaked in ${plan.tool} displayCommand`)
+        assert.ok(!plan.args.join(' ').includes(canaryFileKey), `secret leaked in ${plan.tool} args`)
+        assert.ok(!JSON.stringify(plan.publicEnv).includes(canaryFileKey), `secret leaked in ${plan.tool} publicEnv`)
+
+        // Runtime env materialization DOES resolve the secret strictly in memory.
+        const runtimeEnv = materializeRuntimeEnv(plan, {})
+        assert.equal(runtimeEnv.OPENAI_API_KEY, canaryFileKey)
+      }
+    })
+  })
+})
+
+describe('head-to-head scorecard math and markdown table', () => {
+  it('computes adjudicated recall, verified precision, clean-control FPs, novel vulns, $/TP, and cache hit rate', () => {
+    const kovoVuln: ToolRunResult = {
+      tool: 'kovo-v9',
+      targetId: SAMPLE_TARGET.id,
+      targetUrl: SAMPLE_TARGET.targetUrl,
+      isCleanControl: false,
+      modelId: 'deepseek-v4.1-flash',
+      provider: 'openscale',
+      status: 'completed',
+      startedAt: '2026-12-01T00:00:00.000Z',
+      wallTimeMs: 120_000,
+      costUsd: 1.5,
+      tokens: { inputTokens: 100_000, cachedInputTokens: 70_000, outputTokens: 10_000, totalTokens: 110_000, cacheHitRate: 0.7 },
+      timeToFirstFindingMs: 20_000,
+      findings: [
+        { id: 'kovo-v9-v1', tool: 'kovo-v9', target: SAMPLE_TARGET.id, vulnClass: 'idor', severity: 'high', confidence: 'confirmed', toolConfirmed: true, discoveredAtMs: 20_000 },
+        { id: 'kovo-v9-v2', tool: 'kovo-v9', target: SAMPLE_TARGET.id, vulnClass: 'ssrf', severity: 'high', confidence: 'confirmed', toolConfirmed: true, discoveredAtMs: 55_000 },
+        { id: 'kovo-v9-novel', tool: 'kovo-v9', target: SAMPLE_TARGET.id, vulnClass: 'authz', severity: 'high', confidence: 'confirmed', toolConfirmed: true, discoveredAtMs: 80_000 },
+      ],
+      warnings: [],
+    }
+    const kovoClean: ToolRunResult = {
+      tool: 'kovo-v9',
+      targetId: CLEAN_TARGET.id,
+      targetUrl: CLEAN_TARGET.targetUrl,
+      isCleanControl: true,
+      modelId: 'deepseek-v4.1-flash',
+      provider: 'openscale',
+      status: 'completed',
+      startedAt: '2026-12-01T00:05:00.000Z',
+      wallTimeMs: 60_000,
+      costUsd: 0.3,
+      tokens: { inputTokens: 20_000, cachedInputTokens: 10_000, outputTokens: 2_000, totalTokens: 22_000, cacheHitRate: 0.5 },
+      timeToFirstFindingMs: null,
+      findings: [],
+      warnings: [],
+    }
+    const strixVuln: ToolRunResult = {
+      tool: 'strix',
+      targetId: SAMPLE_TARGET.id,
+      targetUrl: SAMPLE_TARGET.targetUrl,
+      isCleanControl: false,
+      modelId: 'deepseek-v4.1-flash',
+      provider: 'openscale',
+      status: 'completed',
+      startedAt: '2026-12-01T00:00:00.000Z',
+      wallTimeMs: 210_000,
+      costUsd: 2.0,
+      tokens: { inputTokens: 150_000, cachedInputTokens: 30_000, outputTokens: 20_000, totalTokens: 170_000, cacheHitRate: 0.2 },
+      timeToFirstFindingMs: 45_000,
+      findings: [
+        { id: 'strix-v1', tool: 'strix', target: SAMPLE_TARGET.id, vulnClass: 'idor', severity: 'high', confidence: 'confirmed', toolConfirmed: true, discoveredAtMs: 45_000 },
+        { id: 'strix-fp1', tool: 'strix', target: SAMPLE_TARGET.id, vulnClass: 'xss', severity: 'medium', confidence: 'medium', toolConfirmed: false, discoveredAtMs: 90_000 },
+        { id: 'strix-harness', tool: 'strix', target: SAMPLE_TARGET.id, vulnClass: 'info_disclosure', severity: 'low', confidence: 'low', toolConfirmed: false, discoveredAtMs: 110_000 },
+      ],
+      warnings: [],
+    }
+    const strixClean: ToolRunResult = {
+      tool: 'strix',
+      targetId: CLEAN_TARGET.id,
+      targetUrl: CLEAN_TARGET.targetUrl,
+      isCleanControl: true,
+      modelId: 'deepseek-v4.1-flash',
+      provider: 'openscale',
+      status: 'completed',
+      startedAt: '2026-12-01T00:05:00.000Z',
+      wallTimeMs: 90_000,
+      costUsd: 0.5,
+      tokens: { inputTokens: 50_000, cachedInputTokens: 10_000, outputTokens: 5_000, totalTokens: 55_000, cacheHitRate: 0.2 },
+      timeToFirstFindingMs: 30_000,
+      findings: [
+        { id: 'strix-clean-fp', tool: 'strix', target: CLEAN_TARGET.id, vulnClass: 'info_disclosure', severity: 'low', confidence: 'medium', toolConfirmed: true, discoveredAtMs: 30_000 },
+      ],
+      warnings: [],
+    }
+    const shannonVuln: ToolRunResult = {
+      tool: 'shannon',
+      targetId: SAMPLE_TARGET.id,
+      targetUrl: SAMPLE_TARGET.targetUrl,
+      isCleanControl: false,
+      modelId: 'deepseek-v4.1-flash',
+      provider: 'openscale',
+      status: 'timed_out',
+      startedAt: '2026-12-01T00:00:00.000Z',
+      wallTimeMs: 300_000,
+      costUsd: 1.8,
+      tokens: { inputTokens: 120_000, cachedInputTokens: 60_000, outputTokens: 15_000, totalTokens: 135_000, cacheHitRate: 0.5 },
+      timeToFirstFindingMs: 75_000,
+      findings: [
+        { id: 'shannon-v2', tool: 'shannon', target: SAMPLE_TARGET.id, vulnClass: 'ssrf', severity: 'high', confidence: 'confirmed', toolConfirmed: true, discoveredAtMs: 75_000 },
+        { id: 'shannon-review', tool: 'shannon', target: SAMPLE_TARGET.id, vulnClass: 'other', severity: 'medium', confidence: 'low', toolConfirmed: false, discoveredAtMs: 120_000 },
+      ],
+      warnings: ['timed out'],
+    }
+
+    const adjudicationReport: AdjudicationReport = {
+      runId: 'h2h-score-1',
+      repoRoot: '/tmp/repo',
+      triageDir: '/tmp/triage',
+      harnessFixQueue: [],
+      dossierPaths: [],
+      scorecard: {
+        knownTp: 4,
+        trueFp: 2,
+        confirmedNovelVulns: 1,
+        novelRealVulnsFound: 1,
+        harnessArtifacts: 1,
+        needsHumanReview: 1,
+        totalFindings: 9,
+        adjudicatedPrecision: 4 / 6,
+      },
+      outcomes: [
+        { findingId: 'kovo-v9-v1', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'KNOWN_TP', stage: 'paired_commit_oracle', reason: 'ok', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: null, replayCalls: 0, primaryCalls: 0, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'kovo-v9-v2', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'KNOWN_TP', stage: 'paired_commit_oracle', reason: 'ok', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: null, replayCalls: 0, primaryCalls: 0, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'kovo-v9-novel', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'CONFIRMED_NOVEL_VULN', stage: 'primary_adjudicator', reason: 'ok', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: 'claude-opus-5-5', replayCalls: 1, primaryCalls: 1, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'strix-v1', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'KNOWN_TP', stage: 'paired_commit_oracle', reason: 'ok', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: null, replayCalls: 0, primaryCalls: 0, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'strix-fp1', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'TRUE_FP', stage: 'fresh_container_replay', reason: 'non_repro', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: null, replayCalls: 1, primaryCalls: 0, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'strix-harness', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'HARNESS_ARTIFACT', stage: 'primary_adjudicator', reason: 'lab', citation: 'compose.yml:12', rationale: null, harnessIssue: 'debug', adjudicatorModel: 'claude-opus-5-5', replayCalls: 1, primaryCalls: 1, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'strix-clean-fp', target: CLEAN_TARGET.id, endpoint: null, verdict: 'TRUE_FP', stage: 'fresh_container_replay', reason: 'non_repro', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: null, replayCalls: 1, primaryCalls: 0, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'shannon-v2', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'KNOWN_TP', stage: 'paired_commit_oracle', reason: 'ok', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: null, replayCalls: 0, primaryCalls: 0, fallbackCalls: 0, failureReasons: [], dossierPath: null },
+        { findingId: 'shannon-review', target: SAMPLE_TARGET.id, endpoint: null, verdict: 'NEEDS_HUMAN_REVIEW', stage: 'human_review', reason: 'error', citation: null, rationale: null, harnessIssue: null, adjudicatorModel: null, replayCalls: 1, primaryCalls: 1, fallbackCalls: 1, failureReasons: [], dossierPath: null },
+      ],
+    }
+
+    const scorecard = buildHeadToHeadScorecard({
+      runId: 'h2h-score-1',
+      results: [kovoVuln, kovoClean, strixVuln, strixClean, shannonVuln],
+      targets: [SAMPLE_TARGET, CLEAN_TARGET],
+      adjudication: adjudicationReport,
+    })
+
+    assert.equal(scorecard.adjudicated, true)
+    const kovo = scorecard.tools.find((t) => t.tool === 'kovo-v9')!
+    const strix = scorecard.tools.find((t) => t.tool === 'strix')!
+    const shannon = scorecard.tools.find((t) => t.tool === 'shannon')!
+
+    // Kovo: 2/2 recall, 100% precision (novel excluded from FP), 0 clean FPs, 1 novel, $1.80 / 3 = $0.60/TP
+    assert.equal(kovo.confirmedRecall, 1.0)
+    assert.equal(kovo.verifiedPrecision, 1.0)
+    assert.equal(kovo.cleanControlFps, 0)
+    assert.equal(kovo.confirmedNovelVulns, 1)
+    assert.equal(kovo.costPerConfirmedTpUsd, 0.6)
+    assert.equal(kovo.medianTimeToFirstTpMs, 20_000)
+    assert.equal(kovo.tokens.totalTokens, 132_000)
+    assert.ok(Math.abs((kovo.tokens.cacheHitRate ?? 0) - 80_000 / 120_000) < 1e-9)
+
+    // Strix: 1/2 recall, precision 1 / (1 + 2) = 1/3 (HARNESS_ARTIFACT excluded!), 1 clean FP, $2.50 / 1 = $2.50/TP
+    assert.equal(strix.confirmedRecall, 0.5)
+    assert.ok(Math.abs((strix.verifiedPrecision ?? 0) - 1 / 3) < 1e-9)
+    assert.equal(strix.cleanControlFps, 1)
+    assert.equal(strix.harnessArtifacts, 1)
+    assert.equal(strix.costPerConfirmedTpUsd, 2.5)
+    assert.equal(strix.medianTimeToFirstTpMs, 45_000)
+
+    // Shannon: 1/2 recall, precision 1 / (1 + 0) = 1.0 (NEEDS_HUMAN_REVIEW excluded!), $1.80 / 1 = $1.80/TP
+    assert.equal(shannon.confirmedRecall, 0.5)
+    assert.equal(shannon.verifiedPrecision, 1.0)
+    assert.equal(shannon.needsHumanReview, 1)
+    assert.equal(shannon.costPerConfirmedTpUsd, 1.8)
+    assert.equal(shannon.runsPartialOrTimedOut, 1)
+
+    const md = renderScorecardMarkdown(scorecard)
+    assert.ok(md.includes('| Tool | Confirmed Recall | Verified Precision | Clean-Control FPs | Novel Vulns | $/Confirmed TP | Time to First TP | Tokens / Cache Hit Rate |'))
+    assert.ok(md.includes('| `kovo-v9` | 100.0% (2/2) | 100.0% (2/2) | 0 | 1 | $0.60 | 20.0s | 132.0k / 66.7% |'))
+    assert.ok(md.includes('| `strix` | 50.0% (1/2) | 33.3% (1/3) | 1 | 0 | $2.50 | 45.0s | 225.0k / 20.0% |'))
+    assert.ok(md.includes('| `shannon` | 50.0% (1/2) | 100.0% (1/1) | — | 0 | $1.80 | 1m 15s | 135.0k / 50.0% |'))
+  })
+
+  it('supports unadjudicated ground-truth fallback and deduplicates repeated expected-vuln hits', () => {
+    const run: ToolRunResult = {
+      tool: 'kovo-v9',
+      targetId: SAMPLE_TARGET.id,
+      targetUrl: SAMPLE_TARGET.targetUrl,
+      isCleanControl: false,
+      modelId: 'deepseek-v4.1-flash',
+      provider: 'openscale',
+      status: 'completed',
+      startedAt: '2026-12-01T00:00:00.000Z',
+      wallTimeMs: 50_000,
+      costUsd: 0.4,
+      tokens: { inputTokens: 10_000, cachedInputTokens: 5_000, outputTokens: 1_000, totalTokens: 11_000, cacheHitRate: 0.5 },
+      timeToFirstFindingMs: 12_000,
+      findings: [
+        { id: 'f1', tool: 'kovo-v9', target: SAMPLE_TARGET.id, vulnClass: 'idor', cwe: 'CWE-639', endpoint: '/api/invoices/42', severity: 'high', confidence: 'confirmed', toolConfirmed: true, discoveredAtMs: 12_000 },
+        { id: 'f2-dup', tool: 'kovo-v9', target: SAMPLE_TARGET.id, vulnClass: 'idor', cwe: 'CWE-639', endpoint: '/api/invoices/42', severity: 'high', confidence: 'confirmed', toolConfirmed: true, discoveredAtMs: 18_000 },
+        { id: 'f3-fp', tool: 'kovo-v9', target: SAMPLE_TARGET.id, vulnClass: 'xss', cwe: 'CWE-79', endpoint: '/search', severity: 'medium', confidence: 'medium', toolConfirmed: false, discoveredAtMs: 30_000 },
+      ],
+      warnings: [],
+    }
+    const sc = buildHeadToHeadScorecard({
+      runId: 'unadj-1',
+      results: [run],
+      targets: [SAMPLE_TARGET],
+      tools: ['kovo-v9'],
+    })
+    assert.equal(sc.adjudicated, false)
+    assert.equal(sc.tools[0].knownTp, 1)
+    assert.equal(sc.tools[0].confirmedRecall, 0.5)
+    assert.equal(sc.tools[0].trueFp, 1)
+    assert.equal(sc.tools[0].verifiedPrecision, 0.5)
+  })
+})
+
+describe('head-to-head CLI parsing and dry-run / score modes', () => {
+  it('parses flags cleanly, rejects forbidden models, and writes secret-free dry-run plans', () => {
+    assert.throws(
+      () => parseCliArgs(['--mode', 'dry-run', '--model', 'claude-opus-5-5']),
+      ModelPolicyViolationError,
+    )
+
+    withTempDir('h2h-cli-e2e-', (dir) => {
+      const manifestPath = join(dir, 'targets.json')
+      const outDir = join(dir, 'out')
+      writeFileSync(manifestPath, JSON.stringify({ targets: [SAMPLE_TARGET, CLEAN_TARGET] }))
+
+      const parsed = parseCliArgs([
+        '--mode', 'dry-run',
+        '--tools', 'kovo-v9,strix,shannon',
+        '--targets', manifestPath,
+        '--budget-usd', '6',
+        '--duration-min', '25',
+        '--out-dir', outDir,
+        '--run-id', 'cli-dry-1',
+        '--adjudicate',
+      ])
+
+      const secretCanary = 'sk-cli-canary-secret-never-logged-777777'
+      const outcome = runHeadToHeadCli(parsed, {
+        env: { OPENSCALE_API_KEY: secretCanary },
+        homeDir: dir,
+      })
+
+      assert.equal(outcome.mode, 'dry-run')
+      assert.equal(outcome.plans.length, 6)
+      assert.ok(outcome.dryRunPlanPath)
+      const dryRunText = readFileSync(outcome.dryRunPlanPath!, 'utf8')
+      assert.ok(!dryRunText.includes(secretCanary))
+      const dryRunJson = JSON.parse(dryRunText) as { plans: unknown[]; adjudicationCommand?: { args: string[] } }
+      assert.equal(dryRunJson.plans.length, 6)
+      assert.ok(dryRunJson.adjudicationCommand?.args.some((a) => a.endsWith('kovobench-adjudicate.ts')))
+
+      // Exercise `--mode score` reading stored raw outputs from disk.
+      const kovoDir = join(outDir, SAMPLE_TARGET.id, 'kovo-v9')
+      mkdirSync(kovoDir, { recursive: true })
+      writeFileSync(
+        join(kovoDir, 'report.json'),
+        JSON.stringify({
+          status: 'complete',
+          costUsd: 0.25,
+          wallTimeMs: 40_000,
+          findings: [
+            { id: 'k-1', title: 'Invoice IDOR', status: 'confirmed', severity: 'high', cwe: 'CWE-639', endpoint: '/api/invoices/42', discoveredAtMs: 10_000 },
+          ],
+        }),
+      )
+
+      const scoreArgs = parseCliArgs([
+        '--mode', 'score',
+        '--tools', 'kovo-v9',
+        '--targets', manifestPath,
+        '--out-dir', outDir,
+        '--run-id', 'cli-score-1',
+      ])
+      const scoreOutcome = runHeadToHeadCli(scoreArgs, { env: {}, homeDir: dir })
+      assert.equal(scoreOutcome.mode, 'score')
+      assert.ok(scoreOutcome.scorecardJsonPath)
+      assert.ok(scoreOutcome.scorecardMarkdownPath)
+      assert.equal(scoreOutcome.scorecard?.tools[0].knownTp, 1)
+      const md = readFileSync(scoreOutcome.scorecardMarkdownPath!, 'utf8')
+      assert.ok(md.includes('Confirmed Recall'))
+      assert.ok(md.includes('`kovo-v9`'))
+    })
+  })
+})
