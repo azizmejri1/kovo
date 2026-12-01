@@ -113,6 +113,20 @@ import type {
 
 const exec = promisify(execFile)
 
+/**
+ * The Option 7 v9 engine is ON by default and replaces the v8 threat-model + investigation
+ * planner (dynamic step budget, multi-trial fan-out). Cases that assert those legacy v8 planner
+ * mechanics pin their run to v8 through the `KOVO_V9_ENGINE=0` rollback switch, scoped to the case.
+ */
+function pinLegacyV8Planner(t: { after: (fn: () => void) => void }): void {
+  const prior = process.env.KOVO_V9_ENGINE
+  process.env.KOVO_V9_ENGINE = '0'
+  t.after(() => {
+    if (prior === undefined) delete process.env.KOVO_V9_ENGINE
+    else process.env.KOVO_V9_ENGINE = prior
+  })
+}
+
 // ============================================================================
 // TIER 1 — Category-Partition & BVA (140 cases: T1-01a..e .. T1-28a..e)
 // ============================================================================
@@ -5717,6 +5731,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   // --- Feature 22: Budget- & Coverage-Driven Dynamic Queueing ---
 
   test('T2-22a: run with 25 crown-jewel endpoints + 15 suspects computes dynamicStepBudget = 65 (> 32)', async (t) => {
+    pinLegacyV8Planner(t)
     const llm = await startMockLlmServer(t, () => ({
       type: 'tool_call',
       callId: 'c_b22a',
@@ -5983,6 +5998,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   // --- Feature 24: Multi-Trial Parallel Branching + Early Stopping ---
 
   test('T2-24a: createMultiTrialSteps spawns 2 distinct trials sharing trialGroupId for crown-jewel lead', async (t) => {
+    pinLegacyV8Planner(t)
     // Benign 404 fixture: a dead seed trips the v5 origin circuit breaker and the run pauses
     // before the crown-jewel lead can be fanned out into trials.
     const fx = await startHttpFixture(t, (_req, _body, res) => { res.statusCode = 404; res.end('not found') })
@@ -7373,6 +7389,7 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
   })
 
   test('T3-22: 40-step multi-endpoint lab run exceeds old 32-step cap and stops gracefully at K=6 dry steps', async (t) => {
+    pinLegacyV8Planner(t)
     const llm = await startMockLlmServer(t, () => ({
       type: 'tool_call', callId: 'c_322', name: 'complete_intent', argumentsJson: JSON.stringify({ status: 'ruled_out', summary: 'dry' }),
     }))
@@ -7733,6 +7750,7 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
   })
 
   test('T4-04: Dynamic budget scaling stress computes >32 steps for 30 endpoints + 20 suspects and halts on K=6 dry steps', async (t) => {
+    pinLegacyV8Planner(t)
     const execMod = await import('../src/server/execution.ts') as Record<string, unknown>
     const convertSuspects = requireExport<typeof convertCodeAuditSuspectsToChainSteps>(
       execMod, 'convertCodeAuditSuspectsToChainSteps', 'src/server/execution.ts',

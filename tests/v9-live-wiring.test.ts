@@ -3,7 +3,10 @@
  * `Execution` + REAL SQLite `Store` + `createMockResponsesServer` + `RequestBroker` + REAL
  * confirmation kernel against live loopback `paygrid` and `fortress-clean`:
  *
- *   1. `KOVO_V9_ENGINE=1` + `deterministicOnly: true` (`--no-llm`): skips Option 7 cleanly.
+ *   0. Gate: Option 7 is ON by default (env unset), `KOVO_V9_ENGINE=0` is the explicit rollback
+ *      / opt-out switch (hook returns `null` and touches nothing), any other value stays ON.
+ *   1. `KOVO_V9_ENGINE=1` OR unset (default-ON) + `deterministicOnly: true` (`--no-llm`): skips
+ *      Option 7 cleanly.
  *   2. `KOVO_V9_ENGINE=1` on live `paygrid`: NEVER emits `v9.option7.deferred`, executes
  *      Option 7 through real `v9TurnDriver` + `v9Transport` + `v9Verifier` (plus white-box
  *      `v9RepoDir`), confirms >=1 finding through Kovo's real confirmation kernel, persists it
@@ -28,7 +31,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
@@ -84,10 +87,48 @@ function lastToolResultJson(ctx: MockRequestContext): Record<string, unknown> | 
   try { return JSON.parse(ctx.lastToolOutput) as Record<string, unknown> } catch { return null }
 }
 
-test('1: KOVO_V9_ENGINE=1 with deterministicOnly: true (--no-llm) skips Option 7 cleanly', async () => {
+test('0: Option 7 gate is ON by default; KOVO_V9_ENGINE=0 is the explicit rollback / opt-out switch', () => {
+  const cases: Array<[string | undefined, boolean]> = [[undefined, true], ['1', true], ['', true], ['true', true], ['0', false]]
+  for (const [value, expected] of cases) {
+    const restoreEnv = applyEnv({ KOVO_V9_ENGINE: value })
+    try {
+      assert.equal(shouldUseV9Option7Engine(), expected, `KOVO_V9_ENGINE=${String(value)} -> expected ${String(expected)}`)
+    } finally {
+      restoreEnv()
+    }
+  }
+
+  // Opt-out: the cutover hook returns null without touching storage (v8 path byte-for-byte).
+  const touched: string[] = []
+  const stubStorage = {
+    listEndpoints: () => { touched.push('listEndpoints'); return [] },
+    run: () => { touched.push('run'); return { approvedPersonaIds: [] } },
+    event: (_runId: string, kind: string) => { touched.push(kind) },
+  }
+  const runRef = { id: 'run_v9_gate_unit' } as never
+  const restoreOff = applyEnv({ KOVO_V9_ENGINE: '0' })
+  try {
+    assert.equal(maybeRunV9Option7Engine({ storage: stubStorage } as never, runRef), null)
+    assert.equal(touched.length, 0, `KOVO_V9_ENGINE=0 must not touch storage or emit v9 events, got: ${touched.join(', ')}`)
+  } finally {
+    restoreOff()
+  }
+
+  // Default (unset) with no v9 callbacks configured: armed, records a structured deferral, falls back to v8.
+  const restoreDefault = applyEnv({ KOVO_V9_ENGINE: undefined })
+  try {
+    assert.equal(maybeRunV9Option7Engine({ storage: stubStorage } as never, runRef), null)
+    assert.ok(touched.includes('v9.option7.deferred'), `expected v9.option7.deferred when armed by default without callbacks, got: ${touched.join(', ')}`)
+  } finally {
+    restoreDefault()
+  }
+})
+
+for (const [label, engineEnv] of [['KOVO_V9_ENGINE=1', '1'], ['KOVO_V9_ENGINE unset (default-ON)', undefined]] as const) {
+test(`1: ${label} with deterministicOnly: true (--no-llm) skips Option 7 cleanly`, async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-det-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: engineEnv,
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const fortress = await startFortressClean()
@@ -129,6 +170,7 @@ test('1: KOVO_V9_ENGINE=1 with deterministicOnly: true (--no-llm) skips Option 7
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
+}
 
 test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, confirms via kernel, persists to Store, and completes cleanly', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-paygrid-'))

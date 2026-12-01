@@ -146,8 +146,12 @@ function normalizeApprovedOrigins(deps: Option7EngineDeps): readonly string[] {
   return [...out]
 }
 
-/** Fail-closed env gate for the production cutover hook. */
-export const shouldUseV9Option7Engine = (): boolean => process.env.KOVO_V9_ENGINE === '1'
+/**
+ * Env gate for the production cutover hook. The Option 7 v9 engine is ON by default;
+ * `KOVO_V9_ENGINE=0` is the explicit rollback / opt-out switch back to the v8 threat-model path.
+ * `--no-llm` (`deterministicOnly`) runs bypass v9 regardless of this gate (see `execution.ts`).
+ */
+export const shouldUseV9Option7Engine = (): boolean => process.env.KOVO_V9_ENGINE !== '0'
 
 /** Run the complete Option 7 v9 engine for one authorized scan run. */
 export const runOption7V9Engine = (deps: Option7EngineDeps): Promise<Option7RunResult> => new Option7Engine(deps).run()
