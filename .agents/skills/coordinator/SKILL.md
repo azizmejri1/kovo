@@ -267,6 +267,11 @@ scoped task to **OpenCode** in an isolated git worktree:
      git worktree remove --force "$WT" && git branch -d "opencode/<stream>"
      ```
 
+## User Decision Prompts (Short Tagged Replies)
+- Whenever asking the user a question or requesting approval, include a short uppercase **TAG** and compact reply options (`yes/no` or `a/b/c`) so they can reply unambiguously in 1–2 words (especially from mobile / Pino UI).
+- Example: `FN-CAP: a (300L) | b (400L) | c (warn-only)` or `CLAUDE-OPUS: yes | no`.
+- If asking multiple questions in one message, give each its own distinct tag.
+
 ## Per-Turn Coordinator Checklist
 
 Before issuing tool calls in any turn, verify:
