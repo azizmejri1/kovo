@@ -13,14 +13,14 @@ import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNode
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, hashContextPrefix, type ContextMessage } from './context-fork.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
-import { NegativeKnowledgeCache } from './negative-knowledge.ts'
+import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
 import { ProviderCircuitBreakerRouter, type ProviderCircuitRouterSnapshot } from './provider-circuit-breaker.ts'
 import { ResourceIsolationLedger } from './resource-isolation.ts'
 import { extractAuthXRayCodeSlices } from './source-tools.ts'
-import { bindingForTransport, extractMintedCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
+import { bindingForTransport, extractMintedCandidates, selectAutoVerifyCandidates, type GridCapabilityTransport } from './option7-helpers.ts'
 import { executeInvestigatorAction, isRunStopError, type AuthXRayState, type Option7ToolContext, type Option7ToolCounts } from './option7-tools.ts'
 
 export interface EngineHttpRequest {
@@ -168,6 +168,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, { sourceCalls: number; mutations: number; verifyCalls: number; nudged: boolean }>()
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
+  private readonly verifiedExchangeIds = new Set<string>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0
@@ -253,7 +254,7 @@ class Option7Engine implements Option7ToolContext {
       return this.buildResult(assets, browserSnapshot)
     } finally {
       this.ledger.dispose(); this.forks.dispose(); this.bus.dispose(); this.grid.dispose()
-      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.succeededGets.clear()
+      this.vault.clear(); this.mintedValues.clear(); this.pendingBranchHints.clear(); this.assetActivity.clear(); this.succeededGets.clear(); this.verifiedExchangeIds.clear()
       this.exchanges.length = 0; this.capabilityNodes.length = 0
     }
   }
@@ -361,6 +362,9 @@ class Option7Engine implements Option7ToolContext {
 
   async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
     const act = this.activityFor(asset.assetId)
+    const confirmedBefore = this.confirmed.length
+    const branchStartIndex = this.exchanges.length
+    let settled = false
     for (let turn = 1; turn <= maxTurns; turn += 1) {
       if (this.checkStopReason() !== null) return
       const unread = this.bus.drainForAsset(asset.assetId)
@@ -373,7 +377,6 @@ class Option7Engine implements Option7ToolContext {
         : await this.modelTurn(systemOf(messages), messages)
       this.counts.turnsExecuted += 1
       if (actions.length === 0) break
-      let settled = false
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
@@ -394,13 +397,37 @@ class Option7Engine implements Option7ToolContext {
         act.nudged = true
         this.forks.appendDelta(branchId, { role: 'user', content: 'Action nudge: turn 10 reached with 0 state-changing requests and 0 verify_chain calls. Execute your concrete multi-step live chain (POST/PATCH/PUT/DELETE via http_send or race_burst) and call verify_chain({"terminalExchangeId":"..."}), or call complete.' })
       }
-      if (settled) { this.forks.completeBranch(branchId, 'investigator settled the asset sweep'); return }
+      if (settled) break
       const current = this.forks.getBranch(branchId)
       if (current && current.deltaMessages.length > DELTA_COMPACT_THRESHOLD) {
         this.forks.compactBranchTail(branchId, 8)
         if (hashContextPrefix(current.prefixMessages) !== current.prefixHash) this.notes.push(`prefix hash drifted on ${branchId} after tail compaction`)
       }
     }
+    // Bounded end-of-branch deterministic auto-verify safety net (max 2 automatic verify_chain calls per branch).
+    if (this.checkStopReason() === null && this.confirmed.length === confirmedBefore && asset.invariants.length > 0) {
+      const candidates = selectAutoVerifyCandidates({
+        allExchanges: this.exchanges, branchStartIndex, alreadyVerifiedIds: this.verifiedExchangeIds,
+        normalizePathTemplate, maxCandidates: 2,
+      })
+      for (const cand of candidates) {
+        if (this.checkStopReason() !== null || this.confirmed.length > confirmedBefore) break
+        this.verifiedExchangeIds.add(cand.exchangeId)
+        this.toolCounts.verify_chain += 1
+        act.verifyCalls += 1
+        try {
+          await executeInvestigatorAction(this, branchId, asset, {
+            tool: 'verify_chain', terminalExchangeId: cand.exchangeId,
+            ...(cand.invariant ? { invariant: cand.invariant } : {}),
+          })
+          this.notes.push(`auto-verify safety net checked ${cand.exchangeId} (${cand.reason})`)
+        } catch (err) {
+          if (isRunStopError(this, err)) throw err
+          this.notes.push(`auto-verify safety net error on ${cand.exchangeId}: ${(err instanceof Error ? err.message : String(err)).slice(0, 140)}`)
+        }
+      }
+    }
+    if (settled) this.forks.completeBranch(branchId, 'investigator settled the asset sweep')
   }
 
   enqueueBranchHint(branchId: string, content: string): void {
@@ -452,10 +479,14 @@ class Option7Engine implements Option7ToolContext {
     return RAW_CAPTURES.get(response)
   }
 
+  markExchangeVerified(exchangeId: string): void {
+    if (exchangeId) this.verifiedExchangeIds.add(exchangeId)
+  }
+
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
-    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean
   }): string {
     const exchangeId = `ex_${++this.exchangeSeq}`
     this.exchanges.push({
@@ -468,6 +499,8 @@ class Option7Engine implements Option7ToolContext {
       ...(input.consumedCapabilities && input.consumedCapabilities.length > 0 ? { consumedCapabilities: [...input.consumedCapabilities] } : {}),
       ...(input.mintedCapabilities && input.mintedCapabilities.length > 0 ? { mintedCapabilities: [...input.mintedCapabilities] } : {}),
       ...(input.derivedCryptoBindings && input.derivedCryptoBindings.length > 0 ? { derivedCryptoBindings: [...input.derivedCryptoBindings] } : {}),
+      ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}),
+      ...(input.isRaceBurst === true ? { isRaceBurst: true } : {}),
     })
     return exchangeId
   }

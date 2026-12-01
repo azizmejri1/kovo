@@ -39,15 +39,15 @@ type CompiledEdge =
   | { kind: 'state_transition_binding'; fromStepIdx: number; toStepIdx: number; entityExpr: string }
 interface StepPlan {
   exchange: RecordedRequestExchange; stepNumber: number; hopId: string
-  seals: SealSpec[]; vars: VarSpec[]; primaryCapability?: PrimaryCapSpec; signedUrlCapVar?: string; entityIdExpr?: string
+  seals: SealSpec[]; vars: VarSpec[]; freshIds: VarSpec[]; primaryCapability?: PrimaryCapSpec; signedUrlCapVar?: string; entityIdExpr?: string
   omitPersona: boolean; forceNoFollowRedirects: boolean; pathExpr: string; deltaPath: string; headersExpr?: string; bodyExpr?: string
   usesDynamicUrlOrBody: boolean; dynamicDepSteps: Set<number>; boundVars: Set<string>; hasSealedUrlOrBodyDep: boolean
 }
 interface BindingState {
   plans: StepPlan[]; allowedSet: ReadonlySet<string> | undefined; blocked: ReadonlySet<string>; warnings: string[]
-  inferredBindings: BindingRecord[]; sealMap: Map<string, SealSpec>; varMap: Map<string, VarSpec>
-  valueIndex: Map<string, ExtractedSource>; shortValueIndex: Map<string, ExtractedSource>; sealedValues: Map<string, number>
-  edges: CompiledEdge[]; edgeKeys: Map<string, number>; needsSha256: boolean; sealN: number; varN: number
+  inferredBindings: BindingRecord[]; sealMap: Map<string, SealSpec>; varMap: Map<string, VarSpec>; freshIdMap: Map<string, VarSpec>
+  valueIndex: Map<string, ExtractedSource>; shortValueIndex: Map<string, ExtractedSource>; freshIdIndex: Map<string, ExtractedSource>; sealedValues: Map<string, number>
+  edges: CompiledEdge[]; edgeKeys: Map<string, number>; needsSha256: boolean; sealN: number; varN: number; freshIdN: number
 }
 
 const MAX_SCRIPT_BYTES = 64 * 1024
@@ -168,6 +168,82 @@ function tryParseJson(raw?: string): unknown {
   if (!t || (t[0] !== '{' && t[0] !== '[')) return undefined
   try { return JSON.parse(t) } catch { return undefined }
 }
+/** Zero-RegExp O(n) scanner returning true when a raw JSON object string repeats any key in the same object scope. */
+export function hasDuplicateJsonKey(raw?: string): boolean {
+  if (typeof raw !== 'string') return false
+  const s = raw.trim()
+  if (s.length < 7 || s[0] !== '{') return false
+  const scopes: Array<Set<string> | null> = []
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i)
+    if (c === 123) { scopes.push(new Set()); continue }
+    if (c === 91) { scopes.push(null); continue }
+    if (c === 125 || c === 93) { scopes.pop(); continue }
+    if (c !== 34) continue
+    const start = i + 1
+    let end = start
+    while (end < s.length) {
+      const ch = s.charCodeAt(end)
+      if (ch === 92) { end += 2; continue }
+      if (ch === 34) break
+      end += 1
+    }
+    const str = s.slice(start, end)
+    i = end
+    let j = end + 1
+    while (j < s.length && (s.charCodeAt(j) === 32 || s.charCodeAt(j) === 9 || s.charCodeAt(j) === 10 || s.charCodeAt(j) === 13)) j += 1
+    const top = scopes[scopes.length - 1]
+    if (top && j < s.length && s.charCodeAt(j) === 58) {
+      if (top.has(str)) return true
+      top.add(str)
+    }
+  }
+  return false
+}
+export type ValidEconomicEquation = 'balance_minting' | 'over_refund' | 'underpaid_fulfillment' | 'ineligible_discount'
+const ECON_PAID_KEYS = new Set(['paidamount', 'paid_amount', 'paid', 'paidcents', 'paid_cents', 'orderamount', 'order_amount', 'amountpaid', 'amount_paid', 'totalpaid', 'total_paid'])
+const ECON_REFUND_KEYS = new Set(['refundedtotal', 'refunded_total', 'baselinerefunded', 'baseline_refunded', 'refundedamount', 'refunded_amount', 'refunded', 'totalrefunded', 'total_refunded'])
+const ECON_BALANCE_KEYS = new Set(['balance', 'balances', 'balancecents', 'balance_cents', 'walletbalance', 'wallet_balance', 'accountbalance', 'account_balance', 'availablebalance', 'available_balance', 'credits', 'creditbalance', 'credit_balance', 'entries', 'transactions', 'ledger'])
+const ECON_FULFILLED_KEYS = new Set(['fulfilledvalue', 'fulfilled_value', 'ordertotal', 'order_total', 'totalamount', 'total_amount', 'itemvalue', 'subtotal', 'price', 'value'])
+const ECON_STATE_KEYS = new Set(['fulfillmentstate', 'fulfillment_state', 'orderstatus', 'order_status', 'status', 'state'])
+const ECON_DISCOUNT_KEYS = new Set(['discountapplied', 'discount_applied', 'discountamount', 'discount_amount', 'discount'])
+const ECON_THRESHOLD_KEYS = new Set(['requiredthreshold', 'required_threshold', 'minorderamount', 'min_order_amount', 'minimumsubtotal', 'threshold', 'minspend'])
+/** Infer a valid `economic_conservation` equation enum value supported by the confirmation kernel. */
+export function inferEconomicEquationFromJson(json: unknown): ValidEconomicEquation {
+  if (!json || typeof json !== 'object') return 'balance_minting'
+  let hasPaid = false, hasRefund = false, hasBalance = false, hasFulfilled = false, hasState = false, hasDiscount = false, hasThreshold = false
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 3 || !node || typeof node !== 'object') return
+    if (Array.isArray(node)) { if (depth === 0 && node.length > 0) hasBalance = true; return }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const lk = k.toLowerCase()
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (ECON_PAID_KEYS.has(lk)) hasPaid = true
+        if (ECON_REFUND_KEYS.has(lk)) hasRefund = true
+        if (ECON_BALANCE_KEYS.has(lk)) hasBalance = true
+        if (ECON_FULFILLED_KEYS.has(lk)) hasFulfilled = true
+        if (ECON_DISCOUNT_KEYS.has(lk)) hasDiscount = true
+        if (ECON_THRESHOLD_KEYS.has(lk)) hasThreshold = true
+      } else if (typeof v === 'string' && v.trim()) {
+        if (ECON_STATE_KEYS.has(lk)) hasState = true
+      } else if (Array.isArray(v) && ECON_BALANCE_KEYS.has(lk)) {
+        hasBalance = true
+      } else if (v && typeof v === 'object') {
+        if (ECON_BALANCE_KEYS.has(lk)) hasBalance = true
+        walk(v, depth + 1)
+      }
+    }
+  }
+  walk(json, 0)
+  if (hasPaid && hasRefund) return 'over_refund'
+  if (hasBalance) return 'balance_minting'
+  if (hasPaid && hasFulfilled && hasState) return 'underpaid_fulfillment'
+  if (hasThreshold && hasDiscount) return 'ineligible_discount'
+  return 'balance_minting'
+}
+function inferEconomicEquation(readbackEx?: RecordedRequestExchange): ValidEconomicEquation {
+  return inferEconomicEquationFromJson(readbackEx?.responseJson !== undefined ? readbackEx.responseJson : tryParseJson(readbackEx?.responseBody))
+}
 const getHeaderCI = (headers: Record<string, string> | undefined, name: string): string | undefined =>
   headers ? Object.entries(headers).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1] : undefined
 
@@ -229,6 +305,30 @@ const isPlainNonSecretSlug = (src: ExtractedSource): boolean =>
 const isShortDynamicId = (src: ExtractedSource, blocked: ReadonlySet<string>): boolean => {
   const t = src.value.trim()
   return src.kind === 'jsonPath' && Boolean(src.isIdKey) && t.length >= 2 && t.length <= 16 && !blocked.has(t.toLowerCase()) && !SHORT_SKIP_RE.test(t) && (/^\d{2,}$/.test(t) || (/[a-z]/i.test(t) && /\d/.test(t)))
+}
+const isCreatedResourceId = (ex: RecordedRequestExchange, src: ExtractedSource, blocked: ReadonlySet<string>): boolean => {
+  if (ex.method.toUpperCase() !== 'POST' || (ex.status !== 200 && ex.status !== 201)) return false
+  if (src.kind !== 'jsonPath' || !src.jsAccess || src.isSecretKey || isSignedUrlSource(src)) return false
+  const t = src.value.trim()
+  return t.length >= 4 && t.length <= 128 && !t.toLowerCase().includes('[redacted') && !blocked.has(t.toLowerCase()) && !REPEATED_CHAR_RE.test(t)
+}
+const isVerifiableBindingDigest = (raw: string): boolean => {
+  const t = raw.trim()
+  if (t.length < 5 || t.length > 2048 || /\s/.test(t) || /\[redacted/i.test(t)) return false
+  const unique = new Set(t).size, h = shannonEntropy(t)
+  if ((t.length >= 8 && /\d/.test(t) && /[a-z]/i.test(t) && unique >= 4 && h >= 2.0) || (t.length >= 16 && unique >= 8 && h >= 3.0)) return true
+  if (/^\d+$/.test(t)) return false
+  return UUID_VAL_RE.test(t) || /^[0-9a-f]{8,}$/i.test(t) || ((t.includes('-') || t.includes('_')) && /\d/.test(t)) || (/^[a-z0-9]{6,}$/i.test(t) && /[a-z]/i.test(t) && /\d/.test(t))
+}
+const requestEchoesValue = (ex: RecordedRequestExchange, val: string): boolean => {
+  if (!val) return false
+  const pq = ex.pathAndQuery || '/'
+  if (pq.includes(val)) return true
+  if (typeof ex.requestBody === 'string' && ex.requestBody.includes(val)) return true
+  if (ex.requestJson !== undefined) {
+    try { if (JSON.stringify(ex.requestJson).includes(val)) return true } catch { /* ignore */ }
+  }
+  return false
 }
 const isOpaque = (v: string, src: ExtractedSource, blocked: ReadonlySet<string>, sinkKey?: string): boolean => {
   if (!canSealSource(src, blocked)) return false; if (src.kind !== 'jsonPath') return true
@@ -363,11 +463,26 @@ function getOrCreateVar(st: BindingState, source: ExtractedSource): VarSpec {
   const key = `${source.stepIdx}|${source.kind}|${source.selector}`, hit = st.varMap.get(key); if (hit) return hit
   const v: VarSpec = { varName: `v_${++st.varN}`, source }; st.varMap.set(key, v); st.plans[source.stepIdx]!.vars.push(v); return v
 }
+function getOrCreateFreshId(st: BindingState, source: ExtractedSource): VarSpec {
+  const key = `${source.stepIdx}|${source.kind}|${source.selector}`, hit = st.freshIdMap.get(key); if (hit) return hit
+  const v: VarSpec = { varName: `freshId_${++st.freshIdN}`, source }; st.freshIdMap.set(key, v); st.plans[source.stepIdx]!.freshIds.push(v); return v
+}
 function addCompiledEdge(st: BindingState, edge: CompiledEdge): void {
   if (edge.fromStepIdx < 0 || edge.toStepIdx >= st.plans.length || edge.fromStepIdx === edge.toStepIdx) return
   const key = `${edge.fromStepIdx}->${edge.toStepIdx}:${edge.kind}`, idx = st.edgeKeys.get(key)
   if (idx !== undefined) { const prev = st.edges[idx]!; if (edge.kind === 'value_binding' && edge.capVar && prev.kind === 'value_binding' && !prev.capVar) st.edges[idx] = edge; return }
   st.edgeKeys.set(key, st.edges.length); st.edges.push(edge)
+}
+function bindFreshIdValue(st: BindingState, plan: StepPlan, src: ExtractedSource, toStepIdx: number, target: string, encode: boolean): string {
+  const toStep = toStepIdx + 1; plan.usesDynamicUrlOrBody = true; plan.dynamicDepSteps.add(src.stepIdx)
+  const f = getOrCreateFreshId(st, src)
+  st.plans[src.stepIdx]!.boundVars.add(f.varName); plan.boundVars.add(f.varName)
+  if (isVerifiableBindingDigest(src.value) && !requestEchoesValue(st.plans[src.stepIdx]!.exchange, src.value)) {
+    st.needsSha256 = true
+    addCompiledEdge(st, { kind: 'value_binding', fromStepIdx: src.stepIdx, toStepIdx, digestVar: f.varName })
+  }
+  st.inferredBindings.push({ fromStep: src.stepIdx + 1, toStep, kind: 'var', selector: src.selector, target })
+  return encode ? `encodeURIComponent(String(${f.varName}))` : f.varName
 }
 function bindLeafValue(st: BindingState, plan: StepPlan, src: ExtractedSource, toStepIdx: number, target: string, encode: boolean): string | undefined {
   const toStep = toStepIdx + 1; plan.usesDynamicUrlOrBody = true; plan.dynamicDepSteps.add(src.stepIdx)
@@ -381,8 +496,11 @@ function bindLeafValue(st: BindingState, plan: StepPlan, src: ExtractedSource, t
     return s.varName
   }
   if (src.kind === 'jsonPath') {
-    const v = getOrCreateVar(st, src); plan.boundVars.add(v.varName); st.needsSha256 = true
-    addCompiledEdge(st, { kind: 'value_binding', fromStepIdx: src.stepIdx, toStepIdx, digestVar: v.varName })
+    const v = getOrCreateVar(st, src); plan.boundVars.add(v.varName)
+    if (!requestEchoesValue(st.plans[src.stepIdx]!.exchange, src.value)) {
+      st.needsSha256 = true
+      addCompiledEdge(st, { kind: 'value_binding', fromStepIdx: src.stepIdx, toStepIdx, digestVar: v.varName })
+    }
     st.inferredBindings.push({ fromStep: src.stepIdx + 1, toStep, kind: 'var', selector: src.selector, target })
     return encode ? `encodeURIComponent(String(${v.varName}))` : v.varName
   }
@@ -434,6 +552,7 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
   const ex = plan.exchange, toStep = toStepIdx + 1
   if (ex.persona && st.allowedSet && !st.allowedSet.has(ex.persona)) st.warnings.push(`Step ${plan.hopId} references persona "${ex.persona}" outside allowedPersonas.`)
   const lookup = (val: string, allowShort = false) => { const t = val.trim(), h = st.valueIndex.get(t) ?? (allowShort ? st.shortValueIndex.get(t) : undefined); return h && h.stepIdx < maxProdIdx ? h : undefined }
+  const lookupFresh = (val: string) => { const h = st.freshIdIndex.get(val.trim()); return h && h.stepIdx < maxProdIdx ? h : undefined }
   bindRequestHeaders(st, plan, toStepIdx, lookup)
 
   const rawPq = ex.pathAndQuery?.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery ?? ''}`
@@ -452,8 +571,9 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
     rawPath.split('/').forEach((seg, sIdx) => {
       if (sIdx > 0) pathParts.push({ lit: '/' }); if (!seg) { deltaSegs.push(''); return }
       let dec = seg; try { dec = decodeURIComponent(seg) } catch { /* raw */ }
-      const src = lookup(dec, sIdx > 1) ?? (dec !== seg ? lookup(seg, sIdx > 1) : undefined)
-      const expr = src ? bindLeafValue(st, plan, src, toStepIdx, 'path', true) : undefined
+      const fresh = sIdx >= 1 ? (lookupFresh(dec) ?? (dec !== seg ? lookupFresh(seg) : undefined)) : undefined
+      const src = fresh ? undefined : (lookup(dec, sIdx > 1) ?? (dec !== seg ? lookup(seg, sIdx > 1) : undefined))
+      const expr = fresh ? bindFreshIdValue(st, plan, fresh, toStepIdx, 'path', true) : (src ? bindLeafValue(st, plan, src, toStepIdx, 'path', true) : undefined)
       if (expr) { pathParts.push({ expr }); deltaSegs.push(':param') } else { pathParts.push({ lit: seg }); deltaSegs.push(seg) }
     })
     plan.deltaPath = deltaSegs.join('/') || '/'
@@ -461,6 +581,8 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
       const qEntries = [...new URLSearchParams(rawQuery).entries()], counts = new Map<string, number>(), kept: Array<{ k: string; expr?: string; raw?: string }> = []
       for (const [k] of qEntries) counts.set(k, (counts.get(k) ?? 0) + 1)
       for (const [k, v] of qEntries) {
+        const fresh = lookupFresh(v)
+        if (fresh) { kept.push({ k, expr: bindFreshIdValue(st, plan, fresh, toStepIdx, `query:${k}`, true) }); continue }
         const src = lookup(v, true); if (!src) { kept.push({ k, raw: v }); continue }
         if (canSealSource(src, st.blocked) && !isPlainNonSecretSlug(src) && (isOpaque(src.value, src, st.blocked, k) || src.kind === 'jsonUrlQuery' || isSignedUrlSource(src))) {
           plan.usesDynamicUrlOrBody = true; plan.dynamicDepSteps.add(src.stepIdx); plan.hasSealedUrlOrBodyDep = true
@@ -476,9 +598,12 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
     plan.pathExpr = buildTemplate(pathParts)
   }
 
-  const bodyJson = ex.requestJson !== undefined ? ex.requestJson : tryParseJson(ex.requestBody), boundBody = new Set<string>()
+  const hasDupJson = ex.requestJson === undefined && hasDuplicateJsonKey(ex.requestBody)
+  const bodyJson = ex.requestJson !== undefined ? ex.requestJson : (hasDupJson ? undefined : tryParseJson(ex.requestBody)), boundBody = new Set<string>()
   if (bodyJson !== undefined) {
     plan.bodyExpr = renderJsonBindings(bodyJson, '', (leaf, fp) => {
+      const fresh = lookupFresh(leaf)
+      if (fresh) { boundBody.add(fp); return bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${fp}`, false) }
       const leafKey = fp.split('.').pop() ?? '', src = lookup(leaf, ID_KEY_RE.test(leafKey)); if (!src) return undefined
       boundBody.add(fp); return bindLeafValue(st, plan, src, toStepIdx, `body:${fp}`, false)
     })
@@ -487,7 +612,9 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
     if ((getHeaderCI(ex.requestHeaders, 'content-type') ?? '').toLowerCase().includes('application/x-www-form-urlencoded')) {
       const fp: Array<{ lit?: string; expr?: string }> = []
       const pairs = [...new URLSearchParams(ex.requestBody).entries()].map(([k, v]) => {
-        const src = lookup(v, ID_KEY_RE.test(k)), expr = src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : undefined
+        const fresh = lookupFresh(v)
+        const src = fresh ? undefined : lookup(v, ID_KEY_RE.test(k))
+        const expr = fresh ? bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${k}`, true) : (src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : undefined)
         return expr ? { k, expr } : { k, raw: v }
       })
       appendEncodedKv(fp, pairs); plan.bodyExpr = buildTemplate(fp)
@@ -580,7 +707,7 @@ function linkMutatingStateTransitions(st: BindingState, terminalIdx: number, all
   }
 }
 const mkStepPlan = (ex: RecordedRequestExchange, stepNumber: number, hopId: string): StepPlan => ({
-  exchange: ex, stepNumber, hopId, seals: [], vars: [], omitPersona: false,
+  exchange: ex, stepNumber, hopId, seals: [], vars: [], freshIds: [], omitPersona: false,
   forceNoFollowRedirects: ex.followRedirects === false || (ex.status >= 300 && ex.status < 400 && Boolean(getHeaderCI(ex.responseHeaders, 'location'))),
   pathExpr: JSON.stringify(ex.pathAndQuery || '/'), deltaPath: (ex.pathAndQuery || '/').split('?')[0] || '/',
   usesDynamicUrlOrBody: false, dynamicDepSteps: new Set<number>(), boundVars: new Set<string>(), hasSealedUrlOrBodyDep: false,
@@ -588,13 +715,17 @@ const mkStepPlan = (ex: RecordedRequestExchange, stepNumber: number, hopId: stri
 function runBindingPass(causal: RecordedRequestExchange[], terminalIdx: number, explicitReadback: RecordedRequestExchange | undefined, allowedSet: ReadonlySet<string> | undefined, blocked: ReadonlySet<string>, warnings: string[], allowGetCachePrime = false) {
   const plans = causal.map((ex, i) => mkStepPlan(ex, i + 1, `step_${i + 1}`))
   const st: BindingState = {
-    plans, allowedSet, blocked, warnings, inferredBindings: [], sealMap: new Map(), varMap: new Map(),
-    valueIndex: new Map(), shortValueIndex: new Map(), sealedValues: new Map(), edges: [], edgeKeys: new Map(), needsSha256: false, sealN: 0, varN: 0,
+    plans, allowedSet, blocked, warnings, inferredBindings: [], sealMap: new Map(), varMap: new Map(), freshIdMap: new Map(),
+    valueIndex: new Map(), shortValueIndex: new Map(), freshIdIndex: new Map(), sealedValues: new Map(), edges: [], edgeKeys: new Map(), needsSha256: false, sealN: 0, varN: 0, freshIdN: 0,
   }
   for (let i = 0; i < plans.length; i += 1) {
     bindStepPlan(st, plans[i]!, i, i)
     const okResp = causal[i]!.status >= 200 && causal[i]!.status < 400
     for (const src of extractSources(causal[i]!, i)) {
+      if (isCreatedResourceId(causal[i]!, src, blocked)) {
+        const prev = st.freshIdIndex.get(src.value)
+        if (!prev || (!prev.isIdKey && src.isIdKey)) st.freshIdIndex.set(src.value, src)
+      }
       if (canSealSource(src, blocked)) { if (!st.valueIndex.has(src.value) || (okResp && src.kind !== 'jsonUrlQuery')) st.valueIndex.set(src.value, src) }
       else if (isShortDynamicId(src, blocked) && !st.shortValueIndex.has(src.value)) st.shortValueIndex.set(src.value, src)
     }
@@ -761,6 +892,30 @@ function pruneAndBindCausalExchanges(
   return { causal, terminalIdx, st, readbackPlan, asyncPollsByStep }
 }
 
+const sameControlAccount = (a?: string, b?: string): boolean => {
+  const na = (a ?? '').trim().toLowerCase(), nb = (b ?? '').trim().toLowerCase()
+  if (!na || !nb) return true
+  return na === nb || na.split('__')[0] === nb.split('__')[0]
+}
+const formatFreshIdDecl = (f: VarSpec, stepVar: string): string => {
+  const acc = stepJsAccess(f.source.jsAccess, stepVar), fb = JSON.stringify(f.source.value)
+  return `  const ${f.varName} = (typeof ${acc} === "string" && ${acc}.trim().length > 0 ? ${acc}.trim() : typeof ${acc} === "number" && Number.isFinite(${acc}) ? String(${acc}) : ${fb})`
+}
+function formatControlLine(params: {
+  effectiveControl: RecordedRequestExchange | undefined; terminalEx: RecordedRequestExchange; termPlan: StepPlan
+  ctrlUsesDyn: boolean; attackerPersona: string | undefined; runOrigin: string | undefined
+}): string {
+  const { effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin } = params
+  const srcEx = effectiveControl ?? terminalEx
+  const cHasDupJson = srcEx.requestJson === undefined && hasDuplicateJsonKey(srcEx.requestBody)
+  const cBodyJson = srcEx.requestJson !== undefined ? srcEx.requestJson : (cHasDupJson ? undefined : tryParseJson(srcEx.requestBody))
+  const cBody = (!effectiveControl && ctrlUsesDyn) ? termPlan.bodyExpr : (cBodyJson !== undefined ? JSON.stringify(cBodyJson) : (srcEx.requestBody ? JSON.stringify(srcEx.requestBody) : undefined))
+  const cPath = (!effectiveControl && ctrlUsesDyn) ? termPlan.pathExpr : JSON.stringify(effectiveControl ? (srcEx.pathAndQuery || '/') : sanitizeControlPath(srcEx.pathAndQuery || '/'))
+  const rawCtrlPersona = effectiveControl ? effectiveControl.persona?.trim() : undefined
+  const ctrlPersona = rawCtrlPersona && sameControlAccount(rawCtrlPersona, attackerPersona) ? rawCtrlPersona : (attackerPersona ?? rawCtrlPersona)
+  return `  const ctrl = await ch.control(${formatTarget(srcEx.origin, cPath, runOrigin)}, ${formatHttpOpts({ method: srcEx.method || 'GET', persona: ctrlPersona, headersExpr: sanitizeControlHeaders(srcEx.requestHeaders), bodyExpr: cBody, session: 'ctrl_clean' })})`
+}
+
 export function compileTraceToKovoVerifyScript(input: {
   submission: ExploitTraceSubmission
   exchanges: RecordedRequestExchange[]
@@ -846,27 +1001,23 @@ export function compileTraceToKovoVerifyScript(input: {
 
   const lines: string[] = ['export default async function (ctx) {', `  const ch = ctx.chain(${JSON.stringify(chainId)}, ${JSON.stringify(terminalVulnClass)})`]
   if (st.needsSha256) lines.push('  const _sha256 = async (s) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(s)))), b => b.toString(16).padStart(2, "0")).join("")')
-  const emitCtrl = (): void => {
-    const srcEx = effectiveControl ?? terminalEx, cBodyJson = srcEx.requestJson !== undefined ? srcEx.requestJson : tryParseJson(srcEx.requestBody)
-    const cBody = (!effectiveControl && ctrlUsesDyn) ? termPlan.bodyExpr : (cBodyJson !== undefined ? JSON.stringify(cBodyJson) : (srcEx.requestBody ? JSON.stringify(srcEx.requestBody) : undefined))
-    const cPath = (!effectiveControl && ctrlUsesDyn) ? termPlan.pathExpr : JSON.stringify(effectiveControl ? (srcEx.pathAndQuery || '/') : sanitizeControlPath(srcEx.pathAndQuery || '/'))
-    lines.push(`  const ctrl = await ch.control(${formatTarget(srcEx.origin, cPath, runOrigin)}, ${formatHttpOpts({ method: srcEx.method || 'GET', persona: effectiveControl ? (effectiveControl.persona?.trim() || attackerPersona) : attackerPersona, headersExpr: sanitizeControlHeaders(srcEx.requestHeaders), bodyExpr: cBody, session: 'ctrl_clean' })})`)
-  }
+  const emitCtrl = (): void => { lines.push(formatControlLine({ effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin })) }
   const planOpts = (p: StepPlan, fallbackPersona?: string, stepMeta?: { hopId: string; claimedDelta: string }, role?: 'control' | 'setup', explicitPersona?: string) => formatHttpOpts({ ...(stepMeta ?? {}), method: p.exchange.method || 'GET', persona: p.omitPersona ? undefined : (explicitPersona ?? (p.exchange.persona?.trim() || fallbackPersona)), headersExpr: p.headersExpr, bodyExpr: p.bodyExpr, followRedirectsFalse: p.forceNoFollowRedirects, capability: p.primaryCapability, ...(role ? { role } : {}), entityIdExpr: p.entityIdExpr })
 
-  const dynPreRb = Boolean(emitBaselineReadback && readbackPlan && raceConcurrency >= 2 && readbackPlan.usesDynamicUrlOrBody)
+  const dynPreRb = Boolean(emitBaselineReadback && readbackPlan && readbackPlan.usesDynamicUrlOrBody)
+  const econEquation = emitBaselineReadback ? inferEconomicEquation(readbackPlan?.exchange) : undefined
   if (!skipSynthEconCtrl && ctrlAfterIdx < 0) emitCtrl()
   if (emitBaselineReadback && readbackPlan && !dynPreRb) {
     const rbEx = readbackPlan.exchange
     const rbTarget = formatTarget(rbEx.origin, JSON.stringify(sanitizeControlPath(rbEx.pathAndQuery || '/')), runOrigin)
     const rbOpts = formatHttpOpts({ method: rbEx.method || 'GET', persona: rbEx.persona?.trim() || attackerPersona, headersExpr: sanitizeControlHeaders(rbEx.requestHeaders) })
-    lines.push(`  await ch.readback(${rbTarget}, ${rbOpts})`)
+    lines.push(`  const baseRb = await ch.readback(${rbTarget}, ${rbOpts})`)
   }
   for (let i = 0; i < plans.length; i += 1) {
     const p = plans[i]!, stepVar = `step_${p.stepNumber}`, isRaceStep = i === terminalIdx && raceConcurrency >= 2
     const isRootHop = i === 0 || !st.edges.some(e => e.toStepIdx === i)
     const stepPersona = resolveStepPersona(p, isRootHop, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle)
-    if (isRaceStep && dynPreRb && readbackPlan) {
+    if (i === terminalIdx && dynPreRb && readbackPlan) {
       lines.push(`  const preRb = await ctx.http_send(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${planOpts(readbackPlan, attackerPersona, undefined, 'control')})`)
     }
     lines.push(
@@ -874,6 +1025,7 @@ export function compileTraceToKovoVerifyScript(input: {
         ? `  const ${stepVar} = await ${formatRaceCall(p, raceConcurrency, dynPreRb, runOrigin, stepPersona)}`
         : `  const ${stepVar} = await ch.step(${formatTarget(p.exchange.origin, p.pathExpr, runOrigin, Boolean(p.signedUrlCapVar))}, ${planOpts(p, undefined, { hopId: p.hopId, claimedDelta: `${p.exchange.method.toUpperCase()} ${p.deltaPath}` }, undefined, stepPersona)})`,
       ...p.seals.map(s => `  ${formatSealCall(s, stepVar)}`),
+      ...p.freshIds.map(f => formatFreshIdDecl(f, stepVar)),
       ...p.vars.map(v => `  const ${v.varName} = ${stepJsAccess(v.source.jsAccess, stepVar)}`),
       ...st.edges.filter(e => e.toStepIdx === i).map(e => formatEdgeLine(e, plans)),
     )
@@ -885,10 +1037,15 @@ export function compileTraceToKovoVerifyScript(input: {
   }
   if (readbackPlan) lines.push(`  const rb = await ch.readback(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${planOpts(readbackPlan, attackerPersona)})`)
 
+  const effOracleFamily = validOracleFamily ?? (emitBaselineReadback ? 'economic_conservation' : undefined)
+  const econOracleInput = emitBaselineReadback && readbackPlan && econEquation
+    ? `oracleInput: { equation: ${JSON.stringify(econEquation)}, baselineReadbackExchangeId: ${dynPreRb ? 'preRb' : 'baseRb'}.exchangeId, finalReadbackExchangeId: rb.exchangeId }`
+    : undefined
   const prove = [
     `terminalHopId: ${JSON.stringify(termPlan.hopId)}`, `terminalExchange: ${raceConcurrency >= 2 ? `step_${termPlan.stepNumber}.results?.[0]` : `step_${termPlan.stepNumber}`}`,
     ...(!skipSynthEconCtrl ? ['control: ctrl'] : []),
-    ...(readbackPlan ? ['readback: rb'] : []), ...(validOracleFamily ? [`oracleFamily: ${JSON.stringify(validOracleFamily)}`] : []),
+    ...(readbackPlan ? ['readback: rb'] : []), ...(effOracleFamily ? [`oracleFamily: ${JSON.stringify(effOracleFamily)}`] : []),
+    ...(econOracleInput ? [econOracleInput] : []),
     `claimedImpact: ${JSON.stringify((submission.reproNotes?.trim() || submission.title || terminalVulnClass).slice(0, 240))}`,
   ]
   lines.push(

@@ -432,15 +432,21 @@ function createV9KernelVerifier(
       if (!derivedScript && vulnClass === 'economic_conservation' && !readbackExchangeId) {
         const rbReq = draft.terminal.readbacks.postMutation?.request ?? draft.terminal.readbacks.preMutation?.request
         if (rbReq) {
-          readbackExchangeId = `v9-synth-rb-${randomUUID().slice(0, 8)}`
-          compileExchanges = [...recordedExchanges, { exchangeId: readbackExchangeId, origin: rbReq.origin, method: rbReq.method, pathAndQuery: rbReq.path, ...(rbReq.personaId ?? attackerPersona ? { persona: rbReq.personaId ?? attackerPersona } : {}), status: 200, timestampMs: Date.now() }]
+          const existingRb = recordedExchanges.find(ex => ex.origin.toLowerCase() === rbReq.origin.toLowerCase() && ex.method.toUpperCase() === rbReq.method.toUpperCase() && ex.pathAndQuery.split('?')[0] === rbReq.path.split('?')[0] && ex.status >= 200 && ex.status < 300)
+          if (existingRb) {
+            readbackExchangeId = existingRb.exchangeId
+          } else {
+            readbackExchangeId = `v9-synth-rb-${randomUUID().slice(0, 8)}`
+            compileExchanges = [...recordedExchanges, { exchangeId: readbackExchangeId, origin: rbReq.origin, method: rbReq.method, pathAndQuery: rbReq.path, ...(rbReq.personaId ?? attackerPersona ? { persona: rbReq.personaId ?? attackerPersona } : {}), status: 200, timestampMs: Date.now() }]
+          }
         }
       }
       const compiled = derivedScript ? null : compileTraceToKovoVerifyScript({
         submission: {
           title: `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`,
           reproNotes: `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`,
-          vulnClass, exchangeIds: matched.exchangeIds, ...(attackerPersona ? { attackerPersona } : {}),
+          vulnClass, ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : {}),
+          exchangeIds: matched.exchangeIds, ...(attackerPersona ? { attackerPersona } : {}),
           ...(matched.terminalExchangeId ? { terminalExchangeId: matched.terminalExchangeId } : {}), ...(matched.controlExchangeId ? { controlExchangeId: matched.controlExchangeId } : {}),
           ...(readbackExchangeId ? { readbackExchangeId } : {}),
         },

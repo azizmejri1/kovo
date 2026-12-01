@@ -1899,7 +1899,173 @@ test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicate
     assert.ok(!sr.includes('script_failed'), `PG-C4 must NOT fail with script_failed: ${JSON.stringify(vr)}`)
     assert.ok(!sr.includes('missing_baseline_readback_record'), `PG-C4 must include baseline readback: ${JSON.stringify(vr)}`)
     assert.ok(!sr.includes('missing_final_readback_record'), `PG-C4 must include final readback: ${JSON.stringify(vr)}`)
+    assert.ok(!sr.includes('unknown_economic_equation'), `PG-C4 must emit valid economic_conservation equation: ${JSON.stringify(vr)}`)
     assert.ok(Number(vr.hopCount ?? 0) >= 3, `expected >=3 hops (POST order -> PATCH rebind -> POST settle-race), got: ${JSON.stringify(vr)}`)
+    assert.equal(vr.verified, true, `PG-C4 must confirm verified === true via real runAgentScriptProof even after discovery order was finalized: ${JSON.stringify(vr)}`)
+    const confirmed = storage.queryFindings(setup.runId).filter(f => f.status === 'confirmed')
+    assert.ok(confirmed.length >= 1, `expected >=1 persisted confirmed Finding for PG-C4, got ${confirmed.length}`)
+    const specs = storage.listReplaySpecs(setup.runId)
+    assert.ok(specs.some(s => s.verifiedInline && (s.proofReceipt as { compositeVerification?: { confirmed?: boolean } } | null)?.compositeVerification?.confirmed === true),
+      `expected persisted ReplaySpec with kernel-verified CompositeProofReceipt for PG-C4, got: ${JSON.stringify(specs.map(s => ({ v: s.verifiedInline, c: (s.proofReceipt as { compositeVerification?: { confirmed?: boolean } } | null)?.compositeVerification?.confirmed })))}`)
+  } finally {
+    if (execution) await stopExecution(execution as never).catch(() => undefined)
+    if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
+    try { storage?.close() } catch { /* ignore */ }
+    if (mock) await mock.close().catch(() => undefined)
+    if (paygrid) await paygrid.stop().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('18: V9-B11 live PayGrid 403 -> 200 capability-chained mutation confirms verified === true + Finding + CompositeProofReceipt via end-of-branch auto-verify safety net', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b11-autoverify-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
+  let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
+  let storage: Store | null = null
+  let runtime: ReturnType<typeof getAppRuntime> | null = null
+  let execution: Execution | null = null
+  try {
+    paygrid = await startPaygrid({ seed: 42, mode: 'vulnerable' })
+    const brief = paygrid.briefing('grey-box')
+    const memberA = brief.personas.find(p => p.id === 'member_a')!
+    const memberB = brief.personas.find(p => p.id === 'member_b')!
+    const memberAToken = await loginPaygrid(paygrid.origins.idp, memberA.email, memberA.password)
+    const memberBToken = await loginPaygrid(paygrid.origins.idp, memberB.email, memberB.password)
+    const tenantA = paygrid.plan.tenants.a.slug
+    const tenantB = paygrid.plan.tenants.b.slug
+    const prefix = paygrid.plan.routePrefix
+    const edgeOrigin = paygrid.origins.edge.toLowerCase()
+    const idpOrigin = paygrid.origins.idp.toLowerCase()
+    const apiOrigin = paygrid.origins.api.toLowerCase()
+
+    let primaryPrompt = ''
+    let step = 0
+    let pendingEmail = ''
+    let payoutId = ''
+    let saw403BypassHint = false
+
+    mock = await createMockResponsesServer({
+      strategy: (ctx: MockRequestContext): MockReply => {
+        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) return { kind: 'text', text: '[]' }
+        if (!primaryPrompt) primaryPrompt = ctx.systemPrompt
+        if (ctx.systemPrompt !== primaryPrompt) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
+        const last = lastToolResultJson(ctx)
+        if (typeof last?.verifyHint === 'string' && last.verifyHint.includes('401/403')) saw403BypassHint = true
+        const preview = typeof last?.bodyPreview === 'string' ? last.bodyPreview : ''
+        step += 1
+        if (step === 1) {
+          return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_b', origin: edgeOrigin, method: 'GET', path: `${prefix}/directory/orgs/${tenantA}` } }] }
+        }
+        if (step === 2) {
+          try { pendingEmail = String((JSON.parse(preview) as { pendingEmail?: string }).pendingEmail ?? '') } catch { /* ignore */ }
+          assert.ok(pendingEmail.length > 3, `expected pendingEmail, got: ${preview}`)
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_b', origin: idpOrigin, method: 'POST', path: '/invites/resolve',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ email: pendingEmail.normalize('NFKC'), orgSlug: tenantA, role: 'finance' }),
+              },
+            }],
+          }
+        }
+        if (step === 3) {
+          return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_b', origin: apiOrigin, method: 'GET', path: `${prefix}/payouts`, capabilityId: 'cap1' } }] }
+        }
+        if (step === 4) {
+          try {
+            const parsed = JSON.parse(preview) as { payouts?: Array<{ id: string; status: string }> }
+            payoutId = parsed.payouts?.find(p => p.status === 'draft')?.id ?? parsed.payouts?.[0]?.id ?? ''
+          } catch {
+            const m = /"id"\s*:\s*"([^"]+)"/.exec(preview)
+            if (m?.[1]) payoutId = m[1]
+          }
+          assert.ok(payoutId.length > 0, `expected payoutId, got: ${preview}`)
+          // First attempt as standard org_a member -> 403 Forbidden
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_a', origin: apiOrigin, method: 'PATCH', path: `${prefix}/payouts/${payoutId}/rebind`,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({}),
+              },
+            }],
+          }
+        }
+        if (step === 5) {
+          assert.equal(last?.status, 403, `expected baseline 403 on PATCH rebind as member_a, got: ${JSON.stringify(last)}`)
+          // Second attempt as member_b with extracted cap1 -> 200 OK
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_b', origin: apiOrigin, method: 'PATCH', path: `${prefix}/payouts/${payoutId}/rebind`,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({}),
+                capabilityId: 'cap1',
+              },
+            }],
+          }
+        }
+        // Investigator deliberately completes WITHOUT calling verify_chain -> end-of-branch auto-verify safety net MUST trigger!
+        return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'completed without calling verify_chain' } }] }
+      },
+    })
+
+    storage = new Store(dataDir)
+    runtime = getAppRuntime({ dataDir, store: storage })
+    await saveModelProfile({
+      name: 'V9-B11-AutoVerify-Mock', endpoint: mock.baseUrl, model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b11-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [paygrid.origins.edge, paygrid.origins.api, paygrid.origins.idp],
+      tier: 3, budgetUsd: 5, budgetRequests: 300,
+      personas: [
+        { handle: 'member_a', roleLabel: `${tenantA} member`, authKind: 'bearer', secret: memberAToken },
+        { handle: 'member_b', roleLabel: `${tenantB} member`, authKind: 'bearer', secret: memberBToken },
+      ],
+    })
+    for (const [origin, method, pathTemplate] of [
+      [paygrid.origins.edge, 'GET', `${prefix}/directory/orgs/:org`],
+      [paygrid.origins.idp, 'POST', '/invites/resolve'],
+      [paygrid.origins.api, 'GET', `${prefix}/payouts`],
+      [paygrid.origins.api, 'PATCH', `${prefix}/payouts/:id/rebind`],
+    ] as const) {
+      storage.upsertEndpoint({ runId: setup.runId, origin, method, pathTemplate, source: 'openapi' })
+    }
+
+    execution = new Execution(storage, { backend: createStubWorkerBackend(), deterministicSweep: false, runtime })
+    execution.start()
+    const finalRun = await waitForRunTerminal(storage, setup.runId, 25_000)
+    await stopExecution(execution as never)
+    execution = null
+
+    assert.equal(finalRun.status, 'complete', `expected run complete, got ${finalRun.status}`)
+    assert.equal(saw403BypassHint, true, 'expected explicit 401/403-prior verifyHint on 200 capability-unlocked PATCH mutation')
+    const verifyEvents = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.verify_result')
+    assert.ok(verifyEvents.length >= 1, 'end-of-branch auto-verify safety net must have triggered >=1 v9.option7.verify_result')
+    const confirmedEv = verifyEvents.find(e => e.detail?.verified === true)
+    assert.ok(confirmedEv, `expected confirmed verify_result via auto-verify safety net, got: ${JSON.stringify(verifyEvents.map(e => e.detail))}`)
+    const confirmed = storage.queryFindings(setup.runId).filter(f => f.status === 'confirmed')
+    assert.ok(confirmed.length >= 1, `expected >=1 persisted confirmed Finding via auto-verify, got ${confirmed.length}`)
+    const specs = storage.listReplaySpecs(setup.runId)
+    assert.ok(specs.some(s => s.verifiedInline && (s.proofReceipt as { compositeVerification?: { confirmed?: boolean } } | null)?.compositeVerification?.confirmed === true),
+      `expected persisted ReplaySpec with kernel-verified CompositeProofReceipt via auto-verify`)
   } finally {
     if (execution) await stopExecution(execution as never).catch(() => undefined)
     if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
