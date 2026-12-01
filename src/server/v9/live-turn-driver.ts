@@ -51,9 +51,11 @@ const PLANNER_TOTAL_MS = 75_000
 const MAX_TURN_TOTAL_MS = 180_000
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 
-/** True for one-shot toolless white-box planner turns whose large prompts must never poison normal exploration turns. */
+/** True for one-shot white-box planner turns (toolless or submit_whitebox_hypotheses) whose prompts must never poison normal exploration turns. */
 export function isOneShotPlannerRequest(req: Pick<Option7TurnRequest, 'asset' | 'toolNames'>): boolean {
-  return req.asset.assetId === 'asset_whitebox_planner' || req.toolNames.length === 0
+  return req.asset.assetId === 'asset_whitebox_planner'
+    || req.toolNames.length === 0
+    || (req.toolNames.length === 1 && req.toolNames[0] === 'submit_whitebox_hypotheses')
 }
 
 /** Scale the global v9 turn safety ceiling to run duration so USD budget and wall-clock deadline govern the run. */
@@ -70,6 +72,22 @@ const OPTION7_PI_TOOLS: Tool[] = [
   { name: 'verify_chain', description: 'Validate a candidate single-hop or multi-hop finding through the confirmation kernel. Pass terminalExchangeId (from http_send) and optional invariant/hypothesis; omitted fields auto-default.', parameters: obj({ terminalExchangeId: opt(str()), invariant: opt(str()), hypothesis: opt(str()) }) },
   { name: 'read_source', description: 'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed).', parameters: obj({ path: str(), startLine: opt(num()), endLine: opt(num()) }) },
   { name: 'grep_source', description: 'Literal case-insensitive substring search across white-box repository source files (up to 25 hits).', parameters: obj({ query: str(), pathPrefix: opt(str()), maxMatches: opt(num()) }) },
+  {
+    name: 'submit_whitebox_hypotheses',
+    description: 'Submit structured multi-step defensive security verification hypotheses discovered from the packed source chunk.',
+    parameters: obj({
+      hypotheses: arr(obj({
+        title: str(),
+        assetKey: opt(str()),
+        category: opt(str()),
+        priority: opt(num()),
+        routes: opt(arr(str())),
+        steps: opt(arr(str())),
+        invariant: opt(str()),
+        sourceFiles: opt(arr(str())),
+      })),
+    }),
+  },
   { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
 ]
 
@@ -297,7 +315,9 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     logicalTurns += 1
     if (player) return player.nextTurn(req)
     const oneShotPlanner = isOneShotPlannerRequest(req)
-    const sessionKey = `kovo:${deps.run.id}:v9:${req.asset.assetId}`
+    const sessionKey = oneShotPlanner
+      ? `kovo:${deps.run.id}:v9:${req.asset.assetId}:${req.branchId}`
+      : `kovo:${deps.run.id}:v9:${req.asset.assetId}`
     const { ordered } = circuitRouter.orderCandidates(deps.pool, oneShotPlanner ? undefined : { sessionId: sessionKey })
     const plan = ordered.length === 1 ? [ordered[0]!, ordered[0]!] : ordered
     const failureSummaries: string[] = []

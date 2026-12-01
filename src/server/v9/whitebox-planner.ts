@@ -1,36 +1,62 @@
 /**
- * V9-B8 Fast Native White-Box Chain Planner — collects the highest-signal application source
- * files from a strictly `realpathSync(repoDir)`-jailed repository (prioritized by Auth X-Ray
- * routes, guard asymmetries, and cross-service secret edges), packs compact numbered slices up
- * to `maxSourceChars`, and runs ONE structured turn through the run's existing `Option7TurnDriver`
- * (reusing ProviderCircuitBreakerRouter failover) to emit typed `CodeAuditHypothesis[]`.
- * Zero raw `fetch()`, zero `RegExp`, zero prose regexes; fails closed to `[]` on malformed output.
+ * V9-C1 Chunked Structured Tool-Call White-Box Chain Planner — collects highest-signal
+ * source files from a `realpathSync(repoDir)`-jailed repo, partitions packed source into
+ * <=28 KB service/module-grouped chunks with a compact <=2 KB cross-service route/file index,
+ * runs up to 4 chunks in parallel through `Option7TurnDriver` requesting structured
+ * `submit_whitebox_hypotheses` tool calls (with fenced/trailing-comma/truncated JSON text
+ * fallback and explicit per-chunk telemetry), and merges up to 10 deduplicated multi-hop
+ * `CodeAuditHypothesis[]`. Zero raw `fetch()`, zero `RegExp`, zero prose regexes.
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { basename, extname, join, relative, sep } from 'node:path'
+import { basename, dirname, extname, join, relative, sep } from 'node:path'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { correlateServiceOrigins } from './prompt-views.ts'
 
+export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
+export type WhiteBoxPlanExtractSource = 'tool_call' | 'json_text' | 'recovered_truncated_json' | 'empty' | 'parse_error'
+
+export interface WhiteBoxPlanChunkResult {
+  readonly chunkIndex: number; readonly files: readonly string[]; readonly sourceChars: number; readonly promptChars: number
+  readonly status: WhiteBoxPlanChunkStatus; readonly source?: WhiteBoxPlanExtractSource
+  readonly hypothesesCount: number; readonly elapsedMs: number; readonly error?: string
+}
+
 export interface WhiteBoxPlanStats {
   readonly filesPacked: number; readonly sourceChars: number; readonly hypothesesCount: number; readonly elapsedMs: number
+  readonly chunksTotal?: number; readonly chunksSucceeded?: number; readonly parseFailures?: number
+  readonly chunkResults?: readonly WhiteBoxPlanChunkResult[]; readonly error?: string
 }
+
+export interface WhiteBoxPlanResult extends WhiteBoxPlanStats {
+  readonly hypotheses: readonly CodeAuditHypothesis[]
+  readonly chunksTotal: number; readonly chunksSucceeded: number; readonly parseFailures: number
+  readonly chunkResults: readonly WhiteBoxPlanChunkResult[]
+}
+export type WhiteboxPlanResult = WhiteBoxPlanResult
 
 export interface WhiteBoxPlanInput {
   readonly repoDir: string; readonly authXRay?: AuthXRayReport | null
   readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
   readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal
-  readonly maxSourceChars?: number; readonly onStats?: (stats: WhiteBoxPlanStats) => void
+  readonly maxSourceChars?: number; readonly maxChunkChars?: number; readonly maxParallelChunks?: number
+  readonly onStats?: (stats: WhiteBoxPlanStats) => void
 }
 
 interface CandidateFile { readonly relPath: string; readonly fullPath: string; readonly score: number; readonly focusLines: readonly number[] }
+interface PackedFileBlock { readonly relPath: string; readonly clusterKey: string; readonly score: number; readonly block: string; readonly routeHints: readonly string[] }
+interface PlannerChunk { readonly index: number; readonly files: readonly string[]; readonly packedSource: string }
+interface ActionExtractResult { readonly items: readonly unknown[]; readonly source: WhiteBoxPlanExtractSource; readonly parseFailure?: string }
+interface RankedCandidate { readonly hypothesis: CodeAuditHypothesis; readonly hopCount: number; readonly routeSignature?: string }
 
+const PLANNER_TOOL_NAME = 'submit_whitebox_hypotheses'
 const DEFAULT_MAX_SOURCE_CHARS = 120_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 16_000
-const MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400, MAX_PACKED_FILES = 32
-const MAX_LINE_CHARS = 240, MAX_HYPOTHESES = 8, MAX_XRAY_BRIEF_CHARS = 3200
+const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000, DEFAULT_MAX_PARALLEL_CHUNKS = 4
+const MAX_CROSS_INDEX_CHARS = 2_000, MAX_XRAY_BRIEF_CHARS = 2_400
+const MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400, MAX_PACKED_FILES = 32, MAX_LINE_CHARS = 240, MAX_HYPOTHESES = 10
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.cache', 'vendor', '__pycache__',
   'tests', 'test', '__tests__', 'spec', 'specs', 'fixtures', 'docs', '.venv', 'venv', 'target', 'out',
@@ -42,12 +68,13 @@ const SKIP_BASENAMES: ReadonlySet<string> = new Set([
   'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb', 'poetry.lock', 'cargo.lock', 'gemfile.lock', 'go.sum', 'composer.lock',
 ])
 const SKIP_SUFFIXES: readonly string[] = [
-  '.test.ts', '.test.tsx', '.test.js', '.test.jsx', '.spec.ts', '.spec.tsx', '.spec.js', '.spec.jsx', '_test.go', '_test.py', '_spec.rb', '.d.ts', '.min.js', '.map',
-  '.styles.ts', '.styles.tsx', '.css.ts', '.types.ts',
+  '.test.ts', '.test.tsx', '.test.js', '.test.jsx', '.spec.ts', '.spec.tsx', '.spec.js', '.spec.jsx', '_test.go', '_test.py', '_spec.rb',
+  '.d.ts', '.min.js', '.map', '.styles.ts', '.styles.tsx', '.css.ts', '.types.ts',
 ]
 const PATH_SIGNAL_TOKENS: readonly string[] = ['route', 'handler', 'controller', 'auth', 'middleware', 'server', 'api', 'webhook', 'worker', 'idp', 'edge', 'gateway', 'service', 'policy', 'billing', 'vault', 'cdn']
 const LOW_SIGNAL_PATH_TOKENS: readonly string[] = ['types', 'styles', 'style', 'css', 'theme', 'constants', 'mock', 'mocks', 'seed', 'seeds', 'fixture', 'generated', 'schema']
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
+const ROUTE_CALL_MARKERS: readonly string[] = ['.get(', '.post(', '.put(', '.patch(', '.delete(', '.all(']
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
   trust_boundary_forgery: 'webhook', credential_revocation: 'auth_config', documents_storage: 'upload_storage', compute_deploy: 'outbound_fetch',
 }
@@ -76,8 +103,7 @@ function buildXRayPriorityIndex(authXRay?: AuthXRayReport | null): { scores: Map
     if (!file) return
     scores.set(file, (scores.get(file) ?? 0) + weight)
     if (typeof line === 'number' && Number.isFinite(line) && line > 0) {
-      let set = lines.get(file)
-      if (!set) { set = new Set(); lines.set(file, set) }
+      let set = lines.get(file); if (!set) { set = new Set(); lines.set(file, set) }
       set.add(Math.floor(line))
     }
   }
@@ -99,10 +125,7 @@ function buildXRayPriorityIndex(authXRay?: AuthXRayReport | null): { scores: Map
 
 function collectJailedSourceFiles(repoDir: string, authXRay?: AuthXRayReport | null): CandidateFile[] {
   let canonicalRoot: string
-  try {
-    canonicalRoot = realpathSync(repoDir)
-    if (!statSync(canonicalRoot).isDirectory()) return []
-  } catch { return [] }
+  try { canonicalRoot = realpathSync(repoDir); if (!statSync(canonicalRoot).isDirectory()) return [] } catch { return [] }
   const { scores, lines } = buildXRayPriorityIndex(authXRay)
   const visitedDirs = new Set<string>([canonicalRoot]), queue: string[] = [canonicalRoot], found: CandidateFile[] = []
   while (queue.length > 0 && found.length < MAX_WALK_FILES) {
@@ -119,8 +142,7 @@ function collectJailedSourceFiles(repoDir: string, authXRay?: AuthXRayReport | n
       if (!st.isFile() || st.size === 0 || st.size > MAX_FILE_BYTES) continue
       const relPath = toPosixRel(canonicalRoot, real)
       if (!isApplicationSourceFile(relPath)) continue
-      const lower = relPath.toLowerCase()
-      const xrayScore = scores.get(relPath) ?? 0
+      const lower = relPath.toLowerCase(), xrayScore = scores.get(relPath) ?? 0
       const pathBonus = PATH_SIGNAL_TOKENS.reduce((acc, tok) => acc + (lower.includes(tok) ? 10 : 0), 0)
       const boilerplatePenalty = xrayScore === 0 && LOW_SIGNAL_PATH_TOKENS.some(tok => lower.includes(tok)) ? -20 : 0
       found.push({ relPath, fullPath: real, score: xrayScore + pathBonus + boilerplatePenalty, focusLines: [...(lines.get(relPath) ?? [])].sort((a, b) => a - b) })
@@ -131,11 +153,7 @@ function collectJailedSourceFiles(repoDir: string, authXRay?: AuthXRayReport | n
 
 function countCharDelta(line: string, openCh: string, closeCh: string): number {
   let delta = 0
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]
-    if (ch === openCh) delta += 1
-    else if (ch === closeCh) delta -= 1
-  }
+  for (let i = 0; i < line.length; i += 1) { if (line[i] === openCh) delta += 1; else if (line[i] === closeCh) delta -= 1 }
   return delta
 }
 
@@ -149,40 +167,19 @@ function isPureCssBlockStart(trimmed: string): boolean {
   return (lower.includes('css`') || lower.includes('styles = `') || lower.includes('style = `')) && !trimmed.endsWith('`')
 }
 
-/** Trim pure blank/comment/type/CSS boilerplate lines while preserving original 0-based line indices. */
 function compactBoilerplateLineIndices(rawLines: readonly string[]): number[] {
   const kept: number[] = []
-  let inBlockComment = false
-  let inTypeBlock = false
-  let typeBraceDepth = 0
-  let inCssTemplate = false
+  let inBlockComment = false, inTypeBlock = false, typeBraceDepth = 0, inCssTemplate = false
   for (let i = 0; i < rawLines.length; i += 1) {
     const trimmed = (rawLines[i] ?? '').trim()
-    if (inBlockComment) {
-      if (trimmed.includes('*/')) inBlockComment = false
-      continue
-    }
-    if (inCssTemplate) {
-      if (trimmed.includes('`')) inCssTemplate = false
-      continue
-    }
-    if (inTypeBlock) {
-      typeBraceDepth += countCharDelta(trimmed, '{', '}')
-      if (typeBraceDepth <= 0) { inTypeBlock = false; typeBraceDepth = 0 }
-      continue
-    }
+    if (inBlockComment) { if (trimmed.includes('*/')) inBlockComment = false; continue }
+    if (inCssTemplate) { if (trimmed.includes('`')) inCssTemplate = false; continue }
+    if (inTypeBlock) { typeBraceDepth += countCharDelta(trimmed, '{', '}'); if (typeBraceDepth <= 0) { inTypeBlock = false; typeBraceDepth = 0 }; continue }
     if (trimmed.length === 0 || trimmed.startsWith('//') || trimmed.startsWith('# ') || trimmed === '#') continue
-    if (trimmed.startsWith('/*')) {
-      if (!trimmed.includes('*/')) inBlockComment = true
-      continue
-    }
+    if (trimmed.startsWith('/*')) { if (!trimmed.includes('*/')) inBlockComment = true; continue }
     if (trimmed.startsWith('* ') || trimmed === '*') continue
     if (isPureCssBlockStart(trimmed)) { inCssTemplate = true; continue }
-    if (isPureTypeDeclStart(trimmed)) {
-      const delta = countCharDelta(trimmed, '{', '}')
-      if (delta > 0) { inTypeBlock = true; typeBraceDepth = delta }
-      continue
-    }
+    if (isPureTypeDeclStart(trimmed)) { const d = countCharDelta(trimmed, '{', '}'); if (d > 0) { inTypeBlock = true; typeBraceDepth = d }; continue }
     kept.push(i)
   }
   if (kept.length > 0) return kept
@@ -211,8 +208,7 @@ function allocateFileBudgets(estLens: readonly number[], maxTotalChars: number, 
   const n = estLens.length
   if (n === 0) return []
   const caps = estLens.map(l => Math.min(perFileCap, l))
-  const totalNeed = caps.reduce((a, b) => a + b, 0)
-  if (totalNeed <= maxTotalChars) return caps
+  if (caps.reduce((a, b) => a + b, 0) <= maxTotalChars) return caps
   const alloc = new Array<number>(n).fill(0)
   const active = new Set<number>(Array.from({ length: n }, (_, i) => i))
   let remaining = maxTotalChars
@@ -222,23 +218,62 @@ function allocateFileBudgets(estLens: readonly number[], maxTotalChars: number, 
     let satisfiedAny = false
     for (const idx of [...active]) {
       const need = caps[idx]! - alloc[idx]!
-      if (need <= share) {
-        alloc[idx] = caps[idx]!
-        remaining -= need
-        active.delete(idx)
-        satisfiedAny = true
-      }
+      if (need <= share) { alloc[idx] = caps[idx]!; remaining -= need; active.delete(idx); satisfiedAny = true }
     }
-    if (!satisfiedAny) {
-      for (const idx of active) alloc[idx] = alloc[idx]! + share
-      remaining -= share * active.size
-      break
-    }
+    if (!satisfiedAny) { for (const idx of active) alloc[idx] = alloc[idx]! + share; break }
   }
   return alloc
 }
 
-function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: number): { packed: string; filesPacked: number; sourceChars: number; packedPaths: string[] } {
+function inferServiceKeyFromPath(relPath: string): string | null {
+  const segs = normRel(relPath).toLowerCase().split('/').filter(Boolean)
+  if (segs.length < 2) return null
+  const first = segs[0]!
+  const svc = (first === 'services' || first === 'apps' || first === 'packages' || first === 'src') && segs.length >= 3 ? segs[1]! : first
+  return svc.length >= 2 && svc !== 'lib' && svc !== 'shared' && svc !== 'common' && svc !== 'utils' ? `service:${svc}` : null
+}
+
+function inferClusterKey(relPath: string): string {
+  const svc = inferServiceKeyFromPath(relPath)
+  if (svc) return svc
+  const norm = normRel(relPath).toLowerCase(), base = basename(norm, extname(norm))
+  for (const prefix of ['service-', 'service_', 'svc-', 'svc_', 'routes-', 'routes_']) {
+    if (base.startsWith(prefix) && base.length > prefix.length) {
+      const rest = base.slice(prefix.length), dash = rest.indexOf('-'), under = rest.indexOf('_')
+      const cut = dash > 0 && under > 0 ? Math.min(dash, under) : dash > 0 ? dash : under > 0 ? under : rest.length
+      if (cut >= 2) return `service:${rest.slice(0, cut)}`
+    }
+  }
+  const dir = dirname(norm)
+  return dir && dir !== '.' ? `dir:${dir}` : 'cluster:root'
+}
+
+function extractRouteHintsFromLines(lines: readonly string[]): string[] {
+  const out: string[] = []
+  for (const line of lines) {
+    if (out.length >= 6) break
+    const lower = line.toLowerCase()
+    for (const marker of ROUTE_CALL_MARKERS) {
+      const idx = lower.indexOf(marker)
+      if (idx < 0) continue
+      const after = line.slice(idx + marker.length).trimStart(), quote = after[0]
+      if (quote !== '\'' && quote !== '"' && quote !== '`') continue
+      const end = after.indexOf(quote, 1)
+      if (end <= 1) continue
+      const path = after.slice(1, end).trim()
+      if (!path.startsWith('/') || path.includes(' ') || path.length > 80) continue
+      const entry = `${marker.slice(1, -1).toUpperCase()} ${path}`
+      if (!out.includes(entry)) out.push(entry)
+    }
+  }
+  return out
+}
+
+function packFileBlocks(
+  files: readonly CandidateFile[],
+  maxSourceChars: number,
+  perFileCap: number,
+): { blocks: PackedFileBlock[]; filesPacked: number; sourceChars: number; packedPaths: string[] } {
   const loaded: Array<{ file: CandidateFile; rawLines: string[]; header: string; rawLen: number }> = []
   let totalRawChars = 0
   for (const file of files) {
@@ -248,12 +283,10 @@ function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: num
     if (isLikelyBinary(buf)) continue
     const rawLines = buf.toString('utf8').split('\n').map(l => (l.endsWith('\r') ? l.slice(0, -1) : l))
     const header = `=== FILE: ${file.relPath} (${rawLines.length} lines) ===\n`
-    const rawLen = header.length + buf.length + rawLines.length * 6
-    totalRawChars += rawLen
-    loaded.push({ file, rawLines, header, rawLen })
+    totalRawChars += header.length + buf.length + rawLines.length * 6
+    loaded.push({ file, rawLines, header, rawLen: header.length + buf.length + rawLines.length * 6 })
   }
-  if (loaded.length === 0) return { packed: '', filesPacked: 0, sourceChars: 0, packedPaths: [] }
-
+  if (loaded.length === 0) return { blocks: [], filesPacked: 0, sourceChars: 0, packedPaths: [] }
   const compactMode = totalRawChars > maxSourceChars
   const prepared = loaded.map(item => {
     const indices = compactMode ? compactBoilerplateLineIndices(item.rawLines) : Array.from({ length: item.rawLines.length }, (_, i) => i)
@@ -262,23 +295,18 @@ function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: num
     return { ...item, indices, estBody: Math.max(200, estBody) }
   })
   const overhead = prepared.reduce((acc, p) => acc + p.header.length + 12, 0)
-  const bodyBudgets = allocateFileBudgets(prepared.map(p => p.estBody), Math.max(1_000, maxSourceChars - overhead), MAX_PER_FILE_CHARS)
-
-  const chunks: string[] = [], packedPaths: string[] = []
-  let used = 0, filesPacked = 0
+  const bodyBudgets = allocateFileBudgets(prepared.map(p => p.estBody), Math.max(1_000, maxSourceChars - overhead), Math.min(MAX_PER_FILE_CHARS, perFileCap))
+  const blocks: PackedFileBlock[] = [], packedPaths: string[] = []
+  let used = 0
   for (let fIdx = 0; fIdx < prepared.length; fIdx += 1) {
     const item = prepared[fIdx]!
-    if (filesPacked >= MAX_PACKED_FILES || maxSourceChars - used < 280) break
-    const remainingBudget = maxSourceChars - used - item.header.length - 16
-    const budget = Math.min(bodyBudgets[fIdx] ?? MAX_PER_FILE_CHARS, remainingBudget)
+    if (blocks.length >= MAX_PACKED_FILES || maxSourceChars - used < 280) break
+    const budget = Math.min(bodyBudgets[fIdx] ?? MAX_PER_FILE_CHARS, maxSourceChars - used - item.header.length - 16)
     if (budget < 180) break
     const rendered: string[] = []
     let bodyLen = 0, prevIdx = -1
     for (const idx of selectLineIndices(item.rawLines, item.file.focusLines, budget, compactMode ? item.indices : undefined)) {
-      if (prevIdx >= 0 && idx > prevIdx + 1) {
-        if (bodyLen + 4 > budget) break
-        rendered.push('...'); bodyLen += 4
-      }
+      if (prevIdx >= 0 && idx > prevIdx + 1) { if (bodyLen + 4 > budget) break; rendered.push('...'); bodyLen += 4 }
       const raw = item.rawLines[idx] ?? ''
       const lineText = `${idx + 1}: ${raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}...` : raw}`
       if (bodyLen + lineText.length + 1 > budget) break
@@ -286,33 +314,140 @@ function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: num
     }
     if (rendered.length === 0) continue
     const block = `${item.header}${rendered.join('\n')}`
-    chunks.push(block); packedPaths.push(item.file.relPath); used += block.length + 2; filesPacked += 1
+    blocks.push({ relPath: item.file.relPath, clusterKey: inferClusterKey(item.file.relPath), score: item.file.score, block, routeHints: extractRouteHintsFromLines(rendered) })
+    packedPaths.push(item.file.relPath); used += block.length + 2
   }
-  const packed = chunks.join('\n\n')
-  return { packed, filesPacked, sourceChars: packed.length, packedPaths }
+  const sourceChars = blocks.reduce((acc, b, idx) => acc + b.block.length + (idx > 0 ? 2 : 0), 0)
+  return { blocks, filesPacked: blocks.length, sourceChars, packedPaths }
+}
+
+function buildCrossServiceIndex(blocks: readonly PackedFileBlock[], authXRay?: AuthXRayReport | null): string {
+  const byCluster = new Map<string, PackedFileBlock[]>()
+  for (const b of blocks) byCluster.set(b.clusterKey, [...(byCluster.get(b.clusterKey) ?? []), b])
+  const lines: string[] = []
+  for (const [cluster, cBlocks] of [...byCluster.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const hints = [...new Set(cBlocks.flatMap(b => b.routeHints))].slice(0, 6)
+    lines.push(`- ${cluster}: ${cBlocks.map(b => b.relPath).join(', ')}${hints.length > 0 ? ` | routes: ${hints.join(', ')}` : ''}`)
+  }
+  if (authXRay && authXRay.routes.length > 0) {
+    lines.push(`- xray_routes: ${authXRay.routes.slice(0, 24).map(r => `${r.method} ${r.path} (${r.service})`).join('; ')}`)
+  }
+  if (authXRay && authXRay.secretEdges.length > 0) {
+    lines.push(`- secret_edges: ${authXRay.secretEdges.slice(0, 8).map(e => `${e.identifier}[${e.services.join('->')}]`).join(', ')}`)
+  }
+  let out = ''
+  for (const line of lines) {
+    const next = out ? `${out}\n${line}` : line
+    if (next.length > MAX_CROSS_INDEX_CHARS) { if (!out) out = line.slice(0, MAX_CROSS_INDEX_CHARS); break }
+    out = next
+  }
+  return out
+}
+
+function splitOversizedBlock(block: PackedFileBlock, maxChars: number): PackedFileBlock[] {
+  if (block.block.length <= maxChars) return [block]
+  const lines = block.block.split('\n'), header = lines[0] ?? `=== FILE: ${block.relPath} ===`, parts: PackedFileBlock[] = []
+  let current: string[] = [header], len = header.length
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i]!
+    if (len + line.length + 1 > maxChars && current.length > 1) {
+      parts.push({ ...block, block: current.join('\n') })
+      current = [`${header} (part ${parts.length + 1})`, line]; len = current[0]!.length + line.length + 1
+    } else { current.push(line); len += line.length + 1 }
+  }
+  if (current.length > 1) parts.push({ ...block, block: current.join('\n') })
+  return parts.length > 0 ? parts : [{ ...block, block: block.block.slice(0, maxChars) }]
+}
+
+function groupBlocksIntoChunks(blocks: readonly PackedFileBlock[], chunkSourceCap: number): PlannerChunk[] {
+  const expanded = blocks.flatMap(b => splitOversizedBlock(b, chunkSourceCap))
+  if (expanded.reduce((acc, b, idx) => acc + b.block.length + (idx > 0 ? 2 : 0), 0) <= chunkSourceCap) {
+    return [{ index: 1, files: [...new Set(expanded.map(b => b.relPath))], packedSource: expanded.map(b => b.block).join('\n\n') }]
+  }
+  const byCluster = new Map<string, PackedFileBlock[]>()
+  for (const b of expanded) byCluster.set(b.clusterKey, [...(byCluster.get(b.clusterKey) ?? []), b])
+  const ordered = [...byCluster.entries()]
+    .map(([key, items]) => ({
+      key, items, maxScore: items.reduce((m, it) => Math.max(m, it.score), -Infinity),
+      totalChars: items.reduce((acc, it, idx) => acc + it.block.length + (idx > 0 ? 2 : 0), 0),
+    }))
+    .sort((a, b) => b.maxScore - a.maxScore || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+  const bins: Array<{ blocks: PackedFileBlock[]; chars: number }> = []
+  const pushBlock = (bin: { blocks: PackedFileBlock[]; chars: number }, it: PackedFileBlock): void => {
+    bin.chars += (bin.blocks.length > 0 ? 2 : 0) + it.block.length; bin.blocks.push(it)
+  }
+  for (const cluster of ordered) {
+    const fit = bins.find(bin => bin.chars + (bin.blocks.length > 0 ? 2 : 0) + cluster.totalChars <= chunkSourceCap)
+    if (fit) { for (const it of cluster.items) pushBlock(fit, it); continue }
+    if (cluster.totalChars <= chunkSourceCap) {
+      const bin = { blocks: [] as PackedFileBlock[], chars: 0 }
+      for (const it of cluster.items) pushBlock(bin, it)
+      bins.push(bin); continue
+    }
+    let cur = bins.length > 0 ? bins[bins.length - 1]! : null
+    for (const it of cluster.items) {
+      if (cur && cur.chars + (cur.blocks.length > 0 ? 2 : 0) + it.block.length <= chunkSourceCap) {
+        pushBlock(cur, it); continue
+      }
+      const existing = bins.find(bin => bin.chars + (bin.blocks.length > 0 ? 2 : 0) + it.block.length <= chunkSourceCap)
+      if (existing) { cur = existing; pushBlock(existing, it); continue }
+      cur = { blocks: [], chars: 0 }; bins.push(cur); pushBlock(cur, it)
+    }
+  }
+  return bins.map((bin, idx) => ({ index: idx + 1, files: [...new Set(bin.blocks.map(b => b.relPath))], packedSource: bin.blocks.map(b => b.block).join('\n\n') }))
+}
+
+/** Pure character scanner removing trailing commas before `]` or `}` outside JSON strings. */
+function stripTrailingCommas(raw: string): string {
+  let out = '', inStr = false, esc = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    if (inStr) { out += ch; if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue }
+    if (ch === '"') { inStr = true; out += ch; continue }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\n' || raw[j] === '\r')) j += 1
+      if (raw[j] === ']' || raw[j] === '}') continue
+    }
+    out += ch
+  }
+  return out
+}
+
+function tryJsonWithCleanup(raw: string): unknown {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  const direct = tryJsonParse(trimmed)
+  if (direct !== undefined) return direct
+  const cleaned = stripTrailingCommas(trimmed)
+  return cleaned !== trimmed ? tryJsonParse(cleaned) : undefined
+}
+
+function extractCodeFenceBodies(raw: string): string[] {
+  const out: string[] = []
+  let pos = 0
+  while (pos < raw.length) {
+    const start = raw.indexOf('```', pos)
+    if (start < 0) break
+    const afterOpen = raw.indexOf('\n', start + 3), bodyStart = afterOpen >= 0 ? afterOpen + 1 : start + 3
+    const end = raw.indexOf('```', bodyStart)
+    if (end < 0) { const tail = raw.slice(bodyStart).trim(); if (tail.length > 0) out.push(tail); break }
+    const body = raw.slice(bodyStart, end).trim()
+    if (body.length > 0) out.push(body)
+    pos = end + 3
+  }
+  return out
 }
 
 function parseJsonTolerant(raw: string): unknown {
   const trimmed = raw.trim()
   if (trimmed.length === 0) return undefined
-  const direct = tryJsonParse(trimmed)
+  const direct = tryJsonWithCleanup(trimmed)
   if (direct !== undefined) return direct
-  const fenceStart = trimmed.indexOf('```')
-  if (fenceStart >= 0) {
-    const afterOpen = trimmed.indexOf('\n', fenceStart + 3)
-    const bodyStart = afterOpen >= 0 ? afterOpen + 1 : fenceStart + 3
-    const fenceEnd = trimmed.lastIndexOf('```')
-    if (fenceEnd > bodyStart) {
-      const fenced = tryJsonParse(trimmed.slice(bodyStart, fenceEnd).trim())
-      if (fenced !== undefined) return fenced
-    }
-  }
+  for (const body of extractCodeFenceBodies(trimmed)) { const p = tryJsonWithCleanup(body); if (p !== undefined) return p }
   for (const [open, close] of [['[', ']'], ['{', '}']] as const) {
     const start = trimmed.indexOf(open), end = trimmed.lastIndexOf(close)
-    if (start >= 0 && end > start) {
-      const sliced = tryJsonParse(trimmed.slice(start, end + 1))
-      if (sliced !== undefined) return sliced
-    }
+    if (start >= 0 && end > start) { const s = tryJsonWithCleanup(trimmed.slice(start, end + 1)); if (s !== undefined) return s }
   }
   return undefined
 }
@@ -324,23 +459,82 @@ function unwrapArray(value: unknown): unknown[] | null {
   return Array.isArray(inner) ? inner : null
 }
 
-function extractRawHypothesisItems(actions: readonly InvestigatorAction[]): unknown[] {
+/** Recover complete hypothesis objects before cutoff in truncated JSON arrays or wrapper objects. */
+function recoverCompleteJsonObjects(raw: string): unknown[] {
+  for (const src of [raw, ...extractCodeFenceBodies(raw)]) {
+    const recovered: unknown[] = []
+    let inStr = false, esc = false, depth = 0, objStart = -1, insideArray = false
+    for (let i = 0; i < src.length; i += 1) {
+      const ch = src[i]!
+      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue }
+      if (ch === '"') { inStr = true; continue }
+      if (ch === '[' && depth === 0) { insideArray = true; continue }
+      if (ch === '{') {
+        if (depth === 0) {
+          const nextBracket = src.indexOf('[', i + 1), nextClose = src.indexOf('}', i + 1)
+          const prefix = src.slice(i, Math.min(src.length, i + 48)).toLowerCase()
+          if (!insideArray && nextBracket > i && (nextClose < 0 || nextBracket < nextClose)
+            && (prefix.includes('"hypotheses"') || prefix.includes('"items"') || prefix.includes('"chains"') || prefix.includes('"plans"'))) continue
+          objStart = i
+        }
+        depth += 1
+      } else if (ch === '}' && depth > 0) {
+        depth -= 1
+        if (depth === 0 && objStart >= 0) {
+          const parsed = tryJsonWithCleanup(src.slice(objStart, i + 1)); objStart = -1
+          if (isPlainRecord(parsed)) {
+            const inner = unwrapArray(parsed)
+            if (inner) recovered.push(...inner)
+            else if (nonEmptyStr(parsed.title) || nonEmptyStr(parsed.summary)) recovered.push(parsed)
+          }
+        }
+      }
+    }
+    if (recovered.length > 0) return recovered
+  }
+  return []
+}
+
+function extractFromCandidateValue(candidate: unknown): ActionExtractResult | null {
+  const direct = unwrapArray(candidate)
+  if (direct !== null) return { items: direct, source: 'tool_call' }
+  if (typeof candidate === 'string' && candidate.trim().length > 0) {
+    const parsed = unwrapArray(parseJsonTolerant(candidate))
+    if (parsed !== null) return { items: parsed, source: 'json_text' }
+    const recovered = recoverCompleteJsonObjects(candidate)
+    if (recovered.length > 0) {
+      return { items: recovered, source: 'recovered_truncated_json', parseFailure: `Recovered ${recovered.length} complete hypothesis object(s) from truncated JSON text` }
+    }
+  }
+  return null
+}
+
+function extractHypothesesFromActions(actions: readonly InvestigatorAction[]): ActionExtractResult {
+  if (actions.length === 0) return { items: [], source: 'empty', parseFailure: 'turnDriver returned zero actions' }
+  let sawToolCallFailure: string | undefined, sawNonEmptyText = false, textLen = 0
   for (const action of actions) {
     if (!isPlainRecord(action)) continue
     const rec = action as Record<string, unknown>
-    const candidates: unknown[] = [
-      rec.summary, rec.text, rec.content, rec.hypotheses, rec.items, rec.chains, rec.plans, rec.hypothesis, rec.directive, rec.arguments, rec,
-    ]
-    for (const candidate of candidates) {
-      const direct = unwrapArray(candidate)
-      if (direct && direct.length > 0) return direct
-      if (typeof candidate === 'string' && candidate.trim().length > 0) {
-        const parsed = unwrapArray(parseJsonTolerant(candidate))
-        if (parsed && parsed.length > 0) return parsed
-      }
+    if (rec.tool !== PLANNER_TOOL_NAME) continue
+    for (const c of [rec.hypotheses, rec.arguments, rec.items, rec.chains, rec.plans, rec]) {
+      const extracted = extractFromCandidateValue(c)
+      if (extracted) return extracted.source === 'json_text' ? { ...extracted, source: 'tool_call' } : extracted
+    }
+    sawToolCallFailure = `${PLANNER_TOOL_NAME} tool call did not contain a valid hypotheses array`
+  }
+  for (const action of actions) {
+    if (!isPlainRecord(action)) continue
+    const rec = action as Record<string, unknown>
+    for (const c of [rec.hypotheses, rec.items, rec.chains, rec.plans, rec.arguments, rec.summary, rec.text, rec.content, rec.hypothesis, rec.directive, rec]) {
+      if (typeof c === 'string' && c.trim().length > 0) { sawNonEmptyText = true; textLen = Math.max(textLen, c.trim().length) }
+      const extracted = extractFromCandidateValue(c)
+      if (extracted) return extracted
     }
   }
-  return []
+  return {
+    items: [], source: 'parse_error',
+    parseFailure: sawToolCallFailure ?? (sawNonEmptyText ? `Unparseable non-JSON planner response (${textLen} chars)` : 'Planner response contained no structured hypotheses or JSON text'),
+  }
 }
 
 function parseRouteToken(rawRoute: string): { method?: string; pathTemplate?: string; origin?: string } {
@@ -367,26 +561,13 @@ function parseSourceFileRef(raw: string): { file?: string; line?: number } {
   return { file: cleaned }
 }
 
-function inferServiceKeyFromPath(relPath: string): string | null {
-  const segs = normRel(relPath).toLowerCase().split('/').filter(Boolean)
-  if (segs.length < 2) return null
-  const first = segs[0]!
-  const svc = (first === 'services' || first === 'apps' || first === 'packages' || first === 'src') && segs.length >= 3 ? segs[1]! : first
-  return svc.length >= 2 && svc !== 'lib' && svc !== 'shared' && svc !== 'common' && svc !== 'utils' ? `service:${svc}` : null
-}
-
 function resolveServiceOriginHints(input: {
-  explicit?: Readonly<Record<string, readonly string[]>>
-  allowedOrigins: readonly string[]
-  authXRay?: AuthXRayReport | null
-  packedPaths: readonly string[]
+  explicit?: Readonly<Record<string, readonly string[]>>; allowedOrigins: readonly string[]
+  authXRay?: AuthXRayReport | null; packedPaths: readonly string[]
 }): Record<string, readonly string[]> {
   const normOrigins = [...new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
   if (normOrigins.length === 0) return {}
-  const base: Record<string, readonly string[]> = {
-    ...correlateServiceOrigins({ allowedOrigins: normOrigins, liveRoutes: [], authXRay: input.authXRay }),
-    ...(input.explicit ?? {}),
-  }
+  const base: Record<string, readonly string[]> = { ...correlateServiceOrigins({ allowedOrigins: normOrigins, liveRoutes: [], authXRay: input.authXRay }), ...(input.explicit ?? {}) }
   for (const rel of input.packedPaths) {
     const key = inferServiceKeyFromPath(rel)
     if (!key || (base[key] && base[key]!.length > 0)) continue
@@ -397,111 +578,216 @@ function resolveServiceOriginHints(input: {
   return base
 }
 
-function normalizeHypotheses(
+function normalizeAssetKey(raw?: string): string | undefined {
+  if (!raw) return undefined
+  let out = '', prev = false
+  for (const ch of raw.trim().toLowerCase()) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) { out += ch; prev = false }
+    else if (!prev && out.length > 0) { out += '_'; prev = true }
+  }
+  while (out.endsWith('_')) out = out.slice(0, -1)
+  return out.length > 0 ? out : undefined
+}
+
+function normalizeAndMergeHypotheses(
   rawItems: readonly unknown[],
   allowedOrigins: readonly string[],
   serviceOriginMap: Readonly<Record<string, readonly string[]>>,
 ): CodeAuditHypothesis[] {
-  const out: CodeAuditHypothesis[] = [], seenTitles = new Set<string>()
+  const candidates: RankedCandidate[] = [], byTitle = new Map<string, number>(), byRouteSig = new Map<string, number>()
   const normOrigins = allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://'))
   for (const item of rawItems) {
-    if (out.length >= MAX_HYPOTHESES || !isPlainRecord(item)) continue
+    if (!isPlainRecord(item)) continue
     const title = nonEmptyStr(item.title) ?? nonEmptyStr(item.summary)
-    if (!title || seenTitles.has(title.toLowerCase())) continue
-    seenTitles.add(title.toLowerCase())
+    if (!title) continue
     const routes = Array.isArray(item.routes) ? item.routes.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
     const steps = Array.isArray(item.steps) ? item.steps.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
     const sourceFiles = Array.isArray(item.sourceFiles) ? item.sourceFiles.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
     const parsedRoute = routes.length > 0 ? parseRouteToken(routes[0]!) : {}
     const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : {}
-    const stepsLower = steps.join(' ').toLowerCase()
-    const svcKey = parsedFile.file ? inferServiceKeyFromPath(parsedFile.file) : null
+    const stepsLower = steps.join(' ').toLowerCase(), svcKey = parsedFile.file ? inferServiceKeyFromPath(parsedFile.file) : null
     const svcOrigin = svcKey ? serviceOriginMap[svcKey]?.find(o => normOrigins.includes(o.toLowerCase()))?.toLowerCase() : undefined
     const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? svcOrigin ?? normOrigins[0])
     const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 90))
-    const invariant = nonEmptyStr(item.invariant), assetKey = nonEmptyStr(item.assetKey) ?? nonEmptyStr(item.category)
+    const invariant = nonEmptyStr(item.invariant), assetKey = normalizeAssetKey(nonEmptyStr(item.assetKey) ?? nonEmptyStr(item.category))
     const sinkKind = (invariant ? INVARIANT_TO_SINK[invariant.toLowerCase()] : undefined) ?? (assetKey ? INVARIANT_TO_SINK[assetKey.toLowerCase()] : undefined)
     const routeOrAction = parsedRoute.pathTemplate ? `${parsedRoute.method ?? 'GET'} ${parsedRoute.pathTemplate}` : routes[0]
-    const detail = [title, invariant ? `[${invariant}]` : '', steps.length > 0 ? steps.join(' ') : ''].filter(Boolean).join(' — ').slice(0, 600)
-    out.push({
-      id: `wb_plan_${out.length + 1}`, ...(origin ? { origin } : {}), ...(parsedRoute.method ? { method: parsedRoute.method } : {}),
+    const extraRoutes = routes.length > 1 ? `Routes: ${routes.join(' -> ')}` : ''
+    const detail = [title, invariant ? `[${invariant}]` : '', extraRoutes, steps.length > 0 ? steps.join(' ') : ''].filter(Boolean).join(' — ').slice(0, 600)
+    const hopCount = Math.max(routes.length, steps.length, 1)
+    const routeSignature = parsedRoute.pathTemplate && invariant ? `${origin ?? ''}|${parsedRoute.method ?? 'GET'}|${parsedRoute.pathTemplate}|${invariant.toLowerCase()}` : undefined
+    const hyp: CodeAuditHypothesis = {
+      id: 'wb_plan_tmp', ...(origin ? { origin } : {}), ...(parsedRoute.method ? { method: parsedRoute.method } : {}),
       ...(parsedRoute.pathTemplate ? { pathTemplate: parsedRoute.pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
       ...(parsedFile.file ? { file: parsedFile.file } : {}), ...(parsedFile.line !== undefined ? { line: parsedFile.line } : {}),
-      ...(sinkKind ? { sinkKind } : {}), ...(assetKey ? { category: assetKey } : {}), priority, summary: title.slice(0, 200), detail,
-    })
+      ...(sinkKind ? { sinkKind } : {}), ...(assetKey ? { assetKey, category: assetKey } : {}), priority, summary: title.slice(0, 200), detail,
+    }
+    const candidate: RankedCandidate = { hypothesis: hyp, hopCount, ...(routeSignature ? { routeSignature } : {}) }
+    const titleKey = title.toLowerCase()
+    const existingIdx = byTitle.get(titleKey) ?? (routeSignature ? byRouteSig.get(routeSignature) : undefined)
+    if (existingIdx !== undefined) {
+      const prev = candidates[existingIdx]!
+      const better = (hyp.priority ?? 0) > (prev.hypothesis.priority ?? 0)
+        || ((hyp.priority ?? 0) === (prev.hypothesis.priority ?? 0) && (hopCount > prev.hopCount || (hyp.detail?.length ?? 0) > (prev.hypothesis.detail?.length ?? 0)))
+      if (better) candidates[existingIdx] = candidate
+      continue
+    }
+    const idx = candidates.length
+    candidates.push(candidate); byTitle.set(titleKey, idx)
+    if (routeSignature) byRouteSig.set(routeSignature, idx)
   }
-  return out
+  candidates.sort((a, b) =>
+    (b.hypothesis.priority ?? 0) - (a.hypothesis.priority ?? 0) || ((b.hopCount >= 2 ? 1 : 0) - (a.hopCount >= 2 ? 1 : 0))
+    || b.hopCount - a.hopCount || (a.hypothesis.summary < b.hypothesis.summary ? -1 : a.hypothesis.summary > b.hypothesis.summary ? 1 : 0),
+  )
+  return candidates.slice(0, MAX_HYPOTHESES).map((c, idx) => ({ ...c.hypothesis, id: `wb_plan_${idx + 1}` }))
 }
 
-function buildPlannerPrompts(input: {
-  allowedOrigins: readonly string[]
-  allowedPersonas: readonly string[]
-  serviceOriginMap: Readonly<Record<string, readonly string[]>>
-  authXRay?: AuthXRayReport | null
-  packedSource: string
-}): { systemPrompt: string; userPrompt: string } {
-  const systemPrompt = [
-    '# White-Box Verification Planner (Defensive Security QA)',
-    'You are an authorized defensive security QA planner inspecting source code for an authorized target.',
-    'Identify up to 8 concrete multi-step verification hypotheses covering: authorization boundaries, cross-tenant isolation, privilege escalation, credential/token revocation, trust-boundary or webhook signing forgery, JSON parser-differential / duplicate-key inconsistencies, cache-bleed, and concurrent state-conservation races.',
-    'STRICT RULES:',
-    '- Use ONLY the provided Allowed Live Origins (mapped via Service-to-Origin Mapping) and Allowed Personas in every step. Never invent hostnames, external URLs, or unlisted personas.',
-    '- Cite exact METHOD /path routes, exact live origin URLs, exact persona IDs (such as member_a, member_b, dual_member, revoked_or_demoted when listed), and relative sourceFiles:line visible in the packed source below.',
-    '- Output ONLY a raw JSON array (no markdown prose or extra text) matching:',
-    '[{"title":"...","assetKey":"financial_ledger|secrets_vault|identity_access|documents_storage|compute_deploy","priority":95,"routes":["METHOD /path"],"steps":["1. as <persona> call METHOD <origin/path> ..."],"invariant":"tenant_isolation|privilege_boundary|credential_revocation|state_conservation|trust_boundary_forgery|input_execution_safety","sourceFiles":["path/to/file.ts:42"]}]',
-  ].join('\n')
+function buildPlannerMetadata(input: {
+  allowedOrigins: readonly string[]; allowedPersonas: readonly string[]
+  serviceOriginMap: Readonly<Record<string, readonly string[]>>; authXRay?: AuthXRayReport | null; crossServiceIndex: string
+}): string {
   const xrayBrief = input.authXRay ? renderAuthXRayBrief(input.authXRay).slice(0, MAX_XRAY_BRIEF_CHARS) : ''
-  const svcLines = Object.entries(input.serviceOriginMap)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([svc, origins]) => `- ${svc} -> ${origins.join(' | ')}`)
-  const userPrompt = [
+  const svcLines = Object.entries(input.serviceOriginMap).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([svc, origins]) => `- ${svc} -> ${origins.join(' | ')}`)
+  return [
     `Allowed Live Origins: ${input.allowedOrigins.join(', ') || '(none)'}`,
     `Allowed Personas: ${input.allowedPersonas.join(', ') || '(none)'}`,
     ...(svcLines.length > 0 ? [`## Service-to-Origin Mapping\n${svcLines.join('\n')}`] : []),
+    ...(input.crossServiceIndex ? [`## Cross-Service File & Route Index\n${input.crossServiceIndex}`] : []),
     ...(xrayBrief ? ['## Auth X-Ray Static Summary', xrayBrief] : []),
-    '## Packed Application Source', input.packedSource,
-    'Respond now with ONLY the valid JSON array of up to 8 defensive multi-step verification hypotheses.',
+  ].join('\n\n')
+}
+
+function buildChunkPrompts(metadataHeader: string, chunk: PlannerChunk, totalChunks: number): { systemPrompt: string; userPrompt: string } {
+  const maxPerChunk = totalChunks > 1 ? 5 : 8
+  const systemPrompt = [
+    '# White-Box Verification Planner (Defensive Security QA)',
+    'You are an authorized defensive security QA planner inspecting source code for an authorized target.',
+    `Identify up to ${maxPerChunk} concrete multi-step verification hypotheses covering: authorization boundaries, cross-tenant isolation, privilege escalation, credential/token revocation, trust-boundary or webhook signing forgery, JSON parser-differential / duplicate-key inconsistencies, cache-bleed, and concurrent state-conservation races.`,
+    'STRICT RULES:',
+    '- Use ONLY the provided Allowed Live Origins (mapped via Service-to-Origin Mapping) and Allowed Personas in every step. Never invent hostnames, external URLs, or unlisted personas.',
+    '- Cite exact METHOD /path routes, exact live origin URLs, exact persona IDs (such as member_a, member_b, dual_member, revoked_or_demoted when listed), and relative sourceFiles:line visible in the packed source below.',
+    `- ALWAYS submit your findings by calling the "${PLANNER_TOOL_NAME}" tool with { "hypotheses": [...] }.`,
+    '- If tool calls are unavailable, respond with ONLY a raw JSON array (no markdown prose) matching:',
+    '[{"title":"...","assetKey":"financial_ledger|secrets_vault|identity_access|documents_storage|compute_deploy","priority":95,"routes":["METHOD /path"],"steps":["1. as <persona> call METHOD <origin/path> ..."],"invariant":"tenant_isolation|privilege_boundary|credential_revocation|state_conservation|trust_boundary_forgery|input_execution_safety","sourceFiles":["path/to/file.ts:42"]}]',
+  ].join('\n')
+  const banner = totalChunks > 1 ? `## Packed Application Source (Chunk ${chunk.index}/${totalChunks}: ${chunk.files.join(', ')})` : '## Packed Application Source'
+  const userPrompt = [
+    metadataHeader, banner, chunk.packedSource,
+    `Call "${PLANNER_TOOL_NAME}" now with up to ${maxPerChunk} concrete multi-step defensive verification hypotheses for this chunk (cross-service hops referencing sibling files in the index above are encouraged).`,
   ].join('\n\n')
   return { systemPrompt, userPrompt }
 }
 
-/**
- * Pack repo-jailed source files and run one fast structured turn through `turnDriver` to plan
- * Wave-1 white-box verification hypotheses. Fails closed to `[]` on empty repo, abort, or malformed output.
- */
-export async function planWhiteBoxHypotheses(input: WhiteBoxPlanInput): Promise<CodeAuditHypothesis[]> {
-  const startedAt = Date.now()
-  const emit = (filesPacked: number, sourceChars: number, hypothesesCount: number): void => {
-    try { input.onStats?.({ filesPacked, sourceChars, hypothesesCount, elapsedMs: Date.now() - startedAt }) } catch { /* ignore */ }
+async function runBoundedParallel<T, R>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length)
+  let nextIdx = 0
+  const runWorker = async (): Promise<void> => {
+    while (nextIdx < items.length) { const idx = nextIdx; nextIdx += 1; results[idx] = await worker(items[idx]!) }
   }
-  if (input.signal?.aborted) { emit(0, 0, 0); return [] }
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, () => runWorker()))
+  return results
+}
+
+/**
+ * Pack repo-jailed source into <=28 KB service/module-grouped chunks and run parallel structured
+ * tool-call turns (`submit_whitebox_hypotheses`) with resilient text fallback and explicit
+ * per-chunk error/parse telemetry (never silently swallowing parse or driver failures).
+ */
+export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): Promise<WhiteBoxPlanResult> {
+  const startedAt = Date.now()
+  const finish = (res: Omit<WhiteBoxPlanResult, 'elapsedMs'>): WhiteBoxPlanResult => {
+    const full: WhiteBoxPlanResult = { ...res, elapsedMs: Date.now() - startedAt }
+    try {
+      input.onStats?.({
+        filesPacked: full.filesPacked, sourceChars: full.sourceChars, hypothesesCount: full.hypothesesCount, elapsedMs: full.elapsedMs,
+        chunksTotal: full.chunksTotal, chunksSucceeded: full.chunksSucceeded, parseFailures: full.parseFailures, chunkResults: full.chunkResults,
+        ...(full.error ? { error: full.error } : {}),
+      })
+    } catch { /* ignore */ }
+    return full
+  }
+  if (input.signal?.aborted) {
+    return finish({ hypotheses: [], filesPacked: 0, sourceChars: 0, hypothesesCount: 0, chunksTotal: 0, chunksSucceeded: 0, parseFailures: 0, chunkResults: [], error: 'aborted' })
+  }
   const maxSourceChars = typeof input.maxSourceChars === 'number' && Number.isFinite(input.maxSourceChars)
     ? Math.max(1_000, Math.min(MAX_SOURCE_CHARS_CAP, Math.floor(input.maxSourceChars))) : DEFAULT_MAX_SOURCE_CHARS
-  const { packed, filesPacked, sourceChars, packedPaths } = packNumberedSource(collectJailedSourceFiles(input.repoDir, input.authXRay), maxSourceChars)
-  if (filesPacked === 0 || sourceChars === 0) { emit(0, 0, 0); return [] }
-  const serviceOriginMap = resolveServiceOriginHints({
-    explicit: input.serviceOriginMap, allowedOrigins: input.allowedOrigins, authXRay: input.authXRay, packedPaths,
+  const maxChunkChars = typeof input.maxChunkChars === 'number' && Number.isFinite(input.maxChunkChars)
+    ? Math.max(MIN_CHUNK_CHARS, Math.min(DEFAULT_MAX_CHUNK_CHARS, Math.floor(input.maxChunkChars))) : DEFAULT_MAX_CHUNK_CHARS
+  const maxParallel = typeof input.maxParallelChunks === 'number' && Number.isFinite(input.maxParallelChunks)
+    ? Math.max(1, Math.min(6, Math.floor(input.maxParallelChunks))) : DEFAULT_MAX_PARALLEL_CHUNKS
+  const { blocks, filesPacked, sourceChars, packedPaths } = packFileBlocks(
+    collectJailedSourceFiles(input.repoDir, input.authXRay), maxSourceChars, Math.max(4_000, maxChunkChars - 4_000),
+  )
+  if (filesPacked === 0 || sourceChars === 0) {
+    return finish({ hypotheses: [], filesPacked: 0, sourceChars: 0, hypothesesCount: 0, chunksTotal: 0, chunksSucceeded: 0, parseFailures: 0, chunkResults: [] })
+  }
+  const serviceOriginMap = resolveServiceOriginHints({ explicit: input.serviceOriginMap, allowedOrigins: input.allowedOrigins, authXRay: input.authXRay, packedPaths })
+  const metadataHeader = buildPlannerMetadata({
+    allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, serviceOriginMap,
+    authXRay: input.authXRay, crossServiceIndex: buildCrossServiceIndex(blocks, input.authXRay),
   })
-  const { systemPrompt, userPrompt } = buildPlannerPrompts({
-    allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, serviceOriginMap, authXRay: input.authXRay, packedSource: packed,
-  })
+  const chunks = groupBlocksIntoChunks(blocks, Math.max(4_000, maxChunkChars - (metadataHeader.length + 420)))
   const plannerAsset: CrownJewelAsset = {
     assetId: 'asset_whitebox_planner', category: 'whitebox_planner', title: 'White-box multi-step verification planner',
     origins: [...input.allowedOrigins], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [],
     asymmetryCount: input.authXRay?.summary.asymmetryCount ?? 0, score: 0,
   }
-  try {
-    const actions = await input.turnDriver({
-      asset: plannerAsset, branchId: 'wb_plan_root', turn: 1,
-      messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }],
-      toolNames: [],
+  const outcomes = await runBoundedParallel(chunks, maxParallel, async chunk => {
+    const chunkStart = Date.now()
+    const { systemPrompt, userPrompt } = buildChunkPrompts(metadataHeader, chunk, chunks.length)
+    const abortResult = () => ({
+      rawItems: [] as readonly unknown[],
+      result: { chunkIndex: chunk.index, files: chunk.files, sourceChars: chunk.packedSource.length, promptChars: userPrompt.length, status: 'aborted' as const, hypothesesCount: 0, elapsedMs: Date.now() - chunkStart, error: 'aborted' },
     })
-    if (input.signal?.aborted) { emit(filesPacked, sourceChars, 0); return [] }
-    const hypotheses = normalizeHypotheses(extractRawHypothesisItems(actions), input.allowedOrigins, serviceOriginMap)
-    emit(filesPacked, sourceChars, hypotheses.length)
-    return hypotheses
-  } catch {
-    emit(filesPacked, sourceChars, 0)
-    return []
-  }
+    if (input.signal?.aborted) return abortResult()
+    try {
+      const actions = await input.turnDriver({
+        asset: plannerAsset, branchId: chunks.length === 1 ? 'wb_plan_root' : `wb_plan_chunk_${chunk.index}`, turn: chunk.index,
+        messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }], toolNames: [PLANNER_TOOL_NAME],
+      })
+      if (input.signal?.aborted) return abortResult()
+      const extracted = extractHypothesesFromActions(actions)
+      const status: WhiteBoxPlanChunkStatus = extracted.source === 'recovered_truncated_json' ? 'recovered_truncated'
+        : (extracted.source === 'parse_error' || extracted.source === 'empty') ? 'parse_error' : 'ok'
+      return {
+        rawItems: extracted.items,
+        result: {
+          chunkIndex: chunk.index, files: chunk.files, sourceChars: chunk.packedSource.length, promptChars: userPrompt.length,
+          status, source: extracted.source, hypothesesCount: extracted.items.length, elapsedMs: Date.now() - chunkStart,
+          ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}),
+        },
+      }
+    } catch (err) {
+      return {
+        rawItems: [] as readonly unknown[],
+        result: {
+          chunkIndex: chunk.index, files: chunk.files, sourceChars: chunk.packedSource.length, promptChars: userPrompt.length,
+          status: 'driver_error' as const, hypothesesCount: 0, elapsedMs: Date.now() - chunkStart,
+          error: (err instanceof Error ? err.message : String(err)).slice(0, 220),
+        },
+      }
+    }
+  })
+  const chunkResults = outcomes.map(o => o.result)
+  const chunksSucceeded = chunkResults.filter(r => r.status === 'ok' || r.status === 'recovered_truncated').length
+  const parseFailures = chunkResults.filter(r => r.status === 'parse_error').length
+  const failed = chunkResults.filter(r => r.status === 'parse_error' || r.status === 'driver_error' || r.status === 'aborted')
+  const error = failed.length > 0
+    ? `${failed.length}/${chunks.length} chunk(s) failed: ${failed.map(c => `chunk ${c.chunkIndex} (${c.status}${c.error ? `: ${c.error}` : ''})`).join('; ')}`.slice(0, 400)
+    : undefined
+  const hypotheses = normalizeAndMergeHypotheses(outcomes.flatMap(o => o.rawItems), input.allowedOrigins, serviceOriginMap)
+  return finish({
+    hypotheses, filesPacked, sourceChars, hypothesesCount: hypotheses.length,
+    chunksTotal: chunks.length, chunksSucceeded, parseFailures, chunkResults, ...(error ? { error } : {}),
+  })
+}
+
+/**
+ * Pack repo-jailed source files into <=28 KB chunks and run parallel structured turns through
+ * `turnDriver` to plan Wave-1 white-box verification hypotheses. Fails closed to `[]` while
+ * reporting explicit per-chunk outcomes & parse errors through `onStats`.
+ */
+export async function planWhiteBoxHypotheses(input: WhiteBoxPlanInput): Promise<CodeAuditHypothesis[]> {
+  return [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
 }

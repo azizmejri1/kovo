@@ -49,6 +49,7 @@ export interface CodeAuditHypothesis {
   readonly sinkKind?: string
   readonly authCheck?: string
   readonly ownershipCheck?: string
+  readonly assetKey?: string
   readonly category?: string
   readonly priority?: number
   readonly summary: string
@@ -124,12 +125,53 @@ const EXECUTION_STEMS: ReadonlySet<string> = new Set(['render', 'exec', 'upload'
 const TELEMETRY_STEMS: ReadonlySet<string> = new Set([
   'health', 'healthz', 'metrics', 'status', 'ready', 'readyz', 'live', 'livez', 'ping', 'heartbeat', 'version',
 ])
+/** Low-signal telemetry/metadata micro-bucket stems consolidated into at most one `security_metadata` asset. */
+const CONSOLIDATED_METADATA_STEMS: ReadonlySet<string> = new Set([
+  'audit', 'audits', 'scopes', 'scope', 'keys', 'key', 'rate', 'rates', 'ratelimit', 'ratelimits',
+  'limit', 'limits', 'jwks', 'openapi', 'swagger', 'discovery', 'metadata', 'well', 'known',
+])
 const READONLY_METADATA_STEMS: ReadonlySet<string> = new Set([
-  'scopes', 'scope', 'keys', 'key', 'tenants', 'jwks', 'directory', 'openapi', 'swagger', 'discovery', 'metadata', 'well', 'known',
+  ...CONSOLIDATED_METADATA_STEMS, 'tenants', 'directory',
+])
+const CONSOLIDATED_METADATA_CATEGORY = 'security_metadata'
+const IGNORED_CATEGORY_KEYS: ReadonlySet<string> = new Set([
+  'other', 'misc', 'unknown', 'general', 'none', 'whitebox_planner', 'domain_misc',
 ])
 const HIGH_VALUE_CATEGORIES: ReadonlySet<string> = new Set(CATEGORY_TOKENS.map(([name]) => name))
 const VERSION_LIKE: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'graphql', 'svc', 'service', 'services', 'internal'])
 const DEFAULT_MAX_ASSETS = 8
+
+function normalizeCategoryKey(raw?: string): string | null {
+  if (typeof raw !== 'string') return null
+  let out = ''
+  let prevUnderscore = false
+  for (const ch of raw.trim().toLowerCase()) {
+    const isAlnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+    if (isAlnum) {
+      out += ch
+      prevUnderscore = false
+    } else if (!prevUnderscore && out.length > 0) {
+      out += '_'
+      prevUnderscore = true
+    }
+  }
+  while (out.endsWith('_')) out = out.slice(0, -1)
+  if (out.startsWith('asset_')) out = out.slice('asset_'.length)
+  if (out.length === 0 || IGNORED_CATEGORY_KEYS.has(out)) return null
+  return out
+}
+
+function isConsolidatedMetadataRoute(
+  route: GridRoute,
+  stems: readonly string[],
+  base: { category: string; matched: boolean },
+): boolean {
+  if (base.matched || route.isMutation || MUTATING_METHODS.has(route.method)) return false
+  if (stems.length === 0) return false
+  if (stems.every(stem => TELEMETRY_STEMS.has(stem))) return false
+  if (stems.every(stem => CONSOLIDATED_METADATA_STEMS.has(stem) || TELEMETRY_STEMS.has(stem))) return true
+  return base.category.startsWith('domain_') && CONSOLIDATED_METADATA_STEMS.has(base.category.slice('domain_'.length))
+}
 
 function isTelemetryCategory(category: string): boolean {
   return category.startsWith('domain_') && TELEMETRY_STEMS.has(category.slice('domain_'.length))
@@ -232,21 +274,152 @@ function hypothesisCategory(
   routeCategoryByPath: ReadonlyMap<string, string>,
   knownCategories: ReadonlySet<string>,
 ): string | null {
+  const explicitCat = normalizeCategoryKey(h.assetKey ?? h.category)
+  if (explicitCat) {
+    if (knownCategories.has(explicitCat)) return explicitCat
+    if (knownCategories.has(`domain_${explicitCat}`)) return `domain_${explicitCat}`
+    const fromExplicitStems = categoryForStems(stemTokens(`/${explicitCat.replaceAll('_', '/')}`))
+    if (fromExplicitStems.matched && knownCategories.has(fromExplicitStems.category)) return fromExplicitStems.category
+  }
   const extracted = extractHypothesisRoute(h)
   if (extracted.pathTemplate) {
     const exact = routeCategoryByPath.get(extracted.pathTemplate)
-    if (exact) return exact
-    const fromPath = categoryForStems(stemTokens(extracted.pathTemplate))
-    if (fromPath.matched || knownCategories.has(fromPath.category)) return fromPath.category
+    if (exact && knownCategories.has(exact)) return exact
+    const pathStems = stemTokens(extracted.pathTemplate)
+    const fromPath = categoryForStems(pathStems)
+    if ((fromPath.matched || knownCategories.has(fromPath.category)) && knownCategories.has(fromPath.category)) return fromPath.category
+    if (pathStems.length > 0) {
+      const pathStemSet = new Set(pathStems)
+      let best: { category: string; overlap: number } | null = null
+      for (const [knownPath, cat] of routeCategoryByPath) {
+        if (!knownCategories.has(cat) || cat === CONSOLIDATED_METADATA_CATEGORY) continue
+        let overlap = 0
+        for (const st of stemTokens(knownPath)) if (pathStemSet.has(st)) overlap += 1
+        if (overlap > 0 && (best === null || overlap > best.overlap)) best = { category: cat, overlap }
+      }
+      if (best !== null) return best.category
+    }
   }
   if (typeof h.file === 'string' && h.file.trim().length > 0) {
     const fromFile = categoryForStems(stemTokens(`/${h.file.trim()}`))
-    if (fromFile.matched || knownCategories.has(fromFile.category)) return fromFile.category
+    if ((fromFile.matched || knownCategories.has(fromFile.category)) && knownCategories.has(fromFile.category)) return fromFile.category
   }
   const sink = typeof h.sinkKind === 'string' ? h.sinkKind.trim().toLowerCase() : ''
   const sinkCat = SINK_CATEGORY_FALLBACK[sink]
   if (sinkCat && knownCategories.has(sinkCat)) return sinkCat
   return null
+}
+
+function selectAssetsWithOriginCoverage(pool: readonly CrownJewelAsset[], maxAssets: number): CrownJewelAsset[] {
+  const selected = pool.slice(0, maxAssets)
+  if (selected.length <= 1 || pool.length <= maxAssets) return selected
+  const distinctHttpOrigins: string[] = []
+  const seenOrigins = new Set<string>()
+  for (const asset of pool) {
+    for (const origin of asset.origins) {
+      if (isHttpOrigin(origin) && !seenOrigins.has(origin)) {
+        seenOrigins.add(origin)
+        distinctHttpOrigins.push(origin)
+      }
+    }
+  }
+  const covered = new Set<string>()
+  for (const asset of selected) {
+    for (const origin of asset.origins) if (isHttpOrigin(origin)) covered.add(origin)
+  }
+  const countHttpOriginCoverage = (items: readonly CrownJewelAsset[]): Map<string, number> => {
+    const counts = new Map<string, number>()
+    for (const asset of items) {
+      for (const origin of asset.origins) if (isHttpOrigin(origin)) counts.set(origin, (counts.get(origin) ?? 0) + 1)
+    }
+    return counts
+  }
+  for (const missingOrigin of distinctHttpOrigins) {
+    if (covered.has(missingOrigin)) continue
+    const selectedIds = new Set(selected.map(a => a.assetId))
+    const candidate = pool.find(a => !selectedIds.has(a.assetId) && a.origins.includes(missingOrigin))
+    if (!candidate) continue
+    const counts = countHttpOriginCoverage(selected)
+    const isRedundant = (asset: CrownJewelAsset): boolean => {
+      const httpOrigins = asset.origins.filter(isHttpOrigin)
+      return httpOrigins.length === 0 || httpOrigins.every(o => (counts.get(o) ?? 0) >= 2)
+    }
+    let victimIdx = -1
+    for (let i = selected.length - 1; i >= 1; i -= 1) {
+      const item = selected[i]!
+      if (isRedundant(item) && (item.codeAuditHypotheses?.length ?? 0) === 0 && item.category === CONSOLIDATED_METADATA_CATEGORY) {
+        victimIdx = i; break
+      }
+    }
+    if (victimIdx < 0) {
+      for (let i = selected.length - 1; i >= 1; i -= 1) {
+        const item = selected[i]!
+        if (isRedundant(item) && (item.codeAuditHypotheses?.length ?? 0) === 0) {
+          victimIdx = i; break
+        }
+      }
+    }
+    if (victimIdx < 0 && (candidate.codeAuditHypotheses?.length ?? 0) > 0) {
+      for (let i = selected.length - 1; i >= 1; i -= 1) {
+        if (isRedundant(selected[i]!)) { victimIdx = i; break }
+      }
+    }
+    if (victimIdx >= 1) {
+      selected[victimIdx] = candidate
+      for (const origin of candidate.origins) if (isHttpOrigin(origin)) covered.add(origin)
+    }
+  }
+  return selected.sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
+}
+
+function distributeUnmappedHypotheses(
+  selected: CrownJewelAsset[],
+  unmappedHypotheses: readonly CodeAuditHypothesis[],
+): CrownJewelAsset[] {
+  if (unmappedHypotheses.length === 0 || selected.length === 0) return selected
+  const assetRouteStems = selected.map(asset => {
+    const stems = new Set<string>()
+    for (const r of asset.routes) for (const st of stemTokens(r.pathTemplate)) stems.add(st)
+    return stems
+  })
+  const buckets = selected.map(asset => [...(asset.codeAuditHypotheses ?? [])])
+  for (const hyp of unmappedHypotheses) {
+    const hypOrigin = typeof hyp.origin === 'string' ? hyp.origin.trim().toLowerCase() : ''
+    const extracted = extractHypothesisRoute(hyp)
+    const hypPathStems = extracted.pathTemplate ? stemTokens(extracted.pathTemplate) : []
+    const explicitCat = normalizeCategoryKey(hyp.assetKey ?? hyp.category)
+    const fileStems = typeof hyp.file === 'string' && hyp.file.trim().length > 0
+      ? new Set(stemTokens(`/${hyp.file.trim()}`))
+      : null
+    let bestIdx = 0
+    let bestMatch = -1
+    for (let i = 0; i < selected.length; i += 1) {
+      const asset = selected[i]!
+      let match = 0
+      if (hypOrigin && asset.origins.includes(hypOrigin)) match += 50
+      if (extracted.pathTemplate) {
+        if (asset.routes.some(r => normalizePathTemplate(r.pathTemplate) === extracted.pathTemplate)) match += 120
+        else if (hypPathStems.length > 0) {
+          let shared = 0
+          for (const st of hypPathStems) if (assetRouteStems[i]!.has(st)) shared += 1
+          match += Math.min(60, shared * 20)
+        }
+      }
+      if (explicitCat && (asset.category === explicitCat || asset.category.includes(explicitCat))) match += 80
+      if (fileStems) {
+        if (asset.origins.some(o => o.startsWith('service:') && fileStems.has(o.slice('service:'.length)))) match += 35
+        for (const st of fileStems) if (assetRouteStems[i]!.has(st)) { match += 20; break }
+      }
+      if (match > bestMatch) { bestMatch = match; bestIdx = i }
+    }
+    if (!buckets[bestIdx]!.some(existing => existing.id === hyp.id)) buckets[bestIdx]!.push(hyp)
+  }
+  return selected.map((asset, i) => {
+    const merged = buckets[i]!
+    if (merged.length === (asset.codeAuditHypotheses?.length ?? 0)) return asset
+    merged.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (a.id < b.id ? -1 : 1))
+    return { ...asset, codeAuditHypotheses: merged }
+  })
 }
 
 function mergeRoutes(input: AssetTriageInput): GridRoute[] {
@@ -418,13 +591,31 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const asymmetries = report?.asymmetries ?? []
   const secretEdges = (report?.secretEdges ?? []).filter(edge => edge.crossService)
 
+  const hypothesisPathCategory = new Map<string, string | null>()
+  for (const hyp of input.codeAuditHypotheses ?? []) {
+    const extracted = extractHypothesisRoute(hyp)
+    if (!extracted.pathTemplate) continue
+    const explicit = normalizeCategoryKey(hyp.assetKey ?? hyp.category)
+    const prior = hypothesisPathCategory.get(extracted.pathTemplate)
+    if (prior === undefined || (prior === null && explicit !== null)) {
+      hypothesisPathCategory.set(extracted.pathTemplate, explicit)
+    }
+  }
+
   const routesByCategory = new Map<string, GridRoute[]>()
   const routeCategoryByPath = new Map<string, string>()
   for (const route of routes) {
-    const stems = stemTokens(route.pathTemplate)
-    const { category } = categoryForStems(stems)
-    routesByCategory.set(category, [...(routesByCategory.get(category) ?? []), route])
     const norm = normalizePathTemplate(route.pathTemplate)
+    const stems = stemTokens(route.pathTemplate)
+    const base = categoryForStems(stems)
+    const hypTargeted = hypothesisPathCategory.has(norm)
+    const hypExplicitCat = hypothesisPathCategory.get(norm) ?? null
+    const category = hypTargeted
+      ? (!base.matched && hypExplicitCat && HIGH_VALUE_CATEGORIES.has(hypExplicitCat) ? hypExplicitCat : base.category)
+      : isConsolidatedMetadataRoute(route, stems, base)
+        ? CONSOLIDATED_METADATA_CATEGORY
+        : base.category
+    routesByCategory.set(category, [...(routesByCategory.get(category) ?? []), route])
     if (!routeCategoryByPath.has(norm)) routeCategoryByPath.set(norm, category)
   }
 
@@ -446,9 +637,25 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     const assetId = `asset_${category}`
     const categoryRoutes = [...rawCategoryRoutes].sort((a, b) => routePriorityRank(a) - routePriorityRank(b) || (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
     const matchedHypotheses = [...(hypothesesByCategory.get(category) ?? [])].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (a.id < b.id ? -1 : 1))
-    const asymmetryCount = asymmetries.filter(
-      finding => !isReadOnlyMetadataAsymmetry(finding) && categoryForStems(stemTokens(finding.path)).category === category,
-    ).length
+    const asymmetryCount = asymmetries.filter(finding => {
+      if (isReadOnlyMetadataAsymmetry(finding)) return false
+      const normPath = normalizePathTemplate(finding.path)
+      const fStems = stemTokens(finding.path)
+      const fBase = categoryForStems(fStems)
+      const mapped = routeCategoryByPath.get(normPath) ?? (
+        !hypothesisPathCategory.has(normPath)
+        && !fBase.matched
+        && finding.methodFamily !== 'write'
+        && !MUTATING_METHODS.has(finding.method)
+        && fStems.length > 0
+        && !fStems.every(stem => TELEMETRY_STEMS.has(stem))
+        && (fStems.every(stem => CONSOLIDATED_METADATA_STEMS.has(stem) || TELEMETRY_STEMS.has(stem))
+          || (fBase.category.startsWith('domain_') && CONSOLIDATED_METADATA_STEMS.has(fBase.category.slice('domain_'.length))))
+          ? CONSOLIDATED_METADATA_CATEGORY
+          : fBase.category
+      )
+      return mapped === category
+    }).length
     const crossFlows: CrossServiceSecretFlow[] = []
     for (const edge of secretEdges) {
       const tokenSet = new Set(CATEGORY_TOKENS.find(([name]) => name === category)?.[1] ?? [])
@@ -468,14 +675,17 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     )
     if (isTelemetryOnly) telemetryAssetIds.add(assetId)
     const hasWriteOrCrossEdge = mutationCount > 0 || explicitMutationCount > 0 || crossFlows.length > 0
-    const isReadOnlyMetadataCluster = !hasHypotheses && !hasWriteOrCrossEdge && categoryRoutes.length > 0 && categoryRoutes.every(isReadOnlyPublicMetadataRoute)
+    const isConsolidatedMetadataCluster = category === CONSOLIDATED_METADATA_CATEGORY && !hasHypotheses && !hasWriteOrCrossEdge
+    const isReadOnlyMetadataCluster = !hasHypotheses && !hasWriteOrCrossEdge && (
+      isConsolidatedMetadataCluster || (categoryRoutes.length > 0 && categoryRoutes.every(isReadOnlyPublicMetadataRoute))
+    )
     const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(category) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
     const maxHypPriority = matchedHypotheses.reduce((acc, h) => Math.max(acc, typeof h.priority === 'number' && Number.isFinite(h.priority) ? Math.min(100, Math.max(0, h.priority)) : 80), 0)
     const hypothesisBoost = hasHypotheses ? 10_000 + matchedHypotheses.length * 250 + maxHypPriority * 10 : 0
     const score = isTelemetryOnly
       ? 1
       : isReadOnlyMetadataCluster
-        ? 20 + categoryRoutes.length
+        ? 20 + Math.min(20, categoryRoutes.length)
         : hypothesisBoost
           + (hasWriteOrCrossEdge ? 2000 : 0)
           + (asymmetryCount > 0 ? (hasWriteOrCrossEdge ? 1000 : 500) : 0)
@@ -505,11 +715,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     : DEFAULT_MAX_ASSETS
   const sorted = assets.sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
   const nonTelemetry = sorted.filter(asset => !telemetryAssetIds.has(asset.assetId))
-  const selected = (nonTelemetry.length > 0 ? nonTelemetry : sorted.slice(0, 1)).slice(0, maxAssets)
-  if (unmappedHypotheses.length > 0 && selected.length > 0) {
-    const top = selected[0]!
-    const merged = [...(top.codeAuditHypotheses ?? []), ...unmappedHypotheses]
-    selected[0] = { ...top, codeAuditHypotheses: merged }
-  }
-  return selected
+  const pool = nonTelemetry.length > 0 ? nonTelemetry : sorted.slice(0, 1)
+  const selected = selectAssetsWithOriginCoverage(pool, maxAssets)
+  return distributeUnmappedHypotheses(selected, unmappedHypotheses)
 }
