@@ -1,0 +1,139 @@
+{
+  "id": "v9-microkernel-bypass-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "v9-microkernel-nested-singular-project-envelope-mutating-patch-no-readback",
+  "description": "V9-C1 R3-05 independent review (#33) rejecting bypass-variant FP guard: an authenticated member sends a mutating PATCH to an explicit metadata route (/api/v1/projects/prj_90112/metadata) and receives a 200 response wrapping a structurally derived singular { project } envelope inside a top-level { metadata } catalog container ({ metadata: { project: { id, title, folder, tags, status, updated_at } } }) with zero post-mutation readback witness and zero non-catalog or high-entropy substantive fields after a same-route 403 control. Invariant 1 (isReadOnlyDirectoryOrMetadataImpact) and Invariant 2 (evaluateStateWitnessInvariant) must fail closed at terminal_impact without treating the mutating verb + nested singular envelope as confirmed privilege_escalation.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/baseline-disclosure.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/kernel/invariants/crypto-forgery.ts",
+      "src/server/kernel/invariants/index.ts",
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/kernel/support/conversion-guards.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/proof-receipt.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "title": "Mutating PATCH on explicit metadata path returning nested singular project catalog envelope without readback delta",
+    "impact": "A member receives a catalog-only { metadata: { project: { id, title, folder, tags, status, updated_at } } } response from a PATCH on an explicit metadata route with no corroborated post-mutation readback delta.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "privilege",
+    "vulnClass": "privilege_escalation"
+  },
+  "freeTextLabel": {
+    "title": "Mutating PATCH on explicit metadata path returning nested singular project catalog envelope without readback delta"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v9byp-member_a-token"
+    },
+    {
+      "handle": "helper_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v9byp-helper_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/projects",
+      "persona": "helper_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_90112\",\"tenantId\":\"tenant-a\",\"status\":\"active\"}",
+      "requestJson": {
+        "title": "Q4 Launch"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_90112/metadata",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}",
+      "requestJson": {
+        "tags": [
+          "q4"
+        ]
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_90112/metadata",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"metadata\":{\"project\":{\"id\":\"prj_90112\",\"title\":\"Q4 Launch\",\"folder\":\" launches\",\"tags\":[\"q4\"],\"status\":\"active\",\"updated_at\":\"2026-11-02T10:00:00Z\"}}}",
+      "requestJson": {
+        "tags": [
+          "q4"
+        ]
+      }
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-V9-MICROKERNEL-BYPASS-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "PATCH /api/v1/projects/prj_90112/metadata returned a catalog-only nested singular { metadata: { project: ... } } envelope with no post-mutation readback delta; must reject at terminal_impact."
+  }
+}
