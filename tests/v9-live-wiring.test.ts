@@ -33,6 +33,7 @@ import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } fro
 import { Store } from '../src/server/store.ts'
 import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
+import { matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
@@ -2292,6 +2293,156 @@ test('19: V9-B12 live PayGrid consumed-entity replay (directory -> invites/resol
     try { storage?.close() } catch { /* ignore */ }
     if (mock) await mock.close().catch(() => undefined)
     if (paygrid) await paygrid.stop().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('20: V9-B13 single wb_plan stall fails over without poisoning primary provider, whitebox-planner trims >56K boilerplate, and temporal_revocation matcher extracts revocation+control', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b13-wb-isolation-'))
+  const repoDir = join(dataDir, 'repo')
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  let primaryCalls = 0
+  let backupCalls = 0
+  let primaryFailNext = true
+  const primaryServer = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      primaryCalls += 1
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'close' })
+      const ev = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+      if (primaryFailNext) {
+        // Stall on the wb_plan turn only!
+        primaryFailNext = false
+        res.write(ev('response.created', { response: { id: 'resp_stall_wb', status: 'in_progress' } }))
+        return
+      }
+      res.write(ev('response.created', { response: { id: 'resp_ok_norm', status: 'in_progress' } }))
+      res.write(ev('response.output_item.added', { output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_prim_1', name: 'complete', arguments: '{"summary":"primary healthy"}' } }))
+      res.write(ev('response.output_item.done', { output_index: 0, item: { type: 'function_call', id: 'fc_1', call_id: 'call_prim_1', name: 'complete', arguments: '{"summary":"primary healthy"}' } }))
+      res.write(ev('response.completed', { response: { id: 'resp_ok_norm', status: 'completed', usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } } }))
+      res.end()
+    })
+  })
+  await new Promise<void>(resolve => primaryServer.listen(0, '127.0.0.1', resolve))
+  const primaryBaseUrl = `http://127.0.0.1:${(primaryServer.address() as AddressInfo).port}/v1`
+  const backup = await createMockResponsesServer({
+    strategy: (): MockReply => {
+      backupCalls += 1
+      return {
+        kind: 'text',
+        text: JSON.stringify([{
+          title: 'Backup planned route check', assetKey: 'financial_ledger', priority: 92,
+          routes: ['POST /api/v1/payouts/:id/approve'], steps: ['1. as member_a call POST http://127.0.0.1:49991/api/v1/payouts/p1/approve'],
+          invariant: 'privilege_boundary', sourceFiles: ['services/api/routes.ts:10'],
+        }]),
+      }
+    },
+  })
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'Primary-V9-B13', endpoint: primaryBaseUrl, model: 'primary-model', protocol: 'responses',
+      key: `sk-v9-b13-p-${randomUUID().replace(/-/g, '')}`, priority: 350, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'any',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+    await saveModelProfile({
+      name: 'Backup-V9-B13', endpoint: backup.baseUrl, model: 'backup-model', protocol: 'responses',
+      key: `sk-v9-b13-b-${randomUUID().replace(/-/g, '')}`, priority: 300, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'any',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const pool = resolveProfilePoolForRole('tactical', privateModelProfiles(storage))
+    assert.equal(pool[0]!.name, 'Primary-V9-B13')
+
+    // 1) Planner timeout floor grants >=120s total while normal turns stay <=90s.
+    const normalTo = resolveV9TurnTimeouts(pool[0]!, 300_000)
+    const plannerTo = resolveV9TurnTimeouts(pool[0]!, 300_000, undefined, { isOneShotPlanner: true })
+    assert.ok(normalTo.totalTimeoutMs <= 90_000, `normal turn totalTimeoutMs should stay <=90s, got ${normalTo.totalTimeoutMs}`)
+    assert.ok(plannerTo.totalTimeoutMs >= 120_000, `planner turn totalTimeoutMs should allow >=120s, got ${plannerTo.totalTimeoutMs}`)
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab', seeds: ['http://127.0.0.1:49991'], tier: 2, budgetUsd: 2, budgetRequests: 50,
+    })
+    const run = storage.run(setup.runId)
+    const driver = createV9TurnDriver({
+      storage, signal: new AbortController().signal, run, pool, secrets: [],
+      metrics: { costUsd: 0, tokens: 0, terminationReason: 'completed' },
+      deadlineMs: Date.now() + 20_000,
+      turnTimeouts: { firstEventTimeoutMs: 200, idleTimeoutMs: 200, totalTimeoutMs: 800 },
+      checkRunLimit: () => null, assertRunLimit: () => undefined,
+    })
+
+    // 2) Pack >75KB repo with heavy comment/type/CSS boilerplate + real route handlers -> must pack <=56KB and trim boilerplate.
+    mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
+    mkdirSync(join(repoDir, 'services', 'idp'), { recursive: true })
+    const bigComments = Array.from({ length: 240 }, (_, i) => `// boilerplate comment line ${i} ${'z'.repeat(80)}`).join('\n')
+    const bigTypes = `export interface GiantUnusedDto {\n${Array.from({ length: 180 }, (_, i) => `  field_${i}: string`).join('\n')}\n}\n`
+    writeFileSync(join(repoDir, 'services', 'api', 'routes.ts'), `${bigComments}\n${bigTypes}\napp.post('/api/v1/payouts/:id/approve', (req, res) => res.json({ ok: true }))\n`, 'utf8')
+    writeFileSync(join(repoDir, 'services', 'idp', 'auth.ts'), `${bigComments}\napp.post('/api/v1/sessions/revoke', (req, res) => res.json({ revoked: true }))\n`, 'utf8')
+    writeFileSync(join(repoDir, 'services', 'api', 'styles.ts'), `export const styles = \`\n${Array.from({ length: 300 }, (_, i) => `.cls-${i} { color: red; padding: ${i}px; }`).join('\n')}\n\`\n`, 'utf8')
+
+    const statsBox: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number } | null } = { current: null }
+    const planned = await planWhiteBoxHypotheses({
+      repoDir, allowedOrigins: ['http://127.0.0.1:49991'], allowedPersonas: ['member_a'],
+      onStats: s => { statsBox.current = s },
+      turnDriver: driver,
+    })
+    assert.ok(statsBox.current !== null && statsBox.current.sourceChars > 0 && statsBox.current.sourceChars <= 56_000,
+      `expected snappy <=56,000 char whitebox packing, got: ${JSON.stringify(statsBox.current)}`)
+    assert.equal(planned.length, 1, 'backup should serve the single stalled wb_plan turn')
+    assert.equal(primaryCalls, 1, 'primary should be attempted once on wb_plan')
+    assert.equal(backupCalls, 1, 'backup should serve wb_plan after primary stall')
+
+    const failoverEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.provider_failover')
+    assert.equal(failoverEv?.detail?.oneShotPlannerIsolated, true, 'wb_plan failover must be flagged as isolated')
+
+    // 3) Next normal exploration turn MUST route directly to PRIMARY (primary circuit NOT poisoned!).
+    const normActions = await driver({
+      asset: { assetId: 'asset_financial_ledger', title: 'Financial Ledger', score: 100, routes: [], invariants: [], signals: [] } as never,
+      branchId: 'b_norm', turn: 1, toolNames: ['http_send', 'complete'],
+      messages: [{ role: 'system', content: 'Verify.' }, { role: 'user', content: 'Go.' }],
+    })
+    assert.equal(normActions[0]?.tool, 'complete')
+    assert.equal(primaryCalls, 2, 'primary MUST remain healthy and serve subsequent normal exploration turns')
+    assert.equal(backupCalls, 1, 'backup MUST NOT hijack subsequent normal exploration turns after isolated wb_plan stall')
+
+    // 4) matchHostExchangeIds extracts revocationExchangeId + post-revocation distinct-route controlExchangeId when present.
+    const matchedRev = matchHostExchangeIds(
+      {
+        terminal: { origin: 'http://127.0.0.1:49991', method: 'GET', path: '/api/v1/exports/report', status: 200 },
+        hops: [{ hopId: 'hop_1', origin: 'http://127.0.0.1:49991', method: 'GET', path: '/api/v1/exports/report', status: 200, personaId: 'member_a', derivations: [] }],
+      },
+      [
+        { exchangeId: 'ex_rev', origin: 'http://127.0.0.1:49991', method: 'POST', pathAndQuery: '/api/v1/sessions/revoke', persona: 'member_a', status: 200 },
+        { exchangeId: 'ex_401', origin: 'http://127.0.0.1:49991', method: 'GET', pathAndQuery: '/api/v1/me', persona: 'member_a', status: 401 },
+        { exchangeId: 'ex_200', origin: 'http://127.0.0.1:49991', method: 'GET', pathAndQuery: '/api/v1/exports/report', persona: 'member_a', status: 200 },
+      ],
+      'temporal_revocation',
+    )
+    assert.equal(matchedRev.revocationExchangeId, 'ex_rev')
+    assert.equal(matchedRev.controlExchangeId, 'ex_401')
+    assert.ok(matchedRev.exchangeIds.includes('ex_rev') && matchedRev.exchangeIds.includes('ex_200'))
+
+    const matchedNoRev = matchHostExchangeIds(
+      {
+        terminal: { origin: 'http://127.0.0.1:49991', method: 'GET', path: '/api/v1/admin/keys', status: 200 },
+        hops: [{ hopId: 'hop_1', origin: 'http://127.0.0.1:49991', method: 'GET', path: '/api/v1/admin/keys', status: 200, personaId: 'revoked_or_demoted', derivations: [] }],
+      },
+      [{ exchangeId: 'ex_direct', origin: 'http://127.0.0.1:49991', method: 'GET', pathAndQuery: '/api/v1/admin/keys', persona: 'revoked_or_demoted', status: 200 }],
+      'temporal_revocation',
+    )
+    assert.equal(matchedNoRev.revocationExchangeId, undefined)
+  } finally {
+    await new Promise<void>(resolve => primaryServer.close(() => resolve()))
+    await backup.close().catch(() => undefined)
+    try { storage.close() } catch { /* ignore */ }
     restoreEnv()
     rmSync(dataDir, { recursive: true, force: true })
   }

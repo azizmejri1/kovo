@@ -408,8 +408,11 @@ function createV9KernelVerifier(
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
     const actorMeta = personaMetadata.find(p => p.handle === actorHandle)
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
-    const vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant)
+    let vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant)
     const matched = matchHostExchangeIds(draft, recordedExchanges, vulnClass)
+    if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) {
+      vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
+    }
     let scriptReason: string | undefined, floorReason: string | undefined
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
@@ -445,7 +448,7 @@ function createV9KernelVerifier(
         submission: {
           title: `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`,
           reproNotes: `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`,
-          vulnClass, ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : {}),
+          vulnClass, ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : vulnClass === 'temporal_revocation' ? { oracleFamily: 'temporal_revocation' } : {}),
           exchangeIds: matched.exchangeIds, ...(attackerPersona ? { attackerPersona } : {}),
           ...(matched.terminalExchangeId ? { terminalExchangeId: matched.terminalExchangeId } : {}), ...(matched.controlExchangeId ? { controlExchangeId: matched.controlExchangeId } : {}),
           ...(readbackExchangeId ? { readbackExchangeId } : {}),

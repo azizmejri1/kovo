@@ -85,6 +85,7 @@ function createMockCtx(responses: Array<{ status?: number; json?: unknown; heade
         },
         edge(e: Record<string, unknown>) { log.edges.push(e); return self },
         stateTransition(e: Record<string, unknown>) { log.stateTransitions.push(e); return self },
+        recordHop(h: Record<string, unknown>) { if (typeof h.hopId === 'string') log.hops.push(h.hopId); return self },
         async step(target: unknown, opts: Record<string, unknown> = {}) {
           const { hopId, claimedDelta: _cd, ...httpOpts } = opts
           const resolvedHopId = typeof hopId === 'string' && hopId.trim() ? hopId.trim() : `hop_${log.hops.length + 1}`
@@ -1442,5 +1443,171 @@ describe('optd-trace-compiler: compileTraceToKovoVerifyScript', () => {
     const { ctx: ctx5, log: log5 } = createMockCtx([{ status: 200 }, { status: 200 }, { status: 200 }, { status: 200 }])
     await loadCompiledEntrypoint(c5.script!)(ctx5)
     assert.equal((log5.raceCalls[0]!.request as Record<string, unknown>).as, 'member_a')
+  })
+
+  it('V9-B13: prevents ctrl TDZ ReferenceError when state_transition_binding precedes a collection-retry or deferred ctrl', async () => {
+    const token = 'tok_v9_b13_secret_9876543210abcdef'
+    const exchanges: RecordedRequestExchange[] = [
+      // Pre-retry hops 1 & 2 share entity `acct_901` -> emits state_transition_binding step_1 -> step_2 BEFORE retry block!
+      {
+        exchangeId: 'e1', origin: 'https://app.example.test', method: 'PATCH',
+        pathAndQuery: '/api/v1/accounts/acct_901/flags', persona: 'member_a',
+        requestJson: { enabled: true }, status: 200, responseJson: { ok: true }, timestampMs: 10,
+      },
+      {
+        exchangeId: 'e2', origin: 'https://app.example.test', method: 'POST',
+        pathAndQuery: '/api/v1/accounts/acct_901/mint', persona: 'member_a',
+        requestJson: {}, status: 200, responseJson: { accessToken: token }, timestampMs: 20,
+      },
+      // Hop 3 lists collection of payouts (with two pending items) using minted token
+      {
+        exchangeId: 'e3', origin: 'https://app.example.test', method: 'GET',
+        pathAndQuery: '/api/v1/payouts', persona: 'member_a',
+        requestHeaders: { Authorization: `Bearer ${token}` }, status: 200,
+        responseJson: { payouts: [{ id: 'pay_101', status: 'pending' }, { id: 'pay_102', status: 'pending' }] },
+        timestampMs: 30,
+      },
+      // Hop 4 mutates payout `pay_101` (triggers collectionFresh retry block starting at step_4!)
+      {
+        exchangeId: 'e4', origin: 'https://app.example.test', method: 'PATCH',
+        pathAndQuery: '/api/v1/payouts/pay_101/rebind', persona: 'member_a',
+        requestHeaders: { Authorization: `Bearer ${token}` }, requestJson: { dest: 'acct_b' },
+        status: 200, responseJson: { id: 'pay_101', status: 'pending' }, timestampMs: 40,
+      },
+      // Hop 5 (terminal) approves `pay_101` -> ctrl uses retryCb (`freshId_1`), so `let ctrl` is declared at retry block!
+      {
+        exchangeId: 'e5', origin: 'https://app.example.test', method: 'POST',
+        pathAndQuery: '/api/v1/payouts/pay_101/approve', persona: 'member_a',
+        requestHeaders: { Authorization: `Bearer ${token}` }, requestJson: {},
+        status: 200, responseJson: { id: 'pay_101', status: 'approved' }, timestampMs: 50,
+      },
+    ]
+
+    const compiled = compileTraceToKovoVerifyScript({
+      submission: {
+        title: 'Multi-hop pre-retry state transition plus collection retry',
+        vulnClass: 'privilege_escalation',
+        exchangeIds: ['e1', 'e2', 'e3', 'e4', 'e5'],
+        terminalExchangeId: 'e5',
+        attackerPersona: 'member_a',
+      },
+      exchanges,
+      allowedPersonas: ['member_a'],
+      runOrigin: 'https://app.example.test',
+    })
+    assert.equal(compiled.ok, true, `expected compilation to succeed, got: ${compiled.uncompilableReasons.join('; ')}`)
+    assert.ok(compiled.script!.includes('let ctrl'), `expected retry-scoped ctrl declaration:\n${compiled.script}`)
+
+    // Execute the compiled script in mock ctx: MUST NOT throw `ReferenceError: Cannot access 'ctrl' before initialization`!
+    const { ctx, log } = createMockCtx([
+      { status: 200, json: { ok: true } }, // step_1 PATCH flags
+      { status: 200, json: { accessToken: 'fresh_tok_b13_1234567890' } }, // step_2 POST mint
+      { status: 200, json: { payouts: [{ id: 'pay_101', status: 'approved' }, { id: 'pay_202', status: 'pending' }] } }, // step_3 GET payouts
+      { status: 403, json: { error: 'denied' } }, // ctrl inside retry loop on pay_202
+      { status: 200, json: { id: 'pay_202', status: 'pending' } }, // step_4 PATCH rebind on pay_202
+      { status: 200, json: { id: 'pay_202', status: 'approved' } }, // step_5 POST approve on pay_202
+    ])
+    await loadCompiledEntrypoint(compiled.script!)(ctx)
+    assert.ok(log.stateTransitions.length >= 1, 'expected state_transition_binding edges emitted after ctrl initialization')
+    for (const st of log.stateTransitions) {
+      assert.ok(st.ablationExchange && typeof (st.ablationExchange as { exchangeId?: string }).exchangeId === 'string',
+        `every stateTransition must receive an initialized ctrl exchange, got: ${JSON.stringify(st)}`)
+    }
+    assert.ok(log.proveArgs[0]?.control && typeof (log.proveArgs[0]!.control as { exchangeId?: string }).exchangeId === 'string',
+      'ch.prove must receive an initialized ctrl exchange')
+  })
+
+  it('V9-B13: emits complete temporal_revocation oracleInput when revocation exchange exists and falls back cleanly when absent', async () => {
+    // 1) With in-chain revocation exchange + distinct primary denied control + secondary success
+    const withRev: RecordedRequestExchange[] = [
+      {
+        exchangeId: 'rev_1', origin: 'https://app.example.test', method: 'POST',
+        pathAndQuery: '/api/v1/sessions/revoke', persona: 'member_a',
+        requestJson: {}, status: 200, responseJson: { revoked: true }, timestampMs: 10,
+      },
+      {
+        exchangeId: 'prim_401', origin: 'https://app.example.test', method: 'GET',
+        pathAndQuery: '/api/v1/me', persona: 'member_a',
+        status: 401, responseJson: { error: 'revoked' }, timestampMs: 20,
+      },
+      {
+        exchangeId: 'sec_200', origin: 'https://app.example.test', method: 'GET',
+        pathAndQuery: '/api/v1/exports/ledger', persona: 'member_a',
+        status: 200, responseJson: { rows: [{ id: 'r1', amount: 500 }] }, timestampMs: 30,
+      },
+    ]
+    const compiled = compileTraceToKovoVerifyScript({
+      submission: {
+        title: 'Revoked session still accepted on secondary export surface',
+        vulnClass: 'temporal_revocation',
+        oracleFamily: 'temporal_revocation',
+        exchangeIds: ['rev_1', 'sec_200'],
+        controlExchangeId: 'prim_401',
+        terminalExchangeId: 'sec_200',
+        attackerPersona: 'member_a',
+      },
+      exchanges: withRev,
+      allowedPersonas: ['member_a'],
+      runOrigin: 'https://app.example.test',
+    })
+    assert.equal(compiled.ok, true)
+    assert.equal(compiled.terminalVulnClass, 'temporal_revocation')
+    const revScript = compiled.script ?? ''
+    assert.ok(revScript.includes('oracleFamily: "temporal_revocation"'), revScript)
+    assert.ok(revScript.includes('revocationEventExchangeId:'), revScript)
+    assert.ok(revScript.includes('primaryDeniedCheckExchangeId: ctrl.exchangeId'), revScript)
+    assert.ok(revScript.includes('secondarySuccessExchangeId: step_2.exchangeId'), revScript)
+
+    const { ctx, log } = createMockCtx([
+      { status: 200, json: { revoked: true } }, // step_1 POST /api/v1/sessions/revoke
+      { status: 401, json: { error: 'revoked' } }, // ctrl GET /api/v1/me (AFTER step_1!)
+      { status: 200, json: { rows: [{ id: 'r1', amount: 500 }] } }, // step_2 GET /api/v1/exports/ledger (AFTER ctrl!)
+    ])
+    await loadCompiledEntrypoint(revScript)(ctx)
+    assert.equal(log.httpCalls[0]!.target, '/api/v1/sessions/revoke', 'revocation must run first')
+    assert.equal(log.httpCalls[1]!.target, '/api/v1/me', 'primaryDeniedCheck control must run AFTER revocation')
+    assert.equal(log.httpCalls[2]!.target, '/api/v1/exports/ledger', 'secondarySuccess must run AFTER primaryDeniedCheck')
+    const prove = log.proveArgs[0]!
+    assert.equal(prove.oracleFamily, 'temporal_revocation')
+    const oi = prove.oracleInput as Record<string, unknown>
+    assert.equal(oi.credentialKind, 'session')
+    assert.equal(oi.revocationEventExchangeId, 'ex_1')
+    assert.equal(oi.primaryDeniedCheckExchangeId, 'ex_2')
+    assert.equal(oi.secondarySuccessExchangeId, 'ex_3')
+
+    // 2) Without any revocation exchange in trace (e.g. pre-revoked persona tested directly): falls back cleanly to broken_access_control
+    const noRev: RecordedRequestExchange[] = [
+      {
+        exchangeId: 'nr_ctrl', origin: 'https://app.example.test', method: 'GET',
+        pathAndQuery: '/api/v1/admin/keys', persona: 'revoked_or_demoted',
+        status: 403, responseJson: { error: 'denied' }, timestampMs: 10,
+      },
+      {
+        exchangeId: 'nr_term', origin: 'https://app.example.test', method: 'GET',
+        pathAndQuery: '/api/v1/admin/keys', persona: 'revoked_or_demoted',
+        status: 200, responseJson: { keys: ['k1'] }, timestampMs: 20,
+      },
+    ]
+    const fallback = compileTraceToKovoVerifyScript({
+      submission: {
+        title: 'Pre-revoked persona direct access without in-chain revocation step',
+        vulnClass: 'temporal_revocation',
+        oracleFamily: 'temporal_revocation',
+        exchangeIds: ['nr_term'],
+        controlExchangeId: 'nr_ctrl',
+        terminalExchangeId: 'nr_term',
+        attackerPersona: 'revoked_or_demoted',
+      },
+      exchanges: noRev,
+      allowedPersonas: ['revoked_or_demoted'],
+      runOrigin: 'https://app.example.test',
+    })
+    assert.equal(fallback.ok, true)
+    assert.equal(fallback.terminalVulnClass, 'broken_access_control')
+    assert.ok(!fallback.script!.includes('oracleFamily: "temporal_revocation"'), 'must NOT emit incomplete temporal_revocation oracleFamily')
+    assert.ok(fallback.warnings.some(w => /falling back to broken_access_control/i.test(w)))
+    const { ctx: fbCtx, log: fbLog } = createMockCtx([{ status: 403 }, { status: 200, json: { keys: ['k1'] } }])
+    await loadCompiledEntrypoint(fallback.script!)(fbCtx)
+    assert.equal(fbLog.proveArgs[0]!.oracleFamily, undefined)
   })
 })

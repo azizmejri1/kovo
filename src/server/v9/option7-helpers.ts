@@ -576,117 +576,100 @@ const hasFiniteNum = (node: unknown, d = 0): boolean => {
   if (d > 2 || !node || typeof node !== 'object') return false
   return (Array.isArray(node) ? node.slice(0, 8) : Object.values(node as Record<string, unknown>)).some(v => hasFiniteNum(v, d + 1))
 }
-const STATE_SNAPSHOT_SEGMENTS: ReadonlySet<string> = new Set(['balance', 'balances', 'ledger', 'wallet', 'wallets', 'credits', 'account', 'accounts'])
+const STATE_SNAPSHOT_SEGMENTS: ReadonlySet<string> = new Set('balance balances ledger wallet wallets credits account accounts'.split(' '))
+const REVOCATION_ACTION_SEGMENTS: ReadonlySet<string> = new Set('revoke revocation revoked logout log_out log-out signout sign_out sign-out logoff invalidate terminate deactivate disable suspend demote downgrade expire'.split(' '))
+const REVOCATION_CRED_SEGMENTS: ReadonlySet<string> = new Set('session sessions token tokens api_key api_keys api-key api-keys apikey apikeys keys pat pats credential credentials grant grants membership memberships members invite invites invitation invitations refresh_token refresh_tokens refresh-token refresh-tokens role roles'.split(' '))
+
+export function isRevocationExchange(ex: Pick<DerivedScriptRecordedExchange, 'method' | 'pathAndQuery' | 'status'>): boolean {
+  const method = (ex.method || 'GET').toUpperCase()
+  if (!MUTATING_METHODS.has(method) || ex.status < 200 || ex.status >= 300) return false
+  const segs = (ex.pathAndQuery.split('?')[0] ?? '/').toLowerCase().split('/').filter(Boolean)
+  return segs.some(s => REVOCATION_ACTION_SEGMENTS.has(s)) || (method === 'DELETE' && segs.slice(-3).some(s => REVOCATION_CRED_SEGMENTS.has(s)))
+}
 
 export function matchHostExchangeIds(
   draft: Pick<DerivedScriptDraftView, 'terminal' | 'hops' | 'control'>,
   recorded: readonly DerivedScriptRecordedExchange[],
   vulnClass?: string,
-): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string } {
+): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string; revocationExchangeId?: string } {
   const used = new Set<string>()
   const pick = (origin: string, method: string, path: string, status?: number, maxIdx = recorded.length - 1, preferredPersona?: string): string | undefined => {
-    const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0]
-    const pref = (preferredPersona ?? '').trim().toLowerCase()
+    const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0], pref = (preferredPersona ?? '').trim().toLowerCase()
     const matches = (ex: DerivedScriptRecordedExchange): boolean =>
       !used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && ex.pathAndQuery.split('?')[0] === p && (status === undefined || ex.status === status)
     if (pref && pref !== 'anon' && pref !== 'anonymous') {
       for (let i = Math.min(maxIdx, recorded.length - 1); i >= 0; i -= 1) {
         const ex = recorded[i]!
-        if (matches(ex) && (!ex.persona || sameAccountOrAnon(ex.persona, pref))) {
-          used.add(ex.exchangeId); return ex.exchangeId
-        }
+        if (matches(ex) && (!ex.persona || sameAccountOrAnon(ex.persona, pref))) { used.add(ex.exchangeId); return ex.exchangeId }
       }
     }
     for (let i = Math.min(maxIdx, recorded.length - 1); i >= 0; i -= 1) {
       const ex = recorded[i]!
-      if (matches(ex)) {
-        used.add(ex.exchangeId); return ex.exchangeId
-      }
+      if (matches(ex)) { used.add(ex.exchangeId); return ex.exchangeId }
     }
     return undefined
   }
   let terminalExchangeId = pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
   let termIdx = terminalExchangeId ? recorded.findIndex(ex => ex.exchangeId === terminalExchangeId) : recorded.length - 1
-  let termEx = termIdx >= 0 ? recorded[termIdx] : undefined
-  let readbackExchangeId: string | undefined
+  let termEx = termIdx >= 0 ? recorded[termIdx] : undefined, readbackExchangeId: string | undefined
 
-  // If `economic_conservation` targets a GET balance/ledger readback immediately after a race_burst,
-  // pivot terminalExchangeId to that race_burst and use the GET exchange as readbackExchangeId.
+  // Pivot `economic_conservation` GET readback after a race_burst to that race_burst + readbackExchangeId.
   if (vulnClass === 'economic_conservation' && termEx && termEx.method.toUpperCase() === 'GET' && termIdx > 0) {
     let lastMutIdx = -1
     for (let i = termIdx - 1; i >= 0; i -= 1) {
       const cand = recorded[i]!
       if (cand.method.toUpperCase() === 'GET') continue
-      if (MUTATING_METHODS.has(cand.method.toUpperCase()) && cand.status >= 200 && cand.status < 300 && sameAccountOrAnon(cand.persona, termEx.persona)) {
-        lastMutIdx = i
-      }
+      if (MUTATING_METHODS.has(cand.method.toUpperCase()) && cand.status >= 200 && cand.status < 300 && sameAccountOrAnon(cand.persona, termEx.persona)) lastMutIdx = i
       break
     }
     if (lastMutIdx >= 0) {
       const raceRep = recorded[lastMutIdx]!
-      const raceSibs = recorded.slice(0, termIdx).filter(ex => ex.origin.toLowerCase() === raceRep.origin.toLowerCase()
-        && ex.method.toUpperCase() === raceRep.method.toUpperCase() && ex.pathAndQuery === raceRep.pathAndQuery
-        && sameAccountOrAnon(ex.persona, raceRep.persona))
-      if (raceSibs.length >= 2) {
-        readbackExchangeId = termEx.exchangeId
-        terminalExchangeId = raceRep.exchangeId
-        termIdx = lastMutIdx
-        termEx = raceRep
-        used.add(raceRep.exchangeId)
-      }
+      const raceSibs = recorded.slice(0, termIdx).filter(ex => ex.origin.toLowerCase() === raceRep.origin.toLowerCase() && ex.method.toUpperCase() === raceRep.method.toUpperCase() && ex.pathAndQuery === raceRep.pathAndQuery && sameAccountOrAnon(ex.persona, raceRep.persona))
+      if (raceSibs.length >= 2) { readbackExchangeId = termEx.exchangeId; terminalExchangeId = raceRep.exchangeId; termIdx = lastMutIdx; termEx = raceRep; used.add(raceRep.exchangeId) }
     }
   }
-
   const matchedHops: string[] = []
   for (let i = 0; i < draft.hops.length; i += 1) {
     const hop = draft.hops[i]!
     const id = i === draft.hops.length - 1 && terminalExchangeId && hop.method.toUpperCase() === termEx?.method.toUpperCase()
-      ? terminalExchangeId
-      : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1, hop.personaId)
+      ? terminalExchangeId : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1, hop.personaId)
     if (id && id !== readbackExchangeId && !matchedHops.includes(id)) matchedHops.push(id)
   }
   if (terminalExchangeId && !matchedHops.includes(terminalExchangeId)) matchedHops.push(terminalExchangeId)
-
   if (vulnClass === 'economic_conservation' && termEx && MUTATING_METHODS.has(termEx.method.toUpperCase())) {
-    const siblings = recorded.filter(ex => ex.exchangeId !== termEx.exchangeId && ex.origin.toLowerCase() === termEx.origin.toLowerCase()
-      && ex.method.toUpperCase() === termEx.method.toUpperCase() && ex.pathAndQuery === termEx.pathAndQuery && sameAccountOrAnon(ex.persona, termEx.persona)).slice(-9)
+    const siblings = recorded.filter(ex => ex.exchangeId !== termEx.exchangeId && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.method.toUpperCase() === termEx.method.toUpperCase() && ex.pathAndQuery === termEx.pathAndQuery && sameAccountOrAnon(ex.persona, termEx.persona)).slice(-9)
     for (const s of siblings) if (!matchedHops.includes(s.exchangeId)) matchedHops.push(s.exchangeId)
+  }
+  let revocationExchangeId: string | undefined
+  if (vulnClass === 'temporal_revocation' && termEx && termIdx > 0) {
+    const prior = recorded.slice(0, termIdx)
+    const revEx = [...prior].reverse().find(c => isRevocationExchange(c) && sameAccountOrAnon(c.persona, termEx.persona)) ?? [...prior].reverse().find(c => isRevocationExchange(c))
+    if (revEx) { revocationExchangeId = revEx.exchangeId; if (!matchedHops.includes(revocationExchangeId)) matchedHops.unshift(revocationExchangeId) }
   }
   let controlExchangeId = draft.control?.source === 'observed'
     ? pick(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
     : (pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 403) ?? pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 401))
-  if (!controlExchangeId && vulnClass === 'temporal_revocation' && termEx) {
-    const denied = recorded.find(ex => (ex.status === 401 || ex.status === 403) && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.persona === termEx.persona)
-    if (denied) controlExchangeId = denied.exchangeId
+  if (vulnClass === 'temporal_revocation' && termEx) {
+    const revIdx = revocationExchangeId ? recorded.findIndex(ex => ex.exchangeId === revocationExchangeId) : -1
+    const afterRev = revIdx >= 0 ? recorded.slice(revIdx + 1) : recorded, termPath = termEx.pathAndQuery.split('?')[0]
+    const isDenied = (ex: DerivedScriptRecordedExchange) => (ex.status === 401 || ex.status === 403) && sameAccountOrAnon(ex.persona, termEx.persona)
+    const picked = afterRev.find(ex => isDenied(ex) && (ex.origin.toLowerCase() !== termEx.origin.toLowerCase() || ex.pathAndQuery.split('?')[0] !== termPath)) ?? afterRev.find(isDenied)
+    if (picked && (revIdx >= 0 || !controlExchangeId)) controlExchangeId = picked.exchangeId
   }
   if (vulnClass === 'economic_conservation' && termEx && !readbackExchangeId) {
-    const obsRb = draft.terminal.readbacks?.postMutation?.source === 'observed'
-      ? draft.terminal.readbacks.postMutation.request
-      : (draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation.request : undefined)
-    if (obsRb) {
-      readbackExchangeId = pick(obsRb.origin, obsRb.method, obsRb.path, 200)
-    }
+    const obsRb = draft.terminal.readbacks?.postMutation?.source === 'observed' ? draft.terminal.readbacks.postMutation.request : (draft.terminal.readbacks?.preMutation?.source === 'observed' ? draft.terminal.readbacks.preMutation.request : undefined)
+    if (obsRb) readbackExchangeId = pick(obsRb.origin, obsRb.method, obsRb.path, 200)
     if (!readbackExchangeId) {
-      const rbCands = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300
-        && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
+      readbackExchangeId = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300 && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
         .map(ex => {
           const json = ex.responseJson ?? (() => { try { return ex.responseBody ? JSON.parse(ex.responseBody) : null } catch { return null } })()
           const segs = ex.pathAndQuery.split('?')[0]!.toLowerCase().split('/').filter(Boolean)
-          const snap = segs.some(s => STATE_SNAPSHOT_SEGMENTS.has(s)), num = hasFiniteNum(json), singleObj = Boolean(json && typeof json === 'object' && !Array.isArray(json))
-          const score = (snap ? 6 : 0) + (num ? 3 : 0) + (singleObj ? 2 : 0) + (segs[1] && termEx.pathAndQuery.toLowerCase().includes(`/${segs[1]}`) ? 1 : 0)
-          return { id: ex.exchangeId, score }
-        }).filter(c => c.score >= 3).sort((a, b) => b.score - a.score)
-      readbackExchangeId = rbCands[0]?.id
+          return { id: ex.exchangeId, score: (segs.some(s => STATE_SNAPSHOT_SEGMENTS.has(s)) ? 6 : 0) + (hasFiniteNum(json) ? 3 : 0) + (json && typeof json === 'object' && !Array.isArray(json) ? 2 : 0) + (segs[1] && termEx.pathAndQuery.toLowerCase().includes(`/${segs[1]}`) ? 1 : 0) }
+        }).filter(c => c.score >= 3).sort((a, b) => b.score - a.score)[0]?.id
     }
   }
-  const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded)
-    .filter(ex => ex.status >= 200 && ex.status < 300 && ex.exchangeId !== readbackExchangeId && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
-  return {
-    exchangeIds: matchedHops.length >= 2 ? matchedHops : allOk,
-    ...(terminalExchangeId ? { terminalExchangeId } : {}),
-    ...(controlExchangeId ? { controlExchangeId } : {}),
-    ...(readbackExchangeId ? { readbackExchangeId } : {}),
-  }
+  const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded).filter(ex => ex.status >= 200 && ex.status < 300 && ex.exchangeId !== readbackExchangeId && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
+  return { exchangeIds: matchedHops.length >= 2 ? matchedHops : allOk, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(controlExchangeId ? { controlExchangeId } : {}), ...(readbackExchangeId ? { readbackExchangeId } : {}), ...(revocationExchangeId ? { revocationExchangeId } : {}) }
 }
 
 export interface DerivedScriptRecordedExchange {

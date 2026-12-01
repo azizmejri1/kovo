@@ -101,6 +101,32 @@ export const TERMINAL_ENTITY_STATUSES = ['approved', 'completed', 'finalized', '
 const COLLECTION_ID_KEY_RE = /^(?:id|.*_id|.*Id|uuid|slug|ref|handle|code)$/i
 const TENANT_CONTAINER_SEGS = new Set(['orgs', 'organizations', 'tenants', 'workspaces'])
 const LIFECYCLE_ACTION_SEGS = new Set('approve rebind cancel delete archive suspend activate disable enable close reset verify confirm finalize settle submit publish deploy release revoke rotate accept reject complete redeem claim capture refund void execute update patch transfer withdraw'.split(' '))
+const REVOCATION_ACTION_SEG_RE = /^(?:revoke|revocation|revoked|logout|log_out|log-out|signout|sign_out|sign-out|logoff|invalidate|terminate|deactivate|disable|suspend|demote|downgrade|expire)$/i
+const REVOCATION_CRED_SEG_RE = /^(?:sessions?|tokens?|api[_-]?keys?|keys|pats?|credentials?|grants?|memberships?|members|invites?|invitations?|refresh[_-]?tokens?|roles?)$/i
+
+function isRevocationShapedExchange(ex: RecordedRequestExchange): boolean {
+  const method = (ex.method || 'GET').toUpperCase()
+  if (READ_ONLY_METHODS.has(method) || ex.status < 200 || ex.status >= 300) return false
+  const segs = cleanControlPath(ex.pathAndQuery || '/').toLowerCase().split('/').filter(Boolean)
+  return segs.some(s => REVOCATION_ACTION_SEG_RE.test(s)) || (method === 'DELETE' && segs.slice(-3).some(s => REVOCATION_CRED_SEG_RE.test(s)))
+}
+
+function inferTemporalCredentialKind(
+  revEx: RecordedRequestExchange,
+  termEx: RecordedRequestExchange,
+): 'token' | 'session' | 'role' | 'invite' | 'pat' | 'async_job' | 'webhook_callback' {
+  const combined = `${cleanControlPath(revEx.pathAndQuery || '/')} ${cleanControlPath(termEx.pathAndQuery || '/')}`.toLowerCase()
+  if (/(?:^|\/)(?:invites?|invitations?)(?:\/|$)/.test(combined)) return 'invite'
+  if (/(?:^|\/)(?:pats?|api[_-]?keys?)(?:\/|$)/.test(combined)) return 'pat'
+  if (/(?:^|\/)(?:roles?|memberships?|members?|demote|downgrade)(?:\/|$)/.test(combined)) return 'role'
+  if (/(?:^|\/)(?:webhooks?|callbacks?)(?:\/|$)/.test(combined)) return 'webhook_callback'
+  if (/(?:^|\/)(?:jobs?|tasks?|async)(?:\/|$)/.test(combined)) return 'async_job'
+  if (/(?:^|\/)(?:sessions?|logout|log[_-]out|signout|sign[_-]out|logoff)(?:\/|$)/.test(combined)) return 'session'
+  const hasCookie = Object.keys(termEx.requestHeaders ?? {}).some(k => k.toLowerCase() === 'cookie')
+  const hasAuth = Object.keys(termEx.requestHeaders ?? {}).some(k => k.toLowerCase() === 'authorization')
+  if (hasCookie && !hasAuth) return 'session'
+  return 'token'
+}
 
 /** Locate a JSON array of objects containing an item whose ID field equals `origId` (depth <= 3, zero prose regexes). */
 export function findCollectionArrayMatch(json: unknown, origId: string): CollectionArrayMatch | null {
@@ -785,7 +811,7 @@ function computeReachableToTerminal(edges: readonly CompiledEdge[], terminalIdx:
   }
   return reachable
 }
-function linkMutatingStateTransitions(st: BindingState, terminalIdx: number, allowGetCachePrime = false): void {
+function linkMutatingStateTransitions(st: BindingState, terminalIdx: number, allowGetCachePrime = false, allowRevocationLink = false): void {
   const entByStep = st.plans.map(p => extractRequestEntities(p.exchange, st.blocked))
   let reachable = computeReachableToTerminal(st.edges, terminalIdx)
   for (let i = terminalIdx - 1; i >= 0; i -= 1) {
@@ -794,6 +820,7 @@ function linkMutatingStateTransitions(st: BindingState, terminalIdx: number, all
     const isGetPrime = isReadOnly && allowGetCachePrime && method === 'GET' && srcEx.status >= 200 && srcEx.status < 300
       && ![...st.plans[i]!.dynamicDepSteps].some(d => st.plans[d]!.exchange.status === 202)
     const isMutPrime = !isReadOnly && allowGetCachePrime && srcEx.status >= 200 && srcEx.status < 300
+    const isRevPrime = !isReadOnly && allowRevocationLink && isRevocationShapedExchange(srcEx)
     if (isReadOnly && !isGetPrime) continue
     for (let j = i + 1; j <= terminalIdx; j += 1) {
       if (!reachable.has(j)) continue
@@ -812,7 +839,12 @@ function linkMutatingStateTransitions(st: BindingState, terminalIdx: number, all
         && (j === terminalIdx || st.edges.some(e => e.fromStepIdx === j && e.kind === 'value_binding'))
         && !st.edges.some(e => e.toStepIdx === j)
         && !(cleanControlPath(srcEx.pathAndQuery) === cleanControlPath(dstEx.pathAndQuery) && canonicalNonAuthQuery(srcEx.pathAndQuery) === canonicalNonAuthQuery(dstEx.pathAndQuery))
-      const primeEnt = (isGetPrime || canMutPrime) ? (entByStep[j]![0] ?? entByStep[i]![0] ?? `cache:${srcEx.persona?.trim() || cleanControlPath(dstEx.pathAndQuery)}`) : undefined
+      const canRevPrime = isRevPrime && !sharedVar && !sharedLit && j === terminalIdx
+      const primeEnt = (isGetPrime || canMutPrime)
+        ? (entByStep[j]![0] ?? entByStep[i]![0] ?? `cache:${srcEx.persona?.trim() || cleanControlPath(dstEx.pathAndQuery)}`)
+        : canRevPrime
+          ? (entByStep[i]![0] ?? entByStep[j]![0] ?? `revocation:${srcEx.persona?.trim() || cleanControlPath(srcEx.pathAndQuery)}`)
+          : undefined
       const entityExpr = sharedVar ? `String(${sharedVar})` : sharedLit ? JSON.stringify(sharedLit) : primeEnt ? JSON.stringify(primeEnt) : undefined
       if (!entityExpr) continue
       addCompiledEdge(st, { kind: 'state_transition_binding', fromStepIdx: i, toStepIdx: j, entityExpr })
@@ -922,7 +954,7 @@ function bindAuxCollectionPlan(st: BindingState, ex: RecordedRequestExchange, ma
   st.warnings.length = prevWarnLen
   return { plan: auxPlan, maxDep }
 }
-function runBindingPass(causal: RecordedRequestExchange[], terminalIdx: number, explicitReadback: RecordedRequestExchange | undefined, allowedSet: ReadonlySet<string> | undefined, blocked: ReadonlySet<string>, warnings: string[], allowGetCachePrime = false, allExchanges: readonly RecordedRequestExchange[] = []) {
+function runBindingPass(causal: RecordedRequestExchange[], terminalIdx: number, explicitReadback: RecordedRequestExchange | undefined, allowedSet: ReadonlySet<string> | undefined, blocked: ReadonlySet<string>, warnings: string[], allowGetCachePrime = false, allExchanges: readonly RecordedRequestExchange[] = [], allowRevocationLink = false) {
   const plans = causal.map((ex, i) => mkStepPlan(ex, i + 1, `step_${i + 1}`))
   const discovered = discoverCollectionFreshIds(causal, allExchanges, blocked, 0)
   const st: BindingState = {
@@ -956,7 +988,7 @@ function runBindingPass(causal: RecordedRequestExchange[], terminalIdx: number, 
       else if (isShortDynamicId(src, blocked) && !st.shortValueIndex.has(src.value)) st.shortValueIndex.set(src.value, src)
     }
   }
-  linkMutatingStateTransitions(st, terminalIdx, allowGetCachePrime)
+  linkMutatingStateTransitions(st, terminalIdx, allowGetCachePrime, allowRevocationLink)
   const readbackPlan = explicitReadback ? mkStepPlan(explicitReadback, plans.length + 1, 'readback') : undefined
   if (readbackPlan) bindStepPlan(st, readbackPlan, plans.length, plans.length)
   return { st, readbackPlan }
@@ -1083,11 +1115,11 @@ function pruneAndBindCausalExchanges(
   initialCausal: RecordedRequestExchange[], initialTermIdx: number, terminalEx: RecordedRequestExchange,
   explicitReadback: RecordedRequestExchange | undefined, allowedSet: ReadonlySet<string> | undefined,
   blocked: ReadonlySet<string>, warnings: string[], allowGetCachePrime = false,
-  allExchanges: readonly RecordedRequestExchange[] = [],
+  allExchanges: readonly RecordedRequestExchange[] = [], allowRevocationLink = false,
 ) {
   let causal = initialCausal, terminalIdx = initialTermIdx
   const passWarnings: string[] = []
-  let { st, readbackPlan } = runBindingPass(causal, terminalIdx, explicitReadback, allowedSet, blocked, passWarnings, allowGetCachePrime, allExchanges)
+  let { st, readbackPlan } = runBindingPass(causal, terminalIdx, explicitReadback, allowedSet, blocked, passWarnings, allowGetCachePrime, allExchanges, allowRevocationLink)
   const reachable = computeReachableToTerminal(st.edges, terminalIdx)
   const prunedPollsBy202Id = new Map<string, RecordedRequestExchange>()
   for (let i = 0; i < causal.length; i += 1) {
@@ -1103,7 +1135,7 @@ function pruneAndBindCausalExchanges(
   }
   if (reachable.size < causal.length) {
     causal = causal.filter((_, i) => reachable.has(i)); terminalIdx = causal.findIndex(e => e.exchangeId === terminalEx.exchangeId)
-    ;({ st, readbackPlan } = runBindingPass(causal, terminalIdx, explicitReadback, allowedSet, blocked, warnings, allowGetCachePrime, allExchanges))
+    ;({ st, readbackPlan } = runBindingPass(causal, terminalIdx, explicitReadback, allowedSet, blocked, warnings, allowGetCachePrime, allExchanges, allowRevocationLink))
   } else warnings.push(...passWarnings)
 
   const asyncPollsByStep = new Map<number, StepPlan>()
@@ -1217,9 +1249,9 @@ function resolveAuxPersona(
 function formatCollectionSelectorLines(params: {
   cb: CollectionFreshIdPlan; isRetryTarget: boolean; attackerPersona: string | undefined
   allowedSet: ReadonlySet<string> | undefined; allowMultiTenant: boolean; runOrigin: string | undefined
-  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>
+  metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>; indent?: string; assignOnly?: boolean
 }): string[] {
-  const { cb, isRetryTarget, attackerPersona, allowedSet, allowMultiTenant, runOrigin, metaByHandle } = params
+  const { cb, isRetryTarget, attackerPersona, allowedSet, allowMultiTenant, runOrigin, metaByHandle, indent = '  ', assignOnly = false } = params
   const out: string[] = []
   const idxTag = cb.varName.replace(/^freshId_/, '')
   const idKeyLit = JSON.stringify(cb.listMatch?.idKey ?? 'id')
@@ -1227,17 +1259,17 @@ function formatCollectionSelectorLines(params: {
   if (cb.listStepIdx !== undefined) {
     const srcVar = `step_${cb.listStepIdx + 1}`
     const arrExpr = cb.listMatch ? `${cb.listMatch.arrayJsPath.replace(/^json/, `${srcVar}.json`)} ?? ${srcVar}.json` : `${srcVar}.json`
-    out.push(`  const ${cb.candsVarName} = _pickFreshIds(${arrExpr}, ${JSON.stringify(cb.origId)}, ${idKeyLit}, ${stKeyLit})`)
+    out.push(`${indent}const ${cb.candsVarName} = _pickFreshIds(${arrExpr}, ${JSON.stringify(cb.origId)}, ${idKeyLit}, ${stKeyLit})`)
   } else if (cb.listPlan) {
     const lp = cb.listPlan
     const lpPersona = resolveAuxPersona(lp, attackerPersona, allowedSet, allowMultiTenant, metaByHandle)
     const lpOpts = formatHttpOpts({ method: lp.exchange.method || 'GET', persona: lpPersona, headersExpr: lp.headersExpr, bodyExpr: lp.bodyExpr, followRedirectsFalse: lp.forceNoFollowRedirects, capability: lp.primaryCapability, role: 'setup' })
     const listVar = `_list_${idxTag}`
-    out.push(`  const ${listVar} = await ctx.http_send(${formatTarget(lp.exchange.origin, lp.pathExpr, runOrigin, Boolean(lp.signedUrlCapVar))}, ${lpOpts})`)
+    out.push(`${indent}const ${listVar} = await ctx.http_send(${formatTarget(lp.exchange.origin, lp.pathExpr, runOrigin, Boolean(lp.signedUrlCapVar))}, ${lpOpts})`)
     const arrExpr = cb.listMatch ? `${cb.listMatch.arrayJsPath.replace(/^json/, `${listVar}.json`)} ?? ${listVar}.json` : `${listVar}.json`
-    out.push(`  const ${cb.candsVarName} = _pickFreshIds(${arrExpr}, ${JSON.stringify(cb.origId)}, ${idKeyLit}, ${stKeyLit})`)
+    out.push(`${indent}const ${cb.candsVarName} = _pickFreshIds(${arrExpr}, ${JSON.stringify(cb.origId)}, ${idKeyLit}, ${stKeyLit})`)
   } else {
-    out.push(`  const ${cb.candsVarName} = []`)
+    out.push(`${indent}const ${cb.candsVarName} = []`)
   }
   if (cb.postCreatorPlan) {
     const cp = cb.postCreatorPlan
@@ -1245,15 +1277,15 @@ function formatCollectionSelectorLines(params: {
     const cpOpts = formatHttpOpts({ method: cp.exchange.method || 'POST', persona: cpPersona, headersExpr: cp.headersExpr, bodyExpr: cp.bodyExpr, followRedirectsFalse: cp.forceNoFollowRedirects, capability: cp.primaryCapability, role: 'setup' })
     const createVar = `_create_${idxTag}`, createdIdVar = `_createdId_${idxTag}`
     out.push(
-      `  if (${cb.candsVarName}.length === 0) {`,
-      `    const ${createVar} = await ctx.http_send(${formatTarget(cp.exchange.origin, cp.pathExpr, runOrigin, Boolean(cp.signedUrlCapVar))}, ${cpOpts})`,
-      `    const ${createdIdVar} = _pickCreatedId(${createVar}.json)`,
-      `    if (${createdIdVar}) ${cb.candsVarName}.push(${createdIdVar})`,
-      `  }`,
+      `${indent}if (${cb.candsVarName}.length === 0) {`,
+      `${indent}  const ${createVar} = await ctx.http_send(${formatTarget(cp.exchange.origin, cp.pathExpr, runOrigin, Boolean(cp.signedUrlCapVar))}, ${cpOpts})`,
+      `${indent}  const ${createdIdVar} = _pickCreatedId(${createVar}.json)`,
+      `${indent}  if (${createdIdVar}) ${cb.candsVarName}.push(${createdIdVar})`,
+      `${indent}}`,
     )
   }
-  out.push(`  if (${cb.candsVarName}.length === 0) ${cb.candsVarName}.push(${JSON.stringify(cb.origId)})`)
-  if (!isRetryTarget) out.push(`  const ${cb.varName} = ${cb.candsVarName}[0]`)
+  out.push(`${indent}if (${cb.candsVarName}.length === 0) ${cb.candsVarName}.push(${JSON.stringify(cb.origId)})`)
+  if (!isRetryTarget) out.push(`${indent}${assignOnly ? `${cb.varName} =` : `const ${cb.varName} =`} ${cb.candsVarName}[0]`)
   return out
 }
 function formatRaceReqObj(p: StepPlan, runOrigin?: string, resolvedPersona?: string): string {
@@ -1315,15 +1347,18 @@ const formatPlanHttpOpts = (
 function formatCollectionRetryBlockLines(params: {
   retryCb: CollectionFreshIdPlan; retryStartIdx: number; st: BindingState; terminalIdx: number
   raceConcurrency: number; dynPreRb: boolean; readbackPlan: StepPlan | undefined
-  asyncPollsByStep: ReadonlyMap<number, StepPlan>; ctrlUsesRetryCb: boolean; ctrlLine: string
+  asyncPollsByStep: ReadonlyMap<number, StepPlan>; ctrlUsesRetryCb: boolean; ctrlInRetryAfterIdx: number
+  ctrlLine: string; extraSelectorsByStep: ReadonlyMap<number, readonly CollectionFreshIdPlan[]>
   attackerPersona: string | undefined; allowedSet: ReadonlySet<string> | undefined
   allowMultiTenantPersona: boolean; warnings: string[]; runOrigin: string | undefined
   metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>
 }): string[] {
-  const { retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlLine, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle } = params
+  const { retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine, extraSelectorsByStep, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle } = params
   const { plans } = st
+  const declaresCtrlInBlock = ctrlUsesRetryCb || ctrlInRetryAfterIdx >= 0
   const out: string[] = [`  let ${retryCb.varName} = ${retryCb.candsVarName}[0]`]
-  if (ctrlUsesRetryCb) out.push('  let ctrl')
+  if (declaresCtrlInBlock) out.push('  let ctrl')
+  for (const cbs of extraSelectorsByStep.values()) for (const cb of cbs) out.push(`  let ${cb.varName}`)
   if (dynPreRb && readbackPlan && terminalIdx >= retryStartIdx) out.push('  let preRb')
   for (const rp of plans.slice(retryStartIdx)) {
     out.push(`  let step_${rp.stepNumber}`)
@@ -1357,6 +1392,10 @@ function formatCollectionRetryBlockLines(params: {
       const pollPlan = asyncPollsByStep.get(j)
       if (pollPlan) out.push(`  ${formatAsyncAwaitLine(rStepVar, pollPlan, attackerPersona, runOrigin)}`)
     }
+    for (const extraCb of extraSelectorsByStep.get(j) ?? []) {
+      out.push(...formatCollectionSelectorLines({ cb: extraCb, isRetryTarget: false, attackerPersona, allowedSet, allowMultiTenant: allowMultiTenantPersona, runOrigin, metaByHandle, indent: '    ', assignOnly: true }))
+    }
+    if (!ctrlUsesRetryCb && ctrlInRetryAfterIdx === j) out.push(ctrlLine)
   }
   out.push('    break', '  }')
   for (let j = retryStartIdx; j < plans.length; j += 1) {
@@ -1416,17 +1455,35 @@ export function compileTraceToKovoVerifyScript(input: {
   const blocked = buildBlockedValues(exchanges, allowedPersonas, submission.attackerPersona?.trim() || undefined, runOrigin)
   const prelimNorm = normalizeVulnClass(submission.vulnClass, submission.oracleFamily, causal.length, [])
   const allowGetCachePrime = prelimNorm.validOracleFamily === 'dual_tenant_abac' || prelimNorm.validOracleFamily === 'parser_cache_differential' || prelimNorm.terminalVulnClass === 'dual_tenant_abac' || prelimNorm.terminalVulnClass === 'parser_cache_differential' || /^cross_tenant_/.test(prelimNorm.terminalVulnClass)
-  const bound = pruneAndBindCausalExchanges(causal, terminalIdx, terminalEx, explicitReadback, allowedSet, blocked, warnings, allowGetCachePrime, exchanges)
+  const allowRevocationLink = prelimNorm.validOracleFamily === 'temporal_revocation' || prelimNorm.terminalVulnClass === 'temporal_revocation'
+  const bound = pruneAndBindCausalExchanges(causal, terminalIdx, terminalEx, explicitReadback, allowedSet, blocked, warnings, allowGetCachePrime, exchanges, allowRevocationLink)
   causal = bound.causal; terminalIdx = bound.terminalIdx
   const { st, readbackPlan, asyncPollsByStep } = bound
 
-  const { terminalVulnClass, validOracleFamily } = normalizeVulnClass(submission.vulnClass, submission.oracleFamily, causal.length, warnings)
+  const normClass = normalizeVulnClass(submission.vulnClass, submission.oracleFamily, causal.length, warnings)
+  const { plans } = st, termPlan = plans[terminalIdx]!
+  const requestedTemporal = normClass.validOracleFamily === 'temporal_revocation' || normClass.terminalVulnClass === 'temporal_revocation'
+  let revStepIdx = -1
+  if (requestedTemporal) {
+    for (let i = terminalIdx - 1; i >= 0; i -= 1) {
+      if (isRevocationShapedExchange(plans[i]!.exchange)) { revStepIdx = i; break }
+    }
+  }
+  const hasTemporalRevocation = requestedTemporal && revStepIdx >= 0
+  if (requestedTemporal && !hasTemporalRevocation) {
+    warnings.push('No in-chain mutating 2xx revocation exchange found for temporal_revocation; falling back to broken_access_control.')
+  }
+  const terminalVulnClass = requestedTemporal && !hasTemporalRevocation ? 'broken_access_control' : normClass.terminalVulnClass
+  const validOracleFamily = requestedTemporal ? (hasTemporalRevocation ? 'temporal_revocation' : undefined) : normClass.validOracleFamily
   const allowMultiTenantPersona = validOracleFamily === 'dual_tenant_abac' || terminalVulnClass === 'dual_tenant_abac' || /^cross_tenant_/.test(terminalVulnClass)
   const attackerPersona = inferAttackerPersona([submission.attackerPersona, ...causal.map(e => e.persona), explicitControl?.persona, explicitReadback?.persona, ...exchanges.map(e => e.persona)], allowedPersonas, allowedSet, allowMultiTenantPersona, metaByHandle)
   if (attackerPersona && allowedSet && !allowedSet.has(attackerPersona)) warnings.push(`Base attackerPersona "${attackerPersona}" is not in allowedPersonas.`)
-  const { plans } = st, termPlan = plans[terminalIdx]!
   const isTerminalMutation = !READ_ONLY_METHODS.has((terminalEx.method || 'GET').toUpperCase())
-  const explicitControlMatches = Boolean(explicitControl && (matchesControlTarget(explicitControl, terminalEx) || (isTerminalMutation && readbackPlan && matchesControlTarget(explicitControl, readbackPlan.exchange))))
+  const explicitControlMatches = Boolean(explicitControl && (
+    matchesControlTarget(explicitControl, terminalEx)
+    || (isTerminalMutation && readbackPlan && matchesControlTarget(explicitControl, readbackPlan.exchange))
+    || (hasTemporalRevocation && (explicitControl.status === 401 || explicitControl.status === 403))
+  ))
   if (explicitControl && !explicitControlMatches) warnings.push(`Ignoring mismatched controlExchangeId "${explicitControl.exchangeId}" (${explicitControl.method} ${explicitControl.pathAndQuery || '/'}); deriving clean control from terminal exchange.`)
   const effectiveControl = explicitControlMatches ? explicitControl : undefined
   const isEconomicConservation = validOracleFamily === 'economic_conservation' || ECONOMIC_CONSERVATION_CLASSES.has(terminalVulnClass)
@@ -1438,7 +1495,7 @@ export function compileTraceToKovoVerifyScript(input: {
   const collectionSubMap = new Map(activeCollectionFresh.map(cb => [cb.origId, cb.varName] as const))
   const retryCb = activeCollectionFresh.filter(cb => plans.some((p, idx) => idx >= cb.firstConsumerStepIdx && p.collectionFreshVars.has(cb.varName) && !READ_ONLY_METHODS.has((p.exchange.method || 'GET').toUpperCase()))).sort((a, b) => a.firstConsumerStepIdx - b.firstConsumerStepIdx)[0]
   const retryStartIdx = retryCb ? retryCb.firstConsumerStepIdx : -1
-  const ctrlUsesRetryCb = Boolean(retryCb && !skipSynthEconCtrl && (termPlan.collectionFreshVars.has(retryCb.varName) || Boolean(effectiveControl && (effectiveControl.pathAndQuery.includes(retryCb.origId) || (effectiveControl.requestBody?.includes(retryCb.origId) ?? false)))))
+  let ctrlUsesRetryCb = Boolean(retryCb && !skipSynthEconCtrl && (termPlan.collectionFreshVars.has(retryCb.varName) || Boolean(effectiveControl && (effectiveControl.pathAndQuery.includes(retryCb.origId) || (effectiveControl.requestBody?.includes(retryCb.origId) ?? false)))))
 
   let ctrlAfterIdx = -1, ctrlUsesDyn = false
   if (controlSynthesized && termPlan.usesDynamicUrlOrBody && !ctrlUsesRetryCb) {
@@ -1448,11 +1505,39 @@ export function compileTraceToKovoVerifyScript(input: {
       warnings.push(`Synthesized clean control depends on dynamic value(s) from read-only hop(s) (${deps.map(d => `step_${d + 1}`).join(', ')}); placed after step_${maxDep + 1}.`)
     } else warnings.push('Synthesized clean control targets a terminal request with dynamic value(s) from mutating/sealed hop(s); verify control idempotency on replay.')
   }
+  if (hasTemporalRevocation && !skipSynthEconCtrl && !ctrlUsesRetryCb && revStepIdx >= 0 && revStepIdx < terminalIdx) {
+    ctrlAfterIdx = Math.max(ctrlAfterIdx, revStepIdx)
+  }
 
   const lines: string[] = ['export default async function (ctx) {', `  const ch = ctx.chain(${JSON.stringify(chainId)}, ${JSON.stringify(terminalVulnClass)})`]
   if (st.needsSha256) lines.push('  const _sha256 = async (s) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(s)))), b => b.toString(16).padStart(2, "0")).join("")')
   if (activeCollectionFresh.length > 0) lines.push(...formatCollectionSelectorHelpers(activeCollectionFresh.some(cb => Boolean(cb.postCreatorPlan))))
   const ctrlLine = (assignOnly = false, indent = '  ') => formatControlLine({ effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, assignOnly, indent })
+  const ctrlPreview = !skipSynthEconCtrl ? ctrlLine() : ''
+  const isIdentChar = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36
+  const ctrlRefsVar = (varName: string): boolean => {
+    if (!ctrlPreview || !varName) return false
+    let pos = ctrlPreview.indexOf(varName)
+    while (pos >= 0) {
+      const beforeOk = pos === 0 || !isIdentChar(ctrlPreview.charCodeAt(pos - 1))
+      const afterIdx = pos + varName.length
+      const afterOk = afterIdx >= ctrlPreview.length || !isIdentChar(ctrlPreview.charCodeAt(afterIdx))
+      if (beforeOk && afterOk) return true
+      pos = ctrlPreview.indexOf(varName, pos + 1)
+    }
+    return false
+  }
+  if (retryCb && !skipSynthEconCtrl && !ctrlUsesRetryCb && ctrlRefsVar(retryCb.varName)) {
+    ctrlUsesRetryCb = true
+  }
+  const ctrlPreLoopCbs: CollectionFreshIdPlan[] = []
+  if (!skipSynthEconCtrl && !ctrlUsesRetryCb) {
+    for (const cb of activeCollectionFresh) {
+      if (cb === retryCb || !ctrlRefsVar(cb.varName)) continue
+      if (cb.afterStepIdx < 0) ctrlPreLoopCbs.push(cb)
+      else ctrlAfterIdx = Math.max(ctrlAfterIdx, cb.afterStepIdx)
+    }
+  }
   const emittedSelectors = new Set<string>()
   const emitSelector = (cb: CollectionFreshIdPlan): void => {
     if (emittedSelectors.has(cb.varName)) return
@@ -1462,7 +1547,25 @@ export function compileTraceToKovoVerifyScript(input: {
 
   const dynPreRb = Boolean(emitBaselineReadback && readbackPlan && readbackPlan.usesDynamicUrlOrBody)
   const econEquation = emitBaselineReadback ? inferEconomicEquation(readbackPlan?.exchange) : undefined
-  if (!skipSynthEconCtrl && !ctrlUsesRetryCb && ctrlAfterIdx < 0) lines.push(ctrlLine())
+  let ctrlEmitted = false
+  const deferredCtrlEdges: string[] = []
+  const flushDeferredCtrlEdges = (): void => {
+    if (deferredCtrlEdges.length === 0) return
+    lines.push(...deferredCtrlEdges)
+    deferredCtrlEdges.length = 0
+  }
+  const pushStepEdges = (stepEdges: readonly CompiledEdge[]): void => {
+    for (const e of stepEdges) {
+      const line = formatEdgeLine(e, plans)
+      if (e.kind === 'state_transition_binding' && !ctrlEmitted) deferredCtrlEdges.push(line)
+      else lines.push(line)
+    }
+  }
+  if (!skipSynthEconCtrl && !ctrlUsesRetryCb && ctrlAfterIdx < 0) {
+    for (const cb of ctrlPreLoopCbs) emitSelector(cb)
+    lines.push(ctrlLine())
+    ctrlEmitted = true
+  }
   if (emitBaselineReadback && readbackPlan && !dynPreRb) {
     const rbEx = readbackPlan.exchange
     lines.push(`  const baseRb = await ch.readback(${formatTarget(rbEx.origin, JSON.stringify(sanitizeControlPath(rbEx.pathAndQuery || '/')), runOrigin)}, ${formatHttpOpts({ method: rbEx.method || 'GET', persona: rbEx.persona?.trim() || attackerPersona, headersExpr: sanitizeControlHeaders(rbEx.requestHeaders) })})`)
@@ -1473,7 +1576,24 @@ export function compileTraceToKovoVerifyScript(input: {
   for (let i = 0; i < plans.length; i += 1) {
     if (retryCb && i === retryStartIdx) {
       emitSelector(retryCb)
-      lines.push(...formatCollectionRetryBlockLines({ retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlLine: ctrlLine(true, '    '), attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle }))
+      const ctrlInRetryAfterIdx = !skipSynthEconCtrl && !ctrlUsesRetryCb && !ctrlEmitted && ctrlAfterIdx >= retryStartIdx ? ctrlAfterIdx : -1
+      const extraSelectorsByStep = new Map<number, CollectionFreshIdPlan[]>()
+      for (const cb of activeCollectionFresh) {
+        if (cb === retryCb || emittedSelectors.has(cb.varName) || cb.afterStepIdx < retryStartIdx) continue
+        const bucket = extraSelectorsByStep.get(cb.afterStepIdx) ?? []
+        bucket.push(cb)
+        extraSelectorsByStep.set(cb.afterStepIdx, bucket)
+        emittedSelectors.add(cb.varName)
+      }
+      lines.push(...formatCollectionRetryBlockLines({
+        retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep,
+        ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine: ctrlLine(true, '    '), extraSelectorsByStep,
+        attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle,
+      }))
+      if (ctrlUsesRetryCb || ctrlInRetryAfterIdx >= 0) {
+        ctrlEmitted = true
+        flushDeferredCtrlEdges()
+      }
       emittedViaRetry = true
       break
     }
@@ -1487,23 +1607,36 @@ export function compileTraceToKovoVerifyScript(input: {
       ...p.seals.map(s => `  ${formatSealCall(s, stepVar)}`),
       ...p.freshIds.map(f => formatFreshIdDecl(f, stepVar)),
       ...p.vars.map(v => `  const ${v.varName} = ${stepJsAccess(v.source.jsAccess, stepVar)}`),
-      ...st.edges.filter(e => e.toStepIdx === i).map(e => formatEdgeLine(e, plans)),
     )
+    pushStepEdges(st.edges.filter(e => e.toStepIdx === i))
     if (!isRaceStep && p.exchange.status === 202 && (i < plans.length - 1 || Boolean(readbackPlan))) {
       const pollPlan = asyncPollsByStep.get(i); if (pollPlan) lines.push(formatAsyncAwaitLine(stepVar, pollPlan, attackerPersona, runOrigin))
     }
     for (const cb of activeCollectionFresh) if (cb.afterStepIdx === i) emitSelector(cb)
-    if (!skipSynthEconCtrl && !ctrlUsesRetryCb && ctrlAfterIdx === i) lines.push(ctrlLine())
+    if (!skipSynthEconCtrl && !ctrlUsesRetryCb && !ctrlEmitted && ctrlAfterIdx === i) {
+      lines.push(ctrlLine())
+      ctrlEmitted = true
+      flushDeferredCtrlEdges()
+    }
   }
+  if (!skipSynthEconCtrl && !ctrlEmitted) {
+    lines.push(ctrlLine())
+    ctrlEmitted = true
+  }
+  flushDeferredCtrlEdges()
   if (readbackPlan) lines.push(`  const rb = await ch.readback(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${formatPlanHttpOpts(readbackPlan, attackerPersona)})`)
 
   const effOracleFamily = validOracleFamily ?? (emitBaselineReadback ? 'economic_conservation' : undefined)
-  const econOracleInput = emitBaselineReadback && readbackPlan && econEquation ? `oracleInput: { equation: ${JSON.stringify(econEquation)}, baselineReadbackExchangeId: ${dynPreRb ? 'preRb' : 'baseRb'}.exchangeId, finalReadbackExchangeId: rb.exchangeId }` : undefined
   const termExExpr = raceConcurrency >= 2 ? (emittedViaRetry ? `(step_${termPlan.stepNumber}.results?.find(r => r.status >= 200 && r.status < 300) ?? step_${termPlan.stepNumber}.results?.[0])` : `step_${termPlan.stepNumber}.results?.[0]`) : `step_${termPlan.stepNumber}`
+  const econOracleInput = emitBaselineReadback && readbackPlan && econEquation ? `oracleInput: { equation: ${JSON.stringify(econEquation)}, baselineReadbackExchangeId: ${dynPreRb ? 'preRb' : 'baseRb'}.exchangeId, finalReadbackExchangeId: rb.exchangeId }` : undefined
+  const temporalOracleInput = hasTemporalRevocation && !skipSynthEconCtrl
+    ? `oracleInput: { credentialKind: ${JSON.stringify(inferTemporalCredentialKind(plans[revStepIdx]!.exchange, terminalEx))}, revocationEventExchangeId: step_${plans[revStepIdx]!.stepNumber}.exchangeId, primaryDeniedCheckExchangeId: ctrl.exchangeId, secondarySuccessExchangeId: ${termExExpr}.exchangeId }`
+    : undefined
+  const oracleInputLine = temporalOracleInput ?? econOracleInput
   const prove = [
     `terminalHopId: ${JSON.stringify(termPlan.hopId)}`, `terminalExchange: ${termExExpr}`,
     ...(!skipSynthEconCtrl ? ['control: ctrl'] : []), ...(readbackPlan ? ['readback: rb'] : []),
-    ...(effOracleFamily ? [`oracleFamily: ${JSON.stringify(effOracleFamily)}`] : []), ...(econOracleInput ? [econOracleInput] : []),
+    ...(effOracleFamily ? [`oracleFamily: ${JSON.stringify(effOracleFamily)}`] : []), ...(oracleInputLine ? [oracleInputLine] : []),
     `claimedImpact: ${JSON.stringify((submission.reproNotes?.trim() || submission.title || terminalVulnClass).slice(0, 240))}`,
   ]
   lines.push(
