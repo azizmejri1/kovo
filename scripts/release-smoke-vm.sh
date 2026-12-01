@@ -555,12 +555,37 @@ try {
 EOF
 }
 
+# Reduce container boot logs (stdin) to ONE compact, sanitized error line for the scorecard
+# `errors.serverBootError` field (e.g. a Node `Error [ERR_MODULE_NOT_FOUND]: ...` boot crash).
+# Prefers a `XxxError [ERR_CODE]: message` line, then a bare `ERR_*` code / fatal marker. URLs,
+# credential-like assignments, bearer values, and long token-like runs are redacted; never emits
+# more than one line or 240 printable characters. Prints nothing when no error line is found.
+# Shipped verbatim into the VM driver via `declare -f`.
+sanitize_boot_log() {
+  local logs line
+  logs="$(tr -d '\r' | tail -n 25)"
+  line="$(grep -m1 -E '^[[:space:]]*([A-Z][A-Za-z]*)?Error( \[[A-Z0-9_]+\])?: ' <<<"$logs" || true)"
+  if [[ -z "$line" ]]; then
+    line="$(grep -m1 -oE 'ERR_[A-Z0-9_]+|FATAL ERROR.*|Segmentation fault|JavaScript heap out of memory' <<<"$logs" || true)"
+  fi
+  [[ -n "$line" ]] || return 0
+  printf '%s\n' "$line" \
+    | sed -E \
+        -e 's#[A-Za-z][A-Za-z0-9+.-]*://[^[:space:]"<>]+#<url>#g' \
+        -e 's#(bearer|basic)[[:space:]]+[^[:space:]]+#\1 <redacted>#Ig' \
+        -e 's#((authorization|token|secret|password|passwd|api[_-]?key|cookie)["]?[[:space:]]*[:=][[:space:]]*)[^[:space:],;]+#\1<redacted>#Ig' \
+        -e 's#[A-Za-z0-9_+=-]{32,}#<redacted>#g' \
+        -e 's#^[[:space:]]+##' \
+    | head -n 1 | tr -cd '[:print:]' | cut -c1-240
+}
+
 # Driver executed as root inside the VM. Arguments are pre-validated on the host. It prints
 # progress lines plus a final `KOVO_SMOKE_SUMMARY=<json>` line and exits 0 only when every
 # smoke assertion passes.
 vm_driver_sh() {
+  printf '#!/usr/bin/env bash\n'
+  declare -f sanitize_boot_log
   cat <<'EOF'
-#!/usr/bin/env bash
 set -euo pipefail
 umask 077
 KOVO_IMAGE="$1"; WORKER_IMAGE="$2"; TARGET="$3"; BUDGET_USD="$4"; DURATION_MIN="$5"; BUDGET_REQUESTS="$6"
@@ -572,6 +597,7 @@ OUT_DIR=/data/release-smoke
 say() { printf '[vm] %s\n' "$*" >&2; }
 health_code=0; ui_code=0; seed_ok=false; profile_model=null; cli_exit=-1
 scan='{}'; worker_starts=0; worker_bad_exits=0; server_restarts=0; server_state=unknown; fatal_markers=0
+server_boot_error=""
 emit() {
   jq -cn \
     --arg kovoImage "$KOVO_IMAGE" --arg workerImage "$WORKER_IMAGE" --arg target "$TARGET" \
@@ -579,7 +605,7 @@ emit() {
     --argjson profileModel "$profile_model" --argjson cliExit "$cli_exit" --argjson scan "$scan" \
     --argjson workerStarts "$worker_starts" --argjson workerBadExits "$worker_bad_exits" \
     --argjson serverRestarts "$server_restarts" --arg serverState "$server_state" \
-    --argjson fatalMarkers "$fatal_markers" \
+    --argjson fatalMarkers "$fatal_markers" --arg serverBootError "$server_boot_error" \
     '{kovoImage: $kovoImage, workerImage: $workerImage, target: $target,
       healthHttp: $health, uiHttp: $ui, modelProfileSeeded: $seedOk, model: $profileModel,
       cliExit: $cliExit, status: ($scan.status // null), phase: ($scan.phase // null),
@@ -587,7 +613,9 @@ emit() {
       costUsd: ($scan.costUsd // 0), workerCount: ($scan.workerCount // 0),
       workerContainersStarted: $workerStarts,
       errors: {workerAssignmentsFailed: ($scan.workersFailed // 0), workerContainerCrashes: $workerBadExits,
-               serverRestarts: $serverRestarts, serverState: $serverState, fatalLogMarkers: $fatalMarkers}}'
+               serverRestarts: $serverRestarts, serverState: $serverState,
+               serverBootError: (if $serverBootError == "" then null else $serverBootError end),
+               fatalLogMarkers: $fatalMarkers}}'
 }
 emitted=0; step=init
 finish() {
@@ -688,6 +716,14 @@ worker_bad_exits="$(docker events --since "$start_ts" --until "$end_ts" --filter
 server_restarts="$(docker inspect -f '{{.RestartCount}}' "$CONTAINER" 2>/dev/null || echo 0)"
 [[ "$server_restarts" =~ ^[0-9]+$ ]] || server_restarts=0
 server_state="$(docker inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null || echo missing)"
+if [[ "$server_state" != "running" ]]; then
+  # Surface boot crashes (e.g. ERR_MODULE_NOT_FOUND from an --omit=dev image) as one sanitized line.
+  server_exit="$(docker inspect -f '{{.State.ExitCode}}' "$CONTAINER" 2>/dev/null || true)"
+  [[ "$server_exit" =~ ^[0-9]+$ ]] || server_exit='?'
+  server_boot_error="$(docker logs --tail 25 "$CONTAINER" 2>&1 | sanitize_boot_log || true)"
+  server_boot_error="exit ${server_exit}: ${server_boot_error:-no error line in last 25 log lines}"
+  say "server container is '$server_state': $server_boot_error"
+fi
 fatal_markers="$( { docker logs "$CONTAINER" 2>&1; cat "$SMOKE_DIR/cli.log" 2>/dev/null; } \
   | grep -cE 'Uncaught|unhandledRejection|FATAL ERROR|Segmentation fault|JavaScript heap out of memory' || true)"
 
@@ -763,4 +799,7 @@ main() {
   run_vm_smoke
 }
 
-main "$@"
+# Allow `source scripts/release-smoke-vm.sh` (tests exercise sanitize_boot_log) without running main.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Mandatory pre-handoff behavioral merge gate (`cq-3-merge-gate`).
 # Fast (<60s): typecheck (seeded incremental `tsc`) + v8 contamination lint +
+# production-dependency reachability (`check-prod-deps.ts`, `npm ci --omit=dev`) +
 # fast static AST boundary check (`check-boundaries-fast.ts`, WS-20 RegExp/egress) +
 # contract-change trailer lint + wiring invariants + quarantine/orphan check +
 # all non-quarantined fast unit suites in parallel + optional targeted slice.
@@ -38,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     --full) FULL=1; FORCE_FULL_SCOPE=1; shift;;
     --print-plan) PRINT_PLAN=1; shift;;
     --app|--class|--seed|--split) SLICE_ARGS+=("$1" "${2:?}"); shift 2;;
-    -h|--help) sed -n '2,28p' "$0"; exit 0;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -339,6 +340,10 @@ run "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
 run "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
 run "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
 run "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
+# Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
+# bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
+# survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
+run "production dependency reachability (npm ci --omit=dev)" node scripts/check-prod-deps.ts
 CONTRACT_BASE="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
 if [[ -n "$CONTRACT_BASE" ]]; then
   run "contract-change trailer lint" node scripts/check-contract-change.ts --base "$CONTRACT_BASE"
