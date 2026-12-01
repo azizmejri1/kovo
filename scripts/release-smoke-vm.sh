@@ -4,9 +4,10 @@
 # Boots an ephemeral Ubuntu 24.04 (noble) cloud VM, installs Docker via a secret-free cloud-init
 # seed, pulls the released `ghcr.io/<owner>/kovo:<version>` + `ghcr.io/<owner>/kovo-worker:<version>`
 # images, starts the Kovo server container (host docker.sock mounted so it spawns sibling worker
-# containers), checks `GET /health` + `GET /`, seeds the OpenRouter DeepSeek V4.1 Flash model
-# profile, runs one bounded live defensive scan against `--target`, prints a structured scorecard,
-# and destroys the VM on every exit path.
+# containers), checks `GET /health`, a fail-closed unauthenticated `GET /`, and the one-time
+# bootstrap-secret -> session-cookie -> `GET /` flow, seeds the OpenRouter DeepSeek V4.1 Flash
+# model profile, runs one bounded live defensive scan against `--target`, prints a structured
+# scorecard, and destroys the VM on every exit path.
 #
 # Security invariants:
 #   * The OpenRouter API key is NEVER printed, logged, placed on argv, or written into cloud-init.
@@ -591,23 +592,25 @@ umask 077
 KOVO_IMAGE="$1"; WORKER_IMAGE="$2"; TARGET="$3"; BUDGET_USD="$4"; DURATION_MIN="$5"; BUDGET_REQUESTS="$6"
 SMOKE_DIR=/tmp/kovo-smoke
 KEY_PATH="$SMOKE_DIR/openrouter.key"
+COOKIE_JAR="$SMOKE_DIR/cookies.txt"
 CONTAINER=kovo-release-smoke
 DATA_DIR=/data/release-smoke/data
 OUT_DIR=/data/release-smoke
 say() { printf '[vm] %s\n' "$*" >&2; }
-health_code=0; ui_code=0; seed_ok=false; profile_model=null; cli_exit=-1
+health_code=0; ui_unauth_code=0; ui_code=0; seed_ok=false; profile_model=null; cli_exit=-1
 scan='{}'; worker_starts=0; worker_bad_exits=0; server_restarts=0; server_state=unknown; fatal_markers=0
 server_boot_error=""
 emit() {
   jq -cn \
     --arg kovoImage "$KOVO_IMAGE" --arg workerImage "$WORKER_IMAGE" --arg target "$TARGET" \
-    --argjson health "$health_code" --argjson ui "$ui_code" --argjson seedOk "$seed_ok" \
+    --argjson health "$health_code" --argjson uiUnauth "$ui_unauth_code" --argjson ui "$ui_code" \
+    --argjson seedOk "$seed_ok" \
     --argjson profileModel "$profile_model" --argjson cliExit "$cli_exit" --argjson scan "$scan" \
     --argjson workerStarts "$worker_starts" --argjson workerBadExits "$worker_bad_exits" \
     --argjson serverRestarts "$server_restarts" --arg serverState "$server_state" \
     --argjson fatalMarkers "$fatal_markers" --arg serverBootError "$server_boot_error" \
     '{kovoImage: $kovoImage, workerImage: $workerImage, target: $target,
-      healthHttp: $health, uiHttp: $ui, modelProfileSeeded: $seedOk, model: $profileModel,
+      healthHttp: $health, uiUnauthHttp: $uiUnauth, uiHttp: $ui, modelProfileSeeded: $seedOk, model: $profileModel,
       cliExit: $cliExit, status: ($scan.status // null), phase: ($scan.phase // null),
       probes: ($scan.probes // 0), findings: ($scan.findings // 0), confirmed: ($scan.confirmed // 0),
       costUsd: ($scan.costUsd // 0), workerCount: ($scan.workerCount // 0),
@@ -621,6 +624,7 @@ emitted=0; step=init
 finish() {
   local rc=$?
   shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"
+  shred -u "$COOKIE_JAR" 2>/dev/null || rm -f "$COOKIE_JAR"
   if [[ "$emitted" -eq 0 ]]; then
     printf 'KOVO_SMOKE_SUMMARY=%s\n' "$(emit | jq -c --arg step "$step" '. + {failedStep: $step}')"
     say "driver aborted during step '$step' (exit $rc)"
@@ -666,9 +670,30 @@ for _ in $(seq 1 60); do
 done
 step=http-checks
 if [[ "$health_code" =~ ^[0-9]+$ ]]; then health_code=$((10#$health_code)); else health_code=0; fi
-ui_code="$(curl -s -L --max-redirs 3 -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8000/ || true)"
-if [[ "$ui_code" =~ ^[0-9]+$ ]]; then ui_code=$((10#$ui_code)); else ui_code=0; fi
-say "GET /health -> $health_code, GET / -> $ui_code"
+# `GET /` is protected by a per-start one-time bootstrap secret (serve.ts writes it owner-only to
+# $KOVO_DATA_DIR/bootstrap). Unauthenticated requests must fail closed with 401; then the real
+# operator handshake runs: GET /?bootstrap=<secret> -> 303 + Set-Cookie -> GET / -> 200.
+# The secret is never echoed, logged, placed on argv (URL goes via `curl -K -` stdin), or emitted.
+ui_unauth_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8000/ || true)"
+if [[ "$ui_unauth_code" =~ ^[0-9]+$ ]]; then ui_unauth_code=$((10#$ui_unauth_code)); else ui_unauth_code=0; fi
+if [[ "$ui_unauth_code" -eq 200 ]]; then
+  ui_code=200
+elif [[ "$ui_unauth_code" -eq 401 ]]; then
+  : > "$COOKIE_JAR"
+  bootstrap_secret="$(docker exec "$CONTAINER" cat /data/bootstrap 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "$bootstrap_secret" =~ ^[a-f0-9]{64}$ ]]; then
+    ui_code="$(printf 'url = "http://127.0.0.1:8000/?bootstrap=%s"\n' "$bootstrap_secret" \
+      | curl -K - -s -L --max-redirs 3 -c "$COOKIE_JAR" -b "$COOKIE_JAR" -o /dev/null -w '%{http_code}' --max-time 10 \
+      || true)"
+  else
+    say "bootstrap secret missing or malformed in container (value redacted)"
+  fi
+  unset bootstrap_secret
+  if [[ "$ui_code" =~ ^[0-9]+$ ]]; then ui_code=$((10#$ui_code)); else ui_code=0; fi
+else
+  ui_code=0
+fi
+say "GET /health -> $health_code, unauthenticated GET / -> $ui_unauth_code, bootstrap-session GET / -> $ui_code"
 
 step=seed-model-profile
 seed_out="$(docker exec -i -w /app \
@@ -731,7 +756,7 @@ summary="$(emit)"
 emitted=1
 printf 'KOVO_SMOKE_SUMMARY=%s\n' "$summary"
 jq -e '
-  .healthHttp == 200 and .uiHttp == 200 and .modelProfileSeeded == true and
+  .healthHttp == 200 and (.uiUnauthHttp == 401 or .uiUnauthHttp == 200) and .uiHttp == 200 and .modelProfileSeeded == true and
   .status == "complete" and (.cliExit == 0 or .cliExit == 2) and
   .workerContainersStarted >= 1 and .errors.workerContainerCrashes == 0 and
   .errors.serverRestarts == 0 and .errors.serverState == "running" and .errors.fatalLogMarkers == 0
