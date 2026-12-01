@@ -1861,7 +1861,7 @@ test('20: V9-B11 freshId substitution in trace-proof-compiler, post-race GET rea
   })
   assert.equal(compiledEcon.ok, true)
   const scr = compiledEcon.script!
-  assert.ok(scr.includes('const freshId_1 ='), `expected freshId_1 extraction from POST 201:\n${scr}`)
+  assert.ok(scr.includes('let freshId_1 = "ord_live_4242"') && scr.includes('freshId_1 = (typeof step_1.json?.order?.id'), `expected hoisted freshId_1 extraction from POST 201:\n${scr}`)
   assert.ok(scr.includes('encodeURIComponent(String(freshId_1))'), `expected freshId_1 in downstream PATCH/race URLs:\n${scr}`)
   assert.ok(scr.includes('orderId: freshId_1'), `expected freshId_1 in downstream JSON body:\n${scr}`)
   assert.ok(scr.includes(JSON.stringify(dupBody)), `duplicate-key JSON body must be preserved verbatim:\n${scr}`)

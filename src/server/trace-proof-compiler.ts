@@ -1356,14 +1356,12 @@ function formatCollectionRetryBlockLines(params: {
   const { retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine, extraSelectorsByStep, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle } = params
   const { plans } = st
   const declaresCtrlInBlock = ctrlUsesRetryCb || ctrlInRetryAfterIdx >= 0
-  const out: string[] = [`  let ${retryCb.varName} = ${retryCb.candsVarName}[0]`]
+  const out: string[] = [`  ${retryCb.varName} = ${retryCb.candsVarName}[0]`]
   if (declaresCtrlInBlock) out.push('  let ctrl')
-  for (const cbs of extraSelectorsByStep.values()) for (const cb of cbs) out.push(`  let ${cb.varName}`)
   if (dynPreRb && readbackPlan && terminalIdx >= retryStartIdx) out.push('  let preRb')
   for (const rp of plans.slice(retryStartIdx)) {
     out.push(`  let step_${rp.stepNumber}`)
     for (const s of rp.seals) out.push(`  let ${s.varName}`)
-    for (const f of rp.freshIds) out.push(`  let ${f.varName}`)
     for (const v of rp.vars) out.push(`  let ${v.varName}`)
   }
   out.push(`  for (let _ci = 0; _ci < ${retryCb.candsVarName}.length; _ci++) {`, `    ${retryCb.varName} = ${retryCb.candsVarName}[_ci]`)
@@ -1512,6 +1510,19 @@ export function compileTraceToKovoVerifyScript(input: {
   const lines: string[] = ['export default async function (ctx) {', `  const ch = ctx.chain(${JSON.stringify(chainId)}, ${JSON.stringify(terminalVulnClass)})`]
   if (st.needsSha256) lines.push('  const _sha256 = async (s) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(s)))), b => b.toString(16).padStart(2, "0")).join("")')
   if (activeCollectionFresh.length > 0) lines.push(...formatCollectionSelectorHelpers(activeCollectionFresh.some(cb => Boolean(cb.postCreatorPlan))))
+  const seenHoistedFresh = new Set<string>()
+  for (const cb of activeCollectionFresh) {
+    if (seenHoistedFresh.has(cb.varName)) continue
+    seenHoistedFresh.add(cb.varName)
+    lines.push(`  let ${cb.varName} = ${JSON.stringify(cb.origId)}`)
+  }
+  for (const p of plans) {
+    for (const f of p.freshIds) {
+      if (seenHoistedFresh.has(f.varName)) continue
+      seenHoistedFresh.add(f.varName)
+      lines.push(`  let ${f.varName} = ${JSON.stringify(f.source.value)}`)
+    }
+  }
   const ctrlLine = (assignOnly = false, indent = '  ') => formatControlLine({ effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, assignOnly, indent })
   const ctrlPreview = !skipSynthEconCtrl ? ctrlLine() : ''
   const isIdentChar = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36
@@ -1542,7 +1553,7 @@ export function compileTraceToKovoVerifyScript(input: {
   const emitSelector = (cb: CollectionFreshIdPlan): void => {
     if (emittedSelectors.has(cb.varName)) return
     emittedSelectors.add(cb.varName)
-    lines.push(...formatCollectionSelectorLines({ cb, isRetryTarget: cb === retryCb, attackerPersona, allowedSet, allowMultiTenant: allowMultiTenantPersona, runOrigin, metaByHandle }))
+    lines.push(...formatCollectionSelectorLines({ cb, isRetryTarget: cb === retryCb, attackerPersona, allowedSet, allowMultiTenant: allowMultiTenantPersona, runOrigin, metaByHandle, assignOnly: true }))
   }
 
   const dynPreRb = Boolean(emitBaselineReadback && readbackPlan && readbackPlan.usesDynamicUrlOrBody)
@@ -1605,7 +1616,7 @@ export function compileTraceToKovoVerifyScript(input: {
     lines.push(
       isRaceStep ? `  const ${stepVar} = await ${formatRaceCall(p, raceConcurrency, dynPreRb, runOrigin, stepPersona)}` : `  const ${stepVar} = await ch.step(${formatTarget(p.exchange.origin, p.pathExpr, runOrigin, Boolean(p.signedUrlCapVar))}, ${formatPlanHttpOpts(p, undefined, { hopId: p.hopId, claimedDelta: `${p.exchange.method.toUpperCase()} ${p.deltaPath}` }, undefined, stepPersona)})`,
       ...p.seals.map(s => `  ${formatSealCall(s, stepVar)}`),
-      ...p.freshIds.map(f => formatFreshIdDecl(f, stepVar)),
+      ...p.freshIds.map(f => formatFreshIdDecl(f, stepVar, true)),
       ...p.vars.map(v => `  const ${v.varName} = ${stepJsAccess(v.source.jsAccess, stepVar)}`),
     )
     pushStepEdges(st.edges.filter(e => e.toStepIdx === i))

@@ -1610,4 +1610,85 @@ describe('optd-trace-compiler: compileTraceToKovoVerifyScript', () => {
     await loadCompiledEntrypoint(fallback.script!)(fbCtx)
     assert.equal(fbLog.proveArgs[0]!.oracleFamily, undefined)
   })
+
+  it('V9-B14: hoists all freshId_* declarations (collection + POST-created) before any step/ctrl/retry block with zero TDZ ReferenceError', async () => {
+    const exchanges: RecordedRequestExchange[] = [
+      // Hop 1 mutates payout `pay_101` BEFORE the GET collection list at hop 2,
+      // causing state_transition_binding to back-propagate `entityId: String(freshId_1)` onto step_1!
+      {
+        exchangeId: 'h1', origin: 'https://app.example.test', method: 'PATCH',
+        pathAndQuery: '/api/v1/payouts/pay_101/note', persona: 'member_a',
+        requestJson: { note: 'prep' }, status: 200, responseJson: { ok: true }, timestampMs: 10,
+      },
+      // Hop 2 lists payouts collection (2 pending items -> collectionFresh `freshId_1` with afterStepIdx = 1)
+      {
+        exchangeId: 'h2', origin: 'https://app.example.test', method: 'GET',
+        pathAndQuery: '/api/v1/payouts', persona: 'member_a',
+        status: 200,
+        responseJson: { payouts: [{ id: 'pay_101', status: 'pending' }, { id: 'pay_102', status: 'pending' }] },
+        timestampMs: 20,
+      },
+      // Hop 3 mutates `pay_101` (triggers collection retry block using `freshId_1`) AND creates a new receipt `rcpt_501` (`freshId_2`)!
+      {
+        exchangeId: 'h3', origin: 'https://app.example.test', method: 'POST',
+        pathAndQuery: '/api/v1/payouts/pay_101/receipts', persona: 'member_a',
+        requestJson: { reason: 'audit' }, status: 201,
+        responseJson: { receipt: { id: 'rcpt_501' } }, timestampMs: 30,
+      },
+      // Hop 4 updates the newly created receipt `rcpt_501` (`freshId_2`)
+      {
+        exchangeId: 'h4', origin: 'https://app.example.test', method: 'PATCH',
+        pathAndQuery: '/api/v1/receipts/rcpt_501/finalize', persona: 'member_a',
+        requestJson: { payoutId: 'pay_101', receiptId: 'rcpt_501' }, status: 200,
+        responseJson: { finalized: true }, timestampMs: 40,
+      },
+      // Hop 5 (terminal) approves payout `pay_101` referencing both `freshId_1` and `freshId_2`
+      {
+        exchangeId: 'h5', origin: 'https://app.example.test', method: 'POST',
+        pathAndQuery: '/api/v1/payouts/pay_101/approve', persona: 'member_a',
+        requestJson: { receiptId: 'rcpt_501' }, status: 200,
+        responseJson: { id: 'pay_101', status: 'approved' }, timestampMs: 50,
+      },
+    ]
+
+    const compiled = compileTraceToKovoVerifyScript({
+      submission: {
+        title: '5-hop multi-freshId collection + POST-created chain without TDZ',
+        vulnClass: 'privilege_escalation',
+        exchangeIds: ['h1', 'h2', 'h3', 'h4', 'h5'],
+        terminalExchangeId: 'h5',
+        attackerPersona: 'member_a',
+      },
+      exchanges,
+      allowedPersonas: ['member_a'],
+      runOrigin: 'https://app.example.test',
+    })
+    assert.equal(compiled.ok, true, `expected compilation to succeed, got: ${compiled.uncompilableReasons.join('; ')}`)
+    const scr = compiled.script!
+    // Both freshId_1 (collection) and freshId_2 (POST-created) MUST be hoisted with recorded defaults at top of function
+    const decl1Idx = scr.indexOf('let freshId_1 = "pay_101"')
+    const decl2Idx = scr.indexOf('let freshId_2 = "rcpt_501"')
+    const firstStepIdx = scr.indexOf('const step_1 =')
+    assert.ok(decl1Idx >= 0 && decl1Idx < firstStepIdx, `freshId_1 must be hoisted before step_1:\n${scr}`)
+    assert.ok(decl2Idx >= 0 && decl2Idx < firstStepIdx, `freshId_2 must be hoisted before step_1:\n${scr}`)
+    assert.ok(!scr.includes('const freshId_'), `no const freshId_* declarations should remain:\n${scr}`)
+    assert.equal(scr.match(/\blet freshId_1\b/g)?.length ?? 0, 1, `freshId_1 must be declared exactly once:\n${scr}`)
+    assert.equal(scr.match(/\blet freshId_2\b/g)?.length ?? 0, 1, `freshId_2 must be declared exactly once:\n${scr}`)
+
+    // Execute compiled script end-to-end: MUST NOT throw `ReferenceError: Cannot access 'freshId_1' before initialization`!
+    const { ctx, log } = createMockCtx([
+      { status: 200, json: { ok: true } }, // step_1 PATCH note
+      { status: 200, json: { payouts: [{ id: 'pay_101', status: 'approved' }, { id: 'pay_202', status: 'pending' }] } }, // step_2 GET payouts
+      { status: 403, json: { error: 'denied' } }, // ctrl inside retry loop on pay_202
+      { status: 201, json: { receipt: { id: 'rcpt_live_909' } } }, // step_3 POST receipts on pay_202 -> assigns freshId_2
+      { status: 200, json: { finalized: true } }, // step_4 PATCH finalize on rcpt_live_909
+      { status: 200, json: { id: 'pay_202', status: 'approved' } }, // step_5 POST approve on pay_202 with rcpt_live_909
+    ])
+    await loadCompiledEntrypoint(scr)(ctx)
+    assert.ok(log.httpCalls.some(c => c.target === '/api/v1/receipts/rcpt_live_909/finalize'),
+      `expected freshId_2 substituted in step_4 target, got: ${JSON.stringify(log.httpCalls.map(c => c.target))}`)
+    assert.ok(log.httpCalls.some(c => c.target === '/api/v1/payouts/pay_202/approve'),
+      `expected freshId_1 substituted in step_5 target, got: ${JSON.stringify(log.httpCalls.map(c => c.target))}`)
+    assert.equal(log.proveArgs.length, 1, 'ch.prove must execute cleanly after all 5 hops')
+  })
 })

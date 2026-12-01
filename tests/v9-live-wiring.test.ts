@@ -2298,7 +2298,7 @@ test('19: V9-B12 live PayGrid consumed-entity replay (directory -> invites/resol
   }
 })
 
-test('20: V9-B13 single wb_plan stall fails over without poisoning primary provider, whitebox-planner trims >56K boilerplate, and temporal_revocation matcher extracts revocation+control', async () => {
+test('20: V9-B13/B14 single wb_plan stall fails over fast (35s/75s) without poisoning primary, whitebox-planner preserves <=120K untruncated & compacts >120K, and temporal_revocation matcher extracts revocation+control', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b13-wb-isolation-'))
   const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
@@ -2361,11 +2361,15 @@ test('20: V9-B13 single wb_plan stall fails over without poisoning primary provi
     const pool = resolveProfilePoolForRole('tactical', privateModelProfiles(storage))
     assert.equal(pool[0]!.name, 'Primary-V9-B13')
 
-    // 1) Planner timeout floor grants >=120s total while normal turns stay <=90s.
+    // 1) V9-B14: Planner timeout defaults to fast 35s first-event / 75s total failover while preserving explicit overrides.
     const normalTo = resolveV9TurnTimeouts(pool[0]!, 300_000)
     const plannerTo = resolveV9TurnTimeouts(pool[0]!, 300_000, undefined, { isOneShotPlanner: true })
+    const overridePlannerTo = resolveV9TurnTimeouts(pool[0]!, 300_000, { firstEventTimeoutMs: 12_000, totalTimeoutMs: 40_000 }, { isOneShotPlanner: true })
     assert.ok(normalTo.totalTimeoutMs <= 90_000, `normal turn totalTimeoutMs should stay <=90s, got ${normalTo.totalTimeoutMs}`)
-    assert.ok(plannerTo.totalTimeoutMs >= 120_000, `planner turn totalTimeoutMs should allow >=120s, got ${plannerTo.totalTimeoutMs}`)
+    assert.equal(plannerTo.firstEventTimeoutMs, 35_000, `planner turn firstEventTimeoutMs should be 35s, got ${plannerTo.firstEventTimeoutMs}`)
+    assert.equal(plannerTo.totalTimeoutMs, 75_000, `planner turn totalTimeoutMs should be 75s, got ${plannerTo.totalTimeoutMs}`)
+    assert.equal(overridePlannerTo.firstEventTimeoutMs, 12_000, 'explicit firstEventTimeoutMs override must be preserved on planner turns')
+    assert.equal(overridePlannerTo.totalTimeoutMs, 40_000, 'explicit totalTimeoutMs override must be preserved on planner turns')
 
     const setup = await setupApprovedRun(storage, {
       environment: 'local-lab', seeds: ['http://127.0.0.1:49991'], tier: 2, budgetUsd: 2, budgetRequests: 50,
@@ -2379,14 +2383,16 @@ test('20: V9-B13 single wb_plan stall fails over without poisoning primary provi
       checkRunLimit: () => null, assertRunLimit: () => undefined,
     })
 
-    // 2) Pack >75KB repo with heavy comment/type/CSS boilerplate + real route handlers -> must pack <=56KB and trim boilerplate.
+    // 2) V9-B14: Pack ~75KB repo UNTRUNCATED under restored 120K default budget (zero stripping under 120K),
+    // and verify compaction triggers only when raw source exceeds 120,000 chars.
     mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
     mkdirSync(join(repoDir, 'services', 'idp'), { recursive: true })
-    const bigComments = Array.from({ length: 240 }, (_, i) => `// boilerplate comment line ${i} ${'z'.repeat(80)}`).join('\n')
-    const bigTypes = `export interface GiantUnusedDto {\n${Array.from({ length: 180 }, (_, i) => `  field_${i}: string`).join('\n')}\n}\n`
-    writeFileSync(join(repoDir, 'services', 'api', 'routes.ts'), `${bigComments}\n${bigTypes}\napp.post('/api/v1/payouts/:id/approve', (req, res) => res.json({ ok: true }))\n`, 'utf8')
+    const bigComments = Array.from({ length: 120 }, (_, i) => `// boilerplate comment line ${i} ${'z'.repeat(60)}`).join('\n')
+    const bigTypes = `export interface GiantUnusedDto {\n${Array.from({ length: 100 }, (_, i) => `  field_${i}: string`).join('\n')}\n}\n`
+    for (let f = 0; f < 6; f += 1) {
+      writeFileSync(join(repoDir, 'services', 'api', `routes_${f}.ts`), `${bigComments}\n${bigTypes}\napp.post('/api/v1/payouts/:id/approve_${f}', (req, res) => res.json({ ok: true }))\n`, 'utf8')
+    }
     writeFileSync(join(repoDir, 'services', 'idp', 'auth.ts'), `${bigComments}\napp.post('/api/v1/sessions/revoke', (req, res) => res.json({ revoked: true }))\n`, 'utf8')
-    writeFileSync(join(repoDir, 'services', 'api', 'styles.ts'), `export const styles = \`\n${Array.from({ length: 300 }, (_, i) => `.cls-${i} { color: red; padding: ${i}px; }`).join('\n')}\n\`\n`, 'utf8')
 
     const statsBox: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number } | null } = { current: null }
     const planned = await planWhiteBoxHypotheses({
@@ -2394,11 +2400,30 @@ test('20: V9-B13 single wb_plan stall fails over without poisoning primary provi
       onStats: s => { statsBox.current = s },
       turnDriver: driver,
     })
-    assert.ok(statsBox.current !== null && statsBox.current.sourceChars > 0 && statsBox.current.sourceChars <= 56_000,
-      `expected snappy <=56,000 char whitebox packing, got: ${JSON.stringify(statsBox.current)}`)
+    assert.ok(statsBox.current !== null && statsBox.current.sourceChars > 56_000 && statsBox.current.sourceChars <= 120_000,
+      `expected untruncated 56K..120K whitebox packing under restored 120K budget, got: ${JSON.stringify(statsBox.current)}`)
     assert.equal(planned.length, 1, 'backup should serve the single stalled wb_plan turn')
     assert.equal(primaryCalls, 1, 'primary should be attempted once on wb_plan')
     assert.equal(backupCalls, 1, 'backup should serve wb_plan after primary stall')
+
+    // Adding enough extra boilerplate to push raw source >120K triggers compaction and stays <=120,000 chars.
+    for (let f = 6; f < 14; f += 1) {
+      writeFileSync(join(repoDir, 'services', 'api', `extra_${f}.ts`), `${bigComments}\n${bigTypes}\napp.get('/api/v1/extra/${f}', (req, res) => res.json({ ok: true }))\n`, 'utf8')
+    }
+    const compactStatsBox: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number } | null } = { current: null }
+    let compactPrompt = ''
+    await planWhiteBoxHypotheses({
+      repoDir, allowedOrigins: ['http://127.0.0.1:49991'], allowedPersonas: ['member_a'],
+      onStats: s => { compactStatsBox.current = s },
+      turnDriver: async req => {
+        compactPrompt = req.messages.map(m => m.content).join('\n')
+        return [{ tool: 'complete', summary: '[]' }]
+      },
+    })
+    assert.ok(compactStatsBox.current !== null && compactStatsBox.current.sourceChars > 0 && compactStatsBox.current.sourceChars <= 120_000,
+      `expected compacted <=120,000 char whitebox packing when raw exceeds 120K, got: ${JSON.stringify(compactStatsBox.current)}`)
+    assert.ok(!compactPrompt.includes('boilerplate comment line 0'), 'compaction should trim comment boilerplate once >120K threshold is exceeded')
+    assert.ok(compactPrompt.includes('/api/v1/payouts/:id/approve_0'), 'compaction must preserve route handler lines')
 
     const failoverEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.provider_failover')
     assert.equal(failoverEv?.detail?.oneShotPlannerIsolated, true, 'wb_plan failover must be flagged as isolated')

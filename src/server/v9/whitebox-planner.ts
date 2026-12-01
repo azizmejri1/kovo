@@ -28,7 +28,7 @@ export interface WhiteBoxPlanInput {
 
 interface CandidateFile { readonly relPath: string; readonly fullPath: string; readonly score: number; readonly focusLines: readonly number[] }
 
-const DEFAULT_MAX_SOURCE_CHARS = 56_000, SNAPPY_COMPACT_THRESHOLD_CHARS = 56_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 12_000
+const DEFAULT_MAX_SOURCE_CHARS = 120_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 16_000
 const MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400, MAX_PACKED_FILES = 32
 const MAX_LINE_CHARS = 240, MAX_HYPOTHESES = 8, MAX_XRAY_BRIEF_CHARS = 3200
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
@@ -254,7 +254,7 @@ function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: num
   }
   if (loaded.length === 0) return { packed: '', filesPacked: 0, sourceChars: 0, packedPaths: [] }
 
-  const compactMode = totalRawChars > SNAPPY_COMPACT_THRESHOLD_CHARS || totalRawChars > maxSourceChars
+  const compactMode = totalRawChars > maxSourceChars
   const prepared = loaded.map(item => {
     const indices = compactMode ? compactBoilerplateLineIndices(item.rawLines) : Array.from({ length: item.rawLines.length }, (_, i) => i)
     let estBody = 0

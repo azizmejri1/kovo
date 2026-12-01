@@ -45,8 +45,9 @@ export interface V9TurnDriverDeps {
 const MIN_V9_LLM_TURNS = 480
 const MAX_V9_LLM_TURNS = 1200
 const MAX_NON_REASONING_IDLE_MS = 30_000
-const PLANNER_MIN_FIRST_EVENT_MS = 60_000
-const PLANNER_MIN_TOTAL_MS = 120_000
+const PLANNER_FIRST_EVENT_MS = 35_000
+const PLANNER_IDLE_MS = 35_000
+const PLANNER_TOTAL_MS = 75_000
 const MAX_TURN_TOTAL_MS = 180_000
 const ZERO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }
 
@@ -91,9 +92,13 @@ export function resolveV9TurnTimeouts(
 ): { firstEventTimeoutMs: number; idleTimeoutMs: number; totalTimeoutMs: number } {
   const policy = resolveProviderRuntimePolicy(candidate, { role: 'tactical', purpose: 'worker' })
   const isPlanner = opts?.isOneShotPlanner === true
-  const baseFirst = isPlanner ? Math.max(policy.noTokenWatchdogMs, PLANNER_MIN_FIRST_EVENT_MS) : policy.noTokenWatchdogMs
-  const baseIdle = policy.reasoningCapable ? baseFirst : Math.min(isPlanner ? PLANNER_MIN_FIRST_EVENT_MS : MAX_NON_REASONING_IDLE_MS, baseFirst)
-  const baseTotal = Math.min(MAX_TURN_TOTAL_MS, Math.max(baseFirst * 2, isPlanner ? PLANNER_MIN_TOTAL_MS : 90_000))
+  const baseFirst = isPlanner ? PLANNER_FIRST_EVENT_MS : policy.noTokenWatchdogMs
+  const baseIdle = isPlanner
+    ? PLANNER_IDLE_MS
+    : (policy.reasoningCapable ? baseFirst : Math.min(MAX_NON_REASONING_IDLE_MS, baseFirst))
+  const baseTotal = isPlanner
+    ? PLANNER_TOTAL_MS
+    : Math.min(MAX_TURN_TOTAL_MS, Math.max(baseFirst * 2, 90_000))
   const firstRaw = typeof overrides?.firstEventTimeoutMs === 'number' && overrides.firstEventTimeoutMs > 0 ? overrides.firstEventTimeoutMs : baseFirst
   const idleRaw = typeof overrides?.idleTimeoutMs === 'number' && overrides.idleTimeoutMs > 0 ? overrides.idleTimeoutMs : baseIdle
   const totalRaw = typeof overrides?.totalTimeoutMs === 'number' && overrides.totalTimeoutMs > 0 ? overrides.totalTimeoutMs : baseTotal
