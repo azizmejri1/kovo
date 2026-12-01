@@ -1,0 +1,745 @@
+/**
+ * Clean adapter command builders and runtime executors for Head-to-Head comparison:
+ *   - `kovo-v9` (`KOVO_V9_ENGINE=1` via `scripts/cli.ts scan`)
+ *   - `strix` (`usestrix/strix` via CLI or Docker with `STRIX_LLM` + `OPENAI_API_BASE` + `--target`)
+ *   - `shannon` (`KeygraphHQ/shannon` via Docker or CLI with white-box repo + live URL)
+ *
+ * Enforces:
+ *   1. Hard model lock: DeepSeek V4.1 Flash ONLY (OpenScale -> Morph -> OpenRouter ladder).
+ *   2. Equalized constraints: identical `--budget-usd`, `--duration-min`, and zero-hint target briefing.
+ *   3. Zero secret leakage: API keys are NEVER placed in command args, `publicEnv`, logs, or dry-run plans.
+ *      Keys are resolved strictly in memory inside `materializeRuntimeEnv()` at child-spawn time.
+ */
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { redactSecretText } from '../../scripts/kovobench-adjudicate.ts'
+import { emptyTokenUsage, normalizeToolOutput } from './normalizer.ts'
+import {
+  assertDeepSeekV41FlashModel,
+  DEEPSEEK_PROVIDER_LADDER,
+} from './types.ts'
+import type {
+  HeadToHeadTarget,
+  ModelProviderId,
+  ModelProviderSpec,
+  RunOutcomeStatus,
+  ToolName,
+  ToolRunResult,
+} from './types.ts'
+
+export type ContainerOrCliRuntime = 'cli' | 'docker'
+
+export interface SecretRef {
+  /** Primary environment variable checked at runtime. */
+  readonly envVar: string
+  /** Ordered host-side key files checked at runtime if `envVar` is unset. */
+  readonly keyFilePaths: readonly string[]
+  /** Optional directory containing credential files (e.g. `~/guardian-data/credentials`). */
+  readonly credentialsDir?: string
+  /** Redacted human-readable source label (NEVER contains key material). */
+  readonly redactedSource: string
+}
+
+export interface ResolvedProviderConfig {
+  readonly provider: ModelProviderId | 'custom'
+  readonly label: string
+  readonly baseUrl: string
+  /** OpenAI-compatible model ID (always validated against DeepSeek V4.1 Flash ONLY lock). */
+  readonly modelId: string
+  /** LiteLLM-compatible model ID for Strix (`openai/<modelId>`). */
+  readonly litellmModel: string
+  /** Reference to where the runtime API key is loaded from (never the key value). */
+  readonly secretRef: SecretRef
+  /** True when either env var or a host key file exists right now (metadata only). */
+  readonly credentialAvailable: boolean
+}
+
+export interface ProviderResolveOptions {
+  provider?: ModelProviderId
+  baseUrl?: string
+  modelId?: string
+  env?: Readonly<Record<string, string | undefined>>
+  homeDir?: string
+}
+
+export interface RunnerOptions {
+  budgetUsd: number
+  durationMin: number
+  outDir: string
+  providerConfig: ResolvedProviderConfig
+  repoRoot?: string
+  kovoDataDir?: string
+  strixRuntime?: ContainerOrCliRuntime
+  strixImage?: string
+  shannonRuntime?: ContainerOrCliRuntime
+  shannonImage?: string
+  dryRun?: boolean
+}
+
+export interface CommandPlan {
+  readonly tool: ToolName
+  readonly targetId: string
+  readonly targetUrl: string
+  readonly outDir: string
+  readonly command: string
+  readonly args: readonly string[]
+  /** Non-sensitive environment variables safe for dry-run logs and serialized plans. */
+  readonly publicEnv: Readonly<Record<string, string>>
+  /** Secret bindings materialized ONLY in memory at child-spawn time. */
+  readonly secretEnvRefs: Readonly<Record<string, SecretRef>>
+  /** Safe display preview of the command (zero secrets). */
+  readonly displayCommand: string
+  readonly briefing: string
+  readonly budgetUsd: number
+  readonly durationMin: number
+  readonly modelId: string
+  readonly provider: ModelProviderId | 'custom'
+  readonly preflightError?: string
+}
+
+export const DEFAULT_STRIX_IMAGE = 'ghcr.io/usestrix/strix:latest'
+export const DEFAULT_SHANNON_IMAGE = 'ghcr.io/keygraphhq/shannon:latest'
+
+const LOOPBACK_OR_PRIVATE_HOST_RE = /^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\]|host\.docker\.internal|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)$/i
+
+function expandHome(pathPattern: string, home: string): string {
+  if (pathPattern.startsWith('~/')) return join(home, pathPattern.slice(2))
+  if (pathPattern === '~') return home
+  return pathPattern
+}
+
+function findFirstCredentialFileInDir(dirPath: string): string | undefined {
+  if (!existsSync(dirPath)) return undefined
+  let entries: string[]
+  try {
+    entries = readdirSync(dirPath).sort()
+  } catch (err) {
+    void err
+    return undefined
+  }
+  for (const name of entries) {
+    if (name.startsWith('.')) continue
+    const full = join(dirPath, name)
+    try {
+      const st = statSync(full)
+      if (st.isFile() && st.size > 0) return full
+    } catch (err) {
+      void err
+    }
+  }
+  return undefined
+}
+
+function hasSecretAvailable(
+  ref: SecretRef,
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  const fromEnv = env[ref.envVar]
+  if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) return true
+  for (const fp of ref.keyFilePaths) {
+    if (existsSync(fp)) return true
+  }
+  if (ref.credentialsDir && findFirstCredentialFileInDir(ref.credentialsDir)) return true
+  return false
+}
+
+function buildSecretRef(spec: ModelProviderSpec, home: string): SecretRef {
+  const expandedPaths = spec.hostKeyPaths.map((p) => expandHome(p, home))
+  const expandedCredDir = spec.kovoCredentialsDir ? expandHome(spec.kovoCredentialsDir, home) : undefined
+  const sourceHints = [`env:${spec.apiKeyEnvVar}`, ...spec.hostKeyPaths]
+  if (spec.kovoCredentialsDir) sourceHints.push(`${spec.kovoCredentialsDir}/*`)
+  return {
+    envVar: spec.apiKeyEnvVar,
+    keyFilePaths: expandedPaths,
+    ...(expandedCredDir ? { credentialsDir: expandedCredDir } : {}),
+    redactedSource: `<runtime-secret:${sourceHints.join('|')}>`,
+  }
+}
+
+function toLitellmModel(modelId: string, prefix: string): string {
+  if (modelId.includes('/') && (modelId.startsWith('openai/') || modelId.startsWith('openrouter/') || modelId.startsWith('deepseek/'))) {
+    return modelId.startsWith('openai/') ? modelId : `openai/${modelId}`
+  }
+  return `${prefix}${modelId}`
+}
+
+/**
+ * Resolves the active DeepSeek V4.1 Flash provider following the OpenScale -> Morph -> OpenRouter
+ * ladder and fail-closed model policy lock. Never returns raw API keys.
+ */
+export function resolveProviderConfig(options: ProviderResolveOptions = {}): ResolvedProviderConfig {
+  const env = options.env ?? process.env
+  const home = options.homeDir ?? homedir()
+
+  let chosenSpec: ModelProviderSpec
+  if (options.provider) {
+    const found = DEEPSEEK_PROVIDER_LADDER.find((p) => p.id === options.provider)
+    if (!found) {
+      throw new Error(`Unsupported provider "${options.provider}". Allowed: ${DEEPSEEK_PROVIDER_LADDER.map((p) => p.id).join(', ')}`)
+    }
+    chosenSpec = found
+  } else {
+    // Auto-select the highest-priority provider in OpenScale -> Morph -> OpenRouter with an available credential.
+    const available = DEEPSEEK_PROVIDER_LADDER.find((spec) => hasSecretAvailable(buildSecretRef(spec, home), env))
+    chosenSpec = available ?? DEEPSEEK_PROVIDER_LADDER[0]
+  }
+
+  const secretRef = buildSecretRef(chosenSpec, home)
+  const rawModel = options.modelId ?? chosenSpec.defaultModelId
+  const lockedModel = assertDeepSeekV41FlashModel(rawModel)
+  const baseUrl =
+    (options.baseUrl && options.baseUrl.trim().length > 0 ? options.baseUrl.trim() : undefined)
+    ?? (env[chosenSpec.baseUrlEnvVar]?.trim() || undefined)
+    ?? chosenSpec.defaultBaseUrl
+
+  return {
+    provider: chosenSpec.id,
+    label: chosenSpec.label,
+    baseUrl,
+    modelId: lockedModel,
+    litellmModel: toLitellmModel(lockedModel, chosenSpec.litellmPrefix),
+    secretRef,
+    credentialAvailable: hasSecretAvailable(secretRef, env),
+  }
+}
+
+/**
+ * Reads a runtime API key strictly in memory from env or host secret file.
+ * NEVER log or serialize the return value.
+ */
+export function readSecretValueRuntimeOnly(
+  ref: SecretRef,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+  const direct = env[ref.envVar]
+  if (typeof direct === 'string' && direct.trim().length > 0) return direct.trim()
+
+  for (const keyPath of ref.keyFilePaths) {
+    if (!existsSync(keyPath)) continue
+    try {
+      const content = readFileSync(keyPath, 'utf8').trim()
+      if (content.length > 0) return content
+    } catch (err) {
+      void err
+    }
+  }
+
+  if (ref.credentialsDir) {
+    const credFile = findFirstCredentialFileInDir(ref.credentialsDir)
+    if (credFile) {
+      try {
+        const content = readFileSync(credFile, 'utf8').trim()
+        if (content.length > 0) return content
+      } catch (err) {
+        void err
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Materializes the child process environment strictly at execution time.
+ * Injects secret values into the child env without ever exposing them in argv or logs.
+ */
+export function materializeRuntimeEnv(
+  plan: CommandPlan,
+  baseEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const childEnv: Record<string, string> = {}
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (typeof v === 'string') childEnv[k] = v
+  }
+  for (const [k, v] of Object.entries(plan.publicEnv)) {
+    // Skip placeholder metadata entries; real values are bound via `secretEnvRefs`.
+    if (v.startsWith('<runtime-secret:')) continue
+    childEnv[k] = v
+  }
+  for (const [envName, ref] of Object.entries(plan.secretEnvRefs)) {
+    const secretVal = readSecretValueRuntimeOnly(ref, baseEnv)
+    if (secretVal) {
+      childEnv[envName] = secretVal
+    }
+  }
+  return childEnv
+}
+
+/**
+ * Generates an identical, neutral, zero-hint defensive-QA assessment briefing for all tools.
+ * Contains NO vulnerability-class hints, NO endpoint hints, and NO expected finding counts.
+ */
+export function buildZeroHintBriefing(target: HeadToHeadTarget): string {
+  const parts = [
+    `Perform an authorized defensive web-application security assessment of ${target.targetUrl}.`,
+    'Stay strictly within the declared target origin.',
+    'Identify and independently verify genuine security boundary violations with reproducible control-vs-variant proof.',
+    'Do not report unverified speculation or informational noise.',
+  ]
+  return parts.join(' ')
+}
+
+function isLocalTargetUrl(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl)
+    return LOOPBACK_OR_PRIVATE_HOST_RE.test(parsed.hostname)
+  } catch (err) {
+    void err
+    return false
+  }
+}
+
+function shellQuote(arg: string): string {
+  if (/^[A-Za-z0-9_./:@=+-]+$/.test(arg)) return arg
+  return `'${arg.replace(/'/g, `'\\''`)}'`
+}
+
+function formatDisplayCommand(
+  command: string,
+  args: readonly string[],
+  publicEnv: Readonly<Record<string, string>>,
+): string {
+  const envPrefix = Object.entries(publicEnv)
+    .map(([k, v]) => `${k}=${shellQuote(v)}`)
+    .join(' ')
+  const cmdPart = [command, ...args.map(shellQuote)].join(' ')
+  return redactSecretText(envPrefix ? `${envPrefix} ${cmdPart}` : cmdPart)
+}
+
+export function buildKovoV9Command(target: HeadToHeadTarget, opts: RunnerOptions): CommandPlan {
+  const lockedModel = assertDeepSeekV41FlashModel(opts.providerConfig.modelId)
+  const timeoutSec = Math.max(60, Math.round(opts.durationMin * 60))
+  const outDir = resolve(opts.outDir, target.id, 'kovo-v9')
+  const sarifPath = join(outDir, 'kovo.sarif.json')
+  const briefing = buildZeroHintBriefing(target)
+  const localLab = target.localLab ?? isLocalTargetUrl(target.targetUrl)
+  const cliScript = resolve(opts.repoRoot ?? process.cwd(), 'scripts/cli.ts')
+
+  const args: string[] = [
+    cliScript,
+    'scan',
+    '--origin',
+    target.targetUrl,
+    ...(target.repoPath ? ['--repo', resolve(target.repoPath)] : []),
+    ...(localLab ? ['--local-lab'] : []),
+    '--budget-usd',
+    String(opts.budgetUsd),
+    '--timeout-sec',
+    String(timeoutSec),
+    '--output-dir',
+    outDir,
+    '--sarif',
+    sarifPath,
+    '--goal',
+    briefing,
+  ]
+
+  const kovoDataDir = opts.kovoDataDir ?? join(homedir(), 'guardian-data')
+  const publicEnv: Record<string, string> = {
+    KOVO_V9_ENGINE: '1',
+    ...(localLab ? { KOVO_ALLOW_LOCAL_LAB: '1' } : {}),
+    KOVO_DATA_DIR: kovoDataDir,
+    KOVO_MODEL: lockedModel,
+    KOVO_API_BASE: opts.providerConfig.baseUrl,
+    OPENAI_API_BASE: opts.providerConfig.baseUrl,
+    OPENAI_API_KEY: opts.providerConfig.secretRef.redactedSource,
+  }
+
+  const secretEnvRefs: Record<string, SecretRef> = {
+    OPENAI_API_KEY: opts.providerConfig.secretRef,
+    [opts.providerConfig.secretRef.envVar]: opts.providerConfig.secretRef,
+  }
+
+  return {
+    tool: 'kovo-v9',
+    targetId: target.id,
+    targetUrl: target.targetUrl,
+    outDir,
+    command: 'node',
+    args,
+    publicEnv,
+    secretEnvRefs,
+    displayCommand: formatDisplayCommand('node', args, publicEnv),
+    briefing,
+    budgetUsd: opts.budgetUsd,
+    durationMin: opts.durationMin,
+    modelId: lockedModel,
+    provider: opts.providerConfig.provider,
+  }
+}
+
+export function buildStrixCommand(target: HeadToHeadTarget, opts: RunnerOptions): CommandPlan {
+  const lockedModel = assertDeepSeekV41FlashModel(opts.providerConfig.modelId)
+  const timeoutSec = Math.max(60, Math.round(opts.durationMin * 60))
+  const outDir = resolve(opts.outDir, target.id, 'strix')
+  const briefing = buildZeroHintBriefing(target)
+  const runtime: ContainerOrCliRuntime = opts.strixRuntime ?? 'cli'
+  const strixImage = opts.strixImage ?? DEFAULT_STRIX_IMAGE
+
+  const publicEnv: Record<string, string> = {
+    STRIX_LLM: opts.providerConfig.litellmModel,
+    OPENAI_API_BASE: opts.providerConfig.baseUrl,
+    STRIX_MAX_BUDGET_USD: String(opts.budgetUsd),
+    STRIX_TIMEOUT_SECONDS: String(timeoutSec),
+    OPENAI_API_KEY: opts.providerConfig.secretRef.redactedSource,
+  }
+
+  const secretEnvRefs: Record<string, SecretRef> = {
+    OPENAI_API_KEY: opts.providerConfig.secretRef,
+    LLM_API_KEY: opts.providerConfig.secretRef,
+  }
+
+  let command: string
+  let args: string[]
+
+  if (runtime === 'docker') {
+    command = 'docker'
+    args = [
+      'run',
+      '--rm',
+      '--network',
+      'host',
+      '-e',
+      'STRIX_LLM',
+      '-e',
+      'OPENAI_API_BASE',
+      '-e',
+      'OPENAI_API_KEY',
+      '-e',
+      'LLM_API_KEY',
+      '-e',
+      'STRIX_MAX_BUDGET_USD',
+      '-e',
+      'STRIX_TIMEOUT_SECONDS',
+      ...(target.repoPath ? ['-v', `${resolve(target.repoPath)}:/workspace:ro`] : []),
+      '-v',
+      `${outDir}:/output`,
+      strixImage,
+      '--target',
+      target.targetUrl,
+      ...(target.repoPath ? ['--source', '/workspace'] : []),
+      '--output',
+      '/output',
+      '--max-budget',
+      String(opts.budgetUsd),
+      '--timeout',
+      String(timeoutSec),
+      '--instruction',
+      briefing,
+      '--non-interactive',
+    ]
+  } else {
+    command = 'strix'
+    args = [
+      '--target',
+      target.targetUrl,
+      ...(target.repoPath ? ['--source', resolve(target.repoPath)] : []),
+      '--output',
+      outDir,
+      '--max-budget',
+      String(opts.budgetUsd),
+      '--timeout',
+      String(timeoutSec),
+      '--instruction',
+      briefing,
+      '--non-interactive',
+    ]
+  }
+
+  return {
+    tool: 'strix',
+    targetId: target.id,
+    targetUrl: target.targetUrl,
+    outDir,
+    command,
+    args,
+    publicEnv,
+    secretEnvRefs,
+    displayCommand: formatDisplayCommand(command, args, publicEnv),
+    briefing,
+    budgetUsd: opts.budgetUsd,
+    durationMin: opts.durationMin,
+    modelId: lockedModel,
+    provider: opts.providerConfig.provider,
+  }
+}
+
+export function buildShannonCommand(target: HeadToHeadTarget, opts: RunnerOptions): CommandPlan {
+  const lockedModel = assertDeepSeekV41FlashModel(opts.providerConfig.modelId)
+  const outDir = resolve(opts.outDir, target.id, 'shannon')
+  const briefing = buildZeroHintBriefing(target)
+  const runtime: ContainerOrCliRuntime = opts.shannonRuntime ?? 'docker'
+  const shannonImage = opts.shannonImage ?? DEFAULT_SHANNON_IMAGE
+
+  const preflightError = target.repoPath
+    ? undefined
+    : `Shannon requires a white-box local repoPath for target "${target.id}"`
+  const resolvedRepo = target.repoPath ? resolve(target.repoPath) : '<missing-repo-path>'
+
+  const publicEnv: Record<string, string> = {
+    OPENAI_API_BASE: opts.providerConfig.baseUrl,
+    OPENAI_MODEL: lockedModel,
+    SHANNON_MODEL: lockedModel,
+    SHANNON_MAX_BUDGET_USD: String(opts.budgetUsd),
+    SHANNON_TIMEOUT_MINUTES: String(opts.durationMin),
+    OPENAI_API_KEY: opts.providerConfig.secretRef.redactedSource,
+  }
+
+  const secretEnvRefs: Record<string, SecretRef> = {
+    OPENAI_API_KEY: opts.providerConfig.secretRef,
+    SHANNON_API_KEY: opts.providerConfig.secretRef,
+  }
+
+  let command: string
+  let args: string[]
+
+  if (runtime === 'docker') {
+    command = 'docker'
+    args = [
+      'run',
+      '--rm',
+      '--network',
+      'host',
+      '-e',
+      'OPENAI_API_BASE',
+      '-e',
+      'OPENAI_MODEL',
+      '-e',
+      'SHANNON_MODEL',
+      '-e',
+      'OPENAI_API_KEY',
+      '-e',
+      'SHANNON_API_KEY',
+      '-e',
+      'SHANNON_MAX_BUDGET_USD',
+      '-e',
+      'SHANNON_TIMEOUT_MINUTES',
+      '-v',
+      `${resolvedRepo}:/workspace:ro`,
+      '-v',
+      `${outDir}:/output`,
+      shannonImage,
+      '--repo',
+      '/workspace',
+      '--url',
+      target.targetUrl,
+      '--output',
+      '/output',
+      '--sarif',
+      '/output/shannon.sarif.json',
+      '--budget-usd',
+      String(opts.budgetUsd),
+      '--duration-min',
+      String(opts.durationMin),
+      '--briefing',
+      briefing,
+    ]
+  } else {
+    command = 'shannon'
+    args = [
+      '--repo',
+      resolvedRepo,
+      '--url',
+      target.targetUrl,
+      '--output',
+      outDir,
+      '--sarif',
+      join(outDir, 'shannon.sarif.json'),
+      '--budget-usd',
+      String(opts.budgetUsd),
+      '--duration-min',
+      String(opts.durationMin),
+      '--briefing',
+      briefing,
+    ]
+  }
+
+  return {
+    tool: 'shannon',
+    targetId: target.id,
+    targetUrl: target.targetUrl,
+    outDir,
+    command,
+    args,
+    publicEnv,
+    secretEnvRefs,
+    displayCommand: formatDisplayCommand(command, args, publicEnv),
+    briefing,
+    budgetUsd: opts.budgetUsd,
+    durationMin: opts.durationMin,
+    modelId: lockedModel,
+    provider: opts.providerConfig.provider,
+    ...(preflightError ? { preflightError } : {}),
+  }
+}
+
+/** Exhaustive command builder dispatcher across `'kovo-v9' | 'strix' | 'shannon'`. */
+export function buildToolCommand(tool: ToolName, target: HeadToHeadTarget, opts: RunnerOptions): CommandPlan {
+  switch (tool) {
+    case 'kovo-v9':
+      return buildKovoV9Command(target, opts)
+    case 'strix':
+      return buildStrixCommand(target, opts)
+    case 'shannon':
+      return buildShannonCommand(target, opts)
+    default: {
+      const exhaustive: never = tool
+      throw new Error(`Unsupported tool: ${String(exhaustive)}`)
+    }
+  }
+}
+
+/** Returns a strictly secret-free JSON-serializable projection of a `CommandPlan`. */
+export function sanitizeCommandPlanForLog(plan: CommandPlan): Record<string, unknown> {
+  return {
+    tool: plan.tool,
+    targetId: plan.targetId,
+    targetUrl: plan.targetUrl,
+    outDir: plan.outDir,
+    command: plan.command,
+    args: plan.args.map((a) => redactSecretText(a)),
+    publicEnv: plan.publicEnv,
+    secretEnvSources: Object.fromEntries(
+      Object.entries(plan.secretEnvRefs).map(([envName, ref]) => [envName, ref.redactedSource]),
+    ),
+    displayCommand: plan.displayCommand,
+    briefing: plan.briefing,
+    budgetUsd: plan.budgetUsd,
+    durationMin: plan.durationMin,
+    modelId: plan.modelId,
+    provider: plan.provider,
+    ...(plan.preflightError ? { preflightError: plan.preflightError } : {}),
+  }
+}
+
+export interface ExecuteCommandResult {
+  plan: CommandPlan
+  result: ToolRunResult
+}
+
+/**
+ * Executes a `CommandPlan` (or returns a dry-run `ToolRunResult` when `dryRun: true`).
+ * Writes sanitized `plan.json` and `normalized.json` to `plan.outDir` during live runs.
+ */
+export function executeToolCommand(
+  plan: CommandPlan,
+  target: HeadToHeadTarget,
+  options: { dryRun?: boolean; env?: Readonly<Record<string, string | undefined>> } = {},
+): ExecuteCommandResult {
+  const startedAt = new Date().toISOString()
+
+  if (options.dryRun) {
+    return {
+      plan,
+      result: {
+        tool: plan.tool,
+        targetId: target.id,
+        targetUrl: target.targetUrl,
+        isCleanControl: Boolean(target.isCleanControl),
+        modelId: plan.modelId,
+        provider: plan.provider,
+        status: 'dry_run',
+        startedAt,
+        finishedAt: startedAt,
+        wallTimeMs: 0,
+        costUsd: null,
+        tokens: emptyTokenUsage(),
+        timeToFirstFindingMs: null,
+        findings: [],
+        rawOutputPath: plan.outDir,
+        warnings: plan.preflightError ? [plan.preflightError] : [],
+      },
+    }
+  }
+
+  if (plan.preflightError) {
+    return {
+      plan,
+      result: {
+        tool: plan.tool,
+        targetId: target.id,
+        targetUrl: target.targetUrl,
+        isCleanControl: Boolean(target.isCleanControl),
+        modelId: plan.modelId,
+        provider: plan.provider,
+        status: 'failed',
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        wallTimeMs: 0,
+        costUsd: null,
+        tokens: emptyTokenUsage(),
+        timeToFirstFindingMs: null,
+        findings: [],
+        rawOutputPath: plan.outDir,
+        warnings: [plan.preflightError],
+        error: plan.preflightError,
+      },
+    }
+  }
+
+  mkdirSync(plan.outDir, { recursive: true })
+  writeFileSync(
+    join(plan.outDir, 'plan.json'),
+    `${JSON.stringify(sanitizeCommandPlanForLog(plan), null, 2)}\n`,
+    { mode: 0o600 },
+  )
+
+  const runtimeEnv = materializeRuntimeEnv(plan, options.env ?? process.env)
+  const timeoutMs = Math.max(60_000, Math.round(plan.durationMin * 60_000) + 60_000)
+  const t0 = Date.now()
+  const proc = spawnSync(plan.command, [...plan.args], {
+    env: runtimeEnv,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    maxBuffer: 32 * 1024 * 1024,
+  })
+  const wallTimeMs = Date.now() - t0
+  const finishedAt = new Date().toISOString()
+
+  const warnings: string[] = []
+  let statusOverride: RunOutcomeStatus | undefined
+  let errorMsg: string | undefined
+
+  const timedOut =
+    (proc.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT'
+    || proc.signal === 'SIGTERM'
+    || proc.signal === 'SIGKILL'
+
+  if (timedOut) {
+    statusOverride = 'timed_out'
+    warnings.push(`process timed out after ${Math.round(wallTimeMs / 1000)}s`)
+  } else if (proc.error) {
+    statusOverride = 'failed'
+    errorMsg = redactSecretText(`spawn error: ${proc.error.message}`)
+  } else if (proc.status !== 0) {
+    // Kovo CLI uses exit code 2 to signal confirmed findings >= --fail-on threshold.
+    const kovoFindingsExit = plan.tool === 'kovo-v9' && proc.status === 2
+    if (!kovoFindingsExit) {
+      statusOverride = 'partial'
+      warnings.push(`process exited with non-zero status ${proc.status}`)
+    }
+  }
+
+  const normalized = normalizeToolOutput({
+    tool: plan.tool,
+    target,
+    outputPath: plan.outDir,
+    modelId: plan.modelId,
+    provider: plan.provider,
+    statusOverride,
+    wallTimeMs,
+    startedAt,
+    finishedAt,
+    warnings,
+    error: errorMsg,
+  })
+
+  writeFileSync(
+    join(plan.outDir, 'normalized.json'),
+    `${JSON.stringify(normalized, null, 2)}\n`,
+    { mode: 0o600 },
+  )
+
+  return { plan, result: normalized }
+}
