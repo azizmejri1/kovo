@@ -475,3 +475,46 @@ test('R3-05 review: oob_and_execution_witness rejects relative redirect_canary, 
   const spoofTerm = entry('mint-term', 2, { method: 'POST', pathAndQuery: '/api/v1/invites/accept', requestJson: { code: 'own_code', tenant: 'victim_org' }, json: { token: 'sess_own_1234', role: 'member' } })
   assert.match(evaluateOwnScopeTerminalGuard(guardBase(spoofTerm, { normCls: 'privilege_escalation', contract: 'access_control', isPrivEscCls: true, ownTenantOnly: false })) ?? '', /self-minted session terminal/)
 })
+
+test('R3-05 xhigh x05-02: quantity_conservation handles decreasing quantities (stock/seats_left/balance) without FP on honest or race-defended endpoints, while confirming real oversell', () => {
+  const prod = '/api/products/sku_42', buy = '/api/products/sku_42/purchase'
+  // 1) Honest decreasing quantity: 3 purchases take stock 7 -> 4 vs controlDelta=-5 -> conserved
+  const honest = evaluateEconomicConservation({
+    equation: 'quantity_conservation', quantitySelector: '$.stock', controlDelta: -5,
+    baselineReadback: rec('base', 2000, { route: prod, json: { stock: 7 } }),
+    actions: [1, 2, 3].map(i => rec(`a${i}`, 3000 + i, { status: 201, method: 'POST', route: buy })),
+    finalReadback: rec('fin', 4000, { route: prod, json: { id: 'sku_42', name: 'Widget', stock: 4 } }),
+  })
+  assert.equal(honest.satisfied, false, `honest decrement must be conserved (${honest.reason})`)
+  assert.equal(honest.reason, 'quantity_conserved')
+
+  // 2) Race-defended endpoint: 1 of 3 succeeds (stock 7 -> 6) vs controlDelta=-3 -> conserved
+  const defended = evaluateEconomicConservation({
+    equation: 'quantity_conservation', quantitySelector: '$.stock', controlDelta: -3,
+    baselineReadback: rec('base2', 2000, { route: prod, json: { stock: 7 } }),
+    actions: [rec('r1', 3001, { status: 201, method: 'POST', route: buy }), rec('r2', 3002, { status: 409, method: 'POST', route: buy }), rec('r3', 3003, { status: 409, method: 'POST', route: buy })],
+    finalReadback: rec('fin2', 4000, { route: prod, json: { stock: 6 } }),
+  })
+  assert.equal(defended.satisfied, false, `race-defended decrement must be conserved (${defended.reason})`)
+
+  // 3) Real TOCTOU oversell on decreasing quantity: serial allowed 1 (stock 1 -> 0, controlDelta=-1), race took stock 1 -> -2 (observedDelta=-3) -> violated!
+  const oversell = evaluateEconomicConservation({
+    equation: 'quantity_conservation', quantitySelector: '$.stock', controlDelta: -1,
+    baselineReadback: rec('base3', 2000, { route: prod, json: { stock: 1 } }),
+    actions: [1, 2, 3].map(i => rec(`o${i}`, 3000 + i, { status: 201, method: 'POST', route: buy })),
+    finalReadback: rec('fin3', 4000, { route: prod, json: { stock: -2 } }),
+  })
+  assert.equal(oversell.satisfied, true, `real oversell must confirm (${oversell.reason})`)
+  assert.equal(oversell.reason, 'conservation_violated')
+
+  // 4) Host-hydrated mismatched attempt count (5 serial vs 3 probe) fails closed (does not hydrate negative ceiling)
+  const cb = entry('c-base', 1, { arm: 'control', method: 'GET', pathAndQuery: prod, json: { stock: 12 } })
+  const serial = [2, 3, 4, 5, 6].map(i => entry(`c-buy-${i}`, i, { arm: 'control', method: 'POST', pathAndQuery: buy, status: 201, json: { ok: true } }))
+  const cf = entry('c-fin', 7, { arm: 'control', method: 'GET', pathAndQuery: prod, json: { stock: 7 } })
+  const base = entry('v-base', 8, { method: 'GET', pathAndQuery: prod, json: { stock: 7 } })
+  const acts = [9, 10, 11].map(i => entry(`v-buy-${i}`, i, { method: 'POST', pathAndQuery: buy, status: 201, json: { ok: true } }))
+  const fin = entry('v-fin', 12, { method: 'GET', pathAndQuery: prod, json: { id: 'sku_42', name: 'Widget', stock: 4 } })
+  const hydrated = hydrateV8OracleInput('economic_conservation', { equation: 'quantity_conservation', quantitySelector: '$.stock', baselineReadback: 'v-base', finalReadback: 'v-fin', actions: acts.map(a => a.exchangeId), controlBaselineReadback: 'c-base', controlFinalReadback: 'c-fin' }, index(cb, ...serial, cf, base, ...acts, fin), SIG)
+  assert.equal(hydrated.controlDelta, undefined, 'mismatched serial vs probe attempt counts must not hydrate controlDelta')
+  assert.equal(evaluateEconomicConservation(hydrated as never).satisfied, false)
+})

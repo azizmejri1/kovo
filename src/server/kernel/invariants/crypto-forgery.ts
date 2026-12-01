@@ -96,13 +96,20 @@ export interface SignatureProvenanceGuardParams {
   preChainControlIds: readonly string[]; entriesById: ReadonlyMap<string, HydratableEntry>; hasTermDerivedCrypto: boolean
   /** A primitive crypto oracle (cryptographic_scope_replay) already verified the in-transcript minting exchange. */
   hostVerifiedCryptoOracle?: boolean
+  /** Host-verified capabilities emitted by cited non-terminal exec-arm exchanges in the DAG (never out-of-DAG own secrets). */
+  dagMintedCaps?: ReadonlySet<string>
 }
 /** causal_dag provenance: a 1-hop (`hops < 2`, no verified edge) terminal carrying a signature carrier (or claiming a signature-forgery class) must prove in-DAG emitter/crypto provenance; otherwise fail closed. */
 export function evaluateSignatureProvenanceGuard(p: SignatureProvenanceGuardParams): string | null {
   const term = p.termEx
   if (p.singleHopProofOk || p.hopCount >= 2 || p.verifiedEdgeCount > 0 || !term) return null
   const meth = term.step.method.toUpperCase(), isRead = isReadMethod(meth)
-  if ((isRead && p.hostVerifiedCryptoOracle) || p.hasTermDerivedCrypto || (term.cryptoAttestations?.length ?? 0) > 0) return null
+  const atts = term.cryptoAttestations ?? []
+  const hasInDagAttestation = atts.length > 0 && Boolean(p.dagMintedCaps?.size) && atts.every(a => {
+    const ts = (a as { timestampMs?: unknown }).timestampMs
+    return p.dagMintedCaps!.has(a.derivedFromCapabilityId) && (ts === undefined || (isFiniteTs(ts) && (!isFiniteTs(term.timestampMs) || ts <= term.timestampMs)))
+  })
+  if ((isRead && p.hostVerifiedCryptoOracle) || p.hasTermDerivedCrypto || hasInDagAttestation) return null
   const hasSigCarrier = hasSignatureCarrier(term, !isRead)
   if (!hasSigCarrier && !(!isRead && SIG_CLASS_RE.test(p.normCls))) return null
   const termFam = routeFamily(term.step.route ?? term.step.pathAndQuery)

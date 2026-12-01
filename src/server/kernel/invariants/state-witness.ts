@@ -167,14 +167,15 @@ export function hasBracketingBaselineDelta(rb: HydratableEntry, termEx: Hydratab
   const b = preProbeBaselineFingerprints(rb, termEx, entriesById)
   return Boolean(b && b.baselines.some(fp => fp !== null) && !b.baselines.includes(b.rbFp))
 }
-/** First valid post-mutation readback with a non-zero persisted delta; `rejectedZeroDelta` when only zero-delta candidates exist. */
+/** First valid post-mutation readback with a non-zero persisted delta; `rejectedZeroDelta` when only zero-delta candidates exist. Fails closed without a timestamped 2xx terminal anchor. */
 export function selectVerifiedPostMutationReadback<T extends HydratableEntry>(postChainIds: readonly string[], termEx: T | undefined, entriesById: ReadonlyMap<string, T>, isCrossTenantCls: boolean, isOwnTenantOnly: (e: T) => boolean, hasEntryBody: (e: T) => boolean, isStubEntry: (e: T) => boolean): { postMutRb: T | undefined; rejectedZeroDelta: boolean } {
+  if (!termEx || !isOk(termEx.step.status) || !isFiniteTs(termEx.timestampMs)) return { postMutRb: undefined, rejectedZeroDelta: false }
+  const termTs = termEx.timestampMs
   let sawZeroDelta = false
   for (const id of postChainIds) {
     const e = entriesById.get(id)
-    if (!e || (termEx && e.exchangeId === termEx.exchangeId) || !isOk(e.step.status)) continue
-    const termTs = termEx?.timestampMs
-    if (termEx && typeof termTs === 'number' && Number.isFinite(termTs) && !(typeof e.timestampMs === 'number' && Number.isFinite(e.timestampMs) && e.timestampMs >= termTs)) continue
+    if (!e || e.exchangeId === termEx.exchangeId || !isOk(e.step.status)) continue
+    if (!isFiniteTs(e.timestampMs) || e.timestampMs < termTs) continue
     if (!(stepReadsState(e.step) || e.step.arm === 'control' || e.step.evidenceRole === 'post_chain_readback') || !hasEntryBody(e) || (isCrossTenantCls && isOwnTenantOnly(e))) continue
     if (isZeroDeltaPostMutationReadback(e, termEx, entriesById)) { sawZeroDelta = true; continue }
     if (!isStubEntry(e)) return { postMutRb: e, rejectedZeroDelta: false }
@@ -261,9 +262,11 @@ export const ZERO_DELTA_READBACK_REASON = 'terminal_impact_unproven: zero_delta_
 
 /** Invariant 2: before/after state-transition witness verdict for a composite terminal exchange. */
 export function evaluateStateWitnessInvariant<T extends HydratableEntry>(input: StateWitnessInput<T>): StateWitnessVerdict<T> {
-  const { postMutRb, rejectedZeroDelta } = input.terminalIsStateRead
-    ? { postMutRb: undefined, rejectedZeroDelta: false }
-    : selectVerifiedPostMutationReadback(input.postChainReadbackIds, input.termEx, input.entriesById, input.isCrossTenantCls, input.isOwnTenantOnly, input.hasEntryBody, input.isStubEntry)
+  if (input.terminalIsStateRead) return { invariant: 'state_witness', holds: false, reason: 'terminal_impact_unproven: no independent post-mutation readback with a verified persisted delta.', postMutRb: undefined, rejectedZeroDelta: false }
+  if (!input.termEx || !isOk(input.termEx.step.status) || !isFiniteTs(input.termEx.timestampMs)) {
+    return { invariant: 'state_witness', holds: false, reason: 'terminal_impact_unproven: terminal_probe_not_succeeded — post-mutation readback requires a timestamped 2xx terminal exchange.', postMutRb: undefined, rejectedZeroDelta: false }
+  }
+  const { postMutRb, rejectedZeroDelta } = selectVerifiedPostMutationReadback(input.postChainReadbackIds, input.termEx, input.entriesById, input.isCrossTenantCls, input.isOwnTenantOnly, input.hasEntryBody, input.isStubEntry)
   const reason = postMutRb ? null : rejectedZeroDelta ? ZERO_DELTA_READBACK_REASON : 'terminal_impact_unproven: no independent post-mutation readback with a verified persisted delta.'
   return { invariant: 'state_witness', holds: Boolean(postMutRb), reason, postMutRb, rejectedZeroDelta }
 }

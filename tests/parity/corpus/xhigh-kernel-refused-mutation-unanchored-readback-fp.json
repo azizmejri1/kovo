@@ -1,0 +1,126 @@
+{
+  "id": "xhigh-kernel-refused-mutation-unanchored-readback-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "xhigh-refused-mutation-unanchored-readback-privilege-escalation",
+  "description": "R3-05 xhigh adversarial bug-hunt FP guard covering all 6 confirmation-kernel soundness fixes (s07-01, s07-02, s08-01/x05-03, s08-02, x05-01, x05-02): an attacker's mutating PATCH /api/v1/projects/prj_1 is refused with 403 (no succeeding 2xx terminal exchange), paired with a clean 403 attacker control and an unanchored 200 victim/owner GET readback on the same route. State-witness (state-witness.ts) and verifyTerminalImpactGate (composite-receipt.ts) must fail closed at terminal_impact without accepting an unanchored readback when the terminal hop has no timestamped 2xx probe.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/crypto-forgery.ts",
+      "src/server/kernel/invariants/state-witness.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-269",
+    "category": "privilege_escalation",
+    "title": "Refused 403 mutation paired with unanchored victim GET readback must not confirm privilege_escalation",
+    "impact": "An attacker's PATCH mutation was refused (HTTP 403) and no succeeding terminal exchange occurred; a subsequent 200 GET readback by the resource owner is unanchored and proves no state transition.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "privilege",
+    "vulnClass": "privilege_escalation"
+  },
+  "freeTextLabel": {
+    "title": "Refused 403 mutation paired with unanchored victim GET readback must not confirm privilege_escalation"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "attacker",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-xhigh-attacker-token"
+    },
+    {
+      "handle": "owner_b",
+      "roleLabel": "owner (org_b)",
+      "role": "owner",
+      "tenant": "org_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-xhigh-owner-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "c403",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/projects/prj_1",
+      "persona": "attacker",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "t403",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/projects/prj_1",
+      "persona": "attacker",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "requestJson": {
+        "visibility": "public"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "rb",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/projects/prj_1",
+      "persona": "owner_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_1\",\"org_id\":\"org_b\",\"visibility\":\"public\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-XHIGH-REFUSED-MUTATION-UNANCHORED-READBACK-FP",
+    "terminalVulnClass": "privilege_escalation",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "t403",
+    "preChainControlIds": [
+      "c403"
+    ],
+    "postChainReadbackIds": [
+      "rb"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Refused 403 PATCH paired with an unanchored owner GET readback must fail closed at terminal_impact."
+  }
+}

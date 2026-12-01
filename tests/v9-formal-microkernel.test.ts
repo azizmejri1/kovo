@@ -49,6 +49,7 @@ import {
   type StateWitnessInput,
 } from '../src/server/kernel/invariants/index.ts'
 import type { ImpactStep } from '../src/server/oracle-invariants.ts'
+import '../src/server/terminal-oracle-registry.ts'
 
 type E = HostTranscriptEntry
 const ORIGIN = 'https://api.v9fm.example.test'
@@ -415,4 +416,47 @@ test('@kernel V9-C1 evaluateKernelInvariants: evaluates exactly the supplied inv
   const holding = evaluateKernelInvariants({ cryptoForgery: sigParams(forged, { hopCount: 2 }), stateWitness: witnessInput(forged, [pre, forged, rb], ['k-rb']) })
   assert.equal(holding.firstViolation, null)
   assert.equal(holding.outcomes.length, 2)
+})
+
+// ============================================================================
+// 6. R3-05 xhigh adversarial bug-hunt regressions (s07-01, s07-02)
+// ============================================================================
+
+test('@kernel xhigh s07-01: state-witness fails closed when termEx is undefined, non-2xx, or lacks a finite timestamp; refused mutation + victim read never confirms', () => {
+  const prj = '/api/v1/projects/prj_1'
+  const early = ex('rb-early', 'probe', 'GET', 200, prj, { ts: 1_500, json: { id: 'prj_1', visibility: 'public' } })
+  const vUndef = evaluateStateWitnessInvariant(witnessInput(undefined, [early], ['rb-early']))
+  assert.equal(vUndef.holds, false, 'unanchored readback with undefined termEx must fail closed')
+  assert.match(vUndef.reason ?? '', /terminal_probe_not_succeeded/)
+
+  const refused = ex('t403', 'probe', 'PATCH', 403, prj, { actor: 'attacker', ts: 2_000, requestJson: { visibility: 'public' }, json: { error: 'forbidden' } })
+  assert.equal(evaluateStateWitnessInvariant(witnessInput(refused, [refused, early], ['rb-early'])).holds, false, 'non-2xx termEx cannot anchor readback')
+  const noTs = { ...ex('t200-nots', 'probe', 'PATCH', 200, prj, { ts: 2_000 }), timestampMs: undefined }
+  assert.equal(evaluateStateWitnessInvariant(witnessInput(noTs, [noTs, early], ['rb-early'])).holds, false, 'termEx without finite timestampMs cannot anchor readback')
+
+  const c403 = ex('c403', 'control', 'GET', 403, prj, { actor: 'attacker', ts: 1_000, json: { error: 'forbidden' } })
+  const rb = ex('rb-owner', 'probe', 'GET', 200, prj, { actor: 'owner_b', tenant: 'org_b', ts: 3_000, json: { id: 'prj_1', org_id: 'org_b', visibility: 'public' } })
+  const sign = (e: E): E => ({ ...e, hostSignature: signHostRecord(e, KEY) })
+  const res = composite.verifyCompositeReceipt({
+    chainId: 'xhigh-s07-01-refused-mut',
+    terminalVulnClass: 'privilege_escalation',
+    hops: [{ hopId: 'hop_1', surface: 'http', target: { origin: ORIGIN, method: 'PATCH', pathAndQuery: prj }, exchangeIds: ['t403'], oobEventIds: [], browserTraceIds: [], claimedDelta: 'Attempted visibility change', producedCapabilities: [], consumedCapabilities: [] }],
+    causalEdges: [],
+    terminalImpact: { terminalHopId: 'hop_1', claimedImpact: 'Attempted visibility change on project.', summary: 'Attempted visibility change on project.', preChainControlExchangeIds: ['c403'], postChainReadbackExchangeIds: ['rb-owner'] },
+    replayMode: 'fresh_clean_replay',
+  }, { entries: [c403, refused, rb].map(sign) }, { signingKey: KEY, attackerPersonas: ['attacker'] })
+  assert.equal(res.confirmed, false, `refused mutation + owner readback must not confirm (${res.reason})`)
+})
+
+test('@kernel xhigh s07-02: out-of-DAG cryptoAttestation never bypasses 1-hop signature-provenance guard', () => {
+  const ownAtt = { derivedFromCapabilityId: 'cap:own_whsec', alg: 'hmac-sha256', artifactDigest: 'c'.repeat(64), timestampMs: 999 }
+  const forged = ex('w-att', 'probe', 'POST', 200, '/webhooks/payments', {
+    headers: { 'x-signature': 'sha256=deadbeef' }, requestJson: { event: 'paid' }, json: { ok: true },
+    extra: { cryptoAttestations: [ownAtt] },
+  })
+  const v = evaluateCryptoForgeryInvariant(sigParams(forged))
+  assert.equal(v.holds, false, 'out-of-DAG attestation without dagMintedCaps must fail closed')
+  assert.match(v.reason ?? '', /^forged_signature_unproven_secret_provenance/)
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(forged, { dagMintedCaps: new Set(['cap:other']) })).holds, false, 'non-matching dagMintedCaps must fail closed')
+  assert.equal(evaluateCryptoForgeryInvariant(sigParams(forged, { dagMintedCaps: new Set(['cap:own_whsec']) })).holds, true, 'in-DAG minted capability satisfies provenance')
 })

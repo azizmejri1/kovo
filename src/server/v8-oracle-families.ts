@@ -550,6 +550,7 @@ export interface StateDeltaConservationInput extends WithVerifier {
   quantityBefore?: number; quantityAfter?: number // host-derived quantity operands when no selector is given
   authorizedDelta?: number // max authorized increase of `$Q` over the window
   controlDelta?: number // `$Q` delta observed on serial benign control replay
+  controlSuccessCount?: number // host-counted 2xx serial control actions in the calibration window
   structuralOnly?: boolean // generic `before !== after` structural-diff mode (no numeric invariant)
 }
 const JSONPATH_TOKEN_RE = /\.([A-Za-z_$][\w$-]*)|\[(\d+)\]|\[['"]([^'"\]]+)['"]\]/g
@@ -613,10 +614,17 @@ export function evaluateStateDeltaAndConservation(input: StateDeltaConservationI
   const before = sel ? evaluateJsonPathNumber(parseJsonOrBody(b.json, b.body), sel) : input.quantityBefore
   const after = sel ? evaluateJsonPathNumber(parseJsonOrBody(f.json, f.body), sel) : input.quantityAfter
   if (typeof before !== 'number' || typeof after !== 'number') return pDeny(P_STATE, 'missing_conservation_quantity', 'quantity_conservation', sel ? { quantitySelector: sel } : undefined)
-  const inv = evaluateQuantityInvariant(before, after, [input.authorizedDelta, input.controlDelta], tol)
-  if (!inv) return pDeny(P_STATE, 'missing_authorized_delta_or_benign_control', 'quantity_conservation')
-  const evidence = { ...(sel ? { quantitySelector: sel } : {}), quantityBefore: before, quantityAfter: after, observedDelta: inv.observedDelta, ceiling: inv.ceiling, baselineId: b.id, finalReadbackId: f.id }
-  return inv.violated ? pOk(P_STATE, 'quantity_conservation', 'conservation_violated', { ...evidence, excess: Number((inv.observedDelta - inv.ceiling).toFixed(6)) }) : pDeny(P_STATE, 'quantity_conserved', 'quantity_conservation', evidence)
+  const cs = [input.authorizedDelta, input.controlDelta].filter((c): c is number => typeof c === 'number' && Number.isFinite(c))
+  if (cs.length === 0) return pDeny(P_STATE, 'missing_authorized_delta_or_benign_control', 'quantity_conservation')
+  const observedDelta = Number((after - before).toFixed(6))
+  // Direction-aware conservation: negative ceilings (e.g. stock/seats_left/balance decrements) bound downward magnitude;
+  // an honest or race-defended smaller decrement (e.g. -3 vs -5, or -1 vs -3) is conserved, never an excess.
+  const decreasing = cs.every(c => c < 0)
+  const ceiling = decreasing ? Math.min(...cs) : Math.max(...cs)
+  const violated = decreasing ? observedDelta < ceiling - tol : observedDelta > ceiling + tol
+  const excess = Number((decreasing ? ceiling - observedDelta : observedDelta - ceiling).toFixed(6))
+  const evidence = { ...(sel ? { quantitySelector: sel } : {}), quantityBefore: before, quantityAfter: after, observedDelta, ceiling, baselineId: b.id, finalReadbackId: f.id }
+  return violated ? pOk(P_STATE, 'quantity_conservation', 'conservation_violated', { ...evidence, excess }) : pDeny(P_STATE, 'quantity_conserved', 'quantity_conservation', evidence)
 }
 
 /* ── Primitive 4: wire_framing_and_cache_differential ── same resource, differing strictly in a wire property. */
@@ -1097,6 +1105,25 @@ export interface TemporalRevocationInput extends WithVerifier {
   preRevocationBaseline?: HostSignedRecord; revocationEvent: HostSignedRecord; primaryDeniedCheck: HostSignedRecord; secondarySuccess: HostSignedRecord; elevatedRoleGranted?: boolean
 }
 const TEMPORAL_REASONS: Readonly<Record<string, string>> = { control_not_denied: 'primary_surface_not_revoked', variant_rejected: 'secondary_surface_properly_revoked', variant_precedes_control: 'secondary_access_precedes_verified_revocation', terminal_impact_unproven_intermediate_stub: 'secondary_success_lacks_substantive_impact', protected_data_not_returned_or_mutated: 'secondary_success_lacks_substantive_impact' }
+const TEMPORAL_REV_SEG_RE = /^(?:revoke|revocation|revoked|logout|log_out|log-out|signout|sign_out|sign-out|logoff|invalidate|terminate|deactivate|disable|suspend|demote|downgrade|expire)$/i
+const TEMPORAL_CRED_SEG_RE = /^(?:sessions?|tokens?|api[_-]?keys?|keys|pats?|credentials?|grants?|memberships?|members|invites?|invitations?|refresh[_-]?tokens?|roles?)$/i
+const TEMPORAL_GRANT_SEG_RE = /^(?:accept|approve|grant|join|redeem|activate|enable|register|signup|sign[_-]?up|login|log[_-]?in|signin|sign[_-]?in|create|enroll|provision|assign|promote|upgrade)$/i
+const TEMPORAL_DYN_SEG_RE = /^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=[0-9a-f]*\d)[0-9a-f]{8,}|(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{8,}|[a-z]+[-_][a-z0-9_-]*\d[a-z0-9_-]*)$/i
+const TEMPORAL_VER_SEG_RE = /^(?:v\d+|api|oauth\d*|http\d*|sha\d+|aes\d+)$/i
+function temporalRouteParts(route: string): { template: string; dynamicIds: string[] } {
+  if (!route) return { template: '', dynamicIds: [] }
+  const dynamicIds: string[] = []
+  const template = route.split('/').map(s => { if (s && TEMPORAL_DYN_SEG_RE.test(s) && !TEMPORAL_VER_SEG_RE.test(s)) { dynamicIds.push(s); return ':id' } return s }).join('/')
+  return { template, dynamicIds }
+}
+function isRevocationShapedRecord(rev: HostSignedRecord): boolean {
+  const segs = normRoute(rev.route ?? rev.pathAndQuery).split('/').filter(Boolean)
+  return segs.some(s => TEMPORAL_REV_SEG_RE.test(s)) || (normKey(rev.method) === 'delete' && segs.slice(-3).some(s => TEMPORAL_CRED_SEG_RE.test(s)))
+}
+function isGrantNotRevocation(rev: HostSignedRecord): boolean {
+  const segs = normRoute(rev.route ?? rev.pathAndQuery).split('/').filter(Boolean)
+  return segs.length > 0 && !isRevocationShapedRecord(rev) && segs.some(s => TEMPORAL_GRANT_SEG_RE.test(s))
+}
 export function evaluateTemporalRevocation(input: TemporalRevocationInput): V8OracleDecision {
   const f: V8OracleFamily = 'temporal_revocation'
   if (!input) return deny(f, 'missing_input')
@@ -1112,6 +1139,7 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): V8Or
   if (rev.id === prim.id || rev.id === sec.id || prim.id === sec.id || (input.preRevocationBaseline && [rev.id, prim.id, sec.id].includes(input.preRevocationBaseline.id))) return deny(f, 'temporal_reuses_exchange_id', sub)
   if (!isDenied(prim.status)) return deny(f, 'primary_surface_not_revoked', sub)
   if (rev.method && isReadMethodStr(rev.method)) return deny(f, 'revocation_event_not_mutating', sub)
+  if (isGrantNotRevocation(rev)) return deny(f, 'revocation_event_not_a_revocation', sub)
   if (!isOk(sec.status)) return deny(f, 'secondary_surface_properly_revoked', sub)
   if (tsOf(prim) < tsOf(rev)) return deny(f, 'primary_check_precedes_revocation', sub)
   // Time boundary core: post-revocation denied primary (control) vs. accepted secondary (variant).
@@ -1119,11 +1147,21 @@ export function evaluateTemporalRevocation(input: TemporalRevocationInput): V8Or
   if (!d.satisfied && d.reason === 'variant_precedes_control') return denyVia(f, d, TEMPORAL_REASONS, sub)
   // Capability provenance: SAME credential / principal lineage — or, on the SAME surface, the SAME principal's stale pre-revocation credential generation (variant) outliving a distinct denied generation (control).
   const handle = normStr(input.credentialHandle), actor = normStr(input.actorId), pHandle = normStr(prim.capabilityHandle), sHandle = normStr(sec.capabilityHandle), pActor = normStr(prim.actorId), sActor = normStr(sec.actorId)
-  const pRoute = normRoute(prim.route ?? prim.pathAndQuery), sRoute = normRoute(sec.route ?? sec.pathAndQuery), sameSurface = input.primarySurface === input.secondarySurface && (!pRoute || !sRoute || pRoute === sRoute), staleGen = sameSurface && isStaleCredentialGenerationSplit(input, actor, pRoute, sRoute)
+  const pRoute = normRoute(prim.route ?? prim.pathAndQuery), sRoute = normRoute(sec.route ?? sec.pathAndQuery), pParts = temporalRouteParts(pRoute), sParts = temporalRouteParts(sRoute)
+  const sameSurface = input.primarySurface === input.secondarySurface && (!pParts.template || !sParts.template || pParts.template === sParts.template), staleGen = sameSurface && isStaleCredentialGenerationSplit(input, actor, pRoute, sRoute)
   if (handle && !staleGen && ((pHandle && pHandle !== handle) || (sHandle && sHandle !== handle))) return deny(f, 'credential_handle_mismatch', sub)
+  const revKey = normStr(rev.entityId)
+  const revEntityMatches = Boolean(revKey) && (revKey === actor || revKey === handle || revKey === sHandle || (Boolean(normStr(prim.entityId)) && revKey === normStr(prim.entityId)) || (Boolean(normStr(sec.entityId)) && revKey === normStr(sec.entityId)))
+  if (revKey && !revEntityMatches) return deny(f, 'unlinked_primary_and_secondary_principal', sub)
   const boundByHandle = Boolean(handle && pHandle === handle && sHandle === handle), boundByActor = Boolean(actor && pActor === actor && sActor === actor && (!pHandle || !sHandle || pHandle === sHandle))
   if (!boundByHandle && !boundByActor && !staleGen) return deny(f, 'unlinked_primary_and_secondary_principal', sub)
   if (sameSurface && !staleGen) return deny(f, 'secondary_surface_not_distinct_from_primary', sub)
+  if (input.primarySurface === input.secondarySurface && !staleGen) {
+    if (!isRevocationShapedRecord(rev) && !revEntityMatches) return deny(f, 'revocation_event_unbound', sub)
+    const primEnt = normStr(prim.entityId), secEnt = normStr(sec.entityId)
+    const diffEntities = (primEnt && secEnt && primEnt !== secEnt) || (pParts.dynamicIds.length > 0 && sParts.dynamicIds.length > 0 && !pParts.dynamicIds.some(id => sParts.dynamicIds.includes(id)))
+    if (diffEntities) return deny(f, 'secondary_surface_not_distinct_from_primary', sub)
+  }
   if (!d.satisfied) return denyVia(f, d, TEMPORAL_REASONS, sub)
   return ok(f, sub, staleGen ? 'stale_credential_generation_accepted_after_revocation' : 'revoked_credential_accepted_on_secondary_surface', { credentialKind: sub, primarySurface: input.primarySurface, secondarySurface: input.secondarySurface, revocationEventId: rev.id, primaryDeniedId: prim.id, secondarySuccessId: sec.id, boundBy: staleGen ? 'actor_id_credential_generation' : boundByHandle ? 'capability_handle' : 'actor_id' })
 }
@@ -1142,7 +1180,7 @@ export interface BalanceMintingInput extends EconomicBase { equation: 'balance_m
 export interface UnderpaidFulfillmentInput extends EconomicBase { equation: 'underpaid_fulfillment'; paidAmount: number; fulfilledValue: number; fulfillmentState: string }
 export interface IneligibleDiscountInput extends EconomicBase { equation: 'ineligible_discount'; subtotalAmount: number; requiredThreshold: number; discountApplied: number; finalTotalPaid?: number }
 /** Domain-free equation: host-evaluated `$Q` (JSONPath) calibrated against a benign serial control delta. */
-export interface QuantityConservationInput extends EconomicBase { equation: 'quantity_conservation'; quantitySelector?: string; quantityBefore?: number; quantityAfter?: number; controlDelta?: number; authorizedDelta?: number }
+export interface QuantityConservationInput extends EconomicBase { equation: 'quantity_conservation'; quantitySelector?: string; quantityBefore?: number; quantityAfter?: number; controlDelta?: number; controlSuccessCount?: number; authorizedDelta?: number }
 export type EconomicConservationInput = OverRefundInput | BalanceMintingInput | UnderpaidFulfillmentInput | IneligibleDiscountInput | QuantityConservationInput
 function sumFiniteMap(map: Readonly<Record<string, number>> | null | undefined): number | null {
   if (!map || typeof map !== 'object') return null

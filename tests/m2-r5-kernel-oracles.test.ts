@@ -958,3 +958,36 @@ test('R5(a) reviewer: stub-shaped zero-delta readback (exp/iat/session_id) still
   assert.equal(res.postMutRb, undefined)
   assert.equal(res.rejectedZeroDelta, true)
 })
+
+test('R3-05 xhigh s07-02: 1-hop webhook_forgery with out-of-DAG cryptoAttestation still fails closed', () => {
+  const ctrl401 = signedEntry('s07-ctrl', makeStep({
+    id: 's07-ctrl', arm: 'control', method: 'POST', status: 401, pathAndQuery: '/v1/webhooks/billing',
+    requestHeaders: { 'content-type': 'application/json', 'x-signature': 'invalid' }, json: { error: 'invalid_signature' },
+  }), { seq: 1, timestampMs: 1000 })
+  const baseBal = signedEntry('s07-base', makeStep({
+    id: 's07-base', arm: 'control', method: 'GET', status: 200, pathAndQuery: '/v1/balance', json: { tenant: 'org_beta', balanceCents: 100000 },
+  }), { seq: 2, timestampMs: 1050, actorPersona: 'user_b', actorRoleLabel: 'member (org_beta)' })
+  const forgedPost = signedEntry('s07-post', makeStep({
+    id: 's07-post', arm: 'probe', method: 'POST', status: 200, pathAndQuery: '/v1/webhooks/billing',
+    requestHeaders: { 'content-type': 'application/json', 'x-signature': 'own_signed_sig' },
+    json: { accepted: true, tenantId: 'org_beta', amountCents: 50000 },
+  }), { seq: 3, timestampMs: 1100, cryptoAttestations: [{ derivedFromCapabilityId: 'cap:own_whsec', alg: 'hmac-sha256', artifactDigest: 'c'.repeat(64), timestampMs: 1090 }] })
+  const finBal = signedEntry('s07-fin', makeStep({
+    id: 's07-fin', arm: 'control', method: 'GET', status: 200, pathAndQuery: '/v1/balance', json: { tenant: 'org_beta', balanceCents: 150000 },
+  }), { seq: 4, timestampMs: 1200, actorPersona: 'user_b', actorRoleLabel: 'member (org_beta)' })
+  const res = verifyCompositeReceipt({
+    chainId: 'xhigh-s07-02-1hop-webhook',
+    terminalVulnClass: 'webhook_forgery',
+    hops: [{ hopId: 'forge', surface: 'http', target: { origin: ORIGIN, method: 'POST', pathAndQuery: '/v1/webhooks/billing' }, exchangeIds: ['s07-post'], oobEventIds: [], browserTraceIds: [], claimedDelta: '1-hop forged webhook with own secret', producedCapabilities: [], consumedCapabilities: [] }],
+    causalEdges: [],
+    terminalImpact: {
+      terminalHopId: 'forge', terminalExchangeId: 's07-post',
+      summary: '1-hop webhook_forgery signed with out-of-DAG secret must fail closed.',
+      claimedImpact: '1-hop webhook_forgery signed with out-of-DAG secret must fail closed.',
+      preChainControlExchangeIds: ['s07-ctrl', 's07-base'], postChainReadbackExchangeIds: ['s07-fin'],
+    },
+    replayMode: 'fresh_clean_replay',
+  }, { entries: [ctrl401, baseBal, forgedPost, finBal] }, { signingKey: SIGNING_KEY, attackerPersonas: ['user_a'] })
+  assert.equal(res.confirmed, false, `out-of-DAG attestation must not confirm 1-hop webhook_forgery (${res.reason})`)
+  assert.match(res.reason, /forged_signature_unproven_secret_provenance/i)
+})

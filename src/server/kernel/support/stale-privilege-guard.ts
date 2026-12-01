@@ -71,6 +71,7 @@ const SESSION_COOKIE_NAME_RE = /sess|sid|auth|token|jwt|login|remember|identity/
 const REDACTED_VALUE_RE = /^(?:bearer\s+|basic\s+)?(?:<[^>]*>|\[[^\]]*\]|\*+|redacted|scrubbed)$/i
 const REVOCATION_SEG_RE = /^(?:revoke|revocation|revoked|logout|log_out|log-out|signout|sign_out|sign-out|logoff|invalidate|terminate|deactivate|disable|suspend|demote|downgrade|expire)$/i
 const CREDENTIAL_SEG_RE = /^(?:sessions?|tokens?|api[_-]?keys?|keys|pats?|credentials?|grants?|memberships?|members|invites?|invitations?|refresh[_-]?tokens?|roles?)$/i
+const GRANT_SEG_RE = /^(?:accept|approve|grant|join|redeem|activate|enable|register|signup|sign[_-]?up|login|log[_-]?in|signin|sign[_-]?in|create|enroll|provision|assign|promote|upgrade)$/i
 
 const isDeniedStatus = (s: number | null | undefined): boolean => s === 401 || s === 403
 const is2xx = (s: number | null | undefined): boolean => typeof s === 'number' && s >= 200 && s < 300
@@ -169,6 +170,10 @@ function isRevocationShaped(e: StalePrivilegeEntry): boolean {
   if (segs.some(s => REVOCATION_SEG_RE.test(s))) return true
   return e.step.method.toUpperCase() === 'DELETE' && segs.slice(-3).some(s => CREDENTIAL_SEG_RE.test(s))
 }
+function isGrantShaped(e: StalePrivilegeEntry): boolean {
+  const segs = normalizeGuardPath(pathOf(e)).split('/').filter(Boolean)
+  return segs.length > 0 && !isRevocationShaped(e) && segs.some(s => GRANT_SEG_RE.test(s))
+}
 
 /**
  * Fail-closed stale-privilege / temporal-revocation terminal guard. Returns a `terminal_impact_unproven` reason, or
@@ -226,7 +231,8 @@ export function evaluateStalePrivilegeUseGuard<T extends StalePrivilegeEntry>(p:
   // pre-revocation baseline's.
   const primArt = prim ? credentialArtifact(prim) : null, secArt = sec ? credentialArtifact(sec) : null, baseArt = base ? credentialArtifact(base) : null
   const secReplaysRevoked = !secArt || secArt === primArt || secArt === baseArt || (!primArt && !baseArt)
-  const revocationProof = p.temporalOracleConfirmed && Boolean(rev && prim && sec) && cited.has(rev!.exchangeId) && is2xx(rev!.step.status) && !reads(rev!)
+  const revKey = rev?.entityId?.trim() ?? '', revBound = Boolean(rev && (isRevocationShaped(rev) || (!isGrantShaped(rev) && Boolean(revKey) && (revKey === actorOf(term) || revKey === prim?.entityId?.trim() || revKey === sec?.entityId?.trim() || (term.consumedCapabilities ?? []).includes(revKey)))))
+  const revocationProof = p.temporalOracleConfirmed && Boolean(rev && prim && sec) && cited.has(rev!.exchangeId) && is2xx(rev!.step.status) && !reads(rev!) && revBound
     && isDeniedStatus(prim!.step.status) && is2xx(sec!.step.status) && isBefore(rev!, prim!) && isBefore(rev!, sec!) && (!base || (is2xx(base.step.status) && isBefore(base, rev!)))
     && secReplaysRevoked && effectOk && (sec!.exchangeId === term.exchangeId || reads(sec!) || independentRb)
   if (revocationProof) return null

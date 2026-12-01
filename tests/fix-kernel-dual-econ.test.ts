@@ -366,7 +366,7 @@ test('@kernel R3-05 Neon 1A: markerless upstream hop, piggybacked non-causal org
     [{ hopId: 'hop_1', exs: [dOrgA] }, { hopId: 'hop_2', exs: [dReadB] }],
     [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', valueDigest: digTrue }], [dCtl.exchangeId]), [dCtl, dOrgA, dReadB])
   assert.equal(digRes.confirmed, false, 'trivial valueDigest edge must not trigger hostDualBleed')
-  assert.equal(digRes.failedStage, 'attacker_provenance', digRes.reason)
+  assert.equal(digRes.failedStage, 'edge_binding', digRes.reason)
 
   const revRes = bleedChain('temporal_revocation')
   assert.equal(revRes.confirmed, false, 'temporal_revocation must keep dual-persona class gating')
