@@ -3,8 +3,9 @@
  *
  * `runOption7V9Engine` is the full engine entry point (tests, harness runners, and any caller
  * with an injected turn driver / transport / verifier). `shouldUseV9Option7Engine` is the
- * fail-closed `KOVO_V9_ENGINE === '1'` env gate, and `maybeRunV9Option7Engine` is the thin
- * execution adapter used by `src/server/execution.ts`: when the flag is OFF (or the run has no
+ * default-ON env gate (`KOVO_V9_ENGINE=0` is the explicit rollback / opt-out switch), and
+ * `maybeRunV9Option7Engine` is the thin execution adapter used by `src/server/execution.ts`
+ * (which never calls it for `--no-llm` / `deterministicOnly` runs): when the gate is OFF (or the run has no
  * v9 driver/transport/verifier configured yet) it emits a structured deferred/telemetry event
  * and returns `null` so the v8 threat-model path continues byte-for-byte. All seam types are
  * structural — no orchestration-layer imports (layer map: `orchestration` may import `v9`,
@@ -267,9 +268,10 @@ async function runNativeWhiteBoxPlan(
 }
 
 /**
- * Production cutover hook. Returns `null` (v8 threat modeling continues unchanged) unless the
- * `KOVO_V9_ENGINE=1` flag is armed AND this Execution provides the v9 execution callbacks; in
- * that case it launches the full Option 7 engine and resolves `true`.
+ * Production cutover hook. Returns `null` (v8 threat modeling continues unchanged) when the
+ * engine is opted out via `KOVO_V9_ENGINE=0`, or when this Execution does not provide the v9
+ * execution callbacks (e.g. no tactical model profile). Otherwise (the default) it launches the
+ * full Option 7 engine and resolves `true`.
  */
 export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef): Promise<boolean> | null {
   if (!shouldUseV9Option7Engine()) return null

@@ -276,10 +276,17 @@ test('live-target Execution rejects static_ast_proof in propose_chain_finding, p
   const dir = mkdtempSync(join(tmpdir(), 'kovo-m2-static-fp-live-'))
   const storage = new Store(dir)
   let execution: Execution | undefined
+  // This case guards the legacy v8 `propose_chain_finding` tool contract (scripted v8 tool calls).
+  // The Option 7 v9 engine is ON by default and has no static-AST proof path at all (it only
+  // confirms through the runtime kernel verifier), so pin this run to v8 via the rollback switch.
+  const priorV9Engine = process.env.KOVO_V9_ENGINE
+  process.env.KOVO_V9_ENGINE = '0'
   t.after(async () => {
     await execution?.stop()
     storage.close()
     rmSync(dir, { recursive: true, force: true })
+    if (priorV9Engine === undefined) delete process.env.KOVO_V9_ENGINE
+    else process.env.KOVO_V9_ENGINE = priorV9Engine
   })
 
   const targetFx = await httpFixture((req, res) => {
