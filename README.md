@@ -1,12 +1,18 @@
 # Kovo
 
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Latest Release](https://img.shields.io/github/v/release/kovo-sh/kovo?sort=semver)](https://github.com/kovo-sh/kovo/releases/latest)
+[![Verify Kovo](https://github.com/kovo-sh/kovo/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/kovo-sh/kovo/actions/workflows/verify.yml)
+[![Website](https://img.shields.io/badge/website-kovo.sh-black)](https://kovo.sh)
+
 **Open-source AI pentester that won't break prod.**
 
-Self-hosted · Apache 2.0 · [Latest Release](https://github.com/kovo-sh/kovo/releases/latest) · [Docker Guide](docs/DOCKER.md) · [Architecture](ARCHITECTURE.md)
+*Catch the real-world vulnerabilities attackers find with ARTEX—backed by host-enforced guardrails, not prompts.*
 
-Catch the real-world vulnerabilities attackers find with ARTEX—backed by **host-enforced guardrails**, not prompts.
+Self-hosted · Apache 2.0 · [Watch the interactive replay on kovo.sh](https://kovo.sh) · [Docker guide](docs/DOCKER.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md)
 
-> Only assess applications you own or have explicit written authorization to test.
+> [!IMPORTANT]
+> **Authorized testing only.** Only assess applications you own or have explicit written authorization to test.
 
 ---
 
@@ -14,11 +20,28 @@ Catch the real-world vulnerabilities attackers find with ARTEX—backed by **hos
 
 ARTEX proved autonomous AI agents can run real pentests end to end—but red-team tools are easy to misuse on your own software. Kovo brings that same autonomous depth with host-enforced guardrails, so you never probe third-party hosts, wreck production data, or leak test credentials.
 
-- **Air-gapped workers (`--network=none`)** — Workers run in hardened `--read-only --network=none --cap-drop=ALL` containers (UID `10001`). They cannot open a raw socket. Every outbound request passes through a **Host Request Broker** enforcing your scope allowlist, execution tiers (**Tiers 0–3**, starting read-only), and RPS rate limits.
-- **Opaque persona vault (`0 creds to LLM`)** — Test multi-user and cross-tenant authorization without ever showing cookies, tokens, or JWTs to the model. Sessions stay sealed on the host; the broker injects them and agents only see opaque placeholders like `[redacted:user_b]`.
-- **Code-aware + zero-LLM replay proof (`/repos:ro`, `Verify fix`)** — Mount your repositories read-only (`/repos`) so agents read your actual routes and handlers. Every confirmed finding stores the exact control vs. variant replay assertions—ship your patch and click **Verify fix** to retest against your live app with zero LLM tokens.
+- **Air-gapped workers (`--network=none`)** — Workers run in hardened `--read-only --network=none --cap-drop=ALL` containers (UID `10001`). They cannot open a raw socket. Every outbound request passes through the **Host Request Broker**, which enforces your scope allowlist, execution tiers (**Tiers 0–3**, starting read-only), and RPS rate limits.
+- **Opaque persona vault (`0 creds to LLM`)** — Test multi-user and cross-tenant authorization without ever showing cookies, tokens, or JWTs to the model. Sessions stay sealed on the host; the broker injects them, and agents only see opaque placeholders like `[redacted:user_b]`.
+- **Code-aware + zero-LLM replay proof (`/repos:ro`, `Verify fix`)** — Mount your repositories read-only (`/repos`) so agents read your actual routes and handlers. Every confirmed finding carries a replayable proof you can re-run after shipping a fix.
 
 ### Locked to your apps, by design
+
+```mermaid
+flowchart LR
+    W["Worker Container<br/>--network=none · UID 10001"]
+    B["Host Request Broker<br/>Scope Allowlist · Tiers 0–3 · Opaque Persona Vault"]
+    T["Approved Target App"]
+    X["Out-of-Scope / Third-Party Host"]
+
+    W -->|"every request"| B
+    B -->|"allowed"| T
+    B -.->|"blocked"| X
+
+    classDef allowed fill:#e6f4ea,stroke:#1e8e3e,color:#0d652d
+    classDef blocked fill:#fce8e6,stroke:#d93025,color:#a50e0e
+    class T allowed
+    class X blocked
+```
 
 1. **Isolated** — Worker containers run with `--network=none` and no secrets; raw sockets die at the container wall.
 2. **Brokered** — Approved requests pass through the Host Request Broker, which swaps persona placeholders for sealed credentials before contacting your app.
@@ -28,13 +51,23 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical design.
 
 ---
 
+## Receipts, not hallucinated reports
+
+AI pentesters are notorious for confident-sounding findings that don't reproduce. Kovo doesn't take the model's word for it:
+
+- **Control vs. variant proof** — A finding is only marked confirmed when the host confirmation kernel verifies its stored replay assertions: a benign control request and a variant request whose difference demonstrates the vulnerability.
+- **Verified by the host, not the LLM** — Confirmation runs deterministically on the host. The model can propose; only the kernel can confirm.
+- **Verify fix with zero LLM tokens** — Ship a patch, click **Verify fix**, and Kovo replays the stored assertions against your live app. No model calls, no new tokens, a clear pass/fail.
+
+---
+
 ## Getting started
 
 First pentest in five minutes—run with Docker Compose (recommended) or build from source.
 
 ### 1. Start Kovo
 
-#### Option A: Docker Compose (recommended)
+#### Option A — Docker Compose (recommended)
 
 Runs Kovo as two unprivileged containers (`kovo` + `docker-socket-proxy`, no `--privileged` and no Docker-in-Docker) using prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images from GHCR:
 
@@ -44,11 +77,22 @@ docker compose pull
 docker compose up
 ```
 
-Then open the one-time bootstrap URL printed in the `kovo` logs (for example, `http://127.0.0.1:8000/?bootstrap=...`). Opening it once consumes the secret and sets a local `HttpOnly`, `SameSite=Strict` session cookie (all unauthenticated requests fail closed with `401`).
+This pulls `ghcr.io/kovo-sh/kovo:latest`; the hardened `ghcr.io/kovo-sh/kovo-worker` image is pulled automatically on first run (`KOVO_WORKER_AUTO_PULL=1`).
 
-See [docs/DOCKER.md](docs/DOCKER.md) for `KOVO_PORT`, pinning `KOVO_VERSION`, `KOVO_HOST_SCRATCH_DIR`, and the `docker-socket-proxy` security model.
+To pin a specific release:
 
-#### Option B: Run from source
+```sh
+KOVO_VERSION=v0.0.3 docker compose pull
+KOVO_VERSION=v0.0.3 docker compose up
+```
+
+Works out of the box on **macOS Docker Desktop**, **WSL2**, and **Linux** (worker scratch space uses named-volume subpaths, which require Docker Engine 26.0+).
+
+Then open the **one-time bootstrap URL** printed in the `kovo` logs (for example, `http://127.0.0.1:8000/?bootstrap=...`). Opening it once consumes the secret and sets a local `HttpOnly`, `SameSite=Strict` session cookie; every unauthenticated request fails closed with `401`.
+
+See [docs/DOCKER.md](docs/DOCKER.md) for `KOVO_PORT`, `KOVO_VERSION`, the `KOVO_HOST_SCRATCH_DIR` bind-mount alternative, and the `docker-socket-proxy` security model.
+
+#### Option B — Run from source
 
 Requires **Node.js 24.13.1+** and a local Docker daemon for isolated `--network=none` worker containers:
 
@@ -56,6 +100,7 @@ Requires **Node.js 24.13.1+** and a local Docker daemon for isolated `--network=
 git clone https://github.com/kovo-sh/kovo.git
 cd kovo
 npm ci
+npm run worker:install
 npm run worker:build
 npx playwright install chromium
 npm run build
@@ -63,6 +108,14 @@ npm start
 ```
 
 Open the one-time `http://127.0.0.1:8000/?bootstrap=...` URL printed on startup (also written to `${KOVO_DATA_DIR:-.kovo}/bootstrap`, mode `0600`). Set `PORT` or `KOVO_DATA_DIR` to customize the port or data directory.
+
+Prefer the terminal or CI? The same engine runs headless:
+
+```sh
+npm run scan -- --help
+```
+
+The CLI takes approved `--origin` URLs and read-only `--repo` paths, and can write SARIF reports and exit non-zero on findings above a `--fail-on` severity.
 
 ### 2. Bring your own model
 
@@ -73,6 +126,8 @@ Open **Model settings** in the UI and plug in any **OpenAI-compatible** (Respons
 | **Provider** | OpenRouter |
 | **Model** | DeepSeek v4.1 Flash (`deepseek/deepseek-v4.1-flash-1017`) |
 | **Also works** | Any OpenAI Responses or Anthropic Messages-compatible endpoint |
+
+Why DeepSeek v4.1 Flash? It offers the best speed-to-cost ratio for security testing: pentest runs are long, tool-heavy agent sessions, so fast, inexpensive tokens let Kovo explore more of your app within the same budget.
 
 ### 3. Launch your first pentest
 
@@ -92,6 +147,17 @@ Open **Model settings** in the UI and plug in any **OpenAI-compatible** (Respons
 | **Code context** | Full read-only `/repos` mounts | Primarily external / black-box | Source + dynamic hybrid | Black-box HTTP only |
 | **Interface** | Self-hosted end-to-end management UI | Self-hosted web UI | CLI-first | Desktop GUI (ZAP) / CLI (Nuclei) |
 | **License** | Apache 2.0 | Open-source / source-available | Apache 2.0 | Apache 2.0 / MIT |
+
+---
+
+## Security
+
+Found a vulnerability in Kovo itself? Please **do not open a public issue**. Report it privately:
+
+- **[GitHub Security Advisories](https://github.com/kovo-sh/kovo/security/advisories/new)** (preferred)
+- Email **[security@kovo.sh](mailto:security@kovo.sh)**
+
+See [SECURITY.md](SECURITY.md) for what to include, response expectations, and our security boundaries. Published fixes are listed under [Previous Security Disclosures](SECURITY.md#previous-security-disclosures).
 
 ---
 
@@ -117,7 +183,7 @@ Built under the [Apache 2.0 License](LICENSE) by **Will Chen** (ex-Google Staff 
 ### Prerequisites & setup
 
 - **Node.js `>= 24.13.1`** and a local **Docker** daemon (`docker` CLI reachable by your shell, e.g. via the `docker` group)
-- Install dependencies, Playwright Chromium, and the local hardened worker image:
+- Install dependencies, the worker's dependencies, the local hardened worker image, and Playwright Chromium:
 
 ```sh
 npm ci
@@ -126,15 +192,16 @@ npm run worker:build
 npx playwright install chromium
 ```
 
-### Common development & verification commands
+### Development & verification commands
 
 ```sh
 npm run check                        # TypeScript typecheck (tsc --noEmit)
 npm run build                        # Production Vite/TanStack Start build
-bash scripts/worker-gate.sh          # Fast pre-handoff gate (static ratchets + tsc + fast unit suites)
-bash scripts/docker-smoke.sh         # Verify worker UID 10001 + --network=none bridge handshake
+bash scripts/sim-gate.sh             # Fast zero-LLM flight gate: static boundary checks + simulator & cassette-replay suites
+bash scripts/worker-gate.sh          # Full pre-handoff gate: static ratchets + tsc + fast zero-LLM suites
 npm run test:boundaries              # Security boundary & broker tests
 npm run test:e2e                     # Live Chromium E2E UI tests (replays recorded fixtures)
+bash scripts/docker-smoke.sh         # Verify worker UID 10001 + --network=none bridge handshake
 ```
 
 To verify the full Docker Compose sibling-container stack locally:
@@ -144,4 +211,4 @@ docker build -t kovo:local --build-arg KOVO_WORKER_IMAGE=kovo-worker:v4 .
 bash scripts/docker-compose-smoke.sh
 ```
 
-After editing anything under `worker/`, rebuild the local image with `npm run worker:build`. See [docs/DOCKER.md](docs/DOCKER.md) for the human-approved container release process (`.github/workflows/release.yml`) and [docs/SMOKE-BATTERY.md](docs/SMOKE-BATTERY.md) for the agentic inner-loop smoke battery.
+After editing anything under `worker/`, rebuild the local image with `npm run worker:build`. See [docs/DOCKER.md](docs/DOCKER.md) for the human-approved container release process and [docs/SMOKE-BATTERY.md](docs/SMOKE-BATTERY.md) for the agentic inner-loop smoke battery.
