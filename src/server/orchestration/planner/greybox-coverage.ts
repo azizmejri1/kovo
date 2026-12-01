@@ -777,7 +777,7 @@ export function synthesizeGreyBoxStalledPlannerFallback(storage: Store, run: Run
   return created
 }
 
-/** Unified Grey-Box LLM dispatch tick maintenance: cap spin/HRC flood, unconditionally escalate minted caps, and synthesize fallback chains when stalled. */
+/** Unified Grey-Box LLM dispatch tick maintenance: cap spin/HRC flood, unconditionally escalate minted caps + seed budgeted fan-out/archetypes, and synthesize fallback chains when stalled. */
 export function maintainGreyBoxDispatchQueue(storage: Store, run: Run, input: GreyBoxQueueOptions & { concurrency: number; activeAssignments: number }): ChainStep[] {
   if (!isGreyBoxLlmActive(storage, run, input)) return []
   capUnproductiveGreyBoxContinuations(storage, run, input)
@@ -787,9 +787,7 @@ export function maintainGreyBoxDispatchQueue(storage: Store, run: Run, input: Gr
   const escalated = escalateMintedCapabilityReadOnlyFindings(storage, run, { ...input, maxSteps: Math.min(2, Math.max(1, Math.floor(input.maxSteps ?? 2))) })
   const readyCount = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length
   const freeSlots = Math.max(0, input.concurrency - input.activeAssignments - readyCount)
-  if (escalated.length > 0 || freeSlots <= 0) return escalated
-  const stalled = readyCount === 0 ? synthesizeGreyBoxStalledPlannerFallback(storage, run, { ...input, maxSteps: Math.min(3, freeSlots) }) : []
-  if (stalled.length > 0) return stalled
-  const allowArchetypes = readyCount === 0 && !readStalledPlannerEventState(storage, run.id).trigger
-  return enqueueGreyBoxCapabilityFanoutAndArchetypes(storage, run, { maxFanoutSteps: Math.min(2, freeSlots), maxArchetypeSteps: allowArchetypes ? Math.min(4, freeSlots) : 0 })
+  const stalled = readyCount === 0 && freeSlots > 0 ? synthesizeGreyBoxStalledPlannerFallback(storage, run, { ...input, maxSteps: Math.min(3, freeSlots) }) : []
+  // Archetype seeding + dual-terminal capability fan-out never starve behind a full LLM ready queue: they run every tick under their own bounded, idempotent per-run budgets.
+  return [...escalated, ...stalled, ...enqueueGreyBoxCapabilityFanoutAndArchetypes(storage, run)]
 }

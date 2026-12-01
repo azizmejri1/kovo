@@ -748,6 +748,8 @@ export function gapValidationRejectedMessage(
 }
 
 
+/** Highest-impact state-mutation terminal elevation (shared by worker guardrails + grey-box capability fan-out hypotheses). */
+export const STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE = 'Terminal elevation: if an acquired capability (minted session, invite token, delegation key, service bearer) reaches both a GET read and a privileged state-mutation (PATCH/POST/PUT approve, rebind, transfer, role/user update, deploy, release, withdraw) on one resource family, submit the highest-impact state-mutation chain with post-mutation readback to kovo_verify, not the intermediate GET; never mention a 200 mutation only in prose.'
 export const KOVO_VERIFY_USAGE_HINT =
   'Inline TS scripts receive `ctx` directly (no imports required): `await ctx.prove_access_boundary({ controlPersona, probePersona, route }); return ctx.result({ title: "..." })` (or `export default async (ctx) => { ... }`).'
 
@@ -2173,6 +2175,7 @@ export function workerInvestigationPrompt(input: {
     ...(specialistConfig ? { specialistProfile: specialistConfig.id, specialistFocus: specialistConfig.focusPrompt } : {}),
     explorationGuardrails: {
       lowPrivFirst: 'Start as a single-tenant lowest-privilege persona first (attacker ONLY; never victim/owner/admin shortcuts — negative control only with { arm: "control" }). Never use multi-tenant/dual-member or secondary/peer-tenant personas for generic search/index/listing/query/filter probes of primary-tenant or anonymous flows (reserve them for explicit cross-tenant pivot hypotheses).',
+      stateMutationTerminalElevation: STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE,
       ...(!isMultiHopStep ? { pushToTerminalImpact: 'Confirm real unauthorized or persisted terminal impact on terminalHopId rather than stopping at intermediate handles or own-scope reads.' } : {}),
       closureEvidence: 'For authz/workflow/business-logic/chain/race (>=2 personas or multi-step), never mark "ruled_out"/"no_issue_found" from a single 403/404 probe without /repos file:line or >=2 personas/steps; else run the missing check or record "needs_follow_up".',
       bindingFidelity: 'Reuse exact producer-observed header/field names verbatim (never guess synonyms); on signed-URL/tenant-export 403 (path_outside_signed_prefix/job_scope_mismatch), also test enumerated prefix-overlap sibling tenant slugs (<own-tenant>-<suffix>) preserving the minted signature.',

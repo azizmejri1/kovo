@@ -692,7 +692,7 @@ test('Fix 4.3: escalateMintedCapabilityReadOnlyFindings chains confirmed read-on
     activeAssignments: 0,
     configuredConcurrency: 4,
     hasLlmProfile: true,
-  })
+  }).filter(s => s.hypothesis.includes('[mint_escalation:'))
   assert.equal(escalated.length, 1, 'escalates ONLY the read-only minted-capability finding (skips already-mutating)')
   const step = escalated[0]!
   assert.equal(step.priority, 95, 'high-priority escalation step')
@@ -810,6 +810,7 @@ test('Bug 4: maintainGreyBoxDispatchQueue fires escalateMintedCapabilityReadOnly
 
   // Grey-Box LLM-active with freeSlots = 6 - 3 - 12 = -9 <= 0 MUST still fire priority-95 escalation!
   const escalated = maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 3, sourceMounted: false, hasLlmProfile: true })
+    .filter(s => s.hypothesis.includes('[mint_escalation:'))
   assert.equal(escalated.length, 1, 'fires minted-capability escalation even when freeSlots <= 0')
   assert.equal(escalated[0]!.priority, 95, 'queues priority-95 preemption step')
   assert.ok(escalated[0]!.hypothesis.includes(`[mint_escalation:${findingId}]`))

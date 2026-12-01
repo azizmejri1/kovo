@@ -378,6 +378,10 @@ test('Fix 2b: stalled-planner coverage fallback synthesizes multi-hop chains on 
   storage.upsertEndpoint({ runId: run.id, origin: ORIGIN_B, method: 'POST', pathTemplate: '/v1/orders/:id/approve', source: 'openapi', riskScore: 90 })
   storage.upsertEndpoint({ runId: run.id, origin: ORIGIN_B, method: 'GET', pathTemplate: '/v1/exports/:id/download', source: 'openapi', riskScore: 82 })
   storage.upsertEndpoint({ runId: run.id, origin: ORIGIN_B, method: 'PATCH', pathTemplate: '/v1/billing/plans/:id', source: 'openapi', riskScore: 88 })
+  // Non-archetype surfaces: route-archetype steps seeded on the same tick legitimately consume archetype-shaped coverage.
+  storage.upsertEndpoint({ runId: run.id, origin: ORIGIN_A, method: 'PUT', pathTemplate: '/v1/webhooks/:id', source: 'openapi', riskScore: 81 })
+  storage.upsertEndpoint({ runId: run.id, origin: ORIGIN_B, method: 'POST', pathTemplate: '/v1/members/:id/roles', source: 'openapi', riskScore: 83 })
+  storage.upsertEndpoint({ runId: run.id, origin: ORIGIN_B, method: 'GET', pathTemplate: '/v1/reports/:id', source: 'openapi', riskScore: 79 })
 
   // Before any planner round has stalled -> must NOT fire
   assert.deepEqual(
@@ -401,18 +405,20 @@ test('Fix 2b: stalled-planner coverage fallback synthesizes multi-hop chains on 
   )
 
   // Fires cleanly via promoteDeferredCodeAuditSuspects when ready=0 and <75% wall elapsed!
-  const wave1 = promoteDeferredCodeAuditSuspects(storage, run, {
+  // The same tick also seeds budgeted route-archetype / capability fan-out steps (never starved); isolate the stalled-planner synthesis.
+  const tick1 = promoteDeferredCodeAuditSuspects(storage, run, {
     activeAssignments: 0,
     configuredConcurrency: 8,
     hasLlmProfile: true,
     maxDurationMs,
     nowMs: baseNow,
   })
+  const wave1 = tick1.filter(s => !/\[(?:gb_archetype|cap_fanout):/.test(s.hypothesis))
   assert.ok(wave1.length >= 1 && wave1.length <= 3, `expected 1-3 synthesized multi-hop chains, got ${wave1.length}`)
   assert.ok(wave1.every(s => s.skills.includes('multihop-chains') && !isSingleRouteHrcStub(s)), 'synthesizes multi-hop chains, not HRC stubs')
 
   // Mark synthesized steps complete so ready=0 again, then verify cooldown blocks immediate re-spam
-  for (const s of wave1) storage.updateChainStep(s.id, { status: 'complete' })
+  for (const s of tick1) storage.updateChainStep(s.id, { status: 'complete' })
   const withinCooldown = promoteDeferredCodeAuditSuspects(storage, run, {
     activeAssignments: 0,
     configuredConcurrency: 8,

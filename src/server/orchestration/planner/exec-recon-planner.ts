@@ -82,10 +82,8 @@ import {
   type ExecCoreServices,
 } from '../exec-exchange.ts'
 import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, collectAndPersistGreyBoxBehavioralDossier, evaluateGreyBoxEarlyExitGuard, filterBolaQueueForCollectionDiscovery, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
-import {
-  MAX_CHECKPOINT_BRIEF_BYTES,
-  type VerifiedHopReceiptEvent,
-} from '../../frontier-scheduler.ts'
+import { MAX_CHECKPOINT_BRIEF_BYTES, type VerifiedHopReceiptEvent } from '../../frontier-scheduler.ts'
+import { normalizeSearchHop1PlannedSteps } from './greybox-fanout-archetypes.ts'
 import {
   dispatchInvestigations,
   extractChainHops,
@@ -4123,7 +4121,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         )
 
         let addedInitial = 0
-        for (const step of budgetedSteps) {
+        for (const step of normalizeSearchHop1PlannedSteps(this.storage, current, budgetedSteps)) {
           const validOrigins = step.origins.filter(o => activeOrigins.has(o))
           const assetIds = current.candidates.filter(c => validOrigins.includes(c.origin) && current.approved.includes(c.id)).map(c => c.id)
           if (!assetIds.length) continue
@@ -6087,7 +6085,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const liveFactIds = new Set(factIds)
     const liveStepIds = new Set(existingSteps.map(step => step.id))
     let enqueued = 0
-    for (const step of budgetedNewSteps) {
+    for (const step of normalizeSearchHop1PlannedSteps(this.storage, currentRun, budgetedNewSteps)) {
       const dupReason = this.classifyDuplicatePlannedStep(step, confirmedForDispatch, inFlightTuples)
       if (dupReason === 'already_confirmed') { funnel.filteredAlreadyConfirmed += 1; continue }
       if (dupReason === 'in_flight') { funnel.filteredDedupe += 1; continue }
