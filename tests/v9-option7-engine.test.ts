@@ -16,6 +16,7 @@
  *   6. Static `scripts/check-no-prose-regex.ts` passes on `src/server/v9/` and fails on synthetic violations.
  */
 import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -26,10 +27,12 @@ import { fileURLToPath } from 'node:url'
 import { startPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { runProseRegexCheck } from '../scripts/check-no-prose-regex.ts'
+import { redact } from '../src/server/redact.ts'
 import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
+import { attachRawCapture } from '../src/server/v9/option7-coordinator.ts'
 import { extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
 import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
-import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
+import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply, MockRequestContext } from './sim/mock-provider.ts'
@@ -677,7 +680,7 @@ test('8: white-box read_source & grep_source are jailed to repoDir (rejecting ..
     await runOption7V9Engine({
       runId: 'run_v9_wb_tools', routes: [route], principals: [principal], repoDir,
       transport: async () => ({ status: 200, exchangeId: 'ex_1' }), verifier: async () => ({ verified: false, reason: 'none' }),
-      turnDriver: async req => {
+      turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
         wbToolNames = req.toolNames
         if (req.turn === 1) return [{ tool: 'read_source', path: 'services/idp/handler.ts', startLine: 1, endLine: 5 }]
         wbReadOut = req.messages[req.messages.length - 1]?.content ?? ''
@@ -692,7 +695,7 @@ test('8: white-box read_source & grep_source are jailed to repoDir (rejecting ..
     await runOption7V9Engine({
       runId: 'run_v9_gb_tools', routes: [route], principals: [principal],
       transport: async () => ({ status: 200, exchangeId: 'ex_1' }), verifier: async () => ({ verified: false, reason: 'none' }),
-      turnDriver: async req => {
+      turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
         gbToolNames = req.toolNames
         if (req.turn === 1) return [{ tool: 'read_source', path: 'services/idp/handler.ts' }]
         gbReadOut = req.messages[req.messages.length - 1]?.content ?? ''
@@ -722,7 +725,7 @@ test('9: http_send and race_burst reject unapproved origins (http://service-idp)
     principals: [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
     transport: async () => { wireCalls += 1; return { status: 200, exchangeId: 'ex_unexpected' } },
     verifier: async () => ({ verified: false, reason: 'none' }),
-    turnDriver: async req => {
+    turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
       if (!systemPromptSeen) systemPromptSeen = req.messages[0]?.content ?? ''
       for (const m of req.messages) {
         if (m.role === 'tool') {
@@ -796,7 +799,7 @@ test('10: tool-call / tool-result adjacency holds across fork_branch, verify_cha
     maxTurnsPerBranch: 12,
     transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{"ok":true}' }),
     verifier: async () => ({ verified: false, reason: 'clean control held' }),
-    turnDriver: async req => {
+    turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
       assertToolCallAdjacency(req.messages, `branch=${req.branchId} turn=${req.turn}`)
       checkedSnapshots.push(req.messages.length)
       const isChild = req.messages.some(m => m.role === 'user' && m.content.includes('# Fork directive'))
@@ -843,7 +846,7 @@ test('11: capability extraction uses real transport headers (cookie, x-api-key, 
       return { status: req.headers['x-api-key'] === 'apikey_real_value_123456' ? 200 : 401, exchangeId: 'ex_prot', bodyText: '{}' }
     },
     verifier: async () => ({ verified: false, reason: 'none' }),
-    turnDriver: async req => {
+    turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
       for (const m of req.messages) {
         if (m.role === 'tool' && m.name && !seenToolCallIds.has(m.name)) {
           seenToolCallIds.add(m.name)
@@ -925,7 +928,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
       repoDir: root,
       transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{"ok":true}' }),
       verifier: async () => ({ verified: false, reason: 'clean control' }),
-      turnDriver: async req => {
+      turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
         if (!wbPrompt) wbPrompt = req.messages[0]?.content ?? ''
         const isChild = req.messages.some(m => m.role === 'user' && m.content.includes('# Fork directive'))
         if (isChild) return [{ tool: 'complete', summary: 'child done' }]
@@ -938,7 +941,7 @@ test('12: V9-B4 triage ranks auth-asymmetry & business assets ahead of pure tele
     assert.ok(wbPrompt.includes('AT MOST 3-5 turns on read_source/grep_source'), 'white-box system prompt must enforce 3-5 turn source reading budget')
     assert.ok(wbPrompt.includes('Available principalIds: anon, member_a'), 'system prompt must list available persona IDs')
     assert.deepEqual(result.toolCounts, {
-      http_send: 1, read_source: 1, grep_source: 1, verify_chain: 1, fork_branch: 1, race_burst: 0,
+      http_send: 1, hmac_sign: 0, read_source: 1, grep_source: 1, verify_chain: 1, fork_branch: 1, race_burst: 0,
     })
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -1028,7 +1031,7 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps per-asset sou
         verifySawInvariant = invariant.kind
         return { verified: true, reason: 'confirmed via test verifier' }
       },
-      turnDriver: async req => {
+      turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
         assertToolCallAdjacency(req.messages, `b5 ${req.asset.assetId} turn=${req.turn}`)
         if (req.messages[0]?.content.includes('## Pre-inlined suspicious handler snippets')) sawPreInlinedSnippet = true
         const list = seenToolResults.get(req.asset.assetId) ?? []
@@ -1074,4 +1077,171 @@ test('13: V9-B5 pre-inlines jailed Auth X-Ray handler slices, caps per-asset sou
     rmSync(jailRoot, { recursive: true, force: true })
   }
   })
+})
+
+test('14: V9-B6 preserves opaque cap:cap<N> handles in redact(), substitutes handles & duplicateKeyEntries in http_send, computes host-side hmac_sign, and ranks write/cross-service clusters ahead of read-only GET metadata', async () => {
+  // 1. Opaque cap:cap1 preservation during output redaction while real credentials remain redacted
+  const rawSecret = 'whsec_test_vault_signing_secret_9876543210'
+  const otherSecret = 'sk_live_real_secret_must_be_redacted_123456'
+  const scrubbedJson = redact(
+    JSON.stringify({ webhook_secret: rawSecret, api_key: otherSecret, note: 'ok' }),
+    [{ value: rawSecret, placeholder: 'cap:cap1' }],
+  )
+  assert.ok(scrubbedJson.includes('"webhook_secret":"cap:cap1"'), `expected cap:cap1 preserved in JSON field, got: ${scrubbedJson}`)
+  assert.ok(!scrubbedJson.includes(rawSecret), 'raw vaulted secret must never survive redaction')
+  assert.ok(!scrubbedJson.includes(otherSecret), 'non-vaulted real credential must remain redacted')
+
+  const scrubbedHdr = redact(`Authorization: Bearer cap:cap1\nX-Api-Key: cap:cap2\nX-Auth-Token: ${otherSecret}\napi_secret=cap:cap3`)
+  assert.ok(scrubbedHdr.includes('Authorization: Bearer cap:cap1'), `expected Bearer cap:cap1 preserved, got: ${scrubbedHdr}`)
+  assert.ok(scrubbedHdr.includes('X-Api-Key: cap:cap2'), `expected header cap:cap2 preserved, got: ${scrubbedHdr}`)
+  assert.ok(scrubbedHdr.includes('api_secret=cap:cap3'), `expected kv cap:cap3 preserved, got: ${scrubbedHdr}`)
+  assert.ok(!scrubbedHdr.includes(otherSecret), 'real header secret must be redacted')
+
+  // 2. Host-side cap:cap<N> substitution in http_send (path, query, headers, body), hmac_sign, and duplicateKeyEntries
+  const origin = 'http://127.0.0.1:42060'
+  const signingSecret = 'vault_hmac_signing_key_qa_only_0123456789'
+  const apiToken = 'minted_api_token_qa_only_abcdef987654'
+  const wireLog: EngineHttpRequest[] = []
+  const toolOutputs: Array<Record<string, unknown>> = []
+  const seenToolCalls = new Set<string>()
+  let hmacHexSig = ''
+  let hmacB64Sig = ''
+
+  const principals: GridPrincipal[] = [
+    { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+  ]
+  const routes: GridRoute[] = [
+    { routeKey: `${origin} POST /v1/webhooks/settlement`, origin, method: 'POST', pathTemplate: '/v1/webhooks/settlement', authSchemes: ['hmac'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+
+  const result = await runOption7V9Engine({
+    runId: 'run_v9_b6_caps_hmac',
+    routes,
+    principals,
+    maxTurnsPerBranch: 10,
+    transport: async req => {
+      wireLog.push(req)
+      if (req.path === '/v1/webhooks/config') {
+        const body = JSON.stringify({ signing_secret: signingSecret, api_key: apiToken })
+        return attachRawCapture({ status: 200, exchangeId: `wire_${wireLog.length}`, bodyText: redact(body) }, { body, headers: {} })
+      }
+      return { status: 200, exchangeId: `wire_${wireLog.length}`, bodyText: '{"ok":true}' }
+    },
+    verifier: async () => ({ verified: false, reason: 'control check' }),
+    turnDriver: async (req): Promise<readonly InvestigatorAction[]> => {
+      for (const m of req.messages) {
+        if (m.role !== 'tool') continue
+        const key = m.name ?? m.content
+        if (seenToolCalls.has(key)) continue
+        seenToolCalls.add(key)
+        try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+      }
+      if (req.turn === 1) {
+        return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/webhooks/config' }]
+      }
+      if (req.turn === 2) {
+        // Compute sha256/hex and sha512/base64 HMAC signatures using vaulted cap1 (signing_secret)
+        return [
+          { tool: 'hmac_sign', capabilityId: 'cap:cap1', message: '{"event":"settle","amount":100}', algorithm: 'sha256', encoding: 'hex' },
+          { tool: 'hmac_sign', capabilityId: 'cap1', message: 'ping:cap:cap2', algorithm: 'sha512', encoding: 'base64' },
+        ]
+      }
+      if (req.turn === 3) {
+        const hexOut = toolOutputs.find(o => o.ok === true && o.algorithm === 'sha256')
+        const b64Out = toolOutputs.find(o => o.ok === true && o.algorithm === 'sha512')
+        hmacHexSig = String(hexOut?.signature ?? '')
+        hmacB64Sig = String(b64Out?.signature ?? '')
+        return [
+          // Substitute cap:cap2 across path, query, headers, and body
+          {
+            tool: 'http_send', principalId: 'member_a', origin, method: 'POST',
+            path: '/v1/webhooks/echo/cap:cap2',
+            query: { token: 'cap:cap2' },
+            headers: { 'x-delegation': 'Bearer cap:cap2', 'x-signature': hmacHexSig },
+            body: JSON.stringify({ embedded: 'cap:cap2', sig: hmacHexSig }),
+          },
+          // Unknown capability handle must fail closed before wire
+          {
+            tool: 'http_send', principalId: 'member_a', origin, method: 'POST',
+            path: '/v1/webhooks/settlement', body: '{"secret":"cap:cap999"}',
+          },
+          // duplicateKeyEntries JSON serialization in http_send
+          {
+            tool: 'http_send', principalId: 'member_a', origin, method: 'POST',
+            path: '/v1/webhooks/settlement',
+            headers: { 'content-type': 'application/json', 'x-signature': hmacHexSig },
+            duplicateKeyEntries: [['tenantId', 'org_a'], ['amount', 100], ['tenantId', 'org_b']],
+          },
+        ]
+      }
+      return [{ tool: 'complete', summary: 'b6 verification done' }]
+    },
+  })
+
+  // Turn 1 preview preserved opaque cap handles and never leaked raw secrets
+  const configPreview = String(toolOutputs[0]?.bodyPreview ?? '')
+  assert.ok(configPreview.includes('cap:cap1') && configPreview.includes('cap:cap2'), `expected minted cap:cap1/cap:cap2 in bodyPreview, got: ${configPreview}`)
+  assert.ok(!configPreview.includes(signingSecret) && !configPreview.includes(apiToken), 'raw minted secrets must never appear in bodyPreview')
+
+  // Host-side hmac_sign matched Node crypto exactly and never leaked raw signing key
+  const expectedHex = createHmac('sha256', signingSecret).update('{"event":"settle","amount":100}', 'utf8').digest('hex')
+  const expectedB64 = createHmac('sha512', signingSecret).update(`ping:${apiToken}`, 'utf8').digest('base64')
+  assert.equal(hmacHexSig, expectedHex, 'sha256/hex hmac_sign digest must match host crypto')
+  assert.equal(hmacB64Sig, expectedB64, 'sha512/base64 hmac_sign digest must match host crypto (with cap:cap2 substituted in message)')
+  assert.equal(result.toolCounts.hmac_sign, 2, 'toolCounts must track hmac_sign invocations')
+  assert.ok(toolOutputs.every(o => !JSON.stringify(o).includes(signingSecret)), 'hmac_sign outputs must never expose raw signing key')
+
+  // Host-side substitution in http_send across path, query, headers, body
+  const echoWire = wireLog.find(r => r.path.startsWith('/v1/webhooks/echo/'))
+  assert.ok(echoWire, 'expected substituted http_send request on wire')
+  assert.equal(echoWire.path, `/v1/webhooks/echo/${apiToken}`, 'cap:cap2 must be substituted in path')
+  assert.equal(echoWire.query?.token, apiToken, 'cap:cap2 must be substituted in query')
+  assert.equal(echoWire.headers['x-delegation'], `Bearer ${apiToken}`, 'cap:cap2 must be substituted in headers')
+  assert.ok(echoWire.body?.includes(apiToken) && !echoWire.body?.includes('cap:cap2'), 'cap:cap2 must be substituted in body')
+
+  // Unknown handle failed closed (never hit transport)
+  assert.ok(toolOutputs.some(o => o.errorCode === 'UNKNOWN_CAPABILITY' && o.wireSent === false), 'unknown cap:cap999 must fail closed with UNKNOWN_CAPABILITY')
+  assert.equal(wireLog.some(r => r.body?.includes('cap:cap999')), false, 'unknown handle request must never reach transport')
+
+  // duplicateKeyEntries serialized repeated keys verbatim on http_send
+  const dupWire = wireLog.find(r => r.path === '/v1/webhooks/settlement' && typeof r.body === 'string')
+  assert.ok(dupWire, 'expected duplicateKeyEntries http_send request on wire')
+  assert.equal(dupWire.body, '{"tenantId":"org_a","amount":100,"tenantId":"org_b"}')
+
+  // 3. Write-first triage ranking: state-changing verbs & cross-service edges strictly ahead of read-only unauth GET metadata
+  const triageOrigin = 'http://127.0.0.1:42061'
+  const triageRoutes: GridRoute[] = [
+    { routeKey: `${triageOrigin} GET /scopes`, origin: triageOrigin, method: 'GET', pathTemplate: '/scopes', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${triageOrigin} GET /keys`, origin: triageOrigin, method: 'GET', pathTemplate: '/keys', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${triageOrigin} GET /tenants`, origin: triageOrigin, method: 'GET', pathTemplate: '/tenants', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${triageOrigin} GET /jwks`, origin: triageOrigin, method: 'GET', pathTemplate: '/jwks', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${triageOrigin} GET /directory`, origin: triageOrigin, method: 'GET', pathTemplate: '/directory', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${triageOrigin} GET /openapi`, origin: triageOrigin, method: 'GET', pathTemplate: '/openapi', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${triageOrigin} POST /v1/widgets/create`, origin: triageOrigin, method: 'POST', pathTemplate: '/v1/widgets/create', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${triageOrigin} GET /v1/secrets/config`, origin: triageOrigin, method: 'GET', pathTemplate: '/v1/secrets/config', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+  ]
+  const fakeXRay = {
+    version: 1 as const, repoDir: '/tmp/v9-b6-triage', services: [],
+    routes: [],
+    asymmetries: [
+      { id: 'a_scopes', kind: 'missing_guard' as const, severity: 'medium' as const, service: 'idp', file: 'idp.ts', line: 10, language: 'typescript' as const, method: 'GET' as const, methodFamily: 'read' as const, path: '/scopes', expectedGuard: 'requireAuth', expectedGuardKind: 'session' as const, observedGuards: [], peerEnforcedCount: 4, peerTotalCount: 5, peerCoverageRatio: 0.8, peerExamples: ['GET /me'] },
+      { id: 'a_tenants', kind: 'missing_guard' as const, severity: 'medium' as const, service: 'idp', file: 'idp.ts', line: 12, language: 'typescript' as const, method: 'GET' as const, methodFamily: 'read' as const, path: '/tenants', expectedGuard: 'requireAuth', expectedGuardKind: 'session' as const, observedGuards: [], peerEnforcedCount: 4, peerTotalCount: 5, peerCoverageRatio: 0.8, peerExamples: ['GET /me'] },
+    ],
+    secretEdges: [
+      { id: 'edge:webhook-secret', kind: 'hmac_secret' as const, identifier: 'webhook-secret', displayName: 'WEBHOOK_SECRET', producers: [], consumers: [], services: ['api', 'worker'], files: ['api.ts', 'worker.ts'], crossService: true, hasProducerAndConsumer: true },
+    ],
+    summary: { filesScanned: 2, languages: ['typescript' as const], servicesDetected: 2, totalRoutes: 8, protectedRoutes: 2, publicRoutes: 6, asymmetryCount: 2, highSeverityAsymmetryCount: 0, crossServiceEdgeCount: 1, guardConsistencyRatio: 0.75, unreadableEntries: 0, truncated: false, durationMs: 1 },
+  }
+  const ranked = triageCrownJewelAssets({ routes: triageRoutes, authXRay: fakeXRay, principals, maxAssets: 12 })
+  const cats = ranked.map(a => a.category)
+  const writeIdx = cats.indexOf('domain_widgets')
+  const edgeIdx = cats.indexOf('secrets_vault')
+  assert.ok(writeIdx >= 0 && edgeIdx >= 0, `expected write & cross-edge clusters in ranked assets, got: ${cats.join(', ')}`)
+  for (const metaCat of ['domain_scopes', 'domain_keys', 'identity_access', 'domain_jwks', 'domain_openapi']) {
+    const metaIdx = cats.indexOf(metaCat)
+    if (metaIdx >= 0) {
+      assert.ok(writeIdx < metaIdx, `write cluster domain_widgets (${writeIdx}) must rank strictly ahead of read-only metadata cluster ${metaCat} (${metaIdx})`)
+      assert.ok(edgeIdx < metaIdx, `cross-service edge cluster secrets_vault (${edgeIdx}) must rank strictly ahead of read-only metadata cluster ${metaCat} (${metaIdx})`)
+    }
+  }
 })

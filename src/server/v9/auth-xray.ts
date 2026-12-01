@@ -8,6 +8,7 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import ts from 'typescript'
+import { isReadOnlyPublicMetadataRoute, resolveMountPrefixesAndLivePaths } from './auth-xray-mounts.ts'
 import {
   addRoute, guardEvalRank, guardSatisfies, headerId, inferLanguageFromPath, isAuthnLineage, isWeakerSibling, makeGuard,
   memoGuards, newParseResult, normalizePath, parseLineSource, pushSecret, regexToPath, secretCore, toMethod,
@@ -23,7 +24,8 @@ export type {
 } from './auth-xray-parsers.ts'
 
 export interface AuthXRayOptions {
-  maxFiles?: number; maxFileBytes?: number; minPeerCount?: number; majorityThreshold?: number; excludeDirs?: readonly string[]
+  maxFiles?: number; maxFileBytes?: number; minPeerCount?: number; majorityThreshold?: number
+  excludeDirs?: readonly string[]; knownLivePaths?: readonly string[]
 }
 
 export type AsymmetryKind = 'missing_guard' | 'weaker_sibling_guard' | 'skipped_guard'
@@ -64,7 +66,7 @@ export interface AuthXRayReport {
 
 // ---- TypeScript / JavaScript front-end (compiler AST) -----------------------------------------
 
-interface TsCtx { sf: ts.SourceFile; fns: Map<string, ts.Node>; memo: Map<string, ExtractedGuard[]>; res: FileParseResult }
+interface TsCtx { sf: ts.SourceFile; fns: Map<string, ts.Node>; memo: Map<string, ExtractedGuard[]>; res: FileParseResult; routeReceivers?: Map<string, string> }
 interface Scope { guards: ExtractedGuard[]; vars: Map<string, RouteCond>; method?: HttpMethod }
 
 const ROUTE_VERBS: ReadonlySet<string> = new Set(['get', 'post', 'put', 'patch', 'delete', 'del', 'options', 'head', 'all'])
@@ -179,7 +181,8 @@ function tsFrameworkCall(ctx: TsCtx, n: ts.CallExpression, uses: UseMap): void {
     ...tsArgGuards(ctx, handler, 'handler_call'),
   ]
   const handlerName = calleeName(handler)
-  addRoute(ctx.res, lineOf(ctx.sf, n), method, path, guards, handlerName ? { handlerName } : {})
+  const added = addRoute(ctx.res, lineOf(ctx.sf, n), method, path, guards, handlerName ? { handlerName } : {})
+  if (added && recv && ctx.routeReceivers) ctx.routeReceivers.set(added.id, recv)
 }
 
 function tsRouteObject(ctx: TsCtx, n: ts.ObjectLiteralExpression): void {
@@ -403,11 +406,11 @@ function tsSecrets(ctx: TsCtx, text: readonly string[]): void {
   visit(ctx.sf)
 }
 
-function parseTypeScriptSource(res: FileParseResult, content: string): void {
+function parseTypeScriptSource(res: FileParseResult, content: string, routeReceivers?: Map<string, string>): void {
   const kind = res.file.endsWith('x') ? (res.language === 'typescript' ? ts.ScriptKind.TSX : ts.ScriptKind.JSX)
     : res.language === 'typescript' ? ts.ScriptKind.TS : ts.ScriptKind.JS
   const sf = ts.createSourceFile(res.file, content, ts.ScriptTarget.Latest, true, kind)
-  const ctx: TsCtx = { sf, fns: collectFns(sf), memo: new Map(), res }
+  const ctx: TsCtx = { sf, fns: collectFns(sf), memo: new Map(), res, ...(routeReceivers ? { routeReceivers } : {}) }
   const uses: UseMap = new Map()
   const visit = (n: ts.Node): void => {
     if (ts.isCallExpression(n)) tsFrameworkCall(ctx, n, uses)
@@ -419,11 +422,11 @@ function parseTypeScriptSource(res: FileParseResult, content: string): void {
   tsSecrets(ctx, content.split('\n'))
 }
 
-function parseSourceFile(relPath: string, content: string): FileParseResult | undefined {
+function parseSourceFile(relPath: string, content: string, routeReceivers?: Map<string, string>): FileParseResult | undefined {
   const res = newParseResult(relPath)
   if (!res) return undefined
-  if (res.language === 'typescript' || res.language === 'javascript') parseTypeScriptSource(res, content)
-  else parseLineSource(res, content)
+  if (res.language === 'typescript' || res.language === 'javascript') parseTypeScriptSource(res, content, routeReceivers)
+  else parseLineSource(res, content, routeReceivers)
   return res
 }
 
@@ -500,7 +503,8 @@ function evaluateGroup(
       const skipped = route.skippedGuards.find(s => normName(s) === expected.normalized)
       const weaker = route.guards.find(g => isWeakerSibling(g.kind, kind))
       const findingKind: AsymmetryKind = skipped ? 'skipped_guard' : weaker ? 'weaker_sibling_guard' : 'missing_guard'
-      const high = !!skipped || ((ratio >= 0.75 || (route.methodFamily === 'write' && WRITE_CRITICAL.has(kind))) && !expected.predicateOnly)
+      const publicMetaRead = !skipped && isReadOnlyPublicMetadataRoute(route)
+      const high = !publicMetaRead && (!!skipped || ((ratio >= 0.75 || (route.methodFamily === 'write' && WRITE_CRITICAL.has(kind))) && !expected.predicateOnly))
       found.set(lineageKey, {
         id: `${findingKind}:${route.id}:${kind}`, kind: findingKind, severity: high ? 'high' : 'medium',
         service: route.service, file: route.file, line: route.line, language: route.language, method: route.method,
@@ -572,7 +576,9 @@ export function analyzeRepoAuthXRay(repoDir: string, opts: AuthXRayOptions = {})
     majorityThreshold: opts.majorityThreshold ?? 0.6, exclude: new Set(opts.excludeDirs ?? DEFAULT_EXCLUDE_DIRS),
   }
   const walk = walkRepo(repoDir, resolved)
-  const results = walk.files.flatMap(f => parseSourceFile(f.rel, f.content) ?? [])
+  const routeReceivers = new Map<string, string>()
+  const results = walk.files.flatMap(f => parseSourceFile(f.rel, f.content, routeReceivers) ?? [])
+  resolveMountPrefixesAndLivePaths({ files: walk.files, results, routeReceivers, ...(opts.knownLivePaths ? { knownLivePaths: opts.knownLivePaths } : {}) })
   const routes = results.flatMap(r => r.routes)
   const asymmetries = detectAsymmetries(routes, resolved)
   const secretEdges = synthesizeEdges(results.flatMap(r => r.secretOccurrences))

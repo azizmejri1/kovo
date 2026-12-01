@@ -498,3 +498,101 @@ test('renderAuthXRayBrief: strict maxChars cap, default < 2048, byte-for-byte de
     assert.equal(renderAuthXRayBrief(empty), '# Auth X-Ray: none | 0 routes (0 public) | guard consistency 100% | 0 asymmetries (0 high) | 0 cross-service edges')
   })
 })
+
+test('V9-B6: resolves TS/JS & Python sub-router mount prefixes, correlates knownLivePaths, and avoids high-severity inflation on public read-only metadata routes', () => {
+  // 1. Express TS same-file + cross-file same-service-directory sub-router mounts + mount middleware guards
+  const tsMountFiles: Record<string, string> = {
+    'services/billing/routes/payouts.ts': `
+      import { Router } from 'express'
+      const router = Router()
+      router.post('/payouts', (req: any, res: any) => res.json({ ok: true }))
+      router.get('/payouts/:id', (req: any, res: any) => res.json({ id: req.params.id }))
+      export default router
+    `,
+    'services/billing/server.ts': `
+      import express from 'express'
+      import payoutsRouter from './routes/payouts'
+      const app = express()
+      const inner = express.Router()
+      inner.post('/transfers', requireAuth, (req: any, res: any) => res.json({ ok: true }))
+      const v1 = express.Router()
+      v1.use('/ledger', inner)
+      app.use('/api/v1', v1)
+      app.use('/v1', requireAuth, payoutsRouter)
+    `,
+  }
+  withRepo(tsMountFiles, (dir) => {
+    const r = analyzeRepoAuthXRay(dir)
+    const payoutPost = routeAt(r, 'POST', '/v1/payouts')
+    assert.ok(payoutPost, `expected /v1/payouts via cross-file app.use('/v1', payoutsRouter), got: ${r.routes.map(x => `${x.method} ${x.path}`).join(', ')}`)
+    assert.deepEqual(guardNames(payoutPost), ['requireAuth'], 'mount middleware guard must propagate to mounted sub-router routes')
+    assert.ok(routeAt(r, 'GET', '/v1/payouts/:id'), 'expected /v1/payouts/:id from mounted sub-router')
+    assert.ok(routeAt(r, 'POST', '/api/v1/ledger/transfers'), 'expected chained router.use + app.use prefix /api/v1/ledger/transfers')
+  })
+
+  // 2. Python FastAPI APIRouter(prefix='/v1') + cross-file include_router(prefix='/api')
+  const pyMountFiles: Record<string, string> = {
+    'services/billing/payouts.py': `
+from fastapi import APIRouter, Depends
+
+router = APIRouter(prefix='/v1')
+
+@router.post('/payouts')
+def create_payout(user=Depends(require_auth)):
+    return {'ok': True}
+`,
+    'services/billing/main.py': `
+from fastapi import FastAPI
+from .payouts import router as payouts_router
+
+app = FastAPI()
+app.include_router(payouts_router, prefix='/api')
+`,
+  }
+  withRepo(pyMountFiles, (dir) => {
+    const r = analyzeRepoAuthXRay(dir)
+    assert.ok(routeAt(r, 'POST', '/api/v1/payouts'),
+      `expected /api/v1/payouts via APIRouter(prefix='/v1') + include_router(prefix='/api'), got: ${r.routes.map(x => `${x.method} ${x.path}`).join(', ')}`)
+  })
+
+  // 3. Correlate parsed relative paths with discovered OpenAPI/live paths (unambiguous prefix only)
+  const relFiles: Record<string, string> = {
+    'src/api.ts': `
+      const router = createRouter()
+      router.post('/payouts', requireAuth, createPayout)
+      router.get('/payouts/:payoutId', requireAuth, getPayout)
+      router.get('/items', requireAuth, listItems)
+    `,
+  }
+  withRepo(relFiles, (dir) => {
+    const r = analyzeRepoAuthXRay(dir, {
+      knownLivePaths: ['/v1/payouts', '/v1/payouts/:id', '/v1/items', '/v2/items'],
+    })
+    assert.ok(routeAt(r, 'POST', '/v1/payouts'), `expected /payouts correlated to /v1/payouts, got: ${r.routes.map(x => `${x.method} ${x.path}`).join(', ')}`)
+    assert.ok(routeAt(r, 'GET', '/v1/payouts/:payoutId'), 'expected parameterized /payouts/:payoutId correlated to /v1/payouts/:payoutId')
+    assert.ok(routeAt(r, 'GET', '/items'), 'ambiguous live prefixes (/v1/items + /v2/items) must leave /items untouched')
+  })
+
+  // 4. Public read-only metadata endpoints (/scopes, /keys, /tenants, /directory) must not inflate as high-severity asymmetries
+  const metaFiles: Record<string, string> = {
+    'src/idp.ts': `
+      const app = createApp()
+      app.get('/v1/profile', requireAuth, getProfile)
+      app.get('/v1/sessions', requireAuth, listSessions)
+      app.get('/v1/audit', requireAuth, listAudit)
+      app.get('/v1/grants', requireAuth, listGrants)
+      app.get('/v1/scopes', listScopes)
+      app.get('/v1/keys', listKeys)
+      app.get('/v1/tenants', listTenants)
+      app.get('/v1/directory', listDirectory)
+    `,
+  }
+  withRepo(metaFiles, (dir) => {
+    const r = analyzeRepoAuthXRay(dir)
+    for (const p of ['/v1/scopes', '/v1/keys', '/v1/tenants', '/v1/directory']) {
+      const f = findingAt(r, 'GET', p)
+      if (f) assert.notEqual(f.severity, 'high', `public read-only metadata endpoint GET ${p} must not be inflated to high severity`)
+    }
+    assert.equal(r.summary.highSeverityAsymmetryCount, 0, 'public read-only metadata endpoints must produce 0 high-severity asymmetries')
+  })
+})

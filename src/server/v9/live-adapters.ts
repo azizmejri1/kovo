@@ -61,6 +61,7 @@ export interface V9LiveSeamHost {
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PERSONA_OWNED_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie'])
+const ADMIN_ROLE_TOKEN_RE = /(?:^|[^a-z0-9])(?:owner|admin|superadmin|superuser|root)(?:[^a-z0-9]|$)/i
 const SDK_DIR = resolve(fileURLToPath(new URL('../../../worker/kovo_verify', import.meta.url)))
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
@@ -212,9 +213,8 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   })
   const hasAnon = authPrincipals.some(p => { const id = p.id.toLowerCase(); return id === 'anon' || id === 'anonymous' })
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
-  const activeLowPrivIds = authPrincipals.filter(p => p.privilegeTier !== 'high' && !p.multiTenant && p.authState !== 'revoked').map(p => p.id)
-  const lowPrivAuthIds = activeLowPrivIds.length > 0 ? activeLowPrivIds : authPrincipals.filter(p => p.privilegeTier !== 'high' && !p.multiTenant).map(p => p.id)
-  const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(lowPrivAuthIds.length > 0 ? lowPrivAuthIds : authPrincipals.map(p => p.id))])]
+  const nonAdminAuthIds = authPrincipals.filter(p => p.authState === 'revoked' || (p.privilegeTier !== 'high' && !ADMIN_ROLE_TOKEN_RE.test(p.role))).map(p => p.id)
+  const allowedPrincipalIds = [...new Set(['anon', 'anonymous', ...(nonAdminAuthIds.length > 0 ? nonAdminAuthIds : authPrincipals.map(p => p.id))])]
   return {
     personas, principals,
     scopePolicy: { allowedPrincipalIds, policyName: 'v9-live-run-scope', stage: 'option7' },

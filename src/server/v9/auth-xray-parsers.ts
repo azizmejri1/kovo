@@ -160,19 +160,21 @@ function inferService(relPath: string, language: SupportedLanguage): string {
 export function addRoute(
   res: FileParseResult, line: number, method: HttpMethod, rawPath: string, guards: readonly ExtractedGuard[],
   extra: { handlerName?: string; skipped?: readonly string[]; publicHint?: boolean } = {},
-): void {
+): ExtractedRoute | undefined {
   const path = normalizePath(rawPath)
   const id = `${res.service}:${res.file}:${line}:${method}:${path}`
-  if (res.routes.some(r => r.id === id)) return
+  if (res.routes.some(r => r.id === id)) return undefined
   const seen = new Set<string>()
   const skipped = new Set((extra.skipped ?? []).map(s => classifyGuard(s)?.normalizedName ?? s))
   const unique = guards.filter(g => !skipped.has(g.normalizedName) && !seen.has(g.normalizedName) && seen.add(g.normalizedName))
-  res.routes.push({
+  const route: ExtractedRoute = {
     id, service: res.service, file: res.file, line, language: res.language, method,
     methodFamily: READ_METHODS.has(method) ? 'read' : 'write', path,
     ...(extra.handlerName ? { handlerName: extra.handlerName } : {}),
     guards: unique, skippedGuards: [...(extra.skipped ?? [])], hasPublicHint: extra.publicHint ?? isPublicPath(path),
-  })
+  }
+  res.routes.push(route)
+  return route
 }
 
 // Cross-service header / secret references (structural identifiers only, never values).
@@ -237,6 +239,7 @@ interface LineDoc {
   routeLines: Set<number>
   memo: Map<string, ExtractedGuard[]>
   vars: Map<string, Array<{ line: number; cond: RouteCond }>>
+  routeReceivers?: Map<string, string>
 }
 
 const DEF_RE: Readonly<Record<'python' | 'go' | 'ruby', RegExp>> = {
@@ -437,19 +440,23 @@ function pyRouteDef(doc: LineDoc, i: number, name: string, consts: ReadonlyMap<s
     else if (t && (doc.ind[j]! > defIndent || /^[)\]]/.test(t))) buf = `${t} ${buf}`
     else break
   }
-  const routes: Array<{ method: HttpMethod; path: string }> = []
+  const routes: Array<{ method: HttpMethod; path: string; recv?: string }> = []
   const names: string[] = []
   for (const d of decos) {
-    const r = /^@[\w.]+\.(route|get|post|put|patch|delete|options|head|api_route)\s*\(\s*f?(['"])(.*?)\2/.exec(d)
+    const r = /^@([\w.]+)\.(route|get|post|put|patch|delete|options|head|api_route)\s*\(\s*f?(['"])(.*?)\3/.exec(d)
     if (!r) { names.push(/^@([\w.]+)/.exec(d)?.[1]?.split('.').pop() ?? ''); continue }
+    const recv = r[1]!.split('.').pop()
     const listed = /methods\s*=\s*[[(]([^\])]*)/.exec(d)?.[1]
-    const ms = listed ? [...listed.matchAll(QUOTED_RE)].map(q => toMethod(q[2]!)) : [toMethod(/route$/.test(r[1]!) ? 'GET' : r[1]!)]
-    for (const m of ms) if (m) routes.push({ method: m, path: pyPath(r[3]!, consts) })
+    const ms = listed ? [...listed.matchAll(QUOTED_RE)].map(q => toMethod(q[2]!)) : [toMethod(/route$/.test(r[2]!) ? 'GET' : r[2]!)]
+    for (const m of ms) if (m) routes.push({ method: m, path: pyPath(r[4]!, consts), ...(recv ? { recv } : {}) })
   }
   if (!routes.length) return
   for (const m of [joinCall(doc, i), ...decos].join(' ').matchAll(/(?:Depends|Security)\s*\(\s*([\w.]+)/g)) names.push(m[1]!.split('.').pop()!)
   const guards = [...names.flatMap(n => makeGuard(n, i + 1, 'decorator') ?? []), ...defGuards(doc, name, 0)]
-  for (const r of routes) addRoute(doc.res, i + 1, r.method, r.path, guards, { handlerName: name })
+  for (const r of routes) {
+    const added = addRoute(doc.res, i + 1, r.method, r.path, guards, { handlerName: name })
+    if (added && r.recv && doc.routeReceivers) doc.routeReceivers.set(added.id, r.recv)
+  }
 }
 
 function pyRegistration(doc: LineDoc, i: number, consts: ReadonlyMap<string, string>): void {
@@ -492,14 +499,14 @@ function parsePythonSource(doc: LineDoc): void {
   })
 }
 
-const GO_ROUTE = /\.(HandleFunc|Handle|Get|Post|Put|Patch|Delete|Head|Options|Any|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*\(\s*"([^"]*)"\s*,\s*(.*)$/
+const GO_ROUTE = /([A-Za-z_]\w*)?\.(HandleFunc|Handle|Get|Post|Put|Patch|Delete|Head|Options|Any|GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*\(\s*"([^"]*)"\s*,\s*(.*)$/
 
 function parseGoSource(doc: LineDoc): void {
   const hits = doc.lines.map(t => GO_ROUTE.exec(t))
   hits.forEach((m, i) => { if (m) doc.routeLines.add(i) })
   hits.forEach((m, i) => {
     if (!m) return
-    const [, fn = '', pattern = '', rest = ''] = m
+    const [, recv = '', fn = '', pattern = '', rest = ''] = m
     const split = /^([A-Z]+)\s+(\/\S*)$/.exec(pattern)
     const path = split ? split[2]! : pattern
     if (!path.startsWith('/')) return
@@ -516,7 +523,11 @@ function parseGoSource(doc: LineDoc): void {
       if (g) guards.push(g)
       else if (doc.defs.has(name)) handlerName = name, guards.push(...defGuards(doc, name, 0))
     }
-    for (const method of methods) if (method) addRoute(doc.res, i + 1, method, path, guards, handlerName ? { handlerName } : {})
+    for (const method of methods) {
+      if (!method) continue
+      const added = addRoute(doc.res, i + 1, method, path, guards, handlerName ? { handlerName } : {})
+      if (added && recv && doc.routeReceivers) doc.routeReceivers.set(added.id, recv)
+    }
   })
 }
 
@@ -602,10 +613,11 @@ export function newParseResult(relPath: string): FileParseResult | undefined {
 }
 
 /** Python / Go / Ruby front-end: framework routes, dispatcher branches, guards and secret references. */
-export function parseLineSource(res: FileParseResult, content: string): void {
+export function parseLineSource(res: FileParseResult, content: string, routeReceivers?: Map<string, string>): void {
   const lang = res.language
   if (lang === 'typescript' || lang === 'javascript') return
   const doc = makeDoc(res, content, lang)
+  if (routeReceivers) doc.routeReceivers = routeReceivers
   if (lang === 'python') parsePythonSource(doc)
   else if (lang === 'go') parseGoSource(doc)
   else parseRubySource(doc)

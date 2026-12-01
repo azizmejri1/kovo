@@ -30,6 +30,7 @@ import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } fro
 import { Store } from '../src/server/store.ts'
 import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
+import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
@@ -931,7 +932,7 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
     seam.onComplete?.({
       runId: setup.runId, assets: [], forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0,
       capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, confirmedFindings: [], policyDenials: 0,
-      toolCounts: { http_send: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 },
+      toolCounts: { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 },
       authXRaySummary: null, browserEndpointsDiscovered: 0,
       circuitBreakerSnapshot: { providers: {}, totals: { stickyHits: 0, trips: 0, probeAttempts: 0, probeSuccesses: 0 } } as never,
       busStats: { published: 0, byKind: { capability_minted: 0, access_unlocked: 0, auth_asymmetry: 0, browser_endpoint: 0, race_anomaly: 0, invariant_falsified: 0 }, activeAssets: 0 } as never,
@@ -1075,15 +1076,15 @@ test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/
   }
 })
 
-test('11: V9-B5 scales global turn budget by duration (>240 for 10m/30m) and excludes revoked_or_demoted from default attacker pool', async () => {
+test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retains non-admin multi-tenant & revoked test accounts while excluding elevated admin/owner controls, and labels revoked personas in prompt', async () => {
   // 1. Duration-scaled global turn ceiling never caps a 10m/30m run at 240 turns
   assert.equal(computeV9MaxGlobalTurns(600_000), 720, '10m run should allow 720 global turns (>240)')
   assert.equal(computeV9MaxGlobalTurns(1_800_000), 1200, '30m run should clamp at 1200 global turns (>240)')
   assert.equal(computeV9MaxGlobalTurns(300_000), 480, '5m run should floor at 480 global turns (>240)')
   assert.ok(computeV9MaxGlobalTurns(600_000) > 240 && computeV9MaxGlobalTurns(1_800_000) > 240)
 
-  // 2. bootstrapV9Personas excludes revoked_or_demoted, dual_member, and owner_a when active low-priv personas exist
-  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b5-persona-'))
+  // 2. bootstrapV9Personas retains non-admin multi-tenant & revoked test accounts while excluding elevated admin/owner controls
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b6-persona-'))
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
@@ -1091,8 +1092,8 @@ test('11: V9-B5 scales global turn budget by duration (>240 for 10m/30m) and exc
   const storage = new Store(dataDir)
   try {
     await saveModelProfile({
-      name: 'V9-B5-Mock', endpoint: 'http://127.0.0.1:49995/v1', model: 'kovo-v9-mock', protocol: 'responses',
-      key: `sk-v9-b5-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      name: 'V9-B6-Mock', endpoint: 'http://127.0.0.1:49995/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b6-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
       contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
       inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
     }, storage, { skipConnectionCheck: true })
@@ -1103,11 +1104,13 @@ test('11: V9-B5 scales global turn budget by duration (>240 for 10m/30m) and exc
       seeds: [apiOrigin],
       tier: 3, budgetUsd: 5, budgetRequests: 200,
       personas: [
-        { handle: 'owner_a', roleLabel: 'org_a owner', authKind: 'bearer', secret: 'tok_owner_b5_123456' },
-        { handle: 'dual_member', roleLabel: 'memberships=org_a:admin,org_b:viewer', authKind: 'bearer', secret: 'tok_dual_b5_123456' },
-        { handle: 'revoked_or_demoted', roleLabel: 'org_a viewer (demoted)', authKind: 'bearer', secret: 'tok_revoked_b5_123456' },
-        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: 'tok_member_a_b5_1234' },
-        { handle: 'member_b', roleLabel: 'org_b member', authKind: 'bearer', secret: 'tok_member_b_b5_1234' },
+        { handle: 'owner_a', roleLabel: 'org_a owner', authKind: 'bearer', secret: 'tok_owner_b6_123456' },
+        { handle: 'admin_a', roleLabel: 'org_a admin', authKind: 'bearer', secret: 'tok_admin_b6_123456' },
+        { handle: 'dual_admin', roleLabel: 'memberships=org_a:admin,org_b:viewer', authKind: 'bearer', secret: 'tok_dual_adm_123456' },
+        { handle: 'dual_member', roleLabel: 'memberships=org_a:member,org_b:viewer', authKind: 'bearer', secret: 'tok_dual_mem_123456' },
+        { handle: 'revoked_or_demoted', roleLabel: 'org_a viewer (demoted)', authKind: 'bearer', secret: 'tok_revoked_b6_123456' },
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: 'tok_member_a_b6_1234' },
+        { handle: 'member_b', roleLabel: 'org_b member', authKind: 'bearer', secret: 'tok_member_b_b6_1234' },
       ],
     })
     const seam = buildV9LiveSeam({
@@ -1125,11 +1128,29 @@ test('11: V9-B5 scales global turn budget by duration (>240 for 10m/30m) and exc
     assert.ok(policy && 'allowedPrincipalIds' in policy, 'expected structured PrincipalScopePolicy')
     const allowed = new Set(policy.allowedPrincipalIds)
     assert.ok(allowed.has('member_a') && allowed.has('member_b') && allowed.has('anon'), 'active low-priv & anon personas must remain allowed')
-    assert.ok(!allowed.has('revoked_or_demoted'), 'revoked_or_demoted must NOT be handed out in default attacker pool when active low-priv personas exist')
-    assert.ok(!allowed.has('dual_member'), 'multi-tenant dual_member must remain excluded from default attacker pool')
-    assert.ok(!allowed.has('owner_a'), 'elevated owner_a must remain excluded from default attacker pool')
+    assert.ok(allowed.has('dual_member'), 'non-admin multi-tenant test account must be allowed in allowedPrincipalIds')
+    assert.ok(allowed.has('revoked_or_demoted'), 'revoked-state test account must be allowed in allowedPrincipalIds for revocation-boundary verification')
+    assert.ok(!allowed.has('owner_a'), 'elevated owner_a control account must remain excluded when non-admin accounts exist')
+    assert.ok(!allowed.has('admin_a'), 'elevated admin_a control account must remain excluded when non-admin accounts exist')
+    assert.ok(!allowed.has('dual_admin'), 'multi-tenant account with admin role must remain excluded when non-admin accounts exist')
 
-    // Fallback check: when ONLY a revoked persona is provisioned, it remains usable instead of leaving zero auth personas
+    // Verify prompt-views labels authState=revoked clearly and documents hmac_sign / cap:cap<N> / duplicateKeyEntries
+    const prompt = renderAssetOwnerSystemPrompt({
+      asset: {
+        assetId: 'asset_financial_ledger', category: 'financial_ledger', title: 'financial_ledger',
+        origins: [apiOrigin], routes: [], principals: seam.principals ?? [], invariants: [],
+        crossServiceSecretFlows: [], asymmetryCount: 0, score: 2100,
+      },
+      principals: seam.principals ?? [],
+      allowedPrincipalIds: policy.allowedPrincipalIds,
+      allowedOrigins: [apiOrigin],
+    })
+    assert.ok(prompt.includes('revoked_or_demoted:') && prompt.includes('auth=revoked') && prompt.includes('revocation-boundary verification'),
+      `expected revoked persona to be clearly labeled for revocation-boundary verification:\n${prompt}`)
+    assert.ok(prompt.includes('hmac_sign') && prompt.includes('cap:cap<N>') && prompt.includes('duplicateKeyEntries'),
+      'system prompt must concisely document hmac_sign, cap:cap<N>, and duplicateKeyEntries')
+
+    // Fallback check: when ONLY a revoked persona is provisioned, it remains usable
     const revokedOnly = await setupApprovedRun(storage, {
       environment: 'local-lab',
       seeds: [apiOrigin],
@@ -1147,7 +1168,7 @@ test('11: V9-B5 scales global turn budget by duration (>240 for 10m/30m) and exc
       permitted: () => true,
     }, storage.run(revokedOnly.runId))
     const revokedAllowed = new Set((revokedSeam.principalScopePolicy as { allowedPrincipalIds: readonly string[] }).allowedPrincipalIds)
-    assert.ok(revokedAllowed.has('revoked_or_demoted'), 'revoked-only run should fall back cleanly to the provisioned persona')
+    assert.ok(revokedAllowed.has('revoked_or_demoted'), 'revoked-only run should include the provisioned revoked persona')
   } finally {
     try { storage.close() } catch { /* ignore */ }
     restoreEnv()

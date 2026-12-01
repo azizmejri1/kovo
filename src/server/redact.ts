@@ -28,18 +28,24 @@ const credentialPatterns = [
  *   - `[cap_fanout:cap:hop_<id>:<slot>:(?:mutation|read_export|dual)]`
  *   - `[persona:cap:hop_<id>:<slot>:secret]`
  *   - `cap:hop_<id>:<slot>` (and bare `cap:hop_<id>:<slot>:(?:mutation|read_export|dual)`)
+ *   - `cap:cap<N>` (opaque host-minted v9 capability handle)
  *
  * Masked strictly for heuristic header/key-value patterns (`credentialPatterns[2]` & `[4]`)
  * AFTER exact secret matching, known credential prefixes, JWTs, PEM blocks, and Bearer tokens
  * have already run unconditionally on the unmasked text.
  */
 const STRUCTURED_CAPABILITY_TAG_RE =
-  /\[cap_fanout:cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{1,64}:(?:mutation|read_export|dual)\]|\[persona:cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{1,64}:secret\]|(?<![A-Za-z0-9_.-])cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{0,63}[A-Za-z0-9_-](?::(?:mutation|read_export|dual))?(?![A-Za-z0-9_:=-]|\.[A-Za-z0-9_-])/g
+  /\[cap_fanout:cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{1,64}:(?:mutation|read_export|dual)\]|\[persona:cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{1,64}:secret\]|(?<![A-Za-z0-9_.-])cap:hop_[A-Za-z0-9._-]{1,128}:[A-Za-z0-9._-]{0,63}[A-Za-z0-9_-](?::(?:mutation|read_export|dual))?(?![A-Za-z0-9_:=-]|\.[A-Za-z0-9_-])|(?<![A-Za-z0-9_.-])cap:cap\d+(?![A-Za-z0-9_:=-]|\.[A-Za-z0-9_-])/g
+
+const OPAQUE_V9_CAP_HANDLE_RE = /^cap:cap\d+$/
+const OPAQUE_V9_CAP_HANDLE_QUOTED_RE = /^"cap:cap\d+"$/
+const OPAQUE_V9_CAP_HEADER_RE = /^(?:Bearer\s+)?cap:cap\d+$/i
+const OPAQUE_V9_CAP_FOLLOWING_RE = /^\s+cap:cap\d+(?![A-Za-z0-9_:=-]|\.[A-Za-z0-9_-])/
 
 const CAPABILITY_TAG_MASK_CHAR = '\uE000'
 
 function maskStructuredCapabilityTags(text: string): string {
-  if (!text.includes('cap:hop_')) return text
+  if (!text.includes('cap:hop_') && !text.includes('cap:cap')) return text
   return text.replace(STRUCTURED_CAPABILITY_TAG_RE, m => CAPABILITY_TAG_MASK_CHAR.repeat(m.length))
 }
 
@@ -730,7 +736,12 @@ function applyHeuristicRedaction(text: string): string {
     const view = maskStructuredCapabilityTags(out)
     out = view === out
       ? out.replace(credentialPatterns[2]!, '[redacted]')
-      : replacePatternOnView(out, view, credentialPatterns[2]!, () => '[redacted]')
+      : replacePatternOnView(out, view, credentialPatterns[2]!, (m, orig) => {
+          const origMatch = orig.slice(m.index, m.index + m[0].length)
+          const colon = origMatch.indexOf(':')
+          const hdrVal = colon >= 0 ? origMatch.slice(colon + 1).trim() : ''
+          return OPAQUE_V9_CAP_HEADER_RE.test(hdrVal) ? origMatch : '[redacted]'
+        })
   }
   out = out.replace(credentialPatterns[3]!, '[redacted]')
   if (out.includes(':') || out.includes('=')) {
@@ -740,9 +751,21 @@ function applyHeuristicRedaction(text: string): string {
           jsonPrefix ? `${jsonPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}` : '[redacted]'
         ))
       : replacePatternOnView(out, view, credentialPatterns[4]!, (m, orig) => {
+          const origMatch = orig.slice(m.index, m.index + m[0].length)
           const jsonPrefix = m[1]
-          if (!jsonPrefix) return '[redacted]'
+          if (!jsonPrefix) {
+            const sep = origMatch.search(/[:=]/)
+            let kvVal = sep >= 0 ? origMatch.slice(sep + 1).trim() : ''
+            if (kvVal.length >= 2 && ((kvVal[0] === '"' && kvVal[kvVal.length - 1] === '"') || (kvVal[0] === "'" && kvVal[kvVal.length - 1] === "'"))) {
+              kvVal = kvVal.slice(1, -1)
+            }
+            if (OPAQUE_V9_CAP_HANDLE_RE.test(kvVal)) return origMatch
+            if (/^bearer$/i.test(kvVal) && OPAQUE_V9_CAP_FOLLOWING_RE.test(orig.slice(m.index + m[0].length))) return origMatch
+            return '[redacted]'
+          }
           const origPrefix = orig.slice(m.index, m.index + jsonPrefix.length)
+          const origValue = orig.slice(m.index + jsonPrefix.length, m.index + m[0].length)
+          if (OPAQUE_V9_CAP_HANDLE_QUOTED_RE.test(origValue)) return `${origPrefix}${origValue}`
           const preserved = m[2]
           return `${origPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}`
         })
@@ -1038,7 +1061,8 @@ function extractHeaderValue(match: string): string | null {
   const index = match.indexOf(':')
   if (index === -1) return null
   const value = match.slice(index + 1).trim()
-  return value || null
+  if (!value || OPAQUE_V9_CAP_HEADER_RE.test(value)) return null
+  return value
 }
 
 function extractBearerValue(match: string): string | null {
@@ -1055,7 +1079,8 @@ function extractKeyValue(match: string): string | null {
     const last = value[value.length - 1]
     if ((first === '"' && last === '"') || (first === "'" && last === "'")) value = value.slice(1, -1)
   }
-  return value || null
+  if (!value || OPAQUE_V9_CAP_HANDLE_RE.test(value)) return null
+  return value
 }
 
 /**

@@ -197,7 +197,8 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
     `Available principalIds: ${chosen.map(p => p.id).join(', ')}`,
   ]
   for (const p of chosen) {
-    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}`)
+    const note = p.authState === 'revoked' ? ' [REVOKED — strictly for revocation-boundary verification]' : ''
+    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${note}`)
   }
   return lines
 }
@@ -262,7 +263,9 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   }
   lines.push('- Call verify_chain({"terminalExchangeId":"..."}) immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds.')
   lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins.')
-  lines.push('- Use race_burst only on isolated resources; duplicate-key JSON bodies are constructed via duplicateKeyEntries. Use fork_branch for focused hypotheses; settle with complete once invariants are confirmed or refuted.')
+  lines.push('- Opaque capability handles: vaulted secrets appear in previews as cap:cap<N>; attach capabilityId for standard header/cookie injection OR embed cap:cap<N> directly in http_send/race_burst path, query, headers, or body (host substitutes raw values fail-closed).')
+  lines.push('- Cryptographic signing: call hmac_sign({"capabilityId":"cap<N>","message":"...","algorithm":"sha256","encoding":"hex"}) to compute host-side HMAC digests from vaulted signing keys without exposing key material.')
+  lines.push('- Duplicate-key JSON & concurrency: pass duplicateKeyEntries: [[key, value], ...] to http_send or race_burst to serialize repeated JSON keys cleanly. Use race_burst only on isolated resources; use fork_branch for focused hypotheses; settle with complete once invariants are confirmed or refuted.')
   if (typeof input.authXRayBrief === 'string' && input.authXRayBrief.length > 0) {
     lines.push('## White-box auth X-ray brief (static analysis)')
     lines.push(input.authXRayBrief)

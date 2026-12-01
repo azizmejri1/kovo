@@ -10,7 +10,7 @@
  * findings and multi-hop cross-service chains: cross-origin edges and multi-origin routes are
  * preserved on every asset.
  */
-import type { AuthXRayReport } from './auth-xray.ts'
+import type { AuthGuardAsymmetryFinding, AuthXRayReport } from './auth-xray.ts'
 import type { BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute } from './capability-matrix-prober.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
@@ -97,6 +97,9 @@ const EXECUTION_STEMS: ReadonlySet<string> = new Set(['render', 'exec', 'upload'
 const TELEMETRY_STEMS: ReadonlySet<string> = new Set([
   'health', 'healthz', 'metrics', 'status', 'ready', 'readyz', 'live', 'livez', 'ping', 'heartbeat', 'version',
 ])
+const READONLY_METADATA_STEMS: ReadonlySet<string> = new Set([
+  'scopes', 'scope', 'keys', 'key', 'tenants', 'jwks', 'directory', 'openapi', 'swagger', 'discovery', 'metadata', 'well', 'known',
+])
 const HIGH_VALUE_CATEGORIES: ReadonlySet<string> = new Set(CATEGORY_TOKENS.map(([name]) => name))
 const VERSION_LIKE: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'graphql', 'svc', 'service', 'services', 'internal'])
 const DEFAULT_MAX_ASSETS = 8
@@ -109,6 +112,27 @@ function isTelemetryOnlyRoute(route: GridRoute): boolean {
   if (MUTATING_METHODS.has(route.method)) return false
   const stems = stemTokens(route.pathTemplate)
   return stems.length > 0 && (stems.every(stem => TELEMETRY_STEMS.has(stem)) || isTelemetryCategory(categoryForStems(stems).category))
+}
+
+function isReadOnlyPublicMetadataRoute(route: GridRoute): boolean {
+  if (route.isMutation || MUTATING_METHODS.has(route.method) || route.authSchemes.length > 0) return false
+  if (normalizePathTemplate(route.pathTemplate).includes(':id')) return false
+  const stems = stemTokens(route.pathTemplate)
+  return stems.length > 0 && stems.every(stem => READONLY_METADATA_STEMS.has(stem) || TELEMETRY_STEMS.has(stem))
+}
+
+function isReadOnlyMetadataAsymmetry(finding: AuthGuardAsymmetryFinding): boolean {
+  if (finding.methodFamily === 'write' || MUTATING_METHODS.has(finding.method)) return false
+  if (finding.observedGuards.length > 0 || finding.kind === 'skipped_guard') return false
+  if (normalizePathTemplate(finding.path).includes(':id')) return false
+  const stems = stemTokens(finding.path)
+  return stems.length > 0 && stems.every(stem => READONLY_METADATA_STEMS.has(stem) || TELEMETRY_STEMS.has(stem))
+}
+
+function routePriorityRank(route: GridRoute): number {
+  if (route.isMutation || MUTATING_METHODS.has(route.method)) return 0
+  if (isReadOnlyPublicMetadataRoute(route) || isTelemetryOnlyRoute(route)) return 2
+  return 1
 }
 
 function stemTokens(pathTemplate: string): string[] {
@@ -314,9 +338,12 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
 
   const assets: CrownJewelAsset[] = []
   const telemetryAssetIds = new Set<string>()
-  for (const [category, categoryRoutes] of [...routesByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+  for (const [category, rawCategoryRoutes] of [...routesByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const assetId = `asset_${category}`
-    const asymmetryCount = asymmetries.filter(finding => categoryForStems(stemTokens(finding.path)).category === category).length
+    const categoryRoutes = [...rawCategoryRoutes].sort((a, b) => routePriorityRank(a) - routePriorityRank(b) || (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
+    const asymmetryCount = asymmetries.filter(
+      finding => !isReadOnlyMetadataAsymmetry(finding) && categoryForStems(stemTokens(finding.path)).category === category,
+    ).length
     const crossFlows: CrossServiceSecretFlow[] = []
     for (const edge of secretEdges) {
       const tokenSet = new Set(CATEGORY_TOKENS.find(([name]) => name === category)?.[1] ?? [])
@@ -334,16 +361,21 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
       || (asymmetryCount === 0 && mutationCount === 0 && categoryRoutes.length > 0 && categoryRoutes.every(isTelemetryOnlyRoute))
     )
     if (isTelemetryOnly) telemetryAssetIds.add(assetId)
+    const hasWriteOrCrossEdge = mutationCount > 0 || explicitMutationCount > 0 || crossFlows.length > 0
+    const isReadOnlyMetadataCluster = !hasWriteOrCrossEdge && categoryRoutes.length > 0 && categoryRoutes.every(isReadOnlyPublicMetadataRoute)
     const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(category) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
     const score = isTelemetryOnly
       ? 1
-      : (asymmetryCount > 0 ? 1000 : 0)
-        + (hasHighValueSurface ? 100 : 10)
-        + asymmetryCount * 25
-        + crossFlows.length * 15
-        + mutationCount * 8
-        + authInfraCount * 6
-        + categoryRoutes.length
+      : isReadOnlyMetadataCluster
+        ? 20 + categoryRoutes.length
+        : (hasWriteOrCrossEdge ? 2000 : 0)
+          + (asymmetryCount > 0 ? (hasWriteOrCrossEdge ? 1000 : 500) : 0)
+          + (hasHighValueSurface ? 100 : 10)
+          + asymmetryCount * 25
+          + crossFlows.length * 15
+          + mutationCount * 8
+          + authInfraCount * 6
+          + categoryRoutes.length
     assets.push({
       assetId,
       category,

@@ -11,8 +11,9 @@ import type { AuthXRayReport } from './auth-xray.ts'
 import { isAuthInfraRoute, probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
 import type { BrokerSendFn, CapabilityProbeOptions, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalAutoCompileError, compileCausalReplayDraft } from './causal-autocompiler.ts'
-import type { BrokerExchangeRecord, CapabilityNodeRecord, CausalAutoCompilerOptions, CausalChainCompileInput, CompiledReplayDraft } from './causal-autocompiler.ts'
+import type { BrokerExchangeRecord, CapabilityNodeRecord, CausalAutoCompilerOptions, CausalChainCompileInput, CompiledReplayDraft, DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { ContextForkManager } from './context-fork.ts'
+import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
@@ -20,14 +21,14 @@ import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective } from './prompt-views.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
 import type { ResourceIsolationLedger } from './resource-isolation.ts'
-import { redact } from '../redact.ts'
+import { redact, type NamedSecret } from '../redact.ts'
 import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import {
   buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath,
   summarizeText, transportLabel, type GridCapabilityTransport,
 } from './option7-helpers.ts'
-import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport } from './option7-coordinator.ts'
+import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, RawResponseCapture } from './option7-coordinator.ts'
 
 export type { GridCapabilityTransport, MintedCapabilityKind } from './option7-helpers.ts'
 
@@ -67,11 +68,13 @@ export interface Option7ToolContext {
   readonly allowedOrigins: readonly string[]
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   capabilityHeaders(capabilityId: string | undefined): Record<string, string>
+  rawCapture(response: EngineHttpResponse): RawResponseCapture | undefined
   enqueueBranchHint(branchId: string, content: string): void
   consumeSourceReadBudget(assetId: string): { allowed: boolean; used: number; limit: number }
   recordExchange(input: {
-    origin: string; method: string; path: string; status: number; headers?: Record<string, string>
+    origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]
   }): string
   detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[]
   brokerSendFn(asset: CrownJewelAsset, principalId: string | undefined, capabilityId: string): BrokerSendFn
@@ -139,11 +142,24 @@ export function formatToolError(ctx: Option7ToolContext, tool: string, err: unkn
   return toolErrorSummary(tool, 'TOOL_EXECUTION_ERROR', msg, 'Adjust tool arguments or try an alternative verification step.')
 }
 
-/** Model-visible preview: every vault value -> `cap:<id>`, then heuristic secret redaction, THEN truncation (no split secrets). */
-function redactForPreview(bodyText: string | undefined, ctx: Option7ToolContext): string {
-  if (typeof bodyText !== 'string' || bodyText.length === 0) return ''
-  const vaultSecrets = [...ctx.vault].map(([capabilityId, record]) => ({ value: record.value, placeholder: `cap:${capabilityId}` }))
-  return redact(bodyText.slice(0, BODY_PREVIEW_CHARS + 1024), vaultSecrets).slice(0, BODY_PREVIEW_CHARS)
+/** Model-visible preview: vault values -> `cap:cap<N>`, persona secrets -> placeholders, heuristic redaction, THEN truncation. */
+function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext): string {
+  const raw = ctx.rawCapture(response)
+  const source = typeof raw?.body === 'string' && raw.body.length > 0 ? raw.body : response.bodyText
+  if (typeof source !== 'string' || source.length === 0) return ''
+  const seenValues = new Set<string>()
+  const namedSecrets: NamedSecret[] = []
+  for (const [capabilityId, record] of ctx.vault) {
+    if (record.value.length === 0 || seenValues.has(record.value)) continue
+    seenValues.add(record.value)
+    namedSecrets.push({ value: record.value, placeholder: `cap:${capabilityId}` })
+  }
+  for (const s of raw?.secrets ?? []) {
+    if (s.value.length === 0 || seenValues.has(s.value)) continue
+    seenValues.add(s.value)
+    namedSecrets.push(s)
+  }
+  return redact(source.slice(0, Math.min(source.length, 16 * 1024)), namedSecrets).slice(0, BODY_PREVIEW_CHARS)
 }
 
 function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: string): string | null {
@@ -165,6 +181,7 @@ export async function executeInvestigatorAction(
   try {
     switch (action.tool) {
       case 'http_send': return await executeHttpSend(ctx, branchId, asset, action)
+      case 'hmac_sign': return executeHmacSign(ctx, action)
       case 'race_burst': return await executeRaceBurst(ctx, branchId, asset, action)
       case 'fork_branch': return await executeForkBranch(ctx, branchId, asset, action)
       case 'verify_chain': return await executeVerifyChain(ctx, branchId, asset, action)
@@ -225,11 +242,30 @@ async function executeHttpSend(
     }
     throw err
   }
-  const capabilityId = typeof action.capabilityId === 'string' && action.capabilityId.trim().length > 0 ? action.capabilityId.trim() : undefined
+  const capabilityId = normalizeCapabilityId(action.capabilityId)
   if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
     return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   }
-  const credentialKey = capabilityId !== undefined ? `cap:${capabilityId}` : principalId
+  const headers = withCapabilityHeaders(ctx, action.headers, capabilityId)
+  const query = isPlainRecord(action.query) ? coerceStringRecord(action.query) : undefined
+  const body = Array.isArray(action.duplicateKeyEntries)
+    ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries)
+    : (typeof action.body === 'string' ? action.body : undefined)
+  const sub = substituteRequestCapabilities(ctx.grid, { path, query, headers, body })
+  if (!sub.ok) {
+    return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capability handle(s): ${sub.unknownHandles.join(', ')}`, 'Only embed cap:cap<N> handles previously minted in this run.')
+  }
+  const derived = collectDerivedCryptoBindings(ctx.grid, { path: sub.path, query: sub.query, headers: sub.headers, body: sub.body })
+  const consumedCaps = [...new Set([
+    ...(capabilityId !== undefined ? [`cap:${capabilityId}`] : []),
+    ...sub.usedCapabilityIds.map(id => `cap:${id}`),
+    ...derived.capabilityIds.map(id => `cap:${id}`),
+  ])]
+  const credentialKey = capabilityId !== undefined
+    ? `cap:${capabilityId}`
+    : (sub.usedCapabilityIds.length > 0
+      ? `${principalId}+${sub.usedCapabilityIds.join(',')}`
+      : (derived.capabilityIds.length > 0 ? `${principalId}+hmac:${derived.capabilityIds.join(',')}` : principalId))
   const negation = ctx.grid.negativeCache.checkNegativeCache(
     { origin, method, pathTemplate, credentialKey }, ctx.grid.getStateEpoch(),
   )
@@ -241,19 +277,24 @@ async function executeHttpSend(
       origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
     })
   }
-  const headers = withCapabilityHeaders(ctx, action.headers, capabilityId)
-  const query = isPlainRecord(action.query) ? coerceStringRecord(action.query) : undefined
-  const body = typeof action.body === 'string' ? action.body : undefined
   const response = await ctx.deps.transport({
-    origin: rawOriginTrimmed, method, path, headers, ...(query ? { query } : {}),
-    ...(body !== undefined ? { body } : {}), principalId,
+    origin: rawOriginTrimmed, method, path: sub.path, headers: sub.headers, ...(sub.query ? { query: sub.query } : {}),
+    ...(sub.body !== undefined ? { body: sub.body } : {}), principalId,
     ...(capabilityId !== undefined ? { capabilityId } : {}),
   })
   const exchangeId = ctx.recordExchange({
-    origin, method, path, status: response.status, headers: { ...headers },
+    origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}),
     ...(body !== undefined ? { body } : {}), principalId,
-    ...(capabilityId !== undefined ? { consumedCapabilities: [`cap:${capabilityId}`] } : {}),
+    ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
+    ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
   })
+  const usedAt = ctx.now()
+  if (capabilityId !== undefined) {
+    ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId, location: 'transport', usedAt })
+  }
+  for (const u of sub.usages) {
+    ctx.grid.recordCapabilityUsage({ capabilityId: u.capabilityId, handle: `cap:${u.capabilityId}`, exchangeId, location: u.location, usedAt })
+  }
   if (!ctx.grid.getRoute(routeKey)) {
     const candidate: GridRoute = {
       routeKey, origin, method, pathTemplate, authSchemes: [], isMutation: MUTATING_METHODS.has(method),
@@ -297,7 +338,7 @@ async function executeHttpSend(
     ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
     ...(verifyHint !== undefined ? { verifyHint } : {}),
-    bodyPreview: redactForPreview(response.bodyText, ctx),
+    bodyPreview: redactForPreview(response, ctx),
   })
 }
 
@@ -339,10 +380,22 @@ async function executeRaceBurst(
     }
     throw err
   }
-  const capabilityId = typeof action.capabilityId === 'string' && action.capabilityId.trim().length > 0 ? action.capabilityId.trim() : undefined
+  const capabilityId = normalizeCapabilityId(action.capabilityId)
   if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
     return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   }
+  const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
+  const headers = withCapabilityHeaders(ctx, action.headers, capabilityId), path = `${target.pathname}${target.search}`
+  const sub = substituteRequestCapabilities(ctx.grid, { path, headers, body })
+  if (!sub.ok) {
+    return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capability handle(s): ${sub.unknownHandles.join(', ')}`, 'Only embed cap:cap<N> handles previously minted in this run.')
+  }
+  const derived = collectDerivedCryptoBindings(ctx.grid, { path: sub.path, headers: sub.headers, body: sub.body })
+  const consumedCaps = [...new Set([
+    ...(capabilityId !== undefined ? [`cap:${capabilityId}`] : []),
+    ...sub.usedCapabilityIds.map(id => `cap:${id}`),
+    ...derived.capabilityIds.map(id => `cap:${id}`),
+  ])]
   const lease = ctx.ledger.acquireResourceLease(branchId, resourceId, { ttlMs: LEASE_TTL_MS, nowMs: ctx.now() })
   if (!lease.acquired) {
     return outcomeSummary({
@@ -352,13 +405,11 @@ async function executeRaceBurst(
   }
   ctx.ledger.registerResource({ investigatorId: branchId, resourceType: 'race_burst_target', resourceId, origin, createdAt: ctx.now() })
   try {
-    const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
     const requestedCount = action.count ?? ctx.deps.raceBurstCount ?? 4
     const count = Math.min(20, Math.max(2, Math.floor(Number.isFinite(requestedCount) ? requestedCount : 4)))
-    const headers = withCapabilityHeaders(ctx, action.headers, capabilityId), path = `${target.pathname}${target.search}`
     const race = ctx.deps.raceTransport ?? fanOutRace(ctx.deps.transport)
     const responses = await race({
-      origin: target.origin, method, path, headers, ...(body !== undefined ? { body } : {}), principalId,
+      origin: target.origin, method, path: sub.path, headers: sub.headers, ...(sub.body !== undefined ? { body: sub.body } : {}), principalId,
       ...(capabilityId !== undefined ? { capabilityId } : {}), count, ...(ctx.deps.raceTimeoutMs !== undefined ? { timeoutMs: ctx.deps.raceTimeoutMs } : {}),
     })
     ctx.counts.raceBurstsExecuted += 1
@@ -371,11 +422,17 @@ async function executeRaceBurst(
     if (anomalyDetected) {
       ctx.bus.publish({ kind: 'race_anomaly', assetId: asset.assetId, origin, method, pathTemplate, successCount: successes.length, totalSockets: responses.length, duplicateKeyUsed: Array.isArray(action.duplicateKeyEntries) })
     }
-    // Record only real 2xx exchanges (true status, full path+query, sent headers); none when nothing succeeded.
-    const exchangeIds = successes.map(r => ctx.recordExchange({
-      origin, method, path, status: r.status, headers: { ...headers }, ...(body !== undefined ? { body } : {}), principalId,
-      ...(capabilityId !== undefined ? { consumedCapabilities: [`cap:${capabilityId}`] } : {}),
-    }))
+    const usedAt = ctx.now()
+    const exchangeIds = successes.map(r => {
+      const exId = ctx.recordExchange({
+        origin, method, path, status: r.status, headers: { ...headers }, ...(body !== undefined ? { body } : {}), principalId,
+        ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
+        ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
+      })
+      if (capabilityId !== undefined) ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId: exId, location: 'transport', usedAt })
+      for (const u of sub.usages) ctx.grid.recordCapabilityUsage({ capabilityId: u.capabilityId, handle: `cap:${u.capabilityId}`, exchangeId: exId, location: u.location, usedAt })
+      return exId
+    })
     return outcomeSummary({
       raceBurst: true, count: responses.length, successCount: successes.length, duplicateSuccessCount, anomalyDetected,
       spreadMs: durations.length >= 2 ? Math.max(...durations) - Math.min(...durations) : 0, statusCounts,

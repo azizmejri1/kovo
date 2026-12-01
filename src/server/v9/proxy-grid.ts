@@ -37,80 +37,52 @@ export interface GridPrincipal {
 }
 
 export interface GridCapability {
-  id: string
-  kind: 'session' | 'scoped_token' | 'api_key' | 'signing_key' | 'header_token'
+  id: string; kind: 'session' | 'scoped_token' | 'api_key' | 'signing_key' | 'header_token'
   transport: { kind: 'bearer' | 'header' | 'cookie' | 'query' | 'signing_key'; headerName?: string; queryParam?: string }
-  mintedOrigin: string
-  mintedByExchangeId: string
-  parentExchangeIds: string[]
-  ownerTenant?: string
-  ownerPrincipalId?: string
-  valueDigest: string
-  revoked?: boolean
+  mintedOrigin: string; mintedByExchangeId: string; parentExchangeIds: string[]
+  ownerTenant?: string; ownerPrincipalId?: string; valueDigest: string; revoked?: boolean
+}
+
+export interface CapabilityUsageEdge {
+  readonly capabilityId: string; readonly handle: string; readonly exchangeId: string
+  readonly location: 'header' | 'path' | 'query' | 'body' | 'crypto_hmac' | 'transport'; readonly usedAt: number
+}
+
+export interface CryptoAttestation {
+  readonly attestationId: string; readonly kind: 'hmac'; readonly capabilityId: string; readonly handle: string
+  readonly algorithm: 'sha256' | 'sha512'; readonly encoding: 'hex' | 'base64'
+  readonly messageDigest: string; readonly signatureDigest: string; readonly derivedHandle: string; readonly createdAt: number
 }
 
 export interface GridObservation {
-  routeKey: string
-  credentialKey: string
-  status: number
-  stateEpoch: number
-  exchangeId: string
-  observedAt: number
+  routeKey: string; credentialKey: string; status: number; stateEpoch: number; exchangeId: string; observedAt: number
   diffFromControl?: 'opened_2xx' | 'cross_tenant_data' | 'state_mutated' | 'revoked_accepted' | 'none'
 }
 
-export interface PrincipalScopePolicy {
-  readonly allowedPrincipalIds: readonly string[]
-  readonly policyName?: string
-  readonly stage?: string
-}
+export interface PrincipalScopePolicy { readonly allowedPrincipalIds: readonly string[]; readonly policyName?: string; readonly stage?: string }
 
 export interface UnlockedTransition {
-  readonly routeKey: string
-  readonly origin: string
-  readonly method: string
-  readonly pathTemplate: string
-  readonly credentialKey: string
-  readonly fromStatus: number | null
-  readonly fromCredentialKey: string | null
-  readonly toStatus: number
-  readonly stateEpoch: number
-  readonly exchangeId: string
+  readonly routeKey: string; readonly origin: string; readonly method: string; readonly pathTemplate: string
+  readonly credentialKey: string; readonly fromStatus: number | null; readonly fromCredentialKey: string | null
+  readonly toStatus: number; readonly stateEpoch: number; readonly exchangeId: string
   readonly diffFromControl: Exclude<NonNullable<GridObservation['diffFromControl']>, 'none'>
 }
 
 export interface StateEpochChange {
-  readonly epoch: number
-  readonly reason: string
-  readonly invalidatedNegativeEntries: number
-  readonly bumpedAt: number
+  readonly epoch: number; readonly reason: string; readonly invalidatedNegativeEntries: number; readonly bumpedAt: number
 }
 
-export interface ProxyGridOptions {
-  /** Owning scan run; a non-empty runId auto-registers the grid for `runAllRunDisposers(runId)` disposal. */
-  readonly runId?: string | null
-}
+export interface ProxyGridOptions { readonly runId?: string | null }
 
 /** Structured fail-closed denial carrying the exact allowlist plus enforcement context. */
 export class PrincipalScopeDeniedError extends Error {
   readonly code = 'PRINCIPAL_SCOPE_DENIED'
-  readonly principalId: string
-  readonly allowedPrincipalIds: readonly string[]
-  readonly origin?: string
-  readonly routeKey?: string
-  readonly policyName?: string
-  readonly stage?: string
+  readonly principalId: string; readonly allowedPrincipalIds: readonly string[]
+  readonly origin?: string; readonly routeKey?: string; readonly policyName?: string; readonly stage?: string
 
   constructor(
     message: string,
-    details: {
-      principalId: string
-      allowedPrincipalIds: readonly string[]
-      origin?: string
-      routeKey?: string
-      policyName?: string
-      stage?: string
-    },
+    details: { principalId: string; allowedPrincipalIds: readonly string[]; origin?: string; routeKey?: string; policyName?: string; stage?: string },
   ) {
     super(message)
     this.name = 'PrincipalScopeDeniedError'
@@ -123,16 +95,9 @@ export class PrincipalScopeDeniedError extends Error {
   }
 }
 
-function isPrincipalScopePolicy(policy: PrincipalScopePolicy | readonly string[]): policy is PrincipalScopePolicy {
-  return !Array.isArray(policy)
-}
-
-function normalizeAllowlist(ids: readonly string[]): string[] {
-  return ids
-    .filter((id): id is string => typeof id === 'string')
-    .map(id => id.trim())
-    .filter(id => id.length > 0)
-}
+const CAP_HANDLE_TOKEN_RE = /cap:(cap\d+)/g
+const isPrincipalScopePolicy = (policy: PrincipalScopePolicy | readonly string[]): policy is PrincipalScopePolicy => !Array.isArray(policy)
+const normalizeAllowlist = (ids: readonly string[]): string[] => ids.filter((id): id is string => typeof id === 'string').map(id => id.trim()).filter(id => id.length > 0)
 
 function buildDenialMessage(
   principalId: string,
@@ -256,6 +221,10 @@ export class ProxyGrid {
   private readonly routes = new Map<string, GridRoute>()
   private readonly principals = new Map<string, GridPrincipal>()
   private readonly capabilities = new Map<string, GridCapability>()
+  private readonly capabilitySecrets = new Map<string, string>()
+  private readonly capabilityUsages: CapabilityUsageEdge[] = []
+  private readonly cryptoAttestations: CryptoAttestation[] = []
+  private readonly attestationBySignature = new Map<string, CryptoAttestation>()
   private readonly observationsByRoute = new Map<string, GridObservation[]>()
   private readonly latestByCredential = new Map<string, GridObservation>()
   private readonly observationLog: GridObservation[] = []
@@ -305,7 +274,7 @@ export class ProxyGrid {
     return stored
   }
 
-  recordCapability(capability: GridCapability): GridCapability {
+  recordCapability(capability: GridCapability, secretValue?: string): GridCapability {
     this.ensureLive()
     const stored: GridCapability = {
       id: requireNonEmpty(capability.id, 'capability id'),
@@ -320,7 +289,65 @@ export class ProxyGrid {
       ...(capability.revoked !== undefined ? { revoked: capability.revoked } : {}),
     }
     this.capabilities.set(stored.id, stored)
+    if (typeof secretValue === 'string' && secretValue.length > 0) this.capabilitySecrets.set(stored.id, secretValue)
     return stored
+  }
+
+  /** Host-only secret resolution for vaulted capability handles (`cap1` or `cap:cap1`). Never renders in summaries. */
+  resolveCapabilitySecret(handleOrId: string): { capabilityId: string; value: string } | undefined {
+    this.ensureLive()
+    const trimmed = handleOrId.trim()
+    const capId = trimmed.startsWith('cap:') ? trimmed.slice(4) : trimmed
+    const value = this.capabilitySecrets.get(capId)
+    return value !== undefined ? { capabilityId: capId, value } : undefined
+  }
+
+  /** Replace every `cap:cap<N>` handle in `input` with its host-private secret; unknown handles are reported fail-closed. */
+  substituteCapabilityHandles(input: string): { resolved: string; usedCapabilityIds: string[]; unknownHandles: string[] } {
+    this.ensureLive()
+    if (!input.includes('cap:cap')) return { resolved: input, usedCapabilityIds: [], unknownHandles: [] }
+    const used = new Set<string>()
+    const unknown = new Set<string>()
+    const resolved = input.replace(CAP_HANDLE_TOKEN_RE, (full, capId: string) => {
+      const secret = this.capabilitySecrets.get(capId)
+      if (secret === undefined) { unknown.add(full); return full }
+      used.add(capId)
+      return secret
+    })
+    return { resolved, usedCapabilityIds: [...used], unknownHandles: [...unknown] }
+  }
+
+  recordCapabilityUsage(edge: CapabilityUsageEdge): CapabilityUsageEdge {
+    this.ensureLive()
+    const stored: CapabilityUsageEdge = { ...edge }
+    this.capabilityUsages.push(stored)
+    return stored
+  }
+
+  getCapabilityUsages(capabilityId?: string): CapabilityUsageEdge[] {
+    if (capabilityId === undefined) return [...this.capabilityUsages]
+    return this.capabilityUsages.filter(u => u.capabilityId === capabilityId)
+  }
+
+  recordCryptoAttestation(attestation: CryptoAttestation, signatureValue?: string): CryptoAttestation {
+    this.ensureLive()
+    const stored: CryptoAttestation = { ...attestation }
+    this.cryptoAttestations.push(stored)
+    if (typeof signatureValue === 'string' && signatureValue.length >= 16) this.attestationBySignature.set(signatureValue, stored)
+    return stored
+  }
+
+  getCryptoAttestations(capabilityId?: string): CryptoAttestation[] {
+    if (capabilityId === undefined) return [...this.cryptoAttestations]
+    return this.cryptoAttestations.filter(a => a.capabilityId === capabilityId)
+  }
+
+  /** Host-only lookup: find recorded HMAC attestations whose signature appears inside `text`. */
+  matchSignatureAttestations(text: string): CryptoAttestation[] {
+    if (!text || this.attestationBySignature.size === 0) return []
+    const hits: CryptoAttestation[] = []
+    for (const [sig, att] of this.attestationBySignature) if (text.includes(sig)) hits.push(att)
+    return hits
   }
 
   /**
@@ -372,71 +399,23 @@ export class ProxyGrid {
     return this.stateEpochValue
   }
 
-  getStateEpoch(): number {
-    return this.stateEpochValue
-  }
-
-  getEpochHistory(): readonly StateEpochChange[] {
-    return [...this.epochChanges]
-  }
-
-  getRoute(routeKey: string): GridRoute | undefined {
-    return this.routes.get(routeKey)
-  }
-
-  getRoutes(): GridRoute[] {
-    return [...this.routes.values()]
-  }
-
-  getPrincipal(id: string): GridPrincipal | undefined {
-    return this.principals.get(id)
-  }
-
-  getPrincipals(): GridPrincipal[] {
-    return [...this.principals.values()]
-  }
-
-  getCapability(id: string): GridCapability | undefined {
-    return this.capabilities.get(id)
-  }
-
-  getCapabilities(): GridCapability[] {
-    return [...this.capabilities.values()]
-  }
-
-  getObservations(routeKey?: string): GridObservation[] {
-    if (routeKey === undefined) return [...this.observationLog]
-    return this.observationLog.filter(observation => observation.routeKey === routeKey)
-  }
-
-  /** Deterministically sorted meaningful transitions (`opened_2xx`, `cross_tenant_data`, `state_mutated`, `revoked_accepted`). */
+  getStateEpoch(): number { return this.stateEpochValue }
+  getEpochHistory(): readonly StateEpochChange[] { return [...this.epochChanges] }
+  getRoute(routeKey: string): GridRoute | undefined { return this.routes.get(routeKey) }
+  getRoutes(): GridRoute[] { return [...this.routes.values()] }
+  getPrincipal(id: string): GridPrincipal | undefined { return this.principals.get(id) }
+  getPrincipals(): GridPrincipal[] { return [...this.principals.values()] }
+  getCapability(id: string): GridCapability | undefined { return this.capabilities.get(id) }
+  getCapabilities(): GridCapability[] { return [...this.capabilities.values()] }
+  getObservations(routeKey?: string): GridObservation[] { return routeKey === undefined ? [...this.observationLog] : this.observationLog.filter(o => o.routeKey === routeKey) }
   getUnlockedTransitions(): UnlockedTransition[] {
-    return [...this.unlockedTransitions].sort(
-      (a, b) =>
-        (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0)
-        || (a.exchangeId < b.exchangeId ? -1 : 1),
-    )
+    return [...this.unlockedTransitions].sort((a, b) => (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0) || (a.exchangeId < b.exchangeId ? -1 : 1))
   }
-
-  /** Fail-closed principal gate; supplies the registered principal (when known) for denial metadata. */
-  assertPrincipalAllowed(
-    principalId: string | null | undefined,
-    policy: PrincipalScopePolicy | readonly string[],
-    context: { origin?: string; routeKey?: string } = {},
-  ): void {
+  assertPrincipalAllowed(principalId: string | null | undefined, policy: PrincipalScopePolicy | readonly string[], context: { origin?: string; routeKey?: string } = {}): void {
     const trimmed = typeof principalId === 'string' ? principalId.trim() : ''
-    assertPrincipalAllowed(principalId, policy, {
-      ...context,
-      ...(trimmed ? { principal: this.principals.get(trimmed) } : {}),
-    })
+    assertPrincipalAllowed(principalId, policy, { ...context, ...(trimmed ? { principal: this.principals.get(trimmed) } : {}) })
   }
-
-  /** Sweep one capability (or revoked principal) across every candidate route of this grid. */
-  probeCapability(
-    target: CapabilityProbeTarget | GridCapability,
-    sendFn: BrokerSendFn,
-    options?: CapabilityProbeOptions,
-  ): Promise<CapabilityUnlockEvent[]> {
+  probeCapability(target: CapabilityProbeTarget | GridCapability, sendFn: BrokerSendFn, options?: CapabilityProbeOptions): Promise<CapabilityUnlockEvent[]> {
     this.ensureLive()
     return probeNewCapabilityAgainstGrid(this, target, sendFn, options)
   }
@@ -482,7 +461,6 @@ export class ProxyGrid {
     return fitLinesToCharBudget(lines, budget)
   }
 
-  /** Idempotent disposal: clear every internal Map/Set/array, drain the negative cache, unregister from the run map. */
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
@@ -490,6 +468,10 @@ export class ProxyGrid {
     this.routes.clear()
     this.principals.clear()
     this.capabilities.clear()
+    this.capabilitySecrets.clear()
+    this.capabilityUsages.length = 0
+    this.cryptoAttestations.length = 0
+    this.attestationBySignature.clear()
     this.observationsByRoute.clear()
     this.latestByCredential.clear()
     this.observationLog.length = 0

@@ -9,7 +9,8 @@ import { triageCrownJewelAssets, type CrownJewelAsset, type SecurityInvariant, t
 import { analyzeRepoAuthXRay, renderAuthXRayBrief } from './auth-xray.ts'
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
-import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft } from './causal-autocompiler.ts'
+import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
+import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, hashContextPrefix, type ContextMessage } from './context-fork.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache } from './negative-knowledge.ts'
@@ -37,13 +38,14 @@ export type Option7HttpTransport = (req: EngineHttpRequest) => Promise<EngineHtt
 export interface EngineRaceBurstRequest extends EngineHttpRequest { readonly count: number; readonly timeoutMs?: number }
 /** Scoped synchronized-burst seam (live: broker `executeRaceBurst`); returns one response per request actually sent. */
 export type Option7RaceTransport = (req: EngineRaceBurstRequest) => Promise<readonly EngineHttpResponse[]>
-export type RawResponseCapture = { readonly body: string; readonly headers: Readonly<Record<string, string>> }
+export type RawResponseCapture = { readonly body: string; readonly headers: Readonly<Record<string, string>>; readonly secrets?: readonly NamedSecret[] }
 /** Host-private pre-redaction captures (capability minting only); a WeakMap is never serialized or model-visible. */
 const RAW_CAPTURES = new WeakMap<EngineHttpResponse, RawResponseCapture>()
 export function attachRawCapture(res: EngineHttpResponse, raw: RawResponseCapture | null): EngineHttpResponse { if (raw) RAW_CAPTURES.set(res, raw); return res }
 
 export type InvestigatorAction =
   | ({ readonly tool: 'http_send'; readonly callId?: string } & HttpSendArgs)
+  | ({ readonly tool: 'hmac_sign'; readonly callId?: string } & HmacSignArgs)
   | ({ readonly tool: 'race_burst'; readonly callId?: string } & RaceBurstArgs)
   | { readonly tool: 'fork_branch'; readonly callId?: string; readonly reason: string; readonly directive?: string }
   | { readonly tool: 'verify_chain'; readonly callId?: string; readonly terminalExchangeId?: string; readonly invariant?: string; readonly hypothesis?: string }
@@ -54,7 +56,12 @@ export type InvestigatorAction =
 interface HttpSendArgs {
   readonly principalId: string; readonly origin: string; readonly method: string; readonly path: string
   readonly headers?: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
-  readonly body?: string; readonly capabilityId?: string
+  readonly body?: string; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>; readonly capabilityId?: string
+}
+
+interface HmacSignArgs {
+  readonly capabilityId: string; readonly message: string
+  readonly algorithm?: 'sha256' | 'sha512'; readonly encoding?: 'hex' | 'base64'
 }
 
 interface RaceBurstArgs {
@@ -100,7 +107,7 @@ export interface Option7ConfirmedFinding {
 }
 
 export interface Option7ToolMixCounts {
-  readonly http_send: number; readonly read_source: number; readonly grep_source: number
+  readonly http_send: number; readonly hmac_sign: number; readonly read_source: number; readonly grep_source: number
   readonly verify_chain: number; readonly fork_branch: number; readonly race_burst: number
 }
 
@@ -119,7 +126,7 @@ export interface Option7RunResult {
   readonly busStats: EvidenceBusStats; readonly turnsExecuted: number; readonly notes: readonly string[]
 }
 
-const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'race_burst', 'fork_branch', 'verify_chain', 'complete']
+const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'complete']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source']
 const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16, MAX_SOURCE_CALLS_PER_ASSET = 8
 const MUTATION_VERBS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -154,7 +161,7 @@ class Option7Engine implements Option7ToolContext {
     forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0,
     raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0,
   }
-  private readonly toolCounts = { http_send: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
+  private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, { sourceCalls: number; mutations: number; verifyCalls: number; nudged: boolean }>()
@@ -268,7 +275,8 @@ class Option7Engine implements Option7ToolContext {
   private runAuthXRay(): AuthXRayState {
     if (!this.hasSourceTools) return { report: null, brief: '', error: undefined }
     try {
-      const report = analyzeRepoAuthXRay(this.deps.repoDir!)
+      const knownLivePaths = this.deps.routes.map(r => r.pathTemplate)
+      const report = analyzeRepoAuthXRay(this.deps.repoDir!, knownLivePaths.length > 0 ? { knownLivePaths } : {})
       const brief = renderAuthXRayBrief(report)
       for (const f of report.asymmetries.slice(0, 24)) {
         this.bus.publish({
@@ -414,19 +422,26 @@ class Option7Engine implements Option7ToolContext {
     return { [record.transport.headerName ?? 'x-api-key']: record.value }
   }
 
+  rawCapture(response: EngineHttpResponse): RawResponseCapture | undefined {
+    return RAW_CAPTURES.get(response)
+  }
+
   recordExchange(input: {
-    origin: string; method: string; path: string; status: number; headers?: Record<string, string>
+    origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]
   }): string {
     const exchangeId = `ex_${++this.exchangeSeq}`
     this.exchanges.push({
       exchangeId, seq: this.exchangeSeq, timestamp: this.now(), origin: input.origin, method: input.method.toUpperCase(),
       path: input.path, status: input.status,
+      ...(input.query !== undefined ? { query: { ...input.query } } : {}),
       ...(input.headers !== undefined ? { headers: { ...input.headers } } : {}),
       ...(input.body !== undefined ? { body: input.body.slice(0, MAX_TRACE_BYTES) } : {}),
       ...(input.principalId !== undefined ? { personaId: input.principalId } : {}),
       ...(input.consumedCapabilities && input.consumedCapabilities.length > 0 ? { consumedCapabilities: [...input.consumedCapabilities] } : {}),
       ...(input.mintedCapabilities && input.mintedCapabilities.length > 0 ? { mintedCapabilities: [...input.mintedCapabilities] } : {}),
+      ...(input.derivedCryptoBindings && input.derivedCryptoBindings.length > 0 ? { derivedCryptoBindings: [...input.derivedCryptoBindings] } : {}),
     })
     return exchangeId
   }
@@ -441,7 +456,7 @@ class Option7Engine implements Option7ToolContext {
       this.grid.recordCapability({
         id: capabilityId, kind: c.kind, transport: c.transport, mintedOrigin: origin, mintedByExchangeId: exchangeId,
         parentExchangeIds: [], ...(principalId ? { ownerPrincipalId: principalId } : {}), valueDigest: valueDigest(c.value),
-      })
+      }, c.value)
       this.capabilityNodes.push({ capabilityId, handle: `cap:${capabilityId}`, mintedByExchangeId: exchangeId, bindingLocation: bindingForTransport(c.transport),
         ...(c.source !== undefined ? { sourceSelector: c.source } : {}), secretValueForRedaction: c.value })
       minted.push(capabilityId)
