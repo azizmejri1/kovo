@@ -9,7 +9,7 @@
  *   1. Multi-origin grey-box dispatch liveness under an overloaded (>= 15 ready) planner backlog.
  *   2. Aggressive-hallucination clean-control FP torture on the REAL `fortress-clean` + `ledger-clean`.
  *   3. Wrong-origin 404 -> `originHint` -> recovery loop (and `noteEndpointProbe` 404 self-registration guard).
- *   4. (todo) Single-slot lane round-robin starvation of a priority-86 archetype behind a route backlog.
+ *   4. Single-slot lane starvation prevention: priority-86 archetype preempts a priority-60 route backlog, and equal-priority single-slot ticks rotate lanes fairly.
  *   5. (todo) At-rest redaction rewrites runtime `scoped_token` capability fan-out idempotency tags.
  *
  * The `todo` tests assert the specified behaviour and currently fail on real engine defects outside this
@@ -24,7 +24,7 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { startFortressClean } from '../../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { startLedgerClean } from '../../benchmarks/multihop-v2/apps/ledger-clean/index.ts'
-import { classifyDispatchLane, dispatchFrontierWave } from '../../src/server/orchestration/assignments/exec-dispatch.ts'
+import { FrontierDispatcher, classifyDispatchLane, dispatchFrontierWave } from '../../src/server/orchestration/assignments/exec-dispatch.ts'
 import type { DispatchLaneStep } from '../../src/server/orchestration/assignments/exec-dispatch.ts'
 import { buildGenericRouteArchetypeProposals } from '../../src/server/orchestration/planner/greybox-fanout-archetypes.ts'
 import { chainStepTerminalStatuses } from '../../src/step-status.ts'
@@ -760,12 +760,10 @@ test('3: minted bearer sent to the wrong origin gets 404 + originHint, and the r
 })
 
 // ---------------------------------------------------------------------------------------------
-// Test 4 (todo) — single-slot lane round-robin starvation (documented engine defect)
+// Test 4 — single-slot lane priority preemption + cross-tick lane cursor rotation
 // ---------------------------------------------------------------------------------------------
 
-test('4: a ready priority-86 state_transition archetype preempts a priority-60 route backlog when one slot frees', {
-  todo: 'Engine defect (src/server/orchestration/assignments/exec-dispatch.ts dispatchFrontierWave): the lane round-robin restarts at DISPATCH_LANE_ORDER[0] every tick, so with 1 free slot a race-lane archetype starves behind any route-lane backlog regardless of priority.',
-}, () => {
+test('4: a ready priority-86 state_transition archetype preempts a priority-60 route backlog when one slot frees', () => {
   const origin = 'http://127.0.0.1:9'
   const [proposal] = buildGenericRouteArchetypeProposals({
     declaredOperations: [{ origin, method: 'POST', pathTemplate: '/v1/orders', authScheme: 'bearer', bodyKeys: ['quantity'], specBacked: true }],
@@ -780,6 +778,27 @@ test('4: a ready priority-86 state_transition archetype preempts a priority-60 r
   assert.equal(classifyDispatchLane(backlog[0]!), 'route')
   const plan = dispatchFrontierWave([...backlog, archetype], 1)
   assert.equal(plan.ordered[0]?.id, archetype.id, `1 free slot dispatched ${plan.ordered[0]?.id} (lanes ${JSON.stringify(plan.selectedByLane)}) instead of the priority-86 archetype`)
+
+  // Multi-slot waves preserve 1-turn-per-lane round-robin fairness (a lower-priority lane still gets a turn in Round 1).
+  const multiWave = dispatchFrontierWave([...backlog.slice(0, 4), { ...archetype, priority: 50 }], 2)
+  assert.deepEqual(multiWave.ordered.map(s => s.id), ['backlog-0', archetype.id], 'multi-slot wave still interleaves distinct lanes before repeating a lane')
+
+  // Equal-priority single-slot ticks on FrontierDispatcher rotate the lane cursor so later lanes never starve.
+  const dispatcher = new FrontierDispatcher()
+  const equalWorkflow: DispatchLaneStep = { id: 'wf-eq', seq: 50, priority: 60, title: 'Workflow approval transition check', hypothesis: 'Verify approval transition invariants.', category: 'business-logic', sourceOrigins: [origin] }
+  const equalRace: DispatchLaneStep = { ...archetype, id: 'race-eq', priority: 60 }
+  assert.equal(classifyDispatchLane(equalWorkflow), 'workflow')
+  const remaining = [...backlog.slice(0, 5), equalWorkflow, equalRace]
+  const pickedLanes: string[] = []
+  for (let tick = 0; tick < 3; tick += 1) {
+    const tickPlan = dispatcher.dispatch(remaining, 1)
+    assert.equal(tickPlan.ordered.length, 1)
+    const chosen = tickPlan.ordered[0]!
+    pickedLanes.push(classifyDispatchLane(chosen))
+    const idx = remaining.findIndex(s => s.id === chosen.id)
+    if (idx >= 0) remaining.splice(idx, 1)
+  }
+  assert.deepEqual(pickedLanes, ['route', 'workflow', 'race'], 'consecutive 1-slot equal-priority ticks must rotate across non-empty lanes without starving workflow/race')
 })
 
 // ---------------------------------------------------------------------------------------------

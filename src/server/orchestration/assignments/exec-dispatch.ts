@@ -2163,6 +2163,8 @@ export interface RoundRobinDispatchOptions {
   isRootViolationEdgeClosed?: (rootViolationKey: string) => boolean
   /** Optional soft per-origin concentration cap (default 0.5 when >= 2 live origins have ready steps). */
   maxOriginShare?: number
+  /** Optional starting cursor into `DISPATCH_LANE_ORDER` for equal-merit tie-breaking across waves. */
+  laneCursor?: number
 }
 
 export type OriginQuarantineReason = 'edge_protected' | 'unreachable'
@@ -2528,6 +2530,7 @@ export interface FrontierDispatchPlan<T extends DispatchLaneStep> extends RoundR
   whiteBoxSelected: number
   runtimeChainReserved: number
   eviRankedCount: number
+  nextLaneCursor: number
   waveSelection?: WaveSelectionResult | null
 }
 
@@ -2865,22 +2868,38 @@ function isTrialDuplicateStep(step: Pick<DispatchLaneStep, 'trialIndex'>): boole
   return typeof step.trialIndex === 'number' && step.trialIndex > 0
 }
 
-function compareDispatchSteps(
-  a: DispatchLaneStep,
-  b: DispatchLaneStep,
-  hostTiers?: Record<string, HostTier>,
-  metaById?: ReadonlyMap<string, TypedStepDispatchMeta>,
-): number {
-  const trialDup = Number(isTrialDuplicateStep(a)) - Number(isTrialDuplicateStep(b))
-  if (trialDup !== 0) return trialDup
+function compareLaneHeadMerit(a: DispatchLaneStep, b: DispatchLaneStep, hostTiers?: Record<string, HostTier>, metaById?: ReadonlyMap<string, TypedStepDispatchMeta>): number {
   const tier = dispatchTierRank(a, hostTiers) - dispatchTierRank(b, hostTiers)
   if (tier !== 0) return tier
-  const eviA = metaById?.get(a.id)?.evi ?? 0
-  const eviB = metaById?.get(b.id)?.evi ?? 0
-  if (Math.abs(eviB - eviA) > 1e-6) return eviB - eviA
-  if (a.priority !== b.priority) return b.priority - a.priority
-  if (a.seq !== b.seq) return a.seq - b.seq
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+  const eviDiff = (metaById?.get(b.id)?.evi ?? 0) - (metaById?.get(a.id)?.evi ?? 0)
+  if (Math.abs(eviDiff) > 1e-6) return eviDiff
+  return b.priority - a.priority
+}
+
+function compareDispatchSteps(a: DispatchLaneStep, b: DispatchLaneStep, hostTiers?: Record<string, HostTier>, metaById?: ReadonlyMap<string, TypedStepDispatchMeta>): number {
+  const trialDup = Number(isTrialDuplicateStep(a)) - Number(isTrialDuplicateStep(b))
+  if (trialDup !== 0) return trialDup
+  const merit = compareLaneHeadMerit(a, b, hostTiers, metaById)
+  if (merit !== 0) return merit
+  return a.seq !== b.seq ? a.seq - b.seq : a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+}
+
+function rankSemanticLanes<T extends DispatchLaneStep>(
+  lanes: ReadonlyMap<DispatchLane, T[]>,
+  headOf: (q: readonly T[]) => T | undefined,
+  cursor: number,
+  hostTiers?: Record<string, HostTier>,
+  metaById?: ReadonlyMap<string, TypedStepDispatchMeta>,
+): Array<Exclude<DispatchLane, 'lead'>> {
+  const n = DISPATCH_LANE_ORDER.length
+  const active: Array<{ lane: Exclude<DispatchLane, 'lead'>; head: T; rank: number }> = []
+  for (let i = 0; i < n; i += 1) {
+    const lane = DISPATCH_LANE_ORDER[i]!
+    const head = headOf(lanes.get(lane)!)
+    if (head) active.push({ lane, head, rank: (i - cursor + n) % n })
+  }
+  active.sort((a, b) => compareLaneHeadMerit(a.head, b.head, hostTiers, metaById) || a.rank - b.rank)
+  return active.map(entry => entry.lane)
 }
 
 /**
@@ -3000,6 +3019,12 @@ export function dispatchFrontierWave<T extends DispatchLaneStep>(
     }
     return false
   }
+  const peekFairFromQueue = (queue: readonly T[]): T | undefined => {
+    if (!queue.length) return undefined
+    if (!fairnessActive) return queue[0]
+    const fairIdx = hasUnderCapStepIn(queue)
+    return fairIdx >= 0 ? queue[fairIdx] : hasAnyOtherUnderCapStep(queue) ? undefined : queue[0]
+  }
   const popFairFromQueue = (queue: T[], predicate?: (s: T) => boolean): T | undefined => {
     if (!queue.length) return undefined
     if (fairnessActive) {
@@ -3040,16 +3065,16 @@ export function dispatchFrontierWave<T extends DispatchLaneStep>(
     // Anti-starvation: when white-box steps alone would fill every slot (capacity >= 2), reserve
     // 1 slot for a ready high-signal non-white-box runtime/grey-box chain if none is active yet.
     const chainQueueNow = lanes.get('chain')!
-    const hasHighSignalRuntimeChain = chainQueueNow.some(step => {
+    const isHighSignalRuntimeChain = (step: T) => {
       const m = metaById.get(step.id)
       return Boolean(
         m && !m.whiteBox && !m.genericWave1Stub && m.multiHop
         && (m.originSource === 'runtime_chain' || m.evi > 0 || hasRuntimeBackedChainEvidence(step)),
       )
-    })
+    }
     const reserveSlotForRuntimeChain = capacity >= 2
       && whiteBoxCandidates.length >= capacity
-      && hasHighSignalRuntimeChain
+      && chainQueueNow.some(isHighSignalRuntimeChain)
       && Math.max(0, Math.floor(options.activeChainCount ?? 0)) === 0
       && options.chainReservedSlots !== 0
       ? 1
@@ -3077,13 +3102,7 @@ export function dispatchFrontierWave<T extends DispatchLaneStep>(
       lanes.get(entry.lane)!.unshift(entry.step)
     }
     if (reserveSlotForRuntimeChain > 0 && ordered.length < capacity) {
-      const rtIdx = chainQueueNow.findIndex(step => {
-        const m = metaById.get(step.id)
-        return Boolean(
-          m && !m.whiteBox && !m.genericWave1Stub && m.multiHop
-          && (m.originSource === 'runtime_chain' || m.evi > 0 || hasRuntimeBackedChainEvidence(step)),
-        )
-      })
+      const rtIdx = chainQueueNow.findIndex(isHighSignalRuntimeChain)
       if (rtIdx >= 0) {
         recordSelected(chainQueueNow.splice(rtIdx, 1)[0]!, 'chain')
         runtimeChainReserved += 1
@@ -3131,39 +3150,38 @@ export function dispatchFrontierWave<T extends DispatchLaneStep>(
     recordSelected(picked, 'lead')
   }
 
+  const laneCount = DISPATCH_LANE_ORDER.length
+  const normalizedCursor = Number.isFinite(options.laneCursor) ? ((Math.floor(options.laneCursor!) % laneCount) + laneCount) % laneCount : 0
+  let lastSemanticLane: Exclude<DispatchLane, 'lead'> | undefined
   let progressed = true
   while (ordered.length < capacity && progressed) {
     progressed = false
-    for (const lane of DISPATCH_LANE_ORDER) {
+    for (const lane of rankSemanticLanes(lanes, peekFairFromQueue, normalizedCursor, options.hostTiers, metaById)) {
       if (ordered.length >= capacity) break
-      const queue = lanes.get(lane)!
-      if (!queue.length) continue
-      const picked = popFairFromQueue(queue)
+      const picked = popFairFromQueue(lanes.get(lane)!)
       if (!picked) continue
       recordSelected(picked, lane)
+      lastSemanticLane = lane
       progressed = true
     }
   }
-
   // Soft backfill pass across semantic lanes if fairness deferred steps while sibling origins ran out.
   let backfillProgressed = true
   while (ordered.length < capacity && backfillProgressed) {
     backfillProgressed = false
-    for (const lane of DISPATCH_LANE_ORDER) {
+    for (const lane of rankSemanticLanes(lanes, queue => queue[0], normalizedCursor, options.hostTiers, metaById)) {
       if (ordered.length >= capacity) break
       const queue = lanes.get(lane)!
       if (!queue.length) continue
       recordSelected(queue.shift()!, lane)
+      lastSemanticLane = lane
       backfillProgressed = true
     }
   }
+  const nextLaneCursor = lastSemanticLane ? (DISPATCH_LANE_ORDER.indexOf(lastSemanticLane) + 1) % laneCount : normalizedCursor
 
-  if (options.allowLeadOverflow ?? true) {
-    while (ordered.length < capacity && leadQueue.length > 0) {
-      recordSelected(leadQueue.shift()!, 'lead')
-    }
-  }
-
+  if (options.allowLeadOverflow ?? true)
+    while (ordered.length < capacity && leadQueue.length > 0) recordSelected(leadQueue.shift()!, 'lead')
   // Surplus slots only: unstarted trial duplicates never displace a distinct primary hypothesis.
   for (const entry of duplicateTrials) {
     if (ordered.length >= capacity) break
@@ -3178,6 +3196,7 @@ export function dispatchFrontierWave<T extends DispatchLaneStep>(
     whiteBoxSelected,
     runtimeChainReserved,
     eviRankedCount,
+    nextLaneCursor,
     waveSelection,
   }
 }
@@ -3190,44 +3209,25 @@ export class FrontierDispatcher {
   readonly controller: FrontierWaveController | null
   private readonly stepMeta = new Map<string, Partial<TypedStepDispatchMeta>>()
   private readonly getQuarantinedOrigins?: () => ReadonlySet<string>
-
-  constructor(options: {
-    controller?: FrontierWaveController | null
-    getQuarantinedOrigins?: () => ReadonlySet<string>
-  } = {}) {
+  private laneCursor = 0
+  constructor(options: { controller?: FrontierWaveController | null; getQuarantinedOrigins?: () => ReadonlySet<string> } = {}) {
     this.controller = options.controller ?? null
     this.getQuarantinedOrigins = options.getQuarantinedOrigins
   }
-
-  registerStepMeta(stepId: string, meta: Partial<TypedStepDispatchMeta>): void {
-    this.stepMeta.set(stepId, { ...(this.stepMeta.get(stepId) ?? {}), ...meta })
-  }
-
-  getStepMeta(stepId: string): Partial<TypedStepDispatchMeta> | undefined {
-    return this.stepMeta.get(stepId)
-  }
-
+  registerStepMeta(stepId: string, meta: Partial<TypedStepDispatchMeta>): void { this.stepMeta.set(stepId, { ...(this.stepMeta.get(stepId) ?? {}), ...meta }) }
+  getStepMeta(stepId: string): Partial<TypedStepDispatchMeta> | undefined { return this.stepMeta.get(stepId) }
   clearStepMeta(stepId?: string): void {
-    if (stepId) this.stepMeta.delete(stepId)
-    else this.stepMeta.clear()
+    if (stepId) this.stepMeta.delete(stepId); else { this.stepMeta.clear(); this.laneCursor = 0 }
   }
-
-  selectNextWave(waveCapacity: number, quotaOverride?: WaveQuotaConfig): WaveSelectionResult | null {
-    return this.controller ? this.controller.selectNextWave(waveCapacity, quotaOverride) : null
-  }
-
-  dispatch<T extends DispatchLaneStep>(
-    steps: readonly T[],
-    slots: number,
-    options: FrontierDispatchOptions = {},
-  ): FrontierDispatchPlan<T> {
+  selectNextWave(waveCapacity: number, quotaOverride?: WaveQuotaConfig): WaveSelectionResult | null { return this.controller ? this.controller.selectNextWave(waveCapacity, quotaOverride) : null }
+  dispatch<T extends DispatchLaneStep>(steps: readonly T[], slots: number, options: FrontierDispatchOptions = {}): FrontierDispatchPlan<T> {
     const quarantinedOrigins = options.quarantinedOrigins ?? this.getQuarantinedOrigins?.()
-    return dispatchFrontierWave(steps, slots, {
-      ...options,
-      frontierController: options.frontierController ?? this.controller,
-      stepMetaById: options.stepMetaById ?? this.stepMeta,
+    const plan = dispatchFrontierWave(steps, slots, {
+      ...options, frontierController: options.frontierController ?? this.controller, stepMetaById: options.stepMetaById ?? this.stepMeta, laneCursor: options.laneCursor ?? this.laneCursor,
       ...(quarantinedOrigins && quarantinedOrigins.size > 0 ? { quarantinedOrigins } : {}),
     })
+    if (options.laneCursor === undefined) this.laneCursor = plan.nextLaneCursor
+    return plan
   }
 }
 
