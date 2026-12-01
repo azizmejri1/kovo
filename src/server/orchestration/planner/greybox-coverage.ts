@@ -31,14 +31,21 @@ export const GREYBOX_COVERAGE_FALLBACK_COOLDOWN_MS = 30_000
 const DEFAULT_GREYBOX_MAX_DURATION_MS = 20 * 60_000
 const DEFAULT_MAX_GREYBOX_REVOKED_STEPS = 3
 const HRC_STUB_TITLE_RE = /^High-risk route coverage\b/i
-const REVOKED_STALE_HYPOTHESIS_RE = /\b(?:revoked|stale|former|deactivated|expired|disabled|suspended)\b|\brevoked_persona_2xx\b/i
+/** Genuine revoked/stale credential, session, or persona hypotheses only (never bare `stale cache` / `disabled guard` / `expired link` / `/revoke` routes). */
+const REVOKED_STALE_HYPOTHESIS_RE = /\brevoked[-/\s]?(?:stale|demoted)\b|\brevoked_[a-z0-9]+|\bpost[-_\s]?revocation\b|\b(?:revoked|stale|former|deactivated|expired|disabled|suspended|demoted)\s+(?:token|pat|key|session|credential|cred|member|user|account|persona|principal|access|grant|cookie|jwt|auth|stale)s?\b|\b(?:token|pat|key|session|credential|auth|authorization)s?\s+(?:revocation|after\s+revocation|still\s+valid|not\s+revoked|staleness)\b/i
+/** Leading markers of the appended Mode-A boilerplate (full or `.slice(0, 1200)`-truncated) stripped before revoked/stale matching. */
+const MODE_A_DIRECTIVE_MARKERS = [MODE_A_COMPOSITE_PROOF_DIRECTIVE.slice(0, 36), 'In ONE cohesive kovo_verify script'] as const
+function stripModeADirective(text: string): string {
+  const cut = Math.min(...MODE_A_DIRECTIVE_MARKERS.map(m => text.indexOf(m)).filter(i => i >= 0), text.length)
+  return text.slice(0, cut)
+}
 
 /** True when a chain step is a single-route High-risk route coverage (HRC) stub (or its continuation). */
 export function isSingleRouteHrcStub(step: { title?: string | null }): boolean { return typeof step.title === 'string' && HRC_STUB_TITLE_RE.test(step.title.trim()) }
 /** True when a chain step is a revoked/stale-credential hypothesis (excluding minted-capability escalations). */
 export function isRevokedStaleStep(step: { title?: string | null; hypothesis?: string | null; skills?: readonly string[] }): boolean {
   if (step.skills?.includes('minted-capability-escalation')) return false
-  return REVOKED_STALE_HYPOTHESIS_RE.test(`${step.title ?? ''} ${step.hypothesis ?? ''}`)
+  return REVOKED_STALE_HYPOTHESIS_RE.test(stripModeADirective(`${step.title ?? ''} ${step.hypothesis ?? ''}`))
 }
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])

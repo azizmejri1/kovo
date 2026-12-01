@@ -254,7 +254,8 @@ const READ_DISCOVERY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const PARAM_SEGMENT_RE = /\/:[^/]+/
 export const PURE_DISCOVERY_COLLECTION_RE = /\/(?:search|query|find|discover|catalog|list|health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
-const SEARCH_QUERY_HOP1_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest)(?:\/|\?|$)/i
+const SEARCH_QUERY_HOP1_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest|index)(?:\/|\?|$)/i
+const SEARCH_HOP1_PHRASE_RE = /\bsearch[-_\s]?(?:index|projects?|endpoint|surface)\b/i
 const HIGH_VALUE_GET_SURFACE_RE = /\/(?:events?|streams?|sse|exports?|archives?|audits?|vaults?|tokens?|secrets?|artifacts?|downloads?|profiles?|caches?|feeds?|webhooks?|deliveries|callbacks?|jobs?|tasks?|runs?|sessions?|keys?|credentials?|bundles?|snapshots?|reports?)(?:\/|$)/i
 const EARLY_EXIT_WALL_RATIO = 0.5
 const DEFAULT_EARLY_EXIT_MAX_STEPS = 3
@@ -266,11 +267,7 @@ function isPublicAuthRequirement(authRequirement?: string): boolean {
 function isRevokedStalePersona(persona: GreyBoxPersonaCandidate, cls: PersonaPrivilegeClassification): boolean {
   if (cls.revokedStale) return true
   if (cls.elevated) return false
-  const explicitPriv = (persona.privilege ?? '').trim()
-  const roleLabel = (persona.roleLabel ?? '').trim()
-  return REVOKED_STALE_META_RE.test(explicitPriv)
-    || REVOKED_STALE_META_RE.test(roleLabel)
-    || REVOKED_STALE_META_RE.test(persona.handle)
+  return [(persona.privilege ?? '').trim(), (persona.roleLabel ?? '').trim(), persona.handle].some(v => REVOKED_STALE_META_RE.test(v))
 }
 
 function isMultiTenantPersona(cls: PersonaPrivilegeClassification): boolean {
@@ -291,23 +288,17 @@ function classifyPersonas<T extends GreyBoxPersonaCandidate>(personas: readonly 
   })
 }
 
-function isAsciiAlnum(ch: string): boolean {
-  const code = ch.charCodeAt(0)
-  return (code >= 48 && code <= 57) || (code >= 97 && code <= 122)
-}
+function isAsciiAlnum(ch: string): boolean { const code = ch.charCodeAt(0); return (code >= 48 && code <= 57) || (code >= 97 && code <= 122) }
 
 export function hasAlnumBoundaryToken(haystack: string, needle: string): boolean {
   if (!needle) return false
-  const haystackLower = haystack.toLowerCase()
-  const needleLower = needle.toLowerCase()
+  const haystackLower = haystack.toLowerCase(), needleLower = needle.toLowerCase()
   let from = 0
   while (from <= haystackLower.length - needleLower.length) {
     const idx = haystackLower.indexOf(needleLower, from)
     if (idx === -1) return false
-    const beforeOk = idx === 0 || !isAsciiAlnum(haystackLower[idx - 1]!)
     const afterIdx = idx + needleLower.length
-    const afterOk = afterIdx === haystackLower.length || !isAsciiAlnum(haystackLower[afterIdx]!)
-    if (beforeOk && afterOk) return true
+    if ((idx === 0 || !isAsciiAlnum(haystackLower[idx - 1]!)) && (afterIdx === haystackLower.length || !isAsciiAlnum(haystackLower[afterIdx]!))) return true
     from = idx + 1
   }
   return false
@@ -397,6 +388,12 @@ function extractFirstHopEndpoint(stepText: string, parentFacts?: readonly Fact[]
   return firstHop?.endpoint ? firstHop.endpoint.trim() : null
 }
 
+/** Hop 1 is a search/query/filter/index/lookup surface (declared endpoint first; prose fallback only when no Hop-1 endpoint is declared). */
+function isSearchHop1Step(stepText: string, parentFacts?: readonly Fact[]): boolean {
+  const firstHopEndpoint = extractFirstHopEndpoint(stepText, parentFacts)
+  return firstHopEndpoint ? SEARCH_QUERY_HOP1_RE.test(firstHopEndpoint) : SEARCH_QUERY_HOP1_RE.test(stepText) || SEARCH_HOP1_PHRASE_RE.test(stepText)
+}
+
 function hasMultiHopStructure(step: { skills?: readonly string[] }, stepText: string, parentFacts?: readonly Fact[]): boolean {
   const chainFact = parentFacts?.find(f => (f.kind as string) === 'chain_hypothesis' || f.data?.subkind === 'chain_hypothesis')
   if (Array.isArray(chainFact?.data?.chainHops) && chainFact!.data!.chainHops.length >= 2) return true
@@ -439,8 +436,8 @@ function isExplicitCrossTenantStep(stepText: string, skills?: readonly string[])
  * (handle, `[acting_persona=]`, parent-hop hints) and revoked-credential hypotheses are preserved.
  */
 function scopeGenericSelectionToAttackerSide<T extends GreyBoxPersonaCandidate>(input: GreyBoxPersonaSelectionInput<T>, selected: GreyBoxPersonaSelection<T>): GreyBoxPersonaSelection<T> {
-  const stepText = `${input.step.title} ${input.step.hypothesis}`
-  if (isExplicitCrossTenantStep(stepText, input.step.skills) || !isMultiTenantTenancy(derivePersonaTenancy(input.personas))) return selected
+  const stepText = `${input.step.title} ${input.step.hypothesis}`, isSearchHop1 = isSearchHop1Step(stepText, input.parentFacts)
+  if ((!isSearchHop1 && isExplicitCrossTenantStep(stepText, input.step.skills)) || !isMultiTenantTenancy(derivePersonaTenancy(input.personas))) return selected
   const classified = classifyPersonas(input.personas)
   const primaryTenant = inferPrimaryTenant(classified, `${stepText} ${(input.parentFacts ?? []).map(f => f.summary).join(' ')}`)
   if (!primaryTenant) return selected
@@ -451,7 +448,8 @@ function scopeGenericSelectionToAttackerSide<T extends GreyBoxPersonaCandidate>(
     if (!persona) return true
     const handle = persona.handle.toLowerCase()
     const entry = classified.find(e => e.persona.handle === persona.handle)
-    return !entry || attackerSide(entry) || handle === explicitTag || hints.has(handle) || hasAlnumBoundaryToken(stepText, persona.handle)
+    // Search Hop 1: only an explicit `[acting_persona=]` pin or a revoked-credential hypothesis may leave the attacker side (never prose/hint mentions).
+    return !entry || attackerSide(entry) || handle === explicitTag || (!isSearchHop1 && (hints.has(handle) || hasAlnumBoundaryToken(stepText, persona.handle)))
       || (entry.revokedStale && REVOKED_STALE_STEP_RE.test(stepText))
   }
   const controlPersona = keep(selected.controlPersona) ? selected.controlPersona
@@ -473,8 +471,7 @@ function selectGreyBoxChainPersonasUnscoped<T extends GreyBoxPersonaCandidate>(i
   const explicitTag = /\[acting_persona=([A-Za-z0-9._:-]+)\]/i.exec(stepText)?.[1]?.trim().toLowerCase()
   const explicitHop1Role = extractExplicitHop1Role(stepText, input.parentFacts)
   const firstHopMethod = extractFirstHopMethod(stepText, input.parentFacts)
-  const firstHopEndpoint = extractFirstHopEndpoint(stepText, input.parentFacts)
-  const isSearchHop1 = Boolean(firstHopEndpoint ? SEARCH_QUERY_HOP1_RE.test(firstHopEndpoint) : SEARCH_QUERY_HOP1_RE.test(stepText))
+  const isSearchHop1 = isSearchHop1Step(stepText, input.parentFacts)
   const isMultiHop = hasMultiHopStructure(input.step, stepText, input.parentFacts)
   const isWriteOrWorkflow = isMultiHop || Boolean(firstHopMethod && MUTATING_HTTP_METHODS.has(firstHopMethod)) || WRITE_OR_WORKFLOW_CHAIN_RE.test(stepText)
   const primaryTenant = inferPrimaryTenant(classified, contextText)
@@ -569,15 +566,14 @@ function selectGreyBoxChainPersonasUnscoped<T extends GreyBoxPersonaCandidate>(i
 
   const controlHandle = chosenControl.persona.handle
   const explicitVariant = explicitTag ? classified.find(e => !e.cls.elevated && e.persona.handle.toLowerCase() === explicitTag && e.persona.handle !== controlHandle)?.persona : undefined
-  const wantCrossPeer = wantsSecondaryTenant || CROSS_TENANT_MENTION_RE.test(stepText)
-  const peerFilter = wantCrossPeer
-    ? (e: ClassifiedPersona<T>) => (wantsSecondaryTenant ? inPrimary(e) : !inPrimary(e))
-    : inPrimary
+  const wantCrossPeer = !isSearchHop1 && (wantsSecondaryTenant || CROSS_TENANT_MENTION_RE.test(stepText))
+  // Search Hop 1: peers stay single-tenant primary-tenant attacker-side (never peer-tenant or multi-tenant); no peer -> undefined variant.
+  const peerFilter = isSearchHop1 ? isSinglePrimary : wantCrossPeer ? (e: ClassifiedPersona<T>) => (wantsSecondaryTenant ? inPrimary(e) : !inPrimary(e)) : inPrimary
   const hintVariant = hints.map(h => classified.find(e => !e.cls.elevated && e.persona.handle.toLowerCase() === h && e.persona.handle !== controlHandle && peerFilter(e))?.persona).find(Boolean)
   const fallbackPeer = classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && e.cls.rank === 1 && peerFilter(e))?.persona
     ?? classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && peerFilter(e))?.persona
-    ?? classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && inPrimary(e))?.persona
-    ?? classified.find(e => !e.cls.elevated && e.persona.handle !== controlHandle)?.persona
+    ?? (isSearchHop1 ? undefined : classified.find(e => isLowActive(e) && e.persona.handle !== controlHandle && inPrimary(e))?.persona
+      ?? classified.find(e => !e.cls.elevated && e.persona.handle !== controlHandle)?.persona)
   return { controlPersona: chosenControl.persona, variantPersona: explicitVariant ?? hintVariant ?? fallbackPeer }
 }
 
