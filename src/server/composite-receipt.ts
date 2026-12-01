@@ -349,21 +349,22 @@ function verifyStateTransitionBinding(base: EdgeBase, edge: Extract<CausalEdgeBi
   return w.ok ? edgeOk(base, w.reason, w.evidence) : edgeFail(base, w.reason)
 }
 
-function hasBoundToHopPollRecord(poll: HostAsyncPollRecord, toHop: HopReceipt, correlationId: string, idx: IndexedTranscript, isTermTo: boolean): boolean {
+/** `notBeforeMs` is max(poll.tTriggerMs, verified fromHop trigger): a worker-supplied (triggerExchangeId-less) poll tTriggerMs never admits a toHop record that precedes the edge's verified trigger (R3-05 #34). */
+function hasBoundToHopPollRecord(poll: HostAsyncPollRecord, toHop: HopReceipt, correlationId: string, idx: IndexedTranscript, isTermTo: boolean, notBeforeMs: number): boolean {
   const pollDigests = new Set((poll.observedValueDigests ?? []).map(d => d.toLowerCase()))
   for (const id of toHop.exchangeIds) {
     const e = idx.entriesById.get(id)
-    if (!e || !isExecArm(e, isTermTo) || !is2xx(e.step.status) || !isFiniteTs(e.timestampMs) || e.timestampMs < poll.tTriggerMs) continue
+    if (!e || !isExecArm(e, isTermTo) || !is2xx(e.step.status) || !isFiniteTs(e.timestampMs) || e.timestampMs < notBeforeMs) continue
     if (entryMatchesCorrelation(e, correlationId)) return true
     if (pollDigests.size > 0 && [...collectEntryDigests(e, 'response')].some(d => pollDigests.has(d))) return true
   }
   for (const id of toHop.oobEventIds) {
     const oob = idx.oobById.get(id)
-    if (oob?.delivered && isFiniteTs(oob.receivedAtMs) && oob.receivedAtMs >= poll.tTriggerMs && (oob.token === correlationId || oob.canaryId === correlationId || oob.callbackId === correlationId || (oob.correlationIds?.includes(correlationId) ?? false))) return true
+    if (oob?.delivered && isFiniteTs(oob.receivedAtMs) && oob.receivedAtMs >= notBeforeMs && (oob.token === correlationId || oob.canaryId === correlationId || oob.callbackId === correlationId || (oob.correlationIds?.includes(correlationId) ?? false))) return true
   }
   for (const id of toHop.browserTraceIds) {
     const tr = idx.tracesById.get(id)
-    if (tr && isFiniteTs(tr.timestampMs) && tr.timestampMs >= poll.tTriggerMs && ((tr.sinks?.length ?? 0) > 0 || (tr.emittedCapabilities?.length ?? 0) > 0) && (tr.correlationIds?.includes(correlationId) ?? false)) return true
+    if (tr && isFiniteTs(tr.timestampMs) && tr.timestampMs >= notBeforeMs && ((tr.sinks?.length ?? 0) > 0 || (tr.emittedCapabilities?.length ?? 0) > 0) && (tr.correlationIds?.includes(correlationId) ?? false)) return true
   }
   return false
 }
@@ -397,7 +398,7 @@ function verifyAsyncPivotBinding(base: EdgeBase, edge: Extract<CausalEdgeBinding
     if (!poll.converged || (signingKey && !verifyHostRecordSignature(poll, signingKey)) || (poll.entityId !== edge.correlationId && !poll.correlationIds?.includes(edge.correlationId)) || !isFiniteTs(poll.tTriggerMs) || !isFiniteTs(poll.tObservedMs)) continue
     if (poll.triggerExchangeId && !fromHop.exchangeIds.includes(poll.triggerExchangeId)) return edgeFail(base, `Async poll "${poll.id}" triggerExchangeId "${poll.triggerExchangeId}" is not in fromHop "${fromHop.hopId}".`)
     if (poll.tObservedMs < poll.tTriggerMs || poll.tObservedMs < minTrigger) return edgeFail(base, `Async poll "${poll.id}" violated monotonic ordering.`)
-    if (!hasBoundToHopPollRecord(poll, toHop, edge.correlationId, idx, isTermTo)) return edgeFail(base, `Async poll "${poll.id}" has no correlated host record in "${toHop.hopId}".`)
+    if (!hasBoundToHopPollRecord(poll, toHop, edge.correlationId, idx, isTermTo, Math.max(poll.tTriggerMs, minTrigger))) return edgeFail(base, `Async poll "${poll.id}" has no correlated host record in "${toHop.hopId}".`)
     return edgeOk(base, `async_pivot_binding (${edge.channel}) verified via poll convergence.`, { correlationId: edge.correlationId, pollRecordId: poll.id, tTrigger: minTrigger, tObserved: poll.tObservedMs })
   }
   if (edge.channel === 'async_job') for (const id of toHop.exchangeIds) {
@@ -659,12 +660,15 @@ function verifyTerminalImpactGate(
   if (rejectedZeroDelta) return failUnproven('terminal_impact_unproven: zero_delta_post_mutation_readback — post-chain readback state is identical to pre-chain baseline readback on the same route and actor.')
   if (isStub && !hasPostMutation) return failUnproven(roleMutErr ?? undefined)
   const crossOrReplay = isCrossTenantCls || contract === 'v8_pivot' || contract === 'v8_crypto', singleHopProofOk = Boolean(ti.proofReceipt && terminalVerification?.confirmed && receipt.hops.length === 1 && !v8Default)
-  const dagMintedCaps = new Set<string>()
+  // Per-attestation provenance (R3-05 #34): a capability counts as DAG-minted only when EVERY terminal attestation deriving from it is
+  // timestamped, no later than the terminal request, and preceded by a cited in-DAG mint — one late attestation never launders an earlier
+  // (pre-mint, i.e. out-of-DAG secret knowledge) attestation of the same capability.
+  const dagMintedCaps = new Set<string>(), unprovenAttCaps = new Set<string>()
   for (const att of termEx.cryptoAttestations ?? []) {
-    if (!isFiniteTs(att.timestampMs)) continue
-    const minted = receipt.hops.some(h => h.exchangeIds.some(id => { const e = idx.entriesById.get(id); return Boolean(e && e.exchangeId !== termEx.exchangeId && isExecArm(e, h.hopId === termHop.hopId) && is2xx(e.step.status) && isFiniteTs(e.timestampMs) && e.timestampMs <= att.timestampMs && ((e.emittedCapabilities?.includes(att.derivedFromCapabilityId) ?? false) || (e.cryptoAttestations?.some(a => a.derivedCapabilityId === att.derivedFromCapabilityId) ?? false))) }))
-    if (minted) dagMintedCaps.add(att.derivedFromCapabilityId)
+    const minted = isFiniteTs(att.timestampMs) && isFiniteTs(termEx.timestampMs) && att.timestampMs <= termEx.timestampMs && receipt.hops.some(h => h.exchangeIds.some(id => { const e = idx.entriesById.get(id); return Boolean(e && e.exchangeId !== termEx.exchangeId && isExecArm(e, h.hopId === termHop.hopId) && is2xx(e.step.status) && isFiniteTs(e.timestampMs) && e.timestampMs <= att.timestampMs && ((e.emittedCapabilities?.includes(att.derivedFromCapabilityId) ?? false) || (e.cryptoAttestations?.some(a => a.derivedCapabilityId === att.derivedFromCapabilityId) ?? false))) }))
+    ;(minted ? dagMintedCaps : unprovenAttCaps).add(att.derivedFromCapabilityId)
   }
+  for (const cap of unprovenAttCaps) dagMintedCaps.delete(cap)
   const forgedWhErr = evaluateKernelInvariants({ cryptoForgery: { normCls, hopCount: receipt.hops.length, verifiedEdgeCount: verifiedEdges.length, singleHopProofOk, termEx, terminalCtrl, preChainControlIds: ti.preChainControlExchangeIds, entriesById: idx.entriesById, hasTermDerivedCrypto, hostVerifiedCryptoOracle: contract === 'v8_crypto' && Boolean(v8Default?.explicit), dagMintedCaps } }).firstViolation?.reason
   if (forgedWhErr) return failUnproven(forgedWhErr)
   if (termEx && ownTenantOnly && !hasPostMutation && (crossOrReplay || !hasCleanDeniedCtrl)) return failUnproven()

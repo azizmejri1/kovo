@@ -105,9 +105,11 @@ export function evaluateSignatureProvenanceGuard(p: SignatureProvenanceGuardPara
   if (p.singleHopProofOk || p.hopCount >= 2 || p.verifiedEdgeCount > 0 || !term) return null
   const meth = term.step.method.toUpperCase(), isRead = isReadMethod(meth)
   const atts = term.cryptoAttestations ?? []
-  const hasInDagAttestation = atts.length > 0 && Boolean(p.dagMintedCaps?.size) && atts.every(a => {
+  // Fail closed on a missing/non-finite attestation or terminal timestamp: derivation-before-request ordering must be provable.
+  const termTs = term.timestampMs
+  const hasInDagAttestation = atts.length > 0 && Boolean(p.dagMintedCaps?.size) && isFiniteTs(termTs) && atts.every(a => {
     const ts = (a as { timestampMs?: unknown }).timestampMs
-    return p.dagMintedCaps!.has(a.derivedFromCapabilityId) && (ts === undefined || (isFiniteTs(ts) && (!isFiniteTs(term.timestampMs) || ts <= term.timestampMs)))
+    return p.dagMintedCaps!.has(a.derivedFromCapabilityId) && isFiniteTs(ts) && ts <= termTs
   })
   if ((isRead && p.hostVerifiedCryptoOracle) || p.hasTermDerivedCrypto || hasInDagAttestation) return null
   const hasSigCarrier = hasSignatureCarrier(term, !isRead)

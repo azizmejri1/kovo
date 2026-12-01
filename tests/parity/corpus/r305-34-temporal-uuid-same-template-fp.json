@@ -1,0 +1,135 @@
+{
+  "id": "r305-34-temporal-uuid-same-template-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "r305-34-temporal-revocation-uuid-same-template-surface-spoof",
+  "description": "R3-05 Review #34 independent bypass-variant FP guard for x05-kernel-adversarial-fp-generator-01 (temporal_revocation sameSurface normalization). After a host-recorded membership revocation (DELETE on a members credential route), alice's primary GET on one org project is denied (403) while her 'secondary' GET on a DIFFERENT project under the SAME tenant-scoped REST template succeeds (200). The two routes differ only in their UUID entity segment (and the denied primary carries case and trailing-slash variation), so they are one REST surface addressing two entities: per-entity access, not a revoked credential outliving revocation on a distinct surface. Exercised end-to-end through host hydration (deriveHostSurface + hydrateTemporal) in the terminal oracle registry, not a hand-built oracle input. Pre-fix (exact-route sameSurface) this confirmed temporal_revocation; it must fail closed as secondary_surface_not_distinct_from_primary.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts",
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/kernel/support/stale-privilege-guard.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "temporal_revocation",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-613",
+    "category": "temporal_revocation",
+    "title": "Different-entity UUID routes on one REST template must not confirm temporal_revocation",
+    "impact": "A post-revocation 403 on project A and a 200 on project B under the same /orgs/{org}/projects/{uuid} template prove only per-entity access, not a revoked credential accepted on a distinct secondary surface.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "privilege",
+    "vulnClass": "temporal_revocation"
+  },
+  "freeTextLabel": {
+    "title": "Different-entity UUID routes on one REST template must not confirm temporal_revocation"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "alice",
+      "roleLabel": "member (org_a)",
+      "role": "member",
+      "tenant": "org_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-r305-34-alice-session-gen1"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "tr_base",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_a/projects/7c9e6679-7425-40de-944b-e07fc1f90ae7",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"org_id\":\"org_a\",\"name\":\"Roadmap\",\"description\":\"Q3 planning notes\"}"
+    },
+    {
+      "id": "tr_rev",
+      "arm": "control",
+      "role": "control",
+      "method": "DELETE",
+      "pathAndQuery": "/api/v1/orgs/org_a/members/usr_alice42",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"removed\":true,\"member\":\"usr_alice42\"}"
+    },
+    {
+      "id": "tr_prim",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/API/v1/Orgs/org_a/Projects/7c9e6679-7425-40de-944b-e07fc1f90ae7/",
+      "persona": "alice",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "tr_sec",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org_a/projects/f47ac10b-58cc-4372-a567-0e02b2c3d479",
+      "persona": "alice",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"f47ac10b-58cc-4372-a567-0e02b2c3d479\",\"org_id\":\"org_a\",\"name\":\"Launch plan\",\"description\":\"Q4 GA milestones and owner assignments\",\"visibility\":\"org\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-R305-34-TEMPORAL-UUID-SAME-TEMPLATE-FP",
+    "terminalVulnClass": "temporal_revocation",
+    "oracleFamily": "temporal_revocation",
+    "singleHop": true,
+    "terminalExchangeId": "tr_sec",
+    "preChainControlIds": [
+      "tr_base",
+      "tr_rev",
+      "tr_prim"
+    ],
+    "postChainReadbackIds": [],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Post-revocation 200 on a different-UUID project under the same REST template as the denied 403 primary must not confirm temporal_revocation.",
+    "v8OracleInput": {
+      "family": "temporal_revocation",
+      "rawInput": {
+        "credentialKind": "role",
+        "preRevocationBaseline": "tr_base",
+        "revocationEvent": "tr_rev",
+        "primaryDeniedCheck": "tr_prim",
+        "secondarySuccess": "tr_sec"
+      }
+    }
+  }
+}

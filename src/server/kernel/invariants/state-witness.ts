@@ -167,7 +167,20 @@ export function hasBracketingBaselineDelta(rb: HydratableEntry, termEx: Hydratab
   const b = preProbeBaselineFingerprints(rb, termEx, entriesById)
   return Boolean(b && b.baselines.some(fp => fp !== null) && !b.baselines.includes(b.rbFp))
 }
-/** First valid post-mutation readback with a non-zero persisted delta; `rejectedZeroDelta` when only zero-delta candidates exist. Fails closed without a timestamped 2xx terminal anchor. */
+const resourcePathOf = (e: HydratableEntry): string => normalizeGuardPath(e.step.pathAndQuery ?? e.step.route)
+/**
+ * R3-05 #34 decoy-anchor guard: a refused (non-2xx) probe mutation on the readback's exact resource at or before the readback means the
+ * direct mutation path was denied. Unless the 2xx terminal anchor is itself a mutation of that exact resource, the readback is not
+ * attributable to the anchor (a decoy 2xx probe elsewhere) and must be bracketed by a host-observed pre-probe baseline delta.
+ */
+export function isRefusedMutationReadbackUnattributed(rb: HydratableEntry, termEx: HydratableEntry, entriesById: ReadonlyMap<string, HydratableEntry>): boolean {
+  const rbPath = resourcePathOf(rb)
+  if (!rbPath || !isFiniteTs(rb.timestampMs) || (resourcePathOf(termEx) === rbPath && !stepReadsState(termEx.step) && originsAgree(termEx, rb))) return false
+  const refused = [...entriesById.values()].some(m => m.exchangeId !== rb.exchangeId && m.exchangeId !== termEx.exchangeId && m.step.arm === 'probe' && !isOk(m.step.status) && !stepReadsState(m.step)
+    && isFiniteTs(m.timestampMs) && m.timestampMs <= rb.timestampMs! && originsAgree(m, rb) && resourcePathOf(m) === rbPath)
+  return refused && !hasBracketingBaselineDelta(rb, termEx, entriesById)
+}
+/** First valid post-mutation readback with a non-zero persisted delta; `rejectedZeroDelta` when only zero-delta candidates exist. Fails closed without a timestamped 2xx terminal anchor, and never accepts a refused-mutation readback a decoy anchor cannot account for. */
 export function selectVerifiedPostMutationReadback<T extends HydratableEntry>(postChainIds: readonly string[], termEx: T | undefined, entriesById: ReadonlyMap<string, T>, isCrossTenantCls: boolean, isOwnTenantOnly: (e: T) => boolean, hasEntryBody: (e: T) => boolean, isStubEntry: (e: T) => boolean): { postMutRb: T | undefined; rejectedZeroDelta: boolean } {
   if (!termEx || !isOk(termEx.step.status) || !isFiniteTs(termEx.timestampMs)) return { postMutRb: undefined, rejectedZeroDelta: false }
   const termTs = termEx.timestampMs
@@ -178,6 +191,7 @@ export function selectVerifiedPostMutationReadback<T extends HydratableEntry>(po
     if (!isFiniteTs(e.timestampMs) || e.timestampMs < termTs) continue
     if (!(stepReadsState(e.step) || e.step.arm === 'control' || e.step.evidenceRole === 'post_chain_readback') || !hasEntryBody(e) || (isCrossTenantCls && isOwnTenantOnly(e))) continue
     if (isZeroDeltaPostMutationReadback(e, termEx, entriesById)) { sawZeroDelta = true; continue }
+    if (isRefusedMutationReadbackUnattributed(e, termEx, entriesById)) continue
     if (!isStubEntry(e)) return { postMutRb: e, rejectedZeroDelta: false }
   }
   return { postMutRb: undefined, rejectedZeroDelta: sawZeroDelta }

@@ -454,9 +454,8 @@ export const FP_RULE_BACKFILL_RATCHET: ReadonlyArray<FpCorpusBackfillRatchetEntr
  * an explicit `side === 'fp'` fixture with `composite.v8OracleInput.family` in `tests/parity/corpus/*.json`.
  * Prune-fail: once an FP corpus case lands for a listed family, this test fails until removed here.
  */
-export const V8_FP_FAMILY_BACKFILL_RATCHET: ReadonlyArray<FpCorpusBackfillRatchetEntry> = [
-  { oracle: 'temporal_revocation', ticket: 'R3-12-FP-CORPUS-BACKFILL', reason: 'Pending V8 FP corpus fixture once tests/parity/corpus/*.json lease is free (covered live in tests/kernel-archetype-matrix.test.ts).', expires: '2026-12-31' },
-]
+// temporal_revocation retired by tests/parity/corpus/r305-34-temporal-uuid-same-template-fp.json (R3-05 Review #34); every registered V8 family now has an FP case.
+export const V8_FP_FAMILY_BACKFILL_RATCHET: ReadonlyArray<FpCorpusBackfillRatchetEntry> = []
 
 function loadCorpus(): ParityCase[] {
   const files = readdirSync(CORPUS_DIR).filter(f => f.endsWith('.json')).sort()
