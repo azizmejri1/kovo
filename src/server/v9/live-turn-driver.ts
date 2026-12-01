@@ -11,6 +11,7 @@ import { redact, type NamedSecret } from '../redact.ts'
 import { recordProfileFailure, recordProfileSuccess, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, providerPool } from '../runtime/llm/provider.ts'
 import type { Run, Store } from '../store.ts'
+import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV, createCassettePlayer, createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
 import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
 import { ProviderCircuitBreakerRouter, type ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
@@ -244,8 +245,28 @@ async function runCandidateAttempt(
   }
 }
 
+function resolveCassetteOrigins(deps: V9TurnDriverDeps): string[] {
+  const out: string[] = []
+  const add = (raw: string): void => {
+    try { const o = new URL(raw).origin.toLowerCase(); if (!out.includes(o)) out.push(o) } catch { /* ignore */ }
+  }
+  try {
+    const project = (deps.storage as { project?: (id: string) => { seeds?: readonly string[] } | undefined }).project?.(deps.run.projectId)
+    for (const seed of project?.seeds ?? []) add(seed)
+  } catch { /* minimal mock store */ }
+  const approved = new Set(deps.run.approved ?? [])
+  const cands = (deps.run.candidates ?? []).filter(c => approved.size === 0 || approved.has(c.id))
+  for (const origin of cands.map(c => c.origin).sort()) add(origin)
+  return out
+}
+
 /** Build the resilient Option 7 turn driver with circuit-breaker failover and bounded turn timeouts. */
 export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
+  const playbackPath = process.env[CASSETTE_PLAYBACK_ENV]?.trim() || ''
+  const recordPath = !playbackPath ? (process.env[CASSETTE_RECORD_ENV]?.trim() || '') : ''
+  const cassetteOrigins = (playbackPath || recordPath) ? resolveCassetteOrigins(deps) : []
+  const player = playbackPath ? createCassettePlayer(playbackPath, cassetteOrigins) : null
+  const recorder = recordPath ? createCassetteRecorder(recordPath, { knownOrigins: cassetteOrigins, secrets: deps.secrets }) : null
   const circuitRouter = new ProviderCircuitBreakerRouter()
   const maxGlobalTurns = computeV9MaxGlobalTurns(deps.maxDurationMs ?? Math.max(0, deps.deadlineMs - Date.now()))
   let logicalTurns = 0
@@ -258,6 +279,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
     if (deps.checkRunLimit() !== null) return []
     if (logicalTurns >= maxGlobalTurns) { deps.metrics.terminationReason = 'budget_exhausted'; return [] }
     logicalTurns += 1
+    if (player) return player.nextTurn(req)
     const sessionKey = `kovo:${deps.run.id}:v9:${req.asset.assetId}`
     const { ordered } = circuitRouter.orderCandidates(deps.pool, { sessionId: sessionKey })
     const plan = ordered.length === 1 ? [ordered[0]!, ordered[0]!] : ordered
@@ -272,6 +294,7 @@ export function createV9TurnDriver(deps: V9TurnDriverDeps): Option7TurnDriver {
       if (outcome.terminated) return []
       if (outcome.ok && outcome.actions) {
         circuitRouter.recordSuccess(candidate.id, sessionKey)
+        if (recorder) { try { recorder.recordTurn(req, outcome.actions, 'stop') } catch { /* never disrupt live turns */ } }
         return outcome.actions
       }
       const kind = outcome.failureKind ?? 'other'
