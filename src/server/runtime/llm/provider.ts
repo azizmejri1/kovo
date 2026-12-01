@@ -43,6 +43,7 @@ import {
   type FailureStatusRule,
 } from './failure-policy.ts'
 import { ModelPool } from './model-pool.ts'
+import { ProviderCircuitBreakerRouter } from '../../v9/provider-circuit-breaker.ts'
 import {
   recordProviderUsageTelemetry,
   type ProviderUsageTelemetryInput,
@@ -760,6 +761,8 @@ export type ProviderOptions = {
   signal?: AbortSignal
   /** Optional session identifier propagated to prompt_cache_key and session-affinity headers. */
   sessionId?: string
+  circuitBreaker?: ProviderCircuitBreakerRouter // V9-A5: shared sticky-session circuit-breaker router (`providerPool` default: one per pool).
+  investigatorId?: string // V9-A5: persistent investigator affinity key (preferred over `sessionId` for sticky circuit routing).
   record?: CallRecorder
   secrets?: SecretSource
   maxCalls?: number
@@ -1847,13 +1850,10 @@ function recordPoolAttemptFailureHelper(
   if (attemptState) attemptState.recorded = true
 }
 
-function reportPoolCandidateFailureHelper(
-  candidate: ResolvedModelProfile,
-  typed: ProviderFailureError,
-  pool: ModelPool,
-  onProfileFailure?: ProviderOptions['onProfileFailure'],
-): void {
+function reportPoolCandidateFailureHelper(candidate: ResolvedModelProfile, typed: ProviderFailureError, pool: ModelPool,
+  onProfileFailure: ProviderOptions['onProfileFailure'], circuitRouter: ProviderCircuitBreakerRouter, session: string | null): void {
   const { recordedAt: nowMs, cooldownUntilMs } = pool.noteFailure(candidate.id, typed)
+  circuitRouter.recordFailure(candidate.id, { kind: typed.kind, status: typed.status, retryAfterMs: typed.retryAfterMs, hard: typed.hard }, session)
   noteLatestProviderFailureForProfile(candidate.id, {
     kind: typed.kind,
     hard: typed.hard,
@@ -1880,6 +1880,7 @@ export function providerPool(
   if (!profiles.length) throw new Error('No enabled workspace model profiles are configured.')
   // W1-C: `ModelPool` owns ordering, sticky affinity, anti-bounce cooldown overrides, and retry planning.
   const pool = new ModelPool(profiles, { roleAffinity: options.roleAffinity })
+  const circuitRouter = options.circuitBreaker ?? new ProviderCircuitBreakerRouter() // V9-A5: sticky-session circuit breaker over `ModelPool` ordering.
   const primary = pool.primary()
   const callCounter = { count: 0, maxCalls: options.maxCalls ?? defaultMaxCalls }
   const poolKeySecrets: readonly NamedSecret[] = profiles.map(p => ({ value: p.key, placeholder: '[redacted]' }))
@@ -1897,12 +1898,11 @@ export function providerPool(
   const tokenEstimator = createTranscriptTokenEstimator()
   const emitTelemetry = createTelemetryEmitter(poolOptions)
   const retryBaseMs = options.transportRetryBaseMs !== undefined && Number.isFinite(options.transportRetryBaseMs)
-    ? Math.max(0, Math.floor(options.transportRetryBaseMs))
-    : defaultTransportRetryBaseMs
-  const recordPoolAttemptFailure = (candidate: ResolvedModelProfile, attemptState: { recorded: boolean } | undefined, willRetryOrFailover: boolean) =>
-    recordPoolAttemptFailureHelper(emitTelemetry, candidate, attemptState, willRetryOrFailover)
-  const reportPoolCandidateFailure = (candidate: ResolvedModelProfile, typed: ProviderFailureError) =>
-    reportPoolCandidateFailureHelper(candidate, typed, pool, options.onProfileFailure)
+    ? Math.max(0, Math.floor(options.transportRetryBaseMs)) : defaultTransportRetryBaseMs
+  const recordPoolAttemptFailure = (candidate: ResolvedModelProfile, attemptState: { recorded: boolean } | undefined, willRetryOrFailover: boolean) => recordPoolAttemptFailureHelper(emitTelemetry, candidate, attemptState, willRetryOrFailover)
+  const reportPoolCandidateFailure = (candidate: ResolvedModelProfile, typed: ProviderFailureError, session: string | null) =>
+    reportPoolCandidateFailureHelper(candidate, typed, pool, options.onProfileFailure, circuitRouter, session)
+  const noteCandidateSuccess = (candidateId: string, session: string | null, burstCooldownUntilMs?: number) => { pool.noteSuccess(candidateId, burstCooldownUntilMs); circuitRouter.recordSuccess(candidateId, session) }
 
   type PoolCallBox = { thrown?: unknown; lastFailure?: ProviderFailureError }
   const pendingCallBoxes: PoolCallBox[] = []
@@ -1912,7 +1912,7 @@ export function providerPool(
     return (_selected, transcript, sOpts) => {
       const callBox = takeCallBox()
       const estimatedTokens = tokenEstimator.estimate(transcript)
-      const ordered = pool.candidates(estimatedTokens)
+      const { ordered, sessionKey: circuitSession } = circuitRouter.orderCandidates(pool.candidates(estimatedTokens), { sessionId: sOpts?.sessionId ?? options.sessionId, investigatorId: options.investigatorId })
 
       // Execute failover strictly inside the safe window (before yielding the first non-error event).
       const iter = (async function* () {
@@ -1972,7 +1972,7 @@ export function providerPool(
                   const msg = String((event as { error?: { errorMessage?: string } }).error?.errorMessage ?? 'Model error')
                   const typed = resolveTypedFailure(msg, false)
                   if (typed && pool.canFailover(typed)) {
-                    reportPoolCandidateFailure(candidate, typed)
+                    reportPoolCandidateFailure(candidate, typed, circuitSession)
                     lastError = typed
                     if (callBox) callBox.lastFailure = typed
                     failedOver = true
@@ -1996,7 +1996,7 @@ export function providerPool(
               if (!emitted && res.stopReason === 'error') {
                 const typed = resolveTypedFailure(res.errorMessage ?? 'Model error', false)
                 if (typed && pool.canFailover(typed)) {
-                  reportPoolCandidateFailure(candidate, typed)
+                  reportPoolCandidateFailure(candidate, typed, circuitSession)
                   lastError = typed
                   if (callBox) callBox.lastFailure = typed
                   const waitMs = planRetryMs(typed, idx, attempt)
@@ -2011,9 +2011,9 @@ export function providerPool(
                 if (midTyped && callBox) callBox.lastFailure = midTyped
                 recordPoolAttemptFailure(candidate, attemptTelemetryState, false)
               } else if (attemptBurstCooldownState.cooldown) {
-                pool.noteSuccess(candidate.id, notifyProactiveBurstCooldown(candidate.id, 200, attemptBurstCooldownState.cooldown, options.onProfileFailure))
+                noteCandidateSuccess(candidate.id, circuitSession, notifyProactiveBurstCooldown(candidate.id, 200, attemptBurstCooldownState.cooldown, options.onProfileFailure))
               } else {
-                pool.noteSuccess(candidate.id) // E2-A: closes the candidate pool-locally and pins the now-warm profile.
+                noteCandidateSuccess(candidate.id, circuitSession) // E2-A: closes the candidate pool-locally and pins the now-warm profile.
                 options.onProfileSuccess?.(candidate.id)
               }
               return res
@@ -2031,7 +2031,7 @@ export function providerPool(
                 if (callBox) { callBox.thrown = finalErr; if (typed) callBox.lastFailure = typed }
                 throw finalErr
               }
-              reportPoolCandidateFailure(candidate, typed)
+              reportPoolCandidateFailure(candidate, typed, circuitSession)
               lastError = typed
               if (callBox) callBox.lastFailure = typed
               const waitMs = planRetryMs(typed, idx, attempt)
