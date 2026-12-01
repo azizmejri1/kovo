@@ -1,0 +1,140 @@
+/**
+ * V9-B public barrel + production cutover hook for the Option 7 v9 engine.
+ *
+ * `runOption7V9Engine` is the full engine entry point (tests, harness runners, and any caller
+ * with an injected turn driver / transport / verifier). `shouldUseV9Option7Engine` is the
+ * fail-closed `KOVO_V9_ENGINE === '1'` env gate, and `maybeRunV9Option7Engine` is the thin
+ * execution adapter used by `src/server/execution.ts`: when the flag is OFF (or the run has no
+ * v9 driver/transport/verifier configured yet) it emits a structured deferred/telemetry event
+ * and returns `null` so the v8 threat-model path continues byte-for-byte. All seam types are
+ * structural — no orchestration-layer imports (layer map: `orchestration` may import `v9`,
+ * never the reverse).
+ */
+import { shouldUseV9Option7Engine } from './option7-coordinator.ts'
+import { runOption7V9Engine } from './option7-coordinator.ts'
+import type {
+  EngineHttpRequest, EngineHttpResponse,
+  InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport,
+  Option7ModelClient, Option7RunResult, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7Verifier, Option7VerifyVerdict,
+} from './option7-coordinator.ts'
+
+export { runOption7V9Engine, shouldUseV9Option7Engine }
+export type {
+  EngineHttpRequest, EngineHttpResponse,
+  InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport,
+  Option7ModelClient, Option7RunResult, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
+  Option7Verifier, Option7VerifyVerdict,
+}
+export { triageCrownJewelAssets } from './asset-triage.ts'
+export type { AssetTriageInput, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
+export { EvidenceBus } from './evidence-bus.ts'
+export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'
+export { ContextForkManager, hashContextPrefix } from './context-fork.ts'
+export type { ContextMessage, ContextMessageRole, ForkBranch, ForkBranchResult } from './context-fork.ts'
+
+/** Minimal structural run reference satisfied by the orchestration layer's `Run` rows. */
+export interface V9Option7RunRef {
+  readonly id: string
+}
+
+/** Structural storage seam satisfied by the existing `Store` (no orchestration imports). */
+export interface V9Option7StorageSeam {
+  event(runId: string | null, kind: string, message: string, detail?: Record<string, unknown>): unknown
+  listEndpoints(runId: string, filter?: { limit?: number }): ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>
+  run(runId: string): { id: string; approvedPersonaIds: readonly string[] }
+}
+
+/** Structural execution seam satisfied by `Execution` plus optional v9 execution callbacks. */
+export interface V9Option7ExecutionSeam {
+  readonly storage: V9Option7StorageSeam
+  readonly v9TurnDriver?: Option7TurnDriver | null
+  readonly v9Transport?: Option7HttpTransport | null
+  readonly v9Verifier?: Option7Verifier | null
+  readonly v9RepoDir?: string | null
+}
+
+function routesFromEndpoints(
+  endpoints: ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>,
+): Option7EngineDeps['routes'] {
+  return endpoints.map(endpoint => ({
+    routeKey: `${endpoint.origin.toLowerCase()} ${endpoint.method.toUpperCase()} ${endpoint.pathTemplate}`,
+    origin: endpoint.origin,
+    method: endpoint.method,
+    pathTemplate: endpoint.pathTemplate,
+    authSchemes: [],
+    isMutation: ['POST', 'PUT', 'PATCH', 'DELETE'].includes(endpoint.method.toUpperCase()),
+    isAuthInfra: false,
+    authoritative: true,
+  }))
+}
+
+function principalsFromApproved(approved: readonly string[]): Option7EngineDeps['principals'] {
+  return approved.map(id => ({
+    id, tenantId: 'unresolved', role: 'unknown', privilegeTier: 'low' as const,
+    authState: 'active' as const, multiTenant: false,
+  }))
+}
+
+/**
+ * Production cutover hook. Returns `null` (v8 threat modeling continues unchanged) unless the
+ * `KOVO_V9_ENGINE=1` flag is armed AND this Execution provides the v9 execution callbacks; in
+ * that case it launches the full Option 7 engine and resolves `true`.
+ */
+export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef): Promise<boolean> | null {
+  if (!shouldUseV9Option7Engine()) return null
+  const hasFullCallbacks = seam.v9TurnDriver !== undefined && seam.v9TurnDriver !== null
+    && seam.v9Transport !== undefined && seam.v9Transport !== null
+    && seam.v9Verifier !== undefined && seam.v9Verifier !== null
+  if (!hasFullCallbacks) {
+    try {
+      const endpoints = seam.storage.listEndpoints(runRef.id, { limit: 200 })
+      const current = seam.storage.run(runRef.id)
+      seam.storage.event(
+        runRef.id,
+        'v9.option7.deferred',
+        `Option 7 v9 engine armed for this run (${endpoints.length} seeded route(s), ${(current.approvedPersonaIds ?? []).length} approved persona(s)) but no v9 turn driver/transport/verifier is configured; continuing on the v8 path.`,
+        { seededRoutes: endpoints.length, approvedPersonas: (current.approvedPersonaIds ?? []).length },
+      )
+    } catch (err) {
+      seam.storage.event(
+        runRef.id,
+        'v9.option7.hook_error',
+        `Option 7 v9 cutover hook failed to inventory the run: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    return null
+  }
+  const execution = runOption7V9Engine({
+    runId: runRef.id,
+    routes: routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 })),
+    principals: principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
+    transport: seam.v9Transport!,
+    verifier: seam.v9Verifier!,
+    turnDriver: seam.v9TurnDriver!,
+    ...(seam.v9RepoDir !== undefined && seam.v9RepoDir !== null ? { repoDir: seam.v9RepoDir } : {}),
+  })
+  return execution
+    .then(result => {
+      seam.storage.event(
+        runRef.id,
+        'v9.option7.completed',
+        `Option 7 v9 engine completed: ${result.confirmedFindings.length} confirmed finding(s) across ${result.assets.length} crown-jewel asset(s).`,
+        {
+          forksCreated: result.forksCreated, prefixCachePreservedCount: result.prefixCachePreservedCount,
+          negativeCacheHits: result.negativeCacheHits, capabilityUnlocks: result.capabilityUnlocks,
+          raceBurstsExecuted: result.raceBurstsExecuted, autoCompiledDrafts: result.autoCompiledDrafts,
+          confirmedFindings: result.confirmedFindings.length, policyDenials: result.policyDenials,
+        },
+      )
+      return true
+    })
+    .catch((err: unknown) => {
+      seam.storage.event(
+        runRef.id,
+        'v9.option7.failed',
+        `Option 7 v9 engine failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return false
+    })
+}
