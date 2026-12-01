@@ -1959,7 +1959,7 @@ export function buildWorkerTools(
     }
     tools.push(defineTool({
       name: 'request_http',
-      description: 'Send a scoped HTTP request through Kovo’s RequestBroker. Responses are redacted and auto-staged into /evidence/exchanges/<id>.json.',
+      description: 'Send a scoped HTTP request through Kovo’s RequestBroker. Responses are redacted and auto-staged into /evidence/exchanges/<id>.json. A 404 may carry `originHint` naming the discovered origin / path casing that serves the route; retry there.',
       parameters: httpRequestSchema,
       replay: 'unsafe',
       outputLimits,

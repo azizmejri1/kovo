@@ -27,6 +27,7 @@ import {
   type StructuredChainHopInput,
   type StructuredMultiHopStepFields,
 } from './greybox-coverage.ts'
+import { summarizeGreyBoxArchetypes } from './greybox-fanout-archetypes.ts'
 
 export {
   formatCanonicalChainHops,
@@ -48,7 +49,7 @@ const COMPOSITE_REPAIR_REASONS = new Set(['terminal_impact_unproven', 'derived_c
 const COMPOSITE_REPAIR_HINT =
   'Repair: probe missing hops cheaply with request_http / request_http_batch first, then switch from standalone prove_access_boundary to ctx.chain(...).prove() / ctx.prove_composite(...) (Mode A fresh_clean_replay), binding a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, sealing derived tokens/handles via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and proving unauthorized terminal impact in ONE cohesive script.'
 const GREYBOX_WORKER_BINDING_GUIDANCE =
-  'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/query/index/listing/filter probes use attacker-side single-tenant low-priv personas of the primary tenant (never multi-tenant/dual-member or secondary/peer-tenant personas unless the step explicitly targets a cross-tenant resource), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately.'
+  'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/query/index/listing/filter probes use attacker-side single-tenant low-priv personas of the primary tenant (never multi-tenant/dual-member or secondary/peer-tenant personas unless the step explicitly targets a cross-tenant resource), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately; (f) send every request to the exact origin its route was discovered on with the credential kind of its declared auth scheme (auth=...), and on a 404 carrying originHint retry the hinted origin / path casing instead of guessing.'
 
 /** Forward full structured persona metadata (`privilege`, `tenantRef`, `configIndex`) from a run grant. */
 export function structuredPersonasFromGrant(grant: {
@@ -122,9 +123,9 @@ export function buildGreyBoxThreatModelContext(input: {
   const byOrigin = new Map<string, string[]>()
   const countsByOrigin = new Map<string, { total: number; reads: number; writes: number }>()
   for (const op of ops) {
-    const meta = [op.authRequirement ? `auth=${op.authRequirement}` : '', op.params?.length ? `params=[${op.params.join(',')}]` : '', op.bodyKeys?.length ? `body=[${op.bodyKeys.join(',')}]` : ''].filter(Boolean).join(' ')
+    const meta = [op.authScheme ?? op.authRequirement ? `auth=${op.authScheme ?? op.authRequirement}` : '', op.eventStream ? 'stream=text/event-stream' : '', op.params?.length ? `params=[${op.params.join(',')}]` : '', op.bodyKeys?.length ? `body=[${op.bodyKeys.join(',')}]` : ''].filter(Boolean).join(' ')
     const opTarget = op.operationName ? `${op.pathTemplate}#${op.operationName}` : op.pathTemplate
-    const list = byOrigin.get(op.origin) ?? []; list.push(`${op.method} ${opTarget}${meta ? ` (${meta})` : ''}`); byOrigin.set(op.origin, list)
+    const list = byOrigin.get(op.origin) ?? []; list.push(`${originCount > 1 ? `${op.origin} ` : ''}${op.method} ${opTarget}${meta ? ` (${meta})` : ''}`); byOrigin.set(op.origin, list)
     const stat = countsByOrigin.get(op.origin) ?? { total: 0, reads: 0, writes: 0 }
     stat.total += 1; if (MUTATING_HTTP_METHODS.has(op.method)) stat.writes += 1; else stat.reads += 1; countsByOrigin.set(op.origin, stat)
   }
@@ -182,6 +183,7 @@ export function buildGreyBoxThreatModelContext(input: {
       'Grey-box multi-hop synthesis (no mounted source): synthesize 3-6 end-to-end 2-5 hop initialSteps with stepKind="multi_hop_chain", ordered chainHops=[{hop,origin,method,endpoint,role}], and terminalVulnClass. Connect discovery/leak/mint/webhook/stream/search/cache/export producers across ANY approved origins to privileged/cross-tenant/export/admin/mutating terminals (do NOT emit fixed 2-hop same-prefix pairs ending on intermediate stubs).',
       ...personaGuidanceParts,
       coverage.directive,
+      summarizeGreyBoxArchetypes(ops),
       dossierDirective,
       GREYBOX_WORKER_BINDING_GUIDANCE,
       'Workers should probe cheaply with request_http / request_http_batch first and call kovo_verify ONLY once they have a complete end-to-end chain verified in ONE cohesive ctx.chain(...).prove() / ctx.prove_composite script.',

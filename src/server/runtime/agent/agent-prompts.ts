@@ -28,6 +28,7 @@ import type {
 import { universalParamLocations } from "../../../replay-spec.ts"
 import type { CsrfBind, DeclarativeReplaySpec, UniversalParamLocation } from "../../../replay-spec.ts"
 import type { BrokerAuthMutation } from "../../boundary/transport/request-admission.ts"
+import { boundSurfacePath } from "../../boundary/transport/route-binding.ts"
 import { boardGuardrailInstructions } from "../../board-tools.ts"
 import type { BoardPostArgs, BoardReadArgs } from "../../board-tools.ts"
 import type { BrokerMultipartPart, PublicObservation } from "../../boundary/transport/broker.ts"
@@ -1510,6 +1511,7 @@ export interface AlreadyConfirmedRef {
 export interface UnconfirmedSurfaceRef {
   method?: string | null
   path: string
+  /** Full origin + discovered auth scheme the route is bound to (rendered as `METHOD https://host:port/path [auth=...]`). */ origin?: string | null; authScheme?: string | null
   reason?: string | null
   category?: string | null
 }
@@ -1653,7 +1655,7 @@ export function buildAgenticPromptContext(input: AgenticPromptContextInput = {})
   const unconfirmedHardSurface = (input.unconfirmedHardSurface ?? [])
     .map(ref => ({
       ...(ref.method ? { method: cleanPromptValue(ref.method, 10).toUpperCase() } : {}),
-      path: cleanPromptValue(ref.path, 160),
+      path: cleanPromptValue(boundSurfacePath(ref), 220),
       ...(ref.category ? { category: cleanPromptValue(ref.category, 48) } : {}),
       ...(ref.reason ? { reason: cleanPromptValue(ref.reason, 160) } : {}),
     }))
@@ -1893,7 +1895,7 @@ export function chainPlannerPrompt(input: {
     surfacedEndpoint: string | null
     surfacedPersona: string | null
   }[]
-  uncoveredEndpoints?: readonly { id: string; origin: string; method: string; pathTemplate: string; riskScore: number; coveragePct: number; testedClasses: readonly string[] }[]
+  uncoveredEndpoints?: readonly { id: string; origin: string; method: string; pathTemplate: string; authRequirement?: string | null; authScheme?: string | null; riskScore: number; coveragePct: number; testedClasses: readonly string[] }[]
   dynamicStepBudget?: number
   operatorHints?: readonly string[]
   budgetRemaining?: { usd: number; requests: number | 'unlimited' }
@@ -1927,7 +1929,7 @@ export function chainPlannerPrompt(input: {
     .sort((a, b) => (b.riskScore - a.riskScore) || (a.pathTemplate < b.pathTemplate ? -1 : a.pathTemplate > b.pathTemplate ? 1 : 0))
     .slice(0, 8)
     .map(endpoint => ({
-      method: endpoint.method,
+      method: endpoint.method, ...(input.approvedOrigins.length > 1 ? { origin: endpoint.origin, authScheme: endpoint.authScheme ?? endpoint.authRequirement ?? null } : {}),
       path: endpoint.pathTemplate,
       ...(endpoint.testedClasses.length ? {} : { category: 'untested' }),
       reason: `risk ${endpoint.riskScore}; coverage ${endpoint.coveragePct}%`,

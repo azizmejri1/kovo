@@ -44,7 +44,7 @@ import {
   sanitizeCheckpointHandleRef, sanitizeCheckpointText, type AddCapabilityInput, type CapabilityKind, type CapabilitySurface,
   type CausalEdge, type HopCheckpointBrief, type HopProofDraft, type HopWorkflowNotebook,
   // R2 proof-carrying rotation handoff: parent-context resolution, repair budget & prompt context.
-  collectParentHopCheckpointBriefs, isActiveProofDraft, parseDeclaredHopsFromText, parseHopCheckpointBriefJson,
+  collectParentHopCheckpointBriefs, isActiveProofDraft, isSearchDiscoveryContinuation, parseDeclaredHopsFromText, parseHopCheckpointBriefJson,
   renderHopContinuationRepairContext, resolveContinuationParentContext, resolveHopContinuationBudget,
 } from '../../capability-ledger.ts'
 import { extractCoverageEvidenceMetadata, normalizeOriginForCoverage } from '../../coverage-category.ts'
@@ -4429,11 +4429,11 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
           if (refs.length >= limit) break
           if (isRouteConfirmed({ method: ep.method, path: ep.pathTemplate }, confirmedSets, { matchAnyMethod: true })) continue
           if (ep.riskScore < 60) continue
-          const key = `${ep.method} ${ep.pathTemplate}`
+          const key = `${ep.origin} ${ep.method} ${ep.pathTemplate}`
           if (seen.has(key)) continue
           seen.add(key)
           refs.push({
-            method: ep.method,
+            method: ep.method, origin: ep.origin, ...(ep.authRequirement ? { authScheme: ep.authRequirement } : {}),
             path: ep.pathTemplate,
             category: ep.testedClasses?.[0] ?? null,
             reason: `risk ${ep.riskScore}, coverage ${ep.coveragePct ?? 0}%`,
@@ -5863,7 +5863,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     const continuationTitle = `${baseTitle} [continuation #${nextDepth}]`
     const detailParts = [
       HOP_CONTINUATION_DIRECTIVE,
-      renderHopContinuationRepairContext(parentCtx),
+      renderHopContinuationRepairContext(parentCtx, 640, { stripPersonaBindings: isSearchDiscoveryContinuation(step.title, step.hypothesis, nextEndpoint) }),
       partialClean ? `Partial progress: ${partialClean}.` : '',
       allSealedHandles.length ? `Sealed handles: ${allSealedHandles.join(', ')}.` : '',
       observedEndpoints.length ? `Observed endpoints: ${observedEndpoints.join('; ')}.` : '',

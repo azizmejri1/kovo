@@ -3,12 +3,17 @@
  * snapshots and Round-0 LLM threat modeling (names/keys only — zero raw values, bodies, or secrets).
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
+import { normalizeAuthScheme, resolveDeclaredAuthScheme } from '../../boundary/transport/route-binding.ts'
 
 export interface WorldGraphDeclaredOperation {
   origin: string
   method: string
   pathTemplate: string
   authRequirement?: string
+  /** Canonical auth scheme (`bearer`/`apiKey`/`cookie`/`oauth2`/`service`/...) resolved from declared security schemes when it differs from `authRequirement`. */
+  authScheme?: string
+  /** Declared `text/event-stream` response (SSE / event-stream route). */
+  eventStream?: true
   params?: string[]
   bodyKeys?: string[]
   /** Declared operation name (GraphQL / multi-operation endpoints: `#fragment`, `x-operations`, or `operationId`). */
@@ -31,6 +36,8 @@ export interface WorldGraphEndpointSeed {
   origin: string
   method: string
   pathTemplate: string
+  /** Discovery-observed auth requirement (endpoint `auth_requirement` column), normalized into `authScheme`. */
+  authRequirement?: string | null
 }
 
 export interface WorldGraphEndpointParamSeed {
@@ -148,6 +155,14 @@ function extractSchemaPropertyKeys(root: Record<string, unknown>, schema: unknow
     }
   }
   return keys
+}
+
+/** True when any declared response (or `produces`) advertises `text/event-stream`. */
+function declaresEventStream(op: Record<string, unknown>): boolean {
+  if (Array.isArray(op.produces) && op.produces.some(t => typeof t === 'string' && /text\/event-stream/i.test(t))) return true
+  const responses = asRecord(op.responses)
+  if (!responses) return false
+  return Object.values(responses).some(r => Object.keys(asRecord(asRecord(r)?.content) ?? {}).some(t => /text\/event-stream/i.test(t)))
 }
 
 function extractAuthRequirement(opSecurity: unknown, rootSecurity: unknown): string | undefined {
@@ -337,6 +352,7 @@ function parseSpecOperations(
       const op = asRecord(rawOp)
       if (!op) continue
       const authRequirement = extractAuthRequirement(op.security, root.security)
+      const authScheme = resolveDeclaredAuthScheme(authRequirement, asRecord(asRecord(root.components)?.securitySchemes) ?? asRecord(root.securityDefinitions))
       const params = extractParamNames(root, pathItem.parameters, op.parameters)
       const bodyKeys = extractOperationBodyKeys(root, op)
       const base: ParsedDeclaredOperation = {
@@ -344,6 +360,8 @@ function parseSpecOperations(
         method,
         pathTemplate,
         ...(authRequirement ? { authRequirement } : {}),
+        ...(authScheme && authScheme !== authRequirement ? { authScheme } : {}),
+        ...(declaresEventStream(op) ? { eventStream: true as const } : {}),
         ...(params.length ? { params } : {}),
         ...(bodyKeys.length ? { bodyKeys } : {}),
       }
@@ -519,6 +537,8 @@ export function extractDeclaredOperations(input: {
         method,
         pathTemplate,
         ...(op.authRequirement ? { authRequirement: op.authRequirement } : {}),
+        ...(op.authScheme ? { authScheme: op.authScheme } : {}),
+        ...(op.eventStream ? { eventStream: true as const } : {}),
         ...(op.params?.length ? { params: [...new Set(op.params)].slice(0, MAX_PARAMS_PER_OP) } : {}),
         ...(op.bodyKeys?.length ? { bodyKeys: [...new Set(op.bodyKeys)].slice(0, MAX_BODY_KEYS_PER_OP) } : {}),
         ...(op.operationName ? { operationName: op.operationName } : {}),
@@ -531,6 +551,8 @@ export function extractDeclaredOperations(input: {
     byKey.set(key, {
       ...prev,
       ...(prev.authRequirement || op.authRequirement ? { authRequirement: prev.authRequirement ?? op.authRequirement } : {}),
+      ...(prev.authScheme || op.authScheme ? { authScheme: prev.authScheme ?? op.authScheme } : {}),
+      ...(prev.eventStream || op.eventStream ? { eventStream: true as const } : {}),
       ...(params.length ? { params } : {}),
       ...(bodyKeys.length ? { bodyKeys } : {}),
       ...(operationName ? { operationName } : {}),
@@ -547,7 +569,8 @@ export function extractDeclaredOperations(input: {
   for (const ep of input.endpoints ?? []) {
     const method = ep.method.toUpperCase()
     if (namedTemplates.has(baseKey(ep.origin, method, normalizeRouteTemplate(ep.pathTemplate)))) continue
-    mergeOp({ origin: ep.origin, method, pathTemplate: ep.pathTemplate })
+    const authScheme = normalizeAuthScheme(ep.authRequirement)
+    mergeOp({ origin: ep.origin, method, pathTemplate: ep.pathTemplate, ...(authScheme ? { authScheme } : {}) })
   }
   for (const param of input.endpointParams ?? []) {
     if (!param.origin || !param.method || !param.pathTemplate || !param.name) continue

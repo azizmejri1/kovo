@@ -13,7 +13,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { redact, scanSecrets } from './redact.ts'
+import { isSearchDiscoveryContinuation, scrubProofDraftPersonaCarryover } from './core/proof-draft-sanitize.ts'; import { redact, scanSecrets } from './redact.ts'
+export { isSearchDiscoveryContinuation }
 
 export const CAPABILITY_KINDS = ['identity_session', 'scoped_token', 'signing_material', 'signed_artifact_or_url', 'opaque_object_ref', 'state_handle', 'write_sink_handle', 'internal_reach_handle', 'parser_or_cache_primitive', 'policy_asymmetry'] as const
 export type CapabilityKind = (typeof CAPABILITY_KINDS)[number]
@@ -209,17 +210,14 @@ export function sanitizeWorkflowNotebook(nb?: HopWorkflowNotebook): HopWorkflowN
 const SKELETON_STRUCTURAL_LINE_RE = /(?:\bawait\b|\bctx\.|\breturn\b|\bprove|\bexpect\b|\bassert\b)/
 const SKELETON_LONG_LITERAL_RE = /(["'`])(?:\\.|(?!\1)[^\\]){48,}\1/g
 
-/**
- * Redacted structural outline of a verification script: only structural lines (awaits, `ctx.*`
- * calls, returns, assertions), long literals collapsed, every line secret-scrubbed, bounded.
- */
+/** Redacted structural outline of a verification script (awaits, `ctx.*`, returns, assertions; secrets & persona bindings scrubbed). */
 export function redactProofScriptSkeleton(script: string, maxLen = 560): string {
   const lines: string[] = []
   for (const raw of String(script ?? '').split(/\r?\n/)) {
     const line = raw.trim().replace(/\s+/g, ' ')
     if (!line || line.startsWith('//') || line.startsWith('/*') || line.startsWith('*')) continue
     if (!SKELETON_STRUCTURAL_LINE_RE.test(line)) continue
-    const scrubbed = scrubNotebookItem(line.replace(SKELETON_LONG_LITERAL_RE, '$1…$1'), 100)
+    const scrubbed = scrubNotebookItem(scrubProofDraftPersonaCarryover(line.replace(SKELETON_LONG_LITERAL_RE, '$1…$1')), 100)
     if (scrubbed && lines.at(-1) !== scrubbed) lines.push(scrubbed)
     if (lines.length >= 14) break
   }
@@ -229,14 +227,15 @@ export function redactProofScriptSkeleton(script: string, maxLen = 560): string 
 }
 
 /** Sanitize + bound a `HopProofDraft`; returns `undefined` when nothing actionable remains. */
-export function sanitizeProofDraft(draft?: HopProofDraft | null): HopProofDraft | undefined {
+export function sanitizeProofDraft(draft?: HopProofDraft | null, options: { stripPersonaBindings?: boolean } = {}): HopProofDraft | undefined {
   if (!draft || typeof draft !== 'object') return undefined
+  const cleanText = (v: string, maxLen: number) => scrubNotebookItem(scrubProofDraftPersonaCarryover(v, { stripControlArm: options.stripPersonaBindings }), maxLen)
   const list = (items: unknown, maxItems: number, maxLen: number): string[] => Array.isArray(items)
-    ? [...new Set(items.map(v => scrubNotebookItem(String(v ?? ''), maxLen)).filter(Boolean))].slice(0, maxItems) : []
-  const rejectedBy = typeof draft.rejectedBy === 'string' ? scrubNotebookItem(draft.rejectedBy, 120) : ''
+    ? [...new Set(items.map(v => cleanText(String(v ?? ''), maxLen)).filter(Boolean))].slice(0, maxItems) : []
+  const rejectedBy = typeof draft.rejectedBy === 'string' ? cleanText(draft.rejectedBy, 120) : ''
   const missingEvidence = list(draft.missingEvidence, 6, 110)
-  const orderedHops = Array.isArray(draft.orderedHops) ? draft.orderedHops.map(v => scrubNotebookItem(String(v ?? ''), 88)).filter(Boolean).slice(0, 8) : []
-  const scriptSkeleton = typeof draft.scriptSkeleton === 'string' ? draft.scriptSkeleton.split('\n').map(l => scrubNotebookItem(l, 100)).filter(Boolean).join('\n').slice(0, 560) : ''
+  const orderedHops = Array.isArray(draft.orderedHops) ? draft.orderedHops.map(v => cleanText(String(v ?? ''), 88)).filter(Boolean).slice(0, 8) : []
+  const scriptSkeleton = typeof draft.scriptSkeleton === 'string' ? draft.scriptSkeleton.split('\n').map(l => cleanText(l, 100)).filter(Boolean).join('\n').slice(0, 560) : ''
   if (!rejectedBy && !missingEvidence.length && !orderedHops.length && !scriptSkeleton) return undefined
   return { ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence.length ? { missingEvidence } : {}), ...(orderedHops.length ? { orderedHops } : {}), ...(scriptSkeleton ? { scriptSkeleton } : {}) }
 }
@@ -1156,12 +1155,12 @@ export function resolveHopContinuationBudget(input: { requestedMax: number; gene
 }
 
 /** Structured repair context appended to the continuation prompt (partial composite + near-miss draft). */
-export function renderHopContinuationRepairContext(ctx: Pick<ContinuationParentContext, 'partialComposite' | 'confirmedCompositeHopCount' | 'declaredHopCount' | 'nextHop' | 'proofDraft'>, maxLen = 640): string {
+export function renderHopContinuationRepairContext(ctx: Pick<ContinuationParentContext, 'partialComposite' | 'confirmedCompositeHopCount' | 'declaredHopCount' | 'nextHop' | 'proofDraft'>, maxLen = 640, options: { stripPersonaBindings?: boolean } = {}): string {
   const parts: string[] = []
   const next = ctx.nextHop?.endpoint ? `${ctx.nextHop.method ? `${ctx.nextHop.method.toUpperCase()} ` : ''}${sanitizeCheckpointText(ctx.nextHop.endpoint, 80)}` : ''
   if (ctx.partialComposite) parts.push(`Partial composite confirmed (${ctx.confirmedCompositeHopCount}/${Math.max(ctx.declaredHopCount, ctx.confirmedCompositeHopCount + 1)} hops); extend the same chain${next ? ` to the predicted next hop ${next}` : ' to the next declared hop'}.`)
   else if (next) parts.push(`Predicted next hop: ${next}.`)
-  const d = ctx.proofDraft
+  const d = sanitizeProofDraft(ctx.proofDraft, { stripPersonaBindings: options.stripPersonaBindings ?? isSearchDiscoveryContinuation(ctx.nextHop?.endpoint) })
   if (d) {
     parts.push('Near-miss proof draft — repair it, do not restart:')
     if (d.rejectedBy) parts.push(`rejectedBy=${d.rejectedBy};`)

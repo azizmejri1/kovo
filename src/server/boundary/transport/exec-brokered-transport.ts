@@ -11,6 +11,7 @@ import {
   type RequestBroker,
 } from './broker.ts'
 import { scanSecondOrderMarkers, type CanaryBroker } from './canary-broker.ts'
+import { createOriginRouteHintResolver, type DiscoveredRouteRef } from './origin-route-hint.ts'
 import { templateIdsForCves } from '../../cve-broker.ts'
 import { extractCreatedId, tagStagingEntityBody } from '../../discovery/detectors/deterministic-engine.ts'
 import type { ExecBoardManager } from '../../orchestration/frontier/exec-board.ts'
@@ -75,6 +76,8 @@ export interface ExecBrokeredTransportHost {
   approvedOriginsSet: (run: Run) => Set<string>
   parseOriginForRun: (run: Run, raw: string) => string
   markEndpointCoverage: (run: Run, origin: string, method: string, pathAndQuery: string, testedClass: string) => void
+  /** Discovered surface endpoints across every approved origin (drives the 404 cross-origin `originHint`). */
+  discoveredRoutes?: (run: Run) => readonly DiscoveredRouteRef[]
   scanSecondOrderExchange: (
     run: Run,
     assignmentId: string,
@@ -261,6 +264,7 @@ export function buildBrokeredTransportHandlers(
       },
     })
 
+  const originHintFor = createOriginRouteHintResolver(() => host.discoveredRoutes?.(host.check(job)) ?? [])
   const executeRaceBurstTool = async (args: RequestHttpRaceArgs, signal: AbortSignal) => {
     const curRun = host.check(job)
     if (curRun.capabilityTier < 2) throw new BrokerDenied('Race-condition burst testing requires Capability Tier 2 or Tier 3.')
@@ -291,7 +295,7 @@ export function buildBrokeredTransportHandlers(
       const id = recordTrackedBatchExchange(curRun, res).id
       const r = stagedReqs[idx]
       emitRecordedExchange(onExchangeRecorded, id, { headers: r?.headers, body: r?.body, persona: r?.persona, followRedirects: r?.followRedirects }, res)
-      return { exchangeId: id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, personaHandle: res.personaHandle, status: res.status, durationMs: res.durationMs, bodySha256: res.bodySha256, bodyPreview: res.bodyPreview.slice(0, 800) }
+      return { exchangeId: id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, personaHandle: res.personaHandle, status: res.status, durationMs: res.durationMs, bodySha256: res.bodySha256, bodyPreview: res.bodyPreview.slice(0, 800), ...originHintFor(res) }
     })
     const stagedPath = await session.stage(`exchanges/race-${randomUUID().slice(0, 8)}.json`,
       JSON.stringify({ summary: burst.summary, results: summaries }, null, 2), signal).catch(() => null)
@@ -302,11 +306,10 @@ export function buildBrokeredTransportHandlers(
   return {
     request_http: async (args, signal) => {
       const { exchangeId, stagedPath, result } = await executeBrokerRequest(args, signal)
-      return {
-        exchangeId, stagedPath, origin: result.origin, finalOrigin: result.finalOrigin,
+      return { exchangeId, stagedPath, origin: result.origin, finalOrigin: result.finalOrigin,
         redirectOrigins: result.redirectOrigins, status: result.status, mediaType: result.mediaType,
         respHeaders: result.respHeaders, setCookies: result.setCookies, bodyBytes: result.bodyBytes,
-        bodySha256: result.bodySha256, bodyPreview: result.bodyPreview.slice(0, 6000), durationMs: result.durationMs,
+        bodySha256: result.bodySha256, bodyPreview: result.bodyPreview.slice(0, 6000), durationMs: result.durationMs, ...originHintFor(result),
       }
     },
 
@@ -334,7 +337,7 @@ export function buildBrokeredTransportHandlers(
       const summaries = results.map((res, idx) => {
         const id = recordTrackedBatchExchange(curRun, res).id; const r = brokerReqs[idx]
         emitRecordedExchange(onExchangeRecorded, id, { headers: r?.headers, body: r?.body, persona: r?.persona, followRedirects: r?.followRedirects }, res)
-        return { exchangeId: id, status: res.status, durationMs: res.durationMs, bodySha256: res.bodySha256, bodyPreview: res.bodyPreview.slice(0, 800) }
+        return { exchangeId: id, status: res.status, durationMs: res.durationMs, bodySha256: res.bodySha256, bodyPreview: res.bodyPreview.slice(0, 800), ...originHintFor(res) }
       })
       const stagedPath = await session.stage(`exchanges/batch-${randomUUID().slice(0, 8)}.json`,
         JSON.stringify(summaries, null, 2), signal).catch(() => null)

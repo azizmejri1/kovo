@@ -13,6 +13,7 @@ import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { listMountedRepos, projectReposDir } from '../../remediation/github-repo-sync.ts'
 import { privateModelProfiles } from '../../runtime/llm/model-settings.ts'
 import type { ChainStep, Run, Store } from '../../store.ts'
+import { enqueueGreyBoxCapabilityFanoutAndArchetypes } from './greybox-fanout-archetypes.ts'
 
 export interface StructuredChainHopInput { hop?: number; origin?: string; method?: string; endpoint: string; role?: string }
 export interface StructuredMultiHopStepFields { stepKind?: 'single_surface' | 'multi_hop_chain'; chainHops?: readonly StructuredChainHopInput[]; terminalVulnClass?: string }
@@ -786,6 +787,9 @@ export function maintainGreyBoxDispatchQueue(storage: Store, run: Run, input: Gr
   const escalated = escalateMintedCapabilityReadOnlyFindings(storage, run, { ...input, maxSteps: Math.min(2, Math.max(1, Math.floor(input.maxSteps ?? 2))) })
   const readyCount = storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length
   const freeSlots = Math.max(0, input.concurrency - input.activeAssignments - readyCount)
-  if (escalated.length > 0 || readyCount > 0 || freeSlots <= 0) return escalated
-  return synthesizeGreyBoxStalledPlannerFallback(storage, run, { ...input, maxSteps: Math.min(3, freeSlots) })
+  if (escalated.length > 0 || freeSlots <= 0) return escalated
+  const stalled = readyCount === 0 ? synthesizeGreyBoxStalledPlannerFallback(storage, run, { ...input, maxSteps: Math.min(3, freeSlots) }) : []
+  if (stalled.length > 0) return stalled
+  const allowArchetypes = readyCount === 0 && !readStalledPlannerEventState(storage, run.id).trigger
+  return enqueueGreyBoxCapabilityFanoutAndArchetypes(storage, run, { maxFanoutSteps: Math.min(2, freeSlots), maxArchetypeSteps: allowArchetypes ? Math.min(4, freeSlots) : 0 })
 }
