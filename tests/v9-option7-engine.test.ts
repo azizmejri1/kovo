@@ -31,7 +31,7 @@ import { redact } from '../src/server/redact.ts'
 import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
 import { attachRawCapture } from '../src/server/v9/option7-coordinator.ts'
 import { extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
-import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
+import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypotheses, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
 import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
@@ -1364,4 +1364,142 @@ test('15: V9-B7 white-box hypothesis Wave-1 triage & prompt view, duplicate 200 
   assert.ok(anon401, 'expected retryHint when anon receives 401 on POST')
   const anonHint = String(anon401.retryHint)
   assert.ok(anonHint.includes('member_a') && anonHint.includes('member_b') && anonHint.includes('dual_member'), `expected write-capable personas in 401 retryHint, got: ${anonHint}`)
+})
+
+test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_modules), parses fenced JSON, fails closed on malformed JSON, and cross-asset 200 GET cache dedups across assets + invalidates on 2xx POST', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-b8-wb-plan-'))
+  const repoDir = join(root, 'repo')
+  const outsideFile = join(root, 'outside-secret.ts')
+  try {
+    mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
+    mkdirSync(join(repoDir, 'tests'), { recursive: true })
+    mkdirSync(join(repoDir, 'node_modules', 'pkg'), { recursive: true })
+    writeFileSync(outsideFile, 'export const OUTSIDE_CANARY_B8 = "do_not_pack"\n', 'utf8')
+    writeFileSync(join(repoDir, 'services', 'api', 'exports.ts'), 'export function getExport(req: any) { return req.params.id }\nexport function createExport(req: any) { return req.body }\n', 'utf8')
+    writeFileSync(join(repoDir, 'tests', 'exports.test.ts'), 'export const TEST_ONLY_CANARY = "skip_me"\n', 'utf8')
+    writeFileSync(join(repoDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = "NODE_MODULES_CANARY"\n', 'utf8')
+    writeFileSync(join(repoDir, 'package-lock.json'), '{"name":"lockfile-skip"}\n', 'utf8')
+    symlinkSync(outsideFile, join(repoDir, 'services', 'api', 'escape.ts'))
+
+    const origin = 'http://127.0.0.1:42081'
+    let seenUserPrompt = ''
+    let seenToolNames: readonly string[] = []
+    const planStatsHolder: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number; elapsedMs: number } | null } = { current: null }
+
+    const fencedPayload = [
+      '```json',
+      JSON.stringify([
+        {
+          title: 'Cross-tenant export download omits org ownership check',
+          assetKey: 'documents_storage',
+          priority: 96,
+          routes: ['GET /v1/exports/:id', 'POST /v1/exports'],
+          steps: [`1. as dual_member call POST ${origin}/v1/exports`, `2. as dual_member call GET ${origin}/v1/exports/exp_org_a`],
+          invariant: 'tenant_isolation',
+          sourceFiles: ['services/api/exports.ts:1'],
+        },
+      ]),
+      '```',
+    ].join('\n')
+
+    const hypotheses = await planWhiteBoxHypotheses({
+      repoDir,
+      authXRay: null,
+      allowedOrigins: [origin],
+      allowedPersonas: ['anon', 'member_a', 'dual_member'],
+      onStats: s => { planStatsHolder.current = s },
+      turnDriver: async req => {
+        seenToolNames = req.toolNames
+        seenUserPrompt = req.messages.find(m => m.role === 'user')?.content ?? ''
+        return [{ tool: 'complete', summary: fencedPayload }]
+      },
+    })
+
+    assert.deepEqual(seenToolNames, ['complete'], 'planner must expose only complete tool for untruncated structured JSON output')
+    assert.ok(seenUserPrompt.includes('services/api/exports.ts'), 'planner must pack application source files')
+    assert.ok(!seenUserPrompt.includes('TEST_ONLY_CANARY'), 'planner must skip tests/ files')
+    assert.ok(!seenUserPrompt.includes('NODE_MODULES_CANARY'), 'planner must skip node_modules/ files')
+    assert.ok(!seenUserPrompt.includes('OUTSIDE_CANARY_B8'), 'planner must never follow escaping symlinks')
+    assert.ok(!seenUserPrompt.includes('lockfile-skip'), 'planner must skip lockfiles')
+    const planStats = planStatsHolder.current
+    assert.ok(planStats !== null && planStats.filesPacked === 1 && planStats.sourceChars > 0 && planStats.hypothesesCount === 1,
+      `expected structured plan stats, got: ${JSON.stringify(planStats)}`)
+    assert.equal(hypotheses.length, 1, 'expected 1 normalized hypothesis from fenced JSON')
+    assert.equal(hypotheses[0]?.routeOrAction, 'GET /v1/exports/:id')
+    assert.equal(hypotheses[0]?.file, 'services/api/exports.ts')
+    assert.equal(hypotheses[0]?.line, 1)
+    assert.equal(hypotheses[0]?.origin, origin)
+
+    // Wave-1 triage compatibility
+    const principals: GridPrincipal[] = [
+      { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+      { id: 'dual_member', tenantId: 'org_b', role: 'viewer', privilegeTier: 'low', authState: 'active', multiTenant: true },
+    ]
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} POST /v1/payouts`, origin, method: 'POST', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /v1/exports/:id`, origin, method: 'GET', pathTemplate: '/v1/exports/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /keys`, origin, method: 'GET', pathTemplate: '/keys', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true },
+    ]
+    const triaged = triageCrownJewelAssets({ routes, principals, codeAuditHypotheses: hypotheses, maxAssets: 6 })
+    assert.equal(triaged[0]?.category, 'documents_storage', 'planned hypothesis must elevate matching asset to Wave 1')
+
+    // Malformed JSON fails closed to [] without throwing
+    const malformed = await planWhiteBoxHypotheses({
+      repoDir,
+      authXRay: null,
+      allowedOrigins: [origin],
+      allowedPersonas: ['member_a'],
+      turnDriver: async () => [{ tool: 'complete', summary: 'not valid json {{{ broken' }],
+    })
+    assert.deepEqual(malformed, [], 'malformed JSON output must fail closed to []')
+
+    // Cross-asset 200 GET dedup + 2xx POST invalidation
+    const wireLog: Array<{ method: string; path: string; principalId?: string }> = []
+    const toolOutsByAsset = new Map<string, Array<Record<string, unknown>>>()
+    let assetStep = 0
+    await runOption7V9Engine({
+      runId: 'run_v9_b8_cross_asset_get_cache',
+      routes,
+      principals,
+      codeAuditHypotheses: hypotheses,
+      allowedOrigins: [origin],
+      assetConcurrency: 1,
+      maxAssets: 3,
+      transport: async req => {
+        wireLog.push({ method: req.method, path: req.path, principalId: req.principalId })
+        return { status: 200, exchangeId: `ex_b8_${wireLog.length}`, bodyText: '{"keys":["k1"]}', stateMutated: req.method === 'POST' }
+      },
+      verifier: async () => ({ verified: false, reason: 'none' }),
+      turnDriver: async req => {
+        const outs: Array<Record<string, unknown>> = []
+        for (const m of req.messages) {
+          if (m.role === 'tool') { try { outs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ } }
+        }
+        toolOutsByAsset.set(req.asset.assetId, outs)
+        if (req.turn === 1) {
+          assetStep += 1
+          if (assetStep === 1) {
+            return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/keys' }]
+          }
+          if (assetStep === 2) {
+            // Asset 2 repeats GET /keys (must short-circuit at 0ms), then runs 2xx POST (invalidates origin), then reads back GET /keys (hits wire)
+            return [
+              { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/keys', headers: { accept: 'application/json' } },
+              { tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/payouts', body: '{"amount":10}' },
+              { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/keys' },
+            ]
+          }
+        }
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    })
+
+    const keyGets = wireLog.filter(w => w.method === 'GET' && w.path === '/keys')
+    assert.equal(keyGets.length, 2, `expected exactly 2 wire GET /keys (Asset 1 initial + Asset 2 post-POST readback), got ${keyGets.length}`)
+    const allAsset2Outs = [...toolOutsByAsset.values()].flat()
+    const crossAssetHit = allAsset2Outs.find(o => o.cachedDuplicateGet === true && o.wireSent === false && o.durationMs === 0)
+    assert.ok(crossAssetHit, 'Asset 2 repeated GET /keys must short-circuit cross-asset at 0ms with cachedDuplicateGet: true')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

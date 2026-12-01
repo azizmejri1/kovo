@@ -14,7 +14,7 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -158,7 +158,7 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
     let capturedPendingEmail = ''
     let capturedPayoutId = ''
     let chainStep = 0
-    let codeAuditDone = false
+    let wbPlanDone = false
     let primarySystemPrompt = ''
     let authXRaySeen = false
     let codeAuditHypothesesSeen = false
@@ -168,31 +168,29 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
     mock = await createMockResponsesServer({
       strategy: (ctx: MockRequestContext): MockReply => {
         if (!ctx.systemPrompt.includes('crown-jewel asset owner')) {
-          if (ctx.systemPrompt.includes('Source-First Code Auditor') || ctx.userPrompt.includes('code_audit_suspect')) {
-            if (!codeAuditDone) {
-              codeAuditDone = true
-              return {
-                kind: 'tool_calls',
-                calls: [
-                  {
-                    name: 'record_fact',
-                    arguments: {
-                      kind: 'code_audit_suspect',
-                      origin: apiOrigin,
-                      summary: `Payout rebind and invite hijack chain on ${routePrefix}/payouts/:id/rebind`,
-                      data: {
-                        subkind: 'code_audit_suspect', repo: 'paygrid', file: 'services/api/routes/payouts.ts', line: 42,
-                        routeOrAction: `PATCH ${routePrefix}/payouts/:id/rebind`, authCheck: 'session', ownershipCheck: 'missing',
-                        sinkKind: 'api_route', recommendedTier: 3,
-                        hypothesis: `Hop 1 (GET ${routePrefix}/directory/orgs/:org) -> Hop 2 (POST /invites/resolve) -> Hop 3 (GET ${routePrefix}/payouts/:id)`,
-                      },
-                    },
-                  },
-                  { name: 'complete_intent', arguments: { status: 'partial', summary: 'Recorded paygrid white-box code audit suspect.' } },
-                ],
-              }
+          if (ctx.systemPrompt.includes('White-Box Verification Planner') && !wbPlanDone) {
+            wbPlanDone = true
+            return {
+              kind: 'tool_calls',
+              calls: [{
+                name: 'complete',
+                arguments: {
+                  summary: JSON.stringify([{
+                    title: `Payout rebind and invite hijack chain on ${routePrefix}/payouts/:id/rebind`,
+                    assetKey: 'financial_ledger',
+                    priority: 95,
+                    routes: [`PATCH ${routePrefix}/payouts/:id/rebind`, `GET ${routePrefix}/directory/orgs/:org`, 'POST /invites/resolve'],
+                    steps: [
+                      `1. as member_b call GET ${edgeOrigin}${routePrefix}/directory/orgs/${tenantA}`,
+                      `2. as member_b call POST ${idpOrigin}/invites/resolve`,
+                      `3. as member_b call GET ${apiOrigin}${routePrefix}/payouts/:id`,
+                    ],
+                    invariant: 'tenant_isolation',
+                    sourceFiles: ['services/api/routes/payouts.ts:42'],
+                  }]),
+                },
+              }],
             }
-            return { kind: 'tool_calls', calls: [{ name: 'complete_intent', arguments: { status: 'partial', summary: 'Code audit settled.' } }] }
           }
           return { kind: 'text', text: '{}' }
         }
@@ -327,8 +325,16 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
     assert.ok(Number(completedEv.detail?.probes ?? 0) >= 4, `expected >=4 wire probes sent via v9Transport, got ${String(completedEv.detail?.probes)}`)
     assert.ok(Number(completedEv.detail?.confirmedCount ?? 0) >= 1, `expected >=1 confirmed finding, got ${String(completedEv.detail?.confirmedCount)} (verify=${JSON.stringify(lastVerifyOutcome)})`)
     assert.equal(authXRaySeen, true, 'expected white-box analyzeRepoAuthXRay brief in Turn 1 system prompt')
-    assert.equal(codeAuditHypothesesSeen, true, 'expected white-box code-audit hypotheses bridged into Option 7 system prompt')
-    assert.ok(events.some(e => e.kind === 'code_audit.complete'), 'expected existing white-box code_audit.complete before Option 7 triage')
+    assert.equal(codeAuditHypothesesSeen, true, 'expected native white-box planner hypotheses bridged into Option 7 system prompt')
+    const wbPlanEv = events.find(e => e.kind === 'v9.option7.wb_plan')
+    assert.ok(wbPlanEv, 'expected v9.option7.wb_plan telemetry event before Option 7 triage')
+    assert.ok(Number(wbPlanEv.detail?.filesPacked ?? 0) >= 1 && Number(wbPlanEv.detail?.sourceChars ?? 0) > 0 && Number(wbPlanEv.detail?.hypothesesCount ?? 0) >= 1,
+      `expected populated v9.option7.wb_plan detail, got: ${JSON.stringify(wbPlanEv.detail)}`)
+    assert.equal(events.filter(e => e.kind === 'code_audit.complete').length, 0, 'native white-box planner must replace slow runSourceFirstCodeAudit')
+    const verifyResEv = events.find(e => e.kind === 'v9.option7.verify_result')
+    assert.ok(verifyResEv, 'expected v9.option7.verify_result telemetry event on verify_chain')
+    assert.equal(verifyResEv.detail?.verified, true)
+    assert.ok(typeof verifyResEv.detail?.assetId === 'string' && typeof verifyResEv.detail?.invariant === 'string' && Number(verifyResEv.detail?.hopCount ?? 0) >= 1)
     assert.ok(Number(completedEv.detail?.codeAuditHypotheses ?? 0) >= 1, `expected >=1 bridged codeAuditHypotheses in completed telemetry, got ${String(completedEv.detail?.codeAuditHypotheses)}`)
     assert.equal(allowedOriginsSeen, true, 'expected Allowed Live Origins including IDP origin in Turn 1 system prompt')
     assert.equal(completedEv.detail?.terminationReason, 'completed')
@@ -1288,6 +1294,124 @@ test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into W
     const docPrompt = promptByAsset.get('asset_documents_storage') ?? ''
     assert.ok(docPrompt.includes('## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)'), 'expected hypothesis section in matching asset prompt')
     assert.ok(docPrompt.includes('GET /v1/exports/:id') && docPrompt.includes('services/api/exports.ts:91'), 'expected structured endpoint + file:line inside matching asset prompt')
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with redacted reason) and emits v9.option7.wb_plan + fact in white-box mode', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b8-telemetry-'))
+  const repoDir = join(dataDir, 'wb-repo')
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  try {
+    mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
+    writeFileSync(join(repoDir, 'services', 'api', 'payouts.ts'), 'app.post("/v1/payouts", (req, res) => res.json({ ok: true }))\n', 'utf8')
+    await saveModelProfile({
+      name: 'V9-B8-Mock', endpoint: 'http://127.0.0.1:49993/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b8-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const apiOrigin = 'http://127.0.0.1:49951'
+    const secretTok = 'tok_b8_super_secret_value_999'
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [apiOrigin],
+      tier: 3, budgetUsd: 5, budgetRequests: 200,
+      personas: [
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: secretTok },
+      ],
+    })
+    const run = storage.run(setup.runId)
+    const seam = buildV9LiveSeam({
+      storage,
+      broker: {} as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: {} as never,
+      maxDurationMs: 600_000,
+      profiles: privateModelProfiles(storage),
+      signal: new AbortController().signal,
+      permitted: () => true,
+    }, run)
+
+    // Invoke real v9Verifier directly -> must record v9.option7.verify_result in SQLite without leaking secrets
+    assert.ok(seam.v9Verifier, 'expected buildV9LiveSeam to wire v9Verifier')
+    const verdict = await seam.v9Verifier({
+      asset: {
+        assetId: 'asset_financial_ledger', category: 'financial_ledger', title: 'financial_ledger',
+        origins: [apiOrigin], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100,
+      },
+      invariant: {
+        id: 'inv_1', kind: 'privilege_boundary', targetRouteKeys: [`${apiOrigin} POST /v1/payouts`],
+        requiredEvidence: ['differential_control_denied'], priority: 90,
+      },
+      replay: async () => ({ status: 403, exchangeId: 'ex_noop' }),
+      draft: {
+        terminal: { origin: apiOrigin, method: 'POST', path: '/v1/payouts', status: 200, exchangeId: 'ex_term_42', impactTier: 'privileged_state_mutation', resourceFamily: 'payouts', readbacks: {} },
+        hops: [{ exchangeId: 'ex_term_42', origin: apiOrigin, method: 'POST', path: '/v1/payouts', status: 200, personaId: 'member_a' }],
+        causalEdges: [],
+        control: { source: 'synthesized', request: { origin: apiOrigin, method: 'POST', path: '/v1/payouts' } },
+        replaySpec: {} as never,
+        kovoVerifySnippet: '',
+        diagnostics: { cycleBreaks: [], depthTruncations: [], prunedExchangeCount: 0, redactedSecretCount: 0 },
+      } as never,
+    })
+    assert.equal(verdict.verified, false)
+
+    const verifyEvents = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.verify_result')
+    assert.equal(verifyEvents.length, 1, 'expected 1 v9.option7.verify_result event persisted in SQLite')
+    const ev = verifyEvents[0]!
+    assert.equal(ev.detail?.assetId, 'asset_financial_ledger')
+    assert.equal(ev.detail?.terminalExchangeId, 'ex_term_42')
+    assert.equal(ev.detail?.verified, false)
+    assert.equal(ev.detail?.invariant, 'privilege_boundary')
+    assert.equal(ev.detail?.hopCount, 1)
+    assert.ok(typeof ev.detail?.reason === 'string' && ev.detail.reason.length > 0)
+    assert.ok(!JSON.stringify(ev).includes(secretTok), 'v9.option7.verify_result must never contain raw persona secrets')
+
+    // Run maybeRunV9Option7Engine with v9RepoDir + onFact -> emits v9.option7.wb_plan and persists concise fact
+    const ok = await maybeRunV9Option7Engine({
+      storage,
+      v9RepoDir: repoDir,
+      allowedOrigins: [apiOrigin],
+      principals: seam.principals,
+      principalScopePolicy: seam.principalScopePolicy,
+      onFact: seam.onFact,
+      routes: [{ routeKey: `${apiOrigin} POST /v1/payouts`, origin: apiOrigin, method: 'POST', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
+      v9Transport: async () => ({ status: 200, exchangeId: 'ex_b8_live_1', bodyText: '{"ok":true}' }),
+      v9Verifier: async () => ({ verified: false, reason: 'none' }),
+      v9TurnDriver: async req => {
+        if (req.asset.assetId === 'asset_whitebox_planner') {
+          return [{
+            tool: 'complete',
+            summary: JSON.stringify([{
+              title: 'Unchecked payout creation on POST /v1/payouts',
+              assetKey: 'financial_ledger', priority: 95, routes: ['POST /v1/payouts'],
+              steps: [`1. as member_a call POST ${apiOrigin}/v1/payouts`], invariant: 'privilege_boundary',
+              sourceFiles: ['services/api/payouts.ts:1'],
+            }]),
+          }]
+        }
+        return [{ tool: 'complete', summary: 'settled' }]
+      },
+    }, { id: setup.runId })
+    assert.equal(ok, true)
+
+    const wbPlanEv = listEventKinds(storage, setup.runId).find(e => e.kind === 'v9.option7.wb_plan')
+    assert.ok(wbPlanEv, 'expected v9.option7.wb_plan event in SQLite')
+    assert.equal(wbPlanEv.detail?.filesPacked, 1)
+    assert.equal(wbPlanEv.detail?.hypothesesCount, 1)
+    assert.ok(Number(wbPlanEv.detail?.sourceChars ?? 0) > 0 && typeof wbPlanEv.detail?.elapsedMs === 'number')
+    const facts = storage.runDetail(setup.runId).facts
+    assert.ok(facts.some(f => f.summary.includes('White-box planner') && f.summary.includes('1 hypothesis(es)')),
+      `expected persisted concise white-box planner fact in Store, got: ${facts.map(f => f.summary).join(' | ')}`)
   } finally {
     try { storage.close() } catch { /* ignore */ }
     restoreEnv()

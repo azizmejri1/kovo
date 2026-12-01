@@ -11,7 +11,9 @@
  * never the reverse).
  */
 import type { CodeAuditHypothesis } from './asset-triage.ts'
+import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
+import { planWhiteBoxHypotheses, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
@@ -37,6 +39,8 @@ export type { V9LiveMetrics, V9LiveSeamHost, V9TerminationReason } from './live-
 export { executeGrepSource, executeReadSource } from './source-tools.ts'
 export type { GrepSourceArgs, ReadSourceArgs } from './source-tools.ts'
 export { correlateServiceOrigins } from './prompt-views.ts'
+export { planWhiteBoxHypotheses }
+export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
 
 /** Minimal structural run reference satisfied by the orchestration layer's `Run` rows. */
 export interface V9Option7RunRef {
@@ -198,6 +202,70 @@ function principalsFromApproved(approved: readonly string[]): Option7EngineDeps[
   }))
 }
 
+function resolveAllowedOriginsForPlan(
+  seam: V9Option7ExecutionSeam,
+  routes: Option7EngineDeps['routes'],
+): string[] {
+  const raw = seam.allowedOrigins && seam.allowedOrigins.length > 0 ? seam.allowedOrigins : routes.map(r => r.origin)
+  const out = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const t = item.trim().toLowerCase()
+    if (t.startsWith('http://') || t.startsWith('https://')) out.add(t)
+  }
+  return [...out]
+}
+
+function resolveAllowedPersonasForPlan(
+  seam: V9Option7ExecutionSeam,
+  principals: Option7EngineDeps['principals'],
+): string[] {
+  const pol = seam.principalScopePolicy
+  if (Array.isArray(pol)) return [...pol]
+  if (pol && typeof pol === 'object' && 'allowedPrincipalIds' in pol) return [...pol.allowedPrincipalIds]
+  return principals.map(p => p.id)
+}
+
+async function runNativeWhiteBoxPlan(
+  seam: V9Option7ExecutionSeam,
+  runId: string,
+  repoDir: string,
+  authXRay: AuthXRayReport | null,
+  allowedOrigins: readonly string[],
+  allowedPersonas: readonly string[],
+): Promise<CodeAuditHypothesis[]> {
+  let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
+  const planned = await planWhiteBoxHypotheses({
+    repoDir,
+    authXRay,
+    allowedOrigins,
+    allowedPersonas,
+    turnDriver: seam.v9TurnDriver!,
+    ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
+    onStats: s => { stats = s },
+  })
+  try {
+    seam.storage.event(
+      runId,
+      'v9.option7.wb_plan',
+      `Option 7 white-box planner packed ${stats.filesPacked} file(s) (${stats.sourceChars} chars) and planned ${stats.hypothesesCount} hypothesis(es) in ${stats.elapsedMs}ms.`,
+      { filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs },
+    )
+  } catch { /* ignore */ }
+  if (stats.filesPacked > 0) {
+    try {
+      const sample = planned.slice(0, 3).map(h => h.summary).join('; ')
+      seam.onFact?.({
+        kind: 'note',
+        origin: allowedOrigins[0] ?? 'http://127.0.0.1',
+        summary: `White-box planner (${stats.filesPacked} file(s), ${stats.sourceChars} chars, ${stats.elapsedMs}ms): ${stats.hypothesesCount} hypothesis(es)${sample ? ` — ${sample}` : ''}.`,
+        data: { subkind: 'v9_wb_plan', filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs },
+      })
+    } catch { /* ignore */ }
+  }
+  return planned
+}
+
 /**
  * Production cutover hook. Returns `null` (v8 threat modeling continues unchanged) unless the
  * `KOVO_V9_ENGINE=1` flag is armed AND this Execution provides the v9 execution callbacks; in
@@ -229,22 +297,42 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
   }
   const startedAt = Date.now()
   const execution = (async () => {
-    await runCappedV9CodeAudit(seam, runRef.id)
-    const codeAuditHypotheses = seam.codeAuditHypotheses ?? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id)
+    const routes = seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 }))
+    const principals = seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? [])
+    const repoDir = typeof seam.v9RepoDir === 'string' && seam.v9RepoDir.trim().length > 0 ? seam.v9RepoDir.trim() : null
+    let precomputedAuthXRay: AuthXRayReport | null = null
+    if (repoDir && !seam.signal?.aborted) {
+      try {
+        const knownLivePaths = routes.map(r => r.pathTemplate)
+        precomputedAuthXRay = analyzeRepoAuthXRay(repoDir, knownLivePaths.length > 0 ? { knownLivePaths } : {})
+      } catch { precomputedAuthXRay = null }
+    }
+    let plannedHypotheses: CodeAuditHypothesis[] = []
+    if (repoDir && seam.v9RunCodeAudit) {
+      await runCappedV9CodeAudit(seam, runRef.id)
+    } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
+      plannedHypotheses = await runNativeWhiteBoxPlan(
+        seam, runRef.id, repoDir, precomputedAuthXRay,
+        resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals),
+      )
+    }
+    const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
+    const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
     const result = await runOption7V9Engine({
       runId: runRef.id,
-      routes: seam.routes ?? routesFromEndpoints(seam.storage.listEndpoints(runRef.id, { limit: 400 })),
+      routes,
       ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
       ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
       ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
-      principals: seam.principals ?? principalsFromApproved(seam.storage.run(runRef.id).approvedPersonaIds ?? []),
+      principals,
       ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
+      ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
       ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
       transport: seam.v9Transport!,
       ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
       verifier: seam.v9Verifier!,
       turnDriver: seam.v9TurnDriver!,
-      ...(seam.v9RepoDir !== undefined && seam.v9RepoDir !== null ? { repoDir: seam.v9RepoDir } : {}),
+      ...(repoDir !== null ? { repoDir } : {}),
       ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
       ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
       ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),

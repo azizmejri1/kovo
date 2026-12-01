@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto'
 import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
-import { analyzeRepoAuthXRay, renderAuthXRayBrief } from './auth-xray.ts'
+import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
@@ -90,6 +90,7 @@ export interface Option7EngineDeps {
   readonly turnDriver?: Option7TurnDriver | null; readonly modelEndpoint?: string | null; readonly modelName?: string
   readonly modelTransport?: Option7HttpTransport | null; readonly modelProviderIds?: readonly string[]
   readonly repoDir?: string | null; readonly browser?: Option7BrowserLaunch | null
+  readonly precomputedAuthXRay?: AuthXRayReport | null
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
   readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
@@ -166,7 +167,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
   private readonly assetActivity = new Map<string, { sourceCalls: number; mutations: number; verifyCalls: number; nudged: boolean }>()
-  private readonly succeededGets = new Map<string, Map<string, Map<string, { status: number; exchangeId: string }>>>()
+  private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0
@@ -279,7 +280,7 @@ class Option7Engine implements Option7ToolContext {
     if (!this.hasSourceTools) return { report: null, brief: '', error: undefined }
     try {
       const knownLivePaths = this.deps.routes.map(r => r.pathTemplate)
-      const report = analyzeRepoAuthXRay(this.deps.repoDir!, knownLivePaths.length > 0 ? { knownLivePaths } : {})
+      const report = this.deps.precomputedAuthXRay ?? analyzeRepoAuthXRay(this.deps.repoDir!, knownLivePaths.length > 0 ? { knownLivePaths } : {})
       const brief = renderAuthXRayBrief(report)
       for (const f of report.asymmetries.slice(0, 24)) {
         this.bus.publish({
@@ -422,20 +423,18 @@ class Option7Engine implements Option7ToolContext {
     return 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
   }
 
-  checkDuplicateGet(assetId: string, origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined {
-    return this.succeededGets.get(assetId)?.get(origin)?.get(dedupKey)
+  checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined {
+    return this.succeededGets.get(origin)?.get(dedupKey)
   }
 
-  recordSucceededGet(assetId: string, origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void {
-    let byOrigin = this.succeededGets.get(assetId)
-    if (!byOrigin) { byOrigin = new Map(); this.succeededGets.set(assetId, byOrigin) }
-    let byKey = byOrigin.get(origin)
-    if (!byKey) { byKey = new Map(); byOrigin.set(origin, byKey) }
+  recordSucceededGet(origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void {
+    let byKey = this.succeededGets.get(origin)
+    if (!byKey) { byKey = new Map(); this.succeededGets.set(origin, byKey) }
     byKey.set(dedupKey, entry)
   }
 
   invalidateOriginGets(origin: string): void {
-    for (const byOrigin of this.succeededGets.values()) byOrigin.delete(origin)
+    this.succeededGets.delete(origin)
   }
 
   capabilityHeaders(capabilityId: string | undefined): Record<string, string> {

@@ -39,14 +39,8 @@ export interface AuthXRayState {
 }
 
 export interface Option7ToolCounts {
-  forksCreated: number
-  prefixCachePreservedCount: number
-  negativeCacheHits: number
-  capabilityUnlocks: number
-  raceBurstsExecuted: number
-  autoCompiledDrafts: number
-  policyDenials: number
-  turnsExecuted: number
+  forksCreated: number; prefixCachePreservedCount: number; negativeCacheHits: number; capabilityUnlocks: number
+  raceBurstsExecuted: number; autoCompiledDrafts: number; policyDenials: number; turnsExecuted: number
 }
 
 /** Internal seam between the coordinator engine and the tool executors. */
@@ -68,8 +62,8 @@ export interface Option7ToolContext {
   readonly allowedOrigins: readonly string[]
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   allowedPrincipalIds(): readonly string[]
-  checkDuplicateGet(assetId: string, origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined
-  recordSucceededGet(assetId: string, origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void
+  checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined
+  recordSucceededGet(origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void
   invalidateOriginGets(origin: string): void
   capabilityHeaders(capabilityId: string | undefined): Record<string, string>
   rawCapture(response: EngineHttpResponse): RawResponseCapture | undefined
@@ -93,10 +87,13 @@ const BODY_PREVIEW_CHARS = 600
 const LEASE_TTL_MS = 30_000
 
 const outcomeSummary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
-const canonicalEntries = (rec?: Readonly<Record<string, string>>): string =>
-  rec ? Object.entries(rec).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k.toLowerCase()}=${v}`).join('&') : ''
-const buildGetDedupKey = (cred: string, origin: string, path: string, query?: Readonly<Record<string, string>>, headers?: Readonly<Record<string, string>>): string =>
-  `${cred}\0${origin}\0${path}\0${canonicalEntries(query)}\0${canonicalEntries(headers)}`
+const BENIGN_GET_HEADERS: ReadonlySet<string> = new Set(['accept', 'accept-encoding', 'accept-language', 'content-type', 'user-agent'])
+const canonicalEntries = (rec?: Readonly<Record<string, string>>, skip?: ReadonlySet<string>): string =>
+  rec ? Object.entries(rec).filter(([k]) => !skip?.has(k.toLowerCase())).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k.toLowerCase()}=${v}`).join('&') : ''
+const buildGetDedupKey = (cred: string, path: string, query?: Readonly<Record<string, string>>, headers?: Readonly<Record<string, string>>): string => {
+  const hdrs = canonicalEntries(headers, BENIGN_GET_HEADERS)
+  return `${cred}|${path}|${canonicalEntries(query)}${hdrs ? `|${hdrs}` : ''}`
+}
 
 /** Caller headers overlaid by capability headers, case-insensitively (no duplicate `Authorization`/`authorization`). */
 function withCapabilityHeaders(ctx: Option7ToolContext, raw: unknown, capabilityId: string | undefined): Record<string, string> {
@@ -285,8 +282,8 @@ async function executeHttpSend(
       origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
     })
   }
-  const getDedupKey = method === 'GET' ? buildGetDedupKey(credentialKey, origin, sub.path, sub.query, sub.headers) : ''
-  const cachedGet = method === 'GET' ? ctx.checkDuplicateGet(asset.assetId, origin, getDedupKey) : undefined
+  const getDedupKey = method === 'GET' ? buildGetDedupKey(credentialKey, sub.path, sub.query, sub.headers) : ''
+  const cachedGet = method === 'GET' ? ctx.checkDuplicateGet(origin, getDedupKey) : undefined
   if (cachedGet !== undefined) {
     return outcomeSummary({
       ok: true, cachedDuplicateGet: true, status: cachedGet.status, exchangeId: cachedGet.exchangeId, wireSent: false, durationMs: 0,
@@ -304,7 +301,7 @@ async function executeHttpSend(
     ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
     ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
   })
-  if (method === 'GET' && response.status === 200) ctx.recordSucceededGet(asset.assetId, origin, getDedupKey, { status: 200, exchangeId })
+  if (method === 'GET' && response.status === 200) ctx.recordSucceededGet(origin, getDedupKey, { status: 200, exchangeId })
   else if (MUTATING_METHODS.has(method) && response.status >= 200 && response.status < 300) ctx.invalidateOriginGets(origin)
   const usedAt = ctx.now()
   if (capabilityId !== undefined) {

@@ -427,13 +427,23 @@ function createV9KernelVerifier(
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)
   const allowedPersonas: string[] = [...new Set([...(compositeOpts?.attackerPersonas ?? [...(grant.personas?.keys() ?? [])]), ...(compositeOpts?.dualTenantAbacPersonas ?? [])])]
 
-  return async ({ draft, invariant }) => {
+  return async ({ draft, asset, invariant }) => {
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
     const actorMeta = personaMetadata.find(p => p.handle === actorHandle)
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
     const vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant)
     const matched = matchHostExchangeIds(draft, recordedExchanges)
     let rejectReason = 'no confirmed receipt'
+    const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
+      const cleanReason = redact(rawReason, secrets).slice(0, 240)
+      const terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
+      try {
+        host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, {
+          assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason, invariant: invariant.kind, hopCount: draft.hops.length,
+        })
+      } catch { /* ignore */ }
+      return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(evidence ? { evidence } : {}) }
+    }
 
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
       const attackerPersona = draft.hops.find(h => h.personaId)?.personaId
@@ -441,10 +451,8 @@ function createV9KernelVerifier(
         submission: {
           title: `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`,
           reproNotes: `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`,
-          vulnClass, exchangeIds: matched.exchangeIds,
-          ...(attackerPersona ? { attackerPersona } : {}),
-          ...(matched.terminalExchangeId ? { terminalExchangeId: matched.terminalExchangeId } : {}),
-          ...(matched.controlExchangeId ? { controlExchangeId: matched.controlExchangeId } : {}),
+          vulnClass, exchangeIds: matched.exchangeIds, ...(attackerPersona ? { attackerPersona } : {}),
+          ...(matched.terminalExchangeId ? { terminalExchangeId: matched.terminalExchangeId } : {}), ...(matched.controlExchangeId ? { controlExchangeId: matched.controlExchangeId } : {}),
         },
         exchanges: recordedExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
       })
@@ -454,9 +462,8 @@ function createV9KernelVerifier(
           const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
           const orderedOrigins = [draft.terminal.origin, ...targetOrigins.filter(o => o.toLowerCase() !== draft.terminal.origin.toLowerCase())]
           const proof = await runAgentScriptProof({
-            script: compiled.script, runtime: 'ts', title: `v9 ${vulnClass}`,
-            broker: host.broker, grant, backend: verifyBackend, runId: run.id, assignmentId: assignment.id,
-            targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker,
+            script: compiled.script, runtime: 'ts', title: `v9 ${vulnClass}`, broker: host.broker, grant, backend: verifyBackend,
+            runId: run.id, assignmentId: assignment.id, targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker,
             capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           })
           const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
@@ -466,7 +473,7 @@ function createV9KernelVerifier(
             const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
             const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script: compiled.script, receiptRow, exchangeIds: matched.exchangeIds, secrets })
             metrics.confirmedPersisted += 1
-            return { verified: true, reason, evidence: { findingId, kernelConfirmed: true, composite: Boolean(comp) } }
+            return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
           }
           rejectReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
         } catch (err) {
@@ -493,14 +500,14 @@ function createV9KernelVerifier(
           const receiptRow = toSingleReceiptRow(gated.receipt, gated.result.verification)
           const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass, reason: gated.result.verification.reason, script: draft.kovoVerifySnippet, receiptRow, exchangeIds: gated.result.exchangeIds, secrets })
           metrics.confirmedPersisted += 1
-          return { verified: true, reason: gated.result.verification.reason, evidence: { findingId, kernelConfirmed: true, composite: false } }
+          return finish(true, gated.result.verification.reason, { findingId, kernelConfirmed: true, composite: false })
         }
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
         rejectReason = `${rejectReason}; floor recipe error: ${err instanceof Error ? err.message : String(err)}`
       }
     }
-    return { verified: false, reason: `Confirmation kernel rejected candidate draft (${redact(rejectReason, secrets).slice(0, 240)}).` }
+    return finish(false, rejectReason)
   }
 }
 
@@ -540,23 +547,16 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const finalizeRun = (result: Option7RunResult | null, failedError?: string): void => {
     try { disposeClones() } catch { /* ignore */ }
     try { host.personaAuth.stopRunRefreshers(run.id) } catch { /* ignore */ }
-    const turns = result?.turnsExecuted ?? 0
-    const hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0
+    const turns = result?.turnsExecuted ?? 0, hasProgress = metrics.probesSent > 0 || metrics.tokens > 0 || turns > 0
     const softStop = metrics.terminationReason === 'budget_exhausted' || metrics.terminationReason === 'timed_out'
     const markComplete = !failedError || softStop || hasProgress
-    const outcome = !failedError
-      ? `Option 7 v9 completed (${metrics.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s), ${metrics.terminationReason}).`
-      : markComplete
-        ? `Option 7 v9 finished with partial progress (${metrics.confirmedPersisted} confirmed, ${metrics.probesSent} probe(s)): ${failedError.slice(0, 180)}`
-        : failedError
+    const outcome = !failedError ? `Option 7 v9 completed (${metrics.confirmedPersisted} confirmed finding(s), ${metrics.probesSent} probe(s), ${metrics.terminationReason}).`
+      : markComplete ? `Option 7 v9 finished with partial progress (${metrics.confirmedPersisted} confirmed, ${metrics.probesSent} probe(s)): ${failedError.slice(0, 180)}` : failedError
     try {
       const existing = host.storage.worker(assignment.id)
       const alreadyTerminal = existing !== undefined && (existing.status === 'complete' || existing.status === 'failed' || existing.status === 'canceled')
-      if (!alreadyTerminal) {
-        host.storage.updateWorker(assignment.id, { status: markComplete ? 'complete' : 'failed', lease: null, leaseExpiresAt: null, ...(turns > 0 ? { turnsUsed: turns } : {}), outcome })
-      } else if (turns > 0) {
-        host.storage.updateWorker(assignment.id, { turnsUsed: turns })
-      }
+      if (!alreadyTerminal) host.storage.updateWorker(assignment.id, { status: markComplete ? 'complete' : 'failed', lease: null, leaseExpiresAt: null, ...(turns > 0 ? { turnsUsed: turns } : {}), outcome })
+      else if (turns > 0) host.storage.updateWorker(assignment.id, { turnsUsed: turns })
     } catch { /* ignore */ }
     try {
       host.storage.transaction(() => {
@@ -570,11 +570,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
   return {
     storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, v9Verifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
-    ...(v9RepoDir && host.runCodeAudit ? { v9RunCodeAudit: s => host.runCodeAudit!(host.storage.run(run.id), s), v9CodeAuditTimeoutMs: Math.min(120_000, Math.max(15_000, Math.floor(maxDurationMs * 0.25))) } : {}),
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
-    shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact,
-    getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
-    onComplete: result => finalizeRun(result),
-    onError: err => finalizeRun(null, err instanceof Error ? err.message : String(err)),
+    shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
+    onComplete: result => finalizeRun(result), onError: err => finalizeRun(null, err instanceof Error ? err.message : String(err)),
   }
 }
