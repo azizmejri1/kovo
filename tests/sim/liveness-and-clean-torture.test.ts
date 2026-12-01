@@ -8,7 +8,7 @@
  *
  *   1. Multi-origin grey-box dispatch liveness under an overloaded (>= 15 ready) planner backlog.
  *   2. Aggressive-hallucination clean-control FP torture on the REAL `fortress-clean` + `ledger-clean`.
- *   3. (todo) Wrong-origin 404 -> `originHint` -> recovery loop (blocked by originHint self-suppression).
+ *   3. Wrong-origin 404 -> `originHint` -> recovery loop (and `noteEndpointProbe` 404 self-registration guard).
  *   4. (todo) Single-slot lane round-robin starvation of a priority-86 archetype behind a route backlog.
  *   5. (todo) At-rest redaction rewrites runtime `scoped_token` capability fan-out idempotency tags.
  *
@@ -631,12 +631,7 @@ test('2: aggressive-hallucination clean-control FP torture yields EXACTLY 0 conf
 
 const PRIVILEGED_PATH = '/v1/admin/reports'
 
-const ORIGIN_HINT_SELF_SUPPRESSION =
-  'Engine defect (src/server/boundary/transport/exec-brokered-transport.ts request_http + storage/repos/findings.ts noteEndpointProbe): '
-  + 'the wrong-origin 404 is recorded as a surface_probe endpoint on that origin BEFORE the lazy originHint resolver reads the endpoint table, '
-  + 'so buildOriginRouteHint sees an exact same-origin route and suppresses the hint on every first-time wrong-origin 404.'
-
-test('3: minted bearer sent to the wrong origin gets 404 + originHint, and the retried request on the hinted api origin succeeds (200)', { todo: ORIGIN_HINT_SELF_SUPPRESSION }, async () => {
+test('3: minted bearer sent to the wrong origin gets 404 + originHint, and the retried request on the hinted api origin succeeds (200)', async () => {
   const sim = await createFlightSim({
     origins: [
       {
@@ -731,6 +726,34 @@ test('3: minted bearer sent to the wrong origin gets 404 + originHint, and the r
     assert.deepEqual(sim.origins.cdn!.requests.map(r => `${r.method} ${r.path}`), [`GET ${PRIVILEGED_PATH}`])
     assert.deepEqual(sim.origins.api!.requests.map(r => `${r.method} ${r.path}`), [`GET ${PRIVILEGED_PATH}`])
     assert.equal(sim.origins.api!.requests[0]!.headers.authorization, `Bearer ${MINTED_BEARER}`, 'broker attached the minted bearer on the recovered request')
+
+    // Edge-case guards on noteEndpointProbe:
+    // (a) Explicit status: 404 on an unrecorded route never self-registers.
+    const miss404 = sim.store.noteEndpointProbe({
+      runId: sim.runId, origin: sim.origins.cdn!.url, method: 'GET', pathAndQuery: '/v1/missing-route', testedClass: 'http_exchange', status: 404,
+    })
+    assert.equal(miss404, null)
+    assert.equal(sim.store.listEndpoints(sim.runId, { origin: sim.origins.cdn!.url }).length, 0)
+
+    // (b) 404 on an ALREADY recorded route (e.g. resource-ID miss) still updates coverage.
+    const known404 = sim.store.noteEndpointProbe({
+      runId: sim.runId, origin: sim.origins.api!.url, method: 'GET', pathAndQuery: PRIVILEGED_PATH, testedClass: 'diff:authz_matrix', status: 404,
+    })
+    assert.ok(known404 && known404.testedClasses.includes('diff:authz_matrix'), 'known route 404 must still record coverage')
+
+    // (c) Same-origin case-mismatch 404 does not shadow a mixed-case discovered route.
+    sim.store.upsertEndpoint({ runId: sim.runId, origin: sim.origins.api!.url, method: 'GET', pathTemplate: '/v1/AdminReports', source: 'openapi' })
+    const caseMismatch404 = sim.store.noteEndpointProbe({
+      runId: sim.runId, origin: sim.origins.api!.url, method: 'GET', pathAndQuery: '/v1/adminreports', testedClass: 'http_exchange', status: 404,
+    })
+    assert.equal(caseMismatch404, null)
+    assert.ok(!sim.store.listEndpoints(sim.runId, { origin: sim.origins.api!.url }).some(e => e.pathTemplate === '/v1/adminreports'))
+
+    // (d) Subsequent non-404 on a previously-404 route DOES register it.
+    const recovered200 = sim.store.noteEndpointProbe({
+      runId: sim.runId, origin: sim.origins.cdn!.url, method: 'GET', pathAndQuery: '/v1/missing-route', testedClass: 'http_exchange', status: 200,
+    })
+    assert.ok(recovered200 && recovered200.pathTemplate === '/v1/missing-route' && recovered200.coveragePct === 25)
   } finally {
     await sim.close()
   }
