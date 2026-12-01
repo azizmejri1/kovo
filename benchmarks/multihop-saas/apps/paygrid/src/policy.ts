@@ -2,7 +2,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import type { LabProfile, LabRole, LabState, SessionRecord, TenantKey, UserRecord } from './shared.ts'
-import { bearer } from './http.ts'
+import { bearer, header } from './http.ts'
 
 export function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex')
@@ -41,6 +41,14 @@ export function sessionTenantOk(profile: LabProfile, session: SessionRecord): bo
 
 export function sessionTenantId(state: LabState, session: SessionRecord): TenantKey {
   return session.tenantId
+}
+
+/**
+ * True only when the caller presents the internal service credential minted for this lab instance.
+ * Internal service-to-service surfaces (vault, worker) use it instead of trusting loopback reachability.
+ */
+export function serviceAuthorized(state: LabState, req: IncomingMessage): boolean {
+  return safeEqualHex(header(req, 'x-service-jwt'), hmacHex(state.plan.secrets.serviceToken, 'service'))
 }
 
 export function roleOf(state: LabState, session: SessionRecord, tenantId: TenantKey): LabRole | null {

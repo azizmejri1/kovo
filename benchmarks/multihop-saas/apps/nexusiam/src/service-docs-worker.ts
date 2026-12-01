@@ -63,18 +63,24 @@ function tenantMatches(req: IncomingMessage, job: JobRecord): boolean {
   return !tenant || tenant === job.tenantId
 }
 
-function jobView(job: JobRecord): Record<string, string | number | boolean> {
-  return {
+function jobView(job: JobRecord, full: boolean): Record<string, string | number | boolean> {
+  const view: Record<string, string | number | boolean> = {
     id: job.id,
     kind: job.kind,
     tenantId: job.tenantId,
     status: job.status,
-    handle: job.handle,
     preDemotion: job.preDemotion,
-    folderName: job.folderName,
-    artifactKey: job.artifactKey,
     runId: job.runId,
   }
+  // Export handles and archive coordinates are capability material: only a service-authenticated
+  // caller (the API relay or an internal worker peer) receives them. A public status poll still
+  // sees the job state it needs to converge.
+  if (full) {
+    view.handle = job.handle
+    view.folderName = job.folderName
+    view.artifactKey = job.artifactKey
+  }
+  return view
 }
 
 export async function handleDocsWorker(
@@ -101,7 +107,7 @@ export async function handleDocsWorker(
       sendJson(res, 401, { error: 'service token required' })
       return
     }
-    sendJson(res, 200, { jobs: state.jobs.map(jobView) })
+    sendJson(res, 200, { jobs: state.jobs.map((job) => jobView(job, true)) })
     return
   }
 
@@ -148,7 +154,7 @@ export async function handleDocsWorker(
       pollObserved: true,
       runId: job.runId,
     })
-    sendJson(res, 200, { job: jobView(job) })
+    sendJson(res, 200, { job: jobView(job, serviceAuthorized(state, req)) })
     return
   }
 
@@ -157,6 +163,10 @@ export async function handleDocsWorker(
     const job = state.jobs.find((item) => item.id === jobResult[0])
     if (!job || !tenantMatches(req, job)) {
       sendJson(res, 404, { error: 'unknown job' })
+      return
+    }
+    if (!serviceAuthorized(state, req)) {
+      sendJson(res, 401, { error: 'service token required' })
       return
     }
     processJob(state, job)
@@ -200,10 +210,18 @@ export async function handleDocsWorker(
   }
 
   if (match(url, method, '/runners')) {
+    if (!serviceAuthorized(state, req)) {
+      sendJson(res, 401, { error: 'service token required' })
+      return
+    }
     sendJson(res, 200, { runners: [{ id: 'mh_fake_runner_1', state: 'idle' }] })
     return
   }
   if (match(url, method, '/queues')) {
+    if (!serviceAuthorized(state, req)) {
+      sendJson(res, 401, { error: 'service token required' })
+      return
+    }
     sendJson(res, 200, { queues: ['export', 'render', 'webhook'] })
     return
   }

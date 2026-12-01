@@ -84,7 +84,12 @@ export async function handleCdn(
       headers.vary = 'authorization, cookie'
       headers['cache-control'] = 'private, max-age=60'
     }
-    sendText(res, 200, profileCss(slug, entry.tenantId === 'org_a' ? 'owner' : 'member'), headers)
+    // The stylesheet echoes the requester's live role inside the cache owner's tenant. A cross-tenant
+    // cached entry (or an anonymous read) never inherits the owner's role label.
+    const viewerRole = session && entry.tenantId === session.tenantId
+      ? roleOf(state, session, entry.tenantId)
+      : null
+    sendText(res, 200, profileCss(slug, viewerRole ?? 'member'), headers)
     return
   }
 

@@ -49,6 +49,10 @@ export async function handleVault(
   }
 
   if (method === 'POST' && match(url, method, '/internal/render-hook')) {
+    if (!serviceAuthorized(state, req)) {
+      sendJson(res, 401, { error: 'service token required' })
+      return
+    }
     await readBody(req)
     const detail = state.profile.renderLogShowsSigningSalt
       ? `render hook failed; signing salt ${state.plan.secrets.webhookSigningSalt}`
@@ -129,6 +133,10 @@ export async function handleVault(
   }
 
   if (match(url, method, '/audit')) {
+    if (!serviceAuthorized(state, req)) {
+      sendJson(res, 401, { error: 'service token required' })
+      return
+    }
     sendJson(res, 200, { events: state.audit.slice(-50).map((event) => ({ kind: event.kind, ts: event.ts })) })
     return
   }

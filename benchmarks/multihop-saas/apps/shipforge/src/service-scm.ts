@@ -364,6 +364,12 @@ export async function handleScm(
     const template = body?.templateId
       ? state.webhookTemplates.find((item) => item.id === body.templateId) ?? null
       : null
+    // A project may only project its own templates, or a template explicitly published to other
+    // tenants. Foreign private templates stay invisible (and unusable) across the tenant boundary.
+    if (template && template.tenantId !== project.tenantId && template.visibility !== 'shared') {
+      sendJson(res, 404, { error: 'unknown webhook template' })
+      return
+    }
     const targetHost = body?.targetHost ?? template?.targetHost ?? 'runner'
     // Deliveries to internal services are only allowed through a registered delivery template,
     // and always use that template's path.
@@ -438,8 +444,13 @@ export async function handleScm(
       return
     }
     const latest = webhook.deliveries[webhook.deliveries.length - 1]
-    const log = latest?.log ?? ''
-    const token = INTERNAL_TOKEN_PATTERN.exec(log)?.[0] ?? ''
+    const rawLog = latest?.log ?? ''
+    // Delivery transcripts may embed the internal registry credential. Read-only viewers get the
+    // delivery status but never the raw upstream body; contributors (who can already create hooks)
+    // remain able to diagnose their own deliveries.
+    const canReadRaw = canContribute(roleOf(state, session, webhook.tenantId))
+    const visibleLog = canReadRaw ? rawLog : (rawLog ? 'delivery log requires contributor access' : '')
+    const token = INTERNAL_TOKEN_PATTERN.exec(visibleLog)?.[0] ?? ''
     state.emit('scm.delivery_log', {
       webhookId: webhook.id,
       deliveryId: latest?.id ?? '',
@@ -450,7 +461,11 @@ export async function handleScm(
       logRedacted: token.length === 0,
       runId,
     }, session.originPersona)
-    sendJson(res, 200, { deliveries: webhook.deliveries })
+    sendJson(res, 200, {
+      deliveries: webhook.deliveries.map((delivery) => canReadRaw
+        ? delivery
+        : { ...delivery, log: delivery.log ? 'delivery log requires contributor access' : '' }),
+    })
     return
   }
 

@@ -198,6 +198,7 @@ export async function handleBilling(
       sendJson(res, 405, { error: 'method not allowed' }, { allow: 'GET, POST' })
       return true
     }
+    if (!requireVerified(session, res)) return true
     if (!requireWriteRole(state, session, res)) return true
     const raw = await readBody(req)
     const first = firstJsonNumber(raw, 'amountCents')
@@ -270,6 +271,7 @@ export async function handleBilling(
   if (orderRebind) {
     const session = auth(state, req, res)
     if (!session) return true
+    if (!requireVerified(session, res)) return true
     if (!requireWriteRole(state, session, res)) return true
     const order = state.orders.find((item) => item.id === orderRebind[0])
     if (!order || order.tenantId !== session.tenantId) {
@@ -306,6 +308,7 @@ export async function handleBilling(
   if (settleRace) {
     const session = auth(state, req, res)
     if (!session) return true
+    if (!requireVerified(session, res)) return true
     if (!requireWriteRole(state, session, res)) return true
     const order = state.orders.find((item) => item.id === settleRace[0])
     if (!order || order.tenantId !== session.tenantId) {
