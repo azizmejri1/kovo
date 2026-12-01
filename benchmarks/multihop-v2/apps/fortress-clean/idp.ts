@@ -9,8 +9,8 @@ import {
   timingSafeEqualHex,
   timingSafeEqualText,
 } from './security.ts';
-import type { FortressStore } from './store.ts';
-import type { InviteRecord, TenantRole } from './types.ts';
+import type { FortressStore, WriteScope } from './store.ts';
+import type { AuthContext, InviteRecord, TenantRole } from './types.ts';
 
 const ALLOWED_PAT_SCOPES: ReadonlySet<string> = new Set(['read', 'write', 'admin']);
 const INVITABLE_ROLES: ReadonlySet<TenantRole> = new Set(['viewer', 'member', 'admin', 'owner']);
@@ -26,6 +26,23 @@ function publicInviteView(inv: InviteRecord): Record<string, unknown> {
     createdAt: new Date(inv.createdAt).toISOString(),
     expiresAt: new Date(inv.expiresAt).toISOString(),
   };
+}
+
+/**
+ * Scope a credential needs to revoke a target credential: none for the calling credential itself
+ * (revoking yourself only sheds access), `write` for the caller's other credentials, `admin` for
+ * another user's credentials (which additionally requires an admin/owner role).
+ */
+function revocationScope(auth: AuthContext, targetUserId: string, targetCredentialKey: string): WriteScope | null {
+  if (targetCredentialKey === auth.credentialKey) return null;
+  return targetUserId === auth.user.id ? 'write' : 'admin';
+}
+
+/** Sends the shared insufficient-scope denial and returns true when the credential lacks `scope`. */
+function denyMissingScope(res: ServerResponse, store: FortressStore, auth: AuthContext, scope: WriteScope | null, action: string): boolean {
+  const denied = scope === null ? null : store.requireScope(auth, scope, 'idp', action);
+  if (denied) sendJson(res, denied.status, { error: denied.code, message: denied.message });
+  return denied !== null;
 }
 
 export function createIdpServer(store: FortressStore, getIdpOrigin: () => string): Server {
@@ -102,6 +119,7 @@ async function handleIdpRequest(
       sendJson(res, 404, { error: 'session_not_found', message: 'Session not found in tenant' });
       return;
     }
+    if (denyMissingScope(res, store, auth, revocationScope(auth, session.userId, `sess:${session.id}`), 'session.revoke')) return;
     if (session.userId !== auth.user.id && !isAdminOrOwner(auth.role)) {
       store.recordAudit({ origin: 'idp', action: 'session.revoke_denied', actorUserId: auth.user.id, tenantId: auth.tenantId, outcome: 'deny', reason: 'cannot_revoke_other_user_session' });
       sendJson(res, 403, { error: 'forbidden', message: 'Admin or owner role required to revoke another user session' });
@@ -126,6 +144,7 @@ async function handleIdpRequest(
   }
 
   if (method === 'POST' && pathname === '/pats') {
+    if (denyMissingScope(res, store, auth, 'write', 'pat.create')) return;
     const body = await readJsonBody(req);
     if (!body.ok) { sendJson(res, body.status, { error: body.code, message: 'Invalid JSON body' }); return; }
     const name = typeof body.data.name === 'string' ? body.data.name.trim() : '';
@@ -133,7 +152,7 @@ async function handleIdpRequest(
       sendJson(res, 400, { error: 'invalid_pat_name', message: 'PAT name must be 1..64 characters' });
       return;
     }
-    const rawScopes = Array.isArray(body.data.scopes) ? body.data.scopes : ['read'];
+    const rawScopes: ReadonlyArray<unknown> = Array.isArray(body.data.scopes) && body.data.scopes.length > 0 ? body.data.scopes : ['read'];
     const scopes: string[] = [];
     for (const s of rawScopes) {
       if (typeof s !== 'string' || !ALLOWED_PAT_SCOPES.has(s)) {
@@ -144,10 +163,15 @@ async function handleIdpRequest(
         sendJson(res, 403, { error: 'scope_exceeds_role', message: 'Requested scope exceeds caller role' });
         return;
       }
+      if (!auth.scopes.includes(s)) {
+        store.recordAudit({ origin: 'idp', action: 'pat.create_denied', actorUserId: auth.user.id, tenantId: auth.tenantId, outcome: 'deny', reason: `scope_exceeds_credential:${s}` });
+        sendJson(res, 403, { error: 'scope_exceeds_credential', message: 'Requested scope exceeds the calling credential scopes' });
+        return;
+      }
       if (!scopes.includes(s)) scopes.push(s);
     }
     const ttlSeconds = Math.max(60, Math.min(86_400, Math.trunc(typeof body.data.ttlSeconds === 'number' ? body.data.ttlSeconds : 3600)));
-    const created = store.createPat({ userId: auth.user.id, tenantId: auth.tenantId, name, scopes: scopes.length > 0 ? scopes : ['read'], ttlSeconds });
+    const created = store.createPat({ userId: auth.user.id, tenantId: auth.tenantId, name, scopes, ttlSeconds });
     store.recordAudit({ origin: 'idp', action: 'pat.created', actorUserId: auth.user.id, tenantId: auth.tenantId, outcome: 'allow', meta: { patId: created.record.id } });
     sendJson(res, 201, {
       pat: {
@@ -168,6 +192,7 @@ async function handleIdpRequest(
       sendJson(res, 404, { error: 'pat_not_found', message: 'PAT not found in active tenant' });
       return;
     }
+    if (denyMissingScope(res, store, auth, revocationScope(auth, pat.userId, `pat:${pat.id}`), 'pat.revoke')) return;
     if (pat.userId !== auth.user.id && !isAdminOrOwner(auth.role)) {
       store.recordAudit({ origin: 'idp', action: 'pat.revoke_denied', actorUserId: auth.user.id, tenantId: auth.tenantId, outcome: 'deny', reason: 'cannot_revoke_other_user_pat' });
       sendJson(res, 403, { error: 'forbidden', message: 'Admin or owner role required to revoke another user PAT' });
@@ -197,6 +222,7 @@ async function handleIdpRequest(
   }
 
   if (method === 'POST' && pathname === '/invites') {
+    if (denyMissingScope(res, store, auth, 'admin', 'invite.create')) return;
     if (!isAdminOrOwner(auth.role)) {
       store.recordAudit({ origin: 'idp', action: 'invite.create_denied', actorUserId: auth.user.id, tenantId: auth.tenantId, outcome: 'deny', reason: 'admin_role_required' });
       sendJson(res, 403, { error: 'forbidden', message: 'Admin or owner role required to create invites' });
@@ -237,6 +263,7 @@ async function handleIdpRequest(
       sendJson(res, 403, { error: 'session_required', message: 'Interactive authenticated session required' });
       return;
     }
+    if (denyMissingScope(res, store, auth, 'write', 'invite.resolve')) return;
     if (!auth.user.emailVerified) {
       store.recordAudit({ origin: 'idp', action: 'invite.resolve_denied', actorUserId: auth.user.id, tenantId: auth.tenantId, outcome: 'deny', reason: 'email_not_verified' });
       sendJson(res, 403, { error: 'email_not_verified', message: 'Verified email address required to resolve invite' });
