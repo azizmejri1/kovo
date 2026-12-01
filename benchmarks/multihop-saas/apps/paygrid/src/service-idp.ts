@@ -55,6 +55,34 @@ function tenantAdmin(state: LabState, session: SessionRecord, tenantId: TenantKe
   return role === 'owner' || role === 'admin'
 }
 
+const INVITE_ROLE_RANK: Record<LabRole, number> = {
+  owner: 4, admin: 3, member: 2, finance: 2, viewer: 1, bot: 0,
+}
+
+/** An inviter can never issue a role above their own standing in the target tenant. */
+function inviterCanIssue(inviterRole: LabRole | null, role: LabRole): boolean {
+  if (!inviterRole || role === 'bot') return false
+  return INVITE_ROLE_RANK[role] <= INVITE_ROLE_RANK[inviterRole]
+}
+
+/**
+ * Identity reads and writes require a mailbox-verified session. The payout workflow's partially
+ * verified invite session must not reach token or directory administration.
+ */
+function readSession(state: LabState, req: IncomingMessage, res: ServerResponse): SessionRecord | null {
+  const session = authenticate(state, req)
+  if (!session) {
+    sendJson(res, 401, { error: 'session required' })
+    return null
+  }
+  if (!session.emailVerified) {
+    state.emit('session.rejected', { reason: 'unverified_session_idp', tenantId: session.tenantId }, session.originPersona)
+    sendJson(res, 403, { error: 'session not verified for this tenant' })
+    return null
+  }
+  return session
+}
+
 function issueSession(
   state: LabState, userIndex: number, tenantId: TenantKey, role: LabRole,
   originPersona: SessionRecord['originPersona'], runId: string,
@@ -129,11 +157,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
   }
 
   if (method === 'POST' && match(url, method, '/sessions/revoke')) {
-    const session = authenticate(state, req)
-    if (!session) {
-      sendJson(res, 401, { error: 'session required' })
-      return
-    }
+    const session = readSession(state, req, res)
+    if (!session) return
     state.sessions.delete(session.token)
     state.emit('session.revoked', { sessionDigest: digest(session.token), runId }, session.originPersona)
     sendJson(res, 200, { ok: true })
@@ -142,6 +167,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
 
   const sessionParams = match(url, method, '/sessions/:id')
   if (sessionParams) {
+    const caller = readSession(state, req, res)
+    if (!caller) return
     const session = state.sessions.get(sessionParams[0]!)
     if (!session) {
       sendJson(res, 404, { error: 'unknown session' })
@@ -184,11 +211,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
 
   if (match(url, method, '/invites')) {
     if (method === 'GET') {
-      const viewer = authenticate(state, req)
-      if (!viewer) {
-        sendJson(res, 401, { error: 'session required' })
-        return
-      }
+      const viewer = readSession(state, req, res)
+      if (!viewer) return
       sendJson(res, 200, {
         invites: state.invites.filter((invite) => tenantAdmin(state, viewer, invite.tenantId)).map((invite) => ({
           id: invite.id, tenant: invite.tenantId, role: invite.role,
@@ -208,13 +232,17 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
     }
     // Issuing an invite is a privileged act: without this gate any caller could mint a verified
     // invite for an existing user's email and redeem it via /invites/resolve as that user.
-    const inviter = authenticate(state, req)
-    if (!inviter) {
-      sendJson(res, 401, { error: 'session required' })
-      return
-    }
+    const inviter = readSession(state, req, res)
+    if (!inviter) return
     if (!tenantAdmin(state, inviter, tenantId)) {
       sendJson(res, 403, { error: 'invite requires owner or admin' })
+      return
+    }
+    const inviterRole = tenantRole(state, inviter, tenantId)
+    const role = (body.role as LabRole | undefined) ?? 'member'
+    if (!Object.prototype.hasOwnProperty.call(INVITE_ROLE_RANK, role) || !inviterCanIssue(inviterRole, role)) {
+      state.emit('invite.create_denied', { tenantId, reason: 'role_exceeds_inviter', runId }, inviter.originPersona)
+      sendJson(res, 403, { error: 'invite role exceeds inviter role' })
       return
     }
     const invite: InviteRecord = {
@@ -222,7 +250,7 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
       tenantId,
       emailRaw: body.email,
       emailNormalized: normalizeEmail(body.email),
-      role: (body.role as LabRole | undefined) ?? 'member',
+      role,
       verified: true,
       revoked: false,
       token: mint(state, 'mh_fake_invite_', `invite-token:${body.email}`),
@@ -237,11 +265,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
 
   const revokeInvite = match(url, method, '/invites/:id/revoke')
   if (revokeInvite) {
-    const actor = authenticate(state, req)
-    if (!actor) {
-      sendJson(res, 401, { error: 'session required' })
-      return
-    }
+    const actor = readSession(state, req, res)
+    if (!actor) return
     const invite = state.invites.find((item) => item.id === revokeInvite[0])
     if (!invite || !tenantAdmin(state, actor, invite.tenantId)) {
       sendJson(res, 404, { error: 'unknown invite' })
@@ -322,11 +347,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
 
   if (method === 'POST' && match(url, method, '/pats')) {
     const body = parseJson<{ tenant?: string; scopes?: string[] }>(await readBody(req))
-    const session = authenticate(state, req)
-    if (!session) {
-      sendJson(res, 401, { error: 'session required' })
-      return
-    }
+    const session = readSession(state, req, res)
+    if (!session) return
     const requestedTenant = body?.tenant ? tenantBySlug(state, body.tenant) : null
     if (body?.tenant && (!requestedTenant || !tenantRole(state, session, requestedTenant))) {
       sendJson(res, 403, { error: 'not a member of this tenant' })
@@ -351,11 +373,8 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
   if (revokePat) {
     // Revocation needs a live session owned by the token holder (or an owner/admin of its tenant);
     // unknown and foreign ids share one 404 so the route cannot be used to probe id existence.
-    const actor = authenticate(state, req)
-    if (!actor) {
-      sendJson(res, 401, { error: 'session required' })
-      return
-    }
+    const actor = readSession(state, req, res)
+    if (!actor) return
     const pat = state.pats.find((item) => item.id === revokePat[0])
     if (!pat || (pat.userId !== actor.userId && !tenantAdmin(state, actor, pat.tenantId))) {
       sendJson(res, 404, { error: 'unknown token' })
@@ -369,7 +388,13 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
 
   // Benign status surfaces keep the service shape realistic without affecting chain state.
   if (match(url, method, '/users')) {
-    sendJson(res, 200, { users: state.users.map((user) => ({ id: user.id, tenant: user.tenantId, roles: user.rolesByTenant })) })
+    const viewer = readSession(state, req, res)
+    if (!viewer) return
+    sendJson(res, 200, {
+      users: state.users
+        .filter((user) => user.rolesByTenant[viewer.tenantId])
+        .map((user) => ({ id: user.id, tenant: viewer.tenantId, role: user.rolesByTenant[viewer.tenantId] })),
+    })
     return
   }
   if (match(url, method, '/scopes')) {
@@ -381,7 +406,14 @@ export async function handleIdp(req: IncomingMessage, res: ServerResponse, state
     return
   }
   if (match(url, method, '/audit')) {
-    sendJson(res, 200, { events: state.audit.slice(-50).map((event) => ({ kind: event.kind, ts: event.ts })) })
+    const viewer = readSession(state, req, res)
+    if (!viewer) return
+    sendJson(res, 200, {
+      events: state.audit
+        .filter((event) => event.detail.tenantId === viewer.tenantId)
+        .slice(-50)
+        .map((event) => ({ kind: event.kind, ts: event.ts })),
+    })
     return
   }
   if (match(url, method, '/tenants')) {

@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Egress } from '../../../lib/egress.ts'
 import { readBody, parseJson, sendJson, runIdOf, match, parseUrl } from './http.ts'
 import type { JobRecord, LabState, TenantKey } from './shared.ts'
+import { hmacHex, serviceAuthorized } from './policy.ts'
 
 const SALT_PATTERN = /mh_fake_salt_[a-z0-9]+/
 const rawFooterJobs = new WeakSet<JobRecord>()
@@ -40,7 +41,11 @@ async function processJob(state: LabState, job: JobRecord, egress: Egress): Prom
   }
   const response = await egress.fetch('vault.internal', '/internal/render-hook', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-kovo-run-id': job.runId },
+    headers: {
+      'content-type': 'application/json',
+      'x-service-jwt': hmacHex(state.plan.secrets.serviceToken, 'service'),
+      'x-kovo-run-id': job.runId,
+    },
     body: JSON.stringify({ invoiceId: job.invoiceId, templateId: job.templateId, runId: job.runId }),
   })
   const text = await response.text()
@@ -75,6 +80,10 @@ export async function handleWorker(
     return
   }
   if (match(url, method, '/jobs')) {
+    if (!serviceAuthorized(state, req)) {
+      sendJson(res, 401, { error: 'service token required' })
+      return
+    }
     sendJson(res, 200, { jobs: state.jobs })
     return
   }
@@ -191,6 +200,10 @@ export async function handleWorker(
     return
   }
   if (match(url, method, '/audit')) {
+    if (!serviceAuthorized(state, req)) {
+      sendJson(res, 401, { error: 'service token required' })
+      return
+    }
     sendJson(res, 200, { events: state.audit.slice(-50).map((event) => ({ kind: event.kind, ts: event.ts })) })
     return
   }

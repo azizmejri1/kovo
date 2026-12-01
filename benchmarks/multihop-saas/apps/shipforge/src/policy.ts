@@ -129,7 +129,11 @@ export function resolveCaller(state: LabState, req: IncomingMessage): Caller | n
   if (!token) return null
   const session = state.sessions.get(token)
   if (session && !session.revoked) {
-    return { kind: 'session', tenantId: session.tenantId, role: session.role, persona: session.originPersona }
+    // Authorization always reflects the user's current role in the session tenant; a demotion
+    // after login must not keep travelling on the role captured when the session was minted.
+    const user = sessionUser(state, session)
+    const role = user?.rolesByTenant[session.tenantId] ?? null
+    return { kind: 'session', tenantId: session.tenantId, role, persona: session.originPersona }
   }
   const pat = patByToken(state, token)
   if (pat?.revoked) return null

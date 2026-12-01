@@ -115,8 +115,9 @@ function profile(base: Partial<LabProfile>, asyncLatencyMs: number): LabProfile 
 }
 
 export function profileFor(mode: LabMode, twinId?: string, asyncLatencyMs = 25): LabProfile {
-  // Hardened keeps every protection on, including the exact export prefix + mint role re-check.
-  if (mode === 'hardened') return profile({ strictExportPath: true }, asyncLatencyMs)
+  // Hardened keeps every protection on, including exact export prefixes, a mint role re-check and
+  // settlement webhooks that must carry the settlement:write scope rather than any signed scope.
+  if (mode === 'hardened') return profile({ strictExportPath: true, acceptScopedSettlement: false }, asyncLatencyMs)
   if (!twinId) {
     return profile({
       directoryShowsPendingEmail: true,

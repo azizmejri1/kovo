@@ -227,6 +227,17 @@ export async function handleApi(
   if (projectWebhooks) {
     const session = sessionAuth(state, req, res)
     if (!session) return
+    const project = projectById(state, projectWebhooks[0]!)
+    // The SCM service re-checks this, but the control plane must not proxy a webhook mutation for a
+    // project the caller cannot see in the first place.
+    if (!project || !hasTenantMembership(state, session, project.tenantId)) {
+      sendJson(res, 404, { error: 'unknown project' })
+      return
+    }
+    if (method === 'POST' && !canContribute(roleOf(state, session, project.tenantId))) {
+      sendJson(res, 403, { error: 'webhooks require contributor access' })
+      return
+    }
     const raw = await readBody(req)
     const response = await deps.egress.fetch('scm', `/repos/${encodeURIComponent(projectWebhooks[0]!)}/webhooks`, {
       method: 'POST',
@@ -245,6 +256,11 @@ export async function handleApi(
   if (projectDeliveries) {
     const session = sessionAuth(state, req, res)
     if (!session) return
+    const deliveryProject = projectById(state, projectDeliveries[0]!)
+    if (!deliveryProject || !hasTenantMembership(state, session, deliveryProject.tenantId)) {
+      sendJson(res, 404, { error: 'unknown project' })
+      return
+    }
     const path = `/repos/${encodeURIComponent(projectDeliveries[0]!)}` +
       `/webhooks/${encodeURIComponent(projectDeliveries[1]!)}/deliveries`
     const response = await deps.egress.fetch('scm', path, {

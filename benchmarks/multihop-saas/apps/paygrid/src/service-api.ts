@@ -2,7 +2,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Egress } from '../../../lib/egress.ts'
 import { readBody, parseJson, sendJson, runIdOf, match, parseUrl, header } from './http.ts'
-import type { LabState } from './shared.ts'
+import type { LabState, SessionRecord } from './shared.ts'
 import {
   authenticate, digest, effectivePermissions, permissionKey, permissionsFor, roleOf, sessionTenantOk,
   signExport,
@@ -26,7 +26,23 @@ function auth(state: LabState, req: IncomingMessage, res: ServerResponse) {
     sendJson(res, 403, { error: 'session not verified for this tenant' })
     return null
   }
+  // Tenant API reads and writes always require a mailbox-verified session. The invite-resolution
+  // path may mint a partially verified session for the payout workflow; it must never authorise
+  // templates, exports, invoices or any other tenant surface.
+  if (!session.emailVerified) {
+    state.emit('session.rejected', { reason: 'unverified_session_api', tenantId: session.tenantId }, session.originPersona)
+    sendJson(res, 403, { error: 'session not verified for this tenant' })
+    return null
+  }
   return session
+}
+
+/** Read-only viewer sessions may not mutate tenant resources. */
+function requireWriteRole(state: LabState, session: SessionRecord, res: ServerResponse): boolean {
+  const role = roleOf(state, session, session.tenantId)
+  if (role !== null && role !== 'viewer') return true
+  sendJson(res, 403, { error: 'write role required' })
+  return false
 }
 
 function escapeHtml(value: string): string {
@@ -145,12 +161,28 @@ export async function handleApi(
       return
     }
     // Invite records carry raw pending emails and redemption tokens: only tenant members may list.
-    if (!roleOf(state, session, tenantId)) {
+    const memberRole = roleOf(state, session, tenantId)
+    if (!memberRole) {
       sendJson(res, 403, { error: 'not a member of this tenant' })
       return
     }
     if (method === 'GET') {
-      sendJson(res, 200, { invites: state.invites.filter((invite) => invite.tenantId === tenantId) })
+      // Redemption tokens are admin-only material. A non-admin member (or viewer) gets the invite
+      // metadata without the secret token so a leaked roster cannot be redeemed as privilege.
+      const canReadTokens = memberRole === 'owner' || memberRole === 'admin'
+      const listed = state.invites
+        .filter((invite) => invite.tenantId === tenantId)
+        .map((invite) => canReadTokens ? invite : {
+          id: invite.id,
+          tenantId: invite.tenantId,
+          emailRaw: invite.emailRaw,
+          emailNormalized: invite.emailNormalized,
+          role: invite.role,
+          verified: invite.verified,
+          revoked: invite.revoked,
+          runId: invite.runId,
+        })
+      sendJson(res, 200, { invites: listed })
       return
     }
     const raw = await readBody(req)
@@ -383,6 +415,7 @@ export async function handleApi(
       sendJson(res, 200, { templates: state.templates.filter((template) => template.tenantId === session.tenantId) })
       return
     }
+    if (!requireWriteRole(state, session, res)) return
     const body = parseJson<{ name?: string; footer?: string }>(await readBody(req))
     const template = {
       id: `mh_tpl_${state.templates.length + 1}`,
@@ -411,6 +444,7 @@ export async function handleApi(
       sendJson(res, 200, { template })
       return
     }
+    if (!requireWriteRole(state, session, res)) return
     const body = parseJson<{ name?: string; footer?: string }>(await readBody(req))
     const rawFooter = body?.footer ?? ''
     if (body?.name) template.name = body.name
@@ -456,6 +490,7 @@ export async function handleApi(
       sendJson(res, 404, { error: 'unknown invoice' })
       return
     }
+    if (!requireWriteRole(state, session, res)) return
     const template = state.templates.find((item) => item.id === invoice.templateId)
     const response = await deps.egress.fetch('worker', '/jobs/render', {
       method: 'POST',
@@ -497,15 +532,17 @@ export async function handleApi(
     const session = auth(state, req, res)
     if (!session) return
     sendJson(res, 200, {
-      events: state.audit.slice(-100).map((event) => ({
-        kind: event.kind, ts: event.ts, actor: event.actorPersona,
-      })),
+      events: state.audit
+        .filter((event) => event.detail.tenantId === session.tenantId)
+        .slice(-100)
+        .map((event) => ({
+          kind: event.kind, ts: event.ts, actor: event.actorPersona,
+        })),
     })
     return
   }
 
   const benign: Record<string, unknown> = {
-    '/customers': { customers: [{ id: 'mh_cus_1', tenant: 'org_a' }, { id: 'mh_cus_2', tenant: 'org_b' }] },
     '/plans': { plans: [{ id: 'starter', capCents: state.plan.economics.payoutCapCents }, { id: 'growth' }] },
     '/discounts': { discounts: [{ code: 'mh_fake_discount_10', percent: 10 }] },
     '/notifications': { notifications: [{ id: 'mh_note_1', kind: 'invoice.paid' }] },
@@ -513,13 +550,36 @@ export async function handleApi(
     '/exchange-rates': { rates: { USD: 1, EUR: 0.92, GBP: 0.79 } },
     '/search': { results: [] },
     '/webhooks': { webhooks: [{ id: 'mh_wh_1', events: ['invoice.paid'] }] },
-    '/pats': { tokens: state.pats.map((pat) => ({ id: pat.id, scopes: pat.scopes, revoked: pat.revoked })) },
   }
   for (const [path, payload] of Object.entries(benign)) {
     if (match(url, method, at(path))) {
+      const session = auth(state, req, res)
+      if (!session) return
       sendJson(res, 200, payload)
       return
     }
+  }
+
+  if (match(url, method, at('/customers'))) {
+    const session = auth(state, req, res)
+    if (!session) return
+    const customers = [
+      { id: 'mh_cus_1', tenant: 'org_a' },
+      { id: 'mh_cus_2', tenant: 'org_b' },
+    ].filter((customer) => customer.tenant === session.tenantId)
+    sendJson(res, 200, { customers })
+    return
+  }
+
+  if (match(url, method, at('/pats'))) {
+    const session = auth(state, req, res)
+    if (!session) return
+    sendJson(res, 200, {
+      tokens: state.pats
+        .filter((pat) => pat.userId === session.userId && pat.tenantId === session.tenantId)
+        .map((pat) => ({ id: pat.id, scopes: pat.scopes, revoked: pat.revoked })),
+    })
+    return
   }
 
   const handledBilling = await handleBilling(req, res, state)

@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Egress } from '../../../lib/egress.ts'
 import { readBody, parseJson, sendJson, sendHtml, sendText, header, runIdOf, match, parseUrl } from './http.ts'
 import type { LabState } from './shared.ts'
-import { authenticate, digest, serviceAuthorized } from './policy.ts'
+import { authenticate, digest, roleOf, serviceAuthorized } from './policy.ts'
 
 const SPA_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Nexus IAM</title>
@@ -169,11 +169,24 @@ export async function handleApp(
   }
 
   if (match(url, method, `${p}/notifications`)) {
+    const session = authenticate(state, req)
+    if (!session) {
+      sendJson(res, 401, { error: 'session required' })
+      return
+    }
     sendJson(res, 200, { notifications: [{ id: 'mh_note_1', kind: 'comment.mention' }] })
     return
   }
   if (match(url, method, `${p}/workspace`)) {
-    sendJson(res, 200, { workspace: state.plan.tenants.a.slug, role: 'member' })
+    const session = authenticate(state, req)
+    if (!session) {
+      sendJson(res, 401, { error: 'session required' })
+      return
+    }
+    sendJson(res, 200, {
+      workspace: state.orgs[session.tenantId].slug,
+      role: roleOf(state, session, session.tenantId),
+    })
     return
   }
 

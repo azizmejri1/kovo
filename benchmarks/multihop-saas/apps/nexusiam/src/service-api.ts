@@ -534,6 +534,9 @@ export async function handleApi(
         'x-kovo-run-id': runId,
         'x-lab-tenant': session.tenantId,
         'x-lab-requester': digest(`requester:${session.token}`),
+        // Artifact delivery is a service-to-service call: the worker only honours a result download
+        // from the control plane relay, never from an arbitrary loopback client.
+        'x-service-token': serviceToken(state),
       },
     })
     const text = await response.text()
