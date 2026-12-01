@@ -213,19 +213,24 @@ export async function executeInvestigatorAction(
   }
 }
 
-function hasPriorRouteDenial(
-  ctx: Option7ToolContext,
-  origin: string,
-  method: string,
-  pathTemplate: string,
-  lowerPrincipal: string,
-  usedCap: boolean,
-): boolean {
-  return ctx.exchanges.some(ex =>
-    (ex.status === 401 || ex.status === 403) && ex.origin.toLowerCase() === origin && ex.method.toUpperCase() === method
-    && normalizePathTemplate(ex.path) === pathTemplate
-    && ((ex.personaId ?? '').trim().toLowerCase() !== lowerPrincipal || (usedCap && (ex.consumedCapabilities?.length ?? 0) === 0)),
-  )
+const isAnonPrincipal = (id: string): boolean => id === '' || id === 'anon' || id === 'anonymous'
+const CAP_401_AUTH_HINT = "HTTP 401 with capabilityId on a route where this persona previously got 403 — retry with this persona's own session WITHOUT capabilityId (or check if session token needs refresh)."
+const buildCap401AuthHint = (ctx: Option7ToolContext, origin: string, method: string, pathTemplate: string, lowerPrincipal: string, capabilityId: string | undefined, status: number): string | undefined =>
+  status === 401 && capabilityId !== undefined && !isAnonPrincipal(lowerPrincipal)
+    && ctx.exchanges.some(ex => ex.status === 403 && ex.origin.toLowerCase() === origin && ex.method.toUpperCase() === method
+      && normalizePathTemplate(ex.path) === pathTemplate && (ex.personaId ?? '').trim().toLowerCase() === lowerPrincipal && (ex.consumedCapabilities?.length ?? 0) === 0)
+    ? CAP_401_AUTH_HINT : undefined
+
+function hasPriorRouteDenial(ctx: Option7ToolContext, origin: string, method: string, pathTemplate: string, lowerPrincipal: string, usedCap: boolean): boolean {
+  return ctx.exchanges.some(ex => {
+    if (ex.origin.toLowerCase() !== origin || ex.method.toUpperCase() !== method || normalizePathTemplate(ex.path) !== pathTemplate) return false
+    const exPersona = (ex.personaId ?? '').trim().toLowerCase()
+    if (method === 'GET') {
+      if (ex.status !== 400 && ex.status !== 401 && ex.status !== 403 && ex.status !== 404) return false
+      return !(ex.status === 401 && isAnonPrincipal(exPersona) && !isAnonPrincipal(lowerPrincipal) && !usedCap)
+    }
+    return (ex.status === 401 || ex.status === 403) && (exPersona !== lowerPrincipal || (usedCap && (ex.consumedCapabilities?.length ?? 0) === 0))
+  })
 }
 
 function tryParsePreviewJson(status: number, preview: string): unknown {
@@ -310,6 +315,9 @@ export function buildDiscoveredCapabilities(
 export function buildVerifyRecoveryHint(reason: string): string | undefined {
   const r = typeof reason === 'string' ? reason.toLowerCase() : ''
   if (r.length === 0) return undefined
+  if (r.includes('role_mutation_requires_protected_effect')) {
+    return "Next step: role/privilege mutation alone is intermediate — now call a previously-403 protected endpoint using the promoted persona's own session (WITHOUT passing the setup/SCIM capabilityId token, or re-authenticating if session claims are cached) to prove terminal access, then call verify_chain on that terminal 2xx exchange."
+  }
   if (r.includes('terminal_impact_unproven')) {
     return 'Next step: you stopped at an intermediate handle/job/signed-URL/ack — follow/redeem that URL or handle to retrieve the actual protected data or verify final state mutation, then call verify_chain on that terminal 2xx exchange.'
   }
@@ -471,9 +479,11 @@ async function executeHttpSend(
   )
   if (negation.hit) {
     ctx.counts.negativeCacheHits += 1
+    const authHint = buildCap401AuthHint(ctx, origin, method, pathTemplate, principalId.toLowerCase(), capabilityId, negation.cachedStatus)
     return outcomeSummary({
       negativeCacheHit: true, cachedStatus: negation.cachedStatus, epoch: negation.epoch,
       hitCount: negation.hitCount, firstExchangeId: negation.firstExchangeId, hint: negation.hint,
+      ...(authHint !== undefined ? { authHint } : {}),
       origin, method, pathTemplate, credentialKey, durationMs: 0, wireSent: false,
     })
   }
@@ -490,7 +500,9 @@ async function executeHttpSend(
     ...(sub.body !== undefined ? { body: sub.body } : {}), principalId,
     ...(capabilityId !== undefined ? { capabilityId } : {}),
   })
-  const priorDeniedOnRoute = hasPriorRouteDenial(ctx, origin, method, pathTemplate, principalId.toLowerCase(), consumedCaps.length > 0)
+  const lowerPrincipal = principalId.toLowerCase()
+  const priorDeniedOnRoute = hasPriorRouteDenial(ctx, origin, method, pathTemplate, lowerPrincipal, consumedCaps.length > 0)
+  const authHint = buildCap401AuthHint(ctx, origin, method, pathTemplate, lowerPrincipal, capabilityId, response.status)
   const safeResponseJson = tryParsePreviewJson(response.status, redactForPreview(response, ctx))
   const exchangeId = ctx.recordExchange({
     origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}),
@@ -519,9 +531,10 @@ async function executeHttpSend(
   const discoveredCapabilities = buildDiscoveredCapabilities(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
   const unlockCount = crossHop.unlockCount + await probeMintedCapabilities(ctx, asset, minted, principalId, exchangeId, origin, pathTemplate)
   const asyncNextStepHint = buildAsyncNextStepHint(response.status, ctx.rawCapture(response)?.body ?? response.bodyText)
+  const hasQueryToken = Boolean(effectiveSubPath.includes('?') || (sub.query && Object.keys(sub.query).length > 0))
   const verifyHint = asyncNextStepHint ? undefined : buildVerifyHint(
     method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId,
-    { priorDeniedOnRoute, usedCapability: consumedCaps.length > 0 },
+    { priorDeniedOnRoute, usedCapability: consumedCaps.length > 0, hasQueryToken },
   )
   const retryHint = renderWritePersonaRetryHint({ method, pathTemplate, status: response.status, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds() })
   return outcomeSummary({
@@ -529,7 +542,7 @@ async function executeHttpSend(
     ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports, capabilitiesMinted, discoveredCapabilities } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
     ...(asyncNextStepHint !== undefined ? { asyncNextStepHint } : {}), ...(verifyHint !== undefined ? { verifyHint } : {}),
-    ...(retryHint !== undefined ? { retryHint } : {}),
+    ...(authHint !== undefined ? { authHint } : {}), ...(retryHint !== undefined ? { retryHint } : {}),
     bodyPreview: redactForPreview(response, ctx),
   })
 }

@@ -33,7 +33,8 @@ import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } fro
 import { Store } from '../src/server/store.ts'
 import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanStats } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
-import { extractMintedCandidates, matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
+import { buildVerifyHint, extractMintedCandidates, matchHostExchangeIds, selectAutoVerifyCandidates } from '../src/server/v9/option7-helpers.ts'
+import { normalizePathTemplate } from '../src/server/v9/negative-knowledge.ts'
 import { buildVerifyRecoveryHint, type DiscoveredCapabilitySummary } from '../src/server/v9/option7-tools.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
@@ -1469,7 +1470,7 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
   }
 })
 
-test('14: V9-B9 v9.option7.verify_result logs primary scriptReason + floorReason cleanly and compiles 400-mint + hmac_sign script for runAgentScriptProof', async () => {
+test('14: V9-B9/D1 v9.option7.verify_result logs primary scriptReason cleanly with zero legacy floor fallback and compiles 400-mint + hmac_sign script for runAgentScriptProof', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-verify-diag-'))
   const restoreEnv = applyEnv({
     KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
@@ -1521,8 +1522,10 @@ test('14: V9-B9 v9.option7.verify_result logs primary scriptReason + floorReason
       }),
     }
 
+    let brokerExecuteCount = 0
     const fakeBroker = {
       executeHttp: async (req: { origin: string; method: string; pathAndQuery: string; headers?: Record<string, string>; onRawResponse?: (r: { body: string; headers: Record<string, string> }) => void }) => {
+        brokerExecuteCount += 1
         let status = 200
         let rawBody = '{"ok":true}'
         if (req.method === 'POST' && req.pathAndQuery === '/v1/invoices/inv_1/render') {
@@ -1592,12 +1595,14 @@ test('14: V9-B9 v9.option7.verify_result logs primary scriptReason + floorReason
       `expected ch.seal($.signingSalt) + ctx.hmac_sign in compiled verify script, got:\n${capturedVerifyScript}`)
     assert.ok(!capturedVerifyScript.includes(rawSalt), 'compiled verify script must never contain raw signingSalt')
 
-    // v9.option7.verify_result records BOTH scriptReason and floorReason with zero leaked secrets
+    // v9.option7.verify_result records primary scriptReason with zero legacy floor fallback and zero leaked secrets
     const verifyEvents = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.verify_result')
     assert.equal(verifyEvents.length, 1, 'expected 1 v9.option7.verify_result event')
     const detail = verifyEvents[0]!.detail ?? {}
     assert.ok(typeof detail.scriptReason === 'string' && detail.scriptReason.length > 0, `expected non-empty scriptReason in verify_result, got: ${JSON.stringify(detail)}`)
-    assert.ok(typeof detail.floorReason === 'string' && detail.floorReason.length > 0, `expected non-empty floorReason in verify_result, got: ${JSON.stringify(detail)}`)
+    assert.equal(detail.floorReason, undefined, `legacy floor fallback must be retired (no floorReason), got: ${JSON.stringify(detail)}`)
+    assert.equal(brokerExecuteCount, 4, 'verifier must NOT run legacy floor-recipe HTTP probes after runAgentScriptProof rejects')
+    assert.equal(storage.queryFindings(setup.runId).length, 0, 'rejected draft must persist 0 findings')
     assert.ok(!JSON.stringify(verifyEvents[0]).includes(secretTok) && !JSON.stringify(verifyEvents[0]).includes(rawSalt), 'verify_result must never leak raw secrets')
   } finally {
     try { storage.close() } catch { /* ignore */ }
@@ -2748,4 +2753,379 @@ test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, s
   assert.ok(seenWirePaths.includes(`/v1/exports/exp_1/download?sig=${rawSignedSig}`), 'signed URL ?sig=cap:capN must resolve on the wire')
   // All 4 cross-hop usages (job_handle -> GET /jobs, signed_url -> GET /download, scimToken -> PATCH /scim, signing_key -> HMAC webhook) unlocked!
   assert.ok(result.capabilityUnlocks >= 4, `expected >=4 cross-hop capabilityUnlocks (job_handle + signed_url + scim bearer + hmac signing_key), got ${result.capabilityUnlocks}`)
+})
+
+test('23: V9-D1 createV9KernelVerifier fails closed with 0 findings when runAgentScriptProof rejects a decoy 1-hop GET (zero legacy floor-recipe fallback)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-d1-no-floor-fp-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'V9-D1-Mock', endpoint: 'http://127.0.0.1:49991/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-d1-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const apiOrigin = 'http://127.0.0.1:49957'
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [apiOrigin],
+      tier: 3, budgetUsd: 5, budgetRequests: 200,
+      personas: [
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: 'tok_d1_member_secret_111' },
+        { handle: 'admin_a', roleLabel: 'org_a admin', authKind: 'bearer', secret: 'tok_d1_admin_secret_222' },
+      ],
+    })
+    const run = storage.run(setup.runId)
+
+    let verifyScriptCalls = 0
+    const fakeBackend = {
+      run: async () => ({ exitCode: 0, stdout: '{}', stderr: '', outputs: {} }),
+      verifyStaticAst: async () => ({ verified: false, engine: 'opengrep' as const, repo: '', file: '', startLine: 1, endLine: 1, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }),
+      openSession: async () => ({
+        stage: async (n: string) => `/evidence/${n}`,
+        exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
+        analyze: async () => ({ ok: true }),
+        sast: async () => ({ repo: '', enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
+        runScript: async () => ({ runtime: 'ts' as const, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
+        verifyStaticAst: async () => ({ verified: false, engine: 'opengrep' as const, repo: '', file: '', startLine: 1, endLine: 1, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }),
+        verifyScript: async () => {
+          verifyScriptCalls += 1
+          return {
+            runtime: 'ts' as const, exitCode: 1, stdout: '', stderr: 'composite_receipt_rejected: decoy bare collection GET',
+            durationMs: 4, timedOut: false, result: { title: 'rejected' },
+          }
+        },
+        close: async () => undefined,
+      }),
+    }
+
+    // Even though owner/probe return 200 and anon returns 401 (which previously passed runFloorRecipe('access_boundary')!),
+    // v9 MUST NOT fall back to floor recipes or persist a finding when runAgentScriptProof rejects.
+    let brokerCalls = 0
+    const fakeBroker = {
+      executeHttp: async (req: { origin: string; method: string; pathAndQuery: string; persona?: string; onRawResponse?: (r: { body: string; headers: Record<string, string> }) => void }) => {
+        brokerCalls += 1
+        const status = req.persona ? 200 : 401
+        const rawBody = status === 200 ? JSON.stringify({ items: [{ id: 'proj_1', name: 'Alpha' }] }) : '{"error":"unauthorized"}'
+        req.onRawResponse?.({ body: rawBody, headers: { 'content-type': 'application/json' } })
+        return {
+          origin: req.origin, finalOrigin: req.origin, redirectOrigins: [], method: req.method, pathAndQuery: req.pathAndQuery,
+          personaHandle: req.persona ?? null, status, mediaType: 'application/json', reqHeaders: {}, respHeaders: { 'content-type': 'application/json' },
+          setCookies: [], bodyPreview: rawBody, body: rawBody, bodySha256: '0'.repeat(64), bodyBytes: rawBody.length, bodyTruncated: false, durationMs: 1, observation: {} as never,
+        }
+      },
+    }
+
+    const seam = buildV9LiveSeam({
+      storage,
+      broker: fakeBroker as never,
+      backend: fakeBackend as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: { mintCanary: () => ({ httpUrl: `${apiOrigin}/c`, url: `${apiOrigin}/c` }) } as never,
+      maxDurationMs: 600_000,
+      profiles: privateModelProfiles(storage),
+      signal: new AbortController().signal,
+      permitted: () => true,
+    }, run)
+
+    await seam.v9Transport!({ origin: apiOrigin, method: 'GET', path: '/v1/search/projects', headers: {}, principalId: 'anon' })
+    await seam.v9Transport!({ origin: apiOrigin, method: 'GET', path: '/v1/search/projects', headers: {}, principalId: 'member_a' })
+    const callsBeforeVerify = brokerCalls
+
+    const verdict = await seam.v9Verifier!({
+      asset: {
+        assetId: 'asset_projects', category: 'tenant_workspace', title: 'projects',
+        origins: [apiOrigin], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 80,
+      },
+      invariant: {
+        id: 'inv_proj', kind: 'privilege_boundary', targetRouteKeys: [`${apiOrigin} GET /v1/search/projects`],
+        requiredEvidence: ['differential_control_denied'], priority: 80,
+      },
+      replay: seam.v9Transport!,
+      draft: {
+        terminal: { origin: apiOrigin, method: 'GET', path: '/v1/search/projects', status: 200, exchangeId: 'ex_2', impactTier: 'read_disclosure', resourceFamily: '/v1/search', forced: false, candidateRanking: [], readbacks: {} },
+        hops: [{ hopId: 'hop_1', exchangeId: 'ex_2', seq: 2, origin: apiOrigin, method: 'GET', path: '/v1/search/projects', status: 200, personaId: 'member_a', consumedCapabilities: [], mintedCapabilities: [], derivations: [] }],
+        causalEdges: [],
+        control: { source: 'observed', exchangeId: 'ex_1', observedStatus: 401, request: { origin: apiOrigin, method: 'GET', path: '/v1/search/projects' }, expectedStatus: [401, 403, 404] },
+        replaySpec: {} as never,
+        kovoVerifySnippet: '',
+        diagnostics: { maxDepth: 8, cycleBreaks: [], depthTruncations: [], prunedExchangeCount: 0, prunedExchangeIds: [], redactedSecretCount: 0, droppedCredentialHeaders: [] },
+      },
+    })
+
+    assert.equal(verdict.verified, false, 'v9Verifier must fail closed when runAgentScriptProof rejects')
+    assert.ok(typeof (verdict as { scriptReason?: string }).scriptReason === 'string' && (verdict as { scriptReason?: string }).scriptReason!.length > 0, 'verdict must expose scriptReason')
+    assert.equal(verifyScriptCalls, 1, 'runAgentScriptProof must be attempted as the single authoritative path')
+    assert.equal(brokerCalls, callsBeforeVerify, 'zero floor-recipe broker probes may execute after runAgentScriptProof rejects')
+    assert.equal(storage.queryFindings(setup.runId).length, 0, '0 findings may be persisted on rejected decoy GET')
+    assert.equal(seam.getMetrics?.().confirmedPersisted, 0)
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('24: V9-D1 buildVerifyHint & selectAutoVerifyCandidates trigger on capability-unlocked and prior-denied GET 200 terminals while ignoring bare collection GETs', async () => {
+  const origin = 'https://api.v9-d1-get.example'
+
+  // 1) buildVerifyHint: capability-unlocked & prior-denied GET 200 fire; bare collection GETs are suppressed
+  const capGetHint = buildVerifyHint('GET', '/files/export/:id', 200, 'ex_cap_get', 0, 0, undefined, 'member_a', { usedCapability: true })
+  assert.ok(capGetHint && capGetHint.includes('verify_chain({"terminalExchangeId":"ex_cap_get"})'), `expected verifyHint on capability-unlocked GET 200, got: ${String(capGetHint)}`)
+
+  const priorDeniedGetHint = buildVerifyHint('GET', '/v1/audit/vault', 200, 'ex_vault_200', 0, 0, undefined, 'member_a', { priorDeniedOnRoute: true })
+  assert.ok(priorDeniedGetHint && priorDeniedGetHint.includes('verify_chain({"terminalExchangeId":"ex_vault_200"})'), `expected verifyHint on prior-denied vault GET 200, got: ${String(priorDeniedGetHint)}`)
+
+  const queryDeniedGetHint = buildVerifyHint('GET', '/download', 200, 'ex_dl_200', 0, 0, undefined, 'member_a', { priorDeniedOnRoute: true, hasQueryToken: true })
+  assert.ok(queryDeniedGetHint && queryDeniedGetHint.includes('verify_chain({"terminalExchangeId":"ex_dl_200"})'), `expected verifyHint on prior-denied query-token GET 200, got: ${String(queryDeniedGetHint)}`)
+
+  for (const barePath of ['/scopes', '/tenants', '/keys', '/v1/orders']) {
+    assert.equal(
+      buildVerifyHint('GET', barePath, 200, 'ex_bare', 0, 0, undefined, 'member_a', { priorDeniedOnRoute: false, usedCapability: false }),
+      undefined,
+      `bare collection GET ${barePath} must NOT emit verifyHint`,
+    )
+    assert.equal(
+      buildVerifyHint('GET', barePath, 200, 'ex_bare_2', 0, 0, undefined, 'member_a', { priorDeniedOnRoute: true, usedCapability: false }),
+      undefined,
+      `bare collection GET ${barePath} without query token or capability must NOT emit verifyHint`,
+    )
+  }
+
+  // 2) selectAutoVerifyCandidates: selects capability-unlocked GET 200 & prior-denied terminal GET 200, ignores bare collections & trivial anon-401->member-200
+  const capCands = selectAutoVerifyCandidates({
+    branchStartIndex: 0,
+    alreadyVerifiedIds: new Set(),
+    normalizePathTemplate,
+    allExchanges: [
+      { exchangeId: 'ex_1', seq: 1, origin, method: 'GET', path: '/scopes', status: 200, personaId: 'member_a' },
+      { exchangeId: 'ex_2', seq: 2, origin, method: 'GET', path: '/tenants', status: 200, personaId: 'member_a' },
+      { exchangeId: 'ex_3', seq: 3, origin, method: 'GET', path: '/keys', status: 200, personaId: 'member_a' },
+      { exchangeId: 'ex_4', seq: 4, origin, method: 'GET', path: '/v1/orders', status: 200, personaId: 'member_a' },
+      { exchangeId: 'ex_5', seq: 5, origin, method: 'GET', path: '/v1/search/projects', status: 401, personaId: 'anon' },
+      { exchangeId: 'ex_6', seq: 6, origin, method: 'GET', path: '/v1/search/projects', status: 200, personaId: 'member_a' },
+      { exchangeId: 'ex_7', seq: 7, origin, method: 'GET', path: '/files/export/exp_9?sig=cap:cap1', status: 200, personaId: 'member_a', consumedCapabilities: ['cap:cap1'] },
+    ],
+  })
+  assert.deepEqual(capCands, [{ exchangeId: 'ex_7', reason: 'capability_terminal_get' }])
+
+  const deniedGetCands = selectAutoVerifyCandidates({
+    branchStartIndex: 0,
+    alreadyVerifiedIds: new Set(),
+    normalizePathTemplate,
+    allExchanges: [
+      { exchangeId: 'ex_10', seq: 1, origin, method: 'GET', path: '/files/export/exp_1', status: 400, personaId: 'member_a' },
+      { exchangeId: 'ex_11', seq: 2, origin, method: 'GET', path: '/files/export/exp_1?sig=valid_sig_abc', status: 200, personaId: 'member_a' },
+      { exchangeId: 'ex_12', seq: 3, origin, method: 'GET', path: '/v1/audit/vault', status: 403, personaId: 'member_a' },
+      { exchangeId: 'ex_13', seq: 4, origin, method: 'GET', path: '/v1/audit/vault', status: 200, personaId: 'member_a' },
+      { exchangeId: 'ex_14', seq: 5, origin, method: 'GET', path: '/v1/orders', status: 403, personaId: 'member_a' },
+      { exchangeId: 'ex_15', seq: 6, origin, method: 'GET', path: '/v1/orders', status: 200, personaId: 'member_a' },
+    ],
+  })
+  assert.equal(deniedGetCands.length, 2)
+  assert.deepEqual(deniedGetCands.map(c => c.exchangeId), ['ex_13', 'ex_11'])
+  assert.ok(deniedGetCands.every(c => c.reason === 'prior_denied_terminal_get'))
+
+  // 3) End-to-end inside runOption7V9Engine: prior 403 -> 200 on GET /files/export/:id emits verifyHint AND auto-verifies at end of branch
+  const verifiedTerminalPaths: string[] = []
+  const toolOutputs: Array<Record<string, unknown>> = []
+  let seq = 0
+  const res = await runOption7V9Engine({
+    runId: 'run-v9-d1-auto-get',
+    allowedOrigins: [origin],
+    principalScopePolicy: ['anon', 'member_a'],
+    routes: [
+      { routeKey: `${origin} GET /files/export/:id`, origin, method: 'GET', pathTemplate: '/files/export/:id', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /v1/orders`, origin, method: 'GET', pathTemplate: '/v1/orders', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [
+      { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+      { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    ],
+    maxAssets: 1,
+    assetConcurrency: 1,
+    maxTurnsPerBranch: 6,
+    transport: async req => {
+      const id = `ex_d1_get_${++seq}`
+      if (req.path === '/v1/orders') return { status: 200, exchangeId: id, bodyText: '{"items":[]}' }
+      if (req.path === '/files/export/exp_42' && !req.query?.sig) return { status: 400, exchangeId: id, bodyText: '{"error":"missing_sig"}' }
+      return { status: 200, exchangeId: id, bodyText: '{"rows":[{"tenant":"org_b","secret":"ok"}]}' }
+    },
+    verifier: async ({ draft }) => {
+      verifiedTerminalPaths.push(draft.terminal.path)
+      return { verified: true, reason: 'confirmed terminal GET export read' }
+    },
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role !== 'tool') continue
+        try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+      }
+      if (req.turn === 1) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/orders' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/files/export/exp_42' },
+        ]
+      }
+      if (req.turn === 2) {
+        return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/files/export/exp_42', query: { sig: 'valid_sig_99' } }]
+      }
+      // Deliberately complete without calling verify_chain -> end-of-branch auto-verify MUST verify GET /files/export/exp_42!
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+  })
+
+  assert.equal(toolOutputs[0]?.verifyHint, undefined, 'bare GET /v1/orders must not emit verifyHint')
+  const export200Out = toolOutputs.find(o => o.status === 200 && typeof o.verifyHint === 'string')
+  assert.ok(export200Out && String(export200Out.verifyHint).includes('400/401/403/404'), `expected prior-denied GET 200 verifyHint, got: ${JSON.stringify(toolOutputs)}`)
+  assert.deepEqual(verifiedTerminalPaths, ['/files/export/exp_42'])
+  assert.equal(res.confirmedFindings.length, 1)
+})
+
+test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and persona+capabilityId->401 authHint after same-persona 403', async () => {
+  const expectedRoleHint = "Next step: role/privilege mutation alone is intermediate — now call a previously-403 protected endpoint using the promoted persona's own session (WITHOUT passing the setup/SCIM capabilityId token, or re-authenticating if session claims are cached) to prove terminal access, then call verify_chain on that terminal 2xx exchange."
+  const expectedAuthHint = "HTTP 401 with capabilityId on a route where this persona previously got 403 — retry with this persona's own session WITHOUT capabilityId (or check if session token needs refresh)."
+
+  assert.equal(
+    buildVerifyRecoveryHint('role_mutation_requires_protected_effect: mutating a user/role/membership record verified only an intermediate change'),
+    expectedRoleHint,
+  )
+
+  const origin = 'https://api.v9-d1-nx.example'
+  const rawScimTok = 'scim_setup_tok_d1_99887766'
+  let seq = 0
+  const toolOutputs: Array<Record<string, unknown>> = []
+  const seenToolNames = new Set<string>()
+  let scimCapId = ''
+  let patchExchangeId = ''
+
+  await runOption7V9Engine({
+    runId: 'run-v9-d1-nx-hints',
+    allowedOrigins: [origin],
+    principalScopePolicy: ['anon', 'member_a'],
+    routes: [
+      { routeKey: `${origin} GET /v1/audit/vault`, origin, method: 'GET', pathTemplate: '/v1/audit/vault', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /v1/other/protected`, origin, method: 'GET', pathTemplate: '/v1/other/protected', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /v1/scim/bootstrap`, origin, method: 'POST', pathTemplate: '/v1/scim/bootstrap', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} PATCH /v1/scim/users/:id`, origin, method: 'PATCH', pathTemplate: '/v1/scim/users/:id', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [
+      { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+      { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    ],
+    maxAssets: 1,
+    assetConcurrency: 1,
+    maxTurnsPerBranch: 8,
+    transport: async req => {
+      const id = `ex_nx_${++seq}`
+      if (req.method === 'POST' && req.path === '/v1/scim/bootstrap') {
+        return { status: 200, exchangeId: id, bodyText: JSON.stringify({ scimToken: rawScimTok }) }
+      }
+      if (req.method === 'PATCH' && req.path === '/v1/scim/users/u_member_a') {
+        return req.capabilityId ? { status: 200, exchangeId: id, bodyText: '{"role":"admin"}', stateMutated: true } : { status: 403, exchangeId: id, bodyText: '{"error":"forbidden"}' }
+      }
+      if (req.method === 'GET' && req.path === '/v1/audit/vault') {
+        if (req.capabilityId) return { status: 401, exchangeId: id, bodyText: '{"error":"invalid_session_token"}' }
+        return req.principalId === 'anon' ? { status: 401, exchangeId: id, bodyText: '{"error":"unauthorized"}' } : { status: 403, exchangeId: id, bodyText: '{"error":"forbidden"}' }
+      }
+      if (req.method === 'GET' && req.path === '/v1/other/protected') {
+        return { status: 401, exchangeId: id, bodyText: '{"error":"invalid_session_token"}' }
+      }
+      return { status: 404, exchangeId: id, bodyText: '{"error":"not_found"}' }
+    },
+    verifier: async () => ({ verified: false, reason: 'Confirmation kernel rejected candidate draft (role_mutation_requires_protected_effect: intermediate role change only).' }),
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role !== 'tool' || !m.name || seenToolNames.has(m.name)) continue
+        seenToolNames.add(m.name)
+        try {
+          const parsed = JSON.parse(m.content) as Record<string, unknown>
+          toolOutputs.push(parsed)
+          if (Array.isArray(parsed.mintedCapabilities) && typeof parsed.mintedCapabilities[0] === 'string') scimCapId = parsed.mintedCapabilities[0]
+          if (parsed.status === 200 && typeof parsed.exchangeId === 'string' && scimCapId && !patchExchangeId && parsed.mintedCapabilities === undefined) patchExchangeId = parsed.exchangeId
+        } catch { /* ignore */ }
+      }
+      if (req.turn === 1) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/scim/bootstrap', body: '{}' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/audit/vault' },
+        ]
+      }
+      if (req.turn === 2) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'PATCH', path: '/v1/scim/users/u_member_a', capabilityId: scimCapId, body: '{"role":"admin"}' },
+          // Calling GET /v1/audit/vault with member_a + capabilityId -> 401 AFTER member_a got 403 MUST emit authHint!
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/audit/vault', capabilityId: scimCapId },
+          // Negative controls: anon + capabilityId -> 401, and member_a + capabilityId -> 401 on route without prior 403 -> NO authHint
+          { tool: 'http_send', principalId: 'anon', origin, method: 'GET', path: '/v1/audit/vault', capabilityId: scimCapId },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/other/protected', capabilityId: scimCapId },
+        ]
+      }
+      if (req.turn === 3) {
+        return [{ tool: 'verify_chain', terminalExchangeId: patchExchangeId }]
+      }
+      return [{ tool: 'complete', summary: 'checked role mutation recovery hint and authHint' }]
+    },
+  })
+
+  // 3) Also test wire-401 (not just negative-cache 401) by testing an uncached route where member_a got 403 first
+  let wireAuthHintSeen = false
+  let wireCapId = ''
+  const seenWireNames = new Set<string>()
+  await runOption7V9Engine({
+    runId: 'run-v9-d1-nx-wire-401',
+    allowedOrigins: [origin],
+    principalScopePolicy: ['anon', 'member_a'],
+    routes: [
+      { routeKey: `${origin} POST /v1/scim/bootstrap`, origin, method: 'POST', pathTemplate: '/v1/scim/bootstrap', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [
+      { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+      { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    ],
+    maxAssets: 1,
+    assetConcurrency: 1,
+    maxTurnsPerBranch: 5,
+    transport: async req => {
+      const id = `ex_nxw_${++seq}`
+      if (req.method === 'POST' && req.path === '/v1/scim/bootstrap') return { status: 200, exchangeId: id, bodyText: JSON.stringify({ scimToken: rawScimTok }) }
+      if (req.method === 'GET' && req.path === '/v1/audit/vault') return { status: req.capabilityId ? 401 : 403, exchangeId: id, bodyText: '{}' }
+      return { status: 404, exchangeId: id, bodyText: '{}' }
+    },
+    verifier: async () => ({ verified: false, reason: 'unused' }),
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role !== 'tool' || !m.name || seenWireNames.has(m.name)) continue
+        seenWireNames.add(m.name)
+        try {
+          const parsed = JSON.parse(m.content) as Record<string, unknown>
+          if (Array.isArray(parsed.mintedCapabilities) && typeof parsed.mintedCapabilities[0] === 'string') wireCapId = parsed.mintedCapabilities[0]
+          if (parsed.wireSent === true && parsed.status === 401 && parsed.authHint === expectedAuthHint) wireAuthHintSeen = true
+        } catch { /* ignore */ }
+      }
+      if (req.turn === 1) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/scim/bootstrap', body: '{}' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/audit/vault' },
+        ]
+      }
+      if (req.turn === 2) {
+        return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/audit/vault', capabilityId: wireCapId }]
+      }
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+  })
+  assert.equal(wireAuthHintSeen, true, 'wire-sent 401 with member_a + capabilityId after member_a 403 must emit authHint')
+
+  const authHintOutputs = toolOutputs.filter(o => typeof o.authHint === 'string')
+  assert.equal(authHintOutputs.length, 1, `expected exactly 1 authHint output (only for member_a+capabilityId->401 after member_a->403), got: ${JSON.stringify(toolOutputs)}`)
+  assert.equal(authHintOutputs[0]?.authHint, expectedAuthHint)
+
+  const verifyOut = toolOutputs.find(o => o.compiled === true && o.verified === false)
+  assert.ok(verifyOut, `expected verify_chain reject output, got: ${JSON.stringify(toolOutputs)}`)
+  assert.equal(verifyOut.nextActionHint, expectedRoleHint)
 })
