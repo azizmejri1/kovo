@@ -1,0 +1,584 @@
+/**
+ * V9-A1 Proxy Grid — per-run cross-origin authorization state lattice: routes, principals,
+ * minted capabilities, recorded observations, unlocked transitions, state epochs, and the
+ * negative-knowledge cache. `ProxyGrid` registers itself in a module-level run-keyed map drained
+ * by `runAllRunDisposers(runId)` (R2-08 run-scoped disposal), disposes every internal collection
+ * deterministically, and never accepts unwired state.
+ *
+ * Broker-boundary enforcement is STRICT fail-closed: `assertPrincipalAllowed` throws
+ * `PrincipalScopeDeniedError` on any denial, empty allowlist, or missing/blank principal id — it
+ * never returns a boolean fail-open. `renderCompactSummary` is a strictly one-way, pure read-only
+ * formatter (deterministic regardless of insertion order; capability `valueDigest` shown as a
+ * prefix only — raw secret material never renders).
+ */
+import { registerRunDisposer } from '../run-disposers.ts'
+import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
+import { probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
+import type { BrokerSendFn, CapabilityProbeOptions, CapabilityProbeTarget, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
+
+export interface GridRoute {
+  routeKey: string
+  origin: string
+  method: string
+  pathTemplate: string
+  authSchemes: string[]
+  isMutation: boolean
+  isAuthInfra: boolean
+  authoritative: boolean
+}
+
+export interface GridPrincipal {
+  id: string
+  tenantId: string
+  role: string
+  privilegeTier: 'anon' | 'low' | 'mid' | 'high' | 'service'
+  authState: 'active' | 'revoked' | 'unverified'
+  multiTenant: boolean
+}
+
+export interface GridCapability {
+  id: string
+  kind: 'session' | 'scoped_token' | 'api_key' | 'signing_key' | 'header_token'
+  transport: { kind: 'bearer' | 'header' | 'cookie' | 'query' | 'signing_key'; headerName?: string; queryParam?: string }
+  mintedOrigin: string
+  mintedByExchangeId: string
+  parentExchangeIds: string[]
+  ownerTenant?: string
+  ownerPrincipalId?: string
+  valueDigest: string
+  revoked?: boolean
+}
+
+export interface GridObservation {
+  routeKey: string
+  credentialKey: string
+  status: number
+  stateEpoch: number
+  exchangeId: string
+  observedAt: number
+  diffFromControl?: 'opened_2xx' | 'cross_tenant_data' | 'state_mutated' | 'revoked_accepted' | 'none'
+}
+
+export interface PrincipalScopePolicy {
+  readonly allowedPrincipalIds: readonly string[]
+  readonly policyName?: string
+  readonly stage?: string
+}
+
+export interface UnlockedTransition {
+  readonly routeKey: string
+  readonly origin: string
+  readonly method: string
+  readonly pathTemplate: string
+  readonly credentialKey: string
+  readonly fromStatus: number | null
+  readonly fromCredentialKey: string | null
+  readonly toStatus: number
+  readonly stateEpoch: number
+  readonly exchangeId: string
+  readonly diffFromControl: Exclude<NonNullable<GridObservation['diffFromControl']>, 'none'>
+}
+
+export interface StateEpochChange {
+  readonly epoch: number
+  readonly reason: string
+  readonly invalidatedNegativeEntries: number
+  readonly bumpedAt: number
+}
+
+export interface ProxyGridOptions {
+  /** Owning scan run; a non-empty runId auto-registers the grid for `runAllRunDisposers(runId)` disposal. */
+  readonly runId?: string | null
+}
+
+/** Structured fail-closed denial carrying the exact allowlist plus enforcement context. */
+export class PrincipalScopeDeniedError extends Error {
+  readonly code = 'PRINCIPAL_SCOPE_DENIED'
+  readonly principalId: string
+  readonly allowedPrincipalIds: readonly string[]
+  readonly origin?: string
+  readonly routeKey?: string
+  readonly policyName?: string
+  readonly stage?: string
+
+  constructor(
+    message: string,
+    details: {
+      principalId: string
+      allowedPrincipalIds: readonly string[]
+      origin?: string
+      routeKey?: string
+      policyName?: string
+      stage?: string
+    },
+  ) {
+    super(message)
+    this.name = 'PrincipalScopeDeniedError'
+    this.principalId = details.principalId
+    this.allowedPrincipalIds = [...details.allowedPrincipalIds]
+    if (details.origin !== undefined) this.origin = details.origin
+    if (details.routeKey !== undefined) this.routeKey = details.routeKey
+    if (details.policyName !== undefined) this.policyName = details.policyName
+    if (details.stage !== undefined) this.stage = details.stage
+  }
+}
+
+function isPrincipalScopePolicy(policy: PrincipalScopePolicy | readonly string[]): policy is PrincipalScopePolicy {
+  return !Array.isArray(policy)
+}
+
+function normalizeAllowlist(ids: readonly string[]): string[] {
+  return ids
+    .filter((id): id is string => typeof id === 'string')
+    .map(id => id.trim())
+    .filter(id => id.length > 0)
+}
+
+function buildDenialMessage(
+  principalId: string,
+  allowed: readonly string[],
+  policyName: string | undefined,
+  stage: string | undefined,
+  context: { origin?: string; routeKey?: string; principal?: GridPrincipal },
+): string {
+  const parts = [
+    `principal '${principalId.length > 0 ? principalId : '(none)'}' is not in the broker-boundary allowlist`,
+    `allowlist (${allowed.length}): ${allowed.join(', ')}`,
+    policyName !== undefined && policyName.length > 0 ? `policy '${policyName}'` : '',
+    stage !== undefined && stage.length > 0 ? `stage '${stage}'` : '',
+    context.origin !== undefined && context.origin.length > 0 ? `origin '${context.origin}'` : '',
+    context.routeKey !== undefined && context.routeKey.length > 0 ? `route '${context.routeKey}'` : '',
+    context.principal !== undefined
+      ? `principal role '${context.principal.role}' tier '${context.principal.privilegeTier}' authState '${context.principal.authState}'`
+      : '',
+  ]
+  return `Principal scope denied: ${parts.filter(part => part.length > 0).join('; ')}.`
+}
+
+/**
+ * STRICT fail-closed principal allowlist gate. An empty (or all-blank) allowlist, a missing/blank
+ * principal id, or any id outside the trimmed allowlist throws `PrincipalScopeDeniedError` with
+ * structured metadata — never a boolean fail-open return.
+ */
+export function assertPrincipalAllowed(
+  principalId: string | null | undefined,
+  policy: PrincipalScopePolicy | readonly string[],
+  context: { origin?: string; routeKey?: string; principal?: GridPrincipal } = {},
+): void {
+  const policyObject: PrincipalScopePolicy | undefined = isPrincipalScopePolicy(policy) ? policy : undefined
+  const policyName = policyObject?.policyName
+  const stage = policyObject?.stage
+  const allowed = normalizeAllowlist(isPrincipalScopePolicy(policy) ? policy.allowedPrincipalIds : policy)
+  const trimmedId = typeof principalId === 'string' ? principalId.trim() : ''
+  const deny = (): never => {
+    throw new PrincipalScopeDeniedError(
+      buildDenialMessage(trimmedId, allowed, policyName, stage, context),
+      {
+        principalId: trimmedId,
+        allowedPrincipalIds: allowed,
+        origin: context.origin,
+        routeKey: context.routeKey,
+        policyName,
+        stage,
+      },
+    )
+  }
+  if (allowed.length === 0) deny()
+  const allowSet = new Set(allowed)
+  if (trimmedId.length === 0) deny()
+  if (!allowSet.has(trimmedId)) deny()
+}
+
+/** Module-level per-run grid registry, drained by `Execution.cleanupRunState(runId)` via run disposers. */
+const proxyGridsByRun = new Map<string, ProxyGrid>()
+
+registerRunDisposer('v9:proxy-grid', (runId: string): void => {
+  const grid = proxyGridsByRun.get(runId)
+  if (grid) {
+    proxyGridsByRun.delete(runId)
+    grid.dispose()
+  }
+})
+
+function requireNonEmpty(value: string, field: string): string {
+  const trimmed = value.trim()
+  if (!trimmed) throw new Error(`ProxyGrid requires a non-empty ${field}.`)
+  return trimmed
+}
+
+function observationPairKey(routeKey: string, credentialKey: string): string {
+  return `${routeKey}\u241f${credentialKey}`
+}
+
+function isMeaningfulDiff(
+  diff: GridObservation['diffFromControl'],
+): diff is Exclude<NonNullable<GridObservation['diffFromControl']>, 'none'> {
+  return diff !== undefined && diff !== 'none'
+}
+
+function latestUnderOtherCredential(observations: readonly GridObservation[], credentialKey: string): GridObservation | null {
+  for (let i = observations.length - 1; i >= 0; i -= 1) {
+    const prior = observations[i]!
+    if (prior.credentialKey !== credentialKey) return prior
+  }
+  return null
+}
+
+function latestDeniedUnderOtherCredential(
+  observations: readonly GridObservation[],
+  credentialKey: string,
+): GridObservation | null {
+  for (let i = observations.length - 1; i >= 0; i -= 1) {
+    const prior = observations[i]!
+    if ((prior.status === 401 || prior.status === 403) && prior.credentialKey !== credentialKey) return prior
+  }
+  return null
+}
+
+function fitLinesToCharBudget(lines: readonly string[], budget: number): string {
+  const out: string[] = []
+  let used = 0
+  for (const line of lines) {
+    const cost = out.length === 0 ? line.length : line.length + 1
+    if (used + cost > budget) {
+      if (out.length === 0) return line.slice(0, budget)
+      break
+    }
+    out.push(line)
+    used += cost
+  }
+  return out.join('\n')
+}
+
+export class ProxyGrid {
+  readonly negativeCache: NegativeKnowledgeCache
+  private readonly runId: string | null
+  private readonly routes = new Map<string, GridRoute>()
+  private readonly principals = new Map<string, GridPrincipal>()
+  private readonly capabilities = new Map<string, GridCapability>()
+  private readonly observationsByRoute = new Map<string, GridObservation[]>()
+  private readonly latestByCredential = new Map<string, GridObservation>()
+  private readonly observationLog: GridObservation[] = []
+  private readonly unlockedTransitions: UnlockedTransition[] = []
+  private readonly epochChanges: StateEpochChange[] = []
+  private stateEpochValue = 0
+  private disposed = false
+
+  constructor(options: ProxyGridOptions = {}) {
+    this.negativeCache = new NegativeKnowledgeCache()
+    const runId = typeof options.runId === 'string' ? options.runId.trim() : ''
+    this.runId = runId.length > 0 ? runId : null
+    if (this.runId) {
+      const prior = proxyGridsByRun.get(this.runId)
+      if (prior) prior.dispose()
+      proxyGridsByRun.set(this.runId, this)
+    }
+  }
+
+  upsertRoute(route: GridRoute): GridRoute {
+    this.ensureLive()
+    const stored: GridRoute = {
+      routeKey: requireNonEmpty(route.routeKey, 'routeKey'),
+      origin: requireNonEmpty(route.origin, 'route origin'),
+      method: requireNonEmpty(route.method, 'route method').toUpperCase(),
+      pathTemplate: normalizePathTemplate(route.pathTemplate),
+      authSchemes: route.authSchemes.map(scheme => scheme.trim()),
+      isMutation: route.isMutation === true,
+      isAuthInfra: route.isAuthInfra === true,
+      authoritative: route.authoritative === true,
+    }
+    this.routes.set(stored.routeKey, stored)
+    return stored
+  }
+
+  registerPrincipal(principal: GridPrincipal): GridPrincipal {
+    this.ensureLive()
+    const stored: GridPrincipal = {
+      id: requireNonEmpty(principal.id, 'principal id'),
+      tenantId: principal.tenantId.trim(),
+      role: principal.role.trim(),
+      privilegeTier: principal.privilegeTier,
+      authState: principal.authState,
+      multiTenant: principal.multiTenant === true,
+    }
+    this.principals.set(stored.id, stored)
+    return stored
+  }
+
+  recordCapability(capability: GridCapability): GridCapability {
+    this.ensureLive()
+    const stored: GridCapability = {
+      id: requireNonEmpty(capability.id, 'capability id'),
+      kind: capability.kind,
+      transport: { ...capability.transport },
+      mintedOrigin: requireNonEmpty(capability.mintedOrigin, 'capability mintedOrigin'),
+      mintedByExchangeId: capability.mintedByExchangeId.trim(),
+      parentExchangeIds: [...capability.parentExchangeIds],
+      ...(capability.ownerTenant !== undefined ? { ownerTenant: capability.ownerTenant } : {}),
+      ...(capability.ownerPrincipalId !== undefined ? { ownerPrincipalId: capability.ownerPrincipalId } : {}),
+      valueDigest: requireNonEmpty(capability.valueDigest, 'capability valueDigest'),
+      ...(capability.revoked !== undefined ? { revoked: capability.revoked } : {}),
+    }
+    this.capabilities.set(stored.id, stored)
+    return stored
+  }
+
+  /**
+   * Record one observed exchange. Infers `diffFromControl` when omitted (2xx after a prior
+   * 401/403 under a different credential -> `opened_2xx`; 2xx under a revoked principal or
+   * revoked capability credential -> `revoked_accepted`), stores per-(routeKey, credentialKey)
+   * history + latest views, captures meaningful transitions, and feeds state-stable denials
+   * into the negative cache (`401`/`403` always; `404` only on authoritative routes; never for
+   * `state_mutated` differentials).
+   */
+  recordObservation(observation: GridObservation): GridObservation {
+    this.ensureLive()
+    const routeKey = requireNonEmpty(observation.routeKey, 'observation routeKey')
+    const credentialKey = requireNonEmpty(observation.credentialKey, 'observation credentialKey')
+    const priors = this.observationsByRoute.get(routeKey) ?? []
+    const diff = observation.diffFromControl ?? this.inferDiffFromControl(observation, priors)
+    const stored: GridObservation = {
+      routeKey,
+      credentialKey,
+      status: observation.status,
+      stateEpoch: observation.stateEpoch,
+      exchangeId: observation.exchangeId,
+      observedAt: observation.observedAt,
+      ...(diff !== undefined ? { diffFromControl: diff } : {}),
+    }
+    this.observationLog.push(stored)
+    const history = this.observationsByRoute.get(routeKey)
+    if (history) history.push(stored)
+    else this.observationsByRoute.set(routeKey, [stored])
+    this.latestByCredential.set(observationPairKey(routeKey, credentialKey), stored)
+    if (isMeaningfulDiff(diff)) this.recordTransition(routeKey, credentialKey, stored, priors, diff)
+    const route = this.routes.get(routeKey)
+    if (route) this.recordNegativeFromObservation(route, stored)
+    return stored
+  }
+
+  /** Advance the state epoch: drop every negative proof proven before it and record the change. */
+  bumpStateEpoch(reason: string): number {
+    this.ensureLive()
+    const trimmed = requireNonEmpty(reason, 'epoch bump reason')
+    this.stateEpochValue += 1
+    const invalidated = this.negativeCache.invalidateBeforeEpoch(this.stateEpochValue)
+    this.epochChanges.push({
+      epoch: this.stateEpochValue,
+      reason: trimmed,
+      invalidatedNegativeEntries: invalidated,
+      bumpedAt: Date.now(),
+    })
+    return this.stateEpochValue
+  }
+
+  getStateEpoch(): number {
+    return this.stateEpochValue
+  }
+
+  getEpochHistory(): readonly StateEpochChange[] {
+    return [...this.epochChanges]
+  }
+
+  getRoute(routeKey: string): GridRoute | undefined {
+    return this.routes.get(routeKey)
+  }
+
+  getRoutes(): GridRoute[] {
+    return [...this.routes.values()]
+  }
+
+  getPrincipal(id: string): GridPrincipal | undefined {
+    return this.principals.get(id)
+  }
+
+  getPrincipals(): GridPrincipal[] {
+    return [...this.principals.values()]
+  }
+
+  getCapability(id: string): GridCapability | undefined {
+    return this.capabilities.get(id)
+  }
+
+  getCapabilities(): GridCapability[] {
+    return [...this.capabilities.values()]
+  }
+
+  getObservations(routeKey?: string): GridObservation[] {
+    if (routeKey === undefined) return [...this.observationLog]
+    return this.observationLog.filter(observation => observation.routeKey === routeKey)
+  }
+
+  /** Deterministically sorted meaningful transitions (`opened_2xx`, `cross_tenant_data`, `state_mutated`, `revoked_accepted`). */
+  getUnlockedTransitions(): UnlockedTransition[] {
+    return [...this.unlockedTransitions].sort(
+      (a, b) =>
+        (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0)
+        || (a.exchangeId < b.exchangeId ? -1 : 1),
+    )
+  }
+
+  /** Fail-closed principal gate; supplies the registered principal (when known) for denial metadata. */
+  assertPrincipalAllowed(
+    principalId: string | null | undefined,
+    policy: PrincipalScopePolicy | readonly string[],
+    context: { origin?: string; routeKey?: string } = {},
+  ): void {
+    const trimmed = typeof principalId === 'string' ? principalId.trim() : ''
+    assertPrincipalAllowed(principalId, policy, {
+      ...context,
+      ...(trimmed ? { principal: this.principals.get(trimmed) } : {}),
+    })
+  }
+
+  /** Sweep one capability (or revoked principal) across every candidate route of this grid. */
+  probeCapability(
+    target: CapabilityProbeTarget | GridCapability,
+    sendFn: BrokerSendFn,
+    options?: CapabilityProbeOptions,
+  ): Promise<CapabilityUnlockEvent[]> {
+    this.ensureLive()
+    return probeNewCapabilityAgainstGrid(this, target, sendFn, options)
+  }
+
+  /**
+   * Strictly one-way, pure read-only compact summary. Deterministic regardless of insertion
+   * order (origins, principals, capabilities, and transitions all sort lexicographically) and
+   * strictly bounded to `Math.max(0, Math.floor(maxChars))` characters. Capability digests
+   * render as a 12-char prefix only — raw secret material never renders.
+   */
+  renderCompactSummary(maxChars: number): string {
+    const budget = Math.max(0, Math.floor(maxChars))
+    const lines: string[] = []
+    const routes = [...this.routes.values()]
+    const routesPerOrigin = new Map<string, number>()
+    for (const route of routes) {
+      routesPerOrigin.set(route.origin, (routesPerOrigin.get(route.origin) ?? 0) + 1)
+    }
+    lines.push(
+      `v9-proxy-grid epoch=${this.stateEpochValue} origins=${routesPerOrigin.size} routes=${routes.length}`
+      + ` principals=${this.principals.size} capabilities=${this.capabilities.size}`,
+    )
+    for (const origin of [...routesPerOrigin.keys()].sort()) {
+      lines.push(`origin ${origin} routes=${routesPerOrigin.get(origin)}`)
+    }
+    for (const principal of [...this.principals.values()].sort((a, b) => (a.id < b.id ? -1 : 1))) {
+      lines.push(
+        `principal ${principal.id} tenant=${principal.tenantId} role=${principal.role}`
+        + ` tier=${principal.privilegeTier} auth=${principal.authState} multiTenant=${principal.multiTenant}`,
+      )
+    }
+    for (const capability of [...this.capabilities.values()].sort((a, b) => (a.id < b.id ? -1 : 1))) {
+      lines.push(
+        `capability ${capability.id} kind=${capability.kind} transport=${capability.transport.kind}`
+        + ` minted=${capability.mintedOrigin} digest=${capability.valueDigest.slice(0, 12)}`,
+      )
+    }
+    for (const transition of this.getUnlockedTransitions()) {
+      const fromStatus = transition.fromStatus === null ? 'none' : String(transition.fromStatus)
+      lines.push(`unlock ${transition.routeKey} ${fromStatus}->${transition.toStatus} ${transition.diffFromControl}`)
+    }
+    lines.push(`negative-cache entries=${this.negativeCache.size()}`)
+    return fitLinesToCharBudget(lines, budget)
+  }
+
+  /** Idempotent disposal: clear every internal Map/Set/array, drain the negative cache, unregister from the run map. */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.runId && proxyGridsByRun.get(this.runId) === this) proxyGridsByRun.delete(this.runId)
+    this.routes.clear()
+    this.principals.clear()
+    this.capabilities.clear()
+    this.observationsByRoute.clear()
+    this.latestByCredential.clear()
+    this.observationLog.length = 0
+    this.unlockedTransitions.length = 0
+    this.epochChanges.length = 0
+    this.negativeCache.clear()
+  }
+
+  isDisposed(): boolean {
+    return this.disposed
+  }
+
+  private ensureLive(): void {
+    if (this.disposed) throw new Error('ProxyGrid is disposed; create a new grid for this run.')
+  }
+
+  private inferDiffFromControl(
+    observation: GridObservation,
+    priors: readonly GridObservation[],
+  ): NonNullable<GridObservation['diffFromControl']> {
+    if (observation.status < 200 || observation.status >= 300) return 'none'
+    if (this.credentialIsRevoked(observation.credentialKey)) return 'revoked_accepted'
+    if (
+      priors.some(
+        prior => (prior.status === 401 || prior.status === 403) && prior.credentialKey !== observation.credentialKey,
+      )
+    ) {
+      return 'opened_2xx'
+    }
+    return 'none'
+  }
+
+  /** The credential key names a revoked principal, a revoked capability, or a capability owned by a revoked principal. */
+  private credentialIsRevoked(credentialKey: string): boolean {
+    const principal = this.principals.get(credentialKey)
+    if (principal?.authState === 'revoked') return true
+    const capId = credentialKey.startsWith('cap:') ? credentialKey.slice(4) : credentialKey
+    const capability = this.capabilities.get(capId)
+    if (capability?.revoked === true) return true
+    if (capability?.ownerPrincipalId) {
+      const owner = this.principals.get(capability.ownerPrincipalId)
+      if (owner?.authState === 'revoked') return true
+    }
+    return false
+  }
+
+  private recordTransition(
+    routeKey: string,
+    credentialKey: string,
+    stored: GridObservation,
+    priors: readonly GridObservation[],
+    diff: Exclude<NonNullable<GridObservation['diffFromControl']>, 'none'>,
+  ): void {
+    const route = this.routes.get(routeKey)
+    const baseline =
+      diff === 'opened_2xx'
+        ? latestDeniedUnderOtherCredential(priors, credentialKey)
+        : latestUnderOtherCredential(priors, credentialKey)
+    this.unlockedTransitions.push({
+      routeKey,
+      origin: route?.origin ?? '',
+      method: route?.method ?? '',
+      pathTemplate: route?.pathTemplate ?? '',
+      credentialKey,
+      fromStatus: baseline === null ? null : baseline.status,
+      fromCredentialKey: baseline === null ? null : baseline.credentialKey,
+      toStatus: stored.status,
+      stateEpoch: stored.stateEpoch,
+      exchangeId: stored.exchangeId,
+      diffFromControl: diff,
+    })
+  }
+
+  private recordNegativeFromObservation(route: GridRoute, stored: GridObservation): void {
+    if (stored.diffFromControl === 'state_mutated') return
+    const status = stored.status
+    if (status !== 401 && status !== 403 && !(status === 404 && route.authoritative)) return
+    this.negativeCache.recordNegative({
+      origin: route.origin,
+      method: route.method,
+      pathTemplate: route.pathTemplate,
+      credentialKey: stored.credentialKey,
+      status,
+      stateEpoch: stored.stateEpoch,
+      exchangeId: stored.exchangeId,
+      reason: `http_${status}`,
+      confirmedRoute: route.authoritative,
+      stateChanged: false,
+      observedAt: stored.observedAt,
+    })
+  }
+}
