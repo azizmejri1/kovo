@@ -153,6 +153,8 @@ export interface Option7EngineDeps {
   readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
   readonly raceBurstCount?: number
   readonly raceTimeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly shouldStop?: () => string | null
   readonly now?: () => number
 }
 
@@ -280,7 +282,10 @@ class Option7Engine implements Option7ToolContext {
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
       })
-      for (const asset of assets) await this.runAssetOwner(asset)
+      for (const asset of assets) {
+        if (this.checkStopReason() !== null) break
+        await this.runAssetOwner(asset)
+      }
       return this.buildResult(assets, browserSnapshot)
     } finally {
       this.ledger.dispose()
@@ -369,6 +374,7 @@ class Option7Engine implements Option7ToolContext {
 
   async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
     for (let turn = 1; turn <= maxTurns; turn += 1) {
+      if (this.checkStopReason() !== null) return
       const unread = this.bus.drainForAsset(asset.assetId)
       if (unread.length > 0) {
         const digest = renderEvidenceBusDigest(unread)
@@ -517,6 +523,16 @@ class Option7Engine implements Option7ToolContext {
     return typeof this.deps.maxTurnsPerBranch === 'number' && Number.isFinite(this.deps.maxTurnsPerBranch)
       ? Math.max(1, Math.floor(this.deps.maxTurnsPerBranch))
       : DEFAULT_TURNS_PER_BRANCH
+  }
+
+  private checkStopReason(): string | null {
+    if (this.deps.signal?.aborted) {
+      this.notes.push('aborted via signal')
+      return 'aborted'
+    }
+    const reason = this.deps.shouldStop?.() ?? null
+    if (reason !== null) this.notes.push(`stopped: ${reason}`)
+    return reason
   }
 
   private buildResult(assets: readonly CrownJewelAsset[], browserSnapshot: BrowserCaptureSnapshot | null): Option7RunResult {
