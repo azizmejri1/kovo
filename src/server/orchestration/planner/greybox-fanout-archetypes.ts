@@ -566,7 +566,7 @@ const SEARCH_HOP1_PATH_RE = /\/(?:search|facets?)(?:\/|[?#]|$)/i
 const ROUTE_REF_RE = /\b(GET|HEAD|POST|PUT|PATCH|DELETE)\s+(?:https?:\/\/[^\s/]+)?(\/[^\s,;)\]'"`]*)/i
 const VERSION_SEGMENT_RE = /^v\d+(?:\.\d+)*$/i
 const OBJECT_ID_SEGMENT_RE = /^(?::[\w-]+|\{[^}]+\}|<[^>]+>|\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[a-z][a-z0-9]*[-_][a-z0-9_-]*\d[a-z0-9_-]*)$/i
-const escapeRe = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const HANDLE_TOKEN_RE = /[A-Za-z0-9_-]+/g
 
 export interface SearchHop1PlannedStep {
   title: string
@@ -605,13 +605,12 @@ export function normalizeSearchHop1StepPersona<T extends SearchHop1PlannedStep>(
   const primary = pickSingleTenantLowPrivPersona(personas)
   if (!primary) return step
   const primaryTenants = classifyFanoutPersona(personas.find(p => p.handle === primary)!).tenants
-  const offenders = personas.filter(p => {
+  const offenderSet = new Set(personas.filter(p => {
     if (p.handle === primary) return false
     const cls = classifyFanoutPersona(p)
     return isMultiTenantOrDualPersona(p, cls) || isSecondaryTenantPersona(p, cls, primaryTenants) || isPrivilegedOrRevokedSearchPersona(p, cls)
-  }).map(p => p.handle).sort((a, b) => b.length - a.length)
-  const offenderRe = offenders.length ? new RegExp(`(?<![A-Za-z0-9_-])(?:${offenders.map(escapeRe).join('|')})(?![A-Za-z0-9_-])`, 'g') : null
-  const swap = (text: string) => offenderRe ? text.replace(offenderRe, primary) : text
+  }).map(p => p.handle))
+  const swap = (text: string) => (offenderSet.size ? text.replace(HANDLE_TOKEN_RE, token => (offenderSet.has(token) ? primary : token)) : text)
   const title = swap(step.title), hypothesis = swap(step.hypothesis)
   const chainHops = step.chainHops?.map(h => (h.role && swap(h.role) !== h.role ? { ...h, role: swap(h.role) } : h))
   const changed = title !== step.title || hypothesis !== step.hypothesis || chainHops?.some((h, i) => h !== step.chainHops![i])
