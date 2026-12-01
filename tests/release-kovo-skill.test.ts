@@ -193,7 +193,7 @@ test('release-kovo SKILL.md stays in lockstep with release.yml inputs, jobs, and
     assert.match(workflow, new RegExp(`^      ${input}:$`, 'm'), `release.yml input ${input} drifted`)
     assert.ok(skill.includes(`-f ${input}=`), `skill must pass workflow input ${input}`)
   }
-  for (const job of ['prepare', 'approve-and-tag', 'publish-containers', 'publish-release']) {
+  for (const job of ['prepare', 'candidate-smoke', 'approve-and-tag', 'publish-containers', 'publish-release']) {
     assert.match(workflow, new RegExp(`^  ${job}:$`, 'm'), `release.yml job ${job} drifted`)
     assert.ok(skill.includes(`\`${job}\``), `skill must reference job ${job}`)
   }
@@ -202,6 +202,46 @@ test('release-kovo SKILL.md stays in lockstep with release.yml inputs, jobs, and
   assert.match(workflow, /ghcr\.io\/\$\{owner\}\/kovo:\$\{RELEASE_VERSION\}/)
   assert.match(workflow, /ghcr\.io\/\$\{owner\}\/kovo-worker:\$\{RELEASE_VERSION\}/)
   assert.ok(workflow.includes('actions/workflows/verify.yml/runs?head_sha='), 'release.yml must still gate on Verify Kovo')
+})
+
+test('release-kovo SKILL.md documents the candidate-smoke pre-tag container gate in job order', () => {
+  const skill = readSkill()
+  const workflow = readFileSync(WORKFLOW_PATH, 'utf8')
+  assert.match(workflow, /^    needs: \[prepare, candidate-smoke\]$/m, 'approve-and-tag must need candidate-smoke')
+  assert.ok(workflow.includes('bash scripts/docker-prod-smoke.sh'), 'release.yml must run the shared prod container smoke')
+  const jobsLine = /^- Jobs: ([\s\S]*?)\n- /m.exec(skill)?.[1] ?? ''
+  let last = -1
+  for (const job of ['prepare', 'candidate-smoke', 'approve-and-tag', 'publish-containers', 'publish-release']) {
+    const idx = jobsLine.indexOf(`\`${job}\``)
+    assert.ok(idx > last, `Jobs list must order ${job} after the previous job`)
+    last = idx
+  }
+  for (const needle of [
+    'scripts/docker-prod-smoke.sh',
+    'kovo:release-candidate',
+    'kovo-worker:release-candidate',
+    'nothing pushed to GHCR',
+    'before any tag is pushed',
+  ]) {
+    assert.ok(skill.includes(needle), `SKILL.md must mention: ${needle}`)
+  }
+})
+
+test('release-kovo SKILL.md defaults Option a to an -rc.1 prerelease with a post-smoke promotion prompt', () => {
+  const skill = readSkill()
+  const stage1 = skill.slice(skill.indexOf('## Stage 1 —'), skill.indexOf('## Stage 2 —'))
+  const verLine = /^\s*RELEASE-VER: (.*)$/m.exec(stage1)?.[1] ?? ''
+  assert.match(verLine, /^a \(v\d+\.\d+\.\d+-rc\.1 prerelease — recommended\) \| b \(v\d+\.\d+\.\d+ patch\) \| c \(v\d+\.\d+\.\d+ minor\)$/)
+  assert.match(stage1, /`publish_latest=false`/)
+  assert.ok(stage1.includes('https://will.dyad.sh/'), 'rc flow must run the Stage 4 clean-room smoke target')
+  assert.ok(stage1.includes('`SMOKE: PASS`'))
+  assert.match(stage1, /use them only when the user explicitly selects them/)
+  const promote = 'RELEASE-PROMOTE: yes (cut final v0.0.5 on same verified SHA with publish_latest=true) | no'
+  assert.ok(stage1.includes(promote), 'Stage 1 must preview the promotion prompt')
+  const stage5 = skill.slice(skill.indexOf('## Stage 5 —'))
+  assert.ok(stage5.includes(promote), 'Stage 5 must issue the promotion prompt after SMOKE: PASS')
+  assert.ok(stage5.includes('-f publish_latest=true'), 'promotion dispatches the final tag with publish_latest=true')
+  assert.match(stage5, /same `TARGET_SHA`/)
 })
 
 test('release-kovo SKILL.md and smoke script never embed secrets', () => {

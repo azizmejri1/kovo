@@ -165,9 +165,93 @@ jobs:
             echo "minor_tag=${minor_tag}"
           } >> "$GITHUB_OUTPUT"
 
+  # Pre-tag gate: boot the exact validated SHA's production containers BEFORE the human `release`
+  # approval opens, before any git tag is pushed, and before `:latest` is touched. Builds locally
+  # (`load: true`) and pushes nothing to GHCR.
+  candidate-smoke:
+    name: Pre-tag candidate container smoke
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout validated release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Confirm checkout is the validated prepare SHA
+        env:
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [[ "$head_sha" != "$RELEASE_SHA" ]]; then
+            echo "::error::Checked out ${head_sha}, expected validated release SHA ${RELEASE_SHA}."
+            exit 1
+          fi
+          echo "worker_source_hash=$(git rev-parse --verify HEAD:worker)" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build kovo-worker:release-candidate (local only, no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./worker
+          file: ./worker/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            KOVO_WORKER_SOURCE_HASH=${{ env.worker_source_hash }}
+          tags: kovo-worker:release-candidate
+          cache-from: type=gha,scope=kovo-worker-amd64
+          sbom: false
+          provenance: false
+
+      - name: Build kovo:release-candidate (local only, no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            KOVO_WORKER_IMAGE=kovo-worker:release-candidate
+          tags: kovo:release-candidate
+          cache-from: |
+            type=gha,scope=kovo-server
+            type=gha,scope=kovo-amd64
+          sbom: false
+          provenance: false
+
+      - name: Smoke-test candidate worker image (UID 10001 + bridge handshake)
+        env:
+          KOVO_WORKER_IMAGE: kovo-worker:release-candidate
+        run: bash scripts/docker-smoke.sh
+
+      - name: Smoke-test candidate production kovo container (health, SSR, CLI, sibling worker)
+        run: bash scripts/docker-prod-smoke.sh --kovo-image kovo:release-candidate --worker-image kovo-worker:release-candidate
+
+      - name: Record candidate smoke result
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          {
+            echo "## Candidate container smoke passed: \`${RELEASE_VERSION}\`"
+            echo ""
+            echo "- **Commit:** \`${RELEASE_SHA}\`"
+            echo "- \`kovo:release-candidate\` + \`kovo-worker:release-candidate\` booted cleanly (local build, nothing pushed, no tag created)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
   approve-and-tag:
     name: Human release approval & push tag
-    needs: [prepare]
+    needs: [prepare, candidate-smoke]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
