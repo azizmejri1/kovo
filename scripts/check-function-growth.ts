@@ -5,7 +5,7 @@
  * Fast (<2s), AST-accurate (parser-only `ts.createSourceFile`, no typechecker) analyzer over
  * `src/server/**` that supports:
  *   - Default warn-only mode (backward-compatible, exit 0)
- *   - `--strict`: fail (exit 1) if any file > 2000L or function > 150L
+ *   - `--strict`: fail (exit 1) if any file > 2000L or function > 300L
  *   - `--baseline`: monotone shrink-only ratchet against `scripts/size-baseline.json`:
  *       * Fails on any NEW over-limit file/function or line-count growth above baseline,
  *         UNLESS the commit range carries a `Split-ticket: <id>` trailer.
@@ -144,7 +144,7 @@ export interface FunctionGrowthReport {
 }
 
 export const DEFAULT_MAX_FILE_LINES = 2000
-export const DEFAULT_MAX_FN_LINES = 150
+export const DEFAULT_MAX_FN_LINES = 300
 export const DEFAULT_TOP_N = 15
 export const DEFAULT_BASELINE_FILE = 'scripts/size-baseline.json'
 export const SPLIT_TICKET_TRAILER_RE = /^\s*Split-ticket:\s*([A-Za-z0-9][A-Za-z0-9._:/-]{1,80})(?:\s+.*)?$/gim

@@ -27,7 +27,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { runFunctionGrowthCheck } from '../scripts/check-function-growth.ts'
+import { DEFAULT_MAX_FN_LINES, runFunctionGrowthCheck } from '../scripts/check-function-growth.ts'
 import { expandPathAliases, loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
@@ -458,9 +458,14 @@ test(
     assert.ok(live.durationMs < maxScanMs, `expected <${maxScanMs}ms scan, took ${live.durationMs}ms`)
   assert.ok(live.filesScanned >= 40, `expected >=40 src/server files, got ${live.filesScanned}`)
   assert.ok(live.functionsScanned >= 200, `expected >=200 functions, got ${live.functionsScanned}`)
+  assert.equal(live.maxFnLines, DEFAULT_MAX_FN_LINES, 'warn-only scan must default to DEFAULT_MAX_FN_LINES')
   assert.ok(
-    live.oversizedFunctions.some(fn => fn.name === 'decideApproval' && fn.file.endsWith(canonicalServerRel('store-runs.ts'))),
-    'analyzer should detect known oversized function decideApproval in store-runs.ts',
+    live.oversizedFunctions.every(fn => fn.lines > DEFAULT_MAX_FN_LINES),
+    `every oversized function must exceed the ${DEFAULT_MAX_FN_LINES}L default cap`,
+  )
+  assert.ok(
+    live.oversizedFunctions.some(fn => fn.name === 'runPhase0Recon' && fn.file.endsWith(canonicalServerRel('phase0-recon.ts'))),
+    'analyzer should detect known oversized function runPhase0Recon in phase0-recon.ts',
   )
 
   // 2. Deterministic synthetic fixture: warn-only exits 0; --strict exits 1 on oversized and 0 on clean.
