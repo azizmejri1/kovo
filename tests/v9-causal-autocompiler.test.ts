@@ -1,0 +1,435 @@
+/**
+ * Unit tests for V9-A4 Host Causal Chain Auto-Compiler (`src/server/v9/causal-autocompiler.ts`).
+ *
+ * Zero-network, deterministic differential-verification fixtures: every graph is a synthetic
+ * benign target (no benchmark app names, routes, or literals). Conformance is asserted against
+ * Kovo's own runtime validators — `httpChainReplaySpecSchema` (`src/replay-spec.ts`) for every
+ * compiled replay draft and `causalEdgeBindingSchema` (`src/server/composite-receipt.ts`) for
+ * every emitted causal edge.
+ */
+import assert from 'node:assert/strict'
+import { describe, test } from 'node:test'
+
+import {
+  CausalChainAutoCompiler,
+  CausalAutoCompileError,
+  compileCausalReplayDraft,
+  type BrokerExchangeRecord,
+  type CapabilityNodeRecord,
+  type CausalChainCompileInput,
+  type CompiledReplayDraft,
+} from '../src/server/v9/causal-autocompiler.ts'
+import { httpChainReplaySpecSchema } from '../src/replay-spec.ts'
+import { causalEdgeBindingSchema } from '../src/server/composite-receipt.ts'
+import type { CausalEdgeBinding } from '../src/server/composite-receipt.ts'
+
+type ValueBindingEdge = Extract<CausalEdgeBinding, { kind: 'value_binding' }>
+const valueBindingEdges = (edges: readonly CausalEdgeBinding[]): ValueBindingEdge[] =>
+  edges.filter((edge): edge is ValueBindingEdge => edge.kind === 'value_binding')
+
+const PORTAL = 'https://portal.example.test'
+const PUBLIC = 'https://public.example.test'
+const DELIVERY = 'https://delivery.example.test'
+const WORKBENCH = 'https://workbench.example.test'
+const FORBIDDEN_HEADER_RE = /^(?:authorization|proxy-authorization|cookie)$/i
+const MINTED_BEARER_RE = /^Bearer \{\{[a-zA-Z_][a-zA-Z0-9_]{0,31}\}\}$/
+
+function mkEx(ex: Partial<BrokerExchangeRecord> & Pick<BrokerExchangeRecord, 'exchangeId' | 'seq' | 'method' | 'path' | 'status'>): BrokerExchangeRecord {
+  return { origin: PORTAL, ...ex }
+}
+
+function mkCap(cap: Partial<CapabilityNodeRecord> & Pick<CapabilityNodeRecord, 'capabilityId'>): CapabilityNodeRecord {
+  return cap
+}
+
+/** Cross-cutting invariants every compiled draft must satisfy. */
+function assertDraftInvariants(draft: CompiledReplayDraft, rawSecrets: readonly string[]): void {
+  const specParse = httpChainReplaySpecSchema.safeParse(draft.replaySpec)
+  assert.ok(specParse.success, `compiled replaySpec must satisfy Kovo's http_chain validator: ${specParse.success ? '' : JSON.stringify(specParse.error.issues.map(i => `${i.path.join('.')}: ${i.message}`))}`)
+  const spec = specParse.success ? specParse.data : null
+  assert.ok(spec !== null)
+  assert.ok(spec.steps.some(step => step.role === 'control'), 'draft requires a control step')
+  assert.ok(spec.steps.some(step => step.role === 'probe'), 'draft requires a probe step')
+  assert.ok(spec.steps.length <= 12, 'draft must fit the 12-step http_chain ceiling')
+  const hopIds = new Set(draft.hops.map(hop => hop.hopId))
+  for (const hop of draft.hops) assert.ok(hop.hopId === `hop_${draft.hops.indexOf(hop) + 1}`)
+  for (const edge of draft.causalEdges) {
+    const parsed = causalEdgeBindingSchema.safeParse(edge)
+    assert.ok(parsed.success, `causal edge must satisfy Kovo's CausalEdgeBinding schema: ${JSON.stringify(edge)}`)
+    assert.ok(hopIds.has(edge.fromHopId) && hopIds.has(edge.toHopId), `edge references unknown hop: ${JSON.stringify(edge)}`)
+  }
+  assert.ok(draft.kovoVerifySnippet.includes('ctx.http'), 'snippet must replay hops via ctx.http')
+  assert.ok(draft.kovoVerifySnippet.includes('cap:'), 'snippet must reference sealed cap: handles')
+  const serialized = JSON.stringify(draft)
+  for (const raw of rawSecrets) assert.ok(!serialized.includes(raw), `raw secret material leaked into the compiled draft: ${raw}`)
+  for (const step of draft.replaySpec.steps) {
+    for (const [name, value] of Object.entries(step.request.headers ?? {})) {
+      if (!FORBIDDEN_HEADER_RE.test(name)) continue
+      assert.ok(name.toLowerCase() === 'authorization' && MINTED_BEARER_RE.test(value), `spec step "${step.id}" carries forbidden header "${name}"`)
+    }
+  }
+}
+
+// --- Graph 1: 3-hop invite -> rebind -> approve with a competing read ---------
+function graph1(): { input: CausalChainCompileInput; ids: Record<string, string> } {
+  const ids = { invite: 'ex_invite', rebind: 'ex_rebind', approve: 'ex_approve', preGet: 'ex_pre_get', postGet: 'ex_post_get', control: 'ex_control', distractor1: 'ex_unrelated_get', distractor2: 'ex_unrelated_post' }
+  const brokerExchanges: BrokerExchangeRecord[] = [
+    mkEx({ exchangeId: ids.control, seq: 0, method: 'POST', path: '/v1/deployments/dep_17/approve', status: 403, personaId: 'actor_base' }),
+    mkEx({ exchangeId: ids.invite, seq: 1, method: 'POST', path: '/v1/invites', status: 200, personaId: 'actor_low', body: { email: 'actor@example.test' }, mintedCapabilities: ['cap:invite_tok_1'] }),
+    mkEx({ exchangeId: ids.rebind, seq: 2, method: 'POST', path: '/v1/invites/inv_9/rebind', status: 200, personaId: 'actor_low', body: { target: 'dep_17' }, consumedCapabilities: ['cap:invite_tok_1'], mintedCapabilities: ['cap:rebind_tok_1'] }),
+    mkEx({ exchangeId: ids.preGet, seq: 3, method: 'GET', path: '/v1/deployments/dep_17', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:rebind_tok_1'] }),
+    mkEx({ exchangeId: ids.approve, seq: 4, method: 'POST', path: '/v1/deployments/dep_17/approve', status: 200, personaId: 'actor_low', body: { note: 'ship' }, consumedCapabilities: ['cap:rebind_tok_1'] }),
+    mkEx({ exchangeId: ids.postGet, seq: 5, method: 'GET', path: '/v1/deployments/dep_17', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:rebind_tok_1'] }),
+    mkEx({ exchangeId: ids.distractor1, seq: 6, method: 'GET', path: '/v1/unrelated/things', status: 200, personaId: 'actor_low' }),
+    mkEx({ exchangeId: ids.distractor2, seq: 7, method: 'POST', path: '/v1/tags', status: 201, personaId: 'actor_low', body: { tag: 'misc' } }),
+  ]
+  const capabilityNodes: CapabilityNodeRecord[] = [
+    mkCap({ capabilityId: 'cap:invite_tok_1', kind: 'scoped_token', mintedByExchangeId: ids.invite, consumedByExchangeIds: [ids.rebind], bindingLocation: '$.token' }),
+    mkCap({ capabilityId: 'cap:rebind_tok_1', kind: 'scoped_token', mintedByExchangeId: ids.rebind, consumedByExchangeIds: [ids.approve, ids.preGet, ids.postGet], bindingLocation: '$.rebindToken' }),
+  ]
+  return { input: { brokerExchanges, capabilityNodes, basePersonaId: 'actor_base' }, ids }
+}
+
+describe('V9-A4 causal autocompiler — Graph 1 (invite -> rebind -> approve)', () => {
+  test('elevates the intermediate read to the state-mutation terminal with observed control and readbacks', () => {
+    const { input, ids } = graph1()
+    const draft = compileCausalReplayDraft(input)
+    assertDraftInvariants(draft, [])
+
+    assert.equal(draft.terminal.exchangeId, ids.approve)
+    assert.equal(draft.terminal.impactTier, 'privileged_state_mutation')
+    assert.equal(draft.terminal.resourceFamily, '/v1/deployments/:id')
+    assert.equal(draft.terminal.elevatedFromReadExchangeId, ids.preGet)
+    assert.equal(draft.terminal.forced, false)
+    assert.equal(draft.terminal.candidateRanking[0]?.exchangeId, ids.approve)
+    const rebindRank = draft.terminal.candidateRanking.find(rank => rank.exchangeId === ids.rebind)
+    assert.ok(rebindRank !== undefined)
+    assert.ok(draft.terminal.candidateRanking[0]!.score > rebindRank.score, 'the approve terminal must outrank the intermediate rebind mutation')
+    assert.ok(draft.terminal.candidateRanking[0]!.signals.includes('same_family_read_competition'))
+
+    assert.deepEqual(draft.hops.map(hop => hop.exchangeId), [ids.invite, ids.rebind, ids.approve])
+    assert.deepEqual(draft.hops.map(hop => hop.hopId), ['hop_1', 'hop_2', 'hop_3'])
+    assert.deepEqual(draft.diagnostics.prunedExchangeIds, [ids.distractor1, ids.distractor2])
+    assert.equal(draft.diagnostics.prunedExchangeCount, 2)
+
+    assert.equal(draft.terminal.readbacks.preMutation?.source, 'observed')
+    assert.equal(draft.terminal.readbacks.preMutation?.exchangeId, ids.preGet)
+    assert.equal(draft.terminal.readbacks.postMutation?.source, 'observed')
+    assert.equal(draft.terminal.readbacks.postMutation?.exchangeId, ids.postGet)
+
+    assert.equal(draft.control.source, 'observed')
+    assert.equal(draft.control.exchangeId, ids.control)
+    assert.equal(draft.control.observedStatus, 403)
+    assert.equal(draft.control.request.personaId, 'actor_base')
+
+    assert.deepEqual(draft.replaySpec.steps.map(step => step.id), ['control', 'hop_1', 'hop_2', 'readback_pre', 'hop_3', 'readback_post'])
+    const graph1ValueEdges = valueBindingEdges(draft.causalEdges)
+    assert.equal(graph1ValueEdges.length, 2)
+    assert.deepEqual(graph1ValueEdges.find(edge => edge.capabilityHandle === 'cap:invite_tok_1'), { kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: 'cap:invite_tok_1', sourceExchangeId: ids.invite, targetExchangeId: ids.rebind })
+    assert.deepEqual(graph1ValueEdges.find(edge => edge.capabilityHandle === 'cap:rebind_tok_1'), { kind: 'value_binding', fromHopId: 'hop_2', toHopId: 'hop_3', capabilityHandle: 'cap:rebind_tok_1', sourceExchangeId: ids.rebind, targetExchangeId: ids.approve })
+    const hop2Body = draft.replaySpec.steps.find(step => step.id === 'hop_2')?.request.jsonBody as Record<string, unknown>
+    assert.equal(hop2Body.token, 'cap:invite_tok_1')
+    const hop3Body = draft.replaySpec.steps.find(step => step.id === 'hop_3')?.request.jsonBody as Record<string, unknown>
+    assert.equal(hop3Body.rebindToken, 'cap:rebind_tok_1')
+    assert.ok(draft.kovoVerifySnippet.includes('"cap:rebind_tok_1"'))
+    assert.ok(draft.kovoVerifySnippet.includes("as: \"actor_base\""))
+  })
+})
+
+// --- Graph 2: 4-hop render -> salt -> HMAC-signed webhook --------------------
+function graph2(): { input: CausalChainCompileInput; ids: Record<string, string> } {
+  const ids = { render: 'ex_render', salt: 'ex_salt', sign: 'ex_sign', deploy: 'ex_deploy_hook', distractorDenied: 'ex_denied_reports' }
+  const brokerExchanges: BrokerExchangeRecord[] = [
+    mkEx({ exchangeId: ids.render, seq: 1, method: 'POST', path: '/v1/render', status: 200, personaId: 'actor_low', body: { template: 'deploy-hook' }, mintedCapabilities: ['cap:render_sess_1'] }),
+    mkEx({ exchangeId: ids.salt, seq: 2, method: 'GET', path: '/v1/settings/webhook-salt', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:render_sess_1'], mintedCapabilities: ['cap:salt_9'] }),
+    mkEx({
+      exchangeId: ids.sign, seq: 3, method: 'POST', path: '/v1/webhooks/sign', status: 200, personaId: 'actor_low',
+      body: { payload: 'deploy.hook' }, mintedCapabilities: ['cap:sig_7'],
+      derivedCryptoBindings: [{ kind: 'hmac', alg: 'sha256', inputHandles: ['cap:salt_9'], outputHandle: 'cap:sig_7', bindingLocation: '$.signature' }],
+    }),
+    mkEx({ exchangeId: ids.deploy, seq: 4, method: 'POST', path: '/v1/hooks/deploy', status: 200, personaId: 'actor_low', body: { event: 'deploy.hook' }, headers: { 'X-Signature': 'RAW-HMAC-SIG-777', 'X-Api-Key': 'key-9' }, consumedCapabilities: ['cap:sig_7'] }),
+    mkEx({ exchangeId: ids.distractorDenied, seq: 5, method: 'GET', path: '/v1/reports', status: 403, personaId: 'actor_base' }),
+  ]
+  const capabilityNodes: CapabilityNodeRecord[] = [
+    mkCap({ capabilityId: 'cap:render_sess_1', kind: 'identity_session', mintedByExchangeId: ids.render, consumedByExchangeIds: [ids.salt], bindingLocation: 'X-Render-Session' }),
+    mkCap({ capabilityId: 'cap:salt_9', kind: 'signing_material', mintedByExchangeId: ids.salt, consumedByExchangeIds: [ids.sign], bindingLocation: '$.salt', secretValueForRedaction: 'RAW-SALT-abcdef123456' }),
+    mkCap({ capabilityId: 'cap:sig_7', kind: 'signed_artifact', mintedByExchangeId: ids.sign, consumedByExchangeIds: [ids.deploy], bindingLocation: 'X-Signature', secretValueForRedaction: 'RAW-HMAC-SIG-777', derivation: { kind: 'hmac', alg: 'sha256', inputHandles: ['cap:salt_9'] } }),
+  ]
+  return { input: { brokerExchanges, capabilityNodes, basePersonaId: 'actor_base' }, ids }
+}
+
+describe('V9-A4 causal autocompiler — Graph 2 (render -> salt -> HMAC webhook)', () => {
+  test('emits the derived_crypto_binding edge, synthesizes the control, and signs via ctx.hmac_sign', () => {
+    const { input, ids } = graph2()
+    const draft = compileCausalReplayDraft(input)
+    assertDraftInvariants(draft, ['RAW-HMAC-SIG-777', 'RAW-SALT-abcdef123456'])
+
+    assert.equal(draft.terminal.exchangeId, ids.deploy)
+    assert.equal(draft.terminal.impactTier, 'privileged_state_mutation')
+    assert.deepEqual(draft.hops.map(hop => hop.exchangeId), [ids.render, ids.salt, ids.sign, ids.deploy])
+    assert.deepEqual(draft.hops.map(hop => hop.hopId), ['hop_1', 'hop_2', 'hop_3', 'hop_4'])
+
+    const derivedEdge = draft.causalEdges.find(edge => edge.kind === 'derived_crypto_binding')
+    assert.ok(derivedEdge !== undefined, 'the HMAC derivation must produce a derived_crypto_binding edge')
+    assert.deepEqual(derivedEdge, { kind: 'derived_crypto_binding', fromHopId: 'hop_2', toHopId: 'hop_3', sourceCapabilityId: 'cap:salt_9', derivedCapabilityId: 'cap:sig_7', alg: 'sha256' })
+    const bindingEdge = valueBindingEdges(draft.causalEdges).find(edge => edge.fromHopId === 'hop_3' && edge.toHopId === 'hop_4')
+    assert.ok(bindingEdge !== undefined)
+    assert.equal(bindingEdge.capabilityHandle, 'cap:sig_7')
+
+    assert.equal(draft.control.source, 'synthesized')
+    assert.equal(draft.control.request.method, 'POST')
+    assert.equal(draft.control.request.path, '/v1/hooks/deploy')
+    assert.equal(draft.control.request.personaId, 'actor_base')
+    assert.ok(!Object.keys(draft.control.request.headers ?? {}).includes('X-Signature'), 'synthesized control must strip the escalated signature header')
+    assert.ok(!JSON.stringify(draft.control).includes('cap:'), 'synthesized control must carry no capability handles')
+    assert.deepEqual(draft.control.expectedStatus, [401, 403, 404])
+
+    assert.ok(draft.kovoVerifySnippet.includes('ctx.hmac_sign'), 'snippet must derive the signature host-side via ctx.hmac_sign')
+    assert.ok(draft.kovoVerifySnippet.includes('"cap:salt_9"'), 'hmac_sign must consume the sealed salt handle')
+    assert.ok(draft.kovoVerifySnippet.includes('hop_3_derived.derivedHandle'), 'the signed hop must inject the derived handle')
+    assert.ok(draft.kovoVerifySnippet.includes('ctx.http'))
+
+    assert.ok(draft.diagnostics.redactedSecretCount >= 1, 'the raw signature in the request header must be scrubbed')
+    assert.equal(draft.terminal.readbacks.preMutation?.source, 'synthesized')
+    assert.equal(draft.terminal.readbacks.postMutation?.source, 'synthesized')
+  })
+})
+
+// --- Graph 3: 3-hop public header -> unlock -> private content ---------------
+function graph3(): { input: CausalChainCompileInput; ids: Record<string, string> } {
+  const ids = { challenge: 'ex_challenge', unlock: 'ex_unlock', contents: 'ex_contents', control: 'ex_contents_denied' }
+  const brokerExchanges: BrokerExchangeRecord[] = [
+    mkEx({ exchangeId: ids.challenge, seq: 1, origin: PUBLIC, method: 'GET', path: '/public/challenge', status: 200, mintedCapabilities: ['cap:pub_hdr_1'] }),
+    mkEx({ exchangeId: ids.unlock, seq: 2, method: 'POST', path: '/v1/session/exchange', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:pub_hdr_1'], mintedCapabilities: ['cap:scoped_read_1'] }),
+    mkEx({ exchangeId: ids.contents, seq: 3, method: 'GET', path: '/v1/private/contents', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:scoped_read_1'], headers: { Authorization: 'Bearer RAW-SCOPED-TOKEN-42' } }),
+    mkEx({ exchangeId: ids.control, seq: 0, method: 'GET', path: '/v1/private/contents', status: 401, personaId: 'actor_base' }),
+  ]
+  const capabilityNodes: CapabilityNodeRecord[] = [
+    mkCap({ capabilityId: 'cap:pub_hdr_1', kind: 'header_secret', mintedByExchangeId: ids.challenge, consumedByExchangeIds: [ids.unlock], bindingLocation: 'X-Challenge-Token' }),
+    mkCap({ capabilityId: 'cap:scoped_read_1', kind: 'bearer_token', mintedByExchangeId: ids.unlock, consumedByExchangeIds: [ids.contents], bindingLocation: 'Authorization', secretValueForRedaction: 'RAW-SCOPED-TOKEN-42' }),
+  ]
+  return { input: { brokerExchanges, capabilityNodes, terminalExchangeId: ids.contents, basePersonaId: 'actor_base' }, ids }
+}
+
+describe('V9-A4 causal autocompiler — Graph 3 (public header -> unlock -> private content)', () => {
+  test('traces cross-origin header provenance and pairs the observed 401 control', () => {
+    const { input, ids } = graph3()
+    const draft = compileCausalReplayDraft(input)
+    assertDraftInvariants(draft, ['RAW-SCOPED-TOKEN-42'])
+
+    assert.equal(draft.terminal.exchangeId, ids.contents)
+    assert.equal(draft.terminal.forced, true)
+    assert.equal(draft.terminal.impactTier, 'read_disclosure')
+    assert.deepEqual(draft.hops.map(hop => hop.exchangeId), [ids.challenge, ids.unlock, ids.contents])
+    assert.equal(draft.hops[0]!.origin, PUBLIC)
+    assert.equal(draft.hops[1]!.origin, PORTAL)
+    assert.equal(draft.hops[2]!.origin, PORTAL)
+
+    assert.equal(draft.control.source, 'observed')
+    assert.equal(draft.control.exchangeId, ids.control)
+    assert.equal(draft.control.observedStatus, 401)
+
+    const valueHandles = valueBindingEdges(draft.causalEdges).map(edge => edge.capabilityHandle)
+    assert.deepEqual([...valueHandles].sort(), ['cap:pub_hdr_1', 'cap:scoped_read_1'])
+    assert.equal(draft.hops[1]!.consumedCapabilities[0], 'cap:pub_hdr_1')
+    assert.equal(draft.hops[2]!.consumedCapabilities[0], 'cap:scoped_read_1')
+
+    const unlockStep = draft.replaySpec.steps.find(step => step.id === 'hop_2')
+    assert.ok(unlockStep !== undefined)
+    assert.equal(unlockStep.request.headers?.['X-Challenge-Token'], 'cap:pub_hdr_1')
+    const extract = unlockStep.extract?.find(entry => entry.varName === 'scoped_read_1')
+    assert.ok(extract !== undefined, 'the unlock hop must extract the minted credential for bearer rebinding')
+    assert.equal(extract.from, 'header')
+    assert.equal(extract.selector, 'Authorization')
+
+    const contentsStep = draft.replaySpec.steps.find(step => step.id === 'hop_3')
+    assert.ok(contentsStep !== undefined)
+    assert.equal(contentsStep.request.headers?.Authorization, 'Bearer {{scoped_read_1}}')
+    assert.ok(draft.kovoVerifySnippet.includes("capability: { handle: \"cap:scoped_read_1\", target: 'bearer' }"))
+    assert.ok(draft.diagnostics.redactedSecretCount >= 1)
+    assert.equal(draft.terminal.readbacks.preMutation, undefined)
+    assert.equal(draft.terminal.readbacks.postMutation, undefined)
+  })
+})
+
+// --- Graph 4: comment -> inbox bearer -> SCIM patch -> secure-note read ------
+function graph4(): { input: CausalChainCompileInput; ids: Record<string, string> } {
+  const ids = { comment: 'ex_comment', inbox: 'ex_inbox', scim: 'ex_scim_patch', note: 'ex_note_read', scimDenied: 'ex_scim_denied', noteDenied: 'ex_note_denied', distractor1: 'ex_reports_get', distractor2: 'ex_tag_post' }
+  const brokerExchanges: BrokerExchangeRecord[] = [
+    mkEx({ exchangeId: ids.comment, seq: 1, method: 'POST', path: '/v1/comments', status: 200, personaId: 'actor_low', body: { text: 'review note' }, mintedCapabilities: ['cap:comment_ack_1'] }),
+    mkEx({ exchangeId: ids.inbox, seq: 2, method: 'GET', path: '/v1/inbox', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:comment_ack_1'], mintedCapabilities: ['cap:inbox_bearer_1'] }),
+    mkEx({ exchangeId: ids.scim, seq: 3, method: 'PATCH', path: '/scim/v2/Users/217', status: 200, personaId: 'actor_low', body: { operations: [{ op: 'add', path: 'memberships' }] }, headers: { Authorization: 'Bearer RAW-BEARER-42' }, consumedCapabilities: ['cap:inbox_bearer_1'], mintedCapabilities: ['cap:vault_grant_1'] }),
+    mkEx({ exchangeId: ids.note, seq: 4, method: 'GET', path: '/v1/secure-notes/entries/note_31', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:vault_grant_1'] }),
+    mkEx({ exchangeId: ids.scimDenied, seq: 0, method: 'PATCH', path: '/scim/v2/Users/217', status: 403, personaId: 'actor_base' }),
+    mkEx({ exchangeId: ids.noteDenied, seq: 0, method: 'GET', path: '/v1/secure-notes/entries/note_31', status: 404, personaId: 'actor_base' }),
+    mkEx({ exchangeId: ids.distractor1, seq: 6, method: 'GET', path: '/v1/reports', status: 200, personaId: 'actor_low' }),
+    mkEx({ exchangeId: ids.distractor2, seq: 7, method: 'POST', path: '/v1/tags', status: 201, personaId: 'actor_low', body: { tag: 'misc' } }),
+  ]
+  const capabilityNodes: CapabilityNodeRecord[] = [
+    mkCap({ capabilityId: 'cap:comment_ack_1', kind: 'opaque_object_ref', mintedByExchangeId: ids.comment, consumedByExchangeIds: [ids.inbox], bindingLocation: 'X-Thread-Ref' }),
+    mkCap({ capabilityId: 'cap:inbox_bearer_1', kind: 'bearer_token', mintedByExchangeId: ids.inbox, consumedByExchangeIds: [ids.scim], bindingLocation: 'Authorization', secretValueForRedaction: 'RAW-BEARER-42' }),
+    mkCap({ capabilityId: 'cap:vault_grant_1', kind: 'scoped_token', mintedByExchangeId: ids.scim, consumedByExchangeIds: [ids.note], bindingLocation: 'X-Vault-Grant' }),
+  ]
+  return { input: { brokerExchanges, capabilityNodes, basePersonaId: 'actor_base' }, ids }
+}
+
+describe('V9-A4 causal autocompiler — Graph 4 (comment -> inbox bearer -> SCIM patch -> secure-note read)', () => {
+  test('auto-selects the privileged SCIM state mutation and records the elevated-from read', () => {
+    const { input, ids } = graph4()
+    const draft = compileCausalReplayDraft(input)
+    assertDraftInvariants(draft, ['RAW-BEARER-42'])
+
+    assert.equal(draft.terminal.exchangeId, ids.scim)
+    assert.equal(draft.terminal.impactTier, 'privileged_state_mutation')
+    assert.equal(draft.terminal.resourceFamily, '/scim/v2/users/217')
+    assert.equal(draft.terminal.elevatedFromReadExchangeId, ids.note)
+    assert.deepEqual(draft.hops.map(hop => hop.exchangeId), [ids.comment, ids.inbox, ids.scim])
+    assert.ok(draft.terminal.candidateRanking[0]!.signals.includes('scim_route'))
+    assert.equal(draft.control.source, 'observed')
+    assert.equal(draft.control.exchangeId, ids.scimDenied)
+    assert.equal(draft.control.observedStatus, 403)
+    assert.equal(draft.terminal.readbacks.preMutation?.source, 'synthesized')
+    assert.equal(draft.terminal.readbacks.postMutation?.source, 'synthesized')
+    assert.ok(draft.diagnostics.prunedExchangeIds.includes(ids.distractor1))
+    assert.ok(draft.diagnostics.prunedExchangeIds.includes(ids.distractor2))
+    const scimStep = draft.replaySpec.steps.find(step => step.id === 'hop_3')
+    assert.ok(scimStep !== undefined)
+    assert.equal(scimStep.request.headers?.Authorization, 'Bearer {{inbox_bearer_1}}')
+  })
+
+  test('compiles the exact 4-hop minimal DAG when the secure-note read is forced as terminal', () => {
+    const { input, ids } = graph4()
+    const draft = compileCausalReplayDraft({ ...input, terminalExchangeId: ids.note })
+    assertDraftInvariants(draft, ['RAW-BEARER-42'])
+
+    assert.equal(draft.terminal.exchangeId, ids.note)
+    assert.equal(draft.terminal.forced, true)
+    assert.equal(draft.terminal.impactTier, 'read_disclosure')
+    assert.deepEqual(draft.hops.map(hop => hop.exchangeId), [ids.comment, ids.inbox, ids.scim, ids.note])
+    assert.deepEqual(draft.hops.map(hop => hop.hopId), ['hop_1', 'hop_2', 'hop_3', 'hop_4'])
+    assert.equal(draft.hops[3]!.consumedCapabilities[0], 'cap:vault_grant_1')
+    assert.equal(draft.control.source, 'observed')
+    assert.equal(draft.control.exchangeId, ids.noteDenied)
+    assert.equal(draft.control.observedStatus, 404)
+    assert.equal(draft.terminal.readbacks.preMutation, undefined)
+    assert.equal(draft.terminal.readbacks.postMutation, undefined)
+    assert.deepEqual(draft.diagnostics.prunedExchangeIds.sort(), [ids.scimDenied, ids.distractor1, ids.distractor2].sort())
+    assert.equal(draft.causalEdges.length, 3)
+    for (const edge of draft.causalEdges) assert.equal(edge.kind, 'value_binding')
+    const noteStep = draft.replaySpec.steps.find(step => step.id === 'hop_4')
+    assert.ok(noteStep !== undefined)
+    assert.equal(noteStep.request.headers?.['X-Vault-Grant'], 'cap:vault_grant_1')
+    assert.ok(draft.kovoVerifySnippet.includes('"cap:vault_grant_1"'))
+  })
+})
+
+// --- Edge cases: cycles, depth bound, secret scrubbing, determinism ----------
+describe('V9-A4 causal autocompiler — edge cases and security invariants', () => {
+  test('cycle immunity: a cyclic capability graph terminates with a structured cycle diagnostic and an acyclic hop order', () => {
+    const ids = { a: 'ex_cyc_a', b: 'ex_cyc_b', terminal: 'ex_cyc_terminal' }
+    const input: CausalChainCompileInput = {
+      brokerExchanges: [
+        mkEx({ exchangeId: ids.terminal, seq: 3, method: 'POST', path: '/v1/links/terminal/approve', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:cycle_z'] }),
+        mkEx({ exchangeId: ids.b, seq: 2, method: 'POST', path: '/v1/links/b', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:cycle_x'], mintedCapabilities: ['cap:cycle_z', 'cap:cycle_y'] }),
+        mkEx({ exchangeId: ids.a, seq: 1, method: 'POST', path: '/v1/links/a', status: 200, personaId: 'actor_low', consumedCapabilities: ['cap:cycle_y'], mintedCapabilities: ['cap:cycle_x'] }),
+      ],
+      capabilityNodes: [
+        mkCap({ capabilityId: 'cap:cycle_z', mintedByExchangeId: ids.b, consumedByExchangeIds: [ids.terminal], bindingLocation: 'X-Link-Token' }),
+        mkCap({ capabilityId: 'cap:cycle_y', mintedByExchangeId: ids.b, consumedByExchangeIds: [ids.a], bindingLocation: 'X-Link-Token' }),
+        mkCap({ capabilityId: 'cap:cycle_x', mintedByExchangeId: ids.a, consumedByExchangeIds: [ids.b], bindingLocation: 'X-Link-Token' }),
+      ],
+      basePersonaId: 'actor_base',
+    }
+    const draft = compileCausalReplayDraft(input)
+    assertDraftInvariants(draft, [])
+
+    assert.equal(draft.terminal.exchangeId, ids.terminal)
+    assert.equal(draft.diagnostics.cycleBreaks.length, 1)
+    assert.deepEqual(draft.diagnostics.cycleBreaks[0], { atExchangeId: ids.a, backEdgeToExchangeId: ids.b, capabilityId: 'cap:cycle_y' })
+    assert.deepEqual(draft.hops.map(hop => hop.exchangeId), [ids.a, ids.b, ids.terminal])
+    assert.equal(draft.diagnostics.prunedExchangeCount, 0)
+  })
+
+  test('depth bound: an 11-hop chain caps at depth 8 with a truncation diagnostic and fits the 12-step spec ceiling', () => {
+    const brokerExchanges: BrokerExchangeRecord[] = []
+    const capabilityNodes: CapabilityNodeRecord[] = []
+    for (let i = 0; i <= 10; i += 1) {
+      const exchangeId = `ex_hop_${i}`
+      brokerExchanges.push(mkEx({
+        exchangeId, seq: i, method: 'POST', path: `/v1/chain/stage/${i}`, status: 200, personaId: 'actor_low',
+        consumedCapabilities: i === 0 ? [] : [`cap:chain_${i - 1}`], mintedCapabilities: [`cap:chain_${i}`],
+      }))
+      if (i > 0) capabilityNodes.push(mkCap({ capabilityId: `cap:chain_${i - 1}`, mintedByExchangeId: `ex_hop_${i - 1}`, consumedByExchangeIds: [exchangeId], bindingLocation: 'X-Hop-Token' }))
+    }
+    const draft = compileCausalReplayDraft({ brokerExchanges, capabilityNodes, basePersonaId: 'actor_base' })
+    assertDraftInvariants(draft, [])
+
+    assert.equal(draft.terminal.exchangeId, 'ex_hop_10')
+    assert.equal(draft.hops.length, 9, 'the walk keeps exactly 8 ancestors plus the terminal')
+    assert.equal(draft.hops[0]!.exchangeId, 'ex_hop_2')
+    assert.equal(draft.hops[8]!.exchangeId, 'ex_hop_10')
+    assert.equal(draft.diagnostics.depthTruncations.length, 1)
+    assert.deepEqual(draft.diagnostics.depthTruncations[0], { atExchangeId: 'ex_hop_2', requestedDepth: 9, capabilityId: 'cap:chain_1' })
+    assert.deepEqual(draft.diagnostics.prunedExchangeIds, ['ex_hop_0', 'ex_hop_1'])
+    assert.equal(draft.replaySpec.steps.length, 12, 'control + 9 hops + pre/post readbacks exactly fill the 12-step ceiling')
+    assert.equal(new CausalChainAutoCompiler({ maxDepth: 11 }).maxDepth, 8)
+    assert.equal(new CausalChainAutoCompiler({ maxDepth: 0 }).maxDepth, 1)
+    assert.equal(new CausalChainAutoCompiler().maxDepth, 8)
+  })
+
+  test('zero raw secret leakage: raw secrets in capability metadata, headers, query, and body are replaced by sealed handles', () => {
+    const input: CausalChainCompileInput = {
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_unlock_secret', seq: 0, method: 'POST', path: '/v1/secrets/unlock', status: 200, personaId: 'actor_low', mintedCapabilities: ['cap:entry_1'] }),
+        mkEx({
+          exchangeId: 'ex_store_read', seq: 1, method: 'GET', path: '/v1/secrets/store', status: 200, personaId: 'actor_low',
+          query: { token: 'RAW-SECRET-777' }, headers: { 'X-Key': 'RAW-SECRET-777' }, body: { note: 'RAW-SECRET-777' },
+          consumedCapabilities: ['cap:entry_1'],
+        }),
+      ],
+      capabilityNodes: [
+        mkCap({ capabilityId: 'cap:entry_1', mintedByExchangeId: 'ex_unlock_secret', consumedByExchangeIds: ['ex_store_read'], bindingLocation: 'X-Entry-Token', secretValueForRedaction: 'RAW-SECRET-777' }),
+      ],
+      basePersonaId: 'actor_base',
+    }
+    const draft = compileCausalReplayDraft(input)
+    assertDraftInvariants(draft, ['RAW-SECRET-777'])
+
+    assert.ok(!draft.kovoVerifySnippet.includes('RAW-SECRET-777'))
+    assert.ok(!JSON.stringify(draft.control).includes('RAW-SECRET-777'))
+    assert.ok(!JSON.stringify(draft.replaySpec.steps).includes('RAW-SECRET-777'))
+    assert.ok(!JSON.stringify(draft.hops).includes('RAW-SECRET-777'))
+    assert.equal(draft.diagnostics.redactedSecretCount, 3, 'one header value, one query value, and one body leaf are replaced')
+    const readStep = draft.replaySpec.steps.find(step => step.id === 'hop_2')
+    assert.ok(readStep !== undefined)
+    assert.equal(readStep.request.headers?.['X-Key'], 'cap:entry_1')
+    assert.ok(readStep.request.pathAndQuery.includes('token=cap%3Aentry_1'), 'the query secret is replaced by the sealed handle')
+    assert.equal((readStep.request.jsonBody as Record<string, unknown>).note, 'cap:entry_1')
+  })
+
+  test('determinism: shuffled input arrays compile to byte-identical drafts', () => {
+    const { input } = graph1()
+    const baseline = compileCausalReplayDraft(input)
+    const shuffled = compileCausalReplayDraft({
+      ...input,
+      brokerExchanges: [...input.brokerExchanges].reverse(),
+      capabilityNodes: [...input.capabilityNodes].reverse(),
+    })
+    assert.deepStrictEqual(shuffled, baseline)
+    const rotated = compileCausalReplayDraft({
+      ...input,
+      brokerExchanges: [...input.brokerExchanges.slice(3), ...input.brokerExchanges.slice(0, 3)],
+      capabilityNodes: [...input.capabilityNodes].sort((a, b) => b.capabilityId.localeCompare(a.capabilityId)),
+    })
+    assert.deepStrictEqual(rotated, baseline)
+  })
+
+  test('fails closed on malformed input records', () => {
+    const { input } = graph1()
+    const duplicate = { ...input.brokerExchanges[0] } as BrokerExchangeRecord
+    assert.throws(() => compileCausalReplayDraft({ ...input, brokerExchanges: [...input.brokerExchanges, duplicate] }), CausalAutoCompileError)
+    assert.throws(() => compileCausalReplayDraft({ ...input, terminalExchangeId: 'ex_missing' }), CausalAutoCompileError)
+    assert.throws(() => compileCausalReplayDraft({ brokerExchanges: [mkEx({ exchangeId: 'ex_bad', seq: 1, method: 'FETCH', path: '/v1/x', status: 200 })], capabilityNodes: [] }), CausalAutoCompileError)
+    assert.throws(() => compileCausalReplayDraft({ brokerExchanges: [], capabilityNodes: [] }), CausalAutoCompileError)
+  })
+})
