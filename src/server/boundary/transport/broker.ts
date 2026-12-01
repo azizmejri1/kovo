@@ -1,21 +1,15 @@
 import { createHash, createHmac, createPublicKey, randomBytes } from 'node:crypto'
 import { resolve4, resolve6, resolveCname, resolveNs, resolveTxt } from 'node:dns/promises'
 import type { IncomingHttpHeaders } from 'node:http'
-import { connect as netConnect } from 'node:net'
-import type { Socket as NetSocket } from 'node:net'
-import { connect as tlsConnect } from 'node:tls'
-import type { DetailedPeerCertificate, TLSSocket } from 'node:tls'
-import { defaultMaxRpsPerOrigin, referrerPolicies } from '../../../domain.ts'
+import { connect as netConnect, type Socket as NetSocket } from 'node:net'
+import { connect as tlsConnect, type DetailedPeerCertificate, type TLSSocket } from 'node:tls'
+import { defaultMaxRpsPerOrigin, referrerPolicies, type ApprovalPolicy, type ApprovedEndpointPattern, type CapabilityTier, type HttpMethod, type PreparedObservation } from '../../../domain.ts'
 import ipaddr from 'ipaddr.js'
 import { EgressDeniedError, EgressGateway, isMetadataOrLinkLocalAddress } from '../egress/gateway.ts'
 import { isIpLiteralHost } from '../../public-suffix.ts'
-import type { ApprovalPolicy, ApprovedEndpointPattern, CapabilityTier, HttpMethod, PreparedObservation } from '../../../domain.ts'
-import { cacheBusterValueRegex, containsWebshellSignature } from '../../../replay-spec.ts'
-import type { CsrfBind } from '../../../replay-spec.ts'
-import { isLocalLabAutoApprovalOrigin } from './approval-judge.ts'
-import type { StateChangeApprovalContext } from './approval-judge.ts'
-import { scanSecondOrderMarkers } from './canary-broker.ts'
-import type { CanaryBroker, SecondOrderStore } from './canary-broker.ts'
+import { cacheBusterValueRegex, containsWebshellSignature, type CsrfBind } from '../../../replay-spec.ts'
+import { isLocalLabAutoApprovalOrigin, type StateChangeApprovalContext } from './approval-judge.ts'
+import { scanSecondOrderMarkers, type CanaryBroker, type SecondOrderStore } from './canary-broker.ts'
 import { detectSessionExpiry, scanJwtCandidatesLinear } from '../auth/persona-auth.ts'
 import { buildPersonaHeader, personaSecrets } from '../custody/vault.ts'
 import type { ResolvedPersona } from '../custody/vault.ts'
@@ -25,38 +19,15 @@ import {
   type IsolatedPersonaSession, type MintIsolatedSessionHandler, type MintIsolatedSessionInput,
 } from '../../broker-session-isolation.ts'
 export type { IsolatedPersonaSession, MintIsolatedSessionHandler, MintIsolatedSessionInput }
-import { redact, redactHeaders, scanSecretHeaders, scanSecrets } from '../../redact.ts'
+import { isSafeMetadataPath, redact, redactHeaders, scanSecretHeaders, scanSecrets, sha256Prefix } from '../../redact.ts'
 import type { NamedSecret, SecretMatch } from '../../redact.ts'
+import { resolveRunSafetyBudgets, RUN_SAFETY_BUDGET_DEFAULTS, RUN_SAFETY_BUDGET_HARD_CEILINGS } from '../../run-safety-budgets.ts'
 import {
-  resolveRunSafetyBudgets,
-  RUN_SAFETY_BUDGET_DEFAULTS,
-  RUN_SAFETY_BUDGET_HARD_CEILINGS,
-} from '../../run-safety-budgets.ts'
-import {
-  classifyTargetClass,
-  classifyTargetLoadStatus,
-  EXTERNAL_APEX_MAX_RPS_CAP,
-  EXTERNAL_ORIGIN_MAX_IN_FLIGHT,
-  EXTERNAL_ORIGIN_MAX_RPS_CAP,
-  isLoopbackOrigin,
-  LOOPBACK_ORIGIN_MAX_IN_FLIGHT,
-  LOOPBACK_ORIGIN_MAX_RPS_CAP,
-  normalizeIpBucketKey,
-  PROBE_INDUCED_EXEMPT_HTTP_STATUSES,
-  resolveBrokerPerOriginConcurrencyCap,
-  resolveBrokerPerOriginRpsCap,
-  resolveExternalApexBucketKey,
-  resolveExternalApexRpsCap,
-  resolveExternalIpConcurrencyCap,
-  resolveExternalIpRpsCap,
-  resolveTargetLoadPolicy,
-  TARGET_LOAD_POLICY_DEFAULTS,
-} from '../../target-load-policy.ts'
-import type {
-  AggregateBucketKind,
-  EffectiveTargetLoadPolicy,
-  TargetClass,
-  TargetLoadStatusClass,
+  classifyTargetClass, classifyTargetLoadStatus, EXTERNAL_APEX_MAX_RPS_CAP, EXTERNAL_ORIGIN_MAX_IN_FLIGHT, EXTERNAL_ORIGIN_MAX_RPS_CAP,
+  isLoopbackOrigin, LOOPBACK_ORIGIN_MAX_IN_FLIGHT, LOOPBACK_ORIGIN_MAX_RPS_CAP, normalizeIpBucketKey, PROBE_INDUCED_EXEMPT_HTTP_STATUSES,
+  resolveBrokerPerOriginConcurrencyCap, resolveBrokerPerOriginRpsCap, resolveExternalApexBucketKey, resolveExternalApexRpsCap,
+  resolveExternalIpConcurrencyCap, resolveExternalIpRpsCap, resolveTargetLoadPolicy, TARGET_LOAD_POLICY_DEFAULTS,
+  type AggregateBucketKind, type EffectiveTargetLoadPolicy, type TargetClass, type TargetLoadStatusClass,
 } from '../../target-load-policy.ts'
 import type { ScopeHook, ScopePolicy } from '../../core/scope/policy.ts'
 import {
@@ -298,6 +269,103 @@ export interface BrokerExchangeResult {
   secretMatches?: SecretMatch[]
   tls?: TlsMetadata
   observation: PublicObservation
+}
+
+const SAFE_SECRET_KEY_RE = /^[a-zA-Z0-9_.\-$]{1,64}$/
+const SIGNING_KV_KEY_RE = /(?:(?:webhook|hmac|sign(?:ing)?|mac)[_-]?(?:salt|secret|key)|private[_-]?key|delegation[_-]?key)/i
+const NON_SECRET_KEY_SUFFIX_RE = /(?:public|url|uri|id|alg(?:orithm)?|len(?:gth)?|count|mode|type|header|name|format|status|enabled)$/i
+const SECRET_HEADER_NAME_RE = /^(?:x-[a-z0-9-]*(?:delegation|signing|hmac|webhook|secret|api|service|internal)[a-z0-9-]*(?:key|secret|salt|token)|x-(?:api|delegation|signing)-key)$/i
+const TEXT_KV_SECRET_RE = /(?:"([a-zA-Z0-9_.\-$]{1,64})"|'([a-zA-Z0-9_.\-$]{1,64})'|(?<![a-zA-Z0-9_.\-$])([a-zA-Z0-9_.\-$]{1,64}))\s*[:=]\s*(?:"([^"\\]{6,4096})"|'([^']{6,4096})'|([^\s&,;}"']{6,4096}))/g
+
+function sanitizeSecretKey(rawKey: string, secrets: readonly NamedSecret[]): string | null {
+  const key = rawKey.trim()
+  return SAFE_SECRET_KEY_RE.test(key) && isSafeMetadataPath(key, secrets) ? key : null
+}
+
+/**
+ * Scan pre-redaction body + headers for `SecretMatch` fingerprints while preserving sanitized
+ * structural key/field/header names (`body.<key>`, `header.<name>`) and never storing raw secrets.
+ */
+export function collectExchangeSecretMatches(
+  rawBody: string,
+  rawResponseHeaders: Record<string, string | string[] | undefined>,
+  secrets: readonly NamedSecret[] = [],
+): SecretMatch[] {
+  const bodyMatches = scanSecrets(rawBody, { secrets })
+  const headerMatches = scanSecretHeaders(rawResponseHeaders, { secrets })
+  const needsAttr = new Set(bodyMatches.filter(m => !m.fieldPath || m.fieldPath === 'body').map(m => m.sha256Prefix))
+  const seenBodyFp = new Set(bodyMatches.map(m => m.sha256Prefix))
+  const fpToPath = new Map<string, string>()
+  const extraBody: SecretMatch[] = []
+  const bounded = rawBody.length > 262_144 ? rawBody.slice(0, 262_144) : rawBody
+  const trimmed = bounded.trim()
+  const isLiteralVal = (v: string) => v === '[redacted]' || /^(?:true|false|null|undefined)$/i.test(v)
+  let parsedJson = false
+  if (trimmed.length >= 2 && (trimmed[0] === '{' || trimmed[0] === '[')) {
+    try {
+      const root: unknown = JSON.parse(trimmed)
+      parsedJson = true
+      let nodes = 0
+      const walk = (val: unknown, path: string, leafKey: string, depth: number): void => {
+        if (nodes >= 4_000 || depth > 8 || path.length > 256) return
+        nodes += 1
+        if (typeof val === 'string') {
+          if (val.length < 6 || !leafKey) return
+          const isSigning = SIGNING_KV_KEY_RE.test(leafKey) && !NON_SECRET_KEY_SUFFIX_RE.test(leafKey) && !isLiteralVal(val)
+          if (!needsAttr.size && !isSigning) return
+          const fp = sha256Prefix(val)
+          if (!isSafeMetadataPath(path, secrets)) return
+          if (needsAttr.has(fp) && !fpToPath.has(fp)) fpToPath.set(fp, path)
+          if (isSigning && !seenBodyFp.has(fp) && extraBody.length < 32) {
+            seenBodyFp.add(fp); extraBody.push({ kind: 'key_value', sha256Prefix: fp, fieldPath: path, count: 1 })
+          }
+          return
+        }
+        if (Array.isArray(val)) { for (let i = 0; i < val.length && nodes < 4_000; i += 1) walk(val[i], path, leafKey, depth + 1); return }
+        if (val && typeof val === 'object') {
+          for (const [k, child] of Object.entries(val as Record<string, unknown>)) {
+            const safeSeg = sanitizeSecretKey(k, secrets)
+            if (safeSeg) walk(child, `${path}.${safeSeg}`, safeSeg, depth + 1)
+            if (nodes >= 4_000) return
+          }
+        }
+      }
+      walk(root, 'body', '', 0)
+    } catch { /* fall through to text key-value attribution */ }
+  }
+  if (needsAttr.size > fpToPath.size || !parsedJson) {
+    for (const m of bounded.matchAll(TEXT_KV_SECRET_RE)) {
+      const safeKey = sanitizeSecretKey(m[1] ?? m[2] ?? m[3] ?? '', secrets)
+      const rawVal = m[4] ?? m[5] ?? m[6] ?? ''
+      if (!safeKey || rawVal.length < 6) continue
+      const fp = sha256Prefix(rawVal)
+      const fieldPath = `body.${safeKey}`
+      if (needsAttr.has(fp) && !fpToPath.has(fp)) fpToPath.set(fp, fieldPath)
+      else if (!parsedJson && !seenBodyFp.has(fp) && extraBody.length < 32
+        && (SIGNING_KV_KEY_RE.test(safeKey) || SECRET_HEADER_NAME_RE.test(safeKey.toLowerCase()))
+        && !NON_SECRET_KEY_SUFFIX_RE.test(safeKey) && !isLiteralVal(rawVal)) {
+        seenBodyFp.add(fp); extraBody.push({ kind: 'key_value', sha256Prefix: fp, fieldPath, count: 1 })
+      }
+    }
+  }
+  const enrichedBody = bodyMatches.map(m => (!m.fieldPath || m.fieldPath === 'body') && fpToPath.has(m.sha256Prefix)
+    ? { ...m, fieldPath: fpToPath.get(m.sha256Prefix)! } : m)
+  const seenHdrFp = new Set(headerMatches.map(m => m.sha256Prefix))
+  const seenHdrNames = new Set(headerMatches.map(m => (m.fieldPath ?? '').replace(/^headers?\./i, '').toLowerCase()))
+  const extraHeaders: SecretMatch[] = []
+  for (const [name, rawVal] of Object.entries(rawResponseHeaders)) {
+    if (rawVal === undefined || extraHeaders.length >= 16) continue
+    const lower = name.trim().toLowerCase()
+    const safeHdr = SECRET_HEADER_NAME_RE.test(lower) ? sanitizeSecretKey(lower, secrets) : null
+    if (!safeHdr || seenHdrNames.has(safeHdr)) continue
+    const val = (Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal)).trim().slice(0, 8_192)
+    if (val.length < 6 || isLiteralVal(val)) continue
+    const fp = sha256Prefix(val)
+    if (seenHdrFp.has(fp)) continue
+    seenHdrFp.add(fp); seenHdrNames.add(safeHdr)
+    extraHeaders.push({ kind: 'key_value', sha256Prefix: fp, fieldPath: `header.${safeHdr}`, count: 1 })
+  }
+  return [...enrichedBody, ...extraBody, ...headerMatches, ...extraHeaders]
 }
 
 export interface RaceBurstSummary {
@@ -5170,15 +5238,7 @@ export class RequestBroker implements BrokerPort {
         rawBody = response.body ?? ''
         const secondOrderStorage = this.options.storage ?? grant.storage
         if (secondOrderStorage && req.runId && rawBody) {
-          scanSecondOrderMarkers({
-            text: rawBody,
-            runId: req.runId,
-            assignmentId: req.assignmentId,
-            origin: url.origin,
-            endpoint: url.pathname + url.search,
-            persona: personaHandle ?? null,
-            storage: secondOrderStorage,
-          })
+          scanSecondOrderMarkers({ text: rawBody, runId: req.runId, assignmentId: req.assignmentId, origin: url.origin, endpoint: url.pathname + url.search, persona: personaHandle ?? null, storage: secondOrderStorage })
         }
       },
       'redaction-projection': ctx => {
@@ -5191,25 +5251,11 @@ export class RequestBroker implements BrokerPort {
         // for logs/LLMs but erases what a disclosure verifier needs. Only bounded fingerprints leave
         // this scope; raw values stay in memory for the duration of the scan.
         const rawResponseHeaders = normalizeHeaders(response.headers)
-        this.observeEphemeralResponseTokens({
-          req,
-          grant,
-          url,
-          status: response.status,
-          rawResponseHeaders,
-          rawBody,
-          mediaType: obs.mediaType,
-          includePersona,
-          personaHandle,
-          effectiveSecrets,
-        })
+        this.observeEphemeralResponseTokens({ req, grant, url, status: response.status, rawResponseHeaders, rawBody, mediaType: obs.mediaType, includePersona, personaHandle, effectiveSecrets })
         if (req.onRawResponse) {
           try { req.onRawResponse({ body: rawBody, headers: { ...rawResponseHeaders } }) } catch { /* host hook must never abort exchange */ }
         }
-        const secretMatches = [
-          ...scanSecrets(rawBody, { secrets: effectiveSecrets }),
-          ...scanSecretHeaders(rawResponseHeaders, { secrets: effectiveSecrets }),
-        ]
+        const secretMatches = collectExchangeSecretMatches(rawBody, rawResponseHeaders, effectiveSecrets)
         const safeBody = redact(rawBody, effectiveSecrets)
         const bodySha256 = createHash('sha256').update(safeBody).digest('hex')
         const scrubbedReqHeaders = redactHeaders(normalizeHeaders(outboundHeaders), effectiveSecrets)
@@ -5217,29 +5263,16 @@ export class RequestBroker implements BrokerPort {
           scrubbedReqHeaders[injectedCsrfHeaderName] = '[redacted]'
         }
         ctx.result = {
-          origin: initialOrigin,
-          finalOrigin: url.origin,
-          redirectOrigins: [...redirectOrigins],
+          origin: initialOrigin, finalOrigin: url.origin, redirectOrigins: [...redirectOrigins],
           finalPathAndQuery: redact(`${url.pathname}${url.search}`, effectiveSecrets),
           redirectPaths: redirectPaths.map(p => redact(p, effectiveSecrets)),
-          method: req.method,
-          pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
-          personaHandle: personaHandle ?? null,
-          status: response.status,
-          mediaType: obs.mediaType,
-          reqHeaders: scrubbedReqHeaders,
-          respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
-          setCookies: parseSetCookies(response.headers),
-          bodyPreview: safeBody.slice(0, bodyPreviewLimit),
-          body: safeBody,
-          bodySha256,
-          bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
-          bodyTruncated: Boolean(response.bodyTruncated),
-          durationMs: Date.now() - started,
-          wireCredentialProvenance,
-          secretMatches,
-          ...(response.tls ? { tls: response.tls } : {}),
-          observation: obs,
+          method: req.method, pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
+          personaHandle: personaHandle ?? null, status: response.status, mediaType: obs.mediaType,
+          reqHeaders: scrubbedReqHeaders, respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
+          setCookies: parseSetCookies(response.headers), bodyPreview: safeBody.slice(0, bodyPreviewLimit),
+          body: safeBody, bodySha256, bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
+          bodyTruncated: Boolean(response.bodyTruncated), durationMs: Date.now() - started,
+          wireCredentialProvenance, secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
         }
       },
     }
@@ -5651,15 +5684,7 @@ export class RequestBroker implements BrokerPort {
         rawBody = response.body ?? ''
         const secondOrderStorage = this.options.storage ?? grant.storage
         if (secondOrderStorage && req.runId && rawBody) {
-          scanSecondOrderMarkers({
-            text: rawBody,
-            runId: req.runId,
-            assignmentId: req.assignmentId,
-            origin: url.origin,
-            endpoint: url.pathname + url.search,
-            persona: personaHandle ?? null,
-            storage: secondOrderStorage,
-          })
+          scanSecondOrderMarkers({ text: rawBody, runId: req.runId, assignmentId: req.assignmentId, origin: url.origin, endpoint: url.pathname + url.search, persona: personaHandle ?? null, storage: secondOrderStorage })
         }
       },
       'redaction-projection': ctx => {
@@ -5669,53 +5694,25 @@ export class RequestBroker implements BrokerPort {
           ...h2ExtraSecrets,
         ]
         const rawResponseHeaders = normalizeHeaders(response.headers)
-        this.observeEphemeralResponseTokens({
-          req,
-          grant,
-          url,
-          status: response.status,
-          rawResponseHeaders,
-          rawBody,
-          mediaType: obs.mediaType,
-          includePersona,
-          personaHandle,
-          effectiveSecrets,
-        })
+        this.observeEphemeralResponseTokens({ req, grant, url, status: response.status, rawResponseHeaders, rawBody, mediaType: obs.mediaType, includePersona, personaHandle, effectiveSecrets })
         if (req.onRawResponse) {
           try { req.onRawResponse({ body: rawBody, headers: { ...rawResponseHeaders } }) } catch { /* host hook must never abort exchange */ }
         }
-        const secretMatches = [
-          ...scanSecrets(rawBody, { secrets: effectiveSecrets }),
-          ...scanSecretHeaders(rawResponseHeaders, { secrets: effectiveSecrets }),
-        ]
+        const secretMatches = collectExchangeSecretMatches(rawBody, rawResponseHeaders, effectiveSecrets)
         const safeBody = redact(rawBody, effectiveSecrets)
         const bodySha256 = createHash('sha256').update(safeBody).digest('hex')
         const scrubbedReqHeaders = redactHeaders(normalizeHeaders(outboundHeaders), effectiveSecrets)
 
         ctx.result = {
-          origin: initialOrigin,
-          finalOrigin: url.origin,
-          redirectOrigins: [url.origin],
-          finalPathAndQuery: redact(`${url.pathname}${url.search}`, effectiveSecrets),
-          redirectPaths: [],
-          method: req.method,
-          pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
-          personaHandle: personaHandle ?? null,
-          status: response.status,
-          mediaType: obs.mediaType,
-          reqHeaders: scrubbedReqHeaders,
-          respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
-          setCookies: parseSetCookies(response.headers),
-          bodyPreview: safeBody.slice(0, bodyPreviewLimit),
-          body: safeBody,
-          bodySha256,
-          bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
-          bodyTruncated: Boolean(response.bodyTruncated),
-          durationMs: Date.now() - started,
-          wireCredentialProvenance,
-          secretMatches,
-          ...(response.tls ? { tls: response.tls } : {}),
-          observation: obs,
+          origin: initialOrigin, finalOrigin: url.origin, redirectOrigins: [url.origin],
+          finalPathAndQuery: redact(`${url.pathname}${url.search}`, effectiveSecrets), redirectPaths: [],
+          method: req.method, pathAndQuery: redact(req.pathAndQuery, effectiveSecrets),
+          personaHandle: personaHandle ?? null, status: response.status, mediaType: obs.mediaType,
+          reqHeaders: scrubbedReqHeaders, respHeaders: redactHeaders(rawResponseHeaders, effectiveSecrets),
+          setCookies: parseSetCookies(response.headers), bodyPreview: safeBody.slice(0, bodyPreviewLimit),
+          body: safeBody, bodySha256, bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
+          bodyTruncated: Boolean(response.bodyTruncated), durationMs: Date.now() - started,
+          wireCredentialProvenance, secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
         }
       },
     }
