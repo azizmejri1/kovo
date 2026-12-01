@@ -17,17 +17,18 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { startPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { runProseRegexCheck } from '../scripts/check-no-prose-regex.ts'
 import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
-import { ContextForkManager, EvidenceBus, hashContextPrefix, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
-import type { EngineHttpRequest, EngineHttpResponse, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
+import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
+import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'
 import type { MockReply, MockRequestContext } from './sim/mock-provider.ts'
@@ -333,6 +334,7 @@ test('3: Option 7 engine via mock-provider on LIVE paygrid proves EvidenceBus cr
         modelEndpoint: mock.baseUrl,
         repoDir: paygrid.sourceDir,
         maxAssets: 4,
+        assetConcurrency: 1,
       })
 
       // Verify broker persona boundary blocked dual_member with ZERO wire requests sent for it.
@@ -567,4 +569,300 @@ test('6: scripts/check-no-prose-regex.ts passes on src/server/v9/ and fails on s
   } finally {
     rmSync(scratchDir, { recursive: true, force: true })
   }
+})
+
+function assertToolCallAdjacency(messages: readonly ContextMessage[], label: string): void {
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]!
+    if (m.role === 'assistant') {
+      let parsed: { tool?: unknown } | null = null
+      try { parsed = JSON.parse(m.content) as { tool?: unknown } } catch { parsed = null }
+      if (parsed && typeof parsed.tool === 'string') {
+        const next = messages[i + 1]
+        assert.ok(next !== undefined && next.role === 'tool', `${label}: assistant toolCall at index ${i} must be immediately followed by a tool message, got ${next?.role ?? 'EOF'}`)
+        if (m.name) assert.equal(next.name, m.name, `${label}: tool result callId mismatch at index ${i + 1}`)
+      }
+    }
+    if (m.role === 'tool') {
+      assert.ok(i > 0 && (messages[i - 1]!.role === 'assistant' || messages[i - 1]!.role === 'tool'), `${label}: orphaned tool message at index ${i} preceded by ${messages[i - 1]?.role ?? 'BOF'}`)
+    }
+  }
+}
+
+test('7: concurrent Crown-Jewel Asset Owners execute in parallel up to bounded assetConcurrency', async () => {
+  const routes: GridRoute[] = [
+    { routeKey: 'http://127.0.0.1:42001 POST /v1/payouts', origin: 'http://127.0.0.1:42001', method: 'POST', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:42002 POST /v1/invites', origin: 'http://127.0.0.1:42002', method: 'POST', pathTemplate: '/v1/invites', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:42003 POST /v1/documents', origin: 'http://127.0.0.1:42003', method: 'POST', pathTemplate: '/v1/documents', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: 'http://127.0.0.1:42004 POST /v1/webhooks', origin: 'http://127.0.0.1:42004', method: 'POST', pathTemplate: '/v1/webhooks', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+  ]
+  const principals: GridPrincipal[] = [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }]
+  let inFlight = 0
+  let peakInFlight = 0
+  const result = await runOption7V9Engine({
+    runId: 'run_v9_concurrent_assets',
+    routes,
+    principals,
+    assetConcurrency: 3,
+    transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{}' }),
+    verifier: async () => ({ verified: false, reason: 'none' }),
+    turnDriver: async () => {
+      inFlight += 1
+      if (inFlight > peakInFlight) peakInFlight = inFlight
+      await delay(35)
+      inFlight -= 1
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+  })
+  assert.equal(result.assets.length, 4)
+  assert.ok(peakInFlight >= 2, `expected concurrent execution with peakInFlight >= 2, got ${peakInFlight}`)
+  assert.ok(peakInFlight <= 3, `expected bounded assetConcurrency <= 3, got ${peakInFlight}`)
+})
+
+test('8: white-box read_source & grep_source are jailed to repoDir (rejecting .., symlinks, >256KB) and absent in grey-box mode', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-src-jail-'))
+  const repoDir = join(root, 'repo')
+  const outsideFile = join(root, 'outside-secret.txt')
+  try {
+    mkdirSync(join(repoDir, 'services', 'idp'), { recursive: true })
+    writeFileSync(outsideFile, 'OUTSIDE_CANARY_DO_NOT_READ\n', 'utf8')
+    const manyLines = Array.from({ length: 150 }, (_, i) => `line_${i + 1} const signingHeader = "x-delegation-key"`).join('\n')
+    writeFileSync(join(repoDir, 'services', 'idp', 'handler.ts'), manyLines, 'utf8')
+    writeFileSync(join(repoDir, 'oversized.txt'), 'A'.repeat(270 * 1024), 'utf8')
+    symlinkSync(outsideFile, join(repoDir, 'escape-link.txt'))
+
+    // Direct jail checks: valid read capped at 120 lines
+    const okRead = JSON.parse(executeReadSource(repoDir, { path: 'services/idp/handler.ts', startLine: 1, endLine: 200 })) as Record<string, unknown>
+    assert.equal(okRead.ok, true)
+    assert.equal(okRead.startLine, 1)
+    assert.equal(okRead.endLine, 120)
+    assert.equal(okRead.truncated, true)
+    assert.ok(String(okRead.content).includes('1: line_1'))
+
+    // Traversal, absolute path, symlink escape, oversized file MUST fail closed
+    const trav = JSON.parse(executeReadSource(repoDir, { path: '../outside-secret.txt' })) as Record<string, unknown>
+    assert.equal(trav.ok, false)
+    assert.equal(trav.errorCode, 'PATH_TRAVERSAL')
+
+    const abs = JSON.parse(executeReadSource(repoDir, { path: outsideFile })) as Record<string, unknown>
+    assert.equal(abs.ok, false)
+    assert.equal(abs.errorCode, 'PATH_OUTSIDE_REPO')
+
+    const sym = JSON.parse(executeReadSource(repoDir, { path: 'escape-link.txt' })) as Record<string, unknown>
+    assert.equal(sym.ok, false)
+    assert.equal(sym.errorCode, 'SYMLINK_ESCAPE')
+
+    const big = JSON.parse(executeReadSource(repoDir, { path: 'oversized.txt' })) as Record<string, unknown>
+    assert.equal(big.ok, false)
+    assert.equal(big.errorCode, 'FILE_TOO_LARGE')
+
+    // Literal case-insensitive grep (capped at 25 hits, never traverses escaping symlinks)
+    const okGrep = JSON.parse(executeGrepSource(repoDir, { query: 'X-DELEGATION-KEY' })) as { ok: boolean; matches: string[]; truncated: boolean }
+    assert.equal(okGrep.ok, true)
+    assert.equal(okGrep.matches.length, 25)
+    assert.equal(okGrep.truncated, true)
+    assert.ok(okGrep.matches[0]!.startsWith('services/idp/handler.ts:1:'))
+
+    const escapedGrep = JSON.parse(executeGrepSource(repoDir, { query: 'OUTSIDE_CANARY' })) as { ok: boolean; matches: string[] }
+    assert.equal(escapedGrep.ok, true)
+    assert.equal(escapedGrep.matches.length, 0, 'grep_source must never follow symlinks escaping repoDir')
+
+    // Engine wiring: white-box exposes read_source & grep_source; grey-box omits them & rejects calls
+    const route: GridRoute = { routeKey: 'http://127.0.0.1:42010 GET /v1/payouts', origin: 'http://127.0.0.1:42010', method: 'GET', pathTemplate: '/v1/payouts', authSchemes: [], isMutation: false, isAuthInfra: false, authoritative: true }
+    const principal: GridPrincipal = { id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }
+
+    let wbToolNames: readonly string[] = []
+    let wbReadOut = ''
+    await runOption7V9Engine({
+      runId: 'run_v9_wb_tools', routes: [route], principals: [principal], repoDir,
+      transport: async () => ({ status: 200, exchangeId: 'ex_1' }), verifier: async () => ({ verified: false, reason: 'none' }),
+      turnDriver: async req => {
+        wbToolNames = req.toolNames
+        if (req.turn === 1) return [{ tool: 'read_source', path: 'services/idp/handler.ts', startLine: 1, endLine: 5 }]
+        wbReadOut = req.messages[req.messages.length - 1]?.content ?? ''
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    })
+    assert.ok(wbToolNames.includes('read_source') && wbToolNames.includes('grep_source'), 'white-box mode must register read_source and grep_source')
+    assert.equal((JSON.parse(wbReadOut) as { ok: boolean }).ok, true)
+
+    let gbToolNames: readonly string[] = []
+    let gbReadOut = ''
+    await runOption7V9Engine({
+      runId: 'run_v9_gb_tools', routes: [route], principals: [principal],
+      transport: async () => ({ status: 200, exchangeId: 'ex_1' }), verifier: async () => ({ verified: false, reason: 'none' }),
+      turnDriver: async req => {
+        gbToolNames = req.toolNames
+        if (req.turn === 1) return [{ tool: 'read_source', path: 'services/idp/handler.ts' }]
+        gbReadOut = req.messages[req.messages.length - 1]?.content ?? ''
+        return [{ tool: 'complete', summary: 'done' }]
+      },
+    })
+    assert.ok(!gbToolNames.includes('read_source') && !gbToolNames.includes('grep_source'), 'grey-box mode MUST NOT register read_source or grep_source')
+    assert.equal((JSON.parse(gbReadOut) as { errorCode: string }).errorCode, 'SOURCE_TOOLS_UNAVAILABLE')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('9: http_send and race_burst reject unapproved origins (http://service-idp) with ORIGIN_NOT_ALLOWED + allowedOrigins without opening sockets', async () => {
+  const apiOrigin = 'http://127.0.0.1:42020'
+  const idpOrigin = 'http://127.0.0.1:42021'
+  let wireCalls = 0
+  let systemPromptSeen = ''
+  const toolOutputs: Array<Record<string, unknown>> = []
+
+  await runOption7V9Engine({
+    runId: 'run_v9_origin_scope_guard',
+    allowedOrigins: [apiOrigin, idpOrigin],
+    routes: [
+      { routeKey: `${apiOrigin} GET /v1/payouts`, origin: apiOrigin, method: 'GET', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
+    transport: async () => { wireCalls += 1; return { status: 200, exchangeId: 'ex_unexpected' } },
+    verifier: async () => ({ verified: false, reason: 'none' }),
+    turnDriver: async req => {
+      if (!systemPromptSeen) systemPromptSeen = req.messages[0]?.content ?? ''
+      for (const m of req.messages) {
+        if (m.role === 'tool') {
+          try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+        }
+      }
+      if (req.turn === 1) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin: 'http://service-idp', method: 'POST', path: '/invites/resolve' },
+          { tool: 'race_burst', principalId: 'member_a', url: 'http://service-idp/invites/resolve', method: 'POST', count: 3 },
+        ]
+      }
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+  })
+
+  assert.equal(wireCalls, 0, 'unapproved origins must fail closed BEFORE transport/socket calls')
+  assert.ok(systemPromptSeen.includes('Allowed Live Origins:') && systemPromptSeen.includes(apiOrigin) && systemPromptSeen.includes(idpOrigin))
+  const httpErr = toolOutputs.find(o => o.tool === 'http_send' && o.errorCode === 'ORIGIN_NOT_ALLOWED')
+  const raceErr = toolOutputs.find(o => o.tool === 'race_burst' && o.errorCode === 'ORIGIN_NOT_ALLOWED')
+  assert.ok(httpErr && Array.isArray(httpErr.allowedOrigins) && httpErr.allowedOrigins.length === 2, `expected http_send ORIGIN_NOT_ALLOWED with allowedOrigins, got: ${JSON.stringify(toolOutputs)}`)
+  assert.ok(raceErr && Array.isArray(raceErr.allowedOrigins) && raceErr.allowedOrigins.length === 2, `expected race_burst ORIGIN_NOT_ALLOWED with allowedOrigins, got: ${JSON.stringify(toolOutputs)}`)
+
+  // Verify correlateServiceOrigins maps matched services and falls back to all live origins for unmatched services
+  const map = correlateServiceOrigins({
+    allowedOrigins: [apiOrigin, idpOrigin],
+    liveRoutes: [{ routeKey: `${idpOrigin} POST /invites/resolve`, origin: idpOrigin, method: 'POST', pathTemplate: '/invites/resolve', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true }],
+    authXRay: {
+      version: 1, repoDir: '/tmp/repo', services: [], asymmetries: [], secretEdges: [],
+      summary: { filesScanned: 2, languages: ['typescript'], servicesDetected: 2, totalRoutes: 2, protectedRoutes: 0, publicRoutes: 2, asymmetryCount: 0, highSeverityAsymmetryCount: 0, crossServiceEdgeCount: 0, guardConsistencyRatio: 1, unreadableEntries: 0, truncated: false, durationMs: 1 },
+      routes: [
+        { id: 'r1', service: 'service-idp', file: 'idp.ts', line: 1, language: 'typescript', method: 'POST', methodFamily: 'write', path: '/invites/resolve', guards: [], skippedGuards: [], hasPublicHint: false },
+        { id: 'r2', service: 'service-api', file: 'api.ts', line: 1, language: 'typescript', method: 'GET', methodFamily: 'read', path: '/v1/payouts', guards: [], skippedGuards: [], hasPublicHint: false },
+      ],
+    },
+  })
+  assert.deepEqual(map['service:service-idp'], [idpOrigin])
+  assert.deepEqual(map['service:service-api'], [apiOrigin, idpOrigin])
+})
+
+test('10: tool-call / tool-result adjacency holds across fork_branch, verify_chain compiled-draft hints, and compactBranchTail', async () => {
+  // Part A: compactBranchTail never splits assistant(toolCall) from tool(toolResult)
+  const forks = new ContextForkManager({ runId: 'run_v9_adjacency_unit' })
+  try {
+    const root = forks.createRootBranch('asset_test', [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'start' },
+    ])
+    for (let i = 1; i <= 6; i += 1) {
+      forks.appendDelta(root.branchId, { role: 'assistant', name: `c_${i}`, content: JSON.stringify({ tool: 'http_send', arguments: { path: `/p/${i}` } }) })
+      forks.appendDelta(root.branchId, { role: 'tool', name: `c_${i}`, content: `{"status":200,"i":${i}}` })
+    }
+    // Odd keepRecentTurns=5 would naively cut directly onto a `tool` message!
+    const res = forks.compactBranchTail(root.branchId, 5)
+    assert.equal(res.ok, true)
+    assertToolCallAdjacency(forks.materializeMessages(root.branchId), 'compactBranchTail(odd=5)')
+    const tailAfter = forks.getBranch(root.branchId)!.deltaMessages
+    assert.equal(tailAfter[0]!.role, 'user')
+    assert.equal(tailAfter[1]!.role, 'assistant', 'first kept message after compaction summary must be assistant, never an orphaned tool message')
+  } finally {
+    forks.dispose()
+  }
+
+  // Part B: live coordinator loop across fork_branch + verify_chain + multi-turn compaction
+  const origin = 'http://127.0.0.1:42030'
+  const checkedSnapshots: number[] = []
+  await runOption7V9Engine({
+    runId: 'run_v9_adjacency_engine',
+    routes: [{ routeKey: `${origin} POST /v1/payouts`, origin, method: 'POST', pathTemplate: '/v1/payouts', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
+    principals: [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
+    maxTurnsPerBranch: 12,
+    transport: async () => ({ status: 200, exchangeId: 'ex_1', bodyText: '{"ok":true}' }),
+    verifier: async () => ({ verified: false, reason: 'clean control held' }),
+    turnDriver: async req => {
+      assertToolCallAdjacency(req.messages, `branch=${req.branchId} turn=${req.turn}`)
+      checkedSnapshots.push(req.messages.length)
+      const isChild = req.messages.some(m => m.role === 'user' && m.content.includes('# Fork directive'))
+      if (isChild) {
+        if (req.turn === 1) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/payouts' }]
+        if (req.turn === 2) return [{ tool: 'verify_chain' }]
+        return [{ tool: 'complete', summary: 'child settled' }]
+      }
+      if (req.turn === 1) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/payouts' }, { tool: 'fork_branch', reason: 'check adjacency on fork' }]
+      if (req.turn === 2) return [{ tool: 'verify_chain' }]
+      if (req.turn <= 10) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: `/v1/payouts?t=${req.turn}` }]
+      return [{ tool: 'complete', summary: 'root settled' }]
+    },
+  })
+  assert.ok(checkedSnapshots.length >= 12, `expected >=12 turns validated for message adjacency, got ${checkedSnapshots.length}`)
+})
+
+test('11: capability extraction uses real transport headers (cookie, x-api-key, x-delegation-key, signing_key) and deduplicates echoed values', async () => {
+  const origin = 'http://127.0.0.1:42040'
+  const seenHeaders: Array<Record<string, string>> = []
+  const seenToolCallIds = new Set<string>()
+  const toolOutputs: Array<Record<string, unknown>> = []
+  let loginCalls = 0
+  await runOption7V9Engine({
+    runId: 'run_v9_cap_transports',
+    routes: [
+      { routeKey: `${origin} POST /mint`, origin, method: 'POST', pathTemplate: '/mint', authSchemes: [], isMutation: true, isAuthInfra: true, authoritative: true },
+      { routeKey: `${origin} GET /protected`, origin, method: 'GET', pathTemplate: '/protected', authSchemes: ['header'], isMutation: false, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [{ id: 'member_a', tenantId: 't1', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false }],
+    transport: async req => {
+      seenHeaders.push({ ...req.headers })
+      if (req.path === '/mint') {
+        loginCalls += 1
+        return {
+          status: 200,
+          exchangeId: `ex_mint_${loginCalls}`,
+          headers: { 'set-cookie': 'sid=cookie_session_value_123456; Path=/; HttpOnly' },
+          bodyText: JSON.stringify({
+            data: { apiKey: 'apikey_real_value_123456', delegationKey: 'deleg_key_value_123456', signingSalt: 'hmac_salt_secret_123456' },
+          }),
+        }
+      }
+      return { status: req.headers['x-api-key'] === 'apikey_real_value_123456' ? 200 : 401, exchangeId: 'ex_prot', bodyText: '{}' }
+    },
+    verifier: async () => ({ verified: false, reason: 'none' }),
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role === 'tool' && m.name && !seenToolCallIds.has(m.name)) {
+          seenToolCallIds.add(m.name)
+          try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+        }
+      }
+      if (req.turn === 1) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/protected' }]
+      if (req.turn === 2) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/mint', body: '{}' }]
+      // Repeat /mint returning identical echoed tokens: deduplication must mint 0 duplicate capabilities!
+      if (req.turn === 3) return [{ tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/mint', body: '{"echo":true}' }]
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+    assetConcurrency: 1,
+  })
+
+  assert.ok(seenHeaders.some(h => h['x-api-key'] === 'apikey_real_value_123456'), 'apiKey must be probed via x-api-key header, not Authorization: Bearer')
+  assert.ok(seenHeaders.some(h => h['x-delegation-key'] === 'deleg_key_value_123456'), 'delegationKey must be probed via x-delegation-key header')
+  assert.ok(seenHeaders.some(h => h.cookie === 'sid=cookie_session_value_123456'), 'Set-Cookie must be probed via Cookie header, not Authorization: Bearer')
+  assert.ok(!seenHeaders.some(h => (h.authorization ?? '').includes('hmac_salt_secret_123456')), 'signingSalt must never be sent as Authorization: Bearer')
+  const mintOutputs = toolOutputs.filter(o => o.exchangeId === 'ex_mint_1' || o.exchangeId === 'ex_mint_2' || (Array.isArray(o.mintedCapabilities) && o.mintedCapabilities.length > 0))
+  const uniqueMintEvents = mintOutputs.filter(o => Array.isArray(o.mintedCapabilities) && o.mintedCapabilities.length > 0)
+  assert.ok(uniqueMintEvents.length === 1, `echoed identical tokens on turn 3 must not re-mint capabilities; saw ${uniqueMintEvents.length} mint output(s)`)
 })

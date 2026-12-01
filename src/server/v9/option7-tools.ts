@@ -21,6 +21,7 @@ import { renderCompiledDraftHint, renderForkDirective } from './prompt-views.ts'
 import type { ProviderCircuitBreakerRouter } from './provider-circuit-breaker.ts'
 import type { ResourceIsolationLedger } from './resource-isolation.ts'
 import { buildDuplicateKeyJsonBody, executeSynchronizedRaceBurst } from './tcp-race-barrier.ts'
+import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps } from './option7-coordinator.ts'
 
 export type MintedCapabilityKind = 'session' | 'scoped_token' | 'api_key' | 'signing_key'
@@ -29,6 +30,7 @@ export type GridCapabilityTransport =
   | { readonly kind: 'bearer' }
   | { readonly kind: 'cookie' }
   | { readonly kind: 'header'; readonly headerName?: string }
+  | { readonly kind: 'signing_key' }
 
 export interface AuthXRayState {
   readonly report: AuthXRayReport | null
@@ -63,8 +65,10 @@ export interface Option7ToolContext {
   readonly confirmed: Option7ConfirmedFinding[]
   readonly notes: string[]
   readonly counts: Option7ToolCounts
+  readonly allowedOrigins: readonly string[]
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   capabilityHeaders(capabilityId: string | undefined): Record<string, string>
+  enqueueBranchHint(branchId: string, content: string): void
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
@@ -81,9 +85,9 @@ const AUTO_PROBE_OPTIONS: CapabilityProbeOptions = { includeMutations: true, max
 const BODY_PREVIEW_CHARS = 600
 const LEASE_TTL_MS = 30_000
 
-function outcomeSummary(fields: Readonly<Record<string, unknown>>): string {
-  return JSON.stringify(fields)
-}
+const outcomeSummary = (fields: Readonly<Record<string, unknown>>): string => JSON.stringify(fields)
+const isPlainRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
+const summarizeText = (value: string): string => (value.length <= 80 ? value : `${value.slice(0, 80)}...`)
 
 function hasControlOrSpace(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -93,16 +97,10 @@ function hasControlOrSpace(value: string): boolean {
   return false
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
 function coerceStringRecord(value: unknown): Record<string, string> {
   if (!isPlainRecord(value)) return {}
   const out: Record<string, string> = {}
-  for (const [k, v] of Object.entries(value)) {
-    if (typeof k === 'string' && k.length > 0 && v !== undefined && v !== null) out[k] = String(v)
-  }
+  for (const [k, v] of Object.entries(value)) if (typeof k === 'string' && k.length > 0 && v !== undefined && v !== null) out[k] = String(v)
   return out
 }
 
@@ -111,17 +109,10 @@ export function isRunStopError(ctx: Pick<Option7ToolContext, 'deps'>, err: unkno
   if (err instanceof Error && err.name === 'BudgetExceededError') return true
   const stopped = ctx.deps.signal?.aborted === true || (ctx.deps.shouldStop?.() ?? null) !== null
   if (!stopped) return false
-  if (err instanceof Error && (err.name === 'AbortError' || err.message === 'Run duration limit reached.' || err.message === 'Run aborted.')) return true
-  return false
+  return err instanceof Error && (err.name === 'AbortError' || err.message === 'Run duration limit reached.' || err.message === 'Run aborted.')
 }
 
-function toolErrorSummary(
-  tool: string,
-  errorCode: string,
-  message: string,
-  hint: string,
-  extra?: Readonly<Record<string, unknown>>,
-): string {
+function toolErrorSummary(tool: string, errorCode: string, message: string, hint: string, extra?: Readonly<Record<string, unknown>>): string {
   return outcomeSummary({ ok: false, tool, errorCode, message: message.slice(0, 260), hint, wireSent: false, ...(extra ?? {}) })
 }
 
@@ -136,31 +127,19 @@ export function formatToolError(ctx: Option7ToolContext, tool: string, err: unkn
     })
   }
   if (err instanceof CausalAutoCompileError) {
-    return toolErrorSummary(tool, err.code, err.message, 'Capture a valid multi-hop or differential exchange sequence before calling verify_chain.', {
-      compiled: false, code: err.code,
-    })
+    return toolErrorSummary(tool, err.code, err.message, 'Capture a valid multi-hop or differential exchange sequence before calling verify_chain.', { compiled: false, code: err.code })
   }
-  const name = err instanceof Error ? err.name : ''
-  const msg = err instanceof Error ? err.message : String(err)
+  const name = err instanceof Error ? err.name : '', msg = err instanceof Error ? err.message : String(err)
   const code = (err as { code?: unknown } | null)?.code
   if (name === 'BrokerDenied') {
     const isMalformed = msg.toLowerCase().includes('malformed')
-    return toolErrorSummary(
-      tool,
-      isMalformed ? 'MALFORMED_PATH' : 'BROKER_DENIED',
-      msg,
-      isMalformed
-        ? 'Pass an approved http(s) origin and a relative path starting with / without spaces or control characters.'
-        : 'Check that origin is in approved scope, path is valid, and the request complies with run tier/policy.',
-    )
+    return toolErrorSummary(tool, isMalformed ? 'MALFORMED_PATH' : 'BROKER_DENIED', msg, isMalformed
+      ? 'Pass an approved http(s) origin and a relative path starting with / without spaces or control characters.'
+      : 'Check that origin is in approved scope, path is valid, and the request complies with run tier/policy.')
   }
-  if (name === 'BrokerCircuitOpen') {
-    return toolErrorSummary(tool, 'BROKER_CIRCUIT_OPEN', msg, 'Origin circuit breaker is open; pause probes to this origin or pivot to another route.')
-  }
-  if (err instanceof TypeError) {
-    return toolErrorSummary(tool, 'INVALID_TOOL_ARGS', msg, 'Check required tool argument names/types and retry.')
-  }
-  if (name === 'AbortError' || typeof code === 'string' && (code.startsWith('E') || code.startsWith('UND_ERR_'))) {
+  if (name === 'BrokerCircuitOpen') return toolErrorSummary(tool, 'BROKER_CIRCUIT_OPEN', msg, 'Origin circuit breaker is open; pause probes to this origin or pivot to another route.')
+  if (err instanceof TypeError) return toolErrorSummary(tool, 'INVALID_TOOL_ARGS', msg, 'Check required tool argument names/types and retry.')
+  if (name === 'AbortError' || (typeof code === 'string' && (code.startsWith('E') || code.startsWith('UND_ERR_')))) {
     return toolErrorSummary(tool, 'TRANSPORT_ERROR', msg, 'Transient transport or timeout error; retry with a valid target or inspect another route.')
   }
   return toolErrorSummary(tool, 'TOOL_EXECUTION_ERROR', msg, 'Adjust tool arguments or try an alternative verification step.')
@@ -230,6 +209,18 @@ function redactForPreview(bodyText: string | undefined, minted: readonly string[
   return out
 }
 
+function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: string): string | null {
+  if (ctx.allowedOrigins.length === 0 || ctx.allowedOrigins.includes(origin)) return null
+  return toolErrorSummary(
+    tool, 'ORIGIN_NOT_ALLOWED', `Origin '${origin}' is not in the approved live origins for this run.`,
+    'Retry using one of the approved live origins.', { allowedOrigins: [...ctx.allowedOrigins] },
+  )
+}
+
+function transportLabel(t: GridCapabilityTransport): string {
+  return t.kind === 'header' ? `header:${t.headerName ?? 'x-api-key'}` : t.kind
+}
+
 /** Dispatch one structured investigator action to its executor under a fail-safe structured error boundary. */
 export async function executeInvestigatorAction(
   ctx: Option7ToolContext,
@@ -244,8 +235,14 @@ export async function executeInvestigatorAction(
       case 'race_burst': return await executeRaceBurst(ctx, branchId, asset, action)
       case 'fork_branch': return await executeForkBranch(ctx, branchId, asset, action)
       case 'verify_chain': return await executeVerifyChain(ctx, branchId, asset, action)
+      case 'read_source':
+      case 'grep_source': {
+        const repoDir = typeof ctx.deps.repoDir === 'string' ? ctx.deps.repoDir.trim() : ''
+        if (repoDir.length === 0) return toolErrorSummary(tool, 'SOURCE_TOOLS_UNAVAILABLE', 'Source tools are only available in white-box mode.', 'Use http_send against approved live origins.')
+        return action.tool === 'read_source' ? executeReadSource(repoDir, action) : executeGrepSource(repoDir, action)
+      }
       case 'complete': return outcomeSummary({ tool: 'complete', settled: true, note: action.summary ?? 'settled' })
-      default: return toolErrorSummary(tool, 'UNKNOWN_TOOL', `unknown tool '${tool}'`, 'Use one of: http_send, race_burst, fork_branch, verify_chain, complete.')
+      default: return toolErrorSummary(tool, 'UNKNOWN_TOOL', `unknown tool '${tool}'`, 'Use an available tool from the tool list.')
     }
   } catch (err) {
     if (isRunStopError(ctx, err)) throw err
@@ -266,8 +263,13 @@ async function executeHttpSend(
     return toolErrorSummary('http_send', 'MISSING_PRINCIPAL', 'http_send requires a non-empty principalId', 'Specify an allowed principalId from the system prompt.')
   }
   const normalized = normalizeHttpOriginAndPath(action.origin, action.path)
-  if (!normalized.ok) return toolErrorSummary('http_send', normalized.errorCode, normalized.message, normalized.hint)
+  if (!normalized.ok) {
+    const extra = normalized.errorCode === 'MALFORMED_ORIGIN' && ctx.allowedOrigins.length > 0 ? { allowedOrigins: [...ctx.allowedOrigins] } : undefined
+    return toolErrorSummary('http_send', normalized.errorCode, normalized.message, normalized.hint, extra)
+  }
   const { origin, rawOriginTrimmed, path } = normalized
+  const originDenied = checkAllowedOrigin(ctx, 'http_send', origin)
+  if (originDenied !== null) return originDenied
   const method = (typeof action.method === 'string' ? action.method : 'GET').trim().toUpperCase() || 'GET'
   const pathTemplate = normalizePathTemplate(path)
   const routeKey = `${origin} ${method} ${pathTemplate}`
@@ -328,6 +330,7 @@ async function executeHttpSend(
   })
   const minted = ctx.detectMintedCapabilities(response, origin, principalId, exchangeId)
   let unlockCount = 0
+  const mintedTransports: Record<string, string> = {}
   for (const mintedId of minted) {
     ctx.bus.publish({
       kind: 'capability_minted', assetId: asset.assetId, principalId, capabilityId: mintedId,
@@ -336,6 +339,8 @@ async function executeHttpSend(
     const capability = ctx.grid.getCapability(mintedId)
     const vaultRecord = ctx.vault.get(mintedId)
     if (!capability || !vaultRecord) continue
+    mintedTransports[mintedId] = transportLabel(vaultRecord.transport)
+    if (vaultRecord.transport.kind === 'signing_key') continue
     try {
       const sendFn = ctx.brokerSendFn(asset, principalId, mintedId)
       const unlocks = await probeNewCapabilityAgainstGrid(
@@ -350,7 +355,7 @@ async function executeHttpSend(
   }
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,
-    ...(minted.length > 0 ? { mintedCapabilities: minted } : {}),
+    ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
     bodyPreview: redactForPreview(response.bodyText, minted, ctx),
   })
@@ -380,6 +385,8 @@ async function executeRaceBurst(
     return toolErrorSummary('race_burst', 'MALFORMED_ORIGIN', `race_burst unsupported protocol '${target.protocol}'`, 'Use an approved http:// or https:// target URL.')
   }
   const origin = target.origin.toLowerCase()
+  const originDenied = checkAllowedOrigin(ctx, 'race_burst', origin)
+  if (originDenied !== null) return originDenied
   const method = (typeof action.method === 'string' ? action.method : 'POST').trim().toUpperCase() || 'POST'
   const pathTemplate = normalizePathTemplate(target.pathname)
   const resourceId = `race:${origin} ${method} ${pathTemplate}`
@@ -525,7 +532,7 @@ async function executeVerifyChain(
   }
   ctx.counts.autoCompiledDrafts += 1
   const draftId = `draft_${ctx.counts.autoCompiledDrafts}`
-  ctx.forks.appendDelta(branchId, { role: 'user', content: renderCompiledDraftHint(draft) })
+  ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
   const invariant = pickInvariantForDraft(asset, draft)
   const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport })
   const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
@@ -548,8 +555,4 @@ async function executeVerifyChain(
     findingId: finding.findingId, draftId, summary: verdict.reason,
   })
   return outcomeSummary({ compiled: true, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason })
-}
-
-function summarizeText(value: string): string {
-  return value.length <= 80 ? value : `${value.slice(0, 80)}...`
 }

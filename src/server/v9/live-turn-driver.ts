@@ -50,6 +50,8 @@ const OPTION7_PI_TOOLS: Tool[] = [
   { name: 'race_burst', description: 'Send a synchronized concurrent HTTP burst against one target URL.', parameters: obj({ principalId: str(), url: str(), method: opt(str()), headers: opt(map(str())), body: opt(str()), count: opt(num()), duplicateKeyEntries: opt(arr(arr(unknown()))) }) },
   { name: 'fork_branch', description: 'Fork the current context prefix to explore a focused verification branch.', parameters: obj({ reason: str(), directive: opt(str()) }) },
   { name: 'verify_chain', description: 'Compile recorded exchanges and validate the candidate chain through the confirmation kernel.', parameters: obj({ terminalExchangeId: opt(str()) }) },
+  { name: 'read_source', description: 'Read up to 120 numbered lines of a white-box repository source file (repoDir-jailed).', parameters: obj({ path: str(), startLine: opt(num()), endLine: opt(num()) }) },
+  { name: 'grep_source', description: 'Literal case-insensitive substring search across white-box repository source files (up to 25 hits).', parameters: obj({ query: str(), pathPrefix: opt(str()), maxMatches: opt(num()) }) },
   { name: 'complete', description: 'Finish the current asset or branch verification sweep.', parameters: obj({ summary: opt(str()) }) },
 ]
 
@@ -191,7 +193,9 @@ async function runCandidateAttempt(
       },
     }))
     const { systemPrompt, piMessages } = toV9PiMessages(req.messages, model)
-    const stream = models.stream(model, { systemPrompt, messages: piMessages, tools: OPTION7_PI_TOOLS }, { sessionId: sessionKey, signal: attemptSignal })
+    const allowedTools = new Set(req.toolNames)
+    const activeTools = allowedTools.size > 0 ? OPTION7_PI_TOOLS.filter(t => allowedTools.has(t.name)) : OPTION7_PI_TOOLS
+    const stream = models.stream(model, { systemPrompt, messages: piMessages, tools: activeTools }, { sessionId: sessionKey, signal: attemptSignal })
     for await (const _ev of stream) { /* drain */ }
     const result = await stream.result()
     const elapsedMs = Date.now() - attemptStartMs

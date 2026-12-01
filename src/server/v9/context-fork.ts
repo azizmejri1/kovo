@@ -231,7 +231,8 @@ export class ContextForkManager {
 
   /**
    * Compact ONLY `deltaMessages` beyond `keepRecentTurns` into one structured summary message,
-   * leaving the frozen prefix (and its cache identity) 100% intact.
+   * leaving the frozen prefix (and its cache identity) 100% intact. Cuts ONLY on clean message-turn
+   * boundaries so an `assistant` tool-call message is never separated from its `tool` result(s).
    */
   compactBranchTail(branchId: string, keepRecentTurns: number): ForkBranchResult {
     this.ensureLive()
@@ -239,12 +240,21 @@ export class ContextForkManager {
     if (!branch) return { ok: false, code: 'branch_not_found', message: `branch '${branchId}' does not exist.` }
     const keep = Math.max(0, Math.floor(keepRecentTurns))
     if (branch.deltaMessages.length <= keep) return { ok: true, branch }
-    const compactedCount = branch.deltaMessages.length - keep
+    let cutIndex = branch.deltaMessages.length - keep
+    while (cutIndex > 0 && cutIndex < branch.deltaMessages.length && branch.deltaMessages[cutIndex]!.role === 'tool') {
+      cutIndex -= 1
+    }
+    if (cutIndex === 0 && branch.deltaMessages[0]?.role === 'tool') {
+      while (cutIndex < branch.deltaMessages.length && branch.deltaMessages[cutIndex]!.role === 'tool') {
+        cutIndex += 1
+      }
+    }
+    if (cutIndex === 0) return { ok: true, branch }
     const summary: ContextMessage = {
       role: 'user',
-      content: `Context tail compaction: ${compactedCount} earlier delta message(s) on branch '${branch.branchId}' were folded into this structured summary; the immutable shared prefix above is unchanged and remains byte-identical.`,
+      content: `Context tail compaction: ${cutIndex} earlier delta message(s) on branch '${branch.branchId}' were folded into this structured summary; the immutable shared prefix above is unchanged and remains byte-identical.`,
     }
-    branch.deltaMessages = [summary, ...branch.deltaMessages.slice(compactedCount)]
+    branch.deltaMessages = [summary, ...branch.deltaMessages.slice(cutIndex)]
     return { ok: true, branch }
   }
 

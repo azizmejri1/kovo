@@ -7,16 +7,27 @@
  * output to an explicit `maxChars` budget by trimming whole lines (never mid-semantic splices).
  */
 import type { CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
+import type { AuthXRayReport } from './auth-xray.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import type { EvidenceBusEvent } from './evidence-bus.ts'
+import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
 export interface AssetOwnerSystemPromptInput {
   readonly asset: CrownJewelAsset
   readonly principals: readonly GridPrincipal[]
+  readonly allowedOrigins?: readonly string[]
+  readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
+  readonly hasSourceTools?: boolean
   readonly authXRayBrief?: string
   readonly browserEndpointsCount?: number
   readonly maxChars?: number
+}
+
+export interface ServiceOriginCorrelationInput {
+  readonly allowedOrigins: readonly string[]
+  readonly liveRoutes: readonly GridRoute[]
+  readonly authXRay?: AuthXRayReport | null
 }
 
 export interface ForkDirectiveInput {
@@ -29,23 +40,123 @@ export interface ForkDirectiveInput {
   readonly invariants: readonly SecurityInvariantKind[]
 }
 
-const DEFAULT_SYSTEM_BUDGET = 6000
+const DEFAULT_SYSTEM_BUDGET = 6800
 const DEFAULT_DIGEST_BUDGET = 1800
 const DEFAULT_DRAFT_BUDGET = 1200
 const DEFAULT_DIRECTIVE_BUDGET = 900
 const MAX_ROUTES_RENDERED = 14
 const MAX_INVARIANTS_RENDERED = 6
+const GENERIC_PATH_SEGMENTS: ReadonlySet<string> = new Set(['api', 'v1', 'v2', 'v3', 'v4', 'v5', 'rest', 'svc', 'service', 'services', ':id'])
+
+function isHttpOrigin(origin: string): boolean {
+  const lower = origin.trim().toLowerCase()
+  return lower.startsWith('http://') || lower.startsWith('https://')
+}
+
+function splitIdentifierTokens(raw: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  for (const ch of raw.toLowerCase()) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) cur += ch
+    else if (cur.length > 0) { out.push(cur); cur = '' }
+  }
+  if (cur.length > 0) out.push(cur)
+  return out.filter(t => t.length >= 2 && t !== 'service' && t !== 'svc' && t !== 'src' && t !== 'app' && t !== 'local' && t !== 'localhost')
+}
+
+function significantPathSegments(pathTemplate: string): string[] {
+  const segs = normalizePathTemplate(pathTemplate).split('/').filter(Boolean)
+  return segs.filter(s => !GENERIC_PATH_SEGMENTS.has(s.toLowerCase()) && !s.startsWith(':')).slice(0, 2)
+}
+
+/**
+ * Correlate Auth X-Ray source service folders (`service:<name>`) with approved live origins using
+ * discovered endpoint path overlap and hostname tokens; falls back to all approved live origins
+ * when no discovered routes match yet so every live origin (including IDP) remains discoverable.
+ */
+export function correlateServiceOrigins(input: ServiceOriginCorrelationInput): Record<string, readonly string[]> {
+  const liveOrigins = [...new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()).filter(isHttpOrigin))]
+  const report = input.authXRay
+  if (!report || liveOrigins.length === 0) return {}
+
+  const liveByOrigin = new Map<string, { methodPaths: Set<string>; paths: Set<string>; segs: Set<string>; hostTokens: Set<string> }>()
+  for (const origin of liveOrigins) {
+    let host = ''
+    try { host = new URL(origin).hostname } catch { host = origin }
+    liveByOrigin.set(origin, { methodPaths: new Set(), paths: new Set(), segs: new Set(), hostTokens: new Set(splitIdentifierTokens(host)) })
+  }
+  for (const route of input.liveRoutes) {
+    const origin = route.origin.trim().toLowerCase()
+    const bucket = liveByOrigin.get(origin)
+    if (!bucket) continue
+    const normPath = normalizePathTemplate(route.pathTemplate)
+    if (normPath === '/') continue
+    bucket.methodPaths.add(`${route.method.toUpperCase()} ${normPath}`)
+    bucket.paths.add(normPath)
+    for (const seg of significantPathSegments(normPath)) bucket.segs.add(seg.toLowerCase())
+  }
+
+  const routesBySvc = new Map<string, typeof report.routes>()
+  for (const route of report.routes) {
+    const key = `service:${route.service.toLowerCase()}`
+    const arr = routesBySvc.get(key)
+    if (arr) arr.push(route)
+    else routesBySvc.set(key, [route])
+  }
+
+  const out: Record<string, readonly string[]> = {}
+  for (const [svcKey, svcRoutes] of [...routesBySvc.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const svcTokens = splitIdentifierTokens(svcKey.slice('service:'.length))
+    const scores: Array<{ origin: string; score: number }> = []
+    for (const origin of liveOrigins) {
+      const bucket = liveByOrigin.get(origin)!
+      let score = 0
+      for (const tok of svcTokens) if (bucket.hostTokens.has(tok)) score += 3
+      for (const route of svcRoutes) {
+        const normPath = normalizePathTemplate(route.path)
+        const method = route.method === 'ALL' ? 'GET' : route.method.toUpperCase()
+        if (bucket.methodPaths.has(`${method} ${normPath}`)) score += 10
+        else if (bucket.paths.has(normPath)) score += 4
+        else {
+          for (const seg of significantPathSegments(normPath)) {
+            if (bucket.segs.has(seg.toLowerCase())) { score += 2; break }
+          }
+        }
+      }
+      scores.push({ origin, score })
+    }
+    scores.sort((a, b) => b.score - a.score || a.origin.localeCompare(b.origin))
+    const best = scores[0]?.score ?? 0
+    if (best >= 4) {
+      out[svcKey] = scores.filter(s => s.score === best).map(s => s.origin)
+    } else if (best > 0) {
+      out[svcKey] = scores.map(s => s.origin)
+    } else {
+      out[svcKey] = [...liveOrigins]
+    }
+  }
+  return out
+}
 
 function clampBudget(requested: number | undefined, fallback: number): number {
   return typeof requested === 'number' && Number.isFinite(requested) ? Math.max(120, Math.floor(requested)) : fallback
 }
 
-function renderRouteLine(route: GridRoute): string {
+function renderRouteLine(
+  route: GridRoute,
+  serviceOriginMap?: Readonly<Record<string, readonly string[]>>,
+  allowedOrigins?: readonly string[],
+): string {
   const flags: string[] = []
   if (route.isMutation) flags.push('mutation')
   if (route.isAuthInfra) flags.push('auth_infra')
   if (!route.authoritative) flags.push('symbolic')
   const schemes = route.authSchemes.length > 0 ? route.authSchemes.slice(0, 4).join(',') : 'none'
+  if (route.origin.startsWith('service:')) {
+    const mapped = serviceOriginMap?.[route.origin] ?? allowedOrigins ?? []
+    const liveHint = mapped.length > 0 ? `; live_origins=${mapped.slice(0, 4).join('|')}` : ''
+    return `- ${route.method} ${route.pathTemplate} [source=${route.origin}${liveHint}; auth=${schemes}${flags.length > 0 ? `;${flags.join(',')}` : ''}]`
+  }
   return `- ${route.method} ${route.origin}${route.pathTemplate} [auth=${schemes}${flags.length > 0 ? `;${flags.join(',')}` : ''}]`
 }
 
@@ -76,14 +187,29 @@ function fitLinesToBudget(lines: readonly string[], budget: number, suffixWhenTr
 export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput): string {
   const budget = clampBudget(input.maxChars, DEFAULT_SYSTEM_BUDGET)
   const asset = input.asset
+  const liveOrigins = [...new Set([
+    ...(input.allowedOrigins ?? []),
+    ...asset.origins.filter(isHttpOrigin),
+  ].map(o => o.trim().toLowerCase()).filter(isHttpOrigin))]
   const lines: string[] = []
   lines.push('# Defensive verification mission: crown-jewel asset owner')
   lines.push(`You are the authorized security QA investigator for asset '${asset.assetId}' (${asset.category}).`)
   lines.push('Your goal is exclusively defensive: detect, differentially verify, and help remediate authorization weaknesses in this authorized target. Report evidence, never exploit it.')
-  lines.push(`## Asset scope (${asset.origins.length} origins)`)
-  for (const origin of asset.origins.slice(0, 8)) lines.push(`- origin ${origin}`)
+  if (liveOrigins.length > 0) {
+    lines.push('## Allowed Live Origins')
+    lines.push(`Allowed Live Origins: ${liveOrigins.join(', ')} — NEVER send requests to unmapped hostnames like http://service-* or service:*.`)
+  }
+  const mapEntries = Object.entries(input.serviceOriginMap ?? {})
+  if (mapEntries.length > 0) {
+    lines.push('## Source service -> live origin mapping')
+    for (const [svc, origins] of mapEntries.slice(0, 8)) {
+      lines.push(`- ${svc} -> ${origins.length === 1 ? origins[0] : `probe across [${origins.join(', ')}]`}`)
+    }
+  }
+  lines.push(`## Asset scope (${liveOrigins.length} live origin(s))`)
+  for (const origin of liveOrigins.slice(0, 8)) lines.push(`- origin ${origin}`)
   lines.push('## Route surface (discovered)')
-  for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route))
+  for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
   if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
   lines.push('## Acting principals (authorized personas for this run)')
   for (const principal of input.principals.slice(0, 8)) {
@@ -103,10 +229,12 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
     lines.push(`## Browser discovery captured ${input.browserEndpointsCount} live endpoint observation(s) (already merged into the route surface above).`)
   }
   lines.push('## Operating rules')
-  lines.push('- Use http_send for differential probes; attach capabilityId when replaying a minted capability; controls must omit it.')
-  lines.push('- Use race_burst only on isolated resources; duplicate-key JSON bodies are constructed via the provided duplicateKeyEntries option.')
-  lines.push('- Use fork_branch to parallelize a hypothesis without losing prompt-cache identity; use verify_chain to compile and differentially confirm a causal chain.')
-  lines.push('- Settle with complete once every invariant is confirmed or refuted with recorded evidence.')
+  lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above; attach capabilityId when replaying a minted capability; controls must omit it.')
+  if (input.hasSourceTools === true) {
+    lines.push('- White-box source tools (read_source, grep_source) are available: inspect exact route handlers, field names, signing headers, and auth checks in <5ms instead of guessing routes or payload schemas.')
+  }
+  lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins, and invoke verify_chain immediately when an invariant violation is observed.')
+  lines.push('- Use race_burst only on isolated resources; duplicate-key JSON bodies are constructed via duplicateKeyEntries. Use fork_branch for focused hypotheses; settle with complete once invariants are confirmed or refuted.')
   return fitLinesToBudget(lines, budget, '... (system prompt trimmed to budget)')
 }
 

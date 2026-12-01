@@ -36,7 +36,7 @@ import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import type {
-  EngineHttpRequest, EngineHttpResponse, Option7HttpTransport,
+  EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
   Option7RunResult, Option7Verifier,
 } from './option7-coordinator.ts'
 import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
@@ -83,6 +83,12 @@ function buildPathAndQuery(path: string, query?: Readonly<Record<string, string>
 function effectiveDurationMs(run: Run, fallbackMaxMs: number): number {
   const cap = Number((run as { maxDurationMs?: number }).maxDurationMs)
   return Number.isFinite(cap) && cap > 0 ? cap : (Number.isFinite(fallbackMaxMs) && fallbackMaxMs > 0 ? fallbackMaxMs : 30 * 60_000)
+}
+
+/** Reserve a 15s graceful shutdown margin when run duration >= 30s so Option 7 completes before external stop timers fire. */
+export function computeV9DeadlineMs(startedAt: number, maxDurationMs: number): number {
+  const effective = Number.isFinite(maxDurationMs) && maxDurationMs > 0 ? maxDurationMs : 30 * 60_000
+  return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective)
 }
 
 function stripNamedSecrets(text: string, secrets: readonly NamedSecret[]): string {
@@ -487,12 +493,14 @@ function createV9KernelVerifier(
 
 /** Build the complete live Option 7 v9 execution seam for an authorized `Execution` run. */
 export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam {
-  const startedAt = Date.now(), deadlineMs = startedAt + effectiveDurationMs(run, host.maxDurationMs)
+  const startedAt = Date.now(), deadlineMs = computeV9DeadlineMs(startedAt, effectiveDurationMs(run, host.maxDurationMs))
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt, terminationReason: 'completed' }
   const pool = resolveProfilePoolForRole('tactical', host.profiles)
   if (pool.length === 0) return { storage: host.storage }
 
+  const approvedOrigins = [...new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin.toLowerCase()))]
   const primaryAsset = run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]
+  const primaryOrigin = approvedOrigins[0] ?? primaryAsset?.origin ?? 'http://127.0.0.1'
   const assignment = host.storage.makeWorker(run, 'investigation', primaryAsset, 'Option 7 v9 Engine', 'Execute the v9 Option 7 dynamic asset triage, proxy grid, and confirmation-kernel verification sweep.')
   const { personas, principals, scopePolicy, secrets, disposeClones } = bootstrapV9Personas(host, run, assignment.id)
   const routes = bootstrapV9Routes(host.storage, run)
@@ -508,6 +516,13 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const v9Verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges)
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
 
+  const onFact = (fact: Option7FactRecord): void => {
+    try {
+      const origin = fact.origin.startsWith('http://') || fact.origin.startsWith('https://') ? fact.origin : primaryOrigin
+      host.storage.addFact(run, assignment, { kind: fact.kind, origin, summary: fact.summary.slice(0, 320), ...(fact.data ? { data: fact.data } : {}), secrets })
+    } catch { /* ignore if closed */ }
+  }
+
   const finalizeRun = (result: Option7RunResult | null, failedError?: string): void => {
     try { disposeClones() } catch { /* ignore */ }
     try { host.personaAuth.stopRunRefreshers(run.id) } catch { /* ignore */ }
@@ -520,7 +535,15 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
       : markComplete
         ? `Option 7 v9 finished with partial progress (${metrics.confirmedPersisted} confirmed, ${metrics.probesSent} probe(s)): ${failedError.slice(0, 180)}`
         : failedError
-    try { host.storage.updateWorker(assignment.id, { status: markComplete ? 'complete' : 'failed', lease: null, leaseExpiresAt: null, ...(turns > 0 ? { turnsUsed: turns } : {}), outcome }) } catch { /* ignore */ }
+    try {
+      const existing = host.storage.worker(assignment.id)
+      const alreadyTerminal = existing !== undefined && (existing.status === 'complete' || existing.status === 'failed' || existing.status === 'canceled')
+      if (!alreadyTerminal) {
+        host.storage.updateWorker(assignment.id, { status: markComplete ? 'complete' : 'failed', lease: null, leaseExpiresAt: null, ...(turns > 0 ? { turnsUsed: turns } : {}), outcome })
+      } else if (turns > 0) {
+        host.storage.updateWorker(assignment.id, { turnsUsed: turns })
+      }
+    } catch { /* ignore */ }
     try {
       host.storage.transaction(() => {
         const fresh = host.storage.run(run.id)
@@ -533,8 +556,9 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   }
   return {
     storage: host.storage, v9TurnDriver, v9Transport, v9Verifier, v9RepoDir,
-    routes, principals, principalScopePolicy: scopePolicy, signal: host.signal,
+    routes, allowedOrigins: approvedOrigins, principals, principalScopePolicy: scopePolicy, signal: host.signal,
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs),
+    onFact,
     getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
     onComplete: result => finalizeRun(result),
     onError: err => finalizeRun(null, err instanceof Error ? err.message : String(err)),

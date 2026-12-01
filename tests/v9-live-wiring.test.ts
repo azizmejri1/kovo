@@ -28,7 +28,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { createMockResponsesServer, type MockReply, type MockRequestContext } from './sim/mock-provider.ts'
@@ -157,18 +157,19 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
     let capturedPendingEmail = ''
     let capturedPayoutId = ''
     let chainStep = 0
-    let chainTriggered = false
+    let primarySystemPrompt = ''
     let authXRaySeen = false
+    let allowedOriginsSeen = false
     let lastVerifyOutcome: Record<string, unknown> | null = null
 
     mock = await createMockResponsesServer({
       strategy: (ctx: MockRequestContext): MockReply => {
         if (ctx.systemPrompt.includes('Auth X-Ray')) authXRaySeen = true
-        const isPrimaryAsset = !chainTriggered || ctx.systemPrompt.includes('asset_financial_ledger') || ctx.systemPrompt.includes('asset_identity_access')
-        if (!isPrimaryAsset) {
+        if (ctx.systemPrompt.includes('Allowed Live Origins:') && ctx.systemPrompt.includes(idpOrigin)) allowedOriginsSeen = true
+        if (!primarySystemPrompt) primarySystemPrompt = ctx.systemPrompt
+        if (ctx.systemPrompt !== primarySystemPrompt) {
           return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary asset settled' } }] }
         }
-        chainTriggered = true
         chainStep += 1
         const last = lastToolResultJson(ctx)
         const preview = typeof last?.bodyPreview === 'string' ? last.bodyPreview : ''
@@ -293,7 +294,10 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
     assert.ok(Number(completedEv.detail?.probes ?? 0) >= 4, `expected >=4 wire probes sent via v9Transport, got ${String(completedEv.detail?.probes)}`)
     assert.ok(Number(completedEv.detail?.confirmedCount ?? 0) >= 1, `expected >=1 confirmed finding, got ${String(completedEv.detail?.confirmedCount)} (verify=${JSON.stringify(lastVerifyOutcome)})`)
     assert.equal(authXRaySeen, true, 'expected white-box analyzeRepoAuthXRay brief in Turn 1 system prompt')
+    assert.equal(allowedOriginsSeen, true, 'expected Allowed Live Origins including IDP origin in Turn 1 system prompt')
     assert.equal(completedEv.detail?.terminationReason, 'completed')
+    const persistedFacts = storage.runDetail(setup.runId).facts
+    assert.ok(persistedFacts.length >= 1, `expected durable non-secret facts recorded via storage.addFact, got ${persistedFacts.length}`)
 
     const queried = storage.queryFindings(setup.runId)
     const confirmedQueried = queried.filter(f => f.status === 'confirmed')
@@ -757,7 +761,12 @@ test('6: messy-LLM malformed path + BrokerDenied on Turn 1 returns structured to
 
     assert.equal(finalRun.status, 'complete', `expected messy-LLM run to recover and complete, got '${finalRun.status}'`)
     assert.ok(observedErrors.length >= 1, 'expected structured { ok: false } tool error returned to LLM on Turn 1')
-    assert.ok(observedErrors.some(e => e.errorCode === 'BROKER_DENIED' || e.errorCode === 'MALFORMED_PATH'), `expected BROKER_DENIED/MALFORMED_PATH errorCode, got: ${JSON.stringify(observedErrors)}`)
+    assert.ok(
+      observedErrors.some(e => e.errorCode === 'ORIGIN_NOT_ALLOWED' || e.errorCode === 'BROKER_DENIED' || e.errorCode === 'MALFORMED_PATH'),
+      `expected ORIGIN_NOT_ALLOWED/BROKER_DENIED/MALFORMED_PATH errorCode, got: ${JSON.stringify(observedErrors)}`,
+    )
+    const originErr = observedErrors.find(e => e.errorCode === 'ORIGIN_NOT_ALLOWED')
+    assert.ok(originErr && Array.isArray(originErr.allowedOrigins) && originErr.allowedOrigins.length === 3, `expected ORIGIN_NOT_ALLOWED with all 3 approved origins, got: ${JSON.stringify(originErr)}`)
     assert.ok(observedErrors.every(e => typeof e.hint === 'string' && e.hint.length > 5), 'every structured tool error must include an actionable hint')
 
     const confirmed = storage.queryFindings(setup.runId).filter(f => f.status === 'confirmed')
@@ -864,9 +873,77 @@ test('8: batch capability-matrix probe isolates BrokerDenied on a malformed cand
       return [{ tool: 'complete', summary: 'done' }]
     },
     maxAssets: 2,
+    assetConcurrency: 1,
   })
 
   assert.ok(toolOutputs.some(o => o.ok === false && o.errorCode === 'MALFORMED_PATH'), 'protocol-relative path must return structured MALFORMED_PATH')
   assert.ok(result.capabilityUnlocks >= 1, `healthy sibling route /good-route must still unlock despite /bad-route BrokerDenied, got ${result.capabilityUnlocks}`)
   assert.ok(result.notes.some(n => n.includes('matrix probe skipped')), `expected matrix probe skip note, got: ${JSON.stringify(result.notes)}`)
+})
+
+test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 30s and finalizeRun avoids illegal canceled -> complete transition', async () => {
+  const t0 = 1_700_000_000_000
+  assert.equal(computeV9DeadlineMs(t0, 600_000), t0 + 585_000, '10m run must finish 15s early')
+  assert.equal(computeV9DeadlineMs(t0, 30_000), t0 + 15_000, '30s run must finish 15s early')
+  assert.equal(computeV9DeadlineMs(t0, 20_000), t0 + 20_000, 'sub-30s run must keep its full budget')
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-shutdown-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'V9-Shutdown-Mock', endpoint: 'http://127.0.0.1:49997/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-shut-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: ['http://127.0.0.1:49991', 'http://127.0.0.1:49992'],
+      tier: 2, budgetUsd: 2, budgetRequests: 50,
+    })
+    const run = storage.run(setup.runId)
+    const profiles = privateModelProfiles(storage)
+    const ac = new AbortController()
+    const seam = buildV9LiveSeam({
+      storage,
+      broker: {} as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: {} as never,
+      maxDurationMs: 600_000,
+      profiles,
+      signal: ac.signal,
+      permitted: () => true,
+    }, run)
+
+    assert.deepEqual([...(seam.allowedOrigins ?? [])].sort(), ['http://127.0.0.1:49991', 'http://127.0.0.1:49992'])
+    seam.onFact?.({ kind: 'note', origin: 'http://127.0.0.1:49991', summary: 'Durable progress fact recorded before stop.' })
+    assert.ok(storage.runDetail(setup.runId).facts.some(f => f.summary.includes('Durable progress fact')))
+
+    // Simulate external stop canceling the investigation worker assignment BEFORE finalizeRun executes.
+    const invWorker = storage.runDetail(setup.runId).assignments.find(w => w.phase === 'investigation')
+    assert.ok(invWorker, 'expected v9 investigation worker assignment')
+    storage.updateWorker(invWorker.id, { status: 'canceled', lease: null, leaseExpiresAt: null, outcome: 'Stopped externally.' })
+
+    seam.onComplete?.({
+      runId: setup.runId, assets: [], forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0,
+      capabilityUnlocks: 0, raceBurstsExecuted: 0, autoCompiledDrafts: 0, confirmedFindings: [], policyDenials: 0,
+      authXRaySummary: null, browserEndpointsDiscovered: 0,
+      circuitBreakerSnapshot: { providers: {}, totals: { stickyHits: 0, trips: 0, probeAttempts: 0, probeSuccesses: 0 } } as never,
+      busStats: { published: 0, byKind: { capability_minted: 0, access_unlocked: 0, auth_asymmetry: 0, browser_endpoint: 0, race_anomaly: 0, invariant_falsified: 0 }, activeAssets: 0 } as never,
+      turnsExecuted: 3, notes: [],
+    })
+
+    const transitionWarnings = listEventKinds(storage, setup.runId).filter(e => e.kind === 'lifecycle.transition_warning')
+    assert.equal(transitionWarnings.length, 0, `expected zero illegal canceled -> complete lifecycle warnings, got: ${JSON.stringify(transitionWarnings)}`)
+    assert.equal(storage.worker(invWorker.id)?.status, 'canceled', 'already-canceled worker must remain canceled')
+    assert.equal(storage.worker(invWorker.id)?.turnsUsed, 3, 'turnsUsed telemetry should still persist')
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
 })
