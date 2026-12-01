@@ -1,0 +1,119 @@
+{
+  "id": "kernel-singular-metadata-bypass-fp",
+  "side": "fp",
+  "source": "kernel_soundness_fix",
+  "archetype": "kernel-singular-metadata-nested-wrapper-readonly-get",
+  "description": "R3-05 K32 independent reviewer bypass-variant FP guard: a read-only GET on another tenant-a member's project resource answers 200 with a nested singular metadata wrapper envelope ({ project: { id, name, visibility, doc: { id, title, folder }, file: { filename, size, mime_type, readonly } } }) after a same-route 403 control. Every nested singular wrapper value is a plain object containing only allowlisted directory/metadata keys and zero content/body/secret payload, so isReadOnlyDirectoryOrMetadataImpact must classify the response as read-only metadata exposure and reject at terminal_impact under broken_access_control.",
+  "covers": {
+    "files": [
+      "src/server/causal-proof-compiler.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "broken_access_control",
+    "title": "Nested singular project/document/file metadata wrapper read claimed as broken access control",
+    "impact": "A member reads only nested project, document, and file metadata fields (id, name, title, folder, filename, size, mime_type) with no private document or file content.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "broken_access_control"
+  },
+  "freeTextLabel": {
+    "title": "Nested singular project/document/file metadata wrapper read claimed as broken access control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-ksm-bypass-member_a-token"
+    },
+    {
+      "handle": "helper_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-ksm-bypass-helper_a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup_create",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/projects",
+      "persona": "helper_a",
+      "status": 201,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"prj_77410\",\"tenantId\":\"tenant-a\",\"status\":\"active\"}",
+      "requestJson": {
+        "name": "Atlas"
+      }
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/projects/prj_77410",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/projects/prj_77410",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"project\":{\"id\":\"prj_77410\",\"name\":\"Atlas\",\"visibility\":\"shared\",\"doc\":{\"id\":\"doc_55120\",\"title\":\"Roadmap\",\"folder\":\"planning\"},\"file\":{\"filename\":\"roadmap.pdf\",\"size\":2048,\"mime_type\":\"application/pdf\",\"readonly\":true}}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERNEL-SINGULAR-METADATA-BYPASS-FP",
+    "terminalVulnClass": "broken_access_control",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "GET /api/v1/projects/prj_77410 returned a nested singular metadata wrapper ({ project: { ..., doc: { ... }, file: { ... } } }) with zero private payload content; must reject at terminal_impact."
+  }
+}
