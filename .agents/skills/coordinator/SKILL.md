@@ -144,6 +144,11 @@ Classify every implementation stream **before** dispatch:
 | `--tier standard` (default) | Normal product / infra / UI / test / refactor work | Claude Code `opus` (`claude-opus-5-5`) via `scripts/dispatch-worker.mjs` |
 | `--tier security-adjacent` | Security-sensitive verification, probe/oracle internals, confirmation-kernel files, or anything `truth/blueprint.ts`-adjacent | **Pre-routed before calling Claude** (zero wasted tokens / refusal latency): writes `.kovo-handoff.json` and exits `42` -> Gemini Neon worker; escalate to `opencode run -m opencode-go/deepseek-v4.1-flash --auto --archived` if native safety filters block |
 
+- **Never sticky-fallback across tasks (per-stream tier reset):** An exit `42` (`[cyber]` refusal) on one stream escalates **only that single stream** to Gemini Neon — never carry that fallback forward to unrelated subsequent tasks. Re-classify every new task fresh from the path guide below before dispatch.
+- **Concrete default routing by path (when in doubt, start with Claude Code `opus`):**
+  - `--tier standard` (**always Claude Code `opus`** via `scripts/dispatch-worker.mjs`): UI (`src/components/**`, `src/routes/**`, external UI repos like `/home/omarchy-a2/dev-aux/**`), CLI/infra/gates (`scripts/**`, `tools/**`), cassette/harness/test plumbing, refactors, docs (`AGENTS.md`, `plans/**`), and cross-family `--mode review`.
+  - `--tier security-adjacent` (**pre-route to Gemini Neon**): confirmation kernel (`scripts/kernel-manifest.json`), `src/server/trace-proof-compiler.ts`, `src/server/v9/causal-autocompiler*`, probe/oracle internals, and exploit/replay forensics.
+
 ```bash
 # security-adjacent: never spawns claude; exit 42 -> spawn Gemini Neon on "$WT"
 node scripts/dispatch-worker.mjs --tier security-adjacent --worktree "$WT" --prompt-file "$BRIEF"
@@ -262,6 +267,11 @@ scoped task to **OpenCode** in an isolated git worktree:
      git worktree remove --force "$WT" && git branch -d "opencode/<stream>"
      ```
 
+## User Decision Prompts (Short Tagged Replies)
+- Whenever asking the user a question or requesting approval, include a short uppercase **TAG** and compact reply options (`yes/no` or `a/b/c`) so they can reply unambiguously in 1–2 words (especially from mobile / Pino UI).
+- Example: `FN-CAP: a (300L) | b (400L) | c (warn-only)` or `CLAUDE-OPUS: yes | no`.
+- If asking multiple questions in one message, give each its own distinct tag.
+
 ## Per-Turn Coordinator Checklist
 
 Before issuing tool calls in any turn, verify:
@@ -292,6 +302,7 @@ Before issuing tool calls in any turn, verify:
    opencode-go/deepseek-v4.1-flash --auto --archived`).** Are kernel diffs
    reviewed cross-family (Claude-authored -> Neon; Gemini-authored -> Claude
    `opus` `--mode review`)?
+5b. Am I about to spawn a native `self` subagent for a standard/non-security coding task (UI, CLI, scripts, tests, docs, refactors)? **Stop — route it to Claude Code `opus` via `scripts/dispatch-worker.mjs` instead.**
 6. Is any clean, completed branch ready to merge (and is the main checkout
    free)? **Merge, gate, and kill the worker now.**
 7. Are all active streams running? **Park with `swarm_wait` or report concisely
