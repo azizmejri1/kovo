@@ -25,8 +25,8 @@ import { redact, type NamedSecret } from '../redact.ts'
 import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import {
-  buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath,
-  summarizeText, transportLabel, type GridCapabilityTransport,
+  buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath,
+  summarizeText, type GridCapabilityTransport,
 } from './option7-helpers.ts'
 import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, RawResponseCapture } from './option7-coordinator.ts'
 
@@ -152,6 +152,7 @@ function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext)
   const raw = ctx.rawCapture(response)
   const source = typeof raw?.body === 'string' && raw.body.length > 0 ? raw.body : response.bodyText
   if (typeof source !== 'string' || source.length === 0) return ''
+  const sealed = ctx.grid.sealSecretsWithHandles(source.slice(0, Math.min(source.length, 16 * 1024)))
   const seenValues = new Set<string>()
   const namedSecrets: NamedSecret[] = []
   for (const [capabilityId, record] of ctx.vault) {
@@ -164,7 +165,7 @@ function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext)
     seenValues.add(s.value)
     namedSecrets.push(s)
   }
-  return redact(source.slice(0, Math.min(source.length, 16 * 1024)), namedSecrets).slice(0, BODY_PREVIEW_CHARS)
+  return redact(sealed, namedSecrets).slice(0, BODY_PREVIEW_CHARS)
 }
 
 function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: string): string | null {
@@ -323,8 +324,8 @@ async function executeHttpSend(
     exchangeId, observedAt: ctx.now(),
   })
   const minted = ctx.detectMintedCapabilities(response, origin, principalId, exchangeId)
+  const { mintedTransports, capabilitiesMinted } = buildMintedCapabilitySummaries(minted, id => ctx.grid.getCapability(id), ctx.vault, ctx.capabilityNodes)
   let unlockCount = 0
-  const mintedTransports: Record<string, string> = {}
   for (const mintedId of minted) {
     ctx.bus.publish({
       kind: 'capability_minted', assetId: asset.assetId, principalId, capabilityId: mintedId,
@@ -332,9 +333,7 @@ async function executeHttpSend(
     })
     const capability = ctx.grid.getCapability(mintedId)
     const vaultRecord = ctx.vault.get(mintedId)
-    if (!capability || !vaultRecord) continue
-    mintedTransports[mintedId] = transportLabel(vaultRecord.transport)
-    if (vaultRecord.transport.kind === 'signing_key') continue
+    if (!capability || !vaultRecord || vaultRecord.transport.kind === 'signing_key') continue
     try {
       const sendFn = ctx.brokerSendFn(asset, principalId, mintedId)
       const unlocks = await probeNewCapabilityAgainstGrid(
@@ -351,7 +350,7 @@ async function executeHttpSend(
   const retryHint = renderWritePersonaRetryHint({ method, pathTemplate, status: response.status, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds() })
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,
-    ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports } : {}),
+    ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports, capabilitiesMinted } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
     ...(verifyHint !== undefined ? { verifyHint } : {}),
     ...(retryHint !== undefined ? { retryHint } : {}),

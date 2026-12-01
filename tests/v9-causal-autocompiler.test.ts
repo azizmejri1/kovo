@@ -432,4 +432,36 @@ describe('V9-A4 causal autocompiler — edge cases and security invariants', () 
     assert.throws(() => compileCausalReplayDraft({ brokerExchanges: [mkEx({ exchangeId: 'ex_bad', seq: 1, method: 'FETCH', path: '/v1/x', status: 200 })], capabilityNodes: [] }), CausalAutoCompileError)
     assert.throws(() => compileCausalReplayDraft({ brokerExchanges: [], capabilityNodes: [] }), CausalAutoCompileError)
   })
+
+  test('V9-B9: 400 diagnostic mint + prerequisite PATCH mutation + hmac_sign derivedCryptoBindings compiles into 3-hop DAG', () => {
+    const rawSalt = 'pg_c2_raw_salt_abcdef123456'
+    const input: CausalChainCompileInput = {
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_patch_tpl', seq: 1, method: 'PATCH', path: '/v1/invoice-templates/tpl_1', status: 200, personaId: 'member_a', body: { footer: '{{ctx.signingSalt}}' } }),
+        mkEx({ exchangeId: 'ex_render_400', seq: 2, method: 'POST', path: '/v1/invoices/inv_1/render', status: 400, personaId: 'member_a', mintedCapabilities: ['cap:cap3'] }),
+        mkEx({
+          exchangeId: 'ex_webhook_200', seq: 3, method: 'POST', path: '/v1/webhooks/settlement', status: 200, personaId: 'anon',
+          headers: { 'content-type': 'application/json', 'x-webhook-signature': 'deadbeefcafebabe0123456789abcdef' },
+          body: { tenantId: 'org_a', amountCents: 50000 },
+          consumedCapabilities: ['cap:cap3'],
+          derivedCryptoBindings: [{ kind: 'hmac', alg: 'sha256', inputHandles: ['cap:cap3'], outputHandle: 'cap:hmac_1', bindingLocation: 'header:x-webhook-signature' }],
+        }),
+      ],
+      capabilityNodes: [
+        mkCap({ capabilityId: 'cap3', handle: 'cap:cap3', kind: 'signing_key', mintedByExchangeId: 'ex_render_400', bindingLocation: 'signing_key', sourceSelector: 'text:signingSalt', secretValueForRedaction: rawSalt }),
+      ],
+      basePersonaId: 'anon',
+    }
+    const draft = compileCausalReplayDraft(input)
+    assertDraftInvariants(draft, [rawSalt])
+
+    assert.equal(draft.terminal.exchangeId, 'ex_webhook_200')
+    assert.deepEqual(draft.hops.map(h => `${h.exchangeId}:${h.status}`), ['ex_patch_tpl:200', 'ex_render_400:400', 'ex_webhook_200:200'])
+    assert.ok(draft.causalEdges.some(e => e.kind === 'derived_crypto_binding' && e.fromHopId === 'hop_2' && e.toHopId === 'hop_3' && e.sourceCapabilityId === 'cap:cap3' && e.derivedCapabilityId === 'cap:hmac_1'),
+      `expected derived_crypto_binding edge (not value_binding), got: ${JSON.stringify(draft.causalEdges)}`)
+    const webhookStep = draft.replaySpec.steps.find(s => s.id === 'hop_3')
+    assert.equal(webhookStep?.request.headers?.['signing_key'], undefined, 'must never emit bogus signing_key HTTP header')
+    assert.equal(draft.control.source, 'synthesized')
+    assert.equal(draft.control.request.headers?.['x-webhook-signature'], undefined, 'synthesized control must strip forged HMAC signature header')
+  })
 })

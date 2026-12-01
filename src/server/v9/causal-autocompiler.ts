@@ -228,13 +228,16 @@ function buildConsumptionIndex(exchanges: readonly BrokerExchangeRecord[], capsB
   const ensureCap = (handle: string): CapInfo => { const hit = capsByHandle.get(handle); if (hit) return hit; const info: CapInfo = { handle }; capsByHandle.set(handle, info); return info }
   const add = (exchangeId: string, cap: CapInfo, edgeKind: ConsumptionEntry['edgeKind'], derivedHandle?: string, alg?: string): void => {
     const map = byExchange.get(exchangeId) ?? new Map<string, ConsumptionEntry>()
-    if (!map.has(cap.handle)) map.set(cap.handle, { cap, edgeKind, ...(derivedHandle ? { derivedHandle } : {}), ...(alg ? { alg } : {}) })
+    const prev = map.get(cap.handle)
+    if (!prev || (edgeKind === 'derived_crypto_binding' && prev.edgeKind !== 'derived_crypto_binding')) {
+      map.set(cap.handle, { cap, edgeKind, ...(derivedHandle ? { derivedHandle } : {}), ...(alg ? { alg } : {}) })
+    }
     byExchange.set(exchangeId, map)
   }
   for (const ex of exchanges) {
-    for (const handle of ex.consumedCapabilities ?? []) add(ex.exchangeId, ensureCap(handle), 'value_binding')
     for (const binding of ex.derivedCryptoBindings ?? []) for (const input of binding.inputHandles) add(ex.exchangeId, ensureCap(input), 'derived_crypto_binding', binding.outputHandle, binding.alg)
     for (const [handle, info] of [...capsByHandle.entries()].sort((a, b) => compareStr(a[0], b[0]))) if (info.minterExchangeId === ex.exchangeId && info.derivation) for (const input of info.derivation.inputHandles) add(ex.exchangeId, ensureCap(input), 'derived_crypto_binding', handle, info.derivation.alg)
+    for (const handle of ex.consumedCapabilities ?? []) add(ex.exchangeId, ensureCap(handle), 'value_binding')
   }
   const out = new Map<string, ConsumptionEntry[]>()
   for (const [exchangeId, map] of byExchange) out.set(exchangeId, [...map.entries()].sort((a, b) => compareStr(a[0], b[0])).map(([, entry]) => entry))
@@ -255,20 +258,35 @@ function normalizeRun(input: CausalChainCompileInput): NormalizedRun {
 }
 
 // --- Backwards provenance walk (cycle-safe, depth-bounded) --------------------
+function findPrerequisiteMutation(run: NormalizedRun, ex: BrokerExchangeRecord, active: Set<string>): BrokerExchangeRecord | undefined {
+  const candidates = run.exchanges.filter(prior => prior.seq < ex.seq && prior.origin === ex.origin && MUTATING_METHODS.has(prior.method)
+    && is2xx(prior.status) && prior.exchangeId !== ex.exchangeId && !active.has(prior.exchangeId))
+  if (candidates.length === 0) return undefined
+  candidates.sort((a, b) => Number(b.personaId === ex.personaId) - Number(a.personaId === ex.personaId) || compareStr(chronologicalKey(b), chronologicalKey(a)))
+  return candidates[0]
+}
+
 function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number): WalkResult {
   const keptIds = new Set<string>(), edges: EdgeDraft[] = [], edgeKeys = new Set<string>()
   const cycleBreaks: CycleBreakRecord[] = [], depthTruncations: DepthTruncationRecord[] = [], active = new Set<string>()
   const walk = (exchangeId: string, depth: number): void => {
     if (active.has(exchangeId)) return
     keptIds.add(exchangeId), active.add(exchangeId)
+    let walkedParent = false
     for (const entry of run.consumed.get(exchangeId) ?? []) {
       const minter = entry.cap.minterExchangeId
       if (!minter) continue
+      walkedParent = true
       if (minter === exchangeId || active.has(minter)) { cycleBreaks.push({ atExchangeId: exchangeId, backEdgeToExchangeId: minter, capabilityId: entry.cap.handle }); continue }
       if (!keptIds.has(minter) && depth + 1 > maxDepth) { depthTruncations.push({ atExchangeId: exchangeId, requestedDepth: depth + 1, capabilityId: entry.cap.handle }); continue }
       const key = `${minter}>${exchangeId}:${entry.edgeKind}:${entry.cap.handle}`
       if (!edgeKeys.has(key)) { edgeKeys.add(key); edges.push({ fromExchangeId: minter, toExchangeId: exchangeId, kind: entry.edgeKind, cap: entry.cap, ...(entry.derivedHandle ? { derivedHandle: entry.derivedHandle } : {}), ...(entry.alg ? { alg: entry.alg } : {}) }) }
       if (!keptIds.has(minter)) walk(minter, depth + 1)
+    }
+    const ex = run.byId.get(exchangeId)
+    if (!walkedParent && depth >= 1 && ex && ex.status >= 400 && ex.status < 600 && depth + 1 <= maxDepth) {
+      const prereq = findPrerequisiteMutation(run, ex, active)
+      if (prereq && !keptIds.has(prereq.exchangeId)) walk(prereq.exchangeId, depth + 1)
     }
     active.delete(exchangeId)
   }
@@ -349,7 +367,7 @@ function rankTerminalCandidates(run: NormalizedRun): TerminalCandidateRank[] {
     if (cls.scimRoute) { score += 15; signals.push('scim_route') }
     if (cls.mutating) signals.push('mutating_method')
     if (depth > 0) { score += Math.min(24, 2 * depth); signals.push(`capability_provenance_depth:${depth}`) }
-    if (consumed.some(entry => entry.cap.derivation)) { score += 8; signals.push('crypto_derivation_input') }
+    if (consumed.some(entry => entry.cap.derivation || entry.edgeKind === 'derived_crypto_binding')) { score += 8; signals.push('crypto_derivation_input') }
     if (familyDeniedControl(ex)) { score += 6; signals.push('observed_denied_control') }
     if (cls.mutating && familyReadCompetition(ex)) { score += 6; signals.push('same_family_read_competition') }
     ranks.push({ exchangeId: ex.exchangeId, score, impactTier: cls.tier, provenanceDepth: depth, signals })
@@ -384,9 +402,12 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
     const location = entry.cap.bindingLocation
     if (location !== undefined && JSON_PATH_RE.test(location)) body = deleteJsonPathLeaf(body, JSON_PATH_RE.exec(location)![1]!)
   }
+  const derivedHdrs = new Set((terminal.derivedCryptoBindings ?? []).map(b => b.bindingLocation).filter((l): l is string => typeof l === 'string' && l.startsWith('header:')).map(l => l.slice(7).toLowerCase()))
+  const ctrlHeaders = cleanRequestHeaders(run, terminal.exchangeId, terminal.headers, true)
+  for (const name of Object.keys(ctrlHeaders)) if (derivedHdrs.has(name.toLowerCase())) delete ctrlHeaders[name]
   return {
     source: 'synthesized', expectedStatus: [401, 403, 404],
-    request: { origin: terminal.origin, method: terminal.method, path: terminal.path, query: terminal.query ? { ...terminal.query } : undefined, headers: cleanRequestHeaders(run, terminal.exchangeId, terminal.headers, true), body, personaId: validPersona(basePersonaId) },
+    request: { origin: terminal.origin, method: terminal.method, path: terminal.path, query: terminal.query ? { ...terminal.query } : undefined, headers: ctrlHeaders, body, personaId: validPersona(basePersonaId) },
   }
 }
 function attachReadbacks(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds: Set<string>, control: ControlDescriptor): { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor } {
@@ -412,9 +433,10 @@ function buildHopRequestModel(run: NormalizedRun, exchange: BrokerExchangeRecord
   let body = cloneJson(exchange.body)
   for (const entry of consumed) {
     const location = entry.cap.bindingLocation
-    if (!location) continue
+    if (!location || location === 'signing_key') continue
     if (AUTHORIZATION_HEADER_RE.test(location)) { authBoundHandles.add(entry.cap.handle); headers['Authorization'] = `Bearer {{${varNameForHandle(entry.cap.handle)}}}`; continue }
     if (JSON_PATH_RE.test(location)) { body = setJsonPath(body, JSON_PATH_RE.exec(location)![1]!, entry.cap.handle); continue }
+    if (entry.edgeKind === 'derived_crypto_binding' && location.startsWith('header:')) continue
     headers[location] = entry.cap.handle
   }
   return { origin: exchange.origin, method: exchange.method, pathAndQuery: pathAndQueryOf(exchange.path, exchange.query), headers, body, personaId: validPersona(exchange.personaId), extracts: [] }

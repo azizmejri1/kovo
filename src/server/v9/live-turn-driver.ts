@@ -140,7 +140,7 @@ function extractActionsFromContent(content: ReadonlyArray<{ type: string; name?:
       textParts.push(part.text.trim())
     }
   }
-  return actions.length > 0 ? actions : [{ tool: 'complete', summary: textParts.join(' ').slice(0, 200) || 'investigator settled' }]
+  return actions.length > 0 ? actions : [{ tool: 'complete', summary: textParts.join('\n').slice(0, 32_000) || 'investigator settled' }]
 }
 
 function toCircuitFailureKind(typed: ProviderFailureError | null): ProviderCircuitFailureKind {
@@ -203,8 +203,8 @@ async function runCandidateAttempt(
     }))
     const { systemPrompt, piMessages } = toV9PiMessages(req.messages, model)
     const allowedTools = new Set(req.toolNames)
-    const activeTools = allowedTools.size > 0 ? OPTION7_PI_TOOLS.filter(t => allowedTools.has(t.name)) : OPTION7_PI_TOOLS
-    const stream = models.stream(model, { systemPrompt, messages: piMessages, tools: activeTools }, { sessionId: sessionKey, signal: attemptSignal })
+    const activeTools = req.toolNames.length === 0 ? [] : OPTION7_PI_TOOLS.filter(t => allowedTools.has(t.name))
+    const stream = models.stream(model, { systemPrompt, messages: piMessages, ...(activeTools.length > 0 ? { tools: activeTools } : {}) }, { sessionId: sessionKey, signal: attemptSignal })
     for await (const _ev of stream) { /* drain */ }
     const result = await stream.result()
     const elapsedMs = Date.now() - attemptStartMs

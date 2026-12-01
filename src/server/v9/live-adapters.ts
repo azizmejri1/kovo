@@ -36,6 +36,7 @@ import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
+import { buildDerivedCryptoVerifyScript, matchHostExchangeIds } from './option7-helpers.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7Verifier, RawResponseCapture,
@@ -350,31 +351,6 @@ function vulnClassForInvariant(invariant: SecurityInvariant, draft: CompiledRepl
   return draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
 }
 
-function matchHostExchangeIds(draft: CompiledReplayDraft, recorded: readonly RecordedRequestExchange[]): {
-  exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string
-} {
-  const used = new Set<string>()
-  const pick = (origin: string, method: string, path: string, status?: number): string | undefined => {
-    const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0]
-    for (let i = recorded.length - 1; i >= 0; i -= 1) {
-      const ex = recorded[i]!
-      if (!used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && ex.pathAndQuery.split('?')[0] === p && (status === undefined || ex.status === status)) {
-        used.add(ex.exchangeId); return ex.exchangeId
-      }
-    }
-    return undefined
-  }
-  const matchedHops: string[] = []
-  for (const hop of draft.hops) { const id = pick(hop.origin, hop.method, hop.path, hop.status); if (id) matchedHops.push(id) }
-  const terminalExchangeId = matchedHops[matchedHops.length - 1] ?? pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
-  const controlExchangeId = draft.control.source === 'observed'
-    ? pick(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
-    : (pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 403) ?? pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 401))
-  const termIdx = terminalExchangeId ? recorded.findIndex(ex => ex.exchangeId === terminalExchangeId) : recorded.length - 1
-  const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded).filter(ex => ex.status >= 200 && ex.status < 300).map(ex => ex.exchangeId), ...matchedHops])]
-  return { exchangeIds: matchedHops.length >= 2 ? matchedHops : allOk, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(controlExchangeId ? { controlExchangeId } : {}) }
-}
-
 function persistConfirmedKernelFinding(input: {
   storage: Store; run: Run; assignment: Assignment; draft: CompiledReplayDraft; vulnClass: string
   reason: string; script: string; receiptRow: ReplayProofReceiptRow; exchangeIds: string[]; secrets: readonly NamedSecret[]
@@ -433,21 +409,25 @@ function createV9KernelVerifier(
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
     const vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant)
     const matched = matchHostExchangeIds(draft, recordedExchanges)
-    let rejectReason = 'no confirmed receipt'
+    let scriptReason: string | undefined, floorReason: string | undefined
+    const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
-      const cleanReason = redact(rawReason, secrets).slice(0, 240)
+      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean(scriptReason), fReason = clean(floorReason)
       const terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
       try {
         host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, {
-          assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason, invariant: invariant.kind, hopCount: draft.hops.length,
+          assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason,
+          ...(sReason ? { scriptReason: sReason } : {}), ...(fReason ? { floorReason: fReason } : {}),
+          invariant: invariant.kind, hopCount: draft.hops.length,
         })
       } catch { /* ignore */ }
       return { verified, reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`, ...(evidence ? { evidence } : {}) }
     }
 
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
+      const derivedScript = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas })
       const attackerPersona = draft.hops.find(h => h.personaId)?.personaId
-      const compiled = compileTraceToKovoVerifyScript({
+      const compiled = derivedScript ? null : compileTraceToKovoVerifyScript({
         submission: {
           title: `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`,
           reproNotes: `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`,
@@ -456,13 +436,14 @@ function createV9KernelVerifier(
         },
         exchanges: recordedExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
       })
-      if (!compiled.ok) rejectReason = `compile: ${compiled.uncompilableReasons.join('; ') || 'failed'}`
-      if (compiled.ok && compiled.script) {
+      const script = derivedScript ?? (compiled?.ok ? compiled.script : undefined)
+      if (!script) scriptReason = `compile: ${compiled?.uncompilableReasons.join('; ') || 'failed'}`
+      else {
         try {
           const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
           const orderedOrigins = [draft.terminal.origin, ...targetOrigins.filter(o => o.toLowerCase() !== draft.terminal.origin.toLowerCase())]
           const proof = await runAgentScriptProof({
-            script: compiled.script, runtime: 'ts', title: `v9 ${vulnClass}`, broker: host.broker, grant, backend: verifyBackend,
+            script, runtime: 'ts', title: `v9 ${vulnClass}`, broker: host.broker, grant, backend: verifyBackend,
             runId: run.id, assignmentId: assignment.id, targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker,
             capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           })
@@ -471,20 +452,19 @@ function createV9KernelVerifier(
           if (proof.verdict.confirmed && (comp || single)) {
             const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
             const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
-            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script: compiled.script, receiptRow, exchangeIds: matched.exchangeIds, secrets })
-            metrics.confirmedPersisted += 1
+            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets })
+            metrics.confirmedPersisted += 1; scriptReason = reason
             return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
           }
-          rejectReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
+          scriptReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
         } catch (err) {
           if (err instanceof BudgetExceededError || host.signal.aborted) throw err
-          rejectReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`
+          scriptReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`
         }
       }
-    }
+    } else scriptReason = !verifyBackend ? 'no verify backend' : recordedExchanges.length === 0 ? 'no recorded exchanges' : 'no matched host exchanges'
 
-    const personas = [...(grant.personas?.values() ?? [])]
-    const probeHandle = draft.hops[draft.hops.length - 1]?.personaId
+    const personas = [...(grant.personas?.values() ?? [])], probeHandle = draft.hops[draft.hops.length - 1]?.personaId
     const probePersona = personas.find(p => p.handle === probeHandle) ?? personas[0]
     const ownerPersona = personas.find(p => p.handle !== probePersona?.handle && p.privilege === 'admin') ?? personas.find(p => p.handle !== probePersona?.handle)
     if (probePersona && ownerPersona) {
@@ -499,15 +479,16 @@ function createV9KernelVerifier(
         if (gated.result.confirmed && gated.result.verification.confirmed) {
           const receiptRow = toSingleReceiptRow(gated.receipt, gated.result.verification)
           const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass, reason: gated.result.verification.reason, script: draft.kovoVerifySnippet, receiptRow, exchangeIds: gated.result.exchangeIds, secrets })
-          metrics.confirmedPersisted += 1
+          metrics.confirmedPersisted += 1; floorReason = gated.result.verification.reason
           return finish(true, gated.result.verification.reason, { findingId, kernelConfirmed: true, composite: false })
         }
+        floorReason = gated.result.verification.reason || 'floor recipe rejected'
       } catch (err) {
         if (err instanceof BudgetExceededError || host.signal.aborted) throw err
-        rejectReason = `${rejectReason}; floor recipe error: ${err instanceof Error ? err.message : String(err)}`
+        floorReason = `floor recipe error: ${err instanceof Error ? err.message : String(err)}`
       }
-    }
-    return finish(false, rejectReason)
+    } else floorReason = 'skipped: insufficient distinct personas for floor recipe'
+    return finish(false, scriptReason ?? floorReason ?? 'no confirmed receipt')
   }
 }
 

@@ -1415,7 +1415,7 @@ test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_
       },
     })
 
-    assert.deepEqual(seenToolNames, ['complete'], 'planner must expose only complete tool for untruncated structured JSON output')
+    assert.deepEqual(seenToolNames, [], 'planner must use pure JSON text mode (toolNames: []) with zero tool-call schema overhead')
     assert.ok(seenUserPrompt.includes('services/api/exports.ts'), 'planner must pack application source files')
     assert.ok(!seenUserPrompt.includes('TEST_ONLY_CANARY'), 'planner must skip tests/ files')
     assert.ok(!seenUserPrompt.includes('NODE_MODULES_CANARY'), 'planner must skip node_modules/ files')
@@ -1499,6 +1499,237 @@ test('16: V9-B8 planWhiteBoxHypotheses packs jailed source (skipping tests/node_
     const allAsset2Outs = [...toolOutsByAsset.values()].flat()
     const crossAssetHit = allAsset2Outs.find(o => o.cachedDuplicateGet === true && o.wireSent === false && o.durationMs === 0)
     assert.ok(crossAssetHit, 'Asset 2 repeated GET /keys must short-circuit cross-asset at 0ms with cachedDuplicateGet: true')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('17: V9-B9 end-to-end 4xx/5xx diagnostic capability extraction -> cap:capN preview -> hmac_sign -> forged webhook -> multi-hop verify_chain', async () => {
+  const origin = 'https://api.v9-b9.example'
+  const rawSalt = 'pg_c2_salt_deadbeef0123456789'
+  const rawCssKey = 'del_css_key_998877665544'
+  const rawInviteTok = 'inv_tok_5566778899aabbcc'
+  const rawTraceSalt = 'job_trace_salt_11223344556677'
+  const settlementPayload = JSON.stringify({ tenantId: 'org_a', amountCents: 25000, invoiceId: 'inv_1' })
+  const expectedSig = createHmac('sha256', rawSalt).update(settlementPayload, 'utf8').digest('hex')
+
+  const principals: GridPrincipal[] = [
+    { id: 'member_a', tenantId: 'org_a', role: 'member', privilegeTier: 'low', authState: 'active', multiTenant: false },
+    { id: 'anon', tenantId: 'public', role: 'anonymous', privilegeTier: 'anon', authState: 'active', multiTenant: false },
+  ]
+  const routes: GridRoute[] = [
+    { routeKey: `${origin} PATCH /v1/invoice-templates/:id`, origin, method: 'PATCH', pathTemplate: '/v1/invoice-templates/:id', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} POST /v1/invoices/:id/render`, origin, method: 'POST', pathTemplate: '/v1/invoices/:id/render', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} POST /v1/webhooks/settlement`, origin, method: 'POST', pathTemplate: '/v1/webhooks/settlement', authSchemes: ['hmac'], isMutation: true, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /v1/debug/theme`, origin, method: 'GET', pathTemplate: '/v1/debug/theme', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    { routeKey: `${origin} GET /v1/jobs/:id/trace`, origin, method: 'GET', pathTemplate: '/v1/jobs/:id/trace', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+  ]
+
+  let seq = 0
+  let templatePrimed = false
+  const capturedDrafts: Array<Parameters<Option7Verifier>[0]['draft']> = []
+  let seenTranscript = ''
+  const toolOutputs: Array<Record<string, unknown>> = []
+  const seenToolCallIds = new Set<string>()
+  let signedSignature = ''
+
+  const result = await runOption7V9Engine({
+    runId: 'run_v9_b9_4xx_hmac_e2e',
+    routes,
+    principals,
+    allowedOrigins: [origin],
+    principalScopePolicy: ['anon', 'member_a'],
+    maxAssets: 1,
+    assetConcurrency: 1,
+    maxTurnsPerBranch: 8,
+    transport: async req => {
+      const exId = `wire_b9_${++seq}`
+      if (req.method === 'PATCH' && req.path === '/v1/invoice-templates/tpl_1') {
+        templatePrimed = true
+        return { status: 200, exchangeId: exId, headers: { 'content-type': 'application/json' }, bodyText: '{"ok":true,"templateId":"tpl_1"}', stateMutated: true }
+      }
+      if (req.method === 'POST' && req.path === '/v1/invoices/inv_1/render') {
+        const rawBody = JSON.stringify({
+          error: 'TemplateRenderError',
+          detail: templatePrimed ? `Template evaluation failed: signingSalt=${rawSalt}` : 'template untouched',
+        })
+        return attachRawCapture(
+          { status: 400, exchangeId: exId, headers: { 'content-type': 'application/json' }, bodyText: redact(rawBody) },
+          { body: rawBody, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (req.method === 'GET' && req.path === '/v1/debug/theme') {
+        const rawCss = `:root { --delegation-key: ${rawCssKey}; }\n/* error: inviteToken=${rawInviteTok} */`
+        return attachRawCapture(
+          { status: 500, exchangeId: exId, headers: { 'content-type': 'text/css' }, bodyText: redact(rawCss) },
+          { body: rawCss, headers: { 'content-type': 'text/css' } },
+        )
+      }
+      if (req.method === 'GET' && req.path === '/v1/jobs/job_1/trace') {
+        const rawTrace = JSON.stringify({ job: { status: 'ready', diagnostics: { leakedSecret: rawTraceSalt } } })
+        return attachRawCapture(
+          { status: 200, exchangeId: exId, headers: { 'content-type': 'application/json' }, bodyText: redact(rawTrace) },
+          { body: rawTrace, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (req.method === 'POST' && req.path === '/v1/webhooks/settlement') {
+        const sig = req.headers['x-webhook-signature'] ?? req.headers['X-Webhook-Signature']
+        if (sig === expectedSig) {
+          return { status: 200, exchangeId: exId, headers: { 'content-type': 'application/json' }, bodyText: '{"settled":true,"amountCents":25000}', stateMutated: true }
+        }
+        return { status: 401, exchangeId: exId, headers: { 'content-type': 'application/json' }, bodyText: '{"error":"invalid_signature"}' }
+      }
+      return { status: 404, exchangeId: exId, bodyText: '{"error":"not_found"}' }
+    },
+    verifier: async ({ draft }) => {
+      capturedDrafts.push(draft)
+      return { verified: true, reason: `Verified ${draft.hops.length}-hop derived HMAC chain.` }
+    },
+    turnDriver: async req => {
+      seenTranscript += JSON.stringify(req.messages)
+      for (const m of req.messages) {
+        if (m.role === 'tool' && m.name && !seenToolCallIds.has(m.name)) {
+          seenToolCallIds.add(m.name)
+          try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ }
+        }
+      }
+      if (req.turn === 1) {
+        return [
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'PATCH', path: '/v1/invoice-templates/tpl_1', body: '{"footer":"{{ctx.signingSalt}}"}' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'POST', path: '/v1/invoices/inv_1/render', body: '{}' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/debug/theme' },
+          { tool: 'http_send', principalId: 'member_a', origin, method: 'GET', path: '/v1/jobs/job_1/trace' },
+        ]
+      }
+      if (req.turn === 2) {
+        const renderOut = toolOutputs.find(o => o.status === 400)
+        const caps = (renderOut?.capabilitiesMinted as Array<{ id: string; kind: string }> | undefined) ?? []
+        const saltHandle = caps.find(c => c.kind === 'signing_key')?.id ?? 'cap:cap1'
+        return [
+          { tool: 'hmac_sign', capabilityId: saltHandle, message: settlementPayload, algorithm: 'sha256', encoding: 'hex' },
+          { tool: 'http_send', principalId: 'anon', origin, method: 'POST', path: '/v1/webhooks/settlement', headers: { 'content-type': 'application/json' }, body: settlementPayload },
+        ]
+      }
+      if (req.turn === 3) {
+        const hmacOut = toolOutputs.find(o => typeof o.signature === 'string' && typeof o.attestationId === 'string')
+        signedSignature = String(hmacOut?.signature ?? '')
+        return [{
+          tool: 'http_send', principalId: 'anon', origin, method: 'POST', path: '/v1/webhooks/settlement',
+          headers: { 'content-type': 'application/json', 'x-webhook-signature': signedSignature },
+          body: settlementPayload,
+        }]
+      }
+      if (req.turn === 4) {
+        const settlement200 = [...toolOutputs].reverse().find(o => o.status === 200 && typeof o.exchangeId === 'string')
+        return [{ tool: 'verify_chain', terminalExchangeId: String(settlement200?.exchangeId ?? ''), invariant: 'trust_boundary_forgery' }]
+      }
+      return [{ tool: 'complete', summary: 'b9 e2e verified' }]
+    },
+  })
+
+  // 1) Raw secrets NEVER leak into transcripts or previews
+  assert.ok(!seenTranscript.includes(rawSalt), 'raw signingSalt must never leak into model transcript')
+  assert.ok(!seenTranscript.includes(rawCssKey), 'raw CSS delegation key must never leak into model transcript')
+  assert.ok(!seenTranscript.includes(rawInviteTok), 'raw invite token must never leak into model transcript')
+  assert.ok(!seenTranscript.includes(rawTraceSalt), 'raw 200 job trace leakedSecret must never leak into model transcript')
+
+  // 2) 400 diagnostic response minted cap:cap1 (kind: signing_key) and showed cap:cap1 in bodyPreview (NOT [redacted])
+  const render400 = toolOutputs.find(o => o.status === 400)
+  assert.ok(render400, 'expected 400 render response tool output')
+  const renderCaps = render400.capabilitiesMinted as Array<{ id: string; kind: string; transport: string; source?: string }> | undefined
+  assert.ok(Array.isArray(renderCaps) && renderCaps.length === 1, `expected capabilitiesMinted on 400 response, got: ${JSON.stringify(render400)}`)
+  assert.equal(renderCaps[0]?.id, 'cap:cap1')
+  assert.equal(renderCaps[0]?.kind, 'signing_key')
+  assert.equal(renderCaps[0]?.transport, 'signing_key')
+  const renderPreview = String(render400.bodyPreview ?? '')
+  assert.ok(renderPreview.includes('signingSalt=cap:cap1'), `expected cap:cap1 handle in 400 bodyPreview instead of [redacted], got: ${renderPreview}`)
+  assert.ok(!renderPreview.includes('[redacted]'), `400 bodyPreview must not overwrite vaulted signingSalt with [redacted]: ${renderPreview}`)
+
+  // 3) 500 CSS/text diagnostic response AND 200 /v1/jobs/<id>/trace response extracted handles cleanly
+  const css500 = toolOutputs.find(o => o.status === 500)
+  const cssCaps = (css500?.capabilitiesMinted as Array<{ id: string; kind: string }> | undefined) ?? []
+  assert.equal(cssCaps.length, 2, `expected 2 capabilities minted from 500 CSS/text dump, got: ${JSON.stringify(css500)}`)
+  assert.ok(String(css500?.bodyPreview ?? '').includes('--delegation-key: cap:cap2'), `expected CSS handle in bodyPreview: ${String(css500?.bodyPreview)}`)
+  assert.ok(String(css500?.bodyPreview ?? '').includes('inviteToken=cap:cap3'), `expected inviteToken handle in bodyPreview: ${String(css500?.bodyPreview)}`)
+  const trace200 = toolOutputs.find(o => o.status === 200 && Array.isArray(o.capabilitiesMinted))
+  assert.ok(trace200, 'expected 200 /v1/jobs/:id/trace to mint nested leakedSecret')
+  assert.ok(String(trace200.bodyPreview ?? '').includes('"leakedSecret":"cap:cap4"'), `expected cap:cap4 in 200 trace bodyPreview, got: ${String(trace200.bodyPreview)}`)
+
+  // 4) hmac_sign produced the exact valid HMAC-SHA256 signature using the vaulted 400-minted secret
+  assert.equal(signedSignature, expectedSig, 'hmac_sign must sign using the vaulted 400-minted signingSalt')
+
+  // 5) CausalChainAutoCompiler traced PATCH (200) -> POST render (400) -> hmac_sign -> POST settlement (200)
+  assert.equal(result.confirmedFindings.length, 1, 'expected 1 confirmed finding')
+  assert.equal(capturedDrafts.length, 1, 'expected 1 compiled draft passed to verifier')
+  const draft = capturedDrafts[0]!
+  assert.equal(draft.hops.length, 3, `expected 3 hops (PATCH 200 -> POST render 400 -> POST settlement 200), got: ${JSON.stringify(draft.hops.map(h => `${h.method} ${h.path} (${h.status})`))}`)
+  assert.equal(draft.hops[0]?.method, 'PATCH')
+  assert.equal(draft.hops[0]?.status, 200)
+  assert.equal(draft.hops[1]?.method, 'POST')
+  assert.equal(draft.hops[1]?.path, '/v1/invoices/inv_1/render')
+  assert.equal(draft.hops[1]?.status, 400)
+  assert.equal(draft.hops[2]?.method, 'POST')
+  assert.equal(draft.hops[2]?.path, '/v1/webhooks/settlement')
+  assert.equal(draft.hops[2]?.status, 200)
+  assert.ok(draft.causalEdges.some(e => e.kind === 'derived_crypto_binding' && e.fromHopId === 'hop_2' && e.toHopId === 'hop_3' && e.sourceCapabilityId === 'cap:cap1'),
+    `expected derived_crypto_binding edge hop_2 -> hop_3, got: ${JSON.stringify(draft.causalEdges)}`)
+  assert.equal(draft.control.source, 'observed')
+  assert.equal(draft.control.observedStatus, 401)
+})
+
+test('18: V9-B9 planWhiteBoxHypotheses packs >=11 multi-service files under 120k char budget with Service-to-Origin Mapping and all personas', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-120k-wb-'))
+  try {
+    const services = ['api', 'idp', 'edge', 'worker', 'vault', 'orders', 'billing', 'exports', 'webhooks', 'templates', 'gateway', 'ledger']
+    for (let i = 0; i < services.length; i += 1) {
+      const svc = services[i]!
+      mkdirSync(join(root, 'services', svc), { recursive: true })
+      const filler = Array.from({ length: 70 }, (_, ln) => `export const ${svc}_line_${ln} = "${svc}_handler_payload_${'x'.repeat(30)}"`).join('\n')
+      writeFileSync(join(root, 'services', svc, 'routes.ts'), `// service:${svc}\napp.post("/v1/${svc}/action", (req, res) => res.json({ ok: true }))\n${filler}\n`, 'utf8')
+    }
+    const apiOrigin = 'http://127.0.0.1:43001'
+    const idpOrigin = 'http://127.0.0.1:43002'
+    const edgeOrigin = 'http://127.0.0.1:43003'
+    const personas = ['anon', 'member_a', 'member_b', 'dual_member', 'revoked_or_demoted']
+    let seenUserPrompt = ''
+    const statsHolder: { current: { filesPacked: number; sourceChars: number; hypothesesCount: number; elapsedMs: number } | null } = { current: null }
+
+    const hypotheses = await planWhiteBoxHypotheses({
+      repoDir: root,
+      allowedOrigins: [apiOrigin, idpOrigin, edgeOrigin],
+      allowedPersonas: personas,
+      serviceOriginMap: { 'service:api': [apiOrigin], 'service:idp': [idpOrigin], 'service:edge': [edgeOrigin] },
+      onStats: s => { statsHolder.current = s },
+      turnDriver: async req => {
+        seenUserPrompt = req.messages.find(m => m.role === 'user')?.content ?? ''
+        return [{
+          tool: 'complete',
+          summary: JSON.stringify([{
+            title: 'IDP token confusion across edge and api',
+            assetKey: 'identity_access',
+            priority: 95,
+            routes: ['POST /v1/idp/action'],
+            steps: [`1. as revoked_or_demoted call POST ${idpOrigin}/v1/idp/action`],
+            invariant: 'credential_revocation',
+            sourceFiles: ['services/idp/routes.ts:2'],
+          }]),
+        }]
+      },
+    })
+
+    const stats = statsHolder.current
+    assert.ok(stats !== null && stats.filesPacked >= 11, `expected >= 11 files packed under 120k budget, got: ${JSON.stringify(stats)}`)
+    assert.ok(stats.sourceChars > 32_000 && stats.sourceChars <= 120_000, `expected sourceChars > 32k and <= 120k, got: ${stats.sourceChars}`)
+    for (const svc of ['api', 'idp', 'edge', 'orders', 'vault', 'worker']) {
+      assert.ok(seenUserPrompt.includes(`services/${svc}/routes.ts`), `expected ${svc} source file packed in prompt`)
+    }
+    assert.ok(seenUserPrompt.includes('## Service-to-Origin Mapping'), 'expected Service-to-Origin Mapping section in planner prompt')
+    assert.ok(seenUserPrompt.includes(`service:idp -> ${idpOrigin}`) && seenUserPrompt.includes(`service:edge -> ${edgeOrigin}`), 'expected mapped live origins in prompt')
+    for (const persona of personas) {
+      assert.ok(seenUserPrompt.includes(persona), `expected persona ${persona} in planner prompt`)
+    }
+    assert.equal(hypotheses.length, 1)
+    assert.equal(hypotheses[0]?.origin, idpOrigin)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

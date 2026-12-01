@@ -12,6 +12,7 @@ import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
+import { correlateServiceOrigins } from './prompt-views.ts'
 
 export interface WhiteBoxPlanStats {
   readonly filesPacked: number; readonly sourceChars: number; readonly hypothesesCount: number; readonly elapsedMs: number
@@ -20,13 +21,15 @@ export interface WhiteBoxPlanStats {
 export interface WhiteBoxPlanInput {
   readonly repoDir: string; readonly authXRay?: AuthXRayReport | null
   readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
+  readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal
   readonly maxSourceChars?: number; readonly onStats?: (stats: WhiteBoxPlanStats) => void
 }
 
 interface CandidateFile { readonly relPath: string; readonly fullPath: string; readonly score: number; readonly focusLines: readonly number[] }
 
-const DEFAULT_MAX_SOURCE_CHARS = 32_000, MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400, MAX_PACKED_FILES = 24
+const DEFAULT_MAX_SOURCE_CHARS = 120_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 16_000
+const MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400, MAX_PACKED_FILES = 32
 const MAX_LINE_CHARS = 240, MAX_HYPOTHESES = 8, MAX_XRAY_BRIEF_CHARS = 3200
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.cache', 'vendor', '__pycache__',
@@ -134,8 +137,8 @@ function selectLineIndices(rawLines: readonly string[], focusLines: readonly num
   return [...chosen].sort((a, b) => a - b)
 }
 
-function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: number): { packed: string; filesPacked: number; sourceChars: number } {
-  const chunks: string[] = []
+function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: number): { packed: string; filesPacked: number; sourceChars: number; packedPaths: string[] } {
+  const chunks: string[] = [], packedPaths: string[] = []
   let used = 0, filesPacked = 0
   for (const file of files) {
     if (filesPacked >= MAX_PACKED_FILES || maxSourceChars - used < 280) break
@@ -144,7 +147,7 @@ function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: num
     if (isLikelyBinary(buf)) continue
     const rawLines = buf.toString('utf8').split('\n').map(l => (l.endsWith('\r') ? l.slice(0, -1) : l))
     const header = `=== FILE: ${file.relPath} (${rawLines.length} lines) ===\n`
-    const budget = maxSourceChars - used - header.length - 32
+    const budget = Math.min(MAX_PER_FILE_CHARS, maxSourceChars - used - header.length - 32)
     if (budget < 180) break
     const rendered: string[] = []
     let bodyLen = 0, prevIdx = -1
@@ -160,10 +163,10 @@ function packNumberedSource(files: readonly CandidateFile[], maxSourceChars: num
     }
     if (rendered.length === 0) continue
     const block = `${header}${rendered.join('\n')}`
-    chunks.push(block); used += block.length + 2; filesPacked += 1
+    chunks.push(block); packedPaths.push(file.relPath); used += block.length + 2; filesPacked += 1
   }
   const packed = chunks.join('\n\n')
-  return { packed, filesPacked, sourceChars: packed.length }
+  return { packed, filesPacked, sourceChars: packed.length, packedPaths }
 }
 
 function parseJsonTolerant(raw: string): unknown {
@@ -202,12 +205,16 @@ function extractRawHypothesisItems(actions: readonly InvestigatorAction[]): unkn
   for (const action of actions) {
     if (!isPlainRecord(action)) continue
     const rec = action as Record<string, unknown>
-    const candidate = rec.tool === 'complete' ? rec.summary : (rec.summary ?? rec.hypothesis ?? rec.directive)
-    const direct = unwrapArray(candidate)
-    if (direct) return direct
-    if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      const parsed = unwrapArray(parseJsonTolerant(candidate))
-      if (parsed) return parsed
+    const candidates: unknown[] = [
+      rec.summary, rec.text, rec.content, rec.hypotheses, rec.items, rec.chains, rec.plans, rec.hypothesis, rec.directive, rec.arguments, rec,
+    ]
+    for (const candidate of candidates) {
+      const direct = unwrapArray(candidate)
+      if (direct && direct.length > 0) return direct
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        const parsed = unwrapArray(parseJsonTolerant(candidate))
+        if (parsed && parsed.length > 0) return parsed
+      }
     }
   }
   return []
@@ -237,7 +244,41 @@ function parseSourceFileRef(raw: string): { file?: string; line?: number } {
   return { file: cleaned }
 }
 
-function normalizeHypotheses(rawItems: readonly unknown[], allowedOrigins: readonly string[]): CodeAuditHypothesis[] {
+function inferServiceKeyFromPath(relPath: string): string | null {
+  const segs = normRel(relPath).toLowerCase().split('/').filter(Boolean)
+  if (segs.length < 2) return null
+  const first = segs[0]!
+  const svc = (first === 'services' || first === 'apps' || first === 'packages' || first === 'src') && segs.length >= 3 ? segs[1]! : first
+  return svc.length >= 2 && svc !== 'lib' && svc !== 'shared' && svc !== 'common' && svc !== 'utils' ? `service:${svc}` : null
+}
+
+function resolveServiceOriginHints(input: {
+  explicit?: Readonly<Record<string, readonly string[]>>
+  allowedOrigins: readonly string[]
+  authXRay?: AuthXRayReport | null
+  packedPaths: readonly string[]
+}): Record<string, readonly string[]> {
+  const normOrigins = [...new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
+  if (normOrigins.length === 0) return {}
+  const base: Record<string, readonly string[]> = {
+    ...correlateServiceOrigins({ allowedOrigins: normOrigins, liveRoutes: [], authXRay: input.authXRay }),
+    ...(input.explicit ?? {}),
+  }
+  for (const rel of input.packedPaths) {
+    const key = inferServiceKeyFromPath(rel)
+    if (!key || (base[key] && base[key]!.length > 0)) continue
+    const svcName = key.slice('service:'.length)
+    const hostMatched = normOrigins.filter(o => { try { return new URL(o).hostname.toLowerCase().includes(svcName) } catch { return false } })
+    base[key] = hostMatched.length > 0 ? hostMatched : normOrigins
+  }
+  return base
+}
+
+function normalizeHypotheses(
+  rawItems: readonly unknown[],
+  allowedOrigins: readonly string[],
+  serviceOriginMap: Readonly<Record<string, readonly string[]>>,
+): CodeAuditHypothesis[] {
   const out: CodeAuditHypothesis[] = [], seenTitles = new Set<string>()
   const normOrigins = allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://'))
   for (const item of rawItems) {
@@ -251,7 +292,9 @@ function normalizeHypotheses(rawItems: readonly unknown[], allowedOrigins: reado
     const parsedRoute = routes.length > 0 ? parseRouteToken(routes[0]!) : {}
     const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : {}
     const stepsLower = steps.join(' ').toLowerCase()
-    const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? normOrigins[0])
+    const svcKey = parsedFile.file ? inferServiceKeyFromPath(parsedFile.file) : null
+    const svcOrigin = svcKey ? serviceOriginMap[svcKey]?.find(o => normOrigins.includes(o.toLowerCase()))?.toLowerCase() : undefined
+    const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? svcOrigin ?? normOrigins[0])
     const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 90))
     const invariant = nonEmptyStr(item.invariant), assetKey = nonEmptyStr(item.assetKey) ?? nonEmptyStr(item.category)
     const sinkKind = (invariant ? INVARIANT_TO_SINK[invariant.toLowerCase()] : undefined) ?? (assetKey ? INVARIANT_TO_SINK[assetKey.toLowerCase()] : undefined)
@@ -267,24 +310,34 @@ function normalizeHypotheses(rawItems: readonly unknown[], allowedOrigins: reado
   return out
 }
 
-function buildPlannerPrompts(input: { allowedOrigins: readonly string[]; allowedPersonas: readonly string[]; authXRay?: AuthXRayReport | null; packedSource: string }): { systemPrompt: string; userPrompt: string } {
+function buildPlannerPrompts(input: {
+  allowedOrigins: readonly string[]
+  allowedPersonas: readonly string[]
+  serviceOriginMap: Readonly<Record<string, readonly string[]>>
+  authXRay?: AuthXRayReport | null
+  packedSource: string
+}): { systemPrompt: string; userPrompt: string } {
   const systemPrompt = [
     '# White-Box Verification Planner (Defensive Security QA)',
     'You are an authorized defensive security QA planner inspecting source code for an authorized target.',
     'Identify up to 8 concrete multi-step verification hypotheses covering: authorization boundaries, cross-tenant isolation, privilege escalation, credential/token revocation, trust-boundary or webhook signing forgery, JSON parser-differential / duplicate-key inconsistencies, cache-bleed, and concurrent state-conservation races.',
     'STRICT RULES:',
-    '- Use ONLY the provided Allowed Live Origins and Allowed Personas in every step. Never invent hostnames, external URLs, or unlisted personas.',
-    '- Cite exact METHOD /path routes and relative sourceFiles:line visible in the packed source below.',
-    '- Submit your answer by calling the `complete` tool ONCE with `summary` set to ONLY a valid JSON array matching:',
+    '- Use ONLY the provided Allowed Live Origins (mapped via Service-to-Origin Mapping) and Allowed Personas in every step. Never invent hostnames, external URLs, or unlisted personas.',
+    '- Cite exact METHOD /path routes, exact live origin URLs, exact persona IDs (such as member_a, member_b, dual_member, revoked_or_demoted when listed), and relative sourceFiles:line visible in the packed source below.',
+    '- Output ONLY a raw JSON array (no markdown prose or extra text) matching:',
     '[{"title":"...","assetKey":"financial_ledger|secrets_vault|identity_access|documents_storage|compute_deploy","priority":95,"routes":["METHOD /path"],"steps":["1. as <persona> call METHOD <origin/path> ..."],"invariant":"tenant_isolation|privilege_boundary|credential_revocation|state_conservation|trust_boundary_forgery|input_execution_safety","sourceFiles":["path/to/file.ts:42"]}]',
   ].join('\n')
   const xrayBrief = input.authXRay ? renderAuthXRayBrief(input.authXRay).slice(0, MAX_XRAY_BRIEF_CHARS) : ''
+  const svcLines = Object.entries(input.serviceOriginMap)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([svc, origins]) => `- ${svc} -> ${origins.join(' | ')}`)
   const userPrompt = [
     `Allowed Live Origins: ${input.allowedOrigins.join(', ') || '(none)'}`,
     `Allowed Personas: ${input.allowedPersonas.join(', ') || '(none)'}`,
+    ...(svcLines.length > 0 ? [`## Service-to-Origin Mapping\n${svcLines.join('\n')}`] : []),
     ...(xrayBrief ? ['## Auth X-Ray Static Summary', xrayBrief] : []),
     '## Packed Application Source', input.packedSource,
-    'Call `complete` now with `summary` set to ONLY the JSON array of up to 8 defensive multi-step verification hypotheses.',
+    'Respond now with ONLY the valid JSON array of up to 8 defensive multi-step verification hypotheses.',
   ].join('\n\n')
   return { systemPrompt, userPrompt }
 }
@@ -300,10 +353,15 @@ export async function planWhiteBoxHypotheses(input: WhiteBoxPlanInput): Promise<
   }
   if (input.signal?.aborted) { emit(0, 0, 0); return [] }
   const maxSourceChars = typeof input.maxSourceChars === 'number' && Number.isFinite(input.maxSourceChars)
-    ? Math.max(1_000, Math.min(80_000, Math.floor(input.maxSourceChars))) : DEFAULT_MAX_SOURCE_CHARS
-  const { packed, filesPacked, sourceChars } = packNumberedSource(collectJailedSourceFiles(input.repoDir, input.authXRay), maxSourceChars)
+    ? Math.max(1_000, Math.min(MAX_SOURCE_CHARS_CAP, Math.floor(input.maxSourceChars))) : DEFAULT_MAX_SOURCE_CHARS
+  const { packed, filesPacked, sourceChars, packedPaths } = packNumberedSource(collectJailedSourceFiles(input.repoDir, input.authXRay), maxSourceChars)
   if (filesPacked === 0 || sourceChars === 0) { emit(0, 0, 0); return [] }
-  const { systemPrompt, userPrompt } = buildPlannerPrompts({ allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, authXRay: input.authXRay, packedSource: packed })
+  const serviceOriginMap = resolveServiceOriginHints({
+    explicit: input.serviceOriginMap, allowedOrigins: input.allowedOrigins, authXRay: input.authXRay, packedPaths,
+  })
+  const { systemPrompt, userPrompt } = buildPlannerPrompts({
+    allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, serviceOriginMap, authXRay: input.authXRay, packedSource: packed,
+  })
   const plannerAsset: CrownJewelAsset = {
     assetId: 'asset_whitebox_planner', category: 'whitebox_planner', title: 'White-box multi-step verification planner',
     origins: [...input.allowedOrigins], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [],
@@ -313,10 +371,10 @@ export async function planWhiteBoxHypotheses(input: WhiteBoxPlanInput): Promise<
     const actions = await input.turnDriver({
       asset: plannerAsset, branchId: 'wb_plan_root', turn: 1,
       messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }],
-      toolNames: ['complete'],
+      toolNames: [],
     })
     if (input.signal?.aborted) { emit(filesPacked, sourceChars, 0); return [] }
-    const hypotheses = normalizeHypotheses(extractRawHypothesisItems(actions), input.allowedOrigins)
+    const hypotheses = normalizeHypotheses(extractRawHypothesisItems(actions), input.allowedOrigins, serviceOriginMap)
     emit(filesPacked, sourceChars, hypotheses.length)
     return hypotheses
   } catch {

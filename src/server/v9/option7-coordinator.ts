@@ -472,9 +472,10 @@ class Option7Engine implements Option7ToolContext {
   }
 
   detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[] {
+    if (response.status < 200 || response.status >= 600) return []
     const minted: string[] = [], raw = RAW_CAPTURES.get(response)
-    for (const c of extractMintedCandidates(raw ? { ...response, bodyText: raw.body, headers: raw.headers } : response)) {
-      if (c.value.length < 8 || c.value.length > 512 || minted.length >= 4 || this.mintedValues.has(c.value)) continue
+    for (const c of extractMintedCandidates(raw ? { status: response.status, bodyText: raw.body, headers: raw.headers } : response)) {
+      if (c.value.length < 8 || c.value.length > 512 || minted.length >= 6 || this.mintedValues.has(c.value)) continue
       this.mintedValues.add(c.value)
       const capabilityId = `cap${++this.capabilitySeq}`
       this.vault.set(capabilityId, { value: c.value, transport: c.transport })
@@ -485,6 +486,10 @@ class Option7Engine implements Option7ToolContext {
       this.capabilityNodes.push({ capabilityId, handle: `cap:${capabilityId}`, mintedByExchangeId: exchangeId, bindingLocation: bindingForTransport(c.transport),
         ...(c.source !== undefined ? { sourceSelector: c.source } : {}), secretValueForRedaction: c.value })
       minted.push(capabilityId)
+    }
+    if (minted.length > 0) {
+      const ex = this.exchanges.find(e => e.exchangeId === exchangeId)
+      if (ex) ex.mintedCapabilities = [...(ex.mintedCapabilities ?? []), ...minted.map(id => `cap:${id}`)]
     }
     return minted
   }

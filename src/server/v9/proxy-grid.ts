@@ -317,6 +317,18 @@ export class ProxyGrid {
     return { resolved, usedCapabilityIds: [...used], unknownHandles: [...unknown] }
   }
 
+  /** Replace every vaulted host-private secret in `input` (longest first) with its opaque `cap:cap<N>` handle. */
+  sealSecretsWithHandles(input: string): string {
+    this.ensureLive()
+    if (!input || this.capabilitySecrets.size === 0) return input
+    let out = input
+    const entries = [...this.capabilitySecrets.entries()].filter(([, v]) => v.length >= 6).sort((a, b) => b[1].length - a[1].length)
+    for (const [capId, secret] of entries) {
+      if (out.includes(secret)) out = out.split(secret).join(`cap:${capId}`)
+    }
+    return out
+  }
+
   recordCapabilityUsage(edge: CapabilityUsageEdge): CapabilityUsageEdge {
     this.ensureLive()
     const stored: CapabilityUsageEdge = { ...edge }

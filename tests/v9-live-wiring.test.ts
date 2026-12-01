@@ -28,7 +28,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage } from '../src/server/v9/index.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { renderAssetOwnerSystemPrompt } from '../src/server/v9/prompt-views.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
@@ -1413,6 +1413,221 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
     assert.ok(facts.some(f => f.summary.includes('White-box planner') && f.summary.includes('1 hypothesis(es)')),
       `expected persisted concise white-box planner fact in Store, got: ${facts.map(f => f.summary).join(' | ')}`)
   } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('14: V9-B9 v9.option7.verify_result logs primary scriptReason + floorReason cleanly and compiles 400-mint + hmac_sign script for runAgentScriptProof', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-verify-diag-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  try {
+    await saveModelProfile({
+      name: 'V9-B9-Mock', endpoint: 'http://127.0.0.1:49994/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b9-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const apiOrigin = 'http://127.0.0.1:49952'
+    const secretTok = 'tok_b9_member_secret_value_777'
+    const rawSalt = 'pg_c2_b9_salt_998877665544'
+    const payload = JSON.stringify({ tenantId: 'org_a', amountCents: 15000 })
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [apiOrigin],
+      tier: 3, budgetUsd: 5, budgetRequests: 200,
+      personas: [
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: secretTok },
+        { handle: 'admin_a', roleLabel: 'org_a admin', authKind: 'bearer', secret: 'tok_b9_admin_secret_888' },
+      ],
+    })
+    const run = storage.run(setup.runId)
+
+    let capturedVerifyScript = ''
+    const fakeBackend = {
+      run: async () => ({ exitCode: 0, stdout: '{}', stderr: '', outputs: {} }),
+      verifyStaticAst: async () => ({ verified: false, engine: 'opengrep' as const, repo: '', file: '', startLine: 1, endLine: 1, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }),
+      openSession: async () => ({
+        stage: async (n: string) => `/evidence/${n}`,
+        exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
+        analyze: async () => ({ ok: true }),
+        sast: async () => ({ repo: '', enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
+        runScript: async () => ({ runtime: 'ts' as const, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
+        verifyStaticAst: async () => ({ verified: false, engine: 'opengrep' as const, repo: '', file: '', startLine: 1, endLine: 1, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }),
+        verifyScript: async (req: { code: string }) => {
+          capturedVerifyScript = req.code
+          return {
+            runtime: 'ts' as const, exitCode: 1, stdout: '', stderr: `primary kernel reject with secret ${secretTok}`,
+            durationMs: 5, timedOut: false, result: { title: 'rejected' },
+          }
+        },
+        close: async () => undefined,
+      }),
+    }
+
+    const fakeBroker = {
+      executeHttp: async (req: { origin: string; method: string; pathAndQuery: string; headers?: Record<string, string>; onRawResponse?: (r: { body: string; headers: Record<string, string> }) => void }) => {
+        let status = 200
+        let rawBody = '{"ok":true}'
+        if (req.method === 'POST' && req.pathAndQuery === '/v1/invoices/inv_1/render') {
+          status = 400
+          rawBody = JSON.stringify({ error: 'render_failed', signingSalt: rawSalt })
+        } else if (req.method === 'POST' && req.pathAndQuery === '/v1/webhooks/settlement') {
+          status = req.headers?.['x-webhook-signature'] ? 200 : 401
+          rawBody = status === 200 ? '{"settled":true}' : '{"error":"invalid_signature"}'
+        }
+        req.onRawResponse?.({ body: rawBody, headers: { 'content-type': 'application/json' } })
+        return {
+          origin: req.origin, finalOrigin: req.origin, redirectOrigins: [], method: req.method, pathAndQuery: req.pathAndQuery,
+          personaHandle: null, status, mediaType: 'application/json', reqHeaders: req.headers ?? {}, respHeaders: { 'content-type': 'application/json' },
+          setCookies: [], bodyPreview: rawBody.slice(0, 200), body: rawBody, bodySha256: '0'.repeat(64), bodyBytes: rawBody.length, bodyTruncated: false, durationMs: 2, observation: {} as never,
+        }
+      },
+    }
+
+    const seam = buildV9LiveSeam({
+      storage,
+      broker: fakeBroker as never,
+      backend: fakeBackend as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: { mintCanary: () => ({ httpUrl: `${apiOrigin}/c`, url: `${apiOrigin}/c` }) } as never,
+      maxDurationMs: 600_000,
+      profiles: privateModelProfiles(storage),
+      signal: new AbortController().signal,
+      permitted: () => true,
+    }, run)
+
+    // Record the exact 3-hop + control sequence via v9Transport
+    await seam.v9Transport!({ origin: apiOrigin, method: 'PATCH', path: '/v1/invoice-templates/tpl_1', headers: { 'content-type': 'application/json' }, body: '{"footer":"{{ctx.signingSalt}}"}', principalId: 'member_a' })
+    await seam.v9Transport!({ origin: apiOrigin, method: 'POST', path: '/v1/invoices/inv_1/render', headers: { 'content-type': 'application/json' }, body: '{}', principalId: 'member_a' })
+    await seam.v9Transport!({ origin: apiOrigin, method: 'POST', path: '/v1/webhooks/settlement', headers: { 'content-type': 'application/json' }, body: payload, principalId: 'anon' })
+    await seam.v9Transport!({ origin: apiOrigin, method: 'POST', path: '/v1/webhooks/settlement', headers: { 'content-type': 'application/json', 'x-webhook-signature': 'deadbeef1234567890abcdef' }, body: payload, principalId: 'anon' })
+
+    const verdict = await seam.v9Verifier!({
+      asset: {
+        assetId: 'asset_financial_ledger', category: 'financial_ledger', title: 'financial_ledger',
+        origins: [apiOrigin], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100,
+      },
+      invariant: {
+        id: 'inv_hmac', kind: 'trust_boundary_forgery', targetRouteKeys: [`${apiOrigin} POST /v1/webhooks/settlement`],
+        requiredEvidence: ['differential_control_denied'], priority: 95,
+      },
+      replay: seam.v9Transport!,
+      draft: {
+        terminal: { origin: apiOrigin, method: 'POST', path: '/v1/webhooks/settlement', status: 200, exchangeId: 'ex_4', impactTier: 'privileged_state_mutation', resourceFamily: '/v1/webhooks', forced: true, candidateRanking: [], readbacks: {} },
+        hops: [
+          { hopId: 'hop_1', exchangeId: 'ex_1', seq: 1, origin: apiOrigin, method: 'PATCH', path: '/v1/invoice-templates/tpl_1', status: 200, personaId: 'member_a', consumedCapabilities: [], mintedCapabilities: [], derivations: [] },
+          { hopId: 'hop_2', exchangeId: 'ex_2', seq: 2, origin: apiOrigin, method: 'POST', path: '/v1/invoices/inv_1/render', status: 400, personaId: 'member_a', consumedCapabilities: [], mintedCapabilities: ['cap:cap1'], derivations: [] },
+          { hopId: 'hop_3', exchangeId: 'ex_4', seq: 4, origin: apiOrigin, method: 'POST', path: '/v1/webhooks/settlement', status: 200, personaId: 'anon', consumedCapabilities: ['cap:cap1'], mintedCapabilities: [], derivations: [{ kind: 'hmac', alg: 'sha256', inputHandles: ['cap:cap1'], outputHandle: 'cap:hmac_1', bindingLocation: 'header:x-webhook-signature' }] },
+        ],
+        causalEdges: [{ kind: 'derived_crypto_binding', fromHopId: 'hop_2', toHopId: 'hop_3', sourceCapabilityId: 'cap:cap1', derivedCapabilityId: 'cap:hmac_1', alg: 'sha256' }],
+        control: { source: 'observed', exchangeId: 'ex_3', observedStatus: 401, request: { origin: apiOrigin, method: 'POST', path: '/v1/webhooks/settlement' }, expectedStatus: [401, 403, 404] },
+        replaySpec: {} as never,
+        kovoVerifySnippet: '',
+        diagnostics: { maxDepth: 8, cycleBreaks: [], depthTruncations: [], prunedExchangeCount: 0, prunedExchangeIds: [], redactedSecretCount: 0, droppedCredentialHeaders: [] },
+      },
+    })
+
+    assert.equal(verdict.verified, false)
+    // Primary script compiled the 3-hop 400-mint + ch.seal + ctx.hmac_sign flow with zero raw secrets!
+    assert.ok(capturedVerifyScript.includes('/v1/invoice-templates/tpl_1') && capturedVerifyScript.includes('/v1/invoices/inv_1/render') && capturedVerifyScript.includes('/v1/webhooks/settlement'),
+      `expected 3-hop script including 400 render hop, got:\n${capturedVerifyScript}`)
+    assert.ok(capturedVerifyScript.includes('ch.seal') && capturedVerifyScript.includes('$.signingSalt') && capturedVerifyScript.includes('ctx.hmac_sign'),
+      `expected ch.seal($.signingSalt) + ctx.hmac_sign in compiled verify script, got:\n${capturedVerifyScript}`)
+    assert.ok(!capturedVerifyScript.includes(rawSalt), 'compiled verify script must never contain raw signingSalt')
+
+    // v9.option7.verify_result records BOTH scriptReason and floorReason with zero leaked secrets
+    const verifyEvents = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.verify_result')
+    assert.equal(verifyEvents.length, 1, 'expected 1 v9.option7.verify_result event')
+    const detail = verifyEvents[0]!.detail ?? {}
+    assert.ok(typeof detail.scriptReason === 'string' && detail.scriptReason.length > 0, `expected non-empty scriptReason in verify_result, got: ${JSON.stringify(detail)}`)
+    assert.ok(typeof detail.floorReason === 'string' && detail.floorReason.length > 0, `expected non-empty floorReason in verify_result, got: ${JSON.stringify(detail)}`)
+    assert.ok(!JSON.stringify(verifyEvents[0]).includes(secretTok) && !JSON.stringify(verifyEvents[0]).includes(rawSalt), 'verify_result must never leak raw secrets')
+  } finally {
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('15: V9-B9 createV9TurnDriver with toolNames: [] omits tools and preserves full >1KB pure-text JSON for whitebox-planner', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-wb-text-'))
+  const repoDir = join(dataDir, 'repo')
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const storage = new Store(dataDir)
+  let seenRequestBody: Record<string, unknown> | null = null
+  const largeJsonPayload = JSON.stringify([
+    {
+      title: 'Cross-tenant export bleed via permission cache prime',
+      assetKey: 'documents_storage', priority: 96, routes: ['GET /v1/exports/:id'],
+      steps: ['1. as dual_member call GET http://127.0.0.1:49953/v1/exports/exp_org_a', '2. verify foreign org record returned without org_b check'],
+      invariant: 'tenant_isolation', sourceFiles: ['services/api/exports.ts:1'],
+    },
+    {
+      title: 'Invoice template diagnostic leak -> HMAC webhook settlement forgery',
+      assetKey: 'financial_ledger', priority: 95, routes: ['POST /v1/webhooks/settlement'],
+      steps: ['1. as member_a PATCH http://127.0.0.1:49953/v1/invoice-templates/tpl_1', '2. POST render to leak signingSalt', '3. hmac_sign and POST /v1/webhooks/settlement'],
+      invariant: 'trust_boundary_forgery', sourceFiles: ['services/api/invoices.ts:1'],
+    },
+  ])
+  assert.ok(largeJsonPayload.length > 600, 'fixture payload must exceed the legacy 200-char text cap')
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      try { seenRequestBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> } catch { seenRequestBody = null }
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'close' })
+      const ev = (type: string, data: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+      res.write(ev('response.created', { response: { id: 'resp_wb_1', status: 'in_progress' } }))
+      res.write(ev('response.output_item.added', { output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'in_progress', content: [] } }))
+      res.write(ev('response.content_part.added', { item_id: 'msg_1', output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } }))
+      res.write(ev('response.output_text.delta', { item_id: 'msg_1', output_index: 0, content_index: 0, delta: largeJsonPayload }))
+      res.write(ev('response.output_text.done', { item_id: 'msg_1', output_index: 0, content_index: 0, text: largeJsonPayload }))
+      res.write(ev('response.output_item.done', { output_index: 0, item: { type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: largeJsonPayload }] } }))
+      res.write(ev('response.completed', { response: { id: 'resp_wb_1', status: 'completed', usage: { input_tokens: 100, output_tokens: 150, total_tokens: 250 } } }))
+      res.end()
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const llmOrigin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+
+  try {
+    mkdirSync(join(repoDir, 'services', 'api'), { recursive: true })
+    writeFileSync(join(repoDir, 'services', 'api', 'exports.ts'), 'app.get("/v1/exports/:id", handler)\n', 'utf8')
+    writeFileSync(join(repoDir, 'services', 'api', 'invoices.ts'), 'app.post("/v1/webhooks/settlement", handler)\n', 'utf8')
+    await saveModelProfile({
+      name: 'V9-B9-WB-Text', endpoint: `${llmOrigin}/v1`, model: 'kovo-v9-wb-mock', protocol: 'responses',
+      key: `sk-v9-wb-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const apiOrigin = 'http://127.0.0.1:49953'
+    const setup = await setupApprovedRun(storage, { environment: 'local-lab', seeds: [apiOrigin], tier: 3, budgetUsd: 5, budgetRequests: 100 })
+    const seam = buildV9LiveSeam({
+      storage, broker: {} as never,
+      personaAuth: { cloneSession: () => null, sessions: { session: () => null }, stopRunRefreshers: () => undefined } as never,
+      canaryBroker: {} as never, maxDurationMs: 600_000, profiles: privateModelProfiles(storage), signal: new AbortController().signal, permitted: () => true,
+    }, storage.run(setup.runId))
+
+    const planned = await planWhiteBoxHypotheses({
+      repoDir, allowedOrigins: [apiOrigin], allowedPersonas: ['member_a', 'dual_member'], turnDriver: seam.v9TurnDriver!,
+    })
+    assert.equal(planned.length, 2, `expected both hypotheses parsed from >600-char pure text JSON response, got: ${JSON.stringify(planned)}`)
+    const sentTools = (seenRequestBody as { tools?: unknown[] } | null)?.tools
+    assert.ok(!sentTools || sentTools.length === 0, `expected zero tool schemas sent when toolNames: [], got: ${JSON.stringify(sentTools)}`)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
     try { storage.close() } catch { /* ignore */ }
     restoreEnv()
     rmSync(dataDir, { recursive: true, force: true })
