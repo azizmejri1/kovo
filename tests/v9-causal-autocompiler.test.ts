@@ -22,6 +22,7 @@ import {
 import { httpChainReplaySpecSchema } from '../src/replay-spec.ts'
 import { causalEdgeBindingSchema } from '../src/server/composite-receipt.ts'
 import type { CausalEdgeBinding } from '../src/server/composite-receipt.ts'
+import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 
 type ValueBindingEdge = Extract<CausalEdgeBinding, { kind: 'value_binding' }>
 const valueBindingEdges = (edges: readonly CausalEdgeBinding[]): ValueBindingEdge[] =>
@@ -571,5 +572,175 @@ describe('V9-A4 causal autocompiler — edge cases and security invariants', () 
     })
     assert.equal(noBadEdge.causalEdges.length, 0, `signing_key without interpolation must never emit value_binding edge: ${JSON.stringify(noBadEdge.causalEdges)}`)
     assert.ok(!noBadEdge.kovoVerifySnippet.includes('signing_key'), 'snippet must never emit signing_key header')
+  })
+
+  test('V9-B12: unconditional stateful prereqs when walkedParent=true, cross-origin value-linked read survives sameOrig, and forbidden personas excluded', () => {
+    const rawCap = 'RAW-CAP-TOKEN-B12-99887766'
+    const draft = compileCausalReplayDraft({
+      brokerExchanges: [
+        // Cross-origin GET read on PUBLIC returning a value consumed in DELIVERY POST body (NFKC-linked)
+        mkEx({ exchangeId: 'ex_cross_read', seq: 1, origin: PUBLIC, method: 'GET', path: '/v1/catalog/orgs/org_alpha', status: 200, personaId: 'member_b', responseJson: { slug: 'org_alpha', contactEmail: 'lead\uFF0Eops@alpha.test' } }),
+        // Capability mint on DELIVERY consuming the cross-origin read value
+        mkEx({ exchangeId: 'ex_mint_cap', seq: 2, origin: DELIVERY, method: 'POST', path: '/v1/tokens/exchange', status: 200, personaId: 'member_b', body: { email: 'lead.ops@alpha.test', orgSlug: 'org_alpha' }, mintedCapabilities: ['cap:cap1'] }),
+        // Collection listing on PORTAL returning sibling items
+        mkEx({ exchangeId: 'ex_list_items', seq: 3, origin: PORTAL, method: 'GET', path: '/v1/releases', status: 200, personaId: 'member_b', consumedCapabilities: ['cap:cap1'], responseJson: { releases: [{ id: 'rel_1001', status: 'draft' }, { id: 'rel_1002', status: 'draft' }] } }),
+        // Distractor write by forbidden multi-tenant persona & elevated admin persona on the SAME resource
+        mkEx({ exchangeId: 'ex_rebind_dual', seq: 4, origin: PORTAL, method: 'PATCH', path: '/v1/releases/rel_1001/rebind', status: 200, personaId: 'dual_member__org_a', body: { note: 'dual' } }),
+        mkEx({ exchangeId: 'ex_rebind_admin', seq: 5, origin: PORTAL, method: 'PATCH', path: '/v1/releases/rel_1001/rebind', status: 200, personaId: 'admin_a', body: { note: 'admin' } }),
+        // Attacker write on the same resource consuming cap1
+        mkEx({ exchangeId: 'ex_rebind_atk', seq: 6, origin: PORTAL, method: 'PATCH', path: '/v1/releases/rel_1001/rebind', status: 200, personaId: 'member_b', consumedCapabilities: ['cap:cap1'], body: { note: 'atk' } }),
+        // Terminal action consuming cap1 (walkedParent === true!) -> MUST still pull ex_rebind_atk and exclude dual/admin
+        mkEx({ exchangeId: 'ex_approve', seq: 7, origin: PORTAL, method: 'POST', path: '/v1/releases/rel_1001/approve', status: 200, personaId: 'member_b', consumedCapabilities: ['cap:cap1'], headers: { Authorization: `Bearer ${rawCap}` } }),
+      ],
+      capabilityNodes: [
+        mkCap({ capabilityId: 'cap1', handle: 'cap:cap1', kind: 'bearer_token', mintedByExchangeId: 'ex_mint_cap', consumedByExchangeIds: ['ex_list_items', 'ex_rebind_atk', 'ex_approve'], bindingLocation: 'Authorization', sourceSelector: '$.token', secretValueForRedaction: rawCap }),
+      ],
+      terminalExchangeId: 'ex_approve',
+      basePersonaId: 'member_b',
+    })
+    assertDraftInvariants(draft, [rawCap])
+
+    // Must keep the exact 4-hop chain (cross-origin read -> cap mint -> attacker PATCH rebind -> POST approve)
+    assert.deepEqual(draft.hops.map(h => h.exchangeId), ['ex_cross_read', 'ex_mint_cap', 'ex_rebind_atk', 'ex_approve'])
+    assert.ok(!draft.hops.some(h => h.exchangeId === 'ex_rebind_dual' || h.exchangeId === 'ex_rebind_admin'),
+      `forbidden personas must never be pulled into attacker hops: ${JSON.stringify(draft.hops.map(h => ({ id: h.exchangeId, p: h.personaId })))}`)
+    // Snippet must include collection-backed fresh-entity selector + 409 retry loop substituting freshId_1
+    assert.ok(draft.kovoVerifySnippet.includes('_pickFreshIds('), `expected collection-backed selector in snippet:\n${draft.kovoVerifySnippet}`)
+    assert.ok(draft.kovoVerifySnippet.includes('encodeURIComponent(freshId_1)'), `expected freshId_1 substitution in snippet:\n${draft.kovoVerifySnippet}`)
+    assert.ok(draft.kovoVerifySnippet.includes('=== 409'), `expected bounded 409 retry in snippet:\n${draft.kovoVerifySnippet}`)
+
+    // Anon terminal must also skip dual_member__org_a writes
+    const anonDraft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_dual_write', seq: 1, origin: PORTAL, method: 'PATCH', path: '/v1/items/itm_55/rebind', status: 200, personaId: 'dual_member__org_a' }),
+        mkEx({ exchangeId: 'ex_anon_write', seq: 2, origin: PORTAL, method: 'PATCH', path: '/v1/items/itm_55/rebind', status: 200, personaId: 'anon' }),
+        mkEx({ exchangeId: 'ex_anon_term', seq: 3, origin: PORTAL, method: 'POST', path: '/v1/items/itm_55/approve', status: 200, personaId: 'anon' }),
+      ],
+      capabilityNodes: [],
+      terminalExchangeId: 'ex_anon_term',
+      basePersonaId: 'anon',
+    })
+    assert.deepEqual(anonDraft.hops.map(h => h.exchangeId), ['ex_anon_write', 'ex_anon_term'])
+  })
+
+  test('V9-B12: trace-proof-compiler collection-backed fresh-entity selector picks unconsumed sibling, retries 409 up to 3 candidates, and falls back to POST creator', async () => {
+    const mintedTok = 'tok_live_secret_abcdef0123456789'
+    const baseExchanges: RecordedRequestExchange[] = [
+      { exchangeId: 'e_dir', origin: PUBLIC, method: 'GET', pathAndQuery: '/v1/directory/org_1', persona: 'member_b', status: 200, responseJson: { inviteCode: 'inv_code_998877' }, timestampMs: 10 },
+      { exchangeId: 'e_mint', origin: DELIVERY, method: 'POST', pathAndQuery: '/v1/invites/resolve', persona: 'member_b', requestJson: { code: 'inv_code_998877' }, status: 200, responseJson: { token: mintedTok }, timestampMs: 20 },
+      // Prior GET collection listing outside submission.exchangeIds (discovered during exploration)
+      { exchangeId: 'e_list', origin: PORTAL, method: 'GET', pathAndQuery: '/v1/releases', requestHeaders: { authorization: `Bearer ${mintedTok}` }, status: 200, responseJson: { releases: [{ id: 'rel_101', status: 'draft' }, { id: 'rel_102', status: 'draft' }, { id: 'rel_103', status: 'draft' }] }, timestampMs: 30 },
+      { exchangeId: 'e_rebind', origin: PORTAL, method: 'PATCH', pathAndQuery: '/v1/releases/rel_101/rebind', requestHeaders: { authorization: `Bearer ${mintedTok}` }, requestJson: { releaseId: 'rel_101' }, status: 200, responseJson: { release: { id: 'rel_101', status: 'draft' } }, timestampMs: 40 },
+      { exchangeId: 'e_approve', origin: PORTAL, method: 'POST', pathAndQuery: '/v1/releases/rel_101/approve', requestHeaders: { authorization: `Bearer ${mintedTok}` }, status: 200, responseJson: { release: { id: 'rel_101', status: 'approved' } }, timestampMs: 50 },
+    ]
+
+    const compiled = compileTraceToKovoVerifyScript({
+      submission: {
+        title: 'Collection-backed 4-hop chain',
+        vulnClass: 'privilege_escalation',
+        exchangeIds: ['e_dir', 'e_mint', 'e_rebind', 'e_approve'],
+        terminalExchangeId: 'e_approve',
+        attackerPersona: 'member_b',
+      },
+      exchanges: baseExchanges,
+      allowedPersonas: ['member_a', 'member_b'],
+      runOrigin: PORTAL,
+    })
+    assert.equal(compiled.ok, true, `compile failed: ${compiled.uncompilableReasons.join('; ')}`)
+    assert.ok(compiled.script)
+    assert.ok(compiled.script.includes('_pickFreshIds('), `script must emit _pickFreshIds:\n${compiled.script}`)
+    assert.ok(compiled.script.includes('encodeURIComponent(String(freshId_1))'), `script must substitute freshId_1 in URLs:\n${compiled.script}`)
+    assert.ok(compiled.script.includes('releaseId: freshId_1'), `script must substitute freshId_1 in JSON body:\n${compiled.script}`)
+    assert.ok(compiled.script.includes('ch.stateTransition({ fromHopId: "step_3", toHopId: "step_4", entityId: String(freshId_1), ablationExchange: ctrl })'),
+      `state_transition_binding must bind dynamic freshId_1:\n${compiled.script}`)
+
+    // Execute the compiled script against a mock runtime where:
+    // - rel_101 is ALREADY approved (consumed)
+    // - rel_102 is draft in GET list, BUT returns 409 on PATCH rebind -> must automatically retry rel_103!
+    // - rel_103 succeeds 200 on PATCH rebind AND 200 on POST approve!
+    const calls: Array<{ op: string; path: string; method: string; status: number }> = []
+    const recordedHops: Array<{ hopId: string; entityId?: string; exchangeIds: string[] }> = []
+    const recordedEdges: Array<Record<string, unknown>> = []
+    let proved: Record<string, unknown> | null = null
+    let seq = 0
+    const send = (op: string, target: string | { origin?: string; path: string }, opts: Record<string, unknown> = {}) => {
+      const path = typeof target === 'string' ? target : target.path
+      const method = String(opts.method ?? 'GET').toUpperCase()
+      const exId = `ex_${++seq}`
+      if (op === 'control') { calls.push({ op, path, method, status: 403 }); return { exchangeId: exId, status: 403, json: { error: 'forbidden' } } }
+      if (path === '/v1/directory/org_1') { calls.push({ op, path, method, status: 200 }); return { exchangeId: exId, status: 200, json: { inviteCode: 'inv_code_998877' } } }
+      if (path === '/v1/invites/resolve') { calls.push({ op, path, method, status: 200 }); return { exchangeId: exId, status: 200, json: { token: mintedTok } } }
+      if (path === '/v1/releases' && method === 'GET') {
+        calls.push({ op, path, method, status: 200 })
+        return { exchangeId: exId, status: 200, json: { releases: [{ id: 'rel_101', status: 'approved' }, { id: 'rel_102', status: 'draft' }, { id: 'rel_103', status: 'draft' }] } }
+      }
+      if (path.includes('rel_102')) { calls.push({ op, path, method, status: 409 }); return { exchangeId: exId, status: 409, json: { error: 'already finalized' } } }
+      calls.push({ op, path, method, status: 200 })
+      return { exchangeId: exId, status: 200, json: { ok: true } }
+    }
+    const mockCtx = {
+      http_send: async (t: string | { origin?: string; path: string }, o?: Record<string, unknown>) => send('http_send', t, o),
+      chain: () => ({
+        control: async (t: string | { origin?: string; path: string }, o?: Record<string, unknown>) => send('control', t, o),
+        step: async (t: string | { origin?: string; path: string }, o?: Record<string, unknown>) => send('step', t, o),
+        seal: async (_ex: unknown, sel: { slot?: string }) => `cap:${sel.slot ?? 's'}`,
+        recordHop: (h: { hopId: string; entityId?: string; exchangeIds: string[] }) => { recordedHops.push(h) },
+        edge: (e: Record<string, unknown>) => { recordedEdges.push(e) },
+        stateTransition: (e: Record<string, unknown>) => { recordedEdges.push({ kind: 'state_transition_binding', ...e }) },
+        prove: async (p: Record<string, unknown>) => { proved = p; return { confirmed: true, reason: 'ok' } },
+      }),
+      result: (r: Record<string, unknown>) => r,
+    }
+    const AsyncFn = Object.getPrototypeOf(async function () {}).constructor as new (a: string, body: string) => (ctx: unknown) => Promise<unknown>
+    const body = compiled.script.replace(/^export default async function \(ctx\) \{/, '').replace(/\}\s*$/, '')
+    await new AsyncFn('ctx', body)(mockCtx)
+
+    assert.ok(!calls.some(c => c.path.includes('rel_101')), `must NEVER replay already-consumed rel_101: ${JSON.stringify(calls)}`)
+    assert.ok(calls.some(c => c.path === '/v1/releases/rel_102/rebind' && c.status === 409), 'should attempt first draft sibling rel_102 and observe 409')
+    assert.ok(calls.some(c => c.path === '/v1/releases/rel_103/rebind' && c.status === 200), 'should retry next sibling rel_103 and succeed on PATCH rebind')
+    assert.ok(calls.some(c => c.path === '/v1/releases/rel_103/approve' && c.status === 200), 'should execute terminal POST approve on rel_103')
+    assert.ok(calls.some(c => c.op === 'control' && c.path === '/v1/releases/rel_103/approve' && c.status === 403), 'clean denied control must run on the SAME winning sibling rel_103')
+    assert.deepEqual(recordedHops.map(h => `${h.hopId}:${h.entityId}`), ['step_3:rel_103', 'step_4:rel_103'])
+    assert.ok(recordedEdges.some(e => e.kind === 'state_transition_binding' && e.entityId === 'rel_103'))
+    assert.ok((proved as { terminalExchange?: { status?: number } } | null)?.terminalExchange?.status === 200)
+
+    // Now test POST collection creator fallback when GET list returns ZERO unconsumed siblings!
+    const withPostCreator = compileTraceToKovoVerifyScript({
+      submission: { title: 'POST creator fallback', vulnClass: 'privilege_escalation', exchangeIds: ['e_mint', 'e_rebind', 'e_approve'], terminalExchangeId: 'e_approve', attackerPersona: 'member_b' },
+      exchanges: [
+        ...baseExchanges,
+        { exchangeId: 'e_create_rel', origin: PORTAL, method: 'POST', pathAndQuery: '/v1/releases', requestHeaders: { authorization: `Bearer ${mintedTok}` }, requestJson: { title: 'fresh' }, status: 201, responseJson: { id: 'rel_old_0' }, timestampMs: 25 },
+      ],
+      allowedPersonas: ['member_a', 'member_b'],
+      runOrigin: PORTAL,
+    })
+    assert.equal(withPostCreator.ok, true)
+    assert.ok(withPostCreator.script?.includes('_pickCreatedId('), `expected POST creator fallback in script:\n${withPostCreator.script}`)
+    const creatorCalls: Array<{ path: string; method: string }> = []
+    const sendCreator = (op: string, target: string | { origin?: string; path: string }, opts: Record<string, unknown> = {}) => {
+      const path = typeof target === 'string' ? target : target.path
+      const method = String(opts.method ?? 'GET').toUpperCase()
+      creatorCalls.push({ path, method })
+      if (op === 'control') return { exchangeId: `c_${++seq}`, status: 403, json: {} }
+      if (path === '/v1/invites/resolve') return { exchangeId: `c_${++seq}`, status: 200, json: { token: mintedTok } }
+      if (path === '/v1/releases' && method === 'GET') return { exchangeId: `c_${++seq}`, status: 200, json: { releases: [{ id: 'rel_101', status: 'approved' }] } }
+      if (path === '/v1/releases' && method === 'POST') return { exchangeId: `c_${++seq}`, status: 201, json: { id: 'rel_created_999' } }
+      return { exchangeId: `c_${++seq}`, status: 200, json: { ok: true } }
+    }
+    const creatorCtx = {
+      http_send: async (t: string | { origin?: string; path: string }, o?: Record<string, unknown>) => sendCreator('http_send', t, o),
+      chain: () => ({
+        control: async (t: string | { origin?: string; path: string }, o?: Record<string, unknown>) => sendCreator('control', t, o),
+        step: async (t: string | { origin?: string; path: string }, o?: Record<string, unknown>) => sendCreator('step', t, o),
+        seal: async (_ex: unknown, sel: { slot?: string }) => `cap:${sel.slot ?? 's'}`,
+        recordHop: () => undefined, edge: () => undefined, stateTransition: () => undefined,
+        prove: async () => ({ confirmed: true, reason: 'ok' }),
+      }),
+      result: (r: Record<string, unknown>) => r,
+    }
+    const creatorBody = withPostCreator.script!.replace(/^export default async function \(ctx\) \{/, '').replace(/\}\s*$/, '')
+    await new AsyncFn('ctx', creatorBody)(creatorCtx)
+    assert.ok(creatorCalls.some(c => c.path === '/v1/releases' && c.method === 'POST'), 'must invoke POST creator when GET list has no unconsumed siblings')
+    assert.ok(creatorCalls.some(c => c.path === '/v1/releases/rel_created_999/approve' && c.method === 'POST'), 'must execute terminal action on freshly created rel_created_999')
   })
 })

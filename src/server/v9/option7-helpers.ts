@@ -8,9 +8,27 @@
  * zero raw `fetch()`, zero dynamic `RegExp`, zero prose regexes.
  */
 
-import { hasDuplicateJsonKey, inferEconomicEquationFromJson, type ValidEconomicEquation } from '../trace-proof-compiler.ts'
+import {
+  extractEntityCollectionTargets,
+  findCollectionArrayMatch,
+  hasDuplicateJsonKey,
+  inferEconomicEquationFromJson,
+  NON_TERMINAL_ENTITY_STATUSES,
+  TERMINAL_ENTITY_STATUSES,
+  type CollectionArrayMatch,
+  type ValidEconomicEquation,
+} from '../trace-proof-compiler.ts'
 
-export { hasDuplicateJsonKey, inferEconomicEquationFromJson, type ValidEconomicEquation }
+export {
+  extractEntityCollectionTargets,
+  findCollectionArrayMatch,
+  hasDuplicateJsonKey,
+  inferEconomicEquationFromJson,
+  NON_TERMINAL_ENTITY_STATUSES,
+  TERMINAL_ENTITY_STATUSES,
+  type CollectionArrayMatch,
+  type ValidEconomicEquation,
+}
 
 export type MintedCapabilityKind = 'session' | 'scoped_token' | 'api_key' | 'signing_key'
 
@@ -566,11 +584,22 @@ export function matchHostExchangeIds(
   vulnClass?: string,
 ): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string } {
   const used = new Set<string>()
-  const pick = (origin: string, method: string, path: string, status?: number, maxIdx = recorded.length - 1): string | undefined => {
+  const pick = (origin: string, method: string, path: string, status?: number, maxIdx = recorded.length - 1, preferredPersona?: string): string | undefined => {
     const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0]
+    const pref = (preferredPersona ?? '').trim().toLowerCase()
+    const matches = (ex: DerivedScriptRecordedExchange): boolean =>
+      !used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && ex.pathAndQuery.split('?')[0] === p && (status === undefined || ex.status === status)
+    if (pref && pref !== 'anon' && pref !== 'anonymous') {
+      for (let i = Math.min(maxIdx, recorded.length - 1); i >= 0; i -= 1) {
+        const ex = recorded[i]!
+        if (matches(ex) && (!ex.persona || sameAccountOrAnon(ex.persona, pref))) {
+          used.add(ex.exchangeId); return ex.exchangeId
+        }
+      }
+    }
     for (let i = Math.min(maxIdx, recorded.length - 1); i >= 0; i -= 1) {
       const ex = recorded[i]!
-      if (!used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && ex.pathAndQuery.split('?')[0] === p && (status === undefined || ex.status === status)) {
+      if (matches(ex)) {
         used.add(ex.exchangeId); return ex.exchangeId
       }
     }
@@ -613,7 +642,7 @@ export function matchHostExchangeIds(
     const hop = draft.hops[i]!
     const id = i === draft.hops.length - 1 && terminalExchangeId && hop.method.toUpperCase() === termEx?.method.toUpperCase()
       ? terminalExchangeId
-      : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1)
+      : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1, hop.personaId)
     if (id && id !== readbackExchangeId && !matchedHops.includes(id)) matchedHops.push(id)
   }
   if (terminalExchangeId && !matchedHops.includes(terminalExchangeId)) matchedHops.push(terminalExchangeId)

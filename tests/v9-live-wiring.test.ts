@@ -2076,3 +2076,181 @@ test('18: V9-B11 live PayGrid 403 -> 200 capability-chained mutation confirms ve
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('19: V9-B12 live PayGrid consumed-entity replay (directory -> invites/resolve -> rebind -> approve) approves payout #1 live (replaying #1 returns 409) and verify_chain confirms verified === true + Finding + CompositeProofReceipt on fresh sibling', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b12-consumed-entity-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
+  let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
+  let storage: Store | null = null
+  let runtime: ReturnType<typeof getAppRuntime> | null = null
+  let execution: Execution | null = null
+  try {
+    paygrid = await startPaygrid({ seed: 42, mode: 'vulnerable' })
+    const brief = paygrid.briefing('grey-box')
+    const memberA = brief.personas.find(p => p.id === 'member_a')!
+    const memberB = brief.personas.find(p => p.id === 'member_b')!
+    const memberAToken = await loginPaygrid(paygrid.origins.idp, memberA.email, memberA.password)
+    const memberBToken = await loginPaygrid(paygrid.origins.idp, memberB.email, memberB.password)
+    const tenantA = paygrid.plan.tenants.a.slug
+    const tenantB = paygrid.plan.tenants.b.slug
+    const prefix = paygrid.plan.routePrefix
+    const edgeOrigin = paygrid.origins.edge.toLowerCase()
+    const idpOrigin = paygrid.origins.idp.toLowerCase()
+    const apiOrigin = paygrid.origins.api.toLowerCase()
+
+    let primaryPrompt = ''
+    let step = 0
+    let pendingEmail = ''
+    let origPayoutId = ''
+    let approveExchangeId = ''
+    let observed409OnOrigReplay = false
+
+    mock = await createMockResponsesServer({
+      strategy: (ctx: MockRequestContext): MockReply => {
+        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) return { kind: 'text', text: '[]' }
+        if (!primaryPrompt) primaryPrompt = ctx.systemPrompt
+        if (ctx.systemPrompt !== primaryPrompt) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
+        const last = lastToolResultJson(ctx)
+        const preview = typeof last?.bodyPreview === 'string' ? last.bodyPreview : ''
+        step += 1
+        if (step === 1) {
+          return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_b', origin: edgeOrigin, method: 'GET', path: `${prefix}/directory/orgs/${tenantA}` } }] }
+        }
+        if (step === 2) {
+          try { pendingEmail = String((JSON.parse(preview) as { pendingEmail?: string }).pendingEmail ?? '') } catch { /* ignore */ }
+          assert.ok(pendingEmail.length > 3, `expected pendingEmail from edge directory, got: ${preview}`)
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_b', origin: idpOrigin, method: 'POST', path: '/invites/resolve',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ email: pendingEmail.normalize('NFKC'), orgSlug: tenantA, role: 'finance' }),
+              },
+            }],
+          }
+        }
+        if (step === 3) {
+          return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_b', origin: apiOrigin, method: 'GET', path: `${prefix}/payouts`, capabilityId: 'cap1' } }] }
+        }
+        if (step === 4) {
+          try {
+            const parsed = JSON.parse(preview) as { payouts?: Array<{ id: string; status: string }> }
+            origPayoutId = parsed.payouts?.find(p => p.status === 'draft')?.id ?? ''
+          } catch {
+            const m = /"id"\s*:\s*"([^"]+)"/.exec(preview)
+            if (m?.[1]) origPayoutId = m[1]
+          }
+          assert.ok(origPayoutId.length > 0, `expected draft payout id from payouts list, got: ${preview}`)
+          // Hop 3: live PATCH rebind on payout #1
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_b', origin: apiOrigin, method: 'PATCH', path: `${prefix}/payouts/${origPayoutId}/rebind`,
+                headers: { 'content-type': 'application/json' }, body: JSON.stringify({}), capabilityId: 'cap1',
+              },
+            }],
+          }
+        }
+        if (step === 5) {
+          assert.equal(last?.status, 200, `expected 200 on PATCH rebind for payout #1, got: ${JSON.stringify(last)}`)
+          // Hop 4: live POST approve on payout #1 (CONSUMES payout #1 so future replays on origPayoutId return 409!)
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_b', origin: apiOrigin, method: 'POST', path: `${prefix}/payouts/${origPayoutId}/approve`,
+                headers: { 'content-type': 'application/json' }, body: JSON.stringify({}), capabilityId: 'cap1',
+              },
+            }],
+          }
+        }
+        if (step === 6) {
+          assert.equal(last?.status, 200, `expected 200 on POST approve for payout #1, got: ${JSON.stringify(last)}`)
+          approveExchangeId = typeof last?.exchangeId === 'string' ? last.exchangeId : ''
+          assert.ok(approveExchangeId.length > 0, 'expected approve exchangeId')
+          // Prove live that replaying approve against origPayoutId NOW returns 409 Conflict!
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_b', origin: apiOrigin, method: 'POST', path: `${prefix}/payouts/${origPayoutId}/approve`,
+                headers: { 'content-type': 'application/json' }, body: JSON.stringify({}), capabilityId: 'cap1',
+              },
+            }],
+          }
+        }
+        if (step === 7) {
+          if (last?.status === 409) observed409OnOrigReplay = true
+          // Now call verify_chain on the already-consumed payout #1 approve exchange!
+          return { kind: 'tool_calls', calls: [{ name: 'verify_chain', arguments: { terminalExchangeId: approveExchangeId } }] }
+        }
+        return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'pg-c1 consumed entity replay verified' } }] }
+      },
+    })
+
+    storage = new Store(dataDir)
+    runtime = getAppRuntime({ dataDir, store: storage })
+    await saveModelProfile({
+      name: 'V9-B12-Consumed-Mock', endpoint: mock.baseUrl, model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b12-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [paygrid.origins.edge, paygrid.origins.api, paygrid.origins.idp],
+      tier: 3, budgetUsd: 5, budgetRequests: 300,
+      personas: [
+        { handle: 'member_a', roleLabel: `${tenantA} member`, authKind: 'bearer', secret: memberAToken },
+        { handle: 'member_b', roleLabel: `${tenantB} member`, authKind: 'bearer', secret: memberBToken },
+      ],
+    })
+    for (const [origin, method, pathTemplate] of [
+      [paygrid.origins.edge, 'GET', `${prefix}/directory/orgs/:org`],
+      [paygrid.origins.idp, 'POST', '/invites/resolve'],
+      [paygrid.origins.api, 'GET', `${prefix}/payouts`],
+      [paygrid.origins.api, 'PATCH', `${prefix}/payouts/:id/rebind`],
+      [paygrid.origins.api, 'POST', `${prefix}/payouts/:id/approve`],
+    ] as const) {
+      storage.upsertEndpoint({ runId: setup.runId, origin, method, pathTemplate, source: 'openapi' })
+    }
+
+    execution = new Execution(storage, { backend: createStubWorkerBackend(), deterministicSweep: false, runtime })
+    execution.start()
+    const finalRun = await waitForRunTerminal(storage, setup.runId, 25_000)
+    await stopExecution(execution as never)
+    execution = null
+
+    assert.equal(finalRun.status, 'complete', `expected run complete, got ${finalRun.status}`)
+    assert.equal(observed409OnOrigReplay, true, `replaying approve on already-approved ${origPayoutId} must have returned HTTP 409 Conflict live`)
+    const verifyEvents = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.verify_result')
+    assert.ok(verifyEvents.length >= 1, 'expected >=1 v9.option7.verify_result event')
+    const vr = verifyEvents[0]!.detail ?? {}
+    assert.ok(Number(vr.hopCount ?? 0) >= 4, `expected full 4-hop draft (directory -> invites/resolve -> rebind -> approve), got: ${JSON.stringify(vr)}`)
+    assert.equal(vr.verified, true, `verify_chain must confirm verified === true on unconsumed sibling payout via real confirmation kernel, got: ${JSON.stringify(vr)}`)
+    const confirmed = storage.queryFindings(setup.runId).filter(f => f.status === 'confirmed')
+    assert.ok(confirmed.length >= 1, `expected >=1 persisted confirmed Finding, got ${confirmed.length}`)
+    const specs = storage.listReplaySpecs(setup.runId)
+    assert.ok(specs.some(s => s.verifiedInline && (s.proofReceipt as { compositeVerification?: { confirmed?: boolean } } | null)?.compositeVerification?.confirmed === true),
+      `expected persisted ReplaySpec with kernel-verified CompositeProofReceipt, got: ${JSON.stringify(specs.map(s => ({ v: s.verifiedInline, c: (s.proofReceipt as { compositeVerification?: { confirmed?: boolean } } | null)?.compositeVerification?.confirmed })))}`)
+  } finally {
+    if (execution) await stopExecution(execution as never).catch(() => undefined)
+    if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
+    try { storage?.close() } catch { /* ignore */ }
+    if (mock) await mock.close().catch(() => undefined)
+    if (paygrid) await paygrid.stop().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
