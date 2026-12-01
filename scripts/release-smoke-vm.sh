@@ -1,0 +1,766 @@
+#!/usr/bin/env bash
+# release-smoke-vm.sh — clean-room KVM/QEMU release smoke test for published Kovo images.
+#
+# Boots an ephemeral Ubuntu 24.04 (noble) cloud VM, installs Docker via a secret-free cloud-init
+# seed, pulls the released `ghcr.io/<owner>/kovo:<version>` + `ghcr.io/<owner>/kovo-worker:<version>`
+# images, starts the Kovo server container (host docker.sock mounted so it spawns sibling worker
+# containers), checks `GET /health` + `GET /`, seeds the OpenRouter DeepSeek V4.1 Flash model
+# profile, runs one bounded live defensive scan against `--target`, prints a structured scorecard,
+# and destroys the VM on every exit path.
+#
+# Security invariants:
+#   * The OpenRouter API key is NEVER printed, logged, placed on argv, or written into cloud-init.
+#     It is streamed over SSH stdin into a 0600 temp file inside the VM, then piped over
+#     `docker exec -i` stdin into the profile seeder and shredded.
+#   * `trap cleanup` kills QEMU (SIGTERM → SIGKILL) and removes the ephemeral workdir (overlay
+#     disk, seed ISO, ephemeral SSH keypair, serial log) on EXIT, INT, and TERM.
+#   * Only structured counters are printed from the VM — never raw HTTP bodies, CLI logs, or keys.
+#
+# Usage:
+#   bash scripts/release-smoke-vm.sh --version v0.0.3 [--target https://will.dyad.sh/]
+#        [--budget-usd 0.50] [--duration-min 5] [--image-owner kovo-sh] [--key-file <path>]
+#        [--dry-run] [--check-prereqs]
+#
+# Exit codes: 0 all smoke assertions passed (or --dry-run / --check-prereqs OK),
+#             1 smoke assertion failed / runtime error, 2 invalid arguments,
+#             3 missing prerequisites (--check-prereqs or a real run).
+
+set -euo pipefail
+umask 077
+
+readonly SCRIPT_NAME="release-smoke-vm"
+readonly SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+readonly MODEL_NAME="OpenRouter DeepSeek V4.1 Flash"
+readonly MODEL_ID="deepseek/deepseek-v4.1-flash-1017"
+readonly MODEL_ENDPOINT="https://openrouter.ai/api/v1"
+readonly MODEL_PROTOCOL="responses"
+readonly UBUNTU_IMAGE_NAME="ubuntu-24.04-minimal-cloudimg-amd64.img"
+readonly UBUNTU_IMAGE_BASE_URL="https://cloud-images.ubuntu.com/minimal/releases/noble/release"
+readonly VM_MEMORY_MB=6144
+readonly VM_CPUS=4
+readonly VM_DISK_SIZE="24G"
+readonly VM_USER="ubuntu"
+
+VERSION=""
+TARGET="https://will.dyad.sh/"
+BUDGET_USD="0.50"
+DURATION_MIN="5"
+BUDGET_REQUESTS="500"
+IMAGE_OWNER="kovo-sh"
+KEY_FILE=""
+DRY_RUN=0
+CHECK_PREREQS_ONLY=0
+
+CACHE_DIR="${KOVO_RELEASE_VM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kovo-release-vm}"
+KOVO_HOST_DATA_DIR="${KOVO_DATA_DIR:-$HOME/guardian-data}"
+LEGACY_KEY_FILE="$HOME/.config/guardian-fixtures/openrouter.key"
+
+WORKDIR=""
+QEMU_PID=""
+SSH_PORT=""
+CLEANED_UP=0
+
+log() { printf '[%s] %s\n' "$SCRIPT_NAME" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+usage_error() { log "ERROR: $*"; log "Run with --help for usage."; exit 2; }
+
+usage() {
+  cat <<'EOF'
+Usage: bash scripts/release-smoke-vm.sh --version <vX.Y.Z> [options]
+
+Clean-room KVM/QEMU smoke test for a published Kovo release (ephemeral Ubuntu 24.04 VM).
+
+Options:
+  --version <vX.Y.Z>     Release tag to smoke (required; strict semver with leading 'v')
+  --target <url>         Live scan target (default: https://will.dyad.sh/)
+  --budget-usd <n>       Max LLM spend for the bounded scan (default: 0.50)
+  --duration-min <n>     Max scan duration in minutes, 1-60 (default: 5)
+  --budget-requests <n>  Max brokered requests for the bounded scan (default: 500)
+  --image-owner <owner>  GHCR namespace owner (default: kovo-sh)
+  --key-file <path>      Owner-only (0600) OpenRouter key file. Default: auto-discover the enabled
+                         OpenRouter profile credential in $KOVO_DATA_DIR (~/guardian-data)/credentials/,
+                         else ~/.config/guardian-fixtures/openrouter.key. The value is never printed.
+  --dry-run              Validate args + prerequisites and print the redacted plan; no VM, no keys.
+  --check-prereqs        Check /dev/kvm, QEMU, SSH, and a seed-ISO builder; print install hints.
+  -h, --help             Show this help.
+EOF
+}
+
+# ---------------------------------------------------------------------------------------------
+# Argument parsing & validation
+# ---------------------------------------------------------------------------------------------
+
+need_value() {
+  local flag="$1" value="${2-}"
+  if [[ -z "$value" || "$value" == --* ]]; then
+    usage_error "$flag requires a value."
+  fi
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --version) need_value "$1" "${2-}"; VERSION="$2"; shift 2 ;;
+      --target) need_value "$1" "${2-}"; TARGET="$2"; shift 2 ;;
+      --budget-usd) need_value "$1" "${2-}"; BUDGET_USD="$2"; shift 2 ;;
+      --duration-min) need_value "$1" "${2-}"; DURATION_MIN="$2"; shift 2 ;;
+      --budget-requests) need_value "$1" "${2-}"; BUDGET_REQUESTS="$2"; shift 2 ;;
+      --image-owner) need_value "$1" "${2-}"; IMAGE_OWNER="$2"; shift 2 ;;
+      --key-file) need_value "$1" "${2-}"; KEY_FILE="$2"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      --check-prereqs) CHECK_PREREQS_ONLY=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_error "Unknown flag: $1" ;;
+    esac
+  done
+}
+
+validate_args() {
+  if [[ "$CHECK_PREREQS_ONLY" -eq 1 && -z "$VERSION" ]]; then
+    return 0
+  fi
+  [[ -n "$VERSION" ]] || usage_error "--version is required (e.g. --version v0.0.3)."
+  [[ "$VERSION" =~ $SEMVER_RE ]] \
+    || usage_error "Invalid --version '$VERSION'. Expected strict semver with leading 'v' (e.g. v0.8.0 or v0.8.0-rc.1)."
+  [[ "$TARGET" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] \
+    || usage_error "Invalid --target '$TARGET'. Expected an http(s) URL without query/fragment."
+  [[ "$BUDGET_USD" =~ ^[0-9]+(\.[0-9]{1,4})?$ ]] || usage_error "Invalid --budget-usd '$BUDGET_USD'."
+  awk -v b="$BUDGET_USD" 'BEGIN { exit !(b > 0 && b <= 5) }' \
+    || usage_error "--budget-usd must be > 0 and <= 5 for a release smoke."
+  [[ "$DURATION_MIN" =~ ^[0-9]+$ ]] && (( DURATION_MIN >= 1 && DURATION_MIN <= 60 )) \
+    || usage_error "--duration-min must be an integer between 1 and 60."
+  [[ "$BUDGET_REQUESTS" =~ ^[0-9]+$ ]] && (( BUDGET_REQUESTS >= 1 && BUDGET_REQUESTS <= 10000 )) \
+    || usage_error "--budget-requests must be an integer between 1 and 10000."
+  [[ "$IMAGE_OWNER" =~ ^[a-z0-9]([a-z0-9-]{0,38})$ ]] \
+    || usage_error "Invalid --image-owner '$IMAGE_OWNER' (lowercase GHCR namespace expected)."
+  if [[ -n "$KEY_FILE" && "$KEY_FILE" == *$'\n'* ]]; then
+    usage_error "Invalid --key-file path."
+  fi
+  KOVO_IMAGE="ghcr.io/${IMAGE_OWNER}/kovo:${VERSION}"
+  WORKER_IMAGE="ghcr.io/${IMAGE_OWNER}/kovo-worker:${VERSION}"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Prerequisites
+# ---------------------------------------------------------------------------------------------
+
+ISO_BUILDER=""
+MISSING_PKGS=()
+PREREQ_PROBLEMS=()
+
+detect_iso_builder() {
+  local tool
+  for tool in cloud-localds xorriso genisoimage mkisofs; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      ISO_BUILDER="$tool"
+      return 0
+    fi
+  done
+  ISO_BUILDER=""
+  return 1
+}
+
+add_missing_pkg() {
+  local pkg="$1" existing
+  for existing in "${MISSING_PKGS[@]:-}"; do
+    [[ "$existing" == "$pkg" ]] && return 0
+  done
+  MISSING_PKGS+=("$pkg")
+}
+
+# Prints a status line per prerequisite; returns 0 when every prerequisite is satisfied.
+check_prereqs() {
+  MISSING_PKGS=()
+  PREREQ_PROBLEMS=()
+  local ok=1
+
+  if [[ -e /dev/kvm ]]; then
+    if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+      printf '  [ok]      /dev/kvm (read/write)\n'
+    else
+      printf '  [MISSING] /dev/kvm exists but is not read/write for %s\n' "$(id -un)"
+      PREREQ_PROBLEMS+=("Add your user to the kvm group: sudo usermod -aG kvm \"\$USER\" (then re-login)")
+      ok=0
+    fi
+  else
+    printf '  [MISSING] /dev/kvm (hardware virtualization unavailable)\n'
+    PREREQ_PROBLEMS+=("Enable VT-x/AMD-V in firmware, then: sudo modprobe kvm_intel || sudo modprobe kvm_amd")
+    ok=0
+  fi
+
+  local tool pkg
+  for tool in qemu-system-x86_64 qemu-img ssh ssh-keygen curl sha256sum; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      printf '  [ok]      %s\n' "$tool"
+    else
+      printf '  [MISSING] %s\n' "$tool"
+      case "$tool" in
+        qemu-system-x86_64) pkg="qemu-base" ;;
+        qemu-img) pkg="qemu-img" ;;
+        ssh|ssh-keygen) pkg="openssh" ;;
+        curl) pkg="curl" ;;
+        sha256sum) pkg="coreutils" ;;
+      esac
+      add_missing_pkg "$pkg"
+      ok=0
+    fi
+  done
+
+  if detect_iso_builder; then
+    printf '  [ok]      seed ISO builder: %s\n' "$ISO_BUILDER"
+  else
+    printf '  [MISSING] seed ISO builder (one of: cloud-localds, xorriso, genisoimage, mkisofs)\n'
+    add_missing_pkg "libisoburn"
+    ok=0
+  fi
+
+  if [[ "$ok" -eq 1 ]]; then
+    printf '  prerequisites: OK\n'
+    return 0
+  fi
+  printf '  prerequisites: MISSING\n'
+  if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
+    printf '  install (Arch/Omarchy): sudo pacman -S --needed %s\n' "${MISSING_PKGS[*]}"
+  fi
+  local p
+  for p in "${PREREQ_PROBLEMS[@]:-}"; do
+    [[ -n "$p" ]] && printf '  fix: %s\n' "$p"
+  done
+  return 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# OpenRouter key discovery (path only — the value is never read into a shell variable or printed)
+# ---------------------------------------------------------------------------------------------
+
+assert_key_file_safe() {
+  local path="$1"
+  [[ -f "$path" && ! -L "$path" ]] || die "OpenRouter key file is missing or not a regular file: $path"
+  [[ -s "$path" ]] || die "OpenRouter key file is empty: $path"
+  local mode
+  mode="$(stat -c '%a' -- "$path")"
+  [[ "$mode" == "600" || "$mode" == "400" ]] \
+    || die "OpenRouter key file must be owner-only (0600/0400), found $mode: $path"
+}
+
+discover_key_file() {
+  if [[ -n "$KEY_FILE" ]]; then
+    assert_key_file_safe "$KEY_FILE"
+    return 0
+  fi
+  local db="$KOVO_HOST_DATA_DIR/kovo.sqlite" cred_id=""
+  if [[ -f "$db" ]] && command -v sqlite3 >/dev/null 2>&1; then
+    cred_id="$(sqlite3 -readonly "$db" \
+      "SELECT credential_id FROM model_profiles WHERE endpoint LIKE 'https://openrouter.ai/%' AND enabled = 1 ORDER BY (model = '${MODEL_ID}') DESC, priority DESC LIMIT 1;" \
+      2>/dev/null || true)"
+  fi
+  if [[ -n "$cred_id" && "$cred_id" =~ ^[A-Za-z0-9._-]+$ && -f "$KOVO_HOST_DATA_DIR/credentials/$cred_id" ]]; then
+    KEY_FILE="$KOVO_HOST_DATA_DIR/credentials/$cred_id"
+  elif [[ -f "$LEGACY_KEY_FILE" ]]; then
+    KEY_FILE="$LEGACY_KEY_FILE"
+  else
+    die "No OpenRouter key found. Pass --key-file <0600 file>, or configure the '$MODEL_NAME' profile in $KOVO_HOST_DATA_DIR."
+  fi
+  assert_key_file_safe "$KEY_FILE"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Plan (redacted)
+# ---------------------------------------------------------------------------------------------
+
+print_plan() {
+  local key_desc
+  if [[ -n "$KEY_FILE" ]]; then
+    key_desc="$KEY_FILE (value redacted; never read in dry-run)"
+  else
+    key_desc="auto-discover at run time: enabled OpenRouter profile credential in $KOVO_HOST_DATA_DIR/credentials/, else $LEGACY_KEY_FILE (value redacted)"
+  fi
+  cat <<EOF
+Release smoke plan (redacted):
+  version:          $VERSION
+  server image:     $KOVO_IMAGE
+  worker image:     $WORKER_IMAGE
+  target:           $TARGET
+  budget:           \$$BUDGET_USD USD, $BUDGET_REQUESTS requests, ${DURATION_MIN} min
+  model:            $MODEL_NAME ($MODEL_ID, $MODEL_PROTOCOL @ $MODEL_ENDPOINT)
+  openrouter key:   $key_desc
+  base image cache: $CACHE_DIR/$UBUNTU_IMAGE_NAME
+Steps:
+  1. Download + SHA256-verify $UBUNTU_IMAGE_NAME once ($UBUNTU_IMAGE_BASE_URL) into the cache.
+  2. mktemp workdir; qemu-img create -f qcow2 -F qcow2 -b <cached base> overlay.qcow2 $VM_DISK_SIZE.
+  3. Generate ephemeral Ed25519 SSH keypair + secret-free cloud-init seed ISO (docker.io, curl, jq; ZERO API keys).
+  4. Boot qemu-system-x86_64 -enable-kvm -m $VM_MEMORY_MB -smp $VM_CPUS with hostfwd 127.0.0.1:<free port> -> :22.
+  5. trap cleanup EXIT/INT/TERM: SIGTERM -> SIGKILL QEMU, rm -rf workdir (overlay, seed ISO, SSH key).
+  6. Wait for SSH, cloud-init completion, and Docker readiness inside the VM.
+  7. Stream the OpenRouter key over SSH stdin into a 0600 temp file in the VM (never argv, never logged).
+  8. docker pull $KOVO_IMAGE and $WORKER_IMAGE; run kovo with /var/run/docker.sock mounted, KOVO_WORKER_IMAGE=$WORKER_IMAGE.
+  9. Assert GET /health == 200 and GET / == 200.
+ 10. Seed '$MODEL_NAME' via docker exec -i stdin (live connection check), shred the VM key file.
+ 11. kovo scan --origin $TARGET --budget-usd $BUDGET_USD --budget-requests $BUDGET_REQUESTS --timeout-sec $((DURATION_MIN * 60)) --fail-on critical.
+ 12. Emit structured JSON summary (status, probes, findings, costUsd, workerCount, errors); require status=complete,
+     >=1 worker container started, zero crashes. Destroy the VM.
+EOF
+}
+
+# ---------------------------------------------------------------------------------------------
+# Cleanup (guaranteed on every exit path)
+# ---------------------------------------------------------------------------------------------
+
+cleanup() {
+  local rc=$?
+  if [[ $# -gt 0 ]]; then rc="$1"; fi
+  if [[ "$CLEANED_UP" -eq 1 ]]; then
+    exit "$rc"
+  fi
+  CLEANED_UP=1
+  trap - EXIT INT TERM
+  set +e
+  if [[ -n "$QEMU_PID" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    log "teardown: stopping QEMU (pid $QEMU_PID) with SIGTERM"
+    kill -TERM "$QEMU_PID" 2>/dev/null
+    local i
+    for i in $(seq 1 20); do
+      kill -0 "$QEMU_PID" 2>/dev/null || break
+      sleep 0.5
+    done
+    if kill -0 "$QEMU_PID" 2>/dev/null; then
+      log "teardown: QEMU still alive, sending SIGKILL"
+      kill -KILL "$QEMU_PID" 2>/dev/null
+    fi
+    wait "$QEMU_PID" 2>/dev/null
+  fi
+  if [[ -n "$WORKDIR" && -d "$WORKDIR" ]]; then
+    rm -rf -- "$WORKDIR"
+  fi
+  if [[ -n "$WORKDIR" ]]; then
+    local vm_state="destroyed" dir_state="removed"
+    if [[ -n "$QEMU_PID" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then vm_state="STILL RUNNING"; fi
+    if [[ -e "$WORKDIR" ]]; then dir_state="STILL PRESENT"; fi
+    log "teardown: vm=$vm_state workdir=$dir_state (overlay disk, seed ISO, ephemeral SSH key, VM-side key file)"
+  fi
+  exit "$rc"
+}
+
+install_traps() {
+  trap 'cleanup' EXIT
+  trap 'cleanup 130' INT
+  trap 'cleanup 143' TERM
+}
+
+# ---------------------------------------------------------------------------------------------
+# VM lifecycle
+# ---------------------------------------------------------------------------------------------
+
+ensure_base_image() {
+  mkdir -p -- "$CACHE_DIR"
+  local image="$CACHE_DIR/$UBUNTU_IMAGE_NAME" sidecar="$CACHE_DIR/$UBUNTU_IMAGE_NAME.sha256"
+  if [[ -f "$image" && -f "$sidecar" ]]; then
+    if (cd "$CACHE_DIR" && sha256sum --quiet --check "$UBUNTU_IMAGE_NAME.sha256" >/dev/null 2>&1); then
+      log "base image: cached + verified ($image)"
+      return 0
+    fi
+    log "base image: cached copy failed verification, re-downloading"
+    rm -f -- "$image" "$sidecar"
+  fi
+  local sums="$CACHE_DIR/SHA256SUMS.part" part="$CACHE_DIR/$UBUNTU_IMAGE_NAME.part" expected
+  log "base image: downloading $UBUNTU_IMAGE_BASE_URL/$UBUNTU_IMAGE_NAME (one-time)"
+  curl -fsSL --retry 3 --proto '=https' -o "$sums" "$UBUNTU_IMAGE_BASE_URL/SHA256SUMS"
+  expected="$(awk -v n="$UBUNTU_IMAGE_NAME" '$2 == n || $2 == "*"n { print $1 }' "$sums" | head -n 1)"
+  rm -f -- "$sums"
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || die "Could not find a SHA256 for $UBUNTU_IMAGE_NAME in upstream SHA256SUMS."
+  curl -fL --retry 3 --proto '=https' --progress-bar -o "$part" "$UBUNTU_IMAGE_BASE_URL/$UBUNTU_IMAGE_NAME"
+  local actual
+  actual="$(sha256sum -- "$part" | awk '{ print $1 }')"
+  if [[ "$actual" != "$expected" ]]; then
+    rm -f -- "$part"
+    die "Base image SHA256 mismatch (expected $expected, got $actual)."
+  fi
+  mv -f -- "$part" "$image"
+  printf '%s  %s\n' "$expected" "$UBUNTU_IMAGE_NAME" > "$sidecar"
+  log "base image: downloaded + verified"
+}
+
+pick_free_port() {
+  local port i
+  for i in $(seq 1 50); do
+    port=$(( 20000 + RANDOM % 40000 ))
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+      printf '%s\n' "$port"
+      return 0
+    fi
+  done
+  die "Could not find a free localhost port for SSH forwarding."
+}
+
+build_seed_iso() {
+  local seed_dir="$WORKDIR/seed" pubkey
+  mkdir -p -- "$seed_dir"
+  pubkey="$(cat -- "$WORKDIR/id_ed25519.pub")"
+  # Secret-free cloud-init: only the ephemeral SSH public key + package installs. ZERO API keys.
+  cat > "$seed_dir/user-data" <<EOF
+#cloud-config
+hostname: kovo-release-smoke
+users:
+  - name: $VM_USER
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - $pubkey
+ssh_pwauth: false
+disable_root: true
+package_update: true
+packages:
+  - docker.io
+  - curl
+  - jq
+runcmd:
+  - [systemctl, enable, --now, docker]
+EOF
+  printf 'instance-id: kovo-release-smoke-%s\nlocal-hostname: kovo-release-smoke\n' "$(date +%s)" > "$seed_dir/meta-data"
+  local iso="$WORKDIR/seed.iso"
+  case "$ISO_BUILDER" in
+    cloud-localds) cloud-localds "$iso" "$seed_dir/user-data" "$seed_dir/meta-data" ;;
+    xorriso) xorriso -as mkisofs -quiet -output "$iso" -volid cidata -joliet -rock "$seed_dir/user-data" "$seed_dir/meta-data" ;;
+    genisoimage|mkisofs) "$ISO_BUILDER" -quiet -output "$iso" -volid cidata -joliet -rock "$seed_dir/user-data" "$seed_dir/meta-data" ;;
+    *) die "No seed ISO builder available." ;;
+  esac
+}
+
+SSH_OPTS=()
+
+vm_ssh() {
+  ssh "${SSH_OPTS[@]}" "$VM_USER@127.0.0.1" "$@"
+}
+
+boot_vm() {
+  WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-release-vm.XXXXXXXX")"
+  chmod 700 -- "$WORKDIR"
+  log "workdir: $WORKDIR"
+  ssh-keygen -q -t ed25519 -N '' -C "kovo-release-smoke-ephemeral" -f "$WORKDIR/id_ed25519" >/dev/null
+  build_seed_iso
+  qemu-img create -q -f qcow2 -F qcow2 -b "$CACHE_DIR/$UBUNTU_IMAGE_NAME" "$WORKDIR/overlay.qcow2" "$VM_DISK_SIZE"
+  SSH_PORT="$(pick_free_port)"
+  [[ "$SSH_PORT" =~ ^[0-9]+$ ]] || die "Could not allocate a localhost SSH port."
+  SSH_OPTS=(
+    -i "$WORKDIR/id_ed25519" -p "$SSH_PORT"
+    -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=5
+    -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$WORKDIR/known_hosts"
+    -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=8
+  )
+  log "booting VM: -enable-kvm -m $VM_MEMORY_MB -smp $VM_CPUS, ssh on 127.0.0.1:$SSH_PORT"
+  qemu-system-x86_64 \
+    -name kovo-release-smoke \
+    -enable-kvm -cpu host -m "$VM_MEMORY_MB" -smp "$VM_CPUS" \
+    -display none -monitor none -serial "file:$WORKDIR/serial.log" \
+    -drive "file=$WORKDIR/overlay.qcow2,if=virtio,format=qcow2" \
+    -drive "file=$WORKDIR/seed.iso,if=virtio,format=raw,readonly=on" \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
+    -device virtio-net-pci,netdev=net0 \
+    </dev/null >/dev/null 2>&1 &
+  QEMU_PID=$!
+}
+
+wait_for_vm() {
+  local deadline=$(( SECONDS + 600 ))
+  log "waiting for SSH"
+  until vm_ssh true 2>/dev/null; do
+    kill -0 "$QEMU_PID" 2>/dev/null || die "QEMU exited before SSH became available."
+    (( SECONDS < deadline )) || die "Timed out waiting for VM SSH."
+    sleep 5
+  done
+  log "waiting for cloud-init (Docker install)"
+  local ci_rc=0
+  vm_ssh 'sudo cloud-init status --wait >/dev/null 2>&1' || ci_rc=$?
+  # cloud-init exits 2 for "done with recoverable warnings"; anything else is fatal.
+  [[ "$ci_rc" -eq 0 || "$ci_rc" -eq 2 ]] || die "cloud-init failed inside the VM (exit $ci_rc)."
+  deadline=$(( SECONDS + 180 ))
+  until vm_ssh 'sudo docker info >/dev/null 2>&1'; do
+    (( SECONDS < deadline )) || die "Docker did not become ready inside the VM."
+    sleep 3
+  done
+  log "VM ready: $(vm_ssh 'sudo docker version --format "docker server {{.Server.Version}}"' 2>/dev/null || echo 'docker ready')"
+}
+
+transfer_key() {
+  # Key bytes travel only over SSH stdin into a 0600 file; never argv, never logged.
+  vm_ssh 'umask 077; mkdir -p /tmp/kovo-smoke && cat > /tmp/kovo-smoke/openrouter.key && chmod 600 /tmp/kovo-smoke/openrouter.key' < "$KEY_FILE"
+  log "openrouter key: transferred over SSH stdin into a 0600 VM temp file (value not printed)"
+}
+
+# Profile seeder executed inside the kovo container. Reads the key from stdin only.
+seed_profile_js() {
+  cat <<'EOF'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { Store } from '/app/src/server/store.ts'
+import { listModelProfiles, saveModelProfile } from '/app/src/server/runtime/llm/model-settings.ts'
+const dataDir = process.env.SMOKE_DATA_DIR
+const key = readFileSync(0, 'utf8').trim()
+const scrub = (s) => String(s ?? '').split(key || '\u0000').join('[REDACTED]').replace(/sk-[A-Za-z0-9_-]{8,}/g, '[REDACTED]').slice(0, 200)
+if (!key) { console.log(JSON.stringify({ ok: false, error: 'empty key on stdin' })); process.exit(3) }
+mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+const storage = new Store(dataDir, { autoRecover: false })
+try {
+  const saved = await saveModelProfile({
+    name: process.env.SMOKE_MODEL_NAME,
+    endpoint: process.env.SMOKE_MODEL_ENDPOINT,
+    model: process.env.SMOKE_MODEL_ID,
+    protocol: process.env.SMOKE_MODEL_PROTOCOL,
+    key,
+    priority: 100,
+    enabled: true,
+  }, storage)
+  const p = listModelProfiles(storage).find(x => x.id === saved.id)
+  console.log(JSON.stringify({ ok: true, profileId: saved.id, model: p?.model ?? null, protocol: p?.protocol ?? null, enabled: p?.enabled ?? null }))
+} catch (err) {
+  console.log(JSON.stringify({ ok: false, error: scrub(err instanceof Error ? err.message : err) }))
+  process.exitCode = 4
+} finally {
+  storage.close()
+}
+EOF
+}
+
+# Structured run summary executed inside the kovo container (counters only; no bodies).
+summary_js() {
+  cat <<'EOF'
+import { Store } from '/app/src/server/store.ts'
+const storage = new Store(process.env.SMOKE_DATA_DIR, { autoRecover: false })
+try {
+  const runId = process.env.SMOKE_RUN_ID
+  const run = storage.run(runId)
+  const workers = storage.workerList(runId)
+  const detail = storage.runDetail(runId)
+  const findings = Array.isArray(detail?.findings) ? detail.findings : []
+  console.log(JSON.stringify({
+    runId,
+    status: run.status,
+    phase: run.phase ?? null,
+    probes: Number(run.spentRequests ?? 0),
+    findings: findings.length,
+    confirmed: findings.filter(f => f.status === 'confirmed').length,
+    costUsd: Number(Number(run.spentUsd ?? 0).toFixed(4)),
+    tokens: Number(run.spentTokens ?? 0),
+    turns: Number(run.turnsUsed ?? 0),
+    workerCount: workers.length,
+    workersFailed: workers.filter(w => w.status === 'failed').length,
+  }))
+} catch (err) {
+  console.log(JSON.stringify({ error: String(err instanceof Error ? err.message : err).slice(0, 200) }))
+  process.exitCode = 1
+} finally {
+  storage.close()
+}
+EOF
+}
+
+# Driver executed as root inside the VM. Arguments are pre-validated on the host. It prints
+# progress lines plus a final `KOVO_SMOKE_SUMMARY=<json>` line and exits 0 only when every
+# smoke assertion passes.
+vm_driver_sh() {
+  cat <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+KOVO_IMAGE="$1"; WORKER_IMAGE="$2"; TARGET="$3"; BUDGET_USD="$4"; DURATION_MIN="$5"; BUDGET_REQUESTS="$6"
+SMOKE_DIR=/tmp/kovo-smoke
+KEY_PATH="$SMOKE_DIR/openrouter.key"
+CONTAINER=kovo-release-smoke
+DATA_DIR=/data/release-smoke/data
+OUT_DIR=/data/release-smoke
+say() { printf '[vm] %s\n' "$*" >&2; }
+health_code=0; ui_code=0; seed_ok=false; profile_model=null; cli_exit=-1
+scan='{}'; worker_starts=0; worker_bad_exits=0; server_restarts=0; server_state=unknown; fatal_markers=0
+emit() {
+  jq -cn \
+    --arg kovoImage "$KOVO_IMAGE" --arg workerImage "$WORKER_IMAGE" --arg target "$TARGET" \
+    --argjson health "$health_code" --argjson ui "$ui_code" --argjson seedOk "$seed_ok" \
+    --argjson profileModel "$profile_model" --argjson cliExit "$cli_exit" --argjson scan "$scan" \
+    --argjson workerStarts "$worker_starts" --argjson workerBadExits "$worker_bad_exits" \
+    --argjson serverRestarts "$server_restarts" --arg serverState "$server_state" \
+    --argjson fatalMarkers "$fatal_markers" \
+    '{kovoImage: $kovoImage, workerImage: $workerImage, target: $target,
+      healthHttp: $health, uiHttp: $ui, modelProfileSeeded: $seedOk, model: $profileModel,
+      cliExit: $cliExit, status: ($scan.status // null), phase: ($scan.phase // null),
+      probes: ($scan.probes // 0), findings: ($scan.findings // 0), confirmed: ($scan.confirmed // 0),
+      costUsd: ($scan.costUsd // 0), workerCount: ($scan.workerCount // 0),
+      workerContainersStarted: $workerStarts,
+      errors: {workerAssignmentsFailed: ($scan.workersFailed // 0), workerContainerCrashes: $workerBadExits,
+               serverRestarts: $serverRestarts, serverState: $serverState, fatalLogMarkers: $fatalMarkers}}'
+}
+emitted=0; step=init
+finish() {
+  local rc=$?
+  shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"
+  if [[ "$emitted" -eq 0 ]]; then
+    printf 'KOVO_SMOKE_SUMMARY=%s\n' "$(emit | jq -c --arg step "$step" '. + {failedStep: $step}')"
+    say "driver aborted during step '$step' (exit $rc)"
+  fi
+  exit "$rc"
+}
+trap finish EXIT
+
+step=pull-images
+say "pulling $KOVO_IMAGE and $WORKER_IMAGE"
+docker pull -q "$KOVO_IMAGE" >/dev/null
+docker pull -q "$WORKER_IMAGE" >/dev/null
+docker image inspect --format '{{index .RepoDigests 0}}' "$KOVO_IMAGE" | sed 's/^/[vm] kovo digest: /' >&2 || true
+docker image inspect --format '{{index .RepoDigests 0}}' "$WORKER_IMAGE" | sed 's/^/[vm] worker digest: /' >&2 || true
+
+sock_gid="$(stat -c '%g' /var/run/docker.sock)"
+docker_major="$(docker version --format '{{.Server.Version}}' | cut -d. -f1)"
+scratch_args=()
+if [[ "$docker_major" =~ ^[0-9]+$ ]] && (( docker_major >= 26 )); then
+  docker volume create kovo_scratch >/dev/null
+  scratch_args=(-v kovo_scratch:/scratch -e KOVO_WORKER_SCRATCH_VOLUME=kovo_scratch)
+else
+  install -d -o 10001 -g 10001 -m 0700 /var/lib/kovo-scratch
+  scratch_args=(-v /var/lib/kovo-scratch:/scratch -e KOVO_HOST_SCRATCH_DIR=/var/lib/kovo-scratch)
+fi
+docker volume create kovo_data >/dev/null
+
+step=start-server
+say "starting $CONTAINER (docker.sock mounted, KOVO_WORKER_IMAGE pinned)"
+docker run -d --name "$CONTAINER" --restart no \
+  -p 127.0.0.1:8000:8000 \
+  -v /var/run/docker.sock:/var/run/docker.sock --group-add "$sock_gid" \
+  -v kovo_data:/data "${scratch_args[@]}" \
+  -e PORT=8000 -e KOVO_PORT=8000 -e KOVO_LISTEN_HOST=0.0.0.0 -e KOVO_DATA_DIR=/data \
+  -e KOVO_WORKER_AUTO_PULL=1 -e KOVO_CONTAINER_SCRATCH_DIR=/scratch \
+  -e KOVO_WORKER_IMAGE="$WORKER_IMAGE" \
+  "$KOVO_IMAGE" >/dev/null
+
+for _ in $(seq 1 60); do
+  health_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8000/health || true)"
+  [[ "$health_code" == "200" ]] && break
+  sleep 2
+done
+step=http-checks
+if [[ "$health_code" =~ ^[0-9]+$ ]]; then health_code=$((10#$health_code)); else health_code=0; fi
+ui_code="$(curl -s -L --max-redirs 3 -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8000/ || true)"
+if [[ "$ui_code" =~ ^[0-9]+$ ]]; then ui_code=$((10#$ui_code)); else ui_code=0; fi
+say "GET /health -> $health_code, GET / -> $ui_code"
+
+step=seed-model-profile
+seed_out="$(docker exec -i -w /app \
+  -e SMOKE_DATA_DIR="$DATA_DIR" -e SMOKE_MODEL_NAME -e SMOKE_MODEL_ENDPOINT -e SMOKE_MODEL_ID -e SMOKE_MODEL_PROTOCOL \
+  "$CONTAINER" node --input-type=module -e "$(cat "$SMOKE_DIR/seed.mjs")" < "$KEY_PATH" 2>/dev/null | tail -n 1 || true)"
+shred -u "$KEY_PATH" 2>/dev/null || rm -f "$KEY_PATH"
+if jq -e '.ok == true' >/dev/null 2>&1 <<<"$seed_out"; then
+  seed_ok=true
+  profile_model="$(jq -c '.model' <<<"$seed_out")"
+  say "model profile seeded: $(jq -r '.model + " (" + .protocol + ")"' <<<"$seed_out")"
+else
+  say "model profile seeding FAILED: $(jq -r '.error // "unknown error"' <<<"$seed_out" 2>/dev/null || echo 'unparseable output')"
+fi
+
+step=bounded-scan
+start_ts="$(date +%s)"
+if [[ "$seed_ok" == "true" && "$health_code" == "200" ]]; then
+  say "running bounded scan: budget \$$BUDGET_USD / $BUDGET_REQUESTS requests / ${DURATION_MIN}m"
+  set +e
+  docker exec -w /app "$CONTAINER" node --disable-proto=delete \
+    --enable-experimental-regexp-engine-on-excessive-backtracks --regexp-backtracks-before-fallback=10000 \
+    scripts/cli.ts scan --origin "$TARGET" --budget-usd "$BUDGET_USD" --budget-requests "$BUDGET_REQUESTS" \
+    --timeout-sec "$(( DURATION_MIN * 60 ))" --fail-on critical --output-dir "$OUT_DIR" \
+    > "$SMOKE_DIR/cli.log" 2>&1
+  cli_exit=$?
+  set -e
+  run_id="$(docker exec "$CONTAINER" cat "$OUT_DIR/summary.json" 2>/dev/null | jq -r '.runId // empty' 2>/dev/null || true)"
+  if [[ -n "$run_id" ]]; then
+    scan="$(docker exec -w /app -e SMOKE_DATA_DIR="$DATA_DIR" -e SMOKE_RUN_ID="$run_id" "$CONTAINER" \
+      node --input-type=module -e "$(cat "$SMOKE_DIR/summary.mjs")" 2>/dev/null | tail -n 1 || true)"
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$scan" || scan='{}'
+  else
+    # Only short [kovo]-prefixed diagnostics, never raw bodies.
+    grep -E '^\[kovo\]' "$SMOKE_DIR/cli.log" | head -n 5 | cut -c1-200 | sed 's/^/[vm] cli: /' >&2 || true
+  fi
+fi
+end_ts="$(date +%s)"
+step=collect-telemetry
+
+worker_starts="$(docker events --since "$start_ts" --until "$end_ts" --filter type=container \
+  --filter "image=$WORKER_IMAGE" --filter event=start --format '{{.Action}}' 2>/dev/null | wc -l | tr -d ' ')"
+worker_bad_exits="$(docker events --since "$start_ts" --until "$end_ts" --filter type=container \
+  --filter "image=$WORKER_IMAGE" --filter event=die --format '{{index .Actor.Attributes "exitCode"}}' 2>/dev/null \
+  | grep -cvE '^(0|137|143)$' || true)"
+server_restarts="$(docker inspect -f '{{.RestartCount}}' "$CONTAINER" 2>/dev/null || echo 0)"
+[[ "$server_restarts" =~ ^[0-9]+$ ]] || server_restarts=0
+server_state="$(docker inspect -f '{{.State.Status}}' "$CONTAINER" 2>/dev/null || echo missing)"
+fatal_markers="$( { docker logs "$CONTAINER" 2>&1; cat "$SMOKE_DIR/cli.log" 2>/dev/null; } \
+  | grep -cE 'Uncaught|unhandledRejection|FATAL ERROR|Segmentation fault|JavaScript heap out of memory' || true)"
+
+summary="$(emit)"
+emitted=1
+printf 'KOVO_SMOKE_SUMMARY=%s\n' "$summary"
+jq -e '
+  .healthHttp == 200 and .uiHttp == 200 and .modelProfileSeeded == true and
+  .status == "complete" and (.cliExit == 0 or .cliExit == 2) and
+  .workerContainersStarted >= 1 and .errors.workerContainerCrashes == 0 and
+  .errors.serverRestarts == 0 and .errors.serverState == "running" and .errors.fatalLogMarkers == 0
+' >/dev/null <<<"$summary"
+EOF
+}
+
+run_vm_smoke() {
+  vm_ssh 'mkdir -p /tmp/kovo-smoke && cat > /tmp/kovo-smoke/driver.sh' < <(vm_driver_sh)
+  vm_ssh 'cat > /tmp/kovo-smoke/seed.mjs' < <(seed_profile_js)
+  vm_ssh 'cat > /tmp/kovo-smoke/summary.mjs' < <(summary_js)
+  transfer_key
+
+  local remote_cmd output rc=0
+  remote_cmd="$(printf 'sudo env SMOKE_MODEL_NAME=%q SMOKE_MODEL_ENDPOINT=%q SMOKE_MODEL_ID=%q SMOKE_MODEL_PROTOCOL=%q bash /tmp/kovo-smoke/driver.sh %q %q %q %q %q %q' \
+    "$MODEL_NAME" "$MODEL_ENDPOINT" "$MODEL_ID" "$MODEL_PROTOCOL" \
+    "$KOVO_IMAGE" "$WORKER_IMAGE" "$TARGET" "$BUDGET_USD" "$DURATION_MIN" "$BUDGET_REQUESTS")"
+  local overall_timeout=$(( DURATION_MIN * 60 + 1200 ))
+  output="$(timeout --kill-after=30 "$overall_timeout" ssh "${SSH_OPTS[@]}" "$VM_USER@127.0.0.1" "$remote_cmd")" || rc=$?
+
+  local summary
+  summary="$(printf '%s\n' "$output" | sed -n 's/^KOVO_SMOKE_SUMMARY=//p' | tail -n 1)"
+  [[ -n "$summary" ]] || die "VM smoke produced no structured summary (driver exit $rc)."
+
+  printf '\nRelease Smoke Scorecard (VM)\n'
+  if command -v jq >/dev/null 2>&1; then
+    jq . <<<"$summary"
+  else
+    printf '%s\n' "$summary"
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    printf 'SMOKE: FAIL (driver exit %s)\n' "$rc"
+    return 1
+  fi
+  printf 'SMOKE: PASS\n'
+}
+
+main() {
+  parse_args "$@"
+  validate_args
+
+  if [[ "$CHECK_PREREQS_ONLY" -eq 1 ]]; then
+    printf 'Prerequisite check (%s):\n' "$SCRIPT_NAME"
+    if check_prereqs; then exit 0; fi
+    exit 3
+  fi
+
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    print_plan
+    printf 'Prerequisites (informational in --dry-run):\n'
+    check_prereqs || true
+    printf 'DRY RUN: no VM booted, no keys read.\n'
+    exit 0
+  fi
+
+  printf 'Prerequisite check:\n' >&2
+  check_prereqs >&2 || { log "Missing prerequisites; run with --check-prereqs for install hints."; exit 3; }
+  discover_key_file
+  log "openrouter key: using $KEY_FILE (value redacted)"
+
+  install_traps
+  ensure_base_image
+  boot_vm
+  wait_for_vm
+  run_vm_smoke
+}
+
+main "$@"
