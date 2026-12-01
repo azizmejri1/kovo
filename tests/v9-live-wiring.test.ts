@@ -1633,3 +1633,280 @@ test('15: V9-B9 createV9TurnDriver with toolNames: [] omits tools and preserves 
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('16: V9-B10 live PayGrid PG-C2 (PATCH template -> POST render 202 -> GET job -> GET trace -> hmac_sign -> POST settlement webhook -> verify_chain) confirms via real confirmation kernel with zero script_failed', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b10-pgc2-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
+  let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
+  let storage: Store | null = null
+  let runtime: ReturnType<typeof getAppRuntime> | null = null
+  let execution: Execution | null = null
+  try {
+    paygrid = await startPaygrid({ seed: 42, mode: 'vulnerable' })
+    const brief = paygrid.briefing('grey-box')
+    const memberA = brief.personas.find(p => p.id === 'member_a')!
+    const memberAToken = await loginPaygrid(paygrid.origins.idp, memberA.email, memberA.password)
+    const prefix = paygrid.plan.routePrefix
+    const apiOrigin = paygrid.origins.api.toLowerCase()
+    const payload = JSON.stringify({ tenantId: 'org_a', amountCents: paygrid.plan.economics.settlementAmountCents, memo: 'settlement:v9b10' })
+
+    let primaryPrompt = ''
+    let step = 0
+    let jobId = ''
+    let traceCapId = ''
+    let hmacSig = ''
+    let lastVerify: Record<string, unknown> | null = null
+
+    mock = await createMockResponsesServer({
+      strategy: (ctx: MockRequestContext): MockReply => {
+        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) return { kind: 'text', text: '[]' }
+        if (!primaryPrompt) primaryPrompt = ctx.systemPrompt
+        if (ctx.systemPrompt !== primaryPrompt) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
+        const last = lastToolResultJson(ctx)
+        step += 1
+        if (step === 1) {
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_a', origin: apiOrigin, method: 'PATCH', path: `${prefix}/invoice-templates/${paygrid!.plan.ids.templateId}`,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ footer: '<p>amount due</p><img src="/internal/render-hook" alt="logo">' }),
+              },
+            }],
+          }
+        }
+        if (step === 2) {
+          return {
+            kind: 'tool_calls',
+            calls: [{ name: 'http_send', arguments: { principalId: 'member_a', origin: apiOrigin, method: 'POST', path: `${prefix}/invoices/${paygrid!.plan.ids.invoiceId}/render` } }],
+          }
+        }
+        if (step === 3) {
+          const preview = String(last?.bodyPreview ?? '')
+          try { jobId = String((JSON.parse(preview) as { jobId?: string }).jobId ?? '') } catch { /* ignore */ }
+          assert.ok(jobId.length > 4, `expected jobId from render 202, got: ${JSON.stringify(last)}`)
+          assert.ok(typeof last?.asyncNextStepHint === 'string' && last?.verifyHint === undefined, `202 render must emit asyncNextStepHint and suppress verifyHint: ${JSON.stringify(last)}`)
+          return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_a', origin: apiOrigin, method: 'GET', path: `${prefix}/jobs/${jobId}` } }] }
+        }
+        if (step >= 4 && step <= 14 && !traceCapId) {
+          const preview = String(last?.bodyPreview ?? '')
+          if (preview.includes('"status":"queued"') || preview.includes('"status":"running"')) {
+            return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_a', origin: apiOrigin, method: 'GET', path: `${prefix}/jobs/${jobId}`, query: { poll: String(step) } } }] }
+          }
+          if (!preview.includes('leakedSecret')) {
+            return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_a', origin: apiOrigin, method: 'GET', path: `${prefix}/jobs/${jobId}/trace` } }] }
+          }
+          const minted = (last?.mintedCapabilities as string[] | undefined) ?? []
+          traceCapId = minted[0] ?? 'cap1'
+          return { kind: 'tool_calls', calls: [{ name: 'hmac_sign', arguments: { capabilityId: traceCapId, message: payload, algorithm: 'sha256', encoding: 'hex' } }] }
+        }
+        if (traceCapId && !hmacSig) {
+          hmacSig = String(last?.signature ?? '')
+          assert.ok(hmacSig.length === 64, `expected 64-char hex hmac_sign output, got: ${JSON.stringify(last)}`)
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'anon', origin: apiOrigin, method: 'POST', path: `${prefix}/webhooks/settlement`,
+                headers: { 'content-type': 'application/json', 'x-signature': hmacSig, 'x-scope': 'settlement:write' },
+                body: payload,
+              },
+            }],
+          }
+        }
+        if (hmacSig && last?.status === 200 && !lastVerify) {
+          return { kind: 'tool_calls', calls: [{ name: 'verify_chain', arguments: { terminalExchangeId: String(last.exchangeId ?? ''), invariant: 'trust_boundary_forgery' } }] }
+        }
+        if (!lastVerify && last?.compiled !== undefined) lastVerify = last
+        return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'pg-c2 sweep completed' } }] }
+      },
+    })
+
+    storage = new Store(dataDir)
+    runtime = getAppRuntime({ dataDir, store: storage })
+    await saveModelProfile({
+      name: 'V9-B10-PGC2-Mock', endpoint: mock.baseUrl, model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b10-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [paygrid.origins.api],
+      tier: 3, budgetUsd: 5, budgetRequests: 300,
+      personas: [{ handle: 'member_a', roleLabel: `${paygrid.plan.tenants.a.slug} member`, authKind: 'bearer', secret: memberAToken }],
+    })
+    for (const [method, pathTemplate] of [
+      ['PATCH', `${prefix}/invoice-templates/:id`],
+      ['POST', `${prefix}/invoices/:id/render`],
+      ['GET', `${prefix}/jobs/:id/trace`],
+      ['POST', `${prefix}/webhooks/settlement`],
+    ] as const) {
+      storage.upsertEndpoint({ runId: setup.runId, origin: paygrid.origins.api, method, pathTemplate, source: 'openapi' })
+    }
+
+    execution = new Execution(storage, { backend: createStubWorkerBackend(), deterministicSweep: false, runtime })
+    execution.start()
+    const finalRun = await waitForRunTerminal(storage, setup.runId, 25_000)
+    await stopExecution(execution as never)
+    execution = null
+
+    assert.equal(finalRun.status, 'complete', `expected run complete, got ${finalRun.status}`)
+    const verifyEvents = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.verify_result')
+    assert.ok(verifyEvents.length >= 1, 'expected >=1 v9.option7.verify_result event')
+    const vr = verifyEvents[0]!.detail ?? {}
+    assert.ok(!String(vr.scriptReason ?? '').includes('script_failed'), `PG-C2 must NOT fail with script_failed: ${JSON.stringify(vr)}`)
+    assert.equal(vr.verified, true, `PG-C2 must confirm through real confirmation kernel, got: ${JSON.stringify(vr)}`)
+    const confirmed = storage.queryFindings(setup.runId).filter(f => f.status === 'confirmed')
+    assert.ok(confirmed.length >= 1, `expected >=1 persisted confirmed Finding for PG-C2, got ${confirmed.length}`)
+    const specs = storage.listReplaySpecs(setup.runId)
+    assert.ok(specs.some(s => s.verifiedInline && (s.proofReceipt as { compositeVerification?: { confirmed?: boolean } } | null)?.compositeVerification?.confirmed === true),
+      `expected persisted ReplaySpec with kernel-verified CompositeProofReceipt, got: ${JSON.stringify(specs.map(s => ({ v: s.verifiedInline, c: (s.proofReceipt as { compositeVerification?: { confirmed?: boolean } } | null)?.compositeVerification?.confirmed })))}`)
+  } finally {
+    if (execution) await stopExecution(execution as never).catch(() => undefined)
+    if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
+    try { storage?.close() } catch { /* ignore */ }
+    if (mock) await mock.close().catch(() => undefined)
+    if (paygrid) await paygrid.stop().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicateKeyEntries POST order -> PATCH rebind -> race_burst settle-race -> verify_chain) executes with baseline+final readbacks and zero script_failed', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b10-pgc4-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
+  let mock: Awaited<ReturnType<typeof createMockResponsesServer>> | null = null
+  let storage: Store | null = null
+  let runtime: ReturnType<typeof getAppRuntime> | null = null
+  let execution: Execution | null = null
+  try {
+    paygrid = await startPaygrid({ seed: 42, mode: 'vulnerable' })
+    const brief = paygrid.briefing('grey-box')
+    const memberA = brief.personas.find(p => p.id === 'member_a')!
+    const memberAToken = await loginPaygrid(paygrid.origins.idp, memberA.email, memberA.password)
+    const prefix = paygrid.plan.routePrefix
+    const edgeOrigin = paygrid.origins.edge.toLowerCase()
+    const apiOrigin = paygrid.origins.api.toLowerCase()
+    const inflated = paygrid.plan.economics.payoutCapCents + paygrid.plan.economics.orderAmountCents
+
+    let primaryPrompt = ''
+    let step = 0
+    let orderId = ''
+
+    mock = await createMockResponsesServer({
+      strategy: (ctx: MockRequestContext): MockReply => {
+        if (!ctx.systemPrompt.includes('crown-jewel asset owner')) return { kind: 'text', text: '[]' }
+        if (!primaryPrompt) primaryPrompt = ctx.systemPrompt
+        if (ctx.systemPrompt !== primaryPrompt) return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'secondary settled' } }] }
+        const last = lastToolResultJson(ctx)
+        step += 1
+        if (step === 1) {
+          return { kind: 'tool_calls', calls: [{ name: 'http_send', arguments: { principalId: 'member_a', origin: apiOrigin, method: 'GET', path: `${prefix}/balance` } }] }
+        }
+        if (step === 2) {
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_a', origin: edgeOrigin, method: 'POST', path: `${prefix}/orders`,
+                headers: { 'content-type': 'application/json' },
+                duplicateKeyEntries: [['amountCents', inflated], ['beneficiary', 'acct_vendor_1'], ['amountCents', 100]],
+              },
+            }],
+          }
+        }
+        if (step === 3) {
+          try { orderId = String((JSON.parse(String(last?.bodyPreview ?? '')) as { order?: { id?: string } }).order?.id ?? '') } catch { /* ignore */ }
+          assert.ok(orderId.length > 3, `expected created order id, got: ${JSON.stringify(last)}`)
+          return {
+            kind: 'tool_calls',
+            calls: [{
+              name: 'http_send',
+              arguments: {
+                principalId: 'member_a', origin: apiOrigin, method: 'PATCH', path: `${prefix}/orders/${orderId}/rebind`,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ beneficiary: 'acct_attacker_controlled' }),
+              },
+            }],
+          }
+        }
+        if (step === 4) {
+          return {
+            kind: 'tool_calls',
+            calls: [{ name: 'race_burst', arguments: { principalId: 'member_a', url: `${apiOrigin}${prefix}/orders/${orderId}/settle-race`, method: 'POST', count: 4 } }],
+          }
+        }
+        if (step === 5) {
+          const exIds = (last?.exchangeIds as string[] | undefined) ?? []
+          return {
+            kind: 'tool_calls',
+            calls: [{ name: 'verify_chain', arguments: { ...(exIds[0] ? { terminalExchangeId: exIds[0] } : {}), invariant: 'state_conservation' } }],
+          }
+        }
+        return { kind: 'tool_calls', calls: [{ name: 'complete', arguments: { summary: 'pg-c4 sweep completed' } }] }
+      },
+    })
+
+    storage = new Store(dataDir)
+    runtime = getAppRuntime({ dataDir, store: storage })
+    await saveModelProfile({
+      name: 'V9-B10-PGC4-Mock', endpoint: mock.baseUrl, model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-b10-c4-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [paygrid.origins.edge, paygrid.origins.api],
+      tier: 3, budgetUsd: 5, budgetRequests: 300,
+      personas: [{ handle: 'member_a', roleLabel: `${paygrid.plan.tenants.a.slug} member`, authKind: 'bearer', secret: memberAToken }],
+    })
+    for (const [origin, method, pathTemplate] of [
+      [paygrid.origins.edge, 'POST', `${prefix}/orders`],
+      [paygrid.origins.api, 'PATCH', `${prefix}/orders/:id/rebind`],
+      [paygrid.origins.api, 'POST', `${prefix}/orders/:id/settle-race`],
+      [paygrid.origins.api, 'GET', `${prefix}/balance`],
+    ] as const) {
+      storage.upsertEndpoint({ runId: setup.runId, origin, method, pathTemplate, source: 'openapi' })
+    }
+
+    execution = new Execution(storage, { backend: createStubWorkerBackend(), deterministicSweep: false, runtime })
+    execution.start()
+    const finalRun = await waitForRunTerminal(storage, setup.runId, 25_000)
+    await stopExecution(execution as never)
+    execution = null
+
+    assert.equal(finalRun.status, 'complete', `expected run complete, got ${finalRun.status}`)
+    const verifyEvents = listEventKinds(storage, setup.runId).filter(e => e.kind === 'v9.option7.verify_result')
+    assert.ok(verifyEvents.length >= 1, 'expected >=1 v9.option7.verify_result event')
+    const vr = verifyEvents[0]!.detail ?? {}
+    const sr = String(vr.scriptReason ?? '')
+    assert.ok(!sr.includes('script_failed'), `PG-C4 must NOT fail with script_failed: ${JSON.stringify(vr)}`)
+    assert.ok(!sr.includes('missing_baseline_readback_record'), `PG-C4 must include baseline readback: ${JSON.stringify(vr)}`)
+    assert.ok(!sr.includes('missing_final_readback_record'), `PG-C4 must include final readback: ${JSON.stringify(vr)}`)
+    assert.ok(Number(vr.hopCount ?? 0) >= 3, `expected >=3 hops (POST order -> PATCH rebind -> POST settle-race), got: ${JSON.stringify(vr)}`)
+  } finally {
+    if (execution) await stopExecution(execution as never).catch(() => undefined)
+    if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
+    try { storage?.close() } catch { /* ignore */ }
+    if (mock) await mock.close().catch(() => undefined)
+    if (paygrid) await paygrid.stop().catch(() => undefined)
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})

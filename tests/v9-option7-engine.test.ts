@@ -28,8 +28,10 @@ import { startPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { runProseRegexCheck } from '../scripts/check-no-prose-regex.ts'
 import { redact } from '../src/server/redact.ts'
+import { compileTraceToKovoVerifyScript } from '../src/server/trace-proof-compiler.ts'
 import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
 import { attachRawCapture } from '../src/server/v9/option7-coordinator.ts'
+import { hasDuplicateJsonKey, matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
 import { extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
 import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypotheses, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
 import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
@@ -1733,4 +1735,100 @@ test('18: V9-B9 planWhiteBoxHypotheses packs >=11 multi-service files under 120k
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('19: V9-B10 asyncNextStepHint suppresses 202/signedUrl verifyHint, query strips tool/callId metadata, duplicate-key detector & slug path hygiene work', async () => {
+  const origin = 'http://127.0.0.1:43099'
+  const seenQueries: Array<Readonly<Record<string, string>> | undefined> = []
+  const seenAssistantDeltas: string[] = []
+  const toolOutputs: Array<Record<string, unknown>> = []
+
+  const transport: Option7HttpTransport = async req => {
+    seenQueries.push(req.query)
+    if (req.method === 'POST' && req.path === '/v1/orgs/org_b/exports') {
+      return { status: 202, exchangeId: 'b_1', bodyText: JSON.stringify({ jobId: 'mh_job_export_1', status: 'queued' }) }
+    }
+    if (req.method === 'GET' && req.path === '/v1/exports/mh_job_export_1/url') {
+      return { status: 200, exchangeId: 'b_2', bodyText: JSON.stringify({ signedUrl: `${origin}/files/export/org_b/out.csv?sig=abc123456789` }) }
+    }
+    return { status: 200, exchangeId: 'b_3', bodyText: JSON.stringify({ ok: true }) }
+  }
+
+  let turn = 0
+  await runOption7V9Engine({
+    runId: 'run-v9-b10-hints',
+    allowedOrigins: [origin],
+    routes: [
+      { routeKey: `${origin} POST /v1/orgs/:org/exports`, origin, method: 'POST', pathTemplate: '/v1/orgs/:org/exports', authSchemes: [], isMutation: true, isAuthInfra: false, authoritative: true },
+    ],
+    principals: [{ id: 'dual_member', tenantId: 'org_b', role: 'viewer', privilegeTier: 'low', authState: 'active', multiTenant: true }],
+    transport,
+    verifier: async () => ({ verified: false, reason: 'unused' }),
+    turnDriver: async req => {
+      for (const m of req.messages) {
+        if (m.role === 'assistant') seenAssistantDeltas.push(m.content)
+        if (m.role === 'tool') { try { toolOutputs.push(JSON.parse(m.content) as Record<string, unknown>) } catch { /* ignore */ } }
+      }
+      turn += 1
+      if (turn === 1) {
+        return [{
+          tool: 'http_send', callId: 'call_1|fc_tmp_a', principalId: 'dual_member', origin, method: 'POST', path: '/v1/orgs/org_b/exports',
+          query: { tool: 'http_send', callId: 'call_1|fc_tmp_a', format: 'csv' },
+        }]
+      }
+      if (turn === 2) {
+        return [{ tool: 'http_send', callId: 'call_2|fc_tmp_b', principalId: 'dual_member', origin, method: 'GET', path: '/v1/exports/mh_job_export_1/url' }]
+      }
+      return [{ tool: 'complete', summary: 'done' }]
+    },
+  })
+
+  // 1) Internal tool/callId metadata stripped from outgoing wire query AND top-level assistant delta arguments
+  assert.deepEqual(seenQueries[0], { format: 'csv' }, `expected tool/callId stripped from query, got: ${JSON.stringify(seenQueries[0])}`)
+  const parsedDeltas = seenAssistantDeltas.map(d => JSON.parse(d) as { tool: string; arguments: Record<string, unknown> })
+  assert.ok(parsedDeltas.length >= 2 && parsedDeltas.every(d => !('callId' in d.arguments) && !('tool' in d.arguments)),
+    `assistant delta arguments must not contain top-level callId/tool: ${JSON.stringify(parsedDeltas)}`)
+
+  // 2) 202 Accepted and signedUrl stubs emit asyncNextStepHint and suppress verifyHint
+  const post202 = toolOutputs.find(o => o.status === 202)
+  assert.ok(typeof post202?.asyncNextStepHint === 'string' && post202.asyncNextStepHint.includes('do NOT call verify_chain'), `expected asyncNextStepHint on 202 stub, got: ${JSON.stringify(post202)}`)
+  assert.equal(post202?.verifyHint, undefined, '202 stub must NOT emit verifyHint')
+  const url200 = toolOutputs.find(o => o.status === 200 && typeof o.asyncNextStepHint === 'string')
+  assert.ok(url200, `expected asyncNextStepHint on signedUrl response, got: ${JSON.stringify(toolOutputs)}`)
+  assert.equal(url200.verifyHint, undefined, 'signedUrl stub must NOT emit verifyHint')
+
+  // 3) hasDuplicateJsonKey detects duplicate keys without collapsing them
+  assert.equal(hasDuplicateJsonKey('{"amountCents":150000,"beneficiary":"acct_1","amountCents":100}'), true)
+  assert.equal(hasDuplicateJsonKey('{"amountCents":100,"beneficiary":"acct_1"}'), false)
+
+  // 4) compileTraceToKovoVerifyScript never seals plain alphabetic org slugs like "quanta" in URL paths
+  const compiled = compileTraceToKovoVerifyScript({
+    submission: { title: 'Export slug hygiene', vulnClass: 'broken_access_control', exchangeIds: ['e1', 'e2'], terminalExchangeId: 'e2' },
+    exchanges: [
+      { exchangeId: 'e1', origin, method: 'GET', pathAndQuery: '/v1/me', persona: 'member_a', status: 200, responseJson: { org: { slug: 'quanta' } }, timestampMs: 1 },
+      { exchangeId: 'e2', origin, method: 'GET', pathAndQuery: '/v1/orgs/quanta/exports', persona: 'member_a', status: 200, responseJson: { exports: [{ id: 'mh_exp_1' }] }, timestampMs: 2 },
+    ],
+    runOrigin: origin,
+  })
+  assert.equal(compiled.ok, true)
+  assert.ok(compiled.script && !compiled.script.includes('ch.seal(step_1'), `plain org slug "quanta" must NOT be sealed into CapabilityVault, got:\n${compiled.script}`)
+  assert.ok(compiled.inferredBindings.some(b => b.kind === 'var' && b.selector === 'org.slug' && b.target === 'path'))
+
+  // 5) matchHostExchangeIds never mixes distinct tenants in fallback and picks numeric readback + race siblings for economic_conservation
+  const matched = matchHostExchangeIds(
+    {
+      terminal: { origin, method: 'POST', path: '/v1/orders/ord_1/settle-race', status: 200 },
+      hops: [{ hopId: 'hop_1', origin, method: 'POST', path: '/v1/orders/ord_1/settle-race', status: 200, personaId: 'member_a', derivations: [] }],
+    },
+    [
+      { exchangeId: 'ex_other', origin, method: 'GET', pathAndQuery: '/v1/balance', persona: 'member_b', status: 200, responseJson: { balanceCents: 999 } },
+      { exchangeId: 'ex_bal', origin, method: 'GET', pathAndQuery: '/v1/balance', persona: 'member_a', status: 200, responseJson: { balanceCents: 1000 } },
+      { exchangeId: 'ex_r1', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_1/settle-race', persona: 'member_a', status: 200 },
+      { exchangeId: 'ex_r2', origin, method: 'POST', pathAndQuery: '/v1/orders/ord_1/settle-race', persona: 'member_a', status: 200 },
+    ],
+    'economic_conservation',
+  )
+  assert.equal(matched.readbackExchangeId, 'ex_bal')
+  assert.ok(matched.exchangeIds.includes('ex_r1') && matched.exchangeIds.includes('ex_r2'), `expected race siblings included: ${JSON.stringify(matched)}`)
+  assert.ok(!matched.exchangeIds.includes('ex_other'), 'must never mix distinct-tenant persona exchanges')
 })

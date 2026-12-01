@@ -36,7 +36,7 @@ import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
-import { buildDerivedCryptoVerifyScript, matchHostExchangeIds } from './option7-helpers.ts'
+import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7Verifier, RawResponseCapture,
@@ -282,7 +282,7 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   host.storage.noteEndpointProbe({ runId: run.id, scopeRevision: run.scopeRevision, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, testedClass: 'v9_option7', source: 'surface_probe', status: res.status })
   // Host-only kernel trace keeps the raw capture (never model-visible); minting reads it via attachRawCapture.
   const traceBody = raw?.body ?? res.body, traceHeaders = { ...(raw?.headers ?? res.respHeaders) }
-  const reqJson = tryJson(req.body), respJson = tryJson(traceBody)
+  const reqJson = hasDuplicateJsonKey(req.body) ? undefined : tryJson(req.body), respJson = tryJson(traceBody)
   const mergedReqHeaders = Object.fromEntries([...Object.entries(res.reqHeaders), ...Object.entries(req.headers)].map(([k, v]) => [k.toLowerCase(), v]))
   e.recordedExchanges.push({
     exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, ...(usePersona && req.principalId ? { persona: req.principalId } : {}), requestHeaders: mergedReqHeaders,
@@ -344,7 +344,8 @@ function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: 
 }
 
 function vulnClassForInvariant(invariant: SecurityInvariant, draft: CompiledReplayDraft, isMultiTenantActor: boolean): string {
-  if (invariant.kind === 'tenant_isolation' && isMultiTenantActor) return 'cross_tenant_data_access'
+  if (draft.causalEdges.some(e => e.kind === 'derived_crypto_binding')) return 'webhook_forgery'
+  if ((invariant.kind === 'tenant_isolation' || (invariant.kind === 'privilege_boundary' && draft.hops.length >= 2)) && isMultiTenantActor) return 'cross_tenant_data_access'
   if (invariant.kind === 'state_conservation') return 'economic_conservation'
   if (invariant.kind === 'credential_revocation') return 'temporal_revocation'
   if (invariant.kind === 'trust_boundary_forgery') return 'cryptographic_scope_replay'
@@ -408,7 +409,7 @@ function createV9KernelVerifier(
     const actorMeta = personaMetadata.find(p => p.handle === actorHandle)
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
     const vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant)
-    const matched = matchHostExchangeIds(draft, recordedExchanges)
+    const matched = matchHostExchangeIds(draft, recordedExchanges, vulnClass)
     let scriptReason: string | undefined, floorReason: string | undefined
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
@@ -427,14 +428,23 @@ function createV9KernelVerifier(
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
       const derivedScript = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas })
       const attackerPersona = draft.hops.find(h => h.personaId)?.personaId
+      let compileExchanges = recordedExchanges, readbackExchangeId = matched.readbackExchangeId
+      if (!derivedScript && vulnClass === 'economic_conservation' && !readbackExchangeId) {
+        const rbReq = draft.terminal.readbacks.postMutation?.request ?? draft.terminal.readbacks.preMutation?.request
+        if (rbReq) {
+          readbackExchangeId = `v9-synth-rb-${randomUUID().slice(0, 8)}`
+          compileExchanges = [...recordedExchanges, { exchangeId: readbackExchangeId, origin: rbReq.origin, method: rbReq.method, pathAndQuery: rbReq.path, ...(rbReq.personaId ?? attackerPersona ? { persona: rbReq.personaId ?? attackerPersona } : {}), status: 200, timestampMs: Date.now() }]
+        }
+      }
       const compiled = derivedScript ? null : compileTraceToKovoVerifyScript({
         submission: {
           title: `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`,
           reproNotes: `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`,
           vulnClass, exchangeIds: matched.exchangeIds, ...(attackerPersona ? { attackerPersona } : {}),
           ...(matched.terminalExchangeId ? { terminalExchangeId: matched.terminalExchangeId } : {}), ...(matched.controlExchangeId ? { controlExchangeId: matched.controlExchangeId } : {}),
+          ...(readbackExchangeId ? { readbackExchangeId } : {}),
         },
-        exchanges: recordedExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
+        exchanges: compileExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
       })
       const script = derivedScript ?? (compiled?.ok ? compiled.script : undefined)
       if (!script) scriptReason = `compile: ${compiled?.uncompilableReasons.join('; ') || 'failed'}`

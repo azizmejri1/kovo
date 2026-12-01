@@ -237,6 +237,76 @@ export function coerceStringRecord(value: unknown): Record<string, string> {
   return out
 }
 
+const INTERNAL_TOOL_NAMES: ReadonlySet<string> = new Set(['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'read_source', 'grep_source', 'complete'])
+const ASYNC_STUB_KEYS: ReadonlySet<string> = new Set(['jobid', 'exportid', 'signedurl', 'downloadurl', 'pollurl', 'statusurl', 'traceurl'])
+const ASYNC_NEXT_STEP_HINT = '202/async job or download URL returned — do NOT call verify_chain on this stub! Poll the job/export/trace endpoint with the exact returned ID and fetch any returned signed/download URL to reach terminal impact, then call verify_chain on that terminal exchange.'
+
+/** Coerce `action.query` while stripping leaked internal tool metadata (`tool`, `callId`). */
+export function sanitizeQueryRecord(value: unknown): Record<string, string> | undefined {
+  if (!isPlainRecord(value)) return undefined
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof k !== 'string' || k.length === 0 || v === undefined || v === null) continue
+    const sv = String(v)
+    if (k === 'tool' && INTERNAL_TOOL_NAMES.has(sv)) continue
+    if (k === 'callId' && (sv.startsWith('call_') || sv.includes('|fc_'))) continue
+    out[k] = sv
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+/** Zero-RegExp scanner returning true when a raw JSON object string repeats any key in the same object scope. */
+export function hasDuplicateJsonKey(raw?: string): boolean {
+  if (typeof raw !== 'string') return false
+  const s = raw.trim()
+  if (s.length < 7 || s[0] !== '{') return false
+  const scopes: Array<Set<string> | null> = []
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i)
+    if (c === 123 /* { */) { scopes.push(new Set()); continue }
+    if (c === 91 /* [ */) { scopes.push(null); continue }
+    if (c === 125 /* } */ || c === 93 /* ] */) { scopes.pop(); continue }
+    if (c !== 34 /* " */) continue
+    const start = i + 1
+    let end = start
+    while (end < s.length) {
+      const ch = s.charCodeAt(end)
+      if (ch === 92 /* \ */) { end += 2; continue }
+      if (ch === 34) break
+      end += 1
+    }
+    const str = s.slice(start, end)
+    i = end
+    let j = end + 1
+    while (j < s.length && (s.charCodeAt(j) === 32 || s.charCodeAt(j) === 9 || s.charCodeAt(j) === 10 || s.charCodeAt(j) === 13)) j += 1
+    const top = scopes[scopes.length - 1]
+    if (top && j < s.length && s.charCodeAt(j) === 58 /* : */) {
+      if (top.has(str)) return true
+      top.add(str)
+    }
+  }
+  return false
+}
+
+/** Detect 202 Accepted or async job/signed-URL JSON stubs so the investigator polls/fetches instead of verifying the stub. */
+export function buildAsyncNextStepHint(status: number, bodyText?: string): string | undefined {
+  if (status === 202) return ASYNC_NEXT_STEP_HINT
+  if (status < 200 || status >= 300 || typeof bodyText !== 'string' || bodyText.length === 0) return undefined
+  let parsed: unknown = null
+  try { parsed = JSON.parse(bodyText.slice(0, MAX_MINT_PARSE_BYTES)) } catch { return undefined }
+  const q: Array<{ node: unknown; depth: number }> = [{ node: parsed, depth: 0 }]
+  for (let visited = 0; q.length > 0 && visited < 32; ) {
+    const { node, depth } = q.shift()!
+    if (!node || typeof node !== 'object' || Array.isArray(node)) continue
+    visited += 1
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim().length > 0 && ASYNC_STUB_KEYS.has(normalizeFieldKey(k))) return ASYNC_NEXT_STEP_HINT
+      if (depth < 2 && v && typeof v === 'object' && !Array.isArray(v)) q.push({ node: v, depth: depth + 1 })
+    }
+  }
+  return undefined
+}
+
 export function normalizeHttpOriginAndPath(
   rawOrigin: unknown,
   rawPath: unknown,
@@ -302,7 +372,7 @@ function isSensitivePath(pathTemplate: string): boolean {
 }
 
 export function buildVerifyHint(method: string, pathTemplate: string, status: number, exchangeId: string, mintedCount: number, unlockCount: number, capabilityId: string | undefined, principalId: string): string | undefined {
-  if (status < 200 || status >= 300) return undefined
+  if (status < 200 || status >= 300 || status === 202) return undefined
   const lowerPrincipal = principalId.toLowerCase()
   const isLowPriv = lowerPrincipal !== 'anon' && lowerPrincipal !== 'anonymous'
   if (!MUTATING_METHODS.has(method) && mintedCount === 0 && unlockCount === 0 && capabilityId === undefined && !(isLowPriv && isSensitivePath(pathTemplate))) return undefined
@@ -320,10 +390,23 @@ export interface DerivedScriptDraftView {
   readonly causalEdges: ReadonlyArray<{ readonly kind: string; readonly fromHopId: string; readonly toHopId: string; readonly sourceCapabilityId?: string; readonly alg?: string }>
 }
 
+const sameAccountOrAnon = (a?: string, b?: string): boolean => {
+  const na = (a ?? '').trim().toLowerCase(), nb = (b ?? '').trim().toLowerCase()
+  if (!na || !nb || na === 'anon' || na === 'anonymous' || nb === 'anon' || nb === 'anonymous') return true
+  return na === nb || na.split('__')[0] === nb.split('__')[0]
+}
+const hasFiniteNum = (node: unknown, d = 0): boolean => {
+  if (typeof node === 'number' && Number.isFinite(node)) return true
+  if (d > 2 || !node || typeof node !== 'object') return false
+  return (Array.isArray(node) ? node.slice(0, 8) : Object.values(node as Record<string, unknown>)).some(v => hasFiniteNum(v, d + 1))
+}
+const STATE_SNAPSHOT_SEGMENTS: ReadonlySet<string> = new Set(['balance', 'balances', 'ledger', 'wallet', 'wallets', 'credits', 'account', 'accounts'])
+
 export function matchHostExchangeIds(
   draft: Pick<DerivedScriptDraftView, 'terminal' | 'hops' | 'control'>,
   recorded: readonly DerivedScriptRecordedExchange[],
-): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string } {
+  vulnClass?: string,
+): { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string } {
   const used = new Set<string>()
   const pick = (origin: string, method: string, path: string, status?: number, maxIdx = recorded.length - 1): string | undefined => {
     const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0]
@@ -337,17 +420,46 @@ export function matchHostExchangeIds(
   }
   const terminalExchangeId = pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, draft.terminal.status)
   const termIdx = terminalExchangeId ? recorded.findIndex(ex => ex.exchangeId === terminalExchangeId) : recorded.length - 1
+  const termEx = termIdx >= 0 ? recorded[termIdx] : undefined
   const matchedHops: string[] = []
   for (let i = 0; i < draft.hops.length; i += 1) {
     const hop = draft.hops[i]!
     const id = i === draft.hops.length - 1 && terminalExchangeId ? terminalExchangeId : pick(hop.origin, hop.method, hop.path, hop.status, termIdx >= 0 ? termIdx : recorded.length - 1)
     if (id) matchedHops.push(id)
   }
-  const controlExchangeId = draft.control?.source === 'observed'
+  if (vulnClass === 'economic_conservation' && termEx && MUTATING_METHODS.has(termEx.method.toUpperCase())) {
+    const siblings = recorded.filter(ex => ex.exchangeId !== termEx.exchangeId && ex.origin.toLowerCase() === termEx.origin.toLowerCase()
+      && ex.method.toUpperCase() === termEx.method.toUpperCase() && ex.pathAndQuery === termEx.pathAndQuery && sameAccountOrAnon(ex.persona, termEx.persona)).slice(-9)
+    for (const s of siblings) if (!matchedHops.includes(s.exchangeId)) matchedHops.push(s.exchangeId)
+  }
+  let controlExchangeId = draft.control?.source === 'observed'
     ? pick(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
     : (pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 403) ?? pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 401))
-  const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded).filter(ex => ex.status >= 200 && ex.status < 300).map(ex => ex.exchangeId), ...matchedHops])]
-  return { exchangeIds: matchedHops.length >= 2 ? matchedHops : allOk, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(controlExchangeId ? { controlExchangeId } : {}) }
+  if (!controlExchangeId && vulnClass === 'temporal_revocation' && termEx) {
+    const denied = recorded.find(ex => (ex.status === 401 || ex.status === 403) && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.persona === termEx.persona)
+    if (denied) controlExchangeId = denied.exchangeId
+  }
+  let readbackExchangeId: string | undefined
+  if (vulnClass === 'economic_conservation' && termEx) {
+    const rbCands = recorded.filter(ex => ex.method.toUpperCase() === 'GET' && ex.status >= 200 && ex.status < 300
+      && ex.origin.toLowerCase() === termEx.origin.toLowerCase() && ex.exchangeId !== terminalExchangeId && sameAccountOrAnon(ex.persona, termEx.persona))
+      .map(ex => {
+        const json = ex.responseJson ?? (() => { try { return ex.responseBody ? JSON.parse(ex.responseBody) : null } catch { return null } })()
+        const segs = ex.pathAndQuery.split('?')[0]!.toLowerCase().split('/').filter(Boolean)
+        const snap = segs.some(s => STATE_SNAPSHOT_SEGMENTS.has(s)), num = hasFiniteNum(json), singleObj = Boolean(json && typeof json === 'object' && !Array.isArray(json))
+        const score = (snap ? 6 : 0) + (num ? 3 : 0) + (singleObj ? 2 : 0) + (segs[1] && termEx.pathAndQuery.toLowerCase().includes(`/${segs[1]}`) ? 1 : 0)
+        return { id: ex.exchangeId, score }
+      }).filter(c => c.score >= 3).sort((a, b) => b.score - a.score)
+    readbackExchangeId = rbCands[0]?.id
+  }
+  const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded)
+    .filter(ex => ex.status >= 200 && ex.status < 300 && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
+  return {
+    exchangeIds: matchedHops.length >= 2 ? matchedHops : allOk,
+    ...(terminalExchangeId ? { terminalExchangeId } : {}),
+    ...(controlExchangeId ? { controlExchangeId } : {}),
+    ...(readbackExchangeId ? { readbackExchangeId } : {}),
+  }
 }
 
 export interface DerivedScriptRecordedExchange {
@@ -369,79 +481,77 @@ function cleanScriptHeaders(headers?: Readonly<Record<string, string>>, dropHead
   return out
 }
 
-/** Synthesize a `kovo_verify` script for a `derived_crypto_binding` (`hmac_sign`) chain (including `4xx`-minted signing material). */
+/** Synthesize a `kovo_verify` script for a `derived_crypto_binding` (`hmac_sign`) chain (including `202` async jobs & `4xx` mints). */
 export function buildDerivedCryptoVerifyScript(input: {
-  readonly draft: DerivedScriptDraftView
-  readonly recordedExchanges: readonly DerivedScriptRecordedExchange[]
-  readonly matchedExchangeIds: readonly string[]
-  readonly controlExchangeId?: string
-  readonly vulnClass: string
-  readonly allowedPersonas: readonly string[]
+  readonly draft: DerivedScriptDraftView; readonly recordedExchanges: readonly DerivedScriptRecordedExchange[]
+  readonly matchedExchangeIds: readonly string[]; readonly controlExchangeId?: string
+  readonly vulnClass: string; readonly allowedPersonas: readonly string[]
 }): string | null {
   const edge = input.draft.causalEdges.find(e => e.kind === 'derived_crypto_binding')
-  if (!edge) return null
+  if (!edge || input.matchedExchangeIds.length !== input.draft.hops.length) return null
   const byId = new Map(input.recordedExchanges.map(ex => [ex.exchangeId, ex] as const))
-  if (input.matchedExchangeIds.length !== input.draft.hops.length) return null
   const hopPairs = input.draft.hops.map((hop, i) => ({ hop, ex: byId.get(input.matchedExchangeIds[i]!) }))
-  if (hopPairs.some(p => !p.ex)) return null
-  const fromIdx = hopPairs.findIndex(p => p.hop.hopId === edge.fromHopId)
-  const toIdx = hopPairs.findIndex(p => p.hop.hopId === edge.toHopId)
-  if (fromIdx < 0 || toIdx <= fromIdx) return null
+  const fromIdx = hopPairs.findIndex(p => p.hop.hopId === edge.fromHopId), toIdx = hopPairs.findIndex(p => p.hop.hopId === edge.toHopId)
+  if (hopPairs.some(p => !p.ex) || fromIdx < 0 || toIdx <= fromIdx) return null
   const mintEx = hopPairs[fromIdx]!.ex!, toHop = hopPairs[toIdx]!.hop, toEx = hopPairs[toIdx]!.ex!
-  const candidates = extractMintedCandidates({ status: mintEx.status, bodyText: mintEx.responseBody, headers: mintEx.responseHeaders })
-  const sealCand = candidates.find(c => c.kind === 'signing_key' && (c.source?.startsWith('$.') || c.source?.startsWith('header:')))
-    ?? candidates.find(c => c.source?.startsWith('$.') || c.source?.startsWith('header:'))
-  if (!sealCand?.source) return null
+  const cands = extractMintedCandidates({ status: mintEx.status, bodyText: mintEx.responseBody, headers: mintEx.responseHeaders })
+  const sealCand = cands.find(c => c.kind === 'signing_key' && (c.source?.startsWith('$.') || c.source?.startsWith('header:')))
+    ?? cands.find(c => c.source?.startsWith('$.') || c.source?.startsWith('header:'))
   const deriv = toHop.derivations.find(d => d.kind === 'hmac' && d.bindingLocation?.startsWith('header:')) ?? toHop.derivations[0]
   const sigHeader = deriv?.bindingLocation?.startsWith('header:') ? deriv.bindingLocation.slice(7).trim() : ''
-  if (!sigHeader) return null
-  const alg = deriv?.alg === 'sha512' ? 'sha512' : 'sha256'
-  const allowedSet = new Set(input.allowedPersonas)
+  if (!sealCand?.source || !sigHeader) return null
+  const alg = deriv?.alg === 'sha512' ? 'sha512' : 'sha256', allowedSet = new Set(input.allowedPersonas)
   const validAs = (p?: string): string | undefined => (p && p !== 'anon' && p !== 'anonymous' && (allowedSet.size === 0 || allowedSet.has(p)) ? p : undefined)
-  const ctrlEx = input.controlExchangeId ? byId.get(input.controlExchangeId) : undefined
-  const ctrlSrc = ctrlEx ?? toEx
-  const ctrlHeaders = cleanScriptHeaders(ctrlSrc.requestHeaders, ctrlEx ? undefined : sigHeader.toLowerCase())
+  const ctrlEx = input.controlExchangeId ? byId.get(input.controlExchangeId) : undefined, ctrlSrc = ctrlEx ?? toEx
+  const ctrlHdrs = cleanScriptHeaders(ctrlSrc.requestHeaders, ctrlEx ? undefined : sigHeader.toLowerCase())
   const ctrlBody = ctrlSrc.requestBody ?? (ctrlSrc.requestJson !== undefined ? JSON.stringify(ctrlSrc.requestJson) : undefined)
-  const ctrlAs = validAs(ctrlSrc.persona)
-  const ctrlOpts = [
-    `method: ${JSON.stringify(ctrlSrc.method)}`, ...(ctrlAs ? [`as: ${JSON.stringify(ctrlAs)}`] : []),
-    ...(Object.keys(ctrlHeaders).length > 0 ? [`headers: ${JSON.stringify(ctrlHeaders)}`] : []),
-    ...(ctrlBody !== undefined ? [`body: ${JSON.stringify(ctrlBody)}`] : []), `session: "ctrl_clean"`,
-  ]
+  const fmtOpts = (m: string, asP: string | undefined, hdrs: Record<string, string>, body?: string, extra: string[] = []): string =>
+    [`method: ${JSON.stringify(m)}`, ...(asP ? [`as: ${JSON.stringify(asP)}`] : []), ...(Object.keys(hdrs).length ? [`headers: ${JSON.stringify(hdrs)}`] : []), ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []), ...extra].join(', ')
   const lines: string[] = [
     'export default async function (ctx) {',
     `  const ch = ctx.chain(${JSON.stringify(`v9-hmac-${input.vulnClass}`)}, ${JSON.stringify(input.vulnClass)})`,
-    `  await ch.control(${JSON.stringify(`${ctrlSrc.origin}${ctrlSrc.pathAndQuery}`)}, { ${ctrlOpts.join(', ')} })`,
+    `  const ctrl = await ch.control(${JSON.stringify(`${ctrlSrc.origin}${ctrlSrc.pathAndQuery}`)}, { ${fmtOpts(ctrlSrc.method, validAs(ctrlSrc.persona), ctrlHdrs, ctrlBody, ['session: "ctrl_clean"'])} })`,
   ]
-  for (let i = 0; i < hopPairs.length; i += 1) {
-    const { hop, ex } = hopPairs[i]!, stepVar = `step_${i + 1}`, url = `${ex!.origin}${ex!.pathAndQuery}`
-    const asPersona = validAs(ex!.persona ?? hop.personaId)
-    if (i === toIdx) {
-      const payload = ex!.requestBody ?? (ex!.requestJson !== undefined ? JSON.stringify(ex!.requestJson) : '{}')
-      const baseHdrs = cleanScriptHeaders(ex!.requestHeaders, sigHeader.toLowerCase())
-      lines.push(`  const payload = ${JSON.stringify(payload)}`)
-      lines.push(`  const ${stepVar} = await ch.hop(${JSON.stringify(hop.hopId)}, async () => {`)
-      lines.push(`    const sig = await ctx.hmac_sign(keyCap, payload, ${JSON.stringify(alg)})`)
-      const hdrExpr = `{ ...${JSON.stringify(baseHdrs)}, ${JSON.stringify(sigHeader)}: sig.derivedHandle }`
-      const hopOpts = [`method: ${JSON.stringify(ex!.method)}`, ...(asPersona ? [`as: ${JSON.stringify(asPersona)}`] : []), `role: "probe"`, `headers: ${hdrExpr}`, `body: payload`]
-      lines.push(`    return ctx.http_send(${JSON.stringify(url)}, { ${hopOpts.join(', ')} })`)
-      lines.push('  })')
-      continue
-    }
-    const hdrs = cleanScriptHeaders(ex!.requestHeaders)
-    const body = ex!.requestBody ?? (ex!.requestJson !== undefined ? JSON.stringify(ex!.requestJson) : undefined)
-    const opts = [
-      `hopId: ${JSON.stringify(hop.hopId)}`, `method: ${JSON.stringify(ex!.method)}`, ...(asPersona ? [`as: ${JSON.stringify(asPersona)}`] : []),
-      ...(Object.keys(hdrs).length > 0 ? [`headers: ${JSON.stringify(hdrs)}`] : []), ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []),
-    ]
-    lines.push(`  const ${stepVar} = await ch.step(${JSON.stringify(url)}, { ${opts.join(', ')} })`)
-    if (i === fromIdx) {
-      const sealSelector = sealCand.source.startsWith('header:') ? `header: ${JSON.stringify(sealCand.source.slice(7))}` : `jsonPath: ${JSON.stringify(sealCand.source)}`
-      lines.push(`  const keyCap = await ch.seal(${stepVar}, { ${sealSelector}, kind: "hmac_key" })`)
+  let asyncIdx = -1, asyncJobId = '', asyncJobKey = ''
+  for (let i = fromIdx - 1; i >= 0; i -= 1) {
+    const ex = hopPairs[i]!.ex!, j = ex.responseJson as Record<string, unknown> | undefined
+    const k = j && typeof j === 'object' ? (['jobId', 'job_id', 'id'].find(f => typeof j[f] === 'string' && mintEx.pathAndQuery.includes(String(j[f])))) : undefined
+    if (ex.status === 202 && k) { asyncIdx = i; asyncJobId = String(j![k]); asyncJobKey = k; break }
+  }
+  const setupEnd = asyncIdx >= 0 ? asyncIdx : fromIdx
+  for (let i = 0; i < setupEnd; i += 1) {
+    const { hop, ex } = hopPairs[i]!, body = ex!.requestBody ?? (ex!.requestJson !== undefined ? JSON.stringify(ex!.requestJson) : undefined)
+    lines.push(`  await ctx.http_send(${JSON.stringify(`${ex!.origin}${ex!.pathAndQuery}`)}, { ${fmtOpts(ex!.method, validAs(ex!.persona ?? hop.personaId), cleanScriptHeaders(ex!.requestHeaders), body, ['role: "setup"'])} })`)
+  }
+  if (asyncIdx >= 0) {
+    const { hop, ex } = hopPairs[asyncIdx]!, body = ex!.requestBody ?? (ex!.requestJson !== undefined ? JSON.stringify(ex!.requestJson) : undefined)
+    lines.push(`  const step_async = await ch.step(${JSON.stringify(`${ex!.origin}${ex!.pathAndQuery}`)}, { ${fmtOpts(ex!.method, validAs(ex!.persona ?? hop.personaId), cleanScriptHeaders(ex!.requestHeaders), body, [`hopId: ${JSON.stringify(hop.hopId)}`])} })`)
+    lines.push(`  const jobCap = await ch.seal(step_async, { jsonPath: ${JSON.stringify(`$.${asyncJobKey}`)} })`)
+    const pollPair = hopPairs.slice(asyncIdx + 1, fromIdx).find(p => p.ex!.method.toUpperCase() === 'GET' && p.ex!.pathAndQuery.includes(asyncJobId))
+    if (pollPair?.ex) {
+      const pe = pollPair.ex, pAs = validAs(pe.persona ?? pollPair.hop.personaId), [pre, post] = pe.pathAndQuery.split(asyncJobId)
+      const pUrl = `\`${pe.origin}${pre}\${step_async.json?.${asyncJobKey}}${post ?? ''}\``
+      const pj = pe.responseJson as Record<string, unknown> | undefined, nestedStatus = pj?.job && typeof pj.job === 'object' ? (pj.job as Record<string, unknown>).status : undefined
+      const pred = typeof nestedStatus === 'string' ? `{ status: 200, jsonPath: "$.job.status", equals: ${JSON.stringify(nestedStatus)} }` : `{ status: 200 }`
+      lines.push(`  await ctx.await_async({ pollRequest: { url: ${pUrl}, method: "GET", ${pAs ? `as: ${JSON.stringify(pAs)}, ` : ''}role: "setup" }, matchPredicate: ${pred}, triggerExchangeId: step_async.exchangeId })`)
     }
   }
-  const impact = `Verified ${input.vulnClass} via ${hopPairs.length}-hop derived HMAC signing chain on ${input.draft.terminal.method} ${input.draft.terminal.path}.`
-  lines.push(`  return await ch.prove({ claimedImpact: ${JSON.stringify(impact)}, terminalExchange: step_${hopPairs.length} })`)
+  const mHop = hopPairs[fromIdx]!.hop, mAs = validAs(mintEx.persona ?? mHop.personaId), mBody = mintEx.requestBody ?? (mintEx.requestJson !== undefined ? JSON.stringify(mintEx.requestJson) : undefined)
+  const mintUrl = asyncIdx >= 0 ? `\`${mintEx.origin}${mintEx.pathAndQuery.split(asyncJobId)[0]}\${jobCap}${mintEx.pathAndQuery.split(asyncJobId)[1] ?? ''}\`` : JSON.stringify(`${mintEx.origin}${mintEx.pathAndQuery}`)
+  lines.push(`  const step_mint = await ch.step(${mintUrl}, { ${fmtOpts(mintEx.method, mAs, cleanScriptHeaders(mintEx.requestHeaders), mBody, [`hopId: ${JSON.stringify(mHop.hopId)}`])} })`)
+  const sealSel = sealCand.source.startsWith('header:') ? `header: ${JSON.stringify(sealCand.source.slice(7))}` : `jsonPath: ${JSON.stringify(sealCand.source)}`
+  lines.push(`  const keyCap = await ch.seal(step_mint, { ${sealSel}, kind: "hmac_key" })`)
+  const payload = toEx.requestBody ?? (toEx.requestJson !== undefined ? JSON.stringify(toEx.requestJson) : '{}')
+  const baseHdrs = cleanScriptHeaders(toEx.requestHeaders, sigHeader.toLowerCase()), toAs = validAs(toEx.persona ?? toHop.personaId)
+  lines.push(`  const payload = ${JSON.stringify(payload)}`)
+  lines.push(`  const step_term = await ch.hop(${JSON.stringify(toHop.hopId)}, async () => {`)
+  lines.push(`    const sig = await ctx.hmac_sign(keyCap, payload, ${JSON.stringify(alg)})`)
+  const capExpr = `capability: { handle: sig.derivedHandle, target: "header", headerName: ${JSON.stringify(sigHeader)} }`
+  lines.push(`    return ctx.http_send(${JSON.stringify(`${toEx.origin}${toEx.pathAndQuery}`)}, { ${fmtOpts(toEx.method, toAs, baseHdrs, undefined, ['role: "probe"', capExpr, 'body: payload'])} })`)
+  lines.push('  })')
+  const impact = `Verified ${input.vulnClass} via derived HMAC signing chain on ${input.draft.terminal.method} ${input.draft.terminal.path}.`
+  lines.push(`  const proof = await ch.prove({ control: ctrl, claimedImpact: ${JSON.stringify(impact)}, terminalExchange: step_term })`)
+  lines.push(`  return ctx.result({ title: ${JSON.stringify(`v9 ${input.vulnClass} on ${input.draft.terminal.method} ${input.draft.terminal.path}`)}, severity: "high", description: proof.reason || ${JSON.stringify(impact)} })`)
   lines.push('}')
   return lines.join('\n')
 }

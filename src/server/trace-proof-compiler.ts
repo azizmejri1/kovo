@@ -223,6 +223,9 @@ const isEligible = (v: string, blocked: ReadonlySet<string>): boolean => { const
 const canSeal = (v: string, blocked: ReadonlySet<string>): boolean => isEligible(v, blocked) && shannonEntropy(v.trim()) >= 1.2
 const canSealSource = (src: ExtractedSource, blocked: ReadonlySet<string>): boolean =>
   src.kind === 'jsonUrlQuery' ? (src.value.trim().length >= 8 && isEligible(src.value, blocked) && shannonEntropy(src.value.trim()) >= 1.5) : canSeal(src.value, blocked)
+const PLAIN_SLUG_RE = /^[a-z][a-z_-]{1,31}$/i
+const isPlainNonSecretSlug = (src: ExtractedSource): boolean =>
+  src.kind === 'jsonPath' && !src.isSecretKey && !isSignedUrlSource(src) && PLAIN_SLUG_RE.test(src.value.trim()) && !/\d/.test(src.value.trim())
 const isShortDynamicId = (src: ExtractedSource, blocked: ReadonlySet<string>): boolean => {
   const t = src.value.trim()
   return src.kind === 'jsonPath' && Boolean(src.isIdKey) && t.length >= 2 && t.length <= 16 && !blocked.has(t.toLowerCase()) && !SHORT_SKIP_RE.test(t) && (/^\d{2,}$/.test(t) || (/[a-z]/i.test(t) && /\d/.test(t)))
@@ -368,7 +371,7 @@ function addCompiledEdge(st: BindingState, edge: CompiledEdge): void {
 }
 function bindLeafValue(st: BindingState, plan: StepPlan, src: ExtractedSource, toStepIdx: number, target: string, encode: boolean): string | undefined {
   const toStep = toStepIdx + 1; plan.usesDynamicUrlOrBody = true; plan.dynamicDepSteps.add(src.stepIdx)
-  if (canSealSource(src, st.blocked)) {
+  if (canSealSource(src, st.blocked) && !isPlainNonSecretSlug(src)) {
     const signedUrl = isSignedUrlSource(src)
     const s = getOrCreateSeal(st, src, signedUrl ? 'signed_url' : 'generic_secret')
     addCompiledEdge(st, { kind: 'value_binding', fromStepIdx: src.stepIdx, toStepIdx, capVar: s.varName })
@@ -459,7 +462,7 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
       for (const [k] of qEntries) counts.set(k, (counts.get(k) ?? 0) + 1)
       for (const [k, v] of qEntries) {
         const src = lookup(v, true); if (!src) { kept.push({ k, raw: v }); continue }
-        if (canSealSource(src, st.blocked) && (isOpaque(src.value, src, st.blocked, k) || src.kind === 'jsonUrlQuery' || isSignedUrlSource(src))) {
+        if (canSealSource(src, st.blocked) && !isPlainNonSecretSlug(src) && (isOpaque(src.value, src, st.blocked, k) || src.kind === 'jsonUrlQuery' || isSignedUrlSource(src))) {
           plan.usesDynamicUrlOrBody = true; plan.dynamicDepSteps.add(src.stepIdx); plan.hasSealedUrlOrBodyDep = true
           const s = getOrCreateSeal(st, src, isSignedUrlSource(src) ? 'signed_url' : 'generic_secret')
           addCompiledEdge(st, { kind: 'value_binding', fromStepIdx: src.stepIdx, toStepIdx, capVar: s.varName })
@@ -547,20 +550,26 @@ function linkMutatingStateTransitions(st: BindingState, terminalIdx: number, all
     const srcEx = st.plans[i]!.exchange, method = srcEx.method.toUpperCase(), isReadOnly = READ_ONLY_METHODS.has(method)
     const isGetPrime = isReadOnly && allowGetCachePrime && method === 'GET' && srcEx.status >= 200 && srcEx.status < 300
       && ![...st.plans[i]!.dynamicDepSteps].some(d => st.plans[d]!.exchange.status === 202)
+    const isMutPrime = !isReadOnly && allowGetCachePrime && srcEx.status >= 200 && srcEx.status < 300
     if (isReadOnly && !isGetPrime) continue
     for (let j = i + 1; j <= terminalIdx; j += 1) {
       if (!reachable.has(j)) continue
       const dstEx = st.plans[j]!.exchange
+      const pSrc = srcEx.persona?.trim().toLowerCase(), pDst = dstEx.persona?.trim().toLowerCase()
+      const sameAccount = !pSrc || !pDst || pSrc === pDst || pSrc.split('__')[0] === pDst.split('__')[0]
       if (isGetPrime) {
         const canLink = j === terminalIdx || st.edges.some(e => e.fromStepIdx === j && e.kind === 'value_binding')
         if (!canLink || st.edges.some(e => e.toStepIdx === j)) continue
-        const pSrc = srcEx.persona?.trim().toLowerCase(), pDst = dstEx.persona?.trim().toLowerCase()
-        if (pSrc && pDst && pSrc !== pDst) continue
+        if (!sameAccount) continue
         if (cleanControlPath(srcEx.pathAndQuery) === cleanControlPath(dstEx.pathAndQuery) && canonicalNonAuthQuery(srcEx.pathAndQuery) === canonicalNonAuthQuery(dstEx.pathAndQuery)) continue
       }
       const sharedVar = [...st.plans[i]!.boundVars].find(v => st.plans[j]!.boundVars.has(v))
       const sharedLit = sharedVar ? undefined : entByStep[i]!.find(ent => entByStep[j]!.includes(ent))
-      const primeEnt = isGetPrime ? (entByStep[j]![0] ?? entByStep[i]![0] ?? `cache:${srcEx.persona?.trim() || cleanControlPath(dstEx.pathAndQuery)}`) : undefined
+      const canMutPrime = isMutPrime && !sharedVar && !sharedLit && sameAccount
+        && (j === terminalIdx || st.edges.some(e => e.fromStepIdx === j && e.kind === 'value_binding'))
+        && !st.edges.some(e => e.toStepIdx === j)
+        && !(cleanControlPath(srcEx.pathAndQuery) === cleanControlPath(dstEx.pathAndQuery) && canonicalNonAuthQuery(srcEx.pathAndQuery) === canonicalNonAuthQuery(dstEx.pathAndQuery))
+      const primeEnt = (isGetPrime || canMutPrime) ? (entByStep[j]![0] ?? entByStep[i]![0] ?? `cache:${srcEx.persona?.trim() || cleanControlPath(dstEx.pathAndQuery)}`) : undefined
       const entityExpr = sharedVar ? `String(${sharedVar})` : sharedLit ? JSON.stringify(sharedLit) : primeEnt ? JSON.stringify(primeEnt) : undefined
       if (!entityExpr) continue
       addCompiledEdge(st, { kind: 'state_transition_binding', fromStepIdx: i, toStepIdx: j, entityExpr })

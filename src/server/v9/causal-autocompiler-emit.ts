@@ -17,6 +17,74 @@ const FORBIDDEN_HEADER_NAME_RE = /^(?:authorization|proxy-authorization|cookie)$
 const AUTHORIZATION_HEADER_RE = /^authorization$/i
 const JSON_PATH_RE = /^\$\.([A-Za-z0-9_.-]+)$/
 const MUTATING_TIERS: ReadonlySet<ImpactTier> = new Set(['privileged_state_mutation', 'resource_mutation'])
+const PREREQ_MUTATING: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const PREREQ_READ: ReadonlySet<string> = new Set(['GET', 'HEAD'])
+const PREREQ_VERSION_RE = /^v\d+$/i
+const PREREQ_ID_SEG_RE = /^(?:\d+|[0-9a-f]{8,}|[a-z]{2,10}_[A-Za-z0-9_-]{4,}|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)$/i
+
+const baseAccountOf = (personaId?: string): string => {
+  const norm = (personaId ?? '').trim().toLowerCase()
+  return !norm || norm === 'anon' || norm === 'anonymous' ? '' : (norm.split('__')[0] ?? '')
+}
+const sameActorOrAccount = (a?: string, b?: string): boolean => {
+  const na = (a ?? '').trim().toLowerCase(), nb = (b ?? '').trim().toLowerCase()
+  if (!na || !nb || na === 'anon' || na === 'anonymous' || nb === 'anon' || nb === 'anonymous') return false
+  return na === nb || baseAccountOf(na) === baseAccountOf(nb)
+}
+const pathEntityIds = (path: string): string[] =>
+  path.split('?')[0]!.split('/').filter(s => s.length >= 4 && !PREREQ_VERSION_RE.test(s) && PREREQ_ID_SEG_RE.test(s))
+const collectionPrefixOf = (path: string): string =>
+  path.split('?')[0]!.toLowerCase().split('/').find(s => s.length > 0 && !PREREQ_VERSION_RE.test(s)) ?? ''
+
+/** Select up to `maxCount` bounded prior stateful prerequisite exchanges (2xx writes, 202 async triggers, or dual-account primes). */
+export function selectStatefulPrerequisites(params: {
+  exchanges: readonly BrokerExchangeRecord[]
+  target: BrokerExchangeRecord
+  excluded: ReadonlySet<string>
+  depth: number
+  maxCount: number
+  resourceFamilyOf: (path: string) => string
+  chronologicalKey: (ex: Pick<BrokerExchangeRecord, 'seq' | 'timestamp' | 'exchangeId'>) => string
+}): BrokerExchangeRecord[] {
+  const { exchanges, target, excluded, depth, maxCount, resourceFamilyOf, chronologicalKey } = params
+  if (maxCount <= 0) return []
+  const targetIs4xx5xx = depth >= 1 && target.status >= 400 && target.status < 600
+  const targetIs2xx = target.status >= 200 && target.status < 300
+  if (!targetIs4xx5xx && !targetIs2xx) return []
+  const targetIds = new Set(pathEntityIds(target.path))
+  const targetColl = collectionPrefixOf(target.path)
+  const targetIsReadAtRoot = depth === 0 && PREREQ_READ.has(target.method)
+  const sharesEntity = (ex: BrokerExchangeRecord): boolean => targetIds.size > 0 && pathEntityIds(ex.path).some(id => targetIds.has(id))
+  const cands = exchanges.filter(prior => {
+    if (prior.seq >= target.seq || prior.status < 200 || prior.status >= 300) return false
+    if (prior.exchangeId === target.exchangeId || excluded.has(prior.exchangeId)) return false
+    if (prior.origin === target.origin && prior.method === target.method && prior.path === target.path && prior.personaId === target.personaId) return false
+    const sameOrig = prior.origin === target.origin, sameAcc = sameActorOrAccount(prior.personaId, target.personaId)
+    const isMut = PREREQ_MUTATING.has(prior.method), isRead = PREREQ_READ.has(prior.method)
+    if (targetIs4xx5xx) return sameOrig && isMut
+    if (!sameAcc) return false
+    const entMatch = sharesEntity(prior), collMatch = targetColl.length > 0 && collectionPrefixOf(prior.path) === targetColl
+    if (!sameOrig && !(isMut && (entMatch || collMatch))) return false
+    if (isMut) return !targetIsReadAtRoot || entMatch || collMatch || prior.status === 202
+    return isRead && (entMatch || (prior.personaId !== target.personaId && sameAcc))
+  })
+  cands.sort((a, b) =>
+    Number(sharesEntity(b)) - Number(sharesEntity(a))
+    || Number(b.status === 202) - Number(a.status === 202)
+    || Number(PREREQ_MUTATING.has(b.method)) - Number(PREREQ_MUTATING.has(a.method))
+    || Number(b.personaId === target.personaId) - Number(a.personaId === target.personaId)
+    || compareStr(chronologicalKey(b), chronologicalKey(a)),
+  )
+  const out: BrokerExchangeRecord[] = [], seenFam = new Set<string>()
+  const cap = targetIs4xx5xx ? 1 : maxCount
+  for (const c of cands) {
+    const key = `${c.origin}|${c.method}|${resourceFamilyOf(c.path)}`
+    if (seenFam.has(key)) continue
+    seenFam.add(key); out.push(c)
+    if (out.length >= cap) break
+  }
+  return out
+}
 
 export interface EmitCapInfo {
   handle: string

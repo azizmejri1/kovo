@@ -380,7 +380,8 @@ class Option7Engine implements Option7ToolContext {
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
         if (action.tool === 'verify_chain') act.verifyCalls += 1
         const summary = await executeInvestigatorAction(this, branchId, asset, action)
-        this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: action }) })
+        const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
+        this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
         if (action.tool === 'complete') settled = true
       }

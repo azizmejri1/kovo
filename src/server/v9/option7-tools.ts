@@ -25,8 +25,8 @@ import { redact, type NamedSecret } from '../redact.ts'
 import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
 import {
-  buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord, normalizeHttpOriginAndPath,
-  summarizeText, type GridCapabilityTransport,
+  buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
+  normalizeHttpOriginAndPath, sanitizeQueryRecord, summarizeText, type GridCapabilityTransport,
 } from './option7-helpers.ts'
 import type { EngineHttpResponse, InvestigatorAction, Option7ConfirmedFinding, Option7EngineDeps, Option7HttpTransport, Option7RaceTransport, RawResponseCapture } from './option7-coordinator.ts'
 
@@ -253,7 +253,7 @@ async function executeHttpSend(
     return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   }
   const headers = withCapabilityHeaders(ctx, action.headers, capabilityId)
-  const query = isPlainRecord(action.query) ? coerceStringRecord(action.query) : undefined
+  const query = sanitizeQueryRecord(action.query)
   const body = Array.isArray(action.duplicateKeyEntries)
     ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries)
     : (typeof action.body === 'string' ? action.body : undefined)
@@ -346,13 +346,14 @@ async function executeHttpSend(
       ctx.notes.push(`capability matrix probe failed for '${mintedId}': ${(err instanceof Error ? err.message : String(err)).slice(0, 160)}`)
     }
   }
-  const verifyHint = buildVerifyHint(method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId)
+  const asyncNextStepHint = buildAsyncNextStepHint(response.status, ctx.rawCapture(response)?.body ?? response.bodyText)
+  const verifyHint = asyncNextStepHint ? undefined : buildVerifyHint(method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId)
   const retryHint = renderWritePersonaRetryHint({ method, pathTemplate, status: response.status, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds() })
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,
     ...(minted.length > 0 ? { mintedCapabilities: minted, mintedTransports, capabilitiesMinted } : {}),
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
-    ...(verifyHint !== undefined ? { verifyHint } : {}),
+    ...(asyncNextStepHint !== undefined ? { asyncNextStepHint } : {}), ...(verifyHint !== undefined ? { verifyHint } : {}),
     ...(retryHint !== undefined ? { retryHint } : {}),
     bodyPreview: redactForPreview(response, ctx),
   })

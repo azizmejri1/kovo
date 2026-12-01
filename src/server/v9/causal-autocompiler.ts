@@ -16,7 +16,7 @@
 import type { z } from 'zod'
 import type { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import type { CausalEdgeBinding } from '../composite-receipt.ts'
-import { buildReplaySpec, buildSnippet, clampText, compareStr, pathAndQueryOf } from './causal-autocompiler-emit.ts'
+import { buildReplaySpec, buildSnippet, clampText, compareStr, pathAndQueryOf, selectStatefulPrerequisites } from './causal-autocompiler-emit.ts'
 
 // --- Constants (all literal; zero dynamic RegExp) ----------------------------
 const DEFAULT_MAX_DEPTH = 8, MAX_WALK_DEPTH = 8
@@ -258,17 +258,12 @@ function normalizeRun(input: CausalChainCompileInput): NormalizedRun {
 }
 
 // --- Backwards provenance walk (cycle-safe, depth-bounded) --------------------
-function findPrerequisiteMutation(run: NormalizedRun, ex: BrokerExchangeRecord, active: Set<string>): BrokerExchangeRecord | undefined {
-  const candidates = run.exchanges.filter(prior => prior.seq < ex.seq && prior.origin === ex.origin && MUTATING_METHODS.has(prior.method)
-    && is2xx(prior.status) && prior.exchangeId !== ex.exchangeId && !active.has(prior.exchangeId))
-  if (candidates.length === 0) return undefined
-  candidates.sort((a, b) => Number(b.personaId === ex.personaId) - Number(a.personaId === ex.personaId) || compareStr(chronologicalKey(b), chronologicalKey(a)))
-  return candidates[0]
-}
+const MAX_STATEFUL_PREREQS = 3
 
 function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number): WalkResult {
   const keptIds = new Set<string>(), edges: EdgeDraft[] = [], edgeKeys = new Set<string>()
   const cycleBreaks: CycleBreakRecord[] = [], depthTruncations: DepthTruncationRecord[] = [], active = new Set<string>()
+  let prereqAdded = 0
   const walk = (exchangeId: string, depth: number): void => {
     if (active.has(exchangeId)) return
     keptIds.add(exchangeId), active.add(exchangeId)
@@ -284,9 +279,13 @@ function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number
       if (!keptIds.has(minter)) walk(minter, depth + 1)
     }
     const ex = run.byId.get(exchangeId)
-    if (!walkedParent && depth >= 1 && ex && ex.status >= 400 && ex.status < 600 && depth + 1 <= maxDepth) {
-      const prereq = findPrerequisiteMutation(run, ex, active)
-      if (prereq && !keptIds.has(prereq.exchangeId)) walk(prereq.exchangeId, depth + 1)
+    if (!walkedParent && ex && depth + 1 <= maxDepth && prereqAdded < MAX_STATEFUL_PREREQS) {
+      const excluded = new Set([...active, ...keptIds])
+      const prereqs = selectStatefulPrerequisites({
+        exchanges: run.exchanges, target: ex, excluded, depth, maxCount: Math.min(MAX_STATEFUL_PREREQS - prereqAdded, maxDepth - depth),
+        resourceFamilyOf, chronologicalKey,
+      })
+      for (const prereq of prereqs) { keptIds.add(prereq.exchangeId); prereqAdded += 1 }
     }
     active.delete(exchangeId)
   }

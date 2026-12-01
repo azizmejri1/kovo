@@ -464,4 +464,62 @@ describe('V9-A4 causal autocompiler — edge cases and security invariants', () 
     assert.equal(draft.control.source, 'synthesized')
     assert.equal(draft.control.request.headers?.['x-webhook-signature'], undefined, 'synthesized control must strip forged HMAC signature header')
   })
+
+  test('V9-B10: stateful prerequisite hops preserved across permission prime -> export, 202 async render -> trace -> HMAC, and cross-origin order -> rebind -> race', () => {
+    // 1) Stateful permission prime -> export (no explicit cap edge)
+    const permDraft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_perm', seq: 1, method: 'POST', path: '/v1/orgs/org_a/permissions', status: 200, personaId: 'dual_member__org_a' }),
+        mkEx({ exchangeId: 'ex_exp', seq: 2, method: 'POST', path: '/v1/orgs/org_b/exports', status: 202, personaId: 'dual_member' }),
+      ],
+      capabilityNodes: [],
+      terminalExchangeId: 'ex_exp',
+    })
+    assert.deepEqual(permDraft.hops.map(h => h.exchangeId), ['ex_perm', 'ex_exp'])
+
+    // 2) 200 trace mint keeps prior PATCH -> POST render 202 -> GET job prerequisites
+    const rawSalt = 'pg_c2_trace_salt_abcdef123456'
+    const c2Draft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_tpl', seq: 1, method: 'PATCH', path: '/v1/invoice-templates/tpl_1', status: 200, personaId: 'member_a', body: { footer: 'hook' } }),
+        mkEx({ exchangeId: 'ex_ren', seq: 2, method: 'POST', path: '/v1/invoices/inv_1/render', status: 202, personaId: 'member_a' }),
+        mkEx({ exchangeId: 'ex_job', seq: 3, method: 'GET', path: '/v1/jobs/mh_job_pdf_1', status: 200, personaId: 'member_a' }),
+        mkEx({ exchangeId: 'ex_trc', seq: 4, method: 'GET', path: '/v1/jobs/mh_job_pdf_1/trace', status: 200, personaId: 'member_a', mintedCapabilities: ['cap:cap1'] }),
+        mkEx({
+          exchangeId: 'ex_wh', seq: 5, method: 'POST', path: '/v1/webhooks/settlement', status: 200, personaId: 'anon',
+          headers: { 'x-signature': 'deadbeef01234567' }, body: { tenantId: 'org_a', amountCents: 100 },
+          consumedCapabilities: ['cap:cap1'],
+          derivedCryptoBindings: [{ kind: 'hmac', alg: 'sha256', inputHandles: ['cap:cap1'], outputHandle: 'cap:hmac_1', bindingLocation: 'header:x-signature' }],
+        }),
+      ],
+      capabilityNodes: [
+        mkCap({ capabilityId: 'cap1', handle: 'cap:cap1', kind: 'signing_key', mintedByExchangeId: 'ex_trc', bindingLocation: 'signing_key', sourceSelector: '$.leakedSecret', secretValueForRedaction: rawSalt }),
+      ],
+      terminalExchangeId: 'ex_wh',
+    })
+    assert.deepEqual(c2Draft.hops.map(h => h.exchangeId), ['ex_tpl', 'ex_ren', 'ex_job', 'ex_trc', 'ex_wh'])
+
+    // 3) Cross-origin order creation -> rebind -> settle-race
+    const c4Draft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_ord', seq: 1, origin: PUBLIC, method: 'POST', path: '/v1/orders', status: 201, personaId: 'member_a' }),
+        mkEx({ exchangeId: 'ex_reb', seq: 2, origin: PORTAL, method: 'PATCH', path: '/v1/orders/mh_ord_7/rebind', status: 200, personaId: 'member_a' }),
+        mkEx({ exchangeId: 'ex_rac', seq: 3, origin: PORTAL, method: 'POST', path: '/v1/orders/mh_ord_7/settle-race', status: 200, personaId: 'member_a' }),
+      ],
+      capabilityNodes: [],
+      terminalExchangeId: 'ex_rac',
+    })
+    assert.deepEqual(c4Draft.hops.map(h => h.exchangeId), ['ex_ord', 'ex_reb', 'ex_rac'])
+
+    // 4) Unrelated root GET /v1/me must NOT pull in unrelated prior mutations
+    const meDraft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_o1', seq: 1, method: 'POST', path: '/v1/orders', status: 201, personaId: 'member_a' }),
+        mkEx({ exchangeId: 'ex_me', seq: 2, method: 'GET', path: '/v1/me', status: 200, personaId: 'member_a' }),
+      ],
+      capabilityNodes: [],
+      terminalExchangeId: 'ex_me',
+    })
+    assert.deepEqual(meDraft.hops.map(h => h.exchangeId), ['ex_me'])
+  })
 })
