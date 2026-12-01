@@ -4,7 +4,8 @@ description: >-
   Use when cutting a Kovo release. Runs the gated release end to end: preflight
   (latest semver tag, commits since it, defaulting to the latest already-green
   `Verify Kovo` SHA on `origin/main` so CI queues never stall a cut; lazy
-  hotfix branches from tags), a short tagged version prompt that waits for explicit user
+  hotfix branches from tags), a short tagged version prompt (default: `-rc.1`
+  prerelease first, promoted to the final tag after smoke) that waits for explicit user
   confirmation, dispatching `.github/workflows/release.yml`, watching the run
   and surfacing the second-party `release` environment approval URL, verifying
   both GHCR images, and a clean-room KVM/QEMU smoke VM
@@ -28,10 +29,19 @@ Constants used below:
   with leading `v`, e.g. `v0.8.0` or `v0.8.0-rc.1`), `ref` (branch or SHA on
   `main`, default `main`), `publish_latest` (boolean, default `true`; forced to
   `false` for prereleases).
-- Jobs: `prepare` (Validate release candidate) → `approve-and-tag` (Human
-  release approval & push tag, `environment: release`) → `publish-containers`
-  (Build & publish multi-arch containers) → `publish-release` (Publish GitHub
-  Release).
+- Jobs: `prepare` (Validate release candidate) → `candidate-smoke` (Pre-tag
+  candidate container smoke) → `approve-and-tag` (Human release approval & push
+  tag, `environment: release`) → `publish-containers` (Build & publish
+  multi-arch containers) → `publish-release` (Publish GitHub Release).
+- `candidate-smoke` is the **pre-tag gate**: it checks out the exact validated
+  `prepare` SHA, builds `kovo-worker:release-candidate` and
+  `kovo:release-candidate` locally (`load: true`, nothing pushed to GHCR, no git
+  tag), and runs `scripts/docker-smoke.sh` plus `scripts/docker-prod-smoke.sh`
+  (USER 10001 boot with `/var/run/docker.sock` mounted, `GET /health`, SSR
+  `GET /`, CLI `--help`, and a `--rm` sibling worker spawned over the socket).
+  A broken container image fails here — before the `release` approval opens,
+  before any tag is pushed, and before `:latest` moves. The same script gates
+  every `main` push in `verify.yml` (`docker-and-boundaries`).
 - Images: `ghcr.io/kovo-sh/kovo:<version>` and
   `ghcr.io/kovo-sh/kovo-worker:<version>` (plus `vMAJOR.MINOR` and, when
   `publish_latest`, `latest` for non-prereleases).
@@ -117,13 +127,28 @@ Constants used below:
    **wait for explicit user confirmation before triggering anything**:
 
    ```text
-   RELEASE-VER: a (v0.0.3 patch) | b (v0.1.0 minor) | c (v0.0.3-rc.1 prerelease)
+   RELEASE-VER: a (v0.0.5-rc.1 prerelease — recommended) | b (v0.0.5 patch) | c (v0.1.0 minor)
    RELEASE-LATEST: yes | no
    RELEASE-REF: a (<GREEN_SHA> already green — recommended) | b (<TIP_SHA> wait for CI)
    ```
 
-   - `a` patch bump, `b` minor bump, `c` prerelease `-rc.1` of the patch bump.
-   - `RELEASE-LATEST` maps to `publish_latest`; prereleases always force `no`.
+   - **`a` (recommended default): `-rc.1` prerelease-first.** Cut the `-rc.1`
+     prerelease of the next patch (e.g. `v0.0.5-rc.1`, dispatched with
+     `publish_latest=false`), run the Stage 4 clean-room KVM live-LLM smoke
+     against `https://will.dyad.sh/`, and once it prints `SMOKE: PASS`
+     immediately offer the one-tag promotion prompt (Stage 5, step 3):
+
+     ```text
+     RELEASE-PROMOTE: yes (cut final v0.0.5 on same verified SHA with publish_latest=true) | no
+     ```
+
+     Users and `:latest` only ever see a final tag whose exact SHA already
+     passed `candidate-smoke` and the clean-room VM smoke as an `-rc`.
+   - `b` direct patch release and `c` direct minor release skip the `-rc.1`
+     step; use them only when the user explicitly selects them.
+   - If an `-rc.N` for the next version already exists, propose `-rc.(N+1)`.
+   - `RELEASE-LATEST` maps to `publish_latest`; prereleases (including the
+     default `a`) always force `no`, so omit the line or show `no` for `a`.
    - Include the `RELEASE-REF` line **only when `GREEN_SHA != TIP_SHA`** (short
      SHAs, plus how many commits ahead the tip is); omit it when they match.
      `a` keeps `TARGET_SHA=GREEN_SHA`; `b` waits for the tip's CI (step 2).
@@ -199,7 +224,9 @@ Constants used below:
 
 3. **Fail fast:** if `conclusion != "success"`, report the failing job name(s)
    from `.jobs[] | select(.conclusion != "success") | .name` and the run URL,
-   and stop. Do not run the smoke VM against a partial release.
+   and stop. Do not run the smoke VM against a partial release. A
+   `candidate-smoke` failure means the approval never opened and no tag or
+   image was published: fix it on `main` and re-dispatch the same version.
 
 4. Verify both GHCR images exist and record their digests:
 
@@ -275,7 +302,21 @@ Constants used below:
    Teardown:       VM destroyed, workdir + key file removed
    ```
 
-3. If the smoke failed after a successful publish, say so plainly and offer
+3. **Prerelease promotion (default `-rc.1` flow).** When the release was an
+   `-rc.N` prerelease and the VM smoke printed `SMOKE: PASS`, immediately ask:
+
+   ```text
+   RELEASE-PROMOTE: yes (cut final v0.0.5 on same verified SHA with publish_latest=true) | no
+   ```
+
+   On an explicit `yes`, re-run Stage 1 step 4 for the final tag, then Stages
+   2–3 with the **same `TARGET_SHA`** (`-f version=<final> -f ref=<TARGET_SHA>
+   -f publish_latest=true`). `candidate-smoke` re-gates the rebuilt images and
+   the second party approves the final tag as usual. Re-running the Stage 4 VM
+   smoke for the final tag is optional (offer it; the `-rc` already covered this
+   SHA). On `no`, silence, or `SMOKE: FAIL`, do not promote.
+
+4. If the smoke failed after a successful publish, say so plainly and offer
    options with a tagged prompt (e.g. `RELEASE-FOLLOWUP: a (hotfix + patch
    release) | b (mark prerelease) | c (investigate first)`). Never delete tags
    or releases without explicit user confirmation.
