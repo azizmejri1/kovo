@@ -374,9 +374,10 @@ export function defaultRunPrimaryOpus(ctx: AdjudicationContext): AdjudicatorResp
   return parsed
 }
 
-/** Default Gemini fallback runner: `opencode run -m google-gemini/gemini-4-argon <prompt>`. */
+/** Default Gemini fallback runner: `opencode run -m opencode-go/gemini-4-argon --auto --archived <prompt>`. */
 export function defaultRunFallbackGemini(ctx: AdjudicationContext): AdjudicatorResponse {
-  const res = spawnSync('opencode', ['run', '-m', FALLBACK_ADJUDICATOR_MODEL, buildAdjudicationPrompt(ctx)], {
+  const cliModel = process.env.KOVO_BENCH_OPENCODE_GEMINI_MODEL || 'opencode-go/gemini-4-argon'
+  const res = spawnSync('opencode', ['run', '-m', cliModel, '--auto', '--archived', buildAdjudicationPrompt(ctx)], {
     encoding: 'utf8', timeout: ADJUDICATOR_TIMEOUT_MS, maxBuffer: MAX_CHILD_BUFFER,
   })
   if (res.error) return { status: 'error', error: `spawn:${res.error.message}` }
