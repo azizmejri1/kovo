@@ -2,8 +2,9 @@
 name: release-kovo
 description: >-
   Use when cutting a Kovo release. Runs the gated release end to end: preflight
-  (latest semver tag, commits since it, green `Verify Kovo` CI on the target
-  `origin/main` SHA), a short tagged version prompt that waits for explicit user
+  (latest semver tag, commits since it, defaulting to the latest already-green
+  `Verify Kovo` SHA on `origin/main` so CI queues never stall a cut; lazy
+  hotfix branches from tags), a short tagged version prompt that waits for explicit user
   confirmation, dispatching `.github/workflows/release.yml`, watching the run
   and surfacing the second-party `release` environment approval URL, verifying
   both GHCR images, and a clean-room KVM/QEMU smoke VM
@@ -47,21 +48,49 @@ Constants used below:
 
 ## Stage 1 — Preflight & Version Confirmation
 
-1. Refresh tags and find the previous release:
+1. Refresh `origin/main` and tags, find the previous release, and resolve both
+   candidate SHAs — the moving tip (`TIP_SHA`) and the **latest commit on
+   `origin/main` that already has a completed, successful `Verify Kovo`
+   (`verify.yml`) run** (`GREEN_SHA`):
 
    ```bash
-   git fetch --tags --prune origin
+   git fetch --tags --prune origin main
    PREV_TAG="$(git tag -l 'v*' --sort=-v:refname | head -n 1)"   # e.g. v0.0.2
-   TARGET_SHA="$(git rev-parse origin/main)"
-   git log --oneline "${PREV_TAG}..origin/main"
+   TIP_SHA="$(git rev-parse origin/main)"
+   # Successful Verify Kovo runs on main (API `status=success` filters on conclusion).
+   GREEN_RUN_SHAS="$(gh api "repos/kovo-sh/kovo/actions/workflows/verify.yml/runs?branch=main&status=success&per_page=100" \
+     --jq '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .head_sha')"
+   # Walk main newest-first; the first already-green commit is GREEN_SHA.
+   GREEN_SHA="$(git rev-list --first-parent --max-count=300 origin/main \
+     | grep -Fx -f <(printf '%s\n' "$GREEN_RUN_SHAS") | head -n 1)"
+   # Latest Verify Kovo run (any state) on the tip.
+   gh api "repos/kovo-sh/kovo/actions/workflows/verify.yml/runs?head_sha=${TIP_SHA}&per_page=20" \
+     --jq '.workflow_runs[0] | {status, conclusion, html_url}'
    ```
 
-   Summarize the commits since `PREV_TAG` in a few bullets (features, fixes,
-   notable risk). If there are zero commits, stop and tell the user there is
-   nothing to release.
+2. Choose `TARGET_SHA` — **default to the latest already-green SHA so cutting a
+   release never stalls on CI queues** (parallel swarm merges keep the tip's
+   run `queued`/`in_progress`, and `main` push runs share one concurrency group,
+   so intermediate tips are often superseded/`cancelled`):
 
-2. Confirm `Verify Kovo` (`verify.yml`) passed on the exact target SHA — the
-   workflow's `prepare` job enforces the same rule, so fail early here:
+   - `GREEN_SHA == TIP_SHA` → `TARGET_SHA="$TIP_SHA"`; use it directly.
+   - Tip run `in_progress` / `queued` / `pending` / `cancelled` / not yet created,
+     and `git merge-base --is-ancestor "$GREEN_SHA" origin/main` succeeds →
+     default `TARGET_SHA="$GREEN_SHA"`, note how far behind it is
+     (`git rev-list --count "${GREEN_SHA}..${TIP_SHA}"` commits ahead on the
+     tip), and offer the `RELEASE-REF` choice in step 5. Only wait for the tip's
+     CI when the user explicitly picks `b`; then watch it as a background check
+     (never spin-loop) and re-run this step once it completes.
+   - Tip run `completed` with `conclusion` `failure` / `timed_out` → `main` is
+     red: report the run URL and stop. Releasing the older `GREEN_SHA` instead
+     requires an explicit user request.
+   - No `GREEN_SHA` found, or `GREEN_SHA` is already contained in `PREV_TAG`
+     (`git merge-base --is-ancestor "$GREEN_SHA" "$PREV_TAG"`) → there is no
+     new verified commit to release; report the tip run URL and stop.
+
+   Then confirm `Verify Kovo` passed on the exact `TARGET_SHA` — the workflow's
+   `prepare` job enforces the same rule (plus ancestry of `origin/main`), so
+   fail early here:
 
    ```bash
    gh api "repos/kovo-sh/kovo/actions/workflows/verify.yml/runs?head_sha=${TARGET_SHA}&per_page=20" \
@@ -71,22 +100,56 @@ Constants used below:
    Require `conclusion == "success"`. If it is missing, in progress, or failed,
    report the run URL and stop — do not dispatch the release.
 
-3. Confirm the candidate tag does not already exist
+3. Summarize what ships:
+
+   ```bash
+   git log --oneline "${PREV_TAG}..${TARGET_SHA}"
+   ```
+
+   Summarize the commits since `PREV_TAG` in a few bullets (features, fixes,
+   notable risk). If there are zero commits, stop and tell the user there is
+   nothing to release.
+
+4. Confirm the candidate tag does not already exist
    (`git ls-remote --exit-code --tags origin "refs/tags/<ver>"` must fail).
 
-4. Propose the next version with the repo's short tagged reply format and
+5. Propose the next version with the repo's short tagged reply format and
    **wait for explicit user confirmation before triggering anything**:
 
    ```text
    RELEASE-VER: a (v0.0.3 patch) | b (v0.1.0 minor) | c (v0.0.3-rc.1 prerelease)
    RELEASE-LATEST: yes | no
+   RELEASE-REF: a (<GREEN_SHA> already green — recommended) | b (<TIP_SHA> wait for CI)
    ```
 
    - `a` patch bump, `b` minor bump, `c` prerelease `-rc.1` of the patch bump.
    - `RELEASE-LATEST` maps to `publish_latest`; prereleases always force `no`.
+   - Include the `RELEASE-REF` line **only when `GREEN_SHA != TIP_SHA`** (short
+     SHAs, plus how many commits ahead the tip is); omit it when they match.
+     `a` keeps `TARGET_SHA=GREEN_SHA`; `b` waits for the tip's CI (step 2).
    - Include `PREV_TAG`, `TARGET_SHA` (short), the commit count, and the passing
      `Verify Kovo` run URL in the same message.
    - Do not proceed on silence or an ambiguous reply. Re-ask with the same tags.
+
+### Release-ref policy: pinned green SHA + lazy hotfix branches
+
+- A release pins one **exact, already-verified commit SHA on `main`**
+  (`-f ref=<TARGET_SHA>`). There are no long-lived release branches up front;
+  `main` stays the only integration branch and the tag is the release record.
+- Only if a surgical patch is needed **after `main` has moved on** (and
+  shipping the current green `main` is not acceptable), branch lazily from the
+  release tag and cherry-pick the fix:
+
+  ```bash
+  git checkout -b release/vX.Y vX.Y.0
+  git cherry-pick -x <fix-sha-already-on-main>
+  ```
+
+  Land the fix on `main` first, then cherry-pick it. Today `release.yml`'s
+  `prepare` job rejects commits that are not ancestors of `origin/main` and
+  `verify.yml` only runs on `main` pushes and PRs, so the first real hotfix
+  must also extend both workflows to cover `release/*` (a reviewed change)
+  before dispatching `vX.Y.(Z+1)` from that branch.
 
 ## Stage 2 — Trigger `.github/workflows/release.yml`
 

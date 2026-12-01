@@ -123,6 +123,67 @@ test('release-kovo SKILL.md covers preflight, confirmation, approval watch, imag
   assert.match(skill, /Never print, echo, log, or paste the OpenRouter API key/)
 })
 
+test('release-kovo SKILL.md defaults Stage 1 to the latest already-green origin/main SHA', () => {
+  const skill = readSkill()
+  const stage1 = skill.slice(
+    skill.indexOf('## Stage 1 — Preflight & Version Confirmation'),
+    skill.indexOf('## Stage 2 — Trigger'),
+  )
+  assert.ok(stage1.length > 0, 'Stage 1 section must exist')
+  for (const needle of [
+    'git fetch --tags --prune origin main',
+    'TIP_SHA="$(git rev-parse origin/main)"',
+    'GREEN_SHA',
+    'actions/workflows/verify.yml/runs?branch=main&status=success',
+    'select(.status == "completed" and .conclusion == "success")',
+    'actions/workflows/verify.yml/runs?head_sha=${TIP_SHA}',
+    '`GREEN_SHA == TIP_SHA`',
+    'git merge-base --is-ancestor "$GREEN_SHA" origin/main',
+    'TARGET_SHA="$GREEN_SHA"',
+    'git rev-list --count "${GREEN_SHA}..${TIP_SHA}"',
+    'actions/workflows/verify.yml/runs?head_sha=${TARGET_SHA}',
+    'git log --oneline "${PREV_TAG}..${TARGET_SHA}"',
+    'RELEASE-REF: a (<GREEN_SHA> already green — recommended) | b (<TIP_SHA> wait for CI)',
+    'only when `GREEN_SHA != TIP_SHA`',
+  ]) {
+    assert.ok(stage1.includes(needle), `Stage 1 must mention: ${needle}`)
+  }
+  assert.match(stage1, /in_progress/)
+  assert.match(stage1, /pending/)
+  assert.match(stage1, /never stalls on CI queues/)
+  // Steps stay ordered: resolve SHAs → choose TARGET_SHA → summarize → tag check → tagged prompt.
+  let last = -1
+  for (const step of [/^1\. Refresh `origin\/main`/m, /^2\. Choose `TARGET_SHA`/m, /^3\. Summarize what ships/m, /^4\. Confirm the candidate tag/m, /^5\. Propose the next version/m]) {
+    const idx = stage1.search(step)
+    assert.ok(idx > last, `Stage 1 step ${step} missing or out of order`)
+    last = idx
+  }
+  assert.ok(
+    stage1.indexOf('RELEASE-REF:') > stage1.indexOf('RELEASE-VER:'),
+    'RELEASE-REF belongs in the same tagged prompt as RELEASE-VER',
+  )
+})
+
+test('release-kovo SKILL.md documents the pinned-SHA + lazy hotfix release-branch policy', () => {
+  const skill = readSkill()
+  const heading = '### Release-ref policy: pinned green SHA + lazy hotfix branches'
+  const start = skill.indexOf(heading)
+  assert.ok(start > skill.indexOf('## Stage 1 —'), 'policy subsection must live inside Stage 1')
+  assert.ok(start < skill.indexOf('## Stage 2 —'), 'policy subsection must precede Stage 2')
+  const policy = skill.slice(start, skill.indexOf('## Stage 2 —'))
+  assert.match(policy, /exact, already-verified commit SHA on `main`/)
+  assert.match(policy, /no long-lived release branches up front/)
+  assert.match(policy, /after `main` has moved on/)
+  assert.ok(policy.includes('git checkout -b release/vX.Y vX.Y.0'), 'hotfix branches are cut lazily from the release tag')
+  assert.match(policy, /git cherry-pick -x /)
+  assert.match(policy, /Land the fix on `main` first/)
+  // The policy must stay honest about what release.yml enforces today.
+  const workflow = readFileSync(WORKFLOW_PATH, 'utf8')
+  if (workflow.includes('merge-base --is-ancestor "$sha" origin/main')) {
+    assert.match(policy, /rejects commits that are not ancestors of `origin\/main`/)
+  }
+})
+
 test('release-kovo SKILL.md stays in lockstep with release.yml inputs, jobs, and environment', () => {
   const skill = readSkill()
   const workflow = readFileSync(WORKFLOW_PATH, 'utf8')
