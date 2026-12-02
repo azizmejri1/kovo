@@ -31,6 +31,7 @@ import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../ve
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import { serializeVerifierByOrigin } from './verify-origin-queue.ts'
 import { isNamedPersona, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
 import {
@@ -717,7 +718,10 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   })
   const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
   const coverage = createV9CoverageLedger(host, run, assignment.id)
-  const v9Verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage)
+  const v9Verifier = serializeVerifierByOrigin(createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage), {
+    signal: host.signal,
+    onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
+  })
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
 
   const onFact = (fact: Option7FactRecord): void => {

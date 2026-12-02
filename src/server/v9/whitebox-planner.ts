@@ -9,9 +9,8 @@
  */
 import { readFileSync } from 'node:fs'
 import { basename, dirname, extname } from 'node:path'
-import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
+import type { CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
-import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { Option7TurnDriver } from './option7-coordinator.ts'
 import { correlateServiceOrigins } from './prompt-views.ts'
 import {
@@ -19,10 +18,19 @@ import {
 } from './multirepo-layout.ts'
 import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { collectJailedSourceFiles, type CandidateFile } from './whitebox-source-walk.ts'
+import {
+  hasWorkspaceMonorepoApps, normalizeAssetKey, parseCodeGuidedFields, parseRouteToken, parseSourceFileRef, runShardedAppAudit,
+  type AppAuditUnit, type AppShardAuditResult, type CodeGuidedAuthState, type CodeGuidedHypothesis,
+  type GuardAnomalySummary, type HypothesisEvidenceSource, type ScaLeadSummary,
+  type ShardedAuditBudgetTelemetry, type StaticRouteSummary, type VerificationHint,
+} from './whitebox-app-auditor.ts'
 import { resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
-export type { WhiteBoxPlanExtractSource }
+export type {
+  WhiteBoxPlanExtractSource, AppAuditUnit, AppShardAuditResult, CodeGuidedAuthState, CodeGuidedHypothesis,
+  GuardAnomalySummary, HypothesisEvidenceSource, ScaLeadSummary, ShardedAuditBudgetTelemetry, StaticRouteSummary, VerificationHint,
+}
 
 export interface WhiteBoxPlanChunkResult {
   readonly chunkIndex: number; readonly files: readonly string[]; readonly sourceChars: number; readonly promptChars: number
@@ -40,10 +48,17 @@ export interface WhiteBoxPlanStats {
   readonly reposDetected?: number; readonly reposPacked?: number; readonly repoOriginBindings?: number; readonly walkTruncated?: boolean
   /** Selection telemetry: resolved cap, deduped candidates before the cap, selected hypotheses per repo key. */
   readonly hypothesisCap?: number; readonly candidateHypotheses?: number; readonly hypothesesPerRepo?: Readonly<Record<string, number>>; readonly reposWithHypotheses?: number
+  /** Sharded per-app auditor telemetry (populated when running in `sharded_app` mode). */
+  readonly auditMode?: 'chunked' | 'sharded_app'
+  readonly appShardsTotal?: number; readonly appShardsSucceeded?: number
+  readonly followUpTurnsTotal?: number; readonly followUpFilesReadTotal?: number
+  readonly deterministicPromotedCount?: number
+  readonly budgetTelemetry?: ShardedAuditBudgetTelemetry
+  readonly shardResults?: readonly AppShardAuditResult[]
 }
 
 export interface WhiteBoxPlanResult extends WhiteBoxPlanStats {
-  readonly hypotheses: readonly CodeAuditHypothesis[]
+  readonly hypotheses: readonly CodeGuidedHypothesis[]
   readonly chunksTotal: number; readonly chunksSucceeded: number; readonly parseFailures: number
   readonly chunkResults: readonly WhiteBoxPlanChunkResult[]
 }
@@ -60,11 +75,21 @@ export interface WhiteBoxPlanInput {
   readonly onStats?: (stats: WhiteBoxPlanStats) => void
   /** Explicit hypothesis cap / run USD budget bounding the repo-scaled cap (`resolveWhiteBoxHypothesisCap`). */
   readonly maxHypotheses?: number; readonly budgetUsd?: number
+  /** Optional WB-1/WB-2 typed inputs (plug directly into the sharded per-app auditor). */
+  readonly appUnits?: readonly AppAuditUnit[]
+  readonly staticRoutes?: readonly StaticRouteSummary[]
+  readonly guardAnomalies?: readonly GuardAnomalySummary[]
+  readonly scaLeads?: readonly ScaLeadSummary[]
+  /** Explicitly force sharded per-app auditing on/off (auto-enabled for workspace monorepos or WB-1/WB-2 inputs). */
+  readonly shardedAudit?: boolean
+  /** Max iterative `read_app_files` follow-up turns per app shard (0..2; default 2 in sharded mode). */
+  readonly maxFollowUpTurns?: number
+  readonly maxFilesPerApp?: number; readonly maxCharsPerApp?: number; readonly maxAppShards?: number
 }
 
 interface PackedFileBlock { readonly relPath: string; readonly clusterKey: string; readonly score: number; readonly block: string; readonly routeHints: readonly string[] }
 interface PlannerChunk { readonly index: number; readonly files: readonly string[]; readonly packedSource: string }
-interface RankedCandidate { readonly hypothesis: CodeAuditHypothesis; readonly hopCount: number; readonly routeSignature?: string }
+interface RankedCandidate { readonly hypothesis: CodeGuidedHypothesis; readonly hopCount: number; readonly routeSignature?: string }
 
 const DEFAULT_MAX_SOURCE_CHARS = 120_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 16_000
 const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000
@@ -74,7 +99,6 @@ const MAX_CROSS_INDEX_CHARS = 2_000, MAX_XRAY_BRIEF_CHARS = 2_400, MAX_REPO_BIND
 // Banner + instruction framing around packed source (banner file list is capped so it always fits).
 const MAX_BANNER_FILES_CHARS = 360, PROMPT_FRAME_RESERVE_CHARS = 720
 const MAX_PACKED_FILES = 32, MAX_LINE_CHARS = 240
-const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const ROUTE_CALL_MARKERS: readonly string[] = ['.get(', '.post(', '.put(', '.patch(', '.delete(', '.all(']
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
   trust_boundary_forgery: 'webhook', credential_revocation: 'auth_config', documents_storage: 'upload_storage', compute_deploy: 'outbound_fetch',
@@ -340,30 +364,6 @@ function groupBlocksIntoChunks(blocks: readonly PackedFileBlock[], chunkSourceCa
   return bins.map((bin, idx) => ({ index: idx + 1, files: [...new Set(bin.blocks.map(b => b.relPath))], packedSource: bin.blocks.map(b => b.block).join('\n\n') }))
 }
 
-function parseRouteToken(rawRoute: string): { method?: string; pathTemplate?: string; origin?: string } {
-  let method: string | undefined, pathTemplate: string | undefined, origin: string | undefined
-  for (const part of rawRoute.trim().split(' ').map(s => s.trim()).filter(Boolean)) {
-    const upper = part.toUpperCase()
-    if (!method && HTTP_METHODS.has(upper)) { method = upper; continue }
-    if (part.startsWith('/')) { pathTemplate = normalizePathTemplate(part); break }
-    if (part.startsWith('http://') || part.startsWith('https://')) {
-      try { const u = new URL(part); origin = u.origin.toLowerCase(); pathTemplate = normalizePathTemplate(u.pathname); break } catch { /* ignore */ }
-    }
-  }
-  return { ...(method ? { method } : {}), ...(pathTemplate ? { pathTemplate } : {}), ...(origin ? { origin } : {}) }
-}
-
-function parseSourceFileRef(raw: string): { file?: string; line?: number } {
-  const cleaned = normRel(raw)
-  if (!cleaned) return {}
-  const colon = cleaned.lastIndexOf(':')
-  if (colon > 0) {
-    const maybeLine = Number(cleaned.slice(colon + 1))
-    if (Number.isInteger(maybeLine) && maybeLine > 0) return { file: cleaned.slice(0, colon), line: maybeLine }
-  }
-  return { file: cleaned }
-}
-
 function resolveServiceOriginHints(input: {
   explicit?: Readonly<Record<string, readonly string[]>>; allowedOrigins: readonly string[]
   authXRay?: AuthXRayReport | null; packedPaths: readonly string[]; layout?: RepoLayout; bindings?: readonly RepoOriginBinding[]
@@ -391,18 +391,7 @@ function resolveServiceOriginHints(input: {
   return base
 }
 
-function normalizeAssetKey(raw?: string): string | undefined {
-  if (!raw) return undefined
-  let out = '', prev = false
-  for (const ch of raw.trim().toLowerCase()) {
-    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) { out += ch; prev = false }
-    else if (!prev && out.length > 0) { out += '_'; prev = true }
-  }
-  while (out.endsWith('_')) out = out.slice(0, -1)
-  return out.length > 0 ? out : undefined
-}
-
-interface MergedHypothesisSelection { readonly hypotheses: CodeAuditHypothesis[]; readonly candidateCount: number; readonly perRepo: Readonly<Record<string, number>> }
+interface MergedHypothesisSelection { readonly hypotheses: CodeGuidedHypothesis[]; readonly candidateCount: number; readonly perRepo: Readonly<Record<string, number>> }
 
 function normalizeAndMergeHypotheses(
   rawItems: readonly unknown[],
@@ -435,11 +424,13 @@ function normalizeAndMergeHypotheses(
     const detail = [title, repoTag, invariant ? `[${invariant}]` : '', extraRoutes, steps.length > 0 ? steps.join(' ') : ''].filter(Boolean).join(' — ').slice(0, 600)
     const hopCount = Math.max(routes.length, steps.length, 1)
     const routeSignature = parsedRoute.pathTemplate && invariant ? `${origin ?? ''}|${parsedRoute.method ?? 'GET'}|${parsedRoute.pathTemplate}|${invariant.toLowerCase()}` : undefined
-    const hyp: CodeAuditHypothesis = {
+    const guided = parseCodeGuidedFields(item, sourceFiles, parsedFile.file, repo?.key)
+    const hyp: CodeGuidedHypothesis = {
       id: 'wb_plan_tmp', ...(origin ? { origin } : {}), ...(parsedRoute.method ? { method: parsedRoute.method } : {}),
       ...(parsedRoute.pathTemplate ? { pathTemplate: parsedRoute.pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
       ...(parsedFile.file ? { file: parsedFile.file } : {}), ...(parsedFile.line !== undefined ? { line: parsedFile.line } : {}),
       ...(sinkKind ? { sinkKind } : {}), ...(assetKey ? { assetKey, category: assetKey } : {}), priority, summary: title.slice(0, 200), detail,
+      ...guided,
     }
     const candidate: RankedCandidate = { hypothesis: hyp, hopCount, ...(routeSignature ? { routeSignature } : {}) }
     const titleKey = title.toLowerCase()
@@ -543,10 +534,18 @@ export function resolveWbPlanConcurrency(explicit?: number, env: NodeJS.ProcessE
   return Number.isFinite(raw) ? Math.max(1, Math.min(WB_PLAN_CONCURRENCY_CEILING, Math.floor(raw))) : DEFAULT_WB_PLAN_CONCURRENCY
 }
 
+function shouldUseShardedAudit(input: WhiteBoxPlanInput, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (input.shardedAudit === false) return false
+  if (input.shardedAudit === true) return true
+  if ((input.appUnits?.length ?? 0) > 0 || (input.staticRoutes?.length ?? 0) > 0 || (input.guardAnomalies?.length ?? 0) > 0 || (input.scaLeads?.length ?? 0) > 0) return true
+  if (env.KOVO_WB_SHARDED_AUDITOR?.trim() === '1') return true
+  return hasWorkspaceMonorepoApps(input.repoDir)
+}
+
 /**
- * Pack repo-jailed source into <=28 KB service/module-grouped chunks and run parallel structured
- * tool-call turns (`submit_whitebox_hypotheses`) with resilient text fallback and explicit
- * per-chunk error/parse telemetry (never silently swallowing parse or driver failures).
+ * Pack repo-jailed source into <=28 KB service/module-grouped chunks (or per-App-Unit shards when
+ * sharded auditing is active) and run parallel structured tool-call turns (`submit_whitebox_hypotheses`)
+ * with resilient text fallback and explicit per-chunk/per-shard telemetry.
  */
 export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): Promise<WhiteBoxPlanResult> {
   const startedAt = Date.now()
@@ -561,6 +560,35 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
   }
   if (input.signal?.aborted) {
     return finish({ hypotheses: [], filesPacked: 0, sourceChars: 0, hypothesesCount: 0, chunksTotal: 0, chunksSucceeded: 0, parseFailures: 0, chunkResults: [], error: 'aborted' })
+  }
+  if (shouldUseShardedAudit(input)) {
+    const sharded = await runShardedAppAudit({
+      repoDir: input.repoDir, authXRay: input.authXRay, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas,
+      serviceOriginMap: input.serviceOriginMap, liveRoutes: input.liveRoutes, turnDriver: input.turnDriver, signal: input.signal,
+      appUnits: input.appUnits, staticRoutes: input.staticRoutes, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads,
+      maxParallelShards: input.maxParallelChunks, maxFollowUpTurns: input.maxFollowUpTurns,
+      maxFilesPerApp: input.maxFilesPerApp, maxCharsPerApp: input.maxCharsPerApp, maxAppShards: input.maxAppShards,
+      maxHypotheses: input.maxHypotheses, budgetUsd: input.budgetUsd,
+    })
+    const chunkResults: WhiteBoxPlanChunkResult[] = sharded.shardResults.map(s => ({
+      chunkIndex: s.shardIndex, files: s.files, sourceChars: s.sourceChars, promptChars: s.promptChars,
+      status: s.status === 'empty' ? 'ok' : s.status, ...(s.source ? { source: s.source } : {}),
+      hypothesesCount: s.hypothesesCount, elapsedMs: s.elapsedMs,
+      ...(s.error ? { error: s.error } : {}), ...(s.repairAttempted ? { repairAttempted: s.repairAttempted } : {}),
+    }))
+    return finish({
+      hypotheses: sharded.hypotheses, filesPacked: sharded.filesPacked, sourceChars: sharded.sourceChars,
+      hypothesesCount: sharded.hypothesesCount, auditMode: 'sharded_app',
+      chunksTotal: sharded.appShardsTotal, chunksSucceeded: sharded.appShardsSucceeded, parseFailures: sharded.parseFailures,
+      chunkResults, appShardsTotal: sharded.appShardsTotal, appShardsSucceeded: sharded.appShardsSucceeded,
+      followUpTurnsTotal: sharded.followUpTurnsTotal, followUpFilesReadTotal: sharded.followUpFilesReadTotal,
+      deterministicPromotedCount: sharded.deterministicPromotedCount, budgetTelemetry: sharded.budgetTelemetry,
+      shardResults: sharded.shardResults, walkTruncated: sharded.walkTruncated,
+      hypothesisCap: sharded.hypothesisCap, candidateHypotheses: sharded.candidateHypotheses,
+      hypothesesPerRepo: sharded.hypothesesPerApp, reposWithHypotheses: sharded.appsWithHypotheses,
+      ...(sharded.reposDetected !== undefined ? { reposDetected: sharded.reposDetected, reposPacked: sharded.reposPacked, repoOriginBindings: sharded.repoOriginBindings } : {}),
+      ...(sharded.error ? { error: sharded.error } : {}),
+    })
   }
   const explicitSourceChars = typeof input.maxSourceChars === 'number' && Number.isFinite(input.maxSourceChars)
     ? Math.max(1_000, Math.min(MAX_SOURCE_CHARS_CAP, Math.floor(input.maxSourceChars))) : undefined
@@ -677,6 +705,6 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
  * `turnDriver` to plan Wave-1 white-box verification hypotheses. Fails closed to `[]` while
  * reporting explicit per-chunk outcomes & parse errors through `onStats`.
  */
-export async function planWhiteBoxHypotheses(input: WhiteBoxPlanInput): Promise<CodeAuditHypothesis[]> {
+export async function planWhiteBoxHypotheses(input: WhiteBoxPlanInput): Promise<CodeGuidedHypothesis[]> {
   return [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
 }

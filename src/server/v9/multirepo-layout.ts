@@ -8,8 +8,15 @@
  * overlapping discovered route paths). Zero hardcoded app or domain names; no network; no code execution.
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { buildStaticRouteMatrix, type StaticRouteEntry, type StaticRouteMatrix } from './static-route-matrix.ts'
+import type { SiblingGuardAnomaly } from './sibling-guard-diff.ts'
+import { detectWorkspaceApps, type WorkspaceAppUnit } from './workspace-apps.ts'
+
+export type { StaticRouteEntry, StaticRouteMatrix, StaticRouteKind, StaticSinkTag, StaticGuardRef, StaticAuthCall, StaticSinkHit, StaticConfigSignal } from './static-route-matrix.ts'
+export type { SiblingGuardAnomaly, SiblingGuardAnomalyType, SuggestedAuthState } from './sibling-guard-diff.ts'
+export type { WorkspaceAppUnit, WorkspaceDetection, WorkspaceFramework, WorkspaceSurfaceKind } from './workspace-apps.ts'
 
 export interface RepoRoot {
   /** Posix path of the repo root relative to the workspace root (`owner/repo` or `repo`). */
@@ -46,6 +53,9 @@ const MULTI_REPO_MAX_TOTAL_WALK_FILES = 1_600, MULTI_REPO_MAX_PER_REPO_WALK_FILE
 const MULTI_REPO_SCAN_FACTOR = 4, MULTI_REPO_MAX_SCAN_PER_REPO = 1_000
 const MULTI_REPO_MAX_PACKED_FILES = 64, MULTI_REPO_PACKED_FILES_PER_REPO = 4, MULTI_REPO_SOURCE_CHARS_PER_EXTRA_REPO = 6_000
 const MAX_LAYOUT_REPOS = 256, MAX_CONFIG_FILE_BYTES = 64 * 1024, MIN_BINDING_SCORE = 3, MAX_CONFIG_SCORE_PER_ORIGIN = 20
+// Workspace audit matrix ceilings: whole-workspace file budget (OOM / wall-clock), and the lighter budget used when
+// origin correlation falls back to static route paths for repos the caller supplied none for.
+const MAX_WORKSPACE_AUDIT_FILES = 24_000, CORRELATION_MATRIX_FILES_PER_APP = 300, CORRELATION_MATRIX_TOTAL_FILES = 3_000
 
 const REPO_MARKERS: readonly string[] = [
   '.git', 'package.json', 'go.mod', 'pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile', 'Cargo.toml', 'Gemfile',
@@ -305,6 +315,107 @@ function repoTokens(repo: RepoRoot): { core: string[]; full: string[] } {
   return { core: core.length > 0 ? core : full, full }
 }
 
+export interface WorkspaceAuditApp {
+  /** Service key of the owning repo (`RepoRoot.key`, or the lowercase root dir name for a single repo). */
+  readonly repoKey: string
+  /** Workspace-relative posix app root (`''` when the workspace root is itself a single-app repo). */
+  readonly relRoot: string
+  readonly unit: WorkspaceAppUnit
+}
+
+export interface WorkspaceAuditMatrix {
+  readonly apps: readonly WorkspaceAuditApp[]
+  readonly matrices: readonly StaticRouteMatrix[]
+  readonly routes: readonly StaticRouteEntry[]
+  readonly anomalies: readonly SiblingGuardAnomaly[]
+  /** App ids whose per-app walk hit its safety ceiling. */
+  readonly truncatedApps: readonly string[]
+  /** Apps skipped or shortened because the whole-workspace ceiling was reached. */
+  readonly workspaceTruncated: boolean
+}
+
+export interface WorkspaceAuditOptions {
+  readonly layout?: RepoLayout
+  /** Restrict to these repo keys (default: every repo). */
+  readonly repoKeys?: ReadonlySet<string>
+  readonly maxFilesPerApp?: number
+  readonly maxBytesPerApp?: number
+  readonly maxTotalFiles?: number
+  /** Skip pure `library` workspace units (default false: every unit is indexed). */
+  readonly skipLibraries?: boolean
+}
+
+const joinRel = (a: string, b: string): string => (a ? (b ? `${a}/${b}` : a) : b)
+
+/**
+ * Split every repo in the workspace into monorepo app units and build each unit's full static
+ * route x middleware x auth x sink matrix plus its sibling-guard anomalies. Works for both `single`
+ * (the workspace root is one repo, possibly a monorepo) and `repo_parent` layouts.
+ */
+export function buildWorkspaceAuditMatrix(rootDir: string, opts: WorkspaceAuditOptions = {}): WorkspaceAuditMatrix {
+  let root: string
+  try { root = realpathSync(rootDir) } catch { return { apps: [], matrices: [], routes: [], anomalies: [], truncatedApps: [], workspaceTruncated: false } }
+  const layout = opts.layout ?? detectRepoLayout(root)
+  const repos: Array<{ key: string; relRoot: string; name: string }> = layout.kind === 'repo_parent'
+    ? layout.repos.map(r => ({ key: r.key, relRoot: r.relRoot, name: r.name }))
+    : [{ key: basename(root).toLowerCase(), relRoot: '', name: basename(root) }]
+  const apps: WorkspaceAuditApp[] = [], matrices: StaticRouteMatrix[] = [], truncatedApps: string[] = []
+  let remaining = Math.max(1, Math.floor(opts.maxTotalFiles ?? MAX_WORKSPACE_AUDIT_FILES)), workspaceTruncated = false
+  for (const repo of repos) {
+    if (opts.repoKeys && !opts.repoKeys.has(repo.key)) continue
+    const detection = detectWorkspaceApps(join(root, repo.relRoot), repo.name)
+    workspaceTruncated ||= detection.truncated
+    const unitRoots = detection.apps.map(a => a.absRoot)
+    for (const unit of detection.apps) {
+      if (opts.skipLibraries && unit.surfaceKind === 'library') continue
+      if (remaining <= 0) { workspaceTruncated = true; break }
+      const relRoot = joinRel(repo.relRoot, unit.relRoot)
+      const nested = unitRoots.filter(r => r !== unit.absRoot && r.startsWith(`${unit.absRoot}/`))
+      const m = buildStaticRouteMatrix(unit, {
+        pathPrefix: relRoot, skipAbsDirs: nested, maxFiles: Math.min(remaining, opts.maxFilesPerApp ?? Number.POSITIVE_INFINITY),
+        ...(opts.maxBytesPerApp !== undefined ? { maxBytes: opts.maxBytesPerApp } : {}),
+      })
+      remaining -= m.telemetry.filesScanned
+      if (m.telemetry.truncated) truncatedApps.push(unit.appId)
+      apps.push({ repoKey: repo.key, relRoot, unit })
+      matrices.push(m)
+    }
+  }
+  return {
+    apps, matrices, routes: matrices.flatMap(m => m.routes), anomalies: matrices.flatMap(m => m.anomalies), truncatedApps, workspaceTruncated,
+  }
+}
+
+/** Static route paths per repo key from the workspace audit matrix (fallback when the caller supplied none). */
+function staticRoutePathsByRepo(root: string, layout: RepoLayout, repoKeys: ReadonlySet<string>): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  if (repoKeys.size === 0) return out
+  const audit = buildWorkspaceAuditMatrix(root, {
+    layout, repoKeys, skipLibraries: true, maxFilesPerApp: CORRELATION_MATRIX_FILES_PER_APP, maxTotalFiles: CORRELATION_MATRIX_TOTAL_FILES,
+  })
+  audit.matrices.forEach((m, i) => {
+    const key = audit.apps[i]!.repoKey
+    const paths = m.routes.filter(r => r.path.startsWith('/')).map(r => r.path)
+    if (paths.length > 0) out.set(key, [...(out.get(key) ?? []), ...paths])
+  })
+  return out
+}
+
+/** Hostnames declared by a repo's nested monorepo app configs (`apps/<x>/wrangler.toml`, `vercel.json`, ...). */
+function nestedAppConfigHosts(repoDir: string, repoName: string): Array<{ host: string; source: string }> {
+  const out: Array<{ host: string; source: string }> = []
+  for (const app of detectWorkspaceApps(repoDir, repoName).apps) {
+    if (!app.relRoot) continue
+    for (const h of app.originHints) {
+      if (h.kind !== 'origin' && h.kind !== 'hostname') continue
+      let host = h.value
+      if (h.kind === 'origin') { try { host = new URL(h.value).hostname } catch { continue } }
+      out.push({ host: host.toLowerCase(), source: `${app.relRoot}/${h.source}` })
+    }
+  }
+  return out
+}
+
 /**
  * Correlate each repo in a `repo_parent` layout with its best-matching live origin(s) from generic
  * signals only. Returns bindings for repos whose best origin clears the minimum evidence score.
@@ -321,6 +432,14 @@ export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOri
     const o = r.origin.trim().toLowerCase(), p = canonicalRoutePath(r.pathTemplate)
     if (p === '/') continue
     const set = livePathsByOrigin.get(o) ?? new Set<string>(); set.add(p); livePathsByOrigin.set(o, set)
+  }
+  // Lazily build static route paths (full AST matrix, bounded) for repos the caller gave no route paths for.
+  let staticCache: Map<string, string[]> | undefined
+  const staticPaths = (): Map<string, string[]> => {
+    if (staticCache) return staticCache
+    const missing = livePathsByOrigin.size === 0 ? [] : input.layout.repos.filter(r => (input.repoRoutePaths?.get(r.key) ?? []).length === 0).map(r => r.key)
+    staticCache = staticRoutePathsByRepo(root, input.layout, new Set(missing))
+    return staticCache
   }
   const bindings: RepoOriginBinding[] = []
   for (const repo of input.layout.repos) {
@@ -350,7 +469,17 @@ export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOri
         }
       }
     }
-    const repoPaths = new Set((input.repoRoutePaths?.get(repo.key) ?? []).map(canonicalRoutePath).filter(p => p !== '/'))
+    const appHosts = nestedAppConfigHosts(repoDir, repo.name)
+    for (const s of shapes) {
+      if (!s.matchable) continue
+      const hit = appHosts.find(a => a.host === s.host)
+      if (!hit) continue
+      const entry = scores.get(s.origin)!, add = Math.min(10, MAX_CONFIG_SCORE_PER_ORIGIN - entry.config)
+      if (add <= 0) continue
+      entry.config += add; entry.score += add; entry.signals.push(`app-config:${hit.source}`)
+    }
+    const suppliedPaths = input.repoRoutePaths?.get(repo.key) ?? []
+    const repoPaths = new Set((suppliedPaths.length > 0 ? suppliedPaths : staticPaths().get(repo.key) ?? []).map(canonicalRoutePath).filter(p => p !== '/'))
     if (repoPaths.size > 0) {
       for (const [origin, live] of livePathsByOrigin) {
         const entry = scores.get(origin)
