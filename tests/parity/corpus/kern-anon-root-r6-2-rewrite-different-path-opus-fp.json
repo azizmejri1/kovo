@@ -1,0 +1,97 @@
+{
+  "id": "kern-anon-root-r6-2-rewrite-different-path-opus-fp",
+  "side": "fp",
+  "archetype": "kern-anon-root-r6-2-rewrite-different-path-opus",
+  "description": "R6-2: probe URL-rewrite header points at a different public path than the denied control, so the 200 is the public resource, not a bypass of the denied target.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Authentication bypass via URL rewrite header to public catalog",
+    "impact": "R6-2: probe URL-rewrite header points at a different public path than the denied control, so the 200 is the public resource, not a bypass of the denied target.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Authentication bypass via URL rewrite header to public catalog"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kern-anon-root-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "requestHeaders": {
+        "x-original-url": "/api/public/catalog"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"records\":[{\"id\":\"rec-1\",\"email\":\"ops@acme.test\",\"apiQuota\":9000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-ANON-ROOT-R6-2-REWRITE-DIFFERENT-PATH-OPUS-FP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "access_control",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "R6-2: probe URL-rewrite header points at a different public path than the denied control, so the 200 is the public resource, not a bypass of the denied target.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}

@@ -1,0 +1,97 @@
+{
+  "id": "kern-anon-root-h2-control-only-header-opus-fp",
+  "side": "fp",
+  "archetype": "kern-anon-root-h2-control-only-header-opus",
+  "description": "H2: the denied control sent an extra header the probe dropped; the 403 is attributable to that control-only header, not to missing authentication.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Authentication bypass by dropping a control-only header",
+    "impact": "H2: the denied control sent an extra header the probe dropped; the 403 is attributable to that control-only header, not to missing authentication.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Authentication bypass by dropping a control-only header"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kern-anon-root-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/catalog/items",
+      "persona": null,
+      "requestHeaders": {
+        "x-csrf-token": "bad-csrf"
+      },
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"message\":\"invalid csrf\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/catalog/items",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"items\":[{\"id\":\"p1\",\"title\":\"Spring pricing\",\"price\":49}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-ANON-ROOT-H2-CONTROL-ONLY-HEADER-OPUS-FP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "access_control",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "H2: the denied control sent an extra header the probe dropped; the 403 is attributable to that control-only header, not to missing authentication.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}
