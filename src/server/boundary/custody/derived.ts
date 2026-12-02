@@ -10,11 +10,9 @@ import {
   RUN_SAFETY_BUDGET_ENV_KEYS, resolveBoundedBudgetCap,
 } from '../../run-safety-budgets.ts'
 export { DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN, DEFAULT_MAX_SEAL_ATTEMPTS, DEFAULT_MAX_SEALS_PER_ENDPOINT, DEFAULT_MAX_SEALS_PER_RUN, DEFAULT_MAX_VAULT_ENTRIES }
-
 export type DerivedCapabilityHandle = `cap:hop_${string}:${string}`
 export type DerivedSecretKind = 'bearer_token' | 'api_token' | 'cookie' | 'signed_url' | 'oidc_assertion' | 'signing_salt' | 'hmac_key' | 'jwt' | 'header_secret' | 'generic_secret'
 export type DerivedCustodyErrorCode = 'INVALID_HANDLE' | 'UNKNOWN_HANDLE' | 'EXPIRED_HANDLE' | 'RUN_MISMATCH' | 'ORIGIN_NOT_ALLOWED' | 'INVALID_INPUT' | 'UNSAFE_HEADER' | 'PERSISTENCE_ERROR' | 'CAPACITY_EXCEEDED' | 'MONOTONIC_VIOLATION' | 'HANDLE_IMMUTABLE'
-
 export class DerivedCustodyError extends Error {
   readonly code: DerivedCustodyErrorCode
   constructor(code: DerivedCustodyErrorCode, message: string) { super(message); this.name = 'DerivedCustodyError'; this.code = code }
