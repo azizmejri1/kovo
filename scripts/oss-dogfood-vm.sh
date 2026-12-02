@@ -583,9 +583,9 @@ oss_cookie_header() { awk -F'\t' 'NF >= 7 && $1 !~ /^# / { sub(/^#HttpOnly_/, ""
 oss_write_persona() {
   local handle="$1" kind="$2" tenant="$3" label="$4" canary="${5-}" file="$OSS_PERSONA_DIR/$1.json"
   [[ -n "${OSS_PERSONA_SECRET-}" ]] || { oss_say "persona $handle: empty credential"; return 1; }
-  ( umask 077; jq -n --arg kind "$kind" --arg tenant "$tenant" --arg label "$label" --arg canary "$canary" \
+  ( umask 077; jq -n --arg kind "$kind" --arg tenant "$tenant" --arg role_label "$label" --arg canary "$canary" \
       --arg origin "$OSS_TARGET_ORIGIN" '{secret: env.OSS_PERSONA_SECRET, authKind: $kind, tenantRef: $tenant,
-        roleLabel: $label, privilege: "owner", originAllowlist: [$origin],
+        roleLabel: $role_label, privilege: "owner", originAllowlist: [$origin],
         canaryMarkers: (if $canary == "" then [] else [$canary] end)}' > "$file" )
   chown 10001:10001 "$file" && chmod 600 "$file"
   oss_say "persona $handle: written to a VM-local 0600 file (tenant $tenant; credential not printed)"
@@ -645,7 +645,7 @@ emit() {
       phase0_completed: ($scan.phase0Completed // false), endpoints_count: ($scan.endpointsCount // 0),
       static_routes_count: ($wb.static_routes_count // 0), wb_hypotheses_count: ($wb.wb_hypotheses_count // 0),
       findings_total: ($wb.findings_total // 0), confirmed_findings: ($wb.confirmed_findings // []),
-      counter_errors: ($wb.counter_errors // []) + (if $wb.error then [$wb.error] else [] end),
+      counter_errors: (($wb.counter_errors // []) + (if $wb.error then [$wb.error] else [] end)),
       turns_used: ($scan.turnsUsed // 0), durable_transcript_turns: ($scan.durableTranscriptTurns // 0),
       transcripts_missing: ($scan.transcriptsMissing // 0),
       run_id: (if $runId == "" then null else $runId end), cli_exit: (($cliExit | tonumber?) // -1), kovo_image: $kovoImage,
