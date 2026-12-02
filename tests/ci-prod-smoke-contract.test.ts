@@ -161,7 +161,14 @@ test('release.yml candidate-smoke gates approve-and-tag and smokes the exact pre
   const smoke = wf.jobs['candidate-smoke']
   assert.ok(smoke, 'release.yml must define candidate-smoke')
   assert.deepEqual(needsOf(smoke), ['prepare'], 'candidate-smoke runs right after prepare')
-  assert.equal(cond(smoke.if), "needs.prepare.outputs.promote_mode != 'true'", 'candidate-smoke is skipped only in promote-by-digest mode')
+  // prepare sets promote_mode='true' iff promote_from is non-empty, so `promote_from == ''` is the
+  // non-promote (full build) case. candidate-smoke is skipped ONLY in promote-by-digest mode or when
+  // prepare reused an already-green main-branch candidate-smoke.yml run for this exact SHA.
+  assert.equal(
+    cond(smoke.if),
+    "needs.prepare.outputs.promote_from == '' && needs.prepare.outputs.candidate_smoke_passed != 'true'",
+    'candidate-smoke is skipped only in promote-by-digest mode or when a green candidate-smoke.yml run on main is reused',
+  )
   assert.equal(smoke.environment, undefined, 'candidate-smoke must run BEFORE the human release environment gate')
   assert.deepEqual(smoke.permissions, { contents: 'read' }, 'candidate-smoke must be read-only (no packages:write, no contents:write)')
 
@@ -669,7 +676,8 @@ test('release.yml Pillar 2: promote_from promote-by-digest skips rebuilds but ke
   assert.equal(approve.environment, 'release')
   assert.equal(
     cond(approve.if),
-    "always() && needs.prepare.result == 'success' && (needs.candidate-smoke.result == 'success' || (needs.candidate-smoke.result == 'skipped' && needs.prepare.outputs.promote_mode == 'true'))",
+    "always() && needs.prepare.result == 'success' && (needs.candidate-smoke.result == 'success' || (needs.candidate-smoke.result == 'skipped' && (needs.prepare.outputs.promote_mode == 'true' || needs.prepare.outputs.candidate_smoke_passed == 'true')))",
+    'approve-and-tag accepts a skipped candidate-smoke only for promote mode or a reused green candidate-smoke.yml run; fails closed on failure/cancelled',
   )
 
   // Full builds publish; promotions never rebuild.
