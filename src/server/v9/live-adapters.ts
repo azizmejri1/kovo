@@ -33,7 +33,7 @@ import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { serializeVerifierByOrigin } from './verify-origin-queue.ts'
-import { isNamedPersona, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
+import { hostOwnerSetupExchangeIds, isNamedPersona, ownerSetupVulnClass, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
 import {
   assertV9BrokerAdmissible, buildV9Grant, createV9CoverageLedger, createV9RoundTracker, markV9InvestigationPhase, persistV9ThreatModel, recordV9OriginCoverage,
@@ -170,12 +170,12 @@ export function compileV9TraceScript(params: {
   personaMetadata: readonly PersonaMetadataInput[]
   /** Grant persona -> broker `originAllowlist`; when set, no request is ever bound to a persona its origin does not admit. */
   personaOriginScopes?: V9PersonaOriginScopes
-}): { script?: string; reason?: string } {
+}): { script?: string; reason?: string; warnings?: string[] } {
   const { draft, matched, vulnClass, readbackExchangeId, personaMetadata, personaOriginScopes: scopes } = params
   const termOrigin = draft.terminal.origin, admitsTerm = (p?: string): p is string => isNamedPersona(p) && v9PersonaAdmitsOrigin(scopes, p, termOrigin)
-  const scoped = scopeV9TraceInputs({ draft, matched, compileExchanges: params.compileExchanges, allowedPersonas: params.allowedPersonas, scopes })
+  const ownerSetupIds = hostOwnerSetupExchangeIds(draft, matched.exchangeIds, params.compileExchanges), scoped = scopeV9TraceInputs({ draft, matched, compileExchanges: params.compileExchanges, allowedPersonas: params.allowedPersonas, scopes, ownerSetupExchangeIds: ownerSetupIds })
   if ('reason' in scoped) return { reason: scoped.reason }
-  const { compileExchanges, allowedPersonas } = scoped
+  const { compileExchanges, allowedPersonas } = scoped, scopeWarnings = scoped.warnings.length ? { warnings: scoped.warnings } : {}
   const guard = (raw: string): string => scopeV9ScriptPersonas(raw, termOrigin, scopes).script
   const byId = new Map(compileExchanges.map(ex => [ex.exchangeId, ex] as const))
   const termHop = draft.hops[draft.hops.length - 1]
@@ -194,7 +194,7 @@ export function compileV9TraceScript(params: {
       submission: {
         title, reproNotes, vulnClass,
         ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : vulnClass === 'temporal_revocation' ? { oracleFamily: 'temporal_revocation' } : {}),
-        exchangeIds: curIds, ...(effAttacker ? { attackerPersona: effAttacker } : {}),
+        exchangeIds: curIds, ...(effAttacker ? { attackerPersona: effAttacker } : {}), ...(ownerSetupIds.length ? { ownerSetupExchangeIds: ownerSetupIds.filter(id => curIds.includes(id)) } : {}),
         ...(terminalId ? { terminalExchangeId: terminalId } : {}), ...(ctrlExId ? { controlExchangeId: ctrlExId } : {}),
         ...(readbackExchangeId ? { readbackExchangeId } : {}),
       },
@@ -262,13 +262,13 @@ export function compileV9TraceScript(params: {
         if (mutEx) {
           const ctrlEx = ctrlExId ? byId.get(ctrlExId) : undefined
           const safeCtrl = ctrlEx && ctrlEx.persona?.trim().toLowerCase() === termP.toLowerCase() ? ctrlEx : undefined
-          return { script: guard(buildSameActorStateTransitionScript({ mutEx, termEx, ...(safeCtrl ? { ctrlEx: safeCtrl } : {}), vulnClass, persona: termP, runOrigin: draft.terminal.origin, title })) }
+          return { script: guard(buildSameActorStateTransitionScript({ mutEx, termEx, ...(safeCtrl ? { ctrlEx: safeCtrl } : {}), vulnClass, persona: termP, runOrigin: draft.terminal.origin, title })), ...scopeWarnings }
         }
       }
     }
-    return { script }
+    return { script, ...scopeWarnings }
   }
-  return { reason: 'compile: exceeded sanitization iterations' }
+  return { reason: 'compile: exceeded sanitization iterations', ...scopeWarnings }
 }
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
@@ -521,9 +521,11 @@ function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: 
   }
 }
 
-function vulnClassForInvariant(invariant: SecurityInvariant, draft: CompiledReplayDraft, isMultiTenantActor: boolean): string {
+export function vulnClassForInvariant(invariant: SecurityInvariant, draft: CompiledReplayDraft, isMultiTenantActor: boolean, personaMetadata: readonly PersonaMetadataInput[] = []): string {
   if (draft.causalEdges.some(e => e.kind === 'derived_crypto_binding')) return 'webhook_forgery'
-  if ((invariant.kind === 'tenant_isolation' || (invariant.kind === 'privilege_boundary' && draft.hops.length >= 2)) && isMultiTenantActor) return 'cross_tenant_data_access'
+  const authzInvariant = invariant.kind === 'tenant_isolation' || (invariant.kind === 'privilege_boundary' && draft.hops.length >= 2)
+  const authzClass = authzInvariant ? (isMultiTenantActor ? 'cross_tenant_data_access' : ownerSetupVulnClass(draft, personaMetadata)) : undefined // Audit #8 D2: 2-persona owner→attacker
+  if (authzClass) return authzClass
   if (invariant.kind === 'state_conservation') return 'economic_conservation'
   if (invariant.kind === 'credential_revocation') return 'temporal_revocation'
   if (invariant.kind === 'trust_boundary_forgery') return 'cryptographic_scope_replay'
@@ -595,20 +597,21 @@ function createV9KernelVerifier(
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
     const actorMeta = personaMetadata.find(p => p.handle === actorHandle)
     const isMultiTenant = actorMeta ? classifyPersonaMetadata(actorMeta).multiTenant : false
-    let vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant)
+    let vulnClass = vulnClassForInvariant(invariant, draft, isMultiTenant, personaMetadata)
     const matched = matchHostExchangeIds(draft, recordedExchanges, vulnClass)
     if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) {
       vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
     }
-    let scriptReason: string | undefined, kernelRan = false, gap = 'v9_kernel_rejected'
+    let scriptReason: string | undefined, kernelRan = false, gap = 'v9_kernel_rejected', scopeWarnings: string[] = []
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
-      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean(scriptReason)
+      const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean([scriptReason, ...(verified ? [] : scopeWarnings)].filter(Boolean).join(' | '))
       const terminalExchangeId = matched.terminalExchangeId ?? draft.terminal.exchangeId
       try {
         host.storage.event(run.id, 'v9.option7.verify_result', `v9 verify_chain ${verified ? 'confirmed' : 'rejected'} on ${asset.assetId}: ${cleanReason}`, {
           assetId: asset.assetId, terminalExchangeId, verified, reason: cleanReason,
           ...(sReason ? { scriptReason: sReason } : {}),
+          ...(scopeWarnings.length ? { personaScopeWarnings: scopeWarnings.map(w => redact(w, secrets)) } : {}),
           invariant: invariant.kind, hopCount: draft.hops.length,
         })
       } catch { /* ignore */ }
@@ -647,7 +650,7 @@ function createV9KernelVerifier(
         ...(readbackExchangeId ? { readbackExchangeId } : {}),
         allowedPersonas, personaMetadata, personaOriginScopes,
       })
-      const script = derivedScript ?? compiled?.script
+      const script = derivedScript ?? compiled?.script; scopeWarnings = compiled?.warnings ?? []
       if (!script) { scriptReason = compiled?.reason ?? 'compile: failed'; gap = 'v9_kernel_compile_failed' }
       else {
         try {

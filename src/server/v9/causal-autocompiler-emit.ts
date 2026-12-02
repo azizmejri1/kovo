@@ -12,13 +12,8 @@ import type {
   ImpactTier, ReadbackDescriptor, ReplayRequestDescriptor, TerminalSelection,
 } from './causal-autocompiler.ts'
 import {
-  extractCreatedResourceIds,
-  extractEntityCollectionTargets,
-  findCollectionArrayMatch,
-  inferEconomicEquationFromJson,
-  NON_TERMINAL_ENTITY_STATUSES,
-  TERMINAL_ENTITY_STATUSES,
-  type CollectionArrayMatch,
+  extractCreatedResourceIds, extractEntityCollectionTargets, findCollectionArrayMatch, inferEconomicEquationFromJson,
+  NON_TERMINAL_ENTITY_STATUSES, TERMINAL_ENTITY_STATUSES, type CollectionArrayMatch,
 } from './option7-helpers.ts'
 import { carriesAnonSyntheticSentinel, isSyntheticSentinelAuthorizationHeader, keepReplayHeader } from './replay-header-policy.ts'
 
@@ -152,6 +147,10 @@ function isParentCollectionRead(prior: BrokerExchangeRecord, target: BrokerExcha
 const isOwnerProvenancePrior = (owner?: string, attacker?: string, terminal?: string): boolean => !isAnonPersona(owner) && !isAnonPersona(attacker) && !sameActorOrAccount(owner, attacker)
   && (isAnonPersona(terminal) || sameActorOrAccount(attacker, terminal)) && !MULTI_TENANT_HANDLE_RE.test(owner!) && !isElevatedOrMultiTenantHandle(owner!)
 const isElevatedOrMultiTenantHandle = (handle: string): boolean => { const c = classifyPersonaMetadata({ handle }); return c.elevated || c.multiTenant }
+/** Audit #8 D1 `ownerSetup` tag (single classifier for emit, trace compiler, and class routing): a non-terminal 2xx mutation by a non-elevated, non-multi-tenant named owner preceding a DIFFERENT non-elevated named terminal actor is a victim-provisioning setup hop, replayed `role:'setup'` as the OWNER (never the attacker). */
+export const isOwnerSetupHop = (hop: { method: string; status: number; personaId?: string }, terminalPersonaId?: string): boolean => PREREQ_MUTATING.has(hop.method.toUpperCase()) && hop.status >= 200 && hop.status < 300
+  && !isAnonPersona(terminalPersonaId) && !classifyPersonaMetadata({ handle: terminalPersonaId! }).elevated && isOwnerProvenancePrior(hop.personaId, terminalPersonaId, terminalPersonaId)
+export const ownerSetupExchangeIds = (hops: ReadonlyArray<{ exchangeId: string; method: string; status: number; personaId?: string }>): string[] => hops.slice(0, -1).filter(h => isOwnerSetupHop(h, hops[hops.length - 1]?.personaId)).map(h => h.exchangeId)
 /** Select up to `maxCount` bounded prior stateful prerequisite exchanges (2xx writes, 202 async triggers, cross-origin value-linked reads, or dual-account primes). */
 export function selectStatefulPrerequisites(params: {
   exchanges: readonly BrokerExchangeRecord[]
@@ -272,10 +271,10 @@ function stepRequestOf(request: { origin: string; method: string; pathAndQuery: 
   }
 }
 
-function hopStepOf(hop: EmitHopModel, hopCtx: { index: number; total: number; tier: ImpactTier; family: string }): ReplayStepDraft {
+function hopStepOf(hop: EmitHopModel, hopCtx: { index: number; total: number; tier: ImpactTier; family: string; ownerSetup: boolean }): ReplayStepDraft {
   const isTerminalStep = hop.hopId === `hop_${hopCtx.index + 1}`, shortPath = clampText(hop.exchange.path, 160)
   const description = isTerminalStep ? `Terminal probe (${hopCtx.tier}): ${hop.exchange.method} ${shortPath} on resource family ${hopCtx.family}.`
-    : `Causal hop ${hopCtx.index + 1}/${hopCtx.total}: ${hop.exchange.method} ${shortPath} (observed ${hop.exchange.status}; consumed ${hop.consumed.length} sealed capability binding(s); minted ${hop.mintedHandles.length}).`
+    : `${hopCtx.ownerSetup ? 'Owner setup (victim provisioning, as owner persona) ' : 'Causal '}hop ${hopCtx.index + 1}/${hopCtx.total}: ${hop.exchange.method} ${shortPath} (observed ${hop.exchange.status}; consumed ${hop.consumed.length} sealed capability binding(s); minted ${hop.mintedHandles.length}).`
   return {
     id: hop.hopId, role: isTerminalStep ? 'probe' : 'setup', description: clampText(description, 400),
     expectedStatus: hop.exchange.status, request: stepRequestOf(hop.request),
@@ -315,7 +314,7 @@ export function buildReplaySpec(params: {
   const steps: ReplayStepDraft[] = [descriptorStepOf('control', 'control', control.source === 'observed' ? 'Differential control (observed)' : 'Differential control (synthesized)', control, terminal.resourceFamily)]
   for (let i = 0; i < hops.length; i += 1) {
     if (i === hops.length - 1 && readbacks.preMutation !== undefined) steps.push(descriptorStepOf('readback_pre', 'setup', `Pre-mutation readback (${readbacks.preMutation.source})`, readbacks.preMutation, terminal.resourceFamily))
-    steps.push(hopStepOf(hops[i]!, { index: i, total: hops.length, tier: terminal.impactTier, family: terminal.resourceFamily }))
+    steps.push(hopStepOf(hops[i]!, { index: i, total: hops.length, tier: terminal.impactTier, family: terminal.resourceFamily, ownerSetup: i < hops.length - 1 && isOwnerSetupHop(hops[i]!.exchange, hops[hops.length - 1]!.exchange.personaId) }))
   }
   if (readbacks.postMutation !== undefined) steps.push(descriptorStepOf('readback_post', 'probe', `Post-mutation readback (${readbacks.postMutation.source})`, readbacks.postMutation, terminal.resourceFamily))
   const spec: CompiledReplaySpec = {
