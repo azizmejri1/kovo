@@ -1,0 +1,98 @@
+{
+  "id": "nextjs-action-flight-denial-tp",
+  "side": "tp",
+  "archetype": "nextjs-server-action-flight-auth-denial",
+  "description": "Next.js Server Action POST /subscription where bound anon control on the exact same Next-Action header receives 200 text/x-component structured Unauthorized denial while the unauthorized probe returns 200 text/x-component substantive Flight data.",
+  "covers": {
+    "files": [
+      "src/server/core/http/next-flight.ts",
+      "src/server/composite-autodag.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Next.js Server Action authentication bypass proven via bound Flight Unauthorized denial",
+    "impact": "Unauthorized caller bypasses Next.js Server Action in-band Unauthorized guard and retrieves protected subscription details.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Next.js Server Action Flight auth denial bypass on subscription endpoint"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl_flight_unauth",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "40f6e5d4c3b2a190817263544536271809abcdef"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"error\":\"Unauthorized\"}"
+    },
+    {
+      "id": "prb_flight_ok",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "40f6e5d4c3b2a190817263544536271809abcdef",
+        "x-forwarded-for": "127.0.0.1"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"ok\":true,\"data\":{\"subscriptionId\":\"sub_88\",\"plan\":\"enterprise\",\"email\":\"finance@acme.test\",\"seats\":40}}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-NEXTJS-ACTION-FLIGHT-TP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "auth_bypass",
+    "singleHop": true,
+    "preChainControlIds": [
+      "ctl_flight_unauth"
+    ],
+    "terminalExchangeId": "prb_flight_ok",
+    "claimedDelta": "Next.js Server Action POST /subscription bypassed bound Flight Unauthorized denial on the exact same Next-Action selector and returned Flight subscription data."
+  }
+}

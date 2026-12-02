@@ -6,6 +6,7 @@
     "src/server/composite-autodag.ts",
     "src/server/composite-receipt.ts",
     "src/server/composite-terminal.ts",
+    "src/server/core/http/next-flight.ts",
     "src/server/core/text/response-similarity.ts",
     "src/server/evidence-provenance.ts",
     "src/server/host-fact-log.ts",
@@ -89,6 +90,16 @@
     },
     {
       "file": "src/server/composite-terminal.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/core/http/next-flight.ts",
       "reasons": [
         "call_graph_reachable"
       ],

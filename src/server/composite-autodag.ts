@@ -11,6 +11,7 @@ import { parseRoleMemberships, stepReadsState } from './oracle-invariants.ts'
 import { isZeroDeltaPostMutationReadback } from './kernel/invariants/state-witness.ts'; import { extractTenantMarkers, originsAgree } from './v8-oracle-families.ts'
 import { canonicalNonAuthQuery, cleanExactPath, collectServerMintedEntityIds, entryMatchesEntity, extractHostTargetMarkers, isPreCreationNonexistenceControl } from './v8-oracle-hydrate.ts'
 import { bindsSignedDownloadEphemeralControl, collectDeniedResourceControlTargets, isCredentialIssuanceSegments, resolveRoleMutationAnchor, withDeniedControlRetryHint } from './kernel/support/conversion-guards.ts'
+import { nextActionHeadersAgree } from './core/http/next-flight.ts'
 
 export { isDynamicResourceIdSegment }
 
@@ -171,6 +172,7 @@ export function matchesBoundTerminalControl(
   const rRaw = ref.step.pathAndQuery ?? ref.step.route ?? ''
   if (!originsAgree(control, ref)) return false // D2=B: cross-origin or one-sided-origin controls never bind the terminal target
   if (control.step.method.toUpperCase() !== ref.step.method.toUpperCase()) return false
+  if (!nextActionHeadersAgree(control.step.requestHeaders, ref.step.requestHeaders)) return false // K2: Next.js Server Action selector must match exactly across control and terminal
   if (canonicalNonAuthQuery(cRaw) !== canonicalNonAuthQuery(rRaw) && !bindsAcrossEphemeralQuery(control, ref, cRaw, rRaw, ctx)) return false
 
   const hostEid = ref.entityId?.trim() ?? ''
