@@ -1329,6 +1329,10 @@ if (jobs > 1 && initialFailures.length > 0) {
 if (!timingsDisabled && timingsPath && isDefaultTestsDir && results.length > 0) {
   try {
     const merged = readTimingsFile(timingsPath)
+    // Drop history for test files that no longer exist (renamed/deleted suites, scratch copies).
+    for (const file of [...merged.keys()]) {
+      if (!existsSync(join(repoRoot, file))) merged.delete(file)
+    }
     for (const r of results) {
       if (!r.timedOut) merged.set(r.file, r.ms)
     }
