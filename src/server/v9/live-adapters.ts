@@ -33,18 +33,21 @@ import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { isNamedPersona, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
-import { assertV9BrokerAdmissible, buildV9Grant, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, v9PersonaOriginScope, type V9PriorQuarantine } from './live-seam-helpers.ts'
+import {
+  assertV9BrokerAdmissible, buildV9Grant, createV9CoverageLedger, createV9RoundTracker, markV9InvestigationPhase, persistV9ThreatModel, recordV9OriginCoverage,
+  seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9PersonaOriginScope, v9Wave2RoundOf, type V9CoverageLedger, type V9CoverageRecorder, type V9PriorQuarantine,
+} from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
-  Option7RaceTransport, Option7RunResult, Option7Verifier, RawResponseCapture,
+  Option7RaceTransport, Option7RunResult, Option7TurnDriver, Option7Verifier, RawResponseCapture,
 } from './option7-coordinator.ts'
 import type { GridPersonaPrincipal, GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 
-export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE, type V9PriorQuarantine } from './live-seam-helpers.ts'
+export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE, type V9CoverageEntry, type V9CoverageRecorder, type V9PriorQuarantine } from './live-seam-helpers.ts'
 
 export type V9TerminationReason = 'completed' | 'budget_exhausted' | 'timed_out' | 'aborted'
 
@@ -58,7 +61,9 @@ export interface V9LiveSeamHost {
   readonly canaryBroker: CanaryBroker; readonly backend?: WorkerBackend; readonly maxDurationMs: number
   readonly profiles: readonly ResolvedModelProfile[]; readonly signal: AbortSignal
   readonly permitted: (run: Run, origin: string) => boolean
-  readonly turnTimeouts?: V9TurnTimeoutOverrides; readonly runCodeAudit?: (run: Run, signal: AbortSignal) => Promise<unknown>
+  readonly turnTimeouts?: V9TurnTimeoutOverrides
+  /** Host OWASP coverage sink: kernel-confirmed -> `reported`, kernel-rejected / swept -> route-scoped tested cells. */
+  readonly recordCoverage?: V9CoverageRecorder
   /** Per-host timeout breaker tuning (defaults: 12s per probe, quarantine after 2 consecutive timeouts). */
   readonly hostTimeouts?: HostTimeoutBreakerOptions
   /** Register the v9 worker as live-owned (claim registry) -> release. Only then is it marked `running`: an
@@ -524,7 +529,7 @@ function vulnClassForInvariant(invariant: SecurityInvariant, draft: CompiledRepl
 
 function persistConfirmedKernelFinding(input: {
   storage: Store; run: Run; assignment: Assignment; draft: CompiledReplayDraft; vulnClass: string
-  reason: string; script: string; receiptRow: ReplayProofReceiptRow; exchangeIds: string[]; secrets: readonly NamedSecret[]
+  reason: string; script: string; receiptRow: ReplayProofReceiptRow; exchangeIds: string[]; secrets: readonly NamedSecret[]; coverage: V9CoverageLedger
 }): string {
   const { storage, run, assignment, draft, vulnClass, reason, script, receiptRow, exchangeIds, secrets } = input
   const origin = draft.terminal.origin
@@ -553,6 +558,8 @@ function persistConfirmedKernelFinding(input: {
     replaySpecId: specRow.id, exchangeIds: [...new Set(exchangeIds)].slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
   }
   storage.upsertChainFinding(run, asset.id, finding, specRow.id, origins)
+  input.coverage.report({ origin, category: attribution.category, status: 'reported', summary: finding.title, linkedFindingId: findingId,
+    route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`, exchangeIds: finding.exchangeIds ?? [] })
   return findingId
 }
 
@@ -565,7 +572,7 @@ function toSingleReceiptRow(
 
 function createV9KernelVerifier(
   host: V9LiveSeamHost, run: Run, assignment: Assignment, grant: Grant, secrets: readonly NamedSecret[],
-  metrics: V9LiveMetrics, recordedExchanges: RecordedRequestExchange[],
+  metrics: V9LiveMetrics, recordedExchanges: RecordedRequestExchange[], coverage: V9CoverageLedger,
 ): Option7Verifier {
   const project = host.storage.project(run.projectId)
   const verifyBackend = makeLocalVerifyBackend(host.backend, project.environment === 'local-lab')
@@ -584,7 +591,7 @@ function createV9KernelVerifier(
     if (vulnClass === 'temporal_revocation' && !matched.revocationExchangeId) {
       vulnClass = draft.terminal.impactTier === 'privileged_state_mutation' ? 'privilege_escalation' : 'broken_access_control'
     }
-    let scriptReason: string | undefined
+    let scriptReason: string | undefined, kernelRan = false, gap = 'v9_kernel_rejected'
     const clean = (raw?: string): string | undefined => (raw ? redact(raw, secrets).slice(0, 240) : undefined)
     const finish = (verified: boolean, rawReason: string, evidence?: Record<string, string | number | boolean>) => {
       const cleanReason = clean(rawReason) ?? 'no confirmed receipt', sReason = clean(scriptReason)
@@ -596,6 +603,9 @@ function createV9KernelVerifier(
           invariant: invariant.kind, hopCount: draft.hops.length,
         })
       } catch { /* ignore */ }
+      const termEx = kernelRan ? recordedExchanges.find(ex => ex.exchangeId === terminalExchangeId && ex.origin.toLowerCase() === draft.terminal.origin.toLowerCase()) : undefined
+      if (!verified) coverage.report({ origin: draft.terminal.origin, category: agentProofAttribution(vulnClass).category, route: `${draft.terminal.method.toUpperCase()} ${draft.terminal.path.split('?')[0]}`,
+        summary: `Option 7 v9 verify_chain rejected a ${vulnClass} candidate: ${cleanReason}`, ...(termEx ? { status: 'no_issue_found', exchangeIds: [termEx.exchangeId] } : { status: 'needs_follow_up', proofGapReason: gap }) })
       return {
         verified,
         reason: verified ? rawReason : `Confirmation kernel rejected candidate draft (${cleanReason}).`,
@@ -629,7 +639,7 @@ function createV9KernelVerifier(
         allowedPersonas, personaMetadata, personaOriginScopes,
       })
       const script = derivedScript ?? compiled?.script
-      if (!script) scriptReason = compiled?.reason ?? 'compile: failed'
+      if (!script) { scriptReason = compiled?.reason ?? 'compile: failed'; gap = 'v9_kernel_compile_failed' }
       else {
         try {
           const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })
@@ -639,37 +649,53 @@ function createV9KernelVerifier(
             runId: run.id, assignmentId: assignment.id, targetOrigins: orderedOrigins, signal: host.signal, canaryBroker: host.canaryBroker,
             capabilityVault: custody.vault, ...(compositeOpts ? { compositeVerifyOptions: compositeOpts } : {}),
           })
+          kernelRan = true
           const comp = proof.compositeReceipt?.verification.confirmed === true ? proof.compositeReceipt : null
           const single = proof.receipt?.verification.confirmed === true ? proof.receipt : null
           if (proof.verdict.confirmed && (comp || single)) {
             const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
             const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
-            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets })
+            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage })
             metrics.confirmedPersisted += 1; scriptReason = reason
             return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
           }
           scriptReason = proof.compositeReceipt?.verification.reason ?? proof.receipt?.verification.reason ?? proof.verdict.detail ?? proof.verdict.reason
         } catch (err) {
           if (err instanceof BudgetExceededError || host.signal.aborted) throw err
-          scriptReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`
+          scriptReason = `script proof error: ${err instanceof Error ? err.message : String(err)}`; gap = 'v9_kernel_script_error'
         }
       }
-    } else scriptReason = !verifyBackend ? 'no verify backend' : recordedExchanges.length === 0 ? 'no recorded exchanges' : 'no matched host exchanges'
+    } else {
+      scriptReason = !verifyBackend ? 'no verify backend' : recordedExchanges.length === 0 ? 'no recorded exchanges' : 'no matched host exchanges'
+      gap = `v9_${scriptReason.replace(/ /g, '_')}`
+    }
 
     // Single authoritative confirmation path: never bypass CompositeProofReceipt via legacy single-route floor recipes.
     return finish(false, scriptReason ?? 'no confirmed receipt')
   }
 }
 
-/** Build the complete live Option 7 v9 execution seam for an authorized `Execution` run. */
+export const V9_MODEL_REQUIRED_CODE = 'V9_MODEL_REQUIRED'
+
+/** Fail fast (never a silent legacy-v8 fallback) when a live v9 run has no model profile: one `v9.option7.unconfigured` event + throw. */
+export function assertV9ModelConfigured(storage: Pick<Store, 'event'>, run: Pick<Run, 'id'>, profiles: readonly ResolvedModelProfile[]): void {
+  if (resolveProfilePoolForRole('tactical', profiles).length > 0) return
+  const message = `${V9_MODEL_REQUIRED_CODE}: Option 7 v9 needs an enabled model profile (tactical role); configure an AI model provider in Settings, or run with --no-llm for the deterministic floor.`
+  try { storage.event(run.id, 'v9.option7.unconfigured', message, { code: V9_MODEL_REQUIRED_CODE, role: 'tactical', enabledProfiles: profiles.filter(p => p.enabled).length }) } catch { /* ignore if closed */ }
+  throw new Error(message)
+}
+
+/** Build the complete live Option 7 v9 execution seam for an authorized `Execution` run (throws `V9_MODEL_REQUIRED` without a model). */
 export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam {
   const startedAt = Date.now(), maxDurationMs = effectiveDurationMs(run, host.maxDurationMs), deadlineMs = computeV9DeadlineMs(startedAt, maxDurationMs)
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt, terminationReason: 'completed' }
+  assertV9ModelConfigured(host.storage, run, host.profiles)
   const pool = resolveProfilePoolForRole('tactical', host.profiles)
-  if (pool.length === 0) return { storage: host.storage }
   markV9InvestigationPhase(host, run)
+  const rounds = createV9RoundTracker(host.storage, run.id); rounds.observe(0)
 
-  const approvedOrigins = [...new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin.toLowerCase()))]
+  const approvedCandidateOrigins = [...new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin))]
+  const approvedOrigins = [...new Set(approvedCandidateOrigins.map(o => o.toLowerCase()))]
   const primaryAsset = run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]
   const primaryOrigin = approvedOrigins[0] ?? primaryAsset?.origin ?? 'http://127.0.0.1'
   const assignment = host.storage.makeWorker(run, 'investigation', primaryAsset, 'Option 7 v9 Engine', 'Execute the v9 Option 7 dynamic asset triage, proxy grid, and confirmation-kernel verification sweep.')
@@ -683,13 +709,15 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   try { seedV9BreakerFromPriorQuarantine(breaker, host.priorQuarantine?.(run) ?? [], approvedOrigins, (msg, detail) => host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail })) } catch { /* advisory */ }
   const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs, breaker }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress)
-  const v9TurnDriver = createV9TurnDriver({
+  const baseTurnDriver = createV9TurnDriver({
     storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
     ...(host.turnTimeouts ? { turnTimeouts: host.turnTimeouts } : {}),
     checkRunLimit: () => checkRunLimit(host, run.id, metrics, deadlineMs),
     assertRunLimit: () => assertRunLimit(host, run.id, metrics, deadlineMs),
   })
-  const v9Verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges)
+  const v9TurnDriver: Option7TurnDriver = req => { rounds.observe(v9Wave2RoundOf(req.messages)); return baseTurnDriver(req) }
+  const coverage = createV9CoverageLedger(host, run, assignment.id)
+  const v9Verifier = createV9KernelVerifier(host, run, assignment, grant, secrets, metrics, recordedExchanges, coverage)
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
 
   const onFact = (fact: Option7FactRecord): void => {
@@ -715,6 +743,13 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     } catch { /* ignore */ }
     try { releaseLiveClaim?.() } catch { /* ignore */ }
     try { recordV9OriginCoverage(host, run, assignment, breaker, secrets) } catch { /* ignore if closed */ }
+    // Pure-v9 Report parity (written BEFORE the report): threat model, swept coverage cells, settled seeded steps, final round.
+    let closing = false
+    try { closing = host.storage.run(run.id).status === 'running' && !(markComplete && metrics.terminationReason === 'budget_exhausted') } catch { /* ignore */ }
+    try { if (result) persistV9ThreatModel(host.storage, run, result.assets, approvedCandidateOrigins, new Set(result.confirmedFindings.map(f => f.terminal.origin.toLowerCase()))) } catch { /* advisory */ }
+    try { coverage.closeSweep(approvedCandidateOrigins, recordedExchanges, { completed: !failedError && metrics.terminationReason === 'completed', terminationReason: failedError ? 'failed' : metrics.terminationReason }) } catch { /* advisory */ }
+    try { if (closing) settleV9SeededSteps(host.storage, run, assignment.id, result?.assets ?? null) } catch { /* advisory */ }
+    rounds.observe(result?.wave2?.rounds ?? 0)
     try {
       host.storage.transaction(() => {
         const fresh = host.storage.run(run.id)

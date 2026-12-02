@@ -49,8 +49,12 @@ export function liveOverviewSummary(input: {
   hasThreatModel: boolean
 }): string {
   if (input.runningWorkers.length > 0) {
-    return input.runningWorkers.slice(0, 2).map(w => w.title).join(' · ')
-      + (input.runningWorkers.length > 2 ? ` +${input.runningWorkers.length - 2} more` : '')
+    // A pure-v9 run keeps one long-lived engine worker running, so the live round (Wave 1 = 1, Wave-2 round N = 1 + N) rides along.
+    return [
+      input.runningWorkers.slice(0, 2).map(w => w.title).join(' · ')
+        + (input.runningWorkers.length > 2 ? ` +${input.runningWorkers.length - 2} more` : ''),
+      input.roundNo > 0 && `Round ${input.roundNo}`,
+    ].filter(Boolean).join(' · ')
   }
   if (input.phase === 'threat_model' && !input.hasThreatModel && input.approvedPersonaIds.length > 0) {
     const approvedSet = new Set(input.approvedPersonaIds)

@@ -5,9 +5,11 @@
  * with an injected turn driver / transport / verifier). `shouldUseV9Option7Engine` is the
  * default-ON env gate (`KOVO_V9_ENGINE=0` is the explicit rollback / opt-out switch), and
  * `maybeRunV9Option7Engine` is the thin execution adapter used by `src/server/execution.ts`
- * (which never calls it for `--no-llm` / `deterministicOnly` runs): when the gate is OFF (or the run has no
- * v9 driver/transport/verifier configured yet) it emits a structured deferred/telemetry event
- * and returns `null` so the v8 threat-model path continues byte-for-byte. All seam types are
+ * (which never calls it for `--no-llm` / `deterministicOnly` runs). When the gate is OFF it returns `null`
+ * untouched (the `KOVO_V9_ENGINE=0` legacy rollback); a structural seam without a v9
+ * driver/transport/verifier records `v9.option7.deferred` and returns `null`. The live
+ * `Execution` cutover (`orchestration/v9-cutover-helper.ts`) treats any `null` on a v9-owned run as a
+ * hard failure — pure v9 never silently falls back to legacy v8 workers. All seam types are
  * structural — no orchestration-layer imports (layer map: `orchestration` may import `v9`,
  * never the reverse).
  */
@@ -40,8 +42,8 @@ export { EvidenceBus } from './evidence-bus.ts'
 export type { EvidenceBusEvent, EvidenceBusStats } from './evidence-bus.ts'
 export { ContextForkManager, hashContextPrefix } from './context-fork.ts'
 export type { ContextMessage, ContextMessageRole, ForkBranch, ForkBranchResult } from './context-fork.ts'
-export { buildV9LiveSeam, bootstrapV9Routes, computeV9DeadlineMs, resolveV9RepoDir } from './live-adapters.ts'
-export type { V9LiveMetrics, V9LiveSeamHost, V9TerminationReason } from './live-adapters.ts'
+export { assertV9ModelConfigured, buildV9LiveSeam, bootstrapV9Routes, computeV9DeadlineMs, resolveV9RepoDir, V9_MODEL_REQUIRED_CODE } from './live-adapters.ts'
+export type { V9CoverageEntry, V9CoverageRecorder, V9LiveMetrics, V9LiveSeamHost, V9TerminationReason } from './live-adapters.ts'
 export { executeGrepSource, executeReadSource } from './source-tools.ts'
 export type { GrepSourceArgs, ReadSourceArgs } from './source-tools.ts'
 export { correlateServiceOrigins } from './prompt-views.ts'
@@ -358,10 +360,10 @@ function composeOnTurn(transcript: V9DurableTranscriptWriter | null, observer: O
 }
 
 /**
- * Production cutover hook. Returns `null` (v8 threat modeling continues unchanged) when the
- * engine is opted out via `KOVO_V9_ENGINE=0`, or when this Execution does not provide the v9
- * execution callbacks (e.g. no tactical model profile). Otherwise (the default) it launches the
- * full Option 7 engine and resolves `true`.
+ * Production cutover hook. Returns `null` when the engine is opted out via `KOVO_V9_ENGINE=0`
+ * (legacy rollback), or when the seam does not provide the v9 execution callbacks (the live seam
+ * never reaches this: `buildV9LiveSeam` throws `V9_MODEL_REQUIRED` without a model). Otherwise (the
+ * default) it launches the full Option 7 engine and resolves `true`.
  */
 export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef): Promise<boolean> | null {
   if (!shouldUseV9Option7Engine()) return null
@@ -375,7 +377,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
       seam.storage.event(
         runRef.id,
         'v9.option7.deferred',
-        `Option 7 v9 engine armed for this run (${endpoints.length} seeded route(s), ${(current.approvedPersonaIds ?? []).length} approved persona(s)) but no v9 turn driver/transport/verifier is configured; continuing on the v8 path.`,
+        `Option 7 v9 engine armed for this run (${endpoints.length} seeded route(s), ${(current.approvedPersonaIds ?? []).length} approved persona(s)) but no v9 turn driver/transport/verifier is configured; the engine did not start.`,
         { seededRoutes: endpoints.length, approvedPersonas: (current.approvedPersonaIds ?? []).length },
       )
     } catch (err) {

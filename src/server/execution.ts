@@ -85,7 +85,7 @@ import { joinScanStartRepoSync, prefetchScanStartRepoSync, scaleRunWorkerConcurr
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
-import { buildV9LiveSeam, maybeRunV9Option7Engine, shouldUseV9Option7Engine } from './v9/index.ts'
+import { assertV9ModelConfigured, closeUnsettledV9Run, runV9Cutover, v9OwnsLiveRuns } from './orchestration/v9-cutover-helper.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -1920,7 +1920,7 @@ export class Execution {
         continue
       }
 
-      if (run.phase === 'threat_model') {
+      if (run.phase === 'threat_model' || (run.phase === 'investigation' && v9OwnsLiveRuns(this.deterministicOnly))) { // pure v9: a v9-owned run NEVER enters v8 `driveInvestigation`; restart resume re-enters v9
         if (!this.threatModeling.has(run.id)) this.startThreatModel(run, profiles)
         continue
       }
@@ -2092,13 +2092,12 @@ export class Execution {
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
-    const useV9 = !this.deterministicOnly && shouldUseV9Option7Engine(), controller = new AbortController()
+    const useV9 = v9OwnsLiveRuns(this.deterministicOnly), controller = new AbortController()
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
-      try { await joinScanStartRepoSync(this.storage, run, signal) // REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery (joins the auth-overlapped prefetch); prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
-        const v9In = useV9 ? await this.reconPlanner.prepareRunForV9(run, task) : run, v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, v9In), v9In) : null
-        await (v9Run ?? this.reconPlanner.runThreatModel(run, profiles, task))
+      try { if (useV9) assertV9ModelConfigured(this.storage, run, profiles); await joinScanStartRepoSync(this.storage, run, signal) // fail fast without a model; REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery (joins the auth-overlapped prefetch); prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
+        await (useV9 ? runV9Cutover({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task)) : this.reconPlanner.runThreatModel(run, profiles, task))
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return
         const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
@@ -2110,6 +2109,7 @@ export class Execution {
         })
       } finally {
         this.threatModeling.delete(run.id)
+        if (useV9) closeUnsettledV9Run(this.storage, run.id, controller.signal.aborted || signal.aborted)
         this.scheduleWake()
       }
     }, { controller })

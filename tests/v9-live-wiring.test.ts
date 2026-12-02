@@ -402,7 +402,9 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
       'expected persisted ReplaySpec with kernel-verified CompositeProofReceipt')
     assert.ok(authXRaySeen, 'expected white-box v9RepoDir to arm analyzeRepoAuthXRay brief before Turn 1')
     assert.ok(finalRun.spentTokens > 0 && finalRun.spentUsd > 0, `expected recorded LLM spend/tokens on run (tokens=${finalRun.spentTokens}, usd=${finalRun.spentUsd})`)
-    assert.equal(events.filter(e => e.kind.startsWith('threat_model.')).length, 0, 'MUST NOT fall through to v8 threat_model')
+    // Pure v9 persists its own asset-triage threat model (`threat_model.saved`); anything else under threat_model.* is the v8 path.
+    assert.equal(events.filter(e => e.kind.startsWith('threat_model.') && e.kind !== 'threat_model.saved').length, 0, 'MUST NOT fall through to v8 threat_model')
+    assert.match(storage.latestThreatModel(setup.runId)?.summary ?? '', /^Option 7 v9 asset triage ranked \d+ origin/, 'threat model must be the v9 asset-triage model')
   } finally {
     if (execution) await stopExecution(execution as never).catch(() => undefined)
     if (runtime) await runtime.dispose({ timeoutMs: 2_000 }).catch(() => undefined)
