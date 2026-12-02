@@ -9,7 +9,7 @@ import ts from 'typescript'
 import { eq } from 'drizzle-orm'
 import { canonicalBoardHandles, maxBoardBodyLength, parseBoardMentions } from '../src/domain.ts'
 import { fmtEventKind } from '../src/components/run/format.ts'
-import { buildRunModel, computeRunEnd, isApprovalExpired } from '../src/components/run/model.ts'
+import { activeAuthIssues, buildRunModel, computeRunEnd, isApprovalExpired } from '../src/components/run/model.ts'
 import type { Detail, RunEvent } from '../src/components/run/model.ts'
 import { Execution } from '../src/server/execution.ts'
 import { messages as messagesTable } from '../src/server/storage/schema.ts'
@@ -377,9 +377,7 @@ test('A6: Board autocomplete drops non-wakeable handles, routes @coordinator/@al
 // ---------------------------------------------------------------------------
 
 test('B5: RunBanners replaces duplicate budget form with Raise budget CTA and surfaces unresolved auth issues', () => {
-  const { latestAuthIssue } = evalTsSlice<{
-    latestAuthIssue: (events: readonly RunEvent[]) => RunEvent | null
-  }>(['src', 'components', 'run', 'shell.tsx'], 'export function latestAuthIssue(', 'export function budgetPausedCopy(')
+  const latestAuthIssue = (evs: readonly RunEvent[]) => activeAuthIssues(evs)[0] ?? null
 
   const fail1: RunEvent = { id: 10, runId: 'r1', kind: 'persona.auth_failed', message: 'Login failed', detail: { error: '401' }, createdAt: 1000 }
   const ok1: RunEvent = { id: 12, runId: 'r1', kind: 'persona.authenticated', message: 'Signed in', detail: { handle: 'user_a' }, createdAt: 1200 }
