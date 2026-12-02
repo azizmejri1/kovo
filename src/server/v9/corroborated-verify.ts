@@ -41,6 +41,8 @@ export interface Option7CorroboratedResult {
   readonly origin?: string
   readonly method?: string
   readonly path?: string
+  /** On `host_sca_lead_not_found`: capped list of host-available `(advisoryId, packageName, sampleRoute)` pairs. */
+  readonly availableScaLeads?: readonly AvailableScaLeadHint[]
 }
 
 export type Option7CorroboratedVerifier = (req: CorroboratedVerifyRequest) => Promise<Option7CorroboratedResult>
@@ -431,30 +433,60 @@ export function resolveSignedUrlHandlerFromRepo(
   }
 }
 
-function discoverScaAppDirs(repoDir: string): string[] {
+/** Fallback SCA discovery ceilings (depth 5 reaches `<reposDir>/<owner>/<repo>/apps/<app>`) + finite visit DoS bound. */
+const SCA_DISCOVERY_DEPTH_LIMIT = 5, SCA_DISCOVERY_APP_DIR_LIMIT = 128, SCA_DISCOVERY_VISIT_LIMIT = 8_000
+
+/** Breadth-first discovery of app dirs carrying a manifest/lockfile under the jailed repo root. */
+export function discoverScaAppDirs(repoDir: string): string[] {
   let rootReal: string
   try { rootReal = realpathSync(repoDir) } catch { return [] }
   const dirs = new Set<string>()
   const hasManifest = (dir: string): boolean => APP_MANIFEST_FILES.some(f => existsSync(join(dir, f)))
   const queue: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: rootReal, depth: 0 }]
-  while (queue.length > 0 && dirs.size < 48) {
-    const { dir, depth } = queue.shift()!
+  for (let head = 0; head < queue.length && head < SCA_DISCOVERY_VISIT_LIMIT && dirs.size < SCA_DISCOVERY_APP_DIR_LIMIT; head += 1) {
+    const { dir, depth } = queue[head]!
     if (hasManifest(dir)) dirs.add(dir)
-    if (depth >= 3) continue
+    if (depth >= SCA_DISCOVERY_DEPTH_LIMIT) continue
     let entries: string[] = []
     try { entries = readdirSync(dir).sort() } catch { continue }
     for (const name of entries) {
       if (SKIP_SCAN_DIRS.has(name) || name.startsWith('.')) continue
       const sub = join(dir, name)
-      try { if (!lstatSync(sub).isDirectory()) continue } catch { continue }
-      queue.push({ dir: sub, depth: depth + 1 })
+      try { if (lstatSync(sub).isDirectory()) queue.push({ dir: sub, depth: depth + 1 }) } catch { /* unreadable */ }
     }
   }
   return [...dirs]
 }
 
-function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): HostScaLeadRecord[] {
-  const out: HostScaLeadRecord[] = []
+/** Host SCA lead plus every advisory identifier (primary, all CVE aliases, GHSA) it answers to: lower-cased keys + original labels. */
+export interface IndexedHostScaLead { readonly record: HostScaLeadRecord; readonly aliases: ReadonlySet<string>; readonly aliasLabels: readonly string[] }
+
+const PLACEHOLDER_RE = /\{[^}]*\}/
+const normalizeBase = (basePath: string | null | undefined): string => {
+  const raw = (basePath ?? '').trim().replace(/\/+$/, '')
+  return !raw ? '' : raw.startsWith('/') ? raw : `/${raw}`
+}
+const cleanRoutePath = (raw: string): string => `/${(raw.trim().split(/[?#]/)[0] ?? '').split('/').filter(Boolean).join('/')}`
+const routeSegments = (raw: string): string[] => cleanRoutePath(raw).split('/').filter(Boolean)
+const isConfirmedLead = (l: HostScaLeadRecord): number => Number(l.configStatus === 'confirmed_config_match')
+
+/**
+ * Normalize an unresolved `{...}` template route into a kernel-native pattern instead of dropping the lead: each
+ * placeholder-bearing segment becomes one whole `{param}` segment; a fully unresolved route (leading `{...}`) falls
+ * back to the app root (`/`, or `<basePath>/*` since the kernel forbids an expected route equal to a bare basePath).
+ */
+export function normalizeScaLeadRoutePattern(path: string, basePath: string | null | undefined): string | null {
+  const trimmed = path.trim()
+  if (!PLACEHOLDER_RE.test(trimmed)) return trimmed.startsWith('/') ? trimmed : null
+  const base = normalizeBase(basePath)
+  const segs = trimmed.startsWith('/') ? routeSegments(trimmed) : []
+  if (segs.length === 0) return base ? `${base}/*` : '/'
+  return `/${segs.map(seg => (PLACEHOLDER_RE.test(seg) ? `{${seg.match(PLACEHOLDER_RE)![0].slice(1, -1).replace(/\W/g, '') || 'param'}}` : seg)).join('/')}`
+}
+
+function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): IndexedHostScaLead[] {
+  const out: IndexedHostScaLead[] = []
+  const seen = new Set<string>()
   for (const res of results) {
     const vulnById = new Map(res.scan.vulnerabilities.map(v => [`${v.packageName}\u0000${v.advisoryId}`, v] as const))
     for (const lead of res.leads) {
@@ -465,34 +497,104 @@ function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): H
       const cfgEv = lead.configEvidence.find(e => e.file !== lockfilePath && (!lockDirPrefix || e.file.startsWith(lockDirPrefix)))
         ?? lead.configEvidence[1]
         ?? lockEv
-      // LOW #2: Exclude unresolved `{...}` placeholder routes rather than falling back to them.
-      const concreteRoutes = lead.candidateRoutes.filter(r => !/\{[^}]+\}/.test(r.path))
+      // Prefer concrete routes; only a lead with none keeps its `{...}` template routes (normalized to kernel-native
+      // param segments / app-root fallback) so a confirmed lead is never silently dropped (`host_sca_lead_not_found`).
+      const concrete = lead.candidateRoutes.filter(r => !PLACEHOLDER_RE.test(r.path))
+      const usable = (concrete.length > 0 ? concrete : lead.candidateRoutes)
+        .map(r => ({ method: r.method, path: normalizeScaLeadRoutePattern(r.path, res.basePath) }))
+        .filter((r): r is { method: typeof r.method; path: string } => r.path !== null)
+      if (usable.length === 0) usable.push({ method: 'ANY', path: normalizeScaLeadRoutePattern('{route}', res.basePath)! })
       const configStatus = lead.matchStrength === 'confirmed_config_match'
         ? 'confirmed_config_match'
         : lead.matchStrength === 'plausible_surface_match' ? 'plausible_only' : 'not_applicable'
-      for (const route of concreteRoutes) {
-        const primaryAdvisory = lead.cveIds[0] ?? lead.advisoryId
+      const primaryAdvisory = lead.cveIds[0] ?? lead.advisoryId
+      const aliases = new Set<string>(), aliasLabels: string[] = []
+      for (const raw of [primaryAdvisory, lead.advisoryId, ...lead.cveIds, ...(vuln?.cveIds ?? [])]) {
+        const id = typeof raw === 'string' ? raw.trim() : ''
+        if (id && !aliases.has(id.toLowerCase())) { aliases.add(id.toLowerCase()); aliasLabels.push(id) }
+      }
+      for (const route of usable) {
+        const expectedMethod = route.method === 'ANY' ? null : route.method
+        const key = [primaryAdvisory.toLowerCase(), lead.packageName.toLowerCase(), lockfilePath, route.path, expectedMethod ?? ''].join('\u0000')
+        if (seen.has(key)) continue
+        seen.add(key)
         out.push({
-          advisoryId: primaryAdvisory,
-          packageName: lead.packageName,
-          installedVersion: lead.installedVersion,
-          fixedVersion: lead.fixedVersion ?? null,
-          // M1: Only carry a real matched advisory range; never fabricate `{ introduced: '0', fixed }` from fixedVersion alone.
-          vulnerableRange: vuln?.matchedRange ?? null,
-          lockfilePath,
-          // LOW #1: Fail closed when dev flag is absent.
-          isDevOnly: vuln?.dev ?? true,
-          configStatus,
-          configFile: cfgEv?.file ?? lockfilePath,
-          matchedSymbolOrDirective: cfgEv?.detail ?? lead.advisoryTitle,
-          expectedRoutePattern: route.path,
-          basePath: res.basePath || null,
-          expectedMethod: route.method === 'ANY' ? null : route.method,
+          aliases, aliasLabels,
+          record: {
+            advisoryId: primaryAdvisory,
+            packageName: lead.packageName,
+            installedVersion: lead.installedVersion,
+            fixedVersion: lead.fixedVersion ?? null,
+            // M1: Only carry a real matched advisory range; never fabricate `{ introduced: '0', fixed }` from fixedVersion alone.
+            vulnerableRange: vuln?.matchedRange ?? null,
+            lockfilePath,
+            // LOW #1: Fail closed when dev flag is absent.
+            isDevOnly: vuln?.dev ?? true,
+            configStatus,
+            configFile: cfgEv?.file ?? lockfilePath,
+            matchedSymbolOrDirective: cfgEv?.detail ?? lead.advisoryTitle,
+            expectedRoutePattern: route.path,
+            basePath: res.basePath || null,
+            expectedMethod,
+          },
         })
       }
     }
   }
   return out
+}
+
+/** Host-side preview of the kernel's route-pattern semantics, used only to SELECT among host leads (the kernel re-checks). */
+function routePatternMatchesPath(pattern: string, livePath: string): boolean {
+  const patSegs = routeSegments(pattern), liveSegs = routeSegments(livePath)
+  if (patSegs.length === 0) return liveSegs.length === 0
+  const last = patSegs[patSegs.length - 1]!
+  const wildcard = last === '*' || (last.startsWith('[...') && last.endsWith(']')) || (last.startsWith(':') && last.endsWith('*'))
+  const fixed = wildcard ? patSegs.slice(0, -1) : patSegs
+  if (wildcard ? liveSegs.length < fixed.length : liveSegs.length !== fixed.length) return false
+  const isParam = (s: string): boolean => (s.startsWith(':') && s.length > 1) || (s.startsWith('{') && s.endsWith('}') && s.length > 2) || (s.startsWith('[') && s.endsWith(']') && s.length > 2 && !s.startsWith('[...'))
+  return fixed.every((seg, i) => isParam(seg) || seg === liveSegs[i])
+}
+
+/** Max static mount-prefix segments the host will rebase a basePath-less lead under (reverse-proxy / gateway mounts). */
+const SCA_REBASE_PREFIX_SEGMENT_LIMIT = 2
+
+/**
+ * A lead correlated without a basePath whose exact route is served under a short static mount prefix of the
+ * broker-observed live path (gateway mount) is rebased onto that prefix; the full route must match the live suffix.
+ */
+function rebaseLeadOntoLivePrefix(lead: HostScaLeadRecord, livePath: string): HostScaLeadRecord | null {
+  const routeSegs = routeSegments(lead.expectedRoutePattern), liveSegs = routeSegments(livePath)
+  const prefixLen = liveSegs.length - routeSegs.length
+  if (normalizeBase(lead.basePath) || routeSegs.length === 0 || routeSegs.at(-1) === '*') return null
+  if (prefixLen < 1 || prefixLen > SCA_REBASE_PREFIX_SEGMENT_LIMIT) return null
+  const prefixSegs = liveSegs.slice(0, prefixLen)
+  if (prefixSegs.some(seg => !/^[A-Za-z0-9_~-][A-Za-z0-9._~-]*$/.test(seg))) return null
+  if (!routePatternMatchesPath(lead.expectedRoutePattern, `/${liveSegs.slice(prefixLen).join('/')}`)) return null
+  const base = `/${prefixSegs.join('/')}`
+  return { ...lead, basePath: base, expectedRoutePattern: `${base}${cleanRoutePath(lead.expectedRoutePattern)}` }
+}
+
+export interface AvailableScaLeadHint { readonly advisoryId: string; readonly aliases: readonly string[]; readonly packageName: string; readonly sampleRoute: string; readonly method: string | null }
+
+/** Cap on `(advisoryId, packageName)` pairs echoed back on `host_sca_lead_not_found`. */
+const SCA_LEAD_HINT_LIMIT = 8
+
+function summarizeAvailableScaLeads(leads: readonly IndexedHostScaLead[]): AvailableScaLeadHint[] {
+  const byPair = new Map<string, AvailableScaLeadHint>()
+  for (const { record: r, aliasLabels } of [...leads].sort((a, b) => isConfirmedLead(b.record) - isConfirmedLead(a.record))) {
+    const key = `${r.advisoryId.toLowerCase()}\u0000${r.packageName.toLowerCase()}`
+    if (byPair.size >= SCA_LEAD_HINT_LIMIT || byPair.has(key)) continue
+    const aliases = aliasLabels.filter(a => a.toLowerCase() !== r.advisoryId.toLowerCase())
+    byPair.set(key, { advisoryId: r.advisoryId, aliases, packageName: r.packageName, sampleRoute: r.expectedRoutePattern, method: r.expectedMethod ?? null })
+  }
+  return [...byPair.values()]
+}
+
+function renderAvailableScaLeads(hints: readonly AvailableScaLeadHint[]): string {
+  if (hints.length === 0) return ' No host-verified SCA × config leads exist for this run; do not retry sca_corroborated_cve with placeholder IDs.'
+  const list = hints.map(h => `(${h.advisoryId}, ${h.packageName}, ${h.method ? `${h.method} ` : ''}${h.sampleRoute})`).join('; ')
+  return ` Available host leads (advisoryId, packageName, sampleRoute): ${list}. Retry with an exact advisoryId + packageName pair from this list.`
 }
 
 export interface CreateV9CorroboratedVerifierInput {
@@ -511,22 +613,31 @@ export interface CreateV9CorroboratedVerifierInput {
   readonly onConfirmed?: (findingId: string) => void
 }
 
+/** v9 corroborated verifier plus a late-binding hook for the white-box pipeline's Trivy+catalog SCA results. */
+export type V9CorroboratedVerifierHandle = Option7CorroboratedVerifier & {
+  /** Inject/replace `runWhiteBoxPipeline` SCA results post-construction (the verifier is built before the pre-pass runs). */
+  readonly setPrecomputedScaResults: (results: readonly ScaCorrelationResult[]) => void
+}
+
 /** Build the host-authoritative v9 corroborated verifier (used by `buildV9LiveSeam` and E2E integration tests). */
-export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierInput): Option7CorroboratedVerifier {
-  let scaCache: HostScaLeadRecord[] | null = opts.precomputedScaResults ? extractScaLeadsFromResults(opts.precomputedScaResults) : null
-  const ensureScaLeads = async (): Promise<readonly HostScaLeadRecord[]> => {
-    if (scaCache !== null) return scaCache
-    if (!opts.repoDir) { scaCache = []; return scaCache }
-    const appDirs = discoverScaAppDirs(opts.repoDir)
+export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierInput): V9CorroboratedVerifierHandle {
+  // Precomputed (Trivy + catalog) leads first, then the once-per-run fallback scan (catalog-only); neither erases the other.
+  const setPrecomputedScaResults = (results: readonly ScaCorrelationResult[] | undefined): void => {
+    precomputedLeads = results && results.length > 0 ? extractScaLeadsFromResults(results) : []
+  }
+  let precomputedLeads: IndexedHostScaLead[] = []
+  setPrecomputedScaResults(opts.precomputedScaResults)
+  let fallbackScan: Promise<IndexedHostScaLead[]> | null = null
+  const runFallbackScan = async (): Promise<IndexedHostScaLead[]> => {
     const results: ScaCorrelationResult[] = []
-    for (const appDir of appDirs) {
+    for (const appDir of opts.repoDir ? discoverScaAppDirs(opts.repoDir) : []) {
       try {
-        results.push(await scanAndCorrelateAppSca(appDir, { repoRoot: opts.repoDir, trivy: 'off', ...(opts.scaCatalog ? { catalog: opts.scaCatalog } : {}) }))
+        results.push(await scanAndCorrelateAppSca(appDir, { repoRoot: opts.repoDir!, trivy: 'off', ...(opts.scaCatalog ? { catalog: opts.scaCatalog } : {}) }))
       } catch { /* skip unreadable sub-app */ }
     }
-    scaCache = extractScaLeadsFromResults(results)
-    return scaCache
+    return extractScaLeadsFromResults(results)
   }
+  const ensureScaLeads = async (): Promise<readonly IndexedHostScaLead[]> => [...precomputedLeads, ...await (fallbackScan ??= runFallbackScan())]
 
   const loadExchange = (exchangeId: string): HostRecordedExchange | null => {
     const rec = opts.recordedExchanges.find(e => e.exchangeId === exchangeId)
@@ -549,22 +660,15 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
     }
   }
 
-  return async (req: CorroboratedVerifyRequest): Promise<Option7CorroboratedResult> => {
+  const verify = async (req: CorroboratedVerifyRequest): Promise<Option7CorroboratedResult> => {
     const scaLeads = req.kind === 'sca_corroborated_cve' ? await ensureScaLeads() : []
+    const liveExchangePath = req.kind === 'sca_corroborated_cve' ? (loadExchange(req.liveExchangeId)?.pathAndQuery ?? null) : null
     const host: ModernSaasCorroboratorHost = {
       inScopeOrigins: opts.inScopeOrigins,
       now: opts.now,
       loadExchange,
-      resolveScaLead: (advisoryId, packageName, expectedRoutePattern) => {
-        const advLower = advisoryId.trim().toLowerCase(), pkgLower = packageName.trim().toLowerCase()
-        const matches = scaLeads.filter(l => l.advisoryId.toLowerCase() === advLower && l.packageName.toLowerCase() === pkgLower)
-        if (matches.length === 0) return null
-        if (expectedRoutePattern) {
-          const exact = matches.find(l => l.expectedRoutePattern === expectedRoutePattern.trim())
-          if (exact) return exact
-        }
-        return matches.find(l => l.configStatus === 'confirmed_config_match') ?? matches[0]!
-      },
+      resolveScaLead: (advisoryId, packageName, expectedRoutePattern) =>
+        selectScaLead(scaLeads, advisoryId, packageName, expectedRoutePattern ?? null, liveExchangePath),
       resolveSignedUrlHandler: (handlerFile, handlerSymbol, liveMethod, livePath) => (opts.repoDir ? resolveSignedUrlHandlerFromRepo(opts.repoDir, handlerFile, handlerSymbol, liveMethod, livePath) : null),
     }
 
@@ -576,9 +680,12 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
     } catch { /* ignore if storage closed */ }
 
     if (!outcome.confirmed) {
+      const availableScaLeads = outcome.verdict.rejectedBy === 'host_sca_lead_not_found' ? summarizeAvailableScaLeads(scaLeads) : null
       return {
-        verified: false, oracleId: outcome.oracleId, reason: outcome.verdict.reason,
+        verified: false, oracleId: outcome.oracleId,
+        reason: availableScaLeads ? `${outcome.verdict.reason}${renderAvailableScaLeads(availableScaLeads)}` : outcome.verdict.reason,
         rejectedBy: outcome.verdict.rejectedBy, missingEvidence: outcome.verdict.missingEvidence,
+        ...(availableScaLeads ? { availableScaLeads } : {}),
       }
     }
 
@@ -594,6 +701,38 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
       rejectedBy: null, missingEvidence: [], findingId, origin: outcome.origin, method: outcome.method, path: outcome.path,
     }
   }
+  return Object.assign(verify, { setPrecomputedScaResults })
+}
+
+/**
+ * Pick the host lead for `(advisoryId, packageName)` matching ANY of the lead's advisory aliases (primary, every CVE,
+ * GHSA). Route preference: lead route matching the broker-observed live path, then the worker's expectedRoutePattern
+ * (with or without the lead's basePath), then a lead rebased onto a short static mount prefix of the live path, then
+ * the strongest config match. Every selected record is still fully re-checked by the confirmation kernel.
+ */
+export function selectScaLead(
+  leads: readonly IndexedHostScaLead[], advisoryId: string, packageName: string,
+  expectedRoutePattern: string | null, livePath: string | null,
+): HostScaLeadRecord | null {
+  const advLower = advisoryId.trim().toLowerCase(), pkgLower = packageName.trim().toLowerCase()
+  if (!advLower || !pkgLower) return null
+  const ranked = leads.filter(l => l.aliases.has(advLower) && l.record.packageName.toLowerCase() === pkgLower).map(l => l.record).sort((a, b) => isConfirmedLead(b) - isConfirmedLead(a))
+  if (ranked.length === 0) return null
+  if (livePath) {
+    const liveHits = ranked.filter(l => routePatternMatchesPath(l.expectedRoutePattern, livePath))
+    const byLive = liveHits.find(l => !cleanRoutePath(l.expectedRoutePattern).endsWith('/*')) ?? liveHits[0]
+    if (byLive) return byLive
+  }
+  const wanted = expectedRoutePattern?.trim() ? cleanRoutePath(expectedRoutePattern) : null
+  if (wanted) {
+    const byPattern = ranked.find(l => [wanted, ...(normalizeBase(l.basePath) ? [cleanRoutePath(`${normalizeBase(l.basePath)}${wanted}`)] : [])].includes(cleanRoutePath(l.expectedRoutePattern)))
+    if (byPattern) return byPattern
+  }
+  for (const lead of livePath ? ranked : []) {
+    const rebased = rebaseLeadOntoLivePrefix(lead, livePath!)
+    if (rebased && (!wanted || [rebased.expectedRoutePattern, lead.expectedRoutePattern].some(r => cleanRoutePath(r) === wanted))) return rebased
+  }
+  return ranked[0]!
 }
 
 /** Option 7 tool executor for `verify_corroborated`. */
@@ -640,7 +779,10 @@ export async function executeVerifyCorroborated(
 
   const verdict = await ctx.deps.corroboratedVerifier(req)
   if (!verdict.verified) {
-    return JSON.stringify({ verified: false, oracleId: verdict.oracleId, rejectedBy: verdict.rejectedBy, reason: verdict.reason, missingEvidence: verdict.missingEvidence })
+    return JSON.stringify({
+      verified: false, oracleId: verdict.oracleId, rejectedBy: verdict.rejectedBy, reason: verdict.reason, missingEvidence: verdict.missingEvidence,
+      ...(verdict.availableScaLeads ? { availableScaLeads: verdict.availableScaLeads } : {}),
+    })
   }
   const finding: Option7ConfirmedFinding = {
     findingId: verdict.findingId ?? `v9_corr_${ctx.confirmed.length + 1}`,
