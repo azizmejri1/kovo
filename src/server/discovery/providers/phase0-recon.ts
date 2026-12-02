@@ -28,6 +28,7 @@ import type {
 } from '../graph/program-graph.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
+import { createPhase0Semaphore, mapOriginsWithConcurrency, resolvePhase0BrowserConcurrency, resolvePhase0OriginConcurrency, runBoundedPool } from './phase0-concurrency.ts'
 import { buildSoft404ProbePaths } from '../../boundary/browser/scoped-browser.ts'
 import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import {
@@ -4176,8 +4177,6 @@ export async function ingestDeclaredApiSurfaceAsync(input: {
   return ingestDeclaredApiSurfaceWithDocs(input, preParsedDocs)
 }
 
-const PHASE0_ORIGIN_CONCURRENCY = 6
-const PHASE0_BROWSER_CONCURRENCY = 3
 const PHASE0_INNER_CONCURRENCY = 3
 const PHASE0_DEAD_HOST_THRESHOLD = 3
 const PHASE0_EDGE_WALL_THRESHOLD = 3
@@ -4285,18 +4284,6 @@ function classifyEdgeProtectionWallResponse(
   return null
 }
 
-function resolvePhase0OriginConcurrency(envValue = process.env.KOVO_PHASE0_ORIGIN_CONCURRENCY): number {
-  const parsed = Number.parseInt((envValue ?? '').trim(), 10)
-  if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.min(parsed, 12))
-  return PHASE0_ORIGIN_CONCURRENCY
-}
-
-function resolvePhase0BrowserConcurrency(envValue = process.env.KOVO_PHASE0_BROWSER_CONCURRENCY): number {
-  const parsed = Number.parseInt((envValue ?? '').trim(), 10)
-  if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.min(parsed, 4))
-  return PHASE0_BROWSER_CONCURRENCY
-}
-
 export interface AdaptivePhase0CapInput {
   hostCount: number
   runBudget?: number
@@ -4333,61 +4320,6 @@ function isHtmlLikeResponse(status: number, mediaType: string, body: string): bo
   if (/html|xhtml/i.test(mediaType)) return true
   const head = body.slice(0, 1024)
   return /<!doctype\s+html\b|<html\b|<head\b|<body\b|<script\b|<form\b/i.test(head)
-}
-
-async function runBoundedPool<T>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<void>,
-  shouldStop?: () => boolean,
-): Promise<void> {
-  if (items.length === 0) return
-  const lanes = Math.max(1, Math.min(Math.floor(concurrency), items.length))
-  let cursor = 0
-  const runLane = async (): Promise<void> => {
-    while (true) {
-      if (shouldStop?.()) return
-      const idx = cursor
-      cursor += 1
-      if (idx >= items.length) return
-      await worker(items[idx]!, idx)
-    }
-  }
-  await Promise.all(Array.from({ length: lanes }, () => runLane()))
-}
-
-function createPhase0Semaphore(limit: number) {
-  const max = Math.max(1, Math.floor(limit))
-  let active = 0
-  const waiters: Array<() => void> = []
-  return {
-    async withPermit<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-      if (signal?.aborted) throw new Error('aborted')
-      if (active >= max) {
-        await new Promise<void>((resolve, reject) => {
-          const wake = () => {
-            signal?.removeEventListener('abort', onAbort)
-            resolve()
-          }
-          const onAbort = () => {
-            const idx = waiters.indexOf(wake)
-            if (idx >= 0) waiters.splice(idx, 1)
-            reject(new Error('aborted'))
-          }
-          signal?.addEventListener('abort', onAbort, { once: true })
-          waiters.push(wake)
-        })
-      }
-      active += 1
-      try {
-        return await fn()
-      } finally {
-        active -= 1
-        const next = waiters.shift()
-        if (next) next()
-      }
-    },
-  }
 }
 
 /**
@@ -4918,7 +4850,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   let hostsDone = 0
   let hostsStarted = 0
   const siblingVerbOrigins = new Map<string, SiblingVerbOriginSnapshot>()
-  await runBoundedPool(normalizedOrigins, originConcurrency, async (origin, originIndex) => {
+  await mapOriginsWithConcurrency(normalizedOrigins, async (origin, originIndex) => {
     if (signal.aborted) {
       stoppedReason = 'aborted'
       return
@@ -6535,7 +6467,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     }
 
     // 2e. Optional browser SPA crawl when caller supplies ScopedBrowser, origin served HTML, and
-    // budget remains. Bounded across live origins by `browserSemaphore` (`PHASE0_BROWSER_CONCURRENCY`)
+    // budget remains. Bounded across live origins by `browserSemaphore` (`resolvePhase0BrowserConcurrency`)
     // and skipped automatically on dead/525/JSON-only/static origins with 0 HTML pages.
     const remainingForCrawl = perOriginCap - originUsed
     if (params.browser && !originHalted && !signal.aborted && remainingForCrawl >= 2 && grant.canRead(origin)) {
@@ -6906,7 +6838,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       `Analyzing auth & privileged surface on ${origin} (${hostsDone}/${hostsTotal}).`,
       { origin, hostsDone, hostsTotal, force: hostsDone === hostsTotal },
     )
-  }, () => signal.aborted)
+  }, { concurrency: originConcurrency, shouldStop: () => signal.aborted })
   const siblingVerbRes = signal.aborted ? null : await runPhase0SiblingVerbPass({ storage, runId, scopeRevision, broker, grant, signal, approvedOrigins: normalizedOrigins, personas: params.personas, originSnapshots: siblingVerbOrigins, requestTimeoutMs, assignmentId: params.assignmentId, onExchange: params.onExchange })
   if (siblingVerbRes) { requestsUsed += siblingVerbRes.requestsSent; endpointsDiscovered += siblingVerbRes.endpointsDiscovered; paramsDiscovered += siblingVerbRes.paramsDiscovered; siblingEndpoints += siblingVerbRes.endpointsDiscovered; soft404Rejected += siblingVerbRes.soft404Rejected; for (const d of siblingVerbRes.discovered) dynamicPaths.add(d.pathTemplate) }
   if (signal.aborted) stoppedReason = 'aborted'
