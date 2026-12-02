@@ -10,7 +10,7 @@ import { isTerminalRunStatus } from '../../../shared/run-status.ts'
 import { Dropdown, FilterBox, Tabs } from '../controls.tsx'
 import { useRun, useRunModel } from '../data.tsx'
 import { EmptyState, Kbd, KbdGroup, Seg, Tag } from '../display.tsx'
-import { deriveRound0PipelineState, fmtN, host, isRound0ThreatModelWorker, plural, readRunUrlParam, syncRunUrlParam } from '../format.ts'
+import { deriveRound0PipelineState, fmtN, host, isRound0ThreatModelWorker, plural, readRunUrlParam, short, syncRunUrlParam } from '../format.ts'
 import { LiveDot, SevGlyph, StatusGlyph } from '../glyphs.tsx'
 import { Icon } from '../icons.tsx'
 import { useShortcuts } from '../keyboard.tsx'
@@ -22,6 +22,7 @@ import { Num } from '../num.tsx'
 import { usePaletteCommands } from '../palette.tsx'
 import type { InspectorMap, InspectorProps } from '../pane.tsx'
 import { cn, runBtn, runDdItem, RW } from '../tw.ts'
+import { fmtTurns } from '../turn-format.ts'
 import { isLive, QUEUE_ID, setExpanded, useWorkflowLayout } from './workflow-layout.ts'
 
 // The graph canvas is an opt-in mode (~45 KB); load it on demand so the run route chunk stays inside its budget.
@@ -41,7 +42,7 @@ function lazyInspector(name: InspectorName) {
   }
 }
 
-type Filter = 'all' | 'live' | 'complete' | 'findings' | 'failed'
+type Filter = 'all' | 'live' | 'complete' | 'findings' | 'failed' | 'canceled'
 type Mode = 'graph' | 'list'
 const isWorkflowMode = (v: string | null): v is Mode => v === 'graph' || v === 'list'
 type Group = 'phase' | 'step' | 'status' | 'none'
@@ -86,14 +87,15 @@ export function WorkflowView() {
 
   // ---- filters + search
   const tabs = useMemo(() => {
-    const t: Record<Filter, number> = { all: assignments.length, live: 0, complete: 0, findings: 0, failed: 0 }
+    const t: Record<Filter, number> = { all: assignments.length, live: 0, complete: 0, findings: 0, failed: 0, canceled: 0 }
     for (const a of assignments) {
       if (!terminal && isLive(a)) t.live++
       if (a.status === 'complete') t.complete++
       if (a.status === 'failed') t.failed++
+      if (a.status === 'canceled') t.canceled++
       if ((model.workerFindings.get(a.id) ?? []).length) t.findings++
     }
-    const all: [Filter, string][] = [['all', 'All'], ['live', 'Active'], ['complete', 'Complete'], ['findings', 'With findings'], ['failed', 'Failed']]
+    const all: [Filter, string][] = [['all', 'All'], ['live', 'Active'], ['complete', 'Complete'], ['findings', 'With findings'], ['failed', 'Failed'], ['canceled', 'Canceled']]
     return all.filter(([k]) => k === 'all' || t[k]).map(([k, l]) => ({ k, l, n: t[k] }))
   }, [assignments, model, terminal])
   const effFilter: Filter = tabs.some(t => t.k === filter) ? filter : 'all'
@@ -104,9 +106,12 @@ export function WorkflowView() {
     if (effFilter === 'live' && (terminal || !isLive(a))) return false
     if (effFilter === 'complete' && a.status !== 'complete') return false
     if (effFilter === 'failed' && a.status !== 'failed') return false
+    if (effFilter === 'canceled' && a.status !== 'canceled') return false
     if (effFilter === 'findings' && !(model.workerFindings.get(a.id) ?? []).length) return false
     if (!terms.length) return true
-    const hay = (a.title + ' ' + a.objective + ' ' + (a.outcome ?? '') + ' ' + a.sourceOrigins.join(' ') + ' ' + a.phase).toLowerCase()
+    // Status (raw value and its label) is searchable so `canceled` / `failed` / `waiting` narrow the list.
+    const hay = [a.title, a.objective, a.outcome, a.sourceOrigins.join(' '), a.phase, a.status, stLabel(a.status), a.id]
+      .filter(Boolean).join(' ').toLowerCase()
     return terms.every(t => hay.includes(t))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effFilter, model, terminal, terms.join(' ')])
@@ -191,8 +196,9 @@ export function WorkflowView() {
       : 'bg-transparent text-fg-muted shadow-none hover:bg-transparent hover:text-fg',
   )
 
-  const toolbar = <div className={cn(RW.toolbar, 'relative @container/wftb')} data-tb="workflow">
-    <Tabs tabs={tabs.map(t => [t.k, t.l, t.n] as [Filter, string, number])} value={effFilter} onChange={setFilter} label="Filter workers" pinned={pinnedTabs} />
+  // Below 900px (main column ≤ ~670px) the filter tabs take their own row so pinned tabs never slide under the controls.
+  const toolbar = <div className={cn(RW.toolbar, 'relative @container/wftb max-[899px]:h-auto max-[899px]:flex-wrap max-[899px]:gap-y-1.5 max-[899px]:py-1.5')} data-tb="workflow">
+    <Tabs tabs={tabs.map(t => [t.k, t.l, t.n] as [Filter, string, number])} value={effFilter} onChange={setFilter} label="Filter workers" pinned={pinnedTabs} className="max-[899px]:basis-full" />
     <FilterBox
       ref={filterRef}
       value={query}
@@ -373,8 +379,11 @@ function WorkerList({ matches, terminal }: { matches: (a: Assignment) => boolean
     const pinned = lanePin != null
     const fs = model.workerFindings.get(a.id) ?? []
     const nfa = (model.factsByWorker.get(a.id) ?? []).length
-    const pct = a.maxTurns ? Math.min(100, a.turnsUsed / a.maxTurns * 100) : 0
+    const turns = fmtTurns(a.turnsUsed, a.maxTurns)
     const cur = nav.sel?.kind === 'worker' && nav.sel.id === a.id
+    const pick = () => nav.select({ kind: 'worker', id: a.id })
+    const origin = host(a.sourceOrigins[0] ?? '')
+    const sid = short(a.id)
     const live = !terminal && isLive(a)
     const r0 = isRound0ThreatModelWorker(a) ? deriveRound0PipelineState({ assignment: a, detail: model.detail, events }) : null
     return <div
@@ -384,16 +393,29 @@ function WorkerList({ matches, terminal }: { matches: (a: Assignment) => boolean
         lanePin === 'active' && 'bg-panel/85 border-l-accent last:border-b-0 hover:bg-panel',
         lanePin === 'attention' && 'bg-panel/85 border-l-danger last:border-b-0 hover:bg-panel',
         cur && RW.rowCur,
+        'focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-accent',
       )}
       data-id={a.id}
       data-n={a.id}
       data-wf-row=""
-      onClick={() => nav.select({ kind: 'worker', id: a.id })}
+      role="button"
+      tabIndex={0}
+      aria-pressed={cur}
+      aria-label={[a.title, stLabel(a.status), sid && `worker ${sid}`, turns.over && turns.text].filter(Boolean).join(' · ')}
+      onClick={pick}
+      onKeyDown={e => {
+        // Nested controls (e.g. "Review approval") handle their own keys.
+        if (e.target !== e.currentTarget) return
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick() }
+      }}
     >
       <span className={ICON_SLOT} title={stLabel(a.status)}>
         {live ? <StaticLiveDot paused={a.status !== 'running'} /> : <StatusGlyph status={a.status} />}
       </span>
-      <span className={cn('min-w-[30%] flex-1 truncate text-fg', pinned && 'font-medium')} title={a.title}>{a.title}</span>
+      <span className="flex min-w-[30%] flex-1 items-baseline gap-1.5 overflow-hidden" title={[a.title, origin, sid && `worker ${sid}`].filter(Boolean).join(' · ')}>
+        <span className={cn('min-w-0 truncate text-fg', pinned && 'font-medium')}>{a.title}</span>
+        {sid && <span className="flex-none font-mono text-[11px] text-fg-subtle" data-wf-id="">{sid}</span>}
+      </span>
       {pinned && a.status !== 'failed' && <Tag tone={a.status === 'running' ? 'accent' : 'warn'} className="flex-none">{stLabel(a.status)}</Tag>}
       {fs.length > 0 && <span className={cn(PILL, 'bg-panel text-fg')} title="Findings"><SevGlyph sev={worstSeverity(fs)} />{fmtN(fs.length)}</span>}
       {!r0 && nfa > 0 && <span className={cn(PILL, 'bg-sunk text-fg-muted')}>{fmtN(nfa)} facts</span>}
@@ -407,12 +429,14 @@ function WorkerList({ matches, terminal }: { matches: (a: Assignment) => boolean
           : a.status === 'failed' && a.outcome
             ? <span className="min-w-0 max-w-[260px] shrink truncate text-[12px] text-danger" title={a.outcome} data-wf-reason="">{a.outcome}</span>
             : <span className="w-[120px] flex-none truncate text-right font-mono text-[12px] text-fg-subtle @max-[720px]/wfl:hidden">{host(a.sourceOrigins[0] ?? '')}</span>}
-        <span className="flex min-w-[84px] flex-none items-center justify-end gap-1.5 whitespace-nowrap text-fg-subtle tabular-nums" title="Turns used" data-wf-turns="">
-          <span className="relative h-[3px] w-8 flex-none overflow-hidden rounded bg-line-2"><i className={cn('absolute inset-y-0 left-0', live ? 'bg-accent' : 'bg-fg-subtle')} style={{ width: pct + '%' }} /></span>
+        <span className={cn('flex min-w-[84px] flex-none items-center justify-end gap-1.5 whitespace-nowrap tabular-nums', turns.over ? 'text-warn' : 'text-fg-subtle')}
+          title={'Turns used · ' + turns.text} data-wf-turns="" data-over={turns.over ? '' : undefined}>
+          <span className="relative h-[3px] w-8 flex-none overflow-hidden rounded bg-line-2 @max-[480px]/wfl:hidden"><i className={cn('absolute inset-y-0 left-0', turns.over ? 'bg-warn' : live ? 'bg-accent' : 'bg-fg-subtle')} style={{ width: turns.pct + '%' }} /></span>
           <Num value={a.turnsUsed} kind="turns" max={a.maxTurns} />/<Num value={a.maxTurns} kind="turns" />
+          {turns.over && <span className="font-medium" aria-hidden="true">+{fmtN(turns.overBy)}</span>}
         </span>
       </>}
-      <span className="min-w-[72px] flex-none whitespace-nowrap text-right text-fg-subtle tabular-nums" title="Requests" data-wf-req=""><Num value={r0 ? r0.counts.requests : a.requestsUsed} kind="count" unit="req" /></span>
+      <span className="min-w-[72px] flex-none whitespace-nowrap text-right text-fg-subtle tabular-nums @max-[480px]/wfl:hidden" title="Requests" data-wf-req=""><Num value={r0 ? r0.counts.requests : a.requestsUsed} kind="count" unit="req" /></span>
       {lanePin === 'attention' && a.status === 'waiting_approval' && <button
         type="button"
         className={cn(runBtn({ variant: 'ghost', size: 'xs' }), 'flex-none')}

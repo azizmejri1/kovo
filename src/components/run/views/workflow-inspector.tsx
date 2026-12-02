@@ -3,6 +3,7 @@
 // pairs a turn timeline rail (proportional duration bars, tool outcome segments,
 // All · Errors · Findings · Slow >10s filters, click-to-jump) with the trace, where
 // successful tool calls collapse to one line and errors/findings open by default.
+import { Link } from '@tanstack/react-router'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { readGraphDigest, readWorkerSessionAction } from '../../../actions.ts'
@@ -35,6 +36,7 @@ import { ExchangeLink, PaneBody, PaneFooter, PaneHeader } from '../pane.tsx'
 import type { InspectorProps } from '../pane.tsx'
 import { useToast } from '../toast.tsx'
 import { cn, runBtn, runIconBtn, RW } from '../tw.ts'
+import { fmtTurns, LocalTime, localTimeText, useHydrated } from '../turn-format.ts'
 import { isLive, nodeLineage, QUEUE_ID, queuedSteps, requestCamera, setExpanded, useExpanded, useWorkflowLayout } from './workflow-layout.ts'
 import type { WfLayout } from './workflow-layout.ts'
 
@@ -167,7 +169,7 @@ function Transcript({ a, s }: { a: Assignment; s: SessionState }) {
         <div className="mb-1.5 flex items-center gap-2 text-[11.5px] text-fg-subtle">
           <span className="font-semibold capitalize text-fg-muted">{m.role}</span>
           <span className="flex-1" />
-          <span className="font-mono text-[11.5px]">{fmtTimeS(m.createdAt)}</span>
+          <LocalTime ms={m.createdAt} format={fmtTimeS} className="font-mono text-[11.5px]" />
         </div>
         <p className="m-0 mb-2 whitespace-pre-wrap break-words text-[12.5px] leading-[19px] text-fg">{m.content}</p>
       </div>)}</div>
@@ -366,7 +368,7 @@ function Artifacts({ s }: { s: SessionState }) {
         </button>
         {isOpen && <div className="border-t border-line px-[9px] pb-2">
           <div className="flex items-center justify-between gap-2 pt-1.5 text-[11.5px] text-fg-subtle">
-            <span>{art.title} · {fmtTimeS(art.createdAt)}</span>
+            <span>{art.title} · <LocalTime ms={art.createdAt} format={fmtTimeS} /></span>
             <button type="button" className={runBtn({ variant: 'ghost', size: 'xs' })} onClick={() => links.evidence(art.id)}>Open<Icon name="ext" /></button>
           </div>
           {shell ? <>
@@ -665,6 +667,7 @@ export function WorkerInspector({ sel }: InspectorProps) {
   const L = useWorkflowLayout()
   const expanded = useExpanded(detail.run.id)
   const [tab, setTab] = useViewState<ITab>('wf.itab', 'summary')
+  const hydrated = useHydrated()
   const a = model.workerById.get(sel.id)
   const session = useWorkerSession(detail.run.id, a)
   const round0 = useMemo(
@@ -680,7 +683,8 @@ export function WorkerInspector({ sel }: InspectorProps) {
   const exs = (model.exchangesByWorker.get(a.id) ?? []).slice().sort((x, y) => x.createdAt - y.createdAt)
   const facts = model.factsByWorker.get(a.id) ?? []
   const fs = model.workerFindings.get(a.id) ?? []
-  const pct = a.maxTurns ? a.turnsUsed / a.maxTurns : 0
+  const turns = fmtTurns(a.turnsUsed, a.maxTurns)
+  const pct = turns.pct / 100
   const rid = L.byId.has(a.id) ? a.id : L.stacks.of.get(a.id) ?? a.id
   const ups = (L.inc.get(rid) ?? []).filter(x => x !== 'report')
   const downs = (L.out.get(rid) ?? []).filter(x => x !== 'report')
@@ -695,8 +699,18 @@ export function WorkerInspector({ sel }: InspectorProps) {
   return <>
     <PaneHeader
       title="Worker"
-      sub={<span title={`Worker ${a.id} · Started ${fmtFullDateTime(a.createdAt)}`} suppressHydrationWarning>{PHASE_LABEL[a.phase] ?? a.phase} · {fmtAgo(a.createdAt)}</span>}
-      extra={<button type="button" className={runIconBtn()} title="Center in graph (↵)" aria-label="Center in graph" onClick={() => requestCamera({ type: 'center', id: rid })}><Icon name="fit" /></button>}
+      sub={<span title={`Worker ${a.id} · Started ${localTimeText(a.createdAt, fmtFullDateTime, hydrated)}`} suppressHydrationWarning>{PHASE_LABEL[a.phase] ?? a.phase} · {fmtAgo(a.createdAt)}</span>}
+      extra={<>
+        <button type="button" className={runIconBtn()} title="Center in graph (↵)" aria-label="Center in graph" onClick={() => requestCamera({ type: 'center', id: rid })}><Icon name="fit" /></button>
+        <Link
+          to="/runs/$runId/workers/$workerId"
+          params={{ runId: detail.run.id, workerId: a.id }}
+          className={cn(runIconBtn(), 'flex-none')}
+          title="Open full page"
+          aria-label="Open full page"
+          data-testid="worker-open-full-page"
+        ><Icon name="ext" /></Link>
+      </>}
     />
     <PaneBody><div className={RW.detail}>
       <div className={WF_META}>
@@ -715,7 +729,7 @@ export function WorkerInspector({ sel }: InspectorProps) {
               <Tag tone={isLive(a) ? 'accent' : 'solid'} className="tabular-nums">{round0.stageBadge}</Tag>
               {round0.counts.totalHosts > 0 && <span className="text-[11.5px] text-fg-subtle tabular-nums">{round0.counts.mappedHosts}/{round0.counts.totalHosts} hosts</span>}
             </span>]
-          : ['Turns', <><Meter id={'wf.turns.' + a.id} value={pct} warn={isLive(a) && pct > 0.8} /><span className="tabular-nums">{fmtN(a.turnsUsed)} of {fmtN(a.maxTurns)}</span></>],
+          : ['Turns', <><Meter id={'wf.turns.' + a.id} value={pct} warn={turns.over || (isLive(a) && pct > 0.8)} title={turns.text} /><span className={cn('tabular-nums', turns.over && 'font-medium text-warn')} data-wf-turns="" data-over={turns.over ? '' : undefined}>{turns.text}</span></>],
         ['Requests', <>{fmtN(reqCount)}{exs.length > 0 && <span className="text-fg-subtle">· {exs.length} in the loaded window</span>}</>],
         ...(a.sourceOrigins.length ? [[
           'Origins',
@@ -725,7 +739,7 @@ export function WorkerInspector({ sel }: InspectorProps) {
               </span>
             : <OriginList origins={a.sourceOrigins} title={a.sourceOrigins.join('\n')} />,
         ] as [ReactNode, ReactNode]] : []),
-        ['Started', <>{fmtDate(a.createdAt)} <span className="font-mono text-[12px] text-fg-subtle">{fmtRel(a.createdAt, model.base)}</span></>],
+        ['Started', <><LocalTime ms={a.createdAt} format={fmtDate} /> <span className="font-mono text-[12px] text-fg-subtle">{fmtRel(a.createdAt, model.base)}</span></>],
         ['Lineage', <>{lin.up.size} upstream · {[...lin.down].filter(x => x !== 'report').length} downstream</>],
       ]} />
       {g && <div className="mb-3 flex items-center gap-2 rounded-[7px] bg-sunk px-2.5 py-2 text-[12px] text-fg-muted shadow-[inset_0_0_0_1px_var(--line)]">
@@ -902,7 +916,7 @@ export function StepInspector({ sel }: InspectorProps) {
       </div>
       <h2 className={WF_H2}>{s.title}</h2>
       <Props rows={[
-        ['Planned', <>{fmtDate(s.createdAt)} <span className="font-mono text-[12px] text-fg-subtle">{fmtRel(s.createdAt, model.base)}</span></>],
+        ['Planned', <><LocalTime ms={s.createdAt} format={fmtDate} /> <span className="font-mono text-[12px] text-fg-subtle">{fmtRel(s.createdAt, model.base)}</span></>],
         ...(s.sourceOrigins.length ? [['Origins', <OriginList origins={s.sourceOrigins} />] as [ReactNode, ReactNode]] : []),
         ['Scope', 'Revision ' + s.scopeRevision],
       ]} />
@@ -946,7 +960,7 @@ export function DigestInspector({ sel }: InspectorProps) {
       <Props rows={[
         ['Facts', fmtN(d.coveredFactIds.length)],
         ['Workers', fmtN(d.coveredAssignmentIds.length)],
-        ['Compacted', <>{fmtDate(d.createdAt)} <span className="font-mono text-[12px] text-fg-subtle">{fmtRel(d.createdAt, model.base)}</span></>],
+        ['Compacted', <><LocalTime ms={d.createdAt} format={fmtDate} /> <span className="font-mono text-[12px] text-fg-subtle">{fmtRel(d.createdAt, model.base)}</span></>],
         ['Signature', <span className="font-mono text-[12px]">{d.signatureHash.slice(0, 16)}</span>],
       ]} />
       <Section title="Summary"><p className="text-fg!">{d.summary}</p></Section>

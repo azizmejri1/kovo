@@ -28,6 +28,7 @@ import type { Approval, Detail, Message } from './model.ts'
 import { useLinks, useNav } from './nav.tsx'
 import { useToast } from './toast.tsx'
 import { cn, runBtn, runDdItem, runIconBtn } from './tw.ts'
+import { LocalTime, localDayKey, useHydrated } from './turn-format.ts'
 
 type BoardMessage = Detail['boardMessages'][number]
 type BoardMember = Detail['boardMembers'][number]
@@ -363,7 +364,7 @@ function BoardPost({ m, filter, setFilter }: { m: BoardMessage; filter: Filter; 
     const on = open?.kind === kind && open.id === id
     return <button key={kind + ':' + id} type="button" className={chipBtnClass(on, true)} data-ref-kind={kind} data-ref-id={id} aria-pressed={on} title={tip}
       onClick={() => setOpen(on ? null : { kind, id })}>
-      <Icon name={kind === 'exchange' ? 'exchanges' : kind === 'finding' ? 'findings' : kind === 'step' ? 'workflow' : 'fact'} size={12} />{label}
+      <Icon name={kind === 'exchange' ? 'exchanges' : kind === 'finding' ? 'findings' : kind === 'step' ? 'workflow' : 'fact'} size={12} className="flex-none" /><span className="min-w-0 truncate">{label}</span>
     </button>
   }
   const refLabel = (kind: RefKind, id: string) => {
@@ -389,7 +390,7 @@ function BoardPost({ m, filter, setFilter }: { m: BoardMessage; filter: Filter; 
         <span>{op ? 'You' : '@' + m.authorHandle}</span>
         <span className={cn('text-[11.5px] font-medium', kindColorClass(m.kind))}>{QUIET_KIND_LABELS[m.kind as BoardMessageKind] ?? cap(m.kind)}</span>
         {m.tainted && <span className="text-[11.5px] font-medium italic text-fg-subtle" title="Scope revoked: excluded from future specialist wakes">Outdated</span>}
-        <span className="num ml-auto text-[11.5px] font-normal text-fg-subtle">{fmtTime(m.createdAt)}</span>
+        <LocalTime ms={m.createdAt} format={fmtTime} className="num ml-auto text-[11.5px] font-normal text-fg-subtle" />
       </div>
       <MessageBody text={m.body} tainted={m.tainted} />
       {(mentions.length > 0 || m.replyToSeq) && <div className="mt-[5px] flex flex-wrap gap-1">
@@ -421,7 +422,7 @@ function ThreadMessage({ m }: { m: Message }) {
     <div className="min-w-0">
       <div className="flex items-baseline gap-2 text-[12.5px] font-medium leading-[18px] text-fg">
         <span className="max-w-[240px] truncate">{who[0]}</span>
-        <span className="num text-[11.5px] font-normal text-fg-subtle">{fmtTime(m.createdAt)}</span>
+        <LocalTime ms={m.createdAt} format={fmtTime} className="num text-[11.5px] font-normal text-fg-subtle" />
       </div>
       <MessageBody text={m.content} muted={m.role === 'kovo'} />
       {evidence.map(ev => <button key={ev.id} type="button" className={cn(runBtn({ variant: 'link', size: 'none' }), 'mt-1 flex')} onClick={() => links.evidence(ev.id)}><Icon name="fact" />{ev.title}</button>)}
@@ -446,7 +447,11 @@ export function BoardPane() {
   const [outbox, setOutbox] = useState<{ id: string; content: string; at: number; ctx?: string }[]>([])
   const [mention, setMention] = useState<{ query: string; start: number } | null>(null)
   const [hi, setHi] = useState(0)
-  const [now, setNow] = useState(() => Date.now())
+  // Seed from the run's last-seen timestamp (identical on server and client) so SSR never
+  // disagrees with hydration about which approvals have expired; the real clock takes over after mount.
+  const [now, setNow] = useState(() => model.end)
+  const hydrated = useHydrated()
+  useEffect(() => { setNow(Date.now()) }, [])
   const scroller = useRef<HTMLDivElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
   const board = detail.boardMessages
@@ -559,11 +564,11 @@ export function BoardPane() {
 
   let lastDay = ''
   const daySep = (t: number) => {
-    const day = new Date(t).toDateString()
+    const day = localDayKey(t, hydrated)
     if (day === lastDay) return null
     lastDay = day
     return <div className="num mb-3 flex items-center gap-2.5 text-[11.5px] text-fg-subtle before:h-px before:flex-1 before:bg-line before:content-[''] after:h-px after:flex-1 after:bg-line after:content-['']">
-      {fmtDay(t)} · {fmtTime(t)}
+      <LocalTime ms={t} format={ms => `${fmtDay(ms)} · ${fmtTime(ms)}`} />
     </div>
   }
 
@@ -646,7 +651,7 @@ export function BoardPane() {
             <div className="min-w-0">
               <div className="flex items-baseline gap-2 text-[12.5px] font-medium leading-[18px] text-fg">
                 <span>You</span>
-                <span className="num text-[11.5px] font-normal text-fg-subtle">{fmtTime(m.at)}</span>
+                <LocalTime ms={m.at} format={fmtTime} className="num text-[11.5px] font-normal text-fg-subtle" />
                 <span className="text-[11.5px] font-normal text-fg-subtle">· {inFlight ? 'sending' : 'sent'}</span>
               </div>
               <div className="mt-0.5 whitespace-pre-wrap break-words text-[12.5px] leading-[19px] text-fg-subtle">

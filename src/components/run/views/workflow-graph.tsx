@@ -15,6 +15,7 @@ import type { FindingRow, RunEvent, RunModel } from '../model.ts'
 import { DUR, EASE_CSS, ease, reducedMotion, T } from '../motion.tsx'
 import { useTheme } from '../theme.ts'
 import { cn, runIconBtn } from '../tw.ts'
+import { fmtTurns, LocalTime } from '../turn-format.ts'
 import { allNodes, bounds, edgePath, hotEdges, isLive, nodeLineage, onCameraRequest, replaySpans, WF } from './workflow-layout.ts'
 import type { WfEdge, WfHead, WfLayout, WfNode } from './workflow-layout.ts'
 
@@ -282,7 +283,7 @@ const NodeCard = memo(function NodeCard({ n, info, flags, reportSub }: { n: WfNo
       <div className={cn(NODE_TOP, REPORT_MUTE)}>
         <span className={NODE_ICON}><Icon name="report" /></span>
         <span className="flex-none">Report</span>
-        <span className="ml-auto min-w-0 truncate text-[11px]">{fmtDate(n.createdAt)}</span>
+        <LocalTime ms={n.createdAt} format={fmtDate} className="ml-auto min-w-0 truncate text-[11px]" />
       </div>
       <span className={NODE_LOD_GLYPH}><Icon name="report" /></span>
       <div className={cn(NODE_TITLE, 'text-panel')}>{reportSub}</div>
@@ -353,6 +354,7 @@ const NodeCard = memo(function NodeCard({ n, info, flags, reportSub }: { n: WfNo
     </div>
   }
   const a = n.a!
+  const turns = fmtTurns(a.turnsUsed, a.maxTurns)
   return <div
     className={cn(
       NODE_BASE,
@@ -392,7 +394,7 @@ const NodeCard = memo(function NodeCard({ n, info, flags, reportSub }: { n: WfNo
         {i.round0.totalHosts > 0 && <span>{i.round0.mappedHosts}/{i.round0.totalHosts} hosts</span>}
         <span>{fmtN(i.round0.reqs)} req</span>
       </> : <>
-        <span>{fmtN(a.turnsUsed)}/{fmtN(a.maxTurns)} turns</span>
+        <span className={cn('min-w-0 truncate', turns.over && 'font-medium text-warn')} title={turns.text} data-wf-turns="" data-over={turns.over ? '' : undefined}>{turns.text}</span>
         <span>{fmtN(a.requestsUsed)} req</span>
       </>}
       <span className="flex-1" />

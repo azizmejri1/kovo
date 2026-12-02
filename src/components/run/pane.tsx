@@ -25,6 +25,7 @@ import { PHASE_LABEL, stLabel } from './meta.ts'
 import { useLinks, useNav } from './nav.tsx'
 import type { Sel } from './nav.tsx'
 import { cn, httpCodeClass, runIconBtn, RW } from './tw.ts'
+import { LocalTime } from './turn-format.ts'
 
 export interface InspectorProps { sel: Sel }
 export type InspectorMap = Record<string, (props: InspectorProps) => ReactNode>
@@ -37,6 +38,8 @@ export interface PaneLayout {
   widened: boolean
   togglePin: () => void
   toggleWiden: () => void
+  /** Viewport below 900px: the pane is always a floating sheet, so pin / widen controls are hidden. */
+  compact?: boolean
 }
 const PaneLayoutContext = createContext<PaneLayout | null>(null)
 export function PaneLayoutProvider({ value, children }: { value: PaneLayout; children: ReactNode }) {
@@ -56,7 +59,7 @@ export function PaneHeader({ title, sub, extra }: { title: ReactNode; sub?: Reac
       {title}{sub != null && <> <span className="font-normal text-fg-subtle">{sub}</span></>}
     </span>
     {extra}
-    {layout && nav.sel != null && !nav.chat && <button
+    {layout && !layout.compact && nav.sel != null && !nav.chat && <button
       type="button"
       className={cn(runIconBtn(), 'flex-none', layout.widened && 'bg-press text-fg hover:bg-press')}
       onClick={layout.toggleWiden}
@@ -67,7 +70,7 @@ export function PaneHeader({ title, sub, extra }: { title: ReactNode; sub?: Reac
     >
       <Icon name="fit" />
     </button>}
-    {layout && <button
+    {layout && !layout.compact && <button
       type="button"
       className={cn(runIconBtn(), 'flex-none', docked && 'text-fg')}
       onClick={layout.togglePin}
@@ -88,7 +91,7 @@ export function PaneHeader({ title, sub, extra }: { title: ReactNode; sub?: Reac
       <Icon name="chat" />
       {unread > 0 && (
         <span
-          className="num absolute right-0 top-px inline-grid h-[15px] min-w-[15px] place-items-center rounded-[8px] bg-accent px-1 text-[9.5px] font-semibold leading-none text-white"
+          className="num absolute right-0 top-px inline-grid h-[15px] min-w-[15px] place-items-center rounded-[8px] bg-accent px-1 text-[9.5px] font-semibold leading-none text-accent-fg"
           data-testid="board-unread-badge"
         >
           {unread}
@@ -149,7 +152,7 @@ export function EvidenceInspector({ sel }: InspectorProps) {
     <PaneHeader title="Evidence" sub={ev?.kind} />
     <PaneBody><div className={RW.detail}>
       <h2 className="m-0 mb-3 break-words text-[15px] font-semibold leading-[22px] tracking-[-0.012em] text-fg">{ev?.title ?? 'Evidence'}</h2>
-      {ev && <Props rows={[['Recorded', fmtDate(ev.createdAt)], ['Scope revision', String(ev.scopeRevision)]]} />}
+      {ev && <Props rows={[['Recorded', <LocalTime ms={ev.createdAt} format={fmtDate} />], ['Scope revision', String(ev.scopeRevision)]]} />}
       {worker && <Section title="Recorded by">
         <LinkRow glyph={<StatusGlyph status={worker.status} />} right={PHASE_LABEL[worker.phase] ?? worker.phase} trailing="workflow" onClick={() => links.worker(worker.id)}>{worker.title}</LinkRow>
       </Section>}

@@ -22,7 +22,9 @@ import { PanelErrorBoundary } from './panel-error-boundary.tsx'
 import { Rail, RailFallback } from './rail.tsx'
 import { useTheme } from './theme.ts'
 import { ToastProvider, useToast } from './toast.tsx'
-import { cn, runBtn } from './tw.ts'
+import { cn, runBtn, runIconBtn } from './tw.ts'
+import { isTerminalRunStatus } from '../../shared/run-status.ts'
+import { authIssueCopy } from './turn-format.ts'
 import { ScopeOverlay } from './views/consent.tsx'
 import { CHAT_FIRST_VIEWS, INSPECTORS, VIEW_COMPONENTS } from './views/index.tsx'
 
@@ -126,8 +128,8 @@ function RunErrorFallback({ projectId, runId, message }: { projectId: string; ru
     setReloading(true)
     void router.invalidate().finally(() => setReloading(false))
   }
-  return <div className="grid h-screen grid-cols-[232px_minmax(0,1fr)] overflow-clip">
-    <RailFallback projectId={projectId} runId={runId} />
+  return <div className="grid h-screen grid-cols-[232px_minmax(0,1fr)] overflow-clip max-[719px]:grid-cols-[minmax(0,1fr)]">
+    <RailFallback projectId={projectId} runId={runId} className="max-[719px]:hidden" />
     <main className="flex min-h-0 min-w-0 items-center justify-center overflow-clip bg-panel p-6" aria-label="Run">
       <div className="flex max-w-[440px] flex-col items-start gap-2.5" role="alert" data-testid="run-error-boundary">
         <span className="inline-flex size-8 items-center justify-center rounded-full bg-danger-soft text-danger"><Icon name="alert" /></span>
@@ -175,6 +177,8 @@ export const PANE_SNAP_THRESHOLD = 4
 /** Viewport range `[MIN, MAX]` where the inspector floats as an overlay unless pinned. */
 export const PANE_OVERLAY_MIN_VP = 900
 export const PANE_OVERLAY_MAX_VP = 1439
+/** Below this width the left rail becomes a slide-out drawer and the inspector a full-width sheet. */
+export const RAIL_DRAWER_MAX_VP = 719
 
 /** Widest inspector for a viewport: 58% of it, never above the 760px ceiling or below the minimum. */
 export function maxPaneWidth(viewportWidth: number): number {
@@ -213,8 +217,13 @@ export function stepPaneWidth(currentWidth: number, key: string, shiftKey: boole
   }
 }
 
-/** Overlay between 900 and 1439px, docked elsewhere; an explicit pin (true) / float (false) choice wins. */
+/**
+ * Below 900px the inspector is always an overlay sheet (a docked pane beside the rail would leave
+ * the main column 0px wide on phones). From 900px: overlay up to 1439px, docked above; an explicit
+ * pin (true) / float (false) choice wins.
+ */
 export function resolvePaneMode(viewportWidth: number, pinnedPref: boolean | null): 'overlay' | 'docked' {
+  if (viewportWidth > 0 && viewportWidth < PANE_OVERLAY_MIN_VP) return 'overlay'
   if (pinnedPref === true) return 'docked'
   if (pinnedPref === false) return 'overlay'
   return viewportWidth >= PANE_OVERLAY_MIN_VP && viewportWidth <= PANE_OVERLAY_MAX_VP ? 'overlay' : 'docked'
@@ -240,6 +249,7 @@ function Workspace() {
   const [widenPrev, setWidenPrev] = useState<{ w: number | null } | null>(null)
   const [boardPeek, setBoardPeek] = useState(false)
   const [resizing, setResizing] = useState(false)
+  const [railOpen, setRailOpen] = useState(false)
   const paneRef = useRef<HTMLElement>(null)
   const hideBoardBeforeApproval = isBoardHiddenBeforeApproval(detail.run.phase)
   useLayoutEffect(() => {
@@ -255,14 +265,19 @@ function Workspace() {
   useGlobalShortcuts(hideBoardBeforeApproval)
   useBoardSeen()
   const View = VIEW_COMPONENTS[nav.view]
+  // Below 900px the main column needs the full width: the inspector is always a floating sheet there.
+  const compact = viewportW < PANE_OVERLAY_MIN_VP
+  // Below 720px the rail leaves the grid and becomes a slide-out drawer.
+  const railDrawer = viewportW <= RAIL_DRAWER_MAX_VP
   // Board-first views keep the board as a docked companion column unless the operator chose to float it.
   const boardFirst = CHAT_FIRST_VIEWS.includes(nav.view) && !nav.sel
-  const paneMode = pinnedPref == null && boardFirst ? 'docked' : resolvePaneMode(viewportW, pinnedPref)
+  const paneMode = !compact && pinnedPref == null && boardFirst ? 'docked' : resolvePaneMode(viewportW, pinnedPref)
   const overlay = paneMode === 'overlay'
-  const width = clampPane(paneW ?? PANE_DEFAULT, viewportW)
+  const width = railDrawer ? viewportW : Math.min(clampPane(paneW ?? PANE_DEFAULT, viewportW), viewportW)
   const hasContent = nav.sel != null || nav.chat
-  // An overlay sheet only floats in while there is something to show: an item, the board, or a board-first view.
-  const paneOpen = !nav.paneCollapsed && (!overlay || hasContent || boardPeek || boardFirst)
+  // An overlay sheet only floats in while there is something to show: an item, the board, or (on
+  // wide screens) a board-first view. On compact screens the board never covers the view uninvited.
+  const paneOpen = !nav.paneCollapsed && (!overlay || hasContent || boardPeek || (boardFirst && !compact))
   const paneHidden = hideBoardBeforeApproval || !paneOpen
 
   // `]` / "Show panel" while an overlay sits idle opens the board instead of a silent collapse.
@@ -315,17 +330,52 @@ function Workspace() {
   }, [widenPrev, paneW, viewportW])
   // Widening is for the evidence at hand: closing the item restores the previous width.
   useEffect(() => { if (!nav.sel && widenPrev) { setPaneW(widenPrev.w); setWidenPrev(null) } }, [nav.sel, widenPrev])
-  const layout = useMemo(() => ({ mode: paneMode, pinned: paneMode === 'docked', width, widened: widenPrev != null, togglePin, toggleWiden }), [paneMode, width, widenPrev, togglePin, toggleWiden])
+  const layout = useMemo(() => ({ mode: paneMode, pinned: paneMode === 'docked', width, widened: widenPrev != null, togglePin, toggleWiden, compact }), [paneMode, width, widenPrev, togglePin, toggleWiden, compact])
 
-  const cols = overlay
-    ? 'grid-cols-[232px_minmax(0,1fr)]'
-    : paneHidden ? 'grid-cols-[232px_minmax(0,1fr)_0px]' : 'grid-cols-[232px_minmax(0,1fr)_var(--pane-w,404px)]'
+  // The drawer closes on navigation, on Escape, and when the viewport grows past the drawer breakpoint.
+  useEffect(() => { setRailOpen(false) }, [nav.view, nav.sel, detail.run.id])
+  useEffect(() => { if (!railDrawer) setRailOpen(false) }, [railDrawer])
+  useEffect(() => {
+    if (!railOpen) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); setRailOpen(false) } }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [railOpen])
+
+  // The `max-[…]` variants make the server-rendered (pre-hydration) layout correct on phones too.
+  const cols = cn(
+    overlay
+      ? 'grid-cols-[232px_minmax(0,1fr)]'
+      : paneHidden ? 'grid-cols-[232px_minmax(0,1fr)_0px]' : 'grid-cols-[232px_minmax(0,1fr)_var(--pane-w,404px)]',
+    'max-[899px]:grid-cols-[232px_minmax(0,1fr)] max-[719px]:grid-cols-[minmax(0,1fr)]',
+  )
   return <div
     className={cn('relative grid h-screen overflow-clip', cols, resizing && 'select-none')}
     style={{ ['--pane-w' as string]: width + 'px', ['--pane-inset' as string]: overlay && !paneHidden ? width + 'px' : '0px' }}
+    data-rail-mode={railDrawer ? 'drawer' : 'docked'}
   >
-    <Rail />
+    <Rail drawer={railDrawer} drawerOpen={railOpen} onDrawerClose={() => setRailOpen(false)} />
+    {railDrawer && railOpen && <div
+      className="fixed inset-0 z-[44] bg-black/35"
+      aria-hidden="true"
+      data-testid="rail-drawer-backdrop"
+      onClick={() => setRailOpen(false)}
+    />}
     <main className="relative flex min-h-0 min-w-0 flex-col overflow-clip bg-panel" aria-label="Run">
+      <div className="flex h-11 flex-none items-center gap-2 border-b border-line px-3 min-[720px]:hidden" data-testid="run-mobile-bar">
+        <button
+          type="button"
+          className={cn(runBtn({ variant: 'ghost' }), 'px-1.5')}
+          aria-label="Open navigation"
+          aria-expanded={railOpen}
+          aria-controls="run-rail"
+          data-testid="rail-drawer-toggle"
+          onClick={() => setRailOpen(o => !o)}
+        >
+          <Icon name="list" />
+        </button>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{VIEWS.find(v => v.id === nav.view)?.label ?? 'Run'}</span>
+      </div>
       <RunHeader />
       <RunBanners />
       <div key={nav.view} className="relative flex min-h-0 flex-1 flex-col" id="vh">
@@ -344,13 +394,13 @@ function Workspace() {
         'flex min-h-0 min-w-0 flex-col overflow-clip [overflow-clip-margin:4px] bg-panel',
         overlay
           ? cn(
-            'absolute inset-y-0 right-0 z-[20] w-[var(--pane-w,404px)] shadow-[-12px_0_32px_-12px_rgba(0,0,0,0.22),0_0_0_1px_var(--line)] transition-[translate,opacity] motion-reduce:translate-x-0 motion-reduce:transition-opacity motion-reduce:duration-150',
+            'absolute inset-y-0 right-0 z-[20] w-[var(--pane-w,404px)] max-w-full shadow-[-12px_0_32px_-12px_rgba(0,0,0,0.22),0_0_0_1px_var(--line)] transition-[translate,opacity] motion-reduce:translate-x-0 motion-reduce:transition-opacity motion-reduce:duration-150',
             paneOpen
               ? 'translate-x-0 opacity-100 duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]'
               : 'pointer-events-none translate-x-full opacity-0 duration-[180ms] ease-[cubic-bezier(0.2,0.8,0.2,1)]',
           )
           : cn(
-            'relative border-l border-line transition-opacity duration-[var(--d2)] ease-kovo motion-reduce:transition-none',
+            'relative border-l border-line transition-opacity duration-[var(--d2)] ease-kovo motion-reduce:transition-none max-[899px]:hidden',
             !paneOpen && 'pointer-events-none border-l-transparent opacity-0 duration-[var(--d1)]',
           ),
       )}
@@ -361,12 +411,13 @@ function Workspace() {
       data-pane-width={Math.round(width)}
       data-pane-open={paneOpen ? '' : undefined}
     >
-      {paneOpen && <Resizer width={width} viewportW={viewportW} onResize={resize} onCommit={commit} onReset={reset} onDraggingChange={setResizing} />}
+      {paneOpen && !railDrawer && <Resizer width={width} viewportW={viewportW} onResize={resize} onCommit={commit} onReset={reset} onDraggingChange={setResizing} />}
       {overlay && paneOpen && nav.sel && <span data-testid="pane-overlay-edge-indicator" aria-hidden="true" className="pointer-events-none absolute inset-y-0 left-0 z-[4] w-0.5 bg-accent" />}
       <div id="paneInner" className="flex min-h-0 flex-1 flex-col">
-        <PaneLayoutProvider value={layout}>
+        {/* A closed pane renders nothing: no hidden board chips clipped into a 0px column. */}
+        {paneOpen && <PaneLayoutProvider value={layout}>
           <PaneContent />
-        </PaneLayoutProvider>
+        </PaneLayoutProvider>}
       </div>
     </aside>}
     {overlays.scopeOpen && <ScopeOverlay />}
@@ -556,29 +607,36 @@ export function ApprovalBanner({
     <span className="font-semibold text-warn">{first.method}</span> {host(first.origin)}
     <span className="text-fg-subtle">{first.pathAndQuery}</span>
   </span>
-  return <div className="flex min-h-10 flex-none items-center gap-2.5 border-b border-accent-line bg-accent-soft py-2 pl-[18px] pr-3 text-[12.5px] text-fg-muted" role="status" aria-label="Pending approvals" data-testid="approval-banner">
+  // Below 640px the summary takes its own line and the actions wrap underneath, so nothing overflows.
+  const summaryCls = 'min-w-0 flex-1 truncate max-[639px]:basis-[calc(100%-18px)]'
+  const actionsCls = 'flex flex-none flex-wrap items-center gap-1.5 max-[639px]:pl-[18px]'
+  return <div className="flex min-h-10 flex-none flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-accent-line bg-accent-soft py-2 pl-[18px] pr-3 text-[12.5px] text-fg-muted" role="status" aria-label="Pending approvals" data-testid="approval-banner">
     <span className="relative inline-flex size-2 flex-none" aria-hidden="true">
       <span className="absolute inset-0 animate-ping rounded-full bg-accent opacity-50 motion-reduce:animate-none" />
       <span className="relative inline-block size-2 rounded-full bg-accent" />
     </span>
     {count === 1 ? <>
-      <span className="min-w-0 flex-1 truncate" title={`1 approval waiting · ${target}`}>
+      <span className={summaryCls} title={`1 approval waiting · ${target}`}>
         <b className="font-medium text-fg">1 approval waiting</b> · {targetNode}
       </span>
+      <span className={actionsCls}>
       <button type="button" className={runBtn({ variant: 'primary', size: 'sm' })} data-testid="approval-banner-approve" onClick={() => onApprove(first)}>
         <Icon name="check" />Approve
       </button>
       <button type="button" className={runBtn({ variant: 'ghost', size: 'sm' })} data-testid="approval-banner-deny" onClick={() => onDeny(first)}>Deny</button>
       <button type="button" className={runBtn({ variant: 'default', size: 'sm' })} data-testid="approval-banner-inspect" onClick={() => onInspect(first)}>Inspect</button>
+      </span>
     </> : <>
-      <span className="min-w-0 flex-1 truncate" title={`${count} approvals waiting · ${target} (+${count - 1} more)`}>
+      <span className={summaryCls} title={`${count} approvals waiting · ${target} (+${count - 1} more)`}>
         <b className="font-medium text-fg">{count} approvals waiting</b> · {targetNode}
         <span className="ml-1.5 text-fg-subtle">(+{count - 1} more)</span>
       </span>
+      <span className={actionsCls}>
       <button type="button" className={runBtn({ variant: 'default', size: 'sm' })} data-testid="approval-banner-review" onClick={onReviewInQueue}>Review in Queue</button>
       <button type="button" className={runBtn({ variant: 'primary', size: 'sm' })} disabled={submitting} data-testid="approval-banner-approve-all" onClick={onApproveAll}>
         <Icon name="check" />{submitting ? `Approving ${count}…` : `Approve all (${count})`}
       </button>
+      </span>
     </>}
   </div>
 }
@@ -616,8 +674,14 @@ function RunBanners() {
   const nav = useNav()
   const q = useDecisions()
   const [sessionExpired, setSessionExpired] = useState(false)
+  const [authDetailOpen, setAuthDetailOpen] = useState(false)
+  const [dismissedAuthId, setDismissedAuthId] = useState<number | null>(null)
   const r = detail.run
-  const authIssue = latestAuthIssue(events)
+  const latestAuth = latestAuthIssue(events)
+  const authIssue = latestAuth && latestAuth.id !== dismissedAuthId ? latestAuth : null
+  const authCopy = authIssue ? authIssueCopy(authIssue) : null
+  // A finished run can't act on the failure any more, so its banner may be dismissed.
+  const authDismissible = isTerminalRunStatus(detail.activity?.lifecycle ?? r.status)
 
   useEffect(() => {
     if (connection === 'live') {
@@ -664,14 +728,43 @@ function RunBanners() {
         <Icon name="budget" />Raise budget
       </button>
     </div>}
-    {authIssue && <div className={wCls} role="status" aria-label="Auth issue" data-testid="auth-issue-banner">
+    {authIssue && authCopy && <div className={cn(wCls, 'flex-wrap gap-y-1.5')} role="status" aria-label="Auth issue" data-testid="auth-issue-banner">
       <Icon name="lock" className="text-warn" />
-      <span className="min-w-0 flex-1 truncate" title={authIssue.message}>
-        <b className="font-medium text-fg">Auth issue.</b> {authIssue.message}
+      <span className="min-w-0 flex-1 basis-[min(100%,260px)]" data-testid="auth-issue-summary">
+        <b className="font-medium text-fg">Auth issue.</b> {authCopy.summary}
       </span>
-      <Link className={runBtn()} to="/projects/$projectId" params={{ projectId: detail.project.id }} search={{ tab: 'personas' }}>
-        Manage test accounts<Icon name="arrowR" />
-      </Link>
+      <span className="flex flex-none flex-wrap items-center gap-1.5">
+        {authCopy.detail && <button
+          type="button"
+          className={runBtn({ variant: 'ghost', size: 'sm' })}
+          aria-expanded={authDetailOpen}
+          aria-controls="auth-issue-detail"
+          data-testid="auth-issue-details-toggle"
+          onClick={() => setAuthDetailOpen(o => !o)}
+        >
+          {authDetailOpen ? 'Hide details' : 'Details'}
+        </button>}
+        <Link className={runBtn({ size: 'sm' })} to="/projects/$projectId" params={{ projectId: detail.project.id }} search={{ tab: 'personas' }}>
+          Manage test accounts<Icon name="arrowR" />
+        </Link>
+        {authDismissible && <button
+          type="button"
+          className={runIconBtn({ size: 'sm' })}
+          aria-label="Dismiss auth issue"
+          title="Dismiss"
+          data-testid="auth-issue-dismiss"
+          onClick={() => { setDismissedAuthId(authIssue.id); setAuthDetailOpen(false) }}
+        >
+          <Icon name="x" />
+        </button>}
+      </span>
+      {authCopy.detail && authDetailOpen && <p
+        id="auth-issue-detail"
+        className="m-0 max-h-32 w-full basis-full overflow-auto whitespace-pre-wrap break-words rounded-[6px] bg-panel px-2.5 py-1.5 font-mono text-[11.5px] leading-[17px] text-fg-subtle shadow-[inset_0_0_0_1px_var(--line)] [overflow-wrap:anywhere]"
+        data-testid="auth-issue-detail"
+      >
+        {authCopy.detail}
+      </p>}
     </div>}
     {model.needsModel && <div className={wCls} role="status">
       <Icon name="alert" className="text-warn" />

@@ -17,7 +17,7 @@ import { Dropdown, FilterBox, Tabs } from '../controls.tsx'
 import { canOfferResumeButton } from '../../../shared/run-status.ts'
 import { useRun, useRunModel, useVerdict } from '../data.tsx'
 import { EmptyState, FindingTitle, KbdGroup, Seg, Tag } from '../display.tsx'
-import { host } from '../format.ts'
+import { host, plural } from '../format.ts'
 import { FIX_STATE_LABEL, FixStatePill, SevCell, SevGlyph, StatusGlyph } from '../glyphs.tsx'
 import { Icon } from '../icons.tsx'
 import { useShortcuts } from '../keyboard.tsx'
@@ -472,17 +472,41 @@ export function FindingsView() {
   </>
 }
 
+/**
+ * Count what this run actually proposed and ruled out: finding rows plus any
+ * `finding.proposed` / `finding.verified` event ids (rows can be merged away by dedup),
+ * and rows dismissed on replay.
+ */
+export function findingsEmptyCounts(
+  findings: readonly { id: string; status: string }[],
+  events: readonly { kind: string; detail?: Record<string, unknown> | null }[],
+): { proposed: number; ruledOut: number } {
+  const ids = new Set(findings.map(f => f.id))
+  for (const ev of events) {
+    if (ev.kind !== 'finding.proposed' && ev.kind !== 'finding.verified') continue
+    const id = typeof ev.detail?.findingId === 'string' ? ev.detail.findingId : null
+    if (id) ids.add(id)
+  }
+  return { proposed: ids.size, ruledOut: findings.filter(f => f.status === 'dismissed').length }
+}
+
 /** Zero-findings empty state, worded by run state (finished, paused, waiting, in progress). */
 function FindingsEmpty() {
   const model = useRunModel()
-  const { send, pending } = useRun()
+  const { send, pending, events } = useRun()
   const nav = useNav()
   const toast = useToast()
   const run = model.run
   if (run.status === 'complete') {
+    const { proposed, ruledOut } = findingsEmptyCounts(model.findings, events)
+    const body = proposed === 0
+      ? 'No findings were proposed in this run.'
+      : ruledOut >= proposed
+        ? 'Every proposed finding was ruled out by replay.'
+        : `${plural(proposed, 'finding')} proposed; none remain after replay and deduplication.`
     return <EmptyState icon="findings" title="No weaknesses confirmed"
       action={<button type="button" className={runBtn()} onClick={() => nav.setView('report')}><Icon name="report" />Open report</button>}>
-      Every proposed finding was ruled out by replay.
+      {body}
     </EmptyState>
   }
   if (canOfferResumeButton(run)) {

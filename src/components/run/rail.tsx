@@ -166,7 +166,19 @@ function RailProjectHeader({ projectId, projectName, disambiguator }: {
   </Link>
 }
 
-export function Rail() {
+/** Below 720px the rail is a slide-out drawer (fixed, off-canvas until opened). */
+const railDrawerClass = (open: boolean) => cn(
+  'max-[719px]:fixed max-[719px]:inset-y-0 max-[719px]:left-0 max-[719px]:z-[45] max-[719px]:w-[min(280px,86vw)] max-[719px]:transition-transform max-[719px]:duration-200 max-[719px]:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+  // The drop shadow only exists while open, so a closed off-canvas drawer never bleeds onto the view.
+  open ? 'max-[719px]:translate-x-0 max-[719px]:shadow-[12px_0_32px_-12px_rgba(0,0,0,0.3)]' : 'max-[719px]:-translate-x-full',
+)
+
+export function Rail({ drawer = false, drawerOpen = false, onDrawerClose }: {
+  /** Viewport is in drawer mode (below 720px). */
+  drawer?: boolean
+  drawerOpen?: boolean
+  onDrawerClose?: () => void
+} = {}) {
   const { detail, model, counts, runs } = useRun()
   const nav = useNav()
   const q = useDecisions()
@@ -273,11 +285,20 @@ export function Rail() {
 
   const isDark = theme === 'dark'
   return <TooltipProvider>
-    <aside className="flex min-h-0 flex-col border-r border-line bg-rail" aria-label="Run navigation">
+    <aside
+      id="run-rail"
+      className={cn('flex min-h-0 flex-col border-r border-line bg-rail', railDrawerClass(drawerOpen))}
+      aria-label="Run navigation"
+      inert={drawer && !drawerOpen}
+      data-drawer-open={drawer ? String(drawerOpen) : undefined}
+    >
       <div className="flex h-12 flex-none items-center gap-[9px] pl-4 pr-3.5 text-[13px] font-normal tracking-[-0.003em] text-fg">
         <KovoMark />
         <Link to="/" className="whitespace-nowrap font-semibold tracking-[-0.01em] text-fg" title="All projects">Kovo</Link>
         <span className="ml-auto text-[12px] text-fg-subtle">Local</span>
+        {drawer && <button type="button" className={cn(runIconBtn(), '-mr-1.5 min-[720px]:hidden')} aria-label="Close navigation" onClick={onDrawerClose} data-testid="rail-drawer-close">
+          <Icon name="close" />
+        </button>}
       </div>
       <button
         type="button"
@@ -426,10 +447,10 @@ export function Rail() {
  * Context-free rail for the run-level error boundary: renders even when the
  * run data providers failed, so navigation never disappears with the run.
  */
-export function RailFallback({ projectId, runId }: { projectId: string; runId: string }) {
+export function RailFallback({ projectId, runId, className }: { projectId: string; runId: string; className?: string }) {
   const { theme, toggle } = useTheme()
   const isDark = theme === 'dark'
-  return <aside className="flex min-h-0 flex-col border-r border-line bg-rail" aria-label="Run navigation">
+  return <aside className={cn('flex min-h-0 flex-col border-r border-line bg-rail', className)} aria-label="Run navigation">
     <div className="flex h-12 flex-none items-center gap-[9px] pl-4 pr-3.5 text-[13px] font-normal tracking-[-0.003em] text-fg">
       <KovoMark />
       <Link to="/" className="whitespace-nowrap font-semibold tracking-[-0.01em] text-fg" title="All projects">Kovo</Link>

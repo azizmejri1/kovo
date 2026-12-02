@@ -19,6 +19,7 @@ import type { HeroActionId, RunHeroModel, TrafficSparkline } from '../model.ts'
 import { AnimatedNumber, Meter } from '../motion.tsx'
 import { useLinks, useNav, useViewState } from '../nav.tsx'
 import { Num } from '../num.tsx'
+import { localTimeText, useHydrated } from '../turn-format.ts'
 import { cn, covBarBgClass, runBtn } from '../tw.ts'
 import { ConsentView } from './consent.tsx'
 import { LabPanel } from './lab.tsx'
@@ -134,6 +135,9 @@ function RunOverview() {
   const rep = model.report
   const [goalOpen, setGoalOpen] = useState(false)
   const live = r.status !== 'complete'
+  // Hydration-safe local times: UTC on SSR + the hydrating render, local afterwards (avoids React #418).
+  const hydrated = useHydrated()
+  const fmtWhen = (ms: number) => localTimeText(ms, fmtDate, hydrated)
 
   const tally = SEV.map(s => [s, n[s] ?? 0] as const)
   const maxT = Math.max(1, ...tally.map(t => t[1]))
@@ -142,6 +146,7 @@ function RunOverview() {
   const goal = r.goal || ''
   const long = goal.length > 260
   const done = detail.assignments.filter(a => a.status === 'complete').length
+  const totalWorkers = detail.assignments.length
   const runningWorkers = useMemo(() => detail.assignments.filter(a => a.status === 'running'), [detail.assignments])
   const top = useMemo(() => model.findings.filter(f => f.status !== 'dismissed').slice().sort(bySeriousness).slice(0, 7), [model])
   const cov = coverageCounts(detail.coverageEntries)
@@ -157,6 +162,8 @@ function RunOverview() {
   const phases = model.workflow.phases
   const failedWorkers = detail.assignments.filter(a => a.status === 'failed')
   const failed = failedWorkers.length
+  // Workers neither running, complete nor failed (queued, paused, awaiting approval, cancelled…).
+  const otherWorkers = Math.max(0, totalWorkers - runningWorkers.length - done - failed)
   const [, setWfFilter] = useViewState('wf.filter', 'all')
   const maxP = Math.max(1, ...phases.map(p => model.workflow.byPhase.get(p)?.length ?? 0))
   const liveSummary = liveOverviewSummary({
@@ -179,9 +186,9 @@ function RunOverview() {
     workers: detail.assignments,
     endedAt: model.end,
     liveSummary: (runningWorkers.length > 0 ? plural(runningWorkers.length, 'active worker') + ' · ' : '') + liveSummary,
-    reportLabel: rep ? `Report v${rep.version}${rep.partial ? ' (partial)' : ''} · ${fmtDate(rep.createdAt)}` : null,
+    reportLabel: rep ? `Report v${rep.version}${rep.partial ? ' (partial)' : ''} · ${fmtWhen(rep.createdAt)}` : null,
     context: [runModeMeta[runModeOf(r)].label, model.scopeOrigins.length > 0 && plural(model.scopeOrigins.length, 'host')],
-    fmtWhen: fmtDate,
+    fmtWhen,
   })
   const onHeroAction = (id: HeroActionId) => {
     if (id === 'raise_budget') openBudgetPopover()
@@ -246,26 +253,33 @@ function RunOverview() {
         </div>
       </div>
 
-      <div className="num grid grid-cols-3 border-b border-line">
-        <div className="min-w-0 pb-[11px] pr-3.5 pt-2.5">
+      <div data-ov-stats="" className="num grid grid-cols-3 border-b border-line max-[720px]:grid-cols-2 max-[420px]:grid-cols-1">
+        <div className="min-w-0 pb-[11px] pr-3.5 pt-2.5 max-[720px]:border-b max-[720px]:border-line">
           <div className="flex items-center gap-1.5 whitespace-nowrap text-[11.5px] text-fg-subtle">Tokens</div>
-          <div className="whitespace-nowrap text-[15px] font-medium leading-[22px] tracking-[-0.01em] text-fg">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-[3px] text-[15px] font-medium leading-[22px] tracking-[-0.01em] text-fg">
             <Num value={r.spentTokens} kind="tokens" />
-            <small className="ml-[3px] text-[12px] font-normal text-fg-subtle"><Num value={r.turnsUsed} kind="turns" compact unit="turns" /></small>
+            <small className="text-[12px] font-normal text-fg-subtle"><Num value={r.turnsUsed} kind="turns" compact unit="turns" /></small>
           </div>
         </div>
-        <div className="min-w-0 border-l border-line px-3.5 pb-[11px] pt-2.5">
+        <div className="min-w-0 border-l border-line px-3.5 pb-[11px] pt-2.5 max-[720px]:border-b max-[420px]:border-l-0 max-[420px]:px-0">
           <div className="flex items-center gap-1.5 whitespace-nowrap text-[11.5px] text-fg-subtle">Workers</div>
-          <div className="whitespace-nowrap text-[15px] font-medium leading-[22px] tracking-[-0.01em] text-fg">
-            <Num value={detail.assignments.length} kind="count" compact />
-            <small className="ml-[3px] text-[12px] font-normal text-fg-subtle">{runningWorkers.length ? `${fmtN(runningWorkers.length)} running · ` : ''}{fmtN(done)} complete{failed > 0 && <> · <span className="text-danger">{fmtN(failed)} failed</span></>}</small>
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-[3px] text-[15px] font-medium leading-[22px] tracking-[-0.01em] text-fg">
+            <Num value={totalWorkers} kind="count" compact />
+            <small className="min-w-0 text-[12px] font-normal text-fg-subtle">
+              {[
+                runningWorkers.length > 0 && `${fmtN(runningWorkers.length)} running`,
+                `${fmtN(done)} complete`,
+              ].filter(Boolean).join(' · ')}
+              {failed > 0 && <> · <span className="text-danger">{fmtN(failed)} failed</span></>}
+              {otherWorkers > 0 && ` · ${fmtN(otherWorkers)} other`}
+            </small>
           </div>
         </div>
-        <div className="min-w-0 border-l border-line pb-[11px] pl-3.5 pt-2.5">
-          <div className="flex items-center gap-1.5 whitespace-nowrap text-[11.5px] text-fg-subtle">Facts · evidence</div>
-          <div className="whitespace-nowrap text-[15px] font-medium leading-[22px] tracking-[-0.01em] text-fg">
-            <Num value={detail.facts.length} kind="count" compact />
-            <small className="ml-[3px] text-[12px] font-normal text-fg-subtle">· {fmtN(detail.evidence.length)}</small>
+        <div className="min-w-0 border-l border-line pb-[11px] pl-3.5 pt-2.5 max-[720px]:col-span-full max-[720px]:border-l-0 max-[720px]:pl-0">
+          <div className="flex items-center gap-1.5 whitespace-nowrap text-[11.5px] text-fg-subtle">Facts &amp; evidence</div>
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-[3px] text-[15px] font-medium leading-[22px] tracking-[-0.01em] text-fg">
+            <Num value={detail.facts.length} kind="count" compact unit={detail.facts.length === 1 ? 'fact' : 'facts'} />
+            <small className="text-[12px] font-normal text-fg-subtle">· {fmtN(detail.evidence.length)} evidence</small>
           </div>
         </div>
       </div>
@@ -411,6 +425,7 @@ function TrafficPanel({ exchanges }: { exchanges: number }) {
   const live = runLifecycleMeta[runLifecycleOf(detail.activity?.lifecycle ?? r.status)].live
   const [win, setWin] = useViewState<'auto' | 'full'>('ov.trafficWindow', 'auto')
   const model = useRunModel()
+  const hydrated = useHydrated()
   // Wall-clock "now" only after mount: SSR and the hydrating render share the run's own end time,
   // so the live window's axis and buckets never mismatch between server and client.
   const [clock, setClock] = useState<number | null>(null)
@@ -445,7 +460,7 @@ function TrafficPanel({ exchanges }: { exchanges: number }) {
       ? <p data-ov-traffic-empty="" className="m-0 text-[12.5px] text-fg-subtle">No traffic recorded.</p>
       : <TrafficSparklineChart spark={spark} />}
     {spark.quiet && <p data-testid="traffic-quiet" className="num m-0 mt-1.5 flex items-center gap-1.5 text-[12px] text-warn">
-      <Icon name="alert" size={12} />No traffic in the last 10 min{spark.lastAt != null ? ` · last request ${fmtTime(spark.lastAt)}` : ''}
+      <Icon name="alert" size={12} />No traffic in the last 10 min{spark.lastAt != null ? ` · last request ${localTimeText(spark.lastAt, fmtTime, hydrated)}` : ''}
     </p>}
   </>
 }
@@ -462,7 +477,10 @@ export function TrafficSparklineChart({ spark }: { spark: TrafficSparkline }) {
   const line = spark.buckets.map((b, i) => `${i === 0 ? 'M' : 'L'}${(i + 0.5).toFixed(2)},${y(b.perMin).toFixed(2)}`).join(' ')
   const area = `M0.5,${H} ${line.replace(/^M/, 'L')} L${(n - 0.5).toFixed(2)},${H} Z`
   const capY = spark.capInScale ? y(spark.capPerMin) : null
-  const axisFmt = spark.t1 - spark.t0 > 86_400_000 ? fmtDate : fmtTime
+  const hydrated = useHydrated()
+  const axisBase = spark.t1 - spark.t0 > 86_400_000 ? fmtDate : fmtTime
+  // Axis + readout labels are local wall-clock text: UTC until hydrated so SSR and the first client render agree.
+  const axisFmt = (ms: number) => localTimeText(ms, axisBase, hydrated)
   const pick = (e: ReactPointerEvent<HTMLDivElement>) => {
     const box = e.currentTarget.getBoundingClientRect()
     if (box.width <= 0) return

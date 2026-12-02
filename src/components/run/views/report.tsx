@@ -19,7 +19,7 @@ import { capabilityTierMeta } from '../../run-state.ts'
 import { Dropdown } from '../controls.tsx'
 import { useRun, useRunModel, useVerdict } from '../data.tsx'
 import { Disclosure, EmptyState, Tag } from '../display.tsx'
-import { fmtDate, fmtN, fmtUsd, host, plural, readRunUrlParam, syncRunUrlParam } from '../format.ts'
+import { fmtDate, fmtN, fmtUsd, host, plural, readRunUrlParam, short, syncRunUrlParam } from '../format.ts'
 import { CovSwatch, FixStatePill, SevGlyph, StatusGlyph, TierBars } from '../glyphs.tsx'
 import { Icon } from '../icons.tsx'
 import { CATS, COV_L, FSTAT_ORDER, normFStatus, PHASE_LABEL, prettyCat, RISKL, SEV, SEV_COL, SEV_LABEL, SEV_ORDER, stLabel } from '../meta.ts'
@@ -29,6 +29,7 @@ import { useLinks, useNav, useViewState } from '../nav.tsx'
 import { usePaletteCommands } from '../palette.tsx'
 import type { InspectorMap } from '../pane.tsx'
 import { useToast } from '../toast.tsx'
+import { LocalTime } from '../turn-format.ts'
 import { cn, runBtn, runDdItem, runIconBtn, RW } from '../tw.ts'
 import {
   canGeneratePatch,
@@ -120,6 +121,14 @@ export function normalizeReportBody(rawBody: Partial<Rep['body']> | null | undef
     coverage: arr<Rep['body']['coverage'][number]>(b.coverage).filter(c => Boolean(c && typeof c === 'object')),
     gaps: arr(b.gaps).map(g => safeReportText(g)).filter(Boolean),
   } as Rep['body']
+}
+
+/**
+ * Client-side export filename, matching the server's Markdown / SARIF stem
+ * (`kovo-report-<shortRunId>-v<version>.<ext>`), e.g. `kovo-report-1a2b3c4d-v3.txt`.
+ */
+export function reportExportFilename(runId: string, version: number, ext: string): string {
+  return `kovo-report-${short(runId) || 'run'}-v${version}.${ext.replace(/^\./, '')}`
 }
 
 function download(content: string, filename: string, type: string) {
@@ -353,8 +362,9 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
         ...(Array.isArray(c.checks) ? c.checks : []).flatMap(ch => [`  ${t(ch.title)} · ${checkLabels[ch.status] ?? ch.status}`, ...(ch.status === 'untested' ? [] : [`    Observed: ${t(ch.observed, 'Unavailable')}`]), `    Expected: ${t(ch.expected)}`, `    ${t(ch.reason)}`])]),
       '', 'Coverage gaps', ...b.gaps,
     ]
-    download(lines.join('\n'), `kovo-report-${rep.version}.txt`, 'text/plain')
-    toast.show('Exported plain text', { icon: 'download' })
+    const filename = reportExportFilename(detail.run.id, rep.version, 'txt')
+    download(lines.join('\n'), filename, 'text/plain; charset=utf-8')
+    toast.show('Exported plain text', { icon: 'download', sub: filename })
   }
   const patch = async (f: ReportFinding) => {
     setPatching(f.id)
@@ -378,9 +388,12 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
   const shownF = allF ? projectedRows : projectedRows.slice(0, 40)
   const hed = latest ? verdict.hed : (rep.partial ? 'Partial report' : 'Report') + ' v' + rep.version + ': ' + plural(conf, 'confirmed finding') + ' across ' + plural(b.scope.length, 'host') + '.'
 
-  return <div className="min-h-0 flex-1 overflow-auto"><article className="mx-auto max-w-[780px] px-9 pb-20 pt-[30px]" aria-label={rep.partial ? 'Partial report' : 'Complete report'}>
-    <div className="flex min-h-7 items-center gap-2">
-      <span className="inline-flex items-center gap-2 text-[12px] font-medium text-fg-muted" title={modeMeta?.name}><Icon name="report" />Report v{rep.version} · {fmtDate(rep.createdAt)} · {modeMeta?.short ?? modeName}</span>
+  return <div className="min-h-0 flex-1 overflow-auto"><article className="mx-auto max-w-[780px] px-4 pb-20 pt-[30px] sm:px-9" aria-label={rep.partial ? 'Partial report' : 'Complete report'}>
+    <div data-slot="report-header" className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+      <span className="flex min-w-0 max-w-full items-center gap-2 text-[12px] font-medium text-fg-muted" title={modeMeta?.name}>
+        <Icon name="report" className="flex-none" />
+        <span className="min-w-0 truncate">Report v{rep.version} · <LocalTime ms={rep.createdAt} format={fmtDate} /> · {modeMeta?.short ?? modeName}</span>
+      </span>
       {rep.partial ? <Tag tone="warn" title="Saved as a checkpoint before verification finished">Partial</Tag> : <Tag>Final</Tag>}
       <span className="min-w-2 flex-1" />
       {versions.length > 1 && <Dropdown label={<><span className="text-fg-subtle">Version</span><span>v{rep.version}</span></>} menuClassName={DD_MENU}>
@@ -397,7 +410,7 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
     </div>
     <h1 className="m-0 mb-1.5 mt-2 text-[22px] font-semibold leading-[29px] tracking-[-0.02em] text-fg">{hed}</h1>
     <p className="m-0 mb-[22px] line-clamp-3 text-[13px] leading-5 text-fg-muted">{b.goal}</p>
-    <div className={cn('grid border-y border-line tabular-nums', staticCount > 0 ? 'grid-cols-6' : 'grid-cols-5')}>
+    <div data-slot="report-tiles" className={cn('grid grid-cols-2 gap-x-4 border-y border-line tabular-nums sm:grid-cols-3', staticCount > 0 ? 'lg:grid-cols-6' : 'lg:grid-cols-5')}>
       <Tile l="Findings" v={reportableCount} s={fs.length > reportableCount ? ` · ${fs.length} total` : undefined} />
       <Tile l="Confirmed by replay" v={conf} />
       {staticCount > 0 && <Tile l="Static advisories" v={staticCount} />}
@@ -510,7 +523,7 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
               </Disclosure>}
               {(rt || canRetest) && <div className={cn(CALLOUT, 'mb-2.5 items-center')}>
                 {rt ? <><StatusGlyph status={rt.verdict === 'fixed' ? 'complete' : rt.verdict === 'reproduced' ? 'failed' : 'inconclusive'} />
-                  <span><b className="font-medium text-fg">{retestVerdictLabels[rt.verdict] ?? safeReportText(rt.verdict)}</b> <span className="text-fg-subtle">· {safeReportText(rt.summary)} · {fmtDate(rt.createdAt)}</span></span></>
+                  <span><b className="font-medium text-fg">{retestVerdictLabels[rt.verdict] ?? safeReportText(rt.verdict)}</b> <span className="text-fg-subtle">· {safeReportText(rt.summary)} · <LocalTime ms={rt.createdAt} format={fmtDate} /></span></span></>
                   : <span className="text-fg-subtle">An automated replay check is ready for fix verification.</span>}
                 {canRetest && <button type="button" className={cn(runBtn(), 'ml-auto')} disabled={pending > 0 || queued}
                   onClick={e => { e.stopPropagation(); void send({ action: 'retest_finding', findingId: f.id }).then(() => toast.show('Verify Fix queued', { icon: 'replay', sub: f.title }), () => {}) }}>
@@ -554,7 +567,7 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
 
     {checks.length > 0 && checkRows.length > 0 && <>
       <h2 className={H2}>Baseline checks by origin</h2>
-      <table className={TBL}>
+      <div className="overflow-x-auto"><table className={TBL}>
         <thead><tr>
           <th className={cn(TH_B, 'text-left')}>Origin</th>
           {checks.map(c => <th key={c} className={cn(TH_B, 'text-center')}>{CHECK_SHORT[c] ?? c}</th>)}
@@ -578,13 +591,13 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
             </td>
           </tr>
         })}</tbody>
-      </table>
+      </table></div>
       <div className={LEGS}>{([['complete', 'Met'], ['needs_follow_up', 'Gap'], ['inconclusive', 'Inconclusive'], ['not_applicable', 'Not applicable']] as const).map(([s, l]) => <span key={s} className={LEG}><StatusGlyph status={s} />{l}</span>)}</div>
     </>}
 
     {covHosts.length > 0 && <>
       <h2 className={H2}>Coverage by category</h2>
-      <table className={TBL}>
+      <div className="overflow-x-auto"><table className={TBL}>
         <thead><tr>
           <th className={cn(TH_B, 'text-left')}>Origin</th>
           {CATS.map(c => <th key={c[0]} className={cn(TH_B, 'text-center')} title={c[1]}>{c[2]}</th>)}
@@ -594,10 +607,12 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
           {CATS.map(c => {
             const x = cats.get(c[0])
             const st = x?.status ?? 'untested'
+            const cellLabel = `${c[1]} on ${host(o) || 'unknown host'}: ${COV_L[st] ?? (safeReportText(st) || 'Not yet charted')}`
             return <td key={c[0]} className={cn(TD_C, 'text-center')} title={`${c[1]}: ${COV_L[st]}${x ? '\n' + safeReportText(x.summary) : ''}${x?.enforcingControl ? '\nControl: ' + safeReportText(x.enforcingControl) : ''}${x?.proofGapReason ? '\nProof gap: ' + safeReportText(x.proofGapReason) : ''}`}>
               <button
                 type="button"
                 className="inline-grid h-auto cursor-pointer place-items-center rounded-[4px] border-0 bg-transparent p-0.5 shadow-none transition-transform duration-[var(--d1)] ease-kovo hover:-translate-y-px hover:bg-transparent"
+                aria-label={cellLabel}
                 onClick={() => links.cell(o, c[0])}
               >
                 <CovSwatch status={st} size={[16, 12]} />
@@ -605,7 +620,7 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
             </td>
           })}
         </tr>)}</tbody>
-      </table>
+      </table></div>
       <div className={LEGS}>{(['reported', 'needs_follow_up', 'no_issue_found', 'ruled_out', 'not_applicable'] as const).map(s => <span key={s} className={LEG}><CovSwatch status={s} size={[14, 11]} />{COV_L[s]}</span>)}</div>
     </>}
 
@@ -615,7 +630,7 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
         const tags = Array.isArray(e.surfaceTags) ? e.surfaceTags.filter(Boolean) : []
         const key = e.origin ?? String(i)
         return <tr key={key} className={ROW_HOVER} onClick={() => e.origin && links.host(e.origin)}>
-          <td className={cn('w-[22px] pb-[7px] pt-[9px] align-top text-[11.5px] tabular-nums text-fg-faint', BL)}>{i + 1}</td>
+          <td className={cn('w-[22px] pb-[7px] pt-[9px] align-top text-[11.5px] tabular-nums text-fg-subtle', BL)}>{i + 1}</td>
           <td className={cn(ROW_TOP, BL)}><TierBars tier={e.riskTier as RiskTier} /></td>
           <td className={TD_Y}>
             <div className="text-fg"><span className="font-mono text-[12px]">{e.origin ? host(e.origin) : 'unknown'}</span> <span className="text-fg-subtle">· {RISKL[e.riskTier as RiskTier] ?? safeReportText(e.riskTier)}</span></div>
