@@ -14,7 +14,6 @@ export { UNIVERSAL_EVIDENCE_PRIMITIVES, resolveUniversalPrimitive, type Universa
 import { TERMINAL_CLASS_CONTRACT, buildCapOriginIndex, canonicalNonAuthQuery, cleanExactPath, collectElevatedTenants, collectHostKnownTenants, collectServerMintedEntityIds, collectUrlParamTokens, diagnoseRejectedTerminalControls, entryCarriesRequestToken, entryMatchesCorrelation, entryMatchesEntity, extractHostTargetMarkers, hasAuthorityInTenant, inferSupplementalHostCausalEdges, isHydratedStub, isPreCreationNonexistenceControl, matchesNormalizedDotSegmentPath, mergePersonaRoleLabel, normalizeV8OracleInputKeys, partitionNonCausalControlHops, resolveEntryIdentity, resolveHostTargetTenant, resolveTerminalContract, resolveV8OracleFamilyOrDiagnostic, sanitizeEmbeddedProofReceipt, type CapOriginIndex, type EconomicAutoHydrateContext, type TerminalContractKind } from './v8-oracle-hydrate.ts'
 export { TERMINAL_CLASS_CONTRACT, type TerminalContractKind }
 import type { ProofReceipt, ReceiptBrowserTrace, ReceiptOobEvent, ReceiptTranscript, ReceiptTranscriptEntry, ReceiptVerification } from './proof-receipt.ts'
-
 export const HOP_SURFACES = ['http', 'graphql', 'ws', 'sse', 'browser', 'webhook', 'async_job', 'idp', 'cdn', 'storage'] as const
 export type HopSurface = (typeof HOP_SURFACES)[number]
 const V8_ORACLE_FAMILIES = ['dual_tenant_abac', 'temporal_revocation', 'economic_conservation', 'cryptographic_scope_replay', 'parser_cache_differential', 'cross_surface_pivot'] as const, V8_ORACLE_FAMILY_SET: ReadonlySet<string> = new Set(V8_ORACLE_FAMILIES)
@@ -25,9 +24,7 @@ export type ReplayMode = (typeof REPLAY_MODES)[number]
 const INPUT_REPLAY_MODES = ['fresh_clean_replay', 'clean_host_replay', 'one_shot_transcript'] as const
 export const capabilityHandleSchema = z.string().trim().regex(/^cap:[A-Za-z0-9._:-]{1,180}$/)
 export const sha256HexSchema = z.string().trim().regex(/^[0-9a-fA-F]{64}$/)
-
 const idList = (max: number) => z.array(receiptIdSchema).max(max).default([]), edgeEnds = { fromHopId: receiptIdSchema, toHopId: receiptIdSchema }, nonEmpty = (max: number) => z.string().trim().min(1).max(max)
-
 export const hopReceiptSchema = z.object({
   hopId: receiptIdSchema, surface: z.enum(HOP_SURFACES).default('http'),
   target: z.object({ origin: scopedAssetOrigin, method: z.string().trim().regex(/^[A-Z]{1,10}$/).optional(), pathAndQuery: nonEmpty(4096).optional(), param: nonEmpty(128).optional() }),
@@ -102,8 +99,6 @@ export interface CompositeReceiptVerification {
 }
 /** Host-stamped replay mode: schema-failed verdicts never parsed a receipt, so they are never stamped Mode A `fresh_clean_replay`. */
 export const resolveTranscriptReplayMode = (v: Pick<CompositeReceiptVerification, 'replayMode' | 'failedStage'> | null | undefined): ReplayMode | undefined => (v && v.failedStage !== 'schema' && (REPLAY_MODES as readonly string[]).includes(v.replayMode) ? v.replayMode : undefined)
-
-// --- Cryptographic, Hashing & Transcript Helpers ----------------------------
 const CONSUMED_STATE_RE = /\b(?:already[_\s-]?(?:consumed|redeemed|used|claimed|applied|settled)|token[_\s-]?(?:consumed|used|redeemed|spent)|one[_\s-]?time|nonce[_\s-]?(?:used|replayed|consumed)|invite[_\s-]?(?:redeemed|consumed|used)|state[_\s-]?(?:consumed|exhausted|finalized))\b/i
 const ABLATION_DENIED_STATUSES = new Set([401, 403, 404, 409, 412, 422]), DENIED_CONTROL_STATUSES = new Set([401, 403, 404]), SHA256_RE = /^[0-9a-f]{64}$/
 const CROSS_TENANT_CLASS_RE = /^(?:dual_tenant_abac|parser_cache_differential)$|dual[_-]?tenant|cross[_-]?tenant|tenant[_-]?(?:isolation|bleed|leak|export)|abac|cache[_-]?(?:bleed|poison|deception|diff|bypass)|export[_-]?(?:bypass|leak|disclosure)|presign|cwe[-_]?(?:444|639)|(?:^|[_-])(?:idor|bola)(?:[_-]|$)/i, PRIV_ESC_CLASS_RE = /^(?:privilege_escalation|bfla|authz_escalation)$/i
@@ -116,16 +111,7 @@ const is2xx = (st: number | null | undefined): boolean => typeof st === 'number'
 const classifyEntryNextAction = (e: HostTranscriptEntry) => classifyNextActionResponse({ status: e.step.status, headers: e.step.responseHeaders, body: e.step.body, json: e.step.json, requestHeaders: e.step.requestHeaders, requestOrigin: e.origin })
 const isRejectedNextActionTerminal = (e: HostTranscriptEntry | undefined): boolean => { if (!e) return false; const cls = classifyEntryNextAction(e); return cls === 'auth_redirect' || cls === 'rsc_error' || cls === 'rsc_auth_denial' }
 const isSucceedingProbeEntry = (e: HostTranscriptEntry): boolean => is2xx(e.step.status) && !isRejectedNextActionTerminal(e)
-const isBoundNextActionSemanticDenial = (
-  c: HostTranscriptEntry | undefined,
-  termEx: HostTranscriptEntry | undefined,
-  opts: { termAuthd: boolean; termMintedCred: boolean; hasVerifiedTermEdge: boolean; samePrincipal: boolean },
-): boolean => {
-  if (!c || !termEx || c.cleanSession === false || !extractNextActionHeader(termEx.step.requestHeaders) || !nextActionHeadersAgree(c.step.requestHeaders, termEx.step.requestHeaders) || !nextActionRequestBodiesAgree(c.step.requestJson, c.step.requestBody, termEx.step.requestJson, termEx.step.requestBody) || classifyEntryNextAction(termEx) !== 'success') return false
-  if (opts.termAuthd && opts.samePrincipal && !opts.termMintedCred && !opts.hasVerifiedTermEdge) return false
-  if (!opts.termAuthd && !opts.hasVerifiedTermEdge && !hasNextActionRequestDifferential(c.step.pathAndQuery ?? c.step.route, c.step.requestHeaders, termEx.step.pathAndQuery ?? termEx.step.route, termEx.step.requestHeaders)) return false
-  const cls = classifyEntryNextAction(c); return cls === 'auth_redirect' || cls === 'rsc_auth_denial'
-}
+const isBoundNextActionSemanticDenial = (c: HostTranscriptEntry | undefined, termEx: HostTranscriptEntry | undefined, opts: { termAuthd: boolean; termMintedCred: boolean; hasVerifiedTermEdge: boolean; samePrincipal: boolean }): boolean => { if (!c || !termEx || c.cleanSession === false || !extractNextActionHeader(termEx.step.requestHeaders) || !nextActionHeadersAgree(c.step.requestHeaders, termEx.step.requestHeaders) || !nextActionRequestBodiesAgree(c.step.requestJson, c.step.requestBody, termEx.step.requestJson, termEx.step.requestBody) || classifyEntryNextAction(termEx) !== 'success') return false; if (opts.termAuthd && opts.samePrincipal && !opts.termMintedCred && !opts.hasVerifiedTermEdge) return false; if (!opts.termAuthd && !opts.hasVerifiedTermEdge && !hasNextActionRequestDifferential(c.step.pathAndQuery ?? c.step.route, c.step.requestHeaders, termEx.step.pathAndQuery ?? termEx.step.route, termEx.step.requestHeaders)) return false; const cls = classifyEntryNextAction(c); return cls === 'auth_redirect' || cls === 'rsc_auth_denial' }
 const isFiniteTs = (ts: unknown): ts is number => typeof ts === 'number' && Number.isFinite(ts) && ts >= 0
 const isExecArm = (e: HostTranscriptEntry, isTerm = false): boolean => e.step.arm === 'probe' || (!isTerm && e.step.arm === 'setup')
 const normOrigin = (o: string | null | undefined): string => normalizeExchangeOrigin({ origin: o }) ?? ''
