@@ -347,14 +347,16 @@ Steps:
   6. trap cleanup EXIT/INT/TERM: SIGTERM -> SIGKILL QEMU, rm -rf workdir (overlay, seed ISO, SSH key) + any bake workdir.
   7. Wait for SSH, cloud-init completion, and Docker readiness inside the VM.
   8. Stream the OpenRouter key over SSH stdin into a 0600 temp file in the VM (never argv, never logged).
-  9. docker pull $KOVO_IMAGE and $WORKER_IMAGE; run kovo with /var/run/docker.sock mounted, KOVO_WORKER_IMAGE=$WORKER_IMAGE.
+  9. docker pull $KOVO_IMAGE and $WORKER_IMAGE; hardened ~2s $WORKER_IMAGE handshake (UID 10001, --network none,
+     --read-only, cap-drop ALL) -> workerImageHandshakeOk; run kovo with /var/run/docker.sock mounted, KOVO_WORKER_IMAGE=$WORKER_IMAGE.
  10. Assert GET /health == 200, unauthenticated GET / == 401, and bootstrap-session GET / == 200.
  11. Seed '$MODEL_NAME' via docker exec -i stdin (live connection check), shred the VM key file.
  12. kovo scan --origin $TARGET --budget-usd $BUDGET_USD --budget-requests $BUDGET_REQUESTS --timeout-sec $((DURATION_MIN * 60)) --fail-on critical.
  13. Authenticated run-view check: boot a short-lived run-view server on the scan's data dir, bootstrap into the cookie
      jar, and require GET /runs/<runId> == 200 (runUiHttp).
  14. Emit structured JSON summary (status, probes, findings, costUsd, workerCount, runUiHttp, errors); require
-     status=complete, >=1 worker container started, runUiHttp=200, zero crashes. Destroy the VM.
+     status=complete, workerCount >= 1 or workerContainersStarted >= 1 (a clean target may replay-verify nothing),
+     workerImageHandshakeOk=true, runUiHttp=200, zero crashes. Destroy the VM.
 EOF
 }
 
@@ -854,7 +856,7 @@ OUT_DIR=/data/release-smoke
 say() { printf '[vm] %s\n' "$*" >&2; }
 health_code=0; ui_unauth_code=0; ui_code=0; seed_ok=false; profile_model=null; cli_exit=-1
 scan='{}'; worker_starts=0; worker_bad_exits=0; server_restarts=0; server_state=unknown; fatal_markers=0
-server_boot_error=""; run_id=""; run_ui_code=0
+server_boot_error=""; run_id=""; run_ui_code=0; worker_handshake_ok=false
 to_code() { if [[ "${1-}" =~ ^[0-9]+$ ]]; then printf '%s\n' "$((10#$1))"; else printf '0\n'; fi; }
 wait_for_health() {
   local port="$1" code=0
@@ -897,14 +899,14 @@ emit() {
     --argjson workerStarts "$worker_starts" --argjson workerBadExits "$worker_bad_exits" \
     --argjson serverRestarts "$server_restarts" --arg serverState "$server_state" \
     --argjson fatalMarkers "$fatal_markers" --arg serverBootError "$server_boot_error" \
-    --arg runId "$run_id" --argjson runUi "$run_ui_code" \
+    --arg runId "$run_id" --argjson runUi "$run_ui_code" --argjson workerHandshake "$worker_handshake_ok" \
     '{kovoImage: $kovoImage, workerImage: $workerImage, target: $target,
       healthHttp: $health, uiUnauthHttp: $uiUnauth, uiHttp: $ui, modelProfileSeeded: $seedOk, model: $profileModel,
       cliExit: $cliExit, runId: (if $runId == "" then null else $runId end), runUiHttp: $runUi,
       status: ($scan.status // null), phase: ($scan.phase // null),
       probes: ($scan.probes // 0), findings: ($scan.findings // 0), confirmed: ($scan.confirmed // 0),
       costUsd: ($scan.costUsd // 0), workerCount: ($scan.workerCount // 0),
-      workerContainersStarted: $workerStarts,
+      workerContainersStarted: $workerStarts, workerImageHandshakeOk: $workerHandshake,
       errors: {workerAssignmentsFailed: ($scan.workersFailed // 0), workerContainerCrashes: $workerBadExits,
                serverRestarts: $serverRestarts, serverState: $serverState,
                serverBootError: (if $serverBootError == "" then null else $serverBootError end),
@@ -929,6 +931,26 @@ docker pull -q "$KOVO_IMAGE" >/dev/null
 docker pull -q "$WORKER_IMAGE" >/dev/null
 docker image inspect --format '{{index .RepoDigests 0}}' "$KOVO_IMAGE" | sed 's/^/[vm] kovo digest: /' >&2 || true
 docker image inspect --format '{{index .RepoDigests 0}}' "$WORKER_IMAGE" | sed 's/^/[vm] worker digest: /' >&2 || true
+
+step=worker-image-handshake
+# A clean target (findings == 0) legitimately spawns zero replay-verification worker containers, so
+# prove the published worker image itself boots in this clean VM: a ~2s hardened sibling container
+# (UID 10001, --network none, --read-only, cap-drop ALL, no-new-privileges) must print the sentinel.
+WORKER_SENTINEL=KOVO_WORKER_HANDSHAKE_OK
+worker_handshake_out="$(timeout 60 docker run --rm --pull never --user 10001:10001 --read-only --network none \
+  --cap-drop ALL --security-opt no-new-privileges:true --entrypoint node "$WORKER_IMAGE" -e '
+    const fs = require("node:fs");
+    if (process.getuid() !== 10001) throw new Error("worker uid " + process.getuid());
+    fs.accessSync("/opt/kovo-worker/bridge.ts", fs.constants.R_OK);
+    console.log(JSON.stringify({ sentinel: process.argv[1], ok: true, uid: process.getuid() }));
+  ' "$WORKER_SENTINEL" 2>/dev/null || true)"
+if jq -e --arg s "$WORKER_SENTINEL" '.sentinel == $s and .ok == true and .uid == 10001' >/dev/null 2>&1 \
+  <<<"$(tail -n 1 <<<"$worker_handshake_out")"; then
+  worker_handshake_ok=true
+  say "worker image handshake OK (UID 10001, --network none, --read-only, cap-drop ALL)"
+else
+  say "worker image handshake FAILED: $WORKER_IMAGE did not print the ok sentinel"
+fi
 
 sock_gid="$(stat -c '%g' /var/run/docker.sock)"
 docker_major="$(docker version --format '{{.Server.Version}}' | cut -d. -f1)"
@@ -1051,7 +1073,8 @@ jq -e '
   .healthHttp == 200 and (.uiUnauthHttp == 401 or .uiUnauthHttp == 200) and .uiHttp == 200 and .modelProfileSeeded == true and
   .status == "complete" and (.cliExit == 0 or .cliExit == 2) and
   (.runId == null or .runUiHttp == 200) and
-  .workerContainersStarted >= 1 and .errors.workerContainerCrashes == 0 and
+  ((.workerCount // 0) >= 1 or (.workerContainersStarted // 0) >= 1) and (.workerImageHandshakeOk == true) and
+  .errors.workerContainerCrashes == 0 and
   .errors.serverRestarts == 0 and .errors.serverState == "running" and .errors.fatalLogMarkers == 0
 ' >/dev/null <<<"$summary"
 EOF

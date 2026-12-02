@@ -410,52 +410,123 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
 
-      - name: Checkout release commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
-
-      - name: Create and push annotated git tag
+      # Tag via the Git Data REST API, never `git push`: git-receive-pack rejects a GitHub App push of a
+      # tag whose commit's .github/workflows/* differs from the default branch unless the App holds
+      # `workflows: write`. kovo-release-bot stays least-privilege (`contents: write` only).
+      - name: Create annotated git tag via Git Data API
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
           PROMOTE_FROM: ${{ needs.prepare.outputs.promote_from }}
         run: |
           set -euo pipefail
-          git fetch --tags origin
+          api_err="$(mktemp)"
+          trap 'rm -f "$api_err"' EXIT
+
+          # Prints the commit SHA refs/tags/<tag> resolves to (peeling annotated tag objects), prints
+          # nothing if the tag does not exist (HTTP 404), and fails closed on any other API error.
+          resolve_tag_commit() {
+            local tag="$1" obj_json obj_type obj_sha depth
+            if ! obj_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>"$api_err")"; then
+              if grep -q 'HTTP 404' "$api_err"; then
+                return 0
+              fi
+              echo "::error::Could not look up refs/tags/${tag}: $(head -n 1 "$api_err" | cut -c1-200)"
+              return 1
+            fi
+            for depth in 1 2 3 4 5; do
+              obj_type="$(jq -r '.object.type // empty' <<<"$obj_json")"
+              obj_sha="$(jq -r '.object.sha // empty' <<<"$obj_json")"
+              if [[ ! "$obj_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::refs/tags/${tag} returned a malformed object SHA."
+                return 1
+              fi
+              case "$obj_type" in
+                commit)
+                  printf '%s\n' "$obj_sha"
+                  return 0
+                  ;;
+                tag)
+                  if ! obj_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}" 2>"$api_err")"; then
+                    echo "::error::Could not dereference tag object ${obj_sha} for ${tag}: $(head -n 1 "$api_err" | cut -c1-200)"
+                    return 1
+                  fi
+                  ;;
+                *)
+                  echo "::error::refs/tags/${tag} points to a '${obj_type}' object, not a commit."
+                  return 1
+                  ;;
+              esac
+            done
+            echo "::error::refs/tags/${tag} nests more than ${depth} tag objects; refusing to resolve."
+            return 1
+          }
 
           if [[ -n "$PROMOTE_FROM" ]]; then
-            promote_sha="$(git rev-list -n 1 "refs/tags/${PROMOTE_FROM}" 2>/dev/null || true)"
+            promote_sha="$(resolve_tag_commit "$PROMOTE_FROM")" || exit 1
             if [[ "$promote_sha" != "$RELEASE_SHA" ]]; then
               echo "::error::promote_from tag ${PROMOTE_FROM} now points to '${promote_sha}', expected ${RELEASE_SHA}."
               exit 1
             fi
           fi
 
-          existing_sha="$(git rev-list -n 1 "refs/tags/${RELEASE_VERSION}" 2>/dev/null || true)"
+          tag_state="created"
+          existing_sha="$(resolve_tag_commit "$RELEASE_VERSION")" || exit 1
           if [[ -n "$existing_sha" ]]; then
-            if [[ "$existing_sha" == "$RELEASE_SHA" ]]; then
-              echo "Tag ${RELEASE_VERSION} already points to ${RELEASE_SHA}; continuing."
-              exit 0
+            if [[ "$existing_sha" != "$RELEASE_SHA" ]]; then
+              echo "::error::Tag ${RELEASE_VERSION} already exists at ${existing_sha}, refusing to overwrite for ${RELEASE_SHA}."
+              exit 1
             fi
-            echo "::error::Tag ${RELEASE_VERSION} already exists and points to ${existing_sha} (expected ${RELEASE_SHA})."
+            echo "Tag ${RELEASE_VERSION} already points to ${RELEASE_SHA}; reusing it (idempotent)."
+            tag_state="reused"
+          else
+            tag_message="Release ${RELEASE_VERSION}"
+            if [[ -n "$PROMOTE_FROM" ]]; then
+              tag_message="${tag_message} (promoted by digest from ${PROMOTE_FROM})"
+            fi
+            tagged_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            if ! tag_obj_sha="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/git/tags" \
+              -f tag="$RELEASE_VERSION" \
+              -f message="$tag_message" \
+              -f object="$RELEASE_SHA" \
+              -f type=commit \
+              -f 'tagger[name]=kovo-release-bot[bot]' \
+              -f 'tagger[email]=kovo-release-bot[bot]@users.noreply.github.com' \
+              -f "tagger[date]=${tagged_at}" \
+              --jq '.sha' 2>"$api_err")"; then
+              echo "::error::Creating the annotated tag object for ${RELEASE_VERSION} failed: $(head -n 1 "$api_err" | cut -c1-200)"
+              exit 1
+            fi
+            if [[ ! "$tag_obj_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Git Data API returned a malformed tag object SHA for ${RELEASE_VERSION}."
+              exit 1
+            fi
+            if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f ref="refs/tags/${RELEASE_VERSION}" \
+              -f sha="$tag_obj_sha" >/dev/null 2>"$api_err"; then
+              # A concurrent run may have created the ref first: accept it only if it is the same commit.
+              create_err="$(head -n 1 "$api_err" | cut -c1-200)"
+              raced_sha="$(resolve_tag_commit "$RELEASE_VERSION")" || exit 1
+              if [[ "$raced_sha" != "$RELEASE_SHA" ]]; then
+                echo "::error::Creating refs/tags/${RELEASE_VERSION} failed (${create_err}); it now resolves to '${raced_sha}', expected ${RELEASE_SHA}."
+                exit 1
+              fi
+              echo "refs/tags/${RELEASE_VERSION} was created concurrently at ${RELEASE_SHA}; reusing it."
+              tag_state="reused"
+            fi
+          fi
+
+          # Post-condition: the remote tag must resolve to exactly the approved commit.
+          final_sha="$(resolve_tag_commit "$RELEASE_VERSION")" || exit 1
+          if [[ "$final_sha" != "$RELEASE_SHA" ]]; then
+            echo "::error::Tag ${RELEASE_VERSION} resolves to '${final_sha}' after tagging, expected ${RELEASE_SHA}."
             exit 1
           fi
 
-          git config user.name "kovo-release-bot[bot]"
-          git config user.email "kovo-release-bot[bot]@users.noreply.github.com"
-          tag_message="Release ${RELEASE_VERSION}"
-          if [[ -n "$PROMOTE_FROM" ]]; then
-            tag_message="${tag_message} (promoted by digest from ${PROMOTE_FROM})"
-          fi
-          git tag -a "$RELEASE_VERSION" "$RELEASE_SHA" -m "$tag_message"
-          git push origin "refs/tags/${RELEASE_VERSION}"
-
           {
-            echo "## Approval granted & tag pushed"
+            echo "## Approval granted & tag ${tag_state}"
             echo ""
             echo "- **Version:** \`${RELEASE_VERSION}\`"
             echo "- **Commit:** \`${RELEASE_SHA}\`"
