@@ -193,6 +193,9 @@ function makeGrant(origin: string, extra: Partial<Grant> = {}): Grant {
     audit: () => undefined,
     allowLocalLab: true,
     tier: 3,
+    // Loopback test server: lift the tier-3 default pacing (3 req/s) to the loopback ceiling so
+    // probe loops are bounded by their request budgets, not by wall-clock token waits.
+    maxRpsPerOrigin: 100,
     isStateChangeApproved: () => true,
     ...extra,
   }
