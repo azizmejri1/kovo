@@ -68,6 +68,7 @@ import {
   type ResponseSignalEdgeKind,
 } from '../../resource-harvest.ts'
 import type { EndpointRow, Store } from '../../store.ts'
+import { NextServerActionLedger, type NextServerActionHint } from '../nextjs-server-actions.ts'
 import { parseGraphqlIntrospection, parseGraphqlSdl, probeSurface, runSafeTemplates, surfaceProbeTimeoutMs } from '../../surface-engine.ts'
 
 export interface Phase0ReconParams {
@@ -176,6 +177,8 @@ export interface Phase0ReconResult {
   edgeProtectedOrigins?: EdgeProtectedOriginRecord[]
   /** Structured SPA routes harvested from JS bundles and browser state-graph crawl for InvariantSynthesizer. */
   runtimeSpaRoutes?: RuntimeSpaRoute[]
+  /** Next.js Server Action `(actionId, exportName, pageRoute)` references extracted from client chunks. */
+  runtimeServerActions?: NextServerActionHint[]
   /** Structured GraphQL catalogs harvested from introspection, SDL specs, and JS bundles. */
   runtimeGraphqlCatalogs?: RuntimeGraphqlCatalog[]
   /** Structured OpenAPI operations (preserving `security`, `operationId`, and auth hints) parsed in Phase 0. */
@@ -4330,7 +4333,7 @@ function isHtmlLikeResponse(status: number, mediaType: string, body: string): bo
  */
 export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0ReconResult> {
   const { storage, runId, scopeRevision, tier, broker, grant, signal } = params
-  const normalizedOrigins: string[] = []
+  const normalizedOrigins: string[] = [], nextActionLedger = new NextServerActionLedger()
   for (const raw of params.origins) {
     try {
       const o = new URL(raw).origin
@@ -5772,16 +5775,10 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
           mergeRuntimeGraphqlCatalog({ endpoint: '/graphql', serviceOrigin: origin, fields: jsGqlFields })
         }
       }
-      for (const act of (harvested.nextActions ?? []).slice(0, 10)) {
-        if (!act.id) continue
-        // Keep the executable synthetic action endpoint and represent the Next Server Action on its
-        // page route with Next-Action metadata so probes can pair action ids with page paths.
-        recordEndpoint('POST', `/_next/action/${act.id.slice(0, 40)}`, 'js_ast', { framework: 'nextjs', riskScore: 85 })
-        const pagePath = jsPageByScript.get(jsPath)
-        if (pagePath) {
-          const pageEp = recordEndpoint('POST', pagePath, 'js_ast', { framework: 'nextjs', riskScore: 88 })
-          recordParams(pageEp.id, [{ name: 'Next-Action', location: 'header' }], 'inferred_bundle')
-        }
+      // Next Server Actions: synthetic action endpoint + `POST <page>` with Next-Action metadata; the ledger pairs live ids with export names.
+      for (const act of nextActionLedger.add({ origin, pageRoute: jsPageByScript.get(jsPath), code: ex.body, harvestedIds: (harvested.nextActions ?? []).map(a => a.id) }).slice(0, 10)) {
+        recordEndpoint('POST', `/_next/action/${act.actionId.slice(0, 40)}`, 'js_ast', { framework: 'nextjs', riskScore: 85 })
+        if (act.pageRoute) recordParams(recordEndpoint('POST', act.pageRoute, 'js_ast', { framework: 'nextjs', riskScore: 88 }).id, [{ name: 'Next-Action', location: 'header' }], 'inferred_bundle')
       }
 
       // Opportunistically fetch same-origin source map if budget permits
@@ -7012,7 +7009,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       }
     } catch { /* structured catalog fact persistence is best-effort */ }
   }
-
+  nextActionLedger.flush(storage, runId, params.assignmentId)
   noteTruncation('dynamic_wordlist_paths', 500, dynamicPaths.size)
   noteTruncation('dynamic_wordlist_params', 250, dynamicParams.size)
   if (truncations.length > 0) {
@@ -7071,6 +7068,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     ...(privilegedSurface.length > 0 ? { privilegedEndpoints: privilegedSurface } : {}),
     ...(staticSnapshot ? { staticSnapshot } : {}),
     ...(runtimeSpaRoutes.length > 0 ? { runtimeSpaRoutes } : {}),
+    ...(nextActionLedger.hints().length > 0 ? { runtimeServerActions: nextActionLedger.hints() } : {}),
     ...(runtimeGraphqlCatalogs.length > 0 ? { runtimeGraphqlCatalogs } : {}),
     ...(runtimeOpenApiOperations.length > 0 ? { runtimeOpenApiOperations } : {}),
     ...(skippedDeadHosts.length > 0 ? { skippedDeadHosts } : {}),
