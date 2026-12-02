@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { canApproveDiscovery, canReviewScope, maxBudgetRequests, maxRpsPerOriginCeiling, maxScopeHosts } from '../../../domain.ts'
 import type { ApprovalPolicy, CapabilityTier } from '../../../domain.ts'
+import { CONFIGURE_MODEL_LABEL, MODEL_REQUIRED_TITLE, ModelRequiredCallout, useQuickAddModel } from '../../settings/ModelRequiredGate.tsx'
 import { approvalPolicyMeta, capabilityTierMeta, runModeMeta, runModeOf } from '../../run-state.ts'
 import type { RunMode } from '../../run-state.ts'
 import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog.tsx'
@@ -870,7 +871,10 @@ export function approveBlockReason(input: {
   overLimit: boolean
   phase: string
   status: string
+  /** Omitted means "model configured" (pure host/phase reasons only). */
+  hasModel?: boolean
 }): string | null {
+  if (input.hasModel === false) return `${MODEL_REQUIRED_TITLE}.`
   if (input.overLimit) return `Choose up to ${maxScopeHosts} hosts.`
   if (!input.discovery && input.count === 0) return 'Select at least one host to start the assessment.'
   if (!input.reviewable) {
@@ -886,7 +890,10 @@ export function approveBlockReason(input: {
 
 /** Overview for a waiting run: "Nothing has been sent yet." */
 export function ConsentView() {
-  const { detail, send } = useRun()
+  const { detail, send, refresh } = useRun()
+  const hasModel = detail.hasModel
+  // In-place quick-add: the draft scope below stays mounted; a save refreshes `hasModel` and unlocks approve.
+  const quickAddModel = useQuickAddModel(() => refresh())
   const toast = useToast()
   const r = detail.run
   const rpsMax = detail.project.environment === 'local-lab' ? maxRpsPerOriginCeiling : PUBLIC_MAX_RPS_CAP
@@ -923,9 +930,9 @@ export function ConsentView() {
   const overLimit = draft.assetIds.length > maxScopeHosts
   // Discovery consent and scope review are separate server guards (`discover` vs `scope`).
   const reviewable = discovery ? canApproveDiscovery(r.phase, r.status) : canReviewScope(r.phase, r.status)
-  const canApprove = !approving && reviewable && (discovery || (count > 0 && !overLimit))
+  const canApprove = hasModel && !approving && reviewable && (discovery || (count > 0 && !overLimit))
   // A disabled "Approve & start" always says why, in the sticky bar and on the button (A-140).
-  const footerNote = approveBlockReason({ reviewable, discovery, count, overLimit, phase: r.phase, status: r.status })
+  const footerNote = approveBlockReason({ reviewable, discovery, count, overLimit, phase: r.phase, status: r.status, hasModel })
 
   const approve = async () => {
     if (!canApprove) return
@@ -987,6 +994,7 @@ export function ConsentView() {
         <Icon name="alert" className="mt-[2px] flex-none text-warn" />
         <div>This goal is {words(nw)} word{nw === 1 ? '' : 's'} long. The coordinator will plan broadly across all {plural(count, 'host')}. Sharpen it in the coordinator chat to focus the {fmtUsd(draft.budgetUsd)} budget.</div>
       </div>}
+      {!hasModel && <ModelRequiredCallout className="mb-3.5" />}
       <PhaseTrack phase={r.phase} variant="stepper" className="mb-4" />
       <ScopeCard
         editing={editing}
@@ -1024,19 +1032,30 @@ export function ConsentView() {
             Cancel
           </Link>
           {!discovery && <button type="button" className={runBtn({ variant: 'ghost' })} onClick={() => { if (editing) { setUserTouchedHosts(false); setDraftState(initialDraft(r, defaults, rpsMax)) } else { setEditing(true) } }}>{editing ? 'Reset' : 'Edit scope'}</button>}
-          <button
+          {!hasModel && <button
             type="button"
             className={runBtn({ variant: 'primary' })}
+            data-testid="configure-model"
+            disabled={quickAddModel.opening}
+            onClick={quickAddModel.openSheet}
+          >
+            <Icon name="plus" />{CONFIGURE_MODEL_LABEL}
+          </button>}
+          <button
+            type="button"
+            className={runBtn({ variant: hasModel ? 'primary' : 'default' })}
             disabled={!canApprove}
+            aria-disabled={canApprove ? undefined : true}
             title={canApprove ? undefined : approving ? 'Starting the assessment…' : footerNote ?? undefined}
             data-testid="consent-approve"
             onClick={() => void approve()}
           >
-            {approving ? 'Starting…' : <>Approve &amp; start<Kbd inverted className="ml-0.5">A</Kbd></>}
+            {approving ? 'Starting…' : <>Approve &amp; start<Kbd inverted={hasModel} className="ml-0.5">A</Kbd></>}
           </button>
         </div>
       </div>
     </div>
+    {quickAddModel.sheet}
   </div>
 }
 
@@ -1164,7 +1183,7 @@ export function ScopeOverlay() {
               : <span className="mr-auto text-[12px] text-fg-subtle">{discovery ? 'Scope is reviewed after discovery.' : `Scope can’t change while the run is ${runStatusLabel(r.status).toLowerCase()}.`}</span>}
             {r.phase !== 'complete' && !discovery && !adding && <button type="button" className={runBtn({ variant: 'ghost' })} disabled={saving} onClick={() => setAdding(true)}><Icon name="plus" />Add host</button>}
             <button type="button" className={runBtn({ variant: 'ghost' })} disabled={saving} onClick={() => overlays.closeScope()}>Close</button>
-            {editable && <button type="button" className={runBtn({ variant: 'primary' })} disabled={saving || reloading || isRevisionConflict || !draft.assetIds.length || draft.assetIds.length > maxScopeHosts} onClick={() => void save()}>{saving ? 'Saving…' : (r.phase === 'review' ? 'Approve scope' : 'Save scope revision')}</button>}
+            {editable && <button type="button" className={runBtn({ variant: 'primary' })} disabled={!detail.hasModel || saving || reloading || isRevisionConflict || !draft.assetIds.length || draft.assetIds.length > maxScopeHosts} title={detail.hasModel ? undefined : `${MODEL_REQUIRED_TITLE}.`} onClick={() => void save()}>{saving ? 'Saving…' : (r.phase === 'review' ? 'Approve scope' : 'Save scope revision')}</button>}
           </div>
         </>}
       />

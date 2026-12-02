@@ -1,5 +1,5 @@
 import { Link, useNavigate, useRouter } from '@tanstack/react-router'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createRun, removeRun } from '../../actions.ts'
 import { getRunRerunPresetAction, listProjectRunLabelsAction } from '../../actions-run-controls.ts'
 import { cn } from '../../lib/cn.ts'
@@ -8,6 +8,7 @@ import { Icon } from '../run/icons.tsx'
 import { runStatusLabel } from '../run/meta.ts'
 import { formatCount, formatUsd, lifecycleBreakdown, phaseNames, runLifecycleMeta, runLifecycleOf, runModeMeta, runModeOf } from '../run-state.ts'
 import { formatFullDateTime, formatRelativeTime, useNow } from '../shell/AppShell.tsx'
+import { useQuickAddModel } from '../settings/ModelRequiredGate.tsx'
 import { Badge } from '../ui/badge.tsx'
 import { Button } from '../ui/button.tsx'
 import {
@@ -239,7 +240,27 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
   const displayRunLabel = (run: ProjectLoaderData['runs'][number]): string =>
     runLabels[run.id] || (run as { label?: string | null }).label || run.goal
 
-  async function handleRerun(run: ProjectLoaderData['runs'][number]) {
+  // No enabled model profile: Re-run opens the in-place quick-add sheet, then re-runs once saved.
+  const pendingRerunRef = useRef<ProjectLoaderData['runs'][number] | null>(null)
+  const quickAddModel = useQuickAddModel(async () => {
+    await router.invalidate()
+    const pending = pendingRerunRef.current
+    pendingRerunRef.current = null
+    if (pending) await startRerun(pending)
+  })
+
+  function handleRerun(run: ProjectLoaderData['runs'][number]) {
+    if (rerunningRunId) return
+    if (!data.hasModel) {
+      setRerunError('')
+      pendingRerunRef.current = run
+      quickAddModel.openSheet()
+      return
+    }
+    void startRerun(run)
+  }
+
+  async function startRerun(run: ProjectLoaderData['runs'][number]) {
     if (rerunningRunId) return
     setRerunningRunId(run.id)
     setRerunError('')
@@ -489,9 +510,10 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
                     type="button"
                     variant="ghost"
                     className="h-7 flex-none px-2 text-[12px] text-fg-muted hover:text-fg"
-                    disabled={rerunningRunId !== null}
+                    disabled={rerunningRunId !== null || quickAddModel.opening}
                     aria-label={`Re-run: ${runTitle}`}
-                    onClick={() => void handleRerun(run)}
+                    title={data.hasModel ? undefined : 'Configure an AI model provider to re-run this scan.'}
+                    onClick={() => handleRerun(run)}
                   >
                     <Icon name="replay" size={12} />
                     <span className="max-[480px]:sr-only">{rerunningRunId === run.id ? 'Starting…' : 'Re-run'}</span>
@@ -533,6 +555,8 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
           </div>
         )}
       </section>
+
+      {quickAddModel.sheet}
 
       <Dialog
         open={Boolean(runToDelete)}

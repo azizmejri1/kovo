@@ -18,6 +18,7 @@ import type { ApprovalPolicy } from '../../domain.ts'
 import { canOfferResumeButton, isRunDeleteBlocked, isRunEditable } from '../../shared/run-status.ts'
 import type { RunActivity } from '../../shared/run-status.ts'
 import { approvalPolicyMeta, capabilityTierMeta, RUN_PHASES, runLifecycleMeta, runLifecycleOf, runModeMeta, runModeOf, runPhaseOf } from '../run-state.ts'
+import { CONFIGURE_MODEL_LABEL, MODEL_REQUIRED_TITLE, useQuickAddModel } from '../settings/ModelRequiredGate.tsx'
 import { Dialog, DialogContent, DialogTitle } from '../ui/dialog.tsx'
 import { useRun, useRunModel } from './data.tsx'
 import type { Command } from './data.tsx'
@@ -181,7 +182,9 @@ const rlLabel = 'text-[10.5px] font-medium leading-[13px] text-fg-subtle'
 const rlValue = 'inline-flex h-4 items-center gap-1 leading-4 text-fg-muted'
 
 export function RunHeader() {
-  const { detail, send, pending } = useRun()
+  const { detail, send, pending, refresh } = useRun()
+  // Resume restarts scanning, so it is gated on an enabled model profile (quick-add opens in place).
+  const quickAddModel = useQuickAddModel(() => refresh())
   const model = useRunModel()
   const nav = useNav()
   const toast = useToast()
@@ -242,7 +245,11 @@ export function RunHeader() {
   // The overview hero owns the state's single filled CTA; the header copy stays a demoted default button.
   let action: ReactNode = null
   if (canOfferResumeButton(r)) {
-    action = <button type="button" className={runBtn({ variant: 'default' })} disabled={pending > 0} data-hero-demoted={nav.view === 'overview' || undefined} onClick={() => run({ action: 'resume' }, 'Resuming the run')}><Icon name="play" />Resume</button>
+    const resume = <button type="button" className={runBtn({ variant: 'default' })} disabled={pending > 0 || !detail.hasModel} aria-disabled={pending > 0 || !detail.hasModel ? true : undefined} title={detail.hasModel ? undefined : `${MODEL_REQUIRED_TITLE}.`} data-hero-demoted={nav.view === 'overview' || undefined} onClick={() => run({ action: 'resume' }, 'Resuming the run')}><Icon name="play" />Resume</button>
+    action = detail.hasModel ? resume : <>
+      <button type="button" className={runBtn({ variant: 'primary' })} data-testid="configure-model" disabled={quickAddModel.opening} onClick={quickAddModel.openSheet}><Icon name="plus" />{CONFIGURE_MODEL_LABEL}</button>
+      {resume}
+    </>
   } else if (r.status === 'budget_paused') {
     action = <button type="button" className={runBtn({ variant: 'default' })} data-hero-demoted={nav.view === 'overview' || undefined} onClick={() => setPop(pop === 'budget' ? null : 'budget')}><Icon name="budget" />Raise budget</button>
   } else if (r.status === 'running') {
@@ -410,6 +417,7 @@ export function RunHeader() {
         {pop === 'telemetry' && <TelemetryPopover totalGrants={totalGrants} onOpen={setPop} />}
       </span>
     </div>
+    {quickAddModel.sheet}
     <DeleteRunDialog
       open={deleteOpen}
       activity={detail.activity}

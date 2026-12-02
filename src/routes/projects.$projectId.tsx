@@ -442,6 +442,7 @@ function ProjectPageContent({ data }: { data: ProjectLoaderData }) {
         open={newRunOpen}
         onClose={() => setNewRunOpen(false)}
         data={data}
+        hasModel={data.hasModel}
         selectedPersonaIds={activeSelectedPersonaIds}
         setSelectedPersonaIds={setSelectedPersonaIds}
         personaTests={personaTests}
