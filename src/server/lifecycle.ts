@@ -726,6 +726,13 @@ export type RunLivenessViolationCode =
   | 'working_board_member_idle'
   | 'run_status_phase_mismatch'
 
+/**
+ * Grace window for in-flight board-member transitions: a working member whose roster row was
+ * updated within this window, or whose idle observation is younger than this window, is not yet
+ * a `working_board_member_idle` violation (the worker `finally` resets it synchronously).
+ */
+export const BOARD_MEMBER_IDLE_GRACE_MS = 5_000
+
 export interface RunLivenessViolation {
   code: RunLivenessViolationCode
   runId: string
@@ -754,6 +761,7 @@ export interface RunLivenessSnapshot {
     handle: string
     state: string
     activeAssignmentId?: string | null
+    updatedAt?: number | null
   }>
   approvalRequests?: ReadonlyArray<{
     id: string
@@ -765,6 +773,8 @@ export interface RunLivenessSnapshot {
   }>
   activeAssignmentIds?: ReadonlySet<string>
   now?: number
+  /** Override for `BOARD_MEMBER_IDLE_GRACE_MS` (tests); `0` disables the in-flight grace. */
+  boardMemberGraceMs?: number
 }
 
 function collectTerminalRunViolations(
@@ -921,8 +931,13 @@ export function checkRunLiveness(snapshot: RunLivenessSnapshot): RunLivenessViol
     }
   }
 
+  const boardGraceMs = Math.max(0, snapshot.boardMemberGraceMs ?? BOARD_MEMBER_IDLE_GRACE_MS)
   for (const m of boardMembers) {
     if (m.state !== 'working') continue
+    // In-flight: the assignment still has a live in-process handle (its `finally` resets the member).
+    if (m.activeAssignmentId && activeAssignmentIds?.has(m.activeAssignmentId)) continue
+    // In-flight: the roster row was just written (assignment row may lag the member upsert).
+    if (typeof m.updatedAt === 'number' && now - m.updatedAt < boardGraceMs) continue
     const worker = m.activeAssignmentId ? workerById.get(m.activeAssignmentId) : undefined
     if (!worker || worker.status === 'complete' || worker.status === 'failed' || worker.status === 'canceled') {
       violations.push({
@@ -946,10 +961,18 @@ export interface EmitRunLivenessStore {
   listApprovalLeases?: (runId: string) => NonNullable<RunLivenessSnapshot['approvalLeases']>
 }
 
+/** Codes whose first observation is debounced by `BOARD_MEMBER_IDLE_GRACE_MS` (transient in-flight races). */
+const DEBOUNCED_LIVENESS_CODES: ReadonlySet<RunLivenessViolationCode> = new Set(['working_board_member_idle'])
+
+/** First-observed timestamps for debounced signatures, keyed by the caller's dedupe map (no signature change). */
+const pendingSinceByLedger = new WeakMap<Map<string, Set<string>>, Map<string, Map<string, number>>>()
+
 /**
  * Always-on, emit-only wake-loop liveness check: inspects `run`, deduplicates by violation
- * signature per run (clearing resolved signatures), emits `run.invariant_violation` events,
- * and records anomalies in `qa-anomalies.ts` without mutating any DB state.
+ * signature per run, emits `run.invariant_violation` events, and records anomalies in
+ * `qa-anomalies.ts` without mutating any DB state. The dedupe set is sticky for the run's
+ * lifetime (callers evict it on run disposal) so a flapping entity is reported once, never
+ * re-emitted after each clean sweep. Debounced codes emit only once observed for >= the grace window.
  */
 export function emitRunLivenessViolations(
   storage: EmitRunLivenessStore,
@@ -970,8 +993,15 @@ export function emitRunLivenessViolations(
     now,
   })
 
+  let pendingByRun = pendingSinceByLedger.get(emittedSignaturesByRun)
+  if (!pendingByRun) {
+    pendingByRun = new Map()
+    pendingSinceByLedger.set(emittedSignaturesByRun, pendingByRun)
+  }
+  const pending = pendingByRun.get(run.id)
   if (violations.length === 0) {
-    emittedSignaturesByRun.delete(run.id)
+    // Sticky dedupe: never wipe emitted signatures on a clean sweep; only drop debounce candidates.
+    if (pending) pendingByRun.delete(run.id)
     return []
   }
 
@@ -983,10 +1013,18 @@ export function emitRunLivenessViolations(
 
   const currentSignatures = new Set<string>()
   const newlyEmitted: RunLivenessViolation[] = []
+  let runPending = pending
   for (const v of violations) {
     const sig = `${v.code}:${v.entityId ?? ''}`
     currentSignatures.add(sig)
     if (seen.has(sig)) continue
+    if (DEBOUNCED_LIVENESS_CODES.has(v.code)) {
+      if (!runPending) { runPending = new Map(); pendingByRun.set(run.id, runPending) }
+      const firstSeen = runPending.get(sig)
+      if (firstSeen === undefined) { runPending.set(sig, now); continue }
+      if (now - firstSeen < BOARD_MEMBER_IDLE_GRACE_MS) continue
+      runPending.delete(sig)
+    }
     seen.add(sig)
     newlyEmitted.push(v)
     emitEvent(run.id, 'run.invariant_violation', v.message, {
@@ -1011,8 +1049,15 @@ export function emitRunLivenessViolations(
     )
   }
 
-  for (const prev of [...seen]) {
-    if (!currentSignatures.has(prev)) seen.delete(prev)
+  if (runPending) {
+    for (const sig of [...runPending.keys()]) if (!currentSignatures.has(sig)) runPending.delete(sig)
+    if (runPending.size === 0) pendingByRun.delete(run.id)
   }
   return newlyEmitted
+}
+
+/** Evict per-run liveness dedupe + debounce state (call on run disposal). */
+export function clearRunLivenessState(emittedSignaturesByRun: Map<string, Set<string>>, runId: string): void {
+  emittedSignaturesByRun.delete(runId)
+  pendingSinceByLedger.get(emittedSignaturesByRun)?.delete(runId)
 }

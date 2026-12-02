@@ -4,8 +4,8 @@
  * <=28 KB service/module-grouped chunks with a compact <=2 KB cross-service route/file index,
  * runs up to 4 chunks in parallel through `Option7TurnDriver` requesting structured
  * `submit_whitebox_hypotheses` tool calls (with fenced/trailing-comma/truncated JSON text
- * fallback and explicit per-chunk telemetry), and merges up to 10 deduplicated multi-hop
- * `CodeAuditHypothesis[]`. Zero raw `fetch()`, zero `RegExp`, zero prose regexes.
+ * fallback and explicit per-chunk telemetry), and merges deduplicated multi-hop `CodeAuditHypothesis[]` under a
+ * repo-scaled cap with a per-repo fair-share floor (`selectWithPerKeyFloor`). Zero raw `fetch()`, zero `RegExp`, zero prose regexes.
  */
 import { readFileSync } from 'node:fs'
 import { basename, dirname, extname } from 'node:path'
@@ -18,6 +18,7 @@ import {
   correlateRepoOrigins, detectRepoLayout, interleaveFairShare, multiRepoPackBudget, repoForRelPath, type RepoLayout, type RepoOriginBinding,
 } from './multirepo-layout.ts'
 import { collectJailedSourceFiles, type CandidateFile } from './whitebox-source-walk.ts'
+import { resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
 export type WhiteBoxPlanExtractSource = 'tool_call' | 'json_text' | 'recovered_truncated_json' | 'empty' | 'parse_error'
@@ -34,6 +35,8 @@ export interface WhiteBoxPlanStats {
   readonly chunkResults?: readonly WhiteBoxPlanChunkResult[]; readonly error?: string
   /** Multi-repo telemetry: repo roots detected, repos with >=1 packed file, repo->origin bindings, walk-cap truncation. */
   readonly reposDetected?: number; readonly reposPacked?: number; readonly repoOriginBindings?: number; readonly walkTruncated?: boolean
+  /** Selection telemetry: resolved cap, deduped candidates before the cap, selected hypotheses per repo key. */
+  readonly hypothesisCap?: number; readonly candidateHypotheses?: number; readonly hypothesesPerRepo?: Readonly<Record<string, number>>; readonly reposWithHypotheses?: number
 }
 
 export interface WhiteBoxPlanResult extends WhiteBoxPlanStats {
@@ -52,6 +55,8 @@ export interface WhiteBoxPlanInput {
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal
   readonly maxSourceChars?: number; readonly maxChunkChars?: number; readonly maxParallelChunks?: number
   readonly onStats?: (stats: WhiteBoxPlanStats) => void
+  /** Explicit hypothesis cap / run USD budget bounding the repo-scaled cap (`resolveWhiteBoxHypothesisCap`). */
+  readonly maxHypotheses?: number; readonly budgetUsd?: number
 }
 
 interface PackedFileBlock { readonly relPath: string; readonly clusterKey: string; readonly score: number; readonly block: string; readonly routeHints: readonly string[] }
@@ -65,7 +70,7 @@ const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000, DEFAULT_MAX_PAR
 const MAX_CROSS_INDEX_CHARS = 2_000, MAX_XRAY_BRIEF_CHARS = 2_400, MAX_REPO_BINDING_CHARS = 1_600, MAX_SERVICE_MAP_CHARS = 2_400
 // Banner + instruction framing around packed source (banner file list is capped so it always fits).
 const MAX_BANNER_FILES_CHARS = 360, PROMPT_FRAME_RESERVE_CHARS = 720
-const MAX_PACKED_FILES = 32, MAX_LINE_CHARS = 240, MAX_HYPOTHESES = 10
+const MAX_PACKED_FILES = 32, MAX_LINE_CHARS = 240
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const ROUTE_CALL_MARKERS: readonly string[] = ['.get(', '.post(', '.put(', '.patch(', '.delete(', '.all(']
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
@@ -535,12 +540,15 @@ function normalizeAssetKey(raw?: string): string | undefined {
   return out.length > 0 ? out : undefined
 }
 
+interface MergedHypothesisSelection { readonly hypotheses: CodeAuditHypothesis[]; readonly candidateCount: number; readonly perRepo: Readonly<Record<string, number>> }
+
 function normalizeAndMergeHypotheses(
   rawItems: readonly unknown[],
   allowedOrigins: readonly string[],
   serviceOriginMap: Readonly<Record<string, readonly string[]>>,
-  layout?: RepoLayout,
-): CodeAuditHypothesis[] {
+  layout: RepoLayout | undefined,
+  cap: number,
+): MergedHypothesisSelection {
   const candidates: RankedCandidate[] = [], byTitle = new Map<string, number>(), byRouteSig = new Map<string, number>()
   const normOrigins = allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://'))
   for (const item of rawItems) {
@@ -589,7 +597,12 @@ function normalizeAndMergeHypotheses(
     (b.hypothesis.priority ?? 0) - (a.hypothesis.priority ?? 0) || ((b.hopCount >= 2 ? 1 : 0) - (a.hopCount >= 2 ? 1 : 0))
     || b.hopCount - a.hopCount || (a.hypothesis.summary < b.hypothesis.summary ? -1 : a.hypothesis.summary > b.hypothesis.summary ? 1 : 0),
   )
-  return candidates.slice(0, MAX_HYPOTHESES).map((c, idx) => ({ ...c.hypothesis, id: `wb_plan_${idx + 1}` }))
+  // Multi-repo: per-repo fair-share floor (no represented repo starved while repoCount <= cap), then priority fill.
+  const repoKeyOf = (c: RankedCandidate): string | undefined => (c.hypothesis.file ? repoForRelPath(layout, c.hypothesis.file)?.key : undefined)
+  const selected = layout?.kind === 'repo_parent' ? selectWithPerKeyFloor(candidates, cap, repoKeyOf) : candidates.slice(0, cap)
+  const perRepo: Record<string, number> = {}
+  for (const c of selected) { const k = repoKeyOf(c); if (k) perRepo[k] = (perRepo[k] ?? 0) + 1 }
+  return { hypotheses: selected.map((c, idx) => ({ ...c.hypothesis, id: `wb_plan_${idx + 1}` })), candidateCount: candidates.length, perRepo }
 }
 
 function buildPlannerMetadata(input: {
@@ -679,13 +692,9 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
   const finish = (res: Omit<WhiteBoxPlanResult, 'elapsedMs'>): WhiteBoxPlanResult => {
     const full: WhiteBoxPlanResult = { ...res, elapsedMs: Date.now() - startedAt }
     try {
-      input.onStats?.({
-        filesPacked: full.filesPacked, sourceChars: full.sourceChars, hypothesesCount: full.hypothesesCount, elapsedMs: full.elapsedMs,
-        chunksTotal: full.chunksTotal, chunksSucceeded: full.chunksSucceeded, parseFailures: full.parseFailures, chunkResults: full.chunkResults,
-        ...(full.reposDetected !== undefined ? { reposDetected: full.reposDetected, reposPacked: full.reposPacked, repoOriginBindings: full.repoOriginBindings } : {}),
-        ...(full.walkTruncated !== undefined ? { walkTruncated: full.walkTruncated } : {}),
-        ...(full.error ? { error: full.error } : {}),
-      })
+      // Stats are every result field except the hypotheses themselves (no hand-copied field list to drift).
+      const { hypotheses: _hypotheses, ...stats } = full
+      input.onStats?.(stats)
     } catch { /* ignore */ }
     return full
   }
@@ -772,9 +781,11 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
   const error = failed.length > 0
     ? `${failed.length}/${chunks.length} chunk(s) failed: ${failed.map(c => `chunk ${c.chunkIndex} (${c.status}${c.error ? `: ${c.error}` : ''})`).join('; ')}`.slice(0, 400)
     : undefined
-  const hypotheses = normalizeAndMergeHypotheses(outcomes.flatMap(o => o.rawItems), input.allowedOrigins, serviceOriginMap, layout)
+  const hypothesisCap = resolveWhiteBoxHypothesisCap({ repoCount: multiRepo ? layout.repos.length : 1, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses })
+  const { hypotheses, candidateCount, perRepo } = normalizeAndMergeHypotheses(outcomes.flatMap(o => o.rawItems), input.allowedOrigins, serviceOriginMap, layout, hypothesisCap)
   return finish({
-    hypotheses, filesPacked, sourceChars, hypothesesCount: hypotheses.length,
+    hypotheses, filesPacked, sourceChars, hypothesesCount: hypotheses.length, hypothesisCap, candidateHypotheses: candidateCount,
+    ...(multiRepo ? { hypothesesPerRepo: perRepo, reposWithHypotheses: Object.keys(perRepo).length } : {}),
     chunksTotal: chunks.length, chunksSucceeded, parseFailures, chunkResults, ...repoStats, ...(error ? { error } : {}),
   })
 }
