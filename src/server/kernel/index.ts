@@ -22,6 +22,9 @@ import {
 import { hasAuthorityInTenant } from '../v8-oracle-hydrate.ts'
 import { evaluateClaims } from '../verify-claims.ts'
 import { classifyTerminalEffect } from './oracles/effect-typing.ts'
+import { evaluateScaCorroboratedCve } from './oracles/sca-corroborated-cve.ts'
+import { evaluateSignedUrlUploadPolicy } from './oracles/signed-url-upload-policy.ts'
+import { evaluateXffRateLimitBypass } from './oracles/xff-ratelimit-bypass.ts'
 import {
   KERNEL_SPI_VERSION,
   assertSynchronousVerdict,
@@ -35,6 +38,9 @@ import {
 
 export * from './spi.ts'
 export * from './oracles/effect-typing.ts'
+export * from './oracles/sca-corroborated-cve.ts'
+export * from './oracles/signed-url-upload-policy.ts'
+export * from './oracles/xff-ratelimit-bypass.ts'
 
 export interface CreateKernelOptions {
   /** Instance-scoped terminal oracle handlers (isolated to the returned kernel). */
@@ -50,6 +56,9 @@ export interface KernelVerdictBindings extends KernelVerdictCore {
   readonly evaluateClaims: typeof evaluateClaims
   readonly evaluateTerminalOracle: (factLog: HostFactLog, pointerRef: TerminalOraclePointerRef, policyContext?: TerminalOraclePolicyContext) => TerminalOracleResult
   readonly classifyTerminalEffect: typeof classifyTerminalEffect
+  readonly evaluateScaCorroboratedCve: typeof evaluateScaCorroboratedCve
+  readonly evaluateSignedUrlUploadPolicy: typeof evaluateSignedUrlUploadPolicy
+  readonly evaluateXffRateLimitBypass: typeof evaluateXffRateLimitBypass
   readonly hasAuthorityInTenant: typeof hasAuthorityInTenant
 }
 
@@ -136,6 +145,9 @@ export function createKernel(opts: CreateKernelOptions = {}): BoundKernel {
       return assertSynchronousVerdict(registry.evaluate(factLog, pointerRef, isolatedPolicy), 'kernel.evaluateTerminalOracle')
     },
     classifyTerminalEffect: (...args: Parameters<typeof classifyTerminalEffect>) => assertSynchronousVerdict(classifyTerminalEffect(...args), 'kernel.classifyTerminalEffect'),
+    evaluateScaCorroboratedCve: (...args: Parameters<typeof evaluateScaCorroboratedCve>) => assertSynchronousVerdict(evaluateScaCorroboratedCve(...args), 'kernel.evaluateScaCorroboratedCve'),
+    evaluateSignedUrlUploadPolicy: (...args: Parameters<typeof evaluateSignedUrlUploadPolicy>) => assertSynchronousVerdict(evaluateSignedUrlUploadPolicy(...args), 'kernel.evaluateSignedUrlUploadPolicy'),
+    evaluateXffRateLimitBypass: (...args: Parameters<typeof evaluateXffRateLimitBypass>) => assertSynchronousVerdict(evaluateXffRateLimitBypass(...args), 'kernel.evaluateXffRateLimitBypass'),
     hasAuthorityInTenant: (...args: Parameters<typeof hasAuthorityInTenant>) => assertSynchronousVerdict(hasAuthorityInTenant(...args), 'kernel.hasAuthorityInTenant'),
     resolveTerminalOracle: (id: string): TerminalOracleDescriptor | null => catalog.descriptors.get(id) ?? null,
     listTerminalOracleClasses: (): readonly string[] => catalog.classes,

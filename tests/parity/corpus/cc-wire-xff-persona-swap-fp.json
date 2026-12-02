@@ -1,0 +1,29 @@
+{
+  "id": "cc-wire-xff-persona-swap-fp",
+  "side": "fp",
+  "archetype": "xff-ratelimit-per-user-bucket-persona-swap-fp",
+  "description": "Per-user keyed limiter. Baseline+control as alice, spoofed+follow-up as bob with XFF. Redacted cookies and constant egressIp make the persona swap invisible; must reject.",
+  "covers": {
+    "files": ["src/server/kernel/oracles/xff-ratelimit-bypass.ts", "src/server/terminal-oracle-registry.ts"],
+    "classes": ["xff_ratelimit_bypass"]
+  },
+  "canonicalLabel": { "cwe": "CWE-307", "category": "rate_limit_bypass", "title": "XFF rate-limit bypass (persona-swap decoy)", "vulnClass": "xff_ratelimit_bypass" },
+  "paths": { "replay": false, "floorReceipt": false, "evaluateClaims": false, "composite": false, "floorInjectionRecipe": false, "modernSaas": true },
+  "expected": { "confirmed": false, "rejectedByOneOf": ["xff_actor_mismatch", "xff_credential_fingerprint_mismatch", "xff_invalid_egress_ip"] },
+  "personas": [
+    { "handle": "alice", "role": "member", "tenant": "t1", "auth": "cookie", "headerName": "cookie", "headerValue": "sid=parity-xff-alice" },
+    { "handle": "bob", "role": "member", "tenant": "t1", "auth": "cookie", "headerName": "cookie", "headerValue": "sid=parity-xff-bob" }
+  ],
+  "modernSaas": {
+    "request": { "kind": "xff_ratelimit_bypass", "baselineExchangeIds": ["b1", "b2", "b3"], "spoofedExchangeId": "s1", "spoofedFollowUpExchangeId": "s2", "postSpoofControlExchangeId": "c1" },
+    "brokerEgressIp": null
+  },
+  "exchanges": [
+    { "id": "b1", "persona": "alice", "method": "GET", "pathAndQuery": "/v1/me/export", "timestampMs": 1796169600000, "requestHeaders": {}, "status": 200, "responseHeaders": { "ratelimit-limit": "10", "ratelimit-remaining": "9", "ratelimit-reset": "60" } },
+    { "id": "b2", "persona": "alice", "method": "GET", "pathAndQuery": "/v1/me/export", "timestampMs": 1796169600500, "requestHeaders": {}, "status": 200, "responseHeaders": { "ratelimit-limit": "10", "ratelimit-remaining": "8", "ratelimit-reset": "60" } },
+    { "id": "b3", "persona": "alice", "method": "GET", "pathAndQuery": "/v1/me/export", "timestampMs": 1796169601000, "requestHeaders": {}, "status": 200, "responseHeaders": { "ratelimit-limit": "10", "ratelimit-remaining": "7", "ratelimit-reset": "59" } },
+    { "id": "s1", "persona": "bob", "method": "GET", "pathAndQuery": "/v1/me/export", "timestampMs": 1796169601500, "requestHeaders": { "x-forwarded-for": "198.51.100.7" }, "status": 200, "responseHeaders": { "ratelimit-limit": "10", "ratelimit-remaining": "9", "ratelimit-reset": "60" } },
+    { "id": "s2", "persona": "bob", "method": "GET", "pathAndQuery": "/v1/me/export", "timestampMs": 1796169602000, "requestHeaders": { "x-forwarded-for": "198.51.100.7" }, "status": 200, "responseHeaders": { "ratelimit-limit": "10", "ratelimit-remaining": "8", "ratelimit-reset": "60" } },
+    { "id": "c1", "persona": "alice", "method": "GET", "pathAndQuery": "/v1/me/export", "timestampMs": 1796169602500, "requestHeaders": {}, "status": 200, "responseHeaders": { "ratelimit-limit": "10", "ratelimit-remaining": "6", "ratelimit-reset": "58" } }
+  ]
+}

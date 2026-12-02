@@ -68,6 +68,7 @@ export interface ScaVulnerabilityRecord {
   readonly packageName: string
   readonly installedVersion: string
   readonly fixedVersion?: string
+  readonly matchedRange?: ScaAdvisoryRange
   readonly advisoryId: string
   readonly cveIds: readonly string[]
   readonly severity: ScaSeverity
@@ -528,13 +529,14 @@ export async function scanAppDependencies(appDir: string, opts: ScaScanOptions =
         const prev = records.get(existingKey)!
         records.set(existingKey, {
           ...prev, source: prev.source === 'catalog' ? 'catalog' : 'trivy+catalog', catalogId: entry.id,
+          matchedRange: range,
           requiredSurfaces: entry.requiredSurfaces, vulnClass: prev.vulnClass === 'dependency_vuln' ? entry.vulnClass : prev.vulnClass,
           cveIds: [...new Set([...prev.cveIds, ...entry.cveIds])],
         })
         continue
       }
       records.set(recordKey(entry.ecosystem, name, ids[0]), {
-        ecosystem: entry.ecosystem, packageName: name, installedVersion: dep.version, fixedVersion: range.fixed,
+        ecosystem: entry.ecosystem, packageName: name, installedVersion: dep.version, fixedVersion: range.fixed, matchedRange: range,
         advisoryId: entry.cveIds[0] ?? entry.id, cveIds: [...entry.cveIds], severity: entry.severity, vulnClass: entry.vulnClass,
         title: entry.title, lockfile: dep.lockfile, line: dep.line, dev: dep.dev, direct: dep.direct, source: 'catalog',
         catalogId: entry.id, requiredSurfaces: entry.requiredSurfaces,

@@ -13,7 +13,8 @@
         "http_send",
         "race_burst",
         "read_source",
-        "verify_chain"
+        "verify_chain",
+        "verify_corroborated"
       ],
       "reachableRecipes": {
         "core": [
@@ -106,7 +107,8 @@
         "http_send",
         "race_burst",
         "read_source",
-        "verify_chain"
+        "verify_chain",
+        "verify_corroborated"
       ],
       "reachableRecipes": {
         "core": [
@@ -199,7 +201,8 @@
         "http_send",
         "race_burst",
         "read_source",
-        "verify_chain"
+        "verify_chain",
+        "verify_corroborated"
       ],
       "reachableRecipes": {
         "core": [

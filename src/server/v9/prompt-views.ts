@@ -173,6 +173,16 @@ function hasServerActionHint(h: DossierHypothesis): boolean {
   return Boolean(h.routeOrAction?.toLowerCase().includes('next-action') || h.pathTemplate?.startsWith('action:'))
 }
 
+function hasCorroboratedModernSaasLead(h: DossierHypothesis): 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass' | null {
+  if (h.evidenceSource === 'sca_config') return 'sca_corroborated_cve'
+  const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
+  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
+  const anomaly = typeof h.anomalyKind === 'string' ? h.anomalyKind.toLowerCase() : ''
+  if (sink.includes('signed_url') || sink.includes('presign') || anomaly.includes('signed_url')) return 'signed_url_upload_policy'
+  if (sink.includes('rate_limit') || auth.includes('forwarded_for') || anomaly.includes('forwarded_for') || anomaly.includes('rate_limit')) return 'xff_ratelimit_bypass'
+  return null
+}
+
 function renderCodeAuditHypothesisLines(
   hypotheses: readonly CodeAuditHypothesis[],
   liveOrigins: readonly string[] = [],
@@ -218,6 +228,14 @@ function renderCodeAuditHypothesisLines(
     }
     if (isHeaderPresenceOrGatewayHypothesis(h)) {
       lines.push(`  header_probe: Header-presence-only / missing-gateway route — run anon differential: (1) control principalId="anon" with NO Authorization header (expect 401/403), then (2) variant principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (the ONLY synthetic Authorization sentinel allowed on anon; never send on persona arms).`)
+    }
+    const corrKind = hasCorroboratedModernSaasLead(h)
+    if (corrKind === 'sca_corroborated_cve') {
+      lines.push('  corroborate: Probe the live route AND a true sibling non-existent path (same parent segments, differing only in final segment), then call verify_corroborated({"kind":"sca_corroborated_cve","advisoryId":"...","packageName":"...","liveExchangeId":"...","negativeControlExchangeId":"..."}).')
+    } else if (corrKind === 'signed_url_upload_policy') {
+      lines.push('  corroborate: Mint a live upload URL via http_send as anon/unprivileged, then call verify_corroborated({"kind":"signed_url_upload_policy","handlerFile":"...","handlerSymbol":"...","liveExchangeId":"..."}).')
+    } else if (corrKind === 'xff_ratelimit_bypass') {
+      lines.push('  corroborate: Send >=3 baseline probes (no XFF), 2 probes with the same spoofed X-Forwarded-For IP, and 1 post-spoof control (no XFF) on the exact same route, then call verify_corroborated({"kind":"xff_ratelimit_bypass","baselineExchangeIds":[...],"spoofedExchangeId":"...","spoofedFollowUpExchangeId":"...","postSpoofControlExchangeId":"..."}).')
     }
   }
   return lines

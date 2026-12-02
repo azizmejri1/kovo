@@ -18,6 +18,9 @@
     "src/server/kernel/invariants/index.ts",
     "src/server/kernel/invariants/state-witness.ts",
     "src/server/kernel/oracles/effect-typing.ts",
+    "src/server/kernel/oracles/sca-corroborated-cve.ts",
+    "src/server/kernel/oracles/signed-url-upload-policy.ts",
+    "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
     "src/server/kernel/receipts/composite-host.ts",
     "src/server/kernel/receipts/composite-script.ts",
     "src/server/kernel/receipts/script-replay.ts",
@@ -167,6 +170,9 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/kernel/oracles/effect-typing.ts::re-export",
+        "src/server/kernel/oracles/sca-corroborated-cve.ts::re-export",
+        "src/server/kernel/oracles/signed-url-upload-policy.ts::re-export",
+        "src/server/kernel/oracles/xff-ratelimit-bypass.ts::re-export",
         "src/server/kernel/spi.ts::re-export"
       ]
     },
@@ -231,6 +237,36 @@
         "src/server/proof-receipt.ts::verifyReceipt",
         "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
         "src/server/verify-claims.ts::evaluateClaims"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/sca-corroborated-cve.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/signed-url-upload-policy.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/oracles/xff-ratelimit-bypass.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
     },
     {
@@ -327,6 +363,7 @@
       ],
       "matchedExports": [],
       "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
         "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
       ]
     },
@@ -504,6 +541,7 @@
       "reachableFrom": [
         "src/server/oracle-invariants.ts::assessMfaBypass",
         "src/server/proof-receipt.ts::verifyReceipt",
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle",
         "src/server/verify-claims.ts::evaluateClaims",
         "src/server/verify-prove-handlers.ts::handleProveRace",
         "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"

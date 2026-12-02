@@ -261,6 +261,8 @@ export interface BrokerExchangeResult {
    * H-14: True wire credential provenance (header/cookie names & auth sources, never secret values).
    */
   wireCredentialProvenance?: WireCredentialProvenance
+  credentialFingerprint?: string
+  egressIp?: string | null
   /**
    * Redacted structural evidence that secret-shaped values were present in the raw response body
    * or headers before scrubbing. Fingerprints only (no raw values); see `SecretMatch` in
@@ -419,6 +421,7 @@ export type RawHttpResponse = {
   bodyBytes?: number
   bodyTruncated?: boolean
   tls?: TlsMetadata
+  egressIp?: string | null
 }
 
 export type PublicAddress = { address: string; family: number }
@@ -1896,6 +1899,12 @@ function extractCandidateEphemeralTokens(
   }
 
   return [...candidates]
+}
+
+const WIRE_CRED_FP_KEYS = ['authorization', 'cookie', 'proxy-authorization', 'x-api-key', 'x-auth-token', 'x-session-id', 'x-session-token', 'x-csrf-token', 'x-xsrf-token']
+const computeWireCredentialFingerprint = (headers: Record<string, string>, persona: string | null, prov: WireCredentialProvenance): string => {
+  const norm = normalizeHeaders(headers)
+  return createHash('sha256').update(JSON.stringify({ persona: persona ?? 'anon', auth: prov.authenticated, sources: prov.sources, headers: WIRE_CRED_FP_KEYS.filter(k => k in norm).map(k => [k, norm[k]]) })).digest('hex')
 }
 
 function buildWireCredentialProvenance(input: {
@@ -5255,7 +5264,7 @@ export class RequestBroker implements BrokerPort {
           setCookies: parseSetCookies(response.headers), bodyPreview: safeBody.slice(0, bodyPreviewLimit),
           body: safeBody, bodySha256, bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
           bodyTruncated: Boolean(response.bodyTruncated), durationMs: Date.now() - started,
-          wireCredentialProvenance, secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
+          wireCredentialProvenance, credentialFingerprint: computeWireCredentialFingerprint(outboundHeaders, personaHandle ?? null, wireCredentialProvenance), ...(response.egressIp ? { egressIp: response.egressIp } : {}), secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
         }
       },
     }
@@ -5695,7 +5704,7 @@ export class RequestBroker implements BrokerPort {
           setCookies: parseSetCookies(response.headers), bodyPreview: safeBody.slice(0, bodyPreviewLimit),
           body: safeBody, bodySha256, bodyBytes: response.bodyBytes ?? Buffer.byteLength(rawBody),
           bodyTruncated: Boolean(response.bodyTruncated), durationMs: Date.now() - started,
-          wireCredentialProvenance, secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
+          wireCredentialProvenance, credentialFingerprint: computeWireCredentialFingerprint(outboundHeaders, personaHandle ?? null, wireCredentialProvenance), ...(response.egressIp ? { egressIp: response.egressIp } : {}), secretMatches, ...(response.tls ? { tls: response.tls } : {}), observation: obs,
         }
       },
     }

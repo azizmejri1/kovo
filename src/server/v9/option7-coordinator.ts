@@ -51,6 +51,7 @@ export type InvestigatorAction =
   | ({ readonly tool: 'race_burst'; readonly callId?: string } & RaceBurstArgs)
   | { readonly tool: 'fork_branch'; readonly callId?: string; readonly reason: string; readonly directive?: string }
   | { readonly tool: 'verify_chain'; readonly callId?: string; readonly terminalExchangeId?: string; readonly invariant?: string; readonly hypothesis?: string }
+  | { readonly tool: 'verify_corroborated'; readonly callId?: string; readonly kind: 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'; readonly advisoryId?: string; readonly packageName?: string; readonly expectedRoutePattern?: string; readonly handlerFile?: string; readonly handlerSymbol?: string; readonly liveExchangeId?: string; readonly negativeControlExchangeId?: string; readonly baselineExchangeIds?: readonly string[]; readonly spoofedExchangeId?: string; readonly spoofedFollowUpExchangeId?: string; readonly postSpoofControlExchangeId?: string }
   | { readonly tool: 'read_source'; readonly callId?: string; readonly path: string; readonly startLine?: number; readonly endLine?: number }
   | { readonly tool: 'grep_source'; readonly callId?: string; readonly query: string; readonly pathPrefix?: string; readonly maxMatches?: number }
   | { readonly tool: 'complete'; readonly callId?: string; readonly summary?: string }
@@ -85,7 +86,7 @@ export interface Option7BrowserLaunch { readonly allowedOrigins: readonly string
 
 export interface Option7EngineDeps {
   readonly runId: string; readonly routes: readonly GridRoute[]; readonly principals: readonly GridPrincipal[]
-  readonly transport: Option7HttpTransport; readonly verifier: Option7Verifier; readonly allowedOrigins?: readonly string[]
+  readonly transport: Option7HttpTransport; readonly verifier: Option7Verifier; readonly corroboratedVerifier?: import('./corroborated-verify.ts').Option7CorroboratedVerifier | null; readonly allowedOrigins?: readonly string[]
   readonly turnDriver?: Option7TurnDriver | null; readonly modelEndpoint?: string | null; readonly modelName?: string
   readonly modelTransport?: Option7HttpTransport | null; readonly modelProviderIds?: readonly string[]
   readonly repoDir?: string | null; readonly browser?: Option7BrowserLaunch | null
@@ -133,7 +134,7 @@ export interface Option7RunResult {
   readonly wave2?: Option7Wave2Stats
 }
 
-const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'complete']
+const BASE_TOOL_NAMES: readonly string[] = ['http_send', 'hmac_sign', 'race_burst', 'fork_branch', 'verify_chain', 'verify_corroborated', 'complete']
 const WHITEBOX_TOOL_NAMES: readonly string[] = [...BASE_TOOL_NAMES, 'read_source', 'grep_source']
 const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYTES = 16 * 1024, DELTA_COMPACT_THRESHOLD = 16, MAX_SOURCE_CALLS_PER_ASSET = 8
 /** Combined read_source + grep_source cap per asset when white-box hypotheses / pre-inlined slices already ride on Turn 1. */
@@ -185,7 +186,7 @@ class Option7Engine implements Option7ToolContext {
   private liveRoutes: readonly GridRoute[] = []; private startedAtMs = 0; private turnCeiling = Number.POSITIVE_INFINITY; private policyOnlyTurns = 0
   private wave2: { rounds: number; slices: number; turns: number; turnCap: number | null; skippedReason?: string } = { rounds: 0, slices: 0, turns: 0, turnCap: null }
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
-  private readonly verifiedExchangeIds = new Set<string>()
+  private readonly verifiedExchangeIds = new Set<string>(); private readonly hostExchangeIds = new Map<string, string>()
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0
@@ -688,24 +689,22 @@ class Option7Engine implements Option7ToolContext {
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
-    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string
   }): string {
     const exchangeId = `ex_${++this.exchangeSeq}`
+    if (input.hostExchangeId) this.hostExchangeIds.set(exchangeId, input.hostExchangeId)
     this.exchanges.push({
-      exchangeId, seq: this.exchangeSeq, timestamp: this.now(), origin: input.origin, method: input.method.toUpperCase(),
-      path: input.path, status: input.status,
-      ...(input.query !== undefined ? { query: { ...input.query } } : {}),
-      ...(input.headers !== undefined ? { headers: { ...input.headers } } : {}),
-      ...(input.body !== undefined ? { body: input.body.slice(0, MAX_TRACE_BYTES) } : {}),
-      ...(input.principalId !== undefined ? { personaId: input.principalId } : {}),
+      exchangeId, seq: this.exchangeSeq, timestamp: this.now(), origin: input.origin, method: input.method.toUpperCase(), path: input.path, status: input.status,
+      ...(input.query !== undefined ? { query: { ...input.query } } : {}), ...(input.headers !== undefined ? { headers: { ...input.headers } } : {}),
+      ...(input.body !== undefined ? { body: input.body.slice(0, MAX_TRACE_BYTES) } : {}), ...(input.principalId !== undefined ? { personaId: input.principalId } : {}),
       ...(input.consumedCapabilities && input.consumedCapabilities.length > 0 ? { consumedCapabilities: [...input.consumedCapabilities] } : {}),
       ...(input.mintedCapabilities && input.mintedCapabilities.length > 0 ? { mintedCapabilities: [...input.mintedCapabilities] } : {}),
       ...(input.derivedCryptoBindings && input.derivedCryptoBindings.length > 0 ? { derivedCryptoBindings: [...input.derivedCryptoBindings] } : {}),
-      ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}),
-      ...(input.isRaceBurst === true ? { isRaceBurst: true } : {}),
+      ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}), ...(input.isRaceBurst === true ? { isRaceBurst: true } : {}),
     })
     return exchangeId
   }
+  resolveHostExchangeId(exchangeId: string): string { return this.hostExchangeIds.get(exchangeId) ?? exchangeId }
 
   detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[] {
     if (response.status < 200 || response.status >= 600) return []

@@ -12,15 +12,28 @@
  * `free-text title`) and pins all closed per-path fail-open seams.
  */
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { readdirSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { newRun, type HttpMethod } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { RequestBroker, type BrokerExchangeResult, type Grant } from '../src/server/boundary/transport/broker.ts'
+import { Store } from '../src/server/store.ts'
+import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
+import {
+  captureV9ExchangeCustody,
+  createV9CorroboratedVerifier,
+  type CorroboratedVerifyRequest,
+  type HostExchangeCustodyMeta,
+} from '../src/server/v9/corroborated-verify.ts'
+import { createV9CoverageLedger } from '../src/server/v9/live-seam-helpers.ts'
+import type { ScaCorrelationResult } from '../src/server/v9/sca-config-correlator.ts'
 import {
   deriveSignedTerminalOrigin,
   signHostRecord,
@@ -103,6 +116,7 @@ interface ParityExchange {
   booleanPairRound?: number
   raceBatchId?: string
   durationMs?: number
+  timestampMs?: number
   startedAtOffsetMs?: number
   endedAtOffsetMs?: number
   actorRoleLabel?: string
@@ -144,7 +158,7 @@ interface ParityCase {
   archetype: string
   description: string
   canonicalLabel: ParityLabel
-  freeTextLabel: { title: string; impact?: string }
+  freeTextLabel?: { title: string; impact?: string }
   paths: {
     replay: boolean
     floorReceipt: boolean
@@ -155,8 +169,17 @@ interface ParityCase {
     retest?: boolean
     /** `buildAgentScriptReceipt` -> production single-hop envelope (`evaluateSingleHopProductionEnvelope`). */
     agentScriptReceipt?: boolean
+    /** Modern-SaaS corroborated kernel path (`RequestBroker` + `captureV9ExchangeCustody` + `createV9CorroboratedVerifier` + `TerminalOracleRegistry`). */
+    modernSaas?: boolean
   }
-  expected: { confirmed: boolean }
+  expected: { confirmed: boolean; rejectedByOneOf?: string[] }
+  modernSaas?: {
+    request: CorroboratedVerifyRequest
+    brokerEgressIp?: string | null
+    nowMs?: number
+    precomputedScaResults?: ScaCorrelationResult[]
+    repoFiles?: Record<string, string>
+  }
   /** Substring the agentScriptReceipt rejection reason must contain (pins the specific soundness gate). */
   agentScriptExpectedReason?: string
   /** Host-recorded REJECTED CompositeProofReceipt written to the TranscriptStore (the worker omits its claim). */
@@ -511,8 +534,8 @@ function permuteLabel(c: ParityCase, perm: PermutationKind): ParityLabel {
       }
     }
     case 'free_text': {
-      const title = c.freeTextLabel.title
-      const impact = c.freeTextLabel.impact ?? title
+      const title = c.freeTextLabel?.title ?? c.canonicalLabel.title ?? c.id
+      const impact = c.freeTextLabel?.impact ?? title
       return {
         title,
         impact,
@@ -1031,6 +1054,10 @@ test('parity corpus: covers both TP and FP sides including anon-control authz an
   for (const c of corpus) {
     if (c.side === 'retest') {
       assert.equal(c.paths.retest, true, `retest case ${c.id} must enable retest (3 engines: floor + declarative + agent-script)`)
+      continue
+    }
+    if (c.paths.modernSaas) {
+      assert.ok(c.modernSaas, `modernSaas case ${c.id} must supply modernSaas payload (exercised via RequestBroker + captureV9ExchangeCustody + createV9CorroboratedVerifier + TerminalOracleRegistry)`)
       continue
     }
     const activeCount = [
@@ -2261,4 +2288,157 @@ test('R2-04 retest parity [floor + declarative + agent-script]: drifted session,
     assert.equal(agentHealth.healthy, rt.expectedVerdict === 'fixed')
   }
 })
+
+// ============================================================================
+// 8. Modern-SaaS Corroborated Kernel Wiring Parity (`paths.modernSaas`)
+// ============================================================================
+
+test('path parity [modernSaas]: real RequestBroker + captureV9ExchangeCustody + createV9CorroboratedVerifier + TerminalOracleRegistry', async () => {
+  const cases = loadCorpus().filter(c => c.paths.modernSaas)
+  assert.ok(cases.length >= 3, `expected >= 3 modernSaas parity cases, found ${cases.length}`)
+  const ids = new Set(cases.map(c => c.id))
+  assert.ok(ids.has('cc-wire-xff-persona-swap-fp'), 'missing R3-05 Opus bypass case cc-wire-xff-persona-swap-fp')
+
+  const runModernSaasCase = async (c: ParityCase, egressIpOverride?: string | null) => {
+    const ms = c.modernSaas!
+    const workDir = mkdtempSync(join(tmpdir(), `kovo-parity-ms-${c.id}-`))
+    const dataDir = join(workDir, 'data')
+    const repoDir = ms.repoFiles ? join(workDir, 'repo') : null
+    if (repoDir && ms.repoFiles) {
+      for (const [rel, content] of Object.entries(ms.repoFiles)) {
+        const abs = join(repoDir, rel)
+        mkdirSync(dirname(abs), { recursive: true })
+        writeFileSync(abs, content, 'utf8')
+      }
+    }
+    const store = new Store(dataDir)
+    const origin = 'http://parity-modern-saas.test:8080'
+    try {
+      const project = store.createProject({ requestId: randomUUID(), name: `parity-${c.id}`, seeds: [origin], environment: 'local-lab' })
+      const created = store.createRun(newRun.parse({ requestId: randomUUID(), projectId: project.id, goal: c.description, capabilityTier: 2 }))
+      const run = store.run(created.id)
+      const assignment = store.makeWorker(run, 'investigation', run.candidates[0], `parity-${c.id}`, 'test')
+      const coverage = createV9CoverageLedger(
+        { storage: store, recordCoverage: undefined } as unknown as Parameters<typeof createV9CoverageLedger>[0],
+        run, assignment.id,
+      )
+      const personaMap = new Map<string, ResolvedPersona>()
+      for (const p of c.personas) {
+        const authKind = p.auth === 'bearer' ? 'bearer' : p.auth === 'cookie' ? 'cookie' : 'header'
+        personaMap.set(p.handle, {
+          id: `parity-p-${p.handle}`, handle: p.handle, roleLabel: p.roleLabel ?? p.role,
+          originAllowlist: [origin], authKind, headerName: authKind === 'header' ? p.headerName : null,
+          secret: p.headerValue, canaryMarkers: [],
+        })
+      }
+
+      let cursor = 0
+      const effectiveEgressIp = egressIpOverride !== undefined ? egressIpOverride : (ms.brokerEgressIp ?? null)
+      const broker = new RequestBroker({
+        resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+        storage: store,
+        transport: async () => {
+          const ex = c.exchanges[cursor++]!
+          return {
+            status: ex.status,
+            headers: { ...(ex.mediaType ? { 'content-type': ex.mediaType } : {}), ...(ex.responseHeaders ?? {}) },
+            body: ex.body ?? '',
+            bodyBytes: Buffer.byteLength(ex.body ?? ''),
+            bodyTruncated: false,
+            ...(effectiveEgressIp ? { egressIp: effectiveEgressIp } : {}),
+          }
+        },
+      })
+      const grant: Grant = {
+        origin, tier: 2, maxRpsPerOrigin: 100, allowLocalLab: true,
+        canRead: o => o === origin, audit: () => {}, storage: store, personas: personaMap,
+      }
+
+      const recordedExchanges: RecordedRequestExchange[] = []
+      const exchangeMeta = new Map<string, HostExchangeCustodyMeta>()
+      const idMap = new Map<string, string>()
+
+      for (const ex of c.exchanges) {
+        const usePersona = Boolean(ex.persona && personaMap.has(ex.persona))
+        let rawBody = ex.body ?? ''
+        let rawHeaders: Record<string, string> = { ...(ex.responseHeaders ?? {}) }
+        const res = await broker.executeHttp(
+          {
+            origin, method: ex.method as HttpMethod, pathAndQuery: ex.pathAndQuery,
+            headers: { ...(ex.requestHeaders ?? {}) },
+            ...(usePersona && ex.persona ? { persona: ex.persona } : {}),
+            runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision, secrets: [],
+            onRawResponse: raw => { rawBody = raw.body; rawHeaders = raw.headers },
+          },
+          grant,
+          AbortSignal.timeout(10_000),
+        )
+        const saved = store.recordExchange({
+          runId: run.id, assignmentId: assignment.id, scopeRevision: run.scopeRevision,
+          origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins,
+          method: res.method, pathAndQuery: res.pathAndQuery, personaHandle: res.personaHandle ?? ex.persona ?? null,
+          status: res.status, mediaType: res.mediaType, reqHeaders: res.reqHeaders, respHeaders: res.respHeaders,
+          body: res.body, durationMs: res.durationMs, secrets: [],
+        })
+        let respJson: unknown
+        if (rawBody.trim().startsWith('{')) { try { respJson = JSON.parse(rawBody) } catch { /* ignore */ } }
+        const { recorded, meta } = captureV9ExchangeCustody({
+          exchangeId: saved.id, usePersona, principalId: ex.persona ?? null, principalTier: usePersona ? 'low' : null,
+          responseBody: rawBody, responseJson: respJson, responseHeaders: rawHeaders,
+          timestampMs: ex.timestampMs ?? 1_796_169_600_000, brokerResult: res,
+        })
+        recordedExchanges.push(recorded)
+        exchangeMeta.set(saved.id, meta)
+        idMap.set(ex.id, saved.id)
+      }
+
+      const mapId = (id: string): string => idMap.get(id) ?? id
+      const req: CorroboratedVerifyRequest = ms.request.kind === 'xff_ratelimit_bypass'
+        ? {
+            kind: 'xff_ratelimit_bypass',
+            baselineExchangeIds: ms.request.baselineExchangeIds.map(mapId),
+            spoofedExchangeId: mapId(ms.request.spoofedExchangeId),
+            spoofedFollowUpExchangeId: mapId(ms.request.spoofedFollowUpExchangeId),
+            postSpoofControlExchangeId: mapId(ms.request.postSpoofControlExchangeId),
+          }
+        : ms.request.kind === 'sca_corroborated_cve'
+          ? {
+              ...ms.request,
+              liveExchangeId: mapId(ms.request.liveExchangeId),
+              negativeControlExchangeId: mapId(ms.request.negativeControlExchangeId),
+            }
+          : { ...ms.request, liveExchangeId: mapId(ms.request.liveExchangeId) }
+
+      const verifier = createV9CorroboratedVerifier({
+        storage: store, run, assignment, secrets: [], coverage, inScopeOrigins: [origin],
+        recordedExchanges, exchangeMeta, repoDir,
+        ...(ms.precomputedScaResults ? { precomputedScaResults: ms.precomputedScaResults } : {}),
+        ...(ms.nowMs !== undefined ? { now: () => ms.nowMs! } : {}),
+      })
+      return await verifier(req)
+    } finally {
+      store.close()
+      rmSync(workDir, { recursive: true, force: true })
+    }
+  }
+
+  for (const c of cases) {
+    const verdict = await runModernSaasCase(c)
+    assert.equal(verdict.verified, c.expected.confirmed, `modernSaas parity mismatch on ${c.id}: ${verdict.reason}`)
+    if (c.expected.rejectedByOneOf && !c.expected.confirmed) {
+      assert.ok(
+        verdict.rejectedBy !== null && c.expected.rejectedByOneOf.includes(verdict.rejectedBy),
+        `modernSaas ${c.id}: expected rejectedBy in [${c.expected.rejectedByOneOf.join(', ')}], got ${String(verdict.rejectedBy)} (${verdict.reason})`,
+      )
+    }
+    // For cc-wire-xff-persona-swap-fp, prove BOTH H1 (null egressIp -> xff_invalid_egress_ip) AND C1 (valid egressIp -> xff_actor_mismatch) independently!
+    if (c.id === 'cc-wire-xff-persona-swap-fp') {
+      assert.equal(verdict.rejectedBy, 'xff_invalid_egress_ip')
+      const withValidEgress = await runModernSaasCase(c, '203.0.113.10')
+      assert.equal(withValidEgress.verified, false)
+      assert.equal(withValidEgress.rejectedBy, 'xff_actor_mismatch')
+    }
+  }
+})
+
 

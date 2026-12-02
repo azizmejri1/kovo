@@ -18,6 +18,7 @@ import type { NamedSecret } from '../redact.ts'
 import { computeV9DeadlineMs } from './live-adapters.ts'
 import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { runOption7V9Engine } from './option7-coordinator.ts'
+import { createV9CorroboratedVerifier, type CorroboratedVerifyRequest, type HostExchangeCustodyMeta, type Option7CorroboratedResult, type Option7CorroboratedVerifier } from './corroborated-verify.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
 import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from './probing-helpers.ts'
@@ -35,6 +36,8 @@ export type {
   Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 }
+export { createV9CorroboratedVerifier }
+export type { CorroboratedVerifyRequest, HostExchangeCustodyMeta, Option7CorroboratedResult, Option7CorroboratedVerifier }
 export { createV9DurableTranscriptWriter }
 export type { Option7AssistantOutput, Option7TurnEntry, Option7TurnRecord, V9DurableTranscriptWriter, V9DurableTranscriptWriterOptions } from './live-transcript-writer.ts'
 export { triageCrownJewelAssets } from './asset-triage.ts'
@@ -78,6 +81,7 @@ export interface V9Option7ExecutionSeam {
   /** Broker-mediated synchronized race seam (absent: race_burst fans out through `v9Transport`, never raw sockets). */
   readonly v9RaceTransport?: Option7RaceTransport | null
   readonly v9Verifier?: Option7Verifier | null
+  readonly v9CorroboratedVerifier?: Option7CorroboratedVerifier | null
   readonly v9RepoDir?: string | null
   /** Optional white-box code-audit pre-pass executed before Crown-Jewel Asset triage (capped <= 120s). */
   readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
@@ -441,6 +445,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         transport: seam.v9Transport!,
         ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
         verifier: seam.v9Verifier!,
+        ...(seam.v9CorroboratedVerifier ? { corroboratedVerifier: seam.v9CorroboratedVerifier } : {}),
         turnDriver: seam.v9TurnDriver!,
         ...(repoDir !== null ? { repoDir } : {}),
         ...(seam.signal !== undefined ? { signal: seam.signal } : {}),

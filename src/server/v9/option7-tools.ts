@@ -26,6 +26,7 @@ import type { ResourceIsolationLedger } from './resource-isolation.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { buildDuplicateKeyJsonBody } from './tcp-race-barrier.ts'
 import { executeGrepSource, executeReadSource } from './source-tools.ts'
+import { executeVerifyCorroborated } from './corroborated-verify.ts'
 import {
   buildAsyncNextStepHint, buildMintedCapabilitySummaries, buildVerifyHint, coerceStringRecord, hasControlOrSpace, isPlainRecord,
   JOB_HANDLE_KEYS, normalizeHttpOriginAndPath, sanitizeQueryRecord, SIGNED_URL_KEYS, summarizeText, type GridCapabilityTransport,
@@ -76,8 +77,9 @@ export interface Option7ToolContext {
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
-    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string
   }): string
+  resolveHostExchangeId(exchangeId: string): string
   markExchangeVerified(exchangeId: string): void
   detectMintedCapabilities(response: EngineHttpResponse, origin: string, principalId: string, exchangeId: string): string[]
   brokerSendFn(asset: CrownJewelAsset, principalId: string | undefined, capabilityId: string): BrokerSendFn
@@ -198,6 +200,7 @@ export async function executeInvestigatorAction(
       case 'race_burst': return await executeRaceBurst(ctx, branchId, asset, action)
       case 'fork_branch': return await executeForkBranch(ctx, branchId, asset, action)
       case 'verify_chain': return await executeVerifyChain(ctx, branchId, asset, action)
+      case 'verify_corroborated': return await executeVerifyCorroborated(ctx, asset, action)
       case 'read_source':
       case 'grep_source': {
         const repoDir = typeof ctx.deps.repoDir === 'string' ? ctx.deps.repoDir.trim() : ''
@@ -511,13 +514,11 @@ async function executeHttpSend(
   const authHint = buildCap401AuthHint(ctx, origin, method, pathTemplate, lowerPrincipal, capabilityId, response.status)
   const safeResponseJson = tryParsePreviewJson(response.status, redactForPreview(response, ctx))
   const exchangeId = ctx.recordExchange({
-    origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}),
-    ...(body !== undefined ? { body } : {}), principalId,
-    ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}),
-    ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
-    ...(safeResponseJson !== undefined ? { responseJson: safeResponseJson } : {}),
+    origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}), ...(body !== undefined ? { body } : {}), principalId,
+    ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}), ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
+    ...(safeResponseJson !== undefined ? { responseJson: safeResponseJson } : {}), ...(response.exchangeId ? { hostExchangeId: response.exchangeId } : {}),
   })
-  if (method === 'GET' && response.status === 200) ctx.recordSucceededGet(origin, getDedupKey, { status: 200, exchangeId })
+  if (method === 'GET' && response.status === 200 && !Object.keys(response.headers ?? {}).some(k => k.toLowerCase().includes('ratelimit-remaining'))) ctx.recordSucceededGet(origin, getDedupKey, { status: 200, exchangeId })
   else if (MUTATING_METHODS.has(method) && response.status >= 200 && response.status < 300) ctx.invalidateOriginGets(origin)
   const usedAt = ctx.now()
   if (capabilityId !== undefined) ctx.grid.recordCapabilityUsage({ capabilityId, handle: `cap:${capabilityId}`, exchangeId, location: 'transport', usedAt })

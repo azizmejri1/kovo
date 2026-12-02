@@ -82,6 +82,16 @@ import {
   type OracleSpec,
 } from './oracle-spec.ts'
 import { assertSynchronousVerdict } from './kernel/spi.ts'
+import {
+  computeHostExchangeContentDigest,
+  evaluateScaCorroboratedCve,
+  isHostVerifiedExchangeWitness,
+  type HostVerifiedExchangeWitness,
+  type ModernSaasOracleVerdict,
+  type ScaCorroboratedCveInput,
+} from './kernel/oracles/sca-corroborated-cve.ts'
+import { evaluateSignedUrlUploadPolicy, type SignedUrlUploadPolicyInput } from './kernel/oracles/signed-url-upload-policy.ts'
+import { evaluateXffRateLimitBypass, type XffRateLimitBypassInput } from './kernel/oracles/xff-ratelimit-bypass.ts'
 
 export type SingleHopOracleRule = Exclude<ReceiptVerification['rule'], 'none'>
 
@@ -109,6 +119,21 @@ export type TerminalOraclePointerRef =
   | {
       kind: 'composite'
       receipt: CompositeProofReceipt | unknown
+    }
+  | {
+      kind: 'modern_saas'
+      oracle: 'sca_corroborated_cve'
+      input: ScaCorroboratedCveInput
+    }
+  | {
+      kind: 'modern_saas'
+      oracle: 'signed_url_upload_policy'
+      input: SignedUrlUploadPolicyInput
+    }
+  | {
+      kind: 'modern_saas'
+      oracle: 'xff_ratelimit_bypass'
+      input: XffRateLimitBypassInput
     }
 
 export interface TerminalOraclePolicyContext {
@@ -164,6 +189,7 @@ export interface TerminalOracleResult {
   readonly singleHop?: ReceiptVerification
   readonly v8Decision?: V8OracleDecision
   readonly composite?: CompositeReceiptVerification
+  readonly modernSaasVerdict?: ModernSaasOracleVerdict
   readonly evidence?: Record<string, unknown>
   /** Three-way verdict when Tier-2 ran (`needs_review` is never confirmed). */
   readonly verdict?: PolicyJudgeVerdict
@@ -954,6 +980,10 @@ export class TerminalOracleRegistry {
       }
     }
 
+    if (pointerRef.kind === 'modern_saas') {
+      return evaluateModernSaasPointerRef(factLog, pointerRef)
+    }
+
     if (pointerRef.kind === 'composite') {
       this.assertBoundCompositeEvaluator(policyContext)
       const hostTranscript = factLog.toHostSignedTranscript()
@@ -1087,6 +1117,95 @@ export class TerminalOracleRegistry {
       ...(singleHop.evidence ? { evidence: singleHop.evidence } : {}),
     }
   }
+}
+
+interface ModernSaasExchangeBinding {
+  readonly role: string
+  readonly witness: HostVerifiedExchangeWitness | unknown
+  readonly origin?: string
+  readonly method?: string
+  readonly path?: string
+  readonly status?: number | null
+  readonly actor?: string
+}
+
+function collectModernSaasExchangeBindings(
+  pointerRef: Extract<TerminalOraclePointerRef, { kind: 'modern_saas' }>,
+): ModernSaasExchangeBinding[] {
+  if (pointerRef.oracle === 'sca_corroborated_cve') {
+    const out: ModernSaasExchangeBinding[] = []
+    const ex = pointerRef.input?.exchange
+    if (ex) out.push({ role: 'exchange', witness: ex.hostWitness, origin: ex.origin, method: ex.method, path: ex.livePath, status: ex.status })
+    const ctrl = pointerRef.input?.negativeControl
+    if (ctrl) out.push({ role: 'negativeControl', witness: ctrl.hostWitness, origin: ctrl.origin, method: ctrl.method, path: ctrl.livePath, status: ctrl.status })
+    return out
+  }
+  if (pointerRef.oracle === 'signed_url_upload_policy') {
+    const ex = pointerRef.input?.exchange
+    return ex ? [{ role: 'exchange', witness: ex.hostWitness, path: ex.pathAndQuery ?? undefined, status: ex.status }] : []
+  }
+  const out: ModernSaasExchangeBinding[] = []
+  if (Array.isArray(pointerRef.input?.baseline)) {
+    pointerRef.input.baseline.forEach((ex, i) => {
+      if (ex) out.push({ role: `baseline[${i}]`, witness: ex.hostWitness, origin: ex.origin, method: ex.method, path: ex.path, status: ex.status, actor: ex.actor })
+    })
+  }
+  for (const [role, ex] of [
+    ['spoofed', pointerRef.input?.spoofed],
+    ['spoofedFollowUp', pointerRef.input?.spoofedFollowUp],
+    ['postSpoofControl', pointerRef.input?.postSpoofControl],
+  ] as const) {
+    if (ex) out.push({ role, witness: ex.hostWitness, origin: ex.origin, method: ex.method, path: ex.path, status: ex.status, actor: ex.actor })
+  }
+  return out
+}
+
+function evaluateModernSaasPointerRef(
+  factLog: HostFactLog,
+  pointerRef: Extract<TerminalOraclePointerRef, { kind: 'modern_saas' }>,
+): TerminalOracleResult {
+  const bindings = collectModernSaasExchangeBindings(pointerRef)
+  const rejectCustody = (rejectedBy: string, reason: string, evidence: Record<string, unknown>): TerminalOracleResult => {
+    const verdict: ModernSaasOracleVerdict = Object.freeze({
+      confirmed: false,
+      oracleId: pointerRef.oracle,
+      reason,
+      rejectedBy,
+      missingEvidence: Object.freeze(['host_fact_log_exchange_custody']),
+      evidence: Object.freeze({ ...evidence }),
+    })
+    return { confirmed: false, kind: 'modern_saas', familyOrRule: pointerRef.oracle, reason: verdict.reason, modernSaasVerdict: verdict, evidence: { ...verdict.evidence } }
+  }
+
+  for (const b of bindings) {
+    if (!isHostVerifiedExchangeWitness(b.witness)) continue
+    const id = b.witness.signedExchangeId
+    const fact = factLog.getExchange(id)
+    if (!fact) {
+      return rejectCustody('host_fact_log_missing_exchange', `HostFactLog custody check failed: cited exchange "${id}" (${b.role}) not present in HostFactLog.`, { role: b.role, missingExchangeId: id })
+    }
+    const expectedDigest = computeHostExchangeContentDigest(fact)
+    if (!b.witness.contentDigest || b.witness.contentDigest.toLowerCase() !== expectedDigest) {
+      return rejectCustody('host_fact_log_digest_mismatch', `HostFactLog contentDigest mismatch for exchange "${id}" (${b.role}); witness does not match recorded host exchange.`, { role: b.role, exchangeId: id })
+    }
+    if (
+      (typeof b.origin === 'string' && fact.origin.trim().toLowerCase() !== b.origin.trim().toLowerCase()) ||
+      (typeof b.method === 'string' && fact.method.trim().toUpperCase() !== b.method.trim().toUpperCase()) ||
+      (b.status !== undefined && fact.status !== b.status) ||
+      (typeof b.path === 'string' && fact.pathAndQuery.split('?')[0] !== b.path.split('?')[0]) ||
+      (typeof b.actor === 'string' && (fact.actor ?? 'anon').trim().toLowerCase() !== b.actor.trim().toLowerCase())
+    ) {
+      return rejectCustody('host_fact_log_field_mismatch', `HostFactLog field binding mismatch for exchange "${id}" (${b.role}).`, { role: b.role, exchangeId: id })
+    }
+  }
+
+  let verdict: ModernSaasOracleVerdict
+  switch (pointerRef.oracle) {
+    case 'sca_corroborated_cve': verdict = evaluateScaCorroboratedCve(pointerRef.input); break
+    case 'signed_url_upload_policy': verdict = evaluateSignedUrlUploadPolicy(pointerRef.input); break
+    case 'xff_ratelimit_bypass': verdict = evaluateXffRateLimitBypass(pointerRef.input); break
+  }
+  return { confirmed: verdict.confirmed, kind: 'modern_saas', familyOrRule: verdict.oracleId, reason: verdict.reason, modernSaasVerdict: verdict, evidence: { ...verdict.evidence } }
 }
 
 /** Shared process default: built-in handlers only, sealed so no caller can swap a verdict handler globally. */

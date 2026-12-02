@@ -155,7 +155,7 @@ export interface EgressRawHttp1Response<TTls = unknown> {
   body: string
   bodyBytes: number
   bodyTruncated: boolean
-  tls?: TTls
+  tls?: TTls; egressIp?: string | null
 }
 
 export interface EgressHttp2Init {
@@ -1273,15 +1273,14 @@ export async function egressRawHttp1<TTls = unknown>(
       const onResponse = (res: IncomingMessage) => {
         try {
           activeRes = res
-          const tls = options.extractTls && res.socket instanceof TLSSocket
-            ? options.extractTls(res.socket, hostname)
-            : undefined
+          const tls = options.extractTls && res.socket instanceof TLSSocket ? options.extractTls(res.socket, hostname) : undefined
+          const egressIp = typeof res.socket?.localAddress === 'string' ? res.socket.localAddress.replace(/^::ffff:/i, '') : null
           const parsedHeaders = parseRawHeadersNullProto(res.rawHeaders)
           if (!readBody || method === 'HEAD') {
             if (!finished) {
               finished = true
               cleanupListeners()
-              resolve({ status: res.statusCode ?? 0, headers: parsedHeaders, body: '', bodyBytes: 0, bodyTruncated: false, tls })
+              resolve({ status: res.statusCode ?? 0, headers: parsedHeaders, body: '', bodyBytes: 0, bodyTruncated: false, tls, ...(egressIp ? { egressIp } : {}) })
             }
             res.destroy()
             return
@@ -1312,7 +1311,7 @@ export async function egressRawHttp1<TTls = unknown>(
                 body: Buffer.concat(chunks).toString('utf8'),
                 bodyBytes: total,
                 bodyTruncated: truncated,
-                tls,
+                tls, ...(egressIp ? { egressIp } : {}),
               })
             } catch (err) {
               fail(err)

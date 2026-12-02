@@ -39,6 +39,7 @@ import {
   seedV9BreakerFromPriorQuarantine, settleV9SeededSteps, v9EdgeProtectedOrigins, v9PersonaOriginScope, v9Wave2RoundOf, type V9CoverageLedger, type V9CoverageRecorder, type V9PriorQuarantine,
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
+import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
 import type {
@@ -429,7 +430,8 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
 
 interface V9EgressCtx {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignmentId: string; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
-  readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker }
+  readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly exchangeMeta: Map<string, HostExchangeCustodyMeta>
+  readonly principalTiers: ReadonlyMap<string, GridPrincipal['privilegeTier']>; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker }
 
 /** Engine request -> broker request (persona injection by the broker; raw bytes only via the host-only hook). */
 function toBrokerRequest(e: V9EgressCtx, req: EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
@@ -444,7 +446,7 @@ function toBrokerRequest(e: V9EgressCtx, req: EngineHttpRequest, onRaw: (raw: Ra
 }
 
 /** Persist one broker exchange; the engine-visible response carries ONLY broker-redacted body/headers. */
-function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: boolean, res: BrokerExchangeResult, raw: RawResponseCapture | null): EngineHttpResponse {
+function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: boolean, sentHeaders: Record<string, string>, res: BrokerExchangeResult, raw: RawResponseCapture | null): EngineHttpResponse {
   const { host, run, assignmentId, secrets } = e; e.metrics.probesSent += 1
   const saved = host.storage.recordExchange({
     runId: run.id, assignmentId, scopeRevision: run.scopeRevision, origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery,
@@ -454,11 +456,14 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   // Host-only kernel trace keeps the raw capture (never model-visible); minting reads it via attachRawCapture.
   const traceBody = raw?.body ?? res.body, traceHeaders = { ...(raw?.headers ?? res.respHeaders) }
   const reqJson = hasDuplicateJsonKey(req.body) ? undefined : tryJson(req.body), respJson = tryJson(traceBody)
-  const mergedReqHeaders = Object.fromEntries([...Object.entries(res.reqHeaders), ...Object.entries(req.headers)].map(([k, v]) => [k.toLowerCase(), v]))
-  e.recordedExchanges.push({
-    exchangeId: saved.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, ...(usePersona && req.principalId ? { persona: req.principalId } : {}), requestHeaders: mergedReqHeaders,
-    ...(req.body !== undefined ? { requestBody: req.body } : {}), ...(reqJson !== undefined ? { requestJson: reqJson } : {}), status: res.status, mediaType: res.mediaType,
-    responseHeaders: traceHeaders, responseBody: traceBody, ...(respJson !== undefined ? { responseJson: respJson } : {}), timestampMs: Date.now() })
+  const principalTier = e.principalTiers.get((req.principalId ?? 'anon').trim().toLowerCase()) ?? null
+  const { recorded, meta } = captureV9ExchangeCustody({
+    exchangeId: saved.id, usePersona, principalId: req.principalId ?? null, principalTier, sentRequestHeaders: sentHeaders,
+    requestBody: req.body, requestJson: reqJson, responseBody: traceBody, responseJson: respJson,
+    responseHeaders: traceHeaders, timestampMs: Date.now(), brokerResult: res,
+  })
+  e.exchangeMeta.set(saved.id, meta)
+  e.recordedExchanges.push(recorded)
   return attachRawCapture({ status: res.status, exchangeId: saved.id, headers: res.respHeaders, bodyText: stripNamedSecrets(res.body, secrets), durationMs: res.durationMs,
     stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
 }
@@ -472,7 +477,7 @@ const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async 
   let raw: RawResponseCapture | null = null
   const { brokerReq, usePersona } = toBrokerRequest(e, req, r => { raw = r }, e.breaker.requestTimeoutMs)
   const res = await viaHostBreaker(e, req.origin, () => e.host.broker.executeHttp(brokerReq, e.grant, e.host.signal))
-  return recordV9Exchange(e, req, usePersona, res, raw)
+  return recordV9Exchange(e, req, usePersona, brokerReq.headers ?? {}, res, raw)
 }
 
 /** Synchronized burst through broker `executeRaceBurst` (kill switch, scope, tier/approval, rps, audit) + up-front request-budget charge. */
@@ -483,7 +488,7 @@ const createV9BrokerRaceTransport = (e: V9EgressCtx): Option7RaceTransport => as
   const raws: Array<RawResponseCapture | null> = Array.from({ length: req.count }, () => null)
   const built = raws.map((_, i) => toBrokerRequest(e, req, r => { raws[i] = r }, req.timeoutMs ?? e.breaker.requestTimeoutMs))
   const { results } = await viaHostBreaker(e, req.origin, () => e.host.broker.executeRaceBurst(built.map(b => b.brokerReq), e.grant, e.host.signal))
-  return results.map((res, i) => recordV9Exchange(e, req, built[i]?.usePersona ?? false, res, raws[i] ?? null))
+  return results.map((res, i) => recordV9Exchange(e, req, built[i]?.usePersona ?? false, built[i]?.brokerReq.headers ?? {}, res, raws[i] ?? null))
 }
 
 function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: boolean): WorkerBackend | null {
@@ -705,13 +710,14 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const { personas, principals, scopePolicy, secrets, disposeClones } = bootstrapV9Personas(host, run, assignment.id)
   const routes = bootstrapV9Routes(host.storage, run)
   const grant = buildV9Grant(host, run, assignment.id, personas, secrets)
-  const recordedExchanges: RecordedRequestExchange[] = []
+  const recordedExchanges: RecordedRequestExchange[] = [], exchangeMeta = new Map<string, HostExchangeCustodyMeta>()
+  const principalTiers = new Map<string, GridPrincipal['privilegeTier']>(principals.map(p => [p.id.trim().toLowerCase(), p.privilegeTier]))
   const breaker = new HostTimeoutBreaker(host.hostTimeouts)
   let priorQuarantine: readonly V9PriorQuarantine[] = []
   try { priorQuarantine = host.priorQuarantine?.(run) ?? [] } catch { /* advisory */ }
   try { seedV9BreakerFromPriorQuarantine(breaker, priorQuarantine, approvedOrigins, (msg, detail) => host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail })) } catch { /* advisory */ }
   const edgeProtectedOrigins = v9EdgeProtectedOrigins(priorQuarantine, approvedOrigins)
-  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs, breaker }
+  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, exchangeMeta, principalTiers, deadlineMs, breaker }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress)
   const baseTurnDriver = createV9TurnDriver({
     storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
@@ -726,6 +732,10 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     onQueued: ({ origins, waitedMs }) => { try { host.storage.event(run.id, 'v9.verify.origin_queued', `v9 verify_chain waited ${waitedMs}ms for an in-flight verify on ${origins.join(', ')}`, { assignmentId: assignment.id, origins: [...origins], waitedMs }) } catch { /* ignore if closed */ } },
   })
   const v9RepoDir = resolveV9RepoDir(host.storage, run.projectId)
+  const v9CorroboratedVerifier = createV9CorroboratedVerifier({
+    storage: host.storage, run, assignment, secrets, coverage, inScopeOrigins: approvedOrigins,
+    recordedExchanges, exchangeMeta, repoDir: v9RepoDir, onConfirmed: () => { metrics.confirmedPersisted += 1 },
+  })
 
   const onFact = (fact: Option7FactRecord): void => {
     try {
@@ -768,7 +778,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     } catch { /* ignore if closed */ }
   }
   return {
-    storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, v9Verifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
+    storage: host.storage, v9TurnDriver, v9Transport, v9RaceTransport, v9Verifier, v9CorroboratedVerifier, v9RepoDir, routes, allowedOrigins: approvedOrigins,
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
     deadlineMs, ...(edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins } : {}),
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),
