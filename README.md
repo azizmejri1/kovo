@@ -73,17 +73,15 @@ Runs Kovo as two unprivileged containers (`kovo` + `docker-socket-proxy`, no `--
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/kovo-sh/kovo/main/docker-compose.yml
-docker compose pull
-docker compose up
+docker compose up --pull always
 ```
 
-This pulls `ghcr.io/kovo-sh/kovo:latest`; the hardened `ghcr.io/kovo-sh/kovo-worker` image is pulled automatically on first run (`KOVO_WORKER_AUTO_PULL=1`).
+`--pull always` fetches the latest `ghcr.io/kovo-sh/kovo:latest` on every start; the hardened `ghcr.io/kovo-sh/kovo-worker` image is pulled automatically on first run (`KOVO_WORKER_AUTO_PULL=1`).
 
-To pin a specific release:
+To run a pinned release or prerelease tag, set `KOVO_VERSION`:
 
 ```sh
-KOVO_VERSION=v0.0.3 docker compose pull
-KOVO_VERSION=v0.0.3 docker compose up
+KOVO_VERSION=v0.0.5-rc.1 docker compose up
 ```
 
 Works out of the box on **macOS Docker Desktop**, **WSL2**, and **Linux** (worker scratch space uses named-volume subpaths, which require Docker Engine 26.0+).
