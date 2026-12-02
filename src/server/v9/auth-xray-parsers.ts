@@ -147,7 +147,22 @@ const SERVICE_GENERIC_DIRS: ReadonlySet<string> = new Set([
   'routes', 'handlers', 'api', 'http', 'web', 'source', 'code',
 ])
 
-function inferService(relPath: string, language: SupportedLanguage): string {
+/** Repo root a file belongs to inside a multi-repo `<owner>/<repo>` workspace (`relRoot` posix, `key` distinct). */
+export interface RepoServiceScope { readonly relRoot: string; readonly key: string }
+
+/**
+ * Service name for a file. Inside a multi-repo workspace the name is scoped to its repo (`<repo>` or
+ * `<repo>/<module>`) so identically named modules in sibling repos never merge and no repo collapses
+ * into its `<owner>` directory.
+ */
+function inferService(relPath: string, language: SupportedLanguage, scope?: RepoServiceScope): string {
+  if (scope && (relPath === scope.relRoot || relPath.startsWith(`${scope.relRoot}/`))) {
+    const inner = relPath.slice(scope.relRoot.length + 1)
+    const innerSvc = inner.length > 0 ? inferService(inner, language) : 'root'
+    const generic = innerSvc === 'root' || innerSvc.toLowerCase() === scope.key || SERVICE_GENERIC_DIRS.has(innerSvc.toLowerCase())
+      || SERVICE_GENERIC_STEMS.has(innerSvc.toLowerCase())
+    return generic ? scope.key : `${scope.key}/${innerSvc}`
+  }
   const parts = relPath.split('/')
   const file = parts.pop() ?? ''
   if (language === 'go') return parts[parts.length - 1] ?? 'root'
@@ -606,10 +621,10 @@ export function inferLanguageFromPath(filePath: string): SupportedLanguage | und
 }
 
 /** Allocate an empty parse result for a repo-relative path (undefined for unsupported files). */
-export function newParseResult(relPath: string): FileParseResult | undefined {
+export function newParseResult(relPath: string, scope?: RepoServiceScope): FileParseResult | undefined {
   const file = relPath.split('\\').join('/')
   const language = inferLanguageFromPath(file)
-  return language ? { file, service: inferService(file, language), language, routes: [], secretOccurrences: [] } : undefined
+  return language ? { file, service: inferService(file, language, scope), language, routes: [], secretOccurrences: [] } : undefined
 }
 
 /** Python / Go / Ruby front-end: framework routes, dispatcher branches, guards and secret references. */
