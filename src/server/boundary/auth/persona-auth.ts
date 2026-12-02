@@ -2,6 +2,7 @@ import { and, desc, eq, inArray, notInArray } from 'drizzle-orm'
 import { isLocalLabEnvEnabled } from '../../../domain.ts'
 import type { PersonaLoginAdapter, PersonaLoginConfig } from '../../../domain.ts'
 import { createHmac } from 'node:crypto'
+import { BrowserRefreshAbortedError, isBrowserRefreshAbortedError, isPersonaRefreshCancellation } from './refresh-abort.ts'
 import {
   BrowserSessionRefreshBlockedError,
   isVerifyPathModifiedByRun,
@@ -1814,9 +1815,8 @@ export class PersonaSessionPool {
         entry.circuitOpenUntil = 0
         return 'refreshed'
       } catch (err) {
-        if (err instanceof KillSwitchTrippedError) {
-          throw err
-        }
+        if (err instanceof KillSwitchTrippedError) throw err
+        if (isPersonaRefreshCancellation(err, signal)) return 'failed' // cancellation: no backoff, no warning
         PersonaSessionPool.recordRefreshFailure(entry)
         try { entry.onRefreshError?.(err) } catch { /* ignore listener errors */ }
         return 'failed'
@@ -2622,7 +2622,7 @@ export class PersonaAuthManager {
     const runRefreshOnce = (innerSignal?: AbortSignal) => {
       this.killSwitch.assertAllowed(effectiveTenantId)
       if (innerSignal?.aborted) {
-        return Promise.reject(innerSignal.reason instanceof Error ? innerSignal.reason : new PersonaAuthError('AUTH_FAILED', 'Browser session refresh aborted.'))
+        return Promise.reject(innerSignal.reason instanceof Error ? innerSignal.reason : new BrowserRefreshAbortedError('Browser session refresh aborted.', { cause: innerSignal.reason }))
       }
       if (refreshInFlight) return refreshInFlight
       const task = (async () => {
@@ -2660,7 +2660,7 @@ export class PersonaAuthManager {
           if (err instanceof KillSwitchTrippedError) throw err
           if (err instanceof BrowserSessionRefreshBlockedError) throw err
           if (this.killSwitch.isActive(effectiveTenantId)) this.killSwitch.assertAllowed(effectiveTenantId)
-          if (err instanceof PersonaAuthError) throw err
+          if (isBrowserRefreshAbortedError(err) || err instanceof PersonaAuthError) throw err // never re-labelled AUTH_FAILED
           throw new PersonaAuthError(
             'AUTH_FAILED',
             err instanceof Error ? err.message : 'Browser session refresh failed.',
@@ -4388,7 +4388,7 @@ export class PersonaAuthManager {
           return reloadSession()
         }
         const onRefreshError = (err: unknown) => {
-          if (err instanceof KillSwitchTrippedError) return
+          if (err instanceof KillSwitchTrippedError || isPersonaRefreshCancellation(err, runController.signal)) return
           const safeMsg = sanitizeErrorText(err instanceof Error ? err.message : String(err), [persona.secret])
           try {
             storage.event(

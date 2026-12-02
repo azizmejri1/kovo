@@ -60,6 +60,7 @@ import type {
   PlaywrightStorageState,
 } from '../custody/vault.ts'
 import { personas } from '../../storage/schema.ts'
+import { createOrderedRefreshTeardown, normalizeRefreshAbortError, throwIfRefreshAborted } from './refresh-abort.ts'
 import type { Store } from '../../store.ts'
 
 export type {
@@ -2283,9 +2284,8 @@ export function getBrowserCaptureManager(): BrowserCaptureManager {
 export async function refreshBrowserSession(
   options: RefreshBrowserSessionOptions,
 ): Promise<RefreshedBrowserSession> {
-  if (options.signal?.aborted) {
-    throw new Error('Browser session refresh aborted.')
-  }
+  const { signal } = options
+  throwIfRefreshAborted(signal, 'before start')
   const allowLocalLab = Boolean(options.allowLocalLab)
   const targetUrl = normalizeTargetOrigin(options.targetOrigin, allowLocalLab)
   const verifyPath = normalizeVerifyPath(options.verifyPath)
@@ -2344,13 +2344,9 @@ export async function refreshBrowserSession(
   let page: PlaywrightPageLike | undefined
 
   const launch = options.launchBrowser ?? launchDefaultBrowserSessionChromium
-  const onAbort = () => {
-    void page?.close().catch(() => undefined)
-    void context?.close().catch(() => undefined)
-    void browser?.close().catch(() => undefined)
-    void proxy?.close().catch(() => undefined)
-  }
-  options.signal?.addEventListener('abort', onAbort, { once: true })
+  const teardown = createOrderedRefreshTeardown(() => ({ chromium: [page, context, browser], proxy }))
+  const onAbort = () => void teardown.close({ includeProxy: false }) // Chromium only; proxy closes in `finally`
+  signal?.addEventListener('abort', onAbort, { once: true })
 
   try {
     proxy = await createBrowserSessionProxy({
@@ -2360,7 +2356,9 @@ export async function refreshBrowserSession(
       resolveHost: options.resolveHost,
       timeoutMs,
     })
+    throwIfRefreshAborted(signal, 'during proxy setup')
     browser = await launch(buildBrowserSessionChromiumLaunchOptions())
+    throwIfRefreshAborted(signal, 'during browser launch')
     context = await newHardenedBrowserContext(browser, {
       storageState: filteredInputStorageState,
       ignoreHTTPSErrors: false,
@@ -2369,21 +2367,24 @@ export async function refreshBrowserSession(
       serviceWorkers: 'block',
       proxy: proxy.proxyConfig,
     })
+    throwIfRefreshAborted(signal, 'during context setup')
     await installBrowserSessionContextGuards(context, egressPolicy)
     page = await context.newPage()
+    throwIfRefreshAborted(signal, 'during page setup')
     page.on?.('request', onRequest)
 
     await page.goto(visitUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
-    if (options.signal?.aborted) throw new Error('Browser session refresh aborted.')
+    throwIfRefreshAborted(signal, 'during navigation')
 
     // Wait briefly for networkidle + client-side JS SDK background token refresh (e.g. Clerk/Auth0/Supabase/NextAuth).
     if (typeof page.waitForLoadState === 'function') {
       await page.waitForLoadState('networkidle', { timeout: Math.min(settleMs, 4_000) }).catch(() => undefined)
     }
     await page.waitForTimeout(Math.min(settleMs, 1_500))
-    if (options.signal?.aborted) throw new Error('Browser session refresh aborted.')
+    throwIfRefreshAborted(signal, 'while settling')
 
     const rawFreshState = await context.storageState()
+    throwIfRefreshAborted(signal, 'while reading storage state')
     const normalizedFreshState = normalizePlaywrightStorageState(rawFreshState)
     const { storageState: freshStorageState } = filterStorageStateForRefresh(normalizedFreshState, {
       allowedOrigins: egressPolicy.allowedOrigins,
@@ -2429,11 +2430,10 @@ export async function refreshBrowserSession(
       observedHeaders: mergedHeaders,
       ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     }
+  } catch (err) {
+    throw normalizeRefreshAbortError(err, signal) // abort-racing teardown noise -> typed cancellation
   } finally {
-    options.signal?.removeEventListener('abort', onAbort)
-    await page?.close().catch(() => undefined)
-    await context?.close().catch(() => undefined)
-    await browser?.close().catch(() => undefined)
-    await proxy?.close().catch(() => undefined)
+    signal?.removeEventListener('abort', onAbort)
+    await teardown.close({ includeProxy: true })
   }
 }
