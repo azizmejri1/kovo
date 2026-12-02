@@ -1061,15 +1061,45 @@ export class BrokerDenied extends Error {
   }
 }
 
+/** `scope: 'route'` = only that (origin, method, route[, Server Action]) is cooling down; siblings stay reachable. */
 export class BrokerCircuitOpen extends Error {
   readonly origin: string
   readonly reason: string
-  constructor(origin: string, reason: string) {
+  readonly scope: 'origin' | 'route'
+  readonly routeTemplate?: string
+  constructor(origin: string, reason: string, scope: 'origin' | 'route' = 'origin', routeTemplate?: string) {
     super(`Defensive circuit breaker opened for ${origin}: ${reason}`)
     this.name = 'BrokerCircuitOpen'
     this.origin = origin
     this.reason = reason
+    this.scope = scope
+    if (routeTemplate !== undefined) this.routeTemplate = routeTemplate
   }
+}
+
+/** Admission deferred by target rate limiting (Retry-After / queue wait over budget) — never a network timeout. */
+export class BrokerThrottled extends BrokerCircuitOpen {
+  readonly code = 'BROKER_THROTTLED'
+  readonly retryAfterMs: number
+  constructor(origin: string, retryAfterMs: number, detail: string) {
+    super(origin, `rate-limited, deferred ${Math.ceil(retryAfterMs / 1000)}s (${detail}).`)
+    this.retryAfterMs = retryAfterMs
+  }
+}
+
+/** Route-breaker scope: a bare string is a GET template; objects add the method and Next.js Server Action selector. */
+export type RouteScope = string | { readonly template: string; readonly method: string; readonly selector?: string | null }
+const routeScopeTemplate = (r: RouteScope): string => typeof r === 'string' ? r : r.template
+/** `(origin, template, method[, selector])` key so `POST /` Server Actions never trip `GET /` or each other (HEAD shares GET). */
+export function routeCircuitKey(origin: string, r: RouteScope): string {
+  const m = typeof r === 'string' ? 'GET' : r.method.toUpperCase(), sel = typeof r === 'string' ? '' : (r.selector ?? '').slice(0, 96)
+  return `${origin}\0${routeScopeTemplate(r)}\0${m === 'HEAD' ? 'GET' : m}${sel ? `\0${sel}` : ''}`
+}
+const routeScopeLabel = (r: RouteScope): string => typeof r === 'string' ? r : `${r.method.toUpperCase()} ${r.template}${r.selector ? ' (server action)' : ''}`
+/** Hop route scope from the outbound method + headers (the `Next-Action` selector only on POST). */
+export function routeScopeForHop(method: string, pathname: string, headers: Readonly<Record<string, string | undefined>>): RouteScope {
+  const sel = method.toUpperCase() === 'POST' ? Object.entries(headers).find(([k]) => k.toLowerCase() === 'next-action')?.[1]?.trim() : undefined
+  return { template: routeTemplateForPath(pathname), method, ...(sel ? { selector: sel } : {}) }
 }
 
 export class BrokerApprovalRequired extends Error {
@@ -3299,28 +3329,27 @@ export class RequestBroker implements BrokerPort {
     }
   }
 
-  /** Route-scoped breaker snapshot (tests/diagnostics). */
-  getRouteCircuitState(origin: string, routeTemplate: string): {
+  /** Route-scoped breaker snapshot (tests/diagnostics); a bare template means `GET`. */
+  getRouteCircuitState(origin: string, route: RouteScope): {
     open: boolean
     openUntil: number | null
     cooldownMs: number
     consecutiveOpens: number
     failures: number
   } {
-    const route = this.routeCircuits.get(`${origin}\0${routeTemplate}`)
+    const h = this.routeCircuits.get(routeCircuitKey(origin, route))
     return {
-      open: this.isRouteCircuitOpen(origin, routeTemplate),
-      openUntil: route?.openUntil ?? null,
-      cooldownMs: route?.cooldownMs ?? 0,
-      consecutiveOpens: route?.consecutiveOpens ?? 0,
-      failures: route?.failures.length ?? 0,
+      open: this.isRouteCircuitOpen(origin, route),
+      openUntil: h?.openUntil ?? null,
+      cooldownMs: h?.cooldownMs ?? 0,
+      consecutiveOpens: h?.consecutiveOpens ?? 0,
+      failures: h?.failures.length ?? 0,
     }
   }
 
-  /** Route-scoped circuit for ordinary 5xx responses. */
-  isRouteCircuitOpen(origin: string, routeTemplate: string): boolean {
-    const key = `${origin}\0${routeTemplate}`
-    const route = this.routeCircuits.get(key)
+  /** Route-scoped circuit for ordinary 5xx responses, keyed by method (+ Server Action selector). */
+  isRouteCircuitOpen(origin: string, scope: RouteScope): boolean {
+    const route = this.routeCircuits.get(routeCircuitKey(origin, scope))
     if (!route?.openUntil) return false
     if (this.now() >= route.openUntil) {
       route.halfOpen = true
@@ -3377,26 +3406,53 @@ export class RequestBroker implements BrokerPort {
     return Math.min(max, Math.round(base * 2 ** exponent))
   }
 
-  private assertRouteCircuit(origin: string, routeTemplate: string): void {
-    if (!this.isRouteCircuitOpen(origin, routeTemplate)) return
-    throw new BrokerCircuitOpen(
-      origin,
-      `Route ${routeTemplate} tripped its 5xx circuit; half-open retry pending.`,
-    )
+  private assertRouteCircuit(origin: string, route: RouteScope): void {
+    if (!this.isRouteCircuitOpen(origin, route)) return
+    throw new BrokerCircuitOpen(origin, `Route ${routeScopeLabel(route)} tripped its 5xx circuit; half-open retry pending.`, 'route', routeScopeTemplate(route))
+  }
+
+  /** Open one route circuit (exponential half-open cooldown) and throw a route-scoped `BrokerCircuitOpen`. */
+  private openRouteCircuit(origin: string, scope: RouteScope, route: RouteHealth, status: number, audit: Grant['audit'],
+    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore }, why: (cooldownSec: number) => string): never {
+    route.consecutiveOpens += 1
+    route.cooldownMs = this.cooldownMs(route.consecutiveOpens)
+    route.openUntil = this.now() + route.cooldownMs
+    route.halfOpen = false
+    route.failures = []
+    const routeTemplate = routeScopeTemplate(scope), reason = `Route ${routeScopeLabel(scope)} ${why(Math.round(route.cooldownMs / 1000))}`
+    audit('circuit_open', origin, status)
+    this.emitLoadEvent({
+      kind: 'broker.route_breaker_open', runId: meta.runId ?? null, origin, targetClass: meta.targetClass ?? classifyTargetClass(origin),
+      status, statusClass: classifyTargetLoadStatus(status), routeTemplate, consecutiveOpens: route.consecutiveOpens, backoffMs: route.cooldownMs, reason,
+    }, meta.storage)
+    throw new BrokerCircuitOpen(origin, reason, 'route', routeTemplate)
+  }
+
+  /** Open the origin-wide circuit (exponential backoff, half-open on expiry) and throw an origin-scoped `BrokerCircuitOpen`. */
+  private openOriginCircuit(origin: string, state: OriginHealth, reason: string, audit: Grant['audit'],
+    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore; status?: number; retryAfterSec?: number }): never {
+    state.openReason = reason
+    state.consecutiveOpens += 1
+    state.backoffMs = this.cooldownMs(state.consecutiveOpens)
+    state.openUntil = this.now() + state.backoffMs
+    audit('circuit_open', origin, meta.status)
+    this.emitLoadEvent({
+      kind: 'broker.origin_breaker_open', runId: meta.runId ?? null, origin, targetClass: meta.targetClass ?? classifyTargetClass(origin),
+      ...(meta.status !== undefined ? { status: meta.status, statusClass: classifyTargetLoadStatus(meta.status) } : { statusClass: 'origin_down' as const }),
+      ...(meta.retryAfterSec !== undefined ? { retryAfterSec: meta.retryAfterSec } : {}),
+      consecutiveOpens: state.consecutiveOpens, backoffMs: state.backoffMs, reason,
+    }, meta.storage)
+    throw new BrokerCircuitOpen(origin, reason)
   }
 
   private recordRouteStatus(
     origin: string,
-    routeTemplate: string,
+    scope: RouteScope,
     status: number,
     audit: Grant['audit'],
-    meta?: {
-      runId?: string | null
-      targetClass?: TargetClass
-      storage?: SecondOrderStore
-    },
+    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore } = {},
   ) {
-    const key = `${origin}\0${routeTemplate}`
+    const key = routeCircuitKey(origin, scope)
     const now = this.now()
     const windowMs = this.options.circuitWindowMs ?? TARGET_LOAD_POLICY_DEFAULTS.circuitWindowMs
     const threshold = this.options.circuit5xxThreshold ?? TARGET_LOAD_POLICY_DEFAULTS.circuit5xxThreshold
@@ -3409,29 +3465,7 @@ export class RequestBroker implements BrokerPort {
       route.failures = route.failures.filter(ts => now - ts < windowMs)
       route.failures.push(now)
       if (route.halfOpen || route.failures.length >= threshold) {
-        route.consecutiveOpens += 1
-        route.cooldownMs = this.cooldownMs(route.consecutiveOpens)
-        route.openUntil = now + route.cooldownMs
-        route.halfOpen = false
-        route.failures = []
-        const reason = `Route ${routeTemplate} observed ${threshold}+ HTTP 5xx responses; cooling down ${Math.round(route.cooldownMs / 1000)}s (half-open).`
-        audit('circuit_open', origin, status)
-        this.emitLoadEvent(
-          {
-            kind: 'broker.route_breaker_open',
-            runId: meta?.runId ?? null,
-            origin,
-            targetClass: meta?.targetClass ?? classifyTargetClass(origin),
-            status,
-            statusClass: classifyTargetLoadStatus(status),
-            routeTemplate,
-            consecutiveOpens: route.consecutiveOpens,
-            backoffMs: route.cooldownMs,
-            reason,
-          },
-          meta?.storage,
-        )
-        throw new BrokerCircuitOpen(origin, reason)
+        this.openRouteCircuit(origin, scope, route, status, audit, meta, sec => `observed ${threshold}+ HTTP 5xx responses; cooling down ${sec}s (half-open).`)
       }
     } else if (status < 500) {
       // Healthy response: close a half-open route and decay the failure window.
@@ -3441,14 +3475,11 @@ export class RequestBroker implements BrokerPort {
     }
   }
 
+  /** Wire failures (resets/timeouts) count toward the origin circuit; any healthy response in between resets the run. */
   private recordTransportFailure(
     origin: string,
     audit: Grant['audit'],
-    meta?: {
-      runId?: string | null
-      targetClass?: TargetClass
-      storage?: SecondOrderStore
-    },
+    meta: { runId?: string | null; targetClass?: TargetClass; storage?: SecondOrderStore } = {},
   ) {
     const state = this.health(origin)
     const now = this.now()
@@ -3457,25 +3488,20 @@ export class RequestBroker implements BrokerPort {
     state.errors5xx = state.errors5xx.filter(ts => now - ts < windowMs)
     state.errors5xx.push(now)
     if (state.errors5xx.length >= threshold) {
-      state.openReason = `Observed ${state.errors5xx.length} connection resets/timeouts within ${Math.round(windowMs / 1000)}s.`
-      state.consecutiveOpens += 1
-      state.backoffMs = this.cooldownMs(state.consecutiveOpens)
-      state.openUntil = now + state.backoffMs
-      audit('circuit_open', origin)
-      this.emitLoadEvent(
-        {
-          kind: 'broker.origin_breaker_open',
-          runId: meta?.runId ?? null,
-          origin,
-          targetClass: meta?.targetClass ?? classifyTargetClass(origin),
-          statusClass: 'origin_down',
-          consecutiveOpens: state.consecutiveOpens,
-          backoffMs: state.backoffMs,
-          reason: state.openReason,
-        },
-        meta?.storage,
-      )
-      throw new BrokerCircuitOpen(origin, state.openReason)
+      this.openOriginCircuit(origin, state, `Observed ${state.errors5xx.length} connection resets/timeouts within ${Math.round(windowMs / 1000)}s.`, audit, meta)
+    }
+  }
+
+  /**
+   * Admission lease wrapper. Callers arm the per-request wire deadline only AFTER this returns, so Retry-After / token /
+   * queue waits never consume the network timeout; an admission abort while queued (run still live) is a typed
+   * `BrokerThrottled` deferral, never a `TimeoutError` that host breakers would count as an origin hang.
+   */
+  private async admitWithinBudget(origin: string, run: AbortSignal, admission: AbortSignal, lease: () => Promise<() => void>): Promise<() => void> {
+    try { return await lease() } catch (err) {
+      if (run.aborted || !admission.aborted || err instanceof BrokerCircuitOpen || err instanceof KillSwitchTrippedError) throw err
+      const until = this.origins.get(origin)?.retryAfterUntil
+      throw new BrokerThrottled(origin, Math.max(0, (until ?? this.now()) - this.now()), 'admission queue wait exceeded its budget')
     }
   }
 
@@ -3484,13 +3510,15 @@ export class RequestBroker implements BrokerPort {
     maxRps: number | (() => number),
     signal: AbortSignal,
     bypassConcurrency = false,
-    routeTemplate?: string,
+    routeTemplate?: RouteScope,
     localLab = false,
     runKey?: string,
     slotOptions?: {
       resolvedIp?: string
       targetClassOverride?: TargetClass
       storage?: SecondOrderStore
+      /** Max admission wait: a Retry-After longer than this fails fast with `BrokerThrottled` instead of sleeping. */
+      admissionBudgetMs?: number
     },
   ): Promise<() => void> {
     const targetClassOverride = slotOptions?.targetClassOverride ?? this.options.targetClassOverride
@@ -3545,6 +3573,7 @@ export class RequestBroker implements BrokerPort {
       const ipBucket = ipKey ? this.acquireAggregateBucket('ip', ipKey, ipRps, now, runKey) : undefined
 
       const retryAfterWait = state.retryAfterUntil !== undefined ? state.retryAfterUntil - now : 0
+      if (slotOptions?.admissionBudgetMs !== undefined && retryAfterWait > slotOptions.admissionBudgetMs) throw new BrokerThrottled(origin, retryAfterWait, 'Retry-After exceeds the admission budget')
       const concurrencyOk = bypassConcurrency || state.inFlight < inFlightCap
       const apexTokensOk = !apexBucket || apexBucket.tokens >= 1
       const ipTokensOk = !ipBucket || ipBucket.tokens >= 1
@@ -3625,7 +3654,7 @@ export class RequestBroker implements BrokerPort {
     status: number,
     audit: Grant['audit'],
     meta?: {
-      routeTemplate?: string
+      routeTemplate?: RouteScope
       headers?: IncomingHttpHeaders
       configuredRps?: number
       /** Present on active probe traffic; error-inducing classes are excluded from breaker trips. */
@@ -3674,27 +3703,8 @@ export class RequestBroker implements BrokerPort {
         meta?.storage,
       )
       if (state.errors429.length >= threshold429) {
-        state.openReason = `Observed ${state.errors429.length} HTTP 429 rate-limit responses within ${Math.round(windowMs / 1000)}s.`
-        state.consecutiveOpens += 1
-        state.backoffMs = this.cooldownMs(state.consecutiveOpens)
-        state.openUntil = now + state.backoffMs
-        audit('circuit_open', origin, status)
-        this.emitLoadEvent(
-          {
-            kind: 'broker.origin_breaker_open',
-            runId: meta?.runId ?? null,
-            origin,
-            targetClass,
-            status,
-            statusClass,
-            ...(retryAfter !== undefined ? { retryAfterSec: retryAfter } : {}),
-            consecutiveOpens: state.consecutiveOpens,
-            backoffMs: state.backoffMs,
-            reason: state.openReason,
-          },
-          meta?.storage,
-        )
-        throw new BrokerCircuitOpen(origin, state.openReason)
+        this.openOriginCircuit(origin, state, `Observed ${state.errors429.length} HTTP 429 rate-limit responses within ${Math.round(windowMs / 1000)}s.`, audit,
+          { runId: meta?.runId ?? null, targetClass, storage: meta?.storage, status, ...(retryAfter !== undefined ? { retryAfterSec: retryAfter } : {}) })
       }
       return
     }
@@ -3705,26 +3715,8 @@ export class RequestBroker implements BrokerPort {
     if (statusClass === 'origin_down') {
       state.errors5xx.push(now)
       if (state.errors5xx.length >= threshold5xx) {
-        state.openReason = `Observed ${state.errors5xx.length} HTTP ${status} responses within ${Math.round(windowMs / 1000)}s.`
-        state.consecutiveOpens += 1
-        state.backoffMs = this.cooldownMs(state.consecutiveOpens)
-        state.openUntil = now + state.backoffMs
-        audit('circuit_open', origin, status)
-        this.emitLoadEvent(
-          {
-            kind: 'broker.origin_breaker_open',
-            runId: meta?.runId ?? null,
-            origin,
-            targetClass,
-            status,
-            statusClass,
-            consecutiveOpens: state.consecutiveOpens,
-            backoffMs: state.backoffMs,
-            reason: state.openReason,
-          },
-          meta?.storage,
-        )
-        throw new BrokerCircuitOpen(origin, state.openReason)
+        this.openOriginCircuit(origin, state, `Observed ${state.errors5xx.length} HTTP ${status} responses within ${Math.round(windowMs / 1000)}s.`, audit,
+          { runId: meta?.runId ?? null, targetClass, storage: meta?.storage, status })
       }
       return
     }
@@ -3737,42 +3729,17 @@ export class RequestBroker implements BrokerPort {
       PROBE_INDUCED_EXEMPT_HTTP_STATUSES.has(status) &&
       isErrorInducingProbe(meta?.probeClass)
     ) {
-      const routeTemplate = meta?.routeTemplate ?? routeTemplateForPath('/')
-      const key = `${origin}\0${routeTemplate}`
+      const scope = meta?.routeTemplate ?? routeTemplateForPath('/')
+      const key = routeCircuitKey(origin, scope)
       const existingRoute = this.routeCircuits.get(key)
       const probeInducedThreshold = resolveProbeInduced5xxThreshold(threshold5xx)
       state.probeInduced5xx.push(now)
       if (existingRoute?.halfOpen || state.probeInduced5xx.length >= probeInducedThreshold) {
-        const route = existingRoute ?? {
-          failures: [],
-          cooldownMs: this.cooldownMs(1),
-          halfOpen: false,
-          consecutiveOpens: 0,
-        }
+        const route = existingRoute ?? { failures: [], cooldownMs: this.cooldownMs(1), halfOpen: false, consecutiveOpens: 0 }
         if (!existingRoute) this.routeCircuits.set(key, route)
-        route.consecutiveOpens += 1
-        route.cooldownMs = this.cooldownMs(route.consecutiveOpens)
-        route.openUntil = now + route.cooldownMs
-        route.halfOpen = false
-        route.failures = []
-        const reason = `Route ${routeTemplate} exceeded probe-induced 5xx budget (${state.probeInduced5xx.length}/${probeInducedThreshold} within ${Math.round(windowMs / 1000)}s); cooling down ${Math.round(route.cooldownMs / 1000)}s (half-open).`
-        audit('circuit_open', origin, status)
-        this.emitLoadEvent(
-          {
-            kind: 'broker.route_breaker_open',
-            runId: meta?.runId ?? null,
-            origin,
-            targetClass,
-            status,
-            statusClass,
-            routeTemplate,
-            consecutiveOpens: route.consecutiveOpens,
-            backoffMs: route.cooldownMs,
-            reason,
-          },
-          meta?.storage,
-        )
-        throw new BrokerCircuitOpen(origin, reason)
+        const used = state.probeInduced5xx.length
+        this.openRouteCircuit(origin, scope, route, status, audit, { runId: meta?.runId ?? null, targetClass, storage: meta?.storage },
+          sec => `exceeded probe-induced 5xx budget (${used}/${probeInducedThreshold} within ${Math.round(windowMs / 1000)}s); cooling down ${sec}s (half-open).`)
       }
       return
     }
@@ -3787,6 +3754,9 @@ export class RequestBroker implements BrokerPort {
       return
     }
 
+    // Any 2xx–4xx (non-429) response proves the origin is up: reset the wire/5xx failure run so scattered
+    // failures separated by responses never accumulate into an origin trip.
+    state.errors5xx = []
     // Healthy response: recover an adaptive RPS cap toward the configured ceiling.
     if (statusClass === 'healthy') {
       // A real success closes the origin breaker and restarts the backoff sequence.
@@ -3806,7 +3776,7 @@ export class RequestBroker implements BrokerPort {
 
     // Any non-5xx response from a route proves half-open recovery for that route only.
     if (status < 500 && meta?.routeTemplate) {
-      const route = this.routeCircuits.get(`${origin}\0${meta.routeTemplate}`)
+      const route = this.routeCircuits.get(routeCircuitKey(origin, meta.routeTemplate))
       if (route) {
         route.failures = []
         route.halfOpen = false
@@ -4129,7 +4099,7 @@ export class RequestBroker implements BrokerPort {
     const targetClassOverride = this.resolveTargetClassOverride(grant)
     const scopeRunKey = this.resolveScopeRunKey(undefined, grant)
     const telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+    let deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)])
     const transport = this.httpTransport
     let url = new URL('/', grant.origin)
     const deny: (message: string) => never = (message: string): never => {
@@ -4168,20 +4138,9 @@ export class RequestBroker implements BrokerPort {
         allowLocalLab: localLab,
         targetClassOverride,
       })
-      const release = await this.acquireSlot(
-        url.origin,
-        () => resolveGrantMaxRps(grant, defaultMaxRpsPerOrigin),
-        deadline,
-        false,
-        routeTemplateForPath(url.pathname),
-        localLab,
-        scopeRunKey,
-        {
-          resolvedIp: chosenAddress?.address,
-          targetClassOverride,
-          storage: grant.storage,
-        },
-      )
+      const release = await this.admitWithinBudget(url.origin, signal, deadline, () => this.acquireSlot(url.origin, () => resolveGrantMaxRps(grant, defaultMaxRpsPerOrigin),
+        deadline, false, routeTemplateForPath(url.pathname), localLab, scopeRunKey, { resolvedIp: chosenAddress?.address, targetClassOverride, storage: grant.storage, admissionBudgetMs: 15_000 }))
+      deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]) // wire clock starts after admission
       let response: RawHttpResponse
       try {
         const ks = this.getKillSwitch()
@@ -4779,7 +4738,7 @@ export class RequestBroker implements BrokerPort {
     let vaultHeaderNames!: ReturnType<typeof injectPersonaHeadersOntoOutbound>['vaultHeaderNames']
     let mergedCookies!: Map<string, string>, jarCookieNames!: string[], vaultCookieNames!: string[]
     let hopBody: string | undefined, injectedCsrfHeaderName: string | undefined, rawBody = ''
-    let wireCredentialProvenance!: WireCredentialProvenance, hopRouteTemplate!: string, telemetryRunId!: string | null
+    let wireCredentialProvenance!: WireCredentialProvenance, hopRouteTemplate!: RouteScope, telemetryRunId!: string | null
     let hopTargetClass!: TargetClass, response!: RawHttpResponse, obs!: PublicObservation
     const exchangeExtraSecrets: NamedSecret[] = []
     const redirectPaths: string[] = []
@@ -5090,7 +5049,7 @@ export class RequestBroker implements BrokerPort {
         })
       },
       'rate-limit-lease': async ctx => {
-        hopRouteTemplate = routeTemplateForPath(url.pathname)
+        hopRouteTemplate = routeScopeForHop(activeMethod, url.pathname, outboundHeaders)
         const chosenAddress = addresses.find(a => a.family === 4) ?? addresses[0]
         const targetClassOverride = this.resolveTargetClassOverride(grant)
         hopTargetClass = classifyTargetClass(url.origin, {
@@ -5099,20 +5058,9 @@ export class RequestBroker implements BrokerPort {
         })
         const scopeRunKey = this.resolveScopeRunKey(req, grant)
         telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
-        ctx.hop.release = await this.acquireSlot(
-          url.origin,
-          () => resolveGrantMaxRps(grant, maxRps || defaultRps),
-          deadline,
-          options.bypassConcurrency,
-          hopRouteTemplate,
-          localLab,
-          scopeRunKey,
-          {
-            resolvedIp: chosenAddress?.address,
-            targetClassOverride,
-            storage: grant.storage,
-          },
-        )
+        ctx.hop.release = await this.admitWithinBudget(url.origin, signal, deadline, () => this.acquireSlot(url.origin, () => resolveGrantMaxRps(grant, maxRps || defaultRps),
+          deadline, options.bypassConcurrency, hopRouteTemplate, localLab, scopeRunKey, { resolvedIp: chosenAddress?.address, targetClassOverride, storage: grant.storage, admissionBudgetMs: timeoutMs }))
+        deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) // wire clock starts after admission
         ctx.hop.method = activeMethod
         ctx.hop.wire = {
           protocol: 'h1',
@@ -5191,9 +5139,11 @@ export class RequestBroker implements BrokerPort {
         }
       },
       'redirect-follow': ctx => {
-        if (followRedirects && [301, 302, 303, 307, 308].includes(response.status)) {
+        // A 3xx without `Location` (e.g. a Next.js Server Action 303 + `x-action-redirect`) is not followable: it is the
+        // final recorded exchange (an in-band denial/redirect signal), never a transport/tool error.
+        if (followRedirects && [301, 302, 303, 307, 308].includes(response.status) && response.headers.location) {
           const location = response.headers.location
-          if (!location || redirect === maxRedirects) {
+          if (redirect === maxRedirects) {
             return deny('The response could not be followed within the redirect limit.')
           }
           try {
@@ -5414,7 +5364,7 @@ export class RequestBroker implements BrokerPort {
     let effectivePersona!: Awaited<ReturnType<RequestBroker['resolveEffectivePersonaHeaders']>>
     let personaHeaders!: Prepared['resolvedPersonaHeaders'], includePersona = false
     let addresses!: PublicAddress[], outboundHeaders!: Record<string, string>, vaultCookies!: Map<string, string>
-    let wireCredentialProvenance!: WireCredentialProvenance, hopRouteTemplate!: string, telemetryRunId!: string | null
+    let wireCredentialProvenance!: WireCredentialProvenance, hopRouteTemplate!: RouteScope, telemetryRunId!: string | null
     let hopTargetClass!: TargetClass, response!: RawHttpResponse, obs!: PublicObservation, rawBody = ''
     const h2ExtraSecrets: NamedSecret[] = []
     const defaultRps = (grant.tier ?? 1) === 3 ? 3 : defaultMaxRpsPerOrigin
@@ -5569,7 +5519,7 @@ export class RequestBroker implements BrokerPort {
         })
       },
       'rate-limit-lease': async ctx => {
-        hopRouteTemplate = routeTemplateForPath(url.pathname)
+        hopRouteTemplate = routeScopeForHop(req.method, url.pathname, outboundHeaders)
         const chosenAddress = addresses.find(a => a.family === 4) ?? addresses[0]
         const targetClassOverride = this.resolveTargetClassOverride(grant)
         hopTargetClass = classifyTargetClass(url.origin, {
@@ -5578,20 +5528,9 @@ export class RequestBroker implements BrokerPort {
         })
         const scopeRunKey = this.resolveScopeRunKey(req, grant)
         telemetryRunId = scopeRunKey === 'default' ? null : scopeRunKey
-        ctx.hop.release = await this.acquireSlot(
-          url.origin,
-          () => resolveGrantMaxRps(grant, maxRps || defaultRps),
-          deadline,
-          false,
-          hopRouteTemplate,
-          localLab,
-          scopeRunKey,
-          {
-            resolvedIp: chosenAddress?.address,
-            targetClassOverride,
-            storage: grant.storage,
-          },
-        )
+        ctx.hop.release = await this.admitWithinBudget(url.origin, boundSignal(ctx), deadline, () => this.acquireSlot(url.origin, () => resolveGrantMaxRps(grant, maxRps || defaultRps),
+          deadline, false, hopRouteTemplate, localLab, scopeRunKey, { resolvedIp: chosenAddress?.address, targetClassOverride, storage: grant.storage, admissionBudgetMs: timeoutMs }))
+        deadline = AbortSignal.any([boundSignal(ctx), AbortSignal.timeout(timeoutMs)]) // wire clock starts after admission
 
         const maxResponseBytes = Math.min(req.maxBodyBytes ?? defaultMaxBodyBytes, hardMaxBodyBytes)
         ctx.hop.method = req.method
@@ -6132,20 +6071,10 @@ export class RequestBroker implements BrokerPort {
         wsHeaders = { ...cleanHeaders, ...(resolvedPersonaHeaders ?? {}) }
       },
       'rate-limit-lease': async ctx => {
-        ctx.hop.release = await this.acquireSlot(
-          initialOrigin,
-          () => resolveGrantMaxRps(grant, tier === 3 ? 3 : defaultMaxRpsPerOrigin),
-          deadline,
-          false,
-          undefined,
-          localLab,
-          wsScopeRunKey,
-          {
-            resolvedIp: chosen?.address,
-            targetClassOverride,
-            storage: grant.storage,
-          },
-        )
+        ctx.hop.release = await this.admitWithinBudget(initialOrigin, boundSignal(ctx), deadline, () => this.acquireSlot(initialOrigin,
+          () => resolveGrantMaxRps(grant, tier === 3 ? 3 : defaultMaxRpsPerOrigin), deadline, false, undefined, localLab, wsScopeRunKey,
+          { resolvedIp: chosen?.address, targetClassOverride, storage: grant.storage, admissionBudgetMs: timeoutMs }))
+        deadline = AbortSignal.any([boundSignal(ctx), AbortSignal.timeout(timeoutMs + 2_000)]) // wire clock starts after admission
         const sessionMode = Boolean(req.turns?.length) && this.options.wsSessionEnabled === true
         ctx.hop.method = 'WS'
         ctx.hop.wire = {

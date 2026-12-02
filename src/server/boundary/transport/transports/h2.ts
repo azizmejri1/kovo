@@ -55,6 +55,7 @@ export function createH2Transport(deps: H2TransportDeps): Transport {
           body: h2.body,
           bodyBytes: h2.bodyBytes,
           bodyTruncated: h2.bodyTruncated,
+          ...(h2.egressIp ? { egressIp: h2.egressIp } : {}),
         }
       }
       ctx.response = { protocol: 'h2', raw }

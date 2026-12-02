@@ -4314,6 +4314,29 @@ function isHtmlLikeResponse(status: number, mediaType: string, body: string): bo
 }
 
 /**
+ * Bounded lane pool over a JS-chunk queue that may keep growing (chunks queue imports). Re-runnable: a later call
+ * resumes at `cursor.i`, so scripts queued after the first pass (nav crawl, persona shells) are drained too.
+ */
+async function drainJsChunkQueue(queue: string[], cursor: { i: number }, lanes: number, stop: () => boolean, fetchChunk: (path: string) => Promise<void>): Promise<void> {
+  let inFlight = 0
+  const waiters: Array<() => void> = []
+  const lane = async (): Promise<void> => {
+    while (!stop()) {
+      if (cursor.i >= queue.length) {
+        if (inFlight === 0) return
+        await new Promise<void>(resolve => waiters.push(resolve))
+        continue
+      }
+      const path = queue[cursor.i++]
+      if (!path) continue
+      inFlight += 1
+      try { await fetchChunk(path) } finally { inFlight -= 1; while (waiters.length > 0) waiters.shift()?.() }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, lanes) }, () => lane()))
+}
+
+/**
  * Zero-LLM Phase-0 deterministic surface mapper (SPEC-v4 §4.3A).
  * Enforces adaptive per-origin request budget (`computeAdaptivePhase0PerOriginCap`),
  * skips live HTTP at Tier 0, runs 11-framework static route extraction, harvests JS/OpenAPI/GraphQL,
@@ -4876,7 +4899,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     let originNavigationRequests = 0
     const probedPaths = new Set<string>()
     const jsQueue: string[] = []
-    let jsCursor = 0 // C9-A: declared before queueJsChunk so App Router page chunks can be inserted ahead of unprocessed vendor chunks
+    const jsCursor = { i: 0 } // C9-A: declared before queueJsChunk so App Router page chunks can be inserted ahead of unprocessed vendor chunks
     const jsPageByScript = new Map<string, string>()
     const discoveredCandidatePaths: string[] = []
     const discoveredTemplates: string[] = []
@@ -5201,6 +5224,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         return ex
       } catch (err) {
         if (err instanceof BrokerCircuitOpen) {
+          if (err.scope === 'route') return null // route breaker: skip only this (method, route[, action]); origin continues
           originHalted = true
           if (!stoppedReason) stoppedReason = 'circuit_open'
           return null
@@ -5313,7 +5337,12 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       if (!/\.(?:m?js|jsx|ts|tsx)(?:\?|$)/i.test(clean)) return
       if (jsQueue.includes(clean)) return
       jsQueueObserved += 1
-      enqueuePrioritizedJsChunk(jsQueue, clean, jsCursor, MAX_JS_QUEUE)
+      enqueuePrioritizedJsChunk(jsQueue, clean, jsCursor.i, MAX_JS_QUEUE)
+    }
+    /** Queue a page's scripts + JS assets attributed to `page` (first page wins for shared chunks). */
+    const queuePageAssets = (scripts: readonly string[], body: string, page: string) => {
+      for (const sc of scripts) { queueJsChunk(sc, page); if (!jsPageByScript.has(sc)) jsPageByScript.set(sc, page) }
+      for (const asset of extractAssetReferences(body)) if (/\.json(?:$|[?#])/i.test(asset)) queueJsonDoc(asset); else queueJsChunk(asset, page)
     }
 
     const softNotFoundResponse = (ex: BrokerExchangeResult): boolean =>
@@ -5387,14 +5416,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         }
       }
       const html = await safeExtractHtmlInWorker(body, origin, signal)
-      for (const s of html.scripts) {
-        queueJsChunk(s, '/')
-        jsPageByScript.set(s, '/')
-      }
-      for (const asset of extractAssetReferences(body)) {
-        if (/\.json(?:$|[?#])/i.test(asset)) queueJsonDoc(asset)
-        else queueJsChunk(asset, '/')
-      }
+      queuePageAssets(html.scripts, body, '/')
       if (html.links.length > 160) noteTruncation('html_links', 160, html.links.length, origin)
       for (const l of html.links.slice(0, 160)) {
         dynamicPaths.add(normalizeRouteTemplate(l))
@@ -5633,15 +5655,11 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         { origin, hostsDone, hostsTotal },
       )
     }
-    let jsFetched = 0
-    let jsInFlight = 0
-    const jsWaiters: Array<() => void> = []
-    const wakeJsWaiters = () => {
-      while (jsWaiters.length > 0) jsWaiters.shift()?.()
-    }
+    let jsFetched = 0, jsLateLane = false // late lane: page chunks found after 2b may use the nav overflow lane
+    const jsStop = () => originHalted || originUsed >= perOriginCap + (jsLateLane ? navOverflow : 0) || signal.aborted || jsFetched >= maxJsChunks
     const processJsChunk = async (jsPath: string): Promise<void> => {
-      if (originHalted || originUsed >= perOriginCap || signal.aborted || jsFetched >= maxJsChunks) return
-      const ex = await safeGet(jsPath)
+      if (jsStop()) return
+      const ex = await safeGet(jsPath, { exceedCap: jsLateLane })
       if (!ex || ex.status >= 400 || !ex.body) return
       jsFetched += 1
 
@@ -5790,31 +5808,8 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         }
       }
     }
-    if (!originHalted && !signal.aborted && jsQueue.length > 0 && maxJsChunks > 0) {
-      const jsLanes = Math.min(PHASE0_INNER_CONCURRENCY, Math.max(1, maxJsChunks))
-      const runJsLane = async (): Promise<void> => {
-        while (true) {
-          if (originHalted || originUsed >= perOriginCap || signal.aborted || jsFetched >= maxJsChunks) return
-          if (jsCursor >= jsQueue.length) {
-            if (jsInFlight === 0) return
-            await new Promise<void>(resolve => jsWaiters.push(resolve))
-            continue
-          }
-          const idx = jsCursor
-          jsCursor += 1
-          const jsPath = jsQueue[idx]
-          if (!jsPath) continue
-          jsInFlight += 1
-          try {
-            await processJsChunk(jsPath)
-          } finally {
-            jsInFlight -= 1
-            wakeJsWaiters()
-          }
-        }
-      }
-      await Promise.all(Array.from({ length: jsLanes }, () => runJsLane()))
-    }
+    const drainJs = () => drainJsChunkQueue(jsQueue, jsCursor, Math.min(PHASE0_INNER_CONCURRENCY, maxJsChunks), jsStop, processJsChunk)
+    if (!originHalted && !signal.aborted && jsQueue.length > 0 && maxJsChunks > 0) await drainJs()
 
     // 2b-bis. Fetch same-origin JSON/YAML route-map & config artifacts referenced by the SPA
     // (runtime config, API index, Vite/webpack manifests) in a bounded inner pool.
@@ -5950,7 +5945,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
           recordEndpoint(m.method, m.path, 'surface_probe', { riskScore: 85 })
         }
       } catch (err) {
-        if (err instanceof BrokerCircuitOpen) {
+        if (err instanceof BrokerCircuitOpen && err.scope !== 'route') {
           originHalted = true
           if (!stoppedReason) stoppedReason = 'circuit_open'
         }
@@ -6165,14 +6160,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
           dynamicParams.add(inp.name)
           paramsDiscovered += 1
         }
-        for (const s of parsed.scripts) {
-          queueJsChunk(s, candidate)
-          jsPageByScript.set(s, candidate)
-        }
-        for (const asset of extractAssetReferences(ex.body)) {
-          if (/\.json(?:$|[?#])/i.test(asset)) queueJsonDoc(asset)
-          else queueJsChunk(asset, candidate)
-        }
+        queuePageAssets(parsed.scripts, ex.body, candidate)
       }
     }
 
@@ -6267,6 +6255,8 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         rawPathAndQuery: clean, origin, endpointId: ep.id, source: 'spa_crawl',
         storage, runId, dynamicParams,
       })
+      // Link-only HTML pages load their own page chunks (App Router Server Actions); queue them for the deferred drain.
+      if (!isJson && ex.status < 400 && /html/i.test(ex.mediaType)) queuePageAssets((await safeExtractHtmlInWorker(ex.body, origin, signal)).scripts, ex.body, bare)
       if (!isJson || ex.status >= 400) continue
       const template = normalizeDiscoveryTemplate(bare)
       const baseTemplate = template.replace(/\/:[A-Za-z_][A-Za-z0-9_-]*$/, '')
@@ -6434,14 +6424,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         if (ex.status >= 400) continue
         for (const t of mergeTechTags(techTagsFromResponse(ex.respHeaders, ex.body))) techFingerprint.add(t)
         const html = await safeExtractHtmlInWorker(ex.body, origin, signal)
-        for (const s of html.scripts) {
-          queueJsChunk(s, '/')
-          jsPageByScript.set(s, '/')
-        }
-        for (const asset of extractAssetReferences(ex.body)) {
-          if (/\.json(?:$|[?#])/i.test(asset)) queueJsonDoc(asset)
-          else queueJsChunk(asset, '/')
-        }
+        queuePageAssets(html.scripts, ex.body, '/')
         // Role-gated links are queued (soft-404 calibrated) rather than trusted blindly.
         for (const link of html.links.slice(0, 60)) {
           dynamicPaths.add(normalizeRouteTemplate(link))
@@ -6451,6 +6434,14 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
           if (!/\.json(?:\?|$)/i.test(link)) navSeeds.push({ path: link, depth: 0 })
         }
       }
+    }
+
+    // 2d-quater. Deferred JS drain: scripts queued after 2b (nav crawl / persona shells) are fetched now, bounded by the
+    // remaining chunk budget + nav overflow lane, so their Server Action ids are extracted instead of silently unfetched.
+    if (jsCursor.i < jsQueue.length && maxJsChunks > 0) {
+      const before = { fetched: jsFetched, cursor: jsCursor.i }
+      jsLateLane = true; await drainJs(); jsLateLane = false
+      storage.event(runId, 'phase0.js_late_drain', `Deferred JS drain on ${origin}.`, { origin, queued: jsQueue.length - before.cursor, fetched: jsFetched - before.fetched, unattempted: jsQueue.length - jsCursor.i })
     }
 
     // 2e. Optional browser SPA crawl when caller supplies ScopedBrowser, origin served HTML, and
@@ -6813,7 +6804,8 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     noteTruncation('discovered_candidate_paths', MAX_CANDIDATE_PATHS, candidatePathsObserved, origin)
     noteTruncation('discovered_templates', MAX_DISCOVERED_TEMPLATES, templatesObserved, origin)
     noteTruncation('js_chunk_queue', MAX_JS_QUEUE, jsQueueObserved, origin)
-    noteTruncation('js_chunk_fetches', maxJsChunks, jsQueue.length, origin)
+    // Cap telemetry counts only chunks the budget actually skipped (fetched + unattempted-at-cap), never 4xx/ordering gaps.
+    noteTruncation('js_chunk_fetches', maxJsChunks, jsFetched >= maxJsChunks ? jsFetched + (jsQueue.length - jsCursor.i) : jsFetched, origin)
     noteTruncation('js_routes_per_chunk', MAX_JS_ROUTES_PER_CHUNK, jsRoutesObserved, origin)
     noteTruncation('js_request_params', MAX_JS_REQ_PARAMS_PER_CHUNK, jsReqParamsObserved, origin)
     noteTruncation('js_route_table', MAX_JS_ROUTE_TABLE_PER_CHUNK, jsRouteTableObserved, origin)
@@ -7317,7 +7309,7 @@ export async function crawlStateGraph(params: CrawlStateGraphParams): Promise<Cr
           break
         }
       } catch (err) {
-        if (err instanceof BrokerCircuitOpen) {
+        if (err instanceof BrokerCircuitOpen && err.scope !== 'route') {
           stoppedReason = 'circuit_open'
           break
         }

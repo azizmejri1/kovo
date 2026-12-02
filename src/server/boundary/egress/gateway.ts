@@ -149,6 +149,8 @@ export interface EgressRawHttp1Options<TTls = unknown> {
   extractTls?: (socket: TLSSocket, hostname: string) => TTls
 }
 
+/** Broker-attested egress IP: the real local address of the target-facing socket (IPv4-mapped prefix stripped); never a fallback. */
+export const socketEgressIp = (sock: unknown): string | undefined => { const a = (sock as { localAddress?: unknown } | null | undefined)?.localAddress; return typeof a === 'string' && a ? a.replace(/^::ffff:/i, '') : undefined }
 export interface EgressRawHttp1Response<TTls = unknown> {
   status: number
   headers: IncomingHttpHeaders
@@ -172,8 +174,7 @@ export interface EgressHttp2Response {
   body: string
   bodyBytes: number
   bodyTruncated: boolean
-  pinnedAddress: string
-  durationMs: number
+  pinnedAddress: string; egressIp?: string; durationMs: number
 }
 
 export interface LoopbackProxyPolicy extends Omit<EgressPolicy, 'allowLocalLab' | 'allowOrigin' | 'allowedOrigins'> {
@@ -1274,7 +1275,7 @@ export async function egressRawHttp1<TTls = unknown>(
         try {
           activeRes = res
           const tls = options.extractTls && res.socket instanceof TLSSocket ? options.extractTls(res.socket, hostname) : undefined
-          const egressIp = typeof res.socket?.localAddress === 'string' ? res.socket.localAddress.replace(/^::ffff:/i, '') : null
+          const egressIp = socketEgressIp(res.socket) ?? null
           const parsedHeaders = parseRawHeadersNullProto(res.rawHeaders)
           if (!readBody || method === 'HEAD') {
             if (!finished) {
@@ -1597,7 +1598,7 @@ export async function egressHttp2(
               body,
               bodyBytes: captured,
               bodyTruncated: truncated,
-              pinnedAddress: pinned.address,
+              pinnedAddress: pinned.address, ...(socketEgressIp(activeSocket) ? { egressIp: socketEgressIp(activeSocket) } : {}),
               durationMs: Date.now() - started,
             })
           } catch (err) {
