@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 import { isMainThread, parentPort, Worker, workerData, type ResourceLimits } from 'node:worker_threads'
+import { resolveAppAsset } from '../app-paths.ts'
 import {
   ComposeParseError,
   type ComposeParseOptions,
@@ -275,7 +276,7 @@ export class UntrustedComputePool {
     )
     this.maxTasksPerWorker = clampInt(options.maxTasksPerWorker, 100, 1, 10_000)
     this.isolation = options.isolation === 'process' ? 'process' : 'thread'
-    this.workerEntry = options.workerEntry ?? new URL('../../parser-worker-entry.ts', import.meta.url)
+    this.workerEntry = options.workerEntry ?? resolveAppAsset('src/server/parser-worker-entry.ts', import.meta.url)
     this.workerData = options.workerData
     this.resourceLimits = {
       maxOldGenerationSizeMb: clampInt(
@@ -742,7 +743,7 @@ function getSharedHostComputePool(): UntrustedComputePool {
         maxYoungGenerationSizeMb: 32,
         stackSizeMb: 4,
       },
-      workerEntry: new URL('./untrusted-compute-pool.ts', import.meta.url),
+      workerEntry: resolveAppAsset('src/server/runtime/sandbox/untrusted-compute-pool.ts', import.meta.url),
       workerData: { kovoWorkerRole: HOST_COMPUTE_WORKER_ROLE },
     })
   }

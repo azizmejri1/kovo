@@ -13,11 +13,11 @@ import {
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { z } from 'zod'
 import { redact } from '../../redact.ts'
 import { constantTimeStringEqual } from '../../safety-primitives.ts'
+import { resolveAppAsset } from '../app-paths.ts'
 
 export const PTC_CONTAINER_DIR = '/kovo-ptc'
 export const PTC_SOCKET_NAME = 'ptc.sock'
@@ -115,7 +115,7 @@ export function preparePtcHostDir(existingDir?: string): string {
 export function readPtcClientSource(clientPath?: string): string {
   const resolved = clientPath
     ?? process.env.KOVO_PTC_CLIENT_PATH
-    ?? join(dirname(fileURLToPath(import.meta.url)), '../../../../worker/ptc_client.ts')
+    ?? resolveAppAsset('worker/ptc_client.ts', import.meta.url)
   if (!existsSync(resolved)) throw new Error('PTC client SDK file is unavailable on this host.')
   if (statSync(resolved).size > 256 * 1024) throw new Error('PTC client SDK file exceeds 256 KiB limit.')
   return readFileSync(resolved, 'utf8')

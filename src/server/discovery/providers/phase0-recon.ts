@@ -8,6 +8,7 @@ import { BrokerCircuitOpen, BrokerDenied, type BrokerExchangeResult, type Grant,
 import { isDefaultLowPrivPersona, rankPersonasLowestPrivFirst } from '../../persona-privilege.ts'
 import type { CanaryBroker } from '../../boundary/transport/canary-broker.ts'
 import { listMountedRepos } from '../../remediation/github-connector.ts'
+import { redact } from '../../redact.ts'
 import {
   buildCodeDataflowSlice,
   deriveCodeToRuntimeHypotheses,
@@ -4611,12 +4612,9 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   let codeToRuntimeHypotheses: CodeSliceHypothesis[] | undefined
   let codeSlices = emptyCodeSliceSummary(params.maxCodeSlices)
   let probePlan: Phase0ReconResult['probePlan']
+  let graphExtractionError: string | null = null // graph extraction threw: never misreport that as "no mounted graph/source"
   if ((params.reposDir || staticSnapshot) && normalizedOrigins.length > 0) {
-    emitPhase0Stage('static_ast', 'Extracting static routes & workspace program graph.', {
-      hostsDone: 0,
-      hostsTotal: normalizedOrigins.length,
-      force: true,
-    })
+    emitPhase0Stage('static_ast', 'Extracting static routes & workspace program graph.', { hostsDone: 0, hostsTotal: normalizedOrigins.length, force: true })
     const primaryOrigin = normalizedOrigins[0]!
     const regexExtracted = extractStaticFrameworkRoutes(params.reposDir ?? '', staticSnapshot)
     let graphExtraction: RepoProgramGraphExtraction | null = null
@@ -4629,7 +4627,8 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       })
     } catch (err) {
       if (signal.aborted || err instanceof UntrustedComputeAbortedError) throw err
-      graphExtraction = null
+      graphExtractionError = redact(err instanceof Error ? `${err.name}: ${err.message}` : String(err)).slice(0, 500)
+      storage.event(runId, 'phase0.graph_extraction_failed', 'White-box program graph extraction failed; regex route fallback only.', { reason: graphExtractionError, regexFallback: true })
     }
     const regexRoutesWithOrigins = normalizedOrigins.length > 1 && graphExtraction?.originMappings.length
       ? regexExtracted.routes.map(route => {
@@ -4643,11 +4642,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
           }
         })
       : regexExtracted.routes
-    const merged = mergeStaticRouteExtractions({
-      astRoutes: graphExtraction?.routes ?? [],
-      regexRoutes: regexRoutesWithOrigins,
-      defaultOrigin: primaryOrigin,
-    })
+    const merged = mergeStaticRouteExtractions({ astRoutes: graphExtraction?.routes ?? [], regexRoutes: regexRoutesWithOrigins, defaultOrigin: primaryOrigin })
     for (const fw of graphExtraction?.frameworks ?? []) frameworksDetected.add(fw)
     for (const fw of regexExtracted.frameworks) frameworksDetected.add(fw)
     let unmappedRoutes = 0
@@ -4690,6 +4685,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       noteTruncation(t.category, t.cap, t.observed, t.origin)
     }
     const extractionWarnings = [
+      ...(graphExtractionError ? [`Program graph extraction failed (${graphExtractionError}); regex fallback only.`] : []),
       ...(graphExtraction?.warnings ?? []),
       ...(unmappedRoutes > 0
         ? [`Left ${unmappedRoutes} multi-origin AST route(s) unmapped instead of misattributing to ${primaryOrigin}.`]
@@ -4792,8 +4788,9 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     'phase0.code_slices',
     codeSlices.attached > 0
       ? `Attached ${codeSlices.attached} code dataflow slice(s) (${codeSlices.routes} route(s), avg ${codeSlices.avgBytes} B).`
-      : 'No code dataflow slices available (no mounted graph/source); hypotheses stay slice-free.',
+      : `No code dataflow slices available (${graphExtractionError ? 'program graph extraction failed' : 'no mounted graph/source'}); hypotheses stay slice-free.`,
     {
+      ...(graphExtractionError ? { graph_extraction_failed: true, graph_extraction_error: graphExtractionError } : {}),
       code_slices_attached: codeSlices.attached,
       code_slices_unavailable: codeSlices.unavailable,
       code_slices_capped: codeSlices.capped,

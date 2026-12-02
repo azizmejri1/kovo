@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { resolveAppAsset } from '../app-paths.ts'
 
 export interface SkillSummary {
   name: string
@@ -33,11 +33,7 @@ export function resolveSkillName(name: string): string | null {
 }
 
 function resolveSkillsDir(): string {
-  const fromHere = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'skills')
-  if (existsSync(fromHere)) return fromHere
-  const fromCwd = resolve(process.cwd(), 'src', 'skills')
-  if (existsSync(fromCwd)) return fromCwd
-  return fromHere
+  return resolveAppAsset('src/skills', import.meta.url)
 }
 
 function parseMeta(name: string, content: string): SkillSummary {

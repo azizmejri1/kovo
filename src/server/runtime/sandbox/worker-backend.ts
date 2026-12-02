@@ -3,11 +3,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, posix, relative, resolve as resolvePath, sep } from 'node:path'
 import { cpus as osCpus, freemem as osFreemem, tmpdir } from 'node:os'
-import { fileURLToPath } from 'node:url'
 import ipaddr from 'ipaddr.js'
 import { z } from 'zod'
 import type { AnalyzerName } from '../../../../worker/analyzers.ts'
 import { isSensitiveRepoEntry } from '../../safety-primitives.ts'
+import { resolveAppAsset } from '../app-paths.ts'
 import { PTC_CONTAINER_DIR, ptcExecRequestSchema, ptcExecResultSchema, preparePtcHostDir, readPtcClientSource, type PtcExecRequest, type PtcExecResult } from '../tools/ptc-rpc.ts'
 import { SANDBOX_RUNTIMES } from './runtimes/index.ts' // W1-C SandboxRuntime SPI registry (docker + process)
 import { WORKER_IPC_CONTAINER_DIR, emptyIpcDir, readArchivedIpcRef, readMountedIpcRef } from './worker-ipc.ts'
@@ -948,7 +948,7 @@ export interface PreparedReadableMount {
 }
 
 function resolveVerifySdkDir(sdkDir?: string): string {
-  return sdkDir ?? process.env.KOVO_VERIFY_SDK_DIR ?? join(dirname(fileURLToPath(import.meta.url)), '../../../../worker/kovo_verify')
+  return sdkDir ?? process.env.KOVO_VERIFY_SDK_DIR ?? resolveAppAsset('worker/kovo_verify', import.meta.url)
 }
 
 /**

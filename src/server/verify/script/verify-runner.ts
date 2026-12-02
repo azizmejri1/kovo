@@ -592,7 +592,14 @@ async function runAttemptSafe(
   try {
     return await runAttempt(options, attempt, nonce)
   } catch (error) {
-    const errMsg = redact(error instanceof Error ? error.message : 'Verification attempt failed to start.')
+    // Preserve the actionable startup cause (SDK unavailable, container launch failure, ...) in
+    // `stderr` so the verdict's diagnostics never collapse to an opaque `claims_missing`.
+    const rawMessage = error instanceof Error
+      ? (error.message.trim() || error.name)
+      : (typeof error === 'string' && error.trim() ? error : 'Verification attempt failed to start.')
+    const errMsg = redact(rawMessage)
+    const errName = error instanceof Error && error.name && error.name !== 'Error' ? `${error.name}: ` : ''
+    const stderr = redact(`kovo_verify attempt ${attempt} failed to start: ${errName}${rawMessage}`).slice(0, 2_000)
     return {
       report: {
         attempt,
@@ -611,6 +618,7 @@ async function runAttemptSafe(
         rejectedBy: 'execution',
         missingEvidence: [error instanceof Error ? errMsg.slice(0, 120) : 'attempt_start'],
         transcriptSummary: [],
+        stderr,
       },
       fingerprints: [],
     }

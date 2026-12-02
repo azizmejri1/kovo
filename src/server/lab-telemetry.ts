@@ -12,11 +12,11 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { LAB_CONTAINER_USER_ENV, LAB_PATHS, resolveLabContainerUser } from './lab-proxy.ts'
 import type { LabConfig } from './lab-proxy.ts'
 import { redact, redactJsonValue } from './redact.ts'
+import { resolveAppAsset } from './runtime/app-paths.ts'
 import type { NamedSecret } from './redact.ts'
 import type { Store } from './store.ts'
 
@@ -56,7 +56,7 @@ const BUILTIN_IAST_SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/\b(?:authorization|proxy-authorization|cookie|set-cookie)\s*:\s*[^\n\r]+/gi, '[redacted:header]'],
 ]
 
-const IAST_HOOKS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '../../local-lab/iast')
+const IAST_HOOKS_DIR = resolveAppAsset('local-lab/iast', import.meta.url)
 
 // ===========================================================================
 // IAST telemetry scrubbing & ingestion

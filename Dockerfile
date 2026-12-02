@@ -31,6 +31,7 @@ ENV NODE_ENV=production \
     PORT=8000 \
     KOVO_LISTEN_HOST=0.0.0.0 \
     KOVO_DATA_DIR=/data \
+    KOVO_APP_ROOT=/app \
     KOVO_WORKER_IMAGE=${KOVO_WORKER_IMAGE} \
     KOVO_REQUIRE_HARDENED_NODE=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
@@ -55,6 +56,11 @@ COPY --from=builder /app/src ./src
 COPY --from=builder /app/drizzle ./drizzle
 COPY --from=builder /app/worker/kovo_verify ./worker/kovo_verify
 COPY --from=builder /app/worker/analyzers.ts ./worker/analyzers.ts
+# Runtime assets resolved via src/server/runtime/app-paths.ts (KOVO_APP_ROOT): the PTC client SDK
+# mounted into workers plus the worker wire-contract modules it and kovo_verify reference.
+COPY --from=builder /app/worker/ptc_client.ts ./worker/ptc_client.ts
+COPY --from=builder /app/worker/rpc-contract.ts ./worker/rpc-contract.ts
+COPY --from=builder /app/worker/protocol.ts ./worker/protocol.ts
 COPY --from=builder /app/LICENSE ./LICENSE
 
 RUN groupadd --gid 10001 kovo \

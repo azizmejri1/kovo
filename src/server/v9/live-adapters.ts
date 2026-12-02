@@ -7,8 +7,7 @@
  * and native `Store` persistence + terminal run closure.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import { join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import type { Finding, HttpMethod } from '../../domain.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '../boundary/custody/principal.ts'
@@ -17,6 +16,7 @@ import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type G
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
 import { redact, type NamedSecret } from '../redact.ts'
+import { resolveAppAsset } from '../runtime/app-paths.ts'
 import { listMountedRepos, projectReposDir } from '../remediation/github-connector.ts'
 import { resolveProfilePoolForRole, type ResolvedModelProfile } from '../runtime/llm/model-settings.ts'
 import { BudgetExceededError } from '../runtime/llm/provider.ts'
@@ -84,7 +84,7 @@ const DIGEST_EDGE_RE = /ch\.edge\(\{\s*kind:\s*"value_binding",\s*fromHopId:\s*"
 const STEP_LINE_RE = /step_(\d+)\s*=\s*await\s+(?:ch\.step|ctx\.http_send)\([^\n]+/g
 const CTRL_LINE_RE = /ctrl\s*=\s*await\s+ch\.control\([^\n]+/
 const AS_FIELD_RE = /\bas:\s*"([^"]+)"/
-const SDK_DIR = resolve(fileURLToPath(new URL('../../../worker/kovo_verify', import.meta.url)))
+const SDK_DIR = resolveAppAsset('worker/kovo_verify', import.meta.url)
 
 const isNamedPersona = (p?: string): p is string => Boolean(p && p.trim() && !/^(?:anon|anonymous)$/i.test(p.trim()))
 const isKernelBindingLeaf = (raw: string): boolean => {
