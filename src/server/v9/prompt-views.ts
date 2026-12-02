@@ -13,7 +13,7 @@ import type { EvidenceBusEvent } from './evidence-bus.ts'
 import { SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
-  applyBasePath, enrichHypothesesWithServerActions, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
+  applyBasePath, enrichHypothesesWithServerActions, hasCorroboratedModernSaasLead, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
   type RuntimeServerAction,
 } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -171,16 +171,6 @@ function hasServerActionHint(h: DossierHypothesis): boolean {
   if (h.verificationHint?.actionId) return true
   if (h.verificationHint?.requiredHeaders?.some(hdr => hdr.toLowerCase().startsWith('next-action'))) return true
   return Boolean(h.routeOrAction?.toLowerCase().includes('next-action') || h.pathTemplate?.startsWith('action:'))
-}
-
-function hasCorroboratedModernSaasLead(h: DossierHypothesis): 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass' | null {
-  if (h.evidenceSource === 'sca_config') return 'sca_corroborated_cve'
-  const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
-  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
-  const anomaly = typeof h.anomalyKind === 'string' ? h.anomalyKind.toLowerCase() : ''
-  if (sink.includes('signed_url') || sink.includes('presign') || anomaly.includes('signed_url') || (anomaly === 'unbounded_upload' && auth.includes('content_length_range'))) return 'signed_url_upload_policy'
-  if (sink.includes('rate_limit') || auth.includes('forwarded_for') || anomaly.includes('forwarded_for') || anomaly.includes('rate_limit')) return 'xff_ratelimit_bypass'
-  return null
 }
 
 /** C14-A: same-parent nonexistent sibling of the live route (sca negative control); `undefined` without a concrete path. */

@@ -404,7 +404,7 @@ function parseVerificationHint(raw: unknown): VerificationHint | undefined {
 /** Parse and sanitize rich `CodeGuidedHypothesis` extension fields (shared by auditor & planner). */
 export function parseCodeGuidedFields(
   item: Record<string, unknown>, sourceFiles: readonly string[], primaryFile: string | undefined, defaultAppId?: string,
-): Pick<CodeGuidedHypothesis, 'appId' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint'> {
+): Pick<CodeGuidedHypothesis, 'appId' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint' | 'packageName' | 'advisoryId'> {
   const appId = nonEmptyStr(item.appId) ?? defaultAppId
   const rawEvidence = nonEmptyStr(item.evidenceSource)?.toLowerCase()
   const evidenceSource: HypothesisEvidenceSource = rawEvidence && VALID_EVIDENCE_SOURCES.has(rawEvidence as HypothesisEvidenceSource) ? rawEvidence as HypothesisEvidenceSource : 'llm_audit'
@@ -412,8 +412,8 @@ export function parseCodeGuidedFields(
   const authState = rawAuth && VALID_AUTH_STATES.has(rawAuth as CodeGuidedAuthState) ? rawAuth as CodeGuidedAuthState : undefined
   const extraFiles = Array.isArray(item.relatedFiles) ? item.relatedFiles.map(nonEmptyStr).filter((v): v is string => Boolean(v)).map(normRel) : []
   const related = [...new Set([...extraFiles, ...sourceFiles.slice(1).map(s => normRel(s.split(':')[0] ?? ''))])].filter(f => f.length > 0 && f !== primaryFile).slice(0, 8)
-  const verificationHint = parseVerificationHint(item.verificationHint)
-  return { ...(appId ? { appId } : {}), ...(related.length > 0 ? { relatedFiles: related } : {}), evidenceSource, ...(authState ? { authState } : {}), ...(verificationHint ? { verificationHint } : {}) }
+  const verificationHint = parseVerificationHint(item.verificationHint), packageName = nonEmptyStr(item.packageName)?.slice(0, 214), advisoryId = nonEmptyStr(item.advisoryId)?.slice(0, 80)
+  return { ...(appId ? { appId } : {}), ...(related.length > 0 ? { relatedFiles: related } : {}), evidenceSource, ...(authState ? { authState } : {}), ...(verificationHint ? { verificationHint } : {}), ...(packageName ? { packageName } : {}), ...(advisoryId ? { advisoryId } : {}) }
 }
 
 function inferAnomalyAuthState(anomaly: GuardAnomalySummary): CodeGuidedAuthState {
@@ -455,9 +455,9 @@ export function promoteDeterministicHypotheses(input: {
   }
   for (const s of input.scaLeads ?? []) {
     if (s.matchKind !== 'confirmed_config_match') continue
-    const unit = unitFor(s.appId, s.file), bp = normalizeBasePath(s.basePath ?? unit?.basePaths?.[0]), parsedRoute = s.routes?.length ? parseRouteToken(s.routes[0]!) : {}
+    const unit = unitFor(s.appId, s.file), bp = normalizeBasePath(s.basePath ?? unit?.basePaths?.[0]), route0 = s.routes?.find(r => !/\{[^}]*\}/.test(r)) ?? s.routes?.[0], parsedRoute = route0 ? parseRouteToken(route0) : {}
     const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined, origin = parsedRoute.origin ?? unit?.origins?.[0] ?? normOrigins[0]
-    const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : (s.routes?.[0] ? (bp ? applyBasePathToRouteToken(bp, s.routes[0]) : s.routes[0]) : undefined)
+    const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : (route0 ? (bp ? applyBasePathToRouteToken(bp, route0) : route0) : undefined)
     const baseHint: VerificationHint = s.verificationHint ?? {
       controlVsVariant: `Verify configured ${s.packageName}${s.version ? `@${s.version}` : ''} behavior at ${normRel(s.file)} with a benign control request vs protocol/header variant.`,
       inspectSignal: 'Inspect status divergence, security headers, or unexpected access under the matched configuration.',

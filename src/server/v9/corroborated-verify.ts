@@ -235,21 +235,89 @@ function routePatternMatchesLivePath(routeLiteral: string, livePath: string): bo
   return true
 }
 
-function extractBucketLiteralFromNode(node: ts.Node): string | null {
-  if (ts.isCallExpression(node)) {
-    const callee = getCalleeName(node.expression)
-    if ((callee === 'bucket' || callee === 'getContainerClient') && node.arguments.length >= 1 && isStringLikeLiteral(node.arguments[0]!)) {
-      const b = node.arguments[0]!.text.trim().toLowerCase()
-      return b || null
-    }
-  } else if (ts.isPropertyAssignment(node)) {
-    const propName = ts.isIdentifier(node.name) || isStringLikeLiteral(node.name) ? node.name.text : null
-    if (propName === 'Bucket' && isStringLikeLiteral(node.initializer)) {
-      const b = node.initializer.text.trim().toLowerCase()
-      return b || null
-    }
+/** Name→value map whose keys drop out once bound to two different values (same name reused across handler scopes). */
+class UnambiguousBindings {
+  private readonly values = new Map<string, string>()
+  private readonly ambiguous = new Set<string>()
+  /** Optional enclosing (file-level) scope consulted when this (handler-local) scope does not bind `name`. */
+  private readonly outer: UnambiguousBindings | undefined
+  constructor(outer?: UnambiguousBindings) { this.outer = outer }
+  set(name: string, value: string): void {
+    if (this.ambiguous.has(name)) return
+    const prev = this.values.get(name)
+    if (prev !== undefined && prev !== value) { this.values.delete(name); this.ambiguous.add(name); return }
+    this.values.set(name, value)
+  }
+  get(name: string): string | undefined { return this.values.get(name) ?? (this.ambiguous.has(name) ? undefined : this.outer?.get(name)) }
+}
+
+const unwrapExpr = (expr: ts.Expression): ts.Expression => {
+  let e = expr
+  while (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) e = e.expression
+  return e
+}
+
+/**
+ * C15-A: resolve a bucket-name expression to its string value: a literal, an in-file `const` string binding, or a
+ * `process.env.X || 'literal'` / `?? 'literal'` env-fallback (right operand first, then left).
+ */
+function resolveStringExpr(expr: ts.Expression, strings: UnambiguousBindings, depth = 0): string | null {
+  if (depth > 4) return null
+  const e = unwrapExpr(expr)
+  if (isStringLikeLiteral(e)) return e.text
+  if (ts.isIdentifier(e)) return strings.get(e.text) ?? null
+  if (ts.isBinaryExpression(e) && (e.operatorToken.kind === ts.SyntaxKind.BarBarToken || e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)) {
+    return resolveStringExpr(e.right, strings, depth + 1) ?? resolveStringExpr(e.left, strings, depth + 1)
   }
   return null
+}
+
+/**
+ * C15-A: `const name = 'literal'` / `const name = process.env.X || 'literal'` string bindings under `root` (names bound to two
+ * different values are dropped); `outer` is the enclosing file scope for a handler-local pass.
+ */
+function collectStringBindings(root: ts.Node, outer?: UnambiguousBindings): UnambiguousBindings {
+  const strings = new UnambiguousBindings(outer)
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer
+      && ts.isVariableDeclarationList(node.parent) && (node.parent.flags & ts.NodeFlags.Const) !== 0) {
+      const v = resolveStringExpr(node.initializer, strings)
+      if (v !== null) strings.set(node.name.text, v)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(root)
+  return strings
+}
+
+/** True when `node` sits inside any function body (handler-local, so never a file-scope binding other handlers may see). */
+function isInsideFunction(node: ts.Node): boolean {
+  for (let p: ts.Node | undefined = node.parent; p && !ts.isSourceFile(p); p = p.parent) if (ts.isFunctionLike(p)) return true
+  return false
+}
+
+/** True for an identifier used as a member/property NAME (e.g. `.bucket` in `storage.bucket(...)`), not a variable reference. */
+function isMemberNameIdentifier(id: ts.Identifier): boolean {
+  const p = id.parent
+  return (ts.isPropertyAccessExpression(p) || ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p)) && p.name === id
+}
+
+const BUCKET_CALLEES = new Set(['bucket', 'getContainerClient'])
+const BUCKET_PROPS = new Set(['Bucket', 'bucket'])
+
+function extractBucketLiteralFromNode(node: ts.Node, strings: UnambiguousBindings): string | null {
+  let raw: string | null = null
+  if (ts.isCallExpression(node)) {
+    const callee = getCalleeName(node.expression)
+    if (callee && BUCKET_CALLEES.has(callee) && node.arguments.length >= 1) raw = resolveStringExpr(node.arguments[0]!, strings)
+  } else if (ts.isPropertyAssignment(node)) {
+    const propName = ts.isIdentifier(node.name) || isStringLikeLiteral(node.name) ? node.name.text : null
+    if (propName !== null && BUCKET_PROPS.has(propName)) raw = resolveStringExpr(node.initializer, strings)
+  } else if (ts.isShorthandPropertyAssignment(node) && BUCKET_PROPS.has(node.name.text)) {
+    raw = strings.get(node.name.text) ?? null
+  }
+  const b = raw?.trim().toLowerCase()
+  return b || null
 }
 
 /**
@@ -273,15 +341,17 @@ export function resolveSignedUrlHandlerFromRepo(
   try { text = readFileSync(jailed.abs, 'utf8') } catch { return null }
 
   const sf = ts.createSourceFile(jailed.rel, text, ts.ScriptTarget.Latest, true)
-  const moduleBucketByVar = new Map<string, string>()
+  const stringBindings = collectStringBindings(sf)
+  const moduleBucketByVar = new UnambiguousBindings()
   const routeBindings: Array<{ readonly method: string; readonly path: string; readonly node: ts.CallExpression }> = []
   let declNode: ts.Node | null = null
 
   const scanFile = (node: ts.Node): void => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    // C15-A: only file-scope bucket bindings are shared; handler-local ones are read directly when inspecting that handler.
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && !isInsideFunction(node)) {
       let found: string | null = null
       const findInInit = (n: ts.Node): void => {
-        if (!found) found = extractBucketLiteralFromNode(n)
+        if (!found) found = extractBucketLiteralFromNode(n, stringBindings)
         if (!found) ts.forEachChild(n, findInInit)
       }
       findInInit(node.initializer)
@@ -332,8 +402,9 @@ export function resolveSignedUrlHandlerFromRepo(
   let hasSizeBound = false
   let hasAuthMw = false
   const scopedBuckets = new Set<string>()
+  const handlerStrings = collectStringBindings(targetNode, stringBindings)
   const inspectHandler = (node: ts.Node): void => {
-    const inlineBucket = extractBucketLiteralFromNode(node)
+    const inlineBucket = extractBucketLiteralFromNode(node, handlerStrings)
     if (inlineBucket) scopedBuckets.add(inlineBucket)
     if (ts.isCallExpression(node)) {
       const callee = getCalleeName(node.expression)
@@ -342,7 +413,7 @@ export function resolveSignedUrlHandlerFromRepo(
     } else if (ts.isIdentifier(node)) {
       if (AUTH_MW_SRC_RE.test(node.text)) hasAuthMw = true
       if (SIZE_BOUND_TOKEN_RE.test(node.text)) hasSizeBound = true
-      const boundBucket = moduleBucketByVar.get(node.text)
+      const boundBucket = isMemberNameIdentifier(node) ? undefined : moduleBucketByVar.get(node.text)
       if (boundBucket) scopedBuckets.add(boundBucket)
     } else if (isStringLikeLiteral(node)) {
       if (SIZE_BOUND_TOKEN_RE.test(node.text.trim())) hasSizeBound = true

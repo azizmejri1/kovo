@@ -17,7 +17,7 @@ import type { ContextForkManager } from './context-fork.ts'
 import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, recordControlLessVerifyRejection, recordStructuralVerifyReject, type VerifyDedupLedger } from './probing-helpers.ts'
+import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderVerifyCorroboratedReminder, type VerifyDedupLedger } from './probing-helpers.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHint } from './prompt-views.ts'
@@ -539,10 +539,11 @@ async function executeHttpSend(
   const unlockCount = crossHop.unlockCount + await probeMintedCapabilities(ctx, asset, minted, principalId, exchangeId, origin, pathTemplate)
   const asyncNextStepHint = buildAsyncNextStepHint(response.status, ctx.rawCapture(response)?.body ?? response.bodyText)
   const hasQueryToken = Boolean(effectiveSubPath.includes('?') || (sub.query && Object.keys(sub.query).length > 0))
-  const verifyHint = asyncNextStepHint ? undefined : buildVerifyHint(
+  const baseVerifyHint = asyncNextStepHint ? undefined : buildVerifyHint(
     method, pathTemplate, response.status, exchangeId, minted.length, unlockCount, capabilityId, principalId,
     { priorDeniedOnRoute, usedCapability: consumedCaps.length > 0, hasQueryToken },
-  )
+  ), corroboratedHint = renderVerifyCorroboratedReminder(asset.codeAuditHypotheses, { origin, status: response.status })
+  const verifyHint = [baseVerifyHint, corroboratedHint].filter(Boolean).join(' ') || undefined
   const retryHint = renderWritePersonaRetryHint({ method, pathTemplate, status: response.status, principalId, principals: ctx.deps.principals, allowedPrincipalIds: ctx.allowedPrincipalIds() })
   return outcomeSummary({
     status: response.status, exchangeId, wireSent: true,

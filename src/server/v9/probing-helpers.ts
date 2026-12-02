@@ -4,7 +4,8 @@
  *   1. Phase-0 `runtimeServerActions` (40/42-hex `Next-Action` IDs) joining into WB-1 routes & dossiers;
  *   2. App `basePath` preservation without stripping or double-prefixing;
  *   3. Run-wide control-less `verify_chain` retry cap (shared `VerifyDedupLedger`, hop-count agnostic) + pivot guidance;
- *   4. Identical structural (route mismatch / redacted-capability) `verify_chain` rejection cap (C9-A).
+ *   4. Identical structural (route mismatch / redacted-capability) `verify_chain` rejection cap (C9-A);
+ *   5. Modern-SaaS corroborated lead classification + the `verify_corroborated` reminder for live hints/nudges (C15-A).
  *
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
@@ -394,4 +395,41 @@ export function recordStructuralVerifyReject(ledger: VerifyDedupLedger, key: str
   const count = prev && prev.normalizedReason === normalizedReason ? prev.count + 1 : 1
   if (prev || bucket.size < MAX_TRACKED_VERIFY_REJECT_KEYS) bucket.set(key, { normalizedReason, count, lastReason: reason })
   return count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS ? { count, hint: STRUCTURAL_VERIFY_REJECT_HINT } : { count }
+}
+
+export type CorroboratedLeadKind = 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'
+type CorroboratedLeadView = Pick<CodeAuditHypothesis, 'origin' | 'sinkKind' | 'authCheck'> & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'evidenceSource'>>
+
+/** C14-A/C15-A: which modern-SaaS corroborated oracle (confirmed ONLY by `verify_corroborated`) a dossier lead maps to. */
+export function hasCorroboratedModernSaasLead(h: CorroboratedLeadView): CorroboratedLeadKind | null {
+  if (h.evidenceSource === 'sca_config') return 'sca_corroborated_cve'
+  const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
+  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
+  const anomaly = typeof h.anomalyKind === 'string' ? h.anomalyKind.toLowerCase() : ''
+  if (sink.includes('signed_url') || sink.includes('presign') || anomaly.includes('signed_url') || (anomaly === 'unbounded_upload' && auth.includes('content_length_range'))) return 'signed_url_upload_policy'
+  if (sink.includes('rate_limit') || auth.includes('forwarded_for') || anomaly.includes('forwarded_for') || anomaly.includes('rate_limit')) return 'xff_ratelimit_bypass'
+  return null
+}
+
+/** Live response statuses after which a corroborated-lead card is reminded to call `verify_corroborated`. */
+const CORROBORATED_HINT_STATUSES: ReadonlySet<number> = new Set([200, 201, 400, 422, 429])
+
+/**
+ * C15-A: concise `verify_corroborated` reminder when the active card carries modern-SaaS corroborated leads (restricted to
+ * leads on `origin` when given; leads without an origin always match). With `status`, only fires for live statuses that
+ * can complete a corroboration recipe. `undefined` when no corroborated lead applies.
+ */
+export function renderVerifyCorroboratedReminder(
+  leads: readonly CorroboratedLeadView[] | undefined, opts?: { readonly origin?: string; readonly status?: number },
+): string | undefined {
+  if (opts?.status !== undefined && !CORROBORATED_HINT_STATUSES.has(opts.status)) return undefined
+  const liveOrigin = opts?.origin ? normalizeOriginForKey(opts.origin) : undefined
+  const kinds = new Set<CorroboratedLeadKind>()
+  for (const h of leads ?? []) {
+    if (liveOrigin && h.origin && normalizeOriginForKey(h.origin) !== liveOrigin) continue
+    const kind = hasCorroboratedModernSaasLead(h)
+    if (kind) kinds.add(kind)
+  }
+  if (kinds.size === 0) return undefined
+  return `This card has corroborated lead(s) [${[...kinds].join(', ')}]: once the lead's recipe exchanges are recorded, call verify_corroborated({"kind":"${[...kinds][0]}",...}) per lead — verify_chain cannot confirm them.`
 }
