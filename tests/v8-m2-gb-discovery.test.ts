@@ -35,7 +35,6 @@ import {
   type AssignmentBriefRoute,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import { Execution } from '../src/server/execution.ts'
 import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import { MULTIHOP_CHAINS_SKILL, clearSkillsCache, loadSkill } from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
@@ -91,100 +90,6 @@ test('1a. buildAssignmentBriefPacket serializes publicOrigins and multi-origin r
     parsedMulti.routes.slice(0, 3).map(r => r.origin),
     [originA, originB, originC],
   )
-})
-
-test('1b. ExecReconPlanner.assignmentBriefForStep exposes sibling origins, top routes per origin, and sibling resourceSamples to Grey-Box workers', async t => {
-  const { storage } = makeStore(t, 'kovo-v8-m2-gb-multi-')
-  const originA = 'https://gateway.example.test'
-  const originB = 'https://auth-idp.example.test'
-  const originC = 'https://worker-export.example.test'
-  const setup = await setupApprovedRun(storage, { seeds: [originA, originB, originC], tier: 3, budgetRequests: 900 })
-  storage.updateRun(setup.runId, { phase: 'investigation', status: 'running' })
-
-  // Seed 6 endpoints per origin so per-origin cap (<= 4 per origin) and multi-origin discovery are exercised.
-  for (const [origin, prefix, baseRisk] of [
-    [originA, '/api/gw', 95],
-    [originB, '/api/idp', 85],
-    [originC, '/api/exp', 75],
-  ] as const) {
-    for (let i = 1; i <= 6; i += 1) {
-      storage.upsertEndpoint({
-        runId: setup.runId,
-        origin,
-        method: i % 2 === 0 ? 'POST' : 'GET',
-        pathTemplate: `${prefix}/r${i}`,
-        source: 'spa_crawl',
-        riskScore: baseRisk - i,
-      })
-    }
-  }
-
-  // Seed resource samples on sibling origins B and C (not just targetOrigin A).
-  storage.recordResourceSample({
-    runId: setup.runId,
-    origin: originB,
-    ownerPersona: 'actor_low',
-    resourceKey: 'inviteId',
-    resourceId: 'inv-sibling-b-101',
-    endpoint: '/api/idp/r1',
-    method: 'GET',
-  })
-  storage.recordResourceSample({
-    runId: setup.runId,
-    origin: originC,
-    ownerPersona: 'actor_low',
-    resourceKey: 'exportId',
-    resourceId: 'exp-sibling-c-202',
-    endpoint: '/api/exp/r1',
-    method: 'GET',
-  })
-
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  const internals = execution as unknown as Record<string, (...args: unknown[]) => unknown>
-  const briefText = internals.assignmentBriefForStep({
-    run: storage.run(setup.runId),
-    step: {
-      id: 'step-gb-multi',
-      title: 'Wave-1 grey-box scan on gateway',
-      hypothesis: 'Audit authorization boundaries across gateway endpoints.',
-      category: 'broken-access-control',
-      dependsOnFactIds: [],
-      dependsOnStepIds: [],
-    },
-    targetOrigins: [originA],
-    personas: [{ handle: 'actor_low', roleLabel: 'member (org_b)' }],
-    parentFacts: [],
-    confirmed: [],
-    detLeads: [],
-    maxTurns: 18,
-  }) as string | undefined
-
-  assert.ok(briefText, 'multi-origin Grey-Box brief must render')
-  assert.ok(Buffer.byteLength(briefText!, 'utf8') <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-  const parsed = JSON.parse(briefText!) as {
-    origin: string
-    publicOrigins?: string[]
-    routes: AssignmentBriefRoute[]
-    personas?: Array<{ handle: string; harvestedIds?: string[] }>
-  }
-  assert.equal(parsed.origin, originA)
-  assert.deepEqual(parsed.publicOrigins, [originA, originB, originC])
-
-  const countsByOrigin = new Map<string, number>()
-  for (const r of parsed.routes) {
-    assert.ok(r.origin, `multi-origin route ${r.method} ${r.path} must include origin`)
-    countsByOrigin.set(r.origin!, (countsByOrigin.get(r.origin!) ?? 0) + 1)
-  }
-  assert.ok((countsByOrigin.get(originA) ?? 0) >= 1 && (countsByOrigin.get(originA) ?? 0) <= 4)
-  assert.ok((countsByOrigin.get(originB) ?? 0) >= 1 && (countsByOrigin.get(originB) ?? 0) <= 4)
-  assert.ok((countsByOrigin.get(originC) ?? 0) >= 1 && (countsByOrigin.get(originC) ?? 0) <= 4)
-  assert.ok(parsed.routes.length <= 20)
-
-  const actor = parsed.personas?.find(p => p.handle === 'actor_low')
-  assert.ok(actor, 'persona must be present')
-  assert.ok(actor!.harvestedIds?.includes('inv-sibling-b-101'), 'must include sibling originB resourceSample')
-  assert.ok(actor!.harvestedIds?.includes('exp-sibling-c-202'), 'must include sibling originC resourceSample')
 })
 
 test('1c. workerInvestigationPrompt surfaces approved publicOrigins alongside targetOrigins', () => {
@@ -414,87 +319,6 @@ test('2c. createCheckpointOnlySessionGuard hard-blocks non-proof scripts after >
   })
   assert.equal(guard.consecutiveCount(), 0)
   assert.equal(guard.shouldBlockCheckpointOnlyScript(sealOnlyScript), false)
-})
-
-test('1d. Multi-origin 4KB brief reduction preserves >= 1 route per approved publicOrigin and avoids high-risk origin starvation', async t => {
-  const originA = 'https://portal.example.test'
-  const originB = 'https://idp.example.test'
-  const originC = 'https://exports.example.test'
-
-  // Force tight 4KB reduction with heavy baseline, confirmed refs, harvestedIds, linkedRoutes, and hopCheckpoint.
-  const heavy = buildAssignmentBriefPacket({
-    missionKind: 'class_scan',
-    origin: originA,
-    publicOrigins: [originA, originB, originC],
-    routes: [
-      { origin: originA, method: 'POST', path: '/api/a/one', riskScore: 95 },
-      { origin: originA, method: 'POST', path: '/api/a/two', riskScore: 94 },
-      { origin: originB, method: 'POST', path: '/api/b/one', riskScore: 80 },
-      { origin: originB, method: 'POST', path: '/api/b/two', riskScore: 79 },
-      { origin: originC, method: 'GET', path: '/api/c/one', riskScore: 70 },
-      { origin: originC, method: 'GET', path: '/api/c/two', riskScore: 69 },
-    ],
-    linkedRoutes: Array.from({ length: 8 }, (_, i) => ({ method: 'GET', path: `/api/linked/item-${i}`, riskScore: 60 })),
-    personas: [
-      { handle: 'actor_low', role: 'member (org_b)', harvestedIds: ['id-100001', 'id-100002', 'id-100003', 'id-100004', 'id-100005', 'id-100006'] },
-      { handle: 'actor_two', role: 'viewer (org_b)', harvestedIds: ['id-200001', 'id-200002', 'id-200003', 'id-200004'] },
-    ],
-    baseline: {
-      status: 200,
-      topLevelKeys: Array.from({ length: 12 }, (_, i) => `baseline_field_key_${i}`),
-      sampleNumericOrStateFields: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`state_metric_${i}`, `sample_value_${i}_abcdef`])),
-    },
-    alreadyConfirmedOnOrigin: Array.from({ length: 20 }, (_, i) => ({
-      method: 'GET',
-      path: `/api/already/confirmed/route-${i}`,
-      param: `param_${i}`,
-      cwe: 'CWE-639',
-      findingId: `fnd-${i}`,
-    })),
-    hopCheckpoint: {
-      branchKey: 'branch-multi-origin-1',
-      depth: 2,
-      targetHop: 3,
-      mode: 'pivot',
-      verifiedHops: [{ hop: 1, receiptId: 'ex-hop-1', capId: 'cap:hop_1:tok', kind: 'scoped_token', surface: 'http', at: '/api/a/one', binding: 'value_binding' }],
-      capabilityHandles: ['cap:hop_1:tok'],
-      nextGoal: { endpoint: '/api/b/one', goal: 'Advance cross-service capability into sibling origin and confirm terminal impact.' },
-    },
-  })
-  assert.ok(heavy.bytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE)
-  const parsedHeavy = JSON.parse(heavy.text) as { routes: AssignmentBriefRoute[] }
-  const keptOrigins = new Set(parsedHeavy.routes.map(r => r.origin))
-  assert.equal(keptOrigins.has(originA), true, 'originA route must survive 4KB reduction')
-  assert.equal(keptOrigins.has(originB), true, 'sibling originB route must survive 4KB reduction')
-  assert.equal(keptOrigins.has(originC), true, 'sibling originC route must survive 4KB reduction')
-
-  // Starvation check: 150 higher-risk endpoints on originA must NOT crowd out lower-risk sibling origins B & C.
-  const { storage } = makeStore(t, 'kovo-v8-m2-gb-starve-')
-  const setup = await setupApprovedRun(storage, { seeds: [originA, originB, originC], tier: 3, budgetRequests: 900 })
-  storage.updateRun(setup.runId, { phase: 'investigation', status: 'running' })
-  for (let i = 0; i < 150; i += 1) {
-    storage.upsertEndpoint({ runId: setup.runId, origin: originA, method: 'POST', pathTemplate: `/api/a/high-${i}`, source: 'spa_crawl', riskScore: 95 })
-  }
-  storage.upsertEndpoint({ runId: setup.runId, origin: originB, method: 'GET', pathTemplate: '/api/b/low-risk', source: 'spa_crawl', riskScore: 40 })
-  storage.upsertEndpoint({ runId: setup.runId, origin: originC, method: 'GET', pathTemplate: '/api/c/low-risk', source: 'spa_crawl', riskScore: 35 })
-
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  const internals = execution as unknown as Record<string, (...args: unknown[]) => unknown>
-  const briefText = internals.assignmentBriefForStep({
-    run: storage.run(setup.runId),
-    step: { id: 'step-starve', title: 'Wave-1 scan', hypothesis: 'Audit multi-origin surface.', category: 'broken-access-control', dependsOnFactIds: [], dependsOnStepIds: [] },
-    targetOrigins: [originA],
-    personas: [{ handle: 'actor_low', roleLabel: 'member (org_b)' }],
-    parentFacts: [],
-    confirmed: [],
-    detLeads: [],
-    maxTurns: 18,
-  }) as string | undefined
-  assert.ok(briefText)
-  const parsedStarve = JSON.parse(briefText!) as { routes: AssignmentBriefRoute[] }
-  assert.equal(parsedStarve.routes.some(r => r.origin === originB && r.path === '/api/b/low-risk'), true, 'originB route must not be starved')
-  assert.equal(parsedStarve.routes.some(r => r.origin === originC && r.path === '/api/c/low-risk'), true, 'originC route must not be starved')
 })
 
 test('4. Phase-0 discovery prefers low-privilege personas and never escalates to owner/admin on non-root seed/API endpoints', async t => {

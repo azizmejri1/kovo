@@ -7,9 +7,6 @@
  *  - duration-scaled defaults (600 s → 6k/25k/31k, 45 min → 12k/100k/112k) and explicit overrides;
  *  - `--budget-requests` / `--max-rps` plumbing (the old 2,000 literal is gone);
  *  - phase accounting (no borrowing in either direction);
- *  - a floor that exhausts its own allowance never stops the agent phase;
- *  - an exhausted agent allowance stops dispatch and ends as `agent_budget_exhausted`, not as a
- *    generic wall-clock stop;
  *  - meta/summary ingestion of both budgets and their measured consumption;
  *  - the legacy single-budget path (no split options/env) is unchanged.
  */
@@ -29,18 +26,15 @@ import {
   Execution,
   resolvePhaseRequestBudgets,
 } from '../src/server/execution.ts'
-import type { ChainStep, Run } from '../src/server/store.ts'
+import type { Run } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 type PhaseInternals = {
   beginFloorRequestPhase: (run: Run) => { floorBudget: number; agentBudget: number } | null
-  beginAgentRequestPhase: (run: Run) => { floorBudget: number; agentBudget: number } | null
   settleFloorRequestPhase: (runId: string, reason: string) => void
   phaseRequestRemaining: (run: Run) => number | null
-  driveInvestigation: (run: Run, profiles: readonly unknown[]) => void
-  startInvestigationStep: (run: Run, step: ChainStep, profiles: readonly unknown[]) => void
   recordFloorMetrics: (runId: string, reason: string) => void
 }
 
@@ -193,96 +187,6 @@ test('budget split: Phase B cannot borrow unused Phase-A allowance', async (t) =
 
   withSpend(storage, runId, 510) // 500 agent requests are gone
   assert.equal(phase.phaseRequestRemaining(storage.run(runId)), 0)
-})
-
-// ---------------------------------------------------------------------------------------------
-// Phase B honoring: dispatch stops only on the agent allowance
-// ---------------------------------------------------------------------------------------------
-
-function addReadyStep(storage: ReturnType<typeof makeStore>['storage'], run: Run): ChainStep {
-  const origin = run.candidates.find(c => run.approved.includes(c.id))!.origin
-  const assetIds = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.id)
-  const step = storage.addChainStep(run, {
-    title: 'Route authorization differential',
-    hypothesis: 'Cross-persona read differential on the named route.',
-    category: 'broken-access-control',
-    priority: 60,
-    targetAssetIds: assetIds,
-    sourceOrigins: [origin],
-  } as never)
-  storage.updateChainStep(step.id, { status: 'ready' })
-  return storage.listChainSteps(run.id, run.goalRevision).find(candidate => candidate.id === step.id)!
-}
-
-test('budget split: exhausted floor does not stop agent dispatch', async (t) => {
-  const { storage } = makeStore(t)
-  const { runId } = await setupApprovedRun(storage, { budgetRequests: 31_000 })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-  addReadyStep(storage, storage.run(runId))
-
-  const execution = new Execution(storage, {
-    floorRequestBudget: 6_000,
-    agentRequestBudget: 25_000,
-    deterministicSweep: false,
-  })
-  t.after(() => execution.stop())
-  const phase = internals(execution)
-  const dispatched: string[] = []
-  phase.startInvestigationStep = (_run, step) => { dispatched.push(step.id) }
-
-  // Simulate a floor that spent its whole allowance before Phase B begins.
-  phase.beginFloorRequestPhase(storage.run(runId))
-  withSpend(storage, runId, 6_000)
-  phase.settleFloorRequestPhase(runId, 'test')
-
-  phase.driveInvestigation(storage.run(runId), [{ id: 'profile', model: 'mock' }])
-  assert.equal(dispatched.length, 1, 'agent dispatch proceeds with its own allowance intact')
-  assert.equal(storage.run(runId).phase, 'investigation')
-})
-
-test('budget split: agent cap stops dispatch and ends as agent_budget_exhausted', async (t) => {
-  const { storage } = makeStore(t)
-  const { runId } = await setupApprovedRun(storage, { budgetRequests: 31_000 })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-  addReadyStep(storage, storage.run(runId))
-
-  const execution = new Execution(storage, {
-    floorRequestBudget: 6_000,
-    agentRequestBudget: 50,
-    deterministicSweep: false,
-  })
-  t.after(() => execution.stop())
-  const phase = internals(execution)
-  const dispatched: string[] = []
-  phase.startInvestigationStep = (_run, step) => { dispatched.push(step.id) }
-
-  // No floor lane: Phase B adopts the run at its baseline.
-  phase.driveInvestigation(storage.run(runId), [{ id: 'profile', model: 'mock' }])
-  assert.equal(dispatched.length, 1, 'the first assignment is dispatched')
-
-  // Spend the entire agent allowance while a ready step remains.
-  withSpend(storage, runId, 100)
-  phase.driveInvestigation(storage.run(runId), [{ id: 'profile', model: 'mock' }])
-
-  assert.equal(dispatched.length, 1, 'no further dispatch once the agent allowance is gone')
-  assert.equal(storage.run(runId).phase, 'verification', 'phase hands off honestly instead of waiting for the wall clock')
-
-  const exhausted = storage.eventsAfter(runId, 0, 500).filter(event => event.kind === 'request_budget.agent_exhausted')
-  assert.equal(exhausted.length, 1, 'agent exhaustion is reported exactly once')
-  const detail = exhausted[0]!.detail as Record<string, unknown>
-  assert.equal(detail.reason, 'agent_budget_exhausted')
-  assert.equal(detail.agentRequestBudget, 50)
-
-  const summary = storage.eventsAfter(runId, 0, 500)
-    .filter(event => event.kind === 'deterministic_floor.summary').at(-1)
-  assert.ok(summary, 'phase 3 records the floor summary')
-  const summaryDetail = summary!.detail as Record<string, unknown>
-  assert.equal(summaryDetail.terminationReason, 'agent_budget_exhausted')
-  assert.equal(summaryDetail.agentRequestBudget, 50)
-  assert.equal(summaryDetail.agentBudgetExhausted, true)
-  assert.equal(summaryDetail.floorRequestBudget, 6_000)
-  assert.equal(typeof summaryDetail.floorRequests, 'number')
-  assert.equal(typeof summaryDetail.agentRequests, 'number')
 })
 
 // ---------------------------------------------------------------------------------------------

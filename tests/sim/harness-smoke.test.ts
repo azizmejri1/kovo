@@ -1,5 +1,5 @@
 /**
- * Stream S0 smoke suite: fast static AST boundary gate + zero-LLM flight simulator foundation.
+ * Stream S0 smoke suite: fast static AST boundary gate + zero-LLM mock-provider foundation.
  *
  *   1. `scripts/check-boundaries-fast.ts` PASSES on the real repo and FAILS (exit 1, exact `file:line`)
  *      on a synthetic non-literal RegExp construction; its allowlists stay in parity with
@@ -7,8 +7,6 @@
  *   2. `createMockResponsesServer()` serves Responses API JSON + SSE (tool calls, text, usage), Chat
  *      Completions, matcher rules, chaos injection (429 + Retry-After, arg mutation), and the
  *      aggressive hallucinator strategy, with structured telemetry.
- *   3. `createFlightSim()` runs a REAL isolated `Execution` against a 2-origin loopback fixture with a
- *      scripted mock-LLM worker, persists brokered exchanges to SQLite, and tears down cleanly.
  *
  * Zero LLM cost, zero external network (127.0.0.1 only), zero Docker.
  */
@@ -28,7 +26,6 @@ import {
   PER_FILE_MAX_NON_LITERAL_REGEXP,
   runFastBoundaryChecks,
 } from '../../scripts/check-boundaries-fast.ts'
-import { createFlightSim } from './flight-sim.ts'
 import {
   aggressiveHallucinator,
   createMockResponsesServer,
@@ -328,71 +325,4 @@ test('aggressiveHallucinator probes, then pushes kovo_verify / proved settlement
   assert.deepEqual(mock.telemetry.matchedRules.map(r => r.ruleId), [
     'hallucinator:probe', 'hallucinator:verify:http_200', 'hallucinator:settle:metadata_wrapper',
   ])
-})
-
-// ---------------------------------------------------------------------------------------------
-// 3. Full-loop flight simulator (real Execution + real SQLite, loopback 2-origin fixture)
-// ---------------------------------------------------------------------------------------------
-
-test('flight-sim runs a real Execution against a 2-origin loopback fixture and inspects SQLite state', async t => {
-  const sim = await createFlightSim({
-    origins: [
-      { name: 'api', routes: { 'GET /api/v1/profile': { status: 200, json: { id: 'u1', role: 'member' } } } },
-      { name: 'svc', routes: { 'GET /internal/status': { status: 403, json: { error: 'forbidden' } } } },
-    ],
-    steps: [{
-      title: 'Cross-origin profile/status access boundary',
-      hypothesis: 'Check GET /api/v1/profile on {{origin:api}} and GET /internal/status on {{origin:svc}}.',
-    }],
-    provider: {
-      scriptedTurns: [
-        {
-          id: 'probe-both-origins',
-          match: { turn: 0, hasTool: 'request_http', stepTitle: 'Cross-origin profile/status access boundary' },
-          reply: ctx => {
-            const origins = [...`${ctx.systemPrompt}\n${ctx.userPrompt}`.matchAll(/http:\/\/127\.0\.0\.1:\d+/g)].map(m => m[0])
-            const api = origins.find(o => sim.origins.api!.url === o)!
-            const svc = origins.find(o => sim.origins.svc!.url === o)!
-            return mockToolCalls([
-              { name: 'request_http', arguments: { origin: api, method: 'GET', pathAndQuery: '/api/v1/profile' } },
-              { name: 'request_http', arguments: { origin: svc, method: 'GET', pathAndQuery: '/internal/status' } },
-            ], { label: 'probe-both' })
-          },
-        },
-        {
-          id: 'settle',
-          match: { hasTool: 'complete_intent', predicate: ctx => ctx.toolOutputs.length >= 2 },
-          reply: mockToolCall('complete_intent', { status: 'ruled_out', summary: 'Profile is own-tenant; internal status is denied (403).' }),
-        },
-      ],
-    },
-  })
-  t.after(() => sim.close())
-
-  const result = await sim.run({ timeoutMs: 8_000 })
-  const { state } = result
-  assert.equal(result.timedOut, false, `seeded step did not settle: ${JSON.stringify(state.stepCountsByStatus)}`)
-
-  // Real worker loop dispatched the scripted tool calls through the real broker to BOTH loopback origins.
-  assert.deepEqual(sim.origins.api!.requests.map(r => `${r.method} ${r.path}`), ['GET /api/v1/profile'])
-  assert.deepEqual(sim.origins.svc!.requests.map(r => `${r.method} ${r.path}`), ['GET /internal/status'])
-  assert.ok(sim.mock.telemetry.matchedRules.some(r => r.ruleId === 'probe-both-origins'))
-  assert.ok(sim.mock.telemetry.matchedRules.some(r => r.ruleId === 'settle'))
-
-  // SQLite state.
-  assert.equal(state.run?.id, sim.runId)
-  const seeded = state.steps.find(s => s.id === sim.seededStepIds[0])
-  assert.equal(seeded?.status, 'complete')
-  assert.equal(state.brokerExchanges.byOrigin[sim.origins.api!.url], 1)
-  assert.equal(state.brokerExchanges.byOrigin[sim.origins.svc!.url], 1)
-  assert.deepEqual(state.brokerExchanges.items.map(e => e.status).sort(), [200, 403])
-  assert.equal(state.findings.confirmed, 0, 'a clean ruled_out run must not confirm findings')
-  assert.equal(state.canceledSteps.count, 0)
-  assert.ok(Array.isArray(state.gbArchetypeSteps) && Array.isArray(state.capFanoutSteps))
-  assert.ok(state.capabilityNodes.count >= 0)
-
-  const dataDir = sim.dataDir
-  await sim.close()
-  assert.equal(existsSync(dataDir), false, 'flight-sim must remove its temp KOVO_DATA_DIR')
-  assert.notEqual(process.env.KOVO_DATA_DIR, dataDir, 'flight-sim must restore process env')
 })

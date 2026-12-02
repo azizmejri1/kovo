@@ -8,13 +8,12 @@
  */
 import type { z } from 'zod'
 import { plannerResponseSchema as dispatchPlannerResponseSchema, stripJsonFences } from './orchestration/assignments/exec-dispatch.ts'
-import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
-import { providerOptionsFor } from './provider-runtime-policy.ts'
-import { providerPool, type UsageCallback } from './runtime/llm/provider.ts'
+import { type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
+import { type UsageCallback } from './runtime/llm/provider.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from './persona-privilege.ts'
 import { formatBoundRoute, observedAuthFromMatrix } from './boundary/transport/route-binding.ts'
 import {
-  rankCapabilitiesForPlanner, serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
+  rankCapabilitiesForPlanner, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
 } from './discovery/graph/world-graph.ts'
 
 const DEFAULT_MAX_NEW_STEPS = 8

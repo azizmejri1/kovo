@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -25,7 +25,6 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
-import { captureVerifyCorpusRecord } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 
 const ORIGIN = 'https://app.example.test'
 const TEST_KEY = 'unit-test-signing-key-0123456789'
@@ -293,96 +292,6 @@ test('replay-v8-receipts classifies flipped, regressed, still-passing, still-fai
     assert.doesNotMatch(scrubbed, /"raw"/)
     const resigned = resignTranscriptForReplay(valid.transcript, TEST_KEY)
     assert.equal(resigned.entries?.every(e => typeof e.hostSignature === 'string' && e.hostSignature.length === 64), true)
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('captureVerifyCorpusRecord is opt-in, strips credentials/tokens, and replays cleanly', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'kovo-capture-hook-'))
-  try {
-    const { receipt, transcript } = buildValidTwoHopBundle()
-    // Attach sensitive auth headers, JWTs, and a named secret to verify zero leakage on disk
-    const dirtyTranscript: HostSignedTranscript = {
-      entries: (transcript.entries ?? []).map(e => ({
-        ...e,
-        hostSignature: 'deadbeef'.repeat(8),
-        step: {
-          ...e.step,
-          requestHeaders: {
-            Authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.sensitivePayload99.sig99',
-            Cookie: 'session_id=super_secret_cookie_val',
-            'X-Custom-Safe': 'ok',
-          },
-          responseHeaders: {
-            'Set-Cookie': 'sid=secret_set_cookie_val; HttpOnly',
-            'Content-Type': 'application/json',
-          },
-        },
-      })),
-    }
-
-    // Without env or captureDir -> strictly no-op
-    const prevEnv = process.env.KOVO_CAPTURE_VERIFY_CORPUS_DIR
-    delete process.env.KOVO_CAPTURE_VERIFY_CORPUS_DIR
-    try {
-      const skipped = captureVerifyCorpusRecord({
-        app: 'demo-app',
-        runId: 'run-noop',
-        receipt,
-        verification: {
-          confirmed: true,
-          chainId: receipt.chainId,
-          terminalVulnClass: receipt.terminalVulnClass,
-          replayMode: receipt.replayMode,
-          modeBVerified: false,
-          hopCount: 2,
-          verifiedEdges: [],
-          reason: 'Confirmed',
-        },
-        hostTranscript: dirtyTranscript,
-      })
-      assert.equal(skipped, null)
-    } finally {
-      if (prevEnv !== undefined) process.env.KOVO_CAPTURE_VERIFY_CORPUS_DIR = prevEnv
-    }
-
-    // With captureDir -> writes sanitized capture that replays cleanly
-    const written = captureVerifyCorpusRecord({
-      captureDir: dir,
-      app: 'demo-app',
-      runId: 'run-capture-1',
-      assignmentId: 'asgn-1',
-      receipt,
-      verification: {
-        confirmed: false,
-        chainId: receipt.chainId,
-        terminalVulnClass: receipt.terminalVulnClass,
-        replayMode: receipt.replayMode,
-        modeBVerified: false,
-        hopCount: 2,
-        verifiedEdges: [],
-        failedStage: 'terminal_impact',
-        rejectedBy: 'terminal_impact_unproven',
-        reason: 'Rejected with secret_needle_xyz',
-      },
-      hostTranscript: dirtyTranscript,
-      secrets: [{ value: 'secret_needle_xyz', placeholder: '[redacted:test]' }],
-    })
-    assert.ok(written, 'expected capture file to be written')
-    const rawDisk = readFileSync(written!, 'utf8')
-    assert.doesNotMatch(rawDisk, /eyJhbGciOiJIUzI1NiJ9/)
-    assert.doesNotMatch(rawDisk, /super_secret_cookie_val/)
-    assert.doesNotMatch(rawDisk, /secret_set_cookie_val/)
-    assert.doesNotMatch(rawDisk, /secret_needle_xyz/)
-    assert.doesNotMatch(rawDisk, /deadbeefdeadbeef/)
-    assert.match(rawDisk, /"X-Custom-Safe": "ok"/)
-
-    // Replay the captured file offline -> flips FAIL -> PASS with 0 errors
-    const report = await replayVerifyCorpus({ dir })
-    assert.equal(report.totalReplayed, 1)
-    assert.equal(report.flippedFailToPass.count, 1)
-    assert.equal(report.regressedPassToFail.count, 0)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

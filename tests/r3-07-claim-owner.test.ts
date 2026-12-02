@@ -3,22 +3,18 @@
  * R3-07 Assignment Claim Owner, Settlement Reporting & Phase-Agnostic Reaper Tests.
  *
  * Verifies:
- *  1. P0 hotfix (`runSourceFirstCodeAudit`): an `openSession` throw settles the assignment
- *     row as `failed` (clearing lease), emits `code_audit.failed`, removes the entry from
- *     `this.active` and `claimRegistry`, detaches the abort listener, and leaves
- *     `isRunTrackedActive(run.id) === false` so `deleteRun` succeeds cleanly.
- *  2. `settleOrReport` / `settleOrReportAsync`: emits `lifecycle.settlement_failed` on
+ *  1. `settleOrReport` / `settleOrReportAsync`: emits `lifecycle.settlement_failed` on
  *     unexpected failures, suppresses classified known races (`run_not_found`, `store_closed`,
  *     `already_terminal`, `aborted`), and never cascades if the reporter throws.
- *  3. Authoritative `claimAssignment()` / `ClaimHandle` + `run-safety-budgets.ts`:
+ *  2. Authoritative `claimAssignment()` / `ClaimHandle` + `run-safety-budgets.ts`:
  *     budgeted lease durations per kind, clamping telemetry (`assignment.lease_clamped`),
  *     `heartbeat()`, idempotent `settle()` with paired chain-step co-transitions,
  *     `[Symbol.dispose]()` / `release()` safety net, and non-clobbering of parked/settled rows.
- *  4. Phase-agnostic orphan reaper (`reapOrphanedRunningAssignments` & `Execution.wake()`):
+ *  3. Phase-agnostic orphan reaper (`reapOrphanedRunningAssignments` & `Execution.wake()`):
  *     reclaims orphaned `running` rows across `threat_model`, `investigation`, `verification`,
  *     and `retest` without a live owner handle while NEVER touching `waiting_approval` parked
  *     workers or legitimately long-running sessions holding a live `ClaimHandle`.
- *  5. `scripts/check-empty-catch.ts` AST ratchet passes below the pre-R3-07 baseline,
+ *  4. `scripts/check-empty-catch.ts` AST ratchet passes below the pre-R3-07 baseline,
  *     rejects newly introduced empty catches, and verifies claim-owner discipline.
  */
 import assert from 'node:assert/strict'
@@ -39,8 +35,6 @@ import {
   purgeActiveJobsForRun,
   reapOrphanedRunningAssignments,
 } from '../src/server/assignment-claim.ts'
-import { Execution } from '../src/server/execution.ts'
-import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   classifyKnownSettlementRace,
   settleOrReport,
@@ -52,7 +46,6 @@ import {
   resolveAssignmentLeaseBudget,
   resolveRunSafetyBudgets,
 } from '../src/server/run-safety-budgets.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
@@ -61,105 +54,7 @@ process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 const ORIGIN = 'https://claim-owner.r3-07.example.invalid'
 
-function fakeProfile(): ResolvedModelProfile {
-  return {
-    id: 'profile-r3-07',
-    name: 'Test Reasoning Profile',
-    provider: 'openrouter',
-    protocol: 'responses',
-    endpoint: 'http://127.0.0.1:1/v1',
-    model: 'test-model',
-    apiKey: 'sk-test-dummy-key',
-    enabled: true,
-    role: 'reasoning',
-    priority: 1,
-    timeoutMs: 10_000,
-    maxTokens: 1_024,
-  } as unknown as ResolvedModelProfile
-}
-
-function makeStubBackend(opts: { openSessionError?: Error } = {}): WorkerBackend {
-  return {
-    async run() { return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} } },
-    async verifyStaticAst(_aid, req) {
-      return {
-        verified: false, engine: req.engine, repo: req.repo, file: req.file,
-        startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-        codeExcerpt: '', matchCount: 0, durationMs: 1,
-      }
-    },
-    async openSession(): Promise<WorkerSession> {
-      if (opts.openSessionError) throw opts.openSessionError
-      return {
-        stage: async name => `/evidence/${name}`,
-        exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-        analyze: async () => ({ ok: true }),
-        sast: async req => ({ repo: req.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-        runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-        verifyStaticAst: async req => ({
-          verified: false, engine: req.engine, repo: req.repo, file: req.file,
-          startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-          codeExcerpt: '', matchCount: 0, durationMs: 1,
-        }),
-        close: async () => undefined,
-      }
-    },
-  }
-}
-
 describe('R3-07 Assignment Claim Owner, Settlement Reporting & Phase-Agnostic Reaper', () => {
-  test('P0 hotfix: runSourceFirstCodeAudit openSession throw settles assignment, clears active/handles, and leaves isRunTrackedActive false', async t => {
-    const { storage } = makeStore(t, 'kovo-r3-07-hotfix-')
-    const repoDir = mkdtempSync(join(tmpdir(), 'kovo-r3-07-repo-'))
-    let engine: Execution | undefined
-    try {
-      const { run } = await setupApprovedRun(storage, { environment: 'public', seeds: [ORIGIN], tier: 1 })
-      storage.updateRun(run.id, { phase: 'threat_model', status: 'running', capabilityTier: 1 })
-      mkdirSync(join(repoDir, 'app'), { recursive: true })
-      writeFileSync(join(repoDir, 'app', 'index.ts'), 'export const ok = true\n', 'utf8')
-
-      engine = new Execution(storage, {
-        backend: makeStubBackend({ openSessionError: new Error('docker daemon socket unavailable') }),
-      })
-      const engAny = engine as unknown as {
-        active: Map<string, unknown>
-        claimRegistry: AssignmentClaimRegistry
-        projectReposMount: (projectId: string) => { reposDir: string; mountedRepos: string[] }
-        startDeterministicLane: () => boolean
-      }
-      engAny.projectReposMount = () => ({ reposDir: repoDir, mountedRepos: ['app'] })
-      engAny.startDeterministicLane = () => false
-
-      const parentAbort = new AbortController()
-      await assert.rejects(
-        () => engine!.runSourceFirstCodeAudit(storage.run(run.id), [], [fakeProfile()], parentAbort.signal),
-        err => err instanceof Error && err.message.includes('docker daemon socket unavailable'),
-      )
-
-      const workers = storage.workerList(run.id).filter(w => w.title.includes('Source-First Code Audit'))
-      assert.equal(workers.length, 1, 'exactly one code audit assignment should exist')
-      assert.equal(workers[0]!.status, 'failed', 'assignment row must settle to failed on openSession throw')
-      assert.equal(workers[0]!.lease, null, 'lease must be cleared on failure')
-      assert.equal(workers[0]!.leaseExpiresAt, null, 'leaseExpiresAt must be cleared on failure')
-      assert.ok((workers[0]!.outcome ?? '').includes('docker daemon socket unavailable'))
-
-      const events = storage.eventsAfter(run.id, 0, 200)
-      assert.ok(events.some(e => e.kind === 'code_audit.failed'), 'must emit code_audit.failed event')
-
-      assert.equal(engAny.active.size, 0, 'this.active must not leak an entry after openSession throw')
-      assert.equal(engAny.claimRegistry.listForRun(run.id).length, 0, 'claimRegistry must not leak a handle')
-      assert.equal(engine.isRunTrackedActive(run.id), false, 'isRunTrackedActive must be false so deleteRun never hits RunDeleteBusyError')
-
-      // Aborting parent signal after cleanup must be a clean no-op
-      parentAbort.abort(new Error('late abort'))
-      const del = await engine.deleteRun(run.id)
-      assert.equal(del.deleted, true, 'deleteRun must succeed without RunDeleteBusyError')
-    } finally {
-      if (engine) await engine.stop()
-      rmSync(repoDir, { recursive: true, force: true })
-    }
-  })
-
   test('settleOrReport and settleOrReportAsync report unexpected errors and suppress classified known races', async () => {
     const reported: Array<{ runId: string; kind: string; message: string; detail?: Record<string, unknown> }> = []
     const reporter = (runId: string, kind: string, message: string, detail?: Record<string, unknown>) => {

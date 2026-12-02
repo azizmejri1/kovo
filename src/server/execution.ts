@@ -1,43 +1,30 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { resolve } from 'node:path'
 import { and, eq } from 'drizzle-orm'
 import { getAppRuntime, type AppRuntime, type KillSwitchState } from './app-runtime.ts'
 import {
   assetOriginForEnvironment,
   defaultWorkerConcurrency,
-  isLocalLabEnvEnabled,
   maxInlineVerifyRetries,
   maxWorkerConcurrency,
   type CheckCoverage,
   type Finding,
-  type ThreatModelSummary,
 } from '../domain.ts'
 import {
   authorizeStateChange,
   isLocalLabAutoApprovalOrigin,
-  evaluateTier3Approval,
   StateChangeApprovalLedger,
 } from './boundary/transport/approval-judge.ts'
 import {
-  codeAuditPrompt,
-  resolveSpecialistProfile,
-  routeStepToSpecialist,
-  runAgentSession,
-  wallClockSettlementMs,
   WarmSpecialistController,
-  type WorkerToolHandlers,
 } from './runtime/agent/agent-session.ts'
 import { getRunTokenTelemetrySummary, hasRunTokenTelemetry, type RunTokenTelemetrySummary } from './runtime/llm/token-telemetry.ts'
 import { RunSupervisorRegistry } from './orchestration/index.ts'
-import { createAgentTraceFromEnv, type AgentTrace } from './runtime/agent/agent-trace.ts'
 import {
   BrokerDenied,
   RequestBroker,
   type BrokerExchangeResult,
-  type BrokerHttpRequest,
   type BrokerOptions,
-  type BrokerRaceBurstResult,
   type Grant,
 } from './boundary/transport/broker.ts'
 import { CanaryBroker, scanSecondOrderMarkers, type SecondOrderStore } from './boundary/transport/canary-broker.ts'
@@ -54,17 +41,11 @@ import {
   defaultEngineMaxDurationMs,
   defaultEngineMaxRequests,
   deterministicWallMarginMs,
-  stagingProbeTag,
 } from './discovery/detectors/deterministic-engine.ts'
 import { proofReceiptMode } from './proof-receipt.ts'
 import { VERIFY_RPC_SDK_VERSION } from './verify/rpc/verify-rpc.ts'
-import { buildBrokeredTransportHandlers } from './boundary/transport/exec-brokered-transport.ts'; import { MAX_ORIGIN_HINT_ROUTES } from './boundary/transport/origin-route-hint.ts'
-import {
-  createExchangeRecorder,
+ import {
   findFindingRow,
-  llmRunHooks,
-  publicPersonasFromGrant,
-  recordBrokerExchange,
   type ExecActiveJob,
   type ExecCoordinatorTask,
   type ExecCoreServices,
@@ -72,22 +53,17 @@ import {
 import { ExecFloorLane } from './orchestration/assignments/exec-floor-lane.ts'
 import {
   ExecReconPlanner,
-  MAX_WORKSPACE_DIGEST_BYTES,
-  buildWorkspaceSourceDigest,
 } from './orchestration/planner/exec-recon-planner.ts'
-export { MAX_WORKSPACE_DIGEST_BYTES, buildWorkspaceSourceDigest } from './orchestration/planner/exec-recon-planner.ts'
 import { ExecVerifier } from './verify/inline/exec-verify.ts'
-import { ExecWorkerRunner, type ExecBrokeredTransportContext } from './orchestration/assignments/exec-worker-runner.ts'
+import { ExecWorkerRunner } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
 import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './remediation/github-connector.ts'
-import { joinScanStartRepoSync, prefetchScanStartRepoSync, scaleRunWorkerConcurrency } from './orchestration/startup-parallel.ts'
-export { decideNext } from './graph-coordinator.ts'
+import { joinScanStartRepoSync, prefetchScanStartRepoSync } from './orchestration/startup-parallel.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
 import { assertV9ModelConfigured, closeUnsettledV9Run, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
 import {
   privateModelProfiles,
-  resolveProfilePoolForRole,
   type ResolvedModelProfile,
 } from './runtime/llm/model-settings.ts'
 import { drainPendingOob, scheduleFinalReport, type OobDrainOptions, type OobDrainResult } from './orchestration/assignments/oob-drain.ts'
@@ -96,17 +72,14 @@ import { PersonaAuthManager, type PersonaSessionClone } from './boundary/auth/pe
 import { personaSecrets, resolveRunPersonas } from './boundary/custody/vault.ts'
 import { ProbePlanRegistry } from './orchestration/frontier/probe-plan.ts'
 import type { CodeDataflowSlice, CodeToRuntimeHypothesis } from './discovery/graph/program-graph.ts'
-import { BudgetExceededError } from './runtime/llm/provider.ts'
 import { redact, type NamedSecret } from './redact.ts'
 import { buildInlineVerifyFeedback } from './verify/replay/replay-verifier.ts'
 import {
   HOST_PLANNER_PRODUCER,
   PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
-  PHASE_A_FLOOR_WALL_CLOCK_SHARE,
   PhaseRequestBudgetTracker,
   RunActor,
   RunTier3ApprovalCoordinator,
-  codeAuditSettlementMessage,
   deriveRunActorState,
   drainTimedOutRunActor,
   installRunActorRejectionGuard,
@@ -118,11 +91,7 @@ import {
   recordVerificationOrRetestFailure,
   resolvePhaseAFloorWallClockMs,
   resolveRunTenantId,
-  resolveSourceAuditMaxTurns,
-  resolveSourceAuditSettlementMs,
-  resolveSourceAuditWallClockMs,
   rollbackRejectedWorkerSpawn,
-  settleCodeAuditSuspects,
   teardownRunStaging,
   trackDetLeadFactForRun,
   type RunActorDisposeOptions,
@@ -134,30 +103,15 @@ export {
   PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
   PHASE_A_FLOOR_MIN_WALL_CLOCK_MS,
   PHASE_A_FLOOR_WALL_CLOCK_SHARE,
-  SOURCE_AUDIT_DEFAULT_WALL_CLOCK_MS,
-  SOURCE_AUDIT_MAX_WALL_CLOCK_MS,
-  SOURCE_AUDIT_MIN_WALL_CLOCK_MS,
-  SOURCE_AUDIT_SETTLEMENT_SHARE,
-  SOURCE_AUDIT_SHORT_RUN_MAX_TURNS,
-  SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS,
-  SOURCE_AUDIT_WALL_CLOCK_SHARE,
-  codeAuditSettlementMessage,
-  promoteSemanticAuditSuspects,
   recordVerificationOrRetestFailure,
   resolvePhaseAFloorWallClockMs,
-  resolveSourceAuditMaxTurns,
-  resolveSourceAuditSettlementMs,
-  resolveSourceAuditWallClockMs,
   rollbackRejectedWorkerSpawn,
-  settleCodeAuditSuspects,
 } from './run-actor.ts'
 import type { RunDrainReport } from './run-context.ts'
-import { approvalRequests, findings } from './storage/schema.ts'
+import { findings } from './storage/schema.ts'
 import { ScopedBrowser } from './boundary/browser/scoped-browser.ts'
 import { bindScopedBrowserToGrant, registerScopedBrowserForRun, unregisterScopedBrowserForRun } from './verify/script/verify-support.ts'
-import { runThreeStageSemanticAudit, toChainStepInputs, type SemanticAuditSuspect } from './discovery/audit/semantic-audit.ts'
 import { cloneWorkerPersona } from './session-isolation.ts'
-import { buildStaticWorkspaceSnapshotInWorker } from './static-workspace-snapshot.ts'
 import {
   assessmentAssignments,
   dataDirectory,
@@ -171,45 +125,31 @@ import {
   type Run,
   type Store,
 } from './store.ts'
-import type { DifferentialProbeClass } from './surface-engine.ts'
-import { consumeBurstInstance, planTier3ApprovalTargets, registerStateChangeGrant } from './tier3-approval.ts'
-import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from './runtime/sandbox/worker-backend.ts'
+import { consumeBurstInstance } from './tier3-approval.ts'
+import { LinuxWorkerBackend, type WorkerBackend } from './runtime/sandbox/worker-backend.ts'
 export { DEFAULT_OOB_DRAIN_MS, OOB_DRAIN_POLL_MS, resolveOobDrainMs } from './orchestration/assignments/oob-drain.ts'
 export { selectRankedProbeTargets, type Phase0GraphwireExtras, type Phase0ProbePlanSummary } from './orchestration/frontier/probe-plan.ts'
 export { extractResourceRefsFromExchange as extractPersonaResourcesFromExchange } from './store.ts'
 import {
   diminishingReturnsDryThreshold,
   resolvePhaseRequestBudgets,
-  resolveFloorLaneMode,
-  computeDynamicStepBudget,
   STRANDED_READY_STOP_REASONS,
   DISPATCH_FUNNEL_COUNT_KEYS,
   emptyDispatchFunnel,
   permanentlyBlockedStepIds,
   dispatchableReadySteps,
-  isStepOriginUnavailable,
-  reconcileUnavailableOriginSteps,
   planMultiTrialExpansion,
   evaluateDispatchStop,
   circuitBreakAction,
-  DET_LEAD_CONCURRENT_CAP,
   ReinvestigationGuard,
   RunOrchestrationStateStore,
   isDetLeadDispatchStep,
-  isMultiHopChainStep,
-  parseEnvPhaseBConcurrencyOverride,
-  type PhaseBConcurrencySnapshot,
   countConsecutiveDrySteps,
-  computeHostTiers,
-  resolveAssignmentBudget,
-  CODE_AUDIT_WAVE1_MAX_STEPS,
-  convertCodeAuditSuspectsToChainSteps, openChainHoldForRun, queueDeferredCodeAuditSuspects,
+  openChainHoldForRun, 
   type FrontierWaveController,
-  type DeterministicSweepMode,
   type PhaseRequestBudgets,
   type DispatchStopReason,
   type DispatchFunnelCounts,
-  type AssignmentBudget,
   type AssignmentThroughputMetrics,
   type RunOobDrainSummary,
   type RunOrchestrationState,
@@ -280,16 +220,14 @@ export interface ExecutionOptions {
   personaAuth?: PersonaAuthManager
   labRunner?: LabRunner
   /**
-   * Explicit `--no-llm` deterministic path. When true the deterministic engine replaces the legacy
-   * M1 no-profile fallback. When false (default) the M1 fallback is untouched.
+   * Explicit `--no-llm` deterministic path: the deterministic engine runs and no model profile is
+   * ever loaded. When false (default) pure v9 owns every live run (it fails loudly without a model).
    */
   deterministicOnly?: boolean
   /**
-   * v6 Phase 1: run the deterministic floor as a concurrent, isolated sibling lane on **every**
-   * agentic run. Default ON; `deterministicSweep: false` (or `KOVO_DETERMINISTIC_SWEEP=0`) is
-   * an operator kill switch, and `'always'` bypasses the resumed-run guard. The lane never blocks
-   * dispatch, never consumes specialist worker slots, never cancels steps and never hides
-   * confirmed routes.
+   * @deprecated Inert since Kill-v8 Stage 2: the v6 agentic floor sibling lane it toggled was deleted with
+   * the v8 engine (pure v9 owns live runs; `--no-llm` always runs the deterministic engine). Accepted only
+   * so existing callers compile; scheduled for removal in Kill-v8 Stage 3.
    */
   deterministicSweep?: boolean | 'always'
   /**
@@ -344,7 +282,6 @@ export class Execution {
   private readonly dispatchFunnels = this.runState.mapView('dispatchFunnel')
   private readonly strandedReadyEvents = this.runState.mapView('strandedReadyEvents')
   private readonly reinvestigationGuards = this.runState.mapView('reinvestigationGuard')
-  private readonly recordedPersonaResources = this.runState.mapView('recordedPersonaResources')
   private readonly circuitNotified = this.runState.prefixedSetView('circuitNotified', ':')
   private readonly runAuthStarted = this.runState.mapView('runAuthStarted')
   private readonly runAuthInFlight = this.runState.mapView('runAuthInFlight')
@@ -359,8 +296,6 @@ export class Execution {
   private readonly deterministicInFlight = this.runState.prefixedSetView('deterministicInFlight', ':')
   private readonly deterministicCompleted = this.runState.prefixedSetView('deterministicCompleted', ':')
   private readonly deterministicOnly: boolean
-  /** Slice 3 concurrent lane bookkeeping (never reuses the deterministicInFlight/Completed sets). */
-  private readonly deterministicSweep: DeterministicSweepMode
   /** Host-level default wall-clock (explicit option > `KOVO_MAX_DURATION_MS` > base); per-run readers use `runMaxDurationMs(run)`. */
   private readonly maxDurationMs: number
   /** C2-B: per-run workload-scaled wall-clock budget, resolved + persisted once (`run.wall_clock_budget`). */
@@ -389,8 +324,6 @@ export class Execution {
   private readonly providerStallTimeoutsByRun = this.runState.mapView('providerStallTimeouts')
   private readonly providerStallWallSavedByRun = this.runState.mapView('providerStallWallSaved')
   private readonly wallClockRotationsByRun = this.runState.mapView('wallClockRotations')
-  private readonly wallClockRotatedAssignments = new Set<string>()
-  private readonly warmSecretEpochByRun = this.runState.mapView('warmSecretEpoch')
   private readonly warmPoolPolicyRotationsByRun = this.runState.mapView('warmPoolPolicyRotations')
   private readonly lastAssignmentMetrics = new Map<string, AssignmentThroughputMetrics>()
   private readonly agenticFloorDispatchedAt = this.runState.mapView('agenticFloorDispatchedAt')
@@ -448,7 +381,6 @@ export class Execution {
   constructor(storage: Store, options: ExecutionOptions = {}) {
     this.storage = storage
     this.deterministicOnly = options.deterministicOnly === true
-    this.deterministicSweep = resolveFloorLaneMode(options.deterministicSweep)
     this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs)
     this.maxDurationMs = this.wallClock.defaultMs
     this.onCheckpoint = options.onCheckpoint
@@ -609,35 +541,10 @@ export class Execution {
       spawnRunTask: (runId, label, fn, opts) => this.spawnRunTask(runId, label, fn, opts),
     })
     this.workerRunner = new ExecWorkerRunner({
-      ...core, personaAuth: this.personaAuth, board: this.board, verifier: this.verifier, reconPlanner: this.reconPlanner,
-      recordedPersonaResources: this.recordedPersonaResources, workerSessionClones: this.workerSessionClones,
-      boardHandleByAssignment: this.boardHandleByAssignment, warmSecretEpochByRun: this.warmSecretEpochByRun,
-      warmPoolPolicyRotationsByRun: this.warmPoolPolicyRotationsByRun, wallClockRotatedAssignments: this.wallClockRotatedAssignments,
-      wallClockRotationsByRun: this.wallClockRotationsByRun, providerStallTimeoutsByRun: this.providerStallTimeoutsByRun,
-      providerStallTurnsByRun: this.providerStallTurnsByRun, providerStallRetriesByRun: this.providerStallRetriesByRun,
-      providerStallWallSavedByRun: this.providerStallWallSavedByRun, proofObligationByRun: this.proofObligationByRun,
-      gapValidationByRun: this.gapValidationByRun, earlyExitTurnsSavedByRun: this.earlyExitTurnsSavedByRun,
-      assignmentWallByRun: this.assignmentWallByRun, completedAssignmentWallByRun: this.completedAssignmentWallByRun,
-      turnLatencyByRun: this.turnLatencyByRun, approvedOriginsSet, permitted, buildGrant, projectReposMount,
-      authorize: job => this.authorize(job),
+      ...core, reconPlanner: this.reconPlanner, workerSessionClones: this.workerSessionClones, approvedOriginsSet,
       check: job => this.check(job),
       parseOriginForRun: (run, raw) => this.parseOriginForRun(run, raw),
-      stageProjectSpecs: (projectId, session, signal) => this.stageProjectSpecs(projectId, session, signal),
       safeEvent: (runId, kind, msg, detail) => this.safeEvent(runId, kind, msg, detail),
-      ensureCanaryListenerForRun: (run, ignore) => this.ensureCanaryListenerForRun(run, ignore),
-      phaseRequestRemaining: run => this.phaseRequestRemaining(run),
-      markEndpointCoverage: (run, o, m, p, c) => this.markEndpointCoverage(run, o, m, p, c),
-      scanSecondOrderExchange: (run, aid, res, exId, mt) => this.scanSecondOrderExchange(run, aid, res, exId, mt),
-      postCanaryLead: (run, input) => this.postCanaryLead(run, input),
-      boardTurnDelta: (run, handle, seq) => this.boardTurnDelta(run, handle, seq),
-      ensureRunTrace: (run, profiles) => this.ensureRunTrace(run, profiles),
-      capabilityVaultFor: runId => this.capabilityVaultFor(runId),
-      executeInlineVerification: (...a) => this.executeInlineVerification(...a),
-      persistAgentScriptProof: (...a) => this.persistAgentScriptProof(...a), cancelSiblingTrialsForStep: (...a) => this.cancelSiblingTrialsForStep(...a),
-      alreadyConfirmedRefs: (...a) => this.alreadyConfirmedRefs(...a),
-      detLeadSummaries: (...a) => this.detLeadSummaries(...a),
-      assignmentBriefForStep: (...a) => this.assignmentBriefForStep(...a),
-      buildBrokeredTransportHandlers: ctx => this.buildBrokeredTransportHandlers(ctx),
     })
     this.tier3Approvals = new RunTier3ApprovalCoordinator({
       storage: this.storage,
@@ -674,13 +581,6 @@ export class Execution {
     )
   }
 
-  private async ensureCanaryListenerForRun(run: Run, ignoreErrors = false): Promise<void> {
-    const project = this.storage.project(run.projectId)
-    if (this.isCanaryListenerConfigured() || (project.environment === 'local-lab' && isLocalLabEnvEnabled())) {
-      const p = this.canaryBroker.startListener({ enableDns: this.isCanaryDnsConfigured() })
-      await (ignoreErrors ? p.catch(() => undefined) : p)
-    }
-  }
 
   /** Wake-loop liveness: settle terminal-assignment roster members, then run the emit-only checker on the same live set. */
   private emitRunLiveness(run: Run): void {
@@ -693,20 +593,6 @@ export class Execution {
     try { this.storage.event(runId, kind, message, detail) } catch { /* telemetry is best-effort */ }
   }
 
-  private async stageProjectSpecs(
-    projectId: string,
-    session: Awaited<ReturnType<WorkerBackend['openSession']>>,
-    signal: AbortSignal,
-  ): Promise<Array<{ name: string; kind: string; origin?: string | null; stagedPath?: string }>> {
-    const staged: Array<{ name: string; kind: string; origin?: string | null; stagedPath?: string }> = []
-    for (const [idx, spec] of this.storage.listProjectSpecsFull(projectId).slice(0, 8).entries()) {
-      try {
-        const stagedPath = await session.stage(`specs/spec-${idx + 1}.txt`, spec.content.slice(0, 1_500_000), signal)
-        staged.push({ name: spec.name, kind: spec.kind, origin: spec.origin, stagedPath })
-      } catch { /* skip oversized */ }
-    }
-    return staged
-  }
 
   private parseOriginForRun(run: Run, raw: string): string {
     const project = this.storage.project(run.projectId)
@@ -1090,33 +976,6 @@ export class Execution {
     } catch { /* snapshot capture is best-effort; never disturb the engine */ }
   }
 
-  /**
-   * Opt-in trace writer (v5.1 fast loop). Returns `null` unless KOVO_TRACE_DIR /
-   * KOVO_TRACE enabled tracing. Never throws: a trace failure must not disturb a run.
-   */
-  private ensureRunTrace(
-    run: Run,
-    profiles: readonly ResolvedModelProfile[] = [],
-  ): AgentTrace | null {
-    const existing = this.runTraces.get(run.id)
-    if (existing) return existing
-    try {
-      let app = run.id.slice(0, 8)
-      try { app = this.storage.project(run.projectId).name } catch { /* project may be gone */ }
-      const trace = createAgentTraceFromEnv({
-        gitSha: process.env.KOVO_GIT_SHA?.trim() || 'unknown',
-        app,
-        seed: process.env.KOVO_BENCH_SEED ?? null,
-        mode: this.deterministicOnly ? 'deterministic' : 'agentic',
-        model: profiles[0]?.model ?? 'none',
-      })
-      if (!trace) return null
-      this.runTraces.set(run.id, trace)
-      return trace
-    } catch {
-      return null
-    }
-  }
 
   private traceLifecycle(runId: string, kind: 'lane_start' | 'lane_end' | 'checkpoint' | 'verdict' | 'abort', payload: Record<string, unknown> = {}) {
     const trace = this.runTraces.get(runId)
@@ -1493,19 +1352,13 @@ export class Execution {
   private postApprovalCard(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalCard']>[2], secrets: readonly NamedSecret[] = []): BoardMessageRow | null { return this.board.postApprovalCard(run, assignmentId, input, secrets) }
   private postApprovalResolution(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalResolution']>[2]): void { this.board.postApprovalResolution(run, assignmentId, input) }
   private postCanaryLead(run: Run, input: Parameters<ExecBoardManager['postCanaryLead']>[1]): BoardMessageRow | null { return this.board.postCanaryLead(run, input) }
-  private boardTurnDelta(run: Run, handle: string, lastReadSeq: number): { text: string; cursor: number } { return this.board.boardTurnDelta(run, handle, lastReadSeq) }
   private routeOperatorBoardMessages(run: Run): void { this.board.routeOperatorBoardMessages(run) }
 
   private runEngineInvestigation(...a: Parameters<ExecFloorLane['runEngineInvestigation']>) { return this.floorLane.runEngineInvestigation(...a) }
 
   private verifyReplaySpecJob(...a: Parameters<ExecVerifier['verifyReplaySpecJob']>) { return this.verifier.verifyReplaySpecJob(...a) }
-  private persistAgentScriptProof(...a: Parameters<ExecVerifier['persistAgentScriptProof']>) { return this.verifier.persistAgentScriptProof(...a) }
-  private executeInlineVerification(...a: Parameters<ExecVerifier['executeInlineVerification']>) { return this.verifier.executeInlineVerification(...a) }
   private baselineFinding(...a: Parameters<ExecVerifier['baselineFinding']>) { return this.verifier.baselineFinding(...a) }
 
-  private alreadyConfirmedRefs(...a: Parameters<ExecReconPlanner['alreadyConfirmedRefs']>) { return this.reconPlanner.alreadyConfirmedRefs(...a) }
-  private detLeadSummaries(...a: Parameters<ExecReconPlanner['detLeadSummaries']>) { return this.reconPlanner.detLeadSummaries(...a) }
-  private assignmentBriefForStep(...a: Parameters<ExecReconPlanner['assignmentBriefForStep']>) { return this.reconPlanner.assignmentBriefForStep(...a) }
 
   /** Return (or lazily create) the single run-scoped Layer-1 DerivedCapabilityVault shared across all workers. */
   capabilityVaultFor(runId: string): DerivedCapabilityVault {
@@ -1517,15 +1370,6 @@ export class Execution {
   /** Return the run-scoped v8 FrontierWaveController bound to Store's CapabilityLedger. */
   frontierControllerFor(runId: string): FrontierWaveController {
     return this.reconPlanner.frontierControllerFor(runId)
-  }
-
-  /**
-   * Record a negative-edge settlement (`invariant_enforced_hardened` | `control_blocked_cleanly` |
-   * `decoy_guard_verified`) into `CapabilityLedger` and `FrontierWaveController` so dead-end
-   * branches prune after 2 strikes and sibling workers skip re-probing them.
-   */
-  recordNegativeEdgeCoverage(...a: Parameters<ExecWorkerRunner['recordNegativeEdgeCoverage']>) {
-    return this.workerRunner.recordNegativeEdgeCoverage(...a)
   }
 
   /**
@@ -1629,13 +1473,7 @@ export class Execution {
     }
   }
 
-  private executeApprovedRaceBurst(...a: Parameters<RunTier3ApprovalCoordinator['executeApprovedRaceBurst']>) {
-    return this.tier3Approvals.executeApprovedRaceBurst(...a)
-  }
 
-  private executeApprovedBatch(...a: Parameters<RunTier3ApprovalCoordinator['executeApprovedBatch']>) {
-    return this.tier3Approvals.executeApprovedBatch(...a)
-  }
 
   private waitForTier3Approval(...a: Parameters<RunTier3ApprovalCoordinator['waitForTier3Approval']>) {
     return this.tier3Approvals.waitForTier3Approval(...a)
@@ -2087,7 +1925,6 @@ export class Execution {
     }
   }
 
-
   // --- Phase 2: Closed-Loop Investigation & Debounced Stateless Planner ---
 
   private expandEligibleMultiTrialSteps(run: Run) {
@@ -2261,9 +2098,6 @@ export class Execution {
     const effectiveMaxDurationMs = this.runMaxDurationMs(run)
     return resolvePhaseAFloorWallClockMs(effectiveMaxDurationMs, { hasProfiles: true }) ?? PHASE_A_FLOOR_MAX_WALL_CLOCK_MS
   }
-
-
-
 
   /**
    * Abort the lane and wait for a fast settle. Callers gate the Phase-3 transition on the
@@ -2621,98 +2455,7 @@ export class Execution {
     )
   }
 
-  /**
-   * v6 staging: apply the run tag to an agent-tool request (headers + entity-creating values).
-   * Returns a skip reason for a mutation that cannot be tagged safely; callers must not send it.
-   */
-  private stagingTagAgentRequest(input: {
-    runId: string
-    grant: Grant
-    mode: 'prod_readonly' | 'staging_isolated' | 'ephemeral_lab'
-    entityTag: string
-    method: string
-    pathAndQuery: string
-    probeClass?: string
-    jsonBody?: unknown
-  }): { headers: Record<string, string>; jsonBody?: unknown; skipped?: string } {
-    const staging = stagingProbeTag({
-      environmentMode: input.mode,
-      entityTag: input.entityTag,
-      runId: input.runId,
-      method: input.method,
-      probeClass: (input.probeClass as DifferentialProbeClass | undefined) ?? 'mass_assignment',
-      pathAndQuery: input.pathAndQuery,
-      mutates: !/^(?:GET|HEAD|OPTIONS)$/i.test(input.method),
-      ...(input.jsonBody && typeof input.jsonBody === 'object' && !Array.isArray(input.jsonBody)
-        ? { jsonBody: input.jsonBody as Record<string, unknown> }
-        : {}),
-    })
-    if (staging.action === 'skip') {
-      this.stagingUntaggedSkipped.set(input.runId, (this.stagingUntaggedSkipped.get(input.runId) ?? 0) + 1)
-      this.storage.event(input.runId, 'staging.untagged_skipped',
-        `Skipped ${input.method} ${input.pathAndQuery.split('?')[0]} in staging_isolated: ${staging.reason}.`,
-        { method: input.method, path: input.pathAndQuery.split('?')[0], reason: staging.reason, surface: 'agent_tool' })
-      return { headers: {}, skipped: staging.reason }
-    }
-    if (staging.action !== 'tag') return { headers: {} }
-    this.stagingTaggedMutations.set(input.runId, (this.stagingTaggedMutations.get(input.runId) ?? 0) + 1)
-    this.stagingGrants.set(input.runId, input.grant)
-    return { headers: staging.headers ?? {}, ...(staging.jsonBody ? { jsonBody: staging.jsonBody } : {}) }
-  }
 
-  /** v6 staging: tag every mutating request in an agent race burst (headers + JSON body values). */
-  private stageAgentRaceBurst(
-    runId: string,
-    grant: Grant,
-    mode: 'prod_readonly' | 'staging_isolated' | 'ephemeral_lab',
-    entityTag: string | null,
-    requests: readonly BrokerHttpRequest[],
-  ): BrokerHttpRequest[] {
-    if (!entityTag) return [...requests]
-    return requests.map(request => {
-      if (/^(?:GET|HEAD|OPTIONS)$/i.test(request.method)) return request
-      const headers = { ...(request.headers ?? {}) }
-      let parsed: unknown
-      try { parsed = request.body ? JSON.parse(request.body) as unknown : undefined } catch { parsed = undefined }
-      const tagged = this.stagingTagAgentRequest({
-        runId, grant, mode, entityTag,
-        method: request.method,
-        pathAndQuery: request.pathAndQuery,
-        probeClass: request.probeClass ?? 'workflow_invariant',
-        ...(parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? { jsonBody: parsed as Record<string, unknown> }
-          : {}),
-      })
-      if (tagged.skipped) {
-        throw new BrokerDenied(`staging_isolated cannot safely tag this race burst (${tagged.skipped}); skipped without sending.`)
-      }
-      Object.assign(headers, tagged.headers)
-      const body = tagged.jsonBody !== undefined ? JSON.stringify(tagged.jsonBody) : request.body
-      return { ...request, headers, ...(body !== undefined ? { body } : {}) }
-    })
-  }
-
-  private buildBrokeredTransportHandlers(ctx: ExecBrokeredTransportContext): Partial<WorkerToolHandlers> {
-    return buildBrokeredTransportHandlers({
-      storage: this.storage,
-      broker: this.broker,
-      browser: this.browser,
-      canaryBroker: this.canaryBroker,
-      stagingCreatedEntities: this.stagingCreatedEntities,
-      check: job => this.check(job),
-      approvedOriginsSet: run => this.approvedOriginsSet(run),
-      parseOriginForRun: (run, raw) => this.parseOriginForRun(run, raw),
-      markEndpointCoverage: (run, o, m, p, c) => this.markEndpointCoverage(run, o, m, p, c), discoveredRoutes: run => this.storage.listEndpoints(run.id, { orderBy: 'updated', limit: MAX_ORIGIN_HINT_ROUTES }),
-      scanSecondOrderExchange: (run, aid, res, exId, mt) => this.scanSecondOrderExchange(run, aid, res, exId, mt),
-      postCanaryLead: (run, input) => this.postCanaryLead(run, input),
-      stagingTagAgentRequest: input => this.stagingTagAgentRequest(input),
-      stageAgentRaceBurst: (runId, grant, mode, entityTag, reqs) =>
-        this.stageAgentRaceBurst(runId, grant, mode, entityTag, reqs),
-      waitForTier3Approval: (...a) => this.waitForTier3Approval(...a),
-      executeApprovedRaceBurst: (...a) => this.executeApprovedRaceBurst(...a),
-      executeApprovedBatch: (...a) => this.executeApprovedBatch(...a),
-    }, ctx)
-  }
 
   async drainPendingOob(
     runOrId: Pick<Run, 'id'> | string,

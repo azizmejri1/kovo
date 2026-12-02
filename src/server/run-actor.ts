@@ -14,7 +14,6 @@
  */
 import { and, eq } from 'drizzle-orm'
 import { ActiveClock, pauseAssignmentClock, registerRunClock, resumeAssignmentClock } from './orchestration/scope/active-clock.ts'
-import { defaultCodeAuditMaxTurns, wallClockSettlementMs } from './runtime/agent/agent-session.ts'
 import {
   buildApprovalRequestFacts,
   computeHostApprovalRiskFloor,
@@ -32,9 +31,6 @@ import type { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
 import { isTerminalStepStatus, type ChainStepTerminalStatus } from '../step-status.ts'
 import {
   classifyWorkerErrorToStepStatus,
-  collectAllPages,
-  dedupePromotableCodeAuditFacts,
-  isPromotableCodeAuditFact,
   percentile,
   summarizeTurnLatencies,
   type AssignmentThroughputMetrics,
@@ -50,7 +46,6 @@ import { RunContext, type RunDrainReport, type RunResourceRegistration } from '.
 import { createRunScope, RunScopeRegistry, RunTombstonedError, type RunScope, type RunScopeOptions } from './orchestration/scope/run-scope.ts'
 import { createInitialRunState, type RunState } from './orchestration/state/types.ts'
 import { approvalRequests, findings } from './storage/schema.ts'
-import { codeAuditSuspectLocationKey, type SemanticAuditSuspect } from './discovery/audit/semantic-audit.ts'
 import type { Assignment, Fact, Run, Store } from './store.ts'
 import { planTier3ApprovalTargets, registerStateChangeGrant, type BurstApprovalInstances } from './tier3-approval.ts'
 import type { WorkerBackend } from './runtime/sandbox/worker-backend.ts'
@@ -766,145 +761,10 @@ export function isTrustedHostControlFact(
   )
 }
 
-/**
- * Sanitize untrusted worker-supplied `record_fact` data so workers can never spoof
- * host planner control signals (`det_lead`, `hop_checkpoint`, `producer: 'host_planner'`).
- */
-export function sanitizeWorkerFactData(
-  data: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = data && typeof data === 'object' ? { ...data } : {}
-  delete out.hostProvenance
-  delete out._hostProvenance
-  if (out.kind === 'det_lead') {
-    out.kind = 'worker_observation'
-  }
-  if (out.subkind === 'hop_checkpoint') {
-    out.subkind = 'worker_note'
-  }
-  if (typeof out.source === 'string' && TRUSTED_DET_LEAD_SOURCES.has(out.source)) {
-    out.source = WORKER_FACT_PRODUCER
-  }
-  out.producer = WORKER_FACT_PRODUCER
-  return out
-}
-
-export const SOURCE_AUDIT_DEFAULT_WALL_CLOCK_MS = 120_000
-export const SOURCE_AUDIT_MIN_WALL_CLOCK_MS = 45_000
-export const SOURCE_AUDIT_MAX_WALL_CLOCK_MS = 90_000
-export const SOURCE_AUDIT_WALL_CLOCK_SHARE = 0.15
-export const SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS = 15 * 60_000
-export const SOURCE_AUDIT_SHORT_RUN_MAX_TURNS = 8
-export const SOURCE_AUDIT_LONG_RUN_MAX_WALL_CLOCK_MS = 210_000
-/** Code-audit settle prompt fires at 60% of the audit cap (54s of 90s), leaving ~36s to record. */
-export const SOURCE_AUDIT_SETTLEMENT_SHARE = 0.6
-export const SOURCE_AUDIT_LONG_RUN_SCALE_SHARE = 0.1 // past the short-run threshold: share of extra wall clock (<= 210s cap)
+ // past the short-run threshold: share of extra wall clock (<= 210s cap)
 export const PHASE_A_FLOOR_MIN_WALL_CLOCK_MS = 15_000
 export const PHASE_A_FLOOR_MAX_WALL_CLOCK_MS = 75_000
 export const PHASE_A_FLOOR_WALL_CLOCK_SHARE = 0.12
-
-export function resolveSourceAuditWallClockMs(maxDurationMs?: number): number {
-  if (typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0) {
-    const longRunCapMs = Math.min(SOURCE_AUDIT_LONG_RUN_MAX_WALL_CLOCK_MS, SOURCE_AUDIT_MAX_WALL_CLOCK_MS + Math.floor(Math.max(0, maxDurationMs - SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS) * SOURCE_AUDIT_LONG_RUN_SCALE_SHARE))
-    return Math.max(SOURCE_AUDIT_MIN_WALL_CLOCK_MS, Math.min(longRunCapMs, Math.floor(maxDurationMs * SOURCE_AUDIT_WALL_CLOCK_SHARE)))
-  }
-  return SOURCE_AUDIT_DEFAULT_WALL_CLOCK_MS
-}
-
-export function resolveSourceAuditMaxTurns(workerMaxTurns?: number, maxDurationMs?: number): number {
-  const base = Math.max(6, Math.min(workerMaxTurns || defaultCodeAuditMaxTurns, defaultCodeAuditMaxTurns))
-  if (typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0 && maxDurationMs <= SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS) {
-    return Math.min(base, SOURCE_AUDIT_SHORT_RUN_MAX_TURNS)
-  }
-  return base
-}
-
-export function resolveSourceAuditSettlementMs(auditWallMs: number): number {
-  const wall = Math.max(1, Math.floor(auditWallMs))
-  return Math.max(1, Math.min(Math.floor(wall * SOURCE_AUDIT_SETTLEMENT_SHARE), wallClockSettlementMs(wall)))
-}
-
-export function codeAuditSettlementMessage(auditSettlementMs: number): string {
-  const seconds = Math.max(1, Math.round(auditSettlementMs / 1000))
-  return [
-    `[CODE AUDIT SETTLEMENT — ${seconds}s]`,
-    'STOP reading more files now. Do NOT open another repository file, grep sweep, or broad source walk.',
-    'Immediately call record_fact(kind="code_audit_suspect") for your top 3-6 highest-signal defects — cross-service trust boundaries, multi-tenant authz or cache-key asymmetries, entity creator/approver state-machine transitions, signing/webhook verification boundaries, and async-worker outbound-fetch or secret-in-log sinks — one fact per defect with the exact repo/file/line and sinkKind.',
-    'After those facts are recorded, call complete_intent with status partial|blocked and a concise summary. Recording partial suspects is strictly better than an empty audit.',
-  ].join(' ')
-}
-
-export function promoteSemanticAuditSuspects(
-  storage: Store,
-  run: Run,
-  assignment: Assignment,
-  suspects: readonly SemanticAuditSuspect[],
-  approvedOrigins: ReadonlySet<string>,
-): Fact[] {
-  if (!suspects.length) return []
-  const existing = collectAllPages((offset, limit) =>
-    storage.listFacts(run.id, { includeTainted: true, kind: 'code_audit_suspect', limit, offset }))
-  const seen = new Set(existing.map(fact => codeAuditSuspectLocationKey({
-    ...(fact.data as Record<string, unknown>), id: fact.id,
-  })))
-  const created: Fact[] = []
-  for (const suspect of suspects) {
-    if (!approvedOrigins.has(suspect.origin)) continue
-    const key = codeAuditSuspectLocationKey(suspect)
-    if (seen.has(key)) continue
-    seen.add(key)
-    created.push(storage.addFact(run, assignment, {
-      kind: 'code_audit_suspect',
-      origin: suspect.origin,
-      summary: `[semantic ${suspect.stage}] ${suspect.file}:${suspect.line} (${suspect.sinkKind}) — ${suspect.hypothesis}`,
-      data: {
-        ...(suspect.data as unknown as Record<string, unknown>),
-        producer: HOST_PLANNER_PRODUCER,
-      },
-    }))
-  }
-  return created
-}
-
-export function settleCodeAuditSuspects(input: {
-  storage: Store
-  run: Run
-  assignment: Assignment
-  approvedOrigins: ReadonlySet<string>
-  semanticSuspects: readonly SemanticAuditSuspect[]
-  preInteractiveFactIds: ReadonlySet<string>
-  auditStartedAtMs?: number
-}): { suspects: Fact[]; promoted: Fact[]; interactiveRecorded: number } {
-  const read = (): Fact[] => {
-    const explicitSuspects = collectAllPages((offset, limit) =>
-      input.storage.listFacts(input.run.id, { includeTainted: false, kind: 'code_audit_suspect', limit, offset }))
-      .filter(fact => input.approvedOrigins.has(fact.origin))
-    const explicitIds = new Set(explicitSuspects.map(fact => fact.id))
-    const allFacts = collectAllPages((offset, limit) =>
-      input.storage.listFacts(input.run.id, { includeTainted: false, limit, offset }))
-      .filter(fact => input.approvedOrigins.has(fact.origin))
-    const crossCuttingFacts = allFacts.filter(fact => {
-      if (explicitIds.has(fact.id)) return false
-      const authoredByAudit = fact.assignmentId === input.assignment.id
-      const recordedInWindow = !input.preInteractiveFactIds.has(fact.id)
-        && input.auditStartedAtMs !== undefined
-        && fact.createdAt >= input.auditStartedAtMs
-      if (!authoredByAudit && !recordedInWindow) return false
-      return isPromotableCodeAuditFact(fact)
-    })
-    return dedupePromotableCodeAuditFacts([...explicitSuspects, ...crossCuttingFacts])
-  }
-  let suspects = read()
-  const interactiveRecorded = suspects.filter(fact => !input.preInteractiveFactIds.has(fact.id)).length
-  let promoted: Fact[] = []
-  if (interactiveRecorded === 0 && input.semanticSuspects.length) {
-    promoted = promoteSemanticAuditSuspects(
-      input.storage, input.run, input.assignment, input.semanticSuspects, input.approvedOrigins,
-    )
-    if (promoted.length) suspects = read()
-  }
-  return { suspects, promoted, interactiveRecorded }
-}
 
 export function resolvePhaseAFloorWallClockMs(
   maxDurationMs: number | undefined,

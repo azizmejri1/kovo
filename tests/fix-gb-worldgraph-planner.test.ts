@@ -5,24 +5,17 @@
  *     `/rest[/v<N>]/<res>` APIs per resource (no single `/v1` mega-group).
  *  2. `serializeWorldGraph` keeps distinct groups + multiple unprobed samples at the grey-box budget
  *     and still fits tight budgets.
- *  3. Grey-box `queueHighRiskCoverageSteps` never silently drops discovered API routes below the
- *     white-box risk floor; `scoreEndpointRisk` ranks mutating/high-value routes above static/health.
+ *  3. `scoreEndpointRisk` ranks mutating/high-value routes above static/health.
  *  4. Multi-tenant `rolesByTenant` + sealed-capability guidance reach the planner prompt without credentials.
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  buildWorldGraphSnapshot, groupPrefix, GREY_BOX_WORLD_GRAPH_BYTE_BUDGET, serializeWorldGraph, worldGraphByteBudget,
+  buildWorldGraphSnapshot, groupPrefix, GREY_BOX_WORLD_GRAPH_BYTE_BUDGET, serializeWorldGraph,
   type WorldGraphExchangeInput, type WorldGraphSnapshot,
 } from '../src/server/discovery/graph/world-graph.ts'
 import { scoreEndpointRisk } from '../src/server/discovery/providers/phase0-recon.ts'
 import { derivePersonaTenancy, isMultiTenantTenancy, plannerMessages } from '../src/server/llm-planner.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
-import { Execution } from '../src/server/execution.ts'
-import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
-
-process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 const ORIGIN = 'https://gb-worldgraph.example.invalid'
 
@@ -64,8 +57,6 @@ test('serializeWorldGraph preserves distinct /v1 groups + multiple unprobed samp
   const snapshot = greyBoxSnapshot()
   assert.ok(snapshot.stats.endpoints >= 35)
   assert.equal(snapshot.groups.length, RESOURCES.length, 'one group per /v1 resource, never a single /v1 group')
-  assert.equal(worldGraphByteBudget(false), GREY_BOX_WORLD_GRAPH_BYTE_BUDGET)
-  assert.equal(worldGraphByteBudget(true), 4096)
 
   const json = serializeWorldGraph(snapshot, GREY_BOX_WORLD_GRAPH_BYTE_BUDGET)
   assert.ok(Buffer.byteLength(json, 'utf8') <= GREY_BOX_WORLD_GRAPH_BYTE_BUDGET)
@@ -99,34 +90,6 @@ test('scoreEndpointRisk ranks mutating + high-value API routes above static/heal
   }
   assert.ok(health < plainRead && asset < plainRead, 'static/health reads stay below plain API reads')
   assert.equal(scoreEndpointRisk('POST', '/v1/widgets') - plainRead, 15, 'state-mutating methods add +15')
-})
-
-function stubBackend(): WorkerBackend {
-  return {
-    async run() { return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} } },
-    async verifyStaticAst(_aid, req) {
-      return { verified: false, engine: req.engine, repo: req.repo, file: req.file, startLine: req.startLine, endLine: req.endLine, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }
-    },
-    async openSession() { throw new Error('no worker sessions in this hermetic test') },
-  }
-}
-
-test('grey-box queueHighRiskCoverageSteps does not silently drop discovered /v1 API routes', async t => {
-  const { storage } = makeStore(t, 'kovo-gb-worldgraph-')
-  const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-  const engine = new Execution(storage, { backend: stubBackend() })
-  t.after(() => engine.stop())
-  const { reconPlanner } = engine as unknown as { reconPlanner: ExecReconPlanner }
-  const routes = [['GET', '/v1/search/projects'], ['GET', '/v1/runners/shared/events'], ['POST', '/v1/automations']] as const
-  for (const [method, pathTemplate] of routes) {
-    // Pre-fix risk (base 45 + 12 for mutating) sat below the white-box floor of 60 — model that starvation band.
-    storage.upsertEndpoint({ runId, origin: ORIGIN, method, pathTemplate, source: 'openapi', riskScore: method === 'POST' ? 57 : 45 })
-  }
-  storage.upsertEndpoint({ runId, origin: ORIGIN, method: 'GET', pathTemplate: '/favicon.ico', source: 'spa_crawl', riskScore: 30 })
-  const seeded = reconPlanner.queueHighRiskCoverageSteps(run, new Set([ORIGIN]), 20, [], 10)
-  for (const [method, path] of routes) assert.ok(seeded.endpoints.includes(`${method} ${path}`), `${method} ${path} seeded: ${seeded.endpoints.join(', ')}`)
-  assert.equal(seeded.endpoints[0], 'POST /v1/automations', 'risk-descending order')
-  assert.ok(!seeded.endpoints.includes('GET /favicon.ico'), 'sub-floor static routes stay excluded')
 })
 
 test('multi-tenant rolesByTenant + sealed-capability guidance reach the planner prompt without credentials', () => {

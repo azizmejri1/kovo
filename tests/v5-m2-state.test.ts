@@ -1,11 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { ResourceSampleRow } from '../src/server/store.ts'
-import {
-  buildBolaTestQueue,
-  extractPersonaResourcesFromExchange,
-  instantiateConsumerEndpoints,
-} from '../src/server/execution.ts'
+import { extractPersonaResourcesFromExchange } from '../src/server/execution.ts'
 import { extractResourceRefsFromExchange, isOpaqueResourceId } from '../src/server/store.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -178,74 +173,4 @@ test('trackExchangeResources persists redacted samples and producer→consumer e
   const deps = storage.listApiDependencies(runId)
   assert.ok(deps.some(dep => dep.resourceKey === 'orderId' && dep.sampleResourceIdHash?.startsWith('sha256:')))
   assert.ok(!deps.some(dep => dep.sampleResourceIdHash === 'ord_9911'), 'Raw ids never enter api_dependencies')
-})
-
-function sample(overrides: Partial<ResourceSampleRow>): ResourceSampleRow {
-  const now = Date.now()
-  return {
-    id: `sample-${Math.random().toString(16).slice(2)}`,
-    runId: 'run-1',
-    ownerPersona: 'user_a',
-    resourceKey: 'invoiceId',
-    resourceId: '42',
-    origin,
-    endpoint: '/api/invoices/42',
-    method: 'GET',
-    mediaType: 'application/json',
-    authenticated: true,
-    createdAt: now,
-    updatedAt: now,
-    ...overrides,
-  }
-}
-
-test('BOLA queue instantiates bounded GET/PUT/PATCH/DELETE consumer item endpoints', () => {
-  const personas = [
-    { handle: 'user_a', originAllowlist: [origin] },
-    { handle: 'user_b', originAllowlist: [origin] },
-  ]
-  const queue = buildBolaTestQueue([], personas, new Set([origin]), [
-    sample({}),
-    sample({ resourceKey: 'projectId', resourceId: 'proj_abc', endpoint: '/api/projects' }),
-  ])
-  assert.equal(queue.length, 2)
-  const invoice = queue.find(item => item.resourceKey === 'invoiceId')
-  assert.ok(invoice)
-  assert.deepEqual(invoice.testAsPersonas, ['anonymous', 'user_b'])
-  assert.deepEqual(new Set(invoice.variants.map(v => v.method)), new Set(['GET', 'PUT', 'PATCH', 'DELETE']))
-  assert.equal(invoice.variants.find(v => v.method === 'GET')?.endpoint, '/api/invoices/42')
-  assert.equal(invoice.variants.find(v => v.method === 'DELETE')?.destructive, true)
-  assert.equal(invoice.variants.find(v => v.method === 'DELETE')?.requiresTier, 3)
-
-  const project = queue.find(item => item.resourceKey === 'projectId')
-  assert.ok(project)
-  assert.equal(project.variants.find(v => v.method === 'GET')?.endpoint, '/api/projects/proj_abc')
-  assert.equal(instantiateConsumerEndpoints('/api/orders/:id', '9')[0]?.endpoint, '/api/orders/9')
-})
-
-test('BOLA queue keeps a bounded per-resource-type budget', () => {
-  const personas = [
-    { handle: 'user_a', originAllowlist: [origin] },
-    { handle: 'user_b', originAllowlist: [origin] },
-  ]
-  const samples = Array.from({ length: 14 }, (_v, idx) => sample({
-    resourceKey: 'invoiceId',
-    resourceId: String(idx + 1),
-    endpoint: `/api/invoices/${idx + 1}`,
-  }))
-  const queue = buildBolaTestQueue([], personas, new Set([origin]), samples)
-  assert.equal(queue.length, 8, 'Per-type budget caps runaway item loops')
-})
-
-test('anonymous-owned leaked IDs can be replayed by authenticated personas', () => {
-  const personas = [
-    { handle: 'user_a', originAllowlist: [origin] },
-    { handle: 'user_b', originAllowlist: [origin] },
-  ]
-  const queue = buildBolaTestQueue([], personas, new Set([origin]), [
-    sample({ ownerPersona: 'anonymous', authenticated: false }),
-  ])
-  assert.equal(queue.length, 1)
-  assert.deepEqual(new Set(queue[0]?.testAsPersonas), new Set(['user_a', 'user_b']))
-  assert.equal(queue[0]?.variants.length, 4)
 })

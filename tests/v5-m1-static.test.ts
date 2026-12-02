@@ -6,12 +6,7 @@ import {
   queryCves,
   versionSatisfiesRange,
 } from '../src/server/cve-broker.ts'
-import {
-  analyzeSinkBackwardPaths,
-  codeAuditSuspectLocationKey,
-  dedupeCodeAuditSuspects,
-  toChainStepInputs,
-} from '../src/server/discovery/audit/semantic-audit.ts'
+import { analyzeSinkBackwardPaths, codeAuditSuspectLocationKey, dedupeCodeAuditSuspects } from '../src/server/discovery/audit/semantic-audit.ts'
 import type {
   CallGraphIndex,
   CallGraphNode,
@@ -19,7 +14,6 @@ import type {
   SemanticAuditSuspect,
 } from '../src/server/discovery/audit/semantic-audit.ts'
 import type { CodeAuditSuspectData } from '../src/server/runtime/agent/agent-session.ts'
-import type { Run } from '../src/server/store.ts'
 import { buildCallGraphFromFiles } from '../worker/analyzers.ts'
 
 // ---------------------------------------------------------------------------
@@ -182,32 +176,6 @@ function suspect(overrides: Partial<SemanticAuditSuspect> = {}): SemanticAuditSu
   }
 }
 
-const runStub = {
-  candidates: [{ id: 'asset-1', origin: 'https://app.m1test.example' }],
-  approved: ['asset-1'],
-} as unknown as Pick<Run, 'candidates' | 'approved'>
-
-test('M1-static T5: toChainStepInputs links persisted fact ids and dedupes locations', () => {
-  const first = suspect()
-  const duplicate = suspect({ id: 'suspect-2', fingerprint: 'fp-2', stage: 'stage3_variant_sweep' })
-  const otherSink = suspect({
-    id: 'suspect-3',
-    fingerprint: 'fp-3',
-    sinkKind: 'outbound_fetch',
-    data: { ...first.data, sinkKind: 'outbound_fetch', line: 30 },
-    line: 30,
-  })
-
-  const steps = toChainStepInputs(
-    runStub,
-    [first, duplicate, otherSink],
-    undefined,
-    ['fact-1', 'fact-2', 'fact-3'],
-  )
-  assert.equal(steps.length, 2, 'same (repo, file, line, sinkKind) must be queued once')
-  assert.deepEqual(steps[0].dependsOnFactIds, ['fact-1'])
-  assert.deepEqual(steps[1].dependsOnFactIds, ['fact-3'])
-})
 
 test('M1-static T6: code-audit suspects dedupe by (repo, file, line, sinkKind)', () => {
   const base = suspect()

@@ -5,11 +5,9 @@
  */
 import assert from 'node:assert/strict'
 import test, { describe } from 'node:test'
-import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { runDeterministicEngine } from '../src/server/discovery/detectors/deterministic-engine.ts'
-import { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import {
   TYPED_RECIPE_ASSERTION,
   authProtocolTier1Decision,
@@ -28,7 +26,7 @@ import { LEGACY_UNWIRED_SPECKINDS, brokerFloorRecipeDeps, wiredRecipeForSpecKind
 import { assessBoundary } from '../src/server/oracle-invariants.ts'
 import { evaluateUniversalPrimitive } from '../src/server/v8-oracle-families.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { makeLabGrant } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -640,62 +638,5 @@ describe('Track D Cut 1: $0 fast-lane callers emit unified Verified Replay Specs
     assert.equal(confirmed[0]!.spec.assertionsJq, TYPED_RECIPE_ASSERTION)
     assert.equal((confirmed[0]!.spec.recipe as { recipeId?: string } | undefined)?.recipeId, 'access_boundary')
     assert.ok((confirmed[0]!.evidencePayload.tier1Primitive as { primitive?: string } | undefined)?.primitive)
-  })
-
-  test('exec-floor-lane.ts persists typed recipe envelopes with TYPED_RECIPE_ASSERTION (zero inline jq)', async t => {
-    const { dir, storage } = makeStore(t, 'kovo-d1-lane-')
-    const { runId, personaMap } = await setupApprovedRun(storage, {
-      seeds: [ORIGIN],
-      tier: 2,
-      personas: [
-        { handle: 'owner_a', roleLabel: 'Owner (org-a)', authKind: 'bearer', secret: 'tok-a' },
-        { handle: 'other_b', roleLabel: 'Member (org-b)', authKind: 'bearer', secret: 'tok-b' },
-      ],
-    })
-    storage.updateRun(runId, { status: 'running', phase: 'investigation' })
-    storage.upsertEndpoint({ runId, origin: ORIGIN, method: 'GET', pathTemplate: '/api/items/:id', source: 'openapi', riskScore: 95 })
-    storage.recordResourceSample({ runId, origin: ORIGIN, endpoint: '/api/items/:id', method: 'GET', resourceKey: 'id', resourceId: 'item_42', ownerPersona: 'owner_a' })
-
-    const broker = new RequestBroker({
-      transport: async (url) => {
-        if (url.pathname === '/api/items/item_42') {
-          return { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 'item_42', owner: 'owner_a', tenant: 'org-a', secret: 'val_42' }) }
-        }
-        return { status: 404, headers: { 'content-type': 'application/json' }, body: '{"error":"not_found"}' }
-      },
-    })
-    const grant = makeLabGrant(ORIGIN, { tier: 2, personas: personaMap })
-
-    const lane = new ExecFloorLane({
-      storage,
-      broker,
-      browser: {} as never,
-      canaryBroker: new CanaryBroker(),
-      backend: noJqBackend,
-      dataDir: dir,
-      probePlans: { get: () => null } as never,
-      stagingTaggedMutations: new Map(),
-      stagingUntaggedSkipped: new Map(),
-      stagingCleaned: new Map(),
-      stagingCreatedEntities: new Map(),
-      approvedOriginsSet: () => new Set([ORIGIN]),
-      permitted: () => true,
-      buildGrant: () => ({ grant, secrets: [], currentSecrets: () => [] }),
-      beginFloorRequestPhase: () => undefined,
-      phaseRequestRemaining: () => 50,
-      markEndpointCoverage: () => undefined,
-      scanSecondOrderExchange: () => undefined,
-      createConfirmedReplaySpec: () => { throw new Error('not expected') },
-    } as never)
-
-    await lane.runDeterministicInvestigation(storage.run(runId))
-    const specs = storage.listReplaySpecs(runId)
-    assert.ok(specs.length >= 1, 'expected at least one persisted deterministic replay spec')
-    for (const row of specs) {
-      const parsed = declarativeReplaySpecSchema.safeParse(row.spec)
-      assert.equal(parsed.success, true, parsed.success ? '' : parsed.error.message)
-      assert.equal(row.spec.assertionsJq, TYPED_RECIPE_ASSERTION)
-      assert.ok(row.spec.recipe?.recipeId, 'persisted floor spec must carry a typed recipe envelope')
-    }
   })
 })

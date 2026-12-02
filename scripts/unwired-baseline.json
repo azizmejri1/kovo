@@ -34,14 +34,23 @@
     "src/server/boundary/transport/broker.ts::isPublicAddress",
     "src/server/boundary/transport/canary-broker.ts::resetSecondOrderSurfaceTracking",
     "src/server/boundary/transport/canary-broker.ts::trackedSecondOrderSurfaceCount",
+    "src/server/boundary/transport/exec-brokered-transport.ts::buildBrokeredTransportHandlers",
     "src/server/capability-ledger.ts::isDerivedCapabilityHandle",
     "src/server/compose-parse.ts::COMPOSE_PARSER_LIMITS",
     "src/server/compose-parse.ts::isValidOciImageReference",
     "src/server/compose-parse.ts::parseCompose",
+    "src/server/core/dedup/dedupe.ts::evaluateSubmissionDedupe",
     "src/server/core/dedup/finding-codec.ts::PROMOTED_FINDING_COLUMNS",
     "src/server/core/scope/policy.ts::isBenignInfrastructureOrigin",
     "src/server/core/scope/policy.ts::resolveEffectiveHttpMethod",
     "src/server/cve-broker.ts::parseDependencyManifests",
+    "src/server/discovery/audit/semantic-audit.ts::DEFAULT_AUDIT_SUSPECTS_BUDGET",
+    "src/server/discovery/audit/semantic-audit.ts::MAX_AUDIT_SUSPECTS_CEILING",
+    "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
+    "src/server/discovery/audit/semantic-audit.ts::buildRepoCallGraph",
+    "src/server/discovery/audit/semantic-audit.ts::extractProjectSecuritySpecAndRules",
+    "src/server/discovery/audit/semantic-audit.ts::mineGitSecurityHistory",
+    "src/server/discovery/audit/semantic-audit.ts::scoreAndBuildSuspects",
     "src/server/discovery/audit/semantic-audit.ts::validateRawRuleYaml",
     "src/server/discovery/detectors/deterministic-engine.ts::endpointClassPairKey",
     "src/server/discovery/detectors/deterministic-engine.ts::stepCoveredByConfirmedPairs",
@@ -50,6 +59,11 @@
     "src/server/discovery/graph/program-graph.ts::describeGuardDiffs",
     "src/server/discovery/graph/program-graph.ts::expandCodeSlicePath",
     "src/server/discovery/graph/program-graph.ts::renderCodeDataflowSliceText",
+    "src/server/discovery/graph/world-graph.ts::GREY_BOX_WORLD_GRAPH_BYTE_BUDGET",
+    "src/server/discovery/graph/world-graph.ts::buildWorldGraphSnapshot",
+    "src/server/discovery/graph/world-graph.ts::serializeWorldGraph",
+    "src/server/discovery/providers/greybox-behavioral-dossier.ts::collectGreyBoxBehavioralDossier",
+    "src/server/discovery/providers/greybox-behavioral-dossier.ts::compactBehavioralDossierForPrompt",
     "src/server/discovery/providers/phase0-recon.ts::extractRepoProgramGraph",
     "src/server/discovery/providers/phase0-recon.ts::ingestDeclaredApiSurface",
     "src/server/discovery/providers/phase0-recon.ts::paramDiscoveryConfidence",
@@ -58,20 +72,28 @@
     "src/server/frontier-scheduler.ts::MAX_DEAD_END_WASTE_RATE",
     "src/server/github-auth.ts::DEFAULT_GITHUB_PAT_PATH",
     "src/server/github-auth.ts::resolveGithubPatPath",
+    "src/server/graph-coordinator.ts::decideNext",
     "src/server/graph-leads.ts::detLeadEvidenceFactFields",
     "src/server/graph-leads.ts::detLeadEvidenceFieldKeys",
     "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
     "src/server/kernel/floor/engine-verdicts.ts::receiptCheckForResult",
     "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
     "src/server/lab-telemetry.ts::ingestLabTelemetry",
+    "src/server/llm-planner.ts::buildDeterministicFallbackPlan",
+    "src/server/llm-planner.ts::compactWorldGraphForRetry",
+    "src/server/llm-planner.ts::decidePlannerAnswer",
+    "src/server/llm-planner.ts::observePlannerEvidence",
+    "src/server/llm-planner.ts::plannerMessages",
     "src/server/oracle-invariants.ts::ROLE_NAMES",
     "src/server/oracle-invariants.ts::booleanPredicateTruth",
     "src/server/oracle-invariants.ts::clearRegisteredCanaryMarkers",
     "src/server/oracle-invariants.ts::registerCanaryMarkers",
+    "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
     "src/server/orchestration/assignments/exec-dispatch.ts::MULTI_HOP_CHAIN_SETTLEMENT_BUFFER_MS",
     "src/server/orchestration/assignments/exec-dispatch.ts::MULTI_HOP_CHAIN_SETTLEMENT_SHARE",
     "src/server/orchestration/assignments/exec-dispatch.ts::RETRYABLE_CHAIN_STEP_STATUSES",
     "src/server/orchestration/assignments/exec-dispatch.ts::TERMINAL_CHAIN_STEP_STATUSES",
+    "src/server/orchestration/assignments/exec-dispatch.ts::compactText",
     "src/server/orchestration/assignments/exec-dispatch.ts::deterministicFloorMaxWallClockMs",
     "src/server/orchestration/assignments/exec-dispatch.ts::deterministicFloorWallClockShare",
     "src/server/orchestration/assignments/exec-dispatch.ts::isTerminalChainStepStatus",
@@ -81,6 +103,9 @@
     "src/server/orchestration/assignments/exec-dispatch.ts::resolveWorkerWallClockMs",
     "src/server/orchestration/assignments/exec-dispatch.ts::secretGenerationFingerprint",
     "src/server/orchestration/assignments/exec-dispatch.ts::structuredCoverageRouteMethodKey",
+    "src/server/orchestration/planner/exec-recon-planner.ts::plannerDedupeTupleKey",
+    "src/server/orchestration/planner/greybox-coverage.ts::buildGreyBoxOperationPersonaCoverage",
+    "src/server/orchestration/planner/greybox-fanout-archetypes.ts::summarizeGreyBoxArchetypes",
     "src/server/orchestration/scope/active-clock.ts::getAssignmentClock",
     "src/server/probes/context.ts::surfaceParamLocations",
     "src/server/probes/injection.ts::pickGroundTerm",
@@ -93,7 +118,6 @@
     "src/server/remediation/github-repo-sync.ts::measureDirectoryBytes",
     "src/server/remediation/patch-workflow.ts::summarizeCompositePatchClosure",
     "src/server/remediation/patch-workflow.ts::verifyCompositePatchRetestProofIntegrity",
-    "src/server/run-actor.ts::evictRunFromExecutionState",
     "src/server/run-snapshot.ts::readSnapshotDatabase",
     "src/server/run-snapshot.ts::snapshotFileModes",
     "src/server/runtime/agent/agent-prompts.ts::AGENTIC_MAX_MAX_TURNS",
@@ -104,21 +128,32 @@
     "src/server/runtime/agent/agent-prompts.ts::boardSpecialistTools",
     "src/server/runtime/agent/agent-prompts.ts::chainPlannerPrompt",
     "src/server/runtime/agent/agent-prompts.ts::classifySpecSubmission",
+    "src/server/runtime/agent/agent-prompts.ts::codeAuditPrompt",
+    "src/server/runtime/agent/agent-prompts.ts::createCheckpointOnlySessionGuard",
+    "src/server/runtime/agent/agent-prompts.ts::filterHandlersForSpecialist",
     "src/server/runtime/agent/agent-prompts.ts::patchAuthorPrompt",
     "src/server/runtime/agent/agent-prompts.ts::patchReviewerPrompt",
     "src/server/runtime/agent/agent-prompts.ts::resolveAgenticTurnBudget",
+    "src/server/runtime/agent/agent-prompts.ts::resolveSpecialistProfile",
+    "src/server/runtime/agent/agent-prompts.ts::threatModelPrompt",
+    "src/server/runtime/agent/agent-prompts.ts::workerInvestigationPrompt",
     "src/server/runtime/agent/agent-trace.ts::clearRegisteredSecrets",
+    "src/server/runtime/agent/agent-trace.ts::createAgentTrace",
     "src/server/runtime/agent/agent-trace.ts::readBlob",
     "src/server/runtime/agent/agent-trace.ts::redactTraceText",
     "src/server/runtime/agent/agent-trace.ts::registerSecret",
     "src/server/runtime/llm/model-settings.ts::privateModelSettings",
     "src/server/runtime/llm/model-settings.ts::saveModelSettings",
+    "src/server/runtime/llm/provider-stream.ts::createProviderStreamTelemetry",
+    "src/server/runtime/llm/provider-stream.ts::resolveProfileNoTokenWatchdogMs",
     "src/server/runtime/llm/provider-stream.ts::scrubExactSecretsValue",
     "src/server/runtime/llm/provider.ts::estimateTranscriptTokens",
+    "src/server/runtime/llm/provider.ts::evaluateRoleProviderCircuit",
     "src/server/runtime/llm/provider.ts::extractUsageFromSse",
     "src/server/runtime/llm/token-telemetry.ts::getTrackedRunTelemetryCount",
     "src/server/runtime/sandbox/untrusted-compute-pool.ts::closeSharedUntrustedComputePool",
     "src/server/runtime/sandbox/worker-backend.ts::WORKER_SESSION_LABEL",
+    "src/server/runtime/sandbox/worker-backend.ts::buildWarmPoolPolicy",
     "src/server/runtime/sandbox/worker-backend.ts::cleanupLiveWorkerResources",
     "src/server/runtime/sandbox/worker-backend.ts::dockerCliRunner",
     "src/server/runtime/sandbox/worker-backend.ts::prepareVerifySdkMount",
@@ -126,9 +161,18 @@
     "src/server/runtime/tools/agent-tool-registry.ts::AGENT_TOOL_NAMES",
     "src/server/runtime/tools/agent-tool-registry.ts::NETWORK_TOOLS",
     "src/server/runtime/tools/agent-tool-registry.ts::getAgentToolMetadata",
+    "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterSystemPrompt",
+    "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterToolset",
+    "src/server/runtime/tools/ptc-exploiter.ts::createPtcExploiterDispatch",
+    "src/server/runtime/tools/ptc-exploiter.ts::isDecoupledOrPtcExploiterEnabled",
+    "src/server/runtime/tools/ptc-exploiter.ts::isExploiterPtcEnabled",
+    "src/server/runtime/tools/ptc-exploiter.ts::prepareExploiterSession",
+    "src/server/runtime/tools/ptc-exploiter.ts::ptcPersonaPub",
     "src/server/runtime/tools/skills.ts::clearSkillsCache",
     "src/server/runtime/tools/skills.ts::listSkillTags",
+    "src/server/runtime/tools/skills.ts::loadSkill",
     "src/server/runtime/tools/skills.ts::resolveSkillsForProfile",
+    "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
     "src/server/static-workspace-snapshot.ts::getOrBuildStaticWorkspaceSnapshot",
     "src/server/storage/artifact-ttl.ts::DEFAULT_ZDR_TTL_POLICY",
     "src/server/storage/oob-relay.ts::summarizeOobRelayStatus",
@@ -146,13 +190,105 @@
     "src/server/verify/floor/floor-recipes.ts::LEGACY_UNWIRED_SPECKINDS",
     "src/server/verify/floor/floor-recipes.ts::recipeForSpecKind",
     "src/server/verify/inline/exec-verify.ts::IMMUTABLE_CONFIRMED_FINDING_FIELDS",
+    "src/server/verify/inline/exec-verify.ts::guardConfirmedFindingMutation",
     "src/server/verify/inline/exec-verify.ts::runV8AgentScriptProof",
     "src/server/verify/rpc/verify-rpc.ts::createLocalAttemptFactory",
     "src/server/verify/script/verify-runner.ts::getKovoVerifyAliasUsage",
+    "src/server/verify/script/verify-runner.ts::recordKovoVerifyAliasUsage",
     "src/server/verify/script/verify-support.ts::getRunAsyncPollBudgetUsage",
     "src/server/verify/script/verify-support.ts::structuralSimilarity"
   ],
   "ticketedAdditions": [
+    {
+      "key": "src/server/boundary/transport/exec-brokered-transport.ts::buildBrokeredTransportHandlers",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/core/dedup/dedupe.ts::evaluateSubmissionDedupe",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/audit/semantic-audit.ts::analyzeSinkBackwardPaths",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/audit/semantic-audit.ts::buildRepoCallGraph",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/audit/semantic-audit.ts::DEFAULT_AUDIT_SUSPECTS_BUDGET",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/audit/semantic-audit.ts::extractProjectSecuritySpecAndRules",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/audit/semantic-audit.ts::MAX_AUDIT_SUSPECTS_CEILING",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/audit/semantic-audit.ts::mineGitSecurityHistory",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/audit/semantic-audit.ts::scoreAndBuildSuspects",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/graph/world-graph.ts::buildWorldGraphSnapshot",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/graph/world-graph.ts::GREY_BOX_WORLD_GRAPH_BYTE_BUDGET",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/graph/world-graph.ts::serializeWorldGraph",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/providers/greybox-behavioral-dossier.ts::collectGreyBoxBehavioralDossier",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/discovery/providers/greybox-behavioral-dossier.ts::compactBehavioralDossierForPrompt",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/graph-coordinator.ts::decideNext",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
     {
       "key": "src/server/kernel/floor/engine-verdicts.ts::assessBflaImpact",
       "owner": "d2-delete-jq-vm",
@@ -172,10 +308,190 @@
       "expires": "2026-12-12"
     },
     {
+      "key": "src/server/llm-planner.ts::buildDeterministicFallbackPlan",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/llm-planner.ts::compactWorldGraphForRetry",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/llm-planner.ts::decidePlannerAnswer",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/llm-planner.ts::observePlannerEvidence",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/llm-planner.ts::plannerMessages",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::compactText",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/orchestration/assignments/exec-dispatch.ts::MAX_CODE_AUDIT_SIBLING_LEADS",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/orchestration/planner/exec-recon-planner.ts::plannerDedupeTupleKey",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/orchestration/planner/greybox-coverage.ts::buildGreyBoxOperationPersonaCoverage",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/orchestration/planner/greybox-fanout-archetypes.ts::summarizeGreyBoxArchetypes",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
       "key": "src/server/proof-receipt.ts::safeRegexTest",
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-prompts.ts::codeAuditPrompt",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-prompts.ts::createCheckpointOnlySessionGuard",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-prompts.ts::filterHandlersForSpecialist",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-prompts.ts::resolveSpecialistProfile",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-prompts.ts::threatModelPrompt",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-prompts.ts::workerInvestigationPrompt",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/agent/agent-trace.ts::createAgentTrace",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/llm/provider-stream.ts::createProviderStreamTelemetry",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/llm/provider-stream.ts::resolveProfileNoTokenWatchdogMs",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/llm/provider.ts::evaluateRoleProviderCircuit",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/sandbox/worker-backend.ts::buildWarmPoolPolicy",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterSystemPrompt",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/ptc-exploiter.ts::buildPtcExploiterToolset",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/ptc-exploiter.ts::createPtcExploiterDispatch",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/ptc-exploiter.ts::isDecoupledOrPtcExploiterEnabled",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/ptc-exploiter.ts::isExploiterPtcEnabled",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/ptc-exploiter.ts::prepareExploiterSession",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/ptc-exploiter.ts::ptcPersonaPub",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/skills.ts::loadSkill",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/runtime/tools/skills.ts::selectPreInjectionSkills",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
     },
     {
       "key": "src/server/v9/tcp-race-barrier.ts::executeSynchronizedRaceBurst",
@@ -188,6 +504,18 @@
       "owner": "d2-delete-jq-vm",
       "ticket": "D2-RETAINED-DECLARATIVE-PARITY-ASSESSORS",
       "expires": "2026-12-12"
+    },
+    {
+      "key": "src/server/verify/inline/exec-verify.ts::guardConfirmedFindingMutation",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
+    },
+    {
+      "key": "src/server/verify/script/verify-runner.ts::recordKovoVerifyAliasUsage",
+      "owner": "kill-v8-stage2",
+      "ticket": "KILL-V8-STAGE3-ORPHANED-V8-PRIMITIVES",
+      "expires": "2026-12-16"
     }
   ]
 }

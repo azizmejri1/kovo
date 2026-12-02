@@ -14,7 +14,6 @@ import type { HopCheckpointBrief } from './frontier-scheduler.ts'
 // ---------------------------------------------------------------------------
 
 export type CoordinatorCapability = 'http' | 'browser' | 'oob' | 'race' | 'http2' | 'sast'
-export const COORDINATOR_CAPABILITIES: readonly CoordinatorCapability[] = ['http', 'browser', 'oob', 'race', 'http2', 'sast']
 
 /** Minimal projections: store rows and Program Graph data are structurally assignable. */
 export interface CoordinatorEndpoint {
@@ -90,7 +89,6 @@ function factRound(fact: CoordinatorFact): number | null {
   const data = fact.data ?? {}
   return num(data.roundNo) ?? num(data.round) ?? num(data.plannerRound) ?? num(data.discoveredRound)
 }
-
 
 const hostOf = (origin: string): string => origin.replace(/^https?:\/\//, '')
 
@@ -613,8 +611,6 @@ export interface DispatchPlan {
   budgetUsd: number | null
   parentEvidenceIds: string[]
 }
-
-
 
 // ---------------------------------------------------------------------------
 // Deterministic scheduler guard (K=6 empty-round semantics owned here)

@@ -1,6 +1,6 @@
 import { and, eq } from 'drizzle-orm'
 import type { AccessPolicySnapshot } from '../../access-policy.ts'
-import type { Finding, InlineVerifyFeedback } from '../../domain.ts'
+import type { Finding } from '../../domain.ts'
 import type { DeclarativeReplaySpec } from '../../replay-spec.ts'
 import type { BrokerExchangeResult, PublicObservation, RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
@@ -9,8 +9,6 @@ import { extractSpecDedupeFields, type ExistingFindingRef } from '../core/dedup/
 import type { EvidenceReview } from '../evidence-checks.ts'
 import { recordProfileFailure, recordProfileSuccess } from '../runtime/llm/model-settings.ts'
 import type { NamedSecret, SecretMatch } from '../redact.ts'
-import { computeArtifactDigest, formatDerivedCapabilityHandle, type CapabilityLedger } from '../capability-ledger.ts'
-import { normalizeRouteTemplate } from '../core/url/route-template.ts'
 import { findings } from '../storage/schema.ts'
 import type { ScopedBrowser } from '../boundary/browser/scoped-browser.ts'
 import type { Assignment, Run, Store } from '../store.ts'
@@ -42,15 +40,6 @@ export interface PublicGrantPersona {
   privilege: string | null
   tenantRef: string | null
   configIndex: number
-}
-
-export function publicPersonasFromGrant(
-  grant: { personas?: ReadonlyMap<string, { handle: string; roleLabel: string; originAllowlist: string[]; privilege?: string | null; tenantRef?: string | null }> },
-): PublicGrantPersona[] {
-  return [...grant.personas?.values() ?? []].map((p, configIndex) => ({
-    handle: p.handle, roleLabel: p.roleLabel, originAllowlist: p.originAllowlist,
-    privilege: p.privilege ?? null, tenantRef: p.tenantRef ?? null, configIndex,
-  }))
 }
 
 export type ExecActiveJob = {
@@ -158,8 +147,6 @@ export function createExchangeRecorder(
 }
 
 export type ExchangeSecretCapabilityKind = 'signing_material' | 'scoped_token'
-
-
 
 export interface ExchangeSecretPromotionInput {
   runId: string; origin: string; method: string; pathAndQuery: string; status: number

@@ -15,10 +15,9 @@ import {
 } from '../src/server/coverage-category.ts'
 import { buildCoverageGapReport, formatCoverageGapMarkdown } from '../src/server/discovery/audit/coverage-gaps.ts'
 import { recordReportedFindingCoverage } from '../src/server/orchestration/exec-exchange.ts'
-import type { ExecFloorLane } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
-import { coverageEntries, endpoints, events, findings } from '../src/server/storage/schema.ts'
+import { endpoints, events, findings } from '../src/server/storage/schema.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -59,7 +58,6 @@ function stubBackend(): WorkerBackend {
 function internals(engine: Execution) {
   return engine as unknown as {
     reconPlanner: ExecReconPlanner
-    floorLane: ExecFloorLane
   }
 }
 
@@ -308,7 +306,7 @@ test('R2-14.1: categoryToOwaspCoverageCategory maps all floor/agentic classes an
 // 2. Evidence-backed negative coverage & fail-closed exchange verification
 // ============================================================================
 
-test('R2-14.2: no_issue_found/ruled_out require run-owned origin-matched exchangeIds, reject cross-run/wrong-origin spoofs, and gate planner closure', async t => {
+test('R2-14.2: no_issue_found/ruled_out require run-owned origin-matched exchangeIds, and reject cross-run/wrong-origin spoofs', async t => {
   const { storage } = makeStore(t, 'kovo-r2-14-evidence-')
   const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN, OTHER_ORIGIN], tier: 2 })
   const { runId: otherRunId, run: otherRun } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
@@ -381,77 +379,8 @@ test('R2-14.2: no_issue_found/ruled_out require run-owned origin-matched exchang
     /rejected/i,
   )
 
-  // (e) Planner closure: evidence-free or spoofed rows MUST NOT close assignments; verified rows MUST close!
-  const engine = new Execution(storage, { backend: stubBackend() })
-  t.after(() => engine.stop())
-  const { reconPlanner } = internals(engine)
-
-  // Seed two Tier-A leads so passOneCoverageFor tracks both endpoints.
-  storage.addFact(run, worker, {
-    kind: 'note', origin: ORIGIN, summary: 'Lead orders',
-    data: {
-      producer: 'host_planner', source: 'program_graph', kind: 'det_lead',
-      endpoint: '/api/orders', method: 'GET', probeClass: 'sqli',
-      codeSlice: { hops: [{ file: 'orders.ts', line: 10 }] },
-    },
-    sourceOrigins: [ORIGIN],
-  })
-  storage.addFact(run, worker, {
-    kind: 'note', origin: ORIGIN, summary: 'Lead users',
-    data: {
-      producer: 'host_planner', source: 'program_graph', kind: 'det_lead',
-      endpoint: '/api/users', method: 'GET', probeClass: 'bola',
-      codeSlice: { hops: [{ file: 'users.ts', line: 20 }] },
-    },
-    sourceOrigins: [ORIGIN],
-  })
-
-  const step1 = storage.addChainStep(run, { title: 'Step orders', hypothesis: 'Test orders', category: 'injection-input', targetAssetIds: [asset.id], sourceOrigins: [ORIGIN] })
-  const w1 = storage.makeWorker(run, 'investigation', asset, step1.title, step1.hypothesis, { stepId: step1.id, sourceOrigins: [ORIGIN] })
-  reconPlanner.registerStepTargets(runId, step1.id, [{ origin: ORIGIN, method: 'GET', route: '/api/orders', vulnClass: 'injection-input' }])
-  storage.updateChainStep(step1.id, { status: 'complete', assignedWorkerId: w1.id })
-
-  const step2 = storage.addChainStep(run, { title: 'Step users', hypothesis: 'Test users', category: 'broken-access-control', targetAssetIds: [asset.id], sourceOrigins: [ORIGIN] })
-  const w2 = storage.makeWorker(run, 'investigation', asset, step2.title, step2.hypothesis, { stepId: step2.id, sourceOrigins: [ORIGIN] })
-  reconPlanner.registerStepTargets(runId, step2.id, [{ origin: ORIGIN, method: 'GET', route: '/api/users', vulnClass: 'broken-access-control' }])
-  storage.updateChainStep(step2.id, { status: 'complete', assignedWorkerId: w2.id })
-
-  // Legacy / bypassed evidence-free no_issue_found row on w1 AND spoofed cross-run exchange on w2 -> NEITHER closes!
-  storage.db.insert(coverageEntries).values({
-    id: 'legacy-unverified-1',
-    runId,
-    scopeRevision: run.scopeRevision,
-    goalRevision: run.goalRevision,
-    origin: ORIGIN,
-    category: 'injection-input',
-    status: 'no_issue_found',
-    summary: 'Evidence-free no issue found',
-    assignmentId: w1.id,
-    updatedAt: Date.now(),
-  }).run()
-  storage.db.insert(coverageEntries).values({
-    id: 'spoofed-cross-run-2',
-    runId,
-    scopeRevision: run.scopeRevision,
-    goalRevision: run.goalRevision,
-    origin: ORIGIN,
-    category: 'broken-access-control',
-    status: 'ruled_out',
-    summary: `Spoofed cross-run exchange [route=GET /api/users] [exchanges=${crossRunEx.id}]`,
-    enforcingControl: 'authz middleware',
-    assignmentId: w2.id,
-    updatedAt: Date.now(),
-  }).run()
-
-  const covBeforeVerified = reconPlanner.passOneCoverageFor(run, storage.listChainSteps(runId))
-  assert.deepEqual(
-    covBeforeVerified.uncoveredTierAEndpoints,
-    ['GET /api/orders', 'GET /api/users'],
-    'evidence-free and cross-run spoofed coverage rows must NOT close planner assignments',
-  )
-
-  // Now record a valid evidence-backed no_issue_found on w1 using validEx -> ONLY GET /api/orders closes!
-  const verifiedEntry = storage.upsertCoverageEntry(run, w1.id, {
+  // (e) A valid evidence-backed no_issue_found row (run-owned, origin-matched exchange) is accepted.
+  const verifiedEntry = storage.upsertCoverageEntry(run, worker.id, {
     origin: ORIGIN,
     category: 'injection-input',
     status: 'no_issue_found',
@@ -465,13 +394,6 @@ test('R2-14.2: no_issue_found/ruled_out require run-owned origin-matched exchang
   assert.equal(meta.route, 'GET /api/orders')
   assert.equal(meta.branchKey, 'branch:orders-sqli')
   assert.deepEqual(meta.exchangeIds, [validEx.id])
-
-  const covAfterVerified = reconPlanner.passOneCoverageFor(run, storage.listChainSteps(runId))
-  assert.deepEqual(
-    covAfterVerified.uncoveredTierAEndpoints,
-    ['GET /api/users'],
-    'verified run-owned origin-matched coverage row must close its planner assignment',
-  )
 })
 
 // ============================================================================
@@ -511,16 +433,6 @@ test('R2-14.3: observational coverage.precondition_unmet, capped_out, host_skipp
     .filter(ev => ev.kind === 'coverage.precondition_unmet')
   assert.equal(precondEvents.length, 1)
   assert.equal(precondEvents[0]!.detail.precondition, 'tier')
-
-  // (b) Floor tier-1 / 1-persona guard emits observational coverage.precondition_unmet for BOLA.
-  storage.updateRun(runId, { capabilityTier: 1, status: 'running', phase: 'investigation' })
-  await internals(engine).floorLane.runDeterministicInvestigation(storage.run(runId))
-  const allPrecondEvents = storage.db.select().from(events).where(eq(events.runId, runId)).all()
-    .filter(ev => ev.kind === 'coverage.precondition_unmet')
-  assert.ok(
-    allPrecondEvents.some(ev => ev.detail.vulnClass === 'bola' && ev.detail.precondition === 'tier'),
-    'expected floor BOLA precondition_unmet event when tier < 2',
-  )
 
   // (c) Seed capped_out event + per-route unprobed tail fact + host_skipped event + sink-bearing route.
   storage.addFact(run, worker, {
@@ -592,7 +504,7 @@ test('R2-14.3: observational coverage.precondition_unmet, capped_out, host_skipp
   seedExchange(storage, { runId, assignmentId: worker.id, origin: ORIGIN, method: 'GET', pathAndQuery: '/api/orders' })
 
   const report = buildCoverageGapReport(storage, runId)
-  assert.ok(report.countsByKind.precondition_unmet >= 2, 'expected precondition_unmet gaps')
+  assert.ok(report.countsByKind.precondition_unmet >= 1, 'expected precondition_unmet gaps')
   assert.equal(report.countsByKind.capped_out, 2, 'expected 2 route+class capped_out gaps')
   assert.equal(report.countsByKind.host_skipped, 1, 'expected 1 host_skipped gap')
   assert.equal(report.countsByKind.uncovered_routes, 3, 'GET /api/orders must report sqli + bola uncovered AND POST /api/orders must remain uncovered')

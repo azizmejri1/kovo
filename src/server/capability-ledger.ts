@@ -206,7 +206,6 @@ export function sanitizeWorkflowNotebook(nb?: HopWorkflowNotebook): HopWorkflowN
   return { ...(discoveredRoutes.length ? { discoveredRoutes } : {}), ...(verifiedHypotheses.length ? { verifiedHypotheses } : {}), ...(triedRecipes.length ? { triedRecipes } : {}), ...(openHypotheses.length ? { openHypotheses } : {}) }
 }
 
-
 /** Sanitize + bound a `HopProofDraft`; returns `undefined` when nothing actionable remains. */
 export function sanitizeProofDraft(draft?: HopProofDraft | null, options: { stripPersonaBindings?: boolean } = {}): HopProofDraft | undefined {
   if (!draft || typeof draft !== 'object') return undefined
@@ -220,10 +219,6 @@ export function sanitizeProofDraft(draft?: HopProofDraft | null, options: { stri
   if (!rejectedBy && !missingEvidence.length && !orderedHops.length && !scriptSkeleton) return undefined
   return { ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence.length ? { missingEvidence } : {}), ...(orderedHops.length ? { orderedHops } : {}), ...(scriptSkeleton ? { scriptSkeleton } : {}) }
 }
-
-/** A draft is an active near-miss repair handoff when it names a rejection AND a hop path/script to repair. */
-export const isActiveProofDraft = (draft?: HopProofDraft | null): boolean =>
-  Boolean(draft && (draft.rejectedBy || draft.missingEvidence?.length) && (draft.orderedHops?.length || draft.scriptSkeleton))
 
 export interface NearMissProofInput {
   script?: string; rejectedBy?: string | null; failedStage?: string | null; reason?: string | null
@@ -1023,56 +1018,9 @@ export function parseHopCheckpointBriefJson(raw: unknown): HopCheckpointBrief | 
   return rec as unknown as HopCheckpointBrief
 }
 
-/**
- * Parent hop-checkpoint briefs for a step: every `hop_checkpoint` parent fact, plus the cached
- * step checkpoint when no parent fact carried a workflow notebook.
- */
-export function collectParentHopCheckpointBriefs(
-  parentFacts: ReadonlyArray<{ data?: Record<string, unknown> | null } | undefined>,
-  cachedCheckpointJson?: string,
-): HopCheckpointBrief[] {
-  const briefs: HopCheckpointBrief[] = []
-  for (const fact of parentFacts) {
-    if (fact?.data?.subkind !== 'hop_checkpoint') continue
-    const brief = parseHopCheckpointBriefJson(fact.data.checkpointBrief ?? fact.data.checkpointJson)
-    if (brief) briefs.push(brief)
-  }
-  if (!briefs.some(b => b.workflowNotebook)) {
-    const cached = parseHopCheckpointBriefJson(cachedCheckpointJson)
-    if (cached) briefs.push(cached)
-  }
-  return briefs
-}
-
 /** One hop of the parent hypothesis's ordered hop sequence (structurally compatible with `ChainHop`). */
 export interface PredictedHopRef { hopIndex: number; endpoint?: string; method?: string; verified: boolean }
 
-const DECLARED_HOP_SEG_RE = /\bHop\s+(\d+)\b([\s\S]*?)(?=\bHop\s+\d+\b|$)/gi
-const DECLARED_HOP_ROUTE_RE = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/[A-Za-z0-9._~:/?#@!$&*+=%-]+)/i
-/** Parse ordered `Hop N (METHOD /path)` declarations from audit suspect facts / step hypotheses. */
-export function parseDeclaredHopsFromText(texts: readonly (string | null | undefined)[]): PredictedHopRef[] {
-  const byIndex = new Map<number, PredictedHopRef>()
-  for (const raw of texts) {
-    if (!raw) continue
-    for (const m of raw.matchAll(DECLARED_HOP_SEG_RE)) {
-      const n = Number(m[1]); if (!Number.isFinite(n) || n < 1 || n > 12) continue
-      const hopIndex = n - 1, route = (m[2] ?? '').slice(0, 220).match(DECLARED_HOP_ROUTE_RE)
-      const endpoint = route?.[2]?.split('?')[0]?.replace(/[.,;:]+$/, '')
-      if (!byIndex.get(hopIndex)?.endpoint) byIndex.set(hopIndex, { hopIndex, verified: false, ...(route?.[1] ? { method: route[1].toUpperCase() } : {}), ...(endpoint ? { endpoint } : {}) })
-    }
-  }
-  return [...byIndex.values()].sort((a, b) => a.hopIndex - b.hopIndex)
-}
-
-/** First unverified predicted hop at or beyond `reachedHopCount` in the parent's ordered sequence. */
-export function resolvePredictedNextHop(hops: readonly PredictedHopRef[], reachedHopCount: number): PredictedHopRef | null {
-  const seen = new Set<string>()
-  const ordered = [...hops]
-    .filter(h => typeof h.endpoint === 'string' && h.endpoint.startsWith('/'))
-    .sort((a, b) => a.hopIndex - b.hopIndex)
-    .filter(h => { const key = `${(h.method ?? '').toUpperCase()} ${h.endpoint}`; if (seen.has(key)) return false; seen.add(key); return true })
-  return ordered.slice(Math.max(0, Math.floor(reachedHopCount))).find(h => !h.verified) ?? null
-}
 
 export interface ContinuationParentContextInput {
   parentBriefs: readonly HopCheckpointBrief[]
@@ -1093,20 +1041,5 @@ export interface ContinuationParentContext {
   /** `+1` extra continuation for an active near-miss repair handoff, else `0`. */
   repairBonus: 0 | 1
   notebooks: HopWorkflowNotebook[]
-}
-
-/** Resolve the generic parent-hypothesis context that steers a hop continuation. */
-export function resolveContinuationParentContext(input: ContinuationParentContextInput): ContinuationParentContext {
-  const confirmedCompositeHopCount = Math.max(0, Math.floor(input.confirmedCompositeHopCount ?? 0))
-  const declaredHopCount = Math.max(0, input.predictedHops.length, ...input.parentBriefs.map(b => (Number.isFinite(b.targetHop) ? b.targetHop : 0)))
-  const nextHop = resolvePredictedNextHop(input.predictedHops, confirmedCompositeHopCount)
-  const partialComposite = confirmedCompositeHopCount > 0 && (confirmedCompositeHopCount < declaredHopCount || nextHop !== null)
-  const proofDraft = sanitizeProofDraft(input.proofDraft) ?? input.parentBriefs.map(b => sanitizeProofDraft(b.proofDraft)).find(Boolean)
-  return {
-    declaredHopCount, confirmedCompositeHopCount, partialComposite, nextHop,
-    ...(proofDraft ? { proofDraft } : {}),
-    repairBonus: isActiveProofDraft(proofDraft) ? 1 : 0,
-    notebooks: input.parentBriefs.flatMap(b => (b.workflowNotebook ? [b.workflowNotebook] : [])),
-  }
 }
 

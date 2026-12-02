@@ -6,27 +6,16 @@
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { extractDeclaredOperations, parseDeclaredChainHops, type WorldGraphDeclaredOperation, type WorldGraphSpecInput } from '../../discovery/graph/world-graph.ts'
-import {
-  BEHAV_DOSSIER_PROMPT_MAX_BYTES,
-  collectGreyBoxBehavioralDossier,
-  compactBehavioralDossierForPrompt,
-  type BehavioralDossierInput,
-  type GreyBoxBehavioralDossier,
-} from '../../discovery/providers/greybox-behavioral-dossier.ts'
-import { derivePersonaTenancy, isMultiTenantTenancy, type LlmPlannerStepProposal, type PersonaTenancy, type PersonaTenancyInput } from '../../llm-planner.ts'
+import { derivePersonaTenancy, isMultiTenantTenancy, type LlmPlannerStepProposal } from '../../llm-planner.ts'
 import { classifyPersonaMetadata, type PersonaPrivilegeClassification } from '../../persona-privilege.ts'
-import { summarizeKovoVerifyOutcome, type KovoVerifyToolResult } from '../../runtime/agent/agent-prompts.ts'
 import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
 import {
-  buildGreyBoxOperationPersonaCoverage,
   formatCanonicalChainHops,
   MODE_A_COMPOSITE_PROOF_DIRECTIVE,
   normalizeHopEndpoint,
-  type GreyBoxOperationPersonaCoverage,
   type StructuredChainHopInput,
   type StructuredMultiHopStepFields,
 } from './greybox-coverage.ts'
-import { summarizeGreyBoxArchetypes } from './greybox-fanout-archetypes.ts'
 
 export {
   formatCanonicalChainHops,
@@ -43,145 +32,8 @@ export interface GreyBoxPersonaProfile {
 const GREYBOX_WORKER_BINDING_GUIDANCE =
   'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/query/index/listing/filter probes use attacker-side single-tenant low-priv personas of the primary tenant (never multi-tenant/dual-member or secondary/peer-tenant personas unless the step explicitly targets a cross-tenant resource), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately; (f) send every request to the exact origin its route was discovered on with the credential kind of its declared auth scheme (auth=...), and on a 404 carrying originHint retry the hinted origin / path casing instead of guessing.'
 
-/** Forward full structured persona metadata (`privilege`, `tenantRef`, `configIndex`) from a run grant. */
-export function structuredPersonasFromGrant(grant: {
-  personas?: ReadonlyMap<string, { handle: string; roleLabel: string; originAllowlist: string[]; tenantRef?: string | null; privilege?: string | null }>
-}): StructuredPublicPersona[] {
-  return [...(grant.personas?.values() ?? [])].map((p, configIndex) => ({
-    handle: p.handle, roleLabel: p.roleLabel, originAllowlist: p.originAllowlist,
-    tenantRef: p.tenantRef ?? null, privilege: p.privilege ?? null, configIndex,
-  }))
-}
-
 export function isStructuredMultiHopStep(step: StructuredMultiHopStepFields): boolean {
   return step.stepKind === 'multi_hop_chain' || (step.chainHops?.length ?? 0) >= 2
-}
-
-/**
- * Phase-0 pre-Round-0 Grey-Box behavioral recon orchestrator: runs `collectGreyBoxBehavioralDossier`
- * only when `!sourceMounted && capabilityTier > 0 && !noLlm`, compacts to <= 10 KB, persists as a
- * non-secret `greybox_behavioral_dossier` run fact (so WorldGraph picks it up on Round 1+), and
- * returns the compact dossier for Round-0 threat-model synthesis. Never emits findings directly.
- */
-export async function collectAndPersistGreyBoxBehavioralDossier(
-  input: BehavioralDossierInput & { storage: Store; run: Run; anchorWorker: Assignment },
-): Promise<GreyBoxBehavioralDossier | null> {
-  if (input.sourceMounted || input.capabilityTier <= 0 || input.noLlm) return null
-  const raw = await collectGreyBoxBehavioralDossier(input)
-  if (!raw) return null
-  const compact = compactBehavioralDossierForPrompt(raw, BEHAV_DOSSIER_PROMPT_MAX_BYTES)
-  const defaultOrigin = input.approvedOrigins[0] ?? input.run.candidates[0]?.origin ?? ''
-  if (defaultOrigin) {
-    const elicitedCount = compact.routes.filter(r => Boolean(r.elicitedError)).length
-    const summary = `Grey-box Stage-1 behavioral dossier (${compact.probesExecuted} probes): ${compact.anomalies.length} anomalies, ${compact.producerConsumerLinks.length} producer->consumer links, ${elicitedCount} elicited schemas, ${compact.graphql.length} graphql.`
-    try {
-      input.storage.addFact(input.run, input.anchorWorker, {
-        kind: 'note',
-        origin: defaultOrigin,
-        summary: summary.slice(0, 580),
-        sourceOrigins: [...input.approvedOrigins],
-        data: { subkind: 'greybox_behavioral_dossier', producer: 'phase0_behavioral_dossier', dossier: compact },
-      })
-    } catch {
-      // Advisory persistence failure must never block Round-0 threat-model synthesis
-    }
-  }
-  return compact
-}
-
-/**
- * Grey-box Round-0 threat-model synthesis input: strictly LLM-only (`!sourceMounted && capabilityTier > 0 && profilesCount > 0`).
- * Projects a compact schema-only OpenAPI operation catalog across all approved origins + persona tenancy/profiles
- * + Phase-0 endpointParams/apiDependencies + optional compact <= 10 KB Stage-1 behavioral dossier.
- */
-export function buildGreyBoxThreatModelContext(input: {
-  sourceMounted: boolean; capabilityTier: number; profilesCount: number; approvedOrigins: readonly string[]
-  specs: readonly WorldGraphSpecInput[]; endpoints: readonly { origin: string; method: string; pathTemplate: string }[]
-  endpointParams: readonly unknown[]; apiDependencies: readonly unknown[]; personas: readonly PersonaTenancyInput[]
-  behavioralDossier?: GreyBoxBehavioralDossier | null
-}): { specs: Array<{ name: string; kind: string; origin?: string | null; preview: string }>; personaTenancy: PersonaTenancy[]; observation: Record<string, unknown> } | null {
-  if (input.sourceMounted || input.capabilityTier <= 0 || input.profilesCount <= 0) return null
-  const normalizedParams = input.endpointParams.flatMap(raw => {
-    if (!raw || typeof raw !== 'object') return []
-    const r = raw as Record<string, unknown>
-    const name = typeof r.name === 'string' ? r.name : typeof r.param === 'string' ? r.param : ''
-    return name ? [{ origin: typeof r.origin === 'string' ? r.origin : undefined, method: typeof r.method === 'string' ? r.method : undefined, pathTemplate: typeof r.pathTemplate === 'string' ? r.pathTemplate : typeof r.path === 'string' ? r.path : undefined, name }] : []
-  })
-  const originCount = Math.max(1, input.approvedOrigins.length)
-  const ops = extractDeclaredOperations({
-    specs: input.specs, endpoints: input.endpoints, endpointParams: normalizedParams,
-    approvedOrigins: input.approvedOrigins, maxOperations: Math.min(240, Math.max(160, originCount * 48)),
-  })
-  const byOrigin = new Map<string, string[]>()
-  const countsByOrigin = new Map<string, { total: number; reads: number; writes: number }>()
-  for (const op of ops) {
-    const meta = [op.authScheme ?? op.authRequirement ? `auth=${op.authScheme ?? op.authRequirement}` : '', op.eventStream ? 'stream=text/event-stream' : '', op.params?.length ? `params=[${op.params.join(',')}]` : '', op.bodyKeys?.length ? `body=[${op.bodyKeys.join(',')}]` : ''].filter(Boolean).join(' ')
-    const opTarget = op.operationName ? `${op.pathTemplate}#${op.operationName}` : op.pathTemplate
-    const list = byOrigin.get(op.origin) ?? []; list.push(`${originCount > 1 ? `${op.origin} ` : ''}${op.method} ${opTarget}${meta ? ` (${meta})` : ''}`); byOrigin.set(op.origin, list)
-    const stat = countsByOrigin.get(op.origin) ?? { total: 0, reads: 0, writes: 0 }
-    stat.total += 1; if (MUTATING_HTTP_METHODS.has(op.method)) stat.writes += 1; else stat.reads += 1; countsByOrigin.set(op.origin, stat)
-  }
-  const compactSpecs = [...byOrigin.entries()].map(([origin, lines]) => ({
-    name: `openapi-catalog:${origin}`, kind: 'openapi_catalog', origin, preview: lines.join('\n').slice(0, 6400),
-  }))
-  const personaTenancy = derivePersonaTenancy(input.personas)
-  const tenancyByHandle = new Map(personaTenancy.map(entry => [entry.handle.toLowerCase(), entry.rolesByTenant]))
-  const personaProfiles: GreyBoxPersonaProfile[] = input.personas.map(p => {
-    const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, tenantRef: p.tenantRef, privilege: p.privilege })
-    const revokedStale = isRevokedStalePersona(p, cls), multiTenant = !cls.elevated && isMultiTenantPersona(cls)
-    return {
-      handle: p.handle, privilege: revokedStale ? 'revoked' : cls.privilege,
-      tier: revokedStale ? 'revoked_stale' : multiTenant ? 'multi_tenant' : cls.tier,
-      tenants: cls.tenants, rolesByTenant: tenancyByHandle.get(p.handle.toLowerCase()) ?? {},
-      multiTenant, revokedStale, elevated: cls.elevated, allowedAsHop1Entry: !cls.elevated,
-    }
-  })
-  const revokedStalePersonas = personaProfiles.filter(p => p.revokedStale).map(p => p.handle)
-  const multiTenantPersonas = personaProfiles.filter(p => p.multiTenant).map(p => p.handle)
-  const disallowedHop1Personas = personaProfiles.filter(p => !p.allowedAsHop1Entry).map(p => p.handle)
-  const personaGuidanceParts: string[] = [
-    'Never assign an elevated persona onto Hop 1 (prevents persona_shortcut_rejected); start Hop 1 from an unauthenticated, revoked/stale, or low-privilege persona and explicitly describe multi-persona handoffs (e.g., unauth/revoked/low-priv Hop 1 -> leaked/minted capability -> downstream tenant/privileged terminal). On search/query/filter endpoints, start Hop 1 only with a primary standard member or revoked/stale persona (never multi-tenant or cross-tenant member).',
-  ]
-  if (revokedStalePersonas.length > 0) personaGuidanceParts.push(`Revoked/stale personas available (${revokedStalePersonas.join(', ')}): synthesize stale-session / revoked-token / former-member credential reuse chains assigning that persona as Hop 1 role.`)
-  if (multiTenantPersonas.length > 0) personaGuidanceParts.push(`Multi-tenant personas available (${multiTenantPersonas.join(', ')}): synthesize cross-tenant pivot / session-context confusion chains leveraging their multi-org memberships as Hop 1 role (excluding search/query/filter Hop 1).`)
-  const coverage: GreyBoxOperationPersonaCoverage = buildGreyBoxOperationPersonaCoverage({
-    declaredOperations: ops,
-    personas: personaProfiles,
-    maxEntries: 36,
-  })
-  const compactDossier = input.behavioralDossier
-    ? compactBehavioralDossierForPrompt(input.behavioralDossier, BEHAV_DOSSIER_PROMPT_MAX_BYTES)
-    : null
-  const dossierDirective = compactDossier
-    ? 'Stage-1 live behavioralDossier attached (keys/statuses/headers only; never emit findings directly — every finding still requires full Mode-A kovo_verify fresh_clean_replay confirmation): prioritize observed behavioral anomalies (revoked_persona_2xx, public_cache_with_custom_header, dual_tenant_cross_org_diff, cross_tenant_or_unauth_2xx, redirect_3xx_location), elicited 400/403/422 required field/header contracts (elicitedError), GraphQL/SSE schemas, and cross-origin producerConsumerLinks when synthesizing multi-hop chains.'
-    : ''
-  const observation: Record<string, unknown> = {
-    kind: 'greybox_multihop_synthesis', approvedOrigins: [...input.approvedOrigins],
-    operationsByOrigin: Object.fromEntries(countsByOrigin.entries()),
-    declaredOperationsCount: ops.length,
-    declaredOperations: ops.slice(0, Math.min(200, Math.max(120, originCount * 40))),
-    personaTenancy, personaProfiles,
-    ...(revokedStalePersonas.length ? { revokedStalePersonas } : {}),
-    ...(multiTenantPersonas.length ? { multiTenantPersonas } : {}),
-    ...(disallowedHop1Personas.length ? { disallowedHop1Personas } : {}),
-    ...(coverage.uncoveredOperations.length ? {
-      uncoveredOperationMatrix: coverage.uncoveredOperations,
-      uncoveredBySurface: coverage.uncoveredBySurface,
-      availablePersonaTiers: coverage.availablePersonaTiers,
-    } : {}),
-    ...(compactDossier ? { behavioralDossier: compactDossier } : {}),
-    apiDependenciesCount: input.apiDependencies.length,
-    directive: [
-      'Grey-box multi-hop synthesis (no mounted source): synthesize 3-6 end-to-end 2-5 hop initialSteps with stepKind="multi_hop_chain", ordered chainHops=[{hop,origin,method,endpoint,role}], and terminalVulnClass. Connect discovery/leak/mint/webhook/stream/search/cache/export producers across ANY approved origins to privileged/cross-tenant/export/admin/mutating terminals (do NOT emit fixed 2-hop same-prefix pairs ending on intermediate stubs).',
-      ...personaGuidanceParts,
-      coverage.directive,
-      summarizeGreyBoxArchetypes(ops),
-      dossierDirective,
-      GREYBOX_WORKER_BINDING_GUIDANCE,
-      'Workers should probe cheaply with request_http / request_http_batch first and call kovo_verify ONLY once they have a complete end-to-end chain verified in ONE cohesive ctx.chain(...).prove() / ctx.prove_composite script.',
-    ].filter(Boolean).join(' '),
-  }
-  return { specs: compactSpecs, personaTenancy, observation }
 }
 
 /**

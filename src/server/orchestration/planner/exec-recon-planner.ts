@@ -2,28 +2,23 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
-import { and, asc, eq, inArray } from 'drizzle-orm'
+import { and, asc, eq } from 'drizzle-orm'
 import {
-  defaultWorkerConcurrency, endpointSources, isLocalLabEnvEnabled, maxWorkerConcurrency, responseCheckIds, workerHistory,
-  type AssessmentCheckId, type Candidate, type CheckCoverage, type Finding, type ResponseCheckId, type ThreatModelSummary,
+  endpointSources, isLocalLabEnvEnabled, responseCheckIds, workerHistory,
+  type AssessmentCheckId, type Candidate, type CheckCoverage, type Finding, type ResponseCheckId,
 } from '../../../domain.ts'
-import type { PlannerView, StepBudget, StepProposal, StepSource } from '../spi.ts'
 import { suppliedResponseLabel } from '../../../report-summary.ts'
-import { isContinuableStepStatus } from '../../../step-status.ts'
 import { accessPolicyReviews } from '../../access-policy-checks.ts'
 import { isSensitiveRepoEntry, isSensitiveRepoRelativePath } from '../../safety-primitives.ts'; export { isSensitiveRepoEntry, isSensitiveRepoRelativePath }
 import { defaultRetryGovernor } from '../../runtime/llm/retry-backoff.ts'
-import { settleOrReport, settleOrReportAsync } from '../../run-disposers.ts'
 import {
   agentTurn,
   classifyHostTier,
   coordinatorPrompt,
   detLeadsFromParentFacts,
   routeStepToSpecialist,
-  threatModelPrompt,
   type AlreadyConfirmedRef,
   type DetLeadSummary,
-  type UnconfirmedSurfaceRef,
 } from '../../runtime/agent/agent-session.ts'
 import {
   ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
@@ -39,34 +34,31 @@ import {
   type PublicObservation,
 } from '../../boundary/transport/broker.ts'
 import {
-  CapabilityLedger, DERIVED_CAPABILITY_HANDLE_RE, computeArtifactDigest, finalizeHopCheckpointBrief, formatDerivedCapabilityHandle,
-  sanitizeCheckpointHandleRef, sanitizeCheckpointText, type AddCapabilityInput, type CapabilityKind, type CapabilitySurface,
-  type CausalEdge, type HopCheckpointBrief, type HopProofDraft, type HopWorkflowNotebook,
-  // R2 proof-carrying rotation handoff: parent-context resolution, repair budget & prompt context.
-  collectParentHopCheckpointBriefs, isActiveProofDraft, parseDeclaredHopsFromText, parseHopCheckpointBriefJson,
-  resolveContinuationParentContext, 
+  finalizeHopCheckpointBrief, formatDerivedCapabilityHandle,
+  type AddCapabilityInput, 
+  type HopCheckpointBrief, type HopProofDraft, 
+  parseHopCheckpointBriefJson, 
 } from '../../capability-ledger.ts'
-import { extractCoverageEvidenceMetadata, normalizeOriginForCoverage } from '../../coverage-category.ts'
 import { extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { buildWave1UncoveredOriginFallbackSteps, canonicalPlannerDedupeFamily, classifyRepoDirTier, resolveWave1MultiOriginFallback, selectBalancedRepoSourceCandidates } from './exec-recon-multiorigin.ts'
 import { meetsBaseline, type EvidenceReview } from '../../evidence-checks.ts'
 import {
-  CHAIN_CONTINUATION_SKILL_PREFIX, DEFAULT_MAX_ORIGIN_SHARE, DET_LEAD_STEP_PRIORITY, 
+  DEFAULT_MAX_ORIGIN_SHARE, 
   FrontierDispatcher, FrontierWaveController, 
-  RunOrchestrationStateStore, TIER_A_MAX_SEEDED_STEPS, TIER_A_STEP_PRIORITY,
-  WHITEBOX_BLACKBOX_CAP_PRIORITY, WHITEBOX_TIER_A_MAX_SEEDED_STEPS, applyCrownJewelStepBudget,
-  classifyHostHeuristic, collectAllPages, compactText,
+  RunOrchestrationStateStore, 
+  WHITEBOX_BLACKBOX_CAP_PRIORITY, applyCrownJewelStepBudget,
+  classifyHostHeuristic, collectAllPages, 
   computeDynamicStepBudget, computeHostTiers, confirmedCategoryFamily, 
-  detLeadCategory, detLeadSkills, detectQuarantinedOrigins,
-  dispatchableReadySteps, emptyDispatchFunnel, enforcePerOriginFairness, evaluateDispatchStop,
-  hasAuthenticatedPersonaForOrigin, isGenericWave1BoundaryChainStep, extractContinuationDepth,
-  formatHopCheckpointForAssignment, hardChainStepsCeiling, hostTierOrder, isDetLeadDispatchStep,
+  detectQuarantinedOrigins,
+  enforcePerOriginFairness, 
+  hasAuthenticatedPersonaForOrigin, 
+  formatHopCheckpointForAssignment, hostTierOrder, 
   isLiveNon401HttpStatus, isMultiHopChainStep, 
-  permanentlyBlockedStepIds, plannerResponseSchema, prioritizeMountedSourceInitialSteps,
+  prioritizeMountedSourceInitialSteps,
   readChainHopsFromFacts, reconcileUnavailableOriginSteps, 
-  stripJsonFences, structuredCoverageKey, structuredCoverageRouteMethodKey,
-  templatesMentionedInText, threatModelResponseSchema, type BolaTestQueueItem,
+  structuredCoverageKey, 
+  templatesMentionedInText, 
   type DetectQuarantinedOriginsInput, type DetectQuarantinedOriginsResult, type DispatchFunnelCounts,
   type DispatchStopReason, type FrontierWaveControllerOptions, type QuarantineObservedExchange,
   type QuarantinedOriginRecord, type ReinvestigationGuard, type StructuredStepTarget,
@@ -80,19 +72,14 @@ import {
   type ExecCoordinatorTask,
   type ExecCoreServices,
 } from '../exec-exchange.ts'
-import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, collectAndPersistGreyBoxBehavioralDossier, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
-import { MAX_CHECKPOINT_BRIEF_BYTES, type VerifiedHopReceiptEvent } from '../../frontier-scheduler.ts'
+import { buildGreyBoxMultiHopProofObligation, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
+import { MAX_CHECKPOINT_BRIEF_BYTES } from '../../frontier-scheduler.ts'
 import { normalizeSearchHop1PlannedSteps } from './greybox-fanout-archetypes.ts'
 import {
-  extractChainHops,
   formatChainHopsBrief,
   type ChainHop,
-  type CoordinatorEndpoint,
-  type CoordinatorFinding,
-  type DispatchPlan,
 } from '../../graph-coordinator.ts'
 import {
-  classifySurface,
   toCapabilityLedgerSeeds,
   type CapabilitySeedRecord,
   type InvariantHypothesis,
@@ -101,7 +88,6 @@ import {
   type SynthesizerMode,
 } from '../../invariant-synthesizer.ts'
 import type { LabRunner, LabTargetHandle } from '../../lab-runner.ts'
-import { derivePersonaTenancy, type LlmPlannerDecision } from '../../llm-planner.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -126,21 +112,18 @@ import type {
 } from '../../discovery/graph/program-graph.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { responseReview } from '../../response-checks.ts'
-import { availableReviewChecks, parseReviewPlan, reviewPlanPrompt, standardChecks } from '../../review-plan.ts'
+import { availableReviewChecks, standardChecks } from '../../review-plan.ts'
 import {
-  HOST_PLANNER_PRODUCER,
   isTrustedHostControlFact,
   type SpawnTaskOptions,
   type SupervisedTask,
 } from '../../run-actor.ts'
-import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
 import { BoundedSeedRetry } from '../run-wallclock-helper.ts'
-import { brokerExchanges, coverageEntries, findings, messages, type ChainStepRetryableStatus } from '../../storage/schema.ts'
+import { findings, messages } from '../../storage/schema.ts'
 import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
 import { extractProgramGraphInWorker, synthesizeInvariantsInWorker } from '../../runtime/sandbox/untrusted-compute-pool.ts'
-import { serializeWorldGraph, type WorldGraphProgramGraphInput } from '../../discovery/graph/world-graph.ts'
 
 type Active = ExecActiveJob
 type Phase0Grant = Pick<ReturnType<ExecReconPlannerHost['buildGrant']>, 'grant' | 'secrets'>
@@ -435,7 +418,6 @@ export interface PlannedStepDedupeCandidate {
   structuredTargets?: readonly StructuredStepTarget[]
 }
 
-const IN_FLIGHT_STEP_STATUSES = new Set<ChainStep['status']>(['pending', 'ready', 'running'])
 
 /** Canonical `(origin, normalizedRoute, classFamily)` dedupe key for planner/dispatch suppression. */
 export function plannerDedupeTupleKey(origin: string, route: string, categoryOrClass: string): string | null {
@@ -447,55 +429,6 @@ export function plannerDedupeTupleKey(origin: string, route: string, categoryOrC
   const family = canonicalPlannerDedupeFamily(rawClass, confirmedCategoryFamily)
   if (!family) return null
   return `${cleanOrigin}\u0000${normRoute}\u0000${family}`
-}
-
-/** Build confirmed `(origin, normalizedRoute, classFamily)` and composite-confirmed lookup sets. */
-export function buildConfirmedTupleKeySets(confirmed: readonly PlannerConfirmedRef[]): {
-  all: Set<string>
-  composite: Set<string>
-  compositeRoutes: Set<string>
-} {
-  const all = new Set<string>()
-  const composite = new Set<string>()
-  const compositeRoutes = new Set<string>()
-  for (const ref of confirmed) {
-    const origin = ref.origin?.trim()
-    const normRoute = normalizeConfirmedRouteTemplate(ref.path)
-    if (!origin || !normRoute || normRoute === '/') continue
-    if (ref.hasCompositeReceipt) {
-      compositeRoutes.add(`${origin}\u0000${normRoute}`)
-    }
-    const probeClass = ref.probeClass?.trim()
-    if (!probeClass) continue
-    const tupleKey = plannerDedupeTupleKey(origin, normRoute, probeClass)
-    if (!tupleKey) continue
-    all.add(tupleKey)
-    if (ref.hasCompositeReceipt) {
-      composite.add(tupleKey)
-    }
-  }
-  return { all, composite, compositeRoutes }
-}
-
-/** Build active in-flight `(origin, normalizedRoute, classFamily)` tuple set (excludes `trialIndex > 0`). */
-export function buildInFlightTupleKeys(
-  steps: readonly Pick<ChainStep, 'status' | 'trialIndex' | 'title' | 'hypothesis' | 'category' | 'sourceOrigins'>[],
-): Set<string> {
-  const keys = new Set<string>()
-  for (const step of steps) {
-    if (!IN_FLIGHT_STEP_STATUSES.has(step.status)) continue
-    if ((step.trialIndex ?? 0) > 0) continue
-    const routes = [...new Set(templatesMentionedInText(`${step.title} ${step.hypothesis}`).map(normalizeConfirmedRouteTemplate))]
-      .filter(route => route && route !== '/')
-    if (!routes.length) continue
-    for (const origin of step.sourceOrigins ?? []) {
-      for (const route of routes) {
-        const key = plannerDedupeTupleKey(origin, route, step.category)
-        if (key) keys.add(key)
-      }
-    }
-  }
-  return keys
 }
 
 function isCompositeVerificationConfirmed(
@@ -1484,7 +1417,6 @@ async function collectBoundedRepoSourceFiles(
 }
 
 export const CHECKPOINT_CAP_SKILL_PREFIX = 'checkpoint_cap:'
-export const MAX_WORKSPACE_DIGEST_BYTES = 8 * 1024
 
 export function extractCheckpointCapIdFromStep(step: { skills?: readonly string[] }): string | null {
   for (const skill of step.skills ?? []) {
@@ -1496,183 +1428,7 @@ export function extractCheckpointCapIdFromStep(step: { skills?: readonly string[
   return null
 }
 
-function serviceGroupForPath(relPath: string, mountedRepos: readonly string[]): string {
-  const parts = relPath.split('/').filter(Boolean)
-  if (parts.length <= 1) return '(root)'
-  // Strip mounted repo prefix (`owner/repo` or `repo`) when present so service subdirectories group cleanly.
-  let offset = 0
-  for (const repo of mountedRepos) {
-    const clean = repo.replace(/^\/+|\/+$/g, '')
-    if (clean && (relPath === clean || relPath.startsWith(`${clean}/`))) {
-      offset = clean.split('/').filter(Boolean).length
-      break
-    }
-  }
-  const rest = parts.slice(offset)
-  if (rest.length <= 1) return offset > 0 ? parts.slice(0, offset).join('/') : '(root)'
-  const first = rest[0]!
-  if ((first === 'services' || first === 'apps' || first === 'packages' || first === 'workers') && rest.length >= 3) {
-    return `${first}/${rest[1]}`
-  }
-  return first
-}
 
-const HIGH_SIGNAL_FILE_RE = /(?:route|router|controller|handler|endpoint|api|auth|guard|middleware|rbac|policy|tenant|webhook|sign|jwt|oauth|oidc|worker|queue|job|consumer|graphql|resolver|sse|stream|socket|proxy|gateway|edge|export|upload|storage|cache)/i
-const GRAPHQL_OP_RE = /\b(?:type\s+(?:Query|Mutation|Subscription)|(?:Query|Mutation|Subscription)\s*[:=]\s*\{)\b/
-const WEBHOOK_OR_WORKER_RE = /\b(?:webhook|hmac|verifySignature|x-signature|x-hub-signature|queue\.process|worker\.on|subscribe\(|EventSource|text\/event-stream|WebSocketServer|on\(['"](?:message|job|task)['"])/i
-
-/**
- * Build a compact `<= 8 KB` Pre-Indexed Multi-Service Route, Authz Guard & Sink Digest directly
- * from an in-memory `StaticWorkspaceSnapshot` (zero extra filesystem walks). Injected into
- * `Source-First Code Audit` on Turn 1 so the auditor immediately sees services, routes, guards,
- * GraphQL/webhook/worker handlers, and sinks with exact `file:line` references.
- */
-export function buildWorkspaceSourceDigest(
-  snapshot: StaticWorkspaceSnapshot,
-  maxBytes = MAX_WORKSPACE_DIGEST_BYTES,
-): string {
-  const cap = Math.max(512, Math.min(MAX_WORKSPACE_DIGEST_BYTES, Math.floor(maxBytes)))
-  const pg = snapshot.programGraph
-  const lines: string[] = []
-  const frameworks = pg.frameworks.length ? pg.frameworks.join(', ') : 'unknown'
-  const reposLabel = snapshot.mountedRepos.length ? snapshot.mountedRepos.join(', ') : '(workspace-root)'
-  const sinkNodes = pg.nodes.filter(n => n.kind === 'sink')
-  const middlewareNodes = pg.nodes.filter(n => n.kind === 'middleware')
-
-  lines.push('# Pre-Indexed Multi-Service Route, Authz Guard & Sink Digest')
-  lines.push(
-    `Summary: files=${snapshot.walkStats.filesScanned}, repos=[${reposLabel}], frameworks=[${frameworks}], routes=${pg.routes.length}, sinks=${sinkNodes.length}, middleware=${middlewareNodes.length}`
-    + `${snapshot.compose ? ', compose=yes' : ''}${snapshot.ingress ? ', ingress=yes' : ''}`,
-  )
-
-  // 1. Group files by service / top-level directory (prioritizing high-signal files).
-  const byService = new Map<string, string[]>()
-  for (const relPath of snapshot.files) {
-    const svc = serviceGroupForPath(relPath, snapshot.mountedRepos)
-    const bucket = byService.get(svc) ?? []
-    bucket.push(relPath)
-    byService.set(svc, bucket)
-  }
-  if (byService.size > 0) {
-    lines.push('## Services & Key Files')
-    const sortedServices = [...byService.entries()].sort((a, b) => a[0].localeCompare(b[0]))
-    for (const [svc, svcFiles] of sortedServices.slice(0, 24)) {
-      const prioritized = [...svcFiles].sort((a, b) =>
-        Number(HIGH_SIGNAL_FILE_RE.test(b)) - Number(HIGH_SIGNAL_FILE_RE.test(a))
-        || a.localeCompare(b),
-      )
-      const shown = prioritized.slice(0, 8).join(', ')
-      const extra = prioritized.length > 8 ? ` (+${prioritized.length - 8} more)` : ''
-      lines.push(`- ${svc} (${svcFiles.length} files): ${shown}${extra}`)
-    }
-  }
-
-  // 2. Discovered HTTP routes with authz guards & parameters (unguarded first so asymmetries jump out).
-  if (pg.routes.length > 0) {
-    lines.push('## Discovered HTTP Routes (method path @ file:line [guards])')
-    const unguardedFirst = [...pg.routes].sort((a, b) =>
-      Number(b.guards.length === 0) - Number(a.guards.length === 0)
-      || a.file.localeCompare(b.file)
-      || a.line - b.line,
-    )
-    for (const r of unguardedFirst.slice(0, 60)) {
-      const guardLabel = r.guards.length ? `guards=[${r.guards.slice(0, 4).join(',')}]` : 'guards=[NONE]'
-      const params = [...r.input.params, ...r.input.query, ...r.input.body].slice(0, 6)
-      const paramLabel = params.length ? ` params=[${params.join(',')}]` : ''
-      const handlerLabel = r.handler ? ` (${r.handler})` : ''
-      lines.push(`- ${r.method.toUpperCase()} ${r.path} @ ${r.file}:${r.line}${handlerLabel} ${guardLabel}${paramLabel}`)
-    }
-    if (unguardedFirst.length > 60) {
-      lines.push(`- ... +${unguardedFirst.length - 60} additional routes`)
-    }
-  }
-
-  // 3. GraphQL / Webhook / Async-Worker / SSE / WS entrypoints from cached snapshot sources.
-  const secondaryHandlers: string[] = []
-  const routeFilesSeen = new Set(pg.routes.map(r => `${r.file}:${r.line}`))
-  for (const [relPath, content] of snapshot.sourceByPath.entries()) {
-    if (secondaryHandlers.length >= 30) break
-    const isGqlFile = /\.(?:graphql|gql)$/i.test(relPath)
-    if (!isGqlFile && !GRAPHQL_OP_RE.test(content) && !WEBHOOK_OR_WORKER_RE.test(content)) continue
-    const fileLines = content.split(/\r?\n/)
-    for (let idx = 0; idx < fileLines.length && secondaryHandlers.length < 30; idx += 1) {
-      const lineText = fileLines[idx] ?? ''
-      if (
-        (isGqlFile && /^\s*(?:type\s+(?:Query|Mutation|Subscription)|[a-zA-Z_][A-Za-z0-9_]*\s*\()/.test(lineText))
-        || GRAPHQL_OP_RE.test(lineText)
-        || WEBHOOK_OR_WORKER_RE.test(lineText)
-      ) {
-        const loc = `${relPath}:${idx + 1}`
-        if (routeFilesSeen.has(loc)) continue
-        routeFilesSeen.add(loc)
-        const kindTag = isGqlFile || GRAPHQL_OP_RE.test(lineText) ? 'graphql' : 'webhook/worker'
-        secondaryHandlers.push(`- [${kindTag}] ${loc}: ${lineText.trim().slice(0, 96)}`)
-      }
-    }
-  }
-  if (secondaryHandlers.length > 0) {
-    lines.push('## GraphQL / Webhook / Async Worker Handlers')
-    lines.push(...secondaryHandlers)
-  }
-
-  // 4. Middleware & Authz Guards.
-  if (pg.globalMiddleware.length > 0 || middlewareNodes.length > 0) {
-    lines.push('## Middleware & Authz Guards')
-    if (pg.globalMiddleware.length > 0) {
-      lines.push(`- global: ${pg.globalMiddleware.slice(0, 16).join(', ')}`)
-    }
-    for (const mw of middlewareNodes.slice(0, 24)) {
-      lines.push(`- ${mw.symbol} @ ${mw.file}:${mw.line}${mw.guards.length ? ` [${mw.guards.join(',')}]` : ''}`)
-    }
-  }
-
-  // 5. Key Sinks & Static Leads (file:line).
-  if (sinkNodes.length > 0 || (pg.staticLeads?.length ?? 0) > 0) {
-    lines.push('## Key Sinks & Handlers (file:line)')
-    const sortedSinks = [...sinkNodes].sort((a, b) =>
-      Number(b.guards.length === 0) - Number(a.guards.length === 0)
-      || a.file.localeCompare(b.file)
-      || a.line - b.line,
-    )
-    for (const sink of sortedSinks.slice(0, 40)) {
-      const guards = sink.guards.length ? ` guards=[${sink.guards.slice(0, 3).join(',')}]` : ' guards=[NONE]'
-      lines.push(`- [${sink.sinkKind ?? 'sink'}] ${sink.symbol} @ ${sink.file}:${sink.line}${guards}`)
-    }
-    for (const lead of (pg.staticLeads ?? []).slice(0, 12)) {
-      lines.push(`- [static:${lead.kind}] ${lead.note} @ ${lead.file}:${lead.line}`)
-    }
-  }
-
-  // Strictly enforce `<= maxBytes` UTF-8 at clean line boundaries.
-  const footer = '\n[digest truncated to byte cap]'
-  const footerBytes = Buffer.byteLength(footer, 'utf8')
-  const outLines: string[] = []
-  let usedBytes = 0
-  let truncated = false
-  for (const line of lines) {
-    const prefix = outLines.length > 0 ? '\n' : ''
-    const chunk = `${prefix}${line}`
-    const chunkBytes = Buffer.byteLength(chunk, 'utf8')
-    if (usedBytes + chunkBytes + footerBytes > cap) {
-      if (usedBytes + chunkBytes <= cap && line === lines[lines.length - 1]) {
-        outLines.push(line)
-        usedBytes += chunkBytes
-      } else {
-        truncated = true
-      }
-      break
-    }
-    outLines.push(line)
-    usedBytes += chunkBytes
-  }
-  const joined = truncated ? `${outLines.join('\n')}${footer}` : outLines.join('\n')
-  if (Buffer.byteLength(joined, 'utf8') <= cap) return joined
-  let trimmed = joined
-  while (trimmed.length > 0 && Buffer.byteLength(trimmed, 'utf8') > cap) {
-    trimmed = trimmed.slice(0, -1)
-  }
-  return trimmed
-}
 
 export interface HopContinuationExchangeRef {
   id: string

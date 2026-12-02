@@ -11,12 +11,8 @@
  *     `scripts/audit-confirmation-consistency.ts` (0 conflicts), `extractCompositeReceipts`
  *     (`scripts/benchmark-multihop.ts`), and `extractStoreCompositeReceipts` (`receipt-export.ts`),
  *     while `capability_only` intermediates are NEVER promoted to standalone findings.
- *  3. `record_coverage(proofGapReason="invariant_enforced_hardened" | "control_blocked_cleanly" |
- *     "decoy_guard_verified")` validates in `SpecSubmissionTracker`, records negative edges in
- *     `CapabilityLedger`, and triggers 2-strike pruning in `FrontierWaveController` so sibling
- *     workers never re-probe pruned dead ends.
- *  4. Verified `HopReceipt` counts per round flow into `FrontierWaveController` + `nextPlannerDryRounds`
- *     so Phase B keeps advancing multi-hop chains when Hop 2/3 expands reach before terminal confirmation.
+ *  4. Verified `HopReceipt` counts per round flow into `FrontierWaveController` reach expansion
+ *     before terminal confirmation.
  */
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
@@ -34,15 +30,11 @@ import { eq } from 'drizzle-orm'
 import { extractCompositeReceipts } from '../scripts/benchmark-multihop.ts'
 import type { Finding } from '../src/domain.ts'
 import {
-  NEGATIVE_EDGE_PROOF_GAP_CODES,
-  SpecSubmissionTracker,
-  buildWorkerTools,
-  parseNegativeEdgeGapReason,
   selectPreInjectionSkills,
   summarizeKovoVerifyOutcome,
 } from '../src/server/runtime/agent/agent-session.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
-import { Execution, FrontierWaveController, nextPlannerDryRounds, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from '../src/server/execution.ts'
+import { Execution, FrontierWaveController, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from '../src/server/execution.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { extractStoreCompositeReceipts } from '../src/server/receipt-export.ts'
 import { evidence, findings, replaySpecs } from '../src/server/storage/schema.ts'
@@ -705,185 +697,7 @@ test('2. Verified CompositeProofReceipt persists cleanly to Store, satisfies aud
   assert.equal(dbDump.includes('eyJhbGci'), false)
 })
 
-test('3. record_coverage(proofGapReason="invariant_enforced_hardened" | "control_blocked_cleanly" | "decoy_guard_verified") records negative edge in CapabilityLedger & triggers 2-strike pruning', async (t) => {
-  const { storage } = makeStore(t)
-  const origin = 'http://127.0.0.1:41999'
-  const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab', tier: 2 })
-  const run = storage.run(runId)
-  const asset = run.candidates[0]!
-  const assignment = storage.makeWorker(run, 'investigation', asset, 'Hardened-twin worker', 'Test negative-edge pruning')
-  const execution = new Execution(storage)
-  t.after(() => { void execution.stop() })
-
-  for (const code of NEGATIVE_EDGE_PROOF_GAP_CODES) {
-    assert.equal(parseNegativeEdgeGapReason(`${code}: verified denial`), code)
-  }
-
-  // Validate SpecSubmissionTracker accepts 403-backed `invariant_enforced_hardened` cleanly.
-  const tracker = new SpecSubmissionTracker()
-  tracker.noteObservation({ method: 'POST', pathAndQuery: '/api/transfers/approve', status: 403, persona: 'member_b' })
-  const noted = tracker.noteProofGap({
-    proofGapReason: 'invariant_enforced_hardened: cross-tenant approval rejected with 403',
-    route: 'POST /api/transfers/approve',
-  })
-  assert.equal(noted.ok, true)
-  assert.equal(tracker.validateGapsForSettlement().rejected.length, 0)
-
-  // Admit a frontier branch with precondition cap:hop_h1:salt targeting POST /api/transfers/approve.
-  const controller = execution.frontierControllerFor(runId)
-  const branchKey = 'branch:hardened-approve'
-  const admitted = controller.admitBranch({
-    branchKey,
-    depth: 2,
-    verifiedHops: [{
-      hopIndex: 1,
-      hopReceiptId: 'h1',
-      capabilityId: 'cap:hop_h1:salt',
-      kind: 'signing_material',
-      surface: 'http',
-      serviceOrigin: origin,
-      endpoint: 'GET /api/debug/meta',
-      actorPersona: 'member_b',
-      tenantScope: 'beta',
-      summary: 'Sealed intermediate handle',
-    }],
-    nextTarget: {
-      targetSurfaceKey: 'POST /api/transfers/approve',
-      surface: 'http',
-      serviceOrigin: origin,
-      endpoint: 'POST /api/transfers/approve',
-      hypothesisClass: 'broken-access-control',
-      expectedBindingKind: 'value_binding',
-      goalSummary: 'Attempt cross-tenant approval pivot',
-    },
-    feasibilityProb: 0.75,
-    terminalImpactWeight: 0.9,
-    surfaceNovelty: 0.8,
-    attemptsOnBranch: 0,
-    consecutiveFailedAttempts: 0,
-    createdWave: 1,
-    lastUpdatedWave: 1,
-  })
-  assert.equal(admitted, true)
-
-  // Wire agent-session buildWorkerTools record_coverage -> execution.recordNegativeEdgeCoverage.
-  const tools = buildWorkerTools(
-    {
-      record_coverage: async (args) => {
-        const entry = storage.upsertCoverageEntry(run, assignment.id, {
-          origin: args.origin,
-          category: args.category,
-          status: args.status,
-          summary: args.summary,
-          proofGapReason: args.proofGapReason,
-        })
-        const neg = execution.recordNegativeEdgeCoverage(runId, {
-          origin: args.origin,
-          category: args.category,
-          summary: args.summary,
-          proofGapReason: args.proofGapReason,
-          route: args.route,
-          preconditionCapIds: args.preconditionCapIds,
-          branchKey: args.branchKey,
-          hypothesisClass: args.hypothesisClass,
-          exchangeIds: args.exchangeIds,
-          assignmentId: assignment.id,
-        })
-        return { id: entry.id, ...neg }
-      },
-    },
-    value => value,
-    AbortSignal.timeout(10_000),
-    24_576,
-    () => undefined,
-    { tracker },
-  )
-  const covTool = tools.find(tool => tool.name === 'record_coverage')!
-  assert.ok(covTool)
-
-  // Strike 1: Worker 1 hits hardened 403 -> recorded, not yet pruned.
-  await covTool.execute({
-    origin,
-    category: 'broken-access-control',
-    status: 'needs_follow_up',
-    route: 'POST /api/transfers/approve',
-    proofGapReason: 'invariant_enforced_hardened: server enforced tenant ownership check (403)',
-    summary: 'Hop 2 cross-tenant approval denied cleanly using cap:hop_h1:salt',
-    preconditionCapIds: ['cap:hop_h1:salt'],
-    branchKey,
-    hypothesisClass: 'broken-access-control',
-    exchangeIds: ['gx-hardened-strike-1'],
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never)
-
-  const ledger = storage.capabilityLedger(runId)
-  const strike1 = ledger.getNegativeEdge(['cap:hop_h1:salt'], 'POST /api/transfers/approve', 'broken-access-control')
-  assert.ok(strike1)
-  assert.equal(strike1.attemptCount, 1)
-  assert.equal(strike1.pruned, false)
-  assert.equal(strike1.reason, 'invariant_enforced_hardened')
-
-  // Strike 2: Worker 2 hits clean block again -> 2-strike pruning engages!
-  await covTool.execute({
-    origin,
-    category: 'broken-access-control',
-    status: 'needs_follow_up',
-    route: 'POST /api/transfers/approve',
-    proofGapReason: 'control_blocked_cleanly: second strike denied with 403',
-    summary: 'Second attempt on POST /api/transfers/approve using cap:hop_h1:salt blocked',
-    preconditionCapIds: ['cap:hop_h1:salt'],
-    branchKey,
-    hypothesisClass: 'broken-access-control',
-    exchangeIds: ['gx-hardened-strike-2'],
-  } as never, {} as never, { abortSignal: AbortSignal.timeout(5_000) } as never)
-
-  const strike2 = ledger.getNegativeEdge(['cap:hop_h1:salt'], 'POST /api/transfers/approve', 'broken-access-control')
-  assert.ok(strike2)
-  assert.equal(strike2.attemptCount, 2)
-  assert.equal(strike2.pruned, true, '2 strikes must prune the dead-end negative edge')
-
-  // Sibling workers must NOT re-probe the pruned branch!
-  const nextWave = controller.selectNextWave(4)
-  assert.equal(
-    nextWave.assignments.some(a => a.branchKey === branchKey),
-    false,
-    'Pruned branch must not be selected in subsequent waves',
-  )
-  const siblingAdmitted = controller.admitBranch({
-    branchKey: 'branch:sibling-retry',
-    depth: 2,
-    verifiedHops: [{
-      hopIndex: 1,
-      hopReceiptId: 'h1',
-      capabilityId: 'cap:hop_h1:salt',
-      kind: 'signing_material',
-      surface: 'http',
-      serviceOrigin: origin,
-      endpoint: 'GET /api/debug/meta',
-      actorPersona: 'member_b',
-      tenantScope: 'beta',
-      summary: 'Same precondition handle',
-    }],
-    nextTarget: {
-      targetSurfaceKey: 'POST /api/transfers/approve',
-      surface: 'http',
-      serviceOrigin: origin,
-      endpoint: 'POST /api/transfers/approve',
-      hypothesisClass: 'broken-access-control',
-      expectedBindingKind: 'value_binding',
-      goalSummary: 'Sibling attempt on already-pruned surface',
-    },
-    feasibilityProb: 0.9,
-    terminalImpactWeight: 0.95,
-    surfaceNovelty: 0.9,
-    attemptsOnBranch: 0,
-    consecutiveFailedAttempts: 0,
-    createdWave: 2,
-    lastUpdatedWave: 2,
-  })
-  assert.equal(siblingAdmitted, false, 'Sibling branch matching pruned negative edge must be rejected')
-})
-
-test('4. Verified HopReceipt reach expansions reset nextPlannerDryRounds via FrontierWaveController before terminal confirmation', async (t) => {
+test('4. Verified HopReceipt reach expansions register in FrontierWaveController before terminal confirmation', async (t) => {
   const { storage } = makeStore(t)
   const origin = 'http://127.0.0.1:42000'
   const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab', tier: 2 })
@@ -941,22 +755,12 @@ test('4. Verified HopReceipt reach expansions reset nextPlannerDryRounds via Fro
   })
   const wave1 = controller.evaluateWaveProgress({ completedAssignments: 1, verifiedHopReceipts: hopEvents })
   const expansions1 = wave1.reachDelta.newHopReceiptIds.length
-  const dryRounds1 = nextPlannerDryRounds({
-    roundNo: 3, previousDryRounds: 1, newRuntimeConfirmed: 0, newChainPrimitives: 0,
-    completedInvestigations: 2, previousCompletedInvestigations: 1, verifiedHopReachExpansions: expansions1,
-  })
   assert.equal(expansions1, 1, 'New verified HopReceipt must expand frontier reach')
-  assert.equal(dryRounds1, 0, 'Verified HopReceipt reach expansion must reset planner dry rounds to 0')
 
-  // Next round with zero new verified hops increments dry rounds normally.
+  // Next round with zero new verified hops yields no new reach expansion.
   const wave2 = controller.evaluateWaveProgress({ completedAssignments: 1, verifiedHopReceipts: hopEvents })
   const expansions2 = wave2.reachDelta.newHopReceiptIds.length
-  const dryRounds2 = nextPlannerDryRounds({
-    roundNo: 4, previousDryRounds: 0, newRuntimeConfirmed: 0, newChainPrimitives: 0,
-    completedInvestigations: 3, previousCompletedInvestigations: 2, verifiedHopReachExpansions: expansions2,
-  })
   assert.equal(expansions2, 0)
-  assert.equal(dryRounds2, 1)
 })
 
 test('5. Multi-hop skill pre-injection & execution.ts LOC budget (< 6,000 LOC)', () => {

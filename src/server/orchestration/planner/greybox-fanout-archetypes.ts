@@ -14,12 +14,11 @@
  * Every rendered route carries its full origin and discovered auth scheme. Strictly LLM-gated
  * grey-box; idempotent via hypothesis tags.
  */
-import { canonicalOrigin, formatBoundRoute } from '../../boundary/transport/route-binding.ts'
+import { formatBoundRoute } from '../../boundary/transport/route-binding.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
-import { extractDeclaredOperations, type WorldGraphDeclaredOperation } from '../../discovery/graph/world-graph.ts'
+import { type WorldGraphDeclaredOperation } from '../../discovery/graph/world-graph.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
-import { STATE_MUTATION_TERMINAL_ELEVATION_GUIDANCE } from '../../runtime/agent/agent-prompts.ts'
-import type { ChainStep, Run, Store } from '../../store.ts'
+import type { Run, Store } from '../../store.ts'
 
 export type GreyBoxTerminalFamily = 'mutation' | 'read_export'
 export type GreyBoxRouteArchetype = 'event_stream' | 'auth_redirect' | 'state_transition' | 'search_facet'
@@ -68,10 +67,6 @@ export interface FanoutPersonaInput {
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const READS = new Set(['GET', 'HEAD'])
-/** Auth / session / discovery / health infrastructure: never a capability fan-out terminal. */
-const AUTH_INFRA_PATH_RE = /\/(?:auth|token|tokens|oauth2?|oidc|login|logout|sign[-_]?(?:in|out|up)|register|sessions?|refresh|authorize|authorization|callback|sso|mfa|2fa|password|healthz?|readyz?|livez?|\.well-known|jwks)(?:\/|$)/i
-const PRIVILEGED_MUTATION_RE = /\/(?:billing|payouts?|payments?|users?|members?|roles?|permissions?|deploy(?:ments?)?|releases?|settings?|config(?:uration)?|keys?|credentials?|webhooks?|approv(?:e|als?)|admin|plans?|subscriptions?|policies?|secrets?|orders?|transfers?|automations?|workflows?|runners?)(?:\/|$)/i
-const READ_EXPORT_RE = /\/(?:data|exports?|reports?|secrets?|invoices?|profiles?|audits?|audit[-_]?logs?|downloads?|archives?|records?|statements?|backups?|snapshots?|vaults?|documents?|docs?|files?|contents?|artifacts?)(?:\/|$)/i
 const EVENT_STREAM_PATH_RE = /\/(?:events?|streams?|sse|subscribe|subscriptions?\/stream|notifications\/stream)(?:\/|$)/i
 const AUTH_REDIRECT_PATH_RE = /\/(?:authorize|authorization|oauth2?|oidc|openid|sso|login|signin|sign[-_]in|callback)(?:\/|$)/i
 const REDIRECT_PARAM_RE = /^(?:next|redirect(?:_?uri|_?url|_?to)?|return(?:_?to|_?url)?|continue|callback(?:_?url)?|dest(?:ination)?|target(?:_?url)?)$/i
@@ -86,15 +81,6 @@ const MAX_ARCHETYPE_TARGETS = 3
 const opAuth = (op: WorldGraphDeclaredOperation) => op.authScheme ?? op.authRequirement
 const boundOp = (op: WorldGraphDeclaredOperation) =>
   formatBoundRoute({ origin: op.origin, method: op.method, pathTemplate: op.operationName ? `${op.pathTemplate}#${op.operationName}` : op.pathTemplate, authScheme: opAuth(op) })
-
-/** Terminal family of a declared operation (`null` for auth infrastructure or neither privileged mutation nor read/export). */
-export function classifyTerminalFamily(op: Pick<WorldGraphDeclaredOperation, 'method' | 'pathTemplate'>): GreyBoxTerminalFamily | null {
-  const method = op.method.toUpperCase(), path = normalizeRouteTemplate(op.pathTemplate)
-  if (AUTH_INFRA_PATH_RE.test(path)) return null
-  if (MUTATING.has(method) && PRIVILEGED_MUTATION_RE.test(path)) return 'mutation'
-  if (READS.has(method) && READ_EXPORT_RE.test(path)) return 'read_export'
-  return null
-}
 
 /** Generic route-shape archetypes for one declared operation (methods, media types, params, path vocabulary). */
 export function classifyRouteArchetypes(op: WorldGraphDeclaredOperation): GreyBoxRouteArchetype[] {

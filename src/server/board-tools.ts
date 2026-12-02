@@ -18,16 +18,11 @@
  */
 import type { BoardAuthorRole, BoardMemberState, BoardMessageKind } from '../domain.ts'
 import {
-  boardMessageKinds,
-  boardSystemHandles,
-  canonicalBoardHandles,
   formatBoardDelta,
   maxBoardBodyLength,
   normalizeBoardHandle,
-  parseBoardMentions,
   specialistHandleByProfile,
 } from '../domain.ts'
-import { redact as redactSecrets } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
 import type { BoardMemberRow, BoardMessageRow, Run } from './store.ts'
 

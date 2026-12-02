@@ -16,14 +16,12 @@ import { createProjectPersona, resolveRunPersonas, type ResolvedPersona } from '
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { personaPicks, type EnginePersona } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { extractSiblingVerbCandidates, probeSiblingVerbCandidates } from '../src/server/discovery/providers/phase0-sibling-verbs.ts'
-import { publicPersonasFromGrant } from '../src/server/orchestration/exec-exchange.ts'
 import {
   classifyPersonaMetadata,
   isDefaultLowPrivPersona,
   rankPersonasLowestPrivFirst,
   sortPersonasLowestPrivFirst,
 } from '../src/server/persona-privilege.ts'
-import { ptcPersonaPub } from '../src/server/runtime/tools/ptc-exploiter.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
 describe('classifyPersonaMetadata universal rank ladder', () => {
@@ -129,25 +127,6 @@ describe('approved order and structured metadata survive end-to-end', () => {
     assert.deepEqual([...reversed.keys()], ['member_b', 'outsider'])
   })
 
-  test('publicPersonasFromGrant keeps privilege and tenantRef; ptcPersonaPub keeps full metadata', () => {
-    const grant = {
-      personas: new Map([
-        ['member_b', { handle: 'member_b', roleLabel: 'member (org_b)', originAllowlist: ['https://a.example'], privilege: 'member', tenantRef: 'org_b' }],
-        ['outsider', { handle: 'outsider', roleLabel: 'outsider', originAllowlist: ['https://a.example'] }],
-      ]),
-    }
-    const pub = publicPersonasFromGrant(grant)
-    assert.deepEqual(pub[0], { handle: 'member_b', roleLabel: 'member (org_b)', originAllowlist: ['https://a.example'], privilege: 'member', tenantRef: 'org_b', configIndex: 0 })
-    assert.equal(pub[1]!.privilege, null)
-    assert.equal(pub[1]!.tenantRef, null)
-    assert.equal(pub[1]!.configIndex, 1)
-    const ptc = ptcPersonaPub(pub[0]!)
-    assert.equal(ptc.handle, 'member_b')
-    assert.equal(ptc.role, 'member (org_b)')
-    assert.equal(ptc.privilege, 'member')
-    assert.equal(ptc.tenantRef, 'org_b')
-    assert.equal(ptc.configIndex, 0)
-  })
 })
 
 describe('deterministic-engine personaPicks', () => {

@@ -39,7 +39,6 @@ import {
 } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution, runV8AgentScriptProof } from '../src/server/execution.ts'
 import { buildHopCheckpointBrief, type FrontierBranch } from '../src/server/frontier-scheduler.ts'
-import { dispatchInvestigations } from '../src/server/graph-coordinator.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
 import {
@@ -156,7 +155,7 @@ function rpcCall(
 // 1. Deliverable 1: HopCheckpointBrief Persistence, Unified Schema & Dead Code
 // ============================================================================
 
-test('A1.1: persistDispatchPlan persists checkpointCapId/checkpointJson and assignmentBriefForStep hydrates full <= 2 KB SQLite ledger brief across restarts (no 480 B cap or artifact skip)', async (t) => {
+test('A1.1: unified HopCheckpointBrief schema and assignmentBriefForStep hydrates full <= 2 KB SQLite ledger brief across restarts (no 480 B cap or artifact skip)', async (t) => {
   const { storage, dir } = makeStore(t)
   const origin = 'http://127.0.0.1:4101'
   const { runId } = await setupApprovedRun(storage, { seeds: [origin], environment: 'local-lab' })
@@ -269,29 +268,17 @@ test('A1.1: persistDispatchPlan persists checkpointCapId/checkpointJson and assi
   assert.equal(schedBuilt.brief.schema, ledgerBrief.schema)
   assert.equal(schedBuilt.brief.doNotRediscover, ledgerBrief.doNotRediscover)
 
-  // Dispatch plan with checkpointBrief + checkpointJson and persist via ExecReconPlanner.
-  const execution1 = new Execution(storage)
-  const plan = dispatchInvestigations([{
+  // A chain step carrying the checkpoint capability tag (the persisted checkpointCapId form).
+  const step = storage.addChainStep(run, {
+    title: 'Pivot from Hop 3 artifact handle',
     hypothesis: 'Pivot from Hop 3 artifact handle to foreign org_beta export download',
-    origins: [origin],
-    capabilities: ['http'],
-    parentEvidenceIds: ['ev-seed-1'],
-    skills: ['chain-primitives'],
+    category: 'broken-access-control',
     priority: 90,
-    checkpointBrief: ledgerBrief,
-    checkpointJson: JSON.stringify(ledgerBrief),
-  }], { approvedOrigins: [origin] })
-  assert.equal(plan.plan.length, 1)
-  assert.equal(plan.plan[0]!.checkpointCapId, cap3)
-
-  const planner1 = (execution1 as unknown as { reconPlanner: { persistDispatchPlan: Function; assignmentBriefForStep: Function } }).reconPlanner
-  const counts = planner1.persistDispatchPlan(run, plan, new Set(['ev-seed-1']))
-  assert.equal(counts.enqueued, 1)
-
-  const persistedSteps = storage.listChainSteps(runId, run.goalRevision)
-  const step = persistedSteps[persistedSteps.length - 1]!
+    targetAssetIds: run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.id),
+    sourceOrigins: [origin],
+    skills: ['chain-primitives', `${CHECKPOINT_CAP_SKILL_PREFIX}${cap3}`],
+  })
   assert.equal(extractCheckpointCapIdFromStep(step), cap3, 'checkpointCapId must be persisted on ChainStep without schema migration')
-  assert.ok(step.skills.includes(`${CHECKPOINT_CAP_SKILL_PREFIX}${cap3}`))
 
   // Simulate process restart: close Store, then open a brand-new Store & Execution against the same
   // SQLite dir (empty in-memory maps, empty parentChainHops!) and confirm assignmentBriefForStep

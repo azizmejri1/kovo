@@ -1,6 +1,4 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { cpus as osCpus, freemem as osFreemem } from 'node:os'
 import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
 import {
@@ -13,7 +11,6 @@ import {
 import { matchesMultiHopStepSignal, wallClockSettlementMs } from '../../runtime/agent/agent-prompts.ts'
 import {
   classifyHostTier,
-  routeStepToSpecialist,
   type CodeAuditSuspectData,
   type HostTier,
   type PersonaResourceQueueItem,
@@ -27,7 +24,6 @@ import {
 } from '../../capability-ledger.ts'
 import { isClosedRootViolationStep, normalizeEndpointTemplate } from '../../core/dedup/index.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'; import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
-import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
 import type { ExecCoordinatorTask } from '../exec-exchange.ts'
 import { classifyProviderFailure, type ProviderFailureError, type ProviderFailureKind } from '../../runtime/llm/provider.ts'
@@ -55,11 +51,9 @@ import {
 } from '../../frontier-scheduler.ts'
 import { collectOpenChainHypotheses, evaluateOpenChainHold, parseDeclaredChainHops, rankSuspectsByPriority, type OpenChainHoldDecision } from '../../discovery/graph/world-graph.ts'
 import {
-  decideNext,
   extractChainHops,
   type ChainHop,
   type CoordinatorFact,
-  type SchedulerDecision,
 } from '../../graph-coordinator.ts'
 import type { LabTargetHandle } from '../../lab-runner.ts'
 import { selectRankedProbeTargets, type Phase0ProbePlanSummary } from '../frontier/probe-plan.ts'
@@ -68,20 +62,16 @@ import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety
 import {
   chainStepRetryableStatuses,
   chainStepTerminalStatuses,
-  isRetryableStepStatus,
   isTerminalStepStatus,
   stepBlocksDependent,
-  type ChainStepRetryableStatus,
   type ChainStepStatus,
   type ChainStepTerminalStatus,
 } from '../../../step-status.ts'
 import { findings } from '../../storage/schema.ts'
 import { dedupeCodeAuditSuspects } from '../../discovery/audit/semantic-audit.ts'
 import {
-  isOpaqueResourceId,
   type ChainStep,
   type Fact,
-  type ResourceSampleRow,
   type Run,
   type Store,
 } from '../../store.ts'
@@ -326,13 +316,6 @@ export function resolveDeterministicSweepMode(
   return parseSweepMode(option, env, 'off')
 }
 
-/** v6 Phase 1: Layer-2 deterministic floor is always-on unless explicitly disabled. */
-export function resolveFloorLaneMode(
-  option?: boolean | 'always',
-  env: NodeJS.ProcessEnv = process.env,
-): DeterministicSweepMode {
-  return parseSweepMode(option, env, 'on')
-}
 /** Page a Store listing to exhaustion; the coordinator never plans from a fixed-size snapshot. */
 export function collectAllPages<T>(
   fetchPage: (offset: number, limit: number) => readonly T[],
@@ -1321,35 +1304,8 @@ export function circuitBreakAction(input: {
   return allTripped ? 'pause_run' : 'block_origin'
 }
 
-// ============================================================================
-// v6 Phase B F2 — dispatch policy
-//
-// The Phase-B diagnosis found that four `det_lead` upgrade steps (created at priority 88) consumed
-// 80% of the agentic wall clock while 8/11 unconfirmed target classes never received a probe. Two
-// independent rules fix the ordering without weakening verification:
-//
-//  1. a deterministic lead is only promoted when it carries contrast evidence (a control that did
-//     not collapse, or a near-miss from a verification attempt), and
-//  2. the scheduler fills slots round-robin across lanes, with at most
-//     {@link DET_LEAD_CONCURRENT_CAP} lead assignments in flight at a time.
-//
-// The pure helpers below are exported so the scheduler contract is testable without a live run.
-// ============================================================================
-
-/** det_lead upgrades sit *below* unproven class/route steps (planner steps start at 60). */
-export const DET_LEAD_STEP_PRIORITY = 55
 /** At most this many det_lead upgrade assignments may be in flight concurrently. */
 export const DET_LEAD_CONCURRENT_CAP = 2
-/**
- * Tier-A Program-Graph leads (code dataflow slice on a live route) outrank generic work and are
- * exempt from the generic concurrent-lead cap: all of them must be dispatched in Round 1's first
- * slots, never gated behind class/route steps and never killed by a dry-round stop.
- */
-export const TIER_A_STEP_PRIORITY = 90
-/** Hard per-run cap on Tier-A lead steps seeded from Program-Graph facts (black-box/default). */
-export const TIER_A_MAX_SEEDED_STEPS = 6
-/** Expanded Tier-A white-box cap when repository source is mounted (`sourceDir` / `mountedRepos`). */
-export const WHITEBOX_TIER_A_MAX_SEEDED_STEPS = 16
 /** Maximum initial priority for generic black-box recon steps when source repos are mounted. */
 export const WHITEBOX_BLACKBOX_CAP_PRIORITY = 65
 /**
@@ -1989,8 +1945,6 @@ export function isDetLeadDispatchStep(step: Pick<DispatchLaneStep, 'title' | 'hy
 
 /** Prefix on `ChainStep.skills` tracking automatic hop-continuation depth (`chain_continuation:1`, `:2`). */
 export const CHAIN_CONTINUATION_SKILL_PREFIX = 'chain_continuation:'
-/** Maximum targeted multi-hop steps promoted immediately into Wave 1 from Source-First Code Audit. */
-export const CODE_AUDIT_WAVE1_MAX_STEPS = 6
 /** Maximum distinct sibling code-audit suspects attached to each Wave-1 multi-hop step. */
 export const MAX_CODE_AUDIT_SIBLING_LEADS = 4
 
@@ -2713,24 +2667,6 @@ export function countConsecutiveDrySteps(
 }
 
 const chainHopStepFields = { stepKind: z.enum(['single_surface', 'multi_hop_chain']).optional(), chainHops: z.array(z.object({ hop: z.number().optional(), origin: z.string().optional(), method: z.string().optional(), endpoint: z.string(), role: z.string().optional() })).max(8).optional(), terminalVulnClass: z.string().optional() }
-export const threatModelResponseSchema = z.object({
-  summary: z.string().min(1).max(2000),
-  entries: z.array(z.object({
-    origin: z.string(),
-    riskTier: z.enum(['critical', 'high', 'medium', 'low']),
-    hostTier: z.enum(['crown_jewel', 'standard', 'low_value_static']).optional(),
-    surfaceTags: z.array(z.string()).default([]),
-    rationale: z.string().min(1).max(500),
-  })),
-  initialSteps: z.array(z.object({
-    title: z.string().min(1).max(200),
-    hypothesis: z.string().min(1).max(1200),
-    category: z.string().default('misconfig-exposure'),
-    priority: z.number().min(0).max(100).default(70),
-    origins: z.array(z.string()).min(1),
-    skills: z.array(z.string()).default([]), ...chainHopStepFields,
-  })).default([]),
-})
 export const plannerResponseSchema = z.object({
   summary: z.string().default(''),
   newSteps: z.array(z.object({
@@ -3490,7 +3426,6 @@ interface NormalizedCodeAuditSuspect {
   host: string
 }
 
-const CODE_AUDIT_SIBLING_BLOCK_MAX_CHARS = 680
 
 function inferServiceScopeFromSuspect(fileLoc: string, endpointHint: string, origin: string): string {
   const cleanFile = fileLoc.replace(/:\d+$/, '').replace(/^\/+/, '')
@@ -3565,60 +3500,8 @@ function classifyCodeAuditChainRoles(input: {
   return roles
 }
 
-function compactSuspectCue(text: string, maxLen = 78): string {
-  const cleaned = text.replace(/\s+/g, ' ').trim()
-  return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1).trimEnd()}…`
-}
 
-function selectCrossServiceSiblingLeads(
-  anchor: Pick<NormalizedCodeAuditSuspect, 'serviceScope' | 'sinkKind' | 'fileLoc' | 'roles'>,
-  pool: readonly NormalizedCodeAuditSuspect[],
-  excludeFactIds: ReadonlySet<string>,
-  maxSiblings = MAX_CODE_AUDIT_SIBLING_LEADS,
-): NormalizedCodeAuditSuspect[] {
-  const scored = pool
-    .filter(item => !excludeFactIds.has(item.fact.id))
-    .map((item, idx) => {
-      let score = 0
-      if (item.serviceScope !== anchor.serviceScope) score += 4
-      if (item.sinkKind !== anchor.sinkKind) score += 3
-      if (item.fileLoc && item.fileLoc !== anchor.fileLoc) score += 2
-      for (const role of item.roles) {
-        if (!anchor.roles.has(role)) {
-          score += 2
-          break
-        }
-      }
-      if (item.explicitSuspect) score += 1
-      return { item, score, idx }
-    })
-    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
-  return scored.slice(0, maxSiblings).map(entry => entry.item)
-}
 
-function formatCrossServiceSiblingLeadsBlock(siblings: readonly NormalizedCodeAuditSuspect[]): string {
-  if (!siblings.length) return ''
-  const prefix = 'Cross-Service Sibling Leads (chain across these if composable): '
-  const parts: string[] = []
-  let totalLen = prefix.length
-  for (let i = 0; i < siblings.length; i += 1) {
-    const sib = siblings[i]!
-    const label = sib.endpointHint || sib.routeOrAction || compactSuspectCue(sib.fact.summary, 48)
-    const loc = sib.fileLoc || sib.host
-    const cue = compactSuspectCue(sib.fact.summary, 68)
-    const entry = `[S${i + 1}] ${label} (${loc}, sink=${sib.sinkKind}): ${cue}`
-    const sepLen = parts.length ? 3 : 0
-    if (totalLen + sepLen + entry.length > CODE_AUDIT_SIBLING_BLOCK_MAX_CHARS) {
-      if (!parts.length) {
-        parts.push(entry.slice(0, Math.max(48, CODE_AUDIT_SIBLING_BLOCK_MAX_CHARS - prefix.length)))
-      }
-      break
-    }
-    parts.push(entry)
-    totalLen += sepLen + entry.length
-  }
-  return parts.length ? `${prefix}${parts.join(' | ')}` : ''
-}
 
 interface PlannedCodeAuditSuspect { item: NormalizedCodeAuditSuspect; title: string; priority: number; declaredHops: number; index: number }
 
@@ -3679,13 +3562,6 @@ export function planDeferredCodeAuditSuspects(storage: Store, run: Run, suspects
   return planCodeAuditSuspectConversion(storage, run, suspects, hostTiers).planned.map(p => p.item.fact)
 }
 
-/** Wave-1 overflow beyond the cap is queued in priority order (never dropped); returns the carried queue. */
-export function queueDeferredCodeAuditSuspects(storage: Store, run: Run, suspects: readonly Fact[], hostTiers: Record<string, HostTier>, assignmentId: string): Fact[] {
-  const deferred = planDeferredCodeAuditSuspects(storage, run, suspects, hostTiers)
-  if (deferred.length) storage.event(run.id, 'code_audit.suspects_deferred', `Queued ${deferred.length} overflow audit suspect(s) beyond the Wave-1 cap for priority-ordered promotion.`, { assignmentId, deferredCount: deferred.length, factIds: deferred.slice(0, 50).map(f => f.id) })
-  return deferred
-}
-
 /** Durable deferred-suspect pool: every untainted open audit suspect plus carried Wave-1 overflow (white-box only). */
 export function deferredCodeAuditSuspectPool(storage: Store, run: Pick<Run, 'id' | 'projectId'>, carried: readonly Fact[] = [], options?: { sourceMounted?: boolean }): Fact[] {
   if (!hasActiveSourceAuditContext(storage, run, options?.sourceMounted)) return []
@@ -3698,48 +3574,6 @@ export function openChainHoldForRun(storage: Store, run: Run, opts: { maxDuratio
   const deferred = opts.carried ? planDeferredCodeAuditSuspects(storage, run, deferredCodeAuditSuspectPool(storage, run, opts.carried)).length : 0
   return evaluateOpenChainHold({ openChainCount: collectOpenChainHypotheses(storage, run).filter(c => c.converted && !c.exhausted).length, deferredSuspectCount: deferred,
     elapsedMs: Date.now() - run.createdAt, maxDurationMs: opts.maxDurationMs, budgetUsdSpent: run.spentUsd, budgetUsdLimit: run.budgetUsd, requestsSpent: run.spentRequests, requestBudget: run.budgetRequests })
-}
-
-export function convertCodeAuditSuspectsToChainSteps(
-  storage: Store, run: Run, suspects: readonly Fact[], hostTiers?: Record<string, HostTier>, options: { maxSteps?: number; promoteMultiHop?: boolean; sourceMounted?: boolean } = {},
-): ChainStep[] {
-  const { planned, normalized, totalSteps: existingCount } = planCodeAuditSuspectConversion(storage, run, suspects, hostTiers, { sourceMounted: options.sourceMounted })
-  const created: ChainStep[] = []
-  let totalSteps = existingCount
-  const maxSteps = options.maxSteps !== undefined ? Math.max(0, Math.floor(options.maxSteps)) : Number.POSITIVE_INFINITY
-  const promoteMultiHop = options.promoteMultiHop === true
-
-  // Emit priority-ordered targeted steps up to the cap (overflow stays in the deferred queue),
-  // enriching each multi-hop step with a compact Cross-Service Sibling Leads block + sibling deps.
-  for (const { item, title, priority } of planned) {
-    if (created.length >= maxSteps || totalSteps >= hardChainStepsCeiling) break
-
-    const specialistProfile = routeStepToSpecialist({
-      title: `${item.fact.summary} ${title}`, hypothesis: item.hypothesisBody, category: item.explicitCategory,
-      skills: item.mappedSkills, endpoint: item.endpointHint, sinkKind: item.sinkKind,
-    })
-    const stepSkills = promoteMultiHop ? [...new Set([...item.mappedSkills, 'multihop-chains', 'chain-primitives'])] : item.mappedSkills
-    const siblings = promoteMultiHop ? selectCrossServiceSiblingLeads(item, normalized, new Set([item.fact.id]), MAX_CODE_AUDIT_SIBLING_LEADS) : []
-    const siblingBlock = promoteMultiHop ? formatCrossServiceSiblingLeadsBlock(siblings) : ''
-    const dependsOnFactIds = promoteMultiHop ? [item.fact.id, ...siblings.map(s => s.fact.id)] : [item.fact.id]
-    const hypothesisParts = [
-      `Source-First Code Audit suspect${item.fileLoc ? ` at ${item.fileLoc}` : ''}${item.endpointHint ? ` targeting ${item.endpointHint}` : ''}.`,
-      `Auth check: ${item.authCheck}; Ownership check: ${item.ownershipCheck}; Sink: ${item.sinkKind}.`,
-      item.hypothesisBody,
-      promoteMultiHop
-        ? 'Verify ALL stages in ONE cohesive kovo_verify script from ONE starting low-privilege persona (never use a target-tenant persona on the probe arm): run clean denied control BEFORE Stage 1, seal intermediate handles/tokens/keys with ctx.seal_capability, chain across sibling services (using ctx.hmac_sign/ctx.jwt_sign/ctx.await_async/ctx.prove_race_burst as needed), and confirm the full DAG via ctx.prove_composite (Mode A fresh_clean_replay) — never stop at an intermediate info-disclosure, job creation, cache prime, or token/link stub.'
-        : 'Verify live reachability via kovo_verify with a negative control + differential probe (and cross-persona BOLA check if Tier >= 2).',
-    ]
-    if (siblingBlock) hypothesisParts.push(siblingBlock)
-    const step = storage.addChainStep(run, {
-      title, hypothesis: hypothesisParts.join(' '), category: item.explicitCategory, priority, targetAssetIds: [item.asset.id],
-      skills: stepSkills, dependsOnFactIds, sourceOrigins: [item.fact.origin], specialistProfile,
-    })
-    created.push(step)
-    totalSteps += 1
-  }
-
-  return created
 }
 
 export interface BolaConsumerVariant {
@@ -3756,18 +3590,6 @@ export interface BolaTestQueueItem extends PersonaResourceQueueItem {
   source: 'fact' | 'sample'
 }
 
-const DET_LEAD_CATEGORY_MAP: Record<string, string> = {
-  authz_matrix: 'broken-access-control', graphql_audit: 'broken-access-control',
-  sqli_boolean: 'injection', sqli_time_diff: 'injection', sql_boolean_diff: 'injection', sql_time_diff: 'injection', ssti_math: 'injection',
-  xss_context: 'xss', stored_xss: 'xss', ssrf_canary: 'ssrf', xxe_canary: 'xxe',
-  command_injection: 'command-injection', path_traversal_benign: 'path-traversal',
-  workflow_invariant: 'business-logic', open_redirect_differential: 'open-redirect',
-  csrf_state_change: 'csrf', mass_assignment: 'mass-assignment', cache_poison_deception: 'misconfig-exposure',
-}
-
-export function detLeadCategory(probeClass: string): string {
-  return DET_LEAD_CATEGORY_MAP[probeClass] ?? 'misconfig-exposure'
-}
 
 const CONFIRMED_CATEGORY_FAMILY_RULES: ReadonlyArray<[RegExp, string]> = [
   [/access-control|authz|bola|bfla|idor/, 'authz'], [/injection/, 'sqli'], [/xss/, 'xss'],
@@ -3782,19 +3604,6 @@ export function confirmedCategoryFamily(category: string): string {
   return CONFIRMED_CATEGORY_FAMILY_RULES.find(([re]) => re.test(raw))?.[1] ?? intentFamily(category)
 }
 
-const DET_LEAD_SKILL_MAP: Record<string, string> = {
-  authz_matrix: 'bola-idor-race', graphql_audit: 'bola-idor-race',
-  sqli_boolean: 'injection-sqli-nosqli', sqli_time_diff: 'injection-sqli-nosqli',
-  sql_boolean_diff: 'injection-sqli-nosqli', sql_time_diff: 'injection-sqli-nosqli',
-  ssrf_canary: 'oob-ssrf-browser-chain', xss_context: 'client-side-xss-postmessage',
-  stored_xss: 'client-side-xss-postmessage', workflow_invariant: 'business-logic-chains',
-}
-
-/** v6 Phase 1: the skills a det_lead upgrade assignment should pre-inject. */
-export function detLeadSkills(probeClass: string): string[] {
-  const primary = DET_LEAD_SKILL_MAP[probeClass]
-  return primary ? [primary, 'false-positive-elimination'] : ['false-positive-elimination']
-}
 
 // ============================================================================
 // Unified per-run orchestration state (Move O5: replaces 40+ parallel Maps/Sets)

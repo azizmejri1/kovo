@@ -143,14 +143,14 @@ patterns, JS request shapes, tRPC procedures, OpenAPI/GraphQL specs and manifest
 `exec-recon-planner.ts` turns the result into lanes and ready steps. Checkpoint: `ExecutionCheckpoint = 'phase0'`.
 
 **Phase A: code-first + floor.** It runs before any agent dispatch, with its own wall-clock share
-(`PHASE_A_FLOOR_WALL_CLOCK_SHARE`, `SOURCE_AUDIT_WALL_CLOCK_SHARE`) and a split request budget
+(`PHASE_A_FLOOR_WALL_CLOCK_SHARE`) and a split request budget
 (`resolvePhaseRequestBudgets`; Phase A can't borrow from Phase B).
 - `buildStaticWorkspaceSnapshot()` / `getOrBuildStaticWorkspaceSnapshotInWorker()` does one bounded,
   symlink-safe and secret-path-excluding walk, then builds `ProgramGraph` once and shares that
   immutable snapshot with `phase0-recon`, `program-graph`, `invariant-synthesizer` and `semantic-audit`.
   The model spends zero turns on enumerating files.
-- `code_audit` produces suspects. `settleCodeAuditSuspects` / `promoteSemanticAuditSuspects` in
-  `execution.ts` turn them into dispatchable leads (`prioritizeCodeLeadTargets` in `exec-dispatch.ts`).
+- The v8 Source-First Code Audit lane (`code_audit` suspects promoted into dispatchable leads) was deleted
+  in Kill-v8 Stage 2; white-box source reasoning now happens inside the pure-v9 Option 7 engine.
 - `ExecFloorLane` runs the deterministic floor (`deterministic-engine.ts`, `floor-recipe-engine.ts`)
   with no model. This is the `Execution --no-llm` product floor, and every agentic claim is
   reported as an increment over it.
@@ -162,11 +162,11 @@ pure primitives in `frontier-scheduler.ts`:
 - progress-aware termination (`evaluateWaveProgress`) instead of a flat dry-round limit;
 - 2-strike dead-end pruning and negative-edge memoization (target: ≤5% re-probe waste).
 
-Chain hypotheses and route sweeps run **interleaved** within the same wave
-(`plannerWaveDispatchCap`). Planner rounds read a bounded pure-fact World Graph
-(`collectWorldGraphFromStore`, `serializeWorldGraph`) and take one tool-free planner decision
-(`planWithWorldGraph`, `$0` deterministic floor without model profiles) — the single authoritative
-planner path; typed `ChainHop` artifacts (`extractChainHops`) are mirrored into `CapabilityLedger`. When a specialist reaches its wall-clock
+> **Kill-v8 Stage 2:** the v8 Phase-B dispatch loop, chain planner, World-Graph planner rounds and specialist
+> worker loop were deleted; pure v9 Option 7 (`src/server/v9/`) owns every live run and `--no-llm` keeps the
+> deterministic floor. The remaining Phase-B primitives below are retained for the floor and Stage-3 cleanup.
+
+Typed `ChainHop` artifacts (`extractChainHops`) are mirrored into `CapabilityLedger`. When a specialist reaches its wall-clock
 settlement (`wallClockSettlementMs`, `settlementDue` in `agent-prompts.ts`), the host exports a
 canonical **`v8.hop_checkpoint.v1`** brief (`CapabilityLedger` → `finalizeHopCheckpointBrief`,
 ≤2 KB, opaque handles only, `nextGoal`, `targetHop`). The next assignment is seeded with
@@ -181,9 +181,9 @@ differ and each proof document echoes its own nonce. Failures return a **repair 
 (`rejectedBy`, `missingEvidence`, a role-labelled `transcriptSummary`) so the agent can fix the script in one turn.
 
 **Confirmation & dedupe.** Multi-hop chains go through `verifyCompositeReceipt()` (§5). Single findings go through
-`verifyReceipt()` (`proof-receipt.ts`). `evaluateSubmissionDedupe()` (`dedupe.ts`) combines the structural
-`computeFindingFingerprint()` (pure leaf `finding-fingerprint.ts`) with an LLM semantic judge, but only for
-*duplicate* suppression; that judge never confirms anything. The store refuses to persist a confirmed finding unless its
+`verifyReceipt()` (`proof-receipt.ts`). `dedupe.ts` combines the structural
+`computeFindingFingerprint()` (pure leaf `finding-fingerprint.ts`) with semantic similarity, but only for
+*duplicate* suppression; it never confirms anything. The store refuses to persist a confirmed finding unless its
 own evidence confirms (`invariant.confirmation_evidence` gate + DB trigger, pinned by `worker-gate.sh`).
 
 **Patch verification.** `generateAndReviewPatch()` (author + reviewer + static AST post-check,
@@ -209,16 +209,16 @@ slices only (see `AGENTS.md`).
 
 | File | LOC | Role | Key symbols |
 |---|---:|---|---|
-| `src/server/execution.ts` | 4363 | Run lifecycle, phase sequencing, budgets, finalize | `Execution`, `execution`, `ExecutionCheckpoint`, `resolvePhaseAFloorWallClockMs`, `settleCodeAuditSuspects`, `promoteSemanticAuditSuspects` |
-| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `coordinatorSchedulerDecision`, `selectProbeCandidates`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
+| `src/server/execution.ts` | 4363 | Run lifecycle, phase sequencing, budgets, finalize | `Execution`, `execution`, `ExecutionCheckpoint`, `resolvePhaseAFloorWallClockMs` |
+| `src/server/exec-dispatch.ts` | 3596 | Scheduling policy, probe selection, frontier wave control | `FrontierWaveController`, `evaluateDispatchStop`, `planMultiTrialExpansion`, `selectProbeCandidates`, `resolvePhaseRequestBudgets`, `formatHopCheckpointForAssignment` |
 | `src/server/exec-floor-lane.ts` | 1383 | Phase A deterministic floor lane | `ExecFloorLane`, `ExecFloorLaneHost` |
-| `src/server/exec-worker-runner.ts` | 1834 | One specialist assignment: container, tools, brokered transport | `ExecWorkerRunner`, `ExecWorkerHost`, `ExecBrokeredTransportContext` |
+| `src/server/exec-worker-runner.ts` | 246 | Worker-session clone/teardown helpers (v8 specialist loop deleted in Kill-v8 Stage 2) | `ExecWorkerRunner`, `ExecWorkerHost`, `ExecBrokeredTransportContext` |
 | `src/server/exec-verify.ts` | 2769 | Bridges agent submissions to the proof kernel | `ExecVerifier`, `runAgentScriptProof`, `syncVerifyArtifactsToLedger`, `extractAgentProofTarget` |
 | `src/server/exec-recon-planner.ts` | 3730 | Phase 0 → lane/step planning, hop-checkpoint parsing | — |
 | `src/server/frontier-scheduler.ts` | 725 | Pure beam/EVI/quotas/termination | `selectNextWaveAssignments`, `evaluateWaveProgress`, `DEAD_END_STRIKE_LIMIT` |
-| `src/server/graph-coordinator.ts` | 762 | Typed chain hops, dispatch-plan validation, scheduler guard | `extractChainHops`, `dispatchInvestigations`, `decideNext`, `ChainHop` |
-| `src/server/world-graph.ts` | 375 | Read-only bounded World Graph snapshot for the planner | `collectWorldGraphFromStore`, `serializeWorldGraph` |
-| `src/server/llm-planner.ts` | 258 | Single-turn closed-loop planner + `$0` floor | `planWithWorldGraph` |
+| `src/server/graph-coordinator.ts` | 762 | Typed chain hops and dispatch-plan validation | `extractChainHops`, `ChainHop` |
+| `src/server/world-graph.ts` | 749 | Bounded World Graph snapshot primitives (v8 planner consumer deleted in Kill-v8 Stage 2) | — |
+| `src/server/llm-planner.ts` | 495 | Planner prompt/decision primitives (v8 planner loop deleted in Kill-v8 Stage 2) | — |
 | `src/server/agent-session.ts` | 3766 | Host-side model loop + worker tool surface | `runAgentSession`, `buildWorkerTools`, `SpecSubmissionTracker`, `PARALLEL_READ_ONLY_TOOLS` |
 | `src/server/agent-prompts.ts` | 3075 | Turn/wall-clock budgets, settlement, proof-gap vocabulary | `wallClockSettlementMs`, `SPEC_PROOF_GAP_CODES`, `NEGATIVE_EDGE_PROOF_GAP_CODES` |
 

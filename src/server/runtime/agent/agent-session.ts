@@ -64,7 +64,7 @@ import { redactSecrets } from "../../boundary/egress/sanitizer.ts"
 import { redact } from "../../redact.ts"
 import type { NamedSecret } from "../../redact.ts"
 import { resolveRunSafetyBudgets } from "../../run-safety-budgets.ts"
-import { MAX_CLAIM_REGEX_HAYSTACK, compileSafeClaimRegex } from "../../safe-regex.ts"
+import { compileSafeClaimRegex } from "../../safe-regex.ts"
 import {
   executeSearchRepoScan,
   searchRepoInWorker,
@@ -73,7 +73,6 @@ import {
 } from "../sandbox/untrusted-compute-pool.ts"
 import { listSkills, listSkillTags, loadSkill, searchSkills, selectPreInjectionSkills, skillsByTag } from "../tools/skills.ts"
 import {
-  ALL_SPEC_PROOF_GAP_CODES,
   EARLY_EXIT_GRACE_TURNS,
   EARLY_EXIT_HARDENED_STATUSES,
   EARLY_EXIT_STATE_CHANGE_METHODS,
@@ -84,8 +83,6 @@ import {
   SPEC_PROOF_GAP_CODES,
   WALL_CLOCK_PROOF_GRACE_MS,
   analyzerNames,
-  browserActionTypes,
-  browserBuiltinCheckNames,
   browserInteractiveActionSchema,
   buildEarlyExitEvent,
   codeLocationInputSchema,
@@ -124,7 +121,6 @@ import {
   summarizeKovoVerifyOutcome,
   surfaceWordlistNames,
   truncateUtf8Head,
-  verifierRepairFeedback,
   wallClockSettlementMessage,
   wallClockSettlementMs,
   withVerifierRepairFeedback,
@@ -158,17 +154,11 @@ import type {
   WorkerToolHandlers,
 } from "./agent-prompts.ts"
 import {
-  AGENT_TOOL_NAMES,
-  AGENT_TOOL_REGISTRY,
-  NETWORK_TOOLS,
-  PARALLEL_READ_ONLY_TOOLS,
   ROUTE_EVIDENCE_TOOLS,
   SETTLEMENT_ALLOWED_TOOLS,
-  SETTLEMENT_REVOKED_TOOLS,
   SETTLEMENT_SPEC_PAUSED_TOOLS,
   SETTLEMENT_WRAPUP_TOOLS,
   SPEC_SUBMISSION_TOOLS,
-  getAgentToolMetadata,
 } from "../tools/agent-tool-registry.ts"
 import { projectToolsForSurface, settlementAllowedToolNames } from "../tools/spi.ts"
 import { composeTurnMiddleware, createAgentSessionEngine, type TurnMiddleware } from "./spi.ts"

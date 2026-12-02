@@ -1,8 +1,8 @@
 /**
  * v7 stall + warm-pool throughput guard.
  *
- *   1. per-turn no-token watchdog: 28 s of complete provider silence aborts, every token resets;
- *   2. one bounded requeue per assignment, with timeout/retry/wall-saved metrics;
+ *   1. per-turn no-token watchdog threshold resolves from the provider-stream profile resolver;
+ *   2. timeout/retry/wall-saved metrics are exposed;
  *   3. warm containers are reused only within one run + tenant + credential generation;
  *   4. a policy change (secret rotation) retires the pool, and a failed cleanup discards the
  *      container instead of returning it to the idle set;
@@ -22,11 +22,7 @@ import { test } from 'node:test'
 
 import {
   Execution,
-  MAX_PROVIDER_STALL_RETRIES,
-  PROVIDER_STALL_NO_TOKEN_MS,
-  ProviderNoTokenWatchdog,
   secretGenerationFingerprint,
-  shouldRetryStalledAssignment,
 } from '../src/server/execution.ts'
 import {
   DEFAULT_NO_TOKEN_WATCHDOG_MS,
@@ -101,49 +97,13 @@ function dockerStub() {
 // 1. Per-turn no-token watchdog
 // ============================================================================
 
-test('no-token watchdog fires once after silence and never after a token reset', t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  assert.equal(PROVIDER_STALL_NO_TOKEN_MS, DEFAULT_NO_TOKEN_WATCHDOG_MS, 'product default matches live provider-stream resolver')
+test('no-token watchdog threshold resolves from the live provider-stream profile resolver', () => {
   assert.equal(DEFAULT_NO_TOKEN_WATCHDOG_MS, 28_000, 'product default is inside the 25–30 s window')
   assert.equal(resolveProfileNoTokenWatchdogMs(undefined, {}), 28_000)
   assert.equal(resolveProfileNoTokenWatchdogMs(undefined, { KOVO_PROVIDER_NO_TOKEN_MS: '30000' }), 30_000)
   assert.equal(resolveProfileNoTokenWatchdogMs(undefined, { KOVO_PROVIDER_NO_TOKEN_MS: '1' }), 5_000, 'lower bound')
   assert.equal(resolveProfileNoTokenWatchdogMs({ thinkingLevel: 'medium' }, {}), MEDIUM_THINKING_NO_TOKEN_WATCHDOG_MS)
   assert.equal(resolveProfileNoTokenWatchdogMs({ thinkingLevel: 'high' }, {}), REASONING_NO_TOKEN_WATCHDOG_MS)
-
-  const fired: Array<{ turn: number; thresholdMs: number }> = []
-  const watchdog = new ProviderNoTokenWatchdog({
-    thresholdMs: () => 30_000,
-    onStall: info => fired.push({ turn: info.turn, thresholdMs: info.thresholdMs }),
-  })
-
-  // Hung stream: one firing, no repeated fires from the same arm.
-  watchdog.arm(3)
-  t.mock.timers.tick(29_999)
-  assert.equal(fired.length, 0, 'still inside the no-token window')
-  t.mock.timers.tick(1)
-  assert.equal(fired.length, 1)
-  assert.deepEqual(fired[0], { turn: 3, thresholdMs: 30_000 })
-  assert.equal(watchdog.active, false, 'a fired watchdog is disarmed')
-  t.mock.timers.tick(60_000)
-  assert.equal(fired.length, 1, 'one streak produces one timeout')
-
-  // Slow-but-streaming turn: a token at 20 s restarts the full 30 s window.
-  watchdog.arm(4)
-  t.mock.timers.tick(20_000)
-  watchdog.noteToken()
-  t.mock.timers.tick(25_000)
-  assert.equal(fired.length, 1, 'a token after 20 s must not trip the timeout')
-  t.mock.timers.tick(5_000)
-  assert.equal(fired.length, 2, 'silence after the last token still aborts')
-  assert.equal(fired[1]!.turn, 4)
-})
-
-test('stall retries are bounded to one per assignment', () => {
-  assert.equal(MAX_PROVIDER_STALL_RETRIES, 1)
-  assert.equal(shouldRetryStalledAssignment(0), true)
-  assert.equal(shouldRetryStalledAssignment(1), false)
-  assert.equal(shouldRetryStalledAssignment(2), false)
 })
 
 test('credential-generation fingerprint changes only on rotation', () => {

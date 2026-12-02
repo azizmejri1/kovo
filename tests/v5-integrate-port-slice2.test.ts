@@ -1,10 +1,9 @@
 /**
  * v5 integrate-port Slice 2 invariants for the explicit --no-llm deterministic path.
  *
- * The deterministic engine must run only when Execution is constructed with
- * `deterministicOnly: true`. The legacy M1 no-profile fallback, dynamic step budget and K=6
- * diminishing-returns stop must remain intact. Runtime findings are verified-only; unproven
- * signals persist as det_lead facts.
+ * The deterministic engine runs when Execution is constructed with `deterministicOnly: true`.
+ * The dynamic step budget must remain intact and the retired K=6 diminishing-returns stop is
+ * telemetry only. Runtime findings are verified-only; unproven signals persist as det_lead facts.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -21,23 +20,28 @@ import {
 import type { EngineLead } from '../src/server/discovery/detectors/deterministic-engine.ts'
 import { Store } from '../src/server/store.ts'
 import type { Run } from '../src/server/store.ts'
-import { makeStore, setupApprovedRun, withEnv } from './v4-tier-helpers.ts'
+import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 // scopedAssetOrigin accepts loopback origins only when local-lab mode is enabled.
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
 type EngineInternals = {
-  driveInvestigation: (run: Run, profiles: readonly unknown[]) => void
-  driveDeterministicInvestigation: (run: Run) => void
+  driveNoLlmInvestigation: (run: Run) => void
   driveEngineInvestigation: (run: Run) => void
-  runEngineInvestigation: (run: Run) => Promise<void>
-  plannerDoneRound: Map<string, number>
+  noteDryStreak: (run: Run) => void
+}
+
+type FloorLaneInternals = {
   persistDeterministicConfirmed: (input: unknown) => string | null
   persistDeterministicLead: (input: unknown) => void
 }
 
 function internals(execution: Execution): EngineInternals {
   return execution as unknown as EngineInternals
+}
+
+function floorLane(execution: Execution): FloorLaneInternals {
+  return (execution as unknown as { floorLane: FloorLaneInternals }).floorLane
 }
 
 function defensiveSpec(origin: string): DeclarativeReplaySpec {
@@ -62,29 +66,17 @@ function defensiveSpec(origin: string): DeclarativeReplaySpec {
   return parsed
 }
 
-test('deterministicOnly selects the engine path; the default keeps the M1 fallback', async (t) => {
+test('deterministicOnly --no-llm investigation drives the engine path', async (t) => {
   const { storage } = makeStore(t)
   const { runId } = await setupApprovedRun(storage, { budgetRequests: 100 })
   storage.updateRun(runId, { phase: 'investigation', status: 'running' })
   const run = storage.run(runId)
 
-  const legacy = new Execution(storage)
-  let m1 = 0
-  let engine = 0
-  internals(legacy).driveDeterministicInvestigation = () => { m1 += 1 }
-  internals(legacy).driveEngineInvestigation = () => { engine += 1 }
-  internals(legacy).driveInvestigation(run, [])
-  assert.equal(m1, 1, 'no-flag no-profile runs must use the legacy M1 fallback')
-  assert.equal(engine, 0)
-
   const explicit = new Execution(storage, { deterministicOnly: true })
-  m1 = 0
-  engine = 0
-  internals(explicit).driveDeterministicInvestigation = () => { m1 += 1 }
+  let engine = 0
   internals(explicit).driveEngineInvestigation = () => { engine += 1 }
-  internals(explicit).driveInvestigation(run, [])
+  internals(explicit).driveNoLlmInvestigation(run)
   assert.equal(engine, 1, 'deterministicOnly must use the engine path')
-  assert.equal(m1, 0)
 })
 
 test('dynamicStepBudget stays correct and is never cleared by the engine path', async (t) => {
@@ -101,7 +93,7 @@ test('dynamicStepBudget stays correct and is never cleared by the engine path', 
   const execution = new Execution(storage, { deterministicOnly: true })
   let engineStarted = 0
   internals(execution).driveEngineInvestigation = () => { engineStarted += 1 }
-  internals(execution).driveInvestigation(storage.run(runId), [])
+  internals(execution).driveNoLlmInvestigation(storage.run(runId))
   assert.equal(engineStarted, 1)
   assert.equal(storage.run(runId).dynamicStepBudget, 77, 'engine path must not reset dynamicStepBudget')
   assert.equal(computeDynamicStepBudget(storage, runId), 50)
@@ -122,11 +114,8 @@ test('v6: K=6 consecutive dry steps no longer halt while budget and work remain'
   assert.equal(countConsecutiveDrySteps(storage, current), diminishingReturnsDryThreshold)
 
   const execution = new Execution(storage)
-  // The planner keeps the investigation phase open; a dry streak is telemetry, never a kill.
-  ;(internals(execution) as unknown as Record<string, unknown>).schedulePlanner = () => undefined
-  await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () => {
-    internals(execution).driveInvestigation(current, [{ id: 'profile', model: 'test' }])
-  })
+  // A dry streak is telemetry, never a kill.
+  internals(execution).noteDryStreak(current)
   assert.equal(
     storage.run(runId).phase,
     'investigation',
@@ -148,7 +137,7 @@ test('runtime findings persist only when replay-confirmed', async (t) => {
   const origin = asset.origin
   const spec = defensiveSpec(origin)
 
-  const dismissed = internals(execution).persistDeterministicConfirmed({
+  const dismissed = floorLane(execution).persistDeterministicConfirmed({
     run: latest,
     assignment,
     asset,
@@ -166,7 +155,7 @@ test('runtime findings persist only when replay-confirmed', async (t) => {
   assert.equal(dismissed, null, 'a non-confirmed replay must never persist a finding')
   assert.equal(storage.runDetail(runId).findings.length, 0)
 
-  const confirmed = internals(execution).persistDeterministicConfirmed({
+  const confirmed = floorLane(execution).persistDeterministicConfirmed({
     run: storage.run(runId),
     assignment,
     asset,
@@ -216,7 +205,7 @@ test('high-signal unconfirmed observations persist as det_lead facts only', asyn
     },
     summary: 'similar responses, no replayable proof',
   }
-  internals(execution).persistDeterministicLead({ run: latest, assignment, lead, secrets: [] })
+  floorLane(execution).persistDeterministicLead({ run: latest, assignment, lead, secrets: [] })
   const fact = storage.listFacts(runId, { includeTainted: false, limit: 20 }).find(f => f.data?.kind === 'det_lead')
   assert.ok(fact, 'unconfirmed signal must persist as a det_lead fact')
   assert.equal(fact!.data?.subkind, 'deterministic_engine_lead')

@@ -3,8 +3,6 @@
  * and one RetryGovernor honours the run's budgets.
  *
  * Covers:
- *   1. Real wall-clock exhaustion enforcement across `RetryGovernor`, `ExecWorkerRunner`
- *      (both transient provider retries and stall retries), and `ExecReconPlanner`.
  *   2. Persisted typed `failureKind` next to `lastError` in `model-settings.ts` and
  *      typed-only `evaluateRoleProviderCircuit` in `provider.ts` — truncated/redacted
  *      auth & quota outages still trip `provider_paused` with zero `model_failure` cascade.
@@ -25,15 +23,9 @@ import { readFileSync } from 'node:fs'
 import { createServer, request as httpRequest } from 'node:http'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
-import { eq } from 'drizzle-orm'
 import ts from 'typescript'
 
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
-import { resolveAssignmentBudget } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import type { ExecActiveJob } from '../src/server/orchestration/exec-exchange.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
-import type { ExecWorkerRunner } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
-import { Execution } from '../src/server/execution.ts'
 import type { FloorRecipeExecution } from '../src/server/verify/floor/floor-recipes.ts'
 import {
   privateModelProfiles,
@@ -42,8 +34,6 @@ import {
   saveModelProfile,
 } from '../src/server/runtime/llm/model-settings.ts'
 import {
-  ProviderFailureError,
-  QuotaExhaustedError,
   classifyProviderFailure,
   evaluateRoleProviderCircuit,
 } from '../src/server/runtime/llm/provider.ts'
@@ -71,7 +61,6 @@ import {
   shouldRetryProviderTransport,
 } from '../src/server/runtime/llm/retry-backoff.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
-import { events } from '../src/server/storage/schema.ts'
 import type { VerifyScriptRequest, VerifyScriptResult, WorkerBackend, WorkerSession, WorkerSessionOptions } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   VERIFY_NONCE_HEADER,
@@ -80,49 +69,13 @@ import {
   VERIFY_RPC_SOCKET_NAME,
   VERIFY_RPC_TOKEN_NAME,
 } from '../src/server/verify/rpc/verify-rpc.ts'
-import { makeLabGrant, makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
+import { makeLabGrant, makeStore } from './v4-tier-helpers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
 
 const ORIGIN = 'https://r3-14-typed-retry.example.invalid'
-
-function stubBackend(): WorkerBackend {
-  return {
-    async run() { return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} } },
-    async verifyStaticAst(_aid, req) {
-      return {
-        verified: false, engine: req.engine, repo: req.repo, file: req.file,
-        startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-        codeExcerpt: '', matchCount: 0, durationMs: 1,
-      }
-    },
-    async openSession(): Promise<WorkerSession> {
-      return {
-        stage: async name => `/evidence/${name}`,
-        exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-        analyze: async () => ({ ok: true }),
-        sast: async req => ({ repo: req.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-        runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-        verifyStaticAst: async req => ({
-          verified: false, engine: req.engine, repo: req.repo, file: req.file,
-          startLine: req.startLine, endLine: req.endLine, matchedLines: [],
-          codeExcerpt: '', matchCount: 0, durationMs: 1,
-        }),
-        close: async () => undefined,
-      }
-    },
-  }
-}
-
-function internals(engine: Execution) {
-  return engine as unknown as {
-    workerRunner: ExecWorkerRunner
-    reconPlanner: ExecReconPlanner
-    active: Map<string, ExecActiveJob>
-  }
-}
 
 function sha256(s: string): string {
   return createHash('sha256').update(s, 'utf8').digest('hex')
@@ -215,97 +168,11 @@ function makeScriptBackend(
 }
 
 // ============================================================================
-// 1. Real wall-clock exhaustion enforcement in ExecWorkerRunner & RetryGovernor
-// ============================================================================
-
-test('R3-14.1: exhausted run wall clock blocks transient provider retries AND stall retries in ExecWorkerRunner', async t => {
-  const { storage } = makeStore(t, 'kovo-r314-wallclock-')
-  const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-  const asset = run.candidates.find(c => run.approved.includes(c.id))!
-
-  // Backdate run.createdAt so maxDurationMs=5_000 is already exhausted.
-  storage.client.prepare('update runs set created_at = ? where id = ?').run(Date.now() - 30_000, runId)
-  storage.updateRun(runId, { status: 'running', phase: 'investigation' })
-  const expiredRun = storage.run(runId)
-
-  const engine = new Execution(storage, { backend: stubBackend(), maxDurationMs: 5_000 })
-  t.after(() => engine.stop())
-  const { workerRunner, active } = internals(engine)
-  const budget = resolveAssignmentBudget(
-    { title: 'Probe /api/orders', hypothesis: 'Check GET /api/orders', category: 'broken-access-control' },
-    { baseMaxTurns: 10, baseWallClockMs: 60_000, runDurationMs: 5_000, singleStepWallClockMs: 60_000 },
-  )
-
-  // (a) Transient 429 provider failure MUST NOT retry when wall clock is exhausted.
-  const s429 = storage.addChainStep(expiredRun, {
-    title: 'Expired wall-clock 429 step',
-    hypothesis: 'Check GET /api/orders',
-    category: 'broken-access-control',
-    targetAssetIds: [asset.id],
-    sourceOrigins: [ORIGIN],
-  })
-  storage.updateChainStep(s429.id, { status: 'running' })
-  const w429 = storage.updateWorker(
-    storage.makeWorker(expiredRun, 'investigation', asset, s429.title, s429.hypothesis, { stepId: s429.id, sourceOrigins: [ORIGIN] }).id,
-    { status: 'running', attempt: 0, lease: 'lease-wc-429', leaseExpiresAt: Date.now() + 60_000 },
-  )!
-  const job429: ExecActiveJob = { assignment: w429, origins: new Set([ORIGIN]), controller: new AbortController() }
-  active.set(w429.id, job429)
-
-  workerRunner.handleInvestigationWorkerError(
-    expiredRun,
-    job429,
-    s429,
-    'bola-bfla-specialist',
-    budget,
-    new ProviderFailureError('Rate limited', { kind: 'rate_limited', status: 429, emitted: false }),
-  )
-
-  const stepAfter429 = storage.listChainSteps(runId).find(s => s.id === s429.id)!
-  assert.equal(stepAfter429.status, 'model_failure', 'exhausted wall clock must prevent transient retry')
-  assert.equal(stepAfter429.skills.includes('r213:provider_retry:1'), false)
-
-  // (b) Stall abort MUST ALSO honour exhausted wall clock through the single RetryGovernor.
-  const sStall = storage.addChainStep(expiredRun, {
-    title: 'Expired wall-clock stall step',
-    hypothesis: 'Check GET /api/invoices',
-    category: 'broken-access-control',
-    targetAssetIds: [asset.id],
-    sourceOrigins: [ORIGIN],
-  })
-  storage.updateChainStep(sStall.id, { status: 'running' })
-  const wStall = storage.updateWorker(
-    storage.makeWorker(expiredRun, 'investigation', asset, sStall.title, sStall.hypothesis, { stepId: sStall.id, sourceOrigins: [ORIGIN] }).id,
-    { status: 'running', attempt: 0, lease: 'lease-wc-stall', leaseExpiresAt: Date.now() + 60_000 },
-  )!
-  const jobStall: ExecActiveJob = { assignment: wStall, origins: new Set([ORIGIN]), controller: new AbortController(), stallAbort: true }
-  active.set(wStall.id, jobStall)
-
-  workerRunner.handleInvestigationWorkerError(
-    expiredRun,
-    jobStall,
-    sStall,
-    'bola-bfla-specialist',
-    budget,
-    new Error('stream stalled'),
-    { noToolCallExecuted: true },
-  )
-
-  const stepAfterStall = storage.listChainSteps(runId).find(s => s.id === sStall.id)!
-  assert.equal(stepAfterStall.status, 'model_failure', 'exhausted wall clock must prevent stall retry')
-  const retryEvents = storage.db.select().from(events).where(eq(events.runId, runId)).all()
-    .filter(e => e.kind === 'worker.provider_retry' || e.kind === 'worker.stall_retry')
-  assert.equal(retryEvents.length, 0, 'zero retry events may fire after wall-clock exhaustion')
-})
-
-// ============================================================================
 // 2. Persisted failureKind survives truncation/redaction & trips provider_paused
 // ============================================================================
 
 test('R3-14.2: truncated & redacted auth/quota outage still trips provider_paused via persisted failureKind', async t => {
   const { storage } = makeStore(t, 'kovo-r314-circuit-')
-  const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-  const asset = run.candidates.find(c => run.approved.includes(c.id))!
 
   const saved = await saveModelProfile({
     name: 'Truncated Outage Profile',
@@ -350,41 +217,6 @@ test('R3-14.2: truncated & redacted auth/quota outage still trips provider_pause
   const quotaCircuit = evaluateRoleProviderCircuit(loadedQuota)
   assert.equal(quotaCircuit.hardOpen, true)
   assert.equal(quotaCircuit.kind, 'quota')
-
-  storage.updateRun(runId, { status: 'running', phase: 'investigation' })
-  const activeRun = storage.run(runId)
-  const s1 = storage.addChainStep(activeRun, {
-    title: 'Step hitting redacted quota outage',
-    hypothesis: 'Probe GET /api/billing',
-    category: 'broken-access-control',
-    targetAssetIds: [asset.id],
-    sourceOrigins: [ORIGIN],
-  })
-  storage.updateChainStep(s1.id, { status: 'running' })
-  const w1 = storage.updateWorker(
-    storage.makeWorker(activeRun, 'investigation', asset, s1.title, s1.hypothesis, { stepId: s1.id, sourceOrigins: [ORIGIN] }).id,
-    { status: 'running', lease: 'lease-r314-quota', leaseExpiresAt: Date.now() + 60_000 },
-  )!
-  const engine = new Execution(storage, { backend: stubBackend() })
-  t.after(() => engine.stop())
-  const { workerRunner, active } = internals(engine)
-  const job1: ExecActiveJob = { assignment: w1, origins: new Set([ORIGIN]), controller: new AbortController() }
-  active.set(w1.id, job1)
-
-  workerRunner.handleInvestigationWorkerError(
-    activeRun,
-    job1,
-    s1,
-    'bola-bfla-specialist',
-    resolveAssignmentBudget(
-      { title: s1.title, hypothesis: s1.hypothesis, category: s1.category },
-      { baseMaxTurns: 10, baseWallClockMs: 60_000, runDurationMs: 600_000, singleStepWallClockMs: 60_000 },
-    ),
-    new QuotaExhaustedError('[redacted]', { profileId: saved.id }),
-  )
-
-  assert.equal(storage.run(runId).status, 'paused', 'truncated/redacted outage must still trip provider_paused')
-  assert.equal(storage.listChainSteps(runId).filter(s => s.status === 'model_failure').length, 0)
 })
 
 // ============================================================================

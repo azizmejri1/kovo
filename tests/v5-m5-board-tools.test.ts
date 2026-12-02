@@ -3,8 +3,7 @@
  *
  * Covers plans/message-board.md §5–6 and plans/v5.md §5.2:
  *   - board_post/board_read availability across all 7 specialist profiles;
- *   - body cap, write-time secret redaction, mention validation, @all restriction;
- *   - evidence-gated peer wakeups, 1 peer/turn, 3 posts/turn, 12 posts/session, 2-hop loop breaker;
+ *   - 2-hop peer loop breaker (warm-specialist controller);
  *   - zero-polling <board_delta> scope/taint filtering + untrusted-data delimiter integrity;
  *   - no-ack/untrusted system prompt guardrails;
  *   - warm specialist waiting/woken/paused/retired state machine with session keep and context ceiling.
@@ -21,25 +20,19 @@ import {
   boardGuardrailInstructions,
   boardSpecialistTools,
   capabilityBundlesFor,
-  injectBoardTurnInstructions,
   investigatorTools,
 } from '../src/server/runtime/agent/agent-session.ts'
 import {
   WarmSpecialistController,
   boardNoAckInstruction,
   boardPeerHopLimit,
-  boardPostBodyLimit,
-  boardPostsPerSessionLimit,
-  boardPostsPerTurnLimit,
   buildBoardDelta,
-  createBoardTools,
   sanitizeBoardDeltaBody,
 } from '../src/server/board-tools.ts'
 import { Store } from '../src/server/store.ts'
 
 const originA = 'https://tools-a.example'
 const originB = 'https://tools-b.example'
-const SECRET = 'BOARD_TOOLS_SECRET_COOKIE_987'
 
 function makeRun(t: { after: (fn: () => void) => void }, origins: readonly string[] = [originA]) {
   const dir = mkdtempSync(join(tmpdir(), 'kovo-v5-board-tools-'))
@@ -74,10 +67,6 @@ function addSpecialist(store: Store, runId: string, handle: string, origins: rea
   })
 }
 
-function makeTools(store: Store, runId: string, handle: string, secrets = [{ value: SECRET, placeholder: '[board-secret]' }]) {
-  return createBoardTools({ store, run: runId, handle, redact: secrets })
-}
-
 test('M5 board tools are registered for all 7 specialist profiles in every tier', () => {
   // v6 fluid bundles removed the per-profile allowlist; board tools now ride the always-on base
   // bundle, so assert the resolved bundle instead of a profile-level allowlist.
@@ -89,191 +78,6 @@ test('M5 board tools are registered for all 7 specialist profiles in every tier'
   for (const tool of boardSpecialistTools) {
     assert.ok(SPECIALIST_COMMON_TOOLS.includes(tool), `${tool} must be in SPECIALIST_COMMON_TOOLS`)
   }
-})
-
-test('board_post redacts registered secrets before storage and reports the redaction', t => {
-  const { store, runId } = makeRun(t)
-  addSpecialist(store, runId, 'bola')
-  const tools = makeTools(store, runId, 'bola')
-
-  const result = tools.board_post({
-    kind: 'note',
-    body: `Session cookie ${SECRET} observed on /api/session`,
-  })
-  assert.equal(result.ok, true, JSON.stringify(result))
-  if (!result.ok) return
-  assert.equal(result.redacted, true)
-  const row = store.listBoardMessages(runId).find(message => message.seq === result.seq)
-  assert.ok(row)
-  assert.ok(!row!.body.includes(SECRET))
-  assert.match(row!.body, /\[board-secret\]/)
-  assert.equal(row!.authorHandle, 'bola')
-  assert.equal(row!.authorRole, 'specialist')
-})
-
-test('board_post enforces the 1,200-char body cap and rejects empty bodies', t => {
-  const { store, runId } = makeRun(t)
-  addSpecialist(store, runId, 'bola')
-  const tools = makeTools(store, runId, 'bola')
-
-  const tooLong = tools.board_post({ kind: 'note', body: 'A'.repeat(boardPostBodyLimit + 1) })
-  assert.equal(tooLong.ok, false)
-  if (!tooLong.ok) assert.equal(tooLong.reason, 'body_too_long')
-
-  const empty = tools.board_post({ kind: 'note', body: '   ' })
-  assert.equal(empty.ok, false)
-  if (!empty.ok) assert.equal(empty.reason, 'body_required')
-
-  const atCap = tools.board_post({ kind: 'note', body: 'B'.repeat(boardPostBodyLimit) })
-  assert.equal(atCap.ok, true, JSON.stringify(atCap))
-})
-
-test('board_post validates mentions against the active roster and rejects self-mentions', t => {
-  const { store, runId } = makeRun(t)
-  addSpecialist(store, runId, 'bola')
-  addSpecialist(store, runId, 'auth')
-  const tools = makeTools(store, runId, 'bola')
-
-  const ghost = tools.board_post({
-    kind: 'handoff', body: 'Ping @ghost about the invoice route.', refFactIds: ['fact_1'],
-  })
-  assert.equal(ghost.ok, false)
-  if (!ghost.ok) assert.equal(ghost.reason, 'unknown_mention')
-
-  const self = tools.board_post({ kind: 'note', body: 'Note to @bola: keep going.' })
-  assert.equal(self.ok, false)
-  if (!self.ok) assert.equal(self.reason, 'self_mention')
-
-  store.retireBoardMember(runId, 'auth', 'Scenario finished.')
-  const retired = tools.board_post({
-    kind: 'handoff', body: 'Reuse @auth on the token route.', refFactIds: ['fact_2'],
-  })
-  assert.equal(retired.ok, false)
-  if (!retired.ok) assert.equal(retired.reason, 'unknown_mention')
-
-  const known = tools.board_post({
-    kind: 'handoff', body: 'Cross-tenant token mint on /api/impersonate.', mentions: ['auth'], refFactIds: ['fact_3'],
-  })
-  assert.equal(known.ok, false)
-  if (!known.ok) assert.equal(known.reason, 'unknown_mention')
-
-  // Coordinators may still mention a canonical, never-spawned handle.
-  const coordinator = makeTools(store, runId, 'coordinator')
-  const spawn = coordinator.board_post({
-    kind: 'brief', body: 'Spawn @edge for the cache differential.', refStepId: 'step_01',
-  })
-  assert.equal(spawn.ok, true, JSON.stringify(spawn))
-})
-
-test('@all is restricted to operator, coordinator, and system actors', t => {
-  const { store, runId } = makeRun(t)
-  addSpecialist(store, runId, 'bola')
-  const specialist = makeTools(store, runId, 'bola')
-  const blocked = specialist.board_post({ kind: 'note', body: 'Heads up @all: circuit opened.' })
-  assert.equal(blocked.ok, false)
-  if (!blocked.ok) assert.equal(blocked.reason, 'all_forbidden')
-
-  const coordinator = makeTools(store, runId, 'coordinator')
-  const allowed = coordinator.board_post({ kind: 'note', body: 'Heads up @all: circuit opened at the edge.' })
-  assert.equal(allowed.ok, true, JSON.stringify(allowed))
-  if (allowed.ok) assert.deepEqual(allowed.mentionedHandles, ['all'])
-})
-
-test('peer @mentions are evidence-gated except blockers, and capped at one per turn', t => {
-  const { store, runId } = makeRun(t)
-  addSpecialist(store, runId, 'bola')
-  addSpecialist(store, runId, 'auth')
-  addSpecialist(store, runId, 'graphql')
-  const tools = makeTools(store, runId, 'bola')
-
-  const noEvidence = tools.board_post({
-    kind: 'handoff', body: 'Please check /api/v2/invoices/{id}.', mentions: ['auth'],
-  })
-  assert.equal(noEvidence.ok, false)
-  if (!noEvidence.ok) assert.equal(noEvidence.reason, 'evidence_required')
-
-  const blocker = tools.board_post({
-    kind: 'blocker', body: 'Tier-3 approval missing for the burst.', mentions: ['auth'],
-  })
-  assert.equal(blocker.ok, true, JSON.stringify(blocker))
-
-  tools.beginTurn()
-  const withEvidence = tools.board_post({
-    kind: 'handoff', body: 'Test /api/v2/invoices/{id} as tenant B.',
-    mentions: ['auth'], refExchangeIds: ['ex_108'], refFactIds: ['fact_42'],
-  })
-  assert.equal(withEvidence.ok, true, JSON.stringify(withEvidence))
-  if (withEvidence.ok) {
-    assert.equal(withEvidence.wakeupsScheduled, 1)
-    assert.deepEqual(withEvidence.wakeupHandles, ['auth'])
-  }
-
-  tools.beginTurn()
-  const twoPeers = tools.board_post({
-    kind: 'handoff', body: 'Two peers at once.', mentions: ['auth', 'graphql'], refFactIds: ['fact_43'],
-  })
-  assert.equal(twoPeers.ok, false)
-  if (!twoPeers.ok) assert.equal(twoPeers.reason, 'peer_mention_cap')
-})
-
-test('the 2-hop loop breaker stops peer ping-pong until new evidence is recorded', t => {
-  const { store, runId } = makeRun(t)
-  addSpecialist(store, runId, 'bola')
-  addSpecialist(store, runId, 'auth')
-  const tools = makeTools(store, runId, 'bola')
-
-  for (let hop = 0; hop < boardPeerHopLimit; hop += 1) {
-    tools.beginTurn()
-    const result = tools.board_post({
-      kind: 'handoff', body: `Hop ${hop + 1}: verify the impersonation token mint.`,
-      mentions: ['auth'], refFactIds: [`fact_hop_${hop}`],
-    })
-    assert.equal(result.ok, true, JSON.stringify(result))
-    if (result.ok) assert.equal(result.peerHopsUsed, hop + 1)
-  }
-
-  tools.beginTurn()
-  const capped = tools.board_post({
-    kind: 'handoff', body: 'Hop 3 without evidence.', mentions: ['auth'], refFactIds: ['fact_hop_3'],
-  })
-  assert.equal(capped.ok, false)
-  if (!capped.ok) assert.equal(capped.reason, 'peer_hop_cap')
-  assert.equal(store.boardMember(runId, 'bola')?.peerHopsUsed, boardPeerHopLimit)
-
-  // A newly recorded fact/exchange resets the hop budget.
-  tools.noteEvidence()
-  tools.beginTurn()
-  const reset = tools.board_post({
-    kind: 'handoff', body: 'Fresh evidence: test the minted token.', mentions: ['auth'], refFactIds: ['fact_after_evidence'],
-  })
-  assert.equal(reset.ok, true, JSON.stringify(reset))
-  if (reset.ok) assert.equal(reset.peerHopsUsed, 1)
-})
-
-test('posts are soft-capped at 3 per turn and 12 per session', t => {
-  const { store, runId } = makeRun(t)
-  addSpecialist(store, runId, 'bola')
-  const tools = makeTools(store, runId, 'bola')
-
-  tools.beginTurn()
-  for (let post = 1; post <= boardPostsPerTurnLimit; post += 1) {
-    const result = tools.board_post({ kind: 'note', body: `Turn note ${post}` })
-    assert.equal(result.ok, true, JSON.stringify(result))
-  }
-  const overTurn = tools.board_post({ kind: 'note', body: 'Fourth note in one turn' })
-  assert.equal(overTurn.ok, false)
-  if (!overTurn.ok) assert.equal(overTurn.reason, 'turn_post_cap')
-
-  // Walk up to the per-session cap across turns.
-  for (let post = boardPostsPerTurnLimit; post < boardPostsPerSessionLimit; post += 1) {
-    tools.beginTurn()
-    const result = tools.board_post({ kind: 'note', body: `Session note ${post}` })
-    assert.equal(result.ok, true, JSON.stringify(result))
-  }
-  tools.beginTurn()
-  const overSession = tools.board_post({ kind: 'note', body: 'One note too many' })
-  assert.equal(overSession.ok, false)
-  if (!overSession.ok) assert.equal(overSession.reason, 'session_post_cap')
 })
 
 test('buildBoardDelta injects only untainted, in-scope, relevant posts with a safe delimiter', t => {
@@ -332,39 +136,7 @@ test('buildBoardDelta injects only untainted, in-scope, relevant posts with a sa
   assert.deepEqual(empty.messageSeqs, [])
 })
 
-test('board_read returns redacted in-scope posts, drops tainted rows, and caps the limit', t => {
-  const { store, runId } = makeRun(t, [originA, originB])
-  addSpecialist(store, runId, 'bola', [originA])
-  addSpecialist(store, runId, 'auth', [originA])
-
-  const visible = store.postBoardMessage(runId, {
-    authorHandle: 'auth', authorRole: 'specialist', kind: 'handoff',
-    body: `Token mint uses ${SECRET}`, mentions: ['bola'], refExchangeIds: ['ex_1'], sourceOrigins: [originA],
-  }, [{ value: SECRET, placeholder: '[board-secret]' }])
-  const outOfScope = store.postBoardMessage(runId, {
-    authorHandle: 'auth', authorRole: 'specialist', kind: 'note',
-    body: 'Tenant B data', mentions: ['bola'], sourceOrigins: [originB],
-  })
-  const tainted = store.postBoardMessage(runId, {
-    authorHandle: 'auth', authorRole: 'specialist', kind: 'note',
-    body: 'Revoked note', mentions: ['bola'], sourceOrigins: [originA],
-  })
-  store.client.prepare('UPDATE board_messages SET tainted = 1 WHERE id = ?').run(tainted.id)
-  approveOrigins(store, runId, [originA])
-
-  const tools = makeTools(store, runId, 'bola')
-  const read = tools.board_read({ limit: 500 })
-  assert.equal(read.ok, true)
-  if (!read.ok) return
-  assert.equal(read.messages.length, 1)
-  assert.equal(read.messages[0].seq, visible.seq)
-  assert.ok(!read.messages[0].body.includes(SECRET))
-  assert.ok(!read.messages.some(message => message.seq === outOfScope.seq))
-  assert.ok(!read.messages.some(message => message.seq === tainted.seq))
-  assert.equal(read.cursor, visible.seq)
-})
-
-test('no-ack and untrusted-delta guardrails are injected at turn start', () => {
+test('no-ack and untrusted-delta guardrail instructions carry the board safety contract', () => {
   const guardrails = boardGuardrailInstructions()
   assert.equal(boardNoAckInstruction.includes('Never post just to acknowledge receipt'), true)
   assert.match(guardrails, /Never post just to acknowledge receipt/)
@@ -374,13 +146,6 @@ test('no-ack and untrusted-delta guardrails are injected at turn start', () => {
   assert.match(guardrails, /refFactIds/)
   assert.match(guardrails, /board_read/)
 
-  const delta = '<board_delta since_seq="0" latest_seq="3" untrusted_target_derived="true">\n[#3][brief] @coordinator -> @bola: verify\n</board_delta>'
-  const instructions = injectBoardTurnInstructions('Base scenario instructions.', delta)
-  assert.ok(instructions.startsWith('Base scenario instructions.'))
-  assert.ok(instructions.includes(guardrails))
-  assert.ok(instructions.includes(delta))
-  assert.ok(instructions.indexOf(delta) > instructions.indexOf(guardrails), 'delta follows guardrails')
-  assert.equal(injectBoardTurnInstructions('Base only.'), 'Base only.\n\n' + guardrails)
 })
 
 test('sanitizeBoardDeltaBody neutralizes wrapper delimiters and control bytes', () => {

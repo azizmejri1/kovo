@@ -14,7 +14,6 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 
 import {
-  DETERMINISTIC_PROBE_CAP,
   ENGINE_PROBE_CAP,
   probeSelectionMetrics,
   selectProbeCandidates,
@@ -157,7 +156,7 @@ test('v6 malformed references keep the tolerant cap and report when it binds', t
   assert.equal(capped.length, 1, 'cap binding is logged once for the malformed spec')
 })
 
-test('v6 probe selection considers all 6,000 rows before the intentional 220/150 cap', t => {
+test('v6 probe selection considers all 6,000 rows before the intentional engine probe cap', t => {
   const { store, runId } = makeStore(t, 'probe-selection')
   const total = 6000
   store.transaction(() => {
@@ -209,16 +208,16 @@ test('v6 probe selection considers all 6,000 rows before the intentional 220/150
     storedRows: total + 1,
   })
 
-  const deterministic = selectProbeCandidates({
+  const noDelete = selectProbeCandidates({
     endpoints: rows,
     probePlan: null,
-    cap: DETERMINISTIC_PROBE_CAP,
+    cap: ENGINE_PROBE_CAP,
     approvedOrigins: new Set([ORIGIN]),
     excludeMethods: ['DELETE'],
   })
   const deleteRows = rows.filter(row => row.method === 'DELETE').length
-  assert.equal(deterministic.considered, total + 1 - deleteRows, 'DELETE exclusion is applied to the full surface')
-  assert.equal(deterministic.selected, DETERMINISTIC_PROBE_CAP)
+  assert.equal(noDelete.considered, total + 1 - deleteRows, 'DELETE exclusion is applied to the full surface')
+  assert.equal(noDelete.selected, ENGINE_PROBE_CAP)
 
   // A plan sample naming a route that ranks last must win: tail rows are now reachable.
   const plan = selectProbeCandidates({

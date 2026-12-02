@@ -31,14 +31,12 @@ import {
   probeCanaryClass,
   type ExecVerifyHost,
 } from '../src/server/verify/inline/exec-verify.ts'
-import { assertSafeParamName, isSafeParamName } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import type { ReplayVerificationResult } from '../src/server/verify/replay/replay-verifier.ts'
 import { canaries, findings } from '../src/server/storage/schema.ts'
 import { Store, type ReplaySpecRow } from '../src/server/store.ts'
 import { resolveDoodMountArg, type WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { normFStatus } from '../src/components/run/meta.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
-import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 /** Compile and load `extractReplayInfraFailure` + `ReplayFailureCallout` directly from `queue-read.tsx`. */
 function loadReplayCalloutModule(): {
@@ -788,23 +786,7 @@ test('H-39: readAgentProofScript refuses sensitive repo files, symlinks, and tra
   }
 })
 
-test('R2-C-2, warmPoolPolicy & H-11: assertSafeParamName blocks prototype segments, runner forwards warmPoolPolicy, and composite options derive from grant', () => {
-  for (const bad of [
-    '__proto__.allowLocalLab',
-    'user.__proto__.polluted',
-    'constructor.prototype.isAdmin',
-    'a[__proto__].x',
-    'prototype.allowedPorts',
-    'a.constructor.b',
-  ]) {
-    assert.equal(isSafeParamName(bad), false, `expected "${bad}" to be rejected`)
-    assert.throws(() => assertSafeParamName(bad), /prototype accessor/i)
-  }
-  for (const good of ['id', 'user.profile.email', 'filter.status', 'items[0].name']) {
-    assert.equal(isSafeParamName(good), true, `expected "${good}" to be allowed`)
-    assert.equal(assertSafeParamName(good), good)
-  }
-
+test('H-11: composite verify options derive attacker and forbidden-shortcut personas from the grant', () => {
   // H-11: derive attackerPersonas & forbiddenShortcutPersonas from grant.personas
   const personas = new Map([
     ['member_a', { id: 'p1', handle: 'member_a', roleLabel: 'member (tenant-a)', originAllowlist: [], authKind: 'bearer' as const, headerName: null, secret: '', canaryMarkers: [] }],
@@ -816,11 +798,6 @@ test('R2-C-2, warmPoolPolicy & H-11: assertSafeParamName blocks prototype segmen
   assert.ok(derived)
   assert.deepEqual(new Set(derived.attackerPersonas), new Set(['member_a', 'viewer_b']))
   assert.deepEqual(new Set(derived.forbiddenShortcutPersonas), new Set(['org_admin', 'owner_a']))
-
-  // Wiring verification in exec-worker-runner.ts: warmPoolPolicy forwarded to openSession + assertSafeParamName in probe_differential.
-  const runnerSrc = readFileSync(join(process.cwd(), resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(process.cwd()))), 'utf8')
-  assert.match(runnerSrc, /openSession\(\s*job\.assignment\.id,\s*job\.controller\.signal,\s*\{\s*warmPoolPolicy/)
-  assert.ok(runnerSrc.includes("assertSafeParamName(args.paramName, 'paramName')"))
 })
 
 // ============================================================================

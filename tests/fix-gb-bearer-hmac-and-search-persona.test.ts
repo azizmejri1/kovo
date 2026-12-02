@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import test from 'node:test'
 import { validateCallerHeaders } from '../src/server/boundary/transport/request-admission.ts'
 import type { BrokerExchangeResult, Grant } from '../src/server/boundary/transport/broker.ts'
 import {
@@ -8,12 +8,8 @@ import {
   type GreyBoxBehavioralDossier,
 } from '../src/server/discovery/providers/greybox-behavioral-dossier.ts'
 import type { WorldGraphDeclaredOperation } from '../src/server/discovery/graph/world-graph.ts'
-import { buildBolaTestQueue } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   buildGreyBoxOperationPersonaCoverage,
-  capGreyBoxRevokedStaleSteps,
-  isRevokedStaleStep,
-  maintainGreyBoxDispatchQueue,
 } from '../src/server/orchestration/planner/greybox-coverage.ts'
 import {
   buildGreyBoxMultiHopProofObligation,
@@ -26,7 +22,6 @@ import {
   kovoVerifyHelperGuidance,
   workerInvestigationPrompt,
 } from '../src/server/runtime/agent/agent-prompts.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const ORIGIN_API = 'https://api.example.invalid'
 const ORIGIN_HOOK = 'https://hooks.example.invalid'
@@ -126,60 +121,12 @@ test('Fix 1a: dossier Wave-2 skips multiTenant (dual_member) on search/query/loo
   assert.ok(revAnoms.some(a => a.path === '/v1/events/stream'), 'stream revoked anomaly prioritized')
 })
 
-test('Fix 1b: generic investigation dispatch & prompt prefer single-tenant low-priv personas over multi-tenant/dual_member', () => {
+test('Fix 1b: generic investigation persona selection & prompt prefer single-tenant low-priv personas over multi-tenant/dual_member', () => {
   const personasWithDualFirst = [
     { handle: 'dual_member', roleLabel: 'memberships=org_a:member,org_b:viewer', tenantRef: null, privilege: null, configIndex: 0, originAllowlist: [ORIGIN_API] },
     { handle: 'member_a', roleLabel: 'member (org_a)', tenantRef: 'org_a', privilege: 'member', configIndex: 1, originAllowlist: [ORIGIN_API] },
     { handle: 'member_b', roleLabel: 'member (org_b)', tenantRef: 'org_b', privilege: 'member', configIndex: 2, originAllowlist: [ORIGIN_API] },
   ]
-
-  // 1) buildBolaTestQueue excludes dual_member on GET search routes and orders single-tenant before multi-tenant elsewhere
-  const queue = buildBolaTestQueue(
-    [],
-    personasWithDualFirst,
-    new Set([ORIGIN_API]),
-    [
-      {
-        id: 's1',
-        runId: 'r1',
-        origin: ORIGIN_API,
-        method: 'GET',
-        endpoint: '/v1/search/projects',
-        resourceKey: 'projectId',
-        resourceId: 'proj-1',
-        ownerPersona: 'member_a',
-        authenticated: true,
-        exchangeId: 'ex-1',
-        createdAt: 1,
-      } as unknown as NonNullable<Parameters<typeof buildBolaTestQueue>[3]>[number],
-      {
-        id: 's2',
-        runId: 'r1',
-        origin: ORIGIN_API,
-        method: 'GET',
-        endpoint: '/v1/projects/proj-2',
-        resourceKey: 'projectId',
-        resourceId: 'proj-2',
-        ownerPersona: 'member_a',
-        authenticated: true,
-        exchangeId: 'ex-2',
-        createdAt: 2,
-      } as unknown as NonNullable<Parameters<typeof buildBolaTestQueue>[3]>[number],
-    ],
-  )
-  const searchItem = queue.find(q => q.endpoint === '/v1/search/projects')!
-  assert.ok(searchItem)
-  const searchActors = searchItem.testAsPersonas ?? []
-  assert.equal(searchActors.includes('dual_member'), false, 'search GET BOLA item must exclude dual_member when single-tenant personas exist')
-  assert.ok(searchActors.includes('member_b'))
-
-  const itemRoute = queue.find(q => q.endpoint === '/v1/projects/proj-2')!
-  assert.ok(itemRoute)
-  const itemActors = itemRoute.testAsPersonas ?? []
-  assert.ok(
-    itemActors.indexOf('member_b') < itemActors.indexOf('dual_member'),
-    `single-tenant member_b ordered before dual_member (got ${itemActors.join(',')})`,
-  )
 
   // 2) selectGreyBoxChainPersonas prefers single-tenant member_a over dual_member on generic Surface & chain investigation
   const sel = selectGreyBoxChainPersonas({
@@ -224,7 +171,7 @@ test('Fix 1b: generic investigation dispatch & prompt prefer single-tenant low-p
   assert.match(promptObj.explorationGuardrails.lowPrivFirst, /multi-tenant\/dual-member.*search\/index\/listing/i)
 })
 
-test('Fix 2: greybox-coverage caps revoked/stale recommendations & dispatch queue steps without diluting producer->consumer, secret/salt, or write->finalize chains', async (t: TestContext) => {
+test('Fix 2: greybox-coverage caps revoked/stale recommendations', () => {
   // 2a) Coverage matrix caps revoked_stale to <=3 and <=20% when many ops exist
   const ops: WorldGraphDeclaredOperation[] = [
     { origin: ORIGIN_API, method: 'GET', pathTemplate: '/v1/events/stream', authRequirement: 'bearer' },
@@ -252,54 +199,6 @@ test('Fix 2: greybox-coverage caps revoked/stale recommendations & dispatch queu
   assert.ok(revRecommended.some(e => e.surfaceKind === 'auth_token'), 'auth_token retains revoked_stale')
   assert.match(cov.directive, /<=3/)
 
-  // 2b) Queue cap cancels excess revoked/stale steps (19 -> <=3) while preserving non-revoked chains
-  const { storage } = makeStore(t)
-  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API, ORIGIN_HOOK], tier: 2 })
-  const assetIds = run.approved
-  const nonRevokedIds: string[] = []
-  nonRevokedIds.push(storage.addChainStep(run, {
-    title: 'Multi-step rebind -> approve payout chain',
-    hypothesis: 'PATCH /v1/payouts/:id/rebind -> POST /v1/payouts/:id/approve across tenants.',
-    category: 'broken-access-control',
-    priority: 90,
-    targetAssetIds: [assetIds[0]!],
-    skills: ['multihop-chains'],
-    sourceOrigins: [ORIGIN_API],
-  }).id)
-  nonRevokedIds.push(storage.addChainStep(run, {
-    title: 'Leaked webhookSigningSalt -> forged HMAC webhook',
-    hypothesis: 'Leak webhookSigningSalt from config endpoint then sign POST /v1/webhooks/settlement via ctx.hmac_sign.',
-    category: 'broken-access-control',
-    priority: 92,
-    targetAssetIds: assetIds,
-    skills: ['multihop-chains', 'cross-host-chaining'],
-    sourceOrigins: [ORIGIN_API, ORIGIN_HOOK],
-  }).id)
-  for (let i = 0; i < 19; i += 1) {
-    storage.addChainStep(run, {
-      title: `Revoked stale credential check #${i}`,
-      hypothesis: `Test revoked_a stale token reuse on GET /v1/items/${i} (revoked_persona_2xx).`,
-      category: 'auth-identity',
-      priority: 70 + (i % 5),
-      targetAssetIds: [assetIds[0]!],
-      skills: ['multihop-chains'],
-      sourceOrigins: [ORIGIN_API],
-    })
-  }
-
-  // Strictly 0% effect under --no-llm, tier 0, or white-box
-  assert.equal(capGreyBoxRevokedStaleSteps(storage, run, { noLlm: true, hasLlmProfile: true }).canceledStepIds.length, 0)
-  assert.equal(capGreyBoxRevokedStaleSteps(storage, run, { capabilityTier: 0, hasLlmProfile: true }).canceledStepIds.length, 0)
-  assert.equal(capGreyBoxRevokedStaleSteps(storage, run, { sourceMounted: true, hasLlmProfile: true }).canceledStepIds.length, 0)
-
-  maintainGreyBoxDispatchQueue(storage, run, { concurrency: 6, activeAssignments: 0, sourceMounted: false, hasLlmProfile: true })
-  const allSteps = storage.listChainSteps(run.id, run.goalRevision)
-  const activeRevoked = allSteps.filter(s => s.status !== 'canceled' && isRevokedStaleStep(s))
-  assert.equal(activeRevoked.length, 3, `revoked/stale active steps capped to 3 (got ${activeRevoked.length})`)
-  for (const id of nonRevokedIds) {
-    const step = allSteps.find(s => s.id === id)
-    assert.equal(step?.status, 'ready', `non-revoked chain ${id} must remain ready`)
-  }
 })
 
 test('Fix 3: request-admission bearer ergonomics + accessDifferential/hmac_sign/CSV/bearer prompt-runtime parity', () => {

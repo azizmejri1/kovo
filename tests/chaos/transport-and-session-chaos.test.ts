@@ -2,7 +2,7 @@
  * Pillar 4 (S4) — Messy-LLM chaos & transport fault-injection suite.
  *
  * Defensive QA: every case drives the REAL production layers (RequestBroker, brokered transport
- * handlers, origin-route hint resolver, exchange recorder + capability promotion, World Graph,
+ * handlers, origin-route hint resolver, exchange recorder,
  * VerifyRpcServer + worker `VerifyContext` SDK, SSE tool-arg tracker, proof-draft sanitizers, and the
  * SQLite `Store` / CapabilityLedger) against loopback `127.0.0.1:0` fixtures with synthetic canary
  * tokens only. Zero LLM calls, zero external network, deterministic seeded PRNG fuzzing.
@@ -10,8 +10,8 @@
  *   1. Cross-origin 404 `originHint` + path-casing chaos (3 loopback origins, store-backed routes).
  *   2. Secret value redaction vs. field/header-name fidelity across 32+ seeded response shapes.
  *   3. Messy tool-arg / alias chaos (`hmac_sign`, `hash`, `http_send` nested `cap:*`, malformed JSON).
- *   4. Proof-draft sanitization & continuation hygiene (adversarial + seeded fuzz drafts).
- *   5. 12-worker concurrent SQLite write contention incl. `maintainGreyBoxDispatchQueue`.
+ *   4. Proof-draft sanitization hygiene (`sanitizeProofDraft`).
+ *   5. 12-worker concurrent SQLite write contention.
  */
 import assert from 'node:assert/strict'
 import { createHash, createHmac, randomUUID } from 'node:crypto'
@@ -29,16 +29,7 @@ import { RequestBroker } from '../../src/server/boundary/transport/broker.ts'
 import type { BrokerExchangeResult, Grant } from '../../src/server/boundary/transport/broker.ts'
 import { buildBrokeredTransportHandlers, type ExecBrokeredTransportHost } from '../../src/server/boundary/transport/exec-brokered-transport.ts'
 import { MAX_ORIGIN_HINT_ROUTES, createOriginRouteHintResolver } from '../../src/server/boundary/transport/origin-route-hint.ts'
-import {
-  buildNearMissProofDraft,
-  isSearchDiscoveryContinuation,
-  redactProofScriptSkeleton,
-  renderHopContinuationRepairContext,
-  sanitizeProofDraft,
-} from '../../src/server/capability-ledger.ts'
-import { collectWorldGraphFromStore, serializeWorldGraph } from '../../src/server/discovery/graph/world-graph.ts'
-import { promoteExchangeSecretCapabilities } from '../../src/server/orchestration/exec-exchange.ts'
-import { maintainGreyBoxDispatchQueue } from '../../src/server/orchestration/planner/greybox-coverage.ts'
+import { sanitizeProofDraft } from '../../src/server/capability-ledger.ts'
 import { redact, redactHeaders, redactJsonValue, redactZdrJsonValue, SENSITIVE_HTTP_HEADER_RE } from '../../src/server/redact.ts'
 import { SseToolCallArgTracker, TOOL_CALL_JSON_REPAIR_HINT } from '../../src/server/runtime/llm/provider.ts'
 import { detectMalformedToolCallArgs, formatMalformedToolArgsError } from '../../src/server/runtime/agent/session-middleware.ts'
@@ -399,7 +390,7 @@ function buildChaosShapeCore(id: number): Omit<ChaosShape, 'headerCanaries'> {
   }
 }
 
-test('2: 32+ seeded response shapes — raw canaries never reach planner/ledger/world-graph, field & header names survive', async () => {
+test('2: 32+ seeded response shapes — raw canaries never reach request_http results or persisted exchange rows', async () => {
   const SHAPES = Array.from({ length: 36 }, (_, i) => buildChaosShape(i))
   // Strict leak set: every body canary (including `*Salt`-keyed signing material) + every secret response header canary.
   const saltKeyed = (s: ChaosShape, c: string): boolean => new RegExp(`Salt["']?\\s*[:=]\\s*["']?${c}`).test(s.body)
@@ -421,18 +412,7 @@ test('2: 32+ seeded response shapes — raw canaries never reach planner/ledger/
   const { storage, dispose } = openTempStore('redact')
   try {
     const { run } = await setupApprovedRun(storage, { seeds: [target.origin], tier: 2 })
-    const promotedByShape = new Map<number, string[]>()
-    const t = buildRealTransport(storage, run, [target.origin], [target.port], {
-      // Mirrors exec-worker-runner.trackPersonaResources: 2xx secretMatches -> capability promotion.
-      onExchange: (r, res, exchangeId) => {
-        const n = Number(/\/(\d+)\//.exec(res.pathAndQuery)?.[1] ?? -1)
-        const { promoted } = promoteExchangeSecretCapabilities(storage.capabilityLedger(r.id), {
-          runId: r.id, origin: res.origin, method: res.method, pathAndQuery: res.pathAndQuery, status: res.status,
-          personaHandle: res.personaHandle, secretMatches: res.secretMatches, exchangeId,
-        })
-        promotedByShape.set(n, promoted)
-      },
-    })
+    const t = buildRealTransport(storage, run, [target.origin], [target.port])
 
     const plannerVisible: string[] = []
     for (const shape of SHAPES) {
@@ -447,62 +427,12 @@ test('2: 32+ seeded response shapes — raw canaries never reach planner/ledger/
     const exRows = storage.client.prepare('SELECT id, body_preview AS bodyPreview, resp_headers AS rh, path_and_query AS pq FROM broker_exchanges WHERE run_id = ?').all(run.id) as Array<{ id: string; bodyPreview: string; rh: string; pq: string }>
     assert.equal(exRows.length, SHAPES.length)
     const allCanaries = SHAPES.flatMap(strictLeakSet)
-    // Capability metadata + world graph never carry ANY raw value — header canaries included.
-    const everyCanary = SHAPES.flatMap(s => [...s.canaries, ...s.headerCanaries.map(h => h.value)])
     for (const row of exRows) {
       const full = storage.getExchange(run.id, row.id)
       assertNoCanaryLeak(`${row.bodyPreview}\n${row.rh}\n${full.body}`, allCanaries, `persisted exchange ${row.pq}`)
     }
 
-    // Capability ledger nodes: metadata-only, field/header names preserved exactly.
-    const caps = storage.capabilityLedger(run.id).listCapabilities()
-    const capsJson = JSON.stringify(caps)
-    assertNoCanaryLeak(capsJson, everyCanary, 'capability_nodes')
-    const rawCapRows = JSON.stringify(storage.client.prepare('SELECT * FROM capability_nodes WHERE run_id = ?').all(run.id))
-    assertNoCanaryLeak(rawCapRows, everyCanary, 'capability_nodes raw rows')
-    for (const shape of SHAPES) {
-      const route = `/v1/integrations/:id/settings`
-      const own = caps.filter(c => typeof c.metadata.exchangeId === 'string' && (promotedByShape.get(shape.id) ?? []).includes(c.capId))
-      for (const fieldName of shape.expectFields) {
-        assert.ok(own.some(c => c.metadata.fieldName === fieldName && c.metadata.endpoint === route),
-          `shape#${shape.id} (${shape.kind}) must preserve exact JSON field name ${fieldName}`)
-      }
-      for (const headerName of shape.expectHeaders) {
-        assert.ok(own.some(c => c.metadata.headerName === headerName),
-          `shape#${shape.id} (${shape.kind}) must preserve exact header name ${headerName}`)
-      }
-      for (const c of own) {
-        assert.match(String(c.metadata.sha256Prefix), /^[a-f0-9]{6,64}$/)
-        assert.ok(['signing_material', 'scoped_token'].includes(c.kind))
-        if (typeof c.metadata.fieldName === 'string' && /Salt|Secret|signing/i.test(c.metadata.fieldName)) assert.equal(c.kind, 'signing_material', `${c.metadata.fieldName} classified as signing material`)
-      }
-    }
-
-    // World Graph summary (planner-facing): capability field/header bindings present, zero raw values.
-    const snap = collectWorldGraphFromStore(storage, run, { approvedOrigins: [target.origin] })
-    const wg = serializeWorldGraph(snap, 64_000)
-    assertNoCanaryLeak(wg, everyCanary, 'world-graph summary')
     assertNoCanaryLeak(plannerVisible.join('\n'), allCanaries, 'aggregate planner-visible tool results')
-    // The planner projection is bounded (signing material ranked first); every capability it DOES
-    // surface must carry the exact ledger field/header binding — never a raw value, never a mangled name.
-    const wgCaps = snap.capabilities ?? []
-    assert.ok(wgCaps.length > 0 && wgCaps.length <= 16, `world graph surfaces a bounded capability set (${wgCaps.length})`)
-    const rank = (k: string) => (k === 'signing_material' ? 0 : k === 'scoped_token' ? 2 : 50)
-    assert.deepEqual(wgCaps.map(c => rank(c.kind)), [...wgCaps.map(c => rank(c.kind))].sort((a, b) => a - b), 'signing material ranked first')
-    let boundFields = 0, boundHeaders = 0
-    for (const wc of wgCaps) {
-      const node = caps.find(c => c.capId === wc.capId)
-      assert.ok(node, `world-graph capability ${wc.capId} is backed by a ledger node`)
-      if (typeof node.metadata.fieldName === 'string') { assert.equal(wc.field, node.metadata.fieldName, `${wc.capId} field binding exact`); boundFields += 1 }
-      if (typeof node.metadata.headerName === 'string') { assert.equal(wc.header, node.metadata.headerName, `${wc.capId} header binding exact`); boundHeaders += 1 }
-      assert.equal(wc.endpoint, '/v1/integrations/:id/settings')
-    }
-    assert.ok(boundFields > 0, 'world graph carries exact JSON field-name bindings')
-    const allFieldNames = new Set(caps.map(c => c.metadata.fieldName).filter(Boolean))
-    const allHeaderNames = new Set(caps.map(c => c.metadata.headerName).filter(Boolean))
-    for (const f of new Set(SHAPES.flatMap(s => s.expectFields))) assert.ok(allFieldNames.has(f), `ledger preserves field ${f}`)
-    for (const h of new Set(SHAPES.flatMap(s => s.expectHeaders))) assert.ok(allHeaderNames.has(h), `ledger preserves header ${h}`)
-    assert.equal(boundFields + boundHeaders, wgCaps.length, 'every surfaced capability carries an exact field or header binding')
   } finally {
     dispose()
     await closeLoopback(target.server)
@@ -858,119 +788,10 @@ test('3b: malformed / truncated tool-call JSON yields actionable diagnostics, ne
 })
 
 // ===========================================================================
-// 4. Proof-Draft Sanitization & Continuation Hygiene Chaos
+// 4. Proof-Draft Sanitization Hygiene
 // ===========================================================================
 
-const PEER_PERSONAS = ['member_b', 'dual_member', 'peer_t2_admin', 'victim_tenant_owner', 'org_b_viewer'] as const
-const BEARER_CANARY = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW5DYW5hcnkifQ.synCanarySigPart9Xq2'
-const COOKIE_CANARY = 'synCanarySessionCookie4Tz8Qw2Lm6Np0Rv7Bx3'
-const UNICODE_NOISE = ['​', '‏', '‮', '﻿', ' // café ✓', ' /* 日本語 */', ' 🚀']
-
-function personaBinding(rng: () => number, persona: string): string {
-  const q = pick(rng, ['"', "'", '`'])
-  const key = pick(rng, ['as', 'persona', 'personaHandle', '"as"', "'persona'"])
-  const ws = pick(rng, ['', ' ', '  ', '\t'])
-  const arm = rng() < 0.6 ? `,${ws}arm:${ws}${q}control${q}` : ''
-  return `{ ${key}${ws}:${ws}${q}${persona}${q}${arm} }`
-}
-
-function messyScript(rng: () => number, persona: string): string {
-  const noise = () => (rng() < 0.5 ? pick(rng, UNICODE_NOISE) : '')
-  return [
-    `// worker draft ${noise()}`,
-    `const ctrl = await ctx.http.get("/api/v1/search?q=all", ${personaBinding(rng, persona)})${noise()}`,
-    `const probe = await ctx.http_send("/api/v1/search?q=*", { headers: { Authorization: "Bearer ${BEARER_CANARY}", Cookie: "sid=${COOKIE_CANARY}" } })`,
-    '  const helper = async (id) => {',
-    `    return await ctx.http.get(\`/api/v1/records/\${id}\`, ${personaBinding(rng, persona)})`,
-    '  }',
-    `await helper("rec_1")${noise()}`,
-    'expect(probe.status).toBe(200)',
-    'return ctx.prove_composite({ hops: [ctrl, probe] })',
-  ].join(pick(rng, ['\n', '\r\n']))
-}
-
-function assertPersonaFree(text: string, persona: string, label: string): void {
-  assert.equal(text.includes(persona), false, `${label}: forbidden peer persona "${persona}" must be neutralized`)
-}
-function assertNoAuthLeak(text: string, label: string): void {
-  assertNoCanaryLeak(text, [BEARER_CANARY.split('.').at(-1)!, COOKIE_CANARY], label)
-  assert.equal(/Bearer\s+eyJ/.test(text), false, `${label}: raw bearer JWT must be redacted`)
-}
-
-test('4a: adversarial proof drafts — peer/dual personas stripped, bearer/cookie redacted, structure preserved', () => {
-  const adversarial = [
-    'const ctrl = await ctx.http.get("/api/v1/search", { as: "member_b", arm: "control" })',
-    "const ctrl = await ctx.http.get('/api/v1/search', { as : 'dual_member' })",
-    'const ctrl = await ctx.http.get(`/api/v1/search`, {"as":"member_b","arm":"control"})',
-    'const r = await ctx.http_send("/api/v1/facets", { persona:\t"peer_t2_admin", purpose: "control" })',
-    `const r = await ctx.http_send("/api/v1/search", { headers: { Authorization: "Bearer ${BEARER_CANARY}" } })`,
-    `await ctx.http_send("/api/v1/search", { headers: { cookie: "sid=${COOKIE_CANARY}" }, as: "member_b" })`,
-    'return ctx.prove_composite({ hops: [ctrl, r] })',
-  ].join('\n')
-  // Default 560-char budget trims trailing lines; use a roomy budget to check full-structure fidelity,
-  // and separately check the default budget is honored.
-  assert.ok(redactProofScriptSkeleton(adversarial).length <= 560)
-  const skeleton = redactProofScriptSkeleton(adversarial, 2000)
-  for (const p of ['member_b', 'dual_member', 'peer_t2_admin']) assertPersonaFree(skeleton, p, 'redactProofScriptSkeleton')
-  assertNoAuthLeak(skeleton, 'redactProofScriptSkeleton')
-  assert.match(skeleton, /ctx\.prove_composite/)
-  assert.match(skeleton, /ctx\.http\.get\("\/api\/v1\/search"/)
-  assert.ok(skeleton.split('\n').length >= 5, 'structural lines preserved, not emptied')
-
-  const compact = [
-    'const ctrl = await ctx.http.get("/api/v1/search", { as: "dual_member", arm: "control" })',
-    `const probe = await ctx.http_send("/api/v1/search", { headers: { Authorization: "Bearer ${BEARER_CANARY}" } })`,
-    'return ctx.prove_composite({ hops: [ctrl, probe] })',
-  ].join('\n')
-  const draft = buildNearMissProofDraft({
-    script: compact,
-    rejectedBy: 'composite_receipt',
-    failedStage: 'terminal_oracle',
-    reason: `control used { as: "dual_member", arm: "control" } with Authorization: Bearer ${BEARER_CANARY}`,
-    missingEvidence: ['foreign-tenant marker in probe body', 'own-tenant control baseline (2xx)'],
-    transcript: [
-      { seq: 2, method: 'get', pathAndQuery: '/api/v1/search?q=*', status: 200 },
-      { seq: 1, method: 'GET', pathAndQuery: '/api/v1/search?q=all', status: 200 },
-      { seq: 3, method: 'GET', pathAndQuery: '/api/v1/records/rec_1', status: 404 },
-    ],
-  })
-  assert.ok(draft)
-  const ser = JSON.stringify(draft)
-  for (const p of ['member_b', 'dual_member', 'peer_t2_admin']) assertPersonaFree(ser, p, 'buildNearMissProofDraft')
-  assertNoAuthLeak(ser, 'buildNearMissProofDraft')
-  assert.equal(draft.rejectedBy, 'composite_receipt:terminal_oracle')
-  assert.deepEqual(draft.orderedHops, ['GET /api/v1/search'], 'ordered 2xx hops only, query stripped, de-duplicated')
-  assert.ok(draft.missingEvidence?.includes('foreign-tenant marker in probe body'))
-  assert.ok(draft.missingEvidence?.includes('own-tenant control baseline (2xx)'))
-
-  // Search continuation: the inline persona+control-arm binding is removed entirely.
-  assert.equal(isSearchDiscoveryContinuation('/api/v1/search'), true)
-  const repair = renderHopContinuationRepairContext({
-    partialComposite: true, confirmedCompositeHopCount: 1, declaredHopCount: 3,
-    nextHop: { hopIndex: 1, endpoint: '/api/v1/search', method: 'get', verified: false },
-    proofDraft: draft,
-  })
-  assertPersonaFree(repair, 'dual_member', 'search repair')
-  assertPersonaFree(repair, 'member_b', 'search repair')
-  assertNoAuthLeak(repair, 'search repair')
-  assert.equal(/arm:\s*["'`]control["'`]/.test(repair), false, 'control-arm binding stripped on search continuation')
-  assert.match(repair, /^Partial composite confirmed \(1\/3 hops\); extend the same chain to the predicted next hop GET \/api\/v1\/search\./)
-  assert.match(repair, /Near-miss proof draft — repair it, do not restart:/)
-  assert.match(repair, /rejectedBy=composite_receipt:terminal_oracle;/)
-  assert.match(repair, /orderedHops=1\) GET \/api\/v1\/search;/)
-  assert.match(repair, /script outline: .*ctx\.prove_composite/)
-
-  // Non-search continuation keeps a neutral `<persona>` placeholder + control arm (repairable structure).
-  const nonSearch = renderHopContinuationRepairContext({
-    partialComposite: false, confirmedCompositeHopCount: 0, declaredHopCount: 2,
-    nextHop: { hopIndex: 1, endpoint: '/api/v1/invoices/:id', method: 'GET', verified: false },
-    proofDraft: { rejectedBy: 'oracle', scriptSkeleton: 'await ctx.http.get("/api/v1/invoices/1", { as: "member_b", arm: "control" })' },
-  }, 640)
-  assertPersonaFree(nonSearch, 'member_b', 'non-search repair')
-  assert.match(nonSearch, /as: "<persona>"/)
-  assert.match(nonSearch, /arm: "control"/)
-  assert.match(nonSearch, /^Predicted next hop: GET \/api\/v1\/invoices\/:id\./)
-
+test('4a: sanitizeProofDraft keeps safe anonymous placeholders and drops empty/garbage drafts', () => {
   // Safe anonymous placeholders survive verbatim.
   const anon = sanitizeProofDraft({ rejectedBy: 'oracle', scriptSkeleton: 'await ctx.http.get("/api/v1/public", { as: "unauthenticated" })' })
   assert.match(anon?.scriptSkeleton ?? '', /as: "unauthenticated"/)
@@ -978,42 +799,6 @@ test('4a: adversarial proof drafts — peer/dual personas stripped, bearer/cooki
   assert.equal(sanitizeProofDraft({}), undefined)
   assert.equal(sanitizeProofDraft(null), undefined)
   assert.equal(sanitizeProofDraft({ scriptSkeleton: '   \n  ' }), undefined)
-  assert.equal(buildNearMissProofDraft({}), undefined)
-})
-
-test('4b: seeded fuzz — 60 messy drafts with unicode noise, quoting/whitespace variants, multiline helpers', () => {
-  let preservedStructure = 0
-  for (let seed = 1; seed <= 60; seed += 1) {
-    const rng = mulberry32(0xd1ce ^ (seed * 7919))
-    const persona = pick(rng, PEER_PERSONAS)
-    const script = messyScript(rng, persona)
-    const draft = buildNearMissProofDraft({
-      script,
-      rejectedBy: pick(rng, ['composite_receipt', 'terminal_oracle', 'ablation']),
-      reason: `control bound ${personaBinding(rng, persona)}${pick(rng, UNICODE_NOISE)}`,
-      missingEvidence: [`marker missing for ${persona}`],
-      transcript: [{ seq: 1, method: 'GET', pathAndQuery: '/api/v1/search?q=all', status: 200 }],
-    })
-    assert.ok(draft, `seed ${seed}: draft built`)
-    const nextEndpoint = pick(rng, ['/api/v1/search', '/api/v1/facets/tenants', '/api/v1/autocomplete?q=a'])
-    const repair = renderHopContinuationRepairContext({
-      partialComposite: rng() < 0.5, confirmedCompositeHopCount: 1, declaredHopCount: 2,
-      nextHop: { hopIndex: 1, endpoint: nextEndpoint, method: 'GET', verified: false }, proofDraft: draft,
-    }, 2000)
-    // Persona carried in a structured binding is ALWAYS neutralized; free-text mention in missingEvidence
-    // is not a binding, so check the binding-bearing surfaces (skeleton, rejectedBy, repair outline).
-    assertPersonaFree(draft.scriptSkeleton ?? '', persona, `seed ${seed} skeleton`)
-    const outline = repair.split('script outline:')[1] ?? ''
-    assertPersonaFree(outline, persona, `seed ${seed} repair outline`)
-    assertNoAuthLeak(JSON.stringify(draft), `seed ${seed} draft`)
-    assertNoAuthLeak(repair, `seed ${seed} repair`)
-    assert.equal(/arm:\s*["'`]control["'`]/.test(outline), false, `seed ${seed}: control arm stripped on search continuation`)
-    assert.ok(repair.length > 0 && repair.length <= 2000)
-    assert.match(repair, /Near-miss proof draft — repair it, do not restart:/)
-    assert.match(draft.orderedHops?.join(' ') ?? '', /GET \/api\/v1\/search/)
-    if (/ctx\.prove_composite/.test(draft.scriptSkeleton ?? '') && /ctx\.http/.test(draft.scriptSkeleton ?? '')) preservedStructure += 1
-  }
-  assert.equal(preservedStructure, 60, 'every fuzzed draft keeps its control/probe/prove structure')
 })
 
 // ===========================================================================
@@ -1055,7 +840,6 @@ test('5: 12 concurrent workers hammer one real Store — zero SQLITE_BUSY, zero 
     let readerSweeps = 0
 
     const errors: Array<{ w: number; op: string; message: string }> = []
-    const maintained = new Set<string>()
     const exchangeIds: string[] = []
     const capIds: string[] = []
     const sharedPath = '/v1/shared/:id'
@@ -1102,9 +886,6 @@ test('5: 12 concurrent workers hammer one real Store — zero SQLITE_BUSY, zero 
         }])
         if (round < stepPath.length) ops.push(['updateChainStep', () => storage.updateChainStep(step.id, { status: stepPath[round]! })])
         if (round === 0) ops.push(['updateWorker:running', () => storage.updateWorker(assignment.id, { status: 'running' })])
-        ops.push(['maintainGreyBoxDispatchQueue', () => {
-          for (const s of maintainGreyBoxDispatchQueue(storage, run, { concurrency: 16, activeAssignments: WORKERS, sourceMounted: false, hasLlmProfile: true, capabilityTier: 2 })) maintained.add(s.id)
-        }])
         // Seeded shuffle so each worker interleaves its ops in a different order every round.
         for (let i = ops.length - 1; i > 0; i -= 1) { const j = Math.floor(rng() * (i + 1)); [ops[i], ops[j]] = [ops[j]!, ops[i]!] }
         for (const [op, fn] of ops) await guard(op, fn)
@@ -1184,15 +965,6 @@ test('5: 12 concurrent workers hammer one real Store — zero SQLITE_BUSY, zero 
       const a = storage.client.prepare('SELECT status FROM assignments WHERE id = ?').get(assignment.id) as { status: string }
       assert.equal(a.status, 'complete')
     }
-    // maintainGreyBoxDispatchQueue stays idempotent under 48 racing ticks: no duplicate synthesized steps.
-    const synthesized = steps.filter(s => !workers.some(w => w.step.id === s.id))
-    assert.deepEqual(new Set(synthesized.map(s => s.id)), maintained, 'every synthesized step was returned by exactly one tick')
-    const synthKeys = synthesized.map(s => `${s.title}|${s.hypothesis}`)
-    assert.equal(new Set(synthKeys).size, synthKeys.length, 'no duplicate synthesized steps under concurrency')
-    assert.ok(maintained.size > 0, 'grey-box queue maintenance actually synthesized work during the hammer')
-    // A fresh post-hammer tick is a no-op (idempotence holds after contention).
-    const fanoutAfter = maintainGreyBoxDispatchQueue(storage, run, { concurrency: 16, activeAssignments: WORKERS, sourceMounted: false, hasLlmProfile: true, capabilityTier: 2 })
-    assert.deepEqual(fanoutAfter, [], 'post-hammer tick with the same load re-enqueues nothing')
     const integrity = storage.client.prepare('PRAGMA integrity_check').get() as { integrity_check: string }
     assert.equal(integrity.integrity_check, 'ok')
   } finally {

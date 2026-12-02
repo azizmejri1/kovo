@@ -6,13 +6,11 @@
  * `--no-llm` / `capabilityTier === 0` / white-box (`sourceMounted === true`).
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
-import { extractDeclaredOperations, type WorldGraphDeclaredOperation } from '../../discovery/graph/world-graph.ts'
+import { type WorldGraphDeclaredOperation } from '../../discovery/graph/world-graph.ts'
 import { declaredOperationResourcePrefix } from '../../discovery/graph/world-graph-openapi.ts'
-import type { LlmPlannerStepProposal } from '../../llm-planner.ts'
 import { classifyPersonaMetadata } from '../../persona-privilege.ts'
 import { listMountedRepos, projectReposDir } from '../../remediation/github-repo-sync.ts'
-import { privateModelProfiles } from '../../runtime/llm/model-settings.ts'
-import type { ChainStep, Run, Store } from '../../store.ts'
+import type { Run, Store } from '../../store.ts'
 
 export interface StructuredChainHopInput { hop?: number; origin?: string; method?: string; endpoint: string; role?: string }
 export interface StructuredMultiHopStepFields { stepKind?: 'single_surface' | 'multi_hop_chain'; chainHops?: readonly StructuredChainHopInput[]; terminalVulnClass?: string }

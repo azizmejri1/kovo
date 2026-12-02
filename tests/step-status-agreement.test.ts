@@ -8,11 +8,8 @@
  *    `dispatchableReadySteps` agree 100%, with zero `pending` steps stranded on terminal
  *    non-satisfying dependencies.
  * 3. Transitive multi-hop propagation agreement (`A -> B -> C`) for every blocking status.
- * 4. Retry creation (`maybeRequeueRetryableStep`) re-points pending dependents to the retry step
- *    inside the 1-retry cap & `RunSafetyBudgets`, promotes them on retry completion, and blocks
- *    them cleanly once retry is exhausted.
- * 5. O3 planner deferral gate (`shouldInvokeLlmPlanner` + `dispatchableReadySteps`) never counts
- *    stranded pending steps with terminal non-satisfying parents as dispatchable.
+ * 5. `dispatchableReadySteps` never counts stranded pending steps with terminal
+ *    non-satisfying parents as dispatchable.
  * 6. `RunActor` reconciler (`reconcileSettledApprovalWorkers`) and `run-snapshot.ts`
  *    (`countDrySteps`) derive typed terminal outcomes from `STEP_STATUS`.
  */
@@ -44,12 +41,9 @@ import {
   RETRYABLE_CHAIN_STEP_STATUSES,
   TERMINAL_CHAIN_STEP_STATUSES,
   dispatchableReadySteps,
-  isRetryableChainStepStatus,
   isTerminalChainStepStatus,
   permanentlyBlockedStepIds,
-  shouldInvokeLlmPlanner,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { Execution } from '../src/server/execution.ts'
 import { captureRunSnapshot } from '../src/server/run-snapshot.ts'
 import * as schema from '../src/server/storage/schema.ts'
@@ -91,7 +85,6 @@ function stubBackend(): WorkerBackend {
 
 function internals(engine: Execution) {
   return engine as unknown as {
-    reconPlanner: ExecReconPlanner
     tier3Approvals: {
       reconcileSettledApprovalWorkers: (run: ReturnType<Execution['storage']['run']>) => void
     }
@@ -174,7 +167,6 @@ test('R2-07.1: STEP_STATUS is browser-safe, exhaustive, and matches schema/exec-
     assert.equal(stepKillsDependents(s), meta.killsDependents)
     assert.equal(isLostWorkStepStatus(s), meta.lostWork)
     assert.equal(isTerminalChainStepStatus(s), meta.terminal)
-    assert.equal(isRetryableChainStepStatus(s), meta.retryable)
     assert.equal(TERMINAL_CHAIN_STEP_STATUSES.has(s), meta.terminal)
     assert.equal(RETRYABLE_CHAIN_STEP_STATUSES.has(s), meta.retryable)
     assert.equal(chainStepContinuableStatuses.includes(s as never), meta.continuable)
@@ -354,161 +346,10 @@ test('R2-07.3: transitive chains A -> B -> C agree between permanentlyBlockedSte
 })
 
 // ============================================================================
-// 4. Retry creation re-points pending dependents & blocks on retry exhaustion
+// 5. dispatchableReadySteps ignores stranded steps on terminal non-satisfying deps
 // ============================================================================
 
-test('R2-07.4: maybeRequeueRetryableStep re-points pending dependents to the retry step and blocks them if retry exhausts', async t => {
-  const { storage } = makeStore(t, 'kovo-r2-07-retry-repoint-')
-
-  // Path A: Retry succeeds -> re-pointed dependent promotes to `ready`
-  {
-    const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-    const asset = run.candidates.find(c => run.approved.includes(c.id))!
-    const engine = new Execution(storage, { backend: stubBackend(), maxDurationMs: 600_000 })
-    t.after(() => engine.stop())
-    const { reconPlanner } = internals(engine)
-    storage.updateRun(runId, { phase: 'investigation', status: 'running', dynamicStepBudget: 12 })
-
-    const parent = storage.addChainStep(run, {
-      title: 'Parent check on GET /api/v1/orders/:id',
-      hypothesis: 'Verify access control on GET /api/v1/orders/:id',
-      category: 'broken-access-control',
-      targetAssetIds: [asset.id],
-      sourceOrigins: [ORIGIN],
-    })
-    const dependent = storage.addChainStep(run, {
-      title: 'Follow-up check on POST /api/v1/orders/:id/export',
-      hypothesis: 'Depends on parent verification',
-      category: 'broken-access-control',
-      targetAssetIds: [asset.id],
-      dependsOnStepIds: [parent.id],
-      sourceOrigins: [ORIGIN],
-    })
-    const grandchild = storage.addChainStep(run, {
-      title: 'Final check on GET /api/v1/orders/:id/download',
-      hypothesis: 'Depends on follow-up check',
-      category: 'broken-access-control',
-      targetAssetIds: [asset.id],
-      dependsOnStepIds: [dependent.id],
-      sourceOrigins: [ORIGIN],
-    })
-    reconPlanner.registerStepTargets(runId, parent.id, [
-      { origin: ORIGIN, method: 'GET', route: '/api/v1/orders/:id', vulnClass: 'broken-access-control' },
-    ])
-    const w1 = storage.makeWorker(run, 'investigation', asset, parent.title, parent.hypothesis, { stepId: parent.id, sourceOrigins: [ORIGIN] })
-    storage.updateChainStep(parent.id, { status: 'turn_capped', assignedWorkerId: w1.id })
-
-    const res = reconPlanner.maybeRequeueRetryableStep({
-      run: storage.run(runId),
-      step: { ...parent, status: 'turn_capped', assignedWorkerId: w1.id },
-      assignment: w1,
-      terminalStatus: 'turn_capped',
-      targetOrigins: [ORIGIN],
-    })
-    assert.equal(res.requeued, true)
-    assert.ok(res.retryStep)
-    assert.equal(res.retryStep.status, 'ready')
-    assert.deepEqual(res.retryStep.dependsOnStepIds, [parent.id], 'retry step retains lineage link to original parent')
-    assert.deepEqual(res.repointedDependentIds, [dependent.id])
-
-    const afterRequeue = storage.listChainSteps(runId, run.goalRevision)
-    const depAfter = afterRequeue.find(s => s.id === dependent.id)!
-    assert.deepEqual(depAfter.dependsOnStepIds, [res.retryStep.id], 'pending dependent must be re-pointed to retry step')
-
-    // Refresh while retry is ready -> dependent & grandchild wait cleanly in pending (not tainted/blocked)
-    storage.refreshReadyChainSteps(runId, run.goalRevision)
-    const duringRetry = storage.listChainSteps(runId, run.goalRevision)
-    assert.equal(duringRetry.find(s => s.id === res.retryStep!.id)?.status, 'ready')
-    assert.equal(duringRetry.find(s => s.id === dependent.id)?.status, 'pending')
-    assert.equal(duringRetry.find(s => s.id === grandchild.id)?.status, 'pending')
-    assert.deepEqual(permanentlyBlockedStepIds(duringRetry), [])
-
-    // Retry completes -> dependent promotes to ready!
-    storage.updateChainStep(res.retryStep.id, { status: 'complete' })
-    storage.refreshReadyChainSteps(runId, run.goalRevision)
-    const afterComplete = storage.listChainSteps(runId, run.goalRevision)
-    assert.equal(afterComplete.find(s => s.id === dependent.id)?.status, 'ready')
-    assert.equal(afterComplete.find(s => s.id === grandchild.id)?.status, 'pending')
-  }
-
-  // Path B: Retry ALSO hits turn_capped (retry cap exhausted) -> dependents become blocked/tainted (lostWork)
-  {
-    const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-    const asset = run.candidates.find(c => run.approved.includes(c.id))!
-    const engine = new Execution(storage, { backend: stubBackend(), maxDurationMs: 600_000 })
-    t.after(() => engine.stop())
-    const { reconPlanner } = internals(engine)
-    storage.updateRun(runId, { phase: 'investigation', status: 'running', dynamicStepBudget: 12 })
-
-    const parent = storage.addChainStep(run, {
-      title: 'Parent check on GET /api/v1/tickets/:id',
-      hypothesis: 'Verify access control on GET /api/v1/tickets/:id',
-      category: 'broken-access-control',
-      targetAssetIds: [asset.id],
-      sourceOrigins: [ORIGIN],
-    })
-    const dependent = storage.addChainStep(run, {
-      title: 'Follow-up ticket check',
-      hypothesis: 'Depends on parent ticket check',
-      category: 'broken-access-control',
-      targetAssetIds: [asset.id],
-      dependsOnStepIds: [parent.id],
-      sourceOrigins: [ORIGIN],
-    })
-    const grandchild = storage.addChainStep(run, {
-      title: 'Grandchild ticket check',
-      hypothesis: 'Depends on follow-up ticket check',
-      category: 'broken-access-control',
-      targetAssetIds: [asset.id],
-      dependsOnStepIds: [dependent.id],
-      sourceOrigins: [ORIGIN],
-    })
-    const w1 = storage.makeWorker(run, 'investigation', asset, parent.title, parent.hypothesis, { stepId: parent.id, sourceOrigins: [ORIGIN] })
-    storage.updateChainStep(parent.id, { status: 'nudged_out', assignedWorkerId: w1.id })
-
-    const retry1 = reconPlanner.maybeRequeueRetryableStep({
-      run: storage.run(runId),
-      step: { ...parent, status: 'nudged_out', assignedWorkerId: w1.id },
-      assignment: w1,
-      terminalStatus: 'nudged_out',
-      targetOrigins: [ORIGIN],
-    })
-    assert.equal(retry1.requeued, true)
-    const retryStep = retry1.retryStep!
-
-    // Retry itself ends turn_capped; second retry is refused by the 1-retry cap.
-    storage.updateChainStep(retryStep.id, { status: 'turn_capped', assignedWorkerId: w1.id })
-    const retry2 = reconPlanner.maybeRequeueRetryableStep({
-      run: storage.run(runId),
-      step: { ...retryStep, status: 'turn_capped', assignedWorkerId: w1.id },
-      assignment: w1,
-      terminalStatus: 'turn_capped',
-      targetOrigins: [ORIGIN],
-    })
-    assert.equal(retry2.requeued, false)
-    assert.equal(retry2.reason, 'already_retry_step')
-
-    const beforeRefresh = storage.listChainSteps(runId, run.goalRevision)
-    assert.deepEqual(
-      permanentlyBlockedStepIds(beforeRefresh).sort(),
-      [dependent.id, grandchild.id].sort(),
-      'once retry is exhausted, dispatch must flag both dependent and grandchild as permanently blocked',
-    )
-    assert.deepEqual(dispatchableReadySteps(beforeRefresh), [], 'zero dispatchable steps remain after retry exhaustion')
-
-    storage.refreshReadyChainSteps(runId, run.goalRevision)
-    const afterRefresh = storage.listChainSteps(runId, run.goalRevision)
-    assert.equal(afterRefresh.find(s => s.id === dependent.id)?.status, 'blocked')
-    assert.equal(afterRefresh.find(s => s.id === grandchild.id)?.status, 'tainted')
-    assert.equal(afterRefresh.some(s => s.status === 'pending'), false, 'zero pending steps remain after retry exhaustion')
-  }
-})
-
-// ============================================================================
-// 5. O3 planner deferral gate ignores stranded steps on terminal non-satisfying deps
-// ============================================================================
-
-test('R2-07.5: O3 planner deferral gate never defers on stranded pending steps with terminal non-satisfying parents', () => {
+test('R2-07.5: dispatchableReadySteps never counts stranded pending steps with terminal non-satisfying parents', () => {
   const strandedQueue = [
     { id: 'p-cap', status: 'turn_capped', dependsOnStepIds: [] },
     { id: 'p-nudge', status: 'nudged_out', dependsOnStepIds: [] },
@@ -528,18 +369,6 @@ test('R2-07.5: O3 planner deferral gate never defers on stranded pending steps w
 
   const dispatchable = dispatchableReadySteps(strandedQueue)
   assert.equal(dispatchable.length, 0, 'stranded pending steps must NEVER inflate dispatchableReadySteps')
-
-  const gate = shouldInvokeLlmPlanner({
-    roundNo: 2,
-    readyStepCount: dispatchable.length,
-    activeWorkerCount: 0,
-    waveBufferTarget: 4,
-    newConfirmedFindings: 0,
-    newCrossOriginCapabilities: 0,
-    openProofGaps: 0,
-    queueEmptyOrDraining: dispatchable.length === 0,
-  })
-  assert.equal(gate.invokeLlm, true, 'O3 deferral gate must invoke LLM planner rather than deferring on stranded steps')
 
   // An explicit ready retry/continuation step IS legitimately dispatchable.
   const withReadyRetry = [

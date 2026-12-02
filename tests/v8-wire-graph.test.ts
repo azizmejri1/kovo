@@ -11,7 +11,7 @@
  *     Cross-Service Trust Boundaries, Entity Lifecycle Slices), seeding strictly quarantined
  *     `capability_only` nodes; no-source runs seed nothing (the World Graph planner owns them).
  *  4. A depth-4 causal DAG in `CapabilityLedger` yields a strictly bounded <= 2 KB hop-checkpoint brief.
- *  5. `FrontierWaveController` + `coordinatorSchedulerDecision` + `nextPlannerDryRounds` enforce:
+ *  5. `FrontierWaveController` enforces:
  *     - Frontier-progress termination (continue when verified `HopReceipt` expands reach even
  *       before terminal confirmation),
  *     - 2-strike dead-end pruning persisted as negative edges in `CapabilityLedger` and suppressed
@@ -32,12 +32,9 @@ import {
   formatDerivedCapabilityHandle,
 } from '../src/server/capability-ledger.ts'
 import {
-  DRY_ROUND_LIMIT,
   FrontierWaveController,
   ReinvestigationGuard,
-  coordinatorSchedulerDecision,
   formatHopCheckpointForAssignment,
-  nextPlannerDryRounds,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   ExecReconPlanner,
@@ -165,7 +162,6 @@ function makePlanner(
     notifyCheckpoint: () => undefined,
     seedCodeToRuntimeLeads: () => 0,
     correlateSpecDependencies: async () => undefined,
-    runSourceFirstCodeAudit: async () => ({ suspects: [], stepsCreated: [] }),
     baselineFinding: () => undefined,
     saveBaselineFinding: () => undefined,
     completeWorker: () => undefined,
@@ -507,7 +503,6 @@ describe('v8 M0/M2/M3 Graph & Orchestrator Wiring', () => {
     assert.equal(result.synthesis.hypotheses.length, 0)
     assert.equal(result.wave1ChainStepsCreated, 0)
     assert.equal(storage.capabilityLedger(run.id).listCapabilities().length, 0)
-    assert.equal(planner.ensureWave1InvariantChainSteps(storage.run(run.id), new Set([ORIGIN_API])), 0, 'already-seeded runs add no Wave-1 steps')
   })
 
   test('Frontier-progress termination continues waves on verified HopReceipt reach expansion before terminal confirmation', async (t) => {
@@ -596,34 +591,5 @@ describe('v8 M0/M2/M3 Graph & Orchestrator Wiring', () => {
     assert.equal(progress.reason, 'frontier_progress')
     assert.equal(progress.productive, true)
     assert.equal(progress.reachDelta.newHopReceiptIds.length, 1)
-
-    // Wire into nextPlannerDryRounds & coordinatorSchedulerDecision: resets dry streak & continues even
-    // when consecutiveDryRounds would otherwise hit DRY_ROUND_LIMIT!
-    assert.equal(
-      nextPlannerDryRounds({
-        roundNo: 3,
-        previousDryRounds: DRY_ROUND_LIMIT - 1,
-        newRuntimeConfirmed: 0,
-        newChainPrimitives: 0,
-        completedInvestigations: 6,
-        previousCompletedInvestigations: 4,
-        verifiedHopReachExpansions: progress.reachDelta.newHopReceiptIds.length,
-      }),
-      0,
-    )
-    const schedDecision = coordinatorSchedulerDecision({
-      budgetExhausted: false,
-      budgetRequests: 1000,
-      spentRequests: 20,
-      startedAt: Date.now(),
-      maxDurationMs: 600_000,
-      emptyRounds: 0,
-      pendingOob: 0,
-      highPriorityQueueEmpty: true,
-      consecutiveDryRounds: DRY_ROUND_LIMIT,
-      verifiedHopReachExpansions: progress.reachDelta.newHopReceiptIds.length,
-      frontierDecision: progress,
-    })
-    assert.equal(schedDecision.decision, 'continue')
   })
 })
