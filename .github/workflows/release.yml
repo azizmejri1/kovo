@@ -157,7 +157,7 @@ jobs:
             # Fallback when GitHub secondary head_sha index lags recent pushes: query recent main runs and match exact head_sha.
             verify_url="$(
               gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/verify.yml/runs?branch=main&status=success&per_page=100" \
-                --jq --arg sha "$sha" '[.workflow_runs[] | select(.head_sha == $sha and .status == "completed" and .conclusion == "success")] | .[0].html_url // ""'
+                | jq -r --arg sha "$sha" '[.workflow_runs[] | select(.head_sha == $sha and .status == "completed" and .conclusion == "success")] | .[0].html_url // ""'
             )"
           fi
           if [[ -z "$verify_url" ]]; then
