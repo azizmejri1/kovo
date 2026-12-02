@@ -71,8 +71,6 @@ export interface ExecFloorLaneHost extends ExecCoreServices {
   ) => ReplaySpecRow
 }
 
-
-
 function indexEndpointParams(storage: Store, runId: string) {
   const allParams = storage.listEndpointParams(runId)
   const byEndpoint = new Map<string, typeof allParams>()
@@ -84,37 +82,14 @@ function indexEndpointParams(storage: Store, runId: string) {
   return byEndpoint
 }
 
-
-
-
 // --- Deterministic (zero-LLM) investigation fallback helpers ---
 
 /** Parameter names worth a differential SQL probe (generic, engine-level — not app-specific). */
 export const DETERMINISTIC_PARAM_HINT_RE = /^(?:id|uuid|q|query|search|s|filter|sort|order|orderby|where|name|email|slug|path|file|url|uri|host|cmd|exec|template|view|lang|category|type|limit|offset|page|next|redirect|return)$/i
 
-const DETERMINISTIC_NUMERIC_PARAM_RE = /^(?:id|page|limit|offset|qty|quantity|amount|price|count|num|index)$/i
-
 const DETERMINISTIC_ID_SEGMENT_RE = /(?:\/:[a-z_][a-z0-9_]*|\{\{id\}\}|\/[a-z_][a-z0-9_]*\}|\/\[[^\]]+\]|\/\d{2,16}(?=\/|$)|\/[0-9a-f]{8}-[0-9a-f]{4}-)/i
 
 const DETERMINISTIC_PATH_PARAM_RE = /\/:[a-z_][a-z0-9_]*|\/\{\{id\}\}|\/\{[a-z_][a-z0-9_]*\}|\/\[[^\]]+\]/gi
-
-
-function deterministicQueryParamNames(pathTemplate: string): string[] {
-  const qIdx = pathTemplate.indexOf('?')
-  if (qIdx < 0) return []
-  return pathTemplate
-    .slice(qIdx + 1)
-    .split('&')
-    .map(pair => pair.split('=')[0]?.trim())
-    .filter((name): name is string => Boolean(name && /^[A-Za-z0-9_.\-[\]]{1,64}$/.test(name)))
-}
-
-
-function withQueryParam(pathTemplate: string, name: string, value: string): string {
-  const base = pathTemplate.split('?')[0]
-  return `${base}?${name}=${encodeURIComponent(value)}`
-}
-
 
 function deterministicIdPath(pathTemplate: string): string | null {
   if (!DETERMINISTIC_ID_SEGMENT_RE.test(pathTemplate)) return null
@@ -122,9 +97,7 @@ function deterministicIdPath(pathTemplate: string): string | null {
   return replaced.includes('{{id}}') ? replaced : null
 }
 
-
 const DETERMINISTIC_WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-
 
 /**
  * Route admission for briefing/OpenAPI references. A read route still needs an injectable
@@ -137,7 +110,6 @@ function deterministicRouteIsTestable(method: string, pathTemplate: string, hasI
   if (deterministicIdPath(pathTemplate)) return true
   return DETERMINISTIC_WRITE_METHODS.has(method.toUpperCase())
 }
-
 
 type DerivedRouteParam = { name: string; location: 'query' | 'json' | 'form' | 'path' | 'header' | 'xml' | 'graphql_var' }
 type DerivedRouteTarget = {
@@ -192,36 +164,7 @@ function parseTolerantOpenApiTargets(
   return out.slice(0, 60)
 }
 
-
-/** Shared replay-spec boilerplate for deterministically synthesized specs. */function baseReplaySpecFields(
-  origin: string,
-  overrides: {
-    title: string
-    category: string
-    cwe: string
-    severity: Finding['severity']
-    severityRationale: string
-    impact: string
-    remediation: string
-    recheckInstructions: string
-  },
-) {
-  return {
-    version: 1 as const,
-    origin,
-    title: overrides.title.slice(0, 200),
-    category: overrides.category,
-    cwe: overrides.cwe,
-    severity: overrides.severity,
-    severityRationale: overrides.severityRationale.slice(0, 800),
-    impact: overrides.impact.slice(0, 1200),
-    remediation: overrides.remediation.slice(0, 1500),
-    recheckInstructions: overrides.recheckInstructions.slice(0, 1000),
-  }
-}
-
 export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
-
 
   private createFloorExchangeRecorder(currentId: string, claimedId: string, currentSecrets: () => NamedSecret[]) {
     return createExchangeRecorder(this.storage, () => this.storage.run(currentId), claimedId, currentSecrets, {
@@ -253,7 +196,6 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
     if (!ve || typeof ve.method !== 'string' || typeof ve.origin !== 'string' || typeof ve.pathAndQuery !== 'string') return null
     return `${ve.method.toUpperCase()} ${ve.origin}${ve.pathAndQuery}`.slice(0, 320)
   }
-
 
   /**
    * Extract entry routes from JSON route maps/config docs already fetched during recon (a
@@ -353,7 +295,6 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
     }
     return out
   }
-
 
   /**
    * Parse imported OpenAPI/route-map project specs into bounded deterministic probe targets.
@@ -456,7 +397,6 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
     return out.slice(0, 60)
   }
 
-
   private claimFloorWorker(
     current: Run,
     asset: Candidate,
@@ -530,304 +470,6 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
       )
     } catch { /* observational telemetry is best-effort */ }
   }
-
-  /**
-   * Bounded, tier/scope/budget-aware deterministic hypotheses for discovered endpoints. Used only
-   * when the run has no model profile: it probes the highest-value discovered routes, records
-   * facts, synthesizes DeclarativeReplaySpecs from differential anomalies, and lets the normal
-   * Zero-LLM verification queue confirm or dismiss them.
-   */
-  async runDeterministicInvestigation(run: Run): Promise<void> {
-    const current = this.storage.run(run.id)
-    if (current.status !== 'running' || current.phase !== 'investigation') return
-    const approvedOrigins = this.host.approvedOriginsSet(current)
-    if (current.capabilityTier < 1 || approvedOrigins.size === 0) return
-
-    const probeSelection = selectProbeCandidates({
-      endpoints: listEndpointsPaged(this.storage, current.id, { orderBy: 'risk' }),
-      probePlan: this.host.probePlans.get(this.storage, current.id),
-      cap: DETERMINISTIC_PROBE_CAP,
-      approvedOrigins,
-      excludeMethods: ['DELETE'],
-    })
-    const endpoints = probeSelection.targets
-    this.emitProbeSelectionTelemetry(current.id, 'deterministic_probe.selection', probeSelection)
-
-    const paramsByEndpoint = indexEndpointParams(this.storage, current.id)
-    const personas = sortPersonasLowestPrivFirst(resolveRunPersonas(this.storage, current.projectId, current.approvedPersonaIds).values())
-    const personaHandles = personas.map(p => p.handle) // lowest-privilege first (configured order breaks ties)
-    const tier = current.capabilityTier
-
-    if (tier < 2 || personaHandles.length < 2) {
-      for (const origin of approvedOrigins) {
-        this.emitPreconditionUnmet(current.id, {
-          origin,
-          precondition: tier < 2 ? 'tier' : 'persona_count',
-          vulnClass: 'bola',
-          required: tier < 2 ? 'tier>=2' : 'personas>=2',
-          observed: tier < 2 ? `tier=${tier}` : `personas=${personaHandles.length}`,
-          method: 'ANY',
-          route: '*',
-          skippedCount: 1,
-          source: 'floor.deterministic_investigation_bola',
-        })
-      }
-    }
-    const resourceQueue = tier >= 2 && personaHandles.length >= 2
-      ? buildBolaTestQueue(
-          this.storage.listFacts(current.id, { includeTainted: false, limit: 200 }),
-          personas.map(p => ({ handle: p.handle, roleLabel: p.roleLabel, originAllowlist: p.originAllowlist })),
-          approvedOrigins,
-          this.storage.listResourceSamples(current.id),
-        )
-      : []
-
-    const asset = current.candidates.find(c => approvedOrigins.has(c.origin) && current.approved.includes(c.id))
-    if (!asset) return
-
-    const claimed = this.claimFloorWorker(
-      current, asset, 'Deterministic differential probes',
-      'No model profile configured: bounded deterministic probe pass over discovered endpoints.',
-      10 * 60_000, { sourceOrigins: [...approvedOrigins] },
-    )
-    const job: Active = { assignment: claimed, origins: new Set(approvedOrigins), controller: new AbortController() }
-    const { grant, currentSecrets } = this.host.buildGrant(job, current, approvedOrigins)
-    const recordExchange = this.createFloorExchangeRecorder(current.id, claimed.id, currentSecrets)
-    const signal = job.controller.signal
-
-    const derivedTargets = [
-      ...this.deriveDeterministicRouteTargets(current, approvedOrigins, endpoints),
-      ...await this.deriveRuntimeRouteMapTargets(current, approvedOrigins, grant, claimed, signal, recordExchange),
-    ].filter((target, idx, all) =>
-      all.findIndex(other => other.origin === target.origin && other.method === target.method && other.pathTemplate === target.pathTemplate) === idx,
-    )
-    const syntheticEndpoints = derivedTargets.map(target => ({
-      id: `derived:${target.method}:${target.pathTemplate}`,
-      runId: current.id, scopeRevision: current.scopeRevision, origin: target.origin,
-      method: target.method, pathTemplate: target.pathTemplate, source: 'openapi' as const,
-      framework: null, authRequirement: null, ownershipGuard: null,
-      sinkKinds: [] as string[], testedClasses: [] as string[], coveragePct: 0,
-      riskScore: target.riskScore, codeLocation: null, createdAt: current.createdAt, updatedAt: current.createdAt,
-    }))
-    for (const [idx, target] of derivedTargets.entries()) {
-      const endpointId = syntheticEndpoints[idx].id
-      paramsByEndpoint.set(endpointId, target.params.map((param, paramIdx) => ({
-        id: `${endpointId}:p${paramIdx}`, runId: current.id, endpointId, name: param.name,
-        location: param.location, inferredType: null, isCsrf: false,
-        isObjectId: /^(?:id|uuid|[a-z][a-z0-9]*Id)$/i.test(param.name), source: 'openapi', createdAt: current.createdAt,
-      })) as unknown as ReturnType<Store['listEndpointParams']>)
-    }
-    const probeEndpoints = [...endpoints, ...syntheticEndpoints]
-    if (!probeEndpoints.length) return
-
-    const injectableLocations = new Set(['query', 'json', 'form'])
-    const ranked = probeEndpoints
-      .map(ep => {
-        const injectable = (paramsByEndpoint.get(ep.id) ?? [])
-          .filter(p => injectableLocations.has(p.location))
-          .sort((a, b) => Number(DETERMINISTIC_PARAM_HINT_RE.test(b.name)) - Number(DETERMINISTIC_PARAM_HINT_RE.test(a.name)))
-          .slice(0, 2)
-        const paramCandidates = injectable.length
-          ? injectable.map(p => ({ name: p.name, location: p.location as 'query' | 'json' | 'form' }))
-          : deterministicQueryParamNames(ep.pathTemplate).slice(0, 2).map(name => ({ name, location: 'query' as const }))
-        const idPath = deterministicIdPath(ep.pathTemplate)
-        const originResources = resourceQueue.filter(item => item.origin === ep.origin)
-        let score = ep.riskScore
-          + (paramCandidates.length ? 25 : 0) + (idPath ? 12 : 0)
-          + ((ep.sinkKinds ?? []).length > 0 ? 10 : 0) + (originResources.length > 0 ? 15 : 0)
-          + (/\b(?:search|query|filter|export|report|list|lookup|find|browse)\b/i.test(ep.pathTemplate) ? 20 : 0)
-          + (/^\/api\/[a-z][a-z0-9_-]{1,40}$/i.test(ep.pathTemplate.replace(/\?.*$/, '')) ? 8 : 0)
-          + (!paramCandidates.length && !idPath ? -20 : 0)
-        return { ep, paramCandidates, idPath, originResources, score }
-      })
-      .filter(item =>
-        item.paramCandidates.length > 0 || (item.idPath !== null && item.originResources.length > 0) ||
-        !/:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z0-9_]+\}|\[[A-Za-z0-9_]+\]/.test(item.ep.pathTemplate))
-      .sort((a, b) => b.score - a.score)
-
-    if (!ranked.length) return
-
-    const maxEndpoints = Math.min(22, Math.max(4, Math.floor((current.dynamicStepBudget ?? 24) * 0.9)))
-    const requestCap = current.budgetRequests > 0 ? Math.max(0, Math.min(200, current.budgetRequests - current.spentRequests)) : 200
-    if (requestCap < 6) return
-
-    let requestsUsed = 0
-    let findingsCreated = 0
-    const runDiff = async (params: Parameters<typeof probeDifferential>[0]) => {
-      try {
-        return { outcome: await probeDifferential(params, this.broker, grant, this.canaryBroker, signal), abort: false }
-      } catch (error) {
-        return { outcome: undefined, abort: error instanceof BudgetExceededError || error instanceof BrokerDenied }
-      }
-    }
-    try {
-      for (const item of ranked.slice(0, maxEndpoints)) {
-        if (requestsUsed >= requestCap || signal.aborted) break
-        const latest = this.storage.run(current.id)
-        if (latest.status !== 'running' || latest.phase !== 'investigation' || this.storage.checkBudgetExceeded(current.id)) break
-        if (!approvedOrigins.has(item.ep.origin)) continue
-
-        const perEndpointCap = Math.max(4, Math.min(16, requestCap - requestsUsed))
-        if (perEndpointCap < 4) break
-        const base = {
-          origin: item.ep.origin, runId: current.id, assignmentId: claimed.id,
-          storage: this.storage, maxRequests: perEndpointCap, onExchange: recordExchange,
-        }
-
-        // 1) Cross-persona object authz (ID-bearing routes with harvested owner resources).
-        if (item.idPath && tier >= 2 && item.originResources.length > 0) {
-          const resource = item.originResources[0]
-          const owner = resource.ownerPersona
-          const other = personaHandles.find(handle => handle !== owner)
-          if (other) {
-            const { outcome, abort } = await runDiff({
-              ...base, probeClass: 'authz_matrix', method: 'GET', pathAndQuery: item.idPath,
-              persona: owner, ownerPersona: owner, otherPersona: other,
-              resourceIds: item.originResources.slice(0, 3).map(r => r.resourceId),
-              includeAnonymous: false, includeHeaderBypass: false,
-            })
-            if (abort) break
-            if (outcome) {
-              requestsUsed += outcome.requestsSent
-              this.host.markEndpointCoverage(latest, item.ep.origin, 'GET', item.idPath, 'diff:authz_matrix')
-              const unauthorized = outcome.anomalies.find(a => a.type === 'unauthorized_access')
-              if (outcome.verdict === 'signal' && unauthorized) {
-                const resourceId = typeof unauthorized.resourceId === 'string' ? unauthorized.resourceId : resource.resourceId
-                const objPath = item.idPath.replace('{{id}}', encodeURIComponent(resourceId)), bogusPath = item.idPath.replace('{{id}}', encodeURIComponent(bogusIdFor(resourceId)))
-                const enginePersonas: EnginePersona[] = personas.map(p => ({ handle: p.handle, roleLabel: p.roleLabel, privilege: null }))
-                const ownerActor = floorActorFor(owner, enginePersonas), otherActor = floorActorFor(other, enginePersonas)
-                if (this.recordDeterministicFinding({
-                  run: latest, assignment: claimed, asset,
-                  spec: {
-                    ...baseReplaySpecFields(item.ep.origin, { title: `Cross-persona object access · ${item.ep.method} ${item.ep.pathTemplate.slice(0, 80)}`, category: 'broken-access-control', cwe: 'CWE-639', severity: 'high', severityRationale: `Persona ${owner} owns ${resourceId}; persona ${other} received HTTP ${String(unauthorized.status)} on the same object.`, impact: "Horizontal privilege escalation: one tenant can read another tenant's object by ID.", remediation: 'Enforce an ownership/tenant predicate on the object lookup before returning or mutating it.', recheckInstructions: 'Replay the owner control and the cross-persona probe after the fix.' }),
-                    kind: 'http_chain', spaCatchallControl: false, assertionsJq: TYPED_RECIPE_ASSERTION,
-                    recipe: { recipeId: 'access_boundary', args: { origin: item.ep.origin, method: 'GET', pathAndQuery: objPath, vulnClass: 'bola', owner: ownerActor, probe: otherActor, denied: ownerActor, ...(bogusPath !== objPath ? { deniedPathAndQuery: bogusPath } : {}) } },
-                    steps: [
-                      { id: 'ctrl', role: 'control', description: `Owner ${owner} reads its own object`, request: { origin: item.ep.origin, method: 'GET', pathAndQuery: objPath, persona: owner, followRedirects: false } },
-                      { id: 'prb', role: 'probe', description: `Persona ${other} replays the owner object id`, request: { origin: item.ep.origin, method: 'GET', pathAndQuery: objPath, persona: other, followRedirects: false } },
-                    ],
-                  },
-                  factData: { subkind: 'differential_anomaly', probeClass: 'authz_matrix', endpoint: item.ep.pathTemplate, resourceId, ownerPersona: owner, otherPersona: other, anomalies: [unauthorized] },
-                  factSummary: `Deterministic authz_matrix signal: ${other} reached ${owner}'s resource ${resourceId} at ${item.ep.method} ${item.ep.pathTemplate} (HTTP ${String(unauthorized.status)}).`,
-                  exchangeIds: outcome.exchangeIds, secrets: currentSecrets(),
-                })) findingsCreated += 1
-              }
-            }
-            continue
-          }
-        }
-
-        // 2) SQL injection differential on parameterized routes (non-destructive boolean/error only).
-        let candidateParams: Array<{ name: string; location: 'query' | 'json' | 'form' }> = item.paramCandidates
-        if (!candidateParams.length && item.ep.method !== 'DELETE' && requestsUsed < requestCap - 6) {
-          try {
-            const discovery = await probeSurface({
-              origin: item.ep.origin, mode: 'params', basePath: item.ep.pathTemplate.split('?')[0],
-              paramLocation: 'query', methods: ['GET'], persona: personaHandles[0],
-              maxRequests: Math.max(4, Math.min(12, requestCap - requestsUsed - 4)), onExchange: recordExchange,
-            }, this.broker, grant, signal)
-            requestsUsed += discovery.requestsSent
-            this.host.markEndpointCoverage(latest, item.ep.origin, 'GET', item.ep.pathTemplate, 'surface:params')
-            candidateParams = [...new Set(
-              discovery.anomalies.filter(a => a.kind === 'param' && typeof a.param === 'string').map(a => String(a.param)),
-            )].slice(0, 2).map(name => ({ name, location: 'query' as const }))
-          } catch (error) {
-            if (error instanceof BudgetExceededError || error instanceof BrokerDenied) break
-          }
-        }
-        if (!candidateParams.length && /(?:search|query|filter|find|lookup|browse)/i.test(item.ep.pathTemplate)) {
-          candidateParams = [{ name: 'q', location: 'query' }]
-        }
-
-        for (const candidate of candidateParams.slice(0, 2)) {
-          if (requestsUsed >= requestCap || signal.aborted) break
-          const location = candidate.location
-          const method = item.ep.method === 'POST' ? 'POST' : 'GET'
-          if (method === 'POST' && !['query', 'json', 'form'].includes(location)) continue
-          const isNumeric = DETERMINISTIC_NUMERIC_PARAM_RE.test(candidate.name)
-          const baselineValue = isNumeric ? '1' : 'kovo'
-          const quoteStyle: 'single' | 'double' | 'numeric' = isNumeric ? 'numeric' : 'single'
-          const pathAndQuery = location === 'query'
-            ? withQueryParam(item.ep.pathTemplate, candidate.name, baselineValue)
-            : item.ep.pathTemplate.split('?')[0]
-          const jsonBody = method === 'POST' && location === 'json' ? { [candidate.name]: baselineValue } : undefined
-          const { outcome, abort } = await runDiff({
-            ...base, probeClass: 'sqli_boolean', method, pathAndQuery,
-            param: candidate.name, paramLocation: location, baselineValue,
-            ...(jsonBody ? { jsonBody } : {}), ...(personaHandles[0] ? { persona: personaHandles[0] } : {}),
-          })
-          if (abort) break
-          if (!outcome) continue
-          requestsUsed += outcome.requestsSent
-          this.host.markEndpointCoverage(latest, item.ep.origin, method, pathAndQuery, 'diff:sqli_boolean')
-          const booleanSignal = outcome.anomalies.find(a => a.type === 'boolean_differential')
-          const dbError = outcome.anomalies.find(a => a.type === 'db_error_fingerprint')
-          if (outcome.verdict !== 'signal' || (!booleanSignal && !dbError)) continue
-          const dialect = typeof dbError?.dialect === 'string' ? dbError.dialect : null
-          const truePred = isNumeric ? `${baselineValue} AND 7=7` : `${baselineValue}' AND '7'='7`
-          const falsePred = isNumeric ? `${baselineValue} AND 7=8` : `${baselineValue}' AND '7'='8`
-          const controlRecipePath = location === 'query' ? withQueryParam(item.ep.pathTemplate, candidate.name, truePred) : pathAndQuery
-          const probeRecipePath = location === 'query' ? withQueryParam(item.ep.pathTemplate, candidate.name, falsePred) : pathAndQuery
-          if (this.recordDeterministicFinding({
-            run: latest, assignment: claimed, asset,
-            spec: {
-              ...baseReplaySpecFields(item.ep.origin, {
-                title: `SQL parameterization differential · ${method} ${item.ep.pathTemplate.slice(0, 80)} (${candidate.name})`,
-                category: 'injection-input', cwe: 'CWE-89', severity: 'high',
-                severityRationale: `Deterministic ${booleanSignal ? 'boolean differential' : 'SQL error fingerprint'} observed on parameter "${candidate.name}"${dialect ? ` (${dialect})` : ''}.`,
-                impact: 'Unparameterized SQL handling allows boolean/oracle-based data inference.',
-                remediation: 'Bind the parameter with the ORM/query parameterizer and remove string interpolation.',
-                recheckInstructions: 'Replay the boolean differential after switching to a bound parameter.',
-              }),
-              kind: 'sql_boolean_diff', targetOrigin: item.ep.origin, method, pathAndQuery,
-              paramName: candidate.name, paramLocation: location, baselineValue, quoteStyle,
-              ...(jsonBody ? { jsonBody } : {}),
-              assertionsJq: TYPED_RECIPE_ASSERTION,
-              recipe: {
-                recipeId: 'boolean_or_timing',
-                args: {
-                  origin: item.ep.origin,
-                  method,
-                  pathAndQuery,
-                  controlPathAndQuery: controlRecipePath,
-                  probePathAndQuery: probeRecipePath,
-                  vulnClass: 'sqli',
-                  mode: 'boolean',
-                  param: candidate.name,
-                  paramLocation: location,
-                  baselineValue,
-                  quoteStyle,
-                  ...(method === 'POST' && location === 'json'
-                    ? { controlJsonBody: { [candidate.name]: truePred }, probeJsonBody: { [candidate.name]: falsePred } }
-                    : {}),
-                  actor: { handle: personaHandles[0] ?? 'anonymous', role: personaHandles[0] ? 'member' : 'anonymous' },
-                },
-              },
-            },
-            factData: {
-              subkind: 'differential_anomaly', probeClass: 'sqli_boolean', endpoint: item.ep.pathTemplate,
-              param: candidate.name, paramLocation: location, method, dialect, anomalies: outcome.anomalies.slice(0, 5),
-            },
-            factSummary: `Deterministic sqli_boolean signal on ${method} ${item.ep.pathTemplate} parameter "${candidate.name}"${dialect ? ` (${dialect} error fingerprint)` : ''}.`,
-            exchangeIds: outcome.exchangeIds, secrets: currentSecrets(),
-          })) findingsCreated += 1
-        }
-      }
-
-      this.storage.event(
-        current.id, 'deterministic_probes.summary',
-        `Deterministic probe pass used ${requestsUsed} request(s) across ${Math.min(ranked.length, maxEndpoints)} endpoint(s) and proposed ${findingsCreated} replay spec(s).`,
-        { requestsUsed, endpointsConsidered: ranked.length, endpointsProbed: Math.min(ranked.length, maxEndpoints), findingsCreated, requestCap },
-      )
-      this.storage.message(
-        current.id, current.coordinatorId, 'kovo',
-        `No model profile is configured, so Kovo ran a bounded deterministic probe pass (${requestsUsed} requests) and proposed ${findingsCreated} deterministic replay spec(s) for Zero-LLM verification.`,
-      )
-    } finally {
-      this.completeFloorWorker(claimed.id, `Deterministic probes: ${requestsUsed} request(s), ${findingsCreated} spec(s).`)
-    }
-  }
-
 
   /**
    * Explicit `--no-llm` deterministic closed loop. Risk-ranks the discovered surface, harvests
@@ -1216,7 +858,6 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
     }
   }
 
-
   /** Persist a replay-confirmed runtime finding. Never called for an unverified signal. */
   persistDeterministicConfirmed(input: {
     run: Run
@@ -1324,7 +965,6 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
     )
     return saved.id
   }
-
 
   /** Persist floor-capped / deadline-dropped unprobed tail hypotheses as `det_lead` facts. */
   persistUnprobedTailLeads(input: {
@@ -1438,67 +1078,6 @@ export class ExecFloorLane extends ExecServiceModule<ExecFloorLaneHost> {
         { attribution: 'deterministic', endpoint: hyp.endpoint.pathTemplate, probeClass: hyp.probeClass },
       )
     } catch { /* lead persistence is best-effort */ }
-  }
-
-
-  recordDeterministicFinding(input: {
-    run: Run
-    assignment: Assignment
-    asset: Candidate
-    spec: unknown
-    factData: Record<string, unknown>
-    factSummary: string
-    exchangeIds: readonly string[]
-    secrets: readonly NamedSecret[]
-  }): string | null {
-    const parsed = declarativeReplaySpecSchema.safeParse(input.spec)
-    if (!parsed.success) return null
-    const spec = parsed.data
-
-    const duplicate = this.checkSpecDuplicate(input.run, spec)
-    if (duplicate.isDuplicate) return null
-
-    const fact = this.storage.addFact(input.run, input.assignment, {
-      kind: 'note',
-      origin: spec.origin,
-      summary: input.factSummary,
-      data: input.factData,
-      exchangeIds: [...input.exchangeIds].slice(0, 5),
-      sourceOrigins: [...new Set(replaySpecOrigins(spec))].filter(o => this.host.permitted(input.run, o)),
-      secrets: input.secrets,
-    })
-
-    const findingId = randomUUID()
-    const origins = [...new Set(replaySpecOrigins(spec))]
-    const specRow = this.storage.createReplaySpec(input.run, input.assignment, findingId, spec, origins)
-    const artifact = this.storage.addArtifact(
-      input.run, input.assignment, 'replay', `Deterministic proposed spec · ${spec.title}`,
-      JSON.stringify({ replaySpecId: specRow.id, specSha256: specRow.specSha256, spec }, null, 2),
-      undefined, input.secrets,
-    )
-    const finding = buildChainFindingBase(spec, findingId, specRow.id, input.run.scopeRevision, {
-      status: 'pending',
-      confidence: 'medium',
-      verification: `Pending Zero-LLM ${spec.kind} replay verification proposed deterministically (spec ${specRow.id}).`,
-      fingerprintHash: duplicate.fingerprint.hash,
-      chainFactIds: [fact.id],
-      exchangeIds: [...new Set(input.exchangeIds)].slice(0, 6),
-      evidenceIds: [artifact.id],
-    })
-    // R3-H-14: Never stamp `provenance: 'floor'` on pending proposals — `floor` is reserved strictly
-    // for host-confirmed deterministic findings (`persistDeterministicConfirmed`). Leaving pending
-    // proposals un-stamped keeps them mutable for replay confirmation/dismissal and agent upgrades,
-    // and prevents unverified rows from receiving `host_persisted` envelopeTrust or `backed: true`.
-    const saved = this.storage.upsertChainFinding(
-      input.run, input.asset.id, finding, specRow.id, origins,
-    )
-    this.storage.makeWorker(
-      input.run, 'verification', input.asset, `Replay verify · ${spec.title.slice(0, 80)}`,
-      `Zero-LLM deterministic replay verification of deterministically proposed spec ${specRow.id}.`,
-      { stepId: specRow.id, sourceOrigins: origins },
-    )
-    this.storage.addGraphEdge(input.run.id, { fromKind: 'fact', fromId: fact.id, toKind: 'finding', toId: saved.id, edgeKind: 'proves' })
-    return saved.id
   }
 
 }

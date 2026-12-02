@@ -85,7 +85,7 @@ import { joinScanStartRepoSync, prefetchScanStartRepoSync, scaleRunWorkerConcurr
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
-import { assertV9ModelConfigured, closeUnsettledV9Run, runV9Cutover, v9OwnsLiveRuns } from './orchestration/v9-cutover-helper.ts'
+import { assertV9ModelConfigured, closeUnsettledV9Run, runV9Cutover } from './orchestration/v9-cutover-helper.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -331,14 +331,8 @@ export interface ExecutionOptions {
    */
   floorRequestBudget?: number
   agentRequestBudget?: number
-  /** Optional per-assignment wall-clock cap override (primarily for deterministic rotation tests). */
-  assignmentWallClockOverrideMs?: number
   /** Optional explicit Phase-B worker concurrency override (takes precedence over dynamic AIMD). */
   workerConcurrencyOverride?: number
-  /** Optional planner retry backoff overrides (defaults: 500ms base, 15s cap, 7 consecutive errors). */
-  plannerBackoffBaseMs?: number
-  plannerBackoffCapMs?: number
-  plannerMaxConsecutiveErrors?: number
   /** Optional AppRuntime composition root (defaults to `getAppRuntime()`). */
   runtime?: AppRuntime
 }
@@ -361,13 +355,7 @@ export class Execution {
   private readonly coordinator = this.runState.mapView('coordinatorTask')
   private readonly threatModeling = this.runState.mapView('threatModelingTask')
   private readonly plannerTasks = this.runState.mapView('plannerTask')
-  private readonly plannerTimers = this.runState.mapView('plannerTimerCancel')
-  private readonly plannerDirty = this.runState.setView('plannerDirty')
   private readonly plannerDoneRound = this.runState.mapView('plannerDoneRound')
-  private readonly plannerErrorState = this.runState.mapView('plannerErrorState')
-  private readonly plannerBackoffBaseMs: number
-  private readonly plannerBackoffCapMs: number
-  private readonly plannerMaxConsecutiveErrors: number
   private readonly dryStreakObserved = this.runState.mapView('dryStreakObserved')
   private readonly deferredAuditSuspects = this.runState.mapView('deferredAuditSuspects')
   /** Phase-0 ranked probe plans (probe breadth hint; the endpoint store stays lossless). */
@@ -378,7 +366,6 @@ export class Execution {
   private readonly reinvestigationGuards = this.runState.mapView('reinvestigationGuard')
   private readonly recordedPersonaResources = this.runState.mapView('recordedPersonaResources')
   private readonly circuitNotified = this.runState.prefixedSetView('circuitNotified', ':')
-  private readonly strandedBackstopReported = this.runState.prefixedSetView('strandedBackstopReported', ':')
   private readonly runAuthStarted = this.runState.mapView('runAuthStarted')
   private readonly runAuthInFlight = this.runState.mapView('runAuthInFlight')
   private readonly startedLabRuns = this.runState.setView('startedLabRun')
@@ -452,7 +439,6 @@ export class Execution {
   private readonly tierAStepIds = new Set<string>()
   private readonly runTraces = this.runState.mapView('runTrace')
   private readonly onCheckpoint?: (event: { runId: string; checkpoint: ExecutionCheckpoint }) => void
-  private readonly assignmentWallClockOverrideMs?: number
   private readonly workerConcurrencyOverride?: number
   private readonly phaseBControllers = this.runState.mapView('phaseBController')
   /** v5 M5: chain-scoped warm specialist lifecycle (pure in-memory; mirrored to board_members). */
@@ -488,24 +474,10 @@ export class Execution {
     this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs)
     this.maxDurationMs = this.wallClock.defaultMs
     this.onCheckpoint = options.onCheckpoint
-    const wallOverride = Number(options.assignmentWallClockOverrideMs)
-    this.assignmentWallClockOverrideMs = Number.isFinite(wallOverride) && wallOverride > 0 ? Math.max(1, Math.floor(wallOverride)) : undefined
     const concOverride = Number(options.workerConcurrencyOverride)
     this.workerConcurrencyOverride = Number.isFinite(concOverride) && concOverride > 0
       ? Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(concOverride)))
       : undefined
-    const backoffBase = Number(options.plannerBackoffBaseMs)
-    this.plannerBackoffBaseMs = Number.isFinite(backoffBase) && backoffBase > 0
-      ? Math.floor(backoffBase)
-      : PLANNER_BACKOFF_BASE_MS
-    const backoffCap = Number(options.plannerBackoffCapMs)
-    this.plannerBackoffCapMs = Number.isFinite(backoffCap) && backoffCap >= this.plannerBackoffBaseMs
-      ? Math.floor(backoffCap)
-      : Math.max(this.plannerBackoffBaseMs, PLANNER_BACKOFF_CAP_MS)
-    const maxPlannerErrors = Number(options.plannerMaxConsecutiveErrors)
-    this.plannerMaxConsecutiveErrors = Number.isFinite(maxPlannerErrors) && maxPlannerErrors >= 1
-      ? Math.floor(maxPlannerErrors)
-      : PLANNER_MAX_CONSECUTIVE_ERRORS
     this.phaseRequestBudgets = resolvePhaseRequestBudgets({
       ...(options.floorRequestBudget !== undefined ? { floorRequestBudget: options.floorRequestBudget } : {}),
       ...(options.agentRequestBudget !== undefined ? { agentRequestBudget: options.agentRequestBudget } : {}),
@@ -681,7 +653,6 @@ export class Execution {
       scanSecondOrderExchange: (run, aid, res, exId, mt) => this.scanSecondOrderExchange(run, aid, res, exId, mt),
       postCanaryLead: (run, input) => this.postCanaryLead(run, input),
       boardTurnDelta: (run, handle, seq) => this.boardTurnDelta(run, handle, seq),
-      schedulePlanner: (runId, delayMs) => this.schedulePlanner(runId, delayMs),
       ensureRunTrace: (run, profiles) => this.ensureRunTrace(run, profiles),
       capabilityVaultFor: runId => this.capabilityVaultFor(runId),
       executeInlineVerification: (...a) => this.executeInlineVerification(...a),
@@ -1543,41 +1514,23 @@ export class Execution {
 
   // --- Delegators preserved for tests & source-level wiring assertions ---------
   private shouldCoordinatorAnswer(content: string): boolean { return this.board.shouldCoordinatorAnswer(content) }
-  private postCoordinatorBrief(run: Run, step: ChainStep, handle: string, origins: readonly string[]): BoardMessageRow | null { return this.board.postCoordinatorBrief(run, step, handle, origins) }
   private postVerificationVerdict(run: Run, opts: Parameters<ExecBoardManager['postVerificationVerdict']>[1]): BoardMessageRow | null { this.shadowRuns.verdict(run.id, opts); return this.board.postVerificationVerdict(run, opts) }
   private postBrokerBlocker(run: Run, origin: string, status?: number): BoardMessageRow | null { return this.board.postBrokerBlocker(run, origin, status) }
   private postApprovalCard(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalCard']>[2], secrets: readonly NamedSecret[] = []): BoardMessageRow | null { return this.board.postApprovalCard(run, assignmentId, input, secrets) }
   private postApprovalResolution(run: Run, assignmentId: string, input: Parameters<ExecBoardManager['postApprovalResolution']>[2]): void { this.board.postApprovalResolution(run, assignmentId, input) }
   private postCanaryLead(run: Run, input: Parameters<ExecBoardManager['postCanaryLead']>[1]): BoardMessageRow | null { return this.board.postCanaryLead(run, input) }
   private boardTurnDelta(run: Run, handle: string, lastReadSeq: number): { text: string; cursor: number } { return this.board.boardTurnDelta(run, handle, lastReadSeq) }
-  private syncBoardRoster(run: Run): void { this.board.syncBoardRoster(run) }
   private routeOperatorBoardMessages(run: Run): void { this.board.routeOperatorBoardMessages(run) }
 
-  private deriveDeterministicRouteTargets(...a: Parameters<ExecFloorLane['deriveDeterministicRouteTargets']>) { return this.floorLane.deriveDeterministicRouteTargets(...a) }
-  private runDeterministicInvestigation(...a: Parameters<ExecFloorLane['runDeterministicInvestigation']>) { return this.floorLane.runDeterministicInvestigation(...a) }
   private runEngineInvestigation(...a: Parameters<ExecFloorLane['runEngineInvestigation']>) { return this.floorLane.runEngineInvestigation(...a) }
-  private persistDeterministicConfirmed(...a: Parameters<ExecFloorLane['persistDeterministicConfirmed']>) { return this.floorLane.persistDeterministicConfirmed(...a) }
-  private persistDeterministicLead(...a: Parameters<ExecFloorLane['persistDeterministicLead']>) { return this.floorLane.persistDeterministicLead(...a) }
 
-  private persistReceiptFinding(...a: Parameters<ExecVerifier['persistReceiptFinding']>) { return this.verifier.persistReceiptFinding(...a) }
   private verifyReplaySpecJob(...a: Parameters<ExecVerifier['verifyReplaySpecJob']>) { return this.verifier.verifyReplaySpecJob(...a) }
   private persistAgentScriptProof(...a: Parameters<ExecVerifier['persistAgentScriptProof']>) { return this.verifier.persistAgentScriptProof(...a) }
   private executeInlineVerification(...a: Parameters<ExecVerifier['executeInlineVerification']>) { return this.verifier.executeInlineVerification(...a) }
   private baselineFinding(...a: Parameters<ExecVerifier['baselineFinding']>) { return this.verifier.baselineFinding(...a) }
 
-  private runChainPlanner(...a: Parameters<ExecReconPlanner['runChainPlanner']>) { return this.reconPlanner.runChainPlanner(...a) }
   private alreadyConfirmedRefs(...a: Parameters<ExecReconPlanner['alreadyConfirmedRefs']>) { return this.reconPlanner.alreadyConfirmedRefs(...a) }
   private detLeadSummaries(...a: Parameters<ExecReconPlanner['detLeadSummaries']>) { return this.reconPlanner.detLeadSummaries(...a) }
-  private stepRepeatsConfirmedWork(...a: Parameters<ExecReconPlanner['stepRepeatsConfirmedWork']>) { return this.reconPlanner.stepRepeatsConfirmedWork(...a) }
-  private queueTierALeadSteps(...a: Parameters<ExecReconPlanner['queueTierALeadSteps']>) { return this.reconPlanner.queueTierALeadSteps(...a) }
-  private queueDetLeadUpgradeSteps(...a: Parameters<ExecReconPlanner['queueDetLeadUpgradeSteps']>) {
-    this.activeDetLeadRunId = a[0].id
-    try {
-      return this.reconPlanner.queueDetLeadUpgradeSteps(...a)
-    } finally {
-      this.activeDetLeadRunId = null
-    }
-  }
   private assignmentBriefForStep(...a: Parameters<ExecReconPlanner['assignmentBriefForStep']>) { return this.reconPlanner.assignmentBriefForStep(...a) }
 
   /** Return (or lazily create) the single run-scoped Layer-1 DerivedCapabilityVault shared across all workers. */
@@ -1700,10 +1653,6 @@ export class Execution {
         mediaType: mediaTypeOverride ?? res.mediaType,
       })
     }
-  }
-
-  private planTier3Approval(...a: Parameters<RunTier3ApprovalCoordinator['planTargets']>) {
-    return this.tier3Approvals.planTargets(...a)
   }
 
   private executeApprovedRaceBurst(...a: Parameters<RunTier3ApprovalCoordinator['executeApprovedRaceBurst']>) {
@@ -1860,7 +1809,7 @@ export class Execution {
     }
 
     // 3. Process runnable runs
-    const profiles = privateModelProfiles(this.storage)
+    const profiles = this.deterministicOnly ? [] : privateModelProfiles(this.storage) // `--no-llm` never loads a model profile
     for (const run of this.storage.runnable()) {
       const tenantId = this.runTenantId(run)
       if (this.runtime.killSwitch.isActive(tenantId)) {
@@ -1920,13 +1869,13 @@ export class Execution {
         continue
       }
 
-      if (run.phase === 'threat_model' || (run.phase === 'investigation' && v9OwnsLiveRuns(this.deterministicOnly))) { // pure v9: a v9-owned run NEVER enters v8 `driveInvestigation`; restart resume re-enters v9
+      if (run.phase === 'threat_model' || (run.phase === 'investigation' && !this.deterministicOnly)) { // pure v9 owns every live run; restart resume re-enters v9
         if (!this.threatModeling.has(run.id)) this.startThreatModel(run, profiles)
         continue
       }
 
       if (run.phase === 'investigation') {
-        this.driveInvestigation(run, profiles)
+        this.driveNoLlmInvestigation(run)
         continue
       }
 
@@ -2092,7 +2041,7 @@ export class Execution {
   // --- Phase 1: Round-0 Threat Model & Initial Baseline Checks ---
 
   private startThreatModel(run: Run, profiles: readonly ResolvedModelProfile[]) {
-    const useV9 = v9OwnsLiveRuns(this.deterministicOnly), controller = new AbortController()
+    const useV9 = !this.deterministicOnly, controller = new AbortController() // pure v9 owns every live run; `--no-llm` keeps the deterministic recon/floor path
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
@@ -2755,13 +2704,9 @@ export class Execution {
   // --- v6 split request budgets & telemetry (delegated to run-actor.ts) -----------------------
 
   private beginFloorRequestPhase(run: Run) { return this.budgetTracker.beginPhase(run, 'floor') }
-  private beginAgentRequestPhase(run: Run) { return this.budgetTracker.beginPhase(run, 'agent') }
   private settleFloorRequestPhase(runId: string, reason: string): void { this.budgetTracker.settleFloor(runId, reason) }
   private settleAgentRequestPhase(runId: string, reason: string): void { this.budgetTracker.settleAgent(runId, reason) }
   private phaseRequestRemaining(run: Run): number | null { return this.budgetTracker.remaining(run) }
-  private reportAgentBudgetExhausted(run: Run, readySteps: number, activeAssignments: number): void {
-    this.budgetTracker.reportAgentExhausted(run, readySteps, activeAssignments)
-  }
 
   private recordFloorMetrics(runId: string, reason: string): void {
     recordRunFloorMetrics({
@@ -3026,306 +2971,10 @@ export class Execution {
     )
   }
 
-  private driveInvestigation(run: Run, profiles: readonly ResolvedModelProfile[]) {
+  /** `--no-llm` deterministic floor: the only non-v9 investigation path (pure v9 owns every live run). */
+  private driveNoLlmInvestigation(run: Run) {
     settleOrReport(run.id, 'approval.reconcile', () => this.reconcileSettledApprovalWorkers(run), (id, k, m, d) => this.safeEvent(id, k, m, d))
-
-    if (!profiles.length) {
-      // Explicit --no-llm mode runs the deterministic engine. Without that flag the legacy M1
-      // no-profile fallback stays byte-for-byte unchanged; it is suppressed while any worker is
-      // active or parked awaiting an operator decision (prevents deterministic-mode approval race).
-      const hasLiveWorker =
-        [...this.active.values()].some(j => j.assignment.runId === run.id && j.assignment.phase === 'investigation') ||
-        this.storage.parkedWorkerCount(run.id) > 0
-      if (this.deterministicOnly) this.driveEngineInvestigation(run)
-      else if (!hasLiveWorker) this.driveDeterministicInvestigation(run)
-      return
-    }
-    // Always compute & persist dynamic step budget clamp(24, crownJewels*2 + suspects, 200)
-    const computedBudget = computeDynamicStepBudget(this.storage, run.id)
-    if (run.dynamicStepBudget === null || run.dynamicStepBudget < computedBudget) this.storage.updateRunDynamicStepBudget(run.id, computedBudget)
-    // SPEEDUP-DYAD(d): one authoritative workload-scaled `run.workerConcurrency` (explicit option / env override always wins).
-    run = scaleRunWorkerConcurrency(this.storage, run, { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride })
-
-    // Fan out eligible crown-jewel leads into parallel multi-trial branches before scheduling
-    this.expandEligibleMultiTrialSteps(run)
-
-    // Queue drain: a paused/queued assignment whose step is still `running` (pause mid-flight,
-    // restart, reclaimed slot) never re-enters dispatch by itself. Requeue it so a slot that
-    // freed is used instead of the step starving behind a dead assignment.
-    settleOrReport(run.id, 'scheduler.queue_drain', () => {
-      const recovered = requeueInterruptedAssignments(this.storage, run)
-      if (recovered > 0) this.storage.event(run.id, 'scheduler.queue_drain', `Requeued ${recovered} interrupted assignment(s).`, { recovered })
-    }, (id, k, m, d) => this.safeEvent(id, k, m, d))
-
-    this.storage.refreshReadyChainSteps(run.id, run.goalRevision)
-
-    // Tier-A white-box leads are Round-1 work: seed them as ready steps before the floor/planner
-    // can queue generic class/route steps in front of them. Idempotent per route/class; the
-    // deterministic-only (`--no-llm`) lane converts through its own engine instead.
-    if (!this.deterministicOnly) {
-      try {
-        this.queueTierALeadSteps(
-          this.storage.run(run.id),
-          this.approvedOriginsSet(run),
-          computeDynamicStepBudget(this.storage, run.id),
-        )
-      } catch { /* seeding is additive */ }
-    }
-
-    // Phase A: the deterministic floor runs sequentially *before* any agent dispatch, sharing the
-    // deterministic engine under the Phase-A wall-clock cap (recorded in `run.effective_config`).
-    // It is not a sibling lane: dispatch yields until it settles, so workers never race or clobber
-    // floor probe state and the floor cannot be starved by specialist request/rate/budget pressure.
-    try { this.ensureRunTrace(run, profiles) } catch { /* tracing is best-effort */ }
-    if (this.startDeterministicLane(run, profiles)) return
-    if (!this.agenticFloorDispatchedAt.has(run.id)) this.agenticFloorDispatchedAt.set(run.id, Date.now())
-    // Phase B starts here (or adopts the run when no floor lane ran). Split mode keeps a separate
-    // allowance, so a floor that ate its whole share can never starve agent dispatch.
-    this.beginAgentRequestPhase(this.storage.run(run.id))
-
-    // Round-1 lead seeding: the floor's unproven det_lead signals become prioritized upgrade
-    // assignments even before the planner's first LLM turn, so `floorLeadsEmitted > 0` can never
-    // silently coexist with `floorLeadsConsumed === 0`.
-    try {
-      if (!(this.detLeadConsumedByRun.get(run.id)?.size ?? 0) && this.agenticLaneCompleted.has(this.deterministicLaneKey(run))) {
-        this.queueDetLeadUpgradeSteps(
-          this.storage.run(run.id),
-          this.approvedOriginsSet(run),
-          computeDynamicStepBudget(this.storage, run.id),
-        )
-      }
-    } catch { /* lead queueing is additive */ }
-
-    // Wave-1 invariant chains: promote high-signal cross-surface / cross-service / entity-lifecycle
-    // hypotheses into ready `chain` lane steps BEFORE Phase B's first dispatch tick.
-    try {
-      this.reconPlanner.ensureWave1InvariantChainSteps(this.storage.run(run.id), this.approvedOriginsSet(run))
-    } catch { /* invariant chain promotion is additive */ }
-    // Lever 1: promote priority-ordered deferred audit suspects into chain steps as worker slots open.
-    settleOrReport(run.id, 'code_audit.deferred_promotion', () => promoteDeferredCodeAuditSuspects(this.storage, this.storage.run(run.id), { carried: this.deferredAuditSuspects.get(run.id),
-      activeAssignments: [...this.active.values()].filter(j => j.assignment.runId === run.id && j.assignment.phase === 'investigation').length }), (id, k, m, d) => this.safeEvent(id, k, m, d))
-
-    // R4-H-12: Route BOTH origin quarantine and circuit-open through ONE terminal-transition
-    // primitive so quarantined/circuit-open steps transition to `blocked` (and restore cleanly
-    // on unquarantine) + propagate `refreshReadyChainSteps` instead of stranding in `ready`.
-    const approvedOriginsForDispatch = this.approvedOriginsSet(run)
-    const quarantinedOriginRecords = this.reconPlanner.getQuarantinedOriginRecords(run, approvedOriginsForDispatch)
-    const circuitOpenOrigins = new Set(
-      [...approvedOriginsForDispatch].filter(origin => this.broker.isCircuitOpen(origin)),
-    )
-    const unavailableOrigins = new Set<string>([
-      ...quarantinedOriginRecords.keys(),
-      ...circuitOpenOrigins,
-    ])
-    reconcileUnavailableOriginSteps({
-      storage: this.storage,
-      run,
-      quarantinedOrigins: quarantinedOriginRecords,
-      circuitOpenOrigins,
-      activeAssignmentIds: new Set(this.active.keys()),
-    })
-
-    const steps = this.storage.listChainSteps(run.id, run.goalRevision)
-    const readySteps = steps
-      .filter(s => s.status === 'ready')
-      .filter(s => !(s.assignedWorkerId && this.active.has(s.assignedWorkerId)))
-      .filter(s => !isStepOriginUnavailable(s, unavailableOrigins))
-
-    const configuredConc = Math.max(1, Math.min(maxWorkerConcurrency, run.workerConcurrency || defaultWorkerConcurrency))
-    const readyPrimarySteps = readySteps.filter(step => !(typeof step.trialIndex === 'number' && step.trialIndex > 0)).length
-    const readyChainSteps = readySteps.filter(step => isMultiHopChainStep(step)).length
-    const activeForRun = [...this.active.values()].filter(j => j.assignment.runId === run.id && j.assignment.phase === 'investigation').length
-    const budgetUsdRemaining = Math.max(0, run.budgetUsd - run.spentUsd)
-    // `budgetRequests === 0` means "Unlimited requests" (uncapped); treat as Infinity so AIMD is
-    // not forced into `tightControlBounds` on default uncapped runs.
-    const budgetRequestsRemaining = run.budgetRequests > 0
-      ? Math.max(0, run.budgetRequests - run.spentRequests)
-      : Number.POSITIVE_INFINITY
-    const controller = this.phaseBControllerFor(run)
-    const explicitOverride = this.workerConcurrencyOverride ?? parseEnvPhaseBConcurrencyOverride()
-    const tightControlBounds = run.maxRpsPerOrigin < PHASE_B_MIN_CONCURRENCY_FLOOR
-      || budgetRequestsRemaining < PHASE_B_MIN_CONCURRENCY_FLOOR * 10
-      || (configuredConc === 1 && readyPrimarySteps + activeForRun < PHASE_B_MIN_CONCURRENCY_FLOOR && !(readyChainSteps >= 1 && readyPrimarySteps + activeForRun >= 2))
-    const maxConc = explicitOverride !== undefined
-      ? explicitOverride
-      : tightControlBounds
-        ? resolveEffectivePhaseBConcurrency({
-            configuredConcurrency: configuredConc,
-            readyPrimarySteps,
-            readyChainSteps,
-            budgetUsdRemaining,
-            budgetRequestsRemaining,
-            maxRpsPerOrigin: run.maxRpsPerOrigin,
-          })
-        : controller.getEffectiveConcurrency({ remainingBudgetUsd: budgetUsdRemaining })
-    // One warm session container per worker slot: assignments reuse stopped containers instead of
-    // paying a cold `container create` each dispatch.
-    try { this.backend.setWarmCapacity?.(maxConc) } catch { /* pooling is best-effort */ }
-    // Honest Phase-B termination: once the agent allowance is gone, dispatch stops and the phase
-    // ends as `agent_budget_exhausted` even when ready steps remain (they cannot afford a request).
-    // In-flight assignments keep their lease; the handoff waits for them to settle.
-    const freshRun = this.storage.run(run.id)
-    this.phaseRequestRemaining(freshRun)
-    const phaseState = this.budgetTracker.stateByRun.get(run.id)
-    if (this.phaseRequestBudgets && phaseState?.floorSettled && phaseState.agentBudgetExhausted) {
-      this.reportAgentBudgetExhausted(freshRun, readySteps.length, activeForRun)
-      if (activeForRun === 0) this.advanceToVerification(run)
-      return
-    }
-    const leadStepIds = new Set(steps.filter(step => isDetLeadDispatchStep(step)).map(step => step.id))
-    const chainStepIds = new Set(steps.filter(step => isMultiHopChainStep(step)).map(step => step.id))
-    // Tier-A leads are exempt from the generic concurrent-lead cap; only generic leads count.
-    const activeLeadCount = [...this.active.values()].filter(job =>
-      job.assignment.runId === run.id &&
-      job.assignment.phase === 'investigation' &&
-      typeof job.assignment.stepId === 'string' &&
-      leadStepIds.has(job.assignment.stepId) &&
-      !this.tierAStepIds.has(job.assignment.stepId)).length
-    const activeChainCount = [...this.active.values()].filter(job =>
-      job.assignment.runId === run.id &&
-      job.assignment.phase === 'investigation' &&
-      typeof job.assignment.stepId === 'string' &&
-      chainStepIds.has(job.assignment.stepId)).length
-
-    const slots = Math.max(0, maxConc - activeForRun)
-    const hostTiers = computeHostTiers(
-      [...this.approvedOriginsSet(run)],
-      this.storage.latestThreatModel(run.id, run.goalRevision)?.entries,
-    )
-    const sourceMounted = this.projectReposMount(run.projectId).mountedRepos.length > 0
-    const dispatchPlan = this.reconPlanner.frontierDispatcherFor(run.id).dispatch(readySteps, slots, {
-      leadCap: DET_LEAD_CONCURRENT_CAP, activeLeadCount,
-      activeChainCount,
-      hostTiers,
-      tierALeadIds: this.tierAStepIds,
-      sourceMounted,
-      isRootViolationEdgeClosed: (k) => this.board.frontierPortFor(run.id).isRootViolationEdgeClosed(k),
-    })
-    const activeStepIds = new Set(
-      [...this.active.values()]
-        .filter(job => job.assignment.runId === run.id && job.assignment.phase === 'investigation' && typeof job.assignment.stepId === 'string')
-        .map(job => job.assignment.stepId!),
-    )
-    const dispatchedStepIds: string[] = []
-    const dispatchedSet = new Set<string>()
-    for (const step of dispatchPlan.ordered) {
-      if (activeStepIds.has(step.id) || dispatchedSet.has(step.id)) continue
-      dispatchedSet.add(step.id)
-      this.startInvestigationStep(run, step, profiles)
-      dispatchedStepIds.push(step.id)
-    }
-    const dispatched = dispatchedStepIds.length
-    if (dispatched > 0) {
-      try {
-        this.storage.event(
-          run.id,
-          'scheduler.dispatch',
-          `Dispatched ${dispatched} step(s): ${Object.entries(dispatchPlan.selectedByLane)
-            .filter(([, count]) => count > 0)
-            .map(([lane, count]) => `${lane}=${count}`)
-            .join(', ') || 'none'}.`,
-          {
-            slots,
-            effectiveConcurrency: maxConc,
-            configuredConcurrency: configuredConc,
-            aimd: controller.snapshot(budgetUsdRemaining),
-            readySteps: readySteps.length,
-            readyChainSteps,
-            activeChainCount,
-            dispatched,
-            selectedByLane: dispatchPlan.selectedByLane,
-            activeLeadCount,
-            leadConcurrentCap: DET_LEAD_CONCURRENT_CAP,
-            deferredLeads: dispatchPlan.deferredLeads,
-            sourceMounted,
-            whiteBoxSelected: dispatchPlan.whiteBoxSelected,
-            runtimeChainReserved: dispatchPlan.runtimeChainReserved,
-            eviRankedCount: dispatchPlan.eviRankedCount,
-            stepIds: dispatchedStepIds,
-          },
-        )
-      } catch { /* telemetry is best-effort */ }
-    }
-
-    // If nothing is running/ready/pending (via the single quarantine- and terminal-status-aware
-    // predicate), or if the run-level backstop fires (0 dispatchable-ready, 0 running, 0 active
-    // workers, 0 parked workers), check diminishing returns or trigger final planner review.
-    // v6: a dry streak is observed, never a global kill switch. Termination is budget/requests/wall
-    // exhaustion, per-assignment caps, drained OOB, or explicit coordinator completion.
-    const updatedSteps = this.storage.listChainSteps(run.id, run.goalRevision)
-    const pendingNeedsFacts = updatedSteps.some(s => s.status === 'pending' && s.dependsOnFactIds.length > 0)
-    const knownFactIds = pendingNeedsFacts
-      ? new Set(this.reconPlanner.pageAll((offset, limit) =>
-          this.storage.listFacts(run.id, { includeTainted: true, limit, offset })).map(f => f.id))
-      : undefined
-    const dispatchableSteps = dispatchableReadySteps(updatedSteps, knownFactIds, unavailableOrigins)
-    const dispatchableReadyCount = dispatchableSteps.filter(s => s.status === 'ready').length
-    const runningStepsCount = updatedSteps.filter(s => s.status === 'running').length
-    const activeWorkersForRun = [...this.active.values()].filter(
-      j => j.assignment.runId === run.id && j.assignment.phase === 'investigation',
-    ).length
-    const parkedWorkersForRun = this.storage.parkedWorkerCount(run.id)
-    const anyActive = hasActiveInvestigationSteps(updatedSteps, knownFactIds, unavailableOrigins)
-    // R4-H-13 run-level stranded-step backstop: when no step is dispatchable-ready or running and
-    // no worker is active or parked, advance on a stop decision instead of wedging, emitting
-    // structured telemetry for any stranded steps.
-    const runLevelBackstop =
-      dispatchableReadyCount === 0
-      && runningStepsCount === 0
-      && activeWorkersForRun === 0
-      && parkedWorkersForRun === 0
-    if (runLevelBackstop) {
-      const strandedSteps = updatedSteps.filter(s => s.status === 'pending' || s.status === 'ready')
-      if (strandedSteps.length > 0) {
-        const strandedKey = `${run.id}:${run.goalRevision}:${run.roundNo}:${strandedSteps.map(s => s.id).sort().join(',')}`
-        if (!this.strandedBackstopReported.has(strandedKey)) {
-          this.strandedBackstopReported.add(strandedKey)
-          try {
-            this.storage.event(
-              run.id,
-              'scheduler.stranded_steps_backstop',
-              `Run-level backstop triggered with ${strandedSteps.length} stranded non-running step(s) (0 dispatchable-ready, 0 running, 0 active workers).`,
-              {
-                roundNo: run.roundNo,
-                strandedCount: strandedSteps.length,
-                strandedStepIds: strandedSteps.map(s => s.id),
-                strandedStatuses: strandedSteps.map(s => ({ id: s.id, status: s.status })),
-                unavailableOrigins: [...unavailableOrigins],
-              },
-            )
-          } catch { /* telemetry is best-effort */ }
-        }
-      }
-    }
-    const plannerErr = this.getPlannerErrorState(run.id, run.goalRevision)
-    if ((!anyActive || runLevelBackstop) && !this.plannerTasks.has(run.id) && !this.plannerTimers.has(run.id)) {
-      if (plannerErr?.breakerTripped) {
-        this.advanceToVerification(run)
-        return
-      }
-      this.noteDryStreak(run)
-      const hasCanceledSibling = updatedSteps.some(s => Boolean(s.trialGroupId) && s.status === 'canceled')
-      if (hasCanceledSibling) {
-        const hasUntestedWork =
-          this.storage.listFacts(run.id, { includeTainted: false, limit: 1 }).length > 0 ||
-          this.storage.listEndpoints(run.id).length > 0 ||
-          this.storage.listOpenProofGaps(run.id, run.goalRevision).length > 0
-        if (!hasUntestedWork) {
-          this.advanceToVerification(run)
-          return
-        }
-      }
-      const doneAt = this.plannerDoneRound.get(run.id)
-      if (doneAt !== undefined && doneAt === run.roundNo && !this.plannerDirty.has(run.id)) {
-        this.advanceToVerification(run)
-      } else {
-        this.schedulePlanner(run.id, 100)
-      }
-    } else if (this.plannerDirty.has(run.id) && !this.plannerTasks.has(run.id) && !this.plannerTimers.has(run.id)) {
-      if (!plannerErr?.breakerTripped) {
-        this.schedulePlanner(run.id, plannerDebounceMs)
-      }
-    }
+    this.driveEngineInvestigation(run)
   }
 
   // --- Phase 1 (deterministic fallback): bounded zero-LLM probe pass when no model profile exists ---
@@ -3372,11 +3021,6 @@ export class Execution {
     if (!spawned.started) {
       this.deterministicInFlight.delete(key)
     }
-  }
-
-  private driveDeterministicInvestigation(run: Run) {
-    const key = `${run.id}:${run.goalRevision}:${run.scopeRevision}`
-    this.launchDeterministicPass(run, key, 'deterministic_probes', 'Deterministic probe pass', () => this.runDeterministicInvestigation(run))
   }
 
   // --- Explicit --no-llm deterministic engine (Slice 2; separate from the M1 fallback above) ---
@@ -3461,296 +3105,6 @@ export class Execution {
     })
   }
 
-  private getPlannerErrorState(runId: string, goalRevision?: number) {
-    const state = this.plannerErrorState.get(runId)
-    if (!state) return undefined
-    if (goalRevision !== undefined && state.goalRevision !== goalRevision) {
-      this.plannerErrorState.delete(runId)
-      return undefined
-    }
-    return state
-  }
-
-  private schedulePlanner(runId: string, delayMs = plannerDebounceMs) {
-    let goalRevision: number | undefined
-    try { goalRevision = this.storage.run(runId).goalRevision } catch { /* run may be gone */ }
-    const errState = this.getPlannerErrorState(runId, goalRevision)
-    if (errState?.breakerTripped) {
-      this.plannerDirty.delete(runId)
-      return
-    }
-    this.plannerDirty.add(runId)
-    if (this.plannerTimers.has(runId) || this.plannerTasks.has(runId)) return
-    const backoffRemaining = errState ? Math.max(0, errState.backoffUntil - Date.now()) : 0
-    const effectiveDelayMs = Math.max(delayMs, backoffRemaining)
-    const cancel = this.ensureRunActor(runId).scheduleTimer('planner-debounce', effectiveDelayMs, () => {
-      this.plannerTimers.delete(runId)
-      this.plannerDirty.delete(runId)
-      try {
-        const run = this.storage.run(runId)
-        const profiles = privateModelProfiles(this.storage)
-        if (run.status === 'running' && run.phase === 'investigation' && profiles.length) {
-          this.startChainPlanner(run, profiles)
-        }
-      } catch { /* ignore */ }
-    })
-    this.plannerTimers.set(runId, cancel)
-  }
-
-  private startChainPlanner(run: Run, profiles: readonly ResolvedModelProfile[]) {
-    if (this.plannerTasks.has(run.id)) return
-    if (this.getPlannerErrorState(run.id, run.goalRevision)?.breakerTripped) return
-    const controller = new AbortController()
-    const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
-    this.plannerTasks.set(run.id, task)
-    const spawned = this.spawnRunTask(run.id, 'chain-planner', async () => {
-      try {
-        await this.runChainPlanner(run, profiles, task)
-        this.plannerErrorState.delete(run.id)
-      } catch (error) {
-        if (!this.currentCoordinator(run.id, task) || task.controller.signal.aborted) return
-        const prev = this.getPlannerErrorState(run.id, run.goalRevision)
-        const consecutiveErrors = (prev?.consecutiveErrors ?? 0) + 1
-        const breakerTripped = consecutiveErrors >= this.plannerMaxConsecutiveErrors
-        const backoffMs = breakerTripped
-          ? 0
-          : computePlannerBackoffMs(consecutiveErrors, this.plannerBackoffBaseMs, this.plannerBackoffCapMs)
-        this.plannerErrorState.set(run.id, {
-          goalRevision: run.goalRevision,
-          consecutiveErrors,
-          backoffUntil: breakerTripped ? 0 : Date.now() + backoffMs,
-          breakerTripped,
-        })
-        const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
-        if (breakerTripped) {
-          this.plannerDirty.delete(run.id)
-          const cancelTimer = this.plannerTimers.get(run.id)
-          if (cancelTimer) {
-            cancelTimer()
-            this.plannerTimers.delete(run.id)
-          }
-          this.safeEvent(
-            run.id,
-            'planner.circuit_open',
-            `Planner paused after ${consecutiveErrors} consecutive error(s): ${msg}. Advancing once active steps settle.`,
-            { consecutiveErrors, maxConsecutiveErrors: this.plannerMaxConsecutiveErrors, error: msg },
-          )
-        } else {
-          this.safeEvent(
-            run.id,
-            'planner.error',
-            `Planner round failed (${consecutiveErrors}/${this.plannerMaxConsecutiveErrors}); backing off ${backoffMs}ms: ${msg}`,
-            { consecutiveErrors, maxConsecutiveErrors: this.plannerMaxConsecutiveErrors, backoffMs, error: msg },
-          )
-        }
-      } finally {
-        this.plannerTasks.delete(run.id)
-        try {
-          const latest = this.storage.run(run.id)
-          if (latest.status === 'running' && latest.phase === 'investigation') {
-            this.notifyCheckpoint(latest.id, 'planner-round')
-          }
-        } catch { /* run/store may already be gone */ }
-        this.scheduleWake()
-      }
-    }, { controller })
-    if (!spawned.started) {
-      this.plannerTasks.delete(run.id)
-    }
-  }
-
-  private startInvestigationStep(run: Run, step: ChainStep, profiles: readonly ResolvedModelProfile[]) {
-    const primaryAsset = run.candidates.find(c => step.targetAssetIds.includes(c.id) && run.approved.includes(c.id))
-    const targetOrigins = [...new Set([
-      ...step.sourceOrigins,
-      ...run.candidates.filter(c => step.targetAssetIds.includes(c.id) && run.approved.includes(c.id)).map(c => c.origin),
-    ])].filter(o => this.permitted(run, o))
-    if (!targetOrigins.length) {
-      this.storage.updateChainStep(step.id, { status: 'tainted' })
-      return
-    }
-
-    const tm = this.storage.latestThreatModel(run.id, run.goalRevision)
-    const approvedOriginsList = [...this.approvedOriginsSet(run)]
-    const hostTiers = computeHostTiers(approvedOriginsList, tm?.entries)
-    const resolvedSpecialistId = step.specialistProfile ?? routeStepToSpecialist({
-      title: step.title,
-      hypothesis: step.hypothesis,
-      category: step.category,
-      skills: step.skills,
-    })
-    const specialistConfig = resolveSpecialistProfile(resolvedSpecialistId)
-    const wakeHandle = this.board.wakeHandleByStepId.get(step.id)
-    const warmMember = wakeHandle ? this.storage.boardMember(run.id, wakeHandle) : undefined
-    const boardHandle = wakeHandle && warmMember && warmMember.state !== 'retired'
-      ? wakeHandle
-      : this.board.allocateBoardHandle(run, resolvedSpecialistId, step)
-    const warmSessionId = wakeHandle && warmMember && warmMember.state !== 'retired' ? warmMember.sessionId : undefined
-    const baseSpecialistTurns = Math.max(
-      25,
-      Math.min(specialistConfig.maxTurnsCeiling, run.workerMaxTurns > 0 ? Math.min(run.workerMaxTurns, specialistConfig.defaultMaxTurns) : specialistConfig.defaultMaxTurns),
-    )
-    const stepMaxTurns = computeStepMaxTurns(targetOrigins, hostTiers, baseSpecialistTurns)
-    // Single unified assignment budget resolver (Move O5): eliminates the silent overwrite that
-    // previously clamped multiStep race/BOLA/cross-persona assignments back down to 120s.
-    const effectiveRunDurationMs = this.runMaxDurationMs(run)
-    const budget: AssignmentBudget = resolveAssignmentBudget(
-      {
-        title: step.title,
-        hypothesis: step.hypothesis,
-        category: step.category,
-        skills: step.skills,
-        routes: this.reconPlanner.stepMentionedRoutes(step),
-        dependsOnFactIds: step.dependsOnFactIds,
-        dependsOnStepIds: step.dependsOnStepIds,
-      },
-      {
-        baseMaxTurns: stepMaxTurns,
-        runDurationMs: effectiveRunDurationMs,
-        singleStepWallClockMs: singleStepWallClockMs(),
-        ...(this.assignmentWallClockOverrideMs !== undefined
-          ? { wallClockOverrideMs: this.assignmentWallClockOverrideMs }
-          : {}),
-      },
-    )
-
-    const claim = this.storage.transaction(() => {
-      const worker = this.storage.makeWorker(run, 'investigation', primaryAsset, step.title, step.hypothesis, {
-        stepId: step.id,
-        maxTurns: budget.maxTurns,
-        parentFactIds: step.dependsOnFactIds,
-        sourceOrigins: targetOrigins,
-      })
-      return claimAssignment(this.storage, {
-        runId: run.id,
-        assignmentId: worker.id,
-        leaseKind: 'investigation',
-        ...(warmSessionId ? { sessionId: warmSessionId } : {}),
-        registry: this.claimRegistry,
-        reportError: (id, k, m, d) => this.safeEvent(id, k, m, d),
-        releaseStatus: 'failed', releaseOutcome: 'Investigation assignment exited without settlement.',
-        afterClaimInTx: claimed => {
-          this.storage.updateChainStep(step.id, { status: 'running', assignedWorkerId: claimed.id, specialistProfile: resolvedSpecialistId })
-          this.storage.addGraphEdge(run.id, { fromKind: 'step', fromId: step.id, toKind: 'assignment', toId: claimed.id, edgeKind: 'spawns' })
-          this.storage.event(run.id, 'worker.started', `${step.title} started.`, {
-            assignmentId: claimed.id, stepId: step.id, specialistProfile: resolvedSpecialistId, assignmentBudget: budget,
-          })
-        },
-      })!
-    }, { behavior: 'immediate' })
-    const assignment = claim.assignment
-    const effectiveStep: ChainStep = { ...step, specialistProfile: resolvedSpecialistId }
-
-    const baselineFacts = this.storage.listFacts(run.id, { includeTainted: false, limit: 500 }).length
-    const baselineFindings = this.storage.db.select().from(findings).where(eq(findings.runId, run.id)).all().length
-    const job: Active = { assignment, origins: new Set(targetOrigins), controller: new AbortController() }
-    this.active.set(assignment.id, job)
-    this.boardHandleByAssignment.set(assignment.id, boardHandle)
-    this.board.trackedBoardRuns.add(run.id)
-    try {
-      this.storage.upsertBoardMember(run, {
-        handle: boardHandle,
-        role: 'specialist',
-        specialistProfile: resolvedSpecialistId,
-        sessionId: assignment.sessionId,
-        activeAssignmentId: assignment.id,
-        state: 'working',
-        sourceOrigins: targetOrigins,
-      })
-      this.warm.register(boardHandle, {
-        sessionId: assignment.sessionId,
-        state: 'waiting',
-        lastReadSeq: this.storage.boardMember(run.id, boardHandle)?.lastReadSeq ?? 0,
-      }, run.id)
-      this.warm.wake(boardHandle, assignment.id, run.id)
-    } catch { /* roster mirror is best-effort */ }
-
-    this.postCoordinatorBrief(run, effectiveStep, boardHandle, targetOrigins)
-
-    let workerErrored = false
-    const spawned = this.spawnRunTask(run.id, `investigation:${assignment.id}`, async () => {
-      try {
-        await this.runInvestigationWorker(job, effectiveStep, targetOrigins, profiles, budget)
-      } catch (error) {
-        workerErrored = true
-        const msg = error instanceof Error ? error.message : String(error)
-        const ctrl = this.phaseBControllers.get(run.id)
-        if (ctrl) {
-          if (/\b429\b|rate[\s_-]?limit/i.test(msg)) ctrl.recordPressure('llm_429')
-          else if (/docker|container|openSession|spawn|EAGAIN|ENOMEM/i.test(msg)) ctrl.recordPressure('container_spawn_error')
-          else if (/timeout|timed out|ETIMEDOUT/i.test(msg)) ctrl.recordPressure('target_timeout')
-        }
-        this.workerRunner.handleInvestigationWorkerError(run, job, effectiveStep, resolvedSpecialistId, budget, error)
-      } finally {
-        this.active.delete(assignment.id)
-        claim.release()
-        finishBoardMemberSafely(this.board, this.storage, run, assignment.id, (id, k, m, d) => this.safeEvent(id, k, m, d))
-        // Avoid premature mid-wave planner triggers when Wave 2+ still buffers >= maxConc ready steps
-        // and this assignment produced no new fact or finding.
-        let shouldPlan = true
-        try {
-          const latestRun = this.storage.run(run.id)
-          const ctrl = this.phaseBControllers.get(run.id)
-          const remainingUsd = Math.max(0, latestRun.budgetUsd - latestRun.spentUsd)
-          if (ctrl && !workerErrored && !job.stallAbort) {
-            ctrl.recordCleanCompletion({ remainingBudgetUsd: remainingUsd })
-          }
-          const maxConc = ctrl
-            ? ctrl.getEffectiveConcurrency({ remainingBudgetUsd: remainingUsd })
-            : Math.max(1, Math.min(maxWorkerConcurrency, latestRun.workerConcurrency || defaultWorkerConcurrency))
-          const readySteps = dispatchableReadySteps(
-            this.storage.listChainSteps(run.id, latestRun.goalRevision),
-            undefined,
-            this.reconPlanner.unavailableOriginsForRun(latestRun),
-          ).filter(s => s.status === 'ready').length
-          const newFact = this.storage.listFacts(run.id, { includeTainted: false, limit: 500 }).length > baselineFacts
-          const newFinding = this.storage.db.select().from(findings).where(eq(findings.runId, run.id)).all().length > baselineFindings
-          shouldPlan = readySteps < maxConc || newFact || newFinding
-        } catch { /* run may be gone */ }
-        if (shouldPlan) this.schedulePlanner(run.id)
-        this.scheduleWake()
-      }
-    }, { controller: job.controller })
-    if (!spawned.started) {
-      this.active.delete(assignment.id)
-      this.claimRegistry.unregister(assignment.id, assignment.lease ?? undefined)
-      this.boardHandleByAssignment.delete(assignment.id)
-      rollbackRejectedInvestigationSpawn(this.storage, run.id, step.id, assignment)
-      const draining = this.disposingRuns.get(run.id)
-      if (draining) this.trackMaintenance(draining.finally(() => this.scheduleWake()))
-    }
-  }
-
-  private phaseBControllerFor(run: Run): PhaseBConcurrencyController {
-    let controller = this.phaseBControllers.get(run.id)
-    if (!controller) {
-      // Respect any non-default run.workerConcurrency as a hard AIMD ceiling (preserving the
-      // legacy Queue #17 single-slot `1` starvation guard unless an explicit override is set).
-      const explicitCeiling =
-        run.workerConcurrency >= 2 && run.workerConcurrency !== defaultWorkerConcurrency
-          ? Math.min(maxWorkerConcurrency, Math.floor(run.workerConcurrency))
-          : undefined
-      controller = new PhaseBConcurrencyController({
-        ...(this.workerConcurrencyOverride !== undefined ? { explicitOverride: this.workerConcurrencyOverride } : {}),
-        ...(explicitCeiling !== undefined ? { ceiling: explicitCeiling } : {}),
-      })
-      this.phaseBControllers.set(run.id, controller)
-    }
-    return controller
-  }
-
-  /** Read-only snapshot of the run's dynamic AIMD Phase-B concurrency controller. */
-  getPhaseBConcurrencySnapshot(runId: string): PhaseBConcurrencySnapshot | undefined {
-    const controller = this.phaseBControllers.get(runId)
-    if (!controller) return undefined
-    try {
-      const run = this.storage.run(runId)
-      return controller.snapshot(Math.max(0, run.budgetUsd - run.spentUsd))
-    } catch {
-      return controller.snapshot()
-    }
-  }
-
   private buildBrokeredTransportHandlers(ctx: ExecBrokeredTransportContext): Partial<WorkerToolHandlers> {
     return buildBrokeredTransportHandlers({
       storage: this.storage,
@@ -3773,15 +3127,6 @@ export class Execution {
     }, ctx)
   }
 
-  private async runInvestigationWorker(
-    job: Active,
-    step: ChainStep,
-    targetOrigins: string[],
-    profiles: readonly ResolvedModelProfile[],
-    budget: AssignmentBudget,
-  ) {
-    return this.workerRunner.runInvestigationWorker(job, step, targetOrigins, profiles, budget)
-  }
 
   async drainPendingOob(
     runOrId: Pick<Run, 'id'> | string,

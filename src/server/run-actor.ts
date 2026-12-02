@@ -1121,25 +1121,6 @@ export class PhaseRequestBudgetTracker {
     }
   }
 
-  reportAgentExhausted(run: Run, readySteps: number, activeAssignments: number): void {
-    const state = this.stateByRun.get(run.id)
-    if (!state || !state.agentBudgetExhausted || state.agentExhaustedReported) return
-    state.agentExhaustedReported = true
-    this.terminationReasonByRun.set(run.id, 'agent_budget_exhausted')
-    const snap = this.snapshot(run.id, 0)
-    this.safeEvent(
-      run.id, 'request_budget.agent_exhausted',
-      `Phase B agent request allowance exhausted (${snap.agentRequests}/${snap.agentRequestBudget}); `
-      + `${readySteps} ready step(s) left undispatched, ${activeAssignments} assignment(s) still in flight.`,
-      {
-        phase: 'agent', reason: 'agent_budget_exhausted',
-        agentRequests: snap.agentRequests, agentRequestBudget: snap.agentRequestBudget,
-        floorRequests: snap.floorRequests, floorRequestBudget: snap.floorRequestBudget,
-        readySteps, activeAssignments,
-      },
-    )
-  }
-
   deleteRun(runId: string): void {
     this.stateByRun.delete(runId)
     this.terminationReasonByRun.delete(runId)
@@ -1857,14 +1838,6 @@ export class RunTier3ApprovalCoordinator {
 
   constructor(host: Tier3ApprovalCoordinatorHost) {
     this.host = host
-  }
-
-  planTargets(
-    run: Run,
-    requests: Parameters<typeof planTier3ApprovalTargets>[1],
-    options: Parameters<typeof planTier3ApprovalTargets>[2] = {},
-  ) {
-    return planTier3ApprovalTargets(run, requests, options)
   }
 
   async executeApprovedBrokerGroup<T>(

@@ -2,12 +2,11 @@
  * V9-B public barrel + production cutover hook for the Option 7 v9 engine.
  *
  * `runOption7V9Engine` is the full engine entry point (tests, harness runners, and any caller
- * with an injected turn driver / transport / verifier). `shouldUseV9Option7Engine` is the
- * default-ON env gate (`KOVO_V9_ENGINE=0` is the explicit rollback / opt-out switch), and
- * `maybeRunV9Option7Engine` is the thin execution adapter used by `src/server/execution.ts`
- * (which never calls it for `--no-llm` / `deterministicOnly` runs). When the gate is OFF it returns `null`
- * untouched (the `KOVO_V9_ENGINE=0` legacy rollback); a structural seam without a v9
- * driver/transport/verifier records `v9.option7.deferred` and returns `null`. The live
+ * with an injected turn driver / transport / verifier). Pure v9 is the only live LLM engine (Kill-v8
+ * Stage 2 deleted the legacy v8 engine and its rollback switch). `maybeRunV9Option7Engine` is the thin
+ * execution adapter used by `src/server/execution.ts` (which never calls it for `--no-llm` /
+ * `deterministicOnly` runs); a structural seam without a v9 driver/transport/verifier records
+ * `v9.option7.deferred` and returns `null`. The live
  * `Execution` cutover (`orchestration/v9-cutover-helper.ts`) treats any `null` on a v9-owned run as a
  * hard failure — pure v9 never silently falls back to legacy v8 workers. All seam types are
  * structural — no orchestration-layer imports (layer map: `orchestration` may import `v9`,
@@ -18,7 +17,7 @@ import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
 import type { NamedSecret } from '../redact.ts'
 import { computeV9DeadlineMs } from './live-adapters.ts'
 import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
-import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
+import { runOption7V9Engine } from './option7-coordinator.ts'
 import { planWhiteBoxHypotheses, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
@@ -27,7 +26,7 @@ import type {
   Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 } from './option7-coordinator.ts'
 
-export { runOption7V9Engine, shouldUseV9Option7Engine }
+export { runOption7V9Engine }
 export type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
@@ -360,13 +359,11 @@ function composeOnTurn(transcript: V9DurableTranscriptWriter | null, observer: O
 }
 
 /**
- * Production cutover hook. Returns `null` when the engine is opted out via `KOVO_V9_ENGINE=0`
- * (legacy rollback), or when the seam does not provide the v9 execution callbacks (the live seam
- * never reaches this: `buildV9LiveSeam` throws `V9_MODEL_REQUIRED` without a model). Otherwise (the
- * default) it launches the full Option 7 engine and resolves `true`.
+ * Production cutover hook. Returns `null` when the seam does not provide the v9 execution callbacks
+ * (the live seam never reaches this: `buildV9LiveSeam` throws `V9_MODEL_REQUIRED` without a model).
+ * Otherwise it launches the full Option 7 engine and resolves `true`.
  */
 export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9Option7RunRef): Promise<boolean> | null {
-  if (!shouldUseV9Option7Engine()) return null
   const hasFullCallbacks = seam.v9TurnDriver !== undefined && seam.v9TurnDriver !== null
     && seam.v9Transport !== undefined && seam.v9Transport !== null
     && seam.v9Verifier !== undefined && seam.v9Verifier !== null
