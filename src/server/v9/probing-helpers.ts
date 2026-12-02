@@ -3,7 +3,8 @@
  * prompt rendering, and `verify_chain` deduplication:
  *   1. Phase-0 `runtimeServerActions` (40/42-hex `Next-Action` IDs) joining into WB-1 routes & dossiers;
  *   2. App `basePath` preservation without stripping or double-prefixing;
- *   3. Control-less `verify_chain` `attacker_provenance` retry cap + pivot guidance.
+ *   3. Control-less `verify_chain` `attacker_provenance` retry cap + pivot guidance;
+ *   4. Identical structural (route mismatch / redacted-capability) `verify_chain` rejection cap (C9-A).
  *
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
@@ -294,4 +295,70 @@ export function recordControlLessAttackerProvenanceRejection(
     bucket.set(key, { count: nextCount, lastReason: reason })
   }
   return { count: nextCount, hint: ATTACKER_PROVENANCE_CONTROLLESS_HINT }
+}
+
+/** C9-A: maximum identical structural (route/redaction-placeholder) `verify_chain` rejections per draft shape per run. */
+export const MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS = 2
+
+/** Actionable worker guidance when the same compiled draft keeps failing a deterministic structural check. */
+export const STRUCTURAL_VERIFY_REJECT_HINT =
+  'Rejected twice with the same deterministic structural reason (hop route/exchange mismatch or a redacted capability placeholder). Re-running the identical chain cannot change the verdict; record a different causal exchange sequence (another persona, a fresh resource, or a bound denied control) or pivot to another lead.'
+
+const REDACTED_CAP_PLACEHOLDER_RE = /\[redacted:cap:[^\]\s]{1,256}\]/g
+const QUOTED_EXCHANGE_ID_RE = /"(?:gx|ex|exch|bx)[-_][A-Za-z0-9_-]{1,128}"/g
+const LONG_HEX_RUN_RE = /\b[0-9a-f]{6,}\b/gi
+
+/**
+ * Canonicalize a verifier rejection reason so per-attempt noise (re-sealed capability slot
+ * suffixes like `cap_1_<6hex>`, signed exchange ids, hex nonces) never makes an identical
+ * structural failure look new.
+ */
+export function normalizeVerifyRejectReason(reason: string): string {
+  return reason
+    .replace(REDACTED_CAP_PLACEHOLDER_RE, '[redacted:cap]')
+    .replace(QUOTED_EXCHANGE_ID_RE, '"<exchange>"')
+    .replace(LONG_HEX_RUN_RE, '<hex>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 512)
+}
+
+/** True when a rejection reason is a deterministic structural mismatch that an identical retry cannot fix. */
+export function isStructuralVerifyReject(reason: string): boolean {
+  const r = reason.toLowerCase()
+  return r.includes('[redacted:cap:') || r.includes('disagrees with signed exchange')
+}
+
+interface StructuralRejectEntry { normalizedReason: string; count: number; lastReason: string }
+const STRUCTURAL_VERIFY_REJECTS = new WeakMap<object, Map<string, StructuralRejectEntry>>()
+
+/** Draft-shape key: terminal `(origin, method, normalizedPath)` plus every hop's `(method, normalizedPath)`. */
+export function structuralVerifyKey(draft: CompiledReplayDraft): string {
+  const hopShape = draft.hops.map(h => `${h.method.trim().toUpperCase()} ${normalizePathTemplate(h.path)}`).join('>')
+  return `${draft.terminal.origin.trim().toLowerCase()}|${draft.terminal.method.trim().toUpperCase()}|${normalizePathTemplate(draft.terminal.path)}|${hopShape}`
+}
+
+/** Check whether an identical draft shape already failed the same structural check the maximum number of times. */
+export function checkStructuralVerifyRejectCap(
+  scope: object,
+  draft: CompiledReplayDraft,
+): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string } | { readonly blocked: false; readonly key: string } {
+  const key = structuralVerifyKey(draft)
+  const existing = STRUCTURAL_VERIFY_REJECTS.get(scope)?.get(key)
+  if (existing && existing.count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS) {
+    return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: STRUCTURAL_VERIFY_REJECT_HINT }
+  }
+  return { blocked: false, key }
+}
+
+/** Record one structural rejection; identical normalized reasons accumulate, a different reason restarts the count. */
+export function recordStructuralVerifyReject(scope: object, key: string, reason: string): { readonly count: number; readonly hint?: string } {
+  if (!isStructuralVerifyReject(reason)) return { count: 0 }
+  const normalizedReason = normalizeVerifyRejectReason(reason)
+  let bucket = STRUCTURAL_VERIFY_REJECTS.get(scope)
+  if (!bucket) { bucket = new Map(); STRUCTURAL_VERIFY_REJECTS.set(scope, bucket) }
+  const prev = bucket.get(key)
+  const count = prev && prev.normalizedReason === normalizedReason ? prev.count + 1 : 1
+  if (prev || bucket.size < MAX_TRACKED_VERIFY_REJECT_KEYS) bucket.set(key, { normalizedReason, count, lastReason: reason })
+  return count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS ? { count, hint: STRUCTURAL_VERIFY_REJECT_HINT } : { count }
 }

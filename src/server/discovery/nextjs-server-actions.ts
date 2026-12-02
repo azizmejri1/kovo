@@ -33,6 +33,89 @@ export interface NextServerActionRef {
   exportName?: string
 }
 
+const APP_CHUNK_MARKER = '/_next/static/chunks/app/'
+/** App Router page entry chunk file: `page.js`, `page-<hash>.js`, or `page.<hash>.js`. */
+const PAGE_CHUNK_FILE_RE = /^page(?:[-.][A-Za-z0-9_-]{1,64})?\.m?js$/
+const STATIC_ROUTE_SEG_RE = /^[A-Za-z0-9._~-]{1,128}$/
+const DYNAMIC_ROUTE_SEG_RE = /^\[{1,2}(?:\.\.\.)?([A-Za-z_][A-Za-z0-9_-]{0,63})\]{1,2}$/
+
+function decodeSegment(seg: string): string | undefined {
+  try { return decodeURIComponent(seg) } catch { return undefined }
+}
+
+/**
+ * C9-A: infer the App Router page route from a client chunk URL path.
+ * `/_next/static/chunks/app/page-<h>.js` -> `/`; `.../app/checkout/page-<h>.js` -> `/checkout`;
+ * `.../app/(dashboard)/referrals/page-<h>.js` -> `/referrals` (route groups stripped);
+ * `.../app/orders/[id]/page-<h>.js` -> `/orders/:id`. A path prefix before `/_next/` (basePath) is kept.
+ * Returns `undefined` for shared/layout/vendor chunks, private folders, parallel slots, and intercepting routes.
+ */
+export function inferAppRouterPageRoute(chunkPath: string | undefined): string | undefined {
+  if (typeof chunkPath !== 'string') return undefined
+  let path = chunkPath.trim().split(/[?#]/, 1)[0] ?? ''
+  if (/^https?:\/\//i.test(path)) { try { path = new URL(path).pathname } catch { return undefined } }
+  const at = path.indexOf(APP_CHUNK_MARKER)
+  if (at < 0) return undefined
+  const prefix = path.slice(0, at).replace(/\/+$/, '')
+  const parts = path.slice(at + APP_CHUNK_MARKER.length).split('/')
+  const file = parts.pop()
+  if (!file || !PAGE_CHUNK_FILE_RE.test(file)) return undefined
+  const segs: string[] = []
+  for (const raw of parts) {
+    const seg = decodeSegment(raw)
+    if (!seg) return undefined
+    if (seg.startsWith('(') && seg.endsWith(')')) {
+      if (seg.startsWith('(.')) return undefined // intercepting route: not an addressable page
+      continue // route group: no URL segment
+    }
+    if (seg.startsWith('@') || seg.startsWith('_')) return undefined // parallel slot / private folder
+    const dyn = DYNAMIC_ROUTE_SEG_RE.exec(seg)
+    if (dyn) { segs.push(`:${dyn[1]}`); continue }
+    if (!STATIC_ROUTE_SEG_RE.test(seg)) return undefined
+    segs.push(seg)
+  }
+  const route = `/${segs.join('/')}`
+  return prefix && prefix.startsWith('/') && !prefix.startsWith('//') ? (route === '/' ? prefix : `${prefix}${route}`) : route
+}
+
+/** True for an App Router page entry chunk (carries that page's Server Action references). */
+export function isAppRouterPageChunkPath(chunkPath: string): boolean {
+  return inferAppRouterPageRoute(chunkPath) !== undefined
+}
+
+/**
+ * C9-A: bounded JS-chunk queue insert that fetches App Router page chunks before generic
+ * vendor/shared chunks. Page chunks go ahead of every unprocessed (index >= `cursor`) non-page
+ * chunk (FIFO among page chunks); when the queue is full a page chunk evicts the last unprocessed
+ * non-page chunk. Returns false when the chunk was not queued.
+ */
+export function enqueuePrioritizedJsChunk(queue: string[], chunkPath: string, cursor: number, maxQueue: number): boolean {
+  if (!isAppRouterPageChunkPath(chunkPath)) {
+    if (queue.length >= maxQueue) return false
+    queue.push(chunkPath)
+    return true
+  }
+  const start = Math.max(0, Math.min(cursor, queue.length))
+  if (queue.length >= maxQueue) {
+    let evict = -1
+    for (let i = queue.length - 1; i >= start; i -= 1) if (!isAppRouterPageChunkPath(queue[i]!)) { evict = i; break }
+    if (evict < 0) return false
+    queue.splice(evict, 1)
+  }
+  let at = start
+  while (at < queue.length && isAppRouterPageChunkPath(queue[at]!)) at += 1
+  queue.splice(at, 0, chunkPath)
+  return true
+}
+
+/** Resolve a dynamic chunk route against the concrete HTML page that loaded it when they agree. */
+function resolvePageRoute(chunkRoute: string | undefined, htmlPageRoute: string | undefined): string | undefined {
+  if (!chunkRoute) return htmlPageRoute
+  if (!chunkRoute.includes('/:') || !htmlPageRoute) return chunkRoute
+  const t = chunkRoute.split('/'), h = htmlPageRoute.split(/[?#]/, 1)[0]!.split('/')
+  return t.length === h.length && t.every((seg, i) => seg.startsWith(':') ? Boolean(h[i]) : seg === h[i]) ? htmlPageRoute : chunkRoute
+}
+
 export interface NextServerActionHint extends NextServerActionRef {
   origin: string
   /** Page route whose client chunk referenced the action (invoke as `POST <pageRoute>` + `Next-Action`). */
@@ -116,10 +199,18 @@ export function extractNextServerActionRefs(code: string, max = MAX_NEXT_ACTIONS
  */
 export class NextServerActionLedger {
   private readonly byOrigin = new Map<string, Map<string, NextServerActionHint>>()
+  /** `(origin, actionId)` keys whose `pageRoute` came from an App Router page chunk path (authoritative). */
+  private readonly chunkRouted = new Set<string>()
   private dropped = 0
 
-  /** Record a chunk's actions; returns that chunk's hints for endpoint/param recording. */
-  add(input: { origin: string; pageRoute?: string; code: string; harvestedIds?: readonly (string | undefined)[] }): NextServerActionHint[] {
+  /**
+   * Record a chunk's actions; returns that chunk's hints for endpoint/param recording.
+   * `pageRoute` is inferred from an App Router page chunk path (`chunkPath`) first; the discovered HTML
+   * page (`pageRoute`) is only the fallback for shared/layout chunks.
+   */
+  add(input: { origin: string; pageRoute?: string; chunkPath?: string; code: string; harvestedIds?: readonly (string | undefined)[] }): NextServerActionHint[] {
+    const chunkRoute = inferAppRouterPageRoute(input.chunkPath)
+    const pageRoute = resolvePageRoute(chunkRoute, input.pageRoute)
     const refs = extractNextServerActionRefs(input.code)
     for (const raw of input.harvestedIds ?? []) {
       const id = raw?.trim().toLowerCase()
@@ -129,13 +220,14 @@ export class NextServerActionLedger {
     this.byOrigin.set(input.origin, bucket)
     const out: NextServerActionHint[] = []
     for (const ref of refs.slice(0, MAX_NEXT_ACTIONS_PER_CHUNK)) {
-      const hint: NextServerActionHint = { origin: input.origin, ...ref, ...(input.pageRoute ? { pageRoute: input.pageRoute } : {}), headerHint: 'Next-Action' }
-      const prev = bucket.get(ref.actionId)
+      const hint: NextServerActionHint = { origin: input.origin, ...ref, ...(pageRoute ? { pageRoute } : {}), headerHint: 'Next-Action' }
+      const prev = bucket.get(ref.actionId), routedKey = `${input.origin}|${ref.actionId}`
       if (prev) {
         if (!prev.exportName && hint.exportName) prev.exportName = hint.exportName
-        if (!prev.pageRoute && hint.pageRoute) prev.pageRoute = hint.pageRoute
+        if (hint.pageRoute && (!prev.pageRoute || (chunkRoute && !this.chunkRouted.has(routedKey)))) prev.pageRoute = hint.pageRoute
       } else if (bucket.size < MAX_NEXT_ACTIONS_PER_ORIGIN) bucket.set(ref.actionId, hint)
       else { this.dropped += 1; continue }
+      if (chunkRoute) this.chunkRouted.add(routedKey)
       out.push(bucket.get(ref.actionId)!)
     }
     return out

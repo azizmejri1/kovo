@@ -2,6 +2,7 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { accessSync, chmodSync, constants, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { isStaticRouteLiteral } from '../../core/url/static-route-literal.ts'
 import { buildSecretEncodingVariants, type NamedSecret } from '../../redact.ts'
 import {
   DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN, DEFAULT_MAX_SEAL_ATTEMPTS, DEFAULT_MAX_SEALS_PER_ENDPOINT, DEFAULT_MAX_SEALS_PER_RUN, DEFAULT_MAX_VAULT_ENTRIES,
@@ -110,7 +111,7 @@ export function resolveVerifyRpcScratchRoot(env: NodeJS.ProcessEnv = process.env
 const TRIVIAL_AUTOBIND_VALUES = new Set(['undefined','approved','accepted','rejected','completed','complete','processing','succeeded','disabled','password','username','anonymous','localhost','application/json','text/plain','text/html','authorization','content-type','connection','keep-alive','transfer-encoding','not_found','internal_error','forbidden','unauthorized','bad_request','placeholder','default_value','readonly','readwrite','status','active','public','failed','errors','result','object','string','number','delete','create','update','cancel','submit','search','header','cookie','bearer','tokens','secret','health','method','origin','target','client','server','system','normal','medium','simple','custom','strict','legacy','verify','access','denied','closed','opened','paused','queued','pending','success','warning','message','payload','request','headers','cookies','session','account','profile','default','enabled','unknown','invalid','missing','timeout','aborted','allowed','blocked','content','charset','options','connect','upgrade','expires','max-age','boolean','nullish','integer','version','referer','refresh'])
 export function isScrubbableCapabilityValue(rawValue: string, minLength = MIN_SCRUB_LENGTH): boolean {
   const floor = Math.max(1, minLength), trimmed = rawValue.trim()
-  if (!trimmed || rawValue.length < floor || trimmed.length < floor || /^(.)\1+$/.test(trimmed) || TRIVIAL_AUTOBIND_VALUES.has(trimmed.toLowerCase())) return false
+  if (!trimmed || rawValue.length < floor || trimmed.length < floor || /^(.)\1+$/.test(trimmed) || TRIVIAL_AUTOBIND_VALUES.has(trimmed.toLowerCase()) || isStaticRouteLiteral(trimmed)) return false // C9-A: a static endpoint route is public structure, never scrubbed into a hop route
   return !(trimmed.length < 8 && new Set(trimmed).size < 3)
 }
 const UNSAFE_HEADERS = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'upgrade', 'keep-alive', 'te', 'trailer', 'proxy-connection'])

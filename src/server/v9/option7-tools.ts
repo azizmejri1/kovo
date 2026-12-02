@@ -17,7 +17,7 @@ import type { ContextForkManager } from './context-fork.ts'
 import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, checkControlLessVerifyCap, recordControlLessAttackerProvenanceRejection } from './probing-helpers.ts'
+import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, recordControlLessAttackerProvenanceRejection, recordStructuralVerifyReject } from './probing-helpers.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHint } from './prompt-views.ts'
@@ -772,6 +772,10 @@ async function executeVerifyChain(
   if (verifyCap.blocked) {
     return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, attackerProvenanceRejects: verifyCap.count, reason: verifyCap.lastReason, nextActionHint: verifyCap.hint })
   }
+  const structuralCap = checkStructuralVerifyRejectCap(ctx, draft)
+  if (structuralCap.blocked) {
+    return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, structuralRejects: structuralCap.count, reason: structuralCap.lastReason, nextActionHint: structuralCap.hint })
+  }
   ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
   const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
   const invariant = pickInvariantForDraft(asset, draft, action.invariant, terminalExchange?.isRaceBurst === true)
@@ -779,8 +783,9 @@ async function executeVerifyChain(
   const principalId = terminalExchange?.personaId ?? 'unknown'
   if (!verdict.verified) {
     const rec = recordControlLessAttackerProvenanceRejection(ctx, verifyCap.key, verifyCap.controlLess, verdict.reason)
-    const nextActionHint = rec.hint ?? buildVerifyRecoveryHint(verdict.reason)
-    return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason, ...(rec.count > 0 ? { attackerProvenanceRejects: rec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
+    const srec = recordStructuralVerifyReject(ctx, structuralCap.key, verdict.reason)
+    const nextActionHint = rec.hint ?? srec.hint ?? buildVerifyRecoveryHint(verdict.reason)
+    return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason, ...(rec.count > 0 ? { attackerProvenanceRejects: rec.count } : {}), ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
   }
   const finding: Option7ConfirmedFinding = {
     findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason,

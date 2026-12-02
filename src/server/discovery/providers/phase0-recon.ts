@@ -68,7 +68,7 @@ import {
   type ResponseSignalEdgeKind,
 } from '../../resource-harvest.ts'
 import type { EndpointRow, Store } from '../../store.ts'
-import { NextServerActionLedger, type NextServerActionHint } from '../nextjs-server-actions.ts'
+import { enqueuePrioritizedJsChunk, NextServerActionLedger, type NextServerActionHint } from '../nextjs-server-actions.ts'
 import { parseGraphqlIntrospection, parseGraphqlSdl, probeSurface, runSafeTemplates, surfaceProbeTimeoutMs } from '../../surface-engine.ts'
 
 export interface Phase0ReconParams {
@@ -4888,6 +4888,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
     let originNavigationRequests = 0
     const probedPaths = new Set<string>()
     const jsQueue: string[] = []
+    let jsCursor = 0 // C9-A: declared before queueJsChunk so App Router page chunks can be inserted ahead of unprocessed vendor chunks
     const jsPageByScript = new Map<string, string>()
     const discoveredCandidatePaths: string[] = []
     const discoveredTemplates: string[] = []
@@ -5324,8 +5325,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       if (!/\.(?:m?js|jsx|ts|tsx)(?:\?|$)/i.test(clean)) return
       if (jsQueue.includes(clean)) return
       jsQueueObserved += 1
-      if (jsQueue.length >= MAX_JS_QUEUE) return
-      jsQueue.push(clean)
+      enqueuePrioritizedJsChunk(jsQueue, clean, jsCursor, MAX_JS_QUEUE)
     }
 
     const softNotFoundResponse = (ex: BrokerExchangeResult): boolean =>
@@ -5643,7 +5643,6 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
       )
     }
     let jsFetched = 0
-    let jsCursor = 0
     let jsInFlight = 0
     const jsWaiters: Array<() => void> = []
     const wakeJsWaiters = () => {
@@ -5776,7 +5775,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
         }
       }
       // Next Server Actions: synthetic action endpoint + `POST <page>` with Next-Action metadata; the ledger pairs live ids with export names.
-      for (const act of nextActionLedger.add({ origin, pageRoute: jsPageByScript.get(jsPath), code: ex.body, harvestedIds: (harvested.nextActions ?? []).map(a => a.id) }).slice(0, 10)) {
+      for (const act of nextActionLedger.add({ origin, pageRoute: jsPageByScript.get(jsPath), chunkPath: jsPath, code: ex.body, harvestedIds: (harvested.nextActions ?? []).map(a => a.id) }).slice(0, 10)) {
         recordEndpoint('POST', `/_next/action/${act.actionId.slice(0, 40)}`, 'js_ast', { framework: 'nextjs', riskScore: 85 })
         if (act.pageRoute) recordParams(recordEndpoint('POST', act.pageRoute, 'js_ast', { framework: 'nextjs', riskScore: 88 }).id, [{ name: 'Next-Action', location: 'header' }], 'inferred_bundle')
       }

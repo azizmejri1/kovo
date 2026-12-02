@@ -13,6 +13,53 @@ const ORG_HYPOTHESIS_APP_THRESHOLD = 10, ORG_HYPOTHESES_PER_APP = 3, HARD_ORG_MA
 /** One bounded re-issue of a thrown shard / chunk turn (stall timeout, dropped stream) before it is reported `driver_error`. */
 const MAX_TURN_RETRIES = 1
 const EVIDENCE_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = { sca_config: 4, sibling_diff: 3, static_matrix: 2, llm_audit: 1 }
+const SEVERITY_RANK: Readonly<Record<string, number>> = { critical: 4, high: 3, medium: 2, low: 1 }
+/** Sibling-guard anomaly kinds that prove a whole auth/gateway hop is absent (lead their severity band). */
+const MISSING_GUARD_HOP_KINDS: ReadonlySet<string> = new Set(['missing_gateway_vs_siblings', 'missing_auth_vs_siblings'])
+
+/** Minimal dossier shape ranked by {@link compareDossiersDeterministicFirst} (CodeAuditHypothesis + optional WB-1 fields). */
+export interface RankableDossier {
+  readonly priority?: number
+  readonly evidenceSource?: HypothesisEvidenceSource; readonly anomalyKind?: string; readonly authStrength?: string
+}
+
+/** Evidence tier: `sca_config` 4 > `sibling_diff` 3 > `static_matrix` 2 > `llm_audit` 1; a bare sibling anomaly (no source) is `sibling_diff`. */
+export function dossierEvidenceTier(h: RankableDossier): number {
+  if (h.evidenceSource && h.evidenceSource in EVIDENCE_RANK) return EVIDENCE_RANK[h.evidenceSource]
+  return h.anomalyKind ? EVIDENCE_RANK.sibling_diff : 0
+}
+
+/** True for host-derived deterministic leads (`sca_config` confirmed config match / `sibling_diff` anomaly). */
+export function isDeterministicDossier(h: RankableDossier): boolean {
+  return dossierEvidenceTier(h) >= EVIDENCE_RANK.sibling_diff
+}
+
+/** Severity band of a deterministic lead: explicit `severity` when carried, else the promotion priority band (98/96/94/90/88). */
+function dossierSeverityRank(h: RankableDossier): number {
+  const explicit = (h as { readonly severity?: unknown }).severity
+  if (typeof explicit === 'string' && explicit.toLowerCase() in SEVERITY_RANK) return SEVERITY_RANK[explicit.toLowerCase()]!
+  const p = h.priority ?? 0
+  return p >= 97 ? 4 : p >= 93 ? 3 : p >= 85 ? 2 : 1
+}
+
+/**
+ * C9-A: deterministic-first dossier order (shared by selection and per-origin brief rendering):
+ * 1. `sca_config` confirmed config matches; 2. `sibling_diff` by severity (critical > high > medium > low) with
+ * `missing_gateway_vs_siblings` / `missing_auth_vs_siblings` (or header-presence-only guards) leading their band;
+ * 3. `static_matrix` / `llm_audit` by priority. Returns 0 on full ties (callers append their own stable tie-break).
+ */
+export function compareDossiersDeterministicFirst(a: RankableDossier, b: RankableDossier): number {
+  const ta = dossierEvidenceTier(a), tb = dossierEvidenceTier(b)
+  if (ta !== tb) return tb - ta
+  if (ta >= EVIDENCE_RANK.sibling_diff) {
+    const sev = dossierSeverityRank(b) - dossierSeverityRank(a)
+    if (sev !== 0) return sev
+    const hopA = MISSING_GUARD_HOP_KINDS.has(a.anomalyKind ?? '') || a.authStrength === 'header_presence_only' ? 1 : 0
+    const hopB = MISSING_GUARD_HOP_KINDS.has(b.anomalyKind ?? '') || b.authStrength === 'header_presence_only' ? 1 : 0
+    if (hopA !== hopB) return hopB - hopA
+  }
+  return (b.priority ?? 0) - (a.priority ?? 0)
+}
 
 function mergeDossierPair(prev: CodeGuidedHypothesis, next: CodeGuidedHypothesis): CodeGuidedHypothesis {
   const best = (next.priority ?? 0) > (prev.priority ?? 0) || ((next.priority ?? 0) === (prev.priority ?? 0) && EVIDENCE_RANK[next.evidenceSource] > EVIDENCE_RANK[prev.evidenceSource]) ? next : prev
@@ -43,7 +90,7 @@ export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[
   })
   const rank = (a: CodeGuidedHypothesis, b: CodeGuidedHypothesis): number =>
     (b.priority ?? 0) - (a.priority ?? 0) || (EVIDENCE_RANK[b.evidenceSource] - EVIDENCE_RANK[a.evidenceSource]) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)
-  const det = list.filter((_, i) => isDet[i]).sort(rank), llm = list.filter((_, i) => !isDet[i]).sort(rank)
+  const det = list.filter((_, i) => isDet[i]).sort((a, b) => compareDossiersDeterministicFirst(a, b) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)), llm = list.filter((_, i) => !isDet[i]).sort(rank)
   const limit = Math.max(0, Math.floor(cap)), reserved = det.slice(0, limit), rest = Math.max(0, limit - reserved.length)
   const selected = [...reserved, ...(multiApp ? selectWithPerKeyFloor(llm, rest, h => h.appId) : llm.slice(0, rest))], perApp: Record<string, number> = {}
   for (const h of selected) if (h.appId) perApp[h.appId] = (perApp[h.appId] ?? 0) + 1

@@ -3,6 +3,7 @@
  * Compiles a recorded HTTP trace + `ExploitTraceSubmission` into a Mode-A-compatible
  * TypeScript `kovo_verify` script (`<= 64 KiB`) using `ctx.chain()`. Zero app/route hardcoding.
  */
+import { isStaticRouteLiteral } from './core/url/static-route-literal.ts'
 import { buildTerminalClassContractMap } from './oracle-spec.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from './persona-privilege.ts'
 import { canonicalNonAuthQuery } from './v8-oracle-hydrate.ts'
@@ -404,8 +405,9 @@ function buildBlockedValues(exchanges: RecordedRequestExchange[], allowed?: stri
 }
 const isEligible = (v: string, blocked: ReadonlySet<string>): boolean => { const t = v.trim(); return t.length >= 6 && !t.toLowerCase().includes('[redacted') && !blocked.has(t.toLowerCase()) && !REPEATED_CHAR_RE.test(t) && new Set(t).size >= 3 }
 const canSeal = (v: string, blocked: ReadonlySet<string>): boolean => isEligible(v, blocked) && shannonEntropy(v.trim()) >= 1.2
-const canSealSource = (src: ExtractedSource, blocked: ReadonlySet<string>): boolean =>
-  src.kind === 'jsonUrlQuery' ? (src.value.trim().length >= 8 && isEligible(src.value, blocked) && shannonEntropy(src.value.trim()) >= 1.5) : canSeal(src.value, blocked)
+/** C9-A: a static endpoint route literal (e.g. an `x-*` matched-path echo) is never a sealable capability. */
+const canSealSource = (src: ExtractedSource, blocked: ReadonlySet<string>): boolean => !isStaticRouteLiteral(src.value) && (
+  src.kind === 'jsonUrlQuery' ? (src.value.trim().length >= 8 && isEligible(src.value, blocked) && shannonEntropy(src.value.trim()) >= 1.5) : canSeal(src.value, blocked))
 const PLAIN_SLUG_RE = /^[a-z][a-z_-]{1,31}$/i
 const isPlainNonSecretSlug = (src: ExtractedSource): boolean =>
   src.kind === 'jsonPath' && !src.isSecretKey && !isSignedUrlSource(src) && PLAIN_SLUG_RE.test(src.value.trim()) && !/\d/.test(src.value.trim())

@@ -18,7 +18,8 @@ import {
 } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { AuthXRayCodeSlice } from './source-tools.ts'
-import type { CodeGuidedHypothesis, HypothesisEvidenceSource, VerificationHint } from './whitebox-app-auditor.ts'
+import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
+import { compareDossiersDeterministicFirst, isDeterministicDossier } from './whitebox-hypothesis-selection.ts'
 
 export interface AssetOwnerSystemPromptInput {
   readonly asset: CrownJewelAsset
@@ -111,10 +112,6 @@ export function renderWritePersonaRetryHint(input: WritePersonaRetryHintInput): 
 
 type DossierHypothesis = CodeAuditHypothesis & Partial<Pick<CodeGuidedHypothesis, 'appId' | 'basePath' | 'anomalyKind' | 'authStrength' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint'>>
 
-const EVIDENCE_PRIORITY_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = {
-  sca_config: 4, sibling_diff: 3, static_matrix: 2, llm_audit: 1,
-}
-
 function selectOriginMatchedHypotheses(
   hypotheses: readonly CodeAuditHypothesis[],
   liveOrigins: readonly string[],
@@ -125,16 +122,17 @@ function selectOriginMatchedHypotheses(
     const h = raw as DossierHypothesis
     const hypOrigin = typeof h.origin === 'string' ? h.origin.trim().toLowerCase() : ''
     const originMatch = originSet.size === 0 ? 1 : (hypOrigin && originSet.has(hypOrigin) ? 2 : !hypOrigin ? 1 : 0)
-    const evidenceRank = h.evidenceSource && h.evidenceSource in EVIDENCE_PRIORITY_RANK
-      ? EVIDENCE_PRIORITY_RANK[h.evidenceSource] : 0
-    return { h, idx, originMatch, evidenceRank }
+    return { h, idx, originMatch, deterministic: isDeterministicDossier(h) }
   })
   const hasMatchingOrUnbound = scored.some(s => s.originMatch > 0)
   const filtered = hasMatchingOrUnbound ? scored.filter(s => s.originMatch > 0) : scored
+  // C9-A: when several repos share one live origin, host-derived deterministic leads (sca_config, then sibling_diff by
+  // severity) ALWAYS lead the host brief; origin specificity only orders the speculative (static_matrix / llm_audit) tail.
   filtered.sort((a, b) =>
-    b.originMatch - a.originMatch
-    || b.evidenceRank - a.evidenceRank
-    || ((b.h.priority ?? 0) - (a.h.priority ?? 0))
+    (Number(b.deterministic) - Number(a.deterministic))
+    || (a.deterministic ? 0 : b.originMatch - a.originMatch)
+    || compareDossiersDeterministicFirst(a.h, b.h)
+    || (b.originMatch - a.originMatch)
     || (a.idx - b.idx),
   )
   return filtered.map(s => s.h)

@@ -6,9 +6,23 @@ export interface RunWriteExchangeRow {
   method: string
   pathAndQuery: string
   status: number
+  /** Request header map (names are enough; values may be redacted). */
+  reqHeaders?: Readonly<Record<string, string>> | null
 }
 
 const READ_ONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE'])
+/** Request headers that mark an RPC dispatched through a page URL rather than a write to that document. */
+const PAGE_RPC_REQUEST_HEADERS: ReadonlySet<string> = new Set(['next-action'])
+
+/**
+ * C9-A: a Next.js Server Action (`POST <page>` + `Next-Action: <id>`) is an RPC routed through the page
+ * URL; it never modifies the HTML document at that path, so it must not lock out browser session refresh there.
+ */
+export function isPageRpcRequest(row: Pick<RunWriteExchangeRow, 'reqHeaders'>): boolean {
+  const headers = row.reqHeaders
+  if (!headers || typeof headers !== 'object') return false
+  return Object.keys(headers).some(name => PAGE_RPC_REQUEST_HEADERS.has(name.trim().toLowerCase()))
+}
 
 /** Only a 2xx/3xx answer to a state-changing request is treated as a route modification. */
 export function isRunMutationExchange(row: Pick<RunWriteExchangeRow, 'method' | 'status'>): boolean {
@@ -23,12 +37,13 @@ export function isRunMutationExchange(row: Pick<RunWriteExchangeRow, 'method' | 
  * Every entry is `<normalizedRequestOrigin><pathAndQuery>`, scoped to the origin the write was
  * SENT to. The redirect/final origin is never paired with the request path: a write to origin B
  * that redirects to origin A did not modify that path on A, and pairing them used to lock out
- * persona refresh on A's `/`. Rejected writes (4xx/5xx) and read-only methods are ignored.
+ * persona refresh on A's `/`. Rejected writes (4xx/5xx), read-only methods, and page-routed RPCs
+ * (Next.js Server Action `Next-Action` requests, see {@link isPageRpcRequest}) are ignored.
  */
 export function collectRunModifiedPaths(rows: Iterable<RunWriteExchangeRow>): string[] {
   const modified = new Set<string>()
   for (const row of rows) {
-    if (!isRunMutationExchange(row)) continue
+    if (!isRunMutationExchange(row) || isPageRpcRequest(row)) continue
     const path = row.pathAndQuery?.trim()
     if (!path || !path.startsWith('/') || path.startsWith('//')) continue
     const origin = normalizeScopeOrigin(row.origin)
