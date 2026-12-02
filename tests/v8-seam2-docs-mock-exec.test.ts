@@ -61,6 +61,7 @@ import { computeFindingFingerprint } from '../src/server/core/dedup/finding-fing
 import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { events, findings, replaySpecs } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
+import { isTerminalRunStatus } from '../src/shared/run-status.ts'
 import {
   VERIFY_NONCE_HEADER,
   VERIFY_RPC_HEADER,
@@ -956,6 +957,8 @@ test('Part B.2: Live Mock-LLM Execution wall-clock rotation creates <= 2 KB v8.h
       const cont = steps.find(s => s.dependsOnStepIds.includes(progressStep.id) && extractContinuationDepth(s) === 1)
       const stalled = steps.find(s => s.id === stalledStep.id)
       if (cont?.status === 'complete' && stalled?.status === 'complete') break
+      // A terminal run dispatches nothing further: stop waiting instead of idling to the deadline.
+      if (isTerminalRunStatus(storage.run(runId).status)) break
       await new Promise(r => setTimeout(r, 20))
     }
     await stopExecution(engine as never)
@@ -1267,6 +1270,8 @@ test('Part B.3: Concurrent cross-worker kovo_verify confirmations on redacted vs
       const steps = storage.listChainSteps(runId, run.goalRevision)
       const done = [step1.id, step2.id, step3.id].every(id => steps.find(s => s.id === id)?.status === 'complete')
       if (done) break
+      // A terminal run dispatches nothing further: stop waiting instead of idling to the deadline.
+      if (isTerminalRunStatus(storage.run(runId).status)) break
       await new Promise(r => setTimeout(r, 20))
     }
     await stopExecution(engine as never)

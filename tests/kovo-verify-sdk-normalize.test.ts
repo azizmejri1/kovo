@@ -53,6 +53,9 @@ function makeGrant(origin: string, port: number): Grant {
     allowLocalLab: true,
     allowedPorts: [port],
     tier: 3,
+    // Loopback fixture: lift the conservative tier-3 per-origin pacing (3 rps) so the broker's token
+    // bucket does not idle between the ~40 sequential SDK calls; pacing is not under test here.
+    maxRpsPerOrigin: 200,
     isStateChangeApproved: () => true,
     personas: new Map([['member_a', memberA]]),
     secrets: [],

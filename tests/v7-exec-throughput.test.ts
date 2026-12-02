@@ -21,6 +21,7 @@ import {
 } from '../src/server/execution.ts'
 import type { DispatchLaneStep } from '../src/server/execution.ts'
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
+import { isTerminalRunStatus } from '../src/shared/run-status.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
   makeStore,
@@ -218,7 +219,9 @@ test('Execution wires onProofObligation, onGapValidation, and assignedTargetRout
     while (Date.now() < deadline) {
       const evs = storage.client.prepare('SELECT kind FROM events WHERE run_id = ?').all(runId) as Array<{ kind: string }>
       if (evs.some(e => e.kind === 'agent.proof_obligation') && evs.some(e => e.kind === 'agent.gap_validation')) break
-      await new Promise(r => setTimeout(r, 40))
+      // A terminal run emits no further agent events: stop waiting instead of idling to the deadline.
+      if (isTerminalRunStatus(storage.run(runId).status)) break
+      await new Promise(r => setTimeout(r, 25))
     }
     await stopExecution(engine as never)
   })
