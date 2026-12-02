@@ -6,11 +6,12 @@
  *      walls) won slots on Wave-1 noise even though nothing behind the wall is reachable unauthenticated;
  *   2. dedicated high-signal cards (deterministic white-box leads) with little Wave-1 dynamic signal never qualified.
  * This module excludes (or heavily penalizes) predominantly edge-protected cards and boosts cards by deterministic
- * white-box signal density: confirmed SCA x config leads, `high` sibling-guard diffs, live extracted `Next-Action`
+ * white-box signal density: confirmed SCA x config leads, `high` sibling-guard diffs, CA-W1 corroborated (`signed_url_upload_policy` /
+ * `xff_ratelimit_bypass`) and header-presence / missing-gateway leads, live extracted `Next-Action`
  * routes on the card's origins, and Wave-1 `401` / `201` auth-boundary responses.
  */
 import type { CrownJewelAsset } from './asset-triage.ts'
-import { canonicalOrigin } from './asset-origin-split.ts'
+import { canonicalOrigin, corroboratedLeadKind, isHeaderPresenceOrGatewayLead } from './asset-origin-split.ts'
 export { countNextActionsByOrigin, normalizeEdgeProtectedOrigins } from './asset-origin-split.ts'
 
 /** A card whose route share on edge-protected origins exceeds this is "predominantly edge-protected". */
@@ -18,7 +19,7 @@ export const WAVE2_EDGE_PROTECTED_SHARE = 0.5
 /** Priority multiplier for a predominantly edge-protected card that still touched a live (non-edge) origin in Wave 1. */
 export const WAVE2_EDGE_PENALTY_FACTOR = 0.25
 /** Per-signal weights and per-card caps for the white-box density boost (bounded so one noisy card cannot dominate). */
-export const WAVE2_BOOST_WEIGHTS = { scaConfirmed: 4, highSiblingDiff: 3, nextActionRoute: 2, authBoundary: 1 } as const
+export const WAVE2_BOOST_WEIGHTS = { scaConfirmed: 4, highSiblingDiff: 3, corroboratedLead: 4, headerPresenceLead: 3, nextActionRoute: 2, authBoundary: 1 } as const
 const MAX_COUNTED_LEADS = 4, MAX_COUNTED_NEXT_ACTIONS = 3, MAX_COUNTED_AUTH_BOUNDARY = 4
 
 /** Share of the card's HTTP surface (routes, else listed origins) living on edge-protected origins; `0` when none are known. */
@@ -31,6 +32,10 @@ export function edgeProtectedShare(asset: Pick<CrownJewelAsset, 'origins' | 'rou
 
 export interface Wave2WhiteboxSignal {
   readonly scaConfirmed: number; readonly highSiblingDiff: number; readonly nextActionRoutes: number; readonly authBoundary: number
+  /** CA-W1: `signed_url_upload_policy` / `xff_ratelimit_bypass` corroborated leads (verified only by `verify_corroborated`). */
+  readonly corroboratedLeads: number
+  /** CA-W1: header-presence-only / missing-gateway leads NOT already counted as `high_sibling_diff` (no double boost). */
+  readonly headerPresenceLeads: number
 }
 
 /** Deterministic white-box + auth-boundary signal carried by one card (each component capped). */
@@ -42,6 +47,8 @@ export function wave2WhiteboxSignal(
   return {
     scaConfirmed: Math.min(MAX_COUNTED_LEADS, hyps.filter(h => h.leadSignal === 'confirmed_config_match').length),
     highSiblingDiff: Math.min(MAX_COUNTED_LEADS, hyps.filter(h => h.leadSignal === 'high_sibling_diff').length),
+    corroboratedLeads: Math.min(MAX_COUNTED_LEADS, hyps.filter(h => corroboratedLeadKind(h) !== null).length),
+    headerPresenceLeads: Math.min(MAX_COUNTED_LEADS, hyps.filter(h => h.leadSignal !== 'high_sibling_diff' && corroboratedLeadKind(h) === null && isHeaderPresenceOrGatewayLead(h)).length),
     nextActionRoutes: Math.min(MAX_COUNTED_NEXT_ACTIONS, nextActions),
     authBoundary: Math.min(MAX_COUNTED_AUTH_BOUNDARY, Math.max(0, Math.floor(authBoundaryResponses))),
   }
@@ -49,7 +56,8 @@ export function wave2WhiteboxSignal(
 
 export function wave2BoostOf(signal: Wave2WhiteboxSignal): number {
   const w = WAVE2_BOOST_WEIGHTS
-  return signal.scaConfirmed * w.scaConfirmed + signal.highSiblingDiff * w.highSiblingDiff + signal.nextActionRoutes * w.nextActionRoute + signal.authBoundary * w.authBoundary
+  return signal.scaConfirmed * w.scaConfirmed + signal.highSiblingDiff * w.highSiblingDiff + signal.corroboratedLeads * w.corroboratedLead
+    + signal.headerPresenceLeads * w.headerPresenceLead + signal.nextActionRoutes * w.nextActionRoute + signal.authBoundary * w.authBoundary
 }
 
 export interface Wave2CandidateInput {

@@ -13,7 +13,7 @@
  * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
  */
 import { runBoundedParallel } from '../run-safety-budgets.ts'
-import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, matchAppToOrigins, sharedNameTokens, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
+import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, isEnvTemplateSource, matchAppToOrigins, sharedNameTokens, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
   applyBasePath, applyBasePathToRouteToken, buildServerActionVerificationHint, enrichHypothesesWithServerActions,
@@ -78,6 +78,8 @@ export interface WhiteBoxPipelineResult {
   readonly hypotheses: readonly CodeGuidedHypothesis[]
   readonly planStats: WhiteBoxPlanStats
   readonly matrixStats: WhiteBoxStaticMatrixStats
+  /** Raw per-app SCA x config correlation results (Trivy + lockfile + config evidence) for host-side corroborated verification. */
+  readonly scaResults?: readonly ScaCorrelationResult[]
 }
 
 const WEB_SURFACES: ReadonlySet<WorkspaceAppUnit['surfaceKind']> = new Set(['web_api', 'web_fullstack', 'worker_service'])
@@ -100,12 +102,16 @@ function toAppUnit(app: WorkspaceAuditMatrix['apps'][number]): AppAuditUnit {
   const u = app.unit, segs = u.appId.split('/'), last = segs.pop() || u.appId
   // `<repo>/(root)` names its repo, not the literal root marker, for origin token matching.
   const name = last === '(root)' ? (segs.pop() || u.repoName) : last
-  const origins = u.inferredOrigins.filter(o => o.startsWith('http://') || o.startsWith('https://'))
-  const hostHints = uniq(u.originHints.filter(h => h.kind === 'hostname').map(h => h.value))
+  // CA-W1: example env files often name UPSTREAM services; they stay weak `envOrigins` hints that never outrank a repo binding.
+  const isHttp = (o: string): boolean => o.startsWith('http://') || o.startsWith('https://')
+  const declared = u.originHints.filter(h => !isEnvTemplateSource(h.source)), fromEnv = u.originHints.filter(h => isEnvTemplateSource(h.source))
+  const origins = uniq(declared.filter(h => h.kind === 'origin' && isHttp(h.value)).map(h => h.value))
+  const envOrigins = uniq(fromEnv.filter(h => h.kind === 'origin' && isHttp(h.value)).map(h => h.value)).filter(o => !origins.includes(o))
+  const hostHints = uniq(declared.filter(h => h.kind === 'hostname').map(h => h.value))
   const basePaths = uniq(u.originHints.filter(h => h.kind === 'base_path').map(h => h.value))
   return {
     appId: u.appId, relRoot: app.relRoot, name, ...(u.frameworks[0] ? { framework: u.frameworks[0] } : {}), ...(origins.length > 0 ? { origins } : {}),
-    ...(hostHints.length > 0 ? { hostHints } : {}), ...(basePaths.length > 0 ? { basePaths } : {}),
+    ...(hostHints.length > 0 ? { hostHints } : {}), ...(basePaths.length > 0 ? { basePaths } : {}), ...(envOrigins.length > 0 ? { envOrigins } : {}),
   }
 }
 
@@ -207,6 +213,7 @@ interface ScaPhaseResult {
   readonly leads: ScaLeadSummary[]; readonly basePathsByApp: ReadonlyMap<string, string>
   readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly scanned: number; readonly skipped: number
   readonly trivy: TrivyStatus; readonly trivyErrors: number; readonly trivyAppStatus: Partial<Record<TrivyStatus, number>>; readonly firstError?: string
+  readonly results: readonly ScaCorrelationResult[]
 }
 
 async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], input: WhiteBoxPipelineInput): Promise<ScaPhaseResult> {
@@ -227,11 +234,11 @@ async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], 
   const leads: ScaLeadSummary[] = []
   const basePathsByApp = new Map<string, string>()
   let confirmed = 0, plausible = 0, errors = 0, scanned = 0, trivyErrors = 0, trivy: TrivyStatus = 'not_run', firstError: string | undefined
-  const trivyAppStatus: Partial<Record<TrivyStatus, number>> = {}
+  const trivyAppStatus: Partial<Record<TrivyStatus, number>> = {}, results: ScaCorrelationResult[] = []
   settled.forEach((s, i) => {
     if (!s.ok) { errors += 1; firstError ??= `${selected[i]!.unit.appId}: ${errText(s.error)}`; return }
     if (!s.value) return
-    scanned += 1
+    scanned += 1; results.push(s.value)
     const appId = selected[i]!.unit.appId
     const fallbackBp = normalizeBasePath(selected[i]!.unit.originHints.find(h => h.kind === 'base_path')?.value)
     const effectiveBp = normalizeBasePath(s.value.basePath || fallbackBp)
@@ -249,7 +256,7 @@ async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], 
     plausible += mapped.filter(l => l.matchKind !== 'confirmed_config_match').length
     leads.push(...mapped.slice(0, MAX_SCA_LEADS_PER_APP))
   })
-  return { leads, basePathsByApp, confirmed, plausible, errors, scanned, skipped, trivy, trivyErrors, trivyAppStatus, ...(firstError ? { firstError } : {}) }
+  return { leads, basePathsByApp, confirmed, plausible, errors, scanned, skipped, trivy, trivyErrors, trivyAppStatus, results, ...(firstError ? { firstError } : {}) }
 }
 
 /**
@@ -278,7 +285,8 @@ const lowerOrigins = (xs: readonly string[]): string[] => uniq(xs.map(o => o.tri
  * hypothesis whose app unit has a discriminating binding (cross-origin hops stay intact). Otherwise (missing, out of scope,
  * or the undiscriminated `origins[0]` fallback of an app bound to every origin) the origin is
  * re-derived from the unit's binding, then the shared {@link matchAppToOrigins} name-token matcher, then a single-origin
- * scope. Nothing is guessed when no signal discriminates: the hypothesis keeps its prior in-scope origin or stays unbound.
+ * scope. Nothing is guessed when no signal discriminates: the hypothesis keeps its prior in-scope origin (unless it is the
+ * undiscriminated unit's positional `origins[0]` stamp, which is dropped) or stays unbound.
  */
 export function bindHypothesisOrigins(
   hypotheses: readonly CodeGuidedHypothesis[], units: readonly AppAuditUnit[], allowedOrigins: readonly string[],
@@ -312,11 +320,14 @@ export function bindHypothesisOrigins(
     const unitOrigins = lowerOrigins(unit?.origins ?? []).filter(o => allowed.includes(o))
     const discriminating = unitOrigins.length > 0 && unitOrigins.length < allowed.length
     if (current && allowed.includes(current) && (current === named || allowed.length === 1 || discriminating)) return h
+    // CA-W1: an undiscriminated unit's `origins[0]` (bound to every origin) is a positional fallback stamp, never evidence.
+    const fallbackStamp = !discriminating && unitOrigins.length > 1 && current === unitOrigins[0]
     const bound = (named && allowed.includes(named) ? named : undefined)
       ?? (discriminating ? unitOrigins[0] : undefined)
       ?? (unit ? byName(unit) : undefined)
-      ?? (current && allowed.includes(current) ? current : undefined)
+      ?? (current && allowed.includes(current) && !fallbackStamp ? current : undefined)
       ?? (allowed.length === 1 ? allowed[0] : undefined)
+    if (!bound && fallbackStamp) { const { origin: _dropped, ...rest } = h; return rest }
     return bound && bound !== h.origin ? { ...h, origin: bound } : h
   })
 }
@@ -335,7 +346,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const frameworkOf = new Map(apps.map(a => [a.unit.appId, a.unit.frameworks[0]] as const))
   const auditableIds = new Set(auditable.map(a => a.unit.appId))
 
-  let sca: ScaPhaseResult = { leads: [], basePathsByApp: new Map(), confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run', trivyErrors: 0, trivyAppStatus: {} }
+  let sca: ScaPhaseResult = { leads: [], basePathsByApp: new Map(), confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run', trivyErrors: 0, trivyAppStatus: {}, results: [] }
   if (auditable.length > 0 && !input.signal?.aborted) {
     try { sca = await runScaPhase(input.repoDir, auditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
   }
@@ -375,7 +386,14 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   })
 
   let hypotheses: CodeGuidedHypothesis[] = [...planned.hypotheses], deterministicAppended = 0
-  const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
+  // CA-W1: the WB-1 matrix already holds every repo's static routes; feed them so route overlap scores without a second walk.
+  const repoKeyOf = new Map(apps.map(a => [a.unit.appId, a.repoKey] as const)), repoRoutePaths = new Map<string, string[]>()
+  for (const r of matrix?.routes ?? []) {
+    const key = repoKeyOf.get(r.appId)
+    if (!key || !r.path.startsWith('/')) continue
+    const list = repoRoutePaths.get(key); if (list) list.push(r.path); else repoRoutePaths.set(key, [r.path])
+  }
+  const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, repoRoutePaths, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0)) {
     // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
@@ -413,7 +431,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   }
   try { input.onPlanStats?.(planStats) } catch { /* observer only */ }
   try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }
-  return { hypotheses, planStats, matrixStats }
+  return { hypotheses, planStats, matrixStats, ...(sca.results.length > 0 ? { scaResults: sca.results } : {}) }
 }
 
 /** Human-readable one-liner for the `v9.option7.wb_static_matrix` run event (counts only). */

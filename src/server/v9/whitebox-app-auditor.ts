@@ -11,7 +11,7 @@ import { basename, join } from 'node:path'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
-import { correlateRepoOrigins, detectRepoLayout, matchAppToOrigins, sharedNameTokens, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
+import { backfillScaLeadMetadata, correlateRepoOrigins, detectRepoLayout, discriminatingOrigin, matchAppToOrigins, sharedNameTokens, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { readJailedSourceWindow } from './source-tools.ts'
@@ -43,7 +43,7 @@ export interface AppAuditUnit {
   readonly appId: string; readonly relRoot: string; readonly name?: string; readonly framework?: string
   readonly origins?: readonly string[]; readonly entryFiles?: readonly string[]
   /** Hostnames / `basePath`s declared by the app's own deploy config (WB-1 origin hints), used for origin binding. */
-  readonly hostHints?: readonly string[]; readonly basePaths?: readonly string[]
+  readonly hostHints?: readonly string[]; readonly basePaths?: readonly string[]; /** Example-env (`.env.template`) origins: weak, never outrank a repo binding. */ readonly envOrigins?: readonly string[]
 }
 /** Optional static route matrix entry (e.g. from Stream WB-1 `static-route-matrix`). */
 export interface StaticRouteSummary {
@@ -198,11 +198,10 @@ export function hasWorkspaceMonorepoApps(repoDir: string, layout?: RepoLayout): 
   return resolved.kind === 'repo_parent' && resolved.repos.some(repo => listWorkspaceSubApps(join(root, repo.relRoot), repo.relRoot).length >= 2)
 }
 
-const normalizeOrigins = (origins: readonly string[]): string[] =>
-  [...new Set(origins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
+const normalizeOrigins = (origins: readonly string[]): string[] => [...new Set(origins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
 
 type LiveRouteRef = { readonly origin: string; readonly pathTemplate: string }
-type UnitOriginSeed = { appId: string; relRoot: string; name?: string; origins?: readonly string[]; hostHints?: readonly string[]; basePaths?: readonly string[] }
+type UnitOriginSeed = { appId: string; relRoot: string; name?: string; origins?: readonly string[]; hostHints?: readonly string[]; basePaths?: readonly string[]; envOrigins?: readonly string[] }
 const unitTokenName = (u: { appId: string; name?: string }): string => u.name ?? (u.appId.split('/').pop() || u.appId)
 
 function resolveUnitOrigins(
@@ -230,6 +229,7 @@ function resolveUnitOrigins(
   const appOrigins = appMatch ? filterAllowed(appMatch.origins) : []
   if (appOrigins.length > 0) return appOrigins
   if (repoOrigins.length > 0) return repoOrigins
+  const envOrigins = filterAllowed(unit.envOrigins ?? []); if (envOrigins.length > 0) return envOrigins // CA-W1: weakest explicit hint
   const tok = (unit.name ?? unit.appId).toLowerCase()
   const hostMatched = allowedOrigins.filter(o => { try { return tok.length >= 3 && new URL(o).hostname.toLowerCase().includes(tok) } catch { return false } })
   return hostMatched.length > 0 ? hostMatched : [...allowedOrigins]
@@ -434,7 +434,7 @@ export function promoteDeterministicHypotheses(input: {
   const out: CodeGuidedHypothesis[] = []
   for (const a of input.guardAnomalies ?? []) {
     if (a.severity !== 'high' && a.confidence !== 'high' && !ALWAYS_PROMOTE_ANOMALY_KINDS.has(a.kind)) continue
-    const unit = unitFor(a.appId, a.file), origin = unit?.origins?.[0] ?? normOrigins[0], bp = normalizeBasePath(unit?.basePaths?.[0])
+    const unit = unitFor(a.appId, a.file), origin = discriminatingOrigin(unit?.origins, normOrigins), bp = normalizeBasePath(unit?.basePaths?.[0])
     const method = a.method.trim().toUpperCase() || 'POST', pathTemplate = bp ? applyBasePath(bp, normalizePathTemplate(a.path)) : normalizePathTemplate(a.path)
     const authState = inferAnomalyAuthState(a), missing = a.missingGuards.join(', ') || 'sibling_guard', peers = a.peerRoutes?.slice(0, 3).map(r => (bp ? applyBasePathToRouteToken(bp, r) : r)).join(', ')
     const isHeaderOnly = a.kind === 'missing_gateway_vs_siblings' || a.authStrength === 'header_presence_only'
@@ -456,7 +456,7 @@ export function promoteDeterministicHypotheses(input: {
   for (const s of input.scaLeads ?? []) {
     if (s.matchKind !== 'confirmed_config_match') continue
     const unit = unitFor(s.appId, s.file), bp = normalizeBasePath(s.basePath ?? unit?.basePaths?.[0]), route0 = s.routes?.find(r => !/\{[^}]*\}/.test(r)) ?? s.routes?.[0], parsedRoute = route0 ? parseRouteToken(route0) : {}
-    const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined, origin = parsedRoute.origin ?? unit?.origins?.[0] ?? normOrigins[0]
+    const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined, origin = parsedRoute.origin ?? discriminatingOrigin(unit?.origins, normOrigins)
     const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : (route0 ? (bp ? applyBasePathToRouteToken(bp, route0) : route0) : undefined)
     const baseHint: VerificationHint = s.verificationHint ?? {
       controlVsVariant: `Verify configured ${s.packageName}${s.version ? `@${s.version}` : ''} behavior at ${normRel(s.file)} with a benign control request vs protocol/header variant.`,
@@ -501,7 +501,7 @@ function buildShardPrompts(input: {
     '- Strictly defensive QA framing: describe control-vs-variant verification checks and required protocol headers, NEVER raw exploit payloads.',
     '- Use ONLY the Allowed Live Origins and Allowed Personas listed below. Cite exact METHOD /path routes and exact file:line locations visible in the source.',
     followUpRule,
-    `- Finalize by calling "${PLANNER_TOOL_NAME}" with { "hypotheses": [...] } including: title, assetKey, priority (1..100), routes, steps, invariant, sourceFiles, relatedFiles, evidenceSource ("static_matrix"|"sibling_diff"|"sca_config"|"llm_audit"), authState ("anon"|"self_register"|"user"|"cross_tenant"|"admin"), and verificationHint ({ requiredHeaders, actionId, selfRegisterEndpoint, controlVsVariant, inspectSignal }).`,
+    `- Finalize by calling "${PLANNER_TOOL_NAME}" with { "hypotheses": [...] } including: title, assetKey, priority (1..100), routes, steps, invariant, sourceFiles, relatedFiles, evidenceSource ("static_matrix"|"sibling_diff"|"sca_config"|"llm_audit"), authState ("anon"|"self_register"|"user"|"cross_tenant"|"admin"), verificationHint ({ requiredHeaders, actionId, selfRegisterEndpoint, controlVsVariant, inspectSignal }), and for every "sca_config" item the exact packageName and advisoryId of the SCA lead it verifies.`,
   ].join('\n')
   const unreadSection = input.packed.unreadFiles.length > 0 ? `## Unread App Files Available via ${READ_APP_FILES_TOOL_NAME}\n${input.packed.unreadFiles.map(f => `- ${f}`).join('\n')}` : ''
   const userPrompt = [
@@ -579,7 +579,7 @@ function fulfillFollowUpReads(appAbsRoot: string, unitRelRoot: string, requests:
 
 function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, allowedOrigins: readonly string[], pathCtx?: ShardPathContext): { hypotheses: CodeGuidedHypothesis[]; dropped: number } {
   const salvaged = salvageHypothesisItems(rawItems); let dropped = salvaged.dropped // C11-A: one malformed item never discards its siblings
-  const normOrigins = normalizeOrigins(allowedOrigins), unitOrigins = unit.origins && unit.origins.length > 0 ? unit.origins : normOrigins, bp = normalizeBasePath(unit.basePaths?.[0])
+  const normOrigins = normalizeOrigins(allowedOrigins), unitOrigin = discriminatingOrigin(unit.origins, normOrigins), bp = normalizeBasePath(unit.basePaths?.[0])
   const resolveFile = (f: string): string | undefined => resolveShardFilePath(f, unit.relRoot, pathCtx)
   const out: CodeGuidedHypothesis[] = []
   for (const item of salvaged.items) {
@@ -595,7 +595,7 @@ function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, a
       const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : parseSourceFileRef(nonEmptyStr(item.file) ?? '')
       const fullFile = parsedFile.file ? resolveFile(parsedFile.file) : undefined
       const stepsLower = steps.join(' ').toLowerCase()
-      const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? unitOrigins[0] ?? normOrigins[0])
+      const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? unitOrigin)
       const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 88))
       const invariant = nonEmptyStr(item.invariant), assetKey = normalizeAssetKey(nonEmptyStr(item.assetKey) ?? nonEmptyStr(item.category))
       const sinkKind = (invariant ? INVARIANT_TO_SINK[invariant.toLowerCase()] : undefined) ?? (assetKey ? INVARIANT_TO_SINK[assetKey.toLowerCase()] : undefined)
@@ -618,7 +618,7 @@ async function runOneAppShard(params: {
   readonly staticContext: string; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
   readonly turnDriver: Option7TurnDriver; readonly plannerAsset: CrownJewelAsset
   readonly maxFollowUpTurns: number; readonly deterministicCount: number; readonly signal?: AbortSignal
-  readonly knownRoots?: readonly string[]
+  readonly knownRoots?: readonly string[]; readonly scaLeads?: readonly ScaLeadSummary[]
 }): Promise<{ hypotheses: CodeGuidedHypothesis[]; result: AppShardAuditResult }> {
   const startedAt = Date.now(), origins = params.unit.origins && params.unit.origins.length > 0 ? params.unit.origins : params.allowedOrigins
   const { systemPrompt, userPrompt } = buildShardPrompts({
@@ -682,7 +682,7 @@ async function runOneAppShard(params: {
       }
       break
     }
-    const { hypotheses, dropped } = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins, { repoRoot: params.repoRoot, knownRoots: params.knownRoots ?? [] })
+    const normalized = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins, { repoRoot: params.repoRoot, knownRoots: params.knownRoots ?? [] }), dropped = normalized.dropped, hypotheses = backfillScaLeadMetadata(normalized.hypotheses, params.scaLeads ?? [])
     const status: AppShardAuditStatus = extracted.source === 'recovered_truncated_json' ? 'recovered_truncated'
       : (extracted.source === 'parse_error' || extracted.source === 'empty') ? 'parse_error' : 'ok'
     return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, ...(dropped > 0 ? { droppedItems: dropped } : {}), followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
@@ -749,7 +749,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     filesPackedPerApp[unit.appId] = packed.relPaths.length; charsPackedPerApp[unit.appId] = packed.sourceChars
     walkTruncated ||= packed.walkTruncated; if (packed.packTruncated) appBudgetsTruncated += 1
     if (walk.files.length > packed.relPaths.length && (orgFilesUsed >= budgets.orgMaxFiles || orgCharsUsed >= budgets.orgMaxChars)) orgBudgetTruncated = true
-    return { shardIndex: idx + 1, unit, packed, staticContext: buildStaticContextBlock(unit, routes, anomalies, scaLeads, input.authXRay), deterministicCount: detCountByApp.get(unit.appId) ?? 0 }
+    return { shardIndex: idx + 1, unit, packed, scaLeads, staticContext: buildStaticContextBlock(unit, routes, anomalies, scaLeads, input.authXRay), deterministicCount: detCountByApp.get(unit.appId) ?? 0 }
   })
 
   const plannerAsset: CrownJewelAsset = {

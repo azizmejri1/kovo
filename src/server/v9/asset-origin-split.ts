@@ -6,6 +6,7 @@
  */
 import type { CodeAuditHypothesis } from './asset-triage.ts'
 import type { GridRoute } from './proxy-grid.ts'
+import { hasCorroboratedModernSaasLead } from './probing-helpers.ts'
 
 export function isHttpOrigin(origin: string): boolean {
   const lower = origin.trim().toLowerCase()
@@ -66,9 +67,37 @@ export function dedicatedOriginCap(maxAssets: number): number {
   return Math.max(0, Math.min(budget - MIN_CATEGORY_COVERAGE_CARDS, wanted))
 }
 
-/** True for a deterministic white-box lead strong enough to earn a dedicated origin-scoped asset card. */
+/** White-box promoted / sharded leads carry these fields structurally (CodeGuidedHypothesis superset of CodeAuditHypothesis). */
+type WhiteBoxLeadFields = { readonly anomalyKind?: unknown; readonly authStrength?: unknown; readonly evidenceSource?: unknown }
+const lowerField = (v: unknown): string => (typeof v === 'string' ? v.toLowerCase() : '')
+
+/**
+ * CA-W1: modern-SaaS corroborated lead (`signed_url_upload_policy` / `xff_ratelimit_bypass`, confirmed only by
+ * `verify_corroborated`) — the same classifier the prompt views use. SCA leads are covered by `confirmed_config_match`.
+ */
+export function corroboratedLeadKind(h: CodeAuditHypothesis): 'signed_url_upload_policy' | 'xff_ratelimit_bypass' | null {
+  const { anomalyKind, evidenceSource } = h as WhiteBoxLeadFields
+  const kind = hasCorroboratedModernSaasLead({
+    origin: h.origin, sinkKind: h.sinkKind, authCheck: h.authCheck,
+    ...(typeof anomalyKind === 'string' ? { anomalyKind } : {}),
+  })
+  return evidenceSource === 'sca_config' || kind === 'sca_corroborated_cve' ? null : kind
+}
+
+/** CA-W1: header-presence-only guard or missing gateway hop vs siblings (mirrors the prompt-view classifier). */
+export function isHeaderPresenceOrGatewayLead(h: CodeAuditHypothesis): boolean {
+  const { anomalyKind, authStrength } = h as WhiteBoxLeadFields
+  if (anomalyKind === 'missing_gateway_vs_siblings' || authStrength === 'header_presence_only') return true
+  const text = `${lowerField(h.authCheck)} ${lowerField(h.detail)}`
+  return text.includes('header_presence_only') || text.includes('missing_gateway_vs_siblings')
+}
+
+/**
+ * True for a white-box lead strong enough to earn a dedicated origin-scoped asset card: deterministic `confirmed_config_match`
+ * / `high_sibling_diff`, CA-W1 corroborated modern-SaaS leads, and header-presence / missing-gateway auth-boundary leads.
+ */
 export function isHighSignalHypothesis(h: CodeAuditHypothesis): boolean {
-  return h.leadSignal === 'confirmed_config_match' || h.leadSignal === 'high_sibling_diff'
+  return h.leadSignal === 'confirmed_config_match' || h.leadSignal === 'high_sibling_diff' || corroboratedLeadKind(h) !== null || isHeaderPresenceOrGatewayLead(h)
 }
 
 /** C13-A: `high` sibling-guard lead on an auth boundary (missing gateway / missing auth hop, or header-presence-only guard). */
@@ -117,7 +146,7 @@ export function splitHighSignalOrigins(
       const o = hypothesisHttpOrigin(h)
       if (!o || !isHighSignalHypothesis(h) || edgeProtected.has(o)) continue
       const prev = byOrigin.get(o) ?? { leads: 0, authBoundary: 0, maxPriority: 0 }
-      byOrigin.set(o, { leads: prev.leads + 1, authBoundary: prev.authBoundary + (isAuthBoundarySiblingLead(h) ? 1 : 0), maxPriority: Math.max(prev.maxPriority, h.priority ?? 0) })
+      byOrigin.set(o, { leads: prev.leads + 1, authBoundary: prev.authBoundary + (isAuthBoundarySiblingLead(h) || isHeaderPresenceOrGatewayLead(h) ? 1 : 0), maxPriority: Math.max(prev.maxPriority, h.priority ?? 0) })
     }
     // C13-A: the keep->=1-origin rule only protects category coverage of a PLAIN (lead-free) origin; when every origin of a
     // small card is a split candidate, each may split (the emptied parent is dropped) — otherwise the weaker candidate is
