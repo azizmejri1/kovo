@@ -13,7 +13,8 @@ import type { Finding, HttpMethod } from '../../domain.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '../boundary/custody/principal.ts'
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
-import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
+import { authorizeStateChange, type StateChangeApprovalContext } from '../boundary/transport/approval-judge.ts'
+import { BrokerDenied, type BrokerAuditMeta, type BrokerExchangeResult, type BrokerHttpRequest, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
 import { redact, type NamedSecret } from '../redact.ts'
@@ -31,6 +32,7 @@ import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../ve
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import { HostTimeoutBreaker, hostCoverageOutcome, normalizeBreakerOrigin, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
@@ -54,6 +56,11 @@ export interface V9LiveSeamHost {
   readonly profiles: readonly ResolvedModelProfile[]; readonly signal: AbortSignal
   readonly permitted: (run: Run, origin: string) => boolean
   readonly turnTimeouts?: V9TurnTimeoutOverrides; readonly runCodeAudit?: (run: Run, signal: AbortSignal) => Promise<unknown>
+  /** Per-host timeout breaker tuning (defaults: 12s per probe, quarantine after 2 consecutive timeouts). */
+  readonly hostTimeouts?: HostTimeoutBreakerOptions
+  /** Register the v9 worker as live-owned (claim registry) -> release. Only then is it marked `running`: an
+   * unowned `running` row is reaped as "no live owner handle", so without this hook it stays `queued`. */
+  readonly claimLiveAssignment?: (assignment: Assignment) => (() => void) | null
 }
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
@@ -403,11 +410,44 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   }
 }
 
-function buildV9Grant(host: V9LiveSeamHost, run: Run, assignmentId: string, personas: Map<string, ResolvedPersona>, secrets: NamedSecret[]): Grant {
+/** Stable, actionable denial code for an unapproved public-target state change (kept in audit meta + events). */
+export const V9_STATE_CHANGE_DENIAL_CODE = 'state_change_requires_approval'
+
+/** Preserve EVERY string field of broker audit meta (re-redacted, bounded) so denial context is never dropped. */
+function auditMetaDetail(meta: BrokerAuditMeta | undefined, secrets: readonly NamedSecret[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(meta ?? {})) {
+    const c = typeof v === 'string' ? redact(v, secrets).replace(/[\r\n\0]+/g, ' ').trim() : ''; if (c) out[k] = c.length > 512 ? `${c.slice(0, 512)}…` : c }
+  if (out.reason && !out.code && /approval required/i.test(out.reason)) out.code = V9_STATE_CHANGE_DENIAL_CODE
+  return out
+}
+
+/** Public Tier-3 state change: active operator lease (shared `authorizeStateChange`, as v8), else Tier-3 `yolo` (never `prod_readonly`
+ * or race/RCE/compressed/method-override shapes). Denials emit an explicit `state_change_requires_approval` event; never silent. */
+function authorizePublicStateChange(host: V9LiveSeamHost, f: Run, assignmentId: string, secrets: readonly NamedSecret[], denied: Set<string>,
+  origin: string, method: string, pathAndQuery: string, c?: StateChangeApprovalContext): boolean {
+  if (authorizeStateChange({ runId: f.id, origin, method, pathAndQuery, scopeRevision: f.scopeRevision, context: c ?? null, leaseAuthorizes: host.storage.approvalLeaseAuthorizer(f.id) }).approved) return true
+  const preview = redact(`${method.toUpperCase()} ${origin}${pathAndQuery}`, secrets).slice(0, 400), readOnlyEnv = f.environmentMode === 'prod_readonly'
+  const hardEscalation = !c || Boolean(c.isRaceBurst || c.isRceProof || c.hasCompressedBody || c.hasMethodOverride), worker = host.storage.worker(assignmentId)
+  if (f.capabilityTier >= 3 && f.approvalPolicy === 'yolo' && !readOnlyEnv && !hardEscalation && worker) {
+    host.storage.recordAutoApprovalDecision(f, worker, { origin, method, pathAndQuery, personaHandle: c?.personaHandle ?? null, rationale: 'v9 Option 7 autonomous Tier-3 state change',
+      requestPreview: preview, decision: 'approved', decidedBy: 'auto-yolo', riskLevel: 'medium', policyNote: 'Autonomous (yolo) policy on an approved in-scope origin; broker hard invariants enforced.', secrets })
+    return true
+  }
+  const detail = readOnlyEnv ? 'prod_readonly environment never permits state changes' : f.capabilityTier < 3 ? 'run capability tier is below 3' : f.approvalPolicy === 'strict' ? 'strict approval policy'
+    : f.approvalPolicy === 'yolo' ? 'request shape always requires explicit human approval' : 'no active approval lease for this route'
+  const key = `${origin} ${method.toUpperCase()} ${pathAndQuery} ${detail}`
+  if (!denied.has(key) && denied.size < 200 && denied.add(key)) host.storage.event(f.id, 'v9.state_change_denied', `v9 state change denied (${V9_STATE_CHANGE_DENIAL_CODE}): ${preview}`, { assignmentId, origin, method: method.toUpperCase(),
+    path: redact(pathAndQuery, secrets).slice(0, 512), reason: V9_STATE_CHANGE_DENIAL_CODE, code: V9_STATE_CHANGE_DENIAL_CODE, detail })
+  return false
+}
+
+export function buildV9Grant(host: V9LiveSeamHost, run: Run, assignmentId: string, personas: Map<string, ResolvedPersona>, secrets: NamedSecret[]): Grant {
   const project = host.storage.project(run.projectId)
   const allowLocalLab = project.environment === 'local-lab'
   const permittedAtAdmission = new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin))
   const readMaxRps = (): number => { try { return host.storage.run(run.id)?.maxRpsPerOrigin ?? run.maxRpsPerOrigin } catch { return run.maxRpsPerOrigin } }
+  const deniedStateChanges = new Set<string>()
   return {
     tier: run.capabilityTier, tenantId: project.tenantId,
     get maxRpsPerOrigin() { return readMaxRps() }, getMaxRpsPerOrigin: readMaxRps,
@@ -421,24 +461,26 @@ function buildV9Grant(host: V9LiveSeamHost, run: Run, assignmentId: string, pers
       if (host.signal.aborted) return false
       try { const f = host.storage.run(run.id); return f.status === 'running' && permittedAtAdmission.has(origin) && host.permitted(f, origin) } catch { return false }
     },
-    isStateChangeApproved: origin => {
+    isStateChangeApproved: (origin, method, pathAndQuery, context) => {
       if (host.signal.aborted) return false
       try {
         const f = host.storage.run(run.id)
-        return f.status === 'running' && allowLocalLab && process.env.KOVO_ALLOW_LOCAL_LAB === '1'
-          && f.capabilityTier >= 3 && (f.approvalPolicy ?? 'auto_review') !== 'strict'
-          && permittedAtAdmission.has(origin) && host.permitted(f, origin)
+        if (f.status !== 'running' || !permittedAtAdmission.has(origin) || !host.permitted(f, origin)) return false
+        if (allowLocalLab) return process.env.KOVO_ALLOW_LOCAL_LAB === '1' && f.capabilityTier >= 3 && (f.approvalPolicy ?? 'auto_review') !== 'strict'
+        return authorizePublicStateChange(host, f, assignmentId, secrets, deniedStateChanges, origin, method, pathAndQuery, context)
       } catch { return false }
     },
-    audit: (action, target, status) => {
-      try { host.storage.event(run.id, `broker.${action}`, `v9 broker ${action}: ${target.slice(0, 180)}`, { assignmentId, ...(status !== undefined ? { status } : {}) }) } catch { /* ignore */ }
+    audit: (action, target, status, meta) => {
+      const d = auditMetaDetail(meta, secrets), what = [d.method, d.path, 'on'].filter(Boolean).join(' ')
+      const message = `v9 broker ${action}: ${what === 'on' ? '' : `${what} `}${target.slice(0, 180)}${d.reason ? ` (${d.reason.slice(0, 180)})` : ''}`
+      try { host.storage.event(run.id, `broker.${action}`, message, { assignmentId, origin: target, ...(status !== undefined ? { status } : {}), ...d }) } catch { /* ignore if closed */ }
     },
   }
 }
 
 interface V9EgressCtx {
   readonly host: V9LiveSeamHost; readonly run: Run; readonly assignmentId: string; readonly grant: Grant; readonly secrets: readonly NamedSecret[]
-  readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly deadlineMs: number }
+  readonly metrics: V9LiveMetrics; readonly recordedExchanges: RecordedRequestExchange[]; readonly deadlineMs: number; readonly breaker: HostTimeoutBreaker }
 
 /** Engine request -> broker request (persona injection by the broker; raw bytes only via the host-only hook). */
 function toBrokerRequest(e: V9EgressCtx, req: EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
@@ -471,11 +513,16 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
     stateMutated: MUTATION_METHODS.has(res.method.toUpperCase()) && res.status >= 200 && res.status < 300 }, raw)
 }
 
+/** Per-host timeout breaker around one live send (fail fast on quarantine; ONE `host.quarantined` event per trip). */
+const viaHostBreaker = <T>(e: V9EgressCtx, origin: string, send: () => Promise<T>): Promise<T> => sendThroughHostBreaker(e.breaker, origin, { aborted: () => e.host.signal.aborted,
+  emitQuarantined: (msg, detail) => { try { e.host.storage.event(e.run.id, 'host.quarantined', msg, { assignmentId: e.assignmentId, ...detail }) } catch { /* ignore if closed */ } } }, send)
+
 const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async (req: EngineHttpRequest): Promise<EngineHttpResponse> => {
   assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
   let raw: RawResponseCapture | null = null
-  const { brokerReq, usePersona } = toBrokerRequest(e, req, r => { raw = r })
-  return recordV9Exchange(e, req, usePersona, await e.host.broker.executeHttp(brokerReq, e.grant, e.host.signal), raw)
+  const { brokerReq, usePersona } = toBrokerRequest(e, req, r => { raw = r }, e.breaker.requestTimeoutMs)
+  const res = await viaHostBreaker(e, req.origin, () => e.host.broker.executeHttp(brokerReq, e.grant, e.host.signal))
+  return recordV9Exchange(e, req, usePersona, res, raw)
 }
 
 /** Synchronized burst through broker `executeRaceBurst` (kill switch, scope, tier/approval, rps, audit) + up-front request-budget charge. */
@@ -484,8 +531,8 @@ const createV9BrokerRaceTransport = (e: V9EgressCtx): Option7RaceTransport => as
   const fresh = e.host.storage.run(e.run.id)
   if (fresh.budgetRequests > 0 && fresh.spentRequests + req.count > fresh.budgetRequests) throw new BrokerDenied(`race_burst of ${req.count} request(s) would exceed the run request budget (${fresh.spentRequests}/${fresh.budgetRequests}).`)
   const raws: Array<RawResponseCapture | null> = Array.from({ length: req.count }, () => null)
-  const built = raws.map((_, i) => toBrokerRequest(e, req, r => { raws[i] = r }, req.timeoutMs))
-  const { results } = await e.host.broker.executeRaceBurst(built.map(b => b.brokerReq), e.grant, e.host.signal)
+  const built = raws.map((_, i) => toBrokerRequest(e, req, r => { raws[i] = r }, req.timeoutMs ?? e.breaker.requestTimeoutMs))
+  const { results } = await viaHostBreaker(e, req.origin, () => e.host.broker.executeRaceBurst(built.map(b => b.brokerReq), e.grant, e.host.signal))
   return results.map((res, i) => recordV9Exchange(e, req, built[i]?.usePersona ?? false, res, raws[i] ?? null))
 }
 
@@ -667,6 +714,19 @@ function createV9KernelVerifier(
   }
 }
 
+/** Per-origin coverage at finalize: fact per probed/quarantined approved origin + closed per-asset investigation (`failed` if quarantined). */
+function recordV9OriginCoverage(host: V9LiveSeamHost, run: Run, primary: Assignment, breaker: HostTimeoutBreaker, secrets: readonly NamedSecret[]): void {
+  const stats = new Map(breaker.originStats().map(st => [st.origin, st]))
+  for (const asset of run.candidates.filter(c => run.approved.includes(c.id))) {
+    const st = stats.get(normalizeBreakerOrigin(asset.origin)), outcome = st ? hostCoverageOutcome(st) : ''
+    if (!st || (st.responses === 0 && !st.quarantined)) continue
+    const worker = asset.id === primary.assetId ? primary : host.storage.makeWorker(run, 'investigation', asset, 'Option 7 v9 Origin Sweep', `v9 Option 7 sweep coverage for ${asset.origin}.`)
+    if (worker !== primary) host.storage.updateWorker(worker.id, { status: st.quarantined ? 'failed' : 'complete', lease: null, leaseExpiresAt: null, outcome })
+    host.storage.addFact(run, worker, { kind: 'note', origin: asset.origin, summary: `v9 origin coverage: ${outcome}`,
+      data: { v9OriginStatus: st.quarantined ? 'quarantined' : 'probed', responses: st.responses, timeouts: st.timeouts }, secrets })
+  }
+}
+
 /** Build the complete live Option 7 v9 execution seam for an authorized `Execution` run. */
 export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7ExecutionSeam {
   const startedAt = Date.now(), maxDurationMs = effectiveDurationMs(run, host.maxDurationMs), deadlineMs = computeV9DeadlineMs(startedAt, maxDurationMs)
@@ -678,11 +738,14 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const primaryAsset = run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]
   const primaryOrigin = approvedOrigins[0] ?? primaryAsset?.origin ?? 'http://127.0.0.1'
   const assignment = host.storage.makeWorker(run, 'investigation', primaryAsset, 'Option 7 v9 Engine', 'Execute the v9 Option 7 dynamic asset triage, proxy grid, and confirmation-kernel verification sweep.')
+  let releaseLiveClaim: (() => void) | null = null
+  try { releaseLiveClaim = host.claimLiveAssignment?.(assignment) ?? null; if (releaseLiveClaim) host.storage.updateWorker(assignment.id, { status: 'running' }) } catch { /* ignore if closed */ }
   const { personas, principals, scopePolicy, secrets, disposeClones } = bootstrapV9Personas(host, run, assignment.id)
   const routes = bootstrapV9Routes(host.storage, run)
   const grant = buildV9Grant(host, run, assignment.id, personas, secrets)
   const recordedExchanges: RecordedRequestExchange[] = []
-  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs }
+  const breaker = new HostTimeoutBreaker(host.hostTimeouts)
+  const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs, breaker }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress)
   const v9TurnDriver = createV9TurnDriver({
     storage: host.storage, signal: host.signal, run, pool, secrets, metrics, deadlineMs, maxDurationMs,
@@ -714,6 +777,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
       if (!alreadyTerminal) host.storage.updateWorker(assignment.id, { status: markComplete ? 'complete' : 'failed', lease: null, leaseExpiresAt: null, ...(turns > 0 ? { turnsUsed: turns } : {}), outcome })
       else if (turns > 0) host.storage.updateWorker(assignment.id, { turnsUsed: turns })
     } catch { /* ignore */ }
+    try { releaseLiveClaim?.() } catch { /* ignore */ }
+    try { recordV9OriginCoverage(host, run, assignment, breaker, secrets) } catch { /* ignore if closed */ }
     try {
       host.storage.transaction(() => {
         const fresh = host.storage.run(run.id)
