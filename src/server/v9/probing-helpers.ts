@@ -9,8 +9,9 @@
  *
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
-import type { CodeAuditHypothesis } from './asset-triage.ts'
-import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
+import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
+import type { BrokerExchangeRecord, CompiledReplayDraft } from './causal-autocompiler.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
 
@@ -398,7 +399,8 @@ export function recordStructuralVerifyReject(ledger: VerifyDedupLedger, key: str
 }
 
 export type CorroboratedLeadKind = 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'
-type CorroboratedLeadView = Pick<CodeAuditHypothesis, 'origin' | 'sinkKind' | 'authCheck'> & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'evidenceSource'>>
+type CorroboratedLeadView = Pick<CodeAuditHypothesis, 'origin' | 'sinkKind' | 'authCheck' | 'file' | 'pathTemplate'>
+  & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'evidenceSource' | 'advisoryId' | 'packageName'>>
 
 /** C14-A/C15-A: which modern-SaaS corroborated oracle (confirmed ONLY by `verify_corroborated`) a dossier lead maps to. */
 export function hasCorroboratedModernSaasLead(h: CorroboratedLeadView): CorroboratedLeadKind | null {
@@ -415,9 +417,10 @@ export function hasCorroboratedModernSaasLead(h: CorroboratedLeadView): Corrobor
 const CORROBORATED_HINT_STATUSES: ReadonlySet<number> = new Set([200, 201, 400, 422, 429])
 
 /**
- * C15-A: concise `verify_corroborated` reminder when the active card carries modern-SaaS corroborated leads (restricted to
- * leads on `origin` when given; leads without an origin always match). With `status`, only fires for live statuses that
- * can complete a corroboration recipe. `undefined` when no corroborated lead applies.
+ * C15-A / CA-W1: concise `verify_corroborated` reminder carrying concrete `(advisoryId, packageName)` pairs for
+ * `sca_config` leads plus exact example calls for `signed_url_upload_policy` and `xff_ratelimit_bypass` leads
+ * (restricted to leads on `origin` when given; leads without an origin always match). With `status`, only fires for
+ * live statuses that can complete a corroboration recipe. `undefined` when no corroborated lead applies.
  */
 export function renderVerifyCorroboratedReminder(
   leads: readonly CorroboratedLeadView[] | undefined, opts?: { readonly origin?: string; readonly status?: number },
@@ -425,11 +428,145 @@ export function renderVerifyCorroboratedReminder(
   if (opts?.status !== undefined && !CORROBORATED_HINT_STATUSES.has(opts.status)) return undefined
   const liveOrigin = opts?.origin ? normalizeOriginForKey(opts.origin) : undefined
   const kinds = new Set<CorroboratedLeadKind>()
+  const scaPairs: Array<{ readonly advisoryId: string; readonly packageName: string }> = []
+  const seenSca = new Set<string>()
+  const signedUrls: Array<{ readonly handlerFile: string; readonly handlerSymbol: string }> = []
+  const seenSigned = new Set<string>()
+  let hasXff = false
   for (const h of leads ?? []) {
     if (liveOrigin && h.origin && normalizeOriginForKey(h.origin) !== liveOrigin) continue
     const kind = hasCorroboratedModernSaasLead(h)
-    if (kind) kinds.add(kind)
+    if (!kind) continue
+    kinds.add(kind)
+    if (kind === 'sca_corroborated_cve') {
+      const advisoryId = typeof h.advisoryId === 'string' ? h.advisoryId.trim() : ''
+      const packageName = typeof h.packageName === 'string' ? h.packageName.trim() : ''
+      if (advisoryId || packageName) {
+        const key = `${advisoryId.toLowerCase()}|${packageName.toLowerCase()}`
+        if (!seenSca.has(key) && scaPairs.length < 4) {
+          seenSca.add(key)
+          scaPairs.push({ advisoryId: advisoryId || '<advisoryId>', packageName: packageName || '<packageName>' })
+        }
+      }
+    } else if (kind === 'signed_url_upload_policy') {
+      const handlerFile = typeof h.file === 'string' && h.file.trim() ? h.file.trim() : '<handlerFile>'
+      const handlerSymbol = typeof h.pathTemplate === 'string' && h.pathTemplate.trim() ? h.pathTemplate.trim() : '<routeOrHandler>'
+      const key = `${handlerFile}|${handlerSymbol}`
+      if (!seenSigned.has(key) && signedUrls.length < 2) {
+        seenSigned.add(key)
+        signedUrls.push({ handlerFile, handlerSymbol })
+      }
+    } else if (kind === 'xff_ratelimit_bypass') {
+      hasXff = true
+    }
   }
   if (kinds.size === 0) return undefined
-  return `This card has corroborated lead(s) [${[...kinds].join(', ')}]: once the lead's recipe exchanges are recorded, call verify_corroborated({"kind":"${[...kinds][0]}",...}) per lead — verify_chain cannot confirm them.`
+  const examples: string[] = []
+  if (kinds.has('sca_corroborated_cve')) {
+    const pairs = scaPairs.length > 0 ? scaPairs : [{ advisoryId: '<advisoryId>', packageName: '<packageName>' }]
+    for (const p of pairs) {
+      examples.push(`verify_corroborated(${JSON.stringify({ kind: 'sca_corroborated_cve', advisoryId: p.advisoryId, packageName: p.packageName, liveExchangeId: '<liveExId>', negativeControlExchangeId: '<404ExId>' })})`)
+    }
+  }
+  if (kinds.has('signed_url_upload_policy')) {
+    const items = signedUrls.length > 0 ? signedUrls : [{ handlerFile: '<handlerFile>', handlerSymbol: '<routeOrHandler>' }]
+    for (const s of items) {
+      examples.push(`verify_corroborated(${JSON.stringify({ kind: 'signed_url_upload_policy', handlerFile: s.handlerFile, handlerSymbol: s.handlerSymbol, liveExchangeId: '<mintExId>' })})`)
+    }
+  }
+  if (hasXff) {
+    examples.push(`verify_corroborated(${JSON.stringify({ kind: 'xff_ratelimit_bypass', baselineExchangeIds: ['<b1>', '<b2>', '<b3>'], spoofedExchangeId: '<s1>', spoofedFollowUpExchangeId: '<s2>', postSpoofControlExchangeId: '<c1>' })})`)
+  }
+  return `This card has corroborated lead(s) [${[...kinds].join(', ')}]: once the lead's recipe exchanges are recorded, call ${examples.join(' ; ')} per lead — verify_chain cannot confirm them.`
+}
+
+export type HeaderPresenceLeadView = Partial<Pick<CodeAuditHypothesis, 'origin' | 'method' | 'pathTemplate' | 'authCheck' | 'sinkKind' | 'summary' | 'detail'>>
+  & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'authStrength'>>
+
+/** True when a dossier lead indicates a header-presence-only, weak-guard, or missing-gateway auth boundary. */
+export function isHeaderPresenceOrGatewayHypothesis(h: HeaderPresenceLeadView): boolean {
+  if (h.anomalyKind === 'missing_gateway_vs_siblings' || h.anomalyKind === 'weak_guard_vs_siblings' || h.authStrength === 'header_presence_only') return true
+  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
+  if (auth.includes('header_presence_only') || auth.includes('missing_gateway_vs_siblings') || auth.includes('weak_guard_vs_siblings')) return true
+  const detail = typeof h.detail === 'string' ? h.detail.toLowerCase() : ''
+  if (detail.includes('header_presence_only') || detail.includes('missing_gateway_vs_siblings') || detail.includes('weak_guard_vs_siblings')) return true
+  const summary = typeof h.summary === 'string' ? h.summary.toLowerCase() : ''
+  return summary.includes('header_presence_only') || summary.includes('missing_gateway_vs_siblings') || summary.includes('weak_guard_vs_siblings')
+}
+
+function isSentinelProbingLead(h: HeaderPresenceLeadView): boolean {
+  if (isHeaderPresenceOrGatewayHypothesis(h)) return true
+  const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
+  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
+  return sink.includes('auth_bypass') || auth.includes('auth_bypass')
+}
+
+export interface HeaderPresenceSentinelHintInput {
+  readonly leads: readonly HeaderPresenceLeadView[] | undefined
+  readonly origin: string
+  readonly method: string
+  readonly pathTemplate: string
+  readonly status: number
+  readonly principalId: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly usedCapability?: boolean
+  readonly exchanges?: readonly Pick<BrokerExchangeRecord, 'exchangeId' | 'origin' | 'method' | 'path' | 'status' | 'headers' | 'personaId' | 'consumedCapabilities'>[]
+  readonly currentExchangeId?: string
+}
+
+/**
+ * Proactive `anon` 401/403 sentinel nudge: fires at most once per `(origin, method, pathTemplate)` when an unauthenticated
+ * request with no `Authorization` header receives HTTP 401/403 on a card with a matching header-presence / missing-gateway /
+ * auth-bypass lead on that origin, and no prior exchange on that route already sent the synthetic sentinel.
+ */
+export function renderHeaderPresenceSentinelHint(input: HeaderPresenceSentinelHintInput): string | undefined {
+  if (input.status !== 401 && input.status !== 403) return undefined
+  if (!isAnonPersona(input.principalId) || input.usedCapability === true) return undefined
+  if (callerAuthorizationCredentialTag(input.headers) !== '') return undefined
+  const liveOrigin = normalizeOriginForKey(input.origin)
+  const hasLead = (input.leads ?? []).some(h => isSentinelProbingLead(h) && (!h.origin || normalizeOriginForKey(h.origin) === liveOrigin))
+  if (!hasLead) return undefined
+  const normMethod = input.method.trim().toUpperCase()
+  const normPath = normalizePathTemplate(input.pathTemplate)
+  for (const ex of input.exchanges ?? []) {
+    if (input.currentExchangeId && ex.exchangeId === input.currentExchangeId) continue
+    if (normalizeOriginForKey(ex.origin) !== liveOrigin || ex.method.trim().toUpperCase() !== normMethod || normalizePathTemplate(ex.path) !== normPath) continue
+    if (callerAuthorizationCredentialTag(ex.headers) === '+authz:synthetic-sentinel') return undefined
+    if ((ex.status === 401 || ex.status === 403) && isAnonPersona(ex.personaId) && callerAuthorizationCredentialTag(ex.headers) === '' && (ex.consumedCapabilities?.length ?? 0) === 0) return undefined
+  }
+  return `HTTP ${input.status} on ${normMethod} ${normPath} as 'anon' with no Authorization header on a header-presence/auth-bypass lead: retry ONCE as principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (allowed on anon) to test for header-presence-only auth checks.`
+}
+
+function normalizeHttpOriginOrEmpty(raw: string | undefined): string {
+  if (typeof raw !== 'string') return ''
+  const t = raw.trim().toLowerCase()
+  if (!t.startsWith('http://') && !t.startsWith('https://')) return ''
+  return normalizeOriginForKey(t)
+}
+
+/**
+ * True when an asset should be excluded from Wave-2 because it is already confirmed. Single-origin cards are excluded as
+ * soon as one finding confirms on the card; multi-origin cards remain eligible for Wave-2 while any other origin on the
+ * card still lacks a confirmed finding (and carries unconfirmed leads when code-audit hypotheses are present).
+ */
+export function isAssetFullyConfirmedForWave2(
+  asset: Pick<CrownJewelAsset, 'assetId' | 'origins' | 'routes' | 'codeAuditHypotheses'>,
+  confirmed: ReadonlyArray<{ readonly assetId: string; readonly terminal: { readonly origin: string } }>,
+): boolean {
+  if (!confirmed.some(f => f.assetId === asset.assetId)) return false
+  const assetOrigins = new Set<string>()
+  for (const o of asset.origins) { const n = normalizeHttpOriginOrEmpty(o); if (n) assetOrigins.add(n) }
+  for (const r of asset.routes) { const n = normalizeHttpOriginOrEmpty(r.origin); if (n) assetOrigins.add(n) }
+  for (const h of asset.codeAuditHypotheses ?? []) { const n = normalizeHttpOriginOrEmpty(h.origin); if (n) assetOrigins.add(n) }
+  if (assetOrigins.size <= 1) return true
+  const confirmedOrigins = new Set(confirmed.map(f => normalizeHttpOriginOrEmpty(f.terminal.origin)).filter(Boolean))
+  const unconfirmedOrigins = [...assetOrigins].filter(o => !confirmedOrigins.has(o))
+  if (unconfirmedOrigins.length === 0) return true
+  const hyps = asset.codeAuditHypotheses ?? []
+  if (hyps.length === 0) return false
+  const unconfirmedSet = new Set(unconfirmedOrigins)
+  return !hyps.some(h => {
+    const n = normalizeHttpOriginOrEmpty(h.origin)
+    return n.length === 0 || unconfirmedSet.has(n)
+  })
 }
