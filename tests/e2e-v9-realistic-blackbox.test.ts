@@ -337,7 +337,10 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   phase0Browser = (execution as unknown as { browser?: { close(): Promise<void> } }).browser
   execution.start()
   if (process.env.KOVO_L1_KEEP_DIR) t.diagnostic(`dataDir=${dataDir}`)
-  const finalRun = await waitForTerminal(storage, runId, 30_000)
+  // Wait up to the asserted `runMs < 35_000` bound: the run has a ~24s fixed timer floor (Phase-0 dead-host
+  // detection = 3 sequential 8s probe timeouts on the tarpit) plus CPU work that stretches under parallel
+  // load, so a shorter wait misreported a slow-but-bounded run as "got running".
+  const finalRun = await waitForTerminal(storage, runId, 35_000)
   const runMs = Date.now() - runStart
   await stopExecution(execution as never)
   execution = null

@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 168,
+  "maxQuarantinedCases": 167,
   "maxKernelVerdictQuarantinedCases": 26,
   "entries": [
     {
@@ -353,14 +353,6 @@
       "assertionLocation": "tests/v5-tier3-safety.test.ts:341:1",
       "ownerStream": "v4-v5-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-auth.test.ts",
-      "testName": "OIDC login traverses only allowlisted authOrigins, captures HttpOnly cookies + storage, and accepts TOTP",
-      "assertionLocation": "tests/v6-auth.test.ts:395:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testTimeoutFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
     },
     {

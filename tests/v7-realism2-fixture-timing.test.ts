@@ -38,18 +38,32 @@ describe('realism2 fixture: payload delay parsing', () => {
 
 describe('realism2 fixture: blind-SQLi timing oracle', () => {
   let fixture: WanOobFixture
+  // The clamped (MAX_SQLI_DELAY_MS) probe runs against its own fixture instance so its sqli callback
+  // can never satisfy another test's callback check. It is started in `before` and measured from
+  // its own send, so its bounded sleep overlaps the other cases instead of serializing after them.
+  let clampFixture: WanOobFixture
+  let clampedRun: Promise<number>
   before(async () => {
     process.env.KOVO_ALLOW_LOCAL_LAB = '1'
     // Zero edge jitter: the measurement is the server-side branch delay, not WAN noise.
     fixture = await start({ seed: 11, jitterMs: [0, 0], callbackDelayMs: [50, 80] })
+    clampFixture = await start({ seed: 11, jitterMs: [0, 0], callbackDelayMs: [50, 80] })
+    clampedRun = (async () => {
+      const started = Date.now()
+      await search("widgets' AND SLEEP(30)-- -", clampFixture)
+      return Date.now() - started
+    })()
+    clampedRun.catch(() => { /* surfaced by the clamp test's await */ })
   })
   after(async () => {
+    await clampedRun?.catch(() => undefined)
     await fixture?.stop?.()
+    await clampFixture?.stop?.()
   })
 
-  const search = async (q: string): Promise<{ elapsedMs: number; body: string; status: number }> => {
+  const search = async (q: string, target: WanOobFixture = fixture): Promise<{ elapsedMs: number; body: string; status: number }> => {
     const started = Date.now()
-    const response = await fetch(`${fixture.proxyOrigin}/v1/catalog/search?q=${encodeURIComponent(q)}`)
+    const response = await fetch(`${target.proxyOrigin}/v1/catalog/search?q=${encodeURIComponent(q)}`)
     const body = await response.text()
     return { elapsedMs: Date.now() - started, body, status: response.status }
   }
@@ -79,9 +93,7 @@ describe('realism2 fixture: blind-SQLi timing oracle', () => {
   })
 
   test('a bounded over-long sleep is clamped, not allowed to stall', async () => {
-    const started = Date.now()
-    await search("widgets' AND SLEEP(30)-- -")
-    const elapsed = Date.now() - started
+    const elapsed = await clampedRun
     assert.ok(elapsed >= MAX_SQLI_DELAY_MS - 400, `expected the clamped delay, got ${elapsed}ms`)
     assert.ok(elapsed <= MAX_SQLI_DELAY_MS + 1500, `clamped delay overshot: ${elapsed}ms`)
   })

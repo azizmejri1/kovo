@@ -10,6 +10,10 @@
 #      in parallel via `node --test` under `scripts/runtime-profile.ts` hermetic env + hardened
 #      Node flags, with TAP per-case drift detection and 2-pass stale-entry verification.
 #
+# Scheduling: one hermetic process per file; CPU/memory-aware default concurrency (4..24 from
+# os.availableParallelism()); longest-expected-first (LPT) ordering from per-file timing history;
+# shared NODE_COMPILE_CACHE for child processes; `--json` reports per-file `files[].ms`.
+#
 # Usage:
 #   bash scripts/run-fast-tests.sh
 #   bash scripts/run-fast-tests.sh --quarantine tests/QUARANTINE.json
@@ -18,6 +22,9 @@
 #   bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --file tests/foo.test.ts
 #   bash scripts/run-fast-tests.sh --check-only --quarantine tests/QUARANTINE.json [--now YYYY-MM-DD]
 #   KOVO_FAST_TEST_JOBS=12 bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json
+#   KOVO_FAST_TEST_COMPILE_CACHE=0 ...      # disable the shared V8/TS compile cache
+#   KOVO_FAST_TEST_TIMINGS=0 ...            # ignore/skip updating host timing history (seed only)
+#   bash scripts/run-fast-tests.sh --suites-only --update-timings-seed   # refresh scripts/fast-test-timings.json
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +37,7 @@ NOW_DATE=""
 TESTS_DIR="tests"
 JOBS_OVERRIDE=""
 JSON_OUT=0
+UPDATE_TIMINGS_SEED=0
 SKIP_GIT_CAP_CHECK=0
 SHARD_SPEC=""
 BACKLOG_PATH=""
@@ -53,8 +61,9 @@ while [[ $# -gt 0 ]]; do
     --file) ONLY_FILES+=("${2:?--file requires a test file path}"); shift 2;;
     --file=*) ONLY_FILES+=("${1#--file=}"); shift;;
     --json) JSON_OUT=1; shift;;
+    --update-timings-seed) UPDATE_TIMINGS_SEED=1; shift;;
     --skip-git-cap-check) SKIP_GIT_CAP_CHECK=1; shift;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -182,18 +191,51 @@ if (( SUITES_ONLY == 0 )); then
   echo "== 3/3 Fast zero-LLM unit suites (hermetic node --test in parallel)"
 fi
 
-DEFAULT_JOBS="$(nproc 2>/dev/null || echo 8)"
-if (( DEFAULT_JOBS > 4 )); then
-  DEFAULT_JOBS=$(( DEFAULT_JOBS - 4 ))
-elif (( DEFAULT_JOBS > 2 )); then
-  DEFAULT_JOBS=$(( DEFAULT_JOBS - 2 ))
-fi
-if (( DEFAULT_JOBS > 10 )); then DEFAULT_JOBS=10; fi
-if (( DEFAULT_JOBS < 4 )); then DEFAULT_JOBS=4; fi
+# CPU- and memory-aware default concurrency (os.availableParallelism() honors cgroup/affinity
+# limits, so 4-vCPU CI runners keep 4 jobs while 32-thread dev hosts scale to 24). Reserve ~25% of
+# CPUs (min 2) for tsc/check-unwired/the gate's static checks and test-spawned subprocesses, cap by
+# ~1.5 GiB RAM per job, and clamp to [4, 24]. Override: --jobs N or KOVO_FAST_TEST_JOBS=N (1..48).
+DEFAULT_JOBS="$(node -e '
+const os = require("node:os")
+const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length
+const reserve = Math.max(2, Math.floor(cpus / 4))
+const memJobs = Math.floor(os.totalmem() / (1.5 * 1024 ** 3))
+process.stdout.write(String(Math.max(4, Math.min(24, cpus - reserve, memJobs))))
+' 2>/dev/null || echo 8)"
 
 JOBS="${JOBS_OVERRIDE:-${KOVO_FAST_TEST_JOBS:-$DEFAULT_JOBS}}"
-if (( JOBS > 16 )); then JOBS=16; fi
+if (( JOBS > 48 )); then JOBS=48; fi
 if (( JOBS < 1 )); then JOBS=1; fi
+
+# Shared V8 code cache + TypeScript type-strip cache for child `node --test` processes. Every fast
+# suite re-imports the same multi-MB src/server/** graph; caching compiled code roughly halves
+# per-file startup. Content-hash keyed and Node-version namespaced, so it never changes semantics
+# (stale entries are rejected); it lives outside per-file sandboxes and holds no test state.
+# Disable with KOVO_FAST_TEST_COMPILE_CACHE=0.
+_kovo_cc="${KOVO_FAST_TEST_COMPILE_CACHE:-}"
+if [[ "$_kovo_cc" == "0" || "$_kovo_cc" == "off" ]]; then
+  FAST_TEST_COMPILE_CACHE_DIR=""
+else
+  FAST_TEST_COMPILE_CACHE_DIR="${_kovo_cc:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/kovo/node-compile-cache}"
+  # Entries are keyed per absolute module path, so every worktree adds ~150-200 MB; reset the cache
+  # once it exceeds KOVO_FAST_TEST_COMPILE_CACHE_MAX_MB (a vanished entry is just a cache miss for
+  # any concurrently running gate).
+  _kovo_cc_max_mb="${KOVO_FAST_TEST_COMPILE_CACHE_MAX_MB:-2048}"
+  if [[ -d "$FAST_TEST_COMPILE_CACHE_DIR" ]]; then
+    _kovo_cc_mb="$(du -sm "$FAST_TEST_COMPILE_CACHE_DIR" 2>/dev/null | cut -f1)"
+    if [[ "${_kovo_cc_mb:-0}" =~ ^[0-9]+$ && "$_kovo_cc_max_mb" =~ ^[0-9]+$ ]] && (( _kovo_cc_mb > _kovo_cc_max_mb )); then
+      rm -rf "$FAST_TEST_COMPILE_CACHE_DIR" 2>/dev/null || true
+    fi
+  fi
+  unset _kovo_cc_mb _kovo_cc_max_mb
+  mkdir -p "$FAST_TEST_COMPILE_CACHE_DIR" 2>/dev/null || FAST_TEST_COMPILE_CACHE_DIR=""
+fi
+unset _kovo_cc
+# Per-file wall-time history (host-side, outside the repo) drives LPT scheduling; falls back to the
+# checked-in seed scripts/fast-test-timings.json. Disable updates with KOVO_FAST_TEST_TIMINGS=0.
+FAST_TEST_TIMINGS_PATH="${KOVO_FAST_TEST_TIMINGS:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/kovo/fast-test-timings.json}"
+export FAST_TEST_COMPILE_CACHE_DIR FAST_TEST_TIMINGS_PATH
+export FAST_TEST_UPDATE_TIMINGS_SEED="$UPDATE_TIMINGS_SEED"
 
 EXCLUDED_JOINED="$(printf '%s\n' "${EXCLUDE_SPECS[@]}")"
 ONLY_FILES_JOINED=""
@@ -216,8 +258,8 @@ export FAST_TEST_FORBID_KERNEL_VERDICTS="$FORBID_KERNEL_VERDICTS"
 
 node --input-type=module <<'EOF'
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
-import { join, posix, relative, resolve, sep } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const repoRoot = resolve('.')
@@ -821,13 +863,64 @@ if (checkOnly) {
   process.exit(0)
 }
 
-// Schedule heavier suites first (LPT heuristic) to eliminate tail stragglers across worker slots.
+// LPT (longest-processing-time-first) scheduling: start the slowest suites first so long stragglers
+// never land at the tail of the batch. Expected durations come from the host-side timing history
+// (refreshed after every full run), then the checked-in seed `scripts/fast-test-timings.json`;
+// unknown/new files are scheduled as if heavy (p90 estimate, or HEAVY_HINT_RE when no history).
 const HEAVY_HINT_RE = /(?:v6-auth|v8-concurrency-12|v4-m4-surface-orchestration|ux-inventory-batch|ux-consent-sticky|ux-zero-persona-warn|ux-approval-scopes|ux-round0-stepper|r3-node-hardening|v8-seam2-docs-mock-exec|v8-phasea-overlap|ux-workflow-list|fix-project-tabs|v7-exec-throughput|gb-planner-wiring|realism-mono|product-paging|phase0-paging|contract-canary|oob-engine|crawl-paging|killswitch-nav|universal-browser-auth|bench-cred-dir|proto-pollute|probe-split|egress-admit|static-fp|fixture-timing|realistic-harness)/
-const orderedRunFiles = [...selectedRunFiles].sort((a, b) => {
-  const ha = HEAVY_HINT_RE.test(a) ? 0 : 1
-  const hb = HEAVY_HINT_RE.test(b) ? 0 : 1
-  return ha !== hb ? ha - hb : a.localeCompare(b)
-})
+const TIMINGS_SEED_PATH = resolve(repoRoot, 'scripts/fast-test-timings.json')
+const timingsPath = (process.env.FAST_TEST_TIMINGS_PATH || '').trim()
+const timingsDisabled = timingsPath === '0' || timingsPath === 'off'
+function readTimingsFile(path) {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8'))
+    const files = raw && typeof raw === 'object' && raw.files && typeof raw.files === 'object' ? raw.files : null
+    if (!files) return new Map()
+    return new Map(
+      Object.entries(files).filter(([, ms]) => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0),
+    )
+  } catch {
+    return new Map()
+  }
+}
+const knownTimings = readTimingsFile(TIMINGS_SEED_PATH)
+if (!timingsDisabled && timingsPath) {
+  for (const [file, ms] of readTimingsFile(timingsPath)) knownTimings.set(file, ms)
+}
+const knownMs = [...knownTimings.values()].sort((a, b) => a - b)
+const unknownEstimateMs = knownMs.length > 0 ? knownMs[Math.floor(knownMs.length * 0.9)] : 0
+function expectedMs(file) {
+  const known = knownTimings.get(file)
+  if (known !== undefined) return known
+  if (knownMs.length > 0) return unknownEstimateMs
+  return HEAVY_HINT_RE.test(file) ? 1 : 0
+}
+const orderedRunFiles = [...selectedRunFiles].sort((a, b) => expectedMs(b) - expectedMs(a) || a.localeCompare(b))
+const compileCacheDir = (process.env.FAST_TEST_COMPILE_CACHE_DIR || '').trim()
+
+// Build the SSR/client bundle once, up front, when any selected suite would otherwise lazily run
+// `npm run build` itself: N UI suites racing concurrent `vite build`s into the same build/ dir
+// corrupt each other's output (seen: missing <header> in fix-project-tabs on a fresh worktree).
+const BUILD_ON_DEMAND_RE = /\['run', 'build'\]/
+if (!existsSync(join(repoRoot, 'build/server/server.js')) || !existsSync(join(repoRoot, 'build/client'))) {
+  const needsBuild = orderedRunFiles.filter(f => {
+    try {
+      const abs = isDefaultTestsDir ? join(repoRoot, f) : join(testsDirAbs, f.replace(/^tests\//, ''))
+      return BUILD_ON_DEMAND_RE.test(readFileSync(abs, 'utf8'))
+    } catch {
+      return false
+    }
+  })
+  if (needsBuild.length > 0) {
+    const tBuild = Date.now()
+    try {
+      execFileSync('npm', ['run', 'build'], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'pipe'] })
+      console.error(`Prebuilt build/ once for ${needsBuild.length} UI suite(s) (${Date.now() - tBuild}ms)`)
+    } catch (err) {
+      console.error(`WARN: up-front 'npm run build' failed (${String(err?.message || err).split('\n')[0]}); UI suites will report it`)
+    }
+  }
+}
 
 const qBanner = quarantinePath
   ? `, ${totalQuarantinedCases}/${maxQuarantinedCases} quarantined cases in ${quarantinedFileCount} files`
@@ -1100,7 +1193,10 @@ function runOneRaw(file) {
   const absFile = isDefaultTestsDir ? file : join(testsDirAbs, file.replace(/^tests\//, ''))
   const sandboxDir = createRunSandboxDir(preferredTmpRoot, 'kf-')
   const tapPath = join(sandboxDir, 'r.tap')
-  const env = buildHermeticTestEnv(sandboxDir)
+  const env = buildHermeticTestEnv(
+    sandboxDir,
+    compileCacheDir ? { extraEnv: { NODE_COMPILE_CACHE: compileCacheDir } } : {},
+  )
   const args = buildHermeticNodeTestArgs(absFile, [
     '--test-timeout=25000',
     '--test-force-exit',
@@ -1227,6 +1323,45 @@ if (jobs > 1 && initialFailures.length > 0) {
   }
 }
 
+// Persist per-file wall times for future LPT scheduling (best effort; atomic rename so concurrent
+// gate runs in sibling worktrees never observe a torn file). Only clean, non-timed-out results are
+// recorded; entries for files outside this run are preserved.
+if (!timingsDisabled && timingsPath && isDefaultTestsDir && results.length > 0) {
+  try {
+    const merged = readTimingsFile(timingsPath)
+    // Drop history for test files that no longer exist (renamed/deleted suites, scratch copies).
+    for (const file of [...merged.keys()]) {
+      if (!existsSync(join(repoRoot, file))) merged.delete(file)
+    }
+    for (const r of results) {
+      if (!r.timedOut) merged.set(r.file, r.ms)
+    }
+    const sorted = Object.fromEntries([...merged.entries()].sort(([a], [b]) => a.localeCompare(b)))
+    mkdirSync(dirname(timingsPath), { recursive: true })
+    const tmpPath = `${timingsPath}.tmp.${process.pid}`
+    writeFileSync(tmpPath, `${JSON.stringify({ version: 1, files: sorted }, null, 1)}\n`)
+    renameSync(tmpPath, timingsPath)
+  } catch {
+    // Timing history only affects scheduling order, never pass/fail.
+  }
+}
+
+// --update-timings-seed: rewrite the checked-in seed from this full run (100ms granularity keeps
+// diffs small). Only complete, unsharded, unscoped runs may replace it.
+if (process.env.FAST_TEST_UPDATE_TIMINGS_SEED === '1') {
+  if (!isDefaultTestsDir || shardActive || onlyFilesActive) {
+    console.error('WARN: --update-timings-seed ignored (requires a full, unsharded, unscoped run of tests/)')
+  } else {
+    const seed = Object.fromEntries(
+      results
+        .map(r => [r.file, Math.max(100, Math.round(r.ms / 100) * 100)])
+        .sort(([a], [b]) => a.localeCompare(b)),
+    )
+    writeFileSync(TIMINGS_SEED_PATH, `${JSON.stringify({ version: 1, files: seed }, null, 1)}\n`)
+    console.error(`Updated ${relative(repoRoot, TIMINGS_SEED_PATH)} (${results.length} files)`)
+  }
+}
+
 results.sort((a, b) => a.file.localeCompare(b.file))
 staleEntries.sort((a, b) => `${a.file}\0${a.testName}`.localeCompare(`${b.file}\0${b.testName}`))
 
@@ -1282,6 +1417,7 @@ if (jsonOut) {
     totalFail: totalUnlistedFail,
     totalQuarantinedFail,
     totalSkip,
+    files: results.map(r => ({ file: r.file, ms: r.ms, tests: r.tests, pass: r.pass, ok: r.ok })),
   }, null, 2))
 } else {
   console.log(

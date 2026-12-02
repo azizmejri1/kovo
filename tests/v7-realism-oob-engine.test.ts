@@ -18,7 +18,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, test } from 'node:test'
+import { afterEach, test, type TestContext } from 'node:test'
 
 import type { BrokerExchangeResult, BrokerHttpRequest, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
@@ -236,6 +236,29 @@ test('realism oob: an observed promotion carries no pending attempt', () => {
 //    published in the report instead of vanishing
 // ============================================================================
 
+/**
+ * The engine's canary windows are fixed real-time poll loops (`Date.now()` deadline + `setTimeout`
+ * sleeps). These tests assert attribution and pending-attempt accounting, not wall time, so they run
+ * the engine on node:test's mocked clock and advance virtual time one event-loop turn at a time
+ * (real `setImmediate` stays unmocked). The windows elapse in full, just without idling.
+ */
+async function withVirtualClock<T>(t: TestContext, fn: () => Promise<T>): Promise<T> {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  let running = true
+  const pump = () => {
+    if (!running) return
+    t.mock.timers.tick(25)
+    setImmediate(pump)
+  }
+  setImmediate(pump)
+  try {
+    return await fn()
+  } finally {
+    running = false
+    t.mock.timers.reset()
+  }
+}
+
 function engineGrant(): Grant {
   return {
     tier: 3,
@@ -270,7 +293,7 @@ function acceptedExchange(req: BrokerHttpRequest): BrokerExchangeResult {
   } as unknown as BrokerExchangeResult
 }
 
-test('realism oob: a query-location URL carrier is delivered in the query string, still traceable', async () => {
+test('realism oob: a query-location URL carrier is delivered in the query string, still traceable', async (t) => {
   const broker = localBroker()
   const sent: BrokerHttpRequest[] = []
   const requestBroker = {
@@ -280,7 +303,7 @@ test('realism oob: a query-location URL carrier is delivered in the query string
     },
   } as unknown as RequestBroker
 
-  const report = await runDeterministicEngine({
+  const report = await withVirtualClock(t, () => runDeterministicEngine({
     runId: `${runId}-query`,
     assignmentId,
     signal: new AbortController().signal,
@@ -304,7 +327,7 @@ test('realism oob: a query-location URL carrier is delivered in the query string
     classes: new Set(['ssrf']),
     environmentMode: 'ephemeral_lab',
     onConfirmed: () => null,
-  })
+  }))
 
   const pending = broker.pending(`${runId}-query`)
   assert.ok(pending.length >= 1, 'the query carrier mints a durable canary')
@@ -320,7 +343,7 @@ test('realism oob: a query-location URL carrier is delivered in the query string
   assert.ok(report.notes.some(note => /canary attempt\(s\) injected/.test(note)))
 })
 
-test('realism oob: the engine names the injected canary on the carrying request and reports the pending attempt', async () => {
+test('realism oob: the engine names the injected canary on the carrying request and reports the pending attempt', async (t) => {
   const broker = localBroker()
   const sent: BrokerHttpRequest[] = []
   const requestBroker = {
@@ -330,7 +353,7 @@ test('realism oob: the engine names the injected canary on the carrying request 
     },
   } as unknown as RequestBroker
 
-  const report = await runDeterministicEngine({
+  const report = await withVirtualClock(t, () => runDeterministicEngine({
     runId,
     assignmentId,
     signal: new AbortController().signal,
@@ -354,7 +377,7 @@ test('realism oob: the engine names the injected canary on the carrying request 
     classes: new Set(['ssrf']),
     environmentMode: 'ephemeral_lab',
     onConfirmed: () => null,
-  })
+  }))
 
   const pending = broker.pending(runId)
   assert.ok(pending.length >= 1, 'the engine minted a canary and registered a durable subscription')

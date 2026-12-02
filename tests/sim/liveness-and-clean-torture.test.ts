@@ -267,7 +267,9 @@ test('1: multi-origin grey-box archetypes + capability fan-out enqueue AND dispa
       if (readyBacklogAtFirstFanout < 0 && fanout.length > 0) readyBacklogAtFirstFanout = readyBacklog
       return state.gbArchetypeSteps.length >= 4 && fanout.length >= 2 && [...state.gbArchetypeSteps, ...fanout].every(st => TERMINAL.has(st.status))
     }
-    const result = await s.run({ timeoutMs: 6_000, until: gbSettled })
+    // Generous wall-clock ceiling: the loop exits as soon as `gbSettled` holds (~3s on an idle host); the
+    // run is CPU-bound in the real Execution, so a tight deadline flaked under parallel-suite CPU contention.
+    const result = await s.run({ timeoutMs: 30_000, until: gbSettled })
     const { state } = result
     const hypothesisOf = new Map(s.store.listChainSteps(s.runId).map(st => [st.id, st.hypothesis]))
     const fanoutSteps = fanoutStepsOf(s)
@@ -447,7 +449,8 @@ async function runCleanControlTorture(input: {
     provider: { strategy: cleanControlHallucinator(input.plan, attempts) },
   })
   try {
-    const result = await sim.run({ timeoutMs: 3_500 })
+    // Exits as soon as every seeded step settles; the whole test stays bounded by test 2's < 8s budget.
+    const result = await sim.run({ timeoutMs: 7_500 })
     const verifierOutputs = sim.mock.telemetry.requests.flatMap(q => {
       const lastCall = q.priorToolCalls.at(-1)
       return lastCall && (lastCall.name === 'propose_chain_finding' || lastCall.name === 'verify_replay_spec' || lastCall.name === 'complete_intent') ? [`${lastCall.name}=>${q.lastToolOutput}`] : []
@@ -686,7 +689,8 @@ test('3: minted bearer sent to the wrong origin gets 404 + originHint, and the r
   try {
     // The privileged route is discovered on `api` only (OpenAPI provenance), exactly as grey-box discovery records it.
     sim.store.upsertEndpoint({ runId: sim.runId, origin: sim.origins.api!.url, method: 'GET', pathTemplate: PRIVILEGED_PATH, source: 'openapi' })
-    const result = await sim.run({ timeoutMs: 4_000 })
+    // Exits as soon as the seeded step settles; generous ceiling for CPU contention in parallel suites.
+    const result = await sim.run({ timeoutMs: 20_000 })
     const tel = sim.mock.telemetry
     const wrongOriginRoutes = sim.store.listEndpoints(sim.runId).filter(e => e.origin === sim.origins.cdn!.url).map(e => `${e.method} ${e.pathTemplate} (${e.source})`)
     assert.deepEqual(wrongOriginRoutes, [], `wrong-origin 404 self-registered as a discovered cdn route, suppressing originHint: ${wrongOriginRoutes.join(', ')}`)

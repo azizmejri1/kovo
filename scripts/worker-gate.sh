@@ -323,39 +323,83 @@ run() { step "$1"; shift; if "$@"; then :; else echo "FAILED: $1" >&2; fail=1; f
 step "gate scope"
 echo "mode=${SCOPE_MODE} (${SCOPE_REASON})"
 
-# 1. Fast static lints & structural wiring invariants (<2s total).
+GATE_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-worker-gate-XXXXXX")"
+trap 'rm -rf "$GATE_LOG_DIR"' EXIT
+
+# 1. Fast static lints & structural wiring invariants.
 #    Always run even for narrow diffs so git/trailer/ratchet invariants remain 100% enforced.
-run "v8 anti-contamination lint" node scripts/check-v8-contamination.ts
-run "fixture-contamination ratchet lint" node scripts/check-fixture-contamination.ts
-run "direct DB writes ratchet" node scripts/check-direct-db-writes.ts
-run "run-scoped state ratchet" node scripts/check-run-scoped-state.ts
-run "clone & safety-primitive dedup ratchet" node scripts/check-clones.ts
-run "function growth & file size baseline ratchet" node scripts/check-function-growth.ts --baseline
-run "test-shape source-text regex ratchet" node scripts/check-test-shape.ts
-run "security-optional & test-seam boundary ratchet" node scripts/check-security-optional.ts
-run "empty-catch lifecycle settlement ratchet" node scripts/check-empty-catch.ts
-run "exhaustive union switch lint" node scripts/check-exhaustive.ts
-run "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
-run "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
-run "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
-run "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
-run "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
-# Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
-# bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
-# survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
-run "production dependency reachability (npm ci --omit=dev)" node scripts/check-prod-deps.ts
-CONTRACT_BASE="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
-if [[ -n "$CONTRACT_BASE" ]]; then
-  run "contract-change trailer lint" node scripts/check-contract-change.ts --base "$CONTRACT_BASE"
-  run "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts --base "$CONTRACT_BASE"
-  run "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base "$CONTRACT_BASE"
-else
-  run "contract-change trailer lint" node scripts/check-contract-change.ts
-  run "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts
-  if [[ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" != "main" ]] && git rev-parse --verify main^{commit} >/dev/null 2>&1; then
-    run "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base main
+#    They are independent read-only scans (each writes only its own baseline, and only under an
+#    explicit --write-baseline), so they run concurrently with each other and with tsc /
+#    check-unwired / the fast suites below; their logs are replayed in this fixed order afterwards.
+#    Every check still runs unconditionally; a failure in any one still fails the gate.
+STATIC_LABELS=()
+STATIC_PIDS=()
+static_check() {
+  local label="$1"; shift
+  local i="${#STATIC_LABELS[@]}"
+  STATIC_LABELS+=("$label")
+  "$@" >"$GATE_LOG_DIR/static-$i.log" 2>&1 &
+  STATIC_PIDS+=("$!")
+}
+static_checks_launch() {
+  static_check "v8 anti-contamination lint" node scripts/check-v8-contamination.ts
+  static_check "fixture-contamination ratchet lint" node scripts/check-fixture-contamination.ts
+  static_check "direct DB writes ratchet" node scripts/check-direct-db-writes.ts
+  static_check "run-scoped state ratchet" node scripts/check-run-scoped-state.ts
+  static_check "clone & safety-primitive dedup ratchet" node scripts/check-clones.ts
+  static_check "function growth & file size baseline ratchet" node scripts/check-function-growth.ts --baseline
+  static_check "test-shape source-text regex ratchet" node scripts/check-test-shape.ts
+  static_check "security-optional & test-seam boundary ratchet" node scripts/check-security-optional.ts
+  static_check "empty-catch lifecycle settlement ratchet" node scripts/check-empty-catch.ts
+  static_check "exhaustive union switch lint" node scripts/check-exhaustive.ts
+  static_check "kernel purity ratchet (strict verdict-core)" node scripts/check-kernel-purity.ts --strict-verdict-core
+  static_check "layer boundary DAG ratchet" node scripts/check-layer-boundaries.ts
+  static_check "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
+  static_check "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
+  static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
+  # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
+  # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
+  # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').
+  static_check "production dependency reachability (npm ci --omit=dev)" node scripts/check-prod-deps.ts
+  local contract_base="${KOVO_CONTRACT_BASE:-${KOVO_GATE_BASE_REF:-}}"
+  if [[ -n "$contract_base" ]]; then
+    static_check "contract-change trailer lint" node scripts/check-contract-change.ts --base "$contract_base"
+    static_check "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts --base "$contract_base"
+    static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base "$contract_base"
   else
-    run "fix provenance trailer guard" node scripts/check-fix-provenance.ts --head
+    static_check "contract-change trailer lint" node scripts/check-contract-change.ts
+    static_check "verdict-flip & gate-repair guard" node scripts/check-verdict-flip.ts
+    if [[ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)" != "main" ]] && git rev-parse --verify main^{commit} >/dev/null 2>&1; then
+      static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --base main
+    else
+      static_check "fix provenance trailer guard" node scripts/check-fix-provenance.ts --head
+    fi
+  fi
+}
+static_checks_report() {
+  local i rc
+  for i in "${!STATIC_LABELS[@]}"; do
+    wait "${STATIC_PIDS[$i]}"
+    rc=$?
+    step "${STATIC_LABELS[$i]}"
+    cat "$GATE_LOG_DIR/static-$i.log"
+    if (( rc != 0 )); then
+      echo "FAILED: ${STATIC_LABELS[$i]}" >&2
+      fail=1
+    fi
+  done
+}
+
+# The SSR/client bundle must exist before anything runs in parallel: check-prod-deps scans
+# build/server/** and UI suites would otherwise race their own lazy `npm run build`s into build/.
+if [[ "$FAST_TEST_MODE" != "skip" && -f package.json && -x node_modules/.bin/vite ]] \
+  && [[ ! -f build/server/server.js || ! -d build/client ]]; then
+  step "prebuild (build/ missing)"
+  if npm run build >"$GATE_LOG_DIR/build.log" 2>&1; then
+    echo "PASS: npm run build"
+  else
+    tail -20 "$GATE_LOG_DIR/build.log"
+    echo "WARN: npm run build failed; UI suites will report it" >&2
   fi
 fi
 
@@ -379,11 +423,8 @@ else
 fi
 
 # 2. Run typecheck (seeded incremental `tsc`), unwired-export ratchet (`check-unwired.ts`),
-#    and fast behavioral suites in parallel according to the resolved scope plan
-#    (stays <60s; never runs Playwright/Docker/dogfood).
-GATE_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-worker-gate-XXXXXX")"
-trap 'rm -rf "$GATE_LOG_DIR"' EXIT
-
+#    and fast behavioral suites in parallel (alongside the static checks above) according to the
+#    resolved scope plan (stays <60s; never runs Playwright/Docker/dogfood).
 TSC_CACHE_DIR="${KOVO_TSC_CACHE_DIR:-${HOME}/.cache/kovo}"
 TSC_CACHE_FILE="${KOVO_TSC_CACHE_FILE:-${TSC_CACHE_DIR}/main.tsbuildinfo}"
 TSC_LOCAL_BUILDINFO="${ROOT}/.kovo/tsc.tsbuildinfo"
@@ -488,6 +529,9 @@ elif [[ "$FAST_TEST_MODE" == "scoped" && ${#SCOPED_TEST_FILES[@]} -gt 0 ]]; then
   fast_pid=$!
 fi
 
+# Static checks start after the fast suites so the longest (LPT-first) suites claim CPUs at t=0.
+static_checks_launch
+
 if [[ -n "$tsc_pid" ]]; then
   wait "$tsc_pid"
   tsc_rc=$?
@@ -500,6 +544,8 @@ if [[ -n "$fast_pid" ]]; then
   wait "$fast_pid"
   fast_rc=$?
 fi
+
+static_checks_report
 
 step "typecheck"
 if (( RUN_TSC == 0 )); then
