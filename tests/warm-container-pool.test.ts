@@ -143,12 +143,18 @@ function makeFakeAttachedSpawner(onVerify?: (msg: Record<string, unknown>) => Fa
   const attachCalls: string[] = []
   const ndjsonMsgs: Record<string, unknown>[] = []
   const crashers = new Map<string, (code?: number) => void>()
+  const unrefs = new Map<string, string[]>()
   const spawner = (containerName: string): ChildProcess => {
     attachCalls.push(containerName)
     const emitter = new EventEmitter() as ChildProcess
     const stdin = new PassThrough()
     const stdout = new PassThrough()
     const stderr = new PassThrough()
+    const handles: string[] = []
+    unrefs.set(containerName, handles)
+    for (const [label, handle] of [['child', emitter], ['stdin', stdin], ['stdout', stdout], ['stderr', stderr]] as const) {
+      Object.assign(handle, { unref: () => { handles.push(label) } })
+    }
     ;(emitter as unknown as { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough }).stdin = stdin
     ;(emitter as unknown as { stdout: PassThrough }).stdout = stdout
     ;(emitter as unknown as { stderr: PassThrough }).stderr = stderr
@@ -187,7 +193,7 @@ function makeFakeAttachedSpawner(onVerify?: (msg: Record<string, unknown>) => Fa
     })
     return emitter
   }
-  return { spawner, attachCalls, ndjsonMsgs, crash: (name: string, code = 137) => crashers.get(name)?.(code), kill: (name: string) => crashers.get(name)?.(137) }
+  return { spawner, attachCalls, ndjsonMsgs, unrefs, crash: (name: string, code = 137) => crashers.get(name)?.(code), kill: (name: string) => crashers.get(name)?.(137) }
 }
 
 function extractMountHostDir(args: string[], targetSuffix: string): string | undefined {
@@ -201,7 +207,7 @@ function extractMountHostDir(args: string[], targetSuffix: string): string | und
 
 describe('Per-Run Warm Container Pool (Proposal 1)', () => {
   test('reuses one hardened run-verify container across Attempt 1 & Attempt 2 with disjoint bridged sockets/tokens and deletes each attempt dir on close', async t => {
-    const { spawner, attachCalls, ndjsonMsgs, kill } = makeFakeAttachedSpawner()
+    const { spawner, attachCalls, ndjsonMsgs, unrefs, kill } = makeFakeAttachedSpawner()
     const docker = makeStubDocker(kill)
     const backend = new LinuxWorkerBackend({
       workspace: { id: 'ws-verify-reuse', directory: makeTempDir(t) },
@@ -224,6 +230,9 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
     assert.equal(attachCalls.length, 1, 'Attempt 1 starts the long-lived verify bridge once (container start --attach)')
     assert.equal(docker.starts.length, 0, 'no detached start: the attached bridge IS the container process')
     assert.ok(ndjsonMsgs.some(m => m.op === 'ping'), 'attached bridge passes the liveness handshake before use')
+    // Regression guard: a long-lived idle warm bridge must not pin the host event loop (a run that
+    // never calls closeWarmPool() previously hung at exit).
+    assert.deepEqual([...(unrefs.get(attachCalls[0]!) ?? [])].sort(), ['child', 'stderr', 'stdin', 'stdout'])
     assert.equal(s1.ptcHostDir, undefined, 'verify container must never expose /kovo-ptc')
 
     const createArgs = docker.creates[0]!.args

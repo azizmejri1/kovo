@@ -175,6 +175,9 @@ export class VerifyBridgeMux {
   constructor(child: ChildProcess, hooks: { onExit: () => void; onAbandon: () => void }) {
     this.child = child
     this.hooks = hooks
+    // An idle warm bridge must never pin the host event loop (in-flight requests hold their own
+    // timers; process-exit hooks remove tracked containers).
+    for (const handle of [child, child.stdin, child.stdout, child.stderr] as Array<{ unref?: () => void } | null>) handle?.unref?.()
     child.stdin?.on('error', () => { /* EPIPE after exit is reported through `close`. */ })
     child.stdout?.setEncoding('utf8')
     child.stdout?.on('data', (chunk: string) => this.onStdout(chunk))
