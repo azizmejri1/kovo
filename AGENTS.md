@@ -6,6 +6,7 @@
 - **Agentic execution requirement:** `Execution` specialist workers need the Docker worker backend (`newgrp docker -c '<command>' --verifier docker`). `local-jq` is replay-only and cannot run worker sessions — a model profile plus `local-jq` produces an inert run. The M0 harness must fail fast in that combination.
 - **Held-out benchmark salt:** `~/.config/guardian-bench/heldout.salt` (host dir outside the repo; owner-only, mode 600, 48 hex chars). Required as `KOVO_RB_HELDOUT_SALT` for salted realistic-bench seeds (≥1,000,000); never print or commit it.
 - **Legacy fixture key path** (host dir outside the repo; may be absent): `~/.config/guardian-fixtures/openrouter.key`. Prefer the Kovo model credential above when it exists.
+- **Dependency install safety (host):** `~/.npmrc` enforces `ignore-scripts=true` and `min-release-age=7`, and `~/.config/uv/uv.toml` enforces `exclude-newer = "7 days"` (configs & `sandbox-dev` wrapper live in `~/dev-aux/dev-safety/`). Run routine installs via `sandbox-dev npm ci` / `sandbox-dev uv sync --frozen`; opt in only for vetted native deps (`npm rebuild <pkg>`) or urgent patches (`--min-release-age-exclude <pkg>`).
 
 ## Hill-climb consultation & push cadence
 
