@@ -24,6 +24,7 @@ import {
   writePersonaSessionFile,
 } from '../src/server/boundary/custody/vault.ts'
 import type { MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { createEgressBoundary } from '../src/server/boundary/egress/spi.ts'
 import { redact } from '../src/server/redact.ts'
 import { Store } from '../src/server/store.ts'
 
@@ -415,6 +416,15 @@ test('OIDC login traverses only allowlisted authOrigins, captures HttpOnly cooki
   const manager = new PersonaAuthManager({
     launchBrowser: async () => mock.browser,
     resolveHost: async host => (host === 'evil.example.net' ? [] : ['93.184.216.34']),
+    // Hermetic: the auto-adapter's provider inspection must never dial a real public address.
+    // The canonical egress path stays in place; only the network dial is replaced by an immediate
+    // unreachable-target failure (the gateway has no connect-phase deadline, so a real dial to a
+    // blackholed address hangs past the test timeout).
+    egressBoundary: createEgressBoundary({
+      fetch: async () => {
+        throw new TypeError('fetch failed: target unreachable (hermetic test)')
+      },
+    }),
   })
   manager.registerSession(persona.handle, {
     session: { ...bundleSession, headerType: 'cookie', value: '' },
