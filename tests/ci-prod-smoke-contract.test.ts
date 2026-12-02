@@ -237,10 +237,14 @@ test('docker-prod-smoke.sh is executable, strict, passes bash -n, and always cle
   assert.match(cleanup, /rm -rf -- "\$WORKDIR"/, 'cleanup must remove the temp dir')
   assert.match(cleanup, /docker rm -f "\$CONTAINER" "\$VIEWER" "\$FIXTURE"/, 'cleanup must remove server, viewer, and fixture')
   assert.match(cleanup, /label=dev\.kovo\.assignment=\$\{ASSIGNMENT_ID\}/, 'cleanup must remove kovo-spawned worker containers')
-  assert.match(cleanup, /docker network rm "\$NETWORK"/, 'cleanup must remove the ephemeral bridge network')
+  assert.match(cleanup, /docker network rm "\$NETWORK" "\$PROXY_NETWORK"/, 'cleanup must remove both ephemeral bridge networks')
+  assert.match(cleanup, /docker rm -f "\$PROXY"/, 'cleanup must remove the docker-proxy sidecar')
+  assert.match(cleanup, /--filter "network=\$\{PROXY_NETWORK\}"/, 'cleanup must remove anything left on the docker_socket_net')
+  assert.match(cleanup, /label=dev\.kovo\.run=\$\{VERIFY_RUN_ID\}/, 'cleanup must remove kovo_verify pool containers')
   assert.match(cleanup, /docker volume rm -f "\$DATA_VOLUME" "\$SCRATCH_VOLUME"/, 'cleanup must remove the ephemeral volumes')
   // Production wiring the smoke must exercise.
-  assert.match(script, /-v \/var\/run\/docker\.sock:\/var\/run\/docker\.sock --group-add "\$SOCK_GID"/)
+  assert.match(script, /-e DOCKER_HOST="\$DOCKER_PROXY_HOST"/)
+  assert.doesNotMatch(script, /SOCK_GID|--group-add/, 'kovo no longer needs the host socket group: Docker is reached via docker-proxy')
   assert.match(script, /-e KOVO_WORKER_IMAGE="\$WORKER_IMAGE"/)
   assert.match(script, /\/health/)
   assert.match(script, /scripts\/cli\.ts --help/)
@@ -270,7 +274,8 @@ test('docker-prod-smoke.sh Pillar 1: static assets, compose parity, real 0-LLM s
   }
   const compose = readFileSync(COMPOSE_YML, 'utf8')
   for (const needle of ['PORT: "8000"', 'KOVO_LISTEN_HOST: "0.0.0.0"', 'KOVO_DATA_DIR: /data', 'KOVO_CONTAINER_SCRATCH_DIR: /scratch',
-    'KOVO_WORKER_SCRATCH_VOLUME: ', '- kovo_data:/data', '- kovo_scratch:/scratch', '- /var/run/docker.sock:/var/run/docker.sock']) {
+    'KOVO_WORKER_SCRATCH_VOLUME: ', '- kovo_data:/data', '- kovo_scratch:/scratch', 'DOCKER_HOST: tcp://docker-proxy:2375',
+    '- /var/run/docker.sock:/var/run/docker.sock:ro']) {
     assert.ok(compose.includes(needle), `docker-compose.yml drifted from the smoke parity contract: ${needle}`)
     assert.ok(script.includes(`'${needle}'`), `smoke must check docker-compose.yml for ${needle}`)
   }
@@ -402,7 +407,7 @@ test('docker-prod-smoke.sh boots with the compose hardening and runs the chromiu
     '--shm-size=512m',
     '--init',
   ])
-  const serverRun = /docker run -d --name "\$CONTAINER"([\s\S]*?)"\$KOVO_IMAGE"/.exec(script)?.[1] ?? ''
+  const serverRun = /docker create --name "\$CONTAINER"([\s\S]*?)"\$KOVO_IMAGE"/.exec(script)?.[1] ?? ''
   assert.ok(serverRun.includes('"${KOVO_HARDENING[@]}"'), 'server container must boot with KOVO_HARDENING')
   const viewerRun = /docker run -d --name "\$VIEWER"([\s\S]*?)"\$KOVO_IMAGE"/.exec(script)?.[1] ?? ''
   assert.ok(viewerRun.includes('"${KOVO_HARDENING[@]}"'), 'viewer container must boot with KOVO_HARDENING')
@@ -443,6 +448,116 @@ test('docker-prod-smoke.sh boots with the compose hardening and runs the chromiu
   assert.doesNotMatch(script, /(echo|say|printf)[^\n]*\$\{?LOGIN_PASS/, 'the throwaway fixture credential is never printed')
 })
 
+test('docker-prod-smoke.sh boots the EXACT compose topology: real docker-socket-proxy:0.3 (EXEC=0) sidecar, no docker.sock in kovo', () => {
+  const script = readFileSync(SCRIPT_PATH, 'utf8')
+  const compose = loadYaml<{ services: Record<string, ComposeService>; networks: Record<string, { internal?: boolean } | null> }>(COMPOSE_YML)
+  const proxySvc = compose.services['docker-proxy']
+  assert.ok(proxySvc, 'docker-compose.yml must define services.docker-proxy')
+
+  // PROXY_IMAGE / PROXY_ENV are exactly compose's docker-proxy image + environment (EXEC=0 included).
+  assert.match(script, /^PROXY_IMAGE="tecnativa\/docker-socket-proxy:0\.3"$/m)
+  assert.equal(proxySvc.image, 'tecnativa/docker-socket-proxy:0.3')
+  const proxyEnv = /^PROXY_ENV=\(\n([\s\S]*?)^\)$/m.exec(script)?.[1] ?? ''
+  const smokeEnv = Object.fromEntries(proxyEnv.trim().split('\n').map(l => l.trim().split('=') as [string, string]))
+  const composeEnv = Object.fromEntries(Object.entries(proxySvc.environment as Record<string, unknown>).map(([k, v]) => [k, String(v)]))
+  assert.deepEqual(smokeEnv, composeEnv, 'PROXY_ENV must equal docker-compose.yml services.docker-proxy.environment')
+  for (const [k, v] of Object.entries({ EXEC: '0', VOLUMES: '0', NETWORKS: '0', SYSTEM: '0', CONTAINERS: '1', IMAGES: '1', POST: '1', INFO: '1', PING: '1', LOG_LEVEL: 'warning' })) {
+    assert.equal(smokeEnv[k], v, `PROXY_ENV must pin ${k}=${v}`)
+  }
+  assert.deepEqual(proxySvc.volumes, ['/var/run/docker.sock:/var/run/docker.sock:ro'])
+  assert.equal(compose.networks.docker_socket_net?.internal, true)
+
+  // The sidecar runs on an internal bridge with the read-only socket; kovo gets DOCKER_HOST, never the socket.
+  assert.match(script, /docker network create --driver bridge --internal --label "\$LABEL" "\$PROXY_NETWORK"/)
+  const proxyRun = /docker run -d --name "\$PROXY"([\s\S]*?)"\$PROXY_IMAGE"/.exec(script)?.[1] ?? ''
+  assert.ok(proxyRun, 'smoke must boot the docker-proxy sidecar')
+  for (const needle of ['--network "$PROXY_NETWORK" --network-alias "$PROXY_ALIAS"', '-v /var/run/docker.sock:/var/run/docker.sock:ro', '"${PROXY_ENV_ARGS[@]}"']) {
+    assert.ok(proxyRun.includes(needle), `docker-proxy sidecar must be started with ${needle}`)
+  }
+  assert.match(script, /^PROXY_ALIAS="docker-proxy"$/m)
+  assert.match(script, /^DOCKER_PROXY_HOST="tcp:\/\/\$\{PROXY_ALIAS\}:\$\{PROXY_PORT\}"$/m)
+  const serverRun = /docker create --name "\$CONTAINER"([\s\S]*?)"\$KOVO_IMAGE"/.exec(script)?.[1] ?? ''
+  assert.ok(serverRun.includes('-e DOCKER_HOST="$DOCKER_PROXY_HOST"'), 'kovo must reach Docker only through docker-proxy')
+  assert.doesNotMatch(serverRun, /docker\.sock|--group-add/, 'kovo must not mount the Docker socket (compose parity)')
+  assert.match(script, /docker network connect "\$PROXY_NETWORK" "\$CONTAINER"/)
+  assert.match(script, /docker start "\$CONTAINER"/)
+  for (const needle of ['must NOT mount docker.sock', "test ! -e /var/run/docker.sock", "'{{.Internal}}'",
+    'bind /var/run/docker.sock /var/run/docker.sock rw=false', 'docker-proxy must sit ONLY on the internal docker_socket_net',
+    'services.docker-proxy environment drifted from PROXY_ENV', "networks.docker_socket_net must be 'internal: true'",
+    'services.kovo must not mount docker.sock', '"$proxy_final" == "running 0"']) {
+    assert.ok(script.includes(needle), `topology parity must check: ${needle}`)
+  }
+  assert.doesNotMatch(script, /-v \/var\/run\/docker\.sock:\/var\/run\/docker\.sock(?!:ro)/, 'only the read-only proxy mount may reference docker.sock')
+
+  // EXEC=0 negative control: direct `docker -H tcp://docker-proxy:2375 exec` (and VOLUMES/NETWORKS) => HTTP 403.
+  assert.match(script, /docker exec "\$CONTAINER" docker -H "\$DOCKER_PROXY_HOST" "\$@"/)
+  assert.match(script, /\[\[ "\$rc" -eq 0 \]\] \|\| ! grep -qiE '403\|forbidden'/)
+  assert.match(script, /^expect_proxy_403 'EXEC docker exec' exec "\$CONTAINER" true$/m)
+  assert.match(script, /^expect_proxy_403 'VOLUMES docker volume ls' volume ls$/m)
+  assert.match(script, /^expect_proxy_403 'NETWORKS docker network ls' network ls$/m)
+})
+
+test('docker-prod-smoke.sh drives >64 KiB /kovo-ipc spill + kovo_verify through the EXEC=0 proxy with 0 exec / 0 HTTP 403 / 0 leaks', () => {
+  const script = readFileSync(SCRIPT_PATH, 'utf8')
+  assert.match(script, /^SPILL_BYTES=73728$/m)
+  assert.ok(73728 > 64 * 1024, 'spill payload must exceed 64 KiB')
+  const bridge = readFileSync(join(ROOT, 'worker', 'bridge.ts'), 'utf8')
+  const threshold = /^const IPC_SPILL_THRESHOLD = (\d+) \* 1024$/m.exec(bridge)
+  assert.ok(threshold && 73728 > Number(threshold[1]) * 1024, 'SPILL_BYTES must cross worker/bridge.ts IPC_SPILL_THRESHOLD')
+
+  // Shared probe prelude: production runner wrapped to count exec calls + 403s, hardened-worker + leak checks.
+  const prelude = /PROBE_PRELUDE='([\s\S]*?)\n  '\n/.exec(script)?.[1] ?? ''
+  assert.ok(prelude, 'smoke must define the shared PROBE_PRELUDE')
+  for (const needle of ['dockerCliRunner', 'countingRunner', '/\\b403\\b|forbidden/i', 'a[0] === "exec"',
+    '"/dev/shm", "/scratch"', 'm.Destination === "/kovo-ipc"', 'KOVO_IPC_DIR=/kovo-ipc', 'c.HostConfig.NetworkMode !== "none"']) {
+    assert.ok(prelude.includes(needle), `probe prelude must include: ${needle}`)
+  }
+
+  // Step 9: cold session spill with SHA-256 parity.
+  const session = /# --- 9\. kovo's own LinuxWorkerBackend([\s\S]*?)# --- 9b\./.exec(script)?.[1] ?? ''
+  assert.ok(session, 'smoke must define step 9 (worker session) before 9b (kovo_verify)')
+  for (const needle of ['dockerRunner: countingRunner', 'backend.openSession(assignmentId', 'session.stage("spill.txt", spill',
+    'sha256(big.stdout) !== sha256(spill)', 'sha256(spilledFile) !== sha256(spill)', 'still-alive', 'left after session.close()',
+    'docker exec call(s) issued', 'answered HTTP 403 by docker-proxy', 'leaked /dev/shm or /scratch dir(s)', '"$SPILL_BYTES" 2>&1)"']) {
+    assert.ok(session.includes(needle), `worker session spill leg must include: ${needle}`)
+  }
+
+  // Step 9b: real kovo_verify warm verify session (VerifyRpcServer + RunContainerPool reuse).
+  const verify = /# --- 9b\. Real kovo_verify([\s\S]*?)# --- 10\./.exec(script)?.[1] ?? ''
+  assert.ok(verify, 'smoke must define the kovo_verify leg (step 9b)')
+  for (const needle of ['import("/app/src/server/verify/rpc/verify-rpc.ts")', 'import("/app/src/server/boundary/transport/broker.ts")',
+    'evaluateClaims(first.transcript', 'rpcMountDir: server.hostDir, runId', 'session.verifyScript(', 'server.hostDir.startsWith("/scratch/")',
+    '"--session"', 'did not reuse the warm verify container', 'verifyAttemptsReused < 1', 'backend.evictRunWarmPool(runId)',
+    'verify container(s) left after evicting the run', 'docker exec call(s) issued', 'answered HTTP 403 by docker-proxy',
+    'leaked /dev/shm or /scratch dir(s)', '--filter "label=dev.kovo.run=${VERIFY_RUN_ID}"', '^KOVO_VERIFY_SESSION_OK ']) {
+    assert.ok(verify.includes(needle), `kovo_verify leg must include: ${needle}`)
+  }
+  assert.ok(script.indexOf('# --- 9b. Real kovo_verify') > script.indexOf('if [[ "$QUICK" -eq 0 ]]; then'))
+})
+
+test('docker-prod-smoke.sh Web-UI production contract: zero internal provider strings + createRun MODEL_REQUIRED with 0 models', () => {
+  const script = readFileSync(SCRIPT_PATH, 'utf8')
+  const leg = /# --- 5b\. Web-UI production contract([\s\S]*?)# --- 6\./.exec(script)?.[1] ?? ''
+  assert.ok(leg, 'smoke must define the Web-UI production contract leg (step 5b), outside the --quick-skippable E2E block')
+  assert.ok(script.indexOf('# --- 5b.') < script.indexOf('if [[ "$QUICK" -eq 0 ]]; then'))
+
+  const providers = /^INTERNAL_PROVIDER_STRINGS=\(\n([\s\S]*?)^\)$/m.exec(script)?.[1] ?? ''
+  assert.deepEqual(providers.trim().split('\n').map(l => l.trim().replace(/^'|'$/g, '')),
+    ['Morph Ultra', 'OpenCode Go', 'morph-dsv41flash', 'api.morphllm.com', 'opencode.ai/inference', 'OpenScale'])
+  for (const needle of ['"${BASE_URL}/settings"', '"$SETTINGS_HTML" "$HOME_HTML" "$UI_ASSET_DIR"', 'grep -rliF "${PROVIDER_GREP[@]}"',
+    '/app/build/client', 'internal benchmark provider strings']) {
+    assert.ok(leg.includes(needle), `provider-string scan must include: ${needle}`)
+  }
+
+  // createRun through the real TanStack Start server function, authenticated + same-origin.
+  for (const needle of ['/app/build/server/server.js', 'createRun_createServerFn_handler', 'await import("seroval")', 'toJSONAsync({ data })',
+    '"${BASE_URL}/_serverFn/${CREATE_RUN_FN}"', '-b "$COOKIE_JAR" -X POST', "'x-tsr-serverFn: true'", "'sec-fetch-site: same-origin'",
+    '"$create_code" != "401"', '"$create_code" != "403"', "'^x-tss-serialized: *true'", '\'"k":["error"]\'', "'$TSR/Error'",
+    '\'"s":"MODEL_REQUIRED: \'', 'SELECT COUNT(*) AS n FROM model_profiles', 'SELECT COUNT(*) AS n FROM runs']) {
+    assert.ok(leg.includes(needle), `MODEL_REQUIRED gate check must include: ${needle}`)
+  }
+})
+
 test('docker-prod-smoke.sh --dry-run and --help exit 0 without touching Docker', () => {
   const dry = runScript(['--dry-run'])
   assert.equal(dry.status, 0, dry.stderr)
@@ -464,6 +579,14 @@ test('docker-prod-smoke.sh --dry-run and --help exit 0 without touching Docker',
   assert.match(dry.stdout, /browser-sandbox-e2e: login fixture/)
   assert.match(dry.stdout, /chromiumSandbox: true \(no --no-sandbox/)
   assert.match(dry.stdout, /Docker's default seccomp fails with "No usable sandbox!"/)
+  assert.match(dry.stdout, /docker-proxy: +\S+ \(tecnativa\/docker-socket-proxy:0\.3, alias docker-proxy:2375\)/)
+  assert.match(dry.stdout, /docker network create --internal /)
+  assert.match(dry.stdout, /-v \/var\/run\/docker\.sock:\/var\/run\/docker\.sock:ro -e LOG_LEVEL=warning [^\n]*EXEC=0/)
+  assert.match(dry.stdout, /-e DOCKER_HOST=tcp:\/\/docker-proxy:2375 \(NO docker\.sock mount\)/)
+  assert.match(dry.stdout, /EXEC=0 negative control: docker -H tcp:\/\/docker-proxy:2375 exec/)
+  assert.match(dry.stdout, /73728-byte \/kovo-ipc spill with SHA-256 parity/)
+  assert.match(dry.stdout, /kovo_verify warm verify session through the EXEC=0 proxy/)
+  assert.match(dry.stdout, /fails closed with MODEL_REQUIRED/)
 
   const quick = runScript(['--quick', '--scan-timeout', '120', '--dry-run'])
   assert.equal(quick.status, 0, quick.stderr)
