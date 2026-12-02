@@ -13,6 +13,7 @@ import type { EvidenceBusEvent } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { AuthXRayCodeSlice } from './source-tools.ts'
+import type { CodeGuidedHypothesis, HypothesisEvidenceSource, VerificationHint } from './whitebox-app-auditor.ts'
 
 export interface AssetOwnerSystemPromptInput {
   readonly asset: CrownJewelAsset
@@ -54,7 +55,7 @@ export interface ForkDirectiveInput {
 }
 
 const DEFAULT_SYSTEM_BUDGET = 6800
-const DEFAULT_WHITEBOX_SYSTEM_BUDGET = 14_400
+const DEFAULT_WHITEBOX_SYSTEM_BUDGET = 18_000
 const DEFAULT_DIGEST_BUDGET = 1800
 const DEFAULT_DRAFT_BUDGET = 1200
 const DEFAULT_DIRECTIVE_BUDGET = 900
@@ -102,24 +103,76 @@ export function renderWritePersonaRetryHint(input: WritePersonaRetryHintInput): 
   return `HTTP ${input.status} on ${method} ${input.pathTemplate} as '${input.principalId}'. Retry this mutation with a write-capable allowed persona: ${writeCandidates.join(', ')}.`
 }
 
-function renderCodeAuditHypothesisLines(hypotheses: readonly CodeAuditHypothesis[]): string[] {
+type DossierHypothesis = CodeAuditHypothesis & Partial<Pick<CodeGuidedHypothesis, 'appId' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint'>>
+
+const EVIDENCE_PRIORITY_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = {
+  sca_config: 4, sibling_diff: 3, static_matrix: 2, llm_audit: 1,
+}
+
+function selectOriginMatchedHypotheses(
+  hypotheses: readonly CodeAuditHypothesis[],
+  liveOrigins: readonly string[],
+): DossierHypothesis[] {
   if (hypotheses.length === 0) return []
+  const originSet = new Set(liveOrigins.map(o => o.trim().toLowerCase()))
+  const scored = hypotheses.map((raw, idx) => {
+    const h = raw as DossierHypothesis
+    const hypOrigin = typeof h.origin === 'string' ? h.origin.trim().toLowerCase() : ''
+    const originMatch = originSet.size === 0 ? 1 : (hypOrigin && originSet.has(hypOrigin) ? 2 : !hypOrigin ? 1 : 0)
+    const evidenceRank = h.evidenceSource && h.evidenceSource in EVIDENCE_PRIORITY_RANK
+      ? EVIDENCE_PRIORITY_RANK[h.evidenceSource] : 0
+    return { h, idx, originMatch, evidenceRank }
+  })
+  const hasMatchingOrUnbound = scored.some(s => s.originMatch > 0)
+  const filtered = hasMatchingOrUnbound ? scored.filter(s => s.originMatch > 0) : scored
+  filtered.sort((a, b) =>
+    b.originMatch - a.originMatch
+    || b.evidenceRank - a.evidenceRank
+    || ((b.h.priority ?? 0) - (a.h.priority ?? 0))
+    || (a.idx - b.idx),
+  )
+  return filtered.map(s => s.h)
+}
+
+function formatVerificationHintLine(hint: VerificationHint): string | undefined {
+  const parts: string[] = []
+  if (hint.requiredHeaders && hint.requiredHeaders.length > 0) parts.push(`headers=[${hint.requiredHeaders.slice(0, 6).join(', ')}]`)
+  if (hint.actionId) parts.push(`action=${hint.actionId}`)
+  if (hint.selfRegisterEndpoint) parts.push(`self_register=${hint.selfRegisterEndpoint}`)
+  if (hint.controlVsVariant) parts.push(`differential=${hint.controlVsVariant}`)
+  if (hint.inspectSignal) parts.push(`inspect=${hint.inspectSignal}`)
+  return parts.length > 0 ? `  verify_hint: ${parts.join(' | ').slice(0, 380)}` : undefined
+}
+
+function renderCodeAuditHypothesisLines(hypotheses: readonly CodeAuditHypothesis[], liveOrigins: readonly string[] = []): string[] {
+  const ordered = selectOriginMatchedHypotheses(hypotheses, liveOrigins)
+  if (ordered.length === 0) return []
   const lines: string[] = [
     '## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)',
-    'Prioritize verifying these concrete white-box hypotheses IMMEDIATELY with http_send, hmac_sign, duplicateKeyEntries, race_burst, and verify_chain:',
+    'Verify these concrete code-guided verification dossiers FIRST using read_source (up to 250 lines / sibling appRoot files) + http_send + hmac_sign/duplicateKeyEntries/race_burst + verify_chain:',
   ]
-  for (let i = 0; i < Math.min(hypotheses.length, MAX_HYPOTHESES_RENDERED); i += 1) {
-    const h = hypotheses[i]!
+  for (let i = 0; i < Math.min(ordered.length, MAX_HYPOTHESES_RENDERED); i += 1) {
+    const h = ordered[i]!
     const routePart = h.routeOrAction || (h.pathTemplate ? `${h.method ?? ''} ${h.pathTemplate}`.trim() : '')
     const locPart = h.file ? `${h.file}${typeof h.line === 'number' && h.line > 0 ? `:${h.line}` : ''}` : ''
     const meta: string[] = []
     if (locPart) meta.push(locPart)
+    if (h.appId) meta.push(`app=${h.appId}`)
+    if (h.evidenceSource) meta.push(`source=${h.evidenceSource}`)
+    if (h.authState) meta.push(`authState=${h.authState}`)
     if (h.sinkKind) meta.push(`sink=${h.sinkKind}`)
     if (h.authCheck) meta.push(`auth=${h.authCheck}`)
     if (h.ownershipCheck) meta.push(`owner=${h.ownershipCheck}`)
     const header = [routePart, meta.length > 0 ? `(${meta.join('; ')})` : ''].filter(Boolean).join(' ')
-    const body = (h.detail && h.detail.trim().length > h.summary.trim().length ? h.detail : h.summary).trim().slice(0, 280)
+    const body = (h.detail && h.detail.trim().length > h.summary.trim().length ? h.detail : h.summary).trim().slice(0, 320)
     lines.push(`- [H${i + 1}] ${header ? `${header} — ` : ''}${body}`)
+    if (Array.isArray(h.relatedFiles) && h.relatedFiles.length > 0) {
+      lines.push(`  related_files: ${h.relatedFiles.slice(0, 6).join(', ')}`)
+    }
+    if (h.verificationHint) {
+      const hintLine = formatVerificationHintLine(h.verificationHint)
+      if (hintLine) lines.push(hintLine)
+    }
   }
   return lines
 }
@@ -337,13 +390,13 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
       lines.push(`- ${svc} -> ${origins.length === 1 ? origins[0] : `probe across [${origins.join(', ')}]`}`)
     }
   }
+  if (hypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(hypotheses, liveOrigins))
   lines.push(`## Asset scope (${liveOrigins.length} live origin(s))`)
   for (const origin of liveOrigins.slice(0, 8)) lines.push(`- origin ${origin}`)
   lines.push('## Route surface (discovered)')
   for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
   if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
   lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds))
-  if (hypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(hypotheses))
   lines.push('## Falsifiable security invariants (confirm or refute each)')
   const invariantLines = renderInvariantLines(asset.invariants)
   if (invariantLines.length > 0) lines.push(...invariantLines)
@@ -354,7 +407,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Operating rules')
   lines.push('- Use http_send and race_burst ONLY against Allowed Live Origins above using exact Available principalIds; attach capabilityId when replaying a minted capability and omit it on controls.')
   if (input.hasSourceTools === true) {
-    lines.push('- White-box budget discipline: spend AT MOST 3-5 turns on read_source/grep_source (hard cap: 8 calls per asset; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.')
+    lines.push('- White-box budget discipline: read_source supports up to 250 lines (12 KB) via maxLines and lists sibling files when given an appRoot directory path; spend AT MOST 3-5 turns on read_source/grep_source (hard cap: 8 calls per asset; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.')
   }
   lines.push('- Call verify_chain({"terminalExchangeId":"..."}) immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds.')
   lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins.')

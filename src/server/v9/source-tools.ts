@@ -5,13 +5,16 @@
  * Security invariants:
  * - Resolves canonical `realpathSync(repoDir)` and rejects any `..` traversal, absolute path,
  *   control character, or symlink whose realpath escapes `repoDir`.
- * - Enforces a strict 256KB per-file cap, 120-line read window, and 25-hit literal substring
- *   grep cap.
+ * - Enforces a strict 256KB per-file cap, a 120-line default read window (opt-in `maxLines` up to
+ *   250 lines / 12 KB for coherent handler -> middleware -> sink slices; a `startLine`-only read
+ *   auto-extends to the end of the enclosing brace block), and a 25-hit literal substring grep cap.
+ * - App-unit awareness: a directory `path` returns a bounded sibling-file listing, and every file
+ *   read reports its nearest App Unit root (closest ancestor carrying a package/repo marker).
  * - ZERO regexes, ZERO dynamic `RegExp`, ZERO network calls, ZERO mutations.
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
-import type { CrownJewelAsset } from './asset-triage.ts'
+import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 
@@ -27,7 +30,16 @@ export interface ReadSourceArgs {
   readonly path?: unknown
   readonly startLine?: unknown
   readonly endLine?: unknown
+  /** Opt-in read window (1..250 lines); defaults to 120. Content is always capped at 12 KB. */
+  readonly maxLines?: unknown
 }
+
+export type JailedReadResult =
+  | {
+    readonly ok: true; readonly relPath: string; readonly startLine: number; readonly endLine: number
+    readonly totalLines: number; readonly truncated: boolean; readonly content: string
+  }
+  | { readonly ok: false; readonly errorCode: string; readonly message: string; readonly hint: string }
 
 export interface GrepSourceArgs {
   readonly query?: unknown
@@ -37,6 +49,13 @@ export interface GrepSourceArgs {
 
 const MAX_SOURCE_FILE_BYTES = 256 * 1024
 const MAX_READ_LINES = 120
+const MAX_EXPANDED_READ_LINES = 250
+const MAX_READ_CONTENT_CHARS = 12_000
+const MAX_DIR_ENTRIES = 120
+const MAX_DIR_WALK_DIRS = 200
+const APP_ROOT_MARKERS: readonly string[] = [
+  'package.json', 'go.mod', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'Gemfile', 'composer.json', 'pom.xml', 'build.gradle', 'deno.json',
+]
 const MAX_LINE_CHARS = 400
 const MAX_GREP_MATCHES = 25
 const MAX_GREP_FILES = 600
@@ -129,52 +148,132 @@ function resolveJailedPath(repoDir: string, rawPath: string, allowEmptyRoot: boo
   return { ok: true, canonicalRoot, fullPath: real, relPath: toPosixRelative(canonicalRoot, real) }
 }
 
-/** Read up to 120 numbered lines from one `repoDir`-jailed file (<= 256KB). */
-export function executeReadSource(repoDir: string, args: ReadSourceArgs): string {
-  if (typeof args.path !== 'string' || args.path.trim().length === 0) {
-    return sourceError('read_source', 'INVALID_TOOL_ARGS', 'read_source requires a non-empty relative path string.', 'Pass path (e.g. "services/idp/index.ts") and optional startLine/endLine.')
-  }
-  const jailed = resolveJailedPath(repoDir, args.path, false)
-  if (!jailed.ok) return sourceError('read_source', jailed.errorCode, jailed.message, jailed.hint)
+function clampInt(raw: unknown, lo: number, hi: number): number | undefined {
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(lo, Math.min(hi, Math.floor(raw))) : undefined
+}
 
+/** Last line (1-based) of the brace-balanced block opening at/after `startLine`, bounded by `maxEnd`; undefined when none closes. */
+function enclosingBlockEnd(rawLines: readonly string[], startLine: number, maxEnd: number): number | undefined {
+  let depth = 0, opened = false
+  for (let ln = startLine; ln <= maxEnd; ln += 1) {
+    for (const ch of rawLines[ln - 1] ?? '') {
+      if (ch === '{') { depth += 1; opened = true } else if (ch === '}') depth -= 1
+    }
+    if (opened && depth <= 0) return ln
+  }
+  return undefined
+}
+
+/** Nearest ancestor directory (posix, repo-relative; '' = repo root) of `relPath` carrying a package/repo marker. */
+function nearestAppRoot(canonicalRoot: string, relPath: string): string {
+  const segs = relPath.split('/').slice(0, -1)
+  for (let n = segs.length; n > 0; n -= 1) {
+    const dir = segs.slice(0, n).join('/')
+    for (const marker of APP_ROOT_MARKERS) {
+      try { if (statSync(join(canonicalRoot, dir, marker)).isFile()) return dir } catch { /* absent */ }
+    }
+  }
+  return ''
+}
+
+/**
+ * Typed jailed read used by `read_source` and the white-box app auditor's follow-up reads. `rootDir` is the jail:
+ * pass an App Unit root to confine reads to that app. Window = `maxLines` (default 120, max 250); a read without
+ * `endLine` auto-extends to the end of the enclosing brace block (max 250 lines); content is capped at 12 KB.
+ */
+export function readJailedSourceWindow(
+  rootDir: string, rawPath: string, opts: { readonly startLine?: unknown; readonly endLine?: unknown; readonly maxLines?: unknown } = {},
+): JailedReadResult {
+  const jailed = resolveJailedPath(rootDir, rawPath, false)
+  if (!jailed.ok) return jailed
   let st: ReturnType<typeof statSync>
-  try {
-    st = statSync(jailed.fullPath)
-  } catch {
-    return sourceError('read_source', 'PATH_NOT_FOUND', `Unable to stat '${jailed.relPath}'.`, 'Verify the file path with grep_source.')
+  try { st = statSync(jailed.fullPath) } catch {
+    return { ok: false, errorCode: 'PATH_NOT_FOUND', message: `Unable to stat '${jailed.relPath}'.`, hint: 'Verify the file path with grep_source.' }
   }
   if (!st.isFile()) {
-    return sourceError('read_source', 'NOT_A_FILE', `'${jailed.relPath}' is a directory, not a file.`, 'Use grep_source with pathPrefix to find files inside that directory.')
+    return { ok: false, errorCode: 'NOT_A_FILE', message: `'${jailed.relPath}' is a directory, not a file.`, hint: 'Pass the directory path to read_source to list its source files.' }
   }
   if (st.size > MAX_SOURCE_FILE_BYTES) {
-    return sourceError('read_source', 'FILE_TOO_LARGE', `'${jailed.relPath}' is ${st.size} bytes (limit ${MAX_SOURCE_FILE_BYTES}).`, 'Inspect a smaller source file or narrow search with grep_source.')
+    return { ok: false, errorCode: 'FILE_TOO_LARGE', message: `'${jailed.relPath}' is ${st.size} bytes (limit ${MAX_SOURCE_FILE_BYTES}).`, hint: 'Inspect a smaller source file or narrow search with grep_source.' }
   }
-
   let buf: Buffer
-  try {
-    buf = readFileSync(jailed.fullPath)
-  } catch (err) {
-    return sourceError('read_source', 'READ_ERROR', err instanceof Error ? err.message : String(err), 'Retry on another readable source file.')
+  try { buf = readFileSync(jailed.fullPath) } catch (err) {
+    return { ok: false, errorCode: 'READ_ERROR', message: (err instanceof Error ? err.message : String(err)).slice(0, 260), hint: 'Retry on another readable source file.' }
   }
-  if (isLikelyBinary(buf)) {
-    return sourceError('read_source', 'BINARY_FILE', `'${jailed.relPath}' appears to be a binary file.`, 'Read UTF-8 source files only.')
-  }
+  if (isLikelyBinary(buf)) return { ok: false, errorCode: 'BINARY_FILE', message: `'${jailed.relPath}' appears to be a binary file.`, hint: 'Read UTF-8 source files only.' }
 
   const rawLines = buf.toString('utf8').split('\n').map(l => (l.endsWith('\r') ? l.slice(0, -1) : l))
   const totalLines = rawLines.length
-  const parsedStart = typeof args.startLine === 'number' && Number.isFinite(args.startLine) ? Math.floor(args.startLine) : 1
-  const startLine = Math.max(1, Math.min(Math.max(1, totalLines), parsedStart))
-  const parsedEnd = typeof args.endLine === 'number' && Number.isFinite(args.endLine) ? Math.floor(args.endLine) : startLine + MAX_READ_LINES - 1
-  const endLine = Math.min(totalLines, Math.max(startLine, parsedEnd), startLine + MAX_READ_LINES - 1)
+  const startLine = Math.max(1, Math.min(Math.max(1, totalLines), clampInt(opts.startLine, 1, Number.MAX_SAFE_INTEGER) ?? 1))
+  const explicitWindow = clampInt(opts.maxLines, 1, MAX_EXPANDED_READ_LINES)
+  const window = explicitWindow ?? MAX_READ_LINES
+  const requestedEnd = clampInt(opts.endLine, 1, Number.MAX_SAFE_INTEGER)
+  let endLine: number
+  if (requestedEnd !== undefined) endLine = Math.min(totalLines, Math.max(startLine, requestedEnd), startLine + window - 1)
+  else {
+    // startLine-only reads finish the enclosing handler block (bounded) instead of cutting mid-function.
+    const blockEnd = startLine > 1 || explicitWindow !== undefined
+      ? enclosingBlockEnd(rawLines, startLine, Math.min(totalLines, startLine + MAX_EXPANDED_READ_LINES - 1)) : undefined
+    endLine = Math.min(totalLines, Math.max(startLine + window - 1, blockEnd ?? 0))
+  }
   const numbered: string[] = []
+  let chars = 0, lastLine = startLine - 1
   for (let ln = startLine; ln <= endLine; ln += 1) {
     const raw = rawLines[ln - 1] ?? ''
-    const clipped = raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}...` : raw
-    numbered.push(`${ln}: ${clipped}`)
+    const text = `${ln}: ${raw.length > MAX_LINE_CHARS ? `${raw.slice(0, MAX_LINE_CHARS)}...` : raw}`
+    if (numbered.length > 0 && chars + text.length + 1 > MAX_READ_CONTENT_CHARS) break
+    numbered.push(text); chars += text.length + 1; lastLine = ln
   }
+  return { ok: true, relPath: jailed.relPath, startLine, endLine: lastLine, totalLines, truncated: lastLine < totalLines, content: numbered.join('\n') }
+}
+
+/** Bounded, sorted, jailed source-file listing under one directory (App Unit sibling discovery for `read_source`). */
+function listJailedDirectory(canonicalRoot: string, fullDir: string): { entries: string[]; truncated: boolean } {
+  const entries: string[] = [], queue: string[] = [fullDir], visited = new Set<string>()
+  let truncated = false
+  while (queue.length > 0) {
+    const dir = queue.shift()!
+    if (visited.has(dir)) continue
+    if (visited.size >= MAX_DIR_WALK_DIRS) { truncated = true; break }
+    visited.add(dir)
+    let names: string[]
+    try { names = readdirSync(dir).sort() } catch { continue }
+    for (const name of names) {
+      if (EXCLUDED_DIRS.has(name) || name.startsWith('.')) continue
+      const child = join(dir, name)
+      let real: string, st: ReturnType<typeof statSync>
+      try { real = realpathSync(child); if (!isInsideRoot(canonicalRoot, real)) continue; st = statSync(real) } catch { continue }
+      if (st.isDirectory()) { queue.push(real); continue }
+      if (!st.isFile() || st.size > MAX_SOURCE_FILE_BYTES) continue
+      if (entries.length >= MAX_DIR_ENTRIES) { truncated = true; break }
+      entries.push(toPosixRelative(canonicalRoot, real))
+    }
+    if (truncated) break
+  }
+  return { entries, truncated }
+}
+
+/** Read one `repoDir`-jailed file window (<= 256KB file; see {@link readJailedSourceWindow}) or list a jailed directory. */
+export function executeReadSource(repoDir: string, args: ReadSourceArgs): string {
+  if (typeof args.path !== 'string' || args.path.trim().length === 0) {
+    return sourceError('read_source', 'INVALID_TOOL_ARGS', 'read_source requires a non-empty relative path string.', 'Pass path (e.g. "services/idp/index.ts") and optional startLine/endLine/maxLines.')
+  }
+  const jailed = resolveJailedPath(repoDir, args.path, false)
+  if (!jailed.ok) return sourceError('read_source', jailed.errorCode, jailed.message, jailed.hint)
+  let isDir = false
+  try { isDir = statSync(jailed.fullPath).isDirectory() } catch { /* stat errors surface from the file read below */ }
+  if (isDir) {
+    const listing = listJailedDirectory(jailed.canonicalRoot, jailed.fullPath)
+    return JSON.stringify({
+      ok: true, tool: 'read_source', kind: 'directory', path: jailed.relPath, appRoot: nearestAppRoot(jailed.canonicalRoot, `${jailed.relPath}/_`),
+      entryCount: listing.entries.length, truncated: listing.truncated, entries: listing.entries,
+    })
+  }
+  const read = readJailedSourceWindow(repoDir, args.path, args)
+  if (!read.ok) return sourceError('read_source', read.errorCode, read.message, read.hint)
   return JSON.stringify({
-    ok: true, tool: 'read_source', path: jailed.relPath, startLine, endLine, totalLines,
-    truncated: endLine < totalLines, content: numbered.join('\n'),
+    ok: true, tool: 'read_source', path: read.relPath, startLine: read.startLine, endLine: read.endLine, totalLines: read.totalLines,
+    truncated: read.truncated, appRoot: nearestAppRoot(jailed.canonicalRoot, read.relPath), content: read.content,
   })
 }
 
@@ -298,13 +397,14 @@ function readJailedSliceWindow(
  */
 export function extractAuthXRayCodeSlices(
   repoDir: string,
-  asset: Pick<CrownJewelAsset, 'assetId' | 'category' | 'routes' | 'crossServiceSecretFlows'>,
+  asset: Pick<CrownJewelAsset, 'assetId' | 'category' | 'routes' | 'crossServiceSecretFlows'> & { readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[] },
   authXRayReport: AuthXRayReport | null | undefined,
   maxSlices = 3,
   linesPerSlice = 40,
 ): AuthXRayCodeSlice[] {
   const trimmedRepo = typeof repoDir === 'string' ? repoDir.trim() : ''
-  if (trimmedRepo.length === 0 || !authXRayReport) return []
+  const hasDossiers = (asset.codeAuditHypotheses?.length ?? 0) > 0
+  if (trimmedRepo.length === 0 || (!authXRayReport && !hasDossiers)) return []
   const clampedMax = Math.min(6, Math.max(1, Number.isFinite(maxSlices) ? Math.floor(maxSlices) : 3))
   const clampedLines = Math.min(MAX_READ_LINES, Math.max(10, Number.isFinite(linesPerSlice) ? Math.floor(linesPerSlice) : 40))
 
@@ -317,33 +417,59 @@ export function extractAuthXRayCodeSlices(
   const assetFlowIds = new Set(asset.crossServiceSecretFlows.map(f => f.identifier.toLowerCase()))
 
   const candidates: SliceCandidate[] = []
-  for (const a of authXRayReport.asymmetries) {
-    if (!assetPaths.has(normalizePathTemplate(a.path))) continue
-    candidates.push({
-      file: a.file, line: a.line, priority: a.severity === 'high' ? 100 : 80,
-      reason: `${a.kind} [${a.severity}] ${a.method} ${a.path} (expected ${a.expectedGuard})`,
-    })
+  if (authXRayReport) {
+    for (const a of authXRayReport.asymmetries) {
+      if (!assetPaths.has(normalizePathTemplate(a.path))) continue
+      candidates.push({
+        file: a.file, line: a.line, priority: a.severity === 'high' ? 100 : 80,
+        reason: `${a.kind} [${a.severity}] ${a.method} ${a.path} (expected ${a.expectedGuard})`,
+      })
+    }
+    for (const r of authXRayReport.routes) {
+      if (!assetPaths.has(normalizePathTemplate(r.path))) continue
+      const priority = r.methodFamily === 'write' ? (r.guards.length === 0 ? 70 : 60) : (r.guards.length === 0 ? 55 : 40)
+      const guardText = r.guards.length > 0 ? r.guards.map(g => g.name).slice(0, 3).join(',') : 'none'
+      candidates.push({
+        file: r.file, line: r.line, priority,
+        reason: `handler ${r.method} ${r.path} (${r.service}, guards=${guardText})`,
+      })
+    }
+    for (const edge of authXRayReport.secretEdges) {
+      if (!edge.crossService) continue
+      const flowMatch = assetFlowIds.has(edge.identifier.toLowerCase())
+      const svcMatch = edge.services.some(s => assetServices.has(s.toLowerCase()))
+      if (!flowMatch && !svcMatch) continue
+      const ep = edge.consumers[0] ?? edge.producers[0]
+      if (!ep) continue
+      candidates.push({
+        file: ep.file, line: ep.line, priority: flowMatch ? 65 : 50,
+        reason: `cross-service ${edge.kind} '${edge.displayName}' (${edge.services.slice(0, 3).join(' -> ')})`,
+      })
+    }
   }
-  for (const r of authXRayReport.routes) {
-    if (!assetPaths.has(normalizePathTemplate(r.path))) continue
-    const priority = r.methodFamily === 'write' ? (r.guards.length === 0 ? 70 : 60) : (r.guards.length === 0 ? 55 : 40)
-    const guardText = r.guards.length > 0 ? r.guards.map(g => g.name).slice(0, 3).join(',') : 'none'
-    candidates.push({
-      file: r.file, line: r.line, priority,
-      reason: `handler ${r.method} ${r.path} (${r.service}, guards=${guardText})`,
-    })
-  }
-  for (const edge of authXRayReport.secretEdges) {
-    if (!edge.crossService) continue
-    const flowMatch = assetFlowIds.has(edge.identifier.toLowerCase())
-    const svcMatch = edge.services.some(s => assetServices.has(s.toLowerCase()))
-    if (!flowMatch && !svcMatch) continue
-    const ep = edge.consumers[0] ?? edge.producers[0]
-    if (!ep) continue
-    candidates.push({
-      file: ep.file, line: ep.line, priority: flowMatch ? 65 : 50,
-      reason: `cross-service ${edge.kind} '${edge.displayName}' (${edge.services.slice(0, 3).join(' -> ')})`,
-    })
+
+  // Code-guided verification dossiers (white-box app auditor): deterministic static/sibling/SCA leads outrank
+  // medium X-ray asymmetries; LLM-audited dossiers rank with unguarded write handlers; related middleware/sink files fill spare slots.
+  for (const h of asset.codeAuditHypotheses ?? []) {
+    const ext = h as { readonly evidenceSource?: unknown; readonly relatedFiles?: unknown }
+    const evidence = typeof ext.evidenceSource === 'string' ? ext.evidenceSource : undefined
+    const route = h.routeOrAction ?? (h.pathTemplate ? `${h.method ?? 'GET'} ${h.pathTemplate}` : '')
+    if (typeof h.file === 'string' && h.file.trim().length > 0 && (evidence !== undefined || !authXRayReport)) {
+      const anchor = typeof h.line === 'number' && h.line > 0 ? h.line : 1
+      candidates.push({
+        file: h.file, line: anchor, priority: evidence && evidence !== 'llm_audit' ? 105 : 72,
+        reason: `code-guided dossier [${evidence ?? 'code_audit'}]${route ? ` ${route}` : ''}`.slice(0, 160),
+      })
+    }
+    if (Array.isArray(ext.relatedFiles)) {
+      for (const rel of ext.relatedFiles.slice(0, 2)) {
+        if (typeof rel !== 'string' || rel.trim().length === 0) continue
+        candidates.push({
+          file: rel.trim(), line: 1, priority: 68,
+          reason: `related middleware/sink for ${route || h.file || h.id}`.slice(0, 160),
+        })
+      }
+    }
   }
 
   candidates.sort((a, b) => b.priority - a.priority || a.file.localeCompare(b.file) || a.line - b.line)

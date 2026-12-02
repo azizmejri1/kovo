@@ -1,0 +1,480 @@
+/**
+ * Monorepo workspace splitter + app -> origin mapper (WB-1). Given one repo directory, detects workspace
+ * boundaries (`pnpm-workspace.yaml`, `package.json#workspaces`, `lerna.json`, `turbo.json` / `nx.json` with
+ * conventional `apps/*`, `services/*`, `packages/*`, `workers/*` dirs) and splits a multi-app monorepo into
+ * independent {@link WorkspaceAppUnit} descriptors, each carrying its detected frameworks, a web-surface
+ * classification, and best-effort origin / hostname / basePath hints parsed deterministically from deploy
+ * config (`vercel.json`, `wrangler.*`, `fly.toml`, `next.config.*`, `package.json`, `Dockerfile`,
+ * `.env.example`). Never reads secrets: only placeholder example env files are consulted, only http(s) values
+ * under URL/ORIGIN/HOST/DOMAIN keys are kept, and only the origin portion (no userinfo/path/query) survives.
+ * Zero hardcoded app or domain names; no network; no code execution.
+ */
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import ts from 'typescript'
+
+export type WorkspaceSurfaceKind = 'web_api' | 'web_fullstack' | 'worker_service' | 'desktop_or_cli' | 'library'
+
+export type WorkspaceFramework =
+  | 'nextjs-app' | 'nextjs-pages' | 'express' | 'hono' | 'fastify' | 'koa' | 'nestjs' | 'cloudflare-worker'
+  | 'payload-cms' | 'strapi' | 'prisma' | 'drizzle' | 'trpc' | 'graphql' | 'remix' | 'sveltekit' | 'nuxt' | 'astro' | 'tanstack-start'
+  | 'vite-spa' | 'electron' | 'node-cli' | 'queue-worker' | 'python-fastapi' | 'python-flask' | 'python-django'
+  | 'go-net-http' | 'go-gin' | 'go-chi' | 'go-echo' | 'go-fiber'
+
+export type WorkspaceTool = 'pnpm' | 'npm_workspaces' | 'lerna' | 'turbo' | 'nx' | 'conventional' | 'none'
+
+export interface WorkspaceOriginHint {
+  /** `https://host` origin, bare hostname, `/basePath`, or `:port`. */
+  readonly value: string
+  readonly kind: 'origin' | 'hostname' | 'base_path' | 'port'
+  /** App-relative config file the hint was parsed from. */
+  readonly source: string
+}
+
+export interface WorkspaceAppUnit {
+  /** `<repoName>/<appName>` for monorepo members, `<repoName>` for single-app repos. */
+  readonly appId: string
+  readonly repoName: string
+  /** Posix path relative to the repo root (`''` for the repo root itself). */
+  readonly relRoot: string
+  readonly absRoot: string
+  readonly surfaceKind: WorkspaceSurfaceKind
+  /** Deduplicated origin / hostname / basePath / port hints (see {@link originHints} for provenance). */
+  readonly inferredOrigins: readonly string[]
+  readonly originHints: readonly WorkspaceOriginHint[]
+  readonly frameworks: readonly WorkspaceFramework[]
+  readonly packageName?: string
+}
+
+export interface WorkspaceDetection {
+  readonly repoName: string
+  readonly absRoot: string
+  readonly isMonorepo: boolean
+  readonly tool: WorkspaceTool
+  readonly workspaceGlobs: readonly string[]
+  readonly apps: readonly WorkspaceAppUnit[]
+  /** Workspace globs expanded past {@link MAX_WORKSPACE_UNITS} (structured truncation telemetry). */
+  readonly truncated: boolean
+}
+
+// Bounded for OOM / wall-clock on hostile repos (deep globs, thousands of packages).
+const MAX_WORKSPACE_UNITS = 200, MAX_GLOB_DEPTH = 4, MAX_CONFIG_BYTES = 128 * 1024, MAX_ORIGIN_HINTS = 24
+
+const UNIT_MARKERS: readonly string[] = [
+  'package.json', 'go.mod', 'pyproject.toml', 'requirements.txt', 'setup.py', 'Pipfile', 'Cargo.toml', 'Gemfile', 'composer.json',
+  'deno.json', 'deno.jsonc', 'wrangler.toml', 'wrangler.json', 'wrangler.jsonc',
+]
+const CONVENTIONAL_DIRS: readonly string[] = ['apps', 'services', 'packages', 'workers', 'functions', 'libs', 'tools']
+const LIBRARY_DIRS: ReadonlySet<string> = new Set(['packages', 'libs', 'tools'])
+const WALK_SKIP: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'out', 'coverage', '.turbo', 'vendor', '__pycache__', 'venv', '.venv', 'target'])
+
+/** npm dependency name -> framework tag (exact package names; scoped prefixes handled in {@link frameworksFromDeps}). */
+const DEP_FRAMEWORKS: ReadonlyArray<readonly [string, WorkspaceFramework]> = [
+  ['express', 'express'], ['hono', 'hono'], ['fastify', 'fastify'], ['koa', 'koa'], ['@koa/router', 'koa'], ['koa-router', 'koa'],
+  ['@nestjs/core', 'nestjs'], ['payload', 'payload-cms'], ['@payloadcms/next', 'payload-cms'], ['@strapi/strapi', 'strapi'],
+  ['prisma', 'prisma'], ['@prisma/client', 'prisma'], ['drizzle-orm', 'drizzle'], ['@trpc/server', 'trpc'],
+  ['graphql', 'graphql'], ['@apollo/server', 'graphql'], ['apollo-server', 'graphql'], ['apollo-server-express', 'graphql'], ['graphql-yoga', 'graphql'],
+  ['@remix-run/node', 'remix'], ['@remix-run/server-runtime', 'remix'], ['@react-router/node', 'remix'], ['@react-router/serve', 'remix'],
+  ['@tanstack/react-start', 'tanstack-start'], ['@tanstack/start', 'tanstack-start'], ['@tanstack/solid-start', 'tanstack-start'], ['@sveltejs/kit', 'sveltekit'], ['nuxt', 'nuxt'], ['astro', 'astro'],
+  ['electron', 'electron'], ['wrangler', 'cloudflare-worker'], ['@cloudflare/workers-types', 'cloudflare-worker'],
+  ['bullmq', 'queue-worker'], ['bull', 'queue-worker'], ['@temporalio/worker', 'queue-worker'], ['bee-queue', 'queue-worker'],
+  ['commander', 'node-cli'], ['yargs', 'node-cli'], ['oclif', 'node-cli'], ['@oclif/core', 'node-cli'], ['cac', 'node-cli'],
+]
+const SPA_DEPS: readonly string[] = ['vite', 'react-scripts', '@vitejs/plugin-react', 'react-dom']
+const FULLSTACK: ReadonlySet<WorkspaceFramework> = new Set(['nextjs-app', 'nextjs-pages', 'remix', 'sveltekit', 'nuxt', 'astro', 'tanstack-start', 'payload-cms', 'vite-spa'])
+const API: ReadonlySet<WorkspaceFramework> = new Set([
+  'express', 'hono', 'fastify', 'koa', 'nestjs', 'strapi', 'trpc', 'graphql', 'python-fastapi', 'python-flask', 'python-django',
+  'go-net-http', 'go-gin', 'go-chi', 'go-echo', 'go-fiber',
+])
+const GO_FRAMEWORKS: ReadonlyArray<readonly [string, WorkspaceFramework]> = [
+  ['github.com/gin-gonic/gin', 'go-gin'], ['github.com/go-chi/chi', 'go-chi'], ['github.com/labstack/echo', 'go-echo'], ['github.com/gofiber/fiber', 'go-fiber'],
+]
+const PY_FRAMEWORKS: ReadonlyArray<readonly [string, WorkspaceFramework]> = [
+  ['fastapi', 'python-fastapi'], ['flask', 'python-flask'], ['django', 'python-django'],
+]
+const ENV_EXAMPLE_FILES: readonly string[] = ['.env.example', '.env.sample', '.env.template', '.env.defaults']
+const ENV_ORIGIN_KEY_TOKENS: readonly string[] = ['URL', 'ORIGIN', 'HOST', 'DOMAIN']
+const ENV_SECRET_KEY_TOKENS: readonly string[] = ['SECRET', 'KEY', 'TOKEN', 'PASSWORD', 'PASS', 'CREDENTIAL', 'DSN', 'DATABASE', 'REDIS', 'PRIVATE']
+const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]', 'example.com', 'example.org'])
+
+const posixJoin = (a: string, b: string): string => (a ? (b ? `${a}/${b}` : a) : b)
+const lowerCmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
+
+function readText(path: string, maxBytes = MAX_CONFIG_BYTES): string | undefined {
+  try {
+    const st = lstatSync(path, { throwIfNoEntry: false })
+    if (!st || !st.isFile() || st.size === 0 || st.size > maxBytes) return undefined
+    return readFileSync(path, 'utf8')
+  } catch { return undefined }
+}
+
+function readJson(path: string): Record<string, unknown> | undefined {
+  const text = readText(path)
+  if (text === undefined) return undefined
+  try {
+    const v: unknown = JSON.parse(stripJsonComments(text))
+    return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined
+  } catch { return undefined }
+}
+
+/** Strip `//` and `/* *\/` comments + trailing commas outside string literals (JSONC -> JSON). */
+function stripJsonComments(text: string): string {
+  let out = '', inStr = false
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!, next = text[i + 1]
+    if (inStr) {
+      out += ch
+      if (ch === '\\') { out += next ?? ''; i += 1 } else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') { inStr = true; out += ch; continue }
+    if (ch === '/' && next === '/') { while (i < text.length && text[i] !== '\n') i += 1; out += '\n'; continue }
+    if (ch === '/' && next === '*') { i += 2; while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i += 1; i += 1; continue }
+    if (ch === ',') {
+      let j = i + 1
+      while (j < text.length && (text[j] === ' ' || text[j] === '\n' || text[j] === '\r' || text[j] === '\t')) j += 1
+      if (text[j] === '}' || text[j] === ']') continue
+    }
+    out += ch
+  }
+  return out
+}
+
+const asStringArray = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+
+function childDirs(dir: string): string[] {
+  let names: string[]
+  try { names = readdirSync(dir).sort(lowerCmp) } catch { return [] }
+  return names.filter(name => {
+    if (name.startsWith('.') || WALK_SKIP.has(name)) return false
+    const st = lstatSync(join(dir, name), { throwIfNoEntry: false })
+    return !!st && st.isDirectory() && !st.isSymbolicLink()
+  })
+}
+
+const hasUnitMarker = (dir: string): boolean => UNIT_MARKERS.some(m => existsSync(join(dir, m)))
+
+/** Workspace globs declared by the repo, plus the tool that declared them. */
+function declaredWorkspaceGlobs(root: string): { tool: WorkspaceTool; globs: string[] } {
+  const globs: string[] = []
+  let tool: WorkspaceTool = 'none'
+  const pnpm = readText(join(root, 'pnpm-workspace.yaml')) ?? readText(join(root, 'pnpm-workspace.yml'))
+  if (pnpm !== undefined) {
+    tool = 'pnpm'
+    let inPackages = false
+    for (const raw of pnpm.split('\n')) {
+      const line = raw.replace(/#.*$/, '').trimEnd()
+      if (!line.trim()) continue
+      if (!raw.startsWith(' ') && !raw.startsWith('-')) { inPackages = line.trim().startsWith('packages:'); continue }
+      const t = line.trim()
+      if (inPackages && t.startsWith('-')) globs.push(unquote(t.slice(1).trim()))
+    }
+  }
+  const pkg = readJson(join(root, 'package.json'))
+  const ws = pkg?.['workspaces']
+  const pkgGlobs = Array.isArray(ws) ? asStringArray(ws) : ws && typeof ws === 'object' ? asStringArray((ws as Record<string, unknown>)['packages']) : []
+  if (pkgGlobs.length > 0) { globs.push(...pkgGlobs); if (tool === 'none') tool = 'npm_workspaces' }
+  const lerna = readJson(join(root, 'lerna.json'))
+  const lernaGlobs = asStringArray(lerna?.['packages'])
+  if (lernaGlobs.length > 0) { globs.push(...lernaGlobs); if (tool === 'none') tool = 'lerna' }
+  if (tool === 'none' && existsSync(join(root, 'turbo.json'))) tool = 'turbo'
+  if (tool === 'none' && existsSync(join(root, 'nx.json'))) tool = 'nx'
+  return { tool, globs: [...new Set(globs.filter(Boolean))] }
+}
+
+function unquote(s: string): string {
+  const t = s.trim()
+  return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t
+}
+
+/** Expand one workspace glob (`apps/*`, `packages/**`, `services/api`) to repo-relative unit dirs. */
+function expandGlob(root: string, glob: string, out: Set<string>, limit: number): void {
+  const segs = glob.replace(/^\.\//, '').split('/').filter(s => s && s !== '.')
+  const visit = (rel: string, i: number, depth: number): void => {
+    if (out.size >= limit || depth > MAX_GLOB_DEPTH + segs.length) return
+    if (i >= segs.length) { if (rel && hasUnitMarker(join(root, rel))) out.add(rel); return }
+    const seg = segs[i]!
+    if (seg === '**') {
+      visit(rel, i + 1, depth)
+      if (depth < MAX_GLOB_DEPTH) for (const c of childDirs(join(root, rel))) visit(posixJoin(rel, c), i, depth + 1)
+      return
+    }
+    if (seg.includes('*')) {
+      const star = seg.indexOf('*'), pre = seg.slice(0, star), post = seg.slice(seg.lastIndexOf('*') + 1)
+      for (const c of childDirs(join(root, rel))) if (c.startsWith(pre) && c.endsWith(post) && c.length >= pre.length + post.length) visit(posixJoin(rel, c), i + 1, depth + 1)
+      return
+    }
+    const next = posixJoin(rel, seg)
+    const st = lstatSync(join(root, next), { throwIfNoEntry: false })
+    if (st && st.isDirectory() && !st.isSymbolicLink()) visit(next, i + 1, depth + 1)
+  }
+  visit('', 0, 0)
+}
+
+function unitDirs(root: string, declared: string[]): { dirs: string[]; truncated: boolean; conventional: boolean } {
+  const found = new Set<string>()
+  const positive = declared.filter(g => !g.startsWith('!')), negative = declared.filter(g => g.startsWith('!')).map(g => g.slice(1))
+  for (const g of positive) expandGlob(root, g, found, MAX_WORKSPACE_UNITS + 1)
+  let conventional = false
+  if (positive.length === 0) {
+    for (const d of CONVENTIONAL_DIRS) {
+      const abs = join(root, d)
+      if (!existsSync(abs)) continue
+      for (const c of childDirs(abs)) if (hasUnitMarker(join(abs, c)) && found.size <= MAX_WORKSPACE_UNITS) { found.add(`${d}/${c}`); conventional = true }
+    }
+  }
+  if (negative.length > 0) {
+    const excluded = new Set<string>()
+    for (const g of negative) expandGlob(root, g, excluded, MAX_WORKSPACE_UNITS * 4)
+    for (const e of excluded) found.delete(e)
+  }
+  const dirs = [...found].sort(lowerCmp)
+  return { dirs: dirs.slice(0, MAX_WORKSPACE_UNITS), truncated: dirs.length > MAX_WORKSPACE_UNITS, conventional }
+}
+
+function depNames(pkg: Record<string, unknown> | undefined): Set<string> {
+  const out = new Set<string>()
+  for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) {
+    const v = pkg?.[field]
+    if (v && typeof v === 'object') for (const k of Object.keys(v)) out.add(k)
+  }
+  return out
+}
+
+function frameworksFromDeps(deps: Set<string>, absRoot: string, out: Set<WorkspaceFramework>): void {
+  for (const [dep, fw] of DEP_FRAMEWORKS) if (deps.has(dep)) out.add(fw)
+  for (const d of deps) if (d.startsWith('@payloadcms/')) out.add('payload-cms')
+  if (deps.has('next')) {
+    const appDir = existsSync(join(absRoot, 'app')) || existsSync(join(absRoot, 'src', 'app'))
+    const pagesDir = existsSync(join(absRoot, 'pages')) || existsSync(join(absRoot, 'src', 'pages'))
+    if (appDir || !pagesDir) out.add('nextjs-app')
+    if (pagesDir) out.add('nextjs-pages')
+  }
+  const hasFullstack = [...out].some(f => FULLSTACK.has(f))
+  const hasEntryHtml = existsSync(join(absRoot, 'index.html')) || existsSync(join(absRoot, 'public', 'index.html'))
+  if (!hasFullstack && !deps.has('next') && SPA_DEPS.some(d => deps.has(d)) && hasEntryHtml && ![...out].some(f => API.has(f))) out.add('vite-spa')
+}
+
+function detectFrameworks(absRoot: string, pkg: Record<string, unknown> | undefined): WorkspaceFramework[] {
+  const out = new Set<WorkspaceFramework>()
+  frameworksFromDeps(depNames(pkg), absRoot, out)
+  if (['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'].some(f => existsSync(join(absRoot, f)))) out.add('cloudflare-worker')
+  if (existsSync(join(absRoot, 'prisma', 'schema.prisma')) || existsSync(join(absRoot, 'schema.prisma'))) out.add('prisma')
+  if (['payload.config.ts', 'payload.config.js', 'src/payload.config.ts'].some(f => existsSync(join(absRoot, f)))) out.add('payload-cms')
+  const pyText = ['requirements.txt', 'pyproject.toml', 'Pipfile', 'setup.py'].map(f => readText(join(absRoot, f)) ?? '').join('\n').toLowerCase()
+  for (const [tok, fw] of PY_FRAMEWORKS) if (pyText.includes(tok)) out.add(fw)
+  const goMod = readText(join(absRoot, 'go.mod'))
+  if (goMod !== undefined) {
+    let matched = false
+    for (const [tok, fw] of GO_FRAMEWORKS) if (goMod.includes(tok)) { out.add(fw); matched = true }
+    if (!matched) out.add('go-net-http')
+  }
+  return [...out].sort(lowerCmp)
+}
+
+function classifySurface(frameworks: readonly WorkspaceFramework[], pkg: Record<string, unknown> | undefined, relRoot: string): WorkspaceSurfaceKind {
+  const fw = new Set(frameworks)
+  if (fw.has('electron')) return 'desktop_or_cli'
+  if ([...fw].some(f => FULLSTACK.has(f))) return 'web_fullstack'
+  if ([...fw].some(f => API.has(f))) return 'web_api'
+  if (fw.has('cloudflare-worker') || fw.has('queue-worker')) return 'worker_service'
+  if (fw.has('node-cli') || (pkg && pkg['bin'] !== undefined)) return 'desktop_or_cli'
+  const top = relRoot.split('/')[0] ?? ''
+  if (top === 'workers' || top === 'functions') return 'worker_service'
+  return 'library'
+}
+
+// ---- origin hints -------------------------------------------------------------------------------------------
+
+function originOf(raw: string): string | undefined {
+  try {
+    const u = new URL(raw.trim())
+    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) return undefined
+    if (LOCAL_HOSTS.has(u.hostname.toLowerCase()) || !u.hostname.includes('.')) return undefined
+    return u.origin.toLowerCase()
+  } catch { return undefined }
+}
+
+/** Bare hostname from a route pattern / domain value (`api.example.test/*`, `*.example.test`, `example.test`). */
+function hostnameOf(raw: string): string | undefined {
+  let s = raw.trim().toLowerCase()
+  if (s.startsWith('http://') || s.startsWith('https://')) { const o = originOf(s); return o ? new URL(o).hostname : undefined }
+  while (s.startsWith('*.') || s.startsWith('*')) s = s.slice(s.startsWith('*.') ? 2 : 1)
+  const slash = s.indexOf('/'); if (slash >= 0) s = s.slice(0, slash)
+  const colon = s.indexOf(':'); if (colon >= 0) s = s.slice(0, colon)
+  if (!s.includes('.') || LOCAL_HOSTS.has(s)) return undefined
+  for (const ch of s) if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch === '.' || ch === '-')) return undefined
+  return s
+}
+
+/** Every double/single-quoted literal on one TOML / Dockerfile line. */
+function quotedValues(line: string): string[] {
+  const out: string[] = []
+  for (let i = 0; i < line.length; i += 1) {
+    const q = line[i]
+    if (q !== '"' && q !== "'") continue
+    const end = line.indexOf(q, i + 1)
+    if (end < 0) break
+    out.push(line.slice(i + 1, end)); i = end
+  }
+  return out
+}
+
+function tomlKey(line: string): string {
+  const eq = line.indexOf('=')
+  return eq > 0 ? line.slice(0, eq).trim().toLowerCase() : ''
+}
+
+function wranglerTomlHints(text: string, push: (h: Omit<WorkspaceOriginHint, 'source'>) => void): void {
+  let inRouteArray = false
+  for (const raw of text.split('\n')) {
+    const line = raw.replace(/#.*$/, '').trim()
+    if (!line) continue
+    const key = tomlKey(line)
+    if (inRouteArray || key === 'route' || key === 'routes' || key === 'pattern' || key === 'zone_name') {
+      for (const v of quotedValues(line)) { const h = hostnameOf(v); if (h) push({ kind: 'hostname', value: h }) }
+      if (key === 'routes' && line.includes('[') && !line.includes(']')) inRouteArray = true
+      else if (inRouteArray && line.includes(']')) inRouteArray = false
+    }
+  }
+}
+
+function wranglerJsonHints(obj: Record<string, unknown>, push: (h: Omit<WorkspaceOriginHint, 'source'>) => void): void {
+  const routes: unknown[] = [obj['route'], ...(Array.isArray(obj['routes']) ? obj['routes'] : [])]
+  for (const r of routes) {
+    const vals = typeof r === 'string' ? [r] : r && typeof r === 'object'
+      ? ['pattern', 'zone_name'].map(k => (r as Record<string, unknown>)[k]).filter((x): x is string => typeof x === 'string') : []
+    for (const v of vals) { const h = hostnameOf(v); if (h) push({ kind: 'hostname', value: h }) }
+  }
+}
+
+function vercelHints(obj: Record<string, unknown>, push: (h: Omit<WorkspaceOriginHint, 'source'>) => void): void {
+  for (const a of asStringArray(obj['alias'])) { const h = hostnameOf(a); if (h) push({ kind: 'hostname', value: h }) }
+  for (const field of ['rewrites', 'redirects']) {
+    const list = obj[field]
+    if (!Array.isArray(list)) continue
+    for (const r of list) {
+      const dest = r && typeof r === 'object' ? (r as Record<string, unknown>)['destination'] : undefined
+      if (typeof dest === 'string') { const o = originOf(dest); if (o) push({ kind: 'origin', value: o }) }
+    }
+  }
+}
+
+/** `basePath` / `assetPrefix` string-literal properties of a `next.config.*` object literal (TS AST, no eval). */
+function nextConfigHints(text: string, file: string, push: (h: Omit<WorkspaceOriginHint, 'source'>) => void): void {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) {
+      const name = node.name.text, init = node.initializer
+      if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) {
+        if (name === 'basePath' && init.text.startsWith('/') && init.text.length > 1) push({ kind: 'base_path', value: init.text })
+        if (name === 'assetPrefix') { const o = originOf(init.text); if (o) push({ kind: 'origin', value: o }) }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+}
+
+function envExampleHints(text: string, push: (h: Omit<WorkspaceOriginHint, 'source'>) => void): void {
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    const key = line.slice(0, eq).replace(/^export\s+/, '').trim().toUpperCase()
+    if (!ENV_ORIGIN_KEY_TOKENS.some(t => key.includes(t)) || ENV_SECRET_KEY_TOKENS.some(t => key.includes(t))) continue
+    const value = unquote(line.slice(eq + 1).replace(/\s#.*$/, ''))
+    const o = originOf(value)
+    if (o) { push({ kind: 'origin', value: o }); continue }
+    if (!value.includes('://') && !value.includes('@')) { const h = hostnameOf(value); if (h) push({ kind: 'hostname', value: h }) }
+  }
+}
+
+function dockerfileHints(text: string, push: (h: Omit<WorkspaceOriginHint, 'source'>) => void): void {
+  for (const raw of text.split('\n')) {
+    const parts = raw.trim().split(/\s+/)
+    if ((parts[0] ?? '').toUpperCase() !== 'EXPOSE') continue
+    for (const p of parts.slice(1)) {
+      const port = Number.parseInt(p.split('/')[0] ?? '', 10)
+      if (Number.isInteger(port) && port > 0 && port < 65_536) push({ kind: 'port', value: `:${port}` })
+    }
+  }
+}
+
+function collectOriginHints(absRoot: string, pkg: Record<string, unknown> | undefined): WorkspaceOriginHint[] {
+  const hints: WorkspaceOriginHint[] = []
+  const seen = new Set<string>()
+  const pusher = (source: string) => (h: Omit<WorkspaceOriginHint, 'source'>): void => {
+    const key = `${h.kind}:${h.value}`
+    if (seen.has(key) || hints.length >= MAX_ORIGIN_HINTS) return
+    seen.add(key); hints.push({ ...h, source })
+  }
+  const vercel = readJson(join(absRoot, 'vercel.json'))
+  if (vercel) vercelHints(vercel, pusher('vercel.json'))
+  const wt = readText(join(absRoot, 'wrangler.toml'))
+  if (wt !== undefined) wranglerTomlHints(wt, pusher('wrangler.toml'))
+  for (const f of ['wrangler.json', 'wrangler.jsonc']) { const o = readJson(join(absRoot, f)); if (o) wranglerJsonHints(o, pusher(f)) }
+  const fly = readText(join(absRoot, 'fly.toml'))
+  if (fly !== undefined) {
+    for (const raw of fly.split('\n')) {
+      const line = raw.replace(/#.*$/, '').trim()
+      if (tomlKey(line) === 'app') { const name = quotedValues(line)[0]; if (name && hostnameOf(`${name}.fly.dev`)) pusher('fly.toml')({ kind: 'hostname', value: `${name.toLowerCase()}.fly.dev` }) }
+    }
+  }
+  for (const f of ['next.config.js', 'next.config.mjs', 'next.config.ts', 'next.config.cjs']) {
+    const t = readText(join(absRoot, f))
+    if (t !== undefined) nextConfigHints(t, f, pusher(f))
+  }
+  if (typeof pkg?.['homepage'] === 'string') { const o = originOf(pkg['homepage']); if (o) pusher('package.json')({ kind: 'origin', value: o }) }
+  const docker = readText(join(absRoot, 'Dockerfile'))
+  if (docker !== undefined) dockerfileHints(docker, pusher('Dockerfile'))
+  for (const f of ENV_EXAMPLE_FILES) { const t = readText(join(absRoot, f)); if (t !== undefined) envExampleHints(t, pusher(f)) }
+  return hints
+}
+
+function buildUnit(repoName: string, repoAbs: string, relRoot: string, monorepo: boolean): WorkspaceAppUnit {
+  const absRoot = relRoot ? join(repoAbs, relRoot) : repoAbs
+  const pkg = readJson(join(absRoot, 'package.json'))
+  const frameworks = detectFrameworks(absRoot, pkg)
+  let surfaceKind = classifySurface(frameworks, pkg, relRoot)
+  const serves = frameworks.some(f => API.has(f) || f === 'cloudflare-worker' || (FULLSTACK.has(f) && f !== 'vite-spa'))
+  if (surfaceKind !== 'library' && LIBRARY_DIRS.has(relRoot.split('/')[0] ?? '') && !serves) surfaceKind = 'library'
+  const originHints = collectOriginHints(absRoot, pkg)
+  const appName = relRoot ? relRoot.split('/').slice(1).join('/') || relRoot : ''
+  return {
+    appId: monorepo && appName ? `${repoName}/${appName}` : repoName, repoName, relRoot, absRoot, surfaceKind,
+    inferredOrigins: [...new Set(originHints.map(h => h.value))], originHints, frameworks,
+    ...(typeof pkg?.['name'] === 'string' ? { packageName: pkg['name'] } : {}),
+  }
+}
+
+/** True when the repo root itself hosts application source (not only workspace manifests / tooling). */
+function rootHasOwnApp(repoAbs: string, unitTops: ReadonlySet<string>): boolean {
+  return ['src', 'app', 'pages', 'api', 'server', 'routes', 'collections'].some(d => !unitTops.has(d) && existsSync(join(repoAbs, d)))
+}
+
+/**
+ * Split one repo into workspace app units. Single-app repos return exactly one unit rooted at the repo
+ * (`appId === repoName`); monorepos return one unit per workspace member (plus the root when it carries
+ * its own application source). Web/API/worker units sort before desktop/CLI and libraries.
+ */
+export function detectWorkspaceApps(repoDir: string, repoName?: string): WorkspaceDetection {
+  let repoAbs: string
+  try { repoAbs = realpathSync(repoDir) } catch { repoAbs = repoDir }
+  const name = (repoName ?? basename(repoAbs)) || 'repo'
+  const { tool, globs } = declaredWorkspaceGlobs(repoAbs)
+  const { dirs, truncated, conventional } = unitDirs(repoAbs, globs)
+  const effectiveTool: WorkspaceTool = tool === 'none' && conventional ? 'conventional' : tool
+  if (dirs.length === 0) {
+    return { repoName: name, absRoot: repoAbs, isMonorepo: false, tool: effectiveTool, workspaceGlobs: globs, apps: [buildUnit(name, repoAbs, '', false)], truncated }
+  }
+  const built = dirs.map(rel => buildUnit(name, repoAbs, rel, true))
+  const idCounts = new Map<string, number>()
+  for (const u of built) idCounts.set(u.appId, (idCounts.get(u.appId) ?? 0) + 1)
+  const units = built.map(u => (idCounts.get(u.appId)! > 1 ? { ...u, appId: `${name}/${u.relRoot}` } : u))
+  if (rootHasOwnApp(repoAbs, new Set(dirs.map(d => d.split('/')[0]!)))) units.unshift({ ...buildUnit(name, repoAbs, '', false), appId: `${name}/(root)` })
+  const rank: Record<WorkspaceSurfaceKind, number> = { web_api: 0, web_fullstack: 0, worker_service: 1, desktop_or_cli: 2, library: 3 }
+  units.sort((a, b) => rank[a.surfaceKind] - rank[b.surfaceKind] || lowerCmp(a.relRoot, b.relRoot))
+  return { repoName: name, absRoot: repoAbs, isMonorepo: true, tool: effectiveTool, workspaceGlobs: globs, apps: units, truncated }
+}
