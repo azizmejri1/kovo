@@ -2,8 +2,8 @@
  * Next.js App Router filesystem -> runtime URL segment rules (single shared primitive).
  *
  * Next.js removes two kinds of `app/` folder segments from the URL it serves:
- *   - route groups `(group)` — e.g. `src/app/(payload)/api/graphql/route.ts` serves `/api/graphql`
- *     (or `<basePath>/api/graphql`), never `/(payload)/api/graphql`;
+ *   - route groups `(group)` — e.g. `src/app/(backend)/api/graphql/route.ts` serves `/api/graphql`
+ *     (or `<basePath>/api/graphql`), never `/(backend)/api/graphql`;
  *   - parallel-route slots `@slot` — e.g. `app/@modal/login/page.tsx` renders under `/login`.
  * Intercepting-route markers (`(.)x`, `(..)x`, `(...)x`) are NOT pure groups and are left to callers.
  * Only apply these helpers to App Router filesystem paths: a literal `@me` / `(v1)` segment in a regex or
@@ -26,7 +26,7 @@ export function stripNextAppRouterUrlLessSegments(segments: readonly string[]): 
 }
 
 /**
- * Strip route-group / parallel-slot segments from an App Router relative path (`(payload)/api/graphql` ->
+ * Strip route-group / parallel-slot segments from an App Router relative path (`(backend)/api/graphql` ->
  * `api/graphql`); a leading `/` is preserved and empty segments collapse.
  */
 export function stripNextAppRouterUrlLessPath(appRelPath: string): string {

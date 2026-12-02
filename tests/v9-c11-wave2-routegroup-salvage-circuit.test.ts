@@ -183,18 +183,18 @@ test('C11-A Fix 1: engine Wave 2 skips an edge-protected card and continues the 
 // ---------------------------------------------------------------------------------------------------------------
 
 test('C11-A Fix 2: App Router route groups and parallel slots are stripped (basePath preserved, other literals untouched)', () => {
-  assert.equal(isNextAppRouterUrlLessSegment('(payload)'), true)
+  assert.equal(isNextAppRouterUrlLessSegment('(backend)'), true)
   assert.equal(isNextAppRouterUrlLessSegment('@modal'), true)
   assert.equal(isNextAppRouterUrlLessSegment('(.)photo'), false, 'intercepting markers are not pure groups')
   assert.equal(isNextAppRouterUrlLessSegment('[slug]'), false)
   assert.deepEqual(stripNextAppRouterUrlLessSegments(['(auth)', '@modal', 'api', '[...slug]']), ['api', '[...slug]'])
   assert.equal(stripNextAppRouterUrlLessPath('/(marketing)/@slot/api/graphql'), '/api/graphql')
-  assert.equal(applyBasePath('/hub', `/${stripNextAppRouterUrlLessPath('(payload)/api/graphql')}`), '/hub/api/graphql')
+  assert.equal(applyBasePath('/portal', `/${stripNextAppRouterUrlLessPath('(backend)/api/graphql')}`), '/portal/api/graphql')
 
   const graph = extractProgramGraph({ files: [
-    { path: 'apps/hub/src/app/(payload)/api/graphql/route.ts', content: 'export async function POST(req: Request) { return Response.json({}) }\n' },
-    { path: 'apps/hub/src/app/(app)/@modal/api/items/[id]/route.ts', content: 'export async function GET(req: Request) { return Response.json({}) }\n' },
-    { path: 'apps/hub/src/app/api/docs/[...slug]/route.ts', content: 'export async function GET(req: Request) { return Response.json({}) }\n' },
+    { path: 'apps/portal/src/app/(backend)/api/graphql/route.ts', content: 'export async function POST(req: Request) { return Response.json({}) }\n' },
+    { path: 'apps/portal/src/app/(app)/@modal/api/items/[id]/route.ts', content: 'export async function GET(req: Request) { return Response.json({}) }\n' },
+    { path: 'apps/portal/src/app/api/docs/[...slug]/route.ts', content: 'export async function GET(req: Request) { return Response.json({}) }\n' },
   ] })
   const paths = graph.routes.map(r => `${r.method} ${r.path}`).sort()
   assert.ok(paths.includes('POST /api/graphql'), paths.join(', '))
