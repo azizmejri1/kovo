@@ -7,8 +7,10 @@
  */
 import type { Grant } from '../boundary/transport/broker.ts'
 import type { RecordedRequestExchange } from '../trace-proof-compiler.ts'
+import type { PersonaMetadataInput } from '../persona-privilege.ts'
 import { normalizeOriginAllowlist, personaAllowsOrigin } from './broker-policy.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import { ownerSetupExchangeIds } from './causal-autocompiler-emit.ts'
 
 /** Named (non-anonymous) persona handle. */
 export const isNamedPersona = (p?: string): p is string => Boolean(p && p.trim() && !/^(?:anon|anonymous)$/i.test(p.trim()))
@@ -17,6 +19,8 @@ export const isNamedPersona = (p?: string): p is string => Boolean(p && p.trim()
 export type V9PersonaOriginScopes = ReadonlyMap<string, readonly string[] | undefined>
 /** Pre-compile policy hint: a verify_chain principal the broker is guaranteed to deny on the step's origin. */
 export const V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST = 'ORIGIN_NOT_IN_PERSONA_ALLOWLIST'
+/** Audit #8 D12: structured diagnostic code for a recorded exchange whose persona was stripped to anonymous (origin outside its allowlist). */
+export const V9_PERSONA_STRIPPED_ORIGIN_SCOPE = 'persona_stripped_origin_scope'
 /** Request-shaped tokens in a generated verify script: keyed origin/url/method/persona fields and absolute-URL call targets. */
 const SCRIPT_REQ_TOKEN_RE = /(?<![\w$."'`])(origin|url|method|as|persona):\s*(["`])((?:[^"`\\]|\\.)*)\2|\(\s*(["`])(https?:\/\/[^/"`\s?#]+)/g
 
@@ -77,15 +81,19 @@ function originPolicyReason(persona: string, origin: string, scopes: V9PersonaOr
  * Pre-compile persona-origin scoping for one verify_chain trace (broker `originAllowlist` semantics):
  * - a hop principal outside its origin's allowlist fails fast with {@link V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST} (no Docker
  *   boot that is guaranteed to exit 1 with zero claims) unless the recorded exchange proves the step works anonymously;
- * - recorded exchanges never carry a persona their origin does not admit (stripped to anonymous);
+ * - recorded exchanges never carry a persona their origin does not admit (stripped to anonymous, each strip reported as
+ *   a structured {@link V9_PERSONA_STRIPPED_ORIGIN_SCOPE} warning — never silent);
+ * - an `ownerSetup` (victim-provisioning) exchange is never replayed anonymously: stripping it fails fast with
+ *   {@link V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST} (an anon owner create is a guaranteed 401 that breaks the chain);
  * - the compiler's attacker pool keeps only personas admitted on the terminal origin.
  */
 export function scopeV9TraceInputs(p: {
   draft: CompiledReplayDraft; matched: { exchangeIds: string[]; terminalExchangeId?: string }
   compileExchanges: RecordedRequestExchange[]; allowedPersonas: string[]; scopes: V9PersonaOriginScopes | undefined
-}): { compileExchanges: RecordedRequestExchange[]; allowedPersonas: string[] } | { reason: string } {
+  ownerSetupExchangeIds?: readonly string[]
+}): { compileExchanges: RecordedRequestExchange[]; allowedPersonas: string[]; warnings: string[] } | { reason: string } {
   const { draft, matched, scopes } = p
-  if (!scopes || scopes.size === 0) return { compileExchanges: p.compileExchanges, allowedPersonas: p.allowedPersonas }
+  if (!scopes || scopes.size === 0) return { compileExchanges: p.compileExchanges, allowedPersonas: p.allowedPersonas, warnings: [] }
   const byId = new Map(p.compileExchanges.map(ex => [ex.exchangeId, ex] as const))
   const used = new Set([...matched.exchangeIds, ...(matched.terminalExchangeId ? [matched.terminalExchangeId] : [])])
   for (const hop of draft.hops) {
@@ -94,10 +102,43 @@ export function scopeV9TraceInputs(p: {
     const worksAnonymously = rec !== undefined && !isNamedPersona(rec.persona) && rec.status >= 200 && rec.status < 400
     if (!worksAnonymously) return { reason: originPolicyReason(hop.personaId!, hop.origin, scopes) }
   }
+  const ownerSetup = new Set(p.ownerSetupExchangeIds ?? []), warnings: string[] = []
+  const blockedOwner = p.compileExchanges.find(ex => ownerSetup.has(ex.exchangeId) && !v9PersonaAdmitsOrigin(scopes, ex.persona, ex.origin))
+  if (blockedOwner) return { reason: `${originPolicyReason(blockedOwner.persona!, blockedOwner.origin, scopes)} (ownerSetup exchange "${blockedOwner.exchangeId}" cannot be replayed anonymously)` }
+  let strippedOutsideTrace = 0
   const compileExchanges = p.compileExchanges.map(ex => {
     if (v9PersonaAdmitsOrigin(scopes, ex.persona, ex.origin)) return ex
+    if (used.has(ex.exchangeId)) warnings.push(`${V9_PERSONA_STRIPPED_ORIGIN_SCOPE}: exchange "${ex.exchangeId}" principal "${ex.persona}" is not admitted on ${ex.origin}; replayed anonymously`)
+    else strippedOutsideTrace += 1
     const { persona: _dropped, ...anon } = ex
     return anon
   })
-  return { compileExchanges, allowedPersonas: p.allowedPersonas.filter(h => v9PersonaAdmitsOrigin(scopes, h, draft.terminal.origin)) }
+  if (strippedOutsideTrace > 0) warnings.push(`${V9_PERSONA_STRIPPED_ORIGIN_SCOPE}: ${strippedOutsideTrace} recorded exchange(s) outside the matched trace lost a persona their origin does not admit (bound anonymously if the compiler links them)`)
+  return { compileExchanges, allowedPersonas: p.allowedPersonas.filter(h => v9PersonaAdmitsOrigin(scopes, h, draft.terminal.origin)), warnings }
+}
+
+/** Audit #8 D1: host exchange ids of the draft's `ownerSetup` hops (draft hop ids may differ from host ids; matched by request shape + owner persona). */
+export function hostOwnerSetupExchangeIds(draft: Pick<CompiledReplayDraft, 'hops'>, matchedIds: readonly string[], exchanges: readonly RecordedRequestExchange[]): string[] {
+  const ownerHops = new Set(ownerSetupExchangeIds(draft.hops)), hops = draft.hops.filter(h => ownerHops.has(h.exchangeId))
+  if (hops.length === 0) return []
+  const byId = new Map(exchanges.map(ex => [ex.exchangeId, ex] as const))
+  return matchedIds.filter(id => {
+    const ex = byId.get(id)
+    return ex !== undefined && hops.some(h => h.exchangeId === id || (h.origin.toLowerCase() === ex.origin.toLowerCase() && h.method.toUpperCase() === ex.method.toUpperCase()
+      && h.path.split('?')[0] === ex.pathAndQuery.split('?')[0] && h.status === ex.status && (h.personaId ?? '').trim() === (ex.persona ?? '').trim()))
+  })
+}
+
+/**
+ * Audit #8 D2 owner→attacker class: a draft with an `ownerSetup` hop by a different non-elevated named persona than the
+ * terminal actor is an object-level authorization class — `cross_tenant_data_access` when the owner's and terminal
+ * actor's `tenantRef`s are both set and differ, else `bola` (canonical `broken_object_level_authorization`).
+ * `undefined` when the draft has no owner-setup hop.
+ */
+export function ownerSetupVulnClass(draft: Pick<CompiledReplayDraft, 'hops'>, personaMetadata: readonly PersonaMetadataInput[]): 'cross_tenant_data_access' | 'bola' | undefined {
+  const ownerIds = new Set(ownerSetupExchangeIds(draft.hops))
+  if (ownerIds.size === 0) return undefined
+  const tenantOf = (h?: string): string => (personaMetadata.find(p => p.handle === h)?.tenantRef ?? '').trim().toLowerCase()
+  const termTenant = tenantOf(draft.hops[draft.hops.length - 1]?.personaId)
+  return termTenant && draft.hops.some(h => ownerIds.has(h.exchangeId) && tenantOf(h.personaId) !== '' && tenantOf(h.personaId) !== termTenant) ? 'cross_tenant_data_access' : 'bola'
 }

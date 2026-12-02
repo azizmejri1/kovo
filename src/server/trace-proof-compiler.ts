@@ -20,6 +20,8 @@ export interface ExploitTraceSubmission {
   title: string; vulnClass: string; oracleFamily?: string; exchangeIds: string[]
   terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string
   reproNotes?: string; attackerPersona?: string
+  /** Audit #8 D1: victim-provisioning hops (owner persona's 2xx create preceding a different attacker's terminal), replayed `role:'setup'` as the owner. */
+  ownerSetupExchangeIds?: string[]
 }
 export interface CompiledTraceResult {
   ok: boolean; script?: string; chainId: string; terminalVulnClass: string
@@ -767,23 +769,30 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
       if (fresh) { boundBody.add(fp); return bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${fp}`, false) }
       const collFresh = lookupCollFresh(leaf)
       if (collFresh) { boundBody.add(fp); return bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `body:${fp}`, false) }
-      const leafKey = fp.split('.').pop() ?? '', src = lookup(leaf, ID_KEY_RE.test(leafKey))
+      const leafKey = fp.split('.').pop() ?? ''
+      // Audit #8 D8: a create's unique-key leaf gets its fresh nonce BEFORE value lookup (an earlier echo/listing of the same
+      // identity must never rebind the replay to the already-registered value); an unresolvable binding also falls back to fresh.
+      const uqFirst = createShaped && isString && (UNIQUE_KEY_RE.test(leafKey) || EMAIL_VAL_RE.test(leaf.trim())) ? bindUniqueFreshValue(st, plan, leaf, leafKey, true, false) : undefined
+      if (uqFirst) { boundBody.add(fp); return uqFirst }
+      const src = lookup(leaf, ID_KEY_RE.test(leafKey))
       if (!src) { const uq = isString ? bindUniqueFreshValue(st, plan, leaf, leafKey, createShaped, false) : undefined; if (uq) boundBody.add(fp); return uq }
-      boundBody.add(fp); return bindLeafValue(st, plan, src, toStepIdx, `body:${fp}`, false)
+      boundBody.add(fp); return bindLeafValue(st, plan, src, toStepIdx, `body:${fp}`, false) ?? (isString ? bindUniqueFreshValue(st, plan, leaf, leafKey, createShaped, false) : undefined)
     })
     if (/^(?:POST|PUT|PATCH)$/i.test(ex.method)) { const uniq = detectUniqueFields(bodyJson, boundBody); if (uniq.length) st.warnings.push(`Step ${plan.hopId} ${ex.method.toUpperCase()} body has literal unique-creation field(s) [${uniq.join(', ')}]; replay may need fresh values.`) }
   } else if (typeof ex.requestBody === 'string' && ex.requestBody.length > 0) {
     if ((getHeaderCI(ex.requestHeaders, 'content-type') ?? '').toLowerCase().includes('application/x-www-form-urlencoded')) {
-      const fp: Array<{ lit?: string; expr?: string }> = []
+      const fp: Array<{ lit?: string; expr?: string }> = [], createShaped = isCreateShapedExchange(ex.method, rawPq, ex.status)
       const pairs = [...new URLSearchParams(ex.requestBody).entries()].map(([k, v]) => {
         const fresh = lookupFresh(v)
         const collFresh = fresh ? undefined : lookupCollFresh(v)
+        const uqFirst = !fresh && !collFresh && createShaped && (UNIQUE_KEY_RE.test(k) || EMAIL_VAL_RE.test(v.trim())) ? bindUniqueFreshValue(st, plan, v, k, true, true) : undefined
+        if (uqFirst) return { k, expr: uqFirst }
         const src = (fresh || collFresh) ? undefined : lookup(v, ID_KEY_RE.test(k))
         const expr = fresh
           ? bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${k}`, true)
           : collFresh
             ? bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `body:${k}`, true)
-            : (src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : bindUniqueFreshValue(st, plan, v, k, isCreateShapedExchange(ex.method, rawPq, ex.status), true))
+            : ((src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : undefined) ?? bindUniqueFreshValue(st, plan, v, k, createShaped, true))
         return expr ? { k, expr } : { k, raw: v }
       })
       appendEncodedKv(fp, pairs); plan.bodyExpr = buildTemplate(fp)
@@ -1215,8 +1224,10 @@ function formatControlLine(params: {
   effectiveControl: RecordedRequestExchange | undefined; terminalEx: RecordedRequestExchange; termPlan: StepPlan
   ctrlUsesDyn: boolean; attackerPersona: string | undefined; runOrigin: string | undefined
   collectionSubMap?: ReadonlyMap<string, string>; uniqueFresh?: UniqueFreshRegistry; assignOnly?: boolean; indent?: string
+  /** Audit #8 D1: an owner-setup chain keeps an observed ANON denied control anonymous (never re-bound to the attacker). */
+  keepAnonDeniedControl?: boolean
 }): string {
-  const { effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, uniqueFresh, assignOnly = false, indent = '  ' } = params
+  const { effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, uniqueFresh, assignOnly = false, indent = '  ', keepAnonDeniedControl = false } = params
   const srcEx = effectiveControl ?? terminalEx
   const cHasDupJson = srcEx.requestJson === undefined && hasDuplicateJsonKey(srcEx.requestBody)
   const cBodyJson = srcEx.requestJson !== undefined ? srcEx.requestJson : (cHasDupJson ? undefined : tryParseJson(srcEx.requestBody))
@@ -1241,7 +1252,8 @@ function formatControlLine(params: {
     ? termPlan.pathExpr
     : (subMap ? substitutePathWithMap(rawCtrlPath, subMap).expr : JSON.stringify(rawCtrlPath))
   const rawCtrlPersona = effectiveControl ? effectiveControl.persona?.trim() : undefined
-  const ctrlPersona = rawCtrlPersona && sameControlAccount(rawCtrlPersona, attackerPersona) ? rawCtrlPersona : (attackerPersona ?? rawCtrlPersona)
+  const anonDeniedCtrl = keepAnonDeniedControl && Boolean(effectiveControl) && isAnonReplayPersona(rawCtrlPersona) && [401, 403, 404].includes(effectiveControl!.status)
+  const ctrlPersona = anonDeniedCtrl ? undefined : rawCtrlPersona && sameControlAccount(rawCtrlPersona, attackerPersona) ? rawCtrlPersona : (attackerPersona ?? rawCtrlPersona)
   const lhs = assignOnly ? 'ctrl =' : 'const ctrl ='
   const target = formatTarget(srcEx.origin, cPath, runOrigin), headersExpr = sanitizeControlHeaders(srcEx.requestHeaders), method = srcEx.method || 'GET'
   // Audit #10 D1: an anonymous control must reach the wire credential-less. `ch.control(target, opts)` always binds a
@@ -1401,11 +1413,11 @@ function formatCollectionRetryBlockLines(params: {
   raceConcurrency: number; dynPreRb: boolean; readbackPlan: StepPlan | undefined
   asyncPollsByStep: ReadonlyMap<number, StepPlan>; ctrlUsesRetryCb: boolean; ctrlInRetryAfterIdx: number
   ctrlLine: string; extraSelectorsByStep: ReadonlyMap<number, readonly CollectionFreshIdPlan[]>
-  attackerPersona: string | undefined; allowedSet: ReadonlySet<string> | undefined
+  attackerPersona: string | undefined; allowedSet: ReadonlySet<string> | undefined; ownerSetupIdx: ReadonlySet<number>
   allowMultiTenantPersona: boolean; warnings: string[]; runOrigin: string | undefined
   metaByHandle?: ReadonlyMap<string, PersonaMetadataInput>
 }): string[] {
-  const { retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine, extraSelectorsByStep, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle } = params
+  const { retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep, ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine, extraSelectorsByStep, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle, ownerSetupIdx } = params
   const { plans } = st
   const declaresCtrlInBlock = ctrlUsesRetryCb || ctrlInRetryAfterIdx >= 0
   const out: string[] = [`  ${retryCb.varName} = ${retryCb.candsVarName}[0]`]
@@ -1421,7 +1433,7 @@ function formatCollectionRetryBlockLines(params: {
   for (let j = retryStartIdx; j < plans.length; j += 1) {
     const rp = plans[j]!, rStepVar = `step_${rp.stepNumber}`, rIsRace = j === terminalIdx && raceConcurrency >= 2
     const rIsRoot = j === 0 || !st.edges.some(e => e.toStepIdx === j)
-    const rPersona = resolveStepPersona(rp, rIsRoot, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle)
+    const rPersona = ownerSetupIdx.has(j) ? rp.exchange.persona!.trim() : resolveStepPersona(rp, rIsRoot, attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle)
     if (j === terminalIdx && dynPreRb && readbackPlan) {
       out.push(`    preRb = await ctx.http_send(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${formatPlanHttpOpts(readbackPlan, attackerPersona, undefined, 'control')})`)
     }
@@ -1432,7 +1444,7 @@ function formatCollectionRetryBlockLines(params: {
         `    if ((${rStepVar}.results ?? []).every(r => r.status === 409) && _ci + 1 < ${retryCb.candsVarName}.length) continue`,
       )
     } else {
-      out.push(`    ${rStepVar} = await ctx.http_send(${formatTarget(rp.exchange.origin, rp.pathExpr, runOrigin, Boolean(rp.signedUrlCapVar))}, ${formatPlanHttpOpts(rp, undefined, undefined, 'probe', rPersona)})`)
+      out.push(`    ${rStepVar} = await ctx.http_send(${formatTarget(rp.exchange.origin, rp.pathExpr, runOrigin, Boolean(rp.signedUrlCapVar))}, ${formatPlanHttpOpts(rp, undefined, undefined, ownerSetupIdx.has(j) ? 'setup' : 'probe', rPersona)})`)
       if (!READ_ONLY_METHODS.has((rp.exchange.method || 'GET').toUpperCase())) out.push(`    if (${rStepVar}.status === 409 && _ci + 1 < ${retryCb.candsVarName}.length) continue`)
     }
     for (const s of rp.seals) out.push(`    ${formatSealCall(s, rStepVar, { assignOnly: true, hopId: rp.hopId })}`)
@@ -1476,6 +1488,47 @@ function selectInitialCausalExchanges(
   if (explicitTerminal && !seen.has(explicitTerminal.exchangeId)) causal.push(explicitTerminal)
   if (!causal.length) return { ok: false, reason: 'No causal exchanges remain to compile.', count: 0 }
   return { ok: true, causal, explicitControl, explicitReadback, explicitTerminal }
+}
+
+/**
+ * Audit #8 D1 owner-setup candidates: a non-terminal 2xx mutation by a named owner persona of a DIFFERENT account than the
+ * terminal actor, either explicitly tagged by the v9 emitter (`ownerSetupExchangeIds`) or create-shaped. Elevated,
+ * multi-tenant, revoked/stale, and non-allowlisted owners never provision a victim object (privilege rank must be 0).
+ */
+/** Same handle rule as the v9 emitter's `MULTI_TENANT_HANDLE_RE` (tenant-variant `acct__tenant` / dual / multi-tenant handles never own a setup hop). */
+const OWNER_MULTI_TENANT_HANDLE_RE = /(?:^|[_-])(?:dual|multi[_-]?tenant|cross[_-]?tenant)(?:[_-]|$)|__/i
+function detectOwnerSetupCandidates(
+  plans: readonly StepPlan[], terminalIdx: number, submission: ExploitTraceSubmission,
+  allowedSet: ReadonlySet<string> | undefined, metaByHandle: ReadonlyMap<string, PersonaMetadataInput> | undefined,
+): Set<number> {
+  const out = new Set<number>(), tagged = new Set(submission.ownerSetupExchangeIds ?? [])
+  const termActor = plans[terminalIdx]?.exchange.persona?.trim() || submission.attackerPersona?.trim()
+  if (isAnonReplayPersona(termActor)) return out
+  for (let i = 0; i < terminalIdx; i += 1) {
+    const p = plans[i]!, ex = p.exchange, owner = ex.persona?.trim(), method = (ex.method || 'GET').toUpperCase()
+    if (p.omitPersona || !owner || isAnonReplayPersona(owner) || sameControlAccount(owner, termActor)) continue
+    if (READ_ONLY_METHODS.has(method) || ex.status < 200 || ex.status >= 300) continue
+    if (!tagged.has(ex.exchangeId) && !isCreateShapedExchange(method, ex.pathAndQuery, ex.status)) continue
+    if (personaPrivilegeRank(owner, allowedSet, false, metaByHandle) === 0 && !OWNER_MULTI_TENANT_HANDLE_RE.test(owner)) out.add(i)
+  }
+  return out
+}
+/** Keep only owner-setup hops whose owner differs from a non-elevated attacker that IS the terminal actor; record every decision. */
+function finalizeOwnerSetup(
+  plans: readonly StepPlan[], cands: ReadonlySet<number>, submission: ExploitTraceSubmission, termActor: string | undefined,
+  attackerPersona: string | undefined, metaByHandle: ReadonlyMap<string, PersonaMetadataInput> | undefined, warnings: string[],
+): Set<number> {
+  const out = new Set<number>()
+  const attackerOk = Boolean(attackerPersona && !isAnonReplayPersona(attackerPersona) && !classifyTracePersona(attackerPersona, metaByHandle).elevated && sameControlAccount(termActor, attackerPersona))
+  for (const i of [...cands].sort((a, b) => a - b)) {
+    const owner = plans[i]!.exchange.persona!.trim()
+    if (!attackerOk || sameControlAccount(owner, attackerPersona)) continue
+    out.add(i)
+    warnings.push(`Owner-setup hop ${plans[i]!.hopId} replays as owner persona "${owner}" (role: setup); attackerPersona "${attackerPersona}" stays the terminal probe actor.`)
+  }
+  const kept = new Set([...out].map(i => plans[i]!.exchange.exchangeId))
+  for (const id of submission.ownerSetupExchangeIds ?? []) if (!kept.has(id)) warnings.push(`ownerSetup tag on exchange "${id}" ignored (not a cross-actor non-elevated 2xx mutation before a different non-elevated terminal actor).`)
+  return out
 }
 
 export function compileTraceToKovoVerifyScript(input: {
@@ -1528,8 +1581,11 @@ export function compileTraceToKovoVerifyScript(input: {
   const allowMultiTenantPersona = validOracleFamily === 'dual_tenant_abac' || terminalVulnClass === 'dual_tenant_abac' || /^cross_tenant_/.test(terminalVulnClass)
   // C15-A: a 1-hop anon sentinel-only differential stays anon (no `as:` override); its control is the clean no-header anon arm.
   const anonSentinelTrace = causal.length === 1 && !termPlan.primaryCapability && isAnonSentinelOnlyRequest(terminalEx.requestHeaders, terminalEx.persona)
-  const attackerPersona = anonSentinelTrace ? undefined : inferAttackerPersona([submission.attackerPersona, ...causal.map(e => e.persona), explicitControl?.persona, explicitReadback?.persona, ...exchanges.map(e => e.persona)], allowedPersonas, allowedSet, allowMultiTenantPersona, metaByHandle)
+  const ownerSetupCands = anonSentinelTrace ? new Set<number>() : detectOwnerSetupCandidates(plans, terminalIdx, submission, allowedSet, metaByHandle)
+  const termActor = terminalEx.persona?.trim() || submission.attackerPersona?.trim()
+  const attackerPersona = anonSentinelTrace ? undefined : inferAttackerPersona([submission.attackerPersona, ...(ownerSetupCands.size ? [termActor] : []), ...causal.filter((_, i) => !ownerSetupCands.has(i)).map(e => e.persona), explicitControl?.persona, explicitReadback?.persona, ...exchanges.map(e => e.persona)], allowedPersonas, allowedSet, allowMultiTenantPersona, metaByHandle)
   if (attackerPersona && allowedSet && !allowedSet.has(attackerPersona)) warnings.push(`Base attackerPersona "${attackerPersona}" is not in allowedPersonas.`)
+  const ownerSetupIdx = finalizeOwnerSetup(plans, ownerSetupCands, submission, termActor, attackerPersona, metaByHandle, warnings)
   const isTerminalMutation = !READ_ONLY_METHODS.has((terminalEx.method || 'GET').toUpperCase())
   const explicitControlMatches = Boolean(explicitControl && (
     matchesControlTarget(explicitControl, terminalEx)
@@ -1593,7 +1649,7 @@ export function compileTraceToKovoVerifyScript(input: {
       lines.push(`  let ${f.varName} = ${JSON.stringify(f.source.value)}`)
     }
   }
-  const ctrlLine = (assignOnly = false, indent = '  ') => formatControlLine({ effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, uniqueFresh: st.uniqueFresh, assignOnly, indent })
+  const ctrlLine = (assignOnly = false, indent = '  ') => formatControlLine({ effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, uniqueFresh: st.uniqueFresh, assignOnly, indent, keepAnonDeniedControl: ownerSetupIdx.size > 0 })
   const ctrlPreview = !skipSynthEconCtrl ? ctrlLine() : ''
   const isIdentChar = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36
   const ctrlRefsVar = (varName: string): boolean => {
@@ -1669,7 +1725,7 @@ export function compileTraceToKovoVerifyScript(input: {
       lines.push(...formatCollectionRetryBlockLines({
         retryCb, retryStartIdx, st, terminalIdx, raceConcurrency, dynPreRb, readbackPlan, asyncPollsByStep,
         ctrlUsesRetryCb, ctrlInRetryAfterIdx, ctrlLine: ctrlLine(true, '    '), extraSelectorsByStep,
-        attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle,
+        attackerPersona, allowedSet, allowMultiTenantPersona, warnings, runOrigin, metaByHandle, ownerSetupIdx,
       }))
       if (ctrlUsesRetryCb || ctrlInRetryAfterIdx >= 0) {
         ctrlEmitted = true
@@ -1679,12 +1735,12 @@ export function compileTraceToKovoVerifyScript(input: {
       break
     }
     const p = plans[i]!, stepVar = `step_${p.stepNumber}`, isRaceStep = i === terminalIdx && raceConcurrency >= 2
-    const stepPersona = resolveStepPersona(p, i === 0 || !st.edges.some(e => e.toStepIdx === i), attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle)
+    const stepPersona = ownerSetupIdx.has(i) ? p.exchange.persona!.trim() : resolveStepPersona(p, i === 0 || !st.edges.some(e => e.toStepIdx === i), attackerPersona, allowedSet, allowMultiTenantPersona, warnings, metaByHandle)
     if (i === terminalIdx && dynPreRb && readbackPlan) {
       lines.push(`  const preRb = await ctx.http_send(${formatTarget(readbackPlan.exchange.origin, readbackPlan.pathExpr, runOrigin, Boolean(readbackPlan.signedUrlCapVar))}, ${formatPlanHttpOpts(readbackPlan, attackerPersona, undefined, 'control')})`)
     }
     lines.push(
-      isRaceStep ? `  const ${stepVar} = await ${formatRaceCall(p, raceConcurrency, dynPreRb, runOrigin, stepPersona)}` : `  const ${stepVar} = await ch.step(${formatTarget(p.exchange.origin, p.pathExpr, runOrigin, Boolean(p.signedUrlCapVar))}, ${formatPlanHttpOpts(p, undefined, { hopId: p.hopId, claimedDelta: `${p.exchange.method.toUpperCase()} ${p.deltaPath}` }, undefined, stepPersona)})`,
+      isRaceStep ? `  const ${stepVar} = await ${formatRaceCall(p, raceConcurrency, dynPreRb, runOrigin, stepPersona)}` : `  const ${stepVar} = await ch.step(${formatTarget(p.exchange.origin, p.pathExpr, runOrigin, Boolean(p.signedUrlCapVar))}, ${formatPlanHttpOpts(p, undefined, { hopId: p.hopId, claimedDelta: `${p.exchange.method.toUpperCase()} ${p.deltaPath}` }, ownerSetupIdx.has(i) ? 'setup' : (ownerSetupIdx.size > 0 && i === terminalIdx ? 'probe' : undefined), stepPersona)})`,
       ...p.seals.map(s => `  ${formatSealCall(s, stepVar)}`),
       ...p.freshIds.map(f => formatFreshIdDecl(f, stepVar, true)),
       ...p.vars.map(v => `  const ${v.varName} = ${stepJsAccess(v.source.jsAccess, stepVar)}`),
