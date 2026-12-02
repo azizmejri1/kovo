@@ -15,6 +15,7 @@ import { assetOriginForEnvironment, isLocalLabEnvEnabled, maxProjectSeeds, short
 import type {
   ApprovedEndpointPattern,
   Candidate,
+  DnsSource,
   LabConfig,
   importDnsInventory,
   importProjectSpec,
@@ -96,6 +97,69 @@ function redactProjectSpecContent(content: string): string {
   }
   return redactNonJsonSpecContent(content)
 }
+
+/**
+ * Asset classification provenance (no schema column): a `project_assets` row is
+ * **discovery-classified** — and therefore eligible for automated reclassification — only when it
+ * carries classifier evidence (`dns_source`) AND its `source` is one of the automated classifier
+ * writers below. Everything else (project seeds, Inventory → Add host, run `candidate` command,
+ * worker suggestions without DNS evidence, and any row the operator re-classified via
+ * `updateProjectAsset`) is operator-owned and is never silently flipped.
+ *
+ * Writers: `subdomain_discovery` / `phase0_ct_discovery` / `phase0_subdomain_discovery`
+ * (`discovery/surface/subdomain-discovery.ts` `isDiscoveredSubdomainSource`) and passive DNS
+ * import (`shared/passive-dns.ts` `parseDnsInventory` → `DNS export · <types>`). Drift between
+ * these writers and this list is pinned by `tests/asset-reconcile-3p.test.ts`.
+ */
+const AUTOMATED_CLASSIFIER_SOURCES: ReadonlySet<string> = new Set([
+  'subdomain_discovery',
+  'phase0_ct_discovery',
+  'phase0_subdomain_discovery',
+])
+const AUTOMATED_DNS_IMPORT_SOURCE_PREFIX = 'DNS export · '
+/** Prefix stamped onto `source` when the operator explicitly re-classifies a discovery row. */
+export const OPERATOR_CLASSIFIED_SOURCE_PREFIX = 'Operator classified · '
+
+export function isDiscoveryClassifiedAsset(asset: { source: string; dnsSource?: DnsSource | null }): boolean {
+  if (!asset.dnsSource) return false
+  return AUTOMATED_CLASSIFIER_SOURCES.has(asset.source) || asset.source.startsWith(AUTOMATED_DNS_IMPORT_SOURCE_PREFIX)
+}
+
+function operatorClassifiedSource(source: string): string {
+  if (source.startsWith(OPERATOR_CLASSIFIED_SOURCE_PREFIX)) return source
+  return `${OPERATOR_CLASSIFIED_SOURCE_PREFIX}${source}`.slice(0, 160)
+}
+
+function dnsSourceKey(value: DnsSource | null | undefined): string {
+  if (!value) return ''
+  return JSON.stringify({
+    zone: value.zone,
+    recordTypes: [...value.recordTypes].sort(),
+    externalAliases: [...value.externalAliases].sort(),
+  })
+}
+
+export interface AssetClassificationInput {
+  thirdParty: boolean
+  /** Short machine reason (e.g. `third_party_cname`); recorded on the `asset.reclassified` event. */
+  thirdPartyReason?: string
+  /** Fresh classifier evidence; `undefined` keeps the stored value. */
+  dnsSource?: DnsSource | null
+  classifierVersion?: string
+}
+
+export type AssetReclassificationResult =
+  | { changed: false; reason: 'not_found' | 'operator_owned' | 'unchanged'; assetId?: string; prevThirdParty?: boolean }
+  | {
+    changed: true
+    assetId: string
+    origin: string
+    prevThirdParty: boolean
+    nextThirdParty: boolean
+    dnsSourceUpdated: boolean
+    includeSubdomains: boolean
+    removedFromDefaultScope: boolean
+  }
 
 export class ProjectsRepository {
   private readonly session: DbSession
@@ -775,7 +839,12 @@ export class ProjectsRepository {
         }
       }
 
-      const nextSource = input.source !== undefined ? redact(shortText.parse(input.source)) : asset.source
+      const editedSource = input.source !== undefined ? redact(shortText.parse(input.source)) : asset.source
+      // An explicit operator classification pins the row: discovery reconciliation
+      // (`reconcileAssetClassification`) must never flip it back.
+      const nextSource = input.thirdParty !== undefined && isDiscoveryClassifiedAsset({ source: editedSource, dnsSource: asset.dnsSource })
+        ? operatorClassifiedSource(editedSource)
+        : editedSource
       const nextThirdParty = input.thirdParty !== undefined ? Boolean(input.thirdParty) : asset.thirdParty
       const nextIncludeSubdomains = project.environment === 'public' && !nextThirdParty && Boolean(asset.includeSubdomains)
       const nextAccessPolicy = asset.accessPolicy && nextOrigin !== asset.origin
@@ -1067,18 +1136,32 @@ export class ProjectsRepository {
       const project = this.project(input.projectId)
       const { zone, candidates } = parseDnsInventory(input.zone, input.document)
       let added = 0
+      let reclassified = 0
       for (let offset = 0; offset < candidates.length; offset += 100) {
-        const rows = candidates.slice(offset, offset + 100).map(candidate => ({
+        const batch = candidates.slice(offset, offset + 100)
+        const rows = batch.map(candidate => ({
           ...candidate, id: randomUUID(), projectId: project.id,
         }))
-        added += this.session.db.insert(tables.projectAssets).values(rows).onConflictDoNothing()
-          .returning({ id: tables.projectAssets.id }).all().length
+        const inserted = new Set(this.session.db.insert(tables.projectAssets).values(rows).onConflictDoNothing()
+          .returning({ origin: tables.projectAssets.origin }).all().map(row => row.origin))
+        added += inserted.size
+        // Existing discovery-classified rows are refreshed from the fresh DNS evidence instead of
+        // silently keeping a stale `third_party` / `dns_source` (operator-owned rows are skipped).
+        for (const candidate of batch) {
+          if (inserted.has(candidate.origin)) continue
+          const result = this.reconcileAssetClassification(project.id, candidate.origin, {
+            thirdParty: candidate.thirdParty,
+            thirdPartyReason: candidate.thirdParty ? 'dns_export_external_cname' : 'dns_export_in_zone',
+            dnsSource: candidate.dnsSource,
+          })
+          if (result.changed) reclassified += 1
+        }
       }
       const existing = candidates.length - added
       this.session.event(null, 'inventory.dns_imported', 'Passive DNS inventory imported.', {
-        projectId: project.id, actorId: this.session.workspace.actorId, zone, added, existing,
+        projectId: project.id, actorId: this.session.workspace.actorId, zone, added, existing, reclassified,
       })
-      return { id: project.id, added, existing }
+      return { id: project.id, added, existing, reclassified }
     })
   }
 
@@ -1098,6 +1181,117 @@ export class ProjectsRepository {
       })
       return { id: asset.id, origin: snapshot.origin, cases: snapshot.expected.length }
     })
+  }
+
+  /**
+   * Single authoritative path for refreshing an existing asset's automated classification when
+   * discovery re-observes it (subdomain discovery, Phase-0 CT, passive DNS import).
+   *
+   * - Operator-owned rows (`!isDiscoveryClassifiedAsset`) are never touched.
+   * - `false -> true` (now third-party): clears `include_subdomains` and removes the origin from the
+   *   project `defaultScope` (never a project seed) so Scope Review stops pre-checking it.
+   * - `true -> false` (previously mis-flagged hosting proxy): clears `third_party`; scope approval
+   *   is left to the operator / canonical `admitDynamicOrigin` gate.
+   * - A refreshed `dnsSource` with an unchanged verdict updates the evidence only.
+   * Emits `asset.reclassified` (scoped to `runId` when given) on every change.
+   */
+  reconcileAssetClassification(
+    projectId: string,
+    origin: string,
+    next: AssetClassificationInput,
+    options: { runId?: string | null } = {},
+  ): AssetReclassificationResult {
+    return this.session.transaction(() => {
+      const project = this.project(projectId)
+      const asset = this.session.db.select().from(tables.projectAssets).where(and(
+        eq(tables.projectAssets.projectId, project.id), eq(tables.projectAssets.origin, origin),
+      )).get()
+      if (!asset) return { changed: false, reason: 'not_found' }
+      if (!isDiscoveryClassifiedAsset(asset) || project.seeds.includes(asset.origin)) {
+        return { changed: false, reason: 'operator_owned', assetId: asset.id, prevThirdParty: asset.thirdParty }
+      }
+      const prevThirdParty = Boolean(asset.thirdParty)
+      const nextThirdParty = Boolean(next.thirdParty)
+      const dnsSourceUpdated = next.dnsSource !== undefined && dnsSourceKey(next.dnsSource) !== dnsSourceKey(asset.dnsSource)
+      if (prevThirdParty === nextThirdParty && !dnsSourceUpdated) {
+        return { changed: false, reason: 'unchanged', assetId: asset.id, prevThirdParty }
+      }
+      const includeSubdomains = nextThirdParty ? false : Boolean(asset.includeSubdomains)
+      this.session.db.update(tables.projectAssets).set({
+        thirdParty: nextThirdParty,
+        includeSubdomains,
+        ...(dnsSourceUpdated ? { dnsSource: next.dnsSource ?? null } : {}),
+      }).where(eq(tables.projectAssets.id, asset.id)).run()
+
+      let removedFromDefaultScope = false
+      if (!prevThirdParty && nextThirdParty && project.defaultScope.includes(asset.origin)) {
+        this.session.db.update(tables.projects)
+          .set({ defaultScope: project.defaultScope.filter(o => o !== asset.origin) })
+          .where(eq(tables.projects.id, project.id))
+          .run()
+        removedFromDefaultScope = true
+      }
+
+      const verdictChanged = prevThirdParty !== nextThirdParty
+      this.session.event(
+        options.runId ?? null,
+        'asset.reclassified',
+        verdictChanged
+          ? `Discovery reclassified ${asset.origin} as ${nextThirdParty ? 'third-party' : 'first-party'}.`
+          : `Discovery refreshed DNS evidence for ${asset.origin}.`,
+        {
+          projectId: project.id,
+          assetId: asset.id,
+          origin: asset.origin,
+          prevThirdParty,
+          nextThirdParty,
+          dnsSourceUpdated,
+          includeSubdomains,
+          removedFromDefaultScope,
+          ...(next.thirdPartyReason ? { thirdPartyReason: redact(next.thirdPartyReason).slice(0, 160) } : {}),
+          ...(next.classifierVersion ? { classifierVersion: redact(next.classifierVersion).slice(0, 64) } : {}),
+        },
+      )
+      return {
+        changed: true,
+        assetId: asset.id,
+        origin: asset.origin,
+        prevThirdParty,
+        nextThirdParty,
+        dnsSourceUpdated,
+        includeSubdomains,
+        removedFromDefaultScope,
+      }
+    })
+  }
+
+  /**
+   * Run-scoped wrapper used by every classifier-backed discovery caller (`suggestCandidateHost`
+   * with DNS evidence, Phase-0 `applyDiscoveredSubdomainsToRun`): reconciles the project asset and
+   * patches the matching `run.candidates` entry so Scope Review and `admitDynamicOrigin` see the
+   * fresh `thirdParty` instead of the stale one. Run approval itself is left untouched.
+   */
+  reconcileRunCandidateClassification(runId: string, origin: string, next: AssetClassificationInput): AssetReclassificationResult {
+    return this.session.transaction(() => {
+      const run = this.session.requireRun(runId)
+      const result = this.reconcileAssetClassification(run.projectId, origin, {
+        thirdPartyReason: next.thirdParty ? 'discovery_third_party_dns' : 'discovery_first_party_dns',
+        ...next,
+      }, { runId: run.id })
+      if (!result.changed || !run.candidates.some(candidate => candidate.origin === origin)) return result
+      const candidates = run.candidates.map(candidate => candidate.origin === origin
+        ? {
+          ...candidate,
+          thirdParty: result.nextThirdParty,
+          includeSubdomains: result.includeSubdomains,
+          ...(next.dnsSource !== undefined ? { dnsSource: next.dnsSource } : {}),
+        }
+        : candidate)
+      this.session.db.update(tables.runs).set({ candidates })
+        .where(and(eq(tables.runs.id, run.id), eq(tables.runs.workspaceId, this.session.workspace.id)))
+        .run()
+      return result
+    }, { behavior: 'immediate' })
   }
 
   saveCandidate(projectId: string, input: Omit<Candidate, 'id'>, replace = true) {
