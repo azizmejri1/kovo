@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { Script } from 'node:vm'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
-import { isCreateShapedExchange, UniqueFreshRegistry } from '../src/server/trace-proof-unique-fresh.ts'
+import { isCreateShapedExchange, UniqueFreshRegistry } from '../src/server/verify/script/trace-proof-unique-fresh.ts'
 
 const ORIGIN = 'https://app.example.test'
 const CREATED_EMAIL = 'kovo-qa-1@example.test'

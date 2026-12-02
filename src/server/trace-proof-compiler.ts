@@ -6,7 +6,7 @@
 import { buildTerminalClassContractMap } from './oracle-spec.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from './persona-privilege.ts'
 import { canonicalNonAuthQuery } from './v8-oracle-hydrate.ts'
-import { isCreateShapedExchange, UniqueFreshRegistry } from './trace-proof-unique-fresh.ts'
+import { isCreateShapedExchange, UniqueFreshRegistry } from './verify/script/trace-proof-unique-fresh.ts'
 
 export interface RecordedRequestExchange {
   exchangeId: string; origin: string; method: string; pathAndQuery: string; persona?: string
