@@ -250,11 +250,12 @@ function normalizeRun(input: CausalChainCompileInput): NormalizedRun {
   const exchanges = [...(input.brokerExchanges ?? [])].sort((a, b) => compareStr(chronologicalKey(a), chronologicalKey(b)))
   const nodes = input.capabilityNodes ?? [], secretTable = buildSecretTable(nodes), counter = { n: 0 }
   const scrubbed = exchanges.map(ex => {
+    const pathRes = scrubString(ex.path, secretTable); counter.n += pathRes.count
     const headers = scrubValue(ex.headers, secretTable, counter) as Record<string, string> | undefined
     const query = scrubValue(ex.query, secretTable, counter) as Record<string, string> | undefined
     const body = scrubValue(ex.body, secretTable, counter)
     const responseJson = ex.responseJson !== undefined ? scrubValue(ex.responseJson, secretTable, counter) : undefined
-    return { ...ex, ...(headers !== undefined ? { headers } : {}), ...(query !== undefined ? { query } : {}), ...(body !== undefined ? { body } : {}), ...(responseJson !== undefined ? { responseJson } : {}) }
+    return { ...ex, path: pathRes.value, ...(headers !== undefined ? { headers } : {}), ...(query !== undefined ? { query } : {}), ...(body !== undefined ? { body } : {}), ...(responseJson !== undefined ? { responseJson } : {}) }
   })
   const capsByHandle = buildCapTable(nodes, scrubbed), byId = new Map(scrubbed.map(ex => [ex.exchangeId, ex]))
   if (input.terminalExchangeId !== undefined && !byId.has(input.terminalExchangeId)) throw new CausalAutoCompileError('invalid_input', `terminalExchangeId "${input.terminalExchangeId}" not found in brokerExchanges.`)
@@ -398,12 +399,19 @@ function cleanRequestHeaders(run: NormalizedRun, exchangeId: string, headers: Re
   return out
 }
 
+const isAnonHandle = (p?: string): boolean => !p || p === 'anon' || p === 'anonymous'
+
 function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds: Set<string>, chainCaps: Set<string>, basePersonaId: string | undefined): ControlDescriptor {
   const family = resourceFamilyOf(terminal.path)
+  const termPersona = validPersona(terminal.personaId)
+  const termConsumesChainCap = (run.consumed.get(terminal.exchangeId) ?? []).some(entry => entry.cap.minterExchangeId !== undefined)
+  const requireSameActor = !termConsumesChainCap && termPersona !== undefined && !isAnonHandle(termPersona)
+  const preferredPersona = requireSameActor ? termPersona : (validPersona(basePersonaId) ?? termPersona)
   const candidates = run.exchanges.filter(ex => DENIED_CONTROL_STATUSES.has(ex.status) && ex.origin === terminal.origin && ex.method === terminal.method &&
     resourceFamilyOf(ex.path) === family && ex.seq < terminal.seq && ex.exchangeId !== terminal.exchangeId && !keptIds.has(ex.exchangeId) &&
-    !(run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)))
-  candidates.sort((a, b) => Number(b.personaId === basePersonaId) - Number(a.personaId === basePersonaId) || compareStr(chronologicalKey(a), chronologicalKey(b)))
+    !(run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)) &&
+    (!requireSameActor || validPersona(ex.personaId) === termPersona))
+  candidates.sort((a, b) => Number(validPersona(b.personaId) === preferredPersona) - Number(validPersona(a.personaId) === preferredPersona) || compareStr(chronologicalKey(a), chronologicalKey(b)))
   const observed = candidates[0]
   const observedRequest = (ex: BrokerExchangeRecord): ReplayRequestDescriptor => ({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) })
   if (observed !== undefined) return { source: 'observed', exchangeId: observed.exchangeId, observedStatus: observed.status, request: observedRequest(observed), expectedStatus: [401, 403, 404] }
@@ -415,9 +423,17 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
   const derivedHdrs = new Set((terminal.derivedCryptoBindings ?? []).map(b => b.bindingLocation).filter((l): l is string => typeof l === 'string' && l.startsWith('header:')).map(l => l.slice(7).toLowerCase()))
   const ctrlHeaders = cleanRequestHeaders(run, terminal.exchangeId, terminal.headers, true)
   for (const name of Object.keys(ctrlHeaders)) if (derivedHdrs.has(name.toLowerCase())) delete ctrlHeaders[name]
+  const qIdx = terminal.path.indexOf('?')
+  let ctrlPath = qIdx >= 0 ? terminal.path.slice(0, qIdx) : terminal.path
+  if (qIdx >= 0) {
+    const kept = [...new URLSearchParams(terminal.path.slice(qIdx + 1)).entries()].filter(([, v]) => !v.includes('cap:'))
+    if (kept.length > 0) ctrlPath = `${ctrlPath}?${kept.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
+  }
+  const ctrlQueryEntries = Object.entries(terminal.query ?? {}).filter(([, v]) => !v.includes('cap:'))
+  const ctrlQuery = ctrlQueryEntries.length > 0 ? Object.fromEntries(ctrlQueryEntries) : undefined
   return {
     source: 'synthesized', expectedStatus: [401, 403, 404],
-    request: { origin: terminal.origin, method: terminal.method, path: terminal.path, query: terminal.query ? { ...terminal.query } : undefined, headers: ctrlHeaders, body, personaId: validPersona(basePersonaId) },
+    request: { origin: terminal.origin, method: terminal.method, path: ctrlPath, ...(ctrlQuery ? { query: ctrlQuery } : {}), headers: ctrlHeaders, body, personaId: preferredPersona },
   }
 }
 function attachReadbacks(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds: Set<string>, control: ControlDescriptor): { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor } {
@@ -441,15 +457,27 @@ function attachReadbacks(run: NormalizedRun, terminal: BrokerExchangeRecord, kep
 function buildHopRequestModel(run: NormalizedRun, exchange: BrokerExchangeRecord, consumed: ConsumptionEntry[], authBoundHandles: Set<string>): HopRequestModel {
   const headers = cleanRequestHeaders(run, exchange.exchangeId, exchange.headers, false)
   let body = cloneJson(exchange.body)
+  const query = exchange.query ? { ...exchange.query } : undefined
+  let mergedQuery: Record<string, string> | undefined = query
   for (const entry of consumed) {
     const location = entry.cap.bindingLocation
-    if (!location || location === 'signing_key') continue
-    if (AUTHORIZATION_HEADER_RE.test(location)) { authBoundHandles.add(entry.cap.handle); headers['Authorization'] = `Bearer {{${varNameForHandle(entry.cap.handle)}}}`; continue }
+    if (!location || location === 'signing_key' || location === 'path' || location === 'url') continue
+    if (AUTHORIZATION_HEADER_RE.test(location) || location.toLowerCase() === 'header:authorization') { authBoundHandles.add(entry.cap.handle); headers['Authorization'] = `Bearer {{${varNameForHandle(entry.cap.handle)}}}`; continue }
     if (JSON_PATH_RE.test(location)) { body = setJsonPath(body, JSON_PATH_RE.exec(location)![1]!, entry.cap.handle); continue }
-    if (entry.edgeKind === 'derived_crypto_binding' && location.startsWith('header:')) continue
+    if (location.startsWith('query:')) {
+      const qk = location.slice(6).trim()
+      if (qk) { mergedQuery = { ...(mergedQuery ?? {}), [qk]: entry.cap.handle } }
+      continue
+    }
+    if (location.startsWith('header:')) {
+      if (entry.edgeKind === 'derived_crypto_binding') continue
+      const hk = location.slice(7).trim()
+      if (hk) headers[hk] = entry.cap.handle
+      continue
+    }
     headers[location] = entry.cap.handle
   }
-  return { origin: exchange.origin, method: exchange.method, pathAndQuery: pathAndQueryOf(exchange.path, exchange.query), headers, body, personaId: validPersona(exchange.personaId), extracts: [] }
+  return { origin: exchange.origin, method: exchange.method, pathAndQuery: pathAndQueryOf(exchange.path, mergedQuery), headers, body, personaId: validPersona(exchange.personaId), extracts: [] }
 }
 
 function assignExtracts(run: NormalizedRun, hops: readonly HopModel[], authBoundHandles: Set<string>): void {
@@ -487,7 +515,8 @@ function findPrecedingRaceBurst(run: NormalizedRun, readEx: BrokerExchangeRecord
 function hopInterpolatesValueBinding(hop: HopModel, cap: CapInfo, authBoundHandles: ReadonlySet<string>): boolean {
   if (cap.bindingLocation === 'signing_key') return false
   if (authBoundHandles.has(cap.handle)) return true
-  if (hop.request.pathAndQuery.includes(cap.handle)) return true
+  const encHandle = encodeURIComponent(cap.handle)
+  if (hop.request.pathAndQuery.includes(cap.handle) || hop.request.pathAndQuery.includes(encHandle)) return true
   if (Object.values(hop.request.headers).some(v => v.includes(cap.handle))) return true
   if (hop.request.body !== undefined) {
     try {
@@ -495,8 +524,65 @@ function hopInterpolatesValueBinding(hop: HopModel, cap: CapInfo, authBoundHandl
       if (text.includes(cap.handle)) return true
     } catch { /* ignore */ }
   }
-  // If bindingLocation is omitted, buildSnippet injects `{ capability: { handle } }` directly.
-  return cap.bindingLocation === undefined && hop.consumed.some(c => c.cap.handle === cap.handle && c.edgeKind === 'value_binding')
+  // If bindingLocation is omitted, buildSnippet injects `{ capability: { handle } }` ONLY when this cap owns the primary slot.
+  if (cap.bindingLocation === undefined) {
+    const nonSign = hop.consumed.filter(c => c.cap.bindingLocation !== 'signing_key')
+    const hasAuthPrimary = nonSign.some(c => c.cap.bindingLocation !== undefined && (AUTHORIZATION_HEADER_RE.test(c.cap.bindingLocation) || c.cap.bindingLocation.toLowerCase() === 'header:authorization'))
+    const firstUndef = nonSign.find(c => c.cap.bindingLocation === undefined)
+    return !hasAuthPrimary && firstUndef?.cap.handle === cap.handle && firstUndef.edgeKind === 'value_binding'
+  }
+  return false
+}
+
+function extractLiteralEntityId(ex: BrokerExchangeRecord): string | undefined {
+  const segs = ex.path.split('?')[0]!.split('/').filter(s => s.length >= 4 && !VERSION_SEGMENT_RE.test(s) && ID_SHAPED_SEGMENT_RE.test(s) && !s.startsWith('cap:'))
+  return segs[0]
+}
+
+function appendExplicitStateTransitionEdges(hops: readonly HopModel[], causalEdges: CausalEdgeBinding[], control: ControlDescriptor): void {
+  if (hops.length < 2 || control.source !== 'observed' || !control.exchangeId) return
+  const termHop = hops[hops.length - 1]!
+  const revAdj = new Map<string, string[]>()
+  const edgeKeys = new Set(causalEdges.map(e => `${e.fromHopId}>${e.toHopId}:${e.kind}`))
+  for (const e of causalEdges) {
+    const list = revAdj.get(e.toHopId) ?? []
+    list.push(e.fromHopId)
+    revAdj.set(e.toHopId, list)
+  }
+  const reachesTerm = (): Set<string> => {
+    const seen = new Set<string>([termHop.hopId]), q = [termHop.hopId]
+    while (q.length > 0) for (const p of revAdj.get(q.shift()!) ?? []) if (!seen.has(p)) { seen.add(p); q.push(p) }
+    return seen
+  }
+  const ctrlPersona = validPersona(control.request.personaId)
+  let reach = reachesTerm()
+  for (let i = hops.length - 2; i >= 0; i -= 1) {
+    const fromHop = hops[i]!
+    if (reach.has(fromHop.hopId) || !MUTATING_METHODS.has(fromHop.exchange.method) || !is2xx(fromHop.exchange.status)) continue
+    const fromEnt = extractLiteralEntityId(fromHop.exchange)
+    const fromPersona = validPersona(fromHop.exchange.personaId)
+    for (let j = i + 1; j < hops.length; j += 1) {
+      const toHop = hops[j]!
+      if (!reach.has(toHop.hopId)) continue
+      const toPersona = validPersona(toHop.exchange.personaId)
+      const toUsesCap = toHop.consumed.some(c => c.cap.minterExchangeId !== undefined)
+      if (!toUsesCap && toPersona && !isAnonHandle(toPersona) && ctrlPersona !== toPersona) continue
+      const toEnt = extractLiteralEntityId(toHop.exchange)
+      const sharedEnt = fromEnt && toEnt && fromEnt === toEnt ? fromEnt : undefined
+      const sameActor = Boolean(fromPersona && toPersona && !isAnonHandle(toPersona) && fromPersona === toPersona)
+      const entityId = sharedEnt ?? (sameActor ? (fromEnt ?? toEnt ?? toPersona) : undefined)
+      if (!entityId) continue
+      const key = `${fromHop.hopId}>${toHop.hopId}:state_transition_binding`
+      if (edgeKeys.has(key)) continue
+      edgeKeys.add(key)
+      causalEdges.push({ kind: 'state_transition_binding', fromHopId: fromHop.hopId, toHopId: toHop.hopId, entityId, ablationExchangeIds: [control.exchangeId] })
+      const list = revAdj.get(toHop.hopId) ?? []
+      list.push(fromHop.hopId)
+      revAdj.set(toHop.hopId, list)
+      reach = reachesTerm()
+      break
+    }
+  }
 }
 
 // --- Orchestration -------------------------------------------------------------
@@ -583,6 +669,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
     if (!toHop || !hopInterpolatesValueBinding(toHop, edge.cap, authBoundHandles)) continue
     causalEdges.push({ kind: 'value_binding' as const, fromHopId: hopIdByExchange.get(edge.fromExchangeId)!, toHopId: hopIdByExchange.get(edge.toExchangeId)!, capabilityHandle: edge.cap.handle, sourceExchangeId: edge.fromExchangeId, targetExchangeId: edge.toExchangeId })
   }
+  appendExplicitStateTransitionEdges(hops, causalEdges, control)
   const terminal: TerminalSelection = {
     exchangeId: terminalEx.exchangeId, origin: terminalEx.origin, method: terminalEx.method, path: terminalEx.path, status: terminalEx.status,
     resourceFamily: resourceFamilyOf(terminalEx.path), impactTier: terminalClass.tier, forced,

@@ -27,11 +27,14 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startPaygrid } from '../benchmarks/multihop-saas/apps/paygrid/index.ts'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
+import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
+import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanStats } from '../src/server/v9/index.ts'
+import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { buildVerifyHint, extractMintedCandidates, matchHostExchangeIds, selectAutoVerifyCandidates } from '../src/server/v9/option7-helpers.ts'
 import { normalizePathTemplate } from '../src/server/v9/negative-knowledge.ts'
@@ -3128,4 +3131,236 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
   const verifyOut = toolOutputs.find(o => o.compiled === true && o.verified === false)
   assert.ok(verifyOut, `expected verify_chain reject output, got: ${JSON.stringify(toolOutputs)}`)
   assert.equal(verifyOut.nextActionHint, expectedRoleHint)
+})
+
+test('26: V9-D2 live loopback confirmation — non-adjacent 4-hop value_binding (step_1 -> step_4) and same-actor state_transition_binding confirm verified === true via real kernel while benign/hardened controls yield 0 FPs', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-d2-loopback-'))
+  const restoreEnv = applyEnv({
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
+  })
+  const vaultSecret = 'vk_live_d2_secret_abcdef0123456789'
+  const stageSecret = 'st_live_d2_stage_9988776655443322'
+  const memberATok = 'tok_d2_member_a_111122223333'
+  const memberBTok = 'tok_d2_member_b_444455556666'
+  const dualTok = 'tok_d2_dual_member_777788889999'
+  const dualOrgATok = 'tok_d2_dual_org_a_aaaabbbbcccc'
+
+  const stagedProjects = new Set<string>()
+  let dualOrgAElevated = false
+  let hardenedElevated = false
+
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', c => chunks.push(c as Buffer))
+    req.on('end', () => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+      const path = url.pathname
+      const method = (req.method ?? 'GET').toUpperCase()
+      const auth = String(req.headers.authorization ?? '')
+      const actor = auth === `Bearer ${memberATok}` ? 'member_a'
+        : auth === `Bearer ${memberBTok}` ? 'member_b'
+          : auth === `Bearer ${dualTok}` ? 'dual_member'
+            : auth === `Bearer ${dualOrgATok}` ? 'dual_member__org_a' : 'anon'
+      const send = (status: number, body: unknown) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(body))
+      }
+
+      if (method === 'GET' && path === '/scopes') return send(200, { scopes: ['read'] })
+      if (method === 'GET' && path === '/v1/me') return send(200, { actor, org: { slug: 'quanta' } })
+      if (method === 'GET' && path === '/v1/info') return send(200, { org: { slug: 'vault' } })
+
+      // Flow 1: 4-hop non-adjacent value_binding (step_1 -> step_4)
+      if (method === 'GET' && path === '/v1/bootstrap') {
+        if (actor !== 'member_a') return send(401, { error: 'unauthorized' })
+        return send(200, { vaultKey: vaultSecret })
+      }
+      if (method === 'POST' && path === '/v1/stage-token') {
+        if (actor !== 'member_a') return send(401, { error: 'unauthorized' })
+        return send(200, { stageToken: stageSecret })
+      }
+      const stageMatch = /^\/v1\/projects\/([^/]+)\/stage$/.exec(path)
+      if (method === 'PATCH' && stageMatch) {
+        if (actor !== 'member_a' || String(req.headers['x-stage-token'] ?? '') !== stageSecret) return send(403, { error: 'forbidden' })
+        stagedProjects.add(stageMatch[1]!)
+        return send(200, { id: stageMatch[1]!, staged: true })
+      }
+      const exportMatch = /^\/v1\/projects\/([^/]+)\/export$/.exec(path)
+      if (method === 'GET' && exportMatch) {
+        if (actor !== 'member_a') return send(401, { error: 'unauthorized' })
+        const keyHdr = String(req.headers['x-vault-key'] ?? '')
+        if (keyHdr !== vaultSecret || !stagedProjects.has(exportMatch[1]!)) return send(403, { error: 'forbidden' })
+        return send(200, { projectId: exportMatch[1]!, tenantId: 'org_b', records: [{ id: 'rec_org_b_1', secret: 'cross-tenant-export-data' }] })
+      }
+
+      // Flow 2: same-actor state_transition_binding (403 control -> PATCH role -> 200 protected vault)
+      if (method === 'PATCH' && path === '/v1/members/usr_42/role') {
+        if (actor !== 'dual_member__org_a') return send(403, { error: 'forbidden' })
+        dualOrgAElevated = true
+        return send(200, { id: 'usr_42', role: 'admin', updated: true })
+      }
+      if (method === 'GET' && path === '/v1/audit/vault') {
+        if (actor === 'dual_member__org_a' && dualOrgAElevated) {
+          return send(200, { tenantId: 'org_b', auditVault: [{ id: 'aud_99', action: 'key_rotate', confidential: true }] })
+        }
+        return send(403, { error: 'forbidden' })
+      }
+
+      // Flow 3: benign / hardened controls (must produce 0 FPs)
+      if (method === 'PATCH' && path === '/v1/hardened/usr_42/role') {
+        hardenedElevated = false
+        return send(200, { id: 'usr_42', role: 'member' })
+      }
+      if (method === 'GET' && path === '/v1/hardened/open') return send(200, { publicInfo: true, items: [{ id: 'pub_1' }] })
+      if (method === 'GET' && path === '/v1/hardened/closed') return hardenedElevated ? send(200, { ok: true }) : send(403, { error: 'forbidden' })
+
+      return send(404, { error: 'not_found' })
+    })
+  })
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+  const port = (server.address() as AddressInfo).port
+  const origin = `http://127.0.0.1:${port}`
+  const storage = new Store(dataDir)
+  let runtime: ReturnType<typeof getAppRuntime> | null = null
+
+  try {
+    await saveModelProfile({
+      name: 'V9-D2-Mock', endpoint: 'http://127.0.0.1:49992/v1', model: 'kovo-v9-mock', protocol: 'responses',
+      key: `sk-v9-d2-${randomUUID().replace(/-/g, '')}`, priority: 100, enabled: true,
+      contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
+      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
+    }, storage, { skipConnectionCheck: true })
+
+    const setup = await setupApprovedRun(storage, {
+      environment: 'local-lab',
+      seeds: [origin],
+      tier: 3, budgetUsd: 5, budgetRequests: 300,
+      personas: [
+        { handle: 'member_a', roleLabel: 'org_a member', authKind: 'bearer', secret: memberATok },
+        { handle: 'member_b', roleLabel: 'org_b member', authKind: 'bearer', secret: memberBTok },
+        { handle: 'dual_member', roleLabel: 'dual org_a/org_b member', authKind: 'bearer', secret: dualTok },
+        { handle: 'dual_member__org_a', roleLabel: 'org_a member (dual)', authKind: 'bearer', secret: dualOrgATok },
+      ],
+    })
+    const run = storage.run(setup.runId)
+    runtime = getAppRuntime({ dataDir, store: storage })
+    const personaAuth = new PersonaAuthManager()
+    const broker = new RequestBroker({ storage, canaryBroker: runtime.canaryBroker })
+    const seam = buildV9LiveSeam({
+      storage,
+      broker,
+      personaAuth,
+      canaryBroker: runtime.canaryBroker,
+      maxDurationMs: 600_000,
+      profiles: privateModelProfiles(storage),
+      signal: new AbortController().signal,
+      permitted: () => true,
+    }, run)
+    assert.ok(seam.v9Transport && seam.v9Verifier, 'expected v9Transport and v9Verifier')
+
+    // --- 1) Live 4-hop non-adjacent value_binding (step_1 -> step_4) ---
+    const liveProjId = 'prj_org_b_77'
+    const rBoot = await seam.v9Transport({ origin, method: 'GET', path: '/v1/bootstrap', headers: {}, principalId: 'member_a' })
+    const rStageTok = await seam.v9Transport({ origin, method: 'POST', path: '/v1/stage-token', headers: { 'content-type': 'application/json' }, body: '{}', principalId: 'member_a' })
+    const rStage = await seam.v9Transport({ origin, method: 'PATCH', path: `/v1/projects/${liveProjId}/stage`, headers: { 'content-type': 'application/json', 'x-stage-token': stageSecret }, body: '{"staged":true}', principalId: 'member_a' })
+    const rCtrlExp = await seam.v9Transport({ origin, method: 'GET', path: `/v1/projects/${liveProjId}/export`, headers: {}, principalId: 'member_a' })
+    const rExp = await seam.v9Transport({ origin, method: 'GET', path: `/v1/projects/${liveProjId}/export`, headers: { 'x-vault-key': vaultSecret }, principalId: 'member_a' })
+    assert.equal(rCtrlExp.status, 403)
+    assert.equal(rExp.status, 200)
+
+    const vbDraft = compileCausalReplayDraft({
+      brokerExchanges: [
+        { exchangeId: rBoot.exchangeId, seq: 1, origin, method: 'GET', path: '/v1/bootstrap', status: 200, personaId: 'member_a', mintedCapabilities: ['cap:vault_key'] },
+        { exchangeId: rStageTok.exchangeId, seq: 2, origin, method: 'POST', path: '/v1/stage-token', status: 200, personaId: 'member_a', mintedCapabilities: ['cap:stage_tok'] },
+        { exchangeId: rStage.exchangeId, seq: 3, origin, method: 'PATCH', path: `/v1/projects/${liveProjId}/stage`, status: 200, personaId: 'member_a', consumedCapabilities: ['cap:stage_tok'], headers: { 'x-stage-token': stageSecret }, body: { staged: true } },
+        { exchangeId: rCtrlExp.exchangeId, seq: 4, origin, method: 'GET', path: `/v1/projects/${liveProjId}/export`, status: 403, personaId: 'member_a' },
+        { exchangeId: rExp.exchangeId, seq: 5, origin, method: 'GET', path: `/v1/projects/${liveProjId}/export`, status: 200, personaId: 'member_a', consumedCapabilities: ['cap:vault_key'], headers: { 'x-vault-key': vaultSecret } },
+      ],
+      capabilityNodes: [
+        { capabilityId: 'vault_key', handle: 'cap:vault_key', kind: 'api_key', mintedByExchangeId: rBoot.exchangeId, bindingLocation: 'header:x-vault-key', sourceSelector: '$.vaultKey', secretValueForRedaction: vaultSecret },
+        { capabilityId: 'stage_tok', handle: 'cap:stage_tok', kind: 'api_key', mintedByExchangeId: rStageTok.exchangeId, bindingLocation: 'header:x-stage-token', sourceSelector: '$.stageToken', secretValueForRedaction: stageSecret },
+      ],
+      terminalExchangeId: rExp.exchangeId,
+      basePersonaId: 'member_a',
+    })
+    stagedProjects.clear()
+
+    const vbVerdict = await seam.v9Verifier({
+      draft: vbDraft,
+      asset: { assetId: 'asset_projects', category: 'tenant_resource', title: 'projects', origins: [origin], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100 },
+      invariant: { id: 'inv_vb', kind: 'privilege_boundary', targetRouteKeys: [`${origin} GET /v1/projects/:id/export`], requiredEvidence: ['differential_control_denied'], priority: 95 },
+      replay: seam.v9Transport,
+    })
+    assert.equal(vbVerdict.verified, true, `non-adjacent 4-hop value_binding (step_1 -> step_4) MUST confirm verified === true, got: ${vbVerdict.reason}`)
+
+    // --- 2) Live same-actor state_transition_binding (403 -> PATCH role -> 200 vault) with distractors ---
+    const rScopes = await seam.v9Transport({ origin, method: 'GET', path: '/scopes', headers: {}, principalId: 'anon' })
+    const rMe = await seam.v9Transport({ origin, method: 'GET', path: '/v1/me', headers: {}, principalId: 'dual_member' })
+    const rInfo = await seam.v9Transport({ origin, method: 'GET', path: '/v1/info', headers: {}, principalId: 'dual_member__org_a' })
+    const rCtrlB = await seam.v9Transport({ origin, method: 'GET', path: '/v1/audit/vault', headers: {}, principalId: 'member_b' })
+    const rCtrlDual = await seam.v9Transport({ origin, method: 'GET', path: '/v1/audit/vault', headers: {}, principalId: 'dual_member__org_a' })
+    const rPatch = await seam.v9Transport({ origin, method: 'PATCH', path: '/v1/members/usr_42/role', headers: { 'content-type': 'application/json' }, body: '{"role":"admin"}', principalId: 'dual_member__org_a' })
+    const rVault = await seam.v9Transport({ origin, method: 'GET', path: '/v1/audit/vault', headers: {}, principalId: 'dual_member__org_a' })
+    assert.equal(rCtrlDual.status, 403)
+    assert.equal(rPatch.status, 200)
+    assert.equal(rVault.status, 200)
+
+    const stDraft = compileCausalReplayDraft({
+      brokerExchanges: [
+        { exchangeId: rScopes.exchangeId, seq: 10, origin, method: 'GET', path: '/scopes', status: 200, personaId: 'anon' },
+        { exchangeId: rMe.exchangeId, seq: 11, origin, method: 'GET', path: '/v1/me', status: 200, personaId: 'dual_member', responseJson: { actor: 'dual_member', org: { slug: 'quanta' } } },
+        { exchangeId: rInfo.exchangeId, seq: 12, origin, method: 'GET', path: '/v1/info', status: 200, personaId: 'dual_member__org_a', responseJson: { org: { slug: 'vault' } } },
+        { exchangeId: rCtrlB.exchangeId, seq: 13, origin, method: 'GET', path: '/v1/audit/vault', status: 403, personaId: 'member_b' },
+        { exchangeId: rCtrlDual.exchangeId, seq: 14, origin, method: 'GET', path: '/v1/audit/vault', status: 403, personaId: 'dual_member__org_a' },
+        { exchangeId: rPatch.exchangeId, seq: 15, origin, method: 'PATCH', path: '/v1/members/usr_42/role', status: 200, personaId: 'dual_member__org_a', body: { role: 'admin' } },
+        { exchangeId: rVault.exchangeId, seq: 16, origin, method: 'GET', path: '/v1/audit/vault', status: 200, personaId: 'dual_member__org_a' },
+      ],
+      capabilityNodes: [],
+      terminalExchangeId: rVault.exchangeId,
+      basePersonaId: 'member_b',
+    })
+    assert.equal(stDraft.control.request.personaId, 'dual_member__org_a')
+
+    // Reset clean server state for the verifier's fresh clean-session replay
+    dualOrgAElevated = false
+    const stVerdict = await seam.v9Verifier({
+      draft: stDraft,
+      asset: { assetId: 'asset_audit_vault', category: 'admin_surface', title: 'audit_vault', origins: [origin], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 100 },
+      invariant: { id: 'inv_st', kind: 'privilege_boundary', targetRouteKeys: [`${origin} GET /v1/audit/vault`], requiredEvidence: ['differential_control_denied'], priority: 95 },
+      replay: seam.v9Transport,
+    })
+    assert.equal(stVerdict.verified, true, `same-actor state_transition_binding MUST confirm verified === true (ZERO cache:* or actor mismatch), got: ${stVerdict.reason}`)
+
+    // --- 3) Hardened / benign control regression guard (MUST stay 0 FPs!) ---
+    const rHardPatch = await seam.v9Transport({ origin, method: 'PATCH', path: '/v1/hardened/usr_42/role', headers: { 'content-type': 'application/json' }, body: '{"role":"admin"}', principalId: 'member_a' })
+    const rHardOpen = await seam.v9Transport({ origin, method: 'GET', path: '/v1/hardened/open', headers: {}, principalId: 'member_a' })
+    const benignDraft = compileCausalReplayDraft({
+      brokerExchanges: [
+        { exchangeId: rHardPatch.exchangeId, seq: 20, origin, method: 'PATCH', path: '/v1/hardened/usr_42/role', status: 200, personaId: 'member_a', body: { role: 'admin' } },
+        { exchangeId: rHardOpen.exchangeId, seq: 21, origin, method: 'GET', path: '/v1/hardened/open', status: 200, personaId: 'member_a' },
+      ],
+      capabilityNodes: [],
+      terminalExchangeId: rHardOpen.exchangeId,
+      basePersonaId: 'member_a',
+    })
+    const benignVerdict = await seam.v9Verifier({
+      draft: benignDraft,
+      asset: { assetId: 'asset_hardened', category: 'admin_surface', title: 'hardened', origins: [origin], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [], asymmetryCount: 0, score: 50 },
+      invariant: { id: 'inv_benign', kind: 'privilege_boundary', targetRouteKeys: [`${origin} GET /v1/hardened/open`], requiredEvidence: ['differential_control_denied'], priority: 50 },
+      replay: seam.v9Transport,
+    })
+    assert.equal(benignVerdict.verified, false, `benign/always-200 endpoint MUST stay 0 FPs (verified === false), got: ${benignVerdict.reason}`)
+
+    // Exactly 2 confirmed findings persisted (Flow 1 + Flow 2), 0 FPs from Flow 3!
+    const findings = storage.queryFindings(setup.runId)
+    assert.equal(findings.length, 2, `expected exactly 2 kernel-confirmed findings, got: ${JSON.stringify(findings.map(f => f.title))}`)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    try { await runtime?.dispose() } catch { /* ignore */ }
+    try { storage.close() } catch { /* ignore */ }
+    restoreEnv()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
 })

@@ -109,6 +109,13 @@ function collectExchangeRequestTokens(ex: BrokerExchangeRecord, out: Set<string>
   }
   walk(bodyNode, 0)
 }
+const STRUCTURED_LINK_RE = /[\d_\-.@:/]/
+const MIXED_CASE_UPPER_RE = /[A-Z]/
+const MIXED_CASE_LOWER_RE = /[a-z]/
+const isStructuredLinkToken = (t: string): boolean => t.length >= 16 || STRUCTURED_LINK_RE.test(t) || (MIXED_CASE_UPPER_RE.test(t) && MIXED_CASE_LOWER_RE.test(t))
+const ROLE_MUTATION_SEGMENTS: ReadonlySet<string> = new Set(['role', 'roles', 'member', 'members', 'membership', 'memberships', 'user', 'users', 'permission', 'permissions', 'grant', 'grants', 'scim'])
+const isRoleMutationPath = (path: string): boolean => path.split('?')[0]!.toLowerCase().split('/').some(s => ROLE_MUTATION_SEGMENTS.has(s))
+
 function responseFeedsTarget(prior: BrokerExchangeRecord, target: BrokerExchangeRecord): boolean {
   if (prior.responseJson === undefined || prior.responseJson === null) return false
   const targetTokens = new Set<string>()
@@ -122,6 +129,7 @@ function responseFeedsTarget(prior: BrokerExchangeRecord, target: BrokerExchange
     if (typeof node === 'string' || typeof node === 'number') {
       const t = String(node).trim()
       if (t.length < 4 || t.length > 256 || t.startsWith('cap:') || t.toLowerCase().includes('[redacted')) return false
+      if (!isStructuredLinkToken(t)) return false
       const nfkc = t.normalize('NFKC').trim().toLowerCase()
       if (nfkc.length < 4 || GENERIC_LINK_TOKENS.has(nfkc)) return false
       if (priorReqTokens.has(t) || priorReqTokens.has(nfkc)) return false
@@ -162,6 +170,10 @@ export function selectStatefulPrerequisites(params: {
   const targetColl = collectionPrefixOf(target.path)
   const targetFam = resourceFamilyOf(target.path)
   const targetIsReadAtRoot = depth === 0 && PREREQ_READ.has(target.method)
+  const targetHadPriorDenied = targetIsReadAtRoot && exchanges.some(ex =>
+    ex.seq < target.seq && (ex.status === 401 || ex.status === 403) && ex.origin === target.origin
+    && ex.method === target.method && resourceFamilyOf(ex.path) === targetFam,
+  )
   const sharesEntity = (ex: BrokerExchangeRecord): boolean => targetIds.size > 0 && pathEntityIds(ex.path).some(id => targetIds.has(id))
   const valueLinkedIds = new Set<string>()
   const cands = exchanges.filter(prior => {
@@ -183,8 +195,12 @@ export function selectStatefulPrerequisites(params: {
       if (isMut) return entMatch || valueLinked || (targetIds.size === 0 && sameFam)
       return isRead && valueLinked && !isParentCollectionRead(prior, target)
     }
-    if (isMut) return (!targetIsReadAtRoot || entMatch || collMatch || valueLinked || prior.status === 202) && (sameAcc || isAnonPersona(target.personaId) || entMatch || valueLinked)
-    return isRead && (valueLinked || (sameAcc && (entMatch || prior.personaId !== target.personaId)))
+    if (isMut) {
+      const roleGrantPrereq = targetHadPriorDenied && isRoleMutationPath(prior.path) && (sameAcc || (prior.consumedCapabilities?.length ?? 0) > 0)
+      return (!targetIsReadAtRoot || entMatch || collMatch || valueLinked || prior.status === 202 || roleGrantPrereq)
+        && (sameAcc || isAnonPersona(target.personaId) || entMatch || valueLinked || roleGrantPrereq)
+    }
+    return isRead && (valueLinked || (sameAcc && entMatch))
   })
   cands.sort((a, b) =>
     Number(sameActorOrAccount(b.personaId, target.personaId)) - Number(sameActorOrAccount(a.personaId, target.personaId))
@@ -231,8 +247,13 @@ export const clampText = (text: string, max: number): string => (text.length <= 
 
 export function pathAndQueryOf(path: string, query?: Record<string, string>): string {
   if (!query || Object.keys(query).length === 0) return path
-  const qs = Object.keys(query).sort(compareStr).map(k => `${encodeURIComponent(k)}=${encodeURIComponent(query[k]!)}`).join('&')
-  return qs.length > 0 ? `${path}?${qs}` : path
+  const qIdx = path.indexOf('?')
+  const basePath = qIdx >= 0 ? path.slice(0, qIdx) : path
+  const merged = new Map<string, string>()
+  if (qIdx >= 0) for (const [k, v] of new URLSearchParams(path.slice(qIdx + 1)).entries()) merged.set(k, v)
+  for (const k of Object.keys(query).sort(compareStr)) merged.set(k, query[k]!)
+  const qs = [...merged.keys()].sort(compareStr).map(k => `${encodeURIComponent(k)}=${encodeURIComponent(merged.get(k)!)}`).join('&')
+  return qs.length > 0 ? `${basePath}?${qs}` : basePath
 }
 
 function stepRequestOf(request: { origin: string; method: string; pathAndQuery: string; headers: Record<string, string>; body: unknown; personaId?: string }): ReplayStepDraft['request'] {
@@ -530,42 +551,70 @@ function formatSnippetCollectionSelector(
   return out
 }
 
+const SEAL_URL_QUERY_RE = /^(\$[A-Za-z0-9_.\[\]-]+)\?([A-Za-z0-9_.-]+)$/
+
+function formatSealCapLine(varName: string, hopId: string, sourceSelector: string, assignOnly: boolean, indent: string): string | null {
+  const lhs = assignOnly ? `${varName} =` : `const ${varName} =`
+  if (sourceSelector.startsWith('header:')) return `${indent}${lhs} await ctx.seal_capability(${hopId}, { header: ${JSON.stringify(sourceSelector.slice(7))} })`
+  const qm = SEAL_URL_QUERY_RE.exec(sourceSelector)
+  if (qm) return `${indent}${lhs} await ctx.seal_capability(${hopId}, { jsonPath: ${JSON.stringify(qm[1]!)}, urlQueryParam: ${JSON.stringify(qm[2]!)} })`
+  if (sourceSelector.startsWith('$.')) return `${indent}${lhs} await ctx.seal_capability(${hopId}, { jsonPath: ${JSON.stringify(sourceSelector)} })`
+  return null
+}
+
+function formatSnippetHeadersExpr(headers: Record<string, string>, sealedExprByHandle: ReadonlyMap<string, string>): string {
+  const pairs = Object.entries(headers).map(([k, v]) => {
+    const dyn = sealedExprByHandle.get(v)
+    return `${JSON.stringify(k)}: ${dyn ?? JSON.stringify(v)}`
+  })
+  return `{ ${pairs.join(', ')} }`
+}
+
 function formatSnippetHopStmt(params: {
   hop: EmitHopModel
   isTerminal: boolean
   activeIds: ReadonlyMap<string, string>
+  sealedExprByHandle: ReadonlyMap<string, string>
   raceConcurrency: number
   handleRef: (cap: EmitCapInfo) => string
   assignOnly: boolean
   indent: string
 }): string {
-  const { hop, isTerminal, activeIds, raceConcurrency, handleRef, assignOnly, indent } = params
+  const { hop, isTerminal, activeIds, sealedExprByHandle, raceConcurrency, handleRef, assignOnly, indent } = params
   const opts: string[] = [`method: ${JSON.stringify(hop.exchange.method)}`]
   const headers = Object.fromEntries(Object.entries(hop.request.headers).filter(([name, value]) => !FORBIDDEN_HEADER_NAME_RE.test(name) && !value.includes('{{')))
   const refs = hop.consumed
     .filter(entry => entry.cap.bindingLocation !== 'signing_key')
     .map(entry => ({ entry, ref: handleRef(entry.cap) }))
-  const primary = refs.find(({ entry }) => entry.cap.bindingLocation !== undefined && AUTHORIZATION_HEADER_RE.test(entry.cap.bindingLocation!))
+  const isAuthLoc = (loc?: string): boolean => loc !== undefined && (AUTHORIZATION_HEADER_RE.test(loc) || loc.toLowerCase() === 'header:authorization')
+  const primary = refs.find(({ entry }) => isAuthLoc(entry.cap.bindingLocation))
     ?? refs.find(({ ref }) => !ref.startsWith('"'))
     ?? refs.find(({ entry }) => entry.cap.bindingLocation === undefined)
     ?? null
+  const mergedIds = new Map<string, string>(activeIds)
+  for (const [h, expr] of sealedExprByHandle) mergedIds.set(h, expr)
   let capabilityOpt: string | null = null
   if (primary !== null) {
     const location = primary.entry.cap.bindingLocation
     if (location === undefined) capabilityOpt = `capability: { handle: ${primary.ref} }`
-    else if (AUTHORIZATION_HEADER_RE.test(location)) capabilityOpt = `capability: { handle: ${primary.ref}, target: 'bearer' }`
+    else if (isAuthLoc(location)) capabilityOpt = `capability: { handle: ${primary.ref}, target: 'bearer' }`
     else if (JSON_PATH_RE.test(location)) capabilityOpt = `capability: { handle: ${primary.ref}, target: 'json', bodyField: ${JSON.stringify(JSON_PATH_RE.exec(location)![1]!)} }`
-    else { capabilityOpt = `capability: { handle: ${primary.ref}, target: 'header', headerName: ${JSON.stringify(location)} }`; delete headers[location] }
+    else if (location.startsWith('query:')) capabilityOpt = `capability: { handle: ${primary.ref}, target: 'url', queryParam: ${JSON.stringify(location.slice(6).trim())} }`
+    else if (location === 'path' || location === 'url') { mergedIds.set(primary.entry.cap.handle, primary.ref) }
+    else {
+      const hdrName = location.startsWith('header:') ? location.slice(7).trim() : location
+      capabilityOpt = `capability: { handle: ${primary.ref}, target: 'header', headerName: ${JSON.stringify(hdrName)} }`; delete headers[hdrName]
+    }
   }
-  if (Object.keys(headers).length > 0) opts.push(`headers: ${JSON.stringify(headers)}`)
+  if (Object.keys(headers).length > 0) opts.push(`headers: ${formatSnippetHeadersExpr(headers, sealedExprByHandle)}`)
   if (hop.request.body !== undefined) {
     if (typeof hop.request.body === 'string') opts.push(`textBody: ${JSON.stringify(hop.request.body)}`)
-    else opts.push(`json: ${substituteJsonExpr(hop.request.body, activeIds).expr}`)
+    else opts.push(`json: ${substituteJsonExpr(hop.request.body, mergedIds).expr}`)
   }
   if (capabilityOpt !== null) opts.push(capabilityOpt)
   if (hop.request.personaId !== undefined) opts.push(`as: ${JSON.stringify(hop.request.personaId)}`)
   opts.push(`role: 'probe'`)
-  const urlRes = substituteUrlExpr(hop.exchange.origin, hop.request.pathAndQuery, activeIds)
+  const urlRes = substituteUrlExpr(hop.exchange.origin, hop.request.pathAndQuery, mergedIds)
   const isRaceTerminal = isTerminal && (raceConcurrency >= 2 || hop.exchange.isRaceBurst === true)
   const lhs = assignOnly ? `${hop.hopId} =` : `const ${hop.hopId} =`
   if (isRaceTerminal) {
@@ -613,12 +662,42 @@ export function buildSnippet(params: {
   allExchanges?: readonly BrokerExchangeRecord[]
 }): string {
   const { capsByHandle, hops, hopIdByExchange, control, readbacks, title, raceConcurrency = 0, readbackResponseJson, allExchanges } = params
+  const consumedDownstream = new Map<string, number>()
+  for (let i = 0; i < hops.length; i += 1) {
+    for (const c of hops[i]!.consumed) consumedDownstream.set(c.cap.handle, Math.max(consumedDownstream.get(c.cap.handle) ?? -1, i))
+    for (const d of hops[i]!.derivations) for (const inp of d.inputHandles) consumedDownstream.set(inp, Math.max(consumedDownstream.get(inp) ?? -1, i))
+  }
+  const sealsByHop = new Map<string, Array<{ varName: string; handle: string; selector: string }>>()
+  const sealedExprByHandle = new Map<string, string>()
+  let sealSeq = 0
+  for (let i = 0; i < hops.length; i += 1) {
+    const hop = hops[i]!
+    const entries: Array<{ varName: string; handle: string; selector: string }> = []
+    for (const h of hop.mintedHandles) {
+      const cap = capsByHandle.get(h)
+      if (!cap || cap.derivation !== undefined || !cap.sourceSelector || (consumedDownstream.get(h) ?? -1) <= i) continue
+      if (!cap.sourceSelector.startsWith('$.') && !cap.sourceSelector.startsWith('header:')) continue
+      const varName = `cap_${++sealSeq}`
+      entries.push({ varName, handle: h, selector: cap.sourceSelector })
+      sealedExprByHandle.set(h, `${varName}.handle`)
+    }
+    if (entries.length > 0) sealsByHop.set(hop.hopId, entries)
+  }
   const handleRef = (cap: EmitCapInfo): string => {
     const minterHop = cap.minterExchangeId !== undefined ? hopIdByExchange.get(cap.minterExchangeId) : undefined
-    return cap.derivation !== undefined && minterHop !== undefined ? `${minterHop}_derived.${cap.derivation.kind === 'hash' ? 'handle' : 'derivedHandle'}` : JSON.stringify(cap.handle)
+    if (cap.derivation !== undefined && minterHop !== undefined) return `${minterHop}_derived.${cap.derivation.kind === 'hash' ? 'handle' : 'derivedHandle'}`
+    return sealedExprByHandle.get(cap.handle) ?? JSON.stringify(cap.handle)
   }
   const httpLine = (id: string, request: ReplayRequestDescriptor, role: string, activeIds: ReadonlyMap<string, string>, assignOnly = false, indent = ''): string => {
-    const opts = [`method: ${JSON.stringify(request.method)}`, ...(request.personaId !== undefined ? [`as: ${JSON.stringify(request.personaId)}`] : []), `role: ${JSON.stringify(role)}`]
+    const opts = [`method: ${JSON.stringify(request.method)}`]
+    const hdrs = Object.fromEntries(Object.entries(request.headers ?? {}).filter(([n]) => !FORBIDDEN_HEADER_NAME_RE.test(n)))
+    if (Object.keys(hdrs).length > 0) opts.push(`headers: ${JSON.stringify(hdrs)}`)
+    if (request.body !== undefined) {
+      if (typeof request.body === 'string') opts.push(`textBody: ${JSON.stringify(request.body)}`)
+      else opts.push(`json: ${substituteJsonExpr(request.body, activeIds).expr}`)
+    }
+    if (request.personaId !== undefined) opts.push(`as: ${JSON.stringify(request.personaId)}`)
+    opts.push(`role: ${JSON.stringify(role)}`)
     const url = substituteUrlExpr(request.origin, pathAndQueryOf(request.path, request.query), activeIds)
     return `${indent}${assignOnly ? `${id} =` : `const ${id} =`} await ctx.http(${url.expr}, { ${opts.join(', ')} })`
   }
@@ -628,7 +707,8 @@ export function buildSnippet(params: {
     hops, allExchanges: allExchanges ?? hops.map(h => h.exchange), capsByHandle, hopIdByExchange, assignedValues, startSeq: freshSeq,
   })
   const retryCb = collBindings[0]
-  const ctrlUsesRetryCb = Boolean(retryCb && pathAndQueryOf(control.request.path, control.request.query).includes(retryCb.origId))
+  const ctrlBodyStr = control.request.body !== undefined ? (typeof control.request.body === 'string' ? control.request.body : JSON.stringify(control.request.body)) : ''
+  const ctrlUsesRetryCb = Boolean(retryCb && (pathAndQueryOf(control.request.path, control.request.query).includes(retryCb.origId) || ctrlBodyStr.includes(retryCb.origId)))
 
   const lines: string[] = ['// Auto-compiled causal replay draft (defensive differential verification; sealed cap:* handles only).']
   if (collBindings.length > 0) lines.push(...formatSnippetCollectionHelpers())
@@ -658,13 +738,19 @@ export function buildSnippet(params: {
       lines.push(`let ${retryCb.varName} = ${retryCb.candsVarName}[0]`)
       if (ctrlUsesRetryCb) lines.push('let control')
       if (readbacks.preMutation !== undefined && !emittedPreRb) lines.push('let readback_pre')
-      for (let j = i; j < hops.length; j += 1) lines.push(`let ${hops[j]!.hopId}`)
+      for (let j = i; j < hops.length; j += 1) {
+        lines.push(`let ${hops[j]!.hopId}`)
+        for (const s of sealsByHop.get(hops[j]!.hopId) ?? []) lines.push(`let ${s.varName}`)
+      }
       lines.push(`for (let _ci = 0; _ci < ${retryCb.candsVarName}.length; _ci++) {`, `  ${retryCb.varName} = ${retryCb.candsVarName}[_ci]`)
       if (ctrlUsesRetryCb) lines.push(httpLine('control', control.request, 'control', activeIds, true, '  '))
       for (let j = i; j < hops.length; j += 1) {
         const rh = hops[j]!, rIsTerm = j === hops.length - 1
         if (rIsTerm && readbacks.preMutation !== undefined && !emittedPreRb) { lines.push(httpLine('readback_pre', readbacks.preMutation.request, 'readback', activeIds, true, '  ')); emittedPreRb = true }
-        lines.push(formatSnippetHopStmt({ hop: rh, isTerminal: rIsTerm, activeIds, raceConcurrency, handleRef, assignOnly: true, indent: '  ' }))
+        lines.push(formatSnippetHopStmt({ hop: rh, isTerminal: rIsTerm, activeIds, sealedExprByHandle, raceConcurrency, handleRef, assignOnly: true, indent: '  ' }))
+        for (const s of sealsByHop.get(rh.hopId) ?? []) {
+          const sl = formatSealCapLine(s.varName, rh.hopId, s.selector, true, '  '); if (sl) lines.push(sl)
+        }
         if (PREREQ_MUTATING.has(rh.exchange.method)) {
           const isRaceT = rIsTerm && (raceConcurrency >= 2 || rh.exchange.isRaceBurst === true)
           lines.push(isRaceT ? `  if ((${rh.hopId}.results ?? []).every(r => r.status === 409) && _ci + 1 < ${retryCb.candsVarName}.length) continue` : `  if (${rh.hopId}.status === 409 && _ci + 1 < ${retryCb.candsVarName}.length) continue`)
@@ -685,7 +771,10 @@ export function buildSnippet(params: {
       }
       continue
     }
-    lines.push(formatSnippetHopStmt({ hop, isTerminal, activeIds, raceConcurrency, handleRef, assignOnly: false, indent: '' }))
+    lines.push(formatSnippetHopStmt({ hop, isTerminal, activeIds, sealedExprByHandle, raceConcurrency, handleRef, assignOnly: false, indent: '' }))
+    for (const s of sealsByHop.get(hop.hopId) ?? []) {
+      const sl = formatSealCapLine(s.varName, hop.hopId, s.selector, false, ''); if (sl) lines.push(sl)
+    }
     for (const f of freshIdsByHop.get(hop.hopId) ?? []) {
       const acc = `${hop.hopId}.${f.jsPath}`
       lines.push(`const ${f.varName} = (typeof ${acc} === 'string' && ${acc}.length >= 4 ? ${acc} : ${JSON.stringify(f.value)})`)

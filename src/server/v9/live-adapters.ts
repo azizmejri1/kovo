@@ -58,8 +58,191 @@ export interface V9LiveSeamHost {
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const MUTATION_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const READ_ONLY_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS'])
 const PERSONA_OWNED_HEADERS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie'])
+const STRIPPED_STATE_HDRS: ReadonlySet<string> = new Set(['authorization', 'proxy-authorization', 'cookie', 'host', 'content-length', 'connection'])
+const STRUCTURED_LEAF_RE = /[\d_\-.@:/]/
+const UPPER_RE = /[A-Z]/
+const LOWER_RE = /[a-z]/
+const ENTITY_ID_SEG_RE = /^(?:\d+|[0-9a-f]{8,}|[a-z]{2,12}[_-][A-Za-z0-9_-]{2,}|[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)$/i
+const VERSION_SEG_RE = /^v\d+$/i
+const PRUNED_EX_RE = /pruned\s+[^\n"]*\bexchange\s+"([^"]+)"/
+const CACHE_ST_EDGE_RE = /ch\.stateTransition\(\{\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",\s*entityId:\s*"cache:/g
+const ST_EDGE_TO_RE = /ch\.stateTransition\(\{\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",[^}]*ablationExchange:\s*ctrl\s*\}\)/g
+const DIGEST_EDGE_RE = /ch\.edge\(\{\s*kind:\s*"value_binding",\s*fromHopId:\s*"step_(\d+)",\s*toHopId:\s*"step_(\d+)",\s*valueDigest:\s*await _sha256\(v_\d+\)\s*\}\)/g
+const STEP_LINE_RE = /step_(\d+)\s*=\s*await\s+(?:ch\.step|ctx\.http_send)\([^\n]+/g
+const CTRL_LINE_RE = /ctrl\s*=\s*await\s+ch\.control\([^\n]+/
+const AS_FIELD_RE = /\bas:\s*"([^"]+)"/
 const SDK_DIR = resolve(fileURLToPath(new URL('../../../worker/kovo_verify', import.meta.url)))
+
+const isNamedPersona = (p?: string): p is string => Boolean(p && p.trim() && !/^(?:anon|anonymous)$/i.test(p.trim()))
+const isKernelBindingLeaf = (raw: string): boolean => {
+  const t = raw.trim()
+  return t.length >= 16 || STRUCTURED_LEAF_RE.test(t) || (UPPER_RE.test(t) && LOWER_RE.test(t))
+}
+
+function readJsonDotPath(root: unknown, dotPath: string): unknown {
+  let cur: unknown = root
+  for (const part of dotPath.replace(/^\$\.?/, '').split('.')) {
+    if (!part || !cur || typeof cur !== 'object') return undefined
+    const bracket = part.indexOf('[')
+    if (bracket >= 0) {
+      const key = part.slice(0, bracket), idx = Number(part.slice(bracket + 1, part.indexOf(']')))
+      const arr = key ? (cur as Record<string, unknown>)[key] : cur
+      cur = Array.isArray(arr) && Number.isInteger(idx) ? arr[idx] : undefined
+    } else cur = (cur as Record<string, unknown>)[part]
+  }
+  return cur
+}
+
+function extractPathLiteralEntity(pathAndQuery: string): string | undefined {
+  const segs = (pathAndQuery.split('?')[0] ?? '/').split('/').filter(Boolean)
+  for (const seg of segs) {
+    if (seg.length >= 3 && !VERSION_SEG_RE.test(seg) && ENTITY_ID_SEG_RE.test(seg)) return seg
+  }
+  return undefined
+}
+
+function buildSameActorStateTransitionScript(params: {
+  mutEx: RecordedRequestExchange; termEx: RecordedRequestExchange; ctrlEx?: RecordedRequestExchange
+  vulnClass: string; persona: string; runOrigin: string; title: string
+}): string {
+  const { mutEx, termEx, ctrlEx, vulnClass, persona, runOrigin, title } = params
+  const cleanHdrs = (h?: Readonly<Record<string, string>>): Record<string, string> =>
+    Object.fromEntries(Object.entries(h ?? {}).filter(([k]) => !STRIPPED_STATE_HDRS.has(k.toLowerCase())))
+  const tgt = (ex: RecordedRequestExchange): string => {
+    const pq = ex.pathAndQuery?.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery ?? ''}`
+    return ex.origin.toLowerCase() === runOrigin.toLowerCase() ? JSON.stringify(pq) : `{ origin: ${JSON.stringify(ex.origin)}, path: ${JSON.stringify(pq)} }`
+  }
+  const bodyOf = (ex: RecordedRequestExchange): string | undefined => ex.requestBody ?? (ex.requestJson !== undefined ? JSON.stringify(ex.requestJson) : undefined)
+  const optsOf = (ex: RecordedRequestExchange, extra: string[]): string => {
+    const hdrs = cleanHdrs(ex.requestHeaders), body = bodyOf(ex)
+    return `{ ${[
+      `method: ${JSON.stringify(ex.method.toUpperCase())}`, `as: ${JSON.stringify(persona)}`,
+      ...(Object.keys(hdrs).length ? [`headers: ${JSON.stringify(hdrs)}`] : []),
+      ...(body !== undefined ? [`body: ${JSON.stringify(body)}`] : []),
+      ...extra,
+    ].join(', ')} }`
+  }
+  const ctrlSrc = ctrlEx ?? termEx
+  const entityId = extractPathLiteralEntity(mutEx.pathAndQuery) ?? extractPathLiteralEntity(termEx.pathAndQuery) ?? persona
+  const impact = `Verified ${vulnClass} state transition (${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]} -> ${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}).`
+  return [
+    'export default async function (ctx) {',
+    `  const ch = ctx.chain(${JSON.stringify(`v9-st-${vulnClass}`)}, ${JSON.stringify(vulnClass)})`,
+    `  const ctrl = await ch.control(${tgt(ctrlSrc)}, ${optsOf(ctrlSrc, ['session: "ctrl_clean"'])})`,
+    `  const step_1 = await ch.step(${tgt(mutEx)}, ${optsOf(mutEx, ['hopId: "step_1"', `entityId: ${JSON.stringify(entityId)}`, `claimedDelta: ${JSON.stringify(`${mutEx.method.toUpperCase()} ${mutEx.pathAndQuery.split('?')[0]}`)}`])})`,
+    `  const step_2 = await ch.step(${tgt(termEx)}, ${optsOf(termEx, ['hopId: "step_2"', `claimedDelta: ${JSON.stringify(`${termEx.method.toUpperCase()} ${termEx.pathAndQuery.split('?')[0]}`)}`])})`,
+    `  ch.stateTransition({ fromHopId: "step_1", toHopId: "step_2", entityId: ${JSON.stringify(entityId)}, ablationExchange: ctrl })`,
+    `  const proof = await ch.prove({ terminalHopId: "step_2", terminalExchange: step_2, control: ctrl, claimedImpact: ${JSON.stringify(impact)} })`,
+    `  return ctx.result({ title: ${JSON.stringify(title.slice(0, 300))}, severity: "high", description: proof.reason || ${JSON.stringify(impact)} })`,
+    '}',
+  ].join('\n')
+}
+
+export function compileV9TraceScript(params: {
+  draft: CompiledReplayDraft
+  matched: { exchangeIds: string[]; terminalExchangeId?: string; controlExchangeId?: string; readbackExchangeId?: string }
+  vulnClass: string
+  compileExchanges: RecordedRequestExchange[]
+  readbackExchangeId?: string
+  allowedPersonas: string[]
+  personaMetadata: readonly PersonaMetadataInput[]
+}): { script?: string; reason?: string } {
+  const { draft, matched, vulnClass, compileExchanges, readbackExchangeId, allowedPersonas, personaMetadata } = params
+  const byId = new Map(compileExchanges.map(ex => [ex.exchangeId, ex] as const))
+  const termHop = draft.hops[draft.hops.length - 1]
+  const termUsesCap = (termHop?.consumedCapabilities.length ?? 0) > 0
+  let effAttacker = (!termUsesCap && isNamedPersona(termHop?.personaId))
+    ? termHop.personaId
+    : ([...draft.hops].reverse().find(h => isNamedPersona(h.personaId))?.personaId
+      ?? (isNamedPersona(draft.control.request.personaId) ? draft.control.request.personaId : undefined))
+  let curIds = [...matched.exchangeIds], ctrlExId = matched.controlExchangeId, resetCtrl = false
+  const terminalId = matched.terminalExchangeId ?? curIds[curIds.length - 1]
+  const title = `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`
+  const reproNotes = `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`
+
+  for (let iter = 0; iter < Math.min(8, matched.exchangeIds.length + 2); iter += 1) {
+    const compiled = compileTraceToKovoVerifyScript({
+      submission: {
+        title, reproNotes, vulnClass,
+        ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : vulnClass === 'temporal_revocation' ? { oracleFamily: 'temporal_revocation' } : {}),
+        exchangeIds: curIds, ...(effAttacker ? { attackerPersona: effAttacker } : {}),
+        ...(terminalId ? { terminalExchangeId: terminalId } : {}), ...(ctrlExId ? { controlExchangeId: ctrlExId } : {}),
+        ...(readbackExchangeId ? { readbackExchangeId } : {}),
+      },
+      exchanges: compileExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
+    })
+    if (!compiled.ok || !compiled.script) return { reason: `compile: ${compiled.uncompilableReasons.join('; ') || 'failed'}` }
+    const script = compiled.script
+    const prunedIds = new Set<string>()
+    for (const w of compiled.warnings) { const m = PRUNED_EX_RE.exec(w); if (m?.[1]) prunedIds.add(m[1]) }
+    const surviving = curIds.filter(id => !prunedIds.has(id) && id !== ctrlExId && id !== readbackExchangeId).map(id => byId.get(id)).filter((e): e is RecordedRequestExchange => Boolean(e))
+    const stepMeta = new Map<number, { persona?: string; hasCap: boolean }>()
+    for (const m of script.matchAll(STEP_LINE_RE)) {
+      const idx = Number(m[1]), line = m[0]
+      stepMeta.set(idx, { persona: AS_FIELD_RE.exec(line)?.[1], hasCap: line.includes('capability:') })
+    }
+
+    // 1) Reject unverifiable synthetic `cache:*` state transitions (actor discontinuity or read-only GET -> GET).
+    let dropId: string | undefined
+    for (const m of script.matchAll(CACHE_ST_EDGE_RE)) {
+      const a = Number(m[1]), b = Number(m[2]), exA = surviving[a - 1], exB = surviving[b - 1]
+      if (!exA || !exB || exA.exchangeId === terminalId) continue
+      const pA = (stepMeta.get(a)?.persona ?? exA.persona ?? '').trim().toLowerCase()
+      const pB = (stepMeta.get(b)?.persona ?? exB.persona ?? '').trim().toLowerCase()
+      const bothRead = READ_ONLY_METHODS.has(exA.method.toUpperCase()) && READ_ONLY_METHODS.has(exB.method.toUpperCase())
+      if (pA !== pB || bothRead) { dropId = exA.exchangeId; break }
+    }
+    // 2) Reject non-binding-leaf plain-slug `valueDigest: await _sha256(v_N)` edges (fails kernel isBindingLeafToken).
+    if (!dropId) {
+      for (const m of script.matchAll(DIGEST_EDGE_RE)) {
+        const a = Number(m[1]), b = Number(m[2]), exA = surviving[a - 1]
+        if (!exA || exA.exchangeId === terminalId) continue
+        const binding = compiled.inferredBindings.find(ib => ib.fromStep === a && ib.toStep === b && ib.kind === 'var')
+        if (!binding) continue
+        const srcJson = exA.responseJson ?? tryJson(exA.responseBody)
+        const val = readJsonDotPath(srcJson, binding.selector)
+        if (typeof val === 'string' && !isKernelBindingLeaf(val)) { dropId = exA.exchangeId; break }
+      }
+    }
+    if (dropId && curIds.length > 1) { curIds = curIds.filter(id => id !== dropId); continue }
+
+    // 3) Enforce same-actor ablation control parity on state_transition_binding edges.
+    if (!resetCtrl && script.includes('ch.stateTransition(')) {
+      const ctrlPersona = (AS_FIELD_RE.exec(CTRL_LINE_RE.exec(script)?.[0] ?? '')?.[1] ?? '').trim().toLowerCase()
+      let targetPersona: string | undefined
+      for (const m of script.matchAll(ST_EDGE_TO_RE)) {
+        const b = Number(m[2]), metaB = stepMeta.get(b)
+        const pB = metaB?.persona?.trim()
+        if (pB && !metaB?.hasCap && isNamedPersona(pB) && pB.toLowerCase() !== ctrlPersona) { targetPersona = pB; break }
+      }
+      if (targetPersona) { resetCtrl = true; ctrlExId = undefined; effAttacker = targetPersona; continue }
+    }
+
+    // 4) Preserve same-actor mutating prerequisite pruned when no shared path ID exists (e.g. role PATCH -> protected GET).
+    if (!script.includes('ch.stateTransition(') && prunedIds.size > 0 && terminalId) {
+      const termEx = byId.get(terminalId)
+      const termP = termEx?.persona?.trim()
+      if (termEx && isNamedPersona(termP) && !termUsesCap) {
+        const mutEx = curIds
+          .filter(id => prunedIds.has(id) && id !== terminalId)
+          .map(id => byId.get(id))
+          .find((ex): ex is RecordedRequestExchange => Boolean(
+            ex && MUTATION_METHODS.has(ex.method.toUpperCase()) && ex.status >= 200 && ex.status < 300
+            && ex.persona?.trim().toLowerCase() === termP.toLowerCase() && ex.timestampMs <= termEx.timestampMs,
+          ))
+        if (mutEx) {
+          const ctrlEx = ctrlExId ? byId.get(ctrlExId) : undefined
+          const safeCtrl = ctrlEx && ctrlEx.persona?.trim().toLowerCase() === termP.toLowerCase() ? ctrlEx : undefined
+          return { script: buildSameActorStateTransitionScript({ mutEx, termEx, ...(safeCtrl ? { ctrlEx: safeCtrl } : {}), vulnClass, persona: termP, runOrigin: draft.terminal.origin, title }) }
+        }
+      }
+    }
+    return { script }
+  }
+  return { reason: 'compile: exceeded sanitization iterations' }
+}
 
 const normalizeMethod = (raw?: string): HttpMethod => { const u = (raw ?? 'GET').trim().toUpperCase(); return (VALID_METHODS.has(u) ? u : 'GET') as HttpMethod }
 
@@ -431,7 +614,8 @@ function createV9KernelVerifier(
 
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
       const derivedScript = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas })
-      const attackerPersona = draft.hops.find(h => h.personaId)?.personaId
+      const termHopP = draft.hops[draft.hops.length - 1]?.personaId
+      const attackerPersona = isNamedPersona(termHopP) ? termHopP : [...draft.hops].reverse().find(h => isNamedPersona(h.personaId))?.personaId
       let compileExchanges = recordedExchanges, readbackExchangeId = matched.readbackExchangeId
       if (!derivedScript && vulnClass === 'economic_conservation' && !readbackExchangeId) {
         const rbReq = draft.terminal.readbacks.postMutation?.request ?? draft.terminal.readbacks.preMutation?.request
@@ -445,19 +629,13 @@ function createV9KernelVerifier(
           }
         }
       }
-      const compiled = derivedScript ? null : compileTraceToKovoVerifyScript({
-        submission: {
-          title: `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`,
-          reproNotes: `Verified ${vulnClass} differential boundary on ${draft.terminal.origin} ${draft.terminal.method} ${draft.terminal.path} across ${draft.hops.length} causal hop(s).`,
-          vulnClass, ...(vulnClass === 'economic_conservation' ? { oracleFamily: 'economic_conservation' } : vulnClass === 'temporal_revocation' ? { oracleFamily: 'temporal_revocation' } : {}),
-          exchangeIds: matched.exchangeIds, ...(attackerPersona ? { attackerPersona } : {}),
-          ...(matched.terminalExchangeId ? { terminalExchangeId: matched.terminalExchangeId } : {}), ...(matched.controlExchangeId ? { controlExchangeId: matched.controlExchangeId } : {}),
-          ...(readbackExchangeId ? { readbackExchangeId } : {}),
-        },
-        exchanges: compileExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
+      const compiled = derivedScript ? null : compileV9TraceScript({
+        draft, matched, vulnClass, compileExchanges,
+        ...(readbackExchangeId ? { readbackExchangeId } : {}),
+        allowedPersonas, personaMetadata,
       })
-      const script = derivedScript ?? (compiled?.ok ? compiled.script : undefined)
-      if (!script) scriptReason = `compile: ${compiled?.uncompilableReasons.join('; ') || 'failed'}`
+      const script = derivedScript ?? compiled?.script
+      if (!script) scriptReason = compiled?.reason ?? 'compile: failed'
       else {
         try {
           const custody = getOrCreatePrincipalCustodyStore(run.id, { persistDir: host.storage.directory })

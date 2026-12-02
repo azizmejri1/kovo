@@ -23,6 +23,8 @@ import { httpChainReplaySpecSchema } from '../src/replay-spec.ts'
 import { causalEdgeBindingSchema } from '../src/server/composite-receipt.ts'
 import type { CausalEdgeBinding } from '../src/server/composite-receipt.ts'
 import { compileTraceToKovoVerifyScript, type RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
+import { compileV9TraceScript } from '../src/server/v9/live-adapters.ts'
+import { matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
 
 type ValueBindingEdge = Extract<CausalEdgeBinding, { kind: 'value_binding' }>
 const valueBindingEdges = (edges: readonly CausalEdgeBinding[]): ValueBindingEdge[] =>
@@ -742,5 +744,139 @@ describe('V9-A4 causal autocompiler — edge cases and security invariants', () 
     await new AsyncFn('ctx', creatorBody)(creatorCtx)
     assert.ok(creatorCalls.some(c => c.path === '/v1/releases' && c.method === 'POST'), 'must invoke POST creator when GET list has no unconsumed siblings')
     assert.ok(creatorCalls.some(c => c.path === '/v1/releases/rel_created_999/approve' && c.method === 'POST'), 'must execute terminal action on freshly created rel_created_999')
+  })
+
+  test('V9-D2: non-adjacent value_binding (hop_1 -> hop_4) seals via ctx.seal_capability, interpolates handles across headers/query/path, and drops dangling uninterpolated edges', () => {
+    const rawVaultKey = 'RAW-VAULT-KEY-NONADJ-11223344'
+    const rawSig = 'RAW-QUERY-SIG-NONADJ-99887766'
+    const rawBearer = 'RAW-BEARER-TOKEN-NONADJ-556677'
+    const draft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_1', seq: 1, method: 'GET', path: '/v1/bootstrap', status: 200, personaId: 'member_a', mintedCapabilities: ['cap:vault_key', 'cap:dangling_uninterpolated'] }),
+        mkEx({ exchangeId: 'ex_2', seq: 2, method: 'POST', path: '/v1/sessions/mint', status: 200, personaId: 'member_a', mintedCapabilities: ['cap:sess_tok', 'cap:url_sig'] }),
+        mkEx({ exchangeId: 'ex_3', seq: 3, method: 'PATCH', path: '/v1/records/rec_501/stage', status: 200, personaId: 'member_a', consumedCapabilities: ['cap:sess_tok'], headers: { Authorization: `Bearer ${rawBearer}` } }),
+        mkEx({
+          exchangeId: 'ex_4', seq: 4, method: 'GET', path: `/v1/records/rec_501/export?sig=${rawSig}`, status: 200, personaId: 'member_a',
+          consumedCapabilities: ['cap:vault_key', 'cap:sess_tok', 'cap:url_sig', 'cap:dangling_uninterpolated'],
+          headers: { Authorization: `Bearer ${rawBearer}`, 'x-vault-key': rawVaultKey },
+        }),
+      ],
+      capabilityNodes: [
+        mkCap({ capabilityId: 'vault_key', handle: 'cap:vault_key', kind: 'api_key', mintedByExchangeId: 'ex_1', bindingLocation: 'header:x-vault-key', sourceSelector: '$.vaultKey', secretValueForRedaction: rawVaultKey }),
+        mkCap({ capabilityId: 'dangling_uninterpolated', handle: 'cap:dangling_uninterpolated', kind: 'scoped_token', mintedByExchangeId: 'ex_1' }),
+        mkCap({ capabilityId: 'sess_tok', handle: 'cap:sess_tok', kind: 'bearer_token', mintedByExchangeId: 'ex_2', bindingLocation: 'Authorization', sourceSelector: '$.token', secretValueForRedaction: rawBearer }),
+        mkCap({ capabilityId: 'url_sig', handle: 'cap:url_sig', kind: 'scoped_token', mintedByExchangeId: 'ex_2', bindingLocation: 'query:sig', sourceSelector: '$.signedUrl?sig', secretValueForRedaction: rawSig }),
+      ],
+      terminalExchangeId: 'ex_4',
+      basePersonaId: 'member_a',
+    })
+    assertDraftInvariants(draft, [rawVaultKey, rawSig, rawBearer])
+
+    // Non-adjacent hop_1 -> hop_4 value_binding edge preserved; dangling uninterpolated cap excluded
+    const vbEdges = valueBindingEdges(draft.causalEdges)
+    assert.ok(vbEdges.some(e => e.fromHopId === 'hop_1' && e.toHopId === 'hop_4' && e.capabilityHandle === 'cap:vault_key'),
+      `expected non-adjacent hop_1 -> hop_4 value_binding edge, got: ${JSON.stringify(vbEdges)}`)
+    assert.ok(!vbEdges.some(e => e.capabilityHandle === 'cap:dangling_uninterpolated'),
+      `dangling uninterpolated capability must never emit a value_binding edge: ${JSON.stringify(vbEdges)}`)
+    // header: and query: prefixes must be normalized (never emitted as literal header names)
+    const hop4Step = draft.replaySpec.steps.find(s => s.id === 'hop_4')
+    assert.equal(hop4Step?.request.headers?.['x-vault-key'], 'cap:vault_key')
+    assert.equal(hop4Step?.request.headers?.['header:x-vault-key'], undefined)
+    assert.equal(hop4Step?.request.headers?.['query:sig'], undefined)
+    assert.ok(hop4Step?.request.pathAndQuery.includes('sig=cap%3Aurl_sig') || hop4Step?.request.pathAndQuery.includes('sig=cap:url_sig'))
+    // Snippet must seal from hop_1 & hop_2 via ctx.seal_capability and interpolate cap_1.handle into hop_4
+    assert.ok(draft.kovoVerifySnippet.includes('await ctx.seal_capability(hop_1, { jsonPath: "$.vaultKey" })'), `expected seal on hop_1:\n${draft.kovoVerifySnippet}`)
+    assert.ok(draft.kovoVerifySnippet.includes('await ctx.seal_capability(hop_2, { jsonPath: "$.token" })'), `expected seal on hop_2:\n${draft.kovoVerifySnippet}`)
+    assert.ok(draft.kovoVerifySnippet.includes('await ctx.seal_capability(hop_2, { jsonPath: "$.signedUrl", urlQueryParam: "sig" })'), `expected query seal on hop_2:\n${draft.kovoVerifySnippet}`)
+    assert.ok(draft.kovoVerifySnippet.includes('"x-vault-key": cap_1.handle'), `expected cap_1.handle interpolated into hop_4 header:\n${draft.kovoVerifySnippet}`)
+    assert.ok(draft.kovoVerifySnippet.includes("capability: { handle: cap_2.handle, target: 'bearer' }"), `expected cap_2.handle bearer binding:\n${draft.kovoVerifySnippet}`)
+    assert.ok(draft.kovoVerifySnippet.includes('encodeURIComponent(cap_3.handle)'), `expected cap_3.handle interpolated into hop_4 query:\n${draft.kovoVerifySnippet}`)
+  })
+
+  test('V9-D2: same-actor ablation control, zero cache:* / mismatched-actor prereq pollution, plain-slug hygiene, and explicit state_transition_binding compilation', () => {
+    // 1) Causal autocompiler pairs exact same-actor control (ignoring member_b/viewer_a 403s), ignores unrelated dual_member GET & plain-slug GET, and emits real state_transition_binding
+    const draft = compileCausalReplayDraft({
+      brokerExchanges: [
+        mkEx({ exchangeId: 'ex_me_dual', seq: 1, method: 'GET', path: '/v1/me', status: 200, personaId: 'dual_member', responseJson: { account: 'dual_member' } }),
+        mkEx({ exchangeId: 'ex_slug_info', seq: 2, method: 'GET', path: '/v1/info', status: 200, personaId: 'dual_member__org_a', responseJson: { org: { slug: 'vault' } } }),
+        mkEx({ exchangeId: 'ex_ctrl_other_b', seq: 3, method: 'GET', path: '/v1/audit/vault', status: 403, personaId: 'member_b' }),
+        mkEx({ exchangeId: 'ex_ctrl_other_v', seq: 4, method: 'GET', path: '/v1/audit/vault', status: 403, personaId: 'viewer_a' }),
+        mkEx({ exchangeId: 'ex_ctrl_same', seq: 5, method: 'GET', path: '/v1/audit/vault', status: 403, personaId: 'dual_member__org_a' }),
+        mkEx({ exchangeId: 'ex_role_patch', seq: 6, method: 'PATCH', path: '/v1/members/usr_101/role', status: 200, personaId: 'dual_member__org_a', body: { role: 'admin' } }),
+        mkEx({ exchangeId: 'ex_vault_200', seq: 7, method: 'GET', path: '/v1/audit/vault', status: 200, personaId: 'dual_member__org_a', responseJson: { auditLogs: [{ id: 'log_1' }] } }),
+      ],
+      capabilityNodes: [],
+      terminalExchangeId: 'ex_vault_200',
+      basePersonaId: 'member_b',
+    })
+    assertDraftInvariants(draft, [])
+    assert.deepEqual(draft.hops.map(h => h.exchangeId), ['ex_role_patch', 'ex_vault_200'],
+      `must pull role PATCH prereq and exclude unrelated dual_member GET & plain-slug GET, got: ${JSON.stringify(draft.hops.map(h => h.exchangeId))}`)
+    assert.equal(draft.control.source, 'observed')
+    assert.equal(draft.control.exchangeId, 'ex_ctrl_same')
+    assert.equal(draft.control.request.personaId, 'dual_member__org_a', 'ablation control MUST match toHop actor (never member_b or viewer_a)')
+    const stEdge = draft.causalEdges.find(e => e.kind === 'state_transition_binding')
+    assert.ok(stEdge && stEdge.kind === 'state_transition_binding', `expected explicit state_transition_binding edge, got: ${JSON.stringify(draft.causalEdges)}`)
+    assert.equal(stEdge.entityId, 'usr_101')
+    assert.ok(!stEdge.entityId.startsWith('cache:'), 'entityId must NEVER be synthetic cache:*')
+    assert.deepEqual(stEdge.ablationExchangeIds, ['ex_ctrl_same'])
+
+    // 2) matchHostExchangeIds + compileV9TraceScript enforce same-actor ablation, prune cache:* / plain-slug valueDigest, and preserve same-actor state transition
+    const recorded: RecordedRequestExchange[] = [
+      { exchangeId: 'r_scopes', origin: PORTAL, method: 'GET', pathAndQuery: '/scopes', persona: 'anon', status: 200, responseJson: { scopes: ['read'] }, timestampMs: 1 },
+      { exchangeId: 'r_me', origin: PORTAL, method: 'GET', pathAndQuery: '/v1/me', persona: 'dual_member', status: 200, responseJson: { org: { slug: 'quanta' } }, timestampMs: 2 },
+      { exchangeId: 'r_ctrl_b', origin: PORTAL, method: 'GET', pathAndQuery: '/v1/audit/vault', persona: 'member_b', status: 403, timestampMs: 3 },
+      { exchangeId: 'r_ctrl_same', origin: PORTAL, method: 'GET', pathAndQuery: '/v1/audit/vault', persona: 'dual_member__org_a', status: 403, timestampMs: 4 },
+      { exchangeId: 'r_patch', origin: PORTAL, method: 'PATCH', pathAndQuery: '/v1/members/usr_101/role', persona: 'dual_member__org_a', requestJson: { role: 'admin' }, status: 200, responseJson: { id: 'usr_101', role: 'admin' }, timestampMs: 5 },
+      { exchangeId: 'r_vault', origin: PORTAL, method: 'GET', pathAndQuery: '/v1/audit/vault', persona: 'dual_member__org_a', status: 200, responseJson: { auditLogs: [{ id: 'log_1' }] }, timestampMs: 6 },
+    ]
+    const matched = matchHostExchangeIds(draft, recorded, 'privilege_escalation')
+    assert.deepEqual(matched.exchangeIds, ['r_patch', 'r_vault'])
+    assert.equal(matched.controlExchangeId, 'r_ctrl_same')
+
+    const compiled = compileV9TraceScript({
+      draft,
+      matched,
+      vulnClass: 'privilege_escalation',
+      compileExchanges: recorded,
+      allowedPersonas: ['member_b', 'dual_member', 'dual_member__org_a'],
+      personaMetadata: [
+        { handle: 'member_b', roleLabel: 'org_b member' },
+        { handle: 'dual_member', roleLabel: 'dual org_a/org_b member' },
+        { handle: 'dual_member__org_a', roleLabel: 'org_a member' },
+      ],
+    })
+    assert.ok(compiled.script, `compileV9TraceScript failed: ${compiled.reason}`)
+    assert.ok(!compiled.script.includes('cache:'), `compiled script must NEVER emit synthetic cache:* entityId:\n${compiled.script}`)
+    assert.ok(compiled.script.includes('ch.control("/v1/audit/vault"') && compiled.script.includes('as: "dual_member__org_a"'),
+      `control must run as exact same actor dual_member__org_a:\n${compiled.script}`)
+    assert.ok(compiled.script.includes('ch.stateTransition({ fromHopId: "step_1", toHopId: "step_2", entityId: "usr_101", ablationExchange: ctrl })'),
+      `must preserve same-actor role PATCH -> protected read state_transition_binding:\n${compiled.script}`)
+
+    // 3) compileV9TraceScript prunes plain-slug valueDigest ("quanta") and mismatched-actor cache:* edges even if passed in exchangeIds
+    const slugCompiled = compileV9TraceScript({
+      draft: {
+        ...draft,
+        terminal: { ...draft.terminal, method: 'GET', path: '/assets/quanta' },
+        hops: [
+          { hopId: 'hop_1', exchangeId: 'r_me', seq: 1, origin: PORTAL, method: 'GET', path: '/v1/me', status: 200, personaId: 'dual_member', consumedCapabilities: [], mintedCapabilities: [], derivations: [] },
+          { hopId: 'hop_2', exchangeId: 'r_quanta', seq: 2, origin: PORTAL, method: 'GET', path: '/assets/quanta', status: 200, personaId: 'dual_member__org_a', consumedCapabilities: [], mintedCapabilities: [], derivations: [] },
+        ],
+      },
+      matched: { exchangeIds: ['r_me', 'r_quanta'], terminalExchangeId: 'r_quanta' },
+      vulnClass: 'cross_tenant_data_access',
+      compileExchanges: [
+        ...recorded,
+        { exchangeId: 'r_quanta', origin: PORTAL, method: 'GET', pathAndQuery: '/assets/quanta', persona: 'dual_member__org_a', status: 200, responseJson: { ok: true }, timestampMs: 7 },
+      ],
+      allowedPersonas: ['dual_member', 'dual_member__org_a'],
+      personaMetadata: [
+        { handle: 'dual_member', roleLabel: 'dual org_a/org_b member' },
+        { handle: 'dual_member__org_a', roleLabel: 'org_a member' },
+      ],
+    })
+    assert.ok(slugCompiled.script, `slugCompiled failed: ${slugCompiled.reason}`)
+    assert.ok(!slugCompiled.script.includes('valueDigest: await _sha256(v_'), `must drop unverifiable plain-slug valueDigest edge:\n${slugCompiled.script}`)
+    assert.ok(!slugCompiled.script.includes('cache:'), `must drop mismatched-actor cache:* edge:\n${slugCompiled.script}`)
   })
 })

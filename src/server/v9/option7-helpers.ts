@@ -553,10 +553,10 @@ export interface DerivedScriptDraftView {
       readonly postMutation?: { readonly source?: string; readonly request: { readonly origin: string; readonly method: string; readonly path: string } }
     }
   }
-  readonly control?: { readonly source: 'observed' | 'synthesized'; readonly observedStatus?: number; readonly request: { readonly origin: string; readonly method: string; readonly path: string } }
+  readonly control?: { readonly source: 'observed' | 'synthesized'; readonly observedStatus?: number; readonly request: { readonly origin: string; readonly method: string; readonly path: string; readonly personaId?: string } }
   readonly hops: ReadonlyArray<{
     readonly hopId: string; readonly origin: string; readonly method: string; readonly path: string; readonly status: number
-    readonly personaId?: string
+    readonly personaId?: string; readonly consumedCapabilities?: readonly string[]
     readonly derivations: ReadonlyArray<{ readonly kind: 'hmac' | 'hash'; readonly alg?: string; readonly inputHandles: readonly string[]; readonly outputHandle: string; readonly bindingLocation?: string }>
   }>
   readonly causalEdges: ReadonlyArray<{ readonly kind: string; readonly fromHopId: string; readonly toHopId: string; readonly sourceCapabilityId?: string; readonly alg?: string }>
@@ -649,9 +649,22 @@ export function matchHostExchangeIds(
     const revEx = [...prior].reverse().find(c => isRevocationExchange(c) && sameAccountOrAnon(c.persona, termEx.persona)) ?? [...prior].reverse().find(c => isRevocationExchange(c))
     if (revEx) { revocationExchangeId = revEx.exchangeId; if (!matchedHops.includes(revocationExchangeId)) matchedHops.unshift(revocationExchangeId) }
   }
+  const termHop = draft.hops[draft.hops.length - 1]
+  const termUsesCap = (termHop?.consumedCapabilities?.length ?? 0) > 0 || draft.terminal.path.includes('cap:')
+  const termPersona = (termEx?.persona ?? termHop?.personaId ?? '').trim().toLowerCase()
+  const requireExactCtrlPersona = !termUsesCap && !isAnonId(termPersona)
+  const pickCtrl = (origin: string, method: string, path: string, status?: number): string | undefined => {
+    if (!requireExactCtrlPersona) return pick(origin, method, path, status, recorded.length - 1, draft.control?.request.personaId ?? (isAnonId(termPersona) ? undefined : termPersona))
+    const o = origin.toLowerCase(), m = method.toUpperCase(), p = path.split('?')[0] ?? '/'
+    for (let i = recorded.length - 1; i >= 0; i -= 1) {
+      const ex = recorded[i]!
+      if (!used.has(ex.exchangeId) && ex.origin.toLowerCase() === o && ex.method.toUpperCase() === m && pathMatches(ex.pathAndQuery.split('?')[0] ?? '/', p) && (status === undefined || ex.status === status) && (ex.persona ?? '').trim().toLowerCase() === termPersona) { used.add(ex.exchangeId); return ex.exchangeId }
+    }
+    return undefined
+  }
   let controlExchangeId = draft.control?.source === 'observed'
-    ? pick(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
-    : (pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 403) ?? pick(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 401))
+    ? pickCtrl(draft.control.request.origin, draft.control.request.method, draft.control.request.path, draft.control.observedStatus)
+    : (pickCtrl(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 403) ?? pickCtrl(draft.terminal.origin, draft.terminal.method, draft.terminal.path, 401))
   if (vulnClass === 'temporal_revocation' && termEx) {
     const revIdx = revocationExchangeId ? recorded.findIndex(ex => ex.exchangeId === revocationExchangeId) : -1
     const afterRev = revIdx >= 0 ? recorded.slice(revIdx + 1) : recorded, termPath = termEx.pathAndQuery.split('?')[0]
@@ -672,7 +685,7 @@ export function matchHostExchangeIds(
     }
   }
   const allOk = [...new Set([...(termIdx >= 0 ? recorded.slice(0, termIdx + 1) : recorded).filter(ex => ex.status >= 200 && ex.status < 300 && ex.exchangeId !== readbackExchangeId && sameAccountOrAnon(ex.persona, termEx?.persona)).map(ex => ex.exchangeId), ...matchedHops])]
-  return { exchangeIds: matchedHops.length >= 2 ? matchedHops : allOk, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(controlExchangeId ? { controlExchangeId } : {}), ...(readbackExchangeId ? { readbackExchangeId } : {}), ...(revocationExchangeId ? { revocationExchangeId } : {}) }
+  return { exchangeIds: matchedHops.length >= 1 ? matchedHops : allOk, ...(terminalExchangeId ? { terminalExchangeId } : {}), ...(controlExchangeId ? { controlExchangeId } : {}), ...(readbackExchangeId ? { readbackExchangeId } : {}), ...(revocationExchangeId ? { revocationExchangeId } : {}) }
 }
 
 export interface DerivedScriptRecordedExchange {
