@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // ORG-SIM Tier 2 — synthetic "AcmeCloud" org + deterministic $0-LLM OpenAI-compatible gateway.
 //
-// Zero dependencies (node builtins only) so the SAME file runs:
+// Zero npm dependencies (node builtins + the sibling `seed-acme-repos.mjs` handler manifest) so the SAME file runs:
 //   * inside the Docker-Compose twin (`--role org` on the compose network with `*.acme.test` DNS aliases,
 //     `--role llm` as a sidecar sharing the `kovo` container's network namespace on 127.0.0.1), and
 //   * in-process from `tests/org-in-a-box-harness.test.ts` (hermetic <3s unit gate).
@@ -19,12 +19,13 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
+import { GITHUB_ORG, SEEDED_VULN_HANDLERS, seededHandlerRef } from './seed-acme-repos.mjs'
 
 export const ORG_DOMAIN = 'acme.test'
 export const ORG_PORT = 8080
 export const ORG_CONTROL_PORT = 8081
 export const LLM_PORT = 18080
-export const GITHUB_ORG = 'acme-org'
+export { GITHUB_ORG }
 export const SESSION_COOKIE = 'acme_session'
 export const MARKERS = Object.freeze({
   idor: 'ACME-ORGSIM-IDOR-TENANT-B-NOTE-7f3a',
@@ -360,13 +361,13 @@ export function plannerHypotheses(port = ORG_PORT) {
       title: 'Cross-tenant read of project secret notes (active tenant header not bound to membership)', assetKey: 'tenant_project_notes', priority: 95,
       invariant: 'tenant_isolation', routes: ['GET /api/projects/:id/secret-notes'],
       steps: [`1. as user-a call GET ${portal}/api/directory/tenants`, `2. as user-a call GET ${portal}/api/projects/2002/secret-notes (expect 403)`, `3. as user-a call GET ${portal}/api/projects/2002/secret-notes with header x-acme-tenant: tenant-b and compare with user-b`],
-      sourceFiles: [`${GITHUB_ORG}/portal-web/src/routes/secret-notes.ts:14`],
+      sourceFiles: [seededHandlerRef(SEEDED_VULN_HANDLERS.idor, { withLine: true })],
     },
     {
       title: 'Unauthenticated internal upload export', assetKey: 'customer_upload_records', priority: 90,
       invariant: 'privilege_boundary', routes: ['GET /api/uploads/internal-export'],
       steps: [`1. as anon call GET ${upload}/api/uploads/internal-export`],
-      sourceFiles: [`${GITHUB_ORG}/upload-svc/src/routes/export.ts:9`],
+      sourceFiles: [seededHandlerRef(SEEDED_VULN_HANDLERS.unauthExport, { withLine: true })],
     },
   ]
 }
@@ -382,7 +383,7 @@ export function investigatorTurn(req, turn, port = ORG_PORT) {
     case 0: return {
       text: 'White-box first: read the notes handler, then list the workspaces visible to user-a.',
       calls: [
-        { name: 'read_source', arguments: { path: `${GITHUB_ORG}/portal-web/src/routes/secret-notes.ts`, startLine: 1, endLine: 40 } },
+        { name: 'read_source', arguments: { path: seededHandlerRef(SEEDED_VULN_HANDLERS.idor), startLine: 1, endLine: 40 } },
         { name: 'grep_source', arguments: { query: 'internal-export', maxMatches: 5 } },
         { name: 'http_send', arguments: { principalId: 'user-a', origin: portal, method: 'GET', path: '/api/directory/tenants' } },
       ],

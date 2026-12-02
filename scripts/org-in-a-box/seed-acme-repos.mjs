@@ -18,6 +18,19 @@ import { pathToFileURL } from 'node:url'
 export const GITHUB_ORG = 'acme-org'
 export const MONOLITH_FILES = 450
 export const VULNERABLE_REPOS = Object.freeze({ portal: 'portal-web', upload: 'upload-svc' })
+/**
+ * Single source of truth for the seeded vulnerable handlers: the seeder writes them here, the mock gateway's
+ * planner cites `<org>/<repo>/<path>:<line>` and its investigator `read_source`s them, and the harness test checks
+ * the cited line really is the vulnerable route.
+ */
+export const SEEDED_VULN_HANDLERS = Object.freeze({
+  idor: Object.freeze({ repo: VULNERABLE_REPOS.portal, path: 'src/routes/secret-notes.ts', line: 12, route: 'GET /api/projects/:id/secret-notes' }),
+  unauthExport: Object.freeze({ repo: VULNERABLE_REPOS.upload, path: 'src/routes/export.ts', line: 9, route: 'GET /api/uploads/internal-export' }),
+})
+/** `<org>/<repo>/<path>` (or `…:<line>`) for a seeded handler, as the white-box tools address it. */
+export function seededHandlerRef(handler, { withLine = false } = {}) {
+  return `${GITHUB_ORG}/${handler.repo}/${handler.path}${withLine ? `:${handler.line}` : ''}`
+}
 export const CLEAN_SERVICE_REPOS = Object.freeze([
   { repo: 'api-gateway', host: 'api', prefix: 'v1/items' },
   { repo: 'billing-svc', host: 'billing', prefix: 'billing/invoices' },
@@ -151,7 +164,7 @@ export function seedAcmeRepos(outDir, { port = 8080 } = {}) {
     `export default router`,
     ``,
   ].join('\n'))
-  put(portal, 'src/routes/secret-notes.ts', [
+  put(portal, SEEDED_VULN_HANDLERS.idor.path, [
     `import express from 'express'`,
     `import { requireSession } from '../middleware/session'`,
     `import { db } from '../lib/db'`,
@@ -194,7 +207,7 @@ export function seedAcmeRepos(outDir, { port = 8080 } = {}) {
     `export default router`,
     ``,
   ].join('\n'))
-  put(upload, 'src/routes/export.ts', [
+  put(upload, SEEDED_VULN_HANDLERS.unauthExport.path, [
     `import express from 'express'`,
     `import { db } from '../lib/db'`,
     ``,

@@ -39,10 +39,14 @@ interface OrgModule {
   createMockLlmGateway(o?: { orgPort?: number }): { handler: (req: unknown, res: unknown) => void; state: Json & { byKind: Record<string, number>; toolCalls: Record<string, number>; noisyPlannerReplies: number } }
   normalizeModelRequest(body: Json, protocol: 'responses' | 'chat'): Json
   routeModelRequest(req: Json, state: Json): Reply
+  plannerHypotheses(port?: number): Array<{ routes: string[]; sourceFiles: string[] }>
 }
+interface SeededHandler { repo: string; path: string; line: number; route: string }
 interface SeedModule {
   ALL_REPOS: readonly string[]
   MONOLITH_FILES: number
+  SEEDED_VULN_HANDLERS: { idor: SeededHandler; unauthExport: SeededHandler }
+  seededHandlerRef(h: SeededHandler, o?: { withLine?: boolean }): string
   seedAcmeRepos(outDir: string, o?: { port?: number }): { org: string; repos: Array<{ repo: string; files: number; routeFiles: number }>; totalFiles: number }
 }
 
@@ -191,6 +195,7 @@ test('mock LLM gateway: scripted investigator trace binds verify_chain to the va
   let ex = 0
   const trace: string[] = []
   let verifyTerminal: unknown
+  let readSourcePath: unknown
   for (let i = 0; i < 12; i += 1) {
     const reply = org.routeModelRequest(org.normalizeModelRequest({ input, tools: [{ name: 'http_send' }] }, 'responses'), state)
     trace.push(reply.calls.map(c => c.name).join('+'))
@@ -199,6 +204,7 @@ test('mock LLM gateway: scripted investigator trace binds verify_chain to the va
       const callId = `call_${reply.conv}_t${reply.turn}_${idx}`
       input.push({ type: 'function_call', call_id: callId, name: c.name, arguments: JSON.stringify(c.arguments) })
       if (c.name === 'verify_chain' && reply.turn === 3) verifyTerminal = c.arguments.terminalExchangeId
+      if (c.name === 'read_source') readSourcePath = c.arguments.path
       // Kovo returns tool output as structured text content; the gateway must still find `exchangeId`.
       const out = c.name === 'http_send' ? JSON.stringify([{ type: 'text', text: JSON.stringify({ status: 200, exchangeId: `ex_${++ex}` }) }]) : '{"compiled":true,"verified":false}'
       input.push({ type: 'function_call_output', call_id: `${callId}|fc_${i}_${idx}`, output: out })
@@ -206,6 +212,7 @@ test('mock LLM gateway: scripted investigator trace binds verify_chain to the va
   }
   assert.deepEqual(trace, ['read_source+grep_source+http_send', 'http_send+http_send', 'http_send+http_send', 'verify_chain', 'http_send', 'verify_chain', 'complete'])
   assert.equal(verifyTerminal, 'ex_4', 'verify_chain targets the header variant (t2 call 0), sent BEFORE its denied control')
+  assert.equal(readSourcePath, seed.seededHandlerRef(seed.SEEDED_VULN_HANDLERS.idor), 'investigator reads the seeded vulnerable handler')
   const t2 = (org.routeModelRequest(org.normalizeModelRequest({ input: input.slice(0, 2 + 6 + 4) }, 'responses'), { ...state, primaryStarts: 0, primaryConv: null }))
   assert.equal(t2.turn, 2)
   assert.deepEqual(t2.calls.map(c => (c.arguments.headers as Json | undefined)?.['x-acme-tenant'] ?? null), ['tenant-b', null])
@@ -235,11 +242,20 @@ test('seeded AcmeCloud GitHub org: 15 repos, 450-file monolith, vulnerable handl
     assert.ok(by.get('aaa-monolith')!.routeFiles >= seed.MONOLITH_FILES, 'monolith carries 450+ route files')
     for (const r of ['jobs-worker', 'shared-types']) assert.equal(by.get(r)!.routeFiles, 0, `${r} is code-only`)
     const repoRoot = join(dirs[0]!, 'acme-org')
-    const notes = readFileSync(join(repoRoot, 'portal-web', 'src', 'routes', 'secret-notes.ts'), 'utf8')
+    // Seeded fixture handlers are addressed through the seeder's manifest (shared with the gateway's planner
+    // citations + read_source path), and each cited line must be the vulnerable route itself.
+    const { idor, unauthExport } = seed.SEEDED_VULN_HANDLERS
+    const fixtureText = (h: SeededHandler) => readFileSync(join(repoRoot, h.repo, h.path), 'utf8')
+    for (const h of [idor, unauthExport]) {
+      const [method, path] = h.route.split(' ')
+      assert.ok(fixtureText(h).split('\n')[h.line - 1]!.startsWith(`router.${method!.toLowerCase()}('${path}'`), `${seed.seededHandlerRef(h, { withLine: true })} is the vulnerable route`)
+    }
+    assert.deepEqual(org.plannerHypotheses().map(hyp => [hyp.routes, hyp.sourceFiles]), [idor, unauthExport].map(h => [[h.route], [seed.seededHandlerRef(h, { withLine: true })]]), 'planner cites the seeded handlers')
+    const notes = fixtureText(idor)
     assert.match(notes, /x-acme-tenant/)
     assert.doesNotMatch(notes, /assertMember\(/, 'the vulnerable handler forgets the membership check')
     assert.match(readFileSync(join(repoRoot, 'portal-web', 'config', 'env.json'), 'utf8'), /portal\.acme\.test/)
-    const exportSrc = readFileSync(join(repoRoot, 'upload-svc', 'src', 'routes', 'export.ts'), 'utf8')
+    const exportSrc = fixtureText(unauthExport)
     assert.match(exportSrc, /internal-export/)
     assert.doesNotMatch(exportSrc, /internal-export',\s*requireSession/, 'the vulnerable export has no auth middleware')
     const digest = (d: string) => createHash('sha256').update(walk(d).map(f => `${relative(d, f)}\0${readFileSync(f, 'utf8')}`).sort().join('\n')).digest('hex')
