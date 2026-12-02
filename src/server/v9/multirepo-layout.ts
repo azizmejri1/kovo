@@ -59,6 +59,16 @@ const MULTI_REPO_MAX_TOTAL_WALK_FILES = 1_600, MULTI_REPO_MAX_PER_REPO_WALK_FILE
 const MULTI_REPO_SCAN_FACTOR = 4, MULTI_REPO_MAX_SCAN_PER_REPO = 1_000
 const MULTI_REPO_MAX_PACKED_FILES = 64, MULTI_REPO_PACKED_FILES_PER_REPO = 4, MULTI_REPO_SOURCE_CHARS_PER_EXTRA_REPO = 6_000
 const MAX_LAYOUT_REPOS = 256, MAX_CONFIG_FILE_BYTES = 64 * 1024, MIN_BINDING_SCORE = 3, MAX_CONFIG_SCORE_PER_ORIGIN = 20
+/**
+ * CA-W1 two-pass repo -> origin binding: pass 1 locks strong bindings (>= {@link STRONG_BINDING_SCORE}, e.g. exact subdomain
+ * token + stem or route hits); pass 2 binds the remaining repos at >= {@link WEAK_BINDING_SCORE} (a prefix-stem subdomain token
+ * or one route hit) only to a UNIQUE best origin, skipping origins uniquely claimed in pass 1 while an unclaimed candidate
+ * still scores >= WEAK_BINDING_SCORE (sharing a claimed origin needs the legacy {@link MIN_BINDING_SCORE}). A weak
+ * multi-origin tie never binds, and an all-origin tie never binds at any score.
+ */
+const STRONG_BINDING_SCORE = 4, WEAK_BINDING_SCORE = 2
+/** Example env files name upstream services as often as the app's own host: a weak (never deciding) config signal. */
+const ENV_TEMPLATE_CONFIG_WEIGHT = 2
 // Workspace audit matrix ceilings: whole-workspace file budget (OOM / wall-clock), and the lighter budget used when
 // origin correlation falls back to static route paths for repos the caller supplied none for.
 const MAX_WORKSPACE_AUDIT_FILES = 24_000, CORRELATION_MATRIX_FILES_PER_APP = 300, CORRELATION_MATRIX_TOTAL_FILES = 3_000
@@ -76,8 +86,26 @@ const CONFIG_FILES: readonly string[] = [
   'package.json', 'vercel.json', 'netlify.toml', 'wrangler.toml', 'wrangler.json', 'wrangler.jsonc', 'fly.toml', 'render.yaml',
   'railway.json', 'railway.toml', 'app.json', 'app.yaml', 'CNAME', 'next.config.js', 'next.config.mjs', 'next.config.ts',
   'next.config.cjs', 'nuxt.config.ts', 'vite.config.ts', 'vite.config.js', 'astro.config.mjs', 'svelte.config.js',
-  'docker-compose.yml', 'docker-compose.yaml', 'serverless.yml', '.env.example', '.env.sample', 'site.config.ts', 'src/config.ts',
+  'docker-compose.yml', 'docker-compose.yaml', 'serverless.yml', 'site.config.ts', 'src/config.ts',
 ]
+/** Example env files (placeholder values only; never real `.env`). */
+export const ENV_TEMPLATE_FILES: readonly string[] = ['.env.example', '.env.sample', '.env.template', '.env.defaults']
+/** True when a WB-1 origin hint was parsed from an example env file (`.env.template`, `apps/x/.env.example`, ...). */
+export function isEnvTemplateSource(source: string): boolean {
+  const base = source.trim().toLowerCase().split('/').pop() ?? ''
+  return ENV_TEMPLATE_FILES.includes(base)
+}
+
+/**
+ * CA-W1: the origin a unit's lead may be stamped with — the first bound origin only when the binding discriminates (fewer
+ * origins than the scope) or the scope is a single origin. An undiscriminated unit (bound to every origin) yields `undefined`
+ * instead of an alphabetical `origins[0]` guess.
+ */
+export function discriminatingOrigin(unitOrigins: readonly string[] | undefined, allowedOrigins: readonly string[]): string | undefined {
+  if (allowedOrigins.length === 1) return allowedOrigins[0]
+  const own = (unitOrigins ?? []).filter(o => allowedOrigins.includes(o))
+  return own.length > 0 && own.length < allowedOrigins.length ? own[0] : undefined
+}
 const README_FILES: readonly string[] = ['README.md', 'readme.md', 'Readme.md', 'README']
 
 /** Path tokens that raise white-box priority (server / API / auth surfaces). */
@@ -401,7 +429,7 @@ export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOri
     staticCache = staticRoutePathsByRepo(root, input.layout, new Set(missing))
     return staticCache
   }
-  const bindings: RepoOriginBinding[] = []
+  const scored: RankedRepoScores[] = []
   const shared = sharedNameTokens(input.layout.repos.map(r => r.name))
   for (const repo of input.layout.repos) {
     const scores = new Map<string, { score: number; signals: string[]; config: number }>(shapes.map(s => [s.origin, { score: 0, signals: [], config: 0 }]))
@@ -419,7 +447,7 @@ export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOri
       if (tokScore > 0) { entry.score += tokScore; entry.signals.push(`subdomain:${shape.subTokens.join('-')}`) }
     }
     const repoDir = join(root, repo.relRoot)
-    for (const [files, weight, label] of [[CONFIG_FILES, 10, 'config'], [README_FILES, 5, 'readme']] as const) {
+    for (const [files, weight, label] of [[CONFIG_FILES, 10, 'config'], [README_FILES, 5, 'readme'], [ENV_TEMPLATE_FILES, ENV_TEMPLATE_CONFIG_WEIGHT, 'env-template']] as const) {
       for (const f of files) {
         const text = readSmallText(join(repoDir, f))
         if (!text) continue
@@ -451,14 +479,68 @@ export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOri
         if (overlap > 0) { entry.score += Math.min(8, overlap * 2); entry.signals.push(`routes:${overlap}`) }
       }
     }
-    const ranked = [...scores.entries()].sort((a, b) => b[1].score - a[1].score || lowerCmp(a[0], b[0]))
-    const best = ranked[0]?.[1].score ?? 0
-    if (best < MIN_BINDING_SCORE) continue
-    const winners = ranked.filter(([, v]) => v.score === best)
-    bindings.push({
-      repoKey: repo.key, relRoot: repo.relRoot, origins: winners.map(([o]) => o), score: Math.round(best * 10) / 10,
-      signals: [...new Set(winners.flatMap(([, v]) => v.signals))].slice(0, 6),
-    })
+    scored.push({ repo, ranked: [...scores.entries()].sort((a, b) => b[1].score - a[1].score || lowerCmp(a[0], b[0])) })
   }
-  return bindings
+  return bindTwoPass(scored, shapes.length)
+}
+
+type RankedRepoScores = { readonly repo: RepoRoot; readonly ranked: ReadonlyArray<readonly [string, { readonly score: number; readonly signals: readonly string[] }]> }
+
+function toBinding(repo: RepoRoot, winners: RankedRepoScores['ranked']): RepoOriginBinding {
+  return {
+    repoKey: repo.key, relRoot: repo.relRoot, origins: winners.map(([o]) => o), score: Math.round((winners[0]?.[1].score ?? 0) * 10) / 10,
+    signals: [...new Set(winners.flatMap(([, v]) => v.signals))].slice(0, 6),
+  }
+}
+
+/** CA-W1 two-pass bipartite preference (see {@link STRONG_BINDING_SCORE}); output keeps the layout's repo order. */
+function bindTwoPass(scored: readonly RankedRepoScores[], originCount: number): RepoOriginBinding[] {
+  const byRepo = new Map<string, RepoOriginBinding>()
+  const claims = new Map<string, number>()
+  for (const { repo, ranked } of scored) {
+    const best = ranked[0]?.[1].score ?? 0
+    if (best < STRONG_BINDING_SCORE) continue
+    const binding = toBinding(repo, ranked.filter(([, v]) => v.score === best))
+    byRepo.set(repo.key, binding)
+    if (binding.origins.length === 1) claims.set(binding.origins[0]!, (claims.get(binding.origins[0]!) ?? 0) + 1)
+  }
+  const uniquelyClaimed = new Set([...claims].filter(([, n]) => n === 1).map(([o]) => o))
+  for (const { repo, ranked } of scored) {
+    if (byRepo.has(repo.key)) continue
+    const open = ranked.filter(([o]) => !uniquelyClaimed.has(o)), useOpen = (open[0]?.[1].score ?? 0) >= WEAK_BINDING_SCORE
+    // Sharing an already-claimed origin needs the legacy floor; a weak stem match only ever binds an unclaimed origin.
+    const pool = useOpen ? open : ranked, best = pool[0]?.[1].score ?? 0
+    if (best < (useOpen ? WEAK_BINDING_SCORE : MIN_BINDING_SCORE)) continue
+    const winners = pool.filter(([, v]) => v.score === best)
+    // Below the legacy floor only a unique winner binds; an all-origin tie never discriminates at any score.
+    if ((best < MIN_BINDING_SCORE && winners.length > 1) || (originCount > 1 && winners.length >= originCount)) continue
+    byRepo.set(repo.key, toBinding(repo, winners))
+  }
+  return scored.map(s => byRepo.get(s.repo.key)).filter((b): b is RepoOriginBinding => b !== undefined)
+}
+
+type ScaLeadRef = { readonly packageName: string; readonly advisoryId?: string; readonly file: string; readonly relatedFiles?: readonly string[] }
+type ScaBackfillable = { readonly evidenceSource?: string; readonly packageName?: string; readonly advisoryId?: string; readonly file?: string; readonly summary: string; readonly detail?: string }
+
+/**
+ * CA-W1: backfill `packageName` / `advisoryId` on LLM `sca_config` hypotheses from the app unit's own SCA leads so
+ * `verify_corroborated` always gets exact args. Narrowing: declared package, else package / advisory id named in the
+ * hypothesis text, else the cited file, else the unit's sole lead. A field is filled only when the narrowed set agrees on it.
+ */
+export function backfillScaLeadMetadata<H extends ScaBackfillable>(hyps: readonly H[], leads: readonly ScaLeadRef[]): H[] {
+  if (leads.length === 0) return [...hyps]
+  return hyps.map(h => {
+    if (h.evidenceSource !== 'sca_config' || (h.packageName && h.advisoryId)) return h
+    const text = `${h.summary} ${h.detail ?? ''}`.toLowerCase(), declared = h.packageName?.trim().toLowerCase()
+    const narrow = (pred: (l: ScaLeadRef) => boolean, pool: readonly ScaLeadRef[]): readonly ScaLeadRef[] => { const hit = pool.filter(pred); return hit.length > 0 ? hit : pool }
+    let pool: readonly ScaLeadRef[] = declared ? leads.filter(l => l.packageName.toLowerCase() === declared) : leads.filter(l => text.includes(l.packageName.toLowerCase()))
+    if (pool.length === 0 && !declared && h.file) pool = leads.filter(l => l.file === h.file || (l.relatedFiles ?? []).includes(h.file!))
+    if (pool.length === 0 && !declared && leads.length === 1) pool = leads
+    if (pool.length === 0) return h
+    pool = narrow(l => !!l.advisoryId && text.includes(l.advisoryId.toLowerCase()), pool)
+    const pkgs = new Set(pool.map(l => l.packageName)), advs = new Set(pool.map(l => l.advisoryId ?? ''))
+    const packageName = h.packageName ?? (pkgs.size === 1 ? [...pkgs][0] : undefined)
+    const advisoryId = h.advisoryId ?? (advs.size === 1 && [...advs][0] ? [...advs][0] : undefined)
+    return { ...h, ...(packageName ? { packageName } : {}), ...(advisoryId ? { advisoryId } : {}) }
+  })
 }
