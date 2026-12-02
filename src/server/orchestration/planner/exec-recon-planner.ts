@@ -4,7 +4,7 @@ import { lstat, readdir, readFile } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path'
 import { and, asc, eq, inArray } from 'drizzle-orm'
 import {
-  defaultWorkerConcurrency, isLocalLabEnvEnabled, maxWorkerConcurrency, responseCheckIds, workerHistory,
+  defaultWorkerConcurrency, endpointSources, isLocalLabEnvEnabled, maxWorkerConcurrency, responseCheckIds, workerHistory,
   type AssessmentCheckId, type Candidate, type CheckCoverage, type Finding, type ResponseCheckId, type ThreatModelSummary,
 } from '../../../domain.ts'
 import type { PlannerView, StepBudget, StepProposal, StepSource } from '../spi.ts'
@@ -401,6 +401,12 @@ export function resolveSafeVariantSweepLocation(
   if (!isPathStrictlyInside(canonicalReposRoot, canonicalRepoRoot)) return null
 
   return resolveSafeVariantSweepFile(canonicalRepoRoot, file, maxBytes)
+}
+
+/** Phase-0 pool order: persona-allowlisted origins, then project seeds, then the rest (stable), so authenticated crawling starts first and a hanging tail host cannot starve it. */
+export function prioritizePhase0Origins(origins: readonly string[], personaOrigins: readonly string[], seeds: readonly string[]): string[] {
+  const rank = (o: string) => personaOrigins.includes(o) ? 0 : seeds.includes(o) ? 1 : 2
+  return [...origins].sort((a, b) => rank(a) - rank(b))
 }
 
 /**
@@ -3720,7 +3726,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
           runId: freshRun.id,
           scopeRevision: freshRun.scopeRevision,
           tier: freshRun.capabilityTier,
-          origins: [...approvedOrigins],
+          origins: prioritizePhase0Origins([...approvedOrigins], [...(grant.personas?.values() ?? [])].flatMap(p => p.originAllowlist), this.storage.project(freshRun.projectId).seeds),
           budgetRequests: freshRun.budgetRequests,
           reposDir,
           personas: sortPersonasLowPrivFirst([...(grant.personas?.values() ?? [])]).map(p => p.handle),
@@ -3765,26 +3771,19 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     return { freshRun, grant, secrets, phase0RootExchanges }
   }
 
-  /** Pre-v9 hook: Phase-0 for black-box/unseeded runs, then the fresh row so v9 bootstraps from the mapped surface. */
+  /** Pre-v9 hook: Phase-0 for every unmapped live run (white-box included), then the fresh row so v9 bootstraps from the mapped surface. */
   async prepareRunForV9(run: Run, task: CoordinatorTask): Promise<ReturnType<Store['run']>> {
     if (this.needsPhase0BeforeV9(run)) await this.runPhase0IfNeeded(run, task)
     return this.storage.run(run.id)
   }
 
-  /**
-   * Unseeded runs (no mounted repo, no seeded endpoints, no JSON OpenAPI `paths` v9 can bootstrap
-   * from) would otherwise enter v9 with bare `GET /` stubs. Includes local-lab, so hermetic
-   * black-box labs exercise the same Phase-0 -> v9 flow as public scans.
-   */
+  /** Phase-0 runs before v9 until the live surface is mapped (local-lab included). Linked repos / JSON OpenAPI specs never skip it (white-box + authenticated
+   *  scans still need the browser crawl); only a pre-seeded declared (non-`surface_probe`) surface covering every approved persona-allowlisted origin does. */
   needsPhase0BeforeV9(run: Run): boolean {
-    if (run.phase0CompletedAt || run.capabilityTier === 0 || this.host.projectReposMount(run.projectId).mountedRepos.length > 0) return false
-    if (this.storage.listEndpoints(run.id, { limit: 1 }).length > 0) return false
-    return !this.storage.listProjectSpecsFull(run.projectId).some(spec => {
-      try {
-        const paths = (JSON.parse(spec.content) as { paths?: unknown } | null)?.paths
-        return Boolean(paths) && typeof paths === 'object' && !Array.isArray(paths) && Object.keys(paths as object).length > 0
-      } catch { return false }
-    })
+    if (run.phase0CompletedAt || run.capabilityTier === 0) return false
+    const mapped = (origin?: string) => endpointSources.some(source => source !== 'surface_probe' && this.storage.listEndpoints(run.id, { source, ...(origin ? { origin } : {}), limit: 1 }).length > 0)
+    if (!mapped()) return true
+    return [...resolveRunPersonas(this.storage, run.projectId, run.approvedPersonaIds).values()].some(p => p.originAllowlist.some(o => !mapped(o) && run.candidates.some(c => c.origin === o && run.approved.includes(c.id))))
   }
 
   /** Claim a leased `threat_model` assignment over all approved origins and register it as active. */
