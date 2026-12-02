@@ -36,6 +36,7 @@ import {
   isMetadataOrLinkLocalAddress,
   isReservedProtoHeaderKey,
   parseRawHeadersNullProto,
+  socketEgressIp,
 } from '../egress/gateway.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
 import { isValidHttpToken, isValidWebsocketSubprotocol } from './request-admission.ts'
@@ -1056,9 +1057,8 @@ export function createHttpTransport(config: TransportConfig, fallback: Transport
     return new Promise<RawHttpResponse>((resolve, reject) => {
       let settled = false
       const stream = session.request(requestHeaders, { endStream: false })
-      const tls = session.socket instanceof TLSSocket
-        ? extractTlsMetadata(session.socket, url.hostname)
-        : undefined
+      const tls = session.socket instanceof TLSSocket ? extractTlsMetadata(session.socket, url.hostname) : undefined
+      const egressIp = socketEgressIp(session.socket), egress = egressIp ? { egressIp } : {} // real socket, never a fallback
       const fail = (err: Error) => {
         if (settled) return
         settled = true
@@ -1089,7 +1089,7 @@ export function createHttpTransport(config: TransportConfig, fallback: Transport
           if (!(options.readBody ?? false) || methodName === 'HEAD') {
             settled = true
             signal.removeEventListener('abort', onAbort)
-            resolve({ status, headers: responseHeaders, body: '', bodyBytes: 0, bodyTruncated: false, tls })
+            resolve({ status, headers: responseHeaders, body: '', bodyBytes: 0, bodyTruncated: false, tls, ...egress })
             try { stream.close(8) } catch { /* ignore */ }
             return
           }
@@ -1097,7 +1097,7 @@ export function createHttpTransport(config: TransportConfig, fallback: Transport
             if (settled) return
             settled = true
             signal.removeEventListener('abort', onAbort)
-            resolve({ status, headers: result.headers, body: result.body, bodyBytes: result.bodyBytes, bodyTruncated: result.bodyTruncated, tls })
+            resolve({ status, headers: result.headers, body: result.body, bodyBytes: result.bodyBytes, bodyTruncated: result.bodyTruncated, tls, ...egress })
           }).catch(fail)
         } catch (err) {
           fail(err instanceof Error ? err : new Error(String(err)))
@@ -1211,14 +1211,14 @@ export function createHttpTransport(config: TransportConfig, fallback: Transport
       const onResponse = (res: IncomingMessage) => {
         try {
           activeRes = res
-          const tls = res.socket instanceof TLSSocket ? extractTlsMetadata(res.socket, url.hostname) : undefined
+          const tls = res.socket instanceof TLSSocket ? extractTlsMetadata(res.socket, url.hostname) : undefined, egressIp = socketEgressIp(res.socket)
           const cap = Math.min(options.maxBodyBytes ?? defaultMaxBodyBytes, hardMaxBodyBytes)
           const parsedHeaders = parseRawHeadersNullProto(res.rawHeaders)
           if (!(options.readBody ?? false) || methodName === 'HEAD') {
             if (!done) {
               done = true
               cleanup()
-              resolve({ status: res.statusCode ?? 0, headers: parsedHeaders, body: '', bodyBytes: 0, bodyTruncated: false, tls })
+              resolve({ status: res.statusCode ?? 0, headers: parsedHeaders, body: '', bodyBytes: 0, bodyTruncated: false, tls, ...(egressIp ? { egressIp } : {}) })
             }
             res.destroy()
             return
@@ -1245,7 +1245,7 @@ export function createHttpTransport(config: TransportConfig, fallback: Transport
                 body: Buffer.concat(chunks).toString('utf8'),
                 bodyBytes: total,
                 bodyTruncated: truncated,
-                tls,
+                tls, ...(egressIp ? { egressIp } : {}),
               })
             } catch (err) {
               fail(err)

@@ -6,10 +6,17 @@
  * `maxConsecutiveTimeouts` consecutive timeouts on the same origin, quarantines that origin so every
  * later probe fails fast (<1ms, zero network) with a structured `BrokerCircuitOpen`-class error the
  * engine already maps to a "pivot to another origin" tool error.
+ *
+ * Quarantine is NOT permanent: after a bounded cooldown a single half-open probe is admitted; a response
+ * closes the quarantine, another timeout re-quarantines with a doubled cooldown (capped). Rate-limit
+ * deferrals (`BrokerThrottled`, 429 Retry-After admission waits) are never counted as timeouts.
  */
 
 export const DEFAULT_V9_MAX_CONSECUTIVE_TIMEOUTS = 2
 export const DEFAULT_V9_REQUEST_TIMEOUT_MS = 12_000
+export const DEFAULT_V9_QUARANTINE_COOLDOWN_MS = 30_000
+/** Half-open cooldown ceiling (doubling stops here) so a recovered host is re-admitted within a bounded wait. */
+const MAX_QUARANTINE_COOLDOWN_MS = 15 * 60_000
 /** Matches the broker's own per-request timeout clamp (`[1s, 60s]`). */
 const MIN_REQUEST_TIMEOUT_MS = 1_000
 const MAX_REQUEST_TIMEOUT_MS = 60_000
@@ -20,22 +27,32 @@ const TIMEOUT_ERROR_CODES: ReadonlySet<string> = new Set([
   'ETIMEDOUT', 'ECONNABORTED', 'ESOCKETTIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ABORT_ERR',
 ])
 /** Policy/budget errors are never transport hangs, even when their message mentions a timeout. */
-const NON_TRANSPORT_ERROR_NAMES: ReadonlySet<string> = new Set(['BrokerDenied', 'BrokerCircuitOpen', 'BudgetExceededError', 'HostQuarantinedError'])
+const NON_TRANSPORT_ERROR_NAMES: ReadonlySet<string> = new Set(['BrokerDenied', 'BrokerCircuitOpen', 'BrokerThrottled', 'BudgetExceededError', 'HostQuarantinedError'])
+/** Rate-limit deferrals: the host answered (politely) — never a hang, never quarantine evidence. */
+const THROTTLE_ERROR_CODES: ReadonlySet<string> = new Set(['BROKER_THROTTLED'])
 const TIMEOUT_MESSAGE_RE = /\btimed?\s*out\b|\btimeout\b/i
 
 export interface HostTimeoutBreakerOptions {
   readonly maxConsecutiveTimeouts?: number
   readonly requestTimeoutMs?: number
+  /** First half-open cooldown; doubles per re-trip up to 15 min (`KOVO_V9_HOST_QUARANTINE_COOLDOWN_MS`). */
+  readonly quarantineCooldownMs?: number
+  /** Injectable clock (tests). */
+  readonly now?: () => number
 }
 
-export interface HostCheckResult { readonly quarantined: boolean; readonly reason?: string }
+export interface HostCheckResult { readonly quarantined: boolean; readonly reason?: string; readonly halfOpenProbe?: boolean }
 export interface HostTimeoutRecord { readonly newlyQuarantined: boolean; readonly count: number; readonly reason?: string }
 export interface HostBreakerOriginStats {
   readonly origin: string; readonly responses: number; readonly timeouts: number
   readonly consecutiveTimeouts: number; readonly quarantined: boolean; readonly reason?: string
+  readonly throttled: number; readonly recoveries: number
 }
 
-interface OriginState { responses: number; timeouts: number; consecutive: number; quarantineReason: string | null }
+interface OriginState {
+  responses: number; timeouts: number; consecutive: number; quarantineReason: string | null
+  throttled: number; recoveries: number; trips: number; quarantinedUntil: number; probing: boolean
+}
 
 /** Structured fail-fast error for a quarantined origin (named like the broker's circuit error for engine mapping). */
 export class HostQuarantinedError extends Error {
@@ -60,6 +77,16 @@ function errorField(err: unknown, key: 'name' | 'code' | 'message'): string {
   return typeof v === 'string' ? v : ''
 }
 
+/** True for broker rate-limit deferrals (Retry-After / admission queue over budget), walking `cause` like `isTimeoutError`. */
+export function isThrottleError(err: unknown): boolean {
+  let cur: unknown = err
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth += 1) {
+    if (THROTTLE_ERROR_CODES.has(errorField(cur, 'code')) || errorField(cur, 'name') === 'BrokerThrottled') return true
+    cur = (cur as { cause?: unknown }).cause
+  }
+  return false
+}
+
 /** True for transport hang / timeout errors (walks up to 4 `cause` levels, e.g. undici `fetch failed`). */
 export function isTimeoutError(err: unknown): boolean {
   let cur: unknown = err
@@ -78,53 +105,86 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
 }
 
 /** Resolve breaker options: explicit option > `KOVO_V9_HTTP_TIMEOUT_MS` / `KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS` > defaults. */
-export function resolveHostTimeoutBreakerOptions(opts: HostTimeoutBreakerOptions = {}, env: NodeJS.ProcessEnv = process.env): Required<HostTimeoutBreakerOptions> {
+export function resolveHostTimeoutBreakerOptions(opts: HostTimeoutBreakerOptions = {}, env: NodeJS.ProcessEnv = process.env): Required<Omit<HostTimeoutBreakerOptions, 'now'>> {
   return {
     requestTimeoutMs: clampInt(opts.requestTimeoutMs ?? env.KOVO_V9_HTTP_TIMEOUT_MS, DEFAULT_V9_REQUEST_TIMEOUT_MS, MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS),
     maxConsecutiveTimeouts: clampInt(opts.maxConsecutiveTimeouts ?? env.KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS, DEFAULT_V9_MAX_CONSECUTIVE_TIMEOUTS, 1, MAX_CONSECUTIVE_TIMEOUTS_CAP),
+    quarantineCooldownMs: clampInt(opts.quarantineCooldownMs ?? env.KOVO_V9_HOST_QUARANTINE_COOLDOWN_MS, DEFAULT_V9_QUARANTINE_COOLDOWN_MS, MIN_REQUEST_TIMEOUT_MS, MAX_QUARANTINE_COOLDOWN_MS),
   }
 }
 
 export class HostTimeoutBreaker {
   readonly requestTimeoutMs: number
   readonly maxConsecutiveTimeouts: number
+  readonly quarantineCooldownMs: number
+  private readonly now: () => number
   private readonly origins = new Map<string, OriginState>()
 
   constructor(opts: HostTimeoutBreakerOptions = {}, env: NodeJS.ProcessEnv = process.env) {
     const resolved = resolveHostTimeoutBreakerOptions(opts, env)
     this.requestTimeoutMs = resolved.requestTimeoutMs
     this.maxConsecutiveTimeouts = resolved.maxConsecutiveTimeouts
+    this.quarantineCooldownMs = resolved.quarantineCooldownMs
+    this.now = opts.now ?? Date.now
   }
 
   private state(origin: string): OriginState {
     const key = normalizeBreakerOrigin(origin)
     let s = this.origins.get(key)
-    if (!s) { s = { responses: 0, timeouts: 0, consecutive: 0, quarantineReason: null }; this.origins.set(key, s) }
+    if (!s) {
+      s = { responses: 0, timeouts: 0, consecutive: 0, quarantineReason: null, throttled: 0, recoveries: 0, trips: 0, quarantinedUntil: 0, probing: false }
+      this.origins.set(key, s)
+    }
     return s
   }
 
-  /** Pure in-memory lookup (never touches the network). */
+  /** Pure in-memory lookup (never touches the network). Read-only: never claims the half-open probe slot. */
   check(origin: string): HostCheckResult {
-    const reason = this.origins.get(normalizeBreakerOrigin(origin))?.quarantineReason
-    return reason ? { quarantined: true, reason } : { quarantined: false }
+    const s = this.origins.get(normalizeBreakerOrigin(origin))
+    if (!s?.quarantineReason) return { quarantined: false }
+    return !s.probing && this.now() >= s.quarantinedUntil ? { quarantined: false, halfOpenProbe: true } : { quarantined: true, reason: s.quarantineReason }
   }
 
-  /** Any HTTP response (any status) proves the origin is live: reset its consecutive-timeout counter. */
+  /** Admission: like `check`, but an expired cooldown claims the single half-open probe slot (concurrent callers fail fast). */
+  admit(origin: string): HostCheckResult {
+    const res = this.check(origin)
+    if (res.halfOpenProbe) this.state(origin).probing = true
+    return res
+  }
+
+  /** Any HTTP response (any status) proves the origin is live: reset its counter and close any quarantine. */
   recordSuccess(origin: string): void {
     const s = this.state(origin)
     s.responses += 1
     s.consecutive = 0
+    if (s.quarantineReason) { s.quarantineReason = null; s.trips = 0; s.recoveries += 1 }
+    s.probing = false
   }
+
+  /** A rate-limit deferral is neither a hang nor proof of life: it only releases a half-open probe slot. */
+  recordThrottled(origin: string): void {
+    const s = this.state(origin)
+    s.throttled += 1
+    s.probing = false
+  }
+
+  /** Non-timeout, non-response failure (denied, aborted…): release a claimed half-open probe slot without a verdict. */
+  releaseProbe(origin: string): void { this.state(origin).probing = false }
 
   recordTimeout(origin: string, detail?: string): HostTimeoutRecord {
     const s = this.state(origin)
     s.timeouts += 1
     s.consecutive += 1
-    if (s.quarantineReason) return { newlyQuarantined: false, count: s.consecutive, reason: s.quarantineReason }
-    if (s.consecutive < this.maxConsecutiveTimeouts) return { newlyQuarantined: false, count: s.consecutive }
+    const halfOpenFailure = s.probing
+    s.probing = false
+    if (s.quarantineReason && !halfOpenFailure) return { newlyQuarantined: false, count: s.consecutive, reason: s.quarantineReason }
+    if (!halfOpenFailure && s.consecutive < this.maxConsecutiveTimeouts) return { newlyQuarantined: false, count: s.consecutive }
+    s.trips += 1
+    const cooldown = Math.min(MAX_QUARANTINE_COOLDOWN_MS, this.quarantineCooldownMs * 2 ** Math.min(16, s.trips - 1))
+    s.quarantinedUntil = this.now() + cooldown
     const suffix = detail ? `: ${detail.replace(/[\r\n\0]+/g, ' ').slice(0, 160)}` : ''
-    s.quarantineReason = `${s.consecutive} consecutive request timeouts (>${this.requestTimeoutMs}ms)${suffix}`
-    return { newlyQuarantined: true, count: s.consecutive, reason: s.quarantineReason }
+    s.quarantineReason = `${s.consecutive} consecutive request timeouts (>${this.requestTimeoutMs}ms); half-open retry in ${Math.round(cooldown / 1000)}s${suffix}`
+    return { newlyQuarantined: !halfOpenFailure, count: s.consecutive, reason: s.quarantineReason }
   }
 
   quarantinedOrigins(): string[] {
@@ -135,7 +195,7 @@ export class HostTimeoutBreaker {
   originStats(): HostBreakerOriginStats[] {
     return [...this.origins].map(([origin, s]) => ({
       origin, responses: s.responses, timeouts: s.timeouts, consecutiveTimeouts: s.consecutive,
-      quarantined: s.quarantineReason !== null, ...(s.quarantineReason ? { reason: s.quarantineReason } : {}),
+      quarantined: s.quarantineReason !== null, throttled: s.throttled, recoveries: s.recoveries, ...(s.quarantineReason ? { reason: s.quarantineReason } : {}),
     }))
   }
 }
@@ -147,11 +207,14 @@ export class HostTimeoutBreaker {
 export async function sendThroughHostBreaker<T>(breaker: HostTimeoutBreaker, origin: string, opts: {
   readonly aborted: () => boolean; readonly emitQuarantined: (message: string, detail: Record<string, string | number>) => void
 }, send: () => Promise<T>): Promise<T> {
-  const key = normalizeBreakerOrigin(origin), q = breaker.check(key)
+  const key = normalizeBreakerOrigin(origin), q = breaker.admit(key)
   if (q.quarantined) throw new HostQuarantinedError(key, q.reason ?? 'consecutive request timeouts')
   let out: T
   try { out = await send() } catch (err) {
-    const rec = !opts.aborted() && isTimeoutError(err) ? breaker.recordTimeout(key, err instanceof Error ? err.message : String(err)) : null
+    const throttled = isThrottleError(err)
+    if (throttled) breaker.recordThrottled(key)
+    const rec = !throttled && !opts.aborted() && isTimeoutError(err) ? breaker.recordTimeout(key, err instanceof Error ? err.message : String(err)) : null
+    if (!rec && !throttled) breaker.releaseProbe(key)
     if (rec?.newlyQuarantined) {
       opts.emitQuarantined(`Quarantined ${key} after ${rec.count} consecutive request timeouts; further probes fail fast.`,
         { origin: key, consecutiveTimeouts: rec.count, reason: rec.reason ?? 'consecutive request timeouts', requestTimeoutMs: breaker.requestTimeoutMs })
@@ -163,6 +226,8 @@ export async function sendThroughHostBreaker<T>(breaker: HostTimeoutBreaker, ori
 }
 
 /** Honest report outcome for one probed/quarantined origin. */
-export const hostCoverageOutcome = (st: HostBreakerOriginStats): string => st.quarantined
+export const hostCoverageOutcome = (st: HostBreakerOriginStats): string => [st.quarantined
   ? `Quarantined (timed out): ${st.timeouts} request timeout(s), ${st.responses} response(s) before quarantine.`
-  : `Probed (${st.responses} request${st.responses === 1 ? '' : 's'}) by the Option 7 v9 sweep.`
+  : `Probed (${st.responses} request${st.responses === 1 ? '' : 's'}) by the Option 7 v9 sweep.`,
+st.throttled > 0 ? `Rate-limited (deferred by Retry-After) ${st.throttled} time(s).` : '',
+st.recoveries > 0 ? `Recovered from quarantine ${st.recoveries} time(s) via half-open probe.` : ''].filter(Boolean).join(' ')
