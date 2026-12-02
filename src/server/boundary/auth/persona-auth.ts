@@ -3,6 +3,7 @@ import { isLocalLabEnvEnabled } from '../../../domain.ts'
 import type { PersonaLoginAdapter, PersonaLoginConfig } from '../../../domain.ts'
 import { createHmac } from 'node:crypto'
 import { BrowserRefreshAbortedError, isBrowserRefreshAbortedError, isPersonaRefreshCancellation } from './refresh-abort.ts'
+import { collectRunModifiedPaths } from './run-modified-paths.ts'
 import {
   BrowserSessionRefreshBlockedError,
   isVerifyPathModifiedByRun,
@@ -2544,37 +2545,22 @@ export class PersonaAuthManager {
     const runIdsForWrites = scopedRunId
       ? [scopedRunId]
       : activeRunRows.map(r => r.id)
-    const modifiedPathsSet = new Set<string>()
-    if (runIdsForWrites.length > 0) {
-      const readOnlyMethods = ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'get', 'head', 'options', 'trace']
-      const writeRows = storage.db
-        .select({
-          origin: brokerExchanges.origin,
-          finalOrigin: brokerExchanges.finalOrigin,
-          pathAndQuery: brokerExchanges.pathAndQuery,
-        })
-        .from(brokerExchanges)
-        .where(and(
-          inArray(brokerExchanges.runId, runIdsForWrites),
-          notInArray(brokerExchanges.method, readOnlyMethods),
-        ))
-        .all()
-      for (const row of writeRows) {
-        const path = row.pathAndQuery?.trim()
-        if (!path || !path.startsWith('/')) continue
-        const normOrigin = normalizeScopeOrigin(row.origin)
-        if (normOrigin) modifiedPathsSet.add(`${normOrigin}${path}`)
-        const normFinal = normalizeScopeOrigin(row.finalOrigin)
-        if (normFinal && normFinal !== normOrigin) {
-          modifiedPathsSet.add(`${normFinal}${path}`)
-        }
-      }
-    }
+    // C7-B: origin-scoped, 2xx/3xx-only write set (see collectRunModifiedPaths).
+    const writeRows = runIdsForWrites.length === 0 ? [] : storage.db
+      .select({
+        origin: brokerExchanges.origin,
+        method: brokerExchanges.method,
+        pathAndQuery: brokerExchanges.pathAndQuery,
+        status: brokerExchanges.status,
+      })
+      .from(brokerExchanges)
+      .where(and(
+        inArray(brokerExchanges.runId, runIdsForWrites),
+        notInArray(brokerExchanges.method, ['GET', 'HEAD', 'OPTIONS', 'TRACE', 'get', 'head', 'options', 'trace']),
+      ))
+      .all()
 
-    return {
-      scopePolicy,
-      modifiedPaths: [...modifiedPathsSet],
-    }
+    return { scopePolicy, modifiedPaths: collectRunModifiedPaths(writeRows) }
   }
 
   /**
