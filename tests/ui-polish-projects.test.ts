@@ -347,7 +347,7 @@ async function nativeSearchCancelSuppressed(page: Page, selector: string): Promi
 async function connectGithubCardGeometry(page: Page, scope: string) {
   return page.$eval(scope, root => {
     const badge = [...root.querySelectorAll('span')].find(el => el.textContent?.trim() === 'Recommended')
-    const cta = [...root.querySelectorAll('a')].find(el => el.textContent?.includes('Connect in Settings'))
+    const cta = root.querySelector('[data-slot=github-inline-connect-cta]')
     const copy = [...root.querySelectorAll('span')].find(el => el.textContent?.startsWith('Add source code'))
     return {
       badgeClipped: badge ? badge.scrollWidth > badge.clientWidth + 1 : true,

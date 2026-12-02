@@ -1,8 +1,10 @@
-import { Link } from '@tanstack/react-router'
-import { useEffect, useId, useRef, useState } from 'react'
+import { Link, useRouter } from '@tanstack/react-router'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { listGithubRepositories } from '../../actions.ts'
 import { cn } from '../../lib/cn.ts'
 import type { GithubAppInstallationSummary } from '../../shared/github-types.ts'
+import { adoptLoaderStatus } from '../github/github-inline-connect.ts'
+import { GithubInlineConnect, GithubMarkIcon, type GithubInlineConnected } from '../github/GithubInlineConnect.tsx'
 import { Icon } from '../run/icons.tsx'
 import { Badge } from '../ui/badge.tsx'
 import { Button, buttonVariants } from '../ui/button.tsx'
@@ -38,26 +40,6 @@ const MAX_SYNC_REPOS = 20
 function connectionBadge(status: GithubPatStatusSummary): string {
   if (status.login) return `@${status.login}`
   return 'Connected'
-}
-
-/** Crisp 16px monochrome GitHub mark for compact connected header bar. */
-function GithubMarkIcon() {
-  return (
-    <svg
-      className="block flex-none text-fg-muted"
-      width="16"
-      height="16"
-      viewBox="0 0 16 16"
-      fill="currentColor"
-      aria-hidden="true"
-    >
-      <path
-        fillRule="evenodd"
-        clipRule="evenodd"
-        d="M8 1C4.13 1 1 4.13 1 8c0 3.09 2.01 5.71 4.79 6.64.35.06.48-.15.48-.34 0-.17-.01-.72-.01-1.31-1.76.32-2.21-.43-2.35-.83-.08-.2-.42-.83-.72-.99-.24-.13-.59-.46-.01-.47.55-.01.94.51 1.07.72.63 1.05 1.63.76 2.03.58.06-.45.25-.76.45-.93-1.56-.18-3.19-.78-3.19-3.47 0-.76.27-1.39.72-1.88-.07-.18-.32-.89.07-1.85 0 0 .59-.19 1.93.72a6.7 6.7 0 0 1 3.51 0c1.34-.91 1.93-.72 1.93-.72.39.96.14 1.67.07 1.85.45.49.72 1.11.72 1.88 0 2.7-1.64 3.29-3.2 3.47.25.22.47.64.47 1.3 0 .94-.01 1.69-.01 1.93 0 .19.13.41.48.34A7.002 7.002 0 0 0 15 8c0-3.87-3.13-7-7-7Z"
-      />
-    </svg>
-  )
 }
 
 /** sessionStorage key for the in-progress New project draft (non-secret fields only). */
@@ -151,13 +133,40 @@ export function CreateProjectGithubBlock({
   const [search, setSearch] = useState('')
   const [error, setError] = useState('')
   const [expanded, setExpanded] = useState(false)
+  const [focusPicker, setFocusPicker] = useState(false)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const panelId = useId()
+  const router = useRouter()
   useRestoreProjectDraft(rootRef)
 
   useEffect(() => {
-    setPatStatus(initialPatStatus)
+    setPatStatus(prev => adoptLoaderStatus(prev, initialPatStatus))
   }, [initialPatStatus])
+
+  // After an inline connect, hand focus to the repo search once the list is on screen.
+  useEffect(() => {
+    if (!focusPicker || !expanded || !reposLoaded) return
+    setFocusPicker(false)
+    rootRef.current?.querySelector<HTMLInputElement>('input[type=search]')?.focus()
+  }, [focusPicker, expanded, reposLoaded])
+
+  /** Swaps the inline connect card for the repo picker in place: no navigation, form fields untouched. */
+  const handleInlineConnected = useCallback((result: GithubInlineConnected) => {
+    setError('')
+    setSearch('')
+    setPatStatus(result.status)
+    if (result.via === 'pat') {
+      setRepos(result.repos)
+      setReposLoaded(true)
+      if (result.repos.length === 1) onChangeSelectedRepos([result.repos[0]!.fullName])
+    } else {
+      setReposLoaded(false)
+    }
+    setExpanded(true)
+    setFocusPicker(true)
+    // Refresh loader data so a re-opened New project modal sees the connection; inputs are uncontrolled and keep their values.
+    void router.invalidate().catch(() => {})
+  }, [onChangeSelectedRepos, router])
 
   useEffect(() => {
     if (!patStatus.configured || reposLoaded) return
@@ -207,36 +216,22 @@ export function CreateProjectGithubBlock({
 
   if (!patStatus.configured) {
     return (
-      <div
-        ref={rootRef}
-        data-slot="create-project-github"
-        className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-card border border-line-2 bg-sunk py-[5px] pl-3 pr-[5px] dark:bg-raise"
-      >
-        <GithubMarkIcon />
-        <strong className="flex-none text-[12.5px] font-semibold leading-[18px] text-fg">Connect GitHub</strong>
-        <Badge className="h-[18px] shrink-0 bg-panel text-[11px] font-medium tracking-[0.01em] text-fg-muted">
-          Recommended
-        </Badge>
-        <span
-          className="min-w-0 flex-[1_1_120px] truncate text-[12px] font-normal leading-[17px] text-fg-muted"
-          title="Add source code to find deeper vulnerabilities. Connect GitHub in Settings anytime; your draft is kept."
-        >
-          Add source code to find deeper vulnerabilities.
-        </span>
-        <Link
-          to="/settings"
-          search={{}}
-          onClick={() => persistDraftFrom(rootRef.current)}
-          className={cn(
-            buttonVariants({ variant: 'outline' }),
-            'flex-none no-underline max-[520px]:w-full max-[520px]:justify-center',
-            disabled && 'pointer-events-none opacity-50',
-          )}
-        >
-          <span>Connect in Settings</span>
-          <Icon name="arrowR" size={13} />
-        </Link>
-      </div>
+      <GithubInlineConnect
+        rootRef={rootRef}
+        deviceFlowConfigured={patStatus.githubDeviceFlowConfigured}
+        disabled={disabled}
+        onConnected={handleInlineConnected}
+        settingsLink={(
+          <Link
+            to="/settings"
+            search={{}}
+            onClick={() => persistDraftFrom(rootRef.current)}
+            className={cn(settingsLinkClass, 'h-auto min-h-6 whitespace-normal px-0 hover:bg-transparent hover:text-fg', disabled && 'pointer-events-none opacity-50')}
+          >
+            Manage in Settings
+          </Link>
+        )}
+      />
     )
   }
 

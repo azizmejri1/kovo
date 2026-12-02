@@ -352,7 +352,6 @@ test('A8/B6: Inventory unifies reversible toggle + delete & hides Prepared JSON;
 test('B4/C: Settings sidebar rename, GitHub UI consolidation to /settings, liveGithubStatus fix, project.id keying, persona pruning, and sync error banner', () => {
   const shellSrc = readSrc('src/components/shell/AppShell.tsx')
   const sourcesSrc = readSrc('src/components/project/ProjectSourcesTab.tsx')
-  const createGhSrc = readSrc('src/components/project/CreateProjectGithubBlock.tsx')
   const projRouteSrc = readSrc('src/routes/projects.$projectId.tsx')
   const indexRouteSrc = readSrc('src/routes/index.tsx')
 
@@ -360,16 +359,15 @@ test('B4/C: Settings sidebar rename, GitHub UI consolidation to /settings, liveG
   assert.doesNotMatch(shellSrc, />Model settings</)
   assert.match(shellSrc, /<span className="min-w-0 flex-1 truncate">Settings<\/span>/)
 
-  // B4: ProjectSourcesTab & CreateProjectGithubBlock delegate PAT/Device-Flow management to /settings
+  // B4: ProjectSourcesTab delegates PAT/Device-Flow management to /settings
   assert.doesNotMatch(sourcesSrc, /useGithubDeviceFlow/)
   assert.doesNotMatch(sourcesSrc, /\bsaveGithubToken\b/)
   assert.doesNotMatch(sourcesSrc, /\bclearGithubToken\b/)
   assert.match(sourcesSrc, /to="\/settings"/)
   assert.doesNotMatch(sourcesSrc, /\bgithubPatStatus\./, 'ProjectSourcesTab must read liveGithubStatus instead of stale githubPatStatus')
 
-  assert.doesNotMatch(createGhSrc, /useGithubDeviceFlow/)
-  assert.doesNotMatch(createGhSrc, /\bsaveGithubToken\b/)
-  assert.match(createGhSrc, /to="\/settings"/)
+  // New project connects GitHub inline (GITHUB-ONBOARD-UX a); behaviour is covered by
+  // tests/ui-github-inline-onboard.test.ts instead of source-text assertions.
 
   // C: project.id keying, deleted persona ID filtering, activeRunsCount uses derived RunActivity, syncError banner
   assert.match(projRouteSrc, /<ProjectPageContent\s+key=\{data\.project\.id\}/)
