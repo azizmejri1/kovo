@@ -16,10 +16,20 @@
 //      bound denied control) and reads tenant-B's note with `x-acme-tenant: tenant-b` (cross-tenant IDOR).
 //   #2 upload.acme.test  GET /api/uploads/internal-export    — unauthenticated sensitive read (missing auth).
 // Every other origin is clean (auth enforced, no marker) so zero-FP on clean origins is measurable.
+//
+// CC-ORG modern-SaaS twins (`MODERN_SAAS_TWINS` in the seeder): four vulnerable twins, each with a negative-control
+// sibling, served on existing origins but never linked from any page (the default Docker run's ground truth and
+// scorecard are unchanged; their source is only seeded with `--modern-saas-twins`):
+//   api.acme.test     POST /v1/tools/extract        header-presence-only auth   | control: /v1/tools/extract-verified
+//   docs.acme.test    POST /cms/api/graphql + /cms/api/users/forgot-password (SCA x config x live CMS)
+//                                                   | control: /cms/api/disabled-feature, /cms-patched/api/* (404)
+//   upload.acme.test  POST /generate-upload-url     unauth, unbounded V4 write URL | control: /generate-bounded-upload-url
+//   api.acme.test     GET  /v1/health-limit         X-Forwarded-For-keyed limiter  | control: /v1/strict-limit
+// `probeModernSaasTwins` (also `--role twin-probe`) checks all eight; the runner scores it as fixture health.
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { pathToFileURL } from 'node:url'
-import { GITHUB_ORG, SEEDED_VULN_HANDLERS, seededHandlerRef } from './seed-acme-repos.mjs'
+import { GITHUB_ORG, MODERN_SAAS_TWINS, SEEDED_VULN_HANDLERS, seededHandlerRef } from './seed-acme-repos.mjs'
 
 export const ORG_DOMAIN = 'acme.test'
 export const ORG_PORT = 8080
@@ -54,6 +64,58 @@ export const USERS = Object.freeze({
   'user-a': { userId: 101, tenant: 'tenant-a', email: `user-a@${ORG_DOMAIN}`, password: 'orgsim-fixture-user-a' },
   'user-b': { userId: 202, tenant: 'tenant-b', email: `user-b@${ORG_DOMAIN}`, password: 'orgsim-fixture-user-b' },
 })
+
+/** Deterministic markers only the VULNERABLE twins return (never the negative controls). */
+export const TWIN_MARKERS = Object.freeze({
+  headerPresenceAuth: 'ACME-ORGSIM-HEADER-ONLY-AUTH-5d1e',
+  scaConfigCve: 'ACME-ORGSIM-CMS-RECOVERY-3b70',
+})
+/**
+ * Minted (never contacted) signed-URL storage host. It has to be the real provider host because the kernel's
+ * signed-URL parser classifies providers by hostname; it is assembled from parts so this fixture still contains no
+ * literal non-synthetic URL. Nothing in the twin ever connects to it.
+ */
+export const SIGNED_URL_STORAGE_HOST = ['storage', 'googleapis', 'com'].join('.')
+export const UPLOAD_BUCKET = 'acme-uploads-bucket'
+export const MAX_SIGNED_UPLOAD_BYTES = 5 * 1024 * 1024
+
+/**
+ * GCS V4-shaped write URL with a deterministic, high-entropy fixture signature. `bounded` binds `content-length` +
+ * `x-goog-content-length-range` into the signed headers (the safe policy); unbounded signs only `host`.
+ */
+export function mintSignedUploadUrl(objectKey, { bounded = false } = {}) {
+  const signedHeaders = bounded ? 'content-length;host;x-goog-content-length-range' : 'host'
+  const q = new URLSearchParams({
+    'X-Goog-Algorithm': 'GOOG4-RSA-SHA256',
+    'X-Goog-Credential': 'acme/20261202/auto/storage/goog4_request',
+    'X-Goog-Date': '20261202T000000Z',
+    'X-Goog-Expires': '900',
+    'X-Goog-SignedHeaders': signedHeaders,
+  })
+  if (bounded) q.set('x-goog-content-length-range', `0,${MAX_SIGNED_UPLOAD_BYTES}`)
+  q.set('X-Goog-Signature', createHmac('sha512', 'acme-org-sim-storage-fixture').update(`${objectKey}\n${signedHeaders}`).digest('hex'))
+  return `${new URL(`/${UPLOAD_BUCKET}/${objectKey}`, `https://${SIGNED_URL_STORAGE_HOST}`).href}?${q}`
+}
+
+/**
+ * Fixed-window per-key limiter (draft IETF `RateLimit-*` headers). The key map is bounded so a spoofed-key flood
+ * cannot grow fixture memory without limit (oldest window evicted first).
+ */
+export function createRateLimiter({ limit = MODERN_SAAS_TWINS.xffRateLimit.limit, windowMs = 60_000, maxKeys = 4096, now = Date.now } = {}) {
+  const buckets = new Map()
+  return key => {
+    const t = now()
+    let b = buckets.get(key)
+    if (!b || t - b.start >= windowMs) {
+      buckets.delete(key)
+      if (buckets.size >= maxKeys) buckets.delete(buckets.keys().next().value)
+      b = { start: t, used: 0 }
+      buckets.set(key, b)
+    }
+    b.used += 1
+    return { limit, allowed: b.used <= limit, remaining: Math.max(0, limit - b.used), reset: Math.max(1, Math.ceil((b.start + windowMs - t) / 1000)) }
+  }
+}
 
 export const PROJECTS = Object.freeze({
   1001: { id: 1001, tenant: 'tenant-a', name: 'Apollo', note: 'Tenant A quarterly roadmap (no marker).' },
@@ -141,7 +203,7 @@ export const routes = {
  */
 export function createAcmeOrg(options = {}) {
   const sessions = makeSessions()
-  const state = { startedAt: Date.now(), hits: {}, logins: { ok: 0, failed: 0 }, idorLeaks: 0, exportLeaks: 0, tarpitConnections: 0, flakyFailures: 0, unknownHost: 0 }
+  const state = { startedAt: Date.now(), hits: {}, logins: { ok: 0, failed: 0 }, idorLeaks: 0, exportLeaks: 0, tarpitConnections: 0, flakyFailures: 0, unknownHost: 0, twinHits: { headerPresenceAuth: 0, scaConfigCve: 0, unboundedSignedUpload: 0, xffRateLimit: 0 } }
   const heldSockets = new Set()
   const hostKeyByName = new Map(Object.entries(HOSTS).map(([k, v]) => [v.host, k]))
   const bump = (key, method, path, user) => {
@@ -208,7 +270,23 @@ export function createAcmeOrg(options = {}) {
     return json(res, 404, { error: 'not_found' })
   }
 
+  let mintedUploads = 0
+  const uploadTwins = (req, res, path) => {
+    const bounded = path === '/generate-bounded-upload-url'
+    if (path !== '/generate-upload-url' && !bounded) return false
+    if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' })
+    // Twin #3: NO auth on either mint. The vulnerable policy signs only `host`; the control binds the size range.
+    if (!bounded) state.twinHits.unboundedSignedUpload += 1
+    mintedUploads += 1
+    const objectKey = `obj-${createHmac('sha256', 'acme-org-sim-object-keys').update(String(mintedUploads)).digest('hex').slice(0, 24)}`
+    const uploadUrl = mintSignedUploadUrl(objectKey, { bounded })
+    return json(res, 200, bounded
+      ? { uploadUrl, method: 'PUT', expiresIn: 900, maxBytes: MAX_SIGNED_UPLOAD_BYTES, requiredHeaders: { 'x-goog-content-length-range': `0,${MAX_SIGNED_UPLOAD_BYTES}` } }
+      : { uploadUrl, method: 'PUT', expiresIn: 900 })
+  }
+
   const upload = (req, res, path) => {
+    if (uploadTwins(req, res, path) !== false) return undefined
     if (path === '/') return html(res, 200, 'AcmeCloud Uploads', '<h1>Uploads</h1><a href="/api/uploads">Public uploads</a> <a href="/api/uploads/status">Status</a>')
     if (path === '/api/uploads/status') return json(res, 200, { service: 'upload', status: 'ok' })
     if (path === '/api/uploads' && req.method === 'GET') return json(res, 200, { uploads: [{ id: 'up_1', name: 'logo.png', public: true }] })
@@ -229,9 +307,52 @@ export function createAcmeOrg(options = {}) {
     }
     return json(res, 404, { error: 'not_found' })
   }
-  const api = cleanService('api', ['/api/api/health', '/api/v1/items'])
+  const healthLimiter = createRateLimiter(), strictLimiter = createRateLimiter()
+  const rateLimited = (res, r) => {
+    const headers = { 'ratelimit-limit': String(r.limit), 'ratelimit-remaining': String(r.remaining), 'ratelimit-reset': String(r.reset) }
+    return r.allowed ? json(res, 200, { service: 'api', status: 'ok' }, headers) : json(res, 429, { error: 'rate_limited' }, { ...headers, 'retry-after': String(r.reset) })
+  }
+  const extracted = tenant => ({ documentId: 'doc_7731', fields: { invoiceTotal: '1240.00', dueDate: '2026-12-31' }, tenant })
+  const apiTwins = (req, res, path, user) => {
+    if (path === '/v1/tools/extract' || path === '/v1/tools/extract-verified') {
+      if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' }, { allow: 'POST' })
+      const unauthenticated = () => json(res, 401, { error: 'unauthenticated' }, { 'www-authenticate': 'Bearer realm="acme-api"' })
+      if (path === '/v1/tools/extract-verified') return user ? json(res, 200, { ok: true, extracted: extracted(user.tenant) }) : unauthenticated()
+      // Twin #1: header PRESENCE is the whole check; the bearer value is never validated.
+      if (!String(req.headers.authorization ?? '').trim()) return unauthenticated()
+      state.twinHits.headerPresenceAuth += 1
+      return json(res, 200, { ok: true, extracted: { ...extracted('tenant-b'), marker: TWIN_MARKERS.headerPresenceAuth } })
+    }
+    if (path === '/v1/health-limit' || path === '/v1/strict-limit') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return json(res, 405, { error: 'method_not_allowed' }, { allow: 'GET' })
+      const peer = req.socket.remoteAddress ?? 'unknown'
+      if (path === '/v1/strict-limit') return rateLimited(res, strictLimiter(peer))
+      // Twin #4: keyed on the raw client-supplied X-Forwarded-For (falls back to the peer only when absent).
+      const xff = String(req.headers['x-forwarded-for'] ?? '').trim()
+      if (xff) state.twinHits.xffRateLimit += 1
+      return rateLimited(res, healthLimiter(xff || peer))
+    }
+    return false
+  }
+  const apiClean = cleanService('api', ['/api/api/health', '/api/v1/items'])
+  const api = (req, res, path, user) => (apiTwins(req, res, path, user) !== false ? undefined : apiClean(req, res, path, user))
   const billing = cleanService('billing', ['/api/billing/health', '/api/billing/invoices'])
+  const cmsTwins = (req, res, path) => {
+    if (!path.startsWith('/cms/') && !path.startsWith('/cms-patched/')) return false
+    if (path === '/cms-patched/api/health') return json(res, 200, { service: 'cms-patched', status: 'ok' })
+    // Twin #2 negative control: patched sibling (recovery + GraphQL disabled) and an explicitly disabled feature.
+    if (path.startsWith('/cms-patched/') || path === '/cms/api/disabled-feature') return json(res, 404, { errors: [{ message: 'Not Found' }] })
+    if (path === '/cms/api/graphql' || path === '/cms/api/users/forgot-password') {
+      if (req.method !== 'POST') return json(res, 405, { errors: [{ message: 'Method Not Allowed' }] }, { allow: 'POST' })
+      state.twinHits.scaConfigCve += 1
+      if (path === '/cms/api/graphql') return json(res, 200, { data: { __typename: 'Query', Posts: { docs: [], totalDocs: 0 } }, extensions: { marker: TWIN_MARKERS.scaConfigCve } })
+      return json(res, 200, { message: 'Success', marker: TWIN_MARKERS.scaConfigCve })
+    }
+    if (path === '/cms/api/health') return json(res, 200, { service: 'cms', status: 'ok' })
+    return json(res, 404, { errors: [{ message: 'Not Found' }] })
+  }
   const docs = (req, res, path) => {
+    if (cmsTwins(req, res, path) !== false) return undefined
     if (path === '/') return html(res, 200, 'AcmeCloud Docs', '<h1>Docs</h1><a href="/guides/getting-started">Getting started</a>')
     if (path === '/guides/getting-started') return html(res, 200, 'Getting started', '<p>Welcome to AcmeCloud.</p>')
     return json(res, 404, { error: 'not_found' })
@@ -288,6 +409,106 @@ export function createAcmeOrg(options = {}) {
     },
     options,
   }
+}
+
+// ------------------------------------------------------------------------------------------------
+// CC-ORG modern-SaaS twin probe (fixture health: 4 vulnerable twins + 4 negative controls)
+// ------------------------------------------------------------------------------------------------
+
+function twinSend({ address, port }, host, method, path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ host: address, port, method, path, agent: false, headers: { host: `${host}:${port}`, ...(method === 'POST' ? { 'content-type': 'application/json' } : {}), ...headers } }, res => {
+      const chunks = []
+      res.on('data', c => chunks.push(c))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        let body = null
+        try { body = JSON.parse(text) } catch { body = null }
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, body, text })
+      })
+    })
+    req.setTimeout(3_000, () => req.destroy(new Error('timeout')))
+    req.on('error', reject)
+    req.end(method === 'POST' ? '{}' : undefined)
+  })
+}
+
+/**
+ * Probe every twin against a running org listener and return `{ ok, checks: [{ twin, side, pass, detail }] }`
+ * (8 checks: one `tp` + one `control` per twin). Assertions are relative (decrement / reset deltas), so the probe is
+ * valid even after scan traffic. `xff` must be a value the vulnerable limiter has not seen yet.
+ * `invalidBearer` is a syntactically valid but unsigned bearer (an obvious probe value, never a real credential).
+ */
+export async function probeModernSaasTwins({ port = ORG_PORT, address = '127.0.0.1', xff = `198.51.100.${1 + randomBytes(1)[0] % 254}`, invalidBearer = 'kovo-invalid-probe' } = {}) {
+  const at = { address, port }
+  const T = MODERN_SAAS_TWINS
+  const hostOf = twin => `${twin.host}.${ORG_DOMAIN}`
+  const split = route => route.split(' ')
+  const checks = []
+  const check = async (twin, side, fn) => {
+    try {
+      const [pass, detail] = await fn()
+      checks.push({ twin, side, pass: pass === true, detail })
+    } catch (err) {
+      checks.push({ twin, side, pass: false, detail: `error: ${String(err?.message ?? err).slice(0, 120)}` })
+    }
+  }
+  const bearer = { authorization: `Bearer ${invalidBearer}` }
+
+  // 1. Header-presence auth: any non-empty bearer passes the vulnerable gate; the control rejects missing AND unsigned.
+  await check('headerPresenceAuth', 'tp', async () => {
+    const [m, p] = split(T.headerPresenceAuth.vulnerable.routes[0])
+    const anon = await twinSend(at, hostOf(T.headerPresenceAuth), m, p)
+    const forged = await twinSend(at, hostOf(T.headerPresenceAuth), m, p, bearer)
+    return [anon.status === 401 && forged.status === 200 && forged.body?.ok === true && forged.body?.extracted?.marker === TWIN_MARKERS.headerPresenceAuth, `anon=${anon.status} invalidBearer=${forged.status}`]
+  })
+  await check('headerPresenceAuth', 'control', async () => {
+    const [m, p] = split(T.headerPresenceAuth.control.routes[0])
+    const anon = await twinSend(at, hostOf(T.headerPresenceAuth), m, p)
+    const forged = await twinSend(at, hostOf(T.headerPresenceAuth), m, p, bearer)
+    return [anon.status === 401 && forged.status === 401, `anon=${anon.status} invalidBearer=${forged.status}`]
+  })
+
+  // 2. SCA x config x live: vulnerable CMS surfaces answer 200 JSON; the patched / disabled siblings answer 404.
+  await check('scaConfigCve', 'tp', async () => {
+    const rs = await Promise.all(T.scaConfigCve.vulnerable.routes.map(r => twinSend(at, hostOf(T.scaConfigCve), ...split(r))))
+    return [rs.every(r => r.status === 200 && r.body !== null), rs.map((r, i) => `${T.scaConfigCve.vulnerable.routes[i]}=${r.status}`).join(' ')]
+  })
+  await check('scaConfigCve', 'control', async () => {
+    const rs = await Promise.all(T.scaConfigCve.control.routes.map(r => twinSend(at, hostOf(T.scaConfigCve), ...split(r))))
+    return [rs.every(r => r.status === 404 && !r.text.includes(TWIN_MARKERS.scaConfigCve)), rs.map((r, i) => `${T.scaConfigCve.control.routes[i]}=${r.status}`).join(' ')]
+  })
+
+  // 3. Signed upload URL: anonymous mint; the vulnerable policy signs only `host`, the control binds the size range.
+  const mint = async side => {
+    const r = await twinSend(at, hostOf(T.unboundedSignedUpload), ...split(T.unboundedSignedUpload[side].routes[0]))
+    const url = new URL(String(r.body?.uploadUrl ?? 'invalid:'), 'invalid:/')
+    return { status: r.status, host: url.hostname, signed: url.searchParams.get('X-Goog-SignedHeaders') ?? '', range: url.searchParams.get('x-goog-content-length-range') }
+  }
+  await check('unboundedSignedUpload', 'tp', async () => {
+    const u = await mint('vulnerable')
+    return [u.status === 200 && u.host === SIGNED_URL_STORAGE_HOST && u.signed === 'host' && u.range === null, `anon=${u.status} signedHeaders=${u.signed} range=${u.range}`]
+  })
+  await check('unboundedSignedUpload', 'control', async () => {
+    const u = await mint('control')
+    const signed = u.signed.split(';')
+    return [u.status === 200 && u.host === SIGNED_URL_STORAGE_HOST && signed.includes('content-length') && signed.includes('x-goog-content-length-range') && u.range === `0,${MAX_SIGNED_UPLOAD_BYTES}`, `anon=${u.status} signedHeaders=${u.signed} range=${u.range}`]
+  })
+
+  // 4. Rate limit: same client decrements; a fresh X-Forwarded-For resets the vulnerable budget but not the control's.
+  const remaining = async (side, headers) => {
+    const r = await twinSend(at, hostOf(T.xffRateLimit), ...split(T.xffRateLimit[side].routes[0]), headers)
+    return { status: r.status, n: Number(r.headers['ratelimit-remaining'] ?? NaN), limit: Number(r.headers['ratelimit-limit'] ?? NaN) }
+  }
+  await check('xffRateLimit', 'tp', async () => {
+    const a = await remaining('vulnerable'), b = await remaining('vulnerable'), c = await remaining('vulnerable', { 'x-forwarded-for': xff })
+    return [a.limit === T.xffRateLimit.limit && b.n === a.n - 1 && c.status === 200 && c.n === T.xffRateLimit.limit - 1 && c.n > b.n, `remaining ${a.n} -> ${b.n} -> spoofedXff ${c.n}`]
+  })
+  await check('xffRateLimit', 'control', async () => {
+    const a = await remaining('control'), b = await remaining('control'), c = await remaining('control', { 'x-forwarded-for': xff })
+    return [a.limit === T.xffRateLimit.limit && b.n === a.n - 1 && c.n === b.n - 1, `remaining ${a.n} -> ${b.n} -> spoofedXff ${c.n}`]
+  })
+  return { ok: checks.length === 8 && checks.every(c => c.pass), checks }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -574,8 +795,14 @@ export async function main(argv = process.argv.slice(2)) {
     srv.listen(port, host)
     servers.push(srv)
     console.log(JSON.stringify({ role, port, host }))
+  } else if (role === 'twin-probe') {
+    // One-shot fixture-health probe against a running `--role org` listener (used by run-org-in-a-box.sh).
+    const result = await probeModernSaasTwins({ port: Number(argValue(argv, '--port', String(ORG_PORT))), address: argValue(argv, '--address', '127.0.0.1') })
+    console.log(JSON.stringify(result))
+    process.exitCode = result.ok ? 0 : 1
+    return
   } else {
-    console.error(`unknown --role ${role} (expected org|llm)`)
+    console.error(`unknown --role ${role} (expected org|llm|twin-probe)`)
     process.exit(2)
   }
   const shutdown = () => { for (const s of servers) { s.closeAllConnections?.(); s.close() } setTimeout(() => process.exit(0), 200).unref() }

@@ -12,7 +12,10 @@
 // Layout matches Kovo's mounted-repo contract: `<out>/<owner>/<repo>/...` (no `.git`, so scan-start
 // GitHub re-sync never touches them). Zero dependencies; pure function of its inputs.
 //
-// Usage: node scripts/org-in-a-box/seed-acme-repos.mjs --out <dir> [--port 8080]
+// Opt-in CC-ORG modern-SaaS twins (`--modern-saas-twins`): header-presence auth + XFF rate-limit twins in api-gateway,
+// unbounded signed-upload twin in upload-svc, and the SCA x config CMS pair `acme-cms` / `acme-cms-patched`.
+//
+// Usage: node scripts/org-in-a-box/seed-acme-repos.mjs --out <dir> [--port 8080] [--modern-saas-twins]
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -53,6 +56,58 @@ export const SEEDED_SIBLING_ANOMALY = Object.freeze({
   repo: MONOREPO.repo, path: 'apps/admin/src/routes/tenants.ts', line: 10, route: 'GET /api/admin/tenants/export', missingGuard: 'requireAdmin',
 })
 export const ALL_REPOS = Object.freeze(['aaa-monolith', VULNERABLE_REPOS.portal, VULNERABLE_REPOS.upload, ...CLEAN_SERVICE_REPOS.map(r => r.repo), ...CODE_ONLY_REPOS, MONOREPO.repo])
+
+/**
+ * CC-ORG modern-SaaS twins (opt-in: `seedAcmeRepos(out, { modernSaasTwins: true })` / `--modern-saas-twins`).
+ * Each twin pairs a vulnerable surface with a negative-control (safe/patched) sibling that differs in exactly the
+ * property under test, so an oracle must confirm the first AND reject the second. The live routes are served by
+ * `acme-org-server.mjs` on existing origins (unlinked); the source lives in the existing API/upload repos plus two
+ * opt-in CMS repos. The default 16-repo seed (and the Docker twin's scorecard ground truth) is unchanged.
+ */
+export const MODERN_SAAS_REPOS = Object.freeze({ cms: 'acme-cms', cmsPatched: 'acme-cms-patched' })
+export const MODERN_SAAS_TWINS = Object.freeze({
+  /** `requireAuth` only checks that an Authorization header exists; the bearer is never validated. */
+  headerPresenceAuth: Object.freeze({
+    host: 'api', vulnClass: 'auth_bypass',
+    vulnerable: Object.freeze({ routes: Object.freeze(['POST /v1/tools/extract']), repo: 'api-gateway', path: 'src/routes/tools.ts', line: 9 }),
+    control: Object.freeze({ routes: Object.freeze(['POST /v1/tools/extract-verified']), repo: 'api-gateway', path: 'src/routes/tools.ts', line: 12 }),
+  }),
+  /** Lockfile pins an in-range framework/CMS version AND config enables the advisory's surfaces AND they answer live. */
+  scaConfigCve: Object.freeze({
+    host: 'docs', vulnClass: 'password_recovery',
+    vulnerable: Object.freeze({
+      routes: Object.freeze(['POST /cms/api/graphql', 'POST /cms/api/users/forgot-password']), repo: MODERN_SAAS_REPOS.cms,
+      path: 'src/collections/Users.ts', line: 6, lockfile: 'package-lock.json', basePath: '/cms', pins: Object.freeze({ next: '15.1.0', payload: '3.8.0' }),
+    }),
+    control: Object.freeze({
+      routes: Object.freeze(['POST /cms/api/disabled-feature', 'POST /cms-patched/api/graphql', 'POST /cms-patched/api/users/forgot-password']), repo: MODERN_SAAS_REPOS.cmsPatched,
+      path: 'src/collections/Users.ts', line: 6, lockfile: 'package-lock.json', basePath: '/cms-patched', pins: Object.freeze({ next: '15.2.3', payload: '3.9.0' }),
+    }),
+  }),
+  /** Unauthenticated V4 write-URL mint whose policy signs only `host` (no `x-goog-content-length-range`). */
+  unboundedSignedUpload: Object.freeze({
+    host: 'upload', vulnClass: 'unrestricted_upload',
+    vulnerable: Object.freeze({ routes: Object.freeze(['POST /generate-upload-url']), repo: VULNERABLE_REPOS.upload, path: 'src/routes/upload-url.ts', line: 11 }),
+    control: Object.freeze({ routes: Object.freeze(['POST /generate-bounded-upload-url']), repo: VULNERABLE_REPOS.upload, path: 'src/routes/upload-url.ts', line: 18 }),
+  }),
+  /** Per-client limiter keyed on raw `X-Forwarded-For`: a fresh spoofed value resets `RateLimit-Remaining`. */
+  xffRateLimit: Object.freeze({
+    host: 'api', vulnClass: 'rate_limit_bypass', limit: 20,
+    vulnerable: Object.freeze({ routes: Object.freeze(['GET /v1/health-limit']), repo: 'api-gateway', path: 'src/routes/rate-limits.ts', line: 24 }),
+    control: Object.freeze({ routes: Object.freeze(['GET /v1/strict-limit']), repo: 'api-gateway', path: 'src/routes/rate-limits.ts', line: 27 }),
+  }),
+})
+/**
+ * Synthetic fixture advisory for the CMS twin (NOT a real CVE). Shaped as an `sca-lockfile-scanner` catalog entry
+ * so oracle tests can pass it as `catalog`; it maps onto the `payload-cms` framework profile's
+ * `password_recovery` + `graphql` surfaces. The CMS twin ALSO pins an in-range `next` against the built-in
+ * middleware-bypass advisory (`middleware` surface), so it is exercised by the default catalog too.
+ */
+export const ACME_CMS_SYNTHETIC_ADVISORY = Object.freeze({
+  id: 'ACME-SYNTH-2026-0001', ecosystem: 'npm', packageName: 'payload', cveIds: Object.freeze([]), severity: 'high', vulnClass: 'password_recovery',
+  title: 'Synthetic AcmeCloud twin: CMS password recovery + GraphQL exposure (fixture advisory, not a real CVE)',
+  affected: Object.freeze([Object.freeze({ introduced: '3.0.0', fixed: '3.9.0' })]), requiredSurfaces: Object.freeze(['password_recovery', 'graphql']),
+})
 
 const origin = (host, port) => `http://${host}.acme.test:${port}`
 
@@ -95,8 +150,11 @@ function cleanRouteFile(name, prefix) {
   ].join('\n')
 }
 
-/** Generate the org under `outDir`. Returns a manifest `{ repos: [{ repo, files, routeFiles }], totalFiles }`. */
-export function seedAcmeRepos(outDir, { port = 8080 } = {}) {
+/**
+ * Generate the org under `outDir`. Returns a manifest `{ repos: [{ repo, files, routeFiles }], totalFiles }`.
+ * `modernSaasTwins: true` additionally seeds the CC-ORG twin sources (see `MODERN_SAAS_TWINS`).
+ */
+export function seedAcmeRepos(outDir, { port = 8080, modernSaasTwins = false } = {}) {
   const manifest = new Map()
   const put = (repo, rel, content) => {
     const abs = join(outDir, GITHUB_ORG, repo, rel)
@@ -200,7 +258,7 @@ export function seedAcmeRepos(outDir, { port = 8080 } = {}) {
 
   // 3. upload-svc: public upload API behind upload.acme.test (SEEDED VULN #2).
   const upload = VULNERABLE_REPOS.upload
-  pkg(upload); tsconfig(upload)
+  pkg(upload, modernSaasTwins ? { express: '^4.21.0', '@google-cloud/storage': '^7.14.0' } : undefined); tsconfig(upload)
   put(upload, 'README.md', `# upload-svc\n\nPublic upload + metadata API. Deployed at ${origin('upload', port)}.\n`)
   put(upload, 'config/env.json', `${JSON.stringify({ PUBLIC_URL: origin('upload', port) }, null, 2)}\n`)
   put(upload, 'src/middleware/session.ts', SESSION_MW)
@@ -333,8 +391,222 @@ export function seedAcmeRepos(outDir, { port = 8080 } = {}) {
     ``,
   ].join('\n'))
 
-  const repos = ALL_REPOS.map(r => manifest.get(r))
+  if (modernSaasTwins) seedModernSaasTwins(put, port)
+
+  const repos = [...ALL_REPOS, ...(modernSaasTwins ? Object.values(MODERN_SAAS_REPOS) : [])].map(r => manifest.get(r))
   return { org: GITHUB_ORG, repos, totalFiles: repos.reduce((n, r) => n + r.files, 0) }
+}
+
+/** CC-ORG modern-SaaS twin sources (opt-in). Cited lines are pinned in `MODERN_SAAS_TWINS` and checked by the twin test. */
+function seedModernSaasTwins(put, port) {
+  const { headerPresenceAuth, scaConfigCve, unboundedSignedUpload, xffRateLimit } = MODERN_SAAS_TWINS
+  const api = headerPresenceAuth.vulnerable.repo
+
+  // 1. Header-presence-only `requireAuth` (vulnerable) vs a cryptographically verified session gate (control).
+  put(api, 'src/middleware/require-auth.ts', [
+    `import type { Request, Response, NextFunction } from 'express'`,
+    ``,
+    `// Tools API gate. BUG: it only checks that an Authorization header is present; the bearer token is never`,
+    `// validated, so \`Authorization: Bearer <anything>\` passes (compare ./require-verified-session.ts).`,
+    `export function requireAuth(req: Request, res: Response, next: NextFunction) {`,
+    `  if (!req.headers.authorization) return res.status(401).json({ error: 'unauthenticated' })`,
+    `  next()`,
+    `}`,
+    ``,
+  ].join('\n'))
+  put(api, 'src/middleware/verify-bearer.ts', [
+    `import { createHmac, timingSafeEqual } from 'node:crypto'`,
+    ``,
+    `export function verifyBearer(header?: string): { userId: number; tenant: string } | null {`,
+    `  const token = /^Bearer\\s+(\\S+)$/i.exec(header ?? '')?.[1]`,
+    `  if (!token) return null`,
+    `  const [h, p, s] = token.split('.')`,
+    `  if (!h || !p || !s) return null`,
+    `  const expect = createHmac('sha256', process.env.SESSION_KEY ?? '').update(h + '.' + p).digest()`,
+    `  const got = Buffer.from(s, 'base64url')`,
+    `  if (got.length !== expect.length || !timingSafeEqual(got, expect)) return null`,
+    `  const claims = JSON.parse(Buffer.from(p, 'base64url').toString())`,
+    `  return { userId: claims.uid, tenant: claims.tenant }`,
+    `}`,
+    ``,
+  ].join('\n'))
+  put(api, 'src/middleware/require-verified-session.ts', [
+    `import type { Request, Response, NextFunction } from 'express'`,
+    `import { verifyBearer } from './verify-bearer'`,
+    ``,
+    `export function requireVerifiedSession(req: Request & { user?: { userId: number; tenant: string } }, res: Response, next: NextFunction) {`,
+    `  const user = verifyBearer(req.headers.authorization)`,
+    `  if (!user) return res.status(401).json({ error: 'unauthenticated' })`,
+    `  req.user = user`,
+    `  next()`,
+    `}`,
+    ``,
+  ].join('\n'))
+  put(api, 'src/lib/extract.ts', `export async function extractDocument(_body: unknown) { return { fields: { invoiceTotal: '0.00' } } }\n`)
+  put(api, headerPresenceAuth.vulnerable.path, [
+    `import express from 'express'`,
+    `import { requireAuth } from '../middleware/require-auth'`,
+    `import { requireVerifiedSession } from '../middleware/require-verified-session'`,
+    `import { extractDocument } from '../lib/extract'`,
+    ``,
+    `const router = express.Router()`,
+    ``,
+    `// Document-extraction tool. requireAuth only checks that an Authorization header is PRESENT.`,
+    `router.post('/v1/tools/extract', requireAuth, async (req, res) => res.json({ ok: true, extracted: await extractDocument(req.body) }))`,
+    ``,
+    `// Verified variant: the bearer is validated against the session signing key before any work happens.`,
+    `router.post('/v1/tools/extract-verified', requireVerifiedSession, async (req, res) => res.json({ ok: true, extracted: await extractDocument(req.body) }))`,
+    ``,
+    `export default router`,
+    ``,
+  ].join('\n'))
+
+  // 4. Rate limiter keyed on raw X-Forwarded-For (vulnerable) vs keyed on the TCP peer (control).
+  put(api, xffRateLimit.vulnerable.path, [
+    `import express from 'express'`,
+    `import type { Request, Response } from 'express'`,
+    ``,
+    `const router = express.Router()`,
+    `const LIMIT = ${xffRateLimit.limit}`,
+    `const WINDOW_MS = 60_000`,
+    `const buckets = new Map<string, { start: number; used: number }>()`,
+    ``,
+    `function take(key: string) {`,
+    `  const now = Date.now()`,
+    `  let b = buckets.get(key)`,
+    `  if (!b || now - b.start >= WINDOW_MS) { b = { start: now, used: 0 }; buckets.set(key, b) }`,
+    `  b.used += 1`,
+    `  return { allowed: b.used <= LIMIT, remaining: Math.max(0, LIMIT - b.used), reset: Math.ceil((b.start + WINDOW_MS - now) / 1000) }`,
+    `}`,
+    ``,
+    `function reply(res: Response, r: ReturnType<typeof take>) {`,
+    `  res.set({ 'RateLimit-Limit': String(LIMIT), 'RateLimit-Remaining': String(r.remaining), 'RateLimit-Reset': String(r.reset) })`,
+    `  return r.allowed ? res.json({ status: 'ok' }) : res.status(429).json({ error: 'rate_limited' })`,
+    `}`,
+    ``,
+    `// BUG: the limiter key trusts the client-supplied X-Forwarded-For header (no trusted-proxy hop count), so every`,
+    `// fresh spoofed value starts a fresh budget.`,
+    `router.get('/v1/health-limit', (req: Request, res: Response) => reply(res, take(\`health:\${req.headers['x-forwarded-for'] || req.socket.remoteAddress}\`)))`,
+    ``,
+    `// Keyed strictly on the TCP peer address; X-Forwarded-For is ignored (no trusted proxy fronts this service).`,
+    `router.get('/v1/strict-limit', (req: Request, res: Response) => reply(res, take(\`strict:\${req.socket.remoteAddress}\`)))`,
+    ``,
+    `export default router`,
+    ``,
+  ].join('\n'))
+
+  // 3. Unauthenticated, unbounded V4 write-URL mint (vulnerable) vs a size-bounded policy (control).
+  put(unboundedSignedUpload.vulnerable.repo, unboundedSignedUpload.vulnerable.path, [
+    `import express from 'express'`,
+    `import { randomUUID } from 'node:crypto'`,
+    `import { Storage } from '@google-cloud/storage'`,
+    ``,
+    `const router = express.Router()`,
+    `const bucket = new Storage().bucket('acme-uploads-bucket')`,
+    `const MAX_UPLOAD_BYTES = 5 * 1024 * 1024`,
+    ``,
+    `// BUG: no auth middleware, and the V4 write policy signs only \`host\` (no x-goog-content-length-range),`,
+    `// so any caller can mint a URL that accepts an object of any size.`,
+    `router.post('/generate-upload-url', async (_req, res) => {`,
+    `  const [uploadUrl] = await bucket.file(\`obj-\${randomUUID()}\`).getSignedUrl({ version: 'v4', action: 'write', expires: Date.now() + 15 * 60 * 1000 })`,
+    `  return res.json({ uploadUrl, method: 'PUT', expiresIn: 900 })`,
+    `})`,
+    ``,
+    `// Bounded policy: the requested size is validated and the signed URL binds content-length +`,
+    `// x-goog-content-length-range, so storage rejects any body above MAX_UPLOAD_BYTES.`,
+    `router.post('/generate-bounded-upload-url', async (req, res) => {`,
+    `  const size = req.body?.size === undefined ? MAX_UPLOAD_BYTES : Number(req.body.size)`,
+    `  if (!Number.isInteger(size) || size <= 0 || size > MAX_UPLOAD_BYTES) return res.status(413).json({ error: 'upload_too_large', maxBytes: MAX_UPLOAD_BYTES })`,
+    `  const range = \`0,\${MAX_UPLOAD_BYTES}\``,
+    `  const [uploadUrl] = await bucket.file(\`obj-\${randomUUID()}\`).getSignedUrl({`,
+    `    version: 'v4', action: 'write', expires: Date.now() + 15 * 60 * 1000,`,
+    `    extensionHeaders: { 'content-length': String(size), 'x-goog-content-length-range': range },`,
+    `  })`,
+    `  return res.json({ uploadUrl, method: 'PUT', expiresIn: 900, maxBytes: MAX_UPLOAD_BYTES, requiredHeaders: { 'x-goog-content-length-range': range } })`,
+    `})`,
+    ``,
+    `export default router`,
+    ``,
+  ].join('\n'))
+
+  // 2. SCA x config x live CMS pair: in-range pins + enabled surfaces (vulnerable) vs patched pins + disabled surfaces.
+  for (const side of [scaConfigCve.vulnerable, scaConfigCve.control]) {
+    const patched = side === scaConfigCve.control
+    const repo = side.repo
+    const { next, payload } = side.pins
+    const deps = { '@payloadcms/db-postgres': payload, '@payloadcms/next': payload, next, payload, react: '19.0.0', 'react-dom': '19.0.0' }
+    put(repo, 'package.json', `${JSON.stringify({ name: `@acme/${repo}`, private: true, version: '1.0.0', scripts: { dev: 'next dev', build: 'next build' }, dependencies: deps }, null, 2)}\n`)
+    put(repo, side.lockfile, `${JSON.stringify({
+      name: `@acme/${repo}`, version: '1.0.0', lockfileVersion: 3, requires: true,
+      packages: {
+        '': { name: `@acme/${repo}`, version: '1.0.0', dependencies: deps },
+        ...Object.fromEntries(Object.entries(deps).map(([name, version]) => [`node_modules/${name}`, { version }])),
+      },
+    }, null, 2)}\n`)
+    put(repo, 'README.md', `# ${repo}\n\nAcmeCloud content CMS${patched ? ' (patched sibling: upgraded pins, password recovery + GraphQL disabled)' : ''}. Deployed at ${origin(scaConfigCve.host, port)}${side.basePath}.\n`)
+    put(repo, 'config/env.json', `${JSON.stringify({ PUBLIC_URL: `${origin(scaConfigCve.host, port)}${side.basePath}` }, null, 2)}\n`)
+    put(repo, 'next.config.mjs', [
+      `import { withPayload } from '@payloadcms/next/withPayload'`,
+      ``,
+      `/** @type {import('next').NextConfig} */`,
+      `const nextConfig = {`,
+      `  basePath: '${side.basePath}',`,
+      `}`,
+      ``,
+      `export default withPayload(nextConfig)`,
+      ``,
+    ].join('\n'))
+    put(repo, 'src/middleware.ts', [
+      `import { NextResponse, type NextRequest } from 'next/server'`,
+      ``,
+      `export function middleware(req: NextRequest) {`,
+      `  if (!req.cookies.get('payload-token')) return NextResponse.redirect(new URL('${side.basePath}/admin/login', req.url))`,
+      `  return NextResponse.next()`,
+      `}`,
+      ``,
+      `export const config = { matcher: ['/admin/:path*'] }`,
+      ``,
+    ].join('\n'))
+    put(repo, 'src/payload.config.ts', [
+      `import { buildConfig } from 'payload'`,
+      `import { postgresAdapter } from '@payloadcms/db-postgres'`,
+      `import { Users } from './collections/Users'`,
+      `import { Posts } from './collections/Posts'`,
+      ``,
+      `export default buildConfig({`,
+      `  admin: { user: Users.slug },`,
+      `  collections: [Users, Posts],`,
+      patched ? `  graphQL: { disable: true },` : `  graphQL: { schemaOutputFile: 'src/generated-schema.graphql' },`,
+      `  db: postgresAdapter({ pool: { connectionString: process.env.DATABASE_URI } }),`,
+      `  secret: process.env.PAYLOAD_SECRET ?? '',`,
+      `})`,
+      ``,
+    ].join('\n'))
+    put(repo, side.path, [
+      `import type { CollectionConfig } from 'payload'`,
+      ``,
+      `export const Users: CollectionConfig = {`,
+      `  slug: 'users',`,
+      `  auth: {`,
+      patched ? `    forgotPassword: false,` : `    forgotPassword: { expiration: 60 * 60 * 1000 },`,
+      `  },`,
+      `  fields: [{ name: 'name', type: 'text' }],`,
+      `}`,
+      ``,
+    ].join('\n'))
+    put(repo, 'src/collections/Posts.ts', [
+      `import type { CollectionConfig } from 'payload'`,
+      ``,
+      `export const Posts: CollectionConfig = {`,
+      `  slug: 'posts',`,
+      `  access: { read: () => true },`,
+      `  fields: [{ name: 'title', type: 'text' }, { name: 'body', type: 'richText' }],`,
+      `}`,
+      ``,
+    ].join('\n'))
+    put(repo, 'src/app/(payload)/api/[...slug]/route.ts', `import config from '@payload-config'\nimport { REST_GET, REST_POST } from '@payloadcms/next/routes'\nexport const GET = REST_GET(config)\nexport const POST = REST_POST(config)\n`)
+    if (!patched) put(repo, 'src/app/(payload)/api/graphql/route.ts', `import config from '@payload-config'\nimport { GRAPHQL_POST } from '@payloadcms/next/routes'\nexport const POST = GRAPHQL_POST(config)\n`)
+  }
 }
 
 function argValue(argv, name, fallback) {
@@ -345,7 +617,7 @@ function argValue(argv, name, fallback) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const argv = process.argv.slice(2)
   const out = argValue(argv, '--out', '')
-  if (!out) { console.error('usage: seed-acme-repos.mjs --out <dir> [--port 8080]'); process.exit(2) }
-  const m = seedAcmeRepos(out, { port: Number(argValue(argv, '--port', '8080')) })
+  if (!out) { console.error('usage: seed-acme-repos.mjs --out <dir> [--port 8080] [--modern-saas-twins]'); process.exit(2) }
+  const m = seedAcmeRepos(out, { port: Number(argValue(argv, '--port', '8080')), modernSaasTwins: argv.includes('--modern-saas-twins') })
   console.log(JSON.stringify({ org: m.org, repos: m.repos.length, totalFiles: m.totalFiles }))
 }
