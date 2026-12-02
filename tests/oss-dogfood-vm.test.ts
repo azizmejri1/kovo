@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -128,10 +128,13 @@ test('--dry-run honours overrides (ref, images, budget, duration, model, VM sizi
     '--out-dir', outDir,
   ], {}, home)
   assert.equal(res.status, 0, res.stderr)
+  // The harness canonicalizes --out-dir (`realpath -m`) before its outside-git check, so a
+  // symlinked TMPDIR (run-fast-tests bridges via /tmp/kt-* symlinks) prints the resolved path.
+  const canonicalOutDir = join(realpathSync(home), 'audits', 'run-1')
   for (const needle of [
     '@ v2.21.1 (default ref: v2.22.0)', 'ghcr.io/example-org/kovo:v1.2.3', 'ghcr.io/example-org/kovo-worker:v1.2.3',
     'raw.githubusercontent.com/kovo-sh/kovo/v1.2.3/', '$2.5 USD, 2000 requests, 10 min', 'OpenRouter example/model-1',
-    '-enable-kvm -m 8192 -smp 4, overlay 30G', `out dir:          ${outDir} `, '--timeout-sec 600',
+    '-enable-kvm -m 8192 -smp 4, overlay 30G', `out dir:          ${canonicalOutDir} `, '--timeout-sec 600',
   ]) {
     assert.ok(res.stdout.includes(needle), `dry-run plan must mention: ${needle}`)
   }
