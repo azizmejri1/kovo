@@ -9,6 +9,7 @@
  *     non-confirmed `complete_intent` and `max_turns` (`turn_limit`) exits when
  *     `sessionSealedCapHandles.length > 0`, with dedup preventing infinite loops on identical sets.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createServer, request as httpRequest, type Server } from 'node:http'

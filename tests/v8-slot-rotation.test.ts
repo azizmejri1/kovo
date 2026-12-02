@@ -19,6 +19,7 @@
  *     `worker.wall_clock_rotated`, frees its slot within `< 400ms`, and immediately dispatches
  *     the next queued step into the released slot.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'

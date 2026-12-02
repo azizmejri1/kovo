@@ -3,6 +3,7 @@
  * R3-20 Authoritative Persisted Lifecycle, Pause-Aware Resources,
  * TTL/UI Consistency, Emit-Only Liveness Checker, and Seeded Lifecycle Fuzz (<5s).
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'

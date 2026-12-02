@@ -2,6 +2,7 @@
  * Kovo v5 M5 (execution wiring) — board tools in worker turns, deterministic 0-LLM posters,
  * operator routing, delta injection, warm specialist lifecycle and Tier-3 pause.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'

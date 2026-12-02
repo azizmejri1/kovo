@@ -11,6 +11,7 @@
  *  5. Broker loopback concurrency cap (12 in-flight on loopback, polite 4 in-flight on external).
  *  6. LabRunner bounded memory/CPU/PIDs limits & zero-orphan container cleanup on failure/stop.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
