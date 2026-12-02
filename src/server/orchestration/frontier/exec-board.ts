@@ -18,6 +18,9 @@ import type { Assignment, BoardMessageRow, ChainStep, Run, Store } from '../../s
 import type { FrontierCommitResult, FrontierPreview, StepProposal } from '../spi.ts'
 import { createFrontierPort, type DefaultFrontierPort } from './frontier-port.ts'
 
+const isTerminalOrMissingAssignment = (status: string | undefined): boolean =>
+  status === undefined || status === 'complete' || status === 'failed' || status === 'canceled'
+
 export interface ExecBoardHost {
   storage: Store
   warm: WarmSpecialistController
@@ -303,6 +306,8 @@ export class ExecBoardManager {
     const member = this.storage.boardMember(run.id, handle)
     if (!member || member.role !== 'specialist') return
     if (toState === 'working' && member.state !== 'paused') return
+    // Never resurrect a member as `working` for an assignment that already reached a terminal state.
+    if (toState === 'working' && isTerminalOrMissingAssignment(this.assignmentStatus(assignmentId))) return
     try {
       this.storage.updateBoardMemberState(run.id, handle, { state: toState, activeAssignmentId: assignmentId })
       this.warm.register(handle, {
@@ -556,8 +561,13 @@ export class ExecBoardManager {
   }
 
   /** Sleep (waiting, same session) or retire a warm member after its assignment finishes. */
+  /**
+   * Reset the roster member that was working `assignmentId` once that assignment is terminal.
+   * Resolves the handle from the in-memory map, else from the persisted roster row (restart /
+   * evicted-map safe), and never clobbers a member that was already re-assigned to a newer assignment.
+   */
   finishBoardMember(run: Run, assignmentId: string): void {
-    const handle = this.boardHandleByAssignment.get(assignmentId)
+    const handle = this.boardHandleByAssignment.get(assignmentId) ?? this.rosterHandleForAssignment(run.id, assignmentId)
     if (!handle) return
     const handleTokenKey = `${run.id}\0${handle}`
     const tokens = this.boardHandleTokens.get(handleTokenKey) ?? this.boardAssignmentTokens.get(assignmentId) ?? 0
@@ -567,6 +577,12 @@ export class ExecBoardManager {
     let worker: Assignment | undefined
     try { worker = this.storage.worker(assignmentId) } catch { /* deleted */ }
     const succeeded = worker?.status === 'complete'
+    const member = this.storage.boardMember(run.id, handle)
+    if (member && member.activeAssignmentId && member.activeAssignmentId !== assignmentId) {
+      // The handle was already re-assigned (warm reuse / shard recycle): the newer assignment owns it.
+      this.boardHandleTokens.delete(handleTokenKey)
+      return
+    }
     const completion = this.warm.completeTurn(handle, { tokensUsed: tokens }, run.id)
     try {
       if (!succeeded || completion?.state === 'retired') {
@@ -586,6 +602,49 @@ export class ExecBoardManager {
         body: `Closure · @${author.handle}: ${(worker?.outcome ?? 'step complete').slice(0, 700)}`,
         ...(worker?.stepId ? { refStepId: worker.stepId } : {}),
       })
+    }
+  }
+
+  /**
+   * Settle every `working` specialist roster member whose assignment is terminal or missing and has
+   * no live in-process handle. Runs synchronously in the wake loop before the liveness check so a
+   * worker that terminated outside its own `finally` (reaper, cancel, crash, evicted handle map)
+   * never leaves a stale `working` member. Returns the number of members settled.
+   */
+  settleTerminalAssignmentMembers(run: Run, liveAssignmentIds: ReadonlySet<string>): number {
+    let members: ReturnType<Store['listBoardMembers']>
+    try { members = this.storage.listBoardMembers(run.id) } catch { return 0 }
+    let settled = 0
+    for (const member of members) {
+      if (member.state !== 'working' || member.role !== 'specialist') continue
+      const assignmentId = member.activeAssignmentId
+      if (assignmentId && liveAssignmentIds.has(assignmentId)) continue
+      if (!isTerminalOrMissingAssignment(assignmentId ? this.assignmentStatus(assignmentId) : undefined)) continue
+      if (assignmentId) {
+        this.finishBoardMember(run, assignmentId)
+      } else {
+        try { this.storage.updateBoardMemberState(run.id, member.handle, { state: 'waiting', activeAssignmentId: null }) } catch { continue }
+      }
+      if (this.storage.boardMember(run.id, member.handle)?.state !== 'working') settled += 1
+    }
+    return settled
+  }
+
+  /** Persisted roster handle currently bound to `assignmentId` (restart / evicted-map fallback). */
+  private rosterHandleForAssignment(runId: string, assignmentId: string): string | undefined {
+    try {
+      return this.storage.listBoardMembers(runId).find(member => member.activeAssignmentId === assignmentId)?.handle
+    } catch {
+      return undefined // store may be closing
+    }
+  }
+
+  /** Persisted assignment status, or `undefined` when the row is gone. */
+  private assignmentStatus(assignmentId: string): Assignment['status'] | undefined {
+    try {
+      return this.storage.worker(assignmentId).status
+    } catch {
+      return undefined // assignment deleted
     }
   }
 

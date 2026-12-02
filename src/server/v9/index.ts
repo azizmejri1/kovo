@@ -275,13 +275,21 @@ async function runNativeWhiteBoxPlan(
   authXRay: AuthXRayReport | null,
   allowedOrigins: readonly string[],
   allowedPersonas: readonly string[],
+  routes: Option7EngineDeps['routes'],
 ): Promise<CodeAuditHypothesis[]> {
   let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
+  // Discovered live routes let multi-repo `<owner>/<repo>` roots bind to their live origin by path overlap.
+  const liveRoutes = routes
+    .filter(r => typeof r.origin === 'string' && (r.origin.startsWith('http://') || r.origin.startsWith('https://')))
+    .map(r => ({ origin: r.origin, pathTemplate: r.pathTemplate }))
+  const budgetUsd = positiveNum(seam.budgetUsd) ?? (() => { try { return positiveNum(seam.storage.run(runId).budgetUsd) } catch { return undefined } })()
   const planned = await planWhiteBoxHypotheses({
     repoDir,
     authXRay,
     allowedOrigins,
     allowedPersonas,
+    ...(liveRoutes.length > 0 ? { liveRoutes } : {}),
+    ...(budgetUsd !== undefined ? { budgetUsd } : {}),
     turnDriver: seam.v9TurnDriver!,
     ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
     onStats: s => { stats = s },
@@ -290,13 +298,26 @@ async function runNativeWhiteBoxPlan(
     seam.storage.event(
       runId,
       'v9.option7.wb_plan',
-      `Option 7 white-box planner packed ${stats.filesPacked} file(s) (${stats.sourceChars} chars) and planned ${stats.hypothesesCount} hypothesis(es) in ${stats.elapsedMs}ms.`,
+      [
+        `Option 7 white-box planner packed ${stats.filesPacked} file(s) (${stats.sourceChars} chars) and planned ${stats.hypothesesCount} hypothesis(es) in ${stats.elapsedMs}ms`,
+        stats.hypothesisCap !== undefined ? ` (cap ${stats.hypothesisCap}, ${stats.candidateHypotheses ?? 0} candidate(s))` : '',
+        stats.reposDetected !== undefined ? `; repos: ${stats.reposPacked ?? 0}/${stats.reposDetected} packed, ${stats.reposWithHypotheses ?? 0} with hypotheses` : '',
+        '.',
+      ].join(''),
       {
         filesPacked: stats.filesPacked, sourceChars: stats.sourceChars, hypothesesCount: stats.hypothesesCount, elapsedMs: stats.elapsedMs,
         ...(stats.chunksTotal !== undefined ? { chunksTotal: stats.chunksTotal } : {}),
         ...(stats.chunksSucceeded !== undefined ? { chunksSucceeded: stats.chunksSucceeded } : {}),
         ...(stats.parseFailures !== undefined ? { parseFailures: stats.parseFailures } : {}),
         ...(stats.chunkResults !== undefined ? { chunkResults: stats.chunkResults } : {}),
+        ...(stats.hypothesisCap !== undefined ? { hypothesisCap: stats.hypothesisCap, candidateHypotheses: stats.candidateHypotheses } : {}),
+        ...(stats.reposDetected !== undefined
+          ? {
+              reposDetected: stats.reposDetected, reposPacked: stats.reposPacked, repoOriginBindings: stats.repoOriginBindings,
+              reposWithHypotheses: stats.reposWithHypotheses, hypothesesPerRepo: stats.hypothesesPerRepo, liveRoutes: liveRoutes.length,
+            }
+          : {}),
+        ...(stats.walkTruncated !== undefined ? { walkTruncated: stats.walkTruncated } : {}),
         ...(stats.error !== undefined ? { error: stats.error } : {}),
       },
     )
@@ -384,7 +405,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {
       plannedHypotheses = await runNativeWhiteBoxPlan(
         seam, runRef.id, repoDir, precomputedAuthXRay,
-        resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals),
+        resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
       )
     }
     const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []

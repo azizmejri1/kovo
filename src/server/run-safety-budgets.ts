@@ -474,6 +474,164 @@ export function resolveAssignmentLeaseBudget(
 }
 
 // ---------------------------------------------------------------------------
+// C2-B: Workload-scaled run wall-clock budget (replaces the unscaled 600s fallback)
+// ---------------------------------------------------------------------------
+
+/**
+ * Scaling coefficients for the run wall-clock budget. A 1-host / 0-repo / `$1` scan keeps the
+ * historical 10-minute window; each extra approved host, mounted repo, and USD of run budget
+ * adds bounded time so a 21-host / 15-repo / `$25` autonomous scan gets ~36 minutes instead of
+ * being aborted at 10 minutes with most of its budget unspent.
+ */
+export const RUN_WALL_CLOCK_BUDGET_DEFAULTS = {
+  baseMs: 600_000,
+  perExtraHostMs: 45_000,
+  perRepoMs: 30_000,
+  perUsdAboveOneMs: 10_000,
+} as const
+
+/** Hard finite ceiling that neither scaling nor env/caller overrides may exceed (4h). */
+export const RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS = {
+  maxDurationMs: 4 * 3_600_000,
+} as const
+
+export const RUN_WALL_CLOCK_BUDGET_ENV_KEYS = {
+  maxDurationMs: 'KOVO_MAX_DURATION_MS',
+} as const
+
+export type RunWallClockBudgetSource = 'explicit' | 'env' | 'scaled'
+
+export interface RunWallClockBudgetInput {
+  /** Run USD ceiling (`run.budgetUsd`). */
+  budgetUsd?: number
+  /** Number of approved in-scope hosts/origins. */
+  approvedHosts?: number
+  /** Number of mounted source repositories. */
+  mountedRepos?: number
+  /** Explicit caller/run duration; takes precedence over env and scaling (clamped to the hard ceiling). */
+  explicitMs?: number
+  /** Environment map to read `KOVO_MAX_DURATION_MS` from (defaults to `process.env`). */
+  env?: Readonly<Record<string, string | undefined>>
+}
+
+export interface ResolvedRunWallClockBudget {
+  readonly ms: number
+  readonly source: RunWallClockBudgetSource
+  readonly hardMaxMs: number
+  /** True when the requested/scaled value exceeded the hard ceiling and was clamped. */
+  readonly clamped: boolean
+  /** Unclamped scaled value (always computed for telemetry, even when an override wins). */
+  readonly scaledMs: number
+}
+
+const finiteNonNegative = (value: number | undefined): number =>
+  value !== undefined && Number.isFinite(value) && value > 0 ? value : 0
+
+/**
+ * Resolve the run wall-clock budget with precedence:
+ *   explicit `explicitMs` > positive integer `KOVO_MAX_DURATION_MS` > workload-scaled default
+ * always clamped to `[1, RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS.maxDurationMs]`.
+ */
+export function resolveRunWallClockBudget(input: RunWallClockBudgetInput = {}): ResolvedRunWallClockBudget {
+  const env = input.env ?? process.env
+  const d = RUN_WALL_CLOCK_BUDGET_DEFAULTS
+  const hardMaxMs = RUN_WALL_CLOCK_BUDGET_HARD_CEILINGS.maxDurationMs
+  const hosts = Math.floor(finiteNonNegative(input.approvedHosts))
+  const repos = Math.floor(finiteNonNegative(input.mountedRepos))
+  const usd = finiteNonNegative(input.budgetUsd)
+  const scaledMs = Math.floor(
+    d.baseMs
+      + Math.max(0, hosts - 1) * d.perExtraHostMs
+      + repos * d.perRepoMs
+      + Math.max(0, usd - 1) * d.perUsdAboveOneMs,
+  )
+  const explicit = input.explicitMs !== undefined && Number.isFinite(input.explicitMs) && input.explicitMs > 0
+    ? Math.floor(input.explicitMs)
+    : undefined
+  const fromEnv = explicit === undefined ? parseBoundedBudgetEnv(RUN_WALL_CLOCK_BUDGET_ENV_KEYS.maxDurationMs, env) : undefined
+  const source: RunWallClockBudgetSource = explicit !== undefined ? 'explicit' : fromEnv !== undefined ? 'env' : 'scaled'
+  const requested = explicit ?? fromEnv ?? scaledMs
+  const ms = clampBoundedInt(requested, hardMaxMs)
+  return { ms, source, hardMaxMs, clamped: ms !== requested, scaledMs }
+}
+
+// ---------------------------------------------------------------------------
+// C2-B: Multi-repo white-box hypothesis cap (scales with mounted repos, bounded by run budget)
+// ---------------------------------------------------------------------------
+
+export const WHITEBOX_HYPOTHESIS_CAP_DEFAULTS = {
+  /** Single-repo / unknown-repo runs keep the historical 10-hypothesis cap. */
+  base: 10,
+  perRepo: 2,
+  /** USD -> hypotheses bound so a tiny-budget run never fans out 30 Wave-1 leads. */
+  perUsd: 2,
+} as const
+
+export const WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS = {
+  maxHypotheses: 30,
+} as const
+
+export const WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS = {
+  maxHypotheses: 'KOVO_WB_MAX_HYPOTHESES',
+} as const
+
+/**
+ * Resolve the white-box planner hypothesis cap: `max(10, repoCount * 2)`, bounded by
+ * `max(10, budgetUsd * 2)` when a run budget is known, and hard-capped at 30. Explicit caller
+ * values and `KOVO_WB_MAX_HYPOTHESES` take precedence (still clamped to `[1, 30]`).
+ */
+export function resolveWhiteBoxHypothesisCap(input: {
+  repoCount?: number
+  budgetUsd?: number
+  explicit?: number
+  env?: Readonly<Record<string, string | undefined>>
+} = {}): number {
+  const d = WHITEBOX_HYPOTHESIS_CAP_DEFAULTS
+  const repos = Math.max(1, Math.floor(finiteNonNegative(input.repoCount)))
+  const usd = finiteNonNegative(input.budgetUsd)
+  const repoScaled = Math.max(d.base, repos * d.perRepo)
+  const budgetBound = usd > 0 ? Math.max(d.base, Math.floor(usd * d.perUsd)) : Number.POSITIVE_INFINITY
+  return resolveBoundedBudgetCap(
+    input.explicit,
+    WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS.maxHypotheses,
+    Math.min(repoScaled, budgetBound),
+    WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS.maxHypotheses,
+    input.env ?? process.env,
+  )
+}
+
+/**
+ * Cap-bounded fair-share selection over priority-sorted items: first deal one item per distinct
+ * key (each key's best-ranked item, in global rank order) so no represented key is starved while
+ * `keyCount <= cap`, then fill the remaining slots strictly by rank. Keeps the input rank order.
+ * Items whose key is `undefined` only compete in the rank-order fill.
+ */
+export function selectWithPerKeyFloor<T>(sorted: readonly T[], cap: number, keyOf: (item: T) => string | undefined): T[] {
+  const limit = Math.max(0, Math.floor(cap))
+  if (sorted.length <= limit) return [...sorted]
+  const picked = new Set<number>(), seenKeys = new Set<string>()
+  for (let i = 0; i < sorted.length && picked.size < limit; i += 1) {
+    const key = keyOf(sorted[i]!)
+    if (key === undefined || seenKeys.has(key)) continue
+    seenKeys.add(key)
+    picked.add(i)
+  }
+  for (let i = 0; i < sorted.length && picked.size < limit; i += 1) picked.add(i)
+  return sorted.filter((_, i) => picked.has(i))
+}
+
+// ---------------------------------------------------------------------------
+// C2-B: Bounded planner-stage retry policy (no unbounded per-round retry spam)
+// ---------------------------------------------------------------------------
+
+export const PLANNER_STAGE_RETRY_DEFAULTS = {
+  /** Max `seedInvariants` attempts per run from the planner round loop. */
+  seedInvariantsMaxAttempts: 2,
+  /** Minimum delay between `seedInvariants` attempts after a failure. */
+  seedInvariantsRetryBackoffMs: 30_000,
+} as const
+
+// ---------------------------------------------------------------------------
 // R2-08: Fail-closed per-run async-poll safety budget policy & ledger
 // ---------------------------------------------------------------------------
 

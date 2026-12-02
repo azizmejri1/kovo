@@ -45,7 +45,8 @@ import { hasCuratedAdvisory, queryCves } from './cve-broker.ts'
 import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { runAllRunDisposers, settleOrReport, settleOrReportAsync } from './run-disposers.ts'
-import { emitRunLivenessViolations } from './lifecycle.ts'
+import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
+import { finishBoardMemberSafely, RunWallClockBudgets, settleTerminalBoardMembers } from './orchestration/run-wallclock-helper.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
 import { normalizeEndpointTemplate } from './core/dedup/dedupe.ts'
 import {
@@ -393,7 +394,10 @@ export class Execution {
   private readonly deterministicOnly: boolean
   /** Slice 3 concurrent lane bookkeeping (never reuses the deterministicInFlight/Completed sets). */
   private readonly deterministicSweep: DeterministicSweepMode
+  /** Host-level default wall-clock (explicit option > `KOVO_MAX_DURATION_MS` > base); per-run readers use `runMaxDurationMs(run)`. */
   private readonly maxDurationMs: number
+  /** C2-B: per-run workload-scaled wall-clock budget, resolved + persisted once (`run.wall_clock_budget`). */
+  private readonly wallClock: RunWallClockBudgets
   private readonly prePhase0SeededSteps = this.runState.prefixedMapView<boolean, 'prePhase0SeededSteps'>('prePhase0SeededSteps', ':')
   private readonly agenticLaneJobs = this.runState.mapView('agenticLaneJob')
   private readonly agenticLaneCompleted = this.runState.prefixedSetView('agenticLaneCompleted', ':')
@@ -481,13 +485,8 @@ export class Execution {
     this.storage = storage
     this.deterministicOnly = options.deterministicOnly === true
     this.deterministicSweep = resolveFloorLaneMode(options.deterministicSweep)
-    const optionMaxDuration = Number(options.maxDurationMs)
-    const envMaxDuration = Number(process.env.KOVO_MAX_DURATION_MS)
-    this.maxDurationMs = Number.isFinite(optionMaxDuration) && optionMaxDuration > 0
-      ? optionMaxDuration
-      : Number.isFinite(envMaxDuration) && envMaxDuration > 0
-        ? envMaxDuration
-        : 600_000
+    this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs)
+    this.maxDurationMs = this.wallClock.defaultMs
     this.onCheckpoint = options.onCheckpoint
     const wallOverride = Number(options.assignmentWallClockOverrideMs)
     this.assignmentWallClockOverrideMs = Number.isFinite(wallOverride) && wallOverride > 0 ? Math.max(1, Math.floor(wallOverride)) : undefined
@@ -630,6 +629,7 @@ export class Execution {
     })
     this.reconPlanner = new ExecReconPlanner({
       ...core, runState: this.runState, labRunner: this.labRunner, maxDurationMs: this.maxDurationMs,
+      runMaxDurationMs: run => this.runMaxDurationMs(run),
       active: this.active, coordinator: this.coordinator, probePlans: this.probePlans,
       startedLabRuns: this.startedLabRuns, startedLabHandles: this.startedLabHandles,
       prePhase0SeededSteps: this.prePhase0SeededSteps, plannerDoneRound: this.plannerDoneRound,
@@ -734,6 +734,13 @@ export class Execution {
     }
   }
 
+  /** Wake-loop liveness: settle terminal-assignment roster members, then run the emit-only checker on the same live set. */
+  private emitRunLiveness(run: Run): void {
+    const live = new Set(this.active.keys()), emit = (id: string, k: string, m: string, d?: Record<string, unknown>) => this.safeEvent(id, k, m, d)
+    settleTerminalBoardMembers(this.board, run, live, emit)
+    emitRunLivenessViolations(this.storage, run, live, this.livenessEmittedByRun, emit)
+  }
+
   private safeEvent(runId: string, kind: string, message: string, detail?: Record<string, unknown>): void {
     try { this.storage.event(runId, kind, message, detail) } catch { /* telemetry is best-effort */ }
   }
@@ -800,7 +807,8 @@ export class Execution {
     unregisterScopedBrowserForRun(runId)
     resetRunCustodyBudgets(runId)
     runAllRunDisposers(runId)
-    this.livenessEmittedByRun.delete(runId)
+    clearRunLivenessState(this.livenessEmittedByRun, runId)
+    this.wallClock.dispose(runId)
     this.shadowRuns.dispose(runId)
     if (!actor || this.actors.get(runId) === actor) this.actors.delete(runId)
   }
@@ -1225,6 +1233,9 @@ export class Execution {
       return { mountedRepos: [] }
     }
   }
+
+  /** C2-B single authoritative per-run wall-clock reader (see `RunWallClockBudgets.resolve`). */
+  private runMaxDurationMs(run?: { id: string; maxDurationMs?: number } | null): number { return this.wallClock.resolve(run) }
 
   private isOverlappedFloorAssignment(runId: string, assignmentId: string): boolean {
     if (this.overlappedFloorAssignmentIds.has(assignmentId)) return true
@@ -1808,7 +1819,7 @@ export class Execution {
             if (current.status === 'paused' || current.status === 'budget_paused') this.trackMaintenance(actor.context.reconcileResourcesForState(current.status))
           }
         }
-        emitRunLivenessViolations(this.storage, current, new Set(this.active.keys()), this.livenessEmittedByRun, (id, k, m, d) => this.safeEvent(id, k, m, d))
+        this.emitRunLiveness(current)
       } catch {
         this.evictCapabilityVault(runId)
         this.scheduleRunDisposal(runId, 'canceled', 'run unavailable')
@@ -1893,7 +1904,7 @@ export class Execution {
       this.ensureVariantSweepsForConfirmedFindings(run)
       this.routeOperatorBoardMessages(run)
       this.reapOrphanedAssignments(run)
-      emitRunLivenessViolations(this.storage, run, new Set(this.active.keys()), this.livenessEmittedByRun, (id, k, m, d) => this.safeEvent(id, k, m, d))
+      this.emitRunLiveness(run)
 
       if (profiles.length) {
         this.reconPlanner.startCoordinator(run, profiles)
@@ -1956,10 +1967,7 @@ export class Execution {
       try { return proofReceiptMode() } catch { return (process.env.KOVO_PROOF_RECEIPT ?? 'strict').trim().toLowerCase() || 'strict' }
     })()
     const siblings = /^(?:1|true|on|yes)$/i.test((process.env.KOVO_RECON_SIBLINGS ?? '').trim())
-    const runMaxDuration = Number((run as { maxDurationMs?: number }).maxDurationMs)
-    const effectiveMaxDurationMs = Number.isFinite(runMaxDuration) && runMaxDuration > 0
-      ? runMaxDuration
-      : this.maxDurationMs
+    const effectiveMaxDurationMs = this.runMaxDurationMs(run)
     const floorDurationMs = this.deterministicOnly
       ? defaultEngineMaxDurationMs
       : this.deterministicLaneDeadlineMs(run)
@@ -2089,7 +2097,7 @@ export class Execution {
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
       try { await syncLinkedReposAtScanStart(this.storage, run, { signal }) // REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery; prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
-        const v9In = useV9 ? await this.reconPlanner.prepareRunForV9(run, task) : run, v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.maxDurationMs, profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, v9In), v9In) : null
+        const v9In = useV9 ? await this.reconPlanner.prepareRunForV9(run, task) : run, v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, v9In), v9In) : null
         await (v9Run ?? this.reconPlanner.runThreatModel(run, profiles, task))
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return
@@ -2176,10 +2184,7 @@ export class Execution {
     const approvedOrigins = new Set(approvedAssets.map(a => a.origin))
     if (!approvedOrigins.size) return { suspects: [], stepsCreated: [] }
 
-    const runMaxDuration = Number((run as { maxDurationMs?: number }).maxDurationMs)
-    const effectiveMaxDurationMs = Number.isFinite(runMaxDuration) && runMaxDuration > 0
-      ? runMaxDuration
-      : this.maxDurationMs
+    const effectiveMaxDurationMs = this.runMaxDurationMs(run)
     const auditWallMs = resolveSourceAuditWallClockMs(effectiveMaxDurationMs)
     const auditSettlementMs = resolveSourceAuditSettlementMs(auditWallMs)
     // The agent-session's own 80% wall-clock nudge remains the hard per-session settlement; the
@@ -2585,10 +2590,7 @@ export class Execution {
 
   /** `min(75 s, 12% × maxDurationMs)` on agentic runs; `--no-llm` / deterministicOnly stays unrestricted. */
   private deterministicLaneDeadlineMs(run?: Pick<Run, 'id'>): number {
-    const runMaxDuration = Number((run as { maxDurationMs?: number } | undefined)?.maxDurationMs)
-    const effectiveMaxDurationMs = Number.isFinite(runMaxDuration) && runMaxDuration > 0
-      ? runMaxDuration
-      : this.maxDurationMs
+    const effectiveMaxDurationMs = this.runMaxDurationMs(run)
     return resolvePhaseAFloorWallClockMs(effectiveMaxDurationMs, { hasProfiles: true }) ?? PHASE_A_FLOOR_MAX_WALL_CLOCK_MS
   }
 
@@ -2673,10 +2675,10 @@ export class Execution {
         run.id,
         'deterministic_lane.started',
         `Deterministic floor (Phase A) started before agents (deadline ${Math.round(deadlineMs / 1000)}s, ${Math.round(PHASE_A_FLOOR_WALL_CLOCK_SHARE * 100)}% of run wall clock).`,
-        { deadlineMs, maxDurationMs: this.maxDurationMs, mode: this.deterministicSweep, sequential: true },
+        { deadlineMs, maxDurationMs: this.runMaxDurationMs(run), mode: this.deterministicSweep, sequential: true },
       )
     } catch { /* run may be gone */ }
-    this.traceLifecycle(run.id, 'lane_start', { deadlineMs, maxDurationMs: this.maxDurationMs, mode: this.deterministicSweep })
+    this.traceLifecycle(run.id, 'lane_start', { deadlineMs, maxDurationMs: this.runMaxDurationMs(run), mode: this.deterministicSweep })
     const laneTask = this.spawnRunTask(run.id, 'deterministic-floor', async signal => {
       try {
         await this.runEngineInvestigation(run, {
@@ -2852,7 +2854,7 @@ export class Execution {
         (isDetLeadDispatchStep(step) ||
           step.skills.some(skill => skill.startsWith('chain:') || skill === 'chain-primitives') ||
           step.priority >= 88))) return false
-      return !openChainHoldForRun(this.storage, fullRun, { maxDurationMs: this.maxDurationMs, carried: this.deterministicOnly ? null : this.deferredAuditSuspects.get(run.id) ?? [] }).hold
+      return !openChainHoldForRun(this.storage, fullRun, { maxDurationMs: this.runMaxDurationMs(fullRun), carried: this.deterministicOnly ? null : this.deferredAuditSuspects.get(run.id) ?? [] }).hold
     } catch {
       return true
     }
@@ -3591,10 +3593,7 @@ export class Execution {
     const stepMaxTurns = computeStepMaxTurns(targetOrigins, hostTiers, baseSpecialistTurns)
     // Single unified assignment budget resolver (Move O5): eliminates the silent overwrite that
     // previously clamped multiStep race/BOLA/cross-persona assignments back down to 120s.
-    const runMaxDuration = Number((run as { maxDurationMs?: number }).maxDurationMs)
-    const effectiveRunDurationMs = Number.isFinite(runMaxDuration) && runMaxDuration > 0
-      ? runMaxDuration
-      : this.maxDurationMs
+    const effectiveRunDurationMs = this.runMaxDurationMs(run)
     const budget: AssignmentBudget = resolveAssignmentBudget(
       {
         title: step.title,
@@ -3685,7 +3684,7 @@ export class Execution {
       } finally {
         this.active.delete(assignment.id)
         claim.release()
-        try { this.board.finishBoardMember(this.storage.run(run.id), assignment.id) } catch { /* run may be gone */ }
+        finishBoardMemberSafely(this.board, this.storage, run, assignment.id, (id, k, m, d) => this.safeEvent(id, k, m, d))
         // Avoid premature mid-wave planner triggers when Wave 2+ still buffers >= maxConc ready steps
         // and this assignment produced no new fact or finding.
         let shouldPlan = true
