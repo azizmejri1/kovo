@@ -23,7 +23,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { Execution } from '../src/server/execution.ts'
-import { closeUnsettledV9Run, createV9CoverageRecorder, v9OwnsLiveRuns } from '../src/server/orchestration/v9-cutover-helper.ts'
+import { closeUnsettledV9Run, createV9CoverageRecorder, resolveV9AssetConcurrency, v9OwnsLiveRuns } from '../src/server/orchestration/v9-cutover-helper.ts'
 import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { createV9RoundTracker, settleV9SeededSteps, v9Wave2RoundOf } from '../src/server/v9/live-seam-helpers.ts'
@@ -316,4 +316,14 @@ test('5: cutover primitives — ownership matrix, step settlement, coverage reco
     restoreEnv()
     rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+test('4: v9 asset pool width honors the authoritative run.workerConcurrency with v8 Phase-B precedence (explicit > env > scaled)', () => {
+  const noEnv: NodeJS.ProcessEnv = {}
+  assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 6 }, undefined, noEnv), undefined, 'default runs keep the engine default')
+  assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 1 }, undefined, noEnv), undefined, 'legacy single-slot starvation guard')
+  assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 8 }, undefined, noEnv), 8, 'workload-scaled concurrency sizes the v9 pool')
+  assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 99 }, undefined, noEnv), 16, 'clamped to the shared hard ceiling')
+  assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 8 }, undefined, { KOVO_PHASE_B_CONCURRENCY: '3' }), 3, 'env override beats the scaled value')
+  assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 8 }, 2, { KOVO_PHASE_B_CONCURRENCY: '3' }), 2, 'explicit option beats env')
 })
