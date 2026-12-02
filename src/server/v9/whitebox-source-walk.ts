@@ -24,6 +24,23 @@ export interface SourceWalkHints {
   readonly priority?: ReadonlyMap<string, LeadFilePriority>
 }
 
+export interface AppUnitWalkOptions {
+  readonly authXRay?: AuthXRayReport | null
+  readonly priority?: ReadonlyMap<string, LeadFilePriority>
+  /** Nested workspace-relative App Unit roots to skip while walking a parent root. */
+  readonly skipAppRoots?: readonly string[]
+  /** Max candidate files returned for this App Unit (default 120, bounded [1, 400]). */
+  readonly maxFiles?: number
+  /** Max files scanned before truncation (default max(maxFiles * 4, 400), bounded [maxFiles, 1600]). */
+  readonly scanCap?: number
+}
+
+export interface AppUnitWalkResult {
+  readonly files: CandidateFile[]
+  readonly truncated: boolean
+  readonly totalFound: number
+}
+
 const MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
   'node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.cache', 'vendor', '__pycache__',
@@ -137,8 +154,10 @@ interface WalkCtx {
   readonly visitedDirs: Set<string>; readonly skipDirs: ReadonlySet<string>
 }
 
+const isDeferrableLowSignalDir = (name: string): boolean => isLowSignalDirName(name) && name.toLowerCase() !== 'migrations'
+
 /** Bounded BFS from `start`; scans up to `scanCap` files and keeps the best `cap` (scan order kept when not over cap). */
-function walkJailed(ctx: WalkCtx, start: string, cap: number, scanCap: number, deferLowSignal: boolean): { files: CandidateFile[]; truncated: boolean } {
+function walkJailed(ctx: WalkCtx, start: string, cap: number, scanCap: number, deferLowSignal: boolean): { files: CandidateFile[]; truncated: boolean; totalFound: number } {
   const queue: string[] = [start], deferred: string[] = [], found: CandidateFile[] = []
   ctx.visitedDirs.add(start)
   while ((queue.length > 0 || deferred.length > 0) && found.length < scanCap) {
@@ -152,7 +171,7 @@ function walkJailed(ctx: WalkCtx, start: string, cap: number, scanCap: number, d
       let real: string, st: ReturnType<typeof statSync>
       try { lstatSync(candidate); real = realpathSync(candidate); if (!isInsideRoot(ctx.root, real)) continue; st = statSync(real) } catch { continue }
       if (st.isDirectory()) {
-        if (!ctx.visitedDirs.has(real) && !ctx.skipDirs.has(real)) { ctx.visitedDirs.add(real); (deferLowSignal && isLowSignalDirName(name) ? deferred : queue).push(real) }
+        if (!ctx.visitedDirs.has(real) && !ctx.skipDirs.has(real)) { ctx.visitedDirs.add(real); (deferLowSignal && isDeferrableLowSignalDir(name) ? deferred : queue).push(real) }
         continue
       }
       if (!st.isFile() || st.size === 0 || st.size > MAX_FILE_BYTES) continue
@@ -160,7 +179,7 @@ function walkJailed(ctx: WalkCtx, start: string, cap: number, scanCap: number, d
       if (!isApplicationSourceFile(relPath)) continue
       const lower = relPath.toLowerCase(), xrayScore = ctx.scores.get(relPath) ?? 0
       const boilerplatePenalty = xrayScore === 0 && hasLowSignalPathToken(lower) ? -20 : 0
-      const lowDirPenalty = deferLowSignal && xrayScore === 0 && lower.split('/').slice(0, -1).some(isLowSignalDirName) ? -15 : 0
+      const lowDirPenalty = deferLowSignal && xrayScore === 0 && lower.split('/').slice(0, -1).some(isDeferrableLowSignalDir) ? -15 : 0
       const wbBonus = whiteBoxPathBonus(toPosixRel(start, real).toLowerCase()) + (hasServerActionDirective(real) ? 30 : 0)
       found.push({
         relPath, fullPath: real, score: xrayScore + pathSignalBonus(lower) + wbBonus + boilerplatePenalty + lowDirPenalty,
@@ -169,7 +188,7 @@ function walkJailed(ctx: WalkCtx, start: string, cap: number, scanCap: number, d
     }
   }
   const truncated = found.length >= scanCap
-  return { files: found.length <= cap ? found : [...found].sort(byScore).slice(0, cap), truncated: truncated || found.length > cap }
+  return { files: found.length <= cap ? found : [...found].sort(byScore).slice(0, cap), truncated: truncated || found.length > cap, totalFound: found.length }
 }
 
 /**
@@ -211,4 +230,36 @@ export function collectJailedSourceFiles(repoDir: string, authXRay?: AuthXRayRep
     all.push(...walk.files); truncated ||= walk.truncated
   }
   return { files: all.sort(byScore), truncated, reposWalked }
+}
+
+/**
+ * Walk a single App Unit directory jailed inside `repoDir`, returning workspace-relative `CandidateFile`s
+ * ranked by lead priority (static route matrix, sibling-guard anomalies, SCA x config leads, auth X-ray,
+ * `"use server"` directives, high-signal handlers/migrations/skills). Nested child App Unit roots listed in
+ * `opts.skipAppRoots` are skipped so parent roots never duplicate child app files.
+ */
+export function collectAppUnitSourceFiles(repoDir: string, appRelRoot: string, opts: AppUnitWalkOptions = {}): AppUnitWalkResult {
+  let root: string
+  try { root = realpathSync(repoDir); if (!statSync(root).isDirectory()) return { files: [], truncated: false, totalFound: 0 } } catch { return { files: [], truncated: false, totalFound: 0 } }
+  const cleanRel = normRel(appRelRoot)
+  let start: string
+  try {
+    start = cleanRel ? realpathSync(join(root, cleanRel)) : root
+    if (!isInsideRoot(root, start) || !statSync(start).isDirectory()) return { files: [], truncated: false, totalFound: 0 }
+  } catch { return { files: [], truncated: false, totalFound: 0 } }
+  const skipDirs = new Set<string>()
+  for (const rawSkip of opts.skipAppRoots ?? []) {
+    const relSkip = normRel(rawSkip)
+    if (!relSkip || relSkip === cleanRel) continue
+    try {
+      const realSkip = realpathSync(join(root, relSkip))
+      if (isInsideRoot(root, realSkip) && realSkip !== start) skipDirs.add(realSkip)
+    } catch { /* ignore unreadable skip root */ }
+  }
+  const cap = typeof opts.maxFiles === 'number' && Number.isFinite(opts.maxFiles) ? Math.max(1, Math.min(MAX_WALK_FILES, Math.floor(opts.maxFiles))) : 120
+  const scanCap = typeof opts.scanCap === 'number' && Number.isFinite(opts.scanCap)
+    ? Math.max(cap, Math.min(1_600, Math.floor(opts.scanCap))) : Math.min(1_600, Math.max(cap * 4, MAX_WALK_FILES))
+  const { scores, lines } = buildXRayPriorityIndex(opts.authXRay, opts.priority)
+  const walk = walkJailed({ root, scores, lines, visitedDirs: new Set(), skipDirs }, start, cap, scanCap, true)
+  return { files: walk.files.sort(byScore), truncated: walk.truncated, totalFound: walk.totalFound }
 }

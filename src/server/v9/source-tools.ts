@@ -403,7 +403,8 @@ export function extractAuthXRayCodeSlices(
   linesPerSlice = 40,
 ): AuthXRayCodeSlice[] {
   const trimmedRepo = typeof repoDir === 'string' ? repoDir.trim() : ''
-  if (trimmedRepo.length === 0 || !authXRayReport) return []
+  const hasDossiers = (asset.codeAuditHypotheses?.length ?? 0) > 0
+  if (trimmedRepo.length === 0 || (!authXRayReport && !hasDossiers)) return []
   const clampedMax = Math.min(6, Math.max(1, Number.isFinite(maxSlices) ? Math.floor(maxSlices) : 3))
   const clampedLines = Math.min(MAX_READ_LINES, Math.max(10, Number.isFinite(linesPerSlice) ? Math.floor(linesPerSlice) : 40))
 
@@ -416,45 +417,59 @@ export function extractAuthXRayCodeSlices(
   const assetFlowIds = new Set(asset.crossServiceSecretFlows.map(f => f.identifier.toLowerCase()))
 
   const candidates: SliceCandidate[] = []
-  for (const a of authXRayReport.asymmetries) {
-    if (!assetPaths.has(normalizePathTemplate(a.path))) continue
-    candidates.push({
-      file: a.file, line: a.line, priority: a.severity === 'high' ? 100 : 80,
-      reason: `${a.kind} [${a.severity}] ${a.method} ${a.path} (expected ${a.expectedGuard})`,
-    })
-  }
-  for (const r of authXRayReport.routes) {
-    if (!assetPaths.has(normalizePathTemplate(r.path))) continue
-    const priority = r.methodFamily === 'write' ? (r.guards.length === 0 ? 70 : 60) : (r.guards.length === 0 ? 55 : 40)
-    const guardText = r.guards.length > 0 ? r.guards.map(g => g.name).slice(0, 3).join(',') : 'none'
-    candidates.push({
-      file: r.file, line: r.line, priority,
-      reason: `handler ${r.method} ${r.path} (${r.service}, guards=${guardText})`,
-    })
-  }
-  for (const edge of authXRayReport.secretEdges) {
-    if (!edge.crossService) continue
-    const flowMatch = assetFlowIds.has(edge.identifier.toLowerCase())
-    const svcMatch = edge.services.some(s => assetServices.has(s.toLowerCase()))
-    if (!flowMatch && !svcMatch) continue
-    const ep = edge.consumers[0] ?? edge.producers[0]
-    if (!ep) continue
-    candidates.push({
-      file: ep.file, line: ep.line, priority: flowMatch ? 65 : 50,
-      reason: `cross-service ${edge.kind} '${edge.displayName}' (${edge.services.slice(0, 3).join(' -> ')})`,
-    })
+  if (authXRayReport) {
+    for (const a of authXRayReport.asymmetries) {
+      if (!assetPaths.has(normalizePathTemplate(a.path))) continue
+      candidates.push({
+        file: a.file, line: a.line, priority: a.severity === 'high' ? 100 : 80,
+        reason: `${a.kind} [${a.severity}] ${a.method} ${a.path} (expected ${a.expectedGuard})`,
+      })
+    }
+    for (const r of authXRayReport.routes) {
+      if (!assetPaths.has(normalizePathTemplate(r.path))) continue
+      const priority = r.methodFamily === 'write' ? (r.guards.length === 0 ? 70 : 60) : (r.guards.length === 0 ? 55 : 40)
+      const guardText = r.guards.length > 0 ? r.guards.map(g => g.name).slice(0, 3).join(',') : 'none'
+      candidates.push({
+        file: r.file, line: r.line, priority,
+        reason: `handler ${r.method} ${r.path} (${r.service}, guards=${guardText})`,
+      })
+    }
+    for (const edge of authXRayReport.secretEdges) {
+      if (!edge.crossService) continue
+      const flowMatch = assetFlowIds.has(edge.identifier.toLowerCase())
+      const svcMatch = edge.services.some(s => assetServices.has(s.toLowerCase()))
+      if (!flowMatch && !svcMatch) continue
+      const ep = edge.consumers[0] ?? edge.producers[0]
+      if (!ep) continue
+      candidates.push({
+        file: ep.file, line: ep.line, priority: flowMatch ? 65 : 50,
+        reason: `cross-service ${edge.kind} '${edge.displayName}' (${edge.services.slice(0, 3).join(' -> ')})`,
+      })
+    }
   }
 
   // Code-guided verification dossiers (white-box app auditor): deterministic static/sibling/SCA leads outrank
-  // medium X-ray asymmetries; LLM-audited dossiers rank with unguarded write handlers.
+  // medium X-ray asymmetries; LLM-audited dossiers rank with unguarded write handlers; related middleware/sink files fill spare slots.
   for (const h of asset.codeAuditHypotheses ?? []) {
-    const evidence = (h as { readonly evidenceSource?: unknown }).evidenceSource
-    if (typeof evidence !== 'string' || typeof h.file !== 'string' || typeof h.line !== 'number' || h.line <= 0) continue
+    const ext = h as { readonly evidenceSource?: unknown; readonly relatedFiles?: unknown }
+    const evidence = typeof ext.evidenceSource === 'string' ? ext.evidenceSource : undefined
     const route = h.routeOrAction ?? (h.pathTemplate ? `${h.method ?? 'GET'} ${h.pathTemplate}` : '')
-    candidates.push({
-      file: h.file, line: h.line, priority: evidence === 'llm_audit' ? 72 : 105,
-      reason: `code-guided dossier [${evidence}]${route ? ` ${route}` : ''}`.slice(0, 160),
-    })
+    if (typeof h.file === 'string' && h.file.trim().length > 0 && (evidence !== undefined || !authXRayReport)) {
+      const anchor = typeof h.line === 'number' && h.line > 0 ? h.line : 1
+      candidates.push({
+        file: h.file, line: anchor, priority: evidence && evidence !== 'llm_audit' ? 105 : 72,
+        reason: `code-guided dossier [${evidence ?? 'code_audit'}]${route ? ` ${route}` : ''}`.slice(0, 160),
+      })
+    }
+    if (Array.isArray(ext.relatedFiles)) {
+      for (const rel of ext.relatedFiles.slice(0, 2)) {
+        if (typeof rel !== 'string' || rel.trim().length === 0) continue
+        candidates.push({
+          file: rel.trim(), line: 1, priority: 68,
+          reason: `related middleware/sink for ${route || h.file || h.id}`.slice(0, 160),
+        })
+      }
+    }
   }
 
   candidates.sort((a, b) => b.priority - a.priority || a.file.localeCompare(b.file) || a.line - b.line)
