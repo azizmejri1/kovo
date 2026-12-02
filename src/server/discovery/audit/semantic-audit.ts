@@ -1561,8 +1561,7 @@ export function routeTemplateParamNames(routePath: string): string[] {
 
 /** Normalize Next.js app-router paths and route-template syntax for reconciliation. */
 export function normalizeReconRoute(routePath: string): string {
-  let path = routePath.trim()
-  path = path.replace(/^[a-z]+:\/\/[^/]+/i, '')
+  let path = routePath.trim().replace(/^[a-z]+:\/\/[^/]+/i, '')
   const appRel = path.replace(/^(?:\.?\/)?(?:src\/)?app\//, '/'), isAppRouterPath = appRel !== path
   path = appRel.split('/').filter(seg => !/^\(.*\)$/.test(seg) && !(isAppRouterPath && isNextAppRouterUrlLessSegment(seg))).join('/')
   path = path.replace(/\[\[?(?:\.\.\.)?([^\]]+)\]\]?/g, ':$1')

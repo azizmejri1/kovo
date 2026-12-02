@@ -1530,8 +1530,7 @@ function decoratorGuards(text: string): string[] {
 
 function extractNext(file: string, content: string, _out: Extraction, ctx: FileExtractCtx): boolean {
   const normalized = file.replaceAll('\\', '/')
-  const appRoute = /(?:^|\/)(?:src\/)?app\/(.+)\/route\.(?:[jt]sx?)$/.exec(normalized)
-  const pagesRoute = /(?:^|\/)(?:src\/)?pages\/(api\/.+)\.(?:[jt]sx?)$/.exec(normalized)
+  const appRoute = /(?:^|\/)(?:src\/)?app\/(.+)\/route\.(?:[jt]sx?)$/.exec(normalized), pagesRoute = /(?:^|\/)(?:src\/)?pages\/(api\/.+)\.(?:[jt]sx?)$/.exec(normalized)
   if (!appRoute && !pagesRoute) return false
 
   const routePath = `/${(appRoute ? stripNextAppRouterUrlLessPath(appRoute[1]) : pagesRoute?.[1] ?? '').replace(/\[\[?\.\.\.([^\]]+)\]\]?/g, ':$1').replace(/\[([^\]]+)\]/g, ':$1')}`

@@ -3621,8 +3621,6 @@ export class RequestBroker implements BrokerPort {
       configuredRps?: number
       /** Present on active probe traffic; error-inducing classes are excluded from breaker trips. */
       probeClass?: string
-      /** C11-A: request was a `POST` + `Next-Action` Server Action call (its HTTP 500s never count toward a breaker). */
-      serverActionPost?: boolean
       runId?: string | null
       targetClass?: TargetClass
       storage?: SecondOrderStore
@@ -3722,7 +3720,6 @@ export class RequestBroker implements BrokerPort {
       return
     }
 
-    if (isServerActionApplicationError(status, meta?.serverActionPost)) return
     // Only plain 500/501 responses from error-inducing probes are treated as bounded target
     // evidence — NEVER origin-down statuses (502–504, 520–526) or transport failures. Enforce a
     // bounded per-window cap so sustained 500/501 storms still open the route breaker.
@@ -5131,12 +5128,11 @@ export class RequestBroker implements BrokerPort {
         response = httpResponse(ctx)
         check()
         grant.audit('observed', url.origin, response.status)
-        this.recordStatus(url.origin, response.status, grant.audit, {
+        if (!isServerActionApplicationError(response.status, isServerActionPost(ctx.hop.method, cleanHeaders))) this.recordStatus(url.origin, response.status, grant.audit, {
           routeTemplate: hopRouteTemplate,
           headers: response.headers,
           configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
           probeClass: req.probeClass,
-          serverActionPost: isServerActionPost(ctx.hop.method, cleanHeaders),
           runId: telemetryRunId,
           targetClass: hopTargetClass,
           storage: grant.storage,
@@ -5617,12 +5613,11 @@ export class RequestBroker implements BrokerPort {
         ks.assertAllowed(grant.tenantId ?? null)
         deadline.throwIfAborted()
         grant.audit('observed', url.origin, response.status)
-        this.recordStatus(url.origin, response.status, grant.audit, {
+        if (!isServerActionApplicationError(response.status, isServerActionPost(ctx.hop.method, cleanHeaders))) this.recordStatus(url.origin, response.status, grant.audit, {
           routeTemplate: hopRouteTemplate,
           headers: response.headers,
           configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
           probeClass: req.probeClass,
-          serverActionPost: isServerActionPost(ctx.hop.method, cleanHeaders),
           runId: telemetryRunId,
           targetClass: hopTargetClass,
           storage: grant.storage,
