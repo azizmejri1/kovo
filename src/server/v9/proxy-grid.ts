@@ -11,8 +11,9 @@
  * formatter (deterministic regardless of insertion order; capability `valueDigest` shown as a
  * prefix only — raw secret material never renders).
  */
+import { createHash } from 'node:crypto'
 import { registerRunDisposer } from '../run-disposers.ts'
-import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
+import { NegativeKnowledgeCache, normalizePathTemplate, type NegativeCacheKeyInput, type NegativeCacheLookupResult } from './negative-knowledge.ts'
 import { probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
 import type { BrokerSendFn, CapabilityProbeOptions, CapabilityProbeTarget, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 
@@ -180,6 +181,78 @@ function requireNonEmpty(value: string, field: string): string {
   return trimmed
 }
 
+/**
+ * Caller-set request headers that select a distinct server-side code path, so a denial proven without them (or with a
+ * different value) never proves the variant: the client-IP key a rate limiter may trust, and webhook signature schemes.
+ */
+export const NEGATIVE_CACHE_VARIANT_HEADERS: readonly string[] = [
+  'x-forwarded-for', 'stripe-signature', 'x-hub-signature-256', 'x-hub-signature', 'svix-signature', 'x-webhook-signature', 'x-signature',
+]
+/** Response headers proving a rate limiter answered: that route's 401/403/404 is budget state, never a stable denial. */
+export const RATE_LIMIT_RESPONSE_HEADERS: readonly string[] = [
+  'ratelimit', 'ratelimit-limit', 'ratelimit-remaining', 'ratelimit-reset', 'ratelimit-policy',
+  'x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'retry-after',
+]
+export type GridHeaderBag = Readonly<Record<string, string | readonly string[] | undefined>>
+/** Optional per-exchange header context for {@link ProxyGrid.recordObservation} (used for cache keying only; never stored). */
+export interface GridObservationHeaders { readonly requestHeaders?: GridHeaderBag; readonly responseHeaders?: GridHeaderBag }
+
+function headerValue(headers: GridHeaderBag | undefined, name: string): string | undefined {
+  if (!headers) return undefined
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.trim().toLowerCase() !== name || v === undefined) continue
+    return typeof v === 'string' ? v : v.join(',')
+  }
+  return undefined
+}
+
+/**
+ * Negative-cache credential-key suffix for the caller's variant headers: `|hv:<name>=<sha256-16>;...` in fixed header order
+ * (`''` when none is present). `x-forwarded-for` is normalized (hop list trimmed + lowercased) before digesting; header
+ * values never enter the key in clear, so signature material is not retained.
+ */
+export function negativeCacheVariantTag(headers?: GridHeaderBag): string {
+  const parts: string[] = []
+  for (const name of NEGATIVE_CACHE_VARIANT_HEADERS) {
+    const raw = headerValue(headers, name)
+    if (raw === undefined) continue
+    const norm = name === 'x-forwarded-for' ? raw.split(',').map(p => p.trim().toLowerCase()).filter(Boolean).join(',') : raw.trim()
+    parts.push(`${name}=${createHash('sha256').update(norm).digest('hex').slice(0, 16)}`)
+  }
+  return parts.length > 0 ? `|hv:${parts.join(';')}` : ''
+}
+
+/** True when any rate-limit / `Retry-After` response header is present (case-insensitive). */
+export function hasRateLimitResponseHeaders(headers?: GridHeaderBag): boolean {
+  return !!headers && Object.keys(headers).some(k => RATE_LIMIT_RESPONSE_HEADERS.includes(k.trim().toLowerCase()) && headers[k] !== undefined)
+}
+
+function routeShapeKey(r: { readonly origin: string; readonly method: string; readonly pathTemplate: string }): string {
+  let origin = r.origin.trim().toLowerCase()
+  while (origin.length > 1 && origin.endsWith('/')) origin = origin.slice(0, -1)
+  return `${origin}\u241f${r.method.trim().toUpperCase()}\u241f${normalizePathTemplate(r.pathTemplate)}`
+}
+
+/**
+ * Grid negative cache: a lookup's optional `requestHeaders` variant tag ({@link negativeCacheVariantTag}) joins the
+ * credential key, so an `X-Forwarded-For` / signature-header variant never short-circuits on the plain control's denial;
+ * a route that ever answered with rate-limit headers never short-circuits at all.
+ */
+export class GridNegativeCache extends NegativeKnowledgeCache {
+  private readonly rateLimitedRoutes = new Set<string>()
+
+  override checkNegativeCache(req: NegativeCacheKeyInput & { readonly requestHeaders?: GridHeaderBag }, stateEpoch: number): NegativeCacheLookupResult {
+    if (this.rateLimitedRoutes.has(routeShapeKey(req))) return { hit: false }
+    return super.checkNegativeCache({ ...req, credentialKey: `${req.credentialKey}${negativeCacheVariantTag(req.requestHeaders)}` }, stateEpoch)
+  }
+
+  markRateLimited(route: { readonly origin: string; readonly method: string; readonly pathTemplate: string }): void { this.rateLimitedRoutes.add(routeShapeKey(route)) }
+
+  isRateLimited(route: { readonly origin: string; readonly method: string; readonly pathTemplate: string }): boolean { return this.rateLimitedRoutes.has(routeShapeKey(route)) }
+
+  override clear(): void { this.rateLimitedRoutes.clear(); super.clear() }
+}
+
 function observationPairKey(routeKey: string, credentialKey: string): string {
   return `${routeKey}\u241f${credentialKey}`
 }
@@ -225,7 +298,7 @@ function fitLinesToCharBudget(lines: readonly string[], budget: number): string 
 }
 
 export class ProxyGrid {
-  readonly negativeCache: NegativeKnowledgeCache
+  readonly negativeCache: GridNegativeCache
   private readonly runId: string | null
   private readonly routes = new Map<string, GridRoute>()
   private readonly principals = new Map<string, GridPrincipal>()
@@ -243,7 +316,7 @@ export class ProxyGrid {
   private disposed = false
 
   constructor(options: ProxyGridOptions = {}) {
-    this.negativeCache = new NegativeKnowledgeCache()
+    this.negativeCache = new GridNegativeCache()
     const runId = typeof options.runId === 'string' ? options.runId.trim() : ''
     this.runId = runId.length > 0 ? runId : null
     if (this.runId) {
@@ -378,9 +451,10 @@ export class ProxyGrid {
    * revoked capability credential -> `revoked_accepted`), stores per-(routeKey, credentialKey)
    * history + latest views, captures meaningful transitions, and feeds state-stable denials
    * into the negative cache (`401`/`403` always; `404` only on authoritative routes; never for
-   * `state_mutated` differentials).
+   * `state_mutated` differentials, never with rate-limit response headers). Optional `requestHeaders` key the negative entry
+   * by the caller's variant headers ({@link negativeCacheVariantTag}); neither header bag is stored.
    */
-  recordObservation(observation: GridObservation): GridObservation {
+  recordObservation(observation: GridObservation & GridObservationHeaders): GridObservation {
     this.ensureLive()
     const routeKey = requireNonEmpty(observation.routeKey, 'observation routeKey')
     const credentialKey = requireNonEmpty(observation.credentialKey, 'observation credentialKey')
@@ -402,7 +476,7 @@ export class ProxyGrid {
     this.latestByCredential.set(observationPairKey(routeKey, credentialKey), stored)
     if (isMeaningfulDiff(diff)) this.recordTransition(routeKey, credentialKey, stored, priors, diff)
     const route = this.routes.get(routeKey)
-    if (route) this.recordNegativeFromObservation(route, stored)
+    if (route) this.recordNegativeFromObservation(route, stored, observation)
     return stored
   }
 
@@ -567,15 +641,17 @@ export class ProxyGrid {
     })
   }
 
-  private recordNegativeFromObservation(route: GridRoute, stored: GridObservation): void {
+  private recordNegativeFromObservation(route: GridRoute, stored: GridObservation, headers: GridObservationHeaders): void {
     if (stored.diffFromControl === 'state_mutated') return
+    if (hasRateLimitResponseHeaders(headers.responseHeaders)) { this.negativeCache.markRateLimited(route); return }
     const status = stored.status
     if (status !== 401 && status !== 403 && !(status === 404 && route.authoritative)) return
+    if (this.negativeCache.isRateLimited(route)) return
     this.negativeCache.recordNegative({
       origin: route.origin,
       method: route.method,
       pathTemplate: route.pathTemplate,
-      credentialKey: stored.credentialKey,
+      credentialKey: `${stored.credentialKey}${negativeCacheVariantTag(headers.requestHeaders)}`,
       status,
       stateEpoch: stored.stateEpoch,
       exchangeId: stored.exchangeId,

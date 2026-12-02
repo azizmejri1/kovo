@@ -13,7 +13,7 @@
 import type { AuthGuardAsymmetryFinding, AuthXRayReport } from './auth-xray.ts'
 import type { BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute } from './capability-matrix-prober.ts'
-import { countNextActionsByOrigin, dedicatedOriginCap, isHttpOrigin, normalizeEdgeProtectedOrigins, originSlug, splitHighSignalOrigins } from './asset-origin-split.ts'
+import { canonicalOrigin, countNextActionsByOrigin, dedicatedOriginCap, isHighSignalHypothesis, isHttpOrigin, normalizeEdgeProtectedOrigins, originSlug, splitHighSignalOrigins } from './asset-origin-split.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
@@ -314,8 +314,10 @@ function hypothesisCategory(
   return null
 }
 
-function selectAssetsWithOriginCoverage(pool: readonly CrownJewelAsset[], maxAssets: number): CrownJewelAsset[] {
-  const selected = pool.slice(0, maxAssets)
+/** Score-ranked selection; `pinned` (dedicated high-signal origin cards, pre-bounded) always survive and are never coverage victims. */
+function selectAssetsWithOriginCoverage(pool: readonly CrownJewelAsset[], maxAssets: number, pinned: ReadonlySet<string> = new Set()): CrownJewelAsset[] {
+  const pins = pool.filter(a => pinned.has(a.assetId)).slice(0, maxAssets)
+  const selected = [...pins, ...pool.filter(a => !pinned.has(a.assetId)).slice(0, maxAssets - pins.length)].sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
   if (selected.length <= 1 || pool.length <= maxAssets) return selected
   const distinctHttpOrigins: string[] = []
   const seenOrigins = new Set<string>()
@@ -351,21 +353,21 @@ function selectAssetsWithOriginCoverage(pool: readonly CrownJewelAsset[], maxAss
     let victimIdx = -1
     for (let i = selected.length - 1; i >= 1; i -= 1) {
       const item = selected[i]!
-      if (isRedundant(item) && (item.codeAuditHypotheses?.length ?? 0) === 0 && item.category === CONSOLIDATED_METADATA_CATEGORY) {
+      if (isRedundant(item) && !pinned.has(item.assetId) && (item.codeAuditHypotheses?.length ?? 0) === 0 && item.category === CONSOLIDATED_METADATA_CATEGORY) {
         victimIdx = i; break
       }
     }
     if (victimIdx < 0) {
       for (let i = selected.length - 1; i >= 1; i -= 1) {
         const item = selected[i]!
-        if (isRedundant(item) && (item.codeAuditHypotheses?.length ?? 0) === 0) {
+        if (isRedundant(item) && !pinned.has(item.assetId) && (item.codeAuditHypotheses?.length ?? 0) === 0) {
           victimIdx = i; break
         }
       }
     }
     if (victimIdx < 0 && (candidate.codeAuditHypotheses?.length ?? 0) > 0) {
       for (let i = selected.length - 1; i >= 1; i -= 1) {
-        if (isRedundant(selected[i]!)) { victimIdx = i; break }
+        if (isRedundant(selected[i]!) && !pinned.has(selected[i]!.assetId)) { victimIdx = i; break }
       }
     }
     if (victimIdx >= 1) {
@@ -416,6 +418,8 @@ function distributeUnmappedHypotheses(
       }
       if (match > bestMatch) { bestMatch = match; bestIdx = i }
     }
+    // No affinity at all: the least-loaded card, never a default pile-up on the top card's turn budget.
+    if (bestMatch <= 0) bestIdx = buckets.reduce((lo, b, i) => (b.length < buckets[lo]!.length ? i : lo), 0)
     if (!buckets[bestIdx]!.some(existing => existing.id === hyp.id)) buckets[bestIdx]!.push(hyp)
   }
   return selected.map((asset, i) => {
@@ -611,6 +615,32 @@ function miscCategoryByOrigin(routes: readonly GridRoute[], categories: readonly
 }
 
 /**
+ * Unmapped high-signal leads bound to an HTTP origin get a `domain_misc_<hostSlug>` card (reusing that origin's misc card) instead
+ * of riding card #0. Mutates `unmapped` (removes bucketed leads) and both maps; returns `category -> origin` for the buckets fed.
+ */
+function bucketUnmappedHighSignalByOrigin(
+  unmapped: CodeAuditHypothesis[], routesByCategory: Map<string, GridRoute[]>, hypothesesByCategory: Map<string, CodeAuditHypothesis[]>, miscByOrigin: ReadonlyMap<string, string> | null,
+): Map<string, string> {
+  const out = new Map<string, string>(), byOrigin = new Map<string, string>()
+  for (const [o, cat] of miscByOrigin ?? []) byOrigin.set(canonicalOrigin(o), cat)
+  for (const h of [...unmapped]) {
+    const raw = typeof h.origin === 'string' ? h.origin.trim() : ''
+    if (!isHttpOrigin(raw) || !isHighSignalHypothesis(h)) continue
+    const origin = canonicalOrigin(raw); let cat = byOrigin.get(origin)
+    if (cat === undefined) {
+      cat = `${MISC_CATEGORY}_${originSlug(origin)}`
+      for (let n = 2; routesByCategory.has(cat); n += 1) cat = `${MISC_CATEGORY}_${originSlug(origin)}_${n}`
+      routesByCategory.set(cat, [])
+      byOrigin.set(origin, cat)
+    }
+    hypothesesByCategory.set(cat, [...(hypothesesByCategory.get(cat) ?? []), h])
+    out.set(cat, origin)
+    unmapped.splice(unmapped.indexOf(h), 1)
+  }
+  return out
+}
+
+/**
  * Cluster the merged route table into Crown-Jewel Assets with typed falsifiable invariants.
  * Deterministic: category priority, stable route keys, lexicographic asset ids, score ranking.
  */
@@ -669,6 +699,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const maxAssets = typeof input.maxAssets === 'number' && Number.isFinite(input.maxAssets)
     ? Math.max(1, Math.floor(input.maxAssets))
     : DEFAULT_MAX_ASSETS
+  const originBuckets = bucketUnmappedHighSignalByOrigin(unmappedHypotheses, routesByCategory, hypothesesByCategory, miscByOrigin)
   const dedicatedOrigins = splitHighSignalOrigins(routesByCategory, hypothesesByCategory, dedicatedOriginCap(maxAssets),
     normalizeEdgeProtectedOrigins(input.edgeProtectedOrigins), countNextActionsByOrigin(input.runtimeServerActions))
 
@@ -676,7 +707,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const telemetryAssetIds = new Set<string>()
   for (const [category, rawCategoryRoutes] of [...routesByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const assetId = `asset_${category}`
-    const dedicatedOrigin = dedicatedOrigins.get(category)?.origin
+    const dedicatedOrigin = dedicatedOrigins.get(category)?.origin ?? originBuckets.get(category)
     // Dedicated origin cards keep their parent category's semantics (invariants, high-value class, secret-flow tokens).
     const semanticCategory = dedicatedOrigins.get(category)?.parent ?? category
     const categoryRoutes = [...rawCategoryRoutes].sort((a, b) => routePriorityRank(a) - routePriorityRank(b) || (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
@@ -725,7 +756,9 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     )
     const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(semanticCategory) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
     const maxHypPriority = matchedHypotheses.reduce((acc, h) => Math.max(acc, typeof h.priority === 'number' && Number.isFinite(h.priority) ? Math.min(100, Math.max(0, h.priority)) : 80), 0)
-    const hypothesisBoost = hasHypotheses ? 10_000 + matchedHypotheses.length * 250 + maxHypPriority * 10 : 0
+    // Lead STRENGTH (confirmed SCA / high sibling-diff / signed-URL / XFF / header-presence) outweighs raw lead volume.
+    const highSignalCount = matchedHypotheses.filter(isHighSignalHypothesis).length
+    const hypothesisBoost = hasHypotheses ? 10_000 + highSignalCount * 5_000 + matchedHypotheses.length * 250 + maxHypPriority * 10 : 0
     const score = isTelemetryOnly
       ? 1
       : isReadOnlyMetadataCluster
@@ -759,6 +792,9 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const sorted = assets.sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
   const nonTelemetry = sorted.filter(asset => !telemetryAssetIds.has(asset.assetId))
   const pool = nonTelemetry.length > 0 ? nonTelemetry : sorted.slice(0, 1)
-  const selected = selectAssetsWithOriginCoverage(pool, maxAssets)
+  // Dedicated high-signal origin cards (split, unmapped-origin bucket, or single-origin card with a high-signal lead) are pinned.
+  const isDedicated = (a: CrownJewelAsset): boolean => dedicatedOrigins.has(a.category) || originBuckets.has(a.category) || (a.origins.filter(isHttpOrigin).length === 1 && (a.codeAuditHypotheses ?? []).some(isHighSignalHypothesis))
+  const pinned = new Set(pool.filter(isDedicated).slice(0, dedicatedOriginCap(maxAssets)).map(a => a.assetId))
+  const selected = selectAssetsWithOriginCoverage(pool, maxAssets, pinned)
   return distributeUnmappedHypotheses(selected, unmappedHypotheses)
 }

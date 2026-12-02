@@ -565,6 +565,8 @@ export const WHITEBOX_HYPOTHESIS_CAP_DEFAULTS = {
   perRepo: 2,
   /** USD -> hypotheses bound so a tiny-budget run never fans out 30 Wave-1 leads. */
   perUsd: 2,
+  /** Multi-app fairness: one app holds at most this share of the total cap while other apps still have leads waiting. */
+  maxAppShare: 0.3,
 } as const
 
 export const WHITEBOX_HYPOTHESIS_CAP_HARD_CEILINGS = {
@@ -603,18 +605,30 @@ export function resolveWhiteBoxHypothesisCap(input: {
 /**
  * Cap-bounded fair-share selection over priority-sorted items: first deal one item per distinct
  * key (each key's best-ranked item, in global rank order) so no represented key is starved while
- * `keyCount <= cap`, then fill the remaining slots strictly by rank. Keeps the input rank order.
- * Items whose key is `undefined` only compete in the rank-order fill.
+ * `keyCount <= cap`; with `maxKeyShare`, then fill by rank while no key exceeds
+ * `ceil(shareBase * maxKeyShare)` picks (counting `preCounts`, e.g. slots already reserved upstream);
+ * finally fill the remaining slots strictly by rank (a capped key only absorbs true leftovers).
+ * Keeps the input rank order. Items whose key is `undefined` are never share-capped.
  */
-export function selectWithPerKeyFloor<T>(sorted: readonly T[], cap: number, keyOf: (item: T) => string | undefined): T[] {
+export function selectWithPerKeyFloor<T>(
+  sorted: readonly T[], cap: number, keyOf: (item: T) => string | undefined,
+  opts: { readonly maxKeyShare?: number; readonly shareBase?: number; readonly preCounts?: ReadonlyMap<string, number> } = {},
+): T[] {
   const limit = Math.max(0, Math.floor(cap))
   if (sorted.length <= limit) return [...sorted]
-  const picked = new Set<number>(), seenKeys = new Set<string>()
+  const picked = new Set<number>(), seenKeys = new Set<string>(), counts = new Map(opts.preCounts ?? [])
+  const take = (i: number, key: string | undefined): void => { picked.add(i); if (key !== undefined) counts.set(key, (counts.get(key) ?? 0) + 1) }
   for (let i = 0; i < sorted.length && picked.size < limit; i += 1) {
     const key = keyOf(sorted[i]!)
     if (key === undefined || seenKeys.has(key)) continue
     seenKeys.add(key)
-    picked.add(i)
+    take(i, key)
+  }
+  const share = opts.maxKeyShare ?? 1
+  const keyCap = share > 0 && share < 1 ? Math.max(1, Math.ceil(Math.max(limit, opts.shareBase ?? 0) * share)) : Number.POSITIVE_INFINITY
+  for (let i = 0; i < sorted.length && picked.size < limit && keyCap !== Number.POSITIVE_INFINITY; i += 1) {
+    const key = picked.has(i) ? undefined : keyOf(sorted[i]!)
+    if (!picked.has(i) && (key === undefined || (counts.get(key) ?? 0) < keyCap)) take(i, key)
   }
   for (let i = 0; i < sorted.length && picked.size < limit; i += 1) picked.add(i)
   return sorted.filter((_, i) => picked.has(i))
