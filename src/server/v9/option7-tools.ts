@@ -17,7 +17,7 @@ import type { ContextForkManager } from './context-fork.ts'
 import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractRateLimitResponseHeaders, markRateLimitedRoute, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, type VerifyDedupLedger } from './probing-helpers.ts'
+import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractNextActionResponseCapture, extractRateLimitResponseHeaders, markRateLimitedRoute, MAX_NEXT_ACTION_RESPONSE_BODY_CHARS, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, type VerifyDedupLedger } from './probing-helpers.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHint } from './prompt-views.ts'
@@ -77,7 +77,7 @@ export interface Option7ToolContext {
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
-    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string; responseHeaders?: Record<string, string>; responseBody?: string
   }): string
   resolveHostExchangeId(exchangeId: string): string
   markExchangeVerified(exchangeId: string): void
@@ -157,7 +157,7 @@ export function formatToolError(ctx: Option7ToolContext, tool: string, err: unkn
 }
 
 /** Model-visible preview: vault values -> `cap:cap<N>`, persona secrets -> placeholders, heuristic redaction, THEN truncation. */
-function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext): string {
+function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext, maxChars = BODY_PREVIEW_CHARS): string {
   const raw = ctx.rawCapture(response)
   const source = typeof raw?.body === 'string' && raw.body.length > 0 ? raw.body : response.bodyText
   if (typeof source !== 'string' || source.length === 0) return ''
@@ -174,7 +174,7 @@ function redactForPreview(response: EngineHttpResponse, ctx: Option7ToolContext)
     seenValues.add(s.value)
     namedSecrets.push(s)
   }
-  return redact(sealed, namedSecrets).slice(0, BODY_PREVIEW_CHARS)
+  return redact(sealed, namedSecrets).slice(0, maxChars)
 }
 
 function checkAllowedOrigin(ctx: Option7ToolContext, tool: string, origin: string): string | null {
@@ -512,11 +512,12 @@ async function executeHttpSend(
   const lowerPrincipal = principalId.toLowerCase()
   const priorDeniedOnRoute = hasPriorRouteDenial(ctx, origin, method, pathTemplate, lowerPrincipal, consumedCaps.length > 0)
   const authHint = buildCap401AuthHint(ctx, origin, method, pathTemplate, lowerPrincipal, capabilityId, response.status)
-  const safeResponseJson = tryParsePreviewJson(response.status, redactForPreview(response, ctx))
+  const redactedBody = redactForPreview(response, ctx, MAX_NEXT_ACTION_RESPONSE_BODY_CHARS), preview = redactedBody.slice(0, BODY_PREVIEW_CHARS), safeResponseJson = tryParsePreviewJson(response.status, preview)
   const exchangeId = ctx.recordExchange({
     origin, method, path, status: response.status, headers: { ...headers }, ...(query ? { query } : {}), ...(body !== undefined ? { body } : {}), principalId,
     ...(consumedCaps.length > 0 ? { consumedCapabilities: consumedCaps } : {}), ...(derived.bindings.length > 0 ? { derivedCryptoBindings: derived.bindings } : {}),
     ...(safeResponseJson !== undefined ? { responseJson: safeResponseJson } : {}), ...(response.exchangeId ? { hostExchangeId: response.exchangeId } : {}),
+    ...extractNextActionResponseCapture(headers, response.headers ?? ctx.rawCapture(response)?.headers, redactedBody),
   })
   const rateLimitHeaders = extractRateLimitResponseHeaders(response.headers ?? ctx.rawCapture(response)?.headers)
   if (rateLimitHeaders !== undefined || response.status === 429) markRateLimitedRoute(ctx.grid, routeKey)
@@ -550,7 +551,7 @@ async function executeHttpSend(
     ...(unlockCount > 0 ? { capabilityUnlocks: unlockCount } : {}),
     ...(asyncNextStepHint !== undefined ? { asyncNextStepHint } : {}), ...(verifyHint !== undefined ? { verifyHint } : {}),
     ...(authHint !== undefined ? { authHint } : {}), ...(retryHint !== undefined ? { retryHint } : {}),
-    bodyPreview: redactForPreview(response, ctx),
+    bodyPreview: preview,
   })
 }
 

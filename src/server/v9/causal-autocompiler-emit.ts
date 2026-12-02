@@ -283,11 +283,11 @@ function hopStepOf(hop: EmitHopModel, hopCtx: { index: number; total: number; ti
   }
 }
 
-function descriptorStepOf(id: string, role: ReplayStepDraft['role'], prefix: string, descriptor: { request: ReplayRequestDescriptor }, family: string): ReplayStepDraft {
+function descriptorStepOf(id: string, role: ReplayStepDraft['role'], prefix: string, descriptor: { request: ReplayRequestDescriptor; expectedStatus?: number[] }, family: string): ReplayStepDraft {
   const request = descriptor.request
   return {
     id, role, description: clampText(`${prefix} (${family}): ${request.method} ${clampText(request.path, 160)}.`, 400),
-    ...(role === 'control' ? { expectedStatus: [401, 403, 404] } : { expectedStatus: [200] }),
+    ...(role === 'control' ? { expectedStatus: descriptor.expectedStatus?.length ? [...descriptor.expectedStatus] : [401, 403, 404] } : { expectedStatus: [200] }),
     request: stepRequestOf({
       origin: request.origin, method: request.method, pathAndQuery: pathAndQueryOf(request.path, request.query),
       headers: Object.fromEntries(Object.entries(request.headers ?? {}).filter(([name, value]) => keepReplayHeader(name, value, request.personaId)).sort(([a], [b]) => compareStr(a, b))),

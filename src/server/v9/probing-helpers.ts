@@ -14,6 +14,8 @@ import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import type { BrokerExchangeRecord, CompiledReplayDraft } from './causal-autocompiler.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { extractNextActionHeader } from '../core/http/next-flight.ts'
+import { redact, type NamedSecret } from '../redact.ts'
 import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
 
 /** Live Next.js App Router Server Action extracted during Phase-0 client-bundle analysis. */
@@ -769,4 +771,18 @@ export function checkVerifyChainTerminalStatus(
     ? `Do NOT cite a non-2xx exchange in verify_chain. Cite the latest same-route 2xx sibling '${sibling2xx}' instead (if it proves a boundary bypass), or record a succeeding 2xx probe first.`
     : 'Do NOT cite a non-2xx exchange in verify_chain — a 400/401/403 on a signed webhook or OAuth/auth endpoint means the signature or credential check held; obtain a signing capability via hmac_sign, record a succeeding 2xx bypass, or move on.'
   return { exchangeId: term.exchangeId, status: term.status, message, hint, ...(sibling2xx ? { sibling2xxExchangeId: sibling2xx } : {}) }
+}
+
+const NEXT_ACTION_RESPONSE_HEADER_ALLOWLIST: ReadonlySet<string> = new Set(['content-type', 'x-action-redirect', 'location', 'x-nextjs-redirect'])
+export const MAX_NEXT_ACTION_RESPONSE_BODY_CHARS = 4096
+/** Classification-only capture for `Next-Action` exchanges: allowlisted response headers + a capped, redacted body; `{}` otherwise (zero bloat). */
+export function extractNextActionResponseCapture(
+  reqHeaders: Readonly<Record<string, string>> | undefined, resHeaders: Readonly<Record<string, string>> | undefined, resBody: string | undefined, secrets: readonly NamedSecret[] | (() => readonly NamedSecret[]) = [],
+): { responseHeaders?: Record<string, string>; responseBody?: string } {
+  if (extractNextActionHeader(reqHeaders) === null) return {}
+  const named = (typeof secrets === 'function' ? secrets() : secrets).filter(s => s.value.length > 0)
+  const responseHeaders: Record<string, string> = {}
+  for (const [k, v] of Object.entries(resHeaders ?? {})) if (typeof v === 'string' && NEXT_ACTION_RESPONSE_HEADER_ALLOWLIST.has(k.trim().toLowerCase())) responseHeaders[k.trim().toLowerCase()] = redact(v.slice(0, 512), named)
+  const body = typeof resBody === 'string' && resBody.length > 0 ? redact(resBody.slice(0, 4 * MAX_NEXT_ACTION_RESPONSE_BODY_CHARS), named).slice(0, MAX_NEXT_ACTION_RESPONSE_BODY_CHARS) : undefined
+  return { ...(Object.keys(responseHeaders).length > 0 ? { responseHeaders } : {}), ...(body !== undefined ? { responseBody: body } : {}) }
 }

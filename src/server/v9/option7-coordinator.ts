@@ -18,7 +18,7 @@ import { compactBranchDeltaMessages } from './branch-compaction.ts'
 import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
-import { createVerifyDedupLedger, isAssetFullyConfirmedForWave2, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
+import { createVerifyDedupLedger, extractNextActionResponseCapture, isAssetFullyConfirmedForWave2, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
@@ -687,7 +687,7 @@ class Option7Engine implements Option7ToolContext {
   recordExchange(input: {
     origin: string; method: string; path: string; status: number; query?: Record<string, string>; headers?: Record<string, string>
     body?: string; principalId?: string; consumedCapabilities?: string[]; mintedCapabilities?: string[]
-    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string
+    derivedCryptoBindings?: readonly DerivedCryptoBindingRecord[]; responseJson?: unknown; isRaceBurst?: boolean; hostExchangeId?: string; responseHeaders?: Record<string, string>; responseBody?: string
   }): string {
     const exchangeId = `ex_${++this.exchangeSeq}`
     if (input.hostExchangeId) this.hostExchangeIds.set(exchangeId, input.hostExchangeId)
@@ -699,6 +699,7 @@ class Option7Engine implements Option7ToolContext {
       ...(input.mintedCapabilities && input.mintedCapabilities.length > 0 ? { mintedCapabilities: [...input.mintedCapabilities] } : {}),
       ...(input.derivedCryptoBindings && input.derivedCryptoBindings.length > 0 ? { derivedCryptoBindings: [...input.derivedCryptoBindings] } : {}),
       ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}), ...(input.isRaceBurst === true ? { isRaceBurst: true } : {}),
+      ...(input.responseHeaders !== undefined ? { responseHeaders: { ...input.responseHeaders } } : {}), ...(input.responseBody !== undefined ? { responseBody: input.responseBody } : {}),
     })
     return exchangeId
   }
@@ -736,7 +737,8 @@ class Option7Engine implements Option7ToolContext {
           origin: probeReq.origin, method: probeReq.method, path: probeReq.path, headers,
           query: probeReq.query, ...(principalId !== undefined ? { principalId } : {}), capabilityId,
         })
-        this.recordExchange({ origin: probeReq.origin, method: probeReq.method, path: probeReq.path, status: response.status, headers: { ...headers }, principalId, consumedCapabilities: [`cap:${capabilityId}`] })
+        const raw = RAW_CAPTURES.get(response), nextCapture = extractNextActionResponseCapture(headers, response.headers ?? raw?.headers, raw?.body ?? response.bodyText, () => [...(raw?.secrets ?? []), ...[...this.vault].map(([id, r]) => ({ value: r.value, placeholder: `cap:${id}` }))])
+        this.recordExchange({ origin: probeReq.origin, method: probeReq.method, path: probeReq.path, status: response.status, headers: { ...headers }, principalId, consumedCapabilities: [`cap:${capabilityId}`], ...nextCapture })
         return { status: response.status, exchangeId: response.exchangeId, ...(response.stateMutated === true ? { stateMutated: true } : {}), ...(response.crossTenantData === true ? { crossTenantData: true } : {}) }
       } catch (err) {
         if (isRunStopError(this, err)) throw err; if (err instanceof V9BrokerPolicyRejection) this.policyBlockedCaps.add(capabilityId)
