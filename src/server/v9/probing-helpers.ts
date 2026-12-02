@@ -9,6 +9,7 @@
  *
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
  */
+import { createHash } from 'node:crypto'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { callerAuthorizationCredentialTag, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import type { BrokerExchangeRecord, CompiledReplayDraft } from './causal-autocompiler.ts'
@@ -399,18 +400,54 @@ export function recordStructuralVerifyReject(ledger: VerifyDedupLedger, key: str
 }
 
 export type CorroboratedLeadKind = 'sca_corroborated_cve' | 'signed_url_upload_policy' | 'xff_ratelimit_bypass'
-type CorroboratedLeadView = Pick<CodeAuditHypothesis, 'origin' | 'sinkKind' | 'authCheck' | 'file' | 'pathTemplate'>
-  & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'evidenceSource' | 'advisoryId' | 'packageName'>>
+export type CorroboratedLeadView = Partial<Pick<CodeAuditHypothesis, 'origin' | 'sinkKind' | 'authCheck' | 'file' | 'pathTemplate' | 'summary' | 'detail'>>
+  & Partial<Pick<CodeGuidedHypothesis, 'anomalyKind' | 'evidenceSource' | 'advisoryId' | 'packageName' | 'verificationHint'>>
+  & { readonly title?: string; readonly evidence?: string }
 
-/** C14-A/C15-A: which modern-SaaS corroborated oracle (confirmed ONLY by `verify_corroborated`) a dossier lead maps to. */
+function hasXffHeaderHint(hint: VerificationHint | undefined): boolean {
+  if (!hint?.requiredHeaders) return false
+  return hint.requiredHeaders.some(raw => typeof raw === 'string' && raw.toLowerCase().includes('x-forwarded-for'))
+}
+
+function proseIndicatesXffRateLimitBypass(prose: string): boolean {
+  if (prose.length === 0) return false
+  if (prose.includes('xff_ratelimit_bypass') || prose.includes('trust_proxy_rate_limit_bypass')) return true
+  const hasRateLimit = prose.includes('rate limit') || prose.includes('rate-limit') || prose.includes('ratelimit')
+    || prose.includes('rate_limit') || prose.includes('429') || prose.includes('throttl')
+  if (!hasRateLimit) return false
+  return prose.includes('x-forwarded-for') || prose.includes('x_forwarded_for') || prose.includes('forwarded-for')
+    || prose.includes('forwarded_for') || prose.includes('trust proxy') || prose.includes('trust_proxy')
+    || prose.includes('trust-proxy') || prose.includes('trusted_proxy_hop_count') || prose.includes('xff')
+}
+
+/** C14-A/C15-A/CA-W2: which modern-SaaS corroborated oracle (confirmed ONLY by `verify_corroborated`) a dossier lead maps to. */
 export function hasCorroboratedModernSaasLead(h: CorroboratedLeadView): CorroboratedLeadKind | null {
   if (h.evidenceSource === 'sca_config') return 'sca_corroborated_cve'
   const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
   const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
   const anomaly = typeof h.anomalyKind === 'string' ? h.anomalyKind.toLowerCase() : ''
   if (sink.includes('signed_url') || sink.includes('presign') || anomaly.includes('signed_url') || (anomaly === 'unbounded_upload' && auth.includes('content_length_range'))) return 'signed_url_upload_policy'
-  if (sink.includes('rate_limit') || auth.includes('forwarded_for') || anomaly.includes('forwarded_for') || anomaly.includes('rate_limit')) return 'xff_ratelimit_bypass'
-  return null
+  if (anomaly === 'missing_rate_limit_vs_siblings') return null
+  if (
+    sink.includes('rate_limit')
+    || auth.includes('forwarded_for')
+    || auth.includes('x-forwarded-for')
+    || auth.includes('trust_proxy')
+    || auth.includes('trusted_proxy_hop_count')
+    || anomaly === 'trust_proxy_rate_limit_bypass'
+    || anomaly === 'xff_ratelimit_bypass'
+    || anomaly === 'xff_keyed_rate_limiter'
+    || anomaly.includes('forwarded_for')
+    || anomaly.includes('trust_proxy')
+    || anomaly.includes('trusted_proxy_hop_count')
+    || anomaly.includes('xff')
+    || hasXffHeaderHint(h.verificationHint)
+  ) return 'xff_ratelimit_bypass'
+  const prose = [h.title, h.summary, h.detail, h.evidence, h.verificationHint?.controlVsVariant, h.verificationHint?.inspectSignal]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join(' ')
+    .toLowerCase()
+  return proseIndicatesXffRateLimitBypass(prose) ? 'xff_ratelimit_bypass' : null
 }
 
 /** Live response statuses after which a corroborated-lead card is reminded to call `verify_corroborated`. */
@@ -569,4 +606,167 @@ export function isAssetFullyConfirmedForWave2(
     const n = normalizeHttpOriginOrEmpty(h.origin)
     return n.length === 0 || unconfirmedSet.has(n)
   })
+}
+
+const RATE_LIMIT_RESPONSE_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'ratelimit', 'ratelimit-limit', 'ratelimit-remaining', 'ratelimit-reset', 'ratelimit-policy',
+  'x-ratelimit-limit', 'x-ratelimit-remaining', 'x-ratelimit-reset', 'retry-after',
+])
+const MAX_RATE_LIMIT_HEADER_VALUE_CHARS = 160
+const MAX_TRACKED_RATE_LIMITED_ROUTES = 512
+const RATE_LIMITED_ROUTES_BY_GRID = new WeakMap<object, Set<string>>()
+
+/** Extract allowlisted rate-limit and `Retry-After` response headers (lowercase keys) for `http_send` summaries. */
+export function extractRateLimitResponseHeaders(
+  headers: Readonly<Record<string, string>> | undefined,
+): Readonly<Record<string, string>> | undefined {
+  if (!headers) return undefined
+  const out: Record<string, string> = {}
+  let found = false
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const key = rawKey.trim().toLowerCase()
+    if (!RATE_LIMIT_RESPONSE_HEADER_NAMES.has(key) || typeof rawVal !== 'string') continue
+    const val = rawVal.trim().slice(0, MAX_RATE_LIMIT_HEADER_VALUE_CHARS)
+    if (val.length === 0) continue
+    out[key] = val
+    found = true
+  }
+  return found ? out : undefined
+}
+
+/** Record that `routeKey` returned rate-limit headers or HTTP 429 on this run's grid (bounds memory per grid). */
+export function markRateLimitedRoute(grid: object, routeKey: string): void {
+  let set = RATE_LIMITED_ROUTES_BY_GRID.get(grid)
+  if (!set) { set = new Set(); RATE_LIMITED_ROUTES_BY_GRID.set(grid, set) }
+  if (set.has(routeKey) || set.size >= MAX_TRACKED_RATE_LIMITED_ROUTES) return
+  set.add(routeKey)
+}
+
+function isRateLimitedRoute(grid: object, routeKey: string): boolean {
+  return RATE_LIMITED_ROUTES_BY_GRID.get(grid)?.has(routeKey) === true
+}
+
+function normalizeXffHeaderValue(headers: Readonly<Record<string, string>> | undefined): string {
+  if (!headers) return ''
+  const parts: string[] = []
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    if (rawKey.trim().toLowerCase() !== 'x-forwarded-for' || typeof rawVal !== 'string') continue
+    for (const seg of rawVal.split(',')) {
+      const cleaned = seg.trim().toLowerCase()
+      if (cleaned.length > 0) parts.push(cleaned)
+    }
+  }
+  return parts.join(',')
+}
+
+function isSimpleIpListText(text: string): boolean {
+  if (text.length === 0 || text.length > 48) return false
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    const ok = (code >= 48 && code <= 57) || (code >= 97 && code <= 102) || code === 46 || code === 58 || code === 44
+    if (!ok) return false
+  }
+  return true
+}
+
+function isWebhookSignatureHeaderName(lowerName: string): boolean {
+  if (lowerName === 'signature') return true
+  return lowerName.endsWith('-signature') || lowerName.endsWith('-signature-256') || lowerName.endsWith('-signature-512')
+    || lowerName.endsWith('-signature-sha256') || lowerName.endsWith('-signature-sha512')
+    || lowerName.endsWith('-hmac') || lowerName.endsWith('-hmac-sha256') || lowerName.endsWith('-hmac-sha512')
+}
+
+function hasExplicitXffHeader(headers: Readonly<Record<string, string>> | undefined): boolean {
+  return normalizeXffHeaderValue(headers).length > 0
+}
+
+/**
+ * CA-W2: credential-key suffix for caller-set probe-variant headers (`X-Forwarded-For` and webhook signature headers
+ * such as `Stripe-Signature`, `X-Hub-Signature-256`, `X-Signature`). Distinct values produce distinct keys so a prior
+ * 401 never suppresses subsequent XFF or webhook-signature probes; signature values are SHA-256 digested (never logged).
+ */
+export function callerProbeVariantCredentialTag(headers: Readonly<Record<string, string>> | undefined): string {
+  if (!headers) return ''
+  let tag = ''
+  const xff = normalizeXffHeaderValue(headers)
+  if (xff.length > 0) {
+    tag += isSimpleIpListText(xff) ? `+xff:${xff}` : `+xff:${createHash('sha256').update(xff).digest('hex').slice(0, 12)}`
+  }
+  const sigEntries: Array<readonly [string, string]> = []
+  for (const [rawKey, rawVal] of Object.entries(headers)) {
+    const lower = rawKey.trim().toLowerCase()
+    if (!isWebhookSignatureHeaderName(lower) || typeof rawVal !== 'string') continue
+    const val = rawVal.trim()
+    if (val.length === 0) continue
+    sigEntries.push([lower, val])
+  }
+  if (sigEntries.length > 0) {
+    sigEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    const names = [...new Set(sigEntries.map(([k]) => k))].slice(0, 3).join(',')
+    const digest = createHash('sha256').update(sigEntries.map(([k, v]) => `${k}=${v}`).join('\n')).digest('hex').slice(0, 12)
+    tag += `+sig:${names}:${digest}`
+  }
+  return tag
+}
+
+function hasOriginXffLead(leads: readonly CorroboratedLeadView[] | undefined, origin: string): boolean {
+  if (!leads || leads.length === 0) return false
+  const liveOrigin = normalizeOriginForKey(origin)
+  for (const h of leads) {
+    if (h.origin && normalizeOriginForKey(h.origin) !== liveOrigin) continue
+    if (hasCorroboratedModernSaasLead(h) === 'xff_ratelimit_bypass') return true
+  }
+  return false
+}
+
+/** Decide whether `http_send` must skip `negativeCache` and/or passive GET dedup to avoid suppressing rate-limit/XFF bursts. */
+export function shouldBypassProbeCaches(
+  grid: object,
+  routeKey: string,
+  origin: string,
+  headers: Readonly<Record<string, string>> | undefined,
+  leads: readonly CorroboratedLeadView[] | undefined,
+): { readonly skipNegativeCache: boolean; readonly skipGetDedup: boolean } {
+  const rateLimited = isRateLimitedRoute(grid, routeKey)
+  const xffLead = hasOriginXffLead(leads, origin)
+  const explicitXff = hasExplicitXffHeader(headers)
+  return { skipNegativeCache: rateLimited || xffLead, skipGetDedup: rateLimited || xffLead || explicitXff }
+}
+
+export interface Non2xxTerminalRejection {
+  readonly exchangeId: string
+  readonly status: number
+  readonly message: string
+  readonly hint: string
+  readonly sibling2xxExchangeId?: string
+}
+
+/**
+ * Audit #8 D5: fast-reject `verify_chain` before compilation or Docker verify spawn when the cited
+ * `terminalExchangeId` recorded a non-2xx HTTP status (the confirmation kernel always rejects non-2xx terminals).
+ */
+export function checkVerifyChainTerminalStatus(
+  exchanges: readonly Pick<BrokerExchangeRecord, 'exchangeId' | 'origin' | 'method' | 'path' | 'status'>[],
+  terminalExchangeId: string | undefined,
+): Non2xxTerminalRejection | null {
+  if (!terminalExchangeId) return null
+  const term = exchanges.find(ex => ex.exchangeId === terminalExchangeId)
+  if (!term || (term.status >= 200 && term.status < 300)) return null
+  const termOrigin = normalizeOriginForKey(term.origin)
+  const termMethod = term.method.trim().toUpperCase()
+  const termPath = normalizePathTemplate(term.path)
+  let sibling2xx: string | undefined
+  for (let i = exchanges.length - 1; i >= 0; i -= 1) {
+    const ex = exchanges[i]!
+    if (ex.status < 200 || ex.status >= 300) continue
+    if (normalizeOriginForKey(ex.origin) === termOrigin && ex.method.trim().toUpperCase() === termMethod && normalizePathTemplate(ex.path) === termPath) {
+      sibling2xx = ex.exchangeId
+      break
+    }
+  }
+  const message = `verify_chain: cited terminal exchange '${term.exchangeId}' returned HTTP ${term.status} (non-2xx); the confirmation kernel only confirms 2xx succeeding terminals.`
+  const hint = sibling2xx
+    ? `Do NOT cite a non-2xx exchange in verify_chain. Cite the latest same-route 2xx sibling '${sibling2xx}' instead (if it proves a boundary bypass), or record a succeeding 2xx probe first.`
+    : 'Do NOT cite a non-2xx exchange in verify_chain — a 400/401/403 on a signed webhook or OAuth/auth endpoint means the signature or credential check held; obtain a signing capability via hmac_sign, record a succeeding 2xx bypass, or move on.'
+  return { exchangeId: term.exchangeId, status: term.status, message, hint, ...(sibling2xx ? { sibling2xxExchangeId: sibling2xx } : {}) }
 }
