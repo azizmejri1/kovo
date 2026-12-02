@@ -217,6 +217,17 @@ if [[ "$_kovo_cc" == "0" || "$_kovo_cc" == "off" ]]; then
   FAST_TEST_COMPILE_CACHE_DIR=""
 else
   FAST_TEST_COMPILE_CACHE_DIR="${_kovo_cc:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/kovo/node-compile-cache}"
+  # Entries are keyed per absolute module path, so every worktree adds ~150-200 MB; reset the cache
+  # once it exceeds KOVO_FAST_TEST_COMPILE_CACHE_MAX_MB (a vanished entry is just a cache miss for
+  # any concurrently running gate).
+  _kovo_cc_max_mb="${KOVO_FAST_TEST_COMPILE_CACHE_MAX_MB:-2048}"
+  if [[ -d "$FAST_TEST_COMPILE_CACHE_DIR" ]]; then
+    _kovo_cc_mb="$(du -sm "$FAST_TEST_COMPILE_CACHE_DIR" 2>/dev/null | cut -f1)"
+    if [[ "${_kovo_cc_mb:-0}" =~ ^[0-9]+$ && "$_kovo_cc_max_mb" =~ ^[0-9]+$ ]] && (( _kovo_cc_mb > _kovo_cc_max_mb )); then
+      rm -rf "$FAST_TEST_COMPILE_CACHE_DIR" 2>/dev/null || true
+    fi
+  fi
+  unset _kovo_cc_mb _kovo_cc_max_mb
   mkdir -p "$FAST_TEST_COMPILE_CACHE_DIR" 2>/dev/null || FAST_TEST_COMPILE_CACHE_DIR=""
 fi
 unset _kovo_cc
