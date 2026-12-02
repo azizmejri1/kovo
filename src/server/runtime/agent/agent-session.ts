@@ -370,8 +370,6 @@ export type {
 // Re-exported so execution.ts can wire turn-start deltas/guardrails without a second import site.
 export {
   buildBoardDelta,
-  createBoardTools,
-  injectBoardTurnInstructions,
   boardGuardrailInstructions,
   boardGuardrailInstructions as boardTurnInstructions,
   boardNoAckInstruction,

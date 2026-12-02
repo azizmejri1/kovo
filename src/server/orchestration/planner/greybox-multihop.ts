@@ -22,7 +22,6 @@ import {
   formatCanonicalChainHops,
   MODE_A_COMPOSITE_PROOF_DIRECTIVE,
   normalizeHopEndpoint,
-  synthesizeCoverageGuidedGreyBoxChains,
   type GreyBoxOperationPersonaCoverage,
   type StructuredChainHopInput,
   type StructuredMultiHopStepFields,
@@ -41,13 +40,6 @@ export interface GreyBoxPersonaProfile {
   tenants: string[]; rolesByTenant: Record<string, string>; multiTenant: boolean; revokedStale: boolean; elevated: boolean; allowedAsHop1Entry: boolean
 }
 
-export const KOVO_VERIFY_PROOF_CALL_RE =
-  /\.\s*prove\s*\(|\b(?:verify_composite_proof|prove_composite|proveComposite|prove_[a-z_]+|prove[A-Z][A-Za-z]+|verify_[a-z_]+|submit_[a-z_]+)\s*\(/
-
-const STRIP_JS_COMMENTS_RE = /\/\*[\s\S]*?\*\/|(^|[^:\\])\/\/[^\n]*/gm
-const COMPOSITE_REPAIR_REASONS = new Set(['terminal_impact_unproven', 'derived_credential_requires_composite'])
-const COMPOSITE_REPAIR_HINT =
-  'Repair: probe missing hops cheaply with request_http / request_http_batch first, then switch from standalone prove_access_boundary to ctx.chain(...).prove() / ctx.prove_composite(...) (Mode A fresh_clean_replay), binding a pre-chain { arm: "control" } ch.control(...) request to the terminal route before Hop 1, sealing derived tokens/handles via ch.seal(...) / ctx.seal_capability so every ch.hop(...) reaches terminalHopId, and proving unauthorized terminal impact in ONE cohesive script.'
 const GREYBOX_WORKER_BINDING_GUIDANCE =
   'Execution hygiene: (a) harvest concrete entity IDs, slugs, folder/project/resource names, and any persona-accessible API tokens/PATs/keys from initial read/variable/list endpoints BEFORE probing downstream parameterized/search/stream/mutating routes (never fabricate placeholder IDs); (b) when a persona holds multiple credential forms (cookie + PAT/API token/bearer header) or a prior hop leaks a minted session/token/PAT/SCIM credential, bind THAT exact credential form by sealing it via ctx.seal_capability and passing { capability: { handle, target: "bearer" } } (or cookie/header) while OMITTING as/persona — never set raw Authorization or fall back to the original low-priv persona; (c) when a prior response leaks any signing secret/salt/key (*Secret/*Salt/*Key/hmac*) and a downstream webhook/signed POST returns 401/403, seal it (kind: "hmac_key") and sign the payload with ctx.hmac_sign (outside ch.hop/ch.step) before posting; (d) when a non-JSON/CSV cross-tenant export URL has a query param referencing own tenant (?tenant=<own>), include a 2xx own-tenant baseline GET on the same route shape (swapping only the tenant path segment to own tenant) so the host verifies the foreign CSV diff; (e) on generic search/query/index/listing/filter probes use attacker-side single-tenant low-priv personas of the primary tenant (never multi-tenant/dual-member or secondary/peer-tenant personas unless the step explicitly targets a cross-tenant resource), and on OAuth/redirect routes test registered redirect_uri + relative subpath parameters (next, state, return_to) separately; (f) send every request to the exact origin its route was discovered on with the credential kind of its declared auth scheme (auth=...), and on a 404 carrying originHint retry the hinted origin / path casing instead of guessing.'
 
@@ -252,15 +244,10 @@ const VIEWER_ONLY_READ_INTENT_RE = /\b(?:read[-_\s]?only\s+viewer|viewer\s+bypas
 const REVOKED_STALE_META_RE = /(?:^|[^a-z0-9])(?:revoked|demoted|stale|expired|disabled|suspended|former|deactivated|terminated)(?:[^a-z0-9]|$)/i
 const REVOKED_STALE_STEP_RE = /\b(?:revoked|stale|expired|demoted|former|deactivated|suspended|disabled|terminated)\s+(?:token|pat|key|session|credential|cred|member|user|account|persona|access|grant|cookie|jwt|auth)\b|\b(?:token|pat|key|session|credential)\s+(?:revocation|reuse|replay|after\s+revocation|still\s+valid|not\s+revoked)\b/i
 const MULTI_TENANT_PIVOT_STEP_RE = /\b(?:multi[-_\s]?tenant|dual[-_\s]?(?:tenant|org|membership)|tenant[-_\s]?switch|switch[-_\s]?tenant|org[-_\s]?switch|cross[-_\s]?(?:tenant|org)\s+(?:pivot|bridge|leak|escalation|chain|token|session|capability|export|access)|shared[-_\s]?member|session[-_\s]?context\s+confusion)\b/i
-const READ_DISCOVERY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
-const PARAM_SEGMENT_RE = /\/:[^/]+/
 export const PURE_DISCOVERY_COLLECTION_RE = /\/(?:search|query|find|discover|catalog|list|health|healthz|ready|readyz|livez|status|metrics|ping|version)(?:\/|$)/i
 const SEARCH_QUERY_HOP1_RE = /\/(?:search|query|find|filter|facets?|lookup|suggest|index)(?:\/|\?|$)/i
 const SEARCH_HOP1_PHRASE_RE = /\bsearch[-_\s]?(?:index|projects?|endpoint|surface)\b/i
-const HIGH_VALUE_GET_SURFACE_RE = /\/(?:events?|streams?|sse|exports?|archives?|audits?|vaults?|tokens?|secrets?|artifacts?|downloads?|profiles?|caches?|feeds?|webhooks?|deliveries|callbacks?|jobs?|tasks?|runs?|sessions?|keys?|credentials?|bundles?|snapshots?|reports?)(?:\/|$)/i
-const EARLY_EXIT_WALL_RATIO = 0.5
-const DEFAULT_EARLY_EXIT_MAX_STEPS = 3
 
 function isPublicAuthRequirement(authRequirement?: string): boolean {
   return Boolean(authRequirement?.split('|').some(t => /^(?:none|optional|public|anonymous|unauthenticated)$/i.test(t.trim())))
@@ -679,31 +666,6 @@ export function buildGreyBoxMultiHopProofObligation(input: {
   }
 }
 
-/**
- * Filter genuinely pure collection list/search/health GET discovery endpoints without `:id` / concrete
- * item ID path parameters out of the cross-tenant BOLA test queue, while keeping all genuine object-level
- * item routes (`/api/orders/42`, `/api/projects/:id`, `/api/invoices/inv-123`), non-GET routes, and
- * high-value stream/SSE/event/export/archive/audit/vault/token/secret/artifact/download/profile/cache GETs.
- */
-export function filterBolaQueueForCollectionDiscovery<T extends { origin: string; endpoint: string; method?: string }>(
-  items: readonly T[],
-  options?: { sourceMounted?: boolean; capabilityTier?: number; declaredOperations?: readonly WorldGraphDeclaredOperation[] },
-): T[] {
-  if (options?.sourceMounted || (options?.capabilityTier !== undefined && options.capabilityTier <= 0)) return [...items]
-  const declaredItemPrefixes = new Set<string>()
-  for (const op of options?.declaredOperations ?? []) {
-    const match = /^(\/[^:]*?)\/:[^/]+/.exec(normalizeRouteTemplate(op.pathTemplate))
-    if (match?.[1]) declaredItemPrefixes.add(`${op.origin}|${match[1].replace(/\/+$/, '') || '/'}`)
-  }
-  return items.filter(item => {
-    if (!READ_DISCOVERY_METHODS.has((item.method ?? 'GET').toUpperCase())) return true
-    const norm = normalizeRouteTemplate(item.endpoint)
-    if (PARAM_SEGMENT_RE.test(norm)) return true
-    if (HIGH_VALUE_GET_SURFACE_RE.test(norm)) return true
-    return declaredItemPrefixes.has(`${item.origin}|${norm.replace(/\/+$/, '') || '/'}`) && !PURE_DISCOVERY_COLLECTION_RE.test(norm)
-  })
-}
-
 export interface GreyBoxEarlyExitGuardInput {
   sourceMounted: boolean; capabilityTier: number; plannerMode: 'llm' | 'deterministic-fallback'; planDone: boolean
   maxDurationMs: number; elapsedMs: number; remainingStepBudget: number; approvedOrigins: readonly string[]
@@ -718,81 +680,3 @@ export interface GreyBoxEarlyExitGuardResult {
   declined: boolean; done: boolean; reason?: string; synthesizedSteps: LlmPlannerStepProposal[]
 }
 
-/**
- * Grey-box premature early-exit guard (strictly LLM-only: `!sourceMounted && capabilityTier > 0
- * && plannerMode === 'llm'`). Declines `done: true` before 50% wall budget when unconfirmed
- * `declaredOperations` or unprobed origins remain and synthesizes 1-3 deduplicated coverage-guided
- * 2-5 hop `multi_hop_chain` steps prioritizing 0-step uncovered high-value surfaces.
- * Zero effect under `--no-llm` or `capabilityTier === 0`.
- */
-export function evaluateGreyBoxEarlyExitGuard(input: GreyBoxEarlyExitGuardInput): GreyBoxEarlyExitGuardResult {
-  if (input.sourceMounted || input.capabilityTier <= 0 || input.plannerMode !== 'llm' || !input.planDone
-    || !(input.maxDurationMs > 0 && input.elapsedMs < input.maxDurationMs * EARLY_EXIT_WALL_RATIO) || input.remainingStepBudget <= 0) {
-    return { declined: false, done: input.planDone, synthesizedSteps: [] }
-  }
-  const approvedSet = new Set(input.approvedOrigins)
-  const confirmedOriginPaths = new Set((input.confirmedRefs ?? []).map(r => `${r.origin ?? ''}|${normalizeRouteTemplate(r.path)}`))
-  const confirmedAnyPaths = new Set((input.confirmedRefs ?? []).filter(r => !r.origin).map(r => normalizeRouteTemplate(r.path)))
-  const unconfirmedOps = input.declaredOperations.filter(op => {
-    if (approvedSet.size > 0 && !approvedSet.has(op.origin)) return false
-    const norm = normalizeRouteTemplate(op.pathTemplate)
-    return !confirmedOriginPaths.has(`${op.origin}|${norm}`) && !confirmedAnyPaths.has(norm)
-  })
-  const probedSet = new Set<string>([...(input.probedOrigins ?? []), ...(input.existingSteps ?? []).flatMap(s => s.sourceOrigins)])
-  const unprobedOrigins = input.approvedOrigins.filter(origin => !probedSet.has(origin))
-  if (unconfirmedOps.length === 0 && unprobedOrigins.length === 0) return { declined: false, done: true, synthesizedSteps: [] }
-
-  const maxSteps = Math.min(input.maxSynthesizedSteps ?? DEFAULT_EARLY_EXIT_MAX_STEPS, Math.max(0, input.remainingStepBudget))
-  const synthesized = synthesizeCoverageGuidedGreyBoxChains({
-    unconfirmedOps,
-    unprobedOrigins,
-    approvedOrigins: input.approvedOrigins,
-    existingSteps: input.existingSteps,
-    plannedNewSteps: input.plannedNewSteps,
-    confirmedRefs: input.confirmedRefs,
-    personas: input.personas,
-    maxSteps,
-  })
-  return synthesized.length ? { declined: true, done: false, reason: 'unexplored_greybox_surface', synthesizedSteps: synthesized } : { declined: false, done: true, synthesizedSteps: [] }
-}
-
-/**
- * Strike-1 0-cost preflight for standard `kovo_verify`: rejects seal-only / exploration scripts
- * lacking any proof call (`KOVO_VERIFY_PROOF_CALL_RE`) before launching a container.
- */
-export function preflightSealOnlyKovoVerifyScript(script: string): KovoVerifyToolResult | null {
-  const cleaned = script.replace(STRIP_JS_COMMENTS_RE, '$1').trim()
-  if (!cleaned || KOVO_VERIFY_PROOF_CALL_RE.test(cleaned)) return null
-  const directive =
-    '[PREFLIGHT REJECTED — no proof call in kovo_verify script] Do NOT use kovo_verify for exploration or seal-only checkpoints (sealed handles do not persist across separate scripts). Probe hops cheaply with request_http / request_http_batch first, then call kovo_verify ONLY once you have a complete end-to-end chain with ch.control(...) bound to the terminal target and every ch.hop(...) reaching terminalHopId, ending in ch.prove(), ctx.chain(...).prove(), ctx.prove_composite(...), or ctx.prove_*(...).'
-  return {
-    ...summarizeKovoVerifyOutcome({
-      confirmed: false,
-      reason: 'checkpoint_only_preflight',
-      detail: directive,
-      usageHint: directive,
-      rejectedBy: 'checkpoint_only_preflight',
-      missingEvidence: ['proof_call'],
-    }),
-    blocked: true,
-    usageHint: directive,
-  }
-}
-
-/** Append a concise Mode-A composite-proof repair hint on `terminal_impact_unproven` / `derived_credential_requires_composite`. */
-export function applyCompositeRejectionRepairHint<T extends KovoVerifyToolResult>(
-  outcome: T,
-  ...rejectedByCandidates: Array<string | null | undefined>
-): T {
-  const matched = rejectedByCandidates.find(code => typeof code === 'string' && COMPOSITE_REPAIR_REASONS.has(code))
-  if (!matched) return outcome
-  const existingHint = typeof outcome.usageHint === 'string' ? outcome.usageHint.trim() : ''
-  const usageHint = existingHint && !existingHint.includes('prove_composite')
-    ? `${COMPOSITE_REPAIR_HINT} ${existingHint}`
-    : existingHint || COMPOSITE_REPAIR_HINT
-  const existingDetail = typeof outcome.detail === 'string' ? outcome.detail.trim() : ''
-  const detail = existingDetail.includes('pre-chain { arm: "control" }')
-    ? existingDetail
-    : (existingDetail ? `${existingDetail} ${COMPOSITE_REPAIR_HINT}` : COMPOSITE_REPAIR_HINT)
-  return { ...outcome, detail, usageHint }
-}

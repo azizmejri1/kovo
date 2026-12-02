@@ -46,7 +46,7 @@ import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { runAllRunDisposers, settleOrReport, settleOrReportAsync } from './run-disposers.ts'
 import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
-import { finishBoardMemberSafely, RunWallClockBudgets, settleTerminalBoardMembers } from './orchestration/run-wallclock-helper.ts'
+import { RunWallClockBudgets, settleTerminalBoardMembers } from './orchestration/run-wallclock-helper.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
 import { normalizeEndpointTemplate } from './core/dedup/dedupe.ts'
 import {
@@ -72,11 +72,10 @@ import {
 import { ExecFloorLane } from './orchestration/assignments/exec-floor-lane.ts'
 import {
   ExecReconPlanner,
-  HOP_CONTINUATION_DIRECTIVE,
   MAX_WORKSPACE_DIGEST_BYTES,
   buildWorkspaceSourceDigest,
 } from './orchestration/planner/exec-recon-planner.ts'
-export { HOP_CONTINUATION_DIRECTIVE, MAX_WORKSPACE_DIGEST_BYTES, buildWorkspaceSourceDigest } from './orchestration/planner/exec-recon-planner.ts'
+export { MAX_WORKSPACE_DIGEST_BYTES, buildWorkspaceSourceDigest } from './orchestration/planner/exec-recon-planner.ts'
 import { ExecVerifier } from './verify/inline/exec-verify.ts'
 import { ExecWorkerRunner, type ExecBrokeredTransportContext } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
@@ -104,14 +103,10 @@ import {
   HOST_PLANNER_PRODUCER,
   PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
   PHASE_A_FLOOR_WALL_CLOCK_SHARE,
-  PLANNER_BACKOFF_BASE_MS,
-  PLANNER_BACKOFF_CAP_MS,
-  PLANNER_MAX_CONSECUTIVE_ERRORS,
   PhaseRequestBudgetTracker,
   RunActor,
   RunTier3ApprovalCoordinator,
   codeAuditSettlementMessage,
-  computePlannerBackoffMs,
   deriveRunActorState,
   drainTimedOutRunActor,
   installRunActorRejectionGuard,
@@ -126,7 +121,6 @@ import {
   resolveSourceAuditMaxTurns,
   resolveSourceAuditSettlementMs,
   resolveSourceAuditWallClockMs,
-  rollbackRejectedInvestigationSpawn,
   rollbackRejectedWorkerSpawn,
   settleCodeAuditSuspects,
   teardownRunStaging,
@@ -140,9 +134,6 @@ export {
   PHASE_A_FLOOR_MAX_WALL_CLOCK_MS,
   PHASE_A_FLOOR_MIN_WALL_CLOCK_MS,
   PHASE_A_FLOOR_WALL_CLOCK_SHARE,
-  PLANNER_BACKOFF_BASE_MS,
-  PLANNER_BACKOFF_CAP_MS,
-  PLANNER_MAX_CONSECUTIVE_ERRORS,
   SOURCE_AUDIT_DEFAULT_WALL_CLOCK_MS,
   SOURCE_AUDIT_MAX_WALL_CLOCK_MS,
   SOURCE_AUDIT_MIN_WALL_CLOCK_MS,
@@ -151,14 +142,12 @@ export {
   SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS,
   SOURCE_AUDIT_WALL_CLOCK_SHARE,
   codeAuditSettlementMessage,
-  computePlannerBackoffMs,
   promoteSemanticAuditSuspects,
   recordVerificationOrRetestFailure,
   resolvePhaseAFloorWallClockMs,
   resolveSourceAuditMaxTurns,
   resolveSourceAuditSettlementMs,
   resolveSourceAuditWallClockMs,
-  rollbackRejectedInvestigationSpawn,
   rollbackRejectedWorkerSpawn,
   settleCodeAuditSuspects,
 } from './run-actor.ts'
@@ -190,7 +179,6 @@ export { selectRankedProbeTargets, type Phase0GraphwireExtras, type Phase0ProbeP
 export { extractResourceRefsFromExchange as extractPersonaResourcesFromExchange } from './store.ts'
 import {
   diminishingReturnsDryThreshold,
-  plannerDebounceMs,
   resolvePhaseRequestBudgets,
   resolveFloorLaneMode,
   computeDynamicStepBudget,
@@ -199,7 +187,6 @@ import {
   emptyDispatchFunnel,
   permanentlyBlockedStepIds,
   dispatchableReadySteps,
-  hasActiveInvestigationSteps,
   isStepOriginUnavailable,
   reconcileUnavailableOriginSteps,
   planMultiTrialExpansion,
@@ -210,19 +197,13 @@ import {
   RunOrchestrationStateStore,
   isDetLeadDispatchStep,
   isMultiHopChainStep,
-  PHASE_B_MIN_CONCURRENCY_FLOOR,
-  PhaseBConcurrencyController,
   parseEnvPhaseBConcurrencyOverride,
-  resolveEffectivePhaseBConcurrency,
   type PhaseBConcurrencySnapshot,
   countConsecutiveDrySteps,
   computeHostTiers,
-  computeStepMaxTurns,
   resolveAssignmentBudget,
-  singleStepWallClockMs,
-  requeueInterruptedAssignments,
   CODE_AUDIT_WAVE1_MAX_STEPS,
-  convertCodeAuditSuspectsToChainSteps, openChainHoldForRun, promoteDeferredCodeAuditSuspects, queueDeferredCodeAuditSuspects,
+  convertCodeAuditSuspectsToChainSteps, openChainHoldForRun, queueDeferredCodeAuditSuspects,
   type FrontierWaveController,
   type DeterministicSweepMode,
   type PhaseRequestBudgets,
@@ -440,7 +421,6 @@ export class Execution {
   private readonly runTraces = this.runState.mapView('runTrace')
   private readonly onCheckpoint?: (event: { runId: string; checkpoint: ExecutionCheckpoint }) => void
   private readonly workerConcurrencyOverride?: number
-  private readonly phaseBControllers = this.runState.mapView('phaseBController')
   /** v5 M5: chain-scoped warm specialist lifecycle (pure in-memory; mirrored to board_members). */
   private readonly warm = new WarmSpecialistController()
   private readonly stagingTaggedMutations = this.runState.mapView('stagingTaggedMutations')
@@ -1411,9 +1391,6 @@ export class Execution {
       },
       audit: (outcome, origin, status, meta) => {
         if (outcome === 'allowed') job.origins.add(origin)
-        const ctrl = this.phaseBControllers.get(run.id)
-        if (ctrl && outcome === 'observed' && typeof status === 'number') ctrl.recordTargetOutcome(status)
-        if (ctrl && outcome === 'circuit_open') ctrl.recordPressure('target_503')
         let host = origin
         try { host = new URL(origin).hostname } catch { /* keep raw origin */ }
         const auditSecrets = currentSecrets()

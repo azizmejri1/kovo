@@ -8,7 +8,6 @@ import {
   type AssessmentCheckId, type Candidate, type CheckCoverage, type Finding, type ResponseCheckId, type ThreatModelSummary,
 } from '../../../domain.ts'
 import type { PlannerView, StepBudget, StepProposal, StepSource } from '../spi.ts'
-import { composeStepSources, STEP_SOURCES } from './step-sources.ts'
 import { suppliedResponseLabel } from '../../../report-summary.ts'
 import { isContinuableStepStatus } from '../../../step-status.ts'
 import { accessPolicyReviews } from '../../access-policy-checks.ts'
@@ -44,8 +43,8 @@ import {
   sanitizeCheckpointHandleRef, sanitizeCheckpointText, type AddCapabilityInput, type CapabilityKind, type CapabilitySurface,
   type CausalEdge, type HopCheckpointBrief, type HopProofDraft, type HopWorkflowNotebook,
   // R2 proof-carrying rotation handoff: parent-context resolution, repair budget & prompt context.
-  collectParentHopCheckpointBriefs, isActiveProofDraft, isSearchDiscoveryContinuation, parseDeclaredHopsFromText, parseHopCheckpointBriefJson,
-  renderHopContinuationRepairContext, resolveContinuationParentContext, resolveHopContinuationBudget,
+  collectParentHopCheckpointBriefs, isActiveProofDraft, parseDeclaredHopsFromText, parseHopCheckpointBriefJson,
+  resolveContinuationParentContext, 
 } from '../../capability-ledger.ts'
 import { extractCoverageEvidenceMetadata, normalizeOriginForCoverage } from '../../coverage-category.ts'
 import { extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
@@ -53,20 +52,20 @@ import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
 import { buildWave1UncoveredOriginFallbackSteps, canonicalPlannerDedupeFamily, classifyRepoDirTier, resolveWave1MultiOriginFallback, selectBalancedRepoSourceCandidates } from './exec-recon-multiorigin.ts'
 import { meetsBaseline, type EvidenceReview } from '../../evidence-checks.ts'
 import {
-  CHAIN_CONTINUATION_SKILL_PREFIX, DEFAULT_MAX_ORIGIN_SHARE, DET_LEAD_STEP_PRIORITY, DRY_ROUND_LIMIT,
-  FrontierDispatcher, FrontierWaveController, MAX_CHAIN_CONTINUATIONS, MAX_GENERIC_WAVE1_CHAIN_CONTINUATIONS,
-  MAX_RETRYABLE_STEP_RETRIES, RunOrchestrationStateStore, TIER_A_MAX_SEEDED_STEPS, TIER_A_STEP_PRIORITY,
+  CHAIN_CONTINUATION_SKILL_PREFIX, DEFAULT_MAX_ORIGIN_SHARE, DET_LEAD_STEP_PRIORITY, 
+  FrontierDispatcher, FrontierWaveController, 
+  RunOrchestrationStateStore, TIER_A_MAX_SEEDED_STEPS, TIER_A_STEP_PRIORITY,
   WHITEBOX_BLACKBOX_CAP_PRIORITY, WHITEBOX_TIER_A_MAX_SEEDED_STEPS, applyCrownJewelStepBudget,
-  buildBolaTestQueue, classifyHostHeuristic, collectAllPages, compactChainTitle, compactText,
-  computeDynamicStepBudget, computeHostTiers, confirmedCategoryFamily, coordinatorSchedulerDecision,
-  detLeadCategory, detLeadEvidenceGate, detLeadSkills, detLeadUnlocksReinvestigation, detectQuarantinedOrigins,
+  classifyHostHeuristic, collectAllPages, compactText,
+  computeDynamicStepBudget, computeHostTiers, confirmedCategoryFamily, 
+  detLeadCategory, detLeadSkills, detectQuarantinedOrigins,
   dispatchableReadySteps, emptyDispatchFunnel, enforcePerOriginFairness, evaluateDispatchStop,
   hasAuthenticatedPersonaForOrigin, isGenericWave1BoundaryChainStep, extractContinuationDepth,
   formatHopCheckpointForAssignment, hardChainStepsCeiling, hostTierOrder, isDetLeadDispatchStep,
-  isLiveNon401HttpStatus, isMultiHopChainStep, isRetryableChainStepStatus, nextPlannerDryRounds, nextPlannerEmptyRounds, passOneCoverage, remainingChainStepBudget,
-  permanentlyBlockedStepIds, plannerResponseSchema, plannerWaveDispatchCap, prioritizeMountedSourceInitialSteps,
-  readChainHopsFromFacts, reconcileUnavailableOriginSteps, reinvestigationKey, selectUncoveredHighRiskEndpoints,
-  shouldInvokeLlmPlanner, stripJsonFences, structuredCoverageKey, structuredCoverageRouteMethodKey,
+  isLiveNon401HttpStatus, isMultiHopChainStep, 
+  permanentlyBlockedStepIds, plannerResponseSchema, prioritizeMountedSourceInitialSteps,
+  readChainHopsFromFacts, reconcileUnavailableOriginSteps, 
+  stripJsonFences, structuredCoverageKey, structuredCoverageRouteMethodKey,
   templatesMentionedInText, threatModelResponseSchema, type BolaTestQueueItem,
   type DetectQuarantinedOriginsInput, type DetectQuarantinedOriginsResult, type DispatchFunnelCounts,
   type DispatchStopReason, type FrontierWaveControllerOptions, type QuarantineObservedExchange,
@@ -81,14 +80,12 @@ import {
   type ExecCoordinatorTask,
   type ExecCoreServices,
 } from '../exec-exchange.ts'
-import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, collectAndPersistGreyBoxBehavioralDossier, evaluateGreyBoxEarlyExitGuard, filterBolaQueueForCollectionDiscovery, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
+import { buildGreyBoxMultiHopProofObligation, buildGreyBoxThreatModelContext, collectAndPersistGreyBoxBehavioralDossier, prepareMultiHopChainStepForPersistence, selectGreyBoxChainPersonas, structuredPersonasFromGrant, type StructuredMultiHopStepFields } from './greybox-multihop.ts'
 import { MAX_CHECKPOINT_BRIEF_BYTES, type VerifiedHopReceiptEvent } from '../../frontier-scheduler.ts'
 import { normalizeSearchHop1PlannedSteps } from './greybox-fanout-archetypes.ts'
 import {
-  dispatchInvestigations,
   extractChainHops,
   formatChainHopsBrief,
-  isPendingOobFinding,
   type ChainHop,
   type CoordinatorEndpoint,
   type CoordinatorFinding,
@@ -104,7 +101,7 @@ import {
   type SynthesizerMode,
 } from '../../invariant-synthesizer.ts'
 import type { LabRunner, LabTargetHandle } from '../../lab-runner.ts'
-import { derivePersonaTenancy, planWithWorldGraph, type LlmPlannerDecision } from '../../llm-planner.ts'
+import { derivePersonaTenancy, type LlmPlannerDecision } from '../../llm-planner.ts'
 import {
   privateModelProfiles,
   resolveProfilePoolForRole,
@@ -143,7 +140,7 @@ import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 import type { Assignment, ChainStep, Fact, Run, Store } from '../../store.ts'
 import { extractProgramGraphInWorker, synthesizeInvariantsInWorker } from '../../runtime/sandbox/untrusted-compute-pool.ts'
-import { collectWorldGraphFromStore, serializeWorldGraph, worldGraphByteBudget, type WorldGraphProgramGraphInput } from '../../discovery/graph/world-graph.ts'
+import { serializeWorldGraph, type WorldGraphProgramGraphInput } from '../../discovery/graph/world-graph.ts'
 
 type Active = ExecActiveJob
 type Phase0Grant = Pick<ReturnType<ExecReconPlannerHost['buildGrant']>, 'grant' | 'secrets'>
@@ -534,44 +531,6 @@ function parseTerminalEndpointCandidate(raw: unknown): { method: string | null; 
     return { method: null, path: trimmed }
   }
   return null
-}
-
-/** Build normalized confirmed path + `(METHOD, path)` lookup sets for floor-dedupe filtering. */
-export function buildConfirmedRouteSets(confirmed: readonly AlreadyConfirmedRef[]): {
-  paths: Set<string>
-  methodPaths: Set<string>
-  anyMethodPaths: Set<string>
-} {
-  const paths = new Set<string>()
-  const methodPaths = new Set<string>()
-  const anyMethodPaths = new Set<string>()
-  for (const ref of confirmed) {
-    const norm = normalizeConfirmedRouteTemplate(ref.path)
-    if (!norm || norm === '/') continue
-    paths.add(norm)
-    const method = ref.method?.trim().toUpperCase()
-    if (method && method !== 'ANY') {
-      methodPaths.add(`${method} ${norm}`)
-    } else {
-      anyMethodPaths.add(norm)
-    }
-  }
-  return { paths, methodPaths, anyMethodPaths }
-}
-
-/** True when a candidate `(method, path)` matches an already-confirmed floor/agent route template. */
-export function isRouteConfirmed(
-  candidate: { method?: string | null; path: string },
-  sets: { paths: ReadonlySet<string>; methodPaths: ReadonlySet<string>; anyMethodPaths: ReadonlySet<string> },
-  options?: { matchAnyMethod?: boolean },
-): boolean {
-  const norm = normalizeConfirmedRouteTemplate(candidate.path)
-  if (!norm || norm === '/') return false
-  if (options?.matchAnyMethod) return sets.paths.has(norm)
-  if (sets.anyMethodPaths.has(norm)) return true
-  const method = candidate.method?.trim().toUpperCase()
-  if (!method || method === 'ANY') return sets.paths.has(norm)
-  return sets.methodPaths.has(`${method} ${norm}`)
 }
 
 export interface ExecReconPlannerHost extends ExecCoreServices {
@@ -1527,40 +1486,6 @@ async function collectBoundedRepoSourceFiles(
 
 export const CHECKPOINT_CAP_SKILL_PREFIX = 'checkpoint_cap:'
 export const MAX_WORKSPACE_DIGEST_BYTES = 8 * 1024
-// Skip redundant recon, but replay the full ordered root-to-terminal hop chain in ONE verification script so
-// sealed capability handles stay valid within that script (they are not reusable across separate scripts).
-export const HOP_CONTINUATION_DIRECTIVE =
-  'Skip redundant discovery/recon but re-execute the full ordered hop chain from root to terminal in ONE verification script (sealed handles stay valid) using ctx.prove_composite.'
-
-/**
- * Shared chain lineage of a host-verified ledger edge (E1). Walks the edge's preconditions back
- * through their producing edges to the chain's root capability, so every hop of one chain reports
- * the SAME stable `lineageKey` and a depth advancing one per verified hop (edges whose
- * preconditions are all roots keep the legacy `preconditions + 1` depth). Bounded, cycle-safe.
- */
-export function resolveCausalEdgeLineage(
-  ledger: Pick<CapabilityLedger, 'getIncomingEdges'>,
-  edge: Pick<CausalEdge, 'edgeId' | 'preconditionCapIds' | 'postconditionCapId'>,
-  maxWalk = 32,
-): { lineageKey: string; depth: number } {
-  const roots = new Set<string>()
-  const memo = new Map<string, number>()
-  const hopsAbove = (capId: string, path: ReadonlySet<string>): number => {
-    const cached = memo.get(capId)
-    if (cached !== undefined) return cached
-    const incoming = path.has(capId) || path.size >= maxWalk ? [] : ledger.getIncomingEdges(capId)
-    if (!incoming.length) roots.add(capId)
-    const next = new Set(path).add(capId)
-    const hops = incoming.length ? 1 + Math.max(...incoming.map(e => Math.max(0, ...e.preconditionCapIds.map(pre => hopsAbove(pre, next))))) : 0
-    memo.set(capId, hops)
-    return hops
-  }
-  const pres = edge.preconditionCapIds
-  const above = Math.max(0, ...pres.map(pre => hopsAbove(pre, new Set())))
-  const legacyDepth = Math.max(1, pres.length + 1)
-  const root = [...roots].sort()[0] ?? edge.postconditionCapId ?? edge.edgeId
-  return { lineageKey: `ledger:${root}`, depth: pres.length ? Math.max(legacyDepth, above + 2) : legacyDepth }
-}
 
 export function extractCheckpointCapIdFromStep(step: { skills?: readonly string[] }): string | null {
   for (const skill of step.skills ?? []) {
@@ -1771,14 +1696,6 @@ export function sortPersonasLowPrivFirst<T extends { handle: string; roleLabel?:
     .map(entry => entry.persona)
 }
 
-const PERSISTENT_WORKFLOW_STEP_RE = /\b(?:workflow|business[_ -]?logic|state[_ -]?machine|lifecycle|authz|bola|bfla|idor|abac|broken[_ -]?access[_ -]?control|access[_ -]?control)\b/i
-
-export function isPersistentWorkflowContinuationStep(
-  step: Pick<ChainStep, 'title' | 'hypothesis' | 'category' | 'skills'> & { lane?: string | null },
-): boolean {
-  if (step.lane === 'workflow' || step.lane === 'business_logic') return true
-  return PERSISTENT_WORKFLOW_STEP_RE.test(`${step.title} ${step.hypothesis} ${step.category} ${step.skills.join(' ')}`)
-}
 
 export interface EnqueueHopContinuationInput {
   run: Run

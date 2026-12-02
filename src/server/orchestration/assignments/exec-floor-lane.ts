@@ -13,9 +13,7 @@ import {
 } from '../../discovery/detectors/deterministic-engine.ts'
 import {
   CODE_LEAD_PRIORITY_RISK,
-  DETERMINISTIC_PROBE_CAP,
   ENGINE_PROBE_CAP,
-  buildBolaTestQueue,
   deriveCodeLeadIdentifierTargets,
   prioritizeCodeLeadTargets,
   probeSelectionMetrics,
@@ -81,11 +79,6 @@ function indexEndpointParams(storage: Store, runId: string) {
   }
   return byEndpoint
 }
-
-// --- Deterministic (zero-LLM) investigation fallback helpers ---
-
-/** Parameter names worth a differential SQL probe (generic, engine-level — not app-specific). */
-export const DETERMINISTIC_PARAM_HINT_RE = /^(?:id|uuid|q|query|search|s|filter|sort|order|orderby|where|name|email|slug|path|file|url|uri|host|cmd|exec|template|view|lang|category|type|limit|offset|page|next|redirect|return)$/i
 
 const DETERMINISTIC_ID_SEGMENT_RE = /(?:\/:[a-z_][a-z0-9_]*|\{\{id\}\}|\/[a-z_][a-z0-9_]*\}|\/\[[^\]]+\]|\/\d{2,16}(?=\/|$)|\/[0-9a-f]{8}-[0-9a-f]{4}-)/i
 

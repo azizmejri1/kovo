@@ -789,25 +789,6 @@ export function sanitizeWorkerFactData(
   return out
 }
 
-// ============================================================================
-// 6. Extracted Per-Run Planner Backoff, Code-Audit, Budget & Metrics Helpers
-// ============================================================================
-
-export const PLANNER_BACKOFF_BASE_MS = 500
-export const PLANNER_BACKOFF_CAP_MS = 15_000
-export const PLANNER_MAX_CONSECUTIVE_ERRORS = 7
-
-/** Exponential backoff for consecutive planner failures: 500ms -> 1s -> 2s -> 4s -> 8s -> 15s cap. */
-export function computePlannerBackoffMs(
-  consecutiveErrors: number,
-  baseMs = PLANNER_BACKOFF_BASE_MS,
-  capMs = PLANNER_BACKOFF_CAP_MS,
-): number {
-  if (!Number.isFinite(consecutiveErrors) || consecutiveErrors <= 0) return 0
-  const exp = Math.min(30, Math.max(0, Math.floor(consecutiveErrors) - 1))
-  return Math.min(capMs, baseMs * (2 ** exp))
-}
-
 export const SOURCE_AUDIT_DEFAULT_WALL_CLOCK_MS = 120_000
 export const SOURCE_AUDIT_MIN_WALL_CLOCK_MS = 45_000
 export const SOURCE_AUDIT_MAX_WALL_CLOCK_MS = 90_000
@@ -1231,126 +1212,6 @@ export function recordRunFloorMetrics(ctx: FloorMetricsContext, runId: string, r
   )
 }
 
-export interface ExecutionRunStateCleanupTargets {
-  plannerTimers: Map<string, () => void>
-  plannerDirty: Set<string>
-  plannerDoneRound: Map<string, number>
-  plannerErrorState: Map<string, unknown>
-  dryStreakObserved: Map<string, number>
-  programGraphLeadsSeeded: Set<string>
-  dispatchFunnels: Map<string, unknown>
-  strandedReadyEvents: Map<string, number>
-  reinvestigationGuards: Map<string, unknown>
-  recordedPersonaResources: Map<string, Set<string>>
-  circuitNotified: Set<string>
-  runAuthStarted: Map<string, string>
-  runAuthInFlight: Map<string, AbortController>
-  deterministicInFlight: Set<string>
-  deterministicCompleted: Set<string>
-  prePhase0SeededSteps: Map<string, boolean>
-  agenticLaneJobs: Map<string, { controller: AbortController }>
-  agenticLaneCompleted: Set<string>
-  agenticLaneStopping: Set<string>
-  verificationDraining: Set<string>
-  laneStartedAt: Map<string, number>
-  laneWallByRun: Map<string, number>
-  assignmentWallByRun: Map<string, number[]>
-  completedAssignmentWallByRun: Map<string, number[]>
-  turnLatencyByRun: Map<string, number[]>
-  earlyExitTurnsSavedByRun: Map<string, number>
-  proofObligationByRun: Map<string, unknown>
-  gapValidationByRun: Map<string, unknown>
-  providerStallTurnsByRun: Map<string, number>
-  providerStallRetriesByRun: Map<string, number>
-  providerStallTimeoutsByRun: Map<string, number>
-  providerStallWallSavedByRun: Map<string, number>
-  wallClockRotationsByRun: Map<string, number>
-  warmSecretEpochByRun: Map<string, string>
-  warmPoolPolicyRotationsByRun: Map<string, number>
-  agenticFloorDispatchedAt: Map<string, number>
-  agenticFloorStartedAt: Map<string, number>
-  agenticFloorFinishedAt: Map<string, number>
-  phaseBControllers: Map<string, unknown>
-  detLeadConsumed: Set<string>
-  detLeadConsumedByRun: Map<string, Set<string>>
-  budgetTracker: { deleteRun: (runId: string) => void }
-  board: { cleanupRun: (runId: string) => void }
-}
-
-/** Deterministically evict all per-run in-memory state from `Execution` on run completion/disposal. */
-export function evictRunFromExecutionState(runId: string, targets: ExecutionRunStateCleanupTargets): void {
-  const cancelTimer = targets.plannerTimers.get(runId)
-  if (cancelTimer) {
-    try { cancelTimer() } catch { /* ignore */ }
-    targets.plannerTimers.delete(runId)
-  }
-  targets.plannerDirty.delete(runId)
-  targets.plannerDoneRound.delete(runId)
-  targets.plannerErrorState.delete(runId)
-  targets.dryStreakObserved.delete(runId)
-  targets.dispatchFunnels.delete(runId)
-  targets.strandedReadyEvents.delete(runId)
-  targets.reinvestigationGuards.delete(runId)
-  targets.recordedPersonaResources.delete(runId)
-  targets.runAuthStarted.delete(runId)
-  const inflightAuth = targets.runAuthInFlight.get(runId)
-  if (inflightAuth) {
-    try { inflightAuth.abort() } catch { /* ignore */ }
-    targets.runAuthInFlight.delete(runId)
-  }
-  targets.prePhase0SeededSteps.delete(runId)
-  const lane = targets.agenticLaneJobs.get(runId)
-  if (lane) {
-    try { lane.controller.abort(new Error('run disposed')) } catch { /* ignore */ }
-    targets.agenticLaneJobs.delete(runId)
-  }
-  targets.agenticLaneStopping.delete(runId)
-  targets.verificationDraining.delete(runId)
-  targets.laneStartedAt.delete(runId)
-  targets.laneWallByRun.delete(runId)
-  targets.assignmentWallByRun.delete(runId)
-  targets.completedAssignmentWallByRun.delete(runId)
-  targets.turnLatencyByRun.delete(runId)
-  targets.earlyExitTurnsSavedByRun.delete(runId)
-  targets.proofObligationByRun.delete(runId)
-  targets.gapValidationByRun.delete(runId)
-  targets.providerStallTurnsByRun.delete(runId)
-  targets.providerStallRetriesByRun.delete(runId)
-  targets.providerStallTimeoutsByRun.delete(runId)
-  targets.providerStallWallSavedByRun.delete(runId)
-  targets.wallClockRotationsByRun.delete(runId)
-  targets.warmSecretEpochByRun.delete(runId)
-  targets.warmPoolPolicyRotationsByRun.delete(runId)
-  targets.agenticFloorDispatchedAt.delete(runId)
-  targets.agenticFloorStartedAt.delete(runId)
-  targets.agenticFloorFinishedAt.delete(runId)
-  targets.phaseBControllers.delete(runId)
-  const consumedForRun = targets.detLeadConsumedByRun.get(runId)
-  if (consumedForRun) {
-    for (const factId of consumedForRun) targets.detLeadConsumed.delete(factId)
-    targets.detLeadConsumedByRun.delete(runId)
-  }
-  const colonPrefix = `${runId}:`
-  const nullPrefix = `${runId}\0`
-  for (const key of [...targets.programGraphLeadsSeeded]) {
-    if (key.startsWith(nullPrefix)) targets.programGraphLeadsSeeded.delete(key)
-  }
-  for (const key of [...targets.circuitNotified]) {
-    if (key.startsWith(colonPrefix)) targets.circuitNotified.delete(key)
-  }
-  for (const key of [...targets.deterministicInFlight]) {
-    if (key.startsWith(colonPrefix)) targets.deterministicInFlight.delete(key)
-  }
-  for (const key of [...targets.deterministicCompleted]) {
-    if (key.startsWith(colonPrefix)) targets.deterministicCompleted.delete(key)
-  }
-  for (const key of [...targets.agenticLaneCompleted]) {
-    if (key.startsWith(colonPrefix)) targets.agenticLaneCompleted.delete(key)
-  }
-  targets.budgetTracker.deleteRun(runId)
-  targets.board.cleanupRun(runId)
-}
-
 export function resolveRunTenantId(storage: Store, run: Pick<Run, 'id' | 'projectId'>): string | null {
   try {
     const t = storage.getRunTenant(run.id)
@@ -1479,33 +1340,6 @@ export function recordVerificationOrRetestFailure(
       }
     }
   }, { behavior: 'immediate' })
-}
-
-/** Roll back an investigation worker claim + step assignment when `RunActor.spawn()` rejects (`R2-H-17`). */
-export function rollbackRejectedInvestigationSpawn(
-  storage: Store,
-  runId: string,
-  stepId: string,
-  assignment: Pick<Assignment, 'id' | 'lease'>,
-): void {
-  try {
-    storage.transaction(() => {
-      const cur = storage.worker(assignment.id)
-      if (cur.status === 'running' && cur.lease === assignment.lease) {
-        storage.updateWorker(assignment.id, {
-          status: 'canceled',
-          lease: null,
-          leaseExpiresAt: null,
-          outcome: 'Run actor draining or aborted before worker start.',
-        })
-      }
-      const latestRun = storage.run(runId)
-      const curStep = storage.listChainSteps(latestRun.id, latestRun.goalRevision).find(s => s.id === stepId)
-      if (curStep && curStep.status === 'running' && curStep.assignedWorkerId === assignment.id) {
-        storage.updateChainStep(stepId, { status: 'ready', assignedWorkerId: null })
-      }
-    }, { behavior: 'immediate' })
-  } catch { /* store or run may already be gone */ }
 }
 
 /** Roll back a verification/retest worker claim when `RunActor.spawn()` rejects (`R2-H-17`). */

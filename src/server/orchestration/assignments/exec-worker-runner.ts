@@ -4,13 +4,13 @@ import { join } from 'node:path'
 import { and, eq } from 'drizzle-orm'
 import { maxInlineVerifyRetries, type CheckCoverage, type CodeLocation } from '../../../domain.ts'
 import { declarativeReplaySpecSchema, replaySpecOrigins, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
-import { ActiveClock, getRunClock, registerAssignmentClock, type DeadlineTimerHandle } from '../scope/active-clock.ts'
+import { ActiveClock, type DeadlineTimerHandle } from '../scope/active-clock.ts'
 import { createCheckpointOnlySessionGuard } from '../../runtime/agent/agent-prompts.ts'
-import { KOVO_VERIFY_TS_ONLY_ERROR, createBoardTools, filterHandlersForSpecialist, injectBoardTurnInstructions, listSkills, loadSkill, parseNegativeEdgeGapReason, resolveSpecialistProfile, routeStepToSpecialist, runAgentSession, selectPreInjectionSkills, summarizeKovoVerifyOutcome, workerInvestigationPrompt, type AgentSessionHandle, type GapValidationEvent, type KovoVerifyArgs, type KovoVerifyRuntime, type ProofObligationEvent, type WorkerToolHandlers } from '../../runtime/agent/agent-session.ts'
+import { KOVO_VERIFY_TS_ONLY_ERROR, filterHandlersForSpecialist, listSkills, loadSkill, parseNegativeEdgeGapReason, resolveSpecialistProfile, routeStepToSpecialist, runAgentSession, selectPreInjectionSkills, summarizeKovoVerifyOutcome, workerInvestigationPrompt, type AgentSessionHandle, type GapValidationEvent, type KovoVerifyArgs, type KovoVerifyRuntime, type ProofObligationEvent, type WorkerToolHandlers } from '../../runtime/agent/agent-session.ts'
 import { detectKovoVerifyScriptAliases, recordKovoVerifyAliasUsage, type KovoVerifyAliasKey } from '../../verify/script/verify-runner.ts'
 import type { AgentTrace } from '../../runtime/agent/agent-trace.ts'
 import { BrokerDenied, type BrokerExchangeResult, type Grant } from '../../boundary/transport/broker.ts'
-import { AssignmentProofHandoffState, DERIVED_CAPABILITY_HANDLE_RE, isActiveProofDraft, type NegativeEdge } from '../../capability-ledger.ts'
+import { DERIVED_CAPABILITY_HANDLE_RE, isActiveProofDraft, type NegativeEdge } from '../../capability-ledger.ts'
 import type { CompositeProofReceipt, CompositeReceiptVerification, HostSignedTranscript } from '../../composite-receipt.ts'
 import { extractCoverageEvidenceMetadata } from '../../coverage-category.ts'
 import { queryCves } from '../../cve-broker.ts'
@@ -19,10 +19,9 @@ import { DerivedCapabilityVault, vaultScrubDescriptors } from '../../boundary/cu
 import { createEgressSanitizer } from '../../boundary/egress/sanitizer.ts'
 import { createProviderLlmCall, evaluateSubmissionDedupe, extractSpecDedupeFields, normalizeEndpointTemplate } from '../../core/dedup/dedupe.ts'
 import type { ExecBoardManager } from '../frontier/exec-board.ts'
-import { ProviderNoTokenWatchdog, createAutoDisposedRunState, type RunOrchestrationStateStore, buildBolaTestQueue, classifyWorkerErrorToStepStatus, collectAllPages, compactText, computeDynamicStepBudget, evaluateTransientProviderRetry, extractAssignedTargetRoutes, hardChainStepsCeiling, isMultiHopChainStep, isRetryableChainStepStatus, mapSessionStatusToStepStatus, percentile, providerStallAbortMs, reinvestigationKey, resolveWorkerSettlementMs, selectAssignmentBolaQueueItems, shouldRetryStalledAssignment, type AssignmentBudget } from './exec-dispatch.ts'
-import { ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder, findFindingRow, llmRunHooks, promoteExchangeSecretCapabilities, retryLimitExceededFeedback, type ExecActiveJob, type ExecCoreServices } from '../exec-exchange.ts'
-import { DETERMINISTIC_PARAM_HINT_RE } from './exec-floor-lane.ts'
-import { isPersistentWorkflowContinuationStep, sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'; import { applyCompositeRejectionRepairHint, filterBolaQueueForCollectionDiscovery, preflightSealOnlyKovoVerifyScript, structuredPersonasFromGrant } from '../planner/greybox-multihop.ts'
+import { type RunOrchestrationStateStore, classifyWorkerErrorToStepStatus, collectAllPages, compactText, computeDynamicStepBudget, hardChainStepsCeiling, isMultiHopChainStep, percentile, resolveWorkerSettlementMs, type AssignmentBudget } from './exec-dispatch.ts'
+import { ExecServiceModule, buildChainFindingBase, buildExistingFindingRefs, createExchangeRecorder, findFindingRow, llmRunHooks, type ExecActiveJob, type ExecCoreServices } from '../exec-exchange.ts'
+import { sortPersonasLowPrivFirst, type ExecReconPlanner } from '../planner/exec-recon-planner.ts'; import { structuredPersonasFromGrant } from '../planner/greybox-multihop.ts'
 import { FindingsRepository } from '../../storage/repos/findings.ts'
 import { STATIC_AST_LIVE_TARGET_REJECT_MESSAGE, guardConfirmedFindingMutation, isLiveRuntimeVerificationRun, type ExecVerifier, type InlineDeferredFindingCandidate } from '../../verify/inline/exec-verify.ts'
 import { extractVerifiedNegativeEdge } from '../../runtime/tools/exploiter-tools.ts'
@@ -45,110 +44,11 @@ import type { RecordedRequestExchange } from '../../trace-proof-compiler.ts'
 import { recordProviderUsageTelemetry } from '../../runtime/llm/token-telemetry.ts'
 import { buildWarmPoolPolicy, type WorkerBackend } from '../../runtime/sandbox/worker-backend.ts'
 
-const CORPUS_SENSITIVE_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token|x-session-token|x-secret|x-webhook-secret)$/i
-const CORPUS_SECRET_VALUE_RE = /-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\n]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9._-]+|\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,})\b/gi
-const CORPUS_QUERY_SECRET_RE = /([?&](?:token|access_token|refresh_token|api_key|apikey|secret|password|passwd|session_id)=)[^&#\s]+/gi
-
-function scrubCorpusString(input: string, secrets: readonly NamedSecret[]): string {
-  let out = input
-  for (const s of secrets) {
-    if (s.value && s.value.length >= 4 && out.includes(s.value)) out = out.split(s.value).join('<scrubbed>')
-  }
-  return redact(out.replace(CORPUS_SECRET_VALUE_RE, '<scrubbed>').replace(CORPUS_QUERY_SECRET_RE, '$1<scrubbed>'))
-    .replace(/\[redacted(?::[^\]]*)?\]/gi, '<scrubbed>')
-}
-
-function scrubCorpusValue(value: unknown, secrets: readonly NamedSecret[], depth = 0): unknown {
-  if (depth > 8 || value == null) return value
-  if (typeof value === 'string') return scrubCorpusString(value, secrets)
-  if (Array.isArray(value)) return value.map(item => scrubCorpusValue(item, secrets, depth + 1))
-  if (typeof value !== 'object') return value
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (k === 'hostSignature') continue
-    if ((k === 'requestHeaders' || k === 'responseHeaders') && v && typeof v === 'object' && !Array.isArray(v)) {
-      const cleanHdrs: Record<string, string> = {}
-      for (const [hk, hv] of Object.entries(v as Record<string, unknown>)) {
-        if (!CORPUS_SENSITIVE_HEADER_RE.test(hk) && typeof hv === 'string') cleanHdrs[hk] = scrubCorpusString(hv, secrets)
-      }
-      out[k] = cleanHdrs
-    } else {
-      out[k] = scrubCorpusValue(v, secrets, depth + 1)
-    }
-  }
-  return out
-}
-
-/** Opt-in (`KOVO_CAPTURE_VERIFY_CORPUS_DIR`) sanitized CompositeProofReceipt + HostSignedTranscript corpus writer. */
-const GENERIC_SINGLE_TENANT_AC_CLASS_RE = /^(?:broken_access_control|access_control|bola|idor|bfla|authorization_bypass|authz_bypass|auth_bypass|missing_authorization|insecure_direct_object_reference)$/, ELEVATED_MEMBERSHIP_ROLE_RE = /\b(?:admin|owner|superadmin|root|org_admin|billing_admin|workspace_admin|maintainer|manager|operator)\b/i
-/**
- * R4-H-6: actionable worker repair hint (never relaxes the verifier) when `kovo_verify` rejects a composite at
- * attacker provenance because a mixed dual-tenant persona is a forbidden shortcut under a generic single-tenant
- * access-control class. No-op on confirmed proofs, other stages/reasons, cross-/dual-tenant classes, or non-dual personas.
- */
-export function applyDualTenantClassRepairHint<T extends { detail?: unknown; usageHint?: unknown }>(outcome: T, personas: Grant['personas'] | undefined,
-  composite: { receipt: { terminalVulnClass: string }; verification: { confirmed: boolean; failedStage?: string; reason: string } } | null | undefined): T {
-  const v = composite?.verification, cls = (composite?.receipt.terminalVulnClass ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_')
-  if (!v || v.confirmed || v.failedStage !== 'attacker_provenance' || !/forbidden/i.test(v.reason) || !GENERIC_SINGLE_TENANT_AC_CLASS_RE.test(cls)) return outcome
-  const dual = [...(personas?.entries() ?? [])].find(([h, p]) => v.reason.includes(`"${h}"`) && classifyPersonaPrivilege(h, p.roleLabel).tier === 'multi_tenant' && ((rs: string[]) => rs.some(r => ELEVATED_MEMBERSHIP_ROLE_RE.test(r)) && rs.some(r => !ELEVATED_MEMBERSHIP_ROLE_RE.test(r)))((/memberships=([^\]);]+)/i.exec(p.roleLabel ?? '')?.[1] ?? '').split(',').map(m => m.split(':')[0]!.trim()).filter(Boolean)))?.[0] // mixed dual: multi-tenant with an elevated AND a non-elevated membership
-  const hint = !dual ? '' : `Repair: mixed dual-tenant persona "${dual}" is a restricted shortcut persona under the generic single-tenant class "${cls}". `
-    + 'Either (i) classify the terminal impact accurately with a cross-tenant / dual-tenant class (e.g. dual_tenant_abac or cross_tenant_export) when proving a causal chain from its admin tenant into a non-admin tenant, or (ii) use a strictly single-tenant non-admin persona for generic BOLA/BAC checks.'
-  const add = (x: unknown): string => (typeof x === 'string' && x.trim() ? (x.includes(hint) ? x : `${x.trim()} ${hint}`) : hint)
-  return hint ? { ...outcome, detail: add(outcome.detail), usageHint: add(outcome.usageHint) } : outcome
-}
-export function captureVerifyCorpusRecord(params: {
-  captureDir?: string
-  app: string
-  runId: string
-  assignmentId?: string
-  receipt: CompositeProofReceipt
-  verification: CompositeReceiptVerification
-  hostTranscript: HostSignedTranscript
-  personaRoleLabels?: Record<string, string>
-  secrets?: readonly NamedSecret[]
-  onError?: (err: unknown) => void
-}): string | null {
-  const dir = (params.captureDir ?? process.env.KOVO_CAPTURE_VERIFY_CORPUS_DIR ?? '').trim()
-  if (!dir) return null
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const secrets = params.secrets ?? [], safeRun = params.runId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'run'
-    const filePath = join(dir, `${safeRun}_${Date.now()}_${randomUUID().slice(0, 8)}.json`)
-    const payload = {
-      schemaVersion: 1, capturedAt: new Date().toISOString(), app: params.app.trim() || 'unknown', runId: params.runId,
-      ...(params.assignmentId ? { assignmentId: params.assignmentId } : {}),
-      receipt: scrubCorpusValue(params.receipt, secrets), transcript: scrubCorpusValue(params.hostTranscript, secrets),
-      ...(params.personaRoleLabels && Object.keys(params.personaRoleLabels).length > 0 ? { verifyOptions: { personaRoleLabels: params.personaRoleLabels } } : {}),
-      verdict: {
-        confirmed: params.verification.confirmed, failedStage: params.verification.failedStage ?? null, rejectedBy: params.verification.rejectedBy ?? null,
-        reason: scrubCorpusString(params.verification.reason, secrets).slice(0, 400),
-        terminalOracleFamily: params.verification.terminalOracleFamily ?? null, terminalEndpoint: params.verification.terminalEndpoint ?? null,
-      },
-    }
-    writeFileSync(filePath, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
-    return filePath
-  } catch (err) { params.onError?.(err); return null }
-}
-
 type Active = ExecActiveJob
 
 /** Output-size threshold above which `derive_evidence` persists a SQLite `artifacts` row (matches 12 KiB spill threshold). */
 export const DERIVE_EVIDENCE_PERSIST_THRESHOLD_BYTES = 12 * 1024
 
-/** Bounded verify-grace bounds applied when an active proof call is running at `wallClockMs`. */
-export const DEFAULT_VERIFY_GRACE_MIN_MS = 20_000
-export const DEFAULT_VERIFY_GRACE_MAX_MS = 45_000
-/** Expanded bounded verify-grace window (+60s) when a worker already entered `kovo_verify` or holds a live sealed capability / active `hop_checkpoint`. */
-export const EXPANDED_VERIFY_GRACE_MS = 60_000
-/** Bounded settlement-stream grace cap when a worker already entered settlement and is mid-generation at `wallClockMs`. */
-export const DEFAULT_SETTLEMENT_VERIFY_GRACE_MAX_MS = 20_000
-const SHORT_WALL_CLOCK_THRESHOLD_MS = 20_000
-const SETTLEMENT_LEAD_THRESHOLD_MS = 45_000
-
-function clampFiniteNonNegativeMs(value: number | undefined): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0
-  return Math.floor(value)
-}
 
 export interface EffectiveWorkerElapsedInput {
   /** Total wall-clock elapsed time since assignment/session start (ms). */
@@ -164,14 +64,6 @@ export interface EffectiveWorkerElapsedBreakdown {
   wallElapsedMs: number; approvalPausedMs: number; providerStallWaitMs: number
   creditedStallWaitMs: number; activeElapsedMs: number; effectiveElapsedMs: number
 }
-/** Pure helper computing effective worker elapsed time breakdown for wall-clock rotation decisions. */
-export function computeEffectiveWorkerElapsedBreakdown(input: EffectiveWorkerElapsedInput): EffectiveWorkerElapsedBreakdown {
-  const wallElapsedMs = clampFiniteNonNegativeMs(input.wallElapsedMs), approvalPausedMs = clampFiniteNonNegativeMs(input.approvalPausedMs)
-  const providerStallWaitMs = clampFiniteNonNegativeMs(input.providerStallWaitMs), maxStallCreditMs = clampFiniteNonNegativeMs(input.maxStallCreditMs)
-  const activeElapsedMs = Math.max(0, wallElapsedMs - approvalPausedMs), creditedStallWaitMs = Math.min(providerStallWaitMs, maxStallCreditMs)
-  return { wallElapsedMs, approvalPausedMs, providerStallWaitMs, creditedStallWaitMs, activeElapsedMs, effectiveElapsedMs: Math.max(0, activeElapsedMs - creditedStallWaitMs) }
-}
-export function computeEffectiveWorkerElapsedMs(input: EffectiveWorkerElapsedInput): number { return computeEffectiveWorkerElapsedBreakdown(input).effectiveElapsedMs }
 
 /** Compact row projections & limit clamp for `search_facts` and `search_exchanges` (Track E2). */
 export interface CompactSearchFactRow {
@@ -193,15 +85,6 @@ export function compactSearchFactRow(f: Pick<Fact, 'id' | 'kind' | 'origin' | 's
     ...(dataTruncated ? { dataTruncated: true as const } : {}),
     ...(f.evidenceIds?.length ? { evidenceIds: f.evidenceIds } : {}),
     ...(f.exchangeIds?.length ? { exchangeIds: f.exchangeIds } : {}),
-  }
-}
-export function compactSearchExchangeRow(ex: Pick<BrokerExchange, 'id' | 'origin' | 'method' | 'pathAndQuery' | 'status' | 'mediaType' | 'bodyPreview'>): CompactSearchExchangeRow {
-  const mediaType = ex.mediaType?.trim() || ''
-  const bodyPreview = ex.bodyPreview ? compactText(ex.bodyPreview, 180) : ''
-  return {
-    exchangeId: ex.id, origin: ex.origin, method: ex.method, pathAndQuery: ex.pathAndQuery, status: ex.status,
-    ...(mediaType ? { mediaType } : {}),
-    ...(bodyPreview ? { bodyPreview } : {}),
   }
 }
 
@@ -243,117 +126,6 @@ export interface WorkerVerifyGraceDecision {
   graceMs: number; reason: WorkerVerifyGraceReason; verifyGraceApplied: boolean; hardCeilingRemainingMs: number
 }
 
-/**
- * Compute bounded wall-clock settlement, stall-credit ceiling, and verify-grace windows for an
- * investigation worker.
- *
- * - Normal production budgets (>= 20s) receive a 20s–45s active-proof grace, an expanded +60s
- *   verify grace ONLY for an in-flight/progressed `kovo_verify` call or live sealed capability /
- *   active `hop_checkpoint`, plus a bounded 10s–20s settlement-stream grace.
- * - `maxStallCreditMs` is strictly capped at `min(60s, floor(remainingBudgetMs * 0.35))` so
- *   `hardWallClockCeilingMs` never exceeds `1.35x` base (<= 270s for 210s base).
- * - Short test budgets (< 20s) preserve fast proportional scaling with zero settlement-stream
- *   extension so unit/integration rotation tests stay strictly bounded.
- */
-export function computeWorkerWallClockPlan(input: {
-  wallClockMs: number
-  preSessionElapsedMs?: number
-  explicitSettlementMs?: number
-  isMultiHop?: boolean
-}): WorkerWallClockPlan {
-  const wallClockMs = Math.max(1, Math.floor(input.wallClockMs))
-  const preSessionElapsedMs = Math.max(0, Math.floor(input.preSessionElapsedMs ?? 0))
-  const remainingBudgetMs = Math.max(1, wallClockMs - preSessionElapsedMs)
-  const isMultiHop = Boolean(input.isMultiHop)
-  const maxStallCreditMs = Math.min(60_000, Math.floor((remainingBudgetMs * 35) / 100))
-  const hardWallClockCeilingMs = remainingBudgetMs + maxStallCreditMs
-
-  const baseSettlementMs = resolveWorkerSettlementMs(wallClockMs, isMultiHop)
-  const effectiveSettlementMs = input.explicitSettlementMs !== undefined
-    ? Math.max(1, Math.floor(input.explicitSettlementMs))
-    : wallClockMs >= SETTLEMENT_LEAD_THRESHOLD_MS
-      ? Math.max(1, Math.min(baseSettlementMs, Math.floor(wallClockMs * 0.75)))
-      : baseSettlementMs
-
-  if (remainingBudgetMs < SHORT_WALL_CLOCK_THRESHOLD_MS) {
-    return {
-      remainingBudgetMs,
-      effectiveSettlementMs,
-      verifyGraceMs: Math.min(5_000, Math.max(25, Math.floor(remainingBudgetMs * 0.25))),
-      expandedVerifyGraceMs: Math.min(5_000, Math.max(50, Math.floor(remainingBudgetMs * 0.50))),
-      settlementStreamGraceMs: 0,
-      maxStallCreditMs,
-      hardWallClockCeilingMs,
-    }
-  }
-
-  const verifyShare = isMultiHop ? 0.30 : 0.25
-  const verifyGraceMs = Math.min(
-    DEFAULT_VERIFY_GRACE_MAX_MS,
-    Math.max(DEFAULT_VERIFY_GRACE_MIN_MS, Math.round(remainingBudgetMs * verifyShare)),
-  )
-  const expandedVerifyGraceMs = Math.min(EXPANDED_VERIFY_GRACE_MS, maxStallCreditMs)
-  const settlementStreamGraceMs = Math.min(
-    DEFAULT_SETTLEMENT_VERIFY_GRACE_MAX_MS,
-    Math.max(10_000, Math.round(remainingBudgetMs * 0.20)),
-  )
-  return {
-    remainingBudgetMs,
-    effectiveSettlementMs,
-    verifyGraceMs,
-    expandedVerifyGraceMs,
-    settlementStreamGraceMs,
-    maxStallCreditMs,
-    hardWallClockCeilingMs,
-  }
-}
-
-/**
- * Decide whether a worker whose soft wall-clock budget has expired qualifies for a bounded
- * verify-grace extension, strictly clamped by the remaining headroom to `hardWallClockCeilingMs`.
- */
-export function resolveWorkerVerifyGrace(input: WorkerVerifyGraceInput): WorkerVerifyGraceDecision {
-  const activeElapsed = clampFiniteNonNegativeMs(input.sessionActiveElapsedMs)
-  const hardCeilingRemainingMs = Math.max(0, input.plan.hardWallClockCeilingMs - activeElapsed)
-  if (hardCeilingRemainingMs <= 0) {
-    return { graceMs: 0, reason: 'none', verifyGraceApplied: false, hardCeilingRemainingMs: 0 }
-  }
-  const hasExpandedContext = Boolean(
-    (input.enteredKovoVerify && (input.inFlightProofCall || input.kovoVerifyProgressed))
-    || input.hasLiveSealedCapability
-    || input.hasHopCheckpoint,
-  )
-  if (hasExpandedContext) {
-    const graceMs = Math.min(input.plan.expandedVerifyGraceMs, hardCeilingRemainingMs)
-    return {
-      graceMs,
-      reason: graceMs > 0 ? 'expanded_verify' : 'none',
-      verifyGraceApplied: graceMs > 0,
-      hardCeilingRemainingMs,
-    }
-  }
-  if (input.inFlightProofCall) {
-    const graceMs = Math.min(input.plan.verifyGraceMs, hardCeilingRemainingMs)
-    return {
-      graceMs,
-      reason: graceMs > 0 ? 'active_proof' : 'none',
-      verifyGraceApplied: graceMs > 0,
-      hardCeilingRemainingMs,
-    }
-  }
-  if (input.inSettlementStream && !input.stallAbort && input.plan.settlementStreamGraceMs > 0) {
-    const graceMs = Math.min(input.plan.settlementStreamGraceMs, hardCeilingRemainingMs)
-    return {
-      graceMs,
-      reason: graceMs > 0 ? 'settlement_stream' : 'none',
-      verifyGraceApplied: graceMs > 0,
-      hardCeilingRemainingMs,
-    }
-  }
-  return { graceMs: 0, reason: 'none', verifyGraceApplied: false, hardCeilingRemainingMs }
-}
-
-
 export interface ExecProofObligationCounts {
   probedRoutes: number
   coveredRoutes: number
@@ -386,50 +158,6 @@ export interface ExecBrokeredTransportContext {
   onExchangeRecorded?: (ex: RecordedRequestExchange) => void
 }
 
-/**
- * E1 sibling-trial early stop after a worker `kovo_verify` proof PERSISTED (call only after
- * `commitPersistence` returned). Only a confirmed full/terminal finding stops the trial group; a
- * held (`needs_review`) finding or an R2 partial composite that still needs continuation leaves
- * every sibling running. Never throws into the tool result; failures are reported as events.
- */
-export function cancelSiblingTrialsAfterProofPersistence(
-  host: Pick<ExecWorkerHost, 'cancelSiblingTrialsForStep' | 'safeEvent'> & { reconPlanner: Pick<ExecReconPlanner, 'isPartialCompositeConfirmation'> },
-  input: { run: Run; step: ChainStep; assignmentId: string; persisted: { findingId: string; findingStatus: string }; compositeHopCount: number },
-): string[] {
-  const { run, step, persisted } = input
-  try {
-    return persisted.findingStatus === 'confirmed' && !host.reconPlanner.isPartialCompositeConfirmation(run, step, input.compositeHopCount)
-      ? host.cancelSiblingTrialsForStep(run, step.id, input.assignmentId, persisted.findingId) : []
-  } catch (err) {
-    host.safeEvent(run.id, 'trial.early_stop_failed', `Sibling-trial early stop failed after proof persistence: ${err instanceof Error ? err.message : String(err)}`.slice(0, 400), { stepId: step.id, assignmentId: input.assignmentId, findingId: persisted.findingId })
-    return []
-  }
-}
-
-const UNSAFE_PROTO_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype'])
-
-/**
- * R2-C-2: Reject prototype-accessor segments (`__proto__`, `constructor`, `prototype`) in any
- * dotted or bracketed parameter path before it can reach JSON/GraphQL injection helpers.
- */
-export function isSafeParamName(name: string): boolean {
-  if (typeof name !== 'string') return false
-  const trimmed = name.trim()
-  if (!trimmed || /[\0\r\n]/.test(trimmed)) return false
-  const segments = trimmed
-    .split(/[.[\]]+/)
-    .map(seg => seg.trim().replace(/^['"]|['"]$/g, ''))
-    .filter(Boolean)
-  if (segments.length === 0) return false
-  return segments.every(seg => !UNSAFE_PROTO_SEGMENTS.has(seg))
-}
-
-export function assertSafeParamName(name: string, fieldLabel = 'paramName'): string {
-  if (!isSafeParamName(name)) {
-    throw new Error(`Invalid ${fieldLabel}: prototype accessor segments (__proto__, constructor, prototype) are forbidden.`)
-  }
-  return name.trim()
-}
 
 export interface ExecWorkerHost extends ExecCoreServices {
   runState?: RunOrchestrationStateStore
@@ -496,10 +224,6 @@ export interface ExecWorkerHost extends ExecCoreServices {
 }
 
 export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
-
-
-
-
 
   /**
    * Record a negative-edge settlement (`invariant_enforced_hardened` | `control_blocked_cleanly` |
@@ -833,7 +557,5 @@ export class ExecWorkerRunner extends ExecServiceModule<ExecWorkerHost> {
       assignmentId: worker.id, artifactId: artifactIds[0] ?? result.id,
     })
   }
-
-
 
 }

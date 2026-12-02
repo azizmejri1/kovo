@@ -26,11 +26,6 @@ import { buildWorldGraphBoundRoutes } from './world-graph-bound-routes.ts'
 
 export { extractDeclaredOperations, type WorldGraphDeclaredOperation, type WorldGraphSpecInput }
 
-const EXCHANGE_SAMPLE_LIMIT = 250
-const API_DEPENDENCY_SAMPLE_LIMIT = 250
-const FACT_SAMPLE_LIMIT = 250
-const ENDPOINT_SAMPLE_LIMIT = 500
-const LEDGER_EDGE_SAMPLE_LIMIT = 64
 const GROUP_CAP = 40
 const EDGE_CAP = 16
 const FACT_CAP = 16
@@ -171,11 +166,6 @@ export function groupPrefix(template: string): string {
   if (API_NAMESPACE_SEGS.has(ns) && !isParam(segs[1])) return `/${segs[0]}/${segs[1]}`
   if (API_VERSION_SEG_RE.test(segs[0] ?? '') && !isParam(segs[1])) return `/${segs[0]}/${segs[1]}`
   return isParam(segs[0]) ? '/' : `/${segs[0]}`
-}
-
-/** Serializer byte budget for the single-turn planner: 4 KB white-box, 12 KB grey-/black-box. */
-export function worldGraphByteBudget(sourceMounted: boolean): number {
-  return sourceMounted ? DEFAULT_BYTE_BUDGET : GREY_BOX_WORLD_GRAPH_BYTE_BUDGET
 }
 
 function statusClass(status: number): WorldGraphStatusClass {
@@ -676,110 +666,6 @@ export function serializeWorldGraph(snapshot: WorldGraphSnapshot, maxBytes = DEF
   return Buffer.byteLength(minimal, 'utf8') <= maxBytes ? minimal : maxBytes >= 2 ? '{}' : ''
 }
 
-function readStage<T>(stage: string, fallback: T, degraded: string[], opts: CollectWorldGraphOptions, read: () => T): T {
-  try {
-    return read()
-  } catch (error) {
-    degraded.push(stage)
-    opts.onWarning?.(stage, error)
-    return fallback
-  }
-}
-
-/**
- * Collect a World Graph snapshot from the store via read-only SELECTs / read-only getters only.
- * Every projection is bounded (`broker_exchanges` / `api_dependencies` / facts `LIMIT 250`).
- */
-export function collectWorldGraphFromStore(
-  storage: Store,
-  run: Pick<Run, 'id'> & { projectId?: string },
-  opts: CollectWorldGraphOptions = {},
-): WorldGraphSnapshot {
-  const degraded: string[] = []
-  const endpoints = readStage('endpoints', [] as WorldGraphEndpointInput[], degraded, opts, () =>
-    storage.listEndpoints(run.id, { orderBy: 'risk', limit: ENDPOINT_SAMPLE_LIMIT }))
-  const exchanges = readStage('broker_exchanges', [] as WorldGraphExchangeInput[], degraded, opts, () =>
-    storage.client.prepare(
-      `SELECT origin, method, path_and_query AS pathAndQuery, persona_handle AS personaHandle, status
-         FROM broker_exchanges WHERE run_id = ? ORDER BY created_at DESC, id ASC LIMIT ${EXCHANGE_SAMPLE_LIMIT}`,
-    ).all(run.id) as unknown as WorldGraphExchangeInput[])
-  const apiDependencies = readStage('api_dependencies', [] as WorldGraphApiDependencyInput[], degraded, opts, () =>
-    (storage.client.prepare(
-      `SELECT d.id AS id, d.resource_key AS resourceKey, d.tested_bola AS testedBola,
-              p.origin AS producerOrigin, p.method AS producerMethod, p.path_template AS producerPath,
-              c.origin AS consumerOrigin, c.method AS consumerMethod, c.path_template AS consumerPath
-         FROM api_dependencies d
-         JOIN endpoints p ON p.id = d.producer_endpoint_id
-         JOIN endpoints c ON c.id = d.consumer_endpoint_id
-        WHERE d.run_id = ? ORDER BY d.created_at DESC, d.id ASC LIMIT ${API_DEPENDENCY_SAMPLE_LIMIT}`,
-    ).all(run.id) as unknown as Array<WorldGraphApiDependencyInput & { testedBola: number | boolean }>)
-      .map(dep => ({ ...dep, testedBola: Boolean(dep.testedBola) })))
-  const { ledgerEdges, capabilities } = readStage(
-    'capability_ledger',
-    { ledgerEdges: [] as WorldGraphLedgerEdgeInput[], capabilities: [] as WorldGraphCapability[] },
-    degraded,
-    opts,
-    () => {
-      const ledger = storage.capabilityLedger(run.id)
-      const edges = ledger.listCausalEdges().slice(-LEDGER_EDGE_SAMPLE_LIMIT).flatMap(edge => {
-        const post = edge.postconditionCapId ? ledger.getCapability(edge.postconditionCapId) : null
-        const fromOrigin = edge.actorContext.serviceOrigin ?? ''
-        const toOrigin = post?.serviceOrigin ?? fromOrigin
-        if (!fromOrigin || !toOrigin) return []
-        const endpoint = ledgerEdgeEndpoint(edge.metadata, post?.metadata)
-        return [{
-          edgeId: edge.edgeId, fromOrigin, from: `${edge.actorContext.roleLabel ?? edge.actorContext.persona} ${edge.edgeBindingKind}`,
-          toOrigin, to: post ? `${post.kind} ${post.surface}` : (edge.terminalImpact ?? 'terminal'), ...(endpoint ? { endpoint } : {}),
-        }]
-      })
-      // One node per canonical (kind, artifact, tenant, actor, origin) tuple (latest wins), high-value kinds first.
-      const nodes = ledger.listCapabilities().reverse()
-      const canonical = new Map<string, (typeof nodes)[number]>()
-      for (const node of nodes) {
-        if (node.provenance === 'static_analysis' || node.provenance === 'attacker_seed') continue
-        const key = [node.kind, node.artifactDigest, node.tenantScope, node.actorPersona, node.serviceOrigin].join('|')
-        if (!canonical.has(key)) canonical.set(key, node)
-      }
-      const caps: WorldGraphCapability[] = rankCapabilitiesForPlanner([...canonical.values()], { limit: CAPABILITY_CAP * 2 })
-        .map(node => {
-          const endpoint = ledgerEdgeEndpoint(node.metadata)
-          const isNonOpaque = node.kind !== 'opaque_object_ref'
-          const binding = isNonOpaque ? extractFieldAndHeaderBinding(node.metadata) : {}
-          const method = isNonOpaque && typeof node.metadata?.method === 'string' ? node.metadata.method.trim().toUpperCase() : ''
-          const producerRoute = isNonOpaque && endpoint && method ? `${method} ${normalizeRouteTemplate(endpoint)}` : undefined
-          return {
-            capId: node.capId,
-            kind: node.kind,
-            surface: node.surface,
-            serviceOrigin: node.serviceOrigin,
-            tenantScope: node.tenantScope,
-            ...(endpoint ? { endpoint } : {}),
-            ...(producerRoute ? { producerRoute } : {}),
-            ...(binding.field ? { field: binding.field } : {}),
-            ...(binding.header ? { header: binding.header } : {}),
-          }
-        })
-      return { ledgerEdges: edges, capabilities: caps }
-    },
-  )
-  const facts = readStage('facts', [] as WorldGraphFactInput[], degraded, opts, () =>
-    storage.listFacts(run.id, { includeTainted: false, limit: FACT_SAMPLE_LIMIT }))
-  const chainSuspects = readStage('code_audit_suspects', [] as WorldGraphFactInput[], degraded, opts, () => [
-    ...storage.listFacts(run.id, { includeTainted: false, kind: 'code_audit_suspect', limit: FACT_SAMPLE_LIMIT }),
-    ...storage.listFacts(run.id, { includeTainted: false, kind: 'chain_hypothesis', limit: FACT_SAMPLE_LIMIT }),
-  ])
-  const chainSteps = readStage('chain_steps', [] as OpenChainStepInput[], degraded, opts, () => storage.listChainSteps(run.id))
-  const specs = opts.programGraph
-    ? undefined
-    : opts.specs ?? (run.projectId
-        ? readStage('specs', [] as WorldGraphSpecInput[], degraded, opts, () => storage.listProjectSpecsFull(run.projectId!))
-        : undefined)
-  return buildWorldGraphSnapshot({
-    runId: run.id, approvedOrigins: opts.approvedOrigins, endpoints, exchanges, apiDependencies, ledgerEdges, capabilities, facts,
-    specs, chainSuspects: [...chainSuspects, ...facts.filter(isAuditSuspect)], chainSteps,
-    confirmedRefs: opts.confirmedRefs, programGraph: opts.programGraph, byteBudget: opts.byteBudget, degraded,
-  })
-}
 
 /** Endpoint a host-verified ledger hop landed on (edge metadata first, then its postcondition capability). */
 function ledgerEdgeEndpoint(...sources: Array<Record<string, unknown> | null | undefined>): string | undefined {

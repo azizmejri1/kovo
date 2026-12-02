@@ -9,7 +9,6 @@
  */
 import type { HopCheckpointBrief } from './frontier-scheduler.ts'
 
-
 // ---------------------------------------------------------------------------
 // Contracts
 // ---------------------------------------------------------------------------
@@ -92,14 +91,6 @@ function factRound(fact: CoordinatorFact): number | null {
   return num(data.roundNo) ?? num(data.round) ?? num(data.plannerRound) ?? num(data.discoveredRound)
 }
 
-const PENDING_OOB_RE = /pending[_\s-]?oob|awaiting[_\s-]?(?:oob|callback)/i
-
-/** True when a pending/inconclusive finding is parked on a durable OOB subscription. */
-export function isPendingOobFinding(finding: CoordinatorFinding): boolean {
-  if (finding.status !== 'pending' && finding.status !== 'inconclusive') return false
-  return finding.pendingOob === true
-    || PENDING_OOB_RE.test(`${finding.runtimeProofGap ?? ''} ${finding.verification ?? ''} ${finding.reason ?? ''}`)
-}
 
 const hostOf = (origin: string): string => origin.replace(/^https?:\/\//, '')
 
@@ -112,7 +103,6 @@ function parseRouteTarget(rawRoute: unknown): { method?: string; endpoint?: stri
   }
   return { endpoint: trimmed }
 }
-
 
 // ---------------------------------------------------------------------------
 // Chain primitives & typed multi-round ChainHop artifacts (v7 M2)
@@ -624,101 +614,7 @@ export interface DispatchPlan {
   parentEvidenceIds: string[]
 }
 
-function normalizeOrigin(value: string): string | null {
-  try {
-    const url = new URL(value.trim())
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null
-  } catch {
-    return null
-  }
-}
 
-function normalizeCapabilities(capabilities: readonly string[] | undefined, allowed: ReadonlySet<string>): { values: CoordinatorCapability[]; unknown: string[] } {
-  const values = new Set<CoordinatorCapability>()
-  const unknown: string[] = []
-  for (const raw of capabilities ?? []) {
-    const capability = raw.trim().toLowerCase()
-    if (!capability) continue
-    if (!allowed.has(capability)) unknown.push(capability)
-    else values.add(capability as CoordinatorCapability)
-  }
-  return { values: COORDINATOR_CAPABILITIES.filter(capability => values.has(capability)), unknown }
-}
-
-/** Validate and normalise investigation hypotheses into a deterministic plan without I/O. */
-export function dispatchInvestigations(steps: readonly DispatchStepInput[], options: DispatchOptions = {}): DispatchPlan {
-  const allowed = new Set<string>(options.allowedCapabilities ?? COORDINATOR_CAPABILITIES)
-  const approved = options.approvedOrigins?.length
-    ? new Set(options.approvedOrigins.map(origin => normalizeOrigin(origin) ?? origin))
-    : null
-  const maxSteps = Math.max(1, Math.floor(options.maxSteps ?? Number.POSITIVE_INFINITY))
-  const budgetCap = options.budgetUsd !== undefined && Number.isFinite(options.budgetUsd) && options.budgetUsd >= 0 ? options.budgetUsd : null
-  const plan: NormalizedDispatchStep[] = []
-  const rejected: DispatchRejection[] = []
-  const seen = new Set<string>()
-  let totalBudgetUsd = 0
-
-  steps.forEach((step, index) => {
-    const reject = (code: DispatchRejectionCode, reason: string): void => { rejected.push({ index, code, reason }) }
-    if (plan.length >= maxSteps) return reject('step_limit', `Dispatch plan already reached the ${maxSteps}-step limit.`)
-    const hypothesis = (step.hypothesis ?? '').trim()
-    if (!hypothesis) return reject('empty_hypothesis', 'Hypothesis text is required.')
-    const rawOrigins = [...(step.origins ?? []), ...(step.origin ? [step.origin] : [])]
-    if (!rawOrigins.length) return reject('missing_origin', 'At least one target origin is required.')
-    const origins: string[] = []
-    for (const raw of rawOrigins) {
-      const origin = normalizeOrigin(raw)
-      if (!origin) return reject('invalid_origin', `Origin is not a valid http(s) origin: ${raw}`)
-      if (approved && !approved.has(origin)) return reject('origin_not_approved', `Origin is outside approved scope: ${origin}`)
-      if (!origins.includes(origin)) origins.push(origin)
-    }
-    const parentEvidenceIds = dedupe((step.parentEvidenceIds ?? []).map(value => String(value).trim()))
-    if (!parentEvidenceIds.length && options.requireParentEvidence !== false) return reject('missing_parent_evidence', 'Hypothesis must cite at least one parent evidence id.')
-    const capabilities = normalizeCapabilities(step.capabilities, allowed)
-    if (capabilities.unknown.length) return reject('unknown_capability', `Unknown capability: ${capabilities.unknown.join(', ')}`)
-    const stepBudget = step.budgetUsd ?? 0
-    if (!Number.isFinite(stepBudget) || stepBudget < 0) return reject('invalid_budget', `Budget must be a non-negative number, received ${String(step.budgetUsd)}`)
-    if (budgetCap !== null && totalBudgetUsd + stepBudget > budgetCap + 1e-9) {
-      return reject('overspend', `Step budget $${stepBudget} would exceed remaining $${Math.max(0, budgetCap - totalBudgetUsd)}.`)
-    }
-    const duplicateKey = `${hypothesis.toLowerCase()}\u0000${origins.join(',')}`
-    if (seen.has(duplicateKey)) return reject('duplicate_step', 'Duplicate hypothesis/origin pair.')
-    seen.add(duplicateKey)
-    totalBudgetUsd += stepBudget
-      const derivedCapId = step.checkpointCapId?.trim()
-        || step.checkpointBrief?.capabilityHandles[step.checkpointBrief.capabilityHandles.length - 1]
-        || step.checkpointBrief?.verifiedHops[step.checkpointBrief.verifiedHops.length - 1]?.capId
-      plan.push({
-      id: `dispatch-${plan.length + 1}`,
-      hypothesis, origins, capabilities: capabilities.values, parentEvidenceIds,
-      budgetUsd: stepBudget,
-      ...(step.probeClass?.trim() ? { probeClass: step.probeClass.trim() } : {}),
-      ...(step.expectedSignal?.trim() ? { expectedSignal: step.expectedSignal.trim() } : {}),
-      skills: [...new Set((step.skills ?? []).map(skill => skill.trim()).filter(Boolean))].sort(),
-      priority: Math.max(0, Math.min(100, Math.round(step.priority ?? 50))),
-      ...(step.chainHops?.length
-        ? {
-            chainHops: step.chainHops.map(hop => ({
-              ...hop,
-              artifactRef: safeArtifactRef(hop.artifactRef, `secret:${hop.hopId}`, hop.artifactKind),
-              evidenceIds: dedupe(hop.evidenceIds),
-              factIds: dedupe(hop.factIds),
-            })),
-          }
-        : {}),
-      ...(derivedCapId ? { checkpointCapId: derivedCapId } : {}),
-      ...(step.checkpointBrief ? { checkpointBrief: step.checkpointBrief } : {}),
-      ...(step.checkpointJson ? { checkpointJson: step.checkpointJson } : {}),
-    })
-  })
-
-  return {
-    dispatched: false, plan, rejected,
-    totalBudgetUsd: Math.round(totalBudgetUsd * 1e6) / 1e6,
-    budgetUsd: budgetCap,
-    parentEvidenceIds: dedupe(plan.flatMap(step => step.parentEvidenceIds)),
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Deterministic scheduler guard (K=6 empty-round semantics owned here)
