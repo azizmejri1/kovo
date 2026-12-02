@@ -272,7 +272,6 @@ function createBroker(options: {
   })
 }
 
-
 export interface ExecutionOptions {
   broker?: RequestBroker
   browser?: ScopedBrowser
@@ -368,7 +367,6 @@ export class Execution {
   private readonly wallClock: RunWallClockBudgets
   private readonly prePhase0SeededSteps = this.runState.prefixedMapView<boolean, 'prePhase0SeededSteps'>('prePhase0SeededSteps', ':')
   private readonly agenticLaneJobs = this.runState.mapView('agenticLaneJob')
-  private readonly agenticLaneCompleted = this.runState.prefixedSetView('agenticLaneCompleted', ':')
   private readonly agenticLaneStopping = this.runState.setView('agenticLaneStopping')
   private readonly agenticLaneAssignmentIds = new Set<string>()
   /** Floor assignment IDs explicitly launched to overlap Phase A (`threat_model` -> `investigation`). */
@@ -594,7 +592,6 @@ export class Execution {
       notifyCheckpoint: (runId, cp) => this.notifyCheckpoint(runId, cp),
       seedCodeToRuntimeLeads: (run, assignment, hyps) => this.seedCodeToRuntimeLeads(run, assignment, hyps),
       correlateSpecDependencies: (r, c, s, o, d, sig, sec) => this.correlateSpecDependencies(r, c, s, o, d, sig, sec),
-      runSourceFirstCodeAudit: (r, tm, p, sig) => this.runSourceFirstCodeAudit(r, tm, p, sig),
       baselineFinding: (r, a, rev) => this.baselineFinding(r, a, rev),
       saveBaselineFinding: (r, a, rev, st, reason, eIds, exId) => this.verifier.saveBaselineFinding(r, a, rev, st, reason, eIds, exId),
       expandEligibleMultiTrialSteps: run => this.expandEligibleMultiTrialSteps(run),
@@ -2023,7 +2020,7 @@ export class Execution {
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
       try { if (useV9) assertV9ModelConfigured(this.storage, run, profiles); await joinScanStartRepoSync(this.storage, run, signal) // fail fast without a model; REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery (joins the auth-overlapped prefetch); prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
-        await (useV9 ? runV9Cutover({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride }) : this.reconPlanner.runThreatModel(run, profiles, task))
+        await (useV9 ? runV9Cutover({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, await this.reconPlanner.prepareRunForV9(run, task), { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride }) : this.reconPlanner.runThreatModel(run, task))
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return
         const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
@@ -2090,261 +2087,6 @@ export class Execution {
     }
   }
 
-  private buildSharedSessionHandlers(...a: Parameters<ExecWorkerRunner['buildSharedSessionHandlers']>) {
-    return this.workerRunner.buildSharedSessionHandlers(...a)
-  }
-
-  // --- Phase 1B: Source-First Code Audit (Mounted /repos BEFORE live HTTP rounds) ---
-
-  async runSourceFirstCodeAudit(
-    run: Run,
-    threatModel: readonly ThreatModelSummary[],
-    profiles: readonly ResolvedModelProfile[],
-    signal: AbortSignal,
-  ): Promise<{ suspects: Fact[]; stepsCreated: ChainStep[] }> {
-    const { reposDir, mountedRepos } = this.projectReposMount(run.projectId)
-    if (!reposDir || !mountedRepos.length || !profiles.length || run.capabilityTier === 0) {
-      return { suspects: [], stepsCreated: [] }
-    }
-    const approvedAssets = run.candidates.filter(c => run.approved.includes(c.id))
-    const approvedOrigins = new Set(approvedAssets.map(a => a.origin))
-    if (!approvedOrigins.size) return { suspects: [], stepsCreated: [] }
-
-    const effectiveMaxDurationMs = this.runMaxDurationMs(run)
-    const auditWallMs = resolveSourceAuditWallClockMs(effectiveMaxDurationMs)
-    const auditSettlementMs = resolveSourceAuditSettlementMs(auditWallMs)
-    // The agent-session's own 80% wall-clock nudge remains the hard per-session settlement; the
-    // code-audit prompt above fires earlier (60%) so suspects land before the slot rotates.
-    const sessionSettlementMs = Math.min(Math.floor(auditWallMs * 0.8), wallClockSettlementMs(auditWallMs))
-    const semanticTimeoutMs = Math.min(35_000, Math.floor(auditWallMs * 0.45))
-    const auditMaxTurns = resolveSourceAuditMaxTurns(run.workerMaxTurns, effectiveMaxDurationMs)
-    const auditPhase = run.phase === 'investigation' ? 'investigation' : 'threat_model'
-    const auditWorker = this.storage.makeWorker(
-      run, auditPhase, approvedAssets[0],
-      `Source-First Code Audit · ${mountedRepos.slice(0, 2).join(', ')}`,
-      `Inspect read-only mounted source repositories (${mountedRepos.join(', ')}) under /repos before live HTTP probing to build a Route/Server Action/Webhook Authz Matrix and record code_audit_suspect facts.`,
-      { maxTurns: auditMaxTurns, sourceOrigins: [...approvedOrigins] },
-    )
-    const reportErr = (id: string, k: string, m: string, d?: Record<string, unknown>) => this.safeEvent(id, k, m, d)
-    const claim = claimAssignment(this.storage, {
-      runId: run.id, assignmentId: auditWorker.id, leaseKind: 'code_audit', registry: this.claimRegistry,
-      reportError: reportErr, releaseStatus: 'failed', releaseOutcome: 'Source-First Code Audit exited without settlement.',
-    })!
-    const claimed = claim.assignment
-    const controller = new AbortController()
-    const onParentAbort = () => controller.abort(signal.reason)
-    const job: Active = { assignment: claimed, origins: new Set(approvedOrigins), controller }
-    let session: WorkerSession | null = null
-    let codeAuditSettlementPrompted = false
-    let semanticSuspects: SemanticAuditSuspect[] = []
-
-    try {
-      signal.addEventListener('abort', onParentAbort, { once: true })
-      if (signal.aborted) controller.abort(signal.reason)
-      this.active.set(claimed.id, job)
-      this.storage.event(run.id, 'code_audit.started', `Source-First Code Audit started across ${mountedRepos.length} mounted ${mountedRepos.length === 1 ? 'repo' : 'repos'} (wall cap ${Math.round(auditWallMs / 1000)}s, max ${auditMaxTurns} turns).`, {
-        assignmentId: claimed.id, mountedRepos, auditWallMs, auditSettlementMs: sessionSettlementMs,
-        codeAuditSettlementMs: auditSettlementMs, semanticTimeoutMs, auditMaxTurns,
-      })
-      // Overlap Phase A: start deterministic floor concurrently with `--network none` code_audit
-      // (0 target HTTP requests, preserving split `floor_settled` accounting). Phase B still waits.
-      if (!controller.signal.aborted) {
-        try { this.ensureRunTrace(run, profiles) } catch { /* tracing is best-effort */ }
-        this.startDeterministicLane(run, profiles, { allowThreatModelPhase: true })
-      }
-      const { grant, secrets, currentSecrets } = this.buildGrant(job, run, approvedOrigins)
-      session = await this.backend.openSession(claimed.id, controller.signal, { reposDir, runId: run.id })
-      const startedAt = Date.now()
-      const stagedSpecs = await this.stageProjectSpecs(run.projectId, session, controller.signal)
-      const staticSnapshot = await buildStaticWorkspaceSnapshotInWorker(reposDir, {
-        mountedRepos,
-        signal: controller.signal,
-        workerTimeoutMs: Math.min(15_000, Math.max(2_000, Math.floor(auditWallMs * 0.25))),
-      })
-      const workspaceDigest = buildWorkspaceSourceDigest(staticSnapshot, MAX_WORKSPACE_DIGEST_BYTES)
-      const digestStagedPath = await session.stage('workspace-source-digest.md', workspaceDigest, controller.signal).catch(() => null)
-      const auditSpecsSummary: Array<{ name: string; kind: string; origin?: string | null; stagedPath?: string; digest?: string }> = [
-        ...stagedSpecs,
-        {
-          name: 'Pre-Indexed Multi-Service Route, Authz Guard & Sink Digest',
-          kind: 'workspace_source_digest',
-          origin: [...approvedOrigins][0] ?? null,
-          ...(digestStagedPath ? { stagedPath: digestStagedPath } : {}),
-          digest: workspaceDigest,
-        },
-      ]
-      const handlers: WorkerToolHandlers = this.buildSharedSessionHandlers(job, session, currentSecrets, {
-        offlineScriptLabel: 'Offline {runtime} script (code audit)',
-        deriveEvidenceTitle: 'Code audit analysis',
-      })
-
-      const personasPub = publicPersonasFromGrant(grant)
-
-      // Stage 1-3 deterministic + semantic code audit pipeline (IRIS + call-graph + git history)
-      // Bounded by `semanticTimeoutMs` so Stage 1-3 leaves budget for interactive audit + Phase B.
-      const semanticController = new AbortController()
-      const onAuditAbortForSemantic = () => semanticController.abort(controller.signal.reason)
-      controller.signal.addEventListener('abort', onAuditAbortForSemantic, { once: true })
-      if (controller.signal.aborted) semanticController.abort(controller.signal.reason)
-      let semanticTimer: NodeJS.Timeout | undefined
-      try {
-        const hostTiersForAudit = computeHostTiers([...approvedOrigins], threatModel)
-        const semanticPromise = runThreeStageSemanticAudit({
-          storage: this.storage,
-          run,
-          assignment: claimed,
-          backend: this.backend,
-          session,
-          reposDir,
-          mountedRepos,
-          staticSnapshot,
-          approvedOrigins: [...approvedOrigins],
-          hostTiers: hostTiersForAudit,
-          modelProfiles: resolveProfilePoolForRole('reasoning', profiles),
-          signal: semanticController.signal,
-          secrets: currentSecrets(),
-          liveEndpoints: this.storage.listEndpoints(run.id)
-            .filter(ep => approvedOrigins.has(ep.origin))
-            .map(ep => ({ method: ep.method, path: ep.pathTemplate })),
-          onUsage: usage => {
-            this.storage.recordLlmSpend(run.id, {
-              usd: usage.costUsd,
-              tokens: usage.inputTokens + usage.outputTokens,
-            })
-          },
-        }, {
-          // Budgeted Stage-1 LLM spec + dynamic rule synthesis; opt out with KOVO_STAGE1_LLM=0.
-          enableStage1Llm: process.env.KOVO_STAGE1_LLM !== '0',
-          persistToStore: true,
-          staticSnapshot,
-        })
-        semanticPromise.catch(() => undefined)
-        const semanticTimeout = new Promise<never>((_, reject) => {
-          semanticTimer = setTimeout(() => {
-            const err = new Error(`Semantic audit sub-timeout reached (${semanticTimeoutMs}ms).`)
-            semanticController.abort(err)
-            reject(err)
-          }, semanticTimeoutMs)
-          semanticTimer.unref?.()
-        })
-        const semanticRes = await Promise.race([semanticPromise, semanticTimeout])
-        semanticSuspects = semanticRes.rankedSuspects
-        const semanticSteps = toChainStepInputs(run, semanticRes.rankedSuspects, hostTiersForAudit, semanticRes.persistedFactIds)
-        const existingTitles = new Set(this.storage.listChainSteps(run.id, run.goalRevision).map(s => s.title.trim().toLowerCase()))
-        for (const stInput of semanticSteps) {
-          const key = stInput.title.trim().toLowerCase()
-          if (existingTitles.has(key)) continue
-          this.storage.addChainStep(run, stInput)
-          existingTitles.add(key)
-        }
-      } catch {
-        // Semantic audit is additive and sub-timeout bounded; continue with interactive code auditor session
-      } finally {
-        if (semanticTimer) clearTimeout(semanticTimer)
-        controller.signal.removeEventListener('abort', onAuditAbortForSemantic)
-      }
-
-      const preInteractiveSuspectIds = new Set(
-        this.storage.listFacts(run.id, { includeTainted: false, limit: 500 })
-          .map(fact => fact.id),
-      )
-      const remainingAuditWallMs = Math.max(0, auditWallMs - Math.max(0, Date.now() - startedAt))
-      const sessionResult = remainingAuditWallMs > 2_000 && !controller.signal.aborted
-        ? await runAgentSession({
-            directory: this.storage.directory,
-            sessionId: claimed.sessionId,
-            requestId: `code-audit:${run.id}:${run.goalRevision}:${run.scopeRevision}`,
-            profiles: resolveProfilePoolForRole('reasoning', profiles),
-            scenario: 'code-auditor',
-            roleAffinity: 'reasoning',
-            prompt: codeAuditPrompt({
-              goal: run.goal,
-              capabilityTier: run.capabilityTier,
-              approvedOrigins: [...approvedOrigins],
-              mountedRepos,
-              personas: personasPub,
-              specsSummary: auditSpecsSummary,
-              threatModel,
-              maxTurns: auditMaxTurns,
-            }),
-            signal: controller.signal,
-            maxTurns: auditMaxTurns,
-            wallClockMs: remainingAuditWallMs,
-            compaction: true,
-            enableSettlement: true,
-            requireCompleteIntent: true,
-            shouldSettle: () => (Date.now() - startedAt) >= auditSettlementMs,
-            onWallClockRotate: info => {
-              this.safeEvent(run.id, 'code_audit.wall_clock_rotated',
-                `Source-First Code Audit rotated cleanly at wall-clock budget (${Math.round(info.elapsedMs / 1000)}s / ${Math.round(auditWallMs / 1000)}s, ${info.turnsUsed} turn(s)).`,
-                { assignmentId: claimed.id, auditWallMs, auditSettlementMs, ...info })
-            },
-            handlers,
-            secrets,
-            beforeCall: () => {
-              this.check(job)
-              if (this.storage.checkBudgetExceeded(run.id)) {
-                throw new BudgetExceededError('Run spend or request budget exceeded.')
-              }
-            },
-            ...llmRunHooks(this.storage, run.id),
-            onTurn: turn => {
-              this.storage.updateWorker(claimed.id, { turnsUsed: turn })
-              this.storage.recordLlmSpend(run.id, { turns: 1 })
-            },
-            onTurnStart: () => {
-              if (codeAuditSettlementPrompted) return
-              if (Date.now() - startedAt < auditSettlementMs) return
-              codeAuditSettlementPrompted = true
-              this.safeEvent(run.id, 'code_audit.settlement_prompt',
-                `Source-First Code Audit settlement prompt fired at ${Math.round(auditSettlementMs / 1000)}s; committing suspects instead of reading further.`,
-                { assignmentId: claimed.id, auditSettlementMs })
-              return { messages: [codeAuditSettlementMessage(auditSettlementMs)] }
-            },
-          })
-        : { completion: undefined }
-
-      const latestRun = this.storage.run(run.id)
-      const settled = settleCodeAuditSuspects({
-        storage: this.storage,
-        run: latestRun,
-        assignment: claimed,
-        approvedOrigins,
-        semanticSuspects,
-        preInteractiveFactIds: preInteractiveSuspectIds,
-        auditStartedAtMs: startedAt,
-      })
-      if (settled.promoted.length) {
-        this.safeEvent(run.id, 'code_audit.semantic_suspects_preserved',
-          `Source-First Code Audit preserved ${settled.promoted.length} semantic-audit suspect(s) after the interactive auditor recorded none of its own.`,
-          { assignmentId: claimed.id, promotedCount: settled.promoted.length, interactiveRecorded: settled.interactiveRecorded })
-      }
-      const suspects = settled.suspects
-      const hostTiers = computeHostTiers([...approvedOrigins], threatModel)
-      const stepsCreated = convertCodeAuditSuspectsToChainSteps(this.storage, latestRun, suspects, hostTiers, {
-        maxSteps: CODE_AUDIT_WAVE1_MAX_STEPS, promoteMultiHop: true,
-      })
-      this.deferredAuditSuspects.set(run.id, queueDeferredCodeAuditSuspects(this.storage, latestRun, suspects, hostTiers, claimed.id)) // Lever 1 overflow queue
-
-      const outcomeText = sessionResult.completion
-        ? `[${sessionResult.completion.status}] ${sessionResult.completion.summary} (${suspects.length} suspects → ${stepsCreated.length} targeted chain steps)`
-        : `Code audit finished: ${suspects.length} suspects converted into ${stepsCreated.length} targeted chain steps.`
-      this.completeWorker(claimed, latestRun, outcomeText, [], undefined, currentSecrets())
-      this.storage.event(run.id, 'code_audit.complete', `Source-First Code Audit recorded ${suspects.length} suspects and queued ${stepsCreated.length} targeted steps.`, {
-        assignmentId: claimed.id, suspectsCount: suspects.length, stepsCreated: stepsCreated.length,
-      })
-      return { suspects, stepsCreated }
-    } catch (error) {
-      const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 400)
-      claim.settle({ status: 'failed', outcome: msg, eventKind: 'code_audit.failed', eventMessage: `Source-First Code Audit failed: ${msg}`, eventDetail: { error: msg } })
-      throw error
-    } finally {
-      signal.removeEventListener('abort', onParentAbort)
-      this.active.delete(claimed.id)
-      claim.release()
-      if (session) await session.close().catch(() => undefined)
-    }
-  }
 
   // --- Phase 2: Closed-Loop Investigation & Debounced Stateless Planner ---
 
@@ -2520,140 +2262,8 @@ export class Execution {
     return resolvePhaseAFloorWallClockMs(effectiveMaxDurationMs, { hasProfiles: true }) ?? PHASE_A_FLOOR_MAX_WALL_CLOCK_MS
   }
 
-  /** Detect whether a restored floor snapshot already populated deterministic floor results for this run. */
-  private hasPreHydratedFloorSnapshot(runId: string): boolean {
-    try {
-      const row = this.storage.client.prepare(
-        `SELECT 1 FROM events WHERE run_id = ? AND kind IN ('deterministic_engine.summary', 'deterministic_floor.summary', 'deterministic_lane.metrics') LIMIT 1`,
-      ).get(runId)
-      return Boolean(row)
-    } catch {
-      return false
-    }
-  }
 
-  private shouldStartDeterministicLane(
-    run: Run,
-    profiles: readonly ResolvedModelProfile[],
-    options: { allowThreatModelPhase?: boolean } = {},
-  ): boolean {
-    if (this.deterministicSweep === 'off') return false
-    if (this.deterministicOnly) return false
-    if (!profiles.length) return false
-    const phaseAllowed = run.phase === 'investigation'
-      || (Boolean(options.allowThreatModelPhase) && run.phase === 'threat_model')
-    if (run.status !== 'running' || !phaseAllowed) return false
-    if (run.capabilityTier < 1) return false
-    if (this.approvedOriginsSet(run).size === 0) return false
-    const key = this.deterministicLaneKey(run)
-    if (this.agenticLaneJobs.has(run.id)) return false
-    if (this.agenticLaneCompleted.has(key)) return false
-    if (this.agenticLaneStopping.has(run.id)) return false
-    // Conservative: a missing pre-Phase-0 record means the run may have been resumed with seeded
-    // steps, so skip unless the operator forced 'always'.
-    const seeded = this.prePhase0SeededSteps.get(key)
-    if (seeded !== false && this.deterministicSweep !== 'always') return false
-    if (this.deterministicInFlight.has(`${key}:engine`) || this.deterministicCompleted.has(`${key}:engine`)) return false
-    if (this.deterministicSweep !== 'always' && this.hasPreHydratedFloorSnapshot(run.id)) {
-      this.agenticLaneCompleted.add(key)
-      this.safeEvent(
-        run.id,
-        'deterministic_lane.skipped',
-        'Skipped redundant Phase A deterministic floor sweep: pre-hydrated floor snapshot is already loaded.',
-        { reason: 'pre_hydrated_floor_snapshot', mode: this.deterministicSweep },
-      )
-      return false
-    }
-    return true
-  }
 
-  /**
-   * Phase A: start the deterministic floor as the first, blocking investigation phase. It runs the
-   * shared deterministic engine under the agentic Phase-A wall-clock cap (`min(75s, 12% × maxDurationMs)`
-   * plus the 120s emergency margin, vs. 240s + 120s in `--no-llm` mode; `staging_isolated` uses its
-   * own duration branch) with the same default request cap; agents are not dispatched until it settles.
-   * Returns true when the floor is (or remains) in flight, so `driveInvestigation` yields to it.
-   */
-  private startDeterministicLane(
-    run: Run,
-    profiles: readonly ResolvedModelProfile[],
-    options: { allowThreatModelPhase?: boolean } = {},
-  ): boolean {
-    if (!this.shouldStartDeterministicLane(run, profiles, options)) return this.agenticLaneJobs.has(run.id)
-    const key = this.deterministicLaneKey(run)
-    const controller = new AbortController()
-    const allowThreatModelPhase = Boolean(options.allowThreatModelPhase)
-    const holder = {
-      controller,
-      key,
-      assignmentId: '',
-      promise: Promise.resolve(),
-      allowThreatModelPhase,
-    }
-    this.agenticLaneJobs.set(run.id, holder)
-    this.laneStartedAt.set(run.id, Date.now())
-    this.agenticFloorStartedAt.set(run.id, Date.now())
-    // Phase-A allowance starts here: Phase-0 discovery/scope requests stay outside both phases.
-    this.beginFloorRequestPhase(this.storage.run(run.id))
-    const deadlineMs = this.deterministicLaneDeadlineMs(run)
-    try {
-      this.storage.event(
-        run.id,
-        'deterministic_lane.started',
-        `Deterministic floor (Phase A) started before agents (deadline ${Math.round(deadlineMs / 1000)}s, ${Math.round(PHASE_A_FLOOR_WALL_CLOCK_SHARE * 100)}% of run wall clock).`,
-        { deadlineMs, maxDurationMs: this.runMaxDurationMs(run), mode: this.deterministicSweep, sequential: true },
-      )
-    } catch { /* run may be gone */ }
-    this.traceLifecycle(run.id, 'lane_start', { deadlineMs, maxDurationMs: this.runMaxDurationMs(run), mode: this.deterministicSweep })
-    const laneTask = this.spawnRunTask(run.id, 'deterministic-floor', async signal => {
-      try {
-        await this.runEngineInvestigation(run, {
-          signal,
-          maxDurationMs: deadlineMs,
-          allowThreatModelPhase,
-          onAssignment: id => {
-            holder.assignmentId = id
-            this.agenticLaneAssignmentIds.add(id)
-            if (allowThreatModelPhase) this.overlappedFloorAssignmentIds.add(id)
-          },
-        })
-      } catch (error) {
-        if (signal.aborted) return
-        try {
-          const msg = redact(error instanceof Error ? error.message : String(error)).slice(0, 300)
-          this.storage.event(run.id, 'deterministic_lane.failed', `Deterministic floor failed: ${msg}`)
-        } catch { /* run may be gone */ }
-      } finally {
-        this.agenticLaneJobs.delete(run.id)
-        this.agenticLaneStopping.delete(run.id)
-        if (holder.assignmentId) this.overlappedFloorAssignmentIds.delete(holder.assignmentId)
-        // M-10: do not mark Phase A completed when aborted (e.g. pause mid-floor), so resume re-runs it.
-        if (!signal.aborted) {
-          this.agenticLaneCompleted.add(key)
-        }
-        this.agenticFloorFinishedAt.set(run.id, Date.now())
-        this.traceLifecycle(run.id, 'lane_end', { aborted: signal.aborted, deadlineMs })
-        try { this.settleFloorRequestPhase(run.id, signal.aborted ? 'floor_aborted' : 'floor_complete') } catch { /* metrics only */ }
-        try { this.recordFloorMetrics(run.id, signal.aborted ? 'floor_aborted' : 'floor_complete') } catch { /* metrics only */ }
-        this.laneStartedAt.delete(run.id)
-        try {
-          const latest = this.storage.run(run.id)
-          if (!signal.aborted && latest.status === 'running' && latest.phase === 'investigation') {
-            this.notifyCheckpoint(run.id, 'post-floor')
-          }
-        } catch { /* run may be gone */ }
-        try { this.scheduleWake() } catch { /* scheduler stopped */ }
-      }
-    }, { controller })
-    if (!laneTask.started) {
-      this.agenticLaneJobs.delete(run.id)
-      this.laneStartedAt.delete(run.id)
-      this.agenticFloorStartedAt.delete(run.id)
-      return false
-    }
-    holder.promise = laneTask.promise.then(() => undefined, () => undefined)
-    return true
-  }
 
   /**
    * Abort the lane and wait for a fast settle. Callers gate the Phase-3 transition on the
@@ -3103,7 +2713,6 @@ export class Execution {
       executeApprovedBatch: (...a) => this.executeApprovedBatch(...a),
     }, ctx)
   }
-
 
   async drainPendingOob(
     runOrId: Pick<Run, 'id'> | string,

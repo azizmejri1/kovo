@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 167,
+  "maxQuarantinedCases": 159,
   "maxKernelVerdictQuarantinedCases": 26,
   "entries": [
     {
@@ -228,30 +228,6 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v4-m4-surface-orchestration.test.ts",
-      "testName": "M4.1 extractStaticFrameworkRoutes detects all 11 frameworks with params, sinks & guards",
-      "assertionLocation": "tests/v4-m4-surface-orchestration.test.ts:154:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v4-m4-surface-orchestration.test.ts",
-      "testName": "M4.10 replay-verifier requireControlNonError under CWE-639 allows explicitly asserted probe 500, rejects unexpected control 500, and supports retest fixed transition",
-      "assertionLocation": "tests/v4-m4-surface-orchestration.test.ts:906:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v4-m4-surface-orchestration.test.ts",
-      "testName": "M4.8 computeMultiTrialFanout BVA and live Execution multi-trial early stopping cancels sibling & emits trial.early_stopped",
-      "assertionLocation": "tests/v4-m4-surface-orchestration.test.ts:676:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testTimeoutFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/v5-agentic-tools.test.ts",
       "testName": "the N-2 nudge is injected on turn N-2 and the 85% banner follows",
       "assertionLocation": "tests/v5-agentic-tools.test.ts:375:1",
@@ -311,38 +287,6 @@
       "file": "tests/v5-m3-specs3.test.ts",
       "testName": "workflow: form-encoded creator whose body returns the id is replayed through to the skipped state",
       "assertionLocation": "tests/v5-m3-specs3.test.ts:364:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "a dispatched chain step emits a @coordinator brief and keeps the warm member waiting",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:56:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "deterministic posters are wired into dispatch, verification, circuit, approval, canary and turn-start hooks",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:272:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "Tier-3 approval cards pause the member and the resolution resumes it",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:212:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "warm retirement mirrors stop, turn ceilings and scope revocation",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:243:1",
       "ownerStream": "v4-v5-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -1010,14 +954,6 @@
       "file": "tests/v8-prop-rpc-e2e.test.ts",
       "testName": "E2E Positive 1: dual_tenant_abac + state_transition_binding + value_binding (JSON redaction, Bearer dedup, derived cookie, multi-port)",
       "assertionLocation": "tests/v8-prop-rpc-e2e.test.ts:559:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q25-chain-scheduling.test.ts",
-      "testName": "runSourceFirstCodeAudit promotes explicit suspects AND cross-cutting defect facts (up to 6) into Wave-1 multi-hop chain steps with top priority",
-      "assertionLocation": "tests/v8-q25-chain-scheduling.test.ts:711:1",
       "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"

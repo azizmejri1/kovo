@@ -568,7 +568,6 @@ export interface ExecReconPlannerHost extends ExecCoreServices {
     signal: AbortSignal,
     secrets: readonly NamedSecret[],
   ) => Promise<void>
-  runSourceFirstCodeAudit: (run: Run, threatModel: readonly ThreatModelSummary[], profiles: readonly ResolvedModelProfile[], signal: AbortSignal) => Promise<{ suspects: Fact[]; stepsCreated: ChainStep[] }>
   baselineFinding: (run: Run, asset: Candidate, review: EvidenceReview) => typeof findings.$inferSelect | undefined
   saveBaselineFinding: (run: Run, asset: Candidate, review: EvidenceReview, status: Finding["status"], reason: string, evidenceIds: string[], existingId?: string) => void
   completeWorker: (worker: Assignment, run: Run, outcome: string, evidenceIds: string[], checks?: CheckCoverage[], secrets?: readonly NamedSecret[]) => void
@@ -1696,7 +1695,6 @@ export function sortPersonasLowPrivFirst<T extends { handle: string; roleLabel?:
     .map(entry => entry.persona)
 }
 
-
 export interface EnqueueHopContinuationInput {
   run: Run
   step: ChainStep
@@ -1746,8 +1744,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
   private get wave1InvariantChainsPromoted() { return this.runState.setView('wave1InvariantChainsPromoted') }
   private get quarantinedOriginsByRun() { return this.runState.mapView('quarantinedOrigins') }
   private get repoOriginMappingsByRun() { return this.runState.mapView('repoOriginMappings') }
-  private get detLeadStepKeys() { return this.runState.prefixedSetView('detLeadStepKeys', '\0') }
-  private get tierAStepKeys() { return this.runState.prefixedSetView('tierAStepKeys', '\0') }
   private get stepIdsByRun() { return this.runState.mapView('stepIds') }
   private get runLifecycleUnsubs() { return this.runState.mapView('runLifecycleUnsub') }
   private get labRunner() { return this.host.labRunner }
@@ -3413,33 +3409,18 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     }
   }
 
-  async runThreatModel(run: Run, profiles: readonly ResolvedModelProfile[], task: CoordinatorTask) {
+  /**
+   * `--no-llm` Round-0 threat model: Phase-0 recon, baseline captures, the heuristic host ranking and
+   * initial deterministic steps. Pure v9 owns every live run, so this path never calls a model.
+   */
+  async runThreatModel(run: Run, task: CoordinatorTask) {
     const approvedAssets = run.candidates.filter(c => run.approved.includes(c.id))
     const approvedOrigins = new Set(approvedAssets.map(a => a.origin))
 
     // Resolve baseline review plan if pending
     if (run.reviewPlan?.status === 'pending') {
       const available = availableReviewChecks(approvedAssets, run.sourceMode)
-      let selection = standardChecks(available)
-      if (approvedAssets.length && profiles.length) {
-        try {
-          const answer = await agentTurn({
-            directory: this.storage.directory,
-            sessionId: `${run.reviewPlan.goalMessageId}-plan-${run.scopeRevision}`,
-            requestId: 'plan',
-            profiles: resolveProfilePoolForRole('fast', profiles),
-            scenario: 'coordinator-plan',
-            roleAffinity: 'fast',
-            thinkingLevel: 'off',
-            prompt: reviewPlanPrompt(run.goal, run.sourceMode, available),
-            signal: task.controller.signal,
-            ...llmRunHooks(this.storage, run.id),
-          })
-          selection = parseReviewPlan(answer, available) ?? selection
-        } catch {
-          // Fall back cleanly to standard checks
-        }
-      }
+      const selection = standardChecks(available)
       if (!this.host.currentCoordinator(run.id, task)) return
       this.storage.commitReviewPlan(run, selection)
     }
@@ -3569,7 +3550,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
           mountedRepos,
           specs,
           approvedOrigins,
-          promoteWave1Chains: freshRun.capabilityTier > 0 && profiles.length > 0,
+          promoteWave1Chains: false,
           signal: task.controller.signal,
         }, 'threatModel.seedInvariants')
       } catch (err) { this.noteLifecycleWarning(freshRun.id, 'threatModel.seedInvariants', err) }
@@ -3605,17 +3586,16 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       const quarantinedOrigins = this.getQuarantinedOriginSet(freshRun, approvedOrigins)
       const activeOrigins = this.activeApprovedOrigins(freshRun, approvedOrigins)
 
-      // 3. Build prioritized Threat Model via LLM (with deterministic fallback)
+      // 3. Build the prioritized heuristic Threat Model (deterministic; no model on the `--no-llm` path)
       const heuristicEntries = approvedAssets.map(classifyHostHeuristic)
       const riskOrder = { critical: 0, high: 1, medium: 2, low: 3 }
       heuristicEntries.sort((a, b) =>
         hostTierOrder[classifyHostTier(a.origin, a.surfaceTags)] - hostTierOrder[classifyHostTier(b.origin, b.surfaceTags)] ||
         riskOrder[a.riskTier] - riskOrder[b.riskTier],
       )
-      const initialHostTiers = computeHostTiers([...approvedOrigins], heuristicEntries)
 
-      let finalEntries = heuristicEntries
-      let tmSummary = `Ranked ${heuristicEntries.length} approved hosts by attack surface.`
+      const finalEntries = heuristicEntries
+      const tmSummary = `Ranked ${heuristicEntries.length} approved hosts by attack surface.`
       let seededSteps: Array<{
         title: string
         hypothesis: string
@@ -3624,72 +3604,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         origins: string[]
         skills: string[]
       } & StructuredMultiHopStepFields> = []
-
-      if (profiles.length && freshRun.capabilityTier > 0 && approvedAssets.length > 0) {
-        try {
-          const personasPub = sortPersonasLowPrivFirst(structuredPersonasFromGrant(grant))
-          const graphCatalog = this.host.endpointGraphCatalog(freshRun.id); const tmEndpoints = this.storage.listEndpoints(freshRun.id, { limit: 250 }); const behavioralDossier = await collectAndPersistGreyBoxBehavioralDossier({ sourceMounted: mountedRepos.length > 0, capabilityTier: freshRun.capabilityTier, noLlm: profiles.length === 0, approvedOrigins: [...approvedOrigins], specs, endpoints: tmEndpoints, personas: personasPub, broker: this.broker, grant, signal: task.controller.signal, runId: freshRun.id, assignmentId: claimed.id, scopeRevision: freshRun.scopeRevision, secrets, storage: this.storage, run: freshRun, anchorWorker: claimed }); const gbCtx = buildGreyBoxThreatModelContext({ sourceMounted: mountedRepos.length > 0, capabilityTier: freshRun.capabilityTier, profilesCount: profiles.length, approvedOrigins: [...approvedOrigins], specs, endpoints: tmEndpoints, endpointParams: graphCatalog.endpointParams, apiDependencies: graphCatalog.apiDependencies, personas: personasPub, behavioralDossier })
-          const answer = await agentTurn({
-            directory: this.storage.directory,
-            sessionId: `tm-${freshRun.id}-${freshRun.goalRevision}-${freshRun.scopeRevision}`,
-            requestId: 'threat-model',
-            profiles: resolveProfilePoolForRole('tactical', profiles),
-            scenario: 'threat-model',
-            roleAffinity: 'tactical',
-            prompt: threatModelPrompt({
-              goal: freshRun.goal,
-              capabilityTier: freshRun.capabilityTier,
-              approvedOrigins: [...approvedOrigins],
-              hostTiers: initialHostTiers,
-              personas: personasPub, ...(gbCtx ? { personaTenancy: gbCtx.personaTenancy } : {}),
-              specs: gbCtx ? gbCtx.specs : specs.slice(0, 12).map(s => ({
-                name: s.name, kind: s.kind, origin: s.origin, preview: s.content.slice(0, 1200),
-              })),
-              mountedRepos,
-              observations: [
-                ...observations.slice(0, 38), ...(gbCtx ? [gbCtx.observation] : []),
-                ...(graphCatalog.endpointParams.length || graphCatalog.apiDependencies.length
-                  ? [{
-                      kind: 'endpoint_graph_catalog',
-                      endpointParams: graphCatalog.endpointParams.slice(0, 80),
-                      apiDependencies: graphCatalog.apiDependencies.slice(0, 40),
-                      note: 'Persisted endpoint_params (injectable locations/CSRF/object-id flags) and producer→consumer api_dependencies harvested from Phase-0, crawl and worker exchanges. Prioritize ID-bearing consumer routes and CSRF-bound write paths.',
-                    }]
-                  : []),
-              ],
-            }),
-            signal: task.controller.signal,
-            secrets,
-            ...llmRunHooks(this.storage, freshRun.id),
-          })
-          const parsed = threatModelResponseSchema.safeParse(JSON.parse(stripJsonFences(answer)))
-          if (parsed.success) {
-            tmSummary = parsed.data.summary
-            const validEntries: ThreatModelSummary[] = parsed.data.entries
-              .filter(e => approvedOrigins.has(e.origin))
-              .map(e => {
-                const tags = [...new Set(e.surfaceTags)]
-                const tier = e.hostTier ?? classifyHostTier(e.origin, tags)
-                if (tier === 'crown_jewel' && !tags.includes('crown_jewel')) tags.unshift('crown_jewel')
-                if (tier === 'low_value_static' && !tags.includes('low_value_static')) tags.push('low_value_static')
-                return { origin: e.origin, riskTier: e.riskTier, surfaceTags: tags, rationale: e.rationale }
-              })
-            if (validEntries.length) {
-              const seen = new Set(validEntries.map(e => e.origin))
-              finalEntries = [
-                ...validEntries,
-                ...heuristicEntries.filter(h => !seen.has(h.origin)),
-              ].sort((a, b) =>
-                hostTierOrder[classifyHostTier(a.origin, a.surfaceTags)] - hostTierOrder[classifyHostTier(b.origin, b.surfaceTags)] ||
-                riskOrder[a.riskTier] - riskOrder[b.riskTier],
-              )
-            }
-            seededSteps = parsed.data.initialSteps.filter(s => s.origins.some(o => approvedOrigins.has(o)))
-          }
-        } catch {
-          // Deterministic heuristic fallback guarantees progress even if LLM response isn't valid JSON
-        }
-      }
 
       if (!this.host.authorize(job)) return
 
@@ -3706,35 +3620,8 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       }, { behavior: 'immediate' })
       if (!savedTm) return
 
-      // 4. Priority #1 (v7 M2 white-box-first default): Dedicated Source-First Code Audit +
-      // Program-Graph Tier-A AST/RBAC/dataflow seeding BEFORE live black-box HTTP steps.
       const sourceMounted = mountedRepos.length > 0
-      let codeAuditStepsCreated = 0
-      if (sourceMounted && freshRun.capabilityTier > 0 && profiles.length > 0 && this.host.authorize(job)) {
-        const reportSettlement = (id: string, kind: string, msg: string, detail?: Record<string, unknown>) => { this.storage.event(id, kind, msg, detail) }
-        const auditRes = await settleOrReportAsync(
-          freshRun.id,
-          'code_audit.run',
-          () => this.host.runSourceFirstCodeAudit(
-            this.storage.run(freshRun.id),
-            finalEntries,
-            profiles,
-            task.controller.signal,
-          ),
-          reportSettlement,
-        )
-        if (auditRes.ok && auditRes.value) codeAuditStepsCreated = auditRes.value.stepsCreated.length
-        const tierARes = settleOrReport(
-          freshRun.id,
-          'code_audit.tier_a_seed',
-          () => this.queueTierALeadSteps(
-            this.storage.run(freshRun.id), approvedOrigins, computeDynamicStepBudget(this.storage, freshRun.id), { sourceMounted: true },
-          ),
-          reportSettlement,
-        )
-        if (tierARes.ok && tierARes.value) codeAuditStepsCreated += tierARes.value
-      }
-
+      const codeAuditStepsCreated = 0
       if (!this.host.authorize(job)) return
 
       // Ensure every reachable approved origin with discovered endpoints gets Wave-1 coverage
@@ -3810,7 +3697,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
 
         const totalQueued = codeAuditStepsCreated + addedInitial
         this.host.completeWorker(claimed, current, tmSummary, [savedTm.tmArtifact.id], undefined, secrets)
-        const deterministicMode = !profiles.length && current.capabilityTier > 0
+        const deterministicMode = current.capabilityTier > 0
         const nextPhase = current.capabilityTier === 0 ? 'verification' : 'investigation'
         this.storage.updateRun(current.id, { phase: nextPhase })
         this.storage.event(current.id, `${nextPhase}.started`,
@@ -4087,132 +3974,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
   }
 
   /**
-   * Turn *evidence-backed* deterministic leads into upgrade assignments. A det_lead is only useful
-   * to the agentic lane when it is (a) admitted by {@link detLeadEvidenceGate} — a control contrast
-   * or near-miss exists, (b) unconfirmed and not a route/class the floor already confirmed, and
-   * (c) bound to its originating fact so it becomes a `det_lead_upgrade` mission with a brief.
-   *
-   * Priority is deliberately below planner-authored class steps; the scheduler also caps lead
-   * concurrency independently, so a lead backlog can never pre-empt unproven target classes.
-   */
-  /** Program-Graph code leads carrying a dataflow slice, RBAC policy diff, or static secret/IaC lead. */
-  tierALeadFacts(run: Pick<Run, 'id'>): Fact[] {
-    return this.pageAll((offset, limit) =>
-      this.storage.listFacts(run.id, { includeTainted: false, limit, offset }))
-      .filter(fact => {
-        if (!isTrustedHostControlFact(fact, 'det_lead')) return false
-        const data = fact.data
-        if (data?.source !== 'program_graph') return false
-        const slice = data.codeSlice as { hops?: unknown } | undefined
-        const hasSlice = Boolean(slice && Array.isArray(slice.hops) && slice.hops.length > 0)
-        const hasPolicyDiff = (Array.isArray(data.guardDiff) && data.guardDiff.length > 0) || data.policyDiff === true
-        const hasStaticLead = data.staticLeadKind === 'secret' || data.staticLeadKind === 'iac'
-        return hasSlice || hasPolicyDiff || hasStaticLead
-      })
-      .sort((a, b) => {
-        const keyOf = (fact: typeof a) =>
-          `${String(fact.data?.method ?? '')}\u0000${String(fact.data?.endpoint ?? '')}\u0000${fact.id}`
-        return keyOf(a).localeCompare(keyOf(b))
-      })
-  }
-
-  private enqueueLeadStep(
-    run: Run,
-    asset: Candidate,
-    fact: Fact,
-    input: {
-      probeClass: string; method: string; endpoint: string; category: string
-      dedupeKey: string; isTierA: boolean; reason: string; eventKind: string; eventMessage: string; extraDetail?: Record<string, unknown>
-    },
-  ): ChainStep {
-    const skills = detLeadSkills(input.probeClass)
-    const title = `${input.isTierA ? 'Tier-A code lead' : 'det_lead upgrade'} · ${input.probeClass} ${input.method} ${input.endpoint}`.slice(0, 180)
-    const hypothesis = input.isTierA
-      ? `A white-box dataflow slice proves a ${input.probeClass} sink on ${input.method} ${input.endpoint} (${input.reason}). Prove it on the live route (control/variant differential) or record a coded proofGapReason.`
-      : `The deterministic floor observed an unproven ${input.probeClass} signal at ${input.method} ${input.endpoint} (${input.reason}). Reproduce it, identify the concretely mutated input, and submit a verified proof or chain it into a higher-impact finding.`
-    const createdStep = this.storage.addChainStep(run, {
-      title, hypothesis, category: input.category,
-      priority: input.isTierA ? TIER_A_STEP_PRIORITY : DET_LEAD_STEP_PRIORITY,
-      targetAssetIds: [asset.id], skills, dependsOnFactIds: [fact.id], sourceOrigins: [fact.origin],
-      specialistProfile: routeStepToSpecialist({ title, hypothesis, category: input.category, skills }),
-    })
-    this.storage.updateChainStep(createdStep.id, { status: 'ready' })
-    this.registerStepTargets(run.id, createdStep.id, [{
-      origin: fact.origin,
-      method: input.method,
-      route: input.endpoint,
-      vulnClass: input.category,
-    }])
-    const runScopedDedupeKey = `${run.id}\0${input.dedupeKey}`
-    this.detLeadStepKeys.add(runScopedDedupeKey)
-    if (input.isTierA) {
-      this.tierAStepKeys.add(runScopedDedupeKey)
-      this.host.tierAStepIds.add(createdStep.id)
-      this.host.tierAFactIds.add(fact.id)
-    }
-    try {
-      this.storage.event(run.id, input.eventKind, input.eventMessage, {
-        probeClass: input.probeClass, endpoint: input.endpoint, method: input.method,
-        factId: fact.id, stepId: createdStep.id, ...input.extraDetail,
-      })
-    } catch { /* best-effort */ }
-    return createdStep
-  }
-
-  /**
-   * Seed every Tier-A Program-Graph lead as a ready step before the planner's first round. These
-   * are the white-box AST/RBAC/dataflow hypotheses; they must never wait behind generic class/route
-   * steps or a dry-round stop. Idempotent per (route, class), bounded by
-   * {@link WHITEBOX_TIER_A_MAX_SEEDED_STEPS} when source is mounted (or {@link TIER_A_MAX_SEEDED_STEPS}).
-   */
-  queueTierALeadSteps(
-    run: Run,
-    approvedOrigins: ReadonlySet<string>,
-    budget: number,
-    options: { sourceMounted?: boolean } = {},
-  ): number {
-    const facts = this.tierALeadFacts(run)
-    if (!facts.length) return 0
-    const activeOrigins = this.activeApprovedOrigins(run, approvedOrigins)
-    if (!activeOrigins.size) return 0
-    const existing = this.storage.listChainSteps(run.id, run.goalRevision)
-    const boundFactIds = new Set(existing.flatMap(step => step.dependsOnFactIds))
-    const confirmedTuples = buildConfirmedTupleKeySets(this.alreadyConfirmedRefs(run, 100)).all
-    const inFlightTuples = buildInFlightTupleKeys(existing)
-    const sourceMounted = options.sourceMounted ?? (this.host.projectReposMount(run.projectId).mountedRepos.length > 0)
-    const maxSeeded = sourceMounted ? WHITEBOX_TIER_A_MAX_SEEDED_STEPS : TIER_A_MAX_SEEDED_STEPS
-    let slots = Math.max(0, Math.min(maxSeeded, budget - existing.length))
-    let created = 0
-    for (const fact of facts) {
-      if (slots <= 0) break
-      this.host.tierAFactIds.add(fact.id)
-      if (boundFactIds.has(fact.id) || !activeOrigins.has(fact.origin)) continue
-      const endpoint = typeof fact.data?.endpoint === 'string' ? fact.data.endpoint : ''
-      const probeClass = typeof fact.data?.probeClass === 'string' ? fact.data.probeClass : ''
-      const method = typeof fact.data?.method === 'string' ? fact.data.method.toUpperCase() : 'GET'
-      if (!endpoint.startsWith('/') || !probeClass) continue
-      const asset = this.approvedAsset(run, fact.origin)
-      if (!asset) continue
-      const category = detLeadCategory(probeClass)
-      const dedupeKey = `${method} ${normalizeEndpointTemplate(endpoint)}|${confirmedCategoryFamily(category)}`
-      const runScopedDedupeKey = `${run.id}\0${dedupeKey}`
-      if (this.tierAStepKeys.has(runScopedDedupeKey) || this.detLeadStepKeys.has(runScopedDedupeKey)) continue
-      const tupleKey = plannerDedupeTupleKey(fact.origin, endpoint, category)
-      if (tupleKey && (confirmedTuples.has(tupleKey) || inFlightTuples.has(tupleKey))) continue
-      const reason = typeof fact.data.reason === 'string' ? fact.data.reason.slice(0, 200) : 'white-box dataflow slice'
-      this.enqueueLeadStep(run, asset, fact, {
-        probeClass, method, endpoint, category, dedupeKey, isTierA: true, reason,
-        eventKind: 'deterministic_lane.tier_a_seeded',
-        eventMessage: `Tier-A code lead ${probeClass} on ${method} ${endpoint} seeded as a Round-1 step.`,
-        extraDetail: { priority: TIER_A_STEP_PRIORITY },
-      })
-      slots -= 1
-      created += 1
-    }
-    return created
-  }
-
-  /**
    * Explicit settlement deliverable for a Tier-A white-box assignment: which typed proof tool to run
    * against the named sink, and the coded-gap alternative. The tool still decides the verdict; this
    * only removes "which proof shape / what do I do when it is unreachable" friction.
@@ -4470,27 +4231,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
 
   pageAll<T>(fetchPage: (offset: number, limit: number) => readonly T[], pageSize = 500): T[] {
     return collectAllPages(fetchPage, pageSize)
-  }
-
-  /** R2 parent-hypothesis context of a step (shared by hop continuation and sibling-trial early stop). */
-  private continuationParentContext(step: ChainStep, parentFacts: readonly Fact[], structuredHops: readonly ChainHop[], confirmedCompositeHopCount?: number, proofDraft?: HopProofDraft) {
-    return resolveContinuationParentContext({
-      parentBriefs: collectParentHopCheckpointBriefs(parentFacts, this.persistedStepCheckpoints.get(step.id)?.checkpointJson),
-      predictedHops: structuredHops.length ? structuredHops : parseDeclaredHopsFromText([step.hypothesis, ...parentFacts.flatMap(f => [f.summary, typeof f.data?.hypothesis === 'string' ? f.data.hypothesis : undefined])]),
-      ...(confirmedCompositeHopCount ? { confirmedCompositeHopCount } : {}), ...(proofDraft ? { proofDraft } : {}),
-    })
-  }
-
-  /**
-   * R2 partial-composite rule for a freshly persisted composite proof: true when a confirmed
-   * composite of `compositeHopCount` hops stops short of the step's declared/predicted chain and
-   * therefore still needs continuation (sibling trials must keep running). 0 hops is never partial.
-   */
-  isPartialCompositeConfirmation(run: Pick<Run, 'id'>, step: ChainStep, compositeHopCount: number): boolean {
-    if (!(compositeHopCount > 0)) return false
-    const byId = new Map(this.pageAll((offset, limit) => this.storage.listFacts(run.id, { includeTainted: false, limit, offset })).map(f => [f.id, f]))
-    const parentFacts = step.dependsOnFactIds.flatMap(id => byId.get(id) ?? [])
-    return this.continuationParentContext(step, parentFacts, readChainHopsFromFacts(parentFacts), compositeHopCount).partialComposite
   }
 
   // --- Coordinator Chat ---
