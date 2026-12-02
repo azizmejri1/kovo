@@ -9,6 +9,10 @@ import { fileURLToPath } from 'node:url'
 import {
   formatContaminationReport,
   scanSourceTreeForContamination,
+  scanSourceTreeForInternalProviders,
+  scanTextForContamination,
+  INTERNAL_PROVIDER_RULES,
+  TEMPORARY_STRUCTURAL_ALLOWLIST,
 } from '../scripts/check-v8-contamination.ts'
 import {
   ANTI_HEURISTIC_CEILING,
@@ -148,6 +152,100 @@ describe('v8 anti-contamination lint (scripts/check-v8-contamination.ts)', () =>
       assert.equal(exitStatus, 1)
       assert.match(stderr, /src\/server\/bad\.ts:1:/)
       assert.match(stderr, /billing\.internal/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('zero-allowlist internal-provider contamination pass (all of src/**)', () => {
+  it('passes cleanly on the real repository src/** tree (UI, shared, and server)', () => {
+    const result = scanSourceTreeForInternalProviders(REPO_ROOT)
+    assert.equal(result.ok, true, formatContaminationReport(result, 'internal-provider-contamination'))
+    assert.deepEqual(result.scannedDirs, ['src'])
+    assert.ok(result.filesScanned > 500, `expected the whole src/** tree, got ${result.filesScanned}`)
+    assert.ok(result.durationMs < 2000, `expected fast scan (<2s), took ${result.durationMs}ms`)
+  })
+
+  it('fails closed on synthetic leaks in UI, shared, server, and nested test/benchmark dirs', () => {
+    const dir = makeTempTree()
+    try {
+      mkdirSync(join(dir, 'src', 'components'), { recursive: true })
+      mkdirSync(join(dir, 'src', 'server', 'benchmarks'), { recursive: true })
+      writeFileSync(join(dir, 'src', 'components', 'Foo.tsx'), 'export const a = "Morph Ultra"\nexport const b = "OpenCode Go"\n', 'utf8')
+      writeFileSync(join(dir, 'src', 'server', 'foo.ts'), 'const e = "https://api.morphllm.com/v1"\nconst h = "x-morph-ultra-output-remaining"\nconst o = "openscale"\n', 'utf8')
+      writeFileSync(join(dir, 'src', 'shared.ts'), 'const k = "~/.config/guardian-fixtures/key"\nconst s = "x-opencode-session"\n', 'utf8')
+      writeFileSync(join(dir, 'src', 'server', 'benchmarks', 'tier.ts'), 'const m = "morph_ultra"\n', 'utf8')
+
+      const result = scanSourceTreeForInternalProviders(dir)
+      assert.equal(result.ok, false)
+      const has = (file: string, line: number, token: string) =>
+        result.hits.some(h => h.file === file && h.line === line && h.token === token && h.category === 'internal_provider')
+      assert.ok(has('src/components/Foo.tsx', 1, 'Morph Ultra'))
+      assert.ok(has('src/components/Foo.tsx', 2, 'OpenCode'))
+      assert.ok(has('src/server/foo.ts', 1, 'morphllm'))
+      assert.ok(has('src/server/foo.ts', 2, 'x-morph-ultra'))
+      assert.ok(has('src/server/foo.ts', 3, 'openscale'))
+      assert.ok(has('src/shared.ts', 1, 'guardian-fixtures'))
+      assert.ok(has('src/shared.ts', 2, 'x-opencode-session'))
+      assert.ok(has('src/server/benchmarks/tier.ts', 1, 'morph_ultra'), 'strict pass must not skip benchmark-named dirs')
+      assert.match(formatContaminationReport(result, 'internal-provider-contamination'), /internal-provider-contamination: FAIL/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does not false-positive on unrelated morph words and still excludes *.test.* / *.spec.* files', () => {
+    const dir = makeTempTree()
+    try {
+      mkdirSync(join(dir, 'src', 'components'), { recursive: true })
+      writeFileSync(
+        join(dir, 'src', 'components', 'glyphs.tsx'),
+        'export function CopyMorphIcon() { return "copy-morph" }\n// isomorphic + polymorphic helpers; morphs between states\n',
+        'utf8',
+      )
+      writeFileSync(join(dir, 'src', 'components', 'Foo.test.tsx'), 'const t = "Morph Ultra OpenCode Go openscale"\n', 'utf8')
+      writeFileSync(join(dir, 'src', 'components', 'Foo.spec.ts'), 'const t = "guardian-fixtures"\n', 'utf8')
+      const result = scanSourceTreeForInternalProviders(dir)
+      assert.equal(result.ok, true, formatContaminationReport(result, 'internal-provider-contamination'))
+      assert.equal(result.filesScanned, 1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('ignores the structural allowlist for internal-provider rules (zero allowlist, even if one is added)', () => {
+    const allowlisted = Object.keys(TEMPORARY_STRUCTURAL_ALLOWLIST)[0]!
+    const hits = scanTextForContamination(allowlisted, 'const p = "OpenCode Go"\n', INTERNAL_PROVIDER_RULES)
+    assert.equal(hits.length, 1)
+    for (const rule of INTERNAL_PROVIDER_RULES) {
+      for (const set of Object.values(TEMPORARY_STRUCTURAL_ALLOWLIST)) {
+        assert.equal(set.has(rule.id), false, `${rule.id} must never be allowlisted`)
+      }
+    }
+  })
+
+  it('CLI exits 1 when only a UI file leaks an internal provider', () => {
+    const dir = makeTempTree()
+    try {
+      mkdirSync(join(dir, 'src', 'components', 'settings'), { recursive: true })
+      writeFileSync(join(dir, 'src', 'components', 'settings', 'Sheet.tsx'), 'export const label = "OpenScale"\n', 'utf8')
+      let exitStatus = 0
+      let stderr = ''
+      try {
+        execFileSync(process.execPath, ['scripts/check-v8-contamination.ts', '--root', dir], {
+          cwd: REPO_ROOT,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch (err) {
+        const e = err as { status?: number; stderr?: string }
+        exitStatus = e.status ?? -1
+        stderr = String(e.stderr ?? '')
+      }
+      assert.equal(exitStatus, 1)
+      assert.match(stderr, /internal-provider-contamination: FAIL/)
+      assert.match(stderr, /src\/components\/settings\/Sheet\.tsx:1:/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

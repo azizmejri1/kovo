@@ -8,12 +8,14 @@
  *      `prepareDeltas` + `sanitizeInboundDelta`, truncated tool-call JSON repair hints, and `testProvider`.
  *   2. Session cache affinity wiring: `model.compat` (`promptCacheKeyMode: 'enabled'`,
  *      `sendSessionAffinityHeaders: true`, `sessionAffinityFormat`), `prompt_cache_key` in outbound JSON,
- *      `x-session-id` on all endpoints, and `x-opencode-session` strictly on `opencode.ai` hosts.
+ *      `x-session-id` on all endpoints, and `x-opencode-session` strictly on `opencode.ai` hosts — supplied
+ *      by the internal benchmark `ProviderTransportHook`s (`scripts/lib/benchmark-provider-hooks.ts`),
+ *      never by product code (with hooks unregistered, the runtime adds no vendor headers).
  *   3. 3-tier priority failover (300 -> 200 -> 100) with streak-1 HTTP 429 `healthState='open'` +
  *      `Retry-After` clamped cooldown (`[1_000, 300_000]`), immediate bypass of cooled-down tier 300 on
  *      subsequent turns (both same `providerPool` and fresh `privateModelProfiles`), and auto-recovery
  *      via `open -> half_open` once cooldown expires.
- *   4. Morph Ultra steady + burst response header inspection (`x-morph-ultra-uncached-input-remaining`,
+ *   4. Morph Ultra steady + burst response header inspection (benchmark hook) (`x-morph-ultra-uncached-input-remaining`,
  *      `x-morph-ultra-uncached-input-burst-remaining`, `x-morph-ultra-output-remaining`,
  *      `x-morph-ultra-output-burst-remaining`, `*-burst-reset`): uses burst reserve when steady=0 and
  *      burst>0, triggers proactive cooldown on 2xx only when BOTH steady<=0 and burst<=0, and uses
@@ -28,7 +30,7 @@ import assert from 'node:assert/strict'
 import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, test } from 'node:test'
+import { after, afterEach, before, describe, test } from 'node:test'
 import { eq } from 'drizzle-orm'
 
 import { configureModelPool, formatPoolSummaryTable } from '../scripts/configure-model-pool.ts'
@@ -51,7 +53,11 @@ import {
   testProvider,
   type UsageEvent,
 } from '../src/server/runtime/llm/provider.ts'
-import { inspectMorphBurstCooldown } from '../src/server/runtime/llm/provider-stream.ts'
+import {
+  inspectMorphBurstCooldown,
+  registerBenchmarkProviderHooks,
+  unregisterBenchmarkProviderHooks,
+} from '../scripts/lib/benchmark-provider-hooks.ts'
 import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
@@ -61,6 +67,10 @@ import {
 } from '../src/server/runtime/llm/token-telemetry.ts'
 
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
+
+// The 3-tier pool runs with the internal benchmark transport hooks, exactly like the benchmark runners.
+before(() => { registerBenchmarkProviderHooks() })
+after(() => { unregisterBenchmarkProviderHooks() })
 
 const tempDirs: string[] = []
 const trackedRunIds: string[] = []
@@ -475,6 +485,30 @@ describe('Track E1: sessionId, prompt_cache_key, x-session-id & x-opencode-sessi
       }
     }
   })
+  test('product runtime adds no vendor headers or synthesized session when the benchmark hooks are unregistered', async () => {
+    unregisterBenchmarkProviderHooks()
+    try {
+      let seen: Headers | null = null
+      const { models, model } = provider(makeProfile({ id: 'oc-bare', endpoint: 'https://opencode.ai/inference/go/openai/v1' }), 'chain-planner', {
+        runId: 'run-bare',
+        fetch: async (_url, init) => {
+          seen = new Headers(init?.headers)
+          return new Response(chatSse([{ id: 'c-1', object: 'chat.completion.chunk', model: 'm', choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]), {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream', 'x-morph-ultra-output-remaining': '0', 'x-morph-ultra-output-burst-remaining': '0' },
+          })
+        },
+      })
+      const stream = models.stream(model, { systemPrompt: 'Bare.', messages: [{ role: 'user', content: 'Hi.', timestamp: Date.now() }], tools: [] })
+      for await (const _ev of stream) { /* drain */ }
+      assert.equal((await stream.result()).stopReason, 'stop')
+      const headers = seen as unknown as Headers
+      assert.equal(headers.get('x-opencode-session'), null)
+      assert.equal(headers.get('x-session-id'), null)
+    } finally {
+      registerBenchmarkProviderHooks()
+    }
+  })
 })
 
 describe('Track E1: 3-tier priority failover, streak-1 429 cooldown & Morph burst headers', () => {
@@ -700,14 +734,15 @@ describe('Track E1: 3-tier priority failover, streak-1 429 cooldown & Morph burs
       'x-morph-ultra-uncached-input-burst-reset': '25',
     }))
     assert.ok(bothZero !== null)
-    assert.equal(bothZero.retryAfterMs, 25_000)
+    assert.equal(bothZero.cooldownMs, 25_000)
+    assert.match(bothZero.reason, /uncached-input burst quota exhausted/)
 
     const outputExhaustedDefault = inspectMorphBurstCooldown(new Headers({
       'x-morph-ultra-output-remaining': '0',
       'x-morph-ultra-output-burst-remaining': '0',
     }))
     assert.ok(outputExhaustedDefault !== null)
-    assert.equal(outputExhaustedDefault.retryAfterMs, 15_000)
+    assert.equal(outputExhaustedDefault.cooldownMs, 15_000)
 
     // End-to-end 2xx proactive cooldown in providerPool
     const dir = makeTempDir('kovo-e1-morph-burst-')

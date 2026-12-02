@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
- * Key-safe 3-tier DeepSeek V4.1 Flash model pool configurator (Track E1).
- * Tier definitions come from the shared `src/model-pool-presets.ts`.
+ * Key-safe 3-tier DeepSeek V4.1 Flash model pool configurator (Track E1) — internal benchmark
+ * tooling only. These tiers deliberately live here, never in product `src/**` (enforced by
+ * `scripts/check-v8-contamination.ts`).
  *
  * Reads owner-only (mode 0600) API key files from disk and idempotently upserts:
- *   - Priority 300: Morph Ultra DeepSeek V4.1 Flash (chat-completions, $0 marginal)
- *   - Priority 200: OpenCode Go DeepSeek V4.1 Flash (chat-completions, $0 marginal)
- * alongside any existing OpenRouter profile (priority 100) inside `$KOVO_DATA_DIR`.
+ *   - Priority 300 (Primary): Morph Ultra DeepSeek V4.1 Flash (chat-completions, $0 marginal)
+ *   - Priority 200 (Fallback 1): OpenCode Go DeepSeek V4.1 Flash (chat-completions, $0 marginal)
+ * alongside the existing default OpenRouter profile (priority 100, Fallback 2) inside `$KOVO_DATA_DIR`.
+ * Runs that use these tiers must register `scripts/lib/benchmark-provider-hooks.ts`.
  *
  * Security invariant: NEVER prints, logs, or interpolates any API key value.
  */
@@ -22,10 +24,10 @@ import {
 } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import type { PublicModelProfile } from '../src/domain.ts'
-import { modelPoolPreset } from '../src/model-pool-presets.ts'
 
 export interface PoolTierPreset {
   readonly idKey: 'morph' | 'opencode'
+  readonly tier: 'Primary' | 'Fallback 1'
   readonly name: string
   readonly endpoint: string
   readonly model: string
@@ -38,28 +40,37 @@ export interface PoolTierPreset {
   readonly outputCostPerMtok: number
 }
 
-/** CLI tier view of the shared presets (`src/model-pool-presets.ts`, also used by the Settings sheet). */
-function poolTier(idKey: PoolTierPreset['idKey']): PoolTierPreset {
-  const preset = modelPoolPreset(idKey)
-  if (preset.protocol !== 'chat-completions' || preset.thinkingLevel !== 'medium') {
-    throw new Error(`Model pool preset ${idKey} must use chat-completions with medium thinking.`)
-  }
-  return {
-    idKey,
-    name: preset.name,
-    endpoint: preset.endpoint,
-    model: preset.model,
-    protocol: preset.protocol,
-    priority: preset.priority,
-    contextWindow: preset.contextWindow,
-    thinkingLevel: preset.thinkingLevel,
-    inputCostPerMtok: preset.inputCostPerMtok,
-    cachedInputCostPerMtok: preset.cachedInputCostPerMtok,
-    outputCostPerMtok: preset.outputCostPerMtok,
-  }
-}
-
-export const POOL_TIER_PRESETS: readonly PoolTierPreset[] = [poolTier('morph'), poolTier('opencode')]
+/** Internal benchmark failover tiers, tried above the default OpenRouter profile (priority 100). */
+export const POOL_TIER_PRESETS: readonly PoolTierPreset[] = [
+  {
+    idKey: 'morph',
+    tier: 'Primary',
+    name: 'Morph Ultra DeepSeek V4.1 Flash',
+    endpoint: 'https://api.morphllm.com/v1',
+    model: 'morph-dsv41flash-1017',
+    protocol: 'chat-completions',
+    priority: 300,
+    contextWindow: 1_048_576,
+    thinkingLevel: 'medium',
+    inputCostPerMtok: 0,
+    cachedInputCostPerMtok: 0,
+    outputCostPerMtok: 0,
+  },
+  {
+    idKey: 'opencode',
+    tier: 'Fallback 1',
+    name: 'OpenCode Go DeepSeek V4.1 Flash',
+    endpoint: 'https://opencode.ai/inference/go/openai/v1',
+    model: 'deepseek-v4.1-flash',
+    protocol: 'chat-completions',
+    priority: 200,
+    contextWindow: 1_048_576,
+    thinkingLevel: 'medium',
+    inputCostPerMtok: 0,
+    cachedInputCostPerMtok: 0,
+    outputCostPerMtok: 0,
+  },
+]
 
 export interface ConfigureModelPoolOptions {
   dataDir: string

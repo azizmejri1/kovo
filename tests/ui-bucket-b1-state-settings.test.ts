@@ -1,7 +1,7 @@
 // Desktop Bucket B — PR B1: unified StatePanel, malformed-SSE / malformed-row quarantine,
-// model pool failover order + presets, draft-safe settings forms.
+// model pool failover order, clean provider setup sheet, draft-safe settings forms.
 //
-// Part 1 is hermetic and fast (<5s): shared preset contract (UI ↔ CLI parity through a real
+// Part 1 is hermetic and fast (<5s): internal benchmark pool tiers (scripts-only, through a real
 // configureModelPool run), the reorder server primitive against a temp Store, the run data
 // boundary fed malformed frames/rows, and the useServerDraft reconciliation contract.
 //
@@ -51,13 +51,7 @@ import {
 } from '../src/components/settings/useServerDraft.ts'
 import { describeStateError, stateErrorDetails } from '../src/components/ui/state-panel.tsx'
 import { DEFAULT_PROVIDER } from '../src/domain.ts'
-import {
-  failoverPriorities,
-  failoverRoleLabel,
-  MODEL_POOL_PRESETS,
-  modelPoolPreset,
-  presetProfileFields,
-} from '../src/model-pool-presets.ts'
+import { failoverPriorities, failoverRoleLabel } from '../src/model-pool-presets.ts'
 import { listModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
@@ -75,37 +69,19 @@ function writeKeyFile(dir: string, name: string, key: string): string {
   return path
 }
 
-describe('B1 shared model pool presets (UI ↔ CLI single source of truth)', () => {
-  it('presets are unique, ranked Primary → Fallback in descending priority, and keyless', () => {
-    const ids = MODEL_POOL_PRESETS.map(p => p.id)
-    assert.equal(new Set(ids).size, ids.length, 'preset ids are unique')
-    assert.deepEqual(MODEL_POOL_PRESETS.map(p => p.tier), ['Primary', 'Fallback 1', 'Fallback 2'])
-    const priorities = MODEL_POOL_PRESETS.map(p => p.priority)
-    assert.deepEqual([...priorities].sort((a, b) => b - a), priorities, 'highest priority (tried first) leads')
-    for (const preset of MODEL_POOL_PRESETS) {
-      assert.match(preset.endpoint, /^https:\/\//, `${preset.id}: HTTPS endpoint`)
-      assert.ok(preset.contextWindow >= 32_000 && preset.maxTokens >= 512, `${preset.id}: limits inside the schema`)
-      const fields = presetProfileFields(preset)
-      assert.equal('key' in fields, false, `${preset.id}: a preset never carries a key`)
-      assert.equal(fields.priority, preset.priority)
-      assert.equal(fields.protocol, preset.protocol)
-    }
-    const openrouter = modelPoolPreset('openrouter')
-    assert.equal(openrouter.endpoint, DEFAULT_PROVIDER.endpoint)
-    assert.equal(openrouter.model, DEFAULT_PROVIDER.model)
-    assert.equal(openrouter.protocol, DEFAULT_PROVIDER.protocol)
-    assert.throws(() => modelPoolPreset('nope' as never), /Unknown model pool preset/)
-  })
-
-  it('CLI tiers are the shared presets, and a real configureModelPool run writes exactly those values', async () => {
+describe('B1 model pool failover tiers (internal CLI tiers + product ranking helpers)', () => {
+  it('internal benchmark tiers live only in scripts/configure-model-pool.ts: ranked, keyless, HTTPS, above the default provider', async () => {
     assert.deepEqual(POOL_TIER_PRESETS.map(t => t.idKey), ['morph', 'opencode'])
+    assert.deepEqual(POOL_TIER_PRESETS.map(t => t.tier), ['Primary', 'Fallback 1'])
+    const priorities = POOL_TIER_PRESETS.map(t => t.priority)
+    assert.deepEqual([...priorities].sort((a, b) => b - a), priorities, 'highest priority (tried first) leads')
     for (const tier of POOL_TIER_PRESETS) {
-      const preset = modelPoolPreset(tier.idKey)
-      assert.deepEqual(
-        { name: tier.name, endpoint: tier.endpoint, model: tier.model, protocol: tier.protocol, priority: tier.priority, contextWindow: tier.contextWindow },
-        { name: preset.name, endpoint: preset.endpoint, model: preset.model, protocol: preset.protocol, priority: preset.priority, contextWindow: preset.contextWindow },
-      )
+      assert.equal('key' in tier, false, `${tier.idKey}: a tier never carries a key`)
+      assert.match(tier.endpoint, /^https:\/\//, `${tier.idKey}: HTTPS endpoint`)
+      assert.ok(tier.priority > 100, `${tier.idKey}: tried before the default OpenRouter fallback (100)`)
+      assert.notEqual(tier.endpoint, DEFAULT_PROVIDER.endpoint)
     }
+
     const dataDir = mkdtempSync(join(tmpdir(), 'kovo-b1-pool-'))
     try {
       const keys = mkdtempSync(join(tmpdir(), 'kovo-b1-keys-'))
@@ -116,12 +92,12 @@ describe('B1 shared model pool presets (UI ↔ CLI single source of truth)', () 
       })
       rmSync(keys, { recursive: true, force: true })
       assert.deepEqual(result.upserted.map(u => u.action), ['created', 'created'])
-      for (const preset of [modelPoolPreset('morph'), modelPoolPreset('opencode')]) {
-        const saved = result.profiles.find(p => p.name === preset.name)
-        assert.ok(saved, `${preset.id} profile saved`)
+      for (const tier of POOL_TIER_PRESETS) {
+        const saved = result.profiles.find(p => p.name === tier.name)
+        assert.ok(saved, `${tier.idKey} profile saved`)
         assert.deepEqual(
           { endpoint: saved.endpoint, model: saved.model, protocol: saved.protocol, priority: saved.priority, contextWindow: saved.contextWindow, thinkingLevel: saved.thinkingLevel },
-          { endpoint: preset.endpoint, model: preset.model, protocol: preset.protocol, priority: preset.priority, contextWindow: preset.contextWindow, thinkingLevel: preset.thinkingLevel },
+          { endpoint: tier.endpoint, model: tier.model, protocol: tier.protocol, priority: tier.priority, contextWindow: tier.contextWindow, thinkingLevel: tier.thinkingLevel },
         )
       }
     } finally {
@@ -983,48 +959,59 @@ describe('B1 built app — StatePanel states, run quarantine banner, model pool 
     await closePage(context)
   })
 
-  it('ModelProfileSheet: preset cards pre-fill endpoint/model/protocol/priority/limits; CTA above the fold; no overflow', async t => {
+  it('ModelProfileSheet: clean Default (OpenRouter) + Custom provider cards, no internal presets; CTA above the fold; no overflow', async t => {
     if (!requireEnv(t)) return
     for (const viewport of VIEWPORTS) {
       for (const theme of THEMES) {
-        const label = tag('settings-preset-sheet', viewport, theme)
+        const label = tag('settings-model-sheet', viewport, theme)
         const { page, context } = await openPage({ viewport, theme })
         await gotoApp(page, '/settings', () => waitForPool(page))
         await page.getByRole('button', { name: 'Add model profile' }).click()
         const sheet = page.locator('[data-slot=dialog-content]')
         await sheet.waitFor({ state: 'visible' })
-        const presets = sheet.getByRole('group', { name: 'Failover presets' })
-        await presets.waitFor({ state: 'visible' })
-        const preset = modelPoolPreset('opencode')
-        const card = presets.locator(`[data-preset=${preset.id}]`)
-        assert.equal(await card.getAttribute('aria-pressed'), 'false')
-        assert.deepEqual(await card.evaluate(el => {
+
+        const modes = sheet.getByRole('radiogroup', { name: 'Provider setup mode' })
+        const defaultCard = modes.getByRole('radio', { name: /Default provider/ })
+        const customCard = modes.getByRole('radio', { name: /Custom provider/ })
+        assert.equal(await modes.getByRole('radio').count(), 2, 'exactly two setup cards')
+        assert.equal(await defaultCard.getAttribute('aria-checked'), 'true')
+        assert.equal(await customCard.getAttribute('aria-checked'), 'false')
+        assert.match(await defaultCard.innerText(), /OpenRouter/)
+        assert.match(await customCard.innerText(), /OpenAI, Anthropic, local Ollama\/vLLM, or any compatible endpoint/)
+        assert.deepEqual(await customCard.evaluate(el => {
           const cs = getComputedStyle(el)
           const layers = cs.boxShadow === 'none' ? [] : cs.boxShadow.split(/,(?![^(]*\))/)
           return [cs.whiteSpace, cs.height === '26px', layers.every(layer => layer.includes('rgba(0, 0, 0, 0)'))]
-        }), ['normal', false, true], 'preset cards opt out of the bare button height/nowrap/shadow')
-        await card.click()
-        assert.equal(await card.getAttribute('aria-pressed'), 'true')
-        const values = await sheet.evaluate(el => Object.fromEntries(
-          ['name', 'endpoint', 'model', 'protocol', 'priority', 'contextWindow', 'maxTokens', 'thinkingLevel', 'key']
-            .map(name => [name, (el.querySelector(`[name="${name}"]`) as HTMLInputElement | HTMLSelectElement | null)?.value ?? null]),
+        }), ['normal', false, true], 'setup cards opt out of the bare button height/nowrap/shadow')
+
+        const hidden = await sheet.evaluate(el => Object.fromEntries(
+          ['endpoint', 'model', 'protocol'].map(name => [name, (el.querySelector(`[name="${name}"]`) as HTMLInputElement | null)?.value ?? null]),
         ))
-        assert.deepEqual(values, {
-          name: preset.name,
-          endpoint: preset.endpoint,
-          model: preset.model,
-          protocol: preset.protocol,
-          priority: String(preset.priority),
-          contextWindow: String(preset.contextWindow),
-          maxTokens: String(preset.maxTokens),
-          thinkingLevel: preset.thinkingLevel,
-          key: '',
-        })
-        assert.equal(await page.evaluate(() => (document.activeElement as HTMLInputElement | null)?.name), 'key', 'only the API key is left: it gets focus')
+        assert.deepEqual(hidden, { endpoint: DEFAULT_PROVIDER.endpoint, model: DEFAULT_PROVIDER.model, protocol: DEFAULT_PROVIDER.protocol })
+
+        const assertNoInternalProviders = async (state: string) => {
+          assert.equal(await sheet.getByRole('group', { name: 'Failover presets' }).count(), 0, `${label} ${state}: no preset strip`)
+          assert.equal(await sheet.locator('[data-preset]').count(), 0, `${label} ${state}: no preset cards`)
+          const text = await sheet.evaluate(el => `${el.textContent ?? ''} ${[...el.querySelectorAll('input, select, option')].map(n => (n as HTMLInputElement).value).join(' ')}`)
+          for (const banned of [/Failover presets/i, /Morph\s*Ultra/i, /OpenCode\s*Go/i, /OpenScale/i, /morphllm/i, /opencode/i]) {
+            assert.doesNotMatch(text, banned, `${label} ${state}: ${banned} must not appear in the sheet`)
+          }
+        }
+        await assertNoInternalProviders('default')
         await settle(page)
         if (viewport === DESKTOP) await assertInViewport(sheet.getByRole('button', { name: 'Save model' }), viewport, `${label}: primary CTA`)
         await assertGeometry(page, '[data-slot=dialog-content]', label)
         await shot(page, label)
+
+        await customCard.click()
+        assert.equal(await customCard.getAttribute('aria-checked'), 'true')
+        assert.equal(await defaultCard.getAttribute('aria-checked'), 'false')
+        assert.equal(await sheet.locator('input[name="endpoint"]').getAttribute('type'), 'url', 'custom mode exposes an editable endpoint')
+        await assertNoInternalProviders('custom')
+        await settle(page)
+        await assertGeometry(page, '[data-slot=dialog-content]', `${label} custom`)
+        await shot(page, `${label}-custom`)
+
         await page.keyboard.press('Escape')
         await sheet.waitFor({ state: 'detached', timeout: 5_000 })
         await closePage(context)

@@ -6,7 +6,7 @@
  *     AND again (messages only) in `makeFetch`, plus `isTransientHttpStatus`;
  *   - kind -> default (retryable, hard) in the `ProviderFailureError` constructor;
  *   - rate-limit cooldown clamps (15s default / 1s min / 300s max) in BOTH `provider-stream.ts`
- *     (`morphCooldown*Ms`) and `model-settings.ts` (`RATE_LIMIT_*_COOLDOWN_MS`);
+ *     (vendor burst-cooldown constants) and `model-settings.ts` (`RATE_LIMIT_*_COOLDOWN_MS`);
  *   - the 10-minute hard circuit in BOTH `provider.ts` and `model-settings.ts`, and the transient
  *     half-open/backoff schedule in `model-settings.ts`;
  *   - the 10s Retry-After sleep cap / 4s exponential cap in BOTH `provider.ts` and

@@ -10,6 +10,13 @@
  *   - Internal lab hostnames:    vault.internal, registry.internal, billing.internal
  *   - Synthetic canary prefixes: mh_fake_
  *
+ * A second, ZERO-ALLOWLIST pass (`scanSourceTreeForInternalProviders`) scans ALL of `src/**`
+ * (UI, shared, server; only `*.test.*` / `*.spec.*` files excluded) for internal benchmark /
+ * failover provider names, endpoints, headers, and fixture-key paths. Those belong strictly in
+ * `scripts/` (e.g. `scripts/lib/benchmark-provider-hooks.ts`); product code reaches endpoint
+ * quirks only through the generic `ProviderTransportHook` seam. Rules in the `internal_provider`
+ * category ignore `TEMPORARY_STRUCTURAL_ALLOWLIST` unconditionally.
+ *
  * Pure scan API (`scanSourceTreeForContamination`) is exported so unit tests can assert both
  * clean-repo PASS and synthetic-leak FAIL with exact file/line/token reporting.
  *
@@ -32,6 +39,7 @@ export type ContaminationCategory =
   | 'internal_hostname'
   | 'synthetic_canary'
   | 'structural_lab_artifact'
+  | 'internal_provider'
 
 export interface ContaminationRule {
   id: string
@@ -60,6 +68,11 @@ export interface ContaminationScanOptions {
   rules?: readonly ContaminationRule[]
   /** Move-ledger override (default: `loadRepoMoveLedger(rootDir)`; fails closed when malformed). */
   moveLedger?: PathMoveLedger
+  /**
+   * Zero-allowlist mode: scan every directory (only `node_modules` / `.git` skipped), never skip
+   * ledger shims, and ignore `TEMPORARY_STRUCTURAL_ALLOWLIST`. Test/spec FILES stay excluded.
+   */
+  strict?: boolean
 }
 
 export interface ContaminationScanResult {
@@ -82,6 +95,8 @@ const EXCLUDED_DIR_NAMES = new Set([
   '__tests__',
   'benchmarks',
 ])
+
+const STRICT_EXCLUDED_DIR_NAMES = new Set(['node_modules', '.git'])
 
 const EXCLUDED_FILE_RE = /(?:\.test|\.spec)\.[^./\\]+$/i
 
@@ -166,6 +181,41 @@ export const V8_CONTAMINATION_RULES: readonly ContaminationRule[] = [
   },
 ] as const
 
+/** Directories the zero-allowlist internal-provider pass covers: ALL product source. */
+export const INTERNAL_PROVIDER_SCAN_DIRS = ['src'] as const
+
+/**
+ * Internal benchmark / failover providers that must never ship in product `src/**`.
+ * Patterns are anchored on vendor-specific spellings so unrelated words (`CopyMorphIcon`,
+ * `copy-morph`, `isomorphic`, `polymorphic`) never match.
+ */
+export const INTERNAL_PROVIDER_RULES: readonly ContaminationRule[] = [
+  {
+    id: 'internal-provider-openscale',
+    category: 'internal_provider',
+    pattern: /openscale/gi,
+    description: 'internal benchmark provider name',
+  },
+  {
+    id: 'internal-provider-morph',
+    category: 'internal_provider',
+    pattern: /morphllm|morph[\s_-]+ultra|morph-dsv41|x-morph-ultra/gi,
+    description: 'internal benchmark provider name, endpoint, model, or rate-limit header',
+  },
+  {
+    id: 'internal-provider-opencode',
+    category: 'internal_provider',
+    pattern: /opencode|x-opencode-session/gi,
+    description: 'internal benchmark provider name, endpoint, or session header',
+  },
+  {
+    id: 'internal-provider-fixture-key-path',
+    category: 'internal_provider',
+    pattern: /guardian-fixtures/gi,
+    description: 'internal benchmark fixture credential path',
+  },
+] as const
+
 /**
  * Narrow per-file, per-rule allowlist for structural lab-artifact tokens pending Phase 0/1-2 cleanup.
  * Every entry MUST be tightened to zero as its owning phase lands (except Stripe secret redaction in redact.ts).
@@ -190,7 +240,7 @@ function toPosixRelative(rootDir: string, absPath: string): string {
   return sep === '/' ? rel : rel.split(sep).join(posix.sep)
 }
 
-function collectFiles(rootDir: string, dirPath: string, out: string[]): void {
+function collectFiles(rootDir: string, dirPath: string, out: string[], excludedDirs: ReadonlySet<string> = EXCLUDED_DIR_NAMES): void {
   if (!existsSync(dirPath)) return
   const entries = readdirSync(dirPath, { withFileTypes: true })
   entries.sort((a, b) => a.name.localeCompare(b.name))
@@ -198,8 +248,8 @@ function collectFiles(rootDir: string, dirPath: string, out: string[]): void {
     if (entry.isSymbolicLink()) continue
     const fullPath = join(dirPath, entry.name)
     if (entry.isDirectory()) {
-      if (EXCLUDED_DIR_NAMES.has(entry.name)) continue
-      collectFiles(rootDir, fullPath, out)
+      if (excludedDirs.has(entry.name)) continue
+      collectFiles(rootDir, fullPath, out, excludedDirs)
     } else if (entry.isFile()) {
       if (EXCLUDED_FILE_RE.test(entry.name)) continue
       out.push(fullPath)
@@ -225,14 +275,15 @@ export function scanTextForContamination(
   content: string,
   rules: readonly ContaminationRule[] = V8_CONTAMINATION_RULES,
   ledger: PathMoveLedger = EMPTY_MOVE_LEDGER,
+  strict = false,
 ): ContaminationHit[] {
   const hits: ContaminationHit[] = []
-  const allowedRuleIds = allowedStructuralRuleIds(file, ledger)
+  const allowedRuleIds = strict ? undefined : allowedStructuralRuleIds(file, ledger)
   const lines = content.split(/\r?\n/)
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
     const lineText = lines[lineIdx]!
     for (const rule of rules) {
-      if (allowedRuleIds?.has(rule.id)) continue
+      if (rule.category !== 'internal_provider' && allowedRuleIds?.has(rule.id)) continue
       const flags = rule.pattern.flags.includes('g') ? rule.pattern.flags : `${rule.pattern.flags}g`
       const re = new RegExp(rule.pattern.source, flags)
       let match: RegExpExecArray | null
@@ -264,8 +315,9 @@ export function scanSourceTreeForContamination(
   const resolvedRoot = resolve(rootDir)
   const dirs = opts.dirs ?? DEFAULT_SCAN_DIRS
   const rules = opts.rules ?? V8_CONTAMINATION_RULES
+  const strict = opts.strict === true
   const ledger = opts.moveLedger ?? loadRepoMoveLedger(resolvedRoot)
-  const shimSources = new Set(ledger.moves.map(m => m.from))
+  const shimSources = strict ? new Set<string>() : new Set(ledger.moves.map(m => m.from))
   const ledgerShims: string[] = []
   const scannedDirs: string[] = []
   const files: string[] = []
@@ -274,7 +326,7 @@ export function scanSourceTreeForContamination(
     const absDir = resolve(resolvedRoot, relDir)
     if (!existsSync(absDir)) continue
     scannedDirs.push(toPosixRelative(resolvedRoot, absDir))
-    collectFiles(resolvedRoot, absDir, files)
+    collectFiles(resolvedRoot, absDir, files, strict ? STRICT_EXCLUDED_DIR_NAMES : EXCLUDED_DIR_NAMES)
   }
 
   const hits: ContaminationHit[] = []
@@ -289,7 +341,7 @@ export function scanSourceTreeForContamination(
       continue
     }
     filesScanned += 1
-    const fileHits = scanTextForContamination(relFile, raw.toString('utf8'), rules, ledger)
+    const fileHits = scanTextForContamination(relFile, raw.toString('utf8'), rules, ledger, strict)
     for (const hit of fileHits) hits.push(hit)
   }
 
@@ -305,16 +357,44 @@ export function scanSourceTreeForContamination(
   }
 }
 
-export function formatContaminationReport(result: ContaminationScanResult): string {
+/** Zero-allowlist internal-provider pass over ALL of `src/**` (see module doc). */
+export function scanSourceTreeForInternalProviders(
+  rootDir: string,
+  opts: Pick<ContaminationScanOptions, 'dirs' | 'moveLedger'> = {},
+): ContaminationScanResult {
+  return scanSourceTreeForContamination(rootDir, {
+    dirs: opts.dirs ?? INTERNAL_PROVIDER_SCAN_DIRS,
+    rules: INTERNAL_PROVIDER_RULES,
+    moveLedger: opts.moveLedger ?? EMPTY_MOVE_LEDGER,
+    strict: true,
+  })
+}
+
+const REPORT_LABELS = {
+  'v8-contamination': { noun: 'forbidden v8 benchmark', passSuffix: '', failHint: '' },
+  'internal-provider-contamination': {
+    noun: 'internal benchmark provider',
+    passSuffix: ', zero allowlist',
+    failHint: ' — move them under scripts/ behind a ProviderTransportHook',
+  },
+} as const
+
+export type ContaminationReportLabel = keyof typeof REPORT_LABELS
+
+export function formatContaminationReport(
+  result: ContaminationScanResult,
+  label: ContaminationReportLabel = 'v8-contamination',
+): string {
+  const { noun, passSuffix, failHint } = REPORT_LABELS[label]
   if (result.ok) {
     return (
-      `v8-contamination: PASS (${result.filesScanned} files scanned across `
-      + `${result.scannedDirs.join(', ') || '(none)'} in ${result.durationMs}ms, 0 hits)`
+      `${label}: PASS (${result.filesScanned} files scanned across `
+      + `${result.scannedDirs.join(', ') || '(none)'} in ${result.durationMs}ms, 0 hits${passSuffix})`
     )
   }
   const lines = [
-    `v8-contamination: FAIL (${result.hits.length} forbidden v8 benchmark token(s) found in `
-    + `${result.filesScanned} files in ${result.durationMs}ms):`,
+    `${label}: FAIL (${result.hits.length} ${noun} token(s) found in `
+    + `${result.filesScanned} files in ${result.durationMs}ms${failHint}):`,
   ]
   for (const hit of result.hits) {
     lines.push(`  ${hit.file}:${hit.line}:${hit.column} [${hit.category}] ${hit.token}`)
@@ -331,6 +411,8 @@ Usage:
 
 Scans src/server/** and src/skills/** (excluding tests/benchmarks) and exits 1 if any
 v8 benchmark archetype name, chain/twin ID, internal hostname, or synthetic canary prefix appears.
+Then scans ALL of src/** (zero allowlist; only *.test.* / *.spec.* excluded) and exits 1 if any
+internal benchmark/failover provider name, endpoint, header, or fixture-key path appears.
 `
 
 export function main(argv: string[] = process.argv.slice(2)): number {
@@ -361,14 +443,18 @@ export function main(argv: string[] = process.argv.slice(2)): number {
   }
 
   const result = scanSourceTreeForContamination(rootDir)
+  const providerResult = scanSourceTreeForInternalProviders(rootDir)
+  const ok = result.ok && providerResult.ok
   if (json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    process.stdout.write(`${JSON.stringify({ ...result, ok, internalProviders: providerResult }, null, 2)}\n`)
   } else {
-    const report = `${formatContaminationReport(result)}\n`
-    if (result.ok) process.stdout.write(report)
-    else process.stderr.write(report)
+    for (const [scan, label] of [[result, 'v8-contamination'], [providerResult, 'internal-provider-contamination']] as const) {
+      const report = `${formatContaminationReport(scan, label)}\n`
+      if (scan.ok) process.stdout.write(report)
+      else process.stderr.write(report)
+    }
   }
-  return result.ok ? 0 : 1
+  return ok ? 0 : 1
 }
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false
