@@ -2012,8 +2012,8 @@ test('21: V9-C2 Wave-2 continuation re-enters high-signal unconfirmed branches w
   assert.ok(w2.rounds >= 1 && w2.rounds <= 3, `expected 1..3 wave-2 rounds, got ${w2.rounds}`)
   assert.ok(w2.slices >= 1 && w2.slices <= w2.rounds * 4, `expected bounded wave-2 slices, got ${w2.slices}`)
   assert.ok(w2.turns > 0 && w2.turns === live.wave2Turns.length, `wave-2 turns must be accounted (${w2.turns} vs ${live.wave2Turns.length})`)
-  assert.equal(w2.turnCap, 420, '30-minute run scales the global turn ceiling to 420')
-  assert.ok(live.result.turnsExecuted <= 420)
+  assert.equal(w2.turnCap, 444, '30-minute, 2-origin run scales the global turn ceiling to 30*14 + 2*12 = 444 (computeV9TotalTurnCap)')
+  assert.ok(live.result.turnsExecuted <= 444)
   assert.ok(Math.max(...live.wave2Turns) <= 20, 'wave-2 slices are capped at min(20, maxTurnsPerBranch) turns')
   const prompt = live.continuationPrompts[0] ?? ''
   assert.ok(prompt.includes('Do NOT restart discovery'), 'continuation prompt must resume rather than restart')

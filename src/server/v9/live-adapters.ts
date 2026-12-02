@@ -32,7 +32,7 @@ import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
-import { buildV9Grant, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, type V9PriorQuarantine } from './live-seam-helpers.ts'
+import { assertV9BrokerAdmissible, buildV9Grant, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, v9PersonaOriginScope, type V9PriorQuarantine } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
@@ -400,7 +400,7 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
   )
   const authPrincipals: GridPrincipal[] = [...personas.values()].map(p => {
     const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
-    return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated, cls.multiTenant), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant }
+    return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated, cls.multiTenant), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant, ...v9PersonaOriginScope(p) }
   })
   const hasAnon = authPrincipals.some(p => { const id = p.id.toLowerCase(); return id === 'anon' || id === 'anonymous' })
   const principals: GridPrincipal[] = hasAnon ? authPrincipals : [{ id: 'anon', tenantId: 'public', role: 'unauthenticated', privilegeTier: 'anon', authState: 'active', multiTenant: false }, ...authPrincipals]
@@ -422,6 +422,7 @@ interface V9EgressCtx {
 function toBrokerRequest(e: V9EgressCtx, req: EngineHttpRequest, onRaw: (raw: RawResponseCapture) => void, timeoutMs?: number): { brokerReq: BrokerHttpRequest; usePersona: boolean } {
   const usePersona = Boolean(req.principalId && !req.capabilityId && e.grant.personas?.has(req.principalId))
   const headers = Object.fromEntries(Object.entries(req.headers).filter(([k]) => !usePersona || !PERSONA_OWNED_HEADERS.has(k.toLowerCase())))
+  assertV9BrokerAdmissible(e.grant.personas, req.origin, usePersona ? req.principalId : undefined, headers)
   return { usePersona, brokerReq: {
     origin: req.origin, method: normalizeMethod(req.method), pathAndQuery: buildPathAndQuery(req.path, req.query), headers, ...(req.body !== undefined ? { body: req.body } : {}),
     ...(usePersona && req.principalId ? { persona: req.principalId } : {}), ...(timeoutMs !== undefined && timeoutMs > 0 ? { timeoutMs } : {}),
@@ -656,6 +657,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const metrics: V9LiveMetrics = { probesSent: 0, costUsd: 0, tokens: 0, confirmedPersisted: 0, startedAt, terminationReason: 'completed' }
   const pool = resolveProfilePoolForRole('tactical', host.profiles)
   if (pool.length === 0) return { storage: host.storage }
+  markV9InvestigationPhase(host, run)
 
   const approvedOrigins = [...new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin.toLowerCase()))]
   const primaryAsset = run.candidates.find(c => run.approved.includes(c.id)) ?? run.candidates[0]

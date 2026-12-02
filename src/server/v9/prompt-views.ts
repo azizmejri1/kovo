@@ -243,6 +243,18 @@ function renderInvariantLines(invariants: readonly SecurityInvariant[]): string[
   })
 }
 
+const MAX_PERSONA_ORIGINS_RENDERED = 6
+
+/** Persona origin scope suffix: `; valid ONLY on: a, b; use principalId="anon" for all other origins` (empty when unknown/anon). */
+function renderOriginScope(p: GridPrincipal): string {
+  const list = p.originAllowlist
+  if (list === undefined || p.privilegeTier === 'anon') return ''
+  if (list.length === 0) return '; valid on NO approved origin (do not use for live requests)'
+  const shown = list.slice(0, MAX_PERSONA_ORIGINS_RENDERED).join(', ')
+  const more = list.length > MAX_PERSONA_ORIGINS_RENDERED ? ` (+${list.length - MAX_PERSONA_ORIGINS_RENDERED} more)` : ''
+  return `; valid ONLY on: ${shown}${more}; use principalId="anon" for all other origins`
+}
+
 function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincipalIds?: readonly string[]): string[] {
   const allowSet = allowedPrincipalIds && allowedPrincipalIds.length > 0 ? new Set(allowedPrincipalIds) : null
   const selectable: GridPrincipal[] = []
@@ -267,6 +279,7 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
   const lines: string[] = [
     '## Available personas (pass exact principalId to http_send / race_burst / verify_chain; never invent secrets)',
     `Available principalIds: ${chosen.map(p => p.id).join(', ')}`,
+    'Authenticate ONLY via principalId: NEVER pass Cookie or Authorization in headers (the broker owns persona credentials and denies caller-set ones). A persona is valid ONLY on its listed origins; use principalId="anon" everywhere else.',
   ]
   for (const p of chosen) {
     const tag = p.authState === 'revoked'
@@ -278,7 +291,7 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
           : p.privilegeTier !== 'anon'
             ? ' [READ-ONLY — use write-capable members for POST/PATCH/PUT/DELETE]'
             : ''
-    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${tag}`)
+    lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${tag}${renderOriginScope(p)}`)
   }
   return lines
 }
