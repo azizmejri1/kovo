@@ -10,6 +10,10 @@
 #      in parallel via `node --test` under `scripts/runtime-profile.ts` hermetic env + hardened
 #      Node flags, with TAP per-case drift detection and 2-pass stale-entry verification.
 #
+# Scheduling: one hermetic process per file; CPU/memory-aware default concurrency (4..24 from
+# os.availableParallelism()); longest-expected-first (LPT) ordering from per-file timing history;
+# shared NODE_COMPILE_CACHE for child processes; `--json` reports per-file `files[].ms`.
+#
 # Usage:
 #   bash scripts/run-fast-tests.sh
 #   bash scripts/run-fast-tests.sh --quarantine tests/QUARANTINE.json
@@ -18,6 +22,9 @@
 #   bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json --file tests/foo.test.ts
 #   bash scripts/run-fast-tests.sh --check-only --quarantine tests/QUARANTINE.json [--now YYYY-MM-DD]
 #   KOVO_FAST_TEST_JOBS=12 bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json
+#   KOVO_FAST_TEST_COMPILE_CACHE=0 ...      # disable the shared V8/TS compile cache
+#   KOVO_FAST_TEST_TIMINGS=0 ...            # ignore/skip updating host timing history (seed only)
+#   bash scripts/run-fast-tests.sh --suites-only --update-timings-seed   # refresh scripts/fast-test-timings.json
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +37,7 @@ NOW_DATE=""
 TESTS_DIR="tests"
 JOBS_OVERRIDE=""
 JSON_OUT=0
+UPDATE_TIMINGS_SEED=0
 SKIP_GIT_CAP_CHECK=0
 SHARD_SPEC=""
 BACKLOG_PATH=""
@@ -53,8 +61,9 @@ while [[ $# -gt 0 ]]; do
     --file) ONLY_FILES+=("${2:?--file requires a test file path}"); shift 2;;
     --file=*) ONLY_FILES+=("${1#--file=}"); shift;;
     --json) JSON_OUT=1; shift;;
+    --update-timings-seed) UPDATE_TIMINGS_SEED=1; shift;;
     --skip-git-cap-check) SKIP_GIT_CAP_CHECK=1; shift;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -215,6 +224,7 @@ unset _kovo_cc
 # checked-in seed scripts/fast-test-timings.json. Disable updates with KOVO_FAST_TEST_TIMINGS=0.
 FAST_TEST_TIMINGS_PATH="${KOVO_FAST_TEST_TIMINGS:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/kovo/fast-test-timings.json}"
 export FAST_TEST_COMPILE_CACHE_DIR FAST_TEST_TIMINGS_PATH
+export FAST_TEST_UPDATE_TIMINGS_SEED="$UPDATE_TIMINGS_SEED"
 
 EXCLUDED_JOINED="$(printf '%s\n' "${EXCLUDE_SPECS[@]}")"
 ONLY_FILES_JOINED=""
@@ -1318,6 +1328,22 @@ if (!timingsDisabled && timingsPath && isDefaultTestsDir && results.length > 0) 
     renameSync(tmpPath, timingsPath)
   } catch {
     // Timing history only affects scheduling order, never pass/fail.
+  }
+}
+
+// --update-timings-seed: rewrite the checked-in seed from this full run (100ms granularity keeps
+// diffs small). Only complete, unsharded, unscoped runs may replace it.
+if (process.env.FAST_TEST_UPDATE_TIMINGS_SEED === '1') {
+  if (!isDefaultTestsDir || shardActive || onlyFilesActive) {
+    console.error('WARN: --update-timings-seed ignored (requires a full, unsharded, unscoped run of tests/)')
+  } else {
+    const seed = Object.fromEntries(
+      results
+        .map(r => [r.file, Math.max(100, Math.round(r.ms / 100) * 100)])
+        .sort(([a], [b]) => a.localeCompare(b)),
+    )
+    writeFileSync(TIMINGS_SEED_PATH, `${JSON.stringify({ version: 1, files: seed }, null, 1)}\n`)
+    console.error(`Updated ${relative(repoRoot, TIMINGS_SEED_PATH)} (${results.length} files)`)
   }
 }
 
