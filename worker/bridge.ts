@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, extname, join, relative } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -1560,7 +1560,7 @@ function spillPayload(payload: Record<string, unknown>): { path: string; bytes: 
   mkdirSync(IPC_SPILL_DIR, { recursive: true, mode: 0o700 })
   const path = join(IPC_SPILL_DIR, `${randomUUID()}.json`)
   const text = JSON.stringify(payload)
-  // 0644: one-shot spills are read by the host through a tmpfs bind; sessions read via exec.
+  // 0644: the host reads every spill through the `/kovo-ipc` bind mount (never `docker exec`).
   writeFileSync(path, text, { mode: 0o644 })
   return { path, bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') }
 }
@@ -1741,12 +1741,70 @@ async function runOneShot() {
   writeOneShot(result)
 }
 
+/**
+ * Concurrent `verify` ops multiplexed onto one session (per-run verify container). Each op already
+ * forks an isolated child with its own TMPDIR/HOME. The host's DockerVerifySemaphore (ceiling 8) is
+ * the primary admission control; this matching in-container bound queues any excess FIFO.
+ */
+const MAX_CONCURRENT_SESSION_VERIFY = 8
+
+function createConcurrencyGate(limit: number) {
+  let active = 0
+  const queue: Array<() => void> = []
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= limit) await new Promise<void>(resolve => queue.push(resolve))
+    active += 1
+    try {
+      return await task()
+    } finally {
+      active -= 1
+      queue.shift()?.()
+    }
+  }
+}
+
+/**
+ * Root wiped by `shutdown{resetScratch}`: the container `/tmp` tmpfs only when this bridge runs from
+ * the worker image (`/opt/kovo-worker`); `KOVO_SCRATCH_RESET_ROOT` lets tests point it at a temp dir.
+ * A bridge run directly on a host never wipes the host's `/tmp`.
+ */
+function resolveScratchResetRoot(): string | null {
+  const override = process.env.KOVO_SCRATCH_RESET_ROOT?.trim()
+  if (override) return override.startsWith('/') && override !== '/' ? override : null
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)).startsWith('/opt/kovo-worker/') ? '/tmp' : null
+  } catch {
+    return null
+  }
+}
+
+/** In-band warm-recycle reset (replaces `docker exec sh -c 'rm -rf /tmp/*'`). */
+async function resetSessionScratch(inputDirectory: string): Promise<void> {
+  const root = resolveScratchResetRoot()
+  const targets = root ? (await readdir(root)).map(name => join(root, name)) : [inputDirectory]
+  await Promise.all(targets.map(target => rm(target, { recursive: true, force: true })))
+}
+
 async function runSession() {
   const { inputDirectory, scratch, shell } = await createSandbox(MAX_EXEC_TIMEOUT_MS)
   const stagedContents = new Map<string, string>()
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
   const respond = (payload: Record<string, unknown>) => {
     respondNdjson(payload)
+  }
+  const verifyGate = createConcurrencyGate(MAX_CONCURRENT_SESSION_VERIFY)
+  const inflight = new Set<Promise<void>>()
+  // `verify` is dispatched without blocking the readline loop; the reply is correlated by `msg.id`.
+  const dispatchVerify = (msg: Extract<SessionMessage, { op: 'verify' }>) => {
+    const task = (async () => {
+      try {
+        respond({ id: msg.id, ok: true, result: await verifyGate(() => runVerifyScript(msg)) })
+      } catch (error) {
+        try { respond({ id: msg.id, ok: false, error: error instanceof Error ? error.message : 'Worker operation failed.' }) } catch { /* stdout closed */ }
+      }
+    })()
+    inflight.add(task)
+    void task.finally(() => inflight.delete(task))
   }
   for await (const line of rl) {
     const trimmed = line.trim()
@@ -1758,9 +1816,19 @@ async function runSession() {
       respond({ id: 'parse', ok: false, error: 'Invalid NDJSON command.' })
       continue
     }
+    if ((msg as { op?: unknown }).op === 'ping') {
+      // Liveness handshake for attached sessions (an older bridge answers "unsupported", which also proves liveness).
+      respond({ id: msg.id, ok: true })
+      continue
+    }
     try {
       if (msg.op === 'shutdown') {
-        respond({ id: msg.id, ok: true })
+        await Promise.allSettled([...inflight])
+        let resetError: string | undefined
+        if ((msg as { resetScratch?: unknown }).resetScratch === true) {
+          resetError = await resetSessionScratch(inputDirectory).then(() => undefined, error => (error instanceof Error ? error.message : 'Scratch reset failed.'))
+        }
+        respond(resetError ? { id: msg.id, ok: false, error: resetError } : { id: msg.id, ok: true })
         break
       }
       if (msg.op === 'stage') {
@@ -1793,8 +1861,7 @@ async function runSession() {
         const result = await runOfflineScript(msg, inputDirectory)
         respond({ id: msg.id, ok: true, result })
       } else if (msg.op === 'verify') {
-        const result = await runVerifyScript(msg)
-        respond({ id: msg.id, ok: true, result })
+        dispatchVerify(msg)
       } else if (msg.op === 'ptc') {
         const result = await runPtcScript(msg, inputDirectory)
         respond({ id: msg.id, ok: true, result })
@@ -1808,6 +1875,7 @@ async function runSession() {
       respond({ id: msg.id, ok: false, error: error instanceof Error ? error.message : 'Worker operation failed.' })
     }
   }
+  await Promise.allSettled([...inflight])
 }
 
 function isBridgeMainModule(): boolean {

@@ -35,7 +35,6 @@ import {
   summarizeTurnLatencies,
 } from '../src/server/execution.ts'
 import {
-  WARM_SCRATCH_RESET_COMMAND,
   WarmWorkerPool,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
@@ -239,12 +238,6 @@ test('warm pool: a container that is still running is removed, never parked', as
   assert.equal(await pool.release(name!), false)
   assert.ok(calls.some(call => call[1] === 'rm'), 'a non-stopped container is force-removed')
   await pool.close()
-})
-
-test('warm pool: the reset command touches only container scratch', () => {
-  assert.match(WARM_SCRATCH_RESET_COMMAND, /\/tmp/)
-  assert.doesNotMatch(WARM_SCRATCH_RESET_COMMAND, /\/repos|\/kovo-rpc|\/kovo-ipc/)
-  assert.match(WARM_SCRATCH_RESET_COMMAND, /rm -rf/)
 })
 
 // ============================================================================

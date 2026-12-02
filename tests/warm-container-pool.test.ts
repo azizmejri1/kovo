@@ -5,15 +5,18 @@
  *  1. Cross-run isolation: distinct runs get distinct per-run warm `run-verify` containers and
  *     distinct host RPC root dirs; unattributed calls fail closed to cold single-use containers.
  *  2. Mode-A fresh-attempt isolation & warm container reuse: Attempt 1 & Attempt 2 of `kovo_verify`
- *     reuse ONE hardened per-run `run-verify` container (`container create` count = 1), each with
- *     disjoint `<attemptId>` RPC dirs/sockets/tokens, live Unix-socket forwarding, immediate host
- *     dir deletion on close, and private `/tmp/kovo-attempt-<nonce>` dirs wiped in `finally`.
+ *     reuse ONE hardened per-run `run-verify` container (`container create` count = 1) running ONE
+ *     attached `bridge.ts --session` (`container start --attach --interactive`, zero `docker exec`),
+ *     each with disjoint `<attemptId>` RPC dirs/sockets/tokens, live Unix-socket forwarding, immediate
+ *     host dir deletion on close, and private `/tmp/kovo-attempt-<nonce>` dirs wiped in `finally`.
  *  3. `registerRunDisposer` integration (`runAllRunDisposers(runId)`): evicts all warm verify and
  *     work containers for the disposed run while leaving concurrent runs completely untouched.
  *  4. `worker/bridge.ts` `runVerifyScript`: backward-compatible env fallback, per-op RPC path
  *     overrides, path traversal rejection, and wiped private `TMPDIR`/`HOME` per attempt.
- *  5. Exec spawn failure resilience: unhealthy warm verify container is evicted and falls back
- *     cleanly to a cold container without leaking host RPC dirs.
+ *  5. Attach/handshake failure and mid-run bridge crash: the unhealthy warm verify container is
+ *     evicted and attempts fall back cleanly to a fresh/cold container without leaking host dirs.
+ *  6. Concurrent attempts multiplex over the single attached stdio stream, replies are correlated
+ *     strictly by `msg.id` (out-of-order completion), and non-verify ops never reach the shared bridge.
  */
 import assert from 'node:assert/strict'
 import { type ChildProcess } from 'node:child_process'
@@ -84,12 +87,16 @@ function unixGet(socketPath: string, token: string): Promise<{ status: number; b
   })
 }
 
-function makeStubDocker() {
+function makeStubDocker(onRemove?: (name: string) => void) {
   const creates: Array<{ name: string; args: string[] }> = []
   const starts: string[] = []
   const removals: string[] = []
   const states = new Map<string, string>()
+  const calls: string[][] = []
   const runner: DockerRunner = async args => {
+    calls.push([...args])
+    // Least-privilege docker-socket-proxy (`EXEC: "0"`) answers any exec with HTTP 403.
+    if (args.includes('exec')) throw new Error('Error response from daemon: 403 Forbidden (EXEC=0)')
     const verb = args[0] === 'container' ? args[1] : args[0]
     if (verb === 'create') {
       const name = args[args.indexOf('--name') + 1]!
@@ -116,30 +123,46 @@ function makeStubDocker() {
         if (!arg.startsWith('-')) {
           states.delete(arg)
           removals.push(arg)
+          onRemove?.(arg)
         }
       }
       return ''
     }
     return ''
   }
-  return { runner, creates, starts, removals, states }
+  return { runner, creates, starts, removals, states, calls }
 }
 
-function makeFakeExecSpawner(onVerify?: (msg: Record<string, unknown>) => Record<string, unknown>) {
-  const execCalls: Array<{ containerName: string; execArgs: string[] }> = []
+type FakeVerifyReply = Record<string, unknown> | { delayMs: number; result: Record<string, unknown> }
+
+/**
+ * Fake `docker container start --attach --interactive <name>` running `bridge.ts --session`: answers
+ * the `ping` handshake, `shutdown`, and (optionally delayed, so replies can arrive out of order) `verify`.
+ */
+function makeFakeAttachedSpawner(onVerify?: (msg: Record<string, unknown>) => FakeVerifyReply) {
+  const attachCalls: string[] = []
   const ndjsonMsgs: Record<string, unknown>[] = []
-  const spawnExec = (containerName: string, execArgs: string[]): ChildProcess => {
-    execCalls.push({ containerName, execArgs: [...execArgs] })
+  const crashers = new Map<string, (code?: number) => void>()
+  const unrefs = new Map<string, string[]>()
+  const spawner = (containerName: string): ChildProcess => {
+    attachCalls.push(containerName)
     const emitter = new EventEmitter() as ChildProcess
     const stdin = new PassThrough()
     const stdout = new PassThrough()
     const stderr = new PassThrough()
+    const handles: string[] = []
+    unrefs.set(containerName, handles)
+    for (const [label, handle] of [['child', emitter], ['stdin', stdin], ['stdout', stdout], ['stderr', stderr]] as const) {
+      Object.assign(handle, { unref: () => { handles.push(label) } })
+    }
     ;(emitter as unknown as { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough }).stdin = stdin
     ;(emitter as unknown as { stdout: PassThrough }).stdout = stdout
     ;(emitter as unknown as { stderr: PassThrough }).stderr = stderr
     let closed = false
-    const finish = () => { if (!closed) { closed = true; emitter.emit('close', 0, null) } }
+    const finish = (code = 0) => { if (!closed) { closed = true; stdout.end(); emitter.emit('close', code, null) } }
     ;(emitter as unknown as { kill: () => boolean }).kill = () => { finish(); return true }
+    crashers.set(containerName, finish)
+    const reply = (payload: Record<string, unknown>) => { if (!closed) stdout.write(JSON.stringify(payload) + '\n') }
     let buf = ''
     stdin.on('data', (chunk: Buffer) => {
       buf += chunk.toString('utf8')
@@ -151,13 +174,18 @@ function makeFakeExecSpawner(onVerify?: (msg: Record<string, unknown>) => Record
           const msg = JSON.parse(line) as Record<string, unknown>
           ndjsonMsgs.push(msg)
           if (msg.op === 'shutdown') {
-            stdout.write(JSON.stringify({ id: msg.id, ok: true }) + '\n')
+            reply({ id: msg.id, ok: true })
             finish()
+          } else if (msg.op === 'ping') {
+            reply({ id: msg.id, ok: true })
           } else {
-            const result = onVerify
+            const out = onVerify
               ? onVerify(msg)
               : { runtime: 'ts', exitCode: 0, result: { nonce: msg.nonce, claims: [] }, stdout: '', stderr: '', durationMs: 4, timedOut: false }
-            stdout.write(JSON.stringify({ id: msg.id, ok: true, result }) + '\n')
+            if ('delayMs' in out && typeof out.delayMs === 'number') {
+              const delayed = out as { delayMs: number; result: Record<string, unknown> }
+              setTimeout(() => reply({ id: msg.id, ok: true, result: delayed.result }), delayed.delayMs)
+            } else reply({ id: msg.id, ok: true, result: out })
           }
         }
         nl = buf.indexOf('\n')
@@ -165,7 +193,7 @@ function makeFakeExecSpawner(onVerify?: (msg: Record<string, unknown>) => Record
     })
     return emitter
   }
-  return { spawnExec, execCalls, ndjsonMsgs }
+  return { spawner, attachCalls, ndjsonMsgs, unrefs, crash: (name: string, code = 137) => crashers.get(name)?.(code), kill: (name: string) => crashers.get(name)?.(137) }
 }
 
 function extractMountHostDir(args: string[], targetSuffix: string): string | undefined {
@@ -179,12 +207,12 @@ function extractMountHostDir(args: string[], targetSuffix: string): string | und
 
 describe('Per-Run Warm Container Pool (Proposal 1)', () => {
   test('reuses one hardened run-verify container across Attempt 1 & Attempt 2 with disjoint bridged sockets/tokens and deletes each attempt dir on close', async t => {
-    const docker = makeStubDocker()
-    const { spawnExec, execCalls, ndjsonMsgs } = makeFakeExecSpawner()
+    const { spawner, attachCalls, ndjsonMsgs, unrefs, kill } = makeFakeAttachedSpawner()
+    const docker = makeStubDocker(kill)
     const backend = new LinuxWorkerBackend({
       workspace: { id: 'ws-verify-reuse', directory: makeTempDir(t) },
       dockerRunner: docker.runner,
-      execSpawner: spawnExec,
+      verifyBridgeSpawner: spawner,
     })
     t.after(() => backend.closeWarmPool())
 
@@ -199,7 +227,12 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
     // Attempt 1 (matches exact `agent-script-proof.ts` call signature: `{ rpcMountDir }` only; runId read from context.json).
     const s1 = await backend.openSession('asgn-1-verify-1', AbortSignal.timeout(5_000), { rpcMountDir: rpc1.dir })
     assert.equal(docker.creates.length, 1, 'Attempt 1 creates exactly one per-run verify container')
-    assert.equal(docker.starts.length, 1, 'Attempt 1 starts the long-lived verify container once')
+    assert.equal(attachCalls.length, 1, 'Attempt 1 starts the long-lived verify bridge once (container start --attach)')
+    assert.equal(docker.starts.length, 0, 'no detached start: the attached bridge IS the container process')
+    assert.ok(ndjsonMsgs.some(m => m.op === 'ping'), 'attached bridge passes the liveness handshake before use')
+    // Regression guard: a long-lived idle warm bridge must not pin the host event loop (a run that
+    // never calls closeWarmPool() previously hung at exit).
+    assert.deepEqual([...(unrefs.get(attachCalls[0]!) ?? [])].sort(), ['child', 'stderr', 'stdin', 'stdout'])
     assert.equal(s1.ptcHostDir, undefined, 'verify container must never expose /kovo-ptc')
 
     const createArgs = docker.creates[0]!.args
@@ -209,6 +242,13 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
     assert.ok(createArgs.includes('--user') && createArgs[createArgs.indexOf('--user') + 1] === '10001:10001')
     assert.equal(createArgs.some(a => a.includes(`target=${PTC_CONTAINER_DIR}`)), false)
     assert.equal(createArgs.some(a => a.includes('target=/repos')), false)
+    assert.equal(createArgs.includes('--entrypoint'), false, 'no keepalive entrypoint: the image runs bridge.ts --session')
+    assert.equal(createArgs.at(-1), '--session')
+    assert.ok(createArgs.includes('--interactive'), 'attached stdin needs --interactive')
+    assert.equal(createArgs.some(a => a.includes('target=/kovo-rpc')), false, 'per-attempt rpcMountDir is never baked into the shared container')
+    const ipcHost = extractMountHostDir(createArgs, '/kovo-ipc')
+    assert.ok(ipcHost && existsSync(ipcHost), 'verify container mounts a host /kovo-ipc dir for spilled replies')
+    assert.ok(createArgs.includes('KOVO_IPC_DIR=/kovo-ipc'))
 
     const verifyRootHost = extractMountHostDir(createArgs, `${VERIFY_ROOT_CONTAINER_DIR}/rpc,readonly`)
     assert.ok(verifyRootHost && existsSync(verifyRootHost), 'run-verify mounts run-scoped RPC root readonly')
@@ -238,9 +278,7 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
     // Attempt 2: MUST reuse the exact same container (zero new creates/starts) with a brand-new attempt subdir & socket!
     const s2 = await backend.openSession('asgn-1-verify-2', AbortSignal.timeout(5_000), { rpcMountDir: rpc2.dir })
     assert.equal(docker.creates.length, 1, 'Attempt 2 MUST reuse the per-run verify container without cold create')
-    assert.equal(docker.starts.length, 1, 'Attempt 2 MUST NOT call docker start again')
-    assert.equal(execCalls.length, 2, 'Attempt 2 runs via docker exec on the warm container')
-    assert.equal(execCalls[1]!.containerName, execCalls[0]!.containerName)
+    assert.equal(attachCalls.length, 1, 'Attempt 2 multiplexes onto the SAME attached bridge (no new start, no exec)')
 
     const attempt2Subdirs = readdirSync(verifyRootHost!)
     assert.equal(attempt2Subdirs.length, 1)
@@ -265,16 +303,19 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
     assert.equal(backend.runVerifyPoolStats.verifyAttemptsReused, 1)
     assert.equal(backend.containerStats().coldSessions, 0)
     assert.equal(backend.containerStats().reused, 1)
+    assert.equal(docker.calls.some(args => args.includes('exec')), false, 'zero docker exec calls')
+    await backend.closeWarmPool()
+    assert.equal(existsSync(ipcHost!), false, 'verify /kovo-ipc host dir is removed with the container')
   })
 
   test('enforces strict cross-run isolation and cleans up per-run containers via registerRunDisposer', async t => {
-    const docker = makeStubDocker()
-    const { spawnExec, execCalls } = makeFakeExecSpawner()
+    const { spawner, attachCalls, kill } = makeFakeAttachedSpawner()
+    const docker = makeStubDocker(kill)
     const backend = new LinuxWorkerBackend({
       workspace: { id: 'ws-cross-run', directory: makeTempDir(t) },
       cell: `cell-cross-${randomUUID().slice(0, 8)}`,
       dockerRunner: docker.runner,
-      execSpawner: spawnExec,
+      verifyBridgeSpawner: spawner,
     })
     t.after(() => backend.closeWarmPool())
 
@@ -289,8 +330,8 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
     const containerA = docker.creates[0]!.name
     const containerB = docker.creates[1]!.name
     assert.notEqual(containerA, containerB)
-    assert.equal(execCalls[0]!.containerName, containerA)
-    assert.equal(execCalls[1]!.containerName, containerB)
+    assert.equal(attachCalls[0], containerA)
+    assert.equal(attachCalls[1], containerB)
 
     const rootA = extractMountHostDir(docker.creates[0]!.args, `${VERIFY_ROOT_CONTAINER_DIR}/rpc,readonly`)!
     const rootB = extractMountHostDir(docker.creates[1]!.args, `${VERIFY_ROOT_CONTAINER_DIR}/rpc,readonly`)!
@@ -309,10 +350,10 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
 
     // Unattributed verify call (no runId, no context.json) fails closed to cold single-use container.
     const unattributedRpc = await createFakeVerifyRpcDir(t, { nonce: randomBytes(16).toString('hex'), token: randomBytes(16).toString('hex') })
-    const { spawnExec: coldSpawner } = makeFakeExecSpawner()
+    const { spawner: coldSpawner } = makeFakeAttachedSpawner()
     const bareBackend = new LinuxWorkerBackend({
       dockerRunner: docker.runner,
-      sessionSpawner: name => coldSpawner(name, []),
+      sessionSpawner: coldSpawner,
     })
     const sCold = await bareBackend.openSession('asgn-unattr', AbortSignal.timeout(5_000), { rpcMountDir: unattributedRpc.dir })
     assert.equal(bareBackend.containerStats().coldSessions, 1)
@@ -324,27 +365,102 @@ describe('Per-Run Warm Container Pool (Proposal 1)', () => {
     assert.equal(existsSync(rootB), false, 'closeWarmPool removes remaining Run B verify root host dir')
   })
 
-  test('falls back cleanly to cold session if warm verify exec spawn fails', async t => {
+  test('falls back cleanly to cold session if the warm verify bridge cannot attach', async t => {
     const docker = makeStubDocker()
-    const { spawnExec: coldSessionSpawner } = makeFakeExecSpawner()
-    let execAttempts = 0
+    const { spawner: coldSessionSpawner } = makeFakeAttachedSpawner()
+    let attachAttempts = 0
     const backend = new LinuxWorkerBackend({
-      runId: 'run-exec-fallback',
+      runId: 'run-attach-fallback',
       dockerRunner: docker.runner,
-      sessionSpawner: name => coldSessionSpawner(name, []),
-      execSpawner: () => {
-        execAttempts += 1
-        throw new Error('simulated docker exec failure')
+      sessionSpawner: coldSessionSpawner,
+      verifyBridgeSpawner: () => {
+        attachAttempts += 1
+        throw new Error('simulated docker start --attach failure')
       },
     })
     t.after(() => backend.closeWarmPool())
 
-    const rpc = await createFakeVerifyRpcDir(t, { runId: 'run-exec-fallback', nonce: randomBytes(16).toString('hex'), token: randomBytes(16).toString('hex') })
+    const rpc = await createFakeVerifyRpcDir(t, { runId: 'run-attach-fallback', nonce: randomBytes(16).toString('hex'), token: randomBytes(16).toString('hex') })
     const session = await backend.openSession('asgn-fb', AbortSignal.timeout(5_000), { rpcMountDir: rpc.dir })
-    assert.equal(execAttempts, 1)
-    assert.equal(backend.containerStats().coldSessions, 1, 'failed exec must fall back to cold session')
+    assert.equal(attachAttempts, 1)
+    assert.equal(backend.containerStats().coldSessions, 1, 'failed attach must fall back to a cold session')
+    const verifyRoot = extractMountHostDir(docker.creates[0]!.args, `${VERIFY_ROOT_CONTAINER_DIR}/rpc,readonly`)!
+    const verifyIpc = extractMountHostDir(docker.creates[0]!.args, '/kovo-ipc')!
     assert.equal(docker.removals.includes(docker.creates[0]!.name), true, 'broken warm verify container is evicted')
+    assert.equal(existsSync(verifyRoot), false, 'evicted verify root host dir is removed')
+    assert.equal(existsSync(verifyIpc), false, 'evicted verify /kovo-ipc host dir is removed')
+    const coldArgs = docker.creates[1]!.args
+    assert.ok(coldArgs.some(a => a.includes('target=/kovo-rpc,readonly')), 'cold fallback mounts the per-call /kovo-rpc')
+    assert.ok(coldArgs.some(a => a.includes('target=/kovo-ipc')), 'cold fallback also mounts /kovo-ipc')
+    const res = await session.verifyScript!({ runtime: 'ts', nonce: randomBytes(16).toString('hex'), code: 'export {}' }, AbortSignal.timeout(5_000))
+    assert.equal(res.exitCode, 0)
     await session.close()
+    assert.equal(docker.calls.some(args => args.includes('exec')), false, 'zero docker exec calls')
+  })
+
+  test('a warm verify bridge crash fails its in-flight attempt, retires the container, and the next attempt gets a fresh one', async t => {
+    const { spawner, attachCalls, crash, kill } = makeFakeAttachedSpawner(msg => ({ delayMs: msg.nonce === 'f'.repeat(32) ? 60_000 : 1, result: { runtime: 'ts', exitCode: 0, result: { nonce: msg.nonce }, stdout: '', stderr: '', durationMs: 1, timedOut: false } }))
+    const docker = makeStubDocker(kill)
+    const backend = new LinuxWorkerBackend({ runId: 'run-crash', dockerRunner: docker.runner, verifyBridgeSpawner: spawner })
+    t.after(() => backend.closeWarmPool())
+    const rpc1 = await createFakeVerifyRpcDir(t, { runId: 'run-crash', nonce: randomBytes(16).toString('hex'), token: 'tok-crash-1' })
+    const s1 = await backend.openSession('asgn-crash-1', AbortSignal.timeout(5_000), { rpcMountDir: rpc1.dir })
+    const first = attachCalls[0]!
+    const pending = s1.verifyScript!({ runtime: 'ts', nonce: 'f'.repeat(32), code: 'export {}' }, AbortSignal.timeout(5_000))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    crash(first)
+    await assert.rejects(pending, /exited unexpectedly/)
+    await s1.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(docker.removals.includes(first), true, 'crashed verify container is removed')
+
+    const rpc2 = await createFakeVerifyRpcDir(t, { runId: 'run-crash', nonce: randomBytes(16).toString('hex'), token: 'tok-crash-2' })
+    const s2 = await backend.openSession('asgn-crash-2', AbortSignal.timeout(5_000), { rpcMountDir: rpc2.dir })
+    assert.equal(attachCalls.length, 2, 'a fresh verify container is attached after the crash')
+    assert.notEqual(attachCalls[1], first)
+    const ok = await s2.verifyScript!({ runtime: 'ts', nonce: randomBytes(16).toString('hex'), code: 'export {}' }, AbortSignal.timeout(5_000))
+    assert.equal(ok.exitCode, 0)
+    await s2.close()
+    assert.equal(docker.calls.some(args => args.includes('exec')), false, 'zero docker exec calls')
+  })
+
+  test('concurrent kovo_verify attempts multiplex over one attached bridge with replies correlated by msg.id', async t => {
+    // Later attempts finish first, so replies arrive strictly out of request order.
+    const delays = new Map<string, number>()
+    const { spawner, attachCalls, ndjsonMsgs, kill } = makeFakeAttachedSpawner(msg => ({
+      delayMs: delays.get(String(msg.nonce)) ?? 1,
+      result: { runtime: 'ts', exitCode: 0, result: { nonce: msg.nonce, socket: msg.rpcSocket }, stdout: '', stderr: '', durationMs: 1, timedOut: false },
+    }))
+    const docker = makeStubDocker(kill)
+    const backend = new LinuxWorkerBackend({ runId: 'run-mux', dockerRunner: docker.runner, verifyBridgeSpawner: spawner, maxConcurrentVerifyContainers: 8 })
+    t.after(() => backend.closeWarmPool())
+    const attempts = await Promise.all([0, 1, 2, 3].map(async i => {
+      const nonce = randomBytes(16).toString('hex')
+      delays.set(nonce, 80 - i * 20)
+      const rpc = await createFakeVerifyRpcDir(t, { runId: 'run-mux', nonce, token: `tok-mux-${i}` })
+      return { nonce, session: await backend.openSession(`asgn-mux-${i}`, AbortSignal.timeout(5_000), { rpcMountDir: rpc.dir }) }
+    }))
+    assert.equal(docker.creates.length, 1, 'all attempts share ONE per-run verify container')
+    assert.equal(attachCalls.length, 1, 'all attempts share ONE attached bridge stdio stream')
+    const results = await Promise.all(attempts.map(a => a.session.verifyScript!({ runtime: 'ts', nonce: a.nonce, code: 'export {}' }, AbortSignal.timeout(5_000))))
+    const sockets = new Set<string>()
+    results.forEach((res, i) => {
+      const body = res.result as Record<string, string>
+      assert.equal(body.nonce, attempts[i]!.nonce, 'each attempt receives exactly its own reply')
+      sockets.add(body.socket!)
+    })
+    assert.equal(sockets.size, 4, 'each attempt used its own disjoint bridged RPC socket')
+    const verifyIds = ndjsonMsgs.filter(m => m.op === 'verify').map(m => m.id)
+    assert.equal(new Set(verifyIds).size, 4, 'every multiplexed request carries a unique id')
+
+    // Non-verify ops are refused locally and never reach the shared bridge.
+    await assert.rejects(attempts[0]!.session.exec('id', [], AbortSignal.timeout(5_000)), /Only kovo_verify/)
+    assert.equal(ndjsonMsgs.some(m => m.op === 'exec'), false)
+    await Promise.all(attempts.map(a => a.session.close()))
+    assert.equal(ndjsonMsgs.some(m => m.op === 'shutdown'), false, 'an attempt shutdown never stops the shared bridge')
+    assert.equal(docker.removals.length, 0, 'the verify container stays warm after all attempts close')
+    assert.equal(backend.runVerifyPoolStats.verifyAttemptsReused, 3)
+    assert.equal(docker.calls.some(args => args.includes('exec')), false, 'zero docker exec calls')
   })
 
   test('worker/bridge.ts runVerifyScript isolates per-attempt RPC paths and wipes /tmp/kovo-attempt-<nonce> in finally (with env fallback)', async t => {

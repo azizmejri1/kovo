@@ -37,7 +37,6 @@ import {
 import {
   LinuxWorkerBackend,
   MAX_WARM_POOL_CAPACITY,
-  WARM_SCRATCH_RESET_COMMAND,
   WarmWorkerPool,
   warmPoolCapacity,
   type DockerRunner,
@@ -62,7 +61,10 @@ async function waitFor(check: () => boolean, label: string, timeoutMs = 2_000): 
   throw new Error(`timed out waiting for ${label}`)
 }
 
-/** Recording docker CLI stub: create/inspect/stop/rm/exec are enough for the warm-pool paths. */
+/**
+ * Recording docker CLI stub: create/inspect/stop/rm are enough for the warm-pool paths. `exec` fails
+ * like `docker-socket-proxy` with `EXEC: "0"` (HTTP 403): warm recycling must never depend on it.
+ */
 function dockerStub() {
   const calls: string[][] = []
   const states = new Map<string, string>()
@@ -89,7 +91,7 @@ function dockerStub() {
       states.delete(name)
       return ''
     }
-    if (verb === 'exec') return ''
+    if (verb === 'exec') throw new Error('Error response from daemon: 403 Forbidden (EXEC=0)')
     return ''
   }
   return { runner, calls, states, created }
@@ -278,14 +280,11 @@ test('warm capacity is bounded up to 12 to match dynamic worker concurrency', ()
   assert.equal(pool.stats.capacity, 12, 'setCapacity enforces the hard ceiling of 12')
 })
 
-test('warm scratch reset wipes regular files, single-dot hidden files, and double-dot files in /tmp', t => {
-  assert.match(WARM_SCRATCH_RESET_COMMAND, /\/tmp\/\*/)
-  assert.match(WARM_SCRATCH_RESET_COMMAND, /\/tmp\/\.\[!\.\]\*/)
-  assert.match(WARM_SCRATCH_RESET_COMMAND, /\/tmp\/\.\.\?\*/)
-  assert.doesNotMatch(WARM_SCRATCH_RESET_COMMAND, /\/repos|\/kovo-rpc|\/kovo-ipc/)
-
+test('in-band bridge scratch reset (shutdown{resetScratch}) wipes regular, single-dot and double-dot entries', t => {
+  const bridge = join(import.meta.dirname, '..', 'worker', 'bridge.ts')
   const dir = mkdtempSync(join(tmpdir(), 'kovo-warm-reset-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const decoy = mkdtempSync(join(tmpdir(), 'kovo-warm-reset-decoy-'))
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); rmSync(decoy, { recursive: true, force: true }) })
   writeFileSync(join(dir, 'scratch.txt'), 'a')
   writeFileSync(join(dir, '.hidden'), 'b')
   writeFileSync(join(dir, '..double'), 'c')
@@ -293,19 +292,43 @@ test('warm scratch reset wipes regular files, single-dot hidden files, and doubl
   writeFileSync(join(dir, '.nested-dir', 'inside.txt'), 'd')
   mkdirSync(join(dir, '..double-dir'))
   writeFileSync(join(dir, '..double-dir', 'inside.txt'), 'e')
+  writeFileSync(join(decoy, 'keep.txt'), 'outside the scratch root')
 
-  const cmd = WARM_SCRATCH_RESET_COMMAND.replaceAll('/tmp', dir)
-  const firstRun = spawnSync('sh', ['-c', cmd], { encoding: 'utf8' })
+  const reset = () => spawnSync(process.execPath, [bridge, '--session'], {
+    input: JSON.stringify({ id: 'reset-1', op: 'shutdown', resetScratch: true }) + '\n',
+    env: { PATH: process.env.PATH, KOVO_SCRATCH_RESET_ROOT: dir },
+    encoding: 'utf8',
+    timeout: 20_000,
+  })
+  const firstRun = reset()
   assert.equal(firstRun.status, 0)
+  assert.deepEqual(JSON.parse(firstRun.stdout.trim()), { id: 'reset-1', ok: true }, 'reset is acknowledged in-band')
   assert.deepEqual(readdirSync(dir), [], 'all regular, .dot, and ..dot entries are removed')
+  assert.deepEqual(readdirSync(decoy), ['keep.txt'], 'nothing outside the scratch root is touched')
 
   // Idempotent when the scratch directory is already empty.
-  const secondRun = spawnSync('sh', ['-c', cmd], { encoding: 'utf8' })
+  const secondRun = reset()
   assert.equal(secondRun.status, 0)
+  assert.deepEqual(JSON.parse(secondRun.stdout.trim()), { id: 'reset-1', ok: true })
+
+  // A bridge run directly on a host (not from /opt/kovo-worker, no override) never wipes the host /tmp.
+  const marker = join(decoy, 'host-tmp-marker.txt')
+  writeFileSync(marker, 'host')
+  const hostRun = spawnSync(process.execPath, [bridge, '--session'], {
+    input: JSON.stringify({ id: 'reset-host', op: 'shutdown', resetScratch: true }) + '\n',
+    env: { PATH: process.env.PATH, TMPDIR: decoy },
+    encoding: 'utf8',
+    timeout: 20_000,
+  })
+  assert.equal(hostRun.status, 0)
+  assert.deepEqual(JSON.parse(hostRun.stdout.trim()), { id: 'reset-host', ok: true })
+  assert.equal(existsSync(marker), true, 'host scratch outside the bridge sandbox survives')
 })
 
-function fakeSessionSpawner(onStop?: Map<string, () => void>) {
+/** Fake attached `bridge.ts --session`: answers `shutdown{resetScratch}` in-band, then exits. */
+function fakeSessionSpawner(onStop?: Map<string, () => void>, resetReply: { ok: boolean } = { ok: true }) {
   const started: string[] = []
+  const shutdowns: Array<{ name: string; msg: Record<string, unknown> }> = []
   const spawner = (name: string): ChildProcess => {
     started.push(name)
     const emitter = new EventEmitter() as EventEmitter & {
@@ -325,9 +348,23 @@ function fakeSessionSpawner(onStop?: Map<string, () => void>) {
     }
     emitter.kill = () => { finish(); return true }
     onStop?.set(name, finish)
+    let buf = ''
+    emitter.stdin.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8')
+      for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (!line || closed) continue
+        const msg = JSON.parse(line) as Record<string, unknown>
+        if (msg.op !== 'shutdown') continue
+        shutdowns.push({ name, msg })
+        emitter.stdout.write(JSON.stringify(resetReply.ok ? { id: msg.id, ok: true } : { id: msg.id, ok: false, error: 'scratch reset failed' }) + '\n')
+        setImmediate(finish)
+      }
+    })
     return emitter as unknown as ChildProcess
   }
-  return { spawner, started }
+  return { spawner, started, shutdowns }
 }
 
 test('white-box reposDir reuses warm containers, resets /tmp, bypasses on rpcMountDir, and cleans up staged mounts', async t => {
@@ -354,7 +391,7 @@ test('white-box reposDir reuses warm containers, resets /tmp, bypasses on rpcMou
     }
     return out
   }
-  const { spawner, started } = fakeSessionSpawner(stopHooks)
+  const { spawner, started, shutdowns } = fakeSessionSpawner(stopHooks)
 
   const backend = new LinuxWorkerBackend({
     workspace: { id: 'tenant-whitebox', directory: root },
@@ -382,9 +419,11 @@ test('white-box reposDir reuses warm containers, resets /tmp, bypasses on rpcMou
   assert.equal(backend.containerStats().created, 1)
   await s1.close()
   assert.equal(backend.warmPoolStats?.idle, 1, 'clean white-box container returns to idle pool')
+  assert.equal(shutdowns.filter(entry => entry.msg.resetScratch === true).length, 1, 'closing a pooled session resets /tmp in-band over the attached stdio')
+  assert.equal(docker.calls.some(args => args.includes('exec')), false, 'zero docker exec calls (EXEC=0 proxy)')
   assert.ok(
-    docker.calls.some(args => args[0] === 'container' && args[1] === 'exec' && args.includes(WARM_SCRATCH_RESET_COMMAND)),
-    'closing pooled session runs hardened /tmp reset command',
+    docker.calls.some(args => args[0] === 'container' && args[1] === 'stop'),
+    'the container is stopped (tmpfs discarded) before it is parked',
   )
 
   // Second white-box assignment: reuses the exact same warm container without re-staging or re-creating.
@@ -418,6 +457,38 @@ test('white-box reposDir reuses warm containers, resets /tmp, bypasses on rpcMou
   // Teardown cleans up the active staged /repos mount as well.
   await backend.closeWarmPool()
   assert.equal(existsSync(stagedDir2!), false, 'staged /repos dir cleaned up on closeWarmPool()')
+  assert.equal(docker.calls.some(args => args.includes('exec')), false, 'zero docker exec calls end to end')
+})
+
+test('a failed in-band scratch reset discards the warm container instead of parking it', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-warm-reset-fail-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const stopHooks = new Map<string, () => void>()
+  const docker = dockerStub()
+  const runner: DockerRunner = async (args, signal, input) => {
+    const out = await docker.runner(args, signal, input)
+    if (args[0] === 'container' && args[1] === 'stop') stopHooks.get(args[args.length - 1]!)?.()
+    return out
+  }
+  const { spawner, shutdowns } = fakeSessionSpawner(stopHooks, { ok: false })
+  const backend = new LinuxWorkerBackend({ workspace: { id: 'tenant-reset-fail', directory: root }, cell: 'reset-fail-cell', dockerRunner: runner, sessionSpawner: spawner })
+  t.after(() => backend.closeWarmPool())
+  backend.setWarmPoolPolicy('run-rf:gen1')
+  await waitFor(() => backend.warmPoolStats?.idle === 1, 'warm pool ready')
+  const warmName = docker.created[0]!
+  const ipcMount = docker.calls.find(args => args[1] === 'create')!.find(arg => arg.includes('target=/kovo-ipc'))
+  const ipcHostDir = /^type=bind,source=([^,]+),target=\/kovo-ipc$/.exec(ipcMount ?? '')?.[1]
+  assert.ok(ipcHostDir && existsSync(ipcHostDir), 'warm session container mounts a host /kovo-ipc dir')
+
+  const session = await backend.openSession('asgn-rf-1', new AbortController().signal, { warmPoolPolicy: 'run-rf:gen1', runId: 'run-rf' })
+  await session.close()
+  assert.equal(shutdowns.filter(entry => entry.msg.resetScratch === true).length, 1, 'one in-band reset request')
+  assert.ok(
+    docker.calls.some(args => args[0] === 'container' && args[1] === 'rm' && args.includes(warmName)),
+    'a container whose in-band reset failed is removed, never reused',
+  )
+  assert.equal(existsSync(ipcHostDir!), false, 'the removed container\'s host /kovo-ipc dir is deleted')
+  assert.equal(docker.calls.some(args => args.includes('exec')), false, 'zero docker exec calls')
 })
 
 // ============================================================================
