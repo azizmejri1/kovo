@@ -264,17 +264,29 @@ Constants used below:
    (`~/.cache/kovo-release-vm/ubuntu-24.04-docker-ready-<bakeHash>.qcow2`), so
    the VM reaches a running Docker daemon in **~12s** with no `apt-get` at
    boot. It streams the OpenRouter key over SSH stdin, pulls both released
-   images, starts the `kovo` server container with `/var/run/docker.sock`
-   mounted so it spawns `ghcr.io/kovo-sh/kovo-worker:<ver>` siblings, seeds the
+   images, and boots the **exact README topology**: it relaxes Ubuntu 24.04's
+   `kernel.apparmor_restrict_unprivileged_userns` gate (as `docs/DOCKER.md` and
+   CI do), fetches the released `docker-compose.yml` + `docker/chromium-seccomp.json`
+   at the release tag (`--source-repo`, default `kovo-sh/kovo`), and runs
+   `docker compose up` for `docker-proxy` (`EXEC: "0"`, internal-only bridge) +
+   `kovo` (no `docker.sock`, `DOCKER_HOST=tcp://docker-proxy:2375`, `cap_drop: ALL`,
+   Chromium seccomp profile, tini init). A tiny override pins only the `kovo`
+   image and `KOVO_WORKER_IMAGE` to the release under test. It then proves EXEC
+   is denied through `docker-proxy`, runs the hardened worker-image handshake
+   **through** `docker-proxy`, scans `/settings` plus every referenced client JS
+   bundle for internal provider strings, drives a real `chromiumSandbox: true`
+   "Sign in with browser" capture inside the `kovo` container, seeds the
    `OpenRouter DeepSeek V4.1 Flash` profile (`deepseek/deepseek-v4.1-flash-1017`,
-   `responses`), runs one bounded live scan, then checks the authenticated SSR
-   run page `GET /runs/<runId>` with the bootstrap session cookie jar.
+   `responses`), runs one bounded live scan, audits `kovo.sqlite` +
+   `agent-sessions/*.sqlite` **on disk** inside the VM, then checks the
+   authenticated SSR run page `GET /runs/<runId>` with the bootstrap session
+   cookie jar.
 
    **Docker-ready base image (still 100% clean-room):**
    - `<bakeHash>` is a short SHA256 over the SHA256-verified upstream Ubuntu
      image + the bake cloud-init spec + a bake schema version, so it re-bakes
      automatically when either changes. It is baked **once** in a keyless
-     build VM that installs only `docker.io`, `curl`, `jq`, then scrubs
+     build VM that installs only `docker.io`, `docker-compose-v2`, `curl`, `jq`, then scrubs
      `authorized_keys`, SSH host keys, `/var/lib/cloud/instances`, and
      `/etc/machine-id` before a clean poweroff: zero API keys, zero SSH keys,
      zero Docker images/containers, zero `/data`.
@@ -285,7 +297,8 @@ Constants used below:
      base and installs Docker from scratch via cloud-init (slow legacy path).
      `--dry-run` / `--check-prereqs` never bake, boot, or read keys.
 
-3. The VM smoke scorecard must show all of:
+3. The VM smoke scorecard must show all of (a shallow `status == "complete"`
+   plus `probes >= 1` is **not** a pass):
    - `healthHttp == 200` (`GET /health`), `uiUnauthHttp == 401` (fail-closed
      unauthenticated `GET /`), and `uiHttp == 200` (bootstrap-session `GET /`);
    - `runUiHttp == 200` — the authenticated run page `GET /runs/<runId>` for
@@ -294,12 +307,38 @@ Constants used below:
    - `modelProfileSeeded == true` (live provider connection check passed);
    - `status == "complete"` (Kovo's terminal completed run state) with zero
      crashes (`errors.*` all zero, server container still `running`);
-   - `workerContainersStarted >= 1` (Docker worker container spawned cleanly);
-   - `costUsd` within `--budget-usd`.
+   - `costUsd` within `--budget-usd` (`costUsd <= budgetUsd`).
+
+   **Hard invariants** (each is a separate `[PASS]`/`[FAIL]` row under
+   `Hard invariants:`; a missing field fails closed):
+   - `composeTopologyOk == true` — `kovo` runs from the released
+     `docker-compose.yml` with no `docker.sock`, `DOCKER_HOST` pointing at
+     `docker-proxy`, `cap_drop: ALL`, `no-new-privileges`, the Chromium seccomp
+     profile, and `init`; `docker-proxy` has `EXEC=0` and a read-only socket;
+   - `dockerProxyExecBlocked == true` — a live `docker exec` from `kovo`
+     through `docker-proxy` is denied (403);
+   - `(workerCount >= 1 or workerContainersStarted >= 1)` **and**
+     `workerImageHandshakeOk == true` — the locked-down UID 10001
+     `kovo-worker:<ver>` handshake (`--network none`, `--read-only`,
+     `cap-drop ALL`) succeeds **through `docker-proxy` (`EXEC: "0"`)**; a clean
+     target may legitimately start zero replay-verification containers;
+   - `browserSandboxOk == true` — real "Sign in with browser" in the `kovo`
+     container: `chrome-headless-shell` launches with `chromiumSandbox: true`
+     (no `--no-sandbox`, renderers in nested PID namespaces), captures the
+     HttpOnly session cookie, and exits with 0 leftover Chromium and 0 zombies;
+   - `zeroInternalProviderStrings == true` — authenticated `/settings` HTML and
+     every client JS bundle it references contain no internal benchmark
+     provider names or endpoints (only labels are reported, never bodies);
+   - `turnsUsed == 0` **or** `durableTranscriptTurns > 0` — if any turns ran
+     (`SUM(assignments.turns_used)` in `kovo.sqlite`), the durable transcripts
+     in `agent-sessions/<session_id>.sqlite` must exist on disk with `entries`
+     rows (`transcriptsMissing` counts assignments without one);
+   - `phase0Completed == true` (`runs.phase0_completed_at != null`) **or**
+     `endpointsCount >= 1` for the black-box scan.
 
    The script prints `SMOKE: PASS` and exits `0` only when every assertion
-   holds. On `SMOKE: FAIL`, report the failing fields and `failedStep` (if
-   present); do not dig into raw VM logs in the main thread.
+   holds. On `SMOKE: FAIL`, report the failing `Hard invariants:` rows and
+   `failedStep` (if present); do not dig into raw VM logs in the main thread.
 
 ## Stage 5 — Guaranteed Teardown & Release Smoke Scorecard
 
@@ -322,6 +361,9 @@ Constants used below:
                    ghcr.io/kovo-sh/kovo-worker:<ver> @ <digest>
    VM smoke:       PASS | FAIL — /health 200, UI 200, run view 200, workers started <n>,
                    scan status <status>, probes <n>, findings <n>, cost $<x>, errors 0
+   Invariants:     compose+docker-proxy EXEC=0 <ok>, workerImageHandshakeOk <bool>,
+                   browserSandboxOk <bool>, zeroInternalProviderStrings <bool>,
+                   turnsUsed <n> / durableTranscriptTurns <n>, phase0Completed <bool> / endpoints <n>
    Teardown:       VM destroyed, workdir + key file removed
    ```
 

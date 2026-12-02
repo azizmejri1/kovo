@@ -58,6 +58,18 @@ While a multi-stream batch is in flight:
 5. **Know which harness you are running.** `scripts/benchmark-realistic.ts` scores the **product** (`Execution`); `benchmarks/realistic-bench/benchmark-realistic.ts` (or `scripts/bench-slice.sh` / `scripts/benchmark-realistic-matrix.ts`) scores the **deterministic capability** harness. A 0/56 from the first is the known v5.0 product gap, not a regression.
 6. **Record & replay LLM cassettes before re-running live LLMs (0-LLM inner loop).** Record live diagnostic canaries with `KOVO_LLM_CASSETTE_RECORD=<path>.jsonl` (and `--keep-data-dirs`). For any compiler, verifier, redactor, capability-chaining, or orchestration fix, **first replay the recorded cassette locally against a live loopback app in ~3s at `$0` LLM** (`KOVO_LLM_CASSETTE_PLAYBACK=<path>.jsonl`) to prove the fix end-to-end before spending another 10–15m on a live LLM run. Promote only **meaningful, trimmed samples** (kept small and fast under `tests/sim/cassettes/`, enforced at `<= 8` cassettes / `<= 100 KB` each inside `tests/sim/v9-cassette-replay.test.ts` / `scripts/sim-gate.sh`). **Live LLM runs are strictly for testing new exploration/prompt/triage behavior or milestone certification, never for iterating on deterministic engine/verifier bugs.**
 
+## Live Public + UI Dogfood Gate (Zero Toy-Fixture Flips)
+
+Never flip an engine, planner, or pipeline stage ON by default (default flag/env/profile change, dual-path deletion that makes it the only path, or a new default stage) until it passes BOTH layers on the merged tree. Toy fixtures, harness-only scores, and single-origin happy paths are not acceptance.
+
+1. **Layer 1 — hermetic Hostile Multi-Origin Black-Box + Playwright Workflow UI Durable Transcript E2E**, all of:
+   - `turnsUsed > 0 => durableTranscriptTurns > 0` (transcripts in `agent-sessions/<session_id>.sqlite`), and zero `"no durable transcript was recorded"` in the UI or run events;
+   - `phase0CompletedAt != null` on black-box scans;
+   - multi-origin coverage (every in-scope origin reached, not just the seed origin);
+   - tarpit host quarantine (a slow or hostile origin is quarantined and does not stall the run).
+2. **Layer 2 — real `docker-compose` + `docker-proxy` (`EXEC: "0"`) Web-RPC smoke:** the README compose topology (no `docker.sock` on `kovo`, worker containers spawned only through `docker-proxy`) drives the flipped path end to end over Web-RPC.
+3. **The PR proves it.** The flip PR (or its merge range) links both results from the merged tree. A flip that cannot show them stays default-OFF behind its flag. The same invariants gate releases through Layer 4 (`scripts/release-smoke-vm.sh`: `durableTranscriptTurns`, `phase0Completed`, `browserSandboxOk`, `zeroInternalProviderStrings`, `workerImageHandshakeOk` via `docker-proxy`).
+
 ## Independent kernel review lane (R3-05)
 
 1. **`ACTION MERGE NOW` does NOT apply to confirmation-kernel branches.** Any branch touching a file in the confirmation-kernel set (`scripts/kernel-manifest.json` / `CONFIRMATION_KERNEL_FILE_RE`) must clear the independent kernel review lane (`scripts/check-kernel-review.ts`, enforced by `scripts/merge-stream.sh` before fast-forwarding `main`) rather than merging immediately on pulse. Kernel feature streams queue behind an open security batch on the same oracle family.
