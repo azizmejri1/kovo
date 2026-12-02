@@ -13,6 +13,7 @@ import { BudgetExceededError, classifyProviderFailure, ProviderFailureError, pro
 import type { Run, Store } from '../store.ts'
 import { CASSETTE_PLAYBACK_ENV, CASSETTE_RECORD_ENV, createCassettePlayer, createCassetteRecorder } from './cassette.ts'
 import type { ContextMessage } from './context-fork.ts'
+import { attachAssistantOutput } from './live-transcript-writer.ts'
 import type { InvestigatorAction, Option7TurnDriver, Option7TurnRequest } from './option7-coordinator.ts'
 import { ProviderCircuitBreakerRouter, type ProviderCircuitFailureKind } from './provider-circuit-breaker.ts'
 
@@ -163,17 +164,24 @@ export function toV9PiMessages(
   return { systemPrompt, piMessages }
 }
 
-function extractActionsFromContent(content: ReadonlyArray<{ type: string; name?: string; id?: string; arguments?: unknown; text?: string }>): InvestigatorAction[] {
-  const actions: InvestigatorAction[] = [], textParts: string[] = []
+type AssistantContentPart = { type: string; name?: string; id?: string; arguments?: unknown; text?: string; thinking?: string; redacted?: boolean }
+
+/** Map assistant content to investigator actions, carrying thinking + interleaved prose via `attachAssistantOutput`. */
+export function extractActionsFromContent(content: ReadonlyArray<AssistantContentPart>): InvestigatorAction[] {
+  const actions: InvestigatorAction[] = [], textParts: string[] = [], thinkingParts: string[] = []
   for (const part of content) {
     if (part.type === 'toolCall' && typeof part.name === 'string') {
       const args = (part.arguments && typeof part.arguments === 'object' && !Array.isArray(part.arguments)) ? part.arguments as Record<string, unknown> : {}
       actions.push({ ...args, tool: part.name, callId: part.id } as InvestigatorAction)
     } else if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       textParts.push(part.text.trim())
+    } else if (part.type === 'thinking' && part.redacted !== true && typeof part.thinking === 'string' && part.thinking.trim()) {
+      thinkingParts.push(part.thinking.trim())
     }
   }
-  return actions.length > 0 ? actions : [{ tool: 'complete', summary: textParts.join('\n').slice(0, 32_000) || 'investigator settled' }]
+  const text = textParts.join('\n').slice(0, 32_000)
+  const out = actions.length > 0 ? actions : [{ tool: 'complete', summary: text || 'investigator settled' } as InvestigatorAction]
+  return attachAssistantOutput(out, { ...(thinkingParts.length > 0 ? { thinking: thinkingParts.join('\n').slice(0, 32_000) } : {}), ...(text ? { text } : {}) })
 }
 
 function toCircuitFailureKind(typed: ProviderFailureError | null): ProviderCircuitFailureKind {
@@ -261,7 +269,7 @@ async function runCandidateAttempt(
         profileFailureRecorded, elapsedMs,
       }
     }
-    return { ok: true, terminated: false, actions: extractActionsFromContent(result.content as ReadonlyArray<{ type: string; name?: string; id?: string; arguments?: unknown; text?: string }>), elapsedMs }
+    return { ok: true, terminated: false, actions: extractActionsFromContent(result.content as ReadonlyArray<AssistantContentPart>), elapsedMs }
   } catch (err) {
     const elapsedMs = Date.now() - attemptStartMs
     if (err instanceof BudgetExceededError) { deps.metrics.terminationReason = 'budget_exhausted'; return { ok: false, terminated: true, elapsedMs } }

@@ -1,0 +1,227 @@
+/**
+ * V9 durable transcripts — the Option 7 per-turn record contract plus the writer that persists each
+ * investigator turn into the worker's `<directory>/agent-sessions/<sessionId>.sqlite`, the same durable
+ * session DB that `readWorkerSession()` (`src/server/worker-session-reader.ts`) renders in the Workflow UI.
+ *
+ * Writes go through pi-durable's own `SqliteStorage` (the storage v8 agent sessions use), so the schema
+ * (`entries.id / commit_seq / record`, `record.model[]`) is identical by construction — no hand-rolled SQL.
+ * One turn = one entry whose `model` holds the assistant message (`thinking` / `text` / `toolCall`
+ * blocks) followed by one `toolResult` per executed action, so read order never depends on seq ties.
+ *
+ * Every string is redacted (named secrets + credential header/key heuristics) and bounded before it reaches
+ * disk. Writes are best-effort and serialized: a failure is reported once and never disrupts the scan loop.
+ */
+import { writeFileSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import type { Message } from '@earendil-works/pi-ai'
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
+import type { ConversationId, EntryId } from '@earendil-works/pi-durable'
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
+import { compileSecretMatcher, redactJsonValue, redactWithMatcher, type NamedSecret, type SecretMatcher } from '../redact.ts'
+
+/** One executed tool action inside a completed investigator turn. */
+export interface Option7TurnEntry {
+  callId: string
+  tool: string
+  arguments: Record<string, unknown>
+  result: string
+  isError?: boolean
+}
+
+/** Live per-turn record emitted through `Option7EngineDeps.onTurn` (durable transcripts, UI streaming). */
+export interface Option7TurnRecord {
+  assetId: string
+  branchId: string
+  turn: number
+  turnsExecuted: number
+  thinking?: string
+  text?: string
+  entries: Option7TurnEntry[]
+}
+
+/** Assistant reasoning/prose returned alongside a turn's actions (host-private; never model-visible). */
+export interface Option7AssistantOutput { readonly thinking?: string; readonly text?: string }
+
+const ASSISTANT_OUTPUTS = new WeakMap<readonly object[], Option7AssistantOutput>()
+
+/** Attach assistant thinking/prose to a turn driver's action list without changing the `InvestigatorAction[]` contract. */
+export function attachAssistantOutput<T extends readonly object[]>(actions: T, out: Option7AssistantOutput): T {
+  if (out.thinking?.trim() || out.text?.trim()) ASSISTANT_OUTPUTS.set(actions, out)
+  return actions
+}
+
+export const assistantOutputOf = (actions: readonly object[]): Option7AssistantOutput | undefined => ASSISTANT_OUTPUTS.get(actions)
+
+/** Build a turn entry; structured `{"ok":false,...}` tool summaries are flagged as errors. */
+export function toTurnEntry(callId: string, tool: string, args: Record<string, unknown>, result: string): Option7TurnEntry {
+  let isError = false
+  if (result.startsWith('{')) { try { isError = (JSON.parse(result) as { ok?: unknown }).ok === false } catch { /* non-JSON summary */ } }
+  return { callId, tool, arguments: args, result, ...(isError ? { isError: true } : {}) }
+}
+
+/**
+ * Per-engine turn emitter: skips empty turns, merges assistant output, and isolates observer failures
+ * (the first one is reported through `onObserverError`; later ones are dropped, never rethrown).
+ */
+export function createTurnEmitter(
+  observer: () => ((record: Option7TurnRecord) => void) | undefined,
+  onObserverError: (note: string) => void,
+): (base: Omit<Option7TurnRecord, 'thinking' | 'text'>, assistant: Option7AssistantOutput | undefined) => void {
+  let failed = false
+  return (base, assistant) => {
+    const onTurn = observer()
+    if (!onTurn || (base.entries.length === 0 && !assistant)) return
+    try {
+      onTurn({ ...base, ...(assistant?.thinking?.trim() ? { thinking: assistant.thinking } : {}), ...(assistant?.text?.trim() ? { text: assistant.text } : {}) })
+    } catch (err) {
+      if (failed) return
+      failed = true
+      onObserverError(`onTurn observer error on ${base.branchId} turn ${base.turn}: ${(err instanceof Error ? err.message : String(err)).slice(0, 140)}`)
+    }
+  }
+}
+
+/** Per-string ceiling so a single huge response body or reasoning dump cannot bloat the session DB. */
+export const MAX_TRANSCRIPT_STRING_CHARS = 16_000
+const MAX_ARG_DEPTH = 8
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,160}$/
+
+export interface V9DurableTranscriptWriterOptions {
+  /** Kovo data directory (`Store.directory`); the DB lives under `<directory>/agent-sessions/`. */
+  readonly directory: string
+  /** Worker assignment `sessionId` (the reader resolves `<sessionId>.sqlite`). */
+  readonly sessionId: string
+  /** Named run secrets (persona tokens, vaulted keys) scrubbed from every persisted string. */
+  readonly secrets?: readonly NamedSecret[]
+  /** Called at most once with a concise diagnostic when opening or writing the transcript fails. */
+  readonly onError?: (message: string) => void
+  readonly now?: () => number
+}
+
+export interface V9DurableTranscriptWriter {
+  readonly sessionPath: string
+  /** Queue one completed investigator turn (assistant message + one toolResult per executed action). */
+  recordTurn(record: Option7TurnRecord): void
+  /** Resolves once every queued turn is committed (never rejects). */
+  flush(): Promise<void>
+  /** Number of turns committed so far. */
+  turnsWritten(): number
+  /** Flush and close the durable storage (idempotent; never rejects). */
+  close(): Promise<void>
+}
+
+function capString(value: string): string {
+  return value.length > MAX_TRANSCRIPT_STRING_CHARS
+    ? `${value.slice(0, MAX_TRANSCRIPT_STRING_CHARS)}…[truncated ${value.length - MAX_TRANSCRIPT_STRING_CHARS} chars]`
+    : value
+}
+
+function capJson(value: unknown, depth: number): unknown {
+  if (typeof value === 'string') return capString(value)
+  if (value === null || typeof value !== 'object') return value
+  if (depth >= MAX_ARG_DEPTH) return '[nested value elided]'
+  if (Array.isArray(value)) return value.map(item => capJson(item, depth + 1))
+  const out = Object.create(null) as Record<string, unknown>
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = capJson(v, depth + 1)
+  return out
+}
+
+const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 240)
+
+/** Open (or create) the durable v9 transcript for one worker session. Never throws; degrades to a no-op writer. */
+export function createV9DurableTranscriptWriter(options: V9DurableTranscriptWriterOptions): V9DurableTranscriptWriter {
+  const sessionsDir = join(options.directory, 'agent-sessions')
+  const sessionPath = join(sessionsDir, `${options.sessionId}.sqlite`)
+  const now = options.now ?? Date.now
+  const secrets = options.secrets ?? []
+  const matcher: SecretMatcher | undefined = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
+  let disabled = false
+  let closed = false
+  let written = 0
+  const fail = (message: string): void => {
+    if (disabled) return
+    disabled = true
+    try {
+      if (options.onError) options.onError(message)
+      else console.warn(`[kovo] v9 transcript: ${message}`)
+    } catch { /* diagnostics must never throw into the scan loop */ }
+  }
+
+  type Opened = { storage: Awaited<ReturnType<typeof openNodeSqliteStorage>>; conversationId: ConversationId }
+  const open = async (): Promise<Opened> => {
+    if (!SAFE_SESSION_ID_RE.test(options.sessionId)) throw new Error('unsafe transcript session id')
+    mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
+    try { writeFileSync(sessionPath, '', { flag: 'wx', mode: 0o600 }) } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err
+    }
+    const storage = await openNodeSqliteStorage(sessionPath)
+    try {
+      const conversationId = await storage.mintId<ConversationId>()
+      await storage.commit([[{ type: 'conversation', value: { id: conversationId } }]], () => undefined, BACKGROUND_CONTEXT)
+      return { storage, conversationId }
+    } catch (err) {
+      await storage.close(BACKGROUND_CONTEXT).catch(() => undefined)
+      throw err
+    }
+  }
+  const opened: Promise<Opened | null> = open().catch(err => { fail(`could not open durable transcript: ${errorMessage(err)}`); return null })
+  let queue: Promise<unknown> = opened
+
+  const clean = (value: string): string => capString(redactWithMatcher(value, matcher))
+  const cleanArgs = (args: Record<string, unknown>): Record<string, unknown> => {
+    const capped = capJson(redactJsonValue(args, secrets), 0)
+    return capped && typeof capped === 'object' && !Array.isArray(capped) ? capped as Record<string, unknown> : {}
+  }
+
+  const buildMessages = (record: Option7TurnRecord): Array<Record<string, unknown>> | null => {
+    const timestamp = now()
+    const content: Array<Record<string, unknown>> = []
+    const thinking = record.thinking?.trim()
+    const text = record.text?.trim()
+    if (thinking) content.push({ type: 'thinking', thinking: clean(thinking) })
+    if (text) content.push({ type: 'text', text: clean(text) })
+    for (const entry of record.entries) content.push({ type: 'toolCall', id: entry.callId, name: entry.tool, arguments: cleanArgs(entry.arguments) })
+    if (content.length === 0) return null
+    return [
+      { role: 'assistant', content, timestamp },
+      ...record.entries.map(entry => ({
+        role: 'toolResult', toolCallId: entry.callId, toolName: entry.tool, isError: Boolean(entry.isError),
+        content: [{ type: 'text', text: clean(entry.result) }], timestamp,
+      })),
+    ]
+  }
+
+  const recordTurn = (record: Option7TurnRecord): void => {
+    if (disabled || closed) return
+    let model: Array<Record<string, unknown>> | null
+    try { model = buildMessages(record) } catch (err) { fail(`could not encode turn ${record.turnsExecuted}: ${errorMessage(err)}`); return }
+    if (!model) return
+    const data = { assetId: record.assetId, branchId: record.branchId, turn: record.turn, turnsExecuted: record.turnsExecuted }
+    queue = queue.then(async () => {
+      const handle = await opened
+      if (!handle || disabled) return
+      const id = await handle.storage.mintId<EntryId>()
+      await handle.storage.commit([[{
+        type: 'entry', value: { id, conversationId: handle.conversationId, kind: 'v9.option7.turn', model: model as unknown as Message[], data },
+      }]], () => undefined, BACKGROUND_CONTEXT)
+      written += 1
+    }).catch(err => fail(`could not persist turn ${record.turnsExecuted}: ${errorMessage(err)}`))
+  }
+
+  const flush = (): Promise<void> => queue.then(() => undefined, () => undefined)
+  let closing: Promise<void> | null = null
+  return {
+    sessionPath,
+    recordTurn,
+    flush,
+    turnsWritten: () => written,
+    close: () => {
+      closed = true
+      closing ??= flush().then(async () => {
+        const handle = await opened
+        await handle?.storage.close(BACKGROUND_CONTEXT)
+      }).catch(() => undefined)
+      return closing
+    },
+  }
+}

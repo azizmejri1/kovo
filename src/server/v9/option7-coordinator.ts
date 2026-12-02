@@ -12,6 +12,7 @@ import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from 
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
 import { ContextForkManager, hashContextPrefix, type ContextMessage } from './context-fork.ts'
+import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
@@ -28,12 +29,10 @@ export interface EngineHttpRequest {
   readonly headers: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
   readonly body?: string; readonly principalId?: string; readonly capabilityId?: string
 }
-
 export interface EngineHttpResponse {
   readonly status: number; readonly exchangeId: string; readonly headers?: Readonly<Record<string, string>>
   readonly bodyText?: string; readonly stateMutated?: boolean; readonly crossTenantData?: boolean; readonly durationMs?: number
 }
-
 export type Option7HttpTransport = (req: EngineHttpRequest) => Promise<EngineHttpResponse>
 export interface EngineRaceBurstRequest extends EngineHttpRequest { readonly count: number; readonly timeoutMs?: number }
 /** Scoped synchronized-burst seam (live: broker `executeRaceBurst`); returns one response per request actually sent. */
@@ -58,18 +57,15 @@ interface HttpSendArgs {
   readonly headers?: Readonly<Record<string, string>>; readonly query?: Readonly<Record<string, string>>
   readonly body?: string; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>; readonly capabilityId?: string
 }
-
 interface HmacSignArgs {
   readonly capabilityId: string; readonly message: string
   readonly algorithm?: 'sha256' | 'sha512'; readonly encoding?: 'hex' | 'base64'
 }
-
 interface RaceBurstArgs {
   readonly principalId: string; readonly url: string; readonly method?: string
   readonly headers?: Readonly<Record<string, string>>; readonly body?: string; readonly capabilityId?: string
   readonly count?: number; readonly duplicateKeyEntries?: ReadonlyArray<readonly [string, unknown]>
 }
-
 export interface Option7FactRecord {
   readonly kind: 'auth' | 'endpoint' | 'note' | 'policy_gap'; readonly origin: string; readonly summary: string; readonly data?: Record<string, unknown>
 }
@@ -98,7 +94,7 @@ export interface Option7EngineDeps {
   readonly draftCompiler?: (input: CausalChainCompileInput, options?: CausalAutoCompilerOptions) => CompiledReplayDraft
   readonly raceBurstCount?: number; readonly raceTimeoutMs?: number; readonly raceTransport?: Option7RaceTransport | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number
-  readonly onFact?: (fact: Option7FactRecord) => void
+  readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void
   /** Wave-2 arming: absolute deadline + start anchor (epoch ms, `now` clock), USD ceiling + spend probe (absent = unbounded), optional global turn cap. */
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
 }
@@ -194,6 +190,7 @@ class Option7Engine implements Option7ToolContext {
   private readonly mintedValues = new Set<string>(); private serviceOriginMap: Record<string, readonly string[]> = {}
   private authXRayState: AuthXRayState = { report: null, brief: '', error: undefined }
   private browserEndpointCount = 0; private exchangeSeq = 0; private capabilitySeq = 0; private callSeq = 0
+  private readonly emitTurn = createTurnEmitter(() => this.deps.onTurn, note => this.notes.push(note))
 
   constructor(deps: Option7EngineDeps) {
     this.deps = deps
@@ -441,7 +438,8 @@ class Option7Engine implements Option7ToolContext {
         ? await this.deps.turnDriver({ asset, branchId, turn, messages, toolNames: this.activeToolNames })
         : await this.modelTurn(systemOf(messages), messages)
       this.counts.turnsExecuted += 1
-      if (actions.length === 0) break
+      const assistant = assistantOutputOf(actions), entries: Option7TurnEntry[] = [], base = { assetId: asset.assetId, branchId, turn, turnsExecuted: this.counts.turnsExecuted, entries }
+      if (actions.length === 0) { this.emitTurn(base, assistant); break }
       for (const action of actions) {
         const callId = action.callId ?? `call_${++this.callSeq}`
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
@@ -453,8 +451,10 @@ class Option7Engine implements Option7ToolContext {
         const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
+        entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
         if (action.tool === 'complete') settled = true
       }
+      this.emitTurn(base, assistant)
       const queuedHints = this.pendingBranchHints.get(branchId)
       if (queuedHints && queuedHints.length > 0) {
         this.pendingBranchHints.delete(branchId)
