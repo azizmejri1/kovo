@@ -276,9 +276,10 @@ function createScenarioRun(world: SimWorld, origins: readonly OriginName[]): Run
   } as unknown as Parameters<Store['createRun']>[0])
   storage.command({ requestId: randomUUID(), runId: created.id, action: 'discover', consent: true })
   const wanted = new Set(origins.map(o => ORIGINS[o] as string))
-  const assetIds = storage.runDetail(created.id).run.candidates.filter(c => wanted.has(c.origin)).map(c => c.id)
+  // `storage.run()` is exactly `runDetail().run` without the evidence/facts/exchanges/endpoints/board pages.
+  const assetIds = storage.run(created.id).candidates.filter(c => wanted.has(c.origin)).map(c => c.id)
   storage.command({ requestId: randomUUID(), runId: created.id, action: 'scope', expectedScopeRevision: 0, assetIds, consent: true, approvedPersonaIds: world.personaIds })
-  return storage.runDetail(created.id).run
+  return storage.run(created.id)
 }
 
 // ---------------------------------------------------------------------------------------------
