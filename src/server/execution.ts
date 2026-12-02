@@ -2088,8 +2088,8 @@ export class Execution {
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
-      try { await syncLinkedReposAtScanStart(this.storage, run, { signal }) // REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery
-        const v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.maxDurationMs, profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s) }, run), run) : null
+      try { await syncLinkedReposAtScanStart(this.storage, run, { signal }) // REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery; prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
+        const v9In = useV9 ? await this.reconPlanner.prepareRunForV9(run, task) : run, v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.maxDurationMs, profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s) }, v9In), v9In) : null
         await (v9Run ?? this.reconPlanner.runThreatModel(run, profiles, task))
       } catch (error) {
         if (!this.currentCoordinator(run.id, task)) return

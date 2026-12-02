@@ -580,6 +580,41 @@ function deriveInvariants(
   return out.sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : 1))
 }
 
+const MISC_CATEGORY = 'domain_misc'
+
+function originSlug(origin: string): string {
+  let host = origin
+  try {
+    const url = new URL(origin)
+    host = url.port ? `${url.hostname}_${url.port}` : url.hostname
+  } catch { /* non-URL origin: slug the raw string */ }
+  return host.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'origin'
+}
+
+/**
+ * Stemless / unmatched routes (e.g. bare `GET /`) all land in `domain_misc`. When they span more
+ * than one distinct HTTP origin, give each origin its own `domain_misc_<hostSlug>` category
+ * (`asset_domain_misc_<hostSlug>`) so N approved black-box hosts stay N investigable assets instead
+ * of collapsing into one. Path stems are alphanumeric, so this never collides with a `domain_<stem>`
+ * category, and the single-underscore slug round-trips through `normalizeCategoryKey` for hypothesis
+ * `assetKey`s. A single origin (and non-HTTP `service:` routes) keep plain `domain_misc`.
+ * Deterministic: origins are sorted and slug collisions get a stable numeric suffix.
+ */
+function miscCategoryByOrigin(routes: readonly GridRoute[], categories: readonly string[]): Map<string, string> | null {
+  const origins = [...new Set(routes.filter((route, i) => categories[i] === MISC_CATEGORY && isHttpOrigin(route.origin)).map(route => route.origin))].sort()
+  if (origins.length <= 1) return null
+  const out = new Map<string, string>()
+  const used = new Set<string>()
+  for (const origin of origins) {
+    const stem = `${MISC_CATEGORY}_${originSlug(origin)}`
+    let category = stem
+    for (let n = 2; used.has(category); n += 1) category = `${stem}_${n}`
+    used.add(category)
+    out.set(origin, category)
+  }
+  return out
+}
+
 /**
  * Cluster the merged route table into Crown-Jewel Assets with typed falsifiable invariants.
  * Deterministic: category priority, stable route keys, lexicographic asset ids, score ranking.
@@ -604,20 +639,26 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
 
   const routesByCategory = new Map<string, GridRoute[]>()
   const routeCategoryByPath = new Map<string, string>()
-  for (const route of routes) {
+  const baseCategories = routes.map(route => {
     const norm = normalizePathTemplate(route.pathTemplate)
     const stems = stemTokens(route.pathTemplate)
     const base = categoryForStems(stems)
     const hypTargeted = hypothesisPathCategory.has(norm)
     const hypExplicitCat = hypothesisPathCategory.get(norm) ?? null
-    const category = hypTargeted
+    return hypTargeted
       ? (!base.matched && hypExplicitCat && HIGH_VALUE_CATEGORIES.has(hypExplicitCat) ? hypExplicitCat : base.category)
       : isConsolidatedMetadataRoute(route, stems, base)
         ? CONSOLIDATED_METADATA_CATEGORY
         : base.category
+  })
+  const miscByOrigin = miscCategoryByOrigin(routes, baseCategories)
+  routes.forEach((route, i) => {
+    const base = baseCategories[i]!
+    const category = base === MISC_CATEGORY ? (miscByOrigin?.get(route.origin) ?? base) : base
+    const norm = normalizePathTemplate(route.pathTemplate)
     routesByCategory.set(category, [...(routesByCategory.get(category) ?? []), route])
     if (!routeCategoryByPath.has(norm)) routeCategoryByPath.set(norm, category)
-  }
+  })
 
   const knownCategories = new Set(routesByCategory.keys())
   const hypothesesByCategory = new Map<string, CodeAuditHypothesis[]>()
