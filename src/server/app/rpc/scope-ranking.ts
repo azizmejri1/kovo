@@ -40,6 +40,49 @@ function extractHostnameServer(origin: string): string {
   }
 }
 
+/** Canonical `scheme://host[:port]` key so `https://a.example/`, `https://A.example` match. */
+function scopeOriginKey(raw: string): string | null {
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+    return url.origin.toLowerCase().replace(/\.(?=(?::\d+)?$)/, '')
+  } catch {
+    return null
+  }
+}
+
+/** Non-secret persona fields that name the hosts a bound test account starts on. */
+export interface ScopePersonaOrigins {
+  id: string
+  originAllowlist?: readonly string[] | null
+  loginConfig?: { loginUrl?: string | null; verifyOrigin?: string | null } | null
+}
+
+/**
+ * Origins a bound persona starts on (`loginConfig.loginUrl`, `loginConfig.verifyOrigin`,
+ * `originAllowlist`). Bound = listed in `approvedPersonaIds`, or every project persona when the
+ * run has not bound any yet (consent phase). Third-party hosts among them are filtered later by
+ * `computeServerScopeRanking`, which never pre-selects a third-party candidate for a persona.
+ */
+export function personaScopeOrigins(
+  personas: readonly ScopePersonaOrigins[] | null | undefined,
+  approvedPersonaIds: readonly string[] | null | undefined,
+): string[] {
+  const list = personas ?? []
+  const approved = new Set(approvedPersonaIds ?? [])
+  const bound = approved.size > 0 ? list.filter(p => approved.has(p.id)) : list
+  const out = new Map<string, string>()
+  for (const persona of bound) {
+    const raw = [persona.loginConfig?.loginUrl, persona.loginConfig?.verifyOrigin, ...(persona.originAllowlist ?? [])]
+    for (const value of raw) {
+      if (!value) continue
+      const key = scopeOriginKey(value)
+      if (key && !out.has(key)) out.set(key, new URL(value).origin)
+    }
+  }
+  return [...out.values()]
+}
+
 export interface ScopeRankingDeps {
   rankScopeAssets: typeof rankScopeAssets
   autoAdmitAnchorForOrigin: typeof autoAdmitAnchorForOrigin
@@ -70,6 +113,8 @@ export function computeServerScopeRanking(
   project: {
     seeds: readonly string[]
     defaultScope: readonly string[]
+    /** Bound persona starting origins (`personaScopeOrigins`); always pre-selected unless third-party. */
+    personaOrigins?: readonly string[]
   },
   includeSubdomainOrigins: readonly string[],
   deps: ScopeRankingDeps,
@@ -91,6 +136,10 @@ export function computeServerScopeRanking(
   }
   for (const seed of project.seeds) recordSeedAnchor(seed)
   for (const origin of includeSubdomainOrigins) recordSeedAnchor(origin)
+  // Explicitly approved Inventory hosts and bound persona hosts are operator-named anchors:
+  // they are never labeled as out-of-anchor same-apex siblings.
+  for (const origin of project.defaultScope) recordSeedAnchor(origin)
+  for (const origin of project.personaOrigins ?? []) recordSeedAnchor(origin)
   for (const c of run.candidates) {
     if (!c.thirdParty && !isBulkDnsImport(c) && !isDiscoveredSubdomainSource(c.source)) {
       recordSeedAnchor(c.origin)
@@ -105,6 +154,19 @@ export function computeServerScopeRanking(
     }
     return false
   }
+
+  // Pinned candidates are selected in BOTH the recommended and the high-signal set (ahead of the
+  // ranked fill): approved Inventory hosts as-is, bound persona hosts only when first-party.
+  const approvedKeys = new Set(project.defaultScope.map(scopeOriginKey).filter((k): k is string => k !== null))
+  const personaKeys = new Set((project.personaOrigins ?? []).map(scopeOriginKey).filter((k): k is string => k !== null))
+  const pinnedIds = run.candidates
+    .filter(c => {
+      const key = scopeOriginKey(c.origin)
+      if (!key) return false
+      return approvedKeys.has(key) || (!c.thirdParty && personaKeys.has(key))
+    })
+    .map(c => c.id)
+  const withPinned = (ids: readonly string[]): string[] => [...new Set([...pinnedIds, ...ids])]
 
   const computeFor = (
     effectiveRun: typeof run,
@@ -157,25 +219,26 @@ export function computeServerScopeRanking(
       list: typeof effectiveRun.candidates,
       limit: number,
     ): string[] => {
+      if (limit <= 0) return []
       if (list.length <= limit) return list.map(c => c.id)
       const chosen = new Set(deps.rankScopeAssets(list, seedOriginsForRank, { maxAssets: limit }).map(r => r.asset.id))
       return list.filter(c => chosen.has(c.id)).map(c => c.id)
     }
 
+    const pinnedSet = new Set(pinnedIds)
     if (projectDefaultScope.length > 0) {
-      const saved = new Set(projectDefaultScope)
-      const savedIds = effectiveRun.candidates.filter(a => saved.has(a.origin)).map(a => a.id)
+      const savedIds = withPinned([])
       if (autoAdmitAnchors.size === 0) return { ranked: rankedAll, selectedIds: savedIds }
       const savedSet = new Set(savedIds)
       const extraSubs = effectiveRun.candidates.filter(
         a => !savedSet.has(a.id) && !a.thirdParty && isDiscoveredSubdomainSource(a.source) && matchesAnchoredParent(a.origin),
       )
       const remaining = Math.max(0, cap - savedIds.length)
-      if (remaining === 0 || extraSubs.length === 0) return { ranked: rankedAll, selectedIds: savedIds }
-      return { ranked: rankedAll, selectedIds: [...savedIds, ...pickRanked(extraSubs, remaining)] }
+      return { ranked: rankedAll, selectedIds: withPinned(pickRanked(extraSubs, remaining)) }
     }
 
     const eligible = effectiveRun.candidates.filter(a => {
+      if (pinnedSet.has(a.id)) return false
       if (a.thirdParty) return false
       if (isBulkDnsImport(a)) return false
       if (isDiscoveredSubdomainSource(a.source)) {
@@ -184,7 +247,7 @@ export function computeServerScopeRanking(
       }
       return true
     })
-    return { ranked: rankedAll, selectedIds: pickRanked(eligible, cap) }
+    return { ranked: rankedAll, selectedIds: withPinned(pickRanked(eligible, cap - pinnedIds.length)) }
   }
 
   const recommended = computeFor(run, project.defaultScope, includeSubdomainOrigins)

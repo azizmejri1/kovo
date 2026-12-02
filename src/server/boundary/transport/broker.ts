@@ -1033,7 +1033,7 @@ function encodeJwtJson(obj: Record<string, unknown>): string {
 
 const danglingCnameProviders: Array<{ provider: string; cname: RegExp }> = [
   { provider: 'GitHub Pages', cname: /\.github\.io\.?$/i },
-  { provider: 'Vercel', cname: /\.(?:vercel-dns\.com|now\.sh)\.?$/i },
+  { provider: 'Vercel', cname: /\.(?:vercel-dns(?:-\d+)?\.com|now\.sh)\.?$/i },
   { provider: 'Netlify', cname: /\.netlify\.(?:app|com)\.?$/i },
   { provider: 'AWS S3', cname: /\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com\.?$/i },
   { provider: 'AWS CloudFront', cname: /\.cloudfront\.net\.?$/i },

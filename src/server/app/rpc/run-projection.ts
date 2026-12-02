@@ -14,7 +14,7 @@ import * as tables from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
 import type { ActionContext } from '../action-context.ts'
 import { serializeLabTarget } from './lab.ts'
-import { computeServerScopeRanking } from './scope-ranking.ts'
+import { computeServerScopeRanking, personaScopeOrigins } from './scope-ranking.ts'
 import type { ScopeRankingDeps } from './scope-ranking.ts'
 
 /** True when a `discovery.subdomains_started` event has no subsequent `discovery.subdomains_discovered`. */
@@ -146,12 +146,20 @@ export function buildBoundedRunProjection(
     events: eventsTotal,
   }
 
-  const scopeRanking = computeServerScopeRanking(detail.run, detail.project, includeSubdomainOrigins, deps)
+  // Bound persona starting hosts are operator-named scope: pre-select them (when first-party).
+  const scopePersonaOrigins = personaScopeOrigins(detail.personas, detail.run.approvedPersonaIds)
+  const scopeRanking = computeServerScopeRanking(
+    detail.run,
+    { ...detail.project, personaOrigins: scopePersonaOrigins },
+    includeSubdomainOrigins,
+    deps,
+  )
 
   return {
     ...detail,
     subdomainDiscoveryPending,
     includeSubdomainOrigins,
+    scopePersonaOrigins,
     rankedAssets: scopeRanking.rankedAssets,
     recommendedScopeAssetIds: scopeRanking.recommendedScopeAssetIds,
     highSignalScopeAssetIds: scopeRanking.highSignalScopeAssetIds,

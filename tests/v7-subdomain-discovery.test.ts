@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { Store } from '../src/server/store.ts'
 import {
   apexDomainOfHost,
   applyDiscoveredSubdomainsToRun,
   classifyThirdPartyCname,
+  CLERK_FRONTEND_API_VENDOR,
   discoverSubdomainsForOrigins,
   extractCtCandidates,
   extractDiscoverableApex,
@@ -121,6 +122,71 @@ test('classifyThirdPartyCname flags managed vendor SaaS CNAMEs while keeping fir
     assert.equal(res.matchedVendor, null)
     assert.equal(res.cnameTarget, cname)
   }
+})
+
+test('numbered Vercel per-project DNS apexes (*.vercel-dns-NNN.com) stay first-party; look-alike apexes do not', () => {
+  for (const cname of ['05a3dddf27bd1086.vercel-dns-016.com', 'cname.vercel-dns-017.com.', 'abc.vercel-dns.com']) {
+    const res = classifyThirdPartyCname([cname], 'api.dyad-like.example')
+    assert.equal(res.thirdParty, false, `expected Vercel ${cname} to stay first-party`)
+    assert.equal(res.matchedVendor, null)
+  }
+  for (const cname of ['x.vercel-dns-evil.com', 'x.myvercel-dns-016.com', 'x.vercel-dns-016.net']) {
+    assert.equal(classifyThirdPartyCname([cname], 'api.dyad-like.example').thirdParty, true, `${cname} is not Vercel`)
+  }
+
+  // The broker's dangling-CNAME provider table must recognize the same numbered Vercel apexes.
+  const brokerSrc = readFileSync(resolve(import.meta.dirname, '..', 'src/server/boundary/transport/broker.ts'), 'utf8')
+  const literal = /provider: 'Vercel', cname: \/(.+)\/i \}/.exec(brokerSrc)
+  assert.ok(literal, 'expected the Vercel dangling-CNAME signature in broker.ts')
+  const vercelRe = new RegExp(literal[1]!, 'i')
+  assert.equal(vercelRe.test('05a3dddf27bd1086.vercel-dns-016.com'), true)
+  assert.equal(vercelRe.test('cname.vercel-dns.com.'), true)
+  assert.equal(vercelRe.test('x.vercel-dns-evil.com'), false)
+})
+
+test('Clerk auth proxies classify third-party: *.clerk.services CNAMEs and Cloudflare-flattened clerk.<apex>', () => {
+  const services = classifyThirdPartyCname(['accounts.clerk.services'], 'accounts.dyad-like.example')
+  assert.equal(services.thirdParty, true)
+  assert.equal(services.matchedVendor, 'clerk.services')
+  assert.equal(classifyThirdPartyCname(['frontend-api.clerk.services.'], 'clerk.dyad-like.example').thirdParty, true)
+  assert.equal(classifyThirdPartyCname(['x.clerk.accounts.dev'], 'auth.dyad-like.example').thirdParty, true)
+
+  // Proxied FAPI host: resolver sees no CNAME, the `clerk.<registrable apex>` label is the signal.
+  for (const host of ['clerk.dyad-like.example', 'clerk.acme.co.uk']) {
+    const res = classifyThirdPartyCname([], host)
+    assert.equal(res.thirdParty, true, `${host} is a Clerk Frontend API proxy`)
+    assert.equal(res.matchedVendor, CLERK_FRONTEND_API_VENDOR)
+    assert.equal(res.externalCname, false)
+  }
+
+  // Conservative: generic auth labels and nested `clerk.` labels are never inferred third-party.
+  for (const host of ['login.dyad-like.example', 'accounts.dyad-like.example', 'clerk.api.dyad-like.example', 'myclerk.dyad-like.example']) {
+    assert.equal(classifyThirdPartyCname([], host).thirdParty, false, `${host} must stay first-party`)
+  }
+  assert.equal(classifyThirdPartyCname([]).thirdParty, false)
+})
+
+test('discoverSubdomainsForOrigins tags numbered-Vercel apps first-party and Clerk proxies third-party', async () => {
+  const stubFetch: typeof fetch = async () => new Response('[]', { status: 200 })
+  const dnsTable: Record<string, { cnames: string[]; addresses: string[] }> = {
+    'api.dyad-like.example': { cnames: ['05a3dddf27bd1086.vercel-dns-016.com'], addresses: ['216.198.79.1'] },
+    'hub.dyad-like.example': { cnames: ['9f1c2d3e4b5a6978.vercel-dns-017.com'], addresses: ['216.198.79.65'] },
+    'clerk.dyad-like.example': { cnames: [], addresses: ['104.18.1.1'] },
+    'accounts.dyad-like.example': { cnames: ['accounts.clerk.services'], addresses: ['104.18.2.2'] },
+  }
+  const stubDns: SubdomainDnsResolver = async host => dnsTable[host] ?? { cnames: [], addresses: [] }
+  const res = await discoverSubdomainsForOrigins(['https://dyad-like.example'], {
+    fetchImpl: stubFetch,
+    dnsResolver: stubDns,
+    retryDelayMs: 0,
+  })
+  const byHost = new Map(res.discovered.map(d => [d.hostname, d]))
+  assert.equal(byHost.get('api.dyad-like.example')?.thirdParty, false)
+  assert.equal(byHost.get('hub.dyad-like.example')?.thirdParty, false)
+  assert.equal(byHost.get('clerk.dyad-like.example')?.thirdParty, true)
+  assert.equal(byHost.get('clerk.dyad-like.example')?.thirdPartyVendor, CLERK_FRONTEND_API_VENDOR)
+  assert.equal(byHost.get('accounts.dyad-like.example')?.thirdParty, true)
+  assert.equal(byHost.get('accounts.dyad-like.example')?.thirdPartyVendor, 'clerk.services')
 })
 
 test('discoverSubdomainsForOrigins degrades gracefully on crt.sh 429/5xx and resolves live DNS with CNAME classification', async () => {

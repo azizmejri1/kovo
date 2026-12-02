@@ -196,6 +196,10 @@ export function defaultScopeAssetIds(
     includeSubdomainOrigins?: readonly string[]
     maxAutoSelect?: number
     serverRecommendedIds?: readonly string[]
+    /** Explicitly approved Inventory origins pinned even when `projectDefaultScope` is not passed (high-signal). */
+    approvedOrigins?: readonly string[]
+    /** Bound persona starting origins (server `scopePersonaOrigins`); pinned when first-party. */
+    personaOrigins?: readonly string[]
   },
 ): string[] {
   if (run.scopeRevision > 0) return [...run.approved]
@@ -248,6 +252,29 @@ export function defaultScopeAssetIds(
   }
   const isDiscoveredSubdomain = (source?: string): boolean =>
     source === 'subdomain_discovery' || source === 'phase0_ct_discovery' || source === 'phase0_subdomain_discovery'
+  // Mirrors server `computeServerScopeRanking` pinning: approved Inventory hosts as-is, bound
+  // persona hosts when first-party, always ahead of the ranked fill.
+  const originKey = (raw: string): string | null => {
+    try {
+      const url = new URL(raw)
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') return null
+      return url.origin.toLowerCase().replace(/\.(?=(?::\d+)?$)/, '')
+    } catch {
+      return null
+    }
+  }
+  const keysOf = (list: readonly string[] | undefined) =>
+    new Set((list ?? []).map(originKey).filter((k): k is string => k !== null))
+  const approvedKeys = keysOf([...projectDefaultScope, ...(options?.approvedOrigins ?? [])])
+  const personaKeys = keysOf(options?.personaOrigins)
+  const pinnedIds = run.candidates
+    .filter(c => {
+      const key = originKey(c.origin)
+      return key !== null && (approvedKeys.has(key) || (!c.thirdParty && personaKeys.has(key)))
+    })
+    .map(c => c.id)
+  const pinnedSet = new Set(pinnedIds)
+  const withPinned = (ids: readonly string[]): string[] => [...new Set([...pinnedIds, ...ids])]
   const isBulkDnsImport = (c: { source?: string; dnsSource?: unknown }): boolean =>
     Boolean(c.dnsSource) && !isDiscoveredSubdomain(c.source)
 
@@ -282,6 +309,7 @@ export function defaultScopeAssetIds(
     list: readonly { id: string; origin: string; source?: string; thirdParty?: boolean; dnsSource?: unknown }[],
     limit: number,
   ): string[] => {
+    if (limit <= 0) return []
     if (list.length <= limit) return list.map(c => c.id)
     if (typeof rankScopeAssets === 'function') {
       const chosen = new Set(rankScopeAssets(list, seedOriginsForRank, { maxAssets: limit }).map(r => r.asset.id))
@@ -303,20 +331,18 @@ export function defaultScopeAssetIds(
   }
 
   if (projectDefaultScope.length > 0) {
-    const saved = new Set(projectDefaultScope)
-    const savedIds = run.candidates.filter(a => saved.has(a.origin)).map(a => a.id)
+    const savedIds = withPinned([])
     if (autoAdmitAnchors.size === 0) return savedIds
     const savedSet = new Set(savedIds)
     const extraSubs = run.candidates.filter(
       a => !savedSet.has(a.id) && !a.thirdParty && isDiscoveredSubdomain(a.source) && matchesAnchoredParent(a.origin),
     )
-    const remaining = Math.max(0, cap - savedIds.length)
-    if (remaining === 0 || extraSubs.length === 0) return savedIds
-    return [...savedIds, ...pickRanked(extraSubs, remaining)]
+    return withPinned(pickRanked(extraSubs, Math.max(0, cap - savedIds.length)))
   }
 
   const hasExplicitParentConfig = options?.includeSubdomainOrigins !== undefined
   const eligible = run.candidates.filter(a => {
+    if (pinnedSet.has(a.id)) return false
     if (a.thirdParty) return false
     if (isBulkDnsImport(a)) return false
     if (isDiscoveredSubdomain(a.source)) {
@@ -326,7 +352,7 @@ export function defaultScopeAssetIds(
     return true
   })
 
-  return pickRanked(eligible, cap)
+  return withPinned(pickRanked(eligible, cap - pinnedIds.length))
 }
 
 /**
@@ -374,6 +400,7 @@ function useScopeModel() {
   const includeSubdomainOrigins = detail.includeSubdomainOrigins ?? []
   const serverRecommendedIds = detail.recommendedScopeAssetIds
   const rankedAssets = detail.rankedAssets
+  const scopePersonaOrigins = detail.scopePersonaOrigins
   return useMemo(() => {
     const discovery = r.phase === 'consent'
     const rankedById = new Map((rankedAssets ?? []).map(a => [a.id, a]))
@@ -393,9 +420,10 @@ function useScopeModel() {
       includeSubdomainOrigins,
       maxAutoSelect: MAX_AUTO_SELECT_HOSTS,
       serverRecommendedIds,
+      personaOrigins: scopePersonaOrigins,
     })
     return { discovery, hosts, defaults, includeSubdomainOrigins }
-  }, [r, p, includeSubdomainOrigins, serverRecommendedIds, rankedAssets])
+  }, [r, p, includeSubdomainOrigins, serverRecommendedIds, rankedAssets, scopePersonaOrigins])
 }
 
 function initialDraft(r: ReturnType<typeof useRun>['detail']['run'], defaults: string[], rpsMax: number): Draft {
@@ -530,6 +558,8 @@ function ScopeCard({
         includeSubdomainOrigins: includeSubdomainOrigins.length > 0 ? includeSubdomainOrigins : detail.project.seeds,
         maxAutoSelect: MAX_AUTO_SELECT_HOSTS,
         serverRecommendedIds: detail.highSignalScopeAssetIds,
+        approvedOrigins: detail.project.defaultScope,
+        personaOrigins: detail.scopePersonaOrigins,
       },
     )
     setDraft(d => ({ ...d, assetIds: ranked }))
