@@ -98,7 +98,7 @@ test('release-kovo SKILL.md covers preflight, confirmation, approval watch, imag
     'git log --oneline',
     'actions/workflows/verify.yml/runs?head_sha=',
     'conclusion == "success"',
-    'RELEASE-VER: a (',
+    'RELEASE: a (',
     'wait for explicit user confirmation',
     'gh workflow run release.yml',
     '-f version=<ver>',
@@ -143,8 +143,8 @@ test('release-kovo SKILL.md defaults Stage 1 to the latest already-green origin/
     'git rev-list --count "${GREEN_SHA}..${TIP_SHA}"',
     'actions/workflows/verify.yml/runs?head_sha=${TARGET_SHA}',
     'git log --oneline "${PREV_TAG}..${TARGET_SHA}"',
-    'RELEASE-REF: a (<GREEN_SHA> already green — recommended) | b (<TIP_SHA> wait for CI)',
-    'only when `GREEN_SHA != TIP_SHA`',
+    'RELEASE: a (v0.0.5-rc.1 on already-green <GREEN_SHA> (Recommended)) | b (v0.0.5 patch + move :latest on <GREEN_SHA>) | c (wait for tip <TIP_SHA> CI, then cut v0.0.5-rc.1)',
+    'When `GREEN_SHA != TIP_SHA`',
   ]) {
     assert.ok(stage1.includes(needle), `Stage 1 must mention: ${needle}`)
   }
@@ -158,10 +158,7 @@ test('release-kovo SKILL.md defaults Stage 1 to the latest already-green origin/
     assert.ok(idx > last, `Stage 1 step ${step} missing or out of order`)
     last = idx
   }
-  assert.ok(
-    stage1.indexOf('RELEASE-REF:') > stage1.indexOf('RELEASE-VER:'),
-    'RELEASE-REF belongs in the same tagged prompt as RELEASE-VER',
-  )
+  assert.doesNotMatch(stage1, /^\s*RELEASE-(VER|LATEST|REF):/m, 'Stage 1 must use one cohesive RELEASE: tag instead of split RELEASE-VER/LATEST/REF tags')
 })
 
 test('release-kovo SKILL.md documents the pinned-SHA + lazy hotfix release-branch policy', () => {
@@ -230,12 +227,12 @@ test('release-kovo SKILL.md documents the candidate-smoke pre-tag container gate
 test('release-kovo SKILL.md defaults Option a to an -rc.1 prerelease with a post-smoke promotion prompt', () => {
   const skill = readSkill()
   const stage1 = skill.slice(skill.indexOf('## Stage 1 —'), skill.indexOf('## Stage 2 —'))
-  const verLine = /^\s*RELEASE-VER: (.*)$/m.exec(stage1)?.[1] ?? ''
-  assert.match(verLine, /^a \(v\d+\.\d+\.\d+-rc\.1 prerelease — recommended\) \| b \(v\d+\.\d+\.\d+ patch\) \| c \(v\d+\.\d+\.\d+ minor\)$/)
+  const verLine = /^\s*RELEASE: (.*)$/m.exec(stage1)?.[1] ?? ''
+  assert.match(verLine, /^a \(v\d+\.\d+\.\d+-rc\.1 prerelease, promote to :latest after KVM smoke \(Recommended\)\) \| b \(v\d+\.\d+\.\d+ patch \+ move :latest\) \| c \(v\d+\.\d+\.\d+ patch, keep :latest\) \| d \(v\d+\.\d+\.\d+ minor \+ move :latest\)$/)
   assert.match(stage1, /`publish_latest=false`/)
   assert.ok(stage1.includes('https://will.dyad.sh/'), 'rc flow must run the Stage 4 clean-room smoke target')
   assert.ok(stage1.includes('`SMOKE: PASS`'))
-  assert.match(stage1, /use them only when the user explicitly selects them/)
+  assert.match(stage1, /never emit a separate `RELEASE-LATEST` or/)
   const promote = 'RELEASE-PROMOTE: yes (cut final v0.0.5 on same verified SHA with publish_latest=true) | no'
   assert.ok(stage1.includes(promote), 'Stage 1 must preview the promotion prompt')
   const stage5 = skill.slice(skill.indexOf('## Stage 5 —'))
