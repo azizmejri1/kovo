@@ -1,0 +1,540 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import test from 'node:test'
+
+const ROOT = resolve(import.meta.dirname, '..')
+const SCRIPT_PATH = join(ROOT, 'scripts', 'oss-dogfood-vm.sh')
+const TARGETS_DIR = join(ROOT, 'scripts', 'oss-dogfood', 'targets')
+const TARGETS = ['documenso', 'formbricks', 'twenty'] as const
+const PLUGIN_PATHS = TARGETS.map(t => join(TARGETS_DIR, `${t}.sh`))
+// Clearly fake sentinel shaped like an OpenRouter key: it must never surface anywhere.
+const SENTINEL_KEY = 'sk-or-v1-' + 'f'.repeat(8) + 'kovodogfoodsentinel' + '0'.repeat(20)
+
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /sk-or-v1-[A-Za-z0-9]{16,}/,
+  /sk-[A-Za-z0-9_-]{32,}/,
+  /ghp_[A-Za-z0-9]{20,}/,
+  /github_pat_[A-Za-z0-9_]{20,}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\b[0-9a-f]{48}\b/,
+]
+
+const scratch: string[] = []
+function tempDir(prefix = 'kovo-oss-dogfood-test-'): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  scratch.push(dir)
+  return dir
+}
+test.after(() => {
+  for (const dir of scratch) rmSync(dir, { recursive: true, force: true })
+})
+
+function hermeticEnv(home: string, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    HOME: home,
+    TMPDIR: home,
+    KOVO_RELEASE_VM_CACHE: join(home, 'vm-cache'),
+    ...extra,
+  }
+}
+
+function runScript(args: string[], extraEnv: Record<string, string> = {}, home = tempDir()) {
+  const res = spawnSync('bash', [SCRIPT_PATH, ...args], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: hermeticEnv(home, extraEnv),
+  })
+  return { ...res, home }
+}
+
+/** Sources the harness (main does not run) and evaluates `body` in a hermetic env. */
+function sourceAndRun(body: string, home = tempDir(), extraEnv: Record<string, string> = {}) {
+  return spawnSync('bash', ['-c', `set -euo pipefail; source "$1"; ${body}`, 'harness', SCRIPT_PATH], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: hermeticEnv(home, extraEnv),
+  })
+}
+
+function readScript(): string {
+  return readFileSync(SCRIPT_PATH, 'utf8')
+}
+
+function fnBody(source: string, name: string): string {
+  return new RegExp(`^${name}\\(\\) \\{([\\s\\S]*?)^\\}`, 'm').exec(source)?.[1] ?? ''
+}
+
+test('oss-dogfood-vm.sh and every target plugin are executable and pass bash -n', () => {
+  for (const path of [SCRIPT_PATH, ...PLUGIN_PATHS]) {
+    assert.ok((statSync(path).mode & 0o111) !== 0, `${path} must be chmod +x`)
+    const res = spawnSync('bash', ['-n', path], { encoding: 'utf8' })
+    assert.equal(res.status, 0, `${path}: ${res.stderr}`)
+  }
+  assert.match(readScript(), /^set -euo pipefail$/m)
+  assert.match(readScript(), /^umask 077$/m)
+})
+
+test('--list-targets lists formbricks, documenso, and twenty with their default refs', () => {
+  const res = runScript(['--list-targets'])
+  assert.equal(res.status, 0, res.stderr)
+  for (const t of TARGETS) assert.match(res.stdout, new RegExp(`^${t}\\s`, 'm'), `missing target ${t}`)
+  assert.match(res.stdout, /^formbricks\s.*\s4\.9\.7$/m)
+  assert.match(res.stdout, /^documenso\s.*\sv2\.22\.0$/m)
+  assert.match(res.stdout, /^twenty\s.*\stwenty\/v2\.66\.2$/m)
+  assert.equal(readdirSync(res.home).length, 0, '--list-targets must not create files')
+})
+
+for (const target of TARGETS) {
+  test(`--dry-run --target ${target} prints a redacted plan with every isolation invariant and has no side effects`, () => {
+    const res = runScript(['--dry-run', '--target', target])
+    assert.equal(res.status, 0, res.stderr)
+    const out = res.stdout
+    for (const needle of [
+      'OSS dogfood plan (redacted):', `target:           ${target}`, 'ghcr.io/kovo-sh/kovo:v0.0.6',
+      'ghcr.io/kovo-sh/kovo-worker:v0.0.6', 'deepseek/deepseek-v4.1-flash-1017', '$5.00 USD', '25 min',
+      '-enable-kvm -m 12288 -smp 8, overlay 40G', 'read-only (0444)', 'SHA256-verified',
+      'qemu-img create -f qcow2 -F qcow2 -b <0444 base>', 'ephemeral SSH public key ONLY',
+      'streamed over SSH stdin into a 0600 VM temp file', 'never on argv, never in cloud-init, never logged',
+      'git clone --depth 1', 'every .git removed from', 'blind white-box', 'user-a (Org A) + user-b (Org B)',
+      'VM-local 0600 files', 'VM-internal only; never forwarded to the host', 'EXEC: "0"', 'chromium-seccomp.json',
+      'trap cleanup EXIT INT TERM', 'teardown: vm=destroyed workdir=removed', 'created 0700 at run time',
+      'outside any git working tree', 'scorecard.json 0600', '--local-lab --origin http://oss-target:',
+      '--timeout-sec 1500', 'static_routes_count', 'wb_hypotheses_count', 'durable_transcript_turns',
+      'has_replay_spec', 'DRY RUN: no VM booted, no keys read, no out-dir created.',
+    ]) {
+      assert.ok(out.includes(needle), `dry-run plan must mention: ${needle}`)
+    }
+    assert.match(out, /out dir:\s+\S+\/\.config\/kovo\/oss-audit\/[a-z]+\/\d{8}T\d{6}Z /)
+    assert.match(out, /redacted/i)
+    // Side-effect free: no out-dir, no cache dir, no workdir, nothing written under HOME.
+    assert.deepEqual(readdirSync(res.home), [], 'dry-run must not create any file or directory')
+  })
+}
+
+test('--dry-run honours overrides (ref, images, budget, duration, model, VM sizing, out-dir)', () => {
+  const home = tempDir()
+  const outDir = join(home, 'audits', 'run-1')
+  const res = runScript([
+    '--dry-run', '--target', 'documenso', '--ref', 'v2.21.1', '--kovo-image', 'ghcr.io/example-org/kovo:v1.2.3',
+    '--worker-image', 'ghcr.io/example-org/kovo-worker:v1.2.3', '--budget-usd', '2.5', '--duration-min', '10',
+    '--budget-requests', '2000', '--model', 'example/model-1', '--ram-mb', '8192', '--cpus', '4', '--disk-gb', '30',
+    '--out-dir', outDir,
+  ], {}, home)
+  assert.equal(res.status, 0, res.stderr)
+  // The harness canonicalizes --out-dir (`realpath -m`) before its outside-git check, so a
+  // symlinked TMPDIR (run-fast-tests bridges via /tmp/kt-* symlinks) prints the resolved path.
+  const canonicalOutDir = join(realpathSync(home), 'audits', 'run-1')
+  for (const needle of [
+    '@ v2.21.1 (default ref: v2.22.0)', 'ghcr.io/example-org/kovo:v1.2.3', 'ghcr.io/example-org/kovo-worker:v1.2.3',
+    'raw.githubusercontent.com/kovo-sh/kovo/v1.2.3/', '$2.5 USD, 2000 requests, 10 min', 'OpenRouter example/model-1',
+    '-enable-kvm -m 8192 -smp 4, overlay 30G', `out dir:          ${canonicalOutDir} `, '--timeout-sec 600',
+  ]) {
+    assert.ok(res.stdout.includes(needle), `dry-run plan must mention: ${needle}`)
+  }
+  assert.equal(existsSync(outDir), false, 'dry-run must not create --out-dir')
+})
+
+test('--dry-run never reads or prints the OpenRouter key (explicit file, env var, or auto-discovery)', () => {
+  const home = tempDir()
+  const keyFile = join(home, 'openrouter.key')
+  writeFileSync(keyFile, SENTINEL_KEY + '\n', { mode: 0o600 })
+  const cases: Array<{ args: string[]; env: Record<string, string>; explicit: boolean }> = [
+    { args: ['--dry-run', '--target', 'twenty', '--key-file', keyFile], env: {}, explicit: true },
+    { args: ['--dry-run', '--target', 'formbricks'], env: { KOVO_OPENROUTER_KEY_FILE: keyFile }, explicit: true },
+    { args: ['--dry-run', '--target', 'documenso'], env: { KOVO_DATA_DIR: join(home, 'kovo-data') }, explicit: false },
+  ]
+  for (const { args, env, explicit } of cases) {
+    const res = runScript(args, env, home)
+    assert.equal(res.status, 0, res.stderr)
+    const all = res.stdout + res.stderr
+    assert.ok(!all.includes(SENTINEL_KEY), 'key value must never be printed')
+    for (const re of SECRET_PATTERNS) assert.doesNotMatch(all, re)
+    if (explicit) {
+      assert.ok(res.stdout.includes(`${keyFile} (value redacted; never read in dry-run)`))
+    }
+  }
+})
+
+test('invalid targets and bad flags exit non-zero cleanly without printing a plan', () => {
+  const home = tempDir()
+  for (const args of [
+    ['--dry-run'],
+    ['--dry-run', '--target', 'nope'],
+    ['--dry-run', '--target', 'Bad!'],
+    ['--dry-run', '--target', '../formbricks'],
+    ['--dry-run', '--target'],
+    ['--bogus'],
+    ['--dry-run', '--target', 'twenty', 'extra-positional'],
+    ['--dry-run', '--target', 'twenty', '--ref', '../../etc'],
+    ['--dry-run', '--target', 'twenty', '--ref', '-x'],
+    ['--dry-run', '--target', 'twenty', '--kovo-image', 'UPPER/Case:bad tag'],
+    ['--dry-run', '--target', 'twenty', '--worker-image', 'x;rm'],
+    ['--dry-run', '--target', 'twenty', '--budget-usd', '0'],
+    ['--dry-run', '--target', 'twenty', '--budget-usd', '100'],
+    ['--dry-run', '--target', 'twenty', '--budget-usd', 'lots'],
+    ['--dry-run', '--target', 'twenty', '--duration-min', '0'],
+    ['--dry-run', '--target', 'twenty', '--duration-min', '500'],
+    ['--dry-run', '--target', 'twenty', '--budget-requests', '0'],
+    ['--dry-run', '--target', 'twenty', '--model', 'no-slash'],
+    ['--dry-run', '--target', 'twenty', '--ram-mb', '1024'],
+    ['--dry-run', '--target', 'twenty', '--cpus', '64'],
+    ['--dry-run', '--target', 'twenty', '--disk-gb', '5'],
+    ['--dry-run', '--target', 'twenty', '--source-repo', 'a/../b'],
+    ['--dry-run', '--target', 'twenty', '--local-tarball', join(home, 'missing.tar')],
+  ]) {
+    const res = runScript(args, {}, home)
+    assert.ok(res.status === 2 || res.status === 1, `expected exit 1/2 for: ${args.join(' ')} (got ${res.status})`)
+    assert.equal(res.stdout.includes('OSS dogfood plan'), false, `must not print a plan for: ${args.join(' ')}`)
+  }
+})
+
+test('--out-dir must stay outside any git working tree (this repo or any other)', () => {
+  const inside = runScript(['--dry-run', '--target', 'formbricks', '--out-dir', join(ROOT, 'oss-audit-leak')])
+  assert.equal(inside.status, 2)
+  assert.match(inside.stderr, /inside this repository/)
+  assert.equal(existsSync(join(ROOT, 'oss-audit-leak')), false)
+
+  const other = tempDir()
+  assert.equal(spawnSync('git', ['init', '-q', other]).status, 0)
+  const res = runScript(['--dry-run', '--target', 'formbricks', '--out-dir', join(other, 'nested', 'audit')])
+  assert.equal(res.status, 2)
+  assert.match(res.stderr, /inside the git working tree/)
+})
+
+test('--check-prereqs reports every tool (exit 0 or 3)', () => {
+  const res = runScript(['--check-prereqs'])
+  assert.ok(res.status === 0 || res.status === 3, `unexpected exit ${res.status}: ${res.stderr}`)
+  for (const tool of ['/dev/kvm', 'qemu-system-x86_64', 'qemu-img', 'ssh', 'ssh-keygen', 'seed ISO builder']) {
+    assert.ok(res.stdout.includes(tool), `prereq output must mention ${tool}`)
+  }
+})
+
+test('reuses the release-smoke-vm.sh golden base (same cache dir, bake hash, 0444 verification) and boots a CoW overlay', () => {
+  const script = readScript()
+  assert.match(script, /^source "\$OSS_SCRIPT_DIR\/release-smoke-vm\.sh"$/m, 'must source the single authoritative KVM primitives')
+  // Same bake hash as release-smoke-vm.sh for the same upstream base => the same cached golden image.
+  const home = tempDir()
+  const sha = 'a'.repeat(64)
+  const mine = sourceAndRun(`docker_base_bake_hash ${sha}`, home)
+  const theirs = spawnSync('bash', ['-c', `set -euo pipefail; source "$1"; docker_base_bake_hash ${sha}`, 'h',
+    join(ROOT, 'scripts', 'release-smoke-vm.sh')], { encoding: 'utf8', env: hermeticEnv(home) })
+  assert.equal(mine.status, 0, mine.stderr)
+  assert.match(mine.stdout.trim(), /^[0-9a-f]{16}$/)
+  assert.equal(mine.stdout, theirs.stdout)
+  const cache = sourceAndRun('printf "%s" "$CACHE_DIR"', home, { KOVO_RELEASE_VM_CACHE: '' })
+  assert.equal(cache.stdout, join(home, '.cache', 'kovo-release-vm'))
+  const main = fnBody(script, 'main')
+  assert.match(main, /ensure_base_image\n\s+ensure_docker_base_image\n\s+BOOT_BASE_IMG="\$DOCKER_BASE_IMG"/)
+  const boot = fnBody(script, 'boot_vm')
+  assert.match(boot, /qemu-img create -q -f qcow2 -F qcow2 -b "\$BOOT_BASE_IMG" "\$WORKDIR\/overlay\.qcow2"/)
+  assert.match(boot, /-enable-kvm -cpu host -m "\$OSS_RAM_MB" -smp "\$OSS_CPUS"/)
+  assert.match(boot, /hostfwd=tcp:127\.0\.0\.1:\$\{SSH_PORT\}-:22/)
+  assert.equal((boot.match(/hostfwd=/g) ?? []).length, 1, 'only SSH is forwarded; the target is never exposed to the host')
+  assert.match(boot, /ssh-keygen -q -t ed25519 -N ''/)
+  assert.match(script, /^OSS_RAM_MB=12288$/m)
+  assert.match(script, /^OSS_CPUS=8$/m)
+  assert.match(script, /^OSS_DISK_GB=40$/m)
+})
+
+test('keeps the OpenRouter key out of cloud-init, argv, and logs', () => {
+  const script = readScript()
+  const seed = fnBody(script, 'build_seed_iso')
+  assert.ok(seed, 'build_seed_iso() must exist')
+  assert.match(seed, /user-data/)
+  assert.doesNotMatch(seed, /KEY_FILE|openrouter\.key|OPENROUTER|api[_-]?key|persona/i, 'cloud-init seed must be secret-free')
+  assert.match(script, /vm_ssh 'umask 077;[^']*cat > \/tmp\/oss-dogfood\/openrouter\.key[^']*' < "\$KEY_FILE"/)
+  assert.match(script, /docker exec -i [\s\S]*?< "\$KEY_PATH"/)
+  assert.match(script, /shred -u "\$KEY_PATH"/)
+  assert.doesNotMatch(script, /\$\(\s*cat\s+[^)]*KEY_FILE/)
+  assert.doesNotMatch(script, /cat\s+"?\$KEY_FILE"?\s*\|/)
+  assert.doesNotMatch(script, /(echo|printf)[^\n]*\$\{?KEY_FILE\}?"?\s*\|/)
+  // The driver's remote command line carries no key material.
+  const run = fnBody(script, 'run_vm_dogfood')
+  const remote = /remote_cmd="\$\(printf ([\s\S]*?)\)"\n/.exec(run)?.[1] ?? ''
+  assert.ok(remote, 'remote_cmd must exist')
+  assert.doesNotMatch(remote, /KEY|key/)
+})
+
+test('installs EXIT/INT/TERM cleanup traps before the out-dir, workdir, or QEMU exist', () => {
+  const script = readScript()
+  assert.match(script, /^\s*trap 'cleanup' EXIT$/m)
+  assert.match(script, /^\s*trap 'cleanup 130' INT$/m)
+  assert.match(script, /^\s*trap 'cleanup 143' TERM$/m)
+  const cleanup = fnBody(script, 'cleanup')
+  assert.match(cleanup, /kill -TERM "\$QEMU_PID"/)
+  assert.match(cleanup, /kill -KILL "\$QEMU_PID"/)
+  assert.match(cleanup, /rm -rf -- "\$WORKDIR"/)
+  assert.match(cleanup, /write_scorecard/)
+  const main = fnBody(script, 'main')
+  const traps = main.indexOf('install_traps')
+  assert.ok(traps > 0 && traps < main.indexOf('prepare_out_dir') && traps < main.indexOf('boot_vm'), 'traps must come first')
+  assert.ok(main.indexOf('discover_key_file') < traps, 'key discovery happens before any VM resource exists')
+})
+
+test('cleanup() kills QEMU, removes the workdir, and writes a 0600 secret-free scorecard with teardown confirmation', () => {
+  const home = tempDir()
+  const workdir = join(home, 'kovo-oss-dogfood.work')
+  mkdirSync(workdir, { mode: 0o700 })
+  writeFileSync(join(workdir, 'overlay.qcow2'), 'x')
+  writeFileSync(join(workdir, 'id_ed25519'), 'ephemeral', { mode: 0o600 })
+  const outDir = join(home, 'out')
+  mkdirSync(outDir, { mode: 0o700 })
+  const scorecard = JSON.stringify({ target: 'twenty', ref: 'twenty/v2.66.2', status: 'complete', confirmed_findings: [] })
+  // A stand-in "QEMU" started by the harness shell itself (as in the real run), so cleanup's
+  // SIGTERM + wait reaps it.
+  const res = sourceAndRun(
+    `sleep 300 & QEMU_PID=$!; printf 'FAKE_QEMU_PID=%s\\n' "$QEMU_PID" >&2; ` +
+    `WORKDIR=${JSON.stringify(workdir)}; OSS_OUT_DIR=${JSON.stringify(outDir)}; ` +
+    `OSS_TARGET=twenty; OSS_REF=twenty/v2.66.2; OSS_SCORECARD_JSON='${scorecard}'; cleanup 0`,
+    home,
+  )
+  assert.equal(res.status, 0, res.stderr)
+  const pid = Number(/FAKE_QEMU_PID=(\d+)/.exec(res.stderr)?.[1])
+  assert.ok(pid > 0)
+  assert.throws(() => process.kill(pid, 0), 'QEMU stand-in must be terminated')
+  assert.match(res.stderr, /teardown: stopping QEMU \(pid \d+\) with SIGTERM/)
+  assert.equal(existsSync(workdir), false, 'workdir must be removed')
+  assert.match(res.stderr, /teardown: vm=destroyed workdir=removed/)
+  const path = join(outDir, 'scorecard.json')
+  assert.equal(statSync(path).mode & 0o777, 0o600)
+  const card = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(card.teardown.summary, 'teardown: vm=destroyed workdir=removed')
+  assert.equal(card.target, 'twenty')
+  assert.equal(typeof card.elapsed_s, 'number')
+})
+
+test('cleanup() writes a harness_error scorecard when the run fails before the VM driver reports', () => {
+  const home = tempDir()
+  const outDir = join(home, 'out')
+  mkdirSync(outDir, { mode: 0o700 })
+  const res = sourceAndRun(`WORKDIR=""; OSS_OUT_DIR=${JSON.stringify(outDir)}; OSS_TARGET=formbricks; OSS_REF=4.9.7; OSS_STEP=boot-vm; cleanup 1`, home)
+  assert.equal(res.status, 1)
+  const card = JSON.parse(readFileSync(join(outDir, 'scorecard.json'), 'utf8'))
+  assert.equal(card.status, 'harness_error')
+  assert.match(card.errors.harness, /boot-vm/)
+  assert.equal(card.teardown.vm, 'destroyed')
+})
+
+test('the in-VM driver strips .git, scopes Kovo to the VM-local origin, and gates the durable-transcript invariant', () => {
+  for (const target of TARGETS) {
+    const home = tempDir()
+    const res = sourceAndRun(`OSS_TARGET=${target}; load_target_plugin; vm_driver_sh`, home)
+    assert.equal(res.status, 0, res.stderr)
+    const driver = res.stdout
+    const file = join(home, 'driver.sh')
+    writeFileSync(file, driver)
+    const syntax = spawnSync('bash', ['-n', file], { encoding: 'utf8' })
+    assert.equal(syntax.status, 0, `${target} driver: ${syntax.stderr}`)
+    for (const fn of ['start_target_in_vm', 'wait_for_target_health', 'seed_two_org_personas', 'oss_write_persona', 'sanitize_boot_log']) {
+      assert.match(driver, new RegExp(`^${fn} \\(\\)`, 'm'), `${target} driver must ship ${fn}()`)
+    }
+    assert.match(driver, /^declare -- TARGET_IMAGE=/m, 'plugin-private TARGET_* pins ship into the VM')
+    assert.match(driver, /git clone -q --depth 1 --branch "\$REF" "\$TARGET_REPO_URL" "\$REPO_DIR"/)
+    assert.match(driver, /find "\$REPO_DIR" -name \.git -prune -exec rm -rf \{\} \+/)
+    assert.match(driver, /\.git still present after strip/)
+    assert.match(driver, /scan --local-lab --origin "\$OSS_TARGET_ORIGIN" --repo "\$REPO_DIR"/)
+    assert.equal((driver.match(/--origin /g) ?? []).length, 1, 'exactly one scan origin')
+    assert.match(driver, /- \$\{REPO_DIR\}:\$\{REPO_DIR\}:ro/)
+    assert.match(driver, /docker network connect --alias "\$OSS_TARGET_HOST"/)
+    assert.match(driver, /turns_without_durable_transcript/)
+    assert.match(driver, /install -d -m 0700 -o 10001 -g 10001 "\$OSS_PERSONA_DIR"/)
+    assert.match(driver, /find "\$OSS_PERSONA_DIR" -maxdepth 1 -type f -name '\.\*' -delete/, 'seeding scratch is scrubbed before Kovo mounts personas')
+    assert.match(driver, /KOVO_OSS_SCORECARD=/)
+    for (const re of SECRET_PATTERNS) assert.doesNotMatch(driver, re)
+  }
+})
+
+test('driver emit() always produces a valid scorecard, even for 000/empty HTTP codes on the failure path', () => {
+  const home = tempDir()
+  const gen = sourceAndRun('OSS_TARGET=twenty; load_target_plugin; vm_driver_sh', home)
+  assert.equal(gen.status, 0, gen.stderr)
+  const addError = /^add_error\(\)[^\n]*/m.exec(gen.stdout)?.[0] ?? ''
+  const emit = /^emit\(\) \{[\s\S]*?^\}/m.exec(gen.stdout)?.[0] ?? ''
+  assert.ok(addError && emit, 'driver must define add_error() and emit()')
+  for (const [health, cli] of [['000', '-1'], ['', ''], ['200', '2']]) {
+    const res = spawnSync('bash', ['-c', [
+      'set -euo pipefail', addError, emit,
+      'TARGET_NAME=twenty; TARGET_TENANCY_MODEL=x; REF=r; KOVO_IMAGE=i; BUDGET_USD=5.00; commit_sha=""; run_id=""',
+      `cli_exit='${cli}'; target_health='${health}'; personas_ok=false; seed_meta='{}'; seed_ok=false`,
+      `scan='{}'; wb='{"counter_errors":["static_routes: no such table"]}'; errors='[]'`,
+      'add_error target_unhealthy; emit harness_error',
+    ].join('\n')], { encoding: 'utf8' })
+    assert.equal(res.status, 0, res.stderr)
+    const card = JSON.parse(res.stdout)
+    assert.equal(card.status, 'harness_error')
+    assert.equal(card.target_health_http, health === '200' ? 200 : 0)
+    assert.equal(card.cli_exit, cli === '' ? -1 : Number(cli))
+    assert.deepEqual(card.errors, ['target_unhealthy'])
+    assert.deepEqual(card.counter_errors, ['static_routes: no such table'])
+  }
+})
+
+for (const target of TARGETS) {
+  test(`target plugin ${target}: side-effect-free metadata contract + pinned, VM-local compose with email/password auth`, () => {
+    const plugin = join(TARGETS_DIR, `${target}.sh`)
+    const home = tempDir()
+    // Sourcing a plugin prints nothing and defines the full contract.
+    const meta = spawnSync('bash', ['-c', `set -euo pipefail; source "$1"; for v in TARGET_NAME TARGET_REPO_URL TARGET_STACK TARGET_SECURITY_URL TARGET_DEFAULT_REF TARGET_PORT TARGET_APP_SERVICE TARGET_TENANCY_MODEL TARGET_SEED_STRATEGY; do printf '%s=%s\\n' "$v" "\${!v}"; done; declare -F start_target_in_vm wait_for_target_health seed_two_org_personas >/dev/null && echo FUNCS_OK`, 'p', plugin], { encoding: 'utf8', env: hermeticEnv(home) })
+    assert.equal(meta.status, 0, meta.stderr)
+    assert.equal(meta.stderr, '')
+    const kv = Object.fromEntries(meta.stdout.trim().split('\n').filter(l => l.includes('=')).map(l => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+    assert.ok(meta.stdout.includes('FUNCS_OK'))
+    assert.equal(kv.TARGET_NAME, target)
+    assert.match(kv.TARGET_REPO_URL, /^https:\/\/github\.com\/[A-Za-z0-9-]+\/[A-Za-z0-9._-]+\.git$/)
+    assert.match(kv.TARGET_SECURITY_URL, /^https:\/\/github\.com\/.+\/security\/policy$/)
+    assert.match(kv.TARGET_DEFAULT_REF, /^(twenty\/)?v?\d+\.\d+\.\d+$/, 'default ref pins a stable release tag')
+    assert.match(kv.TARGET_PORT, /^\d+$/)
+    for (const v of ['TARGET_STACK', 'TARGET_APP_SERVICE', 'TARGET_TENANCY_MODEL', 'TARGET_SEED_STRATEGY']) assert.ok(kv[v])
+    assert.deepEqual(readdirSync(home), [], 'sourcing a plugin has no side effects')
+
+    // Render the compose stack with docker stubbed out: no Docker, no network, no VM.
+    const targetDir = join(home, 'target')
+    mkdirSync(targetDir, { mode: 0o700 })
+    const render = spawnSync('bash', ['-c', [
+      'set -euo pipefail', 'source "$1"',
+      'oss_say() { :; }', 'oss_compose() { :; }', 'oss_rand_hex() { od -An -N"${1:-16}" -tx1 /dev/urandom | tr -d " \\n"; }',
+      'export OSS_TARGET_DIR="$2" OSS_TARGET_HOST=oss-target OSS_TARGET_PORT="$TARGET_PORT"',
+      'export OSS_TARGET_ORIGIN="http://oss-target:$TARGET_PORT" REF="$TARGET_DEFAULT_REF"',
+      'start_target_in_vm',
+    ].join('\n'), 'p', plugin, targetDir], { encoding: 'utf8', env: hermeticEnv(home) })
+    assert.equal(render.status, 0, render.stderr)
+    const compose = readFileSync(join(targetDir, 'compose.yml'), 'utf8')
+    const envFile = join(targetDir, '.env')
+    assert.equal(statSync(envFile).mode & 0o777, 0o600, '.env holding generated secrets must be 0600')
+    assert.match(readFileSync(envFile, 'utf8'), /^OSS_PG_PASSWORD=[0-9a-f]{32}$/m)
+    // Secrets live only in the 0600 .env (compose references them); no secret literal in compose.yml.
+    assert.match(compose, /\$\{OSS_PG_PASSWORD\}/)
+    assert.doesNotMatch(compose.replace(/@sha256:[0-9a-f]{64}/g, '@sha256:<digest>'), /\b[0-9a-f]{32,}\b/)
+    // Every published port binds to the VM loopback only.
+    const ports = [...compose.matchAll(/^\s+- "([^"]+:\d+)"\s*$/gm)].map(m => m[1]).filter(p => /:\d+:\d+$/.test(p))
+    assert.ok(ports.length >= 1, 'app port must be published inside the VM')
+    for (const p of ports) assert.match(p, /^127\.0\.0\.1:\d+:\d+$/, `port ${p} must bind 127.0.0.1`)
+    assert.ok(ports.some(p => p === `127.0.0.1:${kv.TARGET_PORT}:3000`))
+    // Pinned images only: no :latest, every image has a tag or digest.
+    const images = [...compose.matchAll(/^\s+image:\s*(\S+)\s*$/gm)].map(m => m[1])
+    assert.ok(images.length >= 3)
+    for (const img of images) {
+      assert.doesNotMatch(img, /:latest$/)
+      assert.match(img, /(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$/, `image ${img} must be pinned`)
+    }
+    // Email/password auth only: no external OAuth credentials configured.
+    assert.doesNotMatch(compose, /GOOGLE_CLIENT|MICROSOFT_CLIENT|GITHUB_(ID|SECRET)|OIDC_|AUTH_GOOGLE|AUTH_GITHUB/)
+    assert.match(compose, new RegExp(`- "oss-target:127\\.0\\.0\\.1"`))
+    assert.match(compose, /http:\/\/oss-target:3000/)
+    assert.ok(compose.includes(`  ${kv.TARGET_APP_SERVICE}:\n`), 'TARGET_APP_SERVICE must be a compose service')
+  })
+}
+
+test('target plugins keep persona credentials off argv/logs and seed two separate orgs + a private object', () => {
+  for (const target of TARGETS) {
+    const src = readFileSync(join(TARGETS_DIR, `${target}.sh`), 'utf8')
+    assert.match(src, /user-a org-a/)
+    assert.match(src, /user-b org-b/)
+    assert.match(src, /private_seed_object/)
+    assert.match(src, /oss_write_persona "\$handle"/)
+    assert.match(src, /OSS_PERSONA_SECRET="\$[A-Za-z_]+" oss_write_persona/, 'persona secret must travel via env')
+    // No credential is echoed: oss_say lines never interpolate secrets.
+    for (const [, message] of src.matchAll(/oss_say "((?:[^"\\]|\\.)*)"/g)) {
+      assert.doesNotMatch(message, /\$(\{)?(pw|OSS_PW|cookie|OSS_ACCESS|OSS_AGNOSTIC|OSS_LOGIN|csrf|token|OSS_PERSONA_SECRET)\b/i, `${target}: ${message}`)
+    }
+    // curl never receives a password or bearer token on argv.
+    for (const line of src.split('\n').filter(l => /\bcurl\b/.test(l))) {
+      assert.doesNotMatch(line, /Authorization: Bearer \$|password=\$|-u\s/, `${target}: ${line.trim()}`)
+    }
+    for (const re of SECRET_PATTERNS) assert.doesNotMatch(src, re)
+  }
+})
+
+test('oss_write_persona writes a 0600 Kovo persona JSON from env and oss_cookie_header builds a Cookie header', () => {
+  const home = tempDir()
+  const personas = join(home, 'personas')
+  mkdirSync(personas, { mode: 0o700 })
+  const jar = join(home, 'jar.txt')
+  writeFileSync(jar, [
+    '# Netscape HTTP Cookie File', '',
+    '#HttpOnly_oss-target\tFALSE\t/\tFALSE\t0\tsessionId\tabc123',
+    'oss-target\tFALSE\t/\tFALSE\t0\tcsrfToken\tdef456', '',
+  ].join('\n'))
+  const res = sourceAndRun(
+    `chown() { :; }; export OSS_PERSONA_DIR=${JSON.stringify(personas)} OSS_TARGET_ORIGIN=http://oss-target:3000; ` +
+    `hdr="$(oss_cookie_header ${JSON.stringify(jar)})"; printf 'HDR=%s\\n' "$hdr"; ` +
+    `OSS_PERSONA_SECRET="$hdr" oss_write_persona user-a cookie org-a "user-a (org-a owner)" kovo-canary-user-a-1`,
+    home,
+  )
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /^HDR=sessionId=abc123; csrfToken=def456$/m)
+  assert.ok(!res.stderr.includes('abc123'), 'credential must not be logged')
+  const file = join(personas, 'user-a.json')
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  const persona = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual(persona, {
+    secret: 'sessionId=abc123; csrfToken=def456', authKind: 'cookie', tenantRef: 'org-a',
+    roleLabel: 'user-a (org-a owner)', privilege: 'owner', originAllowlist: ['http://oss-target:3000'],
+    canaryMarkers: ['kovo-canary-user-a-1'],
+  })
+  const empty = sourceAndRun(`chown() { :; }; export OSS_PERSONA_DIR=${JSON.stringify(personas)}; OSS_PERSONA_SECRET="" oss_write_persona user-b cookie org-b x`, home)
+  assert.notEqual(empty.status, 0, 'an empty credential must fail closed')
+})
+
+test('findings_js exports confirmed findings without query strings, cookies, or bodies', () => {
+  const home = tempDir()
+  const dataDir = join(home, 'data')
+  mkdirSync(dataDir)
+  const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
+  db.exec(`
+    CREATE TABLE endpoints (run_id TEXT, source TEXT, code_location TEXT);
+    CREATE TABLE chain_steps (run_id TEXT, category TEXT, skills TEXT, title TEXT, hypothesis TEXT);
+    CREATE TABLE facts (run_id TEXT, kind TEXT);
+    CREATE TABLE findings (id TEXT, run_id TEXT, finding TEXT, replay_spec_id TEXT);
+    CREATE TABLE replay_specs (id TEXT, spec TEXT, proof_kind TEXT);
+  `)
+  db.prepare('INSERT INTO endpoints VALUES (?, ?, ?)').run('run1', 'route_map', null)
+  db.prepare('INSERT INTO endpoints VALUES (?, ?, ?)').run('run1', 'crawl', 'src/app/api/x.ts:10')
+  db.prepare('INSERT INTO endpoints VALUES (?, ?, ?)').run('run1', 'crawl', null)
+  db.prepare('INSERT INTO chain_steps VALUES (?, ?, ?, ?, ?)').run('run1', 'whitebox_planner', '[]', 'White-box IDOR check', 'h')
+  db.prepare('INSERT INTO facts VALUES (?, ?)').run('run1', 'chain_hypothesis')
+  const spec = JSON.stringify({ steps: [{ request: { method: 'post', url: 'http://oss-target:3000/api/docs/42?token=SECRETQUERY', headers: { cookie: 'sessionId=SECRETCOOKIE' }, body: 'SECRETBODY' } }] })
+  db.prepare('INSERT INTO replay_specs VALUES (?, ?, ?)').run('rs1', spec, 'differential_cross_tenant')
+  db.prepare('INSERT INTO findings VALUES (?, ?, ?, ?)').run('f1', 'run1', JSON.stringify({ status: 'confirmed', severity: 'high', cwe: 'CWE-639', title: 'Cross-tenant document read', origin: 'http://oss-target:3000' }), 'rs1')
+  db.prepare('INSERT INTO findings VALUES (?, ?, ?, ?)').run('f2', 'run1', JSON.stringify({ status: 'candidate', severity: 'low', title: 'x' }), null)
+  db.close()
+  const js = sourceAndRun('findings_js', home)
+  assert.equal(js.status, 0, js.stderr)
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', js.stdout], {
+    encoding: 'utf8', env: { PATH: process.env.PATH ?? '', OSS_DATA_DIR: dataDir, OSS_RUN_ID: 'run1' },
+  })
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout.trim().split('\n').pop() ?? '{}')
+  assert.equal(out.static_routes_count, 2)
+  assert.equal(out.wb_hypotheses_count, 2)
+  assert.equal(out.findings_total, 2)
+  assert.deepEqual(out.confirmed_findings, [{
+    id: 'f1', severity: 'high', cwe: 'CWE-639', title: 'Cross-tenant document read',
+    endpoint: 'POST /api/docs/42', oracle: 'differential_cross_tenant', has_replay_spec: true,
+  }])
+  assert.doesNotMatch(res.stdout, /SECRETQUERY|SECRETCOOKIE|SECRETBODY/)
+})
+
+test('new dogfood files carry no secrets, private hostnames, or host-specific paths', () => {
+  for (const path of [SCRIPT_PATH, ...PLUGIN_PATHS]) {
+    const text = readFileSync(path, 'utf8')
+    for (const re of SECRET_PATTERNS) assert.doesNotMatch(text, re, `${path} matches ${re}`)
+    assert.doesNotMatch(text, /dyad|omarchy|\/home\/[a-z]|guardian-fixtures/i, `${path} must not embed private strings`)
+  }
+})
+
+test('prepare_out_dir creates the out dir and the oss-audit root as 0700', () => {
+  const home = tempDir()
+  const out = join(home, '.config', 'kovo', 'oss-audit', 'twenty', '20260101T000000Z')
+  const res = sourceAndRun(`OSS_OUT_DIR=${JSON.stringify(out)}; prepare_out_dir`, home)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(statSync(out).mode & 0o777, 0o700)
+  assert.equal(statSync(join(home, '.config', 'kovo', 'oss-audit')).mode & 0o777, 0o700)
+})
