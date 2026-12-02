@@ -8,7 +8,7 @@
  */
 import type { CrownJewelAsset, SecurityInvariant } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
-import { assertPersonaOriginScope, policyDenialOf, policyTargetOf, renderPolicyDenial, type V9PolicyTarget } from './broker-policy.ts'
+import { assertPersonaOriginScope, callerAuthorizationCredentialTag, policyDenialOf, policyTargetOf, renderPolicyDenial, type V9PolicyTarget } from './broker-policy.ts'
 import { isAuthInfraRoute, probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
 import type { BrokerSendFn, CapabilityProbeOptions, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalAutoCompileError, compileCausalReplayDraft } from './causal-autocompiler.ts'
@@ -477,14 +477,12 @@ async function executeHttpSend(
   const derived = collectDerivedCryptoBindings(ctx.grid, { path: effectiveSubPath, query: sub.query, headers: sub.headers, body: sub.body })
   const usedCapIds = [...new Set([...(capabilityId !== undefined ? [capabilityId] : []), ...sub.usedCapabilityIds, ...derived.capabilityIds])]
   const consumedCaps = usedCapIds.map(id => `cap:${id}`)
-  const credentialKey = capabilityId !== undefined
-    ? `cap:${capabilityId}`
-    : (sub.usedCapabilityIds.length > 0
-      ? `${principalId}+${sub.usedCapabilityIds.join(',')}`
-      : (derived.capabilityIds.length > 0 ? `${principalId}+hmac:${derived.capabilityIds.join(',')}` : principalId))
-  const negation = ctx.grid.negativeCache.checkNegativeCache(
-    { origin, method, pathTemplate, credentialKey }, ctx.grid.getStateEpoch(),
-  )
+  // C13-A: caller-set Authorization (anon sentinel / self-minted variant) is its own credential, never the no-header control's.
+  const principalCred = `${principalId}${callerAuthorizationCredentialTag(headers)}`
+  const credentialKey = capabilityId !== undefined ? `cap:${capabilityId}`
+    : sub.usedCapabilityIds.length > 0 ? `${principalCred}+${sub.usedCapabilityIds.join(',')}`
+    : derived.capabilityIds.length > 0 ? `${principalCred}+hmac:${derived.capabilityIds.join(',')}` : principalCred
+  const negation = ctx.grid.negativeCache.checkNegativeCache({ origin, method, pathTemplate, credentialKey }, ctx.grid.getStateEpoch())
   if (negation.hit) {
     ctx.counts.negativeCacheHits += 1
     const authHint = buildCap401AuthHint(ctx, origin, method, pathTemplate, principalId.toLowerCase(), capabilityId, negation.cachedStatus)

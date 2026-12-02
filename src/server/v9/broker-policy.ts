@@ -6,6 +6,7 @@
  * (3) runs a per-(branch, host, reason) repeat-denial loop breaker, and (4) scales the Wave 1 + Wave 2 global turn
  * ceiling with both wall-clock budget and multi-origin scope while not charging pure policy-rejection turns.
  */
+import { createHash } from 'node:crypto'
 import { FORBIDDEN_CALLER_HEADERS, SYNTHETIC_INVALID_BEARER_SENTINEL } from '../boundary/transport/request-admission.ts'
 
 export { SYNTHETIC_INVALID_BEARER_SENTINEL }
@@ -13,9 +14,27 @@ const SYNTHETIC_INVALID_PROBE_AUTH_RE = /^Bearer\s+kovo-invalid-probe\s*$/i
 /** C11-A: actionable anon-only recovery for a denied caller `Authorization` (the broker whitelist itself is unchanged). */
 export const SYNTHETIC_SENTINEL_HINT = `Exception (principalId="anon" only): for a header-presence-only auth-guard differential send exactly "Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL}" (the single allowed low-entropy synthetic sentinel); any other Authorization value is denied.`
 
+/** C13-A: exact anon retry for a denied caller `Authorization` (leads the hint so the worker actually sends the sentinel variant). */
+export const SYNTHETIC_SENTINEL_RETRY_HINT = `RETRY NOW: resend this exact request with principalId="anon" and header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (the sentinel variant of the header-presence auth-guard differential; the no-header anon control is a separate request and never blocks it).`
+/** C13-A: structured anon retry payload carried on every anon `header_auth_direct` denial. */
+export const SYNTHETIC_SENTINEL_RETRY = { principalId: 'anon', headers: { Authorization: `Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL}` } } as const
+
 /** True ONLY for the exact fixed low-entropy synthetic sentinel `Bearer kovo-invalid-probe` (never real/high-entropy tokens). */
 export function isSyntheticInvalidProbeAuthorization(value: string): boolean {
   return SYNTHETIC_INVALID_PROBE_AUTH_RE.test(value)
+}
+
+/**
+ * C13-A: credential-key suffix for a caller-set `Authorization` header (case-insensitive name). The negative-knowledge cache
+ * and the proxy grid key outcomes by credential, so the anon control (no header) and the anon sentinel / self-minted variant
+ * must never share a key: a cached no-header `401` would otherwise suppress the variant before it reaches the wire.
+ * `''` when no caller Authorization is present; the fixed sentinel gets a readable tag, any other value a short digest.
+ */
+export function callerAuthorizationCredentialTag(headers: Readonly<Record<string, string>> | undefined): string {
+  const value = Object.entries(headers ?? {}).find(([name]) => name.trim().toLowerCase() === 'authorization')?.[1]
+  if (typeof value !== 'string' || value.trim().length === 0) return ''
+  const trimmed = value.trim()
+  return isSyntheticInvalidProbeAuthorization(trimmed) ? '+authz:synthetic-sentinel' : `+authz:${createHash('sha256').update(trimmed).digest('hex').slice(0, 12)}`
 }
 
 export type V9BrokerPolicyReason = 'origin_not_in_persona_allowlist' | 'header_cookie_direct' | 'header_auth_direct' | 'forbidden_header'
@@ -133,10 +152,13 @@ export function renderPolicyRecovery(input: V9PolicyRecoveryInput): { errorCode:
     case 'header_cookie_direct':
       return { errorCode, message: `Header "${input.header ?? 'Cookie'}" cannot be set by the caller: the broker owns session cookies (a cookie capability cannot be replayed as a raw Cookie header).`,
         hint: `NEVER pass Cookie in headers and do not pass a cookie-transport capabilityId. Authenticate via principalId (a persona valid for ${input.origin}) or principalId="anon".` }
-    case 'header_auth_direct':
-      return { errorCode, message: `Header "${input.header ?? 'Authorization'}" cannot be set by the caller: the broker owns persona credentials.`,
-        hint: `NEVER pass Authorization/Proxy-Authorization in headers. Authenticate via principalId (persona session injected by the broker); replay only in-run minted bearer tokens via capabilityId="capN".${
-          input.principalId === undefined || isAnonId(input.principalId) ? ` ${SYNTHETIC_SENTINEL_HINT}` : ''}` }
+    case 'header_auth_direct': {
+      const base = `NEVER pass Authorization/Proxy-Authorization in headers. Authenticate via principalId (persona session injected by the broker); replay only in-run minted bearer tokens via capabilityId="capN".`
+      return isSentinelEligible(input)
+        ? { errorCode, message: `Header "${input.header ?? 'Authorization'}" value cannot be set by the caller: the broker owns persona credentials (only the synthetic anon sentinel is admitted).`,
+          hint: `${SYNTHETIC_SENTINEL_RETRY_HINT} Except that exact anon sentinel: ${base} ${SYNTHETIC_SENTINEL_HINT}` }
+        : { errorCode, message: `Header "${input.header ?? 'Authorization'}" cannot be set by the caller: the broker owns persona credentials.`, hint: base }
+    }
     case 'forbidden_header':
       return { errorCode, message: `Header "${input.header ?? 'unknown'}" is broker-owned and cannot be set by the caller.`,
         hint: `Remove "${input.header ?? 'that header'}" from headers and retry; the broker sets transport headers itself.` }
@@ -148,15 +170,22 @@ const hostOf = (origin: string): string => { try { return new URL(origin).host.t
 /** Per-run-context repeat-denial counters keyed `(branch, host, reason)`; bounded so a buggy model cannot grow memory. */
 const DENIAL_COUNTERS = new WeakMap<object, Map<string, number>>()
 
+/** C13-A: an `Authorization` denial on the anon arm (or with no principal) still has exactly one admissible retry: the sentinel. */
+const isSentinelEligible = (input: Pick<V9PolicyRecoveryInput, 'reason' | 'principalId'>): boolean =>
+  input.reason === 'header_auth_direct' && (input.principalId === undefined || isAnonId(input.principalId))
+
 /** Count one policy denial and return the STOP directive once it repeats `V9_POLICY_DENIAL_STOP_THRESHOLD` times. */
-export function notePolicyDenial(scope: object, branchId: string, origin: string, reason: V9BrokerPolicyReason): { count: number; stop?: string } {
+export function notePolicyDenial(scope: object, branchId: string, origin: string, reason: V9BrokerPolicyReason,
+  opts: { readonly sentinelRetryOpen?: boolean } = {}): { count: number; stop?: string } {
   let counters = DENIAL_COUNTERS.get(scope)
   if (!counters) DENIAL_COUNTERS.set(scope, counters = new Map())
   const host = hostOf(origin), key = `${branchId}|${host}|${reason}`
   const count = (counters.get(key) ?? 0) + 1
   if (counters.has(key) || counters.size < MAX_TRACKED_DENIAL_KEYS) counters.set(key, count)
   return count >= V9_POLICY_DENIAL_STOP_THRESHOLD
-    ? { count, stop: `STOP: repeated broker policy denial (${reason}) on ${host} x${count} — move to another probe/host immediately.` }
+    ? { count, stop: `STOP: repeated broker policy denial (${reason}) on ${host} x${count} — ${opts.sentinelRetryOpen === true
+      ? 'stop sending real/other Authorization values; send ONLY the anon sentinel variant below (it is admitted), then move on.'
+      : 'move to another probe/host immediately.'}` }
     : { count }
 }
 
@@ -217,13 +246,15 @@ export function renderPolicyDenial(scope: V9PolicyScope, denial: Omit<V9PolicyRe
 } {
   scope.counts.policyDenials += 1
   const rec = renderPolicyRecovery({ ...denial, validPrincipalIds: validPrincipalIdsFor(scope, denial.origin) })
-  const loop = notePolicyDenial(scope, branchId ?? 'root', denial.origin, denial.reason)
+  const sentinelRetryOpen = isSentinelEligible(denial)
+  const loop = notePolicyDenial(scope, branchId ?? 'root', denial.origin, denial.reason, { sentinelRetryOpen })
   scope.notes.push(`policy denial ${denial.reason} at ${denial.origin}${denial.principalId ? ` as '${denial.principalId}'` : ''} (x${loop.count})`)
   return {
     errorCode: rec.errorCode, message: rec.message, hint: loop.stop !== undefined ? `${loop.stop} ${rec.hint}` : rec.hint,
     extra: { denied: denial.reason, origin: denial.origin, ...(denial.principalId !== undefined ? { principalId: denial.principalId } : {}),
       ...(denial.header !== undefined ? { header: denial.header } : {}), ...(denial.originAllowlist !== undefined ? { originAllowlist: [...denial.originAllowlist] } : {}),
-      repeatCount: loop.count, ...(loop.stop !== undefined ? { stop: loop.stop } : {}) },
+      repeatCount: loop.count, ...(loop.stop !== undefined ? { stop: loop.stop } : {}),
+      ...(sentinelRetryOpen ? { retryWith: { principalId: SYNTHETIC_SENTINEL_RETRY.principalId, headers: { ...SYNTHETIC_SENTINEL_RETRY.headers } } } : {}) },
   }
 }
 

@@ -2552,6 +2552,7 @@ export class PersonaAuthManager {
         method: brokerExchanges.method,
         pathAndQuery: brokerExchanges.pathAndQuery,
         status: brokerExchanges.status,
+        mediaType: brokerExchanges.mediaType,
         reqHeaders: brokerExchanges.reqHeaders,
       })
       .from(brokerExchanges)

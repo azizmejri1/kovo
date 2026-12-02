@@ -84,10 +84,16 @@ test('C11-A Fix 1b: high-signal origins split out of ANY multi-origin card famil
   assert.deepEqual([...split.values()].map(v => v.parent), ['financial_ledger', 'financial_ledger'])
   assert.deepEqual(routesByCategory.get('financial_ledger')!.map(r => r.origin), [EDGE], 'parent keeps the remaining origin')
 
-  // A 2-origin card with BOTH origins hot: at most origins - 1 splits (the card never empties).
+  // A 2-origin card with BOTH origins hot: C13-A splits both and drops the emptied parent (no plain origin to protect).
   const two = new Map<string, GridRoute[]>([['documents_storage', [LIVE, OTHER].map(o => route(o, 'POST', '/api/files'))]])
   const twoHyps = new Map<string, CodeAuditHypothesis[]>([['documents_storage', [lead('x', LIVE, { assetKey: 'documents_storage' }), lead('y', OTHER, { assetKey: 'documents_storage' })]]])
-  assert.equal(splitHighSignalOrigins(two, twoHyps, 8).size, 1)
+  assert.equal(splitHighSignalOrigins(two, twoHyps, 8).size, 2)
+  assert.equal(two.has('documents_storage'), false)
+  // A 2-origin card with 1 hot + 1 plain origin: splits 1 and keeps the plain origin in the parent.
+  const twoMixed = new Map<string, GridRoute[]>([['documents_storage', [LIVE, OTHER].map(o => route(o, 'POST', '/api/files'))]])
+  const twoMixedHyps = new Map<string, CodeAuditHypothesis[]>([['documents_storage', [lead('x', LIVE, { assetKey: 'documents_storage' })]]])
+  assert.equal(splitHighSignalOrigins(twoMixed, twoMixedHyps, 8).size, 1)
+  assert.deepEqual(twoMixed.get('documents_storage')!.map(r => r.origin), [OTHER])
 
   // A 5-origin card with 5 hot origins: capped at MAX_SPLITS_PER_SMALL_CARD.
   const five = Array.from({ length: 5 }, (_, i) => `https://svc${i}.example.test`)
