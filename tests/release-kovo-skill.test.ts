@@ -270,6 +270,23 @@ test('release-smoke-vm.sh --dry-run exits 0 with a redacted plan and touches no 
   assert.match(res.stdout, /DRY RUN: no VM booted, no keys read\./)
 })
 
+test('release-smoke-vm.sh --dry-run accepts a positional release tag and lists every hard invariant', () => {
+  const res = runScript(['--dry-run', 'v0.0.5-rc.2'])
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(res.stdout.includes('ghcr.io/kovo-sh/kovo:v0.0.5-rc.2'))
+  assert.ok(res.stdout.includes('https://raw.githubusercontent.com/kovo-sh/kovo/v0.0.5-rc.2/{docker-compose.yml,docker/chromium-seccomp.json}'))
+  for (const needle of [
+    'kernel.apparmor_restrict_unprivileged_userns=0', 'docker compose up -d --no-build', 'EXEC: "0"',
+    'composeTopologyOk', 'dockerProxyExecBlocked', 'workerImageHandshakeOk', 'zeroInternalProviderStrings',
+    'browserSandboxOk', 'chromiumSandbox: true', 'durableTranscriptTurns', 'agent-sessions/<session_id>.sqlite',
+    'phase0Completed', 'endpointsCount', 'turnsUsed == 0 or durableTranscriptTurns > 0',
+  ]) {
+    assert.ok(res.stdout.includes(needle), `dry-run plan must mention: ${needle}`)
+  }
+  assert.notEqual(runScript(['--dry-run', 'v0.0.5-rc.2', 'v0.0.6']).status, 0, 'a second positional tag is rejected')
+  assert.notEqual(runScript(['--dry-run', 'v0.0.5', '--source-repo', 'a/../b']).status, 0, 'unsafe --source-repo is rejected')
+})
+
 test('release-smoke-vm.sh --dry-run honours overrides', () => {
   const res = runScript([
     '--version', 'v1.2.3-rc.1', '--image-owner', 'example-org', '--target', 'https://example.test/',
@@ -277,6 +294,7 @@ test('release-smoke-vm.sh --dry-run honours overrides', () => {
   ])
   assert.equal(res.status, 0, res.stderr)
   assert.ok(res.stdout.includes('ghcr.io/example-org/kovo:v1.2.3-rc.1'))
+  assert.ok(res.stdout.includes('https://raw.githubusercontent.com/example-org/kovo/v1.2.3-rc.1/'), 'compose source follows --image-owner')
   assert.ok(res.stdout.includes('https://example.test/'))
   assert.ok(res.stdout.includes('--timeout-sec 180'))
 })
@@ -363,10 +381,11 @@ test('release-smoke-vm.sh bakes a secret-free, clean-room Docker-ready base (clo
   assert.equal(res.status, 0, res.stderr)
   const spec = res.stdout
   assert.match(spec, /^#cloud-config$/m)
-  for (const pkg of ['docker.io', 'curl', 'jq']) assert.match(spec, new RegExp(`^  - ${pkg.replace('.', '\\.')}$`, 'm'))
-  // Only those three packages are installed.
+  for (const pkg of ['docker.io', 'docker-compose-v2', 'curl', 'jq']) assert.match(spec, new RegExp(`^  - ${pkg.replace('.', '\\.')}$`, 'm'))
+  // Only those four packages are installed (docker-compose-v2 runs the README compose topology).
   const pkgs = /^packages:\n((?:  - .*\n)+)/m.exec(spec)?.[1].trim().split('\n') ?? []
-  assert.equal(pkgs.length, 3, `unexpected bake packages: ${pkgs.join(', ')}`)
+  assert.equal(pkgs.length, 4, `unexpected bake packages: ${pkgs.join(', ')}`)
+  assert.ok(spec.includes('docker compose version >/dev/null 2>&1 || result=failed'), 'bake must verify the compose plugin')
   // No users, SSH keys, API keys, Docker images, or /data are injected into the build VM.
   assert.doesNotMatch(spec, /ssh_authorized_keys|ssh-ed25519|^users:/m)
   assert.doesNotMatch(spec, /KEY_FILE|openrouter|api[_-]?key|docker (pull|load|run)|ghcr\.io/i)
@@ -546,9 +565,12 @@ test('release-smoke-vm.sh records and asserts runUiHttp == 200 for the authentic
   assert.match(driver, /\[\[ "\$run_id" =~ \^\[A-Za-z0-9_-\]\{1,128\}\$ \]\]/)
   assert.ok(driver.indexOf('step=bounded-scan') < driver.indexOf('step=run-ui-check'))
   assert.ok(driver.indexOf('step=run-ui-check') < driver.indexOf('step=collect-telemetry'))
-  // Both servers share one config path; the bootstrap secret still only travels via curl -K stdin.
-  assert.match(driver, /docker run -d --name "\$CONTAINER" -p 127\.0\.0\.1:8000:8000 "\$\{server_args\[@\]\}"/)
-  assert.match(driver, /docker run -d --name "\$VIEW_CONTAINER" -p "127\.0\.0\.1:\$\{VIEW_PORT\}:8000" "\$\{server_args\[@\]\}"/)
+  // Both servers come from the SAME compose `kovo` service (one config path, README topology);
+  // the bootstrap secret still only travels via curl -K stdin.
+  assert.match(driver, /"\$\{COMPOSE\[@\]\}" up -d --no-build --pull never/)
+  assert.match(driver, /CONTAINER="\$\("\$\{COMPOSE\[@\]\}" ps -q kovo\)"/)
+  assert.match(driver, /"\$\{COMPOSE\[@\]\}" run -d --no-deps --name "\$VIEW_CONTAINER" -p "127\.0\.0\.1:\$\{VIEW_PORT\}:8000" \\\n\s*-e KOVO_DATA_DIR="\$DATA_DIR" kovo/)
+  assert.doesNotMatch(driver, /-v \/var\/run\/docker\.sock/, 'kovo must never get the raw docker.sock (docker-proxy only)')
   assert.match(driver, /\| curl -K - -s -L --max-redirs 3 -c "\$COOKIE_JAR"/)
   assert.doesNotMatch(driver, /curl[^\n|]*\?bootstrap=/, 'bootstrap URL must never be on curl argv')
   // The cookie jar is shredded on every driver exit path.
@@ -568,10 +590,23 @@ test('release-kovo SKILL.md documents promote-by-digest and the fast Docker-read
     '`runUiHttp == 200`',
     'GET /runs/<runId>',
     'zero API keys, zero SSH keys',
+    '`docker-compose.yml`',
+    '`docker/chromium-seccomp.json`',
+    '`EXEC: "0"`',
+    'kernel.apparmor_restrict_unprivileged_userns',
+    '`workerImageHandshakeOk == true`',
+    '`browserSandboxOk == true`',
+    '`zeroInternalProviderStrings == true`',
+    '`durableTranscriptTurns > 0`',
+    '`phase0Completed == true`',
+    '`composeTopologyOk == true`',
+    '`dockerProxyExecBlocked == true`',
   ]) {
     assert.ok(stage4.includes(needle), `Stage 4 must mention: ${needle}`)
   }
   assert.match(stage4, /read-only/)
+  // The old shallow worker-only gate must not come back as the documented contract.
+  assert.doesNotMatch(stage4, /`workerContainersStarted >= 1` \(Docker worker container spawned cleanly\)/)
   const stage5 = skill.slice(skill.indexOf('## Stage 5 —'))
   assert.ok(
     stage5.includes('-f version=<final-ver> -f promote_from=<rc-ver> -f publish_latest=true'),

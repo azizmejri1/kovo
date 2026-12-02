@@ -8,14 +8,19 @@
  *     fail-closed on a different commit, concurrent-create race, and promote_from TOCTOU.
  *  2. `release-smoke-vm.sh` accepts a clean-site scan (`workerCount >= 1`, zero replay-verification
  *     worker containers) only when the hardened `kovo-worker` image handshake succeeded.
+ *  3. Layer 4 clean-room KVM hard invariants (ROBUST-TEST-PLAN: a): the final scorecard gate also
+ *     requires the README compose + docker-proxy (`EXEC: "0"`) topology, `browserSandboxOk`,
+ *     `zeroInternalProviderStrings`, `turnsUsed > 0 => durableTranscriptTurns > 0` (read from
+ *     `kovo.sqlite` + `agent-sessions/*.sqlite` on disk), and `phase0Completed || endpointsCount >= 1`.
  *
  * Hermetic: no network, no Docker, no real GitHub API.
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 
 const ROOT = resolve(import.meta.dirname, '..')
@@ -265,8 +270,10 @@ function finalAssertion(driver: string): string {
 
 const CLEAN_SITE_SCORECARD = {
   healthHttp: 200, uiUnauthHttp: 401, uiHttp: 200, modelProfileSeeded: true, cliExit: 0, runId: 'run_1', runUiHttp: 200,
-  status: 'complete', probes: 4, findings: 0, costUsd: 0.0006, workerCount: 2, workerContainersStarted: 0,
-  workerImageHandshakeOk: true,
+  status: 'complete', probes: 4, findings: 0, costUsd: 0.0006, budgetUsd: 0.5, workerCount: 2, workerContainersStarted: 0,
+  workerImageHandshakeOk: true, composeTopologyOk: true, dockerProxyExecBlocked: true,
+  browserSandboxOk: true, zeroInternalProviderStrings: true,
+  turnsUsed: 12, durableTranscriptTurns: 12, phase0Completed: true, endpointsCount: 7,
   errors: { workerAssignmentsFailed: 0, workerContainerCrashes: 0, serverRestarts: 0, serverState: 'running', fatalLogMarkers: 0 },
 }
 
@@ -288,8 +295,10 @@ test('release smoke scorecard: a clean-site scan (workerCount>=1, 0 worker conta
 function runHandshake(dockerBody: string): { ok: string; argv: string } {
   const driver = vmDriver()
   const start = driver.indexOf('step=worker-image-handshake')
-  const end = driver.indexOf('\nsock_gid=', start)
-  assert.ok(start > 0 && end > start, 'driver must run a worker-image-handshake step before starting the server')
+  const end = driver.indexOf('\n# end worker-image-handshake', start)
+  assert.ok(start > 0 && end > start, 'driver must run a worker-image-handshake step')
+  assert.ok(driver.indexOf('step=compose-up') < start, 'the handshake runs through docker-proxy, after compose up')
+  assert.ok(start < driver.indexOf('step=bounded-scan'), 'the handshake runs before the scan window (not a worker start)')
   const dir = mkdtempSync(join(tmpdir(), 'kovo-smoke-handshake-'))
   try {
     writeFileSync(join(dir, 'docker'), `#!/usr/bin/env bash\nprintf '%s\\n' "$@" > "$ARGV_LOG"\n${dockerBody}\n`)
@@ -297,7 +306,7 @@ function runHandshake(dockerBody: string): { ok: string; argv: string } {
     const script = [
       'set -euo pipefail',
       'say() { printf "[vm] %s\\n" "$*" >&2; }',
-      'WORKER_IMAGE=ghcr.io/kovo-sh/kovo-worker:v0.0.5; worker_handshake_ok=false',
+      'WORKER_IMAGE=ghcr.io/kovo-sh/kovo-worker:v0.0.5; CONTAINER=kovo-ctr; worker_handshake_ok=false',
       driver.slice(start, end),
       'printf "%s\\n" "$worker_handshake_ok"',
     ].join('\n')
@@ -322,6 +331,8 @@ test('release smoke VM: worker image handshake runs a hardened sibling container
     assert.ok(argv.includes(flag), `handshake must pass ${flag}`)
   }
   assert.ok(argv.includes('ghcr.io/kovo-sh/kovo-worker:v0.0.5'), 'handshake must run the pulled worker image')
+  // Through docker-proxy: the kovo container's own Docker client (DOCKER_HOST=tcp://docker-proxy:2375).
+  assert.deepEqual(argv.slice(0, 4), ['exec', 'kovo-ctr', 'docker', 'run'], 'handshake must run via docker exec <kovo> docker run')
 
   assert.equal(runHandshake(`printf '{"sentinel":"%s","ok":true,"uid":0}\\n' "\${@: -1}"`).ok, 'false', 'root uid must fail')
   assert.equal(runHandshake(`echo 'not json'`).ok, 'false')
@@ -331,4 +342,244 @@ test('release smoke VM: worker image handshake runs a hardened sibling container
   assert.ok(driver.includes('workerContainersStarted: $workerStarts, workerImageHandshakeOk: $workerHandshake'),
     'scorecard must print workerContainersStarted and workerImageHandshakeOk')
   assert.ok(driver.includes('workerCount: ($scan.workerCount // 0)'), 'scorecard must still print workerCount')
+})
+
+// ---------------------------------------------------------------------------------------------
+// Layer 4 clean-room KVM hard invariants (ROBUST-TEST-PLAN: a).
+
+test('release smoke scorecard: every Layer 4 hard invariant is required (StatusGator regression fails)', () => {
+  const filter = finalAssertion(vmDriver())
+  const pass = (patch: object) => scorecardPasses(filter, { ...CLEAN_SITE_SCORECARD, ...patch })
+  assert.equal(pass({}), true, 'all invariants true must pass')
+  assert.equal(pass({ turnsUsed: 48, durableTranscriptTurns: 0 }), false, 'turnsUsed 48 with 0 durable transcripts (StatusGator) must fail')
+  assert.equal(pass({ turnsUsed: 0, durableTranscriptTurns: 0 }), true, 'a run with no turns needs no transcript')
+  assert.equal(pass({ zeroInternalProviderStrings: false }), false, 'internal provider strings in /settings or JS must fail')
+  assert.equal(pass({ browserSandboxOk: false }), false, 'a broken chromiumSandbox sign-in must fail')
+  assert.equal(pass({ workerImageHandshakeOk: false }), false)
+  assert.equal(pass({ phase0Completed: false, endpointsCount: 0 }), false, 'no phase0 and no endpoints must fail')
+  assert.equal(pass({ phase0Completed: false, endpointsCount: 3 }), true, 'discovered endpoints satisfy the phase0 invariant')
+  assert.equal(pass({ composeTopologyOk: false }), false, 'a non-README topology must fail')
+  assert.equal(pass({ dockerProxyExecBlocked: false }), false, 'docker-proxy must deny EXEC')
+  assert.equal(pass({ costUsd: 0.75 }), false, 'spend above --budget-usd must fail')
+  for (const field of ['browserSandboxOk', 'zeroInternalProviderStrings', 'composeTopologyOk', 'dockerProxyExecBlocked', 'phase0Completed', 'durableTranscriptTurns'] as const) {
+    const card: Record<string, unknown> = { ...CLEAN_SITE_SCORECARD, endpointsCount: 0 }
+    delete card[field]
+    assert.equal(scorecardPasses(filter, card), false, `a missing ${field} must fail closed`)
+  }
+})
+
+test('release smoke VM: the scorecard emits and prints every new hard-invariant field', () => {
+  const driver = vmDriver()
+  for (const needle of [
+    'workerImageHandshakeOk: $workerHandshake', 'browserSandboxOk: $browserSandboxOk', 'zeroInternalProviderStrings: $zeroProvider',
+    'turnsUsed: ($scan.turnsUsed // 0)', 'durableTranscriptTurns: ($scan.durableTranscriptTurns // 0)',
+    'phase0Completed: ($scan.phase0Completed // false)', 'endpointsCount: ($scan.endpointsCount // 0)',
+    'composeTopologyOk: $composeTopologyOk', 'dockerProxyExecBlocked: $proxyExecBlocked',
+  ]) {
+    assert.ok(driver.includes(needle), `scorecard must emit ${needle}`)
+  }
+  // Ubuntu 24.04 userns gate relaxed exactly like docs/DOCKER.md + CI, before compose up.
+  assert.ok(driver.includes('if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then\n  sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'))
+  assert.ok(driver.indexOf('step=userns') < driver.indexOf('step=compose-up'))
+  // README compose + seccomp profile fetched at the release tag; only image pins are overridden.
+  assert.ok(driver.includes('"$COMPOSE_BASE_URL/docker-compose.yml"'))
+  assert.ok(driver.includes('"$COMPOSE_BASE_URL/docker/chromium-seccomp.json"'))
+  const override = /cat > "\$COMPOSE_DIR\/compose\.release-smoke\.yml" <<YAML\n([\s\S]*?)\nYAML/.exec(driver)?.[1] ?? ''
+  assert.equal(override, 'services:\n  kovo:\n    image: ${KOVO_IMAGE}\n    environment:\n      KOVO_WORKER_IMAGE: ${WORKER_IMAGE}')
+  // Real chromiumSandbox sign-in as UID 10001 with the insecure escape hatch unset, then a zombie sweep.
+  assert.match(driver, /docker exec -u 10001:10001 -w \/app "\$CONTAINER" env -u KOVO_INSECURE_NO_SANDBOX/)
+  assert.ok(driver.includes("jq -e '.chromium == 0 and .zombies == 0'"))
+  // Human-readable per-invariant breakdown on the host.
+  const res = spawnSync('bash', ['-c', 'source "$1" && print_invariants', 'x', SMOKE_VM], {
+    input: JSON.stringify({ ...CLEAN_SITE_SCORECARD, turnsUsed: 48, durableTranscriptTurns: 0, transcriptsMissing: 3,
+      providerStringScan: { settingsHttp: 200, jsBundles: 9, hits: [] } }),
+    encoding: 'utf8',
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /\[FAIL\] durable transcripts \(turnsUsed > 0 => durableTranscriptTurns > 0\): turnsUsed=48 durableTranscriptTurns=0/)
+  assert.match(res.stdout, /\[PASS\] browserSandboxOk/)
+  assert.match(res.stdout, /\[PASS\] zeroInternalProviderStrings .*jsBundles=9 hits=0/)
+})
+
+test('release smoke VM: compose topology filter certifies the README docker-proxy (EXEC=0) stack only', () => {
+  const driver = vmDriver()
+  const filter = /docker inspect "\$CONTAINER" "\$PROXY_CONTAINER" \| jq -c '([\s\S]*?)' 2>\/dev\/null/.exec(driver)?.[1]
+  assert.ok(filter, 'driver must derive composeTopology from docker inspect of kovo + docker-proxy')
+  const kovo = {
+    Mounts: [{ Destination: '/data', RW: true }],
+    Config: { Env: ['KOVO_DATA_DIR=/data', 'DOCKER_HOST=tcp://docker-proxy:2375'] },
+    HostConfig: { CapDrop: ['ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges:true', 'seccomp={"defaultAction":"SCMP_ACT_ERRNO"}', 'apparmor=unconfined'], Init: true, Privileged: false },
+  }
+  const proxy = { Mounts: [{ Destination: '/var/run/docker.sock', RW: false }], Config: { Env: ['EXEC=0', 'CONTAINERS=1'] } }
+  const topo = (k: object, p: object) => {
+    const out = spawnSync('jq', ['-c', filter!], { input: JSON.stringify([k, p]), encoding: 'utf8' })
+    assert.equal(out.status, 0, out.stderr)
+    const parsed = JSON.parse(out.stdout) as Record<string, boolean>
+    return Object.values(parsed).every(v => v === true)
+  }
+  assert.equal(topo(kovo, proxy), true)
+  assert.equal(topo({ ...kovo, Mounts: [{ Destination: '/var/run/docker.sock', RW: true }] }, proxy), false, 'raw docker.sock on kovo must fail')
+  assert.equal(topo(kovo, { ...proxy, Config: { Env: ['EXEC=1'] } }), false, 'docker-proxy with EXEC enabled must fail')
+  assert.equal(topo({ ...kovo, HostConfig: { ...kovo.HostConfig, SecurityOpt: ['no-new-privileges:true', 'seccomp=unconfined'] } }, proxy), false)
+  assert.equal(topo({ ...kovo, HostConfig: { ...kovo.HostConfig, Init: false } }, proxy), false, 'no tini init (zombie reaping) must fail')
+  assert.equal(topo({ ...kovo, Config: { Env: ['KOVO_DATA_DIR=/data'] } }, proxy), false, 'kovo must reach Docker via docker-proxy')
+})
+
+/** Runs the driver's provider-string scan against a fake curl that serves files from `site`. */
+function runProviderScan(site: Record<string, string>, settingsCode = 200) {
+  const driver = vmDriver()
+  const start = driver.indexOf('# Internal benchmark/provider identifiers')
+  const fnStart = driver.indexOf('# Hashed Vite JS chunk basenames')
+  const fnEnd = driver.indexOf('\nemit() {')
+  assert.ok(start > 0 && fnStart > start && fnEnd > fnStart)
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-smoke-provider-'))
+  try {
+    const siteDir = join(dir, 'site')
+    mkdirSync(join(siteDir, 'assets'), { recursive: true })
+    for (const [path, body] of Object.entries(site)) writeFileSync(join(siteDir, path), body)
+    writeFileSync(join(dir, 'curl'), `#!/usr/bin/env bash
+out=""; url=""
+while [[ $# -gt 0 ]]; do case "$1" in -o) out="$2"; shift 2 ;; -w|-b|--max-time) shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac; done
+path="\${url#http://127.0.0.1:8000}"
+[[ "$path" == /settings ]] && path=/settings.html
+code=${settingsCode}
+[[ "$path" == /settings.html ]] || code=200
+if [[ -f "$SITE$path" && "$code" == 200 ]]; then cp "$SITE$path" "$out"; printf '%s' "$code"; else printf '404'; fi
+`)
+    chmodSync(join(dir, 'curl'), 0o755)
+    const script = [
+      'set -euo pipefail',
+      'say() { printf "[vm] %s\\n" "$*" >&2; }',
+      `SMOKE_DIR=${JSON.stringify(dir)}; COOKIE_JAR=/dev/null`,
+      'settings_code=0; js_bundles=0; provider_hits="[]"; zero_provider_strings=false',
+      'to_code() { if [[ "${1-}" =~ ^[0-9]+$ ]]; then printf "%s\\n" "$((10#$1))"; else printf "0\\n"; fi; }',
+      driver.slice(start, driver.indexOf('\nsay() {', start)),
+      driver.slice(fnStart, fnEnd),
+      'provider_strings_check',
+      'jq -cn --argjson ok "$zero_provider_strings" --argjson n "$js_bundles" --argjson hits "$provider_hits" --argjson code "$settings_code" \'{ok: $ok, n: $n, hits: $hits, code: $code}\'',
+    ].join('\n')
+    const res = spawnSync('bash', ['-c', script], { encoding: 'utf8', env: { PATH: `${dir}:${process.env.PATH}`, SITE: siteDir } })
+    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.stdout.includes('function'), false, 'never prints bundle bodies')
+    return JSON.parse(res.stdout.trim().split('\n').pop()!) as { ok: boolean; n: number; hits: string[]; code: number }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('release smoke VM: zeroInternalProviderStrings scans /settings plus every transitively referenced JS bundle', () => {
+  const html = '<!doctype html><html><script type="module" src="/assets/index-abc.js"></script></html>'
+  const clean = runProviderScan({
+    'settings.html': html,
+    'assets/index-abc.js': 'import("./settings-def.js");const a="Providers";',
+    'assets/settings-def.js': 'export const presets=["OpenRouter"];',
+  })
+  assert.deepEqual(clean, { ok: true, n: 2, hits: [], code: 200 })
+
+  // A forbidden label hidden in a lazily imported chunk is still found.
+  const dirty = runProviderScan({
+    'settings.html': html,
+    'assets/index-abc.js': 'import("./settings-def.js");',
+    'assets/settings-def.js': 'export const presets=["morph ultra","https://api.morphllm.com/v1"];',
+  })
+  assert.equal(dirty.ok, false)
+  assert.deepEqual(dirty.hits, ['Morph Ultra', 'api.morphllm.com'])
+
+  assert.equal(runProviderScan({ 'settings.html': '<html>OpenScale</html>', 'assets/x.js': '' }).ok, false, 'HTML hits count too')
+  assert.equal(runProviderScan({ 'settings.html': '<html>no bundles</html>' }).ok, false, 'zero scanned bundles fails closed')
+  assert.equal(runProviderScan({ 'settings.html': html, 'assets/index-abc.js': 'x' }, 404).ok, false, '/settings not 200 fails closed')
+})
+
+/** Runs summary_js against an on-disk data dir with the Store import swapped for a stub. */
+function runSummary(setup: (dataDir: string, db: DatabaseSync) => void, runTurnsUsed = 0) {
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-smoke-summary-'))
+  try {
+    const dataDir = join(dir, 'data')
+    mkdirSync(join(dataDir, 'agent-sessions'), { recursive: true })
+    const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
+    db.exec(`CREATE TABLE runs (id TEXT PRIMARY KEY, turns_used INTEGER NOT NULL DEFAULT 0, phase0_completed_at INTEGER);
+      CREATE TABLE assignments (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, session_id TEXT NOT NULL, turns_used INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE endpoints (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, origin TEXT NOT NULL);`)
+    setup(dataDir, db)
+    db.close()
+    const stub = join(dir, 'store-stub.mjs')
+    writeFileSync(stub, `export class Store {
+  constructor() {}
+  run() { return { status: 'complete', phase: 'done', spentRequests: 4, spentUsd: 0.001, spentTokens: 10, turnsUsed: ${runTurnsUsed} } }
+  workerList() { return [{ status: 'done' }] }
+  runDetail() { return { findings: [] } }
+  close() {}
+}`)
+    const src = spawnSync('bash', ['-c', 'source "$1" && summary_js', 'x', SMOKE_VM], { encoding: 'utf8' }).stdout
+    assert.ok(src.includes("from '/app/src/server/store.ts'"))
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', src.replace("'/app/src/server/store.ts'", JSON.stringify(stub))], {
+      encoding: 'utf8',
+      env: { ...process.env, SMOKE_DATA_DIR: dataDir, SMOKE_RUN_ID: 'run_1' },
+    })
+    assert.equal(res.status, 0, res.stderr)
+    return JSON.parse(res.stdout.trim().split('\n').pop()!) as Record<string, unknown>
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function writeSession(dataDir: string, sessionId: string, entries: number) {
+  const s = new DatabaseSync(join(dataDir, 'agent-sessions', `${sessionId}.sqlite`))
+  s.exec('CREATE TABLE entries (id INTEGER PRIMARY KEY, commit_seq INTEGER NOT NULL, record TEXT NOT NULL)')
+  for (let i = 0; i < entries; i++) s.prepare('INSERT INTO entries (commit_seq, record) VALUES (?, ?)').run(i, '{}')
+  s.close()
+}
+
+test('release smoke VM: durableTranscriptTurns / phase0Completed / endpointsCount come from kovo.sqlite + agent-sessions on disk', () => {
+  const good = runSummary((dataDir, db) => {
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?)').run('run_1', 12, Date.now())
+    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?)').run('a1', 'run_1', 'sess_a1', 7)
+    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?)').run('a2', 'run_1', 'sess_a2', 5)
+    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?)').run('a3', 'run_1', 'sess_idle', 0)
+    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?)').run('x1', 'run_other', 'sess_other', 40)
+    for (const [i, origin] of ['https://a.test', 'https://a.test', 'https://b.test'].entries()) {
+      db.prepare('INSERT INTO endpoints VALUES (?, ?, ?)').run(`e${i}`, 'run_1', origin)
+    }
+    writeSession(dataDir, 'sess_a1', 9)
+    writeSession(dataDir, 'sess_a2', 3)
+  })
+  assert.equal(good.turnsUsed, 12)
+  assert.equal(good.assignmentsWithTurns, 2)
+  assert.equal(good.durableTranscriptTurns, 12)
+  assert.equal(good.durableTranscriptSessions, 2)
+  assert.equal(good.transcriptsMissing, 0)
+  assert.equal(good.phase0Completed, true)
+  assert.equal(good.endpointsCount, 3)
+  assert.equal(good.endpointOrigins, 2)
+
+  // StatusGator regression: 48 turns ran but no durable transcript was recorded on disk.
+  const regressed = runSummary((dataDir, db) => {
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?)').run('run_1', 48, null)
+    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?)').run('a1', 'run_1', 'sess_a1', 30)
+    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?)').run('a2', 'run_1', 'sess_a2', 18)
+    writeSession(dataDir, 'sess_a2', 0)
+  })
+  assert.equal(regressed.turnsUsed, 48)
+  assert.equal(regressed.durableTranscriptTurns, 0)
+  assert.equal(regressed.transcriptsMissing, 2)
+  assert.equal(regressed.phase0Completed, false)
+  assert.equal(regressed.endpointsCount, 0)
+  const filter = finalAssertion(vmDriver())
+  assert.equal(scorecardPasses(filter, { ...CLEAN_SITE_SCORECARD, ...regressed }), false)
+
+  // A path-traversal session id is never followed; run-level turns are never under-counted.
+  const traversal = runSummary((_dataDir, db) => {
+    db.prepare('INSERT INTO runs VALUES (?, ?, ?)').run('run_1', 0, Date.now())
+    db.prepare('INSERT INTO assignments VALUES (?, ?, ?, ?)').run('a1', 'run_1', '../../kovo', 2)
+  }, 5)
+  assert.equal(traversal.turnsUsed, 5)
+  assert.equal(traversal.durableTranscriptTurns, 0)
+  assert.equal(traversal.transcriptsMissing, 1)
+
+  // Inspection errors fail closed (no kovo.sqlite rows for the run): turns kept, invariants false.
+  const missing = runSummary(() => {}, 9)
+  assert.equal(missing.turnsUsed, 9)
+  assert.equal(missing.durableTranscriptTurns, 0)
+  assert.equal(missing.phase0Completed, false)
+  assert.match(String(missing.transcriptInspectionError), /run row missing/)
 })
