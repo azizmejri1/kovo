@@ -4,9 +4,11 @@ import { randomUUID } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -105,6 +107,20 @@ function createBareOriginRepo(
   rmSync(barePath, { recursive: true, force: true })
   execFileSync('git', ['clone', '--bare', sourcePath, barePath], { stdio: 'ignore' })
   return { originRoot, barePath, sourcePath }
+}
+
+function listOsSymlinks(rootDir: string): string[] {
+  const found: string[] = []
+  const visit = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      const st = lstatSync(full)
+      if (st.isSymbolicLink()) found.push(full)
+      else if (st.isDirectory()) visit(full)
+    }
+  }
+  visit(rootDir)
+  return found
 }
 
 function writeTestPat(dir: string, token = 'github_pat_11TEST_REPO_MGR_SECRET_9876543210'): string {
@@ -424,7 +440,7 @@ test('disk quotas enforce pre-clone size cap, per-repo on-disk quota, and per-pr
   assert.deepEqual(listMountedRepos(reposDir), ['/repos/acme/repo-a'])
 })
 
-test('git hardening enforces shallow --depth 1, disables hooks/submodules/file protocol, and rejects escaping symlinks', async t => {
+test('git hardening enforces shallow --depth 1, disables hooks/submodules/file protocol, and strips escaping symlinks with a sync warning', async t => {
   const work = makeTempDir(t, 'kovo-p4-git-hardening-')
   const patPath = writeTestPat(work)
 
@@ -476,24 +492,39 @@ test('git hardening enforces shallow --depth 1, disables hooks/submodules/file p
   assert.equal(diffRes.available, true)
   assert.equal(diffRes.commitsScanned, 1)
 
-  // 4. Committed escaping symlink (git mode 120000 -> /etc/passwd) is rejected and never swapped into finalDir
+  // 4. Committed escaping symlinks (git mode 120000 -> absolute path / parent-relative dir, like dyad's `.claude`)
+  //    are stripped (placeholder files deleted) and surfaced as a warning; repo onboarding still succeeds.
   const evilRepo = createBareOriginRepo(work, 'acme', 'evil-symlink', [
     {
-      message: 'add escaping symlink',
-      files: { 'README.md': 'benign\n' },
-      symlinks: { 'leak.txt': '/etc/passwd' },
+      message: 'add escaping symlinks',
+      files: { 'README.md': 'benign\n', 'package.json': '{"name":"evil-symlink","version":"1.0.0"}\n' },
+      symlinks: { 'leak.txt': '/etc/passwd', '.claude': '../../shared/.claude' },
     },
   ])
   const evilRoot = join(work, 'evil-root')
-  await assert.rejects(
-    () => cloneGithubRepos(['acme/evil-symlink'], evilRoot, undefined, {
-      patPath,
-      gitBaseUrl: `file://${evilRepo.originRoot}`,
-      allowLocalFileProtocol: true,
-    }),
-    /symlink escaping checkout root/i,
-  )
-  assert.equal(existsSync(join(evilRoot, 'acme', 'evil-symlink')), false)
+  const evilRepos = await cloneGithubRepos(['acme/evil-symlink'], evilRoot, undefined, {
+    patPath,
+    gitBaseUrl: `file://${evilRepo.originRoot}`,
+    allowLocalFileProtocol: true,
+  })
+  assert.equal(evilRepos.length, 1)
+  const evilFinalDir = join(evilRoot, 'acme', 'evil-symlink')
+  assert.equal(evilRepos[0]!.localPath, evilFinalDir)
+  assert.equal(existsSync(join(evilFinalDir, 'leak.txt')), false, 'escaping mode-120000 placeholder must be deleted')
+  assert.equal(existsSync(join(evilFinalDir, '.claude')), false, 'escaping mode-120000 placeholder must be deleted')
+  assert.deepEqual(listOsSymlinks(evilFinalDir), [], 'no OS symlink may survive in finalDir')
+  assert.equal(readFileSync(join(evilFinalDir, 'README.md'), 'utf8'), 'benign\n')
+  assert.ok(existsSync(join(evilFinalDir, 'package.json')))
+  const evilFilePaths = evilRepos[0]!.files.map(file => file.path)
+  assert.ok(evilFilePaths.includes('package.json'), 'normal repo files are still indexed')
+  assert.ok(!evilFilePaths.includes('leak.txt') && !evilFilePaths.includes('.claude'), 'stripped links never indexed')
+  for (const file of evilRepos[0]!.files) {
+    assert.ok(!file.content.includes('/etc/passwd'), 'escaping placeholder target must never be read as code')
+  }
+  const escapeWarning = evilRepos[0]!.warnings.find(w => /Stripped 2 symlink\(s\) escaping checkout root/.test(w))
+  assert.ok(escapeWarning, `expected escaping-symlink warning, got: ${JSON.stringify(evilRepos[0]!.warnings)}`)
+  assert.match(escapeWarning!, /\.claude/)
+  assert.match(escapeWarning!, /leak\.txt/)
 
   // 5. verifyAndStripRepoSymlinks strips in-tree OS symlinks unconditionally and rejects out-of-tree OS symlinks
   const treeA = join(work, 'tree-intree')
@@ -514,6 +545,56 @@ test('git hardening enforces shallow --depth 1, disables hooks/submodules/file p
     /symlink escaping checkout root/i,
   )
   assert.equal(existsSync(join(treeB, 'escape-link')), false)
+
+  symlinkSync('/etc/passwd', join(treeB, 'escape-link-2'))
+  assert.throws(
+    () => verifyAndStripRepoSymlinks(treeB, { rejectEscaping: true }),
+    /symlink escaping checkout root/i,
+  )
+  assert.equal(existsSync(join(treeB, 'escape-link-2')), false)
+
+  // 6. Git mode-120000 placeholders: strict mode throws AND deletes; lenient mode deletes and reports.
+  //    Oversized placeholders cannot be proven in-root and are treated as escaping.
+  const makeIndexedTree = (name: string, links: Record<string, string>): string => {
+    const tree = join(work, name)
+    mkdirSync(tree, { recursive: true })
+    execFileSync('git', ['init', '-q', '-b', 'main', tree], { stdio: 'ignore' })
+    writeFileSync(join(tree, 'app.ts'), 'export const ok = true\n')
+    runGitSync(tree, ['add', 'app.ts'])
+    for (const [relPath, target] of Object.entries(links)) {
+      writeFileSync(join(tree, relPath), target)
+      const blob = runGitSync(tree, ['hash-object', '-w', relPath])
+      runGitSync(tree, ['update-index', '--add', '--cacheinfo', `120000,${blob},${relPath}`])
+    }
+    return tree
+  }
+  const strictTree = makeIndexedTree('tree-git-strict', { 'leak.txt': '/etc/passwd' })
+  assert.throws(
+    () => verifyAndStripRepoSymlinks(strictTree, { rejectEscaping: true }),
+    /symlink escaping checkout root: leak\.txt/i,
+  )
+  assert.equal(existsSync(join(strictTree, 'leak.txt')), false, 'strict mode still unlinks the placeholder')
+
+  const lenientTree = makeIndexedTree('tree-git-lenient', {
+    'leak.txt': '/etc/passwd',
+    'oversized-link': `${'a/'.repeat(3000)}target`,
+    'inroot-link': 'app.ts',
+  })
+  const lenient = verifyAndStripRepoSymlinks(lenientTree, { rejectEscaping: false })
+  assert.deepEqual([...lenient.escapingSymlinks].sort(), ['leak.txt', 'oversized-link'])
+  assert.equal(existsSync(join(lenientTree, 'leak.txt')), false)
+  assert.equal(existsSync(join(lenientTree, 'oversized-link')), false)
+  assert.equal(existsSync(join(lenientTree, 'inroot-link')), true, 'in-root placeholder is not escaping')
+  assert.equal(existsSync(join(lenientTree, 'app.ts')), true)
+
+  // 7. Unreadable git index fails closed even in lenient mode (escaping placeholders could otherwise survive).
+  const brokenGitTree = join(work, 'tree-git-broken')
+  mkdirSync(brokenGitTree, { recursive: true })
+  writeFileSync(join(brokenGitTree, '.git'), `gitdir: ${join(work, 'does-not-exist.git')}\n`)
+  assert.throws(
+    () => verifyAndStripRepoSymlinks(brokenGitTree, { rejectEscaping: false }),
+    /Unable to inspect git index for symlink entries/,
+  )
 })
 
 test('OAuth single-flight refresh isolates caller abort signals, clears cached installations, and rejects unrefreshable expired tokens', async t => {

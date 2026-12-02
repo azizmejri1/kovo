@@ -1567,6 +1567,12 @@ function sanitizeGitMetadata(gitDir: string): void {
   } catch { /* best-effort */ }
 }
 
+/** Symlink targets are bounded by PATH_MAX; larger mode-120000 placeholders are treated as escaping. */
+const SYMLINK_PLACEHOLDER_MAX_BYTES = 4096
+/** `git ls-files -s -z` output budget sized for repos at the file cap (fail closed when exceeded). */
+const SYMLINK_INDEX_SCAN_MAX_BUFFER_BYTES = 128 * 1024 * 1024
+const SYMLINK_INDEX_SCAN_TIMEOUT_MS = 60_000
+
 function isSymlinkEscapingRoot(fullPath: string, resolvedRoot: string): boolean {
   try {
     const rawTarget = readlinkSync(fullPath)
@@ -1590,8 +1596,13 @@ function isSymlinkEscapingRoot(fullPath: string, resolvedRoot: string): boolean 
 /**
  * Inspect an entire cloned repository tree (including `.git` and dependency dirs):
  * - Unconditionally strips all OS symlinks so read-only mounts and patch tooling never traverse links.
- * - Also inspects git-tracked symlink blobs (index mode 120000 written as text files under `core.symlinks=false`).
- * - When `rejectEscaping` is true (default), throws if any OS or git-tracked symlink targets outside `rootDir`.
+ * - Also inspects git-tracked symlink blobs (index mode 120000 written as text files under `core.symlinks=false`)
+ *   and unconditionally deletes every placeholder whose target escapes `rootDir`, or that cannot be proven
+ *   in-root (oversized, non-regular, or unreadable), so escaping placeholders are never indexed or read as code.
+ * - Fails closed (throws regardless of `rejectEscaping`) when a `.git` index exists but cannot be inspected,
+ *   because escaping mode-120000 placeholders could otherwise survive the strip.
+ * - When `rejectEscaping` is true (default), throws if any OS or git-tracked symlink targets outside `rootDir`
+ *   (after stripping). When false, callers receive `escapingSymlinks` and must surface a warning.
  */
 export function verifyAndStripRepoSymlinks(
   rootDir: string,
@@ -1646,52 +1657,73 @@ export function verifyAndStripRepoSymlinks(
 
   // Check git index for mode-120000 symlink entries (materialized as plain text under core.symlinks=false).
   const gitDir = join(resolvedRoot, '.git')
-  if (existsSync(gitDir)) {
+  let gitDirStat: ReturnType<typeof lstatSync> | undefined
+  try {
+    gitDirStat = lstatSync(gitDir)
+  } catch {
+    gitDirStat = undefined
+  }
+  if (gitDirStat && !gitDirStat.isSymbolicLink()) {
+    let lsOut: string
     try {
-      if (!lstatSync(gitDir).isSymbolicLink()) {
-        const lsOut = execFileSync(
-          'git',
-          [
-            '-C', resolvedRoot,
-            '-c', 'safe.directory=*',
-            '-c', 'core.fsmonitor=false',
-            '-c', 'core.hooksPath=/dev/null',
-            '-c', 'core.symlinks=false',
-            '-c', 'protocol.file.allow=never',
-            '-c', 'protocol.ext.allow=never',
-            'ls-files', '-s', '-z',
-          ],
-          { encoding: 'utf8', timeout: 5_000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] },
-        )
-        for (const rec of lsOut.split('\0')) {
-          if (!rec.startsWith('120000 ')) continue
-          const tabIdx = rec.indexOf('\t')
-          if (tabIdx < 0) continue
-          const relPath = rec.slice(tabIdx + 1)
-          if (!relPath || relPath.includes('\0')) continue
-          const entryFullPath = resolve(resolvedRoot, relPath)
-          if (!entryFullPath.startsWith(resolvedRoot + sep)) {
-            recordEscaping(relPath)
-            continue
-          }
-          try {
-            const st = lstatSync(entryFullPath)
-            if (st.isFile() && st.size <= 4096) {
-              const targetSpec = readFileSync(entryFullPath, 'utf8').trim()
-              const logicalTarget = resolve(dirname(entryFullPath), targetSpec)
-              if (!(logicalTarget === resolvedRoot || logicalTarget.startsWith(resolvedRoot + sep))) {
-                rmSync(entryFullPath, { force: true })
-                removedSymlinks.push(relPath)
-                recordEscaping(relPath)
-              }
-            }
-          } catch {
-            // Best-effort inspect of mode-120000 file.
-          }
+      lsOut = execFileSync(
+        'git',
+        [
+          '-C', resolvedRoot,
+          '-c', 'safe.directory=*',
+          '-c', 'core.fsmonitor=false',
+          '-c', 'core.hooksPath=/dev/null',
+          '-c', 'core.symlinks=false',
+          '-c', 'protocol.file.allow=never',
+          '-c', 'protocol.ext.allow=never',
+          'ls-files', '-s', '-z',
+        ],
+        {
+          encoding: 'utf8',
+          timeout: SYMLINK_INDEX_SCAN_TIMEOUT_MS,
+          maxBuffer: SYMLINK_INDEX_SCAN_MAX_BUFFER_BYTES,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      )
+    } catch (err) {
+      // Fail closed: without the index we cannot prove no escaping mode-120000 placeholder survives.
+      throw new Error(
+        `Unable to inspect git index for symlink entries: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+    for (const rec of lsOut.split('\0')) {
+      if (!rec.startsWith('120000 ')) continue
+      const tabIdx = rec.indexOf('\t')
+      if (tabIdx < 0) continue
+      const relPath = rec.slice(tabIdx + 1)
+      if (!relPath) continue
+      const entryFullPath = resolve(resolvedRoot, relPath)
+      if (!entryFullPath.startsWith(resolvedRoot + sep)) {
+        // Index path itself escapes the root; never touch anything outside rootDir.
+        recordEscaping(relPath)
+        continue
+      }
+      let st
+      try {
+        st = lstatSync(entryFullPath)
+      } catch {
+        continue // Not materialized on disk: nothing can be read or indexed.
+      }
+      let escapes = true
+      if (st.isFile() && st.size <= SYMLINK_PLACEHOLDER_MAX_BYTES) {
+        try {
+          const targetSpec = readFileSync(entryFullPath, 'utf8').trim()
+          const logicalTarget = resolve(dirname(entryFullPath), targetSpec)
+          escapes = !(logicalTarget === resolvedRoot || logicalTarget.startsWith(resolvedRoot + sep))
+        } catch {
+          escapes = true // Unreadable placeholder cannot be proven in-root.
         }
       }
-    } catch {
-      // Non-git or unreadable index; OS symlink scan above still enforced.
+      if (escapes) {
+        rmSync(entryFullPath, { recursive: true, force: true })
+        removedSymlinks.push(relPath)
+        recordEscaping(relPath)
+      }
     }
   }
 
@@ -1702,6 +1734,18 @@ export function verifyAndStripRepoSymlinks(
   }
 
   return { removedSymlinks, escapingSymlinks }
+}
+
+const ESCAPING_SYMLINK_WARNING_MAX_PATHS = 5
+
+/** Actionable sync warning for symlinks stripped because they pointed outside the checkout root. */
+function formatEscapingSymlinkWarning(escapingSymlinks: readonly string[]): string | null {
+  if (escapingSymlinks.length === 0) return null
+  const shown = escapingSymlinks.slice(0, ESCAPING_SYMLINK_WARNING_MAX_PATHS)
+  const more = escapingSymlinks.length - shown.length
+  const list = [shown.join(', '), more > 0 ? `(+${more} more)` : ''].filter(Boolean).join(' ')
+  return `Stripped ${escapingSymlinks.length} symlink(s) escaping checkout root: ${list}. `
+    + 'These paths were deleted from the checkout and are not scanned; commit the target content in-repo if it should be analyzed.'
 }
 
 function walkClonedRepo(
@@ -2767,11 +2811,15 @@ export async function cloneGithubRepos(
               })
             }
 
-            // Reject any OS or git-tracked symlink escaping the checkout root, and strip all symlinks.
-            const symlinkCheck = verifyAndStripRepoSymlinks(stagingDir, { rejectEscaping: true })
+            // Strip every OS symlink and every escaping git mode-120000 placeholder before walking/indexing
+            // or swapping into finalDir. Escaping links are a sync warning, not a repo-onboarding blocker.
+            const symlinkCheck = verifyAndStripRepoSymlinks(stagingDir, { rejectEscaping: false })
+            const escapingSet = new Set(symlinkCheck.escapingSymlinks)
             for (const removedLink of symlinkCheck.removedSymlinks) {
-              warnings.push(`Removed symlink: ${removedLink}`)
+              if (!escapingSet.has(removedLink)) warnings.push(`Removed symlink: ${removedLink}`)
             }
+            const escapingWarning = formatEscapingSymlinkWarning(symlinkCheck.escapingSymlinks)
+            if (escapingWarning) warnings.push(escapingWarning)
 
             // Walk full tree: enforce permissions for uid 10001:10001 and extract dependencies/schemas.
             const walked = walkClonedRepo(stagingDir, secrets, maxFileBytes, warnings)
