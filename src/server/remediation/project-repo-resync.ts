@@ -5,13 +5,11 @@
  * Shared by the manual per-repo Re-sync RPC (`app/rpc/sources.ts`) and the automatic scan-start sync
  * (`./scan-start-repo-sync.ts`) so the clone / spec-invalidation logic never forks into two paths.
  */
-import * as drizzle from 'drizzle-orm'
-import * as tables from '../storage/schema.ts'
 import type { Store } from '../store.ts'
 import { projectReposDir, syncGithubRepos } from './github-repo-sync.ts'
 import type { GithubSyncOptions } from './github-repo-sync.ts'
 
-export type ProjectRepoResyncStore = Pick<Store, 'db' | 'directory' | 'event' | 'listProjectSpecs' | 'project' | 'upsertProjectSpecRaw'>
+export type ProjectRepoResyncStore = Pick<Store, 'directory' | 'event' | 'project' | 'projectsRepo' | 'upsertProjectSpecRaw'>
 
 export interface ProjectRepoResyncOptions extends GithubSyncOptions {
   signal?: AbortSignal
@@ -46,26 +44,12 @@ function sameCommitSha(a: string | null | undefined, b: string | null | undefine
 
 /** Delete `<fullName>:*` repo-derived specs for a project, keeping `keepNames`. Returns the removed count. */
 export function purgeRepoDerivedSpecs(
-  db: Pick<Store, 'db' | 'listProjectSpecs'>,
+  db: Pick<Store, 'projectsRepo'>,
   projectId: string,
   fullName: string,
   keepNames?: ReadonlySet<string>,
 ): number {
-  const prefix = `${fullName}:`
-  let removed = 0
-  for (const spec of db.listProjectSpecs(projectId)) {
-    if (!spec.name.startsWith(prefix)) continue
-    if (keepNames && keepNames.has(spec.name)) continue
-    db.db
-      .delete(tables.projectSpecs)
-      .where(drizzle.and(
-        drizzle.eq(tables.projectSpecs.projectId, projectId),
-        drizzle.eq(tables.projectSpecs.id, spec.id),
-      ))
-      .run()
-    removed += 1
-  }
-  return removed
+  return db.projectsRepo.purgeProjectSpecsByPrefix(projectId, `${fullName}:`, keepNames)
 }
 
 export async function resyncProjectRepo(

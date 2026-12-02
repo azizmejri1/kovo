@@ -5,7 +5,6 @@
  * Implementations live in:
  * - `./github-auth.ts`: OAuth Device Flow, PAT/App vault credentials, appSlug/installUrl, `/user/installations` & repo listing
  * - `./github-repo-sync.ts`: shallow git clone, file classification, manifest/lockfile parsers, commit-diff mining
- * - `./scan-start-repo-sync.ts`: bounded scan-start refresh of linked repos + scanned-SHA pinning
  */
 
 export {
@@ -58,8 +57,6 @@ export {
   readRepoCommitDiffs,
   syncGithubRepos,
 } from './github-repo-sync.ts'
-
-export { syncLinkedReposAtScanStart } from './scan-start-repo-sync.ts'
 
 export type {
   GithubSyncOptions,

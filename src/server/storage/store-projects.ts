@@ -334,6 +334,18 @@ export class ProjectsRepository {
     return created
   }
 
+  /** Delete repo-derived specs (`<namePrefix>*`) for a project, keeping `keepNames`. Returns the removed count. */
+  purgeProjectSpecsByPrefix(projectId: string, namePrefix: string, keepNames?: ReadonlySet<string>): number {
+    const ids = this.listProjectSpecs(projectId)
+      .filter(spec => spec.name.startsWith(namePrefix) && !keepNames?.has(spec.name))
+      .map(spec => spec.id)
+    if (!ids.length) return 0
+    this.session.db.delete(tables.projectSpecs).where(and(
+      eq(tables.projectSpecs.projectId, projectId), inArray(tables.projectSpecs.id, ids),
+    )).run()
+    return ids.length
+  }
+
   deleteProjectSpec(input: { requestId: string; projectId: string; specId: string }) {
     return this.session.operate(input, () => {
       this.project(input.projectId)

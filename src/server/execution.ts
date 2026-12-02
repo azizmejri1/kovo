@@ -79,7 +79,8 @@ export { HOP_CONTINUATION_DIRECTIVE, MAX_WORKSPACE_DIGEST_BYTES, buildWorkspaceS
 import { ExecVerifier } from './verify/inline/exec-verify.ts'
 import { ExecWorkerRunner, type ExecBrokeredTransportContext } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
-import { listMountedRepos, parseDependenciesFromFile, projectReposDir, syncLinkedReposAtScanStart } from './remediation/github-connector.ts'
+import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './remediation/github-connector.ts'
+import { syncLinkedReposAtScanStart } from './remediation/scan-start-repo-sync.ts'
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
@@ -181,11 +182,7 @@ import {
   type Store,
 } from './store.ts'
 import type { DifferentialProbeClass } from './surface-engine.ts'
-import {
-  consumeBurstInstance,
-  planTier3ApprovalTargets,
-  registerStateChangeGrant,
-} from './tier3-approval.ts'
+import { consumeBurstInstance, planTier3ApprovalTargets, registerStateChangeGrant } from './tier3-approval.ts'
 import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from './runtime/sandbox/worker-backend.ts'
 export { DEFAULT_OOB_DRAIN_MS, OOB_DRAIN_POLL_MS, resolveOobDrainMs } from './orchestration/assignments/oob-drain.ts'
 export { selectRankedProbeTargets, type Phase0GraphwireExtras, type Phase0ProbePlanSummary } from './orchestration/frontier/probe-plan.ts'
