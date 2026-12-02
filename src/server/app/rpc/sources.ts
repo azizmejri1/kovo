@@ -2,18 +2,16 @@
  * RPC handlers for project sources: mounted GitHub repos (list / unlink / re-sync) and spec editing
  * (`src/actions-sources.ts`). Repo-derived specs are named `<owner>/<repo>:<path>` and purged on unlink.
  */
-import * as drizzle from 'drizzle-orm'
 import { and, eq, ne } from 'drizzle-orm'
 import { assetOriginForEnvironment } from '../../../domain.ts'
 import { redact } from '../../redact.ts'
 import {
   listProjectMountedRepos,
-  projectReposDir,
-  syncGithubRepos,
   unlinkProjectMountedRepo,
   unlinkProjectMountedRepoLocked,
 } from '../../remediation/github-repo-sync.ts'
 import type { GithubSyncOptions, UnlinkMountedRepoResult } from '../../remediation/github-repo-sync.ts'
+import { purgeRepoDerivedSpecs, resyncProjectRepo as resyncLinkedRepo } from '../../remediation/project-repo-resync.ts'
 import * as tables from '../../storage/schema.ts'
 import type { Store } from '../../store.ts'
 import type { ActionContext } from '../action-context.ts'
@@ -29,32 +27,6 @@ interface UpdateProjectSpecInput {
   kind: 'openapi' | 'graphql' | 'routes' | 'notes'
   origin?: string | null
   content: string
-}
-
-function purgeRepoDerivedSpecs(
-  db: Store,
-  projectId: string,
-  fullName: string,
-  drizzle: typeof import('drizzle-orm'),
-  tables: typeof import('../../storage/schema.ts'),
-  keepNames?: ReadonlySet<string>,
-): number {
-  const prefix = `${fullName}:`
-  const specs = db.listProjectSpecs(projectId)
-  let removed = 0
-  for (const spec of specs) {
-    if (!spec.name.startsWith(prefix)) continue
-    if (keepNames && keepNames.has(spec.name)) continue
-    db.db
-      .delete(tables.projectSpecs)
-      .where(drizzle.and(
-        drizzle.eq(tables.projectSpecs.projectId, projectId),
-        drizzle.eq(tables.projectSpecs.id, spec.id),
-      ))
-      .run()
-    removed += 1
-  }
-  return removed
 }
 
 /**
@@ -73,7 +45,7 @@ export function unlinkProjectRepoInStore(
     db.project(projectId)
     result = unlinkProjectMountedRepo(db.directory, projectId, repoSlug)
   }
-  const removedSpecsCount = purgeRepoDerivedSpecs(db, projectId, result.fullName, drizzle, tables)
+  const removedSpecsCount = purgeRepoDerivedSpecs(db, projectId, result.fullName)
   if (result.unlinked || removedSpecsCount > 0) {
     db.event(null, 'repo.unlinked', `Unlinked repository ${result.fullName}.`, {
       projectId,
@@ -84,51 +56,15 @@ export function unlinkProjectRepoInStore(
   return result
 }
 
+/** Manual per-repo Re-sync: delegates to the single authoritative `resyncProjectRepo` primitive (remediation layer). */
 export async function resyncProjectRepoInStore(
   db: Store,
   projectId: string,
   repoSlug: string,
   options: GithubSyncOptions = {},
 ) {
-  db.project(projectId)
-  const synced = await syncGithubRepos([repoSlug], undefined, {
-    dataDir: db.directory,
-    cloneDir: projectReposDir(db.directory, projectId),
-    historyDepth: 1,
-    ...options,
-  })
-  const repo = synced[0]
-  if (!repo) {
-    throw new Error(`Repository "${repoSlug}" could not be synced.`)
-  }
-  let specsImported = 0
-  const importedNames = new Set<string>()
-  for (const spec of repo.specs) {
-    db.upsertProjectSpecRaw(projectId, {
-      name: spec.name,
-      kind: spec.kind,
-      content: spec.content,
-    })
-    importedNames.add(spec.name)
-    specsImported += 1
-  }
-  const staleSpecsRemoved = purgeRepoDerivedSpecs(db, projectId, repo.fullName, drizzle, tables, importedNames)
-  db.event(null, 'repo.resynced', `Re-synced repository ${repo.fullName}.`, {
-    projectId,
-    repoSlug: repo.fullName,
-    specsImported,
-    staleSpecsRemoved,
-    dependenciesExtracted: repo.dependencies.length,
-  })
-  return {
-    fullName: repo.fullName,
-    defaultBranch: repo.defaultBranch,
-    commitSha: repo.commitSha ?? null,
-    filesCount: repo.files.length,
-    dependenciesCount: repo.dependencies.length,
-    specsImported,
-    warnings: repo.warnings,
-  }
+  const { specsUnchanged: _specsUnchanged, ...result } = await resyncLinkedRepo(db, projectId, repoSlug, options)
+  return result
 }
 
 export function updateProjectSpecInStore(
