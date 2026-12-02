@@ -18,6 +18,10 @@
  * reaches the origin), durable `agent-sessions/<sessionId>.sqlite` transcript read back through
  * `readWorkerSession`, and the built Workflow UI renders the turns with ZERO
  * "no durable transcript was recorded".
+ *
+ * Wall time is dominated by Phase-0's fixed dead-host detection on the tarpit (3 sequential 8s probe timeouts in
+ * `phase0-recon.ts`); the v9 leg itself is sub-second because it inherits that verdict and never re-probes the host.
+ * Diagnostics: `KOVO_L1_SHOT=<png>` overrides the screenshot path, `KOVO_L1_KEEP_DIR=1` keeps the data dir.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
