@@ -22,6 +22,11 @@ on:
         required: false
         default: ''
         type: string
+      publish_npm:
+        description: 'Publish @kovo-sh/cli to npm via OIDC --provenance'
+        required: false
+        default: true
+        type: boolean
 
 permissions: {}
 
@@ -783,4 +788,125 @@ jobs:
             if [[ -n "$PROMOTE_FROM" ]]; then
               echo "- **Promoted by digest from:** \`${PROMOTE_FROM}\`"
             fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # @kovo-sh/cli: zero-dependency launcher pinned to this release's image tag. Published with npm
+  # Trusted Publishing (OIDC `id-token: write`) + SLSA `--provenance`; no long-lived npm token exists.
+  # No `environment: release` here: approve-and-tag already enforced the human approval gate.
+  publish-cli:
+    name: Publish @kovo-sh/cli to npm (OIDC provenance)
+    needs: [prepare, approve-and-tag, publish-containers, promote-containers, publish-release]
+    if: ${{ !cancelled() && inputs.publish_npm != false && needs.publish-release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Test @kovo-sh/cli (hermetic, zero-dep, asset parity)
+        run: node --test tests/kovo-cli.test.ts
+
+      - name: Stamp version and verify image pin + package hygiene
+        id: stamp
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+          PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
+          MINOR_TAG: ${{ needs.prepare.outputs.minor_tag }}
+        run: |
+          set -euo pipefail
+          VERSION_NO_V="${RELEASE_TAG#v}"
+          if [[ ! "$VERSION_NO_V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag '${RELEASE_TAG}' is not a v-prefixed semver."
+            exit 1
+          fi
+          npm_version="$(npm --version)"
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$npm_version"; then
+            echo "::error::npm ${npm_version} is too old for OIDC Trusted Publishing (need >= 11.5.1)."
+            exit 1
+          fi
+          (cd packages/cli && npm version "$VERSION_NO_V" --no-git-tag-version --allow-same-version >/dev/null)
+          RELEASE_TAG="$RELEASE_TAG" node --input-type=module -e '
+            import { readFileSync } from "node:fs"
+            const { CLI_VERSION, DEFAULT_IMAGE_TAG, DEFAULT_KOVO_IMAGE, DEFAULT_WORKER_IMAGE } = await import("./packages/cli/src/version.mjs")
+            const pkg = JSON.parse(readFileSync("packages/cli/package.json", "utf8"))
+            const tag = process.env.RELEASE_TAG
+            const fail = msg => { console.error(`::error::${msg}`); process.exit(1) }
+            if (DEFAULT_IMAGE_TAG !== tag) fail(`DEFAULT_IMAGE_TAG ${DEFAULT_IMAGE_TAG} !== ${tag}`)
+            if (CLI_VERSION !== pkg.version) fail("CLI_VERSION drifted from package.json")
+            if (DEFAULT_KOVO_IMAGE !== `ghcr.io/kovo-sh/kovo:${tag}`) fail("kovo image pin drifted")
+            if (DEFAULT_WORKER_IMAGE !== `ghcr.io/kovo-sh/kovo-worker:${tag}`) fail("kovo-worker image pin drifted")
+            for (const key of ["dependencies", "optionalDependencies", "peerDependencies", "bundleDependencies", "bundledDependencies"]) {
+              const v = pkg[key]
+              if (v !== undefined && Object.keys(v).length !== 0) fail(`@kovo-sh/cli must have zero ${key}`)
+            }
+            const lifecycle = ["preinstall", "install", "postinstall", "prepare", "prepublish", "prepublishOnly", "prepack", "postpack", "publish", "postpublish"]
+            const bad = lifecycle.filter(s => pkg.scripts?.[s] !== undefined)
+            if (bad.length) fail(`@kovo-sh/cli must have no lifecycle scripts (found ${bad.join(", ")})`)
+            if (pkg.publishConfig?.provenance !== true || pkg.publishConfig?.access !== "public") fail("publishConfig must be { access: public, provenance: true }")
+          '
+          cmp docker-compose.yml packages/cli/assets/docker-compose.yml
+          cmp docker/chromium-seccomp.json packages/cli/assets/chromium-seccomp.json
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            NPM_DIST_TAG="next"
+          elif [[ "$PUBLISH_LATEST" == "true" ]]; then
+            NPM_DIST_TAG="latest"
+          else
+            # Maintenance release that must not move `latest` (dist-tags may not parse as semver ranges).
+            NPM_DIST_TAG="release-${MINOR_TAG}"
+          fi
+          {
+            echo "version_no_v=${VERSION_NO_V}"
+            echo "dist_tag=${NPM_DIST_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify npm pack contents
+        working-directory: packages/cli
+        run: |
+          set -euo pipefail
+          npm pack --dry-run --json --ignore-scripts > "$RUNNER_TEMP/pack.json"
+          node -e '
+            const [pack] = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"))
+            const allowed = /^(package\.json|README\.md|LICENSE|bin\/kovo\.mjs|src\/[a-z-]+\.mjs|assets\/(docker-compose\.yml|chromium-seccomp\.json))$/
+            const stray = pack.files.map(f => f.path).filter(p => !allowed.test(p))
+            if (stray.length) { console.error(`::error::Unexpected files in @kovo-sh/cli tarball: ${stray.join(", ")}`); process.exit(1) }
+            for (const need of ["bin/kovo.mjs", "src/cli.mjs", "assets/docker-compose.yml", "assets/chromium-seccomp.json", "LICENSE", "README.md"]) {
+              if (!pack.files.some(f => f.path === need)) { console.error(`::error::@kovo-sh/cli tarball is missing ${need}`); process.exit(1) }
+            }
+            console.log(`${pack.id}: ${pack.files.length} files, ${pack.size} bytes`)
+          ' "$RUNNER_TEMP/pack.json"
+
+      - name: Publish @kovo-sh/cli with provenance
+        working-directory: packages/cli
+        env:
+          VERSION_NO_V: ${{ steps.stamp.outputs.version_no_v }}
+          NPM_DIST_TAG: ${{ steps.stamp.outputs.dist_tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if npm view "@kovo-sh/cli@${VERSION_NO_V}" version >/dev/null 2>&1; then
+            echo "@kovo-sh/cli@${VERSION_NO_V} is already published; skipping (re-run)."
+            status="already published"
+          else
+            npm publish --provenance --access public --tag "$NPM_DIST_TAG"
+            status="published"
+          fi
+          {
+            echo "## npm: \`@kovo-sh/cli@${VERSION_NO_V}\` (${status})"
+            echo ""
+            echo "- **dist-tag:** \`${NPM_DIST_TAG}\`"
+            echo "- **Pinned images:** \`ghcr.io/kovo-sh/kovo:${RELEASE_TAG}\`, \`ghcr.io/kovo-sh/kovo-worker:${RELEASE_TAG}\`"
+            echo "- **Provenance:** npm Trusted Publishing (OIDC) + SLSA build provenance"
+            echo "- **Try it:** \`npx @kovo-sh/cli@${VERSION_NO_V} up\`"
           } >> "$GITHUB_STEP_SUMMARY"
