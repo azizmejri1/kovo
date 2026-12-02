@@ -887,7 +887,7 @@ export interface OwnScopeGuardParams {
   termEx: HydratableEntry | undefined; terminalCtrl: HydratableEntry | undefined; attackerTenants: ReadonlySet<string>; personaRoleLabels?: Readonly<Record<string, string>>
   ownTenantOnly: boolean; hasForeignTenantData: boolean; reflectedTenantOnly?: boolean; hasPostMutation: boolean; hasV8Oracle: boolean; isReadOnlyDir: boolean
   hasTermDerivedCrypto: boolean; hasVerifiedTermStateTransition: boolean; hasVerifiedTermValueBinding: boolean
-  hopCount?: number; upstreamEntries?: readonly HydratableEntry[]; preChainControlIds?: readonly string[]; entriesById?: ReadonlyMap<string, HydratableEntry>; /* R4-H-6: credential identity, canonical account, DAG-minted terminal credential, `state_precondition` ablation ids */ sameCred?: (a: HydratableEntry, b: HydratableEntry) => boolean; sameAccount?: (a: HydratableEntry, b: HydratableEntry) => boolean; termMintedCred?: boolean; statePreconditionCtrlIds?: ReadonlySet<string>; verifiedAnonSentinelDiff?: boolean; verifiedNextActionDenialDiff?: boolean
+  hopCount?: number; upstreamEntries?: readonly HydratableEntry[]; preChainControlIds?: readonly string[]; entriesById?: ReadonlyMap<string, HydratableEntry>; /* R4-H-6: credential identity, canonical account, DAG-minted terminal credential, `state_precondition` ablation ids */ sameCred?: (a: HydratableEntry, b: HydratableEntry) => boolean; sameAccount?: (a: HydratableEntry, b: HydratableEntry) => boolean; termMintedCred?: boolean; statePreconditionCtrlIds?: ReadonlySet<string>; verifiedAnonSentinelDiff?: boolean
 }
 /** access_differential own-scope guard: rejects own-tenant directory/collection reads, reflected-only tenant reads, plain self-service collection creates, and own-org business_logic without an explicit delta, unless a v8/primitive oracle or a post-mutation readback already proved out-of-scope impact. */
 export function evaluateOwnScopeTerminalGuard(p: OwnScopeGuardParams): string | null {
@@ -922,7 +922,7 @@ export function evaluateOwnScopeTerminalGuard(p: OwnScopeGuardParams): string | 
   }
   const hasNonScopeDynamicSeg = segs.some((seg, i) => !TENANT_SCOPE_SEG_RE.test(segs[i - 1] ?? '') && DYNAMIC_SEG_RE.test(seg))
   // Plain self-service create: collection POST whose response exposes no protected (sensitive-key) data.
-  const isPlainCollectionCreate = term.step.method.toUpperCase() === 'POST' && !hasNonScopeDynamicSeg && !chainInducedFlip && !p.verifiedAnonSentinelDiff && !(p.verifiedNextActionDenialDiff && !ownOrgScoped) && !scanPayloadShape(guardJson(term)).hasSensitive
+  const isPlainCollectionCreate = term.step.method.toUpperCase() === 'POST' && !hasNonScopeDynamicSeg && !chainInducedFlip && !p.verifiedAnonSentinelDiff && !scanPayloadShape(guardJson(term)).hasSensitive
   const unattributedOwnCreate = ownOrgScoped || (!p.hasForeignTenantData && !pathTargetsForeignTenant && !p.isCrossTenantCls)
   const noWriteDelta = !p.hasTermDerivedCrypto && !p.hasVerifiedTermStateTransition
   if (unattributedOwnCreate && isPlainCollectionCreate && noWriteDelta && (isAccessOrLogic || (p.isPrivEscCls && !hasEscalatedCapDelta))) return 'terminal_impact_unproven: plain own-org POST resource creation requires a verified v8 oracle family, postChainReadbackExchangeIds proving unauthorized persisted impact, forged cryptographic signature, or verified state_transition_binding.'

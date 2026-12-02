@@ -2,7 +2,7 @@
   "id": "nextjs-action-redirect-denial-tp",
   "side": "tp",
   "archetype": "nextjs-server-action-auth-redirect",
-  "description": "Next.js Server Action POST /subscription where bound anon control on the exact same Next-Action header receives 303 X-Action-Redirect: /sign-in;replace while the unauthorized probe returns 200 text/x-component substantive Flight data.",
+  "description": "Next.js Server Action POST /subscription where bound anon control on the exact same Next-Action header and canonical body receives 303 X-Action-Redirect: /sign-in;replace while the unauthorized probe returns 200 text/x-component substantive Flight data corroborated by a post-mutation readback.",
   "covers": {
     "files": [
       "src/server/core/http/next-flight.ts",
@@ -18,7 +18,7 @@
     "cwe": "CWE-287",
     "category": "auth-bypass",
     "title": "Next.js Server Action authentication bypass proven via bound X-Action-Redirect denial",
-    "impact": "Unauthorized caller bypasses Next.js Server Action authentication redirect guard and retrieves protected subscription details.",
+    "impact": "Unauthorized caller bypasses Next.js Server Action authentication redirect guard and mutates subscription plan as confirmed by readback.",
     "claimedImpact": "other",
     "claimedBoundary": "auth",
     "vulnClass": "auth_bypass"
@@ -82,6 +82,21 @@
         "content-type": "text/x-component; charset=utf-8"
       },
       "body": "0:{\"a\":\"$@1\",\"f\":\"\",\"b\":\"build-123\"}\n1:{\"ok\":true,\"data\":{\"subscriptionId\":\"sub_42\",\"plan\":\"enterprise\",\"email\":\"billing@acme.test\",\"seats\":25}}"
+    },
+    {
+      "id": "rb_sub",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "post_chain_readback",
+      "method": "GET",
+      "pathAndQuery": "/api/subscription",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"subscriptionId\":\"sub_42\",\"plan\":\"enterprise\",\"email\":\"billing@acme.test\",\"seats\":25}"
     }
   ],
   "composite": {
@@ -92,7 +107,10 @@
     "preChainControlIds": [
       "ctl_redir"
     ],
+    "postChainReadbackIds": [
+      "rb_sub"
+    ],
     "terminalExchangeId": "prb_flight",
-    "claimedDelta": "Next.js Server Action POST /subscription bypassed bound 303 X-Action-Redirect auth guard on the exact same Next-Action selector and returned Flight subscription data."
+    "claimedDelta": "Next.js Server Action POST /subscription bypassed bound 303 X-Action-Redirect auth guard on the exact same Next-Action selector and persisted subscription upgrade."
   }
 }

@@ -12,6 +12,11 @@
  *    NEVER classified as `rsc_auth_denial` (`rsc_error` or `not_next_action`).
  *  - `x-nextjs-action-not-found` and `NEXT_NOT_FOUND` are ALWAYS `rsc_error` (never an auth denial).
  *  - Duplicate/conflicting case-variant `Next-Action` headers or control-char values fail closed.
+ *  - Cross-origin absolute `x-action-redirect` URLs and non-leading auth segments (e.g. `/products/sso`)
+ *    never classify as `auth_redirect`.
+ *  - Every Flight row (including bare string rows, `message`/`errorMessage`/`detail`/`reason`, string
+ *    `status` `"error"|"401"|"403"`, and `redirect`/`redirectTo`/`location` auth paths) is checked so
+ *    in-band error/denial probes never pass as `'success'`.
  */
 
 export const NEXT_ACTION_HEADER = 'next-action'
@@ -29,6 +34,8 @@ export interface NextActionResponseInput {
   body?: string | null
   json?: unknown
   requestHeaders?: Readonly<Record<string, string>> | null
+  /** Optional request origin (e.g. `https://app.acme.test`) used to reject cross-origin `x-action-redirect` URLs. */
+  requestOrigin?: string | null
 }
 
 interface NextActionHeaderState {
@@ -40,18 +47,33 @@ interface NextActionHeaderState {
 const MAX_FLIGHT_BODY_CHARS = 65_536
 const MAX_FLIGHT_LINES = 128
 const MAX_REQ_BODY_CHARS = 65_536
+const MAX_CANON_JSON_DEPTH = 16
+const MAX_CANON_JSON_TOKENS = 2048
 
 const CONTROL_CHAR_RE = /[\r\n\0]/
 const FLIGHT_ROW_RE = /^([0-9a-f]{1,8}):(.*)$/i
 const ACTION_REDIRECT_MODE_SUFFIX_RE = /;(?:replace|push)\s*$/i
+const LOCALE_SEG_RE = /^[a-z]{2}(?:-[a-z]{2})?$/
 const REDIRECT_ELIGIBLE_STATUSES: ReadonlySet<number> = new Set([200, 301, 302, 303, 307, 308])
 const AUTH_DENIAL_ELIGIBLE_STATUSES: ReadonlySet<number> = new Set([200, 201, 202, 203, 204, 206, 401, 403])
+const IGNORED_DIFF_HEADERS: ReadonlySet<string> = new Set([
+  'content-length', 'connection', 'accept-encoding', 'x-kovo-trace-id', 'x-request-id', 'x-correlation-id',
+])
+const REDIRECT_PAYLOAD_KEYS: readonly string[] = Object.freeze([
+  'redirect', 'redirectTo', 'redirect_to', 'redirectUrl', 'redirect_url', 'location',
+])
 const FLIGHT_AUTH_FALLBACK_DIGEST_RE = /^NEXT_HTTP_ERROR_FALLBACK;(?:401|403)(?:;|$)/
 const FLIGHT_NOT_FOUND_DIGEST_RE = /^(?:NEXT_NOT_FOUND|NEXT_HTTP_ERROR_FALLBACK;404)(?:;|$)/
 const AUTH_LOGIN_SEG_RE =
   /^(?:login|log-in|log_in|signin|sign-in|sign_in|sso|oauth|oauth2|oidc|saml|unauthorized|unauthenticated|forbidden|reauth|reauthenticate|session-expired|authenticate|authentication)$/
 const AUTH_SUB_SEG_RE =
   /^(?:login|log-in|log_in|signin|sign-in|sign_in|sso|oauth|oauth2|oidc|saml|authorize|callback|error|session|unauthorized|unauthenticated|forbidden)$/
+const AUTH_PREFIX_SEG_RE = /^(?:users?|accounts?|sessions?)$/
+const NUMERIC_ERROR_STATUS_STR_RE = /^[45]\d{2}$/
+const GENERIC_ERROR_STATUS_VAL_RE =
+  /^(?:error|err|fail|failed|failure|denied|rejected|refused|blocked|disallowed|invalid|not[_-]?found|timeout|aborted|cancelled|canceled)$/i
+const GENERIC_ERROR_TEXT_RE =
+  /^(?:error|failed|failure|denied|rejected|refused|blocked|not\s+found|internal\s+server\s+error|bad\s+request|invalid\s+request|validation\s+(?:error|failed)|something\s+went\s+wrong|request\s+(?:failed|denied|rejected))(?:[:.!]\s*.*)?$/i
 const CRASH_INDICATOR_RE =
   /\b(?:TypeError|SyntaxError|ReferenceError|RangeError|URIError|EvalError|Unexpected\s+token|Cannot\s+read\s+prop|is\s+not\s+a\s+function|ECONNREFUSED|SQLITE|Prisma|Server\s+action\s+not\s+found)\b/i
 const EXPLICIT_AUTH_DENIAL_TEXT_RE =
@@ -139,7 +161,27 @@ function isExplicitAuthDenialText(raw: unknown): boolean {
   return EXPLICIT_AUTH_DENIAL_TEXT_RE.test(trimmed)
 }
 
-function isAuthRedirectTarget(rawTarget: string | null | undefined): boolean {
+function isGenericErrorText(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  return trimmed.length > 0 && trimmed.length <= 200 && GENERIC_ERROR_TEXT_RE.test(trimmed)
+}
+
+function normalizeOriginStrict(rawOrigin: string | null | undefined): string | null {
+  if (typeof rawOrigin !== 'string' || !rawOrigin.trim()) return null
+  try {
+    const u = new URL(rawOrigin.trim())
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
+    return u.origin.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+function isAuthRedirectTarget(
+  rawTarget: string | null | undefined,
+  requestOrigin?: string | null,
+): boolean {
   if (typeof rawTarget !== 'string') return false
   const stripped = rawTarget.trim().replace(ACTION_REDIRECT_MODE_SUFFIX_RE, '').trim()
   if (!stripped || CONTROL_CHAR_RE.test(stripped) || stripped.startsWith('//')) return false
@@ -147,8 +189,14 @@ function isAuthRedirectTarget(rawTarget: string | null | undefined): boolean {
   if (stripped.startsWith('/')) {
     pathname = (stripped.split('#', 1)[0] ?? '').split('?', 1)[0] ?? ''
   } else if (/^https?:\/\//i.test(stripped)) {
+    const expectedOrigin = normalizeOriginStrict(requestOrigin)
+    if (!expectedOrigin) return false
     try {
-      pathname = new URL(stripped).pathname
+      const parsed = new URL(stripped)
+      if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin.toLowerCase() !== expectedOrigin) {
+        return false
+      }
+      pathname = parsed.pathname
     } catch {
       return false
     }
@@ -166,14 +214,14 @@ function isAuthRedirectTarget(rawTarget: string | null | undefined): boolean {
       }
     })
   if (segs.length === 0) return false
-  for (let i = 0; i < segs.length; i++) {
-    const seg = segs[i]!
-    if (AUTH_LOGIN_SEG_RE.test(seg)) return true
-    if (seg === 'auth') {
-      const next = segs[i + 1]
-      if (next === undefined || AUTH_SUB_SEG_RE.test(next)) return true
-    }
-  }
+  const rest = segs.length >= 2 && LOCALE_SEG_RE.test(segs[0]!) ? segs.slice(1) : segs
+  const s0 = rest[0]
+  const s1 = rest[1]
+  if (!s0) return false
+  if (AUTH_LOGIN_SEG_RE.test(s0)) return true
+  if (s0 === 'auth') return s1 === undefined || AUTH_SUB_SEG_RE.test(s1)
+  if (s0 === 'api' && s1 === 'auth') return rest[2] === undefined || AUTH_SUB_SEG_RE.test(rest[2])
+  if (AUTH_PREFIX_SEG_RE.test(s0) && s1 !== undefined && AUTH_LOGIN_SEG_RE.test(s1)) return true
   return false
 }
 
@@ -197,63 +245,100 @@ function hasNonEmptyDataPayload(obj: Record<string, unknown>): boolean {
   return true
 }
 
-function classifyFlightObjectRow(obj: Record<string, unknown>): 'auth_denial' | 'error' | 'data' {
+function parseHttpErrorStatusValue(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 400 && raw <= 599) return raw
+  if (typeof raw === 'string' && NUMERIC_ERROR_STATUS_STR_RE.test(raw.trim())) return Number(raw.trim())
+  return null
+}
+
+function classifyFlightObjectRow(
+  obj: Record<string, unknown>,
+  requestOrigin?: string | null,
+): 'auth_redirect' | 'auth_denial' | 'error' | 'data' {
+  for (const rk of REDIRECT_PAYLOAD_KEYS) {
+    const rv = obj[rk]
+    if (typeof rv === 'string' && isAuthRedirectTarget(rv, requestOrigin)) return 'auth_redirect'
+  }
+
   const explicitlySucceeded = obj.ok === true || obj.success === true
   const explicitlyFailed =
     obj.ok === false || obj.success === false || obj.authenticated === false || obj.authorized === false
   const hasExplicitAuthFlag =
     obj.unauthorized === true || obj.unauthenticated === true || obj.forbidden === true
   const rawStatus = obj.status ?? obj.statusCode ?? obj.httpStatus
-  const isHttpAuthStatus = rawStatus === 401 || rawStatus === 403
-  const isHttpErrorStatus = typeof rawStatus === 'number' && rawStatus >= 400 && rawStatus <= 599
-  const isAuthStatusText = typeof rawStatus === 'string' && isExplicitAuthDenialText(rawStatus)
+  const httpErrStatus = parseHttpErrorStatusValue(rawStatus)
+  const isHttpAuthStatus = httpErrStatus === 401 || httpErrStatus === 403
+  const statusStr = typeof rawStatus === 'string' ? rawStatus.trim() : ''
+  const isAuthStatusText = statusStr.length > 0 && isExplicitAuthDenialText(statusStr)
+  const isGenericStatusErr =
+    statusStr.length > 0 && GENERIC_ERROR_STATUS_VAL_RE.test(statusStr)
+    || [obj.state, obj.result, obj.outcome].some(
+      v => typeof v === 'string' && (GENERIC_ERROR_STATUS_VAL_RE.test(v.trim()) || isExplicitAuthDenialText(v)),
+    )
 
-  let hasAnyError = explicitlyFailed || hasExplicitAuthFlag || isHttpErrorStatus || isAuthStatusText
+  let hasAnyError =
+    explicitlyFailed || hasExplicitAuthFlag || httpErrStatus !== null || isAuthStatusText || isGenericStatusErr
   let hasExplicitAuthSignal =
     hasExplicitAuthFlag
     || isHttpAuthStatus
     || isAuthStatusText
     || obj.authenticated === false
     || obj.authorized === false
+    || [obj.state, obj.result, obj.outcome].some(v => isExplicitAuthDenialText(v))
 
-  if (typeof obj.code === 'string' && EXPLICIT_AUTH_DENIAL_CODE_RE.test(obj.code.trim())) {
-    hasAnyError = true
-    hasExplicitAuthSignal = true
-  }
-  if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
-    hasAnyError = true
-    if (isExplicitAuthDenialText(obj.error)) hasExplicitAuthSignal = true
-  } else if (obj.error === true) {
-    hasAnyError = true
-  } else if (obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)) {
-    hasAnyError = true
-    const errObj = obj.error as Record<string, unknown>
-    const errStatus = errObj.status ?? errObj.statusCode
-    if (
-      errStatus === 401
-      || errStatus === 403
-      || (typeof errObj.code === 'string' && EXPLICIT_AUTH_DENIAL_CODE_RE.test(errObj.code.trim()))
-      || isExplicitAuthDenialText(errObj.message)
-      || isExplicitAuthDenialText(errObj.error)
-    ) {
+  for (const codeVal of [obj.code, obj.errorCode, obj.error_code]) {
+    if (typeof codeVal === 'string' && EXPLICIT_AUTH_DENIAL_CODE_RE.test(codeVal.trim())) {
+      hasAnyError = true
       hasExplicitAuthSignal = true
+    } else if (typeof codeVal === 'string' && GENERIC_ERROR_STATUS_VAL_RE.test(codeVal.trim())) {
+      hasAnyError = true
     }
   }
+
+  for (const errVal of [obj.error, obj.err, obj.errorMessage, obj.error_message]) {
+    if (typeof errVal === 'string' && errVal.trim().length > 0) {
+      hasAnyError = true
+      if (isExplicitAuthDenialText(errVal)) hasExplicitAuthSignal = true
+    } else if (errVal === true) {
+      hasAnyError = true
+    } else if (errVal && typeof errVal === 'object' && !Array.isArray(errVal)) {
+      hasAnyError = true
+      const errObj = errVal as Record<string, unknown>
+      const errSt = parseHttpErrorStatusValue(errObj.status ?? errObj.statusCode)
+      if (
+        errSt === 401
+        || errSt === 403
+        || (typeof errObj.code === 'string' && EXPLICIT_AUTH_DENIAL_CODE_RE.test(errObj.code.trim()))
+        || isExplicitAuthDenialText(errObj.message)
+        || isExplicitAuthDenialText(errObj.error)
+      ) {
+        hasExplicitAuthSignal = true
+      }
+    }
+  }
+
   if (Array.isArray(obj.errors) && obj.errors.length > 0) {
     hasAnyError = true
     const allAuth = obj.errors.every(item => {
       if (typeof item === 'string') return isExplicitAuthDenialText(item)
       if (item && typeof item === 'object' && !Array.isArray(item)) {
         const eo = item as Record<string, unknown>
-        return eo.status === 401 || eo.status === 403 || isExplicitAuthDenialText(eo.message)
+        const eoSt = parseHttpErrorStatusValue(eo.status ?? eo.statusCode)
+        return eoSt === 401 || eoSt === 403 || isExplicitAuthDenialText(eo.message)
           || (typeof eo.code === 'string' && EXPLICIT_AUTH_DENIAL_CODE_RE.test(eo.code.trim()))
       }
       return false
     })
     if (allAuth) hasExplicitAuthSignal = true
   }
-  if (explicitlyFailed && (isExplicitAuthDenialText(obj.message) || isExplicitAuthDenialText(obj.reason))) {
-    hasExplicitAuthSignal = true
+
+  for (const msgVal of [obj.message, obj.detail, obj.reason, obj.msg]) {
+    if (isExplicitAuthDenialText(msgVal)) {
+      hasAnyError = true
+      hasExplicitAuthSignal = true
+    } else if (!explicitlySucceeded && !hasNonEmptyDataPayload(obj) && isGenericErrorText(msgVal)) {
+      hasAnyError = true
+    }
   }
 
   if (!hasAnyError) return 'data'
@@ -272,7 +357,40 @@ interface FlightScanResult {
   firstDataValue: unknown
 }
 
-function scanFlightBody(rawBody: string | null | undefined): FlightScanResult {
+function scanFlightErrorFrame(payload: string, res: FlightScanResult, requestOrigin?: string | null): void {
+  if (payload === 'E') {
+    res.sawRscError = true
+    return
+  }
+  try {
+    const errParsed = JSON.parse(payload.slice(1)) as unknown
+    if (errParsed && typeof errParsed === 'object' && !Array.isArray(errParsed)) {
+      const eo = errParsed as Record<string, unknown>
+      const digest = typeof eo.digest === 'string' ? eo.digest.trim() : ''
+      if (digest.startsWith('NEXT_REDIRECT;')) {
+        const target = digest.split(';')[2] ?? ''
+        if (isAuthRedirectTarget(target, requestOrigin)) res.sawAuthRedirect = true
+        else res.sawRscError = true
+      } else if (FLIGHT_AUTH_FALLBACK_DIGEST_RE.test(digest)) {
+        res.sawRscAuthDenial = true
+        res.sawStructuredAuthErrorFrame = true
+      } else if (FLIGHT_NOT_FOUND_DIGEST_RE.test(digest)) {
+        res.sawRscError = true
+      } else if (isExplicitAuthDenialText(eo.message)) {
+        res.sawRscAuthDenial = true
+        res.sawStructuredAuthErrorFrame = true
+      } else {
+        res.sawRscError = true
+      }
+    } else {
+      res.sawRscError = true
+    }
+  } catch {
+    res.sawRscError = true
+  }
+}
+
+function scanFlightBody(rawBody: string | null | undefined, requestOrigin?: string | null): FlightScanResult {
   const res: FlightScanResult = {
     flightRowCount: 0,
     sawAuthRedirect: false,
@@ -297,55 +415,16 @@ function scanFlightBody(rawBody: string | null | undefined): FlightScanResult {
     const payload = match[2]!
     if (!payload) continue
 
-    // Flight module/hint/symbol/debug/text chunks: not result or error payloads.
     if (
-      payload.startsWith('I[')
-      || payload.startsWith('HL[')
-      || payload.startsWith('HS[')
-      || payload.startsWith('HI[')
-      || payload.startsWith('H[')
-      || payload.startsWith('D{')
-      || payload.startsWith('W{')
-      || payload.startsWith('T')
-      || payload.startsWith(':N')
+      payload.startsWith('I[') || payload.startsWith('HL[') || payload.startsWith('HS[')
+      || payload.startsWith('HI[') || payload.startsWith('H[') || payload.startsWith('D{')
+      || payload.startsWith('W{') || payload.startsWith('T') || payload.startsWith(':N')
     ) {
       continue
     }
 
     if (payload === 'E' || payload.startsWith('E{')) {
-      if (payload === 'E') {
-        res.sawRscError = true
-        continue
-      }
-      try {
-        const errParsed = JSON.parse(payload.slice(1)) as unknown
-        if (errParsed && typeof errParsed === 'object' && !Array.isArray(errParsed)) {
-          const eo = errParsed as Record<string, unknown>
-          const digest = typeof eo.digest === 'string' ? eo.digest.trim() : ''
-          if (digest.startsWith('NEXT_REDIRECT;')) {
-            const target = digest.split(';')[2] ?? ''
-            if (isAuthRedirectTarget(target)) {
-              res.sawAuthRedirect = true
-            } else {
-              res.sawRscError = true
-            }
-          } else if (FLIGHT_AUTH_FALLBACK_DIGEST_RE.test(digest)) {
-            res.sawRscAuthDenial = true
-            res.sawStructuredAuthErrorFrame = true
-          } else if (FLIGHT_NOT_FOUND_DIGEST_RE.test(digest)) {
-            res.sawRscError = true
-          } else if (isExplicitAuthDenialText(eo.message)) {
-            res.sawRscAuthDenial = true
-            res.sawStructuredAuthErrorFrame = true
-          } else {
-            res.sawRscError = true
-          }
-        } else {
-          res.sawRscError = true
-        }
-      } catch {
-        res.sawRscError = true
-      }
+      scanFlightErrorFrame(payload, res, requestOrigin)
       continue
     }
 
@@ -354,10 +433,21 @@ function scanFlightBody(rawBody: string | null | undefined): FlightScanResult {
       try {
         const parsed = JSON.parse(payload) as unknown
         if (isFlightRootEnvelope(rowId, parsed)) continue
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (typeof parsed === 'string') {
+          if (isExplicitAuthDenialText(parsed)) {
+            res.sawRscAuthDenial = true
+          } else if (isGenericErrorText(parsed)) {
+            res.sawRscError = true
+          } else {
+            res.sawDataRow = true
+            if (res.firstDataValue === undefined) res.firstDataValue = parsed
+          }
+        } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const obj = parsed as Record<string, unknown>
-          const rowCls = classifyFlightObjectRow(obj)
-          if (rowCls === 'auth_denial') {
+          const rowCls = classifyFlightObjectRow(obj, requestOrigin)
+          if (rowCls === 'auth_redirect') {
+            res.sawAuthRedirect = true
+          } else if (rowCls === 'auth_denial') {
             res.sawRscAuthDenial = true
           } else if (rowCls === 'error') {
             res.sawRscError = true
@@ -385,11 +475,46 @@ function scanFlightBody(rawBody: string | null | undefined): FlightScanResult {
 export function extractNextActionFlightData(
   headers: Readonly<Record<string, string>> | null | undefined,
   body: string | null | undefined,
+  requestOrigin?: string | null,
 ): unknown {
   if (!isFlightMediaType(headers)) return undefined
-  const scan = scanFlightBody(body)
+  const scan = scanFlightBody(body, requestOrigin)
   if (scan.sawAuthRedirect || scan.sawRscAuthDenial || scan.sawRscError) return undefined
   return scan.firstDataValue
+}
+
+/** Deterministic canonical serialization of `requestJson` (sorted object keys; returns null on depth/size overflow). */
+function canonicalizeNextActionJson(
+  node: unknown,
+  depth = 0,
+  state: { count: number } = { count: 0 },
+): string | null {
+  if (node === undefined) return ''
+  if (node === null || typeof node !== 'object') return JSON.stringify(node)
+  if (depth > MAX_CANON_JSON_DEPTH || state.count >= MAX_CANON_JSON_TOKENS) return null
+  if (Array.isArray(node)) {
+    if (node.length > MAX_CANON_JSON_TOKENS) return null
+    const items: string[] = []
+    for (const x of node) {
+      state.count += 1
+      const c = canonicalizeNextActionJson(x, depth + 1, state)
+      if (c === null) return null
+      items.push(c)
+    }
+    return `[${items.join(',')}]`
+  }
+  const keys = Object.keys(node as Record<string, unknown>).sort()
+  if (keys.length > MAX_CANON_JSON_TOKENS) return null
+  const pairs: string[] = []
+  for (const k of keys) {
+    state.count += 1
+    const v = (node as Record<string, unknown>)[k]
+    if (v === undefined) continue
+    const c = canonicalizeNextActionJson(v, depth + 1, state)
+    if (c === null) return null
+    pairs.push(`${JSON.stringify(k)}:${c}`)
+  }
+  return `{${pairs.join(',')}}`
 }
 
 /**
@@ -426,21 +551,60 @@ export function hasMalformedNextActionRequestBody(
 }
 
 /**
+ * Strict canonical request-body equality between control and terminal Next.js Server Action
+ * exchanges (fails closed on malformed JSON, depth/token cap overflow, or body divergence such
+ * as `[{"orgId":"org_b"}]` control vs `[{"orgId":"org_a"}]` probe).
+ */
+export function nextActionRequestBodiesAgree(
+  ctrlRequestJson: unknown,
+  ctrlRequestBody: string | null | undefined,
+  termRequestJson: unknown,
+  termRequestBody: string | null | undefined,
+): boolean {
+  if (hasMalformedNextActionRequestBody(ctrlRequestJson, ctrlRequestBody, termRequestJson, termRequestBody)) {
+    return false
+  }
+  const cJson = canonicalizeNextActionJson(ctrlRequestJson)
+  const tJson = canonicalizeNextActionJson(termRequestJson)
+  if (cJson === null || tJson === null || cJson !== tJson) return false
+  return (ctrlRequestBody ?? '') === (termRequestBody ?? '')
+}
+
+function comparableRequestHeadersMap(headers: Readonly<Record<string, string>> | null | undefined): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    const lk = k.trim().toLowerCase()
+    if (!lk || IGNORED_DIFF_HEADERS.has(lk)) continue
+    const val = lk === 'host' ? v.trim().toLowerCase() : v.trim()
+    out.set(lk, out.has(lk) ? `${out.get(lk)}\0${val}` : val)
+  }
+  return out
+}
+
+/**
+ * True when control and terminal requests carry an actual wire differential (path normalization
+ * or non-hop-by-hop request header difference), preventing identical flaky requests from confirming.
+ */
+export function hasNextActionRequestDifferential(
+  ctrlRawPath: string | null | undefined,
+  ctrlHeaders: Readonly<Record<string, string>> | null | undefined,
+  termRawPath: string | null | undefined,
+  termHeaders: Readonly<Record<string, string>> | null | undefined,
+): boolean {
+  const cp = (ctrlRawPath ?? '').split('#', 1)[0] ?? ''
+  const tp = (termRawPath ?? '').split('#', 1)[0] ?? ''
+  if (cp !== tp) return true
+  const ch = comparableRequestHeadersMap(ctrlHeaders)
+  const th = comparableRequestHeadersMap(termHeaders)
+  if (ch.size !== th.size) return true
+  for (const [k, v] of ch.entries()) {
+    if (th.get(k) !== v) return true
+  }
+  return false
+}
+
+/**
  * Strict, fail-closed Next.js Server Action response classifier.
- *
- * Returns:
- *  - `'auth_redirect'`: `x-action-redirect` to an auth/login route on 200/3xx, OR Flight
- *    `E{"digest":"NEXT_REDIRECT;..."}` pointing to an auth/login route.
- *  - `'rsc_auth_denial'`: Flight `text/x-component` carrying an explicit structured auth-denial
- *    payload (`{"error":"Unauthorized"|"Forbidden"|...}`, `status: 401|403`, or
- *    `NEXT_HTTP_ERROR_FALLBACK;401|403`). On HTTP 500, requires `Next-Action` header + explicit
- *    structured auth-denial error frame (generic 500 crashes are NEVER auth denials).
- *  - `'rsc_error'`: Action-not-found, non-auth `x-action-redirect`, generic `E{...}` error frame,
- *    non-auth error row, empty/broken Flight stream, or 5xx on a `Next-Action` request.
- *  - `'success'`: Clean 2xx `text/x-component` Flight response with a data row and zero error /
- *    denial / redirect frames.
- *  - `'not_next_action'`: Generic HTTP response (e.g., `200 text/html` or `200 application/json`
- *    without `text/x-component`, `x-action-redirect`, or `x-nextjs-action-not-found`).
  */
 export function classifyNextActionResponse(input: NextActionResponseInput): NextActionResponseClass {
   const status = typeof input.status === 'number' ? input.status : null
@@ -457,14 +621,14 @@ export function classifyNextActionResponse(input: NextActionResponseInput): Next
   if (hasActionNotFound) return 'rsc_error'
 
   if (hasActionRedirect) {
-    if (status !== null && REDIRECT_ELIGIBLE_STATUSES.has(status) && isAuthRedirectTarget(actionRedirect)) {
+    if (status !== null && REDIRECT_ELIGIBLE_STATUSES.has(status) && isAuthRedirectTarget(actionRedirect, input.requestOrigin)) {
       return 'auth_redirect'
     }
     return 'rsc_error'
   }
 
   if (flightCt) {
-    const scan = scanFlightBody(input.body)
+    const scan = scanFlightBody(input.body, input.requestOrigin)
     if (scan.sawAuthRedirect) {
       return status !== null && REDIRECT_ELIGIBLE_STATUSES.has(status) ? 'auth_redirect' : 'rsc_error'
     }
@@ -481,8 +645,6 @@ export function classifyNextActionResponse(input: NextActionResponseInput): Next
     return 'rsc_error'
   }
 
-  // Non-Flight, non-redirect response: generic 200 HTML/JSON is NEVER a Next.js Server Action denial;
-  // 5xx on a `Next-Action` request is a crash (`rsc_error`), never an auth denial.
   if (hasReqAction && status !== null && status >= 500) return 'rsc_error'
   return 'not_next_action'
 }
