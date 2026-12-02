@@ -32,7 +32,7 @@ import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
-import { buildV9Grant, recordV9OriginCoverage } from './live-seam-helpers.ts'
+import { buildV9Grant, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, type V9PriorQuarantine } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
@@ -43,7 +43,7 @@ import type {
 import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 
-export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE } from './live-seam-helpers.ts'
+export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE, type V9PriorQuarantine } from './live-seam-helpers.ts'
 
 export type V9TerminationReason = 'completed' | 'budget_exhausted' | 'timed_out' | 'aborted'
 
@@ -63,6 +63,8 @@ export interface V9LiveSeamHost {
   /** Register the v9 worker as live-owned (claim registry) -> release. Only then is it marked `running`: an
    * unowned `running` row is reaped as "no live owner handle", so without this hook it stays `queued`. */
   readonly claimLiveAssignment?: (assignment: Assignment) => (() => void) | null
+  /** Planner quarantine verdicts known before v9 starts (Phase-0 dead hosts): timeout-class ones pre-trip the breaker. */
+  readonly priorQuarantine?: (run: Run) => readonly V9PriorQuarantine[]
 }
 
 const VALID_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
@@ -666,6 +668,7 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
   const grant = buildV9Grant(host, run, assignment.id, personas, secrets)
   const recordedExchanges: RecordedRequestExchange[] = []
   const breaker = new HostTimeoutBreaker(host.hostTimeouts)
+  try { seedV9BreakerFromPriorQuarantine(breaker, host.priorQuarantine?.(run) ?? [], approvedOrigins, (msg, detail) => host.storage.event(run.id, 'host.quarantined', msg, { assignmentId: assignment.id, ...detail })) } catch { /* advisory */ }
   const egress: V9EgressCtx = { host, run, assignmentId: assignment.id, grant, secrets, metrics, recordedExchanges, deadlineMs, breaker }
   const v9Transport = createV9BrokerTransport(egress), v9RaceTransport = createV9BrokerRaceTransport(egress)
   const v9TurnDriver = createV9TurnDriver({

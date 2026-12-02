@@ -1,7 +1,8 @@
 /**
  * V9 live-seam helpers (split out of `live-adapters.ts` to keep it under the layer file cap):
  * the broker `Grant` for a v9 run (scope/tier/approval callbacks + lossless denial audit meta),
- * the public Tier-3 state-change policy, and finalize-time per-origin coverage facts.
+ * the public Tier-3 state-change policy, planner dead-host inheritance for the per-host breaker,
+ * and finalize-time per-origin coverage facts.
  */
 import type { ResolvedPersona } from '../boundary/custody/vault.ts'
 import { authorizeStateChange, type StateChangeApprovalContext } from '../boundary/transport/approval-judge.ts'
@@ -89,5 +90,28 @@ export function recordV9OriginCoverage(host: V9LiveSeamHost, run: Run, primary: 
     if (worker !== primary) host.storage.updateWorker(worker.id, { status: st.quarantined ? 'failed' : 'complete', lease: null, leaseExpiresAt: null, outcome })
     host.storage.addFact(run, worker, { kind: 'note', origin: asset.origin, summary: `v9 origin coverage: ${outcome}`,
       data: { v9OriginStatus: st.quarantined ? 'quarantined' : 'probed', responses: st.responses, timeouts: st.timeouts }, secrets })
+  }
+}
+
+/** One planner quarantine verdict (structural subset of the planner's `QuarantinedOriginRecord`). */
+export interface V9PriorQuarantine { readonly origin: string; readonly source: string; readonly detail: string }
+
+const TIMEOUT_DETAIL_RE = /timeout|timed out/i
+
+/**
+ * Inherit Phase-0 dead-host verdicts that were proven by transport TIMEOUTS: pre-trip the v9 breaker so the
+ * sweep never re-pays a tarpit's timeouts (zero network, fail fast) and emit ONE `host.quarantined` per origin.
+ * Edge-protected/401-wall/fast-failing (5xx) verdicts are left alone: those hosts answer quickly and v9 may still probe them.
+ */
+export function seedV9BreakerFromPriorQuarantine(breaker: HostTimeoutBreaker, prior: readonly V9PriorQuarantine[], approvedOrigins: readonly string[],
+  emit: (message: string, detail: Record<string, string | number>) => void): void {
+  const approved = new Set(approvedOrigins.map(normalizeBreakerOrigin))
+  for (const q of prior) {
+    const key = normalizeBreakerOrigin(q.origin)
+    if (q.source !== 'phase0_dead_host' || !TIMEOUT_DETAIL_RE.test(q.detail) || !approved.has(key) || breaker.check(key).quarantined) continue
+    let rec: ReturnType<HostTimeoutBreaker['recordTimeout']> | undefined
+    for (let i = 0; i < breaker.maxConsecutiveTimeouts; i += 1) rec = breaker.recordTimeout(key, `inherited from ${q.source}: ${q.detail}`)
+    if (rec?.newlyQuarantined) emit(`Quarantined ${key} before the v9 sweep (${q.source}: ${q.detail.slice(0, 120)}); further probes fail fast.`,
+      { origin: key, consecutiveTimeouts: rec.count, reason: rec.reason ?? 'consecutive request timeouts', source: q.source, requestTimeoutMs: breaker.requestTimeoutMs })
   }
 }
