@@ -488,5 +488,5 @@ test('packaging artifacts (Dockerfile, .dockerignore, docker-compose.yml, docker
   assert.match(releaseWorkflow, /git merge-base --is-ancestor/)
   assert.match(releaseWorkflow, /uses:\s*\.\/\.github\/workflows\/docker-publish\.yml/)
   assert.match(releaseWorkflow, /needs:\s*\[prepare,\s*approve-and-tag\]/)
-  assert.match(releaseWorkflow, /needs:\s*\[prepare,\s*approve-and-tag,\s*publish-containers\]/)
+  assert.match(releaseWorkflow, /needs:\s*\[prepare,\s*approve-and-tag,\s*publish-containers,\s*promote-containers\]/)
 })

@@ -131,7 +131,7 @@ jobs:
           cache-to: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=kovo-server' || '' }}
           sbom: false
           provenance: false
-      - name: Production kovo container boot smoke (USER 10001, /health, SSR /, CLI, sibling worker over docker.sock)
+      - name: Production kovo container full-stack 0-LLM E2E smoke (compose parity, /health, SSR / + assets, CLI scan, real worker session, SSR run view)
         run: bash scripts/docker-prod-smoke.sh --kovo-image kovo-ci-smoke:local --worker-image kovo-worker:local
       - name: Resolve Playwright version for cache key
         id: pw-version

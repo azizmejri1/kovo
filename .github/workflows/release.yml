@@ -17,6 +17,11 @@ on:
         required: false
         default: true
         type: boolean
+      promote_from:
+        description: 'Promote-by-digest: existing prerelease tag (e.g. v0.0.5-rc.1) whose already-smoked GHCR images are re-tagged as final `version` with zero rebuild. Leave empty for a full build.'
+        required: false
+        default: ''
+        type: string
 
 permissions: {}
 
@@ -32,6 +37,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     outputs:
       version: ${{ steps.validate.outputs.version }}
       sha: ${{ steps.validate.outputs.sha }}
@@ -39,6 +45,10 @@ jobs:
       is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
       publish_latest: ${{ steps.validate.outputs.publish_latest }}
       minor_tag: ${{ steps.validate.outputs.minor_tag }}
+      promote_mode: ${{ steps.validate.outputs.promote_mode }}
+      promote_from: ${{ steps.validate.outputs.promote_from }}
+      kovo_digest: ${{ steps.promote-digests.outputs.kovo_digest }}
+      worker_digest: ${{ steps.promote-digests.outputs.worker_digest }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -53,12 +63,14 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_REF: ${{ inputs.ref }}
           INPUT_PUBLISH_LATEST: ${{ inputs.publish_latest }}
+          INPUT_PROMOTE_FROM: ${{ inputs.promote_from }}
         run: |
           set -euo pipefail
 
           version="$(printf '%s' "$INPUT_VERSION" | xargs)"
           ref="$(printf '%s' "$INPUT_REF" | xargs)"
           [[ -n "$ref" ]] || ref="main"
+          promote_from="$(printf '%s' "$INPUT_PROMOTE_FROM" | xargs)"
 
           if [[ ! "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "::error::Invalid version '${version}'. Expected strict semver with leading 'v' (e.g. v0.8.0 or v0.8.0-rc.1)."
@@ -83,9 +95,40 @@ jobs:
             fi
           fi
 
+          promote_mode="false"
+          if [[ -n "$promote_from" ]]; then
+            # Promote-by-digest: re-tag the exact, already-smoked prerelease images as the final release.
+            promote_mode="true"
+            if [[ ! "$promote_from" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
+              echo "::error::Invalid promote_from '${promote_from}'. Expected an existing prerelease tag such as v0.8.0-rc.1."
+              exit 1
+            fi
+            if [[ -n "$prerelease" ]]; then
+              echo "::error::promote_from requires a final (non-prerelease) target version such as v0.8.0, got '${version}'."
+              exit 1
+            fi
+            if [[ "${promote_from%%-*}" != "$version" ]]; then
+              echo "::error::promote_from '${promote_from}' must be a prerelease of '${version}' (same MAJOR.MINOR.PATCH)."
+              exit 1
+            fi
+          fi
+
           git fetch --tags --prune origin
 
-          if [[ "$ref" != refs/* ]] && git rev-parse --verify "refs/remotes/origin/${ref}^{commit}" >/dev/null 2>&1; then
+          if [[ "$promote_mode" == "true" ]]; then
+            if ! git rev-parse -q --verify "refs/tags/${promote_from}" >/dev/null 2>&1; then
+              echo "::error::promote_from tag '${promote_from}' does not exist on origin."
+              exit 1
+            fi
+            sha="$(git rev-list -n 1 "refs/tags/${promote_from}")"
+            if [[ "$ref" != "main" ]]; then
+              ref_sha="$(git rev-parse --verify "${ref}^{commit}" 2>/dev/null || git rev-parse --verify "refs/remotes/origin/${ref}^{commit}" 2>/dev/null || true)"
+              if [[ "$ref_sha" != "$sha" ]]; then
+                echo "::error::ref '${ref}' does not resolve to promote_from '${promote_from}' commit ${sha}. Leave ref as 'main' when promoting."
+                exit 1
+              fi
+            fi
+          elif [[ "$ref" != refs/* ]] && git rev-parse --verify "refs/remotes/origin/${ref}^{commit}" >/dev/null 2>&1; then
             sha="$(git rev-parse --verify "refs/remotes/origin/${ref}^{commit}")"
           elif git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
             sha="$(git rev-parse --verify "${ref}^{commit}")"
@@ -118,7 +161,12 @@ jobs:
           owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           subject="$(git show -s --format='%s' "$sha")"
           author="$(git show -s --format='%an <%ae>' "$sha")"
-          prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "$sha" 2>/dev/null || true)"
+          if [[ "$promote_mode" == "true" ]]; then
+            # The promoted commit carries its own prerelease tag; summarize against the previous final release.
+            prev_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' "$sha" 2>/dev/null || true)"
+          else
+            prev_tag="$(git describe --tags --abbrev=0 --match 'v*' "$sha" 2>/dev/null || true)"
+          fi
 
           tags_list="\`${version}\`"
           if [[ -n "$minor_tag" ]]; then
@@ -142,6 +190,11 @@ jobs:
             echo "| Verify Kovo CI | [Passing run](${verify_url}) |"
             echo "| Container tags | ${tags_list} |"
             echo "| Images | \`ghcr.io/${owner}/kovo\`, \`ghcr.io/${owner}/kovo-worker\` |"
+            if [[ "$promote_mode" == "true" ]]; then
+              echo "| Mode | Promote-by-digest from \`${promote_from}\` (no rebuild; candidate-smoke + publish-containers skipped) |"
+            else
+              echo "| Mode | Full build (candidate-smoke + multi-arch publish) |"
+            fi
             echo ""
             if [[ -n "$prev_tag" ]]; then
               echo "### Commits since \`${prev_tag}\`"
@@ -163,14 +216,85 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
             echo "publish_latest=${publish_latest}"
             echo "minor_tag=${minor_tag}"
+            echo "promote_mode=${promote_mode}"
+            echo "promote_from=${promote_from}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx (promote mode)
+        if: steps.validate.outputs.promote_mode == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR read-only (promote mode)
+        if: steps.validate.outputs.promote_mode == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve verified multi-arch digests of promote_from images (fail closed)
+        id: promote-digests
+        if: steps.validate.outputs.promote_mode == 'true'
+        env:
+          PROMOTE_FROM: ${{ steps.validate.outputs.promote_from }}
+          RELEASE_SHA: ${{ steps.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          raw="$(mktemp)"
+          for image in kovo kovo-worker; do
+            repo="ghcr.io/${owner}/${image}"
+            if ! docker buildx imagetools inspect --raw "${repo}:${PROMOTE_FROM}" > "$raw"; then
+              echo "::error::Manifest ${repo}:${PROMOTE_FROM} is missing. Promote only a prerelease published by this workflow."
+              exit 1
+            fi
+            digest="sha256:$(sha256sum < "$raw" | awk '{print $1}')"
+            media_type="$(jq -r '.mediaType // ""' "$raw")"
+            if [[ "$media_type" != "application/vnd.oci.image.index.v1+json" && "$media_type" != "application/vnd.docker.distribution.manifest.list.v2+json" ]]; then
+              echo "::error::${repo}:${PROMOTE_FROM} is not a multi-arch index (mediaType '${media_type}')."
+              exit 1
+            fi
+            platforms="$(jq -r '[.manifests[] | select(.platform.os == "linux") | "\(.platform.os)/\(.platform.architecture)"] | unique | join(",")' "$raw")"
+            for platform in linux/amd64 linux/arm64; do
+              if [[ ",${platforms}," != *",${platform},"* ]]; then
+                echo "::error::${repo}:${PROMOTE_FROM} (${digest}) lacks ${platform} (has '${platforms}')."
+                exit 1
+              fi
+            done
+            # Inspect by digest (not tag) so the label check binds to exactly the manifest promoted later.
+            mapfile -t revisions < <(docker buildx imagetools inspect "${repo}@${digest}" --format '{{json .Image}}' \
+              | jq -r '."linux/amd64", ."linux/arm64" | .config.Labels["org.opencontainers.image.revision"] // ""')
+            if [[ "${#revisions[@]}" -ne 2 ]]; then
+              echo "::error::Could not read linux/amd64 + linux/arm64 image configs of ${repo}@${digest}."
+              exit 1
+            fi
+            for rev in "${revisions[@]}"; do
+              if [[ "$rev" != "$RELEASE_SHA" ]]; then
+                echo "::error::${repo}@${digest} revision label is '${rev}', not ${PROMOTE_FROM} commit ${RELEASE_SHA}."
+                exit 1
+              fi
+            done
+            key="$( [[ "$image" == "kovo" ]] && echo kovo_digest || echo worker_digest )"
+            echo "${key}=${digest}" >> "$GITHUB_OUTPUT"
+            echo "| \`${image}\` | \`${repo}:${PROMOTE_FROM}\` | \`${digest}\` | ${platforms} |" >> "$RUNNER_TEMP/promote-digests.md"
+          done
+          {
+            echo ""
+            echo "### Promote-by-digest source images (verified: multi-arch, revision == \`${RELEASE_SHA}\`)"
+            echo ""
+            echo "| Image | Source tag | Manifest digest | Platforms |"
+            echo "| --- | --- | --- | --- |"
+            cat "$RUNNER_TEMP/promote-digests.md"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Pre-tag gate: boot the exact validated SHA's production containers BEFORE the human `release`
   # approval opens, before any git tag is pushed, and before `:latest` is touched. Builds locally
-  # (`load: true`) and pushes nothing to GHCR.
+  # (`load: true`) and pushes nothing to GHCR. Skipped in promote-by-digest mode: the promote_from
+  # prerelease's images already passed this gate (and the live release smoke) byte-for-byte.
   candidate-smoke:
     name: Pre-tag candidate container smoke
     needs: [prepare]
+    if: needs.prepare.outputs.promote_mode != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -234,7 +358,7 @@ jobs:
           KOVO_WORKER_IMAGE: kovo-worker:release-candidate
         run: bash scripts/docker-smoke.sh
 
-      - name: Smoke-test candidate production kovo container (health, SSR, CLI, sibling worker)
+      - name: Smoke-test candidate production kovo container (health, SSR + assets, CLI, 0-LLM scan E2E, real worker session)
         run: bash scripts/docker-prod-smoke.sh --kovo-image kovo:release-candidate --worker-image kovo-worker:release-candidate
 
       - name: Record candidate smoke result
@@ -249,9 +373,16 @@ jobs:
             echo "- \`kovo:release-candidate\` + \`kovo-worker:release-candidate\` booted cleanly (local build, nothing pushed, no tag created)."
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Always requires the second-party `release` environment approval, including promote-by-digest.
+  # candidate-smoke may only be `skipped` in promote mode (its images were already smoked as promote_from).
   approve-and-tag:
     name: Human release approval & push tag
     needs: [prepare, candidate-smoke]
+    if: >-
+      always()
+      && needs.prepare.result == 'success'
+      && (needs.candidate-smoke.result == 'success'
+        || (needs.candidate-smoke.result == 'skipped' && needs.prepare.outputs.promote_mode == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
@@ -291,9 +422,18 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
+          PROMOTE_FROM: ${{ needs.prepare.outputs.promote_from }}
         run: |
           set -euo pipefail
           git fetch --tags origin
+
+          if [[ -n "$PROMOTE_FROM" ]]; then
+            promote_sha="$(git rev-list -n 1 "refs/tags/${PROMOTE_FROM}" 2>/dev/null || true)"
+            if [[ "$promote_sha" != "$RELEASE_SHA" ]]; then
+              echo "::error::promote_from tag ${PROMOTE_FROM} now points to '${promote_sha}', expected ${RELEASE_SHA}."
+              exit 1
+            fi
+          fi
 
           existing_sha="$(git rev-list -n 1 "refs/tags/${RELEASE_VERSION}" 2>/dev/null || true)"
           if [[ -n "$existing_sha" ]]; then
@@ -307,7 +447,11 @@ jobs:
 
           git config user.name "kovo-release-bot[bot]"
           git config user.email "kovo-release-bot[bot]@users.noreply.github.com"
-          git tag -a "$RELEASE_VERSION" "$RELEASE_SHA" -m "Release ${RELEASE_VERSION}"
+          tag_message="Release ${RELEASE_VERSION}"
+          if [[ -n "$PROMOTE_FROM" ]]; then
+            tag_message="${tag_message} (promoted by digest from ${PROMOTE_FROM})"
+          fi
+          git tag -a "$RELEASE_VERSION" "$RELEASE_SHA" -m "$tag_message"
           git push origin "refs/tags/${RELEASE_VERSION}"
 
           {
@@ -316,11 +460,15 @@ jobs:
             echo "- **Version:** \`${RELEASE_VERSION}\`"
             echo "- **Commit:** \`${RELEASE_SHA}\`"
             echo "- **Updates \`:latest\`:** \`${PUBLISH_LATEST}\`"
+            if [[ -n "$PROMOTE_FROM" ]]; then
+              echo "- **Promoted by digest from:** \`${PROMOTE_FROM}\`"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   publish-containers:
     name: Build & publish multi-arch containers
     needs: [prepare, approve-and-tag]
+    if: needs.prepare.outputs.promote_mode != 'true'
     permissions:
       contents: read
       packages: write
@@ -332,9 +480,95 @@ jobs:
       ref: ${{ needs.prepare.outputs.sha }}
       publish_latest: ${{ needs.prepare.outputs.publish_latest == 'true' }}
 
+  # Promote-by-digest (~15s, zero rebuild): re-tag the EXACT promote_from multi-arch manifests that
+  # already passed candidate-smoke + the live release smoke. SBOM/provenance attestations are bound
+  # to the digest, so they carry over unchanged.
+  promote-containers:
+    name: Promote prerelease containers by digest
+    needs: [prepare, approve-and-tag]
+    if: >-
+      always()
+      && needs.prepare.result == 'success'
+      && needs.approve-and-tag.result == 'success'
+      && needs.prepare.outputs.promote_mode == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      kovo_digest: ${{ steps.promote.outputs.kovo_digest }}
+      worker_digest: ${{ steps.promote.outputs.worker_digest }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Re-tag exact promote_from manifests by digest (imagetools create, no rebuild)
+        id: promote
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          MINOR_TAG: ${{ needs.prepare.outputs.minor_tag }}
+          PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
+          PROMOTE_FROM: ${{ needs.prepare.outputs.promote_from }}
+          KOVO_DIGEST: ${{ needs.prepare.outputs.kovo_digest }}
+          WORKER_DIGEST: ${{ needs.prepare.outputs.worker_digest }}
+        run: |
+          set -euo pipefail
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          raw_digest() {
+            docker buildx imagetools inspect --raw "$1" | sha256sum | awk '{print "sha256:" $1}'
+          }
+          for image in kovo kovo-worker; do
+            repo="ghcr.io/${owner}/${image}"
+            if [[ "$image" == "kovo" ]]; then digest="$KOVO_DIGEST"; key="kovo_digest"; else digest="$WORKER_DIGEST"; key="worker_digest"; fi
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::prepare did not resolve a verified digest for ${repo}:${PROMOTE_FROM}."
+              exit 1
+            fi
+            # TOCTOU guard: the prerelease tag must still point at the digest verified before approval.
+            current="$(raw_digest "${repo}:${PROMOTE_FROM}")"
+            if [[ "$current" != "$digest" ]]; then
+              echo "::error::${repo}:${PROMOTE_FROM} moved from ${digest} to ${current} after prepare; refusing to promote."
+              exit 1
+            fi
+            TAGS=("${repo}:${RELEASE_VERSION}")
+            [[ -n "$MINOR_TAG" ]] && TAGS+=("${repo}:${MINOR_TAG}")
+            [[ "$PUBLISH_LATEST" == "true" ]] && TAGS+=("${repo}:latest")
+            TAG_ARGS=()
+            for tag in "${TAGS[@]}"; do TAG_ARGS+=(--tag "$tag"); done
+            docker buildx imagetools create "${TAG_ARGS[@]}" "${repo}@${digest}"
+            for tag in "${TAGS[@]}"; do
+              promoted="$(raw_digest "$tag")"
+              if [[ "$promoted" != "$digest" ]]; then
+                echo "::error::${tag} resolves to ${promoted}, expected the promoted digest ${digest}."
+                exit 1
+              fi
+            done
+            echo "${key}=${digest}" >> "$GITHUB_OUTPUT"
+            {
+              echo "- \`${repo}@${digest}\` -> $(printf '`%s` ' "${TAGS[@]}")"
+            } >> "$RUNNER_TEMP/promoted.md"
+          done
+          {
+            echo "## Promoted by digest from \`${PROMOTE_FROM}\` (no rebuild)"
+            echo ""
+            cat "$RUNNER_TEMP/promoted.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, approve-and-tag, publish-containers]
+    needs: [prepare, approve-and-tag, publish-containers, promote-containers]
+    if: >-
+      always()
+      && needs.approve-and-tag.result == 'success'
+      && (needs.publish-containers.result == 'success' || needs.promote-containers.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -347,11 +581,23 @@ jobs:
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
           PUBLISH_LATEST: ${{ needs.prepare.outputs.publish_latest }}
-          KOVO_DIGEST: ${{ needs.publish-containers.outputs.kovo_digest }}
-          WORKER_DIGEST: ${{ needs.publish-containers.outputs.worker_digest }}
+          PROMOTE_FROM: ${{ needs.prepare.outputs.promote_from }}
+          KOVO_DIGEST: ${{ needs.publish-containers.outputs.kovo_digest || needs.promote-containers.outputs.kovo_digest }}
+          WORKER_DIGEST: ${{ needs.publish-containers.outputs.worker_digest || needs.promote-containers.outputs.worker_digest }}
         run: |
           set -euo pipefail
           owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+
+          for digest in "$KOVO_DIGEST" "$WORKER_DIGEST"; do
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::Missing published manifest digest; refusing to publish release notes without the digest table."
+              exit 1
+            fi
+          done
+          provenance_note=""
+          if [[ -n "$PROMOTE_FROM" ]]; then
+            provenance_note="Promoted by digest from \`${PROMOTE_FROM}\`: byte-identical to the prerelease images that passed candidate-smoke and the live release smoke (no rebuild)."
+          fi
 
           if gh release view "$RELEASE_VERSION" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             release_url="$(gh release view "$RELEASE_VERSION" --repo "${GITHUB_REPOSITORY}" --json url --jq .url)"
@@ -363,6 +609,7 @@ jobs:
           ## Container Images
 
           Multi-arch (\`linux/amd64\`, \`linux/arm64\`) images published to GHCR with SBOMs and build provenance attestations:
+          ${provenance_note}
 
           | Image | Reference | Multi-arch Manifest Digest |
           | --- | --- | --- |
@@ -404,4 +651,7 @@ jobs:
             echo "- **Commit:** \`${RELEASE_SHA}\`"
             echo "- **kovo digest:** \`${KOVO_DIGEST}\`"
             echo "- **kovo-worker digest:** \`${WORKER_DIGEST}\`"
+            if [[ -n "$PROMOTE_FROM" ]]; then
+              echo "- **Promoted by digest from:** \`${PROMOTE_FROM}\`"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
