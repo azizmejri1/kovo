@@ -22,7 +22,6 @@
  * Defensive QA framing: falsifies static headers, window rollovers, multi-replica counters, and request asymmetry fail-closed.
  */
 import {
-  getHeaderCI,
   isHostVerifiedExchangeWitness,
   normalizeHttpOrigin,
   type HostVerifiedExchangeWitness,
@@ -172,8 +171,25 @@ function diffNonXffHeaderName(a: Readonly<Record<string, string>> | null | undef
   return null
 }
 
+function getUniqueHeaderCI(
+  headers: Readonly<Record<string, string>> | null | undefined,
+  targetLower: string,
+): { readonly ok: boolean; readonly value: string | null } {
+  if (!headers || typeof headers !== 'object') return { ok: true, value: null }
+  let found: string | null = null
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.trim().toLowerCase() !== targetLower) continue
+    if (typeof v !== 'string') return { ok: false, value: null }
+    if (found !== null) return { ok: false, value: null }
+    found = v
+  }
+  return { ok: true, value: found }
+}
+
 function parseXffHeader(headers: Readonly<Record<string, string>> | null | undefined): { readonly present: boolean; readonly valid: boolean; readonly parsed: ParsedXff | null } {
-  const raw = getHeaderCI(headers, 'x-forwarded-for')
+  const hdr = getUniqueHeaderCI(headers, 'x-forwarded-for')
+  if (!hdr.ok) return { present: true, valid: false, parsed: null }
+  const raw = hdr.value
   if (raw === null) return { present: false, valid: true, parsed: null }
   const trimmed = raw.trim()
   if (!trimmed) return { present: true, valid: false, parsed: null }
@@ -406,9 +422,15 @@ function parseStructuredRateLimitPolicy(raw: string): ParsedStructuredRateLimitP
 }
 
 function extractRemaining(headers: Readonly<Record<string, string>> | null | undefined): { readonly ok: boolean; readonly value: number | null; readonly reason?: string } {
-  const stdRaw = getHeaderCI(headers, 'ratelimit-remaining')
-  const xRaw = getHeaderCI(headers, 'x-ratelimit-remaining')
-  const structRaw = getHeaderCI(headers, 'ratelimit')
+  const stdHdr = getUniqueHeaderCI(headers, 'ratelimit-remaining')
+  const xHdr = getUniqueHeaderCI(headers, 'x-ratelimit-remaining')
+  const structHdr = getUniqueHeaderCI(headers, 'ratelimit')
+  if (!stdHdr.ok) return { ok: false, value: null, reason: 'duplicate_ratelimit_remaining_header' }
+  if (!xHdr.ok) return { ok: false, value: null, reason: 'duplicate_x_ratelimit_remaining_header' }
+  if (!structHdr.ok) return { ok: false, value: null, reason: 'duplicate_ratelimit_header' }
+  const stdRaw = stdHdr.value
+  const xRaw = xHdr.value
+  const structRaw = structHdr.value
   if (stdRaw === null && xRaw === null && structRaw === null) return { ok: false, value: null, reason: 'missing' }
   const stdVal = stdRaw !== null ? parseNonNegInt(stdRaw) : null
   const xVal = xRaw !== null ? parseNonNegInt(xRaw) : null
@@ -427,10 +449,15 @@ function extractRemaining(headers: Readonly<Record<string, string>> | null | und
 }
 
 function extractLimitPolicy(headers: Readonly<Record<string, string>> | null | undefined): string | null {
-  const std = getHeaderCI(headers, 'ratelimit-limit')
-  const x = getHeaderCI(headers, 'x-ratelimit-limit')
-  const structRaw = getHeaderCI(headers, 'ratelimit')
-  const pol = getHeaderCI(headers, 'ratelimit-policy')
+  const stdHdr = getUniqueHeaderCI(headers, 'ratelimit-limit')
+  const xHdr = getUniqueHeaderCI(headers, 'x-ratelimit-limit')
+  const structHdr = getUniqueHeaderCI(headers, 'ratelimit')
+  const polHdr = getUniqueHeaderCI(headers, 'ratelimit-policy')
+  if (!stdHdr.ok || !xHdr.ok || !structHdr.ok || !polHdr.ok) return null
+  const std = stdHdr.value
+  const x = xHdr.value
+  const structRaw = structHdr.value
+  const pol = polHdr.value
   const quotas: number[] = []
   for (const raw of [std, x]) {
     if (raw === null) continue
@@ -469,13 +496,17 @@ function earliestBaselineExpiryMs(baseline: readonly XffRateLimitExchange[]): { 
   const consider = (ms: number): void => { if (earliest === null || ms < earliest) earliest = ms }
   for (const ex of baseline) {
     for (const name of ['ratelimit-reset', 'x-ratelimit-reset'] as const) {
-      const raw = getHeaderCI(ex.responseHeaders, name)
+      const hdr = getUniqueHeaderCI(ex.responseHeaders, name)
+      if (!hdr.ok) return { ok: false, earliestMs: null, reason: `duplicate_${name}` }
+      const raw = hdr.value
       if (raw === null) continue
       const val = parseNonNegInt(raw)
       if (val === null) return { ok: false, earliestMs: null, reason: `invalid_${name}` }
       consider(val >= MIN_EPOCH_MS ? val : val >= EPOCH_SECONDS_THRESHOLD ? val * 1000 : ex.ts + val * 1000)
     }
-    const structured = getHeaderCI(ex.responseHeaders, 'ratelimit')
+    const structuredHdr = getUniqueHeaderCI(ex.responseHeaders, 'ratelimit')
+    if (!structuredHdr.ok) return { ok: false, earliestMs: null, reason: 'duplicate_ratelimit_header' }
+    const structured = structuredHdr.value
     if (structured !== null) {
       const parsed = parseStructuredRateLimit(structured)
       if (!parsed.ok) return { ok: false, earliestMs: null, reason: parsed.reason ?? 'invalid_ratelimit_header' }
@@ -486,7 +517,9 @@ function earliestBaselineExpiryMs(baseline: readonly XffRateLimitExchange[]): { 
       }
     }
     if (ex.status === 429) {
-      const retryRaw = getHeaderCI(ex.responseHeaders, 'retry-after')
+      const retryHdr = getUniqueHeaderCI(ex.responseHeaders, 'retry-after')
+      if (!retryHdr.ok) return { ok: false, earliestMs: null, reason: 'duplicate_retry_after' }
+      const retryRaw = retryHdr.value
       if (retryRaw !== null) {
         const delta = parseNonNegInt(retryRaw)
         if (delta !== null) consider(ex.ts + delta * 1000)
@@ -522,6 +555,7 @@ export function evaluateXffRateLimitBypass(input: XffRateLimitBypassInput): Mode
 
   // 1. Custody, distinct IDs, epoch-ms timestamps, identical target/actor/credential/body/egressIp/non-XFF headers/policy
   const seenIds = new Set<string>()
+  const traceIds: Array<string | null> = []
   let expectedOrigin: string | null = null, expectedMethod: string | null = null, expectedPath: string | null = null
   let expectedActor: string | null = null, expectedCredFp: string | null = null
   let expectedBodyHash: string | null = null, expectedEgressIp: string | null = null, expectedHeadersKey: string | null = null, expectedLimit: string | null = null
@@ -550,6 +584,15 @@ export function evaluateXffRateLimitBypass(input: XffRateLimitBypassInput): Mode
     if (!egressIp) return fail('xff_invalid_egress_ip', ['broker_attested_egress_ip'], `Exchange ${role} requires a valid broker-attested egressIp.`)
     const limit = extractLimitPolicy(ex.responseHeaders)
     if (!limit) return fail('xff_missing_or_invalid_limit_policy', ['consistent_ratelimit_limit_policy'], `Exchange ${role} requires a valid RateLimit / RateLimit-Limit / X-RateLimit-Limit / RateLimit-Policy header.`)
+    const traceHdr = getUniqueHeaderCI(ex.requestHeaders, 'x-kovo-trace-id')
+    if (!traceHdr.ok) return fail('xff_trace_id_partition', ['consistent_or_per_request_trace_id'], `Exchange ${role} carries duplicate case-variant x-kovo-trace-id headers.`, { role })
+    if (traceHdr.value !== null) {
+      const trimmedTrace = traceHdr.value.trim()
+      if (!trimmedTrace || HEADER_CTL_RE.test(trimmedTrace)) return fail('xff_trace_id_partition', ['consistent_or_per_request_trace_id'], `Exchange ${role} carries an empty or malformed x-kovo-trace-id header.`, { role })
+      traceIds.push(trimmedTrace)
+    } else {
+      traceIds.push(null)
+    }
     const headersKey = canonicalNonXffHeaders(ex.requestHeaders)
 
     if (expectedOrigin === null) {
@@ -565,6 +608,27 @@ export function evaluateXffRateLimitBypass(input: XffRateLimitBypassInput): Mode
         return fail(ALT_IP_HEADERS.has(diffHdr) ? 'xff_alt_ip_header_asymmetry' : 'xff_request_headers_asymmetric', ['identical_non_xff_request_headers'], `Exchange ${role} differs from baseline on non-XFF request header "${diffHdr}".`, { role, header: diffHdr })
       }
       if (limit !== expectedLimit) return fail('xff_limit_policy_mismatch', ['identical_ratelimit_limit_policy'], `Exchange ${role} RateLimit-Limit/Policy (${limit}) differs from baseline (${expectedLimit}).`)
+    }
+  }
+
+  // 1b. Per-request x-kovo-trace-id nonce invariant: all absent, all identical, or all pairwise distinct
+  const presentTraceIds = traceIds.filter((v): v is string => v !== null)
+  if (presentTraceIds.length > 0) {
+    if (presentTraceIds.length !== all.length) {
+      return fail(
+        'xff_trace_id_partition',
+        ['consistent_or_per_request_trace_id'],
+        `x-kovo-trace-id presence mismatch across sequence (${presentTraceIds.length}/${all.length} exchanges carried x-kovo-trace-id).`,
+      )
+    }
+    const exactUnique = new Set(presentTraceIds).size
+    const lowerUnique = new Set(presentTraceIds.map(v => v.toLowerCase())).size
+    if (exactUnique !== 1 && lowerUnique !== all.length) {
+      return fail(
+        'xff_trace_id_partition',
+        ['consistent_or_per_request_trace_id'],
+        `x-kovo-trace-id values are partially reused across exchanges (${exactUnique} distinct values across ${all.length} exchanges); bucket isolation may be trace-ID keyed.`,
+      )
     }
   }
 

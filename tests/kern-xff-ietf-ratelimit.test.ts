@@ -162,7 +162,7 @@ describe('IETF draft-7/8 RateLimit & x-kovo-trace-id (@kernel)', () => {
     assert.equal(depleted.rejectedBy, null)
   })
 
-  it('TP (x-kovo-trace-id): ignores per-request x-kovo-trace-id case-insensitively while still catching real header asymmetry', () => {
+  it('TP (x-kovo-trace-id): admits all-distinct or all-identical x-kovo-trace-id case-insensitively while still catching real header asymmetry', () => {
     const withTraces = evaluateXffRateLimitBypass({
       baseline: [
         makeExchange({ hostWitness: witness('tr-b1'), ts: NOW_MS, requestHeaders: { 'content-type': 'application/json', 'X-Kovo-Trace-Id': 'trace-001' }, responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' } }),
@@ -184,12 +184,40 @@ describe('IETF draft-7/8 RateLimit & x-kovo-trace-id (@kernel)', () => {
       postSpoofControl: makeExchange({
         hostWitness: witness('tr-c1'),
         ts: NOW_MS + 2500,
-        requestHeaders: { 'content-type': 'application/json' },
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-006' },
         responseHeaders: { RateLimit: 'limit=100, remaining=96, reset=58' },
       }),
     })
     assert.equal(withTraces.confirmed, true)
     assert.equal(withTraces.rejectedBy, null)
+
+    const allIdenticalTrace = evaluateXffRateLimitBypass({
+      baseline: [
+        makeExchange({ hostWitness: witness('tri-b1'), ts: NOW_MS, requestHeaders: { 'content-type': 'application/json', 'X-Kovo-Trace-Id': 'same-trace' }, responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' } }),
+        makeExchange({ hostWitness: witness('tri-b2'), ts: NOW_MS + 500, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'same-trace' }, responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' } }),
+        makeExchange({ hostWitness: witness('tri-b3'), ts: NOW_MS + 1000, requestHeaders: { 'content-type': 'application/json', 'X-KOVO-TRACE-ID': 'same-trace' }, responseHeaders: { RateLimit: 'limit=100, remaining=97, reset=59' } }),
+      ],
+      spoofed: makeExchange({
+        hostWitness: witness('tri-s1'),
+        ts: NOW_MS + 1500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'same-trace', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' },
+      }),
+      spoofedFollowUp: makeExchange({
+        hostWitness: witness('tri-s2'),
+        ts: NOW_MS + 2000,
+        requestHeaders: { 'content-type': 'application/json', 'X-Kovo-Trace-Id': 'same-trace', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' },
+      }),
+      postSpoofControl: makeExchange({
+        hostWitness: witness('tri-c1'),
+        ts: NOW_MS + 2500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'same-trace' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=96, reset=58' },
+      }),
+    })
+    assert.equal(allIdenticalTrace.confirmed, true)
+    assert.equal(allIdenticalTrace.rejectedBy, null)
 
     const withAltIpAndTrace = evaluateXffRateLimitBypass(makeDraft7Input({
       baseline: [
@@ -203,10 +231,123 @@ describe('IETF draft-7/8 RateLimit & x-kovo-trace-id (@kernel)', () => {
         requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-d', 'X-Real-IP': '198.51.100.42', 'X-Forwarded-For': '198.51.100.42' },
         responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' },
       }),
+      spoofedFollowUp: makeExchange({
+        hostWitness: witness('trf-s2'),
+        ts: NOW_MS + 2000,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-e', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' },
+      }),
+      postSpoofControl: makeExchange({
+        hostWitness: witness('trf-c1'),
+        ts: NOW_MS + 2500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-f' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=96, reset=58' },
+      }),
     }))
     assert.equal(withAltIpAndTrace.confirmed, false)
     assert.equal(withAltIpAndTrace.rejectedBy, 'xff_alt_ip_header_asymmetry')
     assert.equal(withAltIpAndTrace.evidence.header, 'x-real-ip')
+  })
+
+  it('FP (x-kovo-trace-id partition guards): rejects A/B split, presence mismatch, partial reuse, and duplicate case-variant trace headers with xff_trace_id_partition', () => {
+    // (a) A/B split: baseline+control=trace-A, spoofed+followUp=trace-B
+    const abSplit = evaluateXffRateLimitBypass({
+      baseline: [
+        makeExchange({ hostWitness: witness('ab-b1'), ts: NOW_MS, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-A' }, responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' } }),
+        makeExchange({ hostWitness: witness('ab-b2'), ts: NOW_MS + 500, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-A' }, responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' } }),
+        makeExchange({ hostWitness: witness('ab-b3'), ts: NOW_MS + 1000, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-A' }, responseHeaders: { RateLimit: 'limit=100, remaining=97, reset=59' } }),
+      ],
+      spoofed: makeExchange({
+        hostWitness: witness('ab-s1'),
+        ts: NOW_MS + 1500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-B', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' },
+      }),
+      spoofedFollowUp: makeExchange({
+        hostWitness: witness('ab-s2'),
+        ts: NOW_MS + 2000,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-B', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' },
+      }),
+      postSpoofControl: makeExchange({
+        hostWitness: witness('ab-c1'),
+        ts: NOW_MS + 2500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-A' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=96, reset=58' },
+      }),
+    })
+    assert.equal(abSplit.confirmed, false)
+    assert.equal(abSplit.rejectedBy, 'xff_trace_id_partition')
+
+    // (b) Presence mismatch: baseline+control present, spoofed+followUp absent
+    const presenceMismatch = evaluateXffRateLimitBypass({
+      baseline: [
+        makeExchange({ hostWitness: witness('pm-b1'), ts: NOW_MS, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-001' }, responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' } }),
+        makeExchange({ hostWitness: witness('pm-b2'), ts: NOW_MS + 500, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-002' }, responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' } }),
+        makeExchange({ hostWitness: witness('pm-b3'), ts: NOW_MS + 1000, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-003' }, responseHeaders: { RateLimit: 'limit=100, remaining=97, reset=59' } }),
+      ],
+      spoofed: makeExchange({
+        hostWitness: witness('pm-s1'),
+        ts: NOW_MS + 1500,
+        requestHeaders: { 'content-type': 'application/json', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' },
+      }),
+      spoofedFollowUp: makeExchange({
+        hostWitness: witness('pm-s2'),
+        ts: NOW_MS + 2000,
+        requestHeaders: { 'content-type': 'application/json', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' },
+      }),
+      postSpoofControl: makeExchange({
+        hostWitness: witness('pm-c1'),
+        ts: NOW_MS + 2500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-004' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=96, reset=58' },
+      }),
+    })
+    assert.equal(presenceMismatch.confirmed, false)
+    assert.equal(presenceMismatch.rejectedBy, 'xff_trace_id_partition')
+
+    // (c) Partial reuse: distinct baseline, but spoofed & followUp share one trace ID
+    const partialReuse = evaluateXffRateLimitBypass({
+      baseline: [
+        makeExchange({ hostWitness: witness('pr-b1'), ts: NOW_MS, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-001' }, responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' } }),
+        makeExchange({ hostWitness: witness('pr-b2'), ts: NOW_MS + 500, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-002' }, responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' } }),
+        makeExchange({ hostWitness: witness('pr-b3'), ts: NOW_MS + 1000, requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-003' }, responseHeaders: { RateLimit: 'limit=100, remaining=97, reset=59' } }),
+      ],
+      spoofed: makeExchange({
+        hostWitness: witness('pr-s1'),
+        ts: NOW_MS + 1500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-dup', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' },
+      }),
+      spoofedFollowUp: makeExchange({
+        hostWitness: witness('pr-s2'),
+        ts: NOW_MS + 2000,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-dup', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=98, reset=60' },
+      }),
+      postSpoofControl: makeExchange({
+        hostWitness: witness('pr-c1'),
+        ts: NOW_MS + 2500,
+        requestHeaders: { 'content-type': 'application/json', 'x-kovo-trace-id': 'trace-006' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=96, reset=58' },
+      }),
+    })
+    assert.equal(partialReuse.confirmed, false)
+    assert.equal(partialReuse.rejectedBy, 'xff_trace_id_partition')
+
+    // (d) Duplicate case-variant x-kovo-trace-id headers on a single exchange
+    const dupCaseTrace = evaluateXffRateLimitBypass(makeDraft7Input({
+      spoofed: makeExchange({
+        hostWitness: witness('dc-s1'),
+        ts: NOW_MS + 1500,
+        requestHeaders: { 'content-type': 'application/json', 'X-Kovo-Trace-Id': 'trace-a', 'x-kovo-trace-id': 'trace-b', 'X-Forwarded-For': '198.51.100.42' },
+        responseHeaders: { RateLimit: 'limit=100, remaining=99, reset=60' },
+      }),
+    }))
+    assert.equal(dupCaseTrace.confirmed, false)
+    assert.equal(dupCaseTrace.rejectedBy, 'xff_trace_id_partition')
   })
 
   it('FP (non-resetting & rollover guards): rejects draft-7/8 non-resetting spoofed buckets and window rollovers including quoted-param decoys', () => {
@@ -294,6 +435,7 @@ describe('IETF draft-7/8 RateLimit & x-kovo-trace-id (@kernel)', () => {
       { RateLimit: 'limit=100, remaining=99\r\n, reset=60' },
       { RateLimit: '"default";r=99;t=60', 'RateLimit-Policy': '"default";q=abc;w=60' },
       { RateLimit: '"default";r=99;t=60', 'RateLimit-Policy': '"default";w=60' },
+      { RateLimit: 'limit=100, remaining=99, reset=60', ratelimit: 'limit=100, remaining=10, reset=1' },
     ]
     for (let i = 0; i < malformedHeaders.length; i += 1) {
       const res = evaluateXffRateLimitBypass(makeDraft7Input({
