@@ -2,7 +2,7 @@
 // = light | dark | system and html[data-theme] = light | dark (localStorage
 // `kovo-appearance`, applied before first paint by __root.tsx).
 // Tailwind v4 dark: variants and tokens.css both key off these attributes.
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useLayoutEffect, useReducer, useSyncExternalStore } from 'react'
 
 export type Theme = 'light' | 'dark'
 const KEY = 'kovo-appearance'
@@ -41,22 +41,35 @@ function withoutTransitions<T>(flip: () => T): T {
   }
 }
 
+/** Re-resolve on OS scheme changes (for `system`) and on any html[data-appearance|data-theme] write. */
+function subscribe(onChange: () => void): () => void {
+  const mq = window.matchMedia('(prefers-color-scheme: dark)')
+  const onScheme = () => { syncTheme(); onChange() }
+  mq.addEventListener('change', onScheme)
+  const mo = new MutationObserver(onChange)
+  mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-appearance', 'data-theme'] })
+  syncTheme()
+  return () => { mq.removeEventListener('change', onScheme); mo.disconnect() }
+}
+
+// The server cannot see localStorage, so SSR (and therefore the hydration pass) renders light.
+const serverTheme = (): Theme => 'light'
+
 /** Effective theme (resolved from `system`) and a toggle that persists an explicit choice. */
 export function useTheme() {
-  const [theme, setTheme] = useState<Theme>('light')
-  useEffect(() => {
-    setTheme(syncTheme())
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    const sync = () => setTheme(syncTheme())
-    mq.addEventListener('change', sync)
-    const mo = new MutationObserver(sync)
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-appearance', 'data-theme'] })
-    return () => { mq.removeEventListener('change', sync); mo.disconnect() }
-  }, [])
+  // Client-side mounts read the real theme on their first render (no light flash);
+  // the hydration pass uses the server snapshot so markup matches the SSR HTML.
+  const theme = useSyncExternalStore(subscribe, resolve, serverTheme)
+  // After hydration, correct a dark reload before the first paint: a layout-effect
+  // re-render is synchronous, and outside hydration useSyncExternalStore reads `resolve`.
+  const [, rerender] = useReducer((n: number) => n + 1, 0)
+  useLayoutEffect(() => {
+    if (theme !== resolve()) rerender()
+  }, []) // mount-only: hydration correction
   const toggle = useCallback(() => {
     const next: Theme = resolve() === 'dark' ? 'light' : 'dark'
     try { localStorage.setItem(KEY, next) } catch { /* private mode */ }
-    setTheme(withoutTransitions(() => syncTheme(next)))
+    withoutTransitions(() => syncTheme(next))
   }, [])
   return { theme, toggle }
 }

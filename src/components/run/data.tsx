@@ -15,7 +15,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import type { ReactNode } from 'react'
 import { commandRun, readExchange, readRunEventsPage, runData, runShellData } from '../../actions.ts'
 import type { RunCommand } from '../../domain.ts'
-import { buildRunModel, buildVerdict, normalizeRunDetail } from './model.ts'
+import { buildRunModel, buildVerdict, computeRunEnd, normalizeRunDetail } from './model.ts'
 import { operatorErrorCopy } from './format.ts'
 import { Button } from '../ui/button.tsx'
 import { CopyDiagnosticsButton, StatePanel } from '../ui/state-panel.tsx'
@@ -665,7 +665,11 @@ export function RunDataProvider({ initial, children, onError }: {
     if (samples.length) setStreamQuarantine(q => recordStreamQuarantine(q, samples))
   }, [])
   const runId = initial.run.id
-  const [now, setNow] = useState(() => Date.now())
+  // SSR and the hydration pass must agree, so the clock starts at the run's own
+  // latest timestamp (identical on server and client) and switches to the wall
+  // clock only after mount.
+  const [now, setNow] = useState(() => computeRunEnd(detail))
+  useEffect(() => setNow(Date.now()), [])
   const model = useMemo(() => buildRunModel(detail, now), [detail, now])
   const [events, setEvents] = useState<RunEvent[]>([])
   const [eventsReady, setEventsReady] = useState(false)

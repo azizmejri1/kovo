@@ -21,11 +21,15 @@ export const fmtTime = (ms: number) => { const d = new Date(ms); return pad(d.ge
 export const fmtTimeS = (ms: number) => { const d = new Date(ms); return fmtTime(ms) + ':' + pad(d.getSeconds()) }
 export const fmtDay = (ms: number) => { const d = new Date(ms); return MON[d.getMonth()] + ' ' + d.getDate() }
 export const fmtDate = (ms: number) => fmtDay(ms) + ', ' + fmtTime(ms)
-/** Full local date + time for `title` tooltips (e.g. "Nov 22, 2026, 2:15 PM"). */
+/**
+ * Full local date + time for `title` tooltips (e.g. "Nov 22, 2026, 2:15 PM").
+ * Pinned to 'en-US' like every other formatter here (and GlobalPalette), so the
+ * server render and the browser's hydration pass produce the same string.
+ */
 export const fmtFullDateTime = (ms: number) => {
   if (!Number.isFinite(ms)) return ''
   try {
-    return new Date(ms).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+    return new Date(ms).toLocaleString('en-US', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
   } catch {
     return fmtDate(ms)
   }

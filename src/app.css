@@ -2,13 +2,13 @@
 
 @font-face {
   font-family: Inter;
-  src: url('../dist/inter.woff2') format('woff2');
+  src: url('./assets/fonts/inter.woff2') format('woff2');
   font-weight: 100 900;
   font-display: swap;
 }
 @font-face {
   font-family: 'Instrument Serif';
-  src: url('../dist/instrument-serif.woff2') format('woff2');
+  src: url('./assets/fonts/instrument-serif.woff2') format('woff2');
   font-display: swap;
 }
 
@@ -66,7 +66,9 @@ button, [role=checkbox] { cursor: pointer; }
 :where([class*="divide-"]) > * { border-left-width: 0; border-right-width: 0; }
 
 /* Base control defaults kept at (0,0,1) specificity via :where() so Tailwind v4
-   utilities override them cleanly on migrated routes without !important. */
+   utilities override them cleanly on migrated routes without !important.
+   Compact single-line controls only: multi-line, card or radio-card buttons must
+   opt out explicitly with `h-auto whitespace-normal shadow-none`. */
 button, select {
   height: 26px;
   border: 0;
