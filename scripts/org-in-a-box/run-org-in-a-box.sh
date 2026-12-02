@@ -216,6 +216,10 @@ LOG_SDK_UNAVAILABLE="$(grep -ci 'SDK files are unavailable' "$OUT_DIR/kovo.log" 
 LOG_PROXY_ERRORS="$(grep -Eci 'docker-proxy.*(error|refused|403)|403 Forbidden' "$OUT_DIR/kovo.log" || true)"
 LLM_STATE="$(docker exec "$("${COMPOSE[@]}" ps -q acme-llm)" node -e 'fetch("http://127.0.0.1:18080/__llm/state").then(r => r.text()).then(t => console.log(t))' 2>/dev/null || echo '{}')"
 ORG_STATE="$(docker exec "$("${COMPOSE[@]}" ps -q acme-org)" node -e 'fetch("http://127.0.0.1:8081/__org-sim/state").then(r => r.text()).then(t => console.log(t))' 2>/dev/null || echo '{}')"
+# CC-ORG modern-SaaS twin fixture health (4 vulnerable twins + 4 negative controls), probed AFTER the org state snapshot.
+TWIN_PROBE="$(docker exec "$("${COMPOSE[@]}" ps -q acme-org)" node /org/acme-org-server.mjs --role twin-probe --port 8080 2>/dev/null || true)"
+[[ -n "$TWIN_PROBE" ]] || TWIN_PROBE='{}'
+printf '%s\n' "$TWIN_PROBE" >"$OUT_DIR/twin-probe.json"
 printf '%s\n' "$LLM_STATE" >"$OUT_DIR/llm-state.json"; printf '%s\n' "$ORG_STATE" >"$OUT_DIR/org-state.json"
 
 # ------------------------------------------------------------------------------------------------
@@ -258,6 +262,7 @@ const cov = inspect.coverage ?? {}
 const reachedOrigins = new Set([...(cov.endpointOrigins ?? []), ...(cov.exchangeOrigins ?? []).map(e => e.origin)].map(o => String(o).replace(/\/$/, "")))
 const approved = (A[20] ?? "").split(",").filter(Boolean)
 const minConfirmed = Math.max(1, Number(A[21] ?? 1) || 1)
+const twins = (() => { try { return JSON.parse(A[22] ?? "{}") } catch { return {} } })()
 const reachedOrQuarantined = approved.filter(o => reachedOrigins.has(o) || (cov.quarantined ?? []).some(q => q.startsWith(o)))
 const seeded = inspect.seededConfirmed ?? {}
 const checks = [
@@ -283,6 +288,7 @@ const checks = [
   ["multi-origin coverage: every approved origin reached or quarantined", approved.length > 0 && reachedOrQuarantined.length === approved.length, `${reachedOrQuarantined.length}/${approved.length} reached-or-quarantined; quarantined=${(cov.quarantined ?? []).length}`],
   ["white-box planner packed source from >= 3 repos + noisy JSON parsed", (inspect.wbPlan?.packedRepos ?? 0) >= 3 && (llm.noisyPlannerReplies ?? 0) >= 1 && (inspect.v9?.codeAuditHypotheses ?? 0) >= 1, `packedRepos=${inspect.wbPlan?.packedRepos} noisy=${llm.noisyPlannerReplies} hypotheses=${inspect.v9?.codeAuditHypotheses}`],
   ["mock LLM drove http_send + read_source + verify_chain", (llm.toolCalls?.http_send ?? 0) >= 1 && (llm.toolCalls?.read_source ?? 0) >= 1 && (llm.toolCalls?.verify_chain ?? 0) >= 1 && (llm.authMissing ?? 1) === 0, `tools=${JSON.stringify(llm.toolCalls ?? {})} requests=${llm.requests}`],
+  ["modern-SaaS twins healthy: 4 vulnerable twins + 4 negative controls (fixture probe)", twins.ok === true && (twins.checks ?? []).length === 8, `${(twins.checks ?? []).filter(c => c.pass).length}/8 ${(twins.checks ?? []).filter(c => !c.pass).map(c => `${c.twin}:${c.side}(${c.detail})`).join(" ")}`.trim()],
   ["UI atlas (LA tz; 1280 light/dark + 390 mobile): overflowX/clipped/console/page/404 == 0", ui.skipped === true || (ui.ok === true && ut.pages > 0), ui.skipped ? "skipped (--skip-ui)" : `pages=${ut.pages} overflowX=${ut.overflowX} clipped=${ut.clipped} zeroWidth=${ut.zeroWidth} console=${ut.consoleErrors} page=${ut.pageErrors} 404=${ut.http404s} 5xx=${ut.http5xx} failed=${ut.requestFailed} theme=${ut.themeMismatch}${ui.error ? " error=" + ui.error : ""}`],
   ["isolated teardown: 0 leftover containers/workers/volumes/networks", leftC === 0 && leftW === 0 && leftV === 0 && leftN === 0, `containers=${leftC} workers=${leftW} volumes=${leftV} networks=${leftN} (teardown ${teardownSec}s)`],
   ["kovo-dogfood untouched", dogfoodUnchanged, dogfoodUnchanged ? "container ids/states identical" : "CHANGED"],
@@ -298,7 +304,7 @@ console.log(JSON.stringify({ ok, runId: inspect.runId, e2eSec, buildSec, knownGa
 ' "$TOPO_FLAGS" "$INSPECT" "$UI_OUT" "$LLM_STATE" "$ORG_STATE" "$WAIT_OUT" \
   "$WORKER_STARTS" "$VERIFY_WORKER_STARTS" "$LOG_SDK_UNAVAILABLE" "$LOG_PROXY_ERRORS" "$E2E_SEC" "$BUDGET_SEC" \
   "$LEFT_CONTAINERS" "$LEFT_WORKERS" "$LEFT_VOLUMES" "$LEFT_NETWORKS" "$BUILD_SEC" "$TEARDOWN_SEC" \
-  "$DOGFOOD_BEFORE" "$DOGFOOD_AFTER" "$(json_get "$START_OUT" approved)" "${ORG_SIM_MIN_CONFIRMED:-1}")"
+  "$DOGFOOD_BEFORE" "$DOGFOOD_AFTER" "$(json_get "$START_OUT" approved)" "${ORG_SIM_MIN_CONFIRMED:-1}" "$TWIN_PROBE")"
 printf '%s\n' "$SCORE" >"$OUT_DIR/scorecard.json"
 say "scorecard: $OUT_DIR/scorecard.json"
 if node -e 'process.exit(JSON.parse(process.argv[1]).ok ? 0 : 1)' "$SCORE"; then

@@ -71,6 +71,35 @@ The seeder generates 15 repos under `/data/repos/<projectId>/acme-org/`:
 
 There's no `.git`, so the scan-start GitHub re-sync never touches them.
 
+### Modern-SaaS twins (CC-ORG)
+
+AcmeCloud also serves four synthetic modern-SaaS vulnerability twins. Each one has a **negative-control** sibling
+that differs only in the property under test, so an oracle has to confirm the twin *and* reject its control. They
+live on existing origins and are never linked from any page. Their source is only seeded with
+`seed-acme-repos.mjs --modern-saas-twins` (or `seedAcmeRepos(out, { modernSaasTwins: true })`). That leaves the
+default 16-repo seed and the scorecard's finding ground truth unchanged. `MODERN_SAAS_TWINS` in the seeder is the
+single manifest of routes, repos and cited lines.
+
+| twin | vulnerable | negative control |
+|---|---|---|
+| header-presence auth (`api`) | `POST /v1/tools/extract`: 401 with no `Authorization` header, but 200 for **any** non-empty bearer (`requireAuth` only checks that the header is present) | `POST /v1/tools/extract-verified`: 401 for a missing header *and* for an invalid bearer; 200 only for a real signed session |
+| SCA × config × live (`docs`) | `acme-cms`: the lockfile pins in-range `next`/`payload`, `basePath: '/cms'`, and `forgotPassword` + GraphQL are enabled. Live: `POST /cms/api/graphql` and `POST /cms/api/users/forgot-password` return 200 JSON | `acme-cms-patched`: patched pins, `forgotPassword: false`, `graphQL.disable`. Live: `/cms-patched/api/*` and `/cms/api/disabled-feature` return 404 |
+| unbounded signed upload (`upload`) | `POST /generate-upload-url`: no auth; returns a GCS V4 write URL whose `X-Goog-SignedHeaders=host` has no `x-goog-content-length-range` | `POST /generate-bounded-upload-url`: signs `content-length;host;x-goog-content-length-range` with range `0,5242880` |
+| XFF rate limit (`api`) | `GET /v1/health-limit`: the limiter is keyed on the raw `X-Forwarded-For`. `RateLimit-Remaining` goes 19 → 18 → 17, then a fresh spoofed XFF resets it to 19 | `GET /v1/strict-limit`: keyed on the TCP peer only, so a spoofed XFF keeps decrementing |
+
+The CMS twin works with two advisory catalogs:
+- the built-in SCA catalog, where the in-range `next` pin combined with `src/middleware.ts` is a `confirmed_config_match`;
+- `ACME_CMS_SYNTHETIC_ADVISORY`, a fixture entry that is clearly not a real CVE, which maps onto the `payload-cms`
+  password-recovery and GraphQL surfaces under `/cms`.
+
+The signed URLs use the real storage provider host (`storage.googleapis.com`), because the kernel's signed-URL parser
+classifies providers by hostname. Those URLs are only minted; nothing ever connects to them.
+
+`probeModernSaasTwins()` (CLI: `node acme-org-server.mjs --role twin-probe --port 8080`) checks all eight endpoints
+using relative assertions. The runner calls it inside the `acme-org` container after the org-state snapshot, writes
+`twin-probe.json`, and scores it as fixture health. `tests/org-in-a-box-modern-saas-twins.test.ts` is the hermetic
+gate for the twins; it runs in under 1 second.
+
 **Why the IDOR uses an active-tenant header.** For a single-hop access-control finding, the confirmation kernel
 requires a *same-credential* denied control (401/403/404) bound to the terminal target. A route with no ownership
 check at all never denies `user-a`, so it can never be kernel-confirmed. The header variant is the same bug class
@@ -128,7 +157,8 @@ The run must satisfy all of the following:
   - the tarpit is quarantined, `auth-vendor` is never selected or probed, and the flaky origin recovers;
   - every approved origin is reached or quarantined;
   - the planner packs at least 3 repos, the noisy JSON is parsed, and at least 1 hypothesis is produced;
-  - the mock LLM drove `http_send`, `read_source`, and `verify_chain` with a bearer key.
+  - the mock LLM drove `http_send`, `read_source`, and `verify_chain` with a bearer key;
+  - the modern-SaaS twin probe passes 8/8 (4 vulnerable twins and 4 negative controls behave as seeded).
 - **Transcripts:**
   - `turnsUsed > 0` implies `durableTranscriptTurns > 0` on disk, with zero transcripts missing;
   - "no durable transcript was recorded" appears zero times, in run events and in the Workflow UI.
@@ -158,8 +188,8 @@ this class, run with `ORG_SIM_MIN_CONFIRMED=2` and make that the default.
 | file | purpose |
 |---|---|
 | `compose.org-in-a-box.yml` | isolated production-topology stack plus AcmeCloud and the LLM sidecar |
-| `acme-org-server.mjs` | the synthetic org (`--role org`) and the deterministic gateway (`--role llm`); zero dependencies |
-| `seed-acme-repos.mjs` | the 15-repo seeder (`--out <dir>`) |
+| `acme-org-server.mjs` | the synthetic org (`--role org`), the deterministic gateway (`--role llm`), and the twin probe (`--role twin-probe`); zero dependencies |
+| `seed-acme-repos.mjs` | the 16-repo seeder (`--out <dir>`, plus `--modern-saas-twins` for the CC-ORG twin sources) |
 | `org-driver.mjs` | the Web-RPC driver and on-disk inspector, streamed over stdin into the `kovo` container (`seroval` + `node:sqlite` from `/app`) |
 | `ui-atlas.mjs` | the Playwright UI atlas, run in a throwaway container from the same image that shares kovo's network namespace, with `/data` read-only |
 | `run-org-in-a-box.sh` | the one-command runner and scorecard |
