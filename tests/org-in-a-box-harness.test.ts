@@ -23,6 +23,9 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { buildWorkspaceAuditMatrix } from '../src/server/v9/multirepo-layout.ts'
+import { scanAndCorrelateAppSca } from '../src/server/v9/sca-config-correlator.ts'
+import { runWhiteBoxPipeline, type WhiteBoxStaticMatrixStats } from '../src/server/v9/whitebox-pipeline.ts'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const DIR = join(ROOT, 'scripts', 'org-in-a-box')
@@ -44,6 +47,8 @@ interface OrgModule {
 interface SeededHandler { repo: string; path: string; line: number; route: string }
 interface SeedModule {
   ALL_REPOS: readonly string[]
+  MONOREPO: { repo: string; apps: readonly string[]; lockfile: string }
+  SEEDED_SIBLING_ANOMALY: { repo: string; path: string; line: number; route: string; missingGuard: string }
   MONOLITH_FILES: number
   SEEDED_VULN_HANDLERS: { idor: SeededHandler; unauthExport: SeededHandler }
   seededHandlerRef(h: SeededHandler, o?: { withLine?: boolean }): string
@@ -231,12 +236,13 @@ function walk(dir: string): string[] {
   return readdirSync(dir).flatMap(name => { const p = join(dir, name); return statSync(p).isDirectory() ? walk(p) : [p] })
 }
 
-test('seeded AcmeCloud GitHub org: 15 repos, 450-file monolith, vulnerable handlers, code-only repos, deterministic', () => {
+test('seeded AcmeCloud GitHub org: 16 repos, 450-file monolith, vulnerable handlers, code-only repos, monorepo, deterministic', () => {
   const dirs = [mkdtempSync(join(tmpdir(), 'orgsim-seed-')), mkdtempSync(join(tmpdir(), 'orgsim-seed-'))]
   try {
     const manifests = dirs.map(d => seed.seedAcmeRepos(d))
     const m = manifests[0]!
-    assert.equal(m.repos.length, 15)
+    assert.equal(m.repos.length, 16)
+    assert.equal(seed.ALL_REPOS.length, 16)
     assert.deepEqual(readdirSync(join(dirs[0]!, 'acme-org')).sort(), [...seed.ALL_REPOS].sort())
     const by = new Map(m.repos.map(r => [r.repo, r]))
     assert.ok(by.get('aaa-monolith')!.routeFiles >= seed.MONOLITH_FILES, 'monolith carries 450+ route files')
@@ -264,6 +270,66 @@ test('seeded AcmeCloud GitHub org: 15 repos, 450-file monolith, vulnerable handl
     assert.ok(!walk(dirs[0]!).some(f => /\/\.git(\/|$)/.test(f)), 'no .git: scan-start GitHub re-sync never touches the twin repos')
   } finally {
     for (const d of dirs) rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('seeded monorepo: WB-1 splits 2 app units + sibling-guard anomaly, WB-2 reads the root lockfile, WB-4 shards the org', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orgsim-seed-'))
+  try {
+    seed.seedAcmeRepos(dir)
+    const { MONOREPO, SEEDED_SIBLING_ANOMALY: anomaly } = seed
+    const hubRoot = join(dir, 'acme-org', MONOREPO.repo)
+    const anomalyLine = readFileSync(join(hubRoot, anomaly.path), 'utf8').split('\n')[anomaly.line - 1]!
+    const [method, path] = anomaly.route.split(' ')
+    assert.ok(anomalyLine.startsWith(`router.${method!.toLowerCase()}('${path}'`) && !anomalyLine.includes(anomaly.missingGuard), 'cited line is the under-guarded route')
+
+    const hub = buildWorkspaceAuditMatrix(hubRoot)
+    assert.deepEqual(hub.apps.map(a => a.relRoot).sort(), MONOREPO.apps.map(a => `apps/${a}`).sort(), 'two independent app units')
+    assert.ok(hub.apps.every(a => a.unit.surfaceKind === 'web_api'))
+    const found = hub.anomalies.filter(a => a.path === path && a.method === method)
+    assert.equal(found.length, 1, `sibling-guard anomaly on ${anomaly.route}: ${hub.anomalies.map(a => `${a.type}:${a.path}`).join(', ')}`)
+    assert.deepEqual(found[0]!.missingGuards, [anomaly.missingGuard], 'admin guard reported missing vs siblings')
+    assert.equal(found[0]!.file, anomaly.path)
+
+    const sca = await scanAndCorrelateAppSca(join(hubRoot, 'apps', 'admin'), { repoRoot: hubRoot, trivy: 'off' })
+    assert.deepEqual(sca.scan.lockfiles, [MONOREPO.lockfile], 'app SCA falls back to the monorepo root lockfile')
+    assert.ok(sca.scan.dependencies.some(d => d.name === 'express' && d.version === '4.21.2' && d.direct))
+
+    // Whole-org WB-4 pipeline with the twin's own planner replies: the multi-repo org keeps the fair-share chunked
+    // planner (same request shape the docker twin's gateway scripts), WB-1 still splits the monorepo, and the seeded
+    // handler dossiers survive.
+    const prompts: string[] = []
+    const driver = async (req: { messages: ReadonlyArray<{ role: string; content: string }> }) => {
+      prompts.push(req.messages.find(m => m.role === 'user')?.content ?? '')
+      return [{ tool: 'submit_whitebox_hypotheses', hypotheses: org.plannerHypotheses() } as never]
+    }
+    let stats: WhiteBoxStaticMatrixStats | undefined
+    const res = await runWhiteBoxPipeline({
+      repoDir: dir, allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a', 'user-b'], trivy: 'off',
+      turnDriver: driver, onMatrixStats: m => { stats = m },
+    })
+    assert.equal(stats?.mode, 'chunked')
+    assert.equal(stats?.appsTotal, 17, '14 single-app repos + 2 monorepo apps + 1 library')
+    assert.equal(stats?.libraryApps, 1)
+    assert.ok((stats?.siblingAnomalies ?? 0) >= 1, 'monorepo admin anomaly (the unguarded upload export has no guarded siblings)')
+    const packedRepos = new Set((res.planStats.chunkResults ?? []).flatMap(c => c.files).map(f => f.split('/').slice(0, 2).join('/')))
+    assert.ok(packedRepos.size >= 3, `packed repos: ${packedRepos.size}`)
+    assert.ok(packedRepos.has(`acme-org/${MONOREPO.repo}`), 'monorepo source is packed')
+    for (const h of Object.values(seed.SEEDED_VULN_HANDLERS)) {
+      assert.ok(res.hypotheses.some(x => x.file === seed.seededHandlerRef(h)), `dossier for ${h.route}`)
+    }
+
+    // The monorepo on its own (single root): sharded per-app audit with the anomaly in the admin shard's static context.
+    prompts.length = 0
+    const solo = await runWhiteBoxPipeline({
+      repoDir: hubRoot, allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a'], trivy: 'off', turnDriver: driver,
+      onMatrixStats: m => { stats = m },
+    })
+    assert.equal(stats?.mode, 'sharded_app')
+    assert.equal(solo.planStats.appShardsTotal, 2)
+    assert.ok(prompts.some(p => p.includes('## Sibling Guard Anomalies') && p.includes(path!)), 'admin shard sees the anomaly')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

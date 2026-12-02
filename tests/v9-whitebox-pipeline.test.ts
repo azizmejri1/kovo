@@ -175,6 +175,7 @@ test('WB-4 pipeline: Turborepo split -> static matrix + sibling diff + SCA x con
 
     // 3. WB-2: lockfile x config lead (password recovery enabled by the auth collection), trivy run once per lockfile dir.
     assert.equal(matrix.trivyStatus, 'ok')
+    assert.equal(matrix.scaApps, 2, 'web + api scanned; desktop app never SCA-probed')
     assert.equal(trivy.calls.length, 1, 'monorepo root lockfile is scanned once for both apps (memoized trivy)')
     assert.ok(matrix.scaConfirmedLeads >= 1, `confirmed SCA leads: ${matrix.scaConfirmedLeads}`)
     assert.ok(webPrompt.includes('## SCA x Config Correlated Leads') && webPrompt.includes(SYNTHETIC_ADVISORY))

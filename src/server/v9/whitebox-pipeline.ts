@@ -13,7 +13,7 @@
  * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
  */
 import { runBoundedParallel } from '../run-safety-budgets.ts'
-import { buildWorkspaceAuditMatrix, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
+import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { scanAndCorrelateAppSca, type ScaCorrelatedLead, type ScaCorrelationResult } from './sca-config-correlator.ts'
 import { defaultTrivyRunner, type TrivyRunner, type TrivyRunOutcome, type TrivyStatus } from './sca-lockfile-scanner.ts'
@@ -154,7 +154,7 @@ function memoizeTrivy(base: TrivyRunner): TrivyRunner {
   }
 }
 
-interface ScaPhaseResult { readonly leads: ScaLeadSummary[]; readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly skipped: number; readonly trivy: TrivyStatus; readonly firstError?: string }
+interface ScaPhaseResult { readonly leads: ScaLeadSummary[]; readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly scanned: number; readonly skipped: number; readonly trivy: TrivyStatus; readonly firstError?: string }
 
 async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], input: WhiteBoxPipelineInput): Promise<ScaPhaseResult> {
   const selected = apps.slice(0, MAX_SCA_APPS)
@@ -169,27 +169,32 @@ async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], 
     })
   }, input.signal ? { signal: input.signal } : {})
   const leads: ScaLeadSummary[] = []
-  let confirmed = 0, plausible = 0, errors = 0, trivy: TrivyStatus = 'not_run', firstError: string | undefined
+  let confirmed = 0, plausible = 0, errors = 0, scanned = 0, trivy: TrivyStatus = 'not_run', firstError: string | undefined
   settled.forEach((s, i) => {
     if (!s.ok) { errors += 1; firstError ??= `${selected[i]!.unit.appId}: ${errText(s.error)}`; return }
     if (!s.value) return
+    scanned += 1
     if (TRIVY_RANK[s.value.scan.trivy.status] > TRIVY_RANK[trivy]) trivy = s.value.scan.trivy.status
     const mapped = s.value.leads.map(l => toScaLeadSummary(selected[i]!.unit.appId, l, s.value!)).filter((l): l is ScaLeadSummary => l !== null)
     confirmed += mapped.filter(l => l.matchKind === 'confirmed_config_match').length
     plausible += mapped.filter(l => l.matchKind !== 'confirmed_config_match').length
     leads.push(...mapped.slice(0, MAX_SCA_LEADS_PER_APP))
   })
-  return { leads, confirmed, plausible, errors, skipped, trivy, ...(firstError ? { firstError } : {}) }
+  return { leads, confirmed, plausible, errors, scanned, skipped, trivy, ...(firstError ? { firstError } : {}) }
 }
 
-/** Sharded per-app auditing engages for real multi-app workspaces (or the planner's existing auto/env switch). */
-function shouldShard(repoDir: string, matrix: WorkspaceAuditMatrix | null, env: NodeJS.ProcessEnv): boolean {
-  if (env.KOVO_WB_SHARDED_AUDITOR?.trim() === '0') return false
-  if (env.KOVO_WB_SHARDED_AUDITOR?.trim() === '1' || hasWorkspaceMonorepoApps(repoDir)) return true
-  if (!matrix) return false
-  const perRepo = new Map<string, number>()
-  for (const a of matrix.apps) if (isWebUnit(a.unit)) perRepo.set(a.repoKey, (perRepo.get(a.repoKey) ?? 0) + 1)
-  return [...perRepo.values()].some(n => n >= 2)
+/**
+ * Sharded per-app auditing engages for a single-root multi-app workspace (WB-1 >= 2 web/API/worker units, or the
+ * planner's existing `apps/*` auto-detection) or `KOVO_WB_SHARDED_AUDITOR=1`. Multi-repo `<owner>/<repo>` parents keep
+ * the fair-share chunked planner (+ deterministic leads) until per-shard cross-repo citations are path-normalized.
+ */
+function shouldShard(repoDir: string, layout: RepoLayout, matrix: WorkspaceAuditMatrix | null, env: NodeJS.ProcessEnv): boolean {
+  const flag = env.KOVO_WB_SHARDED_AUDITOR?.trim()
+  if (flag === '0') return false
+  if (flag === '1') return true
+  if (layout.kind === 'repo_parent') return false
+  if (hasWorkspaceMonorepoApps(repoDir)) return true
+  return (matrix?.apps.filter(a => isWebUnit(a.unit)).length ?? 0) >= 2
 }
 
 const hypKey = (h: CodeGuidedHypothesis): string =>
@@ -202,7 +207,8 @@ const hypKey = (h: CodeGuidedHypothesis): string =>
 export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise<WhiteBoxPipelineResult> {
   const startedAt = Date.now(), env = input.env ?? process.env
   let matrix: WorkspaceAuditMatrix | null = null, error: string | undefined
-  try { matrix = buildWorkspaceAuditMatrix(input.repoDir) } catch (err) { error = `static_matrix: ${errText(err)}` }
+  const layout = detectRepoLayout(input.repoDir)
+  try { matrix = buildWorkspaceAuditMatrix(input.repoDir, { layout }) } catch (err) { error = `static_matrix: ${errText(err)}` }
   const apps = matrix?.apps ?? []
   const auditable = apps.filter(a => input.includeNonWebApps || isWebUnit(a.unit))
   const frameworkOf = new Map(apps.map(a => [a.unit.appId, a.unit.frameworks[0]] as const))
@@ -218,14 +224,15 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const anomalies = (matrix?.anomalies ?? []).filter(a => auditableIds.has(a.appId))
   const guardAnomalies = anomalies.slice(0, MAX_ANOMALIES_TOTAL).map(toAnomalySummary)
 
-  let sca: ScaPhaseResult = { leads: [], confirmed: 0, plausible: 0, errors: 0, skipped: 0, trivy: 'not_run' }
+  let sca: ScaPhaseResult = { leads: [], confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run' }
   if (auditable.length > 0 && !input.signal?.aborted) {
     try { sca = await runScaPhase(input.repoDir, auditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
   }
   if (sca.firstError) error = [error, `sca: ${sca.firstError}`].filter(Boolean).join('; ')
 
-  const sharded = shouldShard(input.repoDir, matrix, env), withInputs = sharded && auditable.length > 0
-  const appUnits = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: auditable.map(toAppUnit) })
+  const sharded = shouldShard(input.repoDir, layout, matrix, env), withInputs = sharded && auditable.length > 0
+  // Raw WB-1 units (config-declared origins only): the auditor binds the rest via repo -> origin correlation.
+  const rawUnits = auditable.map(toAppUnit)
   let planStats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   const planned = await planWhiteBoxHypothesesDetailed({
     repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
@@ -233,7 +240,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}), ...(input.signal ? { signal: input.signal } : {}),
     // Chunked mode keeps the planner's request shape byte-identical (no WB inputs => no prompt/turn drift).
     ...(withInputs
-      ? { shardedAudit: true, appUnits, staticRoutes, guardAnomalies, scaLeads: sca.leads }
+      ? { shardedAudit: true, appUnits: rawUnits, staticRoutes, guardAnomalies, scaLeads: sca.leads }
       : { shardedAudit: sharded }),
     onStats: s => { planStats = s },
   })
@@ -242,7 +249,9 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0)) {
     // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
     const seen = new Set(hypotheses.map(hypKey))
-    const promoted = promoteDeterministicHypotheses({ units: appUnits, guardAnomalies, scaLeads: sca.leads, allowedOrigins: input.allowedOrigins })
+    const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
+    const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings })
+    const promoted = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, allowedOrigins: input.allowedOrigins })
       .filter(h => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true })
       .slice(0, MAX_DETERMINISTIC_APPENDED)
     deterministicAppended = promoted.length
@@ -255,7 +264,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     appsTotal: apps.length, webApps: apps.filter(a => isWebUnit(a.unit)).length,
     desktopOrCliApps: countKind('desktop_or_cli'), libraryApps: countKind('library'),
     staticRoutes: allRoutes.length, staticRoutesForwarded: staticRoutes.length, siblingAnomalies: anomalies.length,
-    scaApps: Math.min(auditable.length, MAX_SCA_APPS) - Math.min(sca.skipped, auditable.length), scaSkippedApps: sca.skipped, scaErrors: sca.errors,
+    scaApps: sca.scanned, scaSkippedApps: sca.skipped, scaErrors: sca.errors,
     scaConfirmedLeads: sca.confirmed, scaPlausibleLeads: sca.plausible, trivyStatus: sca.trivy,
     truncatedApps: matrix?.truncatedApps.length ?? 0, workspaceTruncated: matrix?.workspaceTruncated ?? false,
     forwardTruncated: staticRoutes.length < allRoutes.length || guardAnomalies.length < anomalies.length,

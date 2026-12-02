@@ -33,7 +33,10 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanStats } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, planWhiteBoxHypothesesDetailed, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from '../src/server/v9/index.ts'
+
+// Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
+const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
 import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { buildVerifyHint, extractMintedCandidates, matchHostExchangeIds, selectAutoVerifyCandidates } from '../src/server/v9/option7-helpers.ts'

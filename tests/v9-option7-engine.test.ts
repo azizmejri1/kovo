@@ -33,7 +33,10 @@ import { analyzeRepoAuthXRay } from '../src/server/v9/auth-xray.ts'
 import { attachRawCapture } from '../src/server/v9/option7-coordinator.ts'
 import { hasDuplicateJsonKey, matchHostExchangeIds } from '../src/server/v9/option7-helpers.ts'
 import { extractAuthXRayCodeSlices } from '../src/server/v9/source-tools.ts'
-import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypotheses, runOption7V9Engine, triageCrownJewelAssets } from '../src/server/v9/index.ts'
+import { ContextForkManager, EvidenceBus, correlateServiceOrigins, executeGrepSource, executeReadSource, hashContextPrefix, planWhiteBoxHypothesesDetailed, runOption7V9Engine, triageCrownJewelAssets, type WhiteBoxPlanInput } from '../src/server/v9/index.ts'
+
+// Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
+const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
 import type { ContextMessage, EngineHttpRequest, EngineHttpResponse, InvestigatorAction, Option7HttpTransport, Option7Verifier } from '../src/server/v9/index.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { createMockResponsesServer } from './sim/mock-provider.ts'

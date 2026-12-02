@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// ORG-SIM Tier 2 — deterministic synthetic AcmeCloud GitHub org (15 repos) for white-box scans.
+// ORG-SIM Tier 2 — deterministic synthetic AcmeCloud GitHub org (16 repos) for white-box scans.
 //
 //   acme-org/aaa-monolith     450+ route files (alphabetically FIRST: multi-repo starvation resistance)
 //   acme-org/portal-web       real vulnerable `secret-notes` handler -> portal.acme.test (seeded IDOR)
 //   acme-org/upload-svc       real vulnerable `internal-export` handler -> upload.acme.test (missing auth)
 //   10 clean service repos    auth + ownership enforced (api, billing, docs, edge, ...)
 //   2 code-only repos         jobs-worker, shared-types (ZERO route files)
+//   acme-org/customer-hub     Turborepo-style 2-app monorepo (apps/portal + apps/admin) with a root lockfile and a
+//                             code-only sibling-guard anomaly (one admin route lacks the admin guard its siblings carry)
 //
 // Layout matches Kovo's mounted-repo contract: `<out>/<owner>/<repo>/...` (no `.git`, so scan-start
 // GitHub re-sync never touches them). Zero dependencies; pure function of its inputs.
@@ -44,7 +46,13 @@ export const CLEAN_SERVICE_REPOS = Object.freeze([
   { repo: 'admin-console', host: 'portal', prefix: 'admin/audit' },
 ])
 export const CODE_ONLY_REPOS = Object.freeze(['jobs-worker', 'shared-types'])
-export const ALL_REPOS = Object.freeze(['aaa-monolith', VULNERABLE_REPOS.portal, VULNERABLE_REPOS.upload, ...CLEAN_SERVICE_REPOS.map(r => r.repo), ...CODE_ONLY_REPOS])
+/** Multi-app monorepo (white-box app splitting): two deployable apps sharing one root lockfile. */
+export const MONOREPO = Object.freeze({ repo: 'customer-hub', apps: Object.freeze(['portal', 'admin']), lockfile: 'package-lock.json' })
+/** Code-only sibling-guard anomaly in the monorepo's admin app (static white-box lead; not served by the live twin). */
+export const SEEDED_SIBLING_ANOMALY = Object.freeze({
+  repo: MONOREPO.repo, path: 'apps/admin/src/routes/tenants.ts', line: 10, route: 'GET /api/admin/tenants/export', missingGuard: 'requireAdmin',
+})
+export const ALL_REPOS = Object.freeze(['aaa-monolith', VULNERABLE_REPOS.portal, VULNERABLE_REPOS.upload, ...CLEAN_SERVICE_REPOS.map(r => r.repo), ...CODE_ONLY_REPOS, MONOREPO.repo])
 
 const origin = (host, port) => `http://${host}.acme.test:${port}`
 
@@ -251,6 +259,79 @@ export function seedAcmeRepos(outDir, { port = 8080 } = {}) {
   put('shared-types', 'README.md', '# shared-types\n\nShared TypeScript types. No runtime code.\n')
   put('shared-types', 'src/index.ts', `export interface Tenant { id: string; name: string }\nexport interface Project { id: number; tenant: string; name: string }\nexport type Role = 'viewer' | 'member' | 'admin'\n`)
   put('shared-types', 'src/billing.ts', `export interface Invoice { id: string; tenant: string; amountCents: number }\n`)
+
+  // 16. customer-hub: 2-app monorepo (apps/portal + apps/admin) with a root lockfile + sibling-guard anomaly.
+  const hub = MONOREPO.repo
+  put(hub, 'package.json', `${JSON.stringify({ name: '@acme/customer-hub', private: true, version: '1.0.0', workspaces: ['apps/*'] }, null, 2)}\n`)
+  put(hub, 'turbo.json', `${JSON.stringify({ pipeline: { build: { outputs: ['dist/**'] } } }, null, 2)}\n`)
+  put(hub, 'README.md', `# customer-hub\n\nCustomer portal + internal admin console (monorepo). Deployed behind ${origin('portal', port)}.\n`)
+  put(hub, MONOREPO.lockfile, `${JSON.stringify({
+    name: '@acme/customer-hub', version: '1.0.0', lockfileVersion: 3, requires: true,
+    packages: {
+      '': { name: '@acme/customer-hub', version: '1.0.0', workspaces: ['apps/*'] },
+      'apps/admin': { name: '@acme/hub-admin', version: '1.0.0', dependencies: { express: '4.21.2', jose: '5.9.6' } },
+      'apps/portal': { name: '@acme/hub-portal', version: '1.0.0', dependencies: { express: '4.21.2', jose: '5.9.6' } },
+      'node_modules/@acme/hub-admin': { resolved: 'apps/admin', link: true },
+      'node_modules/@acme/hub-portal': { resolved: 'apps/portal', link: true },
+      'node_modules/express': { version: '4.21.2' },
+      'node_modules/jose': { version: '5.9.6' },
+    },
+  }, null, 2)}\n`)
+  for (const app of MONOREPO.apps) {
+    put(hub, `apps/${app}/package.json`, `${JSON.stringify({ name: `@acme/hub-${app}`, private: true, version: '1.0.0', dependencies: { express: '4.21.2', jose: '5.9.6' } }, null, 2)}\n`)
+    put(hub, `apps/${app}/config/env.json`, `${JSON.stringify({ PUBLIC_URL: origin('portal', port), BASE_PATH: app === 'admin' ? '/api/admin' : '/api/hub' }, null, 2)}\n`)
+    put(hub, `apps/${app}/src/middleware/session.ts`, SESSION_MW)
+    put(hub, `apps/${app}/src/middleware/jwt.ts`, `export function verifySession(raw?: string) { return raw ? { userId: 0, tenant: 'hub', role: 'member' } : null }\n`)
+    put(hub, `apps/${app}/src/lib/db.ts`, `export const db: any = globalThis.__acmeDb\n`)
+  }
+  put(hub, 'apps/portal/src/server.ts', [
+    `import express from 'express'`,
+    `import profile from './routes/profile'`,
+    `const app = express()`,
+    `app.use(profile)`,
+    `app.listen(3001)`,
+    ``,
+  ].join('\n'))
+  put(hub, 'apps/portal/src/routes/profile.ts', [
+    `import express from 'express'`,
+    `import { requireSession } from '../middleware/session'`,
+    `import { db } from '../lib/db'`,
+    `const router = express.Router()`,
+    `router.get('/api/hub/profile', requireSession, async (req, res) => res.json(await db.profile.findFirst({ where: { userId: req.user.userId } })))`,
+    `router.put('/api/hub/profile', requireSession, async (req, res) => res.json(await db.profile.update({ where: { userId: req.user.userId }, data: req.body })))`,
+    `export default router`,
+    ``,
+  ].join('\n'))
+  put(hub, 'apps/admin/src/middleware/admin.ts', [
+    `import type { Request, Response, NextFunction } from 'express'`,
+    `export function requireAdmin(req: Request & { user?: { role?: string } }, res: Response, next: NextFunction) {`,
+    `  if (req.user?.role !== 'admin') return res.status(403).json({ error: 'forbidden' })`,
+    `  next()`,
+    `}`,
+    ``,
+  ].join('\n'))
+  put(hub, 'apps/admin/src/server.ts', [
+    `import express from 'express'`,
+    `import tenants from './routes/tenants'`,
+    `const app = express()`,
+    `app.use(tenants)`,
+    `app.listen(3002)`,
+    ``,
+  ].join('\n'))
+  put(hub, SEEDED_SIBLING_ANOMALY.path, [
+    `import express from 'express'`,
+    `import { requireSession } from '../middleware/session'`,
+    `import { requireAdmin } from '../middleware/admin'`,
+    `import { db } from '../lib/db'`,
+    `const router = express.Router()`,
+    `router.get('/api/admin/tenants', requireSession, requireAdmin, async (_req, res) => res.json(await db.tenant.findMany()))`,
+    `router.post('/api/admin/tenants', requireSession, requireAdmin, async (req, res) => res.status(201).json(await db.tenant.create({ data: req.body })))`,
+    `router.delete('/api/admin/tenants/:id', requireSession, requireAdmin, async (req, res) => res.json(await db.tenant.delete({ where: { id: req.params.id } })))`,
+    `// Bulk export for the support team: requireAdmin was dropped when this route moved here.`,
+    `router.get('/api/admin/tenants/export', requireSession, async (_req, res) => res.json(await db.tenant.findMany({ select: { id: true, billingEmail: true } })))`,
+    `export default router`,
+    ``,
+  ].join('\n'))
 
   const repos = ALL_REPOS.map(r => manifest.get(r))
   return { org: GITHUB_ORG, repos, totalFiles: repos.reduce((n, r) => n + r.files, 0) }

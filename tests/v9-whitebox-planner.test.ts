@@ -13,10 +13,13 @@ import { createV9TurnDriver, isOneShotPlannerRequest } from '../src/server/v9/li
 import type { InvestigatorAction } from '../src/server/v9/option7-coordinator.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import {
-  planWhiteBoxHypotheses,
   planWhiteBoxHypothesesDetailed,
+  type WhiteBoxPlanInput,
   type WhiteBoxPlanStats,
 } from '../src/server/v9/whitebox-planner.ts'
+
+// Hypotheses-only view over the single planner entry point (the thin wrapper export was retired in WB-4).
+const planWhiteBoxHypotheses = async (input: WhiteBoxPlanInput) => [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
 import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {

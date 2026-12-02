@@ -699,12 +699,3 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     chunksTotal: chunks.length, chunksSucceeded, parseFailures, chunkResults, ...repoStats, ...(error ? { error } : {}),
   })
 }
-
-/**
- * Pack repo-jailed source files into <=28 KB chunks and run parallel structured turns through
- * `turnDriver` to plan Wave-1 white-box verification hypotheses. Fails closed to `[]` while
- * reporting explicit per-chunk outcomes & parse errors through `onStats`.
- */
-export async function planWhiteBoxHypotheses(input: WhiteBoxPlanInput): Promise<CodeGuidedHypothesis[]> {
-  return [...(await planWhiteBoxHypothesesDetailed(input)).hypotheses]
-}

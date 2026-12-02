@@ -19,7 +19,7 @@ import type { NamedSecret } from '../redact.ts'
 import { computeV9DeadlineMs } from './live-adapters.ts'
 import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
-import { planWhiteBoxHypotheses, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
+import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
@@ -48,7 +48,7 @@ export type { V9CoverageEntry, V9CoverageRecorder, V9LiveMetrics, V9LiveSeamHost
 export { executeGrepSource, executeReadSource } from './source-tools.ts'
 export type { GrepSourceArgs, ReadSourceArgs } from './source-tools.ts'
 export { correlateServiceOrigins } from './prompt-views.ts'
-export { planWhiteBoxHypotheses }
+export { planWhiteBoxHypothesesDetailed }
 export type { WhiteBoxPlanInput, WhiteBoxPlanStats }
 
 /** Minimal structural run reference satisfied by the orchestration layer's `Run` rows. */
