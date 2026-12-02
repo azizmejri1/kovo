@@ -12,6 +12,7 @@ import {
   resolveShardedAuditBudgets, runShardedAppAudit,
   type AppAuditUnit, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
 } from '../src/server/v9/whitebox-app-auditor.ts'
+import { resolveShardedHypothesisCap } from '../src/server/v9/whitebox-hypothesis-selection.ts'
 import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
 import { resolveShardFilePath } from '../src/server/v9/whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, hasServerActionDirective } from '../src/server/v9/whitebox-source-walk.ts'
@@ -541,6 +542,105 @@ test('WB-3 source-tools supports 250-line maxLines, brace-block auto-extension, 
     assert.ok(slices.length >= 2, `expected handler + related middleware slice, got ${slices.length}`)
     assert.equal(slices[0]!.file, 'apps/api/src/routes/toolsRouter.ts')
     assert.equal(slices[1]!.file, 'apps/api/src/middleware/requireAuth.ts')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('WB-3 origin binding: generic name tokens / front-door apex / basePath beat the seed-origin fallback; shared org prefixes are ignored', () => {
+  const SEED = 'https://auth.example.test', ENGINE = 'https://engine.example.test', WWW = 'https://www.example.test'
+  const UPLOAD = 'https://upload-logs.example.test', HUB = 'https://hub.example.test', ORG = 'https://orgx.example.test'
+  const allowed = [SEED, ENGINE, WWW, UPLOAD, HUB, ORG]
+  const units = discoverAppAuditUnits({
+    repoDir: tmpdir(), allowedOrigins: allowed,
+    appUnits: [
+      { appId: 'mono/orgx-llm-engine', relRoot: 'apps/orgx-llm-engine', name: 'orgx-llm-engine' },
+      { appId: 'mono/orgx-landing', relRoot: 'apps/orgx-landing', name: 'orgx-landing' },
+      { appId: 'mono/orgx-chat-uploader', relRoot: 'apps/orgx-chat-uploader', name: 'orgx-chat-uploader' },
+      { appId: 'mono/orgx-hub', relRoot: 'apps/orgx-hub', name: 'orgx-hub' },
+      { appId: 'mono/orgx-console', relRoot: 'apps/orgx-console', name: 'orgx-console', basePaths: ['/console'] },
+      { appId: 'mono/orgx-edge', relRoot: 'apps/orgx-edge', name: 'orgx-edge', hostHints: ['upload-logs.example.test'] },
+      { appId: 'mono/orgx-billing-core', relRoot: 'apps/orgx-billing-core', name: 'orgx-billing-core' },
+    ],
+    liveRoutes: [{ origin: WWW, pathTemplate: '/console/settings' }],
+  })
+  const originsOf = (id: string): readonly string[] => units.find(u => u.appId === id)!.origins ?? []
+  assert.deepEqual(originsOf('mono/orgx-llm-engine'), [ENGINE], 'subdomain token match')
+  assert.deepEqual(originsOf('mono/orgx-landing'), [WWW], 'front-door app binds the www / apex host')
+  assert.deepEqual(originsOf('mono/orgx-chat-uploader'), [UPLOAD], 'stem match uploader -> upload-*')
+  assert.deepEqual(originsOf('mono/orgx-hub'), [HUB], 'shared org prefix token never ties the org-named host')
+  assert.deepEqual(originsOf('mono/orgx-console'), [WWW], 'basePath served by a live route')
+  assert.deepEqual(originsOf('mono/orgx-edge'), [UPLOAD], 'config-declared hostname is explicit')
+  assert.deepEqual(originsOf('mono/orgx-billing-core'), allowed, 'zero evidence keeps the unbound all-origin set (no silent seed binding)')
+
+  // A monorepo member prefers its own app-level evidence over its repo-wide binding; others inherit the repo binding.
+  const bound = discoverAppAuditUnits({
+    repoDir: tmpdir(), allowedOrigins: allowed,
+    bindings: [{ repoKey: 'platform', relRoot: 'org/platform', origins: [SEED], score: 5, signals: ['readme:README.md'] }],
+    appUnits: [
+      { appId: 'platform/llm-engine', relRoot: 'org/platform/apps/llm-engine', name: 'llm-engine' },
+      { appId: 'platform/misc', relRoot: 'org/platform/apps/misc', name: 'misc' },
+    ],
+  })
+  assert.deepEqual(bound.find(u => u.appId === 'platform/llm-engine')!.origins, [ENGINE])
+  assert.deepEqual(bound.find(u => u.appId === 'platform/misc')!.origins, [SEED])
+})
+
+test('WB-3 deterministic leads are reserved ahead of LLM speculation under the cap, survive stalled shards, and org caps scale with app count', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-wb3-reserve-'))
+  try {
+    const appIds = Array.from({ length: 12 }, (_, i) => `svc${String(i).padStart(2, '0')}`)
+    for (const id of appIds) put(root, `apps/${id}/src/index.ts`, `export function handler(req: any) { return req.body }\n`)
+    const units: AppAuditUnit[] = appIds.map(id => ({ appId: id, relRoot: `apps/${id}`, name: id }))
+    const guardAnomalies: GuardAnomalySummary[] = [
+      { appId: 'svc03', kind: 'missing_gateway_vs_siblings', severity: 'high', method: 'POST', path: '/internal/jobs', file: 'apps/svc03/src/index.ts', line: 1, missingGuards: ['gatewayGuard'] },
+      { appId: 'svc07', kind: 'unbounded_upload', severity: 'medium', method: 'POST', path: '/uploads', file: 'apps/svc07/src/index.ts', line: 1, missingGuards: ['upload_limits'] },
+      { appId: 'svc08', kind: 'missing_rate_limit_vs_siblings', severity: 'medium', method: 'POST', path: '/login', file: 'apps/svc08/src/index.ts', line: 1, missingGuards: ['rate_limit'] },
+    ]
+    const scaLeads: ScaLeadSummary[] = [{
+      appId: 'svc09', packageName: 'synthetic-cms', version: '1.0.0', advisoryId: 'GHSA-0000-0000-0002', severity: 'medium',
+      matchKind: 'confirmed_config_match', file: 'apps/svc09/src/index.ts', summary: 'Synthetic advisory surface enabled by app config',
+    }]
+    let retried = 0
+    const turnDriver: Option7TurnDriver = async req => {
+      const appId = req.branchId.replace('wb_audit_', '').split('_')[0]!
+      if (appId === 'svc03') throw new Error('The v9 model turn timed out.') // stalls on every attempt
+      if (appId === 'svc05' && !req.branchId.includes('_retry')) { retried += 1; throw new Error('stream dropped') }
+      return [{
+        tool: 'submit_whitebox_hypotheses',
+        hypotheses: Array.from({ length: 5 }, (_, k) => ({
+          title: `${appId} speculative gap ${k}`, assetKey: 'identity_access', priority: 100,
+          routes: [`POST /api/${appId}/op${k}`], steps: [`Compare control vs variant on /api/${appId}/op${k}`],
+          sourceFiles: [`apps/${appId}/src/index.ts:1`], evidenceSource: 'llm_audit', authState: 'user',
+        })),
+      } as unknown as InvestigatorAction]
+    }
+    const run = (maxHypotheses?: number) => runShardedAppAudit({
+      repoDir: root, appUnits: units, guardAnomalies, scaLeads, allowedOrigins: ['https://app.example.test'], allowedPersonas: ['member_a'],
+      turnDriver, env: {}, maxFollowUpTurns: 0, ...(maxHypotheses !== undefined ? { maxHypotheses } : {}),
+    })
+    const isDet = (h: CodeGuidedHypothesis): boolean => h.evidenceSource === 'sibling_diff' || h.evidenceSource === 'sca_config'
+
+    const res = await run()
+    assert.equal(res.hypothesisCap, 36, 'org cap = min(60, 12 apps * 3) when no explicit / env cap')
+    assert.equal(res.hypotheses.length, 36)
+    assert.equal(res.deterministicPromotedCount, 3, 'gateway + upload anomalies and the confirmed SCA lead (medium rate-limit diff stays LLM-only)')
+    assert.deepEqual(res.hypotheses.slice(0, 3).map(isDet), [true, true, true], 'deterministic leads lead the selection')
+    assert.ok(res.hypotheses.some(h => h.appId === 'svc03' && h.evidenceSource === 'sibling_diff'), 'stalled shard keeps its deterministic lead')
+    const stalled = res.shardResults.find(r => r.appId === 'svc03')!
+    assert.equal(stalled.status, 'driver_error')
+    assert.equal(stalled.driverRetries, 1, 'one bounded re-issue, then driver_error')
+    assert.equal(res.shardResults.find(r => r.appId === 'svc05')!.status, 'ok', 'a transient drop recovers on the retry')
+    assert.equal(retried, 1)
+
+    const tight = await run(4)
+    assert.equal(tight.hypothesisCap, 4, 'explicit cap is honored exactly')
+    assert.equal(tight.hypotheses.filter(isDet).length, 3, 'all-LLM priority-100 speculation never displaces deterministic leads')
+
+    assert.equal(resolveShardedHypothesisCap({ appCount: 8, env: {} }), 16, 'small workspaces keep the repo-scaled default')
+    assert.equal(resolveShardedHypothesisCap({ appCount: 27, env: {} }), 60, 'org cap is hard-bounded at 60')
+    assert.equal(resolveShardedHypothesisCap({ appCount: 27, env: { KOVO_WB_MAX_HYPOTHESES: '12' } }), 12, 'env override wins')
+    assert.equal(resolveShardedHypothesisCap({ appCount: 27, budgetUsd: 2, env: {} }), 10, 'budget-bound caps are never raised')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

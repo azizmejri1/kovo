@@ -11,14 +11,15 @@ import { basename, join } from 'node:path'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import type { ContextMessage } from './context-fork.ts'
-import { correlateRepoOrigins, detectRepoLayout, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
+import { correlateRepoOrigins, detectRepoLayout, matchAppToOrigins, sharedNameTokens, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { readJailedSourceWindow } from './source-tools.ts'
 import { buildChunkRepairMessages, extractHypothesesFromActions, parseJsonTolerant, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
-import { dossierLocationKey, normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
+import { normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, type CandidateFile, type LeadFilePriority } from './whitebox-source-walk.ts'
-import { parseBoundedBudgetEnv, resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
+import { parseBoundedBudgetEnv, runBoundedParallel } from '../run-safety-budgets.ts'
+import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
 
 export const READ_APP_FILES_TOOL_NAME = 'read_app_files'
 export type HypothesisEvidenceSource = 'static_matrix' | 'sibling_diff' | 'sca_config' | 'llm_audit'
@@ -38,6 +39,8 @@ export interface CodeGuidedHypothesis extends CodeAuditHypothesis {
 export interface AppAuditUnit {
   readonly appId: string; readonly relRoot: string; readonly name?: string; readonly framework?: string
   readonly origins?: readonly string[]; readonly entryFiles?: readonly string[]
+  /** Hostnames / `basePath`s declared by the app's own deploy config (WB-1 origin hints), used for origin binding. */
+  readonly hostHints?: readonly string[]; readonly basePaths?: readonly string[]
 }
 /** Optional static route matrix entry (e.g. from Stream WB-1 `static-route-matrix`). */
 export interface StaticRouteSummary {
@@ -70,6 +73,8 @@ export interface AppShardAuditResult {
   readonly status: AppShardAuditStatus; readonly source?: WhiteBoxPlanExtractSource; readonly hypothesesCount: number; readonly deterministicPromotedCount: number
   readonly followUpTurns: number; readonly followUpFilesRead: readonly string[]; readonly followUpDeniedPaths: readonly string[]
   readonly walkTruncated: boolean; readonly packTruncated: boolean; readonly elapsedMs: number; readonly repairAttempted?: boolean; readonly error?: string
+  /** Bounded re-issues of a thrown (stalled / transient) model turn. */
+  readonly driverRetries?: number
 }
 export interface ShardedAppAuditInput {
   readonly repoDir: string; readonly authXRay?: AuthXRayReport | null; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
@@ -100,6 +105,10 @@ const DEFAULT_MAX_CHARS_PER_APP = 48_000, HARD_MAX_CHARS_PER_APP = 120_000, DEFA
 const DEFAULT_MAX_APP_SHARDS = 24, HARD_MAX_APP_SHARDS = 48, HARD_ORG_MAX_FILES = 480, HARD_ORG_MAX_CHARS = 960_000
 const DEFAULT_SHARD_CONCURRENCY = 4, SHARD_CONCURRENCY_CEILING = 8
 const DEFAULT_MAX_FOLLOWUP_TURNS = 2, HARD_MAX_FOLLOWUP_TURNS = 2, MAX_FILES_PER_FOLLOWUP = 6
+/** Sibling-diff anomaly kinds always promoted deterministically (even at medium severity / no LLM corroboration). */
+const ALWAYS_PROMOTE_ANOMALY_KINDS: ReadonlySet<string> = new Set([
+  'missing_auth_vs_siblings', 'missing_gateway_vs_siblings', 'unbounded_upload', 'public_cms_self_registration', 'missing_webhook_signature',
+])
 const MAX_UNREAD_INDEX_FILES = 40, MAX_LINE_CHARS = 240, MAX_FOLLOWUP_RESPONSE_CHARS = 24_000, MAX_STATIC_CONTEXT_CHARS = 6_000
 
 const APP_CONTAINER_DIRS: readonly string[] = ['apps', 'services']
@@ -107,7 +116,6 @@ const APP_MANIFEST_FILES: readonly string[] = ['package.json', 'go.mod', 'pyproj
 const VALID_EVIDENCE_SOURCES: ReadonlySet<HypothesisEvidenceSource> = new Set(['static_matrix', 'sibling_diff', 'sca_config', 'llm_audit'])
 const VALID_AUTH_STATES: ReadonlySet<CodeGuidedAuthState> = new Set(['anon', 'self_register', 'user', 'cross_tenant', 'admin'])
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
-const EVIDENCE_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = { sca_config: 4, sibling_diff: 3, static_matrix: 2, llm_audit: 1 }
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
   trust_boundary_forgery: 'webhook', credential_revocation: 'auth_config', documents_storage: 'upload_storage', compute_deploy: 'outbound_fetch',
 }
@@ -188,19 +196,35 @@ export function hasWorkspaceMonorepoApps(repoDir: string, layout?: RepoLayout): 
 const normalizeOrigins = (origins: readonly string[]): string[] =>
   [...new Set(origins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
 
+type LiveRouteRef = { readonly origin: string; readonly pathTemplate: string }
+type UnitOriginSeed = { appId: string; relRoot: string; name?: string; origins?: readonly string[]; hostHints?: readonly string[]; basePaths?: readonly string[] }
+const unitTokenName = (u: { appId: string; name?: string }): string => u.name ?? (u.appId.split('/').pop() || u.appId)
+
 function resolveUnitOrigins(
-  unit: { appId: string; relRoot: string; name?: string; origins?: readonly string[] },
+  unit: UnitOriginSeed,
   allowedOrigins: readonly string[],
   bindingsByRepo: ReadonlyMap<string, RepoOriginBinding>,
   serviceOriginMap?: Readonly<Record<string, readonly string[]>>,
+  ctx: { readonly sharedTokens?: ReadonlySet<string>; readonly liveRoutes?: readonly LiveRouteRef[] } = {},
 ): string[] {
   const filterAllowed = (list: readonly string[]) => normalizeOrigins(list).filter(o => allowedOrigins.length === 0 || allowedOrigins.includes(o))
-  const explicit = filterAllowed(unit.origins ?? [])
+  const hintHosts = new Set((unit.hostHints ?? []).map(h => h.trim().toLowerCase()))
+  const explicit = filterAllowed([...(unit.origins ?? []), ...allowedOrigins.filter(o => { try { return hintHosts.has(new URL(o).hostname.toLowerCase()) } catch { return false } })])
   if (explicit.length > 0) return explicit
   const directSvc = filterAllowed(serviceOriginMap?.[`service:${unit.appId.toLowerCase()}`] ?? [])
   if (directSvc.length > 0) return directSvc
   const repoMatch = [...bindingsByRepo.values()].find(b => unit.relRoot === b.relRoot || unit.relRoot.startsWith(`${b.relRoot}/`) || unit.appId === b.repoKey)
-  if (repoMatch) { const matched = filterAllowed(repoMatch.origins); if (matched.length > 0) return matched }
+  const repoOrigins = repoMatch ? filterAllowed(repoMatch.origins) : []
+  // A whole-repo unit keeps its repo binding; a monorepo member prefers its own app-level evidence (name tokens vs
+  // subdomains, front-door apex, basePath / path segment) over the repo-wide binding, which it would otherwise inherit.
+  if (repoOrigins.length > 0 && unit.relRoot === repoMatch!.relRoot) return repoOrigins
+  const appMatch = matchAppToOrigins({
+    name: unitTokenName(unit), allowedOrigins, ...(ctx.sharedTokens ? { sharedTokens: ctx.sharedTokens } : {}),
+    ...(unit.basePaths ? { basePaths: unit.basePaths } : {}), ...(ctx.liveRoutes ? { liveRoutes: ctx.liveRoutes } : {}),
+  })
+  const appOrigins = appMatch ? filterAllowed(appMatch.origins) : []
+  if (appOrigins.length > 0) return appOrigins
+  if (repoOrigins.length > 0) return repoOrigins
   const tok = (unit.name ?? unit.appId).toLowerCase()
   const hostMatched = allowedOrigins.filter(o => { try { return tok.length >= 3 && new URL(o).hostname.toLowerCase().includes(tok) } catch { return false } })
   return hostMatched.length > 0 ? hostMatched : [...allowedOrigins]
@@ -210,37 +234,42 @@ function resolveUnitOrigins(
 export function discoverAppAuditUnits(input: {
   readonly repoDir: string; readonly allowedOrigins: readonly string[]; readonly appUnits?: readonly AppAuditUnit[]
   readonly layout?: RepoLayout; readonly bindings?: readonly RepoOriginBinding[]; readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
+  readonly liveRoutes?: readonly LiveRouteRef[]
 }): AppAuditUnit[] {
   const normOrigins = normalizeOrigins(input.allowedOrigins)
   const bindingsByRepo = new Map((input.bindings ?? []).map(b => [b.repoKey, b] as const))
-  const withOrigins = (u: { appId: string; relRoot: string; name?: string; framework?: string; origins?: readonly string[]; entryFiles?: readonly string[] }): AppAuditUnit => ({
-    appId: u.appId, relRoot: u.relRoot, ...(u.name ? { name: u.name } : {}), ...(u.framework ? { framework: u.framework } : {}),
-    origins: resolveUnitOrigins(u, normOrigins, bindingsByRepo, input.serviceOriginMap),
-    ...(u.entryFiles && u.entryFiles.length > 0 ? { entryFiles: u.entryFiles.map(normRel).filter(Boolean) } : {}),
-  })
+  // Org/product prefix tokens shared across the peer units never decide which host serves an app.
+  const bindAll = (units: ReadonlyArray<UnitOriginSeed & { framework?: string; entryFiles?: readonly string[] }>): AppAuditUnit[] => {
+    const sharedTokens = sharedNameTokens(units.map(unitTokenName))
+    return units.map(u => ({
+      appId: u.appId, relRoot: u.relRoot, ...(u.name ? { name: u.name } : {}), ...(u.framework ? { framework: u.framework } : {}),
+      origins: resolveUnitOrigins(u, normOrigins, bindingsByRepo, input.serviceOriginMap, { sharedTokens, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) }),
+      ...(u.entryFiles && u.entryFiles.length > 0 ? { entryFiles: u.entryFiles.map(normRel).filter(Boolean) } : {}),
+      ...(u.hostHints && u.hostHints.length > 0 ? { hostHints: u.hostHints } : {}), ...(u.basePaths && u.basePaths.length > 0 ? { basePaths: u.basePaths } : {}),
+    }))
+  }
   if (input.appUnits && input.appUnits.length > 0) {
     const seen = new Set<string>(), out: AppAuditUnit[] = []
     for (const raw of input.appUnits) {
       const appId = nonEmptyStr(raw.appId) ?? (normRel(raw.relRoot) || 'root'), relRoot = normRel(raw.relRoot)
       const dedupKey = `${appId.toLowerCase()}|${relRoot}`
-      if (!seen.has(dedupKey)) { seen.add(dedupKey); out.push(withOrigins({ ...raw, appId, relRoot })) }
+      if (!seen.has(dedupKey)) { seen.add(dedupKey); out.push({ ...raw, appId, relRoot }) }
     }
-    if (out.length > 0) return out
+    if (out.length > 0) return bindAll(out)
   }
   let root: string
   try { root = realpathSync(input.repoDir); if (!statSync(root).isDirectory()) return [] } catch { return [] }
   const layout = input.layout ?? detectRepoLayout(root)
   if (layout.kind === 'repo_parent') {
-    return layout.repos.flatMap(repo => {
+    return bindAll(layout.repos.flatMap(repo => {
       const subApps = listWorkspaceSubApps(join(root, repo.relRoot), repo.relRoot)
-      const entries = subApps.length >= 2
+      return subApps.length >= 2
         ? subApps.map(sub => ({ appId: `${repo.key}/${sub.name}`, relRoot: sub.relRoot, name: sub.name }))
         : [{ appId: repo.key, relRoot: repo.relRoot, name: repo.name }]
-      return entries.map(withOrigins)
-    })
+    }))
   }
   const subApps = listWorkspaceSubApps(root, '')
-  if (subApps.length >= 2) return subApps.map(sub => withOrigins({ appId: sub.name, relRoot: sub.relRoot, name: sub.name }))
+  if (subApps.length >= 2) return bindAll(subApps.map(sub => ({ appId: sub.name, relRoot: sub.relRoot, name: sub.name })))
   const rootId = basename(root) || 'root'
   return [{ appId: rootId, relRoot: '', name: rootId, origins: normOrigins }]
 }
@@ -399,7 +428,7 @@ export function promoteDeterministicHypotheses(input: {
   const unitFor = (appId: string | undefined, file: string) => input.units.find(u => belongsToApp(appId, file, u, unitRoots))
   const out: CodeGuidedHypothesis[] = []
   for (const a of input.guardAnomalies ?? []) {
-    if (a.severity !== 'high' && a.confidence !== 'high') continue
+    if (a.severity !== 'high' && a.confidence !== 'high' && !ALWAYS_PROMOTE_ANOMALY_KINDS.has(a.kind)) continue
     const unit = unitFor(a.appId, a.file), origin = unit?.origins?.[0] ?? normOrigins[0]
     const method = a.method.trim().toUpperCase() || 'POST', pathTemplate = normalizePathTemplate(a.path)
     const authState = inferAnomalyAuthState(a), missing = a.missingGuards.join(', ') || 'sibling_guard', peers = a.peerRoutes?.slice(0, 3).join(', ')
@@ -575,34 +604,6 @@ function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, a
   return out
 }
 
-function mergeDossierPair(prev: CodeGuidedHypothesis, next: CodeGuidedHypothesis): CodeGuidedHypothesis {
-  const best = (next.priority ?? 0) > (prev.priority ?? 0) || ((next.priority ?? 0) === (prev.priority ?? 0) && EVIDENCE_RANK[next.evidenceSource] > EVIDENCE_RANK[prev.evidenceSource]) ? next : prev
-  const other = best === next ? prev : next
-  const related = [...new Set([...(best.relatedFiles ?? []), ...(other.relatedFiles ?? [])])].slice(0, 8)
-  const mergedHint: VerificationHint | undefined = best.verificationHint || other.verificationHint ? { ...other.verificationHint, ...best.verificationHint } : undefined
-  return {
-    ...other, ...best,
-    evidenceSource: EVIDENCE_RANK[best.evidenceSource] >= EVIDENCE_RANK[other.evidenceSource] ? best.evidenceSource : other.evidenceSource,
-    ...(related.length > 0 ? { relatedFiles: related } : {}), ...(mergedHint ? { verificationHint: mergedHint } : {}),
-    detail: (best.detail?.length ?? 0) >= (other.detail?.length ?? 0) ? best.detail : other.detail,
-  }
-}
-
-function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[], cap: number, multiApp: boolean): { hypotheses: CodeGuidedHypothesis[]; candidateCount: number; perApp: Record<string, number> } {
-  const list: CodeGuidedHypothesis[] = [], byTitle = new Map<string, number>(), byLocRoute = new Map<string, number>()
-  for (const h of all) {
-    const titleKey = `${(h.appId ?? '').toLowerCase()}|${h.summary.toLowerCase()}`
-    const locKey = dossierLocationKey(h)
-    const existing = byTitle.get(titleKey) ?? (locKey ? byLocRoute.get(locKey) : undefined)
-    if (existing !== undefined) { list[existing] = mergeDossierPair(list[existing]!, h); continue }
-    const idx = list.length; list.push(h); byTitle.set(titleKey, idx); if (locKey) byLocRoute.set(locKey, idx)
-  }
-  list.sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (EVIDENCE_RANK[b.evidenceSource] - EVIDENCE_RANK[a.evidenceSource]) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0))
-  const selected = multiApp ? selectWithPerKeyFloor(list, cap, h => h.appId) : list.slice(0, cap), perApp: Record<string, number> = {}
-  for (const h of selected) if (h.appId) perApp[h.appId] = (perApp[h.appId] ?? 0) + 1
-  return { hypotheses: selected.map((h, i) => ({ ...h, id: `wb_plan_${i + 1}` })), candidateCount: list.length, perApp }
-}
-
 async function runOneAppShard(params: {
   readonly shardIndex: number; readonly unit: AppAuditUnit; readonly repoRoot: string; readonly packed: PackedAppSource
   readonly staticContext: string; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
@@ -627,7 +628,8 @@ async function runOneAppShard(params: {
   const appAbsRoot = params.unit.relRoot ? join(params.repoRoot, params.unit.relRoot) : params.repoRoot
   const messages: ContextMessage[] = [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }]
   const followUpFilesRead: string[] = [], followUpDeniedPaths: string[] = []
-  let followUpTurns = 0, repairAttempted = false
+  let followUpTurns = 0, repairAttempted = false, driverRetries = 0
+  const onRetry = (): void => { driverRetries += 1 }
   try {
     let extracted: ReturnType<typeof extractHypothesesFromActions> = { items: [], source: 'empty', parseFailure: 'no turn executed' }
     for (let step = 0; step <= params.maxFollowUpTurns; step += 1) {
@@ -635,7 +637,7 @@ async function runOneAppShard(params: {
       const allowFollowUp = step < params.maxFollowUpTurns
       const toolNames = allowFollowUp ? [PLANNER_TOOL_NAME, READ_APP_FILES_TOOL_NAME, 'read_source'] : [PLANNER_TOOL_NAME]
       const branchId = step === 0 ? `wb_audit_${params.unit.appId}` : `wb_audit_${params.unit.appId}_f${step}`
-      const actions = await params.turnDriver({ asset: params.plannerAsset, branchId, turn: params.shardIndex + step, messages, toolNames })
+      const actions = await driveTurnWithRetry(params.turnDriver, { asset: params.plannerAsset, branchId, turn: params.shardIndex + step, messages, toolNames }, params.signal, onRetry)
       if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
       const maybeHypotheses = extractHypothesesFromActions(actions)
       if (maybeHypotheses.source === 'tool_call' || maybeHypotheses.source === 'json_text' || maybeHypotheses.source === 'recovered_truncated_json') { extracted = maybeHypotheses; break }
@@ -674,9 +676,9 @@ async function runOneAppShard(params: {
     const hypotheses = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins, { repoRoot: params.repoRoot, knownRoots: params.knownRoots ?? [] })
     const status: AppShardAuditStatus = extracted.source === 'recovered_truncated_json' ? 'recovered_truncated'
       : (extracted.source === 'parse_error' || extracted.source === 'empty') ? 'parse_error' : 'ok'
-    return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
+    return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
   } catch (err) {
-    return { hypotheses: [], result: makeResult({ status: 'driver_error', followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }) }
+    return { hypotheses: [], result: makeResult({ status: 'driver_error', followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }) }
   }
 }
 
@@ -694,7 +696,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     }
   }
   const bindings = multiRepo ? correlateRepoOrigins({ rootDir: repoRoot, layout, allowedOrigins: normOrigins, repoRoutePaths, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) }) : []
-  const allUnits = discoverAppAuditUnits({ repoDir: repoRoot, allowedOrigins: normOrigins, appUnits: input.appUnits, layout, bindings, serviceOriginMap: input.serviceOriginMap })
+  const allUnits = discoverAppAuditUnits({ repoDir: repoRoot, allowedOrigins: normOrigins, appUnits: input.appUnits, layout, bindings, serviceOriginMap: input.serviceOriginMap, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   const budgets = resolveShardedAuditBudgets({
     appCount: allUnits.length, budgetUsd: input.budgetUsd, maxFilesPerApp: input.maxFilesPerApp, maxCharsPerApp: input.maxCharsPerApp,
     maxAppShards: input.maxAppShards, maxFollowUpTurns: input.maxFollowUpTurns, maxParallelShards: input.maxParallelShards, env: input.env,
@@ -768,8 +770,8 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const parseFailures = shardResults.filter(r => r.status === 'parse_error').length
   const failed = shardResults.filter(r => r.status === 'parse_error' || r.status === 'driver_error' || r.status === 'aborted')
   const error = failed.length > 0 ? `${failed.length}/${shardResults.length} app shard(s) failed: ${failed.map(r => `${r.appId} (${r.status}${r.error ? `: ${r.error}` : ''})`).join('; ')}`.slice(0, 400) : undefined
-  const hypothesisCap = resolveWhiteBoxHypothesisCap({ repoCount: Math.max(1, allUnits.length), budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env })
-  const merged = deduplicateAndSelectDossiers([...deterministicHypotheses, ...outcomes.flatMap(o => o.hypotheses)], hypothesisCap, allUnits.length > 1)
+  const hypothesisCap = resolveShardedHypothesisCap({ appCount: allUnits.length, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env })
+  const merged = deduplicateAndSelectDossiers([...deterministicHypotheses, ...outcomes.flatMap(o => o.hypotheses)], hypothesisCap, allUnits.length > 1, deterministicHypotheses.length)
   const budgetTelemetry: ShardedAuditBudgetTelemetry = {
     maxFilesPerApp: budgets.maxFilesPerApp, maxCharsPerApp: budgets.maxCharsPerApp, orgMaxFiles: budgets.orgMaxFiles,
     orgMaxChars: budgets.orgMaxChars, maxAppShards: budgets.maxAppShards, orgBudgetTruncated, appBudgetsTruncated,

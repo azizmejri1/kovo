@@ -298,3 +298,42 @@ test('WB-4 pipeline: single-app repo keeps the chunked planner request shape and
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('WB-4 SCA: trivy calls are single-flight (no shared DB lock contention) and one app\'s failure is never masked by a sibling ok', async () => {
+  const root = buildTurborepo()
+  try {
+    // apps/api pins its own lockfile, so two lockfile dirs are scanned (root for web, apps/api for api).
+    put(root, 'apps/api/package-lock.json', json({
+      name: '@platform/api', lockfileVersion: 3,
+      packages: { '': { name: '@platform/api' }, 'node_modules/express': { version: '4.21.2' } },
+    }))
+    const base = recordingTrivy()
+    let inFlight = 0, maxInFlight = 0
+    const cwds: string[] = []
+    const runner: TrivyRunner = async (args, opts) => {
+      inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight); cwds.push(opts.cwd)
+      try {
+        await new Promise(r => setTimeout(r, 15))
+        // Simulated lock / DB failure on the api lockfile dir only (offline AND online attempts).
+        if (opts.cwd.endsWith(join('apps', 'api'))) return { ok: false, reason: 'failed', detail: 'cache may be in use by another process' }
+        return base.runner(args, opts)
+      } finally { inFlight -= 1 }
+    }
+    let matrix: WhiteBoxStaticMatrixStats | undefined
+    const log: DriverLog = { plannerBranches: [], plannerPrompts: [], investigatorSystems: [] }
+    await runWhiteBoxPipeline({
+      repoDir: root, allowedOrigins: [WEB, API], allowedPersonas: ['member_a'], env: {},
+      turnDriver: scriptedDriver(log), trivyRunner: runner, onMatrixStats: m => { matrix = m },
+    })
+    assert.ok(matrix)
+    assert.equal(maxInFlight, 1, 'trivy invocations never overlap (1-slot mutex)')
+    assert.equal(matrix.scaApps, 2)
+    assert.equal(matrix.trivyErrors, 1, 'the failed app is counted')
+    assert.equal(matrix.trivyStatus, 'error', 'a failed app outranks the sibling app ok in the aggregate')
+    assert.deepEqual(matrix.trivyAppStatus, { ok: 1, error: 1 })
+    assert.ok((matrix.error ?? '').includes('trivy error'), `degradation surfaced: ${matrix.error}`)
+    assert.equal(cwds.filter(c => c.endsWith(join('apps', 'api'))).length, 2, 'offline attempt + one online fallback, no unbounded retries')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

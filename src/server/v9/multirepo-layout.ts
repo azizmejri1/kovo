@@ -74,6 +74,10 @@ const CONFIG_FILES: readonly string[] = [
 ]
 const README_FILES: readonly string[] = ['README.md', 'readme.md', 'Readme.md', 'README']
 const IGNORED_HOST_TOKENS: ReadonlySet<string> = new Set(['www', 'com', 'net', 'org', 'io'])
+/** Generic name tokens of a public front-door app (served at the apex / `www` host rather than a named subdomain). */
+const FRONT_DOOR_TOKENS: ReadonlySet<string> = new Set(['landing', 'marketing', 'web', 'www', 'site', 'website', 'homepage', 'home', 'frontend'])
+/** Minimum per-app origin evidence (an exact / stem subdomain token, a front-door apex match, or a config / basePath hit). */
+const MIN_APP_BINDING_SCORE = 2
 
 /** Path tokens that raise white-box priority (server / API / auth surfaces). */
 const PATH_SIGNAL_TOKENS: readonly string[] = [
@@ -309,10 +313,82 @@ function readSmallText(path: string): string | undefined {
   } catch { return undefined }
 }
 
-function repoTokens(repo: RepoRoot): { core: string[]; full: string[] } {
+function repoTokens(repo: RepoRoot, shared: ReadonlySet<string>): { core: string[]; full: string[] } {
   const full = splitTokens(repo.name), owner = new Set(splitTokens(repo.owner ?? ''))
-  const core = full.filter(t => !owner.has(t))
-  return { core: core.length > 0 ? core : full, full }
+  const core = full.filter(t => !owner.has(t) && !shared.has(t))
+  const ownerFree = full.filter(t => !owner.has(t))
+  return { core: core.length > 0 ? core : ownerFree.length > 0 ? ownerFree : full, full }
+}
+
+/**
+ * Name tokens shared by >= 2 and >= half of >= 3 peer names — org / product prefixes such as `<org>-api`, `<org>-web`
+ * that say nothing about which host serves an app. Callers fall back to the full token list when stripping empties it.
+ */
+export function sharedNameTokens(names: readonly string[]): Set<string> {
+  const distinct = [...new Set(names.map(n => n.toLowerCase()))]
+  if (distinct.length < 3) return new Set()
+  const counts = new Map<string, number>()
+  for (const n of distinct) for (const t of new Set(splitTokens(n))) counts.set(t, (counts.get(t) ?? 0) + 1)
+  return new Set([...counts].filter(([, c]) => c >= 2 && c * 2 >= distinct.length).map(([t]) => t))
+}
+
+export interface AppOriginMatchInput {
+  /** App / repo name (`llm-engine`, `apps/hub` -> `hub`). */
+  readonly name: string
+  readonly allowedOrigins: readonly string[]
+  /** Tokens to ignore (see {@link sharedNameTokens}). */
+  readonly sharedTokens?: ReadonlySet<string>
+  /** Hostnames declared by the app's own deploy config (`wrangler.toml` routes, `vercel.json` aliases, ...). */
+  readonly hostHints?: readonly string[]
+  /** `basePath` values from `next.config.*` / deploy config (`/hub`). */
+  readonly basePaths?: readonly string[]
+  readonly liveRoutes?: ReadonlyArray<{ readonly origin: string; readonly pathTemplate: string }>
+}
+
+export interface AppOriginMatch { readonly origins: readonly string[]; readonly score: number; readonly signals: readonly string[] }
+
+/**
+ * Best in-scope origin(s) for one app from generic signals only: config-declared hostnames (10), a `basePath` served
+ * by an origin's live routes (6), subdomain token overlap (exact 3 / stem 2 / abbreviation 1 per host token), a
+ * front-door name (`landing`, `web`, ...) on the apex / `www` host (2), and an app token as an origin's first live path
+ * segment (2). Returns `null` below {@link MIN_APP_BINDING_SCORE} or when every origin ties (no discrimination).
+ */
+export function matchAppToOrigins(input: AppOriginMatchInput): AppOriginMatch | null {
+  const shapes = [...new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
+    .map(hostShape).filter((sh): sh is HostShape => sh !== null && sh.matchable)
+  if (shapes.length === 0) return null
+  const full = splitTokens(input.name), stripped = full.filter(t => !(input.sharedTokens?.has(t) ?? false))
+  const core = stripped.length > 0 ? stripped : full
+  const hostHints = new Set((input.hostHints ?? []).map(h => h.trim().toLowerCase()).filter(Boolean))
+  const basePaths = (input.basePaths ?? []).map(b => canonicalRoutePath(b)).filter(b => b.length > 1 && b.startsWith('/'))
+  const livePaths = new Map<string, string[]>()
+  for (const r of input.liveRoutes ?? []) {
+    const o = r.origin.trim().toLowerCase()
+    livePaths.set(o, [...(livePaths.get(o) ?? []), canonicalRoutePath(r.pathTemplate)])
+  }
+  const scored = shapes.map(shape => {
+    let score = 0
+    const signals: string[] = []
+    if (hostHints.has(shape.host)) { score += 10; signals.push(`config-host:${shape.host}`) }
+    const paths = livePaths.get(shape.origin) ?? []
+    const bp = basePaths.find(b => paths.some(p => p === b || p.startsWith(`${b}/`)))
+    if (bp) { score += 6; signals.push(`base-path:${bp}`) }
+    if (shape.subTokens.length > 0) {
+      let tok = 0
+      for (const st of shape.subTokens) tok += Math.max(0, ...core.map(t => tokenPairScore(t, st)))
+      if (tok > 0) { score += tok; signals.push(`subdomain:${shape.subTokens.join('-')}`) }
+    } else if (core.some(t => FRONT_DOOR_TOKENS.has(t)) || (shape.domainLabel !== undefined && core.every(t => t === shape.domainLabel))) {
+      score += 2; signals.push('apex:front-door')
+    }
+    const seg = core.find(t => t.length >= 3 && paths.some(p => p === `/${t}` || p.startsWith(`/${t}/`)))
+    if (seg) { score += 2; signals.push(`path-segment:/${seg}`) }
+    return { origin: shape.origin, score, signals }
+  }).sort((a, b) => b.score - a.score || lowerCmp(a.origin, b.origin))
+  const best = scored[0]!.score
+  if (best < MIN_APP_BINDING_SCORE) return null
+  const winners = scored.filter(x => x.score === best)
+  if (winners.length > 1 && winners.length >= shapes.length) return null
+  return { origins: winners.map(w => w.origin), score: best, signals: [...new Set(winners.flatMap(w => w.signals))].slice(0, 6) }
 }
 
 export interface WorkspaceAuditApp {
@@ -442,14 +518,16 @@ export function correlateRepoOrigins(input: RepoOriginCorrelationInput): RepoOri
     return staticCache
   }
   const bindings: RepoOriginBinding[] = []
+  const shared = sharedNameTokens(input.layout.repos.map(r => r.name))
   for (const repo of input.layout.repos) {
     const scores = new Map<string, { score: number; signals: string[]; config: number }>(shapes.map(s => [s.origin, { score: 0, signals: [], config: 0 }]))
-    const { core, full } = repoTokens(repo)
+    const { core, full } = repoTokens(repo, shared)
     for (const shape of shapes) {
       if (!shape.matchable) continue
       const entry = scores.get(shape.origin)!
       if (shape.subTokens.length === 0) {
         if (shape.domainLabel && full.length > 0 && full.every(t => t === shape.domainLabel)) { entry.score += 3; entry.signals.push(`apex:${shape.domainLabel}`) }
+        else if (core.some(t => FRONT_DOOR_TOKENS.has(t))) { entry.score += MIN_BINDING_SCORE; entry.signals.push('apex:front-door') }
         continue
       }
       let tokScore = 0

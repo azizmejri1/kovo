@@ -16,7 +16,7 @@ import { runBoundedParallel } from '../run-safety-budgets.ts'
 import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import { scanAndCorrelateAppSca, type ScaCorrelatedLead, type ScaCorrelationResult } from './sca-config-correlator.ts'
-import { defaultTrivyRunner, type TrivyRunner, type TrivyRunOutcome, type TrivyStatus } from './sca-lockfile-scanner.ts'
+import { defaultTrivyRunner, serializeTrivyRunner, type TrivyRunner, type TrivyRunOutcome, type TrivyRunReport, type TrivyStatus } from './sca-lockfile-scanner.ts'
 import type { SiblingGuardAnomaly, SuggestedAuthState } from './sibling-guard-diff.ts'
 import type { StaticRouteEntry } from './static-route-types.ts'
 import {
@@ -40,7 +40,13 @@ export interface WhiteBoxStaticMatrixStats {
   readonly appsTotal: number; readonly webApps: number; readonly desktopOrCliApps: number; readonly libraryApps: number
   readonly staticRoutes: number; readonly staticRoutesForwarded: number; readonly siblingAnomalies: number
   readonly scaApps: number; readonly scaSkippedApps: number; readonly scaErrors: number
-  readonly scaConfirmedLeads: number; readonly scaPlausibleLeads: number; readonly trivyStatus: TrivyStatus
+  readonly scaConfirmedLeads: number; readonly scaPlausibleLeads: number
+  /** Worst per-app Trivy outcome (an errored app is never masked by a sibling app's `ok`). */
+  readonly trivyStatus: TrivyStatus
+  /** Scanned apps whose Trivy run(s) errored or timed out (their CVE leads fall back to the catalog only). */
+  readonly trivyErrors: number
+  /** Scanned-app count per worst Trivy status (counts only). */
+  readonly trivyAppStatus: Readonly<Partial<Record<TrivyStatus, number>>>
   readonly truncatedApps: number; readonly workspaceTruncated: boolean; readonly forwardTruncated: boolean
   readonly deterministicAppended: number; readonly elapsedMs: number; readonly error?: string
 }
@@ -75,15 +81,26 @@ const ANOMALY_AUTH: Readonly<Record<SuggestedAuthState, CodeGuidedAuthState>> = 
   anonymous: 'anon', authenticated_low_priv: 'user', forged_header_only: 'anon', anonymous_unsigned: 'anon', anonymous_spoofed_forwarded_for: 'anon',
 }
 const SCA_AUTH: Readonly<Record<ScaCorrelatedLead['requiredAuthState'], CodeGuidedAuthState>> = { anon: 'anon', self_register: 'self_register', authenticated: 'user' }
-const TRIVY_RANK: Readonly<Record<TrivyStatus, number>> = { ok: 5, error: 4, timeout: 3, unavailable: 2, disabled: 1, not_run: 0 }
+/** Worst-first: a failed app outranks a sibling's `ok` so the aggregate never hides lost CVE leads. */
+const TRIVY_RANK: Readonly<Record<TrivyStatus, number>> = { error: 6, timeout: 5, ok: 4, unavailable: 3, disabled: 2, not_run: 0 }
+const isTrivyFailure = (s: TrivyStatus): boolean => s === 'error' || s === 'timeout'
+const worstTrivyStatus = (fallback: TrivyStatus, runs: readonly TrivyRunReport[]): TrivyStatus =>
+  runs.reduce<TrivyStatus>((acc, r) => (TRIVY_RANK[r.status] > TRIVY_RANK[acc] ? r.status : acc), runs.length > 0 ? runs[0]!.status : fallback)
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 220)
 const uniq = <T>(xs: readonly T[]): T[] => [...new Set(xs)]
 
 function toAppUnit(app: WorkspaceAuditMatrix['apps'][number]): AppAuditUnit {
-  const u = app.unit, name = u.appId.split('/').pop() || u.appId
+  const u = app.unit, segs = u.appId.split('/'), last = segs.pop() || u.appId
+  // `<repo>/(root)` names its repo, not the literal root marker, for origin token matching.
+  const name = last === '(root)' ? (segs.pop() || u.repoName) : last
   const origins = u.inferredOrigins.filter(o => o.startsWith('http://') || o.startsWith('https://'))
-  return { appId: u.appId, relRoot: app.relRoot, name, ...(u.frameworks[0] ? { framework: u.frameworks[0] } : {}), ...(origins.length > 0 ? { origins } : {}) }
+  const hostHints = uniq(u.originHints.filter(h => h.kind === 'hostname').map(h => h.value))
+  const basePaths = uniq(u.originHints.filter(h => h.kind === 'base_path').map(h => h.value))
+  return {
+    appId: u.appId, relRoot: app.relRoot, name, ...(u.frameworks[0] ? { framework: u.frameworks[0] } : {}), ...(origins.length > 0 ? { origins } : {}),
+    ...(hostHints.length > 0 ? { hostHints } : {}), ...(basePaths.length > 0 ? { basePaths } : {}),
+  }
 }
 
 /** Riskiest routes first (no auth / header-only auth, privileged sinks) so the per-app cap keeps the useful ones. */
@@ -143,23 +160,34 @@ function toScaLeadSummary(appId: string, lead: ScaCorrelatedLead, res: ScaCorrel
   }
 }
 
-/** One `trivy` invocation per (cwd, argv) per pipeline run: monorepo apps sharing a root lockfile scan it once. */
+/**
+ * One `trivy` invocation per (cwd, argv) per pipeline run: monorepo apps sharing a root lockfile scan it once.
+ * A hard failure (`failed`) is evicted so the next app sharing that dir retries once instead of inheriting it.
+ */
 function memoizeTrivy(base: TrivyRunner): TrivyRunner {
   const cache = new Map<string, Promise<TrivyRunOutcome>>()
   return (args, opts) => {
     const key = `${opts.cwd}\u0000${args.join('\u0000')}`
     let p = cache.get(key)
-    if (!p) { p = base(args, opts); cache.set(key, p) }
+    if (!p) {
+      p = base(args, opts); cache.set(key, p)
+      const mine = p
+      void mine.then(o => { if (!o.ok && o.reason === 'failed' && cache.get(key) === mine) cache.delete(key) }, () => { if (cache.get(key) === mine) cache.delete(key) })
+    }
     return p
   }
 }
 
-interface ScaPhaseResult { readonly leads: ScaLeadSummary[]; readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly scanned: number; readonly skipped: number; readonly trivy: TrivyStatus; readonly firstError?: string }
+interface ScaPhaseResult {
+  readonly leads: ScaLeadSummary[]; readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly scanned: number; readonly skipped: number
+  readonly trivy: TrivyStatus; readonly trivyErrors: number; readonly trivyAppStatus: Partial<Record<TrivyStatus, number>>; readonly firstError?: string
+}
 
 async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], input: WhiteBoxPipelineInput): Promise<ScaPhaseResult> {
   const selected = apps.slice(0, MAX_SCA_APPS)
   const deadline = Date.now() + Math.max(1_000, input.scaPhaseCapMs ?? DEFAULT_SCA_PHASE_CAP_MS)
-  const trivyRunner = memoizeTrivy(input.trivyRunner ?? defaultTrivyRunner)
+  // Single-flight (shared Trivy DB lock) + per-(dir, argv) memo; SCA_CONCURRENCY still parallelizes lockfile parsing/correlation.
+  const trivyRunner = memoizeTrivy(serializeTrivyRunner(input.trivyRunner ?? defaultTrivyRunner))
   let skipped = apps.length - selected.length
   const settled = await runBoundedParallel(selected, SCA_CONCURRENCY, async app => {
     if (Date.now() > deadline || input.signal?.aborted) { skipped += 1; return null }
@@ -169,18 +197,26 @@ async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], 
     })
   }, input.signal ? { signal: input.signal } : {})
   const leads: ScaLeadSummary[] = []
-  let confirmed = 0, plausible = 0, errors = 0, scanned = 0, trivy: TrivyStatus = 'not_run', firstError: string | undefined
+  let confirmed = 0, plausible = 0, errors = 0, scanned = 0, trivyErrors = 0, trivy: TrivyStatus = 'not_run', firstError: string | undefined
+  const trivyAppStatus: Partial<Record<TrivyStatus, number>> = {}
   settled.forEach((s, i) => {
     if (!s.ok) { errors += 1; firstError ??= `${selected[i]!.unit.appId}: ${errText(s.error)}`; return }
     if (!s.value) return
     scanned += 1
-    if (TRIVY_RANK[s.value.scan.trivy.status] > TRIVY_RANK[trivy]) trivy = s.value.scan.trivy.status
+    const appTrivy = worstTrivyStatus(s.value.scan.trivy.status, s.value.scan.trivy.runs)
+    trivyAppStatus[appTrivy] = (trivyAppStatus[appTrivy] ?? 0) + 1
+    if (isTrivyFailure(appTrivy)) {
+      trivyErrors += 1
+      const failedRun = s.value.scan.trivy.runs.find(r => isTrivyFailure(r.status))
+      firstError ??= `${selected[i]!.unit.appId}: trivy ${appTrivy}${failedRun?.detail ? ` (${failedRun.detail.slice(0, 120)})` : ''}`
+    }
+    if (TRIVY_RANK[appTrivy] > TRIVY_RANK[trivy]) trivy = appTrivy
     const mapped = s.value.leads.map(l => toScaLeadSummary(selected[i]!.unit.appId, l, s.value!)).filter((l): l is ScaLeadSummary => l !== null)
     confirmed += mapped.filter(l => l.matchKind === 'confirmed_config_match').length
     plausible += mapped.filter(l => l.matchKind !== 'confirmed_config_match').length
     leads.push(...mapped.slice(0, MAX_SCA_LEADS_PER_APP))
   })
-  return { leads, confirmed, plausible, errors, scanned, skipped, trivy, ...(firstError ? { firstError } : {}) }
+  return { leads, confirmed, plausible, errors, scanned, skipped, trivy, trivyErrors, trivyAppStatus, ...(firstError ? { firstError } : {}) }
 }
 
 /**
@@ -225,7 +261,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const anomalies = (matrix?.anomalies ?? []).filter(a => auditableIds.has(a.appId))
   const guardAnomalies = anomalies.slice(0, MAX_ANOMALIES_TOTAL).map(toAnomalySummary)
 
-  let sca: ScaPhaseResult = { leads: [], confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run' }
+  let sca: ScaPhaseResult = { leads: [], confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run', trivyErrors: 0, trivyAppStatus: {} }
   if (auditable.length > 0 && !input.signal?.aborted) {
     try { sca = await runScaPhase(input.repoDir, auditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
   }
@@ -251,8 +287,10 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
     const seen = new Set(hypotheses.map(hypKey))
     const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
-    const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings })
+    const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
+    // Highest-priority leads (critical SCA, high-severity sibling diffs) survive the append cap first.
     const promoted = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, allowedOrigins: input.allowedOrigins })
+      .map((h, i) => ({ h, i })).sort((a, b) => (b.h.priority ?? 0) - (a.h.priority ?? 0) || a.i - b.i).map(x => x.h)
       .filter(h => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true })
       .slice(0, MAX_DETERMINISTIC_APPENDED)
     deterministicAppended = promoted.length
@@ -266,7 +304,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     desktopOrCliApps: countKind('desktop_or_cli'), libraryApps: countKind('library'),
     staticRoutes: allRoutes.length, staticRoutesForwarded: staticRoutes.length, siblingAnomalies: anomalies.length,
     scaApps: sca.scanned, scaSkippedApps: sca.skipped, scaErrors: sca.errors,
-    scaConfirmedLeads: sca.confirmed, scaPlausibleLeads: sca.plausible, trivyStatus: sca.trivy,
+    scaConfirmedLeads: sca.confirmed, scaPlausibleLeads: sca.plausible, trivyStatus: sca.trivy, trivyErrors: sca.trivyErrors, trivyAppStatus: sca.trivyAppStatus,
     truncatedApps: matrix?.truncatedApps.length ?? 0, workspaceTruncated: matrix?.workspaceTruncated ?? false,
     forwardTruncated: staticRoutes.length < allRoutes.length || guardAnomalies.length < anomalies.length,
     deterministicAppended, elapsedMs: Date.now() - startedAt, ...(error ? { error: error.slice(0, 400) } : {}),
@@ -281,7 +319,7 @@ export function describeWhiteBoxStaticMatrix(s: WhiteBoxStaticMatrixStats): stri
   return [
     `White-box static matrix (${s.mode}): ${s.appsTotal} app unit(s) (${s.webApps} web/API/worker, ${s.desktopOrCliApps} desktop/CLI, ${s.libraryApps} library), `,
     `${s.staticRoutes} static route(s), ${s.siblingAnomalies} sibling-guard anomaly(ies), `,
-    `SCA x config ${s.scaConfirmedLeads} confirmed / ${s.scaPlausibleLeads} plausible lead(s) (trivy ${s.trivyStatus}) in ${s.elapsedMs}ms`,
+    `SCA x config ${s.scaConfirmedLeads} confirmed / ${s.scaPlausibleLeads} plausible lead(s) (trivy ${s.trivyStatus}${s.trivyErrors > 0 ? `, ${s.trivyErrors} app(s) failed` : ''}) in ${s.elapsedMs}ms`,
     s.deterministicAppended > 0 ? `; ${s.deterministicAppended} deterministic lead(s) promoted` : '',
     s.truncatedApps > 0 || s.workspaceTruncated || s.forwardTruncated ? '; truncated' : '',
     s.error ? `; degraded: ${s.error.slice(0, 160)}` : '', '.',

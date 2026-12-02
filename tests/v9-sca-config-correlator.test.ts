@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { scanAndCorrelateAppSca } from '../src/server/v9/sca-config-correlator.ts'
 import type { ScaAdvisoryEntry, ScaCorrelationResult, TrivyRunner, TrivyRunOutcome } from '../src/server/v9/sca-config-correlator.ts'
+import { serializeTrivyRunner } from '../src/server/v9/sca-lockfile-scanner.ts'
 
 function put(root: string, rel: string, content: string): void {
   mkdirSync(dirname(join(root, rel)), { recursive: true })
@@ -594,3 +595,22 @@ test('symlinked lockfile pointing outside the repo jail is not read', withRepo(a
     rmSync(outside, { recursive: true, force: true })
   }
 }))
+
+test('trivy single-flight: serialized runner never overlaps calls, keeps FIFO order, and a rejected call frees the slot', async () => {
+  let inFlight = 0, maxInFlight = 0
+  const order: string[] = []
+  const base: TrivyRunner = async (args, opts) => {
+    inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight)
+    try {
+      await new Promise(r => setTimeout(r, 5))
+      order.push(opts.cwd)
+      if (opts.cwd === 'b') throw new Error('runner crashed')
+      return { ok: true, stdout: JSON.stringify({ Results: [] }) }
+    } finally { inFlight -= 1 }
+  }
+  const runner = serializeTrivyRunner(base)
+  const calls = ['a', 'b', 'c', 'd'].map(cwd => runner(['fs', cwd], { cwd, timeoutMs: 1_000 }).then(o => o.ok, () => 'rejected' as const))
+  assert.deepEqual(await Promise.all(calls), [true, 'rejected', true, true])
+  assert.equal(maxInFlight, 1)
+  assert.deepEqual(order, ['a', 'b', 'c', 'd'])
+})
