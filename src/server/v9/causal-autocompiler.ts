@@ -17,6 +17,7 @@ import type { z } from 'zod'
 import type { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import type { CausalEdgeBinding } from '../composite-receipt.ts'
 import { buildReplaySpec, buildSnippet, clampText, compareStr, pathAndQueryOf, selectStatefulPrerequisites } from './causal-autocompiler-emit.ts'
+import { CANONICAL_SYNTHETIC_SENTINEL_AUTHORIZATION, carriesAnonSyntheticSentinel, isAnonReplayPersona, isAnonSyntheticSentinelHeader } from './replay-header-policy.ts'
 
 // --- Constants (all literal; zero dynamic RegExp) ----------------------------
 const DEFAULT_MAX_DEPTH = 8, MAX_WALK_DEPTH = 8
@@ -270,6 +271,8 @@ function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number
   const cycleBreaks: CycleBreakRecord[] = [], depthTruncations: DepthTruncationRecord[] = [], active = new Set<string>()
   const truncatedIds = new Set<string>()
   const terminalPersonaId = run.byId.get(terminalId)?.personaId
+  // C14-A: an anon header-presence sentinel terminal with no consumed capability is a self-contained 1-hop differential.
+  const terminalEx = run.byId.get(terminalId), sentinelOnly = terminalEx !== undefined && carriesAnonSyntheticSentinel(terminalEx.headers, terminalEx.personaId) && (run.consumed.get(terminalId) ?? []).length === 0
   let prereqAdded = 0
   const walk = (exchangeId: string, depth: number): void => {
     if (active.has(exchangeId)) return
@@ -286,7 +289,7 @@ function walkProvenance(run: NormalizedRun, terminalId: string, maxDepth: number
       if (!keptIds.has(minter)) walk(minter, depth + 1)
     }
     const ex = run.byId.get(exchangeId)
-    if (ex && depth + 1 <= maxDepth && prereqAdded < MAX_STATEFUL_PREREQS) {
+    if (ex && !sentinelOnly && depth + 1 <= maxDepth && prereqAdded < MAX_STATEFUL_PREREQS) {
       const excluded = new Set([...active, ...keptIds, ...truncatedIds])
       const prereqs = selectStatefulPrerequisites({
         exchanges: run.exchanges, target: ex, excluded, depth, maxCount: Math.min(MAX_STATEFUL_PREREQS - prereqAdded, maxDepth - depth),
@@ -388,11 +391,18 @@ function rankTerminalCandidates(run: NormalizedRun): TerminalCandidateRank[] {
   return ranks
 }
 
-function cleanRequestHeaders(run: NormalizedRun, exchangeId: string, headers: Record<string, string> | undefined, stripCapabilityValues: boolean): Record<string, string> {
+/**
+ * Drop credential headers from a compiled replay request. C14-A: the exact synthetic invalid-Bearer sentinel is KEPT (canonicalized)
+ * on an anonymous hop (`sentinelPersona` = the hop's raw persona; `null` = never keep, e.g. the no-header differential control).
+ */
+function cleanRequestHeaders(run: NormalizedRun, exchangeId: string, headers: Record<string, string> | undefined, stripCapabilityValues: boolean, sentinelPersona: string | undefined | null): Record<string, string> {
   const out: Record<string, string> = {}
   for (const name of Object.keys(headers ?? {}).sort(compareStr)) {
     const value = (headers ?? {})[name]!
-    if (FORBIDDEN_HEADER_NAME_RE.test(name)) { run.droppedCredentialHeaders.push(`${exchangeId}:${name}`); continue }
+    if (FORBIDDEN_HEADER_NAME_RE.test(name)) {
+      if (sentinelPersona !== null && isAnonSyntheticSentinelHeader(name, value, sentinelPersona)) { out[name] = CANONICAL_SYNTHETIC_SENTINEL_AUTHORIZATION; continue }
+      run.droppedCredentialHeaders.push(`${exchangeId}:${name}`); continue
+    }
     if (stripCapabilityValues && value.includes('cap:')) continue
     out[name] = value
   }
@@ -406,14 +416,17 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
   const termPersona = validPersona(terminal.personaId)
   const termConsumesChainCap = (run.consumed.get(terminal.exchangeId) ?? []).some(entry => entry.cap.minterExchangeId !== undefined)
   const requireSameActor = !termConsumesChainCap && termPersona !== undefined && !isAnonHandle(termPersona)
-  const preferredPersona = requireSameActor ? termPersona : (validPersona(basePersonaId) ?? termPersona)
+  // C14-A: the sentinel variant's control is the same-route anon request WITHOUT the sentinel (header-presence differential).
+  const sentinelTerminal = carriesAnonSyntheticSentinel(terminal.headers, terminal.personaId)
+  const preferredPersona = requireSameActor || sentinelTerminal ? termPersona : (validPersona(basePersonaId) ?? termPersona)
   const candidates = run.exchanges.filter(ex => DENIED_CONTROL_STATUSES.has(ex.status) && ex.origin === terminal.origin && ex.method === terminal.method &&
     resourceFamilyOf(ex.path) === family && ex.seq < terminal.seq && ex.exchangeId !== terminal.exchangeId && !keptIds.has(ex.exchangeId) &&
     !(run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)) &&
-    (!requireSameActor || validPersona(ex.personaId) === termPersona))
+    (!requireSameActor || validPersona(ex.personaId) === termPersona) &&
+    (!sentinelTerminal || (isAnonReplayPersona(ex.personaId) && !carriesAnonSyntheticSentinel(ex.headers, ex.personaId))))
   candidates.sort((a, b) => Number(validPersona(b.personaId) === preferredPersona) - Number(validPersona(a.personaId) === preferredPersona) || compareStr(chronologicalKey(a), chronologicalKey(b)))
   const observed = candidates[0]
-  const observedRequest = (ex: BrokerExchangeRecord): ReplayRequestDescriptor => ({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) })
+  const observedRequest = (ex: BrokerExchangeRecord): ReplayRequestDescriptor => ({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false, ex.personaId), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) })
   if (observed !== undefined) return { source: 'observed', exchangeId: observed.exchangeId, observedStatus: observed.status, request: observedRequest(observed), expectedStatus: [401, 403, 404] }
   let body = cloneJson(terminal.body)
   for (const entry of run.consumed.get(terminal.exchangeId) ?? []) {
@@ -421,7 +434,7 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
     if (location !== undefined && JSON_PATH_RE.test(location)) body = deleteJsonPathLeaf(body, JSON_PATH_RE.exec(location)![1]!)
   }
   const derivedHdrs = new Set((terminal.derivedCryptoBindings ?? []).map(b => b.bindingLocation).filter((l): l is string => typeof l === 'string' && l.startsWith('header:')).map(l => l.slice(7).toLowerCase()))
-  const ctrlHeaders = cleanRequestHeaders(run, terminal.exchangeId, terminal.headers, true)
+  const ctrlHeaders = cleanRequestHeaders(run, terminal.exchangeId, terminal.headers, true, null)
   for (const name of Object.keys(ctrlHeaders)) if (derivedHdrs.has(name.toLowerCase())) delete ctrlHeaders[name]
   const qIdx = terminal.path.indexOf('?')
   let ctrlPath = qIdx >= 0 ? terminal.path.slice(0, qIdx) : terminal.path
@@ -444,18 +457,18 @@ function attachReadbacks(run: NormalizedRun, terminal: BrokerExchangeRecord, kep
     .sort((a, b) => (before ? compareStr(chronologicalKey(b), chronologicalKey(a)) : compareStr(chronologicalKey(a), chronologicalKey(b))))[0]
   const observedDescriptor = (ex: BrokerExchangeRecord): ReadbackDescriptor => ({
     source: 'observed', exchangeId: ex.exchangeId, expectedStatus: [200],
-    request: { origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) },
+    request: { origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false, ex.personaId), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) },
   })
   const synthesize = (): ReadbackDescriptor => ({
     source: 'synthesized', expectedStatus: [200],
-    request: { origin: terminal.origin, method: 'GET', path: stripTrailingActionSegment(terminal.path), headers: cleanRequestHeaders(run, terminal.exchangeId, terminal.headers, false), personaId: validPersona(terminal.personaId) },
+    request: { origin: terminal.origin, method: 'GET', path: stripTrailingActionSegment(terminal.path), headers: cleanRequestHeaders(run, terminal.exchangeId, terminal.headers, false, terminal.personaId), personaId: validPersona(terminal.personaId) },
   })
   const pre = match(true), post = match(false)
   return { preMutation: pre !== undefined ? observedDescriptor(pre) : synthesize(), postMutation: post !== undefined ? observedDescriptor(post) : synthesize() }
 }
 
 function buildHopRequestModel(run: NormalizedRun, exchange: BrokerExchangeRecord, consumed: ConsumptionEntry[], authBoundHandles: Set<string>): HopRequestModel {
-  const headers = cleanRequestHeaders(run, exchange.exchangeId, exchange.headers, false)
+  const headers = cleanRequestHeaders(run, exchange.exchangeId, exchange.headers, false, exchange.personaId)
   let body = cloneJson(exchange.body)
   const query = exchange.query ? { ...exchange.query } : undefined
   let mergedQuery: Record<string, string> | undefined = query
@@ -645,7 +658,7 @@ function compileCausalDraft(input: CausalChainCompileInput, maxDepth: number): C
       request: {
         origin: pivotedReadbackEx.origin, method: pivotedReadbackEx.method, path: pivotedReadbackEx.path,
         query: pivotedReadbackEx.query ? { ...pivotedReadbackEx.query } : undefined,
-        headers: cleanRequestHeaders(run, pivotedReadbackEx.exchangeId, pivotedReadbackEx.headers, false),
+        headers: cleanRequestHeaders(run, pivotedReadbackEx.exchangeId, pivotedReadbackEx.headers, false, pivotedReadbackEx.personaId),
         body: cloneJson(pivotedReadbackEx.body), personaId: validPersona(pivotedReadbackEx.personaId),
       },
     }

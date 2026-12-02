@@ -36,7 +36,7 @@ export interface VerificationHint {
 export interface CodeGuidedHypothesis extends CodeAuditHypothesis {
   readonly appId?: string; readonly basePath?: string; readonly anomalyKind?: string; readonly authStrength?: string
   readonly relatedFiles?: readonly string[]; readonly evidenceSource: HypothesisEvidenceSource
-  readonly authState?: CodeGuidedAuthState; readonly verificationHint?: VerificationHint
+  readonly authState?: CodeGuidedAuthState; readonly verificationHint?: VerificationHint; /** sca_config only (exact `verify_corroborated` args). */ readonly packageName?: string; readonly advisoryId?: string
 }
 /** One independently deployable or auditable application/package unit within a workspace. */
 export interface AppAuditUnit {
@@ -469,7 +469,7 @@ export function promoteDeterministicHypotheses(input: {
       id: `wb_det_sca_${out.length + 1}`, ...(unit ? { appId: unit.appId } : s.appId ? { appId: s.appId } : {}), ...(bp ? { basePath: bp } : {}), ...(origin ? { origin } : {}),
       ...(parsedRoute.method ? { method: parsedRoute.method } : {}), ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
       file: normRel(s.file), ...(typeof s.line === 'number' && s.line > 0 ? { line: Math.floor(s.line) } : {}), ...(s.relatedFiles?.length ? { relatedFiles: s.relatedFiles.map(normRel).filter(Boolean).slice(0, 8) } : {}),
-      assetKey: 'identity_access', category: 'identity_access', priority: s.severity === 'critical' ? 98 : s.severity === 'high' ? 94 : 88, evidenceSource: 'sca_config', leadSignal: 'confirmed_config_match', ...(s.authState ? { authState: s.authState } : {}), verificationHint, summary, detail,
+      assetKey: 'identity_access', category: 'identity_access', priority: s.severity === 'critical' ? 98 : s.severity === 'high' ? 94 : 88, evidenceSource: 'sca_config', leadSignal: 'confirmed_config_match', ...(s.authState ? { authState: s.authState } : {}), verificationHint, summary, detail, packageName: s.packageName, ...(s.advisoryId ? { advisoryId: s.advisoryId } : {}),
     })
   }
   return out

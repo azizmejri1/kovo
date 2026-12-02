@@ -149,6 +149,62 @@ function resolveJailedRepoFile(repoDir: string, relPath: string): { readonly abs
   return { abs: fileReal, rel }
 }
 
+const MAX_SUFFIX_SCAN_ENTRIES = 50_000, MAX_SUFFIX_SCAN_DEPTH = 8
+
+/**
+ * C14-A: resolve a caller-cited handler file inside the jailed synced-repo root. Exact `<repoRoot>/<handlerFile>` first; otherwise
+ * a segment-aligned unique suffix match (multi-repo `<org>/<repo>/<file>` layouts cited as `<repo>/<file>` or `<file>`). Symlinks
+ * are never followed, `..`/absolute/backslash paths are rejected, and >1 match (or a truncated scan) fails closed.
+ */
+function resolveJailedRepoFileTolerant(repoDir: string, relPath: string): { readonly abs: string; readonly rel: string } | null {
+  const cleaned = relPath.trim().replace(/^(?:\.\/)+/, '')
+  if (!cleaned || cleaned.startsWith('/') || cleaned.includes('\\') || cleaned.includes('\0')) return null
+  if (cleaned.split('/').some(s => !s || s === '.' || s === '..')) return null
+  const direct = resolveJailedRepoFile(repoDir, cleaned)
+  if (direct) return direct
+  let rootReal: string
+  try { rootReal = realpathSync(repoDir) } catch { return null }
+  const hits: string[] = [], suffix = `/${cleaned}`
+  let budget = MAX_SUFFIX_SCAN_ENTRIES, truncated = false
+  const walk = (absDir: string, relDir: string, depth: number): void => {
+    if (hits.length > 1 || truncated) return
+    if (depth > MAX_SUFFIX_SCAN_DEPTH) { truncated = true; return }
+    let entries: import('node:fs').Dirent[]
+    try { entries = readdirSync(absDir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if ((budget -= 1) <= 0) { truncated = true; return }
+      if (entry.isSymbolicLink()) continue
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name
+      if (entry.isDirectory()) { if (!SKIP_SCAN_DIRS.has(entry.name)) walk(join(absDir, entry.name), rel, depth + 1) }
+      else if (entry.isFile() && rel.endsWith(suffix)) hits.push(rel)
+      if (hits.length > 1 || truncated) return
+    }
+  }
+  walk(rootReal, '', 0)
+  return !truncated && hits.length === 1 ? resolveJailedRepoFile(repoDir, hits[0]!) : null
+}
+
+const JS_IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/
+const ROUTE_PATH_SYMBOL_RE = /^\/?[A-Za-z0-9._~:{}*-]+(?:\/[A-Za-z0-9._~:{}*-]*)*$/
+/** Generic router call names a worker cites for an anonymous route handler (`app.post`, `router.post`, `POST`, ...). */
+const GENERIC_ROUTER_SYMBOL_RE = /^(?:[A-Za-z_$][\w$]*\.)?(?:get|post|put|patch|delete|all|route)$/i
+const ROUTE_CALL_METHOD_RE = /\.(get|post|put|patch|delete|all)\s*\(/i
+const QUOTED_ROUTE_LITERAL_RE = /["'`](\/?[^"'`\s]*)["'`]/
+
+/** C14-A: parse a caller `handlerSymbol` into a route literal / generic router reference / declaration name. */
+function parseHandlerSymbol(sym: string): { readonly routePath: string | null; readonly methodHint: string | null; readonly generic: boolean; readonly declName: string | null } {
+  const callMethod = ROUTE_CALL_METHOD_RE.exec(sym)?.[1]?.toUpperCase() ?? null
+  const quoted = QUOTED_ROUTE_LITERAL_RE.exec(sym)?.[1]
+  if (quoted !== undefined && quoted.length > 0) return { routePath: normalizeRoutePath(`/${quoted.replace(/^\/+/, '')}`), methodHint: callMethod, generic: false, declName: null }
+  if (!sym || GENERIC_ROUTER_SYMBOL_RE.test(sym)) {
+    const verb = sym.split('.').pop()!.toUpperCase()
+    return { routePath: null, methodHint: ROUTE_HTTP_METHODS.has(verb.toLowerCase()) && verb !== 'ALL' ? verb : null, generic: true, declName: null }
+  }
+  if (JS_IDENTIFIER_RE.test(sym)) return { routePath: normalizeRoutePath(`/${sym}`), methodHint: null, generic: false, declName: sym }
+  if (ROUTE_PATH_SYMBOL_RE.test(sym)) return { routePath: normalizeRoutePath(`/${sym.replace(/^\/+/, '')}`), methodHint: null, generic: false, declName: null }
+  return { routePath: null, methodHint: null, generic: false, declName: null }
+}
+
 function getCalleeName(expr: ts.Expression): string | null {
   if (ts.isIdentifier(expr)) return expr.text
   if (ts.isPropertyAccessExpression(expr)) return expr.name.text
@@ -196,26 +252,30 @@ function extractBucketLiteralFromNode(node: ts.Node): string | null {
   return null
 }
 
-/** Host-only TypeScript AST inspection of a signed-URL mint handler inside jailed `repoDir` (M3: bound to live route & handler-scoped buckets). */
-function resolveSignedUrlHandlerFromRepo(
+/**
+ * Host-only TypeScript AST inspection of a signed-URL mint handler inside jailed `repoDir` (M3: bound to live route & handler-scoped buckets).
+ * C14-A: tolerant multi-repo file resolution + route-symbol normalization; the matched handler MUST still be unique and bound to the
+ * live `(method, path)`, and `allowedBuckets` are collected strictly from that handler. Returns the canonical file + symbol.
+ */
+export function resolveSignedUrlHandlerFromRepo(
   repoDir: string,
   handlerFile: string,
   handlerSymbol: string,
   liveMethod?: string,
   livePath?: string,
 ): HostSignedUrlHandlerRecord | null {
-  const jailed = resolveJailedRepoFile(repoDir, handlerFile)
+  const jailed = resolveJailedRepoFileTolerant(repoDir, handlerFile)
   if (!jailed) return null
   const sym = handlerSymbol.trim()
-  if (!sym) return null
+  const parsed = parseHandlerSymbol(sym)
+  if (!parsed.generic && parsed.routePath === null && parsed.declName === null) return null
   let text: string
   try { text = readFileSync(jailed.abs, 'utf8') } catch { return null }
 
   const sf = ts.createSourceFile(jailed.rel, text, ts.ScriptTarget.Latest, true)
   const moduleBucketByVar = new Map<string, string>()
   const routeBindings: Array<{ readonly method: string; readonly path: string; readonly node: ts.CallExpression }> = []
-  let targetNode: ts.Node | null = null
-  let matchedRouteCall: { readonly method: string; readonly path: string } | null = null
+  let declNode: ts.Node | null = null
 
   const scanFile = (node: ts.Node): void => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
@@ -230,47 +290,42 @@ function resolveSignedUrlHandlerFromRepo(
     if (ts.isCallExpression(node)) {
       const callee = getCalleeName(node.expression)
       if (callee && ROUTE_HTTP_METHODS.has(callee.toLowerCase()) && node.arguments.length >= 2 && isStringLikeLiteral(node.arguments[0]!)) {
-        const routePath = node.arguments[0]!.text.trim()
-        const routeMethod = callee.toUpperCase()
-        routeBindings.push({ method: routeMethod, path: routePath, node })
-        if (!targetNode && routePath === sym) {
-          targetNode = node
-          matchedRouteCall = { method: routeMethod, path: routePath }
-        }
+        routeBindings.push({ method: callee.toUpperCase(), path: node.arguments[0]!.text.trim(), node })
       }
-    } else if (!targetNode) {
-      if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node)) && node.name && ts.isIdentifier(node.name) && node.name.text === sym) {
-        targetNode = node
-      } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === sym) {
-        targetNode = node
+    } else if (!declNode && parsed.declName !== null) {
+      if ((ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) || ts.isVariableDeclaration(node)) && node.name && ts.isIdentifier(node.name) && node.name.text === parsed.declName) {
+        declNode = node
       }
     }
     ts.forEachChild(node, scanFile)
   }
   scanFile(sf)
-  if (!targetNode) return null
 
-  // M3: Require live route binding so an unrelated function/route in the repo cannot serve as the witness.
-  if (livePath) {
-    const normMethod = (liveMethod ?? '').trim().toUpperCase()
-    if (matchedRouteCall) {
-      const mc: { readonly method: string; readonly path: string } = matchedRouteCall
-      if (mc.method !== 'ALL' && normMethod && mc.method !== normMethod) return null
-      if (!routePatternMatchesLivePath(mc.path, livePath)) return null
-    } else {
-      const boundToLive = routeBindings.some(rb => {
-        if (rb.method !== 'ALL' && normMethod && rb.method !== normMethod) return false
-        if (!routePatternMatchesLivePath(rb.path, livePath)) return false
-        let refsSym = false
-        const checkRef = (n: ts.Node): void => {
-          if (ts.isIdentifier(n) && n.text === sym) refsSym = true
-          if (!refsSym) ts.forEachChild(n, checkRef)
-        }
-        rb.node.arguments.slice(1).forEach(checkRef)
-        return refsSym
-      })
-      if (!boundToLive) return null
-    }
+  const normMethod = (liveMethod ?? '').trim().toUpperCase()
+  const methodOk = (m: string): boolean => (m === 'ALL' || !normMethod || m === normMethod) && (parsed.methodHint === null || m === 'ALL' || m === parsed.methodHint)
+  const liveOk = (rb: { readonly method: string; readonly path: string }): boolean => methodOk(rb.method) && (!livePath || routePatternMatchesLivePath(rb.path, livePath))
+  let targetNode: ts.Node | null = declNode
+  let canonicalSymbol = sym
+  if (targetNode === null) {
+    // Route handler (anonymous callback): literal route match, or generic router name resolved against the live exchange.
+    if (parsed.generic && !livePath) return null
+    const routeMatches = routeBindings.filter(rb => liveOk(rb) && (parsed.generic || routePatternMatchesLivePath(rb.path, parsed.routePath!)))
+    if (routeMatches.length !== 1) return null
+    targetNode = routeMatches[0]!.node
+    canonicalSymbol = routeMatches[0]!.path
+  } else if (livePath) {
+    // M3: Require live route binding so an unrelated function in the repo cannot serve as the witness.
+    const boundToLive = routeBindings.some(rb => {
+      if (!liveOk(rb)) return false
+      let refsSym = false
+      const checkRef = (n: ts.Node): void => {
+        if (ts.isIdentifier(n) && n.text === parsed.declName) refsSym = true
+        if (!refsSym) ts.forEachChild(n, checkRef)
+      }
+      rb.node.arguments.slice(1).forEach(checkRef)
+      return refsSym
+    })
+    if (!boundToLive) return null
   }
 
   let hasSigningCall = false
@@ -298,7 +353,7 @@ function resolveSignedUrlHandlerFromRepo(
 
   return {
     handlerFile: jailed.rel,
-    handlerSymbol: sym,
+    handlerSymbol: canonicalSymbol,
     missingSizeBoundInSource: hasSigningCall && !hasSizeBound,
     allowedBuckets: [...scopedBuckets],
     unauthenticatedMint: !hasAuthMw,

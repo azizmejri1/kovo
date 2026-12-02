@@ -110,7 +110,7 @@ export function renderWritePersonaRetryHint(input: WritePersonaRetryHintInput): 
   return `HTTP ${input.status} on ${method} ${input.pathTemplate} as '${input.principalId}'. Retry this mutation with a write-capable allowed persona: ${writeCandidates.join(', ')}.`
 }
 
-type DossierHypothesis = CodeAuditHypothesis & Partial<Pick<CodeGuidedHypothesis, 'appId' | 'basePath' | 'anomalyKind' | 'authStrength' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint'>>
+type DossierHypothesis = CodeAuditHypothesis & Partial<Pick<CodeGuidedHypothesis, 'appId' | 'basePath' | 'anomalyKind' | 'authStrength' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint' | 'packageName' | 'advisoryId'>>
 
 function selectOriginMatchedHypotheses(
   hypotheses: readonly CodeAuditHypothesis[],
@@ -178,9 +178,36 @@ function hasCorroboratedModernSaasLead(h: DossierHypothesis): 'sca_corroborated_
   const sink = typeof h.sinkKind === 'string' ? h.sinkKind.toLowerCase() : ''
   const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
   const anomaly = typeof h.anomalyKind === 'string' ? h.anomalyKind.toLowerCase() : ''
-  if (sink.includes('signed_url') || sink.includes('presign') || anomaly.includes('signed_url')) return 'signed_url_upload_policy'
+  if (sink.includes('signed_url') || sink.includes('presign') || anomaly.includes('signed_url') || (anomaly === 'unbounded_upload' && auth.includes('content_length_range'))) return 'signed_url_upload_policy'
   if (sink.includes('rate_limit') || auth.includes('forwarded_for') || anomaly.includes('forwarded_for') || anomaly.includes('rate_limit')) return 'xff_ratelimit_bypass'
   return null
+}
+
+/** C14-A: same-parent nonexistent sibling of the live route (sca negative control); `undefined` without a concrete path. */
+function siblingCanaryPath(path: string | undefined): string | undefined {
+  const clean = (path ?? '').split('?')[0]!.replace(/\/+$/, '')
+  const cut = clean.lastIndexOf('/')
+  return clean.startsWith('/') && cut >= 0 && clean.length > 1 ? `${clean.slice(0, cut)}/nonexistent-canary-404` : undefined
+}
+
+/** C14-A: concise exact `verify_corroborated` recipe for a modern-SaaS corroborated lead (rendered ONLY for matching leads). */
+function renderCorroborateLine(h: DossierHypothesis, renderedPath: string | undefined): string | undefined {
+  const corrKind = hasCorroboratedModernSaasLead(h)
+  const method = (h.method ?? 'GET').toUpperCase(), route = renderedPath ? `${method} ${renderedPath}` : 'the live route'
+  if (corrKind === 'sca_corroborated_cve') {
+    const sibling = siblingCanaryPath(renderedPath) ?? '<same parent dir>/nonexistent-canary-404'
+    const args = JSON.stringify({ kind: 'sca_corroborated_cve', advisoryId: h.advisoryId ?? '<advisory= from this lead>', packageName: h.packageName ?? '<package= from this lead>', liveExchangeId: '<step 1 id>', negativeControlExchangeId: '<step 2 id>' })
+    return `  corroborate (REQUIRED): (1) http_send ${route} -> liveExchangeId; (2) http_send ${method} ${sibling} (ONE nonexistent sibling under the exact same parent dir) -> negativeControlExchangeId; (3) verify_corroborated(${args}).`
+  }
+  if (corrKind === 'signed_url_upload_policy') {
+    const args = JSON.stringify({ kind: 'signed_url_upload_policy', handlerFile: h.file || '<exact dossier file path>', handlerSymbol: h.pathTemplate || '<route path "/..." or handler function name>', liveExchangeId: '<mint exchange id>' })
+    return `  corroborate (REQUIRED): (1) http_send ${route} as anon/unprivileged to mint the upload URL -> liveExchangeId; (2) verify_corroborated(${args}) — handlerFile = the exact dossier file, handlerSymbol = the route path "/..." (or the named handler function).`
+  }
+  if (corrKind === 'xff_ratelimit_bypass') {
+    const args = JSON.stringify({ kind: 'xff_ratelimit_bypass', baselineExchangeIds: ['<b1>', '<b2>', '<b3>'], spoofedExchangeId: '<s1>', spoofedFollowUpExchangeId: '<s2>', postSpoofControlExchangeId: '<c1>' })
+    return `  corroborate (REQUIRED): on ${route} send (1) 3 baseline requests (same IP, NO X-Forwarded-For), (2) 2 requests with the SAME spoofed header X-Forwarded-For: 198.51.100.77 (TEST-NET-2), (3) 1 post-spoof baseline control (NO X-Forwarded-For); then verify_corroborated(${args}).`
+  }
+  return undefined
 }
 
 function renderCodeAuditHypothesisLines(
@@ -201,6 +228,7 @@ function renderCodeAuditHypothesisLines(
     lines.push(`Active app basePath(s): ${basePaths.join(', ')} — ALWAYS preserve the basePath prefix on every live HTTP probe to that app (e.g. ${basePaths[0]}/api/...; never strip it and never double-prefix it).`)
   }
   if (shown.some(hasServerActionHint)) lines.push(NEXT_ACTION_USAGE_RULE)
+  if (shown.some(h => hasCorroboratedModernSaasLead(h) !== null)) lines.push('Leads marked "corroborate (REQUIRED)" are confirmed ONLY by verify_corroborated (not verify_chain): run each exact recipe and call verify_corroborated once per lead.')
   for (let i = 0; i < shown.length; i += 1) {
     const h = shown[i]!
     const bp = normalizeBasePath(h.basePath)
@@ -229,14 +257,8 @@ function renderCodeAuditHypothesisLines(
     if (isHeaderPresenceOrGatewayHypothesis(h)) {
       lines.push(`  header_probe: Header-presence-only / missing-gateway route — run anon differential: (1) control principalId="anon" with NO Authorization header (expect 401/403), then (2) variant principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (the ONLY synthetic Authorization sentinel allowed on anon; never send on persona arms).`)
     }
-    const corrKind = hasCorroboratedModernSaasLead(h)
-    if (corrKind === 'sca_corroborated_cve') {
-      lines.push('  corroborate: Probe the live route AND a true sibling non-existent path (same parent segments, differing only in final segment), then call verify_corroborated({"kind":"sca_corroborated_cve","advisoryId":"...","packageName":"...","liveExchangeId":"...","negativeControlExchangeId":"..."}).')
-    } else if (corrKind === 'signed_url_upload_policy') {
-      lines.push('  corroborate: Mint a live upload URL via http_send as anon/unprivileged, then call verify_corroborated({"kind":"signed_url_upload_policy","handlerFile":"...","handlerSymbol":"...","liveExchangeId":"..."}).')
-    } else if (corrKind === 'xff_ratelimit_bypass') {
-      lines.push('  corroborate: Send >=3 baseline probes (no XFF), 2 probes with the same spoofed X-Forwarded-For IP, and 1 post-spoof control (no XFF) on the exact same route, then call verify_corroborated({"kind":"xff_ratelimit_bypass","baselineExchangeIds":[...],"spoofedExchangeId":"...","spoofedFollowUpExchangeId":"...","postSpoofControlExchangeId":"..."}).')
-    }
+    const corroborateLine = renderCorroborateLine(h, renderedPath)
+    if (corroborateLine) lines.push(corroborateLine)
   }
   return lines
 }

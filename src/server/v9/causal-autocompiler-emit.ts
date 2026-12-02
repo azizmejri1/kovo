@@ -20,10 +20,10 @@ import {
   TERMINAL_ENTITY_STATUSES,
   type CollectionArrayMatch,
 } from './option7-helpers.ts'
+import { carriesAnonSyntheticSentinel, isSyntheticSentinelAuthorizationHeader, keepReplayHeader } from './replay-header-policy.ts'
 
 type ReplayStepDraft = CompiledReplaySpec['steps'][number]
 
-const FORBIDDEN_HEADER_NAME_RE = /^(?:authorization|proxy-authorization|cookie)$/i
 const AUTHORIZATION_HEADER_RE = /^authorization$/i
 const JSON_PATH_RE = /^\$\.([A-Za-z0-9_.-]+)$/
 const MUTATING_TIERS: ReadonlySet<ImpactTier> = new Set(['privileged_state_mutation', 'resource_mutation'])
@@ -256,7 +256,9 @@ export function pathAndQueryOf(path: string, query?: Record<string, string>): st
   return qs.length > 0 ? `${basePath}?${qs}` : basePath
 }
 
+/** Declarative spec steps never embed a literal Authorization (schema invariant): the anon sentinel lives only in the `kovo_verify` snippet. */
 function stepRequestOf(request: { origin: string; method: string; pathAndQuery: string; headers: Record<string, string>; body: unknown; personaId?: string }): ReplayStepDraft['request'] {
+  request = { ...request, headers: Object.fromEntries(Object.entries(request.headers).filter(([n, v]) => !isSyntheticSentinelAuthorizationHeader(n, v))) }
   return {
     origin: request.origin, method: request.method as ReplayStepDraft['request']['method'], pathAndQuery: request.pathAndQuery,
     ...(Object.keys(request.headers).length > 0 ? { headers: request.headers } : {}),
@@ -284,7 +286,7 @@ function descriptorStepOf(id: string, role: ReplayStepDraft['role'], prefix: str
     ...(role === 'control' ? { expectedStatus: [401, 403, 404] } : { expectedStatus: [200] }),
     request: stepRequestOf({
       origin: request.origin, method: request.method, pathAndQuery: pathAndQueryOf(request.path, request.query),
-      headers: Object.fromEntries(Object.entries(request.headers ?? {}).filter(([name]) => !FORBIDDEN_HEADER_NAME_RE.test(name)).sort(([a], [b]) => compareStr(a, b))),
+      headers: Object.fromEntries(Object.entries(request.headers ?? {}).filter(([name, value]) => keepReplayHeader(name, value, request.personaId)).sort(([a], [b]) => compareStr(a, b))),
       body: request.body, personaId: request.personaId,
     }),
   }
@@ -582,7 +584,7 @@ function formatSnippetHopStmt(params: {
 }): string {
   const { hop, isTerminal, activeIds, sealedExprByHandle, raceConcurrency, handleRef, assignOnly, indent } = params
   const opts: string[] = [`method: ${JSON.stringify(hop.exchange.method)}`]
-  const headers = Object.fromEntries(Object.entries(hop.request.headers).filter(([name, value]) => !FORBIDDEN_HEADER_NAME_RE.test(name) && !value.includes('{{')))
+  const headers = Object.fromEntries(Object.entries(hop.request.headers).filter(([name, value]) => keepReplayHeader(name, value, hop.request.personaId) && !value.includes('{{')))
   const refs = hop.consumed
     .filter(entry => entry.cap.bindingLocation !== 'signing_key')
     .map(entry => ({ entry, ref: handleRef(entry.cap) }))
@@ -612,7 +614,7 @@ function formatSnippetHopStmt(params: {
     else opts.push(`json: ${substituteJsonExpr(hop.request.body, mergedIds).expr}`)
   }
   if (capabilityOpt !== null) opts.push(capabilityOpt)
-  if (hop.request.personaId !== undefined) opts.push(`as: ${JSON.stringify(hop.request.personaId)}`)
+  if (hop.request.personaId !== undefined && !carriesAnonSyntheticSentinel(headers, hop.request.personaId)) opts.push(`as: ${JSON.stringify(hop.request.personaId)}`)
   opts.push(`role: 'probe'`)
   const urlRes = substituteUrlExpr(hop.exchange.origin, hop.request.pathAndQuery, mergedIds)
   const isRaceTerminal = isTerminal && (raceConcurrency >= 2 || hop.exchange.isRaceBurst === true)
@@ -690,13 +692,13 @@ export function buildSnippet(params: {
   }
   const httpLine = (id: string, request: ReplayRequestDescriptor, role: string, activeIds: ReadonlyMap<string, string>, assignOnly = false, indent = ''): string => {
     const opts = [`method: ${JSON.stringify(request.method)}`]
-    const hdrs = Object.fromEntries(Object.entries(request.headers ?? {}).filter(([n]) => !FORBIDDEN_HEADER_NAME_RE.test(n)))
+    const hdrs = Object.fromEntries(Object.entries(request.headers ?? {}).filter(([n, v]) => keepReplayHeader(n, v, request.personaId)))
     if (Object.keys(hdrs).length > 0) opts.push(`headers: ${JSON.stringify(hdrs)}`)
     if (request.body !== undefined) {
       if (typeof request.body === 'string') opts.push(`textBody: ${JSON.stringify(request.body)}`)
       else opts.push(`json: ${substituteJsonExpr(request.body, activeIds).expr}`)
     }
-    if (request.personaId !== undefined) opts.push(`as: ${JSON.stringify(request.personaId)}`)
+    if (request.personaId !== undefined && !carriesAnonSyntheticSentinel(hdrs, request.personaId)) opts.push(`as: ${JSON.stringify(request.personaId)}`)
     opts.push(`role: ${JSON.stringify(role)}`)
     const url = substituteUrlExpr(request.origin, pathAndQueryOf(request.path, request.query), activeIds)
     return `${indent}${assignOnly ? `${id} =` : `const ${id} =`} await ctx.http(${url.expr}, { ${opts.join(', ')} })`
