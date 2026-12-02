@@ -4,8 +4,8 @@
  *
  * Synchronous, deterministic, zero-I/O, fail-closed verdict producer. Confirms an IP-spoofing
  * rate-limit bypass ONLY when a branded host-verified exchange sequence on the EXACT SAME
- * `(origin, method, normalizedPath, requestBodyHash, egressIp, non-XFF requestHeaders,
- * RateLimit-Limit/Policy)` within `<= 60_000ms` proves all of:
+ * `(origin, method, normalizedPath, requestBodyHash, egressIp, non-XFF/non-trace requestHeaders,
+ * RateLimit/RateLimit-Limit/Policy)` within `<= 60_000ms` proves all of:
  *   1. All exchanges carry valid branded `HostVerifiedExchangeWitness`, distinct `signedExchangeId`,
  *      and valid epoch-ms timestamps (`>= 1_000_000_000_000`);
  *   2. `>= 3` baseline exchanges from the same client IP decrement by a consistent positive step
@@ -22,7 +22,6 @@
  * Defensive QA framing: falsifies static headers, window rollovers, multi-replica counters, and request asymmetry fail-closed.
  */
 import {
-  getHeaderCI,
   isHostVerifiedExchangeWitness,
   normalizeHttpOrigin,
   type HostVerifiedExchangeWitness,
@@ -71,8 +70,12 @@ const HTTP_METHOD_RE = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/i
 const NON_NEG_INT_RE = /^\d+$/
 const IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/
 const IPV6_HEX_GROUP_RE = /^[0-9a-f]{1,4}$/i
-const STRUCTURED_RL_RESET_RE = /(?:^|[;,\s])(?:t|reset)\s*=\s*(\d+)(?:$|[;,\s])/i
-const STRUCTURED_RL_POLICY_Q_RE = /(?:^|[;,\s])q\s*=\s*(\d+)(?:$|[;,\s])/i
+const STRUCTURED_HEADER_CHAR_BOUND = 1024
+const STRUCTURED_SEGMENT_BOUND = 16
+const HEADER_CTL_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/
+const STRUCTURED_PARAM_KEY_RE = /^[a-z][a-z0-9_-]{0,31}$/
+const STRUCTURED_RL_KNOWN_KEYS: ReadonlySet<string> = new Set(['limit', 'remaining', 'r', 'reset', 't'])
+const IGNORED_COMPARISON_HEADERS: ReadonlySet<string> = new Set(['x-forwarded-for', 'x-kovo-trace-id'])
 const ALT_IP_HEADERS: ReadonlySet<string> = new Set(['x-real-ip', 'forwarded', 'true-client-ip', 'cf-connecting-ip'])
 
 function fail(rejectedBy: string, missingEvidence: readonly string[], reason: string, evidence: Record<string, unknown> = {}): ModernSaasOracleVerdict {
@@ -153,7 +156,7 @@ function canonicalNonXffHeaders(headers: Readonly<Record<string, string>> | null
   const entries: Array<readonly [string, string]> = []
   for (const [k, v] of Object.entries(headers)) {
     const nk = k.trim().toLowerCase()
-    if (!nk || nk === 'x-forwarded-for' || typeof v !== 'string') continue
+    if (!nk || IGNORED_COMPARISON_HEADERS.has(nk) || typeof v !== 'string') continue
     entries.push([nk, v.trim()])
   }
   entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
@@ -162,14 +165,31 @@ function canonicalNonXffHeaders(headers: Readonly<Record<string, string>> | null
 
 function diffNonXffHeaderName(a: Readonly<Record<string, string>> | null | undefined, b: Readonly<Record<string, string>> | null | undefined): string | null {
   const mapA = new Map<string, string>(), mapB = new Map<string, string>()
-  for (const [k, v] of Object.entries(a ?? {})) { const nk = k.trim().toLowerCase(); if (nk && nk !== 'x-forwarded-for' && typeof v === 'string') mapA.set(nk, v.trim()) }
-  for (const [k, v] of Object.entries(b ?? {})) { const nk = k.trim().toLowerCase(); if (nk && nk !== 'x-forwarded-for' && typeof v === 'string') mapB.set(nk, v.trim()) }
+  for (const [k, v] of Object.entries(a ?? {})) { const nk = k.trim().toLowerCase(); if (nk && !IGNORED_COMPARISON_HEADERS.has(nk) && typeof v === 'string') mapA.set(nk, v.trim()) }
+  for (const [k, v] of Object.entries(b ?? {})) { const nk = k.trim().toLowerCase(); if (nk && !IGNORED_COMPARISON_HEADERS.has(nk) && typeof v === 'string') mapB.set(nk, v.trim()) }
   for (const k of new Set([...mapA.keys(), ...mapB.keys()])) if (mapA.get(k) !== mapB.get(k)) return k
   return null
 }
 
+function getUniqueHeaderCI(
+  headers: Readonly<Record<string, string>> | null | undefined,
+  targetLower: string,
+): { readonly ok: boolean; readonly value: string | null } {
+  if (!headers || typeof headers !== 'object') return { ok: true, value: null }
+  let found: string | null = null
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.trim().toLowerCase() !== targetLower) continue
+    if (typeof v !== 'string') return { ok: false, value: null }
+    if (found !== null) return { ok: false, value: null }
+    found = v
+  }
+  return { ok: true, value: found }
+}
+
 function parseXffHeader(headers: Readonly<Record<string, string>> | null | undefined): { readonly present: boolean; readonly valid: boolean; readonly parsed: ParsedXff | null } {
-  const raw = getHeaderCI(headers, 'x-forwarded-for')
+  const hdr = getUniqueHeaderCI(headers, 'x-forwarded-for')
+  if (!hdr.ok) return { present: true, valid: false, parsed: null }
+  const raw = hdr.value
   if (raw === null) return { present: false, valid: true, parsed: null }
   const trimmed = raw.trim()
   if (!trimmed) return { present: true, valid: false, parsed: null }
@@ -192,35 +212,283 @@ function parseNonNegInt(raw: string | null): number | null {
   return Number.isSafeInteger(n) && n >= 0 ? n : null
 }
 
+interface ParsedStructuredRateLimit {
+  readonly ok: boolean
+  readonly policyName: string | null
+  readonly limit: number | null
+  readonly remaining: number | null
+  readonly reset: number | null
+  readonly reason?: string
+}
+
+interface ParsedStructuredRateLimitPolicy {
+  readonly ok: boolean
+  readonly policyName: string | null
+  readonly quota: number | null
+  readonly window: number | null
+  readonly reason?: string
+}
+
+function splitOutsideQuotes(raw: string, delimiter: ',' | ';'): string[] | null {
+  const parts: string[] = []
+  let inQuotes = false
+  let escaped = false
+  let start = 0
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!
+    if (inQuotes) {
+      if (escaped) {
+        if (ch !== '"' && ch !== '\\') return null
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inQuotes = false
+      }
+    } else if (ch === '"') {
+      inQuotes = true
+    } else if (ch === delimiter) {
+      parts.push(raw.slice(start, i).trim())
+      if (parts.length >= STRUCTURED_SEGMENT_BOUND) return null
+      start = i + 1
+    }
+  }
+  if (inQuotes || escaped) return null
+  parts.push(raw.slice(start).trim())
+  return parts
+}
+
+function parseSfString(raw: string): string | null {
+  if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') return null
+  let out = ''
+  for (let i = 1; i < raw.length - 1; ) {
+    const ch = raw[i]!
+    if (ch === '\\') {
+      if (i + 1 >= raw.length - 1) return null
+      const next = raw[i + 1]!
+      if (next !== '"' && next !== '\\') return null
+      out += next
+      i += 2
+    } else if (ch === '"') {
+      return null
+    } else {
+      const code = raw.charCodeAt(i)
+      if (code < 0x20 || code > 0x7e) return null
+      out += ch
+      i += 1
+    }
+  }
+  return out.length > 0 ? out : null
+}
+
+function parseParamSegment(seg: string): { readonly key: string; readonly value: string | null } | null {
+  const eqIdx = seg.indexOf('=')
+  if (eqIdx === -1) {
+    const key = seg.trim().toLowerCase()
+    return STRUCTURED_PARAM_KEY_RE.test(key) ? { key, value: null } : null
+  }
+  const key = seg.slice(0, eqIdx).trim().toLowerCase()
+  const value = seg.slice(eqIdx + 1).trim()
+  if (!STRUCTURED_PARAM_KEY_RE.test(key) || !value) return null
+  return { key, value }
+}
+
+function parseStructuredRateLimit(raw: string): ParsedStructuredRateLimit {
+  const bad = (reason: string): ParsedStructuredRateLimit => ({ ok: false, policyName: null, limit: null, remaining: null, reset: null, reason })
+  if (raw.length > STRUCTURED_HEADER_CHAR_BOUND) return bad('ratelimit_header_too_long')
+  if (HEADER_CTL_RE.test(raw)) return bad('invalid_ratelimit_header')
+  const trimmed = raw.trim()
+  if (!trimmed) return bad('empty_ratelimit_header')
+  const commaParts = splitOutsideQuotes(trimmed, ',')
+  if (!commaParts) return bad('invalid_ratelimit_header')
+
+  let limit: number | null = null
+  let remaining: number | null = null
+  let reset: number | null = null
+  const seenKeys = new Set<string>()
+  const applyParam = (key: string, value: string | null): string | null => {
+    if (seenKeys.has(key)) return 'duplicate_ratelimit_param'
+    seenKeys.add(key)
+    if (key === 'limit') {
+      if (value === null) return 'invalid_ratelimit_limit'
+      const n = parseNonNegInt(value)
+      if (n === null) return 'invalid_ratelimit_limit'
+      limit = n
+    } else if (key === 'remaining' || key === 'r') {
+      if (remaining !== null) return 'duplicate_ratelimit_remaining'
+      if (value === null) return 'invalid_ratelimit_remaining'
+      const n = parseNonNegInt(value)
+      if (n === null) return 'invalid_ratelimit_remaining'
+      remaining = n
+    } else if (key === 'reset' || key === 't') {
+      if (reset !== null) return 'duplicate_ratelimit_reset'
+      if (value === null) return 'invalid_ratelimit_reset'
+      const n = parseNonNegInt(value)
+      if (n === null) return 'invalid_ratelimit_reset'
+      reset = n
+    }
+    return null
+  }
+
+  if (trimmed.startsWith('"')) {
+    if (commaParts.length !== 1) return bad('multi_policy_ratelimit_ambiguous')
+    const segs = splitOutsideQuotes(commaParts[0]!, ';')
+    if (!segs || segs.length < 2 || segs.some(s => !s)) return bad('invalid_ratelimit_header')
+    const policyName = parseSfString(segs[0]!)
+    if (!policyName) return bad('invalid_ratelimit_policy_name')
+    for (let i = 1; i < segs.length; i += 1) {
+      const param = parseParamSegment(segs[i]!)
+      if (!param) return bad('invalid_ratelimit_header')
+      const err = applyParam(param.key, param.value)
+      if (err) return bad(err)
+    }
+    if (remaining === null && reset === null && limit === null) return bad('empty_ratelimit_params')
+    return { ok: true, policyName, limit, remaining, reset }
+  }
+
+  if (commaParts.some(p => !p)) return bad('invalid_ratelimit_header')
+  const allowSemicolonMembers = commaParts.length === 1
+  for (const member of commaParts) {
+    const segs = splitOutsideQuotes(member, ';')
+    if (!segs || segs.length === 0 || segs.some(s => !s)) return bad('invalid_ratelimit_header')
+    const head = parseParamSegment(segs[0]!)
+    if (!head || head.value === null) return bad('invalid_ratelimit_header')
+    const headIsKnown = STRUCTURED_RL_KNOWN_KEYS.has(head.key)
+    const headErr = applyParam(head.key, head.value)
+    if (headErr) return bad(headErr)
+    for (let i = 1; i < segs.length; i += 1) {
+      const sub = parseParamSegment(segs[i]!)
+      if (!sub) return bad('invalid_ratelimit_header')
+      if (STRUCTURED_RL_KNOWN_KEYS.has(sub.key)) {
+        if (!allowSemicolonMembers || !headIsKnown) return bad('ambiguous_ratelimit_subparam')
+        const subErr = applyParam(sub.key, sub.value)
+        if (subErr) return bad(subErr)
+      }
+    }
+  }
+  if (remaining === null && reset === null && limit === null) return bad('empty_ratelimit_params')
+  return { ok: true, policyName: null, limit, remaining, reset }
+}
+
+function parseStructuredRateLimitPolicy(raw: string): ParsedStructuredRateLimitPolicy {
+  const bad = (reason: string): ParsedStructuredRateLimitPolicy => ({ ok: false, policyName: null, quota: null, window: null, reason })
+  if (raw.length > STRUCTURED_HEADER_CHAR_BOUND) return bad('ratelimit_policy_too_long')
+  if (HEADER_CTL_RE.test(raw)) return bad('invalid_ratelimit_policy_header')
+  const trimmed = raw.trim()
+  if (!trimmed) return bad('empty_ratelimit_policy_header')
+  const commaParts = splitOutsideQuotes(trimmed, ',')
+  if (!commaParts || commaParts.length !== 1) return bad('multi_policy_ratelimit_policy_ambiguous')
+  const segs = splitOutsideQuotes(commaParts[0]!, ';')
+  if (!segs || segs.length === 0 || segs.some(s => !s)) return bad('invalid_ratelimit_policy_header')
+
+  let policyName: string | null = null
+  let quota: number | null = null
+  let window: number | null = null
+  let paramStart = 1
+  const head = segs[0]!
+  if (head.startsWith('"')) {
+    policyName = parseSfString(head)
+    if (!policyName) return bad('invalid_ratelimit_policy_name')
+  } else if (NON_NEG_INT_RE.test(head)) {
+    quota = parseNonNegInt(head)
+    if (quota === null) return bad('invalid_ratelimit_policy_quota')
+  } else if (head.includes('=')) {
+    paramStart = 0
+  } else {
+    return bad('invalid_ratelimit_policy_header')
+  }
+
+  const seenKeys = new Set<string>()
+  for (let i = paramStart; i < segs.length; i += 1) {
+    const param = parseParamSegment(segs[i]!)
+    if (!param) return bad('invalid_ratelimit_policy_header')
+    if (seenKeys.has(param.key)) return bad('duplicate_ratelimit_policy_param')
+    seenKeys.add(param.key)
+    if (param.key === 'q') {
+      if (param.value === null) return bad('invalid_ratelimit_policy_quota')
+      const n = parseNonNegInt(param.value)
+      if (n === null) return bad('invalid_ratelimit_policy_quota')
+      if (quota !== null && quota !== n) return bad('conflicting_ratelimit_policy_quota')
+      quota = n
+    } else if (param.key === 'w') {
+      if (param.value === null) return bad('invalid_ratelimit_policy_window')
+      const n = parseNonNegInt(param.value)
+      if (n === null) return bad('invalid_ratelimit_policy_window')
+      window = n
+    }
+  }
+  if (quota === null) return bad('missing_ratelimit_policy_quota')
+  return { ok: true, policyName, quota, window }
+}
+
 function extractRemaining(headers: Readonly<Record<string, string>> | null | undefined): { readonly ok: boolean; readonly value: number | null; readonly reason?: string } {
-  const stdRaw = getHeaderCI(headers, 'ratelimit-remaining'), xRaw = getHeaderCI(headers, 'x-ratelimit-remaining')
-  if (stdRaw === null && xRaw === null) return { ok: false, value: null, reason: 'missing' }
+  const stdHdr = getUniqueHeaderCI(headers, 'ratelimit-remaining')
+  const xHdr = getUniqueHeaderCI(headers, 'x-ratelimit-remaining')
+  const structHdr = getUniqueHeaderCI(headers, 'ratelimit')
+  if (!stdHdr.ok) return { ok: false, value: null, reason: 'duplicate_ratelimit_remaining_header' }
+  if (!xHdr.ok) return { ok: false, value: null, reason: 'duplicate_x_ratelimit_remaining_header' }
+  if (!structHdr.ok) return { ok: false, value: null, reason: 'duplicate_ratelimit_header' }
+  const stdRaw = stdHdr.value
+  const xRaw = xHdr.value
+  const structRaw = structHdr.value
+  if (stdRaw === null && xRaw === null && structRaw === null) return { ok: false, value: null, reason: 'missing' }
   const stdVal = stdRaw !== null ? parseNonNegInt(stdRaw) : null
   const xVal = xRaw !== null ? parseNonNegInt(xRaw) : null
   if (stdRaw !== null && stdVal === null) return { ok: false, value: null, reason: 'invalid_ratelimit_remaining' }
   if (xRaw !== null && xVal === null) return { ok: false, value: null, reason: 'invalid_x_ratelimit_remaining' }
-  if (stdVal !== null && xVal !== null && stdVal !== xVal) return { ok: false, value: null, reason: 'conflicting_remaining_headers' }
-  return { ok: true, value: stdVal ?? xVal }
+  let structVal: number | null = null
+  if (structRaw !== null) {
+    const parsed = parseStructuredRateLimit(structRaw)
+    if (!parsed.ok) return { ok: false, value: null, reason: parsed.reason ?? 'invalid_ratelimit_header' }
+    structVal = parsed.remaining
+  }
+  const present = [stdVal, xVal, structVal].filter((v): v is number => v !== null)
+  if (present.length === 0) return { ok: false, value: null, reason: 'missing' }
+  if (new Set(present).size > 1) return { ok: false, value: null, reason: 'conflicting_remaining_headers' }
+  return { ok: true, value: present[0]! }
 }
 
 function extractLimitPolicy(headers: Readonly<Record<string, string>> | null | undefined): string | null {
-  const std = getHeaderCI(headers, 'ratelimit-limit'), x = getHeaderCI(headers, 'x-ratelimit-limit'), pol = getHeaderCI(headers, 'ratelimit-policy')
-  const vals: string[] = []
+  const stdHdr = getUniqueHeaderCI(headers, 'ratelimit-limit')
+  const xHdr = getUniqueHeaderCI(headers, 'x-ratelimit-limit')
+  const structHdr = getUniqueHeaderCI(headers, 'ratelimit')
+  const polHdr = getUniqueHeaderCI(headers, 'ratelimit-policy')
+  if (!stdHdr.ok || !xHdr.ok || !structHdr.ok || !polHdr.ok) return null
+  const std = stdHdr.value
+  const x = xHdr.value
+  const structRaw = structHdr.value
+  const pol = polHdr.value
+  const quotas: number[] = []
   for (const raw of [std, x]) {
     if (raw === null) continue
     const n = parseNonNegInt(raw)
     if (n === null) return null
-    vals.push(String(n))
+    quotas.push(n)
   }
+  let rlPolicyName: string | null = null
+  if (structRaw !== null) {
+    const parsed = parseStructuredRateLimit(structRaw)
+    if (!parsed.ok) return null
+    if (parsed.limit !== null) quotas.push(parsed.limit)
+    rlPolicyName = parsed.policyName
+  }
+  let polPolicyName: string | null = null
+  let polWindow: number | null = null
   if (pol !== null) {
-    const m = STRUCTURED_RL_POLICY_Q_RE.exec(pol)
-    const normPol = m ? m[1]! : pol.trim().toLowerCase()
-    if (!normPol) return null
-    vals.push(normPol)
+    const parsedPol = parseStructuredRateLimitPolicy(pol)
+    if (!parsedPol.ok || parsedPol.quota === null) return null
+    quotas.push(parsedPol.quota)
+    polPolicyName = parsedPol.policyName
+    polWindow = parsedPol.window
   }
-  if (vals.length === 0) return null
-  if (new Set(vals).size > 1) return null
-  return vals[0]!
+  if (quotas.length === 0) return null
+  if (new Set(quotas).size > 1) return null
+  if (rlPolicyName !== null && polPolicyName !== null && rlPolicyName !== polPolicyName) return null
+  const effectivePolicyName = polPolicyName ?? rlPolicyName
+  const parts = [String(quotas[0]!)]
+  if (effectivePolicyName !== null) parts.push(`policy=${JSON.stringify(effectivePolicyName)}`)
+  if (polWindow !== null) parts.push(`w=${polWindow}`)
+  return parts.join(';')
 }
 
 function earliestBaselineExpiryMs(baseline: readonly XffRateLimitExchange[]): { readonly ok: boolean; readonly earliestMs: number | null; readonly reason?: string } {
@@ -228,23 +496,30 @@ function earliestBaselineExpiryMs(baseline: readonly XffRateLimitExchange[]): { 
   const consider = (ms: number): void => { if (earliest === null || ms < earliest) earliest = ms }
   for (const ex of baseline) {
     for (const name of ['ratelimit-reset', 'x-ratelimit-reset'] as const) {
-      const raw = getHeaderCI(ex.responseHeaders, name)
+      const hdr = getUniqueHeaderCI(ex.responseHeaders, name)
+      if (!hdr.ok) return { ok: false, earliestMs: null, reason: `duplicate_${name}` }
+      const raw = hdr.value
       if (raw === null) continue
       const val = parseNonNegInt(raw)
       if (val === null) return { ok: false, earliestMs: null, reason: `invalid_${name}` }
       consider(val >= MIN_EPOCH_MS ? val : val >= EPOCH_SECONDS_THRESHOLD ? val * 1000 : ex.ts + val * 1000)
     }
-    const structured = getHeaderCI(ex.responseHeaders, 'ratelimit')
+    const structuredHdr = getUniqueHeaderCI(ex.responseHeaders, 'ratelimit')
+    if (!structuredHdr.ok) return { ok: false, earliestMs: null, reason: 'duplicate_ratelimit_header' }
+    const structured = structuredHdr.value
     if (structured !== null) {
-      const m = STRUCTURED_RL_RESET_RE.exec(structured)
-      if (m) {
-        const val = parseNonNegInt(m[1]!)
-        if (val === null) return { ok: false, earliestMs: null, reason: 'invalid_ratelimit_header' }
-        consider(ex.ts + val * 1000)
+      const parsed = parseStructuredRateLimit(structured)
+      if (!parsed.ok) return { ok: false, earliestMs: null, reason: parsed.reason ?? 'invalid_ratelimit_header' }
+      if (parsed.reset !== null) {
+        const expiryMs = ex.ts + parsed.reset * 1000
+        if (!Number.isSafeInteger(expiryMs)) return { ok: false, earliestMs: null, reason: 'invalid_ratelimit_reset' }
+        consider(expiryMs)
       }
     }
     if (ex.status === 429) {
-      const retryRaw = getHeaderCI(ex.responseHeaders, 'retry-after')
+      const retryHdr = getUniqueHeaderCI(ex.responseHeaders, 'retry-after')
+      if (!retryHdr.ok) return { ok: false, earliestMs: null, reason: 'duplicate_retry_after' }
+      const retryRaw = retryHdr.value
       if (retryRaw !== null) {
         const delta = parseNonNegInt(retryRaw)
         if (delta !== null) consider(ex.ts + delta * 1000)
@@ -280,6 +555,7 @@ export function evaluateXffRateLimitBypass(input: XffRateLimitBypassInput): Mode
 
   // 1. Custody, distinct IDs, epoch-ms timestamps, identical target/actor/credential/body/egressIp/non-XFF headers/policy
   const seenIds = new Set<string>()
+  const traceIds: Array<string | null> = []
   let expectedOrigin: string | null = null, expectedMethod: string | null = null, expectedPath: string | null = null
   let expectedActor: string | null = null, expectedCredFp: string | null = null
   let expectedBodyHash: string | null = null, expectedEgressIp: string | null = null, expectedHeadersKey: string | null = null, expectedLimit: string | null = null
@@ -307,7 +583,16 @@ export function evaluateXffRateLimitBypass(input: XffRateLimitBypassInput): Mode
     const egressIp = canonicalizeIp(ex.egressIp)
     if (!egressIp) return fail('xff_invalid_egress_ip', ['broker_attested_egress_ip'], `Exchange ${role} requires a valid broker-attested egressIp.`)
     const limit = extractLimitPolicy(ex.responseHeaders)
-    if (!limit) return fail('xff_missing_or_invalid_limit_policy', ['consistent_ratelimit_limit_policy'], `Exchange ${role} requires a valid RateLimit-Limit / X-RateLimit-Limit / RateLimit-Policy header.`)
+    if (!limit) return fail('xff_missing_or_invalid_limit_policy', ['consistent_ratelimit_limit_policy'], `Exchange ${role} requires a valid RateLimit / RateLimit-Limit / X-RateLimit-Limit / RateLimit-Policy header.`)
+    const traceHdr = getUniqueHeaderCI(ex.requestHeaders, 'x-kovo-trace-id')
+    if (!traceHdr.ok) return fail('xff_trace_id_partition', ['consistent_or_per_request_trace_id'], `Exchange ${role} carries duplicate case-variant x-kovo-trace-id headers.`, { role })
+    if (traceHdr.value !== null) {
+      const trimmedTrace = traceHdr.value.trim()
+      if (!trimmedTrace || HEADER_CTL_RE.test(trimmedTrace)) return fail('xff_trace_id_partition', ['consistent_or_per_request_trace_id'], `Exchange ${role} carries an empty or malformed x-kovo-trace-id header.`, { role })
+      traceIds.push(trimmedTrace)
+    } else {
+      traceIds.push(null)
+    }
     const headersKey = canonicalNonXffHeaders(ex.requestHeaders)
 
     if (expectedOrigin === null) {
@@ -323,6 +608,27 @@ export function evaluateXffRateLimitBypass(input: XffRateLimitBypassInput): Mode
         return fail(ALT_IP_HEADERS.has(diffHdr) ? 'xff_alt_ip_header_asymmetry' : 'xff_request_headers_asymmetric', ['identical_non_xff_request_headers'], `Exchange ${role} differs from baseline on non-XFF request header "${diffHdr}".`, { role, header: diffHdr })
       }
       if (limit !== expectedLimit) return fail('xff_limit_policy_mismatch', ['identical_ratelimit_limit_policy'], `Exchange ${role} RateLimit-Limit/Policy (${limit}) differs from baseline (${expectedLimit}).`)
+    }
+  }
+
+  // 1b. Per-request x-kovo-trace-id nonce invariant: all absent, all identical, or all pairwise distinct
+  const presentTraceIds = traceIds.filter((v): v is string => v !== null)
+  if (presentTraceIds.length > 0) {
+    if (presentTraceIds.length !== all.length) {
+      return fail(
+        'xff_trace_id_partition',
+        ['consistent_or_per_request_trace_id'],
+        `x-kovo-trace-id presence mismatch across sequence (${presentTraceIds.length}/${all.length} exchanges carried x-kovo-trace-id).`,
+      )
+    }
+    const exactUnique = new Set(presentTraceIds).size
+    const lowerUnique = new Set(presentTraceIds.map(v => v.toLowerCase())).size
+    if (exactUnique !== 1 && lowerUnique !== all.length) {
+      return fail(
+        'xff_trace_id_partition',
+        ['consistent_or_per_request_trace_id'],
+        `x-kovo-trace-id values are partially reused across exchanges (${exactUnique} distinct values across ${all.length} exchanges); bucket isolation may be trace-ID keyed.`,
+      )
     }
   }
 
