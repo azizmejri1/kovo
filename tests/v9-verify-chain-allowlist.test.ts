@@ -9,11 +9,10 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import type { RecordedRequestExchange } from '../src/server/trace-proof-compiler.ts'
 import type { CompiledReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
-import {
-  compileV9TraceScript, scopeV9ScriptPersonas, V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST, v9PersonaOriginScopesFromGrant,
-} from '../src/server/v9/live-adapters.ts'
+import { compileV9TraceScript } from '../src/server/v9/live-adapters.ts'
 import { interleaveFairShare } from '../src/server/v9/multirepo-layout.ts'
 import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
+import { scopeV9ScriptPersonas, V9_ORIGIN_NOT_IN_PERSONA_ALLOWLIST, v9PersonaOriginScopesFromGrant } from '../src/server/v9/verify-persona-scope.ts'
 import { extractHypothesesFromActions } from '../src/server/v9/whitebox-plan-json.ts'
 import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
 
