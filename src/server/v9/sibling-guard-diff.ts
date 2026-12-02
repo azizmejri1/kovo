@@ -9,7 +9,8 @@
  *   - `weak_guard_vs_siblings`          header-presence-only guard while siblings run a validating guard;
  *   - `missing_rate_limit_vs_siblings`  unauthenticated email / billing / upload / credential route without the
  *                                       rate limiter siblings use;
- *   - `trust_proxy_rate_limit_bypass`   `trust proxy: true` alongside IP-keyed rate limiting;
+ *   - `trust_proxy_rate_limit_bypass`   `trust proxy: true` alongside IP-keyed rate limiting, or a limiter keyed directly on
+ *                                       the caller-controlled `x-forwarded-for` header;
  *   - `unbounded_upload`                upload middleware without limits / signed upload URL without a size range;
  *   - `missing_webhook_signature`       webhook handler with side effects and no signature verification;
  *   - `public_cms_self_registration`    auth-enabled CMS collection with public `create` access.
@@ -229,19 +230,38 @@ function structuralDiffs(f: RouteFacts, out: SiblingGuardAnomaly[]): void {
   }
 }
 
+const isConcretePath = (path: string): boolean => !['/:', '*', '[', '{'].some(t => path.includes(t))
+
+/** First non-exempt concrete route (GET/POST preferred), then any non-exempt route; exempt infra paths only as a last resort. */
+function rateLimitAnchor(...pools: ReadonlyArray<readonly RouteFacts[]>): RouteFacts | undefined {
+  for (const pool of pools) {
+    const live = pool.filter(f => !f.exempt), concrete = live.filter(f => isConcretePath(f.r.path))
+    const pick = concrete.find(f => f.r.method === 'GET' || f.r.method === 'POST') ?? concrete[0] ?? live[0]
+    if (pick) return pick
+  }
+  return pools.find(p => p.length > 0)?.[0]
+}
+
+/**
+ * `trust_proxy_rate_limit_bypass`: (a) `trust proxy: true` with an IP-keyed limiter (default key or a keyer reading the
+ * client IP / `x-forwarded-for`); or (b) a limiter keyed directly on the caller-controlled `x-forwarded-for` header, with or
+ * without `trust proxy`. Custom non-IP keyers (user id / API key) never fire. Anchors on a non-exempt business route.
+ */
 function trustProxyDiff(all: readonly RouteFacts[], appSignals: readonly StaticConfigSignal[], out: SiblingGuardAnomaly[]): void {
   const trust = appSignals.find(s => s.code === 'trust_proxy_all')
-  if (!trust) return
+  const xffKeyer = appSignals.find(s => s.code === 'ip_rate_limiter' && s.detail === 'xff_keyer')
   const ipLimiter = appSignals.some(s => s.code === 'ip_rate_limiter'), customOnly = !ipLimiter && appSignals.some(s => s.code === 'rate_limiter_custom_key')
   const limited = all.filter(f => f.roles.has('rate_limit'))
-  if (customOnly || (!ipLimiter && limited.length === 0)) return
-  const anchor = limited[0] ?? all[0]
+  const site = trust && !customOnly && (ipLimiter || limited.length > 0) ? trust : xffKeyer
+  if (!site) return
+  const anchor = rateLimitAnchor(limited, all)
   if (!anchor) return
-  const r = anchor.r
+  const r = anchor.r, examples = [anchor, ...limited.filter(l => l !== anchor)].slice(0, MAX_EXAMPLES)
   out.push({
-    id: `sga_${fnv1a(`trust_proxy_rate_limit_bypass|${trust.file}|${trust.line}`)}`, type: 'trust_proxy_rate_limit_bypass', severity: 'medium', appId: r.appId,
-    file: trust.file, line: trust.line, method: r.method, path: r.path, kind: r.kind, routerGroup: r.routerGroup, missingGuards: ['trusted_proxy_hop_count'],
-    presentGuards: [...r.middlewares], siblingExamples: limited.slice(0, MAX_EXAMPLES).map(example), sinks: [], relatedFiles: [...new Set(limited.slice(0, MAX_EXAMPLES).map(l => l.r.file))].filter(x => x !== trust.file),
+    id: `sga_${fnv1a(`trust_proxy_rate_limit_bypass|${site.file}|${site.line}`)}`, type: 'trust_proxy_rate_limit_bypass', severity: 'medium', appId: r.appId,
+    file: site.file, line: site.line, method: r.method, path: r.path, kind: r.kind, routerGroup: r.routerGroup,
+    missingGuards: [site === trust ? 'trusted_proxy_hop_count' : 'trusted_client_ip_source'], presentGuards: [...r.middlewares], siblingExamples: examples.map(example), sinks: [],
+    relatedFiles: [...new Set([...(xffKeyer && xffKeyer !== site ? [xffKeyer.file] : []), ...examples.map(l => l.r.file)])].filter(x => x !== site.file),
     suggestedAuthState: 'anonymous_spoofed_forwarded_for',
   })
 }

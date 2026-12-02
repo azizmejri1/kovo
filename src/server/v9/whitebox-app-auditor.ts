@@ -21,7 +21,7 @@ import { collectAppUnitSourceFiles, type CandidateFile, type LeadFilePriority } 
 import { parseBoundedBudgetEnv, runBoundedParallel } from '../run-safety-budgets.ts'
 import { SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
-import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
+import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap, XFF_RATE_LIMIT_ANOMALY_KIND, xffRateLimitVerificationHint } from './whitebox-hypothesis-selection.ts'
 
 export const READ_APP_FILES_TOOL_NAME = 'read_app_files'
 export type HypothesisEvidenceSource = 'static_matrix' | 'sibling_diff' | 'sca_config' | 'llm_audit'
@@ -112,7 +112,7 @@ const DEFAULT_SHARD_CONCURRENCY = 4, SHARD_CONCURRENCY_CEILING = 8
 const DEFAULT_MAX_FOLLOWUP_TURNS = 2, HARD_MAX_FOLLOWUP_TURNS = 2, MAX_FILES_PER_FOLLOWUP = 6
 /** Sibling-diff anomaly kinds always promoted deterministically (even at medium severity / no LLM corroboration). */
 const ALWAYS_PROMOTE_ANOMALY_KINDS: ReadonlySet<string> = new Set([
-  'missing_auth_vs_siblings', 'missing_gateway_vs_siblings', 'unbounded_upload', 'public_cms_self_registration', 'missing_webhook_signature',
+  'missing_auth_vs_siblings', 'missing_gateway_vs_siblings', 'unbounded_upload', 'public_cms_self_registration', 'missing_webhook_signature', XFF_RATE_LIMIT_ANOMALY_KIND,
 ])
 const MAX_UNREAD_INDEX_FILES = 40, MAX_LINE_CHARS = 240, MAX_FOLLOWUP_RESPONSE_CHARS = 24_000, MAX_STATIC_CONTEXT_CHARS = 6_000
 
@@ -122,7 +122,7 @@ const VALID_EVIDENCE_SOURCES: ReadonlySet<HypothesisEvidenceSource> = new Set(['
 const VALID_AUTH_STATES: ReadonlySet<CodeGuidedAuthState> = new Set(['anon', 'self_register', 'user', 'cross_tenant', 'admin'])
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
-  trust_boundary_forgery: 'webhook', credential_revocation: 'auth_config', documents_storage: 'upload_storage', compute_deploy: 'outbound_fetch',
+  trust_boundary_forgery: 'webhook', credential_revocation: 'auth_config', documents_storage: 'upload_storage', compute_deploy: 'outbound_fetch', rate_limit_bypass: 'rate_limit_xff',
 }
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -438,12 +438,12 @@ export function promoteDeterministicHypotheses(input: {
     const method = a.method.trim().toUpperCase() || 'POST', pathTemplate = bp ? applyBasePath(bp, normalizePathTemplate(a.path)) : normalizePathTemplate(a.path)
     const authState = inferAnomalyAuthState(a), missing = a.missingGuards.join(', ') || 'sibling_guard', peers = a.peerRoutes?.slice(0, 3).map(r => (bp ? applyBasePathToRouteToken(bp, r) : r)).join(', ')
     const isHeaderOnly = a.kind === 'missing_gateway_vs_siblings' || a.authStrength === 'header_presence_only'
-    const verificationHint: VerificationHint = a.verificationHint ?? {
+    const verificationHint: VerificationHint = a.verificationHint ?? (a.kind === XFF_RATE_LIMIT_ANOMALY_KIND ? xffRateLimitVerificationHint(method, pathTemplate) : {
       controlVsVariant: isHeaderOnly
         ? `Run anon differential on ${method} ${pathTemplate}: control with no Authorization header (401/403) vs variant with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (200).`
         : `Compare denied baseline on sibling guarded route${peers ? ` (${peers})` : ''} against ${method} ${pathTemplate} missing guard(s) [${missing}] using ${authState} context.`,
       inspectSignal: 'Check HTTP 2xx vs 401/403 status and protected response body or persisted state change.',
-    }
+    })
     const summary = (a.summary?.trim() || `${a.kind}: ${method} ${pathTemplate} omits sibling guard(s) ${missing}`).slice(0, 200)
     const detail = [summary, unit ? `[app ${unit.appId}${origin ? ` -> ${origin}` : ''}${bp ? ` basePath=${bp}` : ''}]` : '', `missingGuards=${missing}`, peers ? `peers=${peers}` : '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600)
     out.push({
@@ -496,7 +496,7 @@ function buildShardPrompts(input: {
   const systemPrompt = [
     '# White-Box Per-App Verification Auditor (Defensive Security QA)',
     'You are an authorized defensive security QA auditor reviewing one application unit for an authorized target.',
-    'Identify up to 8 concrete, code-backed verification dossiers covering: missing/asymmetric auth or tenant checks, privilege boundaries, Next.js server actions, CMS collection access, webhook/signing boundaries, upload/storage flows, OAuth/session handling, and SCA x config interactions.',
+    'Identify up to 8 concrete, code-backed verification dossiers covering: missing/asymmetric auth or tenant checks, privilege boundaries, Next.js server actions, CMS collection access, webhook/signing boundaries, upload/storage flows, OAuth/session handling, rate-limit client-IP keying (trust proxy / X-Forwarded-For), and SCA x config interactions.',
     'STRICT RULES:',
     '- Strictly defensive QA framing: describe control-vs-variant verification checks and required protocol headers, NEVER raw exploit payloads.',
     '- Use ONLY the Allowed Live Origins and Allowed Personas listed below. Cite exact METHOD /path routes and exact file:line locations visible in the source.',

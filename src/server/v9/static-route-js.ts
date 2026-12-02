@@ -13,15 +13,6 @@ import {
   callRole, DB_ROOTS, guardRoleOfName, hasAny, HTTP_METHODS, isAuthFamily, isValidatorCall, joinPath, JS_EXT, MODULE_HTTP, moduleMatches,
   MODULE_RATE_LIMIT, newSummary, PUBLIC_MARKERS, rootName, ROUTER_FACTORIES, ROUTER_NAME_HINTS, SERVER_FRAMEWORK_MODULES, sinkTagOf,
 } from './static-route-vocab.ts'
-// ---- JS / TS extraction -------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
 interface JsCtx {
   readonly sf: ts.SourceFile; readonly cite: string; readonly appRel: string
   readonly imports: Map<string, ImportBinding>
@@ -30,6 +21,7 @@ interface JsCtx {
   readonly multerVars: Map<string, boolean>
   readonly localFns: Set<string>
   readonly fileSet: ReadonlySet<string>
+  readonly limiterNodes: Set<ts.Node> // limiter factory / call-site nodes already classified (never double-counted)
 }
 
 const lineOf = (ctx: { sf: ts.SourceFile }, node: ts.Node): number => ctx.sf.getLineAndCharacterOfPosition(node.getStart(ctx.sf)).line + 1
@@ -258,13 +250,57 @@ function trackVariable(ctx: JsCtx, d: ts.VariableDeclaration, routerVars: Map<st
   if (moduleMatches(mod, MODULE_HTTP) && (last === 'create' || last === 'extend')) { ctx.httpClientVars.add(name); return }
   if (moduleMatches(mod, ['multer']) || last === 'multer') ctx.multerVars.set(name, objectKeys(init.arguments?.[0]).includes('limits'))
   if (mod) ctx.clientVars.set(name, mod)
-  if (moduleMatches(mod, MODULE_RATE_LIMIT) || guardRoleOfName(last) === 'rate_limit') rateLimiterSignal(ctx, init, signals)
+  if (isLimiterFactory(init, chain, mod)) rateLimiterSignal(ctx, init, signals, mod)
 }
 
-function rateLimiterSignal(ctx: JsCtx, call: ts.CallExpression | ts.NewExpression, signals: StaticConfigSignal[]): void {
-  const keys = objectKeys(call.arguments?.[0])
-  const custom = keys.some(k => k === 'keyGenerator' || k === 'keyPrefix' || k === 'identifier' || k === 'key')
-  signals.push({ code: custom ? 'rate_limiter_custom_key' : 'ip_rate_limiter', file: ctx.cite, line: lineOf(ctx, call) })
+/** Limiter packages keyed at the call site (`consume(key)` / `limit(id)`), and factory keyer option names. */
+const CALL_SITE_KEYED_LIMITERS: readonly string[] = ['rate-limiter-flexible', '@upstash/ratelimit'], LIMITER_KEYER_PROPS: readonly string[] = ['keyGenerator', 'identifier', 'key', 'id', 'getKey', 'keyFn']
+/** Client-IP source a subtree reads: caller-controlled `x-forwarded-for` (`xff`) or the framework client IP (`ip`). */
+function clientIpSource(node: ts.Node): 'xff' | 'ip' | undefined {
+  let found: 'xff' | 'ip' | undefined
+  const visit = (n: ts.Node): void => {
+    if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && n.text.trim().toLowerCase() === 'x-forwarded-for') found = 'xff'
+    else if (ts.isPropertyAccessExpression(n) && (n.name.text === 'ip' || n.name.text === 'ips')) found ??= 'ip'
+    if (found !== 'xff') ts.forEachChild(n, visit)
+  }
+  visit(node)
+  return found
+}
+
+/** Keyer body: inline fn / method, or a same-file function / const referenced by identifier. */
+function keyerBody(ctx: JsCtx, keyer: ts.Node): ts.Node {
+  const name = ts.isIdentifier(keyer) ? keyer.text : undefined, same = (n: ts.Node | undefined): boolean => !!n && ts.isIdentifier(n) && n.text === name
+  return (name === undefined ? undefined : ctx.sf.statements.flatMap((st): ts.Node[] => ts.isFunctionDeclaration(st) && same(st.name) ? [st]
+    : ts.isVariableStatement(st) ? st.declarationList.declarations.filter(d => same(d.name) && d.initializer).map(d => d.initializer!) : [])[0]) ?? keyer
+}
+
+/** Limiter factory: keyer reading `x-forwarded-for` -> `xff_keyer`, client IP -> `ip_keyer`, other -> custom; `keyPrefix` only namespaces. */
+function rateLimiterSignal(ctx: JsCtx, call: ts.CallExpression | ts.NewExpression, signals: StaticConfigSignal[], mod?: string): void {
+  if (ctx.limiterNodes.has(call)) return
+  ctx.limiterNodes.add(call)
+  const opts = call.arguments?.[0] && unwrap(call.arguments[0]), line = lineOf(ctx, call)
+  const keyer = LIMITER_KEYER_PROPS.map(k => objectProp(opts, k)).find((k): k is ts.Expression => k !== undefined)
+  const src = keyer ? clientIpSource(keyerBody(ctx, keyer)) : undefined
+  if (keyer ? !src : moduleMatches(mod, CALL_SITE_KEYED_LIMITERS)) signals.push({ code: 'rate_limiter_custom_key', file: ctx.cite, line, ...(keyer ? {} : { detail: 'call_site' }) })
+  else signals.push({ code: 'ip_rate_limiter', file: ctx.cite, line, ...(src ? { detail: src === 'xff' ? 'xff_keyer' : 'ip_keyer' } : {}) })
+}
+
+/** Limiter construction (`new RateLimiterRedis(o)`, `rateLimit(o)`, `createLimiter()`), never a `limiter.consume(key)` call site. */
+function isLimiterFactory(n: ts.CallExpression | ts.NewExpression, chain: readonly string[], mod: string | undefined): boolean {
+  const last = (chain[chain.length - 1] ?? '').split('()').join(''), opts = n.arguments?.[0] && unwrap(n.arguments[0])
+  return (moduleMatches(mod, MODULE_RATE_LIMIT) || guardRoleOfName(last) === 'rate_limit') && (ts.isNewExpression(n) || chain.length === 1 || (!!opts && ts.isObjectLiteralExpression(opts) && !['limit', 'consume', 'check', 'hit'].includes(last.toLowerCase())))
+}
+
+/** Generic visit: inline / factory-returned limiters, and call-site keying from `x-forwarded-for` / client IP in the enclosing fn. */
+function visitRateLimiterCall(ctx: JsCtx, n: ts.CallExpression | ts.NewExpression, signals: StaticConfigSignal[]): void {
+  const chain = ctx.limiterNodes.has(n) ? undefined : chainOf(n.expression), mod = chain && moduleOf(ctx, rootName(chain))
+  if (!chain) return
+  if (isLimiterFactory(n, chain, mod)) { rateLimiterSignal(ctx, n, signals, mod); return }
+  if (callRole(chain, mod) !== 'rate_limit' || !ts.isCallExpression(n)) return
+  let fn: ts.Node | undefined = n.parent
+  while (fn && !ts.isFunctionLike(fn)) fn = fn.parent
+  const src = fn && clientIpSource(fn)
+  if (src) { ctx.limiterNodes.add(n); signals.push({ code: 'ip_rate_limiter', file: ctx.cite, line: lineOf(ctx, n), detail: src === 'xff' ? 'xff_keyer' : 'ip_keyer' }) }
 }
 
 function trustProxyFromOptions(ctx: JsCtx, init: ts.Expression, signals: StaticConfigSignal[]): void {
@@ -466,7 +502,6 @@ function recordUse(st: JsExtractState, call: ts.CallExpression, receiver: string
   }
   if (useArgs.length > 0) facts.uses.push({ receiver, pos, line, ...(prefix !== undefined ? { prefix } : {}), args: useArgs })
 }
-
 
 /** NestJS `@Controller()` classes: class + method guards, explicit public markers, HTTP method decorators. */
 function visitNestClass(st: JsExtractState, cls: ts.ClassDeclaration): void {
@@ -702,7 +737,7 @@ export function parseJsFile(file: WalkedFile, cite: string, fileSet: ReadonlySet
   const lower = file.appRel.toLowerCase()
   const kind = lower.endsWith('.tsx') || lower.endsWith('.jsx') ? ts.ScriptKind.TSX : lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts') ? ts.ScriptKind.TS : ts.ScriptKind.JS
   const sf = ts.createSourceFile(file.appRel, file.text, ts.ScriptTarget.Latest, true, kind)
-  const ctx: JsCtx = { sf, cite, appRel: file.appRel, imports: new Map(), clientVars: new Map(), httpClientVars: new Set(), multerVars: new Map(), localFns: new Set(), fileSet }
+  const ctx: JsCtx = { sf, cite, appRel: file.appRel, imports: new Map(), clientVars: new Map(), httpClientVars: new Set(), multerVars: new Map(), localFns: new Set(), fileSet, limiterNodes: new Set() }
   const facts: JsFacts = {
     appRel: file.appRel, cite, imports: ctx.imports, clientVars: ctx.clientVars, reexports: new Map(), starReexports: [], functions: new Map(), routerVars: new Map(),
     routes: [], uses: [], signals: [], globalGuards: [], hasRoutes: false,
@@ -745,8 +780,8 @@ export function parseJsFile(file: WalkedFile, cite: string, fileSet: ReadonlySet
     if (ts.isIfStatement(n)) ifs.push(n)
     // Function-local routers / SDK clients (`function buildRouter() { const router = new Router(); ... }`).
     if (ts.isVariableDeclaration(n) && !trackedDecls.has(n)) { trackVariable(ctx, n, facts.routerVars, facts.signals); trackedDecls.add(n) }
-    if (ts.isCallExpression(n)) { visitRouterCall(st, n); visitGraphql(st, n) }
-    else if (ts.isNewExpression(n)) visitGraphql(st, n)
+    if (ts.isCallExpression(n)) { visitRouterCall(st, n); visitGraphql(st, n); visitRateLimiterCall(ctx, n, facts.signals) }
+    else if (ts.isNewExpression(n)) { visitGraphql(st, n); visitRateLimiterCall(ctx, n, facts.signals) }
     else if (ts.isClassDeclaration(n)) visitNestClass(st, n)
     else if (ts.isObjectLiteralExpression(n)) visitCmsCollection(st, n)
     else if ((ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) && !st.useServerFile && n.body && ts.isBlock(n.body) && hasDirective(n.body.statements, 'use server')) {

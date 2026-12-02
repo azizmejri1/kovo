@@ -4,7 +4,7 @@
  * org-scaled hypothesis cap, and the bounded model-turn retry. Strictly defensive QA framing; zero `RegExp`.
  */
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS } from '../run-safety-budgets.ts'
+import { resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor, WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS } from '../run-safety-budgets.ts'
 import type { CodeGuidedHypothesis, HypothesisEvidenceSource, VerificationHint } from './whitebox-app-auditor.ts'
 import { dossierLocationKey } from './whitebox-shard-paths.ts'
 
@@ -16,6 +16,18 @@ const EVIDENCE_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = { sca_
 const SEVERITY_RANK: Readonly<Record<string, number>> = { critical: 4, high: 3, medium: 2, low: 1 }
 /** Sibling-guard anomaly kinds that prove a whole auth/gateway hop is absent (lead their severity band). */
 const MISSING_GUARD_HOP_KINDS: ReadonlySet<string> = new Set(['missing_gateway_vs_siblings', 'missing_auth_vs_siblings'])
+
+/** Static `trust proxy` / `x-forwarded-for`-keyed limiter anomaly (`sibling-guard-diff.ts`), confirmed only by `verify_corroborated`. */
+export const XFF_RATE_LIMIT_ANOMALY_KIND = 'trust_proxy_rate_limit_bypass'
+
+/** Control-vs-variant plan for an XFF rate-limit lead: baseline, spoofed `X-Forwarded-For`, post-spoof control (no payloads). */
+export function xffRateLimitVerificationHint(method: string, pathTemplate: string): VerificationHint {
+  return {
+    requiredHeaders: ['X-Forwarded-For'],
+    controlVsVariant: `Run the rate-limit keying differential on ${method} ${pathTemplate} with ONE principal and identical method, path, body and non-XFF headers within 60s: 3 baseline requests without X-Forwarded-For, then 2 with one fresh benign X-Forwarded-For value, then 1 post-spoof control without it; then call verify_corroborated kind=xff_ratelimit_bypass.`,
+    inspectSignal: 'Compare RateLimit / RateLimit-Remaining / X-RateLimit-Remaining / Retry-After headers and 429 vs 2xx: the budget resets or the 429 clears only when X-Forwarded-For changes.',
+  }
+}
 
 /** Minimal dossier shape ranked by {@link compareDossiersDeterministicFirst} (CodeAuditHypothesis + optional WB-1 fields). */
 export interface RankableDossier {
@@ -77,7 +89,8 @@ function mergeDossierPair(prev: CodeGuidedHypothesis, next: CodeGuidedHypothesis
 /**
  * Merge duplicate dossiers and select at most `cap`. The first `deterministicCount` inputs are host-derived leads
  * (sibling-diff anomalies, confirmed SCA x config matches): they are reserved AHEAD of LLM speculation — never starved
- * by LLM priorities or the per-app floor, and kept even when their app's shard stalled, errored, or returned 0.
+ * by LLM priorities or the per-app floor, and kept even when their app's shard stalled, errored, or returned 0. Multi-app runs
+ * cap any one app at `maxAppShare` of the total cap while other apps still have leads waiting (relaxed only for leftovers).
  */
 export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[], cap: number, multiApp: boolean, deterministicCount = 0): { hypotheses: CodeGuidedHypothesis[]; candidateCount: number; perApp: Record<string, number> } {
   const list: CodeGuidedHypothesis[] = [], isDet: boolean[] = [], byTitle = new Map<string, number>(), byLocRoute = new Map<string, number>()
@@ -91,9 +104,13 @@ export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[
   const rank = (a: CodeGuidedHypothesis, b: CodeGuidedHypothesis): number =>
     (b.priority ?? 0) - (a.priority ?? 0) || (EVIDENCE_RANK[b.evidenceSource] - EVIDENCE_RANK[a.evidenceSource]) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)
   const det = list.filter((_, i) => isDet[i]).sort((a, b) => compareDossiersDeterministicFirst(a, b) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)), llm = list.filter((_, i) => !isDet[i]).sort(rank)
-  const limit = Math.max(0, Math.floor(cap)), reserved = det.slice(0, limit), rest = Math.max(0, limit - reserved.length)
-  const selected = [...reserved, ...(multiApp ? selectWithPerKeyFloor(llm, rest, h => h.appId) : llm.slice(0, rest))], perApp: Record<string, number> = {}
-  for (const h of selected) if (h.appId) perApp[h.appId] = (perApp[h.appId] ?? 0) + 1
+  // Fair per-app share: no app holds > maxAppShare of the TOTAL cap while another app still has a lead waiting (det + LLM).
+  const limit = Math.max(0, Math.floor(cap)), appOf = (h: CodeGuidedHypothesis): string | undefined => h.appId, perApp: Record<string, number> = {}
+  const fair = { maxKeyShare: WHITEBOX_HYPOTHESIS_CAP_DEFAULTS.maxAppShare, shareBase: limit }
+  const reserved = multiApp ? selectWithPerKeyFloor(det, limit, appOf, fair) : det.slice(0, limit), rest = Math.max(0, limit - reserved.length)
+  for (const h of reserved) if (h.appId) perApp[h.appId] = (perApp[h.appId] ?? 0) + 1
+  const selected = [...reserved, ...(multiApp ? selectWithPerKeyFloor(llm, rest, appOf, { ...fair, preCounts: new Map(Object.entries(perApp)) }) : llm.slice(0, rest))]
+  for (const h of selected.slice(reserved.length)) if (h.appId) perApp[h.appId] = (perApp[h.appId] ?? 0) + 1
   return { hypotheses: selected.map((h, i) => ({ ...h, id: `wb_plan_${i + 1}` })), candidateCount: list.length, perApp }
 }
 
