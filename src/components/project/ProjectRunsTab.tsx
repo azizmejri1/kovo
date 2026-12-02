@@ -6,7 +6,7 @@ import type { ApprovalPolicy, CapabilityTier } from '../../domain.ts'
 import { cn } from '../../lib/cn.ts'
 import { assertNever, isRunDeleteBlocked, isRunInProgress } from '../../shared/run-status.ts'
 import type { RunActivity } from '../../shared/run-status.ts'
-import { fmtDur } from '../run/format.ts'
+import { fmtDur, runLabel } from '../run/format.ts'
 import { StatusGlyph } from '../run/glyphs.tsx'
 import { Icon } from '../run/icons.tsx'
 import { runStatusLabel } from '../run/meta.ts'
@@ -154,7 +154,7 @@ export function ProjectRunsTab({ data, onNewRun }: Props) {
   }, [project.id, runIdsKey])
 
   const displayRunLabel = (run: ProjectRunSummary): string =>
-    runLabels[run.id] || (run as { label?: string | null }).label || run.goal
+    runLabel(run.goal, runLabels[run.id] || (run as { label?: string | null }).label)
 
   // No enabled model profile: Re-run opens the in-place quick-add sheet, then re-runs once saved.
   const pendingRerunRef = useRef<ProjectRunSummary | null>(null)

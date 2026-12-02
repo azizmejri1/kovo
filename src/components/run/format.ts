@@ -244,10 +244,36 @@ export const firstSentence = (input: string | null | undefined) => {
   return r.replace(/[.;:]$/, '')
 }
 
-/** Short label for a run in the rail / palette ("Tier 1 Deep Read-Only + Safe…"). */
-export function runLabel(goal: string) {
-  let g = String(goal || '').replace(/^(perform|conduct|run)\s+an?\s+/i, '').replace(/^strictly defensive,\s*non-destructive\s+/i, '')
-  g = g.split(/[.:]/)[0]
+/**
+ * Built-in New-run scan-mode goals (`ProjectNewRunSheet` `SCAN_MODES[*].goal`) → concise run title.
+ * A run started without a custom goal submits the preset paragraph verbatim; it must never be shown
+ * as the run's title. Drift against the sheet's presets is guarded in tests/ux-run-leases-rename.test.ts.
+ */
+export const DEFAULT_SCAN_MODE_GOAL_TITLES: ReadonlyMap<string, string> = new Map([
+  ['Map endpoints, API routes, and client bundles, and verify read-only exposures and cross-account reads without state-changing requests.', 'Passive Scan'],
+  ['Run safe active checks, auth/access-control probes, and high-impact proofs while pausing for human approval before risky state-changing actions.', 'Supervised Scan'],
+  ['Run all in-scope active probes, mutations, and race bursts automatically with full audit logs and no approval pauses.', 'Autonomous Scan'],
+])
+
+const RUN_TITLE_MAX = 80
+
+/**
+ * The single authoritative run title for every surface (header, rail, palettes, project run lists,
+ * delete dialogs): the operator-set label when present, a short `Passive/Supervised/Autonomous Scan`
+ * title for a built-in scan-mode goal, otherwise the custom goal's first clause, capped at a word
+ * boundary ("Tier 1 Deep Read-Only + Safe…").
+ */
+export function runLabel(goal: string | null | undefined, label?: string | null) {
+  const explicit = String(label ?? '').trim()
+  if (explicit) return explicit
+  const raw = String(goal ?? '').trim()
+  const preset = DEFAULT_SCAN_MODE_GOAL_TITLES.get(raw)
+  if (preset) return preset
+  let g = raw.replace(/^(perform|conduct|run)\s+an?\s+/i, '').replace(/^strictly defensive,\s*non-destructive\s+/i, '')
+  // Split on sentence/clause punctuation only when followed by whitespace, so URLs and hosts
+  // ("https://app.example.com") survive intact.
+  g = g.split(/[.:;](?:\s|$)/)[0]!.trim()
+  if (g.length > RUN_TITLE_MAX) g = g.slice(0, RUN_TITLE_MAX).replace(/\s+\S*$/, '') + '…'
   return g.charAt(0).toUpperCase() + g.slice(1)
 }
 
