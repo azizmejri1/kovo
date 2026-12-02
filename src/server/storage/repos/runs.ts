@@ -3193,14 +3193,14 @@ export class RunsRepository {
 
   suggestCandidateHost(run: Run, origin: string, source: string, thirdParty = false, dnsSource?: DnsSource | null) {
     return this.session.transaction(() => {
+      // Only classifier-backed callers (DNS evidence) may refresh a stored classification; bare worker suggestions never do.
+      const reclassified = dnsSource !== undefined && this.projects.reconcileRunCandidateClassification(run.id, origin, { thirdParty, dnsSource }).changed
       const currentRun = this.run(run.id)
       if (currentRun.candidates.some(candidate => candidate.origin === origin)) {
-        return { added: false, origin }
+        return { added: false, origin, ...(reclassified ? { reclassified: true as const } : {}) }
       }
       const asset = this.projects.saveCandidate(
-        currentRun.projectId,
-        { origin, source: redact(source), thirdParty, ...(dnsSource !== undefined ? { dnsSource } : {}) },
-        false,
+        currentRun.projectId, { origin, source: redact(source), thirdParty, ...(dnsSource !== undefined ? { dnsSource } : {}) }, false,
       )
       const discovery = this.workerList(currentRun.id).find(worker => worker.phase === 'discovery' && worker.assetId === null)
       const sourceEv = discovery && this.recordInventory(currentRun, discovery, 'Candidate source', [asset])
@@ -3209,7 +3209,7 @@ export class RunsRepository {
       this.session.event(currentRun.id, 'asset.candidate', `Worker suggested candidate host ${origin} (unapproved until scope approval).`, {
         id: asset.id, origin: asset.origin, source: redact(source), thirdParty, sourceEvidenceId: sourceEv?.id,
       })
-      return { added: true, id: asset.id, origin: asset.origin }
+      return { added: true, id: asset.id, origin: asset.origin, ...(reclassified ? { reclassified: true as const } : {}) }
     }, { behavior: 'immediate' })
   }
 

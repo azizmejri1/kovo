@@ -1427,6 +1427,19 @@ export function applyDiscoveredSubdomainsToRun(
   result: SubdomainDiscoveryResult,
   approvedOrigins: Set<string>,
 ): AppliedSubdomainDiscovery {
+  // Reconcile fresh DNS/CNAME verdicts onto already-stored hosts (including approved ones) BEFORE
+  // computing anchors, so a stale `thirdParty` on a project asset / run candidate can neither
+  // anchor auto-admission under a now-third-party host nor block a now-first-party host.
+  // Operator-owned rows are never flipped (`reconcileAssetClassification`).
+  const reclassifiedOrigins: string[] = []
+  for (const sub of result.discovered) {
+    const reconciled = storage.projectsRepo.reconcileRunCandidateClassification(runId, sub.origin, {
+      thirdParty: sub.thirdParty,
+      dnsSource: buildDnsSource(sub),
+      thirdPartyReason: sub.thirdParty ? 'phase0_third_party_cname' : 'phase0_first_party_dns',
+    })
+    if (reconciled.changed) reclassifiedOrigins.push(sub.origin)
+  }
   const run = storage.run(runId)
   const detail = storage.projectDetail(run.projectId)
   const allowedAnchors = new Set<string>()
@@ -1533,6 +1546,7 @@ export function applyDiscoveredSubdomainsToRun(
       admittedOrigins,
       candidateOrigins,
       thirdPartyOrigins,
+      reclassifiedOrigins,
       warnings: result.warnings,
     },
   )
@@ -1626,6 +1640,7 @@ export async function runDiscoverySubdomainsForRun(
 
   const addedOrigins: string[] = []
   const thirdPartyOrigins: string[] = []
+  const reclassifiedOrigins: string[] = []
   const persistedOrigins = new Set<string>()
 
   const persistBatch = (batch: DiscoveredSubdomain[], emitBatchEvent: boolean) => {
@@ -1636,6 +1651,7 @@ export async function runDiscoverySubdomainsForRun(
       const dnsSource = buildDnsSource(sub)
       const latestRun = storage.run(runId)
       const res = storage.suggestCandidateHost(latestRun, sub.origin, 'subdomain_discovery', sub.thirdParty, dnsSource)
+      if (res.reclassified) reclassifiedOrigins.push(sub.origin)
       if (res.added) {
         addedOrigins.push(sub.origin)
         batchAdded.push(sub.origin)
@@ -1682,6 +1698,7 @@ export async function runDiscoverySubdomainsForRun(
       thirdPartyCount: thirdPartyOrigins.length,
       addedOrigins,
       thirdPartyOrigins,
+      reclassifiedOrigins,
       warnings: discovery.warnings,
     },
   )
