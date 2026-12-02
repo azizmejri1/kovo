@@ -145,6 +145,11 @@ import { extractProgramGraphInWorker, synthesizeInvariantsInWorker } from '../..
 import { collectWorldGraphFromStore, serializeWorldGraph, worldGraphByteBudget, type WorldGraphProgramGraphInput } from '../../discovery/graph/world-graph.ts'
 
 type Active = ExecActiveJob
+type Phase0Grant = Pick<ReturnType<ExecReconPlannerHost['buildGrant']>, 'grant' | 'secrets'>
+/** Assignment/grant context `runThreatModel` lends Phase-0 so it runs inside the threat-model worker. */
+type Phase0Context = Phase0Grant & { job: Active; claimed: Assignment; approvedOrigins: Set<string>; approvedAssets: Run['candidates']; reposDir: string | undefined }
+/** `phase0RootExchanges`: root `GET /` exchanges recorded by Phase-0, reused by the baseline capture. */
+type Phase0Outcome = Phase0Grant & { freshRun: ReturnType<Store['run']>; phase0RootExchanges: Map<string, BrokerExchangeResult> }
 type Capture = ExecCapture
 type CoordinatorTask = ExecCoordinatorTask
 
@@ -3637,6 +3642,183 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     return observations
   }
 
+  /**
+   * Phase-0 deterministic surface discovery (CT/DNS subdomain admission, `runPhase0Recon` crawl,
+   * graphwire bookkeeping). Idempotent on `phase0CompletedAt`, so the pre-v9 call and the v8
+   * `runThreatModel` fallback never map twice. Without `ctx` it claims its own `threat_model` worker.
+   */
+  async runPhase0IfNeeded(run: Run, task: CoordinatorTask): Promise<void>
+  async runPhase0IfNeeded(run: Run, task: CoordinatorTask, ctx: Phase0Context): Promise<Phase0Outcome>
+  async runPhase0IfNeeded(run: Run, task: CoordinatorTask, ctx?: Phase0Context): Promise<Phase0Outcome | void> {
+    if (!ctx) return this.runStandalonePhase0(run, task)
+    let freshRun = this.storage.run(run.id), { grant, secrets } = ctx
+    const { job, claimed, approvedOrigins, approvedAssets, reposDir } = ctx
+    // 0b. Persist initial dynamic step budget from pre-existing endpoints + suspects
+    this.storage.updateRunDynamicStepBudget(freshRun.id, computeDynamicStepBudget(this.storage, freshRun.id))
+
+    // 0c. Zero-LLM Phase-0 deterministic surface mapper (runs before LLM Turn 1)
+    const phase0RootExchanges = new Map<string, BrokerExchangeResult>()
+    if (!freshRun.phase0CompletedAt && approvedOrigins.size > 0 && this.host.authorize(job)) {
+      // Passive CT-log + live DNS subdomain discovery for public HTTPS origins only (skipped for local-lab/localhost, shared-PaaS, SaaS, and third-party CNAME hosts).
+      if (
+        freshRun.sourceMode !== 'prepared' &&
+        freshRun.capabilityTier > 0 &&
+        this.storage.project(freshRun.projectId).environment === 'public'
+      ) {
+        try {
+          const discoverableOrigins = [...approvedOrigins].filter(origin => {
+            if (isSharedPaasOrigin(origin) || isMultiTenantSaasOrigin(origin)) return false
+            if (extractDiscoverableApex(origin) === null) return false
+            const asset = approvedAssets.find(a => a.origin === origin)
+            if (asset && (asset.thirdParty || (asset.dnsSource?.externalAliases?.length ?? 0) > 0)) return false
+            return true
+          })
+          if (discoverableOrigins.length > 0) {
+            const subResult = await discoverSubdomainsForOrigins(discoverableOrigins, {
+              signal: task.controller.signal,
+            })
+            if (subResult.queriedApexes.length > 0) {
+              const applied = applyDiscoveredSubdomainsToRun(this.storage, freshRun.id, subResult, approvedOrigins)
+              if (applied.admitted.length > 0) {
+                for (const cand of applied.admitted) {
+                  if (isSharedPaasOrigin(cand.origin) || isMultiTenantSaasOrigin(cand.origin)) continue
+                  job.origins.add(cand.origin)
+                  if (!approvedAssets.some(a => a.origin === cand.origin)) {
+                    approvedAssets.push(cand)
+                  }
+                }
+                freshRun = this.storage.run(freshRun.id)
+                const refreshed = this.host.buildGrant(job, freshRun, approvedOrigins)
+                grant = refreshed.grant
+                secrets = refreshed.secrets
+              }
+            }
+          }
+        } catch {
+          // Passive CT discovery must never fail or block Phase-0
+        }
+      }
+      try {
+        const phase0Browser = freshRun.capabilityTier >= 2 ? this.browser : undefined
+        if (!phase0Browser) {
+          const firstOrigin = [...approvedOrigins][0] ?? 'run'
+          this.emitPreconditionUnmet(freshRun.id, {
+            dedupeKey: `phase0:browser:${freshRun.capabilityTier}`,
+            origin: firstOrigin,
+            precondition: freshRun.capabilityTier < 2 ? 'tier' : 'browser',
+            vulnClass: 'dom-xss',
+            required: freshRun.capabilityTier < 2 ? 'tier>=2' : 'browser_available',
+            observed: freshRun.capabilityTier < 2 ? `tier=${freshRun.capabilityTier}` : 'browser=unavailable',
+            method: 'GET',
+            route: '*',
+            skippedCount: Math.max(1, approvedOrigins.size),
+            source: 'planner.phase0_browser_crawl',
+          })
+        }
+        const reconResult = await runPhase0Recon({
+          storage: this.storage,
+          runId: freshRun.id,
+          scopeRevision: freshRun.scopeRevision,
+          tier: freshRun.capabilityTier,
+          origins: [...approvedOrigins],
+          budgetRequests: freshRun.budgetRequests,
+          reposDir,
+          personas: sortPersonasLowPrivFirst([...(grant.personas?.values() ?? [])]).map(p => p.handle),
+          broker: this.broker,
+          browser: phase0Browser,
+          canaryBroker: this.canaryBroker,
+          grant,
+          signal: task.controller.signal,
+          assignmentId: claimed.id,
+          onExchange: ex => {
+            if (ex.method === 'GET' && ex.pathAndQuery === '/' && !phase0RootExchanges.has(ex.origin)) {
+              phase0RootExchanges.set(ex.origin, ex)
+            }
+            return recordBrokerExchange(this.storage, freshRun, claimed.id, ex, secrets).id
+          },
+        }) as Awaited<ReturnType<typeof runPhase0Recon>> & Phase0GraphwireExtras & {
+          edgeProtectedOrigins?: DetectQuarantinedOriginsInput['edgeProtectedOrigins']
+        }
+        // v6 graphwire: the ranked plan bounds probe breadth without trimming the store, and
+        // AST code→runtime hypotheses become prioritized leads for the floor/agentic lane.
+        this.host.probePlans.record(this.storage, freshRun.id, reconResult.probePlan)
+        this.host.seedCodeToRuntimeLeads(this.storage.run(freshRun.id), claimed, reconResult.codeToRuntimeHypotheses ?? [])
+        if (reconResult.repoStaticExtraction?.originMappings?.length) {
+          this.repoOriginMappingsByRun.set(freshRun.id, reconResult.repoStaticExtraction.originMappings)
+        }
+        this.refreshQuarantinedOriginsFromPhase0(this.storage.run(freshRun.id), {
+          approvedOrigins,
+          edgeProtectedOrigins: reconResult.edgeProtectedOrigins,
+          skippedDeadHosts: reconResult.skippedDeadHosts,
+          extraExchanges: [...phase0RootExchanges.values()].map(ex => ({
+            origin: ex.origin,
+            status: ex.status,
+            pathAndQuery: ex.pathAndQuery,
+          })),
+          assignmentId: claimed.id,
+        })
+        this.storage.updateRunDynamicStepBudget(freshRun.id, computeDynamicStepBudget(this.storage, freshRun.id))
+      } catch {
+        // Phase-0 failure must not block threat model progression
+      }
+    }
+    return { freshRun, grant, secrets, phase0RootExchanges }
+  }
+
+  /** Pre-v9 hook: Phase-0 for black-box/unseeded runs, then the fresh row so v9 bootstraps from the mapped surface. */
+  async prepareRunForV9(run: Run, task: CoordinatorTask): Promise<ReturnType<Store['run']>> {
+    if (this.needsPhase0BeforeV9(run)) await this.runPhase0IfNeeded(run, task)
+    return this.storage.run(run.id)
+  }
+
+  /**
+   * Unseeded runs (no mounted repo, no seeded endpoints, no JSON OpenAPI `paths` v9 can bootstrap
+   * from) would otherwise enter v9 with bare `GET /` stubs. Includes local-lab, so hermetic
+   * black-box labs exercise the same Phase-0 -> v9 flow as public scans.
+   */
+  needsPhase0BeforeV9(run: Run): boolean {
+    if (run.phase0CompletedAt || run.capabilityTier === 0 || this.host.projectReposMount(run.projectId).mountedRepos.length > 0) return false
+    if (this.storage.listEndpoints(run.id, { limit: 1 }).length > 0) return false
+    return !this.storage.listProjectSpecsFull(run.projectId).some(spec => {
+      try {
+        const paths = (JSON.parse(spec.content) as { paths?: unknown } | null)?.paths
+        return Boolean(paths) && typeof paths === 'object' && !Array.isArray(paths) && Object.keys(paths as object).length > 0
+      } catch { return false }
+    })
+  }
+
+  /** Claim a leased `threat_model` assignment over all approved origins and register it as active. */
+  private claimThreatModelWorker(run: Run, approvedAssets: Run['candidates'], task: CoordinatorTask, title: string, summary: string): { claimed: Assignment; job: Active } {
+    const origins = [...new Set(approvedAssets.map(a => a.origin))]
+    const worker = this.storage.makeWorker(run, 'threat_model', approvedAssets[0], title, summary, { sourceOrigins: origins })
+    const claimed = this.storage.updateWorker(worker.id, { status: 'running', lease: randomUUID(), leaseExpiresAt: Date.now() + 10 * 60_000 })!
+    const job: Active = { assignment: claimed, origins: new Set(origins), controller: task.controller }
+    this.host.active.set(claimed.id, job)
+    return { claimed, job }
+  }
+
+  private async runStandalonePhase0(run: Run, task: CoordinatorTask): Promise<void> {
+    const freshRun = this.storage.run(run.id)
+    const approvedAssets = freshRun.candidates.filter(c => freshRun.approved.includes(c.id))
+    const approvedOrigins = new Set(approvedAssets.map(a => a.origin))
+    if (freshRun.phase0CompletedAt || approvedOrigins.size === 0) return
+    const { claimed, job } = this.claimThreatModelWorker(freshRun, approvedAssets, task, 'Phase-0 Surface Discovery',
+      `Map the deterministic surface (endpoints, JS, forms, subdomains) of ${approvedAssets.length} approved hosts before planning.`)
+    try {
+      const { grant, secrets } = this.host.buildGrant(job, freshRun, approvedOrigins)
+      const { reposDir } = this.host.projectReposMount(freshRun.projectId)
+      const outcome = await this.runPhase0IfNeeded(freshRun, task, { job, claimed, approvedOrigins, approvedAssets, reposDir, grant, secrets })
+      if (this.storage.worker(claimed.id).status !== 'running') return
+      const latest = this.storage.run(freshRun.id)
+      const endpoints = this.storage.listEndpoints(freshRun.id, { limit: 250 }).length
+      this.host.completeWorker(claimed, latest, latest.phase0CompletedAt
+        ? `Phase-0 surface discovery mapped ${endpoints}${endpoints >= 250 ? '+' : ''} endpoints across ${approvedOrigins.size} approved hosts.`
+        : 'Phase-0 surface discovery did not complete; planning continues from the approved roots.', [], undefined, outcome.secrets)
+    } finally {
+      this.host.active.delete(claimed.id)
+    }
+  }
+
   async runThreatModel(run: Run, profiles: readonly ResolvedModelProfile[], task: CoordinatorTask) {
     const approvedAssets = run.candidates.filter(c => run.approved.includes(c.id))
     const approvedOrigins = new Set(approvedAssets.map(a => a.origin))
@@ -3678,16 +3860,8 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         this.storage.listChainSteps(freshRun.id, freshRun.goalRevision).length > 0,
       )
     } catch { /* guard is advisory only */ }
-    const tmWorker = this.storage.makeWorker(freshRun, 'threat_model', approvedAssets[0],
-      'Round-0 Threat Model & Surface Ranking',
-      `Rank ${approvedAssets.length} approved hosts by attack-surface richness and seed prioritized chain investigation steps.`, {
-        sourceOrigins: [...approvedOrigins],
-      })
-    const claimed = this.storage.updateWorker(tmWorker.id, {
-      status: 'running', lease: randomUUID(), leaseExpiresAt: Date.now() + 10 * 60_000,
-    })!
-    const job: Active = { assignment: claimed, origins: new Set(approvedOrigins), controller: task.controller }
-    this.host.active.set(claimed.id, job)
+    const { claimed, job } = this.claimThreatModelWorker(freshRun, approvedAssets, task, 'Round-0 Threat Model & Surface Ranking',
+      `Rank ${approvedAssets.length} approved hosts by attack-surface richness and seed prioritized chain investigation steps.`)
 
     try {
       let { grant, secrets } = this.host.buildGrant(job, freshRun, approvedOrigins)
@@ -3777,115 +3951,11 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
         // Best-effort lab boot; proceed cleanly if target is externally managed
       }
 
-      // 0b. Persist initial dynamic step budget from pre-existing endpoints + suspects
-      this.storage.updateRunDynamicStepBudget(freshRun.id, computeDynamicStepBudget(this.storage, freshRun.id))
-
-      // 0c. Zero-LLM Phase-0 deterministic surface mapper (runs before LLM Turn 1)
-      const phase0RootExchanges = new Map<string, BrokerExchangeResult>()
-      if (!freshRun.phase0CompletedAt && approvedOrigins.size > 0 && this.host.authorize(job)) {
-        // Passive CT-log + live DNS subdomain discovery for public HTTPS origins only (skipped for local-lab/localhost, shared-PaaS, SaaS, and third-party CNAME hosts).
-        if (
-          freshRun.sourceMode !== 'prepared' &&
-          freshRun.capabilityTier > 0 &&
-          this.storage.project(freshRun.projectId).environment === 'public'
-        ) {
-          try {
-            const discoverableOrigins = [...approvedOrigins].filter(origin => {
-              if (isSharedPaasOrigin(origin) || isMultiTenantSaasOrigin(origin)) return false
-              if (extractDiscoverableApex(origin) === null) return false
-              const asset = approvedAssets.find(a => a.origin === origin)
-              if (asset && (asset.thirdParty || (asset.dnsSource?.externalAliases?.length ?? 0) > 0)) return false
-              return true
-            })
-            if (discoverableOrigins.length > 0) {
-              const subResult = await discoverSubdomainsForOrigins(discoverableOrigins, {
-                signal: task.controller.signal,
-              })
-              if (subResult.queriedApexes.length > 0) {
-                const applied = applyDiscoveredSubdomainsToRun(this.storage, freshRun.id, subResult, approvedOrigins)
-                if (applied.admitted.length > 0) {
-                  for (const cand of applied.admitted) {
-                    if (isSharedPaasOrigin(cand.origin) || isMultiTenantSaasOrigin(cand.origin)) continue
-                    job.origins.add(cand.origin)
-                    if (!approvedAssets.some(a => a.origin === cand.origin)) {
-                      approvedAssets.push(cand)
-                    }
-                  }
-                  freshRun = this.storage.run(freshRun.id)
-                  const refreshed = this.host.buildGrant(job, freshRun, approvedOrigins)
-                  grant = refreshed.grant
-                  secrets = refreshed.secrets
-                }
-              }
-            }
-          } catch {
-            // Passive CT discovery must never fail or block Phase-0
-          }
-        }
-        try {
-          const phase0Browser = freshRun.capabilityTier >= 2 ? this.browser : undefined
-          if (!phase0Browser) {
-            const firstOrigin = [...approvedOrigins][0] ?? 'run'
-            this.emitPreconditionUnmet(freshRun.id, {
-              dedupeKey: `phase0:browser:${freshRun.capabilityTier}`,
-              origin: firstOrigin,
-              precondition: freshRun.capabilityTier < 2 ? 'tier' : 'browser',
-              vulnClass: 'dom-xss',
-              required: freshRun.capabilityTier < 2 ? 'tier>=2' : 'browser_available',
-              observed: freshRun.capabilityTier < 2 ? `tier=${freshRun.capabilityTier}` : 'browser=unavailable',
-              method: 'GET',
-              route: '*',
-              skippedCount: Math.max(1, approvedOrigins.size),
-              source: 'planner.phase0_browser_crawl',
-            })
-          }
-          const reconResult = await runPhase0Recon({
-            storage: this.storage,
-            runId: freshRun.id,
-            scopeRevision: freshRun.scopeRevision,
-            tier: freshRun.capabilityTier,
-            origins: [...approvedOrigins],
-            budgetRequests: freshRun.budgetRequests,
-            reposDir,
-            personas: sortPersonasLowPrivFirst([...(grant.personas?.values() ?? [])]).map(p => p.handle),
-            broker: this.broker,
-            browser: phase0Browser,
-            canaryBroker: this.canaryBroker,
-            grant,
-            signal: task.controller.signal,
-            assignmentId: claimed.id,
-            onExchange: ex => {
-              if (ex.method === 'GET' && ex.pathAndQuery === '/' && !phase0RootExchanges.has(ex.origin)) {
-                phase0RootExchanges.set(ex.origin, ex)
-              }
-              return recordBrokerExchange(this.storage, freshRun, claimed.id, ex, secrets).id
-            },
-          }) as Awaited<ReturnType<typeof runPhase0Recon>> & Phase0GraphwireExtras & {
-            edgeProtectedOrigins?: DetectQuarantinedOriginsInput['edgeProtectedOrigins']
-          }
-          // v6 graphwire: the ranked plan bounds probe breadth without trimming the store, and
-          // AST code→runtime hypotheses become prioritized leads for the floor/agentic lane.
-          this.host.probePlans.record(this.storage, freshRun.id, reconResult.probePlan)
-          this.host.seedCodeToRuntimeLeads(this.storage.run(freshRun.id), claimed, reconResult.codeToRuntimeHypotheses ?? [])
-          if (reconResult.repoStaticExtraction?.originMappings?.length) {
-            this.repoOriginMappingsByRun.set(freshRun.id, reconResult.repoStaticExtraction.originMappings)
-          }
-          this.refreshQuarantinedOriginsFromPhase0(this.storage.run(freshRun.id), {
-            approvedOrigins,
-            edgeProtectedOrigins: reconResult.edgeProtectedOrigins,
-            skippedDeadHosts: reconResult.skippedDeadHosts,
-            extraExchanges: [...phase0RootExchanges.values()].map(ex => ({
-              origin: ex.origin,
-              status: ex.status,
-              pathAndQuery: ex.pathAndQuery,
-            })),
-            assignmentId: claimed.id,
-          })
-          this.storage.updateRunDynamicStepBudget(freshRun.id, computeDynamicStepBudget(this.storage, freshRun.id))
-        } catch {
-          // Phase-0 failure must not block threat model progression
-        }
-      }
+      // 0b/0c. Phase-0 deterministic surface mapping (shared with the pre-v9 path in Execution.startThreatModel;
+      //        a no-op when that already persisted phase0CompletedAt, so a v9 -> v8 fallback never re-maps).
+      const phase0 = await this.runPhase0IfNeeded(freshRun, task, { job, claimed, approvedOrigins, approvedAssets, reposDir, grant, secrets })
+      ;({ freshRun, grant, secrets } = phase0)
+      const { phase0RootExchanges } = phase0
 
       // Phase-0 boundary: capture the deterministic surface before the LLM threat model. Resuming
       // here is valid (the threat model simply re-runs from the saved discovery state).

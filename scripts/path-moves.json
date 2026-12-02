@@ -433,7 +433,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "d7f8f48477fd370809d70aa4781191ace17ba102d13ab5e67c256c72dbf2bbd9"
+      "astFingerprint": "8e2f30f02b36e2159f5d621ffdb37c28b4ec04e74016d9db6a73c9bf9325986c"
     },
     {
       "from": "src/server/exec-recon-multiorigin.ts",
