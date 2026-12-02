@@ -18,7 +18,8 @@ import type { NamedSecret } from '../redact.ts'
 import { computeV9DeadlineMs } from './live-adapters.ts'
 import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { runOption7V9Engine } from './option7-coordinator.ts'
-import { createV9CorroboratedVerifier, type CorroboratedVerifyRequest, type HostExchangeCustodyMeta, type Option7CorroboratedResult, type Option7CorroboratedVerifier } from './corroborated-verify.ts'
+import { createV9CorroboratedVerifier, type CorroboratedVerifyRequest, type HostExchangeCustodyMeta, type Option7CorroboratedResult, type Option7CorroboratedVerifier, type V9CorroboratedVerifierHandle } from './corroborated-verify.ts'
+import type { ScaCorrelationResult } from './sca-config-correlator.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
 import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from './probing-helpers.ts'
@@ -37,7 +38,7 @@ export type {
   Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 }
 export { createV9CorroboratedVerifier }
-export type { CorroboratedVerifyRequest, HostExchangeCustodyMeta, Option7CorroboratedResult, Option7CorroboratedVerifier }
+export type { CorroboratedVerifyRequest, HostExchangeCustodyMeta, Option7CorroboratedResult, Option7CorroboratedVerifier, V9CorroboratedVerifierHandle }
 export { createV9DurableTranscriptWriter }
 export type { Option7AssistantOutput, Option7TurnEntry, Option7TurnRecord, V9DurableTranscriptWriter, V9DurableTranscriptWriterOptions } from './live-transcript-writer.ts'
 export { triageCrownJewelAssets } from './asset-triage.ts'
@@ -82,6 +83,11 @@ export interface V9Option7ExecutionSeam {
   readonly v9RaceTransport?: Option7RaceTransport | null
   readonly v9Verifier?: Option7Verifier | null
   readonly v9CorroboratedVerifier?: Option7CorroboratedVerifier | null
+  /**
+   * Late-binding sink for the white-box pipeline's (Trivy + catalog) SCA × config results. The corroborated verifier is
+   * built before the pre-pass runs, so the engine injects `runWhiteBoxPipeline` results through this hook.
+   */
+  readonly v9SetPrecomputedScaResults?: ((results: readonly ScaCorrelationResult[]) => void) | null
   readonly v9RepoDir?: string | null
   /** Optional white-box code-audit pre-pass executed before Crown-Jewel Asset triage (capped <= 120s). */
   readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
@@ -295,7 +301,7 @@ async function runNativeWhiteBoxPlan(
     .map(r => ({ origin: r.origin, pathTemplate: r.pathTemplate }))
   const budgetUsd = positiveNum(seam.budgetUsd) ?? (() => { try { return positiveNum(seam.storage.run(runId).budgetUsd) } catch { return undefined } })()
   // WB-1 static matrix + WB-2 SCA x config + WB-3 (sharded) auditor: the single white-box pre-pass.
-  const { hypotheses: planned } = await runWhiteBoxPipeline({
+  const wbResult = await runWhiteBoxPipeline({
     repoDir,
     authXRay,
     allowedOrigins,
@@ -310,6 +316,8 @@ async function runNativeWhiteBoxPlan(
       try { seam.storage.event(runId, WB_STATIC_MATRIX_EVENT, describeWhiteBoxStaticMatrix(m), { ...m }) } catch { /* telemetry is additive */ }
     },
   })
+  const planned = wbResult.hypotheses
+  injectWhiteBoxScaResults(seam, runId, wbResult)
   try {
     seam.storage.event(
       runId,
@@ -350,6 +358,25 @@ async function runNativeWhiteBoxPlan(
     } catch { /* ignore */ }
   }
   return planned
+}
+
+/**
+ * Hand the white-box pipeline's precomputed (Trivy + catalog) SCA × config results to the corroborated verifier so
+ * `verify_corroborated` resolves Trivy-only leads instead of re-scanning catalog-only (`host_sca_lead_not_found`).
+ * `scaResults` is read structurally so this compiles before the pipeline exposes it.
+ */
+export function injectWhiteBoxScaResults(seam: Pick<V9Option7ExecutionSeam, 'storage' | 'v9SetPrecomputedScaResults'>, runId: string, wbResult: unknown): number {
+  const scaResults = (wbResult as { scaResults?: readonly ScaCorrelationResult[] } | null | undefined)?.scaResults
+  if (!seam.v9SetPrecomputedScaResults || !Array.isArray(scaResults) || scaResults.length === 0) return 0
+  try {
+    seam.v9SetPrecomputedScaResults(scaResults)
+  } catch (err) {
+    try { seam.storage.event(runId, 'v9.option7.sca_inject_failed', `White-box SCA results could not be injected into verify_corroborated: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300), {}) } catch { /* ignore */ }
+    return 0
+  }
+  const leads = scaResults.reduce((n, r) => n + (Array.isArray(r?.leads) ? r.leads.length : 0), 0)
+  try { seam.storage.event(runId, 'v9.option7.sca_injected', `Injected ${scaResults.length} white-box SCA app result(s) (${leads} lead(s)) into verify_corroborated.`, { apps: scaResults.length, leads }) } catch { /* telemetry is additive */ }
+  return scaResults.length
 }
 
 /** Open the durable worker transcript when the seam names a session (never throws; failures become one run event). */
