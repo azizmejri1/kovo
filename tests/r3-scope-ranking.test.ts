@@ -8,7 +8,8 @@ import test from 'node:test'
 import { and, desc, eq, inArray, lt, sql } from 'drizzle-orm'
 import ts from 'typescript'
 import { buildBoundedRunProjection } from '../src/server/app/rpc/run-projection.ts'
-import { computeServerScopeRanking } from '../src/server/app/rpc/scope-ranking.ts'
+import { computeServerScopeRanking, personaScopeOrigins } from '../src/server/app/rpc/scope-ranking.ts'
+import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import * as tables from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import {
@@ -84,6 +85,8 @@ function loadConsentScopeHelpers() {
         includeSubdomainOrigins?: readonly string[]
         maxAutoSelect?: number
         serverRecommendedIds?: readonly string[]
+        approvedOrigins?: readonly string[]
+        personaOrigins?: readonly string[]
       },
     ) => string[]
     isSameApexOutsideAnchor: (
@@ -353,6 +356,123 @@ test('R3-H-8: consent.tsx client fallback & outside-anchor badge classification 
   const consentSrc = readFileSync(CONSENT_PATH, 'utf8')
   assert.match(consentSrc, /data-testid="scope-apex-sibling-badge"/, 'consent.tsx must render an identifiable same-apex sibling badge')
   assert.match(consentSrc, /Same apex \(different host\)/, 'consent.tsx badge tooltip must clearly warn same-apex different host')
+})
+
+test('approved Inventory hosts and bound persona starting hosts are always pre-selected (default + high-signal), never 3P persona hosts', () => {
+  const candidates = [
+    { id: 'seed', origin: 'https://app.dyad-like.example', source: 'Project seed', thirdParty: false },
+    { id: 'api', origin: 'https://api.dyad-like.example', source: 'phase0_ct_discovery', thirdParty: false, dnsSource: { zone: 'dyad-like.example' } },
+    { id: 'academy', origin: 'https://academy.dyad-like.example', source: 'phase0_ct_discovery', thirdParty: false, dnsSource: { zone: 'dyad-like.example' } },
+    { id: 'tasky', origin: 'https://tasky.dyad-like.example', source: 'phase0_ct_discovery', thirdParty: false, dnsSource: { zone: 'dyad-like.example' } },
+    { id: 'clerk', origin: 'https://clerk.dyad-like.example', source: 'phase0_ct_discovery', thirdParty: true, dnsSource: { zone: 'dyad-like.example' } },
+  ]
+  const run = { scopeRevision: 0, approved: [] as string[], candidates }
+  const personaOrigins = personaScopeOrigins(
+    [
+      {
+        id: 'p1',
+        originAllowlist: ['https://tasky.dyad-like.example', 'https://clerk.dyad-like.example'],
+        loginConfig: { loginUrl: 'https://clerk.dyad-like.example/v1/client/sign_ins', verifyOrigin: 'https://tasky.dyad-like.example' },
+      },
+      { id: 'p2-unbound', originAllowlist: ['https://api.dyad-like.example'], loginConfig: null },
+    ],
+    ['p1'],
+  )
+  assert.deepEqual(personaOrigins, ['https://clerk.dyad-like.example', 'https://tasky.dyad-like.example'])
+  // No bound personas yet (consent phase) -> every project persona is a starting-host source.
+  assert.ok(personaScopeOrigins([{ id: 'p2', originAllowlist: ['https://api.dyad-like.example'] }], []).includes('https://api.dyad-like.example'))
+
+  // Without explicit-subdomain inheritance, discovered siblings would all be unchecked; the
+  // approved Inventory host (academy) and the persona host (tasky) must still be selected.
+  const ranking = computeServerScopeRanking(
+    run,
+    { seeds: ['https://app.dyad-like.example'], defaultScope: ['https://app.dyad-like.example', 'https://academy.dyad-like.example/'], personaOrigins },
+    [],
+    RANKING_DEPS,
+  )
+  for (const ids of [ranking.recommendedScopeAssetIds, ranking.highSignalScopeAssetIds]) {
+    assert.ok(ids.includes('seed'))
+    assert.ok(ids.includes('academy'), 'approved Inventory host must be pre-selected')
+    assert.ok(ids.includes('tasky'), 'bound persona starting host must be pre-selected')
+    assert.equal(ids.includes('clerk'), false, 'third-party persona IdP host is never pre-selected')
+    assert.equal(ids.includes('api'), false, 'un-approved discovered sibling outside the seed anchor stays unchecked')
+  }
+  const byId = new Map(ranking.rankedAssets.map(a => [a.id, a]))
+  assert.equal(byId.get('academy')?.sameApexOutsideAnchor, false, 'approved host is an anchor, not an outside-anchor sibling')
+  assert.equal(byId.get('tasky')?.sameApexOutsideAnchor, false, 'persona host is an anchor, not an outside-anchor sibling')
+  assert.equal(byId.get('api')?.sameApexOutsideAnchor, true)
+
+  // A confirmed scope revision is authoritative and never re-pinned.
+  const revised = computeServerScopeRanking(
+    { scopeRevision: 1, approved: ['seed'], candidates },
+    { seeds: ['https://app.dyad-like.example'], defaultScope: ['https://academy.dyad-like.example'], personaOrigins },
+    [],
+    RANKING_DEPS,
+  )
+  assert.deepEqual(revised.recommendedScopeAssetIds, ['seed'])
+
+  // consent.tsx fallback agrees with the server on both default and high-signal selection.
+  const { defaultScopeAssetIds } = loadConsentScopeHelpers()
+  const fallbackDefault = defaultScopeAssetIds(run, ['https://app.dyad-like.example', 'https://academy.dyad-like.example'], { personaOrigins })
+  assert.deepEqual([...fallbackDefault].sort(), [...ranking.recommendedScopeAssetIds].sort())
+  const fallbackHighSignal = defaultScopeAssetIds(run, [], {
+    includeSubdomainOrigins: ['https://app.dyad-like.example'],
+    approvedOrigins: ['https://app.dyad-like.example', 'https://academy.dyad-like.example'],
+    personaOrigins,
+  })
+  for (const id of ['seed', 'academy', 'tasky']) assert.ok(fallbackHighSignal.includes(id), `fallback high-signal keeps ${id}`)
+  assert.equal(fallbackHighSignal.includes('clerk'), false)
+  assert.equal(fallbackHighSignal.includes('api'), false)
+})
+
+test('buildBoundedRunProjection pre-selects a bound persona starting host discovered as a subdomain', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'kovo-r3-persona-scope-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const db = new Store(dir, { ftsMode: 'preview' })
+  t.after(() => db.close())
+
+  const proj = db.createProject({
+    requestId: randomUUID(),
+    name: 'Persona Scope',
+    seeds: ['https://dyad-like.example'],
+    environment: 'public',
+    includeSubdomains: false,
+  })
+  createProjectPersona(db, {
+    requestId: randomUUID(),
+    projectId: proj.id,
+    handle: 'member_a',
+    roleLabel: 'Member',
+    originAllowlist: ['https://academy.dyad-like.example'],
+    authKind: 'login',
+    loginConfig: { adapter: 'json', email: 'member@dyad-like.example', loginUrl: 'https://academy.dyad-like.example/api/login' },
+    secret: 'fixture-secret-not-real',
+    canaryMarkers: [],
+  })
+  const run = db.createRun({
+    requestId: randomUUID(),
+    projectId: proj.id,
+    goal: 'Verify persona starting host pre-selection',
+    sourceMode: 'public',
+    capabilityTier: 1,
+    approvalPolicy: 'auto_review',
+    budgetUsd: 5,
+    budgetRequests: 500,
+    maxRpsPerOrigin: 5,
+    workerConcurrency: 1,
+    workerMaxTurns: 5,
+  })
+  db.suggestCandidateHost(db.run(run.id), 'https://dyad-like.example', 'Project seed', false)
+  db.suggestCandidateHost(db.run(run.id), 'https://academy.dyad-like.example', 'phase0_ct_discovery', false)
+  db.suggestCandidateHost(db.run(run.id), 'https://blog.dyad-like.example', 'phase0_ct_discovery', false)
+
+  const projected = buildBoundedRunProjection(db, run.id, PROJECTION_DEPS)
+  const idOf = (origin: string) => projected.run.candidates.find(c => c.origin === origin)!.id
+  assert.deepEqual(projected.scopePersonaOrigins, ['https://academy.dyad-like.example'])
+  for (const ids of [projected.recommendedScopeAssetIds, projected.highSignalScopeAssetIds]) {
+    assert.ok(ids.includes(idOf('https://academy.dyad-like.example')), 'persona starting host must be pre-selected')
+  }
+  assert.equal(projected.recommendedScopeAssetIds.includes(idOf('https://blog.dyad-like.example')), false)
 })
 
 test('R3-H-8 static regression lint: registrableApex MUST NOT be called in scope pre-selection logic (actions.ts / consent.tsx)', () => {

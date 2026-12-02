@@ -112,6 +112,7 @@ export const THIRD_PARTY_SAAS_CNAME_SUFFIXES: readonly string[] = [
   'linear.app',
   'workday.com',
   'servicenow.com',
+  'clerk.services',
 ]
 
 const MULTI_TENANT_SAAS_SUFFIXES: ReadonlySet<string> = new Set([
@@ -120,6 +121,7 @@ const MULTI_TENANT_SAAS_SUFFIXES: ReadonlySet<string> = new Set([
   'jira.com',
   'duosecurity.com',
   'clerk.accounts.dev',
+  'clerk.services',
   'shopify.com',
   'substack.com',
   'marketo.com',
@@ -395,11 +397,33 @@ export function isPublicDiscoverableOrigin(origin: string): boolean {
   return extractDiscoverableApex(origin) !== null
 }
 
+/**
+ * First-party PaaS hosting apexes that the provider shards into numbered sibling apexes
+ * (Vercel issues per-project CNAMEs such as `<hash>.vercel-dns-016.com`). Matched against
+ * the CNAME's registrable apex in addition to the exact `FIRST_PARTY_HOSTING_PROXY_APEXES` set.
+ */
+const NUMBERED_FIRST_PARTY_HOSTING_APEX_RE = /^vercel-dns(?:-\d+)?\.com$/i
+
+function isFirstPartyHostingApex(apex: string | null): boolean {
+  if (!apex) return false
+  return FIRST_PARTY_HOSTING_PROXY_APEXES.has(apex) || NUMBERED_FIRST_PARTY_HOSTING_APEX_RE.test(apex)
+}
+
 function isFirstPartyHostingProxy(cnameHost: string, cnameIcannApex: string | null): boolean {
-  if (cnameIcannApex && FIRST_PARTY_HOSTING_PROXY_APEXES.has(cnameIcannApex)) return true
-  const pslReg = registrableDomain(cnameHost)
-  if (pslReg && FIRST_PARTY_HOSTING_PROXY_APEXES.has(pslReg)) return true
-  return false
+  return isFirstPartyHostingApex(cnameIcannApex) || isFirstPartyHostingApex(registrableDomain(cnameHost))
+}
+
+/**
+ * Clerk Frontend API proxy convention: Clerk production instances are served from exactly
+ * `clerk.<registrable-apex>`. The record is frequently Cloudflare-proxied (flattened, so the
+ * resolver sees no CNAME), so the hostname label is the only reliable DNS-layer signal.
+ * Deliberately narrow: only the literal `clerk` label directly under the registrable apex
+ * matches — generic auth labels (`login.`, `auth.`, `accounts.`) are never inferred.
+ */
+function isClerkFrontendApiHost(host: string): boolean {
+  if (!host.startsWith('clerk.')) return false
+  const apex = registrableDomain(host)
+  return apex !== null && host === `clerk.${apex}`
 }
 
 /**
@@ -411,6 +435,9 @@ function isFirstPartyHostingProxy(cnameHost: string, cnameIcannApex: string | nu
  * `matchedVendor` and `cnameApex` set to the resolved external apex — with zero hardcoded
  * SaaS vendor blocklist required.
  */
+/** Vendor label surfaced for `clerk.<apex>` Frontend API proxies (third-party auth). */
+export const CLERK_FRONTEND_API_VENDOR = 'Clerk'
+
 export function classifyThirdPartyCname(
   cnames: readonly string[],
   targetHost?: string,
@@ -470,6 +497,16 @@ export function classifyThirdPartyCname(
       matchedVendor: effectiveApex,
       cnameApex: effectiveApex,
       cnameTarget: target,
+    }
+  }
+
+  if (normalizedTarget && isClerkFrontendApiHost(normalizedTarget)) {
+    return {
+      thirdParty: true,
+      externalCname: false,
+      matchedVendor: CLERK_FRONTEND_API_VENDOR,
+      cnameApex: firstCnameApex,
+      cnameTarget: firstCname,
     }
   }
 
