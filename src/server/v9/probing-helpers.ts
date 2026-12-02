@@ -3,7 +3,7 @@
  * prompt rendering, and `verify_chain` deduplication:
  *   1. Phase-0 `runtimeServerActions` (40/42-hex `Next-Action` IDs) joining into WB-1 routes & dossiers;
  *   2. App `basePath` preservation without stripping or double-prefixing;
- *   3. Control-less `verify_chain` `attacker_provenance` retry cap + pivot guidance;
+ *   3. Run-wide control-less `verify_chain` retry cap (shared `VerifyDedupLedger`, hop-count agnostic) + pivot guidance;
  *   4. Identical structural (route mismatch / redacted-capability) `verify_chain` rejection cap (C9-A).
  *
  * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
@@ -27,7 +27,7 @@ const REPEATED_SLASH_RE = /\/{2,}/g
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE', 'ANY'])
 const MAX_TRACKED_VERIFY_REJECT_KEYS = 512
 
-/** Maximum `verify_chain` attempts for identical control-less `(origin, method, normalizedPath)` `attacker_provenance` rejections per run. */
+/** Maximum rejected control-less `verify_chain` attempts per terminal `(origin, method, normalizedPath)` per ENTIRE run (all waves, any hop count). */
 export const MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES = 2
 
 /** Actionable worker guidance when a control-less 200 endpoint fails at `attacker_provenance`. */
@@ -250,51 +250,87 @@ const isAnonPersona = (p: string | undefined): boolean => {
   return s.length === 0 || s === 'anon' || s === 'anonymous'
 }
 
-/** True when a compiled replay draft has no authenticated attacker persona and no observed 401/403 denied control. */
+/**
+ * True when the compiled draft's terminal request is made without an authenticated attacker persona and no observed
+ * 401/403 denied control is bound. Keyed on the terminal hop only, so padding a chain with extra (1-hop vs N-hop)
+ * setup hops never re-arms a control-less retry; adding an authenticated terminal persona or a real 401/403 control does.
+ */
 export function isControlLessDraft(draft: CompiledReplayDraft): boolean {
-  const hasAuthPersona = draft.hops.some(h => !isAnonPersona(h.personaId))
+  const terminalHop = draft.hops.find(h => h.exchangeId === draft.terminal.exchangeId) ?? draft.hops[draft.hops.length - 1]
+  const hasAuthPersona = terminalHop !== undefined && !isAnonPersona(terminalHop.personaId)
   const hasDeniedControl = draft.control.source === 'observed'
     && (draft.control.observedStatus === 401 || draft.control.observedStatus === 403)
   return !hasAuthPersona && !hasDeniedControl
 }
 
 interface ControlLessRejectEntry { count: number; lastReason: string }
+interface StructuralRejectEntry { normalizedReason: string; count: number; lastReason: string }
 
-/** Per-run-context tracker for repeated control-less `attacker_provenance` `verify_chain` rejections (GC-safe WeakMap). */
-const CONTROLLESS_VERIFY_REJECTS = new WeakMap<object, Map<string, ControlLessRejectEntry>>()
+/**
+ * C10-A: run-scoped `verify_chain` dedup state. The coordinator owns exactly one ledger per run and every Wave-1 asset
+ * owner, fork, and Wave-2 continuation round shares it, so a control-less endpoint's retry budget can never reset
+ * between waves, branches, or chain-length variants.
+ */
+export interface VerifyDedupLedger {
+  readonly controlLess: Map<string, ControlLessRejectEntry>
+  readonly structural: Map<string, StructuralRejectEntry>
+}
 
-/** Check whether an identical control-less `(origin, method, normalizedPath)` `verify_chain` retry has hit its per-run cap. */
+export function createVerifyDedupLedger(): VerifyDedupLedger {
+  return { controlLess: new Map(), structural: new Map() }
+}
+
+function normalizeOriginForKey(raw: string): string {
+  const trimmed = raw.trim().toLowerCase()
+  try { return new URL(trimmed).origin } catch { return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed }
+}
+
+/** Run-wide control-less key: `(normalizedOrigin, METHOD, normalizedTerminalPath)`; hop count and hop shape are ignored. */
+export function controlLessVerifyKey(draft: CompiledReplayDraft): string {
+  return `${normalizeOriginForKey(draft.terminal.origin)}|${draft.terminal.method.trim().toUpperCase()}|${normalizePathTemplate(draft.terminal.path)}`
+}
+
+/** Generic pivot guidance once the run-wide control-less budget for one terminal route is exhausted (any rejection reason). */
+export const CONTROLLESS_VERIFY_BUDGET_HINT =
+  'Run-wide control-less verify_chain budget exhausted for this terminal route: re-submitting it (as a 1-hop or longer chain, in any wave) cannot change the verdict. Bind a real 401/403 denied control or an authenticated attacker persona on the terminal request, or pivot to another lead.'
+
+const capHintFor = (reason: string): string =>
+  reason.toLowerCase().includes('attacker_provenance') ? ATTACKER_PROVENANCE_CONTROLLESS_HINT : CONTROLLESS_VERIFY_BUDGET_HINT
+
+/** Check whether control-less `verify_chain` attempts on the same terminal `(origin, method, path)` hit the run-wide cap. */
 export function checkControlLessVerifyCap(
-  scope: object,
+  ledger: VerifyDedupLedger,
   draft: CompiledReplayDraft,
 ): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string }
   | { readonly blocked: false; readonly key: string; readonly controlLess: boolean } {
   const controlLess = isControlLessDraft(draft)
-  const key = `${draft.terminal.origin.trim().toLowerCase()}|${draft.terminal.method.trim().toUpperCase()}|${normalizePathTemplate(draft.terminal.path)}`
+  const key = controlLessVerifyKey(draft)
   if (!controlLess) return { blocked: false, key, controlLess: false }
-  const existing = CONTROLLESS_VERIFY_REJECTS.get(scope)?.get(key)
+  const existing = ledger.controlLess.get(key)
   if (existing && existing.count >= MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES) {
-    return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: ATTACKER_PROVENANCE_CONTROLLESS_HINT }
+    return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: capHintFor(existing.lastReason) }
   }
   return { blocked: false, key, controlLess: true }
 }
 
-/** Record one control-less `attacker_provenance` rejection and return the actionable pivot hint. */
-export function recordControlLessAttackerProvenanceRejection(
-  scope: object,
+/**
+ * Record one rejected control-less `verify_chain` attempt (any rejection reason counts toward the run-wide cap) and
+ * return pivot guidance: the attacker-provenance hint immediately, or the generic budget hint once the cap is reached.
+ */
+export function recordControlLessVerifyRejection(
+  ledger: VerifyDedupLedger,
   key: string,
   controlLess: boolean,
   reason: string,
 ): { readonly count: number; readonly hint?: string } {
-  if (!controlLess || !reason.toLowerCase().includes('attacker_provenance')) return { count: 0 }
-  let bucket = CONTROLLESS_VERIFY_REJECTS.get(scope)
-  if (!bucket) { bucket = new Map(); CONTROLLESS_VERIFY_REJECTS.set(scope, bucket) }
-  const prev = bucket.get(key)
+  if (!controlLess) return { count: 0 }
+  const prev = ledger.controlLess.get(key)
   const nextCount = (prev?.count ?? 0) + 1
-  if (prev || bucket.size < MAX_TRACKED_VERIFY_REJECT_KEYS) {
-    bucket.set(key, { count: nextCount, lastReason: reason })
+  if (prev || ledger.controlLess.size < MAX_TRACKED_VERIFY_REJECT_KEYS) {
+    ledger.controlLess.set(key, { count: nextCount, lastReason: reason })
   }
-  return { count: nextCount, hint: ATTACKER_PROVENANCE_CONTROLLESS_HINT }
+  const provenance = reason.toLowerCase().includes('attacker_provenance')
+  return provenance || nextCount >= MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES ? { count: nextCount, hint: capHintFor(reason) } : { count: nextCount }
 }
 
 /** C9-A: maximum identical structural (route/redaction-placeholder) `verify_chain` rejections per draft shape per run. */
@@ -329,8 +365,6 @@ export function isStructuralVerifyReject(reason: string): boolean {
   return r.includes('[redacted:cap:') || r.includes('disagrees with signed exchange')
 }
 
-interface StructuralRejectEntry { normalizedReason: string; count: number; lastReason: string }
-const STRUCTURAL_VERIFY_REJECTS = new WeakMap<object, Map<string, StructuralRejectEntry>>()
 
 /** Draft-shape key: terminal `(origin, method, normalizedPath)` plus every hop's `(method, normalizedPath)`. */
 export function structuralVerifyKey(draft: CompiledReplayDraft): string {
@@ -340,11 +374,11 @@ export function structuralVerifyKey(draft: CompiledReplayDraft): string {
 
 /** Check whether an identical draft shape already failed the same structural check the maximum number of times. */
 export function checkStructuralVerifyRejectCap(
-  scope: object,
+  ledger: VerifyDedupLedger,
   draft: CompiledReplayDraft,
 ): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string } | { readonly blocked: false; readonly key: string } {
   const key = structuralVerifyKey(draft)
-  const existing = STRUCTURAL_VERIFY_REJECTS.get(scope)?.get(key)
+  const existing = ledger.structural.get(key)
   if (existing && existing.count >= MAX_IDENTICAL_STRUCTURAL_VERIFY_REJECTS) {
     return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: STRUCTURAL_VERIFY_REJECT_HINT }
   }
@@ -352,11 +386,10 @@ export function checkStructuralVerifyRejectCap(
 }
 
 /** Record one structural rejection; identical normalized reasons accumulate, a different reason restarts the count. */
-export function recordStructuralVerifyReject(scope: object, key: string, reason: string): { readonly count: number; readonly hint?: string } {
+export function recordStructuralVerifyReject(ledger: VerifyDedupLedger, key: string, reason: string): { readonly count: number; readonly hint?: string } {
   if (!isStructuralVerifyReject(reason)) return { count: 0 }
   const normalizedReason = normalizeVerifyRejectReason(reason)
-  let bucket = STRUCTURAL_VERIFY_REJECTS.get(scope)
-  if (!bucket) { bucket = new Map(); STRUCTURAL_VERIFY_REJECTS.set(scope, bucket) }
+  const bucket = ledger.structural
   const prev = bucket.get(key)
   const count = prev && prev.normalizedReason === normalizedReason ? prev.count + 1 : 1
   if (prev || bucket.size < MAX_TRACKED_VERIFY_REJECT_KEYS) bucket.set(key, { normalizedReason, count, lastReason: reason })

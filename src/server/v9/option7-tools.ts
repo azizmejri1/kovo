@@ -17,7 +17,7 @@ import type { ContextForkManager } from './context-fork.ts'
 import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, recordControlLessAttackerProvenanceRejection, recordStructuralVerifyReject } from './probing-helpers.ts'
+import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, recordControlLessVerifyRejection, recordStructuralVerifyReject, type VerifyDedupLedger } from './probing-helpers.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHint } from './prompt-views.ts'
@@ -62,6 +62,8 @@ export interface Option7ToolContext {
   readonly notes: string[]
   readonly counts: Option7ToolCounts
   readonly allowedOrigins: readonly string[]
+  /** Run-scoped `verify_chain` dedup ledger shared by Wave 1, every fork, and all Wave-2 rounds. */
+  readonly verifyDedup: VerifyDedupLedger
   principalPolicy(): PrincipalScopePolicy | readonly string[]
   allowedPrincipalIds(): readonly string[]
   checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined
@@ -768,11 +770,11 @@ async function executeVerifyChain(
   if (matchedTerm && matchedTerm !== draft.terminal.exchangeId) ctx.markExchangeVerified(matchedTerm)
   ctx.counts.autoCompiledDrafts += 1
   const draftId = `draft_${ctx.counts.autoCompiledDrafts}`
-  const verifyCap = checkControlLessVerifyCap(ctx, draft)
+  const verifyCap = checkControlLessVerifyCap(ctx.verifyDedup, draft)
   if (verifyCap.blocked) {
     return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, attackerProvenanceRejects: verifyCap.count, reason: verifyCap.lastReason, nextActionHint: verifyCap.hint })
   }
-  const structuralCap = checkStructuralVerifyRejectCap(ctx, draft)
+  const structuralCap = checkStructuralVerifyRejectCap(ctx.verifyDedup, draft)
   if (structuralCap.blocked) {
     return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, structuralRejects: structuralCap.count, reason: structuralCap.lastReason, nextActionHint: structuralCap.hint })
   }
@@ -782,8 +784,8 @@ async function executeVerifyChain(
   const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport })
   const principalId = terminalExchange?.personaId ?? 'unknown'
   if (!verdict.verified) {
-    const rec = recordControlLessAttackerProvenanceRejection(ctx, verifyCap.key, verifyCap.controlLess, verdict.reason)
-    const srec = recordStructuralVerifyReject(ctx, structuralCap.key, verdict.reason)
+    const rec = recordControlLessVerifyRejection(ctx.verifyDedup, verifyCap.key, verifyCap.controlLess, verdict.reason)
+    const srec = recordStructuralVerifyReject(ctx.verifyDedup, structuralCap.key, verdict.reason)
     const nextActionHint = rec.hint ?? srec.hint ?? buildVerifyRecoveryHint(verdict.reason)
     return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason, ...(rec.count > 0 ? { attackerProvenanceRejects: rec.count } : {}), ...(srec.count > 0 ? { structuralRejects: srec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
   }

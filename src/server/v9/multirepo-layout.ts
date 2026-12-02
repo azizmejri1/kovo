@@ -9,7 +9,10 @@
  */
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { normalizePathTemplate } from './negative-knowledge.ts'
+import {
+  bindUnmappedServicesByName, canonicalRoutePath, FRONT_DOOR_TOKENS, hostShape, matchAppToOrigins, sharedNameTokens, splitTokens, tokenPairScore,
+  type AppOriginMatch, type AppOriginMatchInput, type HostShape, type NamedServiceOriginMapping,
+} from '../core/url/app-origin-match.ts'
 import { buildStaticRouteMatrix, type StaticRouteEntry, type StaticRouteMatrix } from './static-route-matrix.ts'
 import type { SiblingGuardAnomaly } from './sibling-guard-diff.ts'
 import { detectWorkspaceApps, type WorkspaceAppUnit } from './workspace-apps.ts'
@@ -17,6 +20,9 @@ import { detectWorkspaceApps, type WorkspaceAppUnit } from './workspace-apps.ts'
 export type { StaticRouteEntry, StaticRouteMatrix, StaticRouteKind, StaticSinkTag, StaticGuardRef, StaticAuthCall, StaticSinkHit, StaticConfigSignal } from './static-route-matrix.ts'
 export type { SiblingGuardAnomaly, SiblingGuardAnomalyType, SuggestedAuthState } from './sibling-guard-diff.ts'
 export type { WorkspaceAppUnit, WorkspaceDetection, WorkspaceFramework, WorkspaceSurfaceKind } from './workspace-apps.ts'
+// The name-token app -> origin matcher lives in `core` (shared with Phase-0 discovery); re-exported for v9 callers.
+export { bindUnmappedServicesByName, matchAppToOrigins, sharedNameTokens }
+export type { AppOriginMatch, AppOriginMatchInput, NamedServiceOriginMapping }
 
 export interface RepoRoot {
   /** Posix path of the repo root relative to the workspace root (`owner/repo` or `repo`). */
@@ -73,11 +79,6 @@ const CONFIG_FILES: readonly string[] = [
   'docker-compose.yml', 'docker-compose.yaml', 'serverless.yml', '.env.example', '.env.sample', 'site.config.ts', 'src/config.ts',
 ]
 const README_FILES: readonly string[] = ['README.md', 'readme.md', 'Readme.md', 'README']
-const IGNORED_HOST_TOKENS: ReadonlySet<string> = new Set(['www', 'com', 'net', 'org', 'io'])
-/** Generic name tokens of a public front-door app (served at the apex / `www` host rather than a named subdomain). */
-const FRONT_DOOR_TOKENS: ReadonlySet<string> = new Set(['landing', 'marketing', 'web', 'www', 'site', 'website', 'homepage', 'home', 'frontend'])
-/** Minimum per-app origin evidence (an exact / stem subdomain token, a front-door apex match, or a config / basePath hit). */
-const MIN_APP_BINDING_SCORE = 2
 
 /** Path tokens that raise white-box priority (server / API / auth surfaces). */
 const PATH_SIGNAL_TOKENS: readonly string[] = [
@@ -246,44 +247,6 @@ export function interleaveFairShare<T>(
   return out
 }
 
-function splitTokens(raw: string): string[] {
-  const out: string[] = []
-  let cur = ''
-  for (const ch of raw.toLowerCase()) {
-    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) cur += ch
-    else if (cur) { out.push(cur); cur = '' }
-  }
-  if (cur) out.push(cur)
-  return out
-}
-
-function isSubsequence(short: string, long: string): boolean {
-  let j = 0
-  for (let i = 0; i < long.length && j < short.length; i += 1) if (long[i] === short[j]) j += 1
-  return j === short.length
-}
-
-/** Score one repo token against one host token: exact (3), prefix stem (2), same-initial abbreviation (1). */
-function tokenPairScore(a: string, b: string): number {
-  if (a === b) return a.length >= 3 ? 3 : /\d/.test(a) ? 1 : 0
-  const [short, long] = a.length <= b.length ? [a, b] : [b, a]
-  if (short.length >= 4 && long.startsWith(short)) return 2
-  if (short.length >= 3 && short[0] === long[0] && long.length <= short.length * 3 && isSubsequence(short, long)) return 1
-  return 0
-}
-
-interface HostShape { readonly origin: string; readonly host: string; readonly subTokens: readonly string[]; readonly domainLabel?: string; readonly matchable: boolean }
-
-function hostShape(origin: string): HostShape | null {
-  let host: string
-  try { host = new URL(origin).hostname.toLowerCase() } catch { return null }
-  const isIp = host.split('.').every(p => p.length > 0 && [...p].every(ch => ch >= '0' && ch <= '9')) || host.includes(':')
-  const labels = host.split('.').filter(Boolean)
-  if (isIp || labels.length < 2) return { origin, host, subTokens: [], matchable: false }
-  const subTokens = labels.slice(0, -2).flatMap(splitTokens).filter(t => !IGNORED_HOST_TOKENS.has(t))
-  return { origin, host, subTokens, domainLabel: labels[labels.length - 2], matchable: true }
-}
-
 /** Case-insensitive hostname occurrence with label boundaries (so `x.example.test` never matches `ax.example.test`). */
 function mentionsHost(lowerText: string, host: string): boolean {
   const isLabelCh = (ch: string | undefined): boolean => ch !== undefined && ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch === '-')
@@ -294,15 +257,6 @@ function mentionsHost(lowerText: string, host: string): boolean {
     return true
   }
   return false
-}
-
-/** Route path with every param segment (`:id`, `{id}`, `<id>`, `[id]`, `*`) collapsed so static and live templates compare equal. */
-function canonicalRoutePath(raw: string): string {
-  return normalizePathTemplate(raw).split('/').map(seg => {
-    const s = seg.trim()
-    const isParam = s.startsWith(':') || s === '*' || (s.length > 2 && ((s[0] === '{' && s.endsWith('}')) || (s[0] === '<' && s.endsWith('>')) || (s[0] === '[' && s.endsWith(']'))))
-    return isParam ? ':p' : s.toLowerCase()
-  }).join('/')
 }
 
 function readSmallText(path: string): string | undefined {
@@ -320,76 +274,6 @@ function repoTokens(repo: RepoRoot, shared: ReadonlySet<string>): { core: string
   return { core: core.length > 0 ? core : ownerFree.length > 0 ? ownerFree : full, full }
 }
 
-/**
- * Name tokens shared by >= 2 and >= half of >= 3 peer names — org / product prefixes such as `<org>-api`, `<org>-web`
- * that say nothing about which host serves an app. Callers fall back to the full token list when stripping empties it.
- */
-export function sharedNameTokens(names: readonly string[]): Set<string> {
-  const distinct = [...new Set(names.map(n => n.toLowerCase()))]
-  if (distinct.length < 3) return new Set()
-  const counts = new Map<string, number>()
-  for (const n of distinct) for (const t of new Set(splitTokens(n))) counts.set(t, (counts.get(t) ?? 0) + 1)
-  return new Set([...counts].filter(([, c]) => c >= 2 && c * 2 >= distinct.length).map(([t]) => t))
-}
-
-export interface AppOriginMatchInput {
-  /** App / repo name (`llm-engine`, `apps/hub` -> `hub`). */
-  readonly name: string
-  readonly allowedOrigins: readonly string[]
-  /** Tokens to ignore (see {@link sharedNameTokens}). */
-  readonly sharedTokens?: ReadonlySet<string>
-  /** Hostnames declared by the app's own deploy config (`wrangler.toml` routes, `vercel.json` aliases, ...). */
-  readonly hostHints?: readonly string[]
-  /** `basePath` values from `next.config.*` / deploy config (`/hub`). */
-  readonly basePaths?: readonly string[]
-  readonly liveRoutes?: ReadonlyArray<{ readonly origin: string; readonly pathTemplate: string }>
-}
-
-export interface AppOriginMatch { readonly origins: readonly string[]; readonly score: number; readonly signals: readonly string[] }
-
-/**
- * Best in-scope origin(s) for one app from generic signals only: config-declared hostnames (10), a `basePath` served
- * by an origin's live routes (6), subdomain token overlap (exact 3 / stem 2 / abbreviation 1 per host token), a
- * front-door name (`landing`, `web`, ...) on the apex / `www` host (2), and an app token as an origin's first live path
- * segment (2). Returns `null` below {@link MIN_APP_BINDING_SCORE} or when every origin ties (no discrimination).
- */
-export function matchAppToOrigins(input: AppOriginMatchInput): AppOriginMatch | null {
-  const shapes = [...new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
-    .map(hostShape).filter((sh): sh is HostShape => sh !== null && sh.matchable)
-  if (shapes.length === 0) return null
-  const full = splitTokens(input.name), stripped = full.filter(t => !(input.sharedTokens?.has(t) ?? false))
-  const core = stripped.length > 0 ? stripped : full
-  const hostHints = new Set((input.hostHints ?? []).map(h => h.trim().toLowerCase()).filter(Boolean))
-  const basePaths = (input.basePaths ?? []).map(b => canonicalRoutePath(b)).filter(b => b.length > 1 && b.startsWith('/'))
-  const livePaths = new Map<string, string[]>()
-  for (const r of input.liveRoutes ?? []) {
-    const o = r.origin.trim().toLowerCase()
-    livePaths.set(o, [...(livePaths.get(o) ?? []), canonicalRoutePath(r.pathTemplate)])
-  }
-  const scored = shapes.map(shape => {
-    let score = 0
-    const signals: string[] = []
-    if (hostHints.has(shape.host)) { score += 10; signals.push(`config-host:${shape.host}`) }
-    const paths = livePaths.get(shape.origin) ?? []
-    const bp = basePaths.find(b => paths.some(p => p === b || p.startsWith(`${b}/`)))
-    if (bp) { score += 6; signals.push(`base-path:${bp}`) }
-    if (shape.subTokens.length > 0) {
-      let tok = 0
-      for (const st of shape.subTokens) tok += Math.max(0, ...core.map(t => tokenPairScore(t, st)))
-      if (tok > 0) { score += tok; signals.push(`subdomain:${shape.subTokens.join('-')}`) }
-    } else if (core.some(t => FRONT_DOOR_TOKENS.has(t)) || (shape.domainLabel !== undefined && core.every(t => t === shape.domainLabel))) {
-      score += 2; signals.push('apex:front-door')
-    }
-    const seg = core.find(t => t.length >= 3 && paths.some(p => p === `/${t}` || p.startsWith(`/${t}/`)))
-    if (seg) { score += 2; signals.push(`path-segment:/${seg}`) }
-    return { origin: shape.origin, score, signals }
-  }).sort((a, b) => b.score - a.score || lowerCmp(a.origin, b.origin))
-  const best = scored[0]!.score
-  if (best < MIN_APP_BINDING_SCORE) return null
-  const winners = scored.filter(x => x.score === best)
-  if (winners.length > 1 && winners.length >= shapes.length) return null
-  return { origins: winners.map(w => w.origin), score: best, signals: [...new Set(winners.flatMap(w => w.signals))].slice(0, 6) }
-}
 
 export interface WorkspaceAuditApp {
   /** Service key of the owning repo (`RepoRoot.key`, or the lowercase root dir name for a single repo). */

@@ -11,7 +11,11 @@
  * Structural, bounded scan only: `indexOf` on the marker + a small quote/bracket-aware argument
  * tokenizer (no dynamic RegExp, no AST parse of multi-MB bundles on the main thread).
  */
+import { lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import type { Store } from '../store.ts'
+import { readBoundedText } from './bounded-read.ts'
+import { matchAppToOrigins, sharedNameTokens } from '../core/url/app-origin-match.ts'
 
 const MARKER = 'createServerReference'
 const ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
@@ -114,6 +118,163 @@ function resolvePageRoute(chunkRoute: string | undefined, htmlPageRoute: string 
   if (!chunkRoute.includes('/:') || !htmlPageRoute) return chunkRoute
   const t = chunkRoute.split('/'), h = htmlPageRoute.split(/[?#]/, 1)[0]!.split('/')
   return t.length === h.length && t.every((seg, i) => seg.startsWith(':') ? Boolean(h[i]) : seg === h[i]) ? htmlPageRoute : chunkRoute
+}
+
+/** C10-A: high-value first-party App Router pages fetched per Next.js origin before the JS pass. */
+export const MAX_NEXT_PAGE_SEEDS_PER_ORIGIN = 12
+const MAX_PAGE_WALK_ENTRIES = 8_000, MAX_PAGE_WALK_DEPTH = 14, MAX_PAGE_FILE_BYTES = 96_000, MAX_REPO_PAGE_SEEDS = 400
+const PAGE_WALK_SKIP_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', '.next', 'dist', 'build', 'out', 'coverage', 'vendor', '.turbo', '.vercel', '.cache'])
+const APP_PAGE_FILE_RE = /^page\.(?:tsx|ts|jsx|js|mdx)$/
+const NEXT_CONFIG_FILES: readonly string[] = ['next.config.js', 'next.config.mjs', 'next.config.ts', 'next.config.cjs']
+const NEXT_BASE_PATH_RE = /basePath\s{0,4}:\s{0,4}['"`](\/[A-Za-z0-9._~/-]{0,96})['"`]/
+/** Generic stems of pages that commonly host state-changing Server Actions / forms (no app or customer names). */
+const HIGH_VALUE_PAGE_STEMS: ReadonlySet<string> = new Set([
+  'checkout', 'billing', 'subscription', 'subscriptions', 'plans', 'plan', 'pricing', 'upgrade', 'payment', 'payments', 'cart', 'orders',
+  'referrals', 'referral', 'invite', 'invites', 'invitations', 'settings', 'account', 'profile', 'security', 'team', 'teams', 'members',
+  'organization', 'workspace', 'admin', 'credits', 'wallet', 'keys', 'tokens', 'integrations', 'webhooks', 'onboarding', 'redeem',
+])
+
+/** One statically routable App Router page discovered in the mounted repo (`app/<route>/page.tsx`). */
+export interface AppRouterPageSeed {
+  readonly appName: string
+  readonly route: string
+  readonly score: number
+  readonly basePath?: string
+}
+
+const routeStemScore = (route: string): number =>
+  route.split('/').some(seg => seg.split('-').some(t => HIGH_VALUE_PAGE_STEMS.has(t.toLowerCase()))) ? 5 : 0
+
+/** Score a page source by structural Server Action / form signals (bounded `includes`; no parsing). */
+function pageSourceScore(src: string): number {
+  let score = 0
+  if (src.includes("'use server'") || src.includes('"use server"')) score += 8
+  if (src.includes("/actions'") || src.includes('/actions"') || src.includes("/actions.ts'") || src.includes('/actions.ts"')) score += 6
+  if (src.includes('<form')) score += 4
+  if (src.includes('action={') || src.includes('useActionState') || src.includes('useFormState')) score += 4
+  return score
+}
+
+/** Map `app/...` directory segments to a static URL route; `undefined` for dynamic, private, parallel or intercepting pages. */
+function staticAppRoute(dirSegs: readonly string[]): string | undefined {
+  const out: string[] = []
+  for (const seg of dirSegs) {
+    if (seg.startsWith('(') && seg.endsWith(')')) { if (seg.startsWith('(.')) return undefined; continue }
+    if (seg.startsWith('@') || seg.startsWith('_') || seg.startsWith('[')) return undefined
+    if (!STATIC_ROUTE_SEG_RE.test(seg)) return undefined
+    out.push(seg)
+  }
+  return `/${out.join('/')}`
+}
+
+function nextConfigBasePath(appRootAbs: string): string | undefined {
+  for (const name of NEXT_CONFIG_FILES) {
+    const src = readBoundedText(join(appRootAbs, name), MAX_PAGE_FILE_BYTES)
+    const bp = src ? NEXT_BASE_PATH_RE.exec(src)?.[1]?.replace(/\/+$/, '') : undefined
+    if (bp && bp.length > 1) return bp
+  }
+  return undefined
+}
+
+/**
+ * C10-A: bounded walk of the mounted repo(s) for static App Router pages (`[src/]app/<route>/page.{tsx,ts,jsx,js,mdx}`),
+ * scored by Server Action / form signals and high-value route stems. Dynamic segments are skipped (no concrete URL);
+ * route groups are stripped; the owning app's `next.config.*` `basePath` is attached. Never follows symlinks.
+ */
+export function discoverAppRouterPageSeeds(repoDir: string | undefined): AppRouterPageSeed[] {
+  if (!repoDir) return []
+  let root: string
+  try { root = realpathSync(repoDir) } catch { return [] }
+  const seeds: AppRouterPageSeed[] = [], basePaths = new Map<string, string | undefined>()
+  const stack: Array<{ abs: string; segs: string[] }> = [{ abs: root, segs: [] }]
+  let entries = 0
+  while (stack.length > 0 && entries < MAX_PAGE_WALK_ENTRIES && seeds.length < MAX_REPO_PAGE_SEEDS) {
+    const dir = stack.pop()!
+    let names: string[]
+    try { names = readdirSync(dir.abs).sort() } catch { continue }
+    for (const name of names) {
+      if ((entries += 1) > MAX_PAGE_WALK_ENTRIES) break
+      const abs = join(dir.abs, name)
+      const st = lstatSync(abs, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink()) continue
+      if (st.isDirectory()) {
+        if (!PAGE_WALK_SKIP_DIRS.has(name) && dir.segs.length < MAX_PAGE_WALK_DEPTH) stack.push({ abs, segs: [...dir.segs, name] })
+        continue
+      }
+      const appIdx = dir.segs.lastIndexOf('app')
+      if (!APP_PAGE_FILE_RE.test(name) || appIdx < 0) continue
+      const route = staticAppRoute(dir.segs.slice(appIdx + 1))
+      if (!route || route === '/') continue
+      const ownerSegs = dir.segs.slice(0, appIdx), rootSegs = ownerSegs[ownerSegs.length - 1] === 'src' ? ownerSegs.slice(0, -1) : ownerSegs
+      const appRootRel = rootSegs.join('/')
+      if (!basePaths.has(appRootRel)) basePaths.set(appRootRel, nextConfigBasePath(join(root, ...rootSegs)))
+      const bp = basePaths.get(appRootRel)
+      const score = 1 + routeStemScore(route) + pageSourceScore(readBoundedText(abs, MAX_PAGE_FILE_BYTES) ?? '')
+      seeds.push({ appName: rootSegs[rootSegs.length - 1] ?? basename(root), route, score, ...(bp ? { basePath: bp } : {}) })
+    }
+  }
+  return seeds
+}
+
+const withPrefix = (prefix: string | undefined, route: string): string =>
+  !prefix || route === prefix || route.startsWith(`${prefix}/`) ? route : `${prefix}${route === '/' ? '' : route}`
+
+/** Live basePath from the root page's Next.js script URLs (`/<base>/_next/static/...`), when present. */
+function liveNextPrefix(origin: string, scripts: readonly string[]): string | undefined {
+  for (const raw of scripts) {
+    let path = raw
+    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+      try { const u = new URL(raw); if (u.origin.toLowerCase() !== origin.toLowerCase()) continue; path = u.pathname } catch { continue }
+    }
+    const at = path.indexOf('/_next/')
+    if (at < 0) continue
+    const prefix = path.slice(0, at).replace(/\/+$/, '')
+    return prefix.startsWith('/') && !prefix.startsWith('//') && prefix.length > 1 ? prefix : undefined
+  }
+  return undefined
+}
+
+const isNextScript = (s: string): boolean => s.includes('/_next/')
+
+/**
+ * C10-A: choose up to {@link MAX_NEXT_PAGE_SEEDS_PER_ORIGIN} first-party page routes to fetch on a Next.js origin before the
+ * JS pass, so each page's App Router client chunk (and its route-specific Server Actions) is queued with its exact
+ * `pageRoute`. Candidates: repo App Router pages bound to this origin through the shared name-token matcher (an app that
+ * binds elsewhere is skipped; an unbindable app stays eligible at lower priority) plus same-origin HTML `<a href>` links.
+ * Returns `[]` for non-Next.js origins.
+ */
+export function selectNextPageSeeds(input: {
+  readonly origin: string; readonly origins: readonly string[]; readonly scripts: readonly string[]; readonly links: readonly string[]
+  readonly repoSeeds?: readonly AppRouterPageSeed[]; readonly max?: number
+}): string[] {
+  if (!input.scripts.some(isNextScript)) return []
+  const origin = input.origin.trim().toLowerCase(), livePrefix = liveNextPrefix(origin, input.scripts)
+  const scored = new Map<string, number>()
+  const add = (route: string, score: number): void => {
+    const clean = route.split(/[?#]/, 1)[0]!.replace(/\/+$/, '')
+    if (!clean.startsWith('/') || clean.startsWith('//') || clean === livePrefix || clean.includes('/_next/') || clean.includes('.')) return
+    scored.set(clean, Math.max(scored.get(clean) ?? -Infinity, score))
+  }
+  const repoSeeds = input.repoSeeds ?? []
+  const appNames = [...new Set(repoSeeds.map(s => s.appName))]
+  const sharedTokens = sharedNameTokens(appNames)
+  const appBinding = new Map(appNames.map(name => {
+    const m = appNames.length > 1 && input.origins.length > 1 ? matchAppToOrigins({ name, allowedOrigins: input.origins, sharedTokens }) : null
+    return [name, m ? (m.origins.includes(origin) ? 2 : -1) : 0] as const
+  }))
+  for (const seed of repoSeeds) {
+    const bind = appBinding.get(seed.appName) ?? 0
+    if (bind < 0) continue
+    add(withPrefix(seed.basePath ?? livePrefix, seed.route), seed.score + bind)
+  }
+  for (const raw of input.links) {
+    let path = raw
+    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+      try { const u = new URL(raw); if (u.origin.toLowerCase() !== origin) continue; path = u.pathname } catch { continue }
+    }
+    add(path, 1 + routeStemScore(path))
+  }
+  return [...scored].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map(([route]) => route).slice(0, Math.max(0, input.max ?? MAX_NEXT_PAGE_SEEDS_PER_ORIGIN))
 }
 
 export interface NextServerActionHint extends NextServerActionRef {
@@ -235,12 +396,40 @@ export class NextServerActionLedger {
 
   hints(): NextServerActionHint[] { return [...this.byOrigin.values()].flatMap(bucket => [...bucket.values()]) }
 
+  /** Per-run memo of the repo App Router page walk (one bounded walk per `reposDir`, shared by every origin). */
+  private readonly repoPageSeeds = new Map<string, AppRouterPageSeed[]>()
+  private pageSeedsVisited = 0
+
+  /**
+   * C10-A: on a Next.js origin, visit the selected high-value page routes (see {@link selectNextPageSeeds}) through the
+   * caller's budgeted fetch so their page chunks enter the JS queue with the exact `pageRoute` before the JS pass runs.
+   * Sequential and stop-aware; returns the number of pages visited.
+   */
+  async visitPageSeeds(input: {
+    readonly origin: string; readonly origins: readonly string[]; readonly reposDir?: string
+    readonly scripts: readonly string[]; readonly links: readonly string[]
+    readonly visit: (route: string) => Promise<void>; readonly shouldStop: () => boolean
+  }): Promise<number> {
+    if (!input.scripts.some(isNextScript)) return 0
+    const key = input.reposDir ?? ''
+    if (!this.repoPageSeeds.has(key)) this.repoPageSeeds.set(key, discoverAppRouterPageSeeds(input.reposDir))
+    let visited = 0
+    for (const route of selectNextPageSeeds({ ...input, repoSeeds: this.repoPageSeeds.get(key)! })) {
+      if (input.shouldStop()) break
+      await input.visit(route)
+      visited += 1
+    }
+    this.pageSeedsVisited += visited
+    return visited
+  }
+
   /** Persist one structured fact per origin (worker briefs / planner snapshot); no-op without a run + assignment row. */
   flush(storage: Pick<Store, 'run' | 'worker' | 'addFact' | 'event'>, runId: string, assignmentId: string | undefined): number {
     const all = this.hints()
     if (all.length === 0) return 0
     storage.event(runId, 'phase0.next_server_actions', `Phase-0 extracted ${all.length} Next.js Server Action reference(s) from client chunks.`, {
       actions: all.length, named: all.filter(h => h.exportName).length, withPageRoute: all.filter(h => h.pageRoute).length, dropped: this.dropped,
+      pageSeedsVisited: this.pageSeedsVisited, distinctPageRoutes: new Set(all.map(h => h.pageRoute).filter(Boolean)).size,
     })
     const runRow = storage.run(runId)
     const assignmentRow = assignmentId ? storage.worker(assignmentId) : undefined

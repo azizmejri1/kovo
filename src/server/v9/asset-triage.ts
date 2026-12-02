@@ -13,6 +13,7 @@
 import type { AuthGuardAsymmetryFinding, AuthXRayReport } from './auth-xray.ts'
 import type { BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute } from './capability-matrix-prober.ts'
+import { DEDICATED_ORIGIN_BUDGET_SHARE, isHttpOrigin, originSlug, splitHighSignalOrigins } from './asset-origin-split.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
@@ -54,7 +55,11 @@ export interface CodeAuditHypothesis {
   readonly priority?: number
   readonly summary: string
   readonly detail?: string
+  /** Deterministic white-box lead strength (set only by WB promotion, never parsed from model output). */
+  readonly leadSignal?: HighSignalLeadKind
 }
+
+export type HighSignalLeadKind = 'confirmed_config_match' | 'high_sibling_diff'
 
 export interface CrownJewelAsset {
   readonly assetId: string
@@ -233,11 +238,6 @@ function categoryForStems(stems: readonly string[]): { category: string; matched
   if (best !== null) return { category: best.category, matched: true }
   const fallback = stems.find(stem => stem.length > 2)
   return { category: fallback !== undefined ? `domain_${fallback}` : 'domain_misc', matched: false }
-}
-
-function isHttpOrigin(origin: string): boolean {
-  const lower = origin.trim().toLowerCase()
-  return lower.startsWith('http://') || lower.startsWith('https://')
 }
 
 function routeKeyOf(origin: string, method: string, pathTemplate: string): string {
@@ -582,15 +582,6 @@ function deriveInvariants(
 
 const MISC_CATEGORY = 'domain_misc'
 
-function originSlug(origin: string): string {
-  let host = origin
-  try {
-    const url = new URL(origin)
-    host = url.port ? `${url.hostname}_${url.port}` : url.hostname
-  } catch { /* non-URL origin: slug the raw string */ }
-  return host.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'origin'
-}
-
 /**
  * Stemless / unmatched routes (e.g. bare `GET /`) all land in `domain_misc`. When they span more
  * than one distinct HTTP origin, give each origin its own `domain_misc_<hostSlug>` category
@@ -671,11 +662,18 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
       unmappedHypotheses.push(hyp)
     }
   }
+  const maxAssets = typeof input.maxAssets === 'number' && Number.isFinite(input.maxAssets)
+    ? Math.max(1, Math.floor(input.maxAssets))
+    : DEFAULT_MAX_ASSETS
+  const dedicatedOrigins = splitHighSignalOrigins(routesByCategory, hypothesesByCategory, Math.floor(maxAssets * DEDICATED_ORIGIN_BUDGET_SHARE))
 
   const assets: CrownJewelAsset[] = []
   const telemetryAssetIds = new Set<string>()
   for (const [category, rawCategoryRoutes] of [...routesByCategory.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const assetId = `asset_${category}`
+    const dedicatedOrigin = dedicatedOrigins.get(category)?.origin
+    // Dedicated origin cards keep their parent category's semantics (invariants, high-value class, secret-flow tokens).
+    const semanticCategory = dedicatedOrigins.get(category)?.parent ?? category
     const categoryRoutes = [...rawCategoryRoutes].sort((a, b) => routePriorityRank(a) - routePriorityRank(b) || (a.routeKey < b.routeKey ? -1 : a.routeKey > b.routeKey ? 1 : 0))
     const matchedHypotheses = [...(hypothesesByCategory.get(category) ?? [])].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (a.id < b.id ? -1 : 1))
     const asymmetryCount = asymmetries.filter(finding => {
@@ -699,28 +697,28 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     }).length
     const crossFlows: CrossServiceSecretFlow[] = []
     for (const edge of secretEdges) {
-      const tokenSet = new Set(CATEGORY_TOKENS.find(([name]) => name === category)?.[1] ?? [])
+      const tokenSet = new Set(CATEGORY_TOKENS.find(([name]) => name === semanticCategory)?.[1] ?? [])
       const stems = stemTokens(`/${edge.identifier.replaceAll('-', '/')}`)
       if (stems.some(stem => tokenSet.has(stem))) {
         crossFlows.push({ identifier: edge.identifier, kind: edge.kind, services: [...edge.services] })
       }
     }
-    const origins = [...new Set(categoryRoutes.map(route => route.origin))].sort()
+    const origins = [...new Set([...categoryRoutes.map(route => route.origin), ...(dedicatedOrigin ? [dedicatedOrigin] : [])])].sort()
     const mutationCount = categoryRoutes.filter(route => route.isMutation).length
     const authInfraCount = categoryRoutes.filter(route => route.isAuthInfra && !isTelemetryOnlyRoute(route)).length
     const explicitMutationCount = categoryRoutes.filter(route => MUTATING_METHODS.has(route.method)).length
     const hasHypotheses = matchedHypotheses.length > 0
     const isTelemetryOnly = !hasHypotheses && crossFlows.length === 0 && (
-      (isTelemetryCategory(category) && explicitMutationCount === 0)
+      (isTelemetryCategory(semanticCategory) && explicitMutationCount === 0)
       || (asymmetryCount === 0 && mutationCount === 0 && categoryRoutes.length > 0 && categoryRoutes.every(isTelemetryOnlyRoute))
     )
     if (isTelemetryOnly) telemetryAssetIds.add(assetId)
     const hasWriteOrCrossEdge = mutationCount > 0 || explicitMutationCount > 0 || crossFlows.length > 0
-    const isConsolidatedMetadataCluster = category === CONSOLIDATED_METADATA_CATEGORY && !hasHypotheses && !hasWriteOrCrossEdge
+    const isConsolidatedMetadataCluster = semanticCategory === CONSOLIDATED_METADATA_CATEGORY && !hasHypotheses && !hasWriteOrCrossEdge
     const isReadOnlyMetadataCluster = !hasHypotheses && !hasWriteOrCrossEdge && (
       isConsolidatedMetadataCluster || (categoryRoutes.length > 0 && categoryRoutes.every(isReadOnlyPublicMetadataRoute))
     )
-    const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(category) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
+    const hasHighValueSurface = HIGH_VALUE_CATEGORIES.has(semanticCategory) || mutationCount > 0 || authInfraCount > 0 || crossFlows.length > 0
     const maxHypPriority = matchedHypotheses.reduce((acc, h) => Math.max(acc, typeof h.priority === 'number' && Number.isFinite(h.priority) ? Math.min(100, Math.max(0, h.priority)) : 80), 0)
     const hypothesisBoost = hasHypotheses ? 10_000 + matchedHypotheses.length * 250 + maxHypPriority * 10 : 0
     const score = isTelemetryOnly
@@ -739,11 +737,13 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     assets.push({
       assetId,
       category,
-      title: `${category} crown-jewel asset across ${origins.length} origin${origins.length === 1 ? '' : 's'}`,
+      title: dedicatedOrigin
+        ? `${category} crown-jewel asset dedicated to high-signal origin ${dedicatedOrigin}`
+        : `${category} crown-jewel asset across ${origins.length} origin${origins.length === 1 ? '' : 's'}`,
       origins,
       routes: categoryRoutes,
       principals: [...input.principals],
-      invariants: deriveInvariants(assetId, category, categoryRoutes, input.principals, crossFlows, asymmetryCount),
+      invariants: deriveInvariants(assetId, semanticCategory, categoryRoutes, input.principals, crossFlows, asymmetryCount),
       crossServiceSecretFlows: crossFlows,
       ...(hasHypotheses ? { codeAuditHypotheses: matchedHypotheses } : {}),
       asymmetryCount,
@@ -751,9 +751,6 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
     })
   }
 
-  const maxAssets = typeof input.maxAssets === 'number' && Number.isFinite(input.maxAssets)
-    ? Math.max(1, Math.floor(input.maxAssets))
-    : DEFAULT_MAX_ASSETS
   const sorted = assets.sort((a, b) => b.score - a.score || (a.assetId < b.assetId ? -1 : 1))
   const nonTelemetry = sorted.filter(asset => !telemetryAssetIds.has(asset.assetId))
   const pool = nonTelemetry.length > 0 ? nonTelemetry : sorted.slice(0, 1)

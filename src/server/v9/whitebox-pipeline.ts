@@ -13,7 +13,7 @@
  * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
  */
 import { runBoundedParallel } from '../run-safety-budgets.ts'
-import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
+import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, matchAppToOrigins, sharedNameTokens, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
   applyBasePath, applyBasePathToRouteToken, buildServerActionVerificationHint, enrichHypothesesWithServerActions,
@@ -24,7 +24,7 @@ import { defaultTrivyRunner, serializeTrivyRunner, type TrivyRunner, type TrivyR
 import type { SiblingGuardAnomaly, SuggestedAuthState } from './sibling-guard-diff.ts'
 import type { StaticRouteEntry } from './static-route-types.ts'
 import {
-  discoverAppAuditUnits, hasWorkspaceMonorepoApps, promoteDeterministicHypotheses,
+  discoverAppAuditUnits, hasWorkspaceMonorepoApps, parseRouteToken, promoteDeterministicHypotheses,
   type AppAuditUnit, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
 } from './whitebox-app-auditor.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
@@ -270,6 +270,57 @@ function shouldShard(repoDir: string, layout: RepoLayout, matrix: WorkspaceAudit
 const hypKey = (h: CodeGuidedHypothesis): string =>
   `${(h.origin ?? '').toLowerCase()} ${(h.method ?? '').toUpperCase()} ${h.pathTemplate ? normalizePathTemplate(h.pathTemplate) : (h.file ?? h.id)}`
 
+const lowerOrigins = (xs: readonly string[]): string[] => uniq(xs.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))
+
+/**
+ * C10-A: every hypothesis (LLM, `sibling_diff`, `sca_config`) leaves the pipeline with an explicit in-scope `origin` before
+ * asset triage / prompt views see it. Trusted as-is: an origin named by the hypothesis route token, or any in-scope origin of a
+ * hypothesis whose app unit has a discriminating binding (cross-origin hops stay intact). Otherwise (missing, out of scope,
+ * or the undiscriminated `origins[0]` fallback of an app bound to every origin) the origin is
+ * re-derived from the unit's binding, then the shared {@link matchAppToOrigins} name-token matcher, then a single-origin
+ * scope. Nothing is guessed when no signal discriminates: the hypothesis keeps its prior in-scope origin or stays unbound.
+ */
+export function bindHypothesisOrigins(
+  hypotheses: readonly CodeGuidedHypothesis[], units: readonly AppAuditUnit[], allowedOrigins: readonly string[],
+  liveRoutes?: ReadonlyArray<{ readonly origin: string; readonly pathTemplate: string }>,
+): CodeGuidedHypothesis[] {
+  const allowed = lowerOrigins(allowedOrigins)
+  if (allowed.length === 0) return [...hypotheses]
+  const unitName = (u: AppAuditUnit): string => u.name ?? (u.appId.split('/').pop() || u.appId)
+  const sharedTokens = sharedNameTokens(units.map(unitName))
+  const nameMemo = new Map<string, string | undefined>()
+  const byName = (u: AppAuditUnit): string | undefined => {
+    if (!nameMemo.has(u.appId)) {
+      const m = matchAppToOrigins({
+        name: unitName(u), allowedOrigins: allowed, sharedTokens, ...(u.hostHints ? { hostHints: u.hostHints } : {}),
+        ...(u.basePaths ? { basePaths: u.basePaths } : {}), ...(liveRoutes ? { liveRoutes } : {}),
+      })
+      nameMemo.set(u.appId, m && m.origins.length === 1 && allowed.includes(m.origins[0]!) ? m.origins[0] : undefined)
+    }
+    return nameMemo.get(u.appId)
+  }
+  const unitFor = (h: CodeGuidedHypothesis): AppAuditUnit | undefined => {
+    const id = h.appId?.trim().toLowerCase()
+    const direct = id ? units.find(u => u.appId.toLowerCase() === id) : undefined
+    if (direct || !h.file) return direct
+    return [...units].filter(u => u.relRoot && (h.file === u.relRoot || h.file!.startsWith(`${u.relRoot}/`))).sort((a, b) => b.relRoot.length - a.relRoot.length)[0]
+  }
+  return hypotheses.map(h => {
+    const current = h.origin?.trim().toLowerCase()
+    const named = h.routeOrAction ? parseRouteToken(h.routeOrAction).origin : undefined
+    const unit = unitFor(h)
+    const unitOrigins = lowerOrigins(unit?.origins ?? []).filter(o => allowed.includes(o))
+    const discriminating = unitOrigins.length > 0 && unitOrigins.length < allowed.length
+    if (current && allowed.includes(current) && (current === named || allowed.length === 1 || discriminating)) return h
+    const bound = (named && allowed.includes(named) ? named : undefined)
+      ?? (discriminating ? unitOrigins[0] : undefined)
+      ?? (unit ? byName(unit) : undefined)
+      ?? (current && allowed.includes(current) ? current : undefined)
+      ?? (allowed.length === 1 ? allowed[0] : undefined)
+    return bound && bound !== h.origin ? { ...h, origin: bound } : h
+  })
+}
+
 /**
  * Run WB-1 -> WB-2 -> WB-3 end to end. Never throws on static-analysis faults: a failed matrix / SCA phase
  * degrades to the plain planner and is surfaced through `matrixStats.error` (no silent fallback).
@@ -324,11 +375,11 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   })
 
   let hypotheses: CodeGuidedHypothesis[] = [...planned.hypotheses], deterministicAppended = 0
+  const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
+  const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
   if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0)) {
     // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
     const seen = new Set(hypotheses.map(hypKey))
-    const bindings = correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
-    const units = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: rawUnits, layout, bindings, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) })
     // Highest-priority leads (critical SCA, high-severity sibling diffs) survive the append cap first.
     const promoted = promoteDeterministicHypotheses({ units, guardAnomalies, scaLeads: sca.leads, allowedOrigins: input.allowedOrigins })
       .map((h, i) => ({ h, i })).sort((a, b) => (b.h.priority ?? 0) - (a.h.priority ?? 0) || a.i - b.i).map(x => x.h)
@@ -346,7 +397,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
       return { ...h, basePath: bp, ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}) }
     })
   }
-  hypotheses = enrichHypothesesWithServerActions(hypotheses, input.runtimeServerActions)
+  hypotheses = enrichHypothesesWithServerActions(bindHypothesisOrigins(hypotheses, units, input.allowedOrigins, input.liveRoutes), input.runtimeServerActions)
 
   const countKind = (k: WorkspaceAppUnit['surfaceKind']): number => apps.filter(a => a.unit.surfaceKind === k).length
   const matrixStats: WhiteBoxStaticMatrixStats = {

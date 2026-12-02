@@ -9,8 +9,9 @@
  * under URL/ORIGIN/HOST/DOMAIN keys are kept, and only the origin portion (no userinfo/path/query) survives.
  * Zero hardcoded app or domain names; no network; no code execution.
  */
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { readBoundedText } from '../discovery/bounded-read.ts'
 import ts from 'typescript'
 
 export type WorkspaceSurfaceKind = 'web_api' | 'web_fullstack' | 'worker_service' | 'desktop_or_cli' | 'library'
@@ -112,13 +113,7 @@ const GO_HTTP_SERVE_CALLS: readonly string[] = ['ListenAndServe', 'HandleFunc(',
 const posixJoin = (a: string, b: string): string => (a ? (b ? `${a}/${b}` : a) : b)
 const lowerCmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 
-function readText(path: string, maxBytes = MAX_CONFIG_BYTES): string | undefined {
-  try {
-    const st = lstatSync(path, { throwIfNoEntry: false })
-    if (!st || !st.isFile() || st.size === 0 || st.size > maxBytes) return undefined
-    return readFileSync(path, 'utf8')
-  } catch { return undefined }
-}
+const readText = (path: string, maxBytes = MAX_CONFIG_BYTES): string | undefined => readBoundedText(path, maxBytes)
 
 function readJson(path: string): Record<string, unknown> | undefined {
   const text = readText(path)

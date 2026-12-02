@@ -20,6 +20,7 @@ import type {
   CodeDataflowSlice,
   CodeToRuntimeHypothesis,
   CommitDiffSignal,
+  MonorepoOriginInput,
   MonorepoService,
   ProgramGraph,
   ProgramRoute,
@@ -69,6 +70,7 @@ import {
 } from '../../resource-harvest.ts'
 import type { EndpointRow, Store } from '../../store.ts'
 import { enqueuePrioritizedJsChunk, NextServerActionLedger, type NextServerActionHint } from '../nextjs-server-actions.ts'
+import { bindUnmappedServicesByName } from '../../core/url/app-origin-match.ts'
 import { parseGraphqlIntrospection, parseGraphqlSdl, probeSurface, runSafeTemplates, surfaceProbeTimeoutMs } from '../../surface-engine.ts'
 
 export interface Phase0ReconParams {
@@ -1291,6 +1293,14 @@ function collectGraphExtractionInputs(input: {
   return { inputs }
 }
 
+function monorepoOriginInput(services: MonorepoService[], origins: readonly string[], inputs: RepoGraphInputs): MonorepoOriginInput {
+  return {
+    services, origins, dockerfiles: inputs.dockerfiles, manifests: inputs.manifests,
+    ...(inputs.compose ? { compose: inputs.compose } : {}), ...(inputs.composeFiles.length ? { composeFiles: inputs.composeFiles } : {}),
+    ...(inputs.ingress ? { ingress: inputs.ingress } : {}), ...(inputs.ingressFiles.length ? { ingressFiles: inputs.ingressFiles } : {}),
+  }
+}
+
 function finalizeRepoProgramGraphExtraction(
   inputs: RepoGraphInputs,
   graph: ProgramGraph,
@@ -1299,19 +1309,9 @@ function finalizeRepoProgramGraphExtraction(
   precomputedOriginMappings?: ServiceOriginMapping[],
 ): RepoProgramGraphExtraction {
   const services = discoverGraphServices(inputs)
-  const originMappings = precomputedOriginMappings
-    ?? (services.length
-      ? mapServicesToOrigins({
-          services,
-          origins,
-          ...(inputs.compose ? { compose: inputs.compose } : {}),
-          ...(inputs.composeFiles.length ? { composeFiles: inputs.composeFiles } : {}),
-          ...(inputs.ingress ? { ingress: inputs.ingress } : {}),
-          ...(inputs.ingressFiles.length ? { ingressFiles: inputs.ingressFiles } : {}),
-          dockerfiles: inputs.dockerfiles,
-          manifests: inputs.manifests,
-        })
-      : [])
+  // C10-A: services with no compose/ingress/port evidence get a second chance via the shared name-token origin matcher.
+  const originMappings = bindUnmappedServicesByName(precomputedOriginMappings
+    ?? (services.length ? mapServicesToOrigins(monorepoOriginInput(services, origins, inputs)) : []), origins)
   const filesByPath = new Map(inputs.sourceFiles.map(file => [file.path, file.content]))
   const globalGuards = graph.globalMiddleware.filter(name => ADMIN_CHAIN_RE.test(name) || TENANT_CHAIN_RE.test(name) || /\b(?:auth|session|jwt|guard|login|authorize)/i.test(name))
   const routeOrigins: Record<string, RouteOriginResolution> = {}
@@ -1607,19 +1607,7 @@ export async function extractRepoProgramGraphInWorker(input: {
   }
   const services = discoverGraphServices(prepared.inputs)
   const originMappings = services.length
-    ? await mapServicesToOriginsInWorker(
-        {
-          services,
-          origins: input.origins,
-          ...(prepared.inputs.compose ? { compose: prepared.inputs.compose } : {}),
-          ...(prepared.inputs.composeFiles.length ? { composeFiles: prepared.inputs.composeFiles } : {}),
-          ...(prepared.inputs.ingress ? { ingress: prepared.inputs.ingress } : {}),
-          ...(prepared.inputs.ingressFiles.length ? { ingressFiles: prepared.inputs.ingressFiles } : {}),
-          dockerfiles: prepared.inputs.dockerfiles,
-          manifests: prepared.inputs.manifests,
-        },
-        { timeoutMs: MULTI_REPO_GRAPH_WORKER_TIMEOUT_MS, signal: input.signal },
-      )
+    ? await mapServicesToOriginsInWorker(monorepoOriginInput(services, input.origins, prepared.inputs), { timeoutMs: MULTI_REPO_GRAPH_WORKER_TIMEOUT_MS, signal: input.signal })
     : []
   return finalizeRepoProgramGraphExtraction(prepared.inputs, graph, input.origins, input.recentDiffSignals, originMappings)
 }
@@ -5432,6 +5420,9 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
           paramsDiscovered += 1
         }
       }
+      // C10-A: visit high-value App Router pages (repo `app/<route>/page.tsx` + root links) so their page chunks queue with the exact pageRoute.
+      await nextActionLedger.visitPageSeeds({ origin, origins: normalizedOrigins, reposDir: params.reposDir, scripts: html.scripts, links: html.links, shouldStop: () => originHalted || signal.aborted || originUsed + jsReserve >= perOriginCap,
+        visit: async p => { const ex = await safeGet(p); if (!ex || ex.status >= 400 || softNotFoundResponse(ex)) return; recordEndpoint('GET', p, 'surface_probe'); for (const sc of (await safeExtractHtmlInWorker(ex.body, origin, signal)).scripts) { queueJsChunk(sc, p); jsPageByScript.set(sc, p) } } })
     }
 
     // 2a-root. Fetch or recover site root `GET /` first so dead/525 hosts are detected alongside

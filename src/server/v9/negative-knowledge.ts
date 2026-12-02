@@ -10,6 +10,7 @@
  * only (WS-20) and dynamic ID path segments (UUID / pure-numeric / long-hex token) collapse to
  * `:id` so route SHAPES — never concrete instance values — key the cache.
  */
+import { normalizePathTemplate } from '../core/url/path-shape.ts'
 
 export interface NegativeCacheKeyInput {
   readonly origin: string
@@ -66,36 +67,11 @@ export interface NegativeKnowledgeCacheOptions {
   readonly maxEntries?: number
 }
 
-/** Canonical `:id` shape markers: UUIDs, pure-numeric IDs, and long hex/token-like IDs (>= 16 hex chars). */
-const UUID_SEGMENT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const NUMERIC_SEGMENT_RE = /^[0-9]+$/
-const LONG_HEX_SEGMENT_RE = /^[0-9a-f]{16,}$/i
-const REPEATED_SLASH_RE = /\/{2,}/g
 /** Field separator for composite cache keys; never appears in normalized route components. */
 const KEY_FIELD_SEPARATOR = '\u241f'
 const DEFAULT_MAX_ENTRIES = 4096
 
-function isDynamicIdSegment(segment: string): boolean {
-  return (
-    UUID_SEGMENT_RE.test(segment)
-    || NUMERIC_SEGMENT_RE.test(segment)
-    || LONG_HEX_SEGMENT_RE.test(segment)
-  )
-}
-
-/**
- * Normalize a raw request path into a route shape: strip query string & fragment, collapse
- * repeated slashes, drop the trailing slash (root `'/'` stays), and fold dynamic ID segments
- * (UUID / pure-numeric / long-hex token) into the canonical `':id'` marker.
- */
-export function normalizePathTemplate(rawPath: string): string {
-  const withoutQuery = rawPath.split('?')[0]!.split('#')[0]!
-  const collapsed = withoutQuery.replace(REPEATED_SLASH_RE, '/')
-  const segments = collapsed.split('/').filter(Boolean)
-  if (segments.length === 0) return '/'
-  const shaped = segments.map(segment => (isDynamicIdSegment(segment) ? ':id' : segment))
-  return `/${shaped.join('/')}`
-}
+export { normalizePathTemplate }
 
 function normalizeOriginKey(origin: string): string {
   const trimmed = origin.trim().toLowerCase()

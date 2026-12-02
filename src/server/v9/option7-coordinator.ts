@@ -16,7 +16,7 @@ import { ContextForkManager, hashContextPrefix, type ContextMessage } from './co
 import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
-import type { RuntimeServerAction } from './probing-helpers.ts'
+import { createVerifyDedupLedger, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
@@ -169,6 +169,8 @@ class Option7Engine implements Option7ToolContext {
   readonly vault = new Map<string, { value: string; transport: GridCapabilityTransport }>()
   readonly exchanges: BrokerExchangeRecord[] = []; readonly capabilityNodes: CapabilityNodeRecord[] = []
   readonly confirmed: Option7ConfirmedFinding[] = []; readonly notes: string[] = []
+  /** C10-A: one `verify_chain` dedup ledger per run, shared across Wave 1 and every Wave-2 round (never per wave/branch). */
+  readonly verifyDedup = createVerifyDedupLedger()
   readonly counts: Option7ToolCounts = {
     forksCreated: 0, prefixCachePreservedCount: 0, negativeCacheHits: 0, capabilityUnlocks: 0,
     raceBurstsExecuted: 0, autoCompiledDrafts: 0, policyDenials: 0, turnsExecuted: 0,
