@@ -24,7 +24,16 @@
 #   scripts/worker-gate.sh [--app <app> --class <class> [--seed N] [--split dev|heldout]]
 #   scripts/worker-gate.sh --full        # forces full gate + additionally runs reverify-v5.sh --full
 #   scripts/worker-gate.sh --print-plan  # print resolved narrow/full scope plan JSON and exit 0
+#   scripts/worker-gate.sh --preflight   # worker pre-handoff mode (<=15s): every static/AST/size/
+#                                        # contract/verdict-flip/fix-provenance/unwired check +
+#                                        # incremental tsc; NO fast suites, NO vite build. Never
+#                                        # authoritative: merge-stream.sh always runs the full gate.
 #   KOVO_GATE_FULL=1 scripts/worker-gate.sh  # forces full fast gate (disables narrow scoping)
+#
+# Fail-fast (full mode): static checks, tsc, and check-unwired run concurrently with the fast
+# suites, each in its own process group. The instant any of them fails, the fast-suite process
+# group is killed; sibling static checks get KOVO_GATE_FAILFAST_GRACE_S (default 8s) to finish so
+# every static failure is printed, then any still-running check is killed and reported ABORTED.
 #
 # A branch must not be handed off unless this exits 0.
 set -uo pipefail
@@ -33,16 +42,23 @@ ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 FULL=0
 FORCE_FULL_SCOPE="${KOVO_GATE_FULL:-0}"
 PRINT_PLAN=0
+PREFLIGHT=0
 SLICE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --full) FULL=1; FORCE_FULL_SCOPE=1; shift;;
+    --preflight) PREFLIGHT=1; shift;;
     --print-plan) PRINT_PLAN=1; shift;;
     --app|--class|--seed|--split) SLICE_ARGS+=("$1" "${2:?}"); shift 2;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0;;
+    -h|--help) sed -n '2,38p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
+
+if (( PREFLIGHT == 1 )) && (( FULL == 1 || ${#SLICE_ARGS[@]} > 0 )); then
+  echo "worker-gate: --preflight cannot be combined with --full or a targeted slice" >&2
+  exit 2
+fi
 
 cd "$ROOT"
 
@@ -315,6 +331,12 @@ console.log(`SCOPED_TEST_FILES=(${files.map(sh).join(' ')})`);
 EOF
 )"
 
+if (( PREFLIGHT == 1 )); then
+  # Preflight never runs behavioral suites (and therefore never needs the vite prebuild);
+  # check-prod-deps still runs and scans build/server/** only when it already exists.
+  FAST_TEST_MODE="skip"
+fi
+
 gate_t0="$(date +%s)"
 fail=0
 step() { printf '\n== %s\n' "$1"; }
@@ -322,9 +344,40 @@ run() { step "$1"; shift; if "$@"; then :; else echo "FAILED: $1" >&2; fail=1; f
 
 step "gate scope"
 echo "mode=${SCOPE_MODE} (${SCOPE_REASON})"
+if (( PREFLIGHT == 1 )); then
+  echo "preflight=1 (static + trailer + tsc + unwired only; fast suites and vite build skipped; NOT a merge gate)"
+fi
 
 GATE_LOG_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-worker-gate-XXXXXX")"
-trap 'rm -rf "$GATE_LOG_DIR"' EXIT
+
+# Every background check runs in its OWN process group (`set -m` while forking) so fail-fast can
+# kill a whole subtree (run-fast-tests.sh -> node --test -> suites) with one `kill -- -<pgid>`.
+# Completion is signalled by an rc file (never by zombie-prone `kill -0` alone).
+BG_PGIDS=()
+BG_LAST_PID=""
+bg_launch() {
+  local log="$1" rcf="$2"; shift 2
+  set -m
+  ( set +m; "$@" >"$log" 2>&1 </dev/null; echo "$?" >"$rcf" ) </dev/null &
+  BG_LAST_PID=$!
+  set +m
+  BG_PGIDS+=("$BG_LAST_PID")
+}
+kill_group() {
+  local pgid="$1"
+  [[ -n "$pgid" ]] || return 0
+  kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pgid" 2>/dev/null || true
+}
+gate_kill_all() {
+  local pgid
+  for pgid in "${BG_PGIDS[@]}"; do
+    kill -0 "$pgid" 2>/dev/null && kill_group "$pgid"
+  done
+  return 0
+}
+trap 'gate_kill_all; rm -rf "$GATE_LOG_DIR"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # 1. Fast static lints & structural wiring invariants.
 #    Always run even for narrow diffs so git/trailer/ratchet invariants remain 100% enforced.
@@ -338,8 +391,8 @@ static_check() {
   local label="$1"; shift
   local i="${#STATIC_LABELS[@]}"
   STATIC_LABELS+=("$label")
-  "$@" >"$GATE_LOG_DIR/static-$i.log" 2>&1 &
-  STATIC_PIDS+=("$!")
+  bg_launch "$GATE_LOG_DIR/static-$i.log" "$GATE_LOG_DIR/static-$i.rc" "$@"
+  STATIC_PIDS+=("$BG_LAST_PID")
 }
 static_checks_launch() {
   static_check "v8 anti-contamination lint" node scripts/check-v8-contamination.ts
@@ -379,11 +432,13 @@ static_checks_launch() {
 static_checks_report() {
   local i rc
   for i in "${!STATIC_LABELS[@]}"; do
-    wait "${STATIC_PIDS[$i]}"
-    rc=$?
+    rc="${CHK_RC[static-$i]:-ABORTED}"
     step "${STATIC_LABELS[$i]}"
     cat "$GATE_LOG_DIR/static-$i.log"
-    if (( rc != 0 )); then
+    if [[ "$rc" == "ABORTED" ]]; then
+      echo "ABORTED (fail-fast): ${STATIC_LABELS[$i]} did not finish within ${FAILFAST_GRACE_S}s of the first failure (${FAILFAST_REASON}); re-run after fixing it" >&2
+      fail=1
+    elif (( rc != 0 )); then
       echo "FAILED: ${STATIC_LABELS[$i]}" >&2
       fail=1
     fi
@@ -503,47 +558,125 @@ fast_pid=""
 tsc_rc=0
 unwired_rc=0
 fast_rc=0
+FAILFAST_GRACE_S="${KOVO_GATE_FAILFAST_GRACE_S:-8}"
+FAILFAST_REASON=""
+FAST_KILLED=0
+declare -A CHK_RC=() CHK_PID=() CHK_RCFILE=() CHK_LABEL=()
+CHK_KEYS=()
+watch_check() {
+  local key="$1" label="$2" pid="$3" rcf="$4"
+  CHK_KEYS+=("$key")
+  CHK_LABEL[$key]="$label"
+  CHK_PID[$key]="$pid"
+  CHK_RCFILE[$key]="$rcf"
+}
+
+# A synchronous wiring-invariant failure above is already a static failure: do not even start
+# the fast suites (fail-fast), but still run every other static check so all issues are printed.
+if (( fail != 0 )); then
+  FAILFAST_REASON="wiring invariant"
+fi
 
 if (( RUN_TSC == 1 )); then
   if [[ "$TSC_INCREMENTAL" != "0" && -f "$TSC_CACHE_FILE" ]] && [[ ! -f "$TSC_LOCAL_BUILDINFO" || "$TSC_CACHE_FILE" -nt "$TSC_LOCAL_BUILDINFO" ]]; then
     TSC_SEEDED=1
   fi
-  run_typecheck_incremental >"$GATE_LOG_DIR/tsc.log" 2>&1 &
-  tsc_pid=$!
+  bg_launch "$GATE_LOG_DIR/tsc.log" "$GATE_LOG_DIR/tsc.rc" run_typecheck_incremental
+  tsc_pid=$BG_LAST_PID
+  watch_check tsc "typecheck" "$tsc_pid" "$GATE_LOG_DIR/tsc.rc"
 fi
 
 if (( RUN_UNWIRED == 1 )); then
-  node scripts/check-unwired.ts >"$GATE_LOG_DIR/unwired.log" 2>&1 &
-  unwired_pid=$!
+  bg_launch "$GATE_LOG_DIR/unwired.log" "$GATE_LOG_DIR/unwired.rc" node scripts/check-unwired.ts
+  unwired_pid=$BG_LAST_PID
+  watch_check unwired "unwired-export ratchet" "$unwired_pid" "$GATE_LOG_DIR/unwired.rc"
 fi
 
-if [[ "$FAST_TEST_MODE" == "full" ]]; then
-  bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json >"$GATE_LOG_DIR/fast.log" 2>&1 &
-  fast_pid=$!
+if [[ -n "$FAILFAST_REASON" && "$FAST_TEST_MODE" != "skip" ]]; then
+  FAST_KILLED=1
+elif [[ "$FAST_TEST_MODE" == "full" ]]; then
+  bg_launch "$GATE_LOG_DIR/fast.log" "$GATE_LOG_DIR/fast.rc" \
+    bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json
+  fast_pid=$BG_LAST_PID
 elif [[ "$FAST_TEST_MODE" == "scoped" && ${#SCOPED_TEST_FILES[@]} -gt 0 ]]; then
   scoped_flags=()
   for tf in "${SCOPED_TEST_FILES[@]}"; do
     scoped_flags+=(--file "$tf")
   done
-  bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json "${scoped_flags[@]}" >"$GATE_LOG_DIR/fast.log" 2>&1 &
-  fast_pid=$!
+  bg_launch "$GATE_LOG_DIR/fast.log" "$GATE_LOG_DIR/fast.rc" \
+    bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json "${scoped_flags[@]}"
+  fast_pid=$BG_LAST_PID
 fi
 
 # Static checks start after the fast suites so the longest (LPT-first) suites claim CPUs at t=0.
 static_checks_launch
+for i in "${!STATIC_LABELS[@]}"; do
+  watch_check "static-$i" "${STATIC_LABELS[$i]}" "${STATIC_PIDS[$i]}" "$GATE_LOG_DIR/static-$i.rc"
+done
 
-if [[ -n "$tsc_pid" ]]; then
-  wait "$tsc_pid"
-  tsc_rc=$?
-fi
-if [[ -n "$unwired_pid" ]]; then
-  wait "$unwired_pid"
-  unwired_rc=$?
-fi
+# Fail-fast supervisor: poll rc files; on the first static/tsc/unwired failure kill the fast-suite
+# process group at once, give sibling checks FAILFAST_GRACE_S to report, then abort stragglers.
+# Preflight has no suites to kill and waits for every check (complete feedback, <=15s).
+now_ms() { local t="${EPOCHREALTIME//[.,]/}"; echo "${t:0:${#t}-3}"; }
+failfast_t0=""
+[[ -n "$FAILFAST_REASON" ]] && failfast_t0="$(now_ms)"
+while :; do
+  pending=0
+  for key in "${CHK_KEYS[@]}"; do
+    [[ -n "${CHK_RC[$key]:-}" ]] && continue
+    rcf="${CHK_RCFILE[$key]}"
+    if [[ -s "$rcf" ]] || ! kill -0 "${CHK_PID[$key]}" 2>/dev/null; then
+      wait "${CHK_PID[$key]}" 2>/dev/null
+      if [[ -s "$rcf" ]]; then CHK_RC[$key]="$(<"$rcf")"; else CHK_RC[$key]="ABORTED"; fi
+      if [[ "${CHK_RC[$key]}" != "0" && -z "$FAILFAST_REASON" ]]; then
+        FAILFAST_REASON="${CHK_LABEL[$key]}"
+        failfast_t0="$(now_ms)"
+      fi
+    else
+      pending=1
+    fi
+  done
+
+  fast_alive=0
+  if [[ -n "$fast_pid" && ! -s "$GATE_LOG_DIR/fast.rc" ]] && kill -0 "$fast_pid" 2>/dev/null; then
+    fast_alive=1
+  fi
+  if [[ -n "$FAILFAST_REASON" && $fast_alive -eq 1 && $FAST_KILLED -eq 0 ]]; then
+    echo "worker-gate: FAIL-FAST — '${FAILFAST_REASON}' failed; killing fast suites (pgid ${fast_pid})" >&2
+    kill_group "$fast_pid"
+    FAST_KILLED=1
+    fast_alive=0
+  fi
+
+  if (( pending == 0 && fast_alive == 0 )); then
+    break
+  fi
+  if (( pending == 1 && PREFLIGHT == 0 )) && [[ -n "$FAILFAST_REASON" ]] \
+    && (( $(now_ms) - failfast_t0 >= FAILFAST_GRACE_S * 1000 )); then
+    for key in "${CHK_KEYS[@]}"; do
+      if [[ -z "${CHK_RC[$key]:-}" && ! -s "${CHK_RCFILE[$key]}" ]]; then
+        kill_group "${CHK_PID[$key]}"
+      fi
+    done
+    for key in "${CHK_KEYS[@]}"; do
+      [[ -n "${CHK_RC[$key]:-}" ]] && continue
+      wait "${CHK_PID[$key]}" 2>/dev/null
+      if [[ -s "${CHK_RCFILE[$key]}" ]]; then CHK_RC[$key]="$(<"${CHK_RCFILE[$key]}")"; else CHK_RC[$key]="ABORTED"; fi
+    done
+    continue
+  fi
+  sleep 0.1
+done
+
 if [[ -n "$fast_pid" ]]; then
-  wait "$fast_pid"
-  fast_rc=$?
+  wait "$fast_pid" 2>/dev/null
+  if [[ -s "$GATE_LOG_DIR/fast.rc" ]]; then fast_rc="$(<"$GATE_LOG_DIR/fast.rc")"; else fast_rc=143; fi
 fi
+# Normalise rc strings: anything non-numeric (ABORTED) is a failure, never an arithmetic 0.
+rc_num() { if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; else echo 125; fi; }
+if [[ -n "$tsc_pid" ]]; then tsc_rc="$(rc_num "${CHK_RC[tsc]:-ABORTED}")"; fi
+if [[ -n "$unwired_pid" ]]; then unwired_rc="$(rc_num "${CHK_RC[unwired]:-ABORTED}")"; fi
+fast_rc="$(rc_num "$fast_rc")"
 
 static_checks_report
 
@@ -552,7 +685,10 @@ if (( RUN_TSC == 0 )); then
   echo "typecheck: SKIPPED (narrow non-TS diff: ${CHANGED_FILE_COUNT} files)"
 else
   cat "$GATE_LOG_DIR/tsc.log"
-  if (( tsc_rc != 0 )); then
+  if [[ "${CHK_RC[tsc]:-}" == "ABORTED" ]]; then
+    echo "ABORTED (fail-fast): typecheck did not finish within ${FAILFAST_GRACE_S}s of the first failure (${FAILFAST_REASON})" >&2
+    fail=1
+  elif (( tsc_rc != 0 )); then
     echo "FAILED: typecheck (tsc --noEmit --incremental)" >&2
     fail=1
   else
@@ -582,15 +718,24 @@ if (( RUN_UNWIRED == 0 )); then
   echo "unwired-export ratchet: SKIPPED (narrow diff does not touch src/, scripts/, worker/, or ARCHITECTURE.md)"
 else
   cat "$GATE_LOG_DIR/unwired.log"
-  if (( unwired_rc != 0 )); then
+  if [[ "${CHK_RC[unwired]:-}" == "ABORTED" ]]; then
+    echo "ABORTED (fail-fast): unwired-export ratchet did not finish within ${FAILFAST_GRACE_S}s of the first failure (${FAILFAST_REASON})" >&2
+    fail=1
+  elif (( unwired_rc != 0 )); then
     echo "FAILED: unwired-export ratchet (node scripts/check-unwired.ts)" >&2
     fail=1
   fi
 fi
 
 step "fast behavioral suites + quarantine/orphan gate"
-if [[ "$FAST_TEST_MODE" == "skip" ]]; then
+if (( PREFLIGHT == 1 )); then
+  echo "fast-tests: SKIPPED (--preflight; merge-stream.sh runs them on the merged tree)"
+elif [[ "$FAST_TEST_MODE" == "skip" ]]; then
   echo "fast-tests: SKIPPED (narrow non-code diff)"
+elif (( FAST_KILLED == 1 )); then
+  [[ -f "$GATE_LOG_DIR/fast.log" ]] && tail -5 "$GATE_LOG_DIR/fast.log"
+  echo "fast-tests: KILLED (fail-fast after '${FAILFAST_REASON}' failed; fix the static failure and re-run)" >&2
+  fail=1
 else
   cat "$GATE_LOG_DIR/fast.log"
   if (( fast_rc != 0 )); then
@@ -599,14 +744,20 @@ else
   fi
 fi
 
-if (( ${#SLICE_ARGS[@]} > 0 )); then
+if (( ${#SLICE_ARGS[@]} > 0 && fail != 0 )); then
+  step "targeted slice"
+  echo "skipped (fail-fast: gate already failed)"
+elif (( ${#SLICE_ARGS[@]} > 0 )); then
   run "targeted slice" bash scripts/bench-slice.sh "${SLICE_ARGS[@]}"
 else
   step "targeted slice"
   echo "skipped (pass --app <app> [--class <class>] to include it)"
 fi
 
-if (( FULL == 1 )); then
+if (( FULL == 1 && fail != 0 )); then
+  step "full release gate"
+  echo "skipped (fail-fast: gate already failed)"
+elif (( FULL == 1 )); then
   step "full release gate"
   if newgrp docker -c "cd '$ROOT' && bash docs/reverify-v5.sh --full"; then :; else
     # newgrp may be unavailable; fall back only if docker is already accessible.
@@ -615,5 +766,10 @@ if (( FULL == 1 )); then
 fi
 
 gate_elapsed=$(( $(date +%s) - gate_t0 ))
-printf '\nworker-gate: %s (%ss)\n' "$([[ $fail -eq 0 ]] && echo PASS || echo FAIL)" "$gate_elapsed"
+if (( PREFLIGHT == 1 )); then
+  printf '\nworker-gate: PREFLIGHT %s (%ss; not a merge gate — merge-stream.sh runs the full gate)\n' \
+    "$([[ $fail -eq 0 ]] && echo PASS || echo FAIL)" "$gate_elapsed"
+else
+  printf '\nworker-gate: %s (%ss)\n' "$([[ $fail -eq 0 ]] && echo PASS || echo FAIL)" "$gate_elapsed"
+fi
 exit "$fail"

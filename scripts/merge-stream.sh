@@ -1,19 +1,37 @@
 #!/usr/bin/env bash
-# Merged-tree fast merge queue (`R2-03`, plans/claude_quality_2.md §3).
+# Merged-tree fast merge queue (`R2-03`, plans/claude_quality_2.md §3) + batched merge train (VELOCITY c).
 #
-# Merges a stream branch/commit onto a temporary detached worktree at `<base>` (default: `main`),
-# runs the fast (<60s) `scripts/worker-gate.sh` on the MERGED TREE (including docs/tests-only
-# branches), fast-forwards `<base>` ONLY on PASS, cleans up the temporary worktree cleanly, and
-# refuses merges while an external red-main lock file exists unless `--clear-red-lock` is passed
-# and the merged tree passes.
+# Merges a stream branch/commit onto a detached worktree at `<base>` (default: `main`), runs the
+# fast (<60s) `scripts/worker-gate.sh` on the MERGED TREE (including docs/tests-only branches),
+# fast-forwards `<base>` ONLY on PASS, and refuses merges while an external red-main lock file
+# exists unless `--clear-red-lock` is passed and the merged tree passes.
+#
+# Warm merge slots: the merged tree is built in a fixed, reusable, `flock`-guarded worktree
+# (`$KOVO_MERGE_SLOTS_DIR/<repo-key>/slot-<n>`) reset with `git checkout --detach -f <base>` +
+# `git clean -ffdx -e /.kovo/` + an empty-`git status --porcelain` assertion, so `.kovo/tsc.tsbuildinfo`
+# and the host NODE_COMPILE_CACHE stay warm across gates. All slots busy (or no `flock`) falls back
+# to a throw-away `mktemp` worktree under ${TMPDIR:-/tmp}.
+#
+# Merge train (`--train <b1> <b2> ...`): every branch is classified in parallel (resolvable, not
+# already in base, independent kernel review lane via `check-kernel-review.ts` — unreviewed
+# confirmation-kernel branches are excluded as `TRAIN_SKIP_KERNEL`, never gated around), merged
+# sequentially into the warm slot (conflicts ejected as `TRAIN_EJECT_CONFLICT`), and the merged tip
+# is gated ONCE (worker-gate + kernel review on the merged range). PASS stamps `refs/notes/merge-gate`
+# on the tip and fast-forwards `<base>` once. FAIL with >= 2 branches bisects (first half / second
+# half, max depth ceil(log2 N) + 1), landing every green subset (each landing is its own stamped
+# fast-forward) and ejecting offenders as `TRAIN_EJECT_FAILED`. Prints
+# `TRAIN_MERGED=... TRAIN_FAILED=... TRAIN_CONFLICT=... TRAIN_SKIP_KERNEL=...`; exits 0 only when
+# every requested branch landed (or was already in base).
 #
 # Usage:
 #   scripts/merge-stream.sh <branch-or-commit> [options]
+#   scripts/merge-stream.sh --train <b1> <b2> ... [options]
 #   scripts/merge-stream.sh --clear-red-lock [--base <ref>]
 #   scripts/merge-stream.sh --set-red-lock [reason]
 #
 # Options:
 #   --base <ref>             Target base branch to merge onto (default: main)
+#   --train                  Batched merge train: all positional args are branches, in order
 #   --dry-run                Merge + run gate on merged tree, do NOT fast-forward base branch
 #   --clear-red-lock         Allow running while red-main lock exists; removes lock ONLY on PASS
 #   --set-red-lock [reason]  Create external red-main lock file and exit 0
@@ -21,6 +39,7 @@
 #   --skip-ci-check          Skip querying GitHub Actions verify.yml status via gh
 #   --skip-kernel-review     Skip independent kernel review lane check (unit tests only)
 #   --no-ff                  Create a merge commit even if fast-forward is possible
+#   --no-warm-slot           Use a throw-away mktemp worktree instead of a warm merge slot
 #   --full                   Force full gate (disables narrow-diff scoping via KOVO_GATE_FULL=1)
 #   --json                   Emit machine-readable JSON summary to stdout
 #   -h, --help               Show usage
@@ -30,6 +49,10 @@
 #   KOVO_MERGE_GATE_CMD      Override default gate command
 #   KOVO_MERGE_SKIP_CI_CHECK Set to 1 to skip GitHub Actions verify.yml check
 #   KOVO_MERGE_SKIP_KERNEL_REVIEW Set to 1 to skip kernel review lane check (unit tests only)
+#   KOVO_MERGE_WARM_SLOTS    1 = always use warm slots, 0 = never; default auto (on when the gate
+#                            command is the default worker-gate.sh and node_modules exists)
+#   KOVO_MERGE_SLOTS_DIR     Warm slot root (default: ${XDG_CACHE_HOME:-$HOME/.cache}/kovo/merge-slots)
+#   KOVO_MERGE_SLOT_COUNT    Number of warm slots per repo (default: 2)
 #   KOVO_GATE_FULL           Set to 1 to force full gate (disables narrow-diff scoping)
 #   KOVO_TSC_CACHE_DIR       Host seed cache dir for incremental tsc (default: $HOME/.cache/kovo)
 #   KOVO_TSC_CACHE_FILE      Host seed cache file override (default: $KOVO_TSC_CACHE_DIR/main.tsbuildinfo)
@@ -38,8 +61,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_GATE_CMD="bash scripts/worker-gate.sh"
 BASE_REF="main"
 STREAM_REF=""
+TRAIN=0
+TRAIN_REFS=()
 DRY_RUN=0
 CLEAR_RED_LOCK=0
 SET_RED_LOCK=0
@@ -49,7 +75,8 @@ SKIP_KERNEL_REVIEW="${KOVO_MERGE_SKIP_KERNEL_REVIEW:-0}"
 FORCE_FULL_GATE="${KOVO_GATE_FULL:-0}"
 NO_FF=0
 JSON_OUT=0
-GATE_CMD="${KOVO_MERGE_GATE_CMD:-bash scripts/worker-gate.sh}"
+WARM_SLOTS_MODE="${KOVO_MERGE_WARM_SLOTS:-auto}"
+GATE_CMD="${KOVO_MERGE_GATE_CMD:-$DEFAULT_GATE_CMD}"
 GH_BIN="${KOVO_GH_BIN:-gh}"
 
 while [[ $# -gt 0 ]]; do
@@ -57,6 +84,10 @@ while [[ $# -gt 0 ]]; do
     --base)
       BASE_REF="${2:?--base requires a branch/ref}"
       shift 2
+      ;;
+    --train)
+      TRAIN=1
+      shift
       ;;
     --dry-run)
       DRY_RUN=1
@@ -92,6 +123,10 @@ while [[ $# -gt 0 ]]; do
       NO_FF=1
       shift
       ;;
+    --no-warm-slot)
+      WARM_SLOTS_MODE=0
+      shift
+      ;;
     --full)
       FORCE_FULL_GATE=1
       shift
@@ -101,7 +136,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,36p' "$0"
+      sed -n '2,60p' "$0"
       exit 0
       ;;
     -*)
@@ -109,15 +144,33 @@ while [[ $# -gt 0 ]]; do
       exit 2
       ;;
     *)
-      if [[ -n "$STREAM_REF" ]]; then
-        echo "merge-stream: unexpected extra positional argument: $1" >&2
-        exit 2
-      fi
-      STREAM_REF="$1"
+      TRAIN_REFS+=("$1")
       shift
       ;;
   esac
 done
+
+if (( TRAIN == 0 )); then
+  if (( ${#TRAIN_REFS[@]} > 1 )); then
+    echo "merge-stream: unexpected extra positional argument: ${TRAIN_REFS[1]} (use --train for several branches)" >&2
+    exit 2
+  fi
+  STREAM_REF="${TRAIN_REFS[0]:-}"
+  TRAIN_REFS=()
+elif (( ${#TRAIN_REFS[@]} == 0 )); then
+  echo "merge-stream: --train requires at least one <branch> argument" >&2
+  exit 2
+else
+  # De-duplicate while preserving order (a branch listed twice is merged once).
+  _dedup=()
+  for _r in "${TRAIN_REFS[@]}"; do
+    _seen=0
+    for _d in "${_dedup[@]}"; do [[ "$_d" == "$_r" ]] && { _seen=1; break; }; done
+    (( _seen == 1 )) || _dedup+=("$_r")
+  done
+  TRAIN_REFS=("${_dedup[@]}")
+  unset _dedup _r _d _seen
+fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
   echo "merge-stream: FAIL — not inside a git repository" >&2
@@ -134,6 +187,24 @@ json_escape() {
   s="${s//$'\n'/\\n}"
   s="${s//$'\r'/}"
   printf '%s' "$s"
+}
+
+json_str_array() {
+  local out="" item
+  for item in "$@"; do
+    out+="${out:+,}\"$(json_escape "$item")\""
+  done
+  printf '[%s]' "$out"
+}
+
+join_csv() {
+  local IFS=','
+  printf '%s' "$*"
+}
+
+# Progress lines: stdout in human mode (backwards compatible), stderr in --json mode.
+say() {
+  if (( JSON_OUT == 1 || TRAIN == 1 )); then printf '%s\n' "$*" >&2; else printf '%s\n' "$*"; fi
 }
 
 emit_result() {
@@ -181,7 +252,7 @@ if (( SET_RED_LOCK == 1 )); then
   exit 0
 fi
 
-if [[ -z "$STREAM_REF" && "$CLEAR_RED_LOCK" -eq 0 ]]; then
+if (( TRAIN == 0 )) && [[ -z "$STREAM_REF" && "$CLEAR_RED_LOCK" -eq 0 ]]; then
   echo "merge-stream: missing <branch-or-commit> argument (use --help for usage)" >&2
   exit 2
 fi
@@ -205,6 +276,7 @@ else
 fi
 
 # 0. Query GitHub Actions verify.yml status on BASE_REF and auto-set main-red.lock on failure.
+#    (Identical for single-branch and --train mode.)
 if [[ "$CLEAR_RED_LOCK" -eq 0 && "$SKIP_CI_CHECK" != "1" ]]; then
   if command -v "$GH_BIN" >/dev/null 2>&1 || [[ -x "$GH_BIN" ]]; then
     set +e
@@ -242,6 +314,9 @@ fi
 if [[ -f "$LOCK_FILE" && "$CLEAR_RED_LOCK" -eq 0 ]]; then
   lock_summary="$(tr '\n' '; ' <"$LOCK_FILE" | sed 's/; $//')"
   elapsed=$(( $(date +%s) - t0 ))
+  if (( TRAIN == 1 )); then
+    STREAM_REF="$(join_csv "${TRAIN_REFS[@]}")"
+  fi
   emit_result "BLOCKED_RED_MAIN" "false" "main is locked red (${LOCK_FILE}: ${lock_summary}); fix base and re-run with --clear-red-lock" "$BASE_SHA" "$BASE_SHA" "$elapsed" "false"
   exit 1
 fi
@@ -250,15 +325,26 @@ fi
 #    ${KOVO_TMPDIR:-$HOME/guardian-bench-tmp} when TMPDIR is unset/empty,
 #    bridged via a short /tmp/kt-XXXX symlink whenever the real path exceeds 24 bytes
 #    so Linux AF_UNIX sun_path (108-byte cap) stays short while bytes live on disk.
-#    Then create the temporary detached worktree under ${TMPDIR:-/tmp} with guaranteed cleanup.
 RUN_TMPDIR=""
 RUN_TMPDIR_LINK=""
 WORKTREE_DIR=""
+WORKTREE_IS_SLOT=0
+SLOT_FD=""
+EPHEMERAL_WORKTREES=()
 cleanup() {
-  if [[ -n "${WORKTREE_DIR:-}" && -e "$WORKTREE_DIR" ]]; then
-    git -C "$REPO_ROOT" worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || true
-    rm -rf "$WORKTREE_DIR" >/dev/null 2>&1 || true
+  local wt
+  for wt in "${EPHEMERAL_WORKTREES[@]}"; do
+    if [[ -n "$wt" && -e "$wt" ]]; then
+      git -C "$REPO_ROOT" worktree remove --force "$wt" >/dev/null 2>&1 || true
+      rm -rf "$wt" >/dev/null 2>&1 || true
+    fi
+  done
+  if (( ${#EPHEMERAL_WORKTREES[@]} > 0 )); then
     git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+  fi
+  if (( WORKTREE_IS_SLOT == 1 )) && [[ -n "${WORKTREE_DIR:-}" && -e "$WORKTREE_DIR" ]]; then
+    # Warm slot: keep the worktree (and its .kovo/ caches); only drop an in-progress merge.
+    git -C "$WORKTREE_DIR" merge --abort >/dev/null 2>&1 || true
   fi
   if [[ -n "${RUN_TMPDIR_LINK:-}" && ( -L "$RUN_TMPDIR_LINK" || -e "$RUN_TMPDIR_LINK" ) ]]; then
     rm -f "$RUN_TMPDIR_LINK" >/dev/null 2>&1 || true
@@ -297,116 +383,658 @@ if [[ -z "${TMPDIR:-}" ]]; then
   unset _kovo_tmp_base
 fi
 
-WORKTREE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-merge-stream-XXXXXX")"
+# ---------------------------------------------------------------------------------------------
+# Worktree helpers (warm slots + mktemp fallback)
+# ---------------------------------------------------------------------------------------------
 
-git -C "$REPO_ROOT" worktree add --quiet --detach "$WORKTREE_DIR" "$BASE_SHA"
+# Reuse node_modules when present in the repo checkout (gitignored; avoids slow npm ci).
+link_node_modules() {
+  local wt="$1" target
+  if [[ -e "${REPO_ROOT}/node_modules" && ! -e "${wt}/node_modules" && ! -L "${wt}/node_modules" ]]; then
+    target="$(readlink -f "${REPO_ROOT}/node_modules" 2>/dev/null || echo "${REPO_ROOT}/node_modules")"
+    ln -s "$target" "${wt}/node_modules"
+  fi
+  if [[ -e "${REPO_ROOT}/worker/node_modules" && -d "${wt}/worker" && ! -e "${wt}/worker/node_modules" && ! -L "${wt}/worker/node_modules" ]]; then
+    target="$(readlink -f "${REPO_ROOT}/worker/node_modules" 2>/dev/null || echo "${REPO_ROOT}/worker/node_modules")"
+    ln -s "$target" "${wt}/worker/node_modules"
+  fi
+}
 
-# Reuse node_modules when present in the repo checkout (gitignored; avoids slow npm ci in temp worktree).
-if [[ -e "${REPO_ROOT}/node_modules" && ! -e "${WORKTREE_DIR}/node_modules" ]]; then
-  nm_target="$(readlink -f "${REPO_ROOT}/node_modules" 2>/dev/null || echo "${REPO_ROOT}/node_modules")"
-  ln -s "$nm_target" "${WORKTREE_DIR}/node_modules"
+REPO_COMMON_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+REPO_COMMON_DIR="$(readlink -f "$REPO_COMMON_DIR" 2>/dev/null || echo "$REPO_COMMON_DIR")"
+
+warm_slots_enabled() {
+  case "$WARM_SLOTS_MODE" in
+    1|on|true|yes) ;;
+    0|off|false|no) return 1 ;;
+    *)
+      # auto: only for the real gate (custom --gate-cmd callers keep throw-away worktrees).
+      [[ "$GATE_CMD" == "$DEFAULT_GATE_CMD" && -e "${REPO_ROOT}/node_modules" ]] || return 1
+      ;;
+  esac
+  command -v flock >/dev/null 2>&1 || return 1
+  [[ -n "$REPO_COMMON_DIR" ]] || return 1
+  return 0
+}
+
+# Is <dir> a worktree of THIS repository?
+slot_belongs_to_repo() {
+  local dir="$1" common
+  [[ -e "$dir/.git" ]] || return 1
+  common="$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
+  common="$(readlink -f "$common" 2>/dev/null || echo "$common")"
+  [[ "$common" == "$REPO_COMMON_DIR" ]]
+}
+
+# Status must be empty after reset (`.kovo/` caches are tolerated when a repo does not ignore them).
+slot_is_clean() {
+  local dir="$1" porcelain
+  porcelain="$(git -C "$dir" status --porcelain 2>/dev/null)" || return 1
+  porcelain="$(printf '%s\n' "$porcelain" | grep -v -E '^\?\? \.kovo/$' | grep -v '^$' || true)"
+  [[ -z "$porcelain" ]]
+}
+
+# Reset a worktree to <sha>: abort merges, force checkout, clean EVERYTHING except .kovo/ caches,
+# then assert a clean status and re-link node_modules. Works for slots and mktemp worktrees.
+reset_worktree() {
+  local dir="$1" sha="$2"
+  git -C "$dir" merge --abort >/dev/null 2>&1 || true
+  git -C "$dir" checkout --quiet --detach -f "$sha" >/dev/null 2>&1 || return 1
+  git -C "$dir" clean -ffdxq -e /.kovo/ >/dev/null 2>&1 || return 1
+  slot_is_clean "$dir" || return 1
+  link_node_modules "$dir"
+}
+
+prune_stale_slot_namespaces() {
+  local root="$1" ns recorded
+  [[ -d "$root" ]] || return 0
+  for ns in "$root"/*/; do
+    ns="${ns%/}"
+    [[ -f "$ns/.repo" ]] || continue
+    recorded="$(head -1 "$ns/.repo" 2>/dev/null || true)"
+    if [[ -n "$recorded" && ! -d "$recorded" ]]; then
+      rm -rf "$ns" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+# acquire_warm_slot <sha>: sets WORKTREE_DIR + WORKTREE_IS_SLOT=1 and holds an exclusive flock on
+# the slot lockfile for the life of this process. Returns 1 when every slot is busy/unusable.
+acquire_warm_slot() {
+  local sha="$1"
+  local root="${KOVO_MERGE_SLOTS_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/kovo/merge-slots}"
+  local count="${KOVO_MERGE_SLOT_COUNT:-2}"
+  [[ "$count" =~ ^[1-9][0-9]*$ ]] || count=2
+  local key name ns i dir fd
+  key="$(printf '%s' "$REPO_COMMON_DIR" | sha256sum 2>/dev/null | cut -c1-12)"
+  [[ -n "$key" ]] || return 1
+  name="$(basename "$(dirname "$REPO_COMMON_DIR")" | tr -c 'A-Za-z0-9._\n-' '_')"
+  ns="${root%/}/${name}-${key}"
+  mkdir -p "$ns" 2>/dev/null || return 1
+  prune_stale_slot_namespaces "${root%/}"
+  mkdir -p "$ns" 2>/dev/null || return 1
+  printf '%s\n' "$REPO_COMMON_DIR" >"$ns/.repo" 2>/dev/null || return 1
+
+  for (( i = 1; i <= count; i++ )); do
+    dir="$ns/slot-$i"
+    exec {fd}>"$ns/slot-$i.lock" || continue
+    if ! flock -n "$fd"; then
+      exec {fd}>&-
+      continue
+    fi
+    if [[ -e "$dir" ]] && slot_belongs_to_repo "$dir" && reset_worktree "$dir" "$sha"; then
+      SLOT_FD="$fd"; WORKTREE_DIR="$dir"; WORKTREE_IS_SLOT=1
+      say "== merge-stream: reusing warm merge slot ${dir}"
+      return 0
+    fi
+    # Missing, foreign, or unrecoverably dirty: recreate from scratch.
+    if [[ -e "$dir" ]]; then
+      git -C "$REPO_ROOT" worktree remove --force "$dir" >/dev/null 2>&1 || true
+      rm -rf "$dir" >/dev/null 2>&1 || true
+    fi
+    git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+    if git -C "$REPO_ROOT" worktree add --quiet --detach "$dir" "$sha" >/dev/null 2>&1 \
+      && reset_worktree "$dir" "$sha"; then
+      SLOT_FD="$fd"; WORKTREE_DIR="$dir"; WORKTREE_IS_SLOT=1
+      say "== merge-stream: created warm merge slot ${dir}"
+      return 0
+    fi
+    exec {fd}>&-
+  done
+  return 1
+}
+
+acquire_worktree() {
+  local sha="$1"
+  if warm_slots_enabled && acquire_warm_slot "$sha"; then
+    return 0
+  fi
+  WORKTREE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-merge-stream-XXXXXX")"
+  WORKTREE_IS_SLOT=0
+  EPHEMERAL_WORKTREES+=("$WORKTREE_DIR")
+  git -C "$REPO_ROOT" worktree add --quiet --detach "$WORKTREE_DIR" "$sha"
+  link_node_modules "$WORKTREE_DIR"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Gate / review / stamp / fast-forward primitives (shared by single-branch and --train)
+# ---------------------------------------------------------------------------------------------
+
+# prepare_build <base_sha> <merged_sha>: build/ before worker-gate.sh so parallel Playwright suites
+# never race on `npm run build`. Rebuild when the merged diff touches frontend/SSR build inputs or
+# REPO_ROOT/build is missing; otherwise symlink REPO_ROOT/build. Returns the build exit code.
+prepare_build() {
+  local base_sha="$1" merged_sha="$2" need_build=0 build_rc=0 build_target
+  if [[ -f "${WORKTREE_DIR}/package.json" && -e "${WORKTREE_DIR}/node_modules" && ! -e "${WORKTREE_DIR}/build" ]]; then
+    if [[ ! -f "${REPO_ROOT}/build/server/server.js" || ! -d "${REPO_ROOT}/build/client" ]]; then
+      need_build=1
+    elif [[ "$merged_sha" != "$base_sha" ]]; then
+      if git -C "$WORKTREE_DIR" diff --name-only "$base_sha..$merged_sha" \
+        | grep -Eq '^src/(components|routes|styles|root\.tsx|app\.css|entry\.|findings-view)|^(vite|react-router|tsconfig)\.config|^package\.json'; then
+        need_build=1
+      fi
+    fi
+    if (( need_build == 1 )); then
+      set +e
+      if (( JSON_OUT == 1 )); then
+        (cd "$WORKTREE_DIR" && npm run build) >&2
+        build_rc=$?
+      else
+        echo "== merge-stream: building client/SSR bundle once in merge worktree"
+        (cd "$WORKTREE_DIR" && npm run build)
+        build_rc=$?
+      fi
+      set -e
+    else
+      build_target="$(readlink -f "${REPO_ROOT}/build" 2>/dev/null || echo "${REPO_ROOT}/build")"
+      ln -s "$build_target" "${WORKTREE_DIR}/build"
+    fi
+  fi
+  return "$build_rc"
+}
+
+# run_gate <base_sha>: the single authoritative gate command on the merged tree in WORKTREE_DIR.
+run_gate() {
+  local base_sha="$1" rc=0
+  set +e
+  (
+    cd "$WORKTREE_DIR"
+    export KOVO_CONTRACT_BASE="$base_sha"
+    export KOVO_GATE_BASE_REF="$base_sha"
+    export KOVO_MERGE_STREAM_BASE="$BASE_REF"
+    if [[ "$FORCE_FULL_GATE" == "1" ]]; then
+      export KOVO_GATE_FULL=1
+    fi
+    if (( JSON_OUT == 1 )); then
+      bash -c "$GATE_CMD" >&2
+    else
+      bash -c "$GATE_CMD"
+    fi
+  )
+  rc=$?
+  set -e
+  return "$rc"
+}
+
+# run_kernel_review <dir> <base_sha>: independent different-model kernel review lane (R3-05) over
+# <base_sha>..HEAD of <dir>. Fast no-op on non-kernel ranges; fails closed on unreviewed kernel diffs.
+run_kernel_review() {
+  local dir="$1" base_sha="$2" rc=0
+  set +e
+  if [[ -f "${dir}/scripts/check-kernel-review.ts" ]]; then
+    if (( JSON_OUT == 1 )); then
+      (cd "$dir" && node scripts/check-kernel-review.ts --base "$base_sha") >&2
+    else
+      (cd "$dir" && node scripts/check-kernel-review.ts --base "$base_sha")
+    fi
+    rc=$?
+  elif [[ -f "${SCRIPT_DIR}/check-kernel-review.ts" ]]; then
+    if (( JSON_OUT == 1 )); then
+      node "${SCRIPT_DIR}/check-kernel-review.ts" --root "$dir" --base "$base_sha" >&2
+    else
+      node "${SCRIPT_DIR}/check-kernel-review.ts" --root "$dir" --base "$base_sha"
+    fi
+    rc=$?
+  fi
+  set -e
+  return "$rc"
+}
+
+# stamp_merge_gate_note <base_sha> <merged_sha>: `merge-gate: PASS <digest> <tree-sha>` on the
+# merged SHA BEFORE fast-forwarding so .githooks/reference-transaction accepts the update.
+stamp_merge_gate_note() {
+  local base_sha="$1" merged_sha="$2" tree_sha digest
+  tree_sha="$(git -C "$REPO_ROOT" rev-parse --verify "${merged_sha}^{tree}")"
+  digest="$(
+    if command -v sha256sum >/dev/null 2>&1; then
+      printf '%s|%s|%s|%s' "$base_sha" "$merged_sha" "$tree_sha" "$GATE_CMD" | sha256sum | awk '{print $1}'
+    else
+      node -e 'const c=require("node:crypto");console.log(c.createHash("sha256").update(process.argv[1]).digest("hex"))' "${base_sha}|${merged_sha}|${tree_sha}|${GATE_CMD}"
+    fi
+  )"
+  git -C "$REPO_ROOT" notes --ref=refs/notes/merge-gate add -f -m "merge-gate: PASS ${digest} ${tree_sha}" "$merged_sha" >/dev/null 2>&1
+}
+
+# fast_forward_base <old_sha> <new_sha> <label>: CAS fast-forward of refs/heads/BASE_REF.
+# On failure sets FF_STATUS / FF_REASON and returns 1.
+FF_STATUS=""
+FF_REASON=""
+fast_forward_base() {
+  local old_sha="$1" new_sha="$2" label="$3" current base_wt="" wt_path="" line
+  FF_STATUS=""; FF_REASON=""
+  [[ "$new_sha" == "$old_sha" ]] && return 0
+  current="$(git -C "$REPO_ROOT" rev-parse --verify "refs/heads/${BASE_REF}^{commit}" 2>/dev/null || true)"
+  if [[ -z "$current" ]]; then
+    FF_STATUS="FAIL"; FF_REASON="base ref 'refs/heads/${BASE_REF}' is not a local branch; cannot fast-forward"
+    return 1
+  fi
+  if [[ "$current" != "$old_sha" ]]; then
+    FF_STATUS="BASE_MOVED"; FF_REASON="'${BASE_REF}' moved from ${old_sha:0:8} to ${current:0:8} while gate ran; re-run merge-stream.sh"
+    return 1
+  fi
+
+  # Find if refs/heads/$BASE_REF is checked out in any worktree.
+  while IFS= read -r line; do
+    case "$line" in
+      worktree\ *) wt_path="${line#worktree }" ;;
+      branch\ *)
+        if [[ "${line#branch }" == "refs/heads/${BASE_REF}" ]]; then
+          base_wt="$wt_path"
+          break
+        fi
+        ;;
+      "") wt_path="" ;;
+    esac
+  done < <(git -C "$REPO_ROOT" worktree list --porcelain)
+
+  if [[ -n "$base_wt" ]]; then
+    local ff_ok=1
+    if (( JSON_OUT == 1 )); then
+      git -C "$base_wt" merge --ff-only "$new_sha" >/dev/null 2>&1 || ff_ok=0
+    else
+      git -C "$base_wt" merge --ff-only "$new_sha" || ff_ok=0
+    fi
+    if (( ff_ok == 0 )); then
+      FF_STATUS="FF_FAILED"; FF_REASON="git merge --ff-only failed in worktree '${base_wt}'"
+      return 1
+    fi
+  else
+    if ! git -C "$REPO_ROOT" update-ref -m "merge-stream: Fast-forward ${label}" "refs/heads/${BASE_REF}" "$new_sha" "$old_sha"; then
+      FF_STATUS="FF_FAILED"; FF_REASON="git update-ref refs/heads/${BASE_REF} ${old_sha:0:8} -> ${new_sha:0:8} refused (main-ref guard or concurrent update)"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# Atomically update host incremental `tsc` seed cache AFTER PASS + fast-forward.
+refresh_tsc_seed() {
+  local tsc_cache_dir tsc_cache_file tsc_cache_tmp
+  [[ -f "${WORKTREE_DIR}/.kovo/tsc.tsbuildinfo" ]] || return 0
+  if [[ "$BASE_REF" == "main" || -n "${KOVO_TSC_CACHE_FILE:-}" ]]; then
+    tsc_cache_dir="${KOVO_TSC_CACHE_DIR:-${HOME}/.cache/kovo}"
+    tsc_cache_file="${KOVO_TSC_CACHE_FILE:-${tsc_cache_dir}/main.tsbuildinfo}"
+    if mkdir -p "$(dirname "$tsc_cache_file")" 2>/dev/null; then
+      tsc_cache_tmp="${tsc_cache_file}.tmp.$$"
+      if cp "${WORKTREE_DIR}/.kovo/tsc.tsbuildinfo" "$tsc_cache_tmp" 2>/dev/null \
+         && mv -f "$tsc_cache_tmp" "$tsc_cache_file" 2>/dev/null; then
+        :
+      else
+        rm -f "$tsc_cache_tmp" 2>/dev/null || true
+      fi
+    fi
+  fi
+  return 0
+}
+
+merge_args_base() {
+  MERGE_ARGS=(merge --no-edit)
+  if (( NO_FF == 1 )); then
+    MERGE_ARGS+=(--no-ff)
+  fi
+}
+
+# =============================================================================================
+# --train mode
+# =============================================================================================
+if (( TRAIN == 1 )); then
+  STREAM_REF="$(join_csv "${TRAIN_REFS[@]}")"
+  TRAIN_MERGED=()
+  TRAIN_FAILED=()
+  TRAIN_CONFLICT=()
+  TRAIN_SKIP_KERNEL=()
+  TRAIN_SKIP_MISSING=()
+  TRAIN_NOOP=()
+  TRAIN_LANDINGS=()
+  TRAIN_GATE_RUNS=0
+  TRAIN_ABORT_STATUS=""
+  TRAIN_ABORT_REASON=""
+  CUR_BASE="$BASE_SHA"
+
+  # --- Classification (parallel) -----------------------------------------------------------
+  # Each candidate is resolved, checked for "already in base", and run through the authoritative
+  # kernel review lane (`check-kernel-review.ts --base <merge-base>`) in its own throw-away
+  # worktree at the branch tip. A kernel failure EXCLUDES the branch; it never bypasses the lane.
+  CLASSIFY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kovo-train-classify-XXXXXX")"
+  EPHEMERAL_WORKTREES+=("$CLASSIFY_DIR")
+  declare -A REF_SHA=()
+  CLASSIFY_PIDS=()
+  CLASSIFY_IDX=()
+  idx=0
+  for ref in "${TRAIN_REFS[@]}"; do
+    idx=$(( idx + 1 ))
+    sha="$(git -C "$REPO_ROOT" rev-parse --verify "${ref}^{commit}" 2>/dev/null || true)"
+    if [[ -z "$sha" ]]; then
+      TRAIN_SKIP_MISSING+=("$ref")
+      echo "TRAIN_SKIP_MISSING ${ref}" >&2
+      continue
+    fi
+    REF_SHA[$ref]="$sha"
+    if git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$BASE_SHA" 2>/dev/null; then
+      TRAIN_NOOP+=("$ref")
+      echo "TRAIN_SKIP_NOOP ${ref} (already in ${BASE_REF})" >&2
+      continue
+    fi
+    if [[ "$SKIP_KERNEL_REVIEW" == "1" ]]; then
+      echo "ok" >"$CLASSIFY_DIR/$idx.verdict"
+      CLASSIFY_IDX+=("$idx:$ref")
+      continue
+    fi
+    (
+      set +e
+      wt="$CLASSIFY_DIR/wt-$idx"
+      mb="$(git -C "$REPO_ROOT" merge-base "$BASE_SHA" "$sha" 2>/dev/null)"
+      if [[ -z "$mb" ]]; then echo "kernel:no-merge-base" >"$CLASSIFY_DIR/$idx.verdict"; exit 0; fi
+      if ! git -C "$REPO_ROOT" worktree add --quiet --detach "$wt" "$sha" >/dev/null 2>&1; then
+        echo "kernel:worktree-failed" >"$CLASSIFY_DIR/$idx.verdict"; exit 0
+      fi
+      link_node_modules "$wt"
+      JSON_OUT=1 run_kernel_review "$wt" "$mb" >"$CLASSIFY_DIR/$idx.log" 2>&1
+      rc=$?
+      if (( rc == 0 )); then echo "ok" >"$CLASSIFY_DIR/$idx.verdict"; else echo "kernel:rc=$rc" >"$CLASSIFY_DIR/$idx.verdict"; fi
+      git -C "$REPO_ROOT" worktree remove --force "$wt" >/dev/null 2>&1 || rm -rf "$wt"
+    ) &
+    CLASSIFY_PIDS+=("$!")
+    CLASSIFY_IDX+=("$idx:$ref")
+  done
+  for pid in "${CLASSIFY_PIDS[@]}"; do
+    wait "$pid" || true
+  done
+  git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1 || true
+
+  CANDIDATES=()
+  for entry in "${CLASSIFY_IDX[@]}"; do
+    i="${entry%%:*}"
+    ref="${entry#*:}"
+    verdict="$(cat "$CLASSIFY_DIR/$i.verdict" 2>/dev/null || echo 'kernel:no-verdict')"
+    if [[ "$verdict" == "ok" ]]; then
+      CANDIDATES+=("$ref")
+    else
+      TRAIN_SKIP_KERNEL+=("$ref")
+      echo "TRAIN_SKIP_KERNEL ${ref} (${verdict}; independent kernel review lane required — merge it alone once reviewed)" >&2
+      [[ -f "$CLASSIFY_DIR/$i.log" ]] && tail -5 "$CLASSIFY_DIR/$i.log" >&2
+    fi
+  done
+
+  TRAIN_N=${#CANDIDATES[@]}
+  MAX_DEPTH=1
+  _p=1
+  while (( _p < TRAIN_N )); do _p=$(( _p * 2 )); MAX_DEPTH=$(( MAX_DEPTH + 1 )); done
+  # MAX_DEPTH = ceil(log2 N) + 1
+
+  if (( TRAIN_N > 0 )); then
+    acquire_worktree "$CUR_BASE"
+  fi
+
+  contains() {
+    local needle="$1"; shift
+    local x
+    for x in "$@"; do [[ "$x" == "$needle" ]] && return 0; done
+    return 1
+  }
+
+  # build_train_tip <ref>...: reset worktree to CUR_BASE and merge refs in order. Conflicting refs
+  # are ejected (TRAIN_CONFLICT) without aborting the rest. Sets BUILT_REFS and BUILT_TIP.
+  BUILT_REFS=()
+  BUILT_TIP=""
+  build_train_tip() {
+    local ref
+    BUILT_REFS=()
+    BUILT_TIP="$CUR_BASE"
+    if ! reset_worktree "$WORKTREE_DIR" "$CUR_BASE"; then
+      TRAIN_ABORT_STATUS="FAIL"
+      TRAIN_ABORT_REASON="could not reset merge worktree ${WORKTREE_DIR} to ${CUR_BASE:0:8}"
+      return 1
+    fi
+    merge_args_base
+    for ref in "$@"; do
+      if git -C "$WORKTREE_DIR" merge-base --is-ancestor "${REF_SHA[$ref]}" HEAD 2>/dev/null; then
+        BUILT_REFS+=("$ref")
+        continue
+      fi
+      if git -C "$WORKTREE_DIR" "${MERGE_ARGS[@]}" "${REF_SHA[$ref]}" -m "Merge ${ref} (merge train)" >/dev/null 2>&1; then
+        BUILT_REFS+=("$ref")
+      else
+        git -C "$WORKTREE_DIR" merge --abort >/dev/null 2>&1 || git -C "$WORKTREE_DIR" reset --hard -q HEAD >/dev/null 2>&1 || true
+        TRAIN_CONFLICT+=("$ref")
+        echo "TRAIN_EJECT_CONFLICT ${ref}" >&2
+      fi
+    done
+    BUILT_TIP="$(git -C "$WORKTREE_DIR" rev-parse HEAD)"
+    return 0
+  }
+
+  # verify_tip: worker-gate on the merged tree + kernel review lane over CUR_BASE..tip (exactly the
+  # single-branch invariants). Returns 0 on PASS.
+  verify_tip() {
+    local label="$1" build_rc=0
+    TRAIN_GATE_RUNS=$(( TRAIN_GATE_RUNS + 1 ))
+    echo "== merge-train: gate #${TRAIN_GATE_RUNS} on ${BASE_REF}@${CUR_BASE:0:8} + [${label}] -> ${BUILT_TIP:0:8}" >&2
+    set +e
+    prepare_build "$CUR_BASE" "$BUILT_TIP"
+    build_rc=$?
+    set -e
+    if (( build_rc != 0 )); then
+      echo "TRAIN_GATE FAIL [${label}] (pre-gate npm run build exited ${build_rc})" >&2
+      return 1
+    fi
+    if ! JSON_OUT=1 run_gate "$CUR_BASE"; then
+      echo "TRAIN_GATE FAIL [${label}]" >&2
+      return 1
+    fi
+    if [[ "$SKIP_KERNEL_REVIEW" != "1" ]] && ! JSON_OUT=1 run_kernel_review "$WORKTREE_DIR" "$CUR_BASE"; then
+      echo "TRAIN_GATE FAIL [${label}] (kernel review lane on merged range)" >&2
+      return 1
+    fi
+    echo "TRAIN_GATE PASS [${label}]" >&2
+    return 0
+  }
+
+  # land_tip <refs...>: stamp + fast-forward (skipped under --dry-run), advance CUR_BASE.
+  land_tip() {
+    local label
+    label="$(join_csv "$@")"
+    if (( DRY_RUN == 0 )); then
+      stamp_merge_gate_note "$CUR_BASE" "$BUILT_TIP"
+      # JSON_OUT=1 keeps `git merge --ff-only` chatter off stdout (train stdout = summary only).
+      if ! JSON_OUT=1 fast_forward_base "$CUR_BASE" "$BUILT_TIP" "train [${label}]"; then
+        TRAIN_ABORT_STATUS="$FF_STATUS"
+        TRAIN_ABORT_REASON="$FF_REASON"
+        return 1
+      fi
+      refresh_tsc_seed
+    fi
+    echo "TRAIN_LANDED ${BUILT_TIP} [${label}]" >&2
+    TRAIN_LANDINGS+=("$BUILT_TIP")
+    TRAIN_MERGED+=("$@")
+    CUR_BASE="$BUILT_TIP"
+    return 0
+  }
+
+  # train_process <depth> <known_fail 0|1> <refs...>: land the maximal green subset of refs.
+  train_process() {
+    local depth="$1" known_fail="$2"; shift 2
+    local refs=("$@") built mid first second all_landed r
+    (( ${#refs[@]} == 0 )) && return 0
+    [[ -n "$TRAIN_ABORT_STATUS" ]] && return 0
+
+    if (( known_fail == 1 && ${#refs[@]} == 1 )); then
+      TRAIN_FAILED+=("${refs[0]}")
+      echo "TRAIN_EJECT_FAILED ${refs[0]} (isolated by bisection)" >&2
+      return 0
+    fi
+
+    if (( known_fail == 0 )); then
+      build_train_tip "${refs[@]}" || return 0
+      built=("${BUILT_REFS[@]}")
+      (( ${#built[@]} == 0 )) && return 0
+      if [[ "$BUILT_TIP" == "$CUR_BASE" ]]; then
+        TRAIN_NOOP+=("${built[@]}")
+        return 0
+      fi
+      if verify_tip "$(join_csv "${built[@]}")"; then
+        land_tip "${built[@]}" || return 0
+        return 0
+      fi
+      if (( ${#built[@]} == 1 )); then
+        TRAIN_FAILED+=("${built[0]}")
+        echo "TRAIN_EJECT_FAILED ${built[0]}" >&2
+        return 0
+      fi
+    else
+      built=("${refs[@]}")
+    fi
+
+    if (( depth >= MAX_DEPTH )); then
+      for r in "${built[@]}"; do
+        TRAIN_FAILED+=("$r")
+        echo "TRAIN_EJECT_FAILED ${r} (bisection depth ${MAX_DEPTH} exhausted)" >&2
+      done
+      return 0
+    fi
+
+    mid=$(( (${#built[@]} + 1) / 2 ))
+    first=("${built[@]:0:mid}")
+    second=("${built[@]:mid}")
+    echo "== merge-train: bisecting (depth $(( depth + 1 ))/${MAX_DEPTH}) [$(join_csv "${first[@]}")] | [$(join_csv "${second[@]}")]" >&2
+    train_process $(( depth + 1 )) 0 "${first[@]}"
+    [[ -n "$TRAIN_ABORT_STATUS" ]] && return 0
+    # If every ref of the first half landed, CUR_BASE + second half reproduces the failing tree
+    # exactly (same merges, same order): skip that redundant gate run and split it directly.
+    all_landed=1
+    for r in "${first[@]}"; do
+      contains "$r" "${TRAIN_MERGED[@]}" || { all_landed=0; break; }
+    done
+    train_process $(( depth + 1 )) "$all_landed" "${second[@]}"
+  }
+
+  if (( TRAIN_N > 0 )); then
+    echo "== merge-train: ${TRAIN_N} candidate(s) onto ${BASE_REF}@${BASE_SHA:0:8} in ${WORKTREE_DIR} (max bisection depth ${MAX_DEPTH})" >&2
+    train_process 0 0 "${CANDIDATES[@]}"
+  fi
+
+  LOCK_CLEARED="false"
+  if [[ -z "$TRAIN_ABORT_STATUS" ]] && (( CLEAR_RED_LOCK == 1 && DRY_RUN == 0 && ${#TRAIN_LANDINGS[@]} > 0 )) && [[ -f "$LOCK_FILE" ]]; then
+    rm -f "$LOCK_FILE"
+    LOCK_CLEARED="true"
+  fi
+
+  not_landed=$(( ${#TRAIN_FAILED[@]} + ${#TRAIN_CONFLICT[@]} + ${#TRAIN_SKIP_KERNEL[@]} + ${#TRAIN_SKIP_MISSING[@]} ))
+  if [[ -n "$TRAIN_ABORT_STATUS" ]]; then
+    train_status="TRAIN_ABORTED"
+    train_ok=false
+    train_rc=1
+  elif (( not_landed == 0 )); then
+    train_status="$([[ $DRY_RUN -eq 1 ]] && echo TRAIN_PASS_DRY_RUN || echo TRAIN_PASS)"
+    train_ok=true
+    train_rc=0
+  elif (( ${#TRAIN_MERGED[@]} > 0 )); then
+    train_status="TRAIN_PARTIAL"
+    train_ok=false
+    train_rc=1
+  else
+    train_status="TRAIN_FAILED"
+    train_ok=false
+    train_rc=1
+  fi
+  elapsed=$(( $(date +%s) - t0 ))
+  summary="TRAIN_MERGED=$(join_csv "${TRAIN_MERGED[@]}") TRAIN_FAILED=$(join_csv "${TRAIN_FAILED[@]}") TRAIN_CONFLICT=$(join_csv "${TRAIN_CONFLICT[@]}") TRAIN_SKIP_KERNEL=$(join_csv "${TRAIN_SKIP_KERNEL[@]}")"
+  if (( ${#TRAIN_SKIP_MISSING[@]} > 0 )); then
+    summary+=" TRAIN_SKIP_MISSING=$(join_csv "${TRAIN_SKIP_MISSING[@]}")"
+  fi
+  if (( JSON_OUT == 1 )); then
+    echo "$summary" >&2
+    printf '{"ok":%s,"status":"%s","base":"%s","train":%s,"merged":%s,"failed":%s,"conflict":%s,"skippedKernel":%s,"skippedMissing":%s,"noop":%s,"landings":%s,"gateRuns":%s,"oldSha":"%s","newSha":"%s","dryRun":%s,"redLockFile":"%s","redLockCleared":%s,"elapsedSeconds":%s,"reason":"%s"}\n' \
+      "$train_ok" "$train_status" "$(json_escape "$BASE_REF")" \
+      "$(json_str_array "${TRAIN_REFS[@]}")" \
+      "$(json_str_array "${TRAIN_MERGED[@]}")" \
+      "$(json_str_array "${TRAIN_FAILED[@]}")" \
+      "$(json_str_array "${TRAIN_CONFLICT[@]}")" \
+      "$(json_str_array "${TRAIN_SKIP_KERNEL[@]}")" \
+      "$(json_str_array "${TRAIN_SKIP_MISSING[@]}")" \
+      "$(json_str_array "${TRAIN_NOOP[@]}")" \
+      "$(json_str_array "${TRAIN_LANDINGS[@]}")" \
+      "$TRAIN_GATE_RUNS" "$BASE_SHA" "$CUR_BASE" \
+      "$([[ $DRY_RUN -eq 1 ]] && echo true || echo false)" \
+      "$(json_escape "$LOCK_FILE")" "$LOCK_CLEARED" "$elapsed" \
+      "$(json_escape "${TRAIN_ABORT_REASON:-$summary}")"
+  else
+    echo "$summary"
+    printf 'merge-stream: %s (base=%s %s..%s, gate-runs=%s, elapsed=%ss%s%s)\n' \
+      "$train_status" "$BASE_REF" "${BASE_SHA:0:8}" "${CUR_BASE:0:8}" "$TRAIN_GATE_RUNS" "$elapsed" \
+      "$([[ "$LOCK_CLEARED" == "true" ]] && echo ', red-lock=cleared' || echo '')" \
+      "${TRAIN_ABORT_REASON:+, reason=${TRAIN_ABORT_REASON}}"
+  fi
+  exit "$train_rc"
 fi
-if [[ -e "${REPO_ROOT}/worker/node_modules" && -d "${WORKTREE_DIR}/worker" && ! -e "${WORKTREE_DIR}/worker/node_modules" ]]; then
-  wnm_target="$(readlink -f "${REPO_ROOT}/worker/node_modules" 2>/dev/null || echo "${REPO_ROOT}/worker/node_modules")"
-  ln -s "$wnm_target" "${WORKTREE_DIR}/worker/node_modules"
-fi
 
-# 3. Merge candidate branch/commit onto BASE_SHA inside the temporary worktree.
+# =============================================================================================
+# Single-branch mode
+# =============================================================================================
+acquire_worktree "$BASE_SHA"
+
+# 3. Merge candidate branch/commit onto BASE_SHA inside the merge worktree.
 MERGED_SHA="$BASE_SHA"
 if [[ -n "$STREAM_REF" && "$STREAM_SHA" != "$BASE_SHA" ]]; then
   if git -C "$WORKTREE_DIR" merge-base --is-ancestor "$STREAM_SHA" "$BASE_SHA" 2>/dev/null; then
     MERGED_SHA="$BASE_SHA"
   else
-    merge_args=(merge --no-edit)
-    if (( NO_FF == 1 )); then
-      merge_args+=(--no-ff)
-    fi
+    merge_args_base
+    merge_ok=1
     if [[ "$JSON_OUT" -eq 1 ]]; then
-      if ! git -C "$WORKTREE_DIR" "${merge_args[@]}" "$STREAM_REF" >/dev/null 2>&1; then
-        git -C "$WORKTREE_DIR" merge --abort >/dev/null 2>&1 || true
-        elapsed=$(( $(date +%s) - t0 ))
-        emit_result "CONFLICT" "false" "merge conflict merging '${STREAM_REF}' onto '${BASE_REF}'; base untouched" "$BASE_SHA" "$BASE_SHA" "$elapsed" "false"
-        exit 1
-      fi
+      git -C "$WORKTREE_DIR" "${MERGE_ARGS[@]}" "$STREAM_REF" >/dev/null 2>&1 || merge_ok=0
     else
-      if ! git -C "$WORKTREE_DIR" "${merge_args[@]}" "$STREAM_REF"; then
-        git -C "$WORKTREE_DIR" merge --abort >/dev/null 2>&1 || true
-        elapsed=$(( $(date +%s) - t0 ))
-        emit_result "CONFLICT" "false" "merge conflict merging '${STREAM_REF}' onto '${BASE_REF}'; base untouched" "$BASE_SHA" "$BASE_SHA" "$elapsed" "false"
-        exit 1
-      fi
+      git -C "$WORKTREE_DIR" "${MERGE_ARGS[@]}" "$STREAM_REF" || merge_ok=0
+    fi
+    if (( merge_ok == 0 )); then
+      git -C "$WORKTREE_DIR" merge --abort >/dev/null 2>&1 || true
+      elapsed=$(( $(date +%s) - t0 ))
+      emit_result "CONFLICT" "false" "merge conflict merging '${STREAM_REF}' onto '${BASE_REF}'; base untouched" "$BASE_SHA" "$BASE_SHA" "$elapsed" "false"
+      exit 1
     fi
     MERGED_SHA="$(git -C "$WORKTREE_DIR" rev-parse HEAD)"
   fi
 fi
 
-# 3b. Prepare build/ before worker-gate.sh so parallel Playwright suites never race on `npm run build`.
-# Rebuild when the merged diff touches frontend/SSR build inputs or REPO_ROOT/build is missing;
-# otherwise symlink REPO_ROOT/build (matching node_modules reuse above).
-if [[ -f "${WORKTREE_DIR}/package.json" && -e "${WORKTREE_DIR}/node_modules" && ! -e "${WORKTREE_DIR}/build" ]]; then
-  need_build=0
-  if [[ ! -f "${REPO_ROOT}/build/server/server.js" || ! -d "${REPO_ROOT}/build/client" ]]; then
-    need_build=1
-  elif [[ "$MERGED_SHA" != "$BASE_SHA" ]]; then
-    if git -C "$WORKTREE_DIR" diff --name-only "$BASE_SHA..$MERGED_SHA" \
-      | grep -Eq '^src/(components|routes|styles|root\.tsx|app\.css|entry\.|findings-view)|^(vite|react-router|tsconfig)\.config|^package\.json'; then
-      need_build=1
-    fi
-  fi
-  if (( need_build == 1 )); then
-    build_rc=0
-    set +e
-    if (( JSON_OUT == 1 )); then
-      (cd "$WORKTREE_DIR" && npm run build) >&2
-      build_rc=$?
-    else
-      echo "== merge-stream: building client/SSR bundle once in temp worktree"
-      (cd "$WORKTREE_DIR" && npm run build)
-      build_rc=$?
-    fi
-    set -e
-    if (( build_rc != 0 )); then
-      elapsed=$(( $(date +%s) - t0 ))
-      emit_result "GATE_FAILED" "false" "pre-gate npm run build exited ${build_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
-      exit "$build_rc"
-    fi
-  else
-    build_target="$(readlink -f "${REPO_ROOT}/build" 2>/dev/null || echo "${REPO_ROOT}/build")"
-    ln -s "$build_target" "${WORKTREE_DIR}/build"
-  fi
+# 3b. Prepare build/ before worker-gate.sh.
+build_rc=0
+set +e
+prepare_build "$BASE_SHA" "$MERGED_SHA"
+build_rc=$?
+set -e
+if (( build_rc != 0 )); then
+  elapsed=$(( $(date +%s) - t0 ))
+  emit_result "GATE_FAILED" "false" "pre-gate npm run build exited ${build_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
+  exit "$build_rc"
 fi
 
 # 4. Run the fast gate on the MERGED TREE (never skipped for tests/docs-only branches).
-gate_rc=0
-set +e
-if (( JSON_OUT == 1 )); then
-  (
-    cd "$WORKTREE_DIR"
-    export KOVO_CONTRACT_BASE="$BASE_SHA"
-    export KOVO_GATE_BASE_REF="$BASE_SHA"
-    export KOVO_MERGE_STREAM_BASE="$BASE_REF"
-    if [[ "$FORCE_FULL_GATE" == "1" ]]; then
-      export KOVO_GATE_FULL=1
-    fi
-    bash -c "$GATE_CMD"
-  ) >&2
-  gate_rc=$?
-else
+if (( JSON_OUT == 0 )); then
   printf '== merge-stream: running fast gate on merged tree (%s + %s -> %s)\n' \
     "$BASE_REF" "${STREAM_REF:-$BASE_REF}" "${MERGED_SHA:0:8}"
-  (
-    cd "$WORKTREE_DIR"
-    export KOVO_CONTRACT_BASE="$BASE_SHA"
-    export KOVO_GATE_BASE_REF="$BASE_SHA"
-    export KOVO_MERGE_STREAM_BASE="$BASE_REF"
-    if [[ "$FORCE_FULL_GATE" == "1" ]]; then
-      export KOVO_GATE_FULL=1
-    fi
-    bash -c "$GATE_CMD"
-  )
-  gate_rc=$?
 fi
-set -e
+gate_rc=0
+run_gate "$BASE_SHA" || gate_rc=$?
 
 if (( gate_rc != 0 )); then
   elapsed=$(( $(date +%s) - t0 ))
@@ -419,25 +1047,7 @@ fi
 #     unless --skip-kernel-review is explicitly passed (unit tests only).
 if [[ "$SKIP_KERNEL_REVIEW" != "1" && "$MERGED_SHA" != "$BASE_SHA" ]]; then
   kr_rc=0
-  set +e
-  if [[ -f "${WORKTREE_DIR}/scripts/check-kernel-review.ts" ]]; then
-    if (( JSON_OUT == 1 )); then
-      (cd "$WORKTREE_DIR" && node scripts/check-kernel-review.ts --base "$BASE_SHA") >&2
-      kr_rc=$?
-    else
-      (cd "$WORKTREE_DIR" && node scripts/check-kernel-review.ts --base "$BASE_SHA")
-      kr_rc=$?
-    fi
-  elif [[ -f "${SCRIPT_DIR}/check-kernel-review.ts" ]]; then
-    if (( JSON_OUT == 1 )); then
-      node "${SCRIPT_DIR}/check-kernel-review.ts" --root "$WORKTREE_DIR" --base "$BASE_SHA" >&2
-      kr_rc=$?
-    else
-      node "${SCRIPT_DIR}/check-kernel-review.ts" --root "$WORKTREE_DIR" --base "$BASE_SHA"
-      kr_rc=$?
-    fi
-  fi
-  set -e
+  run_kernel_review "$WORKTREE_DIR" "$BASE_SHA" || kr_rc=$?
   if (( kr_rc != 0 )); then
     elapsed=$(( $(date +%s) - t0 ))
     emit_result "KERNEL_REVIEW_FAILED" "false" "independent kernel review lane check exited ${kr_rc}; '${BASE_REF}' left untouched at ${BASE_SHA:0:8}" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
@@ -454,86 +1064,18 @@ fi
 
 # 5.5 Stamp refs/notes/merge-gate on MERGED_SHA BEFORE fast-forwarding BASE_REF so
 #     .githooks/reference-transaction verifies the merged tree passed the gate.
-MERGED_TREE_SHA="$(git -C "$REPO_ROOT" rev-parse --verify "${MERGED_SHA}^{tree}")"
-GATE_DIGEST="$(
-  if command -v sha256sum >/dev/null 2>&1; then
-    printf '%s|%s|%s|%s' "$BASE_SHA" "$MERGED_SHA" "$MERGED_TREE_SHA" "$GATE_CMD" | sha256sum | awk '{print $1}'
-  else
-    node -e 'const c=require("node:crypto");console.log(c.createHash("sha256").update(process.argv[1]).digest("hex"))' "${BASE_SHA}|${MERGED_SHA}|${MERGED_TREE_SHA}|${GATE_CMD}"
-  fi
-)"
-git -C "$REPO_ROOT" notes --ref=refs/notes/merge-gate add -f -m "merge-gate: PASS ${GATE_DIGEST} ${MERGED_TREE_SHA}" "$MERGED_SHA" >/dev/null 2>&1
+stamp_merge_gate_note "$BASE_SHA" "$MERGED_SHA"
 
 # 6. Fast-forward BASE_REF ONLY on PASS (with CAS check against concurrent base movement).
-if [[ "$MERGED_SHA" != "$BASE_SHA" ]]; then
-  current_base_sha="$(git -C "$REPO_ROOT" rev-parse --verify "refs/heads/${BASE_REF}^{commit}" 2>/dev/null || true)"
-  if [[ -z "$current_base_sha" ]]; then
-    elapsed=$(( $(date +%s) - t0 ))
-    emit_result "FAIL" "false" "base ref 'refs/heads/${BASE_REF}' is not a local branch; cannot fast-forward" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
-    exit 1
-  fi
-  if [[ "$current_base_sha" != "$BASE_SHA" ]]; then
-    elapsed=$(( $(date +%s) - t0 ))
-    emit_result "BASE_MOVED" "false" "'${BASE_REF}' moved from ${BASE_SHA:0:8} to ${current_base_sha:0:8} while gate ran; re-run merge-stream.sh" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
-    exit 1
-  fi
-
-  # Find if refs/heads/$BASE_REF is checked out in any worktree.
-  base_wt=""
-  wt_path=""
-  while IFS= read -r line; do
-    case "$line" in
-      worktree\ *)
-        wt_path="${line#worktree }"
-        ;;
-      branch\ *)
-        if [[ "${line#branch }" == "refs/heads/${BASE_REF}" ]]; then
-          base_wt="$wt_path"
-          break
-        fi
-        ;;
-      "")
-        wt_path=""
-        ;;
-    esac
-  done < <(git -C "$REPO_ROOT" worktree list --porcelain)
-
-  if [[ -n "$base_wt" ]]; then
-    if [[ "$JSON_OUT" -eq 1 ]]; then
-      git -C "$base_wt" merge --ff-only "$MERGED_SHA" >/dev/null 2>&1 || {
-        elapsed=$(( $(date +%s) - t0 ))
-        emit_result "FF_FAILED" "false" "git merge --ff-only failed in worktree '${base_wt}'" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
-        exit 1
-      }
-    else
-      git -C "$base_wt" merge --ff-only "$MERGED_SHA" || {
-        elapsed=$(( $(date +%s) - t0 ))
-        emit_result "FF_FAILED" "false" "git merge --ff-only failed in worktree '${base_wt}'" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
-        exit 1
-      }
-    fi
-  else
-    git -C "$REPO_ROOT" update-ref -m "merge-stream: Fast-forward ${STREAM_REF:-$BASE_REF}" "refs/heads/${BASE_REF}" "$MERGED_SHA" "$BASE_SHA"
-  fi
+if ! fast_forward_base "$BASE_SHA" "$MERGED_SHA" "${STREAM_REF:-$BASE_REF}"; then
+  elapsed=$(( $(date +%s) - t0 ))
+  emit_result "$FF_STATUS" "false" "$FF_REASON" "$BASE_SHA" "$MERGED_SHA" "$elapsed" "false"
+  exit 1
 fi
 
 # 6.5 Atomically update host incremental `tsc` seed cache AFTER PASS + fast-forward
 #     so subsequent worktrees and merge-stream runs start warm from latest base.
-if [[ -f "${WORKTREE_DIR}/.kovo/tsc.tsbuildinfo" ]]; then
-  if [[ "$BASE_REF" == "main" || -n "${KOVO_TSC_CACHE_FILE:-}" ]]; then
-    tsc_cache_dir="${KOVO_TSC_CACHE_DIR:-${HOME}/.cache/kovo}"
-    tsc_cache_file="${KOVO_TSC_CACHE_FILE:-${tsc_cache_dir}/main.tsbuildinfo}"
-    if mkdir -p "$(dirname "$tsc_cache_file")" 2>/dev/null; then
-      tsc_cache_tmp="${tsc_cache_file}.tmp.$$"
-      if cp "${WORKTREE_DIR}/.kovo/tsc.tsbuildinfo" "$tsc_cache_tmp" 2>/dev/null \
-         && mv -f "$tsc_cache_tmp" "$tsc_cache_file" 2>/dev/null; then
-        :
-      else
-        rm -f "$tsc_cache_tmp" 2>/dev/null || true
-      fi
-    fi
-  fi
-fi
+refresh_tsc_seed
 
 # 7. Clear red-main lock ONLY after verifying green.
 LOCK_CLEARED="false"

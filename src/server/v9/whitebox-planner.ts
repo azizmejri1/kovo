@@ -12,21 +12,24 @@ import { basename, dirname, extname } from 'node:path'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
-import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
+import type { Option7TurnDriver } from './option7-coordinator.ts'
 import { correlateServiceOrigins } from './prompt-views.ts'
 import {
-  correlateRepoOrigins, detectRepoLayout, interleaveFairShare, multiRepoPackBudget, repoForRelPath, type RepoLayout, type RepoOriginBinding,
+  correlateRepoOrigins, detectRepoLayout, entryFileFloorBonus, interleaveFairShare, multiRepoPackBudget, repoForRelPath, type RepoLayout, type RepoOriginBinding,
 } from './multirepo-layout.ts'
+import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { collectJailedSourceFiles, type CandidateFile } from './whitebox-source-walk.ts'
-import { resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
+import { resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
-export type WhiteBoxPlanExtractSource = 'tool_call' | 'json_text' | 'recovered_truncated_json' | 'empty' | 'parse_error'
+export type { WhiteBoxPlanExtractSource }
 
 export interface WhiteBoxPlanChunkResult {
   readonly chunkIndex: number; readonly files: readonly string[]; readonly sourceChars: number; readonly promptChars: number
   readonly status: WhiteBoxPlanChunkStatus; readonly source?: WhiteBoxPlanExtractSource
   readonly hypothesesCount: number; readonly elapsedMs: number; readonly error?: string
+  /** True when the first response was unparseable and the one compact JSON-repair turn ran. */
+  readonly repairAttempted?: boolean
 }
 
 export interface WhiteBoxPlanStats {
@@ -61,12 +64,12 @@ export interface WhiteBoxPlanInput {
 
 interface PackedFileBlock { readonly relPath: string; readonly clusterKey: string; readonly score: number; readonly block: string; readonly routeHints: readonly string[] }
 interface PlannerChunk { readonly index: number; readonly files: readonly string[]; readonly packedSource: string }
-interface ActionExtractResult { readonly items: readonly unknown[]; readonly source: WhiteBoxPlanExtractSource; readonly parseFailure?: string }
 interface RankedCandidate { readonly hypothesis: CodeAuditHypothesis; readonly hopCount: number; readonly routeSignature?: string }
 
-const PLANNER_TOOL_NAME = 'submit_whitebox_hypotheses'
 const DEFAULT_MAX_SOURCE_CHARS = 120_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 16_000
-const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000, DEFAULT_MAX_PARALLEL_CHUNKS = 4
+const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000
+export const DEFAULT_WB_PLAN_CONCURRENCY = 4
+const WB_PLAN_CONCURRENCY_CEILING = 8
 const MAX_CROSS_INDEX_CHARS = 2_000, MAX_XRAY_BRIEF_CHARS = 2_400, MAX_REPO_BINDING_CHARS = 1_600, MAX_SERVICE_MAP_CHARS = 2_400
 // Banner + instruction framing around packed source (banner file list is capped so it always fits).
 const MAX_BANNER_FILES_CHARS = 360, PROMPT_FRAME_RESERVE_CHARS = 720
@@ -80,7 +83,6 @@ const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
 const normRel = (raw: string): string => { let s = raw.trim().split('\\').join('/'); while (s.startsWith('./')) s = s.slice(2); return s }
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
-const tryJsonParse = (raw: string): unknown => { try { return JSON.parse(raw) } catch { return undefined } }
 
 function isLikelyBinary(buf: Buffer): boolean {
   for (let i = 0, limit = Math.min(buf.length, 4096); i < limit; i += 1) if (buf[i] === 0) return true
@@ -338,146 +340,6 @@ function groupBlocksIntoChunks(blocks: readonly PackedFileBlock[], chunkSourceCa
   return bins.map((bin, idx) => ({ index: idx + 1, files: [...new Set(bin.blocks.map(b => b.relPath))], packedSource: bin.blocks.map(b => b.block).join('\n\n') }))
 }
 
-/** Pure character scanner removing trailing commas before `]` or `}` outside JSON strings. */
-function stripTrailingCommas(raw: string): string {
-  let out = '', inStr = false, esc = false
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]!
-    if (inStr) { out += ch; if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue }
-    if (ch === '"') { inStr = true; out += ch; continue }
-    if (ch === ',') {
-      let j = i + 1
-      while (j < raw.length && (raw[j] === ' ' || raw[j] === '\t' || raw[j] === '\n' || raw[j] === '\r')) j += 1
-      if (raw[j] === ']' || raw[j] === '}') continue
-    }
-    out += ch
-  }
-  return out
-}
-
-function tryJsonWithCleanup(raw: string): unknown {
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) return undefined
-  const direct = tryJsonParse(trimmed)
-  if (direct !== undefined) return direct
-  const cleaned = stripTrailingCommas(trimmed)
-  return cleaned !== trimmed ? tryJsonParse(cleaned) : undefined
-}
-
-function extractCodeFenceBodies(raw: string): string[] {
-  const out: string[] = []
-  let pos = 0
-  while (pos < raw.length) {
-    const start = raw.indexOf('```', pos)
-    if (start < 0) break
-    const afterOpen = raw.indexOf('\n', start + 3), bodyStart = afterOpen >= 0 ? afterOpen + 1 : start + 3
-    const end = raw.indexOf('```', bodyStart)
-    if (end < 0) { const tail = raw.slice(bodyStart).trim(); if (tail.length > 0) out.push(tail); break }
-    const body = raw.slice(bodyStart, end).trim()
-    if (body.length > 0) out.push(body)
-    pos = end + 3
-  }
-  return out
-}
-
-function parseJsonTolerant(raw: string): unknown {
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) return undefined
-  const direct = tryJsonWithCleanup(trimmed)
-  if (direct !== undefined) return direct
-  for (const body of extractCodeFenceBodies(trimmed)) { const p = tryJsonWithCleanup(body); if (p !== undefined) return p }
-  for (const [open, close] of [['[', ']'], ['{', '}']] as const) {
-    const start = trimmed.indexOf(open), end = trimmed.lastIndexOf(close)
-    if (start >= 0 && end > start) { const s = tryJsonWithCleanup(trimmed.slice(start, end + 1)); if (s !== undefined) return s }
-  }
-  return undefined
-}
-
-function unwrapArray(value: unknown): unknown[] | null {
-  if (Array.isArray(value)) return value
-  if (!isPlainRecord(value)) return null
-  const inner = value.hypotheses ?? value.items ?? value.chains ?? value.plans
-  return Array.isArray(inner) ? inner : null
-}
-
-/** Recover complete hypothesis objects before cutoff in truncated JSON arrays or wrapper objects. */
-function recoverCompleteJsonObjects(raw: string): unknown[] {
-  for (const src of [raw, ...extractCodeFenceBodies(raw)]) {
-    const recovered: unknown[] = []
-    let inStr = false, esc = false, depth = 0, objStart = -1, insideArray = false
-    for (let i = 0; i < src.length; i += 1) {
-      const ch = src[i]!
-      if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue }
-      if (ch === '"') { inStr = true; continue }
-      if (ch === '[' && depth === 0) { insideArray = true; continue }
-      if (ch === '{') {
-        if (depth === 0) {
-          const nextBracket = src.indexOf('[', i + 1), nextClose = src.indexOf('}', i + 1)
-          const prefix = src.slice(i, Math.min(src.length, i + 48)).toLowerCase()
-          if (!insideArray && nextBracket > i && (nextClose < 0 || nextBracket < nextClose)
-            && (prefix.includes('"hypotheses"') || prefix.includes('"items"') || prefix.includes('"chains"') || prefix.includes('"plans"'))) continue
-          objStart = i
-        }
-        depth += 1
-      } else if (ch === '}' && depth > 0) {
-        depth -= 1
-        if (depth === 0 && objStart >= 0) {
-          const parsed = tryJsonWithCleanup(src.slice(objStart, i + 1)); objStart = -1
-          if (isPlainRecord(parsed)) {
-            const inner = unwrapArray(parsed)
-            if (inner) recovered.push(...inner)
-            else if (nonEmptyStr(parsed.title) || nonEmptyStr(parsed.summary)) recovered.push(parsed)
-          }
-        }
-      }
-    }
-    if (recovered.length > 0) return recovered
-  }
-  return []
-}
-
-function extractFromCandidateValue(candidate: unknown): ActionExtractResult | null {
-  const direct = unwrapArray(candidate)
-  if (direct !== null) return { items: direct, source: 'tool_call' }
-  if (typeof candidate === 'string' && candidate.trim().length > 0) {
-    const parsed = unwrapArray(parseJsonTolerant(candidate))
-    if (parsed !== null) return { items: parsed, source: 'json_text' }
-    const recovered = recoverCompleteJsonObjects(candidate)
-    if (recovered.length > 0) {
-      return { items: recovered, source: 'recovered_truncated_json', parseFailure: `Recovered ${recovered.length} complete hypothesis object(s) from truncated JSON text` }
-    }
-  }
-  return null
-}
-
-function extractHypothesesFromActions(actions: readonly InvestigatorAction[]): ActionExtractResult {
-  if (actions.length === 0) return { items: [], source: 'empty', parseFailure: 'turnDriver returned zero actions' }
-  let sawToolCallFailure: string | undefined, sawNonEmptyText = false, textLen = 0
-  for (const action of actions) {
-    if (!isPlainRecord(action)) continue
-    const rec = action as Record<string, unknown>
-    if (rec.tool !== PLANNER_TOOL_NAME) continue
-    for (const c of [rec.hypotheses, rec.arguments, rec.items, rec.chains, rec.plans, rec]) {
-      const extracted = extractFromCandidateValue(c)
-      if (extracted) return extracted.source === 'json_text' ? { ...extracted, source: 'tool_call' } : extracted
-    }
-    sawToolCallFailure = `${PLANNER_TOOL_NAME} tool call did not contain a valid hypotheses array`
-  }
-  for (const action of actions) {
-    if (!isPlainRecord(action)) continue
-    const rec = action as Record<string, unknown>
-    for (const c of [rec.hypotheses, rec.items, rec.chains, rec.plans, rec.arguments, rec.summary, rec.text, rec.content, rec.hypothesis, rec.directive, rec]) {
-      if (typeof c === 'string' && c.trim().length > 0) { sawNonEmptyText = true; textLen = Math.max(textLen, c.trim().length) }
-      const extracted = extractFromCandidateValue(c)
-      if (extracted) return extracted
-    }
-  }
-  return {
-    items: [], source: 'parse_error',
-    parseFailure: sawToolCallFailure ?? (sawNonEmptyText ? `Unparseable non-JSON planner response (${textLen} chars)` : 'Planner response contained no structured hypotheses or JSON text'),
-  }
-}
-
 function parseRouteToken(rawRoute: string): { method?: string; pathTemplate?: string; origin?: string } {
   let method: string | undefined, pathTemplate: string | undefined, origin: string | undefined
   for (const part of rawRoute.trim().split(' ').map(s => s.trim()).filter(Boolean)) {
@@ -672,14 +534,13 @@ function buildChunkPrompts(metadataHeader: string, chunk: PlannerChunk, totalChu
   return { systemPrompt, userPrompt }
 }
 
-async function runBoundedParallel<T, R>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length)
-  let nextIdx = 0
-  const runWorker = async (): Promise<void> => {
-    while (nextIdx < items.length) { const idx = nextIdx; nextIdx += 1; results[idx] = await worker(items[idx]!) }
-  }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, () => runWorker()))
-  return results
+/**
+ * Chunk-planning concurrency: explicit `maxParallelChunks` > `KOVO_WB_PLAN_CONCURRENCY` > default 4, clamped
+ * `1..8`. Malformed values fall back to the default (never a silent serial run).
+ */
+export function resolveWbPlanConcurrency(explicit?: number, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = typeof explicit === 'number' && Number.isFinite(explicit) ? explicit : Number(env.KOVO_WB_PLAN_CONCURRENCY?.trim() || Number.NaN)
+  return Number.isFinite(raw) ? Math.max(1, Math.min(WB_PLAN_CONCURRENCY_CEILING, Math.floor(raw))) : DEFAULT_WB_PLAN_CONCURRENCY
 }
 
 /**
@@ -705,8 +566,7 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     ? Math.max(1_000, Math.min(MAX_SOURCE_CHARS_CAP, Math.floor(input.maxSourceChars))) : undefined
   const maxChunkChars = typeof input.maxChunkChars === 'number' && Number.isFinite(input.maxChunkChars)
     ? Math.max(MIN_CHUNK_CHARS, Math.min(DEFAULT_MAX_CHUNK_CHARS, Math.floor(input.maxChunkChars))) : DEFAULT_MAX_CHUNK_CHARS
-  const maxParallel = typeof input.maxParallelChunks === 'number' && Number.isFinite(input.maxParallelChunks)
-    ? Math.max(1, Math.min(6, Math.floor(input.maxParallelChunks))) : DEFAULT_MAX_PARALLEL_CHUNKS
+  const maxParallel = resolveWbPlanConcurrency(input.maxParallelChunks)
   // Multi-repo `<owner>/<repo>` parents: per-repo fair-share walk, repo->origin binding, round-robin packing.
   const layout = detectRepoLayout(input.repoDir), multiRepo = layout.kind === 'repo_parent'
   const walk = collectJailedSourceFiles(input.repoDir, input.authXRay, layout)
@@ -718,7 +578,7 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
   const packBudget = multiRepo ? multiRepoPackBudget(reposWithFiles, MAX_PACKED_FILES, DEFAULT_MAX_SOURCE_CHARS, MAX_SOURCE_CHARS_CAP) : { maxFiles: MAX_PACKED_FILES, maxChars: DEFAULT_MAX_SOURCE_CHARS }
   const maxSourceChars = explicitSourceChars ?? packBudget.maxChars
   const orderedFiles = multiRepo
-    ? interleaveFairShare(walk.files, f => repoKeyOf(f.relPath), f => f.score, new Map(bindings.map(b => [b.repoKey, b.score] as const)))
+    ? interleaveFairShare(walk.files, f => repoKeyOf(f.relPath), f => f.score, new Map(bindings.map(b => [b.repoKey, b.score] as const)), f => entryFileFloorBonus(f.relPath))
     : walk.files
   const { blocks, filesPacked, sourceChars, packedPaths } = packFileBlocks(orderedFiles, maxSourceChars, Math.max(4_000, maxChunkChars - 4_000), packBudget.maxFiles, layout)
   const repoStats = multiRepo
@@ -738,7 +598,9 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     origins: [...input.allowedOrigins], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [],
     asymmetryCount: input.authXRay?.summary.asymmetryCount ?? 0, score: 0,
   }
-  const outcomes = await runBoundedParallel(chunks, maxParallel, async chunk => {
+  // Chunks run with bounded concurrency; settled results come back in chunk-index order, so merging/dedup and
+  // telemetry stay deterministic, one failing chunk never drops its siblings, and unstarted chunks skip on abort.
+  const settled = await runBoundedParallel(chunks, maxParallel, async chunk => {
     const chunkStart = Date.now()
     const { systemPrompt, userPrompt } = buildChunkPrompts(metadataHeader, chunk, chunks.length)
     const abortResult = () => ({
@@ -747,12 +609,24 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     })
     if (input.signal?.aborted) return abortResult()
     try {
+      const branchId = chunks.length === 1 ? 'wb_plan_root' : `wb_plan_chunk_${chunk.index}`
       const actions = await input.turnDriver({
-        asset: plannerAsset, branchId: chunks.length === 1 ? 'wb_plan_root' : `wb_plan_chunk_${chunk.index}`, turn: chunk.index,
+        asset: plannerAsset, branchId, turn: chunk.index,
         messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }], toolNames: [PLANNER_TOOL_NAME],
       })
       if (input.signal?.aborted) return abortResult()
-      const extracted = extractHypothesesFromActions(actions)
+      let extracted = extractHypothesesFromActions(actions), repairAttempted = false
+      if (extracted.source === 'parse_error' || extracted.source === 'empty') {
+        // At most ONE compact repair turn per chunk; a failing repair keeps the original parse failure visible.
+        repairAttempted = true
+        const repaired = extractHypothesesFromActions(await input.turnDriver({
+          asset: plannerAsset, branchId: `${branchId}_repair`, turn: chunk.index,
+          messages: buildChunkRepairMessages(systemPrompt, userPrompt, extracted.rawText), toolNames: [PLANNER_TOOL_NAME],
+        }))
+        if (input.signal?.aborted) return abortResult()
+        if (repaired.source !== 'parse_error' && repaired.source !== 'empty') extracted = repaired
+        else extracted = { ...extracted, parseFailure: `${extracted.parseFailure ?? 'parse_error'}; repair turn failed: ${repaired.parseFailure ?? 'no hypotheses'}` }
+      }
       const status: WhiteBoxPlanChunkStatus = extracted.source === 'recovered_truncated_json' ? 'recovered_truncated'
         : (extracted.source === 'parse_error' || extracted.source === 'empty') ? 'parse_error' : 'ok'
       return {
@@ -760,7 +634,7 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
         result: {
           chunkIndex: chunk.index, files: chunk.files, sourceChars: chunk.packedSource.length, promptChars: userPrompt.length,
           status, source: extracted.source, hypothesesCount: extracted.items.length, elapsedMs: Date.now() - chunkStart,
-          ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}),
+          ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}), ...(repairAttempted ? { repairAttempted } : {}),
         },
       }
     } catch (err) {
@@ -773,6 +647,14 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
         },
       }
     }
+  }, input.signal ? { signal: input.signal } : {})
+  const outcomes = settled.map((s, idx) => s.ok ? s.value : {
+    rawItems: [] as readonly unknown[],
+    result: {
+      chunkIndex: chunks[idx]!.index, files: chunks[idx]!.files, sourceChars: chunks[idx]!.packedSource.length, promptChars: 0,
+      status: input.signal?.aborted ? 'aborted' as const : 'driver_error' as const, hypothesesCount: 0, elapsedMs: 0,
+      error: input.signal?.aborted ? 'aborted' : (s.error instanceof Error ? s.error.message : String(s.error)).slice(0, 220),
+    } satisfies WhiteBoxPlanChunkResult,
   })
   const chunkResults = outcomes.map(o => o.result)
   const chunksSucceeded = chunkResults.filter(r => r.status === 'ok' || r.status === 'recovered_truncated').length

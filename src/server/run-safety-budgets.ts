@@ -818,3 +818,172 @@ export type {
   TargetClass,
   TargetLoadStatusClass,
 } from './target-load-policy.ts'
+
+// ---------------------------------------------------------------------------
+// SPEEDUP-DYAD(d): parallel run startup + workload-scaled worker concurrency
+// ---------------------------------------------------------------------------
+
+const DEFAULT_AUTH_CONCURRENCY = 4
+const DEFAULT_REPO_SYNC_CONCURRENCY = 5
+
+/** Bounded fan-out for run-startup I/O (persona logins, linked-repo syncs). */
+export const STARTUP_CONCURRENCY_DEFAULTS = {
+  authConcurrency: DEFAULT_AUTH_CONCURRENCY,
+  repoSyncConcurrency: DEFAULT_REPO_SYNC_CONCURRENCY,
+} as const
+
+export const STARTUP_CONCURRENCY_HARD_CEILINGS = {
+  authConcurrency: 8,
+  repoSyncConcurrency: 10,
+} as const
+
+export const STARTUP_CONCURRENCY_ENV_KEYS = {
+  authConcurrency: 'KOVO_AUTH_CONCURRENCY',
+  repoSyncConcurrency: 'KOVO_REPO_SYNC_CONCURRENCY',
+} as const
+
+export type StartupConcurrencyKind = keyof typeof STARTUP_CONCURRENCY_DEFAULTS
+
+/** Resolve a startup fan-out width: explicit > positive integer env > default, clamped to `[1, hardCeiling]`. */
+export function resolveStartupConcurrency(
+  kind: StartupConcurrencyKind,
+  input: { explicit?: number; env?: Readonly<Record<string, string | undefined>> } = {},
+): number {
+  return resolveBoundedBudgetCap(
+    input.explicit,
+    STARTUP_CONCURRENCY_ENV_KEYS[kind],
+    STARTUP_CONCURRENCY_DEFAULTS[kind],
+    STARTUP_CONCURRENCY_HARD_CEILINGS[kind],
+    input.env ?? process.env,
+  )
+}
+
+export type BoundedSettled<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown }
+
+/**
+ * Run `task` over `items` with at most `concurrency` in flight. Results are returned in INPUT order
+ * as settled records: one item's failure never aborts its siblings. Once `signal` aborts, items that
+ * have not started yet settle as failures carrying the abort reason (in-flight items observe the
+ * signal themselves).
+ */
+export async function runBoundedParallel<I, T>(
+  items: readonly I[],
+  concurrency: number,
+  task: (item: I, index: number) => Promise<T>,
+  options: { signal?: AbortSignal } = {},
+): Promise<BoundedSettled<T>[]> {
+  const settled: BoundedSettled<T>[] = new Array(items.length)
+  const width = Math.max(1, Math.min(items.length, Number.isFinite(concurrency) ? Math.floor(concurrency) : 1))
+  let cursor = 0
+  const lane = async (): Promise<void> => {
+    while (cursor < items.length) {
+      const index = cursor++
+      if (options.signal?.aborted) {
+        settled[index] = { ok: false, error: options.signal.reason ?? new Error('Bounded parallel run aborted.') }
+        continue
+      }
+      try {
+        settled[index] = { ok: true, value: await task(items[index] as I, index) }
+      } catch (error) {
+        settled[index] = { ok: false, error }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: width }, lane))
+  return settled
+}
+
+/** Unwrap settled results in input order, rethrowing the first (lowest-index) failure. */
+export function settledValuesOrThrow<T>(settled: readonly BoundedSettled<T>[]): T[] {
+  const values: T[] = []
+  for (const entry of settled) {
+    if (!entry.ok) throw entry.error
+    values.push(entry.value)
+  }
+  return values
+}
+
+const keyedExclusiveTails = new Map<string, Promise<void>>()
+
+/**
+ * In-process async mutex keyed by `key`: `fn` runs only after every earlier holder of the same key
+ * settled. Used to keep check-then-commit critical sections (e.g. the project disk-quota check +
+ * atomic repo swap) race-free once their callers run concurrently.
+ */
+export async function runKeyedExclusive<T>(key: string, fn: () => Promise<T> | T): Promise<T> {
+  const previous = keyedExclusiveTails.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const mine = new Promise<void>(resolveRelease => { release = resolveRelease })
+  const tail = previous.then(() => mine)
+  keyedExclusiveTails.set(key, tail)
+  await previous
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (keyedExclusiveTails.get(key) === tail) keyedExclusiveTails.delete(key)
+  }
+}
+
+/**
+ * Worker-concurrency scaling. Small 1–3 host / <6 repo runs keep the historical 6 slots; every 3
+ * extra approved hosts and every 6 mounted repos add one slot, bounded by the run's USD budget
+ * (one slot per `usdPerSlot`, never below `base`) and clamped to `[base, maxScaled]`.
+ */
+export const RUN_WORKER_CONCURRENCY_DEFAULTS = {
+  base: 6,
+  freeHosts: 3,
+  hostsPerSlot: 3,
+  reposPerSlot: 6,
+  usdPerSlot: 1,
+  maxScaled: 14,
+} as const
+
+/** Hard ceiling shared with `maxWorkerConcurrency` in `src/domain.ts`. */
+export const RUN_WORKER_CONCURRENCY_HARD_CEILINGS = {
+  maxWorkerConcurrency: 16,
+} as const
+
+export const RUN_WORKER_CONCURRENCY_ENV_KEYS = {
+  workerConcurrency: 'KOVO_WORKER_CONCURRENCY',
+} as const
+
+export type RunWorkerConcurrencySource = 'explicit' | 'env' | 'scaled'
+
+export interface ResolvedRunWorkerConcurrency {
+  readonly concurrency: number
+  readonly source: RunWorkerConcurrencySource
+  /** Workload-scaled value (always computed for telemetry, even when an override wins). */
+  readonly scaled: number
+  readonly hardMax: number
+}
+
+/**
+ * Resolve the run's worker concurrency with precedence:
+ *   explicit option > positive integer `KOVO_WORKER_CONCURRENCY` > workload-scaled default
+ * always clamped to `[1, RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency]`.
+ */
+export function resolveRunWorkerConcurrency(input: {
+  approvedHosts?: number
+  mountedRepos?: number
+  budgetUsd?: number
+  explicit?: number
+  env?: Readonly<Record<string, string | undefined>>
+} = {}): ResolvedRunWorkerConcurrency {
+  const d = RUN_WORKER_CONCURRENCY_DEFAULTS
+  const hardMax = RUN_WORKER_CONCURRENCY_HARD_CEILINGS.maxWorkerConcurrency
+  const hosts = Math.floor(finiteNonNegative(input.approvedHosts))
+  const repos = Math.floor(finiteNonNegative(input.mountedRepos))
+  const usd = finiteNonNegative(input.budgetUsd)
+  const workload = d.base + Math.floor(Math.max(0, hosts - d.freeHosts) / d.hostsPerSlot) + Math.floor(repos / d.reposPerSlot)
+  const budgetBound = usd > 0 ? Math.max(d.base, Math.floor(usd / d.usdPerSlot)) : Number.POSITIVE_INFINITY
+  const scaled = Math.max(d.base, Math.min(d.maxScaled, hardMax, workload, budgetBound))
+  const explicit = input.explicit !== undefined && Number.isFinite(input.explicit) && input.explicit > 0
+    ? input.explicit
+    : undefined
+  const fromEnv = explicit === undefined
+    ? parseBoundedBudgetEnv(RUN_WORKER_CONCURRENCY_ENV_KEYS.workerConcurrency, input.env ?? process.env)
+    : undefined
+  const source: RunWorkerConcurrencySource = explicit !== undefined ? 'explicit' : fromEnv !== undefined ? 'env' : 'scaled'
+  return { concurrency: clampBoundedInt(explicit ?? fromEnv ?? scaled, hardMax), source, scaled, hardMax }
+}

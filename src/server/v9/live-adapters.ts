@@ -31,6 +31,7 @@ import { buildCompositeVerifyOptionsFromGrant, runAgentScriptProof } from '../ve
 import { runCandidateLocally } from '../verify/script/verify-runner.ts'
 import type { SecurityInvariant } from './asset-triage.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import { isNamedPersona, scopeV9ScriptPersonas, scopeV9TraceInputs, v9PersonaAdmitsOrigin, v9PersonaOriginScopesFromGrant, type V9PersonaOriginScopes } from './verify-persona-scope.ts'
 import { HostTimeoutBreaker, sendThroughHostBreaker, type HostTimeoutBreakerOptions } from './host-timeout-breaker.ts'
 import { assertV9BrokerAdmissible, buildV9Grant, markV9InvestigationPhase, recordV9OriginCoverage, seedV9BreakerFromPriorQuarantine, v9PersonaOriginScope, type V9PriorQuarantine } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
@@ -86,7 +87,6 @@ const CTRL_LINE_RE = /ctrl\s*=\s*await\s+ch\.control\([^\n]+/
 const AS_FIELD_RE = /\bas:\s*"([^"]+)"/
 const SDK_DIR = resolveAppAsset('worker/kovo_verify', import.meta.url)
 
-const isNamedPersona = (p?: string): p is string => Boolean(p && p.trim() && !/^(?:anon|anonymous)$/i.test(p.trim()))
 const isKernelBindingLeaf = (raw: string): boolean => {
   const t = raw.trim()
   return t.length >= 16 || STRUCTURED_LEAF_RE.test(t) || (UPPER_RE.test(t) && LOWER_RE.test(t))
@@ -159,15 +159,22 @@ export function compileV9TraceScript(params: {
   readbackExchangeId?: string
   allowedPersonas: string[]
   personaMetadata: readonly PersonaMetadataInput[]
+  /** Grant persona -> broker `originAllowlist`; when set, no request is ever bound to a persona its origin does not admit. */
+  personaOriginScopes?: V9PersonaOriginScopes
 }): { script?: string; reason?: string } {
-  const { draft, matched, vulnClass, compileExchanges, readbackExchangeId, allowedPersonas, personaMetadata } = params
+  const { draft, matched, vulnClass, readbackExchangeId, personaMetadata, personaOriginScopes: scopes } = params
+  const termOrigin = draft.terminal.origin, admitsTerm = (p?: string): p is string => isNamedPersona(p) && v9PersonaAdmitsOrigin(scopes, p, termOrigin)
+  const scoped = scopeV9TraceInputs({ draft, matched, compileExchanges: params.compileExchanges, allowedPersonas: params.allowedPersonas, scopes })
+  if ('reason' in scoped) return { reason: scoped.reason }
+  const { compileExchanges, allowedPersonas } = scoped
+  const guard = (raw: string): string => scopeV9ScriptPersonas(raw, termOrigin, scopes).script
   const byId = new Map(compileExchanges.map(ex => [ex.exchangeId, ex] as const))
   const termHop = draft.hops[draft.hops.length - 1]
   const termUsesCap = (termHop?.consumedCapabilities.length ?? 0) > 0
-  let effAttacker = (!termUsesCap && isNamedPersona(termHop?.personaId))
+  let effAttacker = (!termUsesCap && admitsTerm(termHop?.personaId))
     ? termHop.personaId
-    : ([...draft.hops].reverse().find(h => isNamedPersona(h.personaId))?.personaId
-      ?? (isNamedPersona(draft.control.request.personaId) ? draft.control.request.personaId : undefined))
+    : ([...draft.hops].reverse().find(h => admitsTerm(h.personaId))?.personaId
+      ?? (admitsTerm(draft.control.request.personaId) ? draft.control.request.personaId : undefined))
   let curIds = [...matched.exchangeIds], ctrlExId = matched.controlExchangeId, resetCtrl = false
   const terminalId = matched.terminalExchangeId ?? curIds[curIds.length - 1]
   const title = `v9 ${vulnClass} on ${draft.terminal.method} ${draft.terminal.path}`
@@ -185,7 +192,7 @@ export function compileV9TraceScript(params: {
       exchanges: compileExchanges, allowedPersonas, personaMetadata, runOrigin: draft.terminal.origin,
     })
     if (!compiled.ok || !compiled.script) return { reason: `compile: ${compiled.uncompilableReasons.join('; ') || 'failed'}` }
-    const script = compiled.script
+    const script = guard(compiled.script)
     const prunedIds = new Set<string>()
     for (const w of compiled.warnings) { const m = PRUNED_EX_RE.exec(w); if (m?.[1]) prunedIds.add(m[1]) }
     const surviving = curIds.filter(id => !prunedIds.has(id) && id !== ctrlExId && id !== readbackExchangeId).map(id => byId.get(id)).filter((e): e is RecordedRequestExchange => Boolean(e))
@@ -246,7 +253,7 @@ export function compileV9TraceScript(params: {
         if (mutEx) {
           const ctrlEx = ctrlExId ? byId.get(ctrlExId) : undefined
           const safeCtrl = ctrlEx && ctrlEx.persona?.trim().toLowerCase() === termP.toLowerCase() ? ctrlEx : undefined
-          return { script: buildSameActorStateTransitionScript({ mutEx, termEx, ...(safeCtrl ? { ctrlEx: safeCtrl } : {}), vulnClass, persona: termP, runOrigin: draft.terminal.origin, title }) }
+          return { script: guard(buildSameActorStateTransitionScript({ mutEx, termEx, ...(safeCtrl ? { ctrlEx: safeCtrl } : {}), vulnClass, persona: termP, runOrigin: draft.terminal.origin, title })) }
         }
       }
     }
@@ -566,6 +573,7 @@ function createV9KernelVerifier(
   const personaMetadata: PersonaMetadataInput[] = [...(grant.personas?.values() ?? [])].map(p => ({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef }))
   const compositeOpts = buildCompositeVerifyOptionsFromGrant(grant)
   const allowedPersonas: string[] = [...new Set([...(compositeOpts?.attackerPersonas ?? [...(grant.personas?.keys() ?? [])]), ...(compositeOpts?.dualTenantAbacPersonas ?? [])])]
+  const personaOriginScopes = v9PersonaOriginScopesFromGrant(grant)
 
   return async ({ draft, asset, invariant }) => {
     const actorHandle = draft.hops[draft.hops.length - 1]?.personaId
@@ -597,7 +605,9 @@ function createV9KernelVerifier(
     }
 
     if (verifyBackend && recordedExchanges.length > 0 && matched.exchangeIds.length > 0) {
-      const derivedScript = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas })
+      const termAllowedPersonas = allowedPersonas.filter(h => v9PersonaAdmitsOrigin(personaOriginScopes, h, draft.terminal.origin))
+      const derivedRaw = buildDerivedCryptoVerifyScript({ draft, recordedExchanges, matchedExchangeIds: matched.exchangeIds, controlExchangeId: matched.controlExchangeId, vulnClass, allowedPersonas: termAllowedPersonas })
+      const derivedScript = derivedRaw ? scopeV9ScriptPersonas(derivedRaw, draft.terminal.origin, personaOriginScopes).script : null
       const termHopP = draft.hops[draft.hops.length - 1]?.personaId
       const attackerPersona = isNamedPersona(termHopP) ? termHopP : [...draft.hops].reverse().find(h => isNamedPersona(h.personaId))?.personaId
       let compileExchanges = recordedExchanges, readbackExchangeId = matched.readbackExchangeId
@@ -616,7 +626,7 @@ function createV9KernelVerifier(
       const compiled = derivedScript ? null : compileV9TraceScript({
         draft, matched, vulnClass, compileExchanges,
         ...(readbackExchangeId ? { readbackExchangeId } : {}),
-        allowedPersonas, personaMetadata,
+        allowedPersonas, personaMetadata, personaOriginScopes,
       })
       const script = derivedScript ?? compiled?.script
       if (!script) scriptReason = compiled?.reason ?? 'compile: failed'

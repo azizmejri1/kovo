@@ -188,14 +188,27 @@ export function multiRepoPackBudget(repoCount: number, baseFiles: number, baseCh
   }
 }
 
+/** Basename stems of conventional entry/bootstrap files (preferred as a repo's round-1 floor file on score ties). */
+const ENTRY_FILE_STEMS: ReadonlySet<string> = new Set(['index', 'main', 'server', 'app', 'worker', 'handler', 'handlers', 'routes', 'router', 'api', 'mod', 'lib', 'cli'])
+const FLOOR_SOURCE_EXT: readonly string[] = ['.ts', '.tsx', '.js', '.mjs', '.cjs', '.py', '.go']
+
+/** Round-1 floor rank bonus for a repo's best file: conventional entry files and primary-language sources beat leaf helpers. */
+export function entryFileFloorBonus(relPath: string): number {
+  const lower = relPath.toLowerCase(), base = lower.slice(lower.lastIndexOf('/') + 1), dot = base.lastIndexOf('.')
+  const stem = dot > 0 ? base.slice(0, dot) : base, ext = dot > 0 ? base.slice(dot) : ''
+  return (ENTRY_FILE_STEMS.has(stem) ? 5 : 0) + (FLOOR_SOURCE_EXT.includes(ext) ? 2 : 0) - Math.min(4, lower.split('/').length - 1)
+}
+
 /**
- * Round-robin interleave of per-repo groups: every repo's positive-signal items are dealt before any
- * repo's zero/negative-signal items, so a single large repo can never monopolise a global cap. Groups are
- * ordered by `groupPriority` (e.g. live-origin binding strength), then by best item score, then by key.
+ * Round-robin interleave of per-repo groups. Round 1 is a per-repo FLOOR: every group's single best item
+ * (by `scoreOf`, ties broken by `floorTieBreak`, e.g. {@link entryFileFloorBonus}) is dealt first regardless of
+ * sign, so a code-only repo with zero route-scored files is never starved by route-heavy siblings under a global
+ * cap. The remaining items follow tiered: every repo's positive-signal items before any repo's zero/negative
+ * tail. Groups are ordered by `groupPriority` (e.g. live-origin binding strength), then best item score, then key.
  */
 export function interleaveFairShare<T>(
   items: readonly T[], groupOf: (item: T) => string, scoreOf: (item: T) => number,
-  groupPriority?: ReadonlyMap<string, number>,
+  groupPriority?: ReadonlyMap<string, number>, floorTieBreak?: (item: T) => number,
 ): T[] {
   const groups = new Map<string, T[]>()
   for (const it of items) { const k = groupOf(it); const arr = groups.get(k); if (arr) arr.push(it); else groups.set(k, [it]) }
@@ -203,9 +216,17 @@ export function interleaveFairShare<T>(
   const ordered = [...groups.entries()]
     .map(([key, arr]) => ({ key, arr, top: arr.reduce((m, it) => Math.max(m, scoreOf(it)), -Infinity), prio: groupPriority?.get(key) ?? 0 }))
     .sort((a, b) => b.prio - a.prio || b.top - a.top || lowerCmp(a.key, b.key))
-  const out: T[] = []
+  const out: T[] = [], floorIdx = ordered.map(g => {
+    let bestIdx = 0
+    for (let i = 1; i < g.arr.length; i += 1) {
+      const it = g.arr[i]!, best = g.arr[bestIdx]!, d = scoreOf(it) - scoreOf(best)
+      if (d > 0 || (d === 0 && floorTieBreak !== undefined && floorTieBreak(it) > floorTieBreak(best))) bestIdx = i
+    }
+    out.push(g.arr[bestIdx]!)
+    return bestIdx
+  })
   for (const tier of [(s: number) => s > 0, (s: number) => s <= 0]) {
-    const queues = ordered.map(g => g.arr.filter(it => tier(scoreOf(it))))
+    const queues = ordered.map((g, gi) => g.arr.filter((it, i) => i !== floorIdx[gi] && tier(scoreOf(it))))
     for (let round = 0; queues.some(q => round < q.length); round += 1) for (const q of queues) if (round < q.length) out.push(q[round]!)
   }
   return out

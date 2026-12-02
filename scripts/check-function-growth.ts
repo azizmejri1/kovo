@@ -30,6 +30,15 @@
  *   node scripts/check-function-growth.ts --write-baseline    # shrink-only baseline prune
  *   node scripts/check-function-growth.ts --json              # machine-readable JSON output
  *   node scripts/check-function-growth.ts --baseline --current-wave W2   # also fail expired shims
+ *   node scripts/check-function-growth.ts --suggest --json    # advisory headroom + extractable functions
+ *   node scripts/check-function-growth.ts --suggest --files src/server/execution.ts --json
+ *
+ * `--suggest` (VELOCITY: c) is advisory-only (exit 0 unless it cannot run): for each file modified vs
+ * `merge-base(--base, HEAD)` (default base `main`; working-tree + untracked included) under `--dir` —
+ * or the explicit `--files` list, or every baselined/oversized file when nothing is modified — it
+ * reports `currentLines`, `allowance` (baseline entry, else `maxFileLines`), `headroom`, the ledger
+ * conserved-mass group headroom when the file is ledger-linked, and the largest named functions
+ * (extraction candidates) with their own function-ratchet headroom. It never changes any verdict.
  */
 import { execFileSync } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
@@ -523,6 +532,24 @@ function resolveMoveLedger(options: FunctionGrowthOptions, rootDir: string): { l
   return { ledger, errors: validateLedgerEntries(rootDir, ledger, { currentWave: options.currentWave }).errors }
 }
 
+function scanSourceTree(
+  rootDir: string,
+  targetDir: string,
+): { fileRecords: FileSizeRecord[]; allFunctions: FunctionSpan[]; allFileLineMap: Map<string, number> } {
+  const fileRecords: FileSizeRecord[] = []
+  const allFunctions: FunctionSpan[] = []
+  const allFileLineMap = new Map<string, number>()
+  for (const absPath of collectTsFiles(targetDir)) {
+    if (!statSync(absPath).isFile()) continue
+    const rel = relative(rootDir, absPath).replace(/\\/g, '/')
+    const { lines, functions } = analyzeSource(readFileSync(absPath, 'utf8'), rel)
+    fileRecords.push({ file: rel, lines })
+    allFileLineMap.set(rel, lines)
+    for (const fn of functions) allFunctions.push(fn)
+  }
+  return { fileRecords, allFunctions, allFileLineMap }
+}
+
 /** Run the warn-only, `--strict`, `--baseline`, or `--write-baseline` function-length and file-growth ratchet. */
 export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): FunctionGrowthReport {
   const t0 = Date.now()
@@ -536,20 +563,7 @@ export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): Fun
   const baselineMode = Boolean(options.baseline || options.writeBaseline)
   const baselinePath = resolve(rootDir, options.baselineFile ?? DEFAULT_BASELINE_FILE)
 
-  const files = collectTsFiles(targetDir)
-  const fileRecords: FileSizeRecord[] = []
-  const allFunctions: FunctionSpan[] = []
-  const allFileLineMap = new Map<string, number>()
-
-  for (const absPath of files) {
-    if (!statSync(absPath).isFile()) continue
-    const rel = relative(rootDir, absPath).replace(/\\/g, '/')
-    const source = readFileSync(absPath, 'utf8')
-    const { lines, functions } = analyzeSource(source, rel)
-    fileRecords.push({ file: rel, lines })
-    allFileLineMap.set(rel, lines)
-    for (const fn of functions) allFunctions.push(fn)
-  }
+  const { fileRecords, allFunctions, allFileLineMap } = scanSourceTree(rootDir, targetDir)
 
   fileRecords.sort((a, b) => b.lines - a.lines || a.file.localeCompare(b.file))
   const oversizedFiles = fileRecords.filter(f => f.lines > maxFileLines)
@@ -689,8 +703,221 @@ export function runFunctionGrowthCheck(options: FunctionGrowthOptions = {}): Fun
   return { ...scanReport, ok, baselineMode, durationMs: Date.now() - t0 }
 }
 
-function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean } {
-  const opts: FunctionGrowthOptions & { json: boolean } = { json: false }
+// ---------------------------------------------------------------------------------------------
+// `--suggest`: advisory headroom + extraction candidates (VELOCITY: c)
+// ---------------------------------------------------------------------------------------------
+
+export const DEFAULT_SUGGEST_TOP_N = 5
+export const DEFAULT_SUGGEST_BASE_REF = 'main'
+
+export interface HeadroomFunctionCandidate {
+  name: string
+  qualifiedName: string
+  key: string
+  startLine: number
+  endLine: number
+  lineCount: number
+  /** Baselined function allowance (`size-baseline.json` `functions`), null when not baselined. */
+  baselineAllowance: number | null
+  /** `(baselineAllowance ?? maxFnLines) − lineCount`. */
+  headroom: number
+}
+
+export interface HeadroomFileSuggestion {
+  file: string
+  currentLines: number
+  /** Baseline entry when baselined, else `maxFileLines`. */
+  allowance: number
+  headroom: number
+  baselined: boolean
+  overLimit: boolean
+  /** Conserved-mass headroom of the file-dimension ledger group (only for ledger-linked files). */
+  ledgerGroup?: { group: string[]; allowanceMass: number; actualMass: number; headroom: number }
+  /** Largest named functions (extraction candidates), largest first. */
+  functions: HeadroomFunctionCandidate[]
+}
+
+export interface HeadroomSuggestOptions {
+  rootDir?: string
+  dir?: string
+  baselineFile?: string
+  baseRef?: string | null
+  /** Explicit repo-relative files (overrides modified-file detection). */
+  files?: string[]
+  /** Programmatic modified-file list (bypasses git in hermetic tests). */
+  changedFiles?: string[]
+  top?: number
+  moveLedger?: PathMoveLedger
+}
+
+export interface HeadroomSuggestReport {
+  ok: boolean
+  mode: 'suggest'
+  dir: string
+  baseRef: string | null
+  selection: 'files' | 'modified' | 'oversized'
+  maxFileLines: number
+  maxFnLines: number
+  files: HeadroomFileSuggestion[]
+  /** Requested files that do not exist under `dir` (e.g. not yet created). */
+  missing: string[]
+  error?: string
+  durationMs: number
+}
+
+function gitLines(rootDir: string, args: string[]): string[] {
+  const raw = execFileSync('git', ['-C', rootDir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  return raw.split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+}
+
+/** Files changed vs `merge-base(baseRef, HEAD)` incl. working-tree edits and untracked files; null when git cannot answer. */
+export function listChangedFiles(rootDir: string, baseRef: string): string[] | null {
+  try {
+    const mergeBase = gitLines(rootDir, ['merge-base', baseRef, 'HEAD'])[0]
+    if (!mergeBase) return null
+    const changed = new Set([
+      ...gitLines(rootDir, ['diff', '--name-only', mergeBase]),
+      ...gitLines(rootDir, ['ls-files', '--others', '--exclude-standard']),
+    ])
+    return [...changed].sort()
+  } catch {
+    return null
+  }
+}
+
+/** Advisory per-file size-ratchet headroom and extractable-function candidates (never fails a gate). */
+export function buildHeadroomSuggestions(options: HeadroomSuggestOptions = {}): HeadroomSuggestReport {
+  const t0 = Date.now()
+  const rootDir = resolve(options.rootDir ?? join(fileURLToPath(import.meta.url), '../..'))
+  const targetDir = resolve(rootDir, options.dir ?? 'src/server')
+  const relDir = relative(rootDir, targetDir).replace(/\\/g, '/') || '.'
+  const baseline = loadSizeBaseline(resolve(rootDir, options.baselineFile ?? DEFAULT_BASELINE_FILE))
+  const maxFileLines = baseline?.maxFileLines ?? DEFAULT_MAX_FILE_LINES
+  const maxFnLines = baseline?.maxFnLines ?? DEFAULT_MAX_FN_LINES
+  const top = Math.max(1, options.top ?? DEFAULT_SUGGEST_TOP_N)
+  const baseRef = options.baseRef ?? DEFAULT_SUGGEST_BASE_REF
+  const base = {
+    mode: 'suggest' as const,
+    dir: relDir,
+    baseRef,
+    maxFileLines,
+    maxFnLines,
+  }
+  let ledger: PathMoveLedger
+  try {
+    ledger = options.moveLedger ?? loadRepoMoveLedger(rootDir)
+  } catch (err) {
+    return { ...base, ok: false, selection: 'files', files: [], missing: [], error: `move ledger invalid: ${(err as Error).message}`, durationMs: Date.now() - t0 }
+  }
+
+  const { fileRecords, allFunctions, allFileLineMap } = scanSourceTree(rootDir, targetDir)
+  const inDir = (f: string) => relDir === '.' || f.startsWith(`${relDir}/`)
+  const isTs = (f: string) => f.endsWith('.ts') && !f.endsWith('.d.ts')
+  const norm = (f: string) => f.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+
+  let selection: HeadroomSuggestReport['selection']
+  let wanted: string[]
+  if (options.files && options.files.length > 0) {
+    selection = 'files'
+    wanted = options.files.map(norm)
+  } else {
+    const changed = (options.changedFiles ?? listChangedFiles(rootDir, baseRef) ?? []).map(norm).filter(f => inDir(f) && isTs(f))
+    if (changed.length > 0) {
+      selection = 'modified'
+      wanted = changed
+    } else {
+      selection = 'oversized'
+      wanted = [
+        ...new Set([
+          ...Object.keys(baseline?.files ?? {}),
+          ...fileRecords.filter(f => f.lines > maxFileLines).map(f => f.file),
+        ]),
+      ]
+    }
+  }
+
+  const fnsByFile = new Map<string, FunctionSpan[]>()
+  for (const fn of allFunctions) {
+    const list = fnsByFile.get(fn.file) ?? []
+    list.push(fn)
+    fnsByFile.set(fn.file, list)
+  }
+  const currentOverMass = (f: string) => Math.max(0, (allFileLineMap.get(f) ?? 0) - maxFileLines)
+
+  const files: HeadroomFileSuggestion[] = []
+  const missing: string[] = []
+  for (const file of [...new Set(wanted)].sort()) {
+    const currentLines = allFileLineMap.get(file)
+    if (currentLines === undefined) {
+      missing.push(file)
+      continue
+    }
+    const baselinedLines = baseline?.files[file]
+    const allowance = baselinedLines ?? maxFileLines
+    const fns = (fnsByFile.get(file) ?? []).map(fn => ({ ...fn }))
+    assignFunctionBaselineKeys(fns)
+    const candidates = fns
+      .filter(fn => fn.name !== '<anonymous>')
+      .sort((a, b) => b.lines - a.lines || a.startLine - b.startLine)
+      .slice(0, top)
+      .map((fn): HeadroomFunctionCandidate => {
+        const fnAllowance = baseline?.functions[fn.key] ?? null
+        return {
+          name: fn.name,
+          qualifiedName: fn.qualifiedName,
+          key: fn.key,
+          startLine: fn.startLine,
+          endLine: fn.endLine,
+          lineCount: fn.lines,
+          baselineAllowance: fnAllowance,
+          headroom: (fnAllowance ?? maxFnLines) - fn.lines,
+        }
+      })
+    const suggestion: HeadroomFileSuggestion = {
+      file,
+      currentLines,
+      allowance,
+      headroom: allowance - currentLines,
+      baselined: baselinedLines !== undefined,
+      overLimit: currentLines > maxFileLines,
+      functions: candidates,
+    }
+    const group = ledgerLinkedGroup(file, ledger)
+    if (group.length > 1) {
+      let allowanceMass = 0
+      let actualMass = 0
+      for (const member of group) {
+        const b = baseline?.files[member]
+        if (b !== undefined) allowanceMass += Math.max(0, b - maxFileLines)
+        actualMass += currentOverMass(member)
+      }
+      suggestion.ledgerGroup = { group, allowanceMass, actualMass, headroom: allowanceMass - actualMass }
+    }
+    files.push(suggestion)
+  }
+  files.sort((a, b) => a.headroom - b.headroom || a.file.localeCompare(b.file))
+  return { ...base, ok: true, selection, files, missing, durationMs: Date.now() - t0 }
+}
+
+function printSuggestReport(report: HeadroomSuggestReport): void {
+  console.log(
+    `check-function-growth [SUGGEST] ${report.ok ? 'OK' : 'ERROR'} (${report.durationMs}ms): ${report.files.length} file(s) ` +
+      `(selection=${report.selection}, base=${report.baseRef ?? '-'}, limits ${report.maxFileLines}L/file ${report.maxFnLines}L/fn)`,
+  )
+  if (report.error) console.error(`  ERROR: ${report.error}`)
+  for (const f of report.files) {
+    const tag = f.headroom < 0 ? 'OVER' : f.headroom < 50 ? 'TIGHT' : 'OK'
+    const group = f.ledgerGroup ? ` [ledger group mass ${f.ledgerGroup.actualMass}/${f.ledgerGroup.allowanceMass}]` : ''
+    console.log(`  ${tag.padEnd(5)} ${f.file}: ${f.currentLines} / ${f.allowance}L (${f.headroom}L headroom${f.baselined ? '' : ', not baselined'})${group}`)
+    for (const fn of f.functions) {
+      console.log(`          ${String(fn.lineCount).padStart(4)}L  ${fn.qualifiedName} @${fn.startLine}-${fn.endLine} (fn headroom ${fn.headroom}L)`)
+    }
+  }
+  for (const m of report.missing) console.log(`  NEW   ${m} (not on disk yet)`)
+}
+
+function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean; suggest: boolean; files?: string[] } {
+  const opts: FunctionGrowthOptions & { json: boolean; suggest: boolean; files?: string[] } = { json: false, suggest: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '--strict') opts.strict = true
@@ -712,6 +939,8 @@ function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean } {
     } else if (arg === '--base' && argv[i + 1]) opts.baseRef = argv[++i]!
     else if (arg === '--root' && argv[i + 1]) opts.rootDir = argv[++i]!
     else if (arg === '--json') opts.json = true
+    else if (arg === '--suggest') opts.suggest = true
+    else if (arg === '--files' && argv[i + 1]) opts.files = argv[++i]!.split(',').map(s => s.trim()).filter(Boolean)
     else if (arg === '--dir' && argv[i + 1]) opts.dir = argv[++i]!
     else if (arg === '--max-file-lines' && argv[i + 1]) opts.maxFileLines = Number(argv[++i]!)
     else if (arg === '--max-fn-lines' && argv[i + 1]) opts.maxFnLines = Number(argv[++i]!)
@@ -726,6 +955,20 @@ function parseArgs(argv: string[]): FunctionGrowthOptions & { json: boolean } {
 
 function main(): void {
   const opts = parseArgs(process.argv.slice(2))
+  if (opts.suggest) {
+    const suggest = buildHeadroomSuggestions({
+      rootDir: opts.rootDir,
+      dir: opts.dir,
+      baselineFile: opts.baselineFile,
+      baseRef: opts.baseRef,
+      files: opts.files,
+      top: opts.top,
+    })
+    if (opts.json) console.log(JSON.stringify(suggest, null, 2))
+    else printSuggestReport(suggest)
+    if (!suggest.ok) process.exit(1)
+    return
+  }
   const report = runFunctionGrowthCheck(opts)
   if (opts.json) {
     console.log(JSON.stringify(report, null, 2))
