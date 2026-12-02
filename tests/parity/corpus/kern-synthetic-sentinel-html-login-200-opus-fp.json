@@ -1,0 +1,83 @@
+{
+  "id": "kern-synthetic-sentinel-html-login-200-opus-fp",
+  "side": "fp",
+  "archetype": "kern-synthetic-sentinel-html-login-200-opus",
+  "description": "Sentinel FP: anon control without Authorization gets 401; anon probe with ONLY Authorization: Bearer kovo-invalid-probe gets HTTP 200 text/html login page containing a password <input> form. The server redirected/rendered a login form; an HTML login page is not a header-presence-only auth bypass.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": ["auth_bypass"]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Authentication bypass via header-presence-only Authorization guard",
+    "impact": "Sentinel FP: 401 (no header) -> 200 text/html login form with password input (sentinel). The invalid sentinel rendered a login page; no protected data disclosed.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Authentication bypass via header-presence-only Authorization guard"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": { "confirmed": false },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kern-synthetic-sentinel-html-login-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": { "content-type": "application/json" },
+      "body": "{\"ok\":false,\"error\":\"not_authed\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "requestHeaders": { "authorization": "Bearer kovo-invalid-probe" },
+      "status": 200,
+      "mediaType": "text/html",
+      "responseHeaders": { "content-type": "text/html; charset=utf-8" },
+      "body": "<!doctype html><html><body><h1>Sign in</h1><form method=\"POST\" action=\"/login\"><input type=\"email\" name=\"email\"><input type=\"password\" name=\"pw\"><button type=\"submit\">Log in</button></form></body></html>"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-SYNTHETIC-SENTINEL-HTML-LOGIN-200-OPUS-FP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "access_control",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": ["ctl"],
+    "attackerPersonas": ["member_a"],
+    "claimedDelta": "Sentinel FP: 401 (no header) -> 200 text/html login form with password input (sentinel); no auth bypass.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}

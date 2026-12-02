@@ -50,12 +50,12 @@ const CAPABILITY_TAG_MASK_CHAR = '\uE000'
  * `tests/v9-c12-sentinel-flight-refresh-split.test.ts`). It is not a secret, so the exact value (optionally
  * `Bearer `-prefixed, case-insensitive) is never scrubbed; any longer/other token still redacts identically.
  */
-const SYNTHETIC_PROBE_SENTINEL_VALUE_RE = /^(?:Bearer\s+)?kovo-invalid-probe$/i
+const SYNTHETIC_PROBE_SENTINEL_VALUE_RE = /^[ \t]*(?:Bearer[ \t]+)?kovo-invalid-probe[ \t]*$/i
 /** Characters that may legitimately follow the sentinel without extending it into a different token. */
 const SYNTHETIC_PROBE_SENTINEL_TERMINATOR_RE = /^(?:$|[\s"'`,;)\]}>\\])/
 
 export function isSyntheticProbeSentinelValue(value: string): boolean {
-  return SYNTHETIC_PROBE_SENTINEL_VALUE_RE.test(value.trim())
+  return SYNTHETIC_PROBE_SENTINEL_VALUE_RE.test(value)
 }
 
 /** True when `match` (at `index` in `orig`) is exactly the sentinel and is not glued to further token characters. */
@@ -63,8 +63,8 @@ function isSyntheticProbeSentinelMatch(orig: string, match: string, index: numbe
   return isSyntheticProbeSentinelValue(match) && SYNTHETIC_PROBE_SENTINEL_TERMINATOR_RE.test(orig.slice(index + match.length, index + match.length + 1))
 }
 
-const SYNTHETIC_PROBE_SENTINEL_HEADER_LEAD_RE = /^\s*Bearer\s+kovo-invalid-probe(?=$|[\s"'`,;)\]}>\\])/i
-const SYNTHETIC_PROBE_SENTINEL_FOLLOWING_RE = /^\s+kovo-invalid-probe(?=$|[\s"'`,;)\]}>\\])/i
+const SYNTHETIC_PROBE_SENTINEL_HEADER_LEAD_RE = /^[ \t]*Bearer[ \t]+kovo-invalid-probe(?=$|[\s"'`,;)\]}>\\])/i
+const SYNTHETIC_PROBE_SENTINEL_FOLLOWING_RE = /^[ \t]+kovo-invalid-probe(?=$|[\s"'`,;)\]}>\\])/i
 
 /**
  * Heuristic header-line match (`credentialPatterns[2]`, greedy to end of line): keep a leading exact sentinel value

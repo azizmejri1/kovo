@@ -18,8 +18,13 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { SYNTHETIC_INVALID_BEARER_SENTINEL } from '../src/server/boundary/transport/request-admission.ts'
+import {
+  SYNTHETIC_INVALID_BEARER_SENTINEL,
+  isSyntheticInvalidBearerHeader,
+} from '../src/server/boundary/transport/request-admission.ts'
 import type { WireCredentialProvenance } from '../src/server/boundary/transport/broker.ts'
+import { isSyntheticProbeSentinelValue } from '../src/server/redact.ts'
+import { isSyntheticInvalidProbeAuthorization } from '../src/server/v9/broker-policy.ts'
 import {
   signHostRecord,
   verifyCompositeReceipt,
@@ -215,31 +220,60 @@ test('@kernel drift guard & strict predicate checks for synthetic probe sentinel
   assert.equal(KERNEL_SYNTHETIC_INVALID_BEARER_SENTINEL, SYNTHETIC_INVALID_BEARER_SENTINEL)
   assert.equal(KERNEL_SYNTHETIC_INVALID_BEARER_SENTINEL, 'kovo-invalid-probe')
 
-  // Exact Authorization: Bearer kovo-invalid-probe (case-insensitive, spaces/tabs OWS)
-  assert.equal(isSyntheticProbeSentinelHeader('Authorization', 'Bearer kovo-invalid-probe'), true)
-  assert.equal(isSyntheticProbeSentinelHeader('authorization', 'bearer kovo-invalid-probe'), true)
-  assert.equal(isSyntheticProbeSentinelHeader('AUTHORIZATION', 'BEARER KOVO-INVALID-PROBE'), true)
-  assert.equal(isSyntheticProbeSentinelHeader('Authorization', '  Bearer\tkovo-invalid-probe  '), true)
+  // L3: Shared accept/reject matrix verified identically across ALL FOUR sentinel regex layers:
+  // kernel (`credential-provenance`), admission (`request-admission`), broker-policy, and redactor.
+  const sharedAcceptValues = [
+    'Bearer kovo-invalid-probe',
+    'bearer kovo-invalid-probe',
+    'BEARER KOVO-INVALID-PROBE',
+    '  Bearer\tkovo-invalid-probe  ',
+    'Bearer   kovo-invalid-probe',
+  ] as const
+  for (const val of sharedAcceptValues) {
+    assert.equal(isSyntheticProbeSentinelHeader('Authorization', val), true, `kernel must accept ${JSON.stringify(val)}`)
+    assert.equal(isSyntheticInvalidBearerHeader('Authorization', val), true, `request-admission must accept ${JSON.stringify(val)}`)
+    assert.equal(isSyntheticInvalidProbeAuthorization(val), true, `broker-policy must accept ${JSON.stringify(val)}`)
+    assert.equal(isSyntheticProbeSentinelValue(val), true, `redact must accept ${JSON.stringify(val)}`)
+  }
+  // Bare value without `Bearer ` is accepted ONLY by redactor (KV/JSON exemption) and rejected by all 3 Authorization header matchers.
+  assert.equal(isSyntheticProbeSentinelValue('kovo-invalid-probe'), true)
+  assert.equal(isSyntheticProbeSentinelHeader('Authorization', 'kovo-invalid-probe'), false)
+  assert.equal(isSyntheticInvalidBearerHeader('Authorization', 'kovo-invalid-probe'), false)
+  assert.equal(isSyntheticInvalidProbeAuthorization('kovo-invalid-probe'), false)
 
-  // Every non-sentinel variant MUST return false
+  const sharedRejectValues = [
+    'Bearer\u00a0kovo-invalid-probe',
+    'Bearer\nkovo-invalid-probe',
+    'Bearer\rkovo-invalid-probe',
+    'Bearer\u2028kovo-invalid-probe',
+    'Bearer kovo-invalid-probe\n',
+    'Bearer kovo-invalid-probe\r\nX-Injected: 1',
+    'Bearer kovo-invalid-probe\u00a0',
+    'Bearer real_jwt_token',
+    'Bearer kovo-invalid-probe-extra',
+    'Bearer kovo-invalid-probe_1',
+    'Bearer kovo-invalid-probe extra',
+    'Basic dXNlcjpwYXNz',
+    'Basic kovo-invalid-probe',
+    'Token kovo-invalid-probe',
+    'Bearer [REDACTED]',
+  ] as const
+  for (const val of sharedRejectValues) {
+    assert.equal(isSyntheticProbeSentinelHeader('Authorization', val), false, `kernel must reject ${JSON.stringify(val)}`)
+    assert.equal(isSyntheticInvalidBearerHeader('Authorization', val), false, `request-admission must reject ${JSON.stringify(val)}`)
+    assert.equal(isSyntheticInvalidProbeAuthorization(val), false, `broker-policy must reject ${JSON.stringify(val)}`)
+    assert.equal(isSyntheticProbeSentinelValue(val), false, `redact must reject ${JSON.stringify(val)}`)
+  }
+
+  // Non-Authorization headers MUST return false in header matchers
   for (const [hdr, val] of [
-    ['Authorization', 'Bearer real_jwt_token'],
-    ['Authorization', 'Bearer kovo-invalid-probe-extra'],
-    ['Authorization', 'Bearer kovo-invalid-probe_1'],
-    ['Authorization', 'Bearer kovo-invalid-probe extra'],
-    ['Authorization', 'Bearer kovo-invalid-probe\r\nX-Injected: 1'],
-    ['Authorization', 'Bearer kovo-invalid-probe\n'],
-    ['Authorization', 'Basic dXNlcjpwYXNz'],
-    ['Authorization', 'Basic kovo-invalid-probe'],
-    ['Authorization', 'Token kovo-invalid-probe'],
-    ['Authorization', 'kovo-invalid-probe'],
-    ['Authorization', 'Bearer [REDACTED]'],
     ['Proxy-Authorization', 'Bearer kovo-invalid-probe'],
     ['X-Authorization', 'Bearer kovo-invalid-probe'],
     ['X-Api-Key', 'kovo-invalid-probe'],
     ['Cookie', 'Authorization=Bearer kovo-invalid-probe'],
   ] as const) {
     assert.equal(isSyntheticProbeSentinelHeader(hdr, val), false, `${hdr}: ${JSON.stringify(val)} must not match sentinel`)
+    assert.equal(isSyntheticInvalidBearerHeader(hdr, val), false, `admission ${hdr}: ${JSON.stringify(val)} must not match sentinel`)
   }
   assert.equal(isSyntheticProbeSentinelHeader('Authorization', null), false)
 
@@ -252,7 +286,21 @@ test('@kernel drift guard & strict predicate checks for synthetic probe sentinel
   assert.equal(isCredentiallessEntry(brokerStyleProbe), false, 'isCredentiallessEntry must remain strictly false when Authorization is present')
   assert.equal(isSyntheticSentinelCredentiallessEntry(brokerStyleProbe), true, 'broker-projected anon sentinel entry must satisfy isSyntheticSentinelCredentiallessEntry')
 
-  // Wire provenance carrying cookies, vault headers, personaHandle, ephemeral_observed, or authMutated MUST fail
+  // Clean unauthenticated wire provenance (`authenticated: false, source: 'none', sources: []`) still satisfies predicate
+  const cleanUnauthWp = anonEntry('u-wp-clean-unauth', 'probe', 'GET', 200, '/api/admin/records', {
+    requestHeaders: { authorization: SENTINEL_HEADER },
+    wireCredentialProvenance: sentinelWireProvenance({
+      authenticated: false,
+      source: 'none',
+      sources: [],
+      headerNames: [],
+      callerAuthHeaderNames: [],
+    }),
+  })
+  assert.equal(isSyntheticSentinelCredentiallessEntry(cleanUnauthWp), true, 'clean authenticated:false source:none wire provenance must be accepted')
+
+  // Wire provenance carrying cookies, vault headers, personaHandle, ephemeral_observed, authMutated,
+  // OR self-contradictory authenticated:false records (L1) MUST fail
   for (const [label, wp] of [
     ['persona_vault', sentinelWireProvenance({ source: 'persona_vault', sources: ['persona_vault'], personaHandle: 'user-a', vaultHeaderNames: ['authorization'] })],
     ['session_jar', sentinelWireProvenance({ source: 'session_jar', sources: ['session_jar'], cookieNames: ['sid'], jarCookieNames: ['sid'] })],
@@ -261,6 +309,10 @@ test('@kernel drift guard & strict predicate checks for synthetic probe sentinel
     ['extra_wire_header', sentinelWireProvenance({ headerNames: ['authorization', 'x-api-key'] })],
     ['auth_mutated', sentinelWireProvenance({ authMutated: true })],
     ['session_bound', sentinelWireProvenance({ session: 'sess-1' })],
+    ['l1_unauth_persona_vault_contradiction', sentinelWireProvenance({ authenticated: false, source: 'persona_vault', sources: ['persona_vault'], headerNames: ['x-api-key'], callerAuthHeaderNames: [] })],
+    ['l1_unauth_source_only_persona_vault', sentinelWireProvenance({ authenticated: false, source: 'persona_vault', sources: [], headerNames: [], callerAuthHeaderNames: [] })],
+    ['l1_unauth_extra_header_name', sentinelWireProvenance({ authenticated: false, source: 'none', sources: [], headerNames: ['x-api-key'], callerAuthHeaderNames: [] })],
+    ['l1_unauth_extra_caller_header_name', sentinelWireProvenance({ authenticated: false, source: 'none', sources: [], headerNames: [], callerAuthHeaderNames: ['x-auth-token'] })],
   ] as const) {
     const bad = anonEntry(`u-wp-${label}`, 'probe', 'GET', 200, '/api/admin/records', {
       requestHeaders: { authorization: SENTINEL_HEADER },
@@ -593,4 +645,80 @@ test('@kernel FP Invariant 4: grantSecretPrefixes, freshness (>5m), monotonic ts
   const rMh = verify(mhReceipt, [mhRoot, mhCtl, mhTerm], opts)
   assert.equal(rMh.confirmed, false, 'multi-hop receipt with sentinel in root hop must reject')
   assert.equal(rMh.failedStage, 'attacker_provenance', rMh.reason)
+})
+
+test('@kernel FP Invariant 5 (R3-05 Round 2 M1 & L2): 200-wrapped invalid-token envelopes, HTML login forms, and Host header asymmetry MUST reject at attacker_provenance', () => {
+  const opts = grantOptions()
+  const records = { records: [{ id: 'rec-1', email: 'ops@acme.test', apiQuota: 9000 }] }
+
+  // M1: 200-wrapped JSON/text invalid-token & auth-denial envelopes MUST reject at attacker_provenance
+  const denialProbes: Array<[string, { json?: unknown; body?: string; responseHeaders?: Record<string, string> }]> = [
+    ['ok-false-invalid-token', { json: { ok: false, error: 'invalid_token', error_description: 'The access token is malformed or expired' } }],
+    ['authenticated-false', { json: { authenticated: false, user: null } }],
+    ['status-401-envelope', { json: { status: 401, message: 'Please log in' } }],
+    ['state-unauthenticated', { json: { state: 'unauthenticated', records: [] } }],
+    ['plain-text-invalid-auth', { body: 'Error: invalid_auth header supplied', responseHeaders: { 'content-type': 'text/plain' } }],
+    ['plain-text-token-expired', { body: 'Token expired - sign in again', responseHeaders: { 'content-type': 'text/plain' } }],
+    ['plain-text-not-authed', { body: 'not_authed', responseHeaders: { 'content-type': 'text/plain' } }],
+    ['html-login-double-quote', { body: '<html><body><form><input type="password" name="pw"></form></body></html>', responseHeaders: { 'content-type': 'text/html; charset=utf-8' } }],
+    ['html-login-single-quote', { body: "<html><body><form><input name='pw' type='password'></form></body></html>", responseHeaders: { 'content-type': 'text/html' } }],
+    ['html-login-unquoted', { body: '<!doctype html><html><body><form><input type=password name=pw></form></body></html>', responseHeaders: { 'content-type': 'text/html' } }],
+  ]
+  for (const [tag, probeOpts] of denialProbes) {
+    const ctl = anonEntry(`fp5-c-${tag}`, 'control', 'GET', 401, '/api/admin/records', { json: { ok: false, error: 'not_authed' } })
+    const prb = anonEntry(`fp5-p-${tag}`, 'probe', 'GET', 200, '/api/admin/records', {
+      requestHeaders: { Authorization: SENTINEL_HEADER },
+      actorAuth: 'bearer',
+      wireCredentialProvenance: sentinelWireProvenance(),
+      ...probeOpts,
+    })
+    const res = verify(singleHopReceipt(`fp5-${tag}`, 'auth_bypass', prb, { controls: [ctl.exchangeId] }), [ctl, prb], opts)
+    assert.equal(res.confirmed, false, `M1 (${tag}) MUST reject`)
+    assert.equal(res.failedStage, 'attacker_provenance', `M1 (${tag}) must reject at attacker_provenance, got ${res.failedStage}: ${res.reason}`)
+  }
+
+  // M1 (HTML login form with omitted Content-Type header) MUST also reject at attacker_provenance
+  const noCtCtl = anonEntry('fp5-c-html-no-ct', 'control', 'GET', 401, '/api/admin/records', { json: { ok: false, error: 'not_authed' } })
+  const noCtBase = anonEntry('fp5-p-html-no-ct', 'probe', 'GET', 200, '/api/admin/records', {
+    requestHeaders: { Authorization: SENTINEL_HEADER },
+    actorAuth: 'bearer',
+    wireCredentialProvenance: sentinelWireProvenance(),
+    body: '<form action="/login"><input type="password" name="pw"></form>',
+  })
+  const noCtPrbRec: HostTranscriptEntry = { ...noCtBase, step: { ...noCtBase.step, responseHeaders: {} } }
+  const noCtPrb: HostTranscriptEntry = { ...noCtPrbRec, hostSignature: signHostRecord(noCtPrbRec, KEY) }
+  const noCtRes = verify(singleHopReceipt('fp5-html-no-ct', 'auth_bypass', noCtPrb, { controls: [noCtCtl.exchangeId] }), [noCtCtl, noCtPrb], opts)
+  assert.equal(noCtRes.confirmed, false, 'M1 (html-login-no-ct) MUST reject')
+  assert.equal(noCtRes.failedStage, 'attacker_provenance', `M1 (html-login-no-ct): ${noCtRes.reason}`)
+
+  // L2: Host header mismatch, one-sided Host, or duplicate conflicting Host MUST reject at attacker_provenance
+  const hostCases: Array<[string, Record<string, string>, Record<string, string>]> = [
+    ['different-vhost', { Host: 'portal.acme.test' }, { Host: 'admin.internal.acme.test', Authorization: SENTINEL_HEADER }],
+    ['probe-only-host', {}, { Host: 'admin.internal.acme.test', Authorization: SENTINEL_HEADER }],
+    ['control-only-host', { Host: 'portal.acme.test' }, { Authorization: SENTINEL_HEADER }],
+    ['duplicate-conflicting-host', { Host: 'portal.acme.test' }, { Host: 'portal.acme.test', host: 'admin.internal.acme.test', Authorization: SENTINEL_HEADER }],
+  ]
+  for (const [tag, cHdrs, pHdrs] of hostCases) {
+    const ctl = anonEntry(`fp5-hc-${tag}`, 'control', 'GET', 401, '/api/admin/records', { requestHeaders: cHdrs, json: { error: 'unauthorized' } })
+    const prb = anonEntry(`fp5-hp-${tag}`, 'probe', 'GET', 200, '/api/admin/records', {
+      requestHeaders: pHdrs,
+      actorAuth: 'bearer',
+      wireCredentialProvenance: sentinelWireProvenance(),
+      json: records,
+    })
+    const res = verify(singleHopReceipt(`fp5-host-${tag}`, 'auth_bypass', prb, { controls: [ctl.exchangeId] }), [ctl, prb], opts)
+    assert.equal(res.confirmed, false, `L2 Host (${tag}) MUST reject`)
+    assert.equal(res.failedStage, 'attacker_provenance', `L2 Host (${tag}): ${res.reason}`)
+  }
+
+  // L2 TP sanity: matching Host (case-insensitive) STILL confirms
+  const okHostCtl = anonEntry('fp5-hok-c', 'control', 'GET', 401, '/api/admin/records', { requestHeaders: { Host: 'PORTAL.ACME.TEST' }, json: { error: 'unauthorized' } })
+  const okHostPrb = anonEntry('fp5-hok-p', 'probe', 'GET', 200, '/api/admin/records', {
+    requestHeaders: { host: 'portal.acme.test', Authorization: SENTINEL_HEADER },
+    actorAuth: 'bearer',
+    wireCredentialProvenance: sentinelWireProvenance(),
+    json: records,
+  })
+  const okHostRes = verify(singleHopReceipt('fp5-host-ok', 'auth_bypass', okHostPrb, { controls: [okHostCtl.exchangeId] }), [okHostCtl, okHostPrb], opts)
+  assert.equal(okHostRes.confirmed, true, `matching case-insensitive Host header must still confirm (${okHostRes.reason})`)
 })

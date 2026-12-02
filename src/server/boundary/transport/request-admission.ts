@@ -55,7 +55,7 @@ export const SYNTHETIC_INVALID_BEARER_PREFIX = 'kovo-invalid-auth-probe-'
 export const SYNTHETIC_INVALID_BEARER_SENTINEL = 'kovo-invalid-probe'
 export const SYNTHETIC_INVALID_API_KEY_PREFIX = 'kovo-invalid-api-key-probe-'
 const SYNTHETIC_INVALID_BEARER_HEADER_RE = /^Bearer\s+kovo-invalid-auth-probe-[a-f0-9]{12,64}\s*$/i
-const SYNTHETIC_INVALID_PROBE_BEARER_RE = /^Bearer\s+kovo-invalid-probe\s*$/i
+const SYNTHETIC_INVALID_PROBE_BEARER_RE = /^[ \t]*Bearer[ \t]+kovo-invalid-probe[ \t]*$/i
 
 const SYNTHETIC_API_KEY_HEADER_ALLOWLIST: Readonly<Record<string, string>> = {
   'x-api-key': 'X-API-Key',
