@@ -422,7 +422,9 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
   const candidates = run.exchanges.filter(ex => DENIED_CONTROL_STATUSES.has(ex.status) && ex.origin === terminal.origin && ex.method === terminal.method &&
     resourceFamilyOf(ex.path) === family && ex.seq < terminal.seq && ex.exchangeId !== terminal.exchangeId && !keptIds.has(ex.exchangeId) &&
     !(run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)) &&
-    (!requireSameActor || validPersona(ex.personaId) === termPersona) &&
+    // Audit #8 D3: a named-persona terminal accepts a same-actor denied control (preferred) OR a clean anon denied control
+    // (no sentinel) — the contract the `verify_chain` recovery hint teaches.
+    (!requireSameActor || validPersona(ex.personaId) === termPersona || (isAnonHandle(ex.personaId) && !carriesAnonSyntheticSentinel(ex.headers, ex.personaId))) &&
     (!sentinelTerminal || (isAnonReplayPersona(ex.personaId) && !carriesAnonSyntheticSentinel(ex.headers, ex.personaId))))
   candidates.sort((a, b) => Number(validPersona(b.personaId) === preferredPersona) - Number(validPersona(a.personaId) === preferredPersona) || compareStr(chronologicalKey(a), chronologicalKey(b)))
   const observed = candidates[0]

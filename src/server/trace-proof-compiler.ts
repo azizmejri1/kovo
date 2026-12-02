@@ -3,7 +3,7 @@
  * Compiles a recorded HTTP trace + `ExploitTraceSubmission` into a Mode-A-compatible
  * TypeScript `kovo_verify` script (`<= 64 KiB`) using `ctx.chain()`. Zero app/route hardcoding.
  */
-import { isAnonSentinelOnlyRequest, isAnonSyntheticSentinelHeader } from './core/auth/replay-sentinel-header.ts'
+import { isAnonReplayPersona, isAnonSentinelOnlyRequest, isAnonSyntheticSentinelHeader } from './core/auth/replay-sentinel-header.ts'
 import { isStaticRouteLiteral } from './core/url/static-route-literal.ts'
 import { buildTerminalClassContractMap } from './oracle-spec.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from './persona-privilege.ts'
@@ -83,7 +83,13 @@ const VULN_ALIASES: Readonly<Record<string, string>> = Object.fromEntries(([
   ['cross_surface_pivot', 'cross_surface internal_pivot ssrf_pivot'],
 ] as const).flatMap(([c, list]) => list.split(' ').map(a => [a, c])))
 const HOP_BY_HOP = new Set('host content-length connection keep-alive proxy-connection transfer-encoding te trailer upgrade accept-encoding dnt'.split(' '))
-const SKIP_TAINT_HDRS = new Set([...HOP_BY_HOP, ...'authorization cookie proxy-authorization content-type accept accept-language user-agent origin referer cache-control pragma'.split(' ')])
+// Audit #6 D21: framework routing selectors (e.g. a Server Action id baked into a public page/chunk) are public build
+// constants, never capabilities — always replayed literally so they can't fabricate a value_binding hop.
+const FRAMEWORK_ROUTING_HDRS = 'next-action next-router-state-tree next-router-prefetch next-router-segment-prefetch next-url rsc'.split(' ')
+const SKIP_TAINT_HDRS = new Set([...HOP_BY_HOP, ...FRAMEWORK_ROUTING_HDRS, ...'authorization cookie proxy-authorization content-type accept accept-language user-agent origin referer cache-control pragma'.split(' ')])
+/** Audit #10 D2b: host redaction placeholder (mirrors `REDACTION_SENTINEL_RE` in boundary/custody/derived.ts) incl. its URL-encoded form. */
+const UNIQUE_FRESH_IDENT_RE = /(?<![\w$])uniq_\d+(?![\w$])/g
+const REDACTION_PLACEHOLDER_RE = /\[(?:pii:)?redacted(?::[^\]\r\n]{0,256})?\]|%5B(?:pii%3A)?redacted(?:%3A[^%\s]{0,256})?%5D/i
 const GENERIC_VALUES = new Set('true false null undefined bearer application/json text/html text/plain utf-8 public private active inactive pending success failed status created updated deleted viewer member admin owner default localhost unknown anonymous system internal external enabled disabled approved rejected completed processing verified'.split(' '))
 const SECRET_KEY_RE = /(?:token|secret|jwt|auth|session|cookie|api_?key|access_?key|code|sig|signature|hmac|nonce|ticket|assertion|credential|bearer)/i
 const URL_KEY_RE = /(?:url|href|download|redirect|callback)/i
@@ -1220,7 +1226,9 @@ function formatControlLine(params: {
   // C7-B: control path/query keep the terminal's fresh identifiers; control bodies get their own distinct fresh values.
   const subMap = mergeMaps(collectionSubMap, uniqueFresh?.substitutionMap()), bodyMap = mergeMaps(collectionSubMap, uniqueFresh?.substitutionMap(true))
   let cBody: string | undefined
-  if (!effectiveControl && ctrlUsesDyn) cBody = termPlan.bodyExpr
+  // Audit #8 D7: a control replaying the terminal's dynamic body still gets its own fresh unique identifiers (else the
+  // control's create consumes the probe's fresh email/slug and the probe answers a duplicate 4xx).
+  if (!effectiveControl && ctrlUsesDyn) cBody = swapToControlFreshVars(termPlan.bodyExpr, uniqueFresh)
   else if (cBodyJson !== undefined) {
     cBody = bodyMap ? renderJsonBindings(cBodyJson, '', leaf => bodyMap.get(leaf.trim())) : JSON.stringify(cBodyJson)
   } else if (srcEx.requestBody && bodyMap && (getHeaderCI(srcEx.requestHeaders, 'content-type') ?? '').toLowerCase().includes('application/x-www-form-urlencoded')) {
@@ -1235,7 +1243,22 @@ function formatControlLine(params: {
   const rawCtrlPersona = effectiveControl ? effectiveControl.persona?.trim() : undefined
   const ctrlPersona = rawCtrlPersona && sameControlAccount(rawCtrlPersona, attackerPersona) ? rawCtrlPersona : (attackerPersona ?? rawCtrlPersona)
   const lhs = assignOnly ? 'ctrl =' : 'const ctrl ='
-  return `${indent}${lhs} await ch.control(${formatTarget(srcEx.origin, cPath, runOrigin)}, ${formatHttpOpts({ method: srcEx.method || 'GET', persona: ctrlPersona, headersExpr: sanitizeControlHeaders(srcEx.requestHeaders), bodyExpr: cBody, session: 'ctrl_clean' })})`
+  const target = formatTarget(srcEx.origin, cPath, runOrigin), headersExpr = sanitizeControlHeaders(srcEx.requestHeaders), method = srcEx.method || 'GET'
+  // Audit #10 D1: an anonymous control must reach the wire credential-less. `ch.control(target, opts)` always binds a
+  // session jar (SDK default `ctrl_<chainId>`), which the kernel reads as a credentialed control, so every 1-hop anon
+  // differential was unconfirmable. Send the anon control unbound via `ctx.http_send` (control arm, no session, no
+  // `as:`) and register the returned exchange by reference; persona controls keep their isolated `ctrl_clean` jar.
+  if (isAnonReplayPersona(ctrlPersona)) {
+    return `${indent}${lhs} await ctx.http_send(${target}, ${formatHttpOpts({ method, headersExpr, bodyExpr: cBody, arm: 'control', role: 'control' })}); ch.control(ctrl)`
+  }
+  return `${indent}${lhs} await ch.control(${target}, ${formatHttpOpts({ method, persona: ctrlPersona, headersExpr, bodyExpr: cBody, session: 'ctrl_clean' })})`
+}
+/** Rewrite probe-arm unique-fresh variable references (`uniq_N`) in a compiled expression to their control-arm twins. */
+function swapToControlFreshVars(expr: string | undefined, uniqueFresh: UniqueFreshRegistry | undefined): string | undefined {
+  if (!expr || !uniqueFresh?.size) return expr
+  const ctrlMap = uniqueFresh.substitutionMap(true), probeToCtrl = new Map<string, string>()
+  for (const [value, probeVar] of uniqueFresh.substitutionMap()) { const ctrlVar = ctrlMap.get(value); if (ctrlVar) probeToCtrl.set(probeVar, ctrlVar) }
+  return expr.replace(UNIQUE_FRESH_IDENT_RE, ident => probeToCtrl.get(ident) ?? ident)
 }
 function formatCollectionSelectorHelpers(needsCreatedId: boolean): string[] {
   const out = [
@@ -1519,6 +1542,21 @@ export function compileTraceToKovoVerifyScript(input: {
   const emitBaselineReadback = Boolean(readbackPlan && isEconomicConservation)
   const skipSynthEconCtrl = Boolean(emitBaselineReadback && !effectiveControl && !st.edges.some(e => e.kind === 'state_transition_binding') && isTerminalMutation)
   const controlSynthesized = !effectiveControl && !skipSynthEconCtrl
+  // Audit #10 D2b: fail closed instead of replaying a host redaction placeholder literally (it can never re-authorize,
+  // and a literal placeholder header also suppresses broker-side header injection).
+  const redactedParts: string[] = []
+  const noteRedacted = (label: string, pathExpr: string | undefined, headersExpr: string | undefined, bodyExpr: string | undefined): void => {
+    if (pathExpr && REDACTION_PLACEHOLDER_RE.test(pathExpr)) redactedParts.push(`${label} path/query`)
+    if (headersExpr && REDACTION_PLACEHOLDER_RE.test(headersExpr)) redactedParts.push(`${label} headers`)
+    if (bodyExpr && REDACTION_PLACEHOLDER_RE.test(bodyExpr)) warnings.push(`${label} body carries a host redaction placeholder; replay sends it literally.`)
+  }
+  for (const p of plans) noteRedacted(p.hopId, p.pathExpr, p.headersExpr, p.bodyExpr)
+  if (readbackPlan) noteRedacted('readback', readbackPlan.pathExpr, readbackPlan.headersExpr, readbackPlan.bodyExpr)
+  if (effectiveControl) noteRedacted('control', effectiveControl.pathAndQuery, sanitizeControlHeaders(effectiveControl.requestHeaders), undefined)
+  if (redactedParts.length) {
+    uncompilableReasons.push(`redacted_placeholder_in_request: ${[...new Set(redactedParts)].join(', ')} carry a host redaction placeholder ([redacted]); re-record the exchange with the real (non-secret) value or bind it via a sealed capability.`)
+    return { ok: false, chainId, terminalVulnClass, inferredBindings: st.inferredBindings, controlSynthesized, warnings, uncompilableReasons }
+  }
 
   const activeCollectionFresh = st.collectionFreshList.filter(cb => cb.used)
   const collectionSubMap = new Map(activeCollectionFresh.map(cb => [cb.origId, cb.varName] as const))
