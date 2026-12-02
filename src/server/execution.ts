@@ -79,7 +79,7 @@ export { HOP_CONTINUATION_DIRECTIVE, MAX_WORKSPACE_DIGEST_BYTES, buildWorkspaceS
 import { ExecVerifier } from './verify/inline/exec-verify.ts'
 import { ExecWorkerRunner, type ExecBrokeredTransportContext } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
-import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './remediation/github-connector.ts'
+import { listMountedRepos, parseDependenciesFromFile, projectReposDir, syncLinkedReposAtScanStart } from './remediation/github-connector.ts'
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
@@ -2091,7 +2091,7 @@ export class Execution {
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
-      try {
+      try { await syncLinkedReposAtScanStart(this.storage, run, { signal }) // REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery
         const v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.maxDurationMs, profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s) }, run), run) : null
         await (v9Run ?? this.reconPlanner.runThreatModel(run, profiles, task))
       } catch (error) {

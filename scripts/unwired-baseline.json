@@ -57,7 +57,6 @@
     "src/server/discovery/surface/subdomain-discovery.ts::rankDiscoveredAssets",
     "src/server/frontier-scheduler.ts::MAX_DEAD_END_WASTE_RATE",
     "src/server/github-auth.ts::DEFAULT_GITHUB_PAT_PATH",
-    "src/server/github-auth.ts::hasGithubPat",
     "src/server/github-auth.ts::resolveGithubPatPath",
     "src/server/graph-leads.ts::detLeadEvidenceFactFields",
     "src/server/graph-leads.ts::detLeadEvidenceFieldKeys",
