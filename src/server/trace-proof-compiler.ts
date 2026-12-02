@@ -6,6 +6,7 @@
 import { buildTerminalClassContractMap } from './oracle-spec.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from './persona-privilege.ts'
 import { canonicalNonAuthQuery } from './v8-oracle-hydrate.ts'
+import { isCreateShapedExchange, UniqueFreshRegistry } from './trace-proof-unique-fresh.ts'
 
 export interface RecordedRequestExchange {
   exchangeId: string; origin: string; method: string; pathAndQuery: string; persona?: string
@@ -61,6 +62,7 @@ interface BindingState {
   valueIndex: Map<string, ExtractedSource>; shortValueIndex: Map<string, ExtractedSource>; freshIdIndex: Map<string, ExtractedSource>; sealedValues: Map<string, number>
   collectionFreshList: CollectionFreshIdPlan[]; collectionFreshByOrigId: Map<string, CollectionFreshIdPlan>
   edges: CompiledEdge[]; edgeKeys: Map<string, number>; needsSha256: boolean; sealN: number; varN: number; freshIdN: number
+  uniqueFresh: UniqueFreshRegistry
 }
 
 const MAX_SCRIPT_BYTES = 64 * 1024
@@ -443,8 +445,8 @@ const isOpaque = (v: string, src: ExtractedSource, blocked: ReadonlySet<string>,
 const buildTemplate = (parts: Array<{ lit?: string; expr?: string }>): string =>
   parts.every(p => p.expr === undefined) ? JSON.stringify(parts.map(p => p.lit ?? '').join(''))
     : `\`${parts.map(p => p.expr !== undefined ? `\${${p.expr}}` : (p.lit ?? '').replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$\{/g, '\\${')).join('')}\``
-function renderJsonBindings(node: unknown, prefix: string, resolve: (val: string, path: string) => string | undefined): string {
-  if (typeof node === 'string' || typeof node === 'number') return resolve(String(node), prefix) ?? JSON.stringify(node)
+function renderJsonBindings(node: unknown, prefix: string, resolve: (val: string, path: string, isString: boolean) => string | undefined): string {
+  if (typeof node === 'string' || typeof node === 'number') return resolve(String(node), prefix, typeof node === 'string') ?? JSON.stringify(node)
   if (node === null || typeof node !== 'object') return JSON.stringify(node)
   if (Array.isArray(node)) return `[${node.map((x, i) => renderJsonBindings(x, `${prefix}[${i}]`, resolve)).join(', ')}]`
   return `{ ${Object.entries(node as Record<string, unknown>).map(([k, v]) => `${JS_IDENT_RE.test(k) ? k : JSON.stringify(k)}: ${renderJsonBindings(v, prefix ? `${prefix}.${k}` : k, resolve)}`).join(', ')} }`
@@ -671,6 +673,16 @@ function bindRequestHeaders(st: BindingState, plan: StepPlan, toStepIdx: number,
   if (hdrEntries.length) plan.headersExpr = `{ ${hdrEntries.map(([k, v]) => `${JSON.stringify(k)}: ${v}`).join(', ')} }`
 }
 
+/** C7-B: bind a client-chosen unique identifier to its fresh per-attempt variable (registered only on create-shaped steps). */
+function bindUniqueFreshValue(st: BindingState, plan: StepPlan, value: string, key: string | undefined, registerOnCreate: boolean, encode: boolean): string | undefined {
+  const t = value.trim()
+  let uf = st.uniqueFresh.get(t)
+  if (!uf && registerOnCreate && key !== undefined && t.length >= 3 && !st.blocked.has(t.toLowerCase()) && (UNIQUE_KEY_RE.test(key) || EMAIL_VAL_RE.test(t))) uf = st.uniqueFresh.register(t)
+  if (!uf) return undefined
+  plan.boundVars.add(uf.varName)
+  return encode ? `encodeURIComponent(${uf.varName})` : uf.varName
+}
+
 function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxProdIdx: number, skipCollectionFresh = false): void {
   const ex = plan.exchange, toStep = toStepIdx + 1
   if (ex.persona && st.allowedSet && !st.allowedSet.has(ex.persona)) st.warnings.push(`Step ${plan.hopId} references persona "${ex.persona}" outside allowedPersonas.`)
@@ -706,7 +718,7 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
         ? bindFreshIdValue(st, plan, fresh, toStepIdx, 'path', true)
         : collFresh
           ? bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, 'path', true)
-          : (src ? bindLeafValue(st, plan, src, toStepIdx, 'path', true) : undefined)
+          : (src ? bindLeafValue(st, plan, src, toStepIdx, 'path', true) : bindUniqueFreshValue(st, plan, dec, undefined, false, true))
       if (expr) { pathParts.push({ expr }); deltaSegs.push(':param') } else { pathParts.push({ lit: seg }); deltaSegs.push(seg) }
     })
     plan.deltaPath = deltaSegs.join('/') || '/'
@@ -718,7 +730,7 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
         if (fresh) { kept.push({ k, expr: bindFreshIdValue(st, plan, fresh, toStepIdx, `query:${k}`, true) }); continue }
         const collFresh = lookupCollFresh(v)
         if (collFresh) { kept.push({ k, expr: bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `query:${k}`, true) }); continue }
-        const src = lookup(v, true); if (!src) { kept.push({ k, raw: v }); continue }
+        const src = lookup(v, true); if (!src) { const uq = bindUniqueFreshValue(st, plan, v, undefined, false, true); kept.push(uq ? { k, expr: uq } : { k, raw: v }); continue }
         if (canSealSource(src, st.blocked) && !isPlainNonSecretSlug(src) && (isOpaque(src.value, src, st.blocked, k) || src.kind === 'jsonUrlQuery' || isSignedUrlSource(src))) {
           plan.usesDynamicUrlOrBody = true; plan.dynamicDepSteps.add(src.stepIdx); plan.hasSealedUrlOrBodyDep = true
           const s = getOrCreateSeal(st, src, isSignedUrlSource(src) ? 'signed_url' : 'generic_secret')
@@ -736,12 +748,14 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
   const hasDupJson = ex.requestJson === undefined && hasDuplicateJsonKey(ex.requestBody)
   const bodyJson = ex.requestJson !== undefined ? ex.requestJson : (hasDupJson ? undefined : tryParseJson(ex.requestBody)), boundBody = new Set<string>()
   if (bodyJson !== undefined) {
-    plan.bodyExpr = renderJsonBindings(bodyJson, '', (leaf, fp) => {
+    const createShaped = isCreateShapedExchange(ex.method, rawPq, ex.status)
+    plan.bodyExpr = renderJsonBindings(bodyJson, '', (leaf, fp, isString) => {
       const fresh = lookupFresh(leaf)
       if (fresh) { boundBody.add(fp); return bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${fp}`, false) }
       const collFresh = lookupCollFresh(leaf)
       if (collFresh) { boundBody.add(fp); return bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `body:${fp}`, false) }
-      const leafKey = fp.split('.').pop() ?? '', src = lookup(leaf, ID_KEY_RE.test(leafKey)); if (!src) return undefined
+      const leafKey = fp.split('.').pop() ?? '', src = lookup(leaf, ID_KEY_RE.test(leafKey))
+      if (!src) { const uq = isString ? bindUniqueFreshValue(st, plan, leaf, leafKey, createShaped, false) : undefined; if (uq) boundBody.add(fp); return uq }
       boundBody.add(fp); return bindLeafValue(st, plan, src, toStepIdx, `body:${fp}`, false)
     })
     if (/^(?:POST|PUT|PATCH)$/i.test(ex.method)) { const uniq = detectUniqueFields(bodyJson, boundBody); if (uniq.length) st.warnings.push(`Step ${plan.hopId} ${ex.method.toUpperCase()} body has literal unique-creation field(s) [${uniq.join(', ')}]; replay may need fresh values.`) }
@@ -756,7 +770,7 @@ function bindStepPlan(st: BindingState, plan: StepPlan, toStepIdx: number, maxPr
           ? bindFreshIdValue(st, plan, fresh, toStepIdx, `body:${k}`, true)
           : collFresh
             ? bindCollectionFreshIdValue(st, plan, collFresh, toStepIdx, `body:${k}`, true)
-            : (src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : undefined)
+            : (src ? bindLeafValue(st, plan, src, toStepIdx, `body:${k}`, true) : bindUniqueFreshValue(st, plan, v, k, isCreateShapedExchange(ex.method, rawPq, ex.status), true))
         return expr ? { k, expr } : { k, raw: v }
       })
       appendEncodedKv(fp, pairs); plan.bodyExpr = buildTemplate(fp)
@@ -961,7 +975,7 @@ function runBindingPass(causal: RecordedRequestExchange[], terminalIdx: number, 
     plans, allowedSet, blocked, warnings, inferredBindings: [], sealMap: new Map(), varMap: new Map(), freshIdMap: new Map(),
     valueIndex: new Map(), shortValueIndex: new Map(), freshIdIndex: new Map(), sealedValues: new Map(),
     collectionFreshList: discovered.list, collectionFreshByOrigId: discovered.byOrigId,
-    edges: [], edgeKeys: new Map(), needsSha256: false, sealN: 0, varN: 0, freshIdN: discovered.nextSeq,
+    edges: [], edgeKeys: new Map(), needsSha256: false, sealN: 0, varN: 0, freshIdN: discovered.nextSeq, uniqueFresh: new UniqueFreshRegistry(),
   }
   for (let i = 0; i < plans.length; i += 1) {
     for (const cb of st.collectionFreshList) {
@@ -1187,17 +1201,25 @@ function substitutePathWithMap(rawPq: string, subMap: ReadonlyMap<string, string
 function formatControlLine(params: {
   effectiveControl: RecordedRequestExchange | undefined; terminalEx: RecordedRequestExchange; termPlan: StepPlan
   ctrlUsesDyn: boolean; attackerPersona: string | undefined; runOrigin: string | undefined
-  collectionSubMap?: ReadonlyMap<string, string>; assignOnly?: boolean; indent?: string
+  collectionSubMap?: ReadonlyMap<string, string>; uniqueFresh?: UniqueFreshRegistry; assignOnly?: boolean; indent?: string
 }): string {
-  const { effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, assignOnly = false, indent = '  ' } = params
+  const { effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, uniqueFresh, assignOnly = false, indent = '  ' } = params
   const srcEx = effectiveControl ?? terminalEx
   const cHasDupJson = srcEx.requestJson === undefined && hasDuplicateJsonKey(srcEx.requestBody)
   const cBodyJson = srcEx.requestJson !== undefined ? srcEx.requestJson : (cHasDupJson ? undefined : tryParseJson(srcEx.requestBody))
-  const subMap = collectionSubMap && collectionSubMap.size > 0 ? collectionSubMap : undefined
+  const mergeMaps = (...maps: Array<ReadonlyMap<string, string> | undefined>): Map<string, string> | undefined => {
+    const m = new Map<string, string>(); for (const x of maps) for (const [k, v] of x ?? []) m.set(k, v); return m.size > 0 ? m : undefined
+  }
+  // C7-B: control path/query keep the terminal's fresh identifiers; control bodies get their own distinct fresh values.
+  const subMap = mergeMaps(collectionSubMap, uniqueFresh?.substitutionMap()), bodyMap = mergeMaps(collectionSubMap, uniqueFresh?.substitutionMap(true))
   let cBody: string | undefined
   if (!effectiveControl && ctrlUsesDyn) cBody = termPlan.bodyExpr
   else if (cBodyJson !== undefined) {
-    cBody = subMap ? renderJsonBindings(cBodyJson, '', leaf => subMap.get(leaf.trim())) : JSON.stringify(cBodyJson)
+    cBody = bodyMap ? renderJsonBindings(cBodyJson, '', leaf => bodyMap.get(leaf.trim())) : JSON.stringify(cBodyJson)
+  } else if (srcEx.requestBody && bodyMap && (getHeaderCI(srcEx.requestHeaders, 'content-type') ?? '').toLowerCase().includes('application/x-www-form-urlencoded')) {
+    const fp: Array<{ lit?: string; expr?: string }> = []
+    appendEncodedKv(fp, [...new URLSearchParams(srcEx.requestBody).entries()].map(([k, v]) => { const e = bodyMap.get(v.trim()); return e ? { k, expr: `encodeURIComponent(${e})` } : { k, raw: v } }))
+    cBody = buildTemplate(fp)
   } else if (srcEx.requestBody) cBody = JSON.stringify(srcEx.requestBody)
   const rawCtrlPath = effectiveControl ? (srcEx.pathAndQuery || '/') : sanitizeControlPath(srcEx.pathAndQuery || '/')
   const cPath = (!effectiveControl && ctrlUsesDyn)
@@ -1508,6 +1530,7 @@ export function compileTraceToKovoVerifyScript(input: {
   }
 
   const lines: string[] = ['export default async function (ctx) {', `  const ch = ctx.chain(${JSON.stringify(chainId)}, ${JSON.stringify(terminalVulnClass)})`]
+  lines.push(...st.uniqueFresh.declarationLines())
   if (st.needsSha256) lines.push('  const _sha256 = async (s) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(s)))), b => b.toString(16).padStart(2, "0")).join("")')
   if (activeCollectionFresh.length > 0) lines.push(...formatCollectionSelectorHelpers(activeCollectionFresh.some(cb => Boolean(cb.postCreatorPlan))))
   const seenHoistedFresh = new Set<string>()
@@ -1523,7 +1546,7 @@ export function compileTraceToKovoVerifyScript(input: {
       lines.push(`  let ${f.varName} = ${JSON.stringify(f.source.value)}`)
     }
   }
-  const ctrlLine = (assignOnly = false, indent = '  ') => formatControlLine({ effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, assignOnly, indent })
+  const ctrlLine = (assignOnly = false, indent = '  ') => formatControlLine({ effectiveControl, terminalEx, termPlan, ctrlUsesDyn, attackerPersona, runOrigin, collectionSubMap, uniqueFresh: st.uniqueFresh, assignOnly, indent })
   const ctrlPreview = !skipSynthEconCtrl ? ctrlLine() : ''
   const isIdentChar = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36
   const ctrlRefsVar = (varName: string): boolean => {
