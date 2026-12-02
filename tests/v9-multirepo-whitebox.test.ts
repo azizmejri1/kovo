@@ -9,7 +9,7 @@ import {
   correlateRepoOrigins, detectRepoLayout, interleaveFairShare, multiRepoWalkBudget, repoForRelPath,
 } from '../src/server/v9/multirepo-layout.ts'
 import type { InvestigatorAction, Option7TurnDriver } from '../src/server/v9/option7-coordinator.ts'
-import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
+import { DEFAULT_WB_PLAN_CONCURRENCY, planWhiteBoxHypothesesDetailed, resolveWbPlanConcurrency } from '../src/server/v9/whitebox-planner.ts'
 import { collectJailedSourceFiles } from '../src/server/v9/whitebox-source-walk.ts'
 
 const ORG = 'acme-org'
@@ -222,6 +222,94 @@ test('planner: round-robin packs every repo, keys services per repo, and binds w
     assert.ok(billing?.detail?.includes(`[repo ${ORG}/acme-billing -> https://billing.example.test]`), String(billing?.detail))
     const course = res.hypotheses.find(h => h.summary.startsWith('Course'))
     assert.equal(course?.origin, 'https://learn.example.test')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/** Single repo whose 8 padded route modules (distinct dirs) pack into exactly 8 planner chunks. */
+function buildEightChunkRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-wbplan-par-'))
+  put(root, 'package.json', JSON.stringify({ name: 'par', private: true }))
+  for (let i = 0; i < 8; i += 1) {
+    const pad = Array.from({ length: 30 }, (_, n) => `// svc${i} handler note ${n}: tenant-scoped record access is checked by requireAuth`).join('\n')
+    put(root, `svc${i}/src/routes/r${i}.ts`, `${routeModule(`svc${i}`, 'records')}${pad}\n`)
+  }
+  return root
+}
+
+test('wb_plan: chunk turns run with bounded concurrency, keep chunk-index order, and isolate one failing chunk', async () => {
+  assert.equal(DEFAULT_WB_PLAN_CONCURRENCY, 4)
+  assert.equal(resolveWbPlanConcurrency(undefined, {}), 4)
+  assert.equal(resolveWbPlanConcurrency(undefined, { KOVO_WB_PLAN_CONCURRENCY: '6' }), 6)
+  assert.equal(resolveWbPlanConcurrency(undefined, { KOVO_WB_PLAN_CONCURRENCY: '99' }), 8)
+  assert.equal(resolveWbPlanConcurrency(undefined, { KOVO_WB_PLAN_CONCURRENCY: '0' }), 1)
+  assert.equal(resolveWbPlanConcurrency(undefined, { KOVO_WB_PLAN_CONCURRENCY: 'nope' }), 4)
+  assert.equal(resolveWbPlanConcurrency(2, { KOVO_WB_PLAN_CONCURRENCY: '6' }), 2, 'explicit input wins over env')
+
+  const root = buildEightChunkRepo()
+  const origin = 'https://app.example.test'
+  try {
+    const run = async (jitter: (turn: number) => number) => {
+      let inFlight = 0, peak = 0
+      const turnDriver: Option7TurnDriver = async req => {
+        inFlight += 1; peak = Math.max(peak, inFlight)
+        try {
+          // 60ms per chunk plus jitter so completion order differs from chunk-index order inside each wave.
+          await new Promise(r => setTimeout(r, 60 + jitter(req.turn)))
+          if (req.turn === 3) throw new Error('chunk 3 upstream 502')
+          const hypotheses = [{
+            title: `Chunk ${req.turn} tenant record read`, priority: 80, invariant: 'tenant_isolation',
+            routes: [`GET /api/svc${req.turn - 1}/records/:id`], steps: [`1. as member_a read member_b record via svc${req.turn - 1}`],
+            sourceFiles: [`svc${req.turn - 1}/src/routes/r${req.turn - 1}.ts:4`],
+          }]
+          return [{ tool: 'submit_whitebox_hypotheses', hypotheses } as unknown as InvestigatorAction]
+        } finally { inFlight -= 1 }
+      }
+      const started = performance.now()
+      const res = await planWhiteBoxHypothesesDetailed({
+        repoDir: root, authXRay: null, allowedOrigins: [origin], allowedPersonas: ['member_a', 'member_b'], turnDriver, maxChunkChars: 6_000,
+      })
+      return { res, peak, wallMs: performance.now() - started }
+    }
+    const a = await run(turn => (8 - turn) * 3)
+    assert.equal(a.res.chunksTotal, 8, `fixture must pack into 8 chunks (got ${a.res.chunksTotal})`)
+    assert.equal(a.peak, 4, 'default concurrency must keep exactly 4 chunk turns in flight')
+    assert.ok(a.wallMs < 250, `8 x 60ms chunks at concurrency 4 must finish < 250ms (serial >= 480ms), got ${Math.round(a.wallMs)}ms`)
+    assert.deepEqual(a.res.chunkResults.map(c => c.chunkIndex), [1, 2, 3, 4, 5, 6, 7, 8], 'chunk telemetry stays in chunk-index order')
+    assert.deepEqual(a.res.chunkResults.map(c => c.status), ['ok', 'ok', 'driver_error', 'ok', 'ok', 'ok', 'ok', 'ok'])
+    assert.equal(a.res.chunksSucceeded, 7, 'one failing chunk never drops its 7 siblings')
+    assert.match(a.res.error ?? '', /1\/8 chunk\(s\) failed: chunk 3 \(driver_error: chunk 3 upstream 502\)/)
+    assert.equal(a.res.hypotheses.length, 7)
+
+    // Reversed completion order inside each wave must produce byte-identical merged output.
+    const b = await run(turn => turn * 3)
+    assert.deepEqual(b.res.hypotheses.map(h => h.summary), a.res.hypotheses.map(h => h.summary))
+    assert.deepEqual(b.res.chunkResults.map(c => [c.chunkIndex, c.status, c.hypothesesCount]), a.res.chunkResults.map(c => [c.chunkIndex, c.status, c.hypothesesCount]))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('wb_plan: abort skips unstarted chunks as aborted while keeping chunk-index telemetry', async () => {
+  const root = buildEightChunkRepo()
+  try {
+    const ctrl = new AbortController()
+    const started: number[] = []
+    const turnDriver: Option7TurnDriver = async req => {
+      started.push(req.turn)
+      await new Promise(r => setTimeout(r, 30))
+      ctrl.abort()
+      return []
+    }
+    const res = await planWhiteBoxHypothesesDetailed({
+      repoDir: root, authXRay: null, allowedOrigins: ['https://app.example.test'], allowedPersonas: ['member_a'], turnDriver, maxChunkChars: 6_000, signal: ctrl.signal,
+    })
+    assert.equal(res.chunksTotal, 8)
+    assert.equal(started.length, 4, 'only the first wave starts before the abort')
+    assert.deepEqual(res.chunkResults.map(c => c.chunkIndex), [1, 2, 3, 4, 5, 6, 7, 8])
+    assert.ok(res.chunkResults.every(c => c.status === 'aborted'), JSON.stringify(res.chunkResults.map(c => c.status)))
+    assert.equal(res.hypotheses.length, 0)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
