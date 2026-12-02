@@ -7,7 +7,6 @@ import {
   resolveProviderRuntimePolicy,
 } from '../../provider-runtime-policy.ts'
 import type { NamedSecret } from '../../redact.ts'
-import { FAILURE_POLICY } from './failure-policy.ts'
 
 type Fields = Record<string, unknown>
 type Fragment = { owner: Fields; field: string; text: string }
@@ -1569,7 +1568,7 @@ export function sanitizeProviderStream(
 }
 
 // ---------------------------------------------------------------------------
-// Chat Completions SSE observers, session affinity headers & Morph burst headers
+// Chat Completions SSE observers & session affinity headers
 // ---------------------------------------------------------------------------
 
 export function collectChatCompletionsDeltaChars(data: Record<string, unknown>): number {
@@ -1633,29 +1632,18 @@ export function extractChatCompletionsToolCallDeltas(data: Record<string, unknow
 }
 
 /**
- * Injects session-affinity headers for prompt cache routing:
- * - `x-session-id`: set whenever `sessionId` is present and not already set.
- * - `x-opencode-session`: set when endpoint host matches `opencode.ai` and not already set.
+ * Sets `x-session-id` for prompt-cache routing when a session id exists, plus any transport-hook
+ * headers (`runProviderBeforeRequestHooks` already drops credential headers). Never overwrites.
  */
 export function applySessionAffinityHeaders(
   headers: Headers,
-  endpointUrl: URL,
-  sessionId: string | undefined,
+  affinity: { readonly sessionId?: string; readonly headers?: Readonly<Record<string, string>> },
 ): void {
-  const effective = typeof sessionId === 'string' ? sessionId.trim() : ''
-  if (!effective) return
-  if (!headers.has('x-session-id')) {
-    headers.set('x-session-id', effective)
+  const effective = affinity.sessionId?.trim() ?? ''
+  if (effective && !headers.has('x-session-id')) headers.set('x-session-id', effective)
+  for (const [name, value] of Object.entries(affinity.headers ?? {})) {
+    if (!headers.has(name)) headers.set(name, value)
   }
-  const host = endpointUrl.hostname.toLowerCase()
-  if ((host === 'opencode.ai' || host.endsWith('.opencode.ai')) && !headers.has('x-opencode-session')) {
-    headers.set('x-opencode-session', effective)
-  }
-}
-
-export interface MorphBurstCooldown {
-  retryAfterMs: number
-  reason: string
 }
 
 const profileCooldownHandoffTtlMs = 30_000
@@ -1695,83 +1683,6 @@ export function consumeProfileCooldownHandoff(
   latestProfileCooldownHandoffs.delete(profileId)
   if (nowMs - entry.recordedAt > profileCooldownHandoffTtlMs) return null
   return entry
-}
-
-function parseNumericHeader(headers: Headers, name: string): number | null {
-  const raw = headers.get(name)
-  if (!raw) return null
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  const num = Number(trimmed)
-  return Number.isFinite(num) ? num : null
-}
-
-function parseMorphResetDeltaMs(headers: Headers, names: readonly string[], nowMs: number): number | null {
-  for (const name of names) {
-    const raw = headers.get(name)
-    if (!raw) continue
-    const trimmed = raw.trim()
-    if (!trimmed) continue
-    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const value = Number(trimmed)
-      if (!Number.isFinite(value) || value < 0) continue
-      if (value > 1_000_000_000_000) return Math.max(0, Math.round(value - nowMs))
-      if (value > 1_000_000_000) return Math.max(0, Math.round(value * 1000 - nowMs))
-      return Math.round(value * 1000)
-    }
-    const parsedTs = Date.parse(trimmed)
-    if (Number.isFinite(parsedTs)) return Math.max(0, parsedTs - nowMs)
-  }
-  return null
-}
-
-function isMorphBucketExhausted(steady: number | null, burst: number | null): boolean {
-  if (steady !== null && burst !== null) return steady <= 0 && burst <= 0
-  if (burst !== null) return burst <= 0
-  if (steady !== null) return steady <= 0
-  return false
-}
-
-/**
- * Inspects Morph Ultra steady + burst rate-limit response headers (`x-morph-ultra-*`).
- * When both steady and burst remaining headers are present, only triggers when BOTH are `<= 0`
- * so the burst reserve is fully utilized before failing over.
- */
-export function inspectMorphBurstCooldown(headers: Headers, nowMs = Date.now()): MorphBurstCooldown | null {
-  const inputSteady = parseNumericHeader(headers, 'x-morph-ultra-uncached-input-remaining')
-  const inputBurst = parseNumericHeader(headers, 'x-morph-ultra-uncached-input-burst-remaining')
-  const outputSteady = parseNumericHeader(headers, 'x-morph-ultra-output-remaining')
-  const outputBurst = parseNumericHeader(headers, 'x-morph-ultra-output-burst-remaining')
-
-  const inputExhausted = isMorphBucketExhausted(inputSteady, inputBurst)
-  const outputExhausted = isMorphBucketExhausted(outputSteady, outputBurst)
-  if (!inputExhausted && !outputExhausted) return null
-
-  const reasons: string[] = []
-  let resetMs = 0
-  if (inputExhausted) {
-    reasons.push('uncached-input')
-    const delta = parseMorphResetDeltaMs(
-      headers,
-      ['x-morph-ultra-uncached-input-burst-reset', 'x-morph-ultra-uncached-input-reset', 'retry-after'],
-      nowMs,
-    )
-    resetMs = Math.max(resetMs, delta ?? FAILURE_POLICY.cooldown.rateLimit.defaultMs)
-  }
-  if (outputExhausted) {
-    reasons.push('output')
-    const delta = parseMorphResetDeltaMs(
-      headers,
-      ['x-morph-ultra-output-burst-reset', 'x-morph-ultra-output-reset', 'retry-after'],
-      nowMs,
-    )
-    resetMs = Math.max(resetMs, delta ?? FAILURE_POLICY.cooldown.rateLimit.defaultMs)
-  }
-  const retryAfterMs = resetMs > 0 ? resetMs : FAILURE_POLICY.cooldown.rateLimit.defaultMs
-  return {
-    retryAfterMs,
-    reason: `Morph Ultra ${reasons.join(' & ')} burst quota exhausted.`,
-  }
 }
 
 const STREAM_DELTA_TEXT_EVENT_TYPES = new Set([

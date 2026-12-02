@@ -66,6 +66,7 @@ import type { Run } from '../src/server/store.ts'
 import type { EndpointRow } from '../src/server/store.ts'
 import type { HttpTransport } from '../src/server/boundary/transport/transport.ts'
 import { selectVerifierBackend } from './benchmark-backend.ts'
+import { registerBenchmarkProviderHooks } from './lib/benchmark-provider-hooks.ts'
 import type { VerifierBackendKind } from './benchmark-backend.ts'
 import {
   DEFAULT_BUDGET_USD,
@@ -4367,6 +4368,7 @@ async function main(): Promise<void> {
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false
 if (isMain) {
+  registerBenchmarkProviderHooks()
   main().catch(error => {
     process.stderr.write(`error: ${(error as Error).message}\n`)
     finishProcess(Number((error as { exitCode?: number }).exitCode ?? 1))

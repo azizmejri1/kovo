@@ -21,7 +21,6 @@ import {
   applySessionAffinityHeaders,
   defaultStreamResponseLimit,
   extractChatCompletionsToolCallDeltas,
-  inspectMorphBurstCooldown,
   noteProfileCooldownHandoff,
   redactProviderText,
   resolveSecretSource,
@@ -30,7 +29,8 @@ import {
   scrubOutboundProviderRequest,
   verifyOutboundProviderRequestIntegrity,
 } from './provider-stream.ts'
-import type { MorphBurstCooldown, ProviderStreamTelemetry, SecretSource } from './provider-stream.ts'
+import type { ProviderStreamTelemetry, SecretSource } from './provider-stream.ts'
+import { runProviderBeforeRequestHooks, runProviderResponseCooldownHooks, type ProviderResponseCooldown } from './provider-transport-hooks.ts'
 import { redact } from '../../redact.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { computeProviderRetryBackoffMs, noteLatestProviderFailureForProfile } from './retry-backoff.ts'
@@ -925,8 +925,8 @@ interface MakeFetchInternalOptions {
   attemptTelemetryState?: { recorded: boolean }
   /** Optional per-attempt typed failure carrier populated by `makeFetch` for `providerPool` / callers. */
   attemptFailureState?: { error?: ProviderFailureError }
-  /** Optional per-attempt proactive burst cooldown carrier populated from Morph Ultra 2xx headers. */
-  attemptBurstCooldownState?: { cooldown?: MorphBurstCooldown }
+  /** Optional per-attempt proactive cooldown carrier populated by transport hooks from 2xx headers. */
+  attemptBurstCooldownState?: { cooldown?: ProviderResponseCooldown }
   /** Optional resolved session ID for session-affinity headers. */
   sessionId?: string
   /** Resolved per-candidate `ProviderRuntimePolicy` (recomputed per failover candidate). */
@@ -973,11 +973,11 @@ function resolveProviderEndpoint(settings: Pick<ProviderConfig, 'endpoint' | 'pr
 function notifyProactiveBurstCooldown(
   profileId: string | undefined,
   status: number,
-  burst: MorphBurstCooldown,
+  burst: ProviderResponseCooldown,
   onProfileFailure?: ProviderOptions['onProfileFailure'],
 ): number {
   const now = Date.now()
-  const cooldownUntilMs = now + clampRateLimitCooldownMs(burst.retryAfterMs)
+  const cooldownUntilMs = now + clampRateLimitCooldownMs(burst.cooldownMs)
   if (profileId) {
     noteLatestProviderFailureForProfile(profileId, {
       kind: 'rate_limited',
@@ -986,7 +986,7 @@ function notifyProactiveBurstCooldown(
       recordedAt: now,
     })
     noteProfileCooldownHandoff(profileId, {
-      retryAfterMs: burst.retryAfterMs,
+      retryAfterMs: burst.cooldownMs,
       cooldownUntilMs,
       burstExhausted: true,
       recordedAt: now,
@@ -994,7 +994,7 @@ function notifyProactiveBurstCooldown(
     onProfileFailure?.(profileId, burst.reason, false, {
       kind: 'rate_limited',
       status,
-      retryAfterMs: burst.retryAfterMs,
+      retryAfterMs: burst.cooldownMs,
       burstExhausted: true,
     })
   }
@@ -1061,7 +1061,7 @@ function makeFetch(
     } else {
       headers.set('x-api-key', settings.key)
     }
-    applySessionAffinityHeaders(headers, actual, (internal.sessionId ?? options.sessionId)?.trim() || (actual.hostname.toLowerCase() === 'opencode.ai' || actual.hostname.toLowerCase().endsWith('.opencode.ai') ? `kovo:${options.runId || 'global'}:${scenario}` : undefined))
+    applySessionAffinityHeaders(headers, runProviderBeforeRequestHooks({ endpoint: settings.endpoint, model: settings.model, sessionId: internal.sessionId ?? options.sessionId, runId: options.runId, scenario }))
 
     const raw = await request.text()
     if (Buffer.byteLength(raw) > maxRequestBytes) throw new Error('The model request exceeded Kovo’s size limit.')
@@ -1172,8 +1172,8 @@ function makeFetch(
         if (!response.ok) {
           clearFirstEventTimer()
           const errText = await response.text().catch(() => '')
-          const morphBurst429 = response.status === 429 ? inspectMorphBurstCooldown(response.headers) : null
-          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after')) ?? morphBurst429?.retryAfterMs
+          const hookCooldown429 = response.status === 429 ? runProviderResponseCooldownHooks({ endpoint: settings.endpoint, status: response.status, headers: response.headers }) : null
+          const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after')) ?? hookCooldown429?.cooldownMs
           const effectiveStatus = response.status === 429 && isQuotaBody(errText) ? 402 : response.status
           const localMutationDiagnostic = effectiveStatus === 400 ? diagnoseLocalMutation400(errText, locallyMutated, settings.key, currentSecrets) : null
           const detail400 = effectiveStatus === 400 && !localMutationDiagnostic ? extractConciseProviderErrorDetail(errText, settings.key, currentSecrets) : ''
@@ -1217,11 +1217,9 @@ function makeFetch(
           return new Response(error, { status: effectiveStatus, headers: { 'content-type': 'application/json' } })
         }
 
-        const morphBurst2xx = inspectMorphBurstCooldown(response.headers)
-        if (morphBurst2xx) {
-          if (internal.attemptBurstCooldownState) internal.attemptBurstCooldownState.cooldown = morphBurst2xx
-          else notifyProactiveBurstCooldown(profileId, response.status, morphBurst2xx, options.onProfileFailure)
-        }
+        const hookCooldown2xx = runProviderResponseCooldownHooks({ endpoint: settings.endpoint, status: response.status, headers: response.headers })
+        if (hookCooldown2xx && internal.attemptBurstCooldownState) internal.attemptBurstCooldownState.cooldown = hookCooldown2xx
+        else if (hookCooldown2xx) notifyProactiveBurstCooldown(profileId, response.status, hookCooldown2xx, options.onProfileFailure)
         if (!response.body || !contentType.toLowerCase().includes('text/event-stream')) {
           clearFirstEventTimer()
           await response.body?.cancel()
@@ -1723,7 +1721,7 @@ function buildSingleStreamImpl(
     ? candidatePolicy.totalTimeoutMs
     : (options.totalTimeoutMs ?? defaultTotalTimeoutMs)
   const makeCallContext = (effectiveSessionId?: string) => {
-    const resolvedSessionId = effectiveSessionId?.trim() || ((() => { try { const h = new URL(settings.endpoint).hostname.toLowerCase(); return h === 'opencode.ai' || h.endsWith('.opencode.ai') ? `kovo:${options.runId || 'global'}:${scenario}` : undefined } catch { return undefined } })())
+    const resolvedSessionId = runProviderBeforeRequestHooks({ endpoint: settings.endpoint, model: settings.model, sessionId: effectiveSessionId, runId: options.runId, scenario }).sessionId
     options.onCandidatePolicy?.(candidatePolicy, settings)
     const tracker = new SseToolCallArgTracker()
     const send = makeFetch(settings, scenario, options, callCounter, profileId, {
@@ -1946,7 +1944,7 @@ export function providerPool(
           for (;;) {
             const attemptTelemetryState = emitTelemetry ? { recorded: false } : undefined
             const attemptFailureState: { error?: ProviderFailureError } = {}
-            const attemptBurstCooldownState: { cooldown?: MorphBurstCooldown } = {}
+            const attemptBurstCooldownState: { cooldown?: ProviderResponseCooldown } = {}
             const built = buildSingleStreamImpl(candidate, scenario, poolOptions, callCounter, candidate.id, {
               chargeLogicalTurn: false,
               retryTransientInFetch: false,

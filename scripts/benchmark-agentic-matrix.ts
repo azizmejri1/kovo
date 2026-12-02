@@ -30,6 +30,7 @@ import {
   rewriteProfileEndpoints,
 } from './benchmark-parallel.ts'
 import type { AimdStats } from './benchmark-parallel.ts'
+import { benchmarkProviderHooksPreloadArgs } from './lib/benchmark-provider-hooks.ts'
 import {
   MISSING_OBSERVED_EFFECTIVE_CONFIG_HASH,
   prepareIsolatedDataDir,
@@ -629,7 +630,7 @@ export const spawnCell: CellExecutor = (cell, args) => {
 
   return new Promise<CellRunOutcome>((resolvePromise, rejectPromise) => {
     const started = Date.now()
-    const child = spawn(process.execPath, childArgs, {
+    const child = spawn(process.execPath, [...benchmarkProviderHooksPreloadArgs(), ...childArgs], {
       cwd: resolve(import.meta.dirname, '..'),
       env: cellEnv(cell, args),
       stdio: ['ignore', 'pipe', 'pipe'],

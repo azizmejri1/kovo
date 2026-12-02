@@ -109,6 +109,7 @@ import {
   type LedgerRow,
 } from './bench-ledger.ts'
 import { buildLedgerRow } from './score-primitives.ts'
+import { registerBenchmarkProviderHooks } from './lib/benchmark-provider-hooks.ts'
 
 // ---------------------------------------------------------------------------------------------
 // Lazy runtime contract with benchmarks/multihop-saas/run.ts
@@ -5504,6 +5505,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
 const isMain = process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false
 if (isMain) {
+  registerBenchmarkProviderHooks()
   main()
     .then(code => {
       process.exitCode = code

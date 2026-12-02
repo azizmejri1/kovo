@@ -1,6 +1,7 @@
 /**
  * Regression suite for Stream G (`agents/fix-planner-400-and-hrc-flood`):
- *   1a. Systemic `x-opencode-session` fallback & redacted HTTP 400 diagnostic preservation in `provider.ts`.
+ *   1a. `x-opencode-session` fallback (internal benchmark `ProviderTransportHook`, registered from
+ *       `scripts/lib/benchmark-provider-hooks.ts`) & redacted HTTP 400 diagnostic preservation in `provider.ts`.
  *   1b. Planner `sessionId` affinity, lone-surrogate/control-char sanitization, and resilient
  *       compacted-context HTTP 400 retry (with pool failover) in `llm-planner.ts`.
  *   2a. Single-route HRC (`High-risk route coverage`) flood capping (`<= 14`) & multi-trial exclusion.
@@ -10,6 +11,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test, { type TestContext } from 'node:test'
+import { registerBenchmarkProviderHooks } from '../scripts/lib/benchmark-provider-hooks.ts'
 import { buildWorldGraphSnapshot } from '../src/server/discovery/graph/world-graph.ts'
 import {
   compactWorldGraphForRetry,
@@ -98,7 +100,8 @@ async function startLocalMockChatServer(
   return { endpoint: `http://127.0.0.1:${addr.port}/v1`, calls }
 }
 
-test('Fix 1a: provider synthesizes fallback x-opencode-session on opencode.ai and preserves redacted HTTP 400 detail', async () => {
+test('Fix 1a: benchmark transport hook synthesizes fallback x-opencode-session on opencode.ai and provider preserves redacted HTTP 400 detail', async (t: TestContext) => {
+  t.after(registerBenchmarkProviderHooks())
   const opencodeProfile = mockProfile('https://opencode.ai/inference/go/openai/v1', {
     id: 'prof-oc',
     name: 'OpenCode Go Test',
