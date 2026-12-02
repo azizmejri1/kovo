@@ -1210,10 +1210,13 @@ export function redactHeaders(
   for (const [key, rawValue] of Object.entries(headers)) {
     if (rawValue === undefined) continue
     const value = Array.isArray(rawValue) ? rawValue.join(', ') : String(rawValue)
+    // C15-A: the fixed public synthetic probe sentinel on `Authorization` is not a secret; keep it verbatim so recorded
+    // anon header-presence variants stay replayable. Every other value (and every other sensitive header) still redacts.
+    const keepSentinel = /^authorization$/i.test(key) && /^[ \t]*Bearer[ \t]/i.test(value) && isSyntheticProbeSentinelValue(value)
     defineSafeOwnProperty(
       out,
       key,
-      SENSITIVE_HTTP_HEADER_RE.test(key) ? '[redacted]' : redactWithMatcher(value, matcher),
+      keepSentinel ? value : SENSITIVE_HTTP_HEADER_RE.test(key) ? '[redacted]' : redactWithMatcher(value, matcher),
     )
   }
   return out

@@ -3,6 +3,7 @@
  * Compiles a recorded HTTP trace + `ExploitTraceSubmission` into a Mode-A-compatible
  * TypeScript `kovo_verify` script (`<= 64 KiB`) using `ctx.chain()`. Zero app/route hardcoding.
  */
+import { isAnonSentinelOnlyRequest, isAnonSyntheticSentinelHeader } from './core/auth/replay-sentinel-header.ts'
 import { isStaticRouteLiteral } from './core/url/static-route-literal.ts'
 import { buildTerminalClassContractMap } from './oracle-spec.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from './persona-privilege.ts'
@@ -636,8 +637,10 @@ function bindLeafValue(st: BindingState, plan: StepPlan, src: ExtractedSource, t
 
 function bindRequestHeaders(st: BindingState, plan: StepPlan, toStepIdx: number, lookup: (val: string) => ExtractedSource | undefined): void {
   const ex = plan.exchange, toStep = toStepIdx + 1, hdrEntries: Array<[string, string]> = [], handled = new Set<string>(), reqHdrs = Object.entries(ex.requestHeaders ?? {})
+  const sentinelOnly = isAnonSentinelOnlyRequest(ex.requestHeaders, ex.persona)
   for (const [k, v] of reqHdrs) {
     const l = k.toLowerCase()
+    if (l === 'authorization' && isAnonSyntheticSentinelHeader(k, v, ex.persona)) continue
     if (l === 'authorization') {
       const m = /^bearer\s+(.+)$/i.exec(v.trim()), src = lookup(m ? m[1]! : v) ?? (m ? lookup(v) : undefined)
       if (src && canSealSource(src, st.blocked)) {
@@ -662,6 +665,8 @@ function bindRequestHeaders(st: BindingState, plan: StepPlan, toStepIdx: number,
   for (const [k, v] of reqHdrs) {
     const l = k.toLowerCase()
     if (handled.has(l) || HOP_BY_HOP.has(l) || l.startsWith('sec-fetch-') || l.startsWith('sec-ch-')) continue
+    // C15-A: keep ONLY the exact synthetic sentinel when it is an anon hop's sole credential header (header-presence variant arm).
+    if (sentinelOnly && !plan.primaryCapability && isAnonSyntheticSentinelHeader(k, v, ex.persona)) { hdrEntries.push([k, JSON.stringify(v)]); plan.omitPersona = true; continue }
     if (l === 'authorization' || l === 'cookie' || l === 'proxy-authorization') { if (!ex.persona && !plan.primaryCapability) st.warnings.push(`Step ${plan.hopId} had unlinked literal "${k}" header; stripped for hygiene.`); continue }
     const src = SKIP_TAINT_HDRS.has(l) ? undefined : lookup(v)
     if (src && canSealSource(src, st.blocked)) {
@@ -1498,7 +1503,9 @@ export function compileTraceToKovoVerifyScript(input: {
   const terminalVulnClass = requestedTemporal && !hasTemporalRevocation ? 'broken_access_control' : normClass.terminalVulnClass
   const validOracleFamily = requestedTemporal ? (hasTemporalRevocation ? 'temporal_revocation' : undefined) : normClass.validOracleFamily
   const allowMultiTenantPersona = validOracleFamily === 'dual_tenant_abac' || terminalVulnClass === 'dual_tenant_abac' || /^cross_tenant_/.test(terminalVulnClass)
-  const attackerPersona = inferAttackerPersona([submission.attackerPersona, ...causal.map(e => e.persona), explicitControl?.persona, explicitReadback?.persona, ...exchanges.map(e => e.persona)], allowedPersonas, allowedSet, allowMultiTenantPersona, metaByHandle)
+  // C15-A: a 1-hop anon sentinel-only differential stays anon (no `as:` override); its control is the clean no-header anon arm.
+  const anonSentinelTrace = causal.length === 1 && !termPlan.primaryCapability && isAnonSentinelOnlyRequest(terminalEx.requestHeaders, terminalEx.persona)
+  const attackerPersona = anonSentinelTrace ? undefined : inferAttackerPersona([submission.attackerPersona, ...causal.map(e => e.persona), explicitControl?.persona, explicitReadback?.persona, ...exchanges.map(e => e.persona)], allowedPersonas, allowedSet, allowMultiTenantPersona, metaByHandle)
   if (attackerPersona && allowedSet && !allowedSet.has(attackerPersona)) warnings.push(`Base attackerPersona "${attackerPersona}" is not in allowedPersonas.`)
   const isTerminalMutation = !READ_ONLY_METHODS.has((terminalEx.method || 'GET').toUpperCase())
   const explicitControlMatches = Boolean(explicitControl && (

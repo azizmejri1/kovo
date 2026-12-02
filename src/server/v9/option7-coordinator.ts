@@ -17,7 +17,7 @@ import { ContextForkManager, hashContextPrefix, type ContextMessage } from './co
 import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
-import { createVerifyDedupLedger, type RuntimeServerAction } from './probing-helpers.ts'
+import { createVerifyDedupLedger, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
@@ -447,7 +447,7 @@ class Option7Engine implements Option7ToolContext {
         const callId = action.callId ?? `call_${++this.callSeq}`
         if (action.tool in this.toolCounts) this.toolCounts[action.tool as keyof Option7ToolMixCounts] += 1
         if ((action.tool === 'http_send' && MUTATION_VERBS.has(String(action.method ?? '').trim().toUpperCase())) || (action.tool === 'race_burst' && MUTATION_VERBS.has(String(action.method ?? 'POST').trim().toUpperCase()))) act.mutations += 1
-        if (action.tool === 'verify_chain') act.verifyCalls += 1
+        if (action.tool === 'verify_chain' || action.tool === 'verify_corroborated') act.verifyCalls += 1
         const sourceCapped = this.hasSourceTools && (action.tool === 'read_source' || action.tool === 'grep_source') && act.sourceCalls >= act.sourceLimit
         const summary = sourceCapped ? this.sourceCapSummary(action.tool, act) : await executeInvestigatorAction(this, branchId, asset, action)
         this.recordSignal(act, action, summary)
@@ -466,7 +466,7 @@ class Option7Engine implements Option7ToolContext {
       }
       if (!settled && turn >= 10 && act.mutations === 0 && act.verifyCalls === 0 && !act.nudged) {
         act.nudged = true
-        this.forks.appendDelta(branchId, { role: 'user', content: 'Action nudge: turn 10 reached with 0 state-changing requests and 0 verify_chain calls. Execute your concrete multi-step live chain (POST/PATCH/PUT/DELETE via http_send or race_burst) and call verify_chain({"terminalExchangeId":"..."}), or call complete.' })
+        this.forks.appendDelta(branchId, { role: 'user', content: ['Action nudge: turn 10 reached with 0 state-changing requests and 0 verify_chain/verify_corroborated calls. Execute your concrete multi-step live chain (POST/PATCH/PUT/DELETE via http_send or race_burst) and call verify_chain({"terminalExchangeId":"..."}), or call complete.', renderVerifyCorroboratedReminder(asset.codeAuditHypotheses)].filter(Boolean).join(' ') })
       }
       if (settled) break
       const current = this.forks.getBranch(branchId)
