@@ -26,6 +26,7 @@ import type {
   ServiceOriginMapping,
 } from '../graph/program-graph.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
+import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
 import { buildSoft404ProbePaths } from '../../boundary/browser/scoped-browser.ts'
 import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import {
@@ -4293,18 +4294,6 @@ function resolvePhase0BrowserConcurrency(envValue = process.env.KOVO_PHASE0_BROW
   const parsed = Number.parseInt((envValue ?? '').trim(), 10)
   if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.min(parsed, 4))
   return PHASE0_BROWSER_CONCURRENCY
-}
-
-/**
- * Per-request Phase-0 probe timeout: explicit `requestTimeoutMs` param, else `KOVO_PHASE0_REQUEST_TIMEOUT_MS`, else 8s.
- * Clamped to [250ms, 30s]. Dead-host detection costs `PHASE0_DEAD_HOST_THRESHOLD` sequential timeouts on a tarpit, so
- * hermetic loopback gates lower it instead of paying 3 x 8s per hanging host.
- */
-function resolvePhase0RequestTimeoutMs(explicit: number | undefined, envValue = process.env.KOVO_PHASE0_REQUEST_TIMEOUT_MS): number {
-  const parsedEnv = Number.parseInt((envValue ?? '').trim(), 10)
-  const raw = typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0 ? explicit
-    : Number.isFinite(parsedEnv) && parsedEnv > 0 ? parsedEnv : 8_000
-  return Math.max(250, Math.min(Math.floor(raw), 30_000))
 }
 
 export interface AdaptivePhase0CapInput {
