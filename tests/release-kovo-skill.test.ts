@@ -9,6 +9,7 @@ const ROOT = resolve(import.meta.dirname, '..')
 const SKILL_PATH = join(ROOT, '.agents', 'skills', 'release-kovo', 'SKILL.md')
 const SCRIPT_PATH = join(ROOT, 'scripts', 'release-smoke-vm.sh')
 const WORKFLOW_PATH = join(ROOT, '.github', 'workflows', 'release.yml')
+const CANDIDATE_SMOKE_PATH = join(ROOT, '.github', 'workflows', 'candidate-smoke.yml')
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /sk-or-v1-[A-Za-z0-9]{16,}/,
@@ -619,4 +620,134 @@ test('release-kovo SKILL.md documents promote-by-digest and the fast Docker-read
   if (workflow.includes('promote_from')) {
     assert.match(workflow, /^      promote_from:$/m, 'release.yml promote_from must be a workflow_dispatch input')
   }
+})
+
+/** Returns the body of a top-level `jobs.<name>` block (until the next 2-space job key or EOF). */
+function jobBlock(workflow: string, job: string): string {
+  const start = workflow.search(new RegExp(`^  ${job}:$`, 'm'))
+  assert.ok(start >= 0, `workflow job ${job} must exist`)
+  const rest = workflow.slice(start + 1)
+  const next = rest.search(/^  [a-z][a-z0-9-]*:$/m)
+  return next >= 0 ? rest.slice(0, next) : rest
+}
+
+/** Workflow steps text (`- name:` onward) of a job, so comments never satisfy step assertions. */
+function stepRuns(block: string): string[] {
+  return [...block.matchAll(/^\s+run: (.+)$/gm)].map((m) => m[1].trim())
+}
+
+test('candidate-smoke.yml pre-smokes main read-only with cancel-in-progress and never pushes to GHCR', () => {
+  const workflow = readFileSync(CANDIDATE_SMOKE_PATH, 'utf8')
+  // Triggers: every main push + manual dispatch with an optional ref defaulting to main.
+  assert.match(workflow, /^on:\n  push:\n    branches: \[main\]\n  workflow_dispatch:\n/m)
+  assert.match(workflow, /^      ref:\n(?:        .*\n)*?        required: false\n        default: 'main'\n/m)
+  // Concurrency: per-ref group, cancel superseded tips; separate group from verify.yml.
+  assert.match(workflow, /^concurrency:\n  group: candidate-smoke-\$\{\{ github\.ref \}\}\n  cancel-in-progress: true$/m)
+  // Strictly read-only: every permissions block grants contents: read and nothing else.
+  const permissionBlocks = [...workflow.matchAll(/^(\s*)permissions:\n((?:\1  .*\n)+)/gm)]
+  assert.ok(permissionBlocks.length >= 1, 'candidate-smoke.yml must declare permissions explicitly')
+  for (const [, , body] of permissionBlocks) {
+    assert.deepEqual(body.trim().split('\n').map((l) => l.trim()), ['contents: read'])
+  }
+  assert.doesNotMatch(workflow, /packages:\s*write/)
+  assert.doesNotMatch(workflow, /write-all|id-token:|attestations:/)
+  // Never pushes or logs in to GHCR; builds stay local.
+  assert.doesNotMatch(workflow, /ghcr\.io/)
+  assert.doesNotMatch(workflow, /docker\/login-action/)
+  assert.doesNotMatch(workflow, /^\s*push: true$/m)
+  assert.doesNotMatch(workflow, /docker (?:image )?push|imagetools create|cache-to:/)
+  assert.equal((workflow.match(/^\s+push: false$/gm) ?? []).length, 2)
+  assert.equal((workflow.match(/^\s+load: true$/gm) ?? []).length, 2)
+  // The run's head_sha must be exactly the smoked commit (release.yml reuses runs by head_sha).
+  assert.ok(workflow.includes('ref: ${{ github.sha }}'))
+  assert.match(workflow, /if \[\[ "\$ref_sha" != "\$RUN_SHA" \]\]; then/)
+})
+
+test('candidate-smoke.yml runs the exact same smoke steps as release.yml candidate-smoke', () => {
+  const release = jobBlock(readFileSync(WORKFLOW_PATH, 'utf8'), 'candidate-smoke')
+  const main = jobBlock(readFileSync(CANDIDATE_SMOKE_PATH, 'utf8'), 'candidate-smoke')
+  // Same build actions + inputs (local-only images) and the same smoke scripts, in the same order.
+  const buildSteps = (block: string) =>
+    [...block.matchAll(/^      - name: (Build [^\n]+)\n        uses: ([^\n]+)\n        with:\n((?:          .*\n)+)/gm)].map(
+      (m) => `${m[1]}|${m[2]}|${m[3]}`,
+    )
+  assert.equal(buildSteps(main).length, 2)
+  assert.deepEqual(buildSteps(main), buildSteps(release))
+  const smokeRuns = (block: string) => stepRuns(block).filter((r) => r.startsWith('bash scripts/'))
+  assert.deepEqual(smokeRuns(main), [
+    'bash scripts/docker-smoke.sh',
+    'bash scripts/docker-prod-smoke.sh --kovo-image kovo:release-candidate --worker-image kovo-worker:release-candidate',
+  ])
+  assert.deepEqual(smokeRuns(main), smokeRuns(release))
+  for (const block of [main, release]) {
+    assert.ok(block.includes('KOVO_WORKER_IMAGE: kovo-worker:release-candidate'))
+    assert.ok(block.includes('sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0'))
+    assert.ok(block.includes('echo "worker_source_hash=$(git rev-parse --verify HEAD:worker)" >> "$GITHUB_ENV"'))
+    assert.ok(block.includes('uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6'))
+    assert.match(block, /^    runs-on: ubuntu-24\.04$/m)
+    assert.match(block, /^    timeout-minutes: 30$/m)
+  }
+})
+
+test('release.yml reuses a green candidate-smoke.yml run for TARGET_SHA and falls back to inline smoke', () => {
+  const workflow = readFileSync(WORKFLOW_PATH, 'utf8')
+  const prepare = jobBlock(workflow, 'prepare')
+  // prepare outputs the skip gate.
+  assert.match(prepare, /^      candidate_smoke_passed: \$\{\{ steps\.validate\.outputs\.candidate_smoke_passed \}\}$/m)
+  assert.match(prepare, /^      candidate_smoke_url: \$\{\{ steps\.validate\.outputs\.candidate_smoke_url \}\}$/m)
+  assert.ok(prepare.includes('echo "candidate_smoke_passed=${candidate_smoke_passed}"'))
+  assert.ok(prepare.includes('echo "candidate_smoke_url=${candidate_smoke_url}"'))
+  // Defaults to false (fail toward running the inline gate) and only looks up runs outside promote mode.
+  assert.match(prepare, /candidate_smoke_passed="false"\n\s+candidate_smoke_url=""\n\s+if \[\[ "\$promote_mode" != "true" \]\]; then/)
+  // Primary head_sha query + the same unfiltered-runs fallback used for verify.yml.
+  assert.ok(prepare.includes('actions/workflows/candidate-smoke.yml/runs?head_sha=${sha}&per_page=20'))
+  assert.ok(prepare.includes('actions/workflows/candidate-smoke.yml/runs?per_page=100'))
+  assert.ok(prepare.includes('actions/workflows/verify.yml/runs?per_page=100'))
+  const fallbacks = [...prepare.matchAll(/jq -r --arg sha "\$sha" '([^']+)'/g)].map((m) => m[1])
+  assert.equal(fallbacks.length, 2, 'verify.yml + candidate-smoke.yml must both use the jq --arg sha fallback')
+  for (const filter of fallbacks) {
+    assert.ok(filter.includes('.head_sha == $sha and'), 'fallback must match the exact head_sha')
+    assert.ok(filter.includes('.status == "completed" and .conclusion == "success"'), 'fallback requires completed + success')
+  }
+  // Only main-branch candidate-smoke runs count (a branch dispatch runs that branch's workflow copy).
+  assert.ok(fallbacks[1].includes('.head_branch == "main"'))
+  // candidate-smoke runs only when not promoting AND no green main run was found.
+  const smoke = jobBlock(workflow, 'candidate-smoke')
+  assert.match(
+    smoke,
+    /^    if: needs\.prepare\.outputs\.promote_from == '' && needs\.prepare\.outputs\.candidate_smoke_passed != 'true'$/m,
+  )
+  // approve-and-tag: prepare must succeed; candidate-smoke success, or skipped only for promote / reuse.
+  const approve = jobBlock(workflow, 'approve-and-tag')
+  const cond = /^    if: >-\n((?:      .*\n)+)/m.exec(approve)?.[1].replace(/\s+/g, ' ').trim() ?? ''
+  assert.equal(
+    cond,
+    "always() && needs.prepare.result == 'success' && (needs.candidate-smoke.result == 'success' || (needs.candidate-smoke.result == 'skipped' && (needs.prepare.outputs.promote_mode == 'true' || needs.prepare.outputs.candidate_smoke_passed == 'true')))",
+  )
+  assert.doesNotMatch(cond, /failure|cancelled/, 'approve-and-tag must fail closed on candidate-smoke failure/cancel')
+})
+
+test('release-kovo SKILL.md documents candidate-smoke.yml reuse in lockstep with the workflows', () => {
+  const skill = readSkill()
+  const constants = skill.slice(0, skill.indexOf('## Security hygiene'))
+  for (const needle of [
+    '.github/workflows/candidate-smoke.yml',
+    '`contents: read`',
+    'no `packages: write`',
+    'no GHCR push',
+    'cancel-in-progress:',
+    '`candidate_smoke_passed`',
+    '~15s',
+    'falls back to running inline',
+    'fails closed',
+  ]) {
+    assert.ok(constants.includes(needle), `SKILL.md constants must mention: ${needle}`)
+  }
+  assert.match(constants, /cancel-in-progress:\s+true/)
+  const candidate = readFileSync(CANDIDATE_SMOKE_PATH, 'utf8')
+  const name = /^name: (.+)$/m.exec(candidate)?.[1] ?? ''
+  assert.equal(name, 'Candidate Container Smoke')
+  assert.ok(constants.includes(`\`${name}\``), 'SKILL.md must name the candidate-smoke.yml workflow')
+  const release = readFileSync(WORKFLOW_PATH, 'utf8')
+  assert.ok(release.includes('candidate_smoke_passed'), 'release.yml must expose the documented skip gate')
 })

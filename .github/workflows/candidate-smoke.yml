@@ -1,0 +1,133 @@
+name: Candidate Container Smoke
+
+# Pre-runs release.yml's pre-tag `candidate-smoke` gate on every `main` push so `Release Kovo` can reuse
+# an already-green run for TARGET_SHA (matched by the run's head_sha) and open the human `release`
+# approval in ~15s instead of rebuilding + re-smoking inline. Strictly read-only: images are built
+# locally on the runner (`load: true`), nothing is ever pushed to GHCR, and no tag is created.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Ref to smoke (default: main). Must resolve to the dispatched commit (github.sha), because release.yml reuses runs by head_sha.'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+# Fast merge bursts on `main` only smoke the latest tip. Separate group from verify.yml, so it never
+# cancels `Verify Kovo` runs.
+concurrency:
+  group: candidate-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  candidate-smoke:
+    name: Candidate container smoke (main)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout candidate commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm checkout is the run's head_sha (release.yml reuses this run by head_sha)
+        env:
+          RUN_SHA: ${{ github.sha }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse HEAD)"
+          if [[ "$head_sha" != "$RUN_SHA" ]]; then
+            echo "::error::Checked out ${head_sha}, expected run head_sha ${RUN_SHA}."
+            exit 1
+          fi
+          ref="$(printf '%s' "${INPUT_REF:-}" | xargs)"
+          if [[ -n "$ref" ]]; then
+            if [[ "$ref" != refs/* ]] && git rev-parse --verify "refs/remotes/origin/${ref}^{commit}" >/dev/null 2>&1; then
+              ref_sha="$(git rev-parse --verify "refs/remotes/origin/${ref}^{commit}")"
+            elif git rev-parse --verify "${ref}^{commit}" >/dev/null 2>&1; then
+              ref_sha="$(git rev-parse --verify "${ref}^{commit}")"
+            else
+              echo "::error::Unable to resolve ref '${ref}' to a commit."
+              exit 1
+            fi
+            # Fail closed: a run whose head_sha differs from the smoked commit would let release.yml skip
+            # the inline gate for a commit that was never smoked.
+            if [[ "$ref_sha" != "$RUN_SHA" ]]; then
+              echo "::error::ref '${ref}' resolves to ${ref_sha}, not the dispatched commit ${RUN_SHA}. Dispatch with --ref on a branch whose tip is the commit to smoke."
+              exit 1
+            fi
+          fi
+          echo "worker_source_hash=$(git rev-parse --verify HEAD:worker)" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build kovo-worker:release-candidate (local only, no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./worker
+          file: ./worker/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            KOVO_WORKER_SOURCE_HASH=${{ env.worker_source_hash }}
+          tags: kovo-worker:release-candidate
+          cache-from: type=gha,scope=kovo-worker-amd64
+          sbom: false
+          provenance: false
+
+      - name: Build kovo:release-candidate (local only, no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          build-args: |
+            KOVO_WORKER_IMAGE=kovo-worker:release-candidate
+          tags: kovo:release-candidate
+          cache-from: |
+            type=gha,scope=kovo-server
+            type=gha,scope=kovo-amd64
+          sbom: false
+          provenance: false
+
+      - name: Smoke-test candidate worker image (UID 10001 + bridge handshake)
+        env:
+          KOVO_WORKER_IMAGE: kovo-worker:release-candidate
+        run: bash scripts/docker-smoke.sh
+
+      - name: Allow unprivileged userns for sandboxed Chromium on Ubuntu 24.04 runner
+        # Same host AppArmor userns relaxation as release.yml's candidate-smoke job; the Chromium
+        # seccomp profile and its default-profile negative control stay intact.
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Smoke-test candidate production kovo container (health, SSR + assets, CLI, 0-LLM scan E2E, real worker session)
+        run: bash scripts/docker-prod-smoke.sh --kovo-image kovo:release-candidate --worker-image kovo-worker:release-candidate
+
+      - name: Record candidate smoke result
+        env:
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## Candidate container smoke passed on \`main\`"
+            echo ""
+            echo "- **Commit:** \`${RUN_SHA}\`"
+            echo "- \`kovo:release-candidate\` + \`kovo-worker:release-candidate\` booted cleanly (local build, nothing pushed, no tag created)."
+            echo "- \`Release Kovo\` reuses this run for this exact SHA and skips its inline \`candidate-smoke\` job."
+          } >> "$GITHUB_STEP_SUMMARY"

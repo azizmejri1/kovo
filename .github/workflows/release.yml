@@ -47,6 +47,8 @@ jobs:
       minor_tag: ${{ steps.validate.outputs.minor_tag }}
       promote_mode: ${{ steps.validate.outputs.promote_mode }}
       promote_from: ${{ steps.validate.outputs.promote_from }}
+      candidate_smoke_passed: ${{ steps.validate.outputs.candidate_smoke_passed }}
+      candidate_smoke_url: ${{ steps.validate.outputs.candidate_smoke_url }}
       kovo_digest: ${{ steps.promote-digests.outputs.kovo_digest }}
       worker_digest: ${{ steps.promote-digests.outputs.worker_digest }}
     steps:
@@ -165,6 +167,32 @@ jobs:
             exit 1
           fi
 
+          # Reuse an already-green `Candidate Container Smoke` (candidate-smoke.yml) run on `main` for this
+          # exact SHA so the human approval opens in ~15s. Only main-branch runs count (a feature-branch
+          # dispatch runs that branch's copy of the workflow). Any miss falls back to the inline gate.
+          candidate_smoke_passed="false"
+          candidate_smoke_url=""
+          if [[ "$promote_mode" != "true" ]]; then
+            candidate_smoke_url="$(
+              gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/candidate-smoke.yml/runs?head_sha=${sha}&per_page=20" \
+                --jq '[.workflow_runs[] | select(.head_branch == "main" and .status == "completed" and .conclusion == "success")] | .[0].html_url // ""' \
+                || true
+            )"
+            if [[ -z "$candidate_smoke_url" ]]; then
+              # Fallback when GitHub secondary head_sha index lags recent pushes: query recent main runs and match exact head_sha.
+              candidate_smoke_url="$(
+                { gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/candidate-smoke.yml/runs?per_page=100" || echo '{}'; } \
+                  | jq -r --arg sha "$sha" '[(.workflow_runs // [])[] | select(.head_sha == $sha and .head_branch == "main" and .status == "completed" and .conclusion == "success")] | .[0].html_url // ""'
+              )"
+            fi
+            if [[ -n "$candidate_smoke_url" ]]; then
+              candidate_smoke_passed="true"
+              echo "Reusing green candidate-smoke.yml run for ${sha}: ${candidate_smoke_url}"
+            else
+              echo "No green candidate-smoke.yml run for ${sha} yet; running candidate-smoke inline."
+            fi
+          fi
+
           owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           subject="$(git show -s --format='%s' "$sha")"
           author="$(git show -s --format='%an <%ae>' "$sha")"
@@ -195,10 +223,15 @@ jobs:
             echo "| Subject | ${subject} |"
             echo "| Author | ${author} |"
             echo "| Verify Kovo CI | [Passing run](${verify_url}) |"
+            if [[ "$candidate_smoke_passed" == "true" ]]; then
+              echo "| Candidate container smoke | [Reused passing candidate-smoke.yml run](${candidate_smoke_url}) (inline candidate-smoke skipped) |"
+            fi
             echo "| Container tags | ${tags_list} |"
             echo "| Images | \`ghcr.io/${owner}/kovo\`, \`ghcr.io/${owner}/kovo-worker\` |"
             if [[ "$promote_mode" == "true" ]]; then
               echo "| Mode | Promote-by-digest from \`${promote_from}\` (no rebuild; candidate-smoke + publish-containers skipped) |"
+            elif [[ "$candidate_smoke_passed" == "true" ]]; then
+              echo "| Mode | Full build (candidate-smoke reused from main + multi-arch publish) |"
             else
               echo "| Mode | Full build (candidate-smoke + multi-arch publish) |"
             fi
@@ -225,6 +258,8 @@ jobs:
             echo "minor_tag=${minor_tag}"
             echo "promote_mode=${promote_mode}"
             echo "promote_from=${promote_from}"
+            echo "candidate_smoke_passed=${candidate_smoke_passed}"
+            echo "candidate_smoke_url=${candidate_smoke_url}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx (promote mode)
@@ -297,11 +332,13 @@ jobs:
   # Pre-tag gate: boot the exact validated SHA's production containers BEFORE the human `release`
   # approval opens, before any git tag is pushed, and before `:latest` is touched. Builds locally
   # (`load: true`) and pushes nothing to GHCR. Skipped in promote-by-digest mode: the promote_from
-  # prerelease's images already passed this gate (and the live release smoke) byte-for-byte.
+  # prerelease's images already passed this gate (and the live release smoke) byte-for-byte. Also
+  # skipped when `prepare` found a green `.github/workflows/candidate-smoke.yml` run on `main` for this
+  # exact SHA (same steps, already passed); otherwise it falls back to running inline.
   candidate-smoke:
     name: Pre-tag candidate container smoke
     needs: [prepare]
-    if: needs.prepare.outputs.promote_mode != 'true'
+    if: needs.prepare.outputs.promote_from == '' && needs.prepare.outputs.candidate_smoke_passed != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -392,7 +429,9 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # Always requires the second-party `release` environment approval, including promote-by-digest.
-  # candidate-smoke may only be `skipped` in promote mode (its images were already smoked as promote_from).
+  # candidate-smoke may only be `skipped` in promote mode (its images were already smoked as promote_from)
+  # or when prepare reused a green candidate-smoke.yml run for this exact SHA. Fail closed on
+  # failure/cancelled.
   approve-and-tag:
     name: Human release approval & push tag
     needs: [prepare, candidate-smoke]
@@ -400,7 +439,8 @@ jobs:
       always()
       && needs.prepare.result == 'success'
       && (needs.candidate-smoke.result == 'success'
-        || (needs.candidate-smoke.result == 'skipped' && needs.prepare.outputs.promote_mode == 'true'))
+        || (needs.candidate-smoke.result == 'skipped'
+          && (needs.prepare.outputs.promote_mode == 'true' || needs.prepare.outputs.candidate_smoke_passed == 'true')))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release

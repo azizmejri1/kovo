@@ -42,6 +42,20 @@ Constants used below:
   A broken container image fails here — before the `release` approval opens,
   before any tag is pushed, and before `:latest` moves. The same script gates
   every `main` push in `verify.yml` (`docker-and-boundaries`).
+- **Main-branch pre-smoke (`.github/workflows/candidate-smoke.yml`,
+  `Candidate Container Smoke`):** runs the same `candidate-smoke` steps on
+  every `main` push (and `workflow_dispatch`), with read-only `contents: read`
+  permissions (no `packages: write`), no GHCR push, and `cancel-in-progress:
+  true` so merge bursts only smoke the latest tip (it never cancels
+  `verify.yml`). `prepare` looks up a `completed` + `success` `main` run of
+  `candidate-smoke.yml` whose `head_sha` is `TARGET_SHA` (with the same
+  unfiltered-runs fallback it uses for `verify.yml`) and outputs
+  `candidate_smoke_passed` / `candidate_smoke_url`. If one exists, the inline
+  `candidate-smoke` job is skipped and the `release` approval opens in ~15s.
+  Otherwise `candidate-smoke` falls back to running inline. `approve-and-tag`
+  still fails closed if `candidate-smoke` failed or was cancelled. Pick a
+  `TARGET_SHA` whose `candidate-smoke.yml` run is already green to get the fast
+  path.
 - Images: `ghcr.io/kovo-sh/kovo:<version>` and
   `ghcr.io/kovo-sh/kovo-worker:<version>` (plus `vMAJOR.MINOR` and, when
   `publish_latest`, `latest` for non-prereleases).
