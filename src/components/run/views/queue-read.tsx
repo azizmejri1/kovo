@@ -19,6 +19,7 @@ import type { Approval, Exchange, FindingRow, QueueItem, RunModel } from '../mod
 import { useLinks } from '../nav.tsx'
 import { useToast } from '../toast.tsx'
 import { cn, httpCodeClass, runBtn, RW } from '../tw.ts'
+import { fmtTurns, LocalTime } from '../turn-format.ts'
 
 type FindingItem = Extract<QueueItem, { kind: 'finding' }>
 type ApprovalItem = Extract<QueueItem, { kind: 'approval' }>
@@ -453,7 +454,7 @@ export function ReadApproval({ it, now = Date.now(), duplicateCount = 1 }: { it:
       {expired
         ? <Tag tone="warn">Expired</Tag>
         : a.status === 'pending'
-          ? <Tag className="tabular-nums">Expires {fmtTime(a.expiresAt)}</Tag>
+          ? <Tag className="tabular-nums"><LocalTime ms={a.expiresAt} format={fmtTime} prefix="Expires " /></Tag>
           : <Tag>{decidedLabel}</Tag>}
       {a.status === 'pending' && !expired && duplicateCount > 1 && (
         <span
@@ -478,7 +479,7 @@ export function ReadApproval({ it, now = Date.now(), duplicateCount = 1 }: { it:
     </Section>
     {asg && <Section title="Requested by">
       <LinkRow glyph={<StatusGlyph status={asg.status} />} onClick={() => links.worker(asg.id)}
-        sub={<>{stLabel(asg.status)} · {asg.turnsUsed}/{asg.maxTurns} turns · {fmtN(asg.requestsUsed)} requests. {asg.objective}</>}>{asg.title}</LinkRow>
+        sub={<>{stLabel(asg.status)} · <TurnsText used={asg.turnsUsed} max={asg.maxTurns} /> · {fmtN(asg.requestsUsed)} requests.{asg.objective ? ' ' + asg.objective : ''}</>}>{asg.title}</LinkRow>
     </Section>}
     <Section title="Coordinator context" right="What the run knows">
       <CoordinatorContext origins={[a.origin]} />
@@ -515,6 +516,12 @@ export function ReadFollow({ it }: { it: FollowItem }) {
   </>
 }
 
+/** Turn budget copy that flags an over-budget worker in the warning tone. */
+function TurnsText({ used, max }: { used: number; max: number }) {
+  const t = fmtTurns(used, max)
+  return <span className={cn('tabular-nums', t.over && 'font-medium text-warn')} data-over={t.over ? '' : undefined}>{t.text}</span>
+}
+
 export function ReadConsent() {
   const model = useRunModel()
   const r = model.run
@@ -522,7 +529,7 @@ export function ReadConsent() {
   const nw = (r.goal || '').split(/\s+/).filter(Boolean).length
   return <>
     <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-fg-subtle">
-      <span className="inline-flex items-center gap-1.5 font-medium text-fg-muted"><Icon name="flag" />Consent</span><span>·</span><span>Created {fmtDate(r.createdAt)}</span>
+      <span className="inline-flex items-center gap-1.5 font-medium text-fg-muted"><Icon name="flag" />Consent</span><span>·</span><LocalTime ms={r.createdAt} format={fmtDate} prefix="Created " />
     </div>
     <h2 className="m-0 mb-2 break-words text-[15px] font-semibold leading-[22px] tracking-[-0.012em] text-fg">{r.phase === 'review' ? 'Approve scope to start the run' : 'Approve discovery to start the run'}</h2>
     <div className="mb-3 flex flex-wrap gap-1">

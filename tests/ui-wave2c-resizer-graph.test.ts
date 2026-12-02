@@ -116,13 +116,14 @@ describe('[U9] inspector pane geometry helpers', () => {
     for (const k of ['[', ']', 'G', '/', 'ArrowUp', 'a', ' ']) assert.equal(stepPaneWidth(404, k, k === 'G', 1280), null, k)
   })
 
-  it('resolvePaneMode: overlay at 900–1439px, docked elsewhere, an explicit pin / float wins', () => {
+  it('resolvePaneMode: always overlay below 900px, overlay at 900–1439px, docked above, an explicit pin / float wins from 900px', () => {
     assert.equal(resolvePaneMode(1280, null), 'overlay')
     assert.equal(resolvePaneMode(900, null), 'overlay')
     assert.equal(resolvePaneMode(1439, null), 'overlay')
     assert.equal(resolvePaneMode(1440, null), 'docked')
     assert.equal(resolvePaneMode(1920, null), 'docked')
-    assert.equal(resolvePaneMode(899, null), 'docked')
+    assert.equal(resolvePaneMode(899, null), 'overlay', 'below 900px a docked pane would leave the main column 0px wide')
+    assert.equal(resolvePaneMode(390, true), 'overlay', 'a pin preference cannot dock the pane on a phone')
     assert.equal(resolvePaneMode(1280, true), 'docked')
     assert.equal(resolvePaneMode(1440, false), 'overlay')
     assert.equal(resolvePaneMode(1920, false), 'overlay')

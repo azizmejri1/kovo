@@ -2,7 +2,7 @@
 // a dropdown menu, toolbar tabs that fold into "More · n", the `/` filter box,
 // a variable-height virtual list with scroll anchoring, a cursor tooltip, and a debounce hook.
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, ReactNode, RefObject } from 'react'
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode, RefObject } from 'react'
 import { Kbd } from './display.tsx'
 import { fmtN } from './format.ts'
 import { Icon } from './icons.tsx'
@@ -12,7 +12,18 @@ import { cn, runBtn, runDdItem, RW } from './tw.ts'
 
 // ---------------------------------------------------------------- dropdown
 
-/** Ghost button that opens a popover menu; closes on outside click / Esc. */
+const MENU_ITEM_SEL = '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])'
+
+/** Enabled `role="menuitem"` elements inside a menu, in DOM order. */
+function menuItems(menu: HTMLElement | null): HTMLElement[] {
+  return menu ? [...menu.querySelectorAll<HTMLElement>(MENU_ITEM_SEL)] : []
+}
+
+/**
+ * Ghost button that opens a popover menu; closes on outside click / Esc.
+ * Keyboard: opening focuses the first `role="menuitem"`; ↓/↑ move between items (wrapping),
+ * Home/End jump to the first/last item, Esc closes and returns focus to the trigger, Tab closes.
+ */
 export function Dropdown({ label, icon, children, title, className, menuClassName, align = 'right', btnClassName }: {
   label: ReactNode
   icon?: IconName
@@ -25,32 +36,72 @@ export function Dropdown({ label, icon, children, title, className, menuClassNam
 }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
+  const trigger = useRef<HTMLButtonElement>(null)
+  const menu = useRef<HTMLDivElement>(null)
+  /** Item to focus once the menu renders: first / last (keyboard open) or none. */
+  const focusOnOpen = useRef<'first' | 'last'>('first')
   useEffect(() => {
     if (!open) return
     const down = (e: PointerEvent) => { if (!ref.current?.contains(e.target as Node)) setOpen(false) }
     window.addEventListener('pointerdown', down)
     return () => window.removeEventListener('pointerdown', down)
   }, [open])
-  useShortcuts([{ key: 'Escape', allowInInput: true, run: () => { if (!open) return false; setOpen(false) } }], { priority: 90, enabled: open })
-  const close = useCallback(() => setOpen(false), [])
+  useEffect(() => {
+    if (!open) return
+    const items = menuItems(menu.current)
+    const target = focusOnOpen.current === 'last' ? items[items.length - 1] : items[0]
+    target?.focus()
+    focusOnOpen.current = 'first'
+  }, [open])
+  /** Close; if focus is inside the (about to unmount) menu, hand it back to the trigger instead of <body>. */
+  const close = useCallback(() => {
+    if (menu.current?.contains(document.activeElement)) trigger.current?.focus()
+    setOpen(false)
+  }, [])
+  useShortcuts([{ key: 'Escape', allowInInput: true, run: () => { if (!open) return false; setOpen(false); trigger.current?.focus() } }], { priority: 90, enabled: open })
+  const onMenuKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Tab') { setOpen(false); return }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
+    const items = menuItems(menu.current)
+    if (!items.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    const cur = items.indexOf(document.activeElement as HTMLElement)
+    const next = e.key === 'Home' ? 0
+      : e.key === 'End' ? items.length - 1
+        : e.key === 'ArrowDown' ? (cur < 0 ? 0 : (cur + 1) % items.length)
+          : (cur < 0 ? items.length - 1 : (cur - 1 + items.length) % items.length)
+    items[next].focus()
+  }
+  const onTriggerKey = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+    e.preventDefault()
+    if (open) { const items = menuItems(menu.current); (e.key === 'ArrowUp' ? items[items.length - 1] : items[0])?.focus(); return }
+    focusOnOpen.current = e.key === 'ArrowUp' ? 'last' : 'first'
+    setOpen(true)
+  }
   return <div ref={ref} className={cn('relative', className)}>
     <button
+      ref={trigger}
       type="button"
       className={btnClassName ?? runBtn({ variant: 'ghost' })}
       title={title}
       aria-haspopup="menu"
       aria-expanded={open}
       onClick={() => setOpen(o => !o)}
+      onKeyDown={onTriggerKey}
     >
       {icon && <Icon name={icon} />}{label}<Icon name="chev" className="text-fg-subtle" />
     </button>
     {open && <div
+      ref={menu}
       className={cn(
         RW.ddMenu,
         align === 'left' && 'left-0 right-auto origin-top-left',
         menuClassName,
       )}
       role="menu"
+      onKeyDown={onMenuKey}
     >
       {typeof children === 'function' ? children(close) : children}
     </div>}
@@ -65,7 +116,7 @@ export function Dropdown({ label, icon, children, title, className, menuClassNam
  */
 const tabCount = (n: number, of?: number) => (of != null && of > n ? `${fmtN(n)} of ${fmtN(of)}` : fmtN(n))
 
-export function Tabs<T extends string>({ tabs, value, onChange, label, pinned }: {
+export function Tabs<T extends string>({ tabs, value, onChange, label, pinned, className }: {
   /** `[id, label, count, total?]` — a total renders the count as "n of total" (e.g. a capped client window). */
   tabs: [T, string, number, number?][]
   value: T
@@ -73,6 +124,7 @@ export function Tabs<T extends string>({ tabs, value, onChange, label, pinned }:
   label?: string
   /** Tab ids that never fold into "More" (callers pin e.g. `failed` when > 0, `live` while running). */
   pinned?: readonly T[]
+  className?: string
 }) {
   const wrap = useRef<HTMLDivElement>(null)
   const widths = useRef(new Map<string, number>())
@@ -104,7 +156,7 @@ export function Tabs<T extends string>({ tabs, value, onChange, label, pinned }:
     return () => ro.disconnect()
   }, [sig]) // eslint-disable-line react-hooks/exhaustive-deps
   const folded = tabs.filter(t => cut.has(t[0]))
-  return <div className="flex min-w-0 flex-1 gap-0.5 overflow-visible" role="tablist" aria-label={label} ref={wrap}>
+  return <div className={cn('flex min-w-0 flex-1 gap-0.5 overflow-visible', className)} role="tablist" aria-label={label} ref={wrap}>
     {tabs.filter(t => !cut.has(t[0])).map(([k, l, n, of]) => {
       const on = value === k
       return <button
@@ -129,7 +181,7 @@ export function Tabs<T extends string>({ tabs, value, onChange, label, pinned }:
       menuClassName="top-[30px] w-[200px] p-1.5"
       align="left"
     >
-      {close => folded.map(([k, l, n, of]) => <button key={k} type="button" className={runDdItem()} onClick={() => { onChange(k); close() }}>
+      {close => folded.map(([k, l, n, of]) => <button key={k} type="button" role="menuitem" className={runDdItem()} onClick={() => { onChange(k); close() }}>
         {l}<span className="num ml-auto text-fg-subtle">{tabCount(n, of)}</span>
       </button>)}
     </Dropdown>}

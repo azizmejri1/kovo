@@ -39,6 +39,7 @@ import { PaneBody, PaneHeader } from '../pane.tsx'
 import type { InspectorMap, InspectorProps } from '../pane.tsx'
 import { usePaletteCommands } from '../palette.tsx'
 import { cn, runBtn, runDec, runIconBtn, runStamp, RW } from '../tw.ts'
+import { LocalTime } from '../turn-format.ts'
 import { QGlyph, ReadApproval, ReadConsent, ReadFinding, ReadFollow, VState } from './queue-read.tsx'
 
 // ---------------------------------------------------------------- decision motion store
@@ -456,7 +457,7 @@ function QTitle({ it, done }: { it: QueueItem; done?: boolean }) {
 function QMeta({ it, model, now }: { it: QueueItem; model: RunModel; now: number }): ReactNode[] {
   if (it.kind === 'approval') {
     const expired = isApprovalExpired(it.ap, now)
-    return ['Approval request', expired ? <span key="exp" className="font-medium text-warn">Expired</span> : it.ap.status === 'pending' ? 'Expires ' + fmtTime(it.ap.expiresAt) : cap(it.ap.status)]
+    return ['Approval request', expired ? <span key="exp" className="font-medium text-warn">Expired</span> : it.ap.status === 'pending' ? <LocalTime key="exp" ms={it.ap.expiresAt} format={fmtTime} prefix="Expires " /> : cap(it.ap.status)]
   }
   if (it.kind === 'consent') return [plural(model.detail.project.seeds.length, 'seed host'), capabilityTierMeta[model.run.capabilityTier].short, fmtUsd(model.run.budgetUsd)]
   if (it.kind === 'follow') return [<span key="h" className="font-mono text-[11.5px]">{host(it.cov.origin)}</span>, prettyCat(it.cov.category)]
@@ -658,11 +659,11 @@ function QueueInspector({ sel }: InspectorProps) {
   const acts = sec !== 'done' ? (it.kind === 'consent' ? [['scope', 'Review scope', 'a', true] as const] : actionsFor(it, now)) : []
   const icon = (a: DecisionAct): IconName => a === 'deny' ? 'x' : a === 'queue' ? 'follow' : 'check'
   const bannerBody: ReactNode = dec
-    ? <><Icon name={ACTIONS[dec.act].icon} /><span>{ACTIONS[dec.act].label} by you · {fmtTimeS(dec.at)}{dec.state === 'sent' ? ' · sent to Kovo' : ''}</span></>
+    ? <><Icon name={ACTIONS[dec.act].icon} /><span>{ACTIONS[dec.act].label} by you · <LocalTime ms={dec.at} format={fmtTimeS} />{dec.state === 'sent' ? ' · sent to Kovo' : ''}</span></>
     : expiredApproval
-      ? <><StatusGlyph status="expired" /><span>Expired · this approval window closed at {fmtTimeS(it.ap.expiresAt)}.</span></>
+      ? <><StatusGlyph status="expired" /><span>Expired · this approval window closed at <LocalTime ms={it.ap.expiresAt} format={fmtTimeS} />.</span></>
       : sec === 'done' && it.kind === 'approval'
-        ? <><StatusGlyph status={it.ap.status} /><span>{cap(it.ap.status)}{it.ap.decidedBy ? ' by ' + it.ap.decidedBy : ''}{it.ap.decidedAt ? ' · ' + fmtTimeS(it.ap.decidedAt) : ''}.</span></>
+        ? <><StatusGlyph status={it.ap.status} /><span>{cap(it.ap.status)}{it.ap.decidedBy ? ' by ' + it.ap.decidedBy : ''}{it.ap.decidedAt ? <> · <LocalTime ms={it.ap.decidedAt} format={fmtTimeS} /></> : null}.</span></>
         : null
   const banner = bannerBody && <div className="mb-3 flex items-center gap-2 rounded-[7px] bg-sunk px-2.5 py-2 text-[12px] text-fg-muted shadow-[inset_0_0_0_1px_var(--line)]">{bannerBody}</div>
 
