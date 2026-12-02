@@ -6,8 +6,11 @@ export interface RunWriteExchangeRow {
   method: string
   pathAndQuery: string
   status: number
-  /** Request header map (names are enough; values may be redacted). */
-  reqHeaders?: Readonly<Record<string, string>> | null
+  /**
+   * Request header map (names are enough; values may be redacted). Legacy / double-encoded rows may carry the map as a
+   * JSON string or as `[name, value]` tuples; both are normalized by {@link requestHeaderNames}.
+   */
+  reqHeaders?: Readonly<Record<string, string>> | string | ReadonlyArray<readonly [string, string]> | null
 }
 
 const READ_ONLY_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE'])
@@ -19,12 +22,28 @@ const PAGE_RPC_REQUEST_HEADERS: ReadonlySet<string> = new Set(['next-action'])
  * URL; it never modifies the HTML document at that path, so it must not lock out browser session refresh there.
  */
 export function isPageRpcRequest(row: Pick<RunWriteExchangeRow, 'reqHeaders'>): boolean {
-  const headers = row.reqHeaders
-  if (!headers || typeof headers !== 'object') return false
-  return Object.keys(headers).some(name => PAGE_RPC_REQUEST_HEADERS.has(name.trim().toLowerCase()))
+  return requestHeaderNames(row.reqHeaders).some(name => PAGE_RPC_REQUEST_HEADERS.has(name))
 }
 
-/** Only a 2xx/3xx answer to a state-changing request is treated as a route modification. */
+/** C12-A: case-insensitive (trimmed, lower-cased) request header names from a map, JSON-string map, or tuple list. */
+export function requestHeaderNames(headers: RunWriteExchangeRow['reqHeaders']): string[] {
+  let parsed: unknown = headers
+  if (typeof parsed === 'string') {
+    // Unparseable: no header names, so the write still counts as a modification (fail closed for the refresh guard).
+    try { parsed = JSON.parse(parsed) } catch { return [] }
+  }
+  if (!parsed || typeof parsed !== 'object') return []
+  const names = Array.isArray(parsed)
+    ? parsed.map(entry => (Array.isArray(entry) ? entry[0] : undefined))
+    : Object.keys(parsed)
+  return names.filter((name): name is string => typeof name === 'string').map(name => name.trim().toLowerCase())
+}
+
+/**
+ * Only a 2xx/3xx answer to a state-changing request is treated as a route modification. Rejected writes (4xx) and
+ * server errors (5xx: unhandled exceptions, gateway failures, Flight deserializer 500s) never committed a change to the
+ * route, so they must not lock out automated browser session refresh on it.
+ */
 export function isRunMutationExchange(row: Pick<RunWriteExchangeRow, 'method' | 'status'>): boolean {
   const method = typeof row.method === 'string' ? row.method.trim().toUpperCase() : ''
   if (!method || READ_ONLY_METHODS.has(method)) return false

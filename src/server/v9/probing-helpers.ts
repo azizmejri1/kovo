@@ -148,7 +148,7 @@ export function buildServerActionVerificationHint(
   const actionId = matched.actionId.trim().toLowerCase()
   const pagePath = resolveServerActionPagePath(matched)
   const label = matched.exportName?.trim() || exportName
-  const lead = `POST ${pagePath} with header Next-Action: ${actionId} (40-hex hash for '${label}', NEVER the JS export name), Accept: text/x-component, Content-Type: text/plain;charset=UTF-8, and JSON array body [].`
+  const lead = `POST ${pagePath} with header Next-Action: ${actionId} (40-hex hash for '${label}', NEVER the JS export name), Accept: text/x-component, Content-Type: text/plain;charset=UTF-8, and a JSON-array body of positional args ([] for 0-arg; never a {} object).`
   const controlVsVariant = baseHint?.controlVsVariant && !baseHint.controlVsVariant.includes(actionId)
     ? `${lead} ${baseHint.controlVsVariant}`.slice(0, 380)
     : lead

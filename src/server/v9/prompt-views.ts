@@ -148,8 +148,16 @@ function formatVerificationHintLine(hint: VerificationHint): string | undefined 
   return parts.length > 0 ? `  verify_hint: ${parts.join(' | ').slice(0, 380)}` : undefined
 }
 
-const NEXT_ACTION_USAGE_RULE =
-  'Next.js Server Actions: ALWAYS send the exact 40-character hex hash in the Next-Action header (POST <pagePath> with Accept: text/x-component, Content-Type: text/plain;charset=UTF-8, and JSON array body []), NEVER the JS function name!'
+/**
+ * C12-A: exact Next.js App Router Server Action (React Flight) wire format. An object body sent as `application/json`
+ * makes the Flight argument decoder throw an unhandled HTTP 500 BEFORE the action body runs (even for authenticated
+ * principals), so workers must send the positional-argument array as `text/plain`. Rendered only when live leads exist.
+ */
+const NEXT_ACTION_USAGE_RULE = [
+  'Next.js Server Actions: ALWAYS send the exact 40-character hex hash in the Next-Action header (copy the 40- or 42-hex id verbatim), NEVER the JS function name!',
+  'Server Action Flight wire format: POST <pageRoute> with headers Next-Action: <40-or-42-hex-id>, Accept: text/x-component, Content-Type: text/plain;charset=UTF-8 and a body that is a JSON ARRAY of the positional arguments matching the source function parameter list (e.g. [] for a 0-arg action, ["arg1"] or [{"key":"val"}]).',
+  'NEVER send a bare JSON object body {} with Content-Type: application/json to a Next-Action — the Flight deserializer rejects it with HTTP 500 before the action runs (a 500 there is a malformed-request artifact, not a finding or a denial).',
+].join('\n')
 
 function isHeaderPresenceOrGatewayHypothesis(h: DossierHypothesis): boolean {
   if (h.anomalyKind === 'missing_gateway_vs_siblings' || h.authStrength === 'header_presence_only') return true

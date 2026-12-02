@@ -10,7 +10,8 @@
  * routes on the card's origins, and Wave-1 `401` / `201` auth-boundary responses.
  */
 import type { CrownJewelAsset } from './asset-triage.ts'
-export { normalizeEdgeProtectedOrigins } from './asset-origin-split.ts'
+import { canonicalOrigin } from './asset-origin-split.ts'
+export { countNextActionsByOrigin, normalizeEdgeProtectedOrigins } from './asset-origin-split.ts'
 
 /** A card whose route share on edge-protected origins exceeds this is "predominantly edge-protected". */
 export const WAVE2_EDGE_PROTECTED_SHARE = 0.5
@@ -20,25 +21,12 @@ export const WAVE2_EDGE_PENALTY_FACTOR = 0.25
 export const WAVE2_BOOST_WEIGHTS = { scaConfirmed: 4, highSiblingDiff: 3, nextActionRoute: 2, authBoundary: 1 } as const
 const MAX_COUNTED_LEADS = 4, MAX_COUNTED_NEXT_ACTIONS = 3, MAX_COUNTED_AUTH_BOUNDARY = 4
 
-const canonicalOrigin = (raw: string): string => { try { return new URL(raw.trim()).origin.toLowerCase() } catch { return raw.trim().toLowerCase() } }
-
 /** Share of the card's HTTP surface (routes, else listed origins) living on edge-protected origins; `0` when none are known. */
 export function edgeProtectedShare(asset: Pick<CrownJewelAsset, 'origins' | 'routes'>, edgeProtected: ReadonlySet<string>): number {
   if (edgeProtected.size === 0) return 0
   const origins = asset.routes.length > 0 ? asset.routes.map(r => r.origin) : [...asset.origins]
   if (origins.length === 0) return 0
   return origins.filter(o => edgeProtected.has(canonicalOrigin(o))).length / origins.length
-}
-
-/** Live extracted Server Action (`Next-Action`) count per canonical origin. */
-export function countNextActionsByOrigin(actions: ReadonlyArray<{ readonly origin: string }> | undefined): ReadonlyMap<string, number> {
-  const out = new Map<string, number>()
-  for (const a of actions ?? []) {
-    if (typeof a?.origin !== 'string' || a.origin.trim().length === 0) continue
-    const key = canonicalOrigin(a.origin)
-    out.set(key, (out.get(key) ?? 0) + 1)
-  }
-  return out
 }
 
 export interface Wave2WhiteboxSignal {

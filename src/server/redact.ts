@@ -44,6 +44,48 @@ const OPAQUE_V9_CAP_FOLLOWING_RE = /^\s+cap:cap\d+(?![A-Za-z0-9_:=-]|\.[A-Za-z0-
 
 const CAPABILITY_TAG_MASK_CHAR = '\uE000'
 
+/**
+ * C12-A: the broker's fixed, public, low-entropy anon header-presence probe sentinel (mirrors
+ * `SYNTHETIC_INVALID_BEARER_SENTINEL` in `boundary/transport/request-admission.ts`; drift-guarded by
+ * `tests/v9-c12-sentinel-flight-refresh-split.test.ts`). It is not a secret, so the exact value (optionally
+ * `Bearer `-prefixed, case-insensitive) is never scrubbed; any longer/other token still redacts identically.
+ */
+const SYNTHETIC_PROBE_SENTINEL_VALUE_RE = /^(?:Bearer\s+)?kovo-invalid-probe$/i
+/** Characters that may legitimately follow the sentinel without extending it into a different token. */
+const SYNTHETIC_PROBE_SENTINEL_TERMINATOR_RE = /^(?:$|[\s"'`,;)\]}>\\])/
+
+export function isSyntheticProbeSentinelValue(value: string): boolean {
+  return SYNTHETIC_PROBE_SENTINEL_VALUE_RE.test(value.trim())
+}
+
+/** True when `match` (at `index` in `orig`) is exactly the sentinel and is not glued to further token characters. */
+function isSyntheticProbeSentinelMatch(orig: string, match: string, index: number): boolean {
+  return isSyntheticProbeSentinelValue(match) && SYNTHETIC_PROBE_SENTINEL_TERMINATOR_RE.test(orig.slice(index + match.length, index + match.length + 1))
+}
+
+const SYNTHETIC_PROBE_SENTINEL_HEADER_LEAD_RE = /^\s*Bearer\s+kovo-invalid-probe(?=$|[\s"'`,;)\]}>\\])/i
+const SYNTHETIC_PROBE_SENTINEL_FOLLOWING_RE = /^\s+kovo-invalid-probe(?=$|[\s"'`,;)\]}>\\])/i
+
+/**
+ * Heuristic header-line match (`credentialPatterns[2]`, greedy to end of line): keep a leading exact sentinel value
+ * verbatim and still redact any further header-shaped secret in the remainder of the line; otherwise `[redacted]`.
+ */
+function redactHeaderLineMatch(match: string): string {
+  const colon = match.indexOf(':')
+  const lead = colon >= 0 ? SYNTHETIC_PROBE_SENTINEL_HEADER_LEAD_RE.exec(match.slice(colon + 1)) : null
+  if (!lead) return '[redacted]'
+  const keepEnd = colon + 1 + lead[0].length
+  return `${match.slice(0, keepEnd)}${match.slice(keepEnd).replace(new RegExp(credentialPatterns[2]!.source, 'gi'), '[redacted]')}`
+}
+
+/** Key/value match (`credentialPatterns[4]`) whose value is exactly the sentinel, or `Bearer` immediately followed by it. */
+function isSyntheticProbeSentinelKeyValue(match: string, jsonPrefix: string | undefined, following: string): boolean {
+  let value = (jsonPrefix ? match.slice(jsonPrefix.length) : match.slice(match.search(/[:=]/) + 1)).trim()
+  if (value.length >= 2 && ((value[0] === '"' && value.endsWith('"')) || (value[0] === "'" && value.endsWith("'")))) value = value.slice(1, -1)
+  if (isSyntheticProbeSentinelValue(value)) return true
+  return !jsonPrefix && /^bearer$/i.test(value) && SYNTHETIC_PROBE_SENTINEL_FOLLOWING_RE.test(following)
+}
+
 function maskStructuredCapabilityTags(text: string): string {
   if (!text.includes('cap:hop_') && !text.includes('cap:cap')) return text
   return text.replace(STRUCTURED_CAPABILITY_TAG_RE, m => CAPABILITY_TAG_MASK_CHAR.repeat(m.length))
@@ -735,24 +777,26 @@ function applyHeuristicRedaction(text: string): string {
   if (out.includes(':')) {
     const view = maskStructuredCapabilityTags(out)
     out = view === out
-      ? out.replace(credentialPatterns[2]!, '[redacted]')
+      ? out.replace(credentialPatterns[2]!, redactHeaderLineMatch)
       : replacePatternOnView(out, view, credentialPatterns[2]!, (m, orig) => {
           const origMatch = orig.slice(m.index, m.index + m[0].length)
           const colon = origMatch.indexOf(':')
           const hdrVal = colon >= 0 ? origMatch.slice(colon + 1).trim() : ''
-          return OPAQUE_V9_CAP_HEADER_RE.test(hdrVal) ? origMatch : '[redacted]'
+          return OPAQUE_V9_CAP_HEADER_RE.test(hdrVal) ? origMatch : redactHeaderLineMatch(origMatch)
         })
   }
-  out = out.replace(credentialPatterns[3]!, '[redacted]')
+  out = out.replace(credentialPatterns[3]!, (m: string, index: number, orig: string) => (isSyntheticProbeSentinelMatch(orig, m, index) ? m : '[redacted]'))
   if (out.includes(':') || out.includes('=')) {
     const view = maskStructuredCapabilityTags(out)
     out = view === out
-      ? out.replace(credentialPatterns[4]!, (_m, jsonPrefix?: string, preserved?: string) => (
-          jsonPrefix ? `${jsonPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}` : '[redacted]'
+      ? out.replace(credentialPatterns[4]!, (m: string, jsonPrefix: string | undefined, preserved: string | undefined, index: number, orig: string) => (
+          isSyntheticProbeSentinelKeyValue(m, jsonPrefix, orig.slice(index + m.length)) ? m
+            : jsonPrefix ? `${jsonPrefix}${preserved !== undefined ? preserved : '"[redacted]"'}` : '[redacted]'
         ))
       : replacePatternOnView(out, view, credentialPatterns[4]!, (m, orig) => {
           const origMatch = orig.slice(m.index, m.index + m[0].length)
           const jsonPrefix = m[1]
+          if (isSyntheticProbeSentinelKeyValue(origMatch, jsonPrefix, orig.slice(m.index + m[0].length))) return origMatch
           if (!jsonPrefix) {
             const sep = origMatch.search(/[:=]/)
             let kvVal = sep >= 0 ? origMatch.slice(sep + 1).trim() : ''
@@ -1061,13 +1105,13 @@ function extractHeaderValue(match: string): string | null {
   const index = match.indexOf(':')
   if (index === -1) return null
   const value = match.slice(index + 1).trim()
-  if (!value || OPAQUE_V9_CAP_HEADER_RE.test(value)) return null
+  if (!value || OPAQUE_V9_CAP_HEADER_RE.test(value) || isSyntheticProbeSentinelValue(value)) return null
   return value
 }
 
 function extractBearerValue(match: string): string | null {
   const parsed = /^\s*Bearer\s+(\S+)\s*$/i.exec(match)
-  return parsed?.[1] ?? null
+  return parsed?.[1] && !isSyntheticProbeSentinelValue(parsed[1]) ? parsed[1] : null
 }
 
 function extractKeyValue(match: string): string | null {
