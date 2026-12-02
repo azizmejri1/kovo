@@ -95,7 +95,7 @@ export interface Phase0ReconParams {
   staticSnapshot?: StaticWorkspaceSnapshot
   /** Optional explicit per-origin request cap override (bypasses adaptive multi-host scaling). */
   perOriginCap?: number
-  /** Optional per-request HTTP timeout in ms for Phase-0 recon probes (default 8_000). */
+  /** Optional per-request HTTP timeout in ms for Phase-0 recon probes (default `KOVO_PHASE0_REQUEST_TIMEOUT_MS`, else 8_000). */
   requestTimeoutMs?: number
 }
 
@@ -4295,6 +4295,18 @@ function resolvePhase0BrowserConcurrency(envValue = process.env.KOVO_PHASE0_BROW
   return PHASE0_BROWSER_CONCURRENCY
 }
 
+/**
+ * Per-request Phase-0 probe timeout: explicit `requestTimeoutMs` param, else `KOVO_PHASE0_REQUEST_TIMEOUT_MS`, else 8s.
+ * Clamped to [250ms, 30s]. Dead-host detection costs `PHASE0_DEAD_HOST_THRESHOLD` sequential timeouts on a tarpit, so
+ * hermetic loopback gates lower it instead of paying 3 x 8s per hanging host.
+ */
+function resolvePhase0RequestTimeoutMs(explicit: number | undefined, envValue = process.env.KOVO_PHASE0_REQUEST_TIMEOUT_MS): number {
+  const parsedEnv = Number.parseInt((envValue ?? '').trim(), 10)
+  const raw = typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0 ? explicit
+    : Number.isFinite(parsedEnv) && parsedEnv > 0 ? parsedEnv : 8_000
+  return Math.max(250, Math.min(Math.floor(raw), 30_000))
+}
+
 export interface AdaptivePhase0CapInput {
   hostCount: number
   runBudget?: number
@@ -4422,11 +4434,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   // Navigation gets a small overflow lane, but only when the cap is large enough that 16 extra
   // requests cannot violate a deliberately tight budget.
   const navOverflow = perOriginCap >= 40 ? 16 : 0
-  const requestTimeoutMs = typeof params.requestTimeoutMs === 'number'
-    && Number.isFinite(params.requestTimeoutMs)
-    && params.requestTimeoutMs > 0
-    ? Math.max(250, Math.min(Math.floor(params.requestTimeoutMs), 30_000))
-    : 8_000
+  const requestTimeoutMs = resolvePhase0RequestTimeoutMs(params.requestTimeoutMs)
 
   let requestsUsed = 0
   let endpointsDiscovered = 0
