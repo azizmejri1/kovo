@@ -1,6 +1,7 @@
 import { Link, useNavigate, useRouter } from '@tanstack/react-router'
 import { useEffect, useRef, useState } from 'react'
 import { createRun, removeRun } from '../../actions.ts'
+import { listProjectReposAction } from '../../actions-sources.ts'
 import { getRunRerunPresetAction, listProjectRunLabelsAction } from '../../actions-run-controls.ts'
 import { cn } from '../../lib/cn.ts'
 import { isRunDeleteBlocked, isRunInProgress } from '../../shared/run-status.ts'
@@ -51,14 +52,17 @@ function describeRunLifecycle(runs: readonly Pick<ProjectRun, 'status'>[]): {
 function describePosture(input: {
   runs: readonly Pick<ProjectRun, 'status'>[]
   inProgress: readonly Pick<ProjectRun, 'status'>[]
+  /** Hosts approved in the project's default scope — the ones a run will actually assess. */
   hostCount: number
+  /** Every inventory host, approved or not (third-party and discovered hosts included). */
+  assetCount: number
 }): { title: string; dot: string | undefined } {
-  const { runs, inProgress, hostCount } = input
+  const { runs, inProgress, hostCount, assetCount } = input
   if (runs.length === 0) {
-    return {
-      title: hostCount > 0 ? `Ready to assess ${plural(hostCount, 'host')}` : 'Add a host to start assessing',
-      dot: undefined,
-    }
+    const title = hostCount > 0
+      ? `Ready to assess ${plural(hostCount, 'host')}`
+      : assetCount > 0 ? 'Approve a host in Inventory to start assessing' : 'Add a host to start assessing'
+    return { title, dot: undefined }
   }
   if (inProgress.length > 0) {
     const lifecycle = describeRunLifecycle(inProgress)
@@ -226,6 +230,23 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
   const [rerunError, setRerunError] = useState('')
   const [runLabels, setRunLabels] = useState<Record<string, string | null>>({})
   const runIdsKey = runs.map(r => r.id).join(',')
+  // Linked GitHub checkouts are not in the loader payload; null = still loading or unavailable.
+  const [linkedRepoCount, setLinkedRepoCount] = useState<number | null>(null)
+  const [linkedReposError, setLinkedReposError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    setLinkedReposError('')
+    listProjectReposAction({ data: { projectId: project.id } }).then(
+      repos => {
+        if (active) setLinkedRepoCount(repos.length)
+      },
+      err => {
+        if (active) setLinkedReposError(err instanceof Error ? err.message : 'Could not load linked repositories.')
+      },
+    )
+    return () => { active = false }
+  }, [project.id])
 
   useEffect(() => {
     let active = true
@@ -285,6 +306,13 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
   const wildcardCount = assets.filter(a => a.includeSubdomains && !a.thirdParty).length
   const thirdPartyCount = assets.filter(a => a.thirdParty).length
   const allowlistCount = (project.sandboxWriteAllowlist ?? []).length
+  const approvedHostCount = project.defaultScope.length
+  const repoCount = linkedRepoCount ?? 0
+  // Repos and specs are separate sources: an uploaded spec never counts as a linked repo.
+  const sourcesSummary = [
+    linkedRepoCount === null ? '' : plural(repoCount, 'repo'),
+    plural(specs.length, 'spec'),
+  ].filter(Boolean).join(' · ')
 
   const setupItems = [
     {
@@ -297,16 +325,18 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
     },
     {
       id: 'sources' as const,
-      done: specs.length > 0,
-      title: `${plural(specs.length, 'repo snapshot')} synced`,
+      done: repoCount > 0,
+      title: sourcesSummary,
       pending: 'Connect GitHub repos',
-      description: 'Add source code to enrich vulnerability analysis.',
+      description: specs.length > 0
+        ? `${plural(specs.length, 'spec')} uploaded — link repos to add source code to the analysis.`
+        : 'Add source code to enrich vulnerability analysis.',
       art: <GithubSetupSvg ready={false} />,
     },
   ]
   const pendingSetup = setupItems.filter(item => !item.done)
   const completedSetup = setupItems.length - pendingSetup.length
-  const posture = describePosture({ runs, inProgress: inProgressRuns, hostCount: assets.length })
+  const posture = describePosture({ runs, inProgress: inProgressRuns, hostCount: approvedHostCount, assetCount: assets.length })
   const postureSub = latestRun
     ? [
       runModeMeta[runModeOf(latestRun)].label,
@@ -366,13 +396,24 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
         <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-[12px] tabular-nums text-fg-subtle">
           <span>
             <b className="font-semibold text-fg-muted">{formatCount(assets.length)}</b> hosts
+            {approvedHostCount !== assets.length ? ` · ${formatCount(approvedHostCount)} in scope` : ''}
             {wildcardCount > 0 ? ` · ${formatCount(wildcardCount)} *.domain` : ''}
           </span>
           <span>
             <b className="font-semibold text-fg-muted">{formatCount(personas.length)}</b> accounts
           </span>
-          <span>
-            <b className="font-semibold text-fg-muted">{formatCount(specs.length)}</b> specs
+          {linkedReposError && (
+            <span className="text-fg-subtle" title={linkedReposError} data-slot="posture-repo-count">
+              Repos unavailable
+            </span>
+          )}
+          {linkedRepoCount !== null && (
+            <span data-slot="posture-repo-count">
+              <b className="font-semibold text-fg-muted">{formatCount(linkedRepoCount)}</b> {linkedRepoCount === 1 ? 'repo' : 'repos'}
+            </span>
+          )}
+          <span data-slot="posture-spec-count">
+            <b className="font-semibold text-fg-muted">{formatCount(specs.length)}</b> {specs.length === 1 ? 'spec' : 'specs'}
           </span>
           {allowlistCount > 0 && (
             <span>
@@ -437,7 +478,7 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
             Setup complete
           </span>
           <span className="tabular-nums text-fg-subtle">
-            {plural(personas.length, 'test account')} · {plural(specs.length, 'repo snapshot')}
+            {[plural(personas.length, 'test account'), sourcesSummary].filter(Boolean).join(' · ')}
           </span>
           <Button type="button" variant="ghost" className="ml-auto" onClick={() => onSelectTab('personas')}>
             Review

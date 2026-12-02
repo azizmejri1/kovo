@@ -95,7 +95,7 @@ function CreateProjectSheet({
               await syncGithubRepositories({ data: { projectId: project.id, repos: reposToSync } })
             } catch (err) {
               // Non-blocking: still open the newly created project cleanly and surface a retryable error banner.
-              syncError = err instanceof Error ? err.message : 'Initial GitHub repository sync failed.'
+              syncError = classifyGithubSyncError(err)
             }
           }
           return { project, syncError }
@@ -108,7 +108,7 @@ function CreateProjectSheet({
           await navigate({
             to: '/projects/$projectId',
             params: { projectId: project.id },
-            search: syncError ? { syncError: syncError.slice(0, 300) } : {},
+            search: syncError ? { syncError } : {},
           })
         }).finally(() => setSubmitStatus(''))
       }}
@@ -317,6 +317,22 @@ function ModelPoolBanner({ title, body, cta }: { title: string; body: string; ct
 }
 
 // Trailing 72px column holds the persistent quiet row actions (never an overlay on the metrics).
+/**
+ * Map an initial GitHub sync failure to a fixed error code for the project
+ * page's banner. Only the code crosses the URL; the project page owns the copy,
+ * so raw server text (or anything a crafted link puts in `?syncError=`) is
+ * never rendered.
+ */
+function classifyGithubSyncError(err: unknown): string {
+  const text = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+  if (/rate.?limit|secondary rate|\b429\b/i.test(text)) return 'rate_limited'
+  if (/\b401\b|bad credentials|unauthori[sz]ed|token|not connected|no github|reconnect/i.test(text)) return 'auth'
+  if (/\b40[34]\b|not found|forbidden|permission|access denied|not accessible/i.test(text)) return 'repo_access'
+  if (/timed? ?out|timeout|network|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|socket/i.test(text)) return 'network'
+  if (/too large|size limit|exceeds/i.test(text)) return 'too_large'
+  return 'unknown'
+}
+
 const PROJECT_GRID_COLS =
   'grid-cols-[minmax(200px,1.45fr)_minmax(160px,1.15fr)_minmax(170px,1fr)_150px_72px] max-[960px]:grid-cols-[minmax(170px,1.3fr)_minmax(130px,1fr)_140px_72px] max-[720px]:grid-cols-[minmax(0,1fr)_auto]'
 
@@ -356,6 +372,7 @@ function ProjectRowActions({ project }: { project: WorkspaceProject }) {
   const latest = project.latestRun
   return (
     <div
+      role="cell"
       data-slot="project-row-actions"
       className="flex items-center justify-end gap-1 opacity-45 transition-[opacity,translate] duration-[var(--d1)] ease-kovo group-hover/row:opacity-100 group-focus-within/row:opacity-100 group-data-[active]/row:opacity-100 max-[720px]:hidden"
     >
@@ -425,10 +442,11 @@ function ProjectLatestRunCell({ latest, now }: { latest: NonNullable<WorkspacePr
   )
 }
 
-function ProjectRow({ project, now, active, disambiguator, onOpen, onFocusRow }: {
+function ProjectRow({ project, now, active, rowIndex, disambiguator, onOpen, onFocusRow }: {
   project: WorkspaceProject
   now: number
   active: boolean
+  rowIndex: number
   disambiguator?: string
   onOpen: () => void
   onFocusRow: () => void
@@ -438,6 +456,8 @@ function ProjectRow({ project, now, active, disambiguator, onOpen, onFocusRow }:
   const latest = project.latestRun
   return (
     <div
+      role="row"
+      aria-rowindex={rowIndex}
       data-slot="project-row"
       data-active={active ? '' : undefined}
       // Highlights are instant (no transition): j/k and the pointer move them many times a session.
@@ -454,12 +474,13 @@ function ProjectRow({ project, now, active, disambiguator, onOpen, onFocusRow }:
         onOpen()
       }}
     >
-      <div className="flex min-w-0 items-center gap-2">
+      <div role="cell" className="flex min-w-0 items-center gap-2">
         <ProjectNameLink project={project} disambiguator={disambiguator} />
         {project.environment === 'local-lab' && <Badge variant="warn">Local Lab</Badge>}
       </div>
 
       <div
+        role="cell"
         className="flex min-w-0 items-center gap-1.5 text-fg-muted max-[960px]:hidden"
         title={seedHosts.join(', ') || undefined}
         data-slot="seed-host-cell"
@@ -468,16 +489,19 @@ function ProjectRow({ project, now, active, disambiguator, onOpen, onFocusRow }:
         {extraHosts > 0 && <Badge className="bg-sunk tabular-nums">{`+${fmtN(extraHosts)}`}</Badge>}
       </div>
 
-      <div className="flex min-w-0 items-center gap-[7px] text-[12.5px] text-fg-muted max-[720px]:hidden">
+      <div role="cell" className="flex min-w-0 items-center gap-[7px] text-[12.5px] text-fg-muted max-[720px]:hidden">
         {latest ? <ProjectLatestRunCell latest={latest} now={now} /> : <span className="text-fg-subtle">No runs yet</span>}
       </div>
 
-      <div className="flex items-center justify-end gap-2 whitespace-nowrap text-[12px] tabular-nums text-fg-muted" data-slot="project-row-metrics">
-        <span className={project.runCount > 0 ? '' : 'text-fg-subtle'}>
+      <div role="cell" className="flex items-center justify-end gap-2 whitespace-nowrap text-[12px] tabular-nums text-fg-muted" data-slot="project-row-metrics">
+        <span className={project.runCount > 0 ? '' : 'text-fg-subtle'} title={`${plural(project.runCount, 'run')} in total`}>
           {plural(project.runCount, 'run')}
         </span>
-        <span className="text-fg-subtle max-[720px]:hidden">·</span>
-        <span className={cn(latest && latest.confirmedCount > 0 ? 'font-medium text-fg' : 'text-fg-subtle', 'max-[720px]:hidden')}>
+        <span className="text-fg-subtle max-[720px]:hidden" aria-hidden="true">·</span>
+        <span
+          className={cn(latest && latest.confirmedCount > 0 ? 'font-medium text-fg' : 'text-fg-subtle', 'max-[720px]:hidden')}
+          title={latest ? `${fmtN(latest.confirmedCount)} confirmed in the latest run` : 'No runs yet'}
+        >
           {latest ? `${fmtN(latest.confirmedCount)} confirmed` : '—'}
         </span>
       </div>
@@ -692,22 +716,6 @@ function Workspace() {
       </div>
     ) : (
       <div className="min-h-0 flex-1 overflow-auto" ref={rowNav.listRef}>
-        {visibleProjects.length > 0 && (
-          <div
-            className={cn(
-              'sticky top-0 z-[2] grid h-8 items-center gap-3 border-b border-line bg-sunk px-[18px] text-[11.5px] font-medium text-fg-subtle',
-              PROJECT_GRID_COLS,
-            )}
-            role="row"
-          >
-            <span>Project</span>
-            <span className="max-[960px]:hidden">Seed host(s)</span>
-            <span className="max-[720px]:hidden">Latest run</span>
-            <span className="text-right">Runs / Findings</span>
-            <span className="max-[720px]:hidden"><span className="sr-only">Actions</span></span>
-          </div>
-        )}
-
         {visibleProjects.length === 0 ? (
           <EmptyState
             title="No matching projects"
@@ -720,17 +728,46 @@ function Workspace() {
               </>
             )}
           />
-        ) : visibleProjects.map((project, index) => (
-          <ProjectRow
-            key={project.id}
-            project={project}
-            now={now}
-            active={index === rowNav.active}
-            disambiguator={disambiguators.get(project.id)}
-            onOpen={() => openProject(project)}
-            onFocusRow={() => rowNav.setActive(index)}
-          />
-        ))}
+        ) : (
+          // ARIA table: every row sits in a rowgroup inside the table and owns cell / columnheader children.
+          <div role="table" aria-label="Projects" aria-rowcount={visibleProjects.length + 1} data-slot="projects-table">
+            <div role="rowgroup" className="sticky top-0 z-[2]">
+              <div
+                className={cn(
+                  'grid h-8 items-center gap-3 border-b border-line bg-sunk px-[18px] text-[11.5px] font-medium text-fg-subtle',
+                  PROJECT_GRID_COLS,
+                )}
+                role="row"
+                aria-rowindex={1}
+                data-slot="projects-table-header"
+              >
+                <span role="columnheader">Project</span>
+                <span role="columnheader" className="max-[960px]:hidden">Seed host(s)</span>
+                <span role="columnheader" className="max-[720px]:hidden">Latest run</span>
+                {/* Run counts are all-time; the confirmed count belongs to the latest run (hidden below 720px). */}
+                <span role="columnheader" className="text-right" data-slot="projects-metrics-header">
+                  <span className="max-[720px]:hidden">Runs · Latest confirmed</span>
+                  <span className="hidden max-[720px]:inline">Runs</span>
+                </span>
+                <span role="columnheader" className="max-[720px]:hidden"><span className="sr-only">Actions</span></span>
+              </div>
+            </div>
+            <div role="rowgroup">
+              {visibleProjects.map((project, index) => (
+                <ProjectRow
+                  key={project.id}
+                  project={project}
+                  now={now}
+                  active={index === rowNav.active}
+                  rowIndex={index + 2}
+                  disambiguator={disambiguators.get(project.id)}
+                  onOpen={() => openProject(project)}
+                  onFocusRow={() => rowNav.setActive(index)}
+                />
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     )}
 

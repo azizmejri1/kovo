@@ -1,5 +1,5 @@
 import { createFileRoute, Link, notFound, useLocation, useNavigate, useRouter } from '@tanstack/react-router'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { projectData, removeProject, removeProjectAsset, testPersonaAuthAction } from '../actions.ts'
 import { isRunDeleteBlocked } from '../shared/run-status.ts'
 import { Icon } from '../components/run/icons.tsx'
@@ -41,12 +41,33 @@ type ProjectSearch = {
   syncError?: string
 }
 
+/**
+ * Fixed banner copy per initial-sync error code. `?syncError=` is
+ * user-controllable (any crafted link can set it), so the banner only ever
+ * renders one of these strings — never the raw query value.
+ */
+const SYNC_ERROR_COPY = {
+  auth: 'GitHub rejected the saved credentials. Reconnect GitHub in Settings, then retry.',
+  repo_access: 'Kovo could not access one or more of the selected repositories. Check the token or app installation permissions.',
+  rate_limited: 'GitHub rate-limited the sync. Wait a few minutes, then retry.',
+  network: 'Kovo could not reach GitHub. Check the network connection, then retry.',
+  too_large: 'One or more repositories exceeded the sync size limit.',
+  unknown: 'Something went wrong while syncing the selected repositories.',
+} as const satisfies Record<string, string>
+
+type SyncErrorCode = keyof typeof SYNC_ERROR_COPY
+
+function normalizeSyncErrorCode(raw: string): SyncErrorCode {
+  const code = raw.trim()
+  return Object.hasOwn(SYNC_ERROR_COPY, code) ? code as SyncErrorCode : 'unknown'
+}
+
 export const Route = createFileRoute('/projects/$projectId')({
   validateSearch: (search: Record<string, unknown>): ProjectSearch => ({
     ...(isProjectTab(search.tab) ? { tab: search.tab } : {}),
     ...(search.newRun === '1' || search.newRun === 1 || search.newRun === true ? { newRun: '1' } : {}),
     ...(typeof search.syncError === 'string' && search.syncError.trim().length > 0
-      ? { syncError: search.syncError.trim().slice(0, 300) }
+      ? { syncError: normalizeSyncErrorCode(search.syncError) }
       : {}),
   }),
   // Malformed ids never reach the server fn (whose validator would 500 with a
@@ -108,6 +129,144 @@ function HeaderSeedSummary({ seeds }: { seeds: readonly string[] }) {
   )
 }
 
+const PROJECT_TABPANEL_ID = 'project-tabpanel'
+const projectTabId = (tab: ProjectTabId) => `project-tab-${tab}`
+
+/** Count noun for a tab's screen-reader label ("Inventory, 24 hosts"). */
+const TAB_COUNT_NOUN: Partial<Record<ProjectTabId, [string, string]>> = {
+  runs: ['run', 'runs'],
+  inventory: ['host', 'hosts'],
+  personas: ['account', 'accounts'],
+  sources: ['spec', 'specs'],
+  guardrails: ['write rule', 'write rules'],
+}
+
+/**
+ * WAI-ARIA tabs with automatic activation: one tab stop (roving tabIndex),
+ * ←/→ wrap, Home/End jump. The strip scrolls horizontally on phones with edge
+ * fades as an affordance, and the active tab is always scrolled into view.
+ */
+function ProjectTabStrip({ activeTab, tabCounts, onSelectTab }: {
+  activeTab: ProjectTabId
+  tabCounts: Partial<Record<ProjectTabId, number>>
+  onSelectTab: (tab: ProjectTabId) => void
+}) {
+  const scrollerRef = useRef<HTMLDivElement>(null)
+  const tabRefs = useRef(new Map<ProjectTabId, HTMLButtonElement>())
+  const [edges, setEdges] = useState({ start: false, end: false })
+
+  const syncEdges = useCallback(() => {
+    const el = scrollerRef.current
+    if (!el) return
+    const start = el.scrollLeft > 1
+    const end = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+    setEdges(prev => (prev.start === start && prev.end === end ? prev : { start, end }))
+  }, [])
+
+  useEffect(() => {
+    const el = scrollerRef.current
+    if (!el) return
+    syncEdges()
+    el.addEventListener('scroll', syncEdges, { passive: true })
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(syncEdges) : null
+    ro?.observe(el)
+    return () => {
+      el.removeEventListener('scroll', syncEdges)
+      ro?.disconnect()
+    }
+  }, [syncEdges])
+
+  // Keep the active tab fully visible (deep links and keyboard moves on narrow screens).
+  useEffect(() => {
+    const el = scrollerRef.current
+    const tab = tabRefs.current.get(activeTab)
+    if (!el || !tab) return
+    const pad = 24
+    // The strip is `relative`, so offsetLeft is measured in its scroll-content coordinates.
+    const left = tab.offsetLeft
+    const right = left + tab.offsetWidth
+    if (left - pad < el.scrollLeft) el.scrollLeft = Math.max(0, left - pad)
+    else if (right + pad > el.scrollLeft + el.clientWidth) el.scrollLeft = right + pad - el.clientWidth
+    syncEdges()
+  }, [activeTab, syncEdges])
+
+  function focusTab(tab: ProjectTabId) {
+    onSelectTab(tab)
+    tabRefs.current.get(tab)?.focus()
+  }
+
+  function onKeyDown(e: React.KeyboardEvent<HTMLElement>) {
+    const index = PROJECT_TABS.findIndex(t => t.id === activeTab)
+    const last = PROJECT_TABS.length - 1
+    let next = -1
+    if (e.key === 'ArrowRight') next = index >= last ? 0 : index + 1
+    else if (e.key === 'ArrowLeft') next = index <= 0 ? last : index - 1
+    else if (e.key === 'Home') next = 0
+    else if (e.key === 'End') next = last
+    if (next < 0) return
+    e.preventDefault()
+    focusTab(PROJECT_TABS[next]!.id)
+  }
+
+  const fade = 'linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent)'
+  const fadeStart = 'linear-gradient(to right, transparent, black 24px)'
+  const fadeEnd = 'linear-gradient(to right, black calc(100% - 24px), transparent)'
+  const mask = edges.start && edges.end ? fade : edges.start ? fadeStart : edges.end ? fadeEnd : undefined
+
+  return (
+    <div
+      ref={scrollerRef}
+      className="relative flex h-10 flex-none items-center gap-1.5 overflow-x-auto border-b border-line bg-panel px-3.5 [scrollbar-width:none] md:px-[22px]"
+      style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}
+      data-slot="project-tab-strip"
+      data-overflow-start={edges.start ? '' : undefined}
+      data-overflow-end={edges.end ? '' : undefined}
+    >
+      <nav className="flex h-full items-center gap-0.5" role="tablist" aria-label="Project sections" onKeyDown={onKeyDown}>
+        {PROJECT_TABS.map(tab => {
+          const isActive = activeTab === tab.id
+          const count = tabCounts[tab.id]
+          const noun = TAB_COUNT_NOUN[tab.id]
+          // Explicit name so the badge never fuses with the label ("Inventory24").
+          const accessibleName = typeof count === 'number'
+            ? [tab.label, [formatCount(count), noun ? (count === 1 ? noun[0] : noun[1]) : ''].filter(Boolean).join(' ')].join(', ')
+            : undefined
+          return (
+            <button
+              key={tab.id}
+              ref={el => {
+                if (el) tabRefs.current.set(tab.id, el)
+                else tabRefs.current.delete(tab.id)
+              }}
+              id={projectTabId(tab.id)}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              aria-label={accessibleName}
+              aria-controls={PROJECT_TABPANEL_ID}
+              tabIndex={isActive ? 0 : -1}
+              className={cn(
+                'inline-flex h-[26px] flex-none cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-control border-0 px-[9px] text-[12.5px] font-medium shadow-none transition-colors max-[720px]:h-8 pointer-coarse:h-8',
+                isActive
+                  ? 'bg-press text-fg hover:bg-press'
+                  : 'bg-transparent text-fg-muted hover:bg-hover hover:text-fg',
+              )}
+              onClick={() => onSelectTab(tab.id)}
+            >
+              <span>{tab.label}</span>
+              {typeof count === 'number' && (
+                <span className="text-[11.5px] font-normal tabular-nums text-fg-subtle" aria-hidden="true" data-slot="tab-count">
+                  {formatCount(count)}
+                </span>
+              )}
+            </button>
+          )
+        })}
+      </nav>
+    </div>
+  )
+}
+
 function ProjectPage() {
   const data = Route.useLoaderData()
   return <ProjectPageContent key={data.project.id} data={data} />
@@ -123,7 +282,7 @@ function ProjectPageContent({ data }: { data: ProjectLoaderData }) {
   const activeTab: ProjectTabId = search.tab ?? 'overview'
   const hashWantsNewRun = location.hash === 'new-run' || location.hash === '#new-run'
   const [newRunOpen, setNewRunOpen] = useState(() => Boolean(search.newRun) || hashWantsNewRun)
-  const [syncErrorBanner, setSyncErrorBanner] = useState(() => search.syncError ?? '')
+  const [syncErrorBanner, setSyncErrorBanner] = useState<SyncErrorCode | ''>(() => (search.syncError ? normalizeSyncErrorCode(search.syncError) : ''))
   const [editProjectOpen, setEditProjectOpen] = useState(false)
   const [deleteProjectOpen, setDeleteProjectOpen] = useState(false)
   const [deletingProject, setDeletingProject] = useState(false)
@@ -147,7 +306,7 @@ function ProjectPageContent({ data }: { data: ProjectLoaderData }) {
 
   useEffect(() => {
     if (!search.syncError) return
-    setSyncErrorBanner(search.syncError)
+    setSyncErrorBanner(normalizeSyncErrorCode(search.syncError))
     void navigate({
       to: '/projects/$projectId',
       params: { projectId: project.id },
@@ -325,34 +484,7 @@ function ProjectPageContent({ data }: { data: ProjectLoaderData }) {
         </div>
       </header>
 
-      <div className="flex h-10 flex-none items-center gap-1.5 overflow-x-auto border-b border-line bg-panel px-3.5 [scrollbar-width:none] md:px-[22px]">
-        <nav className="flex h-full items-center gap-0.5" role="tablist" aria-label="Project sections">
-          {PROJECT_TABS.map(tab => {
-            const isActive = activeTab === tab.id
-            const count = tabCounts[tab.id]
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                className={cn(
-                  'inline-flex h-[26px] cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-control border-0 px-[9px] text-[12.5px] font-medium shadow-none transition-colors',
-                  isActive
-                    ? 'bg-press text-fg hover:bg-press'
-                    : 'bg-transparent text-fg-muted hover:bg-hover hover:text-fg',
-                )}
-                onClick={() => selectTab(tab.id)}
-              >
-                <span>{tab.label}</span>
-                {typeof count === 'number' && (
-                  <span className="text-[11.5px] font-normal tabular-nums text-fg-subtle">{count}</span>
-                )}
-              </button>
-            )
-          })}
-        </nav>
-      </div>
+      <ProjectTabStrip activeTab={activeTab} tabCounts={tabCounts} onSelectTab={selectTab} />
 
       {syncErrorBanner && (
         <div
@@ -362,7 +494,7 @@ function ProjectPageContent({ data }: { data: ProjectLoaderData }) {
           <Icon name="alert" size={14} className="flex-none text-warn" />
           <span className="min-w-0 flex-1">
             <strong className="font-medium">Initial GitHub repository sync failed:</strong>{' '}
-            <span className="text-fg-muted">{syncErrorBanner}</span>
+            <span className="text-fg-muted" data-slot="sync-error-detail">{SYNC_ERROR_COPY[syncErrorBanner]}</span>
           </span>
           <div className="flex flex-none items-center gap-1.5">
             <Button
@@ -387,7 +519,14 @@ function ProjectPageContent({ data }: { data: ProjectLoaderData }) {
       )}
 
       <div className="min-h-0 flex-1 overflow-auto">
-        <div className="w-full max-w-[1020px] px-3.5 pb-12 pt-4 md:px-6 md:pb-16 md:pt-[22px]">
+        <div
+          role="tabpanel"
+          id={PROJECT_TABPANEL_ID}
+          aria-labelledby={projectTabId(activeTab)}
+          tabIndex={0}
+          className="w-full max-w-[1020px] px-3.5 pb-12 pt-4 outline-none md:px-6 md:pb-16 md:pt-[22px]"
+          data-slot="project-tabpanel"
+        >
           {activeTab === 'overview' && (
             <ProjectOverviewTab
               key={project.id}

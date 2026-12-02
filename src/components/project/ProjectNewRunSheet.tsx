@@ -569,6 +569,10 @@ export function ProjectNewRunSheet({
   const [unlimitedReqs, setUnlimitedReqs] = useState<boolean>(defaultBudgetRequests === 0)
   const [reqsText, setReqsText] = useState(() => String(defaultBudgetRequests === 0 ? 2500 : defaultBudgetRequests))
   const [touched, setTouched] = useState<{ budget?: boolean; rate?: boolean; reqs?: boolean }>({})
+  // Explicit user edits (typing or a budget chip) win over mode presets: switching
+  // scan mode only refreshes limits the user has not chosen themselves.
+  const [budgetTouched, setBudgetTouched] = useState(false)
+  const [rateTouched, setRateTouched] = useState(false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [addPersonaOpen, setAddPersonaOpen] = useState(false)
   const checkedModeRef = useRef<HTMLButtonElement | null>(null)
@@ -588,8 +592,18 @@ export function ProjectNewRunSheet({
   function applyScanMode(nextMode: ScanMode) {
     const preset = SCAN_MODES[nextMode]
     setScanMode(nextMode)
-    setBudgetText(String(preset.usdCap))
-    setRateText(String(preset.rps))
+    if (!budgetTouched) setBudgetText(String(preset.usdCap))
+    if (!rateTouched) setRateText(String(preset.rps))
+  }
+
+  function editBudget(next: string) {
+    setBudgetTouched(true)
+    setBudgetText(next)
+  }
+
+  function editRate(next: string) {
+    setRateTouched(true)
+    setRateText(next)
   }
 
   function focusField(name: string) {
@@ -816,7 +830,7 @@ export function ProjectNewRunSheet({
                               ? 'border-accent-line bg-accent-soft text-accent hover:bg-accent-soft'
                               : 'border-line-2 bg-panel text-fg-muted hover:bg-hover hover:text-fg',
                           )}
-                          onClick={() => setBudgetText(String(v))}
+                          onClick={() => editBudget(String(v))}
                         >
                           ${v}
                         </button>
@@ -836,7 +850,7 @@ export function ProjectNewRunSheet({
                         value={budgetText}
                         aria-invalid={shownErrors.budget ? true : undefined}
                         aria-describedby={shownErrors.budget ? 'budget-err' : undefined}
-                        onChange={e => setBudgetText(e.target.value)}
+                        onChange={e => editBudget(e.target.value)}
                         onBlur={() => setTouched(prev => ({ ...prev, budget: true }))}
                       />
                     </label>
@@ -880,7 +894,7 @@ export function ProjectNewRunSheet({
                       value={rateText}
                       aria-invalid={shownErrors.rate ? true : undefined}
                       aria-describedby={shownErrors.rate ? 'rate-err' : undefined}
-                      onChange={e => setRateText(e.target.value)}
+                      onChange={e => editRate(e.target.value)}
                       onBlur={() => setTouched(prev => ({ ...prev, rate: true }))}
                     />
                     <FieldError id="rate-err" message={shownErrors.rate} />

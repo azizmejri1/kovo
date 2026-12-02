@@ -247,7 +247,8 @@ export function CreateProjectGithubBlock({
 
   return (
     <div ref={rootRef} data-slot="create-project-github" className="overflow-hidden rounded-card border border-line-2 bg-panel">
-      <div className="flex min-h-9 min-w-0 items-center gap-2 bg-sunk py-[5px] pl-3 pr-[5px]">
+      {/* Wraps on phones: the status line drops to its own row so "Choose repos" never clips off-edge. */}
+      <div className="flex min-h-9 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 bg-sunk py-[5px] pl-3 pr-[5px]" data-slot="create-project-github-bar">
         <GithubMarkIcon />
         <strong className="flex-none text-[12.5px] font-semibold leading-[18px] text-fg">GitHub</strong>
         <Badge className="max-w-[160px] flex-none bg-panel font-medium text-fg-muted">
@@ -258,7 +259,7 @@ export function CreateProjectGithubBlock({
             {selectedRepos.length} selected
           </Badge>
         )}
-        <span className="min-w-0 flex-1 truncate text-[12px] text-fg-subtle" title={repoStatus}>{repoStatus}</span>
+        <span className="min-w-0 flex-1 basis-[120px] truncate text-[12px] text-fg-subtle max-[520px]:order-last max-[520px]:basis-full" title={repoStatus}>{repoStatus}</span>
         {expanded && (
           <>
             <Link to="/settings" search={{}} onClick={() => persistDraftFrom(rootRef.current)} className={cn(settingsLinkClass, 'max-[520px]:hidden')}>
@@ -279,7 +280,7 @@ export function CreateProjectGithubBlock({
           type="button"
           aria-expanded={expanded}
           aria-controls={panelId}
-          className="inline-flex h-[26px] flex-none cursor-pointer items-center gap-1 whitespace-nowrap rounded-[6px] border border-line-2 bg-panel px-2 text-[12px] font-medium text-fg shadow-none hover:bg-hover"
+          className="ml-auto inline-flex h-[26px] flex-none cursor-pointer items-center gap-1 whitespace-nowrap rounded-[6px] border border-line-2 bg-panel px-2 text-[12px] font-medium text-fg shadow-none hover:bg-hover pointer-coarse:h-9"
           onClick={() => setExpanded(open => !open)}
         >
           {expanded ? 'Hide repos' : 'Choose repos'}

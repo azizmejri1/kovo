@@ -455,10 +455,10 @@ describe('Wave 2A palette / rail / micro-interactions (Playwright)', { timeout: 
     await withPage(desktop, 'light', async page => {
       await home(page)
       const popup = await openPalette(page)
-      const combo = popup.getByRole('combobox', { name: 'Command palette search' })
-      assert.equal(await combo.getAttribute('aria-expanded'), 'true')
-      assert.equal(await combo.getAttribute('aria-controls'), 'gp-list')
-      const input = popup.getByRole('textbox', { name: 'Search workspace' })
+      // ARIA 1.2: the input itself is the combobox (no wrapper role).
+      const input = popup.getByRole('combobox', { name: 'Search workspace' })
+      assert.equal(await input.evaluate(el => el.tagName), 'INPUT')
+      assert.equal(await input.getAttribute('aria-expanded'), 'true')
       assert.equal(await input.getAttribute('aria-controls'), 'gp-list')
       assert.equal(await input.getAttribute('aria-autocomplete'), 'list')
       assert.ok(await input.evaluate(el => el === document.activeElement), 'input keeps focus')
@@ -504,13 +504,13 @@ describe('Wave 2A palette / rail / micro-interactions (Playwright)', { timeout: 
     await withPage(desktop, 'dark', async page => {
       await home(page)
       let popup = await openPalette(page)
-      const input = popup.getByRole('textbox', { name: 'Search workspace' })
+      const input = popup.getByRole('combobox', { name: 'Search workspace' })
       await input.fill('zzqx-nothing')
       await popup.getByText(/No matches for/).waitFor({ state: 'visible' })
       const suggestions = popup.getByRole('group', { name: 'Suggestions' })
       assert.deepEqual(
         (await suggestions.getByRole('option').allInnerTexts()).map(s => s.trim()),
-        ['Create project “zzqx-nothing”', 'Search settings', 'Clear search'],
+        ['Create project “zzqx-nothing”', 'Open model settings', 'Clear search'],
       )
       assert.equal(await popup.locator('[role=status]').innerText(), 'No exact matches, 3 fallback actions')
       assert.equal((await activeDescendant(page)).id, 'gp-opt-fb.create-project')
@@ -526,7 +526,7 @@ describe('Wave 2A palette / rail / micro-interactions (Playwright)', { timeout: 
       assert.ok(await input.evaluate(el => el === document.activeElement), 'field refocused')
       assert.equal((await activeDescendant(page)).id, 'gp-opt-nav.projects')
 
-      // Search settings navigates.
+      // Open model settings navigates.
       await input.fill('zzqx-nothing')
       await page.keyboard.press('ArrowDown')
       await page.keyboard.press('Enter')
@@ -536,7 +536,7 @@ describe('Wave 2A palette / rail / micro-interactions (Playwright)', { timeout: 
       // Create project opens the New project sheet (pointer path).
       await home(page)
       popup = await openPalette(page)
-      await popup.getByRole('textbox', { name: 'Search workspace' }).fill('zzqx-nothing')
+      await popup.getByRole('combobox', { name: 'Search workspace' }).fill('zzqx-nothing')
       await popup.getByRole('option', { name: /Create project/ }).click()
       await page.locator('[data-slot=dialog-content][aria-label="New project"]').waitFor({ state: 'visible' })
     })
@@ -914,14 +914,14 @@ describe('Wave 2A palette / rail / micro-interactions (Playwright)', { timeout: 
       await shot(page, 'projects-index-dupes-keyboard-rail', vp, theme)
 
       const popup = await openPalette(page)
-      await popup.getByRole('textbox', { name: 'Search workspace' }).fill('zzqx-nothing')
+      await popup.getByRole('combobox', { name: 'Search workspace' }).fill('zzqx-nothing')
       await popup.getByRole('group', { name: 'Suggestions' }).waitFor()
       assert.deepEqual(await horizontalOverflow(page, '[data-slot=dialog-content], #gp-list, [role=option]'), [], `${ctx}: palette overflow`)
       assert.deepEqual(await verticalClipping(page, '[role=option]'), [], `${ctx}: palette options clipped`)
       const box = await popup.boundingBox()
       assert.ok(box && box.y + box.height <= vp.height, `${ctx}: palette in viewport`)
       await shot(page, 'palette-no-match-fallbacks', vp, theme)
-      await popup.getByRole('textbox', { name: 'Search workspace' }).fill('')
+      await popup.getByRole('combobox', { name: 'Search workspace' }).fill('')
       await page.keyboard.press('ArrowDown')
       await shot(page, 'palette-grouped-listbox', vp, theme)
     }))))

@@ -372,11 +372,13 @@ export function ProjectRunsTab({ data, onNewRun }: Props) {
               <div
                 key={run.id}
                 className="group flex items-center gap-1 border-b border-line transition-colors hover:bg-hover"
+                data-slot="project-run-row"
               >
+                {/* Below 480px the status + time drop under the title, indented to the text column. */}
                 <Link
                   to="/runs/$runId"
                   params={{ runId: run.id }}
-                  className="flex min-h-[48px] min-w-0 flex-1 items-center gap-3 px-2 py-2 text-inherit no-underline"
+                  className="flex min-h-[48px] min-w-0 flex-1 items-center gap-3 px-2 py-2 text-inherit no-underline max-[480px]:flex-wrap max-[480px]:gap-y-1"
                 >
                   <span className="inline-flex size-3.5 flex-none items-center justify-center">
                     <StatusGlyph status={runLifecycleMeta[runLifecycleOf(run.status)].glyph} />
@@ -409,7 +411,7 @@ export function ProjectRunsTab({ data, onNewRun }: Props) {
                       )}
                     </span>
                   </span>
-                  <span className="flex flex-none items-center gap-2.5">
+                  <span className="flex flex-none items-center gap-2.5 max-[480px]:min-w-0 max-[480px]:max-w-full max-[480px]:basis-full max-[480px]:flex-wrap max-[480px]:gap-y-1 max-[480px]:pl-[26px]">
                     <RunLifecycleBadge status={run.status} dot={false} />
                     <time
                       className="text-[12px] tabular-nums text-fg-subtle"
@@ -425,14 +427,14 @@ export function ProjectRunsTab({ data, onNewRun }: Props) {
                   <Button
                     type="button"
                     variant="ghost"
-                    className="h-7 flex-none px-2 text-[12px] text-fg-muted hover:text-fg"
+                    className="h-7 flex-none px-2 text-[12px] text-fg-muted hover:text-fg max-[480px]:w-7 max-[480px]:px-0"
                     disabled={rerunningRunId !== null || quickAddModel.opening}
                     aria-label={`Re-run: ${runTitle}`}
                     title={data.hasModel ? undefined : 'Configure an AI model provider to re-run this scan.'}
                     onClick={() => handleRerun(run)}
                   >
                     <Icon name="replay" size={12} />
-                    {rerunningRunId === run.id ? 'Starting…' : 'Re-run'}
+                    <span className="max-[480px]:sr-only">{rerunningRunId === run.id ? 'Starting…' : 'Re-run'}</span>
                   </Button>
                 )}
                 <Button

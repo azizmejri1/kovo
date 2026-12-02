@@ -690,7 +690,7 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
       assert.equal(firstFrame.borderWidth, '1px', `${theme}: palette has a hairline edge`)
       assert.equal(firstFrame.transition, '0s')
 
-      const input = page.getByRole('textbox', { name: 'Search workspace' })
+      const input = page.getByRole('combobox', { name: 'Search workspace' })
       await assert.doesNotReject(input.waitFor({ state: 'visible' }))
       const geometry = await page.evaluate(() => {
         const field = document.querySelector<HTMLInputElement>('input[aria-label="Search workspace"]')!
@@ -712,7 +712,7 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
       await assertInViewport(popup, DESKTOP, `${theme}: palette`)
 
       const settingsRow = popup.getByRole('option', { name: /Model settings/ })
-      const hint = await settingsRow.locator('span').last().evaluate(el => getComputedStyle(el).fontFamily)
+      const hint = await settingsRow.getByText(/^(Healthy|Degraded|Unconfigured)$/).evaluate(el => getComputedStyle(el).fontFamily)
       assert.doesNotMatch(hint, /mono/i, 'status hint renders proportional')
       assert.equal(await settingsRow.getAttribute('title'), 'Model settings')
 
@@ -752,7 +752,7 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
     const { page, context } = await openPage({ viewport: PHONE })
     await gotoApp(page, '/settings', () => waitForSettingsTable(page))
     await page.keyboard.press('Control+k')
-    const phoneInput = page.getByRole('textbox', { name: 'Search workspace' })
+    const phoneInput = page.getByRole('combobox', { name: 'Search workspace' })
     await phoneInput.waitFor({ state: 'visible' })
     const phone = await phoneInput.evaluate(el => {
       const chip = el.parentElement!.querySelector<HTMLElement>('span[title]')!
@@ -999,6 +999,14 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
     }
   })
 
+  /** Below 720px the rail is an off-canvas drawer: open it before reaching rail controls. */
+  async function openRailIfDrawer(page: Page): Promise<void> {
+    const toggle = page.getByRole('button', { name: 'Open navigation menu' })
+    if (!(await toggle.isVisible())) return
+    await toggle.click()
+    await page.waitForFunction(() => document.querySelector('[data-slot=shell-sidebar]')?.getAttribute('data-drawer') === 'open')
+  }
+
   it('Devices modal: real enter/exit transition, stable geometry while loading, AA warning, shared primary CTA, wrapped errors', async t => {
     if (!requireEnv(t)) return
     for (const viewport of [DESKTOP, PHONE]) {
@@ -1011,6 +1019,7 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
         const gate = new Promise<void>(r => { release = r })
         await page.route('**/_kovo/auth/status', async route => { await gate; await route.continue() })
 
+        await openRailIfDrawer(page)
         await page.getByRole('button', { name: /Local session/ }).click()
         const popup = page.locator('[data-slot=dialog-content]')
         const firstFrame = await page.waitForFunction(() => {
@@ -1078,6 +1087,7 @@ describe('UI polish foundation — tokens, overlays, shell, sign-in & settings (
         assert.ok(exit.sawEnding, `${label}: exit transition runs while still mounted`)
         assert.ok(exit.removedAfter > 60, `${label}: popup stays mounted through the exit (${exit.removedAfter.toFixed(0)}ms)`)
         await page.unroute('**/_kovo/auth/pairing-link')
+        await openRailIfDrawer(page)
         await page.getByRole('button', { name: /Local session/ }).click()
         await popup.getByText('Active', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 })
         assert.equal(await popup.getByRole('alert').count(), 0, 'stale error cleared on reopen')
