@@ -50,6 +50,35 @@ Tag conventions:
 - `kovo` connects via `DOCKER_HOST=tcp://docker-proxy:2375` to inspect/pull `kovo-worker` and create/start/stop/remove ephemeral worker containers.
 - Each sibling worker runs with `--network none`, `--read-only`, `--user 10001:10001`, `--cap-drop ALL`, and `--security-opt no-new-privileges`.
 
+## Chromium sandbox (`docker/chromium-seccomp.json`)
+
+"Sign in with browser" and every other in-container browser runs Chromium with its renderer sandbox **on** (`chromiumSandbox: true`; Kovo never falls back to `--no-sandbox`). Chromium's unprivileged user-namespace sandbox needs `clone`/`unshare(CLONE_NEWUSER)` and `chroot`, which Docker's default seccomp profile blocks. Under that default profile Chromium aborts with `No usable sandbox!`. So the `kovo` service runs with:
+
+```yaml
+security_opt:
+  - no-new-privileges:true
+  - seccomp=./docker/chromium-seccomp.json
+  - apparmor=unconfined
+cap_drop:
+  - ALL
+shm_size: 512m
+init: true
+```
+
+- [`docker/chromium-seccomp.json`](../docker/chromium-seccomp.json) is Docker's default profile ([`moby/profiles` `seccomp/default.json`](https://github.com/moby/profiles/blob/main/seccomp/default.json)) with exactly two changes. First, it **adds** only `chroot`, `clone` (without the namespace-flag mask), `clone3` and `unshare`. Second, it **removes** every capability-gated upstream rule, so `mount`, `umount2`, `ptrace`, `bpf`, `setns`, `reboot`, `kexec_load`, `init_module`, `sethostname`, and the others in that group stay blocked even inside the sandbox's own user namespace. It covers `SCMP_ARCH_X86_64` and `SCMP_ARCH_AARCH64` (Linux, WSL2, Docker Desktop on Intel and Apple Silicon).
+- No `CAP_SYS_ADMIN`, no `seccomp=unconfined`, no `--privileged`, no SUID helper: user namespaces work with `no-new-privileges` and `cap_drop: [ALL]`.
+- `init: true` makes Docker's `tini` PID 1, so orphaned Chromium processes are reaped instead of piling up as zombies under the Node server.
+- The profile path is resolved relative to `docker-compose.yml`. If you fetched only the compose file, also fetch the profile; otherwise `docker compose up` fails with `opening seccomp profile ... no such file or directory`:
+
+  ```sh
+  curl -fsSLO https://raw.githubusercontent.com/kovo-sh/kovo/main/docker-compose.yml
+  curl -fsSL --create-dirs -o docker/chromium-seccomp.json https://raw.githubusercontent.com/kovo-sh/kovo/main/docker/chromium-seccomp.json
+  ```
+
+- Ubuntu 23.10+ hosts with `kernel.apparmor_restrict_unprivileged_userns=1` can still deny user namespaces to unconfined processes. If sign-in reports `No usable sandbox!` there, see Chromium's [AppArmor userns notes](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md). Never work around it with `KOVO_INSECURE_NO_SANDBOX=1` outside local development.
+
+`scripts/docker-prod-smoke.sh` boots the production image with exactly these options. Its `browser-sandbox-e2e` leg drives the real sign-in capture against a hermetic login fixture and asserts that Chromium runs sandboxed. It also runs a negative control proving that the same launch under Docker's default profile fails closed.
+
 ## Scratch storage: `kovo_scratch` vs `KOVO_HOST_SCRATCH_DIR`
 
 Worker IPC (`/kovo-ipc`), staged repositories (`/repos`), and verification RPC sockets (`/kovo-rpc`) are mounted per session—never the scratch root itself.

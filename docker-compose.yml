@@ -54,6 +54,24 @@ services:
     restart: unless-stopped
     depends_on:
       - docker-proxy
+    # Chromium runs with its renderer sandbox ON (`chromiumSandbox: true`, never `--no-sandbox`). Its
+    # unprivileged user-namespace sandbox needs clone/unshare(CLONE_NEWUSER) + chroot, which Docker's
+    # default seccomp profile blocks ("No usable sandbox!"). `docker/chromium-seccomp.json` is Docker's
+    # default profile plus ONLY chroot/clone/clone3/unshare, with every capability-gated rule (mount,
+    # ptrace, bpf, reboot, kexec_load, init_module, ...) removed. The path is resolved relative to this
+    # file: download docker/chromium-seccomp.json next to it, or `docker compose up` refuses to start.
+    # No CAP_SYS_ADMIN, no `seccomp=unconfined`, no `--no-sandbox`: user namespaces need neither SUID
+    # nor capabilities. See docs/DOCKER.md ("Chromium sandbox").
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./docker/chromium-seccomp.json
+      - apparmor=unconfined
+    cap_drop:
+      - ALL
+    shm_size: 512m
+    # Docker's built-in init (tini) as PID 1 reaps orphaned Chromium processes; without it every
+    # browser sign-in leaves `chrome-headless` zombies under the Node server.
+    init: true
     ports:
       - "${KOVO_BIND_HOST:-127.0.0.1}:${KOVO_PORT:-8000}:8000"
     environment:

@@ -7,8 +7,10 @@
 # Proves, against locally built images (nothing is pulled or pushed):
 #   1. the image is the hardened runtime: USER 10001, KOVO_REQUIRE_HARDENED_NODE=1, --omit=dev deps;
 #   2. the server boots with docker-compose.yml runtime parity (named /data + /scratch volumes,
-#      KOVO_WORKER_SCRATCH_VOLUME, PORT=8000, KOVO_LISTEN_HOST=0.0.0.0) plus /var/run/docker.sock
-#      (+ --group-add <socket gid>) and KOVO_WORKER_IMAGE=<worker-image>; `GET /health` returns 200;
+#      KOVO_WORKER_SCRATCH_VOLUME, PORT=8000, KOVO_LISTEN_HOST=0.0.0.0, and the compose hardening
+#      no-new-privileges:true + seccomp=docker/chromium-seccomp.json + apparmor=unconfined +
+#      --cap-drop=ALL + --shm-size=512m) plus /var/run/docker.sock (+ --group-add <socket gid>) and
+#      KOVO_WORKER_IMAGE=<worker-image>; `GET /health` returns 200;
 #   3. the owner bootstrap handshake works, the SSR homepage `GET /` returns 200 HTML, and EVERY
 #      `/assets/*.js` + `/assets/*.css` it references returns 200 with a non-empty body (catches broken
 #      Vite client builds);
@@ -27,7 +29,14 @@
 #      subpath, no docker.sock), stages + execs inside it, and removes it on close. A 0-LLM scan never
 #      opens worker sessions (the source audit + agentic lanes require a model profile), so this drives
 #      the exact production spawn primitive directly;
-#   8. (E2E) the CLI-written SQLite store on the shared /data volume is served by the production SSR UI:
+#   8. (E2E, browser-sandbox-e2e) the real "Sign in with browser" capture path
+#      (`startInteractiveLoginCapture` -> `launchPlaywrightChromium`) runs inside the hardened production
+#      container with KOVO_INSECURE_NO_SANDBOX unset: Chromium launches with `chromiumSandbox: true` (no
+#      `--no-sandbox`, renderers in nested PID namespaces), signs in to a hermetic loopback-bridge login
+#      fixture via forwarded mouse/keyboard input, captures the session cookie, and exits with zero
+#      leftover Chromium or zombie processes. A negative control proves the profile is load-bearing:
+#      the same launch under Docker's DEFAULT seccomp profile must fail closed with "No usable sandbox!";
+#   9. (E2E) the CLI-written SQLite store on the shared /data volume is served by the production SSR UI:
 #      a read-only viewer server (no docker.sock) boots on it and the authenticated `GET /runs/<runId>`
 #      returns 200 HTML naming the run. The CLI uses its own store under `--output-dir`, and each store is
 #      single-process, so the viewer takes over the store only after the CLI exits.
@@ -42,6 +51,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="$SCRIPT_DIR/../docker-compose.yml"
+# Chromium user-namespace sandbox seccomp profile referenced by docker-compose.yml (services.kovo).
+SECCOMP_PROFILE="$(cd "$SCRIPT_DIR/.." && pwd)/docker/chromium-seccomp.json"
 
 KOVO_IMAGE="kovo-ci-smoke:local"
 WORKER_IMAGE="kovo-worker:local"
@@ -58,6 +69,9 @@ NODE_HARDENING_FLAGS=(
 CONTAINER_PORT=8000
 FIXTURE_ALIAS="kovo-smoke-fixture"
 FIXTURE_PORT=8080
+LOGIN_ALIAS="kovo-smoke-login"
+LOGIN_PORT=8081
+LOGIN_USER="kovo-smoke"
 SMOKE_OUT="/data/smoke-out"
 
 usage() {
@@ -71,7 +85,8 @@ Options:
   --worker-image <image>   kovo-worker image for KOVO_WORKER_IMAGE + sibling spawn (default: kovo-worker:local)
   --boot-timeout <sec>     Max seconds to wait for GET /health == 200 (default: 45)
   --scan-timeout <sec>     `kovo scan --timeout-sec` for the 0-LLM E2E scan (default: 90)
-  --quick                  Skip the E2E legs (fixture scan, real worker session, SSR run viewer)
+  --quick                  Skip the E2E legs (fixture scan, real worker session, browser-sandbox-e2e,
+                           SSR run viewer)
   --dry-run                Print the smoke plan and exit without touching Docker
   -h, --help               Show this help message
 EOF
@@ -119,11 +134,23 @@ RUN_ID="kovo-prod-smoke-$$-${RANDOM}"
 CONTAINER="$RUN_ID"
 VIEWER="${RUN_ID}-viewer"
 FIXTURE="${RUN_ID}-fixture"
+LOGIN_FIXTURE="${RUN_ID}-login"
+NO_SANDBOX_PROBE="${RUN_ID}-default-seccomp"
 NETWORK="${RUN_ID}-net"
 DATA_VOLUME="${RUN_ID}-data"
 SCRATCH_VOLUME="${RUN_ID}-scratch"
 LABEL_KEY="kovo.ci-prod-smoke"
 LABEL="${LABEL_KEY}=${RUN_ID}"
+
+# docker-compose.yml services.kovo hardening (security_opt + cap_drop + shm_size + init), applied verbatim.
+KOVO_HARDENING=(
+  --security-opt no-new-privileges:true
+  --security-opt "seccomp=${SECCOMP_PROFILE}"
+  --security-opt apparmor=unconfined
+  --cap-drop=ALL
+  --shm-size=512m
+  --init
+)
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   e2e_mode="enabled"
@@ -141,10 +168,13 @@ Docker prod smoke plan
   1. Assert image config: USER 10001, KOVO_REQUIRE_HARDENED_NODE=1, no dev deps (--omit=dev).
   2. docker run -d --network $NETWORK -v $DATA_VOLUME:/data -v $SCRATCH_VOLUME:/scratch
        -v /var/run/docker.sock:/var/run/docker.sock --group-add <socket gid>
+       ${KOVO_HARDENING[*]}
        -e KOVO_WORKER_IMAGE=$WORKER_IMAGE -e KOVO_WORKER_SCRATCH_VOLUME=$SCRATCH_VOLUME
        -e PORT=$CONTAINER_PORT -e KOVO_LISTEN_HOST=0.0.0.0 -p 127.0.0.1::$CONTAINER_PORT $KOVO_IMAGE
   3. docker-compose.yml runtime parity: /data, /scratch, KOVO_WORKER_SCRATCH_VOLUME, docker.sock,
-       PORT=8000, KOVO_LISTEN_HOST=0.0.0.0, USER 10001.
+       PORT=8000, KOVO_LISTEN_HOST=0.0.0.0, USER 10001, security_opt (no-new-privileges, seccomp
+       profile content, apparmor=unconfined), cap_drop ALL, shm_size 512m; PID 1 runs seccomp-filtered
+       with NoNewPrivs=1 and an empty capability bounding set; init: true (orphans are reaped).
   4. Poll GET /health until 200 (fail fast with sanitized last 25 log lines).
   5. Bootstrap handshake (secret read via docker exec, never printed), GET / == 200 HTML, and every
        referenced /assets/*.js + /assets/*.css == 200 non-empty.
@@ -156,8 +186,13 @@ Docker prod smoke plan
        => exit 0, summary.json complete, SQLite run complete, 0 confirmed findings.
   9. [e2e] kovo LinuxWorkerBackend.openSession inside the container spawns a real $WORKER_IMAGE
        sibling (UID 10001, --network none, read-only, scratch volume), stage + exec, close.
- 10. [e2e] Read-only viewer server on $SMOKE_OUT/data: authenticated GET /runs/<runId> == 200.
- 11. Assert server still running with zero restarts; trap removes containers, kovo-spawned workers,
+ 10. [e2e] browser-sandbox-e2e: login fixture $LOGIN_FIXTURE ($LOGIN_ALIAS:$LOGIN_PORT on $NETWORK), then
+       docker exec (KOVO_INSECURE_NO_SANDBOX unset): startInteractiveLoginCapture launches Chromium with
+       chromiumSandbox: true (no --no-sandbox, renderers in nested PID namespaces), signs in via forwarded
+       mouse/keyboard input, captures the session cookie, closes with zero Chromium/zombie processes left.
+       Negative control: the same launch under Docker's default seccomp fails with "No usable sandbox!".
+ 11. [e2e] Read-only viewer server on $SMOKE_OUT/data: authenticated GET /runs/<runId> == 200.
+ 12. Assert server still running with zero restarts; trap removes containers, kovo-spawned workers,
        network, volumes, and temp dir.
 DRY RUN: no containers started.
 EOF
@@ -169,7 +204,7 @@ ASSIGNMENT_ID=""
 cleanup() {
   local rc=$?
   trap - EXIT INT TERM
-  docker rm -f "$CONTAINER" "$VIEWER" "$FIXTURE" >/dev/null 2>&1 || true
+  docker rm -f "$CONTAINER" "$VIEWER" "$FIXTURE" "$LOGIN_FIXTURE" "$NO_SANDBOX_PROBE" >/dev/null 2>&1 || true
   local leftovers
   leftovers="$( {
     docker ps -aq --filter "label=${LABEL}"
@@ -284,6 +319,7 @@ docker image inspect "$WORKER_IMAGE" >/dev/null 2>&1 \
   || fail "worker image '$WORKER_IMAGE' not found locally. Build it with: npm run worker:build"
 [[ -S /var/run/docker.sock ]] || fail "/var/run/docker.sock is not a socket on this host."
 [[ -f "$COMPOSE_FILE" ]] || fail "docker-compose.yml not found next to scripts/ ($COMPOSE_FILE)."
+[[ -f "$SECCOMP_PROFILE" ]] || fail "docker/chromium-seccomp.json not found ($SECCOMP_PROFILE)."
 SOCK_GID="$(stat -c '%g' /var/run/docker.sock)"
 [[ "$SOCK_GID" =~ ^[0-9]+$ ]] || fail "could not resolve docker socket GID."
 
@@ -301,18 +337,20 @@ docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$KOVO_IMAGE
   || fail "image '$KOVO_IMAGE' must set KOVO_REQUIRE_HARDENED_NODE=1."
 
 # --- 2. Boot the production server with docker-compose.yml runtime parity -------------------
-# Named /data + /scratch volumes and KOVO_WORKER_SCRATCH_VOLUME mirror docker-compose.yml's default
-# mode. Divergences (intentional, for a hermetic smoke): the socket is mounted directly instead of via
-# the docker-socket-proxy sidecar, and KOVO_WORKER_AUTO_PULL=0 so nothing is ever pulled.
+# Named /data + /scratch volumes, KOVO_WORKER_SCRATCH_VOLUME, and the security_opt/cap_drop/shm_size
+# hardening (KOVO_HARDENING) mirror docker-compose.yml's default mode. Divergences (intentional, for a
+# hermetic smoke): the socket is mounted directly instead of via the docker-socket-proxy sidecar, and
+# KOVO_WORKER_AUTO_PULL=0 so nothing is ever pulled.
 docker network create --driver bridge --label "$LABEL" "$NETWORK" >/dev/null \
   || fail "could not create ephemeral bridge network '$NETWORK'."
 docker volume create --label "$LABEL" "$DATA_VOLUME" >/dev/null \
   && docker volume create --label "$LABEL" "$SCRATCH_VOLUME" >/dev/null \
   || fail "could not create ephemeral /data + /scratch volumes."
 
-say "booting $KOVO_IMAGE (docker.sock mounted, --group-add $SOCK_GID, KOVO_WORKER_IMAGE=$WORKER_IMAGE)..."
+say "booting $KOVO_IMAGE (docker.sock mounted, --group-add $SOCK_GID, KOVO_WORKER_IMAGE=$WORKER_IMAGE, compose hardening + chromium-seccomp.json)..."
 docker run -d --name "$CONTAINER" --label "$LABEL" --restart no \
   --network "$NETWORK" \
+  "${KOVO_HARDENING[@]}" \
   -p "127.0.0.1::${CONTAINER_PORT}" \
   -v "$DATA_VOLUME:/data" -v "$SCRATCH_VOLUME:/scratch" \
   -v /var/run/docker.sock:/var/run/docker.sock --group-add "$SOCK_GID" \
@@ -350,6 +388,22 @@ for needle in \
 done
 grep -qF -- '- /var/run/docker.sock:/var/run/docker.sock' "$COMPOSE_FILE" \
   || fail "docker-compose.yml no longer mounts /var/run/docker.sock (update this smoke in lockstep)."
+# Hardening parity: services.kovo security_opt / cap_drop / shm_size must equal KOVO_HARDENING.
+compose_kovo_code="$(grep -v '^[[:space:]]*#' <<<"$compose_kovo")"
+for needle in \
+  '- no-new-privileges:true' \
+  '- seccomp=./docker/chromium-seccomp.json' \
+  '- apparmor=unconfined' \
+  'shm_size: 512m' \
+  'init: true'; do
+  grep -qF -- "$needle" <<<"$compose_kovo_code" \
+    || fail "docker-compose.yml services.kovo hardening drifted: missing '$needle' (update this smoke in lockstep)."
+done
+grep -A1 -E '^    cap_drop:[[:space:]]*$' <<<"$compose_kovo_code" | grep -qE '^      - ALL[[:space:]]*$' \
+  || fail "docker-compose.yml services.kovo must declare cap_drop: [ALL]."
+if grep -qiE 'unconfined.*seccomp|seccomp[=:]unconfined|privileged:|cap_add:|SYS_ADMIN|no-sandbox|KOVO_INSECURE_NO_SANDBOX' <<<"$compose_kovo_code"; then
+  fail "docker-compose.yml services.kovo must not use seccomp=unconfined, privileged, cap_add, CAP_SYS_ADMIN, or --no-sandbox."
+fi
 
 container_env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER")"
 for kv in "PORT=${CONTAINER_PORT}" 'KOVO_LISTEN_HOST=0.0.0.0' 'KOVO_DATA_DIR=/data' \
@@ -364,7 +418,34 @@ grep -qE -- '^bind +/var/run/docker\.sock$' <<<"$container_mounts" || fail "/var
 container_user="$(docker inspect -f '{{.Config.User}}' "$CONTAINER")"
 [[ "$container_user" == "10001:10001" || "$container_user" == "10001" ]] \
   || fail "server container must run as USER 10001 (got '${container_user:-root}')."
-say "docker-compose.yml runtime parity OK (/data, /scratch, KOVO_WORKER_SCRATCH_VOLUME, docker.sock, PORT=8000, 0.0.0.0, USER 10001)"
+host_cfg="$(docker inspect -f '{{json .HostConfig.CapDrop}} {{json .HostConfig.CapAdd}} {{.HostConfig.ShmSize}} {{.HostConfig.Privileged}} {{json .HostConfig.Init}}' "$CONTAINER")"
+[[ "$host_cfg" == '["ALL"] null 536870912 false true' ]] \
+  || fail "server container hardening drifted (CapDrop CapAdd ShmSize Privileged Init = $host_cfg; expected [\"ALL\"] null 536870912 false true)."
+# The applied seccomp profile must be byte-for-byte (key-order-insensitive) docker/chromium-seccomp.json.
+if ! seccomp_check="$( { docker inspect -f '{{json .HostConfig.SecurityOpt}}' "$CONTAINER"; cat "$SECCOMP_PROFILE"; } \
+  | docker exec -i "$CONTAINER" node -e '
+    const raw = require("node:fs").readFileSync(0, "utf8")
+    const nl = raw.indexOf("\n")
+    const opts = JSON.parse(raw.slice(0, nl)) || []
+    const profile = JSON.parse(raw.slice(nl + 1))
+    const fail = msg => { console.log("FAIL " + msg); process.exit(1) }
+    const canon = v => Array.isArray(v) ? "[" + v.map(canon).join(",") + "]"
+      : v && typeof v === "object" ? "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + canon(v[k])).join(",") + "}"
+      : JSON.stringify(v)
+    for (const o of ["no-new-privileges:true", "apparmor=unconfined"]) if (!opts.includes(o)) fail("missing security_opt " + o)
+    const sec = opts.filter(o => o.startsWith("seccomp="))
+    if (sec.length !== 1 || sec[0] === "seccomp=unconfined") fail("expected exactly one custom seccomp profile")
+    if (canon(JSON.parse(sec[0].slice("seccomp=".length))) !== canon(profile)) fail("applied seccomp profile differs from docker/chromium-seccomp.json")
+    console.log("ok")
+  ' 2>&1)"; then
+  fail "server container security_opt drifted: $(grep -m1 '^FAIL' <<<"$seccomp_check" || tail -n 1 <<<"$seccomp_check")"
+fi
+# Kernel view of PID 1 (docker-init): seccomp filter mode, no_new_privs, empty capability bounding set.
+proc_status="$(docker exec "$CONTAINER" grep -E '^(Seccomp|NoNewPrivs|CapBnd|CapEff):' /proc/1/status | tr -s '\t ' ' ')"
+for kv in 'Seccomp: 2' 'NoNewPrivs: 1' 'CapBnd: 0000000000000000' 'CapEff: 0000000000000000'; do
+  grep -qxF -- "$kv" <<<"$proc_status" || fail "server PID 1 is not hardened: expected '$kv' in /proc/1/status."
+done
+say "docker-compose.yml runtime parity OK (/data, /scratch, KOVO_WORKER_SCRATCH_VOLUME, docker.sock, PORT=8000, 0.0.0.0, USER 10001, no-new-privileges + chromium-seccomp.json + apparmor=unconfined, cap_drop ALL, shm 512m, init)"
 
 # --- 4. Health ------------------------------------------------------------------------------
 HOST_PORT="$(resolve_host_port "$CONTAINER")" || fail_with_logs "could not resolve the published loopback port."
@@ -609,11 +690,202 @@ http.createServer((req, res) => {
   grep -q '^KOVO_WORKER_SESSION_OK ' <<<"$session_out" || fail "worker session probe did not report success."
   say "kovo LinuxWorkerBackend spawned a real $WORKER_IMAGE session (UID 10001, --network none, read-only, scratch volume) and removed it"
 
-  # --- 10. CLI-written SQLite store is served by the production SSR UI ----------------------
+  # --- 10. browser-sandbox-e2e: real "Sign in with browser" with chromiumSandbox: true -------
+  # Hermetic login fixture (same hardened kovo-image pattern as the scan fixture) on the ephemeral
+  # bridge: GET /login renders a form at fixed coordinates, POST /login sets an HttpOnly session cookie
+  # and 303s to /dashboard, and /dashboard is served only to that cookie. The credential is a per-run
+  # throwaway that is never printed.
+  LOGIN_PASS="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  [[ "$LOGIN_PASS" =~ ^[0-9a-f]{32}$ ]] || fail "could not mint a throwaway fixture credential."
+  say "browser-sandbox-e2e: starting login fixture $LOGIN_ALIAS:$LOGIN_PORT on $NETWORK..."
+  docker run -d --name "$LOGIN_FIXTURE" --label "$LABEL" --restart no \
+    --network "$NETWORK" --network-alias "$LOGIN_ALIAS" \
+    --user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint node "$KOVO_IMAGE" -e '
+const http = require("node:http")
+const crypto = require("node:crypto")
+const [port, user, pass] = process.argv.slice(1)
+const token = "sess-" + crypto.createHash("sha256").update(pass).digest("hex")
+const state = { loginPosts: 0, logins: 0, authedDashboard: 0 }
+const headers = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-content-type-options": "nosniff" }
+const authed = req => (req.headers.cookie || "").split(/;\s*/).includes("kovo_smoke_session=" + token)
+const field = "position:absolute;left:40px;width:300px;height:32px;box-sizing:border-box;margin:0"
+const loginPage = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Kovo Smoke Login</title></head><body style="margin:0">
+<form method="post" action="/login"><input id="u" name="username" autocomplete="off" style="${field};top:40px">
+<input id="p" name="password" type="password" style="${field};top:100px"><button id="s" type="submit" style="${field};top:160px">Sign in</button></form></body></html>`
+const send = (res, code, body, extra = {}) => { res.writeHead(code, { ...headers, ...extra }); res.end(body) }
+http.createServer((req, res) => {
+  const path = new URL(req.url, "http://fixture").pathname
+  if (path === "/health") return send(res, 200, "ok", { "content-type": "text/plain" })
+  if (path === "/__smoke/state") return send(res, 200, JSON.stringify(state), { "content-type": "application/json" })
+  if (path === "/") return send(res, 302, "", { location: authed(req) ? "/dashboard" : "/login" })
+  if (path === "/login" && req.method === "GET") return send(res, 200, loginPage)
+  if (path === "/login" && req.method === "POST") {
+    let body = ""
+    req.setEncoding("utf8")
+    req.on("data", chunk => { body += chunk; if (body.length > 4096) req.destroy() })
+    req.on("end", () => {
+      state.loginPosts++
+      const form = new URLSearchParams(body)
+      if (form.get("username") !== user || form.get("password") !== pass) return send(res, 401, "<!doctype html><title>Denied</title>")
+      state.logins++
+      send(res, 303, "", { location: "/dashboard", "set-cookie": `kovo_smoke_session=${token}; Path=/; HttpOnly; SameSite=Lax` })
+    })
+    return
+  }
+  if (path === "/dashboard") {
+    if (!authed(req)) return send(res, 302, "", { location: "/login" })
+    state.authedDashboard++
+    return send(res, 200, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Kovo Smoke Dashboard</title></head><body><h1 id="whoami">Signed in as ${user}</h1></body></html>`)
+  }
+  send(res, 404, "not found", { "content-type": "text/plain" })
+}).listen(Number(port), "0.0.0.0")
+' "$LOGIN_PORT" "$LOGIN_USER" "$LOGIN_PASS" >/dev/null || fail "could not start the login fixture container."
+
+  login_ready=0
+  for _ in $(seq 1 40); do
+    if docker exec "$CONTAINER" node -e '
+      fetch(process.argv[1], { signal: AbortSignal.timeout(2000) })
+        .then(r => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))
+    ' "http://${LOGIN_ALIAS}:${LOGIN_PORT}/health" >/dev/null 2>&1; then
+      login_ready=1
+      break
+    fi
+    sleep 0.25
+  done
+  [[ "$login_ready" -eq 1 ]] || fail "kovo container cannot reach the login fixture at ${LOGIN_ALIAS}:${LOGIN_PORT} on $NETWORK."
+
+  # Drive the exact capture path behind "Sign in with browser" (startInteractiveLoginCapture ->
+  # launchPlaywrightChromium, no injected launcher) with KOVO_INSECURE_NO_SANDBOX explicitly unset.
+  # The kernel is the witness: Chromium processes must carry no --no-sandbox and at least one must run
+  # in a nested PID namespace (the zygote/renderer namespace sandbox).
+  say "browser-sandbox-e2e: Sign in with browser (startInteractiveLoginCapture, chromiumSandbox: true) inside the hardened production container..."
+  if ! browser_out="$(timeout 150 docker exec -u 10001:10001 -w /app "$CONTAINER" \
+    env -u KOVO_INSECURE_NO_SANDBOX \
+    node "${NODE_HARDENING_FLAGS[@]}" --input-type=module -e '
+    const [origin, user, pass] = process.argv.slice(1)
+    const fs = await import("node:fs")
+    const { createHash } = await import("node:crypto")
+    const sleep = ms => new Promise(r => setTimeout(r, ms))
+    const fail = msg => { throw new Error("FAIL " + msg) }
+    const procs = () => fs.readdirSync("/proc").filter(d => /^[0-9]+$/.test(d)).flatMap(pid => {
+      try {
+        return [{ pid, status: fs.readFileSync(`/proc/${pid}/status`, "utf8"), argv: fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0") }]
+      } catch { return [] }
+    })
+    const isChromium = p => /ms-playwright|headless_shell|chrom/i.test(p.argv[0] || "")
+    const nspidDepth = p => (/^NSpid:\s*(.*)$/m.exec(p.status)?.[1] ?? "").trim().split(/\s+/).filter(Boolean).length
+    if (process.env.KOVO_INSECURE_NO_SANDBOX !== undefined) fail("KOVO_INSECURE_NO_SANDBOX must be unset")
+    const auth = await import("/app/src/server/boundary/auth/browser-session-auth.ts")
+    const launchOpts = auth.buildBrowserSessionChromiumLaunchOptions()
+    if (launchOpts.chromiumSandbox !== true || launchOpts.args.some(a => a.startsWith("--no-sandbox"))) fail("browser-session launch options are not chromiumSandbox: true")
+    const path = url => new URL(url).pathname
+    let session, summary
+    try {
+      session = await auth.startInteractiveLoginCapture({ projectId: "kovo-prod-smoke", targetOrigin: origin, allowLocalLab: true, ttlMs: 120_000 })
+      if (session.lastError()) fail("initial navigation error: " + session.lastError())
+      if (path(session.currentUrl()) !== "/login") fail("expected the fixture to land on /login, got " + path(session.currentUrl()))
+      const chromium = procs().filter(isChromium)
+      if (chromium.length < 2) fail(`expected a multi-process Chromium, found ${chromium.length} process(es)`)
+      if (chromium.some(p => p.argv.some(a => a === "--no-sandbox" || a.startsWith("--no-sandbox=")))) fail("a Chromium process runs with --no-sandbox")
+      const sandboxed = chromium.filter(p => nspidDepth(p) >= 2).length
+      if (sandboxed < 1) fail("no Chromium process runs in a nested PID namespace (namespace sandbox inactive)")
+      for (let i = 0; i < 100 && !session.latestFrame(); i++) await sleep(100)
+      if (!session.latestFrame()?.data) fail("no screencast frame was rendered")
+      // Forwarded operator input, exactly as the UI relays it over the capture channel.
+      const click = async (x, y) => {
+        await session.dispatchMouse({ type: "mousePressed", x, y, button: "left", clickCount: 1 })
+        await session.dispatchMouse({ type: "mouseReleased", x, y, button: "left", clickCount: 1 })
+      }
+      await click(190, 56)
+      await session.dispatchKey({ type: "insertText", text: user })
+      await click(190, 116)
+      await session.dispatchKey({ type: "insertText", text: pass })
+      await click(190, 176)
+      for (let i = 0; i < 150 && path(session.currentUrl()) !== "/dashboard"; i++) await sleep(100)
+      if (path(session.currentUrl()) !== "/dashboard") fail("sign-in did not reach /dashboard (at " + path(session.currentUrl()) + ")")
+      const reload = await session.navigate(origin + "/dashboard")
+      if (path(reload.url) !== "/dashboard" || session.lastError()) fail("authenticated /dashboard reload bounced to " + path(reload.url))
+      const bundle = await session.completeCapture()
+      const cookies = bundle.storageState?.cookies ?? []
+      const cookie = cookies.find(c => c.name === "kovo_smoke_session")
+      if (!cookie) fail(`session cookie was not captured (${cookies.length} cookies)`)
+      if (cookie.value !== "sess-" + createHash("sha256").update(pass).digest("hex")) fail("captured session cookie value mismatch")
+      if (cookie.httpOnly !== true) fail("captured session cookie lost HttpOnly")
+      const state = await (await fetch(origin + "/__smoke/state", { signal: AbortSignal.timeout(5000) })).json()
+      if (state.logins !== 1 || state.authedDashboard < 2) fail(`fixture saw logins=${state.logins} authedDashboard=${state.authedDashboard}`)
+      summary = `chromium=${chromium.length} nestedPidNs=${sandboxed} logins=${state.logins} authedDashboard=${state.authedDashboard} cookies=${cookies.length}`
+    } finally {
+      await session?.dispose().catch(() => undefined)
+    }
+    for (let i = 0; i < 100 && procs().some(isChromium); i++) await sleep(100)
+    const left = procs().filter(isChromium).length
+    if (left) fail(`${left} Chromium process(es) still alive after the capture closed`)
+    console.log("KOVO_BROWSER_SANDBOX_OK chromiumSandbox=true " + summary)
+  ' "http://${LOGIN_ALIAS}:${LOGIN_PORT}" "$LOGIN_USER" "$LOGIN_PASS" 2>&1)"; then
+    printf '%s\n' "$browser_out" | grep -E 'FAIL|Error|sandbox' | head -n 5 | sanitize_stream >&2
+    fail_with_logs "browser-sandbox-e2e: Sign in with browser failed inside the hardened container (chromiumSandbox: true)."
+  fi
+  grep -q '^KOVO_BROWSER_SANDBOX_OK chromiumSandbox=true ' <<<"$browser_out" \
+    || fail "browser-sandbox-e2e: capture probe did not report success."
+  if grep -qiE 'No usable sandbox|--no-sandbox' <<<"$browser_out"; then
+    fail "browser-sandbox-e2e: Chromium reported a sandbox failure or --no-sandbox fallback."
+  fi
+  unset LOGIN_PASS
+
+  # Container-wide: no Chromium survived and nothing became a zombie under the server's PID 1.
+  if ! procs_check="$(docker exec "$CONTAINER" node -e '
+    const fs = require("node:fs")
+    const procs = fs.readdirSync("/proc").filter(d => /^[0-9]+$/.test(d)).flatMap(pid => {
+      try { return [{ status: fs.readFileSync(`/proc/${pid}/status`, "utf8"), exe: fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0] }] } catch { return [] }
+    })
+    const field = (p, k) => (new RegExp("^" + k + ":\\s*(\\S+)", "m").exec(p.status) || [])[1]
+    const chromium = procs.filter(p => /ms-playwright|headless_shell|chrom/i.test(p.exe)).length
+    const zombies = procs.filter(p => field(p, "State") === "Z").map(p => field(p, "Name") + "(ppid " + field(p, "PPid") + ")")
+    if (chromium || zombies.length) { console.log(`FAIL chromium=${chromium} zombies=${zombies.length} ${zombies.slice(0, 5).join(" ")}`); process.exit(1) }
+    console.log("ok")
+  ' 2>&1)"; then
+    fail_with_logs "browser-sandbox-e2e: leftover browser processes after close ($(grep -m1 '^FAIL' <<<"$procs_check" || tail -n 1 <<<"$procs_check"))."
+  fi
+  say "browser-sandbox-e2e OK: ${browser_out#KOVO_BROWSER_SANDBOX_OK } (0 Chromium / 0 zombie processes left)"
+
+  # Negative control: the SAME hardening minus docker/chromium-seccomp.json (Docker's default seccomp
+  # profile) must fail closed with Chromium's "No usable sandbox!" and Kovo's no-fallback error, proving
+  # the profile is what makes the sandbox work (and that Kovo never silently drops to --no-sandbox).
+  say "browser-sandbox-e2e negative control: same launch under Docker's DEFAULT seccomp profile must fail closed..."
+  set +e
+  nosandbox_out="$(timeout 90 docker run --rm --name "$NO_SANDBOX_PROBE" --label "$LABEL" \
+    --network none --user 10001:10001 \
+    --security-opt no-new-privileges:true --security-opt apparmor=unconfined --cap-drop=ALL --shm-size=512m \
+    -w /app --entrypoint node "$KOVO_IMAGE" "${NODE_HARDENING_FLAGS[@]}" --input-type=module -e '
+    const { launchPlaywrightChromium, buildPlaywrightChromiumLaunchOptions } = await import("/app/src/server/boundary/browser/launch.ts")
+    const opts = buildPlaywrightChromiumLaunchOptions({ env: {} })
+    try {
+      const browser = await launchPlaywrightChromium(opts)
+      await browser.close()
+      console.log("NEGATIVE_CONTROL_LAUNCHED chromiumSandbox=" + opts.chromiumSandbox)
+      process.exit(3)
+    } catch (err) {
+      const msg = String(err?.message ?? err)
+      const ok = opts.chromiumSandbox === true && /No usable sandbox/.test(msg) && /refusing to fall back to --no-sandbox/.test(msg)
+      console.log(ok ? "NEGATIVE_CONTROL_FAILED_CLOSED" : "NEGATIVE_CONTROL_UNEXPECTED " + msg.split("\n")[0].slice(0, 160))
+      process.exit(ok ? 0 : 4)
+    }
+  ' 2>&1)"
+  nosandbox_rc=$?
+  set -e
+  if [[ "$nosandbox_rc" -ne 0 ]] || ! grep -q '^NEGATIVE_CONTROL_FAILED_CLOSED$' <<<"$nosandbox_out"; then
+    printf '%s\n' "$nosandbox_out" | grep -E '^NEGATIVE_CONTROL' | head -n 2 | sanitize_stream >&2
+    fail "browser-sandbox-e2e negative control: Chromium under Docker's default seccomp did not fail closed with 'No usable sandbox!' (rc=$nosandbox_rc)."
+  fi
+  say "browser-sandbox-e2e negative control OK (default seccomp -> 'No usable sandbox!', no --no-sandbox fallback)"
+
+  # --- 11. CLI-written SQLite store is served by the production SSR UI ----------------------
   # The CLI keeps its own store under --output-dir and every store is single-process, so a read-only
   # viewer server (no docker.sock) takes it over only after the CLI exited.
   say "booting read-only viewer server on $SMOKE_OUT/data..."
   docker run -d --name "$VIEWER" --label "$LABEL" --restart no \
+    "${KOVO_HARDENING[@]}" \
     -p "127.0.0.1::${CONTAINER_PORT}" \
     -v "$DATA_VOLUME:/data" \
     -e KOVO_DATA_DIR="$SMOKE_OUT/data" \
@@ -637,10 +909,10 @@ http.createServer((req, res) => {
   say "SSR UI GET /runs/<runId> -> 200 on the CLI-written store ($(wc -c <"$RUN_HTML" | tr -d ' ') bytes)"
   docker rm -f "$VIEWER" >/dev/null 2>&1 || true
 else
-  say "--quick: skipping E2E legs (0-LLM scan, real worker session, SSR run viewer)"
+  say "--quick: skipping E2E legs (0-LLM scan, real worker session, browser-sandbox-e2e, SSR run viewer)"
 fi
 
-# --- 11. Server stayed healthy -------------------------------------------------------------
+# --- 12. Server stayed healthy -------------------------------------------------------------
 state="$(container_state)"
 restarts="$(docker inspect -f '{{.RestartCount}}' "$CONTAINER" 2>/dev/null || echo '?')"
 [[ "$state" == "running" && "$restarts" == "0" ]] \

@@ -16,6 +16,7 @@ const VERIFY_YML = join(ROOT, '.github', 'workflows', 'verify.yml')
 const RELEASE_YML = join(ROOT, '.github', 'workflows', 'release.yml')
 const CLI_TS = join(ROOT, 'scripts', 'cli.ts')
 const COMPOSE_YML = join(ROOT, 'docker-compose.yml')
+const SECCOMP_JSON = join(ROOT, 'docker', 'chromium-seccomp.json')
 
 type Step = {
   id?: string
@@ -51,6 +52,50 @@ function loadWorkflow(path: string): Workflow {
   assert.ok(doc.jobs, `${path} must define jobs`)
   return doc
 }
+
+type SeccompRule = {
+  names: string[]
+  action: string
+  args?: unknown[]
+  errnoRet?: number
+  comment?: string
+  includes?: { caps?: string[]; arches?: string[]; minKernel?: string }
+  excludes?: { caps?: string[]; arches?: string[] }
+}
+type SeccompProfile = {
+  defaultAction: string
+  defaultErrnoRet?: number
+  architectures?: string[]
+  archMap?: unknown
+  syscalls: SeccompRule[]
+}
+type ComposeService = Record<string, unknown> & {
+  security_opt?: string[]
+  cap_drop?: string[]
+  cap_add?: string[]
+  shm_size?: string | number
+  init?: boolean
+  privileged?: boolean
+}
+
+function loadYaml<T>(path: string): T {
+  const py = spawnSync(
+    'python3',
+    ['-c', 'import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))'],
+    { input: readFileSync(path, 'utf8'), encoding: 'utf8' },
+  )
+  assert.equal(py.status, 0, `${path} is not valid YAML: ${py.stderr}`)
+  return JSON.parse(py.stdout) as T
+}
+
+/** Syscalls the profile must never allow (in any rule), even inside Chromium's own user namespace. */
+const SECCOMP_MUST_BLOCK = [
+  'kexec_load', 'kexec_file_load', 'reboot', 'mount', 'umount', 'umount2', 'mount_setattr', 'fsopen', 'fsmount', 'fsconfig',
+  'fspick', 'move_mount', 'open_tree', 'pivot_root', 'ptrace', 'process_vm_readv', 'process_vm_writev', 'kcmp', 'pidfd_getfd',
+  'bpf', 'perf_event_open', 'keyctl', 'add_key', 'request_key', 'swapon', 'swapoff', 'init_module', 'finit_module',
+  'delete_module', 'setns', 'sethostname', 'setdomainname', 'open_by_handle_at', 'userfaultfd', 'io_uring_setup', 'acct',
+  'syslog', 'iopl', 'ioperm', 'settimeofday', 'clock_settime', 'quotactl', 'lookup_dcookie', 'fanotify_init', 'vhangup',
+]
 
 function needsOf(job: Job | undefined): string[] {
   if (!job?.needs) return []
@@ -258,6 +303,125 @@ test('docker-prod-smoke.sh Pillar 1: static assets, compose parity, real 0-LLM s
   assert.match(script, /^if \[\[ "\$QUICK" -eq 0 \]\]; then$/m)
 })
 
+test('docker/chromium-seccomp.json is Docker\'s default seccomp profile plus ONLY the Chromium userns sandbox syscalls', () => {
+  const profile = JSON.parse(readFileSync(SECCOMP_JSON, 'utf8')) as SeccompProfile
+  assert.equal(profile.defaultAction, 'SCMP_ACT_ERRNO', 'default-deny like Docker\'s default profile')
+  assert.equal(profile.defaultErrnoRet, 1)
+  assert.deepEqual([...(profile.architectures ?? [])].sort(), ['SCMP_ARCH_AARCH64', 'SCMP_ARCH_X86_64'],
+    'must cover Linux/WSL2 x86_64 and Apple Silicon / arm64 hosts')
+  assert.equal(profile.archMap, undefined, 'use one explicit architectures list (Docker rejects archMap + architectures)')
+  assert.ok(Array.isArray(profile.syscalls) && profile.syscalls.length > 0)
+
+  for (const rule of profile.syscalls) {
+    assert.equal(rule.action, 'SCMP_ACT_ALLOW', `only allow-list rules on top of the default deny: ${rule.names.join(',')}`)
+    assert.equal(rule.includes?.caps, undefined, 'capability-gated rules are dead under cap_drop: [ALL] and must be removed')
+    assert.equal(rule.excludes?.caps, undefined, 'capability-excluded rules (e.g. masked clone) must be removed')
+    assert.equal(rule.includes?.minKernel, undefined, 'the kernel-version-gated ptrace/process_vm_* rule must be removed')
+  }
+  const allowed = new Set(profile.syscalls.flatMap(r => r.names))
+  assert.ok(allowed.size > 300 && allowed.size < 420, `unexpected allow-list size ${allowed.size} (drifted from Docker\'s default profile?)`)
+  for (const name of ['read', 'write', 'openat', 'mmap', 'futex', 'execve', 'socket', 'arch_prctl', 'seccomp', 'prctl']) {
+    assert.ok(allowed.has(name), `Docker default baseline syscall ${name} must stay allowed`)
+  }
+
+  // The single Kovo addition: Chromium's unprivileged user-namespace sandbox, unconditionally (no arg filter).
+  const userns = profile.syscalls.filter(r => r.names.some(n => ['chroot', 'clone', 'clone3', 'unshare'].includes(n)))
+  assert.equal(userns.length, 1, 'chroot/clone/clone3/unshare must live in exactly one audited rule')
+  assert.deepEqual([...userns[0]!.names].sort(), ['chroot', 'clone', 'clone3', 'unshare'])
+  assert.equal(userns[0]!.args, undefined)
+  assert.match(userns[0]!.comment ?? '', /moby\/profiles seccomp\/default\.json/, 'rule must cite the upstream profile it derives from')
+  for (const name of ['clone', 'unshare', 'chroot', 'clone3']) assert.ok(allowed.has(name), `${name} must be allowed`)
+
+  for (const name of SECCOMP_MUST_BLOCK) assert.ok(!allowed.has(name), `${name} must stay blocked`)
+  assert.doesNotMatch(readFileSync(SECCOMP_JSON, 'utf8'), /unconfined|SCMP_ACT_LOG|SCMP_ACT_TRACE|SCMP_ACT_NOTIFY/)
+})
+
+test('docker-compose.yml runs kovo with chromium-seccomp.json, no-new-privileges, cap_drop ALL, shm 512m, and init', () => {
+  const compose = loadYaml<{ services: Record<string, ComposeService> }>(COMPOSE_YML)
+  const kovo = compose.services.kovo
+  assert.ok(kovo, 'docker-compose.yml must define services.kovo')
+  assert.deepEqual(kovo.security_opt, ['no-new-privileges:true', 'seccomp=./docker/chromium-seccomp.json', 'apparmor=unconfined'])
+  assert.deepEqual(kovo.cap_drop, ['ALL'])
+  assert.equal(kovo.cap_add, undefined, 'kovo must not add back any capability (no CAP_SYS_ADMIN)')
+  assert.equal(kovo.privileged, undefined)
+  assert.equal(kovo.shm_size, '512m')
+  assert.equal(kovo.init, true, 'tini as PID 1 reaps orphaned Chromium processes')
+  const env = (kovo.environment ?? {}) as Record<string, unknown>
+  assert.equal(env.KOVO_INSECURE_NO_SANDBOX, undefined, 'compose must never disable the Chromium sandbox')
+  assert.ok(statSync(join(ROOT, 'docker', 'chromium-seccomp.json')).isFile(), 'the compose-relative seccomp path must exist')
+  const raw = readFileSync(COMPOSE_YML, 'utf8').split('\n').filter(l => !/^\s*#/.test(l)).join('\n')
+  assert.doesNotMatch(raw, /seccomp[=:]unconfined|SYS_ADMIN|privileged:\s*true|--no-sandbox/)
+})
+
+test('README Docker Compose quickstart fetches docker-compose.yml AND docker/chromium-seccomp.json before compose up', () => {
+  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
+  const block = [...readme.matchAll(/```sh\n([\s\S]*?)```/g)].map(m => m[1]!).find(b => b.includes('docker compose up --pull always'))
+  assert.ok(block, 'README must have a copy-pasteable `docker compose up --pull always` quickstart block')
+  const raw = 'https://raw.githubusercontent.com/kovo-sh/kovo/main/'
+  const composeAt = block.indexOf(`${raw}docker-compose.yml`)
+  const seccompAt = block.indexOf(`--create-dirs -o docker/chromium-seccomp.json ${raw}docker/chromium-seccomp.json`)
+  const upAt = block.indexOf('docker compose up')
+  assert.ok(composeAt >= 0, 'quickstart must download docker-compose.yml')
+  assert.ok(seccompAt >= 0, 'quickstart must download the seccomp profile to the compose-relative ./docker/chromium-seccomp.json')
+  assert.ok(composeAt < upAt && seccompAt < upAt, 'both downloads must precede docker compose up')
+  assert.match(block, /curl -fsSL/, 'downloads must fail on HTTP errors (-f) instead of writing an error page')
+})
+
+test('docker-prod-smoke.sh boots with the compose hardening and runs the chromiumSandbox: true browser-sandbox-e2e leg', () => {
+  const script = readFileSync(SCRIPT_PATH, 'utf8')
+
+  // The exact compose security options, applied to the server (and viewer) container.
+  assert.ok(script.includes('SECCOMP_PROFILE="$(cd "$SCRIPT_DIR/.." && pwd)/docker/chromium-seccomp.json"'))
+  const hardening = /^KOVO_HARDENING=\(\n([\s\S]*?)^\)$/m.exec(script)?.[1] ?? ''
+  assert.deepEqual(hardening.trim().split('\n').map(l => l.trim()), [
+    '--security-opt no-new-privileges:true',
+    '--security-opt "seccomp=${SECCOMP_PROFILE}"',
+    '--security-opt apparmor=unconfined',
+    '--cap-drop=ALL',
+    '--shm-size=512m',
+    '--init',
+  ])
+  const serverRun = /docker run -d --name "\$CONTAINER"([\s\S]*?)"\$KOVO_IMAGE"/.exec(script)?.[1] ?? ''
+  assert.ok(serverRun.includes('"${KOVO_HARDENING[@]}"'), 'server container must boot with KOVO_HARDENING')
+  const viewerRun = /docker run -d --name "\$VIEWER"([\s\S]*?)"\$KOVO_IMAGE"/.exec(script)?.[1] ?? ''
+  assert.ok(viewerRun.includes('"${KOVO_HARDENING[@]}"'), 'viewer container must boot with KOVO_HARDENING')
+  for (const needle of ["'- no-new-privileges:true'", "'- seccomp=./docker/chromium-seccomp.json'", "'- apparmor=unconfined'",
+    "'shm_size: 512m'", "'init: true'", '\'["ALL"] null 536870912 false true\'', 'applied seccomp profile differs from docker/chromium-seccomp.json',
+    "'Seccomp: 2'", "'NoNewPrivs: 1'", "'CapBnd: 0000000000000000'"]) {
+    assert.ok(script.includes(needle), `compose hardening parity must check ${needle}`)
+  }
+  assert.doesNotMatch(script, /-e KOVO_INSECURE_NO_SANDBOX|KOVO_INSECURE_NO_SANDBOX=1|--security-opt[= ]"?seccomp=unconfined|--privileged\b|--cap-add/)
+
+  // browser-sandbox-e2e: the real "Sign in with browser" capture path, sandbox on, no injected launcher.
+  const leg = /# --- 10\. browser-sandbox-e2e([\s\S]*?)# --- 11\./.exec(script)?.[1] ?? ''
+  assert.ok(leg, 'smoke must define the browser-sandbox-e2e leg (step 10) inside the E2E block')
+  assert.ok(script.indexOf('# --- 10. browser-sandbox-e2e') > script.indexOf('if [[ "$QUICK" -eq 0 ]]; then'))
+  for (const needle of [
+    'docker run -d --name "$LOGIN_FIXTURE" --label "$LABEL"', '--network "$NETWORK" --network-alias "$LOGIN_ALIAS"',
+    'env -u KOVO_INSECURE_NO_SANDBOX', 'import("/app/src/server/boundary/auth/browser-session-auth.ts")',
+    'auth.buildBrowserSessionChromiumLaunchOptions()', 'launchOpts.chromiumSandbox !== true',
+    'auth.startInteractiveLoginCapture({ projectId: "kovo-prod-smoke", targetOrigin: origin, allowLocalLab: true, ttlMs: 120_000 })',
+    'a === "--no-sandbox"', 'nspidDepth(p) >= 2', 'session.dispatchMouse(', 'session.dispatchKey({ type: "insertText"',
+    '"/dashboard"', 'session.completeCapture()', 'c.name === "kovo_smoke_session"', 'cookie.httpOnly !== true',
+    'still alive after the capture closed', 'zombies', '^KOVO_BROWSER_SANDBOX_OK chromiumSandbox=true ', 'No usable sandbox|--no-sandbox',
+  ]) {
+    assert.ok(leg.includes(needle), `browser-sandbox-e2e must include: ${needle}`)
+  }
+  assert.doesNotMatch(leg, /launchBrowser:/, 'must exercise the default launcher, not an injected one')
+
+  // Negative control: same hardening minus the profile (Docker default seccomp) must fail closed.
+  const negative = /nosandbox_out="\$\(timeout 90 docker run --rm --name "\$NO_SANDBOX_PROBE"([\s\S]*?)2>&1\)"/.exec(leg)?.[1] ?? ''
+  assert.ok(negative, 'browser-sandbox-e2e must run the default-seccomp negative control')
+  assert.doesNotMatch(negative, /seccomp=/, 'negative control must run under Docker\'s default seccomp profile')
+  assert.match(negative, /--security-opt no-new-privileges:true --security-opt apparmor=unconfined --cap-drop=ALL --shm-size=512m/)
+  assert.match(negative, /\/No usable sandbox\/\.test\(msg\) && \/refusing to fall back to --no-sandbox\/\.test\(msg\)/)
+  assert.match(leg, /grep -q '\^NEGATIVE_CONTROL_FAILED_CLOSED\$'/)
+
+  const cleanup = /^cleanup\(\) \{([\s\S]*?)^\}/m.exec(script)?.[1] ?? ''
+  assert.match(cleanup, /"\$LOGIN_FIXTURE" "\$NO_SANDBOX_PROBE"/, 'cleanup must remove the login fixture and negative-control probe')
+  assert.doesNotMatch(script, /(echo|say|printf)[^\n]*\$\{?LOGIN_PASS/, 'the throwaway fixture credential is never printed')
+})
+
 test('docker-prod-smoke.sh --dry-run and --help exit 0 without touching Docker', () => {
   const dry = runScript(['--dry-run'])
   assert.equal(dry.status, 0, dry.stderr)
@@ -275,6 +439,10 @@ test('docker-prod-smoke.sh --dry-run and --help exit 0 without touching Docker',
   assert.match(dry.stdout, /GET \/runs\/<runId> == 200/)
   assert.match(dry.stdout, /\/assets\/\*\.js \+ \/assets\/\*\.css == 200 non-empty/)
   assert.match(dry.stdout, /LinuxWorkerBackend\.openSession/)
+  assert.match(dry.stdout, /--security-opt no-new-privileges:true --security-opt seccomp=\S+\/docker\/chromium-seccomp\.json --security-opt apparmor=unconfined --cap-drop=ALL --shm-size=512m --init/)
+  assert.match(dry.stdout, /browser-sandbox-e2e: login fixture/)
+  assert.match(dry.stdout, /chromiumSandbox: true \(no --no-sandbox/)
+  assert.match(dry.stdout, /Docker's default seccomp fails with "No usable sandbox!"/)
 
   const quick = runScript(['--quick', '--scan-timeout', '120', '--dry-run'])
   assert.equal(quick.status, 0, quick.stderr)
