@@ -261,7 +261,8 @@ function pythonFilesIn(dir: string): string[] {
 // ---------------------------------------------------------------------------------------------------------
 // Trivy integration
 // ---------------------------------------------------------------------------------------------------------
-const defaultTrivyRunner: TrivyRunner = (args, opts) => new Promise(resolve => {
+/** Default `trivy` runner (argv only via `execFile`, never a shell); exported so callers can memoize it per scan. */
+export const defaultTrivyRunner: TrivyRunner = (args, opts) => new Promise(resolve => {
   execFile('trivy', [...args], {
     cwd: opts.cwd, timeout: opts.timeoutMs, killSignal: 'SIGKILL', maxBuffer: TRIVY_MAX_BUFFER_BYTES, windowsHide: true,
     env: { ...process.env, TRIVY_NO_PROGRESS: 'true' },

@@ -20,6 +20,7 @@ import { computeV9DeadlineMs } from './live-adapters.ts'
 import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
 import { planWhiteBoxHypotheses, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
+import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
@@ -278,14 +279,15 @@ async function runNativeWhiteBoxPlan(
   allowedOrigins: readonly string[],
   allowedPersonas: readonly string[],
   routes: Option7EngineDeps['routes'],
-): Promise<CodeAuditHypothesis[]> {
+): Promise<readonly CodeAuditHypothesis[]> {
   let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // Discovered live routes let multi-repo `<owner>/<repo>` roots bind to their live origin by path overlap.
   const liveRoutes = routes
     .filter(r => typeof r.origin === 'string' && (r.origin.startsWith('http://') || r.origin.startsWith('https://')))
     .map(r => ({ origin: r.origin, pathTemplate: r.pathTemplate }))
   const budgetUsd = positiveNum(seam.budgetUsd) ?? (() => { try { return positiveNum(seam.storage.run(runId).budgetUsd) } catch { return undefined } })()
-  const planned = await planWhiteBoxHypotheses({
+  // WB-1 static matrix + WB-2 SCA x config + WB-3 (sharded) auditor: the single white-box pre-pass.
+  const { hypotheses: planned } = await runWhiteBoxPipeline({
     repoDir,
     authXRay,
     allowedOrigins,
@@ -294,7 +296,10 @@ async function runNativeWhiteBoxPlan(
     ...(budgetUsd !== undefined ? { budgetUsd } : {}),
     turnDriver: seam.v9TurnDriver!,
     ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
-    onStats: s => { stats = s },
+    onPlanStats: s => { stats = s },
+    onMatrixStats: m => {
+      try { seam.storage.event(runId, WB_STATIC_MATRIX_EVENT, describeWhiteBoxStaticMatrix(m), { ...m }) } catch { /* telemetry is additive */ }
+    },
   })
   try {
     seam.storage.event(
@@ -401,7 +406,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         precomputedAuthXRay = analyzeRepoAuthXRay(repoDir, knownLivePaths.length > 0 ? { knownLivePaths } : {})
       } catch { precomputedAuthXRay = null }
     }
-    let plannedHypotheses: CodeAuditHypothesis[] = []
+    let plannedHypotheses: readonly CodeAuditHypothesis[] = []
     if (repoDir && seam.v9RunCodeAudit) {
       await runCappedV9CodeAudit(seam, runRef.id)
     } else if (repoDir && seam.codeAuditHypotheses === undefined && !seam.signal?.aborted) {

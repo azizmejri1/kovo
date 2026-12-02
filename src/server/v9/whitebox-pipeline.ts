@@ -1,0 +1,279 @@
+/**
+ * WB-4 white-box pipeline: the single authoritative pre-Wave-1 white-box pass for pure v9.
+ *
+ *   WB-1 `buildWorkspaceAuditMatrix`  monorepo / multi-repo app split + full-codebase static
+ *                                     route x auth x sink matrix + deterministic sibling-guard anomalies;
+ *   WB-2 `scanAndCorrelateAppSca`     per web/API/worker app lockfile SCA x app-config correlation;
+ *   WB-3 `planWhiteBoxHypothesesDetailed` sharded per-app auditor (multi-app workspaces) or the chunked
+ *                                     planner (single-app / multi-repo without monorepos) + deterministic
+ *                                     promotion of high-confidence sibling-diff and confirmed SCA x config leads.
+ *
+ * The resulting `CodeGuidedHypothesis[]` feed the coordinator's `codeAuditHypotheses` (Wave-1 / Wave-2 host
+ * briefs via `prompt-views.ts`; `relatedFiles` resolve through `source-tools.ts`). Telemetry is counts only
+ * (`v9.option7.wb_static_matrix`) — never raw source, probe strings, or payloads.
+ */
+import { runBoundedParallel } from '../run-safety-budgets.ts'
+import { buildWorkspaceAuditMatrix, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
+import { normalizePathTemplate } from './negative-knowledge.ts'
+import { scanAndCorrelateAppSca, type ScaCorrelatedLead, type ScaCorrelationResult } from './sca-config-correlator.ts'
+import { defaultTrivyRunner, type TrivyRunner, type TrivyRunOutcome, type TrivyStatus } from './sca-lockfile-scanner.ts'
+import type { SiblingGuardAnomaly, SuggestedAuthState } from './sibling-guard-diff.ts'
+import type { StaticRouteEntry } from './static-route-types.ts'
+import {
+  discoverAppAuditUnits, hasWorkspaceMonorepoApps, promoteDeterministicHypotheses,
+  type AppAuditUnit, type CodeGuidedAuthState, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
+} from './whitebox-app-auditor.ts'
+import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
+import type { WorkspaceAppUnit } from './workspace-apps.ts'
+
+export const WB_STATIC_MATRIX_EVENT = 'v9.option7.wb_static_matrix'
+
+/** Bounded forwarding caps (structured truncation telemetry is emitted when any is hit). */
+const MAX_ROUTES_PER_APP = 200, MAX_ROUTES_TOTAL = 4_000, MAX_ANOMALIES_TOTAL = 400
+const MAX_SCA_LEADS_PER_APP = 12, MAX_SCA_APPS = 48, SCA_CONCURRENCY = 4
+const DEFAULT_TRIVY_TIMEOUT_MS = 45_000, DEFAULT_SCA_PHASE_CAP_MS = 120_000
+/** Deterministic leads appended in chunked (non-sharded) mode, where the sharded auditor's own promotion does not run. */
+const MAX_DETERMINISTIC_APPENDED = 12
+
+export interface WhiteBoxStaticMatrixStats {
+  readonly mode: 'sharded_app' | 'chunked'
+  readonly appsTotal: number; readonly webApps: number; readonly desktopOrCliApps: number; readonly libraryApps: number
+  readonly staticRoutes: number; readonly staticRoutesForwarded: number; readonly siblingAnomalies: number
+  readonly scaApps: number; readonly scaSkippedApps: number; readonly scaErrors: number
+  readonly scaConfirmedLeads: number; readonly scaPlausibleLeads: number; readonly trivyStatus: TrivyStatus
+  readonly truncatedApps: number; readonly workspaceTruncated: boolean; readonly forwardTruncated: boolean
+  readonly deterministicAppended: number; readonly elapsedMs: number; readonly error?: string
+}
+
+export interface WhiteBoxPipelineInput {
+  readonly repoDir: string
+  readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
+  readonly liveRoutes?: WhiteBoxPlanInput['liveRoutes']
+  readonly authXRay?: WhiteBoxPlanInput['authXRay']
+  readonly budgetUsd?: number
+  readonly turnDriver: WhiteBoxPlanInput['turnDriver']
+  readonly signal?: AbortSignal
+  /** Include `desktop_or_cli` / `library` units in SCA + shards (default: web/API/worker units only). */
+  readonly includeNonWebApps?: boolean
+  readonly trivy?: 'auto' | 'off'; readonly trivyRunner?: TrivyRunner; readonly trivyTimeoutMs?: number
+  readonly scaPhaseCapMs?: number
+  readonly env?: NodeJS.ProcessEnv
+  readonly onPlanStats?: (stats: WhiteBoxPlanStats) => void
+  readonly onMatrixStats?: (stats: WhiteBoxStaticMatrixStats) => void
+}
+
+export interface WhiteBoxPipelineResult {
+  readonly hypotheses: readonly CodeGuidedHypothesis[]
+  readonly planStats: WhiteBoxPlanStats
+  readonly matrixStats: WhiteBoxStaticMatrixStats
+}
+
+const WEB_SURFACES: ReadonlySet<WorkspaceAppUnit['surfaceKind']> = new Set(['web_api', 'web_fullstack', 'worker_service'])
+const isWebUnit = (u: WorkspaceAppUnit): boolean => WEB_SURFACES.has(u.surfaceKind)
+
+const ANOMALY_AUTH: Readonly<Record<SuggestedAuthState, CodeGuidedAuthState>> = {
+  anonymous: 'anon', authenticated_low_priv: 'user', forged_header_only: 'anon', anonymous_unsigned: 'anon', anonymous_spoofed_forwarded_for: 'anon',
+}
+const SCA_AUTH: Readonly<Record<ScaCorrelatedLead['requiredAuthState'], CodeGuidedAuthState>> = { anon: 'anon', self_register: 'self_register', authenticated: 'user' }
+const TRIVY_RANK: Readonly<Record<TrivyStatus, number>> = { ok: 5, error: 4, timeout: 3, unavailable: 2, disabled: 1, not_run: 0 }
+
+const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err)).slice(0, 220)
+const uniq = <T>(xs: readonly T[]): T[] => [...new Set(xs)]
+
+function toAppUnit(app: WorkspaceAuditMatrix['apps'][number]): AppAuditUnit {
+  const u = app.unit, name = u.appId.split('/').pop() || u.appId
+  const origins = u.inferredOrigins.filter(o => o.startsWith('http://') || o.startsWith('https://'))
+  return { appId: u.appId, relRoot: app.relRoot, name, ...(u.frameworks[0] ? { framework: u.frameworks[0] } : {}), ...(origins.length > 0 ? { origins } : {}) }
+}
+
+/** Riskiest routes first (no auth / header-only auth, privileged sinks) so the per-app cap keeps the useful ones. */
+function routeRisk(r: StaticRouteEntry): number {
+  const auth = r.authStrength === 'none' ? 4 : r.authStrength === 'header_presence_only' ? 3 : r.authStrength === 'opaque' ? 1 : 0
+  return auth * 10 + Math.min(9, r.sinks.length) + (r.kind === 'nextjs_server_action' ? 5 : 0) - (r.declaredPublic ? 6 : 0)
+}
+
+function toRouteSummary(r: StaticRouteEntry, framework?: string): StaticRouteSummary {
+  return {
+    appId: r.appId, method: r.method, path: r.path, file: r.file, line: r.line, ...(framework ? { framework } : {}),
+    guards: uniq(r.guards.map(g => g.name)).slice(0, 8), ...(r.kind === 'nextjs_server_action' ? { isServerAction: true } : {}),
+    ...(r.authStrength === 'none' && !r.declaredPublic ? { authState: 'anon' as const } : {}),
+    ...(r.relatedFiles.length > 0 ? { relatedFiles: r.relatedFiles.slice(0, 8) } : {}),
+  }
+}
+
+function toAnomalySummary(a: SiblingGuardAnomaly): GuardAnomalySummary {
+  const missing = a.missingGuards.join(', ') || 'sibling guard'
+  const cohort = a.cohort ? ` (present on ${a.cohort.withGuard}/${a.cohort.total} siblings)` : ''
+  // Server actions are reached through the framework's action header, not a REST path (WB-1 path = `action:<name>`).
+  const actionId = a.kind === 'nextjs_server_action' && a.path.startsWith('action:') ? a.path.slice('action:'.length) : undefined
+  return {
+    ...(actionId ? {
+      verificationHint: {
+        requiredHeaders: ['Next-Action'], actionId,
+        controlVsVariant: `Compare the guarded sibling action(s) against server action ${actionId} (missing ${missing}) under the same low-privilege or anonymous context.`,
+        inspectSignal: 'Check whether the action executes (2xx + persisted side effect) where guarded siblings are denied.',
+      },
+    } : {}),
+    id: a.id, appId: a.appId, kind: a.type, severity: a.severity, method: a.method, path: a.path, file: a.file, line: a.line,
+    missingGuards: a.missingGuards, peerRoutes: a.siblingExamples.map(e => `${e.method} ${e.path}`).slice(0, 5),
+    ...(a.relatedFiles.length > 0 ? { relatedFiles: a.relatedFiles.slice(0, 8) } : {}),
+    authState: ANOMALY_AUTH[a.suggestedAuthState] ?? 'anon',
+    summary: `${a.type}: ${a.method} ${a.path} lacks ${missing}${cohort}`.slice(0, 200),
+  }
+}
+
+function toScaLeadSummary(appId: string, lead: ScaCorrelatedLead, res: ScaCorrelationResult): ScaLeadSummary | null {
+  if (lead.matchStrength === 'dependency_only') return null
+  const evidenceFiles = lead.configEvidence.map(e => e.file)
+  // Anchor on the config that enables the surface (the lockfile pin stays in relatedFiles).
+  const anchor = lead.configEvidence.find(e => !res.scan.lockfiles.includes(e.file)) ?? lead.configEvidence[0]
+  const file = anchor?.file ?? res.scan.appManifests[0] ?? res.scan.lockfiles[0] ?? res.appRelPath
+  const routes = lead.candidateRoutes.map(r => `${r.method === 'ANY' ? 'GET' : r.method} ${r.path}`)
+  const selfReg = lead.requiredAuthState === 'self_register'
+    ? lead.candidateRoutes.find(r => r.purpose.includes('self-registration')) : undefined
+  return {
+    id: `${appId}:${lead.id}`, appId, packageName: lead.packageName, version: lead.installedVersion,
+    advisoryId: lead.cveIds[0] ?? lead.advisoryId, severity: lead.severity === 'unknown' ? 'low' : lead.severity,
+    matchKind: lead.matchStrength === 'confirmed_config_match' ? 'confirmed_config_match' : 'config_heuristic',
+    file, ...(anchor && anchor.line > 0 ? { line: anchor.line } : {}),
+    relatedFiles: uniq([...res.scan.lockfiles, ...evidenceFiles]).filter(f => f !== file).slice(0, 8),
+    ...(routes.length > 0 ? { routes } : {}), authState: SCA_AUTH[lead.requiredAuthState],
+    summary: `${lead.advisoryTitle} — ${lead.packageName}@${lead.installedVersion} (${lead.matchStrength})`.slice(0, 200),
+    verificationHint: { controlVsVariant: lead.verificationHint.slice(0, 400), ...(selfReg ? { selfRegisterEndpoint: `${selfReg.method} ${selfReg.path}` } : {}) },
+  }
+}
+
+/** One `trivy` invocation per (cwd, argv) per pipeline run: monorepo apps sharing a root lockfile scan it once. */
+function memoizeTrivy(base: TrivyRunner): TrivyRunner {
+  const cache = new Map<string, Promise<TrivyRunOutcome>>()
+  return (args, opts) => {
+    const key = `${opts.cwd}\u0000${args.join('\u0000')}`
+    let p = cache.get(key)
+    if (!p) { p = base(args, opts); cache.set(key, p) }
+    return p
+  }
+}
+
+interface ScaPhaseResult { readonly leads: ScaLeadSummary[]; readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly skipped: number; readonly trivy: TrivyStatus; readonly firstError?: string }
+
+async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], input: WhiteBoxPipelineInput): Promise<ScaPhaseResult> {
+  const selected = apps.slice(0, MAX_SCA_APPS)
+  const deadline = Date.now() + Math.max(1_000, input.scaPhaseCapMs ?? DEFAULT_SCA_PHASE_CAP_MS)
+  const trivyRunner = memoizeTrivy(input.trivyRunner ?? defaultTrivyRunner)
+  let skipped = apps.length - selected.length
+  const settled = await runBoundedParallel(selected, SCA_CONCURRENCY, async app => {
+    if (Date.now() > deadline || input.signal?.aborted) { skipped += 1; return null }
+    return scanAndCorrelateAppSca(app.unit.absRoot, {
+      repoRoot: repoDir, trivyRunner, trivyTimeoutMs: input.trivyTimeoutMs ?? DEFAULT_TRIVY_TIMEOUT_MS,
+      ...(input.trivy ? { trivy: input.trivy } : {}), ...(input.env ? { env: input.env } : {}),
+    })
+  }, input.signal ? { signal: input.signal } : {})
+  const leads: ScaLeadSummary[] = []
+  let confirmed = 0, plausible = 0, errors = 0, trivy: TrivyStatus = 'not_run', firstError: string | undefined
+  settled.forEach((s, i) => {
+    if (!s.ok) { errors += 1; firstError ??= `${selected[i]!.unit.appId}: ${errText(s.error)}`; return }
+    if (!s.value) return
+    if (TRIVY_RANK[s.value.scan.trivy.status] > TRIVY_RANK[trivy]) trivy = s.value.scan.trivy.status
+    const mapped = s.value.leads.map(l => toScaLeadSummary(selected[i]!.unit.appId, l, s.value!)).filter((l): l is ScaLeadSummary => l !== null)
+    confirmed += mapped.filter(l => l.matchKind === 'confirmed_config_match').length
+    plausible += mapped.filter(l => l.matchKind !== 'confirmed_config_match').length
+    leads.push(...mapped.slice(0, MAX_SCA_LEADS_PER_APP))
+  })
+  return { leads, confirmed, plausible, errors, skipped, trivy, ...(firstError ? { firstError } : {}) }
+}
+
+/** Sharded per-app auditing engages for real multi-app workspaces (or the planner's existing auto/env switch). */
+function shouldShard(repoDir: string, matrix: WorkspaceAuditMatrix | null, env: NodeJS.ProcessEnv): boolean {
+  if (env.KOVO_WB_SHARDED_AUDITOR?.trim() === '0') return false
+  if (env.KOVO_WB_SHARDED_AUDITOR?.trim() === '1' || hasWorkspaceMonorepoApps(repoDir)) return true
+  if (!matrix) return false
+  const perRepo = new Map<string, number>()
+  for (const a of matrix.apps) if (isWebUnit(a.unit)) perRepo.set(a.repoKey, (perRepo.get(a.repoKey) ?? 0) + 1)
+  return [...perRepo.values()].some(n => n >= 2)
+}
+
+const hypKey = (h: CodeGuidedHypothesis): string =>
+  `${(h.origin ?? '').toLowerCase()} ${(h.method ?? '').toUpperCase()} ${h.pathTemplate ? normalizePathTemplate(h.pathTemplate) : (h.file ?? h.id)}`
+
+/**
+ * Run WB-1 -> WB-2 -> WB-3 end to end. Never throws on static-analysis faults: a failed matrix / SCA phase
+ * degrades to the plain planner and is surfaced through `matrixStats.error` (no silent fallback).
+ */
+export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise<WhiteBoxPipelineResult> {
+  const startedAt = Date.now(), env = input.env ?? process.env
+  let matrix: WorkspaceAuditMatrix | null = null, error: string | undefined
+  try { matrix = buildWorkspaceAuditMatrix(input.repoDir) } catch (err) { error = `static_matrix: ${errText(err)}` }
+  const apps = matrix?.apps ?? []
+  const auditable = apps.filter(a => input.includeNonWebApps || isWebUnit(a.unit))
+  const frameworkOf = new Map(apps.map(a => [a.unit.appId, a.unit.frameworks[0]] as const))
+  const auditableIds = new Set(auditable.map(a => a.unit.appId))
+
+  // Static routes: per-app riskiest-first cap, then a workspace-wide ceiling.
+  const allRoutes = (matrix?.routes ?? []).filter(r => auditableIds.has(r.appId))
+  const byApp = new Map<string, StaticRouteEntry[]>()
+  for (const r of allRoutes) byApp.set(r.appId, [...(byApp.get(r.appId) ?? []), r])
+  const staticRoutes = [...byApp.values()]
+    .flatMap(rs => [...rs].sort((a, b) => routeRisk(b) - routeRisk(a)).slice(0, MAX_ROUTES_PER_APP))
+    .slice(0, MAX_ROUTES_TOTAL).map(r => toRouteSummary(r, frameworkOf.get(r.appId)))
+  const anomalies = (matrix?.anomalies ?? []).filter(a => auditableIds.has(a.appId))
+  const guardAnomalies = anomalies.slice(0, MAX_ANOMALIES_TOTAL).map(toAnomalySummary)
+
+  let sca: ScaPhaseResult = { leads: [], confirmed: 0, plausible: 0, errors: 0, skipped: 0, trivy: 'not_run' }
+  if (auditable.length > 0 && !input.signal?.aborted) {
+    try { sca = await runScaPhase(input.repoDir, auditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
+  }
+  if (sca.firstError) error = [error, `sca: ${sca.firstError}`].filter(Boolean).join('; ')
+
+  const sharded = shouldShard(input.repoDir, matrix, env), withInputs = sharded && auditable.length > 0
+  const appUnits = discoverAppAuditUnits({ repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, appUnits: auditable.map(toAppUnit) })
+  let planStats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
+  const planned = await planWhiteBoxHypothesesDetailed({
+    repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
+    ...(input.authXRay !== undefined ? { authXRay: input.authXRay } : {}), ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}),
+    ...(input.budgetUsd !== undefined ? { budgetUsd: input.budgetUsd } : {}), ...(input.signal ? { signal: input.signal } : {}),
+    // Chunked mode keeps the planner's request shape byte-identical (no WB inputs => no prompt/turn drift).
+    ...(withInputs
+      ? { shardedAudit: true, appUnits, staticRoutes, guardAnomalies, scaLeads: sca.leads }
+      : { shardedAudit: sharded }),
+    onStats: s => { planStats = s },
+  })
+
+  let hypotheses: CodeGuidedHypothesis[] = [...planned.hypotheses], deterministicAppended = 0
+  if (!withInputs && (guardAnomalies.length > 0 || sca.leads.length > 0)) {
+    // With WB inputs the sharded auditor promotes these itself; otherwise the planner never sees them, so promote here (same primitive).
+    const seen = new Set(hypotheses.map(hypKey))
+    const promoted = promoteDeterministicHypotheses({ units: appUnits, guardAnomalies, scaLeads: sca.leads, allowedOrigins: input.allowedOrigins })
+      .filter(h => { const k = hypKey(h); if (seen.has(k)) return false; seen.add(k); return true })
+      .slice(0, MAX_DETERMINISTIC_APPENDED)
+    deterministicAppended = promoted.length
+    hypotheses = [...promoted, ...hypotheses]
+  }
+
+  const countKind = (k: WorkspaceAppUnit['surfaceKind']): number => apps.filter(a => a.unit.surfaceKind === k).length
+  const matrixStats: WhiteBoxStaticMatrixStats = {
+    mode: planned.auditMode === 'sharded_app' ? 'sharded_app' : 'chunked',
+    appsTotal: apps.length, webApps: apps.filter(a => isWebUnit(a.unit)).length,
+    desktopOrCliApps: countKind('desktop_or_cli'), libraryApps: countKind('library'),
+    staticRoutes: allRoutes.length, staticRoutesForwarded: staticRoutes.length, siblingAnomalies: anomalies.length,
+    scaApps: Math.min(auditable.length, MAX_SCA_APPS) - Math.min(sca.skipped, auditable.length), scaSkippedApps: sca.skipped, scaErrors: sca.errors,
+    scaConfirmedLeads: sca.confirmed, scaPlausibleLeads: sca.plausible, trivyStatus: sca.trivy,
+    truncatedApps: matrix?.truncatedApps.length ?? 0, workspaceTruncated: matrix?.workspaceTruncated ?? false,
+    forwardTruncated: staticRoutes.length < allRoutes.length || guardAnomalies.length < anomalies.length,
+    deterministicAppended, elapsedMs: Date.now() - startedAt, ...(error ? { error: error.slice(0, 400) } : {}),
+  }
+  try { input.onPlanStats?.(planStats) } catch { /* observer only */ }
+  try { input.onMatrixStats?.(matrixStats) } catch { /* observer only */ }
+  return { hypotheses, planStats, matrixStats }
+}
+
+/** Human-readable one-liner for the `v9.option7.wb_static_matrix` run event (counts only). */
+export function describeWhiteBoxStaticMatrix(s: WhiteBoxStaticMatrixStats): string {
+  return [
+    `White-box static matrix (${s.mode}): ${s.appsTotal} app unit(s) (${s.webApps} web/API/worker, ${s.desktopOrCliApps} desktop/CLI, ${s.libraryApps} library), `,
+    `${s.staticRoutes} static route(s), ${s.siblingAnomalies} sibling-guard anomaly(ies), `,
+    `SCA x config ${s.scaConfirmedLeads} confirmed / ${s.scaPlausibleLeads} plausible lead(s) (trivy ${s.trivyStatus}) in ${s.elapsedMs}ms`,
+    s.deterministicAppended > 0 ? `; ${s.deterministicAppended} deterministic lead(s) promoted` : '',
+    s.truncatedApps > 0 || s.workspaceTruncated || s.forwardTruncated ? '; truncated' : '',
+    s.error ? `; degraded: ${s.error.slice(0, 160)}` : '', '.',
+  ].join('')
+}
