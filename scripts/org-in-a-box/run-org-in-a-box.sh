@@ -124,7 +124,6 @@ BUILD_SEC=$(( $(date +%s) - BUILD_START ))
 # Boot + topology
 # ------------------------------------------------------------------------------------------------
 E2E_START=$(date +%s)
-E2E_START_ISO="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 say "starting isolated compose project '$PROJECT'..."
 "${COMPOSE[@]}" up -d --wait --wait-timeout 60 >/dev/null 2>"$OUT_DIR/compose-up.err" \
   || { "${COMPOSE[@]}" logs --tail 40 >&2 || true; die "compose up failed: $(tail -n 3 "$OUT_DIR/compose-up.err")"; }
@@ -199,7 +198,11 @@ printf '%s\n' "$INSPECT" >"$OUT_DIR/inspect.json"
 # Real kovo-worker containers spawned through docker-proxy for THIS run (host Docker event log).
 # Worker sibling containers are labelled with their assignment id (run label may be a workspace label), so
 # attribute starts to THIS run by matching `dev.kovo.assignment` against the run's assignments.
-docker events --since "$E2E_START_ISO" --until "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --filter type=container --filter event=start \
+# Epoch bounds padded on both sides: whole-second timestamps truncate sub-second event times, and a scan that
+# finishes within the same second as its worker start returned zero events. A future --until just blocks briefly.
+EVENTS_SINCE=$(( E2E_START - 2 ))
+EVENTS_UNTIL=$(( $(date +%s) + 5 ))
+docker events --since "$EVENTS_SINCE" --until "$EVENTS_UNTIL" --filter type=container --filter event=start \
   --filter "image=$WORKER_IMAGE" --format '{{index .Actor.Attributes "dev.kovo.assignment"}} {{index .Actor.Attributes "dev.kovo.run"}}' >"$OUT_DIR/worker-events.txt" 2>/dev/null || true
 read -r WORKER_STARTS VERIFY_WORKER_STARTS < <(node -e '
 const [file, inspect, runId] = process.argv.slice(1)
