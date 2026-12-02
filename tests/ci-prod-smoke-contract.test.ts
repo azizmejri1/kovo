@@ -26,6 +26,7 @@ type Step = {
   uses?: string
   with?: Record<string, unknown>
   env?: Record<string, unknown>
+  'working-directory'?: string
 }
 type Job = {
   'runs-on'?: string
@@ -720,4 +721,51 @@ test('release.yml Pillar 2: promote_from promote-by-digest skips rebuilds but ke
   assert.equal(releaseStep?.env?.KOVO_DIGEST, '${{ needs.publish-containers.outputs.kovo_digest || needs.promote-containers.outputs.kovo_digest }}')
   assert.equal(releaseStep?.env?.WORKER_DIGEST, '${{ needs.publish-containers.outputs.worker_digest || needs.promote-containers.outputs.worker_digest }}')
   assert.match(releaseStep?.run ?? '', /refusing to publish release notes without the digest table/)
+})
+
+test('release.yml publish-cli: @kovo-sh/cli via npm OIDC Trusted Publishing --provenance after publish-release, no NPM_TOKEN', () => {
+  const wf = loadWorkflow(RELEASE_YML)
+  const inputs = (wf.on ?? wf.true)?.workflow_dispatch?.inputs ?? {}
+  assert.deepEqual(
+    { type: inputs.publish_npm?.type, required: inputs.publish_npm?.required, default: inputs.publish_npm?.default },
+    { type: 'boolean', required: false, default: true },
+    'publish_npm must be an optional boolean input defaulting to true',
+  )
+
+  const job = wf.jobs['publish-cli']
+  assert.ok(job, 'release.yml must define publish-cli')
+  assert.deepEqual(needsOf(job), ['prepare', 'approve-and-tag', 'publish-containers', 'promote-containers', 'publish-release'])
+  assert.equal(cond(job.if), "${{ !cancelled() && inputs.publish_npm != false && needs.publish-release.result == 'success' }}")
+  assert.equal(job.environment, undefined, 'approve-and-tag already holds the release approval; a second environment would double-pause')
+  assert.deepEqual(job.permissions, { contents: 'read', 'id-token': 'write' }, 'OIDC needs id-token: write and nothing broader')
+
+  const steps = job.steps ?? []
+  const checkout = steps[stepIndex(steps, s => s.uses?.startsWith('actions/checkout@') === true, 'checkout')]!
+  assert.equal(checkout.with?.ref, '${{ needs.prepare.outputs.sha }}', 'publish the exact approved SHA')
+  assert.equal(checkout.with?.['persist-credentials'], false)
+  const node = steps[stepIndex(steps, s => s.uses?.startsWith('actions/setup-node@') === true, 'setup-node')]!
+  assert.equal(String(node.with?.['node-version']), '24')
+  assert.equal(node.with?.['registry-url'], 'https://registry.npmjs.org')
+
+  const testIdx = stepIndex(steps, s => s.run?.trim() === 'node --test tests/kovo-cli.test.ts', 'CLI test gate')
+  const stampIdx = stepIndex(steps, s => s.id === 'stamp', 'version stamp')
+  const packIdx = stepIndex(steps, s => s.run?.includes('npm pack --dry-run') === true, 'npm pack --dry-run')
+  const publishIdx = stepIndex(steps, s => s.run?.includes('npm publish') === true, 'npm publish')
+  assert.ok(testIdx < stampIdx && stampIdx < packIdx && packIdx < publishIdx, 'test -> stamp/verify -> pack check -> publish')
+
+  const stamp = steps[stampIdx]!
+  assert.equal(stamp.env?.RELEASE_TAG, '${{ needs.prepare.outputs.version }}')
+  for (const needle of ['VERSION_NO_V="${RELEASE_TAG#v}"', 'npm version "$VERSION_NO_V" --no-git-tag-version', 'DEFAULT_IMAGE_TAG !== tag',
+    'ghcr.io/kovo-sh/kovo-worker:${tag}', '"dependencies"', '"postinstall"', 'cmp docker-compose.yml packages/cli/assets/docker-compose.yml',
+    'cmp docker/chromium-seccomp.json packages/cli/assets/chromium-seccomp.json', 'NPM_DIST_TAG="next"', 'NPM_DIST_TAG="latest"', '11.5.1']) {
+    assert.ok(stamp.run?.includes(needle), `stamp step must include: ${needle}`)
+  }
+  assert.match(stamp.run ?? '', /if \[\[ "\$IS_PRERELEASE" == "true" \]\]; then\s+NPM_DIST_TAG="next"/, 'prereleases never move the latest dist-tag')
+
+  const publish = steps[publishIdx]!
+  assert.equal(publish['working-directory'], 'packages/cli')
+  assert.ok(publish.run?.includes('npm publish --provenance --access public --tag "$NPM_DIST_TAG"'))
+  assert.ok(publish.run?.includes('>> "$GITHUB_STEP_SUMMARY"'))
+  const jobText = JSON.stringify(job)
+  assert.doesNotMatch(jobText, /NPM_TOKEN|NODE_AUTH_TOKEN|secrets\./, 'Trusted Publishing only: no long-lived npm token')
 })

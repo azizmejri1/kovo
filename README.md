@@ -93,6 +93,18 @@ Then open the **one-time bootstrap URL** printed in the `kovo` logs (for example
 
 See [docs/DOCKER.md](docs/DOCKER.md) for `KOVO_PORT`, `KOVO_VERSION`, the `KOVO_HOST_SCRATCH_DIR` bind-mount alternative, and the `docker-socket-proxy` security model.
 
+#### CLI Quickstart — `@kovo-sh/cli`
+
+To use the same Compose topology without downloading files by hand, run the zero-dependency CLI (requires Node.js 20.11+ and Docker). It writes the compose and seccomp files to `~/.kovo`, pulls the `kovo` and `kovo-worker` images that match its own version, waits for `/health`, and prints a one-time sign-in link:
+
+```sh
+npx @kovo-sh/cli up          # start Kovo
+npx @kovo-sh/cli doctor      # check Docker, compose, health, and isolation (docker-proxy EXEC=0, no docker.sock in kovo)
+npx @kovo-sh/cli scan --origin https://staging.example.com --fail-on high --sarif kovo.sarif
+```
+
+`kovo login` creates a new sign-in link, `kovo runs list|inspect|export` browses results, and `kovo down` stops the stack without deleting your data. See [packages/cli/README.md](packages/cli/README.md) for details.
+
 #### Option B — Run from source
 
 Requires **Node.js 24.13.1+** and a local Docker daemon for isolated `--network=none` worker containers:

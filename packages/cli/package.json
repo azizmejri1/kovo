@@ -1,0 +1,42 @@
+{
+  "name": "@kovo-sh/cli",
+  "version": "0.0.6",
+  "description": "CLI for launching, managing, and running headless scans with Kovo",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "kovo": "./bin/kovo.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "assets/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "dependencies": {},
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kovo-sh/kovo.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/kovo-sh/kovo#readme",
+  "bugs": {
+    "url": "https://github.com/kovo-sh/kovo/issues"
+  },
+  "keywords": [
+    "kovo",
+    "security",
+    "scanner",
+    "pentest",
+    "docker",
+    "cli"
+  ]
+}

@@ -1,0 +1,114 @@
+# Kovo — Option B Sibling-Container (Docker-outside-of-Docker) Deployment
+#
+# Runs Kovo without Docker-in-Docker or privileged mode. A restricted
+# socket proxy on an internal-only bridge network mediates Docker API calls for
+# spawning isolated, `--network none`, UID-10001 sibling worker containers.
+#
+# Quick start:
+#   docker compose up
+#
+# Local source build:
+#   docker compose up --build
+
+services:
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      # Quiet HAProxy connection chatter so Kovo's bootstrap banner stays visible in `docker compose up`.
+      LOG_LEVEL: warning
+      # Minimal API surface needed to pull images and create/start/stop/remove worker containers.
+      CONTAINERS: "1"
+      IMAGES: "1"
+      POST: "1"
+      INFO: "1"
+      PING: "1"
+      # Explicitly disable all dangerous or unneeded Docker APIs.
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      DISTRIBUTION: "0"
+      EVENTS: "0"
+      EXEC: "0"
+      GRPC: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VOLUMES: "0"
+    networks:
+      - docker_socket_net
+
+  kovo:
+    image: ghcr.io/kovo-sh/kovo:${KOVO_VERSION:-latest}
+    build:
+      context: .
+    restart: unless-stopped
+    depends_on:
+      - docker-proxy
+    # Chromium runs with its renderer sandbox ON (`chromiumSandbox: true`, never `--no-sandbox`). Its
+    # unprivileged user-namespace sandbox needs clone/unshare(CLONE_NEWUSER) + chroot, which Docker's
+    # default seccomp profile blocks ("No usable sandbox!"). `docker/chromium-seccomp.json` is Docker's
+    # default profile plus ONLY chroot/clone/clone3/unshare, with every capability-gated rule (mount,
+    # ptrace, bpf, reboot, kexec_load, init_module, ...) removed. The path is resolved relative to this
+    # file: download docker/chromium-seccomp.json next to it, or `docker compose up` refuses to start.
+    # No CAP_SYS_ADMIN, no `seccomp=unconfined`, no `--no-sandbox`: user namespaces need neither SUID
+    # nor capabilities. See docs/DOCKER.md ("Chromium sandbox").
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./docker/chromium-seccomp.json
+      - apparmor=unconfined
+    cap_drop:
+      - ALL
+    shm_size: 512m
+    # Docker's built-in init (tini) as PID 1 reaps orphaned Chromium processes; without it every
+    # browser sign-in leaves `chrome-headless` zombies under the Node server.
+    init: true
+    ports:
+      - "${KOVO_BIND_HOST:-127.0.0.1}:${KOVO_PORT:-8000}:8000"
+    environment:
+      PORT: "8000"
+      KOVO_PORT: "${KOVO_PORT:-8000}"
+      KOVO_LISTEN_HOST: "0.0.0.0"
+      KOVO_PUBLIC_ORIGIN: "${KOVO_PUBLIC_ORIGIN:-}"
+      DOCKER_HOST: tcp://docker-proxy:2375
+      KOVO_DATA_DIR: /data
+      KOVO_WORKER_AUTO_PULL: "1"
+      KOVO_CONTAINER_SCRATCH_DIR: /scratch
+      # Default mode (works out of the box on macOS Docker Desktop, WSL2, and Linux):
+      # Named volume + per-session `volume-subpath` (requires Docker Engine 26.0+).
+      # Each worker container receives ONLY its own `<sessionId>` subpath, never `/scratch` root.
+      KOVO_WORKER_SCRATCH_VOLUME: ${KOVO_WORKER_SCRATCH_VOLUME:-kovo_scratch}
+      # Alternative host bind-mount mode (useful for older Docker daemons or inspecting scratch files):
+      #   1. Comment out `KOVO_WORKER_SCRATCH_VOLUME` above and the `kovo_scratch:/scratch` volume below.
+      #   2. Uncomment `KOVO_HOST_SCRATCH_DIR` below and set an ABSOLUTE host path in `.env`
+      #      (e.g. `KOVO_HOST_SCRATCH_DIR=/tmp/kovo-scratch`).
+      #   3. Mount `${KOVO_HOST_SCRATCH_DIR}:/scratch` below.
+      # KOVO_HOST_SCRATCH_DIR: ${KOVO_HOST_SCRATCH_DIR:-}
+    volumes:
+      - kovo_data:/data
+      - kovo_scratch:/scratch
+      # Bind-mount alternative (see comment above):
+      # - ${KOVO_HOST_SCRATCH_DIR}:/scratch
+    networks:
+      - default
+      - docker_socket_net
+
+volumes:
+  kovo_data:
+  kovo_scratch:
+    name: ${KOVO_WORKER_SCRATCH_VOLUME:-kovo_scratch}
+
+networks:
+  default:
+  docker_socket_net:
+    driver: bridge
+    internal: true
