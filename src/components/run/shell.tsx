@@ -12,7 +12,8 @@ import { Icon } from './icons.tsx'
 import { KeyboardProvider, useShortcuts } from './keyboard.tsx'
 import { VIEWS } from './meta.ts'
 import type { ViewId } from './meta.ts'
-import type { Approval, Detail, RunEvent } from './model.ts'
+import type { Approval, Detail } from './model.ts'
+import { activeAuthIssues } from './model.ts'
 import { NavProvider, selKey, useNav } from './nav.tsx'
 import type { Sel } from './nav.tsx'
 import { OverlaysProvider, useOverlays } from './overlays.tsx'
@@ -24,7 +25,7 @@ import { useTheme } from './theme.ts'
 import { ToastProvider, useToast } from './toast.tsx'
 import { cn, runBtn, runIconBtn } from './tw.ts'
 import { isTerminalRunStatus } from '../../shared/run-status.ts'
-import { authIssueCopy } from './turn-format.ts'
+import { authIssuesCopy } from './turn-format.ts'
 import { ScopeOverlay } from './views/consent.tsx'
 import { CHAT_FIRST_VIEWS, INSPECTORS, VIEW_COMPONENTS } from './views/index.tsx'
 
@@ -531,37 +532,6 @@ function PaneContent() {
   </div>
 }
 
-/** Return the most recent unresolved `persona.auth_failed` or `persona.refresh_failed` event, if any. */
-export function latestAuthIssue(events: readonly RunEvent[]): RunEvent | null {
-  const byKey = new Map<string, RunEvent>()
-  let lastAuthOkId = -1
-  for (const ev of events) {
-    if (ev.kind === 'persona.authenticated') {
-      const key = typeof ev.detail?.handle === 'string' && ev.detail.handle
-        ? ev.detail.handle
-        : typeof ev.detail?.personaId === 'string' && ev.detail.personaId
-          ? ev.detail.personaId
-          : '*'
-      byKey.set(key, ev)
-      if (ev.id > lastAuthOkId) lastAuthOkId = ev.id
-    } else if (ev.kind === 'persona.auth_failed' || ev.kind === 'persona.refresh_failed') {
-      const key = typeof ev.detail?.handle === 'string' && ev.detail.handle
-        ? ev.detail.handle
-        : typeof ev.detail?.personaId === 'string' && ev.detail.personaId
-          ? ev.detail.personaId
-          : '*'
-      byKey.set(key, ev)
-    }
-  }
-  let latest: RunEvent | null = null
-  for (const [key, ev] of byKey.entries()) {
-    if (ev.kind !== 'persona.auth_failed' && ev.kind !== 'persona.refresh_failed') continue
-    if (key === '*' && lastAuthOkId > ev.id) continue
-    if (!latest || ev.id > latest.id) latest = ev
-  }
-  return latest
-}
-
 /** One-sentence budget-paused summary shared by the banner text and its title. */
 export function budgetPausedCopy(r: { spentUsd: number; budgetUsd: number; spentRequests: number; budgetRequests: number }): string {
   const reqs = r.budgetRequests
@@ -675,11 +645,14 @@ function RunBanners() {
   const q = useDecisions()
   const [sessionExpired, setSessionExpired] = useState(false)
   const [authDetailOpen, setAuthDetailOpen] = useState(false)
-  const [dismissedAuthId, setDismissedAuthId] = useState<number | null>(null)
+  const [dismissedAuthKey, setDismissedAuthKey] = useState<string | null>(null)
   const r = detail.run
-  const latestAuth = latestAuthIssue(events)
-  const authIssue = latestAuth && latestAuth.id !== dismissedAuthId ? latestAuth : null
-  const authCopy = authIssue ? authIssueCopy(authIssue) : null
+  // Recovery-aware: a persona that re-authenticated or made successful authenticated requests after
+  // its failure drops out; only still-unrecovered personas stay in the banner.
+  const activeAuth = useMemo(() => activeAuthIssues(events), [events])
+  const activeAuthKey = activeAuth.map(ev => ev.id).join(',')
+  const authIssues = activeAuth.length && activeAuthKey !== dismissedAuthKey ? activeAuth : null
+  const authCopy = authIssues ? authIssuesCopy(authIssues) : null
   // A finished run can't act on the failure any more, so its banner may be dismissed.
   const authDismissible = isTerminalRunStatus(detail.activity?.lifecycle ?? r.status)
 
@@ -728,7 +701,7 @@ function RunBanners() {
         <Icon name="budget" />Raise budget
       </button>
     </div>}
-    {authIssue && authCopy && <div className={cn(wCls, 'flex-wrap gap-y-1.5')} role="status" aria-label="Auth issue" data-testid="auth-issue-banner">
+    {authIssues && authCopy && <div className={cn(wCls, 'flex-wrap gap-y-1.5')} role="status" aria-label="Auth issue" data-testid="auth-issue-banner">
       <Icon name="lock" className="text-warn" />
       <span className="min-w-0 flex-1 basis-[min(100%,260px)]" data-testid="auth-issue-summary">
         <b className="font-medium text-fg">Auth issue.</b> {authCopy.summary}
@@ -753,7 +726,7 @@ function RunBanners() {
           aria-label="Dismiss auth issue"
           title="Dismiss"
           data-testid="auth-issue-dismiss"
-          onClick={() => { setDismissedAuthId(authIssue.id); setAuthDetailOpen(false) }}
+          onClick={() => { setDismissedAuthKey(activeAuthKey); setAuthDetailOpen(false) }}
         >
           <Icon name="x" />
         </button>}

@@ -7,7 +7,8 @@
 //    React throw #418 (text mismatch) on every non-UTC browser. Until the
 //    component has hydrated we render the timestamp in UTC (identical on both
 //    sides), then swap to the browser's local time after mount.
-//  - `authIssueCopy`: human copy for persona auth failures (raw errors stay behind a disclosure).
+//  - `authIssueCopy` / `authIssuesCopy`: human copy for persona auth failures (raw errors stay
+//    behind a disclosure); the plural form covers several still-unrecovered personas at once.
 import { createElement, useSyncExternalStore } from 'react'
 import type { ReactElement } from 'react'
 
@@ -99,4 +100,18 @@ export function authIssueCopy(ev: { kind: string; message: string; detail?: Reco
     : `${who} couldn’t sign in.`
   const detail = raw(ev.message).replace(/\s+/g, ' ').slice(0, 2000)
   return { summary, detail: detail && detail !== summary ? detail : null }
+}
+
+/**
+ * Banner copy for every still-unrecovered persona auth failure (newest first). One issue reads exactly
+ * like `authIssueCopy`; several join their summaries and prefix each technical detail with the persona.
+ */
+export function authIssuesCopy(evs: readonly { kind: string; message: string; detail?: Record<string, unknown> | null }[]): { summary: string; detail: string | null } | null {
+  if (evs.length === 0) return null
+  if (evs.length === 1) return authIssueCopy(evs[0])
+  const parts = evs.map(authIssueCopy)
+  const details = parts
+    .map(p => (p.detail ? `${p.summary} ${p.detail}` : ''))
+    .filter(Boolean)
+  return { summary: parts.map(p => p.summary).join(' '), detail: details.length ? details.join('\n') : null }
 }

@@ -556,6 +556,80 @@ export function buildRunModel(d: Detail, now = Date.now()): RunModel {
   }
 }
 
+// ---------------------------------------------------------------- persona auth issues (recovery-aware)
+
+const AUTH_FAILURE_KINDS: ReadonlySet<string> = new Set(['persona.auth_failed', 'persona.refresh_failed'])
+const AUTH_RECOVERY_KINDS: ReadonlySet<string> = new Set(['persona.authenticated', 'persona.refresh_succeeded'])
+/** Broker traffic kinds that prove a persona's session works when attributed to it with a 2xx/3xx status. */
+const AUTH_TRAFFIC_KINDS: ReadonlySet<string> = new Set(['broker.exchange', 'broker.allowed'])
+/** Key for auth failures that name no persona; any later persona (re-)authentication clears it. */
+const ANY_PERSONA = '*'
+
+function authStr(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : ''
+}
+
+/** Persona key for an auth event: normalised handle (`@user-b` ≡ `user-b`), else persona id, else null. */
+function authPersonaKey(detail: Record<string, unknown> | null | undefined): string | null {
+  const handle = authStr(detail?.handle) || authStr(detail?.personaHandle)
+  if (handle) return handle.replace(/^@+/, '').toLowerCase()
+  const id = authStr(detail?.personaId)
+  return id ? `id:${id}` : null
+}
+
+/** Authenticated traffic that succeeded (2xx/3xx) for a named persona, i.e. proof its session works. */
+function isAuthenticatedSuccess(ev: RunEvent): boolean {
+  if (!AUTH_TRAFFIC_KINDS.has(ev.kind)) return false
+  const status = Number(ev.detail?.status)
+  return Number.isFinite(status) && status >= 200 && status < 400
+}
+
+/**
+ * Event order for recovery comparisons: `createdAt` first, then id. Broker exchanges are written in
+ * batches (their ids are assigned at flush time but `createdAt` is the request time), so id alone would
+ * let a request made *before* a failure masquerade as a later recovery.
+ */
+function authEventAfter(a: RunEvent, b: RunEvent): boolean {
+  return a.createdAt !== b.createdAt ? a.createdAt > b.createdAt : a.id > b.id
+}
+
+/**
+ * Unrecovered persona auth failures, one per persona (its latest failure), newest first.
+ *
+ * A persona's failure (`persona.auth_failed` / `persona.refresh_failed`) is cleared by any *later*
+ * proof that the same persona is authenticated again: `persona.authenticated`,
+ * `persona.refresh_succeeded`, or broker traffic attributed to that persona with a 2xx/3xx status.
+ * A failure after the recovery re-activates the issue. Failures naming no persona clear on any later
+ * persona (re-)authentication event. Order-independent: input need not be sorted.
+ */
+export function activeAuthIssues(events: readonly RunEvent[]): RunEvent[] {
+  const lastFailure = new Map<string, RunEvent>()
+  const lastRecovery = new Map<string, RunEvent>()
+  let lastAnyAuth: RunEvent | null = null
+  const keep = (m: Map<string, RunEvent>, key: string, ev: RunEvent) => {
+    const prev = m.get(key)
+    if (!prev || authEventAfter(ev, prev)) m.set(key, ev)
+  }
+  for (const ev of events) {
+    if (AUTH_FAILURE_KINDS.has(ev.kind)) {
+      keep(lastFailure, authPersonaKey(ev.detail) ?? ANY_PERSONA, ev)
+      continue
+    }
+    const lifecycle = AUTH_RECOVERY_KINDS.has(ev.kind)
+    if (!lifecycle && !isAuthenticatedSuccess(ev)) continue
+    const key = authPersonaKey(ev.detail)
+    if (key) keep(lastRecovery, key, ev)
+    if (lifecycle && (!lastAnyAuth || authEventAfter(ev, lastAnyAuth))) lastAnyAuth = ev
+  }
+  const active: RunEvent[] = []
+  for (const [key, fail] of lastFailure) {
+    const recovered = key === ANY_PERSONA ? lastAnyAuth : lastRecovery.get(key)
+    if (recovered && authEventAfter(recovered, fail)) continue
+    active.push(fail)
+  }
+  return active.sort((a, b) => (authEventAfter(a, b) ? -1 : authEventAfter(b, a) ? 1 : 0))
+}
+
 // ---------------------------------------------------------------- small selectors
 
 /** Findings sorted most serious first: severity, then confirmed before unverified, chains first. */
