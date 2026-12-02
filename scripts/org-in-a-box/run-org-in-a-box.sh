@@ -21,7 +21,7 @@
 #   (run under `newgrp docker -c '...'` if your shell lacks the docker group)
 # Env: ORG_SIM_KOVO_IMAGE (default kovo:org-sim), ORG_SIM_WORKER_IMAGE (default kovo-worker:local),
 #      ORG_SIM_PROJECT (default kovo-org-sim-$$; must start with kovo-org-sim), ORG_SIM_OUT_DIR (scorecard dir),
-#      ORG_SIM_MIN_CONFIRMED (default 1; set 2 once C4-A lands so the upload export must confirm too).
+#      ORG_SIM_MIN_CONFIRMED (default 1; set 2 once the kernel confirms a credential-less single-hop export).
 # Exit: 0 all invariants passed, 1 invariant/runtime failure, 2 bad arguments, 3 missing prerequisites.
 set -euo pipefail
 umask 077
@@ -268,6 +268,7 @@ const checks = [
   ["real kovo-worker containers spawned through docker-proxy (incl. v9 verify)", workerStarts >= 1 && verifyWorkerStarts >= 1, `workerStarts=${workerStarts} v9VerifyWorkerStarts=${verifyWorkerStarts}`],
   ["0 \"SDK files are unavailable\" + 0 docker-proxy errors", (inspect.sdkUnavailable ?? 1) === 0 && logSdk === 0 && (inspect.dockerProxyErrors ?? 1) === 0 && logProxy === 0, `events sdk=${inspect.sdkUnavailable} proxy=${inspect.dockerProxyErrors}; logs sdk=${logSdk} proxy=${logProxy}`],
   [`verify_chain confirms >= ${minConfirmed} seeded finding(s) (kernel receipt)`, (seeded.idor ?? 0) >= 1 && (seeded.idor ?? 0) + (seeded.unauthExport ?? 0) >= minConfirmed, `idor=${seeded.idor} unauthExport=${seeded.unauthExport} verifyCalls=${inspect.verifyCalls} confirmed=${inspect.verifyConfirmed}`],
+  ["C4-A regression guard: verify_chain never rejects a terminal for persona originAllowlist", !(inspect.verifyReasons ?? []).some(r => /not in persona "[^"]+" originAllowlist/.test(r)), `originAllowlistRejections=${(inspect.verifyReasons ?? []).filter(r => /originAllowlist/.test(r)).length}`],
   ["tarpit origin quarantined without stalling the run", (cov.quarantined ?? []).some(q => q.includes("tarpit.acme.test")), `quarantined=${JSON.stringify(cov.quarantined ?? [])}`],
   ["3P auth-vendor never auto-selected or probed", !approved.some(o => o.includes("auth-vendor")) && !(org.hits?.authVendor?.total > 0), `approved3P=${approved.some(o => o.includes("auth-vendor"))} hits=${org.hits?.authVendor?.total ?? 0}`],
   ["flaky origin recovers after one failure (not quarantined)", (org.flakyFailures ?? 0) >= 1 && (org.hits?.flakyAuth?.total ?? 0) > (org.flakyFailures ?? 0) && !(cov.quarantined ?? []).some(q => q.includes("flaky-auth")), `failures=${org.flakyFailures} hits=${org.hits?.flakyAuth?.total ?? 0}`],
@@ -285,9 +286,9 @@ const checks = [
   [`E2E wall time <= ${budgetSec}s (excl. image build)`, e2eSec <= budgetSec, `e2e=${e2eSec}s build=${buildSec}s`],
 ]
 const ok = checks.every(c => c[1] === true)
-// Known product gaps the twin reproduces on purpose (reported, not failed, until the fix lands; raise ORG_SIM_MIN_CONFIRMED).
-const knownGaps = (inspect.verifyReasons ?? []).filter(r => /not in persona "[^"]+" originAllowlist/.test(r)).length
-  ? ["C4-A: verify_chain replays an anon/upload terminal as an allowlisted persona -> upload.acme.test export rejected (originAllowlist)"] : []
+// Known product gaps the twin reproduces on purpose (reported, not failed, until the fix lands; then raise ORG_SIM_MIN_CONFIRMED).
+const knownGaps = (inspect.verifyReasons ?? []).some(r => /credential-less public root requires a downstream authenticated/.test(r))
+  ? ["kernel public-root rule: a single-hop anonymous terminal (upload.acme.test internal export, missing-auth class) cannot confirm while attackerPersonas are set"] : []
 for (const g of knownGaps) console.error(`  GAP   ${g}`)
 for (const [name, pass, detail] of checks) console.error(`  ${pass === true ? "PASS" : "FAIL"}  ${name} — ${detail}`)
 console.log(JSON.stringify({ ok, runId: inspect.runId, e2eSec, buildSec, knownGaps, checks: checks.map(([name, pass, detail]) => ({ name, pass: pass === true, detail })) }))

@@ -121,7 +121,9 @@ The run must satisfy all of the following:
 - **Findings:**
   - `verify_chain` kernel-confirms at least `ORG_SIM_MIN_CONFIRMED` (default 1) seeded findings, and the IDOR is
     always one of them;
-  - zero confirmed false positives.
+  - zero confirmed false positives;
+  - C4-A regression guard: no `verify_chain` verdict is rejected for persona `originAllowlist` (the off-allowlist
+    upload terminal must not be replayed as `user-a`).
 - **Origin behavior:**
   - the tarpit is quarantined, `auth-vendor` is never selected or probed, and the flaky origin recovers;
   - every approved origin is reached or quarantined;
@@ -142,9 +144,14 @@ The UI atlas checks its own detectors first. A synthetic fixture page has a clip
 overflow, which must be detected, plus a screen-reader-only label and a `::after` touch-target hit area, which must
 **not** be flagged.
 
-**Known gap (reported as `GAP`, not failed):** C4-A. `verify_chain` replays the anonymous `upload.acme.test` export
-as the allowlisted persona `user-a`, so the kernel rejects it with "Origin … is not in persona "user-a"
-originAllowlist". Once C4-A lands, run with `ORG_SIM_MIN_CONFIRMED=2`.
+**Known gap (reported as `GAP`, not failed): the kernel's public-root rule.** C4-A (`752fbe91`) fixed the old
+"Origin … is not in persona "user-a" originAllowlist" rejection, and the guard above now fails if it ever comes back.
+The anonymous `upload.acme.test` export is still not confirmed, because of a separate, deliberate confirmation-kernel
+rule. When a run has attacker personas, a credential-less root hop is only accepted if an authenticated
+attacker-arm hop follows it ("a credential-less public root requires a downstream authenticated attacker-arm hop").
+That rule stops public anonymous 200s from becoming findings, but it also means a pure single-hop missing-auth
+finding can never confirm. Changing it goes through the independent kernel review lane. Once the kernel can confirm
+this class, run with `ORG_SIM_MIN_CONFIRMED=2` and make that the default.
 
 ## Files
 

@@ -291,6 +291,10 @@ test('compose topology + runner fences: EXEC=0 proxy, no docker.sock on kovo, is
 
   // Runner hard fence: refuses any non-org-sim project name (incl. dogfood) before touching Docker.
   assert.equal(spawnSync('bash', ['-n', runner]).status, 0, 'runner parses')
+  // C4-A landed: an originAllowlist verify rejection is a hard scorecard FAIL, never a tolerated gap.
+  const runnerText = readFileSync(runner, 'utf8')
+  assert.match(runnerText, /\["C4-A regression guard: verify_chain never rejects a terminal for persona originAllowlist", !\(inspect\.verifyReasons/)
+  assert.doesNotMatch(runnerText.slice(runnerText.indexOf('const knownGaps')), /originAllowlist/, 'C4-A is no longer a known gap')
   for (const name of ['kovo-dogfood', 'kovo-org-sim-dogfood', 'prod']) {
     const r = spawnSync('bash', [runner], { env: { ...process.env, ORG_SIM_PROJECT: name, PATH: process.env.PATH ?? '' }, encoding: 'utf8', timeout: 5_000 })
     assert.equal(r.status, 1, `refuses project '${name}'`)
