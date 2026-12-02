@@ -13,7 +13,8 @@ import { computeV9TotalTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CRE
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
-import { ContextForkManager, hashContextPrefix, type ContextMessage } from './context-fork.ts'
+import { ContextForkManager, type ContextMessage } from './context-fork.ts'
+import { compactBranchDeltaMessages } from './branch-compaction.ts'
 import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
@@ -470,10 +471,8 @@ class Option7Engine implements Option7ToolContext {
       }
       if (settled) break
       const current = this.forks.getBranch(branchId)
-      if (current && current.deltaMessages.length > DELTA_COMPACT_THRESHOLD) {
-        this.forks.compactBranchTail(branchId, 8)
-        if (hashContextPrefix(current.prefixMessages) !== current.prefixHash) this.notes.push(`prefix hash drifted on ${branchId} after tail compaction`)
-      }
+      // Delta-only compaction (prefix never passed in) that keeps a bounded recorded-exchangeId index for later verify_* citations.
+      if (current && current.deltaMessages.length > DELTA_COMPACT_THRESHOLD) current.deltaMessages = compactBranchDeltaMessages(branchId, current.deltaMessages, 8)
     }
     // Bounded end-of-branch deterministic auto-verify safety net (max 2 automatic verify_chain calls per branch).
     if (this.checkStopReason() === null && this.confirmed.length === confirmedBefore && asset.invariants.length > 0) {
