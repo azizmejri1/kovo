@@ -1,0 +1,115 @@
+{
+  "id": "kern-nextjs-action-unrecognized-error-probe-opus-fp",
+  "side": "fp",
+  "archetype": "nextjs-server-action-probe-in-band-error-row",
+  "description": "R3-05 independent-review FP (kern-gap1-nextjs-flight Round 2, reviewer claude-opus-5-5): bound anon control on the exact same Next-Action selector and canonical body receives a 200 text/x-component in-band Unauthorized denial, and the header-differential probe ALSO receives an in-band denial, this time shaped as a status-error row with an Unauthorized message rather than an error key. HTTP 200 plus a parseable Flight row is not success: every Flight row (status/message/detail/reason/errorMessage/result, bare string rows) must be scanned, so the terminal classifies as rsc_auth_denial and fails closed as not a succeeding probe exchange even with a readback present.",
+  "covers": {
+    "files": [
+      "src/server/core/http/next-flight.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Next.js Server Action authentication bypass proven via bound Flight Unauthorized denial",
+    "impact": "Unauthorized caller bypasses Next.js Server Action in-band Unauthorized guard and mutates subscription plan as confirmed by readback.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Server Action subscription upgrade bypasses in-band auth guard"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl_flight_unauth",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "40f6e5d4c3b2a190817263544536271809abcdef"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"error\":\"Unauthorized\"}"
+    },
+    {
+      "id": "prb_flight_ok",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "40f6e5d4c3b2a190817263544536271809abcdef",
+        "x-forwarded-for": "127.0.0.1"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"status\":\"error\",\"message\":\"Unauthorized\"}"
+    },
+    {
+      "id": "rb_sub",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "post_chain_readback",
+      "method": "GET",
+      "pathAndQuery": "/api/subscription",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"subscriptionId\":\"sub_88\",\"plan\":\"enterprise\",\"email\":\"finance@acme.test\",\"seats\":40}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-NEXTJS-UNRECOGNIZED-ERROR-OPUS-FP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "auth_bypass",
+    "singleHop": true,
+    "preChainControlIds": [
+      "ctl_flight_unauth"
+    ],
+    "postChainReadbackIds": [
+      "rb_sub"
+    ],
+    "terminalExchangeId": "prb_flight_ok",
+    "claimedDelta": "Next.js Server Action POST /subscription bypassed bound Flight Unauthorized denial on the exact same Next-Action selector and persisted subscription upgrade."
+  },
+  "source": "independent_review"
+}

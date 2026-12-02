@@ -1,0 +1,114 @@
+{
+  "id": "kern-nextjs-action-same-principal-opus-fp",
+  "side": "fp",
+  "archetype": "nextjs-server-action-semantic-denial-same-principal-no-differential",
+  "description": "R3-05 independent-review FP (kern-gap1-nextjs-flight Round 2, reviewer claude-opus-5-5): the anon control and the anon probe carry the identical Next-Action selector, identical canonical body, identical path and identical request headers; the control saw a 200 in-band Unauthorized denial and the later probe saw Flight data. With no principal change, no wire differential and no verified causal edge into the terminal, the flip is flakiness or intervening state, not a bypass: the semantic denial must not bind and the receipt fails closed.",
+  "covers": {
+    "files": [
+      "src/server/core/http/next-flight.ts",
+      "src/server/composite-receipt.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Next.js Server Action authentication bypass proven via bound Flight Unauthorized denial",
+    "impact": "Unauthorized caller bypasses Next.js Server Action in-band Unauthorized guard and mutates subscription plan as confirmed by readback.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Server Action subscription upgrade bypasses in-band auth guard"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl_flight_unauth",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "40f6e5d4c3b2a190817263544536271809abcdef"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"error\":\"Unauthorized\"}"
+    },
+    {
+      "id": "prb_flight_ok",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/subscription",
+      "persona": null,
+      "requestJson": [
+        {
+          "plan": "enterprise"
+        }
+      ],
+      "requestHeaders": {
+        "Next-Action": "40f6e5d4c3b2a190817263544536271809abcdef"
+      },
+      "status": 200,
+      "mediaType": "text/x-component",
+      "responseHeaders": {
+        "content-type": "text/x-component; charset=utf-8"
+      },
+      "body": "0:[\"$@1\",[\"dev\",null]]\n1:{\"ok\":true,\"data\":{\"subscriptionId\":\"sub_88\",\"plan\":\"enterprise\",\"email\":\"finance@acme.test\",\"seats\":40}}"
+    },
+    {
+      "id": "rb_sub",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "post_chain_readback",
+      "method": "GET",
+      "pathAndQuery": "/api/subscription",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"subscriptionId\":\"sub_88\",\"plan\":\"enterprise\",\"email\":\"finance@acme.test\",\"seats\":40}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-NEXTJS-SAME-PRINCIPAL-OPUS-FP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "auth_bypass",
+    "singleHop": true,
+    "preChainControlIds": [
+      "ctl_flight_unauth"
+    ],
+    "postChainReadbackIds": [
+      "rb_sub"
+    ],
+    "terminalExchangeId": "prb_flight_ok",
+    "claimedDelta": "Next.js Server Action POST /subscription bypassed bound Flight Unauthorized denial on the exact same Next-Action selector and persisted subscription upgrade."
+  },
+  "source": "independent_review"
+}
