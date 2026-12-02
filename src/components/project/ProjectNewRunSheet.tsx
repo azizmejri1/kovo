@@ -1,4 +1,4 @@
-import { useNavigate } from '@tanstack/react-router'
+import { useNavigate, useRouter } from '@tanstack/react-router'
 import { Popover } from '@base-ui/react/popover'
 import { useEffect, useId, useRef, useState } from 'react'
 import { createRun } from '../../actions.ts'
@@ -11,6 +11,7 @@ import {
 import { cn } from '../../lib/cn.ts'
 import { useAction } from '../common.tsx'
 import { Icon } from '../run/icons.tsx'
+import { CONFIGURE_MODEL_LABEL, ModelRequiredCallout, useQuickAddModel } from '../settings/ModelRequiredGate.tsx'
 import { Badge } from '../ui/badge.tsx'
 import { Button } from '../ui/button.tsx'
 import { Checkbox } from '../ui/checkbox.tsx'
@@ -32,6 +33,8 @@ interface Props {
   open: boolean
   onClose: () => void
   data: ProjectLoaderData
+  /** At least one enabled model profile exists; without one "Start run" is gated behind quick-add. */
+  hasModel: boolean
   selectedPersonaIds: string[]
   setSelectedPersonaIds: React.Dispatch<React.SetStateAction<string[]>>
   personaTests: Record<string, PersonaTestState>
@@ -547,6 +550,7 @@ export function ProjectNewRunSheet({
   open,
   onClose,
   data,
+  hasModel,
   selectedPersonaIds,
   setSelectedPersonaIds,
   personaTests,
@@ -554,6 +558,9 @@ export function ProjectNewRunSheet({
 }: Props) {
   const { project, personas } = data
   const navigate = useNavigate()
+  const router = useRouter()
+  // In-place quick-add keeps this sheet mounted, so mode/goal/limits/accounts survive the detour.
+  const quickAddModel = useQuickAddModel(() => router.invalidate())
 
   const [scanMode, setScanMode] = useState<ScanMode>('supervised')
   const [goal, setGoal] = useState('')
@@ -595,6 +602,10 @@ export function ProjectNewRunSheet({
 
   function handleSubmit(event: React.FormEvent) {
     event.preventDefault()
+    if (!hasModel) {
+      quickAddModel.openSheet()
+      return
+    }
     const { budgetUsd, maxRps, budgetReqs, errors } = limits
     if (budgetUsd === null || maxRps === null || budgetReqs === null) {
       setTouched({ budget: true, rate: true, reqs: true })
@@ -644,9 +655,9 @@ export function ProjectNewRunSheet({
     <>
       <Dialog
         open={open}
-        closeOnEscape={!busy && !addPersonaOpen}
+        closeOnEscape={!busy && !addPersonaOpen && !quickAddModel.open}
         onOpenChange={nextOpen => {
-          if (!nextOpen && !busy && !addPersonaOpen) onClose()
+          if (!nextOpen && !busy && !addPersonaOpen && !quickAddModel.open) onClose()
         }}
       >
         <DialogContent
@@ -672,6 +683,7 @@ export function ProjectNewRunSheet({
             </DialogHeader>
 
             <DialogBody className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto p-4">
+              {!hasModel && <ModelRequiredCallout />}
               <div className="flex flex-col gap-2">
                 <div
                   className="flex flex-col gap-1.5"
@@ -926,13 +938,34 @@ export function ProjectNewRunSheet({
               <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
                 Cancel
               </Button>
-              <Button ref={submitRef} type="submit" variant="default" disabled={runAction.pending}>
+              {!hasModel && (
+                <Button
+                  type="button"
+                  variant="default"
+                  data-testid="configure-model"
+                  disabled={quickAddModel.opening}
+                  onClick={quickAddModel.openSheet}
+                >
+                  <Icon name="plus" size={13} />
+                  {CONFIGURE_MODEL_LABEL}
+                </Button>
+              )}
+              <Button
+                ref={submitRef}
+                type="submit"
+                variant={hasModel ? 'default' : 'outline'}
+                disabled={runAction.pending || !hasModel}
+                aria-disabled={runAction.pending || !hasModel ? true : undefined}
+                title={hasModel ? undefined : 'Configure an AI model provider to start scanning.'}
+              >
                 {runAction.pending ? 'Starting…' : 'Start run'}
               </Button>
             </DialogFooter>
           </form>
         </DialogContent>
       </Dialog>
+
+      {quickAddModel.sheet}
 
       <PersonaFormModal
         open={addPersonaOpen}

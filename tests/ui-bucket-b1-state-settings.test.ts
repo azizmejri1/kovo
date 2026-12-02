@@ -56,6 +56,8 @@ import { listModelProfiles, saveModelProfile } from '../src/server/runtime/llm/m
 import { modelProfiles } from '../src/server/storage/schema.ts'
 import { Store } from '../src/server/store.ts'
 import { HARDENED_NODE_FLAGS } from './app.ts'
+import { removeModelProfileRow, restoreModelProfileRow, seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
+import type { ModelProfileRow } from './helpers/seed-model-profile.ts'
 
 // ===========================================================================
 // Part 1 — hermetic behavioural contracts
@@ -393,8 +395,14 @@ interface KovoServer {
   stop(): Promise<void>
 }
 
+let fixtureModelProfileId = ''
+let fixtureModelProfileRow: ModelProfileRow | undefined
+
 async function startKovoServer(): Promise<KovoServer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'kovo-ui-b1-'))
+  // Web-UI scans require an enabled model profile (MODEL_REQUIRED); seed an inert loopback one before
+  // spawn (the running server holds the data-dir lock). Removed again once the suite's run exists.
+  fixtureModelProfileId = await seedEnabledModelProfile(dataDir)
   const port = await findFreePort()
   const origin = `http://127.0.0.1:${port}`
   let output = ''
@@ -723,6 +731,8 @@ describe('B1 built app — StatePanel states, run quarantine banner, model pool 
     await dialog.getByRole('button', { name: 'Start run', exact: true }).click()
     await page.waitForURL(/\/runs\/[a-f0-9-]+/, { timeout: 20_000 })
     runPath = new URL(page.url()).pathname
+    // The Settings empty-state test needs an empty model pool.
+    fixtureModelProfileRow = removeModelProfileRow(kovo.dataDir, fixtureModelProfileId)
     await context.close()
   })
 
@@ -822,6 +832,10 @@ describe('B1 built app — StatePanel states, run quarantine banner, model pool 
 
   it('run page: malformed SSE frames are quarantined; the page stays interactive with a dismissible recovery banner', async t => {
     if (!requireEnv(t)) return
+    // A normal (model-configured) run page; the pool tests that follow expect only the seeded pool.
+    assert.ok(fixtureModelProfileRow, 'setup captured the fixture model profile')
+    restoreModelProfileRow(kovo!.dataDir, fixtureModelProfileRow)
+    t.after(() => { removeModelProfileRow(kovo!.dataDir, fixtureModelProfileId) })
     assert.ok(runPath, 'setup created a run')
     for (const viewport of VIEWPORTS) {
       for (const theme of THEMES) {

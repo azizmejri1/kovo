@@ -13,6 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import { HARDENED_NODE_FLAGS } from './app.ts'
+import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const CONSENT_PATH = join(REPO_ROOT, 'src', 'components', 'run', 'views', 'consent.tsx')
@@ -85,6 +86,8 @@ interface SpawnedKovoServer {
 
 async function startKovoServer(): Promise<SpawnedKovoServer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'kovo-zero-persona-warn-'))
+  // Web-UI scans require an enabled model profile (MODEL_REQUIRED); seed an inert loopback one.
+  await seedEnabledModelProfile(dataDir)
   const port = await findFreePort()
   const origin = `http://127.0.0.1:${port}`
   let output = ''

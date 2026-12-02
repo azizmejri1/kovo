@@ -24,6 +24,7 @@ import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
+import { seedEnabledModelProfile, setModelProfileEnabled } from './helpers/seed-model-profile.ts'
 
 const GITHUB_MOCK_ENV = 'KOVO_UI_POLISH_GITHUB_MOCK'
 const THIS_FILE = fileURLToPath(import.meta.url)
@@ -407,6 +408,7 @@ function defineSuite(): void {
     let main: KovoServer | undefined
     let empty: KovoServer | undefined
     let ids: SeedIds | undefined
+    let fixtureModelProfileId = ''
     const pageErrors: string[] = []
 
     before(async () => {
@@ -415,6 +417,9 @@ function defineSuite(): void {
       if (!existsSync(resolve('build/server/server.js'))) execFileSync('npm', ['run', 'build'], { stdio: 'pipe' })
       const mainDir = await mkdtemp(join(tmpdir(), 'kovo-ui-pr2-'))
       ids = await seedMainWorkspace(mainDir)
+      // Web-UI scans require an enabled model profile (MODEL_REQUIRED). Seed an inert loopback one
+      // disabled so the index keeps its no-model banner; the New run test enables it.
+      fixtureModelProfileId = await seedEnabledModelProfile(mainDir, { enabled: false })
       const patPath = join(mainDir, 'github-fixture.pat')
       writeFileSync(patPath, `github_pat_${'q'.repeat(60)}\n`, { mode: 0o600 })
       const emptyDir = await mkdtemp(join(tmpdir(), 'kovo-ui-pr2-empty-'))
@@ -730,6 +735,7 @@ function defineSuite(): void {
 
     it('New run modal: focus, pills, inline validation, footer error, top anchoring (A-056..A-059, A-061, A-063)', async t => {
       if (skipReason) return t.skip(skipReason)
+      setModelProfileEnabled(main!.dataDir, fixtureModelProfileId, true)
       await forEachCombo((vp, theme) => withPage(main!, vp, theme, async page => {
         const ctx = `${vp.label}/${theme}`
         await openProject(page, main!, ids!.workbench)

@@ -12,6 +12,20 @@ import type { ActionContext } from '../action-context.ts'
 export const SUBDOMAIN_DISCOVERY_TIMEOUT_MS = 30_000
 
 /**
+ * Web-UI scans always need an enabled model profile: `--no-llm` is an internal benchmark/CI path
+ * (CLI + harnesses call `Store` directly and never reach these RPC handlers).
+ */
+const MODEL_REQUIRED_ERROR = 'MODEL_REQUIRED: Configure an AI model provider in Settings before starting a scan.'
+
+/** Run commands that start or restart scanning work and therefore fail closed without a model. */
+const MODEL_GATED_ACTIONS: ReadonlySet<z.output<typeof runCommand>['action']> = new Set(['scope', 'resume'])
+
+/** Fail closed when no enabled model profile is configured (web RPC only). */
+function assertModelReadyForScan(db: Store): void {
+  if (!modelReady(db)) throw new Error(MODEL_REQUIRED_ERROR)
+}
+
+/**
  * Emit `discovery.subdomains_started` and execute subdomain discovery asynchronously in the
  * background so navigation returns immediately. Always guarantees a matching
  * `discovery.subdomains_discovered` event on completion, skip, or error.
@@ -144,7 +158,9 @@ export function createRunWithAsyncDiscovery(
 }
 
 async function createRun({ store, execution }: ActionContext, data: z.output<typeof newRun>) {
-  return createRunWithAsyncDiscovery(store(), data, {
+  const db = store()
+  assertModelReadyForScan(db)
+  return createRunWithAsyncDiscovery(db, data, {
     discover: runDiscoverySubdomainsForRun,
     supervise: (runId, task) => execution().runSupervisedBackgroundTask(runId, 'subdomain-discovery', task),
   }).created
@@ -157,6 +173,8 @@ function removeRun({ store, execution }: ActionContext, data: { runId: string; s
 
 async function commandRun({ store, execution }: ActionContext, data: z.output<typeof runCommand>) {
   const db = store()
+  // `pause` / `stop` / `approve_tier3` / … stay available so a run can always be wound down.
+  if (MODEL_GATED_ACTIONS.has(data.action)) assertModelReadyForScan(db)
   const shouldDiscoverSubdomains = data.action === 'discover' && data.consent && (() => {
     try {
       return db.run(data.runId).phase === 'consent'
@@ -164,7 +182,7 @@ async function commandRun({ store, execution }: ActionContext, data: z.output<ty
       return false
     }
   })()
-  const result = db.command(data, data.action !== 'message' || modelReady())
+  const result = db.command(data, data.action !== 'message' || modelReady(db))
   if (shouldDiscoverSubdomains) {
     void execution().runSupervisedBackgroundTask(
       data.runId,

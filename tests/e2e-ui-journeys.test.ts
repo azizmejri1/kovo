@@ -15,6 +15,7 @@ import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import { HARDENED_NODE_FLAGS } from './app.ts'
+import { removeModelProfileRow, seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
 
 const SYSTEM_CHROMIUM_CANDIDATES = [
   '/usr/bin/chromium',
@@ -327,8 +328,13 @@ interface SpawnedKovoServer {
   stop(): Promise<void>
 }
 
+let fixtureModelProfileId = ''
+
 async function startKovoServer(): Promise<SpawnedKovoServer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'kovo-e2e-ui-'))
+  // Web-UI scans require an enabled model profile (MODEL_REQUIRED); seed an inert loopback one before
+  // spawn (the running server holds the data-dir lock). Removed again once the suite's run exists.
+  fixtureModelProfileId = await seedEnabledModelProfile(dataDir)
   const port = await findFreePort()
   const origin = `http://127.0.0.1:${port}`
   let output = ''
@@ -849,6 +855,8 @@ describe('Pillar 1 — Real Headless Playwright Full-Stack E2E Golden Journeys',
     const match = /\/runs\/([a-f0-9-]+)/.exec(page.url())
     assert.ok(match?.[1], `Expected run URL, got ${page.url()}`)
     runId = match[1]
+    // Journey 5 starts from an empty model pool.
+    removeModelProfileRow(kovo.dataDir, fixtureModelProfileId)
 
     // Confirm run landed in review phase and Proposed scope sheet is visible.
     await page.getByText('Proposed scope').waitFor({ state: 'visible', timeout: 10_000 })

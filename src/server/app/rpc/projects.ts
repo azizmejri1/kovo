@@ -37,6 +37,7 @@ function projectData({ store, vcs }: ActionContext, data: { projectId: string })
   const githubPatStatus = vcs.authStatus(db.directory)
   return {
     ...db.projectDetail(data.projectId),
+    hasModel: modelReady(db),
     hasGithubPat: githubPatStatus.configured,
     githubPatStatus,
     localLabEnvEnabled: isLocalLabEnvEnabled(),
