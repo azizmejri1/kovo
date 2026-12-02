@@ -9,6 +9,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import type { Finding, HttpMethod } from '../../domain.ts'
+import { preserveAnonSentinelOnProbeSteps } from '../../replay-spec.ts'
 import type { PersonaAuthManager, PersonaSessionClone } from '../boundary/auth/persona-auth.ts'
 import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '../boundary/custody/principal.ts'
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
@@ -40,6 +41,7 @@ import {
 } from './live-seam-helpers.ts'
 import { createV9TurnDriver, type V9TurnTimeoutOverrides } from './live-turn-driver.ts'
 import { captureV9ExchangeCustody, createV9CorroboratedVerifier, type HostExchangeCustodyMeta } from './corroborated-verify.ts'
+import { stripNamedSecrets } from './corroborated-verify-helpers.ts'
 import { attachRawCapture } from './option7-coordinator.ts'
 import { buildDerivedCryptoVerifyScript, hasDuplicateJsonKey, matchHostExchangeIds } from './option7-helpers.ts'
 import type {
@@ -304,12 +306,6 @@ export function computeV9DeadlineMs(startedAt: number, maxDurationMs: number): n
   return startedAt + (effective >= 30_000 ? Math.max(10_000, effective - 15_000) : effective)
 }
 
-function stripNamedSecrets(text: string, secrets: readonly NamedSecret[]): string {
-  let out = text
-  for (const s of secrets) if (s.value.length >= 6 && out.includes(s.value)) out = out.split(s.value).join(s.placeholder)
-  return out
-}
-
 function checkRunLimit(host: V9LiveSeamHost, runId: string, metrics: V9LiveMetrics, deadlineMs: number): V9TerminationReason | null {
   if (host.signal.aborted) return (metrics.terminationReason = 'aborted')
   if (Date.now() >= deadlineMs) return (metrics.terminationReason = 'timed_out')
@@ -446,7 +442,7 @@ function toBrokerRequest(e: V9EgressCtx, req: EngineHttpRequest, onRaw: (raw: Ra
 }
 
 /** Persist one broker exchange; the engine-visible response carries ONLY broker-redacted body/headers. */
-function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: boolean, sentHeaders: Record<string, string>, res: BrokerExchangeResult, raw: RawResponseCapture | null): EngineHttpResponse {
+function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: boolean, sent: Pick<BrokerHttpRequest, 'headers' | 'pathAndQuery'>, res: BrokerExchangeResult, raw: RawResponseCapture | null): EngineHttpResponse {
   const { host, run, assignmentId, secrets } = e; e.metrics.probesSent += 1
   const saved = host.storage.recordExchange({
     runId: run.id, assignmentId, scopeRevision: run.scopeRevision, origin: res.origin, finalOrigin: res.finalOrigin, redirectOrigins: res.redirectOrigins, method: res.method, pathAndQuery: res.pathAndQuery,
@@ -458,7 +454,8 @@ function recordV9Exchange(e: V9EgressCtx, req: EngineHttpRequest, usePersona: bo
   const reqJson = hasDuplicateJsonKey(req.body) ? undefined : tryJson(req.body), respJson = tryJson(traceBody)
   const principalTier = e.principalTiers.get((req.principalId ?? 'anon').trim().toLowerCase()) ?? null
   const { recorded, meta } = captureV9ExchangeCustody({
-    exchangeId: saved.id, usePersona, principalId: req.principalId ?? null, principalTier, sentRequestHeaders: sentHeaders,
+    exchangeId: saved.id, usePersona, principalId: req.principalId ?? null, principalTier, sentRequestHeaders: sent.headers ?? {},
+    sentPathAndQuery: sent.pathAndQuery, secrets,
     requestBody: req.body, requestJson: reqJson, responseBody: traceBody, responseJson: respJson,
     responseHeaders: traceHeaders, timestampMs: Date.now(), brokerResult: res,
   })
@@ -477,7 +474,7 @@ const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async 
   let raw: RawResponseCapture | null = null
   const { brokerReq, usePersona } = toBrokerRequest(e, req, r => { raw = r }, e.breaker.requestTimeoutMs)
   const res = await viaHostBreaker(e, req.origin, () => e.host.broker.executeHttp(brokerReq, e.grant, e.host.signal))
-  return recordV9Exchange(e, req, usePersona, brokerReq.headers ?? {}, res, raw)
+  return recordV9Exchange(e, req, usePersona, brokerReq, res, raw)
 }
 
 /** Synchronized burst through broker `executeRaceBurst` (kill switch, scope, tier/approval, rps, audit) + up-front request-budget charge. */
@@ -488,7 +485,7 @@ const createV9BrokerRaceTransport = (e: V9EgressCtx): Option7RaceTransport => as
   const raws: Array<RawResponseCapture | null> = Array.from({ length: req.count }, () => null)
   const built = raws.map((_, i) => toBrokerRequest(e, req, r => { raws[i] = r }, req.timeoutMs ?? e.breaker.requestTimeoutMs))
   const { results } = await viaHostBreaker(e, req.origin, () => e.host.broker.executeRaceBurst(built.map(b => b.brokerReq), e.grant, e.host.signal))
-  return results.map((res, i) => recordV9Exchange(e, req, built[i]?.usePersona ?? false, built[i]?.brokerReq.headers ?? {}, res, raws[i] ?? null))
+  return results.map((res, i) => recordV9Exchange(e, req, built[i]?.usePersona ?? false, built[i]?.brokerReq ?? { headers: {}, pathAndQuery: res.pathAndQuery }, res, raws[i] ?? null))
 }
 
 function makeLocalVerifyBackend(base: WorkerBackend | undefined, allowLocalLab: boolean): WorkerBackend | null {
@@ -536,6 +533,8 @@ function vulnClassForInvariant(invariant: SecurityInvariant, draft: CompiledRepl
 function persistConfirmedKernelFinding(input: {
   storage: Store; run: Run; assignment: Assignment; draft: CompiledReplayDraft; vulnClass: string
   reason: string; script: string; receiptRow: ReplayProofReceiptRow; exchangeIds: string[]; secrets: readonly NamedSecret[]; coverage: V9CoverageLedger
+  /** D4: host-recorded request headers of the terminal probe hop (restores the exact anon sentinel on the persisted probe step). */
+  terminalSentHeaders?: Readonly<Record<string, string>>
 }): string {
   const { storage, run, assignment, draft, vulnClass, reason, script, receiptRow, exchangeIds, secrets } = input
   const origin = draft.terminal.origin
@@ -552,7 +551,11 @@ function persistConfirmedKernelFinding(input: {
     scriptSha256: createHash('sha256').update(script).digest('hex'), artifactId: artifact.id, receipt: receiptRow, createdAt: Date.now(),
   }
   const origins = [...new Set([origin, ...draft.hops.map(h => h.origin)])]
-  const specRow = storage.createReplaySpec(run, assignment, findingId, draft.replaySpec, origins, { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord })
+  const terminalStepId = draft.hops[draft.hops.length - 1]?.hopId
+  const replaySpec = terminalStepId && input.terminalSentHeaders
+    ? preserveAnonSentinelOnProbeSteps(draft.replaySpec, new Map([[terminalStepId, input.terminalSentHeaders]]))
+    : draft.replaySpec
+  const specRow = storage.createReplaySpec(run, assignment, findingId, replaySpec, origins, { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord })
   const finding: Finding = {
     id: findingId, origin, title: `${attribution.label} on ${draft.terminal.method} ${draft.terminal.path}`.slice(0, 200),
     status: 'confirmed', severity: draft.terminal.impactTier === 'privileged_state_mutation' ? 'high' : 'medium',
@@ -661,7 +664,8 @@ function createV9KernelVerifier(
           if (proof.verdict.confirmed && (comp || single)) {
             const receiptRow = comp ? serializeCompositeProofReceiptRow(comp, single) : toSingleReceiptRow(single!.receipt, single!.verification)
             const reason = comp?.verification.reason ?? single?.verification.reason ?? proof.verdict.detail ?? 'Kernel confirmed.'
-            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage })
+            const findingId = persistConfirmedKernelFinding({ storage: host.storage, run, assignment, draft, vulnClass: comp?.receipt.terminalVulnClass ?? vulnClass, reason, script, receiptRow, exchangeIds: matched.exchangeIds, secrets, coverage,
+              terminalSentHeaders: recordedExchanges.find(x => x.exchangeId === matched.terminalExchangeId)?.requestHeaders })
             metrics.confirmedPersisted += 1; scriptReason = reason
             return finish(true, reason, { findingId, kernelConfirmed: true, composite: Boolean(comp) })
           }
