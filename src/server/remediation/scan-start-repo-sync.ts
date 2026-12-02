@@ -16,7 +16,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { redact } from '../redact.ts'
-import { resolveBoundedBudgetCap } from '../run-safety-budgets.ts'
+import { resolveBoundedBudgetCap, resolveStartupConcurrency, runBoundedParallel, settledValuesOrThrow } from '../run-safety-budgets.ts'
 import { hasGithubPat } from '../github-auth.ts'
 import { listMountedRepos, projectReposDir } from './github-repo-sync.ts'
 import type { GithubSyncOptions } from './github-repo-sync.ts'
@@ -51,6 +51,8 @@ export interface ScanStartRepoSyncOptions {
   hasCredential?: () => boolean
   perRepoTimeoutMs?: number
   totalTimeoutMs?: number
+  /** Linked repos synced in parallel (default `DEFAULT_REPO_SYNC_CONCURRENCY`; env `KOVO_REPO_SYNC_CONCURRENCY`). */
+  concurrency?: number
 }
 
 export interface ScanStartRepoRecord {
@@ -254,10 +256,12 @@ async function syncLinkedReposUnguarded(
   const perRepoMs = resolveBoundedBudgetCap(options.perRepoTimeoutMs, 'KOVO_SCAN_REPO_SYNC_PER_REPO_TIMEOUT_MS', PER_REPO_TIMEOUT_DEFAULT, TIMEOUT_HARD_CEILING, env)
   const totalMs = resolveBoundedBudgetCap(options.totalTimeoutMs, 'KOVO_SCAN_REPO_SYNC_TOTAL_TIMEOUT_MS', TOTAL_TIMEOUT_DEFAULT, TIMEOUT_HARD_CEILING, env)
   const deadline = startedAt + totalMs
-  const repos: ScanStartRepoRecord[] = []
-  const warnings: ScanStartSyncWarning[] = []
+  const concurrency = resolveStartupConcurrency('repoSyncConcurrency', { explicit: options.concurrency, env })
 
-  for (const repo of linked) {
+  // Bounded parallel fan-out (SPEEDUP-DYAD d): each repo is independent (own clone dir + repo
+  // operation lock; the project disk-quota commit is serialized inside the GitHub sync), and
+  // records/warnings are re-assembled in linked order so pinned output stays deterministic.
+  const settled = await runBoundedParallel(linked, concurrency, async (repo): Promise<{ record: ScanStartRepoRecord; warning?: ScanStartSyncWarning }> => {
     options.signal?.throwIfAborted()
     const before = await readCachedHead(repo.dir)
     const remaining = deadline - Date.now()
@@ -266,14 +270,16 @@ async function syncLinkedReposUnguarded(
     try {
       if (remaining <= 0) throw new Error(`Scan-start repo sync total budget (${totalMs}ms) exhausted.`)
       const synced = await syncOneBounded(resync, run.projectId, repo, before.commitSha, budgetMs, options.signal, syncOptions)
-      repos.push({
-        fullName: synced.fullName,
-        commitSha: synced.commitSha,
-        branch: synced.defaultBranch,
-        warningsCount: synced.warnings.length,
-        source: 'synced',
-        specsUnchanged: synced.specsUnchanged,
-      })
+      return {
+        record: {
+          fullName: synced.fullName,
+          commitSha: synced.commitSha,
+          branch: synced.defaultBranch,
+          warningsCount: synced.warnings.length,
+          source: 'synced',
+          specsUnchanged: synced.specsUnchanged,
+        },
+      }
     } catch (error) {
       if (options.signal?.aborted) throw options.signal.reason ?? error
       const message = redact(error instanceof Error ? error.message : String(error)).slice(0, 240)
@@ -285,13 +291,17 @@ async function syncLinkedReposUnguarded(
         reason: message,
         fallbackCommitSha: fallback.commitSha,
       }
-      warnings.push(warning)
-      repos.push({ fullName: repo.fullName, ...fallback, warningsCount: 0, source: 'cached' })
       emit(store, run.id, 'repo.scan_sync_warning',
         `Could not refresh ${repo.fullName} (${warning.reasonCode}); scanning cached clone${fallback.commitSha ? ` at ${fallback.commitSha}` : ''}.`,
         { ...warning })
+      return { record: { fullName: repo.fullName, ...fallback, warningsCount: 0, source: 'cached' }, warning }
     }
-  }
+  }, { signal: options.signal })
+  options.signal?.throwIfAborted()
+  // Only an abort escapes a per-repo task (every other failure falls back to the cached clone).
+  const perRepo = settledValuesOrThrow(settled)
+  const repos: ScanStartRepoRecord[] = perRepo.map(entry => entry.record)
+  const warnings: ScanStartSyncWarning[] = perRepo.flatMap(entry => entry.warning ? [entry.warning] : [])
 
   const elapsedMs = Date.now() - startedAt
   const pinned = repos.map(r => [r.fullName, r.commitSha].filter(Boolean).join('@')).join(', ')

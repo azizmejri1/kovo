@@ -78,6 +78,7 @@ import { globalKillSwitch, KillSwitchTrippedError } from '../../kill-switch.ts'
 import type { GlobalKillSwitch } from '../../kill-switch.ts'
 import { isCredentialScopeHost, normalizeHostname, registrableDomain } from '../../public-suffix.ts'
 import { redact } from '../../redact.ts'
+import { resolveStartupConcurrency, runBoundedParallel, settledValuesOrThrow } from '../../run-safety-budgets.ts'
 import { brokerExchanges, projectAssets, runs } from '../../storage/schema.ts'
 import { normalizeScopeOrigin } from '../../core/scope/policy.ts'
 import type { ScopePolicy } from '../../core/scope/policy.ts'
@@ -4358,17 +4359,15 @@ export class PersonaAuthManager {
       personas: new Map(loginPersonas.map(p => [p.handle, { storage, projectId, personaId: p.id }])),
     })
 
-    const results: AuthenticateResult[] = []
-    const timers: NodeJS.Timeout[] = []
+    const results: AuthenticateResult[] = [], timers: NodeJS.Timeout[] = []
 
-    try {
-      for (const persona of loginPersonas) {
+    try { // Personas log in concurrently (bounded; SPEEDUP-DYAD d); the first failure in persona order still fails the run.
+      results.push(...settledValuesOrThrow(await runBoundedParallel(loginPersonas, resolveStartupConcurrency('authConcurrency'), async persona => {
         this.killSwitch.assertAllowed(tenantId)
         if (runController.signal.aborted) {
           throw (runController.signal.reason instanceof Error ? runController.signal.reason : new PersonaAuthError('AUTH_FAILED', 'Run authentication aborted.'))
         }
         const result = await this.authenticatePersona(storage, projectId, persona.id, runController.signal, runId)
-        results.push(result)
         const reauthRefresh = result.refresh
         const reloadSession = (): MintedPersonaSession | null => {
           try {
@@ -4450,7 +4449,8 @@ export class PersonaAuthManager {
           timer.unref?.()
           timers.push(timer)
         }
-      }
+        return result
+      })))
     } catch (err) {
       for (const t of timers) clearInterval(t)
       this.stopRunRefreshers(runId)
