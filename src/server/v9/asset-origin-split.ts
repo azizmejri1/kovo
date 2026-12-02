@@ -71,10 +71,20 @@ export function isHighSignalHypothesis(h: CodeAuditHypothesis): boolean {
   return h.leadSignal === 'confirmed_config_match' || h.leadSignal === 'high_sibling_diff'
 }
 
-const hypothesisHttpOrigin = (h: CodeAuditHypothesis): string | undefined => {
-  const o = typeof h.origin === 'string' ? h.origin.trim().toLowerCase() : ''
-  return isHttpOrigin(o) ? o : undefined
+/** C13-A: `high` sibling-guard lead on an auth boundary (missing gateway / missing auth hop, or header-presence-only guard). */
+export function isAuthBoundarySiblingLead(h: CodeAuditHypothesis): boolean {
+  if (h.leadSignal !== 'high_sibling_diff') return false
+  // White-box promoted leads carry the sibling-diff fields structurally (CodeGuidedHypothesis superset).
+  const { anomalyKind, authStrength } = h as { readonly anomalyKind?: unknown; readonly authStrength?: unknown }
+  return anomalyKind === 'missing_gateway_vs_siblings' || anomalyKind === 'missing_auth_vs_siblings' || authStrength === 'header_presence_only'
 }
+
+/** C13-A: canonical origin so `https://API.x/` (hypothesis) and `https://api.x` (route) are one split candidate. */
+const hypothesisHttpOrigin = (h: CodeAuditHypothesis): string | undefined => {
+  const o = typeof h.origin === 'string' ? h.origin.trim() : ''
+  return isHttpOrigin(o) ? canonicalOrigin(o) : undefined
+}
+const routeHttpOrigin = (r: GridRoute): string | undefined => (isHttpOrigin(r.origin) ? canonicalOrigin(r.origin) : undefined)
 
 /**
  * C10-A / C11-A: carve each high-signal origin (>= 1 `confirmed_config_match` SCA lead or `high` `sibling_diff` anomaly) out
@@ -95,28 +105,34 @@ export function splitHighSignalOrigins(
 ): Map<string, { readonly origin: string; readonly parent: string }> {
   const dedicated = new Map<string, { readonly origin: string; readonly parent: string }>()
   if (maxDedicated <= 0) return dedicated
-  const candidates: Array<{ category: string; origin: string; leads: number; nextActions: number; surface: number; maxPriority: number }> = []
+  const candidates: Array<{ category: string; origin: string; leads: number; authBoundary: number; nextActions: number; surface: number; maxPriority: number }> = []
   const splitCapByCategory = new Map<string, number>()
   for (const [category, hyps] of hypothesesByCategory) {
     const routes = routesByCategory.get(category) ?? []
-    const origins = new Set(routes.map(r => r.origin).filter(isHttpOrigin))
+    const origins = new Set(routes.map(routeHttpOrigin).filter((o): o is string => o !== undefined))
     for (const h of hyps) { const o = hypothesisHttpOrigin(h); if (o) origins.add(o) }
     if (origins.size < 2) continue
-    splitCapByCategory.set(category, origins.size > MAX_SHARED_BUCKET_ORIGINS ? maxDedicated : Math.min(MAX_SPLITS_PER_SMALL_CARD, origins.size - 1))
-    const byOrigin = new Map<string, { leads: number; maxPriority: number }>()
+    const byOrigin = new Map<string, { leads: number; authBoundary: number; maxPriority: number }>()
     for (const h of hyps) {
       const o = hypothesisHttpOrigin(h)
       if (!o || !isHighSignalHypothesis(h) || edgeProtected.has(o)) continue
-      const prev = byOrigin.get(o) ?? { leads: 0, maxPriority: 0 }
-      byOrigin.set(o, { leads: prev.leads + 1, maxPriority: Math.max(prev.maxPriority, h.priority ?? 0) })
+      const prev = byOrigin.get(o) ?? { leads: 0, authBoundary: 0, maxPriority: 0 }
+      byOrigin.set(o, { leads: prev.leads + 1, authBoundary: prev.authBoundary + (isAuthBoundarySiblingLead(h) ? 1 : 0), maxPriority: Math.max(prev.maxPriority, h.priority ?? 0) })
     }
+    // C13-A: the keep->=1-origin rule only protects category coverage of a PLAIN (lead-free) origin; when every origin of a
+    // small card is a split candidate, each may split (the emptied parent is dropped) — otherwise the weaker candidate is
+    // stranded in a parent that may hold none of its routes while a stronger origin collects a second card elsewhere.
+    const keep = [...origins].some(o => !byOrigin.has(o)) ? 1 : 0
+    splitCapByCategory.set(category, origins.size > MAX_SHARED_BUCKET_ORIGINS ? maxDedicated : Math.min(MAX_SPLITS_PER_SMALL_CARD, origins.size - keep))
     for (const [origin, stats] of byOrigin) {
-      const surface = routes.filter(r => r.origin === origin).length
-      candidates.push({ category, origin, leads: stats.leads, nextActions: nextActionsByOrigin.get(canonicalOrigin(origin)) ?? 0, surface, maxPriority: stats.maxPriority })
+      const surface = routes.filter(r => routeHttpOrigin(r) === origin).length
+      candidates.push({ category, origin, ...stats, nextActions: nextActionsByOrigin.get(origin) ?? 0, surface })
     }
   }
-  candidates.sort((a, b) => b.leads - a.leads || b.nextActions - a.nextActions || b.surface - a.surface || b.maxPriority - a.maxPriority
-    || (a.origin < b.origin ? -1 : a.origin > b.origin ? 1 : 0) || (a.category < b.category ? -1 : 1))
+  // Rank: lead count, then C13-A auth-boundary sibling-guard leads (missing gateway / header-presence), then Next-Action
+  // routes, then surface — a surface-heavy origin never outranks an equally-led auth-boundary origin.
+  candidates.sort((a, b) => b.leads - a.leads || b.authBoundary - a.authBoundary || b.nextActions - a.nextActions || b.surface - a.surface
+    || b.maxPriority - a.maxPriority || (a.origin < b.origin ? -1 : a.origin > b.origin ? 1 : 0) || (a.category < b.category ? -1 : 1))
   const splitsByCategory = new Map<string, number>()
   const splitOrigins = new Set<string>()
   const taken = new Set<(typeof candidates)[number]>()
@@ -133,8 +149,8 @@ export function splitHighSignalOrigins(
       let splitCategory = `${c.category}_origin_${originSlug(c.origin)}`
       for (let n = 2; routesByCategory.has(splitCategory); n += 1) splitCategory = `${c.category}_origin_${originSlug(c.origin)}_${n}`
       const routes = routesByCategory.get(c.category) ?? []
-      routesByCategory.set(c.category, routes.filter(r => r.origin !== c.origin))
-      routesByCategory.set(splitCategory, routes.filter(r => r.origin === c.origin))
+      routesByCategory.set(c.category, routes.filter(r => routeHttpOrigin(r) !== c.origin))
+      routesByCategory.set(splitCategory, routes.filter(r => routeHttpOrigin(r) === c.origin))
       const hyps = hypothesesByCategory.get(c.category) ?? []
       hypothesesByCategory.set(c.category, hyps.filter(h => hypothesisHttpOrigin(h) !== c.origin))
       hypothesesByCategory.set(splitCategory, hyps.filter(h => hypothesisHttpOrigin(h) === c.origin))
