@@ -268,9 +268,10 @@ scoped task to **OpenCode** in an isolated git worktree:
      ```
 
 ## User Decision Prompts (Short Tagged Replies)
-- Whenever asking the user a question or requesting approval, include a short uppercase **TAG** and compact reply options (`yes/no` or `a/b/c`) so they can reply unambiguously in 1–2 words (especially from mobile / Pino UI).
-- Example: `FN-CAP: a (300L) | b (400L) | c (warn-only)` or `CLAUDE-OPUS: yes | no`.
-- If asking multiple questions in one message, give each its own distinct tag.
+- Whenever asking the user a question or requesting approval, emit **one cohesive uppercase TAG line** with self-contained, mutually exclusive options (`yes | no` or `a | b | c | d`) so they can reply unambiguously in 1–2 words (especially from mobile / Pino UI).
+- **Never split tightly coupled knobs into two separate questions in one message** (especially when one option overrides or invalidates the other, such as prerelease vs `:latest` or ref vs version). Bake coupled parameters into a single cohesive tagged choice instead.
+- Preserve natural alphabetical order (`a | b | c | d`) with `(Recommended)` inline; never reorder options to put `(Recommended)` first.
+- Only use a second distinct tag in the same message when the two decisions are genuinely independent, and keep illustrative example tags inside fenced code blocks so chat UIs never parse examples as live action cards.
 
 ## Per-Turn Coordinator Checklist
 

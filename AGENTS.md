@@ -113,3 +113,9 @@ Before writing a fix for any bug, benchmark drop, or audit finding, classify the
    - controlled input stability across SSE/polling ticks (background updates must never clobber focused/in-progress user input).
 3. **`src/app.css` bare-element guard:** Never rely on bare `button` defaults in `src/app.css` (`height: 26px; white-space: nowrap; box-shadow`) for multi-line, card, or radio buttons — explicitly apply `h-auto whitespace-normal shadow-none` (or scope rules to classes).
 4. **No raw `null`/`undefined` interpolation:** Never concatenate nullable strings/values directly into user-visible copy (build arrays and `.filter(Boolean)`).
+
+
+## User decision prompts (cohesive action cards)
+
+- **One cohesive decision per message:** Never split tightly coupled choices across two separate tagged questions (especially when one answer overrides or contradicts another, such as prerelease vs. `:latest`). Combine coupled knobs into one self-contained tagged line (`TAG: a (...) | b (...) | c (...)`) with natural alphabetical ordering and `(Recommended)` inline.
+- **Independent questions only:** Only emit a second distinct tag when decisions are genuinely independent, and keep illustrative/proposed example tags inside fenced code blocks so chat UIs never parse examples as active action cards.

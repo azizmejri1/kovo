@@ -88,8 +88,8 @@ Constants used below:
      and `git merge-base --is-ancestor "$GREEN_SHA" origin/main` succeeds →
      default `TARGET_SHA="$GREEN_SHA"`, note how far behind it is
      (`git rev-list --count "${GREEN_SHA}..${TIP_SHA}"` commits ahead on the
-     tip), and offer the `RELEASE-REF` choice in step 5. Only wait for the tip's
-     CI when the user explicitly picks `b`; then watch it as a background check
+     tip), and bake the wait-for-tip option into the single `RELEASE:` choice in step 5. Only wait for the tip's
+     CI when the user explicitly picks that option; then watch it as a background check
      (never spin-loop) and re-run this step once it completes.
    - Tip run `completed` with `conclusion` `failure` / `timed_out` → `main` is
      red: report the run URL and stop. Releasing the older `GREEN_SHA` instead
@@ -123,20 +123,29 @@ Constants used below:
 4. Confirm the candidate tag does not already exist
    (`git ls-remote --exit-code --tags origin "refs/tags/<ver>"` must fail).
 
-5. Propose the next version with the repo's short tagged reply format and
-   **wait for explicit user confirmation before triggering anything**:
+5. Propose the next version with **one single cohesive tagged prompt** (never
+   split version, `:latest`, and target ref into separate questions that can
+   override or contradict each other) and **wait for explicit user confirmation
+   before triggering anything**:
 
-   ```text
-   RELEASE-VER: a (v0.0.5-rc.1 prerelease — recommended) | b (v0.0.5 patch) | c (v0.1.0 minor)
-   RELEASE-LATEST: yes | no
-   RELEASE-REF: a (<GREEN_SHA> already green — recommended) | b (<TIP_SHA> wait for CI)
-   ```
+   - **When `GREEN_SHA == TIP_SHA`:**
 
-   - **`a` (recommended default): `-rc.1` prerelease-first.** Cut the `-rc.1`
-     prerelease of the next patch (e.g. `v0.0.5-rc.1`, dispatched with
-     `publish_latest=false`), run the Stage 4 clean-room KVM live-LLM smoke
-     against `https://will.dyad.sh/`, and once it prints `SMOKE: PASS`
-     immediately offer the one-tag promotion prompt (Stage 5, step 3):
+     ```text
+     RELEASE: a (v0.0.5-rc.1 prerelease, promote to :latest after KVM smoke (Recommended)) | b (v0.0.5 patch + move :latest) | c (v0.0.5 patch, keep :latest) | d (v0.1.0 minor + move :latest)
+     ```
+
+   - **When `GREEN_SHA != TIP_SHA`** (include short SHAs and how many commits
+     ahead the tip is):
+
+     ```text
+     RELEASE: a (v0.0.5-rc.1 on already-green <GREEN_SHA> (Recommended)) | b (v0.0.5 patch + move :latest on <GREEN_SHA>) | c (wait for tip <TIP_SHA> CI, then cut v0.0.5-rc.1)
+     ```
+
+   - **`a` (recommended default): `-rc.N` prerelease-first.** Cut the `-rc.1`
+     prerelease of the next patch (or `-rc.(N+1)` if an `-rc.N` already exists,
+     dispatched with `publish_latest=false`), run the Stage 4 clean-room KVM
+     live-LLM smoke against `https://will.dyad.sh/`, and once it prints
+     `SMOKE: PASS` immediately offer the one-tag promotion prompt (Stage 5, step 3):
 
      ```text
      RELEASE-PROMOTE: yes (cut final v0.0.5 on same verified SHA with publish_latest=true) | no
@@ -144,17 +153,14 @@ Constants used below:
 
      Users and `:latest` only ever see a final tag whose exact SHA already
      passed `candidate-smoke` and the clean-room VM smoke as an `-rc`.
-   - `b` direct patch release and `c` direct minor release skip the `-rc.1`
-     step; use them only when the user explicitly selects them.
-   - If an `-rc.N` for the next version already exists, propose `-rc.(N+1)`.
-   - `RELEASE-LATEST` maps to `publish_latest`; prereleases (including the
-     default `a`) always force `no`, so omit the line or show `no` for `a`.
-   - Include the `RELEASE-REF` line **only when `GREEN_SHA != TIP_SHA`** (short
-     SHAs, plus how many commits ahead the tip is); omit it when they match.
-     `a` keeps `TARGET_SHA=GREEN_SHA`; `b` waits for the tip's CI (step 2).
-   - Include `PREV_TAG`, `TARGET_SHA` (short), the commit count, and the passing
-     `Verify Kovo` run URL in the same message.
-   - Do not proceed on silence or an ambiguous reply. Re-ask with the same tags.
+   - Direct patch/minor options bake `publish_latest` directly into each choice
+     (`+ move :latest` -> `publish_latest=true`; `keep :latest` ->
+     `publish_latest=false`); never emit a separate `RELEASE-LATEST` or
+     `RELEASE-REF` tag line.
+   - Preserve natural alphabetical order (`a | b | c | d`) with `(Recommended)`
+     inline; include `PREV_TAG`, `TARGET_SHA` (short), the commit count, and the
+     passing `Verify Kovo` run URL in the same message.
+   - Do not proceed on silence or an ambiguous reply. Re-ask with the same tag.
 
 ### Release-ref policy: pinned green SHA + lazy hotfix branches
 
