@@ -117,6 +117,31 @@ export class BrowserSessionRefreshBlockedError extends Error {
   }
 }
 
+/**
+ * Typed lifecycle cancellation for unattended browser session refreshes.
+ *
+ * Thrown whenever the caller's `AbortSignal` fires before or during a refresh (run finished,
+ * refreshers stopped, worker cancelled). Callers MUST treat it as a benign cancellation — never as
+ * an authentication failure — so raw Playwright teardown noise (proxy connection failures, closed
+ * page/context errors) never surfaces as a user-facing auth warning.
+ */
+export class BrowserRefreshAbortedError extends Error {
+  readonly code = 'REFRESH_ABORTED' as const
+
+  constructor(message = 'Browser session refresh aborted.', options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'BrowserRefreshAbortedError'
+  }
+}
+
+/** True for `BrowserRefreshAbortedError` (also across module/realm copies via name + code). */
+export function isBrowserRefreshAbortedError(err: unknown): err is BrowserRefreshAbortedError {
+  if (err instanceof BrowserRefreshAbortedError) return true
+  if (!err || typeof err !== 'object') return false
+  const candidate = err as { name?: unknown; code?: unknown }
+  return candidate.name === 'BrowserRefreshAbortedError' && candidate.code === 'REFRESH_ABORTED'
+}
+
 export interface ScreencastFrame {
   /** Base64-encoded JPEG image frame. */
   data: string
@@ -2283,8 +2308,9 @@ export function getBrowserCaptureManager(): BrowserCaptureManager {
 export async function refreshBrowserSession(
   options: RefreshBrowserSessionOptions,
 ): Promise<RefreshedBrowserSession> {
-  if (options.signal?.aborted) {
-    throw new Error('Browser session refresh aborted.')
+  const signal = options.signal
+  if (signal?.aborted) {
+    throw new BrowserRefreshAbortedError('Browser session refresh aborted before start.', { cause: signal.reason })
   }
   const allowLocalLab = Boolean(options.allowLocalLab)
   const targetUrl = normalizeTargetOrigin(options.targetOrigin, allowLocalLab)
@@ -2344,13 +2370,40 @@ export async function refreshBrowserSession(
   let page: PlaywrightPageLike | undefined
 
   const launch = options.launchBrowser ?? launchDefaultBrowserSessionChromium
-  const onAbort = () => {
-    void page?.close().catch(() => undefined)
-    void context?.close().catch(() => undefined)
-    void browser?.close().catch(() => undefined)
-    void proxy?.close().catch(() => undefined)
+
+  // Ordered, serialized teardown: page -> context -> browser -> proxy. Each handle is closed at most
+  // once and every close is awaited before the next starts, so the loopback refresh proxy is NEVER
+  // torn down while Chromium still has an in-flight navigation through it. Passes chain onto one
+  // queue and only close handles acquired since the previous pass. The abort pass closes only the
+  // Chromium handles (that is what unblocks an in-flight `goto`); the proxy is closed exclusively by
+  // the final pass in `finally`, after the refresh flow has settled and no further handle (e.g. a
+  // browser whose launch resolves after the abort) can still be acquired.
+  const closedHandles = new WeakSet<object>()
+  let teardownQueue: Promise<void> = Promise.resolve()
+  const closeOnce = async (handle: { close(): Promise<void> } | undefined): Promise<void> => {
+    if (!handle || closedHandles.has(handle)) return
+    closedHandles.add(handle)
+    // Already-closed / disconnected handles reject on close(); teardown is best-effort per handle.
+    await handle.close().catch(() => undefined)
   }
-  options.signal?.addEventListener('abort', onAbort, { once: true })
+  const closeInOrder = (options: { includeProxy: boolean }): Promise<void> => {
+    teardownQueue = teardownQueue.then(async () => {
+      await closeOnce(page)
+      await closeOnce(context)
+      await closeOnce(browser)
+      if (options.includeProxy) await closeOnce(proxy)
+    })
+    return teardownQueue
+  }
+  const throwIfAborted = (stage: string): void => {
+    if (signal?.aborted) {
+      throw new BrowserRefreshAbortedError(`Browser session refresh aborted ${stage}.`, { cause: signal.reason })
+    }
+  }
+  const onAbort = () => {
+    void closeInOrder({ includeProxy: false })
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
 
   try {
     proxy = await createBrowserSessionProxy({
@@ -2360,7 +2413,9 @@ export async function refreshBrowserSession(
       resolveHost: options.resolveHost,
       timeoutMs,
     })
+    throwIfAborted('during proxy setup')
     browser = await launch(buildBrowserSessionChromiumLaunchOptions())
+    throwIfAborted('during browser launch')
     context = await newHardenedBrowserContext(browser, {
       storageState: filteredInputStorageState,
       ignoreHTTPSErrors: false,
@@ -2369,21 +2424,24 @@ export async function refreshBrowserSession(
       serviceWorkers: 'block',
       proxy: proxy.proxyConfig,
     })
+    throwIfAborted('during context setup')
     await installBrowserSessionContextGuards(context, egressPolicy)
     page = await context.newPage()
+    throwIfAborted('during page setup')
     page.on?.('request', onRequest)
 
     await page.goto(visitUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs })
-    if (options.signal?.aborted) throw new Error('Browser session refresh aborted.')
+    throwIfAborted('during navigation')
 
     // Wait briefly for networkidle + client-side JS SDK background token refresh (e.g. Clerk/Auth0/Supabase/NextAuth).
     if (typeof page.waitForLoadState === 'function') {
       await page.waitForLoadState('networkidle', { timeout: Math.min(settleMs, 4_000) }).catch(() => undefined)
     }
     await page.waitForTimeout(Math.min(settleMs, 1_500))
-    if (options.signal?.aborted) throw new Error('Browser session refresh aborted.')
+    throwIfAborted('while settling')
 
     const rawFreshState = await context.storageState()
+    throwIfAborted('while reading storage state')
     const normalizedFreshState = normalizePlaywrightStorageState(rawFreshState)
     const { storageState: freshStorageState } = filterStorageStateForRefresh(normalizedFreshState, {
       allowedOrigins: egressPolicy.allowedOrigins,
@@ -2429,11 +2487,16 @@ export async function refreshBrowserSession(
       observedHeaders: mergedHeaders,
       ...(session.expiresAt ? { expiresAt: session.expiresAt } : {}),
     }
+  } catch (err) {
+    // An abort racing teardown surfaces as raw Playwright noise (proxy connection failure, closed
+    // page/context/browser). Normalize every failure observed after abort into the typed
+    // lifecycle cancellation so callers never mistake it for an authentication failure.
+    if (signal?.aborted && !isBrowserRefreshAbortedError(err)) {
+      throw new BrowserRefreshAbortedError('Browser session refresh aborted.', { cause: err })
+    }
+    throw err
   } finally {
-    options.signal?.removeEventListener('abort', onAbort)
-    await page?.close().catch(() => undefined)
-    await context?.close().catch(() => undefined)
-    await browser?.close().catch(() => undefined)
-    await proxy?.close().catch(() => undefined)
+    signal?.removeEventListener('abort', onAbort)
+    await closeInOrder({ includeProxy: true })
   }
 }

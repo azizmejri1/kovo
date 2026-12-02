@@ -3,7 +3,9 @@ import { isLocalLabEnvEnabled } from '../../../domain.ts'
 import type { PersonaLoginAdapter, PersonaLoginConfig } from '../../../domain.ts'
 import { createHmac } from 'node:crypto'
 import {
+  BrowserRefreshAbortedError,
   BrowserSessionRefreshBlockedError,
+  isBrowserRefreshAbortedError,
   isVerifyPathModifiedByRun,
   refreshBrowserSession,
 } from './browser-session-auth.ts'
@@ -101,6 +103,21 @@ export class PersonaAuthError extends Error {
     this.name = 'PersonaAuthError'
     this.code = code
   }
+}
+
+/**
+ * Single classifier for benign refresh lifecycle cancellations (run finished, refreshers stopped,
+ * caller cancelled). A cancellation is NEVER an authentication failure: it must not trip the
+ * refresh circuit breaker and must not surface a `persona.refresh_failed` warning. Kill-switch
+ * trips are excluded — they keep their dedicated fail-closed handling.
+ */
+export function isPersonaRefreshCancellation(
+  err: unknown,
+  ...signals: ReadonlyArray<AbortSignal | undefined>
+): boolean {
+  if (err instanceof KillSwitchTrippedError) return false
+  if (isBrowserRefreshAbortedError(err)) return true
+  return signals.some(signal => signal?.aborted === true)
 }
 
 export interface AuthenticateResult {
@@ -1817,6 +1834,9 @@ export class PersonaSessionPool {
         if (err instanceof KillSwitchTrippedError) {
           throw err
         }
+        // Lifecycle cancellation (caller/run aborted mid-refresh) is not an upstream auth failure:
+        // no backoff/circuit penalty and no refresh-failure warning.
+        if (isPersonaRefreshCancellation(err, signal)) return 'failed'
         PersonaSessionPool.recordRefreshFailure(entry)
         try { entry.onRefreshError?.(err) } catch { /* ignore listener errors */ }
         return 'failed'
@@ -2622,7 +2642,7 @@ export class PersonaAuthManager {
     const runRefreshOnce = (innerSignal?: AbortSignal) => {
       this.killSwitch.assertAllowed(effectiveTenantId)
       if (innerSignal?.aborted) {
-        return Promise.reject(innerSignal.reason instanceof Error ? innerSignal.reason : new PersonaAuthError('AUTH_FAILED', 'Browser session refresh aborted.'))
+        return Promise.reject(innerSignal.reason instanceof Error ? innerSignal.reason : new BrowserRefreshAbortedError('Browser session refresh aborted.', { cause: innerSignal.reason }))
       }
       if (refreshInFlight) return refreshInFlight
       const task = (async () => {
@@ -2660,6 +2680,8 @@ export class PersonaAuthManager {
           if (err instanceof KillSwitchTrippedError) throw err
           if (err instanceof BrowserSessionRefreshBlockedError) throw err
           if (this.killSwitch.isActive(effectiveTenantId)) this.killSwitch.assertAllowed(effectiveTenantId)
+          // Typed lifecycle cancellation passes through unwrapped — never re-labelled AUTH_FAILED.
+          if (isBrowserRefreshAbortedError(err)) throw err
           if (err instanceof PersonaAuthError) throw err
           throw new PersonaAuthError(
             'AUTH_FAILED',
@@ -4389,6 +4411,8 @@ export class PersonaAuthManager {
         }
         const onRefreshError = (err: unknown) => {
           if (err instanceof KillSwitchTrippedError) return
+          // Run finished / refreshers stopped mid-refresh: benign cancellation, not an auth issue.
+          if (isPersonaRefreshCancellation(err, runController.signal)) return
           const safeMsg = sanitizeErrorText(err instanceof Error ? err.message : String(err), [persona.secret])
           try {
             storage.event(
