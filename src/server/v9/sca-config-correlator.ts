@@ -18,6 +18,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, extname, join, relative, sep } from 'node:path'
 import { scanAppDependencies } from './sca-lockfile-scanner.ts'
 import { applyBasePath, normalizeBasePath } from './probing-helpers.ts'
+import { stripNextAppRouterUrlLessSegments } from '../core/url/next-app-route.ts'
 import type {
   PinnedDependency, ScaEcosystem, ScaScanOptions, ScaScanResult, ScaSeverity, ScaSurfaceKind, ScaVulnClass, ScaVulnerabilityRecord,
 } from './sca-lockfile-scanner.ts'
@@ -286,7 +287,7 @@ function listInspectableFiles(appAbs: string): { files: string[]; truncated: boo
 }
 
 function routeFromSegments(segments: readonly string[]): string {
-  const kept = segments.filter(s => s && !(s.startsWith('(') && s.endsWith(')')) && !s.startsWith('@'))
+  const kept = stripNextAppRouterUrlLessSegments(segments.filter(s => s.length > 0))
   return `/${kept.join('/')}`
 }
 

@@ -90,6 +90,8 @@ export interface V9Option7ExecutionSeam {
   readonly maxTurnsPerBranch?: Option7EngineDeps['maxTurnsPerBranch']
   readonly principals?: Option7EngineDeps['principals']
   readonly principalScopePolicy?: Option7EngineDeps['principalScopePolicy']
+  /** C11-A: Phase-0 `edge_protected` origins (planner quarantine) forwarded to triage + Wave-2 ranking. */
+  readonly edgeProtectedOrigins?: Option7EngineDeps['edgeProtectedOrigins']
   /** Run wall-clock window (absolute `deadlineMs`, else `maxDurationMs`, else `KOVO_MAX_DURATION_MS`) arming the Wave-2 continuation pass. */
   readonly deadlineMs?: number
   readonly maxDurationMs?: number
@@ -432,6 +434,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
         principals,
         ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
+        ...(seam.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: seam.edgeProtectedOrigins } : {}),
         ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
         ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
         ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),

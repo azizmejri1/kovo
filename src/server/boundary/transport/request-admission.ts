@@ -561,7 +561,7 @@ export function validateCallerHeaders(
         return {
           ok: false,
           reasonCode: 'forbidden_header',
-          reason: canonicalName === 'authorization' ? `Header "${k}" cannot be set directly; reference an approved persona handle instead, or for an in-run minted/leaked token use kovo_verify with ctx.seal_capability(...) + { capability: { handle, target: "bearer" } } (omit as/persona).` : `Header "${k}" cannot be set directly; reference an approved persona handle instead.`,
+          reason: canonicalName === 'authorization' ? `Header "${k}" cannot be set directly; reference an approved persona handle instead, or for an in-run minted/leaked token use kovo_verify with ctx.seal_capability(...) + { capability: { handle, target: "bearer" } } (omit as/persona).${allowSelfMinted && allowSynthProbe ? ` For an anon header-presence-only guard differential, the ONLY allowed synthetic value is exactly "Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL}".` : ''}` : `Header "${k}" cannot be set directly; reference an approved persona handle instead.`,
         }
       }
     }

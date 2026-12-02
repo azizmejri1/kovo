@@ -10,6 +10,8 @@ import { FORBIDDEN_CALLER_HEADERS, SYNTHETIC_INVALID_BEARER_SENTINEL } from '../
 
 export { SYNTHETIC_INVALID_BEARER_SENTINEL }
 const SYNTHETIC_INVALID_PROBE_AUTH_RE = /^Bearer\s+kovo-invalid-probe\s*$/i
+/** C11-A: actionable anon-only recovery for a denied caller `Authorization` (the broker whitelist itself is unchanged). */
+export const SYNTHETIC_SENTINEL_HINT = `Exception (principalId="anon" only): for a header-presence-only auth-guard differential send exactly "Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL}" (the single allowed low-entropy synthetic sentinel); any other Authorization value is denied.`
 
 /** True ONLY for the exact fixed low-entropy synthetic sentinel `Bearer kovo-invalid-probe` (never real/high-entropy tokens). */
 export function isSyntheticInvalidProbeAuthorization(value: string): boolean {
@@ -133,7 +135,8 @@ export function renderPolicyRecovery(input: V9PolicyRecoveryInput): { errorCode:
         hint: `NEVER pass Cookie in headers and do not pass a cookie-transport capabilityId. Authenticate via principalId (a persona valid for ${input.origin}) or principalId="anon".` }
     case 'header_auth_direct':
       return { errorCode, message: `Header "${input.header ?? 'Authorization'}" cannot be set by the caller: the broker owns persona credentials.`,
-        hint: 'NEVER pass Authorization/Proxy-Authorization in headers. Authenticate via principalId (persona session injected by the broker); replay only in-run minted bearer tokens via capabilityId="capN".' }
+        hint: `NEVER pass Authorization/Proxy-Authorization in headers. Authenticate via principalId (persona session injected by the broker); replay only in-run minted bearer tokens via capabilityId="capN".${
+          input.principalId === undefined || isAnonId(input.principalId) ? ` ${SYNTHETIC_SENTINEL_HINT}` : ''}` }
     case 'forbidden_header':
       return { errorCode, message: `Header "${input.header ?? 'unknown'}" is broker-owned and cannot be set by the caller.`,
         hint: `Remove "${input.header ?? 'that header'}" from headers and retry; the broker sets transport headers itself.` }

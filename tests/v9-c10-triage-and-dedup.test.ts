@@ -158,11 +158,12 @@ test('C10-A Fix 2: a high-signal origin in a > 6-origin identity bucket gets its
 })
 
 test('C10-A Fix 2: no split for small buckets, plain LLM leads, or beyond the dedicated budget', () => {
-  const small = sharedOrigins.slice(0, MAX_SHARED_BUCKET_ORIGINS)
-  const smallAssets = triageCrownJewelAssets({
-    routes: small.flatMap(o => [route(o, 'GET', '/api/users')]), principals: [], codeAuditHypotheses: [scaLead('s', small[0]!)],
+  // C11-A: smaller multi-origin cards may now split (bounded per card); a single-origin card never splits.
+  const single = triageCrownJewelAssets({
+    routes: [route(sharedOrigins[0]!, 'GET', '/api/users')], principals: [], codeAuditHypotheses: [scaLead('s', sharedOrigins[0]!)],
   })
-  assert.ok(!smallAssets.some(a => a.category.includes('_origin_')), '<= 6 origins stay in one bucket')
+  assert.ok(!single.some(a => a.category.includes('_origin_')), 'a single-origin card stays one card')
+  assert.ok(MAX_SHARED_BUCKET_ORIGINS >= 2)
 
   const plain = triageCrownJewelAssets({
     routes: identityRoutes, principals: [], codeAuditHypotheses: [{ ...scaLead('p', hotOrigin), leadSignal: undefined }],

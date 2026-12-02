@@ -11,6 +11,7 @@ import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile 
 import { providerOptionsFor } from '../../provider-runtime-policy.ts'
 import { providerPool, type TelemetryCallback, type UsageCallback } from '../../runtime/llm/provider.ts'
 import { type NamedSecret, redact } from '../../redact.ts'
+import { isNextAppRouterUrlLessSegment } from '../../core/url/next-app-route.ts'
 import {
   diffMiddlewarePolicies,
   resolveRouteForLocation,
@@ -1562,8 +1563,8 @@ export function routeTemplateParamNames(routePath: string): string[] {
 export function normalizeReconRoute(routePath: string): string {
   let path = routePath.trim()
   path = path.replace(/^[a-z]+:\/\/[^/]+/i, '')
-  path = path.replace(/^(?:\.?\/)?(?:src\/)?app\//, '/')
-  path = path.split('/').filter(seg => !/^\(.*\)$/.test(seg)).join('/')
+  const appRel = path.replace(/^(?:\.?\/)?(?:src\/)?app\//, '/'), isAppRouterPath = appRel !== path
+  path = appRel.split('/').filter(seg => !/^\(.*\)$/.test(seg) && !(isAppRouterPath && isNextAppRouterUrlLessSegment(seg))).join('/')
   path = path.replace(/\[\[?(?:\.\.\.)?([^\]]+)\]\]?/g, ':$1')
   path = path.replace(/[{<]([A-Za-z_][A-Za-z0-9_]*)[}>]/g, ':$1')
   path = path.replace(/\/+/g, '/')

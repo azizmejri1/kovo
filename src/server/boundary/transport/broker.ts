@@ -29,6 +29,7 @@ import {
   resolveExternalIpConcurrencyCap, resolveExternalIpRpsCap, resolveTargetLoadPolicy, TARGET_LOAD_POLICY_DEFAULTS,
   type AggregateBucketKind, type EffectiveTargetLoadPolicy, type TargetClass, type TargetLoadStatusClass,
 } from '../../target-load-policy.ts'
+import { isErrorInducingProbe, isServerActionApplicationError, isServerActionPost, resolveProbeInduced5xxThreshold } from './breaker-status-exemptions.ts'
 import type { ScopeHook, ScopePolicy } from '../../core/scope/policy.ts'
 import {
   defaultRequestAdmissionEngine,
@@ -1092,24 +1093,6 @@ export class RedactionCapacityError extends Error {
     this.cap = cap
     this.activeCount = activeCount
   }
-}
-
-/**
- * Probe classes whose payloads legitimately provoke parser/DB/template errors. Only plain
- * 500/501 responses from these are bounded target evidence; origin-down gateway/edge 5xx
- * statuses (`ORIGIN_DOWN_HTTP_STATUSES`) and transport failures are NEVER exempt.
- */
-const errorInducingProbePattern = /(?:sqli|ssti|xxe|xpath|ldap|nosql|injection|traversal|deserial|template|expression|parser)/i
-
-function isErrorInducingProbe(probeClass: string | undefined): boolean {
-  return Boolean(probeClass && errorInducingProbePattern.test(probeClass))
-}
-
-function resolveProbeInduced5xxThreshold(threshold5xx: number): number {
-  return Math.max(
-    TARGET_LOAD_POLICY_DEFAULTS.minProbeInduced5xxThreshold,
-    threshold5xx * TARGET_LOAD_POLICY_DEFAULTS.probeInduced5xxThresholdMultiplier,
-  )
 }
 
 export function isPublicAddress({ address }: PublicAddress): boolean {
@@ -3638,6 +3621,8 @@ export class RequestBroker implements BrokerPort {
       configuredRps?: number
       /** Present on active probe traffic; error-inducing classes are excluded from breaker trips. */
       probeClass?: string
+      /** C11-A: request was a `POST` + `Next-Action` Server Action call (its HTTP 500s never count toward a breaker). */
+      serverActionPost?: boolean
       runId?: string | null
       targetClass?: TargetClass
       storage?: SecondOrderStore
@@ -3737,6 +3722,7 @@ export class RequestBroker implements BrokerPort {
       return
     }
 
+    if (isServerActionApplicationError(status, meta?.serverActionPost)) return
     // Only plain 500/501 responses from error-inducing probes are treated as bounded target
     // evidence — NEVER origin-down statuses (502–504, 520–526) or transport failures. Enforce a
     // bounded per-window cap so sustained 500/501 storms still open the route breaker.
@@ -5150,6 +5136,7 @@ export class RequestBroker implements BrokerPort {
           headers: response.headers,
           configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
           probeClass: req.probeClass,
+          serverActionPost: isServerActionPost(ctx.hop.method, cleanHeaders),
           runId: telemetryRunId,
           targetClass: hopTargetClass,
           storage: grant.storage,
@@ -5635,6 +5622,7 @@ export class RequestBroker implements BrokerPort {
           headers: response.headers,
           configuredRps: resolveGrantMaxRps(grant, maxRps || defaultRps),
           probeClass: req.probeClass,
+          serverActionPost: isServerActionPost(ctx.hop.method, cleanHeaders),
           runId: telemetryRunId,
           targetClass: hopTargetClass,
           storage: grant.storage,

@@ -12,6 +12,7 @@
  * with `extraction: 'regex'` and recorded in `warnings`.
  */
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
+import { stripNextAppRouterUrlLessPath } from '../../core/url/next-app-route.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
 
 export type ProgramFramework =
@@ -1533,7 +1534,7 @@ function extractNext(file: string, content: string, _out: Extraction, ctx: FileE
   const pagesRoute = /(?:^|\/)(?:src\/)?pages\/(api\/.+)\.(?:[jt]sx?)$/.exec(normalized)
   if (!appRoute && !pagesRoute) return false
 
-  const routePath = `/${(appRoute?.[1] ?? pagesRoute?.[1] ?? '').replace(/\[\[?\.\.\.([^\]]+)\]\]?/g, ':$1').replace(/\[([^\]]+)\]/g, ':$1')}`
+  const routePath = `/${(appRoute ? stripNextAppRouterUrlLessPath(appRoute[1]) : pagesRoute?.[1] ?? '').replace(/\[\[?\.\.\.([^\]]+)\]\]?/g, ':$1').replace(/\[([^\]]+)\]/g, ':$1')}`
   const methods = new Map<string, number>()
   if (appRoute) {
     for (const match of content.matchAll(/(?<![\w$])export[ \t]{1,16}(?:async[ \t]{1,16})?(?:function|const)[ \t]{1,16}(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\b/g)) {

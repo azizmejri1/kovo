@@ -17,7 +17,7 @@ import {
   correlateRepoOrigins, detectRepoLayout, entryFileFloorBonus, interleaveFairShare, matchAppToOrigins, multiRepoPackBudget, repoForRelPath, sharedNameTokens,
   type RepoLayout, type RepoOriginBinding,
 } from './multirepo-layout.ts'
-import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
+import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, salvageHypothesisItems, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { collectJailedSourceFiles, type CandidateFile } from './whitebox-source-walk.ts'
 import {
   hasWorkspaceMonorepoApps, normalizeAssetKey, parseCodeGuidedFields, parseRouteToken, parseSourceFileRef, runShardedAppAudit,
@@ -701,7 +701,7 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     ? `${failed.length}/${chunks.length} chunk(s) failed: ${failed.map(c => `chunk ${c.chunkIndex} (${c.status}${c.error ? `: ${c.error}` : ''})`).join('; ')}`.slice(0, 400)
     : undefined
   const hypothesisCap = resolveWhiteBoxHypothesisCap({ repoCount: multiRepo ? layout.repos.length : 1, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses })
-  const { hypotheses, candidateCount, perRepo } = normalizeAndMergeHypotheses(outcomes.flatMap(o => o.rawItems), input.allowedOrigins, serviceOriginMap, layout, hypothesisCap)
+  const { hypotheses, candidateCount, perRepo } = normalizeAndMergeHypotheses(salvageHypothesisItems(outcomes.flatMap(o => o.rawItems)).items, input.allowedOrigins, serviceOriginMap, layout, hypothesisCap)
   return finish({
     hypotheses, filesPacked, sourceChars, hypothesesCount: hypotheses.length, hypothesisCap, candidateHypotheses: candidateCount,
     ...(multiRepo ? { hypothesesPerRepo: perRepo, reposWithHypotheses: Object.keys(perRepo).length } : {}),

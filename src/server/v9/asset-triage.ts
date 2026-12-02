@@ -13,7 +13,7 @@
 import type { AuthGuardAsymmetryFinding, AuthXRayReport } from './auth-xray.ts'
 import type { BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute } from './capability-matrix-prober.ts'
-import { DEDICATED_ORIGIN_BUDGET_SHARE, isHttpOrigin, originSlug, splitHighSignalOrigins } from './asset-origin-split.ts'
+import { DEDICATED_ORIGIN_BUDGET_SHARE, isHttpOrigin, normalizeEdgeProtectedOrigins, originSlug, splitHighSignalOrigins } from './asset-origin-split.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
@@ -82,6 +82,8 @@ export interface AssetTriageInput {
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
   readonly principals: readonly GridPrincipal[]
   readonly maxAssets?: number
+  /** C11-A: Phase-0 `edge_protected` origins (HTTP 401 deployment-protection walls) — never split into dedicated cards. */
+  readonly edgeProtectedOrigins?: readonly string[]
 }
 
 /** Generic semantic token sets (lowercase stems; no benchmark literals anywhere). */
@@ -665,7 +667,7 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const maxAssets = typeof input.maxAssets === 'number' && Number.isFinite(input.maxAssets)
     ? Math.max(1, Math.floor(input.maxAssets))
     : DEFAULT_MAX_ASSETS
-  const dedicatedOrigins = splitHighSignalOrigins(routesByCategory, hypothesesByCategory, Math.floor(maxAssets * DEDICATED_ORIGIN_BUDGET_SHARE))
+  const dedicatedOrigins = splitHighSignalOrigins(routesByCategory, hypothesesByCategory, Math.floor(maxAssets * DEDICATED_ORIGIN_BUDGET_SHARE), normalizeEdgeProtectedOrigins(input.edgeProtectedOrigins))
 
   const assets: CrownJewelAsset[] = []
   const telemetryAssetIds = new Set<string>()

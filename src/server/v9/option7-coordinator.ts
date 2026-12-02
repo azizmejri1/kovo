@@ -5,6 +5,7 @@
  * jailed source tools, approved-origin service mapping, and clean tool-call turn ordering.
  */
 import { createHash } from 'node:crypto'
+import { countNextActionsByOrigin, normalizeEdgeProtectedOrigins, rankWave2Candidates } from './wave2-priority.ts'
 import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
@@ -99,6 +100,7 @@ export interface Option7EngineDeps {
   readonly onFact?: (fact: Option7FactRecord) => void; readonly onTurn?: (record: Option7TurnRecord) => void
   /** Wave-2 arming: absolute deadline + start anchor (epoch ms, `now` clock), USD ceiling + spend probe (absent = unbounded), optional global turn cap. */
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
+  readonly edgeProtectedOrigins?: readonly string[] // C11-A: Phase-0 HTTP 401 deployment-protection walls (never split; Wave-2 excluded/penalized)
 }
 
 export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string; readonly policyOnlyTurns?: number }
@@ -140,7 +142,7 @@ const WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET = 4
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
 const WAVE2_MIN_TURNS_PER_BRANCH = 12, MAX_ROUTE_DIRECTORY_ENTRIES = 24, ROUTE_DIRECTORY_PER_ORIGIN_FLOOR = 4
 type AssetActivity = { sourceCalls: number; sourceLimit: number; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]
-  mutation2xx: Set<string>; minted: Set<string>; origins: Set<string>; raceAnomalies: number; recent: string[]; wave2Slices: number; scoreAtLastSlice: number }
+  mutation2xx: Set<string>; minted: Set<string>; origins: Set<string>; raceAnomalies: number; recent: string[]; wave2Slices: number; scoreAtLastSlice: number; authBoundary: Set<string> }
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
 const pushBounded = (list: string[], item: string, max: number): void => { list.push(item); if (list.length > max) list.splice(0, list.length - max) }
 const splitOrigin = (raw: string): { origin: string; path: string } => { try { const u = new URL(raw.trim()); return { origin: u.origin.toLowerCase(), path: u.pathname } } catch { return { origin: '', path: '' } } }
@@ -242,6 +244,7 @@ class Option7Engine implements Option7ToolContext {
         routes: this.deps.routes, authXRay: this.authXRayState.report, browserSnapshot,
         ...(this.deps.codeAuditHypotheses?.length ? { codeAuditHypotheses: this.deps.codeAuditHypotheses } : {}),
         principals: this.deps.principals, ...(this.deps.maxAssets !== undefined ? { maxAssets: this.deps.maxAssets } : {}),
+        ...(this.deps.edgeProtectedOrigins?.length ? { edgeProtectedOrigins: this.deps.edgeProtectedOrigins } : {}),
       })
       let assetsSucceeded = 0, nextIdx = 0
       const assetErrors: Array<{ assetId: string; error: unknown }> = []
@@ -375,7 +378,7 @@ class Option7Engine implements Option7ToolContext {
   private activityFor(assetId: string): AssetActivity {
     let act = this.assetActivity.get(assetId)
     if (!act) this.assetActivity.set(assetId, act = { sourceCalls: 0, sourceLimit: MAX_SOURCE_CALLS_PER_ASSET, mutations: 0, verifyCalls: 0, nudged: false,
-      verifyRejects: [], mutation2xx: new Set(), minted: new Set(), origins: new Set(), raceAnomalies: 0, recent: [], wave2Slices: 0, scoreAtLastSlice: 0 })
+      verifyRejects: [], mutation2xx: new Set(), minted: new Set(), origins: new Set(), raceAnomalies: 0, recent: [], wave2Slices: 0, scoreAtLastSlice: 0, authBoundary: new Set() })
     return act
   }
 
@@ -409,6 +412,7 @@ class Option7Engine implements Option7ToolContext {
     const status = finiteNum(out.status) ?? 0
     const ok2xx = action.tool === 'http_send' ? status >= 200 && status < 300 : (finiteNum(out.successCount) ?? 0) > 0
     if (MUTATION_VERBS.has(method) && ok2xx) act.mutation2xx.add(`${method} ${target.origin}${normalizePathTemplate(target.path)}`)
+    if (action.tool === 'http_send' && (status === 401 || status === 201) && act.authBoundary.size < 32) act.authBoundary.add(`${status} ${method} ${target.origin}${normalizePathTemplate(target.path)}`)
     if (out.anomalyDetected === true) act.raceAnomalies += 1
     if (Array.isArray(out.mintedCapabilities)) for (const id of out.mintedCapabilities) if (typeof id === 'string') act.minted.add(id)
     const exchangeId = typeof out.exchangeId === 'string' ? out.exchangeId : Array.isArray(out.exchangeIds) && typeof out.exchangeIds[0] === 'string' ? out.exchangeIds[0] : ''
@@ -535,7 +539,7 @@ class Option7Engine implements Option7ToolContext {
   }
 
   /** Wave-2 deep-dive: with >= 25% wall-clock and >= 20% USD left, re-enter the top min(4, assets) high-signal unconfirmed assets for
-   *  min(20, maxTurnsPerBranch) more turns; repeat (<= 3 rounds) only for assets that gained new signal, under the global turn ceiling. */
+   *  min(20, maxTurnsPerBranch) more turns; repeat (<= 3 rounds) only for assets that gained new signal, under the global turn ceiling (C11-A: `rankWave2Candidates`). */
   private async runWave2(assets: readonly CrownJewelAsset[]): Promise<void> {
     const skip = (reason: string): void => { this.wave2.skippedReason = reason; this.notes.push(`wave-2 continuation skipped: ${reason}`) }
     if (assets.length === 0) return skip('no assets triaged')
@@ -549,13 +553,13 @@ class Option7Engine implements Option7ToolContext {
         const gate = this.checkStopReason() ?? this.wave2Gate(cap)
         if (gate !== null) { if (round === 1) skip(gate); else this.notes.push(`wave-2 ended after ${round - 1} round(s): ${gate}`); return }
         const confirmedAssets = new Set(this.confirmed.map(f => f.assetId))
-        const picks = assets.map((asset, idx) => ({ asset, idx, act: this.assetActivity.get(asset.assetId) })).filter((c): c is { asset: CrownJewelAsset; idx: number; act: AssetActivity } => c.act !== undefined && this.assetPrefixes.has(c.asset.assetId) && !confirmedAssets.has(c.asset.assetId))
-          .map(c => ({ ...c, score: this.signalScore(c.act) })).filter(c => c.score > 0 && (c.act.wave2Slices === 0 || c.score > c.act.scoreAtLastSlice))
-          .sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, Math.min(WAVE2_MAX_BRANCHES, assets.length))
+        const candidates = assets.map((asset, idx) => ({ asset, idx, act: this.assetActivity.get(asset.assetId) })).filter((c): c is { asset: CrownJewelAsset; idx: number; act: AssetActivity } => c.act !== undefined && this.assetPrefixes.has(c.asset.assetId) && !confirmedAssets.has(c.asset.assetId))
+          .map(c => ({ ...c, score: this.signalScore(c.act), wave2Slices: c.act.wave2Slices, scoreAtLastSlice: c.act.scoreAtLastSlice, touchedOrigins: c.act.origins, authBoundaryResponses: c.act.authBoundary.size }))
+        const picks = rankWave2Candidates(candidates, { edgeProtected: normalizeEdgeProtectedOrigins(this.deps.edgeProtectedOrigins), nextActionsByOrigin: countNextActionsByOrigin(this.deps.runtimeServerActions), maxPicks: Math.min(WAVE2_MAX_BRANCHES, assets.length) })
         if (picks.length === 0) { if (round === 1) skip('no high-signal unconfirmed branches'); return }
         this.turnCeiling = cap
         this.wave2.rounds += 1
-        this.notes.push(`wave-2 round ${round}: continuing ${picks.map(p => `${p.asset.assetId}(signal ${p.score})`).join(', ')} for <= ${sliceTurns} turn(s) each (turn cap ${cap})`)
+        this.notes.push(`wave-2 round ${round}: continuing ${picks.map(p => `${p.asset.assetId}(signal ${p.score}${p.boost > 0 ? ` +wb ${p.boost}` : ''}${p.edgeShare > 0 ? ` edge ${Math.round(p.edgeShare * 100)}%` : ''})`).join(', ')} for <= ${sliceTurns} turn(s) each (turn cap ${cap})`)
         let next = 0
         const worker = async (): Promise<void> => {
           while (next < picks.length) {

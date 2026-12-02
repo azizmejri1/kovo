@@ -160,6 +160,102 @@ function extractFromCandidateValue(candidate: unknown): ActionExtractResult | nu
   return null
 }
 
+const WRAPPER_KEYS = ['hypotheses', 'items', 'chains', 'plans', 'dossiers', 'results'] as const
+const MAX_COERCE_DEPTH = 4
+
+/**
+ * C11-A tolerant `submit_whitebox_hypotheses` argument coercion: an array; a JSON-stringified array / wrapper (strictly
+ * parsed, double-encoding tolerated); a wrapper object (`{ hypotheses | items | chains | plans | dossiers | results }`, nested
+ * up to {@link MAX_COERCE_DEPTH} levels); or ONE bare hypothesis object (title/summary) -> `[object]`. `null` when nothing
+ * list-shaped is present (truncated text falls through to the span/truncation recovery in {@link extractFromCandidateValue}).
+ */
+export function coerceHypothesisList(value: unknown, depth = 0): unknown[] | null {
+  if (depth > MAX_COERCE_DEPTH) return null
+  if (Array.isArray(value)) return value
+  if (typeof value === 'string') {
+    const parsed = value.trim().length > 0 ? tryJsonWithCleanup(value) : undefined
+    return parsed === undefined ? null : coerceHypothesisList(parsed, depth + 1)
+  }
+  if (!isPlainRecord(value)) return null
+  for (const key of WRAPPER_KEYS) {
+    if (value[key] === undefined) continue
+    const inner = coerceHypothesisList(value[key], depth + 1)
+    if (inner) return inner
+  }
+  return nonEmptyStr(value.title) || nonEmptyStr(value.summary) ? [value] : null
+}
+
+const TITLE_KEYS = ['title', 'summary', 'name', 'hypothesis', 'description'] as const
+const LIST_FIELDS = ['routes', 'steps', 'sourceFiles', 'relatedFiles'] as const
+const STRING_FIELDS = ['assetKey', 'category', 'invariant', 'file', 'appId', 'detail'] as const
+const ENUM_FIELDS = ['evidenceSource', 'authState'] as const
+const MAX_LIST_ENTRIES = 32
+
+/** One list entry as text: strings / finite numbers, or a `{ method?, path | route | url }` / `{ file, line? }` / `{ text | description | step }` record. */
+function listEntryText(entry: unknown): string | undefined {
+  if (typeof entry === 'number' && Number.isFinite(entry)) return String(entry)
+  const direct = nonEmptyStr(entry)
+  if (direct !== undefined) return direct
+  if (!isPlainRecord(entry)) return undefined
+  const target = nonEmptyStr(entry.path) ?? nonEmptyStr(entry.route) ?? nonEmptyStr(entry.url)
+  if (target !== undefined) { const method = nonEmptyStr(entry.method); return method ? `${method.toUpperCase()} ${target}` : target }
+  const file = nonEmptyStr(entry.file)
+  if (file !== undefined) return typeof entry.line === 'number' && Number.isFinite(entry.line) ? `${file}:${Math.floor(entry.line)}` : file
+  return nonEmptyStr(entry.text) ?? nonEmptyStr(entry.description) ?? nonEmptyStr(entry.step) ?? nonEmptyStr(entry.action)
+}
+
+/** `string[]` from an array, a single string (or a JSON-stringified array), else `undefined` (field dropped). */
+function coerceStringList(value: unknown): string[] | undefined {
+  if (typeof value === 'string') {
+    const t = value.trim()
+    if (t.startsWith('[')) { const parsed = tryJsonWithCleanup(t); if (Array.isArray(parsed)) return coerceStringList(parsed) }
+    return t.length > 0 ? [t] : []
+  }
+  if (!Array.isArray(value)) return undefined
+  return value.map(listEntryText).filter((v): v is string => v !== undefined).slice(0, MAX_LIST_ENTRIES)
+}
+
+/** Normalize ONE hypothesis item (never throws); `null` when it is unsalvageable (not an object / no title-like text). */
+export function salvageHypothesisItem(raw: unknown): Record<string, unknown> | null {
+  const value = typeof raw === 'string' ? tryJsonWithCleanup(raw) : raw
+  if (!isPlainRecord(value)) return null
+  const title = TITLE_KEYS.map(k => nonEmptyStr(value[k])).find(v => v !== undefined)
+  if (title === undefined) return null
+  const out: Record<string, unknown> = { ...value, title }
+  for (const key of LIST_FIELDS) {
+    if (value[key] === undefined) continue
+    const list = coerceStringList(value[key])
+    if (list === undefined) delete out[key]; else out[key] = list
+  }
+  for (const key of STRING_FIELDS) {
+    if (value[key] === undefined) continue
+    const text = typeof value[key] === 'number' && Number.isFinite(value[key]) ? String(value[key]) : nonEmptyStr(value[key])
+    if (text === undefined) delete out[key]; else out[key] = text
+  }
+  for (const key of ENUM_FIELDS) {
+    const text = nonEmptyStr(value[key])
+    if (text === undefined) { if (value[key] !== undefined) delete out[key]; continue }
+    out[key] = [...text.toLowerCase()].map(ch => (ch === ' ' || ch === '-' || ch === '\t' ? '_' : ch)).join('')
+  }
+  if (value.priority !== undefined) {
+    const n = typeof value.priority === 'number' ? value.priority : typeof value.priority === 'string' ? Number(value.priority.trim()) : Number.NaN
+    if (Number.isFinite(n)) out.priority = n; else delete out.priority
+  }
+  return out
+}
+
+/** C11-A per-item salvage: keep every salvageable hypothesis, count (never echo) the dropped malformed items. */
+export function salvageHypothesisItems(rawItems: readonly unknown[]): { readonly items: Array<Record<string, unknown>>; readonly dropped: number } {
+  const items: Array<Record<string, unknown>> = []
+  let dropped = 0
+  for (const raw of rawItems) {
+    let item: Record<string, unknown> | null = null
+    try { item = salvageHypothesisItem(raw) } catch { item = null }
+    if (item) items.push(item); else dropped += 1
+  }
+  return { items, dropped }
+}
+
 /** Longest free-text candidate in the turn (raw material for one compact JSON-repair turn), capped. */
 function longestText(actions: readonly InvestigatorAction[]): string | undefined {
   let best = ''
@@ -179,6 +275,10 @@ export function extractHypothesesFromActions(actions: readonly InvestigatorActio
     if (!isPlainRecord(action)) continue
     const rec = action as Record<string, unknown>
     if (rec.tool !== PLANNER_TOOL_NAME) continue
+    for (const c of [rec.hypotheses, rec.arguments, rec.items, rec.chains, rec.plans, rec.dossiers, rec.results]) {
+      const list = c === undefined ? null : coerceHypothesisList(c)
+      if (list) return { items: list, source: 'tool_call' }
+    }
     for (const c of [rec.hypotheses, rec.arguments, rec.items, rec.chains, rec.plans, rec]) {
       const extracted = extractFromCandidateValue(c)
       if (extracted) return extracted.source === 'json_text' ? { ...extracted, source: 'tool_call' } : extracted

@@ -15,7 +15,7 @@ import { correlateRepoOrigins, detectRepoLayout, matchAppToOrigins, sharedNameTo
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { readJailedSourceWindow } from './source-tools.ts'
-import { buildChunkRepairMessages, extractHypothesesFromActions, parseJsonTolerant, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
+import { buildChunkRepairMessages, extractHypothesesFromActions, parseJsonTolerant, PLANNER_TOOL_NAME, salvageHypothesisItems, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, type CandidateFile, type LeadFilePriority } from './whitebox-source-walk.ts'
 import { parseBoundedBudgetEnv, runBoundedParallel } from '../run-safety-budgets.ts'
@@ -78,6 +78,7 @@ export interface AppShardAuditResult {
   readonly walkTruncated: boolean; readonly packTruncated: boolean; readonly elapsedMs: number; readonly repairAttempted?: boolean; readonly error?: string
   /** Bounded re-issues of a thrown (stalled / transient) model turn. */
   readonly driverRetries?: number
+  readonly droppedItems?: number // C11-A: malformed items dropped by per-item salvage (count only; valid siblings are kept)
 }
 export interface ShardedAppAuditInput {
   readonly repoDir: string; readonly authXRay?: AuthXRayReport | null; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
@@ -95,6 +96,7 @@ export interface ShardedAppAuditResult {
   readonly budgetTelemetry: ShardedAuditBudgetTelemetry; readonly shardResults: readonly AppShardAuditResult[]
   readonly reposDetected?: number; readonly reposPacked?: number; readonly repoOriginBindings?: number
   readonly hypothesisCap: number; readonly candidateHypotheses: number; readonly hypothesesPerApp: Readonly<Record<string, number>>; readonly appsWithHypotheses: number; readonly error?: string
+  readonly droppedItems?: number // C11-A: malformed items dropped across all shards (count only)
 }
 export interface ResolvedShardedBudgets {
   readonly maxFilesPerApp: number; readonly maxCharsPerApp: number; readonly orgMaxFiles: number; readonly orgMaxChars: number
@@ -575,38 +577,40 @@ function fulfillFollowUpReads(appAbsRoot: string, unitRelRoot: string, requests:
   return { text: blocks.join('\n\n'), filesRead, deniedPaths }
 }
 
-function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, allowedOrigins: readonly string[], pathCtx?: ShardPathContext): CodeGuidedHypothesis[] {
+function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, allowedOrigins: readonly string[], pathCtx?: ShardPathContext): { hypotheses: CodeGuidedHypothesis[]; dropped: number } {
+  const salvaged = salvageHypothesisItems(rawItems); let dropped = salvaged.dropped // C11-A: one malformed item never discards its siblings
   const normOrigins = normalizeOrigins(allowedOrigins), unitOrigins = unit.origins && unit.origins.length > 0 ? unit.origins : normOrigins, bp = normalizeBasePath(unit.basePaths?.[0])
   const resolveFile = (f: string): string | undefined => resolveShardFilePath(f, unit.relRoot, pathCtx)
   const out: CodeGuidedHypothesis[] = []
-  for (const item of rawItems) {
-    if (!isPlainRecord(item)) continue
-    const title = nonEmptyStr(item.title) ?? nonEmptyStr(item.summary)
-    if (!title) continue
-    const rawRoutes = Array.isArray(item.routes) ? item.routes.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
-    const routes = bp ? rawRoutes.map(r => applyBasePathToRouteToken(bp, r)) : rawRoutes
-    const steps = Array.isArray(item.steps) ? item.steps.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
-    const sourceFiles = Array.isArray(item.sourceFiles) ? item.sourceFiles.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
-    const parsedRoute = routes.length > 0 ? parseRouteToken(routes[0]!) : {}
-    const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined
-    const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : parseSourceFileRef(nonEmptyStr(item.file) ?? '')
-    const fullFile = parsedFile.file ? resolveFile(parsedFile.file) : undefined
-    const stepsLower = steps.join(' ').toLowerCase()
-    const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? unitOrigins[0] ?? normOrigins[0])
-    const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 88))
-    const invariant = nonEmptyStr(item.invariant), assetKey = normalizeAssetKey(nonEmptyStr(item.assetKey) ?? nonEmptyStr(item.category))
-    const sinkKind = (invariant ? INVARIANT_TO_SINK[invariant.toLowerCase()] : undefined) ?? (assetKey ? INVARIANT_TO_SINK[assetKey.toLowerCase()] : undefined)
-    const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : routes[0]
-    const detail = [title, origin ? `[app ${unit.appId} -> ${origin}${bp ? ` basePath=${bp}` : ''}]` : `[app ${unit.appId}]`, invariant ? `[${invariant}]` : '', routes.length > 1 ? `Routes: ${routes.join(' -> ')}` : '', steps.join(' ')].filter(Boolean).join(' — ').slice(0, 600)
-    out.push({
-      id: 'wb_app_tmp', ...(origin ? { origin } : {}), ...(bp ? { basePath: bp } : {}), ...(parsedRoute.method ? { method: parsedRoute.method } : {}),
-      ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
-      ...(fullFile ? { file: fullFile } : {}), ...(parsedFile.line !== undefined ? { line: parsedFile.line } : {}),
-      ...(sinkKind ? { sinkKind } : {}), ...(assetKey ? { assetKey, category: assetKey } : {}),
-      priority, summary: title.slice(0, 200), detail, ...rerootRelatedFiles(parseCodeGuidedFields(item, sourceFiles, fullFile, unit.appId), fullFile, resolveFile),
-    })
+  for (const item of salvaged.items) {
+    try {
+      const title = nonEmptyStr(item.title) ?? nonEmptyStr(item.summary)
+      if (!title) { dropped += 1; continue }
+      const rawRoutes = Array.isArray(item.routes) ? item.routes.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
+      const routes = bp ? rawRoutes.map(r => applyBasePathToRouteToken(bp, r)) : rawRoutes
+      const steps = Array.isArray(item.steps) ? item.steps.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
+      const sourceFiles = Array.isArray(item.sourceFiles) ? item.sourceFiles.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
+      const parsedRoute = routes.length > 0 ? parseRouteToken(routes[0]!) : {}
+      const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined
+      const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : parseSourceFileRef(nonEmptyStr(item.file) ?? '')
+      const fullFile = parsedFile.file ? resolveFile(parsedFile.file) : undefined
+      const stepsLower = steps.join(' ').toLowerCase()
+      const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? unitOrigins[0] ?? normOrigins[0])
+      const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 88))
+      const invariant = nonEmptyStr(item.invariant), assetKey = normalizeAssetKey(nonEmptyStr(item.assetKey) ?? nonEmptyStr(item.category))
+      const sinkKind = (invariant ? INVARIANT_TO_SINK[invariant.toLowerCase()] : undefined) ?? (assetKey ? INVARIANT_TO_SINK[assetKey.toLowerCase()] : undefined)
+      const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : routes[0]
+      const detail = [title, origin ? `[app ${unit.appId} -> ${origin}${bp ? ` basePath=${bp}` : ''}]` : `[app ${unit.appId}]`, invariant ? `[${invariant}]` : '', routes.length > 1 ? `Routes: ${routes.join(' -> ')}` : '', steps.join(' ')].filter(Boolean).join(' — ').slice(0, 600)
+      out.push({
+        id: 'wb_app_tmp', ...(origin ? { origin } : {}), ...(bp ? { basePath: bp } : {}), ...(parsedRoute.method ? { method: parsedRoute.method } : {}),
+        ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
+        ...(fullFile ? { file: fullFile } : {}), ...(parsedFile.line !== undefined ? { line: parsedFile.line } : {}),
+        ...(sinkKind ? { sinkKind } : {}), ...(assetKey ? { assetKey, category: assetKey } : {}),
+        priority, summary: title.slice(0, 200), detail, ...rerootRelatedFiles(parseCodeGuidedFields(item, sourceFiles, fullFile, unit.appId), fullFile, resolveFile),
+      })
+    } catch { dropped += 1 }
   }
-  return out
+  return { hypotheses: out, dropped }
 }
 
 async function runOneAppShard(params: {
@@ -678,10 +682,10 @@ async function runOneAppShard(params: {
       }
       break
     }
-    const hypotheses = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins, { repoRoot: params.repoRoot, knownRoots: params.knownRoots ?? [] })
+    const { hypotheses, dropped } = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins, { repoRoot: params.repoRoot, knownRoots: params.knownRoots ?? [] })
     const status: AppShardAuditStatus = extracted.source === 'recovered_truncated_json' ? 'recovered_truncated'
       : (extracted.source === 'parse_error' || extracted.source === 'empty') ? 'parse_error' : 'ok'
-    return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
+    return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, ...(dropped > 0 ? { droppedItems: dropped } : {}), followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
   } catch (err) {
     return { hypotheses: [], result: makeResult({ status: 'driver_error', followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(driverRetries > 0 ? { driverRetries } : {}), error: (err instanceof Error ? err.message : String(err)).slice(0, 220) }) }
   }
@@ -791,5 +795,6 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     ...(multiRepo ? { reposDetected: layout.repos.length, reposPacked: Object.values(filesPackedPerApp).filter(n => n > 0).length, repoOriginBindings: bindings.length } : {}),
     hypothesisCap, candidateHypotheses: merged.candidateCount, hypothesesPerApp: merged.perApp, appsWithHypotheses: Object.keys(merged.perApp).length,
     ...(error ? { error } : {}),
+    ...(shardResults.some(r => (r.droppedItems ?? 0) > 0) ? { droppedItems: shardResults.reduce((acc, r) => acc + (r.droppedItems ?? 0), 0) } : {}),
   }
 }

@@ -7,6 +7,7 @@
  */
 import { posix } from 'node:path'
 import ts from 'typescript'
+import { stripNextAppRouterUrlLessSegments } from '../core/url/next-app-route.ts'
 import type { FnSummary, ImportBinding, JsFacts, MwRef, RawRoute, StaticConfigSignal, UseArg, WalkedFile } from './static-route-types.ts'
 import {
   callRole, DB_ROOTS, guardRoleOfName, hasAny, HTTP_METHODS, isAuthFamily, isValidatorCall, joinPath, JS_EXT, MODULE_HTTP, moduleMatches,
@@ -287,7 +288,7 @@ function nextRoutePath(appRel: string): string | undefined {
   const appIdx = segs[0] === 'app' ? 0 : segs[0] === 'src' && segs[1] === 'app' ? 1 : -1
   if (appIdx < 0) return undefined
   const dirs = segs.slice(appIdx + 1, -1)
-  const out = dirs.filter(d => !(d.startsWith('(') && d.endsWith(')')) && !d.startsWith('@') && !d.startsWith('_')).map(d => {
+  const out = stripNextAppRouterUrlLessSegments(dirs).filter(d => !d.startsWith('_')).map(d => {
     if (d.startsWith('[[...') || d.startsWith('[...')) return '*'
     if (d.startsWith('[') && d.endsWith(']')) return `:${d.slice(1, -1)}`
     return d

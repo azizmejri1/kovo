@@ -133,7 +133,13 @@ export function recordV9OriginCoverage(host: V9LiveSeamHost, run: Run, primary: 
 }
 
 /** One planner quarantine verdict (structural subset of the planner's `QuarantinedOriginRecord`). */
-export interface V9PriorQuarantine { readonly origin: string; readonly source: string; readonly detail: string }
+export interface V9PriorQuarantine { readonly origin: string; readonly source: string; readonly detail: string; readonly reason?: string }
+
+/** C11-A: approved origins the planner quarantined as `edge_protected` (Phase-0 / telemetry HTTP 401 deployment-protection walls). */
+export function v9EdgeProtectedOrigins(prior: readonly V9PriorQuarantine[], approvedOrigins: readonly string[]): string[] {
+  const approved = new Set(approvedOrigins.map(normalizeBreakerOrigin))
+  return [...new Set(prior.filter(q => q.reason === 'edge_protected').map(q => normalizeBreakerOrigin(q.origin)).filter(o => approved.has(o)))].sort()
+}
 
 const TIMEOUT_DETAIL_RE = /timeout|timed out/i
 
