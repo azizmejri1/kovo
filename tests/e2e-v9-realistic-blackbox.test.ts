@@ -21,7 +21,7 @@
  *
  * Wall time is dominated by Phase-0's fixed dead-host detection on the tarpit (3 sequential 8s probe timeouts in
  * `phase0-recon.ts`); the v9 leg itself is sub-second because it inherits that verdict and never re-probes the host.
- * Diagnostics: `KOVO_L1_SHOT=<png>` overrides the screenshot path, `KOVO_L1_KEEP_DIR=1` keeps the data dir.
+ * Diagnostics: `KOVO_L1_SHOT=<png>` overrides the screenshot path (default: inside the ephemeral data dir), `KOVO_L1_KEEP_DIR=1` keeps the data dir.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -42,8 +42,7 @@ import { createApp } from './app.ts'
 import { createStubWorkerBackend } from './sim/flight-sim.ts'
 import { setupApprovedRun, stopExecution } from './v4-tier-helpers.ts'
 
-const SCREENSHOT_PATH = process.env.KOVO_L1_SHOT
-  ?? '/home/omarchy-a2/.gemini/antigravity-cli/brain/79a96869-54e8-4099-8532-f233637ad0d1/scratch/kovo-v9-workflow-durable-transcript-1280.png'
+const SCREENSHOT_FILE = 'kovo-v9-workflow-durable-transcript-1280.png'
 const NO_TRANSCRIPT = 'no durable transcript was recorded'
 const V9_WORKER_TITLE = 'Option 7 v9 Engine'
 const CHROMIUM_CANDIDATES = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
@@ -446,8 +445,11 @@ test('Layer 1: hostile multi-origin black-box v9 run -> durable transcript -> Wo
   assert.ok(!html.includes(NO_TRANSCRIPT), 'Workflow UI must never render "no durable transcript was recorded"')
   assert.ok(await page.locator('[data-turn]').count() >= 1, 'durable turn cards rendered')
   assert.ok((await page.getByTestId('turn-trace').innerText()).includes('http_send'), 'http_send entries rendered')
-  mkdirSync(dirname(SCREENSHOT_PATH), { recursive: true })
-  await page.screenshot({ path: SCREENSHOT_PATH })
+  // Default into the ephemeral data dir (removed in t.after) so CI never writes outside tmpdir();
+  // `KOVO_L1_SHOT` opts into a persistent path for local visual inspection.
+  const screenshotPath = process.env.KOVO_L1_SHOT || join(dataDir, SCREENSHOT_FILE)
+  mkdirSync(dirname(screenshotPath), { recursive: true })
+  await page.screenshot({ path: screenshotPath })
   await context.close()
-  t.diagnostic(`total wall ${Date.now() - wallStart}ms; screenshot ${SCREENSHOT_PATH}`)
+  t.diagnostic(`total wall ${Date.now() - wallStart}ms; screenshot ${screenshotPath}`)
 })
