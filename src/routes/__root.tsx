@@ -155,7 +155,9 @@ function Shell() {
 const THEME_BOOT_SCRIPT = `(function(){try{var s=localStorage.getItem('kovo-appearance');var a=(s==='dark'||s==='light'||s==='system')?s:'light';document.documentElement.dataset.appearance=a;var d=a==='dark'||(a==='system'&&window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.dataset.theme=d?'dark':'light';}catch(e){}})();`
 
 function Document({ children }: { children: ReactNode }) {
-  return <html lang="en" data-appearance="light" data-theme="light">
+  // THEME_BOOT_SCRIPT rewrites data-appearance/data-theme before hydration on
+  // purpose (no light flash), so this one element opts out of attribute diffing.
+  return <html lang="en" data-appearance="light" data-theme="light" suppressHydrationWarning>
     <head>
       <HeadContent />
       <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
