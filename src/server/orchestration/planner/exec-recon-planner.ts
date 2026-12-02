@@ -136,7 +136,8 @@ import {
   type SpawnTaskOptions,
   type SupervisedTask,
 } from '../../run-actor.ts'
-import { PLANNER_STAGE_RETRY_DEFAULTS, resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
+import { resolveRunSafetyBudgets } from '../../run-safety-budgets.ts'
+import { BoundedSeedRetry } from '../run-wallclock-helper.ts'
 import { brokerExchanges, coverageEntries, findings, messages, type ChainStepRetryableStatus } from '../../storage/schema.ts'
 import { runVariantSweepForFinding } from '../../discovery/audit/semantic-audit.ts'
 import type { StaticWorkspaceSnapshot } from '../../static-workspace-snapshot.ts'
@@ -593,9 +594,8 @@ export interface ExecReconPlannerHost extends ExecCoreServices {
   /** Shared unified per-run orchestration state store (Move O5). */
   runState?: RunOrchestrationStateStore
   labRunner: LabRunner
-  /** Host default wall-clock (explicit option > `KOVO_MAX_DURATION_MS` > base); per-run readers go through `runMaxDurationMs`. */
   maxDurationMs: number
-  /** C2-B: authoritative per-run workload-scaled wall-clock budget (persisted once per run by `Execution`). */
+  /** C2-B: authoritative per-run workload-scaled wall-clock budget (persisted once per run by `Execution`); `maxDurationMs` is the host default. */
   runMaxDurationMs?: (run: { id: string; maxDurationMs?: number }) => number
   active: Map<string, Active>
   coordinator: Map<string, CoordinatorTask>
@@ -1846,8 +1846,11 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
   private readonly persistedStepCheckpoints = new Map<string, { checkpointCapId?: string; checkpointJson?: string }>()
   private readonly structuredStepTargets = new Map<string, StructuredStepTarget[]>()
   private readonly invariantsSeedingInFlight = new Map<string, Promise<void>>()
-  /** C2-B: bounded per-run `seedInvariants` attempt ledger (max attempts + backoff; no per-round retry spam). */
-  private readonly invariantsSeedAttempts = new Map<string, { attempts: number; lastFailedAt: number; exhaustedReported: boolean }>()
+  /** C2-B: single bounded `seedInvariants` entry point (attempt cap + backoff; no per-round retry spam). */
+  private readonly invariantsSeeder = new BoundedSeedRetry<Run, SeedCapabilityLedgerInvariantsOptions>({
+    seeded: runId => this.invariantsSeededRuns.has(runId), seed: (run, options) => this.seedCapabilityLedgerInvariants(run, options),
+    warn: (runId, hook, err, detail) => this.noteLifecycleWarning(runId, hook, err, detail), event: (runId, kind, message, detail) => this.storage.event(runId, kind, message, detail),
+  })
   private get plannerEmptyRounds() { return this.runState.mapView('plannerEmptyRounds') }
   private get plannerDryRounds() { return this.runState.mapView('plannerDryRounds') }
   private get plannerCompletedAtLastRound() { return this.runState.mapView('plannerCompletedAtLastRound') }
@@ -1933,7 +1936,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     }
     defaultRetryGovernor.clearRun(runId)
     this.invariantsSeedingInFlight.delete(runId)
-    this.invariantsSeedAttempts.delete(runId)
+    this.invariantsSeeder.dispose(runId)
     this.emittedPreconditionUnmetByRun.delete(runId)
     if (this.ownRunState) {
       this.ownRunState.disposeRun(runId)
@@ -2090,9 +2093,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
   /** Resolve the effective finite run wall-clock duration budget (ms) for `run`. */
   getRunMaxDurationMs(run?: { id?: string; maxDurationMs?: number }): number {
     const runMax = Number(run?.maxDurationMs)
-    if (Number.isFinite(runMax) && runMax > 0) return runMax
-    if (run?.id && this.host.runMaxDurationMs) return this.host.runMaxDurationMs({ id: run.id })
-    return this.host.maxDurationMs
+    return Number.isFinite(runMax) && runMax > 0 ? runMax : run?.id && this.host.runMaxDurationMs ? this.host.runMaxDurationMs({ id: run.id }) : this.host.maxDurationMs
   }
 
   /**
@@ -2902,49 +2903,6 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
     }
   }
 
-  /** Whether another `seedInvariants` attempt is allowed for `runId` (attempt cap + post-failure backoff). */
-  invariantsSeedAttemptAllowed(runId: string, now = Date.now()): boolean {
-    if (this.invariantsSeededRuns.has(runId)) return false
-    const entry = this.invariantsSeedAttempts.get(runId)
-    if (!entry) return true
-    if (entry.attempts >= PLANNER_STAGE_RETRY_DEFAULTS.seedInvariantsMaxAttempts) return false
-    return now - entry.lastFailedAt >= PLANNER_STAGE_RETRY_DEFAULTS.seedInvariantsRetryBackoffMs
-  }
-
-  /**
-   * Single bounded entry point for every `seedInvariants` call site: skips once seeded, after the
-   * per-run attempt cap, or inside the post-failure backoff window; records each failure once as
-   * `planner.lifecycle_warning` and emits one `planner.seed_invariants_exhausted` when the cap is hit.
-   * Returns true when this call seeded successfully.
-   */
-  async seedInvariantsBounded(run: Run, options: SeedCapabilityLedgerInvariantsOptions, site: string): Promise<boolean> {
-    if (!this.invariantsSeedAttemptAllowed(run.id)) return false
-    try {
-      await this.seedCapabilityLedgerInvariants(run, options)
-      this.invariantsSeedAttempts.delete(run.id)
-      return true
-    } catch (err) {
-      if (options.signal?.aborted) return false
-      const entry = this.invariantsSeedAttempts.get(run.id) ?? { attempts: 0, lastFailedAt: 0, exhaustedReported: false }
-      entry.attempts += 1
-      entry.lastFailedAt = Date.now()
-      this.invariantsSeedAttempts.set(run.id, entry)
-      const maxAttempts = PLANNER_STAGE_RETRY_DEFAULTS.seedInvariantsMaxAttempts
-      this.noteLifecycleWarning(run.id, site, err, { attempt: entry.attempts, maxAttempts })
-      if (entry.attempts >= maxAttempts && !entry.exhaustedReported) {
-        entry.exhaustedReported = true
-        try {
-          this.storage.event(run.id, 'planner.seed_invariants_exhausted',
-            `Invariant seeding gave up after ${entry.attempts} failed attempt(s); continuing without Layer-2 invariant leads.`,
-            { attempts: entry.attempts, maxAttempts, site })
-        } catch (eventErr) {
-          this.noteLifecycleWarning(run.id, `${site}.exhausted_event`, eventErr)
-        }
-      }
-      return false
-    }
-  }
-
   /**
    * Kick off worker-isolated white-box invariant seeding asynchronously without blocking a
    * synchronous dispatch tick (`driveInvestigation`). Deduped per `run.id`.
@@ -2956,18 +2914,17 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       promoteWave1Chains?: boolean
     },
   ): void {
-    if (!this.invariantsSeedAttemptAllowed(run.id) || this.invariantsSeedingInFlight.has(run.id)) return
+    if (!this.invariantsSeeder.allowed(run.id) || this.invariantsSeedingInFlight.has(run.id)) return
     const runTask = async (signal?: AbortSignal) => {
       try {
         const freshRun = this.storage.run(run.id)
         if (freshRun.status !== 'running' || signal?.aborted) return
-        // Additive Layer-2 synthesis must never crash background dispatch ticks (failures are bounded + reported).
-        await this.seedInvariantsBounded(freshRun, {
+        await this.invariantsSeeder.seed(freshRun, {
           approvedOrigins: options.approvedOrigins,
           promoteWave1Chains: options.promoteWave1Chains ?? true,
           ...(signal ? { signal } : {}),
         }, 'scheduleAsyncInvariantSeeding.seedInvariants')
-      } catch (err) {
+      } catch (err) { // Additive Layer-2 synthesis must never crash background dispatch ticks (failures are bounded + reported).
         this.noteLifecycleWarning(run.id, 'scheduleAsyncInvariantSeeding', err)
       } finally {
         this.invariantsSeedingInFlight.delete(run.id)
@@ -4020,9 +3977,8 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
       // 1b. v8 M2 General Invariant Synthesis (white-box mounted source OR grey-box/black-box runtime parity)
       //     Seeds SQLite WAL CapabilityLedger with strictly quarantined `capability_only` hypotheses
       //     and promotes high-signal cross-surface / cross-service / lifecycle hypotheses into ready Wave-1 chain steps.
-      // Additive Layer-2 synthesis must never block threat model progression (failures are bounded + reported).
-      try {
-        await this.seedInvariantsBounded(this.storage.run(freshRun.id), {
+      try { // Additive Layer-2 synthesis must never block threat model progression (failures are bounded + reported).
+        await this.invariantsSeeder.seed(this.storage.run(freshRun.id), {
           reposDir,
           mountedRepos,
           specs,
@@ -6316,11 +6272,7 @@ export class ExecReconPlanner extends ExecServiceModule<ExecReconPlannerHost> {
 
     // v7 M2 white-box-first default: when source repos are mounted, seed Tier-A AST/RBAC/dataflow
     // leads BEFORE generic black-box floor leads or BOLA auto-steps.
-    if (this.invariantsSeedAttemptAllowed(updated.id)) {
-      if (await this.seedInvariantsBounded(updated, { approvedOrigins, signal: task.controller.signal }, 'runChainPlanner.seedInvariants')) {
-        invalidateSteps()
-      }
-    }
+    if (await this.invariantsSeeder.seed(updated, { approvedOrigins, signal: task.controller.signal }, 'runChainPlanner.seedInvariants')) invalidateSteps()
     let tierAPlannerSteps = 0
     if (sourceMounted) {
       try {

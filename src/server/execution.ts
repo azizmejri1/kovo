@@ -46,8 +46,7 @@ import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { runAllRunDisposers, settleOrReport, settleOrReportAsync } from './run-disposers.ts'
 import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
-import { isTerminalRunStatus } from './run-status.ts'
-import { resolveRunWallClockBudget } from './run-safety-budgets.ts'
+import { finishBoardMemberSafely, RunWallClockBudgets, settleTerminalBoardMembers } from './orchestration/run-wallclock-helper.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
 import { normalizeEndpointTemplate } from './core/dedup/dedupe.ts'
 import {
@@ -397,10 +396,8 @@ export class Execution {
   private readonly deterministicSweep: DeterministicSweepMode
   /** Host-level default wall-clock (explicit option > `KOVO_MAX_DURATION_MS` > base); per-run readers use `runMaxDurationMs(run)`. */
   private readonly maxDurationMs: number
-  /** Caller-supplied `ExecutionOptions.maxDurationMs` (wins over env + workload scaling for every run). */
-  private readonly explicitMaxDurationMs?: number
   /** C2-B: per-run workload-scaled wall-clock budget, resolved + persisted once (`run.wall_clock_budget`). */
-  private readonly runWallClockMs = new Map<string, number>()
+  private readonly wallClock: RunWallClockBudgets
   private readonly prePhase0SeededSteps = this.runState.prefixedMapView<boolean, 'prePhase0SeededSteps'>('prePhase0SeededSteps', ':')
   private readonly agenticLaneJobs = this.runState.mapView('agenticLaneJob')
   private readonly agenticLaneCompleted = this.runState.prefixedSetView('agenticLaneCompleted', ':')
@@ -488,9 +485,8 @@ export class Execution {
     this.storage = storage
     this.deterministicOnly = options.deterministicOnly === true
     this.deterministicSweep = resolveFloorLaneMode(options.deterministicSweep)
-    const optionMaxDuration = Number(options.maxDurationMs)
-    this.explicitMaxDurationMs = Number.isFinite(optionMaxDuration) && optionMaxDuration > 0 ? optionMaxDuration : undefined
-    this.maxDurationMs = resolveRunWallClockBudget({ explicitMs: this.explicitMaxDurationMs }).ms
+    this.wallClock = new RunWallClockBudgets({ storage, approvedHostCount: run => this.approvedOriginsSet(run).size, mountedRepoCount: projectId => this.projectReposMount(projectId).mountedRepos.length, event: (id, k, m, d) => this.safeEvent(id, k, m, d) }, options.maxDurationMs)
+    this.maxDurationMs = this.wallClock.defaultMs
     this.onCheckpoint = options.onCheckpoint
     const wallOverride = Number(options.assignmentWallClockOverrideMs)
     this.assignmentWallClockOverrideMs = Number.isFinite(wallOverride) && wallOverride > 0 ? Math.max(1, Math.floor(wallOverride)) : undefined
@@ -738,22 +734,11 @@ export class Execution {
     }
   }
 
-  /**
-   * Wake-loop liveness: first synchronously settle roster members whose assignment is terminal with
-   * no live handle (so `working_board_member_idle` is never a false positive), then run the
-   * emit-only checker with the same live-handle set.
-   */
+  /** Wake-loop liveness: settle terminal-assignment roster members, then run the emit-only checker on the same live set. */
   private emitRunLiveness(run: Run): void {
-    const live = new Set(this.active.keys())
-    if (!isTerminalRunStatus(run.status)) {
-      try {
-        const settled = this.board.settleTerminalAssignmentMembers(run, live)
-        if (settled > 0) this.safeEvent(run.id, 'board.member.settled', `Settled ${settled} board member(s) whose assignment already ended.`, { settled })
-      } catch (err) {
-        this.safeEvent(run.id, 'board.member.settle_failed', 'Board member settle sweep failed.', { error: (err instanceof Error ? err.message : String(err)).slice(0, 200) })
-      }
-    }
-    emitRunLivenessViolations(this.storage, run, live, this.livenessEmittedByRun, (id, k, m, d) => this.safeEvent(id, k, m, d))
+    const live = new Set(this.active.keys()), emit = (id: string, k: string, m: string, d?: Record<string, unknown>) => this.safeEvent(id, k, m, d)
+    settleTerminalBoardMembers(this.board, run, live, emit)
+    emitRunLivenessViolations(this.storage, run, live, this.livenessEmittedByRun, emit)
   }
 
   private safeEvent(runId: string, kind: string, message: string, detail?: Record<string, unknown>): void {
@@ -823,7 +808,7 @@ export class Execution {
     resetRunCustodyBudgets(runId)
     runAllRunDisposers(runId)
     clearRunLivenessState(this.livenessEmittedByRun, runId)
-    this.runWallClockMs.delete(runId)
+    this.wallClock.dispose(runId)
     this.shadowRuns.dispose(runId)
     if (!actor || this.actors.get(runId) === actor) this.actors.delete(runId)
   }
@@ -1249,52 +1234,8 @@ export class Execution {
     }
   }
 
-  /**
-   * C2-B single authoritative run wall-clock reader. Precedence: an explicit per-run
-   * `maxDurationMs` on the row object > the per-run memo (restored from the persisted
-   * `run.wall_clock_budget` event after restart) > `resolveRunWallClockBudget` scaled by approved
-   * hosts, mounted repos, and USD budget (explicit `ExecutionOptions.maxDurationMs` and
-   * `KOVO_MAX_DURATION_MS` still win inside the resolver). Resolution is persisted once per run,
-   * only after scope approval (an unapproved run has no workload to scale by yet).
-   */
-  private runMaxDurationMs(run?: { id: string; maxDurationMs?: number } | null): number {
-    if (!run) return this.maxDurationMs
-    const onRow = Number(run.maxDurationMs)
-    if (Number.isFinite(onRow) && onRow > 0) return onRow
-    const cached = this.runWallClockMs.get(run.id)
-    if (cached !== undefined) return cached
-    try {
-      const row = this.storage.client.prepare(
-        `SELECT detail FROM events WHERE run_id = ? AND kind = 'run.wall_clock_budget' ORDER BY id DESC LIMIT 1`,
-      ).get(run.id) as { detail?: string } | undefined
-      const persisted = row?.detail ? Number((JSON.parse(row.detail) as { maxDurationMs?: unknown }).maxDurationMs) : NaN
-      if (Number.isFinite(persisted) && persisted > 0) {
-        this.runWallClockMs.set(run.id, persisted)
-        return persisted
-      }
-    } catch (err) {
-      this.safeEvent(run.id, 'run.wall_clock_budget_restore_failed', 'Persisted run wall-clock budget could not be restored; re-resolving.', { error: (err instanceof Error ? err.message : String(err)).slice(0, 200) })
-    }
-    let full: Run
-    try { full = 'candidates' in run && 'projectId' in run ? run as Run : this.storage.run(run.id) } catch { return this.maxDurationMs }
-    const approvedHosts = this.approvedOriginsSet(full).size
-    const mountedRepos = this.projectReposMount(full.projectId).mountedRepos.length
-    const resolved = resolveRunWallClockBudget({
-      budgetUsd: full.budgetUsd, approvedHosts, mountedRepos, explicitMs: this.explicitMaxDurationMs,
-    })
-    if (approvedHosts === 0) return resolved.ms
-    this.runWallClockMs.set(run.id, resolved.ms)
-    this.safeEvent(
-      run.id,
-      'run.wall_clock_budget',
-      `Run wall-clock budget ${Math.round(resolved.ms / 60_000)}m (${resolved.source}; ${approvedHosts} host(s), ${mountedRepos} repo(s), $${full.budgetUsd}).`,
-      {
-        maxDurationMs: resolved.ms, source: resolved.source, scaledMs: resolved.scaledMs, hardMaxMs: resolved.hardMaxMs,
-        clamped: resolved.clamped, approvedHosts, mountedRepos, budgetUsd: full.budgetUsd,
-      },
-    )
-    return resolved.ms
-  }
+  /** C2-B single authoritative per-run wall-clock reader (see `RunWallClockBudgets.resolve`). */
+  private runMaxDurationMs(run?: { id: string; maxDurationMs?: number } | null): number { return this.wallClock.resolve(run) }
 
   private isOverlappedFloorAssignment(runId: string, assignmentId: string): boolean {
     if (this.overlappedFloorAssignmentIds.has(assignmentId)) return true
@@ -3743,14 +3684,7 @@ export class Execution {
       } finally {
         this.active.delete(assignment.id)
         claim.release()
-        // Synchronous roster reset as soon as the assignment is terminal (falls back to the dispatch-time run row).
-        try {
-          let boardRun: Run
-          try { boardRun = this.storage.run(run.id) } catch { boardRun = run /* run row gone: settle with the dispatch-time row */ }
-          this.board.finishBoardMember(boardRun, assignment.id)
-        } catch (err) {
-          this.safeEvent(run.id, 'board.member.settle_failed', 'Board member reset after assignment end failed.', { assignmentId: assignment.id, error: (err instanceof Error ? err.message : String(err)).slice(0, 200) })
-        }
+        finishBoardMemberSafely(this.board, this.storage, run, assignment.id, (id, k, m, d) => this.safeEvent(id, k, m, d))
         // Avoid premature mid-wave planner triggers when Wave 2+ still buffers >= maxConc ready steps
         // and this assignment produced no new fact or finding.
         let shouldPlan = true
