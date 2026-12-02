@@ -5,7 +5,7 @@
  * 2. Single-origin runs still bind mounted repo routes/hypotheses cleanly to the sole approved origin.
  * 3. Uniform edge-protected (401-wall) and dead/unreachable (525 / `skippedDeadHosts`) host quarantine:
  *    records a single structured coverage gap (`edge_protected` / `unreachable`) and excludes quarantined
- *    hosts from Wave-1 / high-risk investigation steps unless an authenticated persona is configured.
+ *    hosts from Wave-1 investigation steps unless an authenticated persona is configured.
  * 4. Per-origin soft fairness / concentration guard (`<= 50%` share when sibling live origins have work).
  */
 import assert from 'node:assert/strict'
@@ -16,7 +16,6 @@ import {
   detectQuarantinedOrigins,
   dispatchFrontierWave,
   enforcePerOriginFairness,
-  selectUncoveredHighRiskEndpoints,
   type DispatchLaneStep,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { Execution } from '../src/server/execution.ts'
@@ -332,7 +331,7 @@ describe('P1 #4a: Edge-Protected & Dead Host Quarantine', () => {
     assert.ok(!resWithPersona.activeOrigins.includes('https://dead-525.example'), 'dead 525 host stays quarantined even with personas')
   })
 
-  test('ExecReconPlanner records a single structured coverage gap per quarantined host and blocks Wave-1 / high-risk steps on quarantined origins', async (t) => {
+  test('ExecReconPlanner records a single structured coverage gap per quarantined host and blocks Wave-1 steps on quarantined origins', async (t) => {
     const liveA = 'https://app-live.example'
     const liveB = 'https://api-live.example'
     const edgeWall = 'https://gated-edge.example'
@@ -379,31 +378,6 @@ describe('P1 #4a: Edge-Protected & Dead Host Quarantine', () => {
     const wave1Steps = storage.listChainSteps(runId, run.goalRevision)
     assert.deepEqual(wave1Steps[0]!.sourceOrigins, [liveA])
 
-    // High-risk endpoint coverage seeding must also skip quarantined hosts and concentrate on liveA & liveB.
-    for (const [origin, path] of [
-      [edgeWall, '/api/gated/users/:id'],
-      [deadHost, '/api/dead/billing/:id'],
-      [liveA, '/api/live-a/accounts/:id'],
-      [liveB, '/api/live-b/tokens/:id'],
-    ] as const) {
-      storage.upsertEndpoint({
-        runId: run.id,
-        scopeRevision: run.scopeRevision,
-        origin,
-        method: 'GET',
-        pathTemplate: path,
-        riskScore: 95,
-        source: 'spa_crawl',
-      })
-    }
-    const seeded = planner.queueHighRiskCoverageSteps(
-      storage.run(runId),
-      new Set([edgeWall, deadHost, liveA, liveB]),
-      20,
-      storage.listChainSteps(runId, run.goalRevision),
-      6,
-    )
-    assert.equal(seeded.seeded, 2)
     const allSteps = storage.listChainSteps(runId, run.goalRevision)
     for (const step of allSteps) {
       assert.ok(!step.sourceOrigins.includes(edgeWall), 'quarantined edge_protected host must never receive investigation steps')
@@ -462,44 +436,9 @@ describe('P1 #4a: Per-Origin Soft Fairness / Concentration Guard (<= 50%)', () =
     assert.ok(countSiblings >= 4, `sibling live origins must receive >= 50% (4/8), got ${countSiblings}/8`)
   })
 
-  test('selectUncoveredHighRiskEndpoints and dispatchFrontierWave enforce <=50% per-origin fairness with soft backfill', () => {
+  test('dispatchFrontierWave enforces <=50% per-origin fairness with soft backfill', () => {
     const origin0 = 'https://app0.example'
     const origin1 = 'https://app1.example'
-    const origin2 = 'https://app2.example'
-    const approved = new Set([origin0, origin1, origin2])
-
-    const resourceNames = ['invoices', 'orders', 'users', 'tokens', 'exports', 'billing']
-    const endpoints = [
-      ...resourceNames.map((name, i) => ({
-        origin: origin0,
-        method: 'POST',
-        pathTemplate: `/api/a/${name}`,
-        riskScore: 98 - i,
-      })),
-      ...resourceNames.slice(0, 4).map((name, i) => ({
-        origin: origin1,
-        method: 'POST',
-        pathTemplate: `/api/b/${name}`,
-        riskScore: 86 - i,
-      })),
-      ...resourceNames.slice(0, 4).map((name, i) => ({
-        origin: origin2,
-        method: 'POST',
-        pathTemplate: `/api/c/${name}`,
-        riskScore: 84 - i,
-      })),
-    ]
-
-    const pickedEndpoints = selectUncoveredHighRiskEndpoints({
-      endpoints,
-      approvedOrigins: approved,
-      confirmedPaths: new Set(),
-      coveredRoutes: new Set(),
-      limit: 6,
-    })
-    assert.equal(pickedEndpoints.length, 6)
-    const epCount0 = pickedEndpoints.filter(e => e.origin === origin0).length
-    assert.ok(epCount0 <= 3, `origin[0] must not exceed 50% of high-risk picks (3/6), got ${epCount0}/6`)
 
     const dispatchSteps: DispatchLaneStep[] = [
       ...Array.from({ length: 6 }, (_, i) => ({

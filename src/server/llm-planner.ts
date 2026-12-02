@@ -8,18 +8,16 @@
  */
 import type { z } from 'zod'
 import { plannerResponseSchema as dispatchPlannerResponseSchema, stripJsonFences } from './orchestration/assignments/exec-dispatch.ts'
-import { isProfileHealthy, resolveProfilePoolForRole, type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
-import { providerOptionsFor } from './provider-runtime-policy.ts'
-import { providerPool, type UsageCallback } from './runtime/llm/provider.ts'
+import { type ResolvedModelProfile } from './runtime/llm/model-settings.ts'
+import { type UsageCallback } from './runtime/llm/provider.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from './persona-privilege.ts'
 import { formatBoundRoute, observedAuthFromMatrix } from './boundary/transport/route-binding.ts'
 import {
-  rankCapabilitiesForPlanner, serializeWorldGraph, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
+  rankCapabilitiesForPlanner, type WorldGraphCausalEdge, type WorldGraphEndpointGroup, type WorldGraphFact, type WorldGraphOpenChain, type WorldGraphSnapshot,
 } from './discovery/graph/world-graph.ts'
 
 const DEFAULT_MAX_NEW_STEPS = 8
 const SNAPSHOT_BYTE_BUDGET = 4096
-const PLANNER_MAX_PROVIDER_CALLS = 2
 const RAW_PREVIEW_CHARS = 160
 const TENANCY_PERSONA_CAP = 8
 const TENANCY_TENANT_CAP = 6
@@ -252,7 +250,6 @@ export function buildDeterministicFallbackPlan(input: {
 }
 
 const PLANNER_CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g
-const PLANNER_HTTP_400_RE = /\b400\b|bad\s+request|invalid_request_error|MissingSessionID/i
 const COMPACT_RETRY_BYTE_BUDGET = 4096
 
 /** Strip invalid UTF-16 lone surrogates and ASCII control bytes (preserving `\t`, `\n`, `\r`) so upstream JSON parsers never 400. */
@@ -314,16 +311,7 @@ export function compactWorldGraphForRetry(snapshot: WorldGraphSnapshot): WorldGr
   }
 }
 
-function isPlannerHttp400Error(message: string): boolean {
-  return PLANNER_HTTP_400_RE.test(message)
-}
 
-function selectRetryPoolAfter400(pool: readonly ResolvedModelProfile[], failedPrimaryId?: string): ResolvedModelProfile[] {
-  if (pool.length <= 1 || !failedPrimaryId) return [...pool]
-  const now = Date.now()
-  const otherHealthy = pool.filter(p => p.id !== failedPrimaryId && isProfileHealthy(p, now))
-  return otherHealthy.length > 0 ? otherHealthy : [...pool]
-}
 
 // ---------------------------------------------------------------------------
 // Evidence watermark: suppress redundant zero-step LLM rounds, wake on new evidence
@@ -421,42 +409,8 @@ export function observePlannerEvidence(runId: string, snapshot: WorldGraphSnapsh
   }
 }
 
-/** True when the planner already answered with zero steps at this exact evidence revision. */
-function plannerStalledAtWatermark(runId: string, observation: PlannerEvidenceObservation): boolean {
-  const state = plannerWatermarks.get(runId)
-  return Boolean(state && state.emptyAtRevision !== null && state.emptyAtRevision === observation.revision)
-}
 
-/** Record an LLM round outcome; provider/parse failures never mark a stall (retrying them is legitimate). */
-function recordPlannerRoundOutcome(runId: string, observation: PlannerEvidenceObservation, decision: LlmPlannerDecision): PlannerEvidenceObservation {
-  const state = plannerWatermarks.get(runId)
-  if (!state) return observation
-  if (decision.parseError) {
-    if (observation.delta) state.pendingDelta = observation.delta
-    return observation
-  }
-  if (decision.newSteps.length > 0) {
-    state.emptyAtRevision = null
-    state.consecutiveEmpty = 0
-  } else {
-    state.emptyAtRevision = observation.revision
-    state.consecutiveEmpty += 1
-  }
-  state.lastDone = decision.done
-  return { ...observation, consecutiveEmptyRounds: state.consecutiveEmpty }
-}
 
-/** Zero-provider-call decision for a round whose evidence watermark is unchanged since a zero-step answer. */
-function suppressedPlannerDecision(runId: string, observation: PlannerEvidenceObservation, snapshotBytes: number): LlmPlannerDecision {
-  const state = plannerWatermarks.get(runId)!
-  state.consecutiveEmpty += 1
-  return {
-    mode: 'llm', usedFallback: false, providerCalls: 0, newSteps: [], cancelStepIds: [], done: state.lastDone, parseError: null,
-    droppedSteps: 0, snapshotBytes, rawLength: 0, rawPreview: '', suppressed: true,
-    summary: `suppressed: planner returned no steps at evidence watermark r${observation.revision}; awaiting a new capability, hop, or anomaly`,
-    evidence: { ...observation, consecutiveEmptyRounds: state.consecutiveEmpty },
-  }
-}
 
 const ORIGIN_AUTH_BINDING_GUIDANCE = 'Origin + auth binding (multi-origin run): boundRoutes / declaredOperations bind every route to its full origin and discovered auth scheme (authScheme/authRequirement, observed [auth=...]). Copy that exact origin into chainHops[].origin and the route verbatim into chainHops[].endpoint, and present the matching credential kind for that scheme; never retarget a route onto a sibling origin it was not discovered on.'
 
@@ -506,37 +460,6 @@ export function plannerMessages(input: PlanWithWorldGraphInput, snapshotJson: st
   return { systemPrompt, user: `${header}\nWORLD_GRAPH=${sanitizePlannerText(snapshotJson)}` }
 }
 
-async function streamPlannerAnswer(
-  input: PlanWithWorldGraphInput,
-  pool: ResolvedModelProfile[],
-  prompt: { systemPrompt: string; user: string },
-  sessionId: string,
-): Promise<string> {
-  const primary = pool.find(p => isProfileHealthy(p, Date.now())) ?? pool[0]
-  const { models, model } = providerPool(pool, 'chain-planner', providerOptionsFor(input.runId, 'tactical', 'worker', {
-    profile: primary, signal: input.signal, onUsage: input.onUsage, maxCalls: PLANNER_MAX_PROVIDER_CALLS,
-    onProfileSuccess: input.onProfileSuccess, onProfileFailure: input.onProfileFailure,
-  }))
-  const stream = models.stream(model, {
-    systemPrompt: prompt.systemPrompt,
-    messages: [{ role: 'user', content: prompt.user, timestamp: Date.now() }],
-    tools: [],
-  }, { sessionId })
-  let out = ''
-  for await (const ev of stream) {
-    if (ev.type === 'text_delta' && typeof ev.delta === 'string') out += ev.delta
-  }
-  const res = await stream.result()
-  if (res.stopReason === 'error' || res.stopReason === 'aborted') {
-    throw new Error(clip(res.errorMessage ?? `planner stream ${res.stopReason}`, 240))
-  }
-  if (!out && Array.isArray(res.content)) {
-    out = res.content
-      .filter((p): p is { type: 'text'; text: string } => p.type === 'text' && typeof p.text === 'string')
-      .map(p => p.text).join('')
-  }
-  return out.trim()
-}
 
 /** Parse a planner answer (fenced or bare JSON) into the shared contract with a typed parse error. */
 function parsePlannerAnswer(answer: string): { data: LlmPlannerResponse | null; parseError: LlmPlannerParseError | null } {
@@ -570,49 +493,3 @@ export function decidePlannerAnswer(answer: string, cap: number, snapshotBytes =
   }
 }
 
-/** Closed-loop single-turn planner: deterministic `$0` floor or bounded LLM call with HTTP-400 compacted retry. Never throws. */
-export async function planWithWorldGraph(input: PlanWithWorldGraphInput): Promise<LlmPlannerDecision> {
-  const cap = stepCap(input)
-  const rawSnapshotJson = input.snapshotJson ?? serializeWorldGraph(input.snapshot, input.snapshot.truncation?.byteBudget ?? SNAPSHOT_BYTE_BUDGET)
-  const snapshotJson = sanitizePlannerText(rawSnapshotJson)
-  const base = { cancelStepIds: [] as string[], done: false, parseError: null, droppedSteps: 0, snapshotBytes: Buffer.byteLength(snapshotJson, 'utf8'), rawLength: 0, rawPreview: '' }
-  const pool = input.noLlm ? [] : resolveProfilePoolForRole('tactical', input.profiles)
-  if (pool.length === 0) {
-    const newSteps = buildDeterministicFallbackPlan({ ...input, remainingStepCap: cap })
-    return { ...base, mode: 'deterministic-fallback', usedFallback: true, providerCalls: 0, summary: `deterministic world-graph floor: ${newSteps.length} proposal(s)`, newSteps }
-  }
-  // Evidence watermark (LLM rounds only; the `--no-llm` floor above never reaches here).
-  const observation = observePlannerEvidence(input.runId, input.snapshot)
-  if (plannerStalledAtWatermark(input.runId, observation)) return suppressedPlannerDecision(input.runId, observation, base.snapshotBytes)
-  const decision = await planWithProvider(input, pool, snapshotJson, cap, base, observation.delta)
-  return { ...decision, evidence: recordPlannerRoundOutcome(input.runId, observation, decision) }
-}
-
-async function planWithProvider(
-  input: PlanWithWorldGraphInput, pool: ResolvedModelProfile[], snapshotJson: string, cap: number,
-  base: Pick<LlmPlannerDecision, 'cancelStepIds' | 'done' | 'parseError' | 'droppedSteps' | 'snapshotBytes' | 'rawLength' | 'rawPreview'>,
-  evidenceDelta: PlannerEvidenceDelta | null,
-): Promise<LlmPlannerDecision> {
-  const sessionId = `chain-planner:${input.runId}`
-  let answer = ''
-  try {
-    answer = await streamPlannerAnswer(input, pool, plannerMessages(input, snapshotJson, cap, evidenceDelta), sessionId)
-  } catch (error) {
-    const message = clip(error instanceof Error ? error.message : String(error), 240)
-    if (isPlannerHttp400Error(message) && !input.signal?.aborted) {
-      const compactedSnapshot = compactWorldGraphForRetry(input.snapshot)
-      const compactedJson = sanitizePlannerText(serializeWorldGraph(compactedSnapshot, compactedSnapshot.truncation.byteBudget))
-      const failedPrimary = pool.find(p => isProfileHealthy(p, Date.now())) ?? pool[0]
-      const retryPool = selectRetryPoolAfter400(pool, failedPrimary?.id)
-      try {
-        const retryAnswer = await streamPlannerAnswer(input, retryPool, plannerMessages(input, compactedJson, cap, evidenceDelta), `${sessionId}:compact`)
-        return { ...decidePlannerAnswer(retryAnswer, cap, Buffer.byteLength(compactedJson, 'utf8')), providerCalls: 2 }
-      } catch (retryError) {
-        const retryMessage = clip(retryError instanceof Error ? retryError.message : String(retryError), 240)
-        return { ...base, mode: 'llm', usedFallback: false, providerCalls: 2, summary: '', newSteps: [], parseError: { stage: 'provider', message: retryMessage } }
-      }
-    }
-    return { ...base, mode: 'llm', usedFallback: false, providerCalls: 1, summary: '', newSteps: [], parseError: { stage: 'provider', message } }
-  }
-  return decidePlannerAnswer(answer, cap, base.snapshotBytes)
-}

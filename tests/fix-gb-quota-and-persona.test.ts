@@ -1,8 +1,8 @@
 /**
  * Fast hermetic unit tests for the three universal grey-box planning fixes:
  *   Fix 1: OpenAPI operation-name preservation & balanced declared-operation quota (per-origin + >=40% read/discovery + prefix spread)
- *   Fix 2: Tenant- & auth-aware grey-box persona selection (auth=none entry hops, primary-tenant standard member preference, collection/search GET BOLA filtering)
- *   Fix 3: Grey-box premature `done: true` early-exit guard (< 50% wall budget) with fresh multi-hop wave synthesis
+ *   Fix 2: Tenant- & auth-aware grey-box persona selection (auth=none entry hops, primary-tenant standard member preference)
+ *   Fix 3: Grey-box planner prompt forbids premature `done: true`
  *
  * Every fix is verified for zero app/route hardcoding and strictly 0% effect under `--no-llm` / `capabilityTier === 0`.
  */
@@ -10,26 +10,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   declaredOperationResourcePrefix,
-  extractDeclaredOperations,
   selectBalancedDeclaredOperations,
   type WorldGraphDeclaredOperation,
 } from '../src/server/discovery/graph/world-graph-openapi.ts'
 import { buildWorldGraphSnapshot } from '../src/server/discovery/graph/world-graph.ts'
 import { plannerMessages } from '../src/server/llm-planner.ts'
-import {
-  buildBolaTestQueue,
-  plannerResponseSchema,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import {
-  buildGreyBoxMultiHopProofObligation,
-  buildGreyBoxThreatModelContext,
-  evaluateGreyBoxEarlyExitGuard,
-  filterBolaQueueForCollectionDiscovery,
-  formatCanonicalChainHops,
-  hasAlnumBoundaryToken,
-  MODE_A_COMPOSITE_PROOF_DIRECTIVE,
-  selectGreyBoxChainPersonas,
-} from '../src/server/orchestration/planner/greybox-multihop.ts'
+import { buildGreyBoxMultiHopProofObligation, formatCanonicalChainHops, hasAlnumBoundaryToken, MODE_A_COMPOSITE_PROOF_DIRECTIVE, selectGreyBoxChainPersonas } from '../src/server/orchestration/planner/greybox-multihop.ts'
 import { sortPersonasLowPrivFirst } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { Fact } from '../src/server/store.ts'
 
@@ -57,116 +43,6 @@ function mkFact(overrides: Partial<Fact> = {}): Fact {
     createdAt: Date.now(),
   }
 }
-
-test('Fix 1a: operationName preserved across JSON (#fragment, x-operations, operationId), YAML, and redaction-recovery + threat-model catalog budgets', () => {
-  const jsonSpec = JSON.stringify({
-    openapi: '3.0.3',
-    paths: {
-      '/graphql#listProjects': {
-        post: { security: [{ bearer: [] }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { query: { type: 'string' } } } } } } },
-      },
-      '/graphql#rotateToken': {
-        post: { security: [{ bearer: [] }], requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { mutation: { type: 'string' } } } } } } },
-      },
-      '/rpc/dispatch': {
-        post: { 'x-operations': ['createJob', { name: 'cancelJob' }], security: [{ bearer: [] }] },
-      },
-      '/v1/search/projects': {
-        get: { operationId: 'searchProjects', security: [] },
-      },
-    },
-  })
-  const ops = extractDeclaredOperations({
-    specs: [{ name: 'api.json', kind: 'openapi', origin: ORIGIN_A, content: jsonSpec }],
-    endpoints: [{ origin: ORIGIN_A, method: 'POST', pathTemplate: '/graphql' }],
-    approvedOrigins: [ORIGIN_A],
-  })
-  const gqlOps = ops.filter(op => op.pathTemplate === '/graphql')
-  assert.deepEqual(gqlOps.map(op => op.operationName).sort(), ['listProjects', 'rotateToken'], 'distinct GraphQL #fragment ops preserved and unnamed duplicate absorbed')
-  assert.deepEqual(ops.filter(op => op.pathTemplate === '/rpc/dispatch').map(op => op.operationName).sort(), ['cancelJob', 'createJob'], 'x-operations expanded into distinct operations')
-  assert.equal(ops.find(op => op.pathTemplate === '/v1/search/projects')?.operationName, 'searchProjects', 'operationId preserved')
-
-  // YAML fallback parser preserves #fragment, operationId, and x-operations
-  const yamlSpec = [
-    'openapi: 3.0.3',
-    'paths:',
-    '  /graphql#fetchViewer:',
-    '    post:',
-    '      summary: query viewer',
-    '  /graphql#updateRole:',
-    '    post:',
-    '      summary: mutate role',
-    '  /v1/rpc:',
-    '    post:',
-    '      x-operations: [alphaOp, betaOp]',
-    '  /v1/catalog:',
-    '    get:',
-    '      operationId: listCatalog',
-  ].join('\n')
-  const yamlOps = extractDeclaredOperations({
-    specs: [{ name: 'api.yaml', kind: 'openapi', origin: ORIGIN_A, content: yamlSpec }],
-    approvedOrigins: [ORIGIN_A],
-  })
-  assert.deepEqual(yamlOps.filter(op => op.pathTemplate === '/graphql').map(op => op.operationName).sort(), ['fetchViewer', 'updateRole'])
-  assert.deepEqual(yamlOps.filter(op => op.pathTemplate === '/v1/rpc').map(op => op.operationName).sort(), ['alphaOp', 'betaOp'])
-  assert.equal(yamlOps.find(op => op.pathTemplate === '/v1/catalog')?.operationName, 'listCatalog')
-
-  // Redaction-mangled JSON recovery preserves #fragment operation names
-  const mangledJson = '{ "paths": { "/graphql#exportSecrets": { "post": { "token": [REDACTED] } }, "/graphql#listUsers": { "post": { "ok": true } } }'
-  const recovered = extractDeclaredOperations({
-    specs: [{ name: 'mangled.json', kind: 'openapi', origin: ORIGIN_A, content: mangledJson }],
-    approvedOrigins: [ORIGIN_A],
-  })
-  assert.deepEqual(recovered.map(op => op.operationName).sort(), ['exportSecrets', 'listUsers'])
-
-  // buildGreyBoxThreatModelContext raises maxOperations=120, preview=5000, declaredOperations slice=90, renders #operationName, and stays 0% under --no-llm/tier0/white-box
-  const manyPaths: Record<string, unknown> = {}
-  const segA = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta', 'iota', 'kappa', 'lambda']
-  const segB = ['projects', 'pipelines', 'runners', 'artifacts', 'variables', 'webhooks', 'members', 'tokens', 'policies', 'deployments']
-  let idx = 0
-  for (const a of segA) {
-    for (const b of segB) {
-      manyPaths[`/v1/${a}/${b}`] = {
-        post: {
-          operationId: `create_${a}_${b}`,
-          security: [{ bearerAuth: [] }],
-          requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { name: { type: 'string' }, payloadRef: { type: 'string' }, scopeTag: { type: 'string' } } } } } },
-        },
-      }
-      idx += 1
-    }
-  }
-  assert.equal(idx, 110)
-  manyPaths['/graphql#listProjects'] = {
-    post: {
-      security: [{ bearerAuth: [] }],
-      requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { query: { type: 'string' }, variables: { type: 'object' } } } } } },
-    },
-  }
-  const bigSpec = JSON.stringify({ openapi: '3.0.3', paths: manyPaths })
-  const gbInput = {
-    sourceMounted: false,
-    capabilityTier: 2,
-    profilesCount: 1,
-    approvedOrigins: [ORIGIN_A],
-    specs: [{ name: 'big', kind: 'openapi', origin: ORIGIN_A, content: bigSpec }],
-    endpoints: [],
-    endpointParams: [],
-    apiDependencies: [],
-    personas: [{ handle: 'member_a', roleLabel: 'member', tenantRef: 'org_a', privilege: 'low' }],
-  }
-  assert.equal(buildGreyBoxThreatModelContext({ ...gbInput, capabilityTier: 0 }), null, 'tier 0 returns null')
-  assert.equal(buildGreyBoxThreatModelContext({ ...gbInput, profilesCount: 0 }), null, '--no-llm (0 profiles) returns null')
-  assert.equal(buildGreyBoxThreatModelContext({ ...gbInput, sourceMounted: true }), null, 'white-box returns null')
-
-  const gbCtx = buildGreyBoxThreatModelContext(gbInput)
-  assert.ok(gbCtx)
-  assert.equal(gbCtx!.observation.declaredOperationsCount, 111, 'maxOperations >= 160 (all 111 ops kept)')
-  assert.equal((gbCtx!.observation.declaredOperations as WorldGraphDeclaredOperation[]).length, 111, 'declaredOperations slice >= 120 keeps all 111 ops')
-  const preview = gbCtx!.specs[0]!.preview
-  assert.ok(preview.length > 3200 && preview.length <= 6400, `preview slice raised to 6400 (got ${preview.length})`)
-  assert.ok(preview.includes('POST /graphql#listProjects'), 'operationName rendered in formatted catalog line')
-})
 
 test('Fix 1b: selectBalancedDeclaredOperations enforces per-origin fairness, >=40% read/discovery quota, and distinct resource prefix spread', () => {
   const ops: WorldGraphDeclaredOperation[] = []
@@ -365,34 +241,7 @@ test('Fix 2.2: selectGreyBoxChainPersonas prefers primary-tenant standard member
   assert.equal(noLlm.variantPersona?.handle, 'member_b')
 })
 
-test('Fix 2.3: filterBolaQueueForCollectionDiscovery removes pure search/collection GET discovery routes while keeping genuine item BOLA and event/stream/export surfaces', () => {
-  const personas = [
-    { handle: 'member_a', roleLabel: 'member', tenantRef: 'org_a', privilege: 'member', originAllowlist: [ORIGIN_A] },
-    { handle: 'member_b', roleLabel: 'member', tenantRef: 'org_b', privilege: 'member', originAllowlist: [ORIGIN_A] },
-  ]
-  const rawQueue = buildBolaTestQueue([], personas, new Set([ORIGIN_A]), [
-    { id: 's1', runId: 'r1', origin: ORIGIN_A, method: 'GET', endpoint: '/v1/search/projects', resourceKey: 'projectId', resourceId: 'proj_1', ownerPersona: 'member_a', authenticated: true, mediaType: 'application/json', createdAt: 1, updatedAt: 1 },
-    { id: 's2', runId: 'r1', origin: ORIGIN_A, method: 'GET', endpoint: '/v1/runners/shared/events', resourceKey: 'eventId', resourceId: 'evt_1', ownerPersona: 'member_a', authenticated: true, mediaType: 'application/json', createdAt: 1, updatedAt: 1 },
-    { id: 's3', runId: 'r1', origin: ORIGIN_A, method: 'GET', endpoint: '/user/variables', resourceKey: 'varId', resourceId: 'var_1', ownerPersona: 'member_a', authenticated: true, mediaType: 'application/json', createdAt: 1, updatedAt: 1 },
-    { id: 's4', runId: 'r1', origin: ORIGIN_A, method: 'GET', endpoint: '/api/orders/42', resourceKey: 'orderId', resourceId: '42', ownerPersona: 'member_a', authenticated: true, mediaType: 'application/json', createdAt: 1, updatedAt: 1 },
-    { id: 's5', runId: 'r1', origin: ORIGIN_A, method: 'GET', endpoint: '/api/projects/:id', resourceKey: 'projKey', resourceId: 'proj_99', ownerPersona: 'member_a', authenticated: true, mediaType: 'application/json', createdAt: 1, updatedAt: 1 },
-    { id: 's6', runId: 'r1', origin: ORIGIN_A, method: 'GET', endpoint: '/api/invoices/inv-123', resourceKey: 'invoiceId', resourceId: 'inv-123', ownerPersona: 'member_a', authenticated: true, mediaType: 'application/json', createdAt: 1, updatedAt: 1 },
-  ])
-  assert.equal(rawQueue.length, 6, 'unfiltered buildBolaTestQueue emits all 6 items')
-
-  const filtered = filterBolaQueueForCollectionDiscovery(rawQueue, { sourceMounted: false, capabilityTier: 2 })
-  assert.deepEqual(
-    filtered.map(item => item.endpoint).sort(),
-    ['/api/invoices/inv-123', '/api/orders/42', '/api/projects/:id', '/v1/runners/shared/events'],
-    'pure search/collection GET discovery endpoints dropped; genuine item BOLA and event/stream routes kept',
-  )
-
-  // Strictly 0% effect for capabilityTier === 0 or white-box (sourceMounted === true)
-  assert.equal(filterBolaQueueForCollectionDiscovery(rawQueue, { sourceMounted: false, capabilityTier: 0 }).length, 6)
-  assert.equal(filterBolaQueueForCollectionDiscovery(rawQueue, { sourceMounted: true, capabilityTier: 2 }).length, 6)
-})
-
-test('Fix 3: grey-box plannerMessages + evaluateGreyBoxEarlyExitGuard declines premature done:true (<50% wall) with fresh multi_hop_chain wave, 0% effect under --no-llm/tier0/white-box/>=50%', () => {
+test('Fix 3: grey-box plannerMessages forbids premature done:true while declaredOperations remain; white-box prompt unaffected', () => {
   // 1) plannerMessages instructs grey-box LLM not to return done=true while declaredOperations or unprobed origins remain
   const gbSnapshot = buildWorldGraphSnapshot({
     runId: 'run-1',
@@ -424,84 +273,6 @@ test('Fix 3: grey-box plannerMessages + evaluateGreyBoxEarlyExitGuard declines p
   }, '{}', 4)
   assert.doesNotMatch(wbMsg.systemPrompt, /Do NOT return done=true in grey-box mode/i)
 
-  // 2) evaluateGreyBoxEarlyExitGuard declines premature done:true (< 50% wall budget) and synthesizes 1-3 valid multi_hop_chain steps
-  const declaredOperations: WorldGraphDeclaredOperation[] = [
-    { origin: ORIGIN_A, method: 'GET', pathTemplate: '/v1/search/projects', authRequirement: 'none' },
-    { origin: ORIGIN_A, method: 'POST', pathTemplate: '/v1/tokens/mint', authRequirement: 'bearer', bodyKeys: ['scope'] },
-    { origin: ORIGIN_B, method: 'POST', pathTemplate: '/internal/jobs/execute', authRequirement: 'bearer', bodyKeys: ['token'] },
-    { origin: ORIGIN_C, method: 'PATCH', pathTemplate: '/v1/billing/plan', authRequirement: 'bearer', bodyKeys: ['tier'] },
-  ]
-  const baseGuardInput = {
-    sourceMounted: false,
-    capabilityTier: 2,
-    plannerMode: 'llm' as const,
-    planDone: true,
-    maxDurationMs: 600_000,
-    elapsedMs: 120_000, // 20% < 50%
-    remainingStepBudget: 6,
-    approvedOrigins: [ORIGIN_A, ORIGIN_B, ORIGIN_C],
-    declaredOperations,
-    confirmedRefs: [],
-    existingSteps: [],
-    probedOrigins: [ORIGIN_A],
-    plannedNewSteps: [],
-  }
-
-  const guarded = evaluateGreyBoxEarlyExitGuard(baseGuardInput)
-  assert.equal(guarded.declined, true)
-  assert.equal(guarded.done, false)
-  assert.ok(guarded.synthesizedSteps.length >= 1 && guarded.synthesizedSteps.length <= 3, `bounded 1-3 steps (got ${guarded.synthesizedSteps.length})`)
-  for (const step of guarded.synthesizedSteps) {
-    assert.equal(step.stepKind, 'multi_hop_chain')
-    assert.ok((step.chainHops?.length ?? 0) >= 2, 'ordered chainHops present')
-    assert.ok(step.terminalVulnClass, 'terminalVulnClass present')
-    assert.ok(step.hypothesis.includes('ctx.prove_composite'), 'Mode-A ctx.prove_composite guidance included')
-  }
-  // Every synthesized step passes the authoritative plannerResponseSchema
-  const parsed = plannerResponseSchema.safeParse({
-    summary: 'guarded wave',
-    newSteps: guarded.synthesizedSteps,
-    cancelStepIds: [],
-    done: guarded.done,
-  })
-  assert.equal(parsed.success, true, 'synthesized wave conforms strictly to plannerResponseSchema')
-
-  // Deduplication: re-running with the synthesized steps already in existingSteps will not emit duplicates
-  const existingAfterWave = guarded.synthesizedSteps.map(s => ({
-    title: s.title,
-    hypothesis: s.hypothesis,
-    sourceOrigins: s.origins,
-  }))
-  const secondPass = evaluateGreyBoxEarlyExitGuard({
-    ...baseGuardInput,
-    existingSteps: existingAfterWave,
-    probedOrigins: [ORIGIN_A, ORIGIN_B, ORIGIN_C],
-  })
-  for (const s of secondPass.synthesizedSteps) {
-    assert.ok(!existingAfterWave.some(e => e.title === s.title), 'no duplicate synthesized titles across rounds')
-  }
-
-  // Allows done:true once >= 50% wall budget elapsed
-  const pastHalf = evaluateGreyBoxEarlyExitGuard({ ...baseGuardInput, elapsedMs: 300_000 })
-  assert.equal(pastHalf.declined, false)
-  assert.equal(pastHalf.done, true)
-  assert.equal(pastHalf.synthesizedSteps.length, 0)
-
-  // Strictly 0% effect under --no-llm (deterministic-fallback), capabilityTier === 0, or white-box (sourceMounted)
-  const noLlmRes = evaluateGreyBoxEarlyExitGuard({ ...baseGuardInput, plannerMode: 'deterministic-fallback' })
-  assert.equal(noLlmRes.declined, false)
-  assert.equal(noLlmRes.done, true)
-  assert.equal(noLlmRes.synthesizedSteps.length, 0)
-
-  const tier0Res = evaluateGreyBoxEarlyExitGuard({ ...baseGuardInput, capabilityTier: 0 })
-  assert.equal(tier0Res.declined, false)
-  assert.equal(tier0Res.done, true)
-  assert.equal(tier0Res.synthesizedSteps.length, 0)
-
-  const whiteBoxRes = evaluateGreyBoxEarlyExitGuard({ ...baseGuardInput, sourceMounted: true })
-  assert.equal(whiteBoxRes.declined, false)
-  assert.equal(whiteBoxRes.done, true)
-  assert.equal(whiteBoxRes.synthesizedSteps.length, 0)
 })
 
 test('hasAlnumBoundaryToken & inferPrimaryTenant: boundary matching edge cases (alnum non-match, punctuation boundary, case-insensitivity, literal metachars)', () => {

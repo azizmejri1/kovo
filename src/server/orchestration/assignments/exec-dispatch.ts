@@ -1,6 +1,4 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { cpus as osCpus, freemem as osFreemem } from 'node:os'
 import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
 import {
@@ -13,7 +11,6 @@ import {
 import { matchesMultiHopStepSignal, wallClockSettlementMs } from '../../runtime/agent/agent-prompts.ts'
 import {
   classifyHostTier,
-  routeStepToSpecialist,
   type CodeAuditSuspectData,
   type HostTier,
   type PersonaResourceQueueItem,
@@ -27,7 +24,6 @@ import {
 } from '../../capability-ledger.ts'
 import { isClosedRootViolationStep, normalizeEndpointTemplate } from '../../core/dedup/index.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'; import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
-import { classifyPersonaPrivilege } from '../../persona-privilege.ts'
 import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
 import type { ExecCoordinatorTask } from '../exec-exchange.ts'
 import { classifyProviderFailure, type ProviderFailureError, type ProviderFailureKind } from '../../runtime/llm/provider.ts'
@@ -55,11 +51,9 @@ import {
 } from '../../frontier-scheduler.ts'
 import { collectOpenChainHypotheses, evaluateOpenChainHold, parseDeclaredChainHops, rankSuspectsByPriority, type OpenChainHoldDecision } from '../../discovery/graph/world-graph.ts'
 import {
-  decideNext,
   extractChainHops,
   type ChainHop,
   type CoordinatorFact,
-  type SchedulerDecision,
 } from '../../graph-coordinator.ts'
 import type { LabTargetHandle } from '../../lab-runner.ts'
 import { selectRankedProbeTargets, type Phase0ProbePlanSummary } from '../frontier/probe-plan.ts'
@@ -68,27 +62,21 @@ import { resolveRunSafetyBudgets, type RunSafetyBudgets } from '../../run-safety
 import {
   chainStepRetryableStatuses,
   chainStepTerminalStatuses,
-  isRetryableStepStatus,
   isTerminalStepStatus,
   stepBlocksDependent,
-  type ChainStepRetryableStatus,
   type ChainStepStatus,
   type ChainStepTerminalStatus,
 } from '../../../step-status.ts'
 import { findings } from '../../storage/schema.ts'
 import { dedupeCodeAuditSuspects } from '../../discovery/audit/semantic-audit.ts'
 import {
-  isOpaqueResourceId,
   type ChainStep,
   type Fact,
-  type ResourceSampleRow,
   type Run,
   type Store,
 } from '../../store.ts'
-import { createAssignmentLedger, createAssignmentPipeline } from './index.ts'; import { hasActiveSourceAuditContext, isClosedOrRefutedAuditFact, isSingleRouteHrcStub, maintainGreyBoxDispatchQueue } from '../planner/greybox-coverage.ts'
+import { createAssignmentLedger, createAssignmentPipeline } from './index.ts'; import { hasActiveSourceAuditContext, isClosedOrRefutedAuditFact, isSingleRouteHrcStub } from '../planner/greybox-coverage.ts'
 
-/** Bounded probe breadth per lane. The cap is a request-budget decision, not a store-read limit. */
-export const DETERMINISTIC_PROBE_CAP = 150
 export const ENGINE_PROBE_CAP = 220
 
 export interface ProbeSelection<T> {
@@ -249,7 +237,6 @@ export const hardChainStepsCeiling = 300
 /** Legacy K=6 label retained for observability tests; it is no longer a halt threshold. */
 export const diminishingReturnsDryThreshold = 6
 
-export const plannerDebounceMs = 1_200
 export const intentLeaseMs = 30 * 60_000
 /** Hard ceiling for Phase A (the sequential deterministic floor that runs before agents). */
 export const deterministicFloorMaxWallClockMs = 180_000
@@ -329,13 +316,6 @@ export function resolveDeterministicSweepMode(
   return parseSweepMode(option, env, 'off')
 }
 
-/** v6 Phase 1: Layer-2 deterministic floor is always-on unless explicitly disabled. */
-export function resolveFloorLaneMode(
-  option?: boolean | 'always',
-  env: NodeJS.ProcessEnv = process.env,
-): DeterministicSweepMode {
-  return parseSweepMode(option, env, 'on')
-}
 /** Page a Store listing to exhaustion; the coordinator never plans from a fixed-size snapshot. */
 export function collectAllPages<T>(
   fetchPage: (offset: number, limit: number) => readonly T[],
@@ -374,102 +354,6 @@ export interface CoordinatorSchedulerState {
   inFlightInvestigations?: number
 }
 
-/**
- * Deterministic v6/v7/v8 scheduler guard: budget, requests, wall clock, K=2 empty rounds,
- * v8 frontier-progress continuation (verified HopReceipt reach expansion continues waves even
- * before terminal confirmation), improving-round precision stop, and done+OOB drain.
- */
-export function coordinatorSchedulerDecision(state: CoordinatorSchedulerState): SchedulerDecision {
-  const decision = decideNext({
-    budgetExhausted: state.budgetExhausted,
-    requestsLeft: state.budgetRequests > 0 ? state.budgetRequests - state.spentRequests : null,
-    wallClockLeft: state.maxDurationMs > 0 ? state.startedAt + state.maxDurationMs - Date.now() : null,
-    consecutiveEmptyPlannerRounds: state.emptyRounds ?? 0,
-    coordinatorDone: state.coordinatorDone === true,
-    pendingOob: state.pendingOob ?? 0,
-  })
-  // Lever 1: planner `done` never ends a run while high-priority work (incl. open chains / deferred suspects) remains.
-  if (decision.decision === 'stop' && decision.reason === 'coordinator_done' && state.highPriorityQueueEmpty === false) {
-    return { decision: 'continue', reason: 'continue', detail: 'Coordinator reported done, but high-priority work (open chain hypotheses or deferred suspects) remains.' }
-  }
-  // K=2 empty rounds never pre-empt high-priority work that workers are still executing (their evidence re-wakes the planner).
-  if (decision.reason === 'diminishing_returns' && state.highPriorityQueueEmpty === false && (state.inFlightInvestigations ?? 0) > 0) {
-    return { decision: 'continue', reason: 'continue', detail: `${state.emptyRounds ?? 0} empty planner round(s), but ${state.inFlightInvestigations} investigation worker(s) are still executing high-priority work.` }
-  }
-  if (decision.decision === 'stop') return decision
-  const pending = state.pendingOob ?? 0
-  // A done coordinator with OOB subscriptions still draining keeps running (decideNext returned
-  // `continue` here), so the precision stop must not pre-empt the callback drain.
-  if (state.coordinatorDone === true && pending > 0) return decision
-  // v8 M3 frontier-progress termination: verified HopReceipt reach expansion keeps waves running
-  // even before terminal CompositeProofReceipt confirmation.
-  if (
-    (state.verifiedHopReachExpansions ?? 0) > 0
-    || (state.frontierDecision?.decision === 'continue' && state.frontierDecision.reason === 'frontier_progress')
-  ) {
-    return {
-      decision: 'continue',
-      reason: 'continue',
-      detail: state.frontierDecision?.detail
-        ?? `Continuing: ${state.verifiedHopReachExpansions ?? 1} host-verified HopReceipt reach expansion(s) advanced the causal frontier.`,
-    }
-  }
-  const frontierStopEligible = state.frontierDecision?.decision === 'stop'
-    && state.highPriorityQueueEmpty === true
-    && (
-      state.frontierDecision.reason !== 'frontier_exhausted'
-      || (state.completedSinceLastRound ?? 1) > 0
-      || (state.consecutiveDryRounds ?? 0) > 0
-    )
-  if (frontierStopEligible && state.frontierDecision) {
-    return {
-      decision: 'stop',
-      reason: 'diminishing_returns',
-      detail: state.frontierDecision.detail,
-    }
-  }
-  const dryRounds = state.consecutiveDryRounds ?? 0
-  if (state.highPriorityQueueEmpty === true && dryRounds >= DRY_ROUND_LIMIT) {
-    return {
-      decision: 'stop',
-      reason: 'diminishing_returns',
-      detail: `High-priority queue drained and ${dryRounds} consecutive dry round(s) produced no new runtime_confirmed finding or chain primitive.`,
-    }
-  }
-  return decision
-}
-
-/**
- * Advance the planner's dry-round streak without false-dry kills:
- *  - Round 1 seeds initial agentic work before any specialist wave has run (`-> 0`).
- *  - A mid-wave round with zero newly completed investigation assignments has no new worker
- *    evidence to judge yet, so preserve the existing streak rather than incrementing it.
- *  - Any new runtime confirmation, chain primitive, or v8 verified HopReceipt reach expansion
- *    resets the streak to 0.
- *  - Keeps `DRY_ROUND_LIMIT = 2` intact once real completed waves stop advancing the frontier.
- */
-export function nextPlannerDryRounds(input: {
-  roundNo: number; previousDryRounds: number; newRuntimeConfirmed: number; newChainPrimitives: number
-  completedInvestigations: number; previousCompletedInvestigations: number; verifiedHopReachExpansions?: number
-}): number {
-  if (input.newRuntimeConfirmed + input.newChainPrimitives + (input.verifiedHopReachExpansions ?? 0) > 0) return 0
-  if (input.roundNo <= 1) return 0
-  if (input.completedInvestigations <= input.previousCompletedInvestigations) return input.previousDryRounds
-  return input.previousDryRounds + 1
-}
-
-/** K=2 empty-planner streak: a watermark-suppressed (0 provider calls) or cap-starved LLM round holds the streak; only a real empty round counts. */
-export function nextPlannerEmptyRounds(input: { previous: number; addedCount: number; llmRound: boolean; suppressed?: boolean; remainingStepCap: number }): number {
-  if (input.addedCount > 0) return 0
-  return input.llmRound && (input.suppressed === true || input.remainingStepCap <= 0) ? input.previous : input.previous + 1
-}
-
-/** 2-wave planner dispatch capacity (`>= 12` or `workerConcurrency * 2`, clamped to remaining budget). */
-export function plannerWaveDispatchCap(workerConcurrency: number, remainingBudget: number): number {
-  const conc = Math.max(1, Math.min(maxWorkerConcurrency, workerConcurrency || defaultWorkerConcurrency))
-  return Math.max(0, Math.min(Math.max(12, conc * 2), remainingBudget))
-}
-
 export type LlmPlannerGateReason =
   | 'milestone_forced'
   | 'queue_draining'
@@ -498,25 +382,6 @@ export interface LlmPlannerGateInput {
 }
 
 export interface LlmPlannerGateDecision { invokeLlm: boolean; reason: LlmPlannerGateReason }
-
-/**
- * Pure gate preventing redundant 10-turn LLM planner storms when the dispatch queue is already
- * saturated (`readyStepCount >= waveBufferTarget`). Cheap deterministic synthesis (Tier-A,
- * det-leads, `dispatchChainRound`, BOLA matrix, second-order surfaces) still runs immediately;
- * the LLM session runs only when queue depth drops below buffer or a high-signal milestone fires.
- */
-export function shouldInvokeLlmPlanner(input: LlmPlannerGateInput): LlmPlannerGateDecision {
-  const ready = Math.max(0, Math.floor(input.readyStepCount))
-  const active = Math.max(0, Math.floor(input.activeWorkerCount))
-  const target = Math.max(1, Math.floor(input.waveBufferTarget))
-  if (input.forceMilestone === true) return { invokeLlm: true, reason: 'milestone_forced' }
-  if (input.queueEmptyOrDraining === true || (ready === 0 && active === 0)) return { invokeLlm: true, reason: 'queue_draining' }
-  if ((input.newConfirmedFindings ?? 0) > 0) return { invokeLlm: true, reason: 'milestone_confirmed_finding' }
-  if ((input.newCrossOriginCapabilities ?? 0) > 0) return { invokeLlm: true, reason: 'milestone_cross_origin_capability' }
-  if (ready < target) return { invokeLlm: true, reason: input.roundNo <= 1 ? 'round_one_bootstrap' : 'queue_below_buffer' }
-  if ((input.openProofGaps ?? 0) > 0 && ready < target * 2) return { invokeLlm: true, reason: 'milestone_open_proof_gap' }
-  return { invokeLlm: false, reason: 'queue_saturated_deferred' }
-}
 
 /** Rehydrate typed `ChainHop` artifacts from untainted parent/store facts. */
 export function readChainHopsFromFacts(
@@ -758,10 +623,6 @@ export class FrontierWaveController {
 }
 
 export const compactText = (value: string, max = 160): string => value.length <= max ? value : `${value.slice(0, max - 1)}…`
-export const compactChainTitle = (hypothesis: string): string => {
-  const head = hypothesis.split(' — ')[0] ?? hypothesis
-  return compactText(head.trim() || 'Chain hypothesis', 160)
-}
 
 /** clamp(24, crownJewels*2 + suspects, 200); grey-box runs with surface but no SAST suspects get a surface-scaled 80-step floor. */
 export function computeDynamicStepBudget(storage: Store, runId: string, opts: { greyBox?: boolean } = {}): number {
@@ -771,12 +632,6 @@ export function computeDynamicStepBudget(storage: Store, runId: string, opts: { 
   if (opts.greyBox === true && suspects === 0 && endpoints.length > 0) return Math.max(80, Math.min(200, crownJewels * 3 + Math.ceil(endpoints.length * 0.4)))
   return Math.max(24, Math.min(200, crownJewels * 2 + suspects))
 }
-/** Canceled rows and `[continuation #N]` / `[retry #N]` follow-ups (`chain_continuation:` / `cq5:retry:` skills) never spend `dynamicStepBudget`. */
-export const isBudgetConsumingChainStep = (step: Pick<ChainStep, 'status' | 'title' | 'skills'>): boolean => step.status !== 'canceled'
-  && !/\[(?:continuation|retry)\s*#\d+\]/i.test(step.title) && !step.skills.some(s => s.startsWith('chain_continuation:') || s.startsWith('cq5:retry:'))
-/** Remaining `dynamicStepBudget` headroom for new top-level steps, still bounded by `hardChainStepsCeiling` total rows. */
-export const remainingChainStepBudget = (budget: number, steps: readonly Pick<ChainStep, 'status' | 'title' | 'skills'>[]): number =>
-  Math.max(0, Math.min(budget - steps.filter(isBudgetConsumingChainStep).length, hardChainStepsCeiling - steps.length))
 
 export function computeMultiTrialFanout(
   run: Pick<Run, 'multiTrialEnabled' | 'workerConcurrency'>,
@@ -913,31 +768,12 @@ export function normalizeDispatchStopReason(reason: string | null | undefined): 
 
 export const TERMINAL_CHAIN_STEP_STATUSES: ReadonlySet<ChainStepStatus> = new Set<ChainStepStatus>(chainStepTerminalStatuses)
 export const RETRYABLE_CHAIN_STEP_STATUSES: ReadonlySet<ChainStepStatus> = new Set<ChainStepStatus>(chainStepRetryableStatuses)
-export const MAX_RETRYABLE_STEP_RETRIES = 1
 
 export function isTerminalChainStepStatus(status: string): status is ChainStepTerminalStatus {
   return isTerminalStepStatus(status)
 }
 
-export function isRetryableChainStepStatus(status: string): status is ChainStepRetryableStatus {
-  return isRetryableStepStatus(status)
-}
-
 export type WorkerSessionExitStatus = 'completed' | 'turn_limit' | 'nudged_out' | 'wall_clock_rotated'
-
-/** Map an agent session's exit status to its exact typed terminal `chain_steps.status`. */
-export function mapSessionStatusToStepStatus(sessionStatus: WorkerSessionExitStatus): ChainStepTerminalStatus {
-  switch (sessionStatus) {
-    case 'completed':
-      return 'complete'
-    case 'turn_limit':
-      return 'turn_capped'
-    case 'nudged_out':
-      return 'nudged_out'
-    case 'wall_clock_rotated':
-      return 'rotated_partial'
-  }
-}
 
 /** Classify an uncaught worker error into `model_failure` vs `infra_failed` via the single typed provider classifier. */
 export function classifyWorkerErrorToStepStatus(error: unknown): 'model_failure' | 'infra_failed' {
@@ -967,52 +803,6 @@ export interface TransientProviderRetryDecision {
   reason: string
   retryKey: string
   failureKind: ProviderFailureKind
-}
-
-/**
- * Pure bounded transient-provider retry gate (`R2-13`).
- *
- * Enforces:
- * - Only retryable transient provider kinds (`rate_limited`, `server`, `stall`, `stream_drop`).
- * - Target-safety idempotency invariant: mid-stream retry (`failure.emitted === true`) is
- *   allowed ONLY when `toolCallsExecutedInTurn === 0` on the dropped turn.
- * - Strict 1-retry-per-key cap (`MAX_RETRYABLE_STEP_RETRIES`) charged to `RunSafetyBudgets`.
- */
-export function evaluateTransientProviderRetry(
-  input: TransientProviderRetryInput,
-): TransientProviderRetryDecision {
-  const { failure, retryKey } = input
-  if (!failure.retryable) {
-    return { retry: false, reason: 'non_retryable_failure', retryKey, failureKind: failure.kind }
-  }
-  if (failure.emitted && input.toolCallsExecutedInTurn > 0) {
-    return { retry: false, reason: 'midstream_tool_call_executed', retryKey, failureKind: failure.kind }
-  }
-  if (
-    input.stepSkills.includes('r213:provider_retry:1')
-    || input.stepSkills.includes('cq5:retry:1')
-    || (input.stepTrialIndex ?? 0) > 0
-    || input.assignmentAttempt >= MAX_RETRYABLE_STEP_RETRIES
-    || input.priorKeyRetries >= MAX_RETRYABLE_STEP_RETRIES
-  ) {
-    return { retry: false, reason: 'retry_cap_reached', retryKey, failureKind: failure.kind }
-  }
-  if (input.runStatus !== 'running' || input.runPhase !== 'investigation') {
-    return { retry: false, reason: 'run_not_investigating', retryKey, failureKind: failure.kind }
-  }
-  if (input.budgetExhausted) {
-    return { retry: false, reason: 'budget_exhausted', retryKey, failureKind: failure.kind }
-  }
-  if (input.requestBudgetExhausted) {
-    return { retry: false, reason: 'request_budget_exhausted', retryKey, failureKind: failure.kind }
-  }
-  if (input.wallClockExhausted) {
-    return { retry: false, reason: 'wall_clock_exhausted', retryKey, failureKind: failure.kind }
-  }
-  if (input.existingStepCount + input.runProviderRetries >= input.effectiveStepCap) {
-    return { retry: false, reason: 'step_budget_exhausted', retryKey, failureKind: failure.kind }
-  }
-  return { retry: true, reason: 'transient_retry_allowed', retryKey, failureKind: failure.kind }
 }
 
 /** Structured `(origin, METHOD, route, class)` target bound at chain-step creation. */
@@ -1166,19 +956,6 @@ export function dispatchableReadySteps<T extends DispatchFunnelStep>(
     && !isStepOriginUnavailable(step, unavailableOrigins)
     && (step.status === 'ready' || (step.status === 'pending' && !blocked.has(step.id))),
   )
-}
-
-/**
- * Single quarantine- and terminal-status-aware activity predicate (`R4-H-12` / `R4-H-13`).
- * True iff at least one step is actively `running` or dispatchable per {@link dispatchableReadySteps}.
- */
-export function hasActiveInvestigationSteps(
-  steps: readonly DispatchFunnelStep[],
-  knownFactIds?: ReadonlySet<string>,
-  unavailableOrigins?: ReadonlySet<string>,
-): boolean {
-  if (steps.some(step => step.status === 'running')) return true
-  return dispatchableReadySteps(steps, knownFactIds, unavailableOrigins).length > 0
 }
 
 export interface ReconcileUnavailableOriginStepsInput {
@@ -1461,69 +1238,6 @@ export interface PassOneCoverage {
 }
 
 /**
- * Pass-1 coverage: what remains genuinely first-pass at a would-be stop. When `step.covered` is
- * supplied (the CQ-5 product contract), ONLY `proved` / `gap_coded` completions count as covered;
- * capped/failed/rotated/nudged/in-flight steps stay uncovered so lost work is never misclassified
- * as a clean negative. Deterministic ordering (sorted) so the metric is stable.
- */
-export function passOneCoverage(input: {
-  tierAEndpoints: readonly string[]
-  steps: readonly PassOneCoverageStep[]
-}): PassOneCoverage {
-  const coveredKeys = new Set<string>()
-  const coveredRoutes = new Set<string>()
-  const coveredMethodRoutes = new Set<string>()
-  for (const step of input.steps) {
-    const isCovered = step.covered !== undefined ? step.covered : step.dispatched
-    if (!isCovered) continue
-    for (const key of step.keys) coveredKeys.add(key)
-    for (const route of step.routes) coveredRoutes.add(route)
-    for (const target of step.structuredTargets ?? []) {
-      const method = (target.method || 'ANY').toUpperCase()
-      const normRoute = normalizeEndpointTemplate(target.route.split(/[?#]/, 1)[0] ?? target.route)
-      coveredKeys.add(structuredCoverageKey(target))
-      coveredKeys.add(reinvestigationKey(normRoute, target.vulnClass))
-      coveredRoutes.add(normRoute)
-      coveredMethodRoutes.add(`${method} ${normRoute}`)
-    }
-  }
-  const uncoveredTierAEndpoints = [...new Set(input.tierAEndpoints)]
-    .filter(endpoint => {
-      const parts = endpoint.trim().split(/\s+/)
-      const method = parts.length >= 2 ? parts[0]!.toUpperCase() : ''
-      const rawPath = parts.length >= 2 ? parts.slice(1).join(' ') : endpoint.trim()
-      const normPath = normalizeEndpointTemplate(rawPath.split(/[?#]/, 1)[0] ?? rawPath)
-      if (method && coveredMethodRoutes.has(`${method} ${normPath}`)) return false
-      if (coveredMethodRoutes.has(`ANY ${normPath}`)) return false
-      return ![...coveredRoutes].some(route => {
-        const normRoute = normalizeEndpointTemplate(route.split(/[?#]/, 1)[0] ?? route)
-        return normRoute === normPath || route === endpoint
-      })
-    })
-    .sort()
-  const firstPass = new Set<string>()
-  for (const step of input.steps) {
-    const isCovered = step.covered !== undefined ? step.covered : step.dispatched
-    if (!step.dispatchable || isCovered) continue
-    if (step.structuredTargets && step.structuredTargets.length > 0) {
-      for (const target of step.structuredTargets) {
-        const sKey = structuredCoverageKey(target)
-        const rKey = reinvestigationKey(target.route, target.vulnClass)
-        if (!coveredKeys.has(sKey) && !coveredKeys.has(rKey)) firstPass.add(sKey)
-      }
-      continue
-    }
-    for (const key of step.keys) {
-      if (!coveredKeys.has(key)) firstPass.add(key)
-    }
-  }
-  return {
-    uncoveredTierAEndpoints,
-    uninvestigatedFirstPassClasses: [...firstPass].sort(),
-  }
-}
-
-/**
  * v7 coverage guard: never honour a dry-round/coordinator-done stop while dispatchable planned
  * work can still use a free worker slot. Budget/request/wall-clock exhaustion is terminal and is
  * reported as such (those steps are unaffordable, not stranded), and a genuinely empty queue (or a
@@ -1590,58 +1304,16 @@ export function circuitBreakAction(input: {
   return allTripped ? 'pause_run' : 'block_origin'
 }
 
-// ============================================================================
-// v6 Phase B F2 — dispatch policy
-//
-// The Phase-B diagnosis found that four `det_lead` upgrade steps (created at priority 88) consumed
-// 80% of the agentic wall clock while 8/11 unconfirmed target classes never received a probe. Two
-// independent rules fix the ordering without weakening verification:
-//
-//  1. a deterministic lead is only promoted when it carries contrast evidence (a control that did
-//     not collapse, or a near-miss from a verification attempt), and
-//  2. the scheduler fills slots round-robin across lanes, with at most
-//     {@link DET_LEAD_CONCURRENT_CAP} lead assignments in flight at a time.
-//
-// The pure helpers below are exported so the scheduler contract is testable without a live run.
-// ============================================================================
-
-/** det_lead upgrades sit *below* unproven class/route steps (planner steps start at 60). */
-export const DET_LEAD_STEP_PRIORITY = 55
 /** At most this many det_lead upgrade assignments may be in flight concurrently. */
 export const DET_LEAD_CONCURRENT_CAP = 2
-/**
- * Tier-A Program-Graph leads (code dataflow slice on a live route) outrank generic work and are
- * exempt from the generic concurrent-lead cap: all of them must be dispatched in Round 1's first
- * slots, never gated behind class/route steps and never killed by a dry-round stop.
- */
-export const TIER_A_STEP_PRIORITY = 90
-/** Hard per-run cap on Tier-A lead steps seeded from Program-Graph facts (black-box/default). */
-export const TIER_A_MAX_SEEDED_STEPS = 6
-/** Expanded Tier-A white-box cap when repository source is mounted (`sourceDir` / `mountedRepos`). */
-export const WHITEBOX_TIER_A_MAX_SEEDED_STEPS = 16
 /** Maximum initial priority for generic black-box recon steps when source repos are mounted. */
 export const WHITEBOX_BLACKBOX_CAP_PRIORITY = 65
-/** Up to this many interesting BOLA queue items are injected into a single assignment prompt. */
-export const ASSIGNMENT_BOLA_QUEUE_MAX_ITEMS = 10
-/** Hard byte ceiling for the per-assignment BOLA queue slice (was 53 KB for the full queue). */
-export const ASSIGNMENT_BOLA_QUEUE_MAX_BYTES = 4096
 /**
  * v7 precision guard: a `(normalizedRoute, vulnClass)` pair may be re-investigated at most this
  * many times unless new chain-primitive/parent evidence unlocks another pass. Tail-scraping the
  * same route/class is the dominant source of late-run false positives.
  */
 export const REINVESTIGATION_CAP = 2
-/** Stop the planner after this many consecutive rounds with no new confirmed finding/chain primitive. */
-export const DRY_ROUND_LIMIT = 2
-
-/** Canonical `(normalizedRoute, vulnClass)` key for the reinvestigation guard. */
-export function reinvestigationKey(route: string, vulnClass: string): string {
-  const raw = (route ?? '').trim()
-  const withoutMethod = raw.replace(/^[A-Za-z]+\s+/, '')
-  const canonicalRoute = normalizeEndpointTemplate(withoutMethod.split(/[?#]/, 1)[0] ?? withoutMethod)
-  const canonicalClass = confirmedCategoryFamily((vulnClass ?? '').trim() || 'unknown')
-  return `${canonicalRoute}\u0000${canonicalClass}`
-}
 
 export interface ReinvestigationVerdict {
   /** False means the scheduler must not queue another pass for this route/class. */
@@ -1694,90 +1366,10 @@ export class ReinvestigationGuard {
   }
 }
 
-/**
- * Whether a det_lead's evidence unlocks another investigation of the same route/class: a chain
- * primitive or parent evidence id means the assignment is escalating, not re-scraping.
- */
-export function detLeadUnlocksReinvestigation(data: Record<string, unknown> | null | undefined): boolean {
-  if (!data) return false
-  if (typeof data.chainPrimitiveKind === 'string' && data.chainPrimitiveKind.trim()) return true
-  if (typeof data.chainPrimitive === 'string' && data.chainPrimitive.trim()) return true
-  if (Array.isArray(data.parentEvidenceIds) && data.parentEvidenceIds.length > 0) return true
-  if (Array.isArray(data.evidenceExchangeIds) && data.evidenceExchangeIds.length > 0) return true
-  return false
-}
-
 /** A lead only reaches the scheduler when a control contrast / near-miss exists. */
 export interface DetLeadEvidenceGate {
   admitted: boolean
   reason: string
-}
-
-/**
- * Reject shapes where the "signal" is explained by the control (idempotent 2xx, nonexistent-id
- * acceptance, duplicate) rather than a real differential. Until the tightened `detlane-leads`
- * contract lands, this consumes the existing `verifyFailureReason`/`failureReason` plus explicit
- * `controlPassed` / `nearMiss` / `contrast` flags so the stricter contract plugs in unchanged.
- */
-export function detLeadEvidenceGate(data: Record<string, unknown> | null | undefined): DetLeadEvidenceGate {
-  if (!data || data.kind !== 'det_lead') return { admitted: false, reason: 'not_a_det_lead' }
-  if (data.controlPassed === false) return { admitted: false, reason: 'control_collapsed' }
-  if (data.contrast === false || data.differsFromControl === false) return { admitted: false, reason: 'no_contrast' }
-  // A Program-Graph white-box lead carries a bounded dataflow slice (route -> hops -> sink),
-  // sibling RBAC/middleware policy diff, or static secret/IaC lead as its evidence: it is
-  // admit-eligible without the runtime control contrast a black-box det_lead requires.
-  if (data.source === 'program_graph') {
-    const slice = data.codeSlice as { hops?: unknown } | undefined
-    if (slice && Array.isArray(slice.hops) && slice.hops.length > 0) {
-      return { admitted: true, reason: 'code_dataflow_slice' }
-    }
-    if ((Array.isArray(data.guardDiff) && data.guardDiff.length > 0) || data.policyDiff === true) {
-      return { admitted: true, reason: 'rbac_policy_diff' }
-    }
-    if (data.staticLeadKind === 'secret' || data.staticLeadKind === 'iac') {
-      return { admitted: true, reason: 'static_secret_or_iac' }
-    }
-    return { admitted: false, reason: 'code_slice_missing' }
-  }
-  // `detlane-leads` contract: emitted leads carry the promotion evidence that justified them. The
-  // three kinds are exactly "a boundary was observed but not yet bound into a replay".
-  const evidenceKind = typeof data.leadEvidenceKind === 'string' ? data.leadEvidenceKind : ''
-  if (evidenceKind === 'near_miss' || evidenceKind === 'denied_control' || evidenceKind === 'data_delta') {
-    return { admitted: true, reason: 'failed_control_or_near_miss' }
-  }
-  if (evidenceKind === 'bare_anomaly' || evidenceKind === 'none') {
-    return { admitted: false, reason: 'no_contrast_evidence' }
-  }
-  const failureCode = typeof data.verifyFailureCode === 'string' ? data.verifyFailureCode : ''
-  if (/^(?:status_only|missing_control_differential|control_failed)$/.test(failureCode)) {
-    return { admitted: false, reason: 'no_control_contrast' }
-  }
-  if (/^(?:missing_identifier_binding|missing_state_delta|missing_probe_binding)$/.test(failureCode)) {
-    return { admitted: true, reason: 'failed_control_or_near_miss' }
-  }
-  const failure = typeof data.verifyFailureReason === 'string'
-    ? data.verifyFailureReason
-    : typeof data.failureReason === 'string'
-      ? data.failureReason
-      : ''
-  if (failure) {
-    const collapsed = /control\s*(?:passed\s*[:=]?\s*false)|controlpassed\s*[:=]?\s*false|no\s+contrast|control\s+(?:also|matched|did\s+not\s+differ)|also\s+(?:returned|succeeded)|same\s+(?:result|response|status)|idempoten|non-?existent/i.test(failure)
-    const nearMiss = /near[\s_-]?miss|control\s+(?:diverg|mismatch|differ)|differs?\s+from\s+(?:the\s+)?control|contrast|delta|failed\s+control/i.test(failure)
-    if (collapsed && !nearMiss) return { admitted: false, reason: 'no_control_contrast' }
-    return { admitted: true, reason: 'failed_control_or_near_miss' }
-  }
-  if (data.controlPassed === true || data.nearMiss === true || data.contrast === true || data.differsFromControl === true) {
-    return { admitted: true, reason: 'control_contrast_evidence' }
-  }
-  const anomalies = Array.isArray(data.anomalies) ? data.anomalies : []
-  const contrastAnomaly = anomalies.some(anomaly => {
-    if (!anomaly || typeof anomaly !== 'object') return false
-    const record = anomaly as Record<string, unknown>
-    const tag = typeof record.classification === 'string' ? record.classification : typeof record.type === 'string' ? record.type : ''
-    return /control|contrast|delta|differ|near[\s_-]?miss/i.test(tag)
-  })
-  if (contrastAnomaly) return { admitted: true, reason: 'near_miss_anomaly' }
-  return { admitted: false, reason: 'no_contrast_evidence' }
 }
 
 export type DispatchLane = 'lead' | 'route' | 'workflow' | 'business_logic' | 'race' | 'chain' | 'other'
@@ -1786,9 +1378,6 @@ export type DispatchLane = 'lead' | 'route' | 'workflow' | 'business_logic' | 'r
 export const DISPATCH_LANE_ORDER: readonly Exclude<DispatchLane, 'lead'>[] = [
   'chain', 'route', 'workflow', 'business_logic', 'race', 'other',
 ]
-
-/** Minimum Phase-B worker concurrency when >= 3 distinct primary steps are ready and budget/RPS allow. */
-export const PHASE_B_MIN_CONCURRENCY_FLOOR = 3
 
 export interface EffectivePhaseBConcurrencyInput {
   configuredConcurrency: number
@@ -1806,43 +1395,6 @@ export interface EffectivePhaseBConcurrencyInput {
   maxConcurrency?: number
 }
 
-/**
- * Resolve effective Phase-B specialist concurrency so a low caller default (e.g., cell concurrency
- * `1` passed as `workerConcurrency`) cannot starve a queued multi-hop frontier behind a single
- * worker when >= 3 distinct primary steps are ready and budget/RPS headroom allow parallel slots.
- */
-export function resolveEffectivePhaseBConcurrency(input: EffectivePhaseBConcurrencyInput): number {
-  const ceiling = Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(input.maxConcurrency ?? maxWorkerConcurrency)))
-  const base = Math.max(1, Math.min(ceiling, Math.floor(input.configuredConcurrency || defaultWorkerConcurrency)))
-  const readyPrimary = Math.max(0, Math.floor(input.readyPrimarySteps))
-  const readyChains = Math.max(0, Math.floor(input.readyChainSteps ?? 0))
-  const usdOk = input.budgetUsdRemaining === undefined || input.budgetUsdRemaining > 0.05
-  const reqOk = input.budgetRequestsRemaining === undefined || input.budgetRequestsRemaining >= PHASE_B_MIN_CONCURRENCY_FLOOR * 10
-  const rpsOk = input.maxRpsPerOrigin === undefined || input.maxRpsPerOrigin >= PHASE_B_MIN_CONCURRENCY_FLOOR
-  if (usdOk && reqOk && rpsOk) {
-    if (readyPrimary >= PHASE_B_MIN_CONCURRENCY_FLOOR) {
-      return Math.min(ceiling, Math.max(base, PHASE_B_MIN_CONCURRENCY_FLOOR))
-    }
-    if (readyChains >= 1 && readyPrimary >= 2 && base < 2) {
-      return Math.min(ceiling, 2)
-    }
-  }
-  return base
-}
-
-/** Dynamic AIMD Phase-B worker concurrency defaults & bounds. */
-export const PHASE_B_AIMD_MAX_CEILING = 12
-export const PHASE_B_AIMD_WARM_START = 6
-export const PHASE_B_AIMD_MIN_FLOOR = 2
-export const PHASE_B_AIMD_INCREASE_STEP = 2
-export const PHASE_B_AIMD_CLEAN_WINDOW_MS = 18_000
-export const PHASE_B_AIMD_CLEAN_COMPLETIONS_THRESHOLD = 3
-export const PHASE_B_AIMD_USD_PER_SLOT = 0.15
-/** I/O-bound LLM/HTTP workers use ~30 MB RAM and spend ~85% awaiting LLM/HTTPS I/O; Docker verify slots are bounded separately in `worker-backend.ts`. */
-export const PHASE_B_AIMD_RAM_GB_PER_SLOT = 0.35
-export const PHASE_B_AIMD_CPU_FRACTION = 3
-export const PHASE_B_AIMD_SPAWN_LATENCY_WARN_MS = 8_000
-
 export type PhaseBPressureKind =
   | 'llm_429'
   | 'target_429'
@@ -1851,19 +1403,6 @@ export type PhaseBPressureKind =
   | 'container_spawn_error'
   | 'container_pressure'
 
-/** Read Linux `/proc/meminfo` `MemAvailable` when present (more accurate than `os.freemem()`). */
-export function detectHostAvailableMemoryBytes(): number {
-  try {
-    const meminfo = readFileSync('/proc/meminfo', 'utf8')
-    const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo)
-    if (match) {
-      const kb = Number(match[1])
-      if (Number.isFinite(kb) && kb > 0) return kb * 1024
-    }
-  } catch { /* non-Linux or restricted procfs: fall back to os.freemem() */ }
-  return osFreemem()
-}
-
 /** Parse explicit operator env override (`KOVO_PHASE_B_CONCURRENCY` or `KOVO_WORKER_CONCURRENCY`). */
 export function parseEnvPhaseBConcurrencyOverride(env: NodeJS.ProcessEnv = process.env): number | undefined {
   const raw = env.KOVO_PHASE_B_CONCURRENCY ?? env.KOVO_WORKER_CONCURRENCY
@@ -1871,30 +1410,6 @@ export function parseEnvPhaseBConcurrencyOverride(env: NodeJS.ProcessEnv = proce
   const parsed = Number(raw.trim())
   if (!Number.isFinite(parsed) || parsed <= 0) return undefined
   return Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(parsed)))
-}
-
-/** Auto-compute host I/O-bound LLM worker concurrency ceiling (`llmWorkerHardwareCap`) from CPU cores & available RAM (Docker verify containers are bounded separately). */
-export function computeHostPhaseBConcurrencyCap(input: {
-  cpuCount?: number
-  availMemBytes?: number
-  ceiling?: number
-} = {}): number {
-  const hardCeiling = Math.max(
-    1,
-    Math.min(maxWorkerConcurrency, Math.floor(input.ceiling ?? PHASE_B_AIMD_MAX_CEILING)),
-  )
-  const cpuCount = Math.max(1, Math.floor(input.cpuCount ?? osCpus().length))
-  const availBytes = Math.max(0, input.availMemBytes ?? detectHostAvailableMemoryBytes())
-  const availGb = availBytes / (1024 ** 3)
-  const cpuCap = Math.max(PHASE_B_AIMD_MIN_FLOOR, Math.floor(cpuCount * PHASE_B_AIMD_CPU_FRACTION))
-  const ramCap = Math.max(PHASE_B_AIMD_MIN_FLOOR, Math.floor(availGb / PHASE_B_AIMD_RAM_GB_PER_SLOT))
-  return Math.min(hardCeiling, Math.max(PHASE_B_AIMD_MIN_FLOOR, Math.min(cpuCap, ramCap)))
-}
-
-/** Cap concurrency by remaining USD budget (`>= 1` slot; winds down cleanly as budget depletes). */
-export function computeBudgetPhaseBConcurrencyCap(remainingBudgetUsd?: number): number {
-  if (remainingBudgetUsd === undefined || !Number.isFinite(remainingBudgetUsd)) return Number.POSITIVE_INFINITY
-  return Math.max(1, Math.floor(Math.max(0, remainingBudgetUsd) / PHASE_B_AIMD_USD_PER_SLOT))
 }
 
 export interface PhaseBConcurrencyControllerOptions {
@@ -1920,168 +1435,6 @@ export interface PhaseBConcurrencySnapshot {
   increases: number
   decreases: number
   lastPressureKind: PhaseBPressureKind | null
-}
-
-/**
- * Dynamic AIMD Phase-B specialist concurrency controller.
- * - Auto-computes `hardwareCap` from host CPUs/available RAM (ceiling 12 on 16c/11GiB hosts).
- * - Starts warm at `min(6, hardwareCap)` so Wave 1 fills immediately.
- * - Additive Increase (`+2` up to `effectiveMaxCap`) after a clean window (~18s or clean completions
- *   with zero LLM 429s, low target 5xx/timeout rate, and healthy container spawn latency).
- * - Multiplicative Decrease (`max(2, floor(current / 2))`) immediately on pressure.
- * - Dynamically winds down when remaining USD budget shrinks (`floor(remainingUsd / 0.15)`).
- * - Explicit env/CLI override always wins.
- */
-export class PhaseBConcurrencyController {
-  readonly hardwareCap: number
-  get llmWorkerHardwareCap(): number { return this.hardwareCap }
-  readonly override: number | null
-  private readonly cleanWindowMs: number
-  private readonly cleanCompletionsThreshold: number
-  private readonly now: () => number
-  private current: number
-  private windowStartedAt: number
-  private cleanCompletionsInWindow = 0
-  private targetOutcomesInWindow = 0
-  private targetErrorsInWindow = 0
-  private pressureEventsInWindow = 0
-  private maxSpawnLatencyInWindowMs = 0
-  private pressureCount = 0
-  private increases = 0
-  private decreases = 0
-  private lastPressureKind: PhaseBPressureKind | null = null
-
-  constructor(options: PhaseBConcurrencyControllerOptions = {}) {
-    this.now = options.now ?? (() => Date.now())
-    this.hardwareCap = computeHostPhaseBConcurrencyCap({
-      ...(options.cpuCount !== undefined ? { cpuCount: options.cpuCount } : {}),
-      ...(options.availMemBytes !== undefined ? { availMemBytes: options.availMemBytes } : {}),
-      ...(options.ceiling !== undefined ? { ceiling: options.ceiling } : {}),
-    })
-    const explicit = options.explicitOverride !== undefined && Number.isFinite(options.explicitOverride) && options.explicitOverride > 0
-      ? Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(options.explicitOverride)))
-      : parseEnvPhaseBConcurrencyOverride(options.env)
-    this.override = explicit ?? null
-    this.cleanWindowMs = Math.max(1_000, Math.floor(options.cleanWindowMs ?? PHASE_B_AIMD_CLEAN_WINDOW_MS))
-    this.cleanCompletionsThreshold = Math.max(1, Math.floor(options.cleanCompletionsThreshold ?? PHASE_B_AIMD_CLEAN_COMPLETIONS_THRESHOLD))
-    const warm = Math.max(1, Math.floor(options.warmStart ?? PHASE_B_AIMD_WARM_START))
-    this.current = this.override ?? Math.min(warm, this.hardwareCap)
-    this.windowStartedAt = this.now()
-  }
-
-  private resetWindow(nowMs: number): void {
-    this.windowStartedAt = nowMs
-    this.cleanCompletionsInWindow = 0
-    this.targetOutcomesInWindow = 0
-    this.targetErrorsInWindow = 0
-    this.pressureEventsInWindow = 0
-    this.maxSpawnLatencyInWindowMs = 0
-  }
-
-  private effectiveCap(remainingBudgetUsd?: number): number {
-    if (this.override !== null) return this.override
-    return Math.min(this.hardwareCap, computeBudgetPhaseBConcurrencyCap(remainingBudgetUsd))
-  }
-
-  private maybeIncrease(nowMs: number, remainingBudgetUsd?: number): void {
-    if (this.override !== null) return
-    const cap = this.effectiveCap(remainingBudgetUsd)
-    if (this.current >= cap) return
-    const errorRate = this.targetOutcomesInWindow > 0 ? this.targetErrorsInWindow / this.targetOutcomesInWindow : 0
-    const healthy = this.pressureEventsInWindow === 0
-      && errorRate <= 0.15
-      && this.maxSpawnLatencyInWindowMs <= PHASE_B_AIMD_SPAWN_LATENCY_WARN_MS
-    if (!healthy) return
-    const windowElapsed = nowMs - this.windowStartedAt >= this.cleanWindowMs
-    const readyByTime = windowElapsed && (this.cleanCompletionsInWindow > 0 || this.targetOutcomesInWindow > 0)
-    const readyByCompletions = this.cleanCompletionsInWindow >= this.cleanCompletionsThreshold
-    if (readyByTime || readyByCompletions) {
-      const next = Math.min(cap, this.current + PHASE_B_AIMD_INCREASE_STEP)
-      if (next > this.current) {
-        this.current = next
-        this.increases += 1
-      }
-      this.resetWindow(nowMs)
-    }
-  }
-
-  /** Current effective concurrency cap, applying clean-window ramp-up and remaining-budget wind-down. */
-  getEffectiveConcurrency(input: { remainingBudgetUsd?: number; nowMs?: number } = {}): number {
-    if (this.override !== null) return this.override
-    const nowMs = input.nowMs ?? this.now()
-    this.maybeIncrease(nowMs, input.remainingBudgetUsd)
-    const cap = this.effectiveCap(input.remainingBudgetUsd)
-    return Math.max(1, Math.min(cap, this.current))
-  }
-
-  /** Immediate Multiplicative Decrease (`max(2, floor(current / 2))`) on rate-limit, target, or container pressure. */
-  recordPressure(kind: PhaseBPressureKind, nowMs = this.now()): number {
-    this.pressureCount += 1
-    this.lastPressureKind = kind
-    this.pressureEventsInWindow += 1
-    if (this.override !== null) return this.override
-    const floor = Math.min(PHASE_B_AIMD_MIN_FLOOR, this.hardwareCap)
-    const next = Math.max(floor, Math.floor(this.current / 2))
-    if (next < this.current) {
-      this.current = next
-      this.decreases += 1
-    }
-    this.resetWindow(nowMs)
-    return this.current
-  }
-
-  /** Record a target HTTP status or timeout; backs off immediately on 429/503/timeout spikes. */
-  recordTargetOutcome(statusOrError: number | 'timeout', nowMs = this.now()): void {
-    this.targetOutcomesInWindow += 1
-    const isSpikeError = statusOrError === 'timeout' || statusOrError === 429 || statusOrError === 503
-    if (!isSpikeError) return
-    this.targetErrorsInWindow += 1
-    const errorRate = this.targetErrorsInWindow / this.targetOutcomesInWindow
-    if (this.targetErrorsInWindow >= 3 || (this.targetOutcomesInWindow >= 4 && errorRate > 0.25)) {
-      const kind: PhaseBPressureKind = statusOrError === 'timeout'
-        ? 'target_timeout'
-        : statusOrError === 429
-          ? 'target_429'
-          : 'target_503'
-      this.recordPressure(kind, nowMs)
-    }
-  }
-
-  /** Record a clean specialist completion; high spawn latency triggers backoff instead of ramp-up. */
-  recordCleanCompletion(input: {
-    spawnLatencyMs?: number
-    nowMs?: number
-    remainingBudgetUsd?: number
-  } = {}): number {
-    const nowMs = input.nowMs ?? this.now()
-    if (typeof input.spawnLatencyMs === 'number' && Number.isFinite(input.spawnLatencyMs)) {
-      this.maxSpawnLatencyInWindowMs = Math.max(this.maxSpawnLatencyInWindowMs, input.spawnLatencyMs)
-      if (input.spawnLatencyMs > PHASE_B_AIMD_SPAWN_LATENCY_WARN_MS) {
-        return this.recordPressure('container_pressure', nowMs)
-      }
-    }
-    this.cleanCompletionsInWindow += 1
-    this.maybeIncrease(nowMs, input.remainingBudgetUsd)
-    return this.getEffectiveConcurrency({
-      ...(input.remainingBudgetUsd !== undefined ? { remainingBudgetUsd: input.remainingBudgetUsd } : {}),
-      nowMs,
-    })
-  }
-
-  snapshot(remainingBudgetUsd?: number): PhaseBConcurrencySnapshot {
-    const cap = this.effectiveCap(remainingBudgetUsd)
-    return {
-      current: this.override ?? Math.max(1, Math.min(cap, this.current)),
-      hardwareCap: this.hardwareCap,
-      effectiveMaxCap: cap,
-      override: this.override,
-      cleanCompletionsInWindow: this.cleanCompletionsInWindow,
-      pressureCount: this.pressureCount,
-      increases: this.increases,
-      decreases: this.decreases,
-      lastPressureKind: this.lastPressureKind,
-    }
-  }
 }
 
 export type StepOriginSource =
@@ -2592,12 +1945,6 @@ export function isDetLeadDispatchStep(step: Pick<DispatchLaneStep, 'title' | 'hy
 
 /** Prefix on `ChainStep.skills` tracking automatic hop-continuation depth (`chain_continuation:1`, `:2`). */
 export const CHAIN_CONTINUATION_SKILL_PREFIX = 'chain_continuation:'
-/** Maximum automatic hop-continuation steps enqueued per source/planner chain lineage that sealed a capability handle. */
-export const MAX_CHAIN_CONTINUATIONS = 2
-/** Maximum automatic hop-continuation steps enqueued for generic Wave-1 heuristic boundary chains. */
-export const MAX_GENERIC_WAVE1_CHAIN_CONTINUATIONS = 1
-/** Maximum targeted multi-hop steps promoted immediately into Wave 1 from Source-First Code Audit. */
-export const CODE_AUDIT_WAVE1_MAX_STEPS = 6
 /** Maximum distinct sibling code-audit suspects attached to each Wave-1 multi-hop step. */
 export const MAX_CODE_AUDIT_SIBLING_LEADS = 4
 
@@ -3250,108 +2597,6 @@ export interface HighRiskEndpointCandidate {
   testedClasses?: readonly string[] | null
 }
 
-function isWhiteBoxEndpointSource(source?: string | null): boolean {
-  const s = (source ?? '').toLowerCase()
-  return s === 'repo_ast' || s === 'program_graph' || s === 'code_audit'
-}
-
-/**
- * Discovered high-risk endpoints (`riskScore >= minRisk`) that are neither confirmed nor covered
- * by any existing planned/dispatched step. Used by the planner coverage assertion before accepting
- * a dry/coordinator stop so high-risk routes cannot be silently dropped.
- */
-export function selectUncoveredHighRiskEndpoints<T extends HighRiskEndpointCandidate>(input: {
-  endpoints: readonly T[]
-  approvedOrigins: ReadonlySet<string>
-  confirmedPaths: ReadonlySet<string>
-  coveredRoutes: ReadonlySet<string>
-  minRisk?: number
-  limit?: number
-  /** When repository source is mounted, prioritize AST/Program-Graph endpoints ahead of crawled routes. */
-  sourceMounted?: boolean
-  /** Optional quarantined origins (edge-protected / unreachable) excluded from new high-risk steps. */
-  quarantinedOrigins?: ReadonlySet<string>
-  /** Soft per-origin concentration cap when multiple live origins have untested high-risk routes (default 0.5). */
-  maxOriginShare?: number
-}): T[] {
-  const minRisk = input.minRisk ?? 60
-  const limit = Math.max(0, Math.floor(input.limit ?? 6))
-  if (limit === 0) return []
-  const seen = new Set<string>()
-  const eligible: T[] = []
-  for (const ep of input.endpoints) {
-    if (!input.approvedOrigins.has(ep.origin)) continue
-    if (input.quarantinedOrigins?.has(ep.origin)) continue
-    if (ep.riskScore < minRisk) continue
-    const normalizedPath = normalizeEndpointTemplate(ep.pathTemplate)
-    if (!normalizedPath || normalizedPath === '/') continue
-    if (input.confirmedPaths.has(normalizedPath)) continue
-    if (input.coveredRoutes.has(normalizedPath)) continue
-    const method = (ep.method || 'GET').toUpperCase()
-    const key = `${ep.origin}\u0000${method}\u0000${normalizedPath}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    eligible.push(ep)
-  }
-  eligible.sort((a, b) =>
-    (input.sourceMounted
-      ? Number(isWhiteBoxEndpointSource(b.source)) - Number(isWhiteBoxEndpointSource(a.source))
-      : 0) ||
-    b.riskScore - a.riskScore ||
-    (a.coveragePct ?? 0) - (b.coveragePct ?? 0) ||
-    a.method.localeCompare(b.method) ||
-    a.pathTemplate.localeCompare(b.pathTemplate))
-  return enforcePerOriginFairness(eligible, {
-    limit,
-    maxOriginShare: input.maxOriginShare ?? DEFAULT_MAX_ORIGIN_SHARE,
-    originOf: ep => ep.origin,
-    quarantinedOrigins: input.quarantinedOrigins,
-  })
-}
-
-/**
- * Extract deduplicated assigned target routes for per-route proof-obligation tracking from a step's
- * title/hypothesis and its parent `det_lead`/Program-Graph facts.
- */
-export function extractAssignedTargetRoutes(input: {
-  title: string
-  hypothesis: string
-  parentFacts?: ReadonlyArray<{ origin?: string; data?: Record<string, unknown> | null }>
-  defaultOrigin?: string
-}): Array<{ method?: string; path?: string; origin?: string }> {
-  const routes: Array<{ method?: string; path?: string; origin?: string }> = []
-  const seen = new Set<string>()
-  const add = (entry: { method?: string; path?: string; origin?: string }) => {
-    const rawPath = entry.path?.trim()
-    if (!rawPath || !rawPath.startsWith('/')) return
-    const normalizedPath = normalizeEndpointTemplate(rawPath.split(/[?#]/, 1)[0] ?? rawPath)
-    const method = entry.method ? entry.method.toUpperCase() : undefined
-    const key = `${method ?? '*'} ${normalizedPath}`
-    if (seen.has(key)) return
-    seen.add(key)
-    routes.push({
-      ...(method ? { method } : {}),
-      path: rawPath,
-      ...(entry.origin ? { origin: entry.origin } : input.defaultOrigin ? { origin: input.defaultOrigin } : {}),
-    })
-  }
-  for (const fact of input.parentFacts ?? []) {
-    const data = fact.data
-    if (!data || typeof data !== 'object') continue
-    const endpoint = typeof data.endpoint === 'string'
-      ? data.endpoint
-      : typeof data.path === 'string'
-        ? data.path
-        : undefined
-    const method = typeof data.method === 'string' ? data.method : undefined
-    if (endpoint) add({ method, path: endpoint, origin: fact.origin })
-  }
-  for (const route of templatesMentionedInText(`${input.title} ${input.hypothesis}`)) {
-    add({ path: route, origin: input.defaultOrigin })
-  }
-  return routes.slice(0, 8)
-}
-
 /** Endpoint templates named inside free text (title/hypothesis), normalized. */
 export function templatesMentionedInText(text: string): string[] {
   const routes = new Set<string>()
@@ -3378,75 +2623,6 @@ export interface AssignmentBolaQueueInput {
   maxItems?: number
   /** Defaults to {@link ASSIGNMENT_BOLA_QUEUE_MAX_BYTES}. */
   maxBytes?: number
-}
-
-export function measureBolaQueueBytes(items: readonly BolaTestQueueItem[]): number {
-  return Buffer.byteLength(JSON.stringify(items), 'utf8')
-}
-
-function readFirstVariants(variants: readonly BolaConsumerVariant[]): BolaConsumerVariant[] {
-  return [...variants].sort((a, b) =>
-    (a.method === 'GET' ? 0 : 1) - (b.method === 'GET' ? 0 : 1) ||
-    Number(a.destructive) - Number(b.destructive))
-}
-
-/**
- * Slice the cross-persona resource queue down to what one assignment can actually use.
- *
- * The full queue (58 items / 53 KB) was injected into every worker, including the cache/CORS
- * specialist, and biased reads towards destructive DELETE variants. Only BOLA/IDOR-relevant
- * assignments get a slice now, ordered by route/resource relevance, read variants first, capped at
- * {@link ASSIGNMENT_BOLA_QUEUE_MAX_ITEMS} items and {@link ASSIGNMENT_BOLA_QUEUE_MAX_BYTES} bytes.
- * The remainder stays queryable through the worker tools.
- */
-export function selectAssignmentBolaQueueItems(input: AssignmentBolaQueueInput): BolaTestQueueItem[] {
-  const maxItems = Math.max(0, Math.min(
-    ASSIGNMENT_BOLA_QUEUE_MAX_ITEMS,
-    Math.floor(input.maxItems ?? ASSIGNMENT_BOLA_QUEUE_MAX_ITEMS),
-  ))
-  const maxBytes = Math.max(0, Math.floor(input.maxBytes ?? ASSIGNMENT_BOLA_QUEUE_MAX_BYTES))
-  if (!maxItems || !maxBytes || !input.queue.length) return []
-  const text = `${input.step.title} ${input.step.hypothesis} ${input.step.category ?? ''} ${(input.step.skills ?? []).join(' ')}`.toLowerCase()
-  const eligible = input.step.specialistProfile === 'bola-bfla-specialist' ||
-    (input.step.skills ?? []).includes('bola-idor-race') ||
-    /broken-access-control|\bbola\b|\bidor\b|cross[\s_-]?persona/.test(text)
-  if (!eligible) return []
-
-  const origins = new Set(input.targetOrigins)
-  const mentioned = new Set(templatesMentionedInText(`${input.step.title} ${input.step.hypothesis}`))
-  const leadingSegments = new Set(
-    [...mentioned].map(template => template.split('/').filter(Boolean)[0]).filter((segment): segment is string => Boolean(segment)),
-  )
-  const scored = input.queue
-    .filter(item => origins.has(item.origin))
-    .map(item => {
-      const template = normalizeEndpointTemplate(item.endpoint)
-      let score = 0
-      if (mentioned.has(template)) score += 100
-      else if ([...mentioned].some(named => named.startsWith(template) || template.startsWith(named))) score += 60
-      const leading = template.split('/').filter(Boolean)[0]
-      if (leading && leadingSegments.has(leading)) score += 20
-      if ((item.method ?? '').toUpperCase() === 'GET' && item.variants.some(variant => variant.method === 'GET' && !variant.destructive)) score += 15
-      if (text.includes(item.resourceKey.toLowerCase())) score += 30
-      if (text.includes(item.resourceId.toLowerCase())) score += 15
-      return { item, score }
-    })
-    .sort((a, b) =>
-      b.score - a.score ||
-      a.item.origin.localeCompare(b.item.origin) ||
-      a.item.resourceKey.localeCompare(b.item.resourceKey) ||
-      a.item.endpoint.localeCompare(b.item.endpoint) ||
-      a.item.resourceId.localeCompare(b.item.resourceId))
-
-  const selected: BolaTestQueueItem[] = []
-  for (const { item } of scored) {
-    if (selected.length >= maxItems) break
-    const normalized: BolaTestQueueItem = { ...item, variants: readFirstVariants(item.variants) }
-    const next = [...selected, normalized]
-    if (measureBolaQueueBytes(next) > maxBytes) continue
-    selected.push(normalized)
-  }
-  return selected
 }
 
 export function countConsecutiveDrySteps(
@@ -3491,24 +2667,6 @@ export function countConsecutiveDrySteps(
 }
 
 const chainHopStepFields = { stepKind: z.enum(['single_surface', 'multi_hop_chain']).optional(), chainHops: z.array(z.object({ hop: z.number().optional(), origin: z.string().optional(), method: z.string().optional(), endpoint: z.string(), role: z.string().optional() })).max(8).optional(), terminalVulnClass: z.string().optional() }
-export const threatModelResponseSchema = z.object({
-  summary: z.string().min(1).max(2000),
-  entries: z.array(z.object({
-    origin: z.string(),
-    riskTier: z.enum(['critical', 'high', 'medium', 'low']),
-    hostTier: z.enum(['crown_jewel', 'standard', 'low_value_static']).optional(),
-    surfaceTags: z.array(z.string()).default([]),
-    rationale: z.string().min(1).max(500),
-  })),
-  initialSteps: z.array(z.object({
-    title: z.string().min(1).max(200),
-    hypothesis: z.string().min(1).max(1200),
-    category: z.string().default('misconfig-exposure'),
-    priority: z.number().min(0).max(100).default(70),
-    origins: z.array(z.string()).min(1),
-    skills: z.array(z.string()).default([]), ...chainHopStepFields,
-  })).default([]),
-})
 export const plannerResponseSchema = z.object({
   summary: z.string().default(''),
   newSteps: z.array(z.object({
@@ -3584,18 +2742,6 @@ export function computeHostTiers(
   return map
 }
 
-export function computeStepMaxTurns(
-  stepOrigins: readonly string[],
-  hostTiers: Record<string, HostTier>,
-  baseMaxTurns: number,
-): number {
-  const hasCrownJewel = Object.values(hostTiers).some(t => t === 'crown_jewel')
-  if (!hasCrownJewel || !stepOrigins.length) return baseMaxTurns
-  const allLowValueStatic = stepOrigins.every(o => (hostTiers[o] ?? classifyHostTier(o)) === 'low_value_static')
-  if (!allLowValueStatic) return baseMaxTurns
-  return Math.max(4, Math.min(baseMaxTurns, 15, Math.floor(baseMaxTurns * 0.2)))
-}
-
 // ============================================================================
 // Phase-B throughput: assignment budget + provider-stall accounting
 //
@@ -3651,91 +2797,6 @@ export const MULTI_HOP_CHAIN_SETTLEMENT_BUFFER_MS = 25_000
 export const MULTI_HOP_CHAIN_SETTLEMENT_SHARE = 0.82
 /** A provider generation longer than this is recorded as a stall turn (flag threshold). */
 export const PROVIDER_STALL_TURN_MS = 10_000
-/** Hard-stall abort threshold floor/ceiling (multiple of the observed median turn latency). */
-export const PROVIDER_STALL_ABORT_FLOOR_MS = 45_000
-export const PROVIDER_STALL_ABORT_CEILING_MS = 75_000
-/** Before enough turns have been observed there is no baseline: wait this long before aborting. */
-export const PROVIDER_STALL_ABORT_COLD_MS = 90_000
-/** Turns needed before the median is trusted for the abort threshold. */
-export const PROVIDER_STALL_BASELINE_TURNS = 3
-/** One retry only: a stream that stalls twice is treated as an assignment failure. */
-export const MAX_PROVIDER_STALL_RETRIES = 1
-/**
- * Per-turn no-token watchdog (25–30 s). A turn that has not emitted a single provider token
- * for this long is hung, not slow: abort and requeue instead of waiting out the 45–90 s
- * generation watchdog. The timer resets on every token, so a slow-but-streaming turn is safe.
- */
-export const PROVIDER_STALL_NO_TOKEN_MS = 28_000
-
-/**
- * Per-turn watchdog that fires only after `thresholdMs()` of **no token activity**. `noteToken()`
- * re-arms the full threshold, so streaming turns never trip it; a silent provider stream does.
- * Extracted so the reset/fire semantics are unit-testable without a live model.
- */
-export class ProviderNoTokenWatchdog {
-  private timer?: NodeJS.Timeout
-  private lastActivityAt?: number
-  private turn = 0
-  private readonly thresholdMs: () => number
-  private readonly onStall: (info: { turn: number; idleMs: number; thresholdMs: number }) => void
-  private readonly clock: () => number
-  private readonly setTimer: (fn: () => void, ms: number) => NodeJS.Timeout
-  private readonly clearTimer: (timer: NodeJS.Timeout) => void
-
-  constructor(input: {
-    thresholdMs?: () => number
-    onStall: (info: { turn: number; idleMs: number; thresholdMs: number }) => void
-    clock?: () => number
-    setTimer?: (fn: () => void, ms: number) => NodeJS.Timeout
-    clearTimer?: (timer: NodeJS.Timeout) => void
-  }) {
-    this.thresholdMs = input.thresholdMs ?? (() => PROVIDER_STALL_NO_TOKEN_MS)
-    this.onStall = input.onStall
-    this.clock = input.clock ?? (() => Date.now())
-    this.setTimer = input.setTimer ?? ((fn, ms) => {
-      const timer = setTimeout(fn, ms)
-      timer.unref?.()
-      return timer
-    })
-    this.clearTimer = input.clearTimer ?? (timer => clearTimeout(timer))
-  }
-
-  get active(): boolean { return this.timer !== undefined }
-
-  /** Start the idle window for `turn`; a fresh request always begins with no token yet. */
-  arm(turn: number): void {
-    this.clear()
-    this.turn = Math.max(0, Math.floor(turn))
-    this.lastActivityAt = this.clock()
-    this.schedule()
-  }
-
-  /** A provider token (text/thinking/tool-call delta) arrived: restart the idle window. */
-  noteToken(): void {
-    if (this.lastActivityAt === undefined) return
-    this.lastActivityAt = this.clock()
-    this.schedule()
-  }
-
-  clear(): void {
-    if (this.timer !== undefined) this.clearTimer(this.timer)
-    this.timer = undefined
-  }
-
-  private schedule(): void {
-    if (this.timer !== undefined) this.clearTimer(this.timer)
-    this.timer = undefined
-    const threshold = Math.max(0, Math.floor(this.thresholdMs()))
-    if (threshold <= 0) return
-    this.timer = this.setTimer(() => {
-      this.timer = undefined
-      const last = this.lastActivityAt
-      this.lastActivityAt = undefined
-      if (last === undefined) return
-      this.onStall({ turn: this.turn, idleMs: Math.max(0, this.clock() - last), thresholdMs: threshold })
-    }, threshold)
-  }
-}
 
 /** Stable fingerprint of persona credential generations: a rotation changes the warm-pool policy. */
 export function secretGenerationFingerprint(generations: readonly string[]): string {
@@ -3745,13 +2806,6 @@ export function secretGenerationFingerprint(generations: readonly string[]): str
     hash.update('\0')
   }
   return hash.digest('hex').slice(0, 16)
-}
-
-/** Env override for the single-step wall cap (bounded to 30–120 s so a slot still turns over). */
-export function singleStepWallClockMs(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = Number(env.KOVO_SINGLE_STEP_WALL_CLOCK_MS)
-  if (!Number.isFinite(raw) || raw <= 0) return SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS
-  return Math.max(30_000, Math.min(120_000, Math.round(raw)))
 }
 
 export type AssignmentBudgetClass = 'single_step' | 'multi_step' | 'multi_hop_chain'
@@ -4089,60 +3143,6 @@ export function summarizeTurnLatencies(samples: readonly number[], stallMs = PRO
   }
 }
 
-/**
- * Hard-stall abort threshold. With no trusted baseline (fewer than
- * {@link PROVIDER_STALL_BASELINE_TURNS} observed turns) a cold prompt may legitimately take a
- * while, so the watchdog waits the cold floor. After that it scales with the observed median, never
- * below the floor (a slow-but-progressing turn must not be killed) and never above the ceiling.
- */
-export function providerStallAbortMs(medianTurnMs: number, samples = PROVIDER_STALL_BASELINE_TURNS): number {
-  if (samples < PROVIDER_STALL_BASELINE_TURNS) return PROVIDER_STALL_ABORT_COLD_MS
-  const scaled = Number.isFinite(medianTurnMs) && medianTurnMs > 0 ? medianTurnMs * 4 : PROVIDER_STALL_ABORT_FLOOR_MS
-  return Math.min(PROVIDER_STALL_ABORT_CEILING_MS, Math.max(PROVIDER_STALL_ABORT_FLOOR_MS, Math.round(scaled)))
-}
-
-export function shouldRetryStalledAssignment(attempt: number): boolean {
-  return Math.max(0, Math.floor(attempt)) < MAX_PROVIDER_STALL_RETRIES
-}
-
-/**
- * Queue drain: a paused/queued assignment whose chain step is still `running` (pause mid-flight,
- * process restart, slot reclaimed) never re-enters dispatch on its own. Reset the step to `ready`
- * and retire the dead assignment so the freed slot is used by the scheduler instead of the step
- * starving forever. Returns the number of recovered steps.
- */
-export function requeueInterruptedAssignments(
-  storage: Pick<Store, 'workerList' | 'listChainSteps' | 'updateWorker' | 'updateChainStep' | 'event' | 'transaction'>,
-  run: Pick<Run, 'id' | 'goalRevision'>,
-): number {
-  const steps = storage.listChainSteps(run.id, run.goalRevision)
-  const stepById = new Map(steps.map(step => [step.id, step]))
-  let recovered = 0
-  for (const worker of storage.workerList(run.id)) {
-    if (worker.phase !== 'investigation' || !worker.stepId) continue
-    if (worker.status !== 'paused' && worker.status !== 'queued') continue
-    const step = stepById.get(worker.stepId)
-    if (!step || (step.status !== 'running' && step.status !== 'ready')) continue
-    storage.transaction(() => {
-      storage.updateWorker(worker.id, {
-        status: 'canceled',
-        outcome: 'Requeued after interruption; slot reclaimed by the queue drain.',
-        lease: null,
-        leaseExpiresAt: null,
-      })
-      storage.updateChainStep(step.id, { status: 'ready', assignedWorkerId: null })
-      storage.event(run.id, 'worker.requeued', `${step.title} requeued after pause; slot returned to the scheduler.`, {
-        assignmentId: worker.id,
-        stepId: step.id,
-        previousStatus: worker.status,
-        attempt: worker.attempt,
-      })
-    }, { behavior: 'immediate' })
-    recovered += 1
-  }
-  return recovered
-}
-
 export function applyCrownJewelStepBudget<T extends { title: string; priority: number; origins: string[] }>(
   candidates: readonly T[],
   hostTiers: Record<string, HostTier>,
@@ -4426,7 +3426,6 @@ interface NormalizedCodeAuditSuspect {
   host: string
 }
 
-const CODE_AUDIT_SIBLING_BLOCK_MAX_CHARS = 680
 
 function inferServiceScopeFromSuspect(fileLoc: string, endpointHint: string, origin: string): string {
   const cleanFile = fileLoc.replace(/:\d+$/, '').replace(/^\/+/, '')
@@ -4501,60 +3500,8 @@ function classifyCodeAuditChainRoles(input: {
   return roles
 }
 
-function compactSuspectCue(text: string, maxLen = 78): string {
-  const cleaned = text.replace(/\s+/g, ' ').trim()
-  return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1).trimEnd()}…`
-}
 
-function selectCrossServiceSiblingLeads(
-  anchor: Pick<NormalizedCodeAuditSuspect, 'serviceScope' | 'sinkKind' | 'fileLoc' | 'roles'>,
-  pool: readonly NormalizedCodeAuditSuspect[],
-  excludeFactIds: ReadonlySet<string>,
-  maxSiblings = MAX_CODE_AUDIT_SIBLING_LEADS,
-): NormalizedCodeAuditSuspect[] {
-  const scored = pool
-    .filter(item => !excludeFactIds.has(item.fact.id))
-    .map((item, idx) => {
-      let score = 0
-      if (item.serviceScope !== anchor.serviceScope) score += 4
-      if (item.sinkKind !== anchor.sinkKind) score += 3
-      if (item.fileLoc && item.fileLoc !== anchor.fileLoc) score += 2
-      for (const role of item.roles) {
-        if (!anchor.roles.has(role)) {
-          score += 2
-          break
-        }
-      }
-      if (item.explicitSuspect) score += 1
-      return { item, score, idx }
-    })
-    .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
-  return scored.slice(0, maxSiblings).map(entry => entry.item)
-}
 
-function formatCrossServiceSiblingLeadsBlock(siblings: readonly NormalizedCodeAuditSuspect[]): string {
-  if (!siblings.length) return ''
-  const prefix = 'Cross-Service Sibling Leads (chain across these if composable): '
-  const parts: string[] = []
-  let totalLen = prefix.length
-  for (let i = 0; i < siblings.length; i += 1) {
-    const sib = siblings[i]!
-    const label = sib.endpointHint || sib.routeOrAction || compactSuspectCue(sib.fact.summary, 48)
-    const loc = sib.fileLoc || sib.host
-    const cue = compactSuspectCue(sib.fact.summary, 68)
-    const entry = `[S${i + 1}] ${label} (${loc}, sink=${sib.sinkKind}): ${cue}`
-    const sepLen = parts.length ? 3 : 0
-    if (totalLen + sepLen + entry.length > CODE_AUDIT_SIBLING_BLOCK_MAX_CHARS) {
-      if (!parts.length) {
-        parts.push(entry.slice(0, Math.max(48, CODE_AUDIT_SIBLING_BLOCK_MAX_CHARS - prefix.length)))
-      }
-      break
-    }
-    parts.push(entry)
-    totalLen += sepLen + entry.length
-  }
-  return parts.length ? `${prefix}${parts.join(' | ')}` : ''
-}
 
 interface PlannedCodeAuditSuspect { item: NormalizedCodeAuditSuspect; title: string; priority: number; declaredHops: number; index: number }
 
@@ -4615,13 +3562,6 @@ export function planDeferredCodeAuditSuspects(storage: Store, run: Run, suspects
   return planCodeAuditSuspectConversion(storage, run, suspects, hostTiers).planned.map(p => p.item.fact)
 }
 
-/** Wave-1 overflow beyond the cap is queued in priority order (never dropped); returns the carried queue. */
-export function queueDeferredCodeAuditSuspects(storage: Store, run: Run, suspects: readonly Fact[], hostTiers: Record<string, HostTier>, assignmentId: string): Fact[] {
-  const deferred = planDeferredCodeAuditSuspects(storage, run, suspects, hostTiers)
-  if (deferred.length) storage.event(run.id, 'code_audit.suspects_deferred', `Queued ${deferred.length} overflow audit suspect(s) beyond the Wave-1 cap for priority-ordered promotion.`, { assignmentId, deferredCount: deferred.length, factIds: deferred.slice(0, 50).map(f => f.id) })
-  return deferred
-}
-
 /** Durable deferred-suspect pool: every untainted open audit suspect plus carried Wave-1 overflow (white-box only). */
 export function deferredCodeAuditSuspectPool(storage: Store, run: Pick<Run, 'id' | 'projectId'>, carried: readonly Fact[] = [], options?: { sourceMounted?: boolean }): Fact[] {
   if (!hasActiveSourceAuditContext(storage, run, options?.sourceMounted)) return []
@@ -4629,68 +3569,11 @@ export function deferredCodeAuditSuspectPool(storage: Store, run: Pick<Run, 'id'
   return dedupePromotableCodeAuditFacts([...explicit, ...carried.filter(f => isPromotableCodeAuditFact(f, { sourceMounted: true }) && !explicit.some(e => e.id === f.id))])
 }
 
-/** Promote deferred audit suspects in white-box; in grey-box, cap spin/HRC flood, escalate minted caps & run stalled-planner fallback. */
-export function promoteDeferredCodeAuditSuspects(storage: Store, run: Run, input: { activeAssignments: number; carried?: readonly Fact[]; configuredConcurrency?: number; sourceMounted?: boolean; noLlm?: boolean; hasLlmProfile?: boolean; maxDurationMs?: number; nowMs?: number }): ChainStep[] {
-  const conc = input.configuredConcurrency ?? Math.max(1, Math.min(maxWorkerConcurrency, run.workerConcurrency || defaultWorkerConcurrency))
-  if (!hasActiveSourceAuditContext(storage, run, input.sourceMounted)) {
-    return maintainGreyBoxDispatchQueue(storage, run, { concurrency: conc, activeAssignments: input.activeAssignments, sourceMounted: false, noLlm: input.noLlm, hasLlmProfile: input.hasLlmProfile, maxDurationMs: input.maxDurationMs, nowMs: input.nowMs })
-  }
-  const freeSlots = Math.min(CODE_AUDIT_WAVE1_MAX_STEPS, conc - input.activeAssignments - storage.listChainSteps(run.id, run.goalRevision).filter(s => s.status === 'ready').length)
-  const pool = freeSlots > 0 ? deferredCodeAuditSuspectPool(storage, run, input.carried, { sourceMounted: true }) : []
-  if (!pool.length) return []
-  const hostTiers = computeHostTiers(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin), storage.latestThreatModel(run.id, run.goalRevision)?.entries)
-  const promoted = convertCodeAuditSuspectsToChainSteps(storage, run, pool, hostTiers, { maxSteps: freeSlots, promoteMultiHop: true, sourceMounted: true })
-  if (promoted.length) storage.event(run.id, 'code_audit.deferred_promoted', `Promoted ${promoted.length} deferred audit suspect(s) into chain steps.`, { stepIds: promoted.map(s => s.id) })
-  return promoted
-}
-
 /** Lever 1 stop hold: open chain hypotheses and (unless `carried` is null) deferred suspects, within run bounds. */
 export function openChainHoldForRun(storage: Store, run: Run, opts: { maxDurationMs: number; carried: readonly Fact[] | null }): OpenChainHoldDecision {
   const deferred = opts.carried ? planDeferredCodeAuditSuspects(storage, run, deferredCodeAuditSuspectPool(storage, run, opts.carried)).length : 0
   return evaluateOpenChainHold({ openChainCount: collectOpenChainHypotheses(storage, run).filter(c => c.converted && !c.exhausted).length, deferredSuspectCount: deferred,
     elapsedMs: Date.now() - run.createdAt, maxDurationMs: opts.maxDurationMs, budgetUsdSpent: run.spentUsd, budgetUsdLimit: run.budgetUsd, requestsSpent: run.spentRequests, requestBudget: run.budgetRequests })
-}
-
-export function convertCodeAuditSuspectsToChainSteps(
-  storage: Store, run: Run, suspects: readonly Fact[], hostTiers?: Record<string, HostTier>, options: { maxSteps?: number; promoteMultiHop?: boolean; sourceMounted?: boolean } = {},
-): ChainStep[] {
-  const { planned, normalized, totalSteps: existingCount } = planCodeAuditSuspectConversion(storage, run, suspects, hostTiers, { sourceMounted: options.sourceMounted })
-  const created: ChainStep[] = []
-  let totalSteps = existingCount
-  const maxSteps = options.maxSteps !== undefined ? Math.max(0, Math.floor(options.maxSteps)) : Number.POSITIVE_INFINITY
-  const promoteMultiHop = options.promoteMultiHop === true
-
-  // Emit priority-ordered targeted steps up to the cap (overflow stays in the deferred queue),
-  // enriching each multi-hop step with a compact Cross-Service Sibling Leads block + sibling deps.
-  for (const { item, title, priority } of planned) {
-    if (created.length >= maxSteps || totalSteps >= hardChainStepsCeiling) break
-
-    const specialistProfile = routeStepToSpecialist({
-      title: `${item.fact.summary} ${title}`, hypothesis: item.hypothesisBody, category: item.explicitCategory,
-      skills: item.mappedSkills, endpoint: item.endpointHint, sinkKind: item.sinkKind,
-    })
-    const stepSkills = promoteMultiHop ? [...new Set([...item.mappedSkills, 'multihop-chains', 'chain-primitives'])] : item.mappedSkills
-    const siblings = promoteMultiHop ? selectCrossServiceSiblingLeads(item, normalized, new Set([item.fact.id]), MAX_CODE_AUDIT_SIBLING_LEADS) : []
-    const siblingBlock = promoteMultiHop ? formatCrossServiceSiblingLeadsBlock(siblings) : ''
-    const dependsOnFactIds = promoteMultiHop ? [item.fact.id, ...siblings.map(s => s.fact.id)] : [item.fact.id]
-    const hypothesisParts = [
-      `Source-First Code Audit suspect${item.fileLoc ? ` at ${item.fileLoc}` : ''}${item.endpointHint ? ` targeting ${item.endpointHint}` : ''}.`,
-      `Auth check: ${item.authCheck}; Ownership check: ${item.ownershipCheck}; Sink: ${item.sinkKind}.`,
-      item.hypothesisBody,
-      promoteMultiHop
-        ? 'Verify ALL stages in ONE cohesive kovo_verify script from ONE starting low-privilege persona (never use a target-tenant persona on the probe arm): run clean denied control BEFORE Stage 1, seal intermediate handles/tokens/keys with ctx.seal_capability, chain across sibling services (using ctx.hmac_sign/ctx.jwt_sign/ctx.await_async/ctx.prove_race_burst as needed), and confirm the full DAG via ctx.prove_composite (Mode A fresh_clean_replay) — never stop at an intermediate info-disclosure, job creation, cache prime, or token/link stub.'
-        : 'Verify live reachability via kovo_verify with a negative control + differential probe (and cross-persona BOLA check if Tier >= 2).',
-    ]
-    if (siblingBlock) hypothesisParts.push(siblingBlock)
-    const step = storage.addChainStep(run, {
-      title, hypothesis: hypothesisParts.join(' '), category: item.explicitCategory, priority, targetAssetIds: [item.asset.id],
-      skills: stepSkills, dependsOnFactIds, sourceOrigins: [item.fact.origin], specialistProfile,
-    })
-    created.push(step)
-    totalSteps += 1
-  }
-
-  return created
 }
 
 export interface BolaConsumerVariant {
@@ -4707,153 +3590,6 @@ export interface BolaTestQueueItem extends PersonaResourceQueueItem {
   source: 'fact' | 'sample'
 }
 
-/**
- * Instantiate consumer item endpoints (`GET/PUT/PATCH/DELETE /…/:resourceId`) from a producer path.
- * Observed concrete item URLs are preserved; collection URLs get the harvested id appended.
- */
-export function instantiateConsumerEndpoints(
-  endpoint: string,
-  resourceId: string,
-  method = 'GET',
-): BolaConsumerVariant[] {
-  const bare = (endpoint.split('?')[0] || '/').replace(/\/+$/, '') || '/'
-  let itemEndpoint = bare
-  const last = bare.split('/').filter(Boolean).at(-1) ?? ''
-  if (!/:[A-Za-z_][A-Za-z0-9_-]*|\{[A-Za-z0-9_-]+\}|\[[A-Za-z0-9_-]+\]/.test(bare)) {
-    if (!isOpaqueResourceId(last)) {
-      itemEndpoint = `${bare === '/' ? '' : bare}/${encodeURIComponent(resourceId)}`
-    }
-  } else {
-    itemEndpoint = bare.replace(
-      /:[A-Za-z_][A-Za-z0-9_-]*|\{[A-Za-z0-9_-]+\}|\[[A-Za-z0-9_-]+\]/,
-      encodeURIComponent(resourceId),
-    )
-  }
-  const itemTemplate = normalizeEndpointTemplate(itemEndpoint)
-  const hasPlaceholder = /:[A-Za-z_][A-Za-z0-9_-]*/.test(itemTemplate)
-  const concrete = hasPlaceholder
-    ? itemTemplate.replace(/:[A-Za-z_][A-Za-z0-9_-]*/, encodeURIComponent(resourceId))
-    : itemEndpoint
-  const methods: Array<BolaConsumerVariant['method']> = ['GET', 'PUT', 'PATCH', 'DELETE']
-  const variants = methods.map(variant => ({
-    method: variant,
-    endpoint: concrete,
-    destructive: variant === 'DELETE',
-    requiresTier: (variant === 'DELETE' ? 3 : variant === 'GET' ? 2 : 2) as 1 | 2 | 3,
-  }))
-  // Keep the original method first so existing single-method consumers remain deterministic.
-  const requested = method.toUpperCase()
-  return variants.sort((a, b) => Number(b.method === requested) - Number(a.method === requested))
-}
-
-function testPersonasForOwner(ownerPersona: string, origin: string, personas: readonly { handle: string; roleLabel?: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number; originAllowlist: readonly string[] }[], endpoint = '', method = 'GET'): string[] {
-  const isSearchGet = method.toUpperCase() === 'GET' && /\/(?:search|query|find|filter|facets?|lookup|suggest|index|discover)(?:\/|\?|$)/i.test(endpoint)
-  const ranked = personas.flatMap((p, idx) => {
-    if (!p.originAllowlist.includes(origin) || (ownerPersona !== 'anonymous' && p.handle === ownerPersona)) return []
-    const cls = classifyPersonaPrivilege({ handle: p.handle, roleLabel: p.roleLabel, tenantRef: p.tenantRef, privilege: p.privilege })
-    if (cls.elevated || cls.revokedStale) return []
-    const rank = /^(?:anon|anonymous|unauthenticated|outsider)$/i.test(p.handle.trim()) ? 0 : cls.rank
-    return [{ handle: p.handle, multi: Number(cls.multiTenant || cls.tenants.length >= 2), rank, configIndex: typeof p.configIndex === 'number' && Number.isFinite(p.configIndex) ? p.configIndex : idx }]
-  })
-  const pool = isSearchGet && ranked.some(r => r.multi === 0) ? ranked.filter(r => r.multi === 0) : ranked
-  if (ownerPersona !== 'anonymous' && !pool.some(r => r.handle === 'anonymous')) pool.push({ handle: 'anonymous', multi: 0, rank: 0, configIndex: personas.length })
-  return [...new Set(pool.sort((a, b) => (a.multi - b.multi) || (a.rank - b.rank) || (a.configIndex - b.configIndex)).map(r => r.handle))]
-}
-
-export function buildBolaTestQueue(
-  facts: readonly Fact[],
-  personas: readonly { handle: string; roleLabel?: string; tenantRef?: string | null; privilege?: string | null; configIndex?: number; originAllowlist: readonly string[] }[],
-  approvedOrigins: ReadonlySet<string>,
-  samples: readonly ResourceSampleRow[] = [],
-): BolaTestQueueItem[] {
-  if (personas.length < 2) return []
-  const queue: BolaTestQueueItem[] = []
-  const seen = new Set<string>()
-  const perTypeCount = new Map<string, number>()
-  const perTypeBudget = 8
-  const overallBudget = 80
-  const enqueue = (item: Omit<BolaTestQueueItem, 'variants' | 'testAsPersonas'>) => {
-    if (queue.length >= overallBudget) return
-    const key = `${item.origin}|${item.ownerPersona}|${item.endpoint}|${item.resourceId}|${item.method ?? 'GET'}`
-    if (seen.has(key)) return
-    const typeKey = `${item.origin}|${item.resourceKey}`
-    const used = perTypeCount.get(typeKey) ?? 0
-    if (used >= perTypeBudget) return
-    if (!item.resourceId || item.resourceId === '[redacted]') return
-    const testAsPersonas = testPersonasForOwner(item.ownerPersona, item.origin, personas, item.endpoint, item.method ?? 'GET')
-    if (!testAsPersonas.length) return
-    seen.add(key); perTypeCount.set(typeKey, used + 1)
-    queue.push({
-      ...item, testAsPersonas,
-      variants: instantiateConsumerEndpoints(item.endpoint, item.resourceId, item.method ?? 'GET'),
-    })
-  }
-
-  for (const fact of facts) {
-    if (fact.tainted || !approvedOrigins.has(fact.origin)) continue
-    const subkind = typeof fact.data?.subkind === 'string' ? fact.data.subkind : ''
-    if (subkind !== 'persona_resource' && fact.kind !== 'object_ref') continue
-
-    const data = fact.data ?? {}
-    const ownerPersona = typeof data.ownerPersona === 'string' ? data.ownerPersona
-      : typeof data.persona === 'string' ? data.persona
-        : typeof data.personaHandle === 'string' ? data.personaHandle : ''
-    const resourceId = typeof data.resourceId === 'string' ? data.resourceId
-      : typeof data.id === 'string' ? data.id
-        : typeof data.resourceId === 'number' ? String(data.resourceId) : ''
-    const endpoint = typeof data.endpoint === 'string' ? data.endpoint
-      : typeof data.path === 'string' ? data.path
-        : typeof data.pathAndQuery === 'string' ? data.pathAndQuery : ''
-    if (!ownerPersona || !resourceId || !endpoint) continue
-    const method = typeof data.method === 'string' ? data.method.toUpperCase() : 'GET'
-    const resourceKey = typeof data.field === 'string' ? data.field.replace(/^path:/, '') : 'id'
-    enqueue({
-      factId: fact.id,
-      origin: fact.origin,
-      ownerPersona,
-      resourceKey,
-      resourceId,
-      endpoint,
-      method,
-      summary: fact.summary,
-      source: 'fact',
-    })
-  }
-
-  for (const sample of samples) {
-    if (!approvedOrigins.has(sample.origin)) continue
-    enqueue({
-      origin: sample.origin,
-      ownerPersona: sample.ownerPersona,
-      resourceKey: sample.resourceKey,
-      resourceId: sample.resourceId,
-      endpoint: sample.endpoint,
-      method: sample.method,
-      summary: `${sample.authenticated ? 'Authenticated' : 'Unauthenticated'} sample ${sample.resourceKey}=${sample.resourceId} observed at ${sample.method} ${sample.endpoint}.`,
-      source: 'sample',
-    })
-  }
-
-  // Prioritize authenticated owners and higher-risk item routes deterministically.
-  return queue.sort((a, b) =>
-    Number(b.ownerPersona !== 'anonymous') - Number(a.ownerPersona !== 'anonymous') ||
-    Number(/:(?:id|uuid)|[0-9]{1,}/i.test(b.endpoint)) - Number(/:(?:id|uuid)|[0-9]{1,}/i.test(a.endpoint)) ||
-    a.resourceKey.localeCompare(b.resourceKey),
-  ).slice(0, overallBudget)
-}
-
-const DET_LEAD_CATEGORY_MAP: Record<string, string> = {
-  authz_matrix: 'broken-access-control', graphql_audit: 'broken-access-control',
-  sqli_boolean: 'injection', sqli_time_diff: 'injection', sql_boolean_diff: 'injection', sql_time_diff: 'injection', ssti_math: 'injection',
-  xss_context: 'xss', stored_xss: 'xss', ssrf_canary: 'ssrf', xxe_canary: 'xxe',
-  command_injection: 'command-injection', path_traversal_benign: 'path-traversal',
-  workflow_invariant: 'business-logic', open_redirect_differential: 'open-redirect',
-  csrf_state_change: 'csrf', mass_assignment: 'mass-assignment', cache_poison_deception: 'misconfig-exposure',
-}
-
-export function detLeadCategory(probeClass: string): string {
-  return DET_LEAD_CATEGORY_MAP[probeClass] ?? 'misconfig-exposure'
-}
 
 const CONFIRMED_CATEGORY_FAMILY_RULES: ReadonlyArray<[RegExp, string]> = [
   [/access-control|authz|bola|bfla|idor/, 'authz'], [/injection/, 'sqli'], [/xss/, 'xss'],
@@ -4868,19 +3604,6 @@ export function confirmedCategoryFamily(category: string): string {
   return CONFIRMED_CATEGORY_FAMILY_RULES.find(([re]) => re.test(raw))?.[1] ?? intentFamily(category)
 }
 
-const DET_LEAD_SKILL_MAP: Record<string, string> = {
-  authz_matrix: 'bola-idor-race', graphql_audit: 'bola-idor-race',
-  sqli_boolean: 'injection-sqli-nosqli', sqli_time_diff: 'injection-sqli-nosqli',
-  sql_boolean_diff: 'injection-sqli-nosqli', sql_time_diff: 'injection-sqli-nosqli',
-  ssrf_canary: 'oob-ssrf-browser-chain', xss_context: 'client-side-xss-postmessage',
-  stored_xss: 'client-side-xss-postmessage', workflow_invariant: 'business-logic-chains',
-}
-
-/** v6 Phase 1: the skills a det_lead upgrade assignment should pre-inject. */
-export function detLeadSkills(probeClass: string): string[] {
-  const primary = DET_LEAD_SKILL_MAP[probeClass]
-  return primary ? [primary, 'false-positive-elimination'] : ['false-positive-elimination']
-}
 
 // ============================================================================
 // Unified per-run orchestration state (Move O5: replaces 40+ parallel Maps/Sets)
@@ -4968,7 +3691,6 @@ export interface RunOrchestrationState {
   agenticFloorDispatchedAt?: number
   agenticFloorStartedAt?: number
   agenticFloorFinishedAt?: number
-  phaseBController?: PhaseBConcurrencyController
   runTrace?: AgentTrace
   capabilityVault?: DerivedCapabilityVault
   detLeadConsumedIds?: Set<string>
@@ -5255,4 +3977,3 @@ export class RunOrchestrationStateStore {
 
 const autoDisposedRunStates = new Set<WeakRef<RunOrchestrationStateStore>>()
 registerRunDisposer('exec-dispatch:auto-run-states', runId => { for (const r of [...autoDisposedRunStates]) { const s = r.deref(); if (!s) autoDisposedRunStates.delete(r); else s.disposeRun(runId) } })
-export function createAutoDisposedRunState(): RunOrchestrationStateStore { const s = new RunOrchestrationStateStore(); autoDisposedRunStates.add(new WeakRef(s)); return s }

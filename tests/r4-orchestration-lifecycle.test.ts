@@ -9,13 +9,12 @@
  *     lifetime live-response immunity, and automatic release of `unreachable` & `edge_protected`).
  *  2. R4-H-12: Unified terminal-transition primitive (`reconcileUnavailableOriginSteps`) shared by
  *     origin quarantine and circuit-open; clean restore on unquarantine; shared quarantine-aware
- *     predicate across `anyActive`, `dispatchableReadySteps`, `evaluateDispatchStop`, and
- *     `passOneCoverageFor` so live + quarantined runs advance cleanly to verification.
+ *     predicate across `dispatchableReadySteps` and `evaluateDispatchStop` so quarantined steps never
+ *     hold a run open.
  *  3. R4-H-13: Exhaustive `STEP_STATUS` terminal parent-status propagation in both `addChainStep`
  *     and `refreshReadyChainSteps`, multi-trial sibling preservation on `turn_capped` lineage,
- *     and run-level stranded-step backstop advancing to verification with structured telemetry.
- *  4. R4-H-8: Explicit `runId` threaded to repo-mounting `openSession` in `execution.ts`.
- *  5. R4-H-16: `exec-recon-planner.ts` invokes `synthesizeInvariantsInWorker` off the host event loop.
+ *     and permanently-blocked (cyclic) pending step detection.
+ *  4. R4-H-16: `exec-recon-planner.ts` invokes `synthesizeInvariantsInWorker` off the host event loop.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -34,7 +33,6 @@ import {
   detectQuarantinedOrigins,
   dispatchableReadySteps,
   evaluateDispatchStop,
-  hasActiveInvestigationSteps,
   isStepOriginUnavailable,
   permanentlyBlockedStepIds,
   reconcileUnavailableOriginSteps,
@@ -84,10 +82,6 @@ function stubBackend(): WorkerBackend {
 function internals(engine: Execution) {
   return engine as unknown as {
     reconPlanner: ExecReconPlanner
-    plannerDoneRound: Map<string, number>
-    plannerDirty: Set<string>
-    tierAFactIds: Set<string>
-    driveInvestigation: (run: ReturnType<Execution['storage']['run']>, profiles: readonly unknown[]) => void
     expandEligibleMultiTrialSteps: (run: ReturnType<Execution['storage']['run']>) => void
   }
 }
@@ -368,7 +362,7 @@ test('R4-H-11.3 + R4-H-12.1: unreachable origin releases automatically on a late
 // 3. R4-H-12: Live + quarantined origin with ready step drains to verification
 // ============================================================================
 
-test('R4-H-12.2: run with live origin + quarantined origin holding a ready step drains cleanly and advances to verification (zero wedge)', async t => {
+test('R4-H-12.2: run with live origin + quarantined origin holding a ready step drains its quarantined steps to terminal statuses (zero wedge)', async t => {
   const { storage } = makeStore(t, 'kovo-r4-h12-live-plus-quarantined-')
   const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN_A, ORIGIN_B], tier: 2 })
   const assetA = run.candidates.find(c => c.origin === ORIGIN_A)!
@@ -377,7 +371,7 @@ test('R4-H-12.2: run with live origin + quarantined origin holding a ready step 
 
   const engine = new Execution(storage, { backend: stubBackend(), deterministicSweep: false })
   t.after(() => engine.stop())
-  const { reconPlanner, plannerDoneRound, plannerDirty, tierAFactIds } = internals(engine)
+  const { reconPlanner } = internals(engine)
 
   // Live origin A completed its step cleanly.
   const stepA = storage.addChainStep(run, {
@@ -390,7 +384,7 @@ test('R4-H-12.2: run with live origin + quarantined origin holding a ready step 
   const wA = storage.makeWorker(run, 'investigation', assetA, stepA.title, stepA.hypothesis, { stepId: stepA.id, sourceOrigins: [ORIGIN_A] })
   storage.updateChainStep(stepA.id, { status: 'complete', assignedWorkerId: wA.id })
 
-  // Origin B has a ready step, a pending dependent, AND a Tier-A lead fact — then origin B is quarantined.
+  // Origin B has a ready step and a pending dependent — then origin B is quarantined.
   const stepB = storage.addChainStep(run, {
     title: 'Origin B quarantined check',
     hypothesis: 'Verify origin B endpoint',
@@ -417,20 +411,13 @@ test('R4-H-12.2: run with live origin + quarantined origin holding a ready step 
   reconPlanner.registerStepTargets(runId, stepB.id, [
     { origin: ORIGIN_B, method: 'GET', route: '/api/secret', vulnClass: 'broken-access-control' },
   ])
-  const tierAFactB = storage.addFact(run, wA, {
-    kind: 'note',
-    origin: ORIGIN_B,
-    summary: 'Tier-A lead on quarantined origin B',
-    data: { subkind: 'det_lead', tier: 'A', method: 'GET', endpoint: '/api/secret' },
-  })
-  tierAFactIds.add(tierAFactB.id)
 
   // Quarantine origin B (uniform 401 edge wall with no persona).
   reconPlanner.refreshQuarantinedOriginsFromPhase0(storage.run(runId), {
     edgeProtectedOrigins: [{ origin: ORIGIN_B, reason: 'Cloudflare Access 401 wall', status: 401, requestsUsed: 3 }],
   })
 
-  // Shared predicates must agree BEFORE and AFTER driveInvestigation:
+  // Shared predicates must agree:
   const unavailable = reconPlanner.unavailableOriginsForRun(storage.run(runId))
   assert.equal(unavailable.has(ORIGIN_B), true)
   assert.equal(isStepOriginUnavailable(stepB, unavailable), true)
@@ -441,11 +428,6 @@ test('R4-H-12.2: run with live origin + quarantined origin holding a ready step 
   assert.equal(stepsNow.find(s => s.id === stepBChild.id)?.status, 'blocked', 'same-origin quarantined pending step must become terminal blocked')
   assert.equal(stepsNow.find(s => s.id === stepBCrossOriginChild.id)?.status, 'tainted', 'cross-origin dependent of quarantined step must become tainted')
   assert.equal(dispatchableReadySteps(stepsNow, undefined, unavailable).length, 0)
-  assert.equal(hasActiveInvestigationSteps(stepsNow, undefined, unavailable), false)
-
-  const coverage = reconPlanner.passOneCoverageFor(storage.run(runId), stepsNow)
-  assert.deepEqual(coverage.uncoveredTierAEndpoints, [], 'Tier-A leads on quarantined origins must not block stop')
-  assert.deepEqual(coverage.uninvestigatedFirstPassClasses, [], 'quarantined steps must not keep Pass-1 coverage open')
 
   const stopEval = evaluateDispatchStop({
     decision: 'stop',
@@ -453,19 +435,9 @@ test('R4-H-12.2: run with live origin + quarantined origin holding a ready step 
     remainingReady: dispatchableReadySteps(stepsNow, undefined, unavailable).length,
     freeSlots: 4,
     inFlight: 0,
-    uninvestigatedFirstPassClasses: coverage.uninvestigatedFirstPassClasses,
-    uncoveredTierAEndpoints: coverage.uncoveredTierAEndpoints,
   })
   assert.equal(stopEval.decision, 'stop', 'evaluateDispatchStop must NOT defer stop on quarantined steps')
   assert.equal(stopEval.deferred, false)
-
-  // Simulate planner stop decision for roundNo=2 and invoke driveInvestigation -> advances to verification!
-  plannerDoneRound.set(runId, 2)
-  plannerDirty.delete(runId)
-  internals(engine).driveInvestigation(storage.run(runId), [{ id: 'stub-profile' }])
-
-  const afterDrive = storage.run(runId)
-  assert.equal(afterDrive.phase, 'verification', 'run with live + quarantined origins must advance to verification with zero wedge')
 
   // Also verify circuit-open steps share the exact same `reconcileUnavailableOriginSteps` primitive.
   const { runId: cbRunId, run: cbRun } = await setupApprovedRun(storage, { seeds: [ORIGIN_A, ORIGIN_B], tier: 2 })
@@ -622,15 +594,11 @@ test('R4-H-13.2: expandEligibleMultiTrialSteps preserves ready status on trial s
   }
 })
 
-test('R4-H-13.3: run-level stranded-step backstop advances to verification and emits structured telemetry instead of wedging', async t => {
+test('R4-H-13.3: a mutual-dependency cycle of pending steps is detected as permanently blocked and never dispatchable', async t => {
   const { storage } = makeStore(t, 'kovo-r4-h13-backstop-')
   const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN_A], tier: 2 })
   const asset = run.candidates.find(c => c.origin === ORIGIN_A)!
   storage.updateRun(runId, { phase: 'investigation', status: 'running', roundNo: 3 })
-
-  const engine = new Execution(storage, { backend: stubBackend(), deterministicSweep: false })
-  t.after(() => engine.stop())
-  const { plannerDoneRound, plannerDirty } = internals(engine)
 
   // Construct a mutual dependency cycle A <-> B both stuck in `pending` (0 ready, 0 running, 0 active workers).
   const stepA = storage.addChainStep(run, {
@@ -658,39 +626,16 @@ test('R4-H-13.3: run-level stranded-step backstop advances to verification and e
     'cycle A <-> B must be detected as permanently blocked',
   )
   assert.deepEqual(dispatchableReadySteps(preSteps), [])
-  assert.equal(hasActiveInvestigationSteps(preSteps), false)
-
-  // Planner already decided stop for roundNo=3; driveInvestigation must trigger the backstop and advance.
-  plannerDoneRound.set(runId, 3)
-  plannerDirty.delete(runId)
-  internals(engine).driveInvestigation(storage.run(runId), [{ id: 'stub-profile' }])
-
-  assert.equal(storage.run(runId).phase, 'verification', 'run-level backstop must advance to verification instead of wedging')
-  const backstopEvent = storage.eventsAfter(runId, 0, 100).find(e => e.kind === 'scheduler.stranded_steps_backstop')
-  assert.ok(backstopEvent, 'run-level backstop must emit scheduler.stranded_steps_backstop telemetry')
-  const detail = backstopEvent.detail as { strandedCount?: number; strandedStepIds?: string[] }
-  assert.equal(detail.strandedCount, 2)
-  assert.deepEqual((detail.strandedStepIds ?? []).sort(), [stepA.id, stepB.id].sort())
 })
 
 // ============================================================================
-// 5. R4-H-8 & R4-H-16: Production caller contracts (`runId` & off-host worker)
+// 5. R4-H-16: Production caller contract (off-host worker)
 // ============================================================================
 
-test('R4-H-8 + R4-H-16: execution.ts passes runId to repo-mounting openSession and exec-recon-planner.ts uses synthesizeInvariantsInWorker', async t => {
+test('R4-H-16: exec-recon-planner.ts uses synthesizeInvariantsInWorker', async t => {
   t.after(async () => {
     await closeSharedUntrustedComputePool()
   })
-
-  // R4-H-8 static guard: every `backend.openSession(..., { ...reposDir... })` in execution.ts passes `runId`.
-  const execSource = readFileSync(resolve('src/server/execution.ts'), 'utf8')
-  const openSessionCalls = [...execSource.matchAll(/this\.backend\.openSession\([^)]*\)/g)].map(m => m[0])
-  assert.ok(openSessionCalls.length >= 1, 'expected at least one backend.openSession call in execution.ts')
-  for (const call of openSessionCalls) {
-    if (call.includes('reposDir')) {
-      assert.match(call, /\brunId\s*:/, `repo-mounting openSession call must pass explicit runId: ${call}`)
-    }
-  }
 
   // R4-H-16 static guard: exec-recon-planner.ts calls `synthesizeInvariantsInWorker`, never synchronous `synthesizeInvariants(`.
   // W3-B move (scripts/path-moves.json) + W4-D shim retirement: the specifier names the canonical runtime/sandbox module.

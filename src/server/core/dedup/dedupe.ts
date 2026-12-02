@@ -21,13 +21,6 @@ import type { OriginPolicy } from './origin-policy.ts'
 import type { RootViolationEdge } from './root-violation-edge.ts'
 import { DEDUP_RULES, dedupe, rootViolationQuotient } from './spi.ts'
 import type { DedupSubject } from './spi.ts'
-import { resolveProfilePoolForRole } from '../../runtime/llm/model-settings.ts'
-import type { ResolvedModelProfile } from '../../runtime/llm/model-settings.ts'
-import { providerOptionsFor } from '../../provider-runtime-policy.ts'
-import { providerPool } from '../../runtime/llm/provider.ts'
-import type { TelemetryCallback, UsageCallback } from '../../runtime/llm/provider.ts'
-import { redact } from '../../redact.ts'
-import type { NamedSecret } from '../../redact.ts'
 
 export {
   ORIGIN_WIDE_CWE_KEYS,
@@ -1106,50 +1099,3 @@ export async function evaluateSubmissionDedupe(
   }
 }
 
-export function createProviderLlmCall(
-  profiles: readonly ResolvedModelProfile[],
-  options: {
-    runId?: string
-    signal?: AbortSignal
-    secrets?: readonly NamedSecret[]
-    onUsage?: UsageCallback
-    onTelemetry?: TelemetryCallback
-    scenario?: string
-  } = {},
-): SemanticDedupeLlmCall {
-  return async ({ systemPrompt, userPrompt }) => {
-    const routed = resolveProfilePoolForRole('fast', profiles)
-    const { models, model } = providerPool(
-      routed,
-      options.scenario ?? 'dedupe-judge',
-      providerOptionsFor(options.runId, 'fast', 'dedupe-judge', {
-        profile: routed[0],
-        signal: options.signal,
-        secrets: options.secrets,
-        onUsage: options.onUsage,
-        onTelemetry: options.onTelemetry,
-        maxCalls: 2,
-        thinkingLevel: 'off',
-      }),
-    )
-    const stream = models.stream(model, {
-      systemPrompt: redact(systemPrompt, options.secrets),
-      messages: [{ role: 'user', content: redact(userPrompt, options.secrets), timestamp: Date.now() }],
-      tools: [],
-    })
-    let text = ''
-    for await (const event of stream) {
-      if (event.type === 'text_delta' && typeof event.delta === 'string') {
-        text += event.delta
-      }
-    }
-    const result = await stream.result()
-    if (!text && Array.isArray(result.content)) {
-      text = result.content
-        .filter((part): part is { type: 'text'; text: string } => part.type === 'text' && typeof part.text === 'string')
-        .map(part => part.text)
-        .join('')
-    }
-    return text.trim()
-  }
-}

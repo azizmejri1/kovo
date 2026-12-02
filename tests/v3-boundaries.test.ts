@@ -593,6 +593,8 @@ test('A6 CLI: exit codes 0/1/2, --help, flag validation, local-lab gate, 0600 pe
   assert.equal(opts.tier, 0)
   assert.equal(opts.failOn, 'medium')
   assert.equal(opts.diffBase, 'origin/main')
+  assert.equal(opts.noLlm, false, 'live LLM scan is the CLI default (fails fast with V9_MODEL_REQUIRED without a model profile)')
+  assert.equal(parseCliArgs(['scan', '--local-lab', '--no-llm', '--origin', 'http://127.0.0.1:3000']).noLlm, true, '--no-llm selects the deterministic zero-LLM floor')
 
   const f = (status: string, severity: Finding['severity'], verificationTier?: string) => ({ status, severity, verificationTier })
   assert.equal(determineExitCode([], 'high', 'complete'), 0)

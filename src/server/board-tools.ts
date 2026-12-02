@@ -18,16 +18,11 @@
  */
 import type { BoardAuthorRole, BoardMemberState, BoardMessageKind } from '../domain.ts'
 import {
-  boardMessageKinds,
-  boardSystemHandles,
-  canonicalBoardHandles,
   formatBoardDelta,
   maxBoardBodyLength,
   normalizeBoardHandle,
-  parseBoardMentions,
   specialistHandleByProfile,
 } from '../domain.ts'
-import { redact as redactSecrets } from './redact.ts'
 import type { NamedSecret } from './redact.ts'
 import type { BoardMemberRow, BoardMessageRow, Run } from './store.ts'
 
@@ -45,22 +40,12 @@ export const boardPostsPerSessionLimit = 12
 export const boardPeerMentionsPerTurnLimit = 1
 /** At most two consecutive peer-to-peer hops without intervening evidence. */
 export const boardPeerHopLimit = 2
-export const boardReadDefaultLimit = 10
-export const boardReadMaxLimit = 25
-const BOARD_READ_BODY_PREVIEW_CHARS = 360
 /** Bound the number of posts injected per `<board_delta>` (cursor still advances past all). */
 export const boardDeltaMessageLimit = 40
 
 /** kinds a specialist may author through `board_post` (brief/approval/verdict are deterministic posters). */
 export const specialistBoardPostKinds = ['claim', 'handoff', 'lead', 'blocker', 'status', 'note'] as const
 export type SpecialistBoardPostKind = typeof specialistBoardPostKinds[number]
-
-/** Handles that are deterministic actors rather than peer specialists. */
-export const boardSystemActorHandles = new Set<string>([
-  ...boardSystemHandles,
-  'all',
-  'system',
-])
 
 /** Canonical specialist handles (including sharded `bola-2` style handles, which are peers too). */
 export const boardPeerSpecialistHandles = new Set<string>(Object.values(specialistHandleByProfile))
@@ -274,29 +259,6 @@ function memberOrigins(member: BoardMemberRow | undefined, approved: Set<string>
   return (member?.sourceOrigins ?? []).filter(origin => approved.has(origin))
 }
 
-function isPeerHandle(handle: string): boolean {
-  if (boardSystemActorHandles.has(handle)) return false
-  if (canonicalBoardHandles.includes(handle as typeof canonicalBoardHandles[number])) {
-    return !boardSystemActorHandles.has(handle)
-  }
-  return true
-}
-
-function makeRedactor(input?: BoardRedactor): (text: string) => string {
-  if (!input) return text => text
-  if (typeof input === 'function') return input
-  return text => redactSecrets(text, input)
-}
-
-function uniqueStrings(values: readonly string[]): string[] {
-  return [...new Set(values)]
-}
-
-function cleanRefs(values: readonly string[] | undefined): string[] {
-  if (!values) return []
-  return uniqueStrings(values.map(value => value.trim()).filter(Boolean)).slice(0, 50)
-}
-
 function stripControl(text: string): string {
   return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
 }
@@ -319,104 +281,6 @@ function messageInScope(message: BoardMessageRow, approved: Set<string>): boolea
   return message.sourceOrigins.length === 0 || message.sourceOrigins.every(origin => approved.has(origin))
 }
 
-function toReadMessage(
-  message: BoardMessageRow,
-  redactor: (text: string) => string,
-  includeFullBody = false,
-): BoardReadMessage {
-  const full = redactor(stripControl(message.body)).slice(0, boardPostBodyLimit)
-  const truncated = !includeFullBody && full.length > BOARD_READ_BODY_PREVIEW_CHARS
-  const body = truncated ? `${full.slice(0, BOARD_READ_BODY_PREVIEW_CHARS - 1)}…` : full
-  return {
-    seq: message.seq,
-    authorHandle: message.authorHandle,
-    kind: message.kind,
-    body,
-    ...(truncated ? { truncated: true as const } : {}),
-    ...(message.mentions.length ? { mentions: [...message.mentions] } : {}),
-    ...(message.refFactIds.length ? { refFactIds: [...message.refFactIds] } : {}),
-    ...(message.refExchangeIds.length ? { refExchangeIds: [...message.refExchangeIds] } : {}),
-    ...(message.refFindingIds.length ? { refFindingIds: [...message.refFindingIds] } : {}),
-    ...(message.refStepId != null ? { refStepId: message.refStepId } : {}),
-    ...(message.replyToSeq != null ? { replyToSeq: message.replyToSeq } : {}),
-    createdAt: message.createdAt,
-  }
-}
-
-function resolveAuthorRole(handle: string, member: BoardMemberRow | undefined, explicit?: BoardAuthorRole): BoardAuthorRole {
-  if (explicit) return explicit
-  if (handle === 'operator') return 'operator'
-  if (handle === 'coordinator') return 'coordinator'
-  if (handle === 'verifier') return 'verifier'
-  if (handle === 'broker' || handle === 'canary' || handle === 'system') return 'system'
-  if (member && member.role !== 'specialist') return member.role
-  return 'specialist'
-}
-
-function mentionAllowList(store: BoardToolStore, runId: string): Set<string> {
-  const allowed = new Set<string>([...canonicalBoardHandles, ...boardSystemHandles, 'all', 'system'])
-  for (const member of store.listBoardMembers(runId)) {
-    if (member.state === 'retired') allowed.delete(member.handle)
-    else allowed.add(member.handle)
-  }
-  return allowed
-}
-
-function validateMentions(input: {
-  raw: readonly string[]
-  handle: string
-  role: BoardAuthorRole
-  store: BoardToolStore
-  runId: string
-}): { ok: true; mentions: string[]; peerMentions: string[] } | { ok: false; reason: BoardPostRejectReason; message: string } {
-  const allowed = mentionAllowList(input.store, input.runId)
-  const mentions: string[] = []
-  const peers: string[] = []
-  for (const raw of input.raw) {
-    const handle = normalizeBoardHandle(raw)
-    if (!handle) {
-      return { ok: false, reason: 'invalid_mention', message: `Invalid @mention "${raw}".` }
-    }
-    if (handle === input.handle) {
-      return { ok: false, reason: 'self_mention', message: 'A member cannot @mention itself.' }
-    }
-    if (handle === 'all') {
-      if (!['operator', 'coordinator', 'system'].includes(input.role)) {
-        return { ok: false, reason: 'all_forbidden', message: 'Only the operator, coordinator, or system actors may use @all.' }
-      }
-      if (!mentions.includes(handle)) mentions.push(handle)
-      continue
-    }
-    if (!allowed.has(handle)) {
-      return { ok: false, reason: 'unknown_mention', message: `Cannot mention unknown or retired board handle @${handle}.` }
-    }
-    if (!mentions.includes(handle)) mentions.push(handle)
-    if (isPeerHandle(handle) && !peers.includes(handle)) peers.push(handle)
-  }
-  if (peers.length > boardPeerMentionsPerTurnLimit) {
-    return {
-      ok: false,
-      reason: 'peer_mention_cap',
-      message: `At most ${boardPeerMentionsPerTurnLimit} peer @mention per turn (got ${peers.length}).`,
-    }
-  }
-  return { ok: true, mentions, peerMentions: peers }
-}
-
-function classifyStoreError(error: unknown): { reason: BoardPostRejectReason; message: string } {
-  const message = error instanceof Error ? error.message : String(error)
-  if (/@all/i.test(message)) return { reason: 'all_forbidden', message }
-  if (/unknown or retired/i.test(message)) return { reason: 'unknown_mention', message }
-  if (/outside approved scope/i.test(message)) return { reason: 'scope_violation', message }
-  if (/raw HTML|markup/i.test(message)) return { reason: 'markup_rejected', message }
-  if (/header dumps/i.test(message)) return { reason: 'header_dump_rejected', message }
-  if (/active board roster/i.test(message)) return { reason: 'not_on_roster', message }
-  if (/system actor handle/i.test(message)) return { reason: 'system_handle_spoof', message }
-  if (/author role/i.test(message)) return { reason: 'role_mismatch', message }
-  if (/does not exist/i.test(message)) return { reason: 'invalid_reply', message }
-  return { reason: 'store_rejected', message }
-}
-
 // ---------------------------------------------------------------------------
 // board_post / board_read factory
 // ---------------------------------------------------------------------------
@@ -436,248 +300,6 @@ export const boardExecutionWiring = {
   retirement: 'warm.completeTurn(...) → post closure when closureRequired; warm.retire(handle, reason) on scope revoke/run stop/early stop',
   deltaInjection: 'buildBoardDelta({ store, run, handle, lastReadSeq }) at every step/wake start',
 } as const
-
-export function createBoardTools(options: CreateBoardToolsOptions): BoardTools {
-  const { store, handle: rawHandle, onWakeup } = options
-  const normalizedHandle = normalizeBoardHandle(rawHandle)
-  if (!normalizedHandle) throw new Error(`Invalid board handle "${rawHandle}".`)
-  const handle = normalizedHandle
-  const redactor = makeRedactor(options.redact)
-
-  let member = store.boardMember(resolveRun(store, options.run).id, handle)
-  const role = resolveAuthorRole(handle, member, options.role)
-  let turn = 0
-  let turnPosts = 0
-  let localHops = member?.peerHopsUsed ?? 0
-  const wakeups: string[] = []
-
-  const currentRun = () => resolveRun(store, options.run)
-  const currentMember = () => {
-    const run = currentRun()
-    const fresh = store.boardMember(run.id, handle)
-    if (fresh) member = fresh
-    return member
-  }
-  const persistHops = (hops: number) => {
-    const run = currentRun()
-    const fresh = store.boardMember(run.id, handle)
-    if (!fresh) return
-    try {
-      store.updateBoardMemberState(run.id, handle, { peerHopsUsed: Math.max(0, hops) })
-    } catch {
-      // A read-only/foreign store must never break posting; hops remain in memory.
-    }
-  }
-
-  const beginTurn = () => {
-    turn += 1
-    turnPosts = 0
-    return { turn }
-  }
-
-  const board_post = (args: BoardPostArgs): BoardPostResult => {
-    const run = currentRun()
-    const fresh = currentMember()
-    if (role === 'specialist' && !fresh) {
-      return { ok: false, reason: 'not_on_roster', message: `Specialist @${handle} is not on the active board roster.` }
-    }
-    if (fresh?.state === 'retired') {
-      return { ok: false, reason: 'member_retired', message: `@${handle} is retired and cannot post.` }
-    }
-
-    const kind = (args.kind ?? 'note') as BoardMessageKind
-    const allowedKinds: readonly string[] = role === 'specialist' ? specialistBoardPostKinds : boardMessageKinds
-    if (!allowedKinds.includes(kind)) {
-      return {
-        ok: false,
-        reason: 'kind_not_allowed',
-        message: `Kind "${kind}" is a deterministic poster kind and is not available to @${handle}.`,
-      }
-    }
-
-    const trimmed = (args.body ?? '').trim()
-    if (!trimmed) return { ok: false, reason: 'body_required', message: 'Board message body is required.' }
-    if (trimmed.length > boardPostBodyLimit) {
-      return {
-        ok: false,
-        reason: 'body_too_long',
-        message: `Board message body must be <= ${boardPostBodyLimit} chars (got ${trimmed.length}).`,
-      }
-    }
-
-    const redactedBody = stripControl(redactor(trimmed))
-    const wasRedacted = redactedBody !== trimmed
-    const body = redactedBody.length > boardPostBodyLimit
-      ? redactedBody.slice(0, boardPostBodyLimit)
-      : redactedBody
-    if (!body.trim()) return { ok: false, reason: 'body_required', message: 'Board message body is required.' }
-
-    const rawMentions = uniqueStrings([
-      ...(args.mentions ?? []),
-      ...parseBoardMentions(trimmed),
-    ])
-    const mentionCheck = validateMentions({ raw: rawMentions, handle, role, store, runId: run.id })
-    if (!mentionCheck.ok) return mentionCheck
-
-    const refFactIds = cleanRefs(args.refFactIds)
-    const refExchangeIds = cleanRefs(args.refExchangeIds)
-    const refFindingIds = cleanRefs(args.refFindingIds)
-    const refStepId = args.refStepId?.trim() || null
-
-    const peerMentions = mentionCheck.peerMentions
-    const hasEvidence = refFactIds.length > 0 || refExchangeIds.length > 0 || Boolean(refStepId)
-    if (peerMentions.length && kind !== 'blocker' && !hasEvidence) {
-      return {
-        ok: false,
-        reason: 'evidence_required',
-        message: 'A peer @mention requires refFactIds, refExchangeIds, or refStepId (unless kind="blocker").',
-      }
-    }
-
-    const hops = Math.max(localHops, fresh?.peerHopsUsed ?? 0)
-    if (peerMentions.length && hops >= boardPeerHopLimit) {
-      return {
-        ok: false,
-        reason: 'peer_hop_cap',
-        message: `Peer-hop cap reached (${hops}/${boardPeerHopLimit}); record new evidence or escalate to @coordinator/@operator.`,
-      }
-    }
-
-    if (turnPosts >= boardPostsPerTurnLimit) {
-      return {
-        ok: false,
-        reason: 'turn_post_cap',
-        message: `Post cap reached for this turn (${boardPostsPerTurnLimit}); batch remaining findings into one post.`,
-      }
-    }
-    const sessionPosts = fresh?.postsCount ?? 0
-    if (role === 'specialist' && sessionPosts >= boardPostsPerSessionLimit) {
-      return {
-        ok: false,
-        reason: 'session_post_cap',
-        message: `Session post cap reached (${boardPostsPerSessionLimit}); finish with complete_intent or a closure summary.`,
-      }
-    }
-
-    const approved = approvedOrigins(run)
-    const origins = memberOrigins(fresh, approved)
-    const declaredOrigins = fresh?.sourceOrigins ?? []
-    if (declaredOrigins.some(origin => !approved.has(origin))) {
-      return { ok: false, reason: 'scope_violation', message: 'Board member references an origin outside approved scope.' }
-    }
-    if (args.replyToSeq !== undefined && (!Number.isInteger(args.replyToSeq) || args.replyToSeq <= 0)) {
-      return { ok: false, reason: 'invalid_reply', message: 'replyToSeq must be a positive board sequence number.' }
-    }
-
-    let message: BoardMessageRow
-    try {
-      message = store.postBoardMessage(run, {
-        authorHandle: handle,
-        authorRole: role,
-        kind,
-        body,
-        mentions: mentionCheck.mentions,
-        refFactIds,
-        refExchangeIds,
-        refFindingIds,
-        refStepId,
-        replyToSeq: args.replyToSeq ?? null,
-        sourceOrigins: origins.length ? origins : undefined,
-      })
-    } catch (error) {
-      return { ok: false, ...classifyStoreError(error) }
-    }
-
-    turnPosts += 1
-    const nextHops = peerMentions.length ? hops + 1 : hops
-    localHops = nextHops
-    if (peerMentions.length) persistHops(nextHops)
-
-    for (const peer of peerMentions) {
-      wakeups.push(peer)
-      onWakeup?.(peer, message)
-    }
-
-    return {
-      ok: true,
-      seq: message.seq,
-      mentionedHandles: [...message.mentions],
-      wakeupsScheduled: peerMentions.length,
-      wakeupHandles: [...peerMentions],
-      redacted: wasRedacted,
-      postsThisTurn: turnPosts,
-      postsThisSession: (fresh?.postsCount ?? 0) + 1,
-      peerHopsUsed: nextHops,
-    }
-  }
-
-  const board_read = (args: BoardReadArgs = {}): BoardReadResult => {
-    const run = currentRun()
-    const fresh = currentMember()
-    if (fresh?.state === 'retired') {
-      return { ok: false, reason: 'member_retired', message: `@${handle} is retired and cannot read the board.` }
-    }
-    if (role === 'specialist' && !fresh) {
-      return { ok: false, reason: 'invalid_handle', message: `Specialist @${handle} is not on the active board roster.` }
-    }
-    const sinceSeq = Math.max(0, Math.round(args.sinceSeq ?? 0))
-    const limit = Math.min(Math.max(1, Math.round(args.limit ?? boardReadDefaultLimit)), boardReadMaxLimit)
-    const authorHandle = args.authorHandle ? normalizeBoardHandle(args.authorHandle) : null
-    if (args.authorHandle && !authorHandle) {
-      return { ok: false, reason: 'invalid_handle', message: `Invalid board author handle "${args.authorHandle}".` }
-    }
-    const approved = approvedOrigins(run)
-    const rows = store.listBoardMessages(run.id, {
-      sinceSeq,
-      limit,
-      includeTainted: false,
-      ...(args.kind ? { kind: args.kind } : {}),
-      ...(authorHandle ? { authorHandle } : {}),
-    }).filter(message => messageInScope(message, approved))
-
-    const messages = rows.slice(0, limit).map(message => toReadMessage(message, redactor, args.includeFullBody === true))
-    return {
-      ok: true,
-      messages,
-      latestSeq: messages.reduce((max, message) => Math.max(max, message.seq), sinceSeq),
-      cursor: messages.reduce((max, message) => Math.max(max, message.seq), sinceSeq),
-    }
-  }
-
-  const delta = (opts: { lastReadSeq?: number } = {}): BoardDelta => {
-    const fresh = currentMember()
-    return buildBoardDelta({
-      store,
-      run: options.run,
-      handle,
-      lastReadSeq: opts.lastReadSeq ?? fresh?.lastReadSeq ?? 0,
-    })
-  }
-
-  const takeWakeups = () => wakeups.splice(0, wakeups.length)
-
-  const resetHops = () => {
-    localHops = 0
-    persistHops(0)
-  }
-
-  return {
-    handle,
-    role,
-    beginTurn,
-    board_post,
-    board_read,
-    post: board_post,
-    read: board_read,
-    delta,
-    buildDelta: delta,
-    takeWakeups,
-    noteEvidence: resetHops,
-    noteOperatorIntervention: resetHops,
-    postsThisTurn: () => turnPosts,
-    peerHopsUsed: () => Math.max(localHops, currentMember()?.peerHopsUsed ?? 0),
-  }
-}
 
 // ---------------------------------------------------------------------------
 // Zero-polling delta injection
@@ -776,17 +398,6 @@ export function boardGuardrailInstructions(): string {
     '- Use board_read (or the injected <board_delta>) to see peer posts; do not poll.',
     `- ${boardUntrustedDeltaInstruction}`,
   ].join('\n')
-}
-
-/**
- * Execution hook: produce the instructions for a turn/wakeup start, appending the untrusted
- * `<board_delta>` boundary (if any) to the base scenario instructions.
- */
-export function injectBoardTurnInstructions(baseInstructions: string, deltaText?: string | null): string {
-  const base = (baseInstructions ?? '').trimEnd()
-  const guardrails = boardGuardrailInstructions()
-  const delta = (deltaText ?? '').trim()
-  return [base, guardrails, delta].filter(Boolean).join('\n\n')
 }
 
 // ---------------------------------------------------------------------------

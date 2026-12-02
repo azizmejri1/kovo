@@ -19,19 +19,8 @@ import { describe, test } from 'node:test'
 
 import {
   buildStaticWorkspaceSnapshot,
-  getOrBuildStaticWorkspaceSnapshot,
   isSecretWorkspacePath,
-  snapshotSourceFiles,
 } from '../src/server/static-workspace-snapshot.ts'
-import { extractProgramGraph } from '../src/server/discovery/graph/program-graph.ts'
-import { synthesizeInvariants } from '../src/server/invariant-synthesizer.ts'
-import {
-  extractRepoProgramGraph,
-  extractStaticFrameworkRoutes,
-  readRepoManifests,
-} from '../src/server/discovery/providers/phase0-recon.ts'
-import { runThreeStageSemanticAudit } from '../src/server/discovery/audit/semantic-audit.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -189,137 +178,6 @@ function createSyntheticWorkspace(t: { after: (fn: () => void) => void }): {
 }
 
 describe('StaticWorkspaceSnapshot: single walk, parity & zero re-walks', () => {
-  test('building once and reusing across program-graph, phase0-recon, invariant-synthesizer, and semantic-audit yields identical outputs with ONLY ONE filesystem walk', async t => {
-    const { reposDir } = createSyntheticWorkspace(t)
-    const origins = ['https://shop.example.test']
-
-    // 1. Capture baseline outputs WITHOUT staticSnapshot (direct filesystem walks)
-    const baselineManifests = readRepoManifests(reposDir)
-    const baselineRegexRoutes = extractStaticFrameworkRoutes(reposDir)
-    const baselineGraphExtraction = extractRepoProgramGraph({ reposDir, origins })
-    assert.ok(baselineGraphExtraction, 'baseline ProgramGraph extraction should succeed')
-    assert.ok(baselineGraphExtraction.routes.length >= 4, 'expected AST routes from baseline')
-
-    // 2. Build ONE StaticWorkspaceSnapshot
-    const snapshot = buildStaticWorkspaceSnapshot(reposDir)
-    assert.equal(snapshot.walkStats.walkCount, 1)
-    assert.ok(snapshot.walkStats.filesScanned >= 6)
-    assert.ok(snapshot.walkStats.bytesRead > 0)
-    assert.ok(snapshot.createdAtMs > 0)
-    assert.deepEqual(snapshot.mountedRepos, ['acme/shop'])
-
-    // Verify getOrBuildStaticWorkspaceSnapshot reuses the exact snapshot instance (0 walks)
-    assert.equal(getOrBuildStaticWorkspaceSnapshot(reposDir, snapshot), snapshot)
-
-    const baselineSourceFiles = snapshotSourceFiles(snapshot)
-    const baselineInvariants = synthesizeInvariants({
-      mode: 'white-box',
-      graph: baselineGraphExtraction.graph,
-      sourceFiles: baselineSourceFiles,
-      compose: snapshot.compose,
-      totalRunBudgetUsd: 5.0,
-    })
-    assert.ok(baselineInvariants.hypotheses.length >= 2, 'expected synthesized invariants in baseline')
-
-    // 3. DELETE the repo directory from disk to guarantee 0 downstream filesystem walks/reads!
-    rmSync(reposDir, { recursive: true, force: true })
-
-    // 3a. program-graph: reuses prebuilt graph identically (same object reference, 0 re-parse)
-    const sortById = <T extends { id: string }>(arr: readonly T[]) =>
-      [...arr].sort((a, b) => a.id.localeCompare(b.id))
-    const reusedGraph = extractProgramGraph({ staticSnapshot: snapshot })
-    assert.equal(reusedGraph, snapshot.programGraph)
-    assert.deepEqual(sortById(reusedGraph.routes), sortById(baselineGraphExtraction.graph.routes))
-    assert.deepEqual(reusedGraph.frameworks, baselineGraphExtraction.graph.frameworks)
-    assert.equal(reusedGraph.nodes.length, baselineGraphExtraction.graph.nodes.length)
-    assert.equal(reusedGraph.edges.length, baselineGraphExtraction.graph.edges.length)
-
-    // 3b. phase0-recon helpers: identical manifests, regex routes, and AST graph extraction without disk
-    const snapManifests = readRepoManifests(reposDir, 60, snapshot)
-    assert.deepEqual(snapManifests, baselineManifests)
-
-    const snapRegexRoutes = extractStaticFrameworkRoutes(reposDir, snapshot)
-    const sortByKey = <T extends { method: string; pathTemplate: string }>(arr: readonly T[]) =>
-      [...arr].sort((a, b) => `${a.method} ${a.pathTemplate}`.localeCompare(`${b.method} ${b.pathTemplate}`))
-    assert.deepEqual(sortByKey(snapRegexRoutes.routes), sortByKey(baselineRegexRoutes.routes))
-    assert.deepEqual([...snapRegexRoutes.frameworks].sort(), [...baselineRegexRoutes.frameworks].sort())
-
-    const snapGraphExtraction = extractRepoProgramGraph({
-      reposDir,
-      origins,
-      staticSnapshot: snapshot,
-    })
-    assert.ok(snapGraphExtraction, 'snapshot-backed extractRepoProgramGraph should succeed after disk removal')
-    assert.equal(snapGraphExtraction.graph, snapshot.programGraph)
-    assert.deepEqual(sortByKey(snapGraphExtraction.routes), sortByKey(baselineGraphExtraction.routes))
-    assert.deepEqual(snapGraphExtraction.hypotheses, baselineGraphExtraction.hypotheses)
-    assert.deepEqual(snapGraphExtraction.originMappings, baselineGraphExtraction.originMappings)
-
-    // 3c. invariant-synthesizer: identical hypotheses and capabilitySeeds without disk
-    const snapInvariants = synthesizeInvariants({
-      mode: 'white-box',
-      staticSnapshot: snapshot,
-      totalRunBudgetUsd: 5.0,
-    })
-    assert.deepEqual(snapInvariants.hypotheses, baselineInvariants.hypotheses)
-    assert.deepEqual(snapInvariants.capabilitySeeds, baselineInvariants.capabilitySeeds)
-
-    // 3d. semantic-audit: reuses snapshot file list, source cache, and programGraph without disk or worker walks
-    let openSessionCalls = 0
-    let runScriptCalls = 0
-    const strictBackend = {
-      async openSession(): Promise<WorkerSession> {
-        openSessionCalls += 1
-        throw new Error('openSession should not be called when staticSnapshot serves Stage 1 & 2 with no dynamic rules / git miner')
-      },
-    } as unknown as WorkerBackend
-    const strictSession = {
-      id: 'mock-session',
-      async runScript() {
-        runScriptCalls += 1
-        throw new Error('session.runScript should not be called to walk disk when staticSnapshot is supplied')
-      },
-      async close() {},
-    } as unknown as WorkerSession
-
-    const auditResult = await runThreeStageSemanticAudit(
-      {
-        run: {
-          id: 'run-b1-test',
-          projectId: 'proj-b1-test',
-          goal: 'Verify snapshot reuse',
-          goalRevision: 1,
-          scopeRevision: 1,
-          capabilityTier: 1,
-          budgetUsd: 5,
-          spentUsd: 0,
-          budgetRequests: 100,
-          spentRequests: 0,
-        },
-        approvedOrigins: origins,
-        reposDir,
-        mountedRepos: ['acme/shop'],
-        backend: strictBackend,
-        session: strictSession,
-        staticSnapshot: snapshot,
-        signal: new AbortController().signal,
-      },
-      {
-        enableStage1Llm: false,
-        enableStage3GitMiner: false,
-        persistToStore: false,
-      },
-    )
-
-    assert.equal(openSessionCalls, 0)
-    assert.equal(runScriptCalls, 0, 'semantic-audit must not invoke worker repo-walk scripts when staticSnapshot is provided')
-    assert.ok(auditResult.specsByRepo['acme/shop'], 'expected deterministic ProjectSecuritySpec from snapshot')
-    assert.ok(auditResult.specsByRepo['acme/shop'].frameworks.includes('express'))
-    assert.ok(auditResult.specsByRepo['acme/shop'].languages.includes('typescript'))
-    assert.ok(auditResult.callGraphsByRepo['acme/shop']!.filesScanned >= 2)
-    assert.ok(auditResult.callGraphsByRepo['acme/shop']!.nodes >= 3)
-    assert.ok(auditResult.allSuspectsCount > 0, 'expected suspects built using snapshot call graph & programGraph')
-  })
 })
 
 describe('StaticWorkspaceSnapshot: secret exclusion, directory filters, bounds & immutability', () => {

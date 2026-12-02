@@ -1,5 +1,5 @@
 /**
- * Kill-v8 / Pure-v9 Stage 1 cutover — behavioral guards (REAL `Execution` + REAL SQLite `Store` + REAL
+ * Kill-v8 / Pure-v9 cutover (Stage 1 + Stage 2 hard deletion) — behavioral guards (REAL `Execution` + REAL SQLite `Store` + REAL
  * `RequestBroker` + mock Responses model + live loopback `fortress-clean`; zero source-text regexes):
  *
  *   1. A live v9 run never runs v8 investigation machinery: ZERO `planner.round`, `scheduler.dispatch`,
@@ -9,21 +9,23 @@
  *   2. Server-restart resume of an `investigation`-phase v9 run re-enters v9 (Phase-0 skipped), never v8.
  *   3. A live v9 run with no model profile fails loudly (`v9.option7.unconfigured` + `threat_model.failed`)
  *      before Phase-0, instead of silently falling back to v8.
- *   4. `KOVO_V9_ENGINE=0` (legacy rollback) and `--no-llm` (`deterministicOnly`) keep their own paths.
- *   5. Unit guards for the cutover primitives (ownership matrix, seeded-step settlement, coverage recorder,
+ *   4. `--no-llm` (`deterministicOnly`) keeps its own deterministic path; the deleted `KOVO_V9_ENGINE=0`
+ *      rollback is inert (a live run without a model still fails loudly as v9, never reaches v8).
+ *   5. Unit guards for the cutover primitives (seeded-step settlement, coverage recorder,
  *      Wave-2 round tracker, unsettled-run close).
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { startFortressClean } from '../benchmarks/multihop-v2/apps/fortress-clean/index.ts'
+import { LEGACY_V8_ENGINE_RULES, scanSourceTreeForLegacyEngine } from '../scripts/check-v8-contamination.ts'
 import { getAppRuntime } from '../src/server/app-runtime.ts'
 import { Execution } from '../src/server/execution.ts'
-import { closeUnsettledV9Run, createV9CoverageRecorder, resolveV9AssetConcurrency, v9OwnsLiveRuns } from '../src/server/orchestration/v9-cutover-helper.ts'
+import { closeUnsettledV9Run, createV9CoverageRecorder, resolveV9AssetConcurrency } from '../src/server/orchestration/v9-cutover-helper.ts'
 import { saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
 import { createV9RoundTracker, settleV9SeededSteps, v9Wave2RoundOf } from '../src/server/v9/live-seam-helpers.ts'
@@ -239,29 +241,30 @@ test('3: a live v9 run without a model profile fails loudly before Phase-0 (no s
   })
 })
 
-for (const mode of [{ label: 'KOVO_V9_ENGINE=0 rollback', engineEnv: '0', deterministicOnly: false }, { label: '--no-llm (deterministicOnly)', engineEnv: undefined, deterministicOnly: true }] as const) {
-  test(`4: ${mode.label} keeps its own (non-v9) path intact`, async () => {
-    await withFortressRun({
-      engineEnv: mode.engineEnv, withProfile: false, deterministicOnly: mode.deterministicOnly, timeoutMs: 8_000,
-      until: run => run.phase !== 'threat_model' || run.status !== 'running',
-    }, ({ storage, runId }, finalRun) => {
-      const evs = events(storage, runId)
-      assert.deepEqual(evs.filter(e => e.kind.startsWith('v9.option7.')).map(e => e.kind), [], `${mode.label} must never touch the v9 engine`)
-      assert.notEqual(finalRun.status, 'failed', `${mode.label} must not fail on a missing model profile`)
-      assert.ok(finalRun.phase !== 'threat_model' || finalRun.status !== 'running', `${mode.label} must advance past threat modeling (phase=${finalRun.phase})`)
-    })
+test('4: --no-llm (deterministicOnly) keeps its own (non-v9) deterministic path intact', async () => {
+  await withFortressRun({
+    engineEnv: undefined, withProfile: false, deterministicOnly: true, timeoutMs: 8_000,
+    until: run => run.phase !== 'threat_model' || run.status !== 'running',
+  }, ({ storage, runId }, finalRun) => {
+    const evs = events(storage, runId)
+    assert.deepEqual(evs.filter(e => e.kind.startsWith('v9.option7.')).map(e => e.kind), [], '--no-llm must never touch the v9 engine')
+    assert.notEqual(finalRun.status, 'failed', '--no-llm must not fail on a missing model profile')
+    assert.ok(finalRun.phase !== 'threat_model' || finalRun.status !== 'running', `--no-llm must advance past threat modeling (phase=${finalRun.phase})`)
   })
-}
+})
 
-test('5: cutover primitives — ownership matrix, step settlement, coverage recorder, Wave-2 rounds, unsettled-run close', async () => {
-  const restore = applyEnv({ KOVO_V9_ENGINE: undefined })
-  try {
-    assert.equal(v9OwnsLiveRuns(false), true, 'default: v9 owns live runs')
-    assert.equal(v9OwnsLiveRuns(true), false, '--no-llm never belongs to v9')
-    process.env.KOVO_V9_ENGINE = '0'
-    assert.equal(v9OwnsLiveRuns(false), false, 'KOVO_V9_ENGINE=0 is the legacy rollback')
-  } finally { restore() }
+test('4b: the deleted KOVO_V9_ENGINE=0 rollback is inert — a live run is still v9 and fails loudly without a model', async () => {
+  await withFortressRun({ engineEnv: '0', withProfile: false, until: isTerminal, timeoutMs: 8_000 }, ({ storage, runId, executionWorkers }, finalRun) => {
+    assert.equal(finalRun.status, 'failed', `live run must stay v9-owned (and fail without a model), got ${finalRun.status}`)
+    const evs = events(storage, runId)
+    assert.equal(evs.filter(e => e.kind === 'v9.option7.unconfigured').length, 1, 'the v9 engine (not v8) must own the run')
+    assertNoV8Leak(evs, 'rollback env ignored')
+    assert.equal(evs.filter(e => e.kind === 'threat_model.saved').length, 0, 'the legacy threat model must not run')
+    assert.equal(executionWorkers().length, 0)
+  })
+})
 
+test('5: cutover primitives — step settlement, coverage recorder, Wave-2 rounds, unsettled-run close', async () => {
   assert.equal(v9Wave2RoundOf([{ role: 'system', content: 'sys' }, { role: 'user', content: 'Wave 1 brief' }]), 0)
   assert.equal(v9Wave2RoundOf([{ role: 'user', content: "Wave-2 deep-dive continuation (round 2) for asset 'a': 8 extra turn(s)" }]), 2)
 
@@ -318,7 +321,7 @@ test('5: cutover primitives — ownership matrix, step settlement, coverage reco
   }
 })
 
-test('4: v9 asset pool width honors the authoritative run.workerConcurrency with v8 Phase-B precedence (explicit > env > scaled)', () => {
+test('6: v9 asset pool width honors the authoritative run.workerConcurrency precedence (explicit > env > scaled)', () => {
   const noEnv: NodeJS.ProcessEnv = {}
   assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 6 }, undefined, noEnv), undefined, 'default runs keep the engine default')
   assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 1 }, undefined, noEnv), undefined, 'legacy single-slot starvation guard')
@@ -326,4 +329,31 @@ test('4: v9 asset pool width honors the authoritative run.workerConcurrency with
   assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 99 }, undefined, noEnv), 16, 'clamped to the shared hard ceiling')
   assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 8 }, undefined, { KOVO_PHASE_B_CONCURRENCY: '3' }), 3, 'env override beats the scaled value')
   assert.equal(resolveV9AssetConcurrency({ workerConcurrency: 8 }, 2, { KOVO_PHASE_B_CONCURRENCY: '3' }), 2, 'explicit option beats env')
+})
+
+test('7: static guard — the deleted legacy v8 engine identifiers never reappear in src/server (zero allowlist)', t => {
+  const live = scanSourceTreeForLegacyEngine(process.cwd())
+  assert.equal(live.ok, true, `legacy v8 engine identifiers in src/server: ${live.hits.map(h => `${h.file}:${h.line} ${h.token}`).join(', ')}`)
+  assert.ok(live.filesScanned > 100, 'the guard must scan the real server tree')
+
+  const root = mkdtempSync(join(tmpdir(), 'kovo-legacy-engine-guard-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(join(root, 'src/server/orchestration'), { recursive: true })
+  const reintroduced = [
+    "if (process.env.KOVO_V9_ENGINE === '0') this.driveInvestigation(run)",
+    'void this.runChainPlanner(run)',
+    '// shouldUseV9Option7Engine() / v9OwnsLiveRuns() gate',
+    'new PhaseBConcurrencyController()',
+    'this.runInvestigationWorker(job); this.handleInvestigationWorkerError(err)',
+  ]
+  writeFileSync(join(root, 'src/server/orchestration/revived.ts'), `${reintroduced.join('\n')}\n`)
+  writeFileSync(join(root, 'src/server/orchestration/revived.test.ts'), 'driveInvestigation()\n')
+  const hit = scanSourceTreeForLegacyEngine(root)
+  assert.equal(hit.ok, false)
+  assert.ok(hit.hits.every(h => h.file === 'src/server/orchestration/revived.ts'), 'test files stay excluded')
+  assert.deepEqual(
+    [...new Set(hit.hits.map(h => h.ruleId))].sort(),
+    LEGACY_V8_ENGINE_RULES.map(r => r.id).sort(),
+    'every legacy-engine rule must fire on its reintroduction',
+  )
 })

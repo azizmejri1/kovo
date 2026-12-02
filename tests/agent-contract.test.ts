@@ -63,7 +63,6 @@ import {
   resolveWorkerSettlementMs,
   type AssignmentBudget,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import { computeWorkerWallClockPlan } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import {
   KovoVerifyAliasCounter,
   detectKovoVerifyScriptAliases,
@@ -418,19 +417,13 @@ test('rendered prompt budgets match AssignmentBudget thresholds exactly across a
       `${label}: settlement guidance mentions turn ${budget.settlementTurn}`,
     )
 
-    // Wall-clock settlement formula parity across dispatch, prompts, and worker-runner plan.
+    // Wall-clock settlement formula parity across dispatch and prompts.
     const isMultiHop = budget.budgetClass === 'multi_hop_chain'
     assert.equal(
       resolveWorkerSettlementMs(budget.wallClockMs, isMultiHop),
       wallClockSettlementMs(budget.wallClockMs, isMultiHop),
       `${label}: single wall-clock settlement formula`,
     )
-    const wallPlan = computeWorkerWallClockPlan({
-      wallClockMs: budget.wallClockMs,
-      explicitSettlementMs: budget.wallClockSettlementMs,
-      isMultiHop,
-    })
-    assert.equal(wallPlan.effectiveSettlementMs, budget.wallClockSettlementMs, `${label}: wallPlan honors budget.wallClockSettlementMs`)
   }
 
   // No-budget planner context and codeAuditPrompt never emit hardcoded 8-10 or 0.85 drift.

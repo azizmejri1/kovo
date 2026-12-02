@@ -4,37 +4,31 @@
  * with no app/route/tenant literals from any benchmark.
  *
  *  1. CapabilityLedger collapses re-sealed `opaque_object_ref` rows onto one canonical node, and the
- *     World Graph projection ranks every non-opaque capability strictly ahead of (capped) opaque refs.
- *  2. The LLM planner skips redundant zero-step rounds while the evidence watermark is unchanged and
- *     wakes (stall counter reset + highlighted `evidenceDelta`) on a new non-opaque capability or hop;
- *     `--no-llm` is untouched.
+ *     planner capability ranking keeps every non-opaque capability strictly ahead of opaque refs.
+ *  2. The planner evidence watermark wakes on a new hop or ledger hop edge, and `plannerMessages`
+ *     carries a highlighted `evidenceDelta` only when present.
  *  3. `hardened_denial` never fires for multi-hop / chain-investigation worker prompts, but still fires
  *     for single-hop standalone probes.
  *  4. Generic grey-box steps in multi-tenant runs never default a peer/secondary-tenant or multi-tenant
  *     persona onto control/variant; explicit cross-tenant steps keep them.
  */
 import assert from 'node:assert/strict'
-import { createServer } from 'node:http'
-import test, { type TestContext } from 'node:test'
+import test from 'node:test'
 
 import { CapabilityLedger, type AddCapabilityInput } from '../src/server/capability-ledger.ts'
 import {
   buildWorldGraphSnapshot,
-  collectWorldGraphFromStore,
   rankCapabilitiesForPlanner,
-  serializeWorldGraph,
   type WorldGraphCapability,
   type WorldGraphSnapshot,
 } from '../src/server/discovery/graph/world-graph.ts'
-import { observePlannerEvidence, planWithWorldGraph, plannerMessages } from '../src/server/llm-planner.ts'
+import { observePlannerEvidence, plannerMessages } from '../src/server/llm-planner.ts'
 import { selectGreyBoxChainPersonas } from '../src/server/orchestration/planner/greybox-multihop.ts'
 import {
   earlyExitEligible,
   workerInvestigationPrompt,
   type RouteObservationSnapshot,
 } from '../src/server/runtime/agent/agent-prompts.ts'
-import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const ORIGIN_A = 'https://api.service.example.invalid'
 const ORIGIN_B = 'https://edge.service.example.invalid'
@@ -99,36 +93,8 @@ test('Fix 1: rankCapabilitiesForPlanner keeps signing_material / identity_sessio
   assert.deepEqual(rankCapabilitiesForPlanner(opaque, { opaqueCap: 0 }), [], 'opaqueCap=0 drops all opaque refs')
 })
 
-test('Fix 1: store-backed World Graph projection dedups + ranks so sealed capabilities survive opaque flooding and byte pruning', async (t: TestContext) => {
-  const { storage } = makeStore(t, 'kovo-gb-wg-crowd-')
-  const { runId, run } = await setupApprovedRun(storage, { seeds: [ORIGIN_A, ORIGIN_B], environment: 'public' })
-  const ledger = storage.capabilityLedger(runId)
-  // Early high-value capabilities, then a flood of 49 distinct opaque artifacts re-sealed many times.
-  ledger.addCapability(capInput({ capId: 'cap:hop_k1:key', kind: 'signing_material', serviceOrigin: ORIGIN_B, artifactDigest: digest(7001), createdAtMs: 10 }))
-  ledger.addCapability(capInput({ capId: 'cap:hop_s1:session', kind: 'identity_session', artifactDigest: digest(7002), createdAtMs: 11 }))
-  ledger.addCapability(capInput({ capId: 'cap:hop_t1:tok', kind: 'scoped_token', serviceOrigin: ORIGIN_B, artifactDigest: digest(7003), createdAtMs: 12 }))
-  let ts = 100
-  for (let round = 0; round < 8; round += 1) {
-    for (let artifact = 0; artifact < 49; artifact += 1) {
-      ledger.addCapability(capInput({ capId: `cap:hop_x${round}_${artifact}:ref`, kind: 'opaque_object_ref', artifactDigest: digest(100 + artifact), createdAtMs: ts++ }))
-    }
-  }
-  assert.equal(ledger.listCapabilities({ kind: 'opaque_object_ref' }).length, 49, '392 opaque writes collapse to 49 canonical rows')
-
-  const snapshot = collectWorldGraphFromStore(storage, run, { approvedOrigins: [ORIGIN_A, ORIGIN_B] })
-  const kinds = (snapshot.capabilities ?? []).map(c => c.kind)
-  assert.deepEqual(kinds.slice(0, 3), ['signing_material', 'identity_session', 'scoped_token'], 'high-value capabilities lead the projection')
-  assert.ok(kinds.filter(k => k === 'opaque_object_ref').length <= 4, 'opaque refs are capped in the projection')
-
-  // Under byte pressure the serializer pops from the tail: sealed capabilities are the last to go.
-  const tight = JSON.parse(serializeWorldGraph(snapshot, 1500)) as WorldGraphSnapshot
-  const tightKinds = (tight.capabilities ?? []).map(c => c.kind)
-  if (tightKinds.length > 0) assert.equal(tightKinds[0], 'signing_material')
-  assert.ok(!tightKinds.includes('opaque_object_ref') || tightKinds.includes('signing_material'), 'opaque never survives ahead of sealed capabilities')
-})
-
 // ---------------------------------------------------------------------------
-// Fix 2 — evidence watermark: suppress zero-step polling, wake on new evidence
+// Fix 2 — evidence watermark: wake on new evidence
 // ---------------------------------------------------------------------------
 
 function baseSnapshot(runId: string, capabilities: WorldGraphCapability[] = [], openChainHop = 1): WorldGraphSnapshot {
@@ -138,96 +104,6 @@ function baseSnapshot(runId: string, capabilities: WorldGraphCapability[] = [], 
     openChains: [{ id: 'fact-chain-1', origin: ORIGIN_A, declaredHops: 3, maxVerifiedHop: openChainHop, attempts: 1 }],
   }
 }
-
-function chatSse(text: string): string {
-  const chunk = {
-    id: 'chatcmpl-1', object: 'chat.completion.chunk', model: 'mock-model',
-    choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: 'stop' }],
-    usage: { prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 },
-  }
-  return `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`
-}
-
-/** Loopback mock model endpoints are plaintext HTTP: opt in to the local-model egress allowance for this test only. */
-function allowLocalModel(t: TestContext): void {
-  const prev = process.env.KOVO_ALLOW_LOCAL_MODEL
-  process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-  t.after(() => {
-    if (prev === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-    else process.env.KOVO_ALLOW_LOCAL_MODEL = prev
-  })
-}
-
-async function mockPlannerServer(t: TestContext, answer: (callIdx: number) => string) {
-  allowLocalModel(t)
-  const bodies: string[] = []
-  const server = createServer((req, res) => {
-    const chunks: Buffer[] = []
-    req.on('data', c => chunks.push(c as Buffer))
-    req.on('end', () => {
-      bodies.push(Buffer.concat(chunks).toString('utf8'))
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.end(chatSse(answer(bodies.length - 1)))
-    })
-  })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => { server.close() })
-  return { endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`, bodies }
-}
-
-function mockProfile(endpoint: string, id: string): ResolvedModelProfile {
-  return {
-    id, name: 'Mock Planner Profile', endpoint, model: 'mock-model', protocol: 'chat-completions', key: 'sk-test-planner-000000',
-    priority: 200, enabled: true, contextWindow: 128_000, maxTokens: 16_384, thinkingLevel: 'medium', roleAffinity: 'any',
-    inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0, healthState: 'closed', cooldownUntil: null, lastError: null,
-  }
-}
-
-const EMPTY_ANSWER = JSON.stringify({ summary: 'No observed unconfirmed surface remains.', done: false, cancelStepIds: [], newSteps: [] })
-const STEP_ANSWER = JSON.stringify({
-  summary: 'Chain the new capability.', done: false, cancelStepIds: [],
-  newSteps: [{ title: 'Present sealed signing material downstream', hypothesis: 'Verify the downstream signed route with control vs variant.', category: 'broken-access-control', priority: 90, origins: [ORIGIN_B], skills: ['multihop-chains'], dependsOnFactIds: [], dependsOnStepIds: [] }],
-})
-
-test('Fix 2: zero-step rounds at an unchanged evidence watermark are suppressed (no provider call), then a new non-opaque capability wakes a replanning round with a highlighted delta', async (t: TestContext) => {
-  const runId = 'run-gb-watermark-wake'
-  const srv = await mockPlannerServer(t, idx => (idx === 0 ? EMPTY_ANSWER : STEP_ANSWER))
-  const profiles = [mockProfile(srv.endpoint, 'p-watermark-wake')]
-  const opaqueOnly = [{ capId: 'cap:hop_o1:ref', kind: 'opaque_object_ref', surface: 'http', serviceOrigin: ORIGIN_A, tenantScope: 'tenant_one' }]
-  const common = { runId, goal: 'Verify authorization boundaries', approvedOrigins: [ORIGIN_A, ORIGIN_B], profiles, remainingStepCap: 4 }
-
-  const r1 = await planWithWorldGraph({ ...common, roundNo: 1, snapshot: baseSnapshot(runId, opaqueOnly) })
-  assert.equal(r1.providerCalls, 1)
-  assert.equal(r1.newSteps.length, 0)
-  assert.equal(r1.suppressed, undefined)
-  assert.equal(r1.evidence?.consecutiveEmptyRounds, 1)
-
-  // Identical evidence (even with more opaque refs — opaque IDs are not evidence) -> no LLM call.
-  const moreOpaque = [...opaqueOnly, { ...opaqueOnly[0]!, capId: 'cap:hop_o2:ref', endpoint: '/v1/items/:id' }]
-  for (let round = 2; round <= 5; round += 1) {
-    const r = await planWithWorldGraph({ ...common, roundNo: round, snapshot: baseSnapshot(runId, moreOpaque) })
-    assert.equal(r.suppressed, true, `round ${round} suppressed`)
-    assert.equal(r.providerCalls, 0)
-    assert.equal(r.mode, 'llm')
-    assert.equal(r.parseError, null)
-    assert.deepEqual(r.newSteps, [])
-    assert.equal(r.evidence?.consecutiveEmptyRounds, round)
-  }
-  assert.equal(srv.bodies.length, 1, 'exactly one provider call across 5 stalled rounds')
-
-  // A worker seals signing_material -> watermark bumps, stall counter resets, planner is woken with the delta.
-  const sealed = [...moreOpaque, { capId: 'cap:hop_k9:key', kind: 'signing_material', surface: 'http', serviceOrigin: ORIGIN_B, tenantScope: 'tenant_one', endpoint: '/v1/keys' }]
-  const wake = await planWithWorldGraph({ ...common, roundNo: 6, snapshot: baseSnapshot(runId, sealed) })
-  assert.equal(wake.suppressed, undefined)
-  assert.equal(wake.providerCalls, 1)
-  assert.equal(wake.newSteps.length, 1)
-  assert.equal(wake.evidence?.wake, true)
-  assert.equal(wake.evidence?.consecutiveEmptyRounds, 0, 'diminishing-returns counter reset on new evidence')
-  assert.equal(srv.bodies.length, 2)
-  const wakeBody = srv.bodies[1]!
-  assert.ok(wakeBody.includes('EVIDENCE WAKE'), 'system prompt highlights the wake')
-  assert.ok(wakeBody.includes('evidenceDelta') && wakeBody.includes('signing_material'), 'header carries the new capability delta')
-})
 
 test('Fix 2: hop advancement and ledger hop edges wake the planner; the first observation is a baseline; provider failures never mark a stall', () => {
   const runId = 'run-gb-watermark-hops'
@@ -245,31 +121,6 @@ test('Fix 2: hop advancement and ledger hop edges wake the planner; the first ob
   const edgeWake = observePlannerEvidence(runId, withEdge)
   assert.equal(edgeWake.wake, true)
   assert.equal(edgeWake.delta?.newLedgerHops, 1)
-})
-
-test('Fix 2: a provider failure on a stalled run is retried (never suppressed) and --no-llm stays a pure zero-call deterministic floor', async (t: TestContext) => {
-  const runId = 'run-gb-watermark-nollm'
-  const snapshot = baseSnapshot(runId)
-  const floor1 = await planWithWorldGraph({ runId, goal: 'g', roundNo: 1, snapshot, approvedOrigins: [ORIGIN_A], profiles: [], remainingStepCap: 4, noLlm: true })
-  const floor2 = await planWithWorldGraph({ runId, goal: 'g', roundNo: 2, snapshot, approvedOrigins: [ORIGIN_A], profiles: [], remainingStepCap: 4, noLlm: true })
-  for (const floor of [floor1, floor2]) {
-    assert.equal(floor.mode, 'deterministic-fallback')
-    assert.equal(floor.providerCalls, 0)
-    assert.equal(floor.suppressed, undefined)
-    assert.equal(floor.evidence, undefined, '--no-llm never touches the watermark')
-  }
-  assert.deepEqual(floor2.newSteps, floor1.newSteps, 'deterministic floor is unchanged round over round')
-
-  // Unhealthy endpoint: provider errors are retried each round (a failure is not a zero-step answer).
-  allowLocalModel(t)
-  const failRun = 'run-gb-watermark-fail'
-  const dead = mockProfile('http://127.0.0.1:9/v1', 'p-watermark-dead')
-  const a = await planWithWorldGraph({ runId: failRun, goal: 'g', roundNo: 1, snapshot: baseSnapshot(failRun), approvedOrigins: [ORIGIN_A], profiles: [dead], remainingStepCap: 2 })
-  assert.equal(a.parseError?.stage, 'provider')
-  const b = await planWithWorldGraph({ runId: failRun, goal: 'g', roundNo: 2, snapshot: baseSnapshot(failRun), approvedOrigins: [ORIGIN_A], profiles: [dead], remainingStepCap: 2 })
-  assert.equal(b.suppressed, undefined)
-  assert.ok(b.providerCalls >= 1)
-  t.diagnostic('provider failures are never treated as a stall')
 })
 
 test('Fix 2: plannerMessages is unchanged without an evidence delta (prompt contract) and carries it when present', () => {

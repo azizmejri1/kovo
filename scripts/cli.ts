@@ -40,6 +40,8 @@ export interface CliOptions {
   outputDir: string
   goal?: string
   timeoutSec: number
+  /** `--no-llm`: run `Execution` on its deterministic zero-LLM floor (no model profile required). */
+  noLlm: boolean
   help: boolean
 }
 
@@ -90,6 +92,8 @@ export function formatCliHelp(): string {
     '  --output-dir <dir>         Output directory for SQLite state, Markdown & JSON reports',
     '  --goal <text>              Custom assessment goal prompt',
     '  --timeout-sec <n>          Maximum run duration in seconds (default: 900)',
+    '  --no-llm                   Deterministic zero-LLM floor (no model profile needed; without it a live scan',
+    '                             requires an enabled model profile and fails fast with V9_MODEL_REQUIRED)',
     '  -h, --help                 Show this help message',
     '',
     'Exit Codes:',
@@ -124,6 +128,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       iast: false,
       outputDir: resolve('.kovo', 'cli-run'),
       timeoutSec: 900,
+      noLlm: false,
       help: true,
     }
   } else if (args[0] && !args[0].startsWith('-')) {
@@ -142,6 +147,7 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
     iast: false,
     outputDir: resolve('.kovo', `cli-run-${Date.now()}`),
     timeoutSec: 900,
+    noLlm: false,
     help: false,
   }
 
@@ -252,6 +258,9 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         break
       case '--iast':
         opts.iast = true
+        break
+      case '--no-llm':
+        opts.noLlm = true
         break
       case '--output-dir':
         opts.outputDir = resolve(nextValue(arg, i))
@@ -617,7 +626,7 @@ export async function runCli(argv: readonly string[]): Promise<0 | 1 | 2> {
   if (opts.localLab) {
     await labRunner.recoverAll(storage).catch(() => [])
   }
-  const engine = new Execution(storage, { labRunner })
+  const engine = new Execution(storage, { labRunner, deterministicOnly: opts.noLlm })
 
   try {
     const environment: 'public' | 'local-lab' = opts.localLab ? 'local-lab' : 'public'

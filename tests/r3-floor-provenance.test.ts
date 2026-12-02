@@ -9,7 +9,6 @@ import { and, eq } from 'drizzle-orm'
 import { newProject, newRun } from '../src/domain.ts'
 import type { Finding, InlineVerifyFeedback } from '../src/domain.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import { ExecFloorLane, type ExecFloorLaneHost } from '../src/server/orchestration/assignments/exec-floor-lane.ts'
 import * as tables from '../src/server/storage/schema.ts'
 import {
   floorEnvelopeTrustForFinding,
@@ -62,14 +61,6 @@ function setupApprovedRun(store: Store, name = 'R3 Floor Provenance App', origin
   return { projectId: proj.id, runId: run.id, run, asset, worker }
 }
 
-function makeFloorLane(store: Store): ExecFloorLane {
-  const hostStub = {
-    storage: store,
-    permitted: () => true,
-  } as unknown as ExecFloorLaneHost
-  return new ExecFloorLane(hostStub)
-}
-
 function sampleAuthzSpec(pathAndQuery: string, origin = ORIGIN): DeclarativeReplaySpec {
   return {
     version: 1,
@@ -99,30 +90,6 @@ function sampleAuthzSpec(pathAndQuery: string, origin = ORIGIN): DeclarativeRepl
         request: { origin, method: 'GET', pathAndQuery, persona: 'bob', followRedirects: false },
       },
     ],
-  } as unknown as DeclarativeReplaySpec
-}
-
-function sampleSqliSpec(pathAndQuery: string, paramName: string, origin = ORIGIN): DeclarativeReplaySpec {
-  return {
-    version: 1,
-    kind: 'sql_boolean_diff',
-    origin,
-    targetOrigin: origin,
-    title: `SQL parameterization differential · GET ${pathAndQuery} (${paramName})`,
-    category: 'injection-input',
-    cwe: 'CWE-89',
-    severity: 'high',
-    severityRationale: `Deterministic boolean differential on parameter "${paramName}".`,
-    impact: 'Boolean differential indicates unparameterized query handling.',
-    remediation: 'Use parameterized query bindings.',
-    recheckInstructions: 'Replay boolean differential control vs variant after fix.',
-    method: 'GET',
-    pathAndQuery,
-    paramName,
-    paramLocation: 'query',
-    baselineValue: 'kovo',
-    quoteStyle: 'single',
-    assertionsJq: '{ controlPassed: true, confirmed: true, observed: "differential", expected: "parameterized" }',
   } as unknown as DeclarativeReplaySpec
 }
 
@@ -181,185 +148,11 @@ function recordTestExchange(
 // R3-H-14: Pending deterministic proposals must NOT be frozen as provenance:'floor'
 // ============================================================================
 
-test('R3-H-14: pending deterministic proposals (authz_matrix & sqli_boolean) transition cleanly on replay confirm, dismiss, and inconclusive', t => {
-  const { store } = makeTempStore(t, 'kovo-r3-h14-replay-')
-  const { runId, run, asset, worker } = setupApprovedRun(store)
-  const lane = makeFloorLane(store)
-
-  // 1) authz_matrix proposal -> replay confirms it via upsertChainFinding (persistReplayConfirmation path)
-  const authzId = lane.recordDeterministicFinding({
-    run,
-    assignment: worker,
-    asset,
-    spec: sampleAuthzSpec('/api/orders/101'),
-    factData: { subkind: 'differential_anomaly', probeClass: 'authz_matrix', endpoint: '/api/orders/{id}' },
-    factSummary: 'Deterministic authz_matrix differential on /api/orders/{id}.',
-    exchangeIds: ['ex-authz-1'],
-    secrets: [],
-  })
-  assert.ok(authzId, 'authz_matrix proposal should persist')
-  const pendingAuthz = getFindingRow(store, runId, authzId)!
-  assert.equal(pendingAuthz.finding.status, 'pending')
-  assert.notEqual(pendingAuthz.provenance, 'floor', 'pending deterministic proposal must NOT be stamped provenance: floor')
-  assert.equal(isConfirmedFloorFinding(pendingAuthz), false)
-  assert.equal(floorEnvelopeTrustForFinding(pendingAuthz), 'untrusted')
-
-  // Replay confirms the authz_matrix proposal
-  store.recordReplaySpecVerification(runId, pendingAuthz.replaySpecId!, feedback('confirmed'), 'replay confirmed')
-  const confirmedAuthz = store.upsertChainFinding(
-    run,
-    pendingAuthz.assetId,
-    {
-      ...pendingAuthz.finding,
-      status: 'confirmed',
-      verificationTier: 'runtime_confirmed',
-      confidence: 'high',
-      verification: 'Zero-LLM replay confirmed cross-persona access.',
-    },
-    pendingAuthz.replaySpecId!,
-    pendingAuthz.sourceOrigins,
-  )
-  assert.equal(confirmedAuthz.id, authzId)
-  assert.equal(confirmedAuthz.status, 'confirmed')
-  assert.equal(getFindingRow(store, runId, authzId)?.finding.status, 'confirmed')
-  assert.equal(floorPreservedEvents(store, runId).length, 0, 'pending proposal must never emit floor_preserved')
-
-  // 2) sqli_boolean proposal -> replay dismisses it via updateProposedFinding
-  const sqliDismissId = lane.recordDeterministicFinding({
-    run,
-    assignment: worker,
-    asset,
-    spec: sampleSqliSpec('/api/search?q=kovo', 'q'),
-    factData: { subkind: 'differential_anomaly', probeClass: 'sqli_boolean', endpoint: '/api/search' },
-    factSummary: 'Deterministic sqli_boolean signal on /api/search param q.',
-    exchangeIds: ['ex-sqli-1'],
-    secrets: [],
-  })
-  assert.ok(sqliDismissId)
-  const pendingSqliDismiss = getFindingRow(store, runId, sqliDismissId)!
-  assert.equal(pendingSqliDismiss.finding.status, 'pending')
-  assert.notEqual(pendingSqliDismiss.provenance, 'floor')
-
-  store.recordReplaySpecVerification(runId, pendingSqliDismiss.replaySpecId!, feedback('dismissed'), 'replay dismissed')
-  const dismissedSqli = store.updateProposedFinding(run, sqliDismissId, {
-    verificationTier: null,
-    finding: {
-      status: 'dismissed',
-      confidence: 'low',
-      verification: 'Replay dismissed boolean differential.',
-    },
-  })
-  assert.equal(dismissedSqli.status, 'dismissed')
-  assert.equal(getFindingRow(store, runId, sqliDismissId)?.finding.status, 'dismissed')
-
-  // 3) sqli_boolean proposal -> replay marks it inconclusive via updateProposedFinding
-  const sqliInconclusiveId = lane.recordDeterministicFinding({
-    run,
-    assignment: worker,
-    asset,
-    spec: sampleSqliSpec('/api/catalog?filter=kovo', 'filter'),
-    factData: { subkind: 'differential_anomaly', probeClass: 'sqli_boolean', endpoint: '/api/catalog' },
-    factSummary: 'Deterministic sqli_boolean signal on /api/catalog param filter.',
-    exchangeIds: ['ex-sqli-2'],
-    secrets: [],
-  })
-  assert.ok(sqliInconclusiveId)
-  const pendingSqliInc = getFindingRow(store, runId, sqliInconclusiveId)!
-  store.recordReplaySpecVerification(runId, pendingSqliInc.replaySpecId!, feedback('inconclusive'), 'replay inconclusive')
-  const inconclusiveSqli = store.updateProposedFinding(run, sqliInconclusiveId, {
-    verificationTier: null,
-    finding: {
-      status: 'inconclusive',
-      confidence: 'low',
-      verification: 'Replay control did not pass.',
-    },
-  })
-  assert.equal(inconclusiveSqli.status, 'inconclusive')
-  assert.equal(getFindingRow(store, runId, sqliInconclusiveId)?.finding.status, 'inconclusive')
-  assert.equal(floorPreservedEvents(store, runId).length, 0)
-})
-
-test('R3-H-14: agent / kovo_verify confirmation with same structural fingerprint upgrades pending deterministic proposal instead of suppressing as floor_preserved', t => {
+test('R3-H-14: agent / kovo_verify confirmation with same structural fingerprint upgrades a legacy pending floor row instead of suppressing as floor_preserved', t => {
   const { store } = makeTempStore(t, 'kovo-r3-h14-agent-upgrade-')
   const { runId, run, asset, worker } = setupApprovedRun(store)
-  const lane = makeFloorLane(store)
 
-  // Case A: Pending proposal created by ExecFloorLane.recordDeterministicFinding
-  const pendingId = lane.recordDeterministicFinding({
-    run,
-    assignment: worker,
-    asset,
-    spec: sampleAuthzSpec('/api/invoices/55'),
-    factData: { subkind: 'differential_anomaly', probeClass: 'authz_matrix', endpoint: '/api/invoices/{id}' },
-    factSummary: 'Deterministic authz_matrix signal on /api/invoices/{id}.',
-    exchangeIds: ['ex-det-55'],
-    secrets: [],
-  })
-  assert.ok(pendingId)
-  const pendingRow = getFindingRow(store, runId, pendingId)!
-  assert.ok(pendingRow.fingerprintHash, 'deterministic proposal must carry structural fingerprintHash')
-
-  // Agent / kovo_verify proves the same structural fingerprint with a verified ProofReceipt
-  const agentFindingId = randomUUID()
-  const agentSpec = store.createReplaySpec(run, worker, agentFindingId, sampleAuthzSpec('/api/invoices/55'), [ORIGIN])
-  store.setReplaySpecProof(runId, agentSpec.id, {
-    replaySpecId: agentSpec.id,
-    findingId: agentFindingId,
-    verdict: 'confirmed',
-    runtime: 'ts',
-    scriptSha256: 'a'.repeat(64),
-    artifactId: randomUUID(),
-    createdAt: Date.now(),
-    receipt: {
-      receipt: {
-        vulnClass: 'bola',
-        target: { origin: ORIGIN, method: 'GET', pathAndQuery: '/api/invoices/55' },
-        exchangeIds: ['ex-agent-55-ctrl', 'ex-agent-55-prb'],
-        oobEventIds: [],
-        browserTraceIds: [],
-        claimedDelta: 'Peer persona read foreign invoice 55',
-      },
-      verification: {
-        confirmed: true,
-        vulnClass: 'bola',
-        rule: 'bola_cross_owner',
-        reason: 'Cross-persona readback verified.',
-        observed: '200 with owner payload',
-        expected: '403 denied',
-      },
-    },
-  })
-
-  const upgraded = store.upsertChainFinding(
-    run,
-    asset.id,
-    {
-      id: agentFindingId,
-      origin: ORIGIN,
-      title: 'Agent-verified cross-persona invoice read',
-      status: 'confirmed',
-      severity: 'high',
-      category: 'broken-access-control',
-      cwe: 'CWE-639',
-      reason: 'kovo_verify proved cross-tenant invoice readback.',
-      remediation: 'Check invoice ownership.',
-      evidenceIds: [],
-      exchangeIds: ['ex-agent-55-ctrl', 'ex-agent-55-prb'],
-      scopeRevision: run.scopeRevision,
-      verificationTier: 'runtime_confirmed',
-      fingerprintHash: pendingRow.fingerprintHash,
-    },
-    agentSpec.id,
-    [ORIGIN],
-    { provenance: 'agent_only', verificationClass: 'runtime_confirmed' },
-  )
-
-  assert.equal(upgraded.id, pendingId, 'agent confirmation merges into canonical pending row')
-  assert.equal(upgraded.status, 'confirmed', 'pending deterministic proposal upgrades cleanly to confirmed')
-  assert.equal(upgraded.replaySpecId, agentSpec.id)
-  assert.equal(floorPreservedEvents(store, runId).length, 0, 'must NOT be suppressed as floor_preserved')
-
-  // Case B: Even a legacy DB row stamped { provenance: 'floor' } while status === 'pending' must upgrade & remain dismissible
+  // A legacy DB row stamped { provenance: 'floor' } while status === 'pending' must upgrade & remain dismissible
   const legacyPendingId = randomUUID()
   const legacySpec = store.createReplaySpec(run, worker, legacyPendingId, sampleAuthzSpec('/api/tickets/77'), [ORIGIN])
   store.upsertChainFinding(

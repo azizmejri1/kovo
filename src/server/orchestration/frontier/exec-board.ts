@@ -134,38 +134,6 @@ export class ExecBoardManager {
     return { handle, role: 'specialist' }
   }
 
-  /** Sharded handle allocation: reuse base while free, then base-2..9, then recycle a waiting shard. */
-  allocateBoardHandle(run: Run, profile: NonNullable<ChainStep['specialistProfile']>, step: ChainStep): string {
-    const base = specialistHandleByProfile[profile]
-    if (step.trialGroupId) return `${base}-${Math.max(1, step.trialIndex + 1)}`
-    const members = this.storage.listBoardMembers(run.id)
-    if (!members.some(member => member.handle === base)) return base
-    for (let shard = 2; shard <= 9; shard += 1) {
-      const handle = `${base}-${shard}`
-      if (!members.some(member => member.handle === handle)) return handle
-    }
-    const waiting = members
-      .filter(member => member.handle.startsWith(base + '-') && member.state === 'waiting' && !member.activeAssignmentId)
-      .sort((a, b) => a.updatedAt - b.updatedAt)[0]
-    return waiting?.handle ?? `${base}-r${members.filter(member => member.handle.startsWith(base)).length + 1}`
-  }
-
-  /** Deterministic @coordinator brief emitted when a chain step is dispatched. */
-  postCoordinatorBrief(run: Run, step: ChainStep, handle: string, origins: readonly string[]): BoardMessageRow | null {
-    if (!this.boardMemberMentionable(run, handle)) return null
-    const targets = origins.map(origin => this.boardHost(origin)).join(', ')
-    const body = `Brief · ${step.title} [${step.category}] on ${targets}. Hypothesis: ${step.hypothesis}`.slice(0, 900)
-    return this.postBoard(run, {
-      authorHandle: 'coordinator',
-      authorRole: 'coordinator',
-      kind: 'brief',
-      body,
-      mentions: [handle],
-      refStepId: step.id,
-      sourceOrigins: [...origins],
-    })
-  }
-
   /** The run's `FrontierPort`, created lazily with instance-owned state (never shared across runs). */
   frontierPortFor(runId: string): DefaultFrontierPort {
     let port = this.frontierPorts.get(runId)

@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 167,
+  "maxQuarantinedCases": 147,
   "maxKernelVerdictQuarantinedCases": 26,
   "entries": [
     {
@@ -172,14 +172,6 @@
       "triageClass": "reason_only"
     },
     {
-      "file": "tests/ux-session-refresh-a123.test.ts",
-      "testName": "A3: budgetRequests === 0 (Unlimited requests) does NOT trip tightControlBounds and keeps AIMD active",
-      "assertionLocation": "tests/ux-session-refresh-a123.test.ts:468:1",
-      "ownerStream": "ux-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/ux-wave-settings-auth.test.ts",
       "testName": "A7: creating a second OpenRouter profile without id never overwrites or unlinks the first profile key, and Test clears open cooldown",
       "assertionLocation": "tests/ux-wave-settings-auth.test.ts:95:1",
@@ -225,30 +217,6 @@
       "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:763:1",
       "ownerStream": "v4-v5-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v4-m4-surface-orchestration.test.ts",
-      "testName": "M4.1 extractStaticFrameworkRoutes detects all 11 frameworks with params, sinks & guards",
-      "assertionLocation": "tests/v4-m4-surface-orchestration.test.ts:154:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v4-m4-surface-orchestration.test.ts",
-      "testName": "M4.10 replay-verifier requireControlNonError under CWE-639 allows explicitly asserted probe 500, rejects unexpected control 500, and supports retest fixed transition",
-      "assertionLocation": "tests/v4-m4-surface-orchestration.test.ts:906:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v4-m4-surface-orchestration.test.ts",
-      "testName": "M4.8 computeMultiTrialFanout BVA and live Execution multi-trial early stopping cancels sibling & emits trial.early_stopped",
-      "assertionLocation": "tests/v4-m4-surface-orchestration.test.ts:676:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testTimeoutFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
     },
     {
@@ -311,38 +279,6 @@
       "file": "tests/v5-m3-specs3.test.ts",
       "testName": "workflow: form-encoded creator whose body returns the id is replayed through to the skipped state",
       "assertionLocation": "tests/v5-m3-specs3.test.ts:364:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "a dispatched chain step emits a @coordinator brief and keeps the warm member waiting",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:56:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "deterministic posters are wired into dispatch, verification, circuit, approval, canary and turn-start hooks",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:272:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "Tier-3 approval cards pause the member and the resolution resumes it",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:212:1",
-      "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-m5-board-execution.test.ts",
-      "testName": "warm retirement mirrors stop, turn ceilings and scope revocation",
-      "assertionLocation": "tests/v5-m5-board-execution.test.ts:243:1",
       "ownerStream": "v4-v5-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -662,22 +598,6 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v7-exec-throughput.test.ts",
-      "testName": "Execution wires onProofObligation, onGapValidation, and assignedTargetRoutes into run events and throughput metrics",
-      "assertionLocation": "tests/v7-exec-throughput.test.ts:135:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-exec-throughput.test.ts",
-      "testName": "runChainPlanner buffers 2 waves on Round 1 and never increments dryRounds on Round 1 or 0-completion mid-wave Round 2",
-      "assertionLocation": "tests/v7-exec-throughput.test.ts:271:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/v7-floor-recipes.test.ts",
       "testName": "boolean_or_timing confirms a stable >3x timing separation and rejects a noisy one",
       "assertionLocation": "tests/v7-floor-recipes.test.ts:210:1",
@@ -879,30 +799,6 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v8-chain-continuation.test.ts",
-      "testName": "buildWorkspaceSourceDigest produces a <= 8 KB multi-service route/guard/sink map and injects it into Turn 1 of runSourceFirstCodeAudit",
-      "assertionLocation": "tests/v8-chain-continuation.test.ts:789:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-chain-continuation.test.ts",
-      "testName": "Execution emits 270s wall-clock budget for multi-hop chain step vs 120s for single-route step on a 15m run",
-      "assertionLocation": "tests/v8-chain-continuation.test.ts:295:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-chain-continuation.test.ts",
-      "testName": "Live Execution automatically enqueues and dispatches a hop-continuation step when a progressing multi-hop worker rotates, and skips stalled zero-progress chains",
-      "assertionLocation": "tests/v8-chain-continuation.test.ts:671:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/v8-codeaudit-settle.test.ts",
       "testName": "codeAuditPrompt and code-auditor instructions require incremental record_fact",
       "assertionLocation": "tests/v8-codeaudit-settle.test.ts:77:1",
@@ -967,38 +863,6 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v8-phasea-fastpath.test.ts",
-      "testName": "runSourceFirstCodeAudit enforces proportional wall-clock cap (90s), turn cap (8), and semantic sub-timeout (35s)",
-      "assertionLocation": "tests/v8-phasea-fastpath.test.ts:373:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-phasea-overlap.test.ts",
-      "testName": "Phase A overlap executes real HTTP floor probes during threat_model without BrokerDenied and records accurate floorMs",
-      "assertionLocation": "tests/v8-phasea-overlap.test.ts:524:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (unhandledRejection) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-phasea-overlap.test.ts",
-      "testName": "Phase A overlap: floor starts during threat_model while code_audit runs, blocks Phase B, and fires post-floor once on settle",
-      "assertionLocation": "tests/v8-phasea-overlap.test.ts:203:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (unhandledRejection) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-phasea-overlap.test.ts",
-      "testName": "Phase A overlap: when floor finishes before code_audit, post-floor fires once upon entering investigation and Phase B runs immediately",
-      "assertionLocation": "tests/v8-phasea-overlap.test.ts:314:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (unhandledRejection) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/v8-prop-rpc-e2e.test.ts",
       "testName": "E2E Negative (a): intermediate job/export & signed-URL stubs claiming terminal impact fail closed as terminal_impact_unproven",
       "assertionLocation": "tests/v8-prop-rpc-e2e.test.ts:1057:1",
@@ -1010,14 +874,6 @@
       "file": "tests/v8-prop-rpc-e2e.test.ts",
       "testName": "E2E Positive 1: dual_tenant_abac + state_transition_binding + value_binding (JSON redaction, Bearer dedup, derived cookie, multi-port)",
       "assertionLocation": "tests/v8-prop-rpc-e2e.test.ts:559:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q25-chain-scheduling.test.ts",
-      "testName": "runSourceFirstCodeAudit promotes explicit suspects AND cross-cutting defect facts (up to 6) into Wave-1 multi-hop chain steps with top priority",
-      "assertionLocation": "tests/v8-q25-chain-scheduling.test.ts:711:1",
       "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -1302,22 +1158,6 @@
       "file": "tests/v8-seam2-docs-mock-exec.test.ts",
       "testName": "Part A.1: DerivedSecretKind enum stays in exact 3-way parity across SDK, derived-custody.ts, and verify-rpc.ts",
       "assertionLocation": "tests/v8-seam2-docs-mock-exec.test.ts:291:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-seam2-docs-mock-exec.test.ts",
-      "testName": "Part B.2: Live Mock-LLM Execution wall-clock rotation creates <= 2 KB v8.hop_checkpoint.v1 payload and dispatches continuation pickup",
-      "assertionLocation": "tests/v8-seam2-docs-mock-exec.test.ts:852:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-seam2-docs-mock-exec.test.ts",
-      "testName": "Part B.3: Concurrent cross-worker kovo_verify confirmations on redacted vs concrete ID routes collapse to 1 finding with merged evidence and 0 conflicts",
-      "assertionLocation": "tests/v8-seam2-docs-mock-exec.test.ts:987:1",
       "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"

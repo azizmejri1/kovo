@@ -78,7 +78,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "c1f6e4e34a356288d73c10a017ae5d4df4f415baa2baaf859cf8858cf33616e1"
+      "astFingerprint": "235e2c8dcf6e7c76ec1a7ddb339064db139c2e5857ff066de8ebb8ee25a02764"
     },
     {
       "from": "src/server/subdomain-discovery.ts",
@@ -433,7 +433,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "7bdc72caa6eff1868f8e2cbe2a1a975559345e9864e3e82e60f0f7a522e95b39"
+      "astFingerprint": "0739cb7ddd0e3090fe049087403a47c86e265a87e6ded6448e36fe6e7ba42b34"
     },
     {
       "from": "src/server/exec-recon-multiorigin.ts",
@@ -449,7 +449,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "3f9efe970910c50e2bfe8238e1a28c0da2f2ff571b7aa5fdec3ffb18409a550c"
+      "astFingerprint": "2cd275ca7238709ec26786283e5456edda8e1efcfc0436b9d7dfed5129996b39"
     },
     {
       "from": "src/server/probe-plan.ts",
@@ -465,7 +465,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "c9b1f4d16faf4dbe056dcf3c24bd488b6d2ce91d1984383e666f9d7df4ca6677"
+      "astFingerprint": "f2ecbbc2d96aadf8b7fbc7953e1d5df94dbee2482d1089c70f34064c7838b55d"
     },
     {
       "from": "src/server/exec-worker-runner.ts",
@@ -473,7 +473,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "bc09ad71adf8e0f24d222f22bd36bdd920695e96ce5cf61572fcd8279b615294"
+      "astFingerprint": "683d670b6f246ae7d0c2af22a17c3ff64d0686695b6d7f4e918d5bc53f8ac0a1"
     },
     {
       "from": "src/server/exec-floor-lane.ts",
@@ -481,7 +481,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "cd60c601843794f3bc94b07380afcdb9562e7e31a9306797b3626298fa448bd5"
+      "astFingerprint": "78e89b0e2fc5b04e604f6c7263237f182e5496c465c3d6df6d90c618f1bfc25f"
     },
     {
       "from": "src/server/assignment-brief.ts",
@@ -505,7 +505,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "3897e6fa3e5a6c00b57e70b8b3cfae492090d4a502a5ed2e64fb5e314005f0df"
+      "astFingerprint": "3d2b725449fb4aacf432d6a7bc6af05cbc50fd42c21645307f2ed0925431b7b5"
     },
     {
       "from": "src/server/exec-exchange.ts",
@@ -513,7 +513,7 @@
       "wave": "W3",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "f6b1ba92f29a1caeb62542d3eace774516300bc8cb4a9a8882f0d3766067a4f3"
+      "astFingerprint": "878a7f13584132e7a3f7f126104b2e4fa742874cf5af1bfe8c5ed8d5952add9d"
     },
     {
       "from": "src/server/floor-recipes.ts",

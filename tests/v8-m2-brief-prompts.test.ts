@@ -33,7 +33,6 @@ import {
   isMultiHopBriefInput,
   type AssignmentBriefMultiHopContract,
 } from '../src/server/orchestration/assignments/assignment-brief.ts'
-import { Execution } from '../src/server/execution.ts'
 import type { CodeDataflowSlice } from '../src/server/discovery/graph/program-graph.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
@@ -42,7 +41,6 @@ import {
   selectPreInjectionSkills,
 } from '../src/server/runtime/tools/skills.ts'
 import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -149,81 +147,6 @@ test('isMultiHopBriefInput unblocks Grey-Box class_scan/business_logic via codeS
     assert.ok(parsed.multiHopProofContract.modeATsRecipe.length > 40)
     assert.ok(parsed.multiHopProofContract.continueChainRule.length > 20)
   }
-})
-
-test('ExecReconPlanner.assignmentBriefForStep wires multi-origin candidates and CapabilityLedger counts into Grey-Box briefs', async t => {
-  const { storage } = makeStore(t, 'kovo-v8-m2-brief-wire-')
-  const originA = 'https://gateway.example.test'
-  const originB = 'https://worker-api.example.test'
-  const setup = await setupApprovedRun(storage, { seeds: [originA, originB], tier: 3, budgetRequests: 900 })
-  storage.updateRun(setup.runId, { phase: 'investigation', status: 'running' })
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-
-  const internals = execution as unknown as Record<string, (...args: unknown[]) => unknown>
-  const briefMultiOrigin = internals.assignmentBriefForStep({
-    run: storage.run(setup.runId),
-    step: {
-      id: 'step-gb-1',
-      title: 'Wave-1 class scan on gateway',
-      hypothesis: 'Audit authorization invariants across gateway endpoints.',
-      category: 'broken-access-control',
-      dependsOnFactIds: [],
-      dependsOnStepIds: [],
-    },
-    targetOrigins: [originA],
-    personas: [{ handle: 'actor_low', roleLabel: 'member (org_b)' }],
-    parentFacts: [],
-    confirmed: [],
-    detLeads: [],
-    maxTurns: 18,
-  }) as string | undefined
-
-  assert.ok(briefMultiOrigin, 'multi-origin Wave-1 brief must render')
-  const parsedMulti = JSON.parse(briefMultiOrigin!) as {
-    mission: string
-    publicOrigins?: string[]
-    multiHopProofContract?: AssignmentBriefMultiHopContract
-  }
-  assert.equal(parsedMulti.mission, 'class_scan')
-  assert.equal(parsedMulti.multiHopProofContract, undefined, 'multi-origin Wave-1 class_scan without sealed capabilities must not flood multiHopProofContract')
-
-  // Single-origin run with a sealed capability in CapabilityLedger also receives multiHopProofContract.
-  const singleSetup = await setupApprovedRun(storage, { seeds: [originA], tier: 3, budgetRequests: 900 })
-  storage.updateRun(singleSetup.runId, { phase: 'investigation', status: 'running' })
-  storage.capabilityLedger(singleSetup.runId).addCapability({
-    capId: 'cap:hop_1:session_tok',
-    kind: 'scoped_token',
-    provenance: 'derived_hop',
-    surface: 'http',
-    tenantScope: 'org_b',
-    actorPersona: 'actor_low',
-    serviceOrigin: originA,
-    artifactDigest: 'a'.repeat(64),
-    parentHopReceiptIds: ['ex-hop-1'],
-  })
-
-  const briefWithCap = internals.assignmentBriefForStep({
-    run: storage.run(singleSetup.runId),
-    step: {
-      id: 'step-gb-cap',
-      title: 'Wave-1 business logic audit',
-      hypothesis: 'Inspect state machine transitions on single origin.',
-      category: 'business-logic',
-      dependsOnFactIds: [],
-      dependsOnStepIds: [],
-    },
-    targetOrigins: [originA],
-    personas: [{ handle: 'actor_low', roleLabel: 'member (org_b)' }],
-    parentFacts: [],
-    confirmed: [],
-    detLeads: [],
-    maxTurns: 18,
-  }) as string | undefined
-
-  assert.ok(briefWithCap, 'ledger-backed Wave-1 brief must render')
-  const parsedCap = JSON.parse(briefWithCap!) as { multiHopProofContract?: AssignmentBriefMultiHopContract }
-  assert.ok(parsedCap.multiHopProofContract, 'run with sealed capabilities must include multiHopProofContract')
 })
 
 test('Mode-A brief contracts and multihop-chains playbook eliminate dual_tenant_abac/member_b traps and teach all 4 edge kinds', () => {

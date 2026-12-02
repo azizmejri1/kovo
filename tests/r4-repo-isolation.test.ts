@@ -25,7 +25,7 @@ import {
 } from '../src/server/remediation/github-repo-sync.ts'
 import { runStaticAstProofRecipe } from '../src/server/verify/floor/floor-recipe-engine.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
-import { runThreeStageSemanticAudit, runVariantSweepForFinding } from '../src/server/discovery/audit/semantic-audit.ts'
+import { runVariantSweepForFinding } from '../src/server/discovery/audit/semantic-audit.ts'
 import {
   LinuxWorkerBackend,
   buildWarmPoolPolicy,
@@ -467,14 +467,7 @@ test('R4-H-8: production callers thread explicit runId into verifyStaticAst, ope
   )
   assert.equal(observedOpenOpts.at(-1)?.runId, 'run-sweep-threaded')
 
-  // 3. semantic-audit.ts: runThreeStageSemanticAudit threads ctx.run.id into openSession.
-  await assert.rejects(
-    () => runThreeStageSemanticAudit({ ...baseAuditCtx, run: { ...baseAuditCtx.run, id: 'run-stage3-threaded' } }),
-    /stop_after_open_session/,
-  )
-  assert.equal(observedOpenOpts.at(-1)?.runId, 'run-stage3-threaded')
-
-  // 4. exec-verify.ts: verifyBaselineJob threads runId: run.id into backend.run().
+  // 3. exec-verify.ts: verifyBaselineJob threads runId: run.id into backend.run().
   const execVerifySrc = readFileSync(join(process.cwd(), resolveCanonicalPath('src/server/exec-verify.ts', loadRepoMoveLedger(process.cwd()))), 'utf8')
   assert.match(
     execVerifySrc,

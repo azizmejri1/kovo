@@ -2,13 +2,10 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 import type { IntentCompletion, WorkerToolHandlers } from '../src/server/runtime/agent/agent-prompts.ts'
-import { buildAssignmentBriefPacket, classifyPersonaPrivilege } from '../src/server/orchestration/assignments/assignment-brief.ts'
+import { classifyPersonaPrivilege } from '../src/server/orchestration/assignments/assignment-brief.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
-import { publicPersonasFromGrant } from '../src/server/orchestration/exec-exchange.ts'
-import { sortPersonasLowPrivFirst } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import {
   buildConsolidatedExploiterToolset,
-  buildExploiterUserPrompt,
 } from '../src/server/runtime/tools/exploiter-tools.ts'
 import {
   extractSiblingVerbCandidates,
@@ -101,84 +98,6 @@ describe('M2 R7 Fix 1: revoked_stale persona ranking and active low-priv primacy
     assert.equal(standard.revokedStale, false)
     assert.equal(multiTenant.revokedStale, false)
     assert.equal(elevatedAdmin.revokedStale, false)
-  })
-
-  test('assignment-brief, exec-exchange, exec-recon-planner, and exploiter-tools place active low-priv personas ahead of revoked_or_demoted and preserve configIndex ASC', () => {
-    const grantPersonas = new Map([
-      ['owner_a', { handle: 'owner_a', roleLabel: 'owner', originAllowlist: [API_ORIGIN] }],
-      ['revoked_or_demoted', { handle: 'revoked_or_demoted', roleLabel: 'revoked member', originAllowlist: [API_ORIGIN] }],
-      ['dual_actor', { handle: 'dual_actor', roleLabel: 'memberships=admin:org_a,viewer:org_b', originAllowlist: [API_ORIGIN] }],
-      ['viewer_z', { handle: 'viewer_z', roleLabel: 'viewer', originAllowlist: [API_ORIGIN] }],
-      ['member_a', { handle: 'member_a', roleLabel: 'member', originAllowlist: [API_ORIGIN] }],
-      ['editor_a', { handle: 'editor_a', roleLabel: 'editor', originAllowlist: [API_ORIGIN] }],
-    ])
-
-    // 1. publicPersonasFromGrant preserves configIndex from grant insertion order
-    const pub = publicPersonasFromGrant({ personas: grantPersonas })
-    assert.deepEqual(pub.map(p => [p.handle, p.configIndex]), [
-      ['owner_a', 0],
-      ['revoked_or_demoted', 1],
-      ['dual_actor', 2],
-      ['viewer_z', 3],
-      ['member_a', 4],
-      ['editor_a', 5],
-    ])
-
-    // 2. sortPersonasLowPrivFirst routes through classifyPersonaPrivilege + configIndex ASC (never alphabetical)
-    const sorted = sortPersonasLowPrivFirst(pub)
-    assert.deepEqual(sorted.map(p => p.handle), [
-      'viewer_z',
-      'member_a',
-      'editor_a',
-      'dual_actor',
-      'revoked_or_demoted',
-      'owner_a',
-    ])
-
-    // 3. assignment-brief renders revokedStale flag and puts active low-priv first in configured order
-    const brief = JSON.parse(buildAssignmentBriefPacket({
-      missionKind: 'multihop_chain',
-      origin: API_ORIGIN,
-      routes: [{ method: 'GET', path: '/v1/orders', riskScore: 80 }],
-      personas: pub.map(p => ({ handle: p.handle, role: p.roleLabel, configIndex: p.configIndex })),
-    }).text) as { personas: Array<{ handle: string; roleTier: string; revokedStale?: boolean; multiTenant?: boolean; elevated?: boolean }> }
-    assert.deepEqual(brief.personas.map(p => p.handle), [
-      'viewer_z',
-      'member_a',
-      'editor_a',
-      'dual_actor',
-      'revoked_or_demoted',
-      'owner_a',
-    ])
-    const revokedBrief = brief.personas.find(p => p.handle === 'revoked_or_demoted')!
-    assert.equal(revokedBrief.roleTier, 'revoked_stale')
-    assert.equal(revokedBrief.revokedStale, true)
-
-    // 4. buildExploiterUserPrompt partitions revoked_or_demoted OUT of attackerBase into revokedStalePersonas
-    const userPrompt = JSON.parse(buildExploiterUserPrompt({
-      goal: 'Verify tenant boundaries',
-      step: { id: 's1', title: 'Authz check', hypothesis: 'Cross-tenant read', category: 'broken-access-control' },
-      origins: [API_ORIGIN],
-      capabilityTier: 2,
-      maxTurns: 12,
-      personas: sorted,
-    })) as {
-      primaryAttackerBasePersona?: string
-      attackerBasePersonas: { primary?: string; personas: Array<{ handle: string }> }
-      multiTenantBasePersonas?: { instruction: string; personas: Array<{ handle: string }> }
-      revokedStalePersonas?: { instruction: string; personas: Array<{ handle: string; roleTier: string; revokedStale: boolean }> }
-      elevatedReferencePersonas?: { personas: Array<{ handle: string }> }
-    }
-
-    assert.equal(userPrompt.primaryAttackerBasePersona, 'viewer_z')
-    assert.equal(userPrompt.attackerBasePersonas.primary, 'viewer_z')
-    assert.deepEqual(userPrompt.attackerBasePersonas.personas.map(p => p.handle), ['viewer_z', 'member_a', 'editor_a'])
-    assert.deepEqual(userPrompt.multiTenantBasePersonas?.personas.map(p => p.handle), ['dual_actor'])
-    assert.deepEqual(userPrompt.revokedStalePersonas?.personas.map(p => p.handle), ['revoked_or_demoted'])
-    assert.equal(userPrompt.revokedStalePersonas?.personas[0]?.roleTier, 'revoked_stale')
-    assert.equal(userPrompt.revokedStalePersonas?.personas[0]?.revokedStale, true)
-    assert.match(userPrompt.revokedStalePersonas?.instruction ?? '', /ONLY for stale-session \/ revocation-bypass checks/i)
-    assert.deepEqual(userPrompt.elevatedReferencePersonas?.personas.map(p => p.handle), ['owner_a'])
   })
 
   test('phase0-sibling-verbs skips revoked_or_demoted and admin, selecting active low-priv persona in configured order', async (t: TestContext) => {

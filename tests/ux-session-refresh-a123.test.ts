@@ -21,7 +21,6 @@ import {
 import type { MintedPersonaSession, ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { cloneWorkerPersona } from '../src/server/session-isolation.ts'
 import { Store } from '../src/server/store.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 
 const APP_ORIGIN = 'https://app.example.test'
 const PUBLIC_ADDRESS = { address: '93.184.216.34', family: 4 }
@@ -459,93 +458,6 @@ test('A2: bumping Run A scopeRevision to 3 does NOT cause BrokerDenied on Run B 
     }, AbortSignal.timeout(5_000)),
     (err: unknown) => err instanceof BrokerDenied && /stale/i.test(err.message),
   )
-})
-
-// ---------------------------------------------------------------------------
-// 4. A3: Unlimited requests (budgetRequests === 0) does NOT trip tightControlBounds in AIMD
-// ---------------------------------------------------------------------------
-
-test('A3: budgetRequests === 0 (Unlimited requests) does NOT trip tightControlBounds and keeps AIMD active', async t => {
-  const makeNoopBackend = (capacities: number[]): WorkerBackend => ({
-    setWarmCapacity(cap: number) { capacities.push(cap) },
-    async run() { return { exitCode: 0, stdout: '{}', stderr: '', outputs: {} } },
-    async openSession(): Promise<WorkerSession> {
-      return {
-        stage: async name => `/evidence/${name}`,
-        exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-        analyze: async () => ({ ok: true }),
-        sast: async req => ({ repo: req.repo, enginesRun: [], engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-        runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-        verifyStaticAst: async req => ({ verified: false, engine: req.engine, repo: req.repo, file: req.file, startLine: req.startLine, endLine: req.endLine, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }),
-        close: async () => undefined,
-      }
-    },
-    async verifyStaticAst(_aid, req) {
-      return { verified: false, engine: req.engine, repo: req.repo, file: req.file, startLine: req.startLine, endLine: req.endLine, matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1 }
-    },
-  })
-
-  const runDispatchProbe = (budgetRequests: number): { maxConc: number; aimdConc: number; dispatchedCount: number } => {
-    const storage = makeStorage(t)
-    const { runId } = createProjectAndRun(storage, {
-      tier: 1,
-      budgetRequests,
-      workerConcurrency: 1,
-      maxRpsPerOrigin: 10,
-    })
-    const run = approveScopeForRun(storage, runId)
-    // Seed 6 ready Phase-B chain steps so readyPrimarySteps >= PHASE_B_MIN_CONCURRENCY_FLOOR
-    for (let i = 1; i <= 6; i += 1) {
-      storage.addChainStep(run, {
-        title: `Step ${i}`,
-        category: 'broken-access-control',
-        hypothesis: `Check route /api/items/${i}`,
-        targetAssetIds: run.candidates.map(c => c.id),
-        skills: ['bola-bfla'],
-        sourceOrigins: [APP_ORIGIN],
-      })
-    }
-    const capacities: number[] = []
-    const execution = new Execution(storage, {
-      broker: makeStubBroker([]),
-      backend: makeNoopBackend(capacities),
-      deterministicOnly: true,
-    })
-    t.after(() => execution.stop())
-
-    const priv = execution as unknown as Record<string, any>
-    // Stub floor lane & specialist spawn so we measure the exact Phase-B `maxConc` calculation
-    // and dispatch slot count with zero network/LLM I/O.
-    let dispatchedCount = 0
-    priv.startDeterministicLane = () => false
-    priv.startInvestigationStep = () => { dispatchedCount += 1 }
-    priv.reconPlanner = { ensureWave1InvariantChainSteps: () => undefined }
-    const freshRun = storage.run(runId)
-    const controller = priv.phaseBControllerFor(freshRun)
-    const aimdConc = controller.getEffectiveConcurrency({ remainingBudgetUsd: freshRun.budgetUsd }) as number
-    priv.driveInvestigation(freshRun, [{ id: 'mock-profile', name: 'Mock', model: 'mock', endpoint: 'http://127.0.0.1:1', protocol: 'responses', apiKey: 'test' }])
-    assert.ok(capacities.length >= 1, 'driveInvestigation must compute and apply Phase-B maxConc')
-    return { maxConc: capacities[0]!, aimdConc, dispatchedCount }
-  }
-
-  // Unlimited requests (budgetRequests === 0): MUST use AIMD controller concurrency (not forced to 1!)
-  const unlimited = runDispatchProbe(0)
-  assert.ok(unlimited.aimdConc >= 2, `expected host AIMD warm-start >= 2, got ${unlimited.aimdConc}`)
-  assert.equal(
-    unlimited.maxConc,
-    unlimited.aimdConc,
-    'budgetRequests === 0 must treat remaining requests as Infinity and use AIMD concurrency',
-  )
-  assert.equal(
-    unlimited.dispatchedCount,
-    Math.min(6, unlimited.aimdConc),
-    'unlimited-request run must dispatch full AIMD slot count instead of clamping to 1',
-  )
-
-  // Contrast: a genuinely tight finite request budget (5 < 30) still trips tightControlBounds -> configuredConcurrency (1)
-  const tight = runDispatchProbe(5)
-  assert.equal(tight.maxConc, 1, 'finite budgetRequests < 30 must still respect tightControlBounds')
-  assert.equal(tight.dispatchedCount, 1)
 })
 
 // ---------------------------------------------------------------------------

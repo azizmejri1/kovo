@@ -14,7 +14,6 @@
  */
 import { and, eq } from 'drizzle-orm'
 import { ActiveClock, pauseAssignmentClock, registerRunClock, resumeAssignmentClock } from './orchestration/scope/active-clock.ts'
-import { defaultCodeAuditMaxTurns, wallClockSettlementMs } from './runtime/agent/agent-session.ts'
 import {
   buildApprovalRequestFacts,
   computeHostApprovalRiskFloor,
@@ -32,9 +31,6 @@ import type { ExecBoardManager } from './orchestration/frontier/exec-board.ts'
 import { isTerminalStepStatus, type ChainStepTerminalStatus } from '../step-status.ts'
 import {
   classifyWorkerErrorToStepStatus,
-  collectAllPages,
-  dedupePromotableCodeAuditFacts,
-  isPromotableCodeAuditFact,
   percentile,
   summarizeTurnLatencies,
   type AssignmentThroughputMetrics,
@@ -50,7 +46,6 @@ import { RunContext, type RunDrainReport, type RunResourceRegistration } from '.
 import { createRunScope, RunScopeRegistry, RunTombstonedError, type RunScope, type RunScopeOptions } from './orchestration/scope/run-scope.ts'
 import { createInitialRunState, type RunState } from './orchestration/state/types.ts'
 import { approvalRequests, findings } from './storage/schema.ts'
-import { codeAuditSuspectLocationKey, type SemanticAuditSuspect } from './discovery/audit/semantic-audit.ts'
 import type { Assignment, Fact, Run, Store } from './store.ts'
 import { planTier3ApprovalTargets, registerStateChangeGrant, type BurstApprovalInstances } from './tier3-approval.ts'
 import type { WorkerBackend } from './runtime/sandbox/worker-backend.ts'
@@ -766,164 +761,10 @@ export function isTrustedHostControlFact(
   )
 }
 
-/**
- * Sanitize untrusted worker-supplied `record_fact` data so workers can never spoof
- * host planner control signals (`det_lead`, `hop_checkpoint`, `producer: 'host_planner'`).
- */
-export function sanitizeWorkerFactData(
-  data: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = data && typeof data === 'object' ? { ...data } : {}
-  delete out.hostProvenance
-  delete out._hostProvenance
-  if (out.kind === 'det_lead') {
-    out.kind = 'worker_observation'
-  }
-  if (out.subkind === 'hop_checkpoint') {
-    out.subkind = 'worker_note'
-  }
-  if (typeof out.source === 'string' && TRUSTED_DET_LEAD_SOURCES.has(out.source)) {
-    out.source = WORKER_FACT_PRODUCER
-  }
-  out.producer = WORKER_FACT_PRODUCER
-  return out
-}
-
-// ============================================================================
-// 6. Extracted Per-Run Planner Backoff, Code-Audit, Budget & Metrics Helpers
-// ============================================================================
-
-export const PLANNER_BACKOFF_BASE_MS = 500
-export const PLANNER_BACKOFF_CAP_MS = 15_000
-export const PLANNER_MAX_CONSECUTIVE_ERRORS = 7
-
-/** Exponential backoff for consecutive planner failures: 500ms -> 1s -> 2s -> 4s -> 8s -> 15s cap. */
-export function computePlannerBackoffMs(
-  consecutiveErrors: number,
-  baseMs = PLANNER_BACKOFF_BASE_MS,
-  capMs = PLANNER_BACKOFF_CAP_MS,
-): number {
-  if (!Number.isFinite(consecutiveErrors) || consecutiveErrors <= 0) return 0
-  const exp = Math.min(30, Math.max(0, Math.floor(consecutiveErrors) - 1))
-  return Math.min(capMs, baseMs * (2 ** exp))
-}
-
-export const SOURCE_AUDIT_DEFAULT_WALL_CLOCK_MS = 120_000
-export const SOURCE_AUDIT_MIN_WALL_CLOCK_MS = 45_000
-export const SOURCE_AUDIT_MAX_WALL_CLOCK_MS = 90_000
-export const SOURCE_AUDIT_WALL_CLOCK_SHARE = 0.15
-export const SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS = 15 * 60_000
-export const SOURCE_AUDIT_SHORT_RUN_MAX_TURNS = 8
-export const SOURCE_AUDIT_LONG_RUN_MAX_WALL_CLOCK_MS = 210_000
-/** Code-audit settle prompt fires at 60% of the audit cap (54s of 90s), leaving ~36s to record. */
-export const SOURCE_AUDIT_SETTLEMENT_SHARE = 0.6
-export const SOURCE_AUDIT_LONG_RUN_SCALE_SHARE = 0.1 // past the short-run threshold: share of extra wall clock (<= 210s cap)
+ // past the short-run threshold: share of extra wall clock (<= 210s cap)
 export const PHASE_A_FLOOR_MIN_WALL_CLOCK_MS = 15_000
 export const PHASE_A_FLOOR_MAX_WALL_CLOCK_MS = 75_000
 export const PHASE_A_FLOOR_WALL_CLOCK_SHARE = 0.12
-
-export function resolveSourceAuditWallClockMs(maxDurationMs?: number): number {
-  if (typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0) {
-    const longRunCapMs = Math.min(SOURCE_AUDIT_LONG_RUN_MAX_WALL_CLOCK_MS, SOURCE_AUDIT_MAX_WALL_CLOCK_MS + Math.floor(Math.max(0, maxDurationMs - SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS) * SOURCE_AUDIT_LONG_RUN_SCALE_SHARE))
-    return Math.max(SOURCE_AUDIT_MIN_WALL_CLOCK_MS, Math.min(longRunCapMs, Math.floor(maxDurationMs * SOURCE_AUDIT_WALL_CLOCK_SHARE)))
-  }
-  return SOURCE_AUDIT_DEFAULT_WALL_CLOCK_MS
-}
-
-export function resolveSourceAuditMaxTurns(workerMaxTurns?: number, maxDurationMs?: number): number {
-  const base = Math.max(6, Math.min(workerMaxTurns || defaultCodeAuditMaxTurns, defaultCodeAuditMaxTurns))
-  if (typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs > 0 && maxDurationMs <= SOURCE_AUDIT_SHORT_RUN_THRESHOLD_MS) {
-    return Math.min(base, SOURCE_AUDIT_SHORT_RUN_MAX_TURNS)
-  }
-  return base
-}
-
-export function resolveSourceAuditSettlementMs(auditWallMs: number): number {
-  const wall = Math.max(1, Math.floor(auditWallMs))
-  return Math.max(1, Math.min(Math.floor(wall * SOURCE_AUDIT_SETTLEMENT_SHARE), wallClockSettlementMs(wall)))
-}
-
-export function codeAuditSettlementMessage(auditSettlementMs: number): string {
-  const seconds = Math.max(1, Math.round(auditSettlementMs / 1000))
-  return [
-    `[CODE AUDIT SETTLEMENT — ${seconds}s]`,
-    'STOP reading more files now. Do NOT open another repository file, grep sweep, or broad source walk.',
-    'Immediately call record_fact(kind="code_audit_suspect") for your top 3-6 highest-signal defects — cross-service trust boundaries, multi-tenant authz or cache-key asymmetries, entity creator/approver state-machine transitions, signing/webhook verification boundaries, and async-worker outbound-fetch or secret-in-log sinks — one fact per defect with the exact repo/file/line and sinkKind.',
-    'After those facts are recorded, call complete_intent with status partial|blocked and a concise summary. Recording partial suspects is strictly better than an empty audit.',
-  ].join(' ')
-}
-
-export function promoteSemanticAuditSuspects(
-  storage: Store,
-  run: Run,
-  assignment: Assignment,
-  suspects: readonly SemanticAuditSuspect[],
-  approvedOrigins: ReadonlySet<string>,
-): Fact[] {
-  if (!suspects.length) return []
-  const existing = collectAllPages((offset, limit) =>
-    storage.listFacts(run.id, { includeTainted: true, kind: 'code_audit_suspect', limit, offset }))
-  const seen = new Set(existing.map(fact => codeAuditSuspectLocationKey({
-    ...(fact.data as Record<string, unknown>), id: fact.id,
-  })))
-  const created: Fact[] = []
-  for (const suspect of suspects) {
-    if (!approvedOrigins.has(suspect.origin)) continue
-    const key = codeAuditSuspectLocationKey(suspect)
-    if (seen.has(key)) continue
-    seen.add(key)
-    created.push(storage.addFact(run, assignment, {
-      kind: 'code_audit_suspect',
-      origin: suspect.origin,
-      summary: `[semantic ${suspect.stage}] ${suspect.file}:${suspect.line} (${suspect.sinkKind}) — ${suspect.hypothesis}`,
-      data: {
-        ...(suspect.data as unknown as Record<string, unknown>),
-        producer: HOST_PLANNER_PRODUCER,
-      },
-    }))
-  }
-  return created
-}
-
-export function settleCodeAuditSuspects(input: {
-  storage: Store
-  run: Run
-  assignment: Assignment
-  approvedOrigins: ReadonlySet<string>
-  semanticSuspects: readonly SemanticAuditSuspect[]
-  preInteractiveFactIds: ReadonlySet<string>
-  auditStartedAtMs?: number
-}): { suspects: Fact[]; promoted: Fact[]; interactiveRecorded: number } {
-  const read = (): Fact[] => {
-    const explicitSuspects = collectAllPages((offset, limit) =>
-      input.storage.listFacts(input.run.id, { includeTainted: false, kind: 'code_audit_suspect', limit, offset }))
-      .filter(fact => input.approvedOrigins.has(fact.origin))
-    const explicitIds = new Set(explicitSuspects.map(fact => fact.id))
-    const allFacts = collectAllPages((offset, limit) =>
-      input.storage.listFacts(input.run.id, { includeTainted: false, limit, offset }))
-      .filter(fact => input.approvedOrigins.has(fact.origin))
-    const crossCuttingFacts = allFacts.filter(fact => {
-      if (explicitIds.has(fact.id)) return false
-      const authoredByAudit = fact.assignmentId === input.assignment.id
-      const recordedInWindow = !input.preInteractiveFactIds.has(fact.id)
-        && input.auditStartedAtMs !== undefined
-        && fact.createdAt >= input.auditStartedAtMs
-      if (!authoredByAudit && !recordedInWindow) return false
-      return isPromotableCodeAuditFact(fact)
-    })
-    return dedupePromotableCodeAuditFacts([...explicitSuspects, ...crossCuttingFacts])
-  }
-  let suspects = read()
-  const interactiveRecorded = suspects.filter(fact => !input.preInteractiveFactIds.has(fact.id)).length
-  let promoted: Fact[] = []
-  if (interactiveRecorded === 0 && input.semanticSuspects.length) {
-    promoted = promoteSemanticAuditSuspects(
-      input.storage, input.run, input.assignment, input.semanticSuspects, input.approvedOrigins,
-    )
-    if (promoted.length) suspects = read()
-  }
-  return { suspects, promoted, interactiveRecorded }
-}
 
 export function resolvePhaseAFloorWallClockMs(
   maxDurationMs: number | undefined,
@@ -1121,25 +962,6 @@ export class PhaseRequestBudgetTracker {
     }
   }
 
-  reportAgentExhausted(run: Run, readySteps: number, activeAssignments: number): void {
-    const state = this.stateByRun.get(run.id)
-    if (!state || !state.agentBudgetExhausted || state.agentExhaustedReported) return
-    state.agentExhaustedReported = true
-    this.terminationReasonByRun.set(run.id, 'agent_budget_exhausted')
-    const snap = this.snapshot(run.id, 0)
-    this.safeEvent(
-      run.id, 'request_budget.agent_exhausted',
-      `Phase B agent request allowance exhausted (${snap.agentRequests}/${snap.agentRequestBudget}); `
-      + `${readySteps} ready step(s) left undispatched, ${activeAssignments} assignment(s) still in flight.`,
-      {
-        phase: 'agent', reason: 'agent_budget_exhausted',
-        agentRequests: snap.agentRequests, agentRequestBudget: snap.agentRequestBudget,
-        floorRequests: snap.floorRequests, floorRequestBudget: snap.floorRequestBudget,
-        readySteps, activeAssignments,
-      },
-    )
-  }
-
   deleteRun(runId: string): void {
     this.stateByRun.delete(runId)
     this.terminationReasonByRun.delete(runId)
@@ -1248,126 +1070,6 @@ export function recordRunFloorMetrics(ctx: FloorMetricsContext, runId: string, r
     `Floor ${floorConfirmed}/${floorStandaloneExpected} preserved (${(preservationRatio * 100).toFixed(0)}%), ${floorLeadsEmitted} lead(s) emitted / ${floorLeadsConsumed} consumed, ${budget.floorRequests} floor request(s)${budget.floorRequestBudget !== null ? `/${budget.floorRequestBudget}` : ''}, ${budget.agentRequests ?? 0} agent request(s)${budget.agentRequestBudget !== null ? `/${budget.agentRequestBudget}` : ''}, Phase A ${Math.round(laneWallMs / 1000)}s${budget.terminationReason ? `, stopped: ${budget.terminationReason}` : ''}.`,
     detail,
   )
-}
-
-export interface ExecutionRunStateCleanupTargets {
-  plannerTimers: Map<string, () => void>
-  plannerDirty: Set<string>
-  plannerDoneRound: Map<string, number>
-  plannerErrorState: Map<string, unknown>
-  dryStreakObserved: Map<string, number>
-  programGraphLeadsSeeded: Set<string>
-  dispatchFunnels: Map<string, unknown>
-  strandedReadyEvents: Map<string, number>
-  reinvestigationGuards: Map<string, unknown>
-  recordedPersonaResources: Map<string, Set<string>>
-  circuitNotified: Set<string>
-  runAuthStarted: Map<string, string>
-  runAuthInFlight: Map<string, AbortController>
-  deterministicInFlight: Set<string>
-  deterministicCompleted: Set<string>
-  prePhase0SeededSteps: Map<string, boolean>
-  agenticLaneJobs: Map<string, { controller: AbortController }>
-  agenticLaneCompleted: Set<string>
-  agenticLaneStopping: Set<string>
-  verificationDraining: Set<string>
-  laneStartedAt: Map<string, number>
-  laneWallByRun: Map<string, number>
-  assignmentWallByRun: Map<string, number[]>
-  completedAssignmentWallByRun: Map<string, number[]>
-  turnLatencyByRun: Map<string, number[]>
-  earlyExitTurnsSavedByRun: Map<string, number>
-  proofObligationByRun: Map<string, unknown>
-  gapValidationByRun: Map<string, unknown>
-  providerStallTurnsByRun: Map<string, number>
-  providerStallRetriesByRun: Map<string, number>
-  providerStallTimeoutsByRun: Map<string, number>
-  providerStallWallSavedByRun: Map<string, number>
-  wallClockRotationsByRun: Map<string, number>
-  warmSecretEpochByRun: Map<string, string>
-  warmPoolPolicyRotationsByRun: Map<string, number>
-  agenticFloorDispatchedAt: Map<string, number>
-  agenticFloorStartedAt: Map<string, number>
-  agenticFloorFinishedAt: Map<string, number>
-  phaseBControllers: Map<string, unknown>
-  detLeadConsumed: Set<string>
-  detLeadConsumedByRun: Map<string, Set<string>>
-  budgetTracker: { deleteRun: (runId: string) => void }
-  board: { cleanupRun: (runId: string) => void }
-}
-
-/** Deterministically evict all per-run in-memory state from `Execution` on run completion/disposal. */
-export function evictRunFromExecutionState(runId: string, targets: ExecutionRunStateCleanupTargets): void {
-  const cancelTimer = targets.plannerTimers.get(runId)
-  if (cancelTimer) {
-    try { cancelTimer() } catch { /* ignore */ }
-    targets.plannerTimers.delete(runId)
-  }
-  targets.plannerDirty.delete(runId)
-  targets.plannerDoneRound.delete(runId)
-  targets.plannerErrorState.delete(runId)
-  targets.dryStreakObserved.delete(runId)
-  targets.dispatchFunnels.delete(runId)
-  targets.strandedReadyEvents.delete(runId)
-  targets.reinvestigationGuards.delete(runId)
-  targets.recordedPersonaResources.delete(runId)
-  targets.runAuthStarted.delete(runId)
-  const inflightAuth = targets.runAuthInFlight.get(runId)
-  if (inflightAuth) {
-    try { inflightAuth.abort() } catch { /* ignore */ }
-    targets.runAuthInFlight.delete(runId)
-  }
-  targets.prePhase0SeededSteps.delete(runId)
-  const lane = targets.agenticLaneJobs.get(runId)
-  if (lane) {
-    try { lane.controller.abort(new Error('run disposed')) } catch { /* ignore */ }
-    targets.agenticLaneJobs.delete(runId)
-  }
-  targets.agenticLaneStopping.delete(runId)
-  targets.verificationDraining.delete(runId)
-  targets.laneStartedAt.delete(runId)
-  targets.laneWallByRun.delete(runId)
-  targets.assignmentWallByRun.delete(runId)
-  targets.completedAssignmentWallByRun.delete(runId)
-  targets.turnLatencyByRun.delete(runId)
-  targets.earlyExitTurnsSavedByRun.delete(runId)
-  targets.proofObligationByRun.delete(runId)
-  targets.gapValidationByRun.delete(runId)
-  targets.providerStallTurnsByRun.delete(runId)
-  targets.providerStallRetriesByRun.delete(runId)
-  targets.providerStallTimeoutsByRun.delete(runId)
-  targets.providerStallWallSavedByRun.delete(runId)
-  targets.wallClockRotationsByRun.delete(runId)
-  targets.warmSecretEpochByRun.delete(runId)
-  targets.warmPoolPolicyRotationsByRun.delete(runId)
-  targets.agenticFloorDispatchedAt.delete(runId)
-  targets.agenticFloorStartedAt.delete(runId)
-  targets.agenticFloorFinishedAt.delete(runId)
-  targets.phaseBControllers.delete(runId)
-  const consumedForRun = targets.detLeadConsumedByRun.get(runId)
-  if (consumedForRun) {
-    for (const factId of consumedForRun) targets.detLeadConsumed.delete(factId)
-    targets.detLeadConsumedByRun.delete(runId)
-  }
-  const colonPrefix = `${runId}:`
-  const nullPrefix = `${runId}\0`
-  for (const key of [...targets.programGraphLeadsSeeded]) {
-    if (key.startsWith(nullPrefix)) targets.programGraphLeadsSeeded.delete(key)
-  }
-  for (const key of [...targets.circuitNotified]) {
-    if (key.startsWith(colonPrefix)) targets.circuitNotified.delete(key)
-  }
-  for (const key of [...targets.deterministicInFlight]) {
-    if (key.startsWith(colonPrefix)) targets.deterministicInFlight.delete(key)
-  }
-  for (const key of [...targets.deterministicCompleted]) {
-    if (key.startsWith(colonPrefix)) targets.deterministicCompleted.delete(key)
-  }
-  for (const key of [...targets.agenticLaneCompleted]) {
-    if (key.startsWith(colonPrefix)) targets.agenticLaneCompleted.delete(key)
-  }
-  targets.budgetTracker.deleteRun(runId)
-  targets.board.cleanupRun(runId)
 }
 
 export function resolveRunTenantId(storage: Store, run: Pick<Run, 'id' | 'projectId'>): string | null {
@@ -1498,33 +1200,6 @@ export function recordVerificationOrRetestFailure(
       }
     }
   }, { behavior: 'immediate' })
-}
-
-/** Roll back an investigation worker claim + step assignment when `RunActor.spawn()` rejects (`R2-H-17`). */
-export function rollbackRejectedInvestigationSpawn(
-  storage: Store,
-  runId: string,
-  stepId: string,
-  assignment: Pick<Assignment, 'id' | 'lease'>,
-): void {
-  try {
-    storage.transaction(() => {
-      const cur = storage.worker(assignment.id)
-      if (cur.status === 'running' && cur.lease === assignment.lease) {
-        storage.updateWorker(assignment.id, {
-          status: 'canceled',
-          lease: null,
-          leaseExpiresAt: null,
-          outcome: 'Run actor draining or aborted before worker start.',
-        })
-      }
-      const latestRun = storage.run(runId)
-      const curStep = storage.listChainSteps(latestRun.id, latestRun.goalRevision).find(s => s.id === stepId)
-      if (curStep && curStep.status === 'running' && curStep.assignedWorkerId === assignment.id) {
-        storage.updateChainStep(stepId, { status: 'ready', assignedWorkerId: null })
-      }
-    }, { behavior: 'immediate' })
-  } catch { /* store or run may already be gone */ }
 }
 
 /** Roll back a verification/retest worker claim when `RunActor.spawn()` rejects (`R2-H-17`). */
@@ -1857,14 +1532,6 @@ export class RunTier3ApprovalCoordinator {
 
   constructor(host: Tier3ApprovalCoordinatorHost) {
     this.host = host
-  }
-
-  planTargets(
-    run: Run,
-    requests: Parameters<typeof planTier3ApprovalTargets>[1],
-    options: Parameters<typeof planTier3ApprovalTargets>[2] = {},
-  ) {
-    return planTier3ApprovalTargets(run, requests, options)
   }
 
   async executeApprovedBrokerGroup<T>(

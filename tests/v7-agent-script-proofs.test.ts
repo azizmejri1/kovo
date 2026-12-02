@@ -735,7 +735,7 @@ test('v7 agent-script-proofs: runAgentScriptProof + persistAgentScriptProof sati
   assert.equal(proof.transcriptDigests.length, 1)
 
   // Persist via Execution.persistAgentScriptProof and verify every persisted invariant.
-  const execInternal = execution as unknown as {
+  const execInternal = (execution as unknown as { verifier: object }).verifier as unknown as {
     persistAgentScriptProof: (input: {
       run: Run
       assignment: Assignment
@@ -878,7 +878,7 @@ test('v7 agent-script-proofs: executeInlineVerification short-circuits receipt-f
   })
   assert.equal(initialProof.verdict.confirmed, true)
 
-  const execInternal = execution as unknown as {
+  const execInternal = (execution as unknown as { verifier: object }).verifier as unknown as {
     persistAgentScriptProof: (input: {
       run: Run
       assignment: Assignment
@@ -1189,7 +1189,7 @@ test('v7 agent-script-proofs: mutating POST boundary claim without readback fail
   // MUST throw InvariantError and leave zero findings persisted.
   const execution = new Execution(storage, { backend: mutatingBoundaryBackend, broker })
   t.after(() => execution.stop())
-  const execInternal = execution as unknown as {
+  const execInternal = (execution as unknown as { verifier: object }).verifier as unknown as {
     persistAgentScriptProof: (input: {
       run: Run
       assignment: Assignment

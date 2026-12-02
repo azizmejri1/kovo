@@ -3,7 +3,7 @@
  * Stage-1 Active Behavioral Recon Dossier for Grey-Box (`!sourceMounted && capabilityTier > 0 && !noLlm`).
  */
 import assert from 'node:assert/strict'
-import { test, type TestContext } from 'node:test'
+import { test } from 'node:test'
 import type { BrokerExchangeResult, BrokerHttpRequest, Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   BEHAV_DOSSIER_PROMPT_MAX_BYTES,
@@ -13,15 +13,6 @@ import {
   type BehavioralDossierPersonaInput,
   type GreyBoxBehavioralDossier,
 } from '../src/server/discovery/providers/greybox-behavioral-dossier.ts'
-import {
-  collectWorldGraphFromStore,
-  serializeWorldGraph,
-} from '../src/server/discovery/graph/world-graph.ts'
-import {
-  buildGreyBoxThreatModelContext,
-  collectAndPersistGreyBoxBehavioralDossier,
-} from '../src/server/orchestration/planner/greybox-multihop.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
@@ -134,37 +125,6 @@ const MULTI_ORIGIN_SPECS = [
     }),
   },
 ]
-
-test('Strict activation gate: returns null with 0 broker calls under noLlm, capabilityTier=0, or sourceMounted=true', async (t: TestContext) => {
-  const calls: BrokerHttpRequest[] = []
-  const broker = {
-    executeHttp: async (req: BrokerHttpRequest) => { calls.push(req); return mkExchange(req) },
-  }
-  const grant = mkGrant([ORIGIN_API])
-  const base = {
-    approvedOrigins: [ORIGIN_API],
-    specs: MULTI_ORIGIN_SPECS.slice(0, 1),
-    personas: TEST_PERSONAS,
-    broker,
-    grant,
-  }
-
-  assert.equal(await collectGreyBoxBehavioralDossier({ ...base, sourceMounted: false, capabilityTier: 2, noLlm: true }), null)
-  assert.equal(await collectGreyBoxBehavioralDossier({ ...base, sourceMounted: false, capabilityTier: 0, noLlm: false }), null)
-  assert.equal(await collectGreyBoxBehavioralDossier({ ...base, sourceMounted: true, capabilityTier: 2, noLlm: false }), null)
-  assert.equal(calls.length, 0, 'zero broker calls under --no-llm, tier 0, or white-box')
-
-  // Orchestration wrapper also obeys strict gate & writes zero facts
-  const { storage } = makeStore(t)
-  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], tier: 2 })
-  const worker = storage.makeWorker(run, 'threat_model', run.candidates[0]!, 'TM', 'TM')
-  const persisted = await collectAndPersistGreyBoxBehavioralDossier({
-    ...base, sourceMounted: false, capabilityTier: 2, noLlm: true, storage, run, anchorWorker: worker,
-  })
-  assert.equal(persisted, null)
-  assert.equal(calls.length, 0)
-  assert.equal(storage.listFacts(run.id).length, 0)
-})
 
 test('Full Stage-1 behavioral dossier: excludes elevated personas, detects all 5 anomaly kinds, elicits {} schemas without DELETE, discovers SSE/GraphQL, links producer->consumer across origins, and strips secrets', async () => {
   const calls: BrokerHttpRequest[] = []
@@ -437,72 +397,6 @@ test('Bounded budget (maxProbes), wall timeout (wallTimeoutMs), and <= 10 KB pro
   const compacted = compactBehavioralDossierForPrompt(bloated, BEHAV_DOSSIER_PROMPT_MAX_BYTES)
   assert.ok(Buffer.byteLength(JSON.stringify(compacted), 'utf8') <= BEHAV_DOSSIER_PROMPT_MAX_BYTES)
   assert.equal(compacted.anomalies.length, 1, 'anomalies preserved during compaction')
-})
-
-test('End-to-end persistence & injection: collectAndPersistGreyBoxBehavioralDossier -> buildGreyBoxThreatModelContext & WorldGraphSnapshot', async (t: TestContext) => {
-  const { storage } = makeStore(t)
-  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_API, ORIGIN_WORKER], tier: 2 })
-  const worker = storage.makeWorker(run, 'threat_model', run.candidates[0]!, 'Round-0', 'Round-0')
-
-  const broker = {
-    executeHttp: async (req: BrokerHttpRequest) => {
-      if (req.origin === ORIGIN_API && req.pathAndQuery === '/api/public/feed') {
-        return mkExchange(req, {
-          status: 200,
-          respHeaders: { 'content-type': 'application/json', 'cache-control': 'public, max-age=30', 'x-delegation-key': 'secret_token_value_1234567890abcdef' },
-          body: JSON.stringify({ tenant: 'org-alpha', cacheKey: 'ck-1' }),
-        })
-      }
-      if (req.origin === ORIGIN_WORKER && req.method === 'POST' && req.pathAndQuery === '/api/promotions') {
-        return mkExchange(req, { status: 403, body: JSON.stringify({ error: 'x-delegation-key header required' }) })
-      }
-      return mkExchange(req, { status: 401, body: JSON.stringify({ error: 'auth required' }) })
-    },
-  }
-
-  const dossier = await collectAndPersistGreyBoxBehavioralDossier({
-    sourceMounted: false, capabilityTier: 2, noLlm: false,
-    approvedOrigins: [ORIGIN_API, ORIGIN_WORKER],
-    specs: MULTI_ORIGIN_SPECS.slice(0, 2),
-    personas: TEST_PERSONAS,
-    broker,
-    grant: mkGrant([ORIGIN_API, ORIGIN_WORKER]),
-    storage,
-    run,
-    anchorWorker: worker,
-  })
-  assert.ok(dossier)
-  assert.ok(Buffer.byteLength(JSON.stringify(dossier), 'utf8') <= BEHAV_DOSSIER_PROMPT_MAX_BYTES)
-
-  // 1) Persisted as non-secret run fact (never creates findings!)
-  const facts = storage.listFacts(run.id)
-  assert.ok(facts.some(f => f.data?.subkind === 'greybox_behavioral_dossier'), 'persisted greybox_behavioral_dossier fact')
-  assert.equal(storage.queryFindings(run.id).length, 0, 'behavioral dossier must NEVER emit findings directly')
-
-  // 2) Injected into Round-0 buildGreyBoxThreatModelContext with Mode-A directive
-  const ctx = buildGreyBoxThreatModelContext({
-    sourceMounted: false, capabilityTier: 2, profilesCount: 1,
-    approvedOrigins: [ORIGIN_API, ORIGIN_WORKER],
-    specs: MULTI_ORIGIN_SPECS.slice(0, 2),
-    endpoints: [],
-    endpointParams: [],
-    apiDependencies: [],
-    personas: TEST_PERSONAS.map(p => ({ handle: p.handle, roleLabel: p.roleLabel ?? '', tenantRef: p.tenantRef, privilege: p.privilege })),
-    behavioralDossier: dossier,
-  })
-  assert.ok(ctx)
-  assert.ok(ctx.observation.behavioralDossier, 'behavioralDossier attached to Round-0 observation')
-  assert.ok(Buffer.byteLength(JSON.stringify(ctx.observation.behavioralDossier), 'utf8') <= BEHAV_DOSSIER_PROMPT_MAX_BYTES)
-  assert.match(String(ctx.observation.directive), /behavioralDossier/)
-  assert.match(String(ctx.observation.directive), /fresh_clean_replay/)
-
-  // 3) Projected onto WorldGraphSnapshot for Round-1+ and strictly bounded by serializeWorldGraph
-  const wg = collectWorldGraphFromStore(storage, run, { approvedOrigins: [ORIGIN_API, ORIGIN_WORKER] })
-  assert.ok(wg.behavioralDossier, 'WorldGraphSnapshot exposes compact behavioralDossier summary')
-  assert.ok(wg.behavioralDossier.anomalies.some(a => a.kind === 'public_cache_with_custom_header'))
-  assert.ok(wg.behavioralDossier.producerConsumerLinks.some(l => l.signal === 'x-delegation-key'))
-  const tightJson = serializeWorldGraph(wg, 1024)
-  assert.ok(Buffer.byteLength(tightJson, 'utf8') <= 1024, 'serializeWorldGraph strictly honors byte budget')
 })
 
 test('Bug 1: balanced compaction preserves routes, elicitedErrors, GraphQL, and SSE under noisy anomalies + de-noises public-200 revoked_persona_2xx', async () => {

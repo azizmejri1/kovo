@@ -11,8 +11,6 @@
  *     tenant-scoped sessions pass `hostDualBleed`, F9 actor continuity and the cross-tenant probe-arm check,
  *     while a sibling handle inherits every restriction list, label and admin tenant of its canonical base and a
  *     second pre-seeded account still fails closed.
- *  3. `applyDualTenantClassRepairHint` appends an actionable (never verifier-relaxing) repair hint when a mixed
- *     dual-tenant persona is rejected as a forbidden shortcut under a generic single-tenant access-control class.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
@@ -26,7 +24,6 @@ import {
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
 import type { ImpactStep, RoleName } from '../src/server/oracle-invariants.ts'
-import { applyDualTenantClassRepairHint } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { buildCompositeVerifyOptionsFromGrant } from '../src/server/verify/script/agent-script-proof.ts'
 import '../src/server/terminal-oracle-registry.ts'
 
@@ -234,36 +231,6 @@ test('@kernel 2: a 3-hop org_b -> org_a (alias admin pivot) -> org_b chain scope
     const unaliased = verifyCompositeReceipt(r, { entries: [ctl, recon, pivot, read] }, UNALIASED_OPTS)
     assert.equal(unaliased.confirmed, false, `${cls}: without host accountAliases the 3-hop chain fails closed`)
   }
-})
-
-// ---------------------------------------------------------------------------------------------
-// 3. Actionable dual-tenant class repair hint
-// ---------------------------------------------------------------------------------------------
-
-test('@kernel 3: a mixed dual-tenant persona rejected under a generic single-tenant class gets an actionable repair hint', () => {
-  const grant = grantFor([BASE, SIB, MEMBER_B])
-  const rejected = (cls: string, reason: string, failedStage = 'attacker_provenance', confirmed = false) => ({ receipt: { terminalVulnClass: cls }, verification: { confirmed, failedStage, reason } })
-  const forbidden = 'Attacker-origin violation on "hop_2" ("ex-1"): pre-seeded persona "dual_member" is forbidden.'
-  for (const cls of ['broken_access_control', 'bola', 'IDOR', 'access-control', 'authorization_bypass']) {
-    const out = applyDualTenantClassRepairHint({ detail: 'Composite rejected.', usageHint: 'Retry.' }, grant.personas, rejected(cls, forbidden))
-    assert.ok(typeof out.detail === 'string' && out.detail.startsWith('Composite rejected. Repair: mixed dual-tenant persona "dual_member"'), `${cls}: ${String(out.detail)}`)
-    assert.ok(out.detail.includes('dual_tenant_abac') && out.detail.includes('cross_tenant_export') && out.detail.includes('single-tenant non-admin persona'), cls)
-    assert.ok(typeof out.usageHint === 'string' && out.usageHint.startsWith('Retry. Repair:'), cls)
-    assert.deepEqual(applyDualTenantClassRepairHint(out, grant.personas, rejected(cls, forbidden)), out, `${cls}: idempotent`)
-  }
-  const base = { detail: 'Composite rejected.' }
-  const noops: Array<[string, Parameters<typeof applyDualTenantClassRepairHint>[2]]> = [
-    ['confirmed', rejected('bola', forbidden, 'attacker_provenance', true)],
-    ['cross-tenant class', rejected('cross_tenant_export', forbidden)],
-    ['dual-tenant class', rejected('dual_tenant_abac', forbidden)],
-    ['other stage', rejected('bola', forbidden, 'terminal_impact')],
-    ['other reason', rejected('bola', 'Hop "hop_2" ("ex-1") lacks attacker persona or DAG-derived capability.')],
-    ['single-tenant persona', rejected('bola', 'Attacker-origin violation on "hop_2" ("ex-1"): pre-seeded persona "member_b" is forbidden.')],
-    ['no composite', undefined],
-  ]
-  for (const [name, comp] of noops) assert.deepEqual(applyDualTenantClassRepairHint(base, grant.personas, comp), base, name)
-  const nonMixed = grantOf([{ handle: 'multi_viewer', roleLabel: 'member [memberships=member:org_a,viewer:org_b] (org_b)' }])
-  assert.deepEqual(applyDualTenantClassRepairHint(base, nonMixed.personas, rejected('bola', 'Attacker-origin violation on "hop_2" ("ex-1"): pre-seeded persona "multi_viewer" is forbidden.')), base, 'multi-tenant without an elevated membership is not mixed dual')
 })
 
 // ---------------------------------------------------------------------------------------------

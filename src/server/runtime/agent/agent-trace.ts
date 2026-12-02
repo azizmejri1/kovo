@@ -16,7 +16,7 @@
  *   serialized, so a resumed run can re-register the same values and get the same placeholders.
  */
 import { execFileSync } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   appendFileSync,
   chmodSync,
@@ -892,31 +892,6 @@ export function createAgentTrace(options: AgentTraceOptions): AgentTrace {
 export interface TraceEnvConfig {
   enabled: boolean
   dir: string | null
-}
-
-/** Resolve trace opt-in from the environment. Off unless explicitly enabled. */
-export function resolveTraceConfig(env: NodeJS.ProcessEnv = process.env): TraceEnvConfig {
-  const explicitDir = env.KOVO_TRACE_DIR?.trim()
-  if (explicitDir) return { enabled: true, dir: explicitDir }
-  const flag = env.KOVO_TRACE?.trim().toLowerCase()
-  if (flag === '1' || flag === 'true' || flag === 'yes') {
-    const root = env.KOVO_TRACE_ROOT?.trim() || join('.kovo', 'traces')
-    const id = env.KOVO_TRACE_ID?.trim()
-      || `${env.KOVO_TRACE_NAME?.trim() || 'run'}-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`
-    return { enabled: true, dir: join(root, id) }
-  }
-  return { enabled: false, dir: null }
-}
-
-/** Create a trace from the environment, or null when tracing is off. Never throws. */
-export function createAgentTraceFromEnv(
-  manifest: TraceManifestInput,
-  env: NodeJS.ProcessEnv = process.env,
-  secrets: SecretRegistry = defaultSecretRegistry,
-): AgentTrace | null {
-  const config = resolveTraceConfig(env)
-  if (!config.enabled || !config.dir) return null
-  return createAgentTrace({ dir: config.dir, manifest, secrets })
 }
 
 export interface ReadTraceResult {

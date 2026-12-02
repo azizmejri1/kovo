@@ -1,6 +1,6 @@
 /**
  * A4 #2 + Phase-0 cleanup unit tests:
- *  1. Decoupled I/O-bound LLM worker `hardwareCap` vs CPU/RAM-bound Docker verify cap.
+ *  1. CPU/RAM-bound Docker verify cap (+ explicit worker-concurrency env override).
  *  2. `DockerVerifySemaphore` + `LinuxWorkerBackend` verification concurrency bounding.
  *  3. Phase-0 unexpanded JS template literal route filtering (`${...}`, `$%7B...%7D`, `%24%7B...%7D`, backticks).
  *  4. Generic structural collection/member grouping (no domain-specific lifecycle verb regexes).
@@ -14,13 +14,7 @@ import { PassThrough } from 'node:stream'
 import type { ChildProcess } from 'node:child_process'
 import { test } from 'node:test'
 
-import {
-  PHASE_B_AIMD_MAX_CEILING,
-  PHASE_B_AIMD_WARM_START,
-  PhaseBConcurrencyController,
-  computeHostPhaseBConcurrencyCap,
-  parseEnvPhaseBConcurrencyOverride,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { parseEnvPhaseBConcurrencyOverride } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import {
   DOCKER_VERIFY_MAX_CEILING,
   DockerVerifySemaphore,
@@ -54,17 +48,11 @@ function fakeSessionProcess(): ChildProcess {
 }
 
 // ============================================================================
-// 1. Decoupled LLM Worker Cap vs Docker Verify Cap
+// 1. Docker Verify Cap
 // ============================================================================
 
-test('2-vCPU / 3.8 GiB VM yields llmWorkerHardwareCap >= 6 while dockerVerifyHardwareCap is 2', () => {
+test('2-vCPU / 3.8 GiB VM bounds dockerVerifyHardwareCap to 2 and scales across hosts', () => {
   // Exact kovo-test-1 VM geometry (total 3.8 GiB, typical free MemAvailable 2.8 GiB).
-  const llmTotal = computeHostPhaseBConcurrencyCap({ cpuCount: 2, availMemBytes: 3.8 * GiB })
-  const llmFree = computeHostPhaseBConcurrencyCap({ cpuCount: 2, availMemBytes: 2.8 * GiB })
-  assert.ok(llmTotal >= 6, `expected llmWorkerHardwareCap >= 6 on 2c/3.8GiB, got ${llmTotal}`)
-  assert.ok(llmFree >= 6, `expected llmWorkerHardwareCap >= 6 on 2c/2.8GiB avail, got ${llmFree}`)
-  assert.equal(new PhaseBConcurrencyController({ cpuCount: 2, availMemBytes: 3.8 * GiB }).llmWorkerHardwareCap, llmTotal)
-
   const dockerTotal = computeDockerVerifyHardwareCap({ cpuCount: 2, availMemBytes: 3.8 * GiB, env: {} })
   const dockerFree = computeDockerVerifyHardwareCap({ cpuCount: 2, availMemBytes: 2.8 * GiB, env: {} })
   assert.equal(dockerTotal, 2, '2-vCPU / 3.8 GiB must bound concurrent Docker verify containers to 2')
@@ -76,49 +64,10 @@ test('2-vCPU / 3.8 GiB VM yields llmWorkerHardwareCap >= 6 while dockerVerifyHar
   assert.equal(computeDockerVerifyHardwareCap({ cpuCount: 4, availMemBytes: 8 * GiB, env: {} }), 4)
   assert.equal(computeDockerVerifyHardwareCap({ cpuCount: 16, availMemBytes: 32 * GiB, env: {} }), DOCKER_VERIFY_MAX_CEILING)
   assert.equal(computeDockerVerifyHardwareCap({ cpuCount: 2, availMemBytes: 3.8 * GiB, env: { KOVO_DOCKER_VERIFY_CONCURRENCY: '3' } }), 3)
-
-  // Low-RAM OOM guard still clamps LLM workers on severely constrained 1 GiB hosts
-  assert.equal(computeHostPhaseBConcurrencyCap({ cpuCount: 2, availMemBytes: 1 * GiB }), 2)
-  assert.equal(computeHostPhaseBConcurrencyCap({ cpuCount: 4, availMemBytes: 8 * GiB }), PHASE_B_AIMD_MAX_CEILING)
 })
 
-test('PhaseBConcurrencyController starts warm at 6 on 2c/3.8GiB, backs off on real pressure, and honors KOVO_WORKER_CONCURRENCY', () => {
-  let nowMs = 10_000
-  const ctrl = new PhaseBConcurrencyController({
-    cpuCount: 2,
-    availMemBytes: 3.8 * GiB,
-    now: () => nowMs,
-  })
-  assert.equal(ctrl.hardwareCap, 6)
-  assert.equal(ctrl.getEffectiveConcurrency({ remainingBudgetUsd: 5.0 }), Math.min(PHASE_B_AIMD_WARM_START, 6))
-
-  // Real LLM 429 pressure triggers multiplicative decrease: 6 -> 3
-  assert.equal(ctrl.recordPressure('llm_429'), 3)
-  assert.equal(ctrl.getEffectiveConcurrency({ remainingBudgetUsd: 5.0 }), 3)
-
-  // Target 503 spike backs off further: 3 -> 2 (floor)
-  ctrl.recordTargetOutcome(503)
-  ctrl.recordTargetOutcome(503)
-  ctrl.recordTargetOutcome(503)
-  assert.equal(ctrl.getEffectiveConcurrency({ remainingBudgetUsd: 5.0 }), 2)
-
-  // Recovery after clean window: 2 -> 4 -> 6
-  ctrl.recordCleanCompletion({ spawnLatencyMs: 500, remainingBudgetUsd: 5.0 })
-  nowMs += 18_000
-  assert.equal(ctrl.getEffectiveConcurrency({ remainingBudgetUsd: 5.0 }), 4)
-  ctrl.recordCleanCompletion({ spawnLatencyMs: 500, remainingBudgetUsd: 5.0 })
-  nowMs += 18_000
-  assert.equal(ctrl.getEffectiveConcurrency({ remainingBudgetUsd: 5.0 }), 6)
-
-  // Explicit KOVO_WORKER_CONCURRENCY override always wins
+test('parseEnvPhaseBConcurrencyOverride honors an explicit KOVO_WORKER_CONCURRENCY override', () => {
   assert.equal(parseEnvPhaseBConcurrencyOverride({ KOVO_WORKER_CONCURRENCY: '8' }), 8)
-  const pinned = new PhaseBConcurrencyController({
-    cpuCount: 2,
-    availMemBytes: 3.8 * GiB,
-    env: { KOVO_WORKER_CONCURRENCY: '8' },
-  })
-  assert.equal(pinned.getEffectiveConcurrency({ remainingBudgetUsd: 0.1 }), 8)
-  assert.equal(pinned.recordPressure('llm_429'), 8)
 })
 
 // ============================================================================

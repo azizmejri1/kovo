@@ -7,12 +7,6 @@
 const PROOF_DRAFT_PERSONA_PROP_RE = /(\b(?:as|persona|personaHandle|actorPersona|controlPersona)\b|["'](?:as|persona|personaHandle|actorPersona|controlPersona)["'])\s*:\s*(["'`])([^"'`\r\n]{1,64})\2/g
 const PROOF_DRAFT_CONTROL_PROP_RE = /(?:["']?(?:as|persona|personaHandle|actorPersona|controlPersona|arm|purpose)["']?\s*:\s*["'`](?:[^"'`\r\n]{1,64})["'`]\s*,?\s*)/g
 const SAFE_PERSONA_PLACEHOLDER_RE = /^(?:anon|anonymous|unauthenticated|<persona>|<assigned_persona>)$/i
-const SEARCH_DISCOVERY_CONTINUATION_RE = /(?:\/(?:search|query|facets?|autocomplete|suggest(?:ions)?|filters?|discover|index)(?:\/|[?#]|$)|\b(?:search|facet|discovery|autocomplete)\b)/i
-
-/** True when a continuation hypothesis/title/target routes onto a search/discovery/facet surface. */
-export function isSearchDiscoveryContinuation(...parts: Array<string | null | undefined>): boolean {
-  return parts.some(p => typeof p === 'string' && SEARCH_DISCOVERY_CONTINUATION_RE.test(p))
-}
 
 /**
  * Neutralize worker-authored persona bindings (e.g. `{ as: "peer_user", arm: "control" }`) so

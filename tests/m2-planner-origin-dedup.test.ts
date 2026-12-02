@@ -5,22 +5,16 @@
  *  1. Single-monorepo & partial-mount multi-origin route affinity (`resolveRepoOriginAffinity`
  *     Pass 2 + `promoteInvariantHypothesesToWave1ChainSteps` route-level matching ahead of
  *     whole-repo binding + cross-service sibling active origin preservation).
- *  2. Multi-origin / multi-hop / authz-alias confirmed-step dedup suppression
- *     (`canonicalPlannerDedupeFamily` + `plannerDedupeTupleKey` + `classifyDuplicatePlannedStep`
- *     + `applyPlannerNewSteps`) without suppressing distinct unconfirmed routes, unrelated
- *     non-authz classes, different origins, or hop-continuations/trials.
+ *  2. Authz-alias planner dedupe family canonicalization (`canonicalPlannerDedupeFamily`).
  *  3. Flat `src/<service>*` service-stem bucket splitting (`selectBalancedRepoSourceCandidates`),
  *     route-verified per-origin Wave-1 coverage floor at `>= whiteBoxCapPriority` that is NOT
  *     satisfied merely by listing an origin without probing routes on it, and per-origin grey-box
  *     fallback seeding with recorded API dependencies (`buildWave1UncoveredOriginFallbackSteps`).
  */
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import { describe, test } from 'node:test'
 import { classifyHostTier } from '../src/server/runtime/agent/agent-session.ts'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import type { Finding } from '../src/domain.ts'
-import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
 import {
   WHITEBOX_BLACKBOX_CAP_PRIORITY,
   computeHostTiers,
@@ -32,16 +26,12 @@ import {
   selectBalancedRepoSourceCandidates,
 } from '../src/server/orchestration/planner/exec-recon-multiorigin.ts'
 import {
-  CHECKPOINT_CAP_SKILL_PREFIX,
   plannerDedupeTupleKey,
   resolveRepoOriginAffinity,
   type ExecReconPlanner,
-  type PlannerConfirmedRef,
 } from '../src/server/orchestration/planner/exec-recon-planner.ts'
-import { Execution, emptyDispatchFunnel } from '../src/server/execution.ts'
+import { Execution } from '../src/server/execution.ts'
 import type { InvariantHypothesis, SynthesizeInvariantsResult } from '../src/server/invariant-synthesizer.ts'
-import type { ReplayProofReceiptRow } from '../src/server/storage/schema.ts'
-import type { Assignment, Run, Store } from '../src/server/store.ts'
 import type { WorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -86,131 +76,6 @@ function makeHyp(overrides: Partial<InvariantHypothesis> & { id: string }): Inva
     evidence: [],
     ...overrides,
   }
-}
-
-function makeWorker(storage: Store, run: Run, origin = API_ORIGIN): Assignment {
-  const asset = run.candidates.find(c => c.origin === origin) ?? run.candidates[0]!
-  const worker = storage.makeWorker(run, 'investigation', asset, 'm2-r5-dedup', 'test worker', {
-    sourceOrigins: [origin],
-  })
-  return storage.updateWorker(worker.id, { status: 'running', lease: randomUUID() })!
-}
-
-function addConfirmedCompositeFinding(input: {
-  storage: Store
-  run: Run
-  worker: Assignment
-  origin: string
-  endpoint: string
-  category: Finding['category']
-  terminalVulnClass?: string
-  hops?: Array<{ hopId: string; origin?: string; method?: string; pathAndQuery: string }>
-}): string {
-  const findingId = `fnd-${randomUUID().slice(0, 8)}`
-  const asset = input.run.candidates.find(c => c.origin === input.origin) ?? input.run.candidates[0]!
-  const hops = input.hops ?? [
-    { hopId: 'h1', origin: input.origin, method: 'POST', pathAndQuery: '/api/v1/prep/p_1' },
-    { hopId: 'h2', origin: input.origin, method: 'GET', pathAndQuery: input.endpoint },
-  ]
-  const termHop = hops[hops.length - 1]!
-  const spec = {
-    kind: 'http_chain',
-    title: `Confirmed ${input.category} on ${input.endpoint}`,
-    category: input.category,
-    cwe: 'CWE-639',
-    severity: 'high',
-    severityRationale: 'Verified differential proof.',
-    impact: 'Cross-tenant disclosure.',
-    remediation: 'Enforce strict tenant authorization checks.',
-    recheckInstructions: 'Replay control vs probe differential.',
-    assertionsJq: '{ controlPassed: true, confirmed: true, observed: "ok", expected: "ok" }',
-    expectedImpactEvents: ['invariant_violation'],
-    steps: [{
-      id: 'probe',
-      role: 'probe',
-      description: 'Probe step',
-      expectedStatus: 200,
-      request: { origin: input.origin, method: 'GET', pathAndQuery: input.endpoint, followRedirects: false },
-    }],
-  } as unknown as DeclarativeReplaySpec
-  const receipt = {
-    receipt: {
-      vulnClass: input.terminalVulnClass ?? 'broken_access_control',
-      target: { origin: termHop.origin ?? input.origin, method: termHop.method ?? 'GET', pathAndQuery: termHop.pathAndQuery },
-      exchangeIds: ['ex-1', 'ex-2'],
-      oobEventIds: [],
-      browserTraceIds: [],
-      claimedDelta: 'Composite chain verified.',
-    },
-    verification: { confirmed: true, vulnClass: input.terminalVulnClass ?? 'broken_access_control', rule: 'composite:fresh_clean_replay' },
-    compositeReceipt: {
-      chainId: `chain-${randomUUID().slice(0, 8)}`,
-      terminalVulnClass: input.terminalVulnClass ?? 'broken_access_control',
-      hops: hops.map(h => ({
-        hopId: h.hopId,
-        surface: 'http',
-        target: { origin: h.origin ?? input.origin, method: h.method ?? 'GET', pathAndQuery: h.pathAndQuery },
-        exchangeIds: ['ex-1'],
-        oobEventIds: [],
-        browserTraceIds: [],
-        claimedDelta: `Hop ${h.hopId}`,
-        producedCapabilities: [],
-        consumedCapabilities: [],
-      })),
-      causalEdges: [],
-      terminalImpact: {
-        terminalHopId: termHop.hopId,
-        claimedImpact: 'Unauthorized readback verified.',
-        preChainControlExchangeIds: [],
-        postChainReadbackExchangeIds: [],
-      },
-      replayMode: 'fresh_clean_replay',
-    },
-    compositeVerification: {
-      confirmed: true,
-      chainId: 'chain-verified',
-      terminalVulnClass: input.terminalVulnClass ?? 'broken_access_control',
-      replayMode: 'fresh_clean_replay',
-      modeBVerified: true,
-      hopCount: hops.length,
-      verifiedEdges: [],
-      reason: 'ok',
-    },
-  }
-  const specRow = input.storage.createReplaySpec(input.run, input.worker, findingId, spec, [input.origin], {
-    initialAttemptCount: 1,
-    verifiedInline: true,
-    proof: {
-      replaySpecId: '',
-      findingId,
-      verdict: 'confirmed',
-      runtime: 'ts',
-      scriptSha256: 'b'.repeat(64),
-      artifactId: `art-${randomUUID().slice(0, 8)}`,
-      receipt: receipt as unknown as ReplayProofReceiptRow,
-      createdAt: Date.now(),
-    },
-  })
-  const finding: Finding = {
-    id: findingId,
-    title: `Confirmed ${input.category} on ${input.endpoint}`,
-    severity: 'high',
-    category: input.category,
-    cwe: 'CWE-639',
-    origin: input.origin,
-    status: 'confirmed',
-    reason: `Verified finding on ${input.endpoint}`,
-    remediation: 'Enforce tenant authorization.',
-    evidenceIds: [],
-    replaySpecId: specRow.id,
-    scopeRevision: input.run.scopeRevision,
-    confidence: 'high',
-    verification: 'Zero-LLM inline replay verdict: confirmed',
-    verificationTier: 'runtime_confirmed',
-    findingKind: 'multi_step_chain',
-  }
-  input.storage.upsertChainFinding(input.run, asset.id, finding, specRow.id, [input.origin])
-  return findingId
 }
 
 describe('1. Multi-origin single-monorepo route affinity & cross-service sibling preservation', () => {
@@ -397,182 +262,6 @@ describe('2. Multi-origin / multi-hop / authz-alias confirmed-step dedup suppres
         `non-authz class "${nonAuthz}" must remain distinct from "authz"`,
       )
     }
-  })
-
-  test('classifyDuplicatePlannedStep and applyPlannerNewSteps suppress multi-origin/multi-hop/cross-alias repeats of composite-confirmed terminal routes while allowing distinct routes and non-authz classes', async (t) => {
-    const { storage } = makeStore(t, 'kovo-m2-r5-dedup-')
-    const { runId } = await setupApprovedRun(storage, { seeds: [API_ORIGIN, EDGE_ORIGIN], tier: 2 })
-    const run = storage.run(runId)
-    const worker = makeWorker(storage, run, API_ORIGIN)
-
-    addConfirmedCompositeFinding({
-      storage,
-      run,
-      worker,
-      origin: API_ORIGIN,
-      endpoint: '/api/v1/records/rec_101',
-      category: 'broken-access-control',
-      terminalVulnClass: 'broken_access_control',
-      hops: [
-        { hopId: 'h1', origin: API_ORIGIN, method: 'POST', pathAndQuery: '/api/v1/sessions/init' },
-        { hopId: 'h2', origin: API_ORIGIN, method: 'GET', pathAndQuery: '/api/v1/records/rec_101' },
-      ],
-    })
-
-    const exec = new Execution(storage, { broker: makeBroker(), backend: stubBackend(), deterministicSweep: false })
-    t.after(() => exec.stop())
-    const planner = plannerOf(exec)
-    const confirmed: PlannerConfirmedRef[] = [
-      ...planner.alreadyConfirmedRefs(storage.run(runId), 100),
-      // Also test untyped composite receipt (empty probeClass -> only in compositeRoutes).
-      { origin: EDGE_ORIGIN, path: '/edge/artifacts/art_7', hasCompositeReceipt: true },
-    ]
-
-    // 1. Multi-origin single-route with authz aliases -> SUPPRESSED
-    for (const alias of ['bola', 'broken_access_control', 'dual_tenant_abac', 'bfla', 'idor', 'cross_tenant_read']) {
-      assert.equal(
-        planner.classifyDuplicatePlannedStep({
-          title: `Re-verify ${alias} on records`,
-          hypothesis: `Check ${alias} read on GET /api/v1/records/rec_999.`,
-          category: alias,
-          origins: [API_ORIGIN, EDGE_ORIGIN],
-        }, confirmed),
-        'already_confirmed',
-        `multi-origin repeat with alias "${alias}" must be suppressed`,
-      )
-    }
-
-    // 2. Multi-origin multi-hop whose terminal route is already composite-confirmed -> SUPPRESSED
-    assert.equal(
-      planner.classifyDuplicatePlannedStep({
-        title: 'Multi-hop cross-origin retry on records',
-        hypothesis: 'Use POST /edge/token/exchange then fetch GET /api/v1/records/rec_555.',
-        category: 'dual_tenant_abac',
-        origins: [EDGE_ORIGIN, API_ORIGIN],
-      }, confirmed),
-      'already_confirmed',
-      'multi-origin multi-hop targeting already-confirmed terminal route must be suppressed',
-    )
-
-    // 3. Untyped composite route on EDGE_ORIGIN with multi-origin step -> SUPPRESSED
-    assert.equal(
-      planner.classifyDuplicatePlannedStep({
-        title: 'Repeat untyped edge artifact chain',
-        hypothesis: 'Chain POST /api/v1/bootstrap into GET /edge/artifacts/art_99.',
-        category: 'cross_tenant_read',
-        origins: [API_ORIGIN, EDGE_ORIGIN],
-      }, confirmed),
-      'already_confirmed',
-      'untyped composite-confirmed terminal route on matching origin must be suppressed',
-    )
-
-    // 4. ALLOWED: genuinely distinct unconfirmed terminal route on the SAME origin
-    assert.equal(
-      planner.classifyDuplicatePlannedStep({
-        title: 'Novel terminal target on same origin',
-        hypothesis: 'Pivot from GET /api/v1/records/rec_101 into GET /api/v1/exports/exp_42.',
-        category: 'bola',
-        origins: [API_ORIGIN, EDGE_ORIGIN],
-      }, confirmed),
-      null,
-      'genuinely distinct unconfirmed terminal route must NOT be suppressed',
-    )
-
-    // 5. ALLOWED: non-authz unrelated class on the SAME composite-confirmed route
-    for (const nonAuthz of ['injection-input', 'cors-client-side', 'ssrf']) {
-      assert.equal(
-        planner.classifyDuplicatePlannedStep({
-          title: `Probe ${nonAuthz} on records`,
-          hypothesis: `Chain POST /edge/token/exchange into GET /api/v1/records/rec_555 for ${nonAuthz}.`,
-          category: nonAuthz,
-          origins: [API_ORIGIN, EDGE_ORIGIN],
-        }, confirmed),
-        null,
-        `non-authz unrelated class "${nonAuthz}" on confirmed authz route must NOT be suppressed`,
-      )
-    }
-
-    // 6. ALLOWED: different unconfirmed origin alone
-    assert.equal(
-      planner.classifyDuplicatePlannedStep({
-        title: 'Check records on edge origin only',
-        hypothesis: 'Verify BOLA on GET /api/v1/records/rec_555.',
-        category: 'bola',
-        origins: [EDGE_ORIGIN],
-      }, confirmed),
-      null,
-      'different unconfirmed origin alone must NOT be suppressed',
-    )
-
-    // 7. ALLOWED: Hop-Continuation & trialIndex > 0 sibling NEVER suppressed
-    assert.equal(
-      planner.classifyDuplicatePlannedStep({
-        title: 'Continuation on confirmed records',
-        hypothesis: 'Continue chain on GET /api/v1/records/rec_555.',
-        category: 'bola',
-        origins: [API_ORIGIN, EDGE_ORIGIN],
-        skills: [`${CHECKPOINT_CAP_SKILL_PREFIX}cap:hop_1:sealed_tok`],
-      }, confirmed),
-      null,
-      'hop continuation must never be suppressed',
-    )
-    assert.equal(
-      planner.classifyDuplicatePlannedStep({
-        title: 'Trial sibling on confirmed records',
-        hypothesis: 'Retry GET /api/v1/records/rec_555.',
-        category: 'bola',
-        origins: [API_ORIGIN, EDGE_ORIGIN],
-        trialIndex: 1,
-      }, confirmed),
-      null,
-      'multi-trial sibling (trialIndex > 0) must never be suppressed',
-    )
-
-    // 8. End-to-end funnel check via applyPlannerNewSteps
-    const funnel = emptyDispatchFunnel(2)
-    const enqueued = planner.applyPlannerNewSteps({
-      run: storage.run(runId),
-      approvedOrigins: new Set([API_ORIGIN, EDGE_ORIGIN]),
-      existingSteps: storage.listChainSteps(runId, run.goalRevision),
-      dynamicStepBudget: 30,
-      factIds: new Set(),
-      detLeadFactIds: new Set(),
-      funnel,
-      newSteps: [
-        {
-          title: 'Multi-origin ABAC retry',
-          hypothesis: 'Setup via POST /edge/session then read GET /api/v1/records/rec_777.',
-          category: 'dual_tenant_abac',
-          priority: 90,
-          origins: [EDGE_ORIGIN, API_ORIGIN],
-          skills: ['bola-idor-race'],
-          dependsOnFactIds: [],
-          dependsOnStepIds: [],
-        },
-        {
-          title: 'Distinct target route on API',
-          hypothesis: 'Test BOLA on GET /api/v1/invoices/inv_88.',
-          category: 'bola',
-          priority: 85,
-          origins: [API_ORIGIN],
-          skills: ['bola-idor-race'],
-          dependsOnFactIds: [],
-          dependsOnStepIds: [],
-        },
-        {
-          title: 'SQLi on confirmed records route',
-          hypothesis: 'Test SQLi differential on GET /api/v1/records/rec_777.',
-          category: 'injection-input',
-          priority: 84,
-          origins: [API_ORIGIN, EDGE_ORIGIN],
-          skills: ['injection-sqli-nosqli'],
-          dependsOnFactIds: [],
-          dependsOnStepIds: [],
-        },
-      ],
-    })
-    assert.equal(enqueued, 2, 'only distinct target route + non-authz class should enqueue')
-    assert.equal(funnel.filteredAlreadyConfirmed, 1)
   })
 })
 

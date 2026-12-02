@@ -32,16 +32,23 @@ interface DerivedTarget {
 }
 
 type SurfaceInternals = {
+  runEngineInvestigation: (run: Run) => Promise<void>
+}
+
+type FloorLaneInternals = {
   deriveDeterministicRouteTargets: (
     run: Run,
     approvedOrigins: ReadonlySet<string>,
     existing: ReadonlyArray<{ origin: string; method: string; pathTemplate: string }>,
   ) => DerivedTarget[]
-  runEngineInvestigation: (run: Run) => Promise<void>
 }
 
 function internals(execution: Execution): SurfaceInternals {
   return execution as unknown as SurfaceInternals
+}
+
+function floorLane(execution: Execution): FloorLaneInternals {
+  return (execution as unknown as { floorLane: FloorLaneInternals }).floorLane
 }
 
 function importSpec(storage: Store, projectId: string, content: string) {
@@ -60,7 +67,7 @@ function derive(
   run: Run,
   existing: Array<{ origin: string; method: string; pathTemplate: string }> = [],
 ): DerivedTarget[] {
-  return internals(execution).deriveDeterministicRouteTargets(run, new Set([origin]), existing)
+  return floorLane(execution).deriveDeterministicRouteTargets(run, new Set([origin]), existing)
 }
 
 const methodPath = (target: DerivedTarget) => `${target.method} ${target.pathTemplate}`

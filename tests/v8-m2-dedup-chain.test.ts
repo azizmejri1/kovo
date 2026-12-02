@@ -70,7 +70,8 @@ type PersistFn = (input: {
 }) => { findingId: string; replaySpecId: string; receiptId: string | null }
 
 function persistViaExecution(execution: Execution): PersistFn {
-  return (execution as unknown as { persistAgentScriptProof: PersistFn }).persistAgentScriptProof.bind(execution)
+  const { verifier } = execution as unknown as { verifier: { persistAgentScriptProof: PersistFn } }
+  return verifier.persistAgentScriptProof.bind(verifier)
 }
 
 function makeAttemptReport(attempt: 1 | 2, digest: string) {

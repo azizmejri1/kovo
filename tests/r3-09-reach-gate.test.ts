@@ -25,7 +25,6 @@ import { scanDirectDbWrites } from '../scripts/check-direct-db-writes.ts'
 import { scanRunScopedState } from '../scripts/check-run-scoped-state.ts'
 import { runUnwiredCheck } from '../scripts/check-unwired.ts'
 import { RunOrchestrationStateStore } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import { ExecWorkerRunner, type ExecWorkerHost } from '../src/server/orchestration/assignments/exec-worker-runner.ts'
 import { defaultRetryGovernor } from '../src/server/runtime/llm/retry-backoff.ts'
 import { runAllRunDisposers } from '../src/server/run-disposers.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
@@ -105,33 +104,17 @@ describe('R3-09 #1: class-field run-scoped Map detection & ExecWorkerRunner disp
     )
   })
 
-  test('ExecWorkerRunner delegates per-run retry state to disposer-registered RetryGovernor and disposes runState cleanly', () => {
-    // Path A: shared RunOrchestrationStateStore passed via host.runState disposes cleanly
+  test('per-run retry state lives in RunOrchestrationStateStore and the disposer-registered RetryGovernor, and both dispose cleanly', () => {
+    // Kill-v8 Stage 2 retired the ExecWorkerRunner-owned runState (the v8 worker loop is gone); the shared store stays.
     const sharedRunState = new RunOrchestrationStateStore()
-    const runnerWithShared = new ExecWorkerRunner({ runState: sharedRunState } as unknown as ExecWorkerHost)
-    const internalA = runnerWithShared as unknown as {
-      runState: RunOrchestrationStateStore
-      providerRetryCountsByRun?: unknown
-      providerRetriesTotalByRun?: unknown
-    }
-    assert.equal(internalA.runState, sharedRunState)
-    assert.equal(internalA.providerRetryCountsByRun, undefined, 'R3-14 retired duplicate worker retry maps in favor of RetryGovernor')
-    assert.equal(internalA.providerRetriesTotalByRun, undefined)
     sharedRunState.ensure('run-r309-a').providerRetriesTotal = 2
     assert.equal(sharedRunState.get('run-r309-a')?.providerRetriesTotal, 2)
     sharedRunState.disposeRun('run-r309-a')
     assert.equal(sharedRunState.get('run-r309-a'), undefined)
 
-    // Path B: host.runState omitted -> fallback own RunOrchestrationStateStore & defaultRetryGovernor both dispose via runAllRunDisposers
-    const runnerFallback = new ExecWorkerRunner({} as unknown as ExecWorkerHost)
-    const internalB = runnerFallback as unknown as { runState: RunOrchestrationStateStore }
-    internalB.runState.ensure('run-r309-b').providerRetriesTotal = 3
-    assert.equal(internalB.runState.get('run-r309-b')?.providerRetriesTotal, 3)
     defaultRetryGovernor.recordRetry('run-r309-b', 'GET /r309::bola', 'provider_transient')
     assert.ok(defaultRetryGovernor.getRunStats('run-r309-b') !== null)
-
     runAllRunDisposers('run-r309-b')
-    assert.equal(internalB.runState.get('run-r309-b'), undefined)
     assert.equal(defaultRetryGovernor.getRunStats('run-r309-b'), null)
   })
 })

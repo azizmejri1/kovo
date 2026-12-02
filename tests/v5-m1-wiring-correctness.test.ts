@@ -46,7 +46,7 @@ import { loadSkill, listSkills, selectPreInjectionSkills } from '../src/server/r
 import { Store } from '../src/server/store.ts'
 import { LinuxWorkerBackend, formatWorkerFailure } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { Assignment, Run } from '../src/server/store.ts'
-import { setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
+import { setupApprovedRun } from './v4-tier-helpers.ts'
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)
 const executionSource = readFileSync(join(repoRoot, 'src/server/execution.ts'), 'utf8')
@@ -570,15 +570,13 @@ test('M1.1: all four brokered tool paths forward session/csrf/authMutation/trace
     assert.ok(visitBlock.includes(fragment), `browser_visit must forward ${fragment}`)
   }
 
-  // Broker/browser construction, transport delegation, and grant hydration.
-  assert.ok(/return buildBrokeredTransportHandlers\(\{[\s\S]{0,500}?broker: this\.broker,[\s\S]{0,200}?browser: this\.browser,/.test(executionSource))
+  // Broker/browser construction and grant hydration.
   assert.ok(/new ScopedBrowser\(this\.broker, \{ storage \}\)/.test(executionSource))
   assert.ok(/createBroker\(\{ storage, canaryBroker: this\.canaryBroker \}\)/.test(executionSource))
   assert.ok(/storage: this\.storage,\s*canaryBroker: this\.canaryBroker,/.test(executionSource))
 })
 
 test('M1.2: second-order scanning covers headers, bodies and WebSocket frames', () => {
-  assert.ok(/scanSecondOrderExchange: \(run, aid, res, exId, mt\) => this\.scanSecondOrderExchange\(run, aid, res, exId, mt\)/.test(executionSource))
   assert.ok(/host\.scanSecondOrderExchange\(curRun, job\.assignment\.id, res, saved\.id\)/.test(transportSource))
   assert.ok(/host\.scanSecondOrderExchange\(curRun, job\.assignment\.id, ex, saved\.id\)/.test(transportSource))
   const wsBlock = /const wsScanText = \[[\s\S]{0,600}?mediaType: 'websocket'/.exec(transportSource)?.[0] ?? ''
@@ -728,111 +726,6 @@ test('M1: project schema helper stays usable (guards against accidental import d
   })
   assert.ok(project)
   assert.equal(project.environment, 'public')
-})
-
-// ============================================================================
-// M1 fallback: bounded deterministic investigation when no model profile exists
-// ============================================================================
-
-test('M1 fallback: zero model profiles probe discovered endpoints and propose deterministic findings', async (t) => {
-  // Fixture behaves like a boolean-differential SQL sink for the numeric comparison style.
-  const fx = await startHttpFixture(t, (req, _body, res) => {
-    const url = new URL(req.url ?? '/', 'http://fixture.invalid')
-    const q = url.searchParams.get('q') ?? ''
-    const match = /AND\s+(\d+)\s*=\s*(\d+)/.exec(q)
-    const rows = match && match[1] !== match[2] ? [] : [{ id: 1 }, { id: 2 }]
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ rows }))
-  })
-  const storage = makeStore(t)
-  const { runId } = await setupApprovedRun(storage, { seeds: [fx.origin], budgetRequests: 200, tier: 2 })
-  const endpoint = storage.upsertEndpoint({
-    runId,
-    origin: fx.origin,
-    method: 'GET',
-    pathTemplate: '/search?q=',
-    source: 'openapi',
-    riskScore: 70,
-  })
-  storage.upsertEndpointParam({
-    runId,
-    endpointId: endpoint.id,
-    name: 'q',
-    location: 'query',
-    source: 'openapi',
-  })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-    (execution as unknown as { runDeterministicInvestigation: (run: Run) => Promise<void> })
-      .runDeterministicInvestigation(storage.run(runId)))
-
-  const detail = storage.runDetail(runId)
-  assert.ok(detail.exchangesSummary.length >= 4, `expected real brokered probes to run (got ${detail.exchangesSummary.length} exchanges)`)
-  assert.ok(detail.exchangesSummary.every(ex => ex.origin === fx.origin))
-
-  const specs = detail.replaySpecs.filter(row => row.spec.kind === 'sql_boolean_diff')
-  assert.equal(specs.length, 1, 'one deterministic sql_boolean_diff spec must be proposed')
-  const finding = detail.findings.find(f => f.replaySpecId === specs[0].id)
-  assert.ok(finding, 'the deterministic spec must be attached to a pending finding')
-  assert.equal(finding!.status, 'pending')
-  assert.equal(finding!.cwe, 'CWE-89')
-
-  const verifyWorkers = storage.workerList(runId).filter(w => w.phase === 'verification' && w.stepId === specs[0].id)
-  assert.equal(verifyWorkers.length, 1, 'normal Zero-LLM verification queue must receive the deterministic spec')
-
-  const facts = storage.listFacts(runId, { includeTainted: false, limit: 100 })
-  assert.ok(facts.some(f => f.data?.subkind === 'differential_anomaly'), 'the differential signal must be recorded as a fact')
-  assert.ok(storage.eventsAfter(runId, 0).some(e => e.kind === 'deterministic_probes.summary'))
-})
-
-test('M1 fallback: deterministic mode respects request budget and never runs destructive methods', async (t) => {
-  const fx = await startHttpFixture(t, (_req, _body, res) => {
-    res.setHeader('Content-Type', 'application/json')
-    res.end(JSON.stringify({ rows: [{ id: 1 }] }))
-  })
-  const storage = makeStore(t)
-  const { runId } = await setupApprovedRun(storage, { seeds: [fx.origin], budgetRequests: 8, tier: 2 })
-  const endpoint = storage.upsertEndpoint({
-    runId,
-    origin: fx.origin,
-    method: 'DELETE',
-    pathTemplate: '/items/{{id}}',
-    source: 'openapi',
-    riskScore: 90,
-  })
-  storage.upsertEndpointParam({ runId, endpointId: endpoint.id, name: 'id', location: 'path', source: 'openapi' })
-
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, () =>
-    (execution as unknown as { runDeterministicInvestigation: (run: Run) => Promise<void> })
-      .runDeterministicInvestigation(storage.run(runId)))
-
-  const detail = storage.runDetail(runId)
-  assert.equal(detail.exchangesSummary.filter(ex => ex.method === 'DELETE').length, 0, 'DELETE endpoints must never be probed')
-  assert.ok(detail.exchangesSummary.length <= 16, 'request cap must bound the deterministic pass')
-})
-
-test('M1 fallback: the agentic path is untouched when a model profile exists', async (t) => {
-  const storage = makeStore(t)
-  const { runId, run } = await setupApprovedRun(storage, { seeds: [fakeOrigin] })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-
-  const privateExec = execution as unknown as {
-    driveInvestigation: (run: Run, profiles: readonly unknown[]) => void
-    deterministicInFlight: Set<string>
-    deterministicCompleted: Set<string>
-  }
-  privateExec.driveInvestigation(storage.run(runId), [{ id: 'mock-profile' }])
-
-  assert.equal(privateExec.deterministicInFlight.size, 0, 'profile-backed runs must not enter deterministic mode')
-  assert.equal(privateExec.deterministicCompleted.size, 0)
-  assert.equal(storage.workerList(runId).filter(w => w.title.includes('Deterministic differential probes')).length, 0)
 })
 
 // ============================================================================
@@ -1011,12 +904,6 @@ test('M4 wiring: safe templates receive CVE hypotheses and recon-discovered dyna
   assert.ok(transportSource.includes('(admin|account|billing|settings|invoice|dashboard)'))
   assert.ok(transportSource.includes('^\\/(api|graphql|trpc)'))
   assert.ok(templateIdsForCves(['CVE-2025-29927']).includes('nextjs-middleware-subrequest-bypass'), 'curated CVE→template mapping must resolve')
-})
-
-test('M4 wiring: Stage-1 LLM is enabled by default and receives live endpoints', () => {
-  assert.ok(!executionSource.includes('enableStage1Llm: false'))
-  assert.match(executionSource, /enableStage1Llm: process\.env\.KOVO_STAGE1_LLM !== '0'/)
-  assert.match(executionSource, /liveEndpoints: this\.storage\.listEndpoints\(run\.id\)/)
 })
 
 test('M4 wiring: dependency correlation iterates all parsed packages with curated-advisory annotation', () => {

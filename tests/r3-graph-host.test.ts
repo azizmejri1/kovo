@@ -10,8 +10,7 @@
  * 3. Bounded, non-backtracking Traefik `Host(` / `PathPrefix(` and compose/ingress extraction in
  *    `mapServicesToOrigins` (plus worker-isolated `extractProgramGraphInWorker` parity).
  * 4. Async, non-blocking `ExecReconPlanner.seedCapabilityLedgerInvariants` (offloading to
- *    `extractProgramGraphInWorker` + async `fs.promises` with yields, reusing `staticSnapshot`,
- *    and keeping `ensureWave1InvariantChainSteps` non-blocking when source is mounted).
+ *    `extractProgramGraphInWorker` + async `fs.promises` with yields, reusing `staticSnapshot`).
  */
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -422,31 +421,5 @@ describe('R3-H-12 async seedCapabilityLedgerInvariants off the host event loop',
     })
     assert.equal(snapResult.mode, 'white-box')
     assert.ok(snapResult.seededCount >= 1, 'staticSnapshot reuse must still seed Layer-2 invariants accurately')
-
-    // ensureWave1InvariantChainSteps with a mounted repo never blocks the host event loop synchronously
-    const { runId: runId3 } = await setupApprovedRun(storage, { seeds: [ORIGIN_API], tier: 2 })
-    const run3 = storage.run(runId3)
-    const origMount = (planner as unknown as { host: { projectReposMount: (id: string) => { reposDir?: string; mountedRepos: string[] } } }).host.projectReposMount
-    ;(planner as unknown as { host: { projectReposMount: (id: string) => { reposDir?: string; mountedRepos: string[] } } }).host.projectReposMount = () => ({
-      reposDir: dir,
-      mountedRepos: ['app'],
-    })
-    try {
-      let syncCount = -1
-      const syncMs = measureMs(() => {
-        syncCount = planner.ensureWave1InvariantChainSteps(run3, new Set([ORIGIN_API]))
-      })
-      assert.equal(syncCount, 0, 'mounted-repo ensureWave1InvariantChainSteps must offload asynchronously instead of running sync')
-      assert.ok(syncMs < 25, `ensureWave1InvariantChainSteps blocked for ${syncMs.toFixed(2)}ms (expected < 25ms)`)
-      // Wait for the scheduled background seed promise to settle cleanly before teardown
-      const inFlight = (planner as unknown as { invariantsSeedingInFlight: Map<string, Promise<void>> }).invariantsSeedingInFlight.get(runId3)
-      if (inFlight) await inFlight
-      assert.ok(
-        storage.capabilityLedger(runId3).listCapabilities().length >= 1,
-        'background async seeding scheduled by ensureWave1InvariantChainSteps must populate CapabilityLedger',
-      )
-    } finally {
-      ;(planner as unknown as { host: { projectReposMount: (id: string) => { reposDir?: string; mountedRepos: string[] } } }).host.projectReposMount = origMount
-    }
   })
 })
