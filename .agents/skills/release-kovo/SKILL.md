@@ -5,11 +5,11 @@ description: >-
   (latest semver tag, commits since it, defaulting to the latest already-green
   `Verify Kovo` SHA on `origin/main` so CI queues never stall a cut; lazy
   hotfix branches from tags), a short tagged version prompt (default: `-rc.1`
-  prerelease first, promoted to the final tag after smoke) that waits for explicit user
+  prerelease first, promoted by digest to the final tag after smoke) that waits for explicit user
   confirmation, dispatching `.github/workflows/release.yml`, watching the run
   and surfacing the second-party `release` environment approval URL, verifying
   both GHCR images, and a clean-room KVM/QEMU smoke VM
-  (`scripts/release-smoke-vm.sh`) that scans `https://will.dyad.sh/` with
+  (`scripts/release-smoke-vm.sh`, cached read-only Docker-ready base) that scans `https://will.dyad.sh/` with
   OpenRouter DeepSeek V4.1 Flash before reporting a Release Smoke Scorecard.
 ---
 
@@ -250,8 +250,8 @@ Constants used below:
    bash scripts/release-smoke-vm.sh --version <ver> --dry-run
    ```
 
-2. Run the smoke (as a background command; it takes ~10–20 minutes including
-   first-time image download):
+2. Run the smoke (as a background command; ~6–10 minutes, dominated by the
+   bounded scan; the very first run adds a one-time ~5–10 minute base bake):
 
    ```bash
    bash scripts/release-smoke-vm.sh --version <ver> --target https://will.dyad.sh/ \
@@ -259,16 +259,38 @@ Constants used below:
    ```
 
    The script boots a fresh Ubuntu 24.04 cloud VM (`-enable-kvm -m 6144
-   -smp 4`) from a cached, SHA256-verified base image and a per-run qcow2
-   overlay, installs Docker through a secret-free cloud-init seed, streams the
-   OpenRouter key over SSH stdin, pulls both released images, starts the
-   `kovo` server container with `/var/run/docker.sock` mounted so it spawns
-   `ghcr.io/kovo-sh/kovo-worker:<ver>` siblings, seeds the
+   -smp 4`) as a disposable qcow2 CoW overlay on top of a **cached, read-only
+   Docker-ready KVM base image**
+   (`~/.cache/kovo-release-vm/ubuntu-24.04-docker-ready-<bakeHash>.qcow2`), so
+   the VM reaches a running Docker daemon in **~12s** with no `apt-get` at
+   boot. It streams the OpenRouter key over SSH stdin, pulls both released
+   images, starts the `kovo` server container with `/var/run/docker.sock`
+   mounted so it spawns `ghcr.io/kovo-sh/kovo-worker:<ver>` siblings, seeds the
    `OpenRouter DeepSeek V4.1 Flash` profile (`deepseek/deepseek-v4.1-flash-1017`,
-   `responses`), and runs one bounded live scan.
+   `responses`), runs one bounded live scan, then checks the authenticated SSR
+   run page `GET /runs/<runId>` with the bootstrap session cookie jar.
+
+   **Docker-ready base image (still 100% clean-room):**
+   - `<bakeHash>` is a short SHA256 over the SHA256-verified upstream Ubuntu
+     image + the bake cloud-init spec + a bake schema version, so it re-bakes
+     automatically when either changes. It is baked **once** in a keyless
+     build VM that installs only `docker.io`, `curl`, `jq`, then scrubs
+     `authorized_keys`, SSH host keys, `/var/lib/cloud/instances`, and
+     `/etc/machine-id` before a clean poweroff: zero API keys, zero SSH keys,
+     zero Docker images/containers, zero `/data`.
+   - The image is `chmod 444` (read-only) and SHA256-re-verified on every run;
+     each smoke run writes **only** to its own `overlay.qcow2`, which the
+     `EXIT`/`INT`/`TERM` trap destroys with the rest of the workdir.
+   - `--rebuild-base` forces a re-bake; `--no-docker-cache` skips the cached
+     base and installs Docker from scratch via cloud-init (slow legacy path).
+     `--dry-run` / `--check-prereqs` never bake, boot, or read keys.
 
 3. The VM smoke scorecard must show all of:
-   - `healthHttp == 200` (`GET /health`) and `uiHttp == 200` (`GET /`);
+   - `healthHttp == 200` (`GET /health`), `uiUnauthHttp == 401` (fail-closed
+     unauthenticated `GET /`), and `uiHttp == 200` (bootstrap-session `GET /`);
+   - `runUiHttp == 200` — the authenticated run page `GET /runs/<runId>` for
+     the scan's `runId` renders (the run lives in the CLI scan's own data dir,
+     so the script boots a short-lived run-view server on it after the scan);
    - `modelProfileSeeded == true` (live provider connection check passed);
    - `status == "complete"` (Kovo's terminal completed run state) with zero
      crashes (`errors.*` all zero, server container still `running`);
@@ -284,7 +306,8 @@ Constants used below:
 1. Confirm teardown from the script's final lines:
    `teardown: vm=destroyed workdir=removed` — the QEMU process is gone and the
    ephemeral workdir (overlay disk, seed ISO, ephemeral SSH key) plus the
-   VM-side temporary OpenRouter key file are destroyed. If either says
+   VM-side temporary OpenRouter key file are destroyed. The read-only
+   Docker-ready base image stays cached and untouched (`0444`). If either says
    `STILL RUNNING` / `STILL PRESENT`, kill the QEMU PID and remove the workdir
    before reporting.
 
@@ -297,7 +320,7 @@ Constants used below:
    Release run:    <run url> (approved by second party, conclusion: success)
    GHCR images:    ghcr.io/kovo-sh/kovo:<ver> @ <digest>
                    ghcr.io/kovo-sh/kovo-worker:<ver> @ <digest>
-   VM smoke:       PASS | FAIL — /health 200, UI 200, workers started <n>,
+   VM smoke:       PASS | FAIL — /health 200, UI 200, run view 200, workers started <n>,
                    scan status <status>, probes <n>, findings <n>, cost $<x>, errors 0
    Teardown:       VM destroyed, workdir + key file removed
    ```
@@ -309,12 +332,38 @@ Constants used below:
    RELEASE-PROMOTE: yes (cut final v0.0.5 on same verified SHA with publish_latest=true) | no
    ```
 
-   On an explicit `yes`, re-run Stage 1 step 4 for the final tag, then Stages
-   2–3 with the **same `TARGET_SHA`** (`-f version=<final> -f ref=<TARGET_SHA>
-   -f publish_latest=true`). `candidate-smoke` re-gates the rebuilt images and
-   the second party approves the final tag as usual. Re-running the Stage 4 VM
-   smoke for the final tag is optional (offer it; the `-rc` already covered this
-   SHA). On `no`, silence, or `SMOKE: FAIL`, do not promote.
+   On an explicit `yes`, re-run Stage 1 step 4 for the final tag, then
+   **promote by digest** (no rebuild) — dispatch the final version with
+   `promote_from` pointing at the smoke-tested `-rc`:
+
+   ```bash
+   gh workflow run release.yml --repo kovo-sh/kovo \
+     -f version=<final-ver> -f promote_from=<rc-ver> -f publish_latest=true
+   ```
+
+   `promote_from` re-tags the **exact, already-smoke-tested multi-arch manifest
+   digests** of `ghcr.io/kovo-sh/kovo:<rc-ver>` and
+   `ghcr.io/kovo-sh/kovo-worker:<rc-ver>` as `<final-ver>` (plus
+   `vMAJOR.MINOR` and `latest`) in ~15 seconds, on the **same `TARGET_SHA`**
+   the `-rc` tag points at. Watch it with Stage 2 step 2 and Stage 3 as usual —
+   the second party still approves the final tag in the `release` environment.
+   Then prove the promotion moved bytes, not rebuilt them: the final tag's
+   digests must equal the `-rc` digests recorded in Stage 3 step 4, and both
+   git tags must resolve to `TARGET_SHA`:
+
+   ```bash
+   docker buildx imagetools inspect ghcr.io/kovo-sh/kovo:<final-ver> --format '{{json .Manifest.Digest}}'
+   docker buildx imagetools inspect ghcr.io/kovo-sh/kovo-worker:<final-ver> --format '{{json .Manifest.Digest}}'
+   git fetch --tags origin && git rev-parse '<final-ver>^{commit}' '<rc-ver>^{commit}'
+   ```
+
+   Because the digests are identical, the `-rc` VM smoke already covers the
+   final images; re-running Stage 4 is optional. Only if `release.yml` does not
+   expose the `promote_from` input yet, fall back to a rebuild on the same SHA
+   (`-f version=<final> -f ref=<TARGET_SHA> -f publish_latest=true`, Stages
+   2–3, `candidate-smoke` re-gates) and re-run the Stage 4 VM smoke, since
+   rebuilt digests differ from the smoke-tested `-rc`. On `no`, silence, or
+   `SMOKE: FAIL`, do not promote.
 
 4. If the smoke failed after a successful publish, say so plainly and offer
    options with a tagged prompt (e.g. `RELEASE-FOLLOWUP: a (hotfix + patch

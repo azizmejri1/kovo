@@ -1,26 +1,38 @@
 #!/usr/bin/env bash
 # release-smoke-vm.sh — clean-room KVM/QEMU release smoke test for published Kovo images.
 #
-# Boots an ephemeral Ubuntu 24.04 (noble) cloud VM, installs Docker via a secret-free cloud-init
-# seed, pulls the released `ghcr.io/<owner>/kovo:<version>` + `ghcr.io/<owner>/kovo-worker:<version>`
+# Boots an ephemeral Ubuntu 24.04 (noble) cloud VM from a cached, read-only, secret-free
+# Docker-ready golden base image (docker.io + curl + jq pre-baked once; ~12s to `docker pull`), pulls the released `ghcr.io/<owner>/kovo:<version>` + `ghcr.io/<owner>/kovo-worker:<version>`
 # images, starts the Kovo server container (host docker.sock mounted so it spawns sibling worker
 # containers), checks `GET /health`, a fail-closed unauthenticated `GET /`, and the one-time
 # bootstrap-secret -> session-cookie -> `GET /` flow, seeds the OpenRouter DeepSeek V4.1 Flash
-# model profile, runs one bounded live defensive scan against `--target`, prints a structured
-# scorecard, and destroys the VM on every exit path.
+# model profile, runs one bounded live defensive scan against `--target`, checks the authenticated
+# SSR run page `GET /runs/<runId>`, prints a structured scorecard, and destroys the VM on every
+# exit path.
+#
+# Docker-ready base image (`$CACHE_DIR/ubuntu-24.04-docker-ready-<bakeHash>.qcow2`):
+#   * Keyed by a short SHA256 of (verified upstream base image SHA256 + bake cloud-init spec + bake
+#     schema version), so it re-bakes automatically when either input changes (`--rebuild-base`
+#     forces it; `--no-docker-cache` skips it and installs Docker from scratch on every run).
+#   * Baked once in a temporary build VM that gets NO SSH key, NO API key, NO Docker images, and NO
+#     /data: cloud-init installs only docker.io, curl, jq, then scrubs authorized_keys, SSH host
+#     keys, /var/lib/cloud/instances, and /etc/machine-id before a clean poweroff. The flattened
+#     image is atomically renamed into the cache, chmod 444 (read-only), and SHA256-verified on use.
+#   * Every smoke run writes ONLY to its own disposable CoW overlay.qcow2 in the ephemeral workdir.
 #
 # Security invariants:
 #   * The OpenRouter API key is NEVER printed, logged, placed on argv, or written into cloud-init.
 #     It is streamed over SSH stdin into a 0600 temp file inside the VM, then piped over
 #     `docker exec -i` stdin into the profile seeder and shredded.
 #   * `trap cleanup` kills QEMU (SIGTERM → SIGKILL) and removes the ephemeral workdir (overlay
-#     disk, seed ISO, ephemeral SSH keypair, serial log) on EXIT, INT, and TERM.
+#     disk, seed ISO, ephemeral SSH keypair, serial log) plus any in-progress bake workdir on EXIT,
+#     INT, and TERM. The golden base image is never written by a smoke run (0444 backing file).
 #   * Only structured counters are printed from the VM — never raw HTTP bodies, CLI logs, or keys.
 #
 # Usage:
 #   bash scripts/release-smoke-vm.sh --version v0.0.3 [--target https://will.dyad.sh/]
 #        [--budget-usd 0.50] [--duration-min 5] [--image-owner kovo-sh] [--key-file <path>]
-#        [--dry-run] [--check-prereqs]
+#        [--rebuild-base | --no-docker-cache] [--dry-run] [--check-prereqs]
 #
 # Exit codes: 0 all smoke assertions passed (or --dry-run / --check-prereqs OK),
 #             1 smoke assertion failed / runtime error, 2 invalid arguments,
@@ -41,6 +53,11 @@ readonly VM_MEMORY_MB=6144
 readonly VM_CPUS=4
 readonly VM_DISK_SIZE="24G"
 readonly VM_USER="ubuntu"
+readonly DOCKER_BASE_PREFIX="ubuntu-24.04-docker-ready"
+# Bump when the bake procedure changes in a way the cloud-init spec text does not capture.
+readonly DOCKER_BASE_BAKE_SCHEMA="1"
+readonly BAKE_DISK_SIZE="8G"
+readonly BAKE_TIMEOUT_SEC=1200
 
 VERSION=""
 TARGET="https://will.dyad.sh/"
@@ -51,13 +68,19 @@ IMAGE_OWNER="kovo-sh"
 KEY_FILE=""
 DRY_RUN=0
 CHECK_PREREQS_ONLY=0
+USE_DOCKER_BASE=1
+REBUILD_BASE=0
 
 CACHE_DIR="${KOVO_RELEASE_VM_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kovo-release-vm}"
 KOVO_HOST_DATA_DIR="${KOVO_DATA_DIR:-$HOME/guardian-data}"
 LEGACY_KEY_FILE="$HOME/.config/guardian-fixtures/openrouter.key"
 
 WORKDIR=""
+BAKE_DIR=""
 QEMU_PID=""
+BOOT_BASE_IMG=""
+DOCKER_BASE_IMG=""
+VM_BOOT_STARTED=0
 SSH_PORT=""
 CLEANED_UP=0
 
@@ -81,6 +104,9 @@ Options:
   --key-file <path>      Owner-only (0600) OpenRouter key file. Default: auto-discover the enabled
                          OpenRouter profile credential in $KOVO_DATA_DIR (~/guardian-data)/credentials/,
                          else ~/.config/guardian-fixtures/openrouter.key. The value is never printed.
+  --rebuild-base         Discard and re-bake the cached read-only Docker-ready base image.
+  --no-docker-cache      Skip the Docker-ready base; boot the raw Ubuntu image and apt-install
+                         docker.io/curl/jq via cloud-init on this run (slow legacy path).
   --dry-run              Validate args + prerequisites and print the redacted plan; no VM, no keys.
   --check-prereqs        Check /dev/kvm, QEMU, SSH, and a seed-ISO builder; print install hints.
   -h, --help             Show this help.
@@ -108,6 +134,8 @@ parse_args() {
       --budget-requests) need_value "$1" "${2-}"; BUDGET_REQUESTS="$2"; shift 2 ;;
       --image-owner) need_value "$1" "${2-}"; IMAGE_OWNER="$2"; shift 2 ;;
       --key-file) need_value "$1" "${2-}"; KEY_FILE="$2"; shift 2 ;;
+      --rebuild-base) REBUILD_BASE=1; shift ;;
+      --no-docker-cache) USE_DOCKER_BASE=0; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       --check-prereqs) CHECK_PREREQS_ONLY=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -134,6 +162,9 @@ validate_args() {
     || usage_error "--budget-requests must be an integer between 1 and 10000."
   [[ "$IMAGE_OWNER" =~ ^[a-z0-9]([a-z0-9-]{0,38})$ ]] \
     || usage_error "Invalid --image-owner '$IMAGE_OWNER' (lowercase GHCR namespace expected)."
+  if [[ "$REBUILD_BASE" -eq 1 && "$USE_DOCKER_BASE" -eq 0 ]]; then
+    usage_error "--rebuild-base and --no-docker-cache are mutually exclusive."
+  fi
   if [[ -n "$KEY_FILE" && "$KEY_FILE" == *$'\n'* ]]; then
     usage_error "Invalid --key-file path."
   fi
@@ -270,11 +301,29 @@ discover_key_file() {
 # ---------------------------------------------------------------------------------------------
 
 print_plan() {
-  local key_desc
+  local key_desc base_desc boot_desc seed_desc
   if [[ -n "$KEY_FILE" ]]; then
     key_desc="$KEY_FILE (value redacted; never read in dry-run)"
   else
     key_desc="auto-discover at run time: enabled OpenRouter profile credential in $KOVO_HOST_DATA_DIR/credentials/, else $LEGACY_KEY_FILE (value redacted)"
+  fi
+  if [[ "$USE_DOCKER_BASE" -eq 1 ]]; then
+    # Read-only peek at the cache sidecar (no download, no mkdir) to show the resolved bake hash.
+    local hash=""
+    hash="$(docker_base_bake_hash "$(base_image_sha256)" 2>/dev/null || true)"
+    if [[ -n "$hash" ]]; then
+      base_desc="$(docker_base_path "$hash")"
+      if [[ -f "$base_desc" ]]; then base_desc+=" (cached; SHA256 + 0444 re-verified at run time)"; else base_desc+=" (one-time bake on next run)"; fi
+    else
+      base_desc="$CACHE_DIR/$DOCKER_BASE_PREFIX-<bakeHash>.qcow2 (bakeHash resolved after the upstream image is verified)"
+    fi
+    [[ "$REBUILD_BASE" -eq 1 ]] && base_desc+=" [--rebuild-base: re-bake]"
+    boot_desc="read-only Docker-ready golden base"
+    seed_desc="tiny secret-free cloud-init seed ISO: ephemeral SSH public key ONLY (no apt-get; Docker already enabled)"
+  else
+    base_desc="disabled (--no-docker-cache): Docker installed from scratch via cloud-init on this run"
+    boot_desc="cached raw Ubuntu base"
+    seed_desc="secret-free cloud-init seed ISO (docker.io, curl, jq; ZERO API keys)"
   fi
   cat <<EOF
 Release smoke plan (redacted):
@@ -286,20 +335,26 @@ Release smoke plan (redacted):
   model:            $MODEL_NAME ($MODEL_ID, $MODEL_PROTOCOL @ $MODEL_ENDPOINT)
   openrouter key:   $key_desc
   base image cache: $CACHE_DIR/$UBUNTU_IMAGE_NAME
+  docker-ready base: $base_desc
 Steps:
   1. Download + SHA256-verify $UBUNTU_IMAGE_NAME once ($UBUNTU_IMAGE_BASE_URL) into the cache.
-  2. mktemp workdir; qemu-img create -f qcow2 -F qcow2 -b <cached base> overlay.qcow2 $VM_DISK_SIZE.
-  3. Generate ephemeral Ed25519 SSH keypair + secret-free cloud-init seed ISO (docker.io, curl, jq; ZERO API keys).
-  4. Boot qemu-system-x86_64 -enable-kvm -m $VM_MEMORY_MB -smp $VM_CPUS with hostfwd 127.0.0.1:<free port> -> :22.
-  5. trap cleanup EXIT/INT/TERM: SIGTERM -> SIGKILL QEMU, rm -rf workdir (overlay, seed ISO, SSH key).
-  6. Wait for SSH, cloud-init completion, and Docker readiness inside the VM.
-  7. Stream the OpenRouter key over SSH stdin into a 0600 temp file in the VM (never argv, never logged).
-  8. docker pull $KOVO_IMAGE and $WORKER_IMAGE; run kovo with /var/run/docker.sock mounted, KOVO_WORKER_IMAGE=$WORKER_IMAGE.
-  9. Assert GET /health == 200 and GET / == 200.
- 10. Seed '$MODEL_NAME' via docker exec -i stdin (live connection check), shred the VM key file.
- 11. kovo scan --origin $TARGET --budget-usd $BUDGET_USD --budget-requests $BUDGET_REQUESTS --timeout-sec $((DURATION_MIN * 60)) --fail-on critical.
- 12. Emit structured JSON summary (status, probes, findings, costUsd, workerCount, errors); require status=complete,
-     >=1 worker container started, zero crashes. Destroy the VM.
+  2. Docker-ready base (unless --no-docker-cache): verify the cached 0444 golden image's SHA256, else bake it once
+     in a keyless build VM (docker.io, curl, jq only; scrub authorized_keys, SSH host keys, /var/lib/cloud/instances,
+     /etc/machine-id; clean poweroff; flatten; chmod 444; atomic mv). ZERO API keys, Docker images, /data, SSH keys.
+  3. mktemp workdir; qemu-img create -f qcow2 -F qcow2 -b <$boot_desc> overlay.qcow2 $VM_DISK_SIZE (disposable CoW).
+  4. Generate ephemeral Ed25519 SSH keypair + $seed_desc.
+  5. Boot qemu-system-x86_64 -enable-kvm -m $VM_MEMORY_MB -smp $VM_CPUS with hostfwd 127.0.0.1:<free port> -> :22.
+  6. trap cleanup EXIT/INT/TERM: SIGTERM -> SIGKILL QEMU, rm -rf workdir (overlay, seed ISO, SSH key) + any bake workdir.
+  7. Wait for SSH, cloud-init completion, and Docker readiness inside the VM.
+  8. Stream the OpenRouter key over SSH stdin into a 0600 temp file in the VM (never argv, never logged).
+  9. docker pull $KOVO_IMAGE and $WORKER_IMAGE; run kovo with /var/run/docker.sock mounted, KOVO_WORKER_IMAGE=$WORKER_IMAGE.
+ 10. Assert GET /health == 200, unauthenticated GET / == 401, and bootstrap-session GET / == 200.
+ 11. Seed '$MODEL_NAME' via docker exec -i stdin (live connection check), shred the VM key file.
+ 12. kovo scan --origin $TARGET --budget-usd $BUDGET_USD --budget-requests $BUDGET_REQUESTS --timeout-sec $((DURATION_MIN * 60)) --fail-on critical.
+ 13. Authenticated run-view check: boot a short-lived run-view server on the scan's data dir, bootstrap into the cookie
+     jar, and require GET /runs/<runId> == 200 (runUiHttp).
+ 14. Emit structured JSON summary (status, probes, findings, costUsd, workerCount, runUiHttp, errors); require
+     status=complete, >=1 worker container started, runUiHttp=200, zero crashes. Destroy the VM.
 EOF
 }
 
@@ -332,6 +387,11 @@ cleanup() {
   fi
   if [[ -n "$WORKDIR" && -d "$WORKDIR" ]]; then
     rm -rf -- "$WORKDIR"
+  fi
+  if [[ -n "$BAKE_DIR" && -d "$BAKE_DIR" ]]; then
+    # Interrupted bake: drop the partial build disk/.part image; the golden image is never half-written.
+    rm -rf -- "$BAKE_DIR"
+    log "teardown: bake workdir $([[ -e "$BAKE_DIR" ]] && echo 'STILL PRESENT' || echo removed) (partial Docker-ready base discarded)"
   fi
   if [[ -n "$WORKDIR" ]]; then
     local vm_state="destroyed" dir_state="removed"
@@ -381,6 +441,189 @@ ensure_base_image() {
   log "base image: downloaded + verified"
 }
 
+# ---------------------------------------------------------------------------------------------
+# Docker-ready golden base image (baked once, read-only, secret-free)
+# ---------------------------------------------------------------------------------------------
+
+# SHA256 of the verified upstream base image, from the sidecar written by ensure_base_image.
+base_image_sha256() {
+  local sidecar="$CACHE_DIR/$UBUNTU_IMAGE_NAME.sha256"
+  [[ -f "$sidecar" ]] || return 0
+  awk 'NR == 1 { print $1 }' "$sidecar"
+}
+
+# Bake cloud-init spec. Deterministic (hashed into the cache key) and secret-free by construction:
+# no users/SSH keys, no API keys, no Docker images, no /data. The build VM is never reachable over
+# SSH; it installs docker.io/curl/jq, scrubs per-instance state, reports a result marker on the
+# serial console, and powers itself off.
+bake_user_data() {
+  cat <<'EOF'
+#cloud-config
+hostname: kovo-release-bake
+ssh_pwauth: false
+disable_root: true
+package_update: true
+packages:
+  - docker.io
+  - curl
+  - jq
+write_files:
+  - path: /usr/local/sbin/kovo-bake-finalize
+    owner: root:root
+    permissions: '0700'
+    content: |
+      #!/bin/bash
+      # Verify the Docker toolchain, then scrub everything instance-specific before poweroff.
+      set -u
+      result=ok
+      for tool in docker curl jq; do command -v "$tool" >/dev/null 2>&1 || result=failed; done
+      systemctl enable docker.service >/dev/null 2>&1 || result=failed
+      systemctl start docker.service >/dev/null 2>&1 || result=failed
+      docker info >/dev/null 2>&1 || result=failed
+      # Clean room: the golden image must not carry any container, image, or volume.
+      [ -z "$(docker ps -aq 2>/dev/null)" ] || result=failed
+      [ -z "$(docker images -aq 2>/dev/null)" ] || result=failed
+      [ -z "$(docker volume ls -q 2>/dev/null)" ] || result=failed
+      # Keep smoke boots quiet and deterministic: no background apt runs competing with image pulls.
+      systemctl disable apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service >/dev/null 2>&1 || true
+      systemctl stop docker.service docker.socket containerd.service >/dev/null 2>&1 || true
+      apt-get clean
+      rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* /data
+      rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys /etc/ssh/ssh_host_*
+      cloud-init clean --logs --seed --machine-id >/dev/null 2>&1 || cloud-init clean --logs --seed >/dev/null 2>&1 || true
+      rm -rf /var/lib/cloud/instances /var/lib/cloud/instance /var/lib/cloud/data
+      truncate -s 0 /etc/machine-id
+      rm -f /var/lib/dbus/machine-id
+      for f in /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys /etc/ssh/ssh_host_*; do [ -e "$f" ] && result=failed; done
+      [ -d /var/lib/cloud/instances ] && result=failed
+      [ -s /etc/machine-id ] && result=failed
+      journalctl --rotate >/dev/null 2>&1 || true
+      journalctl --vacuum-time=1s >/dev/null 2>&1 || true
+      rm -f /usr/local/sbin/kovo-bake-finalize
+      fstrim -a >/dev/null 2>&1 || true
+      sync
+      printf 'kovo-bake-result: %s\n' "$result" > /dev/ttyS0
+      # Clean poweroff while still inside runcmd, so cloud-init never re-records instance state
+      # after the scrub above (systemd stops cloud-final before it can write boot-finished).
+      systemctl poweroff
+      sleep 600
+runcmd:
+  - [/usr/local/sbin/kovo-bake-finalize]
+EOF
+}
+
+# Short cache key over (upstream base SHA256 + bake spec + bake schema version).
+docker_base_bake_hash() {
+  local base_sha="${1-}"
+  [[ "$base_sha" =~ ^[0-9a-f]{64}$ ]] || return 1
+  {
+    printf 'kovo-docker-ready-bake schema=%s\nbase-sha256=%s\n' "$DOCKER_BASE_BAKE_SCHEMA" "$base_sha"
+    bake_user_data
+  } | sha256sum | cut -c1-16
+}
+
+docker_base_path() {
+  printf '%s/%s-%s.qcow2\n' "$CACHE_DIR" "$DOCKER_BASE_PREFIX" "$1"
+}
+
+# A cached golden image is usable only if it is a regular, read-only (0444) file whose SHA256
+# matches the sidecar recorded at bake time.
+docker_base_valid() {
+  local image="$1"
+  [[ -f "$image" && ! -L "$image" && -f "$image.sha256" ]] || return 1
+  [[ "$(stat -c '%a' -- "$image")" == "444" ]] || return 1
+  (cd "$CACHE_DIR" && sha256sum --quiet --check -- "$(basename -- "$image").sha256" >/dev/null 2>&1)
+}
+
+make_seed_iso() {
+  local seed_dir="$1" iso="$2"
+  case "$ISO_BUILDER" in
+    cloud-localds) cloud-localds "$iso" "$seed_dir/user-data" "$seed_dir/meta-data" ;;
+    xorriso) xorriso -as mkisofs -quiet -output "$iso" -volid cidata -joliet -rock "$seed_dir/user-data" "$seed_dir/meta-data" ;;
+    genisoimage|mkisofs) "$ISO_BUILDER" -quiet -output "$iso" -volid cidata -joliet -rock "$seed_dir/user-data" "$seed_dir/meta-data" ;;
+    *) die "No seed ISO builder available." ;;
+  esac
+}
+
+ensure_docker_base_image() {
+  local base_sha hash lock_fd
+  base_sha="$(base_image_sha256)"
+  hash="$(docker_base_bake_hash "$base_sha")" || die "Cannot derive the Docker-ready bake hash (base image sidecar missing)."
+  DOCKER_BASE_IMG="$(docker_base_path "$hash")"
+  # Serialize concurrent smoke runs so only one bakes and nobody boots a half-published image.
+  exec {lock_fd}>"$CACHE_DIR/.docker-base.lock"
+  if command -v flock >/dev/null 2>&1 && ! flock -n "$lock_fd"; then
+    log "docker-ready base: another run holds the bake lock; waiting"
+    flock "$lock_fd"
+  fi
+  if [[ "$REBUILD_BASE" -eq 1 ]]; then
+    log "docker-ready base: --rebuild-base set, discarding $(basename -- "$DOCKER_BASE_IMG")"
+    rm -f -- "$DOCKER_BASE_IMG" "$DOCKER_BASE_IMG.sha256"
+  fi
+  if docker_base_valid "$DOCKER_BASE_IMG"; then
+    log "docker-ready base: cached + verified, read-only 0444 ($DOCKER_BASE_IMG)"
+  else
+    if [[ -e "$DOCKER_BASE_IMG" || -e "$DOCKER_BASE_IMG.sha256" ]]; then
+      log "docker-ready base: cached copy failed verification (mode/SHA256), re-baking"
+      rm -f -- "$DOCKER_BASE_IMG" "$DOCKER_BASE_IMG.sha256"
+    fi
+    bake_docker_base_image
+  fi
+  exec {lock_fd}>&-
+}
+
+bake_docker_base_image() {
+  local final="$DOCKER_BASE_IMG" name part started=$SECONDS
+  name="$(basename -- "$final")"
+  # Build dir lives inside the cache dir so the final rename is an atomic same-filesystem mv.
+  BAKE_DIR="$(mktemp -d "$CACHE_DIR/.bake.XXXXXXXX")"
+  chmod 700 -- "$BAKE_DIR"
+  log "docker-ready base: one-time bake of $name (docker.io, curl, jq only; no SSH/API keys, no images)"
+  mkdir -p -- "$BAKE_DIR/seed"
+  bake_user_data > "$BAKE_DIR/seed/user-data"
+  printf 'instance-id: kovo-release-bake-%s\nlocal-hostname: kovo-release-bake\n' "$(date +%s)" > "$BAKE_DIR/seed/meta-data"
+  make_seed_iso "$BAKE_DIR/seed" "$BAKE_DIR/seed.iso"
+  qemu-img create -q -f qcow2 -F qcow2 -b "$CACHE_DIR/$UBUNTU_IMAGE_NAME" "$BAKE_DIR/bake.qcow2" "$BAKE_DISK_SIZE"
+  qemu-system-x86_64 \
+    -name kovo-release-bake \
+    -enable-kvm -cpu host -m "$VM_MEMORY_MB" -smp "$VM_CPUS" -no-reboot \
+    -display none -monitor none -serial "file:$BAKE_DIR/serial.log" \
+    -drive "file=$BAKE_DIR/bake.qcow2,if=virtio,format=qcow2,discard=unmap" \
+    -drive "file=$BAKE_DIR/seed.iso,if=virtio,format=raw,readonly=on" \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+    </dev/null >/dev/null 2>&1 &
+  QEMU_PID=$!
+  local deadline=$(( SECONDS + BAKE_TIMEOUT_SEC )) qemu_rc=0
+  while kill -0 "$QEMU_PID" 2>/dev/null; do
+    (( SECONDS < deadline )) || die "Docker-ready base bake timed out after ${BAKE_TIMEOUT_SEC}s."
+    sleep 3
+  done
+  wait "$QEMU_PID" || qemu_rc=$?
+  QEMU_PID=""
+  [[ "$qemu_rc" -eq 0 ]] || die "Docker-ready base bake VM exited with status $qemu_rc."
+  # Only the result marker is read from the serial log; nothing else from it is printed.
+  grep -qa 'kovo-bake-result: ok' "$BAKE_DIR/serial.log" \
+    || die "Docker-ready base bake did not report success (docker.io/curl/jq install or clean-room scrub failed); nothing cached."
+  part="$BAKE_DIR/$name.part"
+  # Flatten into a standalone qcow2 (no backing chain); zero/trimmed clusters are skipped (sparse).
+  qemu-img convert -q -O qcow2 "$BAKE_DIR/bake.qcow2" "$part"
+  chmod 444 -- "$part"
+  printf '%s  %s\n' "$(sha256sum -- "$part" | awk '{ print $1 }')" "$name" > "$BAKE_DIR/$name.sha256"
+  chmod 444 -- "$BAKE_DIR/$name.sha256"
+  mv -f -- "$part" "$final"
+  mv -f -- "$BAKE_DIR/$name.sha256" "$final.sha256"
+  rm -rf -- "$BAKE_DIR"
+  BAKE_DIR=""
+  # Drop golden images from older bake hashes (base image or recipe changed).
+  local stale
+  for stale in "$CACHE_DIR/$DOCKER_BASE_PREFIX"-*.qcow2; do
+    [[ -e "$stale" && "$stale" != "$final" ]] || continue
+    rm -f -- "$stale" "$stale.sha256"
+    log "docker-ready base: pruned stale $(basename -- "$stale")"
+  done
+  log "docker-ready base: baked in $(( SECONDS - started ))s, read-only 0444 ($final)"
+}
+
 pick_free_port() {
   local port i
   for i in $(seq 1 50); do
@@ -397,8 +640,10 @@ build_seed_iso() {
   local seed_dir="$WORKDIR/seed" pubkey
   mkdir -p -- "$seed_dir"
   pubkey="$(cat -- "$WORKDIR/id_ed25519.pub")"
-  # Secret-free cloud-init: only the ephemeral SSH public key + package installs. ZERO API keys.
-  cat > "$seed_dir/user-data" <<EOF
+  # Secret-free cloud-init: only the ephemeral SSH public key (+ package installs on the legacy
+  # --no-docker-cache path). ZERO API keys.
+  {
+    cat <<EOF
 #cloud-config
 hostname: kovo-release-smoke
 users:
@@ -411,6 +656,12 @@ users:
       - $pubkey
 ssh_pwauth: false
 disable_root: true
+EOF
+    if [[ "$USE_DOCKER_BASE" -eq 1 ]]; then
+      # docker.io/curl/jq are pre-baked into the read-only Docker-ready base: no apt-get at boot.
+      printf 'package_update: false\npackage_upgrade: false\n'
+    else
+      cat <<'EOF'
 package_update: true
 packages:
   - docker.io
@@ -419,14 +670,10 @@ packages:
 runcmd:
   - [systemctl, enable, --now, docker]
 EOF
+    fi
+  } > "$seed_dir/user-data"
   printf 'instance-id: kovo-release-smoke-%s\nlocal-hostname: kovo-release-smoke\n' "$(date +%s)" > "$seed_dir/meta-data"
-  local iso="$WORKDIR/seed.iso"
-  case "$ISO_BUILDER" in
-    cloud-localds) cloud-localds "$iso" "$seed_dir/user-data" "$seed_dir/meta-data" ;;
-    xorriso) xorriso -as mkisofs -quiet -output "$iso" -volid cidata -joliet -rock "$seed_dir/user-data" "$seed_dir/meta-data" ;;
-    genisoimage|mkisofs) "$ISO_BUILDER" -quiet -output "$iso" -volid cidata -joliet -rock "$seed_dir/user-data" "$seed_dir/meta-data" ;;
-    *) die "No seed ISO builder available." ;;
-  esac
+  make_seed_iso "$seed_dir" "$WORKDIR/seed.iso"
 }
 
 SSH_OPTS=()
@@ -441,7 +688,8 @@ boot_vm() {
   log "workdir: $WORKDIR"
   ssh-keygen -q -t ed25519 -N '' -C "kovo-release-smoke-ephemeral" -f "$WORKDIR/id_ed25519" >/dev/null
   build_seed_iso
-  qemu-img create -q -f qcow2 -F qcow2 -b "$CACHE_DIR/$UBUNTU_IMAGE_NAME" "$WORKDIR/overlay.qcow2" "$VM_DISK_SIZE"
+  # Disposable CoW overlay: the (read-only) backing image is never written by a smoke run.
+  qemu-img create -q -f qcow2 -F qcow2 -b "$BOOT_BASE_IMG" "$WORKDIR/overlay.qcow2" "$VM_DISK_SIZE"
   SSH_PORT="$(pick_free_port)"
   [[ "$SSH_PORT" =~ ^[0-9]+$ ]] || die "Could not allocate a localhost SSH port."
   SSH_OPTS=(
@@ -450,6 +698,7 @@ boot_vm() {
     -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$WORKDIR/known_hosts"
     -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=8
   )
+  VM_BOOT_STARTED=$SECONDS
   log "booting VM: -enable-kvm -m $VM_MEMORY_MB -smp $VM_CPUS, ssh on 127.0.0.1:$SSH_PORT"
   qemu-system-x86_64 \
     -name kovo-release-smoke \
@@ -471,7 +720,11 @@ wait_for_vm() {
     (( SECONDS < deadline )) || die "Timed out waiting for VM SSH."
     sleep 5
   done
-  log "waiting for cloud-init (Docker install)"
+  if [[ "$USE_DOCKER_BASE" -eq 1 ]]; then
+    log "waiting for cloud-init (ephemeral SSH key only; Docker pre-baked)"
+  else
+    log "waiting for cloud-init (Docker install)"
+  fi
   local ci_rc=0
   vm_ssh 'sudo cloud-init status --wait >/dev/null 2>&1' || ci_rc=$?
   # cloud-init exits 2 for "done with recoverable warnings"; anything else is fatal.
@@ -481,7 +734,7 @@ wait_for_vm() {
     (( SECONDS < deadline )) || die "Docker did not become ready inside the VM."
     sleep 3
   done
-  log "VM ready: $(vm_ssh 'sudo docker version --format "docker server {{.Server.Version}}"' 2>/dev/null || echo 'docker ready')"
+  log "VM ready in $(( SECONDS - VM_BOOT_STARTED ))s: $(vm_ssh 'sudo docker version --format "docker server {{.Server.Version}}"' 2>/dev/null || echo 'docker ready')"
 }
 
 transfer_key() {
@@ -594,12 +847,47 @@ SMOKE_DIR=/tmp/kovo-smoke
 KEY_PATH="$SMOKE_DIR/openrouter.key"
 COOKIE_JAR="$SMOKE_DIR/cookies.txt"
 CONTAINER=kovo-release-smoke
+VIEW_CONTAINER=kovo-release-smoke-run-view
+VIEW_PORT=8001
 DATA_DIR=/data/release-smoke/data
 OUT_DIR=/data/release-smoke
 say() { printf '[vm] %s\n' "$*" >&2; }
 health_code=0; ui_unauth_code=0; ui_code=0; seed_ok=false; profile_model=null; cli_exit=-1
 scan='{}'; worker_starts=0; worker_bad_exits=0; server_restarts=0; server_state=unknown; fatal_markers=0
-server_boot_error=""
+server_boot_error=""; run_id=""; run_ui_code=0
+to_code() { if [[ "${1-}" =~ ^[0-9]+$ ]]; then printf '%s\n' "$((10#$1))"; else printf '0\n'; fi; }
+wait_for_health() {
+  local port="$1" code=0
+  for _ in $(seq 1 60); do
+    code="$(to_code "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${port}/health" || true)")"
+    [[ "$code" -eq 200 ]] && break
+    sleep 2
+  done
+  printf '%s\n' "$code"
+}
+# `GET /` is protected by a per-start one-time bootstrap secret (serve.ts writes it owner-only to
+# $KOVO_DATA_DIR/bootstrap). Unauthenticated requests must fail closed with 401; then the real
+# operator handshake runs: GET /?bootstrap=<secret> -> 303 + Set-Cookie (into $COOKIE_JAR) ->
+# GET / -> 200. The secret is never echoed, logged, placed on argv (URL goes via `curl -K -`
+# stdin), or emitted. Prints "<unauthenticated code> <bootstrap-session code>".
+ui_session_check() {
+  local container="$1" port="$2" secret_path="$3" unauth code=0 secret=""
+  unauth="$(to_code "$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:${port}/" || true)")"
+  if [[ "$unauth" -eq 200 ]]; then
+    code=200
+  elif [[ "$unauth" -eq 401 ]]; then
+    secret="$(docker exec "$container" cat "$secret_path" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$secret" =~ ^[a-f0-9]{64}$ ]]; then
+      code="$(to_code "$(printf 'url = "http://127.0.0.1:%s/?bootstrap=%s"\n' "$port" "$secret" \
+        | curl -K - -s -L --max-redirs 3 -c "$COOKIE_JAR" -b "$COOKIE_JAR" -o /dev/null -w '%{http_code}' --max-time 10 \
+        || true)")"
+    else
+      say "bootstrap secret missing or malformed in $container (value redacted)"
+    fi
+    secret=""
+  fi
+  printf '%s %s\n' "$unauth" "$code"
+}
 emit() {
   jq -cn \
     --arg kovoImage "$KOVO_IMAGE" --arg workerImage "$WORKER_IMAGE" --arg target "$TARGET" \
@@ -609,9 +897,11 @@ emit() {
     --argjson workerStarts "$worker_starts" --argjson workerBadExits "$worker_bad_exits" \
     --argjson serverRestarts "$server_restarts" --arg serverState "$server_state" \
     --argjson fatalMarkers "$fatal_markers" --arg serverBootError "$server_boot_error" \
+    --arg runId "$run_id" --argjson runUi "$run_ui_code" \
     '{kovoImage: $kovoImage, workerImage: $workerImage, target: $target,
       healthHttp: $health, uiUnauthHttp: $uiUnauth, uiHttp: $ui, modelProfileSeeded: $seedOk, model: $profileModel,
-      cliExit: $cliExit, status: ($scan.status // null), phase: ($scan.phase // null),
+      cliExit: $cliExit, runId: (if $runId == "" then null else $runId end), runUiHttp: $runUi,
+      status: ($scan.status // null), phase: ($scan.phase // null),
       probes: ($scan.probes // 0), findings: ($scan.findings // 0), confirmed: ($scan.confirmed // 0),
       costUsd: ($scan.costUsd // 0), workerCount: ($scan.workerCount // 0),
       workerContainersStarted: $workerStarts,
@@ -651,48 +941,23 @@ else
   scratch_args=(-v /var/lib/kovo-scratch:/scratch -e KOVO_HOST_SCRATCH_DIR=/var/lib/kovo-scratch)
 fi
 docker volume create kovo_data >/dev/null
+# Shared by the long-lived server and the post-scan run-view server (one config path).
+server_args=(--restart no
+  -v /var/run/docker.sock:/var/run/docker.sock --group-add "$sock_gid"
+  -v kovo_data:/data "${scratch_args[@]}"
+  -e PORT=8000 -e KOVO_PORT=8000 -e KOVO_LISTEN_HOST=0.0.0.0
+  -e KOVO_WORKER_AUTO_PULL=1 -e KOVO_CONTAINER_SCRATCH_DIR=/scratch
+  -e KOVO_WORKER_IMAGE="$WORKER_IMAGE")
 
 step=start-server
 say "starting $CONTAINER (docker.sock mounted, KOVO_WORKER_IMAGE pinned)"
-docker run -d --name "$CONTAINER" --restart no \
-  -p 127.0.0.1:8000:8000 \
-  -v /var/run/docker.sock:/var/run/docker.sock --group-add "$sock_gid" \
-  -v kovo_data:/data "${scratch_args[@]}" \
-  -e PORT=8000 -e KOVO_PORT=8000 -e KOVO_LISTEN_HOST=0.0.0.0 -e KOVO_DATA_DIR=/data \
-  -e KOVO_WORKER_AUTO_PULL=1 -e KOVO_CONTAINER_SCRATCH_DIR=/scratch \
-  -e KOVO_WORKER_IMAGE="$WORKER_IMAGE" \
-  "$KOVO_IMAGE" >/dev/null
+docker run -d --name "$CONTAINER" -p 127.0.0.1:8000:8000 "${server_args[@]}" \
+  -e KOVO_DATA_DIR=/data "$KOVO_IMAGE" >/dev/null
 
-for _ in $(seq 1 60); do
-  health_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8000/health || true)"
-  [[ "$health_code" == "200" ]] && break
-  sleep 2
-done
+health_code="$(wait_for_health 8000)"
 step=http-checks
-if [[ "$health_code" =~ ^[0-9]+$ ]]; then health_code=$((10#$health_code)); else health_code=0; fi
-# `GET /` is protected by a per-start one-time bootstrap secret (serve.ts writes it owner-only to
-# $KOVO_DATA_DIR/bootstrap). Unauthenticated requests must fail closed with 401; then the real
-# operator handshake runs: GET /?bootstrap=<secret> -> 303 + Set-Cookie -> GET / -> 200.
-# The secret is never echoed, logged, placed on argv (URL goes via `curl -K -` stdin), or emitted.
-ui_unauth_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:8000/ || true)"
-if [[ "$ui_unauth_code" =~ ^[0-9]+$ ]]; then ui_unauth_code=$((10#$ui_unauth_code)); else ui_unauth_code=0; fi
-if [[ "$ui_unauth_code" -eq 200 ]]; then
-  ui_code=200
-elif [[ "$ui_unauth_code" -eq 401 ]]; then
-  : > "$COOKIE_JAR"
-  bootstrap_secret="$(docker exec "$CONTAINER" cat /data/bootstrap 2>/dev/null | tr -d '[:space:]' || true)"
-  if [[ "$bootstrap_secret" =~ ^[a-f0-9]{64}$ ]]; then
-    ui_code="$(printf 'url = "http://127.0.0.1:8000/?bootstrap=%s"\n' "$bootstrap_secret" \
-      | curl -K - -s -L --max-redirs 3 -c "$COOKIE_JAR" -b "$COOKIE_JAR" -o /dev/null -w '%{http_code}' --max-time 10 \
-      || true)"
-  else
-    say "bootstrap secret missing or malformed in container (value redacted)"
-  fi
-  unset bootstrap_secret
-  if [[ "$ui_code" =~ ^[0-9]+$ ]]; then ui_code=$((10#$ui_code)); else ui_code=0; fi
-else
-  ui_code=0
-fi
+: > "$COOKIE_JAR"
+read -r ui_unauth_code ui_code < <(ui_session_check "$CONTAINER" 8000 /data/bootstrap)
 say "GET /health -> $health_code, unauthenticated GET / -> $ui_unauth_code, bootstrap-session GET / -> $ui_code"
 
 step=seed-model-profile
@@ -731,6 +996,33 @@ if [[ "$seed_ok" == "true" && "$health_code" == "200" ]]; then
   fi
 fi
 end_ts="$(date +%s)"
+
+step=run-ui-check
+# `kovo scan` keeps its run in its own data dir ($DATA_DIR = <output-dir>/data), held under an
+# exclusive process lock while the scan runs, so the long-lived server on /data cannot render it.
+# Once the CLI has exited, boot a short-lived run-view server (same image + args) on $DATA_DIR,
+# repeat the bootstrap handshake into the existing cookie jar, and require the authenticated SSR
+# run page GET /runs/<runId> to answer 200.
+if [[ -n "$run_id" ]]; then
+  if [[ "$run_id" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+    docker run -d --name "$VIEW_CONTAINER" -p "127.0.0.1:${VIEW_PORT}:8000" "${server_args[@]}" \
+      -e KOVO_DATA_DIR="$DATA_DIR" "$KOVO_IMAGE" >/dev/null || true
+    if [[ "$(wait_for_health "$VIEW_PORT")" -eq 200 ]]; then
+      read -r view_unauth_code view_ui_code < <(ui_session_check "$VIEW_CONTAINER" "$VIEW_PORT" "$DATA_DIR/bootstrap")
+      if [[ "$view_ui_code" -eq 200 ]]; then
+        run_ui_code="$(to_code "$(curl -s -o /dev/null -w '%{http_code}' -b "$COOKIE_JAR" --max-time 30 \
+          "http://127.0.0.1:${VIEW_PORT}/runs/${run_id}" || true)")"
+      fi
+      say "run-view server: unauthenticated GET / -> $view_unauth_code, bootstrap-session GET / -> $view_ui_code"
+    else
+      say "run-view server did not become healthy: $(docker logs --tail 25 "$VIEW_CONTAINER" 2>&1 | sanitize_boot_log || true)"
+    fi
+  else
+    say "summary.json runId has an unexpected format; skipping the run-view check"
+  fi
+  say "authenticated GET /runs/<runId> -> $run_ui_code"
+fi
+
 step=collect-telemetry
 
 worker_starts="$(docker events --since "$start_ts" --until "$end_ts" --filter type=container \
@@ -749,7 +1041,7 @@ if [[ "$server_state" != "running" ]]; then
   server_boot_error="exit ${server_exit}: ${server_boot_error:-no error line in last 25 log lines}"
   say "server container is '$server_state': $server_boot_error"
 fi
-fatal_markers="$( { docker logs "$CONTAINER" 2>&1; cat "$SMOKE_DIR/cli.log" 2>/dev/null; } \
+fatal_markers="$( { docker logs "$CONTAINER" 2>&1; docker logs "$VIEW_CONTAINER" 2>&1; cat "$SMOKE_DIR/cli.log" 2>/dev/null; } \
   | grep -cE 'Uncaught|unhandledRejection|FATAL ERROR|Segmentation fault|JavaScript heap out of memory' || true)"
 
 summary="$(emit)"
@@ -758,6 +1050,7 @@ printf 'KOVO_SMOKE_SUMMARY=%s\n' "$summary"
 jq -e '
   .healthHttp == 200 and (.uiUnauthHttp == 401 or .uiUnauthHttp == 200) and .uiHttp == 200 and .modelProfileSeeded == true and
   .status == "complete" and (.cliExit == 0 or .cliExit == 2) and
+  (.runId == null or .runUiHttp == 200) and
   .workerContainersStarted >= 1 and .errors.workerContainerCrashes == 0 and
   .errors.serverRestarts == 0 and .errors.serverState == "running" and .errors.fatalLogMarkers == 0
 ' >/dev/null <<<"$summary"
@@ -819,6 +1112,13 @@ main() {
 
   install_traps
   ensure_base_image
+  if [[ "$USE_DOCKER_BASE" -eq 1 ]]; then
+    ensure_docker_base_image
+    BOOT_BASE_IMG="$DOCKER_BASE_IMG"
+  else
+    log "docker-ready base: disabled (--no-docker-cache); installing Docker via cloud-init on this run"
+    BOOT_BASE_IMG="$CACHE_DIR/$UBUNTU_IMAGE_NAME"
+  fi
   boot_vm
   wait_for_vm
   run_vm_smoke

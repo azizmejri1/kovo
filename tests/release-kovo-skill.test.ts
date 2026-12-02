@@ -345,3 +345,246 @@ test('release-smoke-vm.sh keeps the OpenRouter key out of cloud-init, argv, and 
   assert.match(script, /VM_CPUS=4/)
   assert.match(script, /qemu-img create -q -f qcow2 -F qcow2 -b /)
 })
+
+/** Sources the smoke script (main does not run) and evaluates `body` in a hermetic env. */
+function sourceAndRun(body: string, env: Record<string, string> = {}) {
+  return spawnSync('bash', ['-c', `set -euo pipefail; source "$1"; ${body}`, 'harness', SCRIPT_PATH], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 20_000,
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmpdir(), ...env },
+  })
+}
+
+const FAKE_BASE_SHA = 'a'.repeat(64)
+
+test('release-smoke-vm.sh bakes a secret-free, clean-room Docker-ready base (cloud-init spec)', () => {
+  const res = sourceAndRun('bake_user_data')
+  assert.equal(res.status, 0, res.stderr)
+  const spec = res.stdout
+  assert.match(spec, /^#cloud-config$/m)
+  for (const pkg of ['docker.io', 'curl', 'jq']) assert.match(spec, new RegExp(`^  - ${pkg.replace('.', '\\.')}$`, 'm'))
+  // Only those three packages are installed.
+  const pkgs = /^packages:\n((?:  - .*\n)+)/m.exec(spec)?.[1].trim().split('\n') ?? []
+  assert.equal(pkgs.length, 3, `unexpected bake packages: ${pkgs.join(', ')}`)
+  // No users, SSH keys, API keys, Docker images, or /data are injected into the build VM.
+  assert.doesNotMatch(spec, /ssh_authorized_keys|ssh-ed25519|^users:/m)
+  assert.doesNotMatch(spec, /KEY_FILE|openrouter|api[_-]?key|docker (pull|load|run)|ghcr\.io/i)
+  // Clean-room scrub before a clean poweroff.
+  for (const needle of [
+    'rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys /etc/ssh/ssh_host_*',
+    'rm -rf /var/lib/cloud/instances',
+    'truncate -s 0 /etc/machine-id',
+    'cloud-init clean --logs --seed',
+    '/data',
+    "[ -z \"$(docker images -aq 2>/dev/null)\" ] || result=failed",
+    "[ -z \"$(docker ps -aq 2>/dev/null)\" ] || result=failed",
+    'systemctl poweroff',
+  ]) {
+    assert.ok(spec.includes(needle), `bake spec must include: ${needle}`)
+  }
+  assert.ok(spec.indexOf('kovo-bake-result') < spec.indexOf('systemctl poweroff'), 'result marker precedes poweroff')
+  // The success marker literal never appears in the spec itself, so a failed bake cannot fake it.
+  assert.equal(spec.includes('kovo-bake-result: ok'), false)
+})
+
+test('release-smoke-vm.sh keys the Docker-ready base by (base SHA256 + bake spec + schema)', () => {
+  const res = sourceAndRun(
+    `docker_base_bake_hash "${FAKE_BASE_SHA}"; docker_base_bake_hash "${FAKE_BASE_SHA}"; docker_base_bake_hash "${'b'.repeat(64)}";` +
+      ' docker_base_bake_hash "not-a-sha" && echo BAD || echo REJECTED',
+  )
+  assert.equal(res.status, 0, res.stderr)
+  const [h1, h2, h3, rejected] = res.stdout.trim().split('\n')
+  assert.match(h1, /^[0-9a-f]{16}$/)
+  assert.equal(h1, h2, 'hash must be deterministic')
+  assert.notEqual(h1, h3, 'a different upstream base image must invalidate the cache key')
+  assert.equal(rejected, 'REJECTED')
+  const script = readScript()
+  assert.match(script, /^readonly DOCKER_BASE_PREFIX="ubuntu-24\.04-docker-ready"$/m)
+  assert.match(script, /^readonly DOCKER_BASE_BAKE_SCHEMA="\d+"$/m)
+  const path = sourceAndRun(`docker_base_path "${h1}"`, { KOVO_RELEASE_VM_CACHE: '/cache' })
+  assert.equal(path.stdout.trim(), `/cache/ubuntu-24.04-docker-ready-${h1}.qcow2`)
+})
+
+test('release-smoke-vm.sh only boots a read-only (0444), SHA256-verified golden base', () => {
+  const cache = mkdtempSync(join(tmpdir(), 'release-kovo-base-'))
+  try {
+    const img = join(cache, 'ubuntu-24.04-docker-ready-0123456789abcdef.qcow2')
+    const res = sourceAndRun(
+      [
+        `img=${JSON.stringify(img)}`,
+        'printf golden > "$img"; (cd "$CACHE_DIR" && sha256sum -- "$(basename "$img")" > "$img.sha256")',
+        'chmod 644 "$img"; docker_base_valid "$img" && echo writable-ok || echo writable-rejected',
+        'chmod 444 "$img"; docker_base_valid "$img" && echo ro-ok || echo ro-rejected',
+        'chmod 644 "$img"; printf tampered > "$img"; chmod 444 "$img"; docker_base_valid "$img" && echo tamper-ok || echo tamper-rejected',
+        'rm -f "$img.sha256"; docker_base_valid "$img" && echo nosidecar-ok || echo nosidecar-rejected',
+      ].join('\n'),
+      { KOVO_RELEASE_VM_CACHE: cache },
+    )
+    assert.equal(res.status, 0, res.stderr)
+    assert.deepEqual(res.stdout.trim().split('\n'), ['writable-rejected', 'ro-ok', 'tamper-rejected', 'nosidecar-rejected'])
+  } finally {
+    rmSync(cache, { recursive: true, force: true })
+  }
+})
+
+test('release-smoke-vm.sh publishes the baked base atomically, read-only, and boots a disposable CoW overlay', () => {
+  const script = readScript()
+  const bake = /^bake_docker_base_image\(\) \{([\s\S]*?)^\}/m.exec(script)?.[1] ?? ''
+  assert.ok(bake, 'bake_docker_base_image() must exist')
+  // Bake workdir lives in the cache dir so the final mv is an atomic same-filesystem rename.
+  assert.match(bake, /BAKE_DIR="\$\(mktemp -d "\$CACHE_DIR\/\.bake\.XXXXXXXX"\)"/)
+  assert.match(bake, /grep -qa 'kovo-bake-result: ok'/)
+  assert.match(bake, /qemu-img convert -q -O qcow2 /)
+  assert.match(bake, /chmod 444 -- "\$part"/)
+  assert.match(bake, /mv -f -- "\$part" "\$final"/)
+  assert.ok(bake.indexOf('chmod 444 -- "$part"') < bake.indexOf('mv -f -- "$part" "$final"'), 'read-only before publish')
+  assert.match(bake, /rm -rf -- "\$BAKE_DIR"/)
+  // The bake VM never gets an SSH port forward or key.
+  assert.doesNotMatch(bake, /hostfwd|id_ed25519|KEY_FILE/)
+  const ensure = /^ensure_docker_base_image\(\) \{([\s\S]*?)^\}/m.exec(script)?.[1] ?? ''
+  assert.match(ensure, /REBUILD_BASE/)
+  assert.match(ensure, /docker_base_valid "\$DOCKER_BASE_IMG"/)
+  assert.match(ensure, /flock/)
+  // Smoke runs write only to their own overlay on top of the chosen (read-only) base.
+  assert.match(script, /qemu-img create -q -f qcow2 -F qcow2 -b "\$BOOT_BASE_IMG" "\$WORKDIR\/overlay\.qcow2"/)
+  const main = /^main\(\) \{([\s\S]*?)^\}/m.exec(script)?.[1] ?? ''
+  const order = ['install_traps', 'ensure_base_image', 'ensure_docker_base_image', 'BOOT_BASE_IMG="$DOCKER_BASE_IMG"', 'boot_vm']
+  let last = -1
+  for (const step of order) {
+    const idx = main.indexOf(step, last + 1)
+    assert.ok(idx > last, `main() must run ${step} in order`)
+    last = idx
+  }
+  // An interrupted bake is cleaned up by the same trap.
+  const cleanup = /^cleanup\(\) \{([\s\S]*?)^\}/m.exec(script)?.[1] ?? ''
+  assert.match(cleanup, /rm -rf -- "\$BAKE_DIR"/)
+})
+
+test('release-smoke-vm.sh run seed injects only the ephemeral SSH key on the Docker-ready base', () => {
+  const work = mkdtempSync(join(tmpdir(), 'release-kovo-seed-'))
+  try {
+    const body = (useBase: number) =>
+      `WORKDIR=${JSON.stringify(work)}; USE_DOCKER_BASE=${useBase}; make_seed_iso() { :; };` +
+      ' printf "ssh-ed25519 AAAAtestkey kovo-release-smoke-ephemeral\\n" > "$WORKDIR/id_ed25519.pub";' +
+      ' build_seed_iso; cat "$WORKDIR/seed/user-data"'
+    const fast = sourceAndRun(body(1))
+    assert.equal(fast.status, 0, fast.stderr)
+    assert.ok(fast.stdout.includes('ssh-ed25519 AAAAtestkey'))
+    assert.match(fast.stdout, /^package_update: false$/m)
+    assert.doesNotMatch(fast.stdout, /^packages:|apt-get|docker\.io|runcmd/m)
+    const legacy = sourceAndRun(body(0))
+    assert.equal(legacy.status, 0, legacy.stderr)
+    assert.match(legacy.stdout, /^packages:\n  - docker\.io$/m)
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+})
+
+test('release-smoke-vm.sh --rebuild-base / --no-docker-cache flags and a side-effect-free dry run', () => {
+  const home = mkdtempSync(join(tmpdir(), 'release-kovo-flags-'))
+  const run = (args: readonly string[]) =>
+    spawnSync('bash', [SCRIPT_PATH, ...args], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, KOVO_DATA_DIR: join(home, 'kovo-data') },
+    })
+  try {
+    const both = run(['--version', 'v0.0.3', '--rebuild-base', '--no-docker-cache', '--dry-run'])
+    assert.equal(both.status, 2)
+    const rebuild = run(['--version', 'v0.0.3', '--rebuild-base', '--dry-run'])
+    assert.equal(rebuild.status, 0, rebuild.stderr)
+    assert.match(rebuild.stdout, /docker-ready base: .*ubuntu-24\.04-docker-ready-<bakeHash>\.qcow2/)
+    assert.match(rebuild.stdout, /--rebuild-base: re-bake/)
+    assert.match(rebuild.stdout, /chmod 444/)
+    assert.match(rebuild.stdout, /runUiHttp/)
+    const legacy = run(['--version', 'v0.0.3', '--no-docker-cache', '--dry-run'])
+    assert.equal(legacy.status, 0, legacy.stderr)
+    assert.match(legacy.stdout, /docker-ready base: disabled \(--no-docker-cache\)/)
+    assert.equal(spawnSync('ls', ['-A', home], { encoding: 'utf8' }).stdout.trim(), '', 'dry run must not create any cache/state')
+    const help = run(['--help'])
+    assert.match(help.stdout, /--rebuild-base/)
+    assert.match(help.stdout, /--no-docker-cache/)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('release-smoke-vm.sh --dry-run resolves the bake hash from a cached base sidecar without side effects', () => {
+  const home = mkdtempSync(join(tmpdir(), 'release-kovo-sidecar-'))
+  const cache = join(home, 'cache')
+  try {
+    spawnSync('bash', ['-c', `mkdir -p "$1" && printf '%s  %s\\n' "$2" ubuntu-24.04-minimal-cloudimg-amd64.img > "$1/ubuntu-24.04-minimal-cloudimg-amd64.img.sha256"`, 'x', cache, FAKE_BASE_SHA])
+    const res = spawnSync('bash', [SCRIPT_PATH, '--version', 'v0.0.3', '--dry-run'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: home, KOVO_RELEASE_VM_CACHE: cache, KOVO_DATA_DIR: join(home, 'd') },
+    })
+    assert.equal(res.status, 0, res.stderr)
+    const expected = sourceAndRun(`docker_base_bake_hash "${FAKE_BASE_SHA}"`).stdout.trim()
+    assert.ok(res.stdout.includes(`ubuntu-24.04-docker-ready-${expected}.qcow2 (one-time bake on next run)`), res.stdout)
+    assert.deepEqual(spawnSync('ls', ['-A', cache], { encoding: 'utf8' }).stdout.trim().split('\n'), [
+      'ubuntu-24.04-minimal-cloudimg-amd64.img.sha256',
+    ])
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('release-smoke-vm.sh records and asserts runUiHttp == 200 for the authenticated run page', () => {
+  const res = sourceAndRun('vm_driver_sh')
+  assert.equal(res.status, 0, res.stderr)
+  const driver = res.stdout
+  assert.equal(spawnSync('bash', ['-n'], { input: driver, encoding: 'utf8' }).status, 0, 'generated VM driver must parse')
+  assert.match(driver, /runUiHttp: \$runUi/)
+  assert.match(driver, /runId: \(if \$runId == "" then null else \$runId end\)/)
+  assert.match(driver, /\(\.runId == null or \.runUiHttp == 200\) and/)
+  // The run page is fetched with the bootstrap session cookie jar after the scan's runId is known.
+  assert.match(driver, /curl -s -o \/dev\/null -w '%\{http_code\}' -b "\$COOKIE_JAR" [^\n]*\\\n\s*"http:\/\/127\.0\.0\.1:\$\{VIEW_PORT\}\/runs\/\$\{run_id\}"/)
+  assert.match(driver, /\[\[ "\$run_id" =~ \^\[A-Za-z0-9_-\]\{1,128\}\$ \]\]/)
+  assert.ok(driver.indexOf('step=bounded-scan') < driver.indexOf('step=run-ui-check'))
+  assert.ok(driver.indexOf('step=run-ui-check') < driver.indexOf('step=collect-telemetry'))
+  // Both servers share one config path; the bootstrap secret still only travels via curl -K stdin.
+  assert.match(driver, /docker run -d --name "\$CONTAINER" -p 127\.0\.0\.1:8000:8000 "\$\{server_args\[@\]\}"/)
+  assert.match(driver, /docker run -d --name "\$VIEW_CONTAINER" -p "127\.0\.0\.1:\$\{VIEW_PORT\}:8000" "\$\{server_args\[@\]\}"/)
+  assert.match(driver, /\| curl -K - -s -L --max-redirs 3 -c "\$COOKIE_JAR"/)
+  assert.doesNotMatch(driver, /curl[^\n|]*\?bootstrap=/, 'bootstrap URL must never be on curl argv')
+  // The cookie jar is shredded on every driver exit path.
+  assert.match(driver, /shred -u "\$COOKIE_JAR"/)
+})
+
+test('release-kovo SKILL.md documents promote-by-digest and the fast Docker-ready base image', () => {
+  const skill = readSkill()
+  const stage4 = skill.slice(skill.indexOf('## Stage 4 —'), skill.indexOf('## Stage 5 —'))
+  for (const needle of [
+    'ubuntu-24.04-docker-ready-<bakeHash>.qcow2',
+    '~12s',
+    'chmod 444',
+    'overlay.qcow2',
+    '--rebuild-base',
+    '--no-docker-cache',
+    '`runUiHttp == 200`',
+    'GET /runs/<runId>',
+    'zero API keys, zero SSH keys',
+  ]) {
+    assert.ok(stage4.includes(needle), `Stage 4 must mention: ${needle}`)
+  }
+  assert.match(stage4, /read-only/)
+  const stage5 = skill.slice(skill.indexOf('## Stage 5 —'))
+  assert.ok(
+    stage5.includes('-f version=<final-ver> -f promote_from=<rc-ver> -f publish_latest=true'),
+    'Stage 5 must dispatch the digest promotion',
+  )
+  assert.ok(stage5.includes('gh workflow run release.yml --repo kovo-sh/kovo'))
+  assert.match(stage5, /exact, already-smoke-tested multi-arch manifest\s+digests/)
+  assert.match(stage5, /~15 seconds/)
+  assert.ok(stage5.includes('docker buildx imagetools inspect ghcr.io/kovo-sh/kovo:<final-ver>'))
+  assert.ok(stage5.indexOf('promote_from') > stage5.indexOf('RELEASE-PROMOTE: yes'), 'promotion follows the prompt')
+  // Stays honest with release.yml: once the workflow exposes promote_from, it must be a real input.
+  const workflow = readFileSync(WORKFLOW_PATH, 'utf8')
+  if (workflow.includes('promote_from')) {
+    assert.match(workflow, /^      promote_from:$/m, 'release.yml promote_from must be a workflow_dispatch input')
+  }
+})
