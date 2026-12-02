@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import { FORBIDDEN_CALLER_HEADERS, SYNTHETIC_INVALID_BEARER_SENTINEL } from '../boundary/transport/request-admission.ts'
 
 export { SYNTHETIC_INVALID_BEARER_SENTINEL }
-const SYNTHETIC_INVALID_PROBE_AUTH_RE = /^Bearer\s+kovo-invalid-probe\s*$/i
+const SYNTHETIC_INVALID_PROBE_AUTH_RE = /^[ \t]*Bearer[ \t]+kovo-invalid-probe[ \t]*$/i
 /** C11-A: actionable anon-only recovery for a denied caller `Authorization` (the broker whitelist itself is unchanged). */
 export const SYNTHETIC_SENTINEL_HINT = `Exception (principalId="anon" only): for a header-presence-only auth-guard differential send exactly "Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL}" (the single allowed low-entropy synthetic sentinel); any other Authorization value is denied.`
 
