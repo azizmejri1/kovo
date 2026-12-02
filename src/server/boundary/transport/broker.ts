@@ -4315,7 +4315,7 @@ export class RequestBroker implements BrokerPort {
 
     const cleanHeaders = {
       ...(decision.normalizedHeaders ?? canonicalizeCallerHeaders(req.headers, {
-        allowSelfMintedBearer: true,
+        allowSelfMintedBearer: true, allowSyntheticInvalidProbe: !personaHandle,
         stripPseudoHeaders: options.kind === 'http2',
         ...(admissionReq.isAuthorizedEphemeralBearer
           ? { isAuthorizedEphemeralBearer: admissionReq.isAuthorizedEphemeralBearer }

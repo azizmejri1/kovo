@@ -19,6 +19,8 @@ import { buildChunkRepairMessages, extractHypothesesFromActions, parseJsonTolera
 import { normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, type CandidateFile, type LeadFilePriority } from './whitebox-source-walk.ts'
 import { parseBoundedBudgetEnv, runBoundedParallel } from '../run-safety-budgets.ts'
+import { SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
+import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './probing-helpers.ts'
 import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap } from './whitebox-hypothesis-selection.ts'
 
 export const READ_APP_FILES_TOOL_NAME = 'read_app_files'
@@ -32,8 +34,9 @@ export interface VerificationHint {
 }
 /** Backwards-compatible extension of `CodeAuditHypothesis` carrying rich code-guided dossier fields. */
 export interface CodeGuidedHypothesis extends CodeAuditHypothesis {
-  readonly appId?: string; readonly relatedFiles?: readonly string[]
-  readonly evidenceSource: HypothesisEvidenceSource; readonly authState?: CodeGuidedAuthState; readonly verificationHint?: VerificationHint
+  readonly appId?: string; readonly basePath?: string; readonly anomalyKind?: string; readonly authStrength?: string
+  readonly relatedFiles?: readonly string[]; readonly evidenceSource: HypothesisEvidenceSource
+  readonly authState?: CodeGuidedAuthState; readonly verificationHint?: VerificationHint
 }
 /** One independently deployable or auditable application/package unit within a workspace. */
 export interface AppAuditUnit {
@@ -45,19 +48,19 @@ export interface AppAuditUnit {
 /** Optional static route matrix entry (e.g. from Stream WB-1 `static-route-matrix`). */
 export interface StaticRouteSummary {
   readonly appId?: string; readonly method: string; readonly path: string; readonly file: string; readonly line?: number
-  readonly handler?: string; readonly framework?: string; readonly guards?: readonly string[]
-  readonly isServerAction?: boolean; readonly authState?: CodeGuidedAuthState; readonly relatedFiles?: readonly string[]
+  readonly handler?: string; readonly framework?: string; readonly guards?: readonly string[]; readonly authStrength?: string
+  readonly isServerAction?: boolean; readonly actionId?: string; readonly pagePath?: string; readonly authState?: CodeGuidedAuthState; readonly relatedFiles?: readonly string[]
 }
 /** Optional sibling-guard anomaly entry (e.g. from Stream WB-1 `sibling-guard-diff`). */
 export interface GuardAnomalySummary {
   readonly id?: string; readonly appId?: string; readonly kind: string; readonly severity: 'high' | 'medium' | 'low'
   readonly confidence?: 'high' | 'medium' | 'low'; readonly method: string; readonly path: string; readonly file: string; readonly line?: number
   readonly missingGuards: readonly string[]; readonly peerRoutes?: readonly string[]; readonly relatedFiles?: readonly string[]
-  readonly authState?: CodeGuidedAuthState; readonly summary?: string; readonly verificationHint?: VerificationHint
+  readonly authState?: CodeGuidedAuthState; readonly authStrength?: string; readonly summary?: string; readonly verificationHint?: VerificationHint
 }
 /** Optional SCA x configuration lead (e.g. from Stream WB-2 `sca-config-correlator`). */
 export interface ScaLeadSummary {
-  readonly id?: string; readonly appId?: string; readonly packageName: string; readonly version?: string; readonly advisoryId?: string
+  readonly id?: string; readonly appId?: string; readonly basePath?: string; readonly packageName: string; readonly version?: string; readonly advisoryId?: string
   readonly severity: 'critical' | 'high' | 'medium' | 'low'; readonly matchKind: 'confirmed_config_match' | 'dependency_present' | 'config_heuristic'
   readonly file: string; readonly line?: number; readonly relatedFiles?: readonly string[]; readonly routes?: readonly string[]
   readonly authState?: CodeGuidedAuthState; readonly summary: string; readonly verificationHint?: VerificationHint
@@ -429,42 +432,42 @@ export function promoteDeterministicHypotheses(input: {
   const out: CodeGuidedHypothesis[] = []
   for (const a of input.guardAnomalies ?? []) {
     if (a.severity !== 'high' && a.confidence !== 'high' && !ALWAYS_PROMOTE_ANOMALY_KINDS.has(a.kind)) continue
-    const unit = unitFor(a.appId, a.file), origin = unit?.origins?.[0] ?? normOrigins[0]
-    const method = a.method.trim().toUpperCase() || 'POST', pathTemplate = normalizePathTemplate(a.path)
-    const authState = inferAnomalyAuthState(a), missing = a.missingGuards.join(', ') || 'sibling_guard', peers = a.peerRoutes?.slice(0, 3).join(', ')
+    const unit = unitFor(a.appId, a.file), origin = unit?.origins?.[0] ?? normOrigins[0], bp = normalizeBasePath(unit?.basePaths?.[0])
+    const method = a.method.trim().toUpperCase() || 'POST', pathTemplate = bp ? applyBasePath(bp, normalizePathTemplate(a.path)) : normalizePathTemplate(a.path)
+    const authState = inferAnomalyAuthState(a), missing = a.missingGuards.join(', ') || 'sibling_guard', peers = a.peerRoutes?.slice(0, 3).map(r => (bp ? applyBasePathToRouteToken(bp, r) : r)).join(', ')
+    const isHeaderOnly = a.kind === 'missing_gateway_vs_siblings' || a.authStrength === 'header_presence_only'
     const verificationHint: VerificationHint = a.verificationHint ?? {
-      controlVsVariant: `Compare denied baseline on sibling guarded route${peers ? ` (${peers})` : ''} against ${method} ${pathTemplate} missing guard(s) [${missing}] using ${authState} context.`,
+      controlVsVariant: isHeaderOnly
+        ? `Run anon differential on ${method} ${pathTemplate}: control with no Authorization header (401/403) vs variant with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (200).`
+        : `Compare denied baseline on sibling guarded route${peers ? ` (${peers})` : ''} against ${method} ${pathTemplate} missing guard(s) [${missing}] using ${authState} context.`,
       inspectSignal: 'Check HTTP 2xx vs 401/403 status and protected response body or persisted state change.',
     }
     const summary = (a.summary?.trim() || `${a.kind}: ${method} ${pathTemplate} omits sibling guard(s) ${missing}`).slice(0, 200)
-    const detail = [summary, unit ? `[app ${unit.appId}${origin ? ` -> ${origin}` : ''}]` : '', `missingGuards=${missing}`, peers ? `peers=${peers}` : '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600)
+    const detail = [summary, unit ? `[app ${unit.appId}${origin ? ` -> ${origin}` : ''}${bp ? ` basePath=${bp}` : ''}]` : '', `missingGuards=${missing}`, peers ? `peers=${peers}` : '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600)
     out.push({
-      id: `wb_det_diff_${out.length + 1}`, ...(unit ? { appId: unit.appId } : a.appId ? { appId: a.appId } : {}), ...(origin ? { origin } : {}),
-      method, pathTemplate, routeOrAction: `${method} ${pathTemplate}`, file: normRel(a.file),
-      ...(typeof a.line === 'number' && a.line > 0 ? { line: Math.floor(a.line) } : {}),
-      ...(a.relatedFiles && a.relatedFiles.length > 0 ? { relatedFiles: a.relatedFiles.map(normRel).filter(Boolean).slice(0, 8) } : {}),
-      authCheck: `missing:${missing}`, assetKey: 'identity_access', category: 'identity_access',
-      priority: a.severity === 'high' ? 96 : 90, evidenceSource: 'sibling_diff', authState, verificationHint, summary, detail,
+      id: `wb_det_diff_${out.length + 1}`, ...(unit ? { appId: unit.appId } : a.appId ? { appId: a.appId } : {}), ...(bp ? { basePath: bp } : {}), ...(origin ? { origin } : {}),
+      method, pathTemplate, routeOrAction: `${method} ${pathTemplate}`, file: normRel(a.file), anomalyKind: a.kind, ...(a.authStrength ? { authStrength: a.authStrength } : {}),
+      ...(typeof a.line === 'number' && a.line > 0 ? { line: Math.floor(a.line) } : {}), ...(a.relatedFiles?.length ? { relatedFiles: a.relatedFiles.map(normRel).filter(Boolean).slice(0, 8) } : {}),
+      authCheck: `missing:${missing}`, assetKey: 'identity_access', category: 'identity_access', priority: a.severity === 'high' ? 96 : 90, evidenceSource: 'sibling_diff', authState, verificationHint, summary, detail,
     })
   }
   for (const s of input.scaLeads ?? []) {
     if (s.matchKind !== 'confirmed_config_match') continue
-    const unit = unitFor(s.appId, s.file), parsedRoute = s.routes && s.routes.length > 0 ? parseRouteToken(s.routes[0]!) : {}
-    const origin = parsedRoute.origin ?? unit?.origins?.[0] ?? normOrigins[0]
-    const routeOrAction = parsedRoute.pathTemplate ? `${parsedRoute.method ?? 'GET'} ${parsedRoute.pathTemplate}` : s.routes?.[0]
-    const verificationHint: VerificationHint = s.verificationHint ?? {
+    const unit = unitFor(s.appId, s.file), bp = normalizeBasePath(s.basePath ?? unit?.basePaths?.[0]), parsedRoute = s.routes?.length ? parseRouteToken(s.routes[0]!) : {}
+    const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined, origin = parsedRoute.origin ?? unit?.origins?.[0] ?? normOrigins[0]
+    const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : (s.routes?.[0] ? (bp ? applyBasePathToRouteToken(bp, s.routes[0]) : s.routes[0]) : undefined)
+    const baseHint: VerificationHint = s.verificationHint ?? {
       controlVsVariant: `Verify configured ${s.packageName}${s.version ? `@${s.version}` : ''} behavior at ${normRel(s.file)} with a benign control request vs protocol/header variant.`,
       inspectSignal: 'Inspect status divergence, security headers, or unexpected access under the matched configuration.',
     }
+    const verificationHint: VerificationHint = bp && baseHint.selfRegisterEndpoint ? { ...baseHint, selfRegisterEndpoint: applyBasePathToRouteToken(bp, baseHint.selfRegisterEndpoint) } : baseHint
     const summary = (s.summary.trim() || `${s.packageName}${s.advisoryId ? ` (${s.advisoryId})` : ''} confirmed config match`).slice(0, 200)
-    const detail = [summary, unit ? `[app ${unit.appId}${origin ? ` -> ${origin}` : ''}]` : '', `package=${s.packageName}${s.version ? `@${s.version}` : ''}`, s.advisoryId ? `advisory=${s.advisoryId}` : '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600)
+    const detail = [summary, unit ? `[app ${unit.appId}${origin ? ` -> ${origin}` : ''}${bp ? ` basePath=${bp}` : ''}]` : '', `package=${s.packageName}${s.version ? `@${s.version}` : ''}`, s.advisoryId ? `advisory=${s.advisoryId}` : '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600)
     out.push({
-      id: `wb_det_sca_${out.length + 1}`, ...(unit ? { appId: unit.appId } : s.appId ? { appId: s.appId } : {}), ...(origin ? { origin } : {}),
-      ...(parsedRoute.method ? { method: parsedRoute.method } : {}), ...(parsedRoute.pathTemplate ? { pathTemplate: parsedRoute.pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
-      file: normRel(s.file), ...(typeof s.line === 'number' && s.line > 0 ? { line: Math.floor(s.line) } : {}),
-      ...(s.relatedFiles && s.relatedFiles.length > 0 ? { relatedFiles: s.relatedFiles.map(normRel).filter(Boolean).slice(0, 8) } : {}),
-      assetKey: 'identity_access', category: 'identity_access', priority: s.severity === 'critical' ? 98 : s.severity === 'high' ? 94 : 88,
-      evidenceSource: 'sca_config', ...(s.authState ? { authState: s.authState } : {}), verificationHint, summary, detail,
+      id: `wb_det_sca_${out.length + 1}`, ...(unit ? { appId: unit.appId } : s.appId ? { appId: s.appId } : {}), ...(bp ? { basePath: bp } : {}), ...(origin ? { origin } : {}),
+      ...(parsedRoute.method ? { method: parsedRoute.method } : {}), ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
+      file: normRel(s.file), ...(typeof s.line === 'number' && s.line > 0 ? { line: Math.floor(s.line) } : {}), ...(s.relatedFiles?.length ? { relatedFiles: s.relatedFiles.map(normRel).filter(Boolean).slice(0, 8) } : {}),
+      assetKey: 'identity_access', category: 'identity_access', priority: s.severity === 'critical' ? 98 : s.severity === 'high' ? 94 : 88, evidenceSource: 'sca_config', ...(s.authState ? { authState: s.authState } : {}), verificationHint, summary, detail,
     })
   }
   return out
@@ -476,7 +479,7 @@ function buildStaticContextBlock(
   const sections: string[] = []
   if (anomalies.length > 0) sections.push('## Sibling Guard Anomalies (High Priority)\n' + anomalies.slice(0, 16).map(a => `- [${a.severity}${a.confidence ? `/${a.confidence}` : ''}] ${a.method} ${a.path} @ ${a.file}${a.line ? `:${a.line}` : ''} — kind=${a.kind}; missingGuards=${a.missingGuards.join(',') || 'none'}${a.peerRoutes?.length ? `; peers=${a.peerRoutes.slice(0, 3).join(', ')}` : ''}`).join('\n'))
   if (scaLeads.length > 0) sections.push('## SCA x Config Correlated Leads (High Priority)\n' + scaLeads.slice(0, 12).map(s => `- [${s.severity}/${s.matchKind}] ${s.packageName}${s.version ? `@${s.version}` : ''}${s.advisoryId ? ` (${s.advisoryId})` : ''} @ ${s.file}${s.line ? `:${s.line}` : ''} — ${s.summary.slice(0, 180)}`).join('\n'))
-  if (routes.length > 0) sections.push('## Static Route Matrix\n' + routes.slice(0, 30).map(r => `- ${r.method} ${r.path} @ ${r.file}${r.line ? `:${r.line}` : ''} [guards=${r.guards?.join(',') || 'none'}${r.isServerAction ? '; server_action' : ''}${r.authState ? `; authState=${r.authState}` : ''}]`).join('\n'))
+  if (routes.length > 0) sections.push('## Static Route Matrix\n' + routes.slice(0, 30).map(r => `- ${r.method} ${r.path} @ ${r.file}${r.line ? `:${r.line}` : ''} [guards=${r.guards?.join(',') || 'none'}${r.isServerAction ? '; server_action' : ''}${r.actionId ? `; Next-Action=${r.actionId}` : ''}${r.pagePath ? `; page=${r.pagePath}` : ''}${r.authStrength ? `; strength=${r.authStrength}` : ''}${r.authState ? `; authState=${r.authState}` : ''}]`).join('\n'))
   if (authXRay) { const brief = renderAuthXRayBrief(authXRay).slice(0, 1_800); if (brief.length > 0) sections.push(`## Auth X-Ray Static Summary (${unit.appId})\n${brief}`) }
   return sections.join('\n\n').slice(0, MAX_STATIC_CONTEXT_CHARS)
 }
@@ -500,8 +503,8 @@ function buildShardPrompts(input: {
   ].join('\n')
   const unreadSection = input.packed.unreadFiles.length > 0 ? `## Unread App Files Available via ${READ_APP_FILES_TOOL_NAME}\n${input.packed.unreadFiles.map(f => `- ${f}`).join('\n')}` : ''
   const userPrompt = [
-    `## App Audit Unit: ${input.unit.appId}${input.unit.relRoot ? ` (root: ${input.unit.relRoot})` : ''}${input.unit.framework ? ` [framework: ${input.unit.framework}]` : ''}`,
-    `Bound Live Origins: ${(input.unit.origins && input.unit.origins.length > 0 ? input.unit.origins : input.allowedOrigins).join(', ') || '(none)'}`,
+    `## App Audit Unit: ${input.unit.appId}${input.unit.relRoot ? ` (root: ${input.unit.relRoot})` : ''}${input.unit.framework ? ` [framework: ${input.unit.framework}]` : ''}${input.unit.basePaths?.length ? ` [basePath: ${input.unit.basePaths.join(', ')}]` : ''}`,
+    `Bound Live Origins: ${(input.unit.origins && input.unit.origins.length > 0 ? input.unit.origins : input.allowedOrigins).join(', ') || '(none)'}${input.unit.basePaths?.length ? ` (keep basePath ${input.unit.basePaths[0]} on all HTTP routes; never strip or double-prefix)` : ''}`,
     `Allowed Personas: ${input.allowedPersonas.join(', ') || '(none)'}`,
     ...(input.staticContext ? [input.staticContext] : []),
     ...(unreadSection ? [unreadSection] : []),
@@ -573,17 +576,19 @@ function fulfillFollowUpReads(appAbsRoot: string, unitRelRoot: string, requests:
 }
 
 function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, allowedOrigins: readonly string[], pathCtx?: ShardPathContext): CodeGuidedHypothesis[] {
-  const normOrigins = normalizeOrigins(allowedOrigins), unitOrigins = unit.origins && unit.origins.length > 0 ? unit.origins : normOrigins
+  const normOrigins = normalizeOrigins(allowedOrigins), unitOrigins = unit.origins && unit.origins.length > 0 ? unit.origins : normOrigins, bp = normalizeBasePath(unit.basePaths?.[0])
   const resolveFile = (f: string): string | undefined => resolveShardFilePath(f, unit.relRoot, pathCtx)
   const out: CodeGuidedHypothesis[] = []
   for (const item of rawItems) {
     if (!isPlainRecord(item)) continue
     const title = nonEmptyStr(item.title) ?? nonEmptyStr(item.summary)
     if (!title) continue
-    const routes = Array.isArray(item.routes) ? item.routes.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
+    const rawRoutes = Array.isArray(item.routes) ? item.routes.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
+    const routes = bp ? rawRoutes.map(r => applyBasePathToRouteToken(bp, r)) : rawRoutes
     const steps = Array.isArray(item.steps) ? item.steps.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
     const sourceFiles = Array.isArray(item.sourceFiles) ? item.sourceFiles.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
     const parsedRoute = routes.length > 0 ? parseRouteToken(routes[0]!) : {}
+    const pathTemplate = parsedRoute.pathTemplate ? (bp ? applyBasePath(bp, parsedRoute.pathTemplate) : parsedRoute.pathTemplate) : undefined
     const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : parseSourceFileRef(nonEmptyStr(item.file) ?? '')
     const fullFile = parsedFile.file ? resolveFile(parsedFile.file) : undefined
     const stepsLower = steps.join(' ').toLowerCase()
@@ -591,11 +596,11 @@ function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, a
     const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 88))
     const invariant = nonEmptyStr(item.invariant), assetKey = normalizeAssetKey(nonEmptyStr(item.assetKey) ?? nonEmptyStr(item.category))
     const sinkKind = (invariant ? INVARIANT_TO_SINK[invariant.toLowerCase()] : undefined) ?? (assetKey ? INVARIANT_TO_SINK[assetKey.toLowerCase()] : undefined)
-    const routeOrAction = parsedRoute.pathTemplate ? `${parsedRoute.method ?? 'GET'} ${parsedRoute.pathTemplate}` : routes[0]
-    const detail = [title, origin ? `[app ${unit.appId} -> ${origin}]` : `[app ${unit.appId}]`, invariant ? `[${invariant}]` : '', routes.length > 1 ? `Routes: ${routes.join(' -> ')}` : '', steps.join(' ')].filter(Boolean).join(' — ').slice(0, 600)
+    const routeOrAction = pathTemplate ? `${parsedRoute.method ?? 'GET'} ${pathTemplate}` : routes[0]
+    const detail = [title, origin ? `[app ${unit.appId} -> ${origin}${bp ? ` basePath=${bp}` : ''}]` : `[app ${unit.appId}]`, invariant ? `[${invariant}]` : '', routes.length > 1 ? `Routes: ${routes.join(' -> ')}` : '', steps.join(' ')].filter(Boolean).join(' — ').slice(0, 600)
     out.push({
-      id: 'wb_app_tmp', ...(origin ? { origin } : {}), ...(parsedRoute.method ? { method: parsedRoute.method } : {}),
-      ...(parsedRoute.pathTemplate ? { pathTemplate: parsedRoute.pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
+      id: 'wb_app_tmp', ...(origin ? { origin } : {}), ...(bp ? { basePath: bp } : {}), ...(parsedRoute.method ? { method: parsedRoute.method } : {}),
+      ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
       ...(fullFile ? { file: fullFile } : {}), ...(parsedFile.line !== undefined ? { line: parsedFile.line } : {}),
       ...(sinkKind ? { sinkKind } : {}), ...(assetKey ? { assetKey, category: assetKey } : {}),
       priority, summary: title.slice(0, 200), detail, ...rerootRelatedFiles(parseCodeGuidedFields(item, sourceFiles, fullFile, unit.appId), fullFile, resolveFile),

@@ -6,7 +6,15 @@
  * (3) runs a per-(branch, host, reason) repeat-denial loop breaker, and (4) scales the Wave 1 + Wave 2 global turn
  * ceiling with both wall-clock budget and multi-origin scope while not charging pure policy-rejection turns.
  */
-import { FORBIDDEN_CALLER_HEADERS } from '../boundary/transport/request-admission.ts'
+import { FORBIDDEN_CALLER_HEADERS, SYNTHETIC_INVALID_BEARER_SENTINEL } from '../boundary/transport/request-admission.ts'
+
+export { SYNTHETIC_INVALID_BEARER_SENTINEL }
+const SYNTHETIC_INVALID_PROBE_AUTH_RE = /^Bearer\s+kovo-invalid-probe\s*$/i
+
+/** True ONLY for the exact fixed low-entropy synthetic sentinel `Bearer kovo-invalid-probe` (never real/high-entropy tokens). */
+export function isSyntheticInvalidProbeAuthorization(value: string): boolean {
+  return SYNTHETIC_INVALID_PROBE_AUTH_RE.test(value)
+}
 
 export type V9BrokerPolicyReason = 'origin_not_in_persona_allowlist' | 'header_cookie_direct' | 'header_auth_direct' | 'forbidden_header'
 
@@ -70,15 +78,23 @@ const reasonForHeader = (lower: string): V9BrokerPolicyReason =>
   lower === 'cookie' ? 'header_cookie_direct' : (lower === 'authorization' || lower === 'proxy-authorization') ? 'header_auth_direct' : 'forbidden_header'
 
 /**
- * First caller header the broker is GUARANTEED to deny. `Authorization` is excluded unless `includeAuthorization`
- * because the broker may admit it (self-minted probe JWTs, in-run observed bearer tokens); every other member of the
- * broker's own `FORBIDDEN_CALLER_HEADERS` (Cookie, Host, Proxy-Authorization, ...) has no exception.
+ * First caller header the broker is GUARANTEED to deny. On a persona arm, caller-set `Authorization` is always denied
+ * (the broker owns persona credentials). On `anon`, `Authorization` is deferred to the broker unless `includeAuthorization`
+ * is set, in which case ONLY the exact fixed low-entropy sentinel `Bearer kovo-invalid-probe` is admitted.
  */
-export function findDeterministicHeaderViolation(headers: Readonly<Record<string, string>> | undefined, opts: { includeAuthorization?: boolean } = {}): { reason: V9BrokerPolicyReason; header: string } | null {
-  for (const name of Object.keys(headers ?? {})) {
+export function findDeterministicHeaderViolation(
+  headers: Readonly<Record<string, string>> | undefined,
+  opts: { includeAuthorization?: boolean; personaHandle?: string } = {},
+): { reason: V9BrokerPolicyReason; header: string } | null {
+  const onPersonaArm = typeof opts.personaHandle === 'string' && !isAnonId(opts.personaHandle)
+  for (const [name, value] of Object.entries(headers ?? {})) {
     const lower = name.trim().toLowerCase()
     if (!FORBIDDEN_CALLER_HEADERS.test(lower)) continue
-    if (lower === 'authorization' && opts.includeAuthorization !== true) continue
+    if (lower === 'authorization') {
+      if (onPersonaArm) return { reason: 'header_auth_direct', header: name }
+      if (opts.includeAuthorization !== true) continue
+      if (isSyntheticInvalidProbeAuthorization(value)) continue
+    }
     return { reason: reasonForHeader(lower), header: name }
   }
   return null

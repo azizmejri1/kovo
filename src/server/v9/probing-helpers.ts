@@ -1,0 +1,297 @@
+/**
+ * V9 C8 Probing Helpers — pure, deterministic primitives shared across white-box planning,
+ * prompt rendering, and `verify_chain` deduplication:
+ *   1. Phase-0 `runtimeServerActions` (40/42-hex `Next-Action` IDs) joining into WB-1 routes & dossiers;
+ *   2. App `basePath` preservation without stripping or double-prefixing;
+ *   3. Control-less `verify_chain` `attacker_provenance` retry cap + pivot guidance.
+ *
+ * Strictly generic defensive QA framing; zero dynamic `RegExp`, zero prose regexes.
+ */
+import type { CodeAuditHypothesis } from './asset-triage.ts'
+import type { CompiledReplayDraft } from './causal-autocompiler.ts'
+import { normalizePathTemplate } from './negative-knowledge.ts'
+import type { CodeGuidedHypothesis, VerificationHint } from './whitebox-app-auditor.ts'
+
+/** Live Next.js App Router Server Action extracted during Phase-0 client-bundle analysis. */
+export interface RuntimeServerAction {
+  readonly origin: string
+  readonly actionId: string
+  readonly exportName?: string
+  readonly pagePath?: string
+  readonly pageRoute?: string
+}
+
+const HEX_ACTION_ID_RE = /^[0-9a-f]{40,42}$/i
+const REPEATED_SLASH_RE = /\/{2,}/g
+const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE', 'ANY'])
+const MAX_TRACKED_VERIFY_REJECT_KEYS = 512
+
+/** Maximum `verify_chain` attempts for identical control-less `(origin, method, normalizedPath)` `attacker_provenance` rejections per run. */
+export const MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES = 2
+
+/** Actionable worker guidance when a control-less 200 endpoint fails at `attacker_provenance`. */
+export const ATTACKER_PROVENANCE_CONTROLLESS_HINT =
+  'Rejected at attacker_provenance: a credential-less 200 endpoint with no 401/403 denied control cannot be confirmed by retrying the same single-hop request. Either supply a bound 401/403 denied control (e.g., missing/invalid header 401 vs bypass 200) or pivot to another lead.'
+
+/** True when `raw` is a live 40- or 42-hex Next.js Server Action hash (never a JS export name). */
+export function isHexActionId(raw: string | undefined): boolean {
+  return typeof raw === 'string' && HEX_ACTION_ID_RE.test(raw.trim())
+}
+
+/** Normalize an app `basePath` (e.g. `"/hub/"` -> `"/hub"`; root `"/"` or blank -> `""`). */
+export function normalizeBasePath(raw: string | undefined): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return ''
+  const withSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  const collapsed = withSlash.replace(REPEATED_SLASH_RE, '/')
+  const cleaned = collapsed.length > 1 && collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed
+  return cleaned === '/' ? '' : cleaned
+}
+
+/**
+ * Prefix `rawPath` with `basePath` while preserving query strings, never stripping `basePath`,
+ * never double-prefixing (`/hub/hub/...`), and leaving placeholders or `action:<name>` markers intact.
+ */
+export function applyBasePath(basePath: string | undefined, rawPath: string): string {
+  const bp = normalizeBasePath(basePath)
+  if (!rawPath) return bp || '/'
+  if (rawPath.startsWith('{') && !rawPath.startsWith('{/')) return rawPath
+  if (rawPath.startsWith('action:') || rawPath.startsWith('/action:')) return rawPath
+  if (rawPath.startsWith('http://') || rawPath.startsWith('https://')) {
+    try {
+      const u = new URL(rawPath)
+      return `${u.origin}${applyBasePath(bp, u.pathname)}${u.search}${u.hash}`
+    } catch {
+      return rawPath
+    }
+  }
+  const qIdx = rawPath.indexOf('?')
+  const pathPart = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath
+  const queryPart = qIdx >= 0 ? rawPath.slice(qIdx) : ''
+  const withSlash = pathPart.startsWith('/') ? pathPart : `/${pathPart}`
+  const collapsed = withSlash.replace(REPEATED_SLASH_RE, '/')
+  const p = collapsed.length > 1 && collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed
+  if (!bp) return `${p}${queryPart}`
+  if (p === bp || p.startsWith(`${bp}/`)) return `${p}${queryPart}`
+  const joined = p === '/' ? bp : `${bp}${p}`
+  return `${joined}${queryPart}`
+}
+
+/** Apply `basePath` to a route token (`"POST /api/users"`, `"POST https://host/api/users"`, or `"/api/users"`). */
+export function applyBasePathToRouteToken(basePath: string | undefined, token: string): string {
+  const bp = normalizeBasePath(basePath)
+  const trimmed = token.trim()
+  if (!bp || !trimmed) return trimmed
+  const parts = trimmed.split(' ').filter(Boolean)
+  if (parts.length >= 2 && HTTP_METHODS.has(parts[0]!.toUpperCase())) {
+    const rest = parts.slice(1).join(' ')
+    return `${parts[0]!.toUpperCase()} ${applyBasePath(bp, rest)}`
+  }
+  return applyBasePath(bp, trimmed)
+}
+
+/** Resolve the concrete page path on which a live Next.js Server Action is invoked (`POST <pagePath>`). */
+export function resolveServerActionPagePath(action: Pick<RuntimeServerAction, 'pagePath' | 'pageRoute'>): string {
+  const raw = (action.pagePath ?? action.pageRoute ?? '/').trim()
+  if (!raw) return '/'
+  const withSlash = raw.startsWith('/') ? raw : `/${raw}`
+  const collapsed = withSlash.replace(REPEATED_SLASH_RE, '/')
+  return collapsed.length > 1 && collapsed.endsWith('/') ? collapsed.slice(0, -1) : collapsed
+}
+
+function cleanActionLookupKey(raw: string | undefined): string {
+  if (typeof raw !== 'string') return ''
+  let s = raw.trim()
+  if (s.startsWith('/')) s = s.slice(1)
+  if (s.toLowerCase().startsWith('action:')) s = s.slice('action:'.length)
+  return s.trim().toLowerCase()
+}
+
+/** Match an export name or action hash against Phase-0 `runtimeServerActions`, preferring the app's bound origins. */
+export function matchRuntimeServerAction(
+  exportOrId: string | undefined,
+  actions: readonly RuntimeServerAction[] | undefined,
+  preferredOrigins?: readonly string[],
+): RuntimeServerAction | undefined {
+  const needle = cleanActionLookupKey(exportOrId)
+  if (!needle || !actions || actions.length === 0) return undefined
+  const pref = new Set((preferredOrigins ?? []).map(o => o.trim().toLowerCase()).filter(Boolean))
+  const candidates = actions.filter(a => {
+    if (!isHexActionId(a.actionId)) return false
+    const idMatch = a.actionId.trim().toLowerCase() === needle
+    const nameMatch = typeof a.exportName === 'string' && a.exportName.trim().toLowerCase() === needle
+    return idMatch || nameMatch
+  })
+  if (candidates.length === 0) return undefined
+  candidates.sort((a, b) => {
+    const aPref = pref.has(a.origin.trim().toLowerCase()) ? 1 : 0
+    const bPref = pref.has(b.origin.trim().toLowerCase()) ? 1 : 0
+    if (bPref !== aPref) return bPref - aPref
+    const aHasPage = Boolean((a.pagePath ?? a.pageRoute ?? '').trim()) ? 1 : 0
+    const bHasPage = Boolean((b.pagePath ?? b.pageRoute ?? '').trim()) ? 1 : 0
+    return bHasPage - aHasPage
+  })
+  return candidates[0]
+}
+
+/** Build a Server Action `VerificationHint` carrying the exact 40-hex `Next-Action` header when matched. */
+export function buildServerActionVerificationHint(
+  exportName: string,
+  matched: RuntimeServerAction | undefined,
+  baseHint?: VerificationHint,
+): VerificationHint {
+  if (!matched || !isHexActionId(matched.actionId)) {
+    return baseHint ?? { requiredHeaders: ['Next-Action'], actionId: exportName }
+  }
+  const actionId = matched.actionId.trim().toLowerCase()
+  const pagePath = resolveServerActionPagePath(matched)
+  const label = matched.exportName?.trim() || exportName
+  const lead = `POST ${pagePath} with header Next-Action: ${actionId} (40-hex hash for '${label}', NEVER the JS export name), Accept: text/x-component, Content-Type: text/plain;charset=UTF-8, and JSON array body [].`
+  const controlVsVariant = baseHint?.controlVsVariant && !baseHint.controlVsVariant.includes(actionId)
+    ? `${lead} ${baseHint.controlVsVariant}`.slice(0, 380)
+    : lead
+  return {
+    ...(baseHint ?? {}),
+    requiredHeaders: [`Next-Action: ${actionId}`, 'Accept: text/x-component', 'Content-Type: text/plain;charset=UTF-8'],
+    actionId,
+    controlVsVariant,
+    inspectSignal: baseHint?.inspectSignal ?? 'Check whether the action executes (2xx + persisted side effect) where guarded siblings are denied.',
+  }
+}
+
+function extractActionCandidateFromHypothesis(h: CodeAuditHypothesis): string | undefined {
+  const guided = h as Partial<CodeGuidedHypothesis>
+  if (guided.verificationHint?.actionId) return guided.verificationHint.actionId
+  if (h.pathTemplate && (h.pathTemplate.startsWith('action:') || h.pathTemplate.startsWith('/action:'))) return h.pathTemplate
+  if (h.routeOrAction) {
+    const idx = h.routeOrAction.toLowerCase().indexOf('action:')
+    if (idx >= 0) {
+      const tail = h.routeOrAction.slice(idx + 'action:'.length).trim()
+      const end = tail.search(/[\s),;]/u)
+      const token = end >= 0 ? tail.slice(0, end) : tail
+      if (token) return token
+    }
+  }
+  return undefined
+}
+
+/** Join Phase-0 `runtimeServerActions` 40-hex IDs + page paths into any matching Server Action hypotheses. */
+export function enrichHypothesesWithServerActions<T extends CodeAuditHypothesis>(
+  hypotheses: readonly T[],
+  actions: readonly RuntimeServerAction[] | undefined,
+): T[] {
+  if (!actions || actions.length === 0) return [...hypotheses]
+  return hypotheses.map(h => {
+    const candidate = extractActionCandidateFromHypothesis(h)
+    if (!candidate) return h
+    const matched = matchRuntimeServerAction(candidate, actions, h.origin ? [h.origin] : undefined)
+    if (!matched) return h
+    const pagePath = resolveServerActionPagePath(matched)
+    const exportName = matched.exportName?.trim() || (isHexActionId(candidate) ? matched.actionId.toLowerCase() : cleanActionLookupKey(candidate))
+    const guided = h as Partial<CodeGuidedHypothesis>
+    const verificationHint = buildServerActionVerificationHint(exportName, matched, guided.verificationHint)
+    const needsPagePath = !h.pathTemplate || h.pathTemplate.startsWith('action:') || h.pathTemplate.startsWith('/action:')
+    const pathTemplate = needsPagePath ? pagePath : h.pathTemplate
+    const routeOrAction = `POST ${pathTemplate} (Next-Action: ${matched.actionId.trim().toLowerCase()} -> ${exportName})`
+    const origin = h.origin || matched.origin.trim().toLowerCase()
+    return {
+      ...h,
+      ...(origin ? { origin } : {}),
+      method: 'POST',
+      pathTemplate,
+      routeOrAction,
+      verificationHint,
+    }
+  })
+}
+
+/** Read Phase-0 `next_server_actions` note facts persisted by `NextServerActionLedger.flush` from storage. */
+export function loadRuntimeServerActionsFromStorage(
+  storage: {
+    listFacts?: (runId: string, filter?: { includeTainted?: boolean; kind?: string; limit?: number }) => ReadonlyArray<{
+      id: string; kind: string; origin?: string | null; data?: Record<string, unknown> | null; tainted?: boolean
+    }>
+  },
+  runId: string,
+): RuntimeServerAction[] {
+  const out: RuntimeServerAction[] = []
+  const seen = new Set<string>()
+  try {
+    const facts = storage.listFacts?.(runId, { includeTainted: false, kind: 'note', limit: 200 }) ?? []
+    for (const fact of facts) {
+      if (fact.tainted) continue
+      const data = fact.data && typeof fact.data === 'object' ? fact.data : null
+      if (!data || data.subkind !== 'next_server_actions' || !Array.isArray(data.actions)) continue
+      const fallbackOrigin = typeof data.origin === 'string' && data.origin.trim() ? data.origin.trim() : (typeof fact.origin === 'string' ? fact.origin.trim() : '')
+      for (const raw of data.actions) {
+        if (!raw || typeof raw !== 'object') continue
+        const rec = raw as Record<string, unknown>
+        const actionId = typeof rec.actionId === 'string' ? rec.actionId.trim().toLowerCase() : ''
+        if (!isHexActionId(actionId)) continue
+        const origin = (typeof rec.origin === 'string' && rec.origin.trim() ? rec.origin.trim() : fallbackOrigin).toLowerCase()
+        if (!origin) continue
+        const key = `${origin}|${actionId}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        const exportName = typeof rec.exportName === 'string' && rec.exportName.trim() ? rec.exportName.trim() : undefined
+        const pagePath = typeof rec.pagePath === 'string' && rec.pagePath.trim() ? rec.pagePath.trim()
+          : (typeof rec.pageRoute === 'string' && rec.pageRoute.trim() ? rec.pageRoute.trim() : undefined)
+        out.push({ origin, actionId, ...(exportName ? { exportName } : {}), ...(pagePath ? { pagePath } : {}) })
+      }
+    }
+  } catch { /* Phase-0 facts are additive */ }
+  return out
+}
+
+const isAnonPersona = (p: string | undefined): boolean => {
+  const s = (p ?? '').trim().toLowerCase()
+  return s.length === 0 || s === 'anon' || s === 'anonymous'
+}
+
+/** True when a compiled replay draft has no authenticated attacker persona and no observed 401/403 denied control. */
+export function isControlLessDraft(draft: CompiledReplayDraft): boolean {
+  const hasAuthPersona = draft.hops.some(h => !isAnonPersona(h.personaId))
+  const hasDeniedControl = draft.control.source === 'observed'
+    && (draft.control.observedStatus === 401 || draft.control.observedStatus === 403)
+  return !hasAuthPersona && !hasDeniedControl
+}
+
+interface ControlLessRejectEntry { count: number; lastReason: string }
+
+/** Per-run-context tracker for repeated control-less `attacker_provenance` `verify_chain` rejections (GC-safe WeakMap). */
+const CONTROLLESS_VERIFY_REJECTS = new WeakMap<object, Map<string, ControlLessRejectEntry>>()
+
+/** Check whether an identical control-less `(origin, method, normalizedPath)` `verify_chain` retry has hit its per-run cap. */
+export function checkControlLessVerifyCap(
+  scope: object,
+  draft: CompiledReplayDraft,
+): { readonly blocked: true; readonly count: number; readonly lastReason: string; readonly hint: string }
+  | { readonly blocked: false; readonly key: string; readonly controlLess: boolean } {
+  const controlLess = isControlLessDraft(draft)
+  const key = `${draft.terminal.origin.trim().toLowerCase()}|${draft.terminal.method.trim().toUpperCase()}|${normalizePathTemplate(draft.terminal.path)}`
+  if (!controlLess) return { blocked: false, key, controlLess: false }
+  const existing = CONTROLLESS_VERIFY_REJECTS.get(scope)?.get(key)
+  if (existing && existing.count >= MAX_CONTROLLESS_ATTACKER_PROVENANCE_RETRIES) {
+    return { blocked: true, count: existing.count, lastReason: existing.lastReason, hint: ATTACKER_PROVENANCE_CONTROLLESS_HINT }
+  }
+  return { blocked: false, key, controlLess: true }
+}
+
+/** Record one control-less `attacker_provenance` rejection and return the actionable pivot hint. */
+export function recordControlLessAttackerProvenanceRejection(
+  scope: object,
+  key: string,
+  controlLess: boolean,
+  reason: string,
+): { readonly count: number; readonly hint?: string } {
+  if (!controlLess || !reason.toLowerCase().includes('attacker_provenance')) return { count: 0 }
+  let bucket = CONTROLLESS_VERIFY_REJECTS.get(scope)
+  if (!bucket) { bucket = new Map(); CONTROLLESS_VERIFY_REJECTS.set(scope, bucket) }
+  const prev = bucket.get(key)
+  const nextCount = (prev?.count ?? 0) + 1
+  if (prev || bucket.size < MAX_TRACKED_VERIFY_REJECT_KEYS) {
+    bucket.set(key, { count: nextCount, lastReason: reason })
+  }
+  return { count: nextCount, hint: ATTACKER_PROVENANCE_CONTROLLESS_HINT }
+}

@@ -17,6 +17,7 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, extname, join, relative, sep } from 'node:path'
 import { scanAppDependencies } from './sca-lockfile-scanner.ts'
+import { applyBasePath, normalizeBasePath } from './probing-helpers.ts'
 import type {
   PinnedDependency, ScaEcosystem, ScaScanOptions, ScaScanResult, ScaSeverity, ScaSurfaceKind, ScaVulnClass, ScaVulnerabilityRecord,
 } from './sca-lockfile-scanner.ts'
@@ -69,7 +70,7 @@ export interface ScaCorrelationResult {
   readonly truncated: boolean
 }
 
-export type ScaCorrelateOptions = ScaScanOptions
+export type ScaCorrelateOptions = ScaScanOptions & { readonly basePath?: string }
 
 // ---------------------------------------------------------------------------------------------------------
 // Framework profiles (data only): default API surfaces and which surfaces each vuln class needs.
@@ -461,10 +462,7 @@ const VERIFICATION_HINTS: Readonly<Partial<Record<ScaVulnClass, string>>> = {
 const DEFAULT_HINT = 'Fingerprint the served version first (asset hash or version banner), then run the class-appropriate control-vs-variant differential; dependency presence alone is not a finding.'
 
 function joinBasePath(basePath: string, path: string): string {
-  if (path.startsWith('{') && !path.startsWith('{/')) return path
-  const p = path.startsWith('/') ? path : `/${path}`
-  const joined = `${basePath}${p}`.replace(/\/{2,}/g, '/')
-  return joined.length > 1 && joined.endsWith('/') ? joined.slice(0, -1) : joined
+  return applyBasePath(basePath, path)
 }
 
 function placeholderValues(report: AppSurfaceReport, name: string): string[] {
@@ -631,6 +629,7 @@ export async function scanAndCorrelateAppSca(appDir: string, opts: ScaCorrelateO
   const scan = await scanAppDependencies(appDir, opts)
   const appAbs = realpathSync(appDir)
   const report = inspectAppSurface(appAbs, scan.repoRoot)
+  if (!report.basePath && opts.basePath) report.basePath = normalizeBasePath(opts.basePath)
   const depSignals = dependencySignals(scan)
   const leads = scan.vulnerabilities
     .map(rec => correlateRecord(rec, scan, report, depSignals))

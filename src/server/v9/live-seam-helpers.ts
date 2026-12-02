@@ -115,7 +115,7 @@ export function assertV9BrokerAdmissible(personas: ReadonlyMap<string, Pick<Reso
   if (persona && !personaAllowsOrigin(persona.originAllowlist, origin)) {
     throw new V9BrokerPolicyRejection({ reason: 'origin_not_in_persona_allowlist', origin, ...(personaHandle !== undefined ? { principalId: personaHandle } : {}), originAllowlist: normalizeOriginAllowlist(persona.originAllowlist) ?? [] })
   }
-  const violation = findDeterministicHeaderViolation(headers)
+  const violation = findDeterministicHeaderViolation(headers, personaHandle !== undefined ? { personaHandle } : {})
   if (violation) throw new V9BrokerPolicyRejection({ reason: violation.reason, origin, header: violation.header, ...(personaHandle !== undefined ? { principalId: personaHandle } : {}) })
 }
 

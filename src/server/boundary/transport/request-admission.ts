@@ -52,10 +52,10 @@ export const FORBIDDEN_CALLER_HEADERS =
   /^(?:authorization|proxy-authorization|cookie|host|content-length|transfer-encoding|x-kovo-trace-id)$/i
 
 export const SYNTHETIC_INVALID_BEARER_PREFIX = 'kovo-invalid-auth-probe-'
+export const SYNTHETIC_INVALID_BEARER_SENTINEL = 'kovo-invalid-probe'
 export const SYNTHETIC_INVALID_API_KEY_PREFIX = 'kovo-invalid-api-key-probe-'
-
-const SYNTHETIC_INVALID_BEARER_HEADER_RE =
-  /^Bearer\s+kovo-invalid-auth-probe-[a-f0-9]{12,64}\s*$/i
+const SYNTHETIC_INVALID_BEARER_HEADER_RE = /^Bearer\s+kovo-invalid-auth-probe-[a-f0-9]{12,64}\s*$/i
+const SYNTHETIC_INVALID_PROBE_BEARER_RE = /^Bearer\s+kovo-invalid-probe\s*$/i
 
 const SYNTHETIC_API_KEY_HEADER_ALLOWLIST: Readonly<Record<string, string>> = {
   'x-api-key': 'X-API-Key',
@@ -465,8 +465,8 @@ export function resolveGrantApprovalContext(grant: Pick<AdmissionGrant, 'approva
     : { effectivePolicy, liveEnvironmentMode, explicitEnvironmentMode }
 }
 
-function isSyntheticInvalidBearerHeader(name: string, value: string): boolean {
-  return /^authorization$/i.test(name) && SYNTHETIC_INVALID_BEARER_HEADER_RE.test(value)
+export function isSyntheticInvalidBearerHeader(name: string, value: string, allowFixedSentinel = true): boolean {
+  return /^authorization$/i.test(name) && (SYNTHETIC_INVALID_BEARER_HEADER_RE.test(value) || (allowFixedSentinel && SYNTHETIC_INVALID_PROBE_BEARER_RE.test(value)))
 }
 
 /**
@@ -516,7 +516,7 @@ export function isValidWebsocketSubprotocol(value: string): boolean {
 }
 
 export interface ValidateCallerHeadersOptions {
-  allowSelfMintedBearer?: boolean
+  allowSelfMintedBearer?: boolean; allowSyntheticInvalidProbe?: boolean
   stripPseudoHeaders?: boolean
   isAuthorizedEphemeralBearer?: (tokenDigestSha256: string) => boolean
 }
@@ -527,7 +527,7 @@ export function validateCallerHeaders(
 ):
   | { ok: true; headers: Record<string, string>; ephemeralObservedAuth?: boolean }
   | { ok: false; reasonCode: 'forbidden_header' | 'invalid_header'; reason: string } {
-  const allowSelfMinted = options.allowSelfMintedBearer ?? true
+  const allowSelfMinted = options.allowSelfMintedBearer ?? true, allowSynthProbe = options.allowSyntheticInvalidProbe ?? true
   const stripPseudo = options.stripPseudoHeaders ?? false
   const normalized: Record<string, string> = {}
   let ephemeralObservedAuth = false
@@ -547,7 +547,7 @@ export function validateCallerHeaders(
     if (FORBIDDEN_CALLER_HEADERS.test(canonicalName)) {
       const selfMintedOk = allowSelfMinted && (
         isSelfMintedBearer(canonicalName, v) ||
-        isSyntheticInvalidBearerHeader(canonicalName, v)
+        isSyntheticInvalidBearerHeader(canonicalName, v, allowSynthProbe)
       )
       let ephemeralOk = false
       if (!selfMintedOk && canonicalName === 'authorization' && options.isAuthorizedEphemeralBearer) {
@@ -1590,7 +1590,7 @@ export class RequestAdmissionEngine {
     let ephemeralObservedAuth = false
     if (request.checkCallerHeaders !== false) {
       const hdrCheck = validateCallerHeaders(request.headers, {
-        allowSelfMintedBearer: kind !== 'websocket',
+        allowSelfMintedBearer: kind !== 'websocket', allowSyntheticInvalidProbe: kind !== 'websocket' && !request.personaHandle,
         stripPseudoHeaders: request.stripPseudoHeaders ?? kind === 'http2',
         ...(kind !== 'websocket' && request.isAuthorizedEphemeralBearer
           ? { isAuthorizedEphemeralBearer: request.isAuthorizedEphemeralBearer }

@@ -15,6 +15,10 @@
 import { runBoundedParallel } from '../run-safety-budgets.ts'
 import { buildWorkspaceAuditMatrix, correlateRepoOrigins, detectRepoLayout, type RepoLayout, type WorkspaceAuditMatrix } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import {
+  applyBasePath, applyBasePathToRouteToken, buildServerActionVerificationHint, enrichHypothesesWithServerActions,
+  matchRuntimeServerAction, normalizeBasePath, resolveServerActionPagePath, type RuntimeServerAction,
+} from './probing-helpers.ts'
 import { scanAndCorrelateAppSca, type ScaCorrelatedLead, type ScaCorrelationResult } from './sca-config-correlator.ts'
 import { defaultTrivyRunner, serializeTrivyRunner, type TrivyRunner, type TrivyRunOutcome, type TrivyRunReport, type TrivyStatus } from './sca-lockfile-scanner.ts'
 import type { SiblingGuardAnomaly, SuggestedAuthState } from './sibling-guard-diff.ts'
@@ -55,6 +59,8 @@ export interface WhiteBoxPipelineInput {
   readonly repoDir: string
   readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
   readonly liveRoutes?: WhiteBoxPlanInput['liveRoutes']
+  /** Phase-0 extracted Next.js Server Action references (`40/42-hex actionId` + `exportName` + `pagePath`/`pageRoute`). */
+  readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly authXRay?: WhiteBoxPlanInput['authXRay']
   readonly budgetUsd?: number
   readonly turnDriver: WhiteBoxPlanInput['turnDriver']
@@ -109,54 +115,73 @@ function routeRisk(r: StaticRouteEntry): number {
   return auth * 10 + Math.min(9, r.sinks.length) + (r.kind === 'nextjs_server_action' ? 5 : 0) - (r.declaredPublic ? 6 : 0)
 }
 
-function toRouteSummary(r: StaticRouteEntry, framework?: string): StaticRouteSummary {
+function toRouteSummary(
+  r: StaticRouteEntry, framework?: string, basePath?: string,
+  runtimeActions?: readonly RuntimeServerAction[], preferredOrigins?: readonly string[],
+): StaticRouteSummary {
+  const bp = normalizeBasePath(basePath)
+  const path = bp ? applyBasePath(bp, r.path) : r.path
+  const exportName = r.kind === 'nextjs_server_action' && r.path.startsWith('action:') ? r.path.slice('action:'.length) : undefined
+  const matched = exportName ? matchRuntimeServerAction(exportName, runtimeActions, preferredOrigins) : undefined
+  const pagePath = matched ? applyBasePath(bp, resolveServerActionPagePath(matched)) : undefined
   return {
-    appId: r.appId, method: r.method, path: r.path, file: r.file, line: r.line, ...(framework ? { framework } : {}),
+    appId: r.appId, method: r.method, path, file: r.file, line: r.line, ...(framework ? { framework } : {}),
     guards: uniq(r.guards.map(g => g.name)).slice(0, 8), ...(r.kind === 'nextjs_server_action' ? { isServerAction: true } : {}),
+    ...(matched ? { actionId: matched.actionId.trim().toLowerCase(), ...(pagePath ? { pagePath } : {}) } : {}),
+    ...(r.authStrength === 'header_presence_only' ? { authStrength: 'header_presence_only' } : {}),
     ...(r.authStrength === 'none' && !r.declaredPublic ? { authState: 'anon' as const } : {}),
     ...(r.relatedFiles.length > 0 ? { relatedFiles: r.relatedFiles.slice(0, 8) } : {}),
   }
 }
 
-function toAnomalySummary(a: SiblingGuardAnomaly): GuardAnomalySummary {
+function toAnomalySummary(
+  a: SiblingGuardAnomaly, basePath?: string,
+  runtimeActions?: readonly RuntimeServerAction[], preferredOrigins?: readonly string[],
+): GuardAnomalySummary {
   const missing = a.missingGuards.join(', ') || 'sibling guard'
   const cohort = a.cohort ? ` (present on ${a.cohort.withGuard}/${a.cohort.total} siblings)` : ''
+  const bp = normalizeBasePath(basePath)
   // Server actions are reached through the framework's action header, not a REST path (WB-1 path = `action:<name>`).
-  const actionId = a.kind === 'nextjs_server_action' && a.path.startsWith('action:') ? a.path.slice('action:'.length) : undefined
+  const exportName = a.kind === 'nextjs_server_action' && a.path.startsWith('action:') ? a.path.slice('action:'.length) : undefined
+  const matched = exportName ? matchRuntimeServerAction(exportName, runtimeActions, preferredOrigins) : undefined
+  const resolvedPath = matched ? applyBasePath(bp, resolveServerActionPagePath(matched)) : (bp ? applyBasePath(bp, a.path) : a.path)
+  const baseActionHint = exportName ? {
+    requiredHeaders: ['Next-Action'] as readonly string[], actionId: exportName,
+    controlVsVariant: `Compare the guarded sibling action(s) against server action ${exportName} (missing ${missing}) under the same low-privilege or anonymous context.`,
+    inspectSignal: 'Check whether the action executes (2xx + persisted side effect) where guarded siblings are denied.',
+  } : undefined
+  const verificationHint = exportName ? buildServerActionVerificationHint(exportName, matched, baseActionHint) : undefined
+  const peerRoutes = a.siblingExamples.map(e => `${e.method} ${bp ? applyBasePath(bp, e.path) : e.path}`).slice(0, 5)
   return {
-    ...(actionId ? {
-      verificationHint: {
-        requiredHeaders: ['Next-Action'], actionId,
-        controlVsVariant: `Compare the guarded sibling action(s) against server action ${actionId} (missing ${missing}) under the same low-privilege or anonymous context.`,
-        inspectSignal: 'Check whether the action executes (2xx + persisted side effect) where guarded siblings are denied.',
-      },
-    } : {}),
-    id: a.id, appId: a.appId, kind: a.type, severity: a.severity, method: a.method, path: a.path, file: a.file, line: a.line,
-    missingGuards: a.missingGuards, peerRoutes: a.siblingExamples.map(e => `${e.method} ${e.path}`).slice(0, 5),
+    ...(verificationHint ? { verificationHint } : {}),
+    ...(a.suggestedAuthState === 'forged_header_only' ? { authStrength: 'header_presence_only' } : {}),
+    id: a.id, appId: a.appId, kind: a.type, severity: a.severity, method: a.method, path: resolvedPath, file: a.file, line: a.line,
+    missingGuards: a.missingGuards, peerRoutes,
     ...(a.relatedFiles.length > 0 ? { relatedFiles: a.relatedFiles.slice(0, 8) } : {}),
     authState: ANOMALY_AUTH[a.suggestedAuthState] ?? 'anon',
-    summary: `${a.type}: ${a.method} ${a.path} lacks ${missing}${cohort}`.slice(0, 200),
+    summary: `${a.type}: ${a.method} ${resolvedPath}${matched && exportName ? ` (action:${exportName} Next-Action:${matched.actionId.toLowerCase()})` : ''} lacks ${missing}${cohort}`.slice(0, 200),
   }
 }
 
-function toScaLeadSummary(appId: string, lead: ScaCorrelatedLead, res: ScaCorrelationResult): ScaLeadSummary | null {
+function toScaLeadSummary(appId: string, lead: ScaCorrelatedLead, res: ScaCorrelationResult, fallbackBasePath?: string): ScaLeadSummary | null {
   if (lead.matchStrength === 'dependency_only') return null
+  const bp = normalizeBasePath(res.basePath || fallbackBasePath)
   const evidenceFiles = lead.configEvidence.map(e => e.file)
   // Anchor on the config that enables the surface (the lockfile pin stays in relatedFiles).
   const anchor = lead.configEvidence.find(e => !res.scan.lockfiles.includes(e.file)) ?? lead.configEvidence[0]
   const file = anchor?.file ?? res.scan.appManifests[0] ?? res.scan.lockfiles[0] ?? res.appRelPath
-  const routes = lead.candidateRoutes.map(r => `${r.method === 'ANY' ? 'GET' : r.method} ${r.path}`)
+  const routes = lead.candidateRoutes.map(r => `${r.method === 'ANY' ? 'GET' : r.method} ${bp ? applyBasePath(bp, r.path) : r.path}`)
   const selfReg = lead.requiredAuthState === 'self_register'
     ? lead.candidateRoutes.find(r => r.purpose.includes('self-registration')) : undefined
   return {
-    id: `${appId}:${lead.id}`, appId, packageName: lead.packageName, version: lead.installedVersion,
+    id: `${appId}:${lead.id}`, appId, ...(bp ? { basePath: bp } : {}), packageName: lead.packageName, version: lead.installedVersion,
     advisoryId: lead.cveIds[0] ?? lead.advisoryId, severity: lead.severity === 'unknown' ? 'low' : lead.severity,
     matchKind: lead.matchStrength === 'confirmed_config_match' ? 'confirmed_config_match' : 'config_heuristic',
     file, ...(anchor && anchor.line > 0 ? { line: anchor.line } : {}),
     relatedFiles: uniq([...res.scan.lockfiles, ...evidenceFiles]).filter(f => f !== file).slice(0, 8),
     ...(routes.length > 0 ? { routes } : {}), authState: SCA_AUTH[lead.requiredAuthState],
     summary: `${lead.advisoryTitle} — ${lead.packageName}@${lead.installedVersion} (${lead.matchStrength})`.slice(0, 200),
-    verificationHint: { controlVsVariant: lead.verificationHint.slice(0, 400), ...(selfReg ? { selfRegisterEndpoint: `${selfReg.method} ${selfReg.path}` } : {}) },
+    verificationHint: { controlVsVariant: lead.verificationHint.slice(0, 400), ...(selfReg ? { selfRegisterEndpoint: `${selfReg.method} ${bp ? applyBasePath(bp, selfReg.path) : selfReg.path}` } : {}) },
   }
 }
 
@@ -179,7 +204,8 @@ function memoizeTrivy(base: TrivyRunner): TrivyRunner {
 }
 
 interface ScaPhaseResult {
-  readonly leads: ScaLeadSummary[]; readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly scanned: number; readonly skipped: number
+  readonly leads: ScaLeadSummary[]; readonly basePathsByApp: ReadonlyMap<string, string>
+  readonly confirmed: number; readonly plausible: number; readonly errors: number; readonly scanned: number; readonly skipped: number
   readonly trivy: TrivyStatus; readonly trivyErrors: number; readonly trivyAppStatus: Partial<Record<TrivyStatus, number>>; readonly firstError?: string
 }
 
@@ -191,32 +217,39 @@ async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], 
   let skipped = apps.length - selected.length
   const settled = await runBoundedParallel(selected, SCA_CONCURRENCY, async app => {
     if (Date.now() > deadline || input.signal?.aborted) { skipped += 1; return null }
+    const detectedBp = normalizeBasePath(app.unit.originHints.find(h => h.kind === 'base_path')?.value)
     return scanAndCorrelateAppSca(app.unit.absRoot, {
       repoRoot: repoDir, trivyRunner, trivyTimeoutMs: input.trivyTimeoutMs ?? DEFAULT_TRIVY_TIMEOUT_MS,
+      ...(detectedBp ? { basePath: detectedBp } : {}),
       ...(input.trivy ? { trivy: input.trivy } : {}), ...(input.env ? { env: input.env } : {}),
     })
   }, input.signal ? { signal: input.signal } : {})
   const leads: ScaLeadSummary[] = []
+  const basePathsByApp = new Map<string, string>()
   let confirmed = 0, plausible = 0, errors = 0, scanned = 0, trivyErrors = 0, trivy: TrivyStatus = 'not_run', firstError: string | undefined
   const trivyAppStatus: Partial<Record<TrivyStatus, number>> = {}
   settled.forEach((s, i) => {
     if (!s.ok) { errors += 1; firstError ??= `${selected[i]!.unit.appId}: ${errText(s.error)}`; return }
     if (!s.value) return
     scanned += 1
+    const appId = selected[i]!.unit.appId
+    const fallbackBp = normalizeBasePath(selected[i]!.unit.originHints.find(h => h.kind === 'base_path')?.value)
+    const effectiveBp = normalizeBasePath(s.value.basePath || fallbackBp)
+    if (effectiveBp) basePathsByApp.set(appId, effectiveBp)
     const appTrivy = worstTrivyStatus(s.value.scan.trivy.status, s.value.scan.trivy.runs)
     trivyAppStatus[appTrivy] = (trivyAppStatus[appTrivy] ?? 0) + 1
     if (isTrivyFailure(appTrivy)) {
       trivyErrors += 1
       const failedRun = s.value.scan.trivy.runs.find(r => isTrivyFailure(r.status))
-      firstError ??= `${selected[i]!.unit.appId}: trivy ${appTrivy}${failedRun?.detail ? ` (${failedRun.detail.slice(0, 120)})` : ''}`
+      firstError ??= `${appId}: trivy ${appTrivy}${failedRun?.detail ? ` (${failedRun.detail.slice(0, 120)})` : ''}`
     }
     if (TRIVY_RANK[appTrivy] > TRIVY_RANK[trivy]) trivy = appTrivy
-    const mapped = s.value.leads.map(l => toScaLeadSummary(selected[i]!.unit.appId, l, s.value!)).filter((l): l is ScaLeadSummary => l !== null)
+    const mapped = s.value.leads.map(l => toScaLeadSummary(appId, l, s.value!, fallbackBp)).filter((l): l is ScaLeadSummary => l !== null)
     confirmed += mapped.filter(l => l.matchKind === 'confirmed_config_match').length
     plausible += mapped.filter(l => l.matchKind !== 'confirmed_config_match').length
     leads.push(...mapped.slice(0, MAX_SCA_LEADS_PER_APP))
   })
-  return { leads, confirmed, plausible, errors, scanned, skipped, trivy, trivyErrors, trivyAppStatus, ...(firstError ? { firstError } : {}) }
+  return { leads, basePathsByApp, confirmed, plausible, errors, scanned, skipped, trivy, trivyErrors, trivyAppStatus, ...(firstError ? { firstError } : {}) }
 }
 
 /**
@@ -251,17 +284,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   const frameworkOf = new Map(apps.map(a => [a.unit.appId, a.unit.frameworks[0]] as const))
   const auditableIds = new Set(auditable.map(a => a.unit.appId))
 
-  // Static routes: per-app riskiest-first cap, then a workspace-wide ceiling.
-  const allRoutes = (matrix?.routes ?? []).filter(r => auditableIds.has(r.appId))
-  const byApp = new Map<string, StaticRouteEntry[]>()
-  for (const r of allRoutes) byApp.set(r.appId, [...(byApp.get(r.appId) ?? []), r])
-  const staticRoutes = [...byApp.values()]
-    .flatMap(rs => [...rs].sort((a, b) => routeRisk(b) - routeRisk(a)).slice(0, MAX_ROUTES_PER_APP))
-    .slice(0, MAX_ROUTES_TOTAL).map(r => toRouteSummary(r, frameworkOf.get(r.appId)))
-  const anomalies = (matrix?.anomalies ?? []).filter(a => auditableIds.has(a.appId))
-  const guardAnomalies = anomalies.slice(0, MAX_ANOMALIES_TOTAL).map(toAnomalySummary)
-
-  let sca: ScaPhaseResult = { leads: [], confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run', trivyErrors: 0, trivyAppStatus: {} }
+  let sca: ScaPhaseResult = { leads: [], basePathsByApp: new Map(), confirmed: 0, plausible: 0, errors: 0, scanned: 0, skipped: 0, trivy: 'not_run', trivyErrors: 0, trivyAppStatus: {} }
   if (auditable.length > 0 && !input.signal?.aborted) {
     try { sca = await runScaPhase(input.repoDir, auditable, input) } catch (err) { error = [error, `sca: ${errText(err)}`].filter(Boolean).join('; ') }
   }
@@ -269,7 +292,25 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
 
   const sharded = shouldShard(input.repoDir, layout, matrix, env), withInputs = sharded && auditable.length > 0
   // Raw WB-1 units (config-declared origins only): the auditor binds the rest via repo -> origin correlation.
-  const rawUnits = auditable.map(toAppUnit)
+  const rawUnits = auditable.map(a => {
+    const unit = toAppUnit(a), scaBp = sca.basePathsByApp.get(a.unit.appId)
+    const mergedBps = uniq([...(unit.basePaths ?? []), ...(scaBp ? [scaBp] : [])].map(normalizeBasePath).filter(Boolean))
+    return mergedBps.length > 0 ? { ...unit, basePaths: mergedBps } : unit
+  })
+  const basePathOf = new Map(rawUnits.filter(u => u.basePaths && u.basePaths.length > 0).map(u => [u.appId, u.basePaths![0]!] as const))
+  const originsOf = new Map(rawUnits.map(u => [u.appId, u.origins ?? input.allowedOrigins] as const))
+
+  // Static routes: per-app riskiest-first cap, then a workspace-wide ceiling.
+  const allRoutes = (matrix?.routes ?? []).filter(r => auditableIds.has(r.appId))
+  const byApp = new Map<string, StaticRouteEntry[]>()
+  for (const r of allRoutes) byApp.set(r.appId, [...(byApp.get(r.appId) ?? []), r])
+  const staticRoutes = [...byApp.values()]
+    .flatMap(rs => [...rs].sort((a, b) => routeRisk(b) - routeRisk(a)).slice(0, MAX_ROUTES_PER_APP))
+    .slice(0, MAX_ROUTES_TOTAL)
+    .map(r => toRouteSummary(r, frameworkOf.get(r.appId), basePathOf.get(r.appId), input.runtimeServerActions, originsOf.get(r.appId)))
+  const anomalies = (matrix?.anomalies ?? []).filter(a => auditableIds.has(a.appId))
+  const guardAnomalies = anomalies.slice(0, MAX_ANOMALIES_TOTAL)
+    .map(a => toAnomalySummary(a, basePathOf.get(a.appId), input.runtimeServerActions, originsOf.get(a.appId)))
   let planStats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   const planned = await planWhiteBoxHypothesesDetailed({
     repoDir: input.repoDir, allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
@@ -296,6 +337,16 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
     deterministicAppended = promoted.length
     hypotheses = [...promoted, ...hypotheses]
   }
+  if (basePathOf.size > 0) {
+    hypotheses = hypotheses.map(h => {
+      const bp = normalizeBasePath(h.basePath ?? (h.appId ? basePathOf.get(h.appId) : undefined) ?? (rawUnits.length === 1 ? rawUnits[0]!.basePaths?.[0] : undefined))
+      if (!bp) return h
+      const pathTemplate = h.pathTemplate ? applyBasePath(bp, h.pathTemplate) : h.pathTemplate
+      const routeOrAction = h.routeOrAction ? applyBasePathToRouteToken(bp, h.routeOrAction) : h.routeOrAction
+      return { ...h, basePath: bp, ...(pathTemplate ? { pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}) }
+    })
+  }
+  hypotheses = enrichHypothesesWithServerActions(hypotheses, input.runtimeServerActions)
 
   const countKind = (k: WorkspaceAppUnit['surfaceKind']): number => apps.filter(a => a.unit.surfaceKind === k).length
   const matrixStats: WhiteBoxStaticMatrixStats = {

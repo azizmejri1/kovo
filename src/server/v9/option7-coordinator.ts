@@ -16,6 +16,7 @@ import { ContextForkManager, hashContextPrefix, type ContextMessage } from './co
 import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
+import type { RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
@@ -88,7 +89,7 @@ export interface Option7EngineDeps {
   readonly modelTransport?: Option7HttpTransport | null; readonly modelProviderIds?: readonly string[]
   readonly repoDir?: string | null; readonly browser?: Option7BrowserLaunch | null
   readonly precomputedAuthXRay?: AuthXRayReport | null
-  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
+  readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly negativeCache?: NegativeKnowledgeCache | null; readonly principalScopePolicy?: PrincipalScopePolicy | readonly string[]
   readonly maxAssets?: number; readonly assetConcurrency?: number; readonly maxTurnsPerBranch?: number
   readonly maxConcurrentBranches?: number; readonly maxForkDepth?: number; readonly compileMaxDepth?: number
@@ -350,6 +351,7 @@ class Option7Engine implements Option7ToolContext {
       serviceOriginMap: this.serviceOriginMap, hasSourceTools: this.hasSourceTools,
       authXRayBrief: this.authXRayState.brief,
       ...(asset.codeAuditHypotheses?.length ? { codeAuditHypotheses: asset.codeAuditHypotheses } : {}),
+      ...(this.deps.runtimeServerActions?.length ? { runtimeServerActions: this.deps.runtimeServerActions } : {}),
       preInlinedCodeSlices, browserEndpointsCount: this.browserEndpointCount,
     })
     const act = this.activityFor(asset.assetId)

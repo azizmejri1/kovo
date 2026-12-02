@@ -10,7 +10,12 @@ import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityI
 import type { AuthXRayReport } from './auth-xray.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import type { EvidenceBusEvent } from './evidence-bus.ts'
+import { SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import {
+  applyBasePath, enrichHypothesesWithServerActions, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
+  type RuntimeServerAction,
+} from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 import type { AuthXRayCodeSlice } from './source-tools.ts'
 import type { CodeGuidedHypothesis, HypothesisEvidenceSource, VerificationHint } from './whitebox-app-auditor.ts'
@@ -24,6 +29,7 @@ export interface AssetOwnerSystemPromptInput {
   readonly hasSourceTools?: boolean
   readonly authXRayBrief?: string
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
+  readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly preInlinedCodeSlices?: readonly AuthXRayCodeSlice[]
   readonly browserEndpointsCount?: number
   readonly maxChars?: number
@@ -103,7 +109,7 @@ export function renderWritePersonaRetryHint(input: WritePersonaRetryHintInput): 
   return `HTTP ${input.status} on ${method} ${input.pathTemplate} as '${input.principalId}'. Retry this mutation with a write-capable allowed persona: ${writeCandidates.join(', ')}.`
 }
 
-type DossierHypothesis = CodeAuditHypothesis & Partial<Pick<CodeGuidedHypothesis, 'appId' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint'>>
+type DossierHypothesis = CodeAuditHypothesis & Partial<Pick<CodeGuidedHypothesis, 'appId' | 'basePath' | 'anomalyKind' | 'authStrength' | 'relatedFiles' | 'evidenceSource' | 'authState' | 'verificationHint'>>
 
 const EVIDENCE_PRIORITY_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = {
   sca_config: 4, sibling_diff: 3, static_matrix: 2, llm_audit: 1,
@@ -144,20 +150,51 @@ function formatVerificationHintLine(hint: VerificationHint): string | undefined 
   return parts.length > 0 ? `  verify_hint: ${parts.join(' | ').slice(0, 380)}` : undefined
 }
 
-function renderCodeAuditHypothesisLines(hypotheses: readonly CodeAuditHypothesis[], liveOrigins: readonly string[] = []): string[] {
-  const ordered = selectOriginMatchedHypotheses(hypotheses, liveOrigins)
+const NEXT_ACTION_USAGE_RULE =
+  'Next.js Server Actions: ALWAYS send the exact 40-character hex hash in the Next-Action header (POST <pagePath> with Accept: text/x-component, Content-Type: text/plain;charset=UTF-8, and JSON array body []), NEVER the JS function name!'
+
+function isHeaderPresenceOrGatewayHypothesis(h: DossierHypothesis): boolean {
+  if (h.anomalyKind === 'missing_gateway_vs_siblings' || h.authStrength === 'header_presence_only') return true
+  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
+  if (auth.includes('header_presence_only') || auth.includes('missing_gateway_vs_siblings')) return true
+  const detail = typeof h.detail === 'string' ? h.detail.toLowerCase() : ''
+  return detail.includes('header_presence_only') || detail.includes('missing_gateway_vs_siblings')
+}
+
+function hasServerActionHint(h: DossierHypothesis): boolean {
+  if (h.verificationHint?.actionId) return true
+  if (h.verificationHint?.requiredHeaders?.some(hdr => hdr.toLowerCase().startsWith('next-action'))) return true
+  return Boolean(h.routeOrAction?.toLowerCase().includes('next-action') || h.pathTemplate?.startsWith('action:'))
+}
+
+function renderCodeAuditHypothesisLines(
+  hypotheses: readonly CodeAuditHypothesis[],
+  liveOrigins: readonly string[] = [],
+  runtimeServerActions?: readonly RuntimeServerAction[],
+): string[] {
+  const enriched = enrichHypothesesWithServerActions(hypotheses, runtimeServerActions)
+  const ordered = selectOriginMatchedHypotheses(enriched, liveOrigins)
   if (ordered.length === 0) return []
+  const shown = ordered.slice(0, MAX_HYPOTHESES_RENDERED)
+  const basePaths = [...new Set(shown.map(h => normalizeBasePath(h.basePath)).filter(Boolean))]
   const lines: string[] = [
     '## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)',
     'Verify these concrete code-guided verification dossiers FIRST using read_source (up to 250 lines / sibling appRoot files) + http_send + hmac_sign/duplicateKeyEntries/race_burst + verify_chain:',
   ]
-  for (let i = 0; i < Math.min(ordered.length, MAX_HYPOTHESES_RENDERED); i += 1) {
-    const h = ordered[i]!
-    const routePart = h.routeOrAction || (h.pathTemplate ? `${h.method ?? ''} ${h.pathTemplate}`.trim() : '')
+  if (basePaths.length > 0) {
+    lines.push(`Active app basePath(s): ${basePaths.join(', ')} — ALWAYS preserve the basePath prefix on every live HTTP probe to that app (e.g. ${basePaths[0]}/api/...; never strip it and never double-prefix it).`)
+  }
+  if (shown.some(hasServerActionHint)) lines.push(NEXT_ACTION_USAGE_RULE)
+  for (let i = 0; i < shown.length; i += 1) {
+    const h = shown[i]!
+    const bp = normalizeBasePath(h.basePath)
+    const renderedPath = h.pathTemplate ? (bp ? applyBasePath(bp, h.pathTemplate) : h.pathTemplate) : undefined
+    const routePart = h.routeOrAction || (renderedPath ? `${h.method ?? ''} ${renderedPath}`.trim() : '')
     const locPart = h.file ? `${h.file}${typeof h.line === 'number' && h.line > 0 ? `:${h.line}` : ''}` : ''
     const meta: string[] = []
     if (locPart) meta.push(locPart)
     if (h.appId) meta.push(`app=${h.appId}`)
+    if (bp) meta.push(`basePath=${bp}`)
     if (h.evidenceSource) meta.push(`source=${h.evidenceSource}`)
     if (h.authState) meta.push(`authState=${h.authState}`)
     if (h.sinkKind) meta.push(`sink=${h.sinkKind}`)
@@ -173,6 +210,28 @@ function renderCodeAuditHypothesisLines(hypotheses: readonly CodeAuditHypothesis
       const hintLine = formatVerificationHintLine(h.verificationHint)
       if (hintLine) lines.push(hintLine)
     }
+    if (isHeaderPresenceOrGatewayHypothesis(h)) {
+      lines.push(`  header_probe: Header-presence-only / missing-gateway route — run anon differential: (1) control principalId="anon" with NO Authorization header (expect 401/403), then (2) variant principalId="anon" with header Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} (the ONLY synthetic Authorization sentinel allowed on anon; never send on persona arms).`)
+    }
+  }
+  return lines
+}
+
+function renderRuntimeServerActionLines(
+  actions: readonly RuntimeServerAction[] | undefined,
+  liveOrigins: readonly string[],
+): string[] {
+  if (!actions || actions.length === 0) return []
+  const originSet = new Set(liveOrigins.map(o => o.trim().toLowerCase()))
+  const valid = actions.filter(a => isHexActionId(a.actionId) && (originSet.size === 0 || originSet.has(a.origin.trim().toLowerCase())))
+  if (valid.length === 0) return []
+  const lines: string[] = [
+    '## Runtime Next.js Server Actions (Phase-0 Extracted 40-Hex Next-Action IDs)',
+    NEXT_ACTION_USAGE_RULE,
+  ]
+  for (const a of valid.slice(0, 16)) {
+    const pagePath = resolveServerActionPagePath(a)
+    lines.push(`- POST ${a.origin.trim().toLowerCase()}${pagePath} — Next-Action: ${a.actionId.trim().toLowerCase()}${a.exportName ? ` (export: ${a.exportName})` : ''}`)
   }
   return lines
 }
@@ -390,7 +449,8 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
       lines.push(`- ${svc} -> ${origins.length === 1 ? origins[0] : `probe across [${origins.join(', ')}]`}`)
     }
   }
-  if (hypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(hypotheses, liveOrigins))
+  if (hypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(hypotheses, liveOrigins, input.runtimeServerActions))
+  lines.push(...renderRuntimeServerActionLines(input.runtimeServerActions, liveOrigins))
   lines.push(`## Asset scope (${liveOrigins.length} live origin(s))`)
   for (const origin of liveOrigins.slice(0, 8)) lines.push(`- origin ${origin}`)
   lines.push('## Route surface (discovered)')

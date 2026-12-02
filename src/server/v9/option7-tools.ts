@@ -17,6 +17,7 @@ import type { ContextForkManager } from './context-fork.ts'
 import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, checkControlLessVerifyCap, recordControlLessAttackerProvenanceRejection } from './probing-helpers.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import { renderCompiledDraftHint, renderForkDirective, renderWritePersonaRetryHint } from './prompt-views.ts'
@@ -330,6 +331,7 @@ export function buildVerifyRecoveryHint(reason: string): string | undefined {
   if (r.includes('economic_conservation')) {
     return 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.'
   }
+  if (r.includes('attacker_provenance')) return ATTACKER_PROVENANCE_CONTROLLESS_HINT
   if (r.includes('missing clean denied control')) {
     return "Next step: send the exact same request as 'anon' or a lower-privilege / cross-tenant persona to record a 401/403/404 denied control on that resource, then re-run verify_chain."
   }
@@ -766,31 +768,25 @@ async function executeVerifyChain(
   if (matchedTerm && matchedTerm !== draft.terminal.exchangeId) ctx.markExchangeVerified(matchedTerm)
   ctx.counts.autoCompiledDrafts += 1
   const draftId = `draft_${ctx.counts.autoCompiledDrafts}`
+  const verifyCap = checkControlLessVerifyCap(ctx, draft)
+  if (verifyCap.blocked) {
+    return outcomeSummary({ compiled: true, draftId, verified: false, cachedDenial: true, attackerProvenanceRejects: verifyCap.count, reason: verifyCap.lastReason, nextActionHint: verifyCap.hint })
+  }
   ctx.enqueueBranchHint(branchId, renderCompiledDraftHint(draft))
   const terminalExchange = ctx.exchanges.find(exchange => exchange.exchangeId === draft.terminal.exchangeId)
   const invariant = pickInvariantForDraft(asset, draft, action.invariant, terminalExchange?.isRaceBurst === true)
   const verdict = await ctx.deps.verifier({ draft, asset, invariant, replay: ctx.deps.transport })
   const principalId = terminalExchange?.personaId ?? 'unknown'
   if (!verdict.verified) {
-    const nextActionHint = buildVerifyRecoveryHint(verdict.reason)
-    return outcomeSummary({
-      compiled: true, draftId, verified: false, reason: verdict.reason,
-      ...(nextActionHint !== undefined ? { nextActionHint } : {}),
-    })
+    const rec = recordControlLessAttackerProvenanceRejection(ctx, verifyCap.key, verifyCap.controlLess, verdict.reason)
+    const nextActionHint = rec.hint ?? buildVerifyRecoveryHint(verdict.reason)
+    return outcomeSummary({ compiled: true, draftId, verified: false, reason: verdict.reason, ...(rec.count > 0 ? { attackerProvenanceRejects: rec.count } : {}), ...(nextActionHint !== undefined ? { nextActionHint } : {}) })
   }
   const finding: Option7ConfirmedFinding = {
-    findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind,
-    principalId, draftId, summary: verdict.reason,
-    terminal: {
-      origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path,
-      impactTier: draft.terminal.impactTier,
-    },
-    verifierReason: verdict.reason,
+    findingId: `v9_finding_${ctx.confirmed.length + 1}`, assetId: asset.assetId, invariantKind: invariant.kind, principalId, draftId, summary: verdict.reason,
+    terminal: { origin: draft.terminal.origin, method: draft.terminal.method, path: draft.terminal.path, impactTier: draft.terminal.impactTier }, verifierReason: verdict.reason,
   }
   ctx.confirmed.push(finding)
-  ctx.bus.publish({
-    kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId,
-    findingId: finding.findingId, draftId, summary: verdict.reason,
-  })
+  ctx.bus.publish({ kind: 'invariant_falsified', assetId: asset.assetId, invariantKind: invariant.kind, principalId, findingId: finding.findingId, draftId, summary: verdict.reason })
   return outcomeSummary({ compiled: true, draftId, verified: true, findingId: finding.findingId, reason: verdict.reason })
 }

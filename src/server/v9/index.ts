@@ -20,6 +20,7 @@ import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from 
 import { runOption7V9Engine } from './option7-coordinator.ts'
 import { planWhiteBoxHypothesesDetailed, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import { describeWhiteBoxStaticMatrix, runWhiteBoxPipeline, WB_STATIC_MATRIX_EVENT } from './whitebox-pipeline.ts'
+import { loadRuntimeServerActionsFromStorage, type RuntimeServerAction } from './probing-helpers.ts'
 import type {
   EngineHttpRequest, EngineHttpResponse, EngineRaceBurstRequest,
   InvestigatorAction, Option7BrowserLaunch, Option7ConfirmedFinding, Option7EngineDeps, Option7FactRecord, Option7HttpTransport,
@@ -82,6 +83,7 @@ export interface V9Option7ExecutionSeam {
   readonly v9RunCodeAudit?: ((signal: AbortSignal) => Promise<unknown>) | null
   readonly v9CodeAuditTimeoutMs?: number
   readonly codeAuditHypotheses?: readonly CodeAuditHypothesis[]
+  readonly runtimeServerActions?: readonly RuntimeServerAction[]
   readonly routes?: Option7EngineDeps['routes']
   readonly allowedOrigins?: Option7EngineDeps['allowedOrigins']
   readonly assetConcurrency?: Option7EngineDeps['assetConcurrency']
@@ -278,6 +280,7 @@ async function runNativeWhiteBoxPlan(
   allowedOrigins: readonly string[],
   allowedPersonas: readonly string[],
   routes: Option7EngineDeps['routes'],
+  runtimeServerActions?: readonly RuntimeServerAction[],
 ): Promise<readonly CodeAuditHypothesis[]> {
   let stats: WhiteBoxPlanStats = { filesPacked: 0, sourceChars: 0, hypothesesCount: 0, elapsedMs: 0 }
   // Discovered live routes let multi-repo `<owner>/<repo>` roots bind to their live origin by path overlap.
@@ -292,6 +295,7 @@ async function runNativeWhiteBoxPlan(
     allowedOrigins,
     allowedPersonas,
     ...(liveRoutes.length > 0 ? { liveRoutes } : {}),
+    ...(runtimeServerActions && runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
     ...(budgetUsd !== undefined ? { budgetUsd } : {}),
     turnDriver: seam.v9TurnDriver!,
     ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
@@ -403,6 +407,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         precomputedAuthXRay = analyzeRepoAuthXRay(repoDir, knownLivePaths.length > 0 ? { knownLivePaths } : {})
       } catch { precomputedAuthXRay = null }
     }
+    const runtimeServerActions = seam.runtimeServerActions ?? loadRuntimeServerActionsFromStorage(seam.storage, runRef.id)
     let plannedHypotheses: readonly CodeAuditHypothesis[] = []
     if (repoDir && seam.v9RunCodeAudit) {
       await runCappedV9CodeAudit(seam, runRef.id)
@@ -410,6 +415,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
       plannedHypotheses = await runNativeWhiteBoxPlan(
         seam, runRef.id, repoDir, precomputedAuthXRay,
         resolveAllowedOriginsForPlan(seam, routes), resolveAllowedPersonasForPlan(seam, principals), routes,
+        runtimeServerActions,
       )
     }
     const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
@@ -428,6 +434,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
         ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
         ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
+        ...(runtimeServerActions.length > 0 ? { runtimeServerActions } : {}),
         transport: seam.v9Transport!,
         ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
         verifier: seam.v9Verifier!,
