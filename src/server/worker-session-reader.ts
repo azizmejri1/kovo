@@ -51,11 +51,103 @@ export interface WorkerSessionData {
   artifacts: WorkerShellArtifact[]
 }
 
-function summarizeArgs(args: unknown, secrets: readonly NamedSecret[]): string {
+/** Tools whose calls represent a finding proposal / kernel verification (rendered as `finding` when confirmed). */
+const FINDING_TOOLS: ReadonlySet<string> = new Set(['propose_chain_finding', 'verify_chain', 'kovo_verify'])
+/** Verification tools whose `finding` status depends on the tool result (proposals are findings on call). */
+const VERIFY_TOOLS: ReadonlySet<string> = new Set(['verify_chain', 'kovo_verify'])
+
+const strArg = (rec: Record<string, unknown>, key: string): string | undefined => {
+  const v = rec[key]
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined
+}
+const numArg = (rec: Record<string, unknown>, key: string): number | undefined => {
+  const v = rec[key]
+  return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+}
+const clip = (value: string, max: number): string => (value.length > max ? `${value.slice(0, max - 1)}…` : value)
+
+function pathOfUrl(raw: string): string {
+  try { const u = new URL(raw); return `${u.pathname}${u.search}` } catch { return raw }
+}
+
+/** Readable one-line summaries for v9 Option 7 investigator tools; `undefined` falls back to the generic shapes. */
+function summarizeV9ToolArgs(name: string, rec: Record<string, unknown>): string | undefined {
+  const actor = (): string => {
+    const principal = strArg(rec, 'principalId')
+    const cap = strArg(rec, 'capabilityId')
+    return principal ? ` [${principal}]` : cap ? ` [cap:${cap}]` : ''
+  }
+  switch (name) {
+    case 'http_send': {
+      const method = (strArg(rec, 'method') ?? 'GET').toUpperCase()
+      const path = strArg(rec, 'path') ?? strArg(rec, 'pathAndQuery') ?? '/'
+      return `${method} ${path}${actor()}`
+    }
+    case 'race_burst': {
+      const method = (strArg(rec, 'method') ?? 'POST').toUpperCase()
+      const count = numArg(rec, 'count')
+      return `race${count !== undefined ? ` ×${count}` : ''} ${method} ${pathOfUrl(strArg(rec, 'url') ?? '/')}${actor()}`
+    }
+    case 'verify_chain': {
+      const parts = [
+        `terminal=${strArg(rec, 'terminalExchangeId') ?? 'auto'}`,
+        strArg(rec, 'invariant') ? `invariant=${clip(strArg(rec, 'invariant')!, 80)}` : '',
+        strArg(rec, 'hypothesis') ? `hypothesis="${clip(strArg(rec, 'hypothesis')!, 160)}"` : '',
+      ]
+      return parts.filter(Boolean).join(' ')
+    }
+    case 'kovo_verify': {
+      const title = strArg(rec, 'title')
+      const scriptPath = strArg(rec, 'scriptPath')
+      const script = strArg(rec, 'script')
+      const source = scriptPath ? `script=${scriptPath}` : script ? `inline script (${script.split('\n').length} lines)` : ''
+      return [title ? `title="${clip(title, 160)}"` : '', source].filter(Boolean).join(' ') || undefined
+    }
+    case 'read_source': {
+      const path = strArg(rec, 'path') ?? '?'
+      const start = numArg(rec, 'startLine')
+      const end = numArg(rec, 'endLine')
+      return start !== undefined ? `${path}:${start}${end !== undefined ? `-${end}` : ''}` : path
+    }
+    case 'grep_source': {
+      const prefix = strArg(rec, 'pathPrefix')
+      return `"${clip(strArg(rec, 'query') ?? '', 120)}"${prefix ? ` in ${prefix}` : ''}`
+    }
+    case 'fork_branch': {
+      const directive = strArg(rec, 'directive')
+      return `${clip(strArg(rec, 'reason') ?? 'fork', 160)}${directive ? ` → ${clip(directive, 120)}` : ''}`
+    }
+    case 'hmac_sign': {
+      const alg = strArg(rec, 'algorithm')
+      return `capability=${strArg(rec, 'capabilityId') ?? '?'}${alg ? ` ${alg}` : ''}`
+    }
+    case 'complete':
+      return clip(strArg(rec, 'summary') ?? 'complete', 240)
+    default:
+      return undefined
+  }
+}
+
+/** True when a verification tool result reports a confirmed / verified outcome. */
+function verificationConfirmed(resultText: string): boolean {
+  const trimmed = resultText.trim()
+  if (!trimmed.startsWith('{')) return false
+  try {
+    const out = JSON.parse(trimmed) as Record<string, unknown>
+    if (out.ok === false) return false
+    return out.verified === true || out.confirmed === true || out.status === 'confirmed' || out.status === 'verified'
+  } catch {
+    return false
+  }
+}
+
+function summarizeArgs(args: unknown, secrets: readonly NamedSecret[], toolName = ''): string {
   if (args == null) return ''
   if (typeof args === 'string') return redact(args, secrets).slice(0, 320)
   if (typeof args === 'object' && !Array.isArray(args)) {
     const rec = args as Record<string, unknown>
+    const v9 = summarizeV9ToolArgs(toolName, rec)
+    if (v9 !== undefined) return redact(v9, secrets).slice(0, 320)
     if (typeof rec.command === 'string') return redact(rec.command, secrets).slice(0, 320)
     if (typeof rec.method === 'string' && typeof rec.origin === 'string') {
       const path = typeof rec.pathAndQuery === 'string' ? rec.pathAndQuery : '/'
@@ -81,22 +173,24 @@ function summarizeArgs(args: unknown, secrets: readonly NamedSecret[]): string {
   return redact(String(args), secrets).slice(0, 320)
 }
 
+function joinResultContent(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(part => {
+      if (typeof part === 'string') return part
+      if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+        return (part as { text: string }).text
+      }
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
 function extractResultText(content: unknown, secrets: readonly NamedSecret[]): string {
-  if (typeof content === 'string') return redact(content, secrets).slice(0, 1200)
-  if (Array.isArray(content)) {
-    const joined = content
-      .map(part => {
-        if (typeof part === 'string') return part
-        if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
-          return (part as { text: string }).text
-        }
-        return ''
-      })
-      .filter(Boolean)
-      .join('\n')
-    return redact(joined, secrets).slice(0, 1200)
-  }
-  return ''
+  const joined = joinResultContent(content)
+  return joined ? redact(joined, secrets).slice(0, 1200) : ''
 }
 
 export function readWorkerSession(storage: Store, runId: string, workerId: string): WorkerSessionData {
@@ -157,8 +251,8 @@ export function readWorkerSession(storage: Store, runId: string, workerId: strin
                 const tc: WorkerSessionToolCall = {
                   id: callId,
                   name: block.name,
-                  argsPreview: summarizeArgs(block.arguments, secrets),
-                  status: block.name === 'propose_chain_finding' ? 'finding' : 'pending',
+                  argsPreview: summarizeArgs(block.arguments, secrets, block.name),
+                  status: FINDING_TOOLS.has(block.name) && !VERIFY_TOOLS.has(block.name) ? 'finding' : 'pending',
                 }
                 tools.push(tc)
                 toolByCallId.set(callId, tc)
@@ -180,10 +274,11 @@ export function readWorkerSession(storage: Store, runId: string, workerId: strin
             const target = toolByCallId.get(callId)
             if (target) {
               const isErr = Boolean(msg.isError)
-              if (isErr) target.status = 'error'
-              else if (target.name !== 'propose_chain_finding') target.status = 'ok'
-              if (typeof msg.durationMs === 'number') target.durationMs = msg.durationMs
               const preview = extractResultText(msg.content, secrets)
+              if (isErr) target.status = 'error'
+              else if (VERIFY_TOOLS.has(target.name)) target.status = verificationConfirmed(joinResultContent(msg.content)) ? 'finding' : 'ok'
+              else if (!FINDING_TOOLS.has(target.name)) target.status = 'ok'
+              if (typeof msg.durationMs === 'number') target.durationMs = msg.durationMs
               if (preview) target.resultPreview = preview.slice(0, 600)
             }
           }

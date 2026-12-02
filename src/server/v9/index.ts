@@ -13,7 +13,9 @@
  */
 import type { CodeAuditHypothesis } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, type AuthXRayReport } from './auth-xray.ts'
+import type { NamedSecret } from '../redact.ts'
 import { computeV9DeadlineMs } from './live-adapters.ts'
+import { createV9DurableTranscriptWriter, type V9DurableTranscriptWriter } from './live-transcript-writer.ts'
 import { shouldUseV9Option7Engine, runOption7V9Engine } from './option7-coordinator.ts'
 import { planWhiteBoxHypotheses, type WhiteBoxPlanInput, type WhiteBoxPlanStats } from './whitebox-planner.ts'
 import type {
@@ -30,6 +32,8 @@ export type {
   Option7ModelClient, Option7RaceTransport, Option7RunResult, Option7ToolMixCounts, Option7TurnDriver, Option7TurnRequest, Option7VerifyRequest,
   Option7Verifier, Option7VerifyVerdict, Option7Wave2Stats,
 }
+export { createV9DurableTranscriptWriter }
+export type { Option7AssistantOutput, Option7TurnEntry, Option7TurnRecord, V9DurableTranscriptWriter, V9DurableTranscriptWriterOptions } from './live-transcript-writer.ts'
 export { triageCrownJewelAssets } from './asset-triage.ts'
 export type { AssetTriageInput, CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityInvariantKind } from './asset-triage.ts'
 export { EvidenceBus } from './evidence-bus.ts'
@@ -90,6 +94,15 @@ export interface V9Option7ExecutionSeam {
   readonly signal?: AbortSignal
   readonly shouldStop?: () => string | null
   readonly onFact?: Option7EngineDeps['onFact']
+  /** Live per-turn observer (fired right after the turn is queued to the durable transcript). */
+  readonly onTurn?: Option7EngineDeps['onTurn']
+  /**
+   * Durable worker transcript sink: when set, every turn is persisted to
+   * `<directory>/agent-sessions/<sessionId>.sqlite` (the worker assignment's session) so the
+   * Workflow UI worker drill-in (`readWorkerSession`) can render it. The writer is opened and
+   * closed by `maybeRunV9Option7Engine` itself.
+   */
+  readonly transcript?: { readonly directory: string; readonly sessionId: string; readonly secrets?: readonly NamedSecret[] } | null
   readonly getMetrics?: () => {
     readonly probesSent: number
     readonly costUsd: number
@@ -302,6 +315,27 @@ async function runNativeWhiteBoxPlan(
   return planned
 }
 
+/** Open the durable worker transcript when the seam names a session (never throws; failures become one run event). */
+function openV9Transcript(seam: V9Option7ExecutionSeam, runId: string): V9DurableTranscriptWriter | null {
+  const t = seam.transcript
+  if (!t || !t.directory || !t.sessionId) return null
+  return createV9DurableTranscriptWriter({
+    directory: t.directory, sessionId: t.sessionId, ...(t.secrets ? { secrets: t.secrets } : {}),
+    onError: message => {
+      try { seam.storage.event(runId, 'v9.option7.transcript_error', `Option 7 v9 durable transcript degraded: ${message}`, { sessionId: t.sessionId }) } catch { /* ignore */ }
+    },
+  })
+}
+
+/** Durable transcript row first, then the live observer; `undefined` when neither is configured. */
+function composeOnTurn(transcript: V9DurableTranscriptWriter | null, observer: Option7EngineDeps['onTurn']): Option7EngineDeps['onTurn'] {
+  if (!transcript && !observer) return undefined
+  return record => {
+    transcript?.recordTurn(record)
+    observer?.(record)
+  }
+}
+
 /**
  * Production cutover hook. Returns `null` (v8 threat modeling continues unchanged) when the
  * engine is opted out via `KOVO_V9_ENGINE=0`, or when this Execution does not provide the v9
@@ -355,27 +389,34 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
     }
     const storedHypotheses = seam.codeAuditHypotheses === undefined ? loadCodeAuditHypothesesFromStorage(seam.storage, runRef.id) : []
     const codeAuditHypotheses = seam.codeAuditHypotheses ?? [...plannedHypotheses, ...storedHypotheses]
-    const result = await runOption7V9Engine({
-      runId: runRef.id,
-      routes,
-      ...resolveV9RunBudget(seam, runRef.id, startedAt),
-      ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
-      ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
-      ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
-      principals,
-      ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
-      ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
-      ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
-      transport: seam.v9Transport!,
-      ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
-      verifier: seam.v9Verifier!,
-      turnDriver: seam.v9TurnDriver!,
-      ...(repoDir !== null ? { repoDir } : {}),
-      ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
-      ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
-      ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
-    })
-    return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
+    const transcript = openV9Transcript(seam, runRef.id)
+    const onTurn = composeOnTurn(transcript, seam.onTurn)
+    try {
+      const result = await runOption7V9Engine({
+        runId: runRef.id,
+        routes,
+        ...resolveV9RunBudget(seam, runRef.id, startedAt),
+        ...(seam.allowedOrigins !== undefined ? { allowedOrigins: seam.allowedOrigins } : {}),
+        ...(seam.assetConcurrency !== undefined ? { assetConcurrency: seam.assetConcurrency } : {}),
+        ...(seam.maxTurnsPerBranch !== undefined ? { maxTurnsPerBranch: seam.maxTurnsPerBranch } : {}),
+        principals,
+        ...(seam.principalScopePolicy !== undefined ? { principalScopePolicy: seam.principalScopePolicy } : {}),
+        ...(precomputedAuthXRay ? { precomputedAuthXRay } : {}),
+        ...(codeAuditHypotheses.length > 0 ? { codeAuditHypotheses } : {}),
+        transport: seam.v9Transport!,
+        ...(seam.v9RaceTransport ? { raceTransport: seam.v9RaceTransport } : {}),
+        verifier: seam.v9Verifier!,
+        turnDriver: seam.v9TurnDriver!,
+        ...(repoDir !== null ? { repoDir } : {}),
+        ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
+        ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
+        ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
+        ...(onTurn ? { onTurn } : {}),
+      })
+      return { result, codeAuditHypothesesCount: codeAuditHypotheses.length }
+    } finally {
+      await transcript?.close()
+    }
   })()
   return execution
     .then(({ result, codeAuditHypothesesCount }) => {
