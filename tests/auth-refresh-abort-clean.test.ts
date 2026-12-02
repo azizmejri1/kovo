@@ -23,18 +23,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import {
-  BrowserRefreshAbortedError,
-  isBrowserRefreshAbortedError,
   type PlaywrightBrowserLike,
   type PlaywrightContextLike,
   type PlaywrightPageLike,
   type PlaywrightStorageState,
 } from '../src/server/boundary/auth/browser-session-auth.ts'
+import { PersonaAuthManager, PersonaSessionPool } from '../src/server/boundary/auth/persona-auth.ts'
 import {
+  BrowserRefreshAbortedError,
+  isBrowserRefreshAbortedError,
   isPersonaRefreshCancellation,
-  PersonaAuthManager,
-  PersonaSessionPool,
-} from '../src/server/boundary/auth/persona-auth.ts'
+} from '../src/server/boundary/auth/refresh-abort.ts'
 import { createBrowserSessionPersona } from '../src/server/boundary/custody/vault.ts'
 import type { MintedPersonaSession } from '../src/server/boundary/custody/vault.ts'
 import { GlobalKillSwitch, KillSwitchTrippedError } from '../src/server/kill-switch.ts'
