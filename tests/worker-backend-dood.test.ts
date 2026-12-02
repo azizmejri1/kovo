@@ -466,6 +466,15 @@ test('packaging artifacts (Dockerfile, .dockerignore, docker-compose.yml, docker
   assert.match(compose, /KOVO_WORKER_AUTO_PULL:\s*"1"/)
   assert.match(compose, /kovo_data:/)
   assert.match(compose, /kovo_scratch:/)
+  // Least privilege: the socket proxy refuses `docker exec` (HTTP 403), and the worker backend must
+  // never need it (session IPC via the /kovo-ipc mount, in-band scratch reset, attached verify bridge).
+  const proxyBlock = /\n  docker-proxy:\n([\s\S]*?)\n  [a-z][\w-]*:\n/.exec(compose)?.[1] ?? ''
+  assert.match(proxyBlock, /\n\s+EXEC:\s*"0"/, 'docker-proxy must keep EXEC: "0"')
+  assert.doesNotMatch(proxyBlock, /\n\s+EXEC:\s*"?1"?/, 'docker-proxy must never enable EXEC')
+  for (const file of ['src/server/runtime/sandbox/worker-backend.ts', 'src/server/runtime/sandbox/run-container-pool.ts', 'src/server/runtime/sandbox/worker-ipc.ts']) {
+    const source = readFileSync(join(repoRoot, file), 'utf8')
+    assert.doesNotMatch(source, /\[\s*(?:'container',\s*)?'exec'/, `${file} must not build a docker exec command`)
+  }
 
   assert.match(workflow, /packages:\s*write/)
   assert.match(workflow, /attestations:\s*write/)

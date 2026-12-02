@@ -1,20 +1,20 @@
 import type { ChildProcess } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { chmodSync, chownSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
 import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { registerRunDisposer } from '../../run-disposers.ts'
-import {
-  VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_ENV,
-  VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME,
-} from '../../verify-claims.ts'
+import { VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_NAME } from '../../verify-claims.ts'
 
 /** Container mount point for per-run warm `kovo_verify` RPC roots (readonly bind mount). */
 export const VERIFY_ROOT_CONTAINER_DIR = '/kovo-verify-root'
 
-/** Long-lived minimal keepalive for `--entrypoint node` inside a per-run warm verify container. */
-export const RUN_VERIFY_KEEPALIVE_SCRIPT =
-  'const stop=()=>process.exit(0);process.on("SIGTERM",stop);process.on("SIGINT",stop);setInterval(()=>{},60000)'
+/** Max in-flight `verify` requests multiplexed onto one per-run verify bridge (excess is refused). */
+const MAX_VERIFY_MUX_INFLIGHT = 32
+/** Upper bound for one NDJSON line from the shared verify bridge (spilled payloads arrive as refs). */
+const MAX_VERIFY_MUX_LINE_BYTES = 64 * 1024
 
 export interface RunVerifyResourceOptions { memoryMb?: number; cpus?: number; pidsLimit?: number; tmpfsMb?: number }
 
@@ -27,6 +27,9 @@ export interface RunVerifyAttemptLease {
   readonly containerTokenFile: string
   readonly containerContextFile: string
   readonly reusedContainer: boolean
+  /** Host dir mounted at `/kovo-ipc` in the verify container (spilled responses are read here). */
+  readonly ipcDir: string
+  /** Open this attempt's channel on the shared attached bridge (throws when the bridge is gone). */
   spawnBridge(): ChildProcess
   release(): Promise<void>
 }
@@ -42,10 +45,13 @@ export interface RunContainerPoolStats {
 export interface RunContainerPoolOptions {
   readonly maxRuns: number
   readonly docker: (args: string[], signal: AbortSignal, input?: string) => Promise<string>
-  readonly buildVerifyCreateArgs: (input: { name: string; runKey: string; verifyRootHostDir: string; options?: RunVerifyResourceOptions }) => string[]
-  readonly spawnExec: (containerName: string, execArgs: string[]) => ChildProcess
+  readonly buildVerifyCreateArgs: (input: { name: string; runKey: string; verifyRootHostDir: string; ipcDir: string; options?: RunVerifyResourceOptions }) => string[]
+  /** `docker container start --attach --interactive <name>` (never `docker exec`). */
+  readonly spawnAttached: (containerName: string) => ChildProcess
   readonly allocateVerifyRootDir: (runKey: string) => string
   readonly disposeVerifyRootDir: (dir: string) => void
+  readonly allocateIpcDir: () => string
+  readonly disposeIpcDir: (dir: string) => void
   readonly trackContainer: (name: string) => void
   readonly untrackContainer: (name: string) => void
   readonly onRunDisposed?: (runId: string) => void
@@ -56,9 +62,12 @@ interface RunVerifySlot {
   readonly runKey: string
   readonly containerName: string
   readonly verifyRootHostDir: string
+  readonly ipcDir: string
+  mux?: VerifyBridgeMux
   readyPromise: Promise<void>
   ready: boolean
   retired: boolean
+  destroyed: boolean
   activeAttempts: number
   attemptsServed: number
 }
@@ -142,10 +151,148 @@ async function bridgeAttemptRpcDir(sourceRpcDir: string, hostAttemptDir: string)
   })())
 }
 
+type MuxChannel = EventEmitter & { stdin: Writable; stdout: PassThrough; stderr: PassThrough; kill: () => boolean }
+
+/**
+ * Multiplexes concurrent `kovo_verify` attempts over ONE attached `bridge.ts --session` stdio stream.
+ * Each attempt gets a virtual ChildProcess-shaped channel; requests are forwarded verbatim and replies
+ * are routed strictly by their unique `msg.id`. Only `verify` ops cross the shared bridge (other ops
+ * are refused locally) and a channel's `shutdown` never reaches the shared bridge. Closing a channel
+ * with requests still in flight reports `onAbandon` so the pool retires the container (killing the
+ * orphaned proof process) once the remaining attempts drain.
+ */
+export class VerifyBridgeMux {
+  private readonly routes = new Map<string, MuxChannel & { inflight: Set<string> }>()
+  private readonly channels = new Set<MuxChannel & { inflight: Set<string> }>()
+  private readonly waiters = new Map<string, (alive: boolean) => void>()
+  private stdoutBuf = ''
+  private exitCode: number | null = null
+  dead = false
+
+  private readonly child: ChildProcess
+  private readonly hooks: { onExit: () => void; onAbandon: () => void }
+
+  constructor(child: ChildProcess, hooks: { onExit: () => void; onAbandon: () => void }) {
+    this.child = child
+    this.hooks = hooks
+    child.stdin?.on('error', () => { /* EPIPE after exit is reported through `close`. */ })
+    child.stdout?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk: string) => this.onStdout(chunk))
+    child.stderr?.resume()
+    child.once('close', code => this.onExit(typeof code === 'number' ? code : null))
+    child.once('error', () => this.onExit(null))
+  }
+
+  /** Liveness handshake: any reply (even "unsupported op" from an older image) proves the bridge reads stdin. */
+  ready(signal: AbortSignal): Promise<void> {
+    const id = `ready-${randomUUID()}`
+    return new Promise<void>((resolve, reject) => {
+      const fail = () => { this.waiters.delete(id); reject(new Error('Per-run verify bridge did not become ready.')) }
+      if (this.dead) return fail()
+      signal.addEventListener('abort', fail, { once: true })
+      this.waiters.set(id, alive => {
+        signal.removeEventListener('abort', fail)
+        if (alive) { this.waiters.delete(id); resolve() } else fail()
+      })
+      this.child.stdin?.write(JSON.stringify({ id, op: 'ping' }) + '\n')
+    })
+  }
+
+  private onStdout(chunk: string): void {
+    this.stdoutBuf += chunk
+    let nl = this.stdoutBuf.indexOf('\n')
+    while (nl !== -1) {
+      const line = this.stdoutBuf.slice(0, nl)
+      this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
+      this.route(line)
+      nl = this.stdoutBuf.indexOf('\n')
+    }
+    if (Buffer.byteLength(this.stdoutBuf) > MAX_VERIFY_MUX_LINE_BYTES) {
+      this.stdoutBuf = ''
+      try { this.child.kill() } catch { /* ignore */ }
+    }
+  }
+
+  private route(line: string): void {
+    let id: unknown
+    try { id = (JSON.parse(line) as { id?: unknown }).id } catch { return }
+    if (typeof id !== 'string') return
+    const waiter = this.waiters.get(id)
+    if (waiter) return waiter(true)
+    const channel = this.routes.get(id)
+    if (!channel) return
+    this.routes.delete(id)
+    channel.inflight.delete(id)
+    channel.stdout.write(line + '\n')
+  }
+
+  private onExit(code: number | null): void {
+    if (this.dead) return
+    this.dead = true
+    this.exitCode = code
+    for (const waiter of [...this.waiters.values()]) waiter(false)
+    this.waiters.clear()
+    for (const channel of [...this.channels]) this.closeChannel(channel, false)
+    this.hooks.onExit()
+  }
+
+  private closeChannel(channel: MuxChannel & { inflight: Set<string> }, abandoned: boolean): void {
+    if (!this.channels.delete(channel)) return
+    for (const id of channel.inflight) this.routes.delete(id)
+    const hadInflight = channel.inflight.size > 0
+    channel.inflight.clear()
+    channel.stdout.end()
+    channel.stderr.end()
+    process.nextTick(() => channel.emit('close', this.dead ? this.exitCode : 0, null))
+    if (abandoned && hadInflight && !this.dead) this.hooks.onAbandon()
+  }
+
+  private forward(channel: MuxChannel & { inflight: Set<string> }, line: string): void {
+    let msg: { id?: unknown; op?: unknown }
+    try { msg = JSON.parse(line) as { id?: unknown; op?: unknown } } catch { return }
+    if (!msg || typeof msg.id !== 'string' || !msg.id) return
+    const reply = (payload: Record<string, unknown>) => channel.stdout.write(JSON.stringify({ id: msg.id, ...payload }) + '\n')
+    if (msg.op === 'shutdown') { reply({ ok: true }); this.closeChannel(channel, true); return }
+    if (msg.op !== 'verify') return void reply({ ok: false, error: 'Only kovo_verify runs on the shared per-run verify container.' })
+    if (this.dead || this.routes.has(msg.id)) return void reply({ ok: false, error: 'Per-run verify container is unavailable.' })
+    if (this.routes.size >= MAX_VERIFY_MUX_INFLIGHT) return void reply({ ok: false, error: 'Per-run verify container is saturated.' })
+    this.routes.set(msg.id, channel)
+    channel.inflight.add(msg.id)
+    this.child.stdin?.write(line + '\n')
+  }
+
+  /** Open a virtual ChildProcess-shaped channel for one attempt. */
+  open(): ChildProcess {
+    if (this.dead || !this.child.stdin || this.child.stdin.destroyed) throw new Error('Per-run verify bridge exited.')
+    const channel = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stderr: new PassThrough(), inflight: new Set<string>(),
+    }) as unknown as MuxChannel & { inflight: Set<string> }
+    let pending = ''
+    channel.stdin = new Writable({
+      write: (chunk: Buffer | string, _enc, cb) => {
+        pending += chunk.toString()
+        for (let nl = pending.indexOf('\n'); nl !== -1; nl = pending.indexOf('\n')) {
+          const line = pending.slice(0, nl).trim()
+          pending = pending.slice(nl + 1)
+          if (line && this.channels.has(channel)) this.forward(channel, line)
+        }
+        cb()
+      },
+    })
+    channel.kill = () => { this.closeChannel(channel, true); return true }
+    this.channels.add(channel)
+    return channel as unknown as ChildProcess
+  }
+
+  kill(): void { try { this.child.kill() } catch { /* ignore */ } }
+}
+
 /**
  * Per-run long-lived warm container pool for Layer-3 `kovo_verify` attempts.
  * Each run owns at most one hardened `--network none` verify container with `/kovo-verify-root/rpc`
- * mounted readonly; each attempt gets a fresh disjoint `<attemptId>` RPC dir & `docker exec` process.
+ * mounted readonly, running `bridge.ts --session` attached over stdio (zero `docker exec`, so it
+ * works behind a socket proxy with `EXEC: "0"`); each attempt gets a fresh disjoint `<attemptId>`
+ * RPC dir and a multiplexed channel, and the bridge forks an isolated child per `verify` op.
  */
 export class RunContainerPool {
   private readonly opts: RunContainerPoolOptions
@@ -174,10 +321,14 @@ export class RunContainerPool {
   }
 
   private async destroySlotResources(slot: RunVerifySlot): Promise<void> {
+    if (slot.destroyed) return
+    slot.destroyed = true
     this.opts.untrackContainer(slot.containerName)
+    slot.mux?.kill()
     await this.opts.docker(['container', 'rm', '--force', slot.containerName], AbortSignal.timeout(5_000)).catch(() => undefined)
     this.verifyContainersRemoved += 1
     this.opts.disposeVerifyRootDir(slot.verifyRootHostDir)
+    this.opts.disposeIpcDir(slot.ipcDir)
   }
 
   private retireSlot(slot: RunVerifySlot, force = false): Promise<void> {
@@ -202,16 +353,26 @@ export class RunContainerPool {
     }
     const containerName = 'kovo-' + randomUUID()
     const verifyRootHostDir = this.opts.allocateVerifyRootDir(runKey)
+    let ipcDir: string
+    try { ipcDir = this.opts.allocateIpcDir() } catch (error) { this.opts.disposeVerifyRootDir(verifyRootHostDir); throw error }
     const slot: RunVerifySlot = {
-      key, runKey, containerName, verifyRootHostDir,
-      readyPromise: Promise.resolve(), ready: false, retired: false, activeAttempts: 0, attemptsServed: 0,
+      key, runKey, containerName, verifyRootHostDir, ipcDir,
+      readyPromise: Promise.resolve(), ready: false, retired: false, destroyed: false, activeAttempts: 0, attemptsServed: 0,
     }
     this.runSlots.set(key, slot)
     this.opts.trackContainer(containerName)
+    // Only resource limits shape the shared container: a per-attempt `rpcMountDir` must never be baked in.
+    const resources: RunVerifyResourceOptions = { memoryMb: options?.memoryMb, cpus: options?.cpus, pidsLimit: options?.pidsLimit, tmpfsMb: options?.tmpfsMb }
     slot.readyPromise = (async () => {
-      await this.opts.docker(this.opts.buildVerifyCreateArgs({ name: containerName, runKey, verifyRootHostDir, options }), AbortSignal.timeout(15_000))
+      await this.opts.docker(this.opts.buildVerifyCreateArgs({ name: containerName, runKey, verifyRootHostDir, ipcDir, options: resources }), AbortSignal.timeout(15_000))
       this.verifyContainersCreated += 1
-      await this.opts.docker(['container', 'start', containerName], AbortSignal.timeout(10_000))
+      // `container start --attach --interactive` runs `bridge.ts --session` on stdio; the bridge exiting
+      // (crash/OOM/kill) retires the slot so the next attempt gets a fresh container or a cold fallback.
+      slot.mux = new VerifyBridgeMux(this.opts.spawnAttached(containerName), {
+        onExit: () => { void this.retireSlot(slot, true) },
+        onAbandon: () => { void this.retireSlot(slot) },
+      })
+      await slot.mux.ready(AbortSignal.timeout(15_000))
       slot.ready = true
     })().catch(async err => { await this.retireSlot(slot, true); throw err })
     return slot
@@ -250,18 +411,15 @@ export class RunContainerPool {
     const containerSocketPath = `${base}/${VERIFY_RPC_SOCKET_NAME}`
     const containerTokenFile = `${base}/${VERIFY_RPC_TOKEN_NAME}`
     const containerContextFile = `${base}/${VERIFY_RPC_CONTEXT_NAME}`
-    const execArgs = [
-      '-e', `${VERIFY_RPC_SOCKET_ENV}=${containerSocketPath}`,
-      '-e', `${VERIFY_RPC_TOKEN_ENV}=${containerTokenFile}`,
-      '-e', `${VERIFY_RPC_CONTEXT_ENV}=${containerContextFile}`,
-      slot.containerName, 'node', '--max-old-space-size=512', '/opt/kovo-worker/bridge.ts', '--session',
-    ]
     let releasePromise: Promise<void> | undefined
     const activeSlot = slot
     return {
       runKey: cleanRunKey, containerName: activeSlot.containerName, attemptId, hostAttemptDir,
-      containerSocketPath, containerTokenFile, containerContextFile, reusedContainer,
-      spawnBridge: () => this.opts.spawnExec(activeSlot.containerName, execArgs),
+      containerSocketPath, containerTokenFile, containerContextFile, reusedContainer, ipcDir: activeSlot.ipcDir,
+      spawnBridge: () => {
+        if (!activeSlot.mux || activeSlot.retired) throw new Error('Per-run verify container is unavailable.')
+        return activeSlot.mux.open()
+      },
       release: () => (releasePromise ??= (async () => {
         await releaseBridge()
         activeSlot.activeAttempts = Math.max(0, activeSlot.activeAttempts - 1)

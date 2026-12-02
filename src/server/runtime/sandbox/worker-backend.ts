@@ -10,7 +10,8 @@ import type { AnalyzerName } from '../../../../worker/analyzers.ts'
 import { isSensitiveRepoEntry } from '../../safety-primitives.ts'
 import { PTC_CONTAINER_DIR, ptcExecRequestSchema, ptcExecResultSchema, preparePtcHostDir, readPtcClientSource, type PtcExecRequest, type PtcExecResult } from '../tools/ptc-rpc.ts'
 import { SANDBOX_RUNTIMES } from './runtimes/index.ts' // W1-C SandboxRuntime SPI registry (docker + process)
-import { RUN_VERIFY_KEEPALIVE_SCRIPT, RunContainerPool, VERIFY_ROOT_CONTAINER_DIR, readVerifyContextRunId, type RunContainerPoolStats, type RunVerifyAttemptLease } from './run-container-pool.ts'
+import { WORKER_IPC_CONTAINER_DIR, emptyIpcDir, readArchivedIpcRef, readMountedIpcRef } from './worker-ipc.ts'
+import { RunContainerPool, VERIFY_ROOT_CONTAINER_DIR, readVerifyContextRunId, type RunContainerPoolStats, type RunVerifyAttemptLease } from './run-container-pool.ts'
 import { VERIFY_RPC_CONTAINER_DIR, VERIFY_RPC_CONTEXT_ENV, VERIFY_RPC_CONTEXT_NAME, VERIFY_RPC_SOCKET_ENV, VERIFY_RPC_SOCKET_NAME, VERIFY_RPC_TOKEN_ENV, VERIFY_RPC_TOKEN_NAME, prepareVerifyScript } from '../../verify/rpc/verify-rpc.ts'
 
 const pathSchema = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){0,3}$/)
@@ -849,17 +850,6 @@ const maxDockerStderrBytes = 8 * 1024
 export const MAX_WORKER_LINE_BYTES = 64 * 1024
 /** Total stdout cap for a long-lived worker session. */
 export const MAX_WORKER_OUTPUT_BYTES = 4 * 1024 * 1024
-/** Cap for a spilled (file-pointer) worker payload; larger refs are rejected as hostile. */
-export const MAX_WORKER_REF_BYTES = 8 * 1024 * 1024
-
-const workerRefPath = /^\/tmp\/kovo-ipc\/[a-f0-9-]{36}\.json$/
-const oneShotRefPath = /^\/kovo-ipc\/[a-f0-9-]{36}\.json$/
-const resultRefSchema = z.object({
-  path: z.string().regex(workerRefPath),
-  bytes: z.number().int().positive().max(MAX_WORKER_REF_BYTES),
-  sha256: z.string().regex(/^[a-f0-9]{64}$/),
-})
-const oneShotRefSchema = resultRefSchema.extend({ path: z.string().regex(oneShotRefPath) })
 
 /**
  * Resolve the supplementary host GID passed to `--group-add` so non-root container UID `10001`
@@ -882,7 +872,7 @@ export function resolveWorkerSharedGid(env: NodeJS.ProcessEnv = process.env): nu
   return null
 }
 
-/** Per-one-shot tmpfs (or per-session DooD scratch) directory mounted at `/kovo-ipc`. */
+/** Per-container host tmpfs (or DooD scratch) dir mounted at `/kovo-ipc` (one-shot and `--session`). */
 function makeOneShotIpcDir(sessionId?: string, env: NodeJS.ProcessEnv = process.env): { ipcDir: string; cleanupDir: string } {
   const hostUid = typeof process.getuid === 'function' ? process.getuid() : -1
   const ownerOnly = isContainerUid10001() || hostUid === 0
@@ -902,6 +892,12 @@ function makeOneShotIpcDir(sessionId?: string, env: NodeJS.ProcessEnv = process.
   return { ipcDir: dir, cleanupDir: dir }
 }
 
+/** Session-lifetime `/kovo-ipc` dir (cold, warm, verify containers), tracked for process-exit cleanup. */
+function allocateSessionIpcDir(prefix: string): string {
+  const { ipcDir } = makeOneShotIpcDir(`${prefix}-${randomUUID()}`)
+  trackLiveStagedRepoDir(ipcDir)
+  return ipcDir
+}
 function allocatePtcHostDir(sessionId: string, env: NodeJS.ProcessEnv = process.env): string {
   const dir = resolveDoodScratchConfig(env) ? preparePtcHostDir(prepareSessionScratchDir(sessionId, 'ptc', env)) : preparePtcHostDir()
   trackLiveStagedRepoDir(dir)
@@ -938,18 +934,6 @@ function cleanupSessionSubdir(dir: string, env: NodeJS.ProcessEnv = process.env)
       rmSync(parent, { recursive: true, force: true })
     }
   } catch { /* ignore */ }
-}
-
-function readOneShotRef(dir: string, rawRef: unknown): Record<string, unknown> {
-  const ref = oneShotRefSchema.parse(rawRef)
-  const path = join(dir, basename(ref.path))
-  const file = readFileSync(path)
-  if (file.length !== ref.bytes) throw new Error('Worker result pointer size mismatch.')
-  const digest = createHash('sha256').update(file).digest('hex')
-  if (digest !== ref.sha256) throw new Error('Worker result pointer checksum mismatch.')
-  const parsed = JSON.parse(file.toString('utf8')) as unknown
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Worker result pointer payload is invalid.')
-  return parsed as Record<string, unknown>
 }
 
 const verifySdkFiles = ['kovo_verify.ts'] as const
@@ -1168,21 +1152,6 @@ export type DockerRunner = (args: string[], signal: AbortSignal, input?: string)
 /** The real CLI executor, exported so Docker-gated tests can wrap it (e.g. force a start failure). */
 export const dockerCliRunner: DockerRunner = docker
 
-/** Binary CLI executor used to stream `docker cp` archives out of a container. */
-
-/** Fetch, size/checksum-validate and parse a tmpfs-spilled worker response from a running container. */
-async function readResultRef(container: string, rawRef: unknown, signal: AbortSignal, run: DockerRunner): Promise<Record<string, unknown>> {
-  const ref = resultRefSchema.parse(rawRef)
-  const text = await run(['exec', container, 'cat', ref.path], signal)
-  const file = Buffer.from(text, 'utf8')
-  if (file.length !== ref.bytes) throw new Error('Worker result pointer size mismatch.')
-  const digest = createHash('sha256').update(file).digest('hex')
-  if (digest !== ref.sha256) throw new Error('Worker result pointer checksum mismatch.')
-  const parsed = JSON.parse(text) as unknown
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Worker result pointer payload is invalid.')
-  return parsed as Record<string, unknown>
-}
-
 /** Session options that change the container shape; warm containers only serve exact matches. */
 export function workerOptionsSignature(options?: WorkerSessionOptions): string {
   return JSON.stringify({
@@ -1210,14 +1179,12 @@ interface ContainerArgsInput {
   sessionId?: string
   poolInstanceId?: string
   options?: WorkerSessionOptions
-  /** One-shot only: host tmpfs (or DooD scratch) dir mounted at /kovo-ipc for large-output pointers. */
+  /** Host tmpfs (or DooD scratch) dir mounted at /kovo-ipc for spilled large-output pointers. */
   ipcDir?: string
   /** Per-container host dir mounted readonly at /kovo-ptc for warm-container PTC RPC. */
   ptcHostDir?: string
   /** Per-run verify RPC root host dir mounted readonly at `/kovo-verify-root/rpc`. */
   verifyRootHostDir?: string
-  /** Optional custom container entrypoint (used by long-lived per-run verify containers). */
-  entrypoint?: string
   /** Optional environment override for sibling-container (DooD) mount resolution. */
   env?: NodeJS.ProcessEnv
 }
@@ -1619,7 +1586,7 @@ export function workerContainerCreateArgs(input: ContainerArgsInput): string[] {
     // No `--rm`: Docker's automatic removal races the explicit `rm --force` below and the
     // daemon answers "removal of container ... is already in progress", which previously
     // surfaced as a failed worker session. Explicit removal is the single mechanism.
-    'container', 'create', '--name', input.name, ...(input.entrypoint ? ['--entrypoint', input.entrypoint] : ['--interactive']), '--pull', 'never',
+    'container', 'create', '--name', input.name, '--interactive', '--pull', 'never',
     '--network', 'none', '--user', '10001:10001',
     ...(sharedGid !== null ? ['--group-add', String(sharedGid)] : []),
     '--read-only', '--cap-drop', 'ALL',
@@ -1634,8 +1601,8 @@ export function workerContainerCreateArgs(input: ContainerArgsInput): string[] {
     ...(input.ptcHostDir && !options?.rpcMountDir && !input.verifyRootHostDir ? ['--mount', resolveDoodMountArg(realpathSync(input.ptcHostDir), PTC_CONTAINER_DIR, { readonly: true, env: input.env })] : []),
     ...(input.ipcDir
       ? [
-          '--mount', resolveDoodMountArg(realpathSync(input.ipcDir), '/kovo-ipc', { readonly: false, env: input.env }),
-          '--env', 'KOVO_IPC_DIR=/kovo-ipc',
+          '--mount', resolveDoodMountArg(realpathSync(input.ipcDir), WORKER_IPC_CONTAINER_DIR, { readonly: false, env: input.env }),
+          '--env', `KOVO_IPC_DIR=${WORKER_IPC_CONTAINER_DIR}`,
         ]
       : []),
     '--label', `${assignmentNamespace}=` + input.assignmentId,
@@ -1671,11 +1638,32 @@ export function warmPoolCapacity(env: NodeJS.ProcessEnv = process.env): number {
 }
 
 /**
- * Scratch reset executed inside a pooled container before it is returned to the pool. `/tmp` is
- * the container tmpfs that backs `/evidence` and the scratch workspace, so clearing it gives the
- * next assignment a fresh filesystem without paying for a `container create` round-trip.
+ * Warm-recycle scratch contract: the bridge wipes every `/tmp` entry in-band on `shutdown{resetScratch}`
+ * (never `/repos`, `/kovo-rpc` or `/kovo-ipc`) and `container stop` discards the tmpfs. It is never run
+ * via `docker exec` (`EXEC: "0"` socket proxies answer 403). Bound on the in-band reply; a silent older
+ * bridge still gets its tmpfs discarded by `stop`.
  */
-export const WARM_SCRATCH_RESET_COMMAND = 'rm -rf /tmp/* /tmp/.[!.]* /tmp/..?* 2>/dev/null; true'
+const IN_BAND_RESET_TIMEOUT_MS = 1_500
+
+/**
+ * Warm-recycle scratch reset over the already-attached NDJSON stdio. Resolves `false` (container is
+ * discarded) when the bridge reports failure or exits without replying.
+ */
+function requestInBandScratchReset(
+  cli: ChildProcess,
+  pending: Map<string, { resolve: (value: Record<string, unknown>) => void; reject: (err: Error) => void }>,
+): Promise<boolean> {
+  return new Promise<boolean>(resolve => {
+    const id = `shutdown-${randomUUID()}`
+    const settle = (ok: boolean) => { clearTimeout(timer); pending.delete(id); resolve(ok) }
+    const timer = setTimeout(() => settle(true), IN_BAND_RESET_TIMEOUT_MS)
+    pending.set(id, { resolve: () => settle(true), reject: () => settle(false) })
+    try {
+      if (!cli.stdin || cli.stdin.writableEnded || cli.stdin.destroyed) return settle(false)
+      cli.stdin.write(JSON.stringify({ id, op: 'shutdown', resetScratch: true }) + '\n')
+    } catch { settle(false) }
+  })
+}
 
 function normalizeReposDirKey(reposDir?: string): string | undefined {
   if (!reposDir) return undefined
@@ -1784,7 +1772,7 @@ function sharedWarmPool(input: {
 /**
  * Best-effort warm session pool: pre-created `--session` containers, one per worker slot
  * (`setCapacity`), reused across assignments inside a run. A container is never started until a
- * session takes it; when the session ends cleanly the backend resets `/tmp` and returns the
+ * session takes it; when the session ends cleanly the bridge resets `/tmp` in-band and the backend returns the
  * stopped container to the pool, so the next assignment pays only a `container start` instead of
  * a cold `create`. Any create/reuse failure permanently disables the pool and callers fall back to
  * the cold create path unchanged.
@@ -1806,6 +1794,7 @@ export class WarmWorkerPool {
   private readonly idle: string[] = []
   private readonly createdAtByName = new Map<string, number>()
   private readonly ptcHostDirs = new Map<string, string>()
+  private readonly ipcHostDirs = new Map<string, string>()
   private readonly idleMaxAgeMs: number
   private readonly inflight = new Set<Promise<void>>()
   private readonly used = new Set<string>()
@@ -1873,11 +1862,15 @@ export class WarmWorkerPool {
   /** True when the pool currently owns an idle container with this name. */
   owns(name: string): boolean { return this.idle.includes(name) }
   ptcHostDirFor(name: string): string | undefined { return this.ptcHostDirs.get(name) }
+  /** Host dir bind-mounted at `/kovo-ipc` in this pooled container (spilled session responses). */
+  ipcHostDirFor(name: string): string | undefined { return this.ipcHostDirs.get(name) }
   private cleanupPtcDir(name: string): void {
     const dir = this.ptcHostDirs.get(name)
-    if (!dir) return
+    const ipcDir = this.ipcHostDirs.get(name)
     this.ptcHostDirs.delete(name)
-    disposePtcHostDir(dir)
+    this.ipcHostDirs.delete(name)
+    if (dir) disposePtcHostDir(dir)
+    disposePtcHostDir(ipcDir)
   }
 
   private cleanupRetiredPreparedRepos(): void {
@@ -1921,6 +1914,8 @@ export class WarmWorkerPool {
     const ptcHostDir = allocatePtcHostDir(`warm-ptc-${randomUUID()}`)
     this.ptcHostDirs.set(name, ptcHostDir)
     try {
+      const ipcDir = allocateSessionIpcDir('warm-ipc')
+      this.ipcHostDirs.set(name, ipcDir)
       await ensureWorkerImageAvailable(this.image, this.docker, AbortSignal.timeout(DEFAULT_WORKER_PULL_TIMEOUT_MS))
       await this.docker(workerContainerCreateArgs({
         image: this.image,
@@ -1929,7 +1924,7 @@ export class WarmWorkerPool {
         extraArgs: ['--session'],
         runLabel: this.runLabel,
         ...(this.owner ? { owner: this.owner } : {}),
-        cell: this.cell, warm: true, ownerPid: process.pid, poolInstanceId: this.instanceId, options: this.effectiveCreateOptions(), ptcHostDir,
+        cell: this.cell, warm: true, ownerPid: process.pid, poolInstanceId: this.instanceId, options: this.effectiveCreateOptions(), ptcHostDir, ipcDir,
       }), AbortSignal.timeout(15_000))
       if (this.closed) {
         await this.docker(['container', 'rm', '--force', name], AbortSignal.timeout(5_000)).catch(() => undefined)
@@ -2033,8 +2028,8 @@ export class WarmWorkerPool {
   }
 
   /**
-   * Return a cleanly stopped container to the pool. The caller has already reset `/tmp`; a
-   * container that is not stopped, or a pool that is full/disabled, is removed instead.
+   * Return a cleanly stopped container to the pool (its `/tmp` tmpfs is recreated on the next start
+   * and the host `/kovo-ipc` dir is emptied); a running container or a full/disabled pool is removed.
    */
   async release(name: string): Promise<boolean> {
     this.outstanding.delete(name)
@@ -2060,6 +2055,7 @@ export class WarmWorkerPool {
       await this.removeIdle(name)
       return false
     }
+    emptyIpcDir(this.ipcHostDirs.get(name))
     this.idle.push(name)
     this.createdAtByName.set(name, Date.now())
     this.returned += 1
@@ -2147,7 +2143,8 @@ export class LinuxWorkerBackend implements WorkerBackend {
     runId?: string
     dockerRunner?: DockerRunner
     sessionSpawner?: (name: string) => ChildProcess
-    execSpawner?: (containerName: string, execArgs: string[]) => ChildProcess
+    /** Attached spawner for per-run verify containers (defaults to `sessionSpawner`). */
+    verifyBridgeSpawner?: (containerName: string) => ChildProcess
     staleCreatedMs?: number
     foreignOwnerTtlMs?: number
     ownerPidNs?: string | null
@@ -2158,7 +2155,7 @@ export class LinuxWorkerBackend implements WorkerBackend {
     maxConcurrentVerifyContainers?: number
   } = {}) {
     const {
-      image = 'kovo-worker:v4', imageId, sourceHash, workspace, runId, dockerRunner, sessionSpawner, execSpawner,
+      image = 'kovo-worker:v4', imageId, sourceHash, workspace, runId, dockerRunner, sessionSpawner, verifyBridgeSpawner,
       staleCreatedMs, foreignOwnerTtlMs, ownerPidNs, cell, isPidAlive, readPidStartTime, maxWarmPools, maxConcurrentVerifyContainers,
     } = input
     this.verifySemaphore = new DockerVerifySemaphore(
@@ -2186,22 +2183,19 @@ export class LinuxWorkerBackend implements WorkerBackend {
     if (workspace) {
       this.owner = createHash('sha256').update(workspace.id).update('\0').update(realpathSync(workspace.directory)).digest('hex')
     }
-    const spawnExec = execSpawner
-      ?? (sessionSpawner
-        ? (name => sessionSpawner(name))
-        : ((_name, execArgs) => spawn('docker', ['container', 'exec', '--interactive', ...execArgs], { env: dockerEnv(), stdio: ['pipe', 'pipe', 'pipe'] })))
     this.runVerifyPool = new RunContainerPool({
       maxRuns: this.maxWarmPools,
       docker: this.docker,
-      buildVerifyCreateArgs: ({ name, runKey, verifyRootHostDir, options: resOpts }) => workerContainerCreateArgs({
-        image: this.image, name, assignmentId: `verify-pool-${randomUUID()}`, entrypoint: 'node',
-        extraArgs: ['-e', RUN_VERIFY_KEEPALIVE_SCRIPT], runLabel: runKey,
+      buildVerifyCreateArgs: ({ name, runKey, verifyRootHostDir, ipcDir, options: resOpts }) => workerContainerCreateArgs({
+        image: this.image, name, assignmentId: `verify-pool-${randomUUID()}`, extraArgs: ['--session'], runLabel: runKey,
         ...(this.owner ? { owner: this.owner } : {}), ...(this.cell ? { cell: this.cell } : {}),
-        warm: true, ownerPid: process.pid, poolInstanceId: this.instanceId, options: resOpts, verifyRootHostDir,
+        warm: true, ownerPid: process.pid, poolInstanceId: this.instanceId, options: resOpts, verifyRootHostDir, ipcDir,
       }),
-      spawnExec,
+      spawnAttached: verifyBridgeSpawner ?? this.spawnSession,
       allocateVerifyRootDir: () => allocateVerifyRootDir(),
       disposeVerifyRootDir: dir => disposePtcHostDir(dir),
+      allocateIpcDir: () => allocateSessionIpcDir('verify-ipc'),
+      disposeIpcDir: dir => disposePtcHostDir(dir),
       trackContainer: name => trackLiveContainer(name),
       untrackContainer: name => { liveContainers.delete(name) },
       onRunDisposed: disposedRunId => { void this.evictRunWorkSlots(disposedRunId) },
@@ -2720,8 +2714,7 @@ export class LinuxWorkerBackend implements WorkerBackend {
     const name = 'kovo-' + randomUUID()
     const timeoutMs = (job.timeoutMs ?? 60_000) + 10_000
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
-    // One-shot containers exit before a pointer can be read via `docker exec`, so mount a host
-    // tmpfs (or isolated DooD session subdir) and read the spilled payload directly (size + sha256).
+    // Spilled payloads are read from the host dir mounted at /kovo-ipc (never `docker exec`).
     const scratchSessionId = `run-${randomUUID()}`
     let cleanupDir: string | undefined
     let repoAcquisition: { mountDir: string; release: () => void } | null = null
@@ -2736,7 +2729,7 @@ export class LinuxWorkerBackend implements WorkerBackend {
       const result = await this.docker(['container', 'start', '--attach', '--interactive', name], deadline, payload)
       const parsed = JSON.parse(result) as Record<string, unknown>
       if (parsed.resultRef) {
-        return resultSchema.parse(readOneShotRef(ipc.ipcDir, parsed.resultRef))
+        return resultSchema.parse(readMountedIpcRef(ipc.ipcDir, parsed.resultRef))
       }
       return resultSchema.parse(parsed)
     } finally {
@@ -2857,20 +2850,23 @@ export class LinuxWorkerBackend implements WorkerBackend {
     if (!verifyLease) { this.activeContainers.add(name); trackLiveContainer(name) }
     let repoAcquisition: { mountDir: string; release: () => void } | null = null
     let coldPtcHostDir: string | undefined
+    let coldIpcDir: string | undefined
     let sessionPtcHostDir: string | undefined = pooled ? activePool?.ptcHostDirFor(name) : undefined
     const cleanupRepos = () => {
       const current = repoAcquisition
       repoAcquisition = null
       current?.release()
       disposePtcHostDir(coldPtcHostDir)
-      coldPtcHostDir = undefined
+      disposePtcHostDir(coldIpcDir)
+      coldPtcHostDir = undefined; coldIpcDir = undefined
     }
     const createColdSessionContainer = async (targetName: string) => {
       repoAcquisition = this.acquireReposForCall(options, `sess-${randomUUID()}`)
       const effectiveOptions = repoAcquisition ? { ...options, reposDir: repoAcquisition.mountDir } : options
       coldPtcHostDir = !options?.rpcMountDir ? allocatePtcHostDir(`ptc-${randomUUID()}`) : undefined
       sessionPtcHostDir = coldPtcHostDir
-      await this.docker(this.containerCreateArgs(targetName, assignmentId, ['--session'], effectiveOptions, undefined, coldPtcHostDir), AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+      coldIpcDir = allocateSessionIpcDir('sess-ipc')
+      await this.docker(this.containerCreateArgs(targetName, assignmentId, ['--session'], effectiveOptions, coldIpcDir, coldPtcHostDir), AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
     }
     if (!pooled && !verifyLease) {
       try {
@@ -2945,8 +2941,9 @@ export class LinuxWorkerBackend implements WorkerBackend {
         else waiter.reject(new Error(msg.error ?? 'Worker session operation failed.'))
         return
       }
-      // Oversized payload: fetch the tmpfs file pointer, validate size + sha256, then settle.
-      void readResultRef(name, msg.resultRef, AbortSignal.timeout(30_000), this.docker).then(hydrated => {
+      // Oversized payload: read the /kovo-ipc spill from the host mount, validate size + sha256, then settle.
+      const ipcDir = verifyLease?.ipcDir ?? (pooled ? activePool?.ipcHostDirFor(name) : coldIpcDir)
+      void (ipcDir ? Promise.resolve().then(() => readMountedIpcRef(ipcDir, msg.resultRef)) : readArchivedIpcRef(name, msg.resultRef, AbortSignal.timeout(30_000), this.docker)).then(hydrated => {
         pending.delete(msg.id!)
         if (hydrated.ok === false) waiter.reject(new Error(typeof hydrated.error === 'string' ? hydrated.error : 'Worker session operation failed.'))
         else waiter.resolve({ ...hydrated, id: msg.id, ok: true })
@@ -3014,20 +3011,11 @@ export class LinuxWorkerBackend implements WorkerBackend {
           && !activeSlot.retired && this.warmPools.get(activeSlot.policy) === activeSlot && pending.size === 0 && !exited
         let recycled = false
         if (reusable) {
-          // 1) Reset the tmpfs scratch while the bridge is still running; 2) stop the container
-          // (the session protocol's shutdown is advisory — the bridge can keep stdin open, so the
-          // container is explicitly stopped and then verified by the pool before reuse).
-          const reset = await this.docker(
-            ['container', 'exec', name, 'sh', '-c', WARM_SCRATCH_RESET_COMMAND],
-            AbortSignal.timeout(4_000),
-          ).then(() => true, () => false)
-          if (reset && !exited) {
-            preserveOnExit = true
-            try {
-              if (cli.stdin && !cli.stdin.writableEnded && !cli.stdin.destroyed) {
-                cli.stdin.write(JSON.stringify({ id: 'shutdown', op: 'shutdown' }) + '\n')
-              }
-            } catch { /* ignore */ }
+          // 1) In-band `shutdown{resetScratch}` over the attached stdio (zero `docker exec`); 2) stop the
+          // container, which also discards the /tmp tmpfs; the pool verifies the state before reuse.
+          preserveOnExit = true
+          const reset = await requestInBandScratchReset(cli, pending)
+          if (reset) {
             try {
               await this.docker(['container', 'stop', '--time', '1', name], AbortSignal.timeout(10_000))
             } catch { /* fall through: release() verifies the state and removes a live container */ }
