@@ -15,7 +15,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -261,7 +261,8 @@ function runChild(dir: string, files: string[], withEvents: boolean) {
 }
 
 test('attribution: batched TAP splits into per-file segments whose cases equal isolated runs', t => {
-  const dir = makeTempDir(t, 'kvel-attr-')
+  // Node reports realpaths in reporter events; hermetic TMPDIRs are often reached through a symlink.
+  const dir = realpathSync(makeTempDir(t, 'kvel-attr-'))
   const a = join(dir, 'a.test.ts')
   const b = join(dir, 'b.test.ts')
   writeFileSync(a, FILE_A)
@@ -307,8 +308,10 @@ function runRunner(testsDir: string, extraEnv: Record<string, string>) {
 
 test('runner e2e: interfering batch is re-run file-by-file isolated with exact counts; batching off matches', t => {
   const root = makeTempDir(t, 'kvel-e2e-')
+  mkdirSync(join(root, 'real-tests'))
+  // Reach the tests dir through a symlink: attribution must still match Node's realpath'd files.
   const testsDir = join(root, 'tests')
-  mkdirSync(testsDir)
+  symlinkSync(join(root, 'real-tests'), testsDir)
   // Shared module state: p1 mutates it, p2 assumes a fresh process (passes isolated, fails batched).
   writeFileSync(join(testsDir, 'shared-state.mjs'), 'export const state = { touched: 0 }\n')
   writeFileSync(

@@ -273,7 +273,7 @@ export FAST_TEST_BATCH_SEED="${KOVO_FAST_TEST_BATCH_SEED:-}"
 
 node --input-type=module <<'EOF'
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -916,9 +916,14 @@ const compileCacheDir = (process.env.FAST_TEST_COMPILE_CACHE_DIR || '').trim()
 // Shared-process batching (VELOCITY c). Classification uses only the checked-in seed timings (never
 // host history) so the batched/isolated split is deterministic across hosts. --update-timings-seed
 // forces batching off so the seed always records true per-file isolated wall times.
-const batchMod = await import(pathToFileURL(resolve(repoRoot, 'scripts/lib/fast-test-batches.mjs')).href)
+// Partial script copies (e.g. gate fixture repos) may lack the helper: degrade loudly to one process
+// per file rather than crash.
 const BATCH_REPORTER_PATH = resolve(repoRoot, 'scripts/lib/fast-test-batches.mjs')
-const batchSize = process.env.FAST_TEST_UPDATE_TIMINGS_SEED === '1'
+const batchMod = existsSync(BATCH_REPORTER_PATH) ? await import(pathToFileURL(BATCH_REPORTER_PATH).href) : null
+if (!batchMod && orderedRunFiles.length > 0) {
+  console.error('WARN: scripts/lib/fast-test-batches.mjs not found; shared-process batching and affected-first ordering disabled (one process per file)')
+}
+const batchSize = !batchMod || process.env.FAST_TEST_UPDATE_TIMINGS_SEED === '1'
   ? 0
   : batchMod.resolveBatchSize(process.env.FAST_TEST_BATCH_SIZE)
 // KOVO_FAST_TEST_BATCH_SEED overrides the classification seed (also enables batching for --tests-dir).
@@ -975,7 +980,7 @@ for (const f of orderedRunFiles) {
 // Affected-first: test files matching paths changed vs the merge base with main (plus uncommitted
 // and untracked paths) jump to the front of the queue so real regressions surface first.
 let affectedFiles = []
-if (process.env.FAST_TEST_AFFECTED_FIRST !== '0' && isDefaultTestsDir && orderedRunFiles.length > 1) {
+if (batchMod && process.env.FAST_TEST_AFFECTED_FIRST !== '0' && isDefaultTestsDir && orderedRunFiles.length > 1) {
   const gitLines = args => {
     try {
       return execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 })
@@ -994,13 +999,15 @@ if (process.env.FAST_TEST_AFFECTED_FIRST !== '0' && isDefaultTestsDir && ordered
   affectedFiles = batchMod.detectAffectedTestFiles([...changed], orderedRunFiles)
 }
 const affectedSet = new Set(affectedFiles)
-const plannedUnits = batchMod.planFastTestUnits({
-  files: orderedRunFiles,
-  classOf: f => classByFile.get(f),
-  expectedMs: f => (batchSeedOverride && seedTimings.has(f) ? seedTimings.get(f) : expectedMs(f)),
-  batchSize,
-  affected: affectedFiles,
-})
+const plannedUnits = batchMod
+  ? batchMod.planFastTestUnits({
+      files: orderedRunFiles,
+      classOf: f => classByFile.get(f),
+      expectedMs: f => (batchSeedOverride && seedTimings.has(f) ? seedTimings.get(f) : expectedMs(f)),
+      batchSize,
+      affected: affectedFiles,
+    })
+  : orderedRunFiles.map(f => ({ kind: 'isolated', files: [f], expectedMs: expectedMs(f), affected: false }))
 const batchedFileCount = plannedUnits.filter(u => u.kind === 'batch').reduce((n, u) => n + u.files.length, 0)
 const batchCount = plannedUnits.filter(u => u.kind === 'batch').length
 
@@ -1387,9 +1394,24 @@ function runBatchRaw(files, expectedTotalMs) {
 async function runBatch(unit) {
   const { files } = unit
   const raw = await runBatchRaw(files, unit.expectedMs)
-  const absToRel = new Map(files.map((f, i) => [raw.absFiles[i], f]))
+  // Node reports realpaths in `data.file`; TMPDIR/--tests-dir/worktree paths may go through symlinks
+  // (e.g. the short /tmp/kt-* bridge), so match on realpath as well as the resolved path.
+  const canon = p => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return resolve(p)
+    }
+  }
+  const absToRel = new Map()
+  files.forEach((f, i) => {
+    absToRel.set(raw.absFiles[i], f)
+    absToRel.set(canon(raw.absFiles[i]), f)
+  })
   const events = batchMod.parseBatchEventsJsonl(raw.eventsText)
-  const relEvents = events ? events.map(e => ({ ...e, file: absToRel.get(resolve(e.file || '.')) ?? '' })) : null
+  const relEvents = events
+    ? events.map(e => ({ ...e, file: absToRel.get(resolve(e.file || '.')) ?? absToRel.get(canon(e.file || '.')) ?? '' }))
+    : null
   const culprits = relEvents ? [...new Set(relEvents.filter(e => !e.ok && e.file).map(e => e.file))] : []
   const reject = reason => ({ ok: false, reason, culprits, ms: raw.ms })
   if (raw.timedOut) return reject('timeout')
