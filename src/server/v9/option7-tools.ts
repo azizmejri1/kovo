@@ -8,6 +8,7 @@
  */
 import type { CrownJewelAsset, SecurityInvariant } from './asset-triage.ts'
 import type { AuthXRayReport } from './auth-xray.ts'
+import { assertPersonaOriginScope, policyDenialOf, policyTargetOf, renderPolicyDenial, type V9PolicyTarget } from './broker-policy.ts'
 import { isAuthInfraRoute, probeNewCapabilityAgainstGrid } from './capability-matrix-prober.ts'
 import type { BrokerSendFn, CapabilityProbeOptions, CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalAutoCompileError, compileCausalReplayDraft } from './causal-autocompiler.ts'
@@ -120,7 +121,9 @@ function toolErrorSummary(tool: string, errorCode: string, message: string, hint
 }
 
 /** Convert any operational or malformed-input error into a structured JSON tool error for LLM self-correction. */
-export function formatToolError(ctx: Option7ToolContext, tool: string, err: unknown): string {
+export function formatToolError(ctx: Option7ToolContext, tool: string, err: unknown, target?: V9PolicyTarget): string {
+  const policy = policyDenialOf(ctx, err, target)
+  if (policy !== null) { const d = renderPolicyDenial(ctx, policy, target?.branchId); return toolErrorSummary(tool, d.errorCode, d.message, d.hint, d.extra) }
   if (err instanceof PrincipalScopeDeniedError) {
     ctx.counts.policyDenials += 1
     ctx.notes.push(`policy denial for principal '${err.principalId}'`)
@@ -209,7 +212,7 @@ export async function executeInvestigatorAction(
   } catch (err) {
     if (isRunStopError(ctx, err)) throw err
     ctx.notes.push(`tool '${tool}' error on ${asset.assetId}: ${(err instanceof Error ? err.message : String(err)).slice(0, 180)}`)
-    return formatToolError(ctx, tool, err)
+    return formatToolError(ctx, tool, err, policyTargetOf(branchId, action))
   }
 }
 
@@ -292,12 +295,12 @@ export function buildDiscoveredCapabilities(
     } else if (rec.transport.kind === 'bearer') {
       out.push({
         handle, kind: 'bearer', passIn: 'headers', headerName: 'Authorization', ...(source ? { source } : {}),
-        usageHint: `Pass capabilityId="${id}" or header Authorization: "Bearer ${handle}" in http_send.`,
+        usageHint: `Pass capabilityId="${id}" in http_send (never copy it into a raw Authorization header).`,
       })
     } else if (rec.transport.kind === 'cookie') {
       out.push({
         handle, kind: 'cookie', passIn: 'headers', headerName: 'Cookie', ...(source ? { source } : {}),
-        usageHint: `Pass capabilityId="${id}" or header Cookie: "${handle}" in http_send.`,
+        usageHint: `Session cookie ${handle} is broker-owned: live targets deny raw Cookie headers and cookie capabilityIds (HEADER_COOKIE_DIRECT). Authenticate via the minting persona's principalId and cite this exchange in verify_chain.`,
       })
     } else {
       const headerName = rec.transport.headerName ?? 'x-api-key'
@@ -451,6 +454,7 @@ async function executeHttpSend(
   if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
     return toolErrorSummary('http_send', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   }
+  if (capabilityId === undefined) assertPersonaOriginScope(ctx, principalId, origin)
   const headers = withCapabilityHeaders(ctx, action.headers, capabilityId)
   const query = sanitizeQueryRecord(action.query)
   const body = Array.isArray(action.duplicateKeyEntries)
@@ -589,6 +593,7 @@ async function executeRaceBurst(
   if (capabilityId !== undefined && !ctx.vault.has(capabilityId)) {
     return toolErrorSummary('race_burst', 'UNKNOWN_CAPABILITY', `unknown capabilityId '${capabilityId}'`, 'Only use capabilityIds previously minted in this run.')
   }
+  if (capabilityId === undefined) assertPersonaOriginScope(ctx, principalId, origin)
   const body = Array.isArray(action.duplicateKeyEntries) ? buildDuplicateKeyJsonBody(action.duplicateKeyEntries) : (typeof action.body === 'string' ? action.body : undefined)
   const headers = withCapabilityHeaders(ctx, action.headers, capabilityId), path = `${target.pathname}${target.search}`
   const sub = substituteRequestCapabilities(ctx.grid, { path, headers, body })

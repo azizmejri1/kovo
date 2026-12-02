@@ -34,6 +34,8 @@ export interface GridPrincipal {
   privilegeTier: 'anon' | 'low' | 'mid' | 'high' | 'service'
   authState: 'active' | 'revoked' | 'unverified'
   multiTenant: boolean
+  /** Persona `originAllowlist` (normalized origins); the broker injects this persona's credentials ONLY on these origins. */
+  originAllowlist?: string[]
 }
 
 export interface GridCapability {
@@ -269,6 +271,7 @@ export class ProxyGrid {
       privilegeTier: principal.privilegeTier,
       authState: principal.authState,
       multiTenant: principal.multiTenant === true,
+      ...(Array.isArray(principal.originAllowlist) ? { originAllowlist: [...principal.originAllowlist] } : {}),
     }
     this.principals.set(stored.id, stored)
     return stored

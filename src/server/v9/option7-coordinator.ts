@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto'
 import { triageCrownJewelAssets, type CodeAuditHypothesis, type CrownJewelAsset, type SecurityInvariant, type SecurityInvariantKind } from './asset-triage.ts'
 import { analyzeRepoAuthXRay, renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { createProxyWiredBrowserSession, type BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
+import { computeV9TotalTurnCap, isPolicyOnlySummary, V9_MAX_POLICY_ONLY_TURN_CREDIT, V9BrokerPolicyRejection } from './broker-policy.ts'
 import { isAuthInfraRoute, type BrokerSendFn, type CapabilityUnlockEvent } from './capability-matrix-prober.ts'
 import { CausalChainAutoCompiler, type BrokerExchangeRecord, type CapabilityNodeRecord, type CausalAutoCompilerOptions, type CausalChainCompileInput, type CompiledReplayDraft, type DerivedCryptoBindingRecord } from './causal-autocompiler.ts'
 import type { NamedSecret } from '../redact.ts'
@@ -99,7 +100,7 @@ export interface Option7EngineDeps {
   readonly deadlineMs?: number; readonly runStartedAtMs?: number; readonly budgetUsd?: number; readonly spentUsd?: () => number; readonly maxTotalTurns?: number
 }
 
-export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string }
+export interface Option7Wave2Stats { readonly rounds: number; readonly slices: number; readonly turns: number; readonly turnCap: number | null; readonly skippedReason?: string; readonly policyOnlyTurns?: number }
 
 export interface Option7ConfirmedFinding {
   readonly findingId: string; readonly assetId: string; readonly invariantKind: SecurityInvariantKind
@@ -136,7 +137,7 @@ const DEFAULT_ASSET_CONCURRENCY = 4, DEFAULT_TURNS_PER_BRANCH = 8, MAX_TRACE_BYT
 const WHITEBOX_PRIMED_SOURCE_CALLS_PER_ASSET = 4
 /** Wave-2 continuation gates & caps: remaining wall-clock / USD fractions, branch fan-in, slice turns, rounds, global turn scaling. */
 const WAVE2_MIN_WALL_FRACTION = 0.25, WAVE2_MIN_USD_FRACTION = 0.2, WAVE2_MAX_BRANCHES = 4, WAVE2_MAX_SLICE_TURNS = 20, WAVE2_MAX_ROUNDS = 3
-const WAVE2_MIN_TURNS_PER_BRANCH = 12, TOTAL_TURNS_PER_MINUTE = 14, MAX_TOTAL_TURNS = 420, MAX_ROUTE_DIRECTORY_ENTRIES = 24, ROUTE_DIRECTORY_PER_ORIGIN_FLOOR = 4
+const WAVE2_MIN_TURNS_PER_BRANCH = 12, MAX_ROUTE_DIRECTORY_ENTRIES = 24, ROUTE_DIRECTORY_PER_ORIGIN_FLOOR = 4
 type AssetActivity = { sourceCalls: number; sourceLimit: number; mutations: number; verifyCalls: number; nudged: boolean; verifyRejects: string[]
   mutation2xx: Set<string>; minted: Set<string>; origins: Set<string>; raceAnomalies: number; recent: string[]; wave2Slices: number; scoreAtLastSlice: number }
 const finiteNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
@@ -181,9 +182,9 @@ class Option7Engine implements Option7ToolContext {
   private readonly toolCounts = { http_send: 0, hmac_sign: 0, read_source: 0, grep_source: 0, verify_chain: 0, fork_branch: 0, race_burst: 0 }
   private readonly modelClient: Option7ModelClient | null; private readonly hasSourceTools: boolean
   private readonly activeToolNames: readonly string[]; private readonly pendingBranchHints = new Map<string, string[]>()
-  private readonly assetActivity = new Map<string, AssetActivity>()
+  private readonly assetActivity = new Map<string, AssetActivity>(); private readonly policyBlockedCaps = new Set<string>()
   private readonly assetPrefixes = new Map<string, readonly ContextMessage[]>()
-  private liveRoutes: readonly GridRoute[] = []; private startedAtMs = 0; private turnCeiling = Number.POSITIVE_INFINITY
+  private liveRoutes: readonly GridRoute[] = []; private startedAtMs = 0; private turnCeiling = Number.POSITIVE_INFINITY; private policyOnlyTurns = 0
   private wave2: { rounds: number; slices: number; turns: number; turnCap: number | null; skippedReason?: string } = { rounds: 0, slices: 0, turns: 0, turnCap: null }
   private readonly succeededGets = new Map<string, Map<string, { status: number; exchangeId: string }>>()
   private readonly verifiedExchangeIds = new Set<string>()
@@ -428,7 +429,7 @@ class Option7Engine implements Option7ToolContext {
     let settled = false
     for (let turn = 1; turn <= maxTurns; turn += 1) {
       if (this.checkStopReason() !== null) return
-      if (this.counts.turnsExecuted >= this.turnCeiling) break
+      if (this.chargedTurns() >= this.turnCeiling) break
       const unread = this.bus.drainForAsset(asset.assetId)
       if (unread.length > 0) { const digest = renderEvidenceBusDigest(unread); if (digest.length > 0) this.forks.appendDelta(branchId, { role: 'user', content: digest }) }
       const branch = this.forks.getBranch(branchId)
@@ -454,6 +455,7 @@ class Option7Engine implements Option7ToolContext {
         entries.push(toTurnEntry(callId, action.tool, cleanArgs, summary))
         if (action.tool === 'complete') settled = true
       }
+      if (entries.every(e => isPolicyOnlySummary(e.result)) && this.policyOnlyTurns < V9_MAX_POLICY_ONLY_TURN_CREDIT) this.policyOnlyTurns += 1
       this.emitTurn(base, assistant)
       const queuedHints = this.pendingBranchHints.get(branchId)
       if (queuedHints && queuedHints.length > 0) {
@@ -517,24 +519,21 @@ class Option7Engine implements Option7ToolContext {
     try { return Math.max(0, Math.min(1, (budget - (finiteNum(this.deps.spentUsd()) ?? 0)) / budget)) } catch (err) { this.notes.push(`spentUsd probe failed: ${err instanceof Error ? err.message : String(err)}`); return 0 }
   }
 
-  /** Global Wave 1 + Wave 2 turn ceiling scaled to the deadline window (30m -> ~420), or an explicit `maxTotalTurns`. */
+  /** Global Wave 1 + Wave 2 turn ceiling scaled to the deadline window AND approved-origin count (`computeV9TotalTurnCap`), or an explicit `maxTotalTurns`. */
   private totalTurnCap(): number | null {
-    const explicit = finiteNum(this.deps.maxTotalTurns)
+    const explicit = finiteNum(this.deps.maxTotalTurns), deadline = finiteNum(this.deps.deadlineMs)
     if (explicit !== undefined && explicit > 0) return Math.floor(explicit)
-    const deadline = finiteNum(this.deps.deadlineMs)
-    if (deadline === undefined) return null
-    const minutes = (deadline - (finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs)) / 60_000
-    return minutes <= 0 ? 0 : Math.min(MAX_TOTAL_TURNS, Math.floor(minutes * TOTAL_TURNS_PER_MINUTE))
+    return deadline === undefined ? null : computeV9TotalTurnCap((deadline - (finiteNum(this.deps.runStartedAtMs) ?? this.startedAtMs)) / 60_000, this.allowedOrigins.length)
   }
+  /** Turns charged against the global cap: pure policy-rejection turns are credited back (bounded by `V9_MAX_POLICY_ONLY_TURN_CREDIT`). */
+  private chargedTurns(): number { return this.counts.turnsExecuted - this.policyOnlyTurns }
 
   private wave2Gate(cap: number): string | null {
     const wall = this.remainingWallFraction()
-    if (wall === null) return 'no wall-clock deadline configured'
-    if (wall <= 0) return 'no wall-clock time remaining'
+    if (wall === null || wall <= 0) return wall === null ? 'no wall-clock deadline configured' : 'no wall-clock time remaining'
     if (wall < WAVE2_MIN_WALL_FRACTION) return `remaining wall-clock ${Math.round(wall * 100)}% < ${WAVE2_MIN_WALL_FRACTION * 100}%`
-    const usd = this.remainingUsdFraction()
-    if (usd < WAVE2_MIN_USD_FRACTION) return `remaining USD budget ${Math.round(usd * 100)}% < ${WAVE2_MIN_USD_FRACTION * 100}%`
-    if (this.counts.turnsExecuted >= cap) return `global turn cap ${cap} reached`
+    const usd = this.remainingUsdFraction(); if (usd < WAVE2_MIN_USD_FRACTION) return `remaining USD budget ${Math.round(usd * 100)}% < ${WAVE2_MIN_USD_FRACTION * 100}%`
+    if (this.chargedTurns() >= cap) return `global turn cap ${cap} reached`
     return null
   }
 
@@ -563,7 +562,7 @@ class Option7Engine implements Option7ToolContext {
         let next = 0
         const worker = async (): Promise<void> => {
           while (next < picks.length) {
-            if (this.checkStopReason() !== null || this.counts.turnsExecuted >= cap) return
+            if (this.checkStopReason() !== null || this.chargedTurns() >= cap) return
             const pick = picks[next++]!
             try { await this.runContinuation(pick.asset, pick.act, pick.score, sliceTurns, round) } catch (err) {
               if (isRunStopError(this, err)) return; this.notes.push(`wave-2 '${pick.asset.assetId}' isolated error: ${(err instanceof Error ? err.message : String(err)).slice(0, 200)}`) }
@@ -732,6 +731,7 @@ class Option7Engine implements Option7ToolContext {
 
   brokerSendFn(asset: CrownJewelAsset, principalId: string | undefined, capabilityId: string): BrokerSendFn {
     return async probeReq => {
+      if (this.policyBlockedCaps.has(capabilityId)) return { status: 0, exchangeId: '' } // broker-owned transport (e.g. Cookie): never re-send per route
       const headers = { ...probeReq.headers, ...this.capabilityHeaders(capabilityId) }
       try {
         const response = await this.deps.transport({
@@ -741,7 +741,7 @@ class Option7Engine implements Option7ToolContext {
         this.recordExchange({ origin: probeReq.origin, method: probeReq.method, path: probeReq.path, status: response.status, headers: { ...headers }, principalId, consumedCapabilities: [`cap:${capabilityId}`] })
         return { status: response.status, exchangeId: response.exchangeId, ...(response.stateMutated === true ? { stateMutated: true } : {}), ...(response.crossTenantData === true ? { crossTenantData: true } : {}) }
       } catch (err) {
-        if (isRunStopError(this, err)) throw err
+        if (isRunStopError(this, err)) throw err; if (err instanceof V9BrokerPolicyRejection) this.policyBlockedCaps.add(capabilityId)
         this.notes.push(`matrix probe skipped on ${asset.assetId} ${probeReq.method} ${probeReq.path}: ${(err instanceof Error ? err.message : String(err)).slice(0, 140)}`)
         return { status: 0, exchangeId: '' }
       }
@@ -791,7 +791,7 @@ class Option7Engine implements Option7ToolContext {
       policyDenials: this.counts.policyDenials, toolCounts: { ...this.toolCounts }, authXRaySummary,
       browserEndpointsDiscovered: browserSnapshot?.endpoints.length ?? 0,
       circuitBreakerSnapshot: this.circuit.getSnapshot(), busStats: this.bus.getStats(),
-      turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { ...this.wave2 },
+      turnsExecuted: this.counts.turnsExecuted, notes: [...this.notes], wave2: { ...this.wave2, policyOnlyTurns: this.policyOnlyTurns },
     }
   }
 }

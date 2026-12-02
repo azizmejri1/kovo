@@ -9,6 +9,7 @@ import { authorizeStateChange, type StateChangeApprovalContext } from '../bounda
 import type { BrokerAuditMeta, Grant } from '../boundary/transport/broker.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import type { Assignment, Run } from '../store.ts'
+import { findDeterministicHeaderViolation, normalizeOriginAllowlist, personaAllowsOrigin, V9BrokerPolicyRejection } from './broker-policy.ts'
 import { hostCoverageOutcome, normalizeBreakerOrigin, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
 import type { V9LiveSeamHost } from './live-adapters.ts'
 
@@ -80,13 +81,48 @@ export function buildV9Grant(host: V9LiveSeamHost, run: Run, assignmentId: strin
   }
 }
 
+/** Workflow card title for one per-origin sweep assignment: `Option 7 v9 · <hostname>` (generic title only when unparseable). */
+export function v9OriginSweepTitle(origin: string): string {
+  try { const host = new URL(origin.trim()).hostname; if (host) return `Option 7 v9 · ${host}` } catch { /* unparseable origin -> generic title */ }
+  return 'Option 7 v9 Origin Sweep'
+}
+
+const PRE_INVESTIGATION_PHASES: ReadonlySet<string> = new Set(['discovery', 'review', 'threat_model'])
+
+/** v9 starts executing: advance a running run's phase to `investigation` (as v8 does) so the Workflow top bar shows 3/5, never regressing. */
+export function markV9InvestigationPhase(host: Pick<V9LiveSeamHost, 'storage'>, run: Run): void {
+  try {
+    const fresh = host.storage.run(run.id)
+    if (fresh.status === 'running' && PRE_INVESTIGATION_PHASES.has(fresh.phase)) host.storage.updateRun(run.id, { phase: 'investigation' })
+  } catch { /* store closed / run gone: the phase is cosmetic and finalize still closes the run */ }
+}
+
+/** Grid-principal origin scope straight from the resolved persona (the same list the broker enforces). */
+export const v9PersonaOriginScope = (p: Pick<ResolvedPersona, 'originAllowlist'>): { originAllowlist: string[] } => ({ originAllowlist: normalizeOriginAllowlist(p.originAllowlist) ?? [] })
+
+/**
+ * Pre-broker admission for requests the broker is GUARANTEED to deny: a persona sent outside its `originAllowlist`, or a
+ * caller-set broker-owned header (Cookie, Host, Proxy-Authorization, ...; Authorization is left to the broker because
+ * in-run observed/self-minted bearers may be admitted). Throws `V9BrokerPolicyRejection` with zero wire bytes and zero
+ * `broker.denied` audit noise; the broker remains the authority for everything else.
+ */
+export function assertV9BrokerAdmissible(personas: ReadonlyMap<string, Pick<ResolvedPersona, 'originAllowlist'>> | undefined, origin: string,
+  personaHandle: string | undefined, headers: Readonly<Record<string, string>>): void {
+  const persona = personaHandle !== undefined ? personas?.get(personaHandle) : undefined
+  if (persona && !personaAllowsOrigin(persona.originAllowlist, origin)) {
+    throw new V9BrokerPolicyRejection({ reason: 'origin_not_in_persona_allowlist', origin, ...(personaHandle !== undefined ? { principalId: personaHandle } : {}), originAllowlist: normalizeOriginAllowlist(persona.originAllowlist) ?? [] })
+  }
+  const violation = findDeterministicHeaderViolation(headers)
+  if (violation) throw new V9BrokerPolicyRejection({ reason: violation.reason, origin, header: violation.header, ...(personaHandle !== undefined ? { principalId: personaHandle } : {}) })
+}
+
 /** Per-origin coverage at finalize: fact per probed/quarantined approved origin + closed per-asset investigation (`failed` if quarantined). */
 export function recordV9OriginCoverage(host: V9LiveSeamHost, run: Run, primary: Assignment, breaker: HostTimeoutBreaker, secrets: readonly NamedSecret[]): void {
   const stats = new Map(breaker.originStats().map(st => [st.origin, st]))
   for (const asset of run.candidates.filter(c => run.approved.includes(c.id))) {
     const st = stats.get(normalizeBreakerOrigin(asset.origin)), outcome = st ? hostCoverageOutcome(st) : ''
     if (!st || (st.responses === 0 && !st.quarantined)) continue
-    const worker = asset.id === primary.assetId ? primary : host.storage.makeWorker(run, 'investigation', asset, 'Option 7 v9 Origin Sweep', `v9 Option 7 sweep coverage for ${asset.origin}.`)
+    const worker = asset.id === primary.assetId ? primary : host.storage.makeWorker(run, 'investigation', asset, v9OriginSweepTitle(asset.origin), `v9 Option 7 sweep coverage for ${asset.origin}.`)
     if (worker !== primary) host.storage.updateWorker(worker.id, { status: st.quarantined ? 'failed' : 'complete', lease: null, leaseExpiresAt: null, outcome })
     host.storage.addFact(run, worker, { kind: 'note', origin: asset.origin, summary: `v9 origin coverage: ${outcome}`,
       data: { v9OriginStatus: st.quarantined ? 'quarantined' : 'probed', responses: st.responses, timeouts: st.timeouts }, secrets })
