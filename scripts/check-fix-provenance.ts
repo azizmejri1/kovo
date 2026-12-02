@@ -11,6 +11,16 @@
  * Also validates that any `Fixes: <ID>` trailer present on any inspected commit resolves in
  * `plans/*.md` (catching dead/typo IDs immediately).
  *
+ * `Ledger-refresh: <path>[, <path>...]` trailers (emitted by `scripts/refresh-ledger-fingerprints.ts`)
+ * are audited but NEVER exempt anything — a kernel-touching or audit-ID commit still needs `Fixes:`
+ * (or a verified `Kernel-cosmetic:`). A commit carrying the trailer fails when it:
+ *   - is malformed (empty / non repo-relative `.ts` paths);
+ *   - lists a confirmation-kernel file (kernel fingerprints re-pin only via the kernel review lane);
+ *   - does not touch `scripts/path-moves.json`;
+ *   - changes an existing entry's `astFingerprint` whose target is not listed, or lists a target whose
+ *     fingerprint did not change (the trailer must describe the ledger diff exactly);
+ *   - cannot be verified (ledger at parent/commit unreadable) — fail closed.
+ *
  * Usage:
  *   node scripts/check-fix-provenance.ts --base HEAD~1
  *   node scripts/check-fix-provenance.ts --head
@@ -56,6 +66,9 @@ export const DEFAULT_PLANS_DIR = 'plans'
 export const AUDIT_SUBJECT_ID_RE = /\b(?:R[1-4]-[CHML]-(?:\d+[a-z]?)?|R[2-3]-\d+[a-z]?)\b/gi
 
 const FIXES_TRAILER_LINE_RE = /^\s*Fixes:\s*(.*)$/gim
+const LEDGER_REFRESH_TRAILER_LINE_RE = /^\s*Ledger-refresh:[ \t]*(.*)$/gim
+const LEDGER_REFRESH_PATH_RE = /^(?![./])(?!.*(?:^|\/)\.\.?(?:\/|$))[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)*\.tsx?$/
+export const MOVE_LEDGER_FILE = 'scripts/path-moves.json'
 const EXTRA_FIX_ID_TOKEN_RE = /^(?:R[1-4]-[CHML]-\d+[a-z]?|R[2-3]-\d+[a-z]?|CQ-\d+[a-z]?|[CHML]-\d+[a-z]?)$/i
 
 export interface CommitProvenanceInput {
@@ -65,6 +78,8 @@ export interface CommitProvenanceInput {
   files: string[]
   parentSha?: string | null
   filePairs?: ReadonlyMap<string, { base: string | null; head: string | null }>
+  /** `scripts/path-moves.json` text at parent/commit (hermetic tests; read from git when absent). */
+  ledgerPair?: { base: string | null; head: string | null }
 }
 
 export interface CommitProvenanceResult {
@@ -76,6 +91,8 @@ export interface CommitProvenanceResult {
   cosmeticVerified?: boolean
   cosmeticReason?: string | null
   fixesIds: string[]
+  /** Paths listed in `Ledger-refresh:` trailers (audit only; never an exemption). */
+  ledgerRefreshFiles?: string[]
   resolvedIds: Record<string, string[]>
   unresolvedIds: string[]
   violations: string[]
@@ -233,6 +250,116 @@ export function extractFixesTrailerIds(message: string): string[] {
   return ids
 }
 
+/** Parse `Ledger-refresh:` trailers. `malformed` lists bad tokens / empty trailers. */
+export function parseLedgerRefreshTrailer(message: string): { present: boolean; files: string[]; malformed: string[] } {
+  const files: string[] = []
+  const malformed: string[] = []
+  let present = false
+  LEDGER_REFRESH_TRAILER_LINE_RE.lastIndex = 0
+  for (const match of message.matchAll(LEDGER_REFRESH_TRAILER_LINE_RE)) {
+    present = true
+    const value = (match[1] ?? '').trim()
+    const tokens = value.split(/[\s,]+/).filter(Boolean)
+    if (tokens.length === 0) malformed.push('(empty)')
+    for (const tok of tokens) {
+      if (LEDGER_REFRESH_PATH_RE.test(tok)) {
+        if (!files.includes(tok)) files.push(tok)
+      } else {
+        malformed.push(tok)
+      }
+    }
+  }
+  return { present, files: files.sort(), malformed }
+}
+
+function fingerprintsByEntry(text: string | null): Map<string, { to: string; fp: string | undefined }> | null {
+  if (text === null) return null
+  const doc = JSON.parse(text) as { moves?: unknown }
+  if (!doc || !Array.isArray(doc.moves)) throw new Error('moves[] missing')
+  const out = new Map<string, { to: string; fp: string | undefined }>()
+  for (const m of doc.moves as Array<Record<string, unknown>>) {
+    if (typeof m?.from !== 'string' || typeof m?.to !== 'string') throw new Error('entry without from/to')
+    out.set(`${m.from}\u0000${m.to}`, { to: m.to, fp: typeof m.astFingerprint === 'string' ? m.astFingerprint : undefined })
+  }
+  return out
+}
+
+function readFileAtRev(rootDir: string, rev: string, file: string): string | null {
+  try {
+    return execFileSync('git', ['-C', rootDir, 'show', `${rev}:${file}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 16 * 1024 * 1024,
+    })
+  } catch {
+    return null
+  }
+}
+
+/** Audit a `Ledger-refresh:` trailer against the commit's ledger diff (see file header). */
+export function auditLedgerRefresh(
+  commit: CommitProvenanceInput,
+  kernelFiles: ReadonlySet<string>,
+  rootDir?: string,
+): { files: string[]; violations: string[] } {
+  const parsed = parseLedgerRefreshTrailer(commit.message)
+  if (!parsed.present) return { files: [], violations: [] }
+  const short = commit.sha.slice(0, 8)
+  const violations: string[] = []
+  if (parsed.malformed.length > 0) {
+    violations.push(
+      `malformed_ledger_refresh_trailer: commit ${short} has invalid Ledger-refresh path(s): ${parsed.malformed.join(', ')} — expected "Ledger-refresh: <repo-relative .ts path>[, ...]"`,
+    )
+  }
+  const kernelListed = parsed.files.filter(f => kernelFiles.has(f))
+  if (kernelListed.length > 0) {
+    violations.push(
+      `ledger_refresh_kernel_file: commit ${short} auto-refreshes confirmation-kernel fingerprint(s) ${kernelListed.join(', ')} — kernel fingerprints re-pin only through the kernel review lane`,
+    )
+  }
+  if (!commit.files.map(normalizeRepoPath).includes(MOVE_LEDGER_FILE)) {
+    violations.push(`ledger_refresh_without_ledger_change: commit ${short} carries a Ledger-refresh trailer but does not modify ${MOVE_LEDGER_FILE}`)
+    return { files: parsed.files, violations }
+  }
+  let pair = commit.ledgerPair
+  if (!pair && rootDir) {
+    pair = {
+      base: commit.parentSha ? readFileAtRev(rootDir, commit.parentSha, MOVE_LEDGER_FILE) : null,
+      head: readFileAtRev(rootDir, commit.sha, MOVE_LEDGER_FILE),
+    }
+  }
+  let before: ReturnType<typeof fingerprintsByEntry> = null
+  let after: ReturnType<typeof fingerprintsByEntry> = null
+  try {
+    before = fingerprintsByEntry(pair?.base ?? null)
+    after = fingerprintsByEntry(pair?.head ?? null)
+  } catch (err) {
+    before = null
+    after = null
+    violations.push(`ledger_refresh_unverifiable: commit ${short} ${MOVE_LEDGER_FILE} is unparsable (${(err as Error).message})`)
+    return { files: parsed.files, violations }
+  }
+  if (!before || !after) {
+    violations.push(`ledger_refresh_unverifiable: commit ${short} cannot read ${MOVE_LEDGER_FILE} at the parent and the commit`)
+    return { files: parsed.files, violations }
+  }
+  const changedTargets = new Set<string>()
+  for (const [key, cur] of after) {
+    const prev = before.get(key)
+    if (prev && prev.fp !== cur.fp) changedTargets.add(cur.to)
+  }
+  const listed = new Set(parsed.files)
+  const unlisted = [...changedTargets].filter(t => !listed.has(t)).sort()
+  const unchanged = parsed.files.filter(f => !changedTargets.has(f))
+  if (unlisted.length > 0) {
+    violations.push(`ledger_refresh_unlisted_fingerprint: commit ${short} changes astFingerprint for unlisted target(s): ${unlisted.join(', ')}`)
+  }
+  if (unchanged.length > 0) {
+    violations.push(`ledger_refresh_stale_listing: commit ${short} lists target(s) whose astFingerprint did not change: ${unchanged.join(', ')}`)
+  }
+  return { files: parsed.files, violations }
+}
+
 /** Evaluate fix provenance requirements for a single commit. */
 export function evaluateCommitProvenance(
   commit: CommitProvenanceInput,
@@ -288,6 +415,9 @@ export function evaluateCommitProvenance(
   }
 
   const requiresFixes = (kernelFilesTouched.length > 0 && !cosmeticVerified) || subjectAuditIds.length > 0
+  // Audit-only: a Ledger-refresh trailer adds violations but never relaxes `requiresFixes`.
+  const ledgerRefresh = auditLedgerRefresh(commit, kernelFiles, rootDir)
+  violations.push(...ledgerRefresh.violations)
 
   if (requiresFixes && fixesIds.length === 0) {
     const reasons: string[] = []
@@ -313,6 +443,7 @@ export function evaluateCommitProvenance(
     requiresFixes,
     ...(cosmeticVerified ? { cosmeticVerified: true, cosmeticReason } : {}),
     fixesIds,
+    ...(ledgerRefresh.files.length > 0 ? { ledgerRefreshFiles: ledgerRefresh.files } : {}),
     resolvedIds,
     unresolvedIds,
     violations,
@@ -457,6 +588,9 @@ function main(): void {
           .map(([id, files]) => `${id} -> ${files[0]}`)
           .join(', ')
         console.log(`  OK    ${c.sha.slice(0, 8)} ${c.subject} (Fixes: ${resolved})`)
+      }
+      if (c.ok && c.ledgerRefreshFiles) {
+        console.log(`  OK    ${c.sha.slice(0, 8)} Ledger-refresh audited: ${c.ledgerRefreshFiles.join(', ')}`)
       }
     }
   }
