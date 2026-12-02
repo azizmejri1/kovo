@@ -5,9 +5,15 @@
  * drive "Start run" / "Approve & start" seed an inert loopback profile first. The endpoint points at
  * the discard port on 127.0.0.1 (connection refused, zero external egress) and the connection check
  * is skipped, so no LLM is ever contacted at seed time.
+ *
+ * Seed BEFORE spawning `scripts/serve.ts` (a running server holds the data-dir process lock). Suites that
+ * need the no-model state at some point toggle/remove the seeded row afterwards with the raw-SQLite
+ * helpers below, which are safe while the server is running (`modelReady` re-reads the table per request).
  */
 import { randomUUID } from 'node:crypto'
-import { deleteModelProfile, saveModelProfile } from '../../src/server/runtime/llm/model-settings.ts'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { saveModelProfile } from '../../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../../src/server/store.ts'
 
 export const INERT_MODEL_ENDPOINT = 'http://127.0.0.1:9/v1'
@@ -44,12 +50,45 @@ export async function seedEnabledModelProfile(
   }
 }
 
-/** Remove a seeded fixture profile (suites that later assert the no-model empty state). */
-export function removeModelProfile(dataDir: string, profileId: string): void {
-  const storage = new Store(dataDir)
+function withSqlite<T>(dataDir: string, fn: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(join(dataDir, 'kovo.sqlite'))
   try {
-    deleteModelProfile(profileId, storage)
+    db.exec('PRAGMA busy_timeout = 5000;')
+    return fn(db)
   } finally {
-    storage.close()
+    db.close()
   }
+}
+
+/** Enable/disable a seeded fixture profile on a live data dir. */
+export function setModelProfileEnabled(dataDir: string, profileId: string, enabled: boolean): void {
+  withSqlite(dataDir, db => {
+    const res = db.prepare('UPDATE model_profiles SET enabled = ? WHERE id = ?').run(enabled ? 1 : 0, profileId)
+    if (res.changes !== 1) throw new Error(`Fixture model profile ${profileId} not found.`)
+  })
+}
+
+/** A raw `model_profiles` row captured by {@link removeModelProfileRow}. */
+export type ModelProfileRow = Record<string, string | number | null>
+
+/**
+ * Drop a seeded fixture profile row on a live data dir (suites that later assert an empty model pool).
+ * Returns the row so {@link restoreModelProfileRow} can put it back; the credential file stays on disk.
+ */
+export function removeModelProfileRow(dataDir: string, profileId: string): ModelProfileRow {
+  return withSqlite(dataDir, db => {
+    const row = db.prepare('SELECT * FROM model_profiles WHERE id = ?').get(profileId) as ModelProfileRow | undefined
+    if (!row) throw new Error(`Fixture model profile ${profileId} not found.`)
+    db.prepare('DELETE FROM model_profiles WHERE id = ?').run(profileId)
+    return row
+  })
+}
+
+/** Re-insert a row captured by {@link removeModelProfileRow} (its credential file never left the data dir). */
+export function restoreModelProfileRow(dataDir: string, row: ModelProfileRow): void {
+  withSqlite(dataDir, db => {
+    const columns = Object.keys(row)
+    db.prepare(`INSERT INTO model_profiles (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
+      .run(...columns.map(column => row[column] ?? null))
+  })
 }

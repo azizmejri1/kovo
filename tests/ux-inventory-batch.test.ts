@@ -14,6 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
 import { Store } from '../src/server/store.ts'
 import { HARDENED_NODE_FLAGS } from './app.ts'
+import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 
@@ -85,6 +86,8 @@ interface SpawnedKovoServer {
 
 async function startKovoServer(): Promise<SpawnedKovoServer> {
   const dataDir = await mkdtemp(join(tmpdir(), 'kovo-inventory-batch-'))
+  // Web-UI scans require an enabled model profile (MODEL_REQUIRED); seed an inert loopback one.
+  await seedEnabledModelProfile(dataDir)
   const port = await findFreePort()
   const origin = `http://127.0.0.1:${port}`
   let output = ''

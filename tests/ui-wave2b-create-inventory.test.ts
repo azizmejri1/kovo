@@ -28,6 +28,7 @@ import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
+import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
 
 const GITHUB_MOCK_ENV = 'KOVO_UI_W2B_GITHUB_MOCK'
 const THIS_FILE = fileURLToPath(import.meta.url)
@@ -472,6 +473,8 @@ function definePlaywrightSuite(): void {
       if (!existsSync(resolve('build/server/server.js'))) execFileSync('npm', ['run', 'build'], { stdio: 'pipe' })
       const dataDir = await mkdtemp(join(tmpdir(), 'kovo-ui-w2b-'))
       seed = await seedWorkspace(dataDir)
+      // Web-UI scans require an enabled model profile (MODEL_REQUIRED); seed an inert loopback one.
+      await seedEnabledModelProfile(dataDir)
       const patPath = join(dataDir, 'github-fixture.pat')
       writeFileSync(patPath, `github_pat_${'w'.repeat(60)}\n`, { mode: 0o600 })
       ;[server, browser] = await Promise.all([

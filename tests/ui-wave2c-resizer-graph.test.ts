@@ -55,6 +55,7 @@ import { WF } from '../src/components/run/views/workflow-layout.ts'
 import type { WfEdge, WfHead, WfLayout, WfNode } from '../src/components/run/views/workflow-layout.ts'
 import type { Assignment } from '../src/components/run/model.ts'
 import { HARDENED_NODE_FLAGS } from './app.ts'
+import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const CI_MULT = process.env.CI ? 2 : 1
@@ -307,6 +308,8 @@ interface Kovo { origin: string; dataDir: string; bootstrapSecret: string; stop(
 
 async function startKovo(): Promise<Kovo> {
   const dataDir = await mkdtemp(join(tmpdir(), 'kovo-w2c-'))
+  // Web-UI scans require an enabled model profile (MODEL_REQUIRED); seed an inert loopback one.
+  await seedEnabledModelProfile(dataDir)
   const port = await freePort()
   const origin = `http://127.0.0.1:${port}`
   let output = ''
