@@ -19,7 +19,7 @@ import {
 } from './multirepo-layout.ts'
 import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { collectJailedSourceFiles, type CandidateFile } from './whitebox-source-walk.ts'
-import { resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
+import { resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
 export type { WhiteBoxPlanExtractSource }
@@ -67,7 +67,9 @@ interface PlannerChunk { readonly index: number; readonly files: readonly string
 interface RankedCandidate { readonly hypothesis: CodeAuditHypothesis; readonly hopCount: number; readonly routeSignature?: string }
 
 const DEFAULT_MAX_SOURCE_CHARS = 120_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 16_000
-const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000, DEFAULT_MAX_PARALLEL_CHUNKS = 4
+const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000
+export const DEFAULT_WB_PLAN_CONCURRENCY = 4
+const WB_PLAN_CONCURRENCY_CEILING = 8
 const MAX_CROSS_INDEX_CHARS = 2_000, MAX_XRAY_BRIEF_CHARS = 2_400, MAX_REPO_BINDING_CHARS = 1_600, MAX_SERVICE_MAP_CHARS = 2_400
 // Banner + instruction framing around packed source (banner file list is capped so it always fits).
 const MAX_BANNER_FILES_CHARS = 360, PROMPT_FRAME_RESERVE_CHARS = 720
@@ -532,14 +534,13 @@ function buildChunkPrompts(metadataHeader: string, chunk: PlannerChunk, totalChu
   return { systemPrompt, userPrompt }
 }
 
-async function runBoundedParallel<T, R>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length)
-  let nextIdx = 0
-  const runWorker = async (): Promise<void> => {
-    while (nextIdx < items.length) { const idx = nextIdx; nextIdx += 1; results[idx] = await worker(items[idx]!) }
-  }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, () => runWorker()))
-  return results
+/**
+ * Chunk-planning concurrency: explicit `maxParallelChunks` > `KOVO_WB_PLAN_CONCURRENCY` > default 4, clamped
+ * `1..8`. Malformed values fall back to the default (never a silent serial run).
+ */
+export function resolveWbPlanConcurrency(explicit?: number, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = typeof explicit === 'number' && Number.isFinite(explicit) ? explicit : Number(env.KOVO_WB_PLAN_CONCURRENCY?.trim() || Number.NaN)
+  return Number.isFinite(raw) ? Math.max(1, Math.min(WB_PLAN_CONCURRENCY_CEILING, Math.floor(raw))) : DEFAULT_WB_PLAN_CONCURRENCY
 }
 
 /**
@@ -565,8 +566,7 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     ? Math.max(1_000, Math.min(MAX_SOURCE_CHARS_CAP, Math.floor(input.maxSourceChars))) : undefined
   const maxChunkChars = typeof input.maxChunkChars === 'number' && Number.isFinite(input.maxChunkChars)
     ? Math.max(MIN_CHUNK_CHARS, Math.min(DEFAULT_MAX_CHUNK_CHARS, Math.floor(input.maxChunkChars))) : DEFAULT_MAX_CHUNK_CHARS
-  const maxParallel = typeof input.maxParallelChunks === 'number' && Number.isFinite(input.maxParallelChunks)
-    ? Math.max(1, Math.min(6, Math.floor(input.maxParallelChunks))) : DEFAULT_MAX_PARALLEL_CHUNKS
+  const maxParallel = resolveWbPlanConcurrency(input.maxParallelChunks)
   // Multi-repo `<owner>/<repo>` parents: per-repo fair-share walk, repo->origin binding, round-robin packing.
   const layout = detectRepoLayout(input.repoDir), multiRepo = layout.kind === 'repo_parent'
   const walk = collectJailedSourceFiles(input.repoDir, input.authXRay, layout)
@@ -598,7 +598,9 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     origins: [...input.allowedOrigins], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [],
     asymmetryCount: input.authXRay?.summary.asymmetryCount ?? 0, score: 0,
   }
-  const outcomes = await runBoundedParallel(chunks, maxParallel, async chunk => {
+  // Chunks run with bounded concurrency; settled results come back in chunk-index order, so merging/dedup and
+  // telemetry stay deterministic, one failing chunk never drops its siblings, and unstarted chunks skip on abort.
+  const settled = await runBoundedParallel(chunks, maxParallel, async chunk => {
     const chunkStart = Date.now()
     const { systemPrompt, userPrompt } = buildChunkPrompts(metadataHeader, chunk, chunks.length)
     const abortResult = () => ({
@@ -645,6 +647,14 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
         },
       }
     }
+  }, input.signal ? { signal: input.signal } : {})
+  const outcomes = settled.map((s, idx) => s.ok ? s.value : {
+    rawItems: [] as readonly unknown[],
+    result: {
+      chunkIndex: chunks[idx]!.index, files: chunks[idx]!.files, sourceChars: chunks[idx]!.packedSource.length, promptChars: 0,
+      status: input.signal?.aborted ? 'aborted' as const : 'driver_error' as const, hypothesesCount: 0, elapsedMs: 0,
+      error: input.signal?.aborted ? 'aborted' : (s.error instanceof Error ? s.error.message : String(s.error)).slice(0, 220),
+    } satisfies WhiteBoxPlanChunkResult,
   })
   const chunkResults = outcomes.map(o => o.result)
   const chunksSucceeded = chunkResults.filter(r => r.status === 'ok' || r.status === 'recovered_truncated').length

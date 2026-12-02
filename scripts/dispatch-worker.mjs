@@ -18,6 +18,13 @@
  *    escalates (`--fallback handoff` -> exit 42; `--fallback opencode` ->
  *    `opencode run -m opencode-go/deepseek-v4.1-flash --auto --archived`).
  *
+ *  - Worker velocity (VELOCITY: c): every worker child gets `KOVO_FAST_TEST_JOBS=4`
+ *    (override: `KOVO_DISPATCH_FAST_TEST_JOBS`) so worker-side test runs never starve
+ *    the main merge gate, and implement-mode prompts dispatched into a Kovo checkout
+ *    are prefixed with a Worker Velocity & Headroom preamble (incremental tsc, no full
+ *    `worker-gate.sh`, and the exact size-ratchet headroom of every baselined
+ *    `src/server/*.ts` file the prompt names). Disable with `--no-preamble`.
+ *
  * Zero dependencies. Pure helpers and `runDispatch(options, deps)` are exported
  * for hermetic tests; the CLI only runs when executed directly.
  *
@@ -42,6 +49,13 @@ export const TERTIARY_TIER = OPENCODE_MODEL
 export const SECURITY_ADJACENT_REASON = 'pre-routed:security-adjacent'
 export const REVIEW_TOOLS = 'Read,Grep,Glob'
 export const DEFAULT_KILL_GRACE_MS = 3000
+export const WORKER_FAST_TEST_JOBS = '4'
+export const SIZE_BASELINE_REL = 'scripts/size-baseline.json'
+export const INCREMENTAL_TSC_COMMAND = 'npx tsc --noEmit --incremental --tsBuildInfoFile .kovo/tsc.tsbuildinfo'
+/** Files with less than this many lines of headroom get an explicit "extract helpers" warning. */
+export const TIGHT_HEADROOM_LINES = 50
+/** Non-baselined files are reported once they are within this many lines of `maxFileLines`. */
+export const NEAR_LIMIT_LINES = 200
 
 export const TIERS = Object.freeze(['standard', 'security-adjacent'])
 export const MODES = Object.freeze(['implement', 'review'])
@@ -60,6 +74,7 @@ Dispatch a Claude Code worker pinned to one model, with a hard no-fallback
 watchdog and a Gemini Neon / OpenCode escalation ladder on a preserved worktree.
 
 Options:
+  --no-preamble                        Do not prepend the Worker Velocity & Headroom preamble.
   --tier <standard|security-adjacent>  Risk tier (default: standard). security-adjacent
                                        never spawns claude (pre-routed handoff).
   --worktree <dir>                     Worker git worktree (default: cwd).
@@ -75,7 +90,8 @@ Options:
   --dry-run                            Print the JSON plan; spawn nothing, write nothing.
   -h, --help                           Show this help.
 
-Env overrides: KOVO_DISPATCH_CLAUDE_BIN, KOVO_DISPATCH_OPENCODE_BIN.
+Env overrides: KOVO_DISPATCH_CLAUDE_BIN, KOVO_DISPATCH_OPENCODE_BIN,
+KOVO_DISPATCH_FAST_TEST_JOBS (worker KOVO_FAST_TEST_JOBS, default ${WORKER_FAST_TEST_JOBS}).
 Exit codes: 0 clean, ${USAGE_EXIT_CODE} usage error, ${HANDOFF_EXIT_CODE} handoff to Gemini Neon, else OpenCode's exit code.
 `
 
@@ -96,6 +112,7 @@ export const DEFAULT_OPTIONS = Object.freeze({
   fallback: 'handoff',
   dryRun: false,
   help: false,
+  preamble: true,
 })
 
 const VALUE_FLAGS = new Map([
@@ -129,6 +146,10 @@ export function parseArgs(argv) {
     }
     if (raw === '--dry-run') {
       opts.dryRun = true
+      continue
+    }
+    if (raw === '--no-preamble') {
+      opts.preamble = false
       continue
     }
     const eq = raw.startsWith('--') ? raw.indexOf('=') : -1
@@ -205,6 +226,17 @@ export function isExpectedModel(modelId, expectedModel) {
   )
 }
 
+/**
+ * Env forced into every worker child (claude + opencode). The coordinator's own
+ * `KOVO_FAST_TEST_JOBS` (sized for the merge gate) is deliberately NOT inherited;
+ * `KOVO_DISPATCH_FAST_TEST_JOBS` (positive integer) overrides the worker cap.
+ */
+export function resolveWorkerEnv(baseEnv = process.env) {
+  const raw = baseEnv?.KOVO_DISPATCH_FAST_TEST_JOBS
+  const jobs = typeof raw === 'string' && /^[1-9]\d{0,2}$/.test(raw.trim()) ? raw.trim() : WORKER_FAST_TEST_JOBS
+  return { KOVO_FAST_TEST_JOBS: jobs }
+}
+
 /** Build the `claude -p` invocation. The prompt is written to stdin. */
 export function buildClaudeInvocation({ mode = 'implement', worktree, prompt, baseEnv = process.env, claudeBin = 'claude' }) {
   assertChoice('--mode', mode, MODES)
@@ -214,19 +246,165 @@ export function buildClaudeInvocation({ mode = 'implement', worktree, prompt, ba
       : ['--permission-mode', 'bypassPermissions']
   const args = ['-p', ...modeArgs, '--no-session-persistence', '--model', 'opus', '--output-format', 'stream-json', '--verbose']
   const envOverrides = { ...CLAUDE_KILL_SWITCH_ENV }
-  const env = { ...baseEnv, ...envOverrides }
-  return { command: claudeBin, args, env, envOverrides, cwd: worktree, stdin: prompt }
+  const workerEnv = resolveWorkerEnv(baseEnv)
+  const env = { ...baseEnv, ...workerEnv, ...envOverrides }
+  return { command: claudeBin, args, env, envOverrides, workerEnv, cwd: worktree, stdin: prompt }
 }
 
 /** Build the tertiary OpenCode invocation on the exact same worktree. */
 export function buildOpencodeInvocation({ worktree, prompt, baseEnv = process.env, opencodeBin = 'opencode' }) {
+  const workerEnv = resolveWorkerEnv(baseEnv)
   return {
     command: opencodeBin,
     args: ['run', '-m', OPENCODE_MODEL, '--auto', '--archived', prompt],
-    env: { ...baseEnv },
+    env: { ...baseEnv, ...workerEnv },
     envOverrides: {},
+    workerEnv,
     cwd: worktree,
   }
+}
+
+// ---------- Worker Velocity & Headroom preamble ----------
+
+/**
+ * Line count with the exact semantics of `analyzeSource` in
+ * `scripts/check-function-growth.ts` (TypeScript line map: CRLF, CR, LF, U+2028/9
+ * are line breaks; a trailing newline opens one more line; empty file = 0).
+ */
+export function countSourceLines(text) {
+  if (typeof text !== 'string' || text.length === 0) return 0
+  return text.split(/\r\n|[\n\r\u2028\u2029]/).length
+}
+
+/** Read `<worktree>/scripts/size-baseline.json`; null when absent/unreadable (headroom is advisory). */
+export function loadSizeBaselineFile(worktree, readFile = (p) => readFileSync(p, 'utf8')) {
+  try {
+    const parsed = JSON.parse(readFile(join(worktree, SIZE_BASELINE_REL)))
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.files !== 'object' || parsed.files === null) return null
+    return {
+      dir: typeof parsed.dir === 'string' ? parsed.dir : 'src/server',
+      maxFileLines: Number.isFinite(parsed.maxFileLines) ? parsed.maxFileLines : 2000,
+      files: parsed.files,
+    }
+  } catch {
+    return null
+  }
+}
+
+const TS_PATH_TOKEN_RE = /[A-Za-z0-9_.\/-]*[A-Za-z0-9_-]\.ts(?![A-Za-z0-9_])/g
+
+/**
+ * Resolve every `.ts` path the prompt names to repo-relative paths under the
+ * baseline dir (default `src/server`). Full `src/server/...` paths resolve as-is;
+ * partial paths / bare basenames (`execution.ts`) resolve only when they suffix-match
+ * exactly ONE baselined file.
+ */
+export function extractPromptServerFiles(prompt, baseline) {
+  const dir = (baseline?.dir ?? 'src/server').replace(/\/+$/, '')
+  const baselined = Object.keys(baseline?.files ?? {})
+  const found = new Set()
+  for (const m of String(prompt ?? '').matchAll(TS_PATH_TOKEN_RE)) {
+    const token = m[0].replace(/^(?:\.{1,2}\/)+/, '')
+    if (token.endsWith('.d.ts')) continue
+    const at = token.indexOf(`${dir}/`)
+    if (at >= 0) {
+      found.add(token.slice(at))
+      continue
+    }
+    const hits = baselined.filter((f) => f === token || f.endsWith(`/${token}`))
+    if (hits.length === 1) found.add(hits[0])
+  }
+  return [...found].sort()
+}
+
+/**
+ * Exact size-ratchet headroom for the server files named in `prompt`.
+ * Baselined files: allowance = baseline line count. Non-baselined existing files
+ * are reported only within `NEAR_LIMIT_LINES` of `maxFileLines` (growth past the
+ * limit is a NEW over-limit file and bounces at merge).
+ */
+export function computePromptHeadroom(prompt, { worktree, baseline, readFile = (p) => readFileSync(p, 'utf8') } = {}) {
+  const base = baseline === undefined ? loadSizeBaselineFile(worktree, readFile) : baseline
+  if (!base) return []
+  const out = []
+  for (const file of extractPromptServerFiles(prompt, base)) {
+    let text
+    try {
+      text = readFile(join(worktree, file))
+    } catch {
+      continue // file to be created by the worker: no current size to report
+    }
+    const currentLines = countSourceLines(text)
+    const baselined = Object.prototype.hasOwnProperty.call(base.files, file)
+    const allowance = baselined ? Number(base.files[file]) : base.maxFileLines
+    const headroom = allowance - currentLines
+    if (!baselined && headroom > NEAR_LIMIT_LINES) continue
+    out.push({ file, currentLines, allowance, headroom, baselined })
+  }
+  return out.sort((a, b) => a.headroom - b.headroom || a.file.localeCompare(b.file))
+}
+
+/** `src/server/execution.ts: 4235 / 4236L (1L headroom — extract helpers to a new file!)` */
+export function formatHeadroomLine(h) {
+  let note
+  if (h.headroom < 0) note = `OVER by ${-h.headroom}L — shrink below the allowance or the size ratchet bounces this branch!`
+  else if (h.headroom < TIGHT_HEADROOM_LINES) note = `${h.headroom}L headroom — extract helpers to a new file!`
+  else note = `${h.headroom}L headroom`
+  return `${h.file}: ${h.currentLines} / ${h.allowance}L (${h.baselined ? '' : 'file limit, not baselined; '}${note})`
+}
+
+/** True when `worktree` is a Kovo checkout (the preamble only references Kovo scripts). */
+export function isKovoWorktree(worktree, exists = existsSync) {
+  return exists(join(worktree, 'scripts', 'worker-gate.sh')) && exists(join(worktree, SIZE_BASELINE_REL))
+}
+
+/**
+ * Build the Worker Velocity & Headroom preamble. Pure given `readFile`/`exists`.
+ * Returns `{ text, headroom }` (`text` ends with a separator line).
+ */
+export function buildVelocityPreamble(prompt, { worktree, readFile = (p) => readFileSync(p, 'utf8'), baseline, workerEnv = { KOVO_FAST_TEST_JOBS: WORKER_FAST_TEST_JOBS } } = {}) {
+  let preflight = false
+  try {
+    preflight = readFile(join(worktree, 'scripts', 'worker-gate.sh')).includes('--preflight')
+  } catch {
+    preflight = false
+  }
+  const headroom = computePromptHeadroom(prompt, { worktree, baseline, readFile })
+  const validate = ['targeted `node --test <the test files you touched>`']
+  if (preflight) validate.push('`bash scripts/worker-gate.sh --preflight`')
+  validate.push('`bash scripts/sim-gate.sh`')
+  const lines = [
+    '## Worker velocity & headroom (auto-injected by scripts/dispatch-worker.mjs)',
+    `- Typecheck ONLY incrementally: \`${INCREMENTAL_TSC_COMMAND}\` (~5s warm vs ~28s cold). If \`.kovo/tsc.tsbuildinfo\` is missing, seed it first with \`bash scripts/wt-new.sh --seed-only .\`.`,
+    `- NEVER run the full \`scripts/worker-gate.sh\`; the merge gate runs it once on the merged tree. Validate with ${validate.join(' + ')}.`,
+    '- `node_modules` / `worker/node_modules` symlinks are excluded via `.git/info/exclude`; do not spend turns removing them unless `git status --short` lists them as untracked.',
+    `- Test parallelism is capped (\`KOVO_FAST_TEST_JOBS=${workerEnv.KOVO_FAST_TEST_JOBS}\`) so worker runs never starve the main merge gate.`,
+  ]
+  if (headroom.length > 0) {
+    lines.push(`- Size-ratchet headroom (\`${SIZE_BASELINE_REL}\`; growth past the allowance bounces at merge — plan extractions up front):`)
+    for (const h of headroom) lines.push(`  - ${formatHeadroomLine(h)}`)
+    lines.push('  Find extractable functions: `node scripts/check-function-growth.ts --suggest --json`.')
+  }
+  lines.push('---', '')
+  return { text: lines.join('\n'), headroom }
+}
+
+/**
+ * The prompt actually sent to the worker: preamble + task for implement-mode
+ * dispatches into a Kovo checkout; the raw task otherwise. Handoff records keep
+ * hashing the ORIGINAL task prompt.
+ */
+export function prepareWorkerPrompt(prompt, opts, { worktree, exists = existsSync, readFile, baseline, baseEnv = process.env } = {}) {
+  if (opts.preamble === false || opts.mode !== 'implement' || !isKovoWorktree(worktree, exists)) {
+    return { prompt, preamble: null, headroom: [] }
+  }
+  const { text, headroom } = buildVelocityPreamble(prompt, {
+    worktree,
+    ...(readFile ? { readFile } : {}),
+    baseline,
+    workerEnv: resolveWorkerEnv(baseEnv),
+  })
+  return { prompt: `${text}${prompt}`, preamble: text, headroom }
 }
 
 /** Build the `.kovo-handoff.json` record. */
@@ -446,9 +624,19 @@ export function terminateChild(child, graceMs = DEFAULT_KILL_GRACE_MS) {
 }
 
 /** Build the structured `--dry-run` plan (pure). */
-export function buildPlan(opts, { worktree, prompt, claudeBin = 'claude', opencodeBin = 'opencode', baseEnv = process.env } = {}) {
-  const common = { tier: opts.tier, mode: opts.mode, worktree, expectedModel: opts.expectedModel, fallback: opts.fallback }
-  const opencode = buildOpencodeInvocation({ worktree, prompt, baseEnv, opencodeBin })
+export function buildPlan(opts, { worktree, prompt, workerPrompt = prompt, velocity = null, claudeBin = 'claude', opencodeBin = 'opencode', baseEnv = process.env } = {}) {
+  const common = {
+    tier: opts.tier,
+    mode: opts.mode,
+    worktree,
+    expectedModel: opts.expectedModel,
+    fallback: opts.fallback,
+    workerEnv: resolveWorkerEnv(baseEnv),
+    velocity: velocity
+      ? { preambleChars: velocity.preamble ? velocity.preamble.length : 0, headroom: velocity.headroom }
+      : { preambleChars: 0, headroom: [] },
+  }
+  const opencode = buildOpencodeInvocation({ worktree, prompt: workerPrompt, baseEnv, opencodeBin })
   const handoffBase = {
     tier: opts.tier,
     worktree,
@@ -465,7 +653,7 @@ export function buildPlan(opts, { worktree, prompt, claudeBin = 'claude', openco
     }
     return { ...common, action: 'handoff', command: null, args: [], envOverrides: {}, handoffPreview, exitCode: HANDOFF_EXIT_CODE }
   }
-  const claude = buildClaudeInvocation({ mode: opts.mode, worktree, prompt, baseEnv, claudeBin })
+  const claude = buildClaudeInvocation({ mode: opts.mode, worktree, prompt: workerPrompt, baseEnv, claudeBin })
   return {
     ...common,
     action: 'spawn-claude',
@@ -473,7 +661,7 @@ export function buildPlan(opts, { worktree, prompt, claudeBin = 'claude', openco
     args: claude.args,
     envOverrides: claude.envOverrides,
     promptVia: 'stdin',
-    promptChars: prompt.length,
+    promptChars: workerPrompt.length,
     handoffPreview: buildHandoffRecord({ ...handoffBase, reason: '<violation reason>' }),
     onViolation:
       opts.fallback === 'opencode'
@@ -627,8 +815,15 @@ export async function runDispatch(options, deps = {}) {
     throw err
   }
 
+  const velocity = prepareWorkerPrompt(prompt, opts, { worktree, baseEnv: env })
+  const workerPrompt = velocity.prompt
+  if (velocity.preamble) {
+    const tight = velocity.headroom.filter((h) => h.headroom < TIGHT_HEADROOM_LINES).length
+    writeLine(stderr, `[dispatch-worker] velocity preamble injected (${velocity.headroom.length} size-ratchet file(s), ${tight} tight)`)
+  }
+
   if (opts.dryRun) {
-    const plan = buildPlan(opts, { worktree, prompt, claudeBin, opencodeBin, baseEnv: env })
+    const plan = buildPlan(opts, { worktree, prompt, workerPrompt, velocity, claudeBin, opencodeBin, baseEnv: env })
     stdout.write(`${JSON.stringify(plan, null, 2)}\n`)
     return { exitCode: 0, action: 'dry-run', plan }
   }
@@ -646,7 +841,7 @@ export async function runDispatch(options, deps = {}) {
     const handoffPath = writeHandoff(worktree, record)
     writeLine(stderr, `[dispatch-worker] handoff written: ${handoffPath} (reason: ${record.reason})`)
     if (opts.fallback === 'opencode') {
-      const exitCode = await runOpencode({ worktree, prompt, env, opencodeBin, spawnImpl, stdout, stderr, signal: deps.signal })
+      const exitCode = await runOpencode({ worktree, prompt: workerPrompt, env, opencodeBin, spawnImpl, stdout, stderr, signal: deps.signal })
       return { exitCode, action: 'handoff+opencode', reason: record.reason, handoffPath }
     }
     writeLine(stderr, `[dispatch-worker] exit ${HANDOFF_EXIT_CODE}: coordinator should spawn a ${NEXT_TIER} worker on the preserved worktree`)
@@ -659,7 +854,7 @@ export async function runDispatch(options, deps = {}) {
 
   const { violation, exitCode, state } = await runClaude({
     worktree,
-    prompt,
+    prompt: workerPrompt,
     opts,
     env,
     claudeBin,

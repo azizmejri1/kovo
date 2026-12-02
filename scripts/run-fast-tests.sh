@@ -10,9 +10,16 @@
 #      in parallel via `node --test` under `scripts/runtime-profile.ts` hermetic env + hardened
 #      Node flags, with TAP per-case drift detection and 2-pass stale-entry verification.
 #
-# Scheduling: one hermetic process per file; CPU/memory-aware default concurrency (4..24 from
-# os.availableParallelism()); longest-expected-first (LPT) ordering from per-file timing history;
-# shared NODE_COMPILE_CACHE for child processes; `--json` reports per-file `files[].ms`.
+# Scheduling: CPU/memory-aware default concurrency (4..24 from os.availableParallelism());
+# longest-expected-first (LPT) ordering from per-file timing history; shared NODE_COMPILE_CACHE for
+# child processes; `--json` reports per-file `files[].ms` and `files[].mode`.
+# Shared-process batching (VELOCITY c, scripts/lib/fast-test-batches.mjs): conservatively classified
+# pure unit files (fast seed timing, not quarantined, no process-global mutation) share one
+# `node --test --test-isolation=none f1 f2 ...` process per batch; TAP is split back into exact
+# per-file segments. Any failing/crashing/mis-attributed batch is re-run file-by-file isolated, so
+# per-file attribution and quarantine matching are unchanged. Everything else stays one hermetic
+# process per file. Affected-first: test files matching `git diff main...HEAD` + working-tree
+# changes run at the front of the queue.
 #
 # Usage:
 #   bash scripts/run-fast-tests.sh
@@ -24,6 +31,10 @@
 #   KOVO_FAST_TEST_JOBS=12 bash scripts/run-fast-tests.sh --suites-only --quarantine tests/QUARANTINE.json
 #   KOVO_FAST_TEST_COMPILE_CACHE=0 ...      # disable the shared V8/TS compile cache
 #   KOVO_FAST_TEST_TIMINGS=0 ...            # ignore/skip updating host timing history (seed only)
+#   KOVO_FAST_TEST_BATCH_SIZE=0 ...         # disable shared-process batching (1 process per file)
+#   KOVO_FAST_TEST_BATCH_SIZE=24 ...        # max files per shared batch (default 16)
+#   KOVO_AFFECTED_FIRST=0 ...               # disable affected-first ordering (default on)
+#   KOVO_FAST_TEST_BATCH_SEED=<seed.json>   # batch-classification seed (default scripts/fast-test-timings.json)
 #   bash scripts/run-fast-tests.sh --suites-only --update-timings-seed   # refresh scripts/fast-test-timings.json
 set -uo pipefail
 
@@ -255,10 +266,14 @@ export FAST_TEST_SHARD_TOTAL="$SHARD_TOTAL"
 export FAST_TEST_BACKLOG="$BACKLOG_PATH"
 export FAST_TEST_PREV_QUARANTINE="$PREV_QUARANTINE_PATH"
 export FAST_TEST_FORBID_KERNEL_VERDICTS="$FORBID_KERNEL_VERDICTS"
+export FAST_TEST_BATCH_SIZE="${KOVO_FAST_TEST_BATCH_SIZE:-}"
+export FAST_TEST_AFFECTED_FIRST="${KOVO_AFFECTED_FIRST:-1}"
+export FAST_TEST_AFFECTED_BASE="${KOVO_AFFECTED_BASE:-main}"
+export FAST_TEST_BATCH_SEED="${KOVO_FAST_TEST_BATCH_SEED:-}"
 
 node --input-type=module <<'EOF'
 import { execFile, execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -898,6 +913,104 @@ function expectedMs(file) {
 const orderedRunFiles = [...selectedRunFiles].sort((a, b) => expectedMs(b) - expectedMs(a) || a.localeCompare(b))
 const compileCacheDir = (process.env.FAST_TEST_COMPILE_CACHE_DIR || '').trim()
 
+// Shared-process batching (VELOCITY c). Classification uses only the checked-in seed timings (never
+// host history) so the batched/isolated split is deterministic across hosts. --update-timings-seed
+// forces batching off so the seed always records true per-file isolated wall times.
+// Partial script copies (e.g. gate fixture repos) may lack the helper: degrade loudly to one process
+// per file rather than crash.
+const BATCH_REPORTER_PATH = resolve(repoRoot, 'scripts/lib/fast-test-batches.mjs')
+const batchMod = existsSync(BATCH_REPORTER_PATH) ? await import(pathToFileURL(BATCH_REPORTER_PATH).href) : null
+if (!batchMod && orderedRunFiles.length > 0) {
+  console.error('WARN: scripts/lib/fast-test-batches.mjs not found; shared-process batching and affected-first ordering disabled (one process per file)')
+}
+const batchSize = !batchMod || process.env.FAST_TEST_UPDATE_TIMINGS_SEED === '1'
+  ? 0
+  : batchMod.resolveBatchSize(process.env.FAST_TEST_BATCH_SIZE)
+// KOVO_FAST_TEST_BATCH_SEED overrides the classification seed (also enables batching for --tests-dir).
+const batchSeedOverride = (process.env.FAST_TEST_BATCH_SEED || '').trim()
+const seedTimings = readTimingsFile(batchSeedOverride ? resolve(batchSeedOverride) : TIMINGS_SEED_PATH)
+const useSeedForBatching = isDefaultTestsDir || Boolean(batchSeedOverride)
+// Host-side list of files that previously failed in a shared batch but passed isolated (entries
+// expire after BATCH_ISOLATE_TTL_DAYS). Disabled with KOVO_FAST_TEST_TIMINGS=0 and for --tests-dir.
+const BATCH_ISOLATE_TTL_DAYS = 14
+const batchIsolatePath = !timingsDisabled && timingsPath && isDefaultTestsDir
+  ? join(dirname(timingsPath), 'fast-test-batch-isolate.json')
+  : ''
+function readBatchIsolateFile(path) {
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8'))
+    const files = raw && typeof raw.files === 'object' && raw.files ? raw.files : {}
+    return new Map(
+      Object.entries(files).filter(
+        ([, day]) => isValidIsoDate(day) && diffCalendarDays(todayStr, day) <= BATCH_ISOLATE_TTL_DAYS,
+      ),
+    )
+  } catch {
+    return new Map()
+  }
+}
+const learnedIsolate = batchIsolatePath && batchSize > 0 ? readBatchIsolateFile(batchIsolatePath) : new Map()
+const testFileAbs = file => (isDefaultTestsDir ? join(repoRoot, file) : join(testsDirAbs, file.replace(/^tests\//, '')))
+const classByFile = new Map()
+for (const f of orderedRunFiles) {
+  if (batchSize === 0) {
+    classByFile.set(f, { mode: 'isolated', reason: 'batching-disabled', envProfile: '' })
+    continue
+  }
+  let source = null
+  try {
+    source = readFileSync(testFileAbs(f), 'utf8')
+  } catch {
+    source = null
+  }
+  const cls = batchMod.classifyFastTestFile({
+    file: f,
+    source,
+    quarantined: quarantinedByFile.has(f),
+    seedMs: useSeedForBatching ? seedTimings.get(f) : undefined,
+  })
+  classByFile.set(
+    f,
+    cls.mode === 'batch' && learnedIsolate.has(f)
+      ? { mode: 'isolated', reason: 'learned-batch-interference', envProfile: '' }
+      : cls,
+  )
+}
+
+// Affected-first: test files matching paths changed vs the merge base with main (plus uncommitted
+// and untracked paths) jump to the front of the queue so real regressions surface first.
+let affectedFiles = []
+if (batchMod && process.env.FAST_TEST_AFFECTED_FIRST !== '0' && isDefaultTestsDir && orderedRunFiles.length > 1) {
+  const gitLines = args => {
+    try {
+      return execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 })
+        .split(/\r?\n/)
+        .filter(Boolean)
+    } catch {
+      return []
+    }
+  }
+  const base = (process.env.FAST_TEST_AFFECTED_BASE || 'main').trim() || 'main'
+  const changed = new Set([
+    ...gitLines(['diff', '--name-only', `${base}...HEAD`]),
+    ...gitLines(['diff', '--name-only', 'HEAD']),
+    ...gitLines(['ls-files', '--others', '--exclude-standard']),
+  ])
+  affectedFiles = batchMod.detectAffectedTestFiles([...changed], orderedRunFiles)
+}
+const affectedSet = new Set(affectedFiles)
+const plannedUnits = batchMod
+  ? batchMod.planFastTestUnits({
+      files: orderedRunFiles,
+      classOf: f => classByFile.get(f),
+      expectedMs: f => (batchSeedOverride && seedTimings.has(f) ? seedTimings.get(f) : expectedMs(f)),
+      batchSize,
+      affected: affectedFiles,
+    })
+  : orderedRunFiles.map(f => ({ kind: 'isolated', files: [f], expectedMs: expectedMs(f), affected: false }))
+const batchedFileCount = plannedUnits.filter(u => u.kind === 'batch').reduce((n, u) => n + u.files.length, 0)
+const batchCount = plannedUnits.filter(u => u.kind === 'batch').length
+
 // Build the SSR/client bundle once, up front, when any selected suite would otherwise lazily run
 // `npm run build` itself: N UI suites racing concurrent `vite build`s into the same build/ dir
 // corrupt each other's output (seen: missing <header> in fix-project-tabs on a fresh worktree).
@@ -940,10 +1053,15 @@ if (!jsonOut) {
       `Discovered ${allDiscovered.length} test files (${shardBanner}${runFiles.length} fast zero-LLM, ${skippedByExclude.length} excluded${qBanner}, 0 orphans; concurrency=${jobs})`,
     )
   }
+  if (batchCount > 0 || affectedFiles.length > 0) {
+    console.log(
+      `Scheduling: ${batchedFileCount} file(s) in ${batchCount} shared batch(es) (size<=${batchSize}), ` +
+        `${orderedRunFiles.length - batchedFileCount} isolated; affected-first: ${affectedFiles.length} file(s)`,
+    )
+  }
 }
 
 const tStart = Date.now()
-let idx = 0
 const results = []
 const preferredTmpRoot = process.env.TMPDIR || undefined
 
@@ -1237,14 +1355,157 @@ async function runOne(file) {
   return evaluateFileExecution(file, raw)
 }
 
+// One shared `--test-isolation=none` child for a batch of pure files, with two reporters: TAP
+// (canonical per-case stream) + the batch helper's JSONL top-level-result→file map.
+function runBatchRaw(files, expectedTotalMs) {
+  const sandboxDir = createRunSandboxDir(preferredTmpRoot, 'kb-')
+  const tapPath = join(sandboxDir, 'r.tap')
+  const eventsPath = join(sandboxDir, 'r.jsonl')
+  const env = buildHermeticTestEnv(
+    sandboxDir,
+    compileCacheDir ? { extraEnv: { NODE_COMPILE_CACHE: compileCacheDir } } : {},
+  )
+  const absFiles = files.map(f => resolve(testFileAbs(f)))
+  const args = [
+    ...buildHermeticNodeTestArgs(absFiles[0], [
+      '--test-timeout=25000',
+      '--test-force-exit',
+      `--test-reporter-destination=${tapPath}`,
+      `--test-reporter=${BATCH_REPORTER_PATH}`,
+      `--test-reporter-destination=${eventsPath}`,
+    ]),
+    ...absFiles.slice(1),
+  ]
+  const timeoutMs = Math.min(180_000, 55_000 + 2 * Math.max(0, expectedTotalMs))
+  const t0 = Date.now()
+  return new Promise(res => {
+    execFile(process.execPath, args, { env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
+      const ms = Date.now() - t0
+      const tapText = existsSync(tapPath) ? readFileSync(tapPath, 'utf8') : ''
+      const eventsText = existsSync(eventsPath) ? readFileSync(eventsPath, 'utf8') : ''
+      rmSync(sandboxDir, { recursive: true, force: true })
+      res({ err, ms, timedOut: Boolean(err && err.killed), tapText, eventsText, absFiles })
+    })
+  })
+}
+
+// Evaluate a batch strictly: any non-zero exit, timeout, attribution mismatch, missing file, or
+// unlisted failing case rejects the whole batch (callers re-run every file isolated).
+async function runBatch(unit) {
+  const { files } = unit
+  const raw = await runBatchRaw(files, unit.expectedMs)
+  // Node reports realpaths in `data.file`; TMPDIR/--tests-dir/worktree paths may go through symlinks
+  // (e.g. the short /tmp/kt-* bridge), so match on realpath as well as the resolved path.
+  const canon = p => {
+    try {
+      return realpathSync(p)
+    } catch {
+      return resolve(p)
+    }
+  }
+  const absToRel = new Map()
+  files.forEach((f, i) => {
+    absToRel.set(raw.absFiles[i], f)
+    absToRel.set(canon(raw.absFiles[i]), f)
+  })
+  const events = batchMod.parseBatchEventsJsonl(raw.eventsText)
+  const relEvents = events
+    ? events.map(e => ({ ...e, file: absToRel.get(resolve(e.file || '.')) ?? absToRel.get(canon(e.file || '.')) ?? '' }))
+    : null
+  const culprits = relEvents ? [...new Set(relEvents.filter(e => !e.ok && e.file).map(e => e.file))] : []
+  const reject = reason => ({ ok: false, reason, culprits, ms: raw.ms })
+  if (raw.timedOut) return reject('timeout')
+  if (raw.err) return reject(`exit ${raw.err.code ?? 1}`)
+  if (!relEvents || relEvents.some(e => !e.file)) return reject('attribution-mismatch')
+  const segments = batchMod.splitBatchTapByFile(raw.tapText, relEvents)
+  if (!segments) return reject('attribution-mismatch')
+  const perFile = []
+  for (const f of files) {
+    const seg = segments.get(f)
+    if (seg === undefined) return reject(`no-results:${f}`)
+    const parsed = parseTapOutput(seg, repoRoot)
+    enrichTapFailureErrors(parsed, seg)
+    const ms = Math.round(relEvents.filter(e => e.file === f).reduce((n, e) => n + e.durationMs, 0))
+    const r = evaluateFileExecution(f, { parsed, err: null, ms, timedOut: false, stderrSnippet: '' })
+    if (!r.ok || r.nowPassingQuarantined.length > 0 || r.missingQuarantined.length > 0) {
+      return reject(`case-failure:${f}`)
+    }
+    r.mode = 'batch'
+    perFile.push(r)
+  }
+  return { ok: true, results: perFile, ms: raw.ms }
+}
+
+// Shared work queue of planned units. A rejected batch re-queues each of its files as an isolated
+// unit at the FRONT of the queue; idle workers wait while any unit is still in flight so those
+// fallback units are spread across all slots instead of serializing behind one worker.
+const queue = [...plannedUnits]
+const batchFallbacks = []
+let inflight = 0
+const idleWaiters = []
+const wakeIdle = () => {
+  while (idleWaiters.length > 0) idleWaiters.shift()()
+}
+function noteAffectedFailure(r) {
+  if (jsonOut || r.ok || !affectedSet.has(r.file)) return
+  console.error(`[affected-first] FAIL ${r.file} at +${((Date.now() - tStart) / 1000).toFixed(1)}s — ${r.reason}`)
+}
 async function worker() {
-  while (idx < orderedRunFiles.length) {
-    const file = orderedRunFiles[idx++]
-    results.push(await runOne(file))
+  for (;;) {
+    const unit = queue.shift()
+    if (!unit) {
+      if (inflight === 0) return
+      await new Promise(res => idleWaiters.push(res))
+      continue
+    }
+    inflight += 1
+    try {
+      if (unit.kind === 'batch') {
+        const out = await runBatch(unit)
+        if (out.ok) {
+          results.push(...out.results)
+        } else {
+          const fallback = { files: unit.files, reason: out.reason, culprits: out.culprits, batchMs: out.ms, recovered: [] }
+          batchFallbacks.push(fallback)
+          queue.unshift(...unit.files.map(f => ({
+            kind: 'isolated',
+            files: [f],
+            expectedMs: expectedMs(f),
+            affected: affectedSet.has(f),
+            fallbackOf: fallback,
+          })))
+        }
+      } else {
+        const r = await runOne(unit.files[0])
+        r.mode = unit.fallbackOf ? 'batch-fallback' : 'isolated'
+        if (unit.fallbackOf && r.ok && unit.fallbackOf.culprits.includes(r.file)) unit.fallbackOf.recovered.push(r.file)
+        results.push(r)
+        noteAffectedFailure(r)
+      }
+    } finally {
+      inflight -= 1
+      wakeIdle()
+    }
   }
 }
 
 await Promise.all(Array.from({ length: orderedRunFiles.length > 0 ? effectiveJobs : 0 }, worker))
+
+// Files that failed inside a shared batch but passed alone = hidden cross-file state interference.
+// Remember them host-side (scheduling only, never pass/fail) so later runs isolate them up front.
+const batchInterference = batchFallbacks.flatMap(fb => fb.recovered.map(file => ({ file, batchReason: fb.reason })))
+if (batchInterference.length > 0 && batchIsolatePath) {
+  try {
+    const learned = readBatchIsolateFile(batchIsolatePath)
+    for (const { file } of batchInterference) learned.set(file, todayStr)
+    mkdirSync(dirname(batchIsolatePath), { recursive: true })
+    const tmpPath = `${batchIsolatePath}.tmp.${process.pid}`
+    writeFileSync(tmpPath, `${JSON.stringify({ version: 1, files: Object.fromEntries([...learned].sort()) }, null, 1)}\n`)
+    renameSync(tmpPath, batchIsolatePath)
+  } catch {
+    // Learned isolation only affects scheduling.
+  }
+}
 
 // 2nd verification pass on files where any quarantined case passed on run 1,
 // guarding against nondeterminism before declaring a stale quarantine entry.
@@ -1334,7 +1595,8 @@ if (!timingsDisabled && timingsPath && isDefaultTestsDir && results.length > 0) 
       if (!existsSync(join(repoRoot, file))) merged.delete(file)
     }
     for (const r of results) {
-      if (!r.timedOut) merged.set(r.file, r.ms)
+      // In-batch times exclude process startup; keep history in isolated wall-time units.
+      if (!r.timedOut && r.mode !== 'batch') merged.set(r.file, r.ms)
     }
     const sorted = Object.fromEntries([...merged.entries()].sort(([a], [b]) => a.localeCompare(b)))
     mkdirSync(dirname(timingsPath), { recursive: true })
@@ -1417,13 +1679,39 @@ if (jsonOut) {
     totalFail: totalUnlistedFail,
     totalQuarantinedFail,
     totalSkip,
-    files: results.map(r => ({ file: r.file, ms: r.ms, tests: r.tests, pass: r.pass, ok: r.ok })),
+    batching: {
+      batchSize,
+      batches: batchCount,
+      batchedFiles: results.filter(r => r.mode === 'batch').length,
+      isolatedFiles: results.filter(r => r.mode !== 'batch').length,
+      plannedBatchedFiles: batchedFileCount,
+      fallbacks: batchFallbacks.map(fb => ({ files: fb.files, reason: fb.reason, culprits: fb.culprits, recovered: fb.recovered })),
+      interference: batchInterference,
+      affectedFirst: affectedFiles,
+    },
+    files: results.map(r => ({ file: r.file, ms: r.ms, tests: r.tests, pass: r.pass, ok: r.ok, mode: r.mode || 'isolated' })),
   }, null, 2))
 } else {
   console.log(
     `\nFast-test summary (${wallSec}s): ${passedFiles.length}/${results.length} files passed, ${failedFiles.length} failed` +
       ` (${totalPass}/${totalTests} cases passed, ${totalUnlistedFail} unlisted fail, ${totalQuarantinedFail} quarantined fail, ${totalSkip} skipped${qBanner})`,
   )
+  if (batchCount > 0) {
+    const ranBatched = results.filter(r => r.mode === 'batch').length
+    console.log(
+      `Batching: ${ranBatched} file(s) passed in ${batchCount - batchFallbacks.length}/${batchCount} shared batch(es), ` +
+        `${results.length - ranBatched} ran isolated` +
+        (batchFallbacks.length > 0
+          ? ` (${batchFallbacks.length} batch(es) re-run file-by-file: ${batchFallbacks.map(fb => fb.reason).join('; ')})`
+          : ''),
+    )
+  }
+  if (batchInterference.length > 0) {
+    console.log(
+      `Note: ${batchInterference.length} file(s) failed in a shared batch but passed isolated (cross-file state ` +
+        `interference; isolated on later runs): ${batchInterference.map(i => i.file).join(', ')}`,
+    )
+  }
   if (recoveredInIsolation.length > 0) {
     console.log(
       `Note: ${recoveredInIsolation.length} timing-sensitive file(s) passed on isolated re-verify: ` +
