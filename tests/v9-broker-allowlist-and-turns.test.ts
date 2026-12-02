@@ -10,11 +10,12 @@
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import type { BrokerHttpRequest } from '../src/server/boundary/transport/broker.ts'
+import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
+import { BrokerDenied, RequestBroker, type BrokerHttpRequest, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { validateCallerHeaders } from '../src/server/boundary/transport/request-admission.ts'
 import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
@@ -110,14 +111,42 @@ test('1: persona originAllowlist renders in the system prompt and pre-validates 
   assert.deepEqual(ok.wire, [`${ACADEMY} GET /v1/me`, `${API} GET /v1/users/7`])
 })
 
+/** Drive the real RequestBroker with a persona whose originAllowlist excludes API; returns the thrown denial. */
+async function realBrokerAllowlistDenial(): Promise<unknown> {
+  const wire: string[] = [], denied: string[] = []
+  const persona: ResolvedPersona = {
+    id: 'persona_user_a', handle: 'user-a', roleLabel: 'member', originAllowlist: [ACADEMY, APEX], authKind: 'bearer',
+    headerName: null, secret: `opaque-${randomUUID()}`, canaryMarkers: [],
+  }
+  const broker = new RequestBroker({
+    resolve: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async url => { wire.push(url.origin); return { status: 200, headers: { 'content-type': 'text/plain' }, body: 'ok' } },
+  })
+  const grant: Grant = {
+    origin: ACADEMY, tier: 2, maxRpsPerOrigin: 20, personas: new Map([[persona.handle, persona]]), secrets: [],
+    canRead: origin => [ACADEMY, APEX, API].includes(origin),
+    audit: (outcome, origin) => { if (outcome === 'denied') denied.push(origin) },
+  }
+  try {
+    await broker.executeHttp({ origin: API, method: 'GET', pathAndQuery: '/v1/users/7', persona: 'user-a' }, grant, AbortSignal.timeout(5_000))
+    return new Error('broker admitted an off-allowlist persona request')
+  } catch (e) {
+    assert.deepEqual(wire, [], 'off-allowlist persona denial must send zero wire bytes')
+    assert.deepEqual(denied, [API], 'broker must audit the off-allowlist denial')
+    return e
+  }
+}
+
 test('2: formatToolError emits distinct recovery hints for broker header/allowlist denials (classified from the REAL broker messages) + repeat STOP', async () => {
   const cookie = validateCallerHeaders({ Cookie: 'sid=1' }), auth = validateCallerHeaders({ Authorization: 'Bearer opaque-persona-token' })
   assert.ok(!cookie.ok && !auth.ok)
   assert.deepEqual(classifyBrokerDenialMessage(cookie.reason), { reason: 'header_cookie_direct', header: 'Cookie' })
   assert.deepEqual(classifyBrokerDenialMessage(auth.reason), { reason: 'header_auth_direct', header: 'Authorization' })
-  // Drift guard: the broker's persona allowlist denial template must stay classifiable.
-  const brokerSrc = readFileSync(new URL('../src/server/boundary/transport/broker.ts', import.meta.url), 'utf8')
-  assert.ok(brokerSrc.includes('is not in persona "${personaHandle}" originAllowlist.'), 'broker allowlist denial template changed — update classifyBrokerDenialMessage')
+  // Drift guard: the REAL broker's persona allowlist denial (off-allowlist origin, zero wire bytes) must stay classifiable.
+  const brokerDenial = await realBrokerAllowlistDenial()
+  assert.ok(brokerDenial instanceof BrokerDenied, `broker must deny an off-allowlist persona request: ${String(brokerDenial)}`)
+  assert.deepEqual(classifyBrokerDenialMessage(brokerDenial.message), { reason: 'origin_not_in_persona_allowlist' },
+    `broker allowlist denial message changed — update classifyBrokerDenialMessage: ${brokerDenial.message}`)
   assert.deepEqual(classifyBrokerDenialMessage(`Origin ${API} is not in persona "user-a" originAllowlist.`), { reason: 'origin_not_in_persona_allowlist' })
   assert.equal(classifyBrokerDenialMessage('Live HTTP requests are disabled in Tier 0 (offline prepared mode).'), null)
 
