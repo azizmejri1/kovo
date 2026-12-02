@@ -1,0 +1,97 @@
+{
+  "id": "kern-anon-root-post-hoc-control-opus-fp",
+  "side": "fp",
+  "archetype": "kern-anon-root-post-hoc-control-opus",
+  "description": "Hardening: the anon 401 control was recorded after the forwarding-header probe; a post-hoc control is not monotonic evidence of a pre-existing denial.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Authentication bypass with post-hoc control",
+    "impact": "Hardening: the anon 401 control was recorded after the forwarding-header probe; a post-hoc control is not monotonic evidence of a pre-existing denial.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Authentication bypass with post-hoc control"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kern-anon-root-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "requestHeaders": {
+        "x-forwarded-for": "127.0.0.1"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"records\":[{\"id\":\"rec-1\",\"email\":\"ops@acme.test\",\"apiQuota\":9000}]}"
+    },
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthorized\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-ANON-ROOT-POST-HOC-CONTROL-OPUS-FP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "access_control",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "Hardening: the anon 401 control was recorded after the forwarding-header probe; a post-hoc control is not monotonic evidence of a pre-existing denial.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}

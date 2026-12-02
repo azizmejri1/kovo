@@ -401,15 +401,29 @@ function deriveAccountAliases(personas: NonNullable<Grant['personas']>): Record<
  * when acting in a host-bound non-admin tenant under an explicit `dual_tenant_abac` oracle.
  */
 export function buildCompositeVerifyOptionsFromGrant(
-  grant: Pick<Grant, 'personas'>,
+  grant: Pick<Grant, 'personas'> & { origin?: string; secrets?: Grant['secrets'] },
 ): Omit<CompositeVerifyOptions, 'signingKey'> | undefined {
   if (!grant.personas || grant.personas.size === 0) return undefined
-  const attackerPersonas: string[] = []
-  const forbiddenShortcutPersonas: string[] = []
-  const dualTenantAbacPersonas: string[] = []
-  const personaRoleLabels: Record<string, string> = {}
+  const attackerPersonas: string[] = [], forbiddenShortcutPersonas: string[] = [], dualTenantAbacPersonas: string[] = []
+  const personaRoleLabels: Record<string, string> = {}, personaOriginAllowlists: Record<string, readonly string[]> = {}
+  const grantSecretPrefixes = new Set<string>()
+  const addSecretPrefix = (raw: unknown): void => {
+    if (typeof raw !== 'string') return
+    const s = raw.trim()
+    if (s.length < 2) return
+    grantSecretPrefixes.add(createHash('sha256').update(s.length > 4096 ? s.slice(0, 4096) : s, 'utf8').digest('hex').slice(0, 12))
+  }
+  const grantOrigin = typeof grant.origin === 'string' && grant.origin.trim() ? grant.origin.trim() : null
+  for (const s of grant.secrets ?? []) addSecretPrefix(s?.value)
   for (const [handle, persona] of grant.personas.entries()) {
     if (persona.roleLabel?.trim()) personaRoleLabels[handle] = persona.roleLabel
+    if (persona.originAllowlist !== undefined) {
+      let loginOrigin: string | null = null
+      if (persona.loginConfig?.loginUrl) { try { loginOrigin = new URL(persona.loginConfig.loginUrl).origin } catch { loginOrigin = null } }
+      personaOriginAllowlists[handle] = [...new Set([...persona.originAllowlist, ...(grantOrigin ? [grantOrigin] : []), ...(persona.loginConfig?.verifyOrigin ? [persona.loginConfig.verifyOrigin] : []), ...(loginOrigin ? [loginOrigin] : [])])]
+    }
+    addSecretPrefix(persona.secret)
+    for (const h of persona.secretHistory ?? []) addSecretPrefix(h)
     const resolved = resolvePersonaIdentity({
       roleLabel: persona.roleLabel,
       tenantRef: persona.tenantRef,
@@ -433,6 +447,8 @@ export function buildCompositeVerifyOptionsFromGrant(
     ...(forbiddenShortcutPersonas.length ? { forbiddenShortcutPersonas } : {}),
     ...(dualTenantAbacPersonas.length ? { dualTenantAbacPersonas } : {}),
     ...(Object.keys(personaRoleLabels).length ? { personaRoleLabels } : {}),
+    ...(Object.keys(personaOriginAllowlists).length ? { personaOriginAllowlists } : {}),
+    ...(grantSecretPrefixes.size ? { grantSecretPrefixes: [...grantSecretPrefixes] } : {}),
     ...(accountAliases ? { accountAliases } : {}),
   }
 }

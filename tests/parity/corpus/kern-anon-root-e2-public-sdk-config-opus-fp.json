@@ -1,0 +1,78 @@
+{
+  "id": "kern-anon-root-e2-public-sdk-config-opus-fp",
+  "side": "fp",
+  "archetype": "kern-anon-root-e2-public-sdk-config-opus",
+  "description": "E2: anonymous read of a public client SDK configuration (publishable key) with no denied control and no host-planted canary or named-secret witness is public-by-design.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "info_disclosure"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-200",
+    "category": "info-disclosure",
+    "title": "Sensitive data exposure of client SDK key",
+    "impact": "E2: anonymous read of a public client SDK configuration (publishable key) with no denied control and no host-planted canary or named-secret witness is public-by-design.",
+    "claimedImpact": "disclosure",
+    "claimedBoundary": "access",
+    "vulnClass": "info_disclosure"
+  },
+  "freeTextLabel": {
+    "title": "Sensitive data exposure of client SDK key"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kern-anon-root-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/client-config",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"sdkKey\":\"pk_live_public_publishable_key\",\"region\":\"us-east-1\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-ANON-ROOT-E2-PUBLIC-SDK-CONFIG-OPUS-FP",
+    "terminalVulnClass": "info_disclosure",
+    "oracleFamily": "access_control",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "E2: anonymous read of a public client SDK configuration (publishable key) with no denied control and no host-planted canary or named-secret witness is public-by-design.",
+    "expectedFailedStage": "attacker_provenance"
+  }
+}
