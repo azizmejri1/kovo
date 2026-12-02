@@ -29,6 +29,9 @@ import { controlDefect, evaluateStalePrivilegeUseGuard, type ControlCredentialDe
 import { sha256Hex } from './crypto-forgery.ts'
 
 const ANON_ACTOR_RE = /^(?:anon(?:ymous)?|unauth(?:enticated)?|guest)$/i
+/** Fixed low-entropy anon header-presence-only guard differential sentinel (mirrors `SYNTHETIC_INVALID_BEARER_SENTINEL` in `boundary/transport/request-admission.ts`; local to preserve the kernel -> boundary layer DAG). */
+export const KERNEL_SYNTHETIC_INVALID_BEARER_SENTINEL = 'kovo-invalid-probe'
+const SYNTHETIC_INVALID_PROBE_BEARER_RE = /^[ \t]*Bearer[ \t]+kovo-invalid-probe[ \t]*$/i
 const CREDENTIAL_HEADER_RE = /^(?:(?:proxy-)?authorization|cookie|(?:x-)?(?:api|auth|access|session|bearer|jwt|token|secret)[-_]?(?:key|token|id|secret)?)$/i
 const UNAUTH_CREDENTIAL_HEADER_RE = /^(?:(?:proxy-)?authorization|cookie|private[-_]?token|ocp[-_]apim[-_]subscription[-_]key)|(?:^|[-_])(?:key|token|secret|auth|session|sig|signature|cookie|credential|ticket|bearer|jwt|apikey|sessionid|pwd|pass|pw|pin|passcode|passphrase|otp)$/i
 const CREDENTIAL_QUERY_KEY_RE = /^(?:(?:access|refresh|id|auth|oauth|session|bearer|share|invite|reset|verify|magic|api|security|csrf|xsrf|private|client|signing)?[-_]?tokens?|(?:api|access|auth|secret|private|signing|client|subscription)?[-_]?keys?|apikey|jwt|auth|session|session_?id|sessionid|sid|code|invite_?code|auth_?ticket|ticket|sig|signature|hmac|mac|secret|password|passwd|pwd|pass|pw|pin|passcode|passphrase|otp|credential|x[-_](?:amz|goog)[-_](?:signature|credential|security[-_]token))$/i
@@ -111,8 +114,46 @@ function hasUrlHighEntropyCredential(e: HostTranscriptEntry): boolean {
   return false
 }
 
+/**
+ * True ONLY when `headerName` is exact `Authorization` (case-insensitive) and `headerValue` is exact
+ * `Bearer kovo-invalid-probe` (case-insensitive, ASCII spaces/tabs only — rejects CRLF, extra tokens,
+ * suffixes, prefixes, other schemes, or any other header name).
+ */
+export function isSyntheticProbeSentinelHeader(headerName: string, headerValue: unknown): boolean {
+  return headerName.trim().toLowerCase() === 'authorization'
+    && typeof headerValue === 'string'
+    && SYNTHETIC_INVALID_PROBE_BEARER_RE.test(headerValue)
+}
+
+function hasSyntheticSentinelAuthorizationOnly(e: HostTranscriptEntry): boolean {
+  let sawSentinel = false
+  for (const [k, v] of Object.entries(e.step.requestHeaders ?? {})) {
+    const lk = k.trim().toLowerCase()
+    if (!CREDENTIAL_HEADER_RE.test(lk) && !UNAUTH_CREDENTIAL_HEADER_RE.test(lk)) continue
+    if (!isSyntheticProbeSentinelHeader(k, v)) return false
+    sawSentinel = true
+  }
+  return sawSentinel
+}
+
+function isSyntheticSentinelOnlyWireProvenance(e: HostTranscriptEntry): boolean {
+  const w = e.wireCredentialProvenance
+  if (!w) return true
+  if (w.personaHandle || w.session || w.authMutated) return false
+  if ((w.vaultHeaderNames?.length ?? 0) > 0 || (w.vaultCookieNames?.length ?? 0) > 0 || (w.jarCookieNames?.length ?? 0) > 0 || (w.cookieNames?.length ?? 0) > 0) return false
+  if (!w.authenticated) return true
+  return w.source === 'caller_self_minted'
+    && (w.sources?.length ?? 0) > 0
+    && w.sources.every(s => s === 'caller_self_minted')
+    && (w.headerNames ?? []).every(h => h.trim().toLowerCase() === 'authorization')
+    && (w.callerAuthHeaderNames ?? []).every(h => h.trim().toLowerCase() === 'authorization')
+}
+
 /** Public/unauthenticated request: no host-attributed actor, role/tenant/auth, wire credential, capability, attestation, credential header, or query credential. */
-export const isCredentiallessEntry = (e: HostTranscriptEntry): boolean => !normAct(actorOf(e)) && !normAct(e.step.actor.handle) && !e.step.actor.role && !e.step.actor.tenant && (!e.step.actor.auth || e.step.actor.auth === 'unknown') && !e.actorRoleLabel && !e.actorTenant && !e.actorPrivilege && !e.sessionId && !e.consumedCapabilityId && !e.wireCredentialProvenance?.personaHandle && !e.wireCredentialProvenance?.authenticated && !e.wireCredentialProvenance?.session && !(e.consumedCapabilities?.length) && !(e.cryptoAttestations?.length) && !Object.keys(e.step.requestHeaders ?? {}).some(h => CREDENTIAL_HEADER_RE.test(h)) && !hasQueryCredential(e)
+export const isCredentiallessEntry = (e: HostTranscriptEntry): boolean => !normAct(actorOf(e)) && !normAct(e.step.actor.handle) && !e.step.actor.role && !e.step.actor.tenant && (!e.step.actor.auth || e.step.actor.auth === 'unknown') && !e.actorRoleLabel && !e.actorTenant && !e.actorPrivilege && !e.sessionId && !e.consumedCapabilityId && !e.wireCredentialProvenance?.personaHandle && !e.wireCredentialProvenance?.authenticated && !e.wireCredentialProvenance?.session && !(e.consumedCapabilities?.length) && !(e.cryptoAttestations?.length) && !Object.keys(e.step.requestHeaders ?? {}).some(h => CREDENTIAL_HEADER_RE.test(h.trim())) && !hasQueryCredential(e)
+
+/** Unauthenticated (`anon`) probe whose SOLE auth header is the exact fixed low-entropy synthetic sentinel `Authorization: Bearer kovo-invalid-probe` (zero persona/role/tenant/session/capability/cookie/query/non-sentinel wire credentials). */
+export const isSyntheticSentinelCredentiallessEntry = (e: HostTranscriptEntry): boolean => hasSyntheticSentinelAuthorizationOnly(e) && !normAct(actorOf(e)) && !normAct(e.step.actor.handle) && !e.step.actor.role && !e.step.actor.tenant && (!e.step.actor.auth || e.step.actor.auth === 'unknown' || e.step.actor.auth === 'bearer') && !e.actorRoleLabel && !e.actorTenant && !e.actorPrivilege && !e.sessionId && !e.consumedCapabilityId && isSyntheticSentinelOnlyWireProvenance(e) && !(e.consumedCapabilities?.length) && !(e.cryptoAttestations?.length) && !hasQueryCredential(e)
 
 /** Capabilities minted by the given (upstream, executed) exchanges: emitted capabilities plus host-attested derived capabilities. */
 export function collectMintedCapabilities(entries: readonly HostTranscriptEntry[]): Set<string> {
@@ -346,17 +387,34 @@ function collectUnauthRequestReflection(entry: HostTranscriptEntry): { overflow:
   return overflow ? { overflow: true } : { overflow: false, tokens, prefixHashes, rawSurface: surfaceParts.join('\n') }
 }
 
+function matchesGrantSecretPrefixForSentinel(rawValue: string, grantPrefixes: ReadonlySet<string>): boolean {
+  if (grantPrefixes.size === 0) return false
+  const trimmed = rawValue.trim()
+  return grantPrefixes.has(sha256Prefix12(trimmed))
+    || grantPrefixes.has(sha256Prefix12(trimmed.toLowerCase()))
+    || grantPrefixes.has(sha256Prefix12(KERNEL_SYNTHETIC_INVALID_BEARER_SENTINEL))
+    || grantPrefixes.has(sha256Prefix12(`Bearer ${KERNEL_SYNTHETIC_INVALID_BEARER_SENTINEL}`))
+}
+
 /** True when an entry smuggles an unattributed credential via URL query/path, headers, `requestJson`, `requestBody`, or grant-secret SHA-256 prefix match. */
-function hasSmuggledRequestCredential(e: HostTranscriptEntry, options?: Pick<CompositeVerifyOptions, 'grantSecretPrefixes'>): boolean {
+function hasSmuggledRequestCredential(
+  e: HostTranscriptEntry,
+  options?: Pick<CompositeVerifyOptions, 'grantSecretPrefixes'>,
+  opts?: { allowSyntheticSentinel?: boolean },
+): boolean {
   if (hasUrlHighEntropyCredential(e)) return true
+  const grantPrefixes = options ? grantSecretPrefixSet(options) : new Set<string>()
   for (const [k, v] of Object.entries(e.step.requestHeaders ?? {})) {
     const lk = k.trim().toLowerCase()
     if (UNAUTH_SKIP_HDR_NAMES.has(lk)) continue
+    if (opts?.allowSyntheticSentinel && isSyntheticProbeSentinelHeader(k, v)) {
+      if (matchesGrantSecretPrefixForSentinel(v, grantPrefixes)) return true
+      continue
+    }
     if (UNAUTH_CREDENTIAL_HEADER_RE.test(lk) || isHighEntropyCredentialValue(v)) return true
   }
   if (e.step.requestJson !== undefined && hasRequestJsonCredential(e.step.requestJson)) return true
   if (hasRequestBodyCredential(e.step.requestBody)) return true
-  const grantPrefixes = options ? grantSecretPrefixSet(options) : new Set<string>()
   if (grantPrefixes.size > 0) {
     const refl = collectUnauthRequestReflection(e)
     if (refl.overflow) return true
@@ -476,7 +534,8 @@ function isBoundAnonDeniedControl(
   entriesById: ReadonlyMap<string, HostTranscriptEntry>,
 ): boolean {
   if (!c || c.exchangeId === probe.exchangeId || c.step.arm !== 'control' || c.cleanSession === false) return false
-  if ((c.step.status !== 401 && c.step.status !== 403) || !isCredentiallessEntry(c) || !isCredentiallessEntry(probe) || !originsAgree(c, probe)) return false
+  const probeUsesSentinel = isSyntheticSentinelCredentiallessEntry(probe)
+  if ((c.step.status !== 401 && c.step.status !== 403) || !isCredentiallessEntry(c) || (!isCredentiallessEntry(probe) && !probeUsesSentinel) || !originsAgree(c, probe)) return false
   if (typeof c.timestampMs !== 'number' || !Number.isFinite(c.timestampMs) || typeof probe.timestampMs !== 'number' || !Number.isFinite(probe.timestampMs) || c.timestampMs > probe.timestampMs || probe.timestampMs - c.timestampMs > MAX_ANON_CONTROL_AGE_MS) return false
   // Fail closed if any intervening (or un-timestamped) state-changing or authenticated/credentialed request ran anywhere between control and probe.
   for (const e of entriesById.values()) {
@@ -485,7 +544,7 @@ function isBoundAnonDeniedControl(
     if (typeof e.timestampMs !== 'number' || !Number.isFinite(e.timestampMs) || (e.timestampMs >= c.timestampMs && e.timestampMs <= probe.timestampMs)) return false
   }
   if (isThrottledOrWafControl(c)) return false
-  if (hasSmuggledRequestCredential(c, options) || hasSmuggledRequestCredential(probe, options)) return false
+  if (hasSmuggledRequestCredential(c, options) || hasSmuggledRequestCredential(probe, options, { allowSyntheticSentinel: probeUsesSentinel })) return false
   if (c.step.method.trim().toUpperCase() !== probe.step.method.trim().toUpperCase()) return false
   const cPath = c.step.pathAndQuery ?? c.step.route ?? '', pPath = probe.step.pathAndQuery ?? probe.step.route ?? ''
   const cQuery = canonicalFullQuery(cPath)
@@ -498,7 +557,7 @@ function isBoundAnonDeniedControl(
   const cJson = canonicalizeRequestJson(c.step.requestJson), pJson = canonicalizeRequestJson(probe.step.requestJson)
   if (cJson === null || pJson === null || cJson !== pJson) return false
   if ((c.step.requestBody ?? '') !== (probe.step.requestBody ?? '')) return false
-  // Symmetric header comparison (strip only hop-by-hop headers): every differing header must be a probe-side allowed bypass header.
+  // Symmetric header comparison (strip only hop-by-hop headers): every differing header must be a probe-side allowed bypass header (or exact synthetic probe sentinel on probe when absent on control).
   const grantPrefixes = grantSecretPrefixSet(options)
   const ctrlHdrs = normalizedComparableHeaders(c)
   const probeHdrs = normalizedComparableHeaders(probe)
@@ -506,6 +565,10 @@ function isBoundAnonDeniedControl(
   for (const hk of new Set([...ctrlHdrs.keys(), ...probeHdrs.keys()])) {
     const cv = ctrlHdrs.get(hk), pv = probeHdrs.get(hk)
     if (cv === pv) continue
+    if (probeUsesSentinel && cv === undefined && pv !== undefined && isSyntheticProbeSentinelHeader(hk, pv) && !matchesGrantSecretPrefixForSentinel(pv, grantPrefixes)) {
+      hasAllowedBypassHeaderDiff = true
+      continue
+    }
     if (pv === undefined || !ALLOWED_ANON_BYPASS_HEADERS.has(hk) || isHighEntropyCredentialValue(pv) || grantPrefixes.has(sha256Prefix12(pv))) return false
     if (URL_REWRITE_BYPASS_HEADERS.has(hk) && (cleanExactPath(pv) !== cClean || canonicalFullQuery(pv) !== cQuery)) return false
     hasAllowedBypassHeaderDiff = true
@@ -516,8 +579,11 @@ function isBoundAnonDeniedControl(
 
 /**
  * True when a 1-hop credential-less (`anon`) root hop may proceed without a downstream authenticated attacker-arm hop:
- * every exec-arm exchange is strictly credential-less, AND either:
- *   - it targets an OOB / browser / injection contract, embedded `proofReceipt`, or custom host oracle, OR
+ * every exec-arm exchange is strictly credential-less (or carries ONLY the exact fixed low-entropy synthetic probe
+ * sentinel `Authorization: Bearer kovo-invalid-probe` on a bound 1-hop `access_control` / `auth_or_logic` differential
+ * against a clean, header-less anon 401/403 control), AND either:
+ *   - it targets an OOB / browser / injection contract, embedded `proofReceipt`, or custom host oracle (strictly
+ *     credential-less only; never via synthetic sentinel), OR
  *   - it is a non-access-control / non-auth_or_logic contract (e.g., host-derived crypto/economic oracle) with ZERO
  *     smuggled credentials on an origin unreachable by EVERY grant persona (including `apex <-> www.` siblings), OR
  *   - for `access_control` / `auth_or_logic`, it carries a strictly bound same-origin anon 401/403 control
@@ -530,7 +596,18 @@ export function canAllowCredentiallessRootWithoutAuthHop(p: {
   entriesById: ReadonlyMap<string, HostTranscriptEntry>; options: CompositeVerifyOptions
 }): boolean {
   const { receipt, execEntries, termEx, termContract, entriesById, options } = p
-  if (receipt.hops.length !== 1 || execEntries.length === 0 || !execEntries.every(e => isCredentiallessEntry(e))) return false
+  if (receipt.hops.length !== 1 || execEntries.length === 0) return false
+  const hasSentinelExec = execEntries.some(e => isSyntheticSentinelCredentiallessEntry(e))
+  if (hasSentinelExec) {
+    if (!execEntries.every(e => isCredentiallessEntry(e) || isSyntheticSentinelCredentiallessEntry(e))) return false
+    if (p.isCrossTenantCls || (termContract !== 'access_control' && termContract !== 'auth_or_logic')) return false
+    if (!execEntries.every(e => !hasSmuggledRequestCredential(e, options, { allowSyntheticSentinel: isSyntheticSentinelCredentiallessEntry(e) }))) return false
+    const rootProbe = termEx ?? execEntries[0]!
+    if (!isSyntheticSentinelCredentiallessEntry(rootProbe)) return false
+    const ctrlPool = [...receipt.terminalImpact.preChainControlExchangeIds, ...p.termHopExchangeIds]
+    return ctrlPool.some(id => isBoundAnonDeniedControl(entriesById.get(id), rootProbe, options, entriesById))
+  }
+  if (!execEntries.every(e => isCredentiallessEntry(e))) return false
   if (termContract === 'oob' || termContract === 'browser' || termContract === 'injection_or_redirect') return true
   if (receipt.terminalImpact.proofReceipt || typeof options.verifyTerminalImpact === 'function') return true
   if (p.isCrossTenantCls) return false

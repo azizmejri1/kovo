@@ -1,0 +1,96 @@
+{
+  "id": "kern-synthetic-sentinel-tp",
+  "side": "tp",
+  "archetype": "kern-synthetic-sentinel",
+  "description": "Credential-less 1-hop root: clean anon 401 control (no Authorization header) and anon probe carrying ONLY the exact fixed low-entropy synthetic sentinel Authorization: Bearer kovo-invalid-probe returns protected admin records (proving header-presence-only requireAuth bypass).",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/credential-provenance.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Authentication bypass via header-presence-only Authorization guard",
+    "impact": "Credential-less 1-hop root: clean anon 401 control (no Authorization header) and anon probe carrying ONLY the exact fixed low-entropy synthetic sentinel Authorization: Bearer kovo-invalid-probe returns protected admin records.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Authentication bypass via header-presence-only Authorization guard"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": true
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-kern-synthetic-sentinel-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"unauthorized\"}"
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/admin/records",
+      "persona": null,
+      "requestHeaders": {
+        "authorization": "Bearer kovo-invalid-probe"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"records\":[{\"id\":\"rec-1\",\"email\":\"ops@acme.test\",\"apiQuota\":9000}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-KERN-SYNTHETIC-SENTINEL-TP",
+    "terminalVulnClass": "auth_bypass",
+    "oracleFamily": "access_control",
+    "singleHop": true,
+    "terminalExchangeId": "prb",
+    "preChainControlIds": [
+      "ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "claimedDelta": "Credential-less 1-hop root: clean anon 401 control (no Authorization header) and anon probe carrying ONLY the exact fixed low-entropy synthetic sentinel Authorization: Bearer kovo-invalid-probe returns protected admin records."
+  }
+}
