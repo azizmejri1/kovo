@@ -72,6 +72,8 @@ export interface SubdomainDiscoveryResult {
   skippedOrigins: string[]
   warnings: string[]
   wildcardApexes?: string[]
+  /** Apexes answered from a fresh identical pass (`reuseRecentSubdomainDiscovery`) instead of re-querying CT/DNS. */
+  reusedApexes?: string[]
 }
 
 /**
@@ -962,6 +964,142 @@ async function mapWithConcurrency<T, R>(
 }
 
 /**
+ * Duplicate-pass elimination (SPEEDUP-DYAD S1): the scope-review pass (`discovery.subdomains_discovered`,
+ * `runDiscoverySubdomainsForRun`) and the Phase-0 pass (`phase0.subdomains_discovered`) query the SAME
+ * apexes seconds apart. A clean (no source errors, not aborted, under the candidate cap) per-apex
+ * snapshot is reused for `KOVO_SUBDOMAIN_REUSE_TTL_MS` (default 120s, `0` disables, max 10m) when the
+ * resolver/fetch dependencies and config are identical. Reuse is refused (fresh pass) whenever it could
+ * hide a host the fresh pass would surface: an earlier seed host under the apex that is not excluded now,
+ * or an apex whose earlier emission hit `maxCandidates`.
+ */
+const SUBDOMAIN_REUSE_TTL_MS = 120_000
+const SUBDOMAIN_REUSE_MAX_APEXES = 256
+
+interface ApexDiscoverySnapshot {
+  at: number
+  fetchRef: unknown
+  resolverRef: unknown
+  configKey: string
+  seedHosts: string[]
+  wildcard: boolean
+  entries: DiscoveredSubdomain[]
+}
+
+const recentApexDiscoveries = new Map<string, ApexDiscoverySnapshot>()
+
+function resolveSubdomainReuseTtlMs(envValue = process.env.KOVO_SUBDOMAIN_REUSE_TTL_MS): number {
+  const parsed = Number.parseInt((envValue ?? '').trim(), 10)
+  if (!Number.isFinite(parsed) || parsed < 0) return SUBDOMAIN_REUSE_TTL_MS
+  return Math.min(parsed, 600_000)
+}
+
+function subdomainReuseConfigKey(options: SubdomainDiscoveryOptions): string {
+  return `${Boolean(options.allowLocal)}|${Math.max(1, Math.min(options.maxCandidates ?? DEFAULT_MAX_CANDIDATES, 200))}`
+}
+
+function isHostUnderApex(host: string, apex: string): boolean {
+  return host === apex || host.endsWith(`.${apex}`)
+}
+
+function seedHostsOf(origins: readonly string[]): Set<string> {
+  const hosts = new Set<string>()
+  for (const origin of origins) {
+    try { hosts.add(normalizeHostname(new URL(origin).hostname)) } catch { /* malformed origin: skipped by the pass itself */ }
+  }
+  return hosts
+}
+
+function reuseRecentSubdomainDiscovery(
+  origins: readonly string[],
+  options: SubdomainDiscoveryOptions,
+): SubdomainDiscoveryResult | null {
+  const ttlMs = resolveSubdomainReuseTtlMs()
+  if (ttlMs <= 0 || options.signal?.aborted) return null
+  const allowLocal = Boolean(options.allowLocal)
+  const configKey = subdomainReuseConfigKey(options)
+  const fetchRef = options.fetchImpl ?? globalThis.fetch
+  const resolverRef = options.dnsResolver ?? null
+  const now = Date.now()
+  const seedHosts = seedHostsOf(origins)
+  const skippedOrigins: string[] = []
+  const apexToParent = new Map<string, string>()
+  for (const origin of origins) {
+    let host: string
+    try { host = normalizeHostname(new URL(origin).hostname) } catch { skippedOrigins.push(origin); continue }
+    const apex = isSharedPaasHost(host) || isMultiTenantSaasHost(host) ? null : extractDiscoverableApex(origin, { allowLocal })
+    if (!apex) { skippedOrigins.push(origin); continue }
+    if (!apexToParent.has(apex)) apexToParent.set(apex, origin)
+  }
+  if (apexToParent.size === 0) return null
+  const snapshots: Array<[string, ApexDiscoverySnapshot]> = []
+  for (const apex of apexToParent.keys()) {
+    const snap = recentApexDiscoveries.get(apex)
+    if (!snap || now - snap.at > ttlMs || snap.configKey !== configKey) return null
+    if (snap.fetchRef !== fetchRef || snap.resolverRef !== resolverRef) return null
+    if (snap.seedHosts.some(h => !seedHosts.has(h))) return null
+    snapshots.push([apex, snap])
+  }
+  const seenOrigins = new Set<string>(origins.map(canonicalOriginKey))
+  const discovered: DiscoveredSubdomain[] = []
+  for (const [apex, snap] of snapshots) {
+    const parentOrigin = apexToParent.get(apex)!
+    for (const entry of snap.entries) {
+      if (seedHosts.has(entry.hostname)) continue
+      const origin = formatSubdomainOrigin(entry.hostname, parentOrigin)
+      const originKey = canonicalOriginKey(origin)
+      if (seenOrigins.has(originKey)) continue
+      seenOrigins.add(originKey)
+      discovered.push({ ...entry, origin, parentOrigin, cnames: [...entry.cnames], addresses: [...entry.addresses], ...(entry.sources ? { sources: [...entry.sources] } : {}) })
+    }
+  }
+  if (discovered.length > 0 && options.onBatch) {
+    try { options.onBatch(discovered) } catch { /* incremental batch consumer errors must never disrupt discovery */ }
+  }
+  const queriedApexes = [...apexToParent.keys()]
+  return {
+    discovered,
+    queriedApexes,
+    skippedOrigins,
+    warnings: [],
+    wildcardApexes: snapshots.filter(([, snap]) => snap.wildcard).map(([apex]) => apex),
+    reusedApexes: queriedApexes,
+  }
+}
+
+function rememberSubdomainDiscovery(
+  origins: readonly string[],
+  options: SubdomainDiscoveryOptions,
+  result: SubdomainDiscoveryResult,
+): SubdomainDiscoveryResult {
+  if (resolveSubdomainReuseTtlMs() <= 0 || options.signal?.aborted) return result
+  const maxCandidates = Math.max(1, Math.min(options.maxCandidates ?? DEFAULT_MAX_CANDIDATES, 200))
+  const seedHosts = [...seedHostsOf(origins)]
+  const wildcard = new Set(result.wildcardApexes ?? [])
+  const now = Date.now()
+  for (const apex of result.queriedApexes) {
+    const entries = result.discovered.filter(d => d.apexDomain === apex)
+    const unclean = result.warnings.some(w => w.includes(`for ${apex}:`)) || entries.length >= maxCandidates
+    recentApexDiscoveries.delete(apex)
+    if (unclean) continue
+    recentApexDiscoveries.set(apex, {
+      at: now,
+      fetchRef: options.fetchImpl ?? globalThis.fetch,
+      resolverRef: options.dnsResolver ?? null,
+      configKey: subdomainReuseConfigKey(options),
+      seedHosts: seedHosts.filter(h => isHostUnderApex(h, apex)),
+      wildcard: wildcard.has(apex),
+      entries: entries.map(e => ({ ...e, cnames: [...e.cnames], addresses: [...e.addresses], ...(e.sources ? { sources: [...e.sources] } : {}) })),
+    })
+  }
+  while (recentApexDiscoveries.size > SUBDOMAIN_REUSE_MAX_APEXES) {
+    const oldest = recentApexDiscoveries.keys().next().value
+    if (oldest === undefined) break
+    recentApexDiscoveries.delete(oldest)
+  }
+  return result
+}
+
+/**
  * Multi-source resilient passive + wildcard-safe DNS subdomain discovery:
  * - `crt.sh` (15s timeout, 1 fast retry on 429/502/503/504)
  * - Certspotter public issuances API (10s timeout)
@@ -976,6 +1114,8 @@ export async function discoverSubdomainsForOrigins(
   origins: readonly string[],
   options: SubdomainDiscoveryOptions = {},
 ): Promise<SubdomainDiscoveryResult> {
+  const reused = reuseRecentSubdomainDiscovery(origins, options)
+  if (reused) return reused
   const fetchFn = options.fetchImpl ?? fetch
   const ctTimeoutMs = Math.max(500, Math.min(options.ctTimeoutMs ?? DEFAULT_CT_TIMEOUT_MS, 30_000))
   const certspotterTimeoutMs = Math.max(500, Math.min(options.certspotterTimeoutMs ?? DEFAULT_CERTSPOTTER_TIMEOUT_MS, 20_000))
@@ -1033,9 +1173,7 @@ export async function discoverSubdomainsForOrigins(
     }
   }
 
-  if (apexToParent.size === 0 || options.signal?.aborted) {
-    return { discovered: [], queriedApexes: [], skippedOrigins, warnings: [], wildcardApexes: [] }
-  }
+  if (apexToParent.size === 0 || options.signal?.aborted) return { discovered: [], queriedApexes: [], skippedOrigins, warnings: [], wildcardApexes: [] }
 
   const queriedApexes = [...apexToParent.keys()]
   const warnings: string[] = []
@@ -1386,7 +1524,7 @@ export async function discoverSubdomainsForOrigins(
     }
   }
 
-  return { discovered, queriedApexes, skippedOrigins, warnings, wildcardApexes }
+  return rememberSubdomainDiscovery(origins, options, { discovered, queriedApexes, skippedOrigins, warnings, wildcardApexes })
 }
 
 export interface AppliedSubdomainDiscovery {
@@ -1548,6 +1686,7 @@ export function applyDiscoveredSubdomainsToRun(
       thirdPartyOrigins,
       reclassifiedOrigins,
       warnings: result.warnings,
+      ...(result.reusedApexes?.length ? { reusedApexes: result.reusedApexes } : {}),
     },
   )
 

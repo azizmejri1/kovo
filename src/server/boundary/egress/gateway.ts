@@ -771,7 +771,7 @@ async function dialSinglePinnedHttp1(params: {
       path: `${url.pathname}${url.search}`,
       method,
       headers: reqHeaders,
-      agent: false,
+      agent: false, timeout: timeoutMs, // `timeout` arms pre-connect; req.setTimeout only arms after 'connect' (blackholed SYNs hung >80s)
       lookup: createPinnedLookup(hostname, addresses) as never,
       ...(url.protocol === 'https:'
         ? {
@@ -1044,7 +1044,7 @@ export async function egressFetchStream(
       path: `${validated.url.pathname}${validated.url.search}`,
       method,
       headers: reqHeaders,
-      agent: false,
+      agent: false, timeout: timeoutMs, // connect-phase deadline (see dialSinglePinnedHttp1)
       lookup: createPinnedLookup(validated.hostname, validated.addresses) as never,
       ...(validated.url.protocol === 'https:'
         ? {
@@ -1967,7 +1967,7 @@ export async function createLoopbackProxy(initialPolicy: LoopbackProxyPolicy = {
         path: `${validated.url.pathname}${validated.url.search}`,
         method,
         headers: forwardHeaders,
-        agent: false,
+        agent: false, timeout: timeoutMs, // connect-phase deadline (see dialSinglePinnedHttp1)
         lookup: createPinnedLookup(validated.hostname, validated.addresses) as never,
         ...(validated.url.protocol === 'https:'
           ? {
