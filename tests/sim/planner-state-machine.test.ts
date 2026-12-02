@@ -984,8 +984,13 @@ function runFuzzShard(shard: number, shards: number): ShardResult {
   }
 }
 
-/** Deterministic shards (per-scenario seeds derive from the index, so results are shard-count invariant). */
-const SHARDS = Math.max(1, Math.min(8, Number.parseInt(process.env.KOVO_SIM_SHARDS ?? '', 10) || Math.min(6, availableParallelism() - 1)))
+/**
+ * Deterministic shards (per-scenario seeds derive from the index, so results are shard-count invariant).
+ * Default is 2: every extra worker thread re-imports the full src/server graph, re-migrates a Store and
+ * re-warms the JIT (~1.2 CPU-s each), so wide sharding multiplied CPU on a shared parallel-test host.
+ * Shard 0 runs inline on the main thread (modules already loaded); the rest run in worker threads.
+ */
+const SHARDS = Math.max(1, Math.min(8, Number.parseInt(process.env.KOVO_SIM_SHARDS ?? '', 10) || Math.min(2, availableParallelism() - 1)))
 
 function runFuzzShardInWorker(shard: number, shards: number): Promise<ShardResult> {
   return new Promise((resolve, reject) => {
@@ -1007,9 +1012,12 @@ function registerTests(): void {
 
     test('state-machine fuzz: 200+ seeded multi-origin planner/ledger/dispatch scenarios hold every invariant after every transition', async () => {
       const started = performance.now()
-      const results = SHARDS === 1
-        ? [runFuzzShard(0, 1)]
-        : await Promise.all(Array.from({ length: SHARDS }, (_, shard) => runFuzzShardInWorker(shard, SHARDS)))
+      // Spawn worker shards 1..N-1 first, then run shard 0 inline while they execute.
+      const workerResults = Array.from({ length: SHARDS - 1 }, (_, i) => runFuzzShardInWorker(i + 1, SHARDS))
+      const inline = (() => { try { return runFuzzShard(0, SHARDS) } catch (err) { return err as Error } })()
+      const others = await Promise.all(workerResults)
+      if (inline instanceof Error) throw inline
+      const results = [inline, ...others]
       const failure = results.find(r => r.failure !== null)?.failure
       if (failure) assert.fail(failure)
       const stats = newStats()
