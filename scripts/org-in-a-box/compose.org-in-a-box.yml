@@ -1,0 +1,149 @@
+# ORG-SIM Tier 2 — "Org-in-a-Box" production Docker-Compose twin (AcmeCloud, *.acme.test).
+#
+# Driven ONLY by scripts/org-in-a-box/run-org-in-a-box.sh, always under an isolated project name
+# (`kovo-org-sim-<pid>`), never `kovo-dogfood`. `docker-proxy` + `kovo` mirror the README
+# docker-compose.yml topology exactly (EXEC=0 socket proxy on an internal-only bridge, no docker.sock on
+# `kovo`, cap_drop ALL, chromium seccomp profile, init, UID 10001, named /data + /scratch volumes);
+# the only deltas are org-sim env (local-lab targets + loopback $0 model) and an ephemeral host port.
+#
+#   acme-org   synthetic multi-origin org: ONE listener, every *.acme.test host is a Docker DNS alias
+#   acme-llm   deterministic OpenAI-compatible gateway sharing kovo's network namespace (127.0.0.1:18080),
+#              because Kovo only accepts a plain-HTTP model endpoint on loopback (KOVO_ALLOW_LOCAL_MODEL=1)
+#
+# Required env (set by the runner): ORG_SIM_KOVO_IMAGE, ORG_SIM_WORKER_IMAGE, ORG_SIM_SCRATCH_VOLUME.
+
+services:
+  docker-proxy:
+    image: tecnativa/docker-socket-proxy:0.3
+    restart: "no"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      LOG_LEVEL: warning
+      CONTAINERS: "1"
+      IMAGES: "1"
+      POST: "1"
+      INFO: "1"
+      PING: "1"
+      AUTH: "0"
+      BUILD: "0"
+      COMMIT: "0"
+      CONFIGS: "0"
+      DISTRIBUTION: "0"
+      EVENTS: "0"
+      EXEC: "0"
+      GRPC: "0"
+      NETWORKS: "0"
+      NODES: "0"
+      PLUGINS: "0"
+      SECRETS: "0"
+      SERVICES: "0"
+      SESSION: "0"
+      SWARM: "0"
+      SYSTEM: "0"
+      TASKS: "0"
+      VOLUMES: "0"
+    networks:
+      - docker_socket_net
+
+  kovo:
+    image: ${ORG_SIM_KOVO_IMAGE:?set ORG_SIM_KOVO_IMAGE}
+    restart: "no"
+    depends_on:
+      - docker-proxy
+      - acme-org
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=../../docker/chromium-seccomp.json
+      - apparmor=unconfined
+    cap_drop:
+      - ALL
+    shm_size: 512m
+    init: true
+    ports:
+      - "127.0.0.1::8000"
+    environment:
+      PORT: "8000"
+      KOVO_LISTEN_HOST: "0.0.0.0"
+      DOCKER_HOST: tcp://docker-proxy:2375
+      KOVO_DATA_DIR: /data
+      KOVO_WORKER_IMAGE: ${ORG_SIM_WORKER_IMAGE:?set ORG_SIM_WORKER_IMAGE}
+      KOVO_WORKER_AUTO_PULL: "0"
+      KOVO_CONTAINER_SCRATCH_DIR: /scratch
+      KOVO_WORKER_SCRATCH_VOLUME: ${ORG_SIM_SCRATCH_VOLUME:?set ORG_SIM_SCRATCH_VOLUME}
+      # --- org-sim deltas (hermetic local-lab org + loopback $0 model) ---
+      KOVO_ALLOW_LOCAL_LAB: "1"
+      KOVO_ALLOW_LOCAL_MODEL: "1"
+      KOVO_SKIP_SCAN_REPO_SYNC: "1"
+      KOVO_PHASE0_REQUEST_TIMEOUT_MS: "1500"
+      KOVO_V9_HTTP_TIMEOUT_MS: "2500"
+      KOVO_V9_MAX_CONSECUTIVE_TIMEOUTS: "2"
+      KOVO_MAX_DURATION_MS: ${ORG_SIM_MAX_DURATION_MS:-110000}
+    volumes:
+      - kovo_data:/data
+      - kovo_scratch:/scratch
+    networks:
+      - default
+      - docker_socket_net
+
+  acme-org:
+    image: ${ORG_SIM_KOVO_IMAGE:?set ORG_SIM_KOVO_IMAGE}
+    restart: "no"
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["node", "/org/acme-org-server.mjs", "--role", "org", "--port", "8080"]
+    volumes:
+      - ./:/org:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/__org-sim/state').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    networks:
+      default:
+        aliases:
+          - portal.acme.test
+          - upload.acme.test
+          - edge-wall.acme.test
+          - tarpit.acme.test
+          - flaky-auth.acme.test
+          - api.acme.test
+          - billing.acme.test
+          - docs.acme.test
+          - auth-vendor.acme.test
+
+  acme-llm:
+    image: ${ORG_SIM_KOVO_IMAGE:?set ORG_SIM_KOVO_IMAGE}
+    restart: "no"
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    network_mode: "service:kovo"
+    depends_on:
+      - kovo
+    command: ["node", "/org/acme-org-server.mjs", "--role", "llm", "--port", "18080", "--org-port", "8080"]
+    volumes:
+      - ./:/org:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18080/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+volumes:
+  kovo_data:
+  kovo_scratch:
+    name: ${ORG_SIM_SCRATCH_VOLUME:?set ORG_SIM_SCRATCH_VOLUME}
+
+networks:
+  default:
+  docker_socket_net:
+    driver: bridge
+    internal: true
