@@ -22,6 +22,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -34,7 +35,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { describe, test } from 'node:test'
+import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
@@ -80,12 +81,25 @@ function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): st
   return dir
 }
 
-function createMiniGateRepo(t: { after: (fn: () => void) => void }): {
+/**
+ * Immutable fixture template, built ONCE per file and copied per test (each test still gets its
+ * own private repo copy). The stub static/trailer check scripts live in a shared read-only dir and
+ * are committed into the template as symlinks: `node` resolves the main module to that stable
+ * realpath, so the ~300 stub invocations across all gate runs hit the shared compile/type-strip
+ * cache instead of re-stripping a fresh per-repo copy every time.
+ */
+interface GateRepoTemplate {
   repo: string
-  git: (...args: string[]) => string
   baseSha: string
-} {
-  const repo = makeTempDir(t, 'kovo-gate-spd-')
+}
+
+let gateRepoTemplate: GateRepoTemplate | null = null
+
+function buildGateRepoTemplate(templateRoot: string): GateRepoTemplate {
+  const repo = join(templateRoot, 'repo')
+  const stubDir = join(templateRoot, 'stubs')
+  mkdirSync(repo, { recursive: true })
+  mkdirSync(stubDir, { recursive: true })
   const git = (...args: string[]) =>
     execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
@@ -144,14 +158,17 @@ function createMiniGateRepo(t: { after: (fn: () => void) => void }): {
   }
 
   // Lightweight stub static/trailer scripts that record every invocation to GATE_CHECK_LOG.
+  // Same ESM `type: module` package scope as the mini repo; committed as symlinks (see above).
+  writeFileSync(join(stubDir, 'package.json'), JSON.stringify({ private: true, type: 'module' }) + '\n')
   for (const name of STATIC_CHECK_STUBS) {
     writeFileSync(
-      join(repo, 'scripts', name),
+      join(stubDir, name),
       `import { appendFileSync } from 'node:fs'\n` +
         `const log = process.env.GATE_CHECK_LOG\n` +
         `if (log) appendFileSync(log, ${JSON.stringify(name)} + '\\n')\n` +
         `console.log(${JSON.stringify(`PASS: ${name}`)})\n`,
     )
+    symlinkSync(join(stubDir, name), join(repo, 'scripts', name))
   }
 
   // Minimal wiring-invariant anchor files + typed source module.
@@ -239,10 +256,23 @@ function createMiniGateRepo(t: { after: (fn: () => void) => void }): {
   git('add', '.')
   git('commit', '-m', 'initial mini repo')
   const baseSha = git('rev-parse', 'HEAD')
+  return { repo, baseSha }
+}
+
+function createMiniGateRepo(t: { after: (fn: () => void) => void }): {
+  repo: string
+  git: (...args: string[]) => string
+  baseSha: string
+} {
+  assert.ok(gateRepoTemplate, 'gate repo template must be built in before()')
+  const repo = makeTempDir(t, 'kovo-gate-spd-')
+  cpSync(gateRepoTemplate.repo, repo, { recursive: true, verbatimSymlinks: true })
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 
   // Symlink node_modules AFTER initial commit (never tracked in git, matching real worktrees).
   symlinkSync(join(REPO_ROOT, 'node_modules'), join(repo, 'node_modules'))
-  return { repo, git, baseSha }
+  return { repo, git, baseSha: gateRepoTemplate.baseSha }
 }
 
 function readPlan(repo: string, extraArgs: string[] = [], envOverrides: Record<string, string | undefined> = {}): ScopePlan {
@@ -286,6 +316,16 @@ function runWorkerGate(
 }
 
 describe('R3 gate speedups: narrow-diff scoping and seeded incremental tsc', { concurrency: true }, () => {
+let templateRoot = ''
+before(() => {
+  templateRoot = mkdtempSync(join(tmpdir(), 'kovo-gate-spd-tpl-'))
+  gateRepoTemplate = buildGateRepoTemplate(templateRoot)
+})
+after(() => {
+  gateRepoTemplate = null
+  if (templateRoot) rmSync(templateRoot, { recursive: true, force: true })
+})
+
 test('1. Narrow non-code diff (.github/workflows/release.yml + docs/foo.md) skips tsc, check-unwired, and fast suites while running static/trailer guards', (t) => {
   const { repo, git, baseSha } = createMiniGateRepo(t)
   const logDir = makeTempDir(t, 'kovo-checklog-')
