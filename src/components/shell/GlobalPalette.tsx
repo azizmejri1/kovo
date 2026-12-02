@@ -179,7 +179,7 @@ function fallbackCommands(query: string, actions: {
     {
       id: 'fb.settings',
       section: 'Suggestions',
-      label: 'Search settings',
+      label: 'Open model settings',
       title: 'Open model settings',
       icon: 'sliders',
       run: actions.openSettings,
@@ -271,6 +271,7 @@ export function GlobalPalette({
         label: 'Model settings',
         sub: 'providers api keys failover pool devices',
         icon: 'sliders',
+        keys: ['G', 'S'],
         right: poolHealthText(data.poolHealth),
         run: () => { void navigate({ to: '/settings', search: {} }) },
       },
@@ -412,19 +413,12 @@ export function GlobalPalette({
     <DialogContent
       instant
       aria-label="Command palette"
-      className="mb-auto mt-[10vh] max-w-[620px] overflow-hidden rounded-2xl border border-line-2 bg-raise p-0 shadow-popover [&_svg]:block [&_svg]:flex-none"
+      className="mb-auto mt-[10dvh] max-w-[620px] overflow-hidden rounded-2xl border border-line-2 bg-raise p-0 shadow-popover [&_svg]:block [&_svg]:flex-none"
     >
       <DialogTitle className="sr-only">Command palette</DialogTitle>
-      {/* ARIA 1.1 combobox: the row owns the popup, the field keeps its textbox
-          role and drives the listbox through aria-activedescendant. */}
-      <div
-        className="flex h-[50px] items-center gap-2.5 border-b border-line px-4 text-fg-subtle"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded="true"
-        aria-controls={PALETTE_LIST_ID}
-        aria-label="Command palette search"
-      >
+      {/* ARIA 1.2 combobox: the input itself is the combobox and drives the
+          listbox through aria-activedescendant while keeping DOM focus. */}
+      <div className="flex h-[50px] items-center gap-2.5 border-b border-line px-4 text-fg-subtle">
         <Icon name="search" />
         <input
           ref={inputRef}
@@ -433,7 +427,10 @@ export function GlobalPalette({
           placeholder="Jump to a project, run, settings, or action…"
           autoComplete="off"
           spellCheck={false}
+          role="combobox"
           aria-label="Search workspace"
+          aria-haspopup="listbox"
+          aria-expanded="true"
           aria-autocomplete="list"
           aria-controls={PALETTE_LIST_ID}
           aria-activedescendant={activeItem ? paletteOptionId(activeItem.id) : undefined}
@@ -463,7 +460,7 @@ export function GlobalPalette({
         {paletteAnnouncement(q, matches.length, fallbacks.length)}
       </div>
       {/* min-h = max-h: the panel never collapses under the cursor while typing. */}
-      <div className="h-[400px] max-h-[calc(80vh-100px)] overflow-auto p-1.5" ref={listRef}>
+      <div className="h-[400px] max-h-[calc(80dvh-100px)] overflow-auto p-1.5" ref={listRef}>
         {matches.length === 0 && trimmed && (
           <div className="px-2.5 pb-1 pt-3 text-[12.5px] text-fg-subtle" data-slot="palette-no-match">No matches for “{trimmed}”</div>
         )}
@@ -483,7 +480,8 @@ export function GlobalPalette({
           </div>)}
         </div>
       </div>
-      <div className="flex items-center gap-4 border-t border-line bg-sunk px-3.5 py-2 text-[11.5px] text-fg-subtle">
+      {/* Keyboard hints mean nothing on touch screens; coarse pointers get the room back. */}
+      <div className="flex items-center gap-4 border-t border-line bg-sunk px-3.5 py-2 text-[11.5px] text-fg-subtle pointer-coarse:hidden" data-slot="palette-key-hints">
         <span className="inline-flex items-center gap-1.5"><Kbd>↑</Kbd><Kbd>↓</Kbd> navigate</span>
         <span className="inline-flex items-center gap-1.5"><Kbd>↵</Kbd> {activeItem?.keepOpen ? 'run' : 'open'}</span>
         <span className="inline-flex items-center gap-1.5"><Kbd>esc</Kbd> close</span>
@@ -519,20 +517,24 @@ function PaletteOption({ item, query, active, onHover, onRun }: {
     <span className="min-w-0 flex-1 truncate text-fg">
       {item.section === 'Suggestions' ? item.label : <Highlight text={item.label} q={query} />}
     </span>
-    {item.keys
-      ? <span className="flex-none text-[12px] text-fg-subtle"><KbdGroup keys={item.keys} /></span>
-      : item.right
-        ? <span
-            className={cn(
-              'min-w-0 max-w-[40%] truncate whitespace-nowrap text-[12px] text-fg-subtle',
-              item.rightMono ? 'font-mono' : 'tabular-nums',
-            )}
-            title={item.rightTitle}
-            suppressHydrationWarning
-          >
-            {item.right}
-          </span>
-        : null}
+    {item.right && (
+      <span
+        className={cn(
+          'min-w-0 max-w-[40%] truncate whitespace-nowrap text-[12px] text-fg-subtle',
+          item.rightMono ? 'font-mono' : 'tabular-nums',
+        )}
+        title={item.rightTitle}
+        suppressHydrationWarning
+      >
+        {item.right}
+      </span>
+    )}
+    {/* Shortcut chords are keyboard-only affordances; touch screens never show them. */}
+    {item.keys && (
+      <span className="flex-none text-[12px] text-fg-subtle pointer-coarse:hidden" data-slot="palette-option-keys">
+        <KbdGroup keys={item.keys} />
+      </span>
+    )}
   </div>
 }
 

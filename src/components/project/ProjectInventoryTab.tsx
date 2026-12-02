@@ -120,6 +120,9 @@ function ScopeSwitch({ checked, label, disabled, onCheckedChange }: {
       data-slot="scope-switch"
       className={cn(
         'relative inline-flex h-[18px] w-[30px] flex-none cursor-pointer items-center whitespace-normal rounded-full border-0 p-0 shadow-none transition-colors duration-150 ease-kovo active:scale-100 disabled:cursor-default',
+        // Touch hit area: an invisible 46×40px expander on coarse pointers, without moving layout. Fine
+        // pointers get none (it would add scrollable overflow); the 30×18 switch meets WCAG 2.5.8 via spacing.
+        "pointer-coarse:after:absolute pointer-coarse:after:-inset-x-2 pointer-coarse:after:-inset-y-[11px] pointer-coarse:after:content-['']",
         // A softened track keeps a column of enabled switches calmer than filled CTAs.
         checked
           ? 'bg-[color-mix(in_srgb,var(--accent)_84%,var(--panel))] hover:bg-[color-mix(in_srgb,var(--accent)_84%,var(--panel))]'
@@ -339,7 +342,8 @@ export function ProjectInventoryTab({ data, onDeleteAsset }: Props) {
         key={asset.id}
         role="row"
         data-testid={`inventory-row-${asset.id}`}
-        aria-selected={isSelected}
+        // role=table rows cannot carry aria-selected (grid-only); the row checkbox owns the selection state.
+        data-selected={isSelected ? '' : undefined}
         className={cn(
           TABLE_GRID,
           'group/row min-h-[38px] border-b border-line px-2.5 py-1 transition-colors hover:bg-hover',
@@ -511,21 +515,26 @@ export function ProjectInventoryTab({ data, onDeleteAsset }: Props) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Hierarchy: Add host is the tab's primary (bordered, icon, full-strength text);
+              imports are quiet secondary actions. The header's New run stays the page's only filled CTA. */}
           {assets.length > 0 && (
             <Button
               type="button"
               variant="outline"
+              className="font-semibold"
+              data-slot="inventory-add-host"
               onClick={() => {
                 setAddHostOpen(true)
                 setNotice('')
               }}
             >
+              <Icon name="plus" size={13} />
               Add host
             </Button>
           )}
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             onClick={() => togglePanel('dns')}
             aria-expanded={panel === 'dns'}
           >
@@ -533,7 +542,7 @@ export function ProjectInventoryTab({ data, onDeleteAsset }: Props) {
           </Button>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             className="pointer-coarse:after:inset-x-0"
             onClick={() => togglePanel('access')}
             aria-expanded={panel === 'access'}

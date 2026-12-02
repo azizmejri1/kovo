@@ -39,6 +39,9 @@ import { GroupedRepoPicker } from './GroupedRepoPicker.tsx'
 import type { DiscoveredGithubRepo, ProjectLoaderData } from './types.ts'
 import { safeHost } from './types.ts'
 
+/** Above this many specs the list gets a name / kind / host filter. */
+const SPEC_FILTER_THRESHOLD = 5
+
 interface Props {
   data: ProjectLoaderData
 }
@@ -306,6 +309,10 @@ export function ProjectSourcesTab({ data }: Props) {
   const [selectedRepos, setSelectedRepos] = useState<string[]>([])
   const [githubNotice, setGithubNotice] = useState('')
   const [specNotice, setSpecNotice] = useState('')
+  const [specFilter, setSpecFilter] = useState('')
+  // Inline two-step delete: the trash button arms a row, "Confirm delete" removes it.
+  const [specPendingDelete, setSpecPendingDelete] = useState<string | null>(null)
+  const specListRef = useRef<HTMLDivElement | null>(null)
   const [specName, setSpecName] = useState('')
   const [specContent, setSpecContent] = useState('')
   const [manualUploadOpen, setManualUploadOpen] = useState(false)
@@ -330,6 +337,30 @@ export function ProjectSourcesTab({ data }: Props) {
   const repoAction = useAction()
   const specAction = useAction()
   const specEditAction = useAction()
+
+  const specQuery = specFilter.trim().toLowerCase()
+  const visibleSpecs = specs.length > SPEC_FILTER_THRESHOLD && specQuery
+    ? specs.filter(spec =>
+      spec.name.toLowerCase().includes(specQuery) ||
+      spec.kind.toLowerCase().includes(specQuery) ||
+      (spec.origin ? safeHost(spec.origin).toLowerCase().includes(specQuery) : false))
+    : specs
+
+  function armSpecDelete(specId: string) {
+    setSpecNotice('')
+    setSpecPendingDelete(specId)
+    // Land on Cancel: a second Enter must never delete by accident.
+    requestAnimationFrame(() => {
+      specListRef.current?.querySelector<HTMLElement>('[data-slot=spec-delete-cancel]')?.focus()
+    })
+  }
+
+  function cancelSpecDelete(specId: string) {
+    setSpecPendingDelete(null)
+    requestAnimationFrame(() => {
+      specListRef.current?.querySelector<HTMLElement>(`[data-spec-delete="${CSS.escape(specId)}"]`)?.focus()
+    })
+  }
 
   useEffect(() => {
     setLiveGithubStatus(githubPatStatus)
@@ -689,16 +720,60 @@ export function ProjectSourcesTab({ data }: Props) {
         <h2 className="m-0 text-[13px] font-semibold text-fg">
           Synced snapshots &amp; specs <span className="font-normal tabular-nums text-fg-subtle">({specs.length})</span>
         </h2>
+        {specs.length > SPEC_FILTER_THRESHOLD && (
+          <div className="flex h-[26px] w-[220px] min-w-0 items-center gap-1.5 rounded-control bg-sunk px-2 text-fg-subtle shadow-hairline focus-within:text-fg-muted max-[480px]:w-full pointer-coarse:h-9">
+            <Icon name="search" size={13} className="flex-none" />
+            <input
+              type="search"
+              value={specFilter}
+              onChange={e => setSpecFilter(e.target.value)}
+              placeholder="Filter specs…"
+              aria-label="Filter specs"
+              className="h-full min-w-0 flex-1 rounded-none border-0 bg-transparent p-0 text-[12.5px] text-fg shadow-none outline-none placeholder:text-fg-subtle focus:shadow-none focus:outline-none [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
+            />
+            {specFilter && (
+              <button
+                type="button"
+                className="inline-flex size-6 h-6 flex-none cursor-pointer items-center justify-center rounded-sm border-0 bg-transparent p-0 text-fg-subtle shadow-none hover:bg-hover hover:text-fg"
+                onClick={() => setSpecFilter('')}
+                aria-label="Clear spec filter"
+              >
+                <Icon name="x" size={12} />
+              </button>
+            )}
+          </div>
+        )}
       </div>
+      {specs.length > SPEC_FILTER_THRESHOLD && specFilter.trim() && (
+        <p className="mb-2 mt-0 text-[12px] tabular-nums text-fg-subtle" role="status" data-slot="spec-filter-count">
+          {visibleSpecs.length} of {specs.length} specs
+        </p>
+      )}
 
-      {specs.length > 0 ? (
-        <div className="border-t border-line">
-          {specs.map(spec => {
+      {specs.length > 0 && visibleSpecs.length === 0 ? (
+        <p className="m-0 rounded-card border border-line bg-sunk px-4 py-3 text-[12.5px] text-fg-subtle" data-slot="spec-filter-empty">
+          No specs match “{specFilter.trim()}”.
+        </p>
+      ) : specs.length > 0 ? (
+        <div className="border-t border-line" ref={specListRef} data-slot="spec-list">
+          {visibleSpecs.map(spec => {
             const imported = formatHumanTime(spec.createdAt)
+            const confirming = specPendingDelete === spec.id
             return (
               <div
                 key={spec.id}
-                className="flex min-h-[44px] items-center justify-between gap-3 border-b border-line px-1 py-2 transition-colors hover:bg-hover"
+                className={cn(
+                  'flex min-h-[44px] flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-1 py-2 transition-colors hover:bg-hover',
+                  confirming && 'bg-danger-soft/40 hover:bg-danger-soft/40',
+                )}
+                data-slot="spec-row"
+                onKeyDown={e => {
+                  if (confirming && e.key === 'Escape') {
+                    e.preventDefault()
+                    e.stopPropagation()
+                    cancelSpecDelete(spec.id)
+                  }
+                }}
               >
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium text-fg">
@@ -716,35 +791,65 @@ export function ProjectSourcesTab({ data }: Props) {
                     )}
                   </div>
                 </div>
-                <div className="flex flex-none items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    disabled={specAction.pending || specEditAction.pending}
-                    onClick={() => void loadSpecIntoModal(spec)}
-                  >
-                    <Icon name="edit" size={12} />
-                    View / Edit
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="data-[slot=button]:text-fg-subtle data-[slot=button]:hover:bg-danger-soft data-[slot=button]:hover:text-danger data-[slot=button]:focus-visible:text-danger"
-                    disabled={specAction.pending}
-                    aria-label={`Delete ${spec.name}`}
-                    title="Delete spec"
-                    onClick={() => {
-                      void specAction.submit(() => removeProjectSpec({ data: {
-                        requestId: crypto.randomUUID(),
-                        projectId: project.id,
-                        specId: spec.id,
-                      } }), () => setSpecNotice(`Removed spec "${spec.name}".`))
-                    }}
-                  >
-                    <Icon name="trash" size={14} />
-                  </Button>
-                </div>
+                {confirming ? (
+                  <div className="flex flex-none flex-wrap items-center justify-end gap-2" role="group" aria-label={`Confirm deleting ${spec.name}`} data-slot="spec-delete-confirm">
+                    <span className="text-[12px] text-fg-muted">Delete this spec?</span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      disabled={specAction.pending}
+                      data-slot="spec-delete-cancel"
+                      onClick={() => cancelSpecDelete(spec.id)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="default"
+                      className="data-[slot=button]:bg-danger data-[slot=button]:text-white data-[slot=button]:hover:bg-danger hover:brightness-[1.08]"
+                      disabled={specAction.pending}
+                      aria-label={`Confirm delete ${spec.name}`}
+                      onClick={() => {
+                        void specAction.submit(() => removeProjectSpec({ data: {
+                          requestId: crypto.randomUUID(),
+                          projectId: project.id,
+                          specId: spec.id,
+                        } }), () => {
+                          setSpecPendingDelete(null)
+                          setSpecNotice(`Removed spec "${spec.name}".`)
+                        })
+                      }}
+                    >
+                      <Icon name="trash" size={13} />
+                      {specAction.pending ? 'Deleting…' : 'Confirm delete'}
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="flex flex-none items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={specAction.pending || specEditAction.pending}
+                      onClick={() => void loadSpecIntoModal(spec)}
+                    >
+                      <Icon name="edit" size={12} />
+                      View / Edit
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="data-[slot=button]:text-fg-subtle data-[slot=button]:hover:bg-danger-soft data-[slot=button]:hover:text-danger data-[slot=button]:focus-visible:text-danger"
+                      disabled={specAction.pending}
+                      aria-label={`Delete ${spec.name}`}
+                      title="Delete spec…"
+                      data-spec-delete={spec.id}
+                      onClick={() => armSpecDelete(spec.id)}
+                    >
+                      <Icon name="trash" size={14} />
+                    </Button>
+                  </div>
+                )}
               </div>
             )
           })}

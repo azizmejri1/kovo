@@ -374,6 +374,41 @@ function WorkspaceNav({ pathname, poolHealth }: { pathname: string; poolHealth: 
   )
 }
 
+/** Below this width the rail becomes an off-canvas drawer behind a menu button. */
+export const SHELL_DRAWER_MAX_WIDTH = 720
+const SHELL_DRAWER_QUERY = `(max-width: ${SHELL_DRAWER_MAX_WIDTH}px)`
+const SHELL_SIDEBAR_ID = 'app-shell-sidebar'
+
+/** SSR-safe media query: false on the server and first paint, then tracks the viewport. */
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(false)
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mql = window.matchMedia(query)
+    const sync = () => setMatches(mql.matches)
+    sync()
+    mql.addEventListener('change', sync)
+    return () => mql.removeEventListener('change', sync)
+  }, [query])
+  return matches
+}
+
+/** Three-bar glyph for the mobile menu toggle (the shared icon set has no hamburger). */
+function MenuIcon() {
+  return (
+    <svg
+      className="ico block size-4 flex-none fill-none stroke-current [stroke-linecap:round] [stroke-width:1.5]"
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+    >
+      <path d="M2.75 4.25h10.5M2.75 8h10.5M2.75 11.75h10.5" />
+    </svg>
+  )
+}
+
+const MOBILE_BAR_BTN =
+  'inline-flex size-8 flex-none cursor-pointer items-center justify-center rounded-control border-0 bg-transparent p-0 text-fg-muted shadow-none transition-colors duration-[var(--d1)] hover:bg-hover hover:text-fg pointer-coarse:size-10'
+
 const RAIL_FOOTER_BTN =
   'inline-flex h-7 min-w-7 cursor-pointer items-center justify-center gap-1.5 rounded-control border-0 bg-transparent px-[7px] text-fg-subtle shadow-none transition-colors duration-[var(--d1)] hover:bg-hover hover:text-fg'
 
@@ -387,8 +422,34 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
   const [devicesOpen, setDevicesOpen] = useState(false)
   const newProjectHandlerRef = useRef<(() => void) | null>(null)
   const chordRef = useRef<{ key: string; at: number } | null>(null)
+  const isDrawerViewport = useMediaQuery(SHELL_DRAWER_QUERY)
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const drawerToggleRef = useRef<HTMLButtonElement>(null)
+  const sidebarRef = useRef<HTMLElement>(null)
+  const drawerActive = isDrawerViewport && drawerOpen
+
+  const closeDrawer = useCallback((restoreFocus = false) => {
+    setDrawerOpen(false)
+    if (restoreFocus) requestAnimationFrame(() => drawerToggleRef.current?.focus())
+  }, [])
+
+  // Navigating (a rail link, the palette, a G-chord) always dismisses the drawer.
+  useEffect(() => { setDrawerOpen(false) }, [pathname])
+  // Growing past the breakpoint turns the drawer back into the static rail.
+  useEffect(() => { if (!isDrawerViewport) setDrawerOpen(false) }, [isDrawerViewport])
+
+  // Move focus into the drawer when it opens so keyboard and screen-reader users land in it.
+  useEffect(() => {
+    if (!drawerActive) return
+    const frame = requestAnimationFrame(() => {
+      const target = sidebarRef.current?.querySelector<HTMLElement>('[data-slot=shell-drawer-close], a[href], button:not([disabled])')
+      target?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [drawerActive])
 
   const openPalette = useCallback((prefill = '') => {
+    setDrawerOpen(false)
     setHelpOpen(false)
     setDevicesOpen(false)
     setPalette({ open: true, prefill })
@@ -399,12 +460,14 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
   }, [])
 
   const openHelp = useCallback(() => {
+    setDrawerOpen(false)
     setPalette(s => ({ ...s, open: false }))
     setDevicesOpen(false)
     setHelpOpen(true)
   }, [])
 
   const openDevices = useCallback(() => {
+    setDrawerOpen(false)
     setPalette(s => ({ ...s, open: false }))
     setHelpOpen(false)
     setDevicesOpen(true)
@@ -437,7 +500,13 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
       }
       // Escape is handled natively by each open @base-ui/react Dialog so only
       // the topmost modal dismisses without affecting anything underneath.
-      if (e.key === 'Escape') return
+      if (e.key === 'Escape') {
+        if (drawerActive && !hasOpenDialog()) {
+          e.preventDefault()
+          closeDrawer(true)
+        }
+        return
+      }
       if (palette.open || helpOpen || devicesOpen || hasOpenDialog()) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
       if (isEditableTarget(e.target)) return
@@ -480,7 +549,7 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [palette.open, helpOpen, devicesOpen, navigate, toggleTheme, openNewProject])
+  }, [palette.open, helpOpen, devicesOpen, navigate, toggleTheme, openNewProject, drawerActive, closeDrawer])
 
   // `theme` is deliberately not part of the context: the boot theme flips it
   // right after hydration, and a changed provider value would force any
@@ -501,14 +570,53 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
 
   return <ShellContext.Provider value={ctx}>
     <TooltipProvider>
-    <div className="grid h-screen grid-cols-[232px_minmax(0,1fr)] overflow-hidden bg-bg text-fg max-[720px]:grid-cols-[196px_minmax(0,1fr)] [&_svg]:block [&_svg]:flex-none">
-      <aside className="flex min-h-0 flex-col border-r border-line bg-rail" aria-label="Workspace navigation">
-        <div className="flex h-12 flex-none items-center gap-[9px] pl-4 pr-3.5">
+    <div className="grid h-dvh grid-cols-[232px_minmax(0,1fr)] overflow-hidden bg-bg text-fg max-[720px]:grid-cols-[minmax(0,1fr)] [&_svg]:block [&_svg]:flex-none">
+      {/* Below 720px the rail is an off-canvas drawer; the scrim closes it on tap. */}
+      <div
+        className={cn(
+          'fixed inset-0 z-40 hidden bg-black/40 transition-opacity duration-200 ease-kovo motion-reduce:transition-none max-[720px]:block',
+          drawerActive ? 'opacity-100' : 'pointer-events-none opacity-0',
+        )}
+        aria-hidden="true"
+        data-slot="shell-drawer-backdrop"
+        data-open={drawerActive ? '' : undefined}
+        onClick={() => closeDrawer(true)}
+      />
+      <aside
+        ref={sidebarRef}
+        id={SHELL_SIDEBAR_ID}
+        className={cn(
+          'flex min-h-0 flex-col border-r border-line bg-rail',
+          'max-[720px]:fixed max-[720px]:inset-y-0 max-[720px]:left-0 max-[720px]:z-50 max-[720px]:w-[min(280px,85vw)] max-[720px]:shadow-popover',
+          'max-[720px]:duration-200 max-[720px]:ease-kovo motion-reduce:transition-none',
+          // Visibility flips instantly on open (so focus can land) and waits for the slide-out on close.
+          drawerActive
+            ? 'max-[720px]:visible max-[720px]:translate-x-0 max-[720px]:transition-[translate]'
+            : 'max-[720px]:invisible max-[720px]:-translate-x-full max-[720px]:transition-[translate,visibility]',
+        )}
+        aria-label="Workspace navigation"
+        data-slot="shell-sidebar"
+        data-drawer={isDrawerViewport ? (drawerOpen ? 'open' : 'closed') : undefined}
+        // Off-canvas links must never be tabbable or announced while the drawer is closed.
+        inert={isDrawerViewport && !drawerOpen ? true : undefined}
+      >
+        <div className="flex h-12 flex-none items-center gap-[9px] pl-4 pr-3.5 max-[720px]:pr-2">
           <KovoMark size={18} className="size-[18px] flex-none text-fg" />
           <Link to="/" className="whitespace-nowrap text-[13px] font-semibold tracking-[-0.01em] text-fg" title="All projects">
             Kovo
           </Link>
           <span className="ml-auto text-[12px] text-fg-subtle">Local</span>
+          {isDrawerViewport && (
+            <button
+              type="button"
+              className={MOBILE_BAR_BTN}
+              onClick={() => closeDrawer(true)}
+              aria-label="Close navigation menu"
+              data-slot="shell-drawer-close"
+            >
+              <Icon name="close" />
+            </button>
+          )}
         </div>
 
         <button
@@ -518,7 +626,7 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
         >
           <Icon name="search" />
           <span className="whitespace-nowrap">Search…</span>
-          <span className="ml-auto">
+          <span className="ml-auto pointer-coarse:hidden">
             <KbdGroup keys={['mod', 'K']} />
           </span>
         </button>
@@ -581,7 +689,40 @@ export function AppShell({ data, children }: { data: ShellWorkspaceData; childre
         </div>
       </aside>
 
-      <div className="relative flex min-h-0 min-w-0 flex-col overflow-auto bg-panel">{children}</div>
+      {/* While the drawer is open the page behind it is inert, so focus stays in the menu. */}
+      <div className="flex min-h-0 min-w-0 flex-col bg-panel" inert={drawerActive ? true : undefined}>
+        <div
+          className="hidden h-11 flex-none items-center gap-1.5 border-b border-line bg-rail px-2 max-[720px]:flex"
+          data-slot="shell-mobile-bar"
+        >
+          <button
+            ref={drawerToggleRef}
+            type="button"
+            className={MOBILE_BAR_BTN}
+            onClick={() => setDrawerOpen(open => !open)}
+            aria-label="Open navigation menu"
+            aria-expanded={drawerActive}
+            aria-controls={SHELL_SIDEBAR_ID}
+            data-slot="shell-drawer-toggle"
+          >
+            <MenuIcon />
+          </button>
+          <Link to="/" className="inline-flex min-w-0 items-center gap-2 text-[13px] font-semibold tracking-[-0.01em] text-fg" title="All projects">
+            <KovoMark size={16} className="size-4 flex-none text-fg" />
+            <span className="truncate">Kovo</span>
+          </Link>
+          <span className="flex-1" />
+          <button
+            type="button"
+            className={MOBILE_BAR_BTN}
+            onClick={() => openPalette()}
+            aria-label="Open search"
+          >
+            <Icon name="search" />
+          </button>
+        </div>
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-auto">{children}</div>
+      </div>
     </div>
 
     <GlobalPalette

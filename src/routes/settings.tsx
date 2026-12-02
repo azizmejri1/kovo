@@ -1039,13 +1039,14 @@ function RankCell({ profile, rank, last, busy, onMove }: Pick<ModelPoolRowProps,
         >
           {rank}
         </span>
-        <div className="flex flex-col gap-0.5">
+        {/* 24px move targets (WCAG 2.5.8); stacked with no gap so the row barely grows. */}
+        <div className="flex flex-col">
           <Button
             type="button"
             variant="ghost"
             size="icon"
             data-move="up"
-            className="size-[18px] rounded-[4px] p-0 text-fg-subtle"
+            className="size-6 rounded-[5px] p-0 text-fg-subtle"
             disabled={busy || rank === 1}
             aria-label={`Move up: ${profile.name}`}
             title="Move up"
@@ -1058,7 +1059,7 @@ function RankCell({ profile, rank, last, busy, onMove }: Pick<ModelPoolRowProps,
             variant="ghost"
             size="icon"
             data-move="down"
-            className="size-[18px] rounded-[4px] p-0 text-fg-subtle"
+            className="size-6 rounded-[5px] p-0 text-fg-subtle"
             disabled={busy || last}
             aria-label={`Move down: ${profile.name}`}
             title="Move down"
@@ -1096,6 +1097,35 @@ function StatusCell({ profile, now }: { profile: PublicModelProfile; now: number
   )
 }
 
+/** Over this length the last error clamps to two lines behind a Show more toggle. */
+const LAST_ERROR_CLAMP_CHARS = 140
+
+/**
+ * Last provider error: wraps to two lines (readable on touch, where a hover
+ * title never shows) and expands in place when longer.
+ */
+function LastErrorLine({ error }: { error: string }) {
+  const [expanded, setExpanded] = useState(false)
+  const long = error.length > LAST_ERROR_CLAMP_CHARS
+  return (
+    <span className="mt-0.5 flex max-w-[440px] flex-col items-start gap-0.5 text-[11.5px] text-danger" data-slot="profile-last-error">
+      <span className={cn('[overflow-wrap:anywhere]', !expanded && 'line-clamp-2')} title={error}>
+        Last error: {error}
+      </span>
+      {long && (
+        <button
+          type="button"
+          className="h-auto min-h-6 cursor-pointer whitespace-normal rounded-[4px] border-0 bg-transparent p-0 text-[11.5px] font-medium text-fg-muted shadow-none underline-offset-2 hover:text-fg hover:underline"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(v => !v)}
+        >
+          {expanded ? 'Show less' : 'Show full error'}
+        </button>
+      )}
+    </span>
+  )
+}
+
 function ModelPoolRow({ profile, rank, role, last, now, busy, testing, onTest, onEdit, onToggle, onDelete, onMove }: ModelPoolRowProps) {
   const updated = formatHumanTime(profile.updatedAt)
   return (
@@ -1118,11 +1148,7 @@ function ModelPoolRow({ profile, rank, role, last, now, busy, testing, onTest, o
             </span>
           </div>
           <ProfileMetaLine profile={profile} updated={updated} />
-          {profile.lastError && (
-            <span className="mt-0.5 max-w-[440px] truncate text-[11.5px] text-danger" title={profile.lastError}>
-              Last error: {profile.lastError}
-            </span>
-          )}
+          {profile.lastError && <LastErrorLine error={profile.lastError} />}
         </div>
       </td>
       <StatusCell profile={profile} now={now} />
