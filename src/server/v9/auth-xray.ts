@@ -9,13 +9,14 @@ import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import ts from 'typescript'
 import { isReadOnlyPublicMetadataRoute, resolveMountPrefixesAndLivePaths } from './auth-xray-mounts.ts'
+import { detectRepoLayout, isLowSignalDirName, multiRepoWalkBudget, pathPriorityScore, repoForRelPath, type RepoLayout } from './multirepo-layout.ts'
 import {
   addRoute, guardEvalRank, guardSatisfies, headerId, inferLanguageFromPath, isAuthnLineage, isWeakerSibling, makeGuard,
   memoGuards, newParseResult, normalizePath, parseLineSource, pushSecret, regexToPath, secretCore, toMethod,
 } from './auth-xray-parsers.ts'
 import type {
   ExtractedGuard, ExtractedRoute, FileParseResult, GuardKind, GuardSource, HttpMethod, MethodFamily, RouteCond,
-  SecretEdgeDirection, SecretEdgeKind, SecretHeaderOccurrence, SupportedLanguage,
+  RepoServiceScope, SecretEdgeDirection, SecretEdgeKind, SecretHeaderOccurrence, SupportedLanguage,
 } from './auth-xray-parsers.ts'
 
 export type {
@@ -422,8 +423,8 @@ function parseTypeScriptSource(res: FileParseResult, content: string, routeRecei
   tsSecrets(ctx, content.split('\n'))
 }
 
-function parseSourceFile(relPath: string, content: string, routeReceivers?: Map<string, string>): FileParseResult | undefined {
-  const res = newParseResult(relPath)
+function parseSourceFile(relPath: string, content: string, routeReceivers?: Map<string, string>, scope?: RepoServiceScope): FileParseResult | undefined {
+  const res = newParseResult(relPath, scope)
   if (!res) return undefined
   if (res.language === 'typescript' || res.language === 'javascript') parseTypeScriptSource(res, content, routeReceivers)
   else parseLineSource(res, content, routeReceivers)
@@ -443,31 +444,84 @@ const KIND_ORDER: Readonly<Record<SecretEdgeKind, number>> = { custom_header: 0,
 
 interface ResolvedOptions { maxFiles: number; maxFileBytes: number; minPeerCount: number; majorityThreshold: number; exclude: ReadonlySet<string> }
 
-function walkRepo(repoDir: string, opts: ResolvedOptions): { files: Array<{ rel: string; content: string }>; unreadable: string[]; truncated: boolean } {
-  const files: Array<{ rel: string; content: string }> = []
-  const stack: string[] = ['']
-  const unreadable: string[] = []
-  while (stack.length && files.length < opts.maxFiles) {
-    const relDir = stack.pop() ?? ''
+interface WalkResult { files: Array<{ rel: string; content: string }>; unreadable: string[]; truncated: boolean }
+
+/**
+ * Bounded DFS from `startRel`: collects up to `scanCap` candidate paths (stat only), keeps the `cap`
+ * highest path-priority files in walk order, then reads them. `deferLowSignal` walks asset/docs/template
+ * dirs last. Single-repo walks use `cap === scanCap` with no deferral (plain first-N DFS order).
+ */
+function walkTree(
+  repoDir: string, startRel: string, opts: ResolvedOptions, cap: number, scanCap: number,
+  skipRel: ReadonlySet<string>, deferLowSignal: boolean, unreadable: string[],
+): { files: Array<{ rel: string; content: string }>; truncated: boolean } {
+  const candidates: string[] = []
+  const stack: string[] = [startRel], deferred: string[] = []
+  while ((stack.length || deferred.length) && candidates.length < scanCap) {
+    const relDir = stack.length ? stack.pop() ?? '' : deferred.pop() ?? ''
     let entries: string[] = []
     try { entries = readdirSync(join(repoDir, relDir)).sort() } catch (err) {
       unreadable.push(`${relDir || '.'}: ${err instanceof Error ? err.message : String(err)}`)
     }
     const dirs: string[] = []
     for (const name of entries) {
-      if (files.length >= opts.maxFiles) break
+      if (candidates.length >= scanCap) break
       const rel = relDir ? `${relDir}/${name}` : name
       const st = lstatSync(join(repoDir, rel), { throwIfNoEntry: false })
       if (!st || st.isSymbolicLink()) continue
       if (st.isDirectory()) {
-        if (!opts.exclude.has(name) && !name.startsWith('.')) dirs.push(rel)
+        if (opts.exclude.has(name) || name.startsWith('.') || skipRel.has(rel)) continue
+        if (deferLowSignal && isLowSignalDirName(name)) deferred.push(rel)
+        else dirs.push(rel)
       } else if (st.isFile() && st.size <= opts.maxFileBytes && !SKIP_FILE.test(name) && inferLanguageFromPath(name)) {
-        files.push({ rel, content: readFileSync(join(repoDir, rel), 'utf8') })
+        candidates.push(rel)
       }
     }
     stack.push(...dirs.reverse())
   }
-  return { files, unreadable, truncated: files.length >= opts.maxFiles }
+  let selected = candidates
+  if (candidates.length > cap) {
+    const keep = new Set(candidates.map((rel, idx) => ({ rel, idx, score: pathPriorityScore(rel) }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, cap).map(c => c.rel))
+    selected = candidates.filter(rel => keep.has(rel))
+  }
+  const files: Array<{ rel: string; content: string }> = []
+  for (const rel of selected) {
+    try { files.push({ rel, content: readFileSync(join(repoDir, rel), 'utf8') }) } catch (err) {
+      unreadable.push(`${rel}: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  return { files, truncated: candidates.length >= scanCap || candidates.length > cap }
+}
+
+/**
+ * Walk the repo. Multi-repo `<owner>/<repo>` parents get a per-repo fair-share cap (scaled with repo count
+ * inside a bounded workspace total; an explicit `maxFiles` stays the workspace total) so no repo starves
+ * the rest, plus a bounded residual walk for loose directories outside any repo root.
+ */
+function walkRepo(repoDir: string, opts: ResolvedOptions, layout: RepoLayout, explicitMaxFiles?: number): WalkResult {
+  const unreadable: string[] = []
+  if (layout.kind !== 'repo_parent' || layout.repos.length === 0) {
+    const walk = walkTree(repoDir, '', opts, opts.maxFiles, opts.maxFiles, new Set(), false, unreadable)
+    return { files: walk.files, unreadable, truncated: walk.files.length >= opts.maxFiles }
+  }
+  const budget = multiRepoWalkBudget(layout.repos.length, explicitMaxFiles)
+  const repoRoots = new Set(layout.repos.map(r => r.relRoot))
+  const files: Array<{ rel: string; content: string }> = []
+  let truncated = false
+  for (const repo of layout.repos) {
+    const remaining = budget.total - files.length
+    if (remaining <= 0) { truncated = true; break }
+    const cap = Math.min(budget.perRepo, remaining)
+    const walk = walkTree(repoDir, repo.relRoot, opts, cap, Math.max(cap, budget.scanPerRepo), repoRoots, true, unreadable)
+    files.push(...walk.files); truncated ||= walk.truncated
+  }
+  const residualCap = Math.min(budget.perRepo, budget.total - files.length)
+  if (residualCap > 0) {
+    const walk = walkTree(repoDir, '', opts, residualCap, Math.max(residualCap, budget.scanPerRepo), repoRoots, true, unreadable)
+    files.push(...walk.files); truncated ||= walk.truncated
+  }
+  return { files, unreadable, truncated }
 }
 
 const normName = (s: string): string => s.replace(/[^A-Za-z0-9]/g, '').toLowerCase()
@@ -575,9 +629,13 @@ export function analyzeRepoAuthXRay(repoDir: string, opts: AuthXRayOptions = {})
     maxFiles: opts.maxFiles ?? 400, maxFileBytes: opts.maxFileBytes ?? 256 * 1024, minPeerCount: opts.minPeerCount ?? 3,
     majorityThreshold: opts.majorityThreshold ?? 0.6, exclude: new Set(opts.excludeDirs ?? DEFAULT_EXCLUDE_DIRS),
   }
-  const walk = walkRepo(repoDir, resolved)
+  const layout = detectRepoLayout(repoDir)
+  const walk = walkRepo(repoDir, resolved, layout, opts.maxFiles)
   const routeReceivers = new Map<string, string>()
-  const results = walk.files.flatMap(f => parseSourceFile(f.rel, f.content, routeReceivers) ?? [])
+  const results = walk.files.flatMap(f => {
+    const repo = repoForRelPath(layout, f.rel)
+    return parseSourceFile(f.rel, f.content, routeReceivers, repo ? { relRoot: repo.relRoot, key: repo.key } : undefined) ?? []
+  })
   resolveMountPrefixesAndLivePaths({ files: walk.files, results, routeReceivers, ...(opts.knownLivePaths ? { knownLivePaths: opts.knownLivePaths } : {}) })
   const routes = results.flatMap(r => r.routes)
   const asymmetries = detectAsymmetries(routes, resolved)

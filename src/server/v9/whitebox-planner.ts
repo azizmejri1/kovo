@@ -7,13 +7,17 @@
  * fallback and explicit per-chunk telemetry), and merges up to 10 deduplicated multi-hop
  * `CodeAuditHypothesis[]`. Zero raw `fetch()`, zero `RegExp`, zero prose regexes.
  */
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { basename, dirname, extname, join, relative, sep } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { basename, dirname, extname } from 'node:path'
 import type { CodeAuditHypothesis, CrownJewelAsset } from './asset-triage.ts'
 import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { correlateServiceOrigins } from './prompt-views.ts'
+import {
+  correlateRepoOrigins, detectRepoLayout, interleaveFairShare, multiRepoPackBudget, repoForRelPath, type RepoLayout, type RepoOriginBinding,
+} from './multirepo-layout.ts'
+import { collectJailedSourceFiles, type CandidateFile } from './whitebox-source-walk.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
 export type WhiteBoxPlanExtractSource = 'tool_call' | 'json_text' | 'recovered_truncated_json' | 'empty' | 'parse_error'
@@ -28,6 +32,8 @@ export interface WhiteBoxPlanStats {
   readonly filesPacked: number; readonly sourceChars: number; readonly hypothesesCount: number; readonly elapsedMs: number
   readonly chunksTotal?: number; readonly chunksSucceeded?: number; readonly parseFailures?: number
   readonly chunkResults?: readonly WhiteBoxPlanChunkResult[]; readonly error?: string
+  /** Multi-repo telemetry: repo roots detected, repos with >=1 packed file, repo->origin bindings, walk-cap truncation. */
+  readonly reposDetected?: number; readonly reposPacked?: number; readonly repoOriginBindings?: number; readonly walkTruncated?: boolean
 }
 
 export interface WhiteBoxPlanResult extends WhiteBoxPlanStats {
@@ -41,12 +47,13 @@ export interface WhiteBoxPlanInput {
   readonly repoDir: string; readonly authXRay?: AuthXRayReport | null
   readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
   readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>
+  /** Live discovered routes (used to correlate multi-repo `<owner>/<repo>` roots with their live origin). */
+  readonly liveRoutes?: ReadonlyArray<{ readonly origin: string; readonly pathTemplate: string }>
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal
   readonly maxSourceChars?: number; readonly maxChunkChars?: number; readonly maxParallelChunks?: number
   readonly onStats?: (stats: WhiteBoxPlanStats) => void
 }
 
-interface CandidateFile { readonly relPath: string; readonly fullPath: string; readonly score: number; readonly focusLines: readonly number[] }
 interface PackedFileBlock { readonly relPath: string; readonly clusterKey: string; readonly score: number; readonly block: string; readonly routeHints: readonly string[] }
 interface PlannerChunk { readonly index: number; readonly files: readonly string[]; readonly packedSource: string }
 interface ActionExtractResult { readonly items: readonly unknown[]; readonly source: WhiteBoxPlanExtractSource; readonly parseFailure?: string }
@@ -55,32 +62,16 @@ interface RankedCandidate { readonly hypothesis: CodeAuditHypothesis; readonly h
 const PLANNER_TOOL_NAME = 'submit_whitebox_hypotheses'
 const DEFAULT_MAX_SOURCE_CHARS = 120_000, MAX_SOURCE_CHARS_CAP = 200_000, MAX_PER_FILE_CHARS = 16_000
 const DEFAULT_MAX_CHUNK_CHARS = 28_000, MIN_CHUNK_CHARS = 6_000, DEFAULT_MAX_PARALLEL_CHUNKS = 4
-const MAX_CROSS_INDEX_CHARS = 2_000, MAX_XRAY_BRIEF_CHARS = 2_400
-const MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400, MAX_PACKED_FILES = 32, MAX_LINE_CHARS = 240, MAX_HYPOTHESES = 10
-const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
-  'node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.cache', 'vendor', '__pycache__',
-  'tests', 'test', '__tests__', 'spec', 'specs', 'fixtures', 'docs', '.venv', 'venv', 'target', 'out',
-])
-const SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rb', '.java', '.kt', '.rs', '.php', '.cs', '.sql', '.graphql', '.gql', '.prisma',
-])
-const SKIP_BASENAMES: ReadonlySet<string> = new Set([
-  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb', 'poetry.lock', 'cargo.lock', 'gemfile.lock', 'go.sum', 'composer.lock',
-])
-const SKIP_SUFFIXES: readonly string[] = [
-  '.test.ts', '.test.tsx', '.test.js', '.test.jsx', '.spec.ts', '.spec.tsx', '.spec.js', '.spec.jsx', '_test.go', '_test.py', '_spec.rb',
-  '.d.ts', '.min.js', '.map', '.styles.ts', '.styles.tsx', '.css.ts', '.types.ts',
-]
-const PATH_SIGNAL_TOKENS: readonly string[] = ['route', 'handler', 'controller', 'auth', 'middleware', 'server', 'api', 'webhook', 'worker', 'idp', 'edge', 'gateway', 'service', 'policy', 'billing', 'vault', 'cdn']
-const LOW_SIGNAL_PATH_TOKENS: readonly string[] = ['types', 'styles', 'style', 'css', 'theme', 'constants', 'mock', 'mocks', 'seed', 'seeds', 'fixture', 'generated', 'schema']
+const MAX_CROSS_INDEX_CHARS = 2_000, MAX_XRAY_BRIEF_CHARS = 2_400, MAX_REPO_BINDING_CHARS = 1_600, MAX_SERVICE_MAP_CHARS = 2_400
+// Banner + instruction framing around packed source (banner file list is capped so it always fits).
+const MAX_BANNER_FILES_CHARS = 360, PROMPT_FRAME_RESERVE_CHARS = 720
+const MAX_PACKED_FILES = 32, MAX_LINE_CHARS = 240, MAX_HYPOTHESES = 10
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const ROUTE_CALL_MARKERS: readonly string[] = ['.get(', '.post(', '.put(', '.patch(', '.delete(', '.all(']
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
   trust_boundary_forgery: 'webhook', credential_revocation: 'auth_config', documents_storage: 'upload_storage', compute_deploy: 'outbound_fetch',
 }
 
-const isInsideRoot = (root: string, candidate: string): boolean => candidate === root || candidate.startsWith(`${root}${sep}`)
-const toPosixRel = (root: string, full: string): string => { const r = relative(root, full); return sep === '/' ? r : r.split(sep).join('/') }
 const normRel = (raw: string): string => { let s = raw.trim().split('\\').join('/'); while (s.startsWith('./')) s = s.slice(2); return s }
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
@@ -89,66 +80,6 @@ const tryJsonParse = (raw: string): unknown => { try { return JSON.parse(raw) } 
 function isLikelyBinary(buf: Buffer): boolean {
   for (let i = 0, limit = Math.min(buf.length, 4096); i < limit; i += 1) if (buf[i] === 0) return true
   return false
-}
-
-function isApplicationSourceFile(relPath: string): boolean {
-  const lower = relPath.toLowerCase()
-  return !SKIP_BASENAMES.has(basename(lower)) && !SKIP_SUFFIXES.some(sfx => lower.endsWith(sfx)) && SOURCE_EXTENSIONS.has(extname(lower))
-}
-
-function buildXRayPriorityIndex(authXRay?: AuthXRayReport | null): { scores: Map<string, number>; lines: Map<string, Set<number>> } {
-  const scores = new Map<string, number>(), lines = new Map<string, Set<number>>()
-  const bump = (rawFile: string, weight: number, line?: number): void => {
-    const file = normRel(rawFile)
-    if (!file) return
-    scores.set(file, (scores.get(file) ?? 0) + weight)
-    if (typeof line === 'number' && Number.isFinite(line) && line > 0) {
-      let set = lines.get(file); if (!set) { set = new Set(); lines.set(file, set) }
-      set.add(Math.floor(line))
-    }
-  }
-  if (!authXRay) return { scores, lines }
-  for (const a of authXRay.asymmetries) bump(a.file, a.severity === 'high' ? 140 : 100, a.line)
-  for (const edge of authXRay.secretEdges) {
-    const w = edge.crossService ? 90 : 40
-    for (const f of edge.files) bump(f, w)
-    for (const ep of [...edge.producers, ...edge.consumers]) bump(ep.file, w, ep.line)
-  }
-  const routeHits = new Map<string, number>()
-  for (const r of authXRay.routes) {
-    const file = normRel(r.file), count = routeHits.get(file) ?? 0
-    if (count < 6) { routeHits.set(file, count + 1); bump(file, r.methodFamily === 'write' ? 35 : 20, r.line) }
-    else if (r.line > 0) bump(file, 0, r.line)
-  }
-  return { scores, lines }
-}
-
-function collectJailedSourceFiles(repoDir: string, authXRay?: AuthXRayReport | null): CandidateFile[] {
-  let canonicalRoot: string
-  try { canonicalRoot = realpathSync(repoDir); if (!statSync(canonicalRoot).isDirectory()) return [] } catch { return [] }
-  const { scores, lines } = buildXRayPriorityIndex(authXRay)
-  const visitedDirs = new Set<string>([canonicalRoot]), queue: string[] = [canonicalRoot], found: CandidateFile[] = []
-  while (queue.length > 0 && found.length < MAX_WALK_FILES) {
-    const dir = queue.shift()!
-    let entries: string[]
-    try { entries = readdirSync(dir).sort() } catch { continue }
-    for (const name of entries) {
-      if (found.length >= MAX_WALK_FILES) break
-      if (EXCLUDED_DIRS.has(name.toLowerCase())) continue
-      const candidate = join(dir, name)
-      let real: string, st: ReturnType<typeof statSync>
-      try { lstatSync(candidate); real = realpathSync(candidate); if (!isInsideRoot(canonicalRoot, real)) continue; st = statSync(real) } catch { continue }
-      if (st.isDirectory()) { if (!visitedDirs.has(real)) { visitedDirs.add(real); queue.push(real) }; continue }
-      if (!st.isFile() || st.size === 0 || st.size > MAX_FILE_BYTES) continue
-      const relPath = toPosixRel(canonicalRoot, real)
-      if (!isApplicationSourceFile(relPath)) continue
-      const lower = relPath.toLowerCase(), xrayScore = scores.get(relPath) ?? 0
-      const pathBonus = PATH_SIGNAL_TOKENS.reduce((acc, tok) => acc + (lower.includes(tok) ? 10 : 0), 0)
-      const boilerplatePenalty = xrayScore === 0 && LOW_SIGNAL_PATH_TOKENS.some(tok => lower.includes(tok)) ? -20 : 0
-      found.push({ relPath, fullPath: real, score: xrayScore + pathBonus + boilerplatePenalty, focusLines: [...(lines.get(relPath) ?? [])].sort((a, b) => a - b) })
-    }
-  }
-  return found.sort((a, b) => b.score - a.score || a.relPath.length - b.relPath.length || (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0))
 }
 
 function countCharDelta(line: string, openCh: string, closeCh: string): number {
@@ -225,7 +156,10 @@ function allocateFileBudgets(estLens: readonly number[], maxTotalChars: number, 
   return alloc
 }
 
-function inferServiceKeyFromPath(relPath: string): string | null {
+/** Service key for a workspace-relative path; multi-repo `<owner>/<repo>/...` paths key on the repo, never the owner. */
+function inferServiceKeyFromPath(relPath: string, layout?: RepoLayout): string | null {
+  const repo = repoForRelPath(layout, relPath)
+  if (repo) return `service:${repo.key}`
   const segs = normRel(relPath).toLowerCase().split('/').filter(Boolean)
   if (segs.length < 2) return null
   const first = segs[0]!
@@ -233,8 +167,8 @@ function inferServiceKeyFromPath(relPath: string): string | null {
   return svc.length >= 2 && svc !== 'lib' && svc !== 'shared' && svc !== 'common' && svc !== 'utils' ? `service:${svc}` : null
 }
 
-function inferClusterKey(relPath: string): string {
-  const svc = inferServiceKeyFromPath(relPath)
+function inferClusterKey(relPath: string, layout?: RepoLayout): string {
+  const svc = inferServiceKeyFromPath(relPath, layout)
   if (svc) return svc
   const norm = normRel(relPath).toLowerCase(), base = basename(norm, extname(norm))
   for (const prefix of ['service-', 'service_', 'svc-', 'svc_', 'routes-', 'routes_']) {
@@ -273,11 +207,13 @@ function packFileBlocks(
   files: readonly CandidateFile[],
   maxSourceChars: number,
   perFileCap: number,
+  maxPackedFiles: number = MAX_PACKED_FILES,
+  layout?: RepoLayout,
 ): { blocks: PackedFileBlock[]; filesPacked: number; sourceChars: number; packedPaths: string[] } {
   const loaded: Array<{ file: CandidateFile; rawLines: string[]; header: string; rawLen: number }> = []
   let totalRawChars = 0
   for (const file of files) {
-    if (loaded.length >= MAX_PACKED_FILES) break
+    if (loaded.length >= maxPackedFiles) break
     let buf: Buffer
     try { buf = readFileSync(file.fullPath) } catch { continue }
     if (isLikelyBinary(buf)) continue
@@ -300,7 +236,7 @@ function packFileBlocks(
   let used = 0
   for (let fIdx = 0; fIdx < prepared.length; fIdx += 1) {
     const item = prepared[fIdx]!
-    if (blocks.length >= MAX_PACKED_FILES || maxSourceChars - used < 280) break
+    if (blocks.length >= maxPackedFiles || maxSourceChars - used < 280) break
     const budget = Math.min(bodyBudgets[fIdx] ?? MAX_PER_FILE_CHARS, maxSourceChars - used - item.header.length - 16)
     if (budget < 180) break
     const rendered: string[] = []
@@ -314,7 +250,7 @@ function packFileBlocks(
     }
     if (rendered.length === 0) continue
     const block = `${item.header}${rendered.join('\n')}`
-    blocks.push({ relPath: item.file.relPath, clusterKey: inferClusterKey(item.file.relPath), score: item.file.score, block, routeHints: extractRouteHintsFromLines(rendered) })
+    blocks.push({ relPath: item.file.relPath, clusterKey: inferClusterKey(item.file.relPath, layout), score: item.file.score, block, routeHints: extractRouteHintsFromLines(rendered) })
     packedPaths.push(item.file.relPath); used += block.length + 2
   }
   const sourceChars = blocks.reduce((acc, b, idx) => acc + b.block.length + (idx > 0 ? 2 : 0), 0)
@@ -563,13 +499,23 @@ function parseSourceFileRef(raw: string): { file?: string; line?: number } {
 
 function resolveServiceOriginHints(input: {
   explicit?: Readonly<Record<string, readonly string[]>>; allowedOrigins: readonly string[]
-  authXRay?: AuthXRayReport | null; packedPaths: readonly string[]
+  authXRay?: AuthXRayReport | null; packedPaths: readonly string[]; layout?: RepoLayout; bindings?: readonly RepoOriginBinding[]
 }): Record<string, readonly string[]> {
   const normOrigins = [...new Set(input.allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://')))]
   if (normOrigins.length === 0) return {}
-  const base: Record<string, readonly string[]> = { ...correlateServiceOrigins({ allowedOrigins: normOrigins, liveRoutes: [], authXRay: input.authXRay }), ...(input.explicit ?? {}) }
+  const base: Record<string, readonly string[]> = { ...correlateServiceOrigins({ allowedOrigins: normOrigins, liveRoutes: [], authXRay: input.authXRay }) }
+  // Repo -> origin bindings: bind the repo key and narrow any ambiguous (all-origin) X-ray service under that repo.
+  const bound = new Map((input.bindings ?? []).map(b => [b.repoKey, b.origins.filter(o => normOrigins.includes(o))] as const))
+  for (const key of Object.keys(base)) {
+    const svc = key.slice('service:'.length)
+    const repoKey = [...bound.keys()].filter(k => svc === k || svc.startsWith(`${k}/`)).sort((a, b) => b.length - a.length)[0]
+    const origins = repoKey ? bound.get(repoKey) : undefined
+    if (origins && origins.length > 0 && (base[key]?.length ?? 0) >= normOrigins.length) base[key] = origins
+  }
+  for (const [repoKey, origins] of bound) if (origins.length > 0) base[`service:${repoKey}`] = origins
+  Object.assign(base, input.explicit ?? {})
   for (const rel of input.packedPaths) {
-    const key = inferServiceKeyFromPath(rel)
+    const key = inferServiceKeyFromPath(rel, input.layout)
     if (!key || (base[key] && base[key]!.length > 0)) continue
     const svcName = key.slice('service:'.length)
     const hostMatched = normOrigins.filter(o => { try { return new URL(o).hostname.toLowerCase().includes(svcName) } catch { return false } })
@@ -593,6 +539,7 @@ function normalizeAndMergeHypotheses(
   rawItems: readonly unknown[],
   allowedOrigins: readonly string[],
   serviceOriginMap: Readonly<Record<string, readonly string[]>>,
+  layout?: RepoLayout,
 ): CodeAuditHypothesis[] {
   const candidates: RankedCandidate[] = [], byTitle = new Map<string, number>(), byRouteSig = new Map<string, number>()
   const normOrigins = allowedOrigins.map(o => o.trim().toLowerCase()).filter(o => o.startsWith('http://') || o.startsWith('https://'))
@@ -605,7 +552,7 @@ function normalizeAndMergeHypotheses(
     const sourceFiles = Array.isArray(item.sourceFiles) ? item.sourceFiles.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
     const parsedRoute = routes.length > 0 ? parseRouteToken(routes[0]!) : {}
     const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : {}
-    const stepsLower = steps.join(' ').toLowerCase(), svcKey = parsedFile.file ? inferServiceKeyFromPath(parsedFile.file) : null
+    const stepsLower = steps.join(' ').toLowerCase(), svcKey = parsedFile.file ? inferServiceKeyFromPath(parsedFile.file, layout) : null
     const svcOrigin = svcKey ? serviceOriginMap[svcKey]?.find(o => normOrigins.includes(o.toLowerCase()))?.toLowerCase() : undefined
     const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? svcOrigin ?? normOrigins[0])
     const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 90))
@@ -613,7 +560,9 @@ function normalizeAndMergeHypotheses(
     const sinkKind = (invariant ? INVARIANT_TO_SINK[invariant.toLowerCase()] : undefined) ?? (assetKey ? INVARIANT_TO_SINK[assetKey.toLowerCase()] : undefined)
     const routeOrAction = parsedRoute.pathTemplate ? `${parsedRoute.method ?? 'GET'} ${parsedRoute.pathTemplate}` : routes[0]
     const extraRoutes = routes.length > 1 ? `Routes: ${routes.join(' -> ')}` : ''
-    const detail = [title, invariant ? `[${invariant}]` : '', extraRoutes, steps.length > 0 ? steps.join(' ') : ''].filter(Boolean).join(' — ').slice(0, 600)
+    const repo = parsedFile.file ? repoForRelPath(layout, parsedFile.file) : undefined
+    const repoTag = repo && origin ? `[repo ${repo.relRoot} -> ${origin}]` : ''
+    const detail = [title, repoTag, invariant ? `[${invariant}]` : '', extraRoutes, steps.length > 0 ? steps.join(' ') : ''].filter(Boolean).join(' — ').slice(0, 600)
     const hopCount = Math.max(routes.length, steps.length, 1)
     const routeSignature = parsedRoute.pathTemplate && invariant ? `${origin ?? ''}|${parsedRoute.method ?? 'GET'}|${parsedRoute.pathTemplate}|${invariant.toLowerCase()}` : undefined
     const hyp: CodeAuditHypothesis = {
@@ -646,12 +595,37 @@ function normalizeAndMergeHypotheses(
 function buildPlannerMetadata(input: {
   allowedOrigins: readonly string[]; allowedPersonas: readonly string[]
   serviceOriginMap: Readonly<Record<string, readonly string[]>>; authXRay?: AuthXRayReport | null; crossServiceIndex: string
+  bindings?: readonly RepoOriginBinding[]; repoKeys?: readonly string[]
 }): string {
   const xrayBrief = input.authXRay ? renderAuthXRayBrief(input.authXRay).slice(0, MAX_XRAY_BRIEF_CHARS) : ''
-  const svcLines = Object.entries(input.serviceOriginMap).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([svc, origins]) => `- ${svc} -> ${origins.join(' | ')}`)
+  // Multi-repo: drop `<repo>/<module>` entries that repeat their repo's mapping and collapse unbound all-origin
+  // entries; the section is char-capped in every mode so service-key count never crowds source out of a chunk.
+  const repoKeys = input.repoKeys ?? [], multiRepo = repoKeys.length > 0, map = input.serviceOriginMap
+  const sameSet = (a: readonly string[] = [], b: readonly string[] = []): boolean => a.length === b.length && a.every(o => b.includes(o))
+  const redundant = (svc: string, origins: readonly string[]): boolean => {
+    const name = svc.slice('service:'.length), parent = repoKeys.filter(k => name.startsWith(`${k}/`)).sort((a, b) => b.length - a.length)[0]
+    return parent !== undefined && sameSet(origins, map[`service:${parent}`])
+  }
+  const anyOrigin = (origins: readonly string[]): boolean => multiRepo && origins.length > 1 && origins.length >= input.allowedOrigins.length
+  const svcEntries = Object.entries(map).filter(([svc, origins]) => !multiRepo || !redundant(svc, origins))
+    .sort(([a, ao], [b, bo]) => (multiRepo ? Number(anyOrigin(ao)) - Number(anyOrigin(bo)) : 0) || (a < b ? -1 : a > b ? 1 : 0))
+  const svcLines: string[] = []
+  let svcChars = 0
+  for (const [svc, origins] of svcEntries) {
+    const line = `- ${svc} -> ${anyOrigin(origins) ? '(any allowed origin; unbound)' : origins.join(' | ')}`
+    if (svcChars + line.length + 1 > MAX_SERVICE_MAP_CHARS) { svcLines.push(`- (+${svcEntries.length - svcLines.length} more service mappings omitted)`); break }
+    svcLines.push(line); svcChars += line.length + 1
+  }
+  let repoLines = ''
+  for (const b of input.bindings ?? []) {
+    const line = `- ${b.relRoot} (service:${b.repoKey}) -> ${b.origins.join(' | ')} [${b.signals.join(', ')}]`
+    if (repoLines.length + line.length + 1 > MAX_REPO_BINDING_CHARS) break
+    repoLines = repoLines ? `${repoLines}\n${line}` : line
+  }
   return [
     `Allowed Live Origins: ${input.allowedOrigins.join(', ') || '(none)'}`,
     `Allowed Personas: ${input.allowedPersonas.join(', ') || '(none)'}`,
+    ...(repoLines ? [`## Repo-to-Origin Bindings (test each repo's routes against its bound origin)\n${repoLines}`] : []),
     ...(svcLines.length > 0 ? [`## Service-to-Origin Mapping\n${svcLines.join('\n')}`] : []),
     ...(input.crossServiceIndex ? [`## Cross-Service File & Route Index\n${input.crossServiceIndex}`] : []),
     ...(xrayBrief ? ['## Auth X-Ray Static Summary', xrayBrief] : []),
@@ -671,7 +645,13 @@ function buildChunkPrompts(metadataHeader: string, chunk: PlannerChunk, totalChu
     '- If tool calls are unavailable, respond with ONLY a raw JSON array (no markdown prose) matching:',
     '[{"title":"...","assetKey":"financial_ledger|secrets_vault|identity_access|documents_storage|compute_deploy","priority":95,"routes":["METHOD /path"],"steps":["1. as <persona> call METHOD <origin/path> ..."],"invariant":"tenant_isolation|privilege_boundary|credential_revocation|state_conservation|trust_boundary_forgery|input_execution_safety","sourceFiles":["path/to/file.ts:42"]}]',
   ].join('\n')
-  const banner = totalChunks > 1 ? `## Packed Application Source (Chunk ${chunk.index}/${totalChunks}: ${chunk.files.join(', ')})` : '## Packed Application Source'
+  let fileList = ''
+  for (const [idx, f] of chunk.files.entries()) {
+    const next = fileList ? `${fileList}, ${f}` : f
+    if (next.length > MAX_BANNER_FILES_CHARS) { fileList = `${fileList} (+${chunk.files.length - idx} more)`; break }
+    fileList = next
+  }
+  const banner = totalChunks > 1 ? `## Packed Application Source (Chunk ${chunk.index}/${totalChunks}: ${fileList})` : '## Packed Application Source'
   const userPrompt = [
     metadataHeader, banner, chunk.packedSource,
     `Call "${PLANNER_TOOL_NAME}" now with up to ${maxPerChunk} concrete multi-step defensive verification hypotheses for this chunk (cross-service hops referencing sibling files in the index above are encouraged).`,
@@ -702,6 +682,8 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
       input.onStats?.({
         filesPacked: full.filesPacked, sourceChars: full.sourceChars, hypothesesCount: full.hypothesesCount, elapsedMs: full.elapsedMs,
         chunksTotal: full.chunksTotal, chunksSucceeded: full.chunksSucceeded, parseFailures: full.parseFailures, chunkResults: full.chunkResults,
+        ...(full.reposDetected !== undefined ? { reposDetected: full.reposDetected, reposPacked: full.reposPacked, repoOriginBindings: full.repoOriginBindings } : {}),
+        ...(full.walkTruncated !== undefined ? { walkTruncated: full.walkTruncated } : {}),
         ...(full.error ? { error: full.error } : {}),
       })
     } catch { /* ignore */ }
@@ -710,24 +692,38 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
   if (input.signal?.aborted) {
     return finish({ hypotheses: [], filesPacked: 0, sourceChars: 0, hypothesesCount: 0, chunksTotal: 0, chunksSucceeded: 0, parseFailures: 0, chunkResults: [], error: 'aborted' })
   }
-  const maxSourceChars = typeof input.maxSourceChars === 'number' && Number.isFinite(input.maxSourceChars)
-    ? Math.max(1_000, Math.min(MAX_SOURCE_CHARS_CAP, Math.floor(input.maxSourceChars))) : DEFAULT_MAX_SOURCE_CHARS
+  const explicitSourceChars = typeof input.maxSourceChars === 'number' && Number.isFinite(input.maxSourceChars)
+    ? Math.max(1_000, Math.min(MAX_SOURCE_CHARS_CAP, Math.floor(input.maxSourceChars))) : undefined
   const maxChunkChars = typeof input.maxChunkChars === 'number' && Number.isFinite(input.maxChunkChars)
     ? Math.max(MIN_CHUNK_CHARS, Math.min(DEFAULT_MAX_CHUNK_CHARS, Math.floor(input.maxChunkChars))) : DEFAULT_MAX_CHUNK_CHARS
   const maxParallel = typeof input.maxParallelChunks === 'number' && Number.isFinite(input.maxParallelChunks)
     ? Math.max(1, Math.min(6, Math.floor(input.maxParallelChunks))) : DEFAULT_MAX_PARALLEL_CHUNKS
-  const { blocks, filesPacked, sourceChars, packedPaths } = packFileBlocks(
-    collectJailedSourceFiles(input.repoDir, input.authXRay), maxSourceChars, Math.max(4_000, maxChunkChars - 4_000),
-  )
+  // Multi-repo `<owner>/<repo>` parents: per-repo fair-share walk, repo->origin binding, round-robin packing.
+  const layout = detectRepoLayout(input.repoDir), multiRepo = layout.kind === 'repo_parent'
+  const walk = collectJailedSourceFiles(input.repoDir, input.authXRay, layout)
+  const repoKeyOf = (rel: string): string => repoForRelPath(layout, rel)?.key ?? ''
+  const repoRoutePaths = new Map<string, string[]>()
+  if (multiRepo) for (const r of input.authXRay?.routes ?? []) { const k = repoKeyOf(r.file); if (k) repoRoutePaths.set(k, [...(repoRoutePaths.get(k) ?? []), r.path]) }
+  const bindings = multiRepo ? correlateRepoOrigins({ rootDir: input.repoDir, layout, allowedOrigins: input.allowedOrigins, repoRoutePaths, ...(input.liveRoutes ? { liveRoutes: input.liveRoutes } : {}) }) : []
+  const reposWithFiles = new Set(walk.files.map(f => repoKeyOf(f.relPath))).size
+  const packBudget = multiRepo ? multiRepoPackBudget(reposWithFiles, MAX_PACKED_FILES, DEFAULT_MAX_SOURCE_CHARS, MAX_SOURCE_CHARS_CAP) : { maxFiles: MAX_PACKED_FILES, maxChars: DEFAULT_MAX_SOURCE_CHARS }
+  const maxSourceChars = explicitSourceChars ?? packBudget.maxChars
+  const orderedFiles = multiRepo
+    ? interleaveFairShare(walk.files, f => repoKeyOf(f.relPath), f => f.score, new Map(bindings.map(b => [b.repoKey, b.score] as const)))
+    : walk.files
+  const { blocks, filesPacked, sourceChars, packedPaths } = packFileBlocks(orderedFiles, maxSourceChars, Math.max(4_000, maxChunkChars - 4_000), packBudget.maxFiles, layout)
+  const repoStats = multiRepo
+    ? { reposDetected: layout.repos.length, reposPacked: new Set(packedPaths.map(repoKeyOf).filter(Boolean)).size, repoOriginBindings: bindings.length, walkTruncated: walk.truncated }
+    : (walk.truncated ? { walkTruncated: true } : {})
   if (filesPacked === 0 || sourceChars === 0) {
-    return finish({ hypotheses: [], filesPacked: 0, sourceChars: 0, hypothesesCount: 0, chunksTotal: 0, chunksSucceeded: 0, parseFailures: 0, chunkResults: [] })
+    return finish({ hypotheses: [], filesPacked: 0, sourceChars: 0, hypothesesCount: 0, chunksTotal: 0, chunksSucceeded: 0, parseFailures: 0, chunkResults: [], ...repoStats })
   }
-  const serviceOriginMap = resolveServiceOriginHints({ explicit: input.serviceOriginMap, allowedOrigins: input.allowedOrigins, authXRay: input.authXRay, packedPaths })
+  const serviceOriginMap = resolveServiceOriginHints({ explicit: input.serviceOriginMap, allowedOrigins: input.allowedOrigins, authXRay: input.authXRay, packedPaths, layout, bindings })
   const metadataHeader = buildPlannerMetadata({
     allowedOrigins: input.allowedOrigins, allowedPersonas: input.allowedPersonas, serviceOriginMap,
-    authXRay: input.authXRay, crossServiceIndex: buildCrossServiceIndex(blocks, input.authXRay),
+    authXRay: input.authXRay, crossServiceIndex: buildCrossServiceIndex(blocks, input.authXRay), bindings, repoKeys: layout.repos.map(r => r.key),
   })
-  const chunks = groupBlocksIntoChunks(blocks, Math.max(4_000, maxChunkChars - (metadataHeader.length + 420)))
+  const chunks = groupBlocksIntoChunks(blocks, Math.max(4_000, maxChunkChars - (metadataHeader.length + PROMPT_FRAME_RESERVE_CHARS)))
   const plannerAsset: CrownJewelAsset = {
     assetId: 'asset_whitebox_planner', category: 'whitebox_planner', title: 'White-box multi-step verification planner',
     origins: [...input.allowedOrigins], routes: [], principals: [], invariants: [], crossServiceSecretFlows: [],
@@ -776,10 +772,10 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
   const error = failed.length > 0
     ? `${failed.length}/${chunks.length} chunk(s) failed: ${failed.map(c => `chunk ${c.chunkIndex} (${c.status}${c.error ? `: ${c.error}` : ''})`).join('; ')}`.slice(0, 400)
     : undefined
-  const hypotheses = normalizeAndMergeHypotheses(outcomes.flatMap(o => o.rawItems), input.allowedOrigins, serviceOriginMap)
+  const hypotheses = normalizeAndMergeHypotheses(outcomes.flatMap(o => o.rawItems), input.allowedOrigins, serviceOriginMap, layout)
   return finish({
     hypotheses, filesPacked, sourceChars, hypothesesCount: hypotheses.length,
-    chunksTotal: chunks.length, chunksSucceeded, parseFailures, chunkResults, ...(error ? { error } : {}),
+    chunksTotal: chunks.length, chunksSucceeded, parseFailures, chunkResults, ...repoStats, ...(error ? { error } : {}),
   })
 }
 
