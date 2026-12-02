@@ -199,7 +199,7 @@ jobs:
             if [[ -n "$prev_tag" ]]; then
               echo "### Commits since \`${prev_tag}\`"
               echo '```text'
-              git log --oneline "${prev_tag}..${sha}" | head -n 50
+              git log --oneline -n 50 "${prev_tag}..${sha}"
               echo '```'
             else
               echo "### Recent commits (initial release)"
