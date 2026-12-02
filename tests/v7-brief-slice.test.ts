@@ -5,13 +5,9 @@
  *
  *   1. Phase-0 `codeSlice` hypotheses persist a bounded slice (+ deduped `guardDiff`) on the
  *      `det_lead` fact;
- *   2. the assignment brief renders that stored slice (compact by default, `full` for
- *      chain / 4-hop assignments) and never exceeds the 4 KB ceiling;
- *   3. a `(normalizedRoute, vulnClass)` pair is re-investigated at most twice unless a chain
+ *   2. a `(normalizedRoute, vulnClass)` pair is re-investigated at most twice unless a chain
  *      primitive / parent evidence unlocks another pass;
- *   4. the planner stops after two consecutive dry rounds once the high-priority queue drains,
- *      and never stops earlier;
- *   5. the deterministic floor's lead ranking is unchanged by the slice payload.
+ *   3. the deterministic floor's lead ranking is unchanged by the slice payload.
  *
  * No benchmark app, seed, route or truth file is consulted; fixtures are synthetic.
  */
@@ -20,11 +16,6 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 
 import {
-  ASSIGNMENT_BRIEF_MAX_BYTES,
-  ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE,
-  measureAssignmentBriefBytes,
-} from '../src/server/orchestration/assignments/assignment-brief.ts'
-import {
   KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
   KOVO_VERIFY_SPEC_SHAPE,
   formatReplaySpecValidationIssues,
@@ -32,29 +23,18 @@ import {
   kovoVerifyPromptHint,
 } from '../src/server/runtime/agent/agent-session.ts'
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import { findings as findingsTable } from '../src/server/storage/schema.ts'
-import { eq } from 'drizzle-orm'
-import { classesCompatible } from '../benchmarks/realism-suite/lib/grade.ts'
-import { classCompatible } from '../benchmarks/realistic-bench/grader/match.ts'
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
-  DRY_ROUND_LIMIT,
   Execution,
   MULTI_STEP_ASSIGNMENT_MAX_TURNS,
   MULTI_STEP_ASSIGNMENT_MIN_TURNS,
-  PROVIDER_STALL_ABORT_FLOOR_MS,
   REINVESTIGATION_CAP,
   ReinvestigationGuard,
   SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
   SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
-  coordinatorSchedulerDecision,
-  detLeadUnlocksReinvestigation,
   isMultiStepAssignment,
   planAssignmentBudget,
-  providerStallAbortMs,
-  reinvestigationKey,
-  shouldRetryStalledAssignment,
 } from '../src/server/execution.ts'
 import {
   DET_LEAD_CODE_SLICE_MAX_BYTES,
@@ -180,74 +160,12 @@ test('phase-0 code slices persist bounded, deduped and idempotently on det_lead 
 })
 
 // ============================================================================
-// 2. Brief wiring: stored slice reaches the brief; compact default, full chain
-// ============================================================================
-
-test('the stored slice reaches the assignment brief, compact by default and full for chain steps', async t => {
-  const { storage } = makeStore(t, 'kovo-v7-brief-wire-db-')
-  const { run, runId, assignment } = await approvedRun(storage)
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-
-  internals(execution).seedCodeToRuntimeLeads(run, assignment, [adminHypothesis()])
-  const fact = storage.listFacts(runId, { includeTainted: false, limit: 20 })
-    .find(entry => entry.data?.hypothesisId === 'hyp-admin-1')!
-  const baseStep = {
-    id: 'step-brief',
-    title: `det_lead upgrade · authz_matrix ${ADMIN_ROUTE}`,
-    hypothesis: 'Reproduce the observed privileged-route signal and submit a verified proof.',
-    category: 'broken-access-control',
-    dependsOnFactIds: [fact.id],
-    dependsOnStepIds: [] as string[],
-  }
-
-  const briefFor = (step: typeof baseStep) => internals(execution).assignmentBriefForStep({
-    run: storage.run(runId),
-    step,
-    targetOrigins: [ORIGIN],
-    personas: [],
-    parentFacts: [fact],
-    confirmed: [],
-    detLeads: [],
-    maxTurns: 18,
-  }) as string | undefined
-
-  const compact = briefFor(baseStep)
-  assert.ok(compact, 'a compact brief is rendered')
-  const compactBytes = measureAssignmentBriefBytes(compact!)
-  assert.ok(compactBytes <= ASSIGNMENT_BRIEF_MAX_BYTES, `compact brief ${compactBytes} B stays <= 1536 B`)
-  const compactPacket = JSON.parse(compact!) as { mission: string; code?: CodeDataflowSlice }
-  assert.equal(compactPacket.mission, 'class_scan', 'a non-chain det_lead brief stays compact')
-  assert.ok(compactPacket.code, 'the persisted slice is rendered into the brief')
-  assert.equal(compactPacket.code!.route, ADMIN_ROUTE)
-
-  const chain = briefFor({ ...baseStep, title: `Chain step 2 · authz_matrix ${ADMIN_ROUTE}`, dependsOnStepIds: ['step-parent'] })
-  assert.ok(chain, 'a chain brief is rendered')
-  const chainBytes = measureAssignmentBriefBytes(chain!)
-  assert.ok(chainBytes <= ASSIGNMENT_BRIEF_MAX_BYTES_WITH_CODE, `chain brief ${chainBytes} B stays <= 4096 B`)
-  const chainPacket = JSON.parse(chain!) as { mission: string; code?: CodeDataflowSlice }
-  assert.equal(chainPacket.mission, 'chain_step_2')
-  assert.ok(chainPacket.code, 'chain assignments keep the code evidence')
-  assert.ok(
-    (chainPacket.code!.hops.length ?? 0) >= (compactPacket.code!.hops.length ?? 0),
-    'full expansion never drops hops the compact render kept',
-  )
-  assert.ok(
-    (chainPacket.code!.guardDiff?.length ?? 0) >= 1,
-    'the full render keeps the missing_guard contrast',
-  )
-
-  // The renderer's own assertion is the ceiling; buildAssignmentBrief always fits.
-  assert.ok(chainBytes <= 4 * 1024)
-})
-
-// ============================================================================
 // 3. Precision guard: cap third investigation without new evidence
 // ============================================================================
 
 test('reinvestigation guard caps the third pass per route/class unless evidence unlocks it', () => {
   const guard = new ReinvestigationGuard()
-  const key = reinvestigationKey(ADMIN_ROUTE, 'authz_matrix')
+  const key = `${ADMIN_ROUTE}|authz_matrix`
   assert.equal(guard.countFor(key), 0)
   assert.equal(guard.record(key).allowed, true)
   assert.equal(guard.record(key).allowed, true)
@@ -259,7 +177,7 @@ test('reinvestigation guard caps the third pass per route/class unless evidence 
   assert.equal(guard.cappedCount(), 1)
 
   // Same route, different class is a different key and is allowed.
-  assert.equal(guard.record(reinvestigationKey(ADMIN_ROUTE, 'sqli_boolean')).allowed, true)
+  assert.equal(guard.record(`${ADMIN_ROUTE}|sqli_boolean`).allowed, true)
 
   // A chain primitive / parent evidence unlocks another pass and is recorded.
   const unlocked = guard.record(key, true)
@@ -267,94 +185,6 @@ test('reinvestigation guard caps the third pass per route/class unless evidence 
   assert.equal(unlocked.unlocked, true)
   assert.equal(guard.countFor(key), 3)
   assert.equal(guard.record(key).allowed, false, 'after the unlocked pass the cap applies again')
-
-  assert.equal(detLeadUnlocksReinvestigation({ kind: 'det_lead' }), false)
-  assert.equal(detLeadUnlocksReinvestigation({ kind: 'det_lead', evidenceExchangeIds: ['ex-1'] }), true)
-  assert.equal(detLeadUnlocksReinvestigation({ kind: 'det_lead', parentEvidenceIds: ['fact-1'] }), true)
-  assert.equal(detLeadUnlocksReinvestigation({ kind: 'det_lead', chainPrimitiveKind: 'admin_route' }), true)
-})
-
-test('the det_lead scheduler queues two same-route investigations and caps the third', async t => {
-  const { storage } = makeStore(t, 'kovo-v7-brief-cap-db-')
-  const { run, runId, assignment } = await approvedRun(storage)
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-
-  for (const [index, method] of ['PATCH', 'POST', 'PUT'].entries()) {
-    storage.addFact(run, assignment, {
-      kind: 'note',
-      origin: ORIGIN,
-      summary: `det_lead authz_matrix ${method} ${ADMIN_ROUTE}`,
-      data: {
-        kind: 'det_lead',
-        source: 'deterministic_engine',
-        probeClass: 'authz_matrix',
-        endpoint: '/v3/admin/users/:id',
-        method,
-        reason: `control diverged on attempt ${index + 1}`,
-        leadEvidenceKind: 'near_miss',
-        contrast: true,
-      },
-    })
-  }
-
-  const queued = internals(execution).queueDetLeadUpgradeSteps(storage.run(runId), new Set([ORIGIN]), 24)
-  assert.equal(queued, REINVESTIGATION_CAP, 'only the cap-many investigations are queued')
-  const steps = storage.listChainSteps(runId, storage.run(runId).goalRevision)
-  assert.equal(steps.length, REINVESTIGATION_CAP)
-
-  const capped = storage.eventsAfter(runId, 0, 5000)
-    .filter(event => event.kind === 'planner.capped_reinvestigations')
-  assert.equal(capped.length, 1, 'the capped third pass is reported')
-  const detail = capped[0]!.detail as Record<string, unknown>
-  assert.equal(detail.cap, REINVESTIGATION_CAP)
-  assert.equal(detail.attempted, REINVESTIGATION_CAP + 1)
-  assert.equal(detail.capped, 1)
-})
-
-// ============================================================================
-// 4. Dry-round termination: fires after 2 empty rounds, never before
-// ============================================================================
-
-test('the planner stops after two dry rounds once the high-priority queue is empty', () => {
-  const base = {
-    budgetExhausted: false,
-    budgetRequests: 5_000,
-    spentRequests: 100,
-    startedAt: Date.now(),
-    maxDurationMs: 600_000,
-  }
-  assert.equal(DRY_ROUND_LIMIT, 2)
-
-  assert.equal(coordinatorSchedulerDecision({ ...base, highPriorityQueueEmpty: true, consecutiveDryRounds: 0 }).decision, 'continue')
-  assert.equal(coordinatorSchedulerDecision({ ...base, highPriorityQueueEmpty: true, consecutiveDryRounds: 1 }).decision, 'continue')
-  const stop = coordinatorSchedulerDecision({ ...base, highPriorityQueueEmpty: true, consecutiveDryRounds: 2 })
-  assert.equal(stop.decision, 'stop')
-  assert.equal(stop.reason, 'diminishing_returns')
-  assert.match(stop.detail, /dry round/i)
-
-  // Dry rounds alone never stop the planner while high-priority work remains.
-  assert.equal(coordinatorSchedulerDecision({ ...base, highPriorityQueueEmpty: false, consecutiveDryRounds: 3 }).decision, 'continue')
-
-  // Budget / request / wall rules still win.
-  assert.equal(coordinatorSchedulerDecision({ ...base, budgetExhausted: true, highPriorityQueueEmpty: true, consecutiveDryRounds: 2 }).reason, 'budget_exhausted')
-  assert.equal(coordinatorSchedulerDecision({ ...base, spentRequests: 5_000, highPriorityQueueEmpty: true, consecutiveDryRounds: 2 }).reason, 'requests_exhausted')
-  assert.equal(coordinatorSchedulerDecision({ ...base, startedAt: Date.now() - 600_001, highPriorityQueueEmpty: true, consecutiveDryRounds: 2 }).reason, 'wallclock_exhausted')
-
-  // A done coordinator still drains late OOB callbacks before the dry stop applies.
-  assert.equal(
-    coordinatorSchedulerDecision({ ...base, coordinatorDone: true, pendingOob: 2, highPriorityQueueEmpty: true, consecutiveDryRounds: 2 }).decision,
-    'continue',
-  )
-})
-
-test('a new chain primitive resets the dry-round streak', () => {
-  // Mirrors the planner loop: dry unless this round added a confirmed finding or chain primitive.
-  const streak = (before: number, after: number, previous: number) => (after - before > 0 ? 0 : previous + 1)
-  assert.equal(streak(3, 3, 0), 1)
-  assert.equal(streak(3, 3, 1), 2)
-  assert.equal(streak(3, 4, 1), 0, 'a new chain primitive resets the streak')
-  assert.equal(streak(0, 1, 0), 0, 'a new runtime_confirmed finding resets the streak')
 })
 
 // ============================================================================
@@ -516,16 +346,10 @@ test('race and multi-step assignments get 20–30 turns; single-step stays bound
 })
 
 // ============================================================================
-// 8. Provider-stall watchdog: one bounded requeue + exposed metrics
+// 7b. Provider-stall metrics exposure
 // ============================================================================
 
-test('the stall watchdog retries once and exposes providerStallTurns/Retries', async t => {
-  assert.equal(shouldRetryStalledAssignment(0), true)
-  assert.equal(shouldRetryStalledAssignment(1), false, 'one requeue only')
-  assert.equal(shouldRetryStalledAssignment(2), false)
-  assert.equal(providerStallAbortMs(0, 0), 90_000, 'cold streams get the long floor')
-  assert.ok(providerStallAbortMs(2_000, 10) >= PROVIDER_STALL_ABORT_FLOOR_MS)
-
+test('assignment throughput metrics expose providerStallTurns/Retries', async t => {
   const { storage } = makeStore(t, 'kovo-v7-brief-stall-db-')
   const { runId } = await approvedRun(storage)
   const execution = new Execution(storage)
@@ -540,73 +364,4 @@ test('the stall watchdog retries once and exposes providerStallTurns/Retries', a
   const event = storage.eventsAfter(runId, 0, 500).find(e => e.kind === 'agentic.assignment_metrics')
   assert.ok(event, 'metrics are mirrored into a run event')
   assert.equal((event!.detail as Record<string, unknown>).providerStallRetries, 1)
-})
-
-// ============================================================================
-// 9. Receipt findings carry the canonical vulnClass (Realism #2 audit)
-// ============================================================================
-
-test('async SSRF/XXE receipt findings use the canonical category and match truth', async t => {
-  const { storage } = makeStore(t, 'kovo-v7-receipt-category-db-')
-  const { run, runId, assignment } = await approvedRun(storage)
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-
-  const carrier = storage.recordExchange({
-    runId,
-    assignmentId: assignment.id,
-    scopeRevision: run.scopeRevision,
-    origin: ORIGIN,
-    finalOrigin: ORIGIN,
-    redirectOrigins: [],
-    method: 'POST',
-    pathAndQuery: '/api/preview',
-    personaHandle: 'anonymous',
-    status: 200,
-    mediaType: 'text/plain',
-    reqHeaders: {},
-    respHeaders: {},
-    body: 'ok',
-    durationMs: 5,
-  })
-
-  const cases = [
-    { vulnClass: 'ssrf' as const, cwe: 'CWE-918', truthClass: 'ssrf_internal_fetch', family: 'ssrf' },
-    { vulnClass: 'xxe' as const, cwe: 'CWE-611', truthClass: 'xxe_callback', family: 'xxe' },
-  ] as const
-  for (const entry of cases) {
-    const persisted = internals(execution).persistReceiptFinding(storage.run(runId), {
-      vulnClass: entry.vulnClass,
-      origin: ORIGIN,
-      param: 'url',
-      carrier,
-      receipt: { oobEventIds: [`evt-${entry.vulnClass}`] },
-      verification: {
-        confirmed: true,
-        vulnClass: entry.vulnClass,
-        rule: 'oob',
-        reason: 'canary callback observed after the response',
-        observed: 'callback',
-        expected: 'callback',
-      },
-      subscriptionId: `sub-${entry.vulnClass}`,
-    })
-    assert.equal(persisted, true, `${entry.vulnClass} receipt becomes a confirmed finding`)
-
-    const finding = storage.db.select().from(findingsTable)
-      .where(eq(findingsTable.runId, runId)).all()
-      .map(row => row.finding)
-      .find(row => row.cwe === entry.cwe)
-    assert.ok(finding, `${entry.vulnClass} finding is persisted`)
-    assert.equal(finding!.category, entry.vulnClass, 'category is the canonical vulnClass, not an OWASP bucket')
-    assert.equal(finding!.cwe, entry.cwe, 'CWE is unchanged')
-    assert.equal(finding!.verificationTier, 'runtime_confirmed')
-
-    // Both graders see the canonical category as compatible with the truth class.
-    assert.equal(classesCompatible(entry.truthClass, finding!.category), true)
-    assert.equal(classCompatible(
-      { vulnClass: entry.vulnClass, cwe: finding!.cwe },
-      { vulnClass: entry.family, cwe: entry.cwe },
-    ), true)
-  }
 })

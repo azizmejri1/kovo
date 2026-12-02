@@ -28,10 +28,12 @@
  *     - Concrete short prefixed IDs (`tkt_123`, `tkt-1001`, `ord_42`, `tkt_deadbeef`, UUIDs, numeric
  *       IDs) normalize to `:id` while preserving version/word segments (`/v1`, `/api-v2`, `/oauth2`,
  *       `/user-profile`, `/reset_password`).
- *     - Floor-confirmed `GET /api/tickets/tkt_123` excludes template `GET /api/tickets/:id` and
- *       sibling `GET /api/tickets/tkt_456` in `isRouteConfirmed`, `buildConfirmedRouteSets`,
- *       `queueHighRiskCoverageSteps`, and `stepRepeatsConfirmedWork` while leaving unconfirmed
- *       write methods (`PATCH /api/tickets/:id`) distinct when method-scoped.
+ *     - (Kill-v8 Stage 2 removed the confirmed-route dedupe case: `isRouteConfirmed`,
+ *       `buildConfirmedRouteSets`, `queueHighRiskCoverageSteps` and `stepRepeatsConfirmedWork`
+ *       belonged to the deleted v8 chain planner. Only the live route-template normalizer
+ *       remains covered here; header kept line-stable so QUARANTINE.json assertion
+ *       locations for the Seam 1-3 cases stay accurate; the deleted case was the
+ *       floor-confirmed concrete-ID route match.)
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -45,8 +47,6 @@ import { fileURLToPath } from 'node:url'
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import {
-  buildConfirmedRouteSets,
-  isRouteConfirmed,
   normalizeConfirmedRouteTemplate,
 } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { agentProofAttribution } from '../src/server/verify/inline/exec-verify.ts'
@@ -897,26 +897,6 @@ test('Seam 4: normalizeConfirmedRouteTemplate normalizes concrete IDs (short pre
   assert.equal(normalizeConfirmedRouteTemplate('/api/v1/oauth2/token'), '/api/v1/oauth2/token')
   assert.equal(normalizeConfirmedRouteTemplate('/api/api-v2/health-check'), '/api/api-v2/health-check')
   assert.equal(normalizeConfirmedRouteTemplate('/api/v1/user_feed'), '/api/v1/user_feed')
-})
-
-test('Seam 4: floor-confirmed GET /api/tickets/tkt_123 matches template /api/tickets/:id and sibling /api/tickets/tkt_456 without blocking unconfirmed PATCH', () => {
-  const confirmedSets = buildConfirmedRouteSets([
-    { origin: ORIGIN, method: 'GET', path: '/api/tickets/tkt_123', cwe: 'CWE-639', probeClass: 'broken-access-control' },
-  ])
-  // Template endpoint and sibling concrete ticket IDs match GET
-  assert.equal(isRouteConfirmed({ method: 'GET', path: '/api/tickets/:id' }, confirmedSets), true)
-  assert.equal(isRouteConfirmed({ method: 'GET', path: '/api/tickets/tkt_456' }, confirmedSets), true)
-  assert.equal(isRouteConfirmed({ method: 'GET', path: '/api/tickets/tkt-999' }, confirmedSets), true)
-
-  // Method-scoped check preserves unconfirmed write method (PATCH) on the same route template
-  assert.equal(isRouteConfirmed({ method: 'PATCH', path: '/api/tickets/tkt_456' }, confirmedSets), false)
-  assert.equal(isRouteConfirmed({ method: 'PATCH', path: '/api/tickets/:id' }, confirmedSets), false)
-
-  // Any-method check (used by high-risk route coverage deduplication) matches the normalized path
-  assert.equal(isRouteConfirmed({ method: 'PATCH', path: '/api/tickets/:id' }, confirmedSets, { matchAnyMethod: true }), true)
-
-  // Unrelated resource routes remain unconfirmed
-  assert.equal(isRouteConfirmed({ method: 'GET', path: '/api/invoices/inv_123' }, confirmedSets), false)
 })
 
 // ============================================================================

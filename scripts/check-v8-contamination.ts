@@ -40,6 +40,7 @@ export type ContaminationCategory =
   | 'synthetic_canary'
   | 'structural_lab_artifact'
   | 'internal_provider'
+  | 'legacy_v8_engine'
 
 export interface ContaminationRule {
   id: string
@@ -216,6 +217,48 @@ export const INTERNAL_PROVIDER_RULES: readonly ContaminationRule[] = [
   },
 ] as const
 
+/** Directories the zero-allowlist legacy-engine pass covers: the whole server tree. */
+export const LEGACY_ENGINE_SCAN_DIRS = ['src/server'] as const
+
+/**
+ * Kill-v8 Stage 2 deleted the legacy v8 planner/scheduler/worker-loop engine and its
+ * `KOVO_V9_ENGINE=0` rollback switch; pure v9 Option 7 owns every live run and `--no-llm`
+ * keeps the deterministic floor. These identifiers must never reappear in `src/server/**`
+ * (zero allowlist, comments included) so the dual path cannot silently come back.
+ */
+export const LEGACY_V8_ENGINE_RULES: readonly ContaminationRule[] = [
+  {
+    id: 'legacy-engine-rollback-env',
+    category: 'legacy_v8_engine',
+    pattern: /KOVO_V9_ENGINE\b/g,
+    description: 'deleted v8 engine rollback switch',
+  },
+  {
+    id: 'legacy-engine-rollback-gate',
+    category: 'legacy_v8_engine',
+    pattern: /\b(?:shouldUseV9Option7Engine|v9OwnsLiveRuns)\b/g,
+    description: 'deleted v9/v8 engine ownership gate',
+  },
+  {
+    id: 'legacy-engine-investigation-loop',
+    category: 'legacy_v8_engine',
+    pattern: /\b(?:driveInvestigation|runInvestigationWorker|startInvestigationStep|handleInvestigationWorkerError)\b/g,
+    description: 'deleted v8 Phase-B investigation/specialist worker loop',
+  },
+  {
+    id: 'legacy-engine-chain-planner',
+    category: 'legacy_v8_engine',
+    pattern: /\b(?:runChainPlanner|startChainPlanner|schedulePlanner)\b/g,
+    description: 'deleted v8 chain planner',
+  },
+  {
+    id: 'legacy-engine-phase-b-aimd',
+    category: 'legacy_v8_engine',
+    pattern: /\bPhaseBConcurrencyController\b/g,
+    description: 'deleted v8 Phase-B AIMD concurrency controller',
+  },
+] as const
+
 /**
  * Narrow per-file, per-rule allowlist for structural lab-artifact tokens pending Phase 0/1-2 cleanup.
  * Every entry MUST be tightened to zero as its owning phase lands (except Stripe secret redaction in redact.ts).
@@ -370,12 +413,30 @@ export function scanSourceTreeForInternalProviders(
   })
 }
 
+/** Zero-allowlist legacy v8 engine pass over `src/server/**` (Kill-v8 Stage 2 static guard). */
+export function scanSourceTreeForLegacyEngine(
+  rootDir: string,
+  opts: Pick<ContaminationScanOptions, 'dirs' | 'moveLedger'> = {},
+): ContaminationScanResult {
+  return scanSourceTreeForContamination(rootDir, {
+    dirs: opts.dirs ?? LEGACY_ENGINE_SCAN_DIRS,
+    rules: LEGACY_V8_ENGINE_RULES,
+    moveLedger: opts.moveLedger ?? EMPTY_MOVE_LEDGER,
+    strict: true,
+  })
+}
+
 const REPORT_LABELS = {
   'v8-contamination': { noun: 'forbidden v8 benchmark', passSuffix: '', failHint: '' },
   'internal-provider-contamination': {
     noun: 'internal benchmark provider',
     passSuffix: ', zero allowlist',
     failHint: ' — move them under scripts/ behind a ProviderTransportHook',
+  },
+  'legacy-v8-engine': {
+    noun: 'deleted legacy v8 engine',
+    passSuffix: ', zero allowlist',
+    failHint: ' — pure v9 owns every live run; route through src/server/v9 or the --no-llm floor',
   },
 } as const
 
@@ -413,6 +474,8 @@ Scans src/server/** and src/skills/** (excluding tests/benchmarks) and exits 1 i
 v8 benchmark archetype name, chain/twin ID, internal hostname, or synthetic canary prefix appears.
 Then scans ALL of src/** (zero allowlist; only *.test.* / *.spec.* excluded) and exits 1 if any
 internal benchmark/failover provider name, endpoint, header, or fixture-key path appears.
+Finally scans src/server/** (zero allowlist) and exits 1 if any deleted legacy v8 engine
+identifier (KOVO_V9_ENGINE rollback, driveInvestigation, runChainPlanner, ...) reappears.
 `
 
 export function main(argv: string[] = process.argv.slice(2)): number {
@@ -444,11 +507,16 @@ export function main(argv: string[] = process.argv.slice(2)): number {
 
   const result = scanSourceTreeForContamination(rootDir)
   const providerResult = scanSourceTreeForInternalProviders(rootDir)
-  const ok = result.ok && providerResult.ok
+  const legacyEngineResult = scanSourceTreeForLegacyEngine(rootDir)
+  const ok = result.ok && providerResult.ok && legacyEngineResult.ok
   if (json) {
-    process.stdout.write(`${JSON.stringify({ ...result, ok, internalProviders: providerResult }, null, 2)}\n`)
+    process.stdout.write(`${JSON.stringify({ ...result, ok, internalProviders: providerResult, legacyEngine: legacyEngineResult }, null, 2)}\n`)
   } else {
-    for (const [scan, label] of [[result, 'v8-contamination'], [providerResult, 'internal-provider-contamination']] as const) {
+    for (const [scan, label] of [
+      [result, 'v8-contamination'],
+      [providerResult, 'internal-provider-contamination'],
+      [legacyEngineResult, 'legacy-v8-engine'],
+    ] as const) {
       const report = `${formatContaminationReport(scan, label)}\n`
       if (scan.ok) process.stdout.write(report)
       else process.stderr.write(report)

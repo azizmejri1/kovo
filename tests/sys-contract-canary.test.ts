@@ -89,10 +89,7 @@ import {
 } from '../src/server/runtime/llm/model-settings.ts'
 import {
   DEFAULT_MAX_COMPOSITE_VERIFIES_PER_RUN,
-  DEFAULT_MAX_SEAL_ATTEMPTS,
   DEFAULT_MAX_SEALS_PER_ENDPOINT,
-  DEFAULT_MAX_SEALS_PER_RUN,
-  DEFAULT_MAX_VAULT_ENTRIES,
   RUN_SAFETY_BUDGET_DEFAULTS,
   RUN_SAFETY_BUDGET_ENV_KEYS,
   RUN_SAFETY_BUDGET_HARD_CEILINGS,
@@ -1737,9 +1734,4 @@ test('Check 8: All terminalVulnClass/vulnClass examples in assignment-brief, age
     `Expected >= 1 canonical terminal class validated, got ${checkedClasses.size}: ${[...checkedClasses].join(', ')}`,
   )
 
-  // Also verify live checkpoint_only pre-Docker hard-block wiring in exec-worker-runner.ts.
-  const runnerSrc = readFileSync(join(REPO_ROOT, resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(REPO_ROOT))), 'utf8')
-  const blockIdx = runnerSrc.indexOf('checkpointOnlyGuard.shouldBlockCheckpointOnlyScript(script)')
-  const dockerIdx = runnerSrc.indexOf('this.host.verifier.runAgentScriptProof(')
-  assert.ok(blockIdx > 0 && dockerIdx > blockIdx, 'shouldBlockCheckpointOnlyScript must short-circuit before runAgentScriptProof')
 })

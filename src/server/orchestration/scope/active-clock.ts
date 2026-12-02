@@ -311,22 +311,6 @@ export function registerRunClock(runId: string, clock: ActiveClock): () => void 
   }
 }
 
-export function getRunClock(runId: string): ActiveClock | undefined {
-  return runClocks.get(runId)
-}
-
-export function registerAssignmentClock(assignmentId: string, clock: ActiveClock): () => void {
-  assignmentClocks.set(assignmentId, clock)
-  let released = false
-  return () => {
-    if (released) return
-    released = true
-    if (assignmentClocks.get(assignmentId) === clock) {
-      assignmentClocks.delete(assignmentId)
-    }
-  }
-}
-
 export function getAssignmentClock(assignmentId: string): ActiveClock | undefined {
   return assignmentClocks.get(assignmentId)
 }

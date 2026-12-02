@@ -110,17 +110,6 @@ export function settleTerminalBoardMembers(board: BoardRoster, run: Run, live: R
   }
 }
 
-/** Synchronous roster reset as soon as an assignment is terminal (falls back to the dispatch-time run row). */
-export function finishBoardMemberSafely(board: BoardRoster, storage: Pick<Store, 'run'>, run: Run, assignmentId: string, event: EmitEvent): void {
-  try {
-    let boardRun: Run
-    try { boardRun = storage.run(run.id) } catch { boardRun = run /* run row gone: settle with the dispatch-time row */ }
-    board.finishBoardMember(boardRun, assignmentId)
-  } catch (err) {
-    event(run.id, 'board.member.settle_failed', 'Board member reset after assignment end failed.', { assignmentId, error: errorSummary(err) })
-  }
-}
-
 export interface BoundedSeedHost<R, O> {
   /** Whether the stage already succeeded for this run (no further attempts). */
   seeded(runId: string): boolean

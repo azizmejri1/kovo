@@ -13,8 +13,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { isSearchDiscoveryContinuation, scrubProofDraftPersonaCarryover } from './core/proof-draft-sanitize.ts'; import { redact, scanSecrets } from './redact.ts'
-export { isSearchDiscoveryContinuation }
+import { scrubProofDraftPersonaCarryover } from './core/proof-draft-sanitize.ts'; import { redact, scanSecrets } from './redact.ts'
 
 export const CAPABILITY_KINDS = ['identity_session', 'scoped_token', 'signing_material', 'signed_artifact_or_url', 'opaque_object_ref', 'state_handle', 'write_sink_handle', 'internal_reach_handle', 'parser_or_cache_primitive', 'policy_asymmetry'] as const
 export type CapabilityKind = (typeof CAPABILITY_KINDS)[number]
@@ -207,25 +206,6 @@ export function sanitizeWorkflowNotebook(nb?: HopWorkflowNotebook): HopWorkflowN
   return { ...(discoveredRoutes.length ? { discoveredRoutes } : {}), ...(verifiedHypotheses.length ? { verifiedHypotheses } : {}), ...(triedRecipes.length ? { triedRecipes } : {}), ...(openHypotheses.length ? { openHypotheses } : {}) }
 }
 
-const SKELETON_STRUCTURAL_LINE_RE = /(?:\bawait\b|\bctx\.|\breturn\b|\bprove|\bexpect\b|\bassert\b)/
-const SKELETON_LONG_LITERAL_RE = /(["'`])(?:\\.|(?!\1)[^\\]){48,}\1/g
-
-/** Redacted structural outline of a verification script (awaits, `ctx.*`, returns, assertions; secrets & persona bindings scrubbed). */
-export function redactProofScriptSkeleton(script: string, maxLen = 560): string {
-  const lines: string[] = []
-  for (const raw of String(script ?? '').split(/\r?\n/)) {
-    const line = raw.trim().replace(/\s+/g, ' ')
-    if (!line || line.startsWith('//') || line.startsWith('/*') || line.startsWith('*')) continue
-    if (!SKELETON_STRUCTURAL_LINE_RE.test(line)) continue
-    const scrubbed = scrubNotebookItem(scrubProofDraftPersonaCarryover(line.replace(SKELETON_LONG_LITERAL_RE, '$1…$1')), 100)
-    if (scrubbed && lines.at(-1) !== scrubbed) lines.push(scrubbed)
-    if (lines.length >= 14) break
-  }
-  let out = lines.join('\n')
-  while (out.length > maxLen && lines.length > 1) { lines.pop(); out = lines.join('\n') }
-  return truncateBriefText(out, maxLen)
-}
-
 /** Sanitize + bound a `HopProofDraft`; returns `undefined` when nothing actionable remains. */
 export function sanitizeProofDraft(draft?: HopProofDraft | null, options: { stripPersonaBindings?: boolean } = {}): HopProofDraft | undefined {
   if (!draft || typeof draft !== 'object') return undefined
@@ -240,32 +220,10 @@ export function sanitizeProofDraft(draft?: HopProofDraft | null, options: { stri
   return { ...(rejectedBy ? { rejectedBy } : {}), ...(missingEvidence.length ? { missingEvidence } : {}), ...(orderedHops.length ? { orderedHops } : {}), ...(scriptSkeleton ? { scriptSkeleton } : {}) }
 }
 
-/** A draft is an active near-miss repair handoff when it names a rejection AND a hop path/script to repair. */
-export const isActiveProofDraft = (draft?: HopProofDraft | null): boolean =>
-  Boolean(draft && (draft.rejectedBy || draft.missingEvidence?.length) && (draft.orderedHops?.length || draft.scriptSkeleton))
-
 export interface NearMissProofInput {
   script?: string; rejectedBy?: string | null; failedStage?: string | null; reason?: string | null
   missingEvidence?: readonly string[]
   transcript?: ReadonlyArray<{ seq?: number; method?: string | null; pathAndQuery?: string | null; status?: number | null }>
-}
-
-/** Build a sanitized near-miss `HopProofDraft` from a rejected verification attempt. */
-export function buildNearMissProofDraft(input: NearMissProofInput): HopProofDraft | undefined {
-  const rejectedBy = [input.rejectedBy, input.failedStage].map(v => (typeof v === 'string' ? v.trim() : '')).filter(Boolean).join(':')
-  const missingEvidence = [...(input.missingEvidence ?? []), ...(input.reason ? [input.reason] : [])]
-  const orderedHops: string[] = []
-  for (const ex of [...(input.transcript ?? [])].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))) {
-    const status = typeof ex.status === 'number' ? ex.status : 0
-    const path = typeof ex.pathAndQuery === 'string' ? ex.pathAndQuery.split('?')[0] || '/' : ''
-    if (!ex.method || !path || status < 200 || status >= 400) continue
-    const label = `${ex.method.toUpperCase()} ${path}`
-    if (orderedHops.at(-1) !== label) orderedHops.push(label)
-  }
-  return sanitizeProofDraft({
-    ...(rejectedBy ? { rejectedBy } : {}), missingEvidence, orderedHops,
-    ...(input.script ? { scriptSkeleton: redactProofScriptSkeleton(input.script) } : {}),
-  })
 }
 
 type BriefTrimStage = (brief: HopCheckpointBrief) => boolean
@@ -1060,56 +1018,9 @@ export function parseHopCheckpointBriefJson(raw: unknown): HopCheckpointBrief | 
   return rec as unknown as HopCheckpointBrief
 }
 
-/**
- * Parent hop-checkpoint briefs for a step: every `hop_checkpoint` parent fact, plus the cached
- * step checkpoint when no parent fact carried a workflow notebook.
- */
-export function collectParentHopCheckpointBriefs(
-  parentFacts: ReadonlyArray<{ data?: Record<string, unknown> | null } | undefined>,
-  cachedCheckpointJson?: string,
-): HopCheckpointBrief[] {
-  const briefs: HopCheckpointBrief[] = []
-  for (const fact of parentFacts) {
-    if (fact?.data?.subkind !== 'hop_checkpoint') continue
-    const brief = parseHopCheckpointBriefJson(fact.data.checkpointBrief ?? fact.data.checkpointJson)
-    if (brief) briefs.push(brief)
-  }
-  if (!briefs.some(b => b.workflowNotebook)) {
-    const cached = parseHopCheckpointBriefJson(cachedCheckpointJson)
-    if (cached) briefs.push(cached)
-  }
-  return briefs
-}
-
 /** One hop of the parent hypothesis's ordered hop sequence (structurally compatible with `ChainHop`). */
 export interface PredictedHopRef { hopIndex: number; endpoint?: string; method?: string; verified: boolean }
 
-const DECLARED_HOP_SEG_RE = /\bHop\s+(\d+)\b([\s\S]*?)(?=\bHop\s+\d+\b|$)/gi
-const DECLARED_HOP_ROUTE_RE = /\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\/[A-Za-z0-9._~:/?#@!$&*+=%-]+)/i
-/** Parse ordered `Hop N (METHOD /path)` declarations from audit suspect facts / step hypotheses. */
-export function parseDeclaredHopsFromText(texts: readonly (string | null | undefined)[]): PredictedHopRef[] {
-  const byIndex = new Map<number, PredictedHopRef>()
-  for (const raw of texts) {
-    if (!raw) continue
-    for (const m of raw.matchAll(DECLARED_HOP_SEG_RE)) {
-      const n = Number(m[1]); if (!Number.isFinite(n) || n < 1 || n > 12) continue
-      const hopIndex = n - 1, route = (m[2] ?? '').slice(0, 220).match(DECLARED_HOP_ROUTE_RE)
-      const endpoint = route?.[2]?.split('?')[0]?.replace(/[.,;:]+$/, '')
-      if (!byIndex.get(hopIndex)?.endpoint) byIndex.set(hopIndex, { hopIndex, verified: false, ...(route?.[1] ? { method: route[1].toUpperCase() } : {}), ...(endpoint ? { endpoint } : {}) })
-    }
-  }
-  return [...byIndex.values()].sort((a, b) => a.hopIndex - b.hopIndex)
-}
-
-/** First unverified predicted hop at or beyond `reachedHopCount` in the parent's ordered sequence. */
-export function resolvePredictedNextHop(hops: readonly PredictedHopRef[], reachedHopCount: number): PredictedHopRef | null {
-  const seen = new Set<string>()
-  const ordered = [...hops]
-    .filter(h => typeof h.endpoint === 'string' && h.endpoint.startsWith('/'))
-    .sort((a, b) => a.hopIndex - b.hopIndex)
-    .filter(h => { const key = `${(h.method ?? '').toUpperCase()} ${h.endpoint}`; if (seen.has(key)) return false; seen.add(key); return true })
-  return ordered.slice(Math.max(0, Math.floor(reachedHopCount))).find(h => !h.verified) ?? null
-}
 
 export interface ContinuationParentContextInput {
   parentBriefs: readonly HopCheckpointBrief[]
@@ -1132,68 +1043,3 @@ export interface ContinuationParentContext {
   notebooks: HopWorkflowNotebook[]
 }
 
-/** Resolve the generic parent-hypothesis context that steers a hop continuation. */
-export function resolveContinuationParentContext(input: ContinuationParentContextInput): ContinuationParentContext {
-  const confirmedCompositeHopCount = Math.max(0, Math.floor(input.confirmedCompositeHopCount ?? 0))
-  const declaredHopCount = Math.max(0, input.predictedHops.length, ...input.parentBriefs.map(b => (Number.isFinite(b.targetHop) ? b.targetHop : 0)))
-  const nextHop = resolvePredictedNextHop(input.predictedHops, confirmedCompositeHopCount)
-  const partialComposite = confirmedCompositeHopCount > 0 && (confirmedCompositeHopCount < declaredHopCount || nextHop !== null)
-  const proofDraft = sanitizeProofDraft(input.proofDraft) ?? input.parentBriefs.map(b => sanitizeProofDraft(b.proofDraft)).find(Boolean)
-  return {
-    declaredHopCount, confirmedCompositeHopCount, partialComposite, nextHop,
-    ...(proofDraft ? { proofDraft } : {}),
-    repairBonus: isActiveProofDraft(proofDraft) ? 1 : 0,
-    notebooks: input.parentBriefs.flatMap(b => (b.workflowNotebook ? [b.workflowNotebook] : [])),
-  }
-}
-
-/** Maximum continuation depth: base budget plus the near-miss repair bonus (generic chains stay capped). */
-export function resolveHopContinuationBudget(input: { requestedMax: number; genericCap: number; hasSealedLedgerCap: boolean; repairBonus: number }): number {
-  const base = Math.max(0, Math.floor(input.requestedMax))
-  const bonus = Math.max(0, Math.min(1, Math.floor(input.repairBonus)))
-  return input.hasSealedLedgerCap ? base + bonus : Math.min(base, Math.max(0, Math.floor(input.genericCap))) + bonus
-}
-
-/** Structured repair context appended to the continuation prompt (partial composite + near-miss draft). */
-export function renderHopContinuationRepairContext(ctx: Pick<ContinuationParentContext, 'partialComposite' | 'confirmedCompositeHopCount' | 'declaredHopCount' | 'nextHop' | 'proofDraft'>, maxLen = 640, options: { stripPersonaBindings?: boolean } = {}): string {
-  const parts: string[] = []
-  const next = ctx.nextHop?.endpoint ? `${ctx.nextHop.method ? `${ctx.nextHop.method.toUpperCase()} ` : ''}${sanitizeCheckpointText(ctx.nextHop.endpoint, 80)}` : ''
-  if (ctx.partialComposite) parts.push(`Partial composite confirmed (${ctx.confirmedCompositeHopCount}/${Math.max(ctx.declaredHopCount, ctx.confirmedCompositeHopCount + 1)} hops); extend the same chain${next ? ` to the predicted next hop ${next}` : ' to the next declared hop'}.`)
-  else if (next) parts.push(`Predicted next hop: ${next}.`)
-  const d = sanitizeProofDraft(ctx.proofDraft, { stripPersonaBindings: options.stripPersonaBindings ?? isSearchDiscoveryContinuation(ctx.nextHop?.endpoint) })
-  if (d) {
-    parts.push('Near-miss proof draft — repair it, do not restart:')
-    if (d.rejectedBy) parts.push(`rejectedBy=${d.rejectedBy};`)
-    if (d.missingEvidence?.length) parts.push(`missingEvidence=[${d.missingEvidence.join('; ')}];`)
-    if (d.orderedHops?.length) parts.push(`orderedHops=${d.orderedHops.map((h, i) => `${i + 1}) ${h}`).join(' -> ')};`)
-    if (d.scriptSkeleton) parts.push(`script outline: ${d.scriptSkeleton.split('\n').join(' | ')}`)
-  }
-  return truncateBriefText(parts.join(' '), maxLen)
-}
-
-/**
- * Per-assignment proof-handoff state. Confirmation is recorded ONLY after the persistence callback
- * returns a persisted finding, so a throwing / non-persisting persist keeps retries and
- * continuations enabled. Also tracks the confirmed composite hop count and the last near-miss draft.
- */
-export class AssignmentProofHandoffState {
-  confirmed = false
-  confirmedCompositeHopCount = 0
-  proofDraft: HopProofDraft | undefined
-
-  recordNearMiss(input: NearMissProofInput): void {
-    const draft = buildNearMissProofDraft(input)
-    if (draft) this.proofDraft = draft
-  }
-
-  commitPersistence<T extends { findingId?: string | null }>(persist: () => T, compositeHopCount = 0): T {
-    const persisted = persist()
-    if (!persisted || typeof persisted.findingId !== 'string' || !persisted.findingId.trim()) {
-      throw new Error('Proof persistence returned no confirmed finding; confirmation was not recorded.')
-    }
-    this.confirmed = true
-    this.confirmedCompositeHopCount = Math.max(this.confirmedCompositeHopCount, Math.max(0, Math.floor(compositeHopCount)))
-    this.proofDraft = undefined
-    return persisted
-  }
-}

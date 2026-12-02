@@ -3,30 +3,19 @@
  * accurate dedupe through the Execution path.
  *
  * Pins the Phase-1 contracts from plans/better-architecture.md §2.2 / §3 / §4:
- *  - the deterministic floor runs on every agentic run (no opt-in flag needed);
+ *  - the floor-lane resolver defaults ON (operator kill switch only);
  *  - `--no-llm` stays floor-only and never starts the concurrent lane;
- *  - confirmed floor routes are read-only context, never re-dispatched as new work;
- *  - det_lead facts become prioritized upgrade assignments bound to their fact;
- *  - dynamicStepBudget and K=6 are untouched;
  *  - probe eligibility is structural (declared type / observed shape / content-type), not
  *    benchmark token literals or English route-name gates;
  *  - two findings that mutate different parameters stay distinct through Execution.
  */
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 
 import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
 import type { DeclarativeReplaySpec } from '../src/replay-spec.ts'
-import {
-  computeDynamicStepBudget,
-  diminishingReturnsDryThreshold,
-  Execution,
-  resolveDeterministicSweepMode,
-  resolveFloorLaneMode,
-} from '../src/server/execution.ts'
+import { Execution } from '../src/server/execution.ts'
 import {
   classifyValueShape,
   enumerateHypotheses,
@@ -49,21 +38,22 @@ type LaneOptions = {
 }
 
 type Internals = {
-  driveInvestigation: (run: Run, profiles: readonly unknown[]) => void
+  driveNoLlmInvestigation: (run: Run) => void
   driveEngineInvestigation: (run: Run) => void
-  startDeterministicLane: (run: Run, profiles: readonly unknown[]) => void
   runEngineInvestigation: (run: Run, opts?: LaneOptions) => Promise<void>
-  startInvestigationStep: (run: Run, step: ChainStep, profiles: readonly unknown[]) => void
-  advanceToVerification: (run: Run) => void
-  stepRepeatsConfirmedWork: (step: Pick<ChainStep, 'title' | 'hypothesis' | 'dependsOnFactIds' | 'dependsOnStepIds'>, confirmed: readonly unknown[]) => boolean
-  queueDetLeadUpgradeSteps: (run: Run, origins: ReadonlySet<string>, budget: number) => number
-  detLeadConsumed: Set<string>
   prePhase0SeededSteps: Map<string, boolean>
+}
+
+type FloorLaneInternals = {
   persistDeterministicConfirmed: (input: unknown) => string | null
 }
 
 function internals(execution: Execution): Internals {
   return execution as unknown as Internals
+}
+
+function floorLane(execution: Execution): FloorLaneInternals {
+  return (execution as unknown as { floorLane: FloorLaneInternals }).floorLane
 }
 
 function laneKey(run: Run): string {
@@ -112,44 +102,6 @@ function stubLane(execution: Execution) {
   return { calls }
 }
 
-test('floor lane resolver defaults ON; explicit false/env 0 is the operator kill switch', () => {
-  // v6 Phase 1 inverts the v5 opt-in: an agentic run gets the floor unless explicitly disabled.
-  assert.equal(resolveFloorLaneMode(undefined, {}), 'on')
-  assert.equal(resolveFloorLaneMode(true, {}), 'on')
-  assert.equal(resolveFloorLaneMode('always', {}), 'always')
-  assert.equal(resolveFloorLaneMode(false, {}), 'off')
-  assert.equal(resolveFloorLaneMode(undefined, { KOVO_DETERMINISTIC_SWEEP: '0' }), 'off')
-  assert.equal(resolveFloorLaneMode(undefined, { KOVO_DETERMINISTIC_SWEEP: 'off' }), 'off')
-  assert.equal(resolveFloorLaneMode(undefined, { KOVO_DETERMINISTIC_SWEEP: '1' }), 'on')
-  // The legacy parser is retained unchanged for callers that pin the v5 opt-in semantics.
-  assert.equal(resolveDeterministicSweepMode(undefined, {}), 'off')
-})
-
-test('agentic run starts the deep floor first and dispatches agents only after it settles', async (t) => {
-  const { storage, runId } = await startRun(t)
-  const run = storage.run(runId)
-  addStep(storage, run)
-  const execution = new Execution(storage, { maxDurationMs: 600_000 })
-  t.after(() => execution.stop())
-  internals(execution).prePhase0SeededSteps.set(laneKey(run), false)
-  const dispatched: string[] = []
-  internals(execution).startInvestigationStep = (_r, step) => { dispatched.push(step.id) }
-  const lane = stubLane(execution)
-
-  internals(execution).driveInvestigation(storage.run(runId), [{ id: 'profile', model: 'mock' }])
-
-  assert.equal(lane.calls.length, 1, 'the floor runs on an agentic run without an opt-in flag')
-  assert.equal(dispatched.length, 0, 'specialist dispatch waits for Phase A to settle')
-  assert.equal(lane.calls[0].maxDurationMs, 72_000, 'Phase A budget = min(75 s, 12% x maxDuration)')
-  const steps = storage.listChainSteps(runId, storage.run(runId).goalRevision)
-  assert.ok(steps.every(step => step.status !== 'canceled'), 'the floor never cancels steps')
-
-  // The lane stub resolves when its run signal aborts; the phase transition aborts it.
-  await internals(execution).advanceToVerification(storage.run(runId))
-  await delay(20)
-  assert.ok(lane.calls[0].settledAt, 'Phase A settles before verification')
-})
-
 test('--no-llm stays floor-only: engine path runs, concurrent lane never starts', async (t) => {
   const { storage, runId } = await startRun(t)
   const run = storage.run(runId)
@@ -158,138 +110,13 @@ test('--no-llm stays floor-only: engine path runs, concurrent lane never starts'
   t.after(() => execution.stop())
   internals(execution).prePhase0SeededSteps.set(laneKey(run), false)
   let engineCalls = 0
-  let laneCalls = 0
   internals(execution).driveEngineInvestigation = () => { engineCalls += 1 }
-  internals(execution).startDeterministicLane = () => { laneCalls += 1 }
   const lane = stubLane(execution)
 
   // `--no-llm` runs with no model profile: the floor is the whole run.
-  internals(execution).driveInvestigation(storage.run(runId), [])
+  internals(execution).driveNoLlmInvestigation(storage.run(runId))
   assert.equal(engineCalls, 1, '--no-llm runs the unrestricted floor')
-  assert.equal(laneCalls, 0, '--no-llm never starts the concurrent lane')
-  assert.equal(lane.calls.length, 0)
-})
-
-test('confirmed floor routes are read-only: duplicate dispatch is filtered, chains are allowed', async (t) => {
-  const { storage, runId } = await startRun(t)
-  const run = storage.run(runId)
-  const origin = run.candidates.find(c => run.approved.includes(c.id))!.origin
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  const confirmed = [{ origin, method: 'GET', path: '/api/invoices/:id', probeClass: 'bola' }]
-
-  const duplicate = { title: 'Re-check BOLA', hypothesis: 'Repeat the cross-persona read on GET /api/invoices/:id.', dependsOnFactIds: [], dependsOnStepIds: [] }
-  assert.equal(internals(execution).stepRepeatsConfirmedWork(duplicate, confirmed), true)
-
-  const escalation = { ...duplicate, dependsOnFactIds: ['fact-1'] }
-  assert.equal(internals(execution).stepRepeatsConfirmedWork(escalation, confirmed), false, 'chained work is an escalation, not a duplicate')
-
-  const fresh = { title: 'New route', hypothesis: 'Probe GET /api/orders/:id for tenant isolation.', dependsOnFactIds: [], dependsOnStepIds: [] }
-  assert.equal(internals(execution).stepRepeatsConfirmedWork(fresh, confirmed), false)
-})
-
-test('det_lead facts become prioritized upgrade assignments bound to their fact', async (t) => {
-  const { storage, runId } = await startRun(t)
-  const run = storage.run(runId)
-  const origin = run.candidates.find(c => run.approved.includes(c.id))!.origin
-  const assignment = storage.makeWorker(run, 'investigation', run.candidates[0], 'floor', 'floor')
-  const claimed = storage.updateWorker(assignment.id, { status: 'running', lease: randomUUID() })!
-  storage.addFact(run, claimed, {
-    kind: 'note',
-    origin,
-    summary: 'lead',
-    data: { kind: 'det_lead', source: 'deterministic_engine', probeClass: 'ssrf_canary', endpoint: '/v2/relay', method: 'POST', leadEvidenceKind: 'near_miss', reason: 'canary-shaped parameter observed' },
-  })
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  const budget = computeDynamicStepBudget(storage, runId)
-  const created = internals(execution).queueDetLeadUpgradeSteps(storage.run(runId), new Set([origin]), budget)
-
-  assert.equal(created, 1, 'one unconfirmed lead becomes an upgrade assignment')
-  const steps = storage.listChainSteps(runId, storage.run(runId).goalRevision)
-  const upgrade = steps.find(step => step.title.startsWith('det_lead upgrade'))
-  assert.ok(upgrade, 'upgrade step created')
-  assert.equal(upgrade!.dependsOnFactIds.length, 1, 'upgrade is bound to its originating fact')
-  assert.equal(upgrade!.status, 'ready')
-  assert.equal(upgrade!.priority, 55)
-  assert.equal(storage.run(runId).dynamicStepBudget, null, 'the upgrade path does not write dynamicStepBudget')
-  assert.equal(internals(execution).detLeadConsumed.size, 1)
-  assert.ok(storage.eventsAfter(runId, 0).some(e => e.kind === 'deterministic_lane.lead_consumed'))
-
-  // Re-queueing is idempotent: the bound lead is never dispatched twice.
-  const createdAgain = internals(execution).queueDetLeadUpgradeSteps(storage.run(runId), new Set([origin]), budget)
-  assert.equal(createdAgain, 0)
-
-  // A lead whose (route, family) the floor already confirmed is not re-dispatched as new work.
-  const confirmedSpec = sqlSpec(origin, 'q')
-  const findingId = randomUUID()
-  const specRow = storage.createReplaySpec(
-    storage.run(runId),
-    claimed,
-    findingId,
-    confirmedSpec,
-    [origin],
-    {
-      verifiedInline: true,
-      lastVerificationDiff: {
-        verdict: 'confirmed',
-        controlPassed: true,
-        stepStatuses: [],
-        assertionSummary: { observed: 'ok', expected: 'denied' },
-        retriesRemaining: 0,
-      },
-    },
-  )
-  storage.upsertChainFinding(storage.run(runId), run.candidates[0].id, {
-    id: findingId,
-    origin,
-    title: `Boolean SQL differential on q · GET /api/items`,
-    status: 'confirmed',
-    verificationTier: 'runtime_confirmed',
-    severity: 'high',
-    reason: 'boolean differential held',
-    remediation: 'Parameterize the query.',
-    impact: 'Query semantics can be altered.',
-    recheck: 'Replay the boolean differential.',
-    category: 'injection',
-    cwe: 'CWE-89',
-    confidence: 'high',
-    verification: 'deterministic replay',
-    findingKind: 'multi_step_chain',
-    replaySpecId: specRow.id,
-    chainFactIds: [],
-    exchangeIds: ['ex-1'],
-    evidenceIds: [],
-    scopeRevision: storage.run(runId).scopeRevision,
-  }, specRow.id, [origin])
-  storage.addFact(storage.run(runId), claimed, {
-    kind: 'note',
-    origin,
-    summary: 'new lead on the confirmed class+route',
-    data: { kind: 'det_lead', source: 'deterministic_engine', probeClass: 'sqli_boolean', endpoint: '/api/items', method: 'GET' },
-  })
-  const createdOnConfirmed = internals(execution).queueDetLeadUpgradeSteps(storage.run(runId), new Set([origin]), budget)
-  assert.equal(createdOnConfirmed, 0, 'a lead on an already-confirmed (route, family) is not re-dispatched')
-})
-
-test('budget and K=6 invariants are unchanged by the floor lane', async (t) => {
-  const { storage, runId } = await startRun(t)
-  const run = storage.run(runId)
-  addStep(storage, run)
-  storage.updateRunDynamicStepBudget(runId, 77)
-  const computedBefore = computeDynamicStepBudget(storage, runId)
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  internals(execution).prePhase0SeededSteps.set(laneKey(run), false)
-  internals(execution).startInvestigationStep = () => undefined
-  stubLane(execution)
-
-  internals(execution).startDeterministicLane(storage.run(runId), [{ id: 'profile', model: 'mock' }])
-  assert.equal(storage.run(runId).dynamicStepBudget, 77)
-  assert.equal(computeDynamicStepBudget(storage, runId), computedBefore)
-  assert.equal(diminishingReturnsDryThreshold, 6)
-  await internals(execution).advanceToVerification(storage.run(runId))
-  await delay(20)
+  assert.equal(lane.calls.length, 0, '--no-llm never starts the concurrent lane')
 })
 
 test('no benchmark token literals or mandatory English route gates remain in the engine', () => {
@@ -429,7 +256,7 @@ test('two findings mutating different params stay distinct through Execution', a
   const assignment = storage.makeWorker(run, 'investigation', asset, 'engine', 'engine')
   const specFor = (paramName: string): DeclarativeReplaySpec => sqlSpec(origin, paramName)
 
-  const persist = (paramName: string) => internals(execution).persistDeterministicConfirmed({
+  const persist = (paramName: string) => floorLane(execution).persistDeterministicConfirmed({
     run: storage.run(runId),
     assignment,
     asset,

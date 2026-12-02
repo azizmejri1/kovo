@@ -6,7 +6,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -41,7 +40,7 @@ import {
   exportRunReceiptBundle,
   verifyProofReceiptBundle,
 } from '../src/server/receipt-export.ts'
-import { findings as findingsTable, replaySpecs } from '../src/server/storage/schema.ts'
+import { findings as findingsTable } from '../src/server/storage/schema.ts'
 import { InvariantError, Store } from '../src/server/store.ts'
 import {
   UnifiedDiffError,
@@ -63,7 +62,6 @@ import type {
   WorkerSessionOptions,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, setupApprovedRun } from './v4-tier-helpers.ts'
-import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -544,13 +542,6 @@ test('H-4: guardConfirmedFindingMutation blocks severity/identity edits, updateP
   assert.equal(afterUpdate.origin, origin)
   assert.equal(afterUpdate.reason, 'Appended detail')
 
-  // Verify ExecWorkerRunner source wires guardConfirmedFindingMutation + run.id into warm-pool isolation policy.
-  const runnerSrc = readFileSync(join(process.cwd(), resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(process.cwd()))), 'utf8')
-  assert.ok(runnerSrc.includes('guardConfirmedFindingMutation('))
-  assert.ok(runnerSrc.includes('stripUntrustedReplayEnvelopes('))
-  assert.ok(runnerSrc.includes('buildWarmPoolPolicy('))
-  assert.ok(runnerSrc.includes('runId: run.id'))
-
   // #729 C3 part 2 behavioral proof: rotating a persona in run-B must NOT mutate generation(handle, run-A).
   const pool = new PersonaSessionPool()
   pool.register('member_a', {
@@ -600,7 +591,8 @@ test('H-5: supersedeUpstreamCompositeFindings preserves shared auth/utility rout
 
   const execution = new Execution(storage, { broker: new RequestBroker({ rejectUnauthorized: false }) })
   t.after(() => { void execution.stop() })
-  const persist = (execution as unknown as {
+  const verifierHost = (execution as unknown as { verifier: object }).verifier
+  const persist = (verifierHost as unknown as {
     persistAgentScriptProof: (input: {
       run: ReturnType<Store['run']>
       assignment: ReturnType<Store['makeWorker']>
@@ -610,7 +602,7 @@ test('H-5: supersedeUpstreamCompositeFindings preserves shared auth/utility rout
       proof: AgentScriptProofResult
       secrets: readonly []
     }) => { findingId: string }
-  }).persistAgentScriptProof.bind(execution)
+  }).persistAgentScriptProof.bind(verifierHost)
 
   // Confirmed finding on shared auth route POST /api/login in goalRevision 0
   const loginFinding = persist({

@@ -21,8 +21,6 @@
  *  3. Zero v8 benchmark contamination across `src/server/**` and `src/skills/**`.
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { test } from 'node:test'
 
 import {
@@ -35,20 +33,12 @@ import {
   workerSessionInstructions,
 } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
-  CODE_AUDIT_WAVE1_MAX_STEPS,
-  convertCodeAuditSuspectsToChainSteps,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import {
   MULTIHOP_CHAINS_SKILL,
   clearSkillsCache,
   loadSkill,
   selectPreInjectionSkills,
 } from '../src/server/runtime/tools/skills.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
-import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
-const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const ORIGIN = 'https://workflow.example.invalid'
 
 test('Q30.1: prompts, tool guidance, and multihop-chains.md enforce single-script 3-5 stage workflows and clean-control ordering within strict budgets', () => {
@@ -149,81 +139,3 @@ test('Q30.1: prompts, tool guidance, and multihop-chains.md enforce single-scrip
   assert.equal(/\bctx\.race\b/.test(playbook), false, 'multihop-chains.md must not reference nonexistent ctx.race')
 })
 
-test('Q30.3: directory/identity + state-change suspects become per-suspect multi-hop steps with sibling leads (no composite synthesis) and zero contamination / live SDK check', async (t) => {
-  const { storage } = makeStore(t)
-  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-  const asset = run.candidates.find(c => run.approved.includes(c.id))!
-  const auditor = storage.makeWorker(run, 'threat_model', asset, 'Source-First Code Audit', 'Audit')
-
-  const fDirectory = storage.addFact(run, auditor, {
-    kind: 'code_audit_suspect',
-    origin: ORIGIN,
-    summary: 'Directory endpoint returns member identifiers and invite metadata across workspaces.',
-    data: {
-      subkind: 'code_audit_suspect',
-      file: 'services/directory/members.ts',
-      line: 29,
-      routeOrAction: 'GET /api/v1/directory/members',
-      sinkKind: 'api_route',
-      authCheck: 'member',
-      ownershipCheck: 'missing',
-      hypothesis: 'Directory lookup exposes foreign workspace member IDs and pending approval records.',
-    },
-  })
-  const fIdentity = storage.addFact(run, auditor, {
-    kind: 'code_audit_suspect',
-    origin: ORIGIN,
-    summary: 'Identity role grant endpoint trusts caller-supplied actor header without approver separation.',
-    data: {
-      subkind: 'code_audit_suspect',
-      file: 'services/identity/roles.ts',
-      line: 91,
-      routeOrAction: 'POST /api/v1/identity/roles/grant',
-      sinkKind: 'auth_config',
-      authCheck: 'weak',
-      ownershipCheck: 'missing',
-      hypothesis: 'Identity service mints elevated role token from leaked workspace identifier.',
-    },
-  })
-  const fStateChange = storage.addFact(run, auditor, {
-    kind: 'code_audit_suspect',
-    origin: ORIGIN,
-    summary: 'State change endpoint approves queued payout without checking creator versus approver.',
-    data: {
-      subkind: 'code_audit_suspect',
-      file: 'services/payouts/approve.ts',
-      line: 140,
-      routeOrAction: 'POST /api/v1/payouts/:id/approve',
-      sinkKind: 'db_query',
-      authCheck: 'session',
-      ownershipCheck: 'missing',
-      hypothesis: 'Elevated token completes unauthorized payout state-change.',
-    },
-  })
-
-  const steps = convertCodeAuditSuspectsToChainSteps(storage, run, [fDirectory, fIdentity, fStateChange], undefined, {
-    maxSteps: CODE_AUDIT_WAVE1_MAX_STEPS,
-    promoteMultiHop: true,
-  })
-  // Heuristic composite synthesis is retired (World Graph planner owns chains): every suspect
-  // becomes one targeted multi-hop step that cites its cross-service siblings as parent facts.
-  assert.equal(steps.filter(s => s.title.startsWith('Source audit composite chain ·')).length, 0)
-  assert.equal(steps.length, 3)
-  for (const step of steps) {
-    assert.ok(step.title.startsWith('Source audit verify ·'), step.title)
-    assert.ok(step.skills.includes('multihop-chains'))
-    assert.match(step.hypothesis, /Cross-Service Sibling Leads/)
-  }
-  const directoryStep = steps.find(s => s.dependsOnFactIds[0] === fDirectory.id)!
-  assert.ok(directoryStep.dependsOnFactIds.includes(fIdentity.id))
-  assert.ok(directoryStep.dependsOnFactIds.includes(fStateChange.id))
-
-  // Verify no leased source file introduces nonexistent ctx.race( and zero v8 benchmark contamination.
-  for (const relPath of [resolveCanonicalPath('src/server/agent-prompts.ts', loadRepoMoveLedger(REPO_ROOT)), resolveCanonicalPath('src/server/exec-dispatch.ts', loadRepoMoveLedger(REPO_ROOT)), 'src/skills/multihop-chains.md']) {
-    const content = readFileSync(resolve(REPO_ROOT, relPath), 'utf8')
-    assert.equal(/\bctx\.race\b/.test(content), false, `${relPath} must not reference nonexistent ctx.race`)
-  }
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `Unexpected contamination: ${JSON.stringify(scan.hits)}`)
-  assert.deepEqual(scan.hits, [])
-})

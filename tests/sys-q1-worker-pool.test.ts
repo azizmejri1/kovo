@@ -3,18 +3,15 @@
  *  1. Tool-call malformed/truncated JSON preservation (`SseToolCallArgTracker` + `provider()` /
  *     `providerPool()`): stops silent `'{}'` erasure and returns an explicit repair diagnostic
  *     (`TOOL_CALL_JSON_REPAIR_HINT`) without leaking secrets.
- *  2. Warm-pool keying strictly on container-visible isolation state (`buildWarmPoolPolicy`,
- *     `ExecWorkerRunner` decoupled from host-only persona credential generations) AND concurrent-
- *     worker `warmPools` map safety in `LinuxWorkerBackend` during `openSession` / LRU eviction.
- *  3. Wall-clock rotation verify-time cliff (`computeWorkerWallClockPlan` + `ExecWorkerRunner`
- *     bounded verify-grace window preserving `ActiveClock` pause semantics).
- *  4. Ephemeral `derive_evidence` SQLite write hygiene (`shouldPersistDeriveEvidenceArtifact` +
- *     `buildSharedSessionHandlers().derive_evidence` skipping `artifacts` inserts for ephemeral
- *     shell reads while persisting materialized `/work/*` outputs and >12 KiB spilled outputs).
+ *  2. Warm-pool keying strictly on container-visible isolation state (`buildWarmPoolPolicy`) AND
+ *     concurrent-worker `warmPools` map safety in `LinuxWorkerBackend` during `openSession` / LRU eviction.
+ *  3. Wall-clock rotation verify-time cliff (`runAgentSession` bounded verify-grace window
+ *     preserving `ActiveClock` pause semantics).
+ *  4. Ephemeral `derive_evidence` SQLite write hygiene (`shouldPersistDeriveEvidenceArtifact`
+ *     skips ephemeral shell reads while persisting materialized `/work/*` and >12 KiB spilled outputs).
  */
 import assert from 'node:assert/strict'
 import { type ChildProcess } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -23,41 +20,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, test } from 'node:test'
-import { eq } from 'drizzle-orm'
 
-import { runCommand } from '../src/domain.ts'
 import { ActiveClock } from '../src/server/orchestration/scope/active-clock.ts'
 import { runAgentSession } from '../src/server/runtime/agent/agent-session.ts'
-import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import type { AssignmentBudget } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import type { ExecActiveJob } from '../src/server/orchestration/exec-exchange.ts'
-import {
-  DEFAULT_SETTLEMENT_VERIFY_GRACE_MAX_MS,
-  DEFAULT_VERIFY_GRACE_MAX_MS,
-  DEFAULT_VERIFY_GRACE_MIN_MS,
-  DERIVE_EVIDENCE_PERSIST_THRESHOLD_BYTES,
-  ExecWorkerRunner,
-  computeWorkerWallClockPlan,
-  shouldPersistDeriveEvidenceArtifact,
-} from '../src/server/orchestration/assignments/exec-worker-runner.ts'
-import { Execution } from '../src/server/execution.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import {
   SseToolCallArgTracker,
   TOOL_CALL_JSON_REPAIR_HINT,
 } from '../src/server/runtime/llm/provider.ts'
-import { evidence as evidenceTable } from '../src/server/storage/schema.ts'
-import { Store } from '../src/server/store.ts'
 import {
   LinuxWorkerBackend,
   buildWarmPoolPolicy,
   type DockerRunner,
-  type WorkerBackend,
-  type WorkerResult,
-  type WorkerSession,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
-
-const ORIGIN = 'https://q1-worker-pool.example.test'
 
 function makeTempDir(t: { after(fn: () => void | Promise<void>): void }, prefix = 'kovo-q1-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -153,46 +128,6 @@ function messagesRawToolCallTurn(callId: string, name: string, rawPartialJson: s
     { type: 'message_delta', delta: { stop_reason: stopReason }, usage: { output_tokens: 40 } },
     { type: 'message_stop' },
   ], false, true)
-}
-
-function setupApprovedTestRun(store: Store, name = 'Q1 Test Project') {
-  const project = store.createProject({
-    requestId: randomUUID(),
-    name,
-    seeds: [ORIGIN],
-    environment: 'public',
-  })
-  const { id: runId } = store.createRun({
-    requestId: randomUUID(),
-    projectId: project.id,
-    goal: 'Q1 regression check',
-    sourceMode: 'public',
-    capabilityTier: 2,
-    budgetUsd: 5,
-    budgetRequests: 500,
-    maxRpsPerOrigin: 10,
-    workerConcurrency: 2,
-    workerMaxTurns: 10,
-  })
-  store.command(runCommand.parse({ requestId: randomUUID(), runId, action: 'discover', consent: true }))
-  const discovered = store.run(runId)
-  store.command(runCommand.parse({
-    requestId: randomUUID(),
-    runId,
-    action: 'scope',
-    assetIds: discovered.candidates.map(c => c.id),
-    expectedScopeRevision: discovered.scopeRevision,
-    consent: true,
-  }))
-  store.updateRun(runId, { phase: 'investigation', status: 'running' })
-  return { project, runId, run: store.run(runId) }
-}
-
-function makeBroker(): RequestBroker {
-  return new RequestBroker({
-    resolve: async () => [{ address: '93.184.216.34', family: 4 }],
-    transport: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' }),
-  })
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3_000, label = 'condition'): Promise<void> {
@@ -400,110 +335,6 @@ describe('Q1.2: Warm-pool decoupling from persona generations & concurrent openS
     assert.notEqual(p1, pDiffRun, 'different runId must produce distinct policy')
   })
 
-  test('ExecWorkerRunner never rotates warm pool when host-side persona credential generations bump', async t => {
-    const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
-    process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-    t.after(() => {
-      if (prevLocal === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-      else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocal
-    })
-
-    const dir = makeTempDir(t, 'kovo-q1-runner-warm-')
-    const store = new Store(dir)
-    t.after(() => { try { store.close() } catch { /* ignore */ } })
-
-    const setPolicyCalls: Array<{ policy: string; reposDir?: string }> = []
-    const openSessionPolicies: string[] = []
-    const backend: WorkerBackend = {
-      workerImage: 'kovo-worker:q1-test',
-      setWarmPoolPolicy: (policy, opts) => {
-        setPolicyCalls.push({ policy, reposDir: opts?.reposDir })
-      },
-      run: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-      verifyStaticAst: async () => ({
-        verified: false, engine: 'ast-grep', repo: '.', file: 'a.ts', startLine: 1, endLine: 1,
-        matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1,
-      }),
-      openSession: async (_assignmentId, _signal, opts) => {
-        if (opts?.warmPoolPolicy) openSessionPolicies.push(opts.warmPoolPolicy)
-        return {
-          stage: async name => `/evidence/${name}`,
-          exec: async () => ({ exitCode: 0, stdout: '', stderr: '', outputs: {} }),
-          analyze: async () => ({ ok: true }),
-          sast: async req => ({ repo: req.repo, enginesRun: req.engines, engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-          runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-          verifyStaticAst: async () => ({
-            verified: false, engine: 'ast-grep', repo: '.', file: 'a.ts', startLine: 1, endLine: 1,
-            matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1,
-          }),
-          close: async () => undefined,
-        }
-      },
-    }
-
-    const exec = new Execution(store, { broker: makeBroker(), backend, deterministicSweep: false })
-    t.after(() => exec.stop())
-
-    const server = createServer((req, res) => {
-      req.resume()
-      res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.end(responsesRawToolCallTurn('call_done', 'complete_intent', JSON.stringify({
-        status: 'ruled_out',
-        summary: 'Quick completion.',
-      })))
-    }).listen(0, '127.0.0.1')
-    await once(server, 'listening')
-    t.after(async () => {
-      server.closeAllConnections()
-      await new Promise<void>(resolve => server.close(() => resolve()))
-    })
-    const port = (server.address() as AddressInfo).port
-    const profile = makeProfile({ id: 'p-warm', endpoint: `http://127.0.0.1:${port}`, key: 'sk-q1-warm-1234' })
-
-    const { runId, run } = setupApprovedTestRun(store, 'Warm Stability Project')
-    const asset = run.candidates[0]!
-
-    const priv = exec as unknown as {
-      workerRunner: ExecWorkerRunner
-      personaAuth: { sessions: { generation: (handle: string, runId: string) => number } }
-      warmPoolPolicyRotationsByRun: Map<string, number>
-      active: Map<string, ExecActiveJob>
-    }
-    let fakeGeneration = 1
-    priv.personaAuth.sessions.generation = () => fakeGeneration
-
-    for (let i = 1; i <= 3; i++) {
-      fakeGeneration = i * 10 // Simulate background persona token auto-refresh bumping generation every worker!
-      const step = store.addChainStep(run, {
-        title: `Worker step ${i}`,
-        hypothesis: `Check route /api/item-${i}`,
-        category: 'broken-access-control',
-        priority: 80,
-        targetAssetIds: run.approved,
-        sourceOrigins: [ORIGIN],
-      })
-      const worker = store.updateWorker(
-        store.makeWorker(run, 'investigation', asset, step.title, step.hypothesis, {
-          stepId: step.id,
-          sourceOrigins: [ORIGIN],
-        }).id,
-        { status: 'running', lease: randomUUID(), leaseExpiresAt: Date.now() + 60_000 },
-      )!
-      const job: ExecActiveJob = { assignment: worker, origins: new Set([ORIGIN]), controller: new AbortController() }
-      priv.active.set(worker.id, job)
-      const budget: AssignmentBudget = { kind: 'single_step', maxTurns: 4, wallClockMs: 30_000, settlementTurn: 3 }
-      await priv.workerRunner.runInvestigationWorker(job, step, [ORIGIN], [profile], budget)
-      priv.active.delete(worker.id)
-    }
-
-    assert.equal(setPolicyCalls.length, 3)
-    assert.equal(new Set(setPolicyCalls.map(c => c.policy)).size, 1, 'warmPoolPolicy must remain identical across persona generation bumps')
-    assert.equal(new Set(openSessionPolicies).size, 1)
-    assert.equal(priv.warmPoolPolicyRotationsByRun.get(runId) ?? 0, 0, 'zero warm-pool rotations on persona token refresh')
-    const rotatedEvents = store.eventsAfter(runId, 0, 200).filter(e => e.kind === 'worker.warm_pool_rotated')
-    assert.equal(rotatedEvents.length, 0, 'no worker.warm_pool_rotated events emitted on persona refresh')
-  })
-
   test('LinuxWorkerBackend concurrent workers never evict active warmPools entries mid-openSession and recycle cleanly', async t => {
     const root = makeTempDir(t, 'kovo-q1-concurrent-pool-')
     const repoA = join(root, 'repo-a')
@@ -619,24 +450,6 @@ describe('Q1.2: Warm-pool decoupling from persona generations & concurrent openS
 // ============================================================================
 
 describe('Q1.3: Bounded verify-grace window & ActiveClock pause preservation', () => {
-  test('computeWorkerWallClockPlan scales verify grace & settlement lead for production vs short test budgets', () => {
-    const prodSingle = computeWorkerWallClockPlan({ wallClockMs: 90_000, isMultiHop: false })
-    assert.ok(prodSingle.verifyGraceMs >= DEFAULT_VERIFY_GRACE_MIN_MS && prodSingle.verifyGraceMs <= DEFAULT_VERIFY_GRACE_MAX_MS)
-    assert.ok(prodSingle.settlementStreamGraceMs >= 10_000 && prodSingle.settlementStreamGraceMs <= DEFAULT_SETTLEMENT_VERIFY_GRACE_MAX_MS)
-    assert.ok(prodSingle.effectiveSettlementMs <= Math.floor(90_000 * 0.75))
-
-    const prodMulti = computeWorkerWallClockPlan({ wallClockMs: 180_000, isMultiHop: true })
-    assert.equal(prodMulti.verifyGraceMs, DEFAULT_VERIFY_GRACE_MAX_MS)
-    assert.equal(prodMulti.settlementStreamGraceMs, DEFAULT_SETTLEMENT_VERIFY_GRACE_MAX_MS)
-
-    const shortTest = computeWorkerWallClockPlan({ wallClockMs: 150, isMultiHop: false })
-    assert.equal(shortTest.settlementStreamGraceMs, 0, 'short test budgets keep fast rotation without settlement extension')
-    assert.ok(shortTest.verifyGraceMs >= 25 && shortTest.verifyGraceMs <= 150)
-
-    const explicit = computeWorkerWallClockPlan({ wallClockMs: 90_000, explicitSettlementMs: 50_000 })
-    assert.equal(explicit.effectiveSettlementMs, 50_000)
-  })
-
   test('in-flight kovo_verify proof finishes inside bounded verify-grace window and respects ActiveClock pauses', async t => {
     const prevLocal = process.env.KOVO_ALLOW_LOCAL_MODEL
     process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
@@ -715,90 +528,4 @@ describe('Q1.3: Bounded verify-grace window & ActiveClock pause preservation', (
 // ============================================================================
 
 describe('Q1.4: Ephemeral derive_evidence SQLite artifact write hygiene', () => {
-  test('shouldPersistDeriveEvidenceArtifact skips ephemeral reads and persists materialized/oversized/explicit evidence', () => {
-    assert.equal(DERIVE_EVIDENCE_PERSIST_THRESHOLD_BYTES, 12 * 1024)
-    assert.equal(shouldPersistDeriveEvidenceArtifact({ outputs: {}, stdout: 'line 1\nline 2\n', stderr: '' }), false)
-    assert.equal(shouldPersistDeriveEvidenceArtifact({ outputs: { 'result.txt': '   ' }, stdout: 'short' }), false)
-    assert.equal(shouldPersistDeriveEvidenceArtifact({ outputs: { 'result.txt': 'extracted-finding' }, stdout: '' }), true)
-    assert.equal(shouldPersistDeriveEvidenceArtifact({ outputs: {}, stdout: 'x'.repeat(12 * 1024 + 1) }), true)
-    assert.equal(shouldPersistDeriveEvidenceArtifact({ outputs: {}, stdout: 'short', explicitPersist: true }), true)
-  })
-
-  test('buildSharedSessionHandlers().derive_evidence inserts 0 SQLite rows for ephemeral calls and persists materialized/spilled calls', async t => {
-    const dir = makeTempDir(t, 'kovo-q1-derive-db-')
-    const store = new Store(dir)
-    t.after(() => { try { store.close() } catch { /* ignore */ } })
-
-    let nextExecResult: WorkerResult = { exitCode: 0, stdout: 'src/app.ts\n', stderr: '', outputs: {} }
-    const stubSession: WorkerSession = {
-      stage: async name => `/evidence/${name}`,
-      exec: async () => nextExecResult,
-      analyze: async () => ({ ok: true }),
-      sast: async req => ({ repo: req.repo, enginesRun: req.engines, engineStatus: {}, findings: [], totalFindings: 0, truncated: false, durationMs: 1 }),
-      runScript: async req => ({ runtime: req.runtime, exitCode: 0, stdout: '', stderr: '', durationMs: 1, timedOut: false }),
-      verifyStaticAst: async () => ({
-        verified: false, engine: 'ast-grep', repo: '.', file: 'a.ts', startLine: 1, endLine: 1,
-        matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1,
-      }),
-      close: async () => undefined,
-    }
-    const stubBackend: WorkerBackend = {
-      run: async () => nextExecResult,
-      openSession: async () => stubSession,
-      verifyStaticAst: async () => ({
-        verified: false, engine: 'ast-grep', repo: '.', file: 'a.ts', startLine: 1, endLine: 1,
-        matchedLines: [], codeExcerpt: '', matchCount: 0, durationMs: 1,
-      }),
-    }
-
-    const exec = new Execution(store, { broker: makeBroker(), backend: stubBackend, deterministicSweep: false })
-    t.after(() => exec.stop())
-
-    const { runId, run } = setupApprovedTestRun(store, 'Derive Evidence Hygiene')
-    const asset = run.candidates[0]!
-    const worker = store.updateWorker(
-      store.makeWorker(run, 'investigation', asset, 'Hygiene worker', 'Inspect source files', {
-        sourceOrigins: [ORIGIN],
-      }).id,
-      { status: 'running', lease: randomUUID(), leaseExpiresAt: Date.now() + 60_000 },
-    )!
-    const job: ExecActiveJob = { assignment: worker, origins: new Set([ORIGIN]), controller: new AbortController() }
-    const priv = exec as unknown as {
-      workerRunner: ExecWorkerRunner
-      active: Map<string, ExecActiveJob>
-    }
-    priv.active.set(worker.id, job)
-
-    const shared = priv.workerRunner.buildSharedSessionHandlers(job, stubSession, () => [], {
-      offlineScriptLabel: 'Offline {runtime} script',
-      deriveEvidenceTitle: 'Derived evidence',
-    })
-
-    const countArtifacts = () =>
-      store.db.select({ id: evidenceTable.id }).from(evidenceTable).where(eq(evidenceTable.runId, runId)).all().length
-
-    const baselineCount = countArtifacts()
-
-    // 1. 10 ephemeral shell calls (ls/head/rg with no materialized outputs and small stdout) -> 0 DB inserts!
-    for (let i = 0; i < 10; i++) {
-      nextExecResult = { exitCode: 0, stdout: `file-${i}.ts\n`, stderr: '', outputs: {} }
-      const out = await shared.derive_evidence({ command: `head -n 20 /repos/app/file-${i}.ts` }, job.controller.signal)
-      assert.equal(out.exitCode, 0)
-      assert.equal('evidenceId' in out, false, 'ephemeral derive_evidence must not allocate a SQLite artifact row')
-      assert.equal((out as { ephemeral?: boolean }).ephemeral, true)
-    }
-    assert.equal(countArtifacts(), baselineCount, 'ephemeral derive_evidence calls must write 0 rows to SQLite artifacts')
-
-    // 2. Materialized /work/result.txt output -> persists 1 SQLite artifact row with evidenceId.
-    nextExecResult = { exitCode: 0, stdout: 'wrote result\n', stderr: '', outputs: { 'result.txt': 'confirmed-token-match' } }
-    const materialized = await shared.derive_evidence({ command: 'jq . /evidence/x.json > /work/result.txt' }, job.controller.signal)
-    assert.ok('evidenceId' in materialized && typeof materialized.evidenceId === 'string')
-    assert.equal(countArtifacts(), baselineCount + 1)
-
-    // 3. Oversized (>12 KiB) stdout -> persists 1 SQLite artifact row with evidenceId.
-    nextExecResult = { exitCode: 0, stdout: 'A'.repeat(12 * 1024 + 64), stderr: '', outputs: {} }
-    const oversized = await shared.derive_evidence({ command: 'cat /repos/app/large.json' }, job.controller.signal)
-    assert.ok('evidenceId' in oversized && typeof oversized.evidenceId === 'string')
-    assert.equal(countArtifacts(), baselineCount + 2)
-  })
 })

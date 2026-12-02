@@ -24,7 +24,6 @@ import {
   FrontierDispatcher,
   FrontierWaveController,
   circuitBreakAction,
-  coordinatorSchedulerDecision,
   dispatchableReadySteps,
   emptyDispatchFunnel,
   evaluateDispatchStop,
@@ -194,26 +193,13 @@ test('dry stop with every slot busy is not a violation: the queue drains behind 
   assert.equal(evaluation.remainingReady, 12)
 })
 
-test('a genuinely dry queue still stops (2 dry rounds, zero ready steps)', () => {
-  const decision = coordinatorSchedulerDecision({
-    budgetExhausted: false,
-    budgetRequests: 1000,
-    spentRequests: 10,
-    startedAt: Date.now(),
-    maxDurationMs: 600_000,
-    emptyRounds: 0,
-    pendingOob: 0,
-    highPriorityQueueEmpty: true,
-    consecutiveDryRounds: 2,
-  })
-  assert.equal(decision.decision, 'stop')
-  assert.equal(decision.reason, 'diminishing_returns')
+test('a genuinely dry queue still stops (diminishing_returns, zero ready steps)', () => {
   const evaluation = evaluateDispatchStop({
-    decision: decision.decision, reason: decision.reason, remainingReady: 0, freeSlots: 6,
+    decision: 'stop', reason: 'diminishing_returns', remainingReady: 0, freeSlots: 6,
   })
   assert.equal(evaluation.decision, 'stop')
   assert.equal(evaluation.stranded, false)
-  assert.equal(normalizeDispatchStopReason(decision.reason), 'dry_rounds')
+  assert.equal(normalizeDispatchStopReason('diminishing_returns'), 'dry_rounds')
 })
 
 test('coordinator_done with ready work is deferred while slots are free', () => {

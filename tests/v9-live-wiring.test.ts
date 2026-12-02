@@ -3,16 +3,15 @@
  * `Execution` + REAL SQLite `Store` + `createMockResponsesServer` + `RequestBroker` + REAL
  * confirmation kernel against live loopback `paygrid` and `fortress-clean`:
  *
- *   0. Gate: Option 7 is ON by default (env unset), `KOVO_V9_ENGINE=0` is the explicit rollback
- *      / opt-out switch (hook returns `null` and touches nothing), any other value stays ON.
- *   1. `KOVO_V9_ENGINE=1` OR unset (default-ON) + `deterministicOnly: true` (`--no-llm`): skips
- *      Option 7 cleanly.
- *   2. `KOVO_V9_ENGINE=1` on live `paygrid`: NEVER emits `v9.option7.deferred`, executes
+ *   0. Hook: Option 7 is the only live engine (Kill-v8 Stage 2 deleted the `KOVO_V9_ENGINE=0`
+ *      rollback); a seam without v9 callbacks records `v9.option7.deferred` and returns `null`.
+ *   1. `deterministicOnly: true` (`--no-llm`): skips Option 7 cleanly.
+ *   2. Live `paygrid`: NEVER emits `v9.option7.deferred`, executes
  *      Option 7 through real `v9TurnDriver` + `v9Transport` + `v9Verifier` (plus white-box
  *      `v9RepoDir`), confirms >=1 finding through Kovo's real confirmation kernel, persists it
  *      in SQLite `Store` (`queryFindings` + `runDetail` + `listReplaySpecs`), emits
  *      `v9.option7.completed`, and transitions the run cleanly to terminal status `'complete'`.
- *   3. `KOVO_V9_ENGINE=1` on live `fortress-clean`: runs end-to-end, emits `v9.option7.completed`,
+ *   3. Live `fortress-clean`: runs end-to-end, emits `v9.option7.completed`,
  *      transitions cleanly to `'complete'`, and persists EXACTLY `0` confirmed findings.
  */
 import assert from 'node:assert/strict'
@@ -33,7 +32,7 @@ import { Execution } from '../src/server/execution.ts'
 import { projectReposDir } from '../src/server/remediation/github-connector.ts'
 import { privateModelProfiles, resolveProfilePoolForRole, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { Store } from '../src/server/store.ts'
-import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, shouldUseV9Option7Engine, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanStats } from '../src/server/v9/index.ts'
+import { maybeRunV9Option7Engine, planWhiteBoxHypotheses, resolveV9RepoDir, runOption7V9Engine, computeV9DeadlineMs, buildV9LiveSeam, loadCodeAuditHypothesesFromStorage, type WhiteBoxPlanStats } from '../src/server/v9/index.ts'
 import { compileCausalReplayDraft } from '../src/server/v9/causal-autocompiler.ts'
 import { createV9TurnDriver, computeV9MaxGlobalTurns, resolveV9TurnTimeouts, toV9PiMessages } from '../src/server/v9/live-turn-driver.ts'
 import { buildVerifyHint, extractMintedCandidates, matchHostExchangeIds, selectAutoVerifyCandidates } from '../src/server/v9/option7-helpers.ts'
@@ -93,18 +92,7 @@ function lastToolResultJson(ctx: MockRequestContext): Record<string, unknown> | 
   try { return JSON.parse(ctx.lastToolOutput) as Record<string, unknown> } catch { return null }
 }
 
-test('0: Option 7 gate is ON by default; KOVO_V9_ENGINE=0 is the explicit rollback / opt-out switch', () => {
-  const cases: Array<[string | undefined, boolean]> = [[undefined, true], ['1', true], ['', true], ['true', true], ['0', false]]
-  for (const [value, expected] of cases) {
-    const restoreEnv = applyEnv({ KOVO_V9_ENGINE: value })
-    try {
-      assert.equal(shouldUseV9Option7Engine(), expected, `KOVO_V9_ENGINE=${String(value)} -> expected ${String(expected)}`)
-    } finally {
-      restoreEnv()
-    }
-  }
-
-  // Opt-out: the cutover hook returns null without touching storage (v8 path byte-for-byte).
+test('0: Option 7 hook has no rollback gate; a seam without v9 callbacks records a structured deferral and returns null', () => {
   const touched: string[] = []
   const stubStorage = {
     listEndpoints: () => { touched.push('listEndpoints'); return [] },
@@ -112,29 +100,20 @@ test('0: Option 7 gate is ON by default; KOVO_V9_ENGINE=0 is the explicit rollba
     event: (_runId: string, kind: string) => { touched.push(kind) },
   }
   const runRef = { id: 'run_v9_gate_unit' } as never
-  const restoreOff = applyEnv({ KOVO_V9_ENGINE: '0' })
+  // The deleted `KOVO_V9_ENGINE=0` rollback is inert: the hook still arms (no silent opt-out).
+  const restoreEnv = applyEnv({ KOVO_V9_ENGINE: '0' })
   try {
     assert.equal(maybeRunV9Option7Engine({ storage: stubStorage } as never, runRef), null)
-    assert.equal(touched.length, 0, `KOVO_V9_ENGINE=0 must not touch storage or emit v9 events, got: ${touched.join(', ')}`)
+    assert.ok(touched.includes('v9.option7.deferred'), `expected v9.option7.deferred without callbacks, got: ${touched.join(', ')}`)
   } finally {
-    restoreOff()
-  }
-
-  // Default (unset) with no v9 callbacks configured: armed, records a structured deferral, falls back to v8.
-  const restoreDefault = applyEnv({ KOVO_V9_ENGINE: undefined })
-  try {
-    assert.equal(maybeRunV9Option7Engine({ storage: stubStorage } as never, runRef), null)
-    assert.ok(touched.includes('v9.option7.deferred'), `expected v9.option7.deferred when armed by default without callbacks, got: ${touched.join(', ')}`)
-  } finally {
-    restoreDefault()
+    restoreEnv()
   }
 })
 
-for (const [label, engineEnv] of [['KOVO_V9_ENGINE=1', '1'], ['KOVO_V9_ENGINE unset (default-ON)', undefined]] as const) {
-test(`1: ${label} with deterministicOnly: true (--no-llm) skips Option 7 cleanly`, async () => {
+test('1: deterministicOnly: true (--no-llm) skips Option 7 cleanly', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-det-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: engineEnv,
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const fortress = await startFortressClean()
@@ -176,12 +155,11 @@ test(`1: ${label} with deterministicOnly: true (--no-llm) skips Option 7 cleanly
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
-}
 
-test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, confirms via kernel, persists to Store, and completes cleanly', async () => {
+test('2: live paygrid runs Option 7 through real adapters, confirms via kernel, persists to Store, and completes cleanly', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-paygrid-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
@@ -416,10 +394,10 @@ test('2: KOVO_V9_ENGINE=1 on live paygrid runs Option 7 through real adapters, c
   }
 })
 
-test('3: KOVO_V9_ENGINE=1 on live fortress-clean runs end-to-end and persists EXACTLY 0 confirmed findings', async () => {
+test('3: live fortress-clean runs end-to-end and persists EXACTLY 0 confirmed findings', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-fortress-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   let fortress: Awaited<ReturnType<typeof startFortressClean>> | null = null
@@ -554,7 +532,7 @@ async function startMidStreamStallingResponsesServer(): Promise<{ baseUrl: strin
 test('4: v9TurnDriver fails over cleanly on mid-stream SSE stall (bounded timeout + circuit trip + sticky backup + callId normalization)', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-stall-failover-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const stalling = await startMidStreamStallingResponsesServer()
@@ -656,7 +634,7 @@ test('4: v9TurnDriver fails over cleanly on mid-stream SSE stall (bounded timeou
 test('5: v9.option7.failed records concise diagnostic message and structured detail when all profiles fail', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-all-fail-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const stalling = await startMidStreamStallingResponsesServer()
@@ -712,7 +690,7 @@ test('5: v9.option7.failed records concise diagnostic message and structured det
 test('6: messy-LLM malformed path + BrokerDenied on Turn 1 returns structured tool error, self-corrects on Turn 2, confirms via kernel, and records endpoints + direct white-box repoDir', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-messy-llm-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
@@ -987,7 +965,7 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
 
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-shutdown-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -1050,7 +1028,7 @@ test('9: computeV9DeadlineMs reserves 15s shutdown margin when maxDurationMs >= 
 test('10: V9-B4 buildV9LiveSeam wires maxTurnsPerBranch (>=24), allows low-priv/anon personas on all approved routes, blocks control shortcuts/out-of-scope origins, and emits toolCounts', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b4-live-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -1183,7 +1161,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
   // 2. bootstrapV9Personas retains non-admin multi-tenant & revoked test accounts while excluding elevated admin/owner controls
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b6-persona-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -1280,7 +1258,7 @@ test('11: V9-B6 scales global turn budget by duration (>240 for 10m/30m), retain
 test('12: V9-B7 loadCodeAuditHypothesesFromStorage bridges Store suspects into Wave 1 + system prompt and skips cleanly when codeAudit fails', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b7-bridge-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -1355,7 +1333,7 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b8-telemetry-'))
   const repoDir = join(dataDir, 'wb-repo')
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -1478,7 +1456,7 @@ test('13: V9-B8 records v9.option7.verify_result in SQLite on verify_chain (with
 test('14: V9-B9/D1 v9.option7.verify_result logs primary scriptReason cleanly with zero legacy floor fallback and compiles 400-mint + hmac_sign script for runAgentScriptProof', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-verify-diag-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -1620,7 +1598,7 @@ test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses 
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b9-wb-text-'))
   const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -1704,7 +1682,7 @@ test('15: V9-B9/C1 createV9TurnDriver sends only the submit_whitebox_hypotheses 
 test('16: V9-B10 live PayGrid PG-C2 (PATCH template -> POST render 202 -> GET job -> GET trace -> hmac_sign -> POST settlement webhook -> verify_chain) confirms via real confirmation kernel with zero script_failed', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b10-pgc2-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
@@ -1851,7 +1829,7 @@ test('16: V9-B10 live PayGrid PG-C2 (PATCH template -> POST render 202 -> GET jo
 test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicateKeyEntries POST order -> PATCH rebind -> race_burst settle-race -> verify_chain) executes with baseline+final readbacks and zero script_failed', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b10-pgc4-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
@@ -1988,7 +1966,7 @@ test('17: V9-B10 live PayGrid PG-C4 state_conservation (GET balance -> duplicate
 test('18: V9-B11 live PayGrid 403 -> 200 capability-chained mutation confirms verified === true + Finding + CompositeProofReceipt via end-of-branch auto-verify safety net', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b11-autoverify-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
@@ -2147,7 +2125,7 @@ test('18: V9-B11 live PayGrid 403 -> 200 capability-chained mutation confirms ve
 test('19: V9-B12 live PayGrid consumed-entity replay (directory -> invites/resolve -> rebind -> approve) approves payout #1 live (replaying #1 returns 409) and verify_chain confirms verified === true + Finding + CompositeProofReceipt on fresh sibling', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b12-consumed-entity-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   let paygrid: Awaited<ReturnType<typeof startPaygrid>> | null = null
@@ -2326,7 +2304,7 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-b13-wb-isolation-'))
   const repoDir = join(dataDir, 'repo')
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   // Primary stalls on EVERY white-box planner chunk (requests carrying the submit_whitebox_hypotheses schema)
@@ -2763,7 +2741,7 @@ test('22: V9-C3 capability extraction & discoveredCapabilities surface tokens, s
 test('23: V9-D1 createV9KernelVerifier fails closed with 0 findings when runAgentScriptProof rejects a decoy 1-hop GET (zero legacy floor-recipe fallback)', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-d1-no-floor-fp-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const storage = new Store(dataDir)
@@ -3138,7 +3116,7 @@ test('25: V9-D1 role_mutation_requires_protected_effect recovery hint and person
 test('26: V9-D2 live loopback confirmation — non-adjacent 4-hop value_binding (step_1 -> step_4) and same-actor state_transition_binding confirm verified === true via real kernel while benign/hardened controls yield 0 FPs', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'kovo-v9-d2-loopback-'))
   const restoreEnv = applyEnv({
-    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1', KOVO_V9_ENGINE: '1',
+    KOVO_DATA_DIR: dataDir, KOVO_ALLOW_LOCAL_LAB: '1', KOVO_ALLOW_LOCAL_MODEL: '1',
     KOVO_OFFLINE: undefined, KOVO_NETWORK_FIXTURE: undefined,
   })
   const vaultSecret = 'vk_live_d2_secret_abcdef0123456789'

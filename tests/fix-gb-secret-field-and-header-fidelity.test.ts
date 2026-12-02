@@ -4,13 +4,7 @@ import assert from 'node:assert/strict'
 import { collectExchangeSecretMatches } from '../src/server/boundary/transport/broker.ts'
 import { sha256Prefix } from '../src/server/redact.ts'
 import {
-  classifySecretMatchCapabilityKind,
-  promoteExchangeSecretCapabilities,
-} from '../src/server/orchestration/exec-exchange.ts'
-import { CapabilityLedger } from '../src/server/capability-ledger.ts'
-import {
   buildWorldGraphSnapshot,
-  collectWorldGraphFromStore,
   serializeWorldGraph,
 } from '../src/server/discovery/graph/world-graph.ts'
 import { plannerMessages } from '../src/server/llm-planner.ts'
@@ -18,7 +12,6 @@ import {
   KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
   workerInvestigationPrompt,
 } from '../src/server/runtime/agent/agent-prompts.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 import type { GreyBoxBehavioralDossier } from '../src/server/discovery/providers/greybox-behavioral-dossier.ts'
 
 const ORIGIN_A = 'https://app-a.example.invalid'
@@ -111,145 +104,8 @@ test('Fix 1a: collectExchangeSecretMatches preserves exact sanitized JSON/text/h
   assert.equal(badJson.includes(badKeySecret), false)
 })
 
-test('Fix 1b: broker -> promoteExchangeSecretCapabilities classifies webhookSigningSalt on /v1/jobs/:id/trace as signing_material and preserves field/header metadata', () => {
-  assert.equal(classifySecretMatchCapabilityKind({ kind: 'key_value', fieldPath: 'body.webhookSigningSalt' }, '/v1/jobs/:id/trace'), 'signing_material')
-  assert.equal(classifySecretMatchCapabilityKind({ kind: 'key_value', fieldPath: 'body.macKey' }, '/v1/jobs/:id/trace'), 'signing_material')
-  assert.equal(classifySecretMatchCapabilityKind({ kind: 'key_value', fieldPath: 'body.private_key' }, '/v1/jobs/:id/trace'), 'signing_material')
-  assert.equal(classifySecretMatchCapabilityKind({ kind: 'key_value', fieldPath: 'header.x-signing-key' }, '/v1/status'), 'signing_material')
-  assert.equal(classifySecretMatchCapabilityKind({ kind: 'key_value', fieldPath: 'header.x-delegation-key' }, '/public/profile/sample.css'), 'scoped_token')
-
-  const rawSalt = 'synthetic_trace_salt_aa11bb22cc33'
-  const rawDel = 'synthetic_css_del_dd44ee55ff66'
-  const traceMatches = collectExchangeSecretMatches(
-    JSON.stringify({ traceId: 'tr-1', webhookSigningSalt: rawSalt }),
-    { 'set-cookie': 'sid=synthetic_session_cookie_val_9999' },
-  )
-  const cssMatches = collectExchangeSecretMatches(
-    'body { color: #333; }',
-    { 'x-delegation-key': rawDel, 'cache-control': 'public, max-age=300' },
-  )
-
-  const ledger = new CapabilityLedger(':memory:', { runId: 'run-fidelity-1' })
-  try {
-    const r1 = promoteExchangeSecretCapabilities(ledger, {
-      runId: 'run-fidelity-1',
-      origin: ORIGIN_A,
-      method: 'GET',
-      pathAndQuery: '/v1/jobs/job-77/trace',
-      status: 200,
-      personaHandle: 'member_a',
-      secretMatches: traceMatches,
-    })
-    assert.equal(r1.rejected, 0)
-    assert.equal(r1.promoted.length, 1)
-
-    const r2 = promoteExchangeSecretCapabilities(ledger, {
-      runId: 'run-fidelity-1',
-      origin: ORIGIN_A,
-      method: 'GET',
-      pathAndQuery: '/public/profile/sample.css',
-      status: 200,
-      personaHandle: 'anonymous',
-      secretMatches: cssMatches,
-    })
-    assert.equal(r2.rejected, 0)
-    assert.equal(r2.promoted.length, 1)
-
-    // header.set-cookie must also be skipped cleanly.
-    const r3 = promoteExchangeSecretCapabilities(ledger, {
-      runId: 'run-fidelity-1',
-      origin: ORIGIN_A,
-      method: 'POST',
-      pathAndQuery: '/v1/auth/login',
-      status: 200,
-      personaHandle: 'member_a',
-      secretMatches: [{ kind: 'key_value', sha256Prefix: '1234567890ab', fieldPath: 'header.set-cookie', count: 1 }],
-    })
-    assert.equal(r3.promoted.length, 0)
-
-    const caps = ledger.listCapabilities()
-    assert.equal(caps.length, 2)
-
-    const signing = caps.find(c => c.kind === 'signing_material')
-    assert.ok(signing, 'webhookSigningSalt on /v1/jobs/:id/trace must promote as signing_material')
-    assert.equal(signing.metadata.field, 'body.webhookSigningSalt')
-    assert.equal(signing.metadata.fieldName, 'webhookSigningSalt')
-    assert.equal(signing.metadata.endpoint, '/v1/jobs/:id/trace')
-    assert.equal(signing.metadata.method, 'GET')
-    assert.match(signing.artifactSummary, /field=webhookSigningSalt/)
-    assert.match(signing.artifactSummary, /GET \/v1\/jobs\/:id\/trace/)
-
-    const delegation = caps.find(c => c.kind === 'scoped_token')
-    assert.ok(delegation, 'x-delegation-key must promote as scoped_token')
-    assert.equal(delegation.metadata.field, 'header.x-delegation-key')
-    assert.equal(delegation.metadata.headerName, 'x-delegation-key')
-    assert.match(delegation.artifactSummary, /header=x-delegation-key/)
-
-    // Never store raw secret values in capability nodes.
-    const dump = JSON.stringify(caps)
-    assert.equal(dump.includes(rawSalt), false)
-    assert.equal(dump.includes(rawDel), false)
-  } finally {
-    ledger.close()
-  }
-})
-
-test('Fix 2: world-graph projects exact producer field/header/route and observedHeaders; llm-planner enforces verbatim fidelity & HMAC chain priority', async t => {
-  const { storage } = makeStore(t, 'kovo-gb-fidelity-')
-  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_A], tier: 2 })
-  const ledger = storage.capabilityLedger(run.id)
-
-    promoteExchangeSecretCapabilities(ledger, {
-      runId: run.id,
-      origin: ORIGIN_A,
-      method: 'GET',
-      pathAndQuery: '/v1/jobs/job-9/trace',
-      status: 200,
-      personaHandle: 'member_a',
-      secretMatches: [{ kind: 'key_value', sha256Prefix: 'abcdef012345', fieldPath: 'body.webhookSigningSalt', count: 1 }],
-    })
-    promoteExchangeSecretCapabilities(ledger, {
-      runId: run.id,
-      origin: ORIGIN_A,
-      method: 'GET',
-      pathAndQuery: '/public/profile/sample.css',
-      status: 200,
-      personaHandle: 'anonymous',
-      secretMatches: [{ kind: 'key_value', sha256Prefix: 'fedcba543210', fieldPath: 'header.x-delegation-key', count: 1 }],
-    })
-    ledger.addCapability({
-      capId: 'cap:hop_1:opaque_ref_1',
-      kind: 'opaque_object_ref',
-      promotionStatus: 'capability_only',
-      terminalImpactOracleVerified: false,
-      provenance: 'runtime_discovery',
-      tenantScope: 'tenant_a',
-      actorPersona: 'member_a',
-      serviceOrigin: ORIGIN_A,
-      surface: 'http',
-      artifactDigest: '1'.repeat(64),
-      artifactSummary: 'Observed opaque id',
-      metadata: { endpoint: '/v1/items/:id', field: 'body.itemId', method: 'GET' },
-    })
-
-    const storeSnap = collectWorldGraphFromStore(storage, run, { approvedOrigins: [ORIGIN_A] })
-    const signingCap = storeSnap.capabilities?.find(c => c.kind === 'signing_material')
-    const tokenCap = storeSnap.capabilities?.find(c => c.kind === 'scoped_token')
-    const opaqueCap = storeSnap.capabilities?.find(c => c.kind === 'opaque_object_ref')
-
-    assert.ok(signingCap)
-    assert.equal(signingCap.field, 'webhookSigningSalt')
-    assert.equal(signingCap.producerRoute, 'GET /v1/jobs/:id/trace')
-    assert.equal(signingCap.endpoint, '/v1/jobs/:id/trace')
-
-    assert.ok(tokenCap)
-    assert.equal(tokenCap.header, 'x-delegation-key')
-    assert.equal(tokenCap.producerRoute, 'GET /public/profile/sample.css')
-
-    // Opaque object refs remain compact without extra field/producerRoute metadata.
-    assert.ok(opaqueCap)
-    assert.equal(opaqueCap.field, undefined)
-    assert.equal(opaqueCap.producerRoute, undefined)
+test('Fix 2: world-graph projects observedHeaders; llm-planner enforces verbatim fidelity & HMAC chain priority', () => {
+  const runId = 'run-fidelity-1'
 
     // Behavioral dossier custom headers are surfaced verbatim in observedHeaders and survive dossier pruning.
     const dossier: GreyBoxBehavioralDossier = {
@@ -283,11 +139,16 @@ test('Fix 2: world-graph projects exact producer field/header/route and observed
     }
 
     const snapWithDossier = buildWorldGraphSnapshot({
-      runId: run.id,
+      runId: runId,
       approvedOrigins: [ORIGIN_A],
       endpoints: [],
       exchanges: [],
-      capabilities: storeSnap.capabilities,
+      // Host-promoted secret capabilities (signing_material field + scoped_token header) as the planner sees them.
+      capabilities: [
+        { capId: 'cap:secret:signing', kind: 'signing_material', surface: 'http', serviceOrigin: ORIGIN_A, tenantScope: 'unknown', endpoint: '/v1/jobs/:id/trace', producerRoute: 'GET /v1/jobs/:id/trace', field: 'webhookSigningSalt' },
+        { capId: 'cap:secret:token', kind: 'scoped_token', surface: 'http', serviceOrigin: ORIGIN_A, tenantScope: 'unknown', endpoint: '/public/profile/sample.css', producerRoute: 'GET /public/profile/sample.css', header: 'x-delegation-key' },
+        { capId: 'cap:hop_1:opaque_ref_1', kind: 'opaque_object_ref', surface: 'http', serviceOrigin: ORIGIN_A, tenantScope: 'tenant_a', endpoint: '/v1/items/:id' },
+      ],
       behavioralDossier: dossier,
     })
     assert.deepEqual(snapWithDossier.observedHeaders, [
@@ -305,7 +166,7 @@ test('Fix 2: world-graph projects exact producer field/header/route and observed
     // Planner prompt includes verbatim artifact-name fidelity and HMAC signing-material chain instructions.
     const msg = plannerMessages(
       {
-        runId: run.id,
+        runId: runId,
         goal: 'Verify multi-hop authorization and webhook signing boundaries',
         roundNo: 1,
         remainingStepCap: 4,

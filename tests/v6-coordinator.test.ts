@@ -4,9 +4,7 @@ import { test } from 'node:test'
 import {
   EMPTY_PLANNER_ROUND_LIMIT,
   decideNext,
-  dispatchInvestigations,
   extractChainHops,
-  isPendingOobFinding,
 } from '../src/server/graph-coordinator.ts'
 import type {
   CoordinatorEndpoint,
@@ -63,22 +61,6 @@ function finding(index: number, overrides: Partial<CoordinatorFinding> = {}): Co
     ...overrides,
   }
 }
-
-// ---------------------------------------------------------------------------
-// 1. Pending OOB classification
-// ---------------------------------------------------------------------------
-
-test('isPendingOobFinding only flags pending/inconclusive findings parked on an OOB subscription', () => {
-  const findings: CoordinatorFinding[] = [
-    finding(1, { title: 'Confirmed IDOR' }),
-    finding(3, { title: 'Pending SSRF callback', status: 'pending', pendingOob: true }),
-    finding(4, { title: 'Pending XSS callback', status: 'pending', runtimeProofGap: 'awaiting pending_oob subscription' }),
-    finding(5, { title: 'Dismissed', status: 'dismissed', pendingOob: true }),
-    finding(6, { title: 'Inconclusive callback', status: 'inconclusive', verification: 'awaiting callback' }),
-    finding(7, { title: 'Plain pending', status: 'pending' }),
-  ]
-  assert.deepEqual(findings.filter(isPendingOobFinding).map(item => item.id), ['finding-3', 'finding-4', 'finding-6'])
-})
 
 // ---------------------------------------------------------------------------
 // 2. Typed chain hops
@@ -150,70 +132,6 @@ test('extractChainHops derives typed hop artifacts from facts, findings and endp
 
   // Tainted facts are ignored entirely.
   assert.equal(extractChainHops({ facts: [fact(9, { kind: 'secret', tainted: true, data: { subkind: 'leaked_token' } })] }).length, 0)
-})
-
-// ---------------------------------------------------------------------------
-// 6. Dispatch validation
-// ---------------------------------------------------------------------------
-
-test('dispatch validation rejects unknown capabilities and overspend, and normalises the plan', () => {
-  const valid = {
-    hypothesis: 'Replay leaked token against /admin/users',
-    origins: ['https://app.local'],
-    capabilities: ['http', 'browser'],
-    parentEvidenceIds: ['fact-secret', 'admin-users'],
-    budgetUsd: 0.4,
-    probeClass: 'authz_replay',
-    priority: 140,
-  }
-
-  const plan = dispatchInvestigations([valid], {
-    budgetUsd: 1,
-    approvedOrigins: ['https://app.local'],
-  })
-  assert.equal(plan.dispatched, false)
-  assert.equal(plan.plan.length, 1)
-  assert.equal(plan.plan[0].id, 'dispatch-1')
-  assert.deepEqual(plan.plan[0].origins, ['https://app.local'])
-  assert.deepEqual(plan.plan[0].capabilities, ['http', 'browser'])
-  assert.equal(plan.plan[0].priority, 100)
-  assert.equal(plan.totalBudgetUsd, 0.4)
-  assert.deepEqual(plan.parentEvidenceIds, ['fact-secret', 'admin-users'])
-
-  const unknown = dispatchInvestigations([
-    { ...valid, capabilities: ['http', 'quantum'] },
-  ])
-  assert.equal(unknown.plan.length, 0)
-  assert.equal(unknown.rejected[0].code, 'unknown_capability')
-
-  const overspend = dispatchInvestigations([
-    valid,
-    { ...valid, hypothesis: 'Second step', budgetUsd: 0.9 },
-  ], { budgetUsd: 1 })
-  assert.equal(overspend.plan.length, 1)
-  assert.equal(overspend.rejected[0].code, 'overspend')
-  assert.equal(overspend.totalBudgetUsd, 0.4)
-
-  assert.equal(dispatchInvestigations([{ ...valid, parentEvidenceIds: [] }]).rejected[0].code, 'missing_parent_evidence')
-  assert.equal(dispatchInvestigations([{ ...valid, origins: ['https://evil.example'] }], {
-    approvedOrigins: ['https://app.local'],
-  }).rejected[0].code, 'origin_not_approved')
-  assert.equal(dispatchInvestigations([{ ...valid, origins: ['not-a-url'] }]).rejected[0].code, 'invalid_origin')
-  assert.equal(dispatchInvestigations([{ ...valid, budgetUsd: -1 }]).rejected[0].code, 'invalid_budget')
-  assert.equal(dispatchInvestigations([{ ...valid, hypothesis: '  ' }]).rejected[0].code, 'empty_hypothesis')
-  assert.equal(dispatchInvestigations([{ ...valid, origins: [] }]).rejected[0].code, 'missing_origin')
-
-  const duplicate = dispatchInvestigations([valid, { ...valid, parentEvidenceIds: ['other'] }])
-  assert.equal(duplicate.plan.length, 1)
-  assert.equal(duplicate.rejected[0].code, 'duplicate_step')
-
-  const capped = dispatchInvestigations([
-    valid,
-    { ...valid, hypothesis: 'Second step' },
-    { ...valid, hypothesis: 'Third step' },
-  ], { maxSteps: 2 })
-  assert.equal(capped.plan.length, 2)
-  assert.equal(capped.rejected[0].code, 'step_limit')
 })
 
 // ---------------------------------------------------------------------------

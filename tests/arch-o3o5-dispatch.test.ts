@@ -3,45 +3,16 @@
  *  1. Unified pure `resolveAssignmentBudget(stepDescriptor, runPolicy)` (no silent clamp on multiStep).
  *  2. Unified typed `FrontierDispatcher` / `dispatchFrontierWave` (typed metadata, EVI wave priority,
  *     white-box priority without starving runtime/grey-box chains).
- *  3. LLM planner-storm gating (`shouldInvokeLlmPlanner` + live `ExecReconPlanner.runChainPlanner`
- *     saturation deferral & milestone wakeup).
  *  4. `code_audit_suspect` conversion into Wave-1 steps & typed `ChainHop` ingestion (World Graph planner input).
  *  5. `RunOrchestrationStateStore` single-call atomic cleanup on `disposeRun` (unit + live `Execution`).
  */
 import assert from 'node:assert/strict'
-import { createServer, type Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { test } from 'node:test'
 
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
-import {
-  CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
-  CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
-  CODE_AUDIT_WAVE1_MAX_STEPS,
-  DET_LEAD_CONCURRENT_CAP,
-  FrontierDispatcher,
-  FrontierWaveController,
-  MULTI_HOP_CHAIN_DEFAULT_WALL_CLOCK_MS,
-  MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS,
-  MULTI_STEP_ASSIGNMENT_MAX_TURNS,
-  MULTI_STEP_ASSIGNMENT_MIN_TURNS,
-  RunOrchestrationStateStore,
-  SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
-  SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
-  classifyAssignmentBudgetClass,
-  classifyDispatchLane,
-  convertCodeAuditSuspectsToChainSteps,
-  dispatchFrontierWave,
-  resolveAssignmentBudget,
-  resolveWorkerSettlementMs,
-  shouldInvokeLlmPlanner,
-  type DispatchLaneStep,
-} from '../src/server/orchestration/assignments/exec-dispatch.ts'
+import { CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS, CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS, DET_LEAD_CONCURRENT_CAP, FrontierDispatcher, FrontierWaveController, MULTI_HOP_CHAIN_DEFAULT_WALL_CLOCK_MS, MULTI_HOP_CHAIN_MAX_WALL_CLOCK_MS, MULTI_STEP_ASSIGNMENT_MAX_TURNS, MULTI_STEP_ASSIGNMENT_MIN_TURNS, RunOrchestrationStateStore, SINGLE_STEP_ASSIGNMENT_MAX_TURNS, SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS, classifyAssignmentBudgetClass, classifyDispatchLane, dispatchFrontierWave, resolveAssignmentBudget, resolveWorkerSettlementMs, type DispatchLaneStep } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { Execution } from '../src/server/execution.ts'
-import type { ExecReconPlanner } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import type { FrontierBranch } from '../src/server/frontier-scheduler.ts'
-import { extractChainHops } from '../src/server/graph-coordinator.ts'
-import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
@@ -76,39 +47,6 @@ function makeBroker(): RequestBroker {
     resolve: async () => [{ address: '93.184.216.34', family: 4 }],
     transport: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' }),
   })
-}
-
-async function startCountingMockLlmServer(
-  t: { after: (fn: () => void | Promise<void>) => void },
-): Promise<{ endpoint: string; getCallCount: () => number }> {
-  let calls = 0
-  const server: Server = createServer((_req, res) => {
-    calls += 1
-    res.statusCode = 200
-    res.setHeader('Content-Type', 'text/event-stream')
-    const text = JSON.stringify({ newSteps: [], cancelStepIds: [], done: false })
-    const emit = (event: string, data: Record<string, unknown>) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
-    }
-    emit('response.created', { type: 'response.created', response: { id: `resp_${calls}`, status: 'in_progress', output: [] } })
-    emit('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { id: `item_${calls}`, type: 'message', status: 'in_progress', role: 'assistant', content: [] } })
-    emit('response.output_text.done', { type: 'response.output_text.done', output_index: 0, item_id: `item_${calls}`, content_index: 0, text })
-    emit('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: { id: `item_${calls}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text }] } })
-    emit('response.completed', {
-      type: 'response.completed',
-      response: {
-        id: `resp_${calls}`,
-        status: 'completed',
-        output: [{ id: `item_${calls}`, type: 'message', status: 'completed', role: 'assistant', content: [{ type: 'output_text', text }] }],
-        usage: { input_tokens: 40, output_tokens: 20, total_tokens: 60 },
-      },
-    })
-    res.end()
-  })
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-  const port = (server.address() as AddressInfo).port
-  t.after(() => new Promise<void>(resolve => server.close(() => resolve())))
-  return { endpoint: `http://127.0.0.1:${port}/v1`, getCallCount: () => calls }
 }
 
 // ============================================================================
@@ -341,201 +279,6 @@ test('FrontierDispatcher honors typed routing metadata, ranks by live EVI, and p
     ['wb-1', 'wb-2', 'rt-chain-1'],
     'white-box steps lead while runtime chain avoids starvation and generic black-box waits',
   )
-})
-
-// ============================================================================
-// 3. LLM Planner Storm Gating (pure gate + live ExecReconPlanner integration)
-// ============================================================================
-
-test('shouldInvokeLlmPlanner gates saturated queues and wakes immediately on milestones or low buffer', () => {
-  assert.deepEqual(
-    shouldInvokeLlmPlanner({
-      roundNo: 2,
-      readyStepCount: 14,
-      activeWorkerCount: 4,
-      waveBufferTarget: 12,
-      newConfirmedFindings: 0,
-      newCrossOriginCapabilities: 0,
-      openProofGaps: 0,
-    }),
-    { invokeLlm: false, reason: 'queue_saturated_deferred' },
-  )
-
-  assert.deepEqual(
-    shouldInvokeLlmPlanner({
-      roundNo: 2,
-      readyStepCount: 16,
-      activeWorkerCount: 4,
-      waveBufferTarget: 12,
-      newConfirmedFindings: 1,
-    }),
-    { invokeLlm: true, reason: 'milestone_confirmed_finding' },
-  )
-
-  assert.deepEqual(
-    shouldInvokeLlmPlanner({
-      roundNo: 2,
-      readyStepCount: 16,
-      activeWorkerCount: 4,
-      waveBufferTarget: 12,
-      newCrossOriginCapabilities: 1,
-    }),
-    { invokeLlm: true, reason: 'milestone_cross_origin_capability' },
-  )
-
-  assert.deepEqual(
-    shouldInvokeLlmPlanner({
-      roundNo: 3,
-      readyStepCount: 4,
-      activeWorkerCount: 2,
-      waveBufferTarget: 12,
-    }),
-    { invokeLlm: true, reason: 'queue_below_buffer' },
-  )
-
-  assert.deepEqual(
-    shouldInvokeLlmPlanner({
-      roundNo: 2,
-      readyStepCount: 0,
-      activeWorkerCount: 0,
-      waveBufferTarget: 12,
-    }),
-    { invokeLlm: true, reason: 'queue_draining' },
-  )
-})
-
-test('ExecReconPlanner.runChainPlanner defers redundant LLM calls when ready queue is saturated and wakes once drained', async (t) => {
-  const { storage } = makeStore(t, 'kovo-o3o5-gate-')
-  const llm = await startCountingMockLlmServer(t)
-  const profiles: ResolvedModelProfile[] = [{
-    id: 'o3o5-mock-profile',
-    name: 'Mock O3O5 Planner',
-    endpoint: llm.endpoint,
-    protocol: 'responses',
-    model: 'mock-flash',
-    enabled: true,
-    priority: 100,
-    key: 'sk-test-o3o5',
-    contextWindow: 128_000,
-    maxTokens: 4096,
-    thinkingLevel: 'medium',
-    roleAffinity: 'tactical',
-    inputCostPerMtok: 0,
-    outputCostPerMtok: 0,
-    cachedInputCostPerMtok: 0,
-    healthState: 'closed',
-    cooldownUntil: null,
-    lastError: null,
-  }]
-
-  const { runId } = await setupApprovedRun(storage, { seeds: [ORIGIN_A], tier: 2 })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running', workerConcurrency: 4 })
-  const run = storage.run(runId)
-  const asset = run.candidates.find(c => run.approved.includes(c.id))!
-
-  // Saturate ready queue with 14 steps (>= waveBufferTarget=12)
-  const seededIds: string[] = []
-  for (let i = 0; i < 14; i += 1) {
-    const step = storage.addChainStep(run, {
-      title: `Ready route check ${i + 1}`,
-      hypothesis: `Verify /api/v1/items/${i + 1}`,
-      category: 'broken-access-control',
-      priority: 80,
-      targetAssetIds: [asset.id],
-      skills: ['bola-idor-race'],
-      sourceOrigins: [ORIGIN_A],
-    })
-    seededIds.push(step.id)
-  }
-
-  const exec = new Execution(storage, {
-    broker: makeBroker(),
-    backend: stubBackend(),
-    deterministicSweep: false,
-  })
-  t.after(() => exec.stop())
-
-  const priv = exec as unknown as {
-    reconPlanner: ExecReconPlanner
-    plannerTasks: Map<string, { controller: AbortController; goalRevision: number; scopeRevision: number }>
-  }
-  const task1 = { controller: new AbortController(), goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
-  priv.plannerTasks.set(runId, task1)
-  await priv.reconPlanner.runChainPlanner(storage.run(runId), profiles, task1)
-  priv.plannerTasks.delete(runId)
-
-  assert.equal(llm.getCallCount(), 0, 'saturated queue must gate out the 10-turn LLM planner call')
-  const events = storage.eventsAfter(runId, 0, 50)
-  assert.ok(events.some(e => e.kind === 'planner.llm_gated'), 'must emit planner.llm_gated telemetry event')
-
-  // Drain ready steps below waveBufferTarget (mark 12 of 14 complete) -> LLM planner must now wake up.
-  for (const id of seededIds.slice(0, 12)) {
-    storage.updateChainStep(id, { status: 'complete' })
-  }
-  const task2 = { controller: new AbortController(), goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
-  priv.plannerTasks.set(runId, task2)
-  await priv.reconPlanner.runChainPlanner(storage.run(runId), profiles, task2)
-  priv.plannerTasks.delete(runId)
-
-  assert.ok(llm.getCallCount() >= 1, 'draining queue below waveBufferTarget must wake LLM planner')
-})
-
-// ============================================================================
-// 4. code_audit_suspect conversion + typed ChainHop ingestion
-// ============================================================================
-
-test('code_audit_suspects convert into multi-hop Wave-1 steps and ingest as typed ChainHop artifacts', async (t) => {
-  const { storage } = makeStore(t, 'kovo-o3o5-ledger-')
-  const { run } = await setupApprovedRun(storage, { seeds: [ORIGIN_A, ORIGIN_B], tier: 2 })
-  const assetA = run.candidates.find(c => c.origin === ORIGIN_A)!
-  const auditor = storage.makeWorker(run, 'threat_model', assetA, 'Audit', 'Audit', { sourceOrigins: [ORIGIN_A, ORIGIN_B] })
-
-  const fSsrf = storage.addFact(run, auditor, {
-    kind: 'code_audit_suspect',
-    origin: ORIGIN_A,
-    summary: 'Outbound render endpoint POST /api/v1/render follows redirects to internal signer.',
-    data: {
-      subkind: 'code_audit_suspect',
-      file: 'services/renderer/fetch.ts',
-      line: 40,
-      routeOrAction: 'POST /api/v1/render',
-      sinkKind: 'outbound_fetch',
-    },
-  })
-  const fWebhook = storage.addFact(run, auditor, {
-    kind: 'code_audit_suspect',
-    origin: ORIGIN_B,
-    summary: 'Webhook signer POST /internal/sign generates HMAC signatures with weak validation.',
-    data: {
-      subkind: 'code_audit_suspect',
-      file: 'services/webhooks/sign.ts',
-      line: 82,
-      routeOrAction: 'POST /internal/sign',
-      sinkKind: 'webhook',
-    },
-  })
-
-  // 1. convertCodeAuditSuspectsToChainSteps emits one targeted step per suspect with sibling leads.
-  const wbSteps = convertCodeAuditSuspectsToChainSteps(storage, run, [fSsrf, fWebhook], undefined, {
-    maxSteps: CODE_AUDIT_WAVE1_MAX_STEPS,
-    promoteMultiHop: true,
-  })
-  assert.equal(wbSteps.length, 2)
-  assert.ok(wbSteps.every(step => step.skills.includes('multihop-chains')), 'multi-hop promotion tags every Wave-1 suspect step')
-  const ssrfStep = wbSteps.find(step => step.dependsOnFactIds[0] === fSsrf.id)
-  assert.ok(ssrfStep)
-  assert.ok(ssrfStep.dependsOnFactIds.includes(fWebhook.id), 'cross-service sibling lead is attached as a parent fact')
-
-  // 2. extractChainHops ingests code_audit_suspect facts as opaque typed hops for the World Graph planner.
-  const hops = extractChainHops({ facts: [fSsrf, fWebhook], findings: [], endpoints: [] })
-  const ssrfHop = hops.find(h => h.artifactKind === 'ssrf_redirect_target')
-  assert.ok(ssrfHop)
-  assert.equal(ssrfHop.endpoint, '/api/v1/render')
-  assert.equal(ssrfHop.method, 'POST')
-  const signerHop = hops.find(h => h.artifactKind === 'token_ref')
-  assert.ok(signerHop)
-  assert.equal(signerHop.origin, ORIGIN_B)
-  assert.ok(/^(?:secret|jwt|finding):/.test(signerHop.artifactRef), 'signing hops stay opaque handles')
 })
 
 // ============================================================================

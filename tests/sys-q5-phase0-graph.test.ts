@@ -26,13 +26,7 @@ import {
   mapServicesToOrigins,
   resolveRouteSinkPaths,
 } from '../src/server/discovery/graph/program-graph.ts'
-import {
-  runThreeStageSemanticAudit,
-  type SemanticAuditContext,
-} from '../src/server/discovery/audit/semantic-audit.ts'
-import { buildStaticWorkspaceSnapshot } from '../src/server/static-workspace-snapshot.ts'
 import { maxParamCandidates, maxWorkerPaths, probeSurface } from '../src/server/surface-engine.ts'
-import type { WorkerBackend, WorkerSession } from '../src/server/runtime/sandbox/worker-backend.ts'
 import { makeLabGrant, makeStore, setupApprovedRun, startHttpFixture, withEnv } from './v4-tier-helpers.ts'
 
 function writeTree(root: string, files: Record<string, string>): void {
@@ -477,67 +471,4 @@ describe('Q5.3: ProgramGraph shared-router mounts, unresolved warnings & cross-s
 })
 
 describe('Q5.4: SemanticAudit structured analyzer warning diagnostics', () => {
-  test('surfaces structured warnings instead of silently swallowing analyzer errors across stages', async t => {
-    const reposDir = makeTempDir(t, 'kovo-q5-audit-')
-    writeTree(reposDir, {
-      'acme/app/src/routes.ts': [
-        "import express from 'express'",
-        'const app = express()',
-        'export async function findUser(req: any, res: any) {',
-        '  return res.json(await db.query("SELECT * FROM users WHERE id = " + req.query.id))',
-        '}',
-        "app.get('/api/users', findUser)",
-      ].join('\n'),
-    })
-    const snapshot = buildStaticWorkspaceSnapshot(reposDir)
-    const { storage } = makeStore(t, 'kovo-q5-audit-store-')
-    const origin = 'https://audit.example.test'
-    const setup = await setupApprovedRun(storage, { seeds: [origin] })
-
-    const failingSession = {
-      id: 'failing-session',
-      async callGraph() {
-        throw new Error('callGraph analyzer crashed')
-      },
-      async analyze() {
-        throw new Error('analyze fallback crashed')
-      },
-      async runScript() {
-        throw new Error('git worker script failed')
-      },
-      async close() {},
-    } as unknown as WorkerSession
-
-    const ctx: SemanticAuditContext = {
-      run: storage.run(setup.runId),
-      approvedOrigins: [origin],
-      reposDir,
-      mountedRepos: ['../invalid-repo', 'acme/app'],
-      backend: { async openSession() { return failingSession } } as unknown as WorkerBackend,
-      session: failingSession,
-      staticSnapshot: snapshot,
-      storage,
-      llmCall: async () => 'NOT_VALID_JSON{{{',
-      signal: AbortSignal.timeout(15_000),
-    }
-
-    const result = await runThreeStageSemanticAudit(ctx, {
-      enableStage1Llm: true,
-      enableStage3GitMiner: true,
-      persistToStore: false,
-    })
-
-    const warnings = result.warnings ?? []
-    assert.ok(warnings.some(w => w.stage === 'pipeline' && /invalid repository/i.test(w.message)), 'expected pipeline warning for invalid repo')
-    assert.ok(warnings.some(w => w.stage === 'stage1_spec_llm'), 'expected stage1_spec_llm warning on malformed LLM JSON')
-    assert.ok(warnings.some(w => w.stage === 'stage2_call_graph' && w.analyzer === 'session.callGraph'), 'expected stage2_call_graph warning for callGraph failure')
-    assert.ok(warnings.some(w => w.stage === 'stage2_call_graph' && w.analyzer === 'session.analyze'), 'expected stage2_call_graph warning for analyze failure')
-    assert.ok(warnings.some(w => w.stage === 'stage3_git_miner'), 'expected stage3_git_miner warning for git worker failure')
-
-    // Structured event persisted to store
-    const events = storage.eventsAfter(setup.runId, 0, 1000)
-    assert.ok(events.some(ev => ev.kind === 'semantic_audit.warnings'), 'expected semantic_audit.warnings store event')
-    // ProgramGraph fallback still produced call-graph nodes & backward paths
-    assert.ok((result.callGraphsByRepo['acme/app']?.nodes ?? 0) > 0)
-  })
 })

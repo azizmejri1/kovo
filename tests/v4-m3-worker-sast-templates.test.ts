@@ -7,25 +7,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import {
-  extractProjectSecuritySpecAndRules,
-  inferProjectSecuritySpecDeterministic,
-  MAX_AUDIT_SUSPECTS_CEILING,
-  mineGitSecurityHistory,
-  rankAndBudgetAuditSuspects,
-  runThreeStageSemanticAudit,
-  runValidatedDynamicRulesInWorker,
-  runVariantSweepForFinding,
-  sanitizeGitDiffBase,
-  scoreAndBuildSuspects,
-  toChainStepInputs,
-  validateAndSerializeDynamicRule,
-  validateRawRuleYaml,
-  validateSafeRegex,
-  analyzeSinkBackwardPaths,
-  type CallGraphIndex,
-  type SemanticAuditContext,
-} from '../src/server/discovery/audit/semantic-audit.ts'
+import { extractProjectSecuritySpecAndRules, inferProjectSecuritySpecDeterministic, mineGitSecurityHistory, runValidatedDynamicRulesInWorker, runVariantSweepForFinding, sanitizeGitDiffBase, validateAndSerializeDynamicRule, validateRawRuleYaml, validateSafeRegex, type SemanticAuditContext } from '../src/server/discovery/audit/semantic-audit.ts'
 import { Store } from '../src/server/store.ts'
 import { LinuxWorkerBackend } from '../src/server/runtime/sandbox/worker-backend.ts'
 import {
@@ -431,74 +413,6 @@ test('M3-T9: Stage-1 rule sanitization rejects ReDoS/anchors/fix:/wildcards and 
   assert.ok(stage1.rules.length >= 1, 'Expected deterministic dynamic rule for customDb.unsafeExec')
   const dynFindings = await runValidatedDynamicRulesInWorker(session, 'app', stage1.rules, ctx.signal)
   assert.ok(dynFindings.some(f => f.file.includes('db.ts')), 'Dynamic rule must match customDb.unsafeExec inside --network none worker')
-})
-
-test('M3-T10: Stage-2 path dominance detects partialGuards and rankAndBudgetAuditSuspects lifts 12-cap up to ceiling 80', (t) => {
-  const graph: CallGraphIndex = {
-    repo: 'app',
-    filesScanned: 3,
-    analyzerSource: 'worker_analyzer',
-    nodes: [
-      { id: 'ep1', file: 'a.ts', line: 1, symbol: 'GET /api/unguarded', kind: 'entrypoint', httpMethod: 'GET', routePath: '/api/unguarded', guards: [], sanitizers: [], calls: ['sharedSink'] },
-      { id: 'ep2', file: 'b.ts', line: 1, symbol: 'GET /api/guarded', kind: 'entrypoint', httpMethod: 'GET', routePath: '/api/guarded', guards: ['requireAuth'], sanitizers: [], calls: ['sharedSink'] },
-      { id: 'sink', file: 'db.ts', line: 10, symbol: 'sharedSink', kind: 'sink', sinkKind: 'db_query', guards: [], sanitizers: [], calls: [] },
-    ],
-    edges: [
-      { fromId: 'ep1', toId: 'sink', file: 'a.ts', line: 1 },
-      { fromId: 'ep2', toId: 'sink', file: 'b.ts', line: 1 },
-    ],
-  }
-  const spec = inferProjectSecuritySpecDeterministic('app', {
-    repo: 'app', filesScanned: 3, languages: ['typescript'], frameworks: [], ormLibraries: [], authLibraries: [], snippets: [],
-  }).spec
-  const paths = analyzeSinkBackwardPaths(graph, spec)
-  assert.equal(paths.length, 2)
-  assert.equal(paths.find(p => p.routeOrAction === '/api/unguarded')?.isUnguardedPath, true)
-  // v5: requireAuth satisfies authorization but does not sanitize the db_query sink.
-  const guardedPath = paths.find(p => p.routeOrAction === '/api/guarded')
-  assert.equal(guardedPath?.isAuthUnguarded, false)
-  assert.equal(guardedPath?.isInjectionUnsanitized, true)
-  assert.equal(guardedPath?.isUnguardedPath, true)
-
-  // Verify 12-cap is lifted (25 -> 25, 100 -> 80)
-  const many = Array.from({ length: 100 }, (_, i) => ({
-    id: `s-${i}`,
-    fingerprint: `fp-${i}`,
-    stage: 'stage2_backward_taint' as const,
-    origin: 'https://api.app.invalid',
-    repo: 'app',
-    file: `src/r${i}.ts`,
-    line: 10 + i,
-    routeOrAction: `/api/r/${i}`,
-    authCheck: 'missing',
-    ownershipCheck: 'missing',
-    sinkKind: 'db_query' as const,
-    severity: 'high' as const,
-    priorityScore: 50 + (i % 40),
-    recommendedTier: 2 as const,
-    specialistProfile: 'bola-bfla-specialist' as const,
-    hypothesis: `Suspect ${i}`,
-    data: {
-      subkind: 'code_audit_suspect' as const,
-      repo: 'app',
-      file: `src/r${i}.ts`,
-      line: 10 + i,
-      routeOrAction: `/api/r/${i}`,
-      authCheck: 'missing',
-      ownershipCheck: 'missing',
-      sinkKind: 'db_query' as const,
-      hypothesis: `Suspect ${i}`,
-      recommendedTier: 2 as const,
-    },
-  }))
-
-  assert.equal(rankAndBudgetAuditSuspects(many.slice(0, 25), { budgetCap: 25 }).length, 25)
-  assert.equal(rankAndBudgetAuditSuspects(many, { budgetCap: 100 }).length, MAX_AUDIT_SUSPECTS_CEILING)
-
-  const { run } = makeTestStore(t)
-  const steps = toChainStepInputs(run, rankAndBudgetAuditSuspects(many.slice(0, 25), { budgetCap: 25 }))
-  assert.equal(steps.length, 25)
-  assert.ok(steps.every(s => s.specialistProfile === 'bola-bfla-specialist'))
 })
 
 test('M3-T11: Stage-3 git-history miner & post-confirmation Variant Sweep preserve Zero-LLM invariant', async (t) => {

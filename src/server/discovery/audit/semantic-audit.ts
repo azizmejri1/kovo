@@ -4,7 +4,6 @@ import { z } from 'zod'
 import {
   type CodeLocation,
   type Finding,
-  type OwaspCategory,
   type SpecialistProfile,
 } from '../../../domain.ts'
 import { type CodeAuditSuspectData, type HostTier, classifyHostTier } from '../../runtime/agent/agent-session.ts'
@@ -34,7 +33,6 @@ import type { Assignment, Run, Store } from '../../store.ts'
 import type {
   CallGraphResult,
   SastFinding,
-  SastSeverity,
   WorkerBackend,
   WorkerSession,
 } from '../../runtime/sandbox/worker-backend.ts'
@@ -1857,7 +1855,6 @@ export function resolveSuspectEntrypoint(
   }
 }
 
-
 function mapSinkToSpecialist(sinkKind: AuditSinkKind, cwe?: string): SpecialistProfile {
   if (sinkKind === 'postmessage_iframe') return 'client-browser-dom-specialist'
   if (sinkKind === 'webhook' || sinkKind === 'auth_config' || cwe === 'CWE-287' || cwe === 'CWE-347') {
@@ -2071,34 +2068,6 @@ export function scoreAndBuildSuspects(params: {
   return suspects
 }
 
-const SEV_ORDER: Record<SemanticAuditSuspect['severity'], number> = {
-  critical: 0,
-  high: 1,
-  medium: 2,
-  low: 3,
-}
-
-export function rankAndBudgetAuditSuspects(
-  suspects: readonly SemanticAuditSuspect[],
-  options: { budgetCap?: number; hostTiers?: Record<string, HostTier> } = {},
-): SemanticAuditSuspect[] {
-  const rawCap = options.budgetCap ?? DEFAULT_AUDIT_SUSPECTS_BUDGET
-  const cap = Math.max(1, Math.min(Math.round(rawCap), MAX_AUDIT_SUSPECTS_CEILING))
-  const byFp = new Map<string, SemanticAuditSuspect>()
-  for (const s of suspects) {
-    const existing = byFp.get(s.fingerprint)
-    if (!existing || s.priorityScore > existing.priorityScore) {
-      byFp.set(s.fingerprint, s)
-    }
-  }
-  const unique = [...byFp.values()]
-  unique.sort((a, b) =>
-    (b.priorityScore - a.priorityScore) ||
-    (SEV_ORDER[a.severity] - SEV_ORDER[b.severity]) ||
-    a.file.localeCompare(b.file) ||
-    (a.line - b.line))
-  return unique.slice(0, cap)
-}
 
 // ============================================================================
 // Stage 3: Big Sleep / Aardvark-Style Git-History Miner & Variant Sweep
@@ -2534,76 +2503,6 @@ process.stdout.write(lines.slice(s, e).join('\\n').slice(0, 2000));
   }
 }
 
-// ============================================================================
-// Store Persistence, ChainStep Conversion & Top-Level Pipeline
-// ============================================================================
-
-export function persistSemanticAuditOutputs(
-  storage: Store,
-  run: Pick<Run, 'id' | 'scopeRevision'>,
-  assignment: Assignment,
-  specsByRepo: Record<string, ProjectSecuritySpec>,
-  suspects: readonly SemanticAuditSuspect[],
-): { factIds: string[]; endpointIds: string[] } {
-  const factIds: string[] = []
-  const endpointIds: string[] = []
-
-  for (const s of suspects) {
-    if (s.routeOrAction.startsWith('/')) {
-      const ep = storage.upsertEndpoint({
-        runId: run.id,
-        scopeRevision: run.scopeRevision,
-        origin: s.origin,
-        method: s.httpMethod ?? 'GET',
-        pathTemplate: s.routeOrAction,
-        source: 'repo_ast',
-        framework: specsByRepo[s.repo]?.frameworks[0] ?? null,
-        authRequirement: s.authCheck,
-        ownershipGuard: s.ownershipCheck,
-        sinkKinds: [s.sinkKind],
-        riskScore: s.priorityScore,
-        codeLocation: {
-          repo: s.repo,
-          file: s.file,
-          startLine: s.line,
-          endLine: s.endLine ?? s.line,
-        },
-      })
-      endpointIds.push(ep.id)
-    }
-    const fact = storage.addFact(run as Run, assignment, {
-      kind: 'code_audit_suspect',
-      origin: s.origin,
-      summary: `[${s.stage}] ${s.file}:${s.line} (${s.sinkKind}) — ${s.hypothesis}`,
-      data: s.data as unknown as Record<string, unknown>,
-    })
-    factIds.push(fact.id)
-  }
-
-  return { factIds, endpointIds }
-}
-
-function sinkToCategoryAndSkills(sinkKind: AuditSinkKind): { category: OwaspCategory; skills: string[] } {
-  switch (sinkKind) {
-    case 'server_action':
-    case 'api_route':
-      return { category: 'broken-access-control', skills: ['source-first-audit', 'bola-idor-race'] }
-    case 'webhook':
-    case 'auth_config':
-      return { category: 'auth-identity', skills: ['source-first-audit', 'jwt-oauth-saml'] }
-    case 'outbound_fetch':
-    case 'redirect':
-      return { category: 'ssrf-redirects', skills: ['source-first-audit', 'oob-ssrf-browser-chain'] }
-    case 'postmessage_iframe':
-      return { category: 'cors-client-side', skills: ['cross-host-chaining', 'xss-dom-prototype'] }
-    case 'upload_storage':
-      return { category: 'upload-storage', skills: ['source-first-audit'] }
-    case 'db_query':
-      return { category: 'injection-input', skills: ['source-first-audit', 'sqli-parser-injection'] }
-    default:
-      return { category: 'broken-access-control', skills: ['source-first-audit'] }
-  }
-}
 
 /**
  * Stable identity for a code-audit suspect: the same (repo, file, line, sinkKind)
@@ -2638,201 +2537,3 @@ export function dedupeCodeAuditSuspects<T extends { id: string; data: unknown }>
   return out
 }
 
-export function toChainStepInputs(
-  run: Pick<Run, 'candidates' | 'approved'>,
-  suspects: readonly SemanticAuditSuspect[],
-  hostTiers?: Record<string, HostTier>,
-  persistedFactIds?: readonly string[],
-): Array<Parameters<Store['addChainStep']>[1]> {
-  const out: Array<Parameters<Store['addChainStep']>[1]> = []
-  const seenLocations = new Set<string>()
-  for (let index = 0; index < suspects.length; index += 1) {
-    const s = suspects[index]
-    const asset = run.candidates.find(c => c.origin === s.origin && run.approved.includes(c.id))
-    if (!asset) continue
-    // Stage-2 backward taint suspects must be bound to an HTTP route/entrypoint or corroborated rule before entering chain_steps.
-    if (s.stage === 'stage2_backward_taint' && !s.routeOrAction.startsWith('/') && !s.httpMethod && !s.reconciledEndpoint && !s.ruleId) {
-      continue
-    }
-    const locationKey = codeAuditSuspectLocationKey(s)
-    if (seenLocations.has(locationKey)) continue
-    seenLocations.add(locationKey)
-    const { category, skills } = sinkToCategoryAndSkills(s.sinkKind)
-    const isCrown = (hostTiers?.[s.origin] ?? classifyHostTier(s.origin)) === 'crown_jewel'
-    const priority = Math.min(100, Math.max(20, s.priorityScore + (isCrown ? 5 : 0)))
-    const factId = persistedFactIds?.[index]
-    out.push({
-      title: `Semantic audit · ${s.routeOrAction.slice(0, 80)} (${s.file}:${s.line})`,
-      hypothesis: s.hypothesis,
-      category,
-      priority,
-      targetAssetIds: [asset.id],
-      skills,
-      sourceOrigins: [s.origin],
-      specialistProfile: s.specialistProfile,
-      ...(factId ? { dependsOnFactIds: [factId] } : {}),
-    })
-  }
-  return out
-}
-
-export async function runThreeStageSemanticAudit(
-  ctx: SemanticAuditContext,
-  options: SemanticAuditPipelineOptions = {},
-): Promise<SemanticAuditPipelineResult> {
-  const startedAt = Date.now()
-  const staticSnapshot = options.staticSnapshot ?? ctx.staticSnapshot
-  const effectiveProgramGraph = ctx.programGraph ?? staticSnapshot?.programGraph
-  const ownedSession = !ctx.session
-  let session: WorkerSession | undefined = ctx.session
-  const ensureSession = async (): Promise<WorkerSession> => {
-    if (!session) {
-      session = await ctx.backend.openSession(ctx.assignment?.id ?? randomUUID(), ctx.signal, { reposDir: ctx.reposDir, runId: ctx.run.id })
-    }
-    return session
-  }
-  if (!staticSnapshot) {
-    await ensureSession()
-  }
-
-  const specsByRepo: Record<string, ProjectSecuritySpec> = {}
-  const rejectedDynamicRules: Array<{ ruleId: string; reason: string }> = []
-  const callGraphsByRepo: SemanticAuditPipelineResult['callGraphsByRepo'] = {}
-  const gitMiningByRepo: Record<string, GitHistoryMiningResult> = {}
-  const warnings: SemanticAuditWarning[] = []
-  let dynamicRulesCount = 0
-  let backwardPathsEvaluated = 0
-  const allSuspects: SemanticAuditSuspect[] = []
-
-  try {
-    for (const rawRepo of ctx.mountedRepos) {
-      let cleanRepo: string
-      try {
-        cleanRepo = normalizeRepoIdentifier(rawRepo)
-      } catch (err) {
-        pushAuditWarning(warnings, {
-          stage: 'pipeline',
-          repo: String(rawRepo).slice(0, 80),
-          analyzer: 'normalizeRepoIdentifier',
-          message: `Skipped invalid repository identifier: ${formatAuditError(err, ctx.secrets)}`,
-        })
-        continue
-      }
-
-      // Stage 1: IRIS-style Spec + Dynamic Rule Scan
-      const stage1Session = staticSnapshot ? (session as WorkerSession) : await ensureSession()
-      const stage1 = await extractProjectSecuritySpecAndRules(ctx, cleanRepo, stage1Session, {
-        enableLlm: options.enableStage1Llm
-          ?? (ctx.modelProfiles?.length ? process.env.KOVO_STAGE1_LLM !== '0' : false),
-        ...(staticSnapshot ? { staticSnapshot } : {}),
-      })
-      specsByRepo[cleanRepo] = stage1.spec
-      dynamicRulesCount += stage1.rules.length
-      rejectedDynamicRules.push(...stage1.rejectedRules)
-      for (const w of stage1.warnings ?? []) pushAuditWarning(warnings, w)
-
-      const dynamicFindings = stage1.rules.length > 0
-        ? await runValidatedDynamicRulesInWorker(
-            await ensureSession(),
-            cleanRepo,
-            stage1.rules,
-            ctx.signal,
-            ctx.secrets,
-            warnings,
-          )
-        : []
-
-      // Stage 2: ProgramGraph + worker AST call-graph backward traversal & taint-qualified dominance
-      const graph = await buildRepoCallGraph(
-        staticSnapshot ? session : await ensureSession(),
-        cleanRepo,
-        stage1.spec,
-        ctx.signal,
-        staticSnapshot,
-        effectiveProgramGraph,
-      )
-      for (const w of graph.warnings ?? []) pushAuditWarning(warnings, w)
-      callGraphsByRepo[cleanRepo] = {
-        filesScanned: graph.filesScanned,
-        nodes: graph.nodes.length,
-        edges: graph.edges.length,
-        source: graph.analyzerSource,
-      }
-      const backwardPaths = analyzeSinkBackwardPaths(graph, stage1.spec, {
-        ...(staticSnapshot ? { sourceByPath: staticSnapshot.sourceByPath } : {}),
-      })
-      backwardPathsEvaluated += backwardPaths.length
-
-      allSuspects.push(...scoreAndBuildSuspects({
-        repo: cleanRepo,
-        approvedOrigins: ctx.approvedOrigins,
-        spec: stage1.spec,
-        dynamicFindings,
-        backwardPaths,
-        hostTiers: ctx.hostTiers,
-        callGraph: graph,
-        ...(effectiveProgramGraph ? { programGraph: effectiveProgramGraph } : {}),
-        ...(ctx.liveEndpoints ? { liveEndpoints: ctx.liveEndpoints } : {}),
-      }))
-
-      // Stage 3: Big Sleep/Aardvark-style Git Security Miner
-      if (options.enableStage3GitMiner !== false) {
-        const gitRes = await mineGitSecurityHistory(ctx, cleanRepo, await ensureSession(), stage1.spec, {
-          maxCommits: options.gitMaxCommits,
-          diffBase: options.gitDiffBase,
-        })
-        gitMiningByRepo[cleanRepo] = gitRes
-        for (const w of gitRes.warnings ?? []) pushAuditWarning(warnings, w)
-        allSuspects.push(...gitRes.suspects)
-      }
-    }
-
-    const rankedSuspects = rankAndBudgetAuditSuspects(allSuspects, {
-      budgetCap: options.suspectBudget,
-      hostTiers: ctx.hostTiers,
-    })
-
-    let persistedFactIds: string[] = []
-    let persistedEndpointIds: string[] = []
-    if (options.persistToStore !== false && ctx.storage && ctx.assignment) {
-      const persisted = persistSemanticAuditOutputs(
-        ctx.storage,
-        ctx.run,
-        ctx.assignment,
-        specsByRepo,
-        rankedSuspects,
-      )
-      persistedFactIds = persisted.factIds
-      persistedEndpointIds = persisted.endpointIds
-    }
-    if (warnings.length > 0 && ctx.storage) {
-      try {
-        ctx.storage.event(
-          ctx.run.id,
-          'semantic_audit.warnings',
-          `Semantic audit emitted ${warnings.length} structured analyzer warning(s).`,
-          { warnings },
-        )
-      } catch { /* telemetry event is best-effort */ }
-    }
-
-    return {
-      specsByRepo,
-      dynamicRulesCount,
-      rejectedDynamicRules,
-      callGraphsByRepo,
-      backwardPathsEvaluated,
-      gitMiningByRepo,
-      allSuspectsCount: allSuspects.length,
-      rankedSuspects,
-      persistedFactIds,
-      persistedEndpointIds,
-      ...(warnings.length > 0 ? { warnings } : {}),
-      durationMs: Date.now() - startedAt,
-    }
-  } finally {
-    if (ownedSession && session) {
-      await session.close().catch(() => undefined)
-    }
-  }
-}

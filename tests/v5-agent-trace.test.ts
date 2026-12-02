@@ -10,23 +10,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
-import {
-  createAgentTrace,
-  createAgentTraceFromEnv,
-  maxTraceEventBytes,
-  maxTracePreviewBytes,
-  readBlob,
-  readTrace,
-  resolveTraceConfig,
-  SecretRegistry,
-  sha256Hex,
-  type AgentTrace,
-  type LifecycleEvent,
-  type PlannerDecisionEvent,
-  type ToolResultEvent,
-  type TraceManifestInput,
-  type TurnEvent,
-} from '../src/server/runtime/agent/agent-trace.ts'
+import { createAgentTrace, maxTraceEventBytes, maxTracePreviewBytes, readBlob, readTrace, SecretRegistry, sha256Hex, type AgentTrace, type LifecycleEvent, type PlannerDecisionEvent, type ToolResultEvent, type TraceManifestInput, type TurnEvent } from '../src/server/runtime/agent/agent-trace.ts'
 import {
   computeTraceMetrics,
   evaluateTraceGate,
@@ -649,23 +633,3 @@ test('sub-minute traces clamp assignments/10 min instead of extrapolating', (t) 
   assert.equal(metrics.assignmentsPer10Min, 10)
 })
 
-test('trace opt-in is off by default and honours KOVO_TRACE_DIR / KOVO_TRACE=1', (t) => {
-  assert.deepEqual(resolveTraceConfig({}), { enabled: false, dir: null })
-  assert.deepEqual(resolveTraceConfig({ KOVO_TRACE: '0' }), { enabled: false, dir: null })
-  assert.deepEqual(
-    resolveTraceConfig({ KOVO_TRACE_DIR: '/tmp/explicit-trace' }),
-    { enabled: true, dir: '/tmp/explicit-trace' },
-  )
-  assert.deepEqual(
-    resolveTraceConfig({ KOVO_TRACE: '1', KOVO_TRACE_ROOT: '/tmp/root', KOVO_TRACE_ID: 'id1' }),
-    { enabled: true, dir: '/tmp/root/id1' },
-  )
-  assert.equal(createAgentTraceFromEnv({ app: 'unit' }, {}), null)
-
-  const envDir = tempDir(t, 'kovo-v5-trace-env-')
-  const fromEnv = createAgentTraceFromEnv({ gitSha: 'test-sha', app: 'unit' }, { KOVO_TRACE_DIR: envDir })
-  assert.ok(fromEnv)
-  fromEnv.recordLifecycle('lane_start', { lane: 'recon' })
-  fromEnv.closeTrace()
-  assert.equal(readTrace(envDir).events.length, 1)
-})

@@ -439,7 +439,7 @@ test('H-4: batch [benign POST /search, destructive DELETE /api/users/1] evaluate
   // 2. Execute batch under auto_review:
   //    - POST /search takes benign_fast_path (auto-approved),
   //    - DELETE /api/users/1 MUST still be individually evaluated and escalate to human!
-  const pendingDenied = h.priv.executeApprovedBatch(h.job, batchRequests, h.grant, h.signal(), {
+  const pendingDenied = h.priv.tier3Approvals.executeApprovedBatch(h.job, batchRequests, h.grant, h.signal(), {
     stepTitle: 'H-4 mixed batch deny check',
     secrets: [],
   })
@@ -535,7 +535,7 @@ test('H-4: approving DELETE in a mixed batch authorizes both items once; identic
     },
   ]
 
-  const pendingMixed = mixed.priv.executeApprovedBatch(mixed.job, mixedRequests, mixed.grant, mixed.signal(), {
+  const pendingMixed = mixed.priv.tier3Approvals.executeApprovedBatch(mixed.job, mixedRequests, mixed.grant, mixed.signal(), {
     stepTitle: 'H-4 mixed batch approve check',
     secrets: [],
   })
@@ -569,7 +569,7 @@ test('H-4: approving DELETE in a mixed batch authorizes both items once; identic
   assert.equal(racePlan.targets.length, 1, '4 identical race clones must collapse to 1 approval target')
   assert.equal(racePlan.targets[0]!.instances, 4)
 
-  const pendingBurst = burst.priv.executeApprovedRaceBurst(burst.job, raceRequests, burst.grant, burst.signal(), {
+  const pendingBurst = burst.priv.tier3Approvals.executeApprovedRaceBurst(burst.job, raceRequests, burst.grant, burst.signal(), {
     stepTitle: 'H-4 4-way identical race burst',
     secrets: [],
   })
@@ -622,7 +622,7 @@ test('H-4: approving DELETE in a mixed batch authorizes both items once; identic
       scopeRevision: heteroRev,
     },
   ]
-  const pendingHetero = heteroRace.priv.executeApprovedRaceBurst(heteroRace.job, heteroRaceReqs, heteroRace.grant, heteroRace.signal(), {
+  const pendingHetero = heteroRace.priv.tier3Approvals.executeApprovedRaceBurst(heteroRace.job, heteroRaceReqs, heteroRace.grant, heteroRace.signal(), {
     stepTitle: 'H-4 heterogeneous race burst',
     secrets: [],
   })

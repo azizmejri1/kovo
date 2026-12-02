@@ -5,7 +5,6 @@
  * runtime invariant parity adapter were retired in Track B Cut 2 (World Graph + single-turn planner
  * is the one authoritative planner path). Remaining verification:
  *  4. Shared `invariant-runtime-parity.ts` entity normalization keeps `facets` as an entity noun.
- *  5. `exec-recon-planner.ts` has a neutral `HOP_CONTINUATION_DIRECTIVE`.
  *  5. `src/skills/multihop-chains.md` is crisp (~40 lines) and free of lab/oracle-schema dumps.
  *  6. `scripts/check-v8-contamination.ts` blocks structural lab-artifact regressions across
  *     `src/server/**` and `src/skills/**` while passing cleanly on the repository.
@@ -26,7 +25,6 @@ import {
   KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
   workerInvestigationPrompt,
 } from '../src/server/runtime/agent/agent-prompts.ts'
-import { HOP_CONTINUATION_DIRECTIVE } from '../src/server/orchestration/planner/exec-recon-planner.ts'
 import { inferEntityName } from '../src/server/invariant-runtime-parity.ts'
 import { loadSkill } from '../src/server/runtime/tools/skills.ts'
 
@@ -38,12 +36,7 @@ describe('Phase 0 planner, frontier, dataflow, skills & contamination cleanup', 
     assert.equal(inferEntityName('/api/v1/things/:id'), 'thing')
   })
 
-  test('5. exec-recon-planner, multihop-chains.md, and agent-prompts.ts are trimmed and domain-general', () => {
-    const directiveLower = HOP_CONTINUATION_DIRECTIVE.toLowerCase()
-    for (const forbidden of ['hops 3', 'hmac_sign', 'jwt_sign', 'await_async']) {
-      assert.equal(directiveLower.includes(forbidden), false, `HOP_CONTINUATION_DIRECTIVE must stay neutral (found ${forbidden})`)
-    }
-
+  test('5. multihop-chains.md and agent-prompts.ts are trimmed and domain-general', () => {
     const skill = loadSkill('multihop-chains')
     assert.ok(skill, 'multihop-chains skill must load')
     const skillText = skill.content

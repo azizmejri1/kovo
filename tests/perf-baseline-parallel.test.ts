@@ -340,7 +340,7 @@ describe('parallel baseline capture in ExecReconPlanner', () => {
 
     await withEnv({ KOVO_BASELINE_CAPTURE_CONCURRENCY: '6' }, async () => {
       const started = performance.now()
-      await planner.runThreatModel(freshRun, [], task)
+      await planner.runThreatModel(freshRun, task)
       const elapsedMs = performance.now() - started
 
       assert.equal(maxInFlight, 6)

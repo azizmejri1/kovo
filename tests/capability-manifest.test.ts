@@ -3,7 +3,7 @@
  *
  * Builds the real `AppRuntime` + `Execution` composition root for `docker`, `dood`, and
  * `local-jq` backends and snapshots:
- *   - registered worker tools (from `buildWorkerTools`, AST-pinned to `ExecWorkerRunner` + `Execution`)
+ *   - registered live tools (the pure-v9 Option 7 investigator actions, AST-pinned to `executeInvestigatorAction`)
  *   - reachable floor recipe IDs (core + Cut 3 + persisted envelope + wired specKind mappings)
  *   - registered terminal oracle families (v8 families + single-hop rules)
  *   - live approval & scope binders wired onto `Grant`, `RequestBroker`, and `Execution`
@@ -22,7 +22,6 @@ import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
 import { runUnwiredCheck } from '../scripts/check-unwired.ts'
 import { runCommand } from '../src/domain.ts'
 import { floorRecipeIds } from '../src/replay-spec.ts'
-import { buildWorkerTools, type WorkerToolHandlers } from '../src/server/runtime/agent/agent-session.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
 import type { Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution } from '../src/server/execution.ts'
@@ -43,7 +42,6 @@ import {
   resolveDoodScratchConfig,
   type WorkerBackend,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
 const repoRoot = resolve(new URL('..', import.meta.url).pathname)
 const fixturePath = join(repoRoot, 'tests/fixtures/capability-manifest.json')
@@ -90,29 +88,6 @@ function parseSourceFile(relPath: string): ts.SourceFile {
   return ts.createSourceFile(relPath, readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 }
 
-function extractObjectLiteralKeys(obj: ts.ObjectLiteralExpression): string[] {
-  const keys: string[] = []
-  for (const prop of obj.properties) {
-    if (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop)) {
-      if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) {
-        keys.push(prop.name.text)
-      }
-    } else if (ts.isSpreadAssignment(prop)) {
-      let expr: ts.Expression = prop.expression
-      while (ts.isParenthesizedExpression(expr)) expr = expr.expression
-      if (ts.isConditionalExpression(expr)) {
-        for (const branch of [expr.whenTrue, expr.whenFalse]) {
-          let inner: ts.Expression = branch
-          while (ts.isParenthesizedExpression(inner)) inner = inner.expression
-          if (ts.isObjectLiteralExpression(inner)) {
-            keys.push(...extractObjectLiteralKeys(inner))
-          }
-        }
-      }
-    }
-  }
-  return keys
-}
 
 function findFirstNode<T extends ts.Node>(root: ts.Node, pred: (n: ts.Node) => n is T): T | undefined {
   let found: T | undefined
@@ -126,119 +101,36 @@ function findFirstNode<T extends ts.Node>(root: ts.Node, pred: (n: ts.Node) => n
 }
 
 /**
- * Extract the exact WorkerToolHandlers key set constructed in `ExecWorkerRunner` +
- * `Execution.buildBrokeredTransportHandlers()` via TypeScript AST, so any added or removed
- * tool handler immediately shows up in the capability manifest diff.
+ * Extract the exact pure-v9 investigator action set dispatched by `executeInvestigatorAction()`
+ * (`src/server/v9/option7-tools.ts`) via TypeScript AST, so any added or removed live tool
+ * immediately shows up in the capability manifest diff. Kill-v8 Stage 2 deleted the v8
+ * `ExecWorkerRunner` handler bundle; Option 7 is the only live LLM tool surface.
  */
-function discoverProductionHandlerKeys(): { unconditional: string[]; verifyScriptGated: string[] } {
-  const runnerSf = parseSourceFile(resolveCanonicalPath('src/server/exec-worker-runner.ts', loadRepoMoveLedger(repoRoot)))
-  const execSf = parseSourceFile('src/server/execution.ts')
-  const transportSf = parseSourceFile('src/server/boundary/transport/exec-brokered-transport.ts')
-
-  const keys = new Set<string>()
-  const verifyScriptGated = new Set<string>()
-
-  // 1. ExecWorkerRunner shared handlers (`satisfies Partial<WorkerToolHandlers>`)
-  const visitRunner = (node: ts.Node) => {
-    if (
-      ts.isSatisfiesExpression(node)
-      && node.type.getText(runnerSf).includes('WorkerToolHandlers')
-      && ts.isObjectLiteralExpression(node.expression)
-    ) {
-      for (const k of extractObjectLiteralKeys(node.expression)) keys.add(k)
-    }
-    if (
-      ts.isVariableDeclaration(node)
-      && ts.isIdentifier(node.name)
-      && node.name.text === 'handlers'
-      && node.type?.getText(runnerSf) === 'WorkerToolHandlers'
-      && node.initializer
-      && ts.isObjectLiteralExpression(node.initializer)
-    ) {
-      for (const prop of node.initializer.properties) {
-        if (ts.isSpreadAssignment(prop)) {
-          let expr: ts.Expression = prop.expression
-          while (ts.isParenthesizedExpression(expr)) expr = expr.expression
-          if (ts.isConditionalExpression(expr) && expr.condition.getText(runnerSf).includes('backendSupportsVerifyScript')) {
-            let whenTrue: ts.Expression = expr.whenTrue
-            while (ts.isParenthesizedExpression(whenTrue)) whenTrue = whenTrue.expression
-            if (ts.isObjectLiteralExpression(whenTrue)) {
-              for (const k of extractObjectLiteralKeys(whenTrue)) verifyScriptGated.add(k)
-            }
-          }
-        } else if (
-          (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop) || ts.isMethodDeclaration(prop))
-          && (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name))
-        ) {
-          keys.add(prop.name.text)
-        }
-      }
-    }
-    ts.forEachChild(node, visitRunner)
-  }
-  visitRunner(runnerSf)
-
-  // 2. Execution.buildBrokeredTransportHandlers() delegates to exec-brokered-transport.ts
-  const transportMethod = findFirstNode(
-    execSf,
-    (n): n is ts.MethodDeclaration =>
-      ts.isMethodDeclaration(n) && ts.isIdentifier(n.name) && n.name.text === 'buildBrokeredTransportHandlers',
+function discoverV9InvestigatorActions(): string[] {
+  const toolsSf = parseSourceFile('src/server/v9/option7-tools.ts')
+  const dispatchFn = findFirstNode(
+    toolsSf,
+    (n): n is ts.FunctionDeclaration =>
+      ts.isFunctionDeclaration(n) && Boolean(n.name && n.name.text === 'executeInvestigatorAction'),
   )
-  assert.ok(transportMethod?.body, 'Execution.buildBrokeredTransportHandlers() not found')
-  const execDirectReturn = transportMethod.body.statements.find(
-    (s): s is ts.ReturnStatement => ts.isReturnStatement(s) && Boolean(s.expression && ts.isObjectLiteralExpression(s.expression)),
+  assert.ok(dispatchFn?.body, 'option7-tools.ts executeInvestigatorAction() not found')
+  const toolSwitch = findFirstNode(
+    dispatchFn.body,
+    (n): n is ts.SwitchStatement => ts.isSwitchStatement(n) && n.expression.getText(toolsSf) === 'action.tool',
   )
-  let returnExpr: ts.ObjectLiteralExpression | undefined
-  if (execDirectReturn?.expression && ts.isObjectLiteralExpression(execDirectReturn.expression)) {
-    returnExpr = execDirectReturn.expression
-  } else {
-    const execDelegateReturn = transportMethod.body.statements.find(
-      (s): s is ts.ReturnStatement =>
-        ts.isReturnStatement(s)
-        && Boolean(
-          s.expression
-          && ts.isCallExpression(s.expression)
-          && ts.isIdentifier(s.expression.expression)
-          && s.expression.expression.text === 'buildBrokeredTransportHandlers',
-        ),
-    )
-    assert.ok(execDelegateReturn, 'Execution.buildBrokeredTransportHandlers() must return handlers or delegate to buildBrokeredTransportHandlers()')
-    const transportFn = findFirstNode(
-      transportSf,
-      (n): n is ts.FunctionDeclaration =>
-        ts.isFunctionDeclaration(n) && Boolean(n.name && n.name.text === 'buildBrokeredTransportHandlers'),
-    )
-    assert.ok(transportFn?.body, 'exec-brokered-transport.ts buildBrokeredTransportHandlers() not found')
-    const transportReturn = transportFn.body.statements.find(
-      (s): s is ts.ReturnStatement => ts.isReturnStatement(s) && Boolean(s.expression && ts.isObjectLiteralExpression(s.expression)),
-    )
-    if (transportReturn?.expression && ts.isObjectLiteralExpression(transportReturn.expression)) {
-      returnExpr = transportReturn.expression
-    }
+  assert.ok(toolSwitch, 'executeInvestigatorAction() must dispatch on switch (action.tool)')
+  const actions = new Set<string>()
+  for (const clause of toolSwitch.caseBlock.clauses) {
+    if (ts.isCaseClause(clause) && ts.isStringLiteral(clause.expression)) actions.add(clause.expression.text)
   }
-  assert.ok(returnExpr, 'buildBrokeredTransportHandlers return literal not found')
-  for (const k of extractObjectLiteralKeys(returnExpr)) keys.add(k)
-  assert.ok(keys.has('request_http'), 'buildBrokeredTransportHandlers must expose request_http')
-
-  for (const gated of verifyScriptGated) keys.delete(gated)
-  return {
-    unconditional: [...keys].sort(),
-    verifyScriptGated: [...verifyScriptGated].sort(),
-  }
-}
-
-function buildStubHandlers(keys: readonly string[]): WorkerToolHandlers {
-  const noop = async () => ({})
-  const handlers: Record<string, unknown> = {}
-  for (const key of keys) {
-    handlers[key] = noop
-  }
-  return handlers as unknown as WorkerToolHandlers
+  assert.ok(actions.has('http_send'), 'v9 investigator surface must expose http_send')
+  assert.ok(actions.has('verify_chain'), 'v9 investigator surface must expose verify_chain')
+  return [...actions].sort()
 }
 
 async function emitBackendSnapshot(
   profile: BackendProfile,
-  handlerKeys: { unconditional: string[]; verifyScriptGated: string[] },
+  investigatorActions: readonly string[],
 ): Promise<BackendCapabilitySnapshot> {
   const dir = mkdtempSync(join(tmpdir(), `kovo-cap-manifest-${profile}-`))
   const runtime = createAppRuntime({
@@ -290,17 +182,8 @@ async function emitBackendSnapshot(
 
     const supportsVerifyScript = internals.verifier.backendSupportsVerifyScript()
 
-    // Wire WorkerToolHandlers identically to ExecWorkerRunner for this backend.
-    const activeHandlerKeys = supportsVerifyScript
-      ? [...handlerKeys.unconditional, ...handlerKeys.verifyScriptGated]
-      : [...handlerKeys.unconditional]
-    const registeredTools = buildWorkerTools(
-      buildStubHandlers(activeHandlerKeys),
-      value => value,
-      new AbortController().signal,
-      8192,
-      () => {},
-    ).map(tool => tool.name).sort()
+    // The v9 investigator action surface is backend-independent; verify-script support is per-backend.
+    const registeredTools = [...investigatorActions]
 
     // Build a live Grant through Execution.buildGrant() to verify all approval/scope binders.
     const storage: Store = runtime.store
@@ -388,12 +271,11 @@ async function emitBackendSnapshot(
 }
 
 export async function emitCapabilityManifest(): Promise<CapabilityManifest> {
-  const handlerKeys = discoverProductionHandlerKeys()
-  assert.ok(handlerKeys.verifyScriptGated.includes('kovo_verify'), 'ExecWorkerRunner must gate kovo_verify on backendSupportsVerifyScript()')
+  const investigatorActions = discoverV9InvestigatorActions()
   const [docker, dood, localJq] = await Promise.all([
-    emitBackendSnapshot('docker', handlerKeys),
-    emitBackendSnapshot('dood', handlerKeys),
-    emitBackendSnapshot('local-jq', handlerKeys),
+    emitBackendSnapshot('docker', investigatorActions),
+    emitBackendSnapshot('dood', investigatorActions),
+    emitBackendSnapshot('local-jq', investigatorActions),
   ])
   return {
     version: 1,
@@ -471,22 +353,24 @@ test('Composition-root capability manifest matches checked-in fixture across doc
   )
 })
 
-test('kovo_verify is PRESENT on docker and DooD and ABSENT on local-jq', async () => {
+test('verify-script support is PRESENT on docker and DooD and ABSENT on local-jq; the v9 investigator surface is backend-independent', async () => {
   const manifest = await emitCapabilityManifest()
 
   assert.equal(manifest.backends.docker.supportsVerifyScript, true)
   assert.equal(manifest.backends.docker.doodMode, 'none')
-  assert.ok(manifest.backends.docker.registeredTools.includes('kovo_verify'), 'docker must register kovo_verify')
-  assert.ok(!manifest.backends.docker.registeredTools.includes('verify_replay_spec'), 'docker hides legacy verify_replay_spec when kovo_verify is active')
+  assert.ok(manifest.backends.docker.registeredTools.includes('verify_chain'), 'docker must register verify_chain')
 
   assert.equal(manifest.backends.dood.supportsVerifyScript, true)
   assert.equal(manifest.backends.dood.doodMode, 'host_bind')
-  assert.ok(manifest.backends.dood.registeredTools.includes('kovo_verify'), 'DooD must register kovo_verify')
-  assert.ok(!manifest.backends.dood.registeredTools.includes('verify_replay_spec'), 'DooD hides legacy verify_replay_spec when kovo_verify is active')
+  assert.deepEqual(manifest.backends.dood.registeredTools, manifest.backends.docker.registeredTools)
 
   assert.equal(manifest.backends['local-jq'].supportsVerifyScript, false)
-  assert.ok(!manifest.backends['local-jq'].registeredTools.includes('kovo_verify'), 'local-jq MUST NOT register kovo_verify')
-  assert.ok(manifest.backends['local-jq'].registeredTools.includes('verify_replay_spec'), 'local-jq retains legacy verify_replay_spec')
+  assert.deepEqual(manifest.backends['local-jq'].registeredTools, manifest.backends.docker.registeredTools)
+  for (const profile of ['docker', 'dood', 'local-jq'] as const) {
+    for (const legacy of ['kovo_verify', 'propose_chain_finding', 'request_http', 'verify_replay_spec']) {
+      assert.ok(!manifest.backends[profile].registeredTools.includes(legacy), `${profile}: deleted v8 worker tool ${legacy} must not be registered`)
+    }
+  }
 })
 
 test('Reachable recipes, terminal oracle families, and approval binders are complete and aligned', async () => {
@@ -511,12 +395,12 @@ test('Reachable recipes, terminal oracle families, and approval binders are comp
 test('diffCapabilityManifests flags removed capabilities for Contract-change review', async () => {
   const base = await emitCapabilityManifest()
   const degraded: CapabilityManifest = structuredClone(base)
-  degraded.backends.docker.registeredTools = degraded.backends.docker.registeredTools.filter(t => t !== 'kovo_verify')
+  degraded.backends.docker.registeredTools = degraded.backends.docker.registeredTools.filter(t => t !== 'verify_chain')
   degraded.backends.docker.oracleFamilies.v8Families = degraded.backends.docker.oracleFamilies.v8Families.filter(f => f !== 'dual_tenant_abac')
   degraded.backends.docker.approvalBinders.brokerReauthWired = false
 
   const diff = diffCapabilityManifests(base, degraded)
-  assert.ok(diff.removed.includes('docker.registeredTools:kovo_verify'))
+  assert.ok(diff.removed.includes('docker.registeredTools:verify_chain'))
   assert.ok(diff.removed.includes('docker.oracleFamilies.v8Families:dual_tenant_abac'))
   assert.ok(diff.removed.includes('docker.approvalBinders.brokerReauthWired'))
   assert.deepEqual(diff.added, [])

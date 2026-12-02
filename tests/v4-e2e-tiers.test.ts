@@ -22,14 +22,12 @@ import { promisify } from 'node:util'
 import {
   failureTaxonomyBuckets,
   labConfigSchema,
-  newProject,
   providerSettings,
   specialistProfiles,
 } from '../src/domain.ts'
 import type { ApprovedEndpointPattern, Finding, LabConfig } from '../src/domain.ts'
 import {
   browserChainReplaySpecSchema,
-  containsDestructivePayload,
   declarativeReplaySpecSchema,
   replayStepSchema,
   sqlBooleanDiffReplaySpecSchema,
@@ -39,11 +37,7 @@ import { AGENTIC_MIN_MAX_TURNS, roleAffinityForScenario } from '../src/server/ru
 import { BrokerApprovalRequired, BrokerCircuitOpen, BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import { normalizeEndpointTemplate } from '../src/server/core/dedup/dedupe.ts'
-import {
-  convertCodeAuditSuspectsToChainSteps,
-  Execution,
-  extractPersonaResourcesFromExchange,
-} from '../src/server/execution.ts'
+import { Execution, extractPersonaResourcesFromExchange } from '../src/server/execution.ts'
 import { assertLocalLabAllowed, LabRunner } from '../src/server/lab-runner.ts'
 import { listModelProfiles, privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { orderProfiles } from '../src/server/runtime/llm/provider.ts'
@@ -58,7 +52,6 @@ import {
   loadSafeTemplates,
   parseSafeTemplateYaml,
   selectSafeTemplates,
-  TemplateValidationError,
 } from '../src/templates/loader.ts'
 import { parseCliArgs } from '../scripts/cli.ts'
 import { createApp, HARDENED_NODE_FLAGS } from './app.ts'
@@ -69,7 +62,6 @@ import {
   baseReplaySpecFields,
   decodeJwtParts,
   dockerAvailable,
-  encodeWsFrame,
   hasTable,
   loadV4Module,
   makeHs256Jwt,
@@ -79,32 +71,26 @@ import {
   makeTempDir,
   makeVirtualPublicBroker,
   RAW_AWS_SECRET,
-  RAW_JWT_SECRET,
   RAW_STRIPE_SECRET,
   repoRoot,
   requireExport,
   requireMethod,
   runWorkerAnalyze,
   runWorkerSast,
-  runWorkerScript,
   stopExecution,
   setupApprovedRun,
   startHttpFixture,
   startMockLlmServer,
-  startWsFixture,
   tableColumns,
   tableIndexes,
   withEnv,
   writeLabRepoFixture,
-  writePersonaSecretFile,
 } from './v4-tier-helpers.ts'
 import type {
   InlineVerifyFeedback,
   RoleAffinity,
   V4BrokerContract,
-  V4BrokerHttpRequest,
   V4BrowserSessionStep,
-  V4Grant,
   V4LabConfig,
   V4LabTargetHandle,
   V4ScopedBrowserContract,
@@ -1314,32 +1300,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
     assert.match(rule.yaml, /unsafeExec/, 'Dynamic rule YAML must target the custom ORM wrapper')
     const dynFindings = await runValidatedDynamicRulesInWorker(session, 'app', stage1.rules, signal)
     assert.ok(dynFindings.some(f => f.file.includes('handler.ts')), 'Dynamic rule must match custom ORM wrapper inside --network none worker')
-  })
-
-  test('T1-13c: Stage-2 suspect conversion lifts the v3 12-suspect cap (converts 25 suspects)', async (t) => {
-    const { storage } = makeStore(t)
-    const { runId, run } = await setupApprovedRun(storage, { budgetRequests: 2000 })
-    const aid = randomUUID()
-    storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'threat_model', 'running', 1, 0, ?, '[]', ?, 'audit', 'audit', ?)`)
-      .run(aid, runId, randomUUID(), JSON.stringify(['http://127.0.0.1:9']), Date.now())
-    const assignment = storage.worker(aid)
-    const factRows = Array.from({ length: 25 }, (_, i) =>
-      storage.addFact(run, assignment, {
-        kind: 'code_audit_suspect',
-        origin: 'http://127.0.0.1:9',
-        summary: `Suspect #${i} on /api/resource/${i}`,
-        data: {
-          routeOrAction: `/api/resource/${i}`,
-          file: `src/r${i}.ts`,
-          line: 10 + i,
-          sinkKind: 'db_query',
-          authCheck: 'missing',
-          ownershipCheck: 'missing',
-        },
-      }),
-    )
-    const steps = convertCodeAuditSuspectsToChainSteps(storage, run, factRows)
-    assert.ok(steps.length >= 25, `Expected >= 25 converted suspects (no 12-cap), got ${steps.length}`)
   })
 
   test('T1-13d: Stage-3 git-history security miner filters security-fix commits and ignores docs commits', async (t) => {
@@ -3206,7 +3166,6 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 })
 
-
 // ============================================================================
 // TIER 2 — Pairwise Component Integration (140 cases: T2-01a..e .. T2-28a..e)
 // ============================================================================
@@ -3495,7 +3454,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
     assert.ok(!JSON.stringify(rows).includes(jarSecret))
   })
 
-  test('T2-03e: SARIF and Markdown exports never contain raw jar cookie secrets', async (t) => {
+  test('T2-03e: SARIF and Markdown exports never contain raw jar cookie secrets', async () => {
     const jarSecret = 'SARIF_COOKIE_SECRET_ZZZ888'
     const finding: Finding = {
       id: randomUUID(), origin: 'http://127.0.0.1:9', title: 'Session Leak', status: 'confirmed',
@@ -4646,32 +4605,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
       await stopExecution(engine as never)
     })
     assert.ok(storage.listChainSteps(runId).some(s => /billing\.ts/i.test(JSON.stringify(s))))
-  })
-
-  test('T2-13e: all >12 semantic audit suspects feed into SQLite chain_steps without truncation', async (t) => {
-    const execMod = await import('../src/server/execution.ts') as Record<string, unknown>
-    const convertSuspects = requireExport<typeof convertCodeAuditSuspectsToChainSteps>(
-      execMod, 'convertCodeAuditSuspectsToChainSteps', 'src/server/execution.ts',
-    )
-    const { storage } = makeStore(t)
-    const { runId, run } = await setupApprovedRun(storage, { budgetRequests: 2000 })
-    const aid = randomUUID()
-    storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'threat_model', 'running', 1, 0, ?, '[]', ?, 'audit', 'audit', ?)`)
-      .run(aid, runId, randomUUID(), JSON.stringify(['http://127.0.0.1:9']), Date.now())
-    const assignment = storage.worker(aid)
-    const factRows = Array.from({ length: 18 }, (_, i) => storage.addFact(run, assignment, {
-      kind: 'code_audit_suspect',
-      origin: 'http://127.0.0.1:9',
-      summary: `Taint Suspect ${i}`,
-      data: {
-        title: `Taint Suspect ${i}`,
-        endpoint: `/api/s/${i}`,
-        severity: 'high',
-        category: 'injection-input',
-      },
-    }))
-    const created = convertSuspects(storage, run, factRows)
-    assert.equal(created.length, 18)
   })
 
   // --- Feature 14: Multi-Container --internal LabRunner v4 & Wiring ---
@@ -5979,28 +5912,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
     assert.ok(toolNames.some(tName => /browser/i.test(tName)))
   })
 
-  test('T2-23e: graphql, business-logic-race, and protocol-cache specialists route cleanly by category', async (t) => {
-    for (const id of ['graphql-api-specialist', 'business-logic-race-specialist', 'protocol-cache-edge-specialist'] as const) {
-      assert.ok(specialistProfiles.includes(id), `Missing specialist profile ${id}`)
-    }
-    const { storage } = makeStore(t)
-    const { runId, run } = await setupApprovedRun(storage)
-    const aid = randomUUID()
-    storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'threat_model', 'running', 1, 0, ?, '[]', ?, 'tm', 'tm', ?)`)
-      .run(aid, runId, randomUUID(), JSON.stringify(['http://127.0.0.1:9']), Date.now())
-    const assignment = storage.worker(aid)
-    const facts = [
-      storage.addFact(run, assignment, { kind: 'code_audit_suspect', origin: 'http://127.0.0.1:9', summary: 'GraphQL nested resolver BOLA', data: { category: 'broken-access-control', hypothesis: 'graphql resolver', endpoint: '/graphql' } }),
-      storage.addFact(run, assignment, { kind: 'code_audit_suspect', origin: 'http://127.0.0.1:9', summary: 'Coupon double spend race', data: { category: 'business-logic-race', hypothesis: 'race_burst', endpoint: '/api/redeem' } }),
-      storage.addFact(run, assignment, { kind: 'code_audit_suspect', origin: 'http://127.0.0.1:9', summary: 'Cache poisoning X-Forwarded-Host', data: { category: 'misconfig-exposure', hypothesis: 'cache_poison_deception', endpoint: '/home' } }),
-    ]
-    convertCodeAuditSuspectsToChainSteps(storage, run, facts)
-    const rows = storage.client.prepare('SELECT title, specialist_profile FROM chain_steps WHERE run_id = ?').all(runId) as Array<{ title: string; specialist_profile: string | null }>
-    assert.equal(rows.find(r => r.title.includes('GraphQL'))?.specialist_profile, 'graphql-api-specialist')
-    assert.equal(rows.find(r => r.title.includes('Coupon'))?.specialist_profile, 'business-logic-race-specialist')
-    assert.equal(rows.find(r => r.title.includes('Cache'))?.specialist_profile, 'protocol-cache-edge-specialist')
-  })
-
   // --- Feature 24: Multi-Trial Parallel Branching + Early Stopping ---
 
   test('T2-24a: createMultiTrialSteps spawns 2 distinct trials sharing trialGroupId for crown-jewel lead', async (t) => {
@@ -6544,7 +6455,6 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
     assert.equal(eps[0].pathTemplate ?? eps[0].path_template, '/persisted')
   })
 })
-
 
 // ============================================================================
 // TIER 3 — Cross-Feature Full E2E Workflows (28 cases: T3-01 .. T3-28)
@@ -7434,33 +7344,6 @@ describe('Tier 3 — Cross-Feature Full E2E Workflows (28 cases)', () => {
     assert.ok(row.dynamic_step_budget > 32)
   })
 
-  test('T3-23: Coordinator dispatches bola-bfla-specialist & injection-parser-specialist cleanly on mixed lab', async (t) => {
-    assert.ok(specialistProfiles.includes('bola-bfla-specialist'))
-    assert.ok(specialistProfiles.includes('injection-parser-specialist'))
-    const llm = await startMockLlmServer(t, () => ({
-      type: 'tool_call', callId: 'c_323', name: 'complete_intent', argumentsJson: JSON.stringify({ status: 'ruled_out', summary: 'Checked' }),
-    }))
-    const { storage } = makeStore(t)
-    await saveModelProfile({
-      name: 'Tactical', endpoint: llm.endpoint, model: 'mock-t', protocol: 'responses', key: 'sk-323-12345678',
-      priority: 100, enabled: true, contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'tactical',
-      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
-    }, storage, { skipConnectionCheck: true })
-    const { runId, run } = await setupApprovedRun(storage)
-    const aid = randomUUID()
-    storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'threat_model', 'running', 1, 0, ?, '[]', ?, 'tm', 'tm', ?)`)
-      .run(aid, runId, randomUUID(), JSON.stringify(['http://127.0.0.1:9']), Date.now())
-    const assignment = storage.worker(aid)
-    const facts = [
-      storage.addFact(run, assignment, { kind: 'code_audit_suspect', origin: 'http://127.0.0.1:9', summary: 'Cross-tenant IDOR on /orders/{id}', data: { category: 'broken-access-control', hypothesis: 'BOLA', endpoint: '/orders/{id}' } }),
-      storage.addFact(run, assignment, { kind: 'code_audit_suspect', origin: 'http://127.0.0.1:9', summary: 'SQL injection on /search?q=', data: { category: 'injection-input', hypothesis: 'sqli_boolean', endpoint: '/search' } }),
-    ]
-    convertCodeAuditSuspectsToChainSteps(storage, run, facts)
-    const steps = storage.client.prepare('SELECT title, specialist_profile FROM chain_steps WHERE run_id = ?').all(runId) as Array<{ title: string; specialist_profile: string | null }>
-    assert.equal(steps.find(s => /IDOR|orders/i.test(s.title))?.specialist_profile, 'bola-bfla-specialist')
-    assert.equal(steps.find(s => /SQL|search/i.test(s.title))?.specialist_profile, 'injection-parser-specialist')
-  })
-
   test('T3-24: Crown-jewel lead spawns 2 parallel trials; first confirmation cancels sibling cleanly', async (t) => {
     const fx = await startHttpFixture(t, (req, _b, res) => {
       res.setHeader('Content-Type', 'application/json')
@@ -7753,53 +7636,6 @@ describe('Tier 4 — Concurrency, Crash Recovery, Stress & Real-World E2E (14 ca
       )
       assert.equal(v4.listEndpoints(runId).length, 20)
     })
-  })
-
-  test('T4-04: Dynamic budget scaling stress computes >32 steps for 30 endpoints + 20 suspects and halts on K=6 dry steps', async (t) => {
-    pinLegacyV8Planner(t)
-    const execMod = await import('../src/server/execution.ts') as Record<string, unknown>
-    const convertSuspects = requireExport<typeof convertCodeAuditSuspectsToChainSteps>(
-      execMod, 'convertCodeAuditSuspectsToChainSteps', 'src/server/execution.ts',
-    )
-    const llm = await startMockLlmServer(t, () => ({
-      type: 'tool_call', callId: 'c_404', name: 'complete_intent', argumentsJson: JSON.stringify({ status: 'ruled_out', summary: 'dry' }),
-    }))
-    const { storage } = makeStore(t)
-    await saveModelProfile({
-      name: 'Reasoning', endpoint: llm.endpoint, model: 'mock-r', protocol: 'responses', key: 'sk-404-12345678',
-      priority: 100, enabled: true, contextWindow: 128_000, maxTokens: 4096, thinkingLevel: 'medium', roleAffinity: 'reasoning',
-      inputCostPerMtok: 0, cachedInputCostPerMtok: 0, outputCostPerMtok: 0,
-    }, storage, { skipConnectionCheck: true })
-    const { runId, run } = await setupApprovedRun(storage, { budgetRequests: 5000 })
-    const v4 = storage as unknown as V4StoreContract
-    for (let i = 0; i < 30; i += 1) {
-      v4.upsertEndpoint({ runId, scopeRevision: 1, origin: 'http://127.0.0.1:9', method: 'GET', pathTemplate: `/api/admin/ep/${i}`, source: 'openapi', riskScore: 90 })
-    }
-    const aid = randomUUID()
-    storage.client.prepare(`INSERT INTO assignments (id, run_id, phase, status, scope_revision, goal_revision, session_id, parent_fact_ids, source_origins, title, objective, created_at) VALUES (?, ?, 'threat_model', 'running', 1, 0, ?, '[]', ?, 'tm', 'tm', ?)`)
-      .run(aid, runId, randomUUID(), JSON.stringify(['http://127.0.0.1:9']), Date.now())
-    const assignment = storage.worker(aid)
-    const factRows = Array.from({ length: 40 }, (_, i) => storage.addFact(run, assignment, {
-      kind: 'code_audit_suspect', origin: 'http://127.0.0.1:9', summary: `Stress Suspect ${i}`,
-      data: { endpoint: `/api/stress/${i}`, severity: 'high', category: 'broken-access-control' },
-    }))
-    const steps = convertSuspects(storage, run, factRows)
-    assert.equal(steps.length, 40)
-    assert.ok(steps.length > 32)
-    const engine = new Execution(storage)
-    await withEnv({ KOVO_ALLOW_LOCAL_LAB: '1' }, async () => {
-      engine.start()
-      engine.wake()
-      const deadline = Date.now() + 3_500
-      while (Date.now() < deadline) {
-        const r = storage.client.prepare('SELECT dynamic_step_budget FROM runs WHERE id = ?').get(runId) as { dynamic_step_budget?: number }
-        if ((r.dynamic_step_budget ?? 0) > 32) break
-        await delay(50)
-      }
-      await stopExecution(engine as never)
-    })
-    const row = storage.client.prepare('SELECT dynamic_step_budget FROM runs WHERE id = ?').get(runId) as { dynamic_step_budget?: number }
-    assert.ok((row.dynamic_step_budget ?? 0) > 32, `Expected dynamic_step_budget > 32, got ${row.dynamic_step_budget}`)
   })
 
   test('T4-05: Phase-0 request cap stress stops strictly at min(15% * budgetRequests, 250/origin) on 1,000+ link app', async (t) => {

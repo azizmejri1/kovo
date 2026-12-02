@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -23,7 +23,6 @@ import {
 } from '../src/report-summary.ts'
 import {
   classifyHostTier,
-  codeAuditPrompt,
   loadSkill,
   skillsByTag,
 } from '../src/server/runtime/agent/agent-session.ts'
@@ -33,13 +32,9 @@ import { CanaryBroker } from '../src/server/boundary/transport/canary-broker.ts'
 import {
   Execution,
   applyCrownJewelStepBudget,
-  buildBolaTestQueue,
   computeHostTiers,
-  computeStepMaxTurns,
   extractPersonaResourcesFromExchange,
 } from '../src/server/execution.ts'
-import { projectReposDir } from '../src/server/remediation/github-connector.ts'
-import { privateModelProfiles, saveModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
 import { retestReplaySpec, verifyReplaySpec } from '../src/server/verify/replay/replay-verifier.ts'
 import { exportReportMarkdown } from '../src/server/report-export.ts'
@@ -702,167 +697,6 @@ test('verifyReplaySpec & retestReplaySpec verify race_burst and browser_chain sp
 })
 
 // ============================================================================
-// 4. Priority #1: Source-First Code Audit Phase (Mounted Temp Repo -> Suspects -> Chain Steps)
-// ============================================================================
-
-test('Source-First Code Audit reads mounted /repos via derive_evidence, records code_audit_suspect facts, queues targeted chain_steps, and skips gracefully when no repos are mounted', async t => {
-  const prevLocalModel = process.env.KOVO_ALLOW_LOCAL_MODEL
-  process.env.KOVO_ALLOW_LOCAL_MODEL = '1'
-  t.after(() => {
-    if (prevLocalModel === undefined) delete process.env.KOVO_ALLOW_LOCAL_MODEL
-    else process.env.KOVO_ALLOW_LOCAL_MODEL = prevLocalModel
-  })
-  const dir = mkdtempSync(join(tmpdir(), 'kovo-code-audit-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const storage = new Store(dir)
-  t.after(() => storage.close())
-
-  // Mock OpenAI Responses SSE server driving code-auditor:
-  // Turn 1: call derive_evidence to inspect /repos/acme/billing-app/app/api/admin/export/route.ts
-  // Turn 2: verify stdout had the vulnerable source file, call record_fact(code_audit_suspect) + complete_intent
-  let sawMountedSourceInToolOutput = false
-  const llmServer = await httpFixture(async (req, res) => {
-    const chunks: Buffer[] = []
-    for await (const c of req) chunks.push(Buffer.from(c))
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-      input?: Array<Record<string, unknown>>
-    }
-    const input = body.input ?? []
-    const outputs = input.filter(item => item.type === 'function_call_output')
-    const alreadyCompleted = input.some(item => item.type === 'function_call' && item.name === 'complete_intent')
-
-    let sse: string
-    if (alreadyCompleted) {
-      sse = sseResponsesPayload('Source-first code audit finished cleanly.')
-    } else if (outputs.length === 0) {
-      sse = sseResponsesPayload('', [{
-        name: 'derive_evidence',
-        args: {
-          command: 'find /repos -type f && cat /repos/acme/billing-app/app/api/admin/export/route.ts',
-        },
-      }])
-    } else {
-      const serializedOutputs = JSON.stringify(outputs)
-      if (serializedOutputs.includes('SUPABASE_SERVICE_ROLE') && serializedOutputs.includes('export async function GET')) {
-        sawMountedSourceInToolOutput = true
-      }
-      sse = sseResponsesPayload('', [
-        {
-          name: 'record_fact',
-          args: {
-            kind: 'code_audit_suspect',
-            origin: appOrigin,
-            summary: 'GET /api/admin/export queries all tenant billing records using SUPABASE_SERVICE_ROLE without authentication or ownership check.',
-            data: {
-              subkind: 'code_audit_suspect',
-              repo: 'acme/billing-app',
-              file: 'app/api/admin/export/route.ts',
-              line: 5,
-              routeOrAction: 'GET /api/admin/export',
-              authCheck: 'none',
-              ownershipCheck: 'none',
-              sinkKind: 'api_route',
-              hypothesis: 'Unauthenticated caller can dump all tenant billing invoices via GET /api/admin/export.',
-              recommendedTier: 1,
-            },
-          },
-        },
-        {
-          name: 'complete_intent',
-          args: {
-            status: 'proved',
-            summary: 'Audited acme/billing-app and recorded 1 missing-auth API route suspect.',
-          },
-        },
-      ])
-    }
-
-    res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(sse)
-  })
-  t.after(() => llmServer.close())
-
-  await saveModelProfile({
-    name: 'Code Audit Fixture',
-    endpoint: llmServer.url,
-    model: 'code-audit-fixture',
-    protocol: 'responses',
-    key: 'code-audit-key-12345',
-    priority: 100,
-  }, storage, { skipConnectionCheck: true })
-  const profiles = privateModelProfiles(storage)
-
-  // Project A: NO mounted repos -> MUST skip gracefully without LLM calls or crashes
-  const { id: emptyProjectId } = storage.createProject({
-    requestId: randomUUID(), name: 'No Repo Project', seeds: [appOrigin], environment: 'public',
-  })
-  const { id: emptyRunId } = storage.createRun({
-    requestId: randomUUID(), projectId: emptyProjectId, goal: 'Skip code audit when no repos', sourceMode: 'public',
-    capabilityTier: 1, budgetUsd: 1, budgetRequests: 20, maxRpsPerOrigin: 10, workerConcurrency: 2, workerMaxTurns: 12,
-  })
-  storage.command({ requestId: randomUUID(), runId: emptyRunId, action: 'discover', consent: true })
-  const emptyAsset = storage.run(emptyRunId).candidates[0]
-  storage.command({ requestId: randomUUID(), runId: emptyRunId, action: 'scope', expectedScopeRevision: 0, assetIds: [emptyAsset.id], consent: true })
-
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-
-  const skipped = await execution.runSourceFirstCodeAudit(storage.run(emptyRunId), [], profiles, AbortSignal.timeout(10_000))
-  assert.equal(skipped.suspects.length, 0)
-  assert.equal(skipped.stepsCreated.length, 0)
-
-  // Project B: Mounted temp repo containing vulnerable missing-auth handler
-  const { id: repoProjectId } = storage.createProject({
-    requestId: randomUUID(), name: 'Billing Repo Project', seeds: [appOrigin], environment: 'public',
-  })
-  const repoPath = join(projectReposDir(storage.directory, repoProjectId), 'acme', 'billing-app', 'app', 'api', 'admin', 'export')
-  mkdirSync(repoPath, { recursive: true })
-  writeFileSync(join(repoPath, 'route.ts'), [
-    `import { createClient } from '@supabase/supabase-js'`,
-    `const db = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_ROLE!)`,
-    ``,
-    `// Missing auth & ownership check`,
-    `export async function GET(req: Request) {`,
-    `  const { data } = await db.from('invoices').select('*')`,
-    `  return Response.json({ invoices: data })`,
-    `}`,
-  ].join('\n'))
-
-  const { id: repoRunId } = storage.createRun({
-    requestId: randomUUID(), projectId: repoProjectId, goal: 'Source-first audit of billing app', sourceMode: 'public',
-    capabilityTier: 1, budgetUsd: 1, budgetRequests: 20, maxRpsPerOrigin: 10, workerConcurrency: 2, workerMaxTurns: 12,
-  })
-  storage.command({ requestId: randomUUID(), runId: repoRunId, action: 'discover', consent: true })
-  const repoAsset = storage.run(repoRunId).candidates[0]
-  storage.command({ requestId: randomUUID(), runId: repoRunId, action: 'scope', expectedScopeRevision: 0, assetIds: [repoAsset.id], consent: true })
-
-  // Verify codeAuditPrompt structure directly as well
-  const promptJson = JSON.parse(codeAuditPrompt({
-    goal: 'Source-first audit',
-    capabilityTier: 1,
-    approvedOrigins: [appOrigin],
-    mountedRepos: ['acme/billing-app'],
-  })) as { reposRoot: string; mountedRepos: string[]; suspectFactSchema: { kind: string } }
-  assert.equal(promptJson.reposRoot, '/repos')
-  assert.deepEqual(promptJson.mountedRepos, ['acme/billing-app'])
-  assert.equal(promptJson.suspectFactSchema.kind, 'code_audit_suspect')
-
-  const auditRes = await execution.runSourceFirstCodeAudit(storage.run(repoRunId), [], profiles, AbortSignal.timeout(20_000))
-  assert.equal(sawMountedSourceInToolOutput, true, 'Expected code-auditor derive_evidence to read the mounted /repos file')
-  assert.equal(auditRes.suspects.length, 1)
-  assert.equal(auditRes.suspects[0].kind, 'policy_gap')
-  assert.equal(auditRes.suspects[0].data.subkind, 'code_audit_suspect')
-  assert.equal(auditRes.stepsCreated.length, 1)
-  assert.match(auditRes.stepsCreated[0].title, /GET \/api\/admin\/export/)
-  assert.ok(auditRes.stepsCreated[0].priority >= 90)
-  assert.deepEqual(auditRes.stepsCreated[0].dependsOnFactIds, [auditRes.suspects[0].id])
-})
-
-// ============================================================================
-// 5. Priority #4: Cross-Host Chain Synthesizer
-// ============================================================================
-
-
-// ============================================================================
 // 6. Priority #6 & #3: Header Hygiene Collapse, (origin, cwe) Dedup, 80/20 Budgeting, BOLA Queue & Skills
 // ============================================================================
 
@@ -1136,11 +970,6 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   assert.equal(tiers[wwwOrigin], 'low_value_static')
   assert.equal(classifyHostTier('https://stripe-webhooks.example'), 'crown_jewel')
 
-  // Turn cap on low_value_static when crown_jewel hosts exist
-  assert.equal(computeStepMaxTurns([clerkOrigin], tiers, 40), 40)
-  const staticTurns = computeStepMaxTurns([docsOrigin], tiers, 40)
-  assert.ok(staticTurns < 40 && staticTurns <= 15, `Expected capped static turns, got ${staticTurns}`)
-
   // Budget allocation across 10 mixed candidate steps (6 crown-jewel, 4 static across 3 static origins)
   const candidates = [
     { title: 'Docs step 1', priority: 90, origins: [docsOrigin] },
@@ -1163,7 +992,7 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   const docsAllocated = staticSteps.filter(s => s.origins.includes(docsOrigin))
   assert.ok(docsAllocated.length <= 1)
 
-  // --- 6D. Multi-Persona BOLA Resource Tracking & Queue ---
+  // --- 6D. Multi-Persona BOLA Resource Tracking ---
   const extracted = extractPersonaResourcesFromExchange({
     origin: appOrigin,
     method: 'GET',
@@ -1188,19 +1017,6 @@ test('Header hygiene noise collapse, (origin, cwe) chain dedup, 80/20 crown-jewe
   })
   assert.equal(resFact.kind, 'object_ref')
   assert.equal(resFact.data.subkind, 'persona_resource')
-
-  const bolaQueue = buildBolaTestQueue(
-    [resFact],
-    [
-      { handle: 'user_a', originAllowlist: [appOrigin] },
-      { handle: 'user_b', originAllowlist: [appOrigin] },
-    ],
-    new Set([appOrigin]),
-  )
-  assert.equal(bolaQueue.length, 1)
-  assert.equal(bolaQueue[0].ownerPersona, 'user_a')
-  assert.equal(bolaQueue[0].resourceId, 'proj_99182')
-  assert.deepEqual(bolaQueue[0].testAsPersonas, ['anonymous', 'user_b'])
 
   // --- 6E. New Defensive Playbooks Load Cleanly ---
   for (const name of ['source-first-audit', 'bola-idor-race', 'cross-host-chaining', 'oob-ssrf-browser-chain']) {

@@ -32,19 +32,13 @@ import {
   type CoordinatorFact,
   type CoordinatorFinding,
 } from '../src/server/graph-coordinator.ts'
-import { codeToRuntimeLead } from '../src/server/graph-leads.ts'
 import {
   DET_LEAD_CONCURRENT_CAP,
-  TIER_A_MAX_SEEDED_STEPS,
-  TIER_A_STEP_PRIORITY,
   WHITEBOX_BLACKBOX_CAP_PRIORITY,
-  WHITEBOX_TIER_A_MAX_SEEDED_STEPS,
-  detLeadEvidenceGate,
   isWhiteBoxStep,
   planRoundRobinDispatch,
   prioritizeMountedSourceInitialSteps,
   readChainHopsFromFacts,
-  selectUncoveredHighRiskEndpoints,
   type DispatchLaneStep,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import { ExecReconPlanner, type ExecReconPlannerHost } from '../src/server/orchestration/planner/exec-recon-planner.ts'
@@ -593,74 +587,6 @@ describe('v7 M2: white-box-first default when sourceDir / mountedRepos is mounte
     )
     assert.ok(plan.ordered[4]!.id.startsWith('bb-'))
   })
-
-  test('selectUncoveredHighRiskEndpoints prioritizes repo_ast & program_graph routes ahead of crawled routes when sourceMounted=true', () => {
-    const endpoints = [
-      { origin: ORIGIN, method: 'POST', pathTemplate: '/api/crawled/a', riskScore: 95, source: 'crawl' },
-      { origin: ORIGIN, method: 'POST', pathTemplate: '/api/crawled/b', riskScore: 92, source: 'openapi' },
-      { origin: ORIGIN, method: 'GET', pathTemplate: '/v1/orders/:id/export', riskScore: 75, source: 'repo_ast' },
-      { origin: ORIGIN, method: 'POST', pathTemplate: '/v1/payouts/:id/approve', riskScore: 80, source: 'program_graph' },
-    ]
-    const selected = selectUncoveredHighRiskEndpoints({
-      endpoints,
-      approvedOrigins: new Set([ORIGIN]),
-      confirmedPaths: new Set(),
-      coveredRoutes: new Set(),
-      limit: 3,
-      sourceMounted: true,
-    })
-    assert.deepEqual(
-      selected.map(e => e.pathTemplate),
-      ['/v1/payouts/:id/approve', '/v1/orders/:id/export', '/api/crawled/a'],
-    )
-  })
-
-  test('detLeadEvidenceGate admits program_graph RBAC policy diff and static secret/IaC leads', () => {
-    assert.equal(detLeadEvidenceGate({ kind: 'det_lead', source: 'program_graph', policyDiff: true }).admitted, true)
-    assert.equal(detLeadEvidenceGate({ kind: 'det_lead', source: 'program_graph', staticLeadKind: 'secret' }).admitted, true)
-    assert.equal(detLeadEvidenceGate({ kind: 'det_lead', source: 'program_graph', staticLeadKind: 'iac' }).admitted, true)
-    assert.equal(detLeadEvidenceGate({ kind: 'det_lead', source: 'program_graph' }).admitted, false)
-  })
-
-  test('queueTierALeadSteps seeds > legacy cap (up to WHITEBOX_TIER_A_MAX_SEEDED_STEPS) when source is mounted', async (t) => {
-    const { storage } = makeStore(t, 'kovo-v7-m2-wb-')
-    const setup = await setupApprovedRun(storage, { seeds: [ORIGIN], tier: 2 })
-    const run = storage.run(setup.runId)
-    const asset = run.candidates.find(c => c.origin === ORIGIN)!
-    const worker = storage.makeWorker(run, 'threat_model', asset, 'Phase0', 'Program graph', { sourceOrigins: [ORIGIN] })
-
-    const graph = extractProgramGraph({ files: MULTI_SERVICE_REPO, repo: 'synth-monorepo' })
-    const sampleLead = codeToRuntimeLead(deriveCodeToRuntimeHypotheses(graph).find(h => h.kind === 'middleware_policy_diff')!)
-    assert.equal(sampleLead.data.policyDiff, true)
-
-    // Seed 10 distinct white-box Program-Graph leads (> TIER_A_MAX_SEEDED_STEPS=6).
-    const serviceNames = ['billing', 'orders', 'reports', 'admin', 'users', 'webhooks', 'payouts', 'exports', 'invoices', 'tokens']
-    for (let i = 0; i < serviceNames.length; i += 1) {
-      const svc = serviceNames[i]!
-      storage.addFact(run, worker, {
-        kind: 'note',
-        origin: ORIGIN,
-        summary: `Program-graph middleware_policy_diff on /v1/${svc}/action`,
-        data: {
-          kind: 'det_lead',
-          source: 'program_graph',
-          policyDiff: true,
-          probeClass: 'authz_matrix',
-          method: 'POST',
-          endpoint: `/v1/${svc}/action`,
-          reason: `missing tenant guard on /v1/${svc}/action`,
-        },
-      })
-    }
-
-    const planner = makePlanner(storage, { mountedRepos: ['synth-repo'] })
-    const seeded = planner.queueTierALeadSteps(run, new Set([ORIGIN]), 40, { sourceMounted: true })
-    assert.ok(seeded > TIER_A_MAX_SEEDED_STEPS, `mounted-source run must seed > ${TIER_A_MAX_SEEDED_STEPS} white-box leads, got ${seeded}`)
-    assert.equal(seeded, 10)
-    assert.ok(WHITEBOX_TIER_A_MAX_SEEDED_STEPS >= 16)
-    const steps = storage.listChainSteps(run.id, run.goalRevision)
-    assert.ok(steps.every(s => s.priority === TIER_A_STEP_PRIORITY))
-  })
 })
 
 function makePlanner(
@@ -697,7 +623,6 @@ function makePlanner(
     notifyCheckpoint: () => undefined,
     seedCodeToRuntimeLeads: () => 0,
     correlateSpecDependencies: async () => undefined,
-    runSourceFirstCodeAudit: async () => ({ suspects: [], stepsCreated: [] }),
     baselineFinding: () => undefined,
     saveBaselineFinding: () => undefined,
     completeWorker: () => undefined,

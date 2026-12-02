@@ -7,16 +7,11 @@
  *    inherit store row order (SQLite breaks risk ties on random row ids);
  *  - persona pairs and harvested object ids are canonical, so probe payloads are byte-identical;
  *  - `det_lead` upgrade selection is severity/identity ordered, not fact-row ordered;
- *  - Phase A runs the same deep engine policy as `--no-llm`, sequentially before agents;
- *  - a floor lead emitted is always either consumed or provably already confirmed.
  */
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
-import { setTimeout as delay } from 'node:timers/promises'
 
 import { Execution, selectRankedProbeTargets } from '../src/server/execution.ts'
-import type { ChainStep, Run } from '../src/server/store.ts'
 import {
   collapseRouteVariants,
   enumerateHypotheses,
@@ -29,25 +24,12 @@ import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
-type LaneOptions = { signal?: AbortSignal; maxDurationMs?: number; onAssignment?: (assignmentId: string) => void }
-
 type Internals = {
-  driveInvestigation: (run: Run, profiles: readonly unknown[]) => void
-  startInvestigationStep: (run: Run, step: ChainStep, profiles: readonly unknown[]) => void
-  runEngineInvestigation: (run: Run, opts?: LaneOptions) => Promise<void>
-  queueDetLeadUpgradeSteps: (run: Run, origins: ReadonlySet<string>, budget: number) => number
   recordFloorMetrics: (runId: string, reason: string) => void
-  deterministicLaneDeadlineMs: () => number
-  detLeadConsumed: Set<string>
-  prePhase0SeededSteps: Map<string, boolean>
 }
 
 function internals(execution: Execution): Internals {
   return execution as unknown as Internals
-}
-
-function laneKey(run: Run): string {
-  return `${run.id}:${run.goalRevision}:${run.scopeRevision}`
 }
 
 function endpoint(overrides: Partial<EngineEndpoint> & Pick<EngineEndpoint, 'id' | 'method' | 'pathTemplate'>): EngineEndpoint {
@@ -194,100 +176,6 @@ test('program-graph leads are severity/identity ordered, not fact-row ordered', 
   const b = graphLeadTargets([...facts].reverse()).map(target => `${target.method} ${target.origin}${target.pathTemplate}`)
   assert.deepEqual(a, ['POST http://a.example/z', 'GET http://a.example/a', 'GET http://b.example/b'])
   assert.deepEqual(b, a)
-})
-
-test('Phase A runs the deep floor sequentially before any agent dispatch', async (t) => {
-  const { storage } = makeStore(t)
-  const { runId } = await setupApprovedRun(storage, { budgetRequests: 5_000 })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-  const run = storage.run(runId)
-  const origin = run.candidates.find(c => run.approved.includes(c.id))!.origin
-  const assetIds = run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.id)
-  const step = storage.addChainStep(run, {
-    title: 'BOLA matrix probe',
-    hypothesis: 'Cross-persona read differential on the invoice route.',
-    category: 'broken-access-control',
-    priority: 60,
-    targetAssetIds: assetIds,
-    sourceOrigins: [origin],
-  } as never)
-  storage.updateChainStep(step.id, { status: 'ready' })
-
-  const execution = new Execution(storage, { deterministicSweep: true, maxDurationMs: 600_000 })
-  t.after(() => execution.stop())
-  internals(execution).prePhase0SeededSteps.set(laneKey(run), false)
-
-  let releaseFloor: () => void = () => undefined
-  const floor = new Promise<void>(resolve => { releaseFloor = resolve })
-  const floorCalls: Array<{ maxDurationMs?: number }> = []
-  internals(execution).runEngineInvestigation = async (_run, opts = {}) => {
-    floorCalls.push({ maxDurationMs: opts.maxDurationMs })
-    await floor
-  }
-  const dispatched: string[] = []
-  internals(execution).startInvestigationStep = (_run, chainStep) => { dispatched.push(chainStep.id) }
-
-  internals(execution).driveInvestigation(storage.run(runId), [{ id: 'profile', model: 'mock' }])
-  assert.equal(floorCalls.length, 1, 'floor starts first')
-  assert.equal(floorCalls[0].maxDurationMs, 72_000, 'Phase A cap = min(75 s, 12% of wall)')
-  assert.equal(dispatched.length, 0, 'no agent dispatch while the floor is in flight')
-
-  releaseFloor()
-  await delay(20)
-  internals(execution).driveInvestigation(storage.run(runId), [{ id: 'profile', model: 'mock' }])
-  assert.equal(dispatched.length, 1, 'agents dispatch only after Phase A settles')
-})
-
-test('floor lead invariant: emitted det_lead facts are consumed into upgrade steps', async (t) => {
-  const { storage } = makeStore(t)
-  const { runId } = await setupApprovedRun(storage, { budgetRequests: 2_000 })
-  storage.updateRun(runId, { phase: 'investigation', status: 'running' })
-  const run = storage.run(runId)
-  const origin = run.candidates.find(c => run.approved.includes(c.id))!.origin
-  const assignment = storage.makeWorker(run, 'investigation', run.candidates[0], 'floor', 'floor')
-  const claimed = storage.updateWorker(assignment.id, { status: 'running', lease: randomUUID() })!
-
-  for (const [endpoint, method, probeClass] of [
-    ['/api/relay', 'POST', 'ssrf_canary'],
-    ['/api/search', 'GET', 'sqli_boolean'],
-    ['/api/render', 'POST', 'ssti_math'],
-  ] as const) {
-    storage.addFact(run, claimed, {
-      kind: 'note',
-      origin,
-      summary: `Unverified deterministic lead (${probeClass})`,
-      // Post-F3 the lead lane only promotes evidence-backed observations: a denied control or
-      // a concrete near-miss reason. A bare anomaly is deferred, not dispatched.
-      data: {
-        kind: 'det_lead', source: 'deterministic_engine', probeClass, endpoint, method, reason: 'differential',
-        leadEvidenceKind: 'near_miss', verifyFailureReason: 'missing_identifier_binding',
-      },
-    })
-    storage.event(runId, 'deterministic_engine.lead', `lead ${probeClass}`, { endpoint, probeClass })
-  }
-
-  const execution = new Execution(storage)
-  t.after(() => execution.stop())
-  const created = internals(execution).queueDetLeadUpgradeSteps(
-    storage.run(runId),
-    new Set([origin]),
-    Math.max(10, storage.listChainSteps(runId, run.goalRevision).length + 10),
-  )
-  assert.ok(created > 0, 'floor leads become prioritized upgrade assignments')
-  assert.ok(internals(execution).detLeadConsumed.size > 0)
-
-  internals(execution).recordFloorMetrics(runId, 'test')
-  const summary = storage.eventsAfter(runId, 0).filter(event => event.kind === 'deterministic_floor.summary').at(-1)
-  assert.ok(summary, 'final deterministic_floor.summary is emitted')
-  const detail = summary!.detail as Record<string, unknown>
-  for (const key of [
-    'floorConfirmed', 'floorStandaloneExpected', 'preservationRatio', 'agenticConfirmed',
-    'floorLeadsEmitted', 'floorLeadsConsumed', 'laneWallMs', 'floorRequests', 'phaseTimings',
-  ]) {
-    assert.ok(key in detail, `summary exposes ${key}`)
-  }
-  assert.equal(detail.floorLeadsEmitted, 3)
-  assert.ok(Number(detail.floorLeadsConsumed) > 0, 'emitted leads are consumed, not stranded')
 })
 
 test('floor summary metrics survive event-log pagination (deep floor emits >3k events)', async (t) => {

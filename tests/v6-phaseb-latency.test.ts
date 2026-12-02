@@ -10,8 +10,7 @@
  *  3. the settlement nudge still fires at N-2 for every budget;
  *  4. a clean session is returned to the warm pool and reused (one container launch, three
  *     assignments), and `/tmp` is reset between assignments;
- *  5. a paused assignment is requeued when its slot frees instead of starving;
- *  6. provider-stall turns are counted (p50/p90), and one retry is allowed.
+ *  5. provider-stall turns are counted (p50/p90).
  *
  * Fixtures are generic/synthetic: no benchmark/app/route/seed literals.
  */
@@ -22,23 +21,17 @@ import { settlementNudgeTurnFor } from '../src/server/runtime/agent/agent-sessio
 import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
-  MAX_PROVIDER_STALL_RETRIES,
   PROVIDER_STALL_TURN_MS,
   SINGLE_STEP_ASSIGNMENT_MAX_TURNS,
   SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS,
   percentile,
   planAssignmentBudget,
-  providerStallAbortMs,
-  requeueInterruptedAssignments,
-  shouldRetryStalledAssignment,
-  singleStepWallClockMs,
   summarizeTurnLatencies,
 } from '../src/server/execution.ts'
 import {
   WarmWorkerPool,
 } from '../src/server/runtime/sandbox/worker-backend.ts'
 import type { DockerRunner } from '../src/server/runtime/sandbox/worker-backend.ts'
-import { makeStore, setupApprovedRun } from './v4-tier-helpers.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
 
@@ -117,13 +110,6 @@ test('budget: the settlement nudge still fires at N-2 for every budget', () => {
   }
 })
 
-test('budget: the single-step wall override stays inside the turnover window', () => {
-  assert.equal(singleStepWallClockMs({} as NodeJS.ProcessEnv), SINGLE_STEP_ASSIGNMENT_WALL_CLOCK_MS)
-  assert.equal(singleStepWallClockMs({ KOVO_SINGLE_STEP_WALL_CLOCK_MS: '78000' } as NodeJS.ProcessEnv), 78_000)
-  assert.equal(singleStepWallClockMs({ KOVO_SINGLE_STEP_WALL_CLOCK_MS: '5000' } as NodeJS.ProcessEnv), 30_000)
-  assert.equal(singleStepWallClockMs({ KOVO_SINGLE_STEP_WALL_CLOCK_MS: '900000' } as NodeJS.ProcessEnv), 120_000)
-})
-
 // ============================================================================
 // 2. Provider-stall accounting
 // ============================================================================
@@ -143,23 +129,6 @@ test('stall: nearest-rank percentile clamps without inventing samples', () => {
   assert.equal(percentile([10], 90), 10)
   assert.equal(percentile([10, 20, 30, 40], 50), 20)
   assert.equal(percentile([10, 20, 30, 40], 90), 40)
-})
-
-test('stall: the abort threshold scales with the median but never below the floor', () => {
-  // No trusted baseline yet: a cold prompt gets the longer cold threshold.
-  assert.equal(providerStallAbortMs(0, 0), 90_000)
-  assert.equal(providerStallAbortMs(2_000, 2), 90_000)
-  assert.equal(providerStallAbortMs(2_000, 3), 45_000)
-  assert.equal(providerStallAbortMs(10_000, 3), 45_000)
-  assert.equal(providerStallAbortMs(13_000, 5), 52_000)
-  assert.equal(providerStallAbortMs(60_000, 8), 75_000, 'ceiling: never wait more than the ceiling')
-})
-
-test('stall: exactly one retry is allowed', () => {
-  assert.equal(MAX_PROVIDER_STALL_RETRIES, 1)
-  assert.equal(shouldRetryStalledAssignment(0), true)
-  assert.equal(shouldRetryStalledAssignment(1), false)
-  assert.equal(shouldRetryStalledAssignment(3), false)
 })
 
 // ============================================================================
@@ -238,55 +207,4 @@ test('warm pool: a container that is still running is removed, never parked', as
   assert.equal(await pool.release(name!), false)
   assert.ok(calls.some(call => call[1] === 'rm'), 'a non-stopped container is force-removed')
   await pool.close()
-})
-
-// ============================================================================
-// 4. Queue drain: paused assignment resumes when a slot frees
-// ============================================================================
-
-test('queue drain: a paused running step is requeued and its dead assignment retired', async t => {
-  const { storage } = makeStore(t)
-  const { runId, assetIds } = await setupApprovedRun(storage)
-  const run = storage.run(runId)
-  const step = storage.addChainStep(run, {
-    title: 'Investigate items resource',
-    hypothesis: 'Probe the named route for a differential.',
-    targetAssetIds: assetIds,
-    sourceOrigins: [origin],
-  })
-  storage.updateChainStep(step.id, { status: 'running' })
-  const worker = storage.makeWorker(run, 'investigation', undefined, step.title, step.hypothesis, { stepId: step.id })
-  storage.updateWorker(worker.id, { status: 'paused' })
-
-  const recovered = requeueInterruptedAssignments(storage, run)
-  assert.equal(recovered, 1, 'the paused assignment is drained exactly once')
-
-  const after = storage.listChainSteps(runId).find(s => s.id === step.id)!
-  assert.equal(after.status, 'ready', 'the step is dispatchable again')
-  assert.equal(after.assignedWorkerId, null, 'the dead assignment no longer owns the step')
-  assert.equal(storage.worker(worker.id).status, 'canceled')
-
-  const drained = storage.eventsAfter(runId, 0, 50).filter(event => event.kind === 'worker.requeued')
-  assert.equal(drained.length, 1)
-  assert.equal(drained[0].detail?.stepId, step.id)
-
-  // Idempotent: a second drain finds nothing to recover and does not double-count.
-  assert.equal(requeueInterruptedAssignments(storage, run), 0)
-})
-
-test('queue drain: a live running assignment is not stolen by the drain', async t => {
-  const { storage } = makeStore(t)
-  const { runId, assetIds } = await setupApprovedRun(storage)
-  const run = storage.run(runId)
-  const step = storage.addChainStep(run, {
-    title: 'Investigate live resource',
-    hypothesis: 'Probe the named route.',
-    targetAssetIds: assetIds,
-    sourceOrigins: [origin],
-  })
-  storage.updateChainStep(step.id, { status: 'running' })
-  const worker = storage.makeWorker(run, 'investigation', undefined, step.title, step.hypothesis, { stepId: step.id })
-  storage.updateWorker(worker.id, { status: 'running' })
-  assert.equal(requeueInterruptedAssignments(storage, run), 0)
-  assert.equal(storage.worker(worker.id).status, 'running')
 })

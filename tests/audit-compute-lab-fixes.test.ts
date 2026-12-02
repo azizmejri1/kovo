@@ -6,8 +6,7 @@
  *         Phase-0 / snapshot / JS / HTML / OpenAPI / ProgramGraph async entrypoints route through it.
  *   - H4: ContainerSupervisor.recoverAll() skips mid-boot runs (inFlightBootIds), inspects active/
  *         orphaned SQLite & persisted container refs before wiping, and exposes recoverOnStartup().
- *   - M-3a: ExecReconPlanner.clearRunState() evicts all 14 per-run Maps/Sets and
- *           enqueueHopContinuationOnRotation() hoists paged listFacts() past 500 facts.
+ *   - M-3a: ExecReconPlanner.clearRunState() evicts per-run planner Maps/Sets for one run only.
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -504,13 +503,12 @@ test('H4: recoverAll() & recoverOnStartup() skip mid-boot runs while reaping cra
 })
 
 // ============================================================================
-// M-3a: ExecReconPlanner.clearRunState() + hoisted >500-fact continuation dedup
+// M-3a: ExecReconPlanner.clearRunState() per-run eviction
 // ============================================================================
 
-test('M-3a: ExecReconPlanner.clearRunState() evicts all per-run maps and continuation dedup handles >500 facts in one hoisted pass', async t => {
+test('M-3a: ExecReconPlanner.clearRunState() evicts per-run planner state for one run only and on terminal transition', async t => {
   const { storage: store } = makeStore(t)
   const { run: run1 } = await setupApprovedRun(store, { seeds: ['https://m3a-one.example.invalid'], environment: 'public' })
-  const asset1 = run1.candidates[0]!
   const { run: run2 } = await setupApprovedRun(store, { seeds: ['https://m3a-two.example.invalid'], environment: 'public' })
 
   const host: ExecReconPlannerHost = {
@@ -541,7 +539,6 @@ test('M-3a: ExecReconPlanner.clearRunState() evicts all per-run maps and continu
     notifyCheckpoint: () => undefined,
     seedCodeToRuntimeLeads: () => 0,
     correlateSpecDependencies: async () => undefined,
-    runSourceFirstCodeAudit: async () => ({ suspects: [], stepsCreated: [] }),
     baselineFinding: () => undefined,
     saveBaselineFinding: () => undefined,
     completeWorker: () => undefined,
@@ -561,178 +558,38 @@ test('M-3a: ExecReconPlanner.clearRunState() evicts all per-run maps and continu
 
   const planner = new ExecReconPlanner(host)
 
-  // 1. Seed 550 filler facts, then add a hop_checkpoint fact past the 500-fact mark
-  const adminWorker = store.makeWorker(run1, 'investigation', asset1, 'recon', 'recon', { sourceOrigins: [asset1.origin] })
-  const fillerIds: string[] = []
-  for (let i = 0; i < 550; i += 1) {
-    const f = store.addFact(run1, adminWorker, {
-      origin: asset1.origin,
-      kind: 'note',
-      summary: `filler-${i}`,
-      data: { idx: i },
-    })
-    fillerIds.push(f.id)
-  }
-
-  const sealedHandle = 'cap:hop_gt500:derived_token'
-  store.capabilityLedger(run1.id).addCapability({
-    capId: sealedHandle,
-    kind: 'identity_session',
-    provenance: 'derived_hop',
-    tenantScope: 'org_a',
-    actorPersona: 'user_a',
-    serviceOrigin: asset1.origin,
-    surface: 'http',
-    artifactDigest: 'a'.repeat(64),
-    artifactSummary: 'Hop 1 derived token',
-    createdAtMs: 1000,
-  })
-  const cpFact = store.addFact(run1, adminWorker, {
-    origin: asset1.origin,
-    kind: 'note',
-    summary: 'hop checkpoint past 500 facts',
-    data: {
-      source: 'host:planner',
-      subkind: 'hop_checkpoint',
-      checkpointCapId: sealedHandle,
-      checkpointBrief: {
-        schema: 'v8.hop_checkpoint.v1',
-        branchKey: 'branch-500',
-        depth: 1,
-        targetHop: 3,
-        mode: 'pivot',
-        evi: 1,
-        verifiedHops: [],
-        capabilityHandles: [sealedHandle],
-        nextGoal: {
-          targetSurfaceKey: `${asset1.origin}|http|/admin`,
-          surface: 'http',
-          service: asset1.origin,
-          endpoint: '/admin',
-          hypothesisClass: 'authz',
-          goal: 'Pivot',
-        },
-        doNotRediscover: true,
-      },
-    },
-  })
-
-  const rootStep = store.addChainStep(run1, {
-    title: 'Root chain step',
-    hypothesis: 'Test chain',
-    category: 'authz',
-    priority: 90,
-    targetAssetIds: [asset1.id],
-    skills: ['multihop-chains'],
-    dependsOnFactIds: [],
-    sourceOrigins: [asset1.origin],
-  })
-  const contStep = store.addChainStep(run1, {
-    title: 'Root chain step [continuation #1]',
-    hypothesis: 'Continue chain',
-    category: 'authz',
-    priority: 90,
-    targetAssetIds: [asset1.id],
-    skills: ['multihop-chains', 'chain_continuation:1'],
-    dependsOnFactIds: [fillerIds[0]!, fillerIds[1]!, fillerIds[2]!, fillerIds[3]!, cpFact.id],
-    dependsOnStepIds: [rootStep.id],
-    sourceOrigins: [asset1.origin],
-  })
-  const contWorker = store.makeWorker(run1, 'investigation', asset1, contStep.title, contStep.hypothesis, {
-    stepId: contStep.id,
-    sourceOrigins: [asset1.origin],
-  })
-
-  let listFactsCalls = 0
-  const origListFacts = store.listFacts.bind(store)
-  store.listFacts = ((...args: Parameters<Store['listFacts']>) => {
-    listFactsCalls += 1
-    return origListFacts(...args)
-  }) as Store['listFacts']
-
-  const dedupResult = planner.enqueueHopContinuationOnRotation({
-    run: store.run(run1.id),
-    step: contStep,
-    assignment: contWorker,
-    targetOrigins: [asset1.origin],
-    confirmed: false,
-    partialSummary: '[partial] Re-observed inherited handle',
-    recordedFacts: [],
-    recordedExchanges: [],
-    sealedCapHandles: [sealedHandle],
-    trigger: 'sealed_handle_exit',
-  })
-  store.listFacts = origListFacts
-
-  assert.equal(dedupResult.enqueued, false)
-  assert.equal(dedupResult.reason, 'duplicate_sealed_handles', 'must find checkpoint fact beyond 500 facts')
-  assert.ok(listFactsCalls <= 2, `expected hoisted paging (<=2 calls for 551 facts), got ${listFactsCalls}`)
-
-  // 2. Populate all 14 per-run Maps/Sets on planner for run1 AND run2, then verify clearRunState(run1.id)
+  // Populate the surviving per-run Maps/Sets on planner for run1 AND run2, then verify clearRunState(run1.id)
   planner.frontierControllerFor(run1.id)
   planner.frontierControllerFor(run2.id)
   const priv = planner as unknown as {
-    plannerEmptyRounds: Map<string, number>
-    plannerDryRounds: Map<string, number>
-    plannerCompletedAtLastRound: Map<string, number>
-    plannerEvidenceFrontier: Map<string, { confirmed: number; primitives: number }>
     frontierControllers: Map<string, unknown>
     persistedStepCheckpoints: Map<string, unknown>
     invariantsSeededRuns: Set<string>
     wave1InvariantChainsPromoted: Set<string>
-    emittedSealedHandleSets: Map<string, Set<string>>
-    plannerSeenCausalEdges: Map<string, Set<string>>
-    detLeadStepKeys: Set<string>
-    detLeadGateRejected: Set<string>
-    cappedLeadReported: Set<string>
-    tierAStepKeys: Set<string>
     stepIdsByRun: Map<string, Set<string>>
   }
-  priv.plannerEmptyRounds.set(run1.id, 1)
-  priv.plannerDryRounds.set(run1.id, 1)
-  priv.plannerCompletedAtLastRound.set(run1.id, 1)
-  priv.plannerEvidenceFrontier.set(run1.id, { confirmed: 0, primitives: 0 })
   priv.invariantsSeededRuns.add(run1.id)
   priv.wave1InvariantChainsPromoted.add(run1.id)
-  priv.emittedSealedHandleSets.set(`${run1.id}:${rootStep.id}`, new Set(['sig1']))
-  priv.plannerSeenCausalEdges.set(run1.id, new Set(['edge1']))
-  priv.detLeadStepKeys.add(`${run1.id}\0GET /a|authz`)
-  priv.detLeadGateRejected.add(`${run1.id}\0f1`)
-  priv.cappedLeadReported.add(`${run1.id}\0f2`)
-  priv.tierAStepKeys.add(`${run1.id}\0GET /b|authz`)
-  priv.persistedStepCheckpoints.set('step-run1', { checkpointCapId: sealedHandle })
+  priv.persistedStepCheckpoints.set('step-run1', { checkpointCapId: 'cap:hop_r1:1' })
   priv.stepIdsByRun.set(run1.id, new Set(['step-run1']))
 
-  priv.plannerEmptyRounds.set(run2.id, 2)
   priv.persistedStepCheckpoints.set('step-run2', { checkpointCapId: 'cap:hop_r2:1' })
   priv.stepIdsByRun.set(run2.id, new Set(['step-run2']))
 
   planner.clearRunState(run1.id)
 
-  assert.equal(priv.plannerEmptyRounds.has(run1.id), false)
-  assert.equal(priv.plannerDryRounds.has(run1.id), false)
-  assert.equal(priv.plannerCompletedAtLastRound.has(run1.id), false)
-  assert.equal(priv.plannerEvidenceFrontier.has(run1.id), false)
   assert.equal(priv.frontierControllers.has(run1.id), false)
   assert.equal(priv.persistedStepCheckpoints.has('step-run1'), false)
   assert.equal(priv.invariantsSeededRuns.has(run1.id), false)
   assert.equal(priv.wave1InvariantChainsPromoted.has(run1.id), false)
-  assert.equal(priv.emittedSealedHandleSets.has(`${run1.id}:${rootStep.id}`), false)
-  assert.equal(priv.plannerSeenCausalEdges.has(run1.id), false)
-  assert.equal(priv.detLeadStepKeys.has(`${run1.id}\0GET /a|authz`), false)
-  assert.equal(priv.detLeadGateRejected.has(`${run1.id}\0f1`), false)
-  assert.equal(priv.cappedLeadReported.has(`${run1.id}\0f2`), false)
-  assert.equal(priv.tierAStepKeys.has(`${run1.id}\0GET /b|authz`), false)
 
   // run2 state must stay intact
   assert.equal(priv.frontierControllers.has(run2.id), true)
-  assert.equal(priv.plannerEmptyRounds.get(run2.id), 2)
   assert.equal(priv.persistedStepCheckpoints.has('step-run2'), true)
 
   // Terminal run transition automatically triggers clearRunState via lifecycle subscription
   store.command({ requestId: randomUUID(), runId: run2.id, action: 'stop' })
   await new Promise(resolvePromise => setTimeout(resolvePromise, 25))
   assert.equal(priv.frontierControllers.has(run2.id), false)
-  assert.equal(priv.plannerEmptyRounds.has(run2.id), false)
   assert.equal(priv.persistedStepCheckpoints.has('step-run2'), false)
 })
