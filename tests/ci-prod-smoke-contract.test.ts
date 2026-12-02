@@ -353,6 +353,20 @@ test('docker-compose.yml runs kovo with chromium-seccomp.json, no-new-privileges
   assert.doesNotMatch(raw, /seccomp[=:]unconfined|SYS_ADMIN|privileged:\s*true|--no-sandbox/)
 })
 
+test('README Docker Compose quickstart fetches docker-compose.yml AND docker/chromium-seccomp.json before compose up', () => {
+  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
+  const block = [...readme.matchAll(/```sh\n([\s\S]*?)```/g)].map(m => m[1]!).find(b => b.includes('docker compose up --pull always'))
+  assert.ok(block, 'README must have a copy-pasteable `docker compose up --pull always` quickstart block')
+  const raw = 'https://raw.githubusercontent.com/kovo-sh/kovo/main/'
+  const composeAt = block.indexOf(`${raw}docker-compose.yml`)
+  const seccompAt = block.indexOf(`--create-dirs -o docker/chromium-seccomp.json ${raw}docker/chromium-seccomp.json`)
+  const upAt = block.indexOf('docker compose up')
+  assert.ok(composeAt >= 0, 'quickstart must download docker-compose.yml')
+  assert.ok(seccompAt >= 0, 'quickstart must download the seccomp profile to the compose-relative ./docker/chromium-seccomp.json')
+  assert.ok(composeAt < upAt && seccompAt < upAt, 'both downloads must precede docker compose up')
+  assert.match(block, /curl -fsSL/, 'downloads must fail on HTTP errors (-f) instead of writing an error page')
+})
+
 test('docker-prod-smoke.sh boots with the compose hardening and runs the chromiumSandbox: true browser-sandbox-e2e leg', () => {
   const script = readFileSync(SCRIPT_PATH, 'utf8')
 

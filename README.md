@@ -72,9 +72,12 @@ First pentest in five minutes—run with Docker Compose (recommended) or build f
 Runs Kovo as two unprivileged containers (`kovo` + `docker-socket-proxy`, no `--privileged` and no Docker-in-Docker) using prebuilt multi-arch (`linux/amd64`, `linux/arm64`) images from GHCR:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/kovo-sh/kovo/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/kovo-sh/kovo/main/docker-compose.yml && \
+curl -fsSL --create-dirs -o docker/chromium-seccomp.json https://raw.githubusercontent.com/kovo-sh/kovo/main/docker/chromium-seccomp.json && \
 docker compose up --pull always
 ```
+
+The compose file loads its Chromium sandbox profile from `./docker/chromium-seccomp.json`, so fetch both files into the same directory.
 
 `--pull always` fetches the latest `ghcr.io/kovo-sh/kovo:latest` on every start; the hardened `ghcr.io/kovo-sh/kovo-worker` image is pulled automatically on first run (`KOVO_WORKER_AUTO_PULL=1`).
 
