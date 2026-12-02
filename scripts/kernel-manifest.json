@@ -18,6 +18,7 @@
     "src/server/kernel/invariants/crypto-forgery.ts",
     "src/server/kernel/invariants/index.ts",
     "src/server/kernel/invariants/state-witness.ts",
+    "src/server/kernel/invariants/victim-setup-idor.ts",
     "src/server/kernel/oracles/effect-typing.ts",
     "src/server/kernel/oracles/sca-corroborated-cve.ts",
     "src/server/kernel/oracles/signed-url-upload-policy.ts",
@@ -235,6 +236,16 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/proof-receipt.ts::verifyReceipt",
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/kernel/invariants/victim-setup-idor.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
         "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
     },

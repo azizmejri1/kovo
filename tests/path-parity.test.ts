@@ -950,7 +950,7 @@ function buildCompositeFixture(c: ParityCase, origin: string): {
         claimedImpact: comp.claimedDelta,
         summary: comp.claimedDelta,
         preChainControlExchangeIds: comp.preChainControlIds ?? (hop2Ctl ? [hop2Ctl.id] : []),
-        postChainReadbackExchangeIds: [],
+        postChainReadbackExchangeIds: comp.postChainReadbackIds ?? [],
       },
       replayMode: 'fresh_clean_replay',
     }
