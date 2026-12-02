@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -509,7 +510,10 @@ test('git hardening enforces shallow --depth 1, disables hooks/submodules/file p
   })
   assert.equal(evilRepos.length, 1)
   const evilFinalDir = join(evilRoot, 'acme', 'evil-symlink')
-  assert.equal(evilRepos[0]!.localPath, evilFinalDir)
+  // Compare realpaths: TMPDIR may contain a symlinked prefix that the sync resolves.
+  const evilLocalPath = evilRepos[0]!.localPath
+  assert.ok(evilLocalPath, 'synced repo exposes a localPath')
+  assert.equal(realpathSync(evilLocalPath), realpathSync(evilFinalDir))
   assert.equal(existsSync(join(evilFinalDir, 'leak.txt')), false, 'escaping mode-120000 placeholder must be deleted')
   assert.equal(existsSync(join(evilFinalDir, '.claude')), false, 'escaping mode-120000 placeholder must be deleted')
   assert.deepEqual(listOsSymlinks(evilFinalDir), [], 'no OS symlink may survive in finalDir')
@@ -523,8 +527,8 @@ test('git hardening enforces shallow --depth 1, disables hooks/submodules/file p
   }
   const escapeWarning = evilRepos[0]!.warnings.find(w => /Stripped 2 symlink\(s\) escaping checkout root/.test(w))
   assert.ok(escapeWarning, `expected escaping-symlink warning, got: ${JSON.stringify(evilRepos[0]!.warnings)}`)
-  assert.match(escapeWarning!, /\.claude/)
-  assert.match(escapeWarning!, /leak\.txt/)
+  assert.ok(escapeWarning!.includes('.claude'), 'warning names the stripped .claude link')
+  assert.ok(escapeWarning!.includes('leak.txt'), 'warning names the stripped leak.txt link')
 
   // 5. verifyAndStripRepoSymlinks strips in-tree OS symlinks unconditionally and rejects out-of-tree OS symlinks
   const treeA = join(work, 'tree-intree')
