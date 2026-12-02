@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import ts from 'typescript'
+import { DEFAULT_SCAN_MODE_GOAL_TITLES, runLabel } from '../src/components/run/format.ts'
 import { newRun, runCommand } from '../src/domain.ts'
 import { Store } from '../src/server/store.ts'
 
@@ -299,7 +300,8 @@ test('UI components wire Leases popover, inline RunHeader rename, ProjectOvervie
   assert.match(headerSrc, /extend_approval_lease/, 'Leases UI must invoke extend_approval_lease')
   assert.match(headerSrc, /rename_run/, 'RunHeader must invoke rename_run for inline run renaming')
   assert.match(headerSrc, /aria-label="Run label"/, 'RunHeader inline rename input must have accessible label')
-  assert.match(headerSrc, /r\.label \|\| r\.goal/, 'RunHeader must render r.label || r.goal')
+  // Title formatting itself is covered behaviorally by the runLabel tests below.
+  assert.match(headerSrc, /runLabel\(r\.goal, r\.label\)/, 'RunHeader must render runLabel(r.goal, r.label)')
 
   const coordinatorSrc = readFileSync(join(REPO_ROOT, 'src/components/run/coordinator.tsx'), 'utf8')
   assert.match(coordinatorSrc, /m\.role !== 'coordinator' && m\.role !== 'system' && m\.state !== 'retired'/)
@@ -318,4 +320,57 @@ test('UI components wire Leases popover, inline RunHeader rename, ProjectOvervie
   assert.match(actionsSrc, /export const renameRunAction/)
   assert.match(actionsSrc, /export const listProjectRunLabelsAction/)
   assert.match(actionsSrc, /export const getRunRerunPresetAction/)
+})
+
+test('runLabel is the single run-title formatter: label first, concise built-in scan-mode titles, custom goals clipped', () => {
+  const autonomousGoal = [...DEFAULT_SCAN_MODE_GOAL_TITLES.entries()].find(([, title]) => title === 'Autonomous Scan')![0]
+  assert.equal(runLabel(autonomousGoal), 'Autonomous Scan')
+  assert.equal(runLabel(`  ${autonomousGoal}  `, null), 'Autonomous Scan')
+  assert.equal(runLabel(autonomousGoal, '  Nightly prod sweep '), 'Nightly prod sweep', 'explicit label wins')
+  assert.equal(runLabel(autonomousGoal, '   '), 'Autonomous Scan', 'blank label falls through')
+  assert.deepEqual([...DEFAULT_SCAN_MODE_GOAL_TITLES.values()].sort(), ['Autonomous Scan', 'Passive Scan', 'Supervised Scan'])
+  for (const goal of DEFAULT_SCAN_MODE_GOAL_TITLES.keys()) assert.ok(runLabel(goal).length <= 16)
+
+  // Custom goals are preserved (first clause), URLs survive, and long goals clip at a word boundary.
+  assert.equal(runLabel('check https://app.example.com/billing for IDOR. Then report.'), 'Check https://app.example.com/billing for IDOR')
+  assert.equal(runLabel('Perform a strictly defensive, non-destructive review of auth'), 'Review of auth')
+  const long = runLabel('verify '.repeat(30).trim())
+  assert.ok(long.length <= 81 && long.endsWith('…'), long)
+  assert.ok(!/\s…$/.test(long))
+  assert.equal(runLabel(null), '')
+  assert.equal(runLabel(undefined, undefined), '')
+})
+
+test('DEFAULT_SCAN_MODE_GOAL_TITLES stays in sync with the New-run sheet and consent presets (drift guard)', () => {
+  const goalsIn = (rel: string, re: RegExp) => [...readFileSync(join(REPO_ROOT, rel), 'utf8').matchAll(re)].map(m => m[1]!)
+  const sheetGoals = goalsIn('src/components/project/ProjectNewRunSheet.tsx', /^\s+goal: '([^']+)',$/gm)
+  const sheetLabels = goalsIn('src/components/project/ProjectNewRunSheet.tsx', /^\s+label: '([^']+ Scan)',$/gm)
+  assert.equal(sheetGoals.length, 3, 'ProjectNewRunSheet SCAN_MODES must define 3 preset goals')
+  assert.deepEqual(sheetGoals.map(g => DEFAULT_SCAN_MODE_GOAL_TITLES.get(g)), sheetLabels, 'each preset goal maps to its mode label')
+
+  const consentSrc = readFileSync(join(REPO_ROOT, 'src/components/run/views/consent.tsx'), 'utf8')
+  const consentBlock = consentSrc.match(/DEFAULT_SCAN_MODE_GOALS[^=]*= new Set\(\[([\s\S]*?)\]\)/)
+  assert.ok(consentBlock, 'consent.tsx DEFAULT_SCAN_MODE_GOALS set must exist')
+  const consentGoals = [...consentBlock[1]!.matchAll(/'([^']+)'/g)].map(m => m[1]!)
+  assert.deepEqual([...consentGoals].sort(), [...DEFAULT_SCAN_MODE_GOAL_TITLES.keys()].sort())
+})
+
+test('runLabel never surfaces a raw preset goal paragraph for any label-fallback shape the run lists pass', () => {
+  // RunHeader / ProjectOverviewTab / ProjectRunsTab call runLabel(goal, labels[id] || run.label):
+  // every "no label" shape must fall through to the concise preset title, never the raw goal.
+  for (const [goal, title] of DEFAULT_SCAN_MODE_GOAL_TITLES) {
+    assert.ok(goal.length > title.length, 'preset goals are long paragraphs')
+    for (const missing of [undefined, null, '', '  \t ']) {
+      const shown = runLabel(goal, missing)
+      assert.equal(shown, title)
+      assert.notEqual(shown, goal)
+    }
+    assert.equal(runLabel(goal, 'Renamed run'), 'Renamed run', 'a rename always wins over the preset title')
+  }
+  // Custom (non-preset) goals: the title is a clipped first clause, never the full paragraph.
+  const paragraph = 'Investigate the billing export endpoints for broken object-level authorization across tenants. Include CSV downloads, scheduled reports, and the admin audit log viewer.'
+  const shown = runLabel(paragraph, null)
+  assert.notEqual(shown, paragraph)
+  assert.equal(shown, 'Investigate the billing export endpoints for broken object-level authorization…')
+  assert.ok(shown.length <= 81)
 })

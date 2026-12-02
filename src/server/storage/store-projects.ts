@@ -672,7 +672,26 @@ export class ProjectsRepository {
       const origin = assetOriginForEnvironment(project.environment).parse(input.origin)
       const includeSubdomains = project.environment === 'public' && !input.thirdParty && Boolean(input.includeSubdomains)
       const candidate = this.saveCandidate(project.id, { ...input, origin, includeSubdomains })
-      return { id: candidate.id }
+      // `addProjectAsset` is the operator's explicit Inventory → Add host action (discovery and
+      // DNS import go through `saveCandidate` directly), so a first-party host the operator typed
+      // in is approved into the project default scope — matching project seeds (createProject /
+      // updateProject). Third-party hosts stay under Needs approval until explicitly toggled.
+      const approved = !candidate.thirdParty
+      if (approved && !project.defaultScope.includes(candidate.origin)) {
+        this.session.db.update(tables.projects)
+          .set({ defaultScope: [...project.defaultScope, candidate.origin] })
+          .where(eq(tables.projects.id, project.id))
+          .run()
+        this.session.event(null, 'inventory.asset_scope_updated', `Approved manually added host ${candidate.origin}.`, {
+          projectId: project.id,
+          assetId: candidate.id,
+          origin: candidate.origin,
+          thirdParty: candidate.thirdParty,
+          includeSubdomains: Boolean(candidate.includeSubdomains),
+          approvedInDefaultScope: true,
+        })
+      }
+      return { id: candidate.id, approvedInDefaultScope: approved }
     })
   }
 

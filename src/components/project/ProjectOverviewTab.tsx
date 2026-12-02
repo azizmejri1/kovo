@@ -4,6 +4,7 @@ import { createRun, removeRun } from '../../actions.ts'
 import { getRunRerunPresetAction, listProjectRunLabelsAction } from '../../actions-run-controls.ts'
 import { cn } from '../../lib/cn.ts'
 import { isRunDeleteBlocked, isRunInProgress } from '../../shared/run-status.ts'
+import { runLabel } from '../run/format.ts'
 import { Icon } from '../run/icons.tsx'
 import { runStatusLabel } from '../run/meta.ts'
 import { formatCount, formatUsd, lifecycleBreakdown, phaseNames, runLifecycleMeta, runLifecycleOf, runModeMeta, runModeOf } from '../run-state.ts'
@@ -238,7 +239,7 @@ export function ProjectOverviewTab({ data, onSelectTab, onNewRun }: Props) {
   }, [project.id, runIdsKey])
 
   const displayRunLabel = (run: ProjectLoaderData['runs'][number]): string =>
-    runLabels[run.id] || (run as { label?: string | null }).label || run.goal
+    runLabel(run.goal, runLabels[run.id] || (run as { label?: string | null }).label)
 
   // No enabled model profile: Re-run opens the in-place quick-add sheet, then re-runs once saved.
   const pendingRerunRef = useRef<ProjectLoaderData['runs'][number] | null>(null)

@@ -23,7 +23,7 @@ import { Dialog, DialogContent, DialogTitle } from '../ui/dialog.tsx'
 import { useRun, useRunModel } from './data.tsx'
 import type { Command } from './data.tsx'
 import { HostLabel, Tag } from './display.tsx'
-import { fmtAgo, fmtDur, fmtFullDateTime, fmtN, fmtTime, fmtUsd, host, plural, short } from './format.ts'
+import { fmtAgo, fmtDur, fmtFullDateTime, fmtN, fmtTime, fmtUsd, host, plural, runLabel, short } from './format.ts'
 import { StatusGlyph, TierBars } from './glyphs.tsx'
 import { Icon } from './icons.tsx'
 import type { IconName } from './icons.tsx'
@@ -192,6 +192,7 @@ export function RunHeader() {
   const navigate = useNavigate()
   const router = useRouter()
   const r = detail.run
+  const runTitle = runLabel(r.goal, r.label)
   const [pop, setPop] = useState<Popover>(null)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [editingLabel, setEditingLabel] = useState(false)
@@ -304,7 +305,7 @@ export function RunHeader() {
             className={cn(RW.fieldInput, 'h-7 min-w-[160px] max-w-[420px] flex-1')}
             value={labelDraft}
             maxLength={160}
-            placeholder={r.goal}
+            placeholder={runLabel(r.goal)}
             aria-label="Run label"
             autoFocus
             onChange={e => setLabelDraft(e.target.value)}
@@ -333,13 +334,13 @@ export function RunHeader() {
         <div className="flex min-w-[140px] flex-1 items-center gap-1" data-testid="run-title">
           <span
             className="min-w-0 cursor-default truncate font-medium text-fg"
-            title={r.label ? `${r.label} — Goal: ${r.goal}` : r.goal}
+            title={runTitle !== r.goal ? `${runTitle} — Goal: ${r.goal}` : r.goal}
             onDoubleClick={() => {
               setLabelDraft(r.label ?? '')
               setEditingLabel(true)
             }}
           >
-            {r.label || r.goal}
+            {runTitle}
           </span>
           <button
             type="button"
@@ -871,7 +872,7 @@ function DeleteRunDialog({ open, activity: activityIn, hasRunningLab, onClose, o
           Permanently delete this run and all of its findings, HTTP traffic, reports, and artifacts. This cannot be undone.
         </p>
         <div className="flex flex-col gap-1.5 rounded-lg border border-line bg-sunk px-3 py-2.5">
-          <div className="line-clamp-2 text-[13px] font-medium text-fg" title={r.goal}>{r.label || r.goal}</div>
+          <div className="line-clamp-2 text-[13px] font-medium text-fg" title={r.goal}>{runLabel(r.goal, r.label)}</div>
           <div className="num flex flex-wrap items-center gap-1.5 text-[12px] text-fg-subtle">
             <StatusGlyph status={r.status} />
             <span>{runStatusLabel(r.status)}</span>

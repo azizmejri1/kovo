@@ -171,6 +171,55 @@ function withSqlite<T>(dataDir: string, fn: (db: DatabaseSync) => T): T {
 
 describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Default Sync', { timeout: 120_000 }, () => {
   describe('Store transactional bulk inventory operations', () => {
+    it('manual Inventory → Add host auto-approves first-party hosts and leaves third-party hosts under Needs approval', t => {
+      const dir = mkdtempSync(join(tmpdir(), 'kovo-manual-add-'))
+      t.after(() => rmSync(dir, { recursive: true, force: true }))
+      const store = new Store(dir, { ftsMode: 'preview' })
+      t.after(() => store.close())
+
+      const proj = store.createProject({
+        requestId: randomUUID(),
+        name: 'Manual Add Project',
+        seeds: ['https://app.gamma.example'],
+        environment: 'public',
+        includeSubdomains: false,
+      })
+      const firstParty = store.addProjectAsset({
+        requestId: randomUUID(),
+        projectId: proj.id,
+        origin: 'https://academy.gamma.example',
+        source: 'Manual entry',
+        thirdParty: false,
+        includeSubdomains: false,
+      })
+      assert.equal(firstParty.approvedInDefaultScope, true)
+      const thirdParty = store.addProjectAsset({
+        requestId: randomUUID(),
+        projectId: proj.id,
+        origin: 'https://cdn.vendor.example',
+        source: 'Manual entry',
+        thirdParty: true,
+        includeSubdomains: false,
+      })
+      assert.equal(thirdParty.approvedInDefaultScope, false)
+      // Re-adding the same first-party host is idempotent (no duplicate scope entry).
+      store.addProjectAsset({
+        requestId: randomUUID(),
+        projectId: proj.id,
+        origin: 'https://academy.gamma.example',
+        source: 'Manual entry',
+        thirdParty: false,
+        includeSubdomains: false,
+      })
+      assert.deepEqual(store.project(proj.id).defaultScope, ['https://app.gamma.example', 'https://academy.gamma.example'])
+
+      const events = store.client.prepare(
+        `SELECT detail FROM events WHERE kind = 'inventory.asset_scope_updated'`,
+      ).all() as Array<{ detail: string }>
+      assert.equal(events.length, 1, 'exactly one audit event for the single newly approved host')
+      assert.equal(JSON.parse(events[0]!.detail).origin, 'https://academy.gamma.example')
+    })
+
     it('bulkUpdateProjectAssetScope approves/unapproves 20 hosts in 1 transaction with 1 audit event and ignores cross-project IDs', t => {
       const dir = mkdtempSync(join(tmpdir(), 'kovo-bulk-store-'))
       t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -192,11 +241,11 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
         includeSubdomains: false,
       })
 
+      // Discovered (not operator-added) hosts land via `saveCandidate` and start under Needs approval;
+      // `addProjectAsset` is the manual Inventory → Add host action, which auto-approves first-party hosts.
       const addedIdsA: string[] = []
       for (let i = 1; i <= 20; i += 1) {
-        const res = store.addProjectAsset({
-          requestId: randomUUID(),
-          projectId: projA.id,
+        const res = store.projectsRepo.saveCandidate(projA.id, {
           origin: `https://svc-${i}.alpha.example`,
           source: 'phase0_subdomain_discovery',
           thirdParty: i > 18,
@@ -204,6 +253,7 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
         })
         addedIdsA.push(res.id)
       }
+      assert.deepEqual(store.project(projA.id).defaultScope, ['https://app.alpha.example'], 'discovered hosts must start unapproved')
       const foreignAssetB = store.addProjectAsset({
         requestId: randomUUID(),
         projectId: projB.id,
@@ -244,8 +294,10 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
       assert.equal(thirdPartyEnabled.length, 0)
 
       // Verify Project B was completely untouched
+      // (secret.beta was approved at manual add time — Inventory → Add host auto-approves first-party
+      // hosts — and Project A's bulk operations must leave that untouched.)
       const detailB = store.projectDetail(projB.id)
-      assert.deepEqual(detailB.project.defaultScope, ['https://app.beta.example'])
+      assert.deepEqual(detailB.project.defaultScope, ['https://app.beta.example', 'https://secret.beta.example'])
       assert.equal(detailB.assets.length, 2)
 
       // Verify exactly 1 bulk audit event emitted for the 20-host approval
