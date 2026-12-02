@@ -86,7 +86,7 @@
       "wave": "W1",
       "shimExpiresWave": "W4-D",
       "kind": "move",
-      "astFingerprint": "77a504fcf88915e919437fc9e176aafc7ac353aa48f8443a3cf8af11b05cd8ca"
+      "astFingerprint": "3b227e60f3237ae067779348d50c667ae7aaf09650052fca916212cff449c363"
     },
     {
       "from": "src/server/scoped-browser.ts",
