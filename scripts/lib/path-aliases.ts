@@ -666,23 +666,73 @@ export function validateLedgerEntries(
       }
     }
 
-    if (entry.astFingerprint !== undefined) {
-      if (!toExists) {
-        if (!toSuperseded) continue
-        errors.push(`${label}: cannot verify astFingerprint because target '${entry.to}' was moved again; carry the fingerprint on the newest entry`)
-        continue
-      }
-      try {
-        const actual = computeDeclarationsAstFingerprint(toAbs, entry.symbols)
-        if (actual !== entry.astFingerprint) {
-          errors.push(`${label}: astFingerprint mismatch (ledger ${entry.astFingerprint.slice(0, 12)}…, actual ${actual.slice(0, 12)}…)`)
-        }
-      } catch (err) {
-        errors.push(`${label}: ${(err as Error).message}`)
-      }
+    const fp = checkEntryFingerprint(repoRoot, entry, idx)
+    if (fp.status === 'superseded') {
+      errors.push(`${label}: cannot verify astFingerprint because target '${entry.to}' was moved again; carry the fingerprint on the newest entry`)
+    } else if (fp.status === 'stale') {
+      errors.push(`${label}: astFingerprint mismatch (ledger ${entry.astFingerprint!.slice(0, 12)}…, actual ${fp.actual!.slice(0, 12)}…)`)
+    } else if (fp.status === 'error') {
+      errors.push(`${label}: ${fp.error}`)
     }
   }
   return { ok: errors.length === 0, errors }
+}
+
+/** Fingerprint status of one ledger entry against the working tree (shared by validation + refresh). */
+export type FingerprintStatus = 'none' | 'match' | 'stale' | 'superseded' | 'missing-target' | 'error'
+
+export interface FingerprintDrift {
+  /** Index of the entry in `ledger.moves` (stable key for in-place rewrites). */
+  readonly index: number
+  readonly entry: PathMoveEntry
+  readonly status: FingerprintStatus
+  /** Freshly computed fingerprint (only for `match` / `stale`). */
+  readonly actual: string | null
+  readonly error: string | null
+}
+
+function checkEntryFingerprint(
+  repoRoot: string,
+  entry: PathMoveEntry,
+  idx: LedgerIndex,
+): { status: FingerprintStatus; actual: string | null; error: string | null } {
+  if (entry.astFingerprint === undefined) return { status: 'none', actual: null, error: null }
+  const toAbs = join(repoRoot, entry.to)
+  const toExists = existsSync(toAbs) && statSync(toAbs).isFile()
+  if (!toExists) {
+    // A missing, never-superseded target is already reported as "does not exist" by validation.
+    return { status: idx.out.has(entry.to) ? 'superseded' : 'missing-target', actual: null, error: null }
+  }
+  try {
+    const actual = computeDeclarationsAstFingerprint(toAbs, entry.symbols)
+    return { status: actual === entry.astFingerprint ? 'match' : 'stale', actual, error: null }
+  } catch (err) {
+    return { status: 'error', actual: null, error: (err as Error).message }
+  }
+}
+
+/**
+ * Per-entry `astFingerprint` drift report for every fingerprinted ledger entry (entries without a
+ * fingerprint are omitted). This is the single comparison path used by `validateLedgerEntries` and
+ * `scripts/refresh-ledger-fingerprints.ts`.
+ */
+export function computeFingerprintDrift(repoRoot: string, ledger: PathMoveLedger): FingerprintDrift[] {
+  const idx = indexOf(ledger)
+  const out: FingerprintDrift[] = []
+  ledger.moves.forEach((entry, index) => {
+    if (entry.astFingerprint === undefined) return
+    out.push({ index, entry, ...checkEntryFingerprint(repoRoot, entry, idx) })
+  })
+  return out
+}
+
+/** Return a new validated ledger with `astFingerprint` replaced on the given entry indexes. */
+export function withRefreshedFingerprints(ledger: PathMoveLedger, updates: ReadonlyMap<number, string>): PathMoveLedger {
+  const moves = ledger.moves.map((m, i) => {
+    const fp = updates.get(i)
+    return fp === undefined ? { ...m } : { ...m, astFingerprint: fp }
+  })
+  return parseMoveLedger({ version: 1, moves }, '(refreshed ledger)')
 }
 
 // ---------------------------------------------------------------------------------------------
