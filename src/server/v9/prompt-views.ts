@@ -11,6 +11,7 @@ import type { AuthXRayReport } from './auth-xray.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import type { EvidenceBusEvent } from './evidence-bus.ts'
 import { personaAllowsOrigin, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
+import { renderCrossAccountIdorRecipe } from './idor-prompt-helpers.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
   applyBasePath, enrichHypothesesWithServerActions, hasCorroboratedModernSaasLead, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
@@ -389,7 +390,7 @@ function renderOriginScope(p: GridPrincipal): string {
   return `; valid ONLY on: ${shown}${more}; use principalId="anon" for all other origins`
 }
 
-function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincipalIds?: readonly string[], allowAnonSentinelException = false): string[] {
+function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincipalIds?: readonly string[], allowAnonSentinelException = false, liveOrigins?: readonly string[]): string[] {
   const allowSet = allowedPrincipalIds && allowedPrincipalIds.length > 0 ? new Set(allowedPrincipalIds) : null
   const selectable: GridPrincipal[] = []
   const seen = new Set<string>()
@@ -430,6 +431,8 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
             : ''
     lines.push(`- ${p.id}: role=${p.role} tenant=${p.tenantId} tier=${p.privilegeTier} auth=${p.authState} multiTenant=${p.multiTenant}${tag}${renderOriginScope(p)}`)
   }
+  const idorRecipe = renderCrossAccountIdorRecipe(chosen, liveOrigins)
+  if (idorRecipe) lines.push(idorRecipe)
   return lines
 }
 
@@ -484,7 +487,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
   lines.push('## Route surface (discovered)')
   for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
   if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
-  lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds, shownHypotheses.some(isHeaderPresenceOrGatewayHypothesis)))
+  lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds, shownHypotheses.some(isHeaderPresenceOrGatewayHypothesis), liveOrigins))
   lines.push('## Falsifiable security invariants (confirm or refute each)')
   const invariantLines = renderInvariantLines(asset.invariants)
   if (invariantLines.length > 0) lines.push(...invariantLines)
@@ -498,7 +501,7 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
     lines.push('- White-box budget discipline: read_source supports up to 250 lines (12 KB) via maxLines and lists sibling files when given an appRoot directory path; spend AT MOST 3-5 turns on read_source/grep_source (hard cap: 8 calls per asset; top suspicious handler snippets are pre-inlined below), then IMMEDIATELY execute live http_send chains (POST/PATCH/PUT/GET), race_burst, and verify_chain across the mapped Allowed Live Origins.')
   }
   lines.push('- Call verify_chain({"terminalExchangeId":"..."}) immediately as soon as a cross-tenant read, privilege escalation, revoked-token access, or forged-webhook state mutation succeeds.')
-  lines.push('- Unique-identity create/register/signup/invite routes (unique email, username, slug): use a fresh, never-before-submitted identifier on every create attempt (never re-submit one an earlier exchange already created, which only yields a duplicate 400/409). verify_chain re-binds those fields to a fresh per-attempt nonce on replay, so cite the successful 2xx creation exchange.')
+  lines.push('- Unique-identity create/register/signup/invite routes (unique email, username, slug): use a fresh, never-before-submitted identifier on every create attempt (never re-submit one an earlier exchange already created, which only yields a duplicate 400/409). verify_chain re-binds those fields to a fresh per-attempt nonce on replay, so cite the successful 2xx creation exchange. Open self-registration (201) alone is not a finding unless chained (register -> login -> access a denied protected route).')
   lines.push('- Follow acquired capabilities (session tokens, invite tokens, API keys, delegation keys, signing keys, cookies) straight to terminal reads/mutations across all allowed live origins.')
   lines.push('- Opaque capability handles: vaulted secrets appear in previews as cap:cap<N>; attach capabilityId for standard header/cookie injection OR embed cap:cap<N> directly in http_send/race_burst path, query, headers, or body (host substitutes raw values fail-closed).')
   lines.push('- Cryptographic signing: call hmac_sign({"capabilityId":"cap<N>","message":"...","algorithm":"sha256","encoding":"hex"}) to compute host-side HMAC digests from vaulted signing keys without exposing key material.')

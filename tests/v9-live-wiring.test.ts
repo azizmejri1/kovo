@@ -2500,7 +2500,7 @@ test('20: V9-B13/B14/C1 parallel <=28K wb_plan chunk stalls fail over fast (35s/
 
 test('21: V9-C3 buildVerifyRecoveryHint maps all 5 kernel reject classes to exact nextActionHint and surfaces it in verify_chain tool outputs', async () => {
   const expectedTerminal = 'Next step: you stopped at an intermediate handle/job/signed-URL/ack — follow/redeem that URL or handle to retrieve the actual protected data or verify final state mutation, then call verify_chain on that terminal 2xx exchange.'
-  const expectedMissingCtrl = "Next step: send the exact same request as 'anon' or a lower-privilege / cross-tenant persona to record a 401/403/404 denied control on that resource, then re-run verify_chain."
+  const expectedMissingCtrl = "Next step: record a clean denied control (401/403/404) on the same route BEFORE calling verify_chain — as 'anon' OR as the SAME principalId on a forbidden/nonexistent sibling resource — then re-run verify_chain."
   const expectedStateBinding = 'Next step: record a clean denied (401/403) control on the target resource BEFORE performing the state-changing/priming hop, then re-execute the transition and terminal hop.'
   const expectedPreflight = 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.'
   const expectedEconomic = 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.'

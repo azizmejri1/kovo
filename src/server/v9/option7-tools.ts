@@ -17,6 +17,7 @@ import type { ContextForkManager } from './context-fork.ts'
 import { collectDerivedCryptoBindings, executeHmacSign, normalizeCapabilityId, substituteRequestCapabilities } from './crypto-tools.ts'
 import type { EvidenceBus } from './evidence-bus.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
+import { buildMissingDeniedControlHint } from './idor-prompt-helpers.ts'
 import { ATTACKER_PROVENANCE_CONTROLLESS_HINT, callerProbeVariantCredentialTag, checkControlLessVerifyCap, checkStructuralVerifyRejectCap, checkVerifyChainTerminalStatus, extractNextActionResponseCapture, extractRateLimitResponseHeaders, markRateLimitedRoute, recordControlLessVerifyRejection, recordStructuralVerifyReject, renderHeaderPresenceSentinelHint, renderVerifyCorroboratedReminder, shouldBypassProbeCaches, type VerifyDedupLedger } from './probing-helpers.ts'
 import { assertPrincipalAllowed, PrincipalScopeDeniedError } from './proxy-grid.ts'
 import type { GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
@@ -337,9 +338,7 @@ export function buildVerifyRecoveryHint(reason: string): string | undefined {
     return 'Next step: read the balance/ledger endpoint BEFORE and AFTER executing a concurrent race_burst on a freshly created resource, then call verify_chain on the race_burst or post-race readback.'
   }
   if (r.includes('attacker_provenance')) return ATTACKER_PROVENANCE_CONTROLLESS_HINT
-  if (r.includes('missing clean denied control')) {
-    return "Next step: send the exact same request as 'anon' or a lower-privilege / cross-tenant persona to record a 401/403/404 denied control on that resource, then re-run verify_chain."
-  }
+  if (r.includes('missing clean denied control')) return buildMissingDeniedControlHint()
   if (r.includes('preflight') || r.includes('is not a succeeding probe exchange')) {
     return 'Next step: ensure the required capability token (cap:capN), prerequisite write/state-change, or HMAC signature (hmac_sign) is applied cleanly in sequence on a fresh resource, then re-verify.'
   }

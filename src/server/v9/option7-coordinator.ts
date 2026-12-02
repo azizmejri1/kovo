@@ -18,6 +18,7 @@ import { compactBranchDeltaMessages } from './branch-compaction.ts'
 import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
+import { createBranchSecondPersonaTracker } from './idor-prompt-helpers.ts'
 import { createVerifyDedupLedger, extractNextActionResponseCapture, isAssetFullyConfirmedForWave2, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
@@ -426,9 +427,8 @@ class Option7Engine implements Option7ToolContext {
   }
 
   async runBranchLoop(branchId: string, asset: CrownJewelAsset, maxTurns: number): Promise<void> {
-    const act = this.activityFor(asset.assetId)
-    const confirmedBefore = this.confirmed.length
-    const branchStartIndex = this.exchanges.length
+    const act = this.activityFor(asset.assetId), confirmedBefore = this.confirmed.length, branchStartIndex = this.exchanges.length
+    const secondPersonaNudge = createBranchSecondPersonaTracker({ principals: this.deps.principals, allowedPrincipalIds: this.allowedPrincipalIds() })
     let settled = false
     for (let turn = 1; turn <= maxTurns; turn += 1) {
       if (this.checkStopReason() !== null) return
@@ -451,7 +451,7 @@ class Option7Engine implements Option7ToolContext {
         if (action.tool === 'verify_chain' || action.tool === 'verify_corroborated') act.verifyCalls += 1
         const sourceCapped = this.hasSourceTools && (action.tool === 'read_source' || action.tool === 'grep_source') && act.sourceCalls >= act.sourceLimit
         const summary = sourceCapped ? this.sourceCapSummary(action.tool, act) : await executeInvestigatorAction(this, branchId, asset, action)
-        this.recordSignal(act, action, summary)
+        this.recordSignal(act, action, summary); secondPersonaNudge.observe(action, summary, turn)
         const { tool: _t, callId: _c, ...cleanArgs } = action as Record<string, unknown>
         this.forks.appendDelta(branchId, { role: 'assistant', name: callId, content: JSON.stringify({ tool: action.tool, arguments: cleanArgs }) })
         this.forks.appendDelta(branchId, { role: 'tool', name: callId, content: summary })
@@ -469,6 +469,8 @@ class Option7Engine implements Option7ToolContext {
         act.nudged = true
         this.forks.appendDelta(branchId, { role: 'user', content: ['Action nudge: turn 10 reached with 0 state-changing requests and 0 verify_chain/verify_corroborated calls. Execute your concrete multi-step live chain (POST/PATCH/PUT/DELETE via http_send or race_burst) and call verify_chain({"terminalExchangeId":"..."}), or call complete.', renderVerifyCorroboratedReminder(asset.codeAuditHypotheses)].filter(Boolean).join(' ') })
       }
+      const crossAcctNudge = !settled && this.confirmed.length === confirmedBefore ? secondPersonaNudge.consumeNudge(turn) : undefined
+      if (crossAcctNudge) this.forks.appendDelta(branchId, { role: 'user', content: crossAcctNudge })
       if (settled) break
       const current = this.forks.getBranch(branchId)
       // Delta-only compaction (prefix never passed in) that keeps a bounded recorded-exchangeId index for later verify_* citations.
@@ -652,9 +654,7 @@ class Option7Engine implements Option7ToolContext {
     return 'allowedPrincipalIds' in policy ? policy.allowedPrincipalIds : policy
   }
 
-  checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined {
-    return this.succeededGets.get(origin)?.get(dedupKey)
-  }
+  checkDuplicateGet(origin: string, dedupKey: string): { status: number; exchangeId: string } | undefined { return this.succeededGets.get(origin)?.get(dedupKey) }
 
   recordSucceededGet(origin: string, dedupKey: string, entry: { status: number; exchangeId: string }): void {
     let byKey = this.succeededGets.get(origin)
@@ -662,9 +662,7 @@ class Option7Engine implements Option7ToolContext {
     byKey.set(dedupKey, entry)
   }
 
-  invalidateOriginGets(origin: string): void {
-    this.succeededGets.delete(origin)
-  }
+  invalidateOriginGets(origin: string): void { this.succeededGets.delete(origin) }
 
   capabilityHeaders(capabilityId: string | undefined): Record<string, string> {
     if (capabilityId === undefined) return {}
