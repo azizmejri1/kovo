@@ -803,6 +803,9 @@ test('M4.8 computeMultiTrialFanout BVA and live Execution multi-trial early stop
       while (Date.now() < deadline) {
         const steps = storage.listChainSteps(runId)
         if (steps.length >= 2 && steps.some(s => s.status === 'canceled')) break
+        // A terminal run can no longer cancel a sibling trial: stop polling instead of sleeping out
+        // the deadline (the assertions below then report the actual end state).
+        if (['complete', 'failed', 'stopped'].includes(storage.run(runId).status)) break
         await new Promise(r => setTimeout(r, 50))
       }
     } finally {
