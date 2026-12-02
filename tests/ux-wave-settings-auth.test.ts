@@ -248,6 +248,11 @@ test('A9a: Supabase adapter auto-extracts URL + anon key from target JS bundle, 
 
   const seenRequests: Array<{ url: string; method: string; apikey: string | null }> = []
   const manager = new PersonaAuthManager({
+    // The unapproved persona falls through to the real form adapter, whose page.goto to the
+    // unroutable target can only end in a navigation timeout; bound it via the manager's
+    // timeout seam instead of waiting out the 15s production default. (fetchImpl answers
+    // instantly, so the shorter bound never affects the approved-persona path.)
+    timeoutMs: 1_500,
     resolveHost: async () => ['93.184.216.34'],
     fetchImpl: async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
