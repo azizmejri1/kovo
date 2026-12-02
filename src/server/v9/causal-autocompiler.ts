@@ -18,6 +18,7 @@ import type { httpChainReplaySpecSchema } from '../../replay-spec.ts'
 import type { CausalEdgeBinding } from '../composite-receipt.ts'
 import { buildReplaySpec, buildSnippet, clampText, compareStr, pathAndQueryOf, selectStatefulPrerequisites } from './causal-autocompiler-emit.ts'
 import { CANONICAL_SYNTHETIC_SENTINEL_AUTHORIZATION, carriesAnonSyntheticSentinel, isAnonReplayPersona, isAnonSyntheticSentinelHeader } from './replay-header-policy.ts'
+import { classifyNextActionResponse, extractNextActionHeader, nextActionHeadersAgree, nextActionRequestBodiesAgree } from '../core/http/next-flight.ts'
 
 // --- Constants (all literal; zero dynamic RegExp) ----------------------------
 const DEFAULT_MAX_DEPTH = 8, MAX_WALK_DEPTH = 8
@@ -42,6 +43,8 @@ export interface BrokerExchangeRecord {
   query?: Record<string, string>; headers?: Record<string, string>; body?: unknown; personaId?: string
   consumedCapabilities?: string[]; mintedCapabilities?: string[]; derivedCryptoBindings?: DerivedCryptoBindingRecord[]
   responseJson?: unknown; isRaceBurst?: boolean
+  /** Response headers/body (classification-only; never emitted) — lets bound Next.js Server Action denials pair as controls. */
+  responseHeaders?: Record<string, string>; responseBody?: string
 }
 export interface CapabilityNodeRecord {
   capabilityId: string; handle?: string; kind?: string; mintedByExchangeId?: string; bindingLocation?: string; /** Extraction source on the minting hop: `$.json.path` or `header:<name>` (falls back to bindingLocation). */ sourceSelector?: string
@@ -73,7 +76,8 @@ export interface TerminalSelection {
   impactTier: ImpactTier; forced: boolean; elevatedFromReadExchangeId?: string; candidateRanking: TerminalCandidateRank[]
   readbacks: { preMutation?: ReadbackDescriptor; postMutation?: ReadbackDescriptor }
 }
-export interface ControlDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; observedStatus?: number; request: ReplayRequestDescriptor; expectedStatus: number[] }
+export type NextActionControlDenial = 'auth_redirect' | 'rsc_auth_denial'
+export interface ControlDescriptor { source: 'observed' | 'synthesized'; exchangeId?: string; observedStatus?: number; request: ReplayRequestDescriptor; expectedStatus: number[]; /** Set when the observed control is a same-`Next-Action` semantic denial (not a literal 401/403/404). */ nextActionDenial?: NextActionControlDenial }
 export interface CycleBreakRecord { atExchangeId: string; backEdgeToExchangeId: string; capabilityId: string }
 export interface DepthTruncationRecord { atExchangeId: string; requestedDepth: number; capabilityId: string }
 export interface CompileDiagnostics {
@@ -411,6 +415,28 @@ function cleanRequestHeaders(run: NormalizedRun, exchangeId: string, headers: Re
 
 const isAnonHandle = (p?: string): boolean => !p || p === 'anon' || p === 'anonymous'
 
+const classifyNextAction = (ex: BrokerExchangeRecord) => classifyNextActionResponse({ status: ex.status, headers: ex.responseHeaders ?? null, body: ex.responseBody ?? null, requestHeaders: ex.headers ?? null, requestOrigin: ex.origin })
+/** Mirror the kernel's request-body view of a broker exchange: raw string + parsed JSON (when JSON-shaped). */
+function nextActionRequestBodyView(body: unknown): { json: unknown; raw: string | undefined } {
+  if (body === undefined || body === null) return { json: undefined, raw: undefined }
+  if (typeof body !== 'string') return { json: body, raw: JSON.stringify(body) }
+  const t = body.trim()
+  if (!t.startsWith('[') && !t.startsWith('{')) return { json: undefined, raw: body }
+  try { return { json: JSON.parse(t) as unknown, raw: body } } catch { return { json: undefined, raw: body } }
+}
+/**
+ * Gap 1 (Next.js Server Actions): a control that is NOT a literal 401/403/404 still pairs when it carries the EXACT same
+ * `Next-Action` header + canonical request body as a terminal that classified `'success'`, and itself classifies as a bound
+ * `auth_redirect` or `rsc_auth_denial` — the same K1/K2 contract the confirmation kernel enforces (fail-closed otherwise).
+ */
+function nextActionControlDenialOf(ex: BrokerExchangeRecord, terminal: BrokerExchangeRecord, terminalIsActionSuccess: boolean): NextActionControlDenial | undefined {
+  if (!terminalIsActionSuccess || !nextActionHeadersAgree(ex.headers, terminal.headers)) return undefined
+  const c = nextActionRequestBodyView(ex.body), t = nextActionRequestBodyView(terminal.body)
+  if (!nextActionRequestBodiesAgree(c.json, c.raw, t.json, t.raw)) return undefined
+  const cls = classifyNextAction(ex)
+  return cls === 'auth_redirect' || cls === 'rsc_auth_denial' ? cls : undefined
+}
+
 function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds: Set<string>, chainCaps: Set<string>, basePersonaId: string | undefined): ControlDescriptor {
   const family = resourceFamilyOf(terminal.path)
   const termPersona = validPersona(terminal.personaId)
@@ -419,7 +445,14 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
   // C14-A: the sentinel variant's control is the same-route anon request WITHOUT the sentinel (header-presence differential).
   const sentinelTerminal = carriesAnonSyntheticSentinel(terminal.headers, terminal.personaId)
   const preferredPersona = requireSameActor || sentinelTerminal ? termPersona : (validPersona(basePersonaId) ?? termPersona)
-  const candidates = run.exchanges.filter(ex => DENIED_CONTROL_STATUSES.has(ex.status) && ex.origin === terminal.origin && ex.method === terminal.method &&
+  const terminalIsActionSuccess = extractNextActionHeader(terminal.headers) !== null && classifyNextAction(terminal) === 'success'
+  const nextActionDenials = new Map<string, NextActionControlDenial>()
+  for (const ex of run.exchanges) {
+    const denial = DENIED_CONTROL_STATUSES.has(ex.status) ? undefined : nextActionControlDenialOf(ex, terminal, terminalIsActionSuccess)
+    if (denial !== undefined) nextActionDenials.set(ex.exchangeId, denial)
+  }
+  // K2 parity: every observed control (literal 401/403/404 included) must carry the terminal's exact `Next-Action` selector.
+  const candidates = run.exchanges.filter(ex => (DENIED_CONTROL_STATUSES.has(ex.status) || nextActionDenials.has(ex.exchangeId)) && nextActionHeadersAgree(ex.headers, terminal.headers) && ex.origin === terminal.origin && ex.method === terminal.method &&
     resourceFamilyOf(ex.path) === family && ex.seq < terminal.seq && ex.exchangeId !== terminal.exchangeId && !keptIds.has(ex.exchangeId) &&
     !(run.consumed.get(ex.exchangeId) ?? []).some(entry => chainCaps.has(entry.cap.handle)) &&
     // Audit #8 D3: a named-persona terminal accepts a same-actor denied control (preferred) OR a clean anon denied control
@@ -429,7 +462,10 @@ function pairControl(run: NormalizedRun, terminal: BrokerExchangeRecord, keptIds
   candidates.sort((a, b) => Number(validPersona(b.personaId) === preferredPersona) - Number(validPersona(a.personaId) === preferredPersona) || compareStr(chronologicalKey(a), chronologicalKey(b)))
   const observed = candidates[0]
   const observedRequest = (ex: BrokerExchangeRecord): ReplayRequestDescriptor => ({ origin: ex.origin, method: ex.method, path: ex.path, query: ex.query ? { ...ex.query } : undefined, headers: cleanRequestHeaders(run, ex.exchangeId, ex.headers, false, ex.personaId), body: cloneJson(ex.body), personaId: validPersona(ex.personaId) })
-  if (observed !== undefined) return { source: 'observed', exchangeId: observed.exchangeId, observedStatus: observed.status, request: observedRequest(observed), expectedStatus: [401, 403, 404] }
+  if (observed !== undefined) {
+    const nextActionDenial = nextActionDenials.get(observed.exchangeId)
+    return { source: 'observed', exchangeId: observed.exchangeId, observedStatus: observed.status, request: observedRequest(observed), expectedStatus: nextActionDenial !== undefined ? [observed.status] : [401, 403, 404], ...(nextActionDenial !== undefined ? { nextActionDenial } : {}) }
+  }
   let body = cloneJson(terminal.body)
   for (const entry of run.consumed.get(terminal.exchangeId) ?? []) {
     const location = entry.cap.bindingLocation

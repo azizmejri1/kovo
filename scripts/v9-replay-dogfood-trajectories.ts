@@ -192,6 +192,38 @@ function tableColumns(db: DatabaseSync, table: string): Set<string> {
   try { return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(r => r.name)) } catch { return new Set() }
 }
 
+/**
+ * Resolve `runs.approved` to origins. Kovo stores either direct origin URLs or candidate UUIDs referencing
+ * `runs.candidates[].id` (`[{ id, origin, ... }]`). UUID entries resolve via the candidate table; when any entry stays
+ * unresolved (or nothing resolves), the latest `scope.approved` event's `approved` origin list is unioned in.
+ */
+export function resolveApprovedOrigins(approvedRaw: unknown, candidatesRaw: unknown, scopeApprovedDetail?: unknown): string[] {
+  const candidateOrigins = new Map<string, string>()
+  for (const c of parseJsonArray(candidatesRaw)) {
+    if (!c || typeof c !== 'object' || Array.isArray(c)) continue
+    const { id, origin } = c as Record<string, unknown>
+    const o = sanitizeOrigin(origin)
+    if (typeof id === 'string' && id.trim() && o) candidateOrigins.set(id.trim(), o)
+  }
+  const out = new Set<string>()
+  let unresolved = 0
+  for (const entry of parseJsonArray(approvedRaw)) {
+    const key = typeof entry === 'string' ? entry.trim() : ''
+    const o = candidateOrigins.get(key) ?? sanitizeOrigin(entry)
+      ?? (entry && typeof entry === 'object' && !Array.isArray(entry) ? sanitizeOrigin((entry as Record<string, unknown>).origin) : null)
+    if (o) out.add(o)
+    else unresolved += 1
+  }
+  if (unresolved > 0 || out.size === 0) {
+    const detail = parseJsonObject(scopeApprovedDetail)
+    for (const origin of Array.isArray(detail?.approved) ? detail.approved : []) {
+      const o = sanitizeOrigin(origin)
+      if (o) out.add(o)
+    }
+  }
+  return [...out]
+}
+
 /** Open a Kovo SQLite DB read-only and extract structured run metadata (latest run when `runId` is omitted). */
 export function readRunMetadata(dbPath: string, runId?: string): RunMetadata {
   if (!existsSync(dbPath)) throw new Error(`run DB not found: ${dbPath}`)
@@ -199,13 +231,16 @@ export function readRunMetadata(dbPath: string, runId?: string): RunMetadata {
   try {
     const runCols = tableColumns(db, 'runs')
     if (runCols.size === 0) throw new Error('DB has no `runs` table (not a Kovo run database)')
-    const pick = ['id', 'status', 'phase', 'source_mode', 'approved'].filter(c => runCols.has(c)).join(', ')
+    const pick = ['id', 'status', 'phase', 'source_mode', 'approved', 'candidates'].filter(c => runCols.has(c)).join(', ')
     const run = (runId
       ? db.prepare(`SELECT ${pick} FROM runs WHERE id = ?`).get(runId)
       : db.prepare(`SELECT ${pick} FROM runs ORDER BY created_at DESC LIMIT 1`).get()) as Record<string, unknown> | undefined
     if (!run) throw new Error(runId ? `run not found: ${runId}` : 'DB contains no runs')
     const id = String(run.id)
-    const approvedOrigins = [...new Set(parseJsonArray(run.approved).map(sanitizeOrigin).filter((o): o is string => o !== null))]
+    const scopeApproved = tableColumns(db, 'events').has('kind')
+      ? (db.prepare(`SELECT detail FROM events WHERE run_id = ? AND kind = 'scope.approved' ORDER BY id DESC LIMIT 1`).get(id) as { detail?: unknown } | undefined)?.detail
+      : undefined
+    const approvedOrigins = resolveApprovedOrigins(run.approved, run.candidates, scopeApproved)
 
     const endpoints: EndpointMeta[] = []
     const epCols = tableColumns(db, 'endpoints')
