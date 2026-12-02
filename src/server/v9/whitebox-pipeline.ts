@@ -184,16 +184,17 @@ async function runScaPhase(repoDir: string, apps: WorkspaceAuditMatrix['apps'], 
 }
 
 /**
- * Sharded per-app auditing engages for a single-root multi-app workspace (WB-1 >= 2 web/API/worker units, or the
- * planner's existing `apps/*` auto-detection) or `KOVO_WB_SHARDED_AUDITOR=1`. Multi-repo `<owner>/<repo>` parents keep
- * the fair-share chunked planner (+ deterministic leads) until per-shard cross-repo citations are path-normalized.
+ * Sharded per-app auditing engages for any workspace monorepo split (`apps/*`/`services/*`, including a monorepo
+ * nested inside a multi-repo `<owner>/<repo>` org), a single-root workspace with WB-1 >= 2 web/API/worker units, or
+ * `KOVO_WB_SHARDED_AUDITOR=1`. Flat multi-repo parents (every repo a single app) keep the fair-share chunked planner
+ * (+ deterministic leads); shard citations are re-rooted by `resolveShardFilePath` so cross-repo paths never double-prefix.
  */
 function shouldShard(repoDir: string, layout: RepoLayout, matrix: WorkspaceAuditMatrix | null, env: NodeJS.ProcessEnv): boolean {
   const flag = env.KOVO_WB_SHARDED_AUDITOR?.trim()
   if (flag === '0') return false
   if (flag === '1') return true
+  if (hasWorkspaceMonorepoApps(repoDir, layout)) return true
   if (layout.kind === 'repo_parent') return false
-  if (hasWorkspaceMonorepoApps(repoDir)) return true
   return (matrix?.apps.filter(a => isWebUnit(a.unit)).length ?? 0) >= 2
 }
 

@@ -16,6 +16,7 @@ import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
 import { readJailedSourceWindow } from './source-tools.ts'
 import { buildChunkRepairMessages, extractHypothesesFromActions, parseJsonTolerant, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
+import { dossierLocationKey, normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, type CandidateFile, type LeadFilePriority } from './whitebox-source-walk.ts'
 import { parseBoundedBudgetEnv, resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
 
@@ -113,7 +114,7 @@ const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 const nonEmptyStr = (v: unknown): string | undefined => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined)
-const normRel = (raw: string): string => { let s = raw.trim().split('\\').join('/'); while (s.startsWith('./')) s = s.slice(2); while (s.endsWith('/')) s = s.slice(0, -1); return s === '.' ? '' : s }
+const normRel = normWorkspaceRel
 const clampInt = (raw: number | undefined, lo: number, hi: number, fallback: number): number => typeof raw === 'number' && Number.isFinite(raw) ? Math.max(lo, Math.min(hi, Math.floor(raw))) : fallback
 const isLikelyBinary = (buf: Buffer): boolean => { for (let i = 0, limit = Math.min(buf.length, 4096); i < limit; i += 1) if (buf[i] === 0) return true; return false }
 
@@ -172,11 +173,16 @@ function listWorkspaceSubApps(absBase: string, relBase: string): Array<{ relRoot
   return out
 }
 
-/** True when `repoDir` is a single-repo workspace monorepo containing >= 2 `apps/*` or `services/*` packages. */
-export function hasWorkspaceMonorepoApps(repoDir: string): boolean {
+/**
+ * True when `repoDir` is a workspace monorepo containing >= 2 `apps/*` or `services/*` packages, or a multi-repo
+ * `<owner>/<repo>` parent where at least one repo splits into such a monorepo (per-app shards beat repo chunks there).
+ */
+export function hasWorkspaceMonorepoApps(repoDir: string, layout?: RepoLayout): boolean {
   let root: string
   try { root = realpathSync(repoDir); if (!statSync(root).isDirectory()) return false } catch { return false }
-  return listWorkspaceSubApps(root, '').length >= 2
+  if (listWorkspaceSubApps(root, '').length >= 2) return true
+  const resolved = layout ?? detectRepoLayout(root)
+  return resolved.kind === 'repo_parent' && resolved.repos.some(repo => listWorkspaceSubApps(join(root, repo.relRoot), repo.relRoot).length >= 2)
 }
 
 const normalizeOrigins = (origins: readonly string[]): string[] =>
@@ -537,8 +543,9 @@ function fulfillFollowUpReads(appAbsRoot: string, unitRelRoot: string, requests:
   return { text: blocks.join('\n\n'), filesRead, deniedPaths }
 }
 
-function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, allowedOrigins: readonly string[]): CodeGuidedHypothesis[] {
+function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, allowedOrigins: readonly string[], pathCtx?: ShardPathContext): CodeGuidedHypothesis[] {
   const normOrigins = normalizeOrigins(allowedOrigins), unitOrigins = unit.origins && unit.origins.length > 0 ? unit.origins : normOrigins
+  const resolveFile = (f: string): string | undefined => resolveShardFilePath(f, unit.relRoot, pathCtx)
   const out: CodeGuidedHypothesis[] = []
   for (const item of rawItems) {
     if (!isPlainRecord(item)) continue
@@ -549,7 +556,7 @@ function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, a
     const sourceFiles = Array.isArray(item.sourceFiles) ? item.sourceFiles.map(nonEmptyStr).filter((v): v is string => Boolean(v)) : []
     const parsedRoute = routes.length > 0 ? parseRouteToken(routes[0]!) : {}
     const parsedFile = sourceFiles.length > 0 ? parseSourceFileRef(sourceFiles[0]!) : parseSourceFileRef(nonEmptyStr(item.file) ?? '')
-    const fullFile = parsedFile.file && unit.relRoot && !parsedFile.file.startsWith(`${unit.relRoot}/`) && parsedFile.file !== unit.relRoot ? `${unit.relRoot}/${parsedFile.file}` : parsedFile.file
+    const fullFile = parsedFile.file ? resolveFile(parsedFile.file) : undefined
     const stepsLower = steps.join(' ').toLowerCase()
     const origin = parsedRoute.origin && normOrigins.includes(parsedRoute.origin) ? parsedRoute.origin : (normOrigins.find(o => stepsLower.includes(o)) ?? unitOrigins[0] ?? normOrigins[0])
     const priority = Math.max(1, Math.min(100, typeof item.priority === 'number' && Number.isFinite(item.priority) ? Math.floor(item.priority) : 88))
@@ -562,7 +569,7 @@ function normalizeShardItems(rawItems: readonly unknown[], unit: AppAuditUnit, a
       ...(parsedRoute.pathTemplate ? { pathTemplate: parsedRoute.pathTemplate } : {}), ...(routeOrAction ? { routeOrAction } : {}),
       ...(fullFile ? { file: fullFile } : {}), ...(parsedFile.line !== undefined ? { line: parsedFile.line } : {}),
       ...(sinkKind ? { sinkKind } : {}), ...(assetKey ? { assetKey, category: assetKey } : {}),
-      priority, summary: title.slice(0, 200), detail, ...parseCodeGuidedFields(item, sourceFiles, fullFile, unit.appId),
+      priority, summary: title.slice(0, 200), detail, ...rerootRelatedFiles(parseCodeGuidedFields(item, sourceFiles, fullFile, unit.appId), fullFile, resolveFile),
     })
   }
   return out
@@ -585,7 +592,7 @@ function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[], cap:
   const list: CodeGuidedHypothesis[] = [], byTitle = new Map<string, number>(), byLocRoute = new Map<string, number>()
   for (const h of all) {
     const titleKey = `${(h.appId ?? '').toLowerCase()}|${h.summary.toLowerCase()}`
-    const locKey = h.file && h.pathTemplate ? `${(h.origin ?? '').toLowerCase()}|${h.method ?? ''}|${h.pathTemplate}|${h.file}` : undefined
+    const locKey = dossierLocationKey(h)
     const existing = byTitle.get(titleKey) ?? (locKey ? byLocRoute.get(locKey) : undefined)
     if (existing !== undefined) { list[existing] = mergeDossierPair(list[existing]!, h); continue }
     const idx = list.length; list.push(h); byTitle.set(titleKey, idx); if (locKey) byLocRoute.set(locKey, idx)
@@ -601,6 +608,7 @@ async function runOneAppShard(params: {
   readonly staticContext: string; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
   readonly turnDriver: Option7TurnDriver; readonly plannerAsset: CrownJewelAsset
   readonly maxFollowUpTurns: number; readonly deterministicCount: number; readonly signal?: AbortSignal
+  readonly knownRoots?: readonly string[]
 }): Promise<{ hypotheses: CodeGuidedHypothesis[]; result: AppShardAuditResult }> {
   const startedAt = Date.now(), origins = params.unit.origins && params.unit.origins.length > 0 ? params.unit.origins : params.allowedOrigins
   const { systemPrompt, userPrompt } = buildShardPrompts({
@@ -663,7 +671,7 @@ async function runOneAppShard(params: {
       }
       break
     }
-    const hypotheses = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins)
+    const hypotheses = normalizeShardItems(extracted.items, params.unit, params.allowedOrigins, { repoRoot: params.repoRoot, knownRoots: params.knownRoots ?? [] })
     const status: AppShardAuditStatus = extracted.source === 'recovered_truncated_json' ? 'recovered_truncated'
       : (extracted.source === 'parse_error' || extracted.source === 'empty') ? 'parse_error' : 'ok'
     return { hypotheses, result: makeResult({ status, source: extracted.source, hypothesesCount: hypotheses.length, followUpTurns, followUpFilesRead, followUpDeniedPaths, ...(repairAttempted ? { repairAttempted } : {}), ...(extracted.parseFailure ? { error: extracted.parseFailure } : {}) }) }
@@ -741,6 +749,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const settled = await runBoundedParallel(preparedShards, budgets.concurrency, shard => runOneAppShard({
     ...shard, repoRoot, allowedOrigins: normOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
     plannerAsset, maxFollowUpTurns: budgets.maxFollowUpTurns, signal: input.signal,
+    knownRoots: [...new Set([...allRoots, ...layout.repos.map(r => r.relRoot)])].filter(r => r.length > 0),
   }), input.signal ? { signal: input.signal } : {})
   const outcomes = settled.map((s, idx) => s.ok ? s.value : {
     hypotheses: [] as CodeGuidedHypothesis[],

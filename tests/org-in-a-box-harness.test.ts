@@ -16,7 +16,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { request, createServer, type IncomingHttpHeaders, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -295,9 +295,10 @@ test('seeded monorepo: WB-1 splits 2 app units + sibling-guard anomaly, WB-2 rea
     assert.deepEqual(sca.scan.lockfiles, [MONOREPO.lockfile], 'app SCA falls back to the monorepo root lockfile')
     assert.ok(sca.scan.dependencies.some(d => d.name === 'express' && d.version === '4.21.2' && d.direct))
 
-    // Whole-org WB-4 pipeline with the twin's own planner replies: the multi-repo org keeps the fair-share chunked
-    // planner (same request shape the docker twin's gateway scripts), WB-1 still splits the monorepo, and the seeded
-    // handler dossiers survive.
+    // Whole-org WB-4 pipeline with the twin's own planner replies: a multi-repo org containing a workspace monorepo
+    // gets per-app sharded auditing (the twin's gateway is shape-agnostic). Every shard cites the seeded handlers
+    // workspace-relative (`acme-org/portal-web/...`) — those citations must NOT be re-prefixed with the citing
+    // shard's root, and identical (origin, route, vulnClass, file) dossiers from different shards collapse to one.
     const prompts: string[] = []
     const driver = async (req: { messages: ReadonlyArray<{ role: string; content: string }> }) => {
       prompts.push(req.messages.find(m => m.role === 'user')?.content ?? '')
@@ -308,7 +309,18 @@ test('seeded monorepo: WB-1 splits 2 app units + sibling-guard anomaly, WB-2 rea
       repoDir: dir, allowedOrigins: org.firstPartyOrigins(), allowedPersonas: ['user-a', 'user-b'], trivy: 'off',
       turnDriver: driver, onMatrixStats: m => { stats = m },
     })
-    assert.equal(stats?.mode, 'chunked')
+    assert.equal(stats?.mode, 'sharded_app')
+    assert.ok((res.planStats.appShardsTotal ?? 0) >= 3, `app shards: ${res.planStats.appShardsTotal}`)
+    assert.ok(prompts.some(p => p.includes('## Sibling Guard Anomalies') && p.includes(path!)), 'monorepo admin shard sees the anomaly')
+    for (const h of res.hypotheses) {
+      if (!h.file) continue
+      assert.ok(existsSync(join(dir, h.file)), `dossier file resolves inside the workspace (no double prefix): ${h.file}`)
+      assert.ok(!/^acme-org\/[^/]+\/.*acme-org\//.test(h.file), `no nested org prefix: ${h.file}`)
+    }
+    for (const h of Object.values(seed.SEEDED_VULN_HANDLERS)) {
+      const ref = seed.seededHandlerRef(h)
+      assert.equal(res.hypotheses.filter(x => x.file === ref && x.pathTemplate === h.route.split(' ')[1]).length, 1, `one deduplicated dossier for ${h.route}`)
+    }
     assert.equal(stats?.appsTotal, 17, '14 single-app repos + 2 monorepo apps + 1 library')
     assert.equal(stats?.libraryApps, 1)
     assert.ok((stats?.siblingAnomalies ?? 0) >= 1, 'monorepo admin anomaly (the unguarded upload export has no guarded siblings)')

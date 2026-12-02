@@ -538,7 +538,9 @@ function shouldUseShardedAudit(input: WhiteBoxPlanInput, env: NodeJS.ProcessEnv 
   if (input.shardedAudit === false) return false
   if (input.shardedAudit === true) return true
   if ((input.appUnits?.length ?? 0) > 0 || (input.staticRoutes?.length ?? 0) > 0 || (input.guardAnomalies?.length ?? 0) > 0 || (input.scaLeads?.length ?? 0) > 0) return true
-  if (env.KOVO_WB_SHARDED_AUDITOR?.trim() === '1') return true
+  const flag = env.KOVO_WB_SHARDED_AUDITOR?.trim()
+  if (flag === '0') return false
+  if (flag === '1') return true
   return hasWorkspaceMonorepoApps(input.repoDir)
 }
 
@@ -571,7 +573,8 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
       maxHypotheses: input.maxHypotheses, budgetUsd: input.budgetUsd,
     })
     const chunkResults: WhiteBoxPlanChunkResult[] = sharded.shardResults.map(s => ({
-      chunkIndex: s.shardIndex, files: s.files, sourceChars: s.sourceChars, promptChars: s.promptChars,
+      // Chunk telemetry is workspace-relative (as in chunked mode); shard packs are app-relative.
+      chunkIndex: s.shardIndex, files: s.relRoot ? s.files.map(f => `${s.relRoot}/${f}`) : s.files, sourceChars: s.sourceChars, promptChars: s.promptChars,
       status: s.status === 'empty' ? 'ok' : s.status, ...(s.source ? { source: s.source } : {}),
       hypothesesCount: s.hypothesesCount, elapsedMs: s.elapsedMs,
       ...(s.error ? { error: s.error } : {}), ...(s.repairAttempted ? { repairAttempted: s.repairAttempted } : {}),

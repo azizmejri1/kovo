@@ -19,6 +19,31 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 
+# Pinned SHA-256 trivy (same version + digests as worker/Dockerfile) so the WB-2 SCA phase
+# (`scanAndCorrelateAppSca` -> `trivy fs --scanners vuln`) runs for real inside production kovo containers.
+FROM node:24-bookworm-slim AS trivy-downloader
+
+ARG TARGETARCH
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl tar gzip \
+  && rm -rf /var/lib/apt/lists/* \
+  && mkdir -p /out/bin /tmp/dl
+
+RUN set -eux; \
+  effective_arch="${TARGETARCH:-$(uname -m)}"; \
+  case "${effective_arch}" in \
+    amd64|x86_64) TRIVY_ARCH="64bit"; TRIVY_SHA="bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf" ;; \
+    arm64|aarch64) TRIVY_ARCH="ARM64"; TRIVY_SHA="ab9d51f86e6a5fb936f605faff6b593ac51bc378fff4d3e8b9d58358b9c367c3" ;; \
+    *) echo "Unsupported TARGETARCH: ${effective_arch}" >&2; exit 1 ;; \
+  esac; \
+  curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-${TRIVY_ARCH}.tar.gz" -o /tmp/dl/trivy.tgz; \
+  echo "${TRIVY_SHA}  /tmp/dl/trivy.tgz" | sha256sum -c -; \
+  tar -xzf /tmp/dl/trivy.tgz -C /out/bin trivy; \
+  chmod 0755 /out/bin/trivy; \
+  /out/bin/trivy --version; \
+  rm -rf /tmp/dl
+
 FROM node:24-bookworm-slim AS runtime
 
 ARG KOVO_WORKER_IMAGE=ghcr.io/kovo-sh/kovo-worker:latest
@@ -35,11 +60,14 @@ ENV NODE_ENV=production \
     KOVO_WORKER_IMAGE=${KOVO_WORKER_IMAGE} \
     KOVO_REQUIRE_HARDENED_NODE=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    TRIVY_CACHE_DIR=/tmp/trivy-cache \
+    TRIVY_DISABLE_TELEMETRY=true \
     HOME=/home/kovo
 
 WORKDIR /app
 
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=trivy-downloader /out/bin/trivy /usr/local/bin/trivy
 COPY --from=prod-deps /app/package.json /app/package-lock.json ./
 COPY --from=prod-deps /app/node_modules ./node_modules
 
@@ -47,7 +75,8 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates git \
   && ./node_modules/.bin/playwright-core install --only-shell --with-deps chromium \
   && rm -rf /var/lib/apt/lists/* \
-  && docker --version
+  && docker --version \
+  && trivy --version
 
 COPY --from=builder /app/build ./build
 COPY --from=builder /app/public ./public
@@ -65,8 +94,8 @@ COPY --from=builder /app/LICENSE ./LICENSE
 
 RUN groupadd --gid 10001 kovo \
   && useradd --uid 10001 --gid 10001 --create-home --home-dir /home/kovo --shell /bin/sh kovo \
-  && mkdir -p /data /scratch /home/kovo \
-  && chown -R 10001:10001 /data /scratch /home/kovo \
+  && mkdir -p /data /scratch /home/kovo /tmp/trivy-cache \
+  && chown -R 10001:10001 /data /scratch /home/kovo /tmp/trivy-cache \
   && chmod 0700 /data /scratch \
   && chmod -R a+rX /app /opt/ms-playwright
 

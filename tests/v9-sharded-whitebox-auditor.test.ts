@@ -13,6 +13,7 @@ import {
   type AppAuditUnit, type CodeGuidedHypothesis, type GuardAnomalySummary, type ScaLeadSummary, type StaticRouteSummary,
 } from '../src/server/v9/whitebox-app-auditor.ts'
 import { planWhiteBoxHypothesesDetailed } from '../src/server/v9/whitebox-planner.ts'
+import { resolveShardFilePath } from '../src/server/v9/whitebox-shard-paths.ts'
 import { collectAppUnitSourceFiles, hasServerActionDirective } from '../src/server/v9/whitebox-source-walk.ts'
 
 function put(root: string, rel: string, content: string): void {
