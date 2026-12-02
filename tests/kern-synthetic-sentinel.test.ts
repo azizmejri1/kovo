@@ -722,3 +722,49 @@ test('@kernel FP Invariant 5 (R3-05 Round 2 M1 & L2): 200-wrapped invalid-token 
   const okHostRes = verify(singleHopReceipt('fp5-host-ok', 'auth_bypass', okHostPrb, { controls: [okHostCtl.exchangeId] }), [okHostCtl, okHostPrb], opts)
   assert.equal(okHostRes.confirmed, true, `matching case-insensitive Host header must still confirm (${okHostRes.reason})`)
 })
+
+test('@kernel FP Invariant 6 (R3-05 Round 2 M1 tightening): FastAPI/JWT/nested-data/result denial envelopes and passwordless HTML login/SSO/meta-refresh pages MUST reject at attacker_provenance', () => {
+  const opts = grantOptions()
+
+  const tightenedDenials: Array<[string, { json?: unknown; body?: string; responseHeaders?: Record<string, string> }]> = [
+    ['fastapi-not-authenticated', { json: { detail: 'Not authenticated' } }],
+    ['fastapi-invalid-auth-creds', { json: { detail: 'Invalid authentication credentials' } }],
+    ['message-unauthorized', { json: { message: 'Unauthorized' } }],
+    ['msg-access-denied', { json: { msg: 'Access denied' } }],
+    ['message-jwt-malformed', { json: { message: 'jwt malformed' } }],
+    ['message-jwt-expired', { json: { message: 'jwt expired' } }],
+    ['message-forbidden', { json: { message: 'Forbidden' } }],
+    ['message-auth-required', { json: { message: 'Authentication required' } }],
+    ['message-login-required', { json: { message: 'Login required' } }],
+    ['plain-please-log-in', { body: 'Please log in to continue', responseHeaders: { 'content-type': 'text/plain' } }],
+    ['nested-data-authorized-false', { json: { data: { authorized: false } } }],
+    ['nested-result-ok-false', { json: { result: { ok: false, reason: 'denied' } } }],
+    ['html-meta-refresh-login', { body: '<html><head><meta http-equiv="refresh" content="0;url=/login"></head><body>Redirecting...</body></html>', responseHeaders: { 'content-type': 'text/html; charset=utf-8' } }],
+    ['html-meta-refresh-reversed', { body: '<html><head><meta content="0; url=https://idp.acme.test/signin?next=/admin" http-equiv="refresh"></head></html>', responseHeaders: { 'content-type': 'text/html' } }],
+    ['html-login-form-no-password', { body: '<html><body><form method="POST" action="/auth/login"><input type="email" name="email"><button type="submit">Next</button></form></body></html>', responseHeaders: { 'content-type': 'text/html' } }],
+    ['html-sso-signin-page', { body: '<html><body><h1>Sign in with SSO</h1><a href="/idp/start">Continue with Okta</a></body></html>', responseHeaders: { 'content-type': 'text/html' } }],
+  ]
+  for (const [tag, probeOpts] of tightenedDenials) {
+    const ctl = anonEntry(`fp6-c-${tag}`, 'control', 'GET', 401, '/api/admin/records', { json: { detail: 'Not authenticated' } })
+    const prb = anonEntry(`fp6-p-${tag}`, 'probe', 'GET', 200, '/api/admin/records', {
+      requestHeaders: { Authorization: SENTINEL_HEADER },
+      actorAuth: 'bearer',
+      wireCredentialProvenance: sentinelWireProvenance(),
+      ...probeOpts,
+    })
+    const res = verify(singleHopReceipt(`fp6-${tag}`, 'auth_bypass', prb, { controls: [ctl.exchangeId] }), [ctl, prb], opts)
+    assert.equal(res.confirmed, false, `M1 tightened (${tag}) MUST reject`)
+    assert.equal(res.failedStage, 'attacker_provenance', `M1 tightened (${tag}) must reject at attacker_provenance, got ${res.failedStage}: ${res.reason}`)
+  }
+
+  // TP sanity: legitimate admin records payload (and nested data.records) STILL confirms
+  const tpCtl = anonEntry('fp6-tp-c', 'control', 'GET', 401, '/api/admin/records', { json: { detail: 'Not authenticated' } })
+  const tpPrb = anonEntry('fp6-tp-p', 'probe', 'GET', 200, '/api/admin/records', {
+    requestHeaders: { Authorization: SENTINEL_HEADER },
+    actorAuth: 'bearer',
+    wireCredentialProvenance: sentinelWireProvenance(),
+    json: { data: { records: [{ id: 'rec-1', email: 'ops@acme.test', apiQuota: 9000 }] } },
+  })
+  const tpRes = verify(singleHopReceipt('fp6-tp-nested-records', 'auth_bypass', tpPrb, { controls: [tpCtl.exchangeId] }), [tpCtl, tpPrb], opts)
+  assert.equal(tpRes.confirmed, true, `legitimate nested data.records TP must still confirm (${tpRes.reason})`)
+})

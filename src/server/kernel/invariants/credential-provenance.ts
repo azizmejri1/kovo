@@ -194,9 +194,12 @@ export function evaluateCredentialProvenanceInvariant<T extends StalePrivilegeEn
 
 const FORBIDDEN_MAP_KEY_RE = /^(?:__proto__|constructor|prototype)$/i
 const THROTTLE_OR_WAF_CONTROL_RE = /\b(?:rate[-_\s]?limit(?:ed|ing)?|too\s+many\s+requests|throttl(?:ed|ing)|quota\s+exceeded|slow\s+down|retry[-_\s]?after|bot\s+(?:detected|blocked|challenge|protection)|captcha|cloudflare|just\s+a\s+moment|attention\s+required|access\s+blocked\s+by\s+(?:waf|firewall)|web\s+application\s+firewall|waf\s+(?:block|challenge|denied)|ddos\s+protection|automated\s+(?:traffic|requests?)|suspicious\s+activity)\b/i
-const SENTINEL_DENIED_VAL_RE = /^(?:denied|forbidden|unauthorized|unauthorised|unauthenticated|rejected|refused|failed|error|not_?found|blocked|disallowed|skipped|not[_\s-]?authed|not[_\s-]?allowed|not[_\s-]?authorized|invalid[_\s-]?(?:token|auth|credentials?)|token[_\s]?(?:expired|invalid))$/i
-const SENTINEL_INVALID_TOKEN_BODY_RE = /\b(?:invalid[_\s-]?(?:token|auth|credentials?)|not[_\s]?authed|unauthenticated|token[_\s]?(?:expired|invalid))\b/i
+const SENTINEL_DENIED_VAL_RE = /^(?:denied|forbidden|unauthorized|unauthorised|unauthenticated|rejected|refused|failed|error|not_?found|blocked|disallowed|skipped|not[_\s-]?(?:authed|authenticated|allowed|authorized)|invalid[_\s-]?(?:token|auth(?:entication)?|credentials?)|token[_\s]?(?:expired|invalid)|access[_\s-]?denied|authentication[_\s-]?required|login[_\s-]?required)$/i
+const SENTINEL_INVALID_TOKEN_BODY_RE = /\b(?:invalid[_\s-]?(?:token|auth(?:entication)?|credentials?)|not[_\s-]?(?:authed|authenticated)|unauthenticated|token[_\s-]?(?:expired|invalid)|authentication[_\s-]?required|login[_\s-]?required|please\s+log\s*in|jwt\s+(?:malformed|expired|invalid)|unauthorized|forbidden|access[_\s-]?denied)\b/i
 const SENTINEL_HTML_PASSWORD_INPUT_RE = /<input\b[^>]{0,1024}\btype\s*=\s*(?:"password"|'password'|password(?=[\s/>]|$))/i
+const SENTINEL_HTML_META_REFRESH_LOGIN_RE = /<meta\b[^>]{0,1024}(?:\bhttp-equiv\s*=\s*["']?refresh["']?[^>]{0,1024}\bcontent\s*=\s*["'][^"']{0,512}\/(?:log[-_]?in|sign[-_]?in|auth|sso|oauth)(?:[/?#"'&\s;]|$)|\bcontent\s*=\s*["'][^"']{0,512}\/(?:log[-_]?in|sign[-_]?in|auth|sso|oauth)(?:[/?#"'&\s;]|$)[^>]{0,1024}\bhttp-equiv\s*=\s*["']?refresh["']?)/i
+const SENTINEL_HTML_LOGIN_FORM_RE = /<form\b[^>]{0,1024}\baction\s*=\s*["']?[^"'>\s]{0,512}\/(?:log[-_]?in|sign[-_]?in|auth(?:\/(?:login|signin|sso))?|sso|oauth(?:\/authorize)?)(?:[/?#"'\s>]|$)/i
+const SENTINEL_HTML_SSO_SIGNIN_RE = /<(?:button|a|h1|h2|title)\b[^>]{0,256}>\s*(?:sign\s*in(?:\s+with\s+\w+)?|log\s*in(?:\s+with\s+\w+)?|continue\s+with\s+(?:sso|okta|google|github|microsoft|saml|oidc)|single\s+sign[- ]on)\b/i
 const UNAUTH_SKIP_HDR_NAMES: ReadonlySet<string> = new Set(['host', 'accept', 'accept-encoding', 'accept-language', 'content-type', 'content-length', 'connection', 'user-agent', 'origin', 'referer', 'cache-control', 'pragma'])
 const HOP_BY_HOP_HDR_NAMES: ReadonlySet<string> = new Set(['content-length', 'connection', 'accept-encoding'])
 const MAX_REQ_WALK_DEPTH = 16
@@ -510,17 +513,22 @@ function normalizedComparableHeaders(e: HostTranscriptEntry): Map<string, string
   return out
 }
 
-function isErrorOrDeniedSentinelObj(obj: Record<string, unknown>): boolean {
+function isErrorOrDeniedSentinelObj(obj: Record<string, unknown>, depth = 0): boolean {
   if (obj.ok === false || obj.success === false || obj.authenticated === false || obj.allowed === false || obj.authorized === false || obj.permitted === false || obj.granted === false || obj.denied === true || obj.forbidden === true || obj.unauthorized === true || obj.unauthenticated === true || obj.rejected === true || obj.failed === true) return true
   if (obj.error === true || (typeof obj.error === 'string' && obj.error.trim().length > 0) || (obj.error !== null && typeof obj.error === 'object') || (Array.isArray(obj.errors) && obj.errors.length > 0)) return true
-  return Object.entries(obj).some(([k, v]) => {
+  for (const [k, v] of Object.entries(obj)) {
     const lk = k.toLowerCase()
-    return (typeof v === 'number' && v >= 400 && v <= 599 && /^(?:status|status_?code|http_?status|code)$/.test(lk))
-      || (typeof v === 'string' && /^(?:status|state|result|outcome|reason|code)$/.test(lk) && SENTINEL_DENIED_VAL_RE.test(v.trim()))
-  })
+    if (typeof v === 'number' && v >= 400 && v <= 599 && /^(?:status|status_?code|http_?status|code)$/.test(lk)) return true
+    if (typeof v === 'string' && /^(?:status|state|result|outcome|reason|code)$/.test(lk) && SENTINEL_DENIED_VAL_RE.test(v.trim())) return true
+    if (typeof v === 'string' && /^(?:message|detail|msg)$/.test(lk) && (SENTINEL_DENIED_VAL_RE.test(v.trim()) || SENTINEL_INVALID_TOKEN_BODY_RE.test(v))) return true
+    if (depth === 0 && (lk === 'data' || lk === 'result') && v !== null && typeof v === 'object' && !Array.isArray(v)) {
+      if (isErrorOrDeniedSentinelObj(v as Record<string, unknown>, 1)) return true
+    }
+  }
+  return false
 }
 
-/** True when a synthetic-sentinel probe received a 200-wrapped invalid-token/auth-denial envelope or HTML password login form. */
+/** True when a synthetic-sentinel probe received a 200-wrapped invalid-token/auth-denial envelope or HTML login/SSO page. */
 function isSyntheticSentinelDenialResponse(e: HostTranscriptEntry): boolean {
   let parsed: unknown = e.step.json
   if (parsed === undefined && typeof e.step.body === 'string' && /^[\[{]/.test(e.step.body.trim())) {
@@ -540,8 +548,13 @@ function isSyntheticSentinelDenialResponse(e: HostTranscriptEntry): boolean {
       if (/\b(?:text\/html|application\/xhtml\+xml)\b/i.test(v)) { isHtml = true; break }
     }
   }
-  if (!hasContentType && typeof e.step.body === 'string' && /^\s*(?:<!doctype\s+html|<html\b|<form\b)/i.test(e.step.body)) isHtml = true
-  return isHtml && typeof e.step.body === 'string' && SENTINEL_HTML_PASSWORD_INPUT_RE.test(e.step.body)
+  if (!hasContentType && typeof e.step.body === 'string' && /^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b|<meta\b|<form\b)/i.test(e.step.body)) isHtml = true
+  return isHtml && typeof e.step.body === 'string' && (
+    SENTINEL_HTML_PASSWORD_INPUT_RE.test(e.step.body)
+    || SENTINEL_HTML_META_REFRESH_LOGIN_RE.test(e.step.body)
+    || SENTINEL_HTML_LOGIN_FORM_RE.test(e.step.body)
+    || SENTINEL_HTML_SSO_SIGNIN_RE.test(e.step.body)
+  )
 }
 
 function isThrottledOrWafControl(c: HostTranscriptEntry): boolean {
