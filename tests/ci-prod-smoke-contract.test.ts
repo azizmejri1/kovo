@@ -287,15 +287,27 @@ test('docker-prod-smoke.sh Pillar 1: static assets, compose parity, real 0-LLM s
   assert.match(script, /--network "\$NETWORK" --network-alias "\$FIXTURE_ALIAS"/)
   assert.match(script, /--user 10001:10001 --read-only --cap-drop ALL --security-opt no-new-privileges \\\n\s+--entrypoint node "\$KOVO_IMAGE"/)
 
-  // Real 0-LLM `kovo scan` inside the production container; every flag must exist in scripts/cli.ts.
-  const scanCall = /node "\$\{NODE_HARDENING_FLAGS\[@\]\}" scripts\/cli\.ts scan([\s\S]*?)>"\$SCAN_LOG"/.exec(script)?.[1] ?? ''
+  // Real 0-LLM `kovo scan --no-llm` inside the production container; every flag must exist in scripts/cli.ts.
+  // Pure-v9 Stage 1 removed the silent unconfigured-model fallback, so the clean scan MUST pass --no-llm explicitly,
+  // and a negative control without it must fail fast with V9_MODEL_REQUIRED (CLI parity with the Web RPC MODEL_REQUIRED gate).
+  const scanCalls = new Map([...script.matchAll(/node "\$\{NODE_HARDENING_FLAGS\[@\]\}" scripts\/cli\.ts scan([^>]*)>"\$(\w+)"/g)].map(m => [m[2]!, m[1]!]))
+  const scanCall = scanCalls.get('SCAN_LOG') ?? ''
+  const modelRequiredCall = scanCalls.get('MODEL_REQUIRED_LOG') ?? ''
   assert.ok(scanCall, 'smoke must run `scripts/cli.ts scan`')
+  assert.ok(modelRequiredCall, 'smoke must run the V9_MODEL_REQUIRED negative-control `scripts/cli.ts scan`')
   assert.match(script, /docker exec -e KOVO_ALLOW_LOCAL_LAB=1 -w \/app "\$CONTAINER" \\\n\s+node "\$\{NODE_HARDENING_FLAGS\[@\]\}" scripts\/cli\.ts scan --local-lab/)
-  const flags = [...scanCall.matchAll(/(?<![\w-])(--[a-z][a-z-]+)/g)].map(m => m[1]!)
-  assert.deepEqual([...new Set(flags)].sort(), ['--local-lab', '--origin', '--output-dir', '--timeout-sec'])
+  const flagsOf = (call: string) => [...new Set([...call.matchAll(/(?<![\w-])(--[a-z][a-z-]+)/g)].map(m => m[1]!))].sort()
+  assert.deepEqual(flagsOf(scanCall), ['--local-lab', '--no-llm', '--origin', '--output-dir', '--timeout-sec'])
+  assert.deepEqual(flagsOf(modelRequiredCall), ['--local-lab', '--origin', '--output-dir', '--timeout-sec'], 'negative control must omit --no-llm')
   const cli = readFileSync(CLI_TS, 'utf8')
-  for (const flag of flags) assert.ok(cli.includes(`case '${flag}':`), `scripts/cli.ts has no ${flag} flag`)
-  assert.doesNotMatch(scanCall, /--no-llm|--verifier/, 'scripts/cli.ts scan has no --no-llm / --verifier flags')
+  for (const flag of [...flagsOf(scanCall), ...flagsOf(modelRequiredCall)]) assert.ok(cli.includes(`case '${flag}':`), `scripts/cli.ts has no ${flag} flag`)
+  assert.match(cli, /new Execution\(storage, \{[^}]*deterministicOnly: opts\.noLlm[^}]*\}\)/, '--no-llm must reach Execution.deterministicOnly')
+  assert.doesNotMatch(scanCall, /--verifier/, 'scripts/cli.ts scan has no --verifier flag')
+  assert.match(script, /--output-dir "\$SMOKE_OUT_MODEL_REQUIRED"/)
+  assert.match(script, /\[\[ "\$mr_rc" -ne 1 \]\]/)
+  for (const needle of ['s.status !== "failed"', '"v9.option7.unconfigured", "V9_MODEL_REQUIRED%"']) {
+    assert.ok(script.includes(needle), `V9_MODEL_REQUIRED negative control must check: ${needle}`)
+  }
   assert.match(script, /--output-dir "\$SMOKE_OUT"/)
   assert.match(script, /^SMOKE_OUT="\/data\/smoke-out"$/m)
   assert.match(script, /\[\[ "\$scan_rc" -ne 0 \]\]/)

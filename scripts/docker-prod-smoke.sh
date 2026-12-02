@@ -26,8 +26,9 @@
 #      `--rm` hardened sibling worker (UID 10001, --read-only, --network none, --cap-drop ALL,
 #      no-new-privileges) succeed, while `docker -H tcp://docker-proxy:2375 exec` (EXEC=0), volume
 #      (VOLUMES=0) and network (NETWORKS=0) API calls are rejected with HTTP 403;
-#   7. (E2E, skipped by --quick) a real 0-LLM `kovo scan` inside the production container against a
-#      hermetic clean HTTP fixture on a dedicated ephemeral Docker bridge network: exit 0,
+#   7. (E2E, skipped by --quick) a real 0-LLM `kovo scan --no-llm` inside the production container against a
+#      hermetic clean HTTP fixture on a dedicated ephemeral Docker bridge network (negative control first:
+#      the same scan WITHOUT --no-llm on 0 model profiles fails fast with V9_MODEL_REQUIRED, exit 1): exit 0,
 #      /data/smoke-out/summary.json `status == "complete"`, report + SARIF written, the CLI SQLite store
 #      on /data recorded the run complete with zero failed assignments / failure events, and 0 confirmed
 #      or non-informational findings on the clean fixture (informational header baselines such as HSTS
@@ -88,6 +89,7 @@ LOGIN_ALIAS="kovo-smoke-login"
 LOGIN_PORT=8081
 LOGIN_USER="kovo-smoke"
 SMOKE_OUT="/data/smoke-out"
+SMOKE_OUT_MODEL_REQUIRED="/data/smoke-out-model-required"
 # docker-compose.yml services.docker-proxy, applied verbatim (checked against the compose file below).
 PROXY_IMAGE="tecnativa/docker-socket-proxy:0.3"
 PROXY_ALIAS="docker-proxy"
@@ -250,7 +252,9 @@ Docker prod smoke plan
   8. Through $DOCKER_PROXY_HOST: docker version + image inspect $WORKER_IMAGE + --rm hardened sibling worker;
        EXEC=0 negative control: docker -H $DOCKER_PROXY_HOST exec (and volume ls / network ls) => HTTP 403.
   9. [e2e] Clean HTTP fixture $FIXTURE (alias $FIXTURE_ALIAS:$FIXTURE_PORT on $NETWORK), then
-       docker exec: node ${NODE_HARDENING_FLAGS[*]} scripts/cli.ts scan --local-lab
+       negative control: scripts/cli.ts scan --local-lab (NO --no-llm, 0 model profiles)
+       --output-dir $SMOKE_OUT_MODEL_REQUIRED => exit 1, run failed, V9_MODEL_REQUIRED event; then
+       docker exec: node ${NODE_HARDENING_FLAGS[*]} scripts/cli.ts scan --local-lab --no-llm
        --origin http://$FIXTURE_ALIAS:$FIXTURE_PORT --timeout-sec $SCAN_TIMEOUT_SEC --output-dir $SMOKE_OUT
        => exit 0, summary.json complete, SQLite run complete, 0 confirmed findings.
  10. [e2e] kovo LinuxWorkerBackend.openSession inside the container spawns a real $WORKER_IMAGE
@@ -839,14 +843,49 @@ http.createServer((req, res) => {
   done
   [[ "$fixture_ready" -eq 1 ]] || fail "kovo container cannot reach the fixture at ${FIXTURE_ALIAS}:${FIXTURE_PORT} on $NETWORK."
 
-  # No model profile exists in this fresh store, so Execution runs its deterministic zero-LLM floor.
+  # Negative control (pure-v9 Stage 1): a live scan with 0 model profiles must fail fast with
+  # V9_MODEL_REQUIRED (exit 1, run failed, one v9.option7.unconfigured event) -- never a silent zero-LLM
+  # fallback. This mirrors the Web RPC MODEL_REQUIRED gate above for the CLI surface.
+  say "running kovo scan WITHOUT --no-llm on 0 model profiles (expect V9_MODEL_REQUIRED fail-fast)..."
+  MODEL_REQUIRED_LOG="$WORKDIR/scan-model-required.log"
+  set +e
+  timeout $(( SCAN_TIMEOUT_SEC + 60 )) docker exec -e KOVO_ALLOW_LOCAL_LAB=1 -w /app "$CONTAINER" \
+    node "${NODE_HARDENING_FLAGS[@]}" scripts/cli.ts scan --local-lab \
+      --origin "http://${FIXTURE_ALIAS}:${FIXTURE_PORT}" \
+      --timeout-sec "$SCAN_TIMEOUT_SEC" \
+      --output-dir "$SMOKE_OUT_MODEL_REQUIRED" >"$MODEL_REQUIRED_LOG" 2>&1
+  mr_rc=$?
+  set -e
+  if [[ "$mr_rc" -ne 1 ]]; then
+    tail -n 15 "$MODEL_REQUIRED_LOG" | sanitize_stream >&2
+    fail_with_logs "kovo scan without --no-llm on 0 model profiles exited $mr_rc (expected 1: V9_MODEL_REQUIRED)."
+  fi
+  if ! mr_check="$(docker exec -w /app "$CONTAINER" node -e '
+    const fs = require("node:fs")
+    const path = require("node:path")
+    const { DatabaseSync } = require("node:sqlite")
+    const out = process.argv[1]
+    const fail = msg => { console.log("FAIL " + msg); process.exit(1) }
+    const s = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"))
+    if (s.status !== "failed") fail("summary.json status=" + s.status + " (expected failed)")
+    const db = new DatabaseSync(path.join(out, "data", "kovo.sqlite"), { readOnly: true })
+    const n = db.prepare("SELECT COUNT(*) AS n FROM events WHERE run_id = ? AND kind = ? AND message LIKE ?").get(s.runId, "v9.option7.unconfigured", "V9_MODEL_REQUIRED%").n
+    if (n < 1) fail("no v9.option7.unconfigured V9_MODEL_REQUIRED event recorded")
+    console.log("ok")
+  ' "$SMOKE_OUT_MODEL_REQUIRED" 2>&1)"; then
+    mr_reason="$(grep -m1 '^FAIL' <<<"$mr_check" || tail -n 1 <<<"$mr_check")"
+    fail "V9_MODEL_REQUIRED negative control: $(sanitize_stream <<<"$mr_reason" | sed 's/^  | //')"
+  fi
+  say "kovo scan without --no-llm on 0 model profiles -> V9_MODEL_REQUIRED fail-fast (exit 1, run failed)"
+
+  # --no-llm runs Execution on its deterministic zero-LLM floor (no model profile in this fresh store).
   # KOVO_ALLOW_LOCAL_LAB=1 is scoped to this CLI process only (http/port origin on a private bridge).
-  say "running 0-LLM kovo scan --local-lab --origin http://${FIXTURE_ALIAS}:${FIXTURE_PORT} inside the production container..."
+  say "running 0-LLM kovo scan --local-lab --no-llm --origin http://${FIXTURE_ALIAS}:${FIXTURE_PORT} inside the production container..."
   SCAN_LOG="$WORKDIR/scan.log"
   scan_started="$(date +%s)"
   set +e
   timeout $(( SCAN_TIMEOUT_SEC + 60 )) docker exec -e KOVO_ALLOW_LOCAL_LAB=1 -w /app "$CONTAINER" \
-    node "${NODE_HARDENING_FLAGS[@]}" scripts/cli.ts scan --local-lab \
+    node "${NODE_HARDENING_FLAGS[@]}" scripts/cli.ts scan --local-lab --no-llm \
       --origin "http://${FIXTURE_ALIAS}:${FIXTURE_PORT}" \
       --timeout-sec "$SCAN_TIMEOUT_SEC" \
       --output-dir "$SMOKE_OUT" >"$SCAN_LOG" 2>&1
