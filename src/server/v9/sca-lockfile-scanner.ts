@@ -261,8 +261,22 @@ function pythonFilesIn(dir: string): string[] {
 // ---------------------------------------------------------------------------------------------------------
 // Trivy integration
 // ---------------------------------------------------------------------------------------------------------
-/** Default `trivy` runner (argv only via `execFile`, never a shell); exported so callers can memoize it per scan. */
-export const defaultTrivyRunner: TrivyRunner = (args, opts) => new Promise(resolve => {
+/**
+ * Single-flight `trivy` runner: invocations queue through one slot so concurrent app scans never contend for
+ * the shared Trivy DB/cache lock (a contended lock fails a whole app's scan). The first call warms the DB
+ * (offline attempt -> online fallback); every later call's offline `--skip-db-update` attempt then succeeds.
+ * Each call's timeout only starts once it holds the slot. Deadlock-free: a settled call always frees the slot.
+ */
+export function serializeTrivyRunner(base: TrivyRunner): TrivyRunner {
+  let tail: Promise<unknown> = Promise.resolve()
+  return (args, opts) => {
+    const run = tail.then(() => base(args, opts), () => base(args, opts))
+    tail = run.then(() => undefined, () => undefined)
+    return run
+  }
+}
+
+const execTrivy: TrivyRunner = (args, opts) => new Promise(resolve => {
   execFile('trivy', [...args], {
     cwd: opts.cwd, timeout: opts.timeoutMs, killSignal: 'SIGKILL', maxBuffer: TRIVY_MAX_BUFFER_BYTES, windowsHide: true,
     env: { ...process.env, TRIVY_NO_PROGRESS: 'true' },
@@ -274,6 +288,13 @@ export const defaultTrivyRunner: TrivyRunner = (args, opts) => new Promise(resol
     else resolve({ ok: false, reason: 'failed', detail: String(stderr || e.message).trim().slice(0, 240) })
   })
 })
+
+/**
+ * Default `trivy` runner (argv only via `execFile`, never a shell), process-wide serialized through
+ * {@link serializeTrivyRunner} so parallel scans (and concurrent runs in one process) share the DB lock safely.
+ * Exported so callers can memoize it per scan.
+ */
+export const defaultTrivyRunner: TrivyRunner = serializeTrivyRunner(execTrivy)
 
 const TRIVY_OFFLINE_ARGS: readonly string[] = ['fs', '--scanners', 'vuln', '--format', 'json', '--quiet', '--skip-db-update', '--offline-scan']
 const TRIVY_ONLINE_ARGS: readonly string[] = ['fs', '--scanners', 'vuln', '--format', 'json', '--quiet']

@@ -310,6 +310,38 @@ test('workspace splitter: pnpm/turbo monorepo -> independent app units with surf
   } finally { rmSync(single, { recursive: true, force: true }) }
 }))
 
+test('workspace splitter: deployable services with no manifest-declared framework are never classified as library', () => {
+  const root = mkdtempSync(join(tmpdir(), 'kovo-v9-svc-kind-'))
+  const kindOf = (dir: string): { kind: string; frameworks: readonly string[] } => {
+    const app = detectWorkspaceApps(join(root, dir), dir).apps[0]!
+    return { kind: app.surfaceKind, frameworks: app.frameworks }
+  }
+  try {
+    // Python API: requirements live in a nested dir the manifest probe never reads; framework import in source.
+    put(root, 'pysvc/requirements/base.txt', 'uvicorn==0.30.0\n')
+    put(root, 'pysvc/app/main.py', lines('from fastapi import FastAPI', 'app = FastAPI()', '@app.post("/hooks/billing")', 'def hook(): return {}'))
+    // Express service with no root package.json (server code only).
+    put(root, 'nodesvc/server/index.js', lines("const express = require('express')", 'const app = express()', "app.post('/webhooks/inbound', (req, res) => res.end())", 'app.listen(8080)'))
+    // Go net/http server with no go.mod at the unit root.
+    put(root, 'gosvc/cmd/api/main.go', lines('package main', 'import "net/http"', 'func main() { http.HandleFunc("/ok", nil); http.ListenAndServe(":8080", nil) }'))
+    // Container that exposes a port (HTTP service) vs. one that does not (long-running worker).
+    put(root, 'dockerweb/Dockerfile', lines('FROM node:22', 'EXPOSE 3000', 'CMD ["node", "main.js"]'))
+    put(root, 'dockerweb/main.js', 'console.log(1)\n')
+    put(root, 'dockerjob/Dockerfile', lines('FROM python:3.12', 'CMD ["python", "job.py"]'))
+    put(root, 'dockerjob/job.py', 'print(1)\n')
+    // A real library stays a library.
+    put(root, 'purelib/package.json', json({ name: 'purelib', main: 'index.js' }))
+    put(root, 'purelib/src/index.ts', 'export const add = (a: number, b: number) => a + b\n')
+
+    assert.deepEqual(kindOf('pysvc'), { kind: 'web_api', frameworks: ['python-fastapi'] })
+    assert.deepEqual(kindOf('nodesvc'), { kind: 'web_api', frameworks: ['express'] })
+    assert.deepEqual(kindOf('gosvc'), { kind: 'web_api', frameworks: ['go-net-http'] })
+    assert.equal(kindOf('dockerweb').kind, 'web_api')
+    assert.equal(kindOf('dockerjob').kind, 'worker_service')
+    assert.equal(kindOf('purelib').kind, 'library')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('express matrix: cross-file mounts, header-only guard, helper-hidden paid API sink, related files', () => withRepo(root => {
   const m = matrixFor(root, 'platform/api')
   const scrape = route(m, 'POST', '/v1/tools/scrape')

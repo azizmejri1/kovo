@@ -67,6 +67,7 @@ const UNIT_MARKERS: readonly string[] = [
 const CONVENTIONAL_DIRS: readonly string[] = ['apps', 'services', 'packages', 'workers', 'functions', 'libs', 'tools']
 const LIBRARY_DIRS: ReadonlySet<string> = new Set(['packages', 'libs', 'tools'])
 const WALK_SKIP: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'out', 'coverage', '.turbo', 'vendor', '__pycache__', 'venv', '.venv', 'target'])
+const SIGNAL_SKIP_DIRS: ReadonlySet<string> = new Set([...WALK_SKIP, 'test', 'tests', '__tests__', 'docs', 'examples', 'fixtures', 'migrations', 'scripts'])
 
 /** npm dependency name -> framework tag (exact package names; scoped prefixes handled in {@link frameworksFromDeps}). */
 const DEP_FRAMEWORKS: ReadonlyArray<readonly [string, WorkspaceFramework]> = [
@@ -96,6 +97,17 @@ const ENV_EXAMPLE_FILES: readonly string[] = ['.env.example', '.env.sample', '.e
 const ENV_ORIGIN_KEY_TOKENS: readonly string[] = ['URL', 'ORIGIN', 'HOST', 'DOMAIN']
 const ENV_SECRET_KEY_TOKENS: readonly string[] = ['SECRET', 'KEY', 'TOKEN', 'PASSWORD', 'PASS', 'CREDENTIAL', 'DSN', 'DATABASE', 'REDIS', 'PRIVATE']
 const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1', '[::1]', 'example.com', 'example.org'])
+// Server-signal source probe for units with no manifest-declared framework (bounded: OOM / wall-clock on hostile repos).
+const MAX_SIGNAL_FILES = 160, MAX_SIGNAL_DEPTH = 3, MAX_SIGNAL_FILE_BYTES = 64 * 1024
+const SIGNAL_SOURCE_EXT: readonly string[] = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs', '.py', '.go']
+/** Deploy config that exposes an HTTP listener (service, not a library). */
+const HTTP_DEPLOY_FILES: readonly string[] = ['vercel.json', 'fly.toml', 'app.yaml', 'render.yaml', 'netlify.toml', 'railway.json', 'railway.toml']
+/** Deploy config for a long-running / scheduled process (worker unless it also exposes HTTP). */
+const PROCESS_DEPLOY_FILES: readonly string[] = ['Dockerfile', 'Procfile', 'serverless.yml', 'serverless.yaml', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yaml']
+const PY_IMPORT_FRAMEWORKS: ReadonlyArray<readonly [string, WorkspaceFramework]> = [
+  ['fastapi', 'python-fastapi'], ['starlette', 'python-fastapi'], ['flask', 'python-flask'], ['django', 'python-django'],
+]
+const GO_HTTP_SERVE_CALLS: readonly string[] = ['ListenAndServe', 'HandleFunc(', 'http.Handle(', 'http.NewServeMux(']
 
 const posixJoin = (a: string, b: string): string => (a ? (b ? `${a}/${b}` : a) : b)
 const lowerCmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
@@ -284,6 +296,65 @@ function classifySurface(frameworks: readonly WorkspaceFramework[], pkg: Record<
   return 'library'
 }
 
+/** Framework tags implied by one source file's import specifiers / server bootstrap calls (no eval, no regex). */
+function sourceFileFrameworks(name: string, text: string, out: Set<WorkspaceFramework>): void {
+  const isPy = name.endsWith('.py'), isGo = name.endsWith('.go')
+  let goNetHttp = false, goServes = false
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (isPy) {
+      if (!line.startsWith('from ') && !line.startsWith('import ')) continue
+      const mod = (line.split(/\s+/)[1] ?? '').split('.')[0]!.split(',')[0]!.toLowerCase()
+      for (const [tok, fw] of PY_IMPORT_FRAMEWORKS) if (mod === tok) out.add(fw)
+      continue
+    }
+    if (isGo) {
+      for (const v of quotedValues(line)) {
+        if (v === 'net/http') goNetHttp = true
+        for (const [tok, fw] of GO_FRAMEWORKS) if (v === tok || v.startsWith(`${tok}/`)) out.add(fw)
+      }
+      if (GO_HTTP_SERVE_CALLS.some(c => line.includes(c))) goServes = true
+      continue
+    }
+    if (!line.includes('import') && !line.includes('require(') && !line.includes(' from ')) continue
+    for (const v of quotedValues(line)) for (const [dep, fw] of DEP_FRAMEWORKS) if (v === dep && (API.has(fw) || fw === 'queue-worker')) out.add(fw)
+  }
+  if (isGo && goNetHttp && goServes) out.add('go-net-http')
+}
+
+/**
+ * Server signals for a unit whose manifests declare no framework (e.g. a service repo with no root manifest, nested
+ * requirements, or a non-standard layout): server framework imports in a bounded shallow source walk, plus deploy
+ * config that exposes a listener (`http`) or runs a long-lived process (`process`).
+ */
+function serverSignals(absRoot: string, skipAbs: ReadonlySet<string>): { frameworks: WorkspaceFramework[]; deploy: 'http' | 'process' | null } {
+  const found = new Set<WorkspaceFramework>()
+  let filesRead = 0
+  const visit = (dir: string, depth: number): void => {
+    let names: string[]
+    try { names = readdirSync(dir).sort(lowerCmp) } catch { return }
+    for (const name of names) {
+      if (filesRead >= MAX_SIGNAL_FILES) return
+      if (name.startsWith('.')) continue
+      const abs = join(dir, name), st = lstatSync(abs, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink()) continue
+      if (st.isDirectory()) { if (depth < MAX_SIGNAL_DEPTH && !SIGNAL_SKIP_DIRS.has(name) && !skipAbs.has(abs)) visit(abs, depth + 1); continue }
+      const lower = name.toLowerCase()
+      if (!st.isFile() || !SIGNAL_SOURCE_EXT.some(e => lower.endsWith(e)) || lower.endsWith('.d.ts') || lower.includes('.test.') || lower.includes('.spec.')) continue
+      const text = readText(abs, MAX_SIGNAL_FILE_BYTES)
+      filesRead += 1
+      if (text !== undefined) sourceFileFrameworks(lower, text, found)
+    }
+  }
+  visit(absRoot, 0)
+  const docker = readText(join(absRoot, 'Dockerfile'))
+  const exposes = docker !== undefined && docker.split('\n').some(l => (l.trim().split(/\s+/)[0] ?? '').toUpperCase() === 'EXPOSE')
+  const procfileWeb = (readText(join(absRoot, 'Procfile')) ?? '').split('\n').some(l => l.trim().startsWith('web:'))
+  const deploy = exposes || procfileWeb || HTTP_DEPLOY_FILES.some(f => existsSync(join(absRoot, f))) ? 'http'
+    : PROCESS_DEPLOY_FILES.some(f => existsSync(join(absRoot, f))) ? 'process' : null
+  return { frameworks: [...found].sort(lowerCmp), deploy }
+}
+
 // ---- origin hints -------------------------------------------------------------------------------------------
 
 function originOf(raw: string): string | undefined {
@@ -433,11 +504,17 @@ function collectOriginHints(absRoot: string, pkg: Record<string, unknown> | unde
   return hints
 }
 
-function buildUnit(repoName: string, repoAbs: string, relRoot: string, monorepo: boolean): WorkspaceAppUnit {
+function buildUnit(repoName: string, repoAbs: string, relRoot: string, monorepo: boolean, skipAbs: ReadonlySet<string> = new Set()): WorkspaceAppUnit {
   const absRoot = relRoot ? join(repoAbs, relRoot) : repoAbs
   const pkg = readJson(join(absRoot, 'package.json'))
-  const frameworks = detectFrameworks(absRoot, pkg)
+  let frameworks = detectFrameworks(absRoot, pkg)
   let surfaceKind = classifySurface(frameworks, pkg, relRoot)
+  if (surfaceKind === 'library' && !LIBRARY_DIRS.has(relRoot.split('/')[0] ?? '')) {
+    // Never classify a deployable service as a library just because its manifest sits elsewhere / declares nothing.
+    const signals = serverSignals(absRoot, skipAbs)
+    if (signals.frameworks.length > 0) { frameworks = [...new Set([...frameworks, ...signals.frameworks])].sort(lowerCmp); surfaceKind = classifySurface(frameworks, pkg, relRoot) }
+    if (surfaceKind === 'library' && signals.deploy) surfaceKind = signals.deploy === 'http' ? 'web_api' : 'worker_service'
+  }
   const serves = frameworks.some(f => API.has(f) || f === 'cloudflare-worker' || (FULLSTACK.has(f) && f !== 'vite-spa'))
   if (surfaceKind !== 'library' && LIBRARY_DIRS.has(relRoot.split('/')[0] ?? '') && !serves) surfaceKind = 'library'
   const originHints = collectOriginHints(absRoot, pkg)
@@ -473,7 +550,7 @@ export function detectWorkspaceApps(repoDir: string, repoName?: string): Workspa
   const idCounts = new Map<string, number>()
   for (const u of built) idCounts.set(u.appId, (idCounts.get(u.appId) ?? 0) + 1)
   const units = built.map(u => (idCounts.get(u.appId)! > 1 ? { ...u, appId: `${name}/${u.relRoot}` } : u))
-  if (rootHasOwnApp(repoAbs, new Set(dirs.map(d => d.split('/')[0]!)))) units.unshift({ ...buildUnit(name, repoAbs, '', false), appId: `${name}/(root)` })
+  if (rootHasOwnApp(repoAbs, new Set(dirs.map(d => d.split('/')[0]!)))) units.unshift({ ...buildUnit(name, repoAbs, '', false, new Set(built.map(u => u.absRoot))), appId: `${name}/(root)` })
   const rank: Record<WorkspaceSurfaceKind, number> = { web_api: 0, web_fullstack: 0, worker_service: 1, desktop_or_cli: 2, library: 3 }
   units.sort((a, b) => rank[a.surfaceKind] - rank[b.surfaceKind] || lowerCmp(a.relRoot, b.relRoot))
   return { repoName: name, absRoot: repoAbs, isMonorepo: true, tool: effectiveTool, workspaceGlobs: globs, apps: units, truncated }

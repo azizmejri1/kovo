@@ -14,7 +14,8 @@ import { renderAuthXRayBrief, type AuthXRayReport } from './auth-xray.ts'
 import type { Option7TurnDriver } from './option7-coordinator.ts'
 import { correlateServiceOrigins } from './prompt-views.ts'
 import {
-  correlateRepoOrigins, detectRepoLayout, entryFileFloorBonus, interleaveFairShare, multiRepoPackBudget, repoForRelPath, type RepoLayout, type RepoOriginBinding,
+  correlateRepoOrigins, detectRepoLayout, entryFileFloorBonus, interleaveFairShare, matchAppToOrigins, multiRepoPackBudget, repoForRelPath, sharedNameTokens,
+  type RepoLayout, type RepoOriginBinding,
 } from './multirepo-layout.ts'
 import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { collectJailedSourceFiles, type CandidateFile } from './whitebox-source-walk.ts'
@@ -25,6 +26,7 @@ import {
   type ShardedAuditBudgetTelemetry, type StaticRouteSummary, type VerificationHint,
 } from './whitebox-app-auditor.ts'
 import { resolveWhiteBoxHypothesisCap, runBoundedParallel, selectWithPerKeyFloor } from '../run-safety-budgets.ts'
+import { driveTurnWithRetry } from './whitebox-hypothesis-selection.ts'
 
 export type WhiteBoxPlanChunkStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted'
 export type {
@@ -381,12 +383,16 @@ function resolveServiceOriginHints(input: {
   }
   for (const [repoKey, origins] of bound) if (origins.length > 0) base[`service:${repoKey}`] = origins
   Object.assign(base, input.explicit ?? {})
-  for (const rel of input.packedPaths) {
-    const key = inferServiceKeyFromPath(rel, input.layout)
-    if (!key || (base[key] && base[key]!.length > 0)) continue
-    const svcName = key.slice('service:'.length)
-    const hostMatched = normOrigins.filter(o => { try { return new URL(o).hostname.toLowerCase().includes(svcName) } catch { return false } })
-    base[key] = hostMatched.length > 0 ? hostMatched : normOrigins
+  const svcName = (key: string): string => key.slice('service:'.length)
+  const svcKeys = [...new Set(input.packedPaths.map(rel => inferServiceKeyFromPath(rel, input.layout)).filter((k): k is string => !!k))]
+  const sharedTokens = sharedNameTokens(svcKeys.map(k => svcName(k).split('/').pop() ?? ''))
+  for (const key of svcKeys) {
+    if (base[key] && base[key]!.length > 0) continue
+    const name = svcName(key)
+    // Generic token / front-door scoring first; the plain substring match and the all-origin fallback stay last.
+    const scored = matchAppToOrigins({ name: name.split('/').pop() ?? name, allowedOrigins: normOrigins, sharedTokens })
+    const hostMatched = normOrigins.filter(o => { try { return new URL(o).hostname.toLowerCase().includes(name) } catch { return false } })
+    base[key] = scored ? [...scored.origins] : hostMatched.length > 0 ? hostMatched : normOrigins
   }
   return base
 }
@@ -641,10 +647,10 @@ export async function planWhiteBoxHypothesesDetailed(input: WhiteBoxPlanInput): 
     if (input.signal?.aborted) return abortResult()
     try {
       const branchId = chunks.length === 1 ? 'wb_plan_root' : `wb_plan_chunk_${chunk.index}`
-      const actions = await input.turnDriver({
+      const actions = await driveTurnWithRetry(input.turnDriver, {
         asset: plannerAsset, branchId, turn: chunk.index,
         messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userPrompt }], toolNames: [PLANNER_TOOL_NAME],
-      })
+      }, input.signal)
       if (input.signal?.aborted) return abortResult()
       let extracted = extractHypothesesFromActions(actions), repairAttempted = false
       if (extracted.source === 'parse_error' || extracted.source === 'empty') {
