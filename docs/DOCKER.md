@@ -75,7 +75,32 @@ init: true
   curl -fsSL --create-dirs -o docker/chromium-seccomp.json https://raw.githubusercontent.com/kovo-sh/kovo/main/docker/chromium-seccomp.json
   ```
 
-- Ubuntu 23.10+ hosts with `kernel.apparmor_restrict_unprivileged_userns=1` can still deny user namespaces to unconfined processes. If sign-in reports `No usable sandbox!` there, see Chromium's [AppArmor userns notes](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md). Never work around it with `KOVO_INSECURE_NO_SANDBOX=1` outside local development.
+- **Ubuntu 23.10+ / 24.04 hosts** default to `kernel.apparmor_restrict_unprivileged_userns=1`. That host-level AppArmor gate denies `CLONE_NEWUSER` to unconfined processes even with `apparmor=unconfined` plus `docker/chromium-seccomp.json`, so sign-in still reports `No usable sandbox!`. Check the host with `sysctl kernel.apparmor_restrict_unprivileged_userns`. Pick one fix (background: Chromium's [AppArmor userns notes](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md)):
+
+  1. **Scoped AppArmor userns profile (preferred on shared hosts).** Grant `userns` only to the Playwright Chromium headless shell that the `kovo` image installs under `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`, and keep the restriction on for everything else. AppArmor matches the exec path as seen inside the container's mount namespace. As root:
+
+     ```sh
+     cat >/etc/apparmor.d/kovo-chromium-userns <<'EOF'
+     abi <abi/4.0>,
+     include <tunables/global>
+
+     profile kovo-chromium-userns /opt/ms-playwright/chromium_headless_shell-*/** flags=(unconfined) {
+       userns,
+       include if exists <local/kovo-chromium-userns>
+     }
+     EOF
+     apparmor_parser -r /etc/apparmor.d/kovo-chromium-userns
+     ```
+
+  2. **Host-wide sysctl one-liner (CI runners and single-tenant hosts).** This is what `verify.yml` and `release.yml` run on the `ubuntu-24.04` runner before `scripts/docker-prod-smoke.sh`:
+
+     ```sh
+     sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+     # persist across reboots:
+     echo 'kernel.apparmor_restrict_unprivileged_userns=0' | sudo tee /etc/sysctl.d/60-kovo-chromium-userns.conf
+     ```
+
+  Either fix relaxes only the host AppArmor userns gate. `docker/chromium-seccomp.json` still limits the container to its syscall allowlist, and the smoke test's default-seccomp negative control still has to fail closed. Never work around this with `KOVO_INSECURE_NO_SANDBOX=1` outside local development.
 
 `scripts/docker-prod-smoke.sh` boots the production image with exactly these options. Its `browser-sandbox-e2e` leg drives the real sign-in capture against a hermetic login fixture and asserts that Chromium runs sandboxed. It also runs a negative control proving that the same launch under Docker's default profile fails closed.
 

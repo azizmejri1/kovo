@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 
@@ -28,6 +28,7 @@ type Step = {
   env?: Record<string, unknown>
 }
 type Job = {
+  'runs-on'?: string
   needs?: string[] | string
   if?: string
   permissions?: Record<string, string>
@@ -199,6 +200,26 @@ test('release.yml candidate-smoke gates approve-and-tag and smokes the exact pre
   // Publishing still flows strictly after the human gate.
   assert.ok(needsOf(wf.jobs['publish-containers']).includes('approve-and-tag'))
   assert.ok(needsOf(wf.jobs['publish-release']).includes('approve-and-tag'))
+})
+
+test('verify.yml and release.yml lift the ubuntu-24.04 AppArmor userns restriction before docker-prod-smoke.sh', () => {
+  const isUsernsStep = (s: Step) => typeof s.run === 'string'
+    && s.run.includes('if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then')
+    && s.run.includes('sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0')
+  for (const [path, jobName] of [[VERIFY_YML, 'docker-and-boundaries'], [RELEASE_YML, 'candidate-smoke']] as const) {
+    const job = loadWorkflow(path).jobs[jobName]
+    assert.equal(job?.['runs-on'], 'ubuntu-24.04', `${jobName} runner drifted`)
+    const steps = job?.steps ?? []
+    const userns = stepIndex(steps, isUsernsStep, `${jobName} apparmor userns sysctl`)
+    const prodSmoke = stepIndex(steps, s => typeof s.run === 'string' && s.run.includes('bash scripts/docker-prod-smoke.sh'), `${jobName} docker-prod-smoke.sh`)
+    assert.ok(userns < prodSmoke, `${jobName}: userns sysctl must run before docker-prod-smoke.sh`)
+    // Only the host AppArmor userns gate is relaxed: never a seccomp/sandbox escape hatch.
+    assert.doesNotMatch(steps[userns]!.run!, /seccomp=unconfined|--privileged|KOVO_INSECURE_NO_SANDBOX|unprivileged_userns_clone/)
+  }
+  assert.ok(existsSync(SECCOMP_JSON), 'docker/chromium-seccomp.json must stay in place')
+  const dockerMd = readFileSync(join(ROOT, 'docs', 'DOCKER.md'), 'utf8')
+  assert.match(dockerMd, /sudo sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0/, 'DOCKER.md must give the sysctl one-liner')
+  assert.match(dockerMd, /profile kovo-chromium-userns [^\n]*\{\n\s*userns,/, 'DOCKER.md must give the scoped AppArmor userns profile')
 })
 
 test('docker-prod-smoke.sh is executable, strict, passes bash -n, and always cleans up', () => {

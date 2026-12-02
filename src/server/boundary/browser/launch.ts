@@ -131,7 +131,7 @@ export function formatChromiumSandboxError(error: unknown): Error {
   const detail = error instanceof Error ? error.message : String(error ?? 'unknown error')
   return new Error(
     `Chromium sandbox failed to start (chromiumSandbox: true; refusing to fall back to --no-sandbox / refusing to silently retry without sandbox). ` +
-      `Enable unprivileged user namespaces (e.g. sysctl kernel.unprivileged_userns_clone=1 or an AppArmor/seccomp container profile permitting userns), ` +
+      `Enable unprivileged user namespaces (e.g. sysctl kernel.unprivileged_userns_clone=1; on Ubuntu 23.10+/24.04 hosts sysctl kernel.apparmor_restrict_unprivileged_userns=0 or a scoped AppArmor userns profile per docs/DOCKER.md; or a seccomp container profile permitting userns such as docker/chromium-seccomp.json), ` +
       `or for local development only set KOVO_INSECURE_NO_SANDBOX=1. Underlying error: ${detail}`,
     { cause: error instanceof Error ? error : undefined },
   )
