@@ -17,6 +17,41 @@ const safeHeaders = z.record(z.string().min(1).max(64), z.string().max(1024)).re
   'Do not place Authorization or Cookie headers in a replay spec; reference an approved persona handle (or a verifier-minted tokenMints entry) instead.',
 )
 
+/**
+ * Exact synthetic invalid-Bearer sentinel predicate (CA-W2 D4). This mirrors
+ * `isSyntheticSentinelAuthorizationHeader` in `server/core/auth/replay-sentinel-header.ts`: this module is in the
+ * `shared` layer and cannot import `core`. `tests/v9-ca-w2-corrob-retest.test.ts` drift-guards the two copies. This
+ * fixed low-entropy, non-credential value is the ONLY literal Authorization a spec may carry, and only on an anonymous
+ * probe step (it is the variant arm of a header-presence-only auth-guard differential; the broker admits it only when
+ * no persona handle is attached).
+ */
+const syntheticSentinelAuthorizationValue = /^Bearer[ \t]+kovo-invalid-probe$/i
+/** Canonical sentinel value written into a persisted anonymous probe step. */
+export const REPLAY_SPEC_SYNTHETIC_SENTINEL_AUTHORIZATION = 'Bearer kovo-invalid-probe'
+
+export function isReplaySpecSentinelAuthorization(name: string, value: unknown): boolean {
+  return /^authorization$/i.test(name) && typeof value === 'string' && syntheticSentinelAuthorizationValue.test(value)
+}
+
+function carriesReplaySpecSentinel(headers: Readonly<Record<string, string>> | undefined): boolean {
+  return Object.entries(headers ?? {}).some(([name, value]) => isReplaySpecSentinelAuthorization(name, value))
+}
+
+const isAnonPersonaLabel = (persona: string | undefined): boolean => {
+  const norm = (persona ?? '').trim().toLowerCase()
+  return norm === '' || norm === 'anon' || norm === 'anonymous'
+}
+
+/** `http_chain`-style step headers: `safeHeaders` plus the exact anonymous-probe sentinel (request/step refines bind it). */
+const stepHeaders = z.record(z.string().min(1).max(64), z.string().max(1024)).refine(
+  headers => Object.keys(headers).every(name => {
+    if (!forbiddenHeaderNames.test(name)) return true
+    const value = headers[name]
+    return /^authorization$/i.test(name) && typeof value === 'string' && (mintedBearerHeader.test(value) || isReplaySpecSentinelAuthorization(name, value))
+  }),
+  'Do not place Authorization or Cookie headers in a replay spec; reference an approved persona handle (or a verifier-minted tokenMints entry) instead.',
+)
+
 const destructivePatterns = [
   /\b(?:rm\s+-[a-z]*[rf]|mkfs|dd\s+if=|shred|wipefs|shutdown|reboot|halt|poweroff|killall|iptables\s+-F|drop\s+table|truncate\s+table)\b/i,
   /(?:\/dev\/tcp\/|bash\s+-i|nc\s+-[a-z]*e|ncat\s+-[a-z]*e|python[23]?\s+-c\s+.*socket|php\s+-r\s+.*fsockopen|powershell\s+-enc)/i,
@@ -170,7 +205,7 @@ export const replayStepSchema = z.object({
       value => value.startsWith('/') && !value.startsWith('//'),
       'pathAndQuery must start with a single /.',
     ),
-    headers: safeHeaders.optional(),
+    headers: stepHeaders.optional(),
     persona: personaHandle.optional(),
     session: sessionHandleSchema.optional(),
     csrfBind: csrfBindSchema.optional(),
@@ -187,9 +222,45 @@ export const replayStepSchema = z.object({
   ).refine(
     req => !req.bodySignature || req.textBody === undefined,
     'bodySignature requires a jsonBody object (not textBody).',
+  ).refine(
+    req => !carriesReplaySpecSentinel(req.headers) || (isAnonPersonaLabel(req.persona) && !req.authMutation && !req.session),
+    'The synthetic invalid-Bearer sentinel is only allowed on an anonymous request (no persona, session, or authMutation).',
   ),
   extract: z.array(replayExtractSchema).max(8).optional(),
-})
+}).refine(
+  step => step.role === 'probe' || !carriesReplaySpecSentinel(step.request.headers),
+  'The synthetic invalid-Bearer sentinel is only allowed on a probe step.',
+)
+
+/**
+ * Restore the exact synthetic sentinel on anonymous probe steps whose host-recorded request carried it (D4).
+ * Declarative emitters strip every credential header, so without this a retest would replay the anonymous probe
+ * as the bare control request. `sentHeadersByStepId` maps a step id to the headers the host recorded for that hop.
+ * A step gets the sentinel only when it is a `probe`, is anonymous (no persona/session/authMutation), and its
+ * recorded credential headers are EXACTLY the sentinel. Real tokens are never copied: the canonical value is written.
+ */
+export function preserveAnonSentinelOnProbeSteps<T extends { steps: ReadonlyArray<ReplayStepLike> }>(
+  spec: T,
+  sentHeadersByStepId: ReadonlyMap<string, Readonly<Record<string, string>>>,
+): T {
+  let changed = false
+  const steps = spec.steps.map(step => {
+    const sent = sentHeadersByStepId.get(step.id)
+    if (!sent || step.role !== 'probe' || !isAnonPersonaLabel(step.request.persona) || step.request.session || step.request.authMutation) return step
+    const creds = Object.entries(sent).filter(([name]) => forbiddenHeaderNames.test(name))
+    if (creds.length === 0 || !creds.every(([name, value]) => isReplaySpecSentinelAuthorization(name, value))) return step
+    const kept = Object.fromEntries(Object.entries(step.request.headers ?? {}).filter(([name]) => !forbiddenHeaderNames.test(name)))
+    changed = true
+    return { ...step, request: { ...step.request, headers: { ...kept, authorization: REPLAY_SPEC_SYNTHETIC_SENTINEL_AUTHORIZATION } } }
+  })
+  return changed ? { ...spec, steps } : spec
+}
+
+interface ReplayStepLike {
+  readonly id: string
+  readonly role: string
+  readonly request: { readonly persona?: string; readonly session?: string; readonly authMutation?: unknown; readonly headers?: Readonly<Record<string, string>> }
+}
 
 /**
  * Persisted floor-recipe envelope (Cut 3 retest receipts).
@@ -253,8 +324,28 @@ export const agentScriptProofEnvelopeSchema = z.object({
 })
 export type AgentScriptProofEnvelope = z.output<typeof agentScriptProofEnvelopeSchema>
 
+/**
+ * Host confirmation-kernel corroboration envelope (CA-W2 D3). A modern-SaaS corroborated finding is confirmed by
+ * `evaluateModernSaasCorroboration` through the kernel TerminalOracleRegistry over host-recorded broker exchanges,
+ * so it carries no floor recipe and no agent script. The envelope is attribution only. Export promotes it out of
+ * `legacy` only when `receiptSha256` equals the host-written proof column (`proofScriptSha256`) on the same row.
+ * A spec author cannot set that column, so the envelope cannot be forged.
+ */
+export const kernelCorroborationEnvelopeSchema = z.object({
+  kind: z.literal('modern_saas_corroborated'),
+  oracleId: z.enum(['sca_corroborated_cve', 'signed_url_upload_policy', 'xff_ratelimit_bypass']),
+  verdict: z.literal('confirmed'),
+  exchangeIds: z.array(z.string().trim().min(1).max(128)).min(1).max(64),
+  receiptSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  receiptArtifactId: z.string().trim().min(1).max(128).optional(),
+  confirmedAt: z.number().int().nonnegative(),
+})
+export type KernelCorroborationEnvelope = z.output<typeof kernelCorroborationEnvelopeSchema>
+
 const replayBase = z.object({
   version: z.literal(1),
+  /** Host confirmation-kernel corroboration that confirmed this proof (modern-SaaS oracles). */
+  kernelCorroboration: kernelCorroborationEnvelopeSchema.optional(),
   /** Typed floor recipe that confirmed (and owns the retest of) this proof. */
   recipe: floorRecipeEnvelopeSchema.optional(),
   /** Layer-3 agent script that confirmed (and owns the retest of) this proof. */
@@ -904,7 +995,7 @@ export function replaySpecOrigins(spec: DeclarativeReplaySpec): string[] {
   return [...origins]
 }
 
-export type VerifiedReplaySpecCurrency = 'floor_recipe' | 'agent_script' | 'typed_runner' | 'legacy'
+export type VerifiedReplaySpecCurrency = 'floor_recipe' | 'agent_script' | 'typed_runner' | 'kernel_oracle' | 'legacy'
 export type VerifiedReplaySpecTier = 'runtime' | 'static' | 'unverified'
 
 export interface VerifiedReplaySpecSummary {
@@ -975,6 +1066,17 @@ export function summarizeVerifiedReplaySpec(
       proofKind: 'agent_script',
       proofRuntime: parsedScript.data.runtime,
       scriptSha256: parsedScript.data.scriptSha256,
+    }
+  }
+  const corroboration = parsedSpec.success ? parsedSpec.data.kernelCorroboration : undefined
+  const boundSha = typeof meta?.proofScriptSha256 === 'string' ? meta.proofScriptSha256.trim().toLowerCase() : ''
+  if (corroboration && boundSha && corroboration.receiptSha256 === boundSha) {
+    return {
+      currency: 'kernel_oracle',
+      verificationTier: 'runtime',
+      specKind,
+      proofKind: corroboration.kind,
+      scriptSha256: corroboration.receiptSha256,
     }
   }
   if (parsedSpec.success && ZERO_JQ_TYPED_RUNNER_KINDS.has(parsedSpec.data.kind)) {

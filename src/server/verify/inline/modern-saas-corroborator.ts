@@ -9,7 +9,9 @@
  * — one authoritative confirmation-kernel path, zero dual paths.
  */
 import { createHash } from 'node:crypto'
-import type { Finding, HttpMethod } from '../../../domain.ts'
+import { personaHandle, type Finding, type HttpMethod } from '../../../domain.ts'
+import { httpChainReplaySpecSchema, type DeclarativeReplaySpec } from '../../../replay-spec.ts'
+import { REDACTION_SENTINEL_RE } from '../../boundary/custody/derived.ts'
 import type { WireCredentialProvenance } from '../../boundary/transport/broker.ts'
 import { HostFactLog } from '../../host-fact-log.ts'
 import {
@@ -124,6 +126,8 @@ export interface ModernSaasCorroborationOutcome {
   readonly severity: 'high' | 'medium'
   readonly title: string
   readonly receiptRow?: ReplayProofReceiptRow
+  /** Confirmed only: the host-recorded differential pair (control vs. probe) persisted as the replay spec's steps. */
+  readonly replayPair?: { readonly control: HostRecordedExchange; readonly probe: HostRecordedExchange }
 }
 
 const URL_KEY_PRIORITY: readonly string[] = ['uploadurl', 'upload_url', 'signedurl', 'signed_url', 'presignedurl', 'presigned_url', 'puturl', 'put_url', 'url']
@@ -321,7 +325,7 @@ export function evaluateModernSaasCorroboration(
       const res = kernel.evaluateTerminalOracle(factLog, { kind: 'modern_saas', oracle: 'sca_corroborated_cve', input })
       const verdict = res.modernSaasVerdict!
       const meta = { ...baseMeta, origin: live.origin, method: live.method, path: live.pathAndQuery, exchangeIds, title }
-      return { confirmed: verdict.confirmed, oracleId: 'sca_corroborated_cve', verdict, ...meta, ...(verdict.confirmed ? { receiptRow: buildReceiptRow(meta, verdict) } : {}) }
+      return { confirmed: verdict.confirmed, oracleId: 'sca_corroborated_cve', verdict, ...meta, ...(verdict.confirmed ? { receiptRow: buildReceiptRow(meta, verdict), replayPair: { control: neg, probe: live } } : {}) }
     }
 
     case 'signed_url_upload_policy': {
@@ -361,7 +365,8 @@ export function evaluateModernSaasCorroboration(
       const res = kernel.evaluateTerminalOracle(factLog, { kind: 'modern_saas', oracle: 'signed_url_upload_policy', input })
       const verdict = res.modernSaasVerdict!
       const meta = { ...baseMeta, origin: live.origin, method: live.method, path: live.pathAndQuery, exchangeIds, title }
-      return { confirmed: verdict.confirmed, oracleId: 'signed_url_upload_policy', verdict, ...meta, ...(verdict.confirmed ? { receiptRow: buildReceiptRow(meta, verdict) } : {}) }
+      // The mint exchange is both the precondition control (the policy is issued) and the probe (it lacks a size bound).
+      return { confirmed: verdict.confirmed, oracleId: 'signed_url_upload_policy', verdict, ...meta, ...(verdict.confirmed ? { receiptRow: buildReceiptRow(meta, verdict), replayPair: { control: live, probe: live } } : {}) }
     }
 
     case 'xff_ratelimit_bypass': {
@@ -399,75 +404,145 @@ export function evaluateModernSaasCorroboration(
       const res = kernel.evaluateTerminalOracle(factLog, { kind: 'modern_saas', oracle: 'xff_ratelimit_bypass', input })
       const verdict = res.modernSaasVerdict!
       const meta = { ...baseMeta, origin, method, path, exchangeIds: allIds, title }
-      return { confirmed: verdict.confirmed, oracleId: 'xff_ratelimit_bypass', verdict, ...meta, ...(verdict.confirmed ? { receiptRow: buildReceiptRow(meta, verdict) } : {}) }
+      return { confirmed: verdict.confirmed, oracleId: 'xff_ratelimit_bypass', verdict, ...meta, ...(verdict.confirmed ? { receiptRow: buildReceiptRow(meta, verdict), replayPair: { control: controlHost, probe: spoofedHost } } : {}) }
     }
   }
 }
 
-/** Persist a kernel-confirmed modern-SaaS corroborated finding + durable receipt artifact into `Store`. */
+/** Request headers never copied into a persisted corroborated replay step (credentials, hop-by-hop, broker-internal). */
+const REPLAY_DROP_HEADER_RE = /^(?:authorization|proxy-authorization|cookie|host|content-length|connection|transfer-encoding|keep-alive|upgrade|te|trailer|x-kovo-.*)$/i
+const REPLAY_HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$/
+const MAX_REPLAY_HEADERS = 16
+
+function scrubNamedSecrets(text: string, secrets: readonly NamedSecret[]): string {
+  let out = text
+  for (const s of secrets) if (s.value.length >= 6 && out.includes(s.value)) out = out.split(s.value).join(s.placeholder)
+  return out
+}
+
+/** One schema-valid `http_chain` step from a host-recorded exchange (exact named secrets scrubbed; placeholders dropped). */
+function corroboratedStepOf(
+  id: string, role: 'control' | 'probe', description: string, ex: HostRecordedExchange, secrets: readonly NamedSecret[],
+): Record<string, unknown> {
+  const rawPath = scrubNamedSecrets(ex.pathAndQuery.startsWith('/') ? ex.pathAndQuery : `/${ex.pathAndQuery}`, secrets).replace(/^\/{2,}/, '/')
+  const headers = Object.fromEntries(Object.entries(ex.requestHeaders ?? {})
+    .filter(([name, value]) => REPLAY_HEADER_NAME_RE.test(name) && !REPLAY_DROP_HEADER_RE.test(name) && typeof value === 'string' && !REDACTION_SENTINEL_RE.test(value))
+    .map(([name, value]) => [name.toLowerCase(), scrubNamedSecrets(value, secrets).slice(0, 1024)] as const)
+    .filter(([, value]) => !REDACTION_SENTINEL_RE.test(value))
+    .slice(0, MAX_REPLAY_HEADERS))
+  const persona = ex.personaPrivilege !== 'anon' && ex.personaHandle && personaHandle.safeParse(ex.personaHandle).success ? ex.personaHandle : undefined
+  const scrubbedBody = typeof ex.requestBody === 'string' && ex.requestBody.length > 0 ? scrubNamedSecrets(ex.requestBody, secrets) : undefined
+  // A body carrying a redaction placeholder is never replayed literally (the replay would send the placeholder).
+  const body = scrubbedBody !== undefined && !REDACTION_SENTINEL_RE.test(scrubbedBody) ? scrubbedBody : undefined
+  const jsonBody = body !== undefined ? (() => { try { const v: unknown = JSON.parse(body); return v !== null && typeof v === 'object' ? v : undefined } catch { return undefined } })() : undefined
+  return {
+    id, role, description: description.slice(0, 400),
+    ...(typeof ex.status === 'number' && ex.status >= 100 && ex.status <= 599 ? { expectedStatus: ex.status } : {}),
+    request: {
+      origin: ex.origin, method: ex.method.toUpperCase(), pathAndQuery: rawPath.slice(0, 4096),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
+      ...(persona ? { persona } : {}),
+      ...(jsonBody !== undefined ? { jsonBody } : body !== undefined ? { textBody: body.slice(0, 32_768) } : {}),
+      followRedirects: false,
+    },
+  }
+}
+
+const CORROBORATED_REMEDIATION = 'Enforce server-side version/config hardening, strict size bounds, or trusted-proxy client-IP resolution.'
+const CORROBORATED_RECHECK = 'Re-run the corroborated confirmation-kernel oracle against the patched deployment.'
+
+/**
+ * Build the schema-valid `http_chain` replay spec (control + probe from the host-recorded differential pair) plus the
+ * host-bound `kernelCorroboration` envelope for a confirmed corroborated outcome. Fails fast if the spec is invalid.
+ */
+export function buildCorroboratedReplaySpec(
+  outcome: ModernSaasCorroborationOutcome,
+  binding: { readonly receiptSha256: string; readonly receiptArtifactId?: string; readonly confirmedAt: number; readonly secrets: readonly NamedSecret[] },
+): DeclarativeReplaySpec {
+  if (!outcome.confirmed || !outcome.replayPair) throw new Error('buildCorroboratedReplaySpec: confirmed outcome with a host replay pair required.')
+  const { control, probe } = outcome.replayPair
+  const spec = {
+    version: 1,
+    kind: 'http_chain',
+    spaCatchallControl: false,
+    kernelCorroboration: {
+      kind: 'modern_saas_corroborated', oracleId: outcome.oracleId, verdict: 'confirmed',
+      exchangeIds: [...new Set(outcome.exchangeIds)].slice(0, 64), receiptSha256: binding.receiptSha256,
+      ...(binding.receiptArtifactId ? { receiptArtifactId: binding.receiptArtifactId } : {}), confirmedAt: binding.confirmedAt,
+    },
+    origin: outcome.origin,
+    title: outcome.title.slice(0, 200),
+    category: outcome.category,
+    cwe: outcome.cwe,
+    severity: outcome.severity,
+    severityRationale: `Confirmed by confirmation-kernel oracle ${outcome.oracleId}.`,
+    impact: outcome.title.slice(0, 1200),
+    remediation: CORROBORATED_REMEDIATION,
+    recheckInstructions: CORROBORATED_RECHECK,
+    steps: [
+      corroboratedStepOf('corroborated_control', 'control', `Host-recorded ${outcome.oracleId} control: ${control.method.toUpperCase()} ${control.pathAndQuery.split('?')[0]}`, control, binding.secrets),
+      corroboratedStepOf('corroborated_terminal', 'probe', outcome.title, probe, binding.secrets),
+    ],
+  }
+  const parsed = httpChainReplaySpecSchema.safeParse(spec)
+  if (!parsed.success) {
+    throw new Error(`buildCorroboratedReplaySpec: corroborated replay spec failed schema validation (${parsed.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ').slice(0, 400)}).`)
+  }
+  return parsed.data
+}
+
+/** Deterministic corroborated finding id: one finding per (run, oracle, origin, method, path-without-query). */
+export function corroboratedFindingId(runId: string, outcome: Pick<ModernSaasCorroborationOutcome, 'oracleId' | 'origin' | 'method' | 'path'>): string {
+  const normalizedPath = outcome.path.split('?')[0] ?? outcome.path
+  return `corr-${sha256Hex(`${runId}|${outcome.oracleId}|${outcome.origin.toLowerCase()}|${outcome.method.toUpperCase()}|${normalizedPath}`).slice(0, 24)}`
+}
+
+/**
+ * Persist a kernel-confirmed modern-SaaS corroborated finding + durable receipt artifact into `Store`.
+ * D5: `created === false` when the finding already exists (a repeat confirmed call), so callers never re-count it.
+ */
 export function persistCorroboratedModernSaasFinding(input: {
   readonly storage: Store
   readonly run: Run
   readonly assignment: Assignment
   readonly outcome: ModernSaasCorroborationOutcome
   readonly secrets: readonly NamedSecret[]
-}): string {
+}): { readonly findingId: string; readonly created: boolean } {
   const { storage, run, assignment, outcome, secrets } = input
   if (!outcome.confirmed || !outcome.receiptRow) throw new Error('persistCorroboratedModernSaasFinding: cannot persist unconfirmed outcome.')
   const asset = run.candidates.find(c => c.origin.toLowerCase() === outcome.origin.toLowerCase())
     ?? run.candidates.find(c => run.approved.includes(c.id))
     ?? run.candidates[0]
   const assetId = asset?.id ?? outcome.origin
-  const normalizedPath = outcome.path.split('?')[0] ?? outcome.path
-  const findingId = `corr-${sha256Hex(`${run.id}|${outcome.oracleId}|${outcome.origin.toLowerCase()}|${outcome.method.toUpperCase()}|${normalizedPath}`).slice(0, 24)}`
+  const findingId = corroboratedFindingId(run.id, outcome)
   const existing = storage.queryFindings(run.id).find(f => f.id === findingId)
-  if (existing) return existing.id
+  if (existing) return { findingId: existing.id, created: false }
   const artifact = storage.addArtifact(
     run, assignment, 'replay', `v9 corroborated kernel · ${outcome.oracleId} · ${outcome.method} ${outcome.path.split('?')[0]}`,
     JSON.stringify({ oracleId: outcome.oracleId, verdict: outcome.verdict, receipt: outcome.receiptRow, exchangeIds: outcome.exchangeIds }, null, 2),
     `v9-corroborated:${findingId}`, secrets,
   )
+  const confirmedAt = Date.now()
+  const receiptSha256 = sha256Hex(JSON.stringify(outcome.receiptRow))
   const proofRecord: AgentScriptProofRecord = {
     replaySpecId: '', findingId, verdict: 'confirmed', runtime: 'ts',
-    scriptSha256: sha256Hex(JSON.stringify(outcome.receiptRow)), artifactId: artifact.id, receipt: outcome.receiptRow, createdAt: Date.now(),
+    scriptSha256: receiptSha256, artifactId: artifact.id, receipt: outcome.receiptRow, createdAt: confirmedAt,
   }
-  const cleanMethod = outcome.method.toUpperCase() as HttpMethod
-  const cleanPath = outcome.path.startsWith('/') ? outcome.path : `/${outcome.path}`
+  const spec = buildCorroboratedReplaySpec(outcome, { receiptSha256, receiptArtifactId: artifact.id, confirmedAt, secrets })
   const specRow = storage.createReplaySpec(
-    run, assignment, findingId,
-    {
-      version: 1,
-      kind: 'http_chain',
-      spaCatchallControl: false,
-      origin: outcome.origin,
-      title: outcome.title.slice(0, 200),
-      category: outcome.category,
-      cwe: outcome.cwe,
-      severity: outcome.severity,
-      severityRationale: `Confirmed by confirmation-kernel oracle ${outcome.oracleId}.`,
-      impact: outcome.title,
-      remediation: 'Enforce server-side version/config hardening, strict size bounds, or trusted-proxy client-IP resolution.',
-      recheckInstructions: 'Re-run the corroborated confirmation-kernel oracle against the patched deployment.',
-      steps: [{
-        id: 'corroborated_terminal',
-        role: 'probe',
-        description: outcome.title.slice(0, 380),
-        request: { origin: outcome.origin, method: cleanMethod, pathAndQuery: cleanPath, followRedirects: false },
-      }],
-    },
-    [outcome.origin],
+    run, assignment, findingId, spec, [outcome.origin],
     { initialAttemptCount: 1, verifiedInline: true, proof: proofRecord },
   )
   const finding: Finding = {
     id: findingId, origin: outcome.origin, title: outcome.title.slice(0, 200), status: 'confirmed',
     severity: outcome.severity, reason: redact(outcome.verdict.reason, secrets),
-    remediation: 'Enforce server-side version/config hardening, strict size bounds, or trusted-proxy client-IP resolution.',
-    impact: outcome.title, recheck: 'Re-run the corroborated confirmation-kernel oracle against the patched deployment.',
+    remediation: CORROBORATED_REMEDIATION,
+    impact: outcome.title, recheck: CORROBORATED_RECHECK,
     category: outcome.category, cwe: outcome.cwe, confidence: 'high',
     verification: `ProofReceipt verified by confirmation kernel (${outcome.oracleId}) · ${outcome.verdict.reason.slice(0, 160)}`,
     verificationTier: 'runtime_confirmed', replaySpecId: specRow.id,
     exchangeIds: [...new Set(outcome.exchangeIds)].slice(0, 16), evidenceIds: [artifact.id], scopeRevision: run.scopeRevision,
   }
   storage.upsertChainFinding(run, assetId, finding, specRow.id, [outcome.origin])
-  return findingId
+  return { findingId, created: true }
 }

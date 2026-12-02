@@ -9,7 +9,7 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
-import type { WireCredentialProvenance } from '../boundary/transport/broker.ts'
+import { isAnonReplayPersona } from '../core/auth/replay-sentinel-header.ts'
 import type { ModernSaasOracleId, SignedUrlPersonaPrivilege } from '../kernel/index.ts'
 import type { NamedSecret } from '../redact.ts'
 import type { Assignment, Run, Store } from '../store.ts'
@@ -24,12 +24,14 @@ import {
   type ModernSaasCorroboratorHost,
 } from '../verify/inline/modern-saas-corroborator.ts'
 import type { CrownJewelAsset } from './asset-triage.ts'
+import { corroboratedVerifyEventParams, parseVerifyCorroboratedAction, type HostExchangeCustodyMeta } from './corroborated-verify-helpers.ts'
 import type { V9CoverageLedger } from './live-seam-helpers.ts'
 import type { InvestigatorAction, Option7ConfirmedFinding } from './option7-coordinator.ts'
 import type { Option7ToolContext } from './option7-tools.ts'
 import { scanAndCorrelateAppSca, type ScaAdvisoryEntry, type ScaCorrelationResult } from './sca-config-correlator.ts'
 
 export type { CorroboratedVerifyRequest } from '../verify/inline/modern-saas-corroborator.ts'
+export { captureV9ExchangeCustody, type HostExchangeCustodyMeta } from './corroborated-verify-helpers.ts'
 
 export interface Option7CorroboratedResult {
   readonly verified: boolean
@@ -38,6 +40,8 @@ export interface Option7CorroboratedResult {
   readonly rejectedBy: string | null
   readonly missingEvidence: readonly string[]
   readonly findingId?: string
+  /** D5: true when this confirmed call re-hit an already-persisted corroborated finding (not counted/published again). */
+  readonly duplicate?: boolean
   readonly origin?: string
   readonly method?: string
   readonly path?: string
@@ -46,83 +50,6 @@ export interface Option7CorroboratedResult {
 }
 
 export type Option7CorroboratedVerifier = (req: CorroboratedVerifyRequest) => Promise<Option7CorroboratedResult>
-
-export interface HostExchangeCustodyMeta {
-  readonly bodySha256?: string
-  readonly actor: string
-  readonly personaPrivilege: SignedUrlPersonaPrivilege
-  readonly credentialFingerprint?: string | null
-  readonly wireCredentialProvenance?: WireCredentialProvenance | null
-  readonly egressIp?: string | null
-  /** Strictly broker-observed request headers (`res.reqHeaders`), never overlaid with model `req.headers`. */
-  readonly brokerReqHeaders: Readonly<Record<string, string>>
-}
-
-/** Single authoritative v9 broker-exchange custody capture (strictly broker-observed reqHeaders, actor, credentialFingerprint, egressIp). */
-export function captureV9ExchangeCustody(input: {
-  readonly exchangeId: string
-  readonly usePersona: boolean
-  readonly principalId?: string | null
-  readonly principalTier?: string | null
-  /** Filtered headers actually passed to broker (`brokerReq.headers`, already stripped of persona-owned headers when `usePersona`). */
-  readonly sentRequestHeaders?: Readonly<Record<string, string>>
-  readonly requestBody?: string
-  readonly requestJson?: unknown
-  readonly responseBody: string
-  readonly responseJson?: unknown
-  readonly responseHeaders: Readonly<Record<string, string>>
-  readonly timestampMs: number
-  readonly brokerResult: {
-    readonly origin: string
-    readonly method: string
-    readonly pathAndQuery: string
-    readonly personaHandle: string | null
-    readonly status: number
-    readonly mediaType: string
-    readonly reqHeaders: Readonly<Record<string, string>>
-    readonly bodySha256: string
-    readonly credentialFingerprint?: string
-    readonly wireCredentialProvenance?: WireCredentialProvenance
-    readonly egressIp?: string | null
-  }
-}): { readonly recorded: RecordedRequestExchange; readonly meta: HostExchangeCustodyMeta } {
-  const { brokerResult: res, usePersona, principalId, principalTier } = input
-  // C1: Modern-SaaS custody keeps STRICTLY broker-observed res.reqHeaders (never overlays model req.headers).
-  const brokerReqHeaders = Object.fromEntries(Object.entries(res.reqHeaders).map(([k, v]) => [k.toLowerCase(), v]))
-  // For non-persona capability-token causal linking (`compileTraceToKovoVerifyScript`), preserve broker-sent non-persona headers;
-  // under a persona (`usePersona === true`), NEVER overlay model headers so stripped Authorization/Cookie cannot leak into trace.
-  const traceReqHeaders = !usePersona && input.sentRequestHeaders
-    ? Object.fromEntries([...Object.entries(res.reqHeaders), ...Object.entries(input.sentRequestHeaders)].map(([k, v]) => [k.toLowerCase(), v]))
-    : brokerReqHeaders
-  const actor = (res.personaHandle ?? (usePersona ? principalId : null) ?? 'anon').trim() || 'anon'
-  const personaPrivilege: SignedUrlPersonaPrivilege = !usePersona ? 'anon' : principalTier === 'high' ? 'privileged' : 'unprivileged'
-  const meta: HostExchangeCustodyMeta = {
-    bodySha256: res.bodySha256,
-    actor,
-    personaPrivilege,
-    credentialFingerprint: res.credentialFingerprint ?? null,
-    wireCredentialProvenance: res.wireCredentialProvenance ?? null,
-    egressIp: res.egressIp ?? null,
-    brokerReqHeaders,
-  }
-  const recorded: RecordedRequestExchange = {
-    exchangeId: input.exchangeId,
-    origin: res.origin,
-    method: res.method,
-    pathAndQuery: res.pathAndQuery,
-    ...(usePersona && actor !== 'anon' ? { persona: actor } : {}),
-    requestHeaders: traceReqHeaders,
-    ...(input.requestBody !== undefined ? { requestBody: input.requestBody } : {}),
-    ...(input.requestJson !== undefined ? { requestJson: input.requestJson } : {}),
-    status: res.status,
-    mediaType: res.mediaType,
-    responseHeaders: { ...input.responseHeaders },
-    responseBody: input.responseBody,
-    ...(input.responseJson !== undefined ? { responseJson: input.responseJson } : {}),
-    timestampMs: input.timestampMs,
-  }
-  return { recorded, meta }
-}
 
 const APP_MANIFEST_FILES: readonly string[] = ['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'requirements.txt', 'pyproject.toml', 'go.mod']
 const SKIP_SCAN_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'out', 'coverage', 'vendor', '.venv'])
@@ -643,8 +570,7 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
     const rec = opts.recordedExchanges.find(e => e.exchangeId === exchangeId)
     if (!rec) return null
     const meta = opts.exchangeMeta.get(exchangeId)
-    const lowerPersona = (rec.persona ?? '').trim().toLowerCase()
-    const inferredPriv: SignedUrlPersonaPrivilege = (!lowerPersona || lowerPersona === 'anon' || lowerPersona === 'anonymous') ? 'anon' : 'unprivileged'
+    const inferredPriv: SignedUrlPersonaPrivilege = isAnonReplayPersona(rec.persona) ? 'anon' : 'unprivileged'
     return {
       exchangeId: rec.exchangeId, origin: rec.origin, method: rec.method, pathAndQuery: rec.pathAndQuery,
       status: rec.status, mediaType: rec.mediaType ?? null, requestHeaders: meta?.brokerReqHeaders ?? rec.requestHeaders ?? null,
@@ -676,6 +602,7 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
     try {
       opts.storage.event(opts.run.id, 'v9.option7.corroborated_verify', `v9 verify_corroborated (${outcome.oracleId}) ${outcome.confirmed ? 'confirmed' : 'rejected'}: ${outcome.verdict.reason.slice(0, 200)}`, {
         oracleId: outcome.oracleId, confirmed: outcome.confirmed, rejectedBy: outcome.verdict.rejectedBy, exchangeIds: [...outcome.exchangeIds],
+        params: corroboratedVerifyEventParams(req, { method: outcome.method, path: outcome.path }),
       })
     } catch { /* ignore if storage closed */ }
 
@@ -689,17 +616,20 @@ export function createV9CorroboratedVerifier(opts: CreateV9CorroboratedVerifierI
       }
     }
 
-    const findingId = persistCorroboratedModernSaasFinding({ storage: opts.storage, run: opts.run, assignment: opts.assignment, outcome, secrets: opts.secrets })
+    const { findingId, created } = persistCorroboratedModernSaasFinding({ storage: opts.storage, run: opts.run, assignment: opts.assignment, outcome, secrets: opts.secrets })
+    const confirmedResult: Option7CorroboratedResult = {
+      verified: true, oracleId: outcome.oracleId, reason: outcome.verdict.reason,
+      rejectedBy: null, missingEvidence: [], findingId, origin: outcome.origin, method: outcome.method, path: outcome.path,
+    }
+    // D5: a repeat confirmed call for the same finding never re-reports coverage or re-counts `onConfirmed`.
+    if (!created) return { ...confirmedResult, duplicate: true }
     opts.coverage.report({
       origin: outcome.origin, category: outcome.category, status: 'reported',
       summary: outcome.title, linkedFindingId: findingId,
       route: `${outcome.method.toUpperCase()} ${outcome.path.split('?')[0]}`, exchangeIds: [...outcome.exchangeIds],
     })
     opts.onConfirmed?.(findingId)
-    return {
-      verified: true, oracleId: outcome.oracleId, reason: outcome.verdict.reason,
-      rejectedBy: null, missingEvidence: [], findingId, origin: outcome.origin, method: outcome.method, path: outcome.path,
-    }
+    return confirmedResult
   }
   return Object.assign(verify, { setPrecomputedScaResults })
 }
@@ -745,37 +675,9 @@ export async function executeVerifyCorroborated(
     return JSON.stringify({ ok: false, errorCode: 'CORROBORATED_VERIFIER_UNAVAILABLE', verified: false, reason: 'Corroborated modern-SaaS verifier is not configured for this run.' })
   }
   const resolveId = (raw: unknown): string => (typeof raw === 'string' && raw.trim() ? ctx.resolveHostExchangeId(raw.trim()) : '')
-  const kind = action.kind
-  let req: CorroboratedVerifyRequest
-  if (kind === 'sca_corroborated_cve') {
-    const advisoryId = typeof action.advisoryId === 'string' ? action.advisoryId.trim() : ''
-    const packageName = typeof action.packageName === 'string' ? action.packageName.trim() : ''
-    const liveExchangeId = resolveId(action.liveExchangeId)
-    const negativeControlExchangeId = resolveId(action.negativeControlExchangeId)
-    if (!advisoryId || !packageName || !liveExchangeId || !negativeControlExchangeId) {
-      return JSON.stringify({ ok: false, errorCode: 'INVALID_TOOL_ARGS', verified: false, reason: 'sca_corroborated_cve requires advisoryId, packageName, liveExchangeId, and negativeControlExchangeId.' })
-    }
-    req = { kind, advisoryId, packageName, liveExchangeId, negativeControlExchangeId, ...(typeof action.expectedRoutePattern === 'string' ? { expectedRoutePattern: action.expectedRoutePattern.trim() } : {}) }
-  } else if (kind === 'signed_url_upload_policy') {
-    const handlerFile = typeof action.handlerFile === 'string' ? action.handlerFile.trim() : ''
-    const handlerSymbol = typeof action.handlerSymbol === 'string' ? action.handlerSymbol.trim() : ''
-    const liveExchangeId = resolveId(action.liveExchangeId)
-    if (!handlerFile || !handlerSymbol || !liveExchangeId) {
-      return JSON.stringify({ ok: false, errorCode: 'INVALID_TOOL_ARGS', verified: false, reason: 'signed_url_upload_policy requires handlerFile, handlerSymbol, and liveExchangeId.' })
-    }
-    req = { kind, handlerFile, handlerSymbol, liveExchangeId }
-  } else if (kind === 'xff_ratelimit_bypass') {
-    const baselineExchangeIds = Array.isArray(action.baselineExchangeIds) ? action.baselineExchangeIds.map(resolveId).filter(Boolean) : []
-    const spoofedExchangeId = resolveId(action.spoofedExchangeId)
-    const spoofedFollowUpExchangeId = resolveId(action.spoofedFollowUpExchangeId)
-    const postSpoofControlExchangeId = resolveId(action.postSpoofControlExchangeId)
-    if (baselineExchangeIds.length < 3 || !spoofedExchangeId || !spoofedFollowUpExchangeId || !postSpoofControlExchangeId) {
-      return JSON.stringify({ ok: false, errorCode: 'INVALID_TOOL_ARGS', verified: false, reason: 'xff_ratelimit_bypass requires baselineExchangeIds (>=3), spoofedExchangeId, spoofedFollowUpExchangeId, and postSpoofControlExchangeId.' })
-    }
-    req = { kind, baselineExchangeIds, spoofedExchangeId, spoofedFollowUpExchangeId, postSpoofControlExchangeId }
-  } else {
-    return JSON.stringify({ ok: false, errorCode: 'INVALID_TOOL_ARGS', verified: false, reason: 'kind must be sca_corroborated_cve, signed_url_upload_policy, or xff_ratelimit_bypass.' })
-  }
+  const parsed = parseVerifyCorroboratedAction(action, resolveId)
+  if ('error' in parsed) return JSON.stringify({ ok: false, errorCode: 'INVALID_TOOL_ARGS', verified: false, reason: parsed.error })
+  const req = parsed.req
 
   const verdict = await ctx.deps.corroboratedVerifier(req)
   if (!verdict.verified) {
@@ -784,8 +686,13 @@ export async function executeVerifyCorroborated(
       ...(verdict.availableScaLeads ? { availableScaLeads: verdict.availableScaLeads } : {}),
     })
   }
+  const findingId = verdict.findingId ?? `v9_corr_${ctx.confirmed.length + 1}`
+  // D5: dedupe repeat confirmations of the same persisted finding (no duplicate confirmed entry / bus publish).
+  if (verdict.duplicate === true || ctx.confirmed.some(f => f.findingId === findingId)) {
+    return JSON.stringify({ verified: true, duplicate: true, oracleId: verdict.oracleId, findingId, reason: `Already confirmed as finding ${findingId}; not counted again.` })
+  }
   const finding: Option7ConfirmedFinding = {
-    findingId: verdict.findingId ?? `v9_corr_${ctx.confirmed.length + 1}`,
+    findingId,
     assetId: asset.assetId,
     invariantKind: asset.invariants[0]?.kind ?? 'privilege_boundary',
     principalId: 'host_verified',
