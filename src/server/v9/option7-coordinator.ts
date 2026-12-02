@@ -17,7 +17,7 @@ import { ContextForkManager, hashContextPrefix, type ContextMessage } from './co
 import { assistantOutputOf, createTurnEmitter, toTurnEntry, type Option7TurnEntry, type Option7TurnRecord } from './live-transcript-writer.ts'
 import { EvidenceBus, type EvidenceBusStats } from './evidence-bus.ts'
 import { NegativeKnowledgeCache, normalizePathTemplate } from './negative-knowledge.ts'
-import { createVerifyDedupLedger, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
+import { createVerifyDedupLedger, isAssetFullyConfirmedForWave2, renderVerifyCorroboratedReminder, type RuntimeServerAction } from './probing-helpers.ts'
 import { ProxyGrid, type GridPrincipal, type GridRoute, type PrincipalScopePolicy } from './proxy-grid.ts'
 import { createResponsesModelClient } from './option7-model-client.ts'
 import { correlateServiceOrigins, renderAssetOwnerSystemPrompt, renderEvidenceBusDigest } from './prompt-views.ts'
@@ -553,8 +553,7 @@ class Option7Engine implements Option7ToolContext {
       for (let round = 1; round <= WAVE2_MAX_ROUNDS; round += 1) {
         const gate = this.checkStopReason() ?? this.wave2Gate(cap)
         if (gate !== null) { if (round === 1) skip(gate); else this.notes.push(`wave-2 ended after ${round - 1} round(s): ${gate}`); return }
-        const confirmedAssets = new Set(this.confirmed.map(f => f.assetId))
-        const candidates = assets.map((asset, idx) => ({ asset, idx, act: this.assetActivity.get(asset.assetId) })).filter((c): c is { asset: CrownJewelAsset; idx: number; act: AssetActivity } => c.act !== undefined && this.assetPrefixes.has(c.asset.assetId) && !confirmedAssets.has(c.asset.assetId))
+        const candidates = assets.map((asset, idx) => ({ asset, idx, act: this.assetActivity.get(asset.assetId) })).filter((c): c is { asset: CrownJewelAsset; idx: number; act: AssetActivity } => c.act !== undefined && this.assetPrefixes.has(c.asset.assetId) && !isAssetFullyConfirmedForWave2(c.asset, this.confirmed))
           .map(c => ({ ...c, score: this.signalScore(c.act), wave2Slices: c.act.wave2Slices, scoreAtLastSlice: c.act.scoreAtLastSlice, touchedOrigins: c.act.origins, authBoundaryResponses: c.act.authBoundary.size }))
         const picks = rankWave2Candidates(candidates, { edgeProtected: normalizeEdgeProtectedOrigins(this.deps.edgeProtectedOrigins), nextActionsByOrigin: countNextActionsByOrigin(this.deps.runtimeServerActions), maxPicks: Math.min(WAVE2_MAX_BRANCHES, assets.length) })
         if (picks.length === 0) { if (round === 1) skip('no high-signal unconfirmed branches'); return }

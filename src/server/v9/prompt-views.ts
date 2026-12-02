@@ -10,10 +10,10 @@ import type { CodeAuditHypothesis, CrownJewelAsset, SecurityInvariant, SecurityI
 import type { AuthXRayReport } from './auth-xray.ts'
 import type { CompiledReplayDraft } from './causal-autocompiler.ts'
 import type { EvidenceBusEvent } from './evidence-bus.ts'
-import { SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
+import { personaAllowsOrigin, SYNTHETIC_INVALID_BEARER_SENTINEL } from './broker-policy.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import {
-  applyBasePath, enrichHypothesesWithServerActions, hasCorroboratedModernSaasLead, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
+  applyBasePath, enrichHypothesesWithServerActions, hasCorroboratedModernSaasLead, isHeaderPresenceOrGatewayHypothesis, isHexActionId, normalizeBasePath, resolveServerActionPagePath,
   type RuntimeServerAction,
 } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -43,6 +43,7 @@ export interface WritePersonaRetryHintInput {
   readonly principalId: string
   readonly principals: readonly GridPrincipal[]
   readonly allowedPrincipalIds: readonly string[]
+  readonly origin?: string
 }
 
 export interface ServiceOriginCorrelationInput {
@@ -104,7 +105,7 @@ export function renderWritePersonaRetryHint(input: WritePersonaRetryHintInput): 
   if (!anonDenied && !viewerDenied) return undefined
   const allowSet = input.allowedPrincipalIds.length > 0 ? new Set(input.allowedPrincipalIds) : null
   const writeCandidates = input.principals
-    .filter(p => p.id !== input.principalId && (!allowSet || allowSet.has(p.id)) && isWriteCapablePrincipal(p))
+    .filter(p => p.id !== input.principalId && (!allowSet || allowSet.has(p.id)) && isWriteCapablePrincipal(p) && (!input.origin || personaAllowsOrigin(p.originAllowlist, input.origin)))
     .map(p => p.id)
   if (writeCandidates.length === 0) return undefined
   return `HTTP ${input.status} on ${method} ${input.pathTemplate} as '${input.principalId}'. Retry this mutation with a write-capable allowed persona: ${writeCandidates.join(', ')}.`
@@ -159,14 +160,6 @@ const NEXT_ACTION_USAGE_RULE = [
   'NEVER send a bare JSON object body {} with Content-Type: application/json to a Next-Action — the Flight deserializer rejects it with HTTP 500 before the action runs (a 500 there is a malformed-request artifact, not a finding or a denial).',
 ].join('\n')
 
-function isHeaderPresenceOrGatewayHypothesis(h: DossierHypothesis): boolean {
-  if (h.anomalyKind === 'missing_gateway_vs_siblings' || h.authStrength === 'header_presence_only') return true
-  const auth = typeof h.authCheck === 'string' ? h.authCheck.toLowerCase() : ''
-  if (auth.includes('header_presence_only') || auth.includes('missing_gateway_vs_siblings')) return true
-  const detail = typeof h.detail === 'string' ? h.detail.toLowerCase() : ''
-  return detail.includes('header_presence_only') || detail.includes('missing_gateway_vs_siblings')
-}
-
 function hasServerActionHint(h: DossierHypothesis): boolean {
   if (h.verificationHint?.actionId) return true
   if (h.verificationHint?.requiredHeaders?.some(hdr => hdr.toLowerCase().startsWith('next-action'))) return true
@@ -200,15 +193,8 @@ function renderCorroborateLine(h: DossierHypothesis, renderedPath: string | unde
   return undefined
 }
 
-function renderCodeAuditHypothesisLines(
-  hypotheses: readonly CodeAuditHypothesis[],
-  liveOrigins: readonly string[] = [],
-  runtimeServerActions?: readonly RuntimeServerAction[],
-): string[] {
-  const enriched = enrichHypothesesWithServerActions(hypotheses, runtimeServerActions)
-  const ordered = selectOriginMatchedHypotheses(enriched, liveOrigins)
-  if (ordered.length === 0) return []
-  const shown = ordered.slice(0, MAX_HYPOTHESES_RENDERED)
+function renderCodeAuditHypothesisLines(shown: readonly DossierHypothesis[]): string[] {
+  if (shown.length === 0) return []
   const basePaths = [...new Set(shown.map(h => normalizeBasePath(h.basePath)).filter(Boolean))]
   const lines: string[] = [
     '## White-Box Code-Audit Hypotheses (Verify Live & Call verify_chain!)',
@@ -403,7 +389,7 @@ function renderOriginScope(p: GridPrincipal): string {
   return `; valid ONLY on: ${shown}${more}; use principalId="anon" for all other origins`
 }
 
-function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincipalIds?: readonly string[]): string[] {
+function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincipalIds?: readonly string[], allowAnonSentinelException = false): string[] {
   const allowSet = allowedPrincipalIds && allowedPrincipalIds.length > 0 ? new Set(allowedPrincipalIds) : null
   const selectable: GridPrincipal[] = []
   const seen = new Set<string>()
@@ -424,10 +410,13 @@ function renderPersonaLines(principals: readonly GridPrincipal[], allowedPrincip
     }
   }
   const chosen = (selectable.length > 0 ? selectable : [...principals]).slice(0, 10)
+  const authRule = allowAnonSentinelException
+    ? `Authenticate ONLY via principalId: NEVER pass Cookie or Authorization in headers (the broker owns persona credentials and denies caller-set ones) — EXCEPTION (principalId="anon" only): Authorization: Bearer ${SYNTHETIC_INVALID_BEARER_SENTINEL} IS allowed on anon hops to test header-presence-only auth checks. A persona is valid ONLY on its listed origins; use principalId="anon" everywhere else.`
+    : 'Authenticate ONLY via principalId: NEVER pass Cookie or Authorization in headers (the broker owns persona credentials and denies caller-set ones). A persona is valid ONLY on its listed origins; use principalId="anon" everywhere else.'
   const lines: string[] = [
     '## Available personas (pass exact principalId to http_send / race_burst / verify_chain; never invent secrets)',
     `Available principalIds: ${chosen.map(p => p.id).join(', ')}`,
-    'Authenticate ONLY via principalId: NEVER pass Cookie or Authorization in headers (the broker owns persona credentials and denies caller-set ones). A persona is valid ONLY on its listed origins; use principalId="anon" everywhere else.',
+    authRule,
   ]
   for (const p of chosen) {
     const tag = p.authState === 'revoked'
@@ -485,14 +474,17 @@ export function renderAssetOwnerSystemPrompt(input: AssetOwnerSystemPromptInput)
       lines.push(`- ${svc} -> ${origins.length === 1 ? origins[0] : `probe across [${origins.join(', ')}]`}`)
     }
   }
-  if (hypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(hypotheses, liveOrigins, input.runtimeServerActions))
+  const shownHypotheses = hypotheses.length > 0
+    ? selectOriginMatchedHypotheses(enrichHypothesesWithServerActions(hypotheses, input.runtimeServerActions), liveOrigins).slice(0, MAX_HYPOTHESES_RENDERED)
+    : []
+  if (shownHypotheses.length > 0) lines.push(...renderCodeAuditHypothesisLines(shownHypotheses))
   lines.push(...renderRuntimeServerActionLines(input.runtimeServerActions, liveOrigins))
   lines.push(`## Asset scope (${liveOrigins.length} live origin(s))`)
   for (const origin of liveOrigins.slice(0, 8)) lines.push(`- origin ${origin}`)
   lines.push('## Route surface (discovered)')
   for (const route of asset.routes.slice(0, MAX_ROUTES_RENDERED)) lines.push(renderRouteLine(route, input.serviceOriginMap, liveOrigins))
   if (asset.routes.length > MAX_ROUTES_RENDERED) lines.push(`- ... ${asset.routes.length - MAX_ROUTES_RENDERED} more route(s) omitted for budget`)
-  lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds))
+  lines.push(...renderPersonaLines(input.principals, input.allowedPrincipalIds, shownHypotheses.some(isHeaderPresenceOrGatewayHypothesis)))
   lines.push('## Falsifiable security invariants (confirm or refute each)')
   const invariantLines = renderInvariantLines(asset.invariants)
   if (invariantLines.length > 0) lines.push(...invariantLines)
