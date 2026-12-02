@@ -1,0 +1,93 @@
+/**
+ * V9 live-seam helpers (split out of `live-adapters.ts` to keep it under the layer file cap):
+ * the broker `Grant` for a v9 run (scope/tier/approval callbacks + lossless denial audit meta),
+ * the public Tier-3 state-change policy, and finalize-time per-origin coverage facts.
+ */
+import type { ResolvedPersona } from '../boundary/custody/vault.ts'
+import { authorizeStateChange, type StateChangeApprovalContext } from '../boundary/transport/approval-judge.ts'
+import type { BrokerAuditMeta, Grant } from '../boundary/transport/broker.ts'
+import { redact, type NamedSecret } from '../redact.ts'
+import type { Assignment, Run } from '../store.ts'
+import { hostCoverageOutcome, normalizeBreakerOrigin, type HostTimeoutBreaker } from './host-timeout-breaker.ts'
+import type { V9LiveSeamHost } from './live-adapters.ts'
+
+/** Stable, actionable denial code for an unapproved public-target state change (kept in audit meta + events). */
+export const V9_STATE_CHANGE_DENIAL_CODE = 'state_change_requires_approval'
+
+/** Preserve EVERY string field of broker audit meta (re-redacted, bounded) so denial context is never dropped. */
+function auditMetaDetail(meta: BrokerAuditMeta | undefined, secrets: readonly NamedSecret[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(meta ?? {})) {
+    const c = typeof v === 'string' ? redact(v, secrets).replace(/[\r\n\0]+/g, ' ').trim() : ''; if (c) out[k] = c.length > 512 ? `${c.slice(0, 512)}…` : c }
+  if (out.reason && !out.code && /approval required/i.test(out.reason)) out.code = V9_STATE_CHANGE_DENIAL_CODE
+  return out
+}
+
+/** Public Tier-3 state change: active operator lease (shared `authorizeStateChange`, as v8), else Tier-3 `yolo` (never `prod_readonly`
+ * or race/RCE/compressed/method-override shapes). Denials emit an explicit `state_change_requires_approval` event; never silent. */
+function authorizePublicStateChange(host: V9LiveSeamHost, f: Run, assignmentId: string, secrets: readonly NamedSecret[], denied: Set<string>,
+  origin: string, method: string, pathAndQuery: string, c?: StateChangeApprovalContext): boolean {
+  if (authorizeStateChange({ runId: f.id, origin, method, pathAndQuery, scopeRevision: f.scopeRevision, context: c ?? null, leaseAuthorizes: host.storage.approvalLeaseAuthorizer(f.id) }).approved) return true
+  const preview = redact(`${method.toUpperCase()} ${origin}${pathAndQuery}`, secrets).slice(0, 400), readOnlyEnv = f.environmentMode === 'prod_readonly'
+  const hardEscalation = !c || Boolean(c.isRaceBurst || c.isRceProof || c.hasCompressedBody || c.hasMethodOverride), worker = host.storage.worker(assignmentId)
+  if (f.capabilityTier >= 3 && f.approvalPolicy === 'yolo' && !readOnlyEnv && !hardEscalation && worker) {
+    host.storage.recordAutoApprovalDecision(f, worker, { origin, method, pathAndQuery, personaHandle: c?.personaHandle ?? null, rationale: 'v9 Option 7 autonomous Tier-3 state change',
+      requestPreview: preview, decision: 'approved', decidedBy: 'auto-yolo', riskLevel: 'medium', policyNote: 'Autonomous (yolo) policy on an approved in-scope origin; broker hard invariants enforced.', secrets })
+    return true
+  }
+  const detail = readOnlyEnv ? 'prod_readonly environment never permits state changes' : f.capabilityTier < 3 ? 'run capability tier is below 3' : f.approvalPolicy === 'strict' ? 'strict approval policy'
+    : f.approvalPolicy === 'yolo' ? 'request shape always requires explicit human approval' : 'no active approval lease for this route'
+  const key = `${origin} ${method.toUpperCase()} ${pathAndQuery} ${detail}`
+  if (!denied.has(key) && denied.size < 200 && denied.add(key)) host.storage.event(f.id, 'v9.state_change_denied', `v9 state change denied (${V9_STATE_CHANGE_DENIAL_CODE}): ${preview}`, { assignmentId, origin, method: method.toUpperCase(),
+    path: redact(pathAndQuery, secrets).slice(0, 512), reason: V9_STATE_CHANGE_DENIAL_CODE, code: V9_STATE_CHANGE_DENIAL_CODE, detail })
+  return false
+}
+
+export function buildV9Grant(host: V9LiveSeamHost, run: Run, assignmentId: string, personas: Map<string, ResolvedPersona>, secrets: NamedSecret[]): Grant {
+  const project = host.storage.project(run.projectId)
+  const allowLocalLab = project.environment === 'local-lab'
+  const permittedAtAdmission = new Set(run.candidates.filter(c => run.approved.includes(c.id)).map(c => c.origin))
+  const readMaxRps = (): number => { try { return host.storage.run(run.id)?.maxRpsPerOrigin ?? run.maxRpsPerOrigin } catch { return run.maxRpsPerOrigin } }
+  const deniedStateChanges = new Set<string>()
+  return {
+    tier: run.capabilityTier, tenantId: project.tenantId,
+    get maxRpsPerOrigin() { return readMaxRps() }, getMaxRpsPerOrigin: readMaxRps,
+    allowLocalLab, personas, secrets,
+    ...(project.sandboxWriteAllowlist?.length ? { sandboxWriteAllowlist: project.sandboxWriteAllowlist } : {}),
+    storage: host.storage, canaryBroker: host.canaryBroker, scopeRevision: run.scopeRevision,
+    scopePolicy: host.storage.scopePolicy(run), approvalPolicy: run.approvalPolicy,
+    approvalLeases: (o, m, p, ph) => allowLocalLab ? false : host.storage.approvalLeaseAuthorizer(run.id)(o, m, p, ph),
+    mintCanary: (purpose, origin) => { const m = host.canaryBroker.mintCanary(run.id, purpose, origin, { storage: host.storage, assignmentId }); return { httpUrl: m.httpUrl, url: m.url } },
+    canRead: origin => {
+      if (host.signal.aborted) return false
+      try { const f = host.storage.run(run.id); return f.status === 'running' && permittedAtAdmission.has(origin) && host.permitted(f, origin) } catch { return false }
+    },
+    isStateChangeApproved: (origin, method, pathAndQuery, context) => {
+      if (host.signal.aborted) return false
+      try {
+        const f = host.storage.run(run.id)
+        if (f.status !== 'running' || !permittedAtAdmission.has(origin) || !host.permitted(f, origin)) return false
+        if (allowLocalLab) return process.env.KOVO_ALLOW_LOCAL_LAB === '1' && f.capabilityTier >= 3 && (f.approvalPolicy ?? 'auto_review') !== 'strict'
+        return authorizePublicStateChange(host, f, assignmentId, secrets, deniedStateChanges, origin, method, pathAndQuery, context)
+      } catch { return false }
+    },
+    audit: (action, target, status, meta) => {
+      const d = auditMetaDetail(meta, secrets), what = [d.method, d.path, 'on'].filter(Boolean).join(' ')
+      const message = `v9 broker ${action}: ${what === 'on' ? '' : `${what} `}${target.slice(0, 180)}${d.reason ? ` (${d.reason.slice(0, 180)})` : ''}`
+      try { host.storage.event(run.id, `broker.${action}`, message, { assignmentId, origin: target, ...(status !== undefined ? { status } : {}), ...d }) } catch { /* ignore if closed */ }
+    },
+  }
+}
+
+/** Per-origin coverage at finalize: fact per probed/quarantined approved origin + closed per-asset investigation (`failed` if quarantined). */
+export function recordV9OriginCoverage(host: V9LiveSeamHost, run: Run, primary: Assignment, breaker: HostTimeoutBreaker, secrets: readonly NamedSecret[]): void {
+  const stats = new Map(breaker.originStats().map(st => [st.origin, st]))
+  for (const asset of run.candidates.filter(c => run.approved.includes(c.id))) {
+    const st = stats.get(normalizeBreakerOrigin(asset.origin)), outcome = st ? hostCoverageOutcome(st) : ''
+    if (!st || (st.responses === 0 && !st.quarantined)) continue
+    const worker = asset.id === primary.assetId ? primary : host.storage.makeWorker(run, 'investigation', asset, 'Option 7 v9 Origin Sweep', `v9 Option 7 sweep coverage for ${asset.origin}.`)
+    if (worker !== primary) host.storage.updateWorker(worker.id, { status: st.quarantined ? 'failed' : 'complete', lease: null, leaseExpiresAt: null, outcome })
+    host.storage.addFact(run, worker, { kind: 'note', origin: asset.origin, summary: `v9 origin coverage: ${outcome}`,
+      data: { v9OriginStatus: st.quarantined ? 'quarantined' : 'probed', responses: st.responses, timeouts: st.timeouts }, secrets })
+  }
+}
