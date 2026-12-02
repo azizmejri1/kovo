@@ -1,17 +1,28 @@
 /**
  * `realpathSync(repoDir)`-jailed source collection for the V9-C1 white-box planner. Single-repo roots keep
  * the original bounded BFS (`MAX_WALK_FILES`); multi-repo `<owner>/<repo>` parents (`multirepo-layout.ts`)
- * are walked per repo under a fair-share cap (low-signal asset/docs/template dirs deferred, best-scoring
- * files kept) so no alphabetically-early repo can starve the rest, plus a bounded residual walk for loose
- * directories outside any repo root.
+ * and multi-app workspaces (`SourceWalkHints.appRoots`, e.g. Turborepo `apps/*` units) are walked per root
+ * under a fair-share cap (low-signal asset/docs/template dirs deferred, best-scoring files kept) so no
+ * alphabetically-early repo/app can starve the rest, plus a bounded residual walk for loose directories.
+ * Smart priority: static-matrix / sibling-guard / SCA lead files (`SourceWalkHints.priority`), Next.js
+ * `"use server"` actions, upload/webhook/billing/OAuth/CMS-collection/migration paths, agent skill `.md`
+ * files and security-rule configs rank above boilerplate.
  */
-import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { closeSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname, join, relative, sep } from 'node:path'
 import type { AuthXRayReport } from './auth-xray.ts'
 import { hasLowSignalPathToken, isLowSignalDirName, multiRepoWalkBudget, pathSignalBonus, type RepoLayout } from './multirepo-layout.ts'
 
 export interface CandidateFile { readonly relPath: string; readonly fullPath: string; readonly score: number; readonly focusLines: readonly number[] }
 export interface SourceWalkResult { readonly files: CandidateFile[]; readonly truncated: boolean; readonly reposWalked: number }
+/** Extra priority for one workspace-relative file (static route matrix, sibling-guard anomaly, SCA x config lead). */
+export interface LeadFilePriority { readonly score: number; readonly lines: readonly number[] }
+export interface SourceWalkHints {
+  /** Workspace-relative App Unit roots; >= 2 roots switch to per-app fair-share walking. */
+  readonly appRoots?: readonly string[]
+  /** Workspace-relative file -> lead priority (merged with the auth X-ray priority index). */
+  readonly priority?: ReadonlyMap<string, LeadFilePriority>
+}
 
 const MAX_FILE_BYTES = 160 * 1024, MAX_WALK_FILES = 400
 const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
@@ -29,18 +40,68 @@ const SKIP_SUFFIXES: readonly string[] = [
   '.d.ts', '.min.js', '.map', '.styles.ts', '.styles.tsx', '.css.ts', '.types.ts',
 ]
 
+/** High-signal white-box path tokens beyond `pathSignalBonus` (scored on the path relative to the walk root, never the repo name). */
+const WB_PATH_TOKENS: Readonly<Record<string, number>> = {
+  upload: 12, oauth: 14, callback: 10, payment: 10, checkout: 10, stripe: 10, invite: 10, tenant: 8, session: 8, token: 8,
+  admin: 10, actions: 12, collections: 12, migrations: 16, trpc: 10, graphql: 10, resolver: 10, signed: 8, storage: 6, rules: 6,
+}
+const SKILL_DIR_SEGMENTS: ReadonlySet<string> = new Set(['skills', 'prompts', 'agents', '.claude', '.cursor', 'tools'])
+const SKILL_BASENAMES: ReadonlySet<string> = new Set(['skill.md', 'agents.md', 'claude.md'])
+const SECURITY_CONFIG_BASENAMES: ReadonlySet<string> = new Set([
+  'firestore.rules', 'storage.rules', 'database.rules.json', 'vercel.json', 'netlify.toml', 'wrangler.toml', 'serverless.yml', 'serverless.yaml',
+])
+const SERVER_ACTION_SNIFF_EXT: ReadonlySet<string> = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs'])
+const SERVER_ACTION_SNIFF_BYTES = 512
+
 const isInsideRoot = (root: string, candidate: string): boolean => candidate === root || candidate.startsWith(`${root}${sep}`)
 const toPosixRel = (root: string, full: string): string => { const r = relative(root, full); return sep === '/' ? r : r.split(sep).join('/') }
 const normRel = (raw: string): string => { let s = raw.trim().split('\\').join('/'); while (s.startsWith('./')) s = s.slice(2); return s }
 const byScore = (a: CandidateFile, b: CandidateFile): number =>
   b.score - a.score || a.relPath.length - b.relPath.length || (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0)
 
+/** Agent skill / prompt markdown (tool-using agents): `skills/*.md`, `.claude/**.md`, `SKILL.md`, `AGENTS.md`, ... */
+function isAgentSkillFile(lower: string): boolean {
+  if (extname(lower) !== '.md') return false
+  return SKILL_BASENAMES.has(basename(lower)) || lower.split('/').slice(0, -1).some(seg => SKILL_DIR_SEGMENTS.has(seg))
+}
+
+function isSecurityConfigFile(lower: string): boolean {
+  return SECURITY_CONFIG_BASENAMES.has(basename(lower)) || extname(lower) === '.rules'
+}
+
 function isApplicationSourceFile(relPath: string): boolean {
   const lower = relPath.toLowerCase()
+  if (isAgentSkillFile(lower) || isSecurityConfigFile(lower)) return true
   return !SKIP_BASENAMES.has(basename(lower)) && !SKIP_SUFFIXES.some(sfx => lower.endsWith(sfx)) && SOURCE_EXTENSIONS.has(extname(lower))
 }
 
-function buildXRayPriorityIndex(authXRay?: AuthXRayReport | null): { scores: Map<string, number>; lines: Map<string, Set<number>> } {
+/** True when a JS/TS module opens with a Next.js / React `"use server"` directive (bounded 512-byte head read). */
+export function hasServerActionDirective(fullPath: string): boolean {
+  if (!SERVER_ACTION_SNIFF_EXT.has(extname(fullPath).toLowerCase())) return false
+  let fd: number | undefined
+  try {
+    fd = openSync(fullPath, 'r')
+    const buf = Buffer.alloc(SERVER_ACTION_SNIFF_BYTES)
+    const head = buf.subarray(0, readSync(fd, buf, 0, SERVER_ACTION_SNIFF_BYTES, 0)).toString('utf8')
+    for (const raw of head.split('\n')) {
+      const line = raw.trim()
+      if (line.length === 0 || line.startsWith('//')) continue
+      return line.startsWith("'use server'") || line.startsWith('"use server"')
+    }
+    return false
+  } catch { return false } finally { if (fd !== undefined) try { closeSync(fd) } catch { /* ignore */ } }
+}
+
+/** White-box priority bonus on the path relative to the walk root (agent skills, security configs, high-signal tokens). */
+function whiteBoxPathBonus(lowerRelToWalkRoot: string): number {
+  if (isAgentSkillFile(lowerRelToWalkRoot)) return 18
+  if (isSecurityConfigFile(lowerRelToWalkRoot)) return 14
+  let bonus = 0
+  for (const [tok, w] of Object.entries(WB_PATH_TOKENS)) if (lowerRelToWalkRoot.includes(tok)) bonus += w
+  return Math.min(40, bonus)
+}
+
+function buildXRayPriorityIndex(authXRay?: AuthXRayReport | null, leads?: ReadonlyMap<string, LeadFilePriority>): { scores: Map<string, number>; lines: Map<string, Set<number>> } {
   const scores = new Map<string, number>(), lines = new Map<string, Set<number>>()
   const bump = (rawFile: string, weight: number, line?: number): void => {
     const file = normRel(rawFile)
@@ -50,6 +111,10 @@ function buildXRayPriorityIndex(authXRay?: AuthXRayReport | null): { scores: Map
       let set = lines.get(file); if (!set) { set = new Set(); lines.set(file, set) }
       set.add(Math.floor(line))
     }
+  }
+  for (const [file, lead] of leads ?? []) {
+    bump(file, Math.max(0, Math.min(400, lead.score)))
+    for (const ln of lead.lines.slice(0, 12)) bump(file, 0, ln)
   }
   if (!authXRay) return { scores, lines }
   for (const a of authXRay.asymmetries) bump(a.file, a.severity === 'high' ? 140 : 100, a.line)
@@ -96,8 +161,9 @@ function walkJailed(ctx: WalkCtx, start: string, cap: number, scanCap: number, d
       const lower = relPath.toLowerCase(), xrayScore = ctx.scores.get(relPath) ?? 0
       const boilerplatePenalty = xrayScore === 0 && hasLowSignalPathToken(lower) ? -20 : 0
       const lowDirPenalty = deferLowSignal && xrayScore === 0 && lower.split('/').slice(0, -1).some(isLowSignalDirName) ? -15 : 0
+      const wbBonus = whiteBoxPathBonus(toPosixRel(start, real).toLowerCase()) + (hasServerActionDirective(real) ? 30 : 0)
       found.push({
-        relPath, fullPath: real, score: xrayScore + pathSignalBonus(lower) + boilerplatePenalty + lowDirPenalty,
+        relPath, fullPath: real, score: xrayScore + pathSignalBonus(lower) + wbBonus + boilerplatePenalty + lowDirPenalty,
         focusLines: [...(ctx.lines.get(relPath) ?? [])].sort((a, b) => a - b),
       })
     }
@@ -108,26 +174,31 @@ function walkJailed(ctx: WalkCtx, start: string, cap: number, scanCap: number, d
 
 /**
  * Collect candidate source files from a jailed workspace. `layout` (from `detectRepoLayout`) switches
- * multi-repo parents to per-repo fair-share walking with a workspace-scaled, bounded total budget.
+ * multi-repo parents to per-repo fair-share walking with a workspace-scaled, bounded total budget;
+ * `hints.appRoots` (>= 2 App Unit roots) walks each app root under the same fair share (nested app roots are
+ * skipped by their parent's walk), and `hints.priority` merges lead-file priority into the score index.
  */
-export function collectJailedSourceFiles(repoDir: string, authXRay?: AuthXRayReport | null, layout?: RepoLayout): SourceWalkResult {
+export function collectJailedSourceFiles(repoDir: string, authXRay?: AuthXRayReport | null, layout?: RepoLayout, hints?: SourceWalkHints): SourceWalkResult {
   let root: string
   try { root = realpathSync(repoDir); if (!statSync(root).isDirectory()) return { files: [], truncated: false, reposWalked: 0 } } catch { return { files: [], truncated: false, reposWalked: 0 } }
-  const { scores, lines } = buildXRayPriorityIndex(authXRay)
+  const { scores, lines } = buildXRayPriorityIndex(authXRay, hints?.priority)
   const visitedDirs = new Set<string>()
-  if (!layout || layout.kind !== 'repo_parent' || layout.repos.length === 0) {
+  const relRoots = hints?.appRoots && hints.appRoots.filter(r => normRel(r).length > 0).length >= 2
+    ? hints.appRoots.map(normRel).filter(r => r.length > 0)
+    : layout?.kind === 'repo_parent' ? layout.repos.map(r => r.relRoot) : []
+  if (relRoots.length === 0) {
     const walk = walkJailed({ root, scores, lines, visitedDirs, skipDirs: new Set() }, root, MAX_WALK_FILES, MAX_WALK_FILES, false)
     return { files: walk.files.sort(byScore), truncated: walk.truncated, reposWalked: 0 }
   }
-  const budget = multiRepoWalkBudget(layout.repos.length)
-  const repoReals: string[] = []
-  for (const repo of layout.repos) {
-    try { const real = realpathSync(join(root, repo.relRoot)); if (isInsideRoot(root, real) && real !== root) repoReals.push(real) } catch { /* unreadable repo root: skipped */ }
+  const budget = multiRepoWalkBudget(relRoots.length)
+  const rootReals: string[] = []
+  for (const rel of relRoots) {
+    try { const real = realpathSync(join(root, rel)); if (isInsideRoot(root, real) && real !== root && !rootReals.includes(real)) rootReals.push(real) } catch { /* unreadable root: skipped */ }
   }
-  const ctx: WalkCtx = { root, scores, lines, visitedDirs, skipDirs: new Set(repoReals) }
+  const ctx: WalkCtx = { root, scores, lines, visitedDirs, skipDirs: new Set(rootReals) }
   const all: CandidateFile[] = []
   let truncated = false, reposWalked = 0
-  for (const real of repoReals) {
+  for (const real of rootReals) {
     const remaining = budget.total - all.length
     if (remaining <= 0) { truncated = true; break }
     const cap = Math.min(budget.perRepo, remaining)
