@@ -148,6 +148,10 @@ function isParentCollectionRead(prior: BrokerExchangeRecord, target: BrokerExcha
   return extractEntityCollectionTargets(target.path).some(t => t.collectionPath.replace(/\/+$/, '').toLowerCase() === priorClean)
 }
 
+/** Audit #8 D1 owner-provenance prior (2-persona IDOR; the caller also requires a 2xx mutation of the very object the target touches): distinct named accounts, a non-elevated non-multi-tenant owner, and an attacker-arm target (same account as the terminal persona when known). */
+const isOwnerProvenancePrior = (owner?: string, attacker?: string, terminal?: string): boolean => !isAnonPersona(owner) && !isAnonPersona(attacker) && !sameActorOrAccount(owner, attacker)
+  && (isAnonPersona(terminal) || sameActorOrAccount(attacker, terminal)) && !MULTI_TENANT_HANDLE_RE.test(owner!) && !isElevatedOrMultiTenantHandle(owner!)
+const isElevatedOrMultiTenantHandle = (handle: string): boolean => { const c = classifyPersonaMetadata({ handle }); return c.elevated || c.multiTenant }
 /** Select up to `maxCount` bounded prior stateful prerequisite exchanges (2xx writes, 202 async triggers, cross-origin value-linked reads, or dual-account primes). */
 export function selectStatefulPrerequisites(params: {
   exchanges: readonly BrokerExchangeRecord[]
@@ -183,12 +187,12 @@ export function selectStatefulPrerequisites(params: {
     if (isForbiddenPrereqPersona(prior.personaId, target.personaId, terminalPersonaId, basePersonaId)) return false
     const sameOrig = prior.origin === target.origin, sameAcc = sameActorOrAccount(prior.personaId, target.personaId)
     const isMut = PREREQ_MUTATING.has(prior.method), isRead = PREREQ_READ.has(prior.method)
-    const actorCompat = sameAcc || isAnonPersona(prior.personaId) || isAnonPersona(target.personaId)
-    if (targetIs4xx5xx) return sameOrig && isMut && actorCompat
-    if (!actorCompat) return false
+    const baseActorCompat = sameAcc || isAnonPersona(prior.personaId) || isAnonPersona(target.personaId)
+    if (targetIs4xx5xx) return sameOrig && isMut && baseActorCompat
     const entMatch = sharesEntity(prior), collMatch = targetColl.length > 0 && collectionPrefixOf(prior.path) === targetColl
     const sameFam = resourceFamilyOf(prior.path) === targetFam
     const valueLinked = responseFeedsTarget(prior, target)
+    if (!baseActorCompat && !(isMut && (entMatch || valueLinked) && isOwnerProvenancePrior(prior.personaId, target.personaId, terminalPersonaId))) return false
     if (valueLinked) valueLinkedIds.add(prior.exchangeId)
     if (!sameOrig && !(isMut && (entMatch || collMatch || valueLinked)) && !(isRead && valueLinked)) return false
     if (walkedParent) {
