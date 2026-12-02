@@ -2430,6 +2430,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   // --- Feature 22: Budget- & Coverage-Driven Dynamic Queueing ---
 
   test('T1-22a: dynamicStepBudget clamp(24, crownJewels*2 + suspects, 200) BVA', async (t) => {
+    pinLegacyV8Planner(t)
     const cases = [
       { crownJewels: 0, suspects: 0, expected: 24 },
       { crownJewels: 30, suspects: 15, expected: 75 },
@@ -2495,6 +2496,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-22c: a dry streak never fires the retired K=6 halt', async (t) => {
+    pinLegacyV8Planner(t)
     const { storage } = makeStore(t)
     const llm = await startMockLlmServer(t, () => ({
       type: 'text',
@@ -2601,6 +2603,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-23b: specialist profiles enforce the agentic turn budget floor and <= 60 ceiling', async (t) => {
+    pinLegacyV8Planner(t)
     const { storage } = makeStore(t)
     const llm = await startMockLlmServer(t, () => ({
       type: 'tool_call', callId: 'c_sp', name: 'complete_intent',
@@ -2697,6 +2700,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   // --- Feature 24: Multi-Trial Parallel Branching + Early Stopping ---
 
   test('T1-24a: multi-trial fanout triggers on priority >= 88 / code_audit_suspect / cve_hypothesis and skips routine priority 40', async (t) => {
+    pinLegacyV8Planner(t)
     const { storage } = makeStore(t)
     const llm = await startMockLlmServer(t, () => ({
       type: 'tool_call', callId: 'c_mt', name: 'complete_intent',
@@ -2730,6 +2734,7 @@ describe('Tier 1 — Category-Partition & BVA (140 cases)', () => {
   })
 
   test('T1-24b: multi-trial fanout BVA (2 default for high, 3 for critical, max 3 ceiling)', async (t) => {
+    pinLegacyV8Planner(t)
     const { storage } = makeStore(t)
     const llm = await startMockLlmServer(t, () => ({
       type: 'tool_call', callId: 'c_mt2', name: 'complete_intent',
@@ -5787,6 +5792,7 @@ describe('Tier 2 — Pairwise Component Integration (140 cases)', () => {
   })
 
   test('T2-22c: consecutive dry steps no longer halt dynamic planning in v6', async (t) => {
+    pinLegacyV8Planner(t)
     const llm = await startMockLlmServer(t, () => ({
       type: 'tool_call',
       callId: 'c_dry',

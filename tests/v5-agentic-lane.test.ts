@@ -11,6 +11,7 @@
  *  - typed proof handlers compile + verify through the inline verifier and return repair blocks;
  *  - tracing is off by default and emits checkpoint/planner/lifecycle records when enabled.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'

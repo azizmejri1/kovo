@@ -17,6 +17,7 @@ process.env.KOVO_ALLOW_LOCAL_LAB ??= '1'
  *        and (mtimeMs, ctimeMs, size, ino) change detection.
  *  - M3: OobRelay post-unsubscribe callback rejection & atomic claim() transaction.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'

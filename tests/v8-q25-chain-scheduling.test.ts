@@ -26,6 +26,7 @@
  *       immediately into Wave 1 with `dependsOnFactIds` pointing to those facts so they receive
  *       Rank 0 priority ahead of generic Wave-1 boundary stubs.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'

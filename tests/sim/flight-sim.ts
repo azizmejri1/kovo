@@ -477,6 +477,10 @@ const BASE_ENV: Readonly<Record<string, string | undefined>> = {
   // model profile points at the loopback mock and every approved seed is a 127.0.0.1 origin.
   KOVO_OFFLINE: undefined,
   KOVO_NETWORK_FIXTURE: undefined,
+  // Kill-v8 Stage 1: a flight seeds chain steps straight into `investigation` to drive v8 specialist workers, but pure
+  // Option 7 v9 owns live runs by default (it never enters v8 `driveInvestigation`). Pin the legacy rollback for the
+  // flight (restored on close); Kill-v8 Stage 2 deletes this v8 harness path.
+  KOVO_V9_ENGINE: '0',
 }
 
 function applyEnv(vars: Readonly<Record<string, string | undefined>>): () => void {

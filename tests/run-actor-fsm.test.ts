@@ -4,6 +4,7 @@ process.env.KOVO_ALLOW_LOCAL_LAB ??= '1'
  * `RunContext`/`ContainerSupervisor` Wiring, `M-12` Circuit-Open Propagation, `M-47`/`M-48`
  * Host-Only Control Signal Trust & Pagination, and `M-7` Patch Gate 6 Rollback Isolation.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'

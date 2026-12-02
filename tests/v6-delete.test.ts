@@ -13,6 +13,7 @@
  *  - the report waits for late async OOB callbacks with a bounded drain (fake clock);
  *  - per-worker composite session clones keep a floor logout from poisoning an agentic worker.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'

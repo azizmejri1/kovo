@@ -16,6 +16,7 @@ process.env.KOVO_ALLOW_LOCAL_LAB ??= '1'
  *  - R2-H-24: `execution.ts` awaits `buildStaticWorkspaceSnapshotInWorker(...)` with abort/timeout.
  *  - Warm-pool eviction: `Execution.disposeRun(runId)` invokes `backend.evictRunWarmPool(runId)`.
  */
+import './helpers/legacy-v8-engine.ts' // Kill-v8 Stage 1: legacy v8 investigation mechanics pin the KOVO_V9_ENGINE=0 rollback; Stage 2 deletes this suite
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
