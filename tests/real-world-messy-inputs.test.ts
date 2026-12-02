@@ -63,13 +63,13 @@ describe('Layer 3: messy real-world inputs', { concurrency: true }, () => {
     const work = tempDir('kovo-l3-symlinks-')
     try {
       const source = join(work, 'src-repo'), originRoot = join(work, 'git-origin'), reposDir = join(work, 'repos')
-      mkdirSync(join(source, 'src'), { recursive: true }); mkdirSync(join(source, 'nested', 'deep'), { recursive: true }); mkdirSync(join(originRoot, 'acme'), { recursive: true })
+      mkdirSync(join(source, 'server'), { recursive: true }); mkdirSync(join(source, 'nested', 'deep'), { recursive: true }); mkdirSync(join(originRoot, 'acme'), { recursive: true })
       const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { stdio: ['ignore', 'pipe', 'pipe'] })
       execFileSync('git', ['init', '-q', '-b', 'main', source])
       git(source, 'config', 'user.email', 'qa@example.test'); git(source, 'config', 'user.name', 'QA Bot')
       writeFileSync(join(source, 'README.md'), '# messy repo\n')
       writeFileSync(join(source, 'package.json'), '{"name":"messy","dependencies":{"express":"4.19.2"}}\n')
-      writeFileSync(join(source, 'src', 'app.ts'), "export const route = '/api/v1/items'\n")
+      writeFileSync(join(source, 'server', 'app.ts'), "export const route = '/api/v1/items'\n")
       symlinkSync('../../etc', join(source, '.claude'))                                // escapes the checkout root
       symlinkSync('../../../../outside/secrets', join(source, 'nested', 'deep', 'link')) // nested escape
       symlinkSync('does-not-exist', join(source, 'broken'))                            // dangling, in-root
@@ -87,7 +87,7 @@ describe('Layer 3: messy real-world inputs', { concurrency: true }, () => {
       assert.ok(!stripped.includes('broken'), 'an in-root dangling link is removed but not reported as escaping')
       assert.deepEqual(walkSymlinks(repoDir), [], 'no OS symlink may survive in the mounted checkout')
       for (const gone of ['.claude', 'nested/deep/link']) assert.equal(existsSync(join(repoDir, gone)), false, `${gone} must be deleted`)
-      assert.equal(readFileSync(join(repoDir, 'src', 'app.ts'), 'utf8'), "export const route = '/api/v1/items'\n")
+      assert.equal(readFileSync(join(repoDir, 'server', 'app.ts'), 'utf8'), "export const route = '/api/v1/items'\n")
       assert.equal(readFileSync(join(repoDir, 'README.md'), 'utf8'), '# messy repo\n')
       assert.ok(synced.files.some(f => f.path === 'package.json' && f.category === 'manifest'), 'normal manifests are indexed')
       assert.ok(!synced.files.some(f => f.path.startsWith('.claude') || f.path.startsWith('nested/deep/link')), 'stripped paths are never indexed')
