@@ -23,6 +23,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import { DEFAULT_GITHUB_API_BASE_URL, resolveFreshGithubCredential } from '../github-auth.ts'
 import { mineSecurityRelevantCommitDiffs, type CommitDiffSignal } from '../discovery/graph/program-graph.ts'
 import { redact } from '../redact.ts'
+import { runKeyedExclusive } from '../run-safety-budgets.ts'
 import type { NamedSecret } from '../redact.ts'
 
 export interface RepoDependency {
@@ -2798,33 +2799,33 @@ export async function cloneGithubRepos(
             if (stagedUsage.bytes > maxRepoDiskBytes) {
               throw new RepoDiskQuotaExceededError('repo', fullName, stagedUsage.bytes, maxRepoDiskBytes)
             }
-            const existingOtherBytes = await measureProjectDiskBytes(resolvedRoot, {
-              excludeRepo: fullName,
-              maxDepth: maxRepoDepth,
-              maxFiles: maxProjectFiles,
-              signal,
+            // Authoritative project-quota check + swap share one per-root mutex (no stale-quota race across parallel syncs).
+            await runKeyedExclusive(`repo-project-quota:${resolvedRoot}`, async () => {
+              const existingOtherBytes = await measureProjectDiskBytes(resolvedRoot, {
+                excludeRepo: fullName,
+                maxDepth: maxRepoDepth,
+                maxFiles: maxProjectFiles,
+                signal,
+              })
+              if (existingOtherBytes + stagedUsage.bytes > maxProjectDiskBytes) {
+                throw new RepoDiskQuotaExceededError('project', fullName, existingOtherBytes + stagedUsage.bytes, maxProjectDiskBytes)
+              }
+              // Atomically swap staged directory into final destination
+              let movedOld = false
+              try {
+                if (existsSync(finalDir)) {
+                  renameSync(finalDir, backupDir)
+                  movedOld = true
+                }
+                renameSync(stagingDir, finalDir)
+                if (movedOld) rmSync(backupDir, { recursive: true, force: true })
+              } catch (swapErr) {
+                if (movedOld && !existsSync(finalDir) && existsSync(backupDir)) {
+                  try { renameSync(backupDir, finalDir) } catch { /* ignore */ }
+                }
+                throw swapErr
+              }
             })
-            if (existingOtherBytes + stagedUsage.bytes > maxProjectDiskBytes) {
-              throw new RepoDiskQuotaExceededError('project', fullName, existingOtherBytes + stagedUsage.bytes, maxProjectDiskBytes)
-            }
-
-            // Atomically swap staged directory into final destination
-            let movedOld = false
-            try {
-              if (existsSync(finalDir)) {
-                renameSync(finalDir, backupDir)
-                movedOld = true
-              }
-              renameSync(stagingDir, finalDir)
-              if (movedOld) {
-                rmSync(backupDir, { recursive: true, force: true })
-              }
-            } catch (swapErr) {
-              if (movedOld && !existsSync(finalDir) && existsSync(backupDir)) {
-                try { renameSync(backupDir, finalDir) } catch { /* ignore */ }
-              }
-              throw swapErr
-            }
 
             const mountPath = `/repos/${owner}/${repo}`
             const specs = buildClonedRepoSpecs({

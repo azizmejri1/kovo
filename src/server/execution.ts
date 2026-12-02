@@ -81,7 +81,7 @@ import { ExecVerifier } from './verify/inline/exec-verify.ts'
 import { ExecWorkerRunner, type ExecBrokeredTransportContext } from './orchestration/assignments/exec-worker-runner.ts'
 export { agentProofAttribution, probeCanaryClass, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from './verify/inline/exec-verify.ts'
 import { listMountedRepos, parseDependenciesFromFile, projectReposDir } from './remediation/github-connector.ts'
-import { syncLinkedReposAtScanStart } from './remediation/scan-start-repo-sync.ts'
+import { joinScanStartRepoSync, prefetchScanStartRepoSync, scaleRunWorkerConcurrency } from './orchestration/startup-parallel.ts'
 export { decideNext } from './graph-coordinator.ts'
 import { seedCodeToRuntimeLeads as seedGraphLeads } from './graph-leads.ts'
 import { getSharedLabRunner, type LabRunner, type LabTargetHandle } from './lab-runner.ts'
@@ -2025,9 +2025,9 @@ export class Execution {
 
   private ensureRunPersonasAuthenticated(run: Run): void {
     if (this.runAuthInFlight.has(run.id)) return
-    const key = this.runAuthKey(run)
-    const controller = new AbortController()
+    const key = this.runAuthKey(run), controller = new AbortController()
     this.runAuthInFlight.set(run.id, controller)
+    if (run.phase === 'threat_model' && !this.threatModeling.has(run.id)) prefetchScanStartRepoSync(this.storage, run, fn => this.spawnRunTask(run.id, 'repo-sync-prefetch', fn).promise) // SPEEDUP-DYAD(d): overlap linked-repo sync with persona auth
 
     const spawned = this.spawnRunTask(run.id, 'persona-auth', async signal => {
       try {
@@ -2096,7 +2096,7 @@ export class Execution {
     const task: CoordinatorTask = { controller, goalRevision: run.goalRevision, scopeRevision: run.scopeRevision }
     this.threatModeling.set(run.id, task)
     const spawned = this.spawnRunTask(run.id, useV9 ? 'v9-option7' : 'threat-model', async signal => {
-      try { await syncLinkedReposAtScanStart(this.storage, run, { signal }) // REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery; prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
+      try { await joinScanStartRepoSync(this.storage, run, signal) // REPO-SYNC-DESIGN(a): refresh linked repos + pin scanned HEAD SHAs before discovery (joins the auth-overlapped prefetch); prepareRunForV9 maps black-box surfaces (Phase-0) before v9 bootstraps routes
         const v9In = useV9 ? await this.reconPlanner.prepareRunForV9(run, task) : run, v9Run = useV9 ? maybeRunV9Option7Engine(buildV9LiveSeam({ storage: this.storage, broker: this.broker, personaAuth: this.personaAuth, canaryBroker: this.canaryBroker, backend: this.backend, maxDurationMs: this.runMaxDurationMs(run), profiles, signal, permitted: (r, o) => this.permitted(r, o), runCodeAudit: (r, s) => this.runSourceFirstCodeAudit(r, [], profiles, s), claimLiveAssignment: a => { const h = claimAssignment(this.storage, { runId: a.runId, assignmentId: a.id, leaseKind: 'investigation', registry: this.claimRegistry, reportError: (id, k, m, d) => this.safeEvent(id, k, m, d) }); return h ? () => { this.claimRegistry.unregister(a.id, h.lease) } : null }, priorQuarantine: r => [...this.reconPlanner.getQuarantinedOriginRecords(r).values()] }, v9In), v9In) : null
         await (v9Run ?? this.reconPlanner.runThreatModel(run, profiles, task))
       } catch (error) {
@@ -3042,9 +3042,9 @@ export class Execution {
     }
     // Always compute & persist dynamic step budget clamp(24, crownJewels*2 + suspects, 200)
     const computedBudget = computeDynamicStepBudget(this.storage, run.id)
-    if (run.dynamicStepBudget === null || run.dynamicStepBudget < computedBudget) {
-      this.storage.updateRunDynamicStepBudget(run.id, computedBudget)
-    }
+    if (run.dynamicStepBudget === null || run.dynamicStepBudget < computedBudget) this.storage.updateRunDynamicStepBudget(run.id, computedBudget)
+    // SPEEDUP-DYAD(d): one authoritative workload-scaled `run.workerConcurrency` (explicit option / env override always wins).
+    run = scaleRunWorkerConcurrency(this.storage, run, { approvedHosts: () => this.approvedOriginsSet(run).size, mountedRepos: () => this.projectReposMount(run.projectId).mountedRepos.length, explicitOverride: this.workerConcurrencyOverride })
 
     // Fan out eligible crown-jewel leads into parallel multi-trial branches before scheduling
     this.expandEligibleMultiTrialSteps(run)
