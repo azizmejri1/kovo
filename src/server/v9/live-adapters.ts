@@ -40,7 +40,7 @@ import type {
   EngineHttpRequest, EngineHttpResponse, Option7FactRecord, Option7HttpTransport,
   Option7RaceTransport, Option7RunResult, Option7Verifier, RawResponseCapture,
 } from './option7-coordinator.ts'
-import type { GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
+import type { GridPersonaPrincipal, GridPrincipal, GridRoute, PrincipalScopePolicy } from './proxy-grid.ts'
 import type { V9Option7ExecutionSeam } from './index.ts'
 
 export { buildV9Grant, V9_STATE_CHANGE_DENIAL_CODE, type V9PriorQuarantine } from './live-seam-helpers.ts'
@@ -398,7 +398,7 @@ function bootstrapV9Personas(host: V9LiveSeamHost, run: Run, assignmentId: strin
       return [handle, cloned.persona] as const
     }),
   )
-  const authPrincipals: GridPrincipal[] = [...personas.values()].map(p => {
+  const authPrincipals: GridPersonaPrincipal[] = [...personas.values()].map(p => {
     const cls = classifyPersonaMetadata({ handle: p.handle, roleLabel: p.roleLabel, privilege: p.privilege, tenantRef: p.tenantRef })
     return { id: p.handle, tenantId: p.tenantRef?.trim() || cls.tenants[0] || 'unresolved', role: p.roleLabel?.trim() || p.privilege || 'member', privilegeTier: mapPrivilegeTier(p, cls.elevated, cls.multiTenant), authState: cls.revokedStale ? 'revoked' : 'active', multiTenant: cls.multiTenant, ...v9PersonaOriginScope(p) }
   })

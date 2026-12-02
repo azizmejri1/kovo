@@ -27,6 +27,7 @@ import type {
   ServiceOriginMapping,
 } from '../graph/program-graph.ts'
 import { normalizeRouteTemplate } from '../../core/url/route-template.ts'
+import { resolvePhase0RequestTimeoutMs } from './phase0-timeout.ts'
 import { buildSoft404ProbePaths } from '../../boundary/browser/scoped-browser.ts'
 import type { ScopedBrowser } from '../../boundary/browser/scoped-browser.ts'
 import {
@@ -96,7 +97,7 @@ export interface Phase0ReconParams {
   staticSnapshot?: StaticWorkspaceSnapshot
   /** Optional explicit per-origin request cap override (bypasses adaptive multi-host scaling). */
   perOriginCap?: number
-  /** Optional per-request HTTP timeout in ms for Phase-0 recon probes (default 8_000). */
+  /** Optional per-request HTTP timeout in ms for Phase-0 recon probes (default `KOVO_PHASE0_REQUEST_TIMEOUT_MS`, else 8_000). */
   requestTimeoutMs?: number
 }
 
@@ -4423,11 +4424,7 @@ export async function runPhase0Recon(params: Phase0ReconParams): Promise<Phase0R
   // Navigation gets a small overflow lane, but only when the cap is large enough that 16 extra
   // requests cannot violate a deliberately tight budget.
   const navOverflow = perOriginCap >= 40 ? 16 : 0
-  const requestTimeoutMs = typeof params.requestTimeoutMs === 'number'
-    && Number.isFinite(params.requestTimeoutMs)
-    && params.requestTimeoutMs > 0
-    ? Math.max(250, Math.min(Math.floor(params.requestTimeoutMs), 30_000))
-    : 8_000
+  const requestTimeoutMs = resolvePhase0RequestTimeoutMs(params.requestTimeoutMs)
 
   let requestsUsed = 0
   let endpointsDiscovered = 0

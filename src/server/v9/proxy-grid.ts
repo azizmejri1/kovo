@@ -38,6 +38,13 @@ export interface GridPrincipal {
   originAllowlist?: string[]
 }
 
+/**
+ * Persona-backed principal: `originAllowlist` is REQUIRED. An absent list means "valid on every origin" to the v9
+ * pre-broker persona check (`personaAllowsOrigin`), so a live adapter that dropped it would silently re-open the
+ * broker `origin_not_in_persona_allowlist` denial loop. Only the synthetic `anon` principal may omit it.
+ */
+export type GridPersonaPrincipal = GridPrincipal & { originAllowlist: string[] }
+
 export interface GridCapability {
   id: string; kind: 'session' | 'scoped_token' | 'api_key' | 'signing_key' | 'header_token'
   transport: { kind: 'bearer' | 'header' | 'cookie' | 'query' | 'signing_key'; headerName?: string; queryParam?: string }
