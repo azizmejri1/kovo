@@ -1457,7 +1457,7 @@ step=run-ui-check
 if [[ -n "$run_id" ]]; then
   if [[ "$run_id" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
     "${COMPOSE[@]}" run -d --no-deps --name "$VIEW_CONTAINER" -p "127.0.0.1:${VIEW_PORT}:8000" \
-      -e KOVO_DATA_DIR="$DATA_DIR" kovo >/dev/null 2>&1 || true
+      -e KOVO_PORT="$VIEW_PORT" -e KOVO_DATA_DIR="$DATA_DIR" kovo >/dev/null 2>&1 || true
     if [[ "$(wait_for_health "$VIEW_PORT")" -eq 200 ]]; then
       read -r view_unauth_code view_ui_code < <(ui_session_check "$VIEW_CONTAINER" "$VIEW_PORT" "$DATA_DIR/bootstrap")
       if [[ "$view_ui_code" -eq 200 ]]; then

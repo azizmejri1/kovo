@@ -566,7 +566,7 @@ test('release-smoke-vm.sh records and asserts runUiHttp == 200 for the authentic
   // the bootstrap secret still only travels via curl -K stdin.
   assert.match(driver, /"\$\{COMPOSE\[@\]\}" up -d --no-build --pull never/)
   assert.match(driver, /CONTAINER="\$\("\$\{COMPOSE\[@\]\}" ps -q kovo\)"/)
-  assert.match(driver, /"\$\{COMPOSE\[@\]\}" run -d --no-deps --name "\$VIEW_CONTAINER" -p "127\.0\.0\.1:\$\{VIEW_PORT\}:8000" \\\n\s*-e KOVO_DATA_DIR="\$DATA_DIR" kovo/)
+  assert.match(driver, /"\$\{COMPOSE\[@\]\}" run -d --no-deps --name "\$VIEW_CONTAINER" -p "127\.0\.0\.1:\$\{VIEW_PORT\}:8000" \\\n\s*-e KOVO_PORT="\$VIEW_PORT" -e KOVO_DATA_DIR="\$DATA_DIR" kovo/)
   assert.doesNotMatch(driver, /-v \/var\/run\/docker\.sock/, 'kovo must never get the raw docker.sock (docker-proxy only)')
   assert.match(driver, /\| curl -K - -s -L --max-redirs 3 -c "\$COOKIE_JAR"/)
   assert.doesNotMatch(driver, /curl[^\n|]*\?bootstrap=/, 'bootstrap URL must never be on curl argv')
