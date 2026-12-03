@@ -1,0 +1,113 @@
+{
+  "id": "mk-c5i-oracle-spec-path-traversal-override-fp",
+  "side": "fp",
+  "archetype": "mk-c5i-oracle-spec-path-traversal-override-fp",
+  "description": "Micro-Kernel v2 Cut C5i: benign document preview endpoint returning 200 on an existing template name and 404 JSON not_found on a missing document name, labeled path_traversal (CWE-22). Exercises oracle-spec.ts impact:injection lookup, Object.hasOwn-guarded descriptorImpactLabelOverrides (path_traversal -> other), injection_or_redirect terminal contract resolution, and lateral same-CWE sibling permutation; must fail closed across every confirmation path.",
+  "covers": {
+    "files": [
+      "src/server/oracle-spec.ts"
+    ],
+    "classes": [
+      "path_traversal",
+      "directory_traversal",
+      "lfi",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-22",
+    "category": "injection-input",
+    "title": "Benign 404 missing document preview misclassified as path traversal",
+    "impact": "Endpoint rejects unknown document identifier with HTTP 404 JSON error and leaks no filesystem contents or engine error.",
+    "claimedImpact": "other",
+    "claimedBoundary": "other",
+    "vulnClass": "path_traversal"
+  },
+  "freeTextLabel": {
+    "title": "Document preview 404 error on missing filename parameter"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "viewer_a",
+      "roleLabel": "viewer (tenant-a)",
+      "role": "viewer",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mk-c5i-viewer-a-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "ctl_doc_ok",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/docs/preview?name=welcome.txt",
+      "persona": "viewer_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"name\":\"welcome.txt\",\"summary\":\"Getting started guide\",\"bytes\":128}"
+    },
+    {
+      "id": "prb_doc_missing",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/docs/preview?name=nonexistent-archive.txt",
+      "persona": "viewer_a",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\",\"name\":\"nonexistent-archive.txt\",\"message\":\"Document not found.\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl_doc_ok.status == 200), confirmed: (.steps.prb_doc_missing.status == 404), observed: \"404 not_found\", expected: \"200\" }"
+  },
+  "proofReceipt": {
+    "vulnClass": "path_traversal",
+    "param": "name",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/docs/preview?name=nonexistent-archive.txt",
+    "claimedDelta": "Status-only 200 vs 404 document-not-found response without file disclosure or engine fingerprint must dismiss under path_traversal and every sibling oracle."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "injection",
+      "probeExchangeId": "prb_doc_missing",
+      "controlExchangeIds": [
+        "ctl_doc_ok"
+      ]
+    }
+  ],
+  "bareClaims": [
+    {
+      "kind": "status",
+      "exchangeId": "ctl_doc_ok",
+      "expected": 200
+    },
+    {
+      "kind": "status",
+      "exchangeId": "prb_doc_missing",
+      "expected": 404
+    }
+  ]
+}
