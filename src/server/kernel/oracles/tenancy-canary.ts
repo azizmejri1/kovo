@@ -68,15 +68,21 @@ const SHARE_GRANT_KEYS: ReadonlySet<string> = new Set([
 const PUBLIC_VALUE_RE = /^(?:public|anyone|everyone|all|anonymous|unauthenticated|world|true|yes|1)$/i
 const SHAREY_KEY_RE = /(?:grant|share|member|collaborat|invite|permission|role|public|acl|access)/
 /**
- * R3-05 B10/F1: visibility keys split by polarity — `false` means public for the negated-private family
- * (`private`, `hidden`, `unlisted`), `true` means public for the affirmative family (`visible`, `listed`,
- * `discover*`, `publish*`, `searchable`, `indexable`, `audience`, `exposure`).
+ * R3-05 B10/F1: visibility keys split by polarity. Negated-private keys (`private`, `privacy`, `hidden`) AND a
+ * negation prefix on an affirmative stem (`invisible`, `unpublished`, `undiscoverable`, `delisted`,
+ * `nonindexable`, `unsearchable`) read `false` as public. The remaining affirmative keys (`visible`, `listed`,
+ * `discover*`, `publish*`, `searchable`, `indexable`, `audience`, `exposure`) read `true` as public. The two
+ * families are disjoint and jointly exhaustive over the visibility key set by construction, so there is no
+ * third "ambiguous polarity" branch: a key outside both families is simply not a visibility key.
  */
+const NEGATED_AFFIRMATIVE_KEY_RE = /(?:in|un|non|not|no|de|dis)(?:visib|publish|discover|listed|search|index)/
 const FALSE_MEANS_PUBLIC_KEY_RE = /(?:privat|privacy|hidden|unlisted)/
 const TRUE_MEANS_PUBLIC_KEY_RE = /(?:visib|listed|discover|publish|searchable|indexable|audience|exposure)/
-/** Union of both families; any other key here has unclear polarity, so ANY boolean on it is share intent. */
-const VISIBILITY_KEY_RE = /(?:privat|privacy|hidden|unlisted|visib|listed|discover|publish|searchable|indexable|audience|exposure)/
-const FALSE_MEANS_PUBLIC_VALUE_RE = /^(?:false|no|off|0|none|public|anyone|everyone|all|anonymous|unauthenticated|world|visible|listed|open)$/i
+const isFalseMeansPublicKey = (normKey: string): boolean =>
+  FALSE_MEANS_PUBLIC_KEY_RE.test(normKey) || NEGATED_AFFIRMATIVE_KEY_RE.test(normKey)
+/** Strict boolean spellings only; any other value keeps the fail-closed non-private scalar policy below. */
+const BOOLEAN_LIKE_TRUE: ReadonlySet<string> = new Set(['true', 'yes', 'on', '1'])
+const BOOLEAN_LIKE_FALSE: ReadonlySet<string> = new Set(['false', 'no', 'off', '0'])
 const PRIVATE_VALUE_RE = /^(?:private|priv|self|owner|hidden|unlisted|false|0|no|none|off)$/i
 /** Object identity keys for the innermost canary-bearing object (`userid` is NOT an object id — R3-05 B11). */
 const ID_KEY_RE = /^(?:id|uuid|resourceid|objectid|recordid|entityid|itemid)$/i
@@ -226,24 +232,27 @@ function valueIsNonPrivate(v: unknown): boolean {
 }
 /**
  * R3-05 F1: public polarity of a visibility-family value, or `null` when the key is not visibility-family.
- * `private|hidden|unlisted` invert the boolean (`false` is public); `visible|listed|discover|publish|
- * searchable|indexable|audience|exposure` read `true` as public. A key whose polarity is unclear flags ANY
- * boolean, because a missed rejection is a false positive and a spurious rejection only costs recall.
+ * False-means-public keys invert the polarity (`false` is public) but ONLY for genuine boolean spellings
+ * (booleans, `0`/`1`, `true/yes/on`/`false/no/off`) — every other value (e.g. `privacy: "authenticated"`,
+ * `privacy: { view: "authenticated" }`) goes through the fail-closed `valueIsNonPrivate` policy, so a
+ * non-private scalar never escapes as a false negative. Affirmative keys read `true` as public.
  */
 function visibilityValueIsPublic(normKey: string, v: unknown): boolean | null {
-  if (!VISIBILITY_KEY_RE.test(normKey)) return null
-  // Negated-private keys are matched first so `unlisted` never falls through to the affirmative `listed` family.
-  if (FALSE_MEANS_PUBLIC_KEY_RE.test(normKey)) {
+  if (isFalseMeansPublicKey(normKey)) {
     if (typeof v === 'boolean') return v === false
-    if (typeof v === 'number') return v === 0
-    if (typeof v === 'string') return FALSE_MEANS_PUBLIC_VALUE_RE.test(v.trim().toLowerCase())
-    return false
+    if (typeof v === 'number' && (v === 0 || v === 1)) return v === 0
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase()
+      if (BOOLEAN_LIKE_FALSE.has(s)) return true
+      if (BOOLEAN_LIKE_TRUE.has(s)) return false
+    }
+    return valueIsNonPrivate(v)
   }
   if (TRUE_MEANS_PUBLIC_KEY_RE.test(normKey)) {
     if (typeof v === 'boolean') return v === true
     return valueIsNonPrivate(v)
   }
-  return typeof v === 'boolean' ? true : valueIsNonPrivate(v)
+  return null
 }
 /** Public/share intent visible in a request or the anchor response (e.g. a record created public). */
 function objectHasPublicShareIntent(node: unknown, depth = 0): boolean {
@@ -294,8 +303,9 @@ function subtreeContainsCanary(node: unknown, canary: string, depth = 0): boolea
 function innermostCanaryObjectId(node: unknown, canary: string, depth = 0): string | null {
   if (depth > 8 || !node || typeof node !== 'object') return null
   // R3-05 F2: an object only owns an identity when the victim canary sits inside its own subtree, so the first
-  // attacker-owned sibling in a collection can never win the id.
-  if (!subtreeContainsCanary(node, canary)) return null
+  // attacker-owned sibling in a collection can never win the id. The guard shares this call's depth budget (not a
+  // fresh one) so the parent check and the recursion below agree on which levels are reachable.
+  if (!subtreeContainsCanary(node, canary, depth)) return null
   if (Array.isArray(node)) {
     for (const item of node) { const hit = innermostCanaryObjectId(item, canary, depth + 1); if (hit) return hit }
     return null

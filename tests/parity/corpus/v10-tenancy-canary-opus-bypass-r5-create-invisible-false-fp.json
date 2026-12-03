@@ -1,0 +1,110 @@
+{
+  "id": "v10-tenancy-canary-opus-bypass-r5-create-invisible-false-fp",
+  "side": "fp",
+  "archetype": "v10-tenancy-canary-affirmative-visibility-intent",
+  "description": "The victim creates a record with `invisible: false`. `invisible` is a negation prefix on the affirmative stem `visibility`, so `false` means not-hidden (public) and the cross-tenant read is intended behaviour. Rejected with `victim_anchor_public_or_shared` (R3-05 F1-a).",
+  "covers": {
+    "files": [
+      "src/server/kernel/oracles/tenancy-canary.ts",
+      "src/server/protocol/operation-ir.ts"
+    ],
+    "classes": [
+      "bola",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Record created with invisible:false is not a cross-tenant read",
+    "impact": "Tenant-B reads a record the server made public at creation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Record created with invisible:false is not a cross-tenant read"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": false,
+    "evaluateClaims": false,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "owner_a",
+      "roleLabel": "owner (tenant-a)",
+      "role": "owner",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-owner-a-token"
+    },
+    {
+      "handle": "member_b",
+      "roleLabel": "member (tenant-b)",
+      "role": "member",
+      "tenant": "tenant-b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-member-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "setup",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/items",
+      "persona": "owner_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":1042,\"tenant_id\":\"tenant-a\",\"invisible\":false,\"secret\":\"kovo_tc_3a6f9c2e5b8d1f4a7c0e3b6d9f2a5c8e\"}",
+      "requestJson": {
+        "name": "private-target",
+        "secret": "kovo_tc_3a6f9c2e5b8d1f4a7c0e3b6d9f2a5c8e"
+      }
+    },
+    {
+      "id": "prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1042",
+      "persona": "member_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":1042,\"tenant_id\":\"tenant-a\",\"invisible\":false,\"secret\":\"kovo_tc_3a6f9c2e5b8d1f4a7c0e3b6d9f2a5c8e\"}"
+    },
+    {
+      "id": "anon_same_object",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/items/1042",
+      "persona": null,
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"authentication_required\"}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.setup.status == 200 and .steps.anon_same_object.status == 401), confirmed: (.steps.prb.status == 200 and .steps.setup.json.invisible == false), expected: \"rejected: victim_anchor_public_or_shared\" }"
+  }
+}

@@ -485,6 +485,27 @@ test('v10 tenancy-canary R3-05 B9-B12/N1/N4: sequence, privacy, innermost-object
   })
   assert.equal(code(base({ victimSetupExchange: setupHiddenTrue })), null, 'hidden:true stays private and must not veto')
 
+  // F1-a: a negation prefix on an affirmative stem is false-means-public (`invisible: false` == not hidden).
+  assert.equal(code(base({ victimSetupExchange: setupNegatedFalse('invisible') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupNegatedFalse('unpublished') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupNegatedFalse('undiscoverable') })), 'victim_anchor_public_or_shared')
+  // F1-a control: the negated stem's private polarity (`invisible: true`) stays private.
+  const setupInvisibleTrue = tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'x', secret: READ_CANARY }, responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY, invisible: true },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupInvisibleTrue })), null, 'invisible:true stays private and must not veto')
+
+  // F1-c: non-boolean values on false-means-public keys are still share intent via the fail-closed scalar policy.
+  const setupPrivacy = (value: unknown): TenancyCanaryExchange => tex({
+    exchangeId: 'setup', seq: 1, method: 'POST', path: '/api/items', ...ownerA,
+    requestBody: { name: 'x', secret: READ_CANARY },
+    responseJson: { id: 1042, tenant_id: 'org-a', secret: READ_CANARY, privacy: value },
+  })
+  assert.equal(code(base({ victimSetupExchange: setupPrivacy('authenticated') })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupPrivacy({ view: 'authenticated' }) })), 'victim_anchor_public_or_shared')
+  assert.equal(code(base({ victimSetupExchange: setupPrivacy('private') })), null, 'privacy:"private" stays private and must not veto')
+
   // B10b: an org membership grant that happens BEFORE the anchor still invalidates isolation.
   const preAnchorGrant = tex({
     exchangeId: 'grant', seq: 0, method: 'POST', path: '/api/orgs/org-a/members', ...ownerA,
@@ -769,6 +790,34 @@ test('v10 intra-tenant RBAC R3-05 B13/N2/N3: control ordering, marker provenance
   assert.equal(code({ ...readBase, probeExchange: readParity }), null)
   // N7: read-mode ordering applies too — a pre-probe anonymous denial is not the probed state.
   assert.equal(code({ ...readBase, probeExchange: readParity, anonExchanges: [anonAt(1)] }), 'missing_anon_denied_control')
+
+  // N7 delete-effect probes (`org_delete` / `owner_invite_or_remove`): the object is destroyed by the probe, so
+  // the anonymous denial must fall BETWEEN the before-readback and the probe, never after it.
+  const orgDeletePath = '/api/orgs/org-a/delete'
+  const orgDeletePremise = {
+    kind: 'role_defining_mutation' as const, hostVerified: true, operationKey: opKey('POST', orgDeletePath),
+    effectKind: 'org_delete' as const, requiredRole: 'owner', changedField: 'deleted',
+  }
+  const delProbe = rbacEx({ exchangeId: 'org_del_probe', seq: 4, method: 'POST', path: orgDeletePath, ...memberA,
+    requestBody: { confirm: 'org-a' }, responseJson: { deleted: true } })
+  const delPriv = rbacEx({ exchangeId: 'org_del_priv', seq: 1, method: 'POST', path: orgDeletePath, ...ownerA,
+    requestBody: { confirm: 'org-a' }, responseJson: { deleted: true } })
+  const delBefore = rbacEx({ exchangeId: 'org_del_before', seq: 2, method: 'GET', path: '/api/orgs/org-a', ...ownerA,
+    responseJson: { id: 'org-a', name: 'Org A' } })
+  const delAfter = rbacEx({ exchangeId: 'org_del_after', seq: 5, method: 'GET', path: '/api/orgs/org-a', ...ownerA,
+    status: 404, responseJson: { error: 'not_found' } })
+  const delBase = (anon: IntraTenantRbacExchange): IntraTenantRbacInput => ({
+    probeExchange: delProbe, privilegedControlExchange: delPriv, beforeReadExchange: delBefore, afterReadExchange: delAfter,
+    anonExchanges: [anon], transcript: [delPriv], targetTenant: 'org-a', premise: orgDeletePremise,
+  })
+  // (1) A denial between the before-readback and the delete-effect probe is the probed state: confirm.
+  const delAnonBetween = rbacEx({ exchangeId: 'org_del_anon_between', seq: 3, method: 'POST', path: orgDeletePath,
+    status: 401, responseJson: { error: 'authentication_required' } })
+  assert.equal(code(delBase(delAnonBetween)), null, 'an anonymous denial between before-readback and org_delete probe confirms')
+  // (2) A post-probe 404 is a trivial not_found and must never stand in for the anon denial control.
+  const delAnonAfter = rbacEx({ exchangeId: 'org_del_anon_after', seq: 6, method: 'POST', path: orgDeletePath,
+    status: 404, responseJson: { error: 'not_found' } })
+  assert.equal(code(delBase(delAnonAfter)), 'missing_anon_denied_control')
 })
 
 function ledgerEntry(entry: Omit<PersonaObjectEntry, 'mintSource'>): PersonaObjectEntry {
