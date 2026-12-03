@@ -22,6 +22,12 @@
 #   - Test-only diffs (top-level `tests/*.test.ts` + optional non-code files) run
 #     seeded incremental `tsc` and ONLY the touched `tests/*.test.ts` file(s).
 #   - Any code/config/helper change or undetermined/empty diff fails closed to FULL.
+#   - Opt-in graph scoping (`--scope=graph` / `KOVO_GATE_GRAPH_SCOPE=1`; default OFF until the nightly
+#     escape audit proves zero missed failures): a diff that would fail closed to FULL only because of
+#     the changed PATHS (e.g. a non-kernel `src/**` edit) is re-planned by `scripts/lib/test-impact.ts`
+#     (mode=graph): tsc + check-unwired + the T1 kernel spine + cassette replay + every fast suite in the
+#     transitive reverse-import closure of the change. It still fails closed to FULL for kernel/storage/
+#     boundary/execution.ts/scripts/config/QUARANTINE/.github paths, graph errors, or a >40% closure.
 #
 # Usage:
 #   scripts/worker-gate.sh [--app <app> --class <class> [--seed N] [--split dev|heldout]]
@@ -33,6 +39,7 @@
 #                                        # incremental tsc; NO fast suites, NO vite build. Never
 #                                        # authoritative: merge-stream.sh always runs the full gate.
 #   KOVO_GATE_FULL=1 scripts/worker-gate.sh  # forces full fast gate (disables narrow scoping)
+#   scripts/worker-gate.sh --scope=graph     # opt-in reverse-import-graph scoping (KOVO_GATE_GRAPH_SCOPE=1)
 #
 # Fail-fast (full mode): static checks, tsc, and check-unwired run concurrently with the fast
 # suites, each in its own process group. The instant any of them fails, the fast-suite process
@@ -48,15 +55,18 @@ FORCE_FULL_SCOPE="${KOVO_GATE_FULL:-0}"
 PRINT_PLAN=0
 PRINT_STATIC_CHECKS=0
 PREFLIGHT=0
+GRAPH_SCOPE="${KOVO_GATE_GRAPH_SCOPE:-0}"
 SLICE_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --full) FULL=1; FORCE_FULL_SCOPE=1; shift;;
     --preflight) PREFLIGHT=1; shift;;
     --print-plan) PRINT_PLAN=1; shift;;
+    --scope=graph) GRAPH_SCOPE=1; shift;;
+    --scope) [[ "${2:-}" == "graph" ]] || { echo "worker-gate: --scope only supports 'graph'" >&2; exit 2; }; GRAPH_SCOPE=1; shift 2;;
     --app|--class|--seed|--split) SLICE_ARGS+=("$1" "${2:?}"); shift 2;;
     --print-static-checks) PRINT_STATIC_CHECKS=1; shift;;
-    -h|--help) sed -n '2,39p' "$0"; exit 0;;
+    -h|--help) sed -n '2,49p' "$0"; exit 0;;
     *) echo "unknown option: $1" >&2; exit 2;;
   esac
 done
@@ -157,10 +167,11 @@ SCOPE_PLAN_JSON="$(
   ROOT_DIR="$ROOT" \
   FORCE_FULL_SCOPE="$FORCE_FULL_SCOPE" \
   SLICE_COUNT="${#SLICE_ARGS[@]}" \
+  GRAPH_SCOPE="$GRAPH_SCOPE" \
   KOVO_GATE_BASE_REF="${KOVO_GATE_BASE_REF:-}" \
   KOVO_CONTRACT_BASE="${KOVO_CONTRACT_BASE:-}" \
   node - <<'EOF'
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const { existsSync, lstatSync, readFileSync, readdirSync } = require('node:fs');
 const { join } = require('node:path');
 
@@ -195,6 +206,51 @@ function fullPlan(reason, extra = {}) {
     runUnwired: true,
     fastTestMode: 'full',
     scopedTestFiles: [],
+    ...(extra.graphEligible ? { graphEligible: true } : {}),
+  };
+}
+
+// A FULL verdict caused only by the changed PATHS (not forced/slice/git/base failures) may be
+// re-planned by the opt-in reverse-import graph (`scripts/lib/test-impact.ts` re-applies every
+// fail-closed rule itself). Any selector failure keeps the FULL plan.
+function applyGraphScope(plan) {
+  if (process.env.GRAPH_SCOPE !== '1' || plan.mode !== 'full' || !plan.graphEligible) return plan;
+  const selector = join(root, 'scripts', 'lib', 'test-impact.ts');
+  const keepFull = (why) => ({ ...plan, reason: `${plan.reason} [graph scope: ${why}]` });
+  if (!existsSync(selector)) return keepFull('scripts/lib/test-impact.ts missing');
+  const res = spawnSync(process.execPath, [selector, '--root', root, '--changed-stdin'], {
+    cwd: root,
+    input: plan.changedFiles.join('\n'),
+    encoding: 'utf8',
+    env: { ...process.env, KOVO_GATE_FULL: '0' },
+    timeout: 30000,
+  });
+  let impact;
+  try {
+    impact = JSON.parse(res.stdout);
+  } catch {
+    return keepFull(`selector failed (exit ${res.status ?? res.signal})`);
+  }
+  if (res.status !== 0 || !impact || impact.mode !== 'scoped' || !Array.isArray(impact.selectedTests)
+      || impact.selectedTests.length === 0) {
+    return keepFull(`full — ${impact?.reason ?? 'no result'}`);
+  }
+  return {
+    mode: 'graph',
+    reason: impact.reason,
+    baseRef: plan.baseRef,
+    changedFiles: plan.changedFiles,
+    runTsc: true,
+    runUnwired: true,
+    fastTestMode: 'scoped',
+    scopedTestFiles: impact.selectedTests,
+    graph: {
+      alwaysOn: impact.alwaysOnTests.length,
+      closure: impact.closureTests.length,
+      opaque: impact.opaqueTests.length,
+      fastTestCount: impact.fastTestCount,
+      elapsedMs: impact.elapsedMs,
+    },
   };
 }
 
@@ -329,14 +385,14 @@ function classify() {
       return fullPlan(`touches confirmation-kernel file: ${f}`, { baseRef: baseSha, changedFiles });
     }
     if (DENIED_PREFIXES.some((p) => f.startsWith(p))) {
-      return fullPlan(`touches code/config path: ${f}`, { baseRef: baseSha, changedFiles });
+      return fullPlan(`touches code/config path: ${f}`, { baseRef: baseSha, changedFiles, graphEligible: true });
     }
     if (DENIED_EXACT_OR_RE.some((re) => re.test(f))) {
       return fullPlan(`touches project config file: ${f}`, { baseRef: baseSha, changedFiles });
     }
     if (f.startsWith('tests/')) {
       if (!TOP_LEVEL_TEST_RE.test(f)) {
-        return fullPlan(`touches non-test or nested path under tests/: ${f}`, { baseRef: baseSha, changedFiles });
+        return fullPlan(`touches non-test or nested path under tests/: ${f}`, { baseRef: baseSha, changedFiles, graphEligible: true });
       }
       if (!existsSync(join(root, f))) {
         return fullPlan(`deleted/missing test file requires full inventory check: ${f}`, { baseRef: baseSha, changedFiles });
@@ -418,7 +474,7 @@ function classify() {
   };
 }
 
-process.stdout.write(JSON.stringify(classify()));
+process.stdout.write(JSON.stringify(applyGraphScope(classify())));
 EOF
 )"
 
