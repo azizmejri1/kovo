@@ -220,8 +220,8 @@ test('WB-3 iterative read_app_files follow-up turns (up to 2 turns, max 6 files/
     const turnDriver: Option7TurnDriver = async req => {
       turnCount += 1
       seenToolNamesPerStep.push(req.toolNames)
-      const lastUser = [...req.messages].reverse().find(m => m.role === 'user')?.content ?? ''
-      seenMessagesPerStep.push(lastUser)
+      // Follow-up source now arrives as paired tool-call / tool-result messages (no orphaned tool calls).
+      seenMessagesPerStep.push(req.messages.filter(m => m.role === 'user' || m.role === 'tool').map(m => m.content).join('\n'))
       if (turnCount === 1) {
         // Turn 1: request 1 valid imported middleware + 3 hostile escapes + >6 total entries
         return [{
@@ -278,8 +278,8 @@ test('WB-3 iterative read_app_files follow-up turns (up to 2 turns, max 6 files/
     })
 
     assert.equal(turnCount, 3, 'shard must execute initial turn + 2 bounded follow-up turns')
-    assert.deepEqual(seenToolNamesPerStep[0], ['submit_whitebox_hypotheses', 'read_app_files', 'read_source'])
-    assert.deepEqual(seenToolNamesPerStep[1], ['submit_whitebox_hypotheses', 'read_app_files', 'read_source'])
+    assert.deepEqual(seenToolNamesPerStep[0], ['submit_whitebox_hypotheses', 'read_app_files', 'read_source', 'grep_source'])
+    assert.deepEqual(seenToolNamesPerStep[1], ['submit_whitebox_hypotheses', 'read_app_files', 'read_source', 'grep_source'])
     assert.deepEqual(seenToolNamesPerStep[2], ['submit_whitebox_hypotheses'], 'final turn must lock to submit_whitebox_hypotheses')
 
     const shard = res.shardResults[0]!

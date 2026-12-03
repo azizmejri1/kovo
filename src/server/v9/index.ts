@@ -102,6 +102,11 @@ export interface V9Option7ExecutionSeam {
   readonly principalScopePolicy?: Option7EngineDeps['principalScopePolicy']
   /** C11-A: Phase-0 `edge_protected` origins (planner quarantine) forwarded to triage + Wave-2 ranking. */
   readonly edgeProtectedOrigins?: Option7EngineDeps['edgeProtectedOrigins']
+  /**
+   * Optional broker-proxied browser launch for authenticated SPA endpoint capture before asset triage (threaded verbatim
+   * to the coordinator's `browser` dep). Omitted / `null` keeps the browserless engine path byte-identical.
+   */
+  readonly browser?: Option7EngineDeps['browser']
   /** Run wall-clock window (absolute `deadlineMs`, else `maxDurationMs`, else `KOVO_MAX_DURATION_MS`) arming the Wave-2 continuation pass. */
   readonly deadlineMs?: number
   readonly maxDurationMs?: number
@@ -475,6 +480,7 @@ export function maybeRunV9Option7Engine(seam: V9Option7ExecutionSeam, runRef: V9
         ...(seam.v9CorroboratedVerifier ? { corroboratedVerifier: seam.v9CorroboratedVerifier } : {}),
         turnDriver: seam.v9TurnDriver!,
         ...(repoDir !== null ? { repoDir } : {}),
+        ...(seam.browser ? { browser: seam.browser } : {}),
         ...(seam.signal !== undefined ? { signal: seam.signal } : {}),
         ...(seam.shouldStop !== undefined ? { shouldStop: seam.shouldStop } : {}),
         ...(seam.onFact !== undefined ? { onFact: seam.onFact } : {}),
