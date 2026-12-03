@@ -7,11 +7,11 @@
   },
   "totals": {
     "manifestFiles": 62,
-    "totalBytes": 2368912,
-    "over35KB": 18,
-    "over160CharLines": 1776,
+    "totalBytes": 2318139,
+    "over35KB": 12,
+    "over160CharLines": 1528,
     "is2xxCopies": 0,
-    "deniedStatusCopies": 1
+    "deniedStatusCopies": 0
   },
   "files": {
     "src/server/composite-receipt.ts": {
@@ -127,9 +127,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/invariants/credential-provenance.ts": {
-      "bytes": 43520,
-      "longLines": 33,
-      "maxLineLength": 657,
+      "bytes": 34974,
+      "longLines": 0,
+      "maxLineLength": 159,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -176,16 +176,16 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/sca-corroborated-cve.ts": {
-      "bytes": 43030,
-      "longLines": 54,
-      "maxLineLength": 344,
+      "bytes": 34426,
+      "longLines": 0,
+      "maxLineLength": 153,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/signed-url-upload-policy.ts": {
-      "bytes": 38731,
-      "longLines": 80,
-      "maxLineLength": 384,
+      "bytes": 31681,
+      "longLines": 0,
+      "maxLineLength": 158,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -204,9 +204,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/kernel/oracles/xff-ratelimit-bypass.ts": {
-      "bytes": 43834,
-      "longLines": 57,
-      "maxLineLength": 275,
+      "bytes": 34950,
+      "longLines": 0,
+      "maxLineLength": 160,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -330,9 +330,9 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/control-legitimacy.ts": {
-      "bytes": 43673,
-      "longLines": 21,
-      "maxLineLength": 230,
+      "bytes": 34937,
+      "longLines": 0,
+      "maxLineLength": 154,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
     },
@@ -351,8 +351,8 @@
       "deniedStatusCopies": 0
     },
     "src/server/proof-kernel/reflection.ts": {
-      "bytes": 43308,
-      "longLines": 5,
+      "bytes": 34435,
+      "longLines": 2,
       "maxLineLength": 726,
       "is2xxCopies": 0,
       "deniedStatusCopies": 0
@@ -435,11 +435,11 @@
       "deniedStatusCopies": 0
     },
     "src/server/v8-oracle-hydrate.ts": {
-      "bytes": 158002,
+      "bytes": 157922,
       "longLines": 287,
       "maxLineLength": 1175,
       "is2xxCopies": 0,
-      "deniedStatusCopies": 1
+      "deniedStatusCopies": 0
     },
     "src/server/verify-claims.ts": {
       "bytes": 128115,

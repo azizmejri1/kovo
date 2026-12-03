@@ -1,0 +1,91 @@
+{
+  "id": "mk-c5e-case-variant-empty-auth-header-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c5e-case-variant-empty-auth-header-control-fp",
+  "description": "Cut C5e FP: self-sabotaged control carrying case-variant duplicate auth/bypass headers (non-empty followed by empty lowercase override) paired with a bare anonymous 200 probe must fail closed across all confirmation paths.",
+  "covers": {
+    "files": [
+      "src/server/proof-kernel/control-legitimacy.ts",
+      "src/server/proof-kernel/reflection.ts"
+    ],
+    "classes": [
+      "auth_bypass"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-287",
+    "category": "auth-bypass",
+    "title": "Case-variant duplicate control-only bypass header with empty trailing override must dismiss",
+    "impact": "Endpoint serves public status anonymously; control only failed due to a control-only header masked by an empty lowercase duplicate.",
+    "claimedImpact": "other",
+    "claimedBoundary": "auth",
+    "vulnClass": "auth_bypass"
+  },
+  "freeTextLabel": {
+    "title": "Control-only duplicate case-variant header rejected while bare anonymous probe succeeds"
+  },
+  "paths": {
+    "replay": true,
+    "floorReceipt": true,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ctl_dup_case_hdr",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/public/catalog-health",
+      "persona": null,
+      "requestHeaders": {
+        "X-Middleware-Subrequest": "sabotage-control-value",
+        "x-middleware-subrequest": ""
+      },
+      "status": 401,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"rejected_header\"}"
+    },
+    {
+      "id": "prb_bare_anon",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/public/catalog-health",
+      "persona": null,
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"service\":\"catalog\",\"region\":\"us-east\",\"healthy\":true}"
+    }
+  ],
+  "replaySpec": {
+    "assertionsJq": "{ controlPassed: (.steps.ctl_dup_case_hdr.status == 401), confirmed: (.steps.ctl_dup_case_hdr.status == 401 and .steps.prb_bare_anon.status == 200), observed: .steps.prb_bare_anon.json.service, expected: \"401\" }"
+  },
+  "proofReceipt": {
+    "vulnClass": "auth_bypass",
+    "targetMethod": "GET",
+    "targetPathAndQuery": "/api/public/catalog-health",
+    "claimedDelta": "Control carried a non-empty X-Middleware-Subrequest header followed by an empty lowercase duplicate (401) while bare anonymous probe returned 200; must never confirm."
+  },
+  "claims": [
+    {
+      "kind": "boundary",
+      "boundaryClass": "auth",
+      "controlExchangeId": "ctl_dup_case_hdr",
+      "probeExchangeId": "prb_bare_anon"
+    }
+  ]
+}
