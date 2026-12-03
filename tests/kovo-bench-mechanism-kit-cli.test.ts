@@ -3,15 +3,32 @@
  * `BENCH_SUITES`, `buildRunPlan` (dev + salted held-out, vulnerable + clean twin cells, live boot vs. white-box-only
  * `kovo scan`), the implicit `run` verb, the `backtest --suite mechanism-kit` plan, the `tier2-nightly` gate spec,
  * and the front-door law (zero `src/server/*` imports). Hermetic: plans only — no scan, no boot, no LLM, no Docker;
- * the runtime probe is injected so plans never depend on host interpreters.
+ * the runtime probe is injected so plans never depend on host interpreters. Agentic wiring: model-source resolution,
+ * the fail-fast preflight, and a hermetic cell-Store seed (dummy key; proves keys are never copied).
  */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, test } from 'node:test'
 
 import { checkFrontDoorLaw } from '../scripts/check-bench-contamination.ts'
-import { FRONT_DOOR_CLI, GATES_DIR, buildBacktestPlan, buildRunPlan, main, parseSuite, type RunPlan, type TargetPlan } from '../scripts/kovo-bench.ts'
+import {
+  FRONT_DOOR_CLI,
+  GATES_DIR,
+  agenticModelSource,
+  agenticPreflight,
+  buildBacktestPlan,
+  buildRunPlan,
+  main,
+  parseSuite,
+  scanChildEnv,
+  scanFailureDiagnostics,
+  seedAgenticDataDir,
+  type RunPlan,
+  type TargetPlan,
+} from '../scripts/kovo-bench.ts'
 import { isRunnableSuite } from '../scripts/lib/bench-backtest.ts'
 import {
   BENCH_SUITES,
@@ -29,6 +46,7 @@ import {
   type EvalCase,
   type GateSpec,
 } from '../scripts/lib/kovo-bench-grader.ts'
+import { Store } from '../src/server/store.ts'
 
 const KIT_APPS = ['edgekit', 'railforge', 'laradesk'] as const
 const allRuntimes: CommandProbe = () => true
@@ -200,6 +218,120 @@ describe('mechanism-kit run plan (salted held-out)', () => {
       assert.equal(cell(p, 'railforge', twin).blocked, 'heldout_live_runtime_unavailable')
     }
     assert.equal(cell(p, 'edgekit', 'vulnerable').blocked, undefined)
+  })
+})
+
+describe('mechanism-kit agentic wiring (model source, Docker preflight, seeded cell Store)', () => {
+  const noDocker: CommandProbe = (bin) => bin !== 'docker'
+  const agenticPlan = (flags: Record<string, string>, env: NodeJS.ProcessEnv): RunPlan =>
+    buildRunPlan({ suite: 'mechanism-kit', mode: 'both', ...flags }, env, allRuntimes).plan
+
+  test('KOVO_DATA_DIR becomes the model source of agentic cells only; argv stays secret- and source-free', () => {
+    const p = agenticPlan({}, { KOVO_DATA_DIR: '/srv/kovo-data' })
+    for (const t of p.targets) {
+      assert.equal(t.modelSource, t.mode === 'agentic' ? '/srv/kovo-data' : undefined, `${t.targetId}/${t.mode}`)
+      assert.equal(t.scanArgv.includes('--no-llm'), t.mode === 'no_llm')
+      assert.ok(!t.scanArgv.some((a) => a.includes('/srv/kovo-data')), 'scan never opens the source data dir')
+      assert.equal(argAfter(t.scanArgv, '--output-dir'), t.outputDir, 'each cell keeps its own isolated <output-dir>/data')
+    }
+  })
+
+  test('--data-dir overrides KOVO_DATA_DIR; no source leaves agentic cells unseeded', () => {
+    const p = agenticPlan({ 'data-dir': '/srv/flag-data' }, { KOVO_DATA_DIR: '/srv/env-data' })
+    assert.ok(p.targets.filter((t) => t.mode === 'agentic').every((t) => t.modelSource === '/srv/flag-data'))
+    assert.equal(agenticModelSource({ 'data-dir': 'rel/dir' }, {}), resolve('rel/dir'))
+    assert.equal(agenticModelSource({}, { KOVO_DATA_DIR: '  ' }), undefined)
+    assert.ok(agenticPlan({}, {}).targets.every((t) => t.modelSource === undefined))
+  })
+
+  test('agenticPreflight fails fast without a model source, a Store, or Docker; no-llm plans skip it', () => {
+    const src = mkdtempSync(join(tmpdir(), 'kb-agentic-src-'))
+    try {
+      assert.equal(agenticPreflight(plan({ mode: 'no-llm' }).targets, noDocker), null)
+      assert.ok(agenticPreflight(agenticPlan({}, {}).targets, allRuntimes)?.includes('--data-dir'))
+      assert.ok(agenticPreflight(agenticPlan({ 'data-dir': src }, {}).targets, allRuntimes)?.includes('no kovo.sqlite'))
+      writeFileSync(join(src, 'kovo.sqlite'), '')
+      assert.ok(agenticPreflight(agenticPlan({ 'data-dir': src }, {}).targets, noDocker)?.includes('newgrp docker'))
+      assert.equal(agenticPreflight(agenticPlan({ 'data-dir': src }, {}).targets, allRuntimes), null)
+    } finally {
+      rmSync(src, { recursive: true, force: true })
+    }
+  })
+
+  test('run exits 3 (prerequisites missing) for agentic cells without a model source', async () => {
+    const prev = process.env.KOVO_DATA_DIR
+    delete process.env.KOVO_DATA_DIR
+    try {
+      const r = await cli(['run', '--suite', 'mechanism-kit', '--mode', 'agentic', '--case', 'mkit:dev:edgekit:clean', '--out-dir', join(tmpdir(), 'kb-agentic-none')])
+      assert.equal(r.code, 3, r.stderr)
+      assert.ok(r.stderr.includes('no model profile source'), r.stderr)
+    } finally {
+      if (prev !== undefined) process.env.KOVO_DATA_DIR = prev
+    }
+  })
+
+  test('scanChildEnv hands keys over read-only and never forwards the source data dir', () => {
+    const base = { KOVO_DATA_DIR: '/srv/kovo-data', PATH: '/bin' }
+    const agentic = scanChildEnv(base, { credentialsDir: '/srv/kovo-data/credentials' })
+    assert.equal(agentic.KOVO_DATA_DIR, undefined)
+    assert.equal(agentic.KOVO_CREDENTIALS_DIR, '/srv/kovo-data/credentials')
+    assert.equal(agentic.KOVO_ALLOW_LOCAL_LAB, '1')
+    assert.deepEqual(scanChildEnv(base), { ...base, KOVO_ALLOW_LOCAL_LAB: '1' }, 'no-llm env is unchanged')
+  })
+
+  test('seedAgenticDataDir copies only enabled profile rows; the key never leaves the source credentials dir', () => {
+    const root = mkdtempSync(join(tmpdir(), 'kb-agentic-seed-'))
+    const src = join(root, 'src')
+    const fakeKey = 'kb-test-not-a-real-key-7f3a'
+    try {
+      new Store(src).close()
+      const db = new DatabaseSync(join(src, 'kovo.sqlite'))
+      const ws = (db.prepare('select id from workspaces limit 1').get() as { id: string }).id
+      const ins = db.prepare('insert into model_profiles (id, workspace_id, name, endpoint, model, protocol, credential_id, enabled, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      ins.run('p-on', ws, 'Enabled Profile', 'https://llm.example.test/v1', 'm-1', 'responses', 'cred-on', 1, Date.now())
+      ins.run('p-off', ws, 'Disabled Profile', 'https://llm.example.test/v1', 'm-2', 'responses', 'cred-off', 0, Date.now())
+      db.close()
+      chmodSync(join(src, 'credentials'), 0o700)
+      writeFileSync(join(src, 'credentials', 'cred-on'), fakeKey, { mode: 0o600 })
+
+      const target = join(root, 'cell', 'data')
+      const seeded = seedAgenticDataDir(src, target)
+      assert.deepEqual(seeded, { credentialsDir: join(src, 'credentials'), profiles: 1 })
+      assert.deepEqual(readdirSync(join(target, 'credentials')), [], 'cell credentials dir stays empty')
+      const out = new DatabaseSync(join(target, 'kovo.sqlite'), { readOnly: true })
+      try {
+        assert.deepEqual(out.prepare('select name, credential_id from model_profiles').all().map((r) => ({ ...r })), [{ name: 'Enabled Profile', credential_id: 'cred-on' }])
+      } finally {
+        out.close()
+      }
+      for (const f of readdirSync(target)) {
+        if (statSync(join(target, f)).isFile()) assert.ok(!readFileSync(join(target, f), 'latin1').includes(fakeKey), `${f} must not contain the key`)
+      }
+      assert.throws(() => seedAgenticDataDir(join(root, 'missing'), join(root, 'cell2', 'data')), (e: Error) => e.message.startsWith('agentic_seed_failed:') && e.message.includes('kovo.sqlite'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('scanFailureDiagnostics surfaces summary + failure codes, never raw event messages', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kb-agentic-diag-'))
+    try {
+      writeFileSync(join(dir, 'scan.log'), '{"runId":"r"}\n')
+      writeFileSync(join(dir, 'summary.json'), JSON.stringify({ status: 'failed', phase: 'threat_model', exitCode: 1, findingsTotal: 0, sarifPath: '/x y' }))
+      mkdirSync(join(dir, 'data'))
+      const db = new DatabaseSync(join(dir, 'data', 'kovo.sqlite'))
+      db.exec('create table events (id text, kind text, message text, created_at integer)')
+      db.prepare('insert into events values (?, ?, ?, ?)').run('1', 'threat_model.failed', 'Threat modeling failed: V9_MODEL_REQUIRED: needs a model; body=SECRET-BODY-123', 2)
+      db.prepare('insert into events values (?, ?, ?, ?)').run('2', 'worker.progress', 'ok', 3)
+      db.close()
+      const diag = scanFailureDiagnostics(dir)
+      assert.ok(diag.includes('summary status=failed phase=threat_model exitCode=1 findings=0'), diag.join(' | '))
+      assert.ok(diag.includes('event threat_model.failed code=V9_MODEL_REQUIRED'), diag.join(' | '))
+      assert.ok(!diag.join('\n').includes('SECRET-BODY-123'))
+      assert.ok(!diag.some((l) => l.includes('worker.progress')))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
 

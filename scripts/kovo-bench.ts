@@ -20,11 +20,12 @@
  * Output is structured metrics only (counts, recall, FP counts, gate reasons): never finding bodies, advisory ids,
  * expected selectors, credentials, or the held-out salt.
  */
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process'
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
 
 import { loadAdvisoryManifest } from '../benchmarks/advisory-replay/manifest.ts'
 import { formatContaminationReport, runBenchContaminationChecks } from './check-bench-contamination.ts'
@@ -212,6 +213,11 @@ export interface TargetPlan {
    * the cell is a white-box-only `kovo scan --repo` (no `--local-lab`, no origin). Value is the runtime skip reason.
    */
   liveSkipped?: string
+  /**
+   * Agentic cells: the Kovo data dir (`--data-dir` / `$KOVO_DATA_DIR`) whose enabled model profiles seed this cell's
+   * isolated `<outputDir>/data` Store before the scan (profile rows only; keys are read in place, never copied).
+   */
+  modelSource?: string
 }
 
 export interface RunPlan {
@@ -299,6 +305,15 @@ export function mechanismKitTargetPlan(
   return plan
 }
 
+/**
+ * Model-profile source for agentic cells: `--data-dir` wins over `$KOVO_DATA_DIR`. `kovo scan` always opens a fresh
+ * Store under `<output-dir>/data`, so without a seeded profile every live scan fails fast with `V9_MODEL_REQUIRED`.
+ */
+export function agenticModelSource(flags: Flags, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = (str(flags, 'data-dir') ?? env.KOVO_DATA_DIR)?.trim()
+  return raw ? resolve(raw) : undefined
+}
+
 export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env, probe: CommandProbe = probeCommand): { plan: RunPlan; cases: EvalCase[] } {
   const suite = parseSuite(need(flags, 'suite'))
   // `--tier` defaults to the suite's own tier; an explicit one must agree with it.
@@ -361,6 +376,8 @@ export function buildRunPlan(flags: Flags, env: NodeJS.ProcessEnv = process.env,
       }
     }
   }
+  const modelSource = agenticModelSource(flags, env)
+  if (modelSource) for (const t of targets) if (t.mode === 'agentic') t.modelSource = modelSource
   return {
     cases,
     plan: { schema: 'kovo-bench-plan/v1', tier, suite, split, modes, seed, heldoutSaltPresent: saltPresent, frontDoor: FRONT_DOOR_CLI, frontDoorNodeFlags: FRONT_DOOR_NODE_FLAGS, targets, excludedApps },
@@ -563,6 +580,122 @@ function terminateLiveChildren(): void {
 }
 
 /**
+ * Fail-fast prerequisites for agentic cells (exit 3, never an inert run): a model-profile source with a Kovo Store,
+ * and a reachable Docker daemon (`kovo scan` runs specialist worker sessions in the Docker worker backend).
+ */
+export function agenticPreflight(targets: readonly TargetPlan[], probe: CommandProbe = probeCommand): string | null {
+  const agentic = targets.filter((t) => t.mode === 'agentic' && !t.blocked)
+  if (agentic.length === 0) return null
+  const missing = agentic.filter((t) => !t.modelSource)
+  if (missing.length > 0) {
+    return `${missing.length} agentic cell(s) have no model profile source: pass --data-dir <kovo-data-dir> or set KOVO_DATA_DIR `
+      + 'to a Kovo data dir with an enabled model profile (or run --mode no-llm)'
+  }
+  for (const src of new Set(agentic.map((t) => t.modelSource!))) {
+    if (!existsSync(join(src, 'kovo.sqlite'))) return `agentic model source has no kovo.sqlite: ${src}`
+  }
+  if (!probe('docker', ['info', '--format', '{{.ServerVersion}}'])) {
+    return "agentic cells need the Docker worker backend but the Docker daemon is unreachable; run under `newgrp docker -c '<command>'`"
+  }
+  return null
+}
+
+/** Child `node -e` program: seeds one cell Store via the product's own `prepareIsolatedDataDir` (inputs via env). */
+const SEED_SCRIPT = [
+  "const m = await import(process.env.KOVO_BENCH_SEED_MODULE);",
+  'try {',
+  '  const r = m.prepareIsolatedDataDir({ sourceDataDir: process.env.KOVO_BENCH_SEED_SOURCE, targetDir: process.env.KOVO_BENCH_SEED_TARGET });',
+  "  process.stdout.write('KOVO_BENCH_SEEDED ' + JSON.stringify({ credentialsDir: r.credentialsDir, profiles: r.profileNames.length }) + String.fromCharCode(10));",
+  '} catch (e) {',
+  "  process.stdout.write('KOVO_BENCH_SEED_ERROR ' + JSON.stringify(String(e && e.message || e).slice(0, 240)) + String.fromCharCode(10));",
+  '  process.exitCode = 1;',
+  '}',
+].join(' ')
+
+/**
+ * Seeds `targetDir` (the cell's `<outputDir>/data`, which `kovo scan` opens) with ONLY the enabled `model_profiles`
+ * rows + workspace identity of `sourceDataDir`. Runs in a child process so this harness keeps zero `src/server`
+ * imports (front-door law). Keys are never copied or symlinked: the returned `credentialsDir` is the real host
+ * credentials dir, handed to the scan read-only via `KOVO_CREDENTIALS_DIR`.
+ */
+export function seedAgenticDataDir(sourceDataDir: string, targetDir: string, productRoot: string = REPO_ROOT): { credentialsDir: string; profiles: number } {
+  const seeder = join(productRoot, 'scripts', 'benchmark-realistic.ts')
+  if (!existsSync(seeder)) throw new Error('agentic_seed_unavailable: product checkout has no scripts/benchmark-realistic.ts')
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', SEED_SCRIPT], {
+    cwd: productRoot,
+    env: { ...process.env, KOVO_BENCH_SEED_MODULE: pathToFileURL(seeder).href, KOVO_BENCH_SEED_SOURCE: sourceDataDir, KOVO_BENCH_SEED_TARGET: targetDir },
+    encoding: 'utf8',
+    timeout: 120_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const lines = (r.stdout ?? '').split('\n')
+  const ok = lines.find((l) => l.startsWith('KOVO_BENCH_SEEDED '))
+  if (r.status === 0 && ok) return JSON.parse(ok.slice('KOVO_BENCH_SEEDED '.length)) as { credentialsDir: string; profiles: number }
+  const err = lines.find((l) => l.startsWith('KOVO_BENCH_SEED_ERROR '))
+  const reason = err ? String(JSON.parse(err.slice('KOVO_BENCH_SEED_ERROR '.length))) : r.error ? r.error.message : `seed child exited ${r.status ?? r.signal}`
+  throw new Error(`agentic_seed_failed: ${reason.slice(0, 240)}`)
+}
+
+/**
+ * Scan child env. Agentic cells read model keys in place via `KOVO_CREDENTIALS_DIR`; `KOVO_DATA_DIR` (the model
+ * source) is dropped so the scan can never open, lock, or write the operator's data dir.
+ */
+export function scanChildEnv(base: NodeJS.ProcessEnv, seeded?: { credentialsDir: string }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, KOVO_ALLOW_LOCAL_LAB: '1' }
+  if (seeded) {
+    delete env.KOVO_DATA_DIR
+    env.KOVO_CREDENTIALS_DIR = seeded.credentialsDir
+  }
+  return env
+}
+
+const SAFE_TOKEN_RE = /^[A-Za-z0-9_.:-]{1,64}$/
+const ERROR_CODE_RE = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/
+const FAILURE_EVENT_SQL = "select kind, message from events where kind like '%failed' or kind like '%unconfigured' or kind like '%.error' "
+  + 'order by created_at desc limit 3'
+
+/**
+ * Structured reasons for a failed scan, safe for stderr: `[kovo]` log lines, the enum fields of `summary.json`, and
+ * the kind + error code (e.g. `V9_MODEL_REQUIRED`) of the latest failure events in the cell Store. Never raw event
+ * messages, provider error bodies, or response bodies.
+ */
+export function scanFailureDiagnostics(outputDir: string): string[] {
+  const out: string[] = []
+  const safe = (v: unknown): string => (typeof v === 'number' || (typeof v === 'string' && SAFE_TOKEN_RE.test(v)) ? String(v) : '?')
+  try {
+    const log = readFileSync(join(outputDir, 'scan.log'), 'utf8')
+    out.push(...log.split('\n').filter((l) => l.startsWith('[kovo]')).slice(0, 3).map((l) => l.slice(0, 200)))
+  } catch (err) {
+    out.push(`scan.log unavailable (${(err as NodeJS.ErrnoException).code ?? 'read_error'})`)
+  }
+  const summaryPath = join(outputDir, 'summary.json')
+  if (existsSync(summaryPath)) {
+    try {
+      const s = readJson(summaryPath) as Record<string, unknown>
+      out.push(`summary status=${safe(s.status)} phase=${safe(s.phase)} exitCode=${safe(s.exitCode)} findings=${safe(s.findingsTotal)}`)
+    } catch {
+      out.push('summary.json unreadable')
+    }
+  }
+  const dbPath = join(outputDir, 'data', 'kovo.sqlite')
+  if (existsSync(dbPath)) {
+    let db: DatabaseSync | undefined
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      for (const row of db.prepare(FAILURE_EVENT_SQL).all() as Array<{ kind: unknown; message: unknown }>) {
+        const code = typeof row.message === 'string' ? row.message.match(ERROR_CODE_RE)?.[0] : undefined
+        out.push(`event ${safe(row.kind)}${code ? ` code=${code}` : ''}`)
+      }
+    } catch (err) {
+      out.push(`store events unavailable (${(err as { code?: string }).code ?? 'sqlite_error'})`)
+    } finally {
+      db?.close()
+    }
+  }
+  return out
+}
+
+/**
  * Runs one target. `productRoot` is the checkout whose `scripts/cli.ts` is the product under test (REPO_ROOT for
  * `run`; an ephemeral worktree per ref for `backtest`); app launchers and harness paths always stay in REPO_ROOT.
  */
@@ -585,11 +718,16 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
         for (const p of app.personas) argv.push('--persona', p)
       }
     }
+    let seeded: { credentialsDir: string } | undefined
+    if (t.mode === 'agentic') {
+      if (!t.modelSource) throw new Error('agentic_model_source_missing: pass --data-dir or set KOVO_DATA_DIR')
+      seeded = seedAgenticDataDir(t.modelSource, join(t.outputDir, 'data'), productRoot)
+    }
     // FRONT DOOR: `kovo scan` as a subprocess; never an in-process engine import.
     const logFd = openSync(join(t.outputDir, 'scan.log'), 'w', 0o600)
     let code: number
     try {
-      const scan = spawn(process.execPath, [...FRONT_DOOR_NODE_FLAGS, ...argv], { cwd: productRoot, env: { ...process.env, KOVO_ALLOW_LOCAL_LAB: '1' }, stdio: ['ignore', logFd, logFd] })
+      const scan = spawn(process.execPath, [...FRONT_DOOR_NODE_FLAGS, ...argv], { cwd: productRoot, env: scanChildEnv(process.env, seeded), stdio: ['ignore', logFd, logFd] })
       liveChildren.add(scan)
       try {
         code = await waitForExit(scan, (timeoutSec + 180) * 1000)
@@ -601,9 +739,8 @@ async function executeTarget(t: TargetPlan, timeoutSec: number, productRoot: str
     }
     run.status = code === 0 || code === 2 ? 'completed' : code === 124 ? 'timeout' : 'error'
     if (run.status !== 'completed') {
-      // Short `[kovo]`-prefixed diagnostics only (never raw bodies); the full log stays in the 0600 scan.log.
-      const diag = readFileSync(join(t.outputDir, 'scan.log'), 'utf8').split('\n').filter((l) => l.startsWith('[kovo]')).slice(0, 3)
-      for (const line of diag) console.error(`[kovo-bench]   scan: ${line.slice(0, 200)}`)
+      // Structured reasons only (never raw bodies); the full log stays in the 0600 scan.log.
+      for (const line of scanFailureDiagnostics(t.outputDir)) console.error(`[kovo-bench]   scan: ${line}`)
     }
     const sarifs = readdirSync(t.outputDir).filter((n) => n.endsWith('.sarif.json'))
     for (const n of sarifs) run.findings.push(...sarifToFindings(readJson(join(t.outputDir, n))))
@@ -651,6 +788,11 @@ async function cmdRun(flags: Flags): Promise<number> {
   }
   if (plan.split === 'frozen_heldout' && SEEDED_SUITES.includes(plan.suite) && !plan.heldoutSaltPresent) {
     console.error(`[kovo-bench] held-out runs require ${HELDOUT_SALT_ENV} (>= 16 chars) in the environment`)
+    return 3
+  }
+  const agenticBlocker = agenticPreflight(plan.targets)
+  if (agenticBlocker) {
+    console.error(`[kovo-bench] ${agenticBlocker}`)
     return 3
   }
   const outRoot = str(flags, 'out-dir') ?? dirname(plan.targets[0]?.outputDir ?? join(tmpdir(), 'kovo-bench', 'x'))
@@ -1034,7 +1176,7 @@ function cmdCalibrate(flags: Flags): number {
 // ---------------------------------------------------------------------------------------------------------------
 
 /** `run` flags passed through to each leg's per-suite run plan (tier and out-dir are derived per suite/leg). */
-const BACKTEST_PASSTHROUGH_FLAGS = ['mode', 'split', 'seed', 'case', 'timeout-sec', 'budget-usd', 'checkout-root'] as const
+const BACKTEST_PASSTHROUGH_FLAGS = ['mode', 'split', 'seed', 'case', 'timeout-sec', 'budget-usd', 'checkout-root', 'data-dir'] as const
 
 function backtestRunFlags(suite: BenchSuite, flags: Flags, legOutDir: string): Flags {
   const out: Flags = { tier: String(SUITE_TIER[suite]), suite, 'out-dir': join(legOutDir, suite) }
@@ -1119,6 +1261,14 @@ async function cmdBacktest(flags: Flags): Promise<number> {
     console.error(`[kovo-bench] held-out backtests require ${HELDOUT_SALT_ENV} (>= 16 chars) in the environment`)
     return 3
   }
+  if (plan.modes.includes('agentic')) {
+    const blocker = agenticPreflight(plan.suites.filter((sp) => isRunnableSuite(sp.suite))
+      .flatMap((sp) => buildRunPlan(backtestRunFlags(sp.suite, flags, plan.legs[0].outDir)).plan.targets))
+    if (blocker) {
+      console.error(`[kovo-bench] ${blocker}`)
+      return 3
+    }
+  }
   const outRoot = dirname(plan.legs[0].outDir)
   const worktreeRoot = mkdtempSync(join(tmpdir(), 'kovo-backtest-'))
   const legs = plan.legs.map((l) => legPlan(l.role, l.ref, l.sha, worktreeRoot, outRoot, l.productCli))
@@ -1141,7 +1291,9 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
 
   run      [--tier <2|3>] --suite <multihop-v2|mechanism-kit|advisory-replay> [--mode no-llm|agentic|both] [--split dev|heldout]
            [--case <id|target|app>] [--seed <n>] [--timeout-sec <n>] [--budget-usd <n>] [--out-dir <dir>]
-           [--checkout-root <dir>] [--dry-run]
+           [--checkout-root <dir>] [--data-dir <kovo-data-dir>] [--dry-run]
+           agentic cells seed each scan's Store with the enabled model profiles of --data-dir (default $KOVO_DATA_DIR;
+           keys read in place via KOVO_CREDENTIALS_DIR, never copied) and need Docker (newgrp docker -c '<command>')
   grade    --suite <...> --findings <findings.json> --out <report.json> [--split dev|heldout] [--mode no-llm|agentic|both]
   gate     --spec ${GATES_DIR}/<gate>.json --report <report.json> [--evidence <json>] [--ledger <path>]
   ledger   --summary | --append --report <report.json>   [--ledger <path>] [--git-sha <sha>]
@@ -1155,7 +1307,7 @@ export const USAGE = `kovo-bench — unified front-door benchmark CLI (scans onl
            saturated packs; exits 1 on ${SYNTHETIC_DRIFT_ALARM}
   backtest [--baseline <ref> (default ${DEFAULT_BACKTEST_BASELINE_REF})] [--candidate <ref> (default ${DEFAULT_BACKTEST_CANDIDATE_REF})]
            [--suite mechanism-kit|advisory-replay|multihop-v2[,...]] [--mode no-llm|agentic|both] [--split dev|heldout]
-           [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--json] [--dry-run]
+           [--out-dir <dir>] [--evidence-out <json>] [--checkout-root <dir>] [--data-dir <dir>] [--json] [--dry-run]
            G1 gate: candidate harness + grader vs. 'kovo scan' at both refs in ephemeral worktrees (always removed);
            PASS iff candidate recall >= baseline recall and candidate FP == 0 (incl. clean twins)
 
