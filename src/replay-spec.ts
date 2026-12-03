@@ -1008,15 +1008,21 @@ export interface VerifiedReplaySpecSummary {
   scriptSha256?: string
 }
 
-/** Canonical allowlist mapping declarative spec kinds to the floor recipes permitted to confirm them. */
+/**
+ * Canonical allowlist mapping declarative spec kinds to the floor recipes permitted to confirm them.
+ * Mirrors the kernel's `KERNEL_ALLOWED_RECIPES_BY_SPEC_KIND` (`kernel/support/conversion-guards.ts`):
+ * the retired `race_burst` floor recipe (PR-K1) is NOT an active runtime-verified recipe, so old
+ * persisted `race_burst` envelopes summarize as `legacy`. The `race_burst` spec kind stays valid and
+ * is confirmed by `conserved_balance`.
+ */
 export const ALLOWED_RECIPES_BY_SPEC_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
   browser_chain: new Set(['browser_sink']),
   sql_boolean_diff: new Set(['boolean_or_timing']),
   sql_time_diff: new Set(['boolean_or_timing']),
-  race_burst: new Set(['conserved_balance', 'race_burst']),
+  race_burst: new Set(['conserved_balance']),
   http_chain: new Set([
     'access_boundary', 'persisted_mutation', 'boolean_or_timing', 'oob_callback',
-    'race_burst', 'disclosure', 'redirect', 'injection_fingerprint', 'conserved_balance',
+    'disclosure', 'redirect', 'injection_fingerprint', 'conserved_balance',
   ]),
 }
 

@@ -324,7 +324,7 @@ validate_args() {
 print_plan() {
   local key_desc base_desc hash="" images_desc persona_desc persona_args_desc feature_flags feature_desc
   feature_flags="$(oss_feature_flags)"
-  feature_desc="${feature_flags:-none (v10 Phase 2 engine flags default OFF)}"
+  feature_desc="${feature_flags:-default-ON (KOVO_V10_LEAD_MARKET, KOVO_V10_MATRIX_SWEEP, KOVO_V10_POLICY_LEADS, KOVO_V9_BROWSER_DISCOVERY; set =0 to opt out)}"
   if [[ "$OSS_PERSONAS" == 4 ]] && declare -F seed_four_personas >/dev/null; then
     persona_desc="4-persona matrix (${OSS_PERSONA_MATRIX[*]}) via seed_four_personas"
   elif [[ "$OSS_PERSONAS" == 4 ]]; then
