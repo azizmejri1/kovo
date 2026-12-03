@@ -153,14 +153,37 @@ test('package.json: @kovo-sh/cli, ESM, Node >=20.11, zero deps, no lifecycle scr
   for (const f of pkg.files) assert.ok(existsSync(join(PKG_DIR, f)), `published path ${f} must exist`)
 })
 
-test('npm publish --dry-run --offline: exits 0 with zero `npm warn publish` (nothing for npm to auto-correct)', () => {
-  // --offline keeps this hermetic (no registry auth/version lookups) while still running npm's manifest fixer.
-  const res = spawnSync('npm', ['publish', '--dry-run', '--offline', '--ignore-scripts'], { cwd: PKG_DIR, encoding: 'utf8', timeout: 60_000 })
-  const out = `${res.stdout ?? ''}\n${res.stderr ?? ''}`
-  assert.equal(res.error, undefined, `npm publish --dry-run could not run: ${res.error?.message}`)
-  assert.equal(res.status, 0, `npm publish --dry-run --offline failed:\n${out}`)
-  const warnings = out.split('\n').filter(line => /npm warn publish/i.test(line))
-  assert.deepEqual(warnings, [], `unexpected npm publish warnings:\n${warnings.join('\n')}`)
+test('npm pkg fix: packages/cli/package.json has nothing for npm to auto-correct (hermetic, no registry auth)', t => {
+  // `npm publish --dry-run` warns "requires you to be logged in" on unauthenticated CI runners, so run
+  // npm's manifest fixer (the same normalizer publish uses) on a temp copy with an empty HOME/userconfig.
+  const tmpHome = mkdtempSync(join(tmpdir(), 'kovo-cli-npm-home-'))
+  const tmpPkg = mkdtempSync(join(tmpdir(), 'kovo-cli-npm-pkg-'))
+  t.after(() => {
+    rmSync(tmpHome, { recursive: true, force: true })
+    rmSync(tmpPkg, { recursive: true, force: true })
+  })
+  const env = { ...process.env, HOME: tmpHome, NPM_CONFIG_USERCONFIG: '/dev/null' }
+  const original = readFileSync(join(PKG_DIR, 'package.json'), 'utf8')
+  mkdirSync(join(tmpPkg, 'bin'))
+  writeFileSync(join(tmpPkg, 'bin', 'kovo.mjs'), readFileSync(BIN))
+  const manifest = join(tmpPkg, 'package.json')
+  const pkgFix = () => {
+    const res = spawnSync('npm', ['pkg', 'fix', '--offline', '--ignore-scripts'], { cwd: tmpPkg, env, encoding: 'utf8', timeout: 60_000 })
+    assert.equal(res.error, undefined, `npm pkg fix could not run: ${res.error?.message}`)
+    assert.equal(res.status, 0, `npm pkg fix failed:\n${res.stdout ?? ''}\n${res.stderr ?? ''}`)
+  }
+
+  // 1+2. The real manifest survives `npm pkg fix` unchanged (byte-for-byte and structurally).
+  writeFileSync(manifest, original)
+  pkgFix()
+  const fixed = readFileSync(manifest, 'utf8')
+  assert.deepEqual(JSON.parse(fixed), pkg, 'npm pkg fix rewrote packages/cli/package.json fields')
+  assert.equal(fixed, original, 'npm pkg fix changed packages/cli/package.json bytes')
+
+  // Sensitivity check: a leading `./` on bin.kovo IS rewritten, so the assertion above is meaningful.
+  writeFileSync(manifest, JSON.stringify({ ...pkg, bin: { kovo: './bin/kovo.mjs' } }, null, 2) + '\n')
+  pkgFix()
+  assert.deepEqual(JSON.parse(readFileSync(manifest, 'utf8')).bin, { kovo: 'bin/kovo.mjs' }, 'npm pkg fix must normalize ./bin/kovo.mjs')
 })
 
 test('bundled assets + LICENSE are byte-identical to the repo copies', () => {
