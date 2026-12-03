@@ -4,7 +4,7 @@
  * org-scaled hypothesis cap, and the bounded model-turn retry. Strictly defensive QA framing; zero `RegExp`.
  */
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor, WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS } from '../run-safety-budgets.ts'
+import { resolveObligationScaledHypothesisCap, resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor, WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS } from '../run-safety-budgets.ts'
 import type { CodeGuidedHypothesis, HypothesisEvidenceSource, VerificationHint } from './whitebox-app-auditor.ts'
 import { dossierLocationKey } from './whitebox-shard-paths.ts'
 
@@ -12,7 +12,12 @@ import { dossierLocationKey } from './whitebox-shard-paths.ts'
 const ORG_HYPOTHESIS_APP_THRESHOLD = 10, ORG_HYPOTHESES_PER_APP = 3, HARD_ORG_MAX_HYPOTHESES = 60
 /** One bounded re-issue of a thrown shard / chunk turn (stall timeout, dropped stream) before it is reported `driver_error`. */
 const MAX_TURN_RETRIES = 1
-const EVIDENCE_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = { sca_config: 4, sibling_diff: 3, static_matrix: 2, llm_audit: 1 }
+/**
+ * Evidence tiers. v10 `data_access_obligation` (host-derived, code-audit work) leads; when a candidate pool carries any
+ * obligation, `sca_config` lockfile leads are demoted BELOW `llm_audit` at selection time (see
+ * {@link deduplicateAndSelectDossiers}) so dependency leads never starve code-audit obligations.
+ */
+const EVIDENCE_RANK: Readonly<Record<HypothesisEvidenceSource, number>> = { data_access_obligation: 5, sca_config: 4, sibling_diff: 3, static_matrix: 2, llm_audit: 1 }
 const SEVERITY_RANK: Readonly<Record<string, number>> = { critical: 4, high: 3, medium: 2, low: 1 }
 /** Sibling-guard anomaly kinds that prove a whole auth/gateway hop is absent (lead their severity band). */
 const MISSING_GUARD_HOP_KINDS: ReadonlySet<string> = new Set(['missing_gateway_vs_siblings', 'missing_auth_vs_siblings'])
@@ -35,13 +40,13 @@ export interface RankableDossier {
   readonly evidenceSource?: HypothesisEvidenceSource; readonly anomalyKind?: string; readonly authStrength?: string
 }
 
-/** Evidence tier: `sca_config` 4 > `sibling_diff` 3 > `static_matrix` 2 > `llm_audit` 1; a bare sibling anomaly (no source) is `sibling_diff`. */
+/** Evidence tier: `data_access_obligation` 5 > `sca_config` 4 > `sibling_diff` 3 > `static_matrix` 2 > `llm_audit` 1; a bare sibling anomaly (no source) is `sibling_diff`. */
 export function dossierEvidenceTier(h: RankableDossier): number {
   if (h.evidenceSource && h.evidenceSource in EVIDENCE_RANK) return EVIDENCE_RANK[h.evidenceSource]
   return h.anomalyKind ? EVIDENCE_RANK.sibling_diff : 0
 }
 
-/** True for host-derived deterministic leads (`sca_config` confirmed config match / `sibling_diff` anomaly). */
+/** True for host-derived deterministic leads (`data_access_obligation` / `sca_config` confirmed config match / `sibling_diff` anomaly). */
 export function isDeterministicDossier(h: RankableDossier): boolean {
   return dossierEvidenceTier(h) >= EVIDENCE_RANK.sibling_diff
 }
@@ -103,7 +108,12 @@ export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[
   })
   const rank = (a: CodeGuidedHypothesis, b: CodeGuidedHypothesis): number =>
     (b.priority ?? 0) - (a.priority ?? 0) || (EVIDENCE_RANK[b.evidenceSource] - EVIDENCE_RANK[a.evidenceSource]) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)
-  const det = list.filter((_, i) => isDet[i]).sort((a, b) => compareDossiersDeterministicFirst(a, b) || (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)), llm = list.filter((_, i) => !isDet[i]).sort(rank)
+  const bySummary = (a: CodeGuidedHypothesis, b: CodeGuidedHypothesis): number => (a.summary < b.summary ? -1 : a.summary > b.summary ? 1 : 0)
+  const detAll = list.filter((_, i) => isDet[i]).sort((a, b) => compareDossiersDeterministicFirst(a, b) || bySummary(a, b))
+  // v10: with code-audit obligations in the pool, lockfile `sca_config` leads lose their reservation and rank below `llm_audit`.
+  const obligationMode = list.some(h => h.evidenceSource === 'data_access_obligation')
+  const demotedSca = obligationMode ? detAll.filter(h => h.evidenceSource === 'sca_config') : []
+  const det = detAll.filter(h => !demotedSca.includes(h)), llm = [...list.filter((_, i) => !isDet[i]).sort(rank), ...demotedSca]
   // Fair per-app share: no app holds > maxAppShare of the TOTAL cap while another app still has a lead waiting (det + LLM).
   const limit = Math.max(0, Math.floor(cap)), appOf = (h: CodeGuidedHypothesis): string | undefined => h.appId, perApp: Record<string, number> = {}
   const fair = { maxKeyShare: WHITEBOX_HYPOTHESIS_CAP_DEFAULTS.maxAppShare, shareBase: limit }
@@ -117,9 +127,18 @@ export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[
 /**
  * Hypothesis cap for a sharded audit: the repo/budget-scaled {@link resolveWhiteBoxHypothesisCap}, raised to
  * `min(60, units * 3)` for multi-app orgs (> 10 units) only when no explicit / env cap is set and the run budget
- * is not what bounds the base cap (a budget-bound cap is never raised).
+ * is not what bounds the base cap (a budget-bound cap is never raised); then v10 scales it with unsatisfied
+ * data-access obligations ({@link resolveObligationScaledHypothesisCap}: up to 80 by default, OOM ceiling 150).
  */
 export function resolveShardedHypothesisCap(input: {
+  readonly appCount: number; readonly budgetUsd?: number; readonly explicit?: number; readonly env?: Readonly<Record<string, string | undefined>>
+  readonly obligationCount?: number
+}): number {
+  const base = resolveOrgHypothesisCap(input)
+  return resolveObligationScaledHypothesisCap({ baseCap: base, obligationCount: input.obligationCount ?? 0, budgetUsd: input.budgetUsd, explicit: input.explicit, env: input.env }).cap
+}
+
+function resolveOrgHypothesisCap(input: {
   readonly appCount: number; readonly budgetUsd?: number; readonly explicit?: number; readonly env?: Readonly<Record<string, string | undefined>>
 }): number {
   const repoCount = Math.max(1, input.appCount)
