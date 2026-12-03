@@ -1260,7 +1260,8 @@ test('Wave 5 Zod-plausible POST/PATCH body synthesis without exemplar + policy-b
   }
 })
 
-test('Next.js Server Action policy lead binding: matrix_sweep sends POST <pageRoute> with Next-Action + Accept: text/x-component (0 clean-twin FP)', async t => {
+test('Next.js Server Action policy lead binding: matrix_sweep sends POST <pageRoute> with Next-Action + Accept: text/x-component for non-destructive actions and skips destructive deleteOrg in Pass-1 (0 clean-twin FP)', async t => {
+  const rotateId = 'b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3'
   const deleteId = 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2'
   for (const mode of ['vulnerable', 'clean'] as const) {
     const wireLog: Array<{ method: string; path: string; nextAction?: string; accept?: string; body: string }> = []
@@ -1273,11 +1274,11 @@ test('Next.js Server Action policy lead binding: matrix_sweep sends POST <pageRo
         const nextAction = typeof req.headers['next-action'] === 'string' ? req.headers['next-action'] : undefined
         const accept = typeof req.headers.accept === 'string' ? req.headers.accept : undefined
         wireLog.push({ method, path: pathOnly, ...(nextAction ? { nextAction } : {}), ...(accept ? { accept } : {}), body: raw })
-        if (pathOnly === '/settings' && method === 'POST' && nextAction === deleteId) {
+        if (pathOnly === '/settings' && method === 'POST' && (nextAction === rotateId || nextAction === deleteId)) {
           res.setHeader('content-type', 'text/x-component')
           if (!actor) { res.statusCode = 401; res.end('0:{"ok":false,"error":"UNAUTHENTICATED"}\n'); return }
           if (mode === 'clean' && actor.role !== 'owner') { res.statusCode = 200; res.end('0:{"ok":false,"error":"FORBIDDEN"}\n'); return }
-          res.statusCode = 200; res.end('0:{"ok":true,"deleted":true}\n'); return
+          res.statusCode = 200; res.end('0:{"ok":true,"rotated":true}\n'); return
         }
         sendJson(res, 404, { error: 'not_found' })
       })()
@@ -1287,22 +1288,35 @@ test('Next.js Server Action policy lead binding: matrix_sweep sends POST <pageRo
     t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
     const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
 
-    const policyLeads: MissingRoleGuardLead[] = [{
-      id: 'rbac_delete_org', language: 'typescript', resource: 'server', file: 'server/actions.ts', line: 19,
-      enclosingSymbol: 'deleteOrg', operationHint: 'delete server (deleteOrg)', requiredRoles: ['owner'],
-      guardedSiblings: ['changeMemberRole'], confidence: 'medium', reason: 'privileged_sibling_divergence',
-      rolePremise: { kind: 'sibling_handler_premise', resource: 'server', operationHint: 'delete server (deleteOrg)', requiredRoles: ['owner'], file: 'server/actions.ts', line: 19, evidenceSummary: 'changeMemberRole enforces owner' },
-    }]
+    const policyLeads: MissingRoleGuardLead[] = [
+      {
+        id: 'rbac_rotate_key', language: 'typescript', resource: 'server', file: 'server/actions.ts', line: 12,
+        enclosingSymbol: 'rotateApiKey', operationHint: 'rotate api key (rotateApiKey)', requiredRoles: ['owner'],
+        guardedSiblings: ['changeMemberRole'], confidence: 'medium', reason: 'privileged_sibling_divergence',
+        rolePremise: { kind: 'sibling_handler_premise', resource: 'server', operationHint: 'rotate api key (rotateApiKey)', requiredRoles: ['owner'], file: 'server/actions.ts', line: 12, evidenceSummary: 'changeMemberRole enforces owner' },
+      },
+      {
+        id: 'rbac_delete_org', language: 'typescript', resource: 'server', file: 'server/actions.ts', line: 19,
+        enclosingSymbol: 'deleteOrg', operationHint: 'delete server (deleteOrg)', requiredRoles: ['owner'],
+        guardedSiblings: ['changeMemberRole'], confidence: 'medium', reason: 'privileged_sibling_divergence',
+        rolePremise: { kind: 'sibling_handler_premise', resource: 'server', operationHint: 'delete server (deleteOrg)', requiredRoles: ['owner'], file: 'server/actions.ts', line: 19, evidenceSummary: 'changeMemberRole enforces owner' },
+      },
+    ]
     const res = await executeMatrixSweep({
       enabled: true, allowedOrigins: [origin], principals: PRINCIPALS, transport: makeLoopbackTransport(),
       routes: [{ routeKey: `${origin} POST /settings`, origin, method: 'POST', pathTemplate: '/settings', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true }],
-      policyLeads, runtimeServerActions: [{ origin, actionId: deleteId, exportName: 'deleteOrg', pageRoute: '/settings' }],
+      policyLeads, runtimeServerActions: [
+        { origin, actionId: rotateId, exportName: 'rotateApiKey', pageRoute: '/settings' },
+        { origin, actionId: deleteId, exportName: 'deleteOrg', pageRoute: '/settings' },
+      ],
     })
-    assert.ok(wireLog.some(w => w.method === 'POST' && w.path === '/settings' && w.nextAction === deleteId && w.accept === 'text/x-component' && w.body === '[]'),
-      `${mode}: expected Next-Action wire request on POST /settings, got ${JSON.stringify(wireLog)}`)
+    assert.ok(wireLog.some(w => w.method === 'POST' && w.path === '/settings' && w.nextAction === rotateId && w.accept === 'text/x-component' && w.body === '[]'),
+      `${mode}: expected non-destructive Next-Action wire request on POST /settings, got ${JSON.stringify(wireLog)}`)
+    assert.ok(wireLog.every(w => w.nextAction !== deleteId),
+      `${mode}: destructive deleteOrg must NEVER execute during Pass-1 executeMatrixSweep, got ${JSON.stringify(wireLog)}`)
     if (mode === 'vulnerable') {
-      assert.equal(res.anomaliesFound, 1, `vulnerable Next-Action twin must flag deleteOrg, got ${JSON.stringify(res.leadsProduced)}`)
-      assert.equal(res.leadsProduced[0]?.operationKey, `POST /settings#next-action:${deleteId}`)
+      assert.equal(res.anomaliesFound, 1, `vulnerable Next-Action twin must flag rotateApiKey only in Pass-1, got ${JSON.stringify(res.leadsProduced)}`)
+      assert.equal(res.leadsProduced[0]?.operationKey, `POST /settings#next-action:${rotateId}`)
     } else {
       assert.equal(res.anomaliesFound, 0, 'clean Next-Action twin returning RSC FORBIDDEN must yield 0 FP')
     }
@@ -1374,6 +1388,83 @@ test('REST & tRPC cross_tenant_secondary_fk body-injection slots inject victim o
       assert.ok(res.anomaliesFound >= 3, `vulnerable twin must flag REST + plain tRPC + SuperJSON tRPC secondary-FK creates, got ${res.anomaliesFound}`)
     } else {
       assert.equal(res.anomaliesFound, 0, `clean twin rejecting cross-tenant FK with 403 must yield 0 FP, got ${JSON.stringify(res.leadsProduced)}`)
+    }
+  }
+})
+
+test('Wave 7 Pass-1: normalizes bare ORM relation FKs (project->projectId, team->team_id) and wraps Rails params.require(:task) via repoDir (0 clean-twin FP)', async t => {
+  const { join } = await import('node:path')
+  const railforgeRepo = join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/apps/railforge/vulnerable')
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const wireLog: Array<{ path: string; status: number; body: Record<string, unknown> }> = []
+    const server = createServer((req, res) => {
+      void (async () => {
+        const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const actor = actorOf(req)
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+        const reply = (status: number, payload: unknown) => { wireLog.push({ path: pathOnly, status, body }); return sendJson(res, status, payload) }
+        if (!actor) return reply(401, { error: 'unauthenticated' })
+        if (pathOnly === '/trpc/task.create' && method === 'POST') {
+          // Strict edgekit Zod schema: rejects bare `project`, requires `projectId` + `title`!
+          if (typeof body.projectId !== 'string' || !body.projectId || typeof body.title !== 'string' || !body.title) {
+            return reply(400, { error: { code: 'BAD_REQUEST', message: 'projectId required' } })
+          }
+          if (mode === 'clean' && !body.projectId.includes(actor.tenant)) return reply(403, { error: { code: 'FORBIDDEN' } })
+          return reply(200, { result: { data: { id: 'tsk_zod_1', title: body.title, projectId: body.projectId } } })
+        }
+        if (pathOnly === '/tasks' && method === 'POST') {
+          // Strict railforge `params.require(:task).permit(:title, :team_id)`: 400 ParameterMissing on flat JSON!
+          const wrapped = body.task && typeof body.task === 'object' && !Array.isArray(body.task) ? (body.task as Record<string, unknown>) : null
+          if (!wrapped || typeof wrapped.team_id !== 'string' || !wrapped.team_id || typeof wrapped.title !== 'string') {
+            return reply(400, { error: 'param is missing or the value is empty: task' })
+          }
+          if (mode === 'clean' && !wrapped.team_id.includes(actor.tenant)) return reply(403, { error: 'forbidden_team' })
+          return reply(201, { id: 'tsk_rails_1', title: wrapped.title, team_id: wrapped.team_id })
+        }
+        return reply(404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())) })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+    ledger.record({ resourceId: 'prj_org-a_zod', entityKind: 'project', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create', origin })
+    ledger.record({ resourceId: 'team_org-a_rb', entityKind: 'team', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create', origin })
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} POST /trpc/task.create`, origin, method: 'POST', pathTemplate: '/trpc/task.create', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /tasks`, origin, method: 'POST', pathTemplate: '/tasks', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const obligations: DataAccessObligation[] = [
+      {
+        id: 'dao_8b039eac', language: 'typescript', kind: 'unverified_secondary_fk_binding', model: 'task',
+        file: 'server/trpc.ts', line: 13, enclosingSymbol: 'create',
+        missingPredicates: ['organizationId'], secondaryFkFields: ['project'], severityHint: 'high', summary: 'bare Prisma relation connect project',
+      },
+      {
+        id: 'dao_rails_task', language: 'ruby', kind: 'unverified_secondary_fk_binding', model: 'task',
+        file: 'app/controllers/tasks_controller.rb', line: 9, enclosingSymbol: 'create',
+        missingPredicates: ['organization_id'], secondaryFkFields: ['team'], severityHint: 'high', summary: 'bare Rails relation team',
+      },
+    ]
+
+    const res = await executeMatrixSweep({
+      enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+      transport: makeLoopbackTransport(), personaLedger: ledger, obligations, repoDir: railforgeRepo,
+    })
+    assert.ok(wireLog.every(w => w.status !== 400), `${mode}: zero HTTP 400 allowed on strict Zod/Rails endpoints, got ${JSON.stringify(wireLog)}`)
+    assert.ok(wireLog.some(w => w.path === '/trpc/task.create' && w.body.projectId === 'prj_org-a_zod' && !('project' in w.body)),
+      `${mode}: must normalize bare 'project' -> 'projectId', got ${JSON.stringify(wireLog)}`)
+    assert.ok(wireLog.some(w => w.path === '/tasks' && typeof w.body.task === 'object' && (w.body.task as Record<string, unknown>).team_id === 'team_org-a_rb'),
+      `${mode}: must wrap Rails params.require(:task) and normalize bare 'team' -> 'team_id', got ${JSON.stringify(wireLog)}`)
+    if (mode === 'vulnerable') {
+      assert.equal(res.anomaliesFound, 2, `vulnerable twin must emit both tRPC + Rails secondary-FK anomalies, got ${JSON.stringify(res.leadsProduced)}`)
+    } else {
+      assert.equal(res.anomaliesFound, 0, `clean twin must yield 0 anomalies (0 FP), got ${JSON.stringify(res.leadsProduced)}`)
     }
   }
 })

@@ -23,7 +23,8 @@ import { decodeProtocolRequest, decodeProtocolResponse, type DecodedRequest, typ
 import type { TenancyCanaryMode } from '../kernel/oracles/tenancy-canary.ts'
 import { HostQuarantinedError, HostTimeoutBreaker, sendThroughHostBreaker } from './host-timeout-breaker.ts'
 import type { ExecutableLeadInput } from './lead-market.ts'
-import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isPolicyBackedDomainMutationSlot, materializeMultiParamPath, materializeMutatePath, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
+import { isOrgDeleteSlot, resolveSlotSchemaMeta } from './matrix-sweep-confirm-helpers.ts'
+import { buildProtocolSlotWireFallback, findLeafRouteEntry, isBaselineSeedOnlyExemplar, isPolicyBackedDomainMutationSlot, isTrpcPath, materializeMultiParamPath, materializeMutatePath, normalizeSecondaryFkField, parseNextActionRouteHint, planProtocolMatrixSlots, PRIVILEGED_ROLE_OP_RE, resolveSecondaryFkValue, secondaryFkWasRejected } from './matrix-sweep-protocol-slots.ts'
 import { parsePersonaIdentity, SECONDARY_FK_SLOTS, type PersonaObjectEntry, type PersonaObjectLedger } from './persona-object-ledger.ts'
 import type { RuntimeServerAction } from './probing-helpers.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
@@ -96,7 +97,7 @@ export interface ExecuteMatrixSweepDeps {
   readonly wireCatalog?: WireTemplateCatalog | null; readonly personaLedger?: PersonaObjectLedger | null
   readonly obligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[]
   readonly sdlOperations?: readonly GraphqlSdlOperation[]; readonly runtimeServerActions?: readonly RuntimeServerAction[]
-  readonly maxSlots?: number; readonly slotTimeoutMs?: number; readonly maxDurationMs?: number; readonly hostBreaker?: HostTimeoutBreaker | null
+  readonly repoDir?: string | null; readonly maxSlots?: number; readonly slotTimeoutMs?: number; readonly maxDurationMs?: number; readonly hostBreaker?: HostTimeoutBreaker | null
   readonly signal?: AbortSignal; readonly shouldStop?: () => string | null; readonly now?: () => number; readonly env?: Readonly<Record<string, string | undefined>>
 }
 export interface MatrixSweepAnomaly {
@@ -212,13 +213,9 @@ function selectVictimTenant(
   return nonAnon[0]?.tenant ?? 'org-a'
 }
 
-function slotKey(slot: MatrixSweepSlot): string {
-  return [slot.kind, slot.attackerPersona, slot.victimPersona ?? 'self', slot.request.operationKey, slot.massAssignmentFields?.join('+') ?? ''].join('|')
-}
-
-function makeSlotId(kind: MatrixSweepSlotKind, parts: readonly string[]): string {
-  return `${kind}:${parts.join(':')}`
-}
+const slotKey = (slot: MatrixSweepSlot): string =>
+  [slot.kind, slot.attackerPersona, slot.victimPersona ?? 'self', slot.request.operationKey, slot.massAssignmentFields?.join('+') ?? ''].join('|')
+const makeSlotId = (kind: MatrixSweepSlotKind, parts: readonly string[]): string => `${kind}:${parts.join(':')}`
 
 function ledgerEntries(ledger: PersonaObjectLedger | null | undefined): readonly PersonaObjectEntry[] {
   if (!ledger) return []
@@ -394,10 +391,11 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
     } else if (obligation.kind === 'unverified_secondary_fk_binding') {
       const exemplar = findExemplar(exemplars, victimTenant, obligation.model, true)
       const hydratedMut = exemplar ? undefined : findHydratedRoute(routes, obligation.model, true)
-      const fields = obligation.secondaryFkFields.length > 0 ? obligation.secondaryFkFields : obligation.missingPredicates
+      const template = exemplar?.pathTemplate ?? hydratedMut?.pathTemplate
+      const rawFields = obligation.secondaryFkFields.length > 0 ? obligation.secondaryFkFields : obligation.missingPredicates
+      const fields = rawFields.map(f => normalizeSecondaryFkField(f, { language: obligation.language, isTrpc: Boolean(template && isTrpcPath(template)), existingKeys: victimEntries.map(e => e.fieldName) }))
       const entry = (fields[0] ? resolveSecondaryFkValue(fields[0], victimEntries) : undefined)
         ?? victimEntries.find(e => e.entityKind.toLowerCase() === obligation.model.toLowerCase() || fields.some(f => normKey(f) === normKey(e.fieldName))) ?? victimEntries[0]
-      const template = exemplar?.pathTemplate ?? hydratedMut?.pathTemplate
       if (!template || !entry || fields.length === 0) { skipped.push({ kind: 'cross_tenant_secondary_fk', subject: obligation.id, reason: 'obligation lacks a bound object + mutate template' }); continue }
       const attacker = crossAttacker ?? intraActor!
       const oblMutPath = materializeMutatePath(template, victimEntries)
@@ -466,31 +464,15 @@ export function buildMatrixSweepPlan(input: MatrixSweepInput): MatrixSweepPlan {
     policyLeads: boundLeads, obligations, exemplars, ...(input.runtimeServerActions ? { runtimeServerActions: input.runtimeServerActions } : {}), slots,
   })
 
-  const maxSlots = Math.max(1, input.maxSlots ?? DEFAULT_MAX_SLOTS)
-  const seenKeys = new Set<string>()
-  const ordered = slots.sort((a, b) => a.slotId.localeCompare(b.slotId)).filter(slot => {
-    const key = slotKey(slot)
-    if (seenKeys.has(key)) return false
-    seenKeys.add(key)
-    return true
-  }).slice(0, maxSlots)
-  const counts: Record<MatrixSweepSlotKind, number> = {
-    cross_tenant_primary_id: 0, cross_tenant_secondary_fk: 0, intra_tenant_role_premise: 0, permissive_mass_assignment: 0,
-  }
+  const maxSlots = Math.max(1, input.maxSlots ?? DEFAULT_MAX_SLOTS), seenKeys = new Set<string>()
+  const ordered = slots.sort((a, b) => a.slotId.localeCompare(b.slotId)).filter(slot => { const key = slotKey(slot); if (seenKeys.has(key)) return false; seenKeys.add(key); return true }).slice(0, maxSlots)
+  const counts: Record<MatrixSweepSlotKind, number> = { cross_tenant_primary_id: 0, cross_tenant_secondary_fk: 0, intra_tenant_role_premise: 0, permissive_mass_assignment: 0 }
   for (const slot of ordered) counts[slot.kind] += 1
-  const digest = createHash('sha256').update(JSON.stringify({
-    personas: personas.map(p => `${p.persona}@${p.tenant}:${p.role}`),
-    slots: ordered.map(slotKey),
-  })).digest('hex').slice(0, 16)
+  const digest = createHash('sha256').update(JSON.stringify({ personas: personas.map(p => `${p.persona}@${p.tenant}:${p.role}`), slots: ordered.map(slotKey) })).digest('hex').slice(0, 16)
   return Object.freeze({
-    sweepId: `v10-matrix-sweep:${digest}`,
-    personas: Object.freeze(personas.map(p => Object.freeze({ ...p }))),
-    slots: Object.freeze(ordered.map(slot => Object.freeze({
-      ...slot, request: Object.freeze({ ...slot.request }),
-      ...(slot.massAssignmentFields ? { massAssignmentFields: Object.freeze([...slot.massAssignmentFields]) } : {}),
-    }))),
-    skipped: Object.freeze(skipped.map(s => Object.freeze({ ...s }))),
-    counts: Object.freeze(counts),
+    sweepId: `v10-matrix-sweep:${digest}`, personas: Object.freeze(personas.map(p => Object.freeze({ ...p }))),
+    slots: Object.freeze(ordered.map(slot => Object.freeze({ ...slot, request: Object.freeze({ ...slot.request }), ...(slot.massAssignmentFields ? { massAssignmentFields: Object.freeze([...slot.massAssignmentFields]) } : {}) }))),
+    skipped: Object.freeze(skipped.map(s => Object.freeze({ ...s }))), counts: Object.freeze(counts),
   })
 }
 
@@ -563,6 +545,7 @@ function resolveSlotOrigin(
 
 function buildSlotWireRequest(
   slot: MatrixSweepSlot, exemplar: WireExemplar | undefined, entries: readonly PersonaObjectEntry[],
+  ctx?: { readonly repoDir?: string | null; readonly obligations?: readonly DataAccessObligation[]; readonly policyLeads?: readonly MissingRoleGuardLead[] },
 ): { method: string; path: string; headers: Record<string, string>; body?: string; sentMassValues: Record<string, unknown>; sentFkValues: Record<string, string> } {
   const headers: Record<string, string> = { accept: 'application/json' }, sentMassValues: Record<string, unknown> = {}, sentFkValues: Record<string, string> = {}
   const applyHdrs = (src?: Readonly<Record<string, string>>): void => {
@@ -581,16 +564,21 @@ function buildSlotWireRequest(
   else { const fb = buildProtocolSlotWireFallback(slot, entries); path = fb.path; bodyObj = fb.bodyObj }
   const fkFields = slot.kind === 'cross_tenant_secondary_fk' ? (slot.request.mutationFields ?? []) : []
   const massFields = slot.kind === 'permissive_mass_assignment' ? (slot.massAssignmentFields ?? []) : []
-  if (fkFields.length > 0 || massFields.length > 0 || (MUTATING_METHODS.has(method) && method !== 'DELETE' && bodyObj === undefined)) {
+  const schemaMeta = resolveSlotSchemaMeta(slot, ctx?.repoDir, ctx?.obligations, ctx?.policyLeads)
+  if (fkFields.length > 0 || massFields.length > 0 || (MUTATING_METHODS.has(method) && method !== 'DELETE' && bodyObj === undefined) || (schemaMeta.wrapKey && bodyObj && typeof bodyObj === 'object' && !Array.isArray(bodyObj))) {
     const rec: Record<string, unknown> = bodyObj && typeof bodyObj === 'object' && !Array.isArray(bodyObj) ? { ...(bodyObj as Record<string, unknown>) } : {}
-    const targetRec = (skel?.kind === 'trpc' || slot.request.transport === 'trpc') && rec.json && typeof rec.json === 'object' && !Array.isArray(rec.json) ? (rec.json as Record<string, unknown>) : rec
+    const isTrpc = skel?.kind === 'trpc' || slot.request.transport === 'trpc' || isTrpcPath(path)
+    const targetRec = isTrpc && rec.json && typeof rec.json === 'object' && !Array.isArray(rec.json) ? (rec.json as Record<string, unknown>) : rec
     const vEntries = entries.filter(e => normTenant(e.tenant) === normTenant(slot.victimTenant ?? ''))
-    for (const f of fkFields) {
+    const fkHints = [...Object.keys(targetRec), ...vEntries.map(e => e.fieldName)]
+    for (const rawF of fkFields) {
+      const f = normalizeSecondaryFkField(rawF, { isTrpc, existingKeys: fkHints, ...(schemaMeta.language ? { language: schemaMeta.language } : {}) })
       const val = resolveSecondaryFkValue(f, vEntries)?.resourceId ?? (typeof targetRec[f] === 'string' ? String(targetRec[f]) : 'kovo_fk_probe')
+      if (f !== rawF && rawF in targetRec) delete targetRec[rawF]
       targetRec[f] = val; sentFkValues[f] = val
     }
     for (const f of massFields) { const val = massAssignmentValueForField(f, slot.requiredRole); targetRec[f] = val; sentMassValues[f] = val }
-    bodyObj = rec
+    bodyObj = schemaMeta.wrapKey && !(schemaMeta.wrapKey in rec) && !isTrpc ? { [schemaMeta.wrapKey]: rec, ...rec } : rec
   }
   const body = bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined
   if (body !== undefined && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) headers['content-type'] = 'application/json'
@@ -725,10 +713,11 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
 
   for (const slot of plan.slots) {
     if (stopped()) { aborted = true; break }
+    if (isOrgDeleteSlot(slot)) continue
     const exemplar = findMatchingExemplar(slot, exemplars)
     const origin = resolveSlotOrigin(slot, exemplar, entries, deps.routes, allowed)
     if (!origin || breaker.check(origin).quarantined) continue
-    const wire = buildSlotWireRequest(slot, exemplar, entries)
+    const wire = buildSlotWireRequest(slot, exemplar, entries, deps)
     const decodedReq = decodeProtocolRequest({ origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}) })
 
     const variantRes = await safeSend(origin, { origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}), principalId: slot.attackerPersona })
@@ -741,7 +730,8 @@ export async function executeMatrixSweep(deps: ExecuteMatrixSweepDeps): Promise<
     if (isRead && !variantDecoded.hasSubstantiveData) continue
     if (slot.kind === 'intra_tenant_role_premise' && (massOps.has(slot.request.operationKey) || (!PRIVILEGED_ROLE_OP_RE.test(slot.request.operationKey) && !isPolicyBackedDomainMutationSlot(slot, deps.policyLeads)))) continue
     if (slot.kind === 'permissive_mass_assignment' && massAssignmentWasRejected(variantRes.bodyText, slot.massAssignmentFields, wire.sentMassValues)) continue
-    if (slot.kind === 'cross_tenant_secondary_fk' && secondaryFkWasRejected(variantRes.bodyText, slot.request.mutationFields, wire.sentFkValues, slot.attackerTenant, slot.victimTenant)) continue
+    const sentFkKeys = Object.keys(wire.sentFkValues)
+    if (slot.kind === 'cross_tenant_secondary_fk' && secondaryFkWasRejected(variantRes.bodyText, sentFkKeys.length > 0 ? sentFkKeys : slot.request.mutationFields, wire.sentFkValues, slot.attackerTenant, slot.victimTenant)) continue
     if (stopped()) { aborted = true; break }
 
     const anonRes = await safeSend(origin, { origin, method: wire.method, path: wire.path, headers: wire.headers, ...(wire.body !== undefined ? { body: wire.body } : {}), principalId: anonId })
