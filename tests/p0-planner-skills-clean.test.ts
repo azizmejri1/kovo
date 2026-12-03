@@ -7,7 +7,7 @@
  *  4. Shared `invariant-runtime-parity.ts` entity normalization keeps `facets` as an entity noun.
  *  5. `src/skills/multihop-chains.md` is crisp (~40 lines) and free of lab/oracle-schema dumps.
  *  6. `scripts/check-v8-contamination.ts` blocks structural lab-artifact regressions across
- *     `src/server/**` and `src/skills/**` while passing cleanly on the repository.
+ *     `src/server/**` and `src/skills/**` (the real-repo clean pass lives in tests/v8-contamination.test.ts).
  *  7. The retired heuristic synthesizer modules stay deleted.
  */
 import assert from 'node:assert/strict'
@@ -18,7 +18,6 @@ import { describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
-  formatContaminationReport,
   scanSourceTreeForContamination,
 } from '../scripts/check-v8-contamination.ts'
 import {
@@ -61,10 +60,9 @@ describe('Phase 0 planner, frontier, dataflow, skills & contamination cleanup', 
     assert.equal(promptJson.includes('economic_conservation'), false)
   })
 
-  test('6. check-v8-contamination.ts blocks structural lab-artifact regressions and passes on repo', () => {
-    const repoResult = scanSourceTreeForContamination(REPO_ROOT)
-    assert.equal(repoResult.ok, true, formatContaminationReport(repoResult))
-
+  test('6. check-v8-contamination.ts blocks structural lab-artifact regressions', () => {
+    // The real-repo clean pass is asserted once in tests/v8-contamination.test.ts and by
+    // scripts/check-v8-contamination.ts (worker-gate + CI); this test covers the synthetic regressions.
     const dir = mkdtempSync(join(tmpdir(), 'kovo-p0-contam-'))
     try {
       mkdirSync(join(dir, 'src', 'server'), { recursive: true })

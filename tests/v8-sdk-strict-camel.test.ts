@@ -32,7 +32,6 @@ import {
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
@@ -251,7 +250,5 @@ test('multihop-chains.md and agent-prompts.ts align with canonical surface, budg
   assert.equal(prompts.includes('ctx.timing'), false)
   assert.ok(KOVO_VERIFY_TOOL_DESCRIPTION.includes('strict camelCase options'))
   assert.ok(Buffer.byteLength(kovoVerifyHelperGuidance(), 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES)
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination hits: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

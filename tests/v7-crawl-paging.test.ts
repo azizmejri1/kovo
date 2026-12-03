@@ -12,7 +12,7 @@
  * Fixtures are synthetic; no benchmark challenge literals appear in engine-facing assertions.
  */
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { after, describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
 import type { BrokerExchangeResult } from '../src/server/boundary/transport/broker.ts'
@@ -156,9 +156,26 @@ async function crawlSurface(
   return { runId: setup.runId, storage, result, metric }
 }
 
+/**
+ * The forward-seeded 6,000-route crawl is read-only for every assertion below, so the three tests
+ * share one instance (seeding + crawling a 6k surface dominates this file's runtime). The reverse
+ * arrival-order crawl stays a separate store.
+ */
+const suiteCleanups: Array<() => void | Promise<void>> = []
+const suiteContext = { after: (fn: () => void | Promise<void>) => { suiteCleanups.push(fn) } } as unknown as TestContext
+let forwardSurface: Promise<CrawlSurface> | undefined
+function sharedForwardSurface(): Promise<CrawlSurface> {
+  forwardSurface ??= crawlSurface(suiteContext, 'forward')
+  return forwardSurface
+}
+
 describe('v7 crawl state-graph: full-surface paged lookups', () => {
-  test('6,000-route crawl sees the whole surface and resolves tail-ranked routes', async (t: TestContext) => {
-    const { runId, storage, result, metric } = await crawlSurface(t, 'surface')
+  after(async () => {
+    for (const cleanup of suiteCleanups.reverse()) await cleanup()
+  })
+
+  test('6,000-route crawl sees the whole surface and resolves tail-ranked routes', async () => {
+    const { runId, storage, result, metric } = await sharedForwardSurface()
 
     // The regression: a default read truncates, the paged read (and the crawl index) do not.
     assert.equal(storage.listEndpoints(runId, { origin: ORIGIN }).length, 500,
@@ -200,7 +217,7 @@ describe('v7 crawl state-graph: full-surface paged lookups', () => {
   })
 
   test('crawl lookups are deterministic across arrival orders', async (t: TestContext) => {
-    const forward = await crawlSurface(t, 'forward')
+    const forward = await sharedForwardSurface()
     const reverse = await crawlSurface(t, 'reverse', { reverse: true })
 
     assert.equal(forward.metric.considered, reverse.metric.considered,
@@ -223,8 +240,8 @@ describe('v7 crawl state-graph: full-surface paged lookups', () => {
     assert.deepEqual(paramsFor(forward, TAIL_PATH), ['filter@query', 'sort@query'])
   })
 
-  test('no default-500 truncation: routes ranked past page one stay visible', async (t: TestContext) => {
-    const { runId, storage, metric } = await crawlSurface(t, 'no-truncation')
+  test('no default-500 truncation: routes ranked past page one stay visible', async () => {
+    const { runId, storage, metric } = await sharedForwardSurface()
 
     const unpaged = storage.listEndpoints(runId, { origin: ORIGIN })
     assert.equal(unpaged.length, 500)

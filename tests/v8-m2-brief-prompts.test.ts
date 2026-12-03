@@ -40,7 +40,6 @@ import {
   loadSkill,
   selectPreInjectionSkills,
 } from '../src/server/runtime/tools/skills.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -225,10 +224,7 @@ test('Mode-A brief contracts and multihop-chains playbook eliminate dual_tenant_
   assert.ok(mh!.excerpt.length <= 1200)
   assert.ok(mh!.excerpt.includes('CompositeProofReceipt'))
   assert.ok(mh!.excerpt.includes('kovo_http'))
-
-  // Zero v8 benchmark contamination across src/server/ and src/skills/.
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination hits: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })
 
 test('buildAssignmentBriefPacket reduction preserves >= 2 personas and up to 2 linkedRoutes before last-resort trimming', () => {

@@ -114,7 +114,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
       child.kill('SIGTERM')
       const timedOut = await Promise.race([
         exited.then(() => false),
-        delay(3_000).then(() => true),
+        delay(3_000, true, { ref: false }),
       ])
       if (timedOut && child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')
@@ -125,7 +125,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
   }
 
   let healthy = false
-  for (let attempt = 0; attempt < 250; attempt += 1) {
+  for (let attempt = 0; attempt < 700; attempt += 1) {
     if (child.exitCode !== null) break
     try {
       const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })
@@ -136,7 +136,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
     } catch {
       // Server not bound yet.
     }
-    await delay(70)
+    await delay(25)
   }
   if (!healthy) {
     await stop()
@@ -355,12 +355,22 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
         return
       }
       ensureBuilt()
-      kovo = await startKovoServer()
-      browser = await pwEnv.pw.chromium.launch({
-        headless: true,
-        executablePath: pwEnv.executablePath,
-        args: ['--no-sandbox'],
-      })
+      // Boot scripts/serve.ts and Chromium concurrently: the two startups are independent.
+      const [kovoBoot, browserLaunch] = await Promise.allSettled([
+        startKovoServer(),
+        pwEnv.pw.chromium.launch({
+          headless: true,
+          executablePath: pwEnv.executablePath,
+          args: ['--no-sandbox'],
+        }),
+      ])
+      if (kovoBoot.status === 'rejected' || browserLaunch.status === 'rejected') {
+        if (kovoBoot.status === 'fulfilled') await kovoBoot.value.stop().catch(() => {})
+        if (browserLaunch.status === 'fulfilled') await browserLaunch.value.close().catch(() => {})
+        throw kovoBoot.status === 'rejected' ? kovoBoot.reason : (browserLaunch as PromiseRejectedResult).reason
+      }
+      kovo = kovoBoot.value
+      browser = browserLaunch.value
       context = await browser.newContext({ viewport: { width: 1280, height: 720 } })
       page = await context.newPage()
       page.on('pageerror', err => {
@@ -431,10 +441,12 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
     })
 
     it('renders filter pills, sticky batch bar, Approve all first-party, and satisfies zero overflow/overlap at 1280x720 & 1440x900', async t => {
-      if (skipReason || !page || !kovo) {
+      if (skipReason || !page || !kovo || !browser || !context) {
         t.skip(skipReason ?? 'Browser setup unavailable')
         return
       }
+      const origin = kovo.origin
+      const sharedBrowser = browser
 
       const captureDir = process.env.KOVO_CAPTURE_INVENTORY_SHOTS_DIR
       if (captureDir) mkdirSync(captureDir, { recursive: true })
@@ -445,9 +457,9 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
         { width: 1440, height: 900, shotName: 'inventory-batch-after-1440x900.png' },
       ] as const
 
-      for (const vp of viewports) {
+      const checkViewport = async (page: Page, vp: (typeof viewports)[number]) => {
         await page.setViewportSize({ width: vp.width, height: vp.height })
-        await page.goto(`${kovo.origin}/projects/${projectId}?tab=inventory`, { waitUntil: 'networkidle' })
+        await page.goto(`${origin}/projects/${projectId}?tab=inventory`, { waitUntil: 'networkidle' })
         await page.getByTestId('inventory-filter-bar').waitFor({ state: 'visible', timeout: 10_000 })
 
         // Verify filter pill counts
@@ -476,10 +488,10 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
           }
           ;(globalThis as unknown as { scrollTo(x: number, y: number): void }).scrollTo(0, 0)
         })
-        await delay(150)
-
         const batchBar = page.getByTestId('inventory-batch-bar')
         await batchBar.waitFor({ state: 'visible', timeout: 5_000 })
+        // Let the bar's entrance transition finish (instead of a fixed sleep) before measuring geometry.
+        await batchBar.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)).then(() => undefined))
         assert.equal((await page.getByTestId('inventory-batch-count').innerText()).trim(), '4 selected')
 
         // Geometry invariants: sticky bar visible inside viewport, zero horizontal overflow, zero button clipping/overlap
@@ -542,6 +554,25 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
             })
           }
         }
+      }
+
+      // Row selection is instant local state (no server write), so each viewport runs in its own
+      // authenticated browser context concurrently instead of serially re-navigating one page.
+      const authState = await context.storageState()
+      const isolated = await Promise.all(
+        viewports.map(async vp => {
+          const vpContext = await sharedBrowser.newContext({ viewport: { width: vp.width, height: vp.height }, storageState: authState })
+          const vpPage = await vpContext.newPage()
+          vpPage.on('pageerror', err => {
+            pageErrors.push(err instanceof Error ? err.message : String(err))
+          })
+          return { vpContext, vpPage }
+        }),
+      )
+      try {
+        await Promise.all(viewports.map((vp, i) => checkViewport(isolated[i]!.vpPage, vp)))
+      } finally {
+        await Promise.all(isolated.map(({ vpContext }) => vpContext.close().catch(() => {})))
       }
 
       // Functional E2E flows at 1280x720
@@ -656,13 +687,13 @@ describe('Option 3 — Inventory Multi-Select Batch Actions + Scope Review Defau
 
       // Wait for SQLite to reflect updated projects.default_scope
       let syncedScope: string[] = []
-      for (let attempt = 0; attempt < 40; attempt += 1) {
+      for (let attempt = 0; attempt < 160; attempt += 1) {
         syncedScope = withSqlite(kovo.dataDir, db => {
           const row = db.prepare('SELECT default_scope FROM projects WHERE id = ?').get(projectId) as { default_scope: string } | undefined
           return row ? (JSON.parse(row.default_scope) as string[]) : []
         })
         if (syncedScope.includes('https://new-api.acme-batch.example')) break
-        await delay(100)
+        await delay(25)
       }
       assert.deepEqual(
         syncedScope.sort(),

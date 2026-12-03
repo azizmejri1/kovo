@@ -32,7 +32,6 @@ import {
   VERIFY_RPC_TOKEN_ENV,
   VerifyRpcServer,
 } from '../src/server/verify/rpc/verify-rpc.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { VerifyContext } from '../worker/kovo_verify/kovo_verify.ts'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 
@@ -289,7 +288,5 @@ test('Documented recipes use valid DERIVED_SECRET_KINDS, stay within LOC/byte bu
   for (const match of playbook.matchAll(/seal_capability\([^)]*kind:\s*['"]([^'"]+)['"]/g)) {
     assert.ok(validKinds.has(match[1]!), `invalid seal_capability kind "${match[1]}" in multihop-chains.md`)
   }
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `Unexpected contamination: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

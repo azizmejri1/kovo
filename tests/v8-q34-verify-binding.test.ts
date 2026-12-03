@@ -19,7 +19,6 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import {
   sha256Hex,
@@ -631,8 +630,5 @@ test('multihop-chains.md covers hmac_sign/jwt_sign binding and await_async flat 
   const rpcLoc = readFileSync(join(REPO_ROOT, 'src/server/verify/rpc/verify-rpc.ts'), 'utf8').trimEnd().split('\n').length
   assert.ok(compLoc <= 750, `composite-receipt.ts is ${compLoc} LOC (ceiling <= 750)`)
   assert.ok(rpcLoc <= 2300, `verify-rpc.ts is ${rpcLoc} LOC (ceiling <= 2300)`)
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true)
-  assert.deepEqual(scan.hits, [], `Unexpected v8 benchmark contamination: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

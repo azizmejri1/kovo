@@ -107,10 +107,10 @@ describe('W0-A loadMoveLedger: strict fail-closed schema validation', () => {
     assert.deepEqual(ledger.moves[0]!.symbols, ['foo'])
     assert.equal(ledger.moves[0]!.astFingerprint, fp)
 
-    // The repo's own ledger loads and validates against the tree.
+    // The repo's own ledger loads; its full validateLedgerEntries pass against the tree is asserted
+    // (strict superset, W5 mode) by tests/arch-w4d-closeout.test.ts.
     const repoLedger = loadMoveLedger(REPO_ROOT)
     assert.equal(repoLedger.version, 1)
-    assert.deepEqual(validateLedgerEntries(REPO_ROOT, repoLedger).errors, [])
   })
 
   test('missing ledger fails closed unless explicitly opted in; foreign roots opt in, the owning repo never does', () => {

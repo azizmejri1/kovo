@@ -78,7 +78,8 @@ export async function createApp(env: NodeJS.ProcessEnv = {}, existingDirectory?:
       child.kill(signal)
       const timedOut = await Promise.race([
         exited.then(() => false),
-        delay(3_000).then(() => true),
+        // unref: a pending kill-escalation timer must not keep the test process alive after exit.
+        delay(3_000, undefined, { ref: false }).then(() => true),
       ])
       if (timedOut && child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')

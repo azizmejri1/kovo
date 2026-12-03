@@ -17,7 +17,7 @@ import { dirname, join, posix, resolve } from 'node:path'
 import { loadRepoMoveLedger, resolveCanonicalPath } from '../scripts/lib/path-aliases.ts'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { runCloneCheck } from '../scripts/check-clones.ts'
+import { runCloneCheck, type CloneCheckReport } from '../scripts/check-clones.ts'
 import {
   FALLBACK_CONFIRMATION_KERNEL_FILES,
   loadConfirmationKernelFiles,
@@ -80,8 +80,8 @@ function runNodeScript(
 
 /**
  * Async twin of `runNodeScript` (same argv/cwd/exit-status/stdout/stderr contract). The live-repo
- * CLI cases start the CLI child first and then run the equivalent in-process scan, so the two
- * independent full-tree scans overlap instead of running back-to-back.
+ * CLI children are started at module load (see below) so they overlap the equivalent in-process
+ * scans instead of running back-to-back.
  */
 function runNodeScriptAsync(
   scriptRelPath: string,
@@ -92,7 +92,7 @@ function runNodeScriptAsync(
     const child = execFile(
       process.execPath,
       [join(REPO_ROOT, scriptRelPath), ...args],
-      { cwd, encoding: 'utf8', maxBuffer: 1024 * 1024 },
+      { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
       (err, stdout, stderr) => {
         const code = (err as { code?: unknown } | null)?.code
         resolvePromise({
@@ -106,6 +106,19 @@ function runNodeScriptAsync(
   })
 }
 
+/** Mark a module-load promise handled; the owning test still awaits (and re-throws) it. */
+function startEarly<T>(promise: Promise<T>): Promise<T> {
+  promise.catch(() => {})
+  return promise
+}
+
+// The live-repo (HEAD) CLI runs are independent of every temp-repo case, so both CLI children start
+// at module load and overlap the main-thread in-process function-growth scan and temp-repo cases.
+// The check-clones CLI runs once in `--json` mode: its report IS the HEAD clone scan the Step 3 case
+// asserts on (same `runCloneCheck` defaults: rootDir = this repo), so src/server is walked once.
+const liveGrowthCli = startEarly(runNodeScriptAsync('scripts/check-function-growth.ts', ['--baseline']))
+const liveClonesJsonCli = startEarly(runNodeScriptAsync('scripts/check-clones.ts', ['--json']))
+
 function makeFunctionSource(name: string, bodyStatements: number): string {
   const lines = Array.from({ length: bodyStatements }, (_, i) => `  const v${i} = ${i} + 1`)
   return `export function ${name}(): number {\n${lines.join('\n')}\n  return v0\n}\n`
@@ -116,7 +129,6 @@ function makeFunctionSource(name: string, bodyStatements: number): string {
 // ---------------------------------------------------------------------------
 
 test('R3-10 Step 1: check-function-growth --baseline passes on HEAD with <=15 files over 4000L', async () => {
-  const cliPromise = runNodeScriptAsync('scripts/check-function-growth.ts', ['--baseline'])
   const report = runFunctionGrowthCheck({
     rootDir: REPO_ROOT,
     dir: 'src/server',
@@ -130,7 +142,7 @@ test('R3-10 Step 1: check-function-growth --baseline passes on HEAD with <=15 fi
   assert.equal(report.baselineEval.unprunedShrinkCount, 0)
   assert.ok(report.filesOver4000Lines <= 15, `files over 4000L must stay <= 15, got ${report.filesOver4000Lines}`)
 
-  const cli = await cliPromise
+  const cli = await liveGrowthCli
   assert.equal(cli.status, 0, `CLI --baseline failed: ${cli.stdout}\n${cli.stderr}`)
   assert.match(cli.stdout, /check-function-growth \[BASELINE\] PASS/)
 })
@@ -319,8 +331,9 @@ test('R3-10 Step 2: check-fix-provenance enforces resolvable Fixes: on kernel & 
 // ---------------------------------------------------------------------------
 
 test('R3-10 Step 3: check-clones passes on HEAD with 0 safety-primitive AST clones and 0 constantTimeStringEqual/non-kernel isSensitiveRepoEntry duplicates', async () => {
-  const cliPromise = runNodeScriptAsync('scripts/check-clones.ts', [])
-  const report = runCloneCheck({ rootDir: REPO_ROOT })
+  const cli = await liveClonesJsonCli
+  assert.ok(cli.stdout.trimStart().startsWith('{'), `CLI check-clones --json printed no report:\n${cli.stderr}`)
+  const report = JSON.parse(cli.stdout) as CloneCheckReport
   assert.equal(report.ok, true, `expected HEAD check-clones PASS, error=${report.error}`)
   assert.equal(report.safetyPrimitiveAstCloneGroups.length, 0, '0 AST clones touching safety primitives')
   assert.equal(report.unticketedSafetyPrimitiveDuplicates.length, 0, '0 unticketed safety-primitive duplicates')
@@ -339,9 +352,8 @@ test('R3-10 Step 3: check-clones passes on HEAD with 0 safety-primitive AST clon
   )
   assert.deepEqual(nonKernelSensitiveDups, [], 'non-kernel isSensitiveRepoEntry must have 0 duplicate definitions')
 
-  const cli = await cliPromise
   assert.equal(cli.status, 0, `CLI check-clones failed:\n${cli.stdout}\n${cli.stderr}`)
-  assert.match(cli.stdout, /check-clones PASS/)
+  // The human-readable `check-clones PASS` CLI line is asserted on a clean temp root in the next case.
 })
 
 test('R3-10 Step 3: check-clones detects injected cross-file clone (even with renamed locals) and enforces removal-only baseline', t => {
@@ -370,6 +382,11 @@ test('R3-10 Step 3: check-clones detects injected cross-file clone (even with re
   const boot = runCloneCheck({ rootDir: root, writeBaseline: true, bootstrapSafetyDebt: [] })
   assert.equal(boot.ok, true)
   assert.equal(boot.cloneGroups.length, 0)
+
+  // Human-readable CLI contract on the clean baseline: exit 0 + `check-clones PASS` status line.
+  const cliPass = runNodeScript('scripts/check-clones.ts', ['--root', root])
+  assert.equal(cliPass.status, 0, `CLI check-clones failed:\n${cliPass.stdout}\n${cliPass.stderr}`)
+  assert.match(cliPass.stdout, /check-clones PASS/)
 
   // Inject cross-file clone into beta.ts with renamed locals & added comment -> DETECTED & FAILS!
   writeFileSync(

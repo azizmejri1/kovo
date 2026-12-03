@@ -130,9 +130,11 @@ async function startFixture(): Promise<Fixture> {
 }
 
 function makeGrant(origin: string): Grant {
+  // Loopback fixture: lift the default per-origin token bucket so the many sequential RPC hops here
+  // are not paced by the production rate limiter (pacing is not under test in this file).
   return {
     canRead: (candidate: string) => { try { return new URL(candidate).origin === origin } catch { return false } },
-    audit: () => undefined, allowLocalLab: true, tier: 3, isStateChangeApproved: () => true, personas: new Map(),
+    audit: () => undefined, allowLocalLab: true, tier: 3, isStateChangeApproved: () => true, personas: new Map(), maxRpsPerOrigin: 200,
   }
 }
 

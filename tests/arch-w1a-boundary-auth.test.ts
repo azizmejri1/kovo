@@ -427,6 +427,12 @@ test('W1-A egress: EgressBoundary runtime values are imported only inside bounda
   for (const abs of walkTs(join(REPO_ROOT, 'src'))) {
     const rel = repoRel(abs)
     const src = readFileSync(abs, 'utf8')
+    // Sound text prefilter before the (expensive) AST parse: outside boundary/{egress,auth} a relative
+    // specifier resolving to boundary/egress/{spi,index}.ts must spell an `egress/` path segment, and
+    // the auth rule needs the identifier text. Files with neither cannot produce a violation.
+    const mayImportSpi = !allowed.test(rel) && src.includes('egress/')
+    const mayReferenceGateway = rel.startsWith('src/server/boundary/auth/') && src.includes('EgressGateway')
+    if (!mayImportSpi && !mayReferenceGateway) continue
     const sf = ts.createSourceFile(abs, src, ts.ScriptTarget.Latest, true)
     const visit = (node: ts.Node): void => {
       if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && !node.importClause?.isTypeOnly) {
@@ -645,11 +651,12 @@ test('W1-A ledger: path-moves.json records all 9 moves as W1 -> W4-D and validat
     )
     assert.equal(resolveCanonicalPath(from, LEDGER), to)
   }
-  const validation = validateLedgerEntries(REPO_ROOT, LEDGER)
+  // W4-D retired every shim, so the ledger validates past its W4-D expiry. `currentWave` only adds
+  // expiry checks on top of the default validation, so one W5 pass covers the default pass too
+  // (also asserted by arch-w4d-closeout "validateLedgerEntries passes at W5 with every shim retired").
+  const validation = validateLedgerEntries(REPO_ROOT, LEDGER, { currentWave: 'W5' })
   assert.deepEqual(validation.errors, [])
   assert.equal(validation.ok, true)
-  // W4-D retired every shim, so the ledger also validates past its W4-D expiry.
-  assert.deepEqual(validateLedgerEntries(REPO_ROOT, LEDGER, { currentWave: 'W5' }).errors, [])
 })
 
 test('W1-A layering: new SPI/registry/adapter files import only shared/core/boundary modules', () => {

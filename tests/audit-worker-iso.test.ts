@@ -104,6 +104,23 @@ function fakeSessionSpawner(stopHooks: Map<string, () => void>) {
       emitter.emit('close', 0)
     }
     emitter.kill = () => { finish(); return true }
+    // Answer the warm-recycle in-band `shutdown{resetScratch}` like the real bridge does, so the
+    // session returns to its pool on the reply instead of the 1.5s silent-bridge fallback timer.
+    let pendingInput = ''
+    emitter.stdin.on('data', (chunk: Buffer) => {
+      pendingInput += chunk.toString('utf8')
+      let nl = pendingInput.indexOf('\n')
+      while (nl !== -1) {
+        const line = pendingInput.slice(0, nl).trim()
+        pendingInput = pendingInput.slice(nl + 1)
+        nl = pendingInput.indexOf('\n')
+        if (!line) continue
+        const msg = JSON.parse(line) as { id?: unknown; op?: unknown; resetScratch?: unknown }
+        if (msg.op === 'shutdown' && msg.resetScratch === true && !closed) {
+          emitter.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + '\n')
+        }
+      }
+    })
     stopHooks.set(name, finish)
     return emitter as unknown as ChildProcess
   }

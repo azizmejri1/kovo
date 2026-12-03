@@ -21,7 +21,7 @@
  *     - Provides a copy-pasteable 4-hop `ctx.seal_capability` -> `ctx.hmac_sign`/`ctx.jwt_sign` +
  *       `ctx.await_async` -> `ctx.prove_composite` recipe in `src/skills/multihop-chains.md` whose
  *       receipt shape validates against `compositeProofReceiptSchema`, stays inside all prompt
- *       byte/line budgets, and passes `scanSourceTreeForContamination` with zero hits.
+ *       byte/line budgets (real-repo contamination scan: tests/v8-contamination.test.ts).
  */
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
@@ -44,7 +44,6 @@ import {
   loadSkill,
   selectPreInjectionSkills,
 } from '../src/server/runtime/tools/skills.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const ORIGIN = 'https://saas.example.invalid'
@@ -230,9 +229,5 @@ test('Fix C: workerInvestigationPrompt, KOVO_VERIFY guidance, and multihop-chain
     },
   })
   assert.equal(recipeCheck.success, true, `4-hop recipe receipt schema mismatch: ${JSON.stringify(recipeCheck)}`)
-
-  // Zero v8 benchmark contamination across src/server/** and src/skills/**.
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `Unexpected contamination: ${JSON.stringify(scan.hits)}`)
-  assert.deepEqual(scan.hits, [])
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

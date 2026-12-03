@@ -19,7 +19,6 @@ import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import ts from 'typescript'
 import { LocalJqBackend } from '../scripts/benchmark-backend.ts'
-import { runUnwiredCheck } from '../scripts/check-unwired.ts'
 import { runCommand } from '../src/domain.ts'
 import { floorRecipeIds } from '../src/replay-spec.ts'
 import { createAppRuntime } from '../src/server/app-runtime.ts'
@@ -333,8 +332,19 @@ export function diffCapabilityManifests(expected: CapabilityManifest, actual: Ca
   return diff
 }
 
+/**
+ * The live manifest is a pure snapshot of the composition root, so every test below shares one
+ * emission (3 backend runtimes) instead of rebuilding it per test. Tests that need to mutate it
+ * (`diffCapabilityManifests` degradation) `structuredClone` first; the shared value stays pristine.
+ */
+let sharedManifest: Promise<CapabilityManifest> | null = null
+function liveCapabilityManifest(): Promise<CapabilityManifest> {
+  sharedManifest ??= emitCapabilityManifest()
+  return sharedManifest
+}
+
 test('Composition-root capability manifest matches checked-in fixture across docker, DooD, and local-jq', async () => {
-  const actual = await emitCapabilityManifest()
+  const actual = await liveCapabilityManifest()
   if (process.env.UPDATE_CAPABILITY_MANIFEST === '1') {
     writeFileSync(fixturePath, `${JSON.stringify(actual, null, 2)}\n`, 'utf8')
   }
@@ -354,7 +364,7 @@ test('Composition-root capability manifest matches checked-in fixture across doc
 })
 
 test('verify-script support is PRESENT on docker and DooD and ABSENT on local-jq; the v9 investigator surface is backend-independent', async () => {
-  const manifest = await emitCapabilityManifest()
+  const manifest = await liveCapabilityManifest()
 
   assert.equal(manifest.backends.docker.supportsVerifyScript, true)
   assert.equal(manifest.backends.docker.doodMode, 'none')
@@ -374,7 +384,7 @@ test('verify-script support is PRESENT on docker and DooD and ABSENT on local-jq
 })
 
 test('Reachable recipes, terminal oracle families, and approval binders are complete and aligned', async () => {
-  const manifest = await emitCapabilityManifest()
+  const manifest = await liveCapabilityManifest()
   const unionRecipes = [...new Set([...FLOOR_RECIPE_IDS, ...CUT3_FLOOR_RECIPE_IDS])].sort()
 
   for (const profile of ['docker', 'dood', 'local-jq'] as const) {
@@ -393,7 +403,7 @@ test('Reachable recipes, terminal oracle families, and approval binders are comp
 })
 
 test('diffCapabilityManifests flags removed capabilities for Contract-change review', async () => {
-  const base = await emitCapabilityManifest()
+  const base = await liveCapabilityManifest()
   const degraded: CapabilityManifest = structuredClone(base)
   degraded.backends.docker.registeredTools = degraded.backends.docker.registeredTools.filter(t => t !== 'verify_chain')
   degraded.backends.docker.oracleFamilies.v8Families = degraded.backends.docker.oracleFamilies.v8Families.filter(f => f !== 'dual_tenant_abac')
@@ -406,13 +416,7 @@ test('diffCapabilityManifests flags removed capabilities for Contract-change rev
   assert.deepEqual(diff.added, [])
 })
 
-test('Unwired-export, runtime import-cycle, and ARCHITECTURE.md citation ratchet passes with zero proof-kernel cycle', () => {
-  const res = runUnwiredCheck({ rootDir: repoRoot })
-  assert.equal(res.proofKernelCyclePresent, false, 'composite-receipt <-> terminal-oracle-registry must be acyclic')
-  assert.deepEqual(res.newCycles, [], `Unexpected new runtime cycles: ${res.newCycles.join('; ')}`)
-  assert.deepEqual(res.newUnwiredExports, [], `Unexpected new unwired exports: ${res.newUnwiredExports.map(e => e.key).join(', ')}`)
-  assert.deepEqual(res.invalidKeepUnwired, [], `Invalid keep-unwired entries: ${res.invalidKeepUnwired.join(', ')}`)
-  assert.deepEqual(res.staleDocCitations, [], `Stale ARCHITECTURE.md citations: ${res.staleDocCitations.map(c => `${c.line}:${c.symbol}`).join(', ')}`)
-  assert.equal(res.ok, true)
-})
+// The live-repo unwired-export / runtime import-cycle / ARCHITECTURE.md citation ratchet (zero
+// proof-kernel cycle) is asserted on the single live `runUnwiredCheck` walk in
+// tests/r3-09-reach-gate.test.ts ("live repo check-unwired passes ...").
 

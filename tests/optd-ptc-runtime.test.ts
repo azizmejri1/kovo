@@ -52,8 +52,11 @@ function rawUnixRpc(
       'content-length': Buffer.byteLength(payload),
     }
     if (opts.token !== undefined) headers[PTC_RPC_HEADER] = opts.token
+    // `agent: false` = one fresh connection per call. The default global agent keeps sockets alive
+    // per socketPath, so after `server.close()` a restarted server on the SAME preserved socket path
+    // could be handed a pooled socket the old server already destroyed (write EPIPE race).
     const req = httpRequest(
-      { socketPath, path: opts.path ?? '/rpc', method: opts.method ?? 'POST', headers },
+      { socketPath, path: opts.path ?? '/rpc', method: opts.method ?? 'POST', headers, agent: false },
       res => {
         const chunks: Buffer[] = []
         res.on('data', (chunk: Buffer) => chunks.push(chunk))
@@ -350,8 +353,16 @@ describe('worker/bridge.ts runPtcScript', () => {
     assert.equal(oversized.result, null)
     assert.match(oversized.error ?? '', /32768-byte limit/i)
 
-    // No leaked kovo-ptc-* temp directories remain after executions.
-    const afterTmp = readdirSync(tmpdir()).filter(n => n.startsWith('kovo-ptc-') && !beforeTmp.has(n))
+    // No leaked kovo-ptc-* temp directories remain after executions. tmpdir() is shared with parallel
+    // processes (other suites also call runPtcScript, and this file's own fixtures use kovo-ptc-test-/
+    // kovo-ptc-ev-), so only the runner's mkdtemp shape counts, and a candidate is a leak only if it
+    // persists: a dir leaked by these runs never goes away, a concurrent run's transient dir does.
+    const runnerTmpShape = /^kovo-ptc-[A-Za-z0-9]{6}$/
+    let afterTmp = readdirSync(tmpdir()).filter(n => runnerTmpShape.test(n) && !beforeTmp.has(n))
+    for (const deadline = Date.now() + 5_000; afterTmp.length > 0 && Date.now() < deadline;) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+      afterTmp = afterTmp.filter(n => existsSync(join(tmpdir(), n)))
+    }
     assert.deepEqual(afterTmp, [], `leaked temp dirs: ${afterTmp.join(', ')}`)
   })
 })

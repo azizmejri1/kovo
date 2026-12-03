@@ -9,7 +9,7 @@
  *     `DeclarativeReplaySpec`, `ReplayStep`, `spaCatchallControl`).
  *  2. Every `src/skills/*.md` file has ZERO benchmark-specific persona/lab handles
  *     (`member_b`, `owner_a`, `dual_member`, `fast_lab`, `member_a`, `viewer_a`) and
- *     passes `scanSourceTreeForContamination`.
+ *     (the real-repo contamination scan itself lives in tests/v8-contamination.test.ts).
  *  3. `src/skills/multihop-chains.md` Section 1 stays <= 1200 chars for pre-injection
  *     and every `SPECIALIST_PROFILES` skill slug resolves to a real `src/skills/*.md` file.
  *  4. `src/server/agent-prompts.ts` has zero hardcoded `"Stage 1 -> Stage 2 -> Stage 3 -> Stage 4"`
@@ -21,7 +21,6 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import { SPECIALIST_PROFILES } from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   MULTIHOP_CHAINS_SKILL,
@@ -80,9 +79,7 @@ test('all src/skills/*.md have zero retired Replay Spec fields/kinds and zero be
     }
     assert.equal(/\bctx\.race\b/.test(content), false, `src/skills/${file} must not reference nonexistent ctx.race`)
   }
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination hits: ${JSON.stringify(scan.hits)}`)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })
 
 test('SPECIALIST_PROFILES slugs and multihop-chains.md Section 1 budget remain intact', () => {

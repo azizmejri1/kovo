@@ -44,7 +44,6 @@ import {
   resolveWorkerWallClockMs,
   type DispatchLaneStep,
 } from '../src/server/orchestration/assignments/exec-dispatch.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 
 const REPO_ROOT = resolve(new URL('..', import.meta.url).pathname)
 const ORIGIN = 'https://multihop.example.invalid'
@@ -350,8 +349,5 @@ test('Q31.5: prompt guidance stays within <= 2048 B budget and source tree has z
     `kovoVerifyHelperGuidance() is ${guidanceBytes} B (> ${KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES} B)`,
   )
   assert.ok(hintBytes <= 512, `kovoVerifyPromptHint() is ${hintBytes} B (> 512 B)`)
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `v8 contamination detected: ${JSON.stringify(scan.hits)}`)
-  assert.equal(scan.hits.length, 0)
+  // Real-repo v8 contamination scan: asserted once in tests/v8-contamination.test.ts and by scripts/check-v8-contamination.ts (worker-gate + CI).
 })

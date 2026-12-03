@@ -396,7 +396,7 @@ test('PersonaVault browser_session persists 0600 bundle, preserves state on meta
 // 4. Interactive Capture Session TTL, Single-Use, Cleanup & Live CDP + HTTP Routes
 // ---------------------------------------------------------------------------
 
-test('Interactive capture enforces strict TTL, single-use session ID, and zero leaked browsers on cancel/expiry', async () => {
+test('Interactive capture enforces strict TTL, single-use session ID, and zero leaked browsers on cancel/expiry', async t => {
   let browserCloses = 0
   let contextCloses = 0
   let pageCloses = 0
@@ -446,7 +446,9 @@ test('Interactive capture enforces strict TTL, single-use session ID, and zero l
     async close() { browserCloses += 1 },
   })
 
-  // 4a. TTL expiry closes browser automatically and removes from manager
+  // 4a. TTL expiry closes browser automatically and removes from manager. The TTL timer is driven by mocked
+  // `setTimeout` (armed before `startCapture` creates it) so the 1s TTL is asserted exactly instead of slept out.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const manager = new BrowserCaptureManager({ maxConcurrent: 2 })
   const expiring = await manager.startCapture({
     projectId: randomUUID(),
@@ -466,8 +468,15 @@ test('Interactive capture enforces strict TTL, single-use session ID, and zero l
   assert.ok(cdpCommands.some(c => c.method === 'Input.dispatchMouseEvent'))
   assert.ok(cdpCommands.some(c => c.method === 'Input.insertText'))
 
-  // Wait for 1s TTL to expire
-  await new Promise(r => setTimeout(r, 1_150))
+  // Still active 1ms before the 1s TTL; expires exactly at the TTL (async resource teardown flushed via setImmediate).
+  const flushTeardown = async () => { for (let i = 0; i < 10; i += 1) await new Promise(r => setImmediate(r)) }
+  t.mock.timers.tick(999)
+  await flushTeardown()
+  assert.equal(expiring.state, 'active', 'capture must stay active before its TTL elapses')
+  assert.equal(manager.activeCount, 1)
+  t.mock.timers.tick(1)
+  await flushTeardown()
+  t.mock.timers.reset()
   assert.equal(expiring.state, 'expired')
   assert.equal(manager.activeCount, 0)
   assert.equal(browserCloses, 1)

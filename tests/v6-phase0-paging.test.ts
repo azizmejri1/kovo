@@ -13,7 +13,7 @@
  * Fixtures are synthetic; no benchmark challenge literals appear in engine-facing assertions.
  */
 import assert from 'node:assert/strict'
-import { describe, test } from 'node:test'
+import { after, describe, test } from 'node:test'
 import type { TestContext } from 'node:test'
 
 import { RequestBroker } from '../src/server/boundary/transport/broker.ts'
@@ -128,7 +128,10 @@ function seedSurface(
 
 type RunOutcome = {
   runId: string
+  origin: string
   storage: Store
+  /** Store reads taken after seeding and before Phase-0 ran (the regression's baseline view). */
+  beforeRecon: { unpaged: number; paged: number }
   result: Awaited<ReturnType<typeof runPhase0Recon>>
   metrics: Map<string, { considered: number; used: number; truncated: boolean }>
 }
@@ -142,6 +145,10 @@ async function reconWithSurface(
   const { storage } = makeStore(t, `kovo-v6-phase0-paging-${label}-`)
   const setup = await setupApprovedRun(storage, { seeds: [fx.origin], budgetRequests: 900 })
   seedSurface(storage, setup.runId, fx.origin, options)
+  const beforeRecon = {
+    unpaged: storage.listEndpoints(setup.runId, { origin: fx.origin }).length,
+    paged: listEndpointsPaged(storage, setup.runId, { origin: fx.origin }).length,
+  }
   const result = await withEnv(
     { KOVO_ALLOW_LOCAL_LAB: '1', KOVO_RECON_SIBLINGS: '1' },
     () => runPhase0Recon({
@@ -162,40 +169,39 @@ async function reconWithSurface(
     const detail = event.detail as { phase: string; considered: number; used: number; truncated: boolean }
     metrics.set(detail.phase, detail)
   }
-  return { runId: setup.runId, storage, result, metrics }
+  return { runId: setup.runId, origin: fx.origin, storage, beforeRecon, result, metrics }
+}
+
+/**
+ * The forward-seeded run is read-only for both tests' assertions, so the per-phase assertion test
+ * and the determinism test share it (seeding a 6k surface + Phase-0 dominates this file's runtime).
+ * The second determinism run stays an independently seeded store + fixture.
+ */
+const suiteCleanups: Array<() => void | Promise<void>> = []
+const suiteContext = { after: (fn: () => void | Promise<void>) => { suiteCleanups.push(fn) } } as unknown as TestContext
+let forwardRun: Promise<RunOutcome> | undefined
+function sharedForwardRun(): Promise<RunOutcome> {
+  forwardRun ??= reconWithSurface(suiteContext, 'forward')
+  return forwardRun
 }
 
 describe('v6 phase-0 planning reads: full-surface paging', () => {
-  test('nav/GraphQL/XML/sibling phases see 6,000+ endpoints and report truncated=false', async (t: TestContext) => {
-    const fx = await startSurfaceFixture(t)
-    const { storage } = makeStore(t, 'kovo-v6-phase0-paging-assert-')
-    const setup = await setupApprovedRun(storage, { seeds: [fx.origin], budgetRequests: 900 })
-    seedSurface(storage, setup.runId, fx.origin)
+  after(async () => {
+    for (const cleanup of suiteCleanups.reverse()) await cleanup()
+  })
+
+  test('nav/GraphQL/XML/sibling phases see 6,000+ endpoints and report truncated=false', async () => {
+    const { storage, runId, origin, beforeRecon, result } = await sharedForwardRun()
 
     // The regression: a single unpaged read still truncates, the paged read does not.
-    assert.equal(storage.listEndpoints(setup.runId, { origin: fx.origin }).length, 500,
+    assert.equal(beforeRecon.unpaged, 500,
       'unpaged read is the 500-row default the regression is about')
     assert.ok(
-      listEndpointsPaged(storage, setup.runId, { origin: fx.origin }).length >= FILLER_COUNT,
+      beforeRecon.paged >= FILLER_COUNT,
       'paged read sees the whole seeded surface',
     )
 
-    const result = await withEnv(
-      { KOVO_ALLOW_LOCAL_LAB: '1', KOVO_RECON_SIBLINGS: '1' },
-      () => runPhase0Recon({
-        storage,
-        runId: setup.runId,
-        scopeRevision: setup.run.scopeRevision,
-        tier: 2,
-        origins: [fx.origin],
-        budgetRequests: 900,
-        broker: new RequestBroker({ rejectUnauthorized: false }),
-        grant: makeLabGrant(fx.origin, { tier: 2 }),
-        signal: AbortSignal.timeout(60_000),
-      }),
-    )
-
-    const pagedEvents = storage.eventsAfter(setup.runId, 0, 20_000)
+    const pagedEvents = storage.eventsAfter(runId, 0, 20_000)
       .filter(event => event.kind === 'phase0.read_paged')
       .map(event => event.detail as { phase: string; origin: string; considered: number; used: number; truncated: boolean; reads: number; pages: number })
     assert.ok(pagedEvents.length > 0, 'planning reads report paged-read metrics')
@@ -208,7 +214,7 @@ describe('v6 phase-0 planning reads: full-surface paging', () => {
       assert.ok(metric.considered >= FILLER_COUNT, `${phase} considered the full surface (${metric.considered})`)
       assert.ok(metric.used <= metric.considered, `${phase} used <= considered`)
       assert.ok(metric.pages >= Math.ceil(metric.considered / 1000), `${phase} paged through the store`)
-      assert.equal(metric.origin, fx.origin)
+      assert.equal(metric.origin, origin)
     }
     // The detail read is the one sibling derivation depends on: it must see the tail PATCH row.
     assert.ok((byPhase.get('detail_methods')?.used ?? 0) >= 1,
@@ -219,25 +225,25 @@ describe('v6 phase-0 planning reads: full-surface paging', () => {
     assert.ok(gqlMetric, 'graphql argument phase reports a paged read')
     assert.equal(gqlMetric.truncated, false)
     assert.ok(gqlMetric.used >= 1, 'GraphQL root was found past the default page')
-    const gqlEndpoints = listEndpointsPaged(storage, setup.runId, { origin: fx.origin })
+    const gqlEndpoints = listEndpointsPaged(storage, runId, { origin: origin })
       .filter(endpoint => endpoint.method === 'POST' && endpoint.pathTemplate === GRAPHQL_PATH)
     assert.equal(gqlEndpoints.length, 1, 'GraphQL root is persisted exactly once')
-    const gqlParams = storage.listEndpointParams(setup.runId, gqlEndpoints[0]!.id).map(param => param.name).sort()
+    const gqlParams = storage.listEndpointParams(runId, gqlEndpoints[0]!.id).map(param => param.name).sort()
     assert.deepEqual(gqlParams, ['flagName', 'nodeId'], 'introspection arguments were learned from the tail-ranked root')
 
     // XML: same story for the feed route that reveals its element via a parse error.
     const xmlMetric = byPhase.get('xml_surface')
     assert.ok(xmlMetric, 'XML surface phase reports a paged read')
     assert.equal(xmlMetric.truncated, false)
-    const xmlEndpoint = listEndpointsPaged(storage, setup.runId, { origin: fx.origin })
+    const xmlEndpoint = listEndpointsPaged(storage, runId, { origin: origin })
       .find(endpoint => endpoint.method === 'POST' && endpoint.pathTemplate === XML_PATH)
     assert.ok(xmlEndpoint, 'XML feed was found past the default page')
-    const xmlParams = storage.listEndpointParams(setup.runId, xmlEndpoint.id)
+    const xmlParams = storage.listEndpointParams(runId, xmlEndpoint.id)
     assert.ok(xmlParams.some(param => param.location === 'xml'), 'XML element schema was learned')
 
     // Sibling derivation: the pre-existing tail PATCH must suppress a duplicate sibling PATCH while
     // GET/DELETE siblings are still derived. With a truncated detail read the PATCH would be re-created.
-    const detailRows = listEndpointsPaged(storage, setup.runId, { origin: fx.origin })
+    const detailRows = listEndpointsPaged(storage, runId, { origin: origin })
       .filter(endpoint => endpoint.pathTemplate === DETAIL_PATH)
     const methods = detailRows.map(endpoint => endpoint.method).sort()
     assert.deepEqual(methods, ['DELETE', 'GET', 'PATCH'],
@@ -248,12 +254,12 @@ describe('v6 phase-0 planning reads: full-surface paging', () => {
     assert.equal(result.siblingDerivationSuppressed, undefined)
 
     // api-dependency inference reads the same full surface.
-    const dependencies = storage.listApiDependencies(setup.runId)
+    const dependencies = storage.listApiDependencies(runId)
     assert.ok(dependencies.some(edge => edge.resourceKey === 'id'),
       'api-dependency inference ran over the full surface')
 
     // The metric summary is also attached to the discovery event.
-    const discovery = storage.eventsAfter(setup.runId, 0, 20_000)
+    const discovery = storage.eventsAfter(runId, 0, 20_000)
       .find(event => event.kind === 'phase0.discovery')
     assert.ok(discovery, 'discovery event is emitted')
     const summary = (discovery.detail as { readPaged?: Array<{ phase: string; truncated: boolean }> }).readPaged
@@ -262,8 +268,8 @@ describe('v6 phase-0 planning reads: full-surface paging', () => {
   })
 
   test('planning reads are deterministic across independently seeded stores', async (t: TestContext) => {
-    const forward = await reconWithSurface(t, 'forward')
-    const reverse = await reconWithSurface(t, 'reverse')
+    const forward = await sharedForwardRun()
+    const reverse = await reconWithSurface(t, 'reverse', { reverse: true })
 
     assert.deepEqual([...forward.metrics.keys()].sort(), [...reverse.metrics.keys()].sort(),
       'both runs report the same planning phases')

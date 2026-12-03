@@ -118,7 +118,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
       child.kill('SIGTERM')
       const timedOut = await Promise.race([
         exited.then(() => false),
-        delay(3_000).then(() => true),
+        delay(3_000, true, { ref: false }),
       ])
       if (timedOut && child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')
@@ -129,7 +129,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
   }
 
   let healthy = false
-  const healthAttempts = process.env.CI ? 250 : 150
+  const healthAttempts = process.env.CI ? 700 : 420
   const healthReqTimeoutMs = process.env.CI ? 1_000 : 300
   for (let attempt = 0; attempt < healthAttempts; attempt += 1) {
     if (child.exitCode !== null) break
@@ -142,7 +142,7 @@ async function startKovoServer(): Promise<SpawnedKovoServer> {
     } catch {
       // Server not bound yet
     }
-    await delay(70)
+    await delay(25)
   }
   if (!healthy) {
     await stop()
@@ -372,12 +372,22 @@ describe('Workflow UX upgrades & terminal assignment settlement', () => {
         return
       }
       ensureBuilt()
-      kovo = await startKovoServer()
-      browser = await pwEnv.pw.chromium.launch({
-        headless: true,
-        executablePath: pwEnv.executablePath,
-        args: ['--no-sandbox'],
-      })
+      // Boot scripts/serve.ts and Chromium concurrently: the two startups are independent.
+      const [kovoBoot, browserLaunch] = await Promise.allSettled([
+        startKovoServer(),
+        pwEnv.pw.chromium.launch({
+          headless: true,
+          executablePath: pwEnv.executablePath,
+          args: ['--no-sandbox'],
+        }),
+      ])
+      if (kovoBoot.status === 'rejected' || browserLaunch.status === 'rejected') {
+        if (kovoBoot.status === 'fulfilled') await kovoBoot.value.stop().catch(() => {})
+        if (browserLaunch.status === 'fulfilled') await browserLaunch.value.close().catch(() => {})
+        throw kovoBoot.status === 'rejected' ? kovoBoot.reason : (browserLaunch as PromiseRejectedResult).reason
+      }
+      kovo = kovoBoot.value
+      browser = browserLaunch.value
       context = await browser.newContext({ viewport: { width: 1280, height: 720 } })
       page = await context.newPage()
       page.setDefaultTimeout(30_000 * CI_TIMEOUT_MULT)

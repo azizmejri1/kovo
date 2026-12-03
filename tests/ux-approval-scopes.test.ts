@@ -713,7 +713,7 @@ async function startHardenedKovoServer(dataDir: string) {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, 'exit')
       child.kill('SIGTERM')
-      const timedOut = await Promise.race([exited.then(() => false), delay(3_000).then(() => true)])
+      const timedOut = await Promise.race([exited.then(() => false), delay(3_000, true, { ref: false })])
       if (timedOut && child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL')
         await once(child, 'exit')
@@ -722,13 +722,13 @@ async function startHardenedKovoServer(dataDir: string) {
   }
 
   let healthy = false
-  for (let i = 0; i < 150; i += 1) {
+  for (let i = 0; i < 420; i += 1) {
     if (child.exitCode !== null) break
     try {
       const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(300) })
       if (res.ok) { healthy = true; break }
     } catch { /* retry */ }
-    await delay(70)
+    await delay(25)
   }
   if (!healthy) {
     await stop()
@@ -861,7 +861,20 @@ describe('Playwright E2E — Deduped Queue, Scoped Approvals, Blast-Radius Previ
       seedStore.close()
     }
 
-    server = await startHardenedKovoServer(dataDir)
+    // Launch Chromium while scripts/serve.ts boots: the two startups are independent.
+    const browserLaunch = pwEnv.pw.chromium.launch({
+      headless: true,
+      executablePath: pwEnv.executablePath,
+      args: ['--no-sandbox'],
+    })
+    const [serverBoot, launched] = await Promise.allSettled([startHardenedKovoServer(dataDir), browserLaunch])
+    if (serverBoot.status === 'rejected' || launched.status === 'rejected') {
+      if (serverBoot.status === 'fulfilled') await serverBoot.value.stop().catch(() => {})
+      if (launched.status === 'fulfilled') await launched.value.close().catch(() => {})
+      throw serverBoot.status === 'rejected' ? serverBoot.reason : (launched as PromiseRejectedResult).reason
+    }
+    server = serverBoot.value
+    browser = launched.value
 
     // Insert pending approval cards AFTER server boot recovery so they stay live & pending in Queue.
     const now = Date.now()
@@ -930,11 +943,6 @@ describe('Playwright E2E — Deduped Queue, Scoped Approvals, Blast-Radius Previ
       db.close()
     }
 
-    browser = await pwEnv.pw.chromium.launch({
-      headless: true,
-      executablePath: pwEnv.executablePath,
-      args: ['--no-sandbox'],
-    })
     context = await browser.newContext({ viewport: { width: 1280, height: 720 } })
     page = await context.newPage()
     page.on('pageerror', err => { pageErrors.push(err instanceof Error ? err.message : String(err)) })

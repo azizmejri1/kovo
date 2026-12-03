@@ -5,7 +5,7 @@
  * headless Chromium against a real `scripts/serve.ts`, and formatter output in a foreign locale.
  */
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -14,6 +14,7 @@ import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { promisify } from 'node:util'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, Page } from '@playwright/test'
@@ -63,7 +64,7 @@ async function startKovo(): Promise<Kovo> {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, 'exit')
       child.kill('SIGTERM')
-      if (await Promise.race([exited.then(() => false), delay(3_000).then(() => true)])) child.kill('SIGKILL')
+      if (await Promise.race([exited.then(() => false), delay(3_000, undefined, { ref: false }).then(() => true)])) child.kill('SIGKILL')
     }
     await rm(dataDir, { recursive: true, force: true })
   }
@@ -120,9 +121,15 @@ describe('UX-A: fonts, modal focus trap, hydration-stable formatting', { timeout
 
   before(async () => {
     ensureBuilt()
-    browser = await launchChromium()
-    if (!browser) return
-    kovo = await startKovo()
+    // Chromium boots while serve.ts comes up (serve.ts is only used when Chromium is available).
+    const launching = launchChromium()
+    const starting = startKovo()
+    browser = await launching.catch(async err => { await (await starting.catch(() => undefined))?.stop(); throw err })
+    if (!browser) {
+      await (await starting.catch(() => undefined))?.stop()
+      return
+    }
+    kovo = await starting
     target = createServer((_req, res) => res.end('ok')).listen(0, '127.0.0.1')
     await once(target, 'listening')
     page = await (await browser.newContext({ viewport: { width: 1280, height: 720 } })).newPage()
@@ -217,15 +224,16 @@ describe('UX-A: fonts, modal focus trap, hydration-stable formatting', { timeout
     await page.evaluate(() => localStorage.removeItem('kovo-appearance'))
   })
 
-  it('fmtFullDateTime renders identically regardless of the host default locale', () => {
+  it('fmtFullDateTime renders identically regardless of the host default locale', async () => {
     const script = `import('${resolve('src/components/run/format.ts')}').then(m => process.stdout.write(m.fmtFullDateTime(Date.UTC(2026, 10, 22, 14, 15))))`
-    const run = (lang: string) => execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    // The host default locale is fixed per process, so each locale needs its own process; they run concurrently.
+    const run = async (lang: string) => (await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script], {
       env: { ...process.env, LANG: lang, LC_ALL: lang, TZ: 'UTC' },
       encoding: 'utf8',
-    }).replace(/\u202f/g, ' ')
-    const us = run('en_US.UTF-8')
+    })).stdout.replace(/\u202f/g, ' ')
+    const [us, de, ja] = await Promise.all([run('en_US.UTF-8'), run('de_DE.UTF-8'), run('ja_JP.UTF-8')])
     assert.equal(us, 'Nov 22, 2026, 2:15 PM')
-    assert.equal(run('de_DE.UTF-8'), us)
-    assert.equal(run('ja_JP.UTF-8'), us)
+    assert.equal(de, us)
+    assert.equal(ja, us)
   })
 })

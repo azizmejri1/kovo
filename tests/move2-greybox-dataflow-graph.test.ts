@@ -12,7 +12,6 @@ import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
 import type { BrokerExchangeResult, Grant, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import { runPhase0Recon } from '../src/server/discovery/providers/phase0-recon.ts'
 import {
@@ -221,14 +220,4 @@ test('runPhase0Recon harvests live 2xx/202 JSON keys and headers into cross-rout
     extracted.apiDependencies.some(d => d.producer.includes('/api/v1/transfers') && d.consumer.includes('/finalize')),
     `expected create->rebind->finalize lifecycle edge, got ${JSON.stringify(extracted.apiDependencies)}`,
   )
-})
-
-// ============================================================================
-// 3. Anti-Contamination Gate
-// ============================================================================
-
-test('src/server/ and src/skills/ remain 100% free of benchmark contamination literals', () => {
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `unexpected contamination hits: ${JSON.stringify(scan.hits)}`)
-  assert.equal(scan.hits.length, 0)
 })

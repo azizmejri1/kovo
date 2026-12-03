@@ -630,7 +630,10 @@ test('R2-H-19: truncated gzip HTTP/1.1 response settles cleanly and releases per
 
 test('R2-H-19: hung transport respects withAbort(deadline) and batchLock owner TTL prevents permanent cross-run wedge', async t => {
   let fakeNow = 10_000
-  let releaseFirstBatch!: () => void
+  // Every stalled-batch transport call parks its resolver here so the unblock step releases ALL of them
+  // (keeping only the last one left the other call waiting out its 5s AbortSignal.timeout).
+  const stalledResolvers: Array<() => void> = []
+  const releaseFirstBatch = (): void => { for (const resolve of stalledResolvers.splice(0)) resolve() }
   let callIndex = 0
 
   const broker = new RequestBroker({
@@ -645,7 +648,7 @@ test('R2-H-19: hung transport respects withAbort(deadline) and batchLock owner T
       }
       if (callIndex === 2 || callIndex === 3) {
         await new Promise<void>(resolve => {
-          releaseFirstBatch = resolve
+          stalledResolvers.push(resolve)
           signal.addEventListener('abort', () => resolve(), { once: true })
         })
         return { status: 200, headers: { 'content-type': 'text/plain' }, body: 'slow' }
