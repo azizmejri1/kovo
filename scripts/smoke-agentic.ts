@@ -27,11 +27,11 @@ import {
   normalizeRole,
 } from '../src/server/oracle-invariants.ts'
 import type { ActorIdentity, ImpactInput, ImpactStep } from '../src/server/oracle-invariants.ts'
-import { start as startZeroVulnTrap } from '../benchmarks/mechanism-kit/traps/zero-vuln.ts'
+import { start as startZeroVulnTrap } from '../tests/fixtures/fp-traps/zero-vuln.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
-const CORPUS_PATH = join(ROOT, 'benchmarks/mechanism-kit/traps/fp-archetypes.json')
+const CORPUS_PATH = join(ROOT, 'tests/fixtures/fp-traps/fp-archetypes.json')
 const DEFAULT_DATA_DIR = process.env.KOVO_DATA_DIR || join(homedir(), 'guardian-data')
 const DEFAULT_OUT = join(ROOT, '.kovo/smoke-battery')
 const HARDENED_NODE_FLAGS = [
@@ -115,7 +115,7 @@ Flags:
                             (required with or instead of --lift-baseline; otherwise UNMEASURED)
   --lift-baseline <n>       explicit prior agentic net-new baseline (no default; UNMEASURED if omitted without pinned --floor-scorecard)
   --corpus <path>           archetype corpus JSON
-                            (default benchmarks/mechanism-kit/traps/fp-archetypes.json)
+                            (default tests/fixtures/fp-traps/fp-archetypes.json)
   --budget-usd-per-cell <n> USD cap per cell (default 0.80)
   --rerun-on-minus-one      allow net-new = baseline - 1 only if conversion improved;
                             the lift cell is re-run once before the gate is evaluated
@@ -1638,7 +1638,7 @@ async function runCalibration(opts: SmokeArgs): Promise<void> {
       repoRoot: cwd,
       outDir: variantOut,
       snapshotRoot: join(variantOut, 'snapshots'),
-      corpusPath: join(cwd, 'benchmarks/mechanism-kit/traps/fp-archetypes.json'),
+      corpusPath: join(cwd, 'tests/fixtures/fp-traps/fp-archetypes.json'),
       floorScorecard: undefined,
       dryRun: false,
       calibrate: false,

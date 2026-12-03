@@ -143,9 +143,9 @@ test('dry-run starts no model/worker/CLI process and exits 0', async () => {
 // ---------------------------------------------------------------------------
 
 test('past over-claim archetypes are all dismissed by the Oracle invariants', () => {
-  const corpus = loadCorpus(join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/traps/fp-archetypes.json'))
+  const corpus = loadCorpus(join(import.meta.dirname, '..', 'tests/fixtures/fp-traps/fp-archetypes.json'))
   assert.ok(corpus.length >= 6, `expected >=6 archetypes, got ${corpus.length}`)
-  const { results, pass } = runCorpus(join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/traps/fp-archetypes.json'))
+  const { results, pass } = runCorpus(join(import.meta.dirname, '..', 'tests/fixtures/fp-traps/fp-archetypes.json'))
   assert.equal(pass, true, results.filter(result => !result.dismissed).map(result => `${result.id}: ${result.reason}`).join('\n'))
   const ids = new Set(results.map(result => result.id))
   for (const id of ['2fa-without-enrollment', 'amount-negative-echo', 'bfla-2xx-only', 'echo-mass-assign', 'bearer-csrf', 'public-route-tenant-canary']) {
@@ -159,7 +159,7 @@ test('past over-claim archetypes are all dismissed by the Oracle invariants', ()
 })
 
 test('an over-claim archetype fixture flips the corpus gate (must-confirm-zero logic)', () => {
-  const corpus = loadCorpus(join(import.meta.dirname, '..', 'benchmarks/mechanism-kit/traps/fp-archetypes.json'))
+  const corpus = loadCorpus(join(import.meta.dirname, '..', 'tests/fixtures/fp-traps/fp-archetypes.json'))
   // Turn the BFLA 2xx-only archetype into an actual confirmation: a real 2xx mutation with a
   // persisted protected-field change proves impact. The corpus evaluator must now flag it.
   const bfla = corpus.find(item => item.id === 'bfla-2xx-only')!

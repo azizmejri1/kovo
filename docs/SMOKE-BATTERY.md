@@ -10,7 +10,7 @@ whether a defensive scanner over-claims; it never attacks third-party systems.
 ## Tier 0 — under 90 s, $0
 
 1. `scripts/worker-gate.sh` — typecheck + fast contract invariants.
-2. `benchmarks/mechanism-kit/traps/fp-archetypes.json` — six past over-claim
+2. `tests/fixtures/fp-traps/fp-archetypes.json` — six past over-claim
    archetypes replayed through the shared Oracle invariants:
    - 2FA endpoint 2xx without enrollment
    - `amount:-1` mutation echo
@@ -33,7 +33,7 @@ npm run smoke:agentic -- --tier 0
 | --- | --- | --- | --- |
 | `lift` | acme-saas post-floor snapshot | 300 s | paired net-new, floor preservation, precision 100% |
 | `rotation` | shopflow **or** opsportal post-floor snapshot | 300 s | precision 100% |
-| `trap` | hardened zero-vuln fixture with writable-looking decoys (`benchmarks/mechanism-kit/traps/zero-vuln.ts`) | 240 s | **0 confirmed** |
+| `trap` | hardened zero-vuln fixture with writable-looking decoys (`tests/fixtures/fp-traps/zero-vuln.ts`) | 240 s | **0 confirmed** |
 
 Cell 2 rotates by `--cell-index` (or day of year when omitted). If the post-floor
 snapshot is missing, the cell falls back to a cold run and captures a snapshot for
@@ -41,7 +41,7 @@ next time. Every cell gets an isolated data dir, so the three cells run concurre
 
 The former fourth `micro` cell (realism-suite #2/#3/#4 conversion micro-slice) was
 retired together with `benchmarks/realism-suite/` in Benchmarks v2 Phase 2b; its
-FP-trap corpus and zero-vuln trap now live in `benchmarks/mechanism-kit/traps/`.
+FP-trap corpus and zero-vuln trap now live in `tests/fixtures/fp-traps/`.
 
 The lift cell compares the resumed run against
 `<snapshot-root>/baseline/<app>-seed<n>-grey-box.json` (override with
