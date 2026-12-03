@@ -293,6 +293,7 @@
     "src/model-pool-presets.ts": "shared",
     "src/replay-spec.ts": "shared",
     "src/report-summary.ts": "shared",
+    "src/secret-redaction.ts": "shared",
     "src/routeTree.gen.ts": "ui",
     "src/router.tsx": "ui",
     "src/server.ts": "app",

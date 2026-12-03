@@ -12,6 +12,7 @@
 //   5. builds a self-contained, secret-redacted Markdown fix prompt for coding agents.
 import { DISPLAY_ACRONYMS, humanizeCategoryLabel, lookupVulnTaxonomy, resolveVulnTaxonomy } from '../../../vuln-taxonomy.ts'
 import { fmtN, host } from '../format.ts'
+import { isSensitiveHttpHeaderName, redactCredentialText, REDACTED } from '../../../secret-redaction.ts'
 
 // ---------------------------------------------------------------- tiny shape guards
 
@@ -521,27 +522,28 @@ export function hopStatus(exchangeIds: readonly string[], statusOf: (id: string)
 
 // ---------------------------------------------------------------- redaction (pure, shared with proof-viewers.tsx)
 
-export const REDACTED = '[redacted]'
+export { REDACTED }
 
-/** Headers whose values are credentials or session material; redacted unless explicitly revealed. */
+/** Headers whose values are credentials, session material or request signatures; redacted unless explicitly revealed. */
 export const SENSITIVE_HEADER_NAMES: ReadonlySet<string> = new Set([
-  'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', 'api-key', 'x-auth-token',
-  'x-access-token', 'x-csrf-token', 'x-xsrf-token', 'x-amz-security-token', 'x-session-token', 'x-refresh-token',
+  'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', 'api-key', 'apikey', 'x-auth-token',
+  'x-access-token', 'x-csrf-token', 'x-xsrf-token', 'x-amz-security-token', 'x-session-token', 'x-session-id', 'x-refresh-token',
+  'x-amz-signature', 'x-amz-credential', 'x-goog-signature', 'x-goog-credential',
 ])
 const SENSITIVE_KEY_RE = /(?:^|[_-])(?:authorization|cookie|password|passwd|secret|token|api[_-]?key|session[_-]?id|credential|private[_-]?key)(?:$|[_-])/i
-const SECRET_VALUE_RE = /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}|\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}/g
 
 export function isSensitiveHeader(name: string): boolean {
   const k = name.trim().toLowerCase()
-  return SENSITIVE_HEADER_NAMES.has(k) || SENSITIVE_KEY_RE.test(k)
+  return SENSITIVE_HEADER_NAMES.has(k) || SENSITIVE_KEY_RE.test(k) || isSensitiveHttpHeaderName(k)
 }
 
-/** Mask credential-shaped substrings (bearer/basic tokens, JWTs) inside free text. */
+/**
+ * Mask credential-shaped substrings inside free text with the canonical shared redactor (`src/secret-redaction.ts`):
+ * known token prefixes (`sk_live_`, `ghp_`, `github_pat_`, `AKIA`, `AIza`, …), JWTs, PEM private keys, bearer / basic
+ * tokens, sensitive header lines, signed-URL query parameters and credential-named JSON fields.
+ */
 export function redactSecretText(text: string): string {
-  return text.replace(SECRET_VALUE_RE, m => {
-    const sp = m.search(/\s/)
-    return sp > 0 ? m.slice(0, sp) + ' ' + REDACTED : REDACTED
-  })
+  return redactCredentialText(String(text ?? ''))
 }
 
 /** Header map with sensitive values replaced (or kept verbatim when `reveal`); never throws on junk. */
@@ -589,7 +591,7 @@ export function redactPromptText(text: string): string {
       return v && !PLACEHOLDER_RE.test(v) ? `${lead}${sp}${name}${sep}${REDACTED}` : m
     })
     .replace(SECRET_JSON_FIELD_RE, (_m, key: string) => `${key}"${REDACTED}"`)
-    .replace(SECRET_QUERY_RE, (_m, key: string) => `${key}${REDACTED}`)
+    .replace(SECRET_QUERY_RE, (m, key: string) => (m.slice(key.length).startsWith('[') ? m : `${key}${REDACTED}`))
 }
 
 export interface FixPromptCodeLocation { repo?: string | null; file: string; startLine?: number | null; endLine?: number | null; label?: string | null }

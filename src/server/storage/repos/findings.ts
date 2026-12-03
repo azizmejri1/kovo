@@ -21,7 +21,7 @@ import { isTerminalRunStatus } from '../../run-status.ts'
 import { RECORD_COVERAGE_CONTRACT, appendCoverageEvidenceMetadata, categoryToOwaspCoverageCategory, extractCoverageEvidenceMetadata, mergeRouteCoverageStatuses, normalizeOriginForCoverage, normalizeRouteForCoverage, validateRecordCoverageContractInput } from '../../coverage-category.ts'
 import { FindingCodec, operatorSeverityOverrides, operatorTriageStatuses, type FindingQueryFilter, type OperatorSeverityOverride, type OperatorTriage, type OperatorTriageStatus, type RawFindingRow, type RunFindingRollup, type TriagedFinding } from '../../core/dedup/finding-codec.ts'
 import { computeFindingFingerprint, isOriginWideCwe, normalizeEndpointTemplate } from '../../core/dedup/finding-fingerprint.ts'
-import { redact, redactHeaders, redactJsonValue, type NamedSecret, type SecretMatch } from '../../redact.ts'
+import { redact, redactHeaders, redactJsonValue, redactProofReceiptDisplayText, type NamedSecret, type SecretMatch } from '../../redact.ts'
 import { RESOURCE_STATIC_ASSET_RE, collectionPathFor, extractResourceRefsFromExchange, isOpaqueResourceId, type ExtractedResourceRef, type ResourceHarvestExchange, type ResourceSampleRow } from '../../resource-harvest.ts'
 import * as tables from '../schema.ts'
 import { DEFAULT_EXCHANGE_RETENTION_DAYS, InvariantError, artifactBucket, artifactShardFile, assertConfirmedVerificationClass, boundedArtifactSize, capUtf8Bytes, clampInteger, evidenceTitle, normalizeFactKind, proofColumns, proofRecordOf, replayVerdictConfirmsRuntime, resolvePageLimit, resolvePageOffset, safeFileSize, sanitizeSecretMatches, tenantBlobFile, verificationClassForFinding, type AgentScriptProofRecord, type ApiDependencyRow, type Assignment, type BenchmarkRunRow, type BrokerExchange, type ConfirmationBackingKind, type ConfirmationEvidence, type CoverageEntry, type DbSession, type EndpointParamRow, type EndpointRow, type Fact, type FactKind, type FindingProvenanceOptions, type GraphEdge, type LabTelemetryRow, type PatchProposal, type PruneExchangesOptions, type PruneExchangesResult, type PruneOptions, type PruneResult, type ReplaySpecRow, type RetestRun, type Run, type SastRun, type SecondOrderCanaryRow, type StoreFootprint, type SurfaceProbe } from '../store-session.ts'
@@ -1199,8 +1199,8 @@ export class FindingsRepository {
       sourceOrigins: [...new Set(sourceOrigins)],
       attemptCount: options?.initialAttemptCount ?? 1,
       verifiedInline: options?.verifiedInline ?? false,
-      lastVerificationDiff: options?.lastVerificationDiff ?? null,
-      ...proofColumns(options?.proof),
+      lastVerificationDiff: options?.lastVerificationDiff ? redactJsonValue(options.lastVerificationDiff) : null,
+      ...proofColumns(redactProofReceiptDisplayText(options?.proof)),
       createdAt: Date.now(),
     }).returning().get()
   }
@@ -1209,7 +1209,7 @@ export class FindingsRepository {
   setReplaySpecProof(runId: string, replaySpecId: string, proof: AgentScriptProofRecord): ReplaySpecRow {
     this.assertTenantRun(runId)
     const row = this.session.db.update(tables.replaySpecs)
-      .set(proofColumns(proof))
+      .set(proofColumns(redactProofReceiptDisplayText(proof)))
       .where(and(eq(tables.replaySpecs.runId, runId), eq(tables.replaySpecs.id, replaySpecId)))
       .returning().get()
     if (!row) throw new Error('Replay spec not found.')
@@ -1529,7 +1529,7 @@ export class FindingsRepository {
     cause: string,
   ): ReplaySpecRow {
     return this.session.transaction(() => {
-      const row = this.session.db.update(tables.replaySpecs).set({ lastVerificationDiff: feedback }).where(and(
+      const row = this.session.db.update(tables.replaySpecs).set({ lastVerificationDiff: redactJsonValue(feedback) }).where(and(
         eq(tables.replaySpecs.runId, runId), eq(tables.replaySpecs.id, replaySpecId),
       )).returning().get()
       if (!row) throw new Error('Replay spec not found.')

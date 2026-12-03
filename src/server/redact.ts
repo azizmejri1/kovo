@@ -1,20 +1,24 @@
 import { createHash } from 'node:crypto'
+import {
+  findPemPrivateKeySpans, isTokenShaped, JWT_RE, KNOWN_CREDENTIAL_TOKEN_RE, redactPemPrivateKeys, SECRET_QUERY_PARAM_RE, SENSITIVE_HTTP_HEADER_RE,
+} from '../secret-redaction.ts'
 
 export interface NamedSecret {
   value: string
   placeholder: string
 }
 
-export const SENSITIVE_HTTP_HEADER_RE = /^(?:authorization|proxy-authorization|www-authenticate|proxy-authenticate|cookie|set-cookie|set-cookie2|x-forwarded-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-refresh-token|x-session-token|x-session-id|x-csrf-token|x-xsrf-token|csrf-token|xsrf-token|x-amz-security-token|x-forwarded-authorization|private-token|x-vault-token|x-(?=[a-z0-9-]*(?:key|secret|salt|token)$)[a-z0-9-]*?(?:delegation|signing|hmac|webhook|secret|api|service|internal)[a-z0-9-]*(?:key|secret|salt|token))$/i
+/** Canonical sensitive header names live in the browser-safe shared module (`src/secret-redaction.ts`). */
+export { SENSITIVE_HTTP_HEADER_RE }
 
 const SECRET_KEY_SUFFIX_CORE = '(?:password|passwd|api[_-]?key|signing[_-]?key|webhook[_-]?key|delegation[_-]?key|private[_-]?key|encryption[_-]?key|master[_-]?key|hmac[_-]?key|jwt[_-]?key|secret[_-]?key(?:[_-]?base)?|secret[_-]?access[_-]?key|(?:webhook|hmac|sign(?:ing)?|mac|password|passwd|secret|token|auth|session|encryption|master|jwt|api|hash|crypto|kdf|cookie|csrf|key)[_-]?salt|token|secret|session[_-]?(?:id|key|cookie)|service[_-]?role[_-]?key)'
 
 const SECRET_KEY_CORE = `(?:[A-Za-z0-9_-]*${SECRET_KEY_SUFFIX_CORE}|authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)`
 
 const credentialPatterns = [
-  /\b(?:sk-or-v1-[A-Za-z0-9_-]+|sk-ant-[A-Za-z0-9_-]+|sk-proj-[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9_]+|(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|whsec_[0-9A-Za-z]{16,}|xox[baprs]-[0-9A-Za-z-]{10,}|glpat-[0-9A-Za-z_-]{16,}|SG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}|AIza[0-9A-Za-z_-]{35}|npm_[0-9A-Za-z]{20,}|pypi-[0-9A-Za-z_-]{20,}|hf_[0-9A-Za-z]{20,})\b/g,
-  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/g,
-  /(?<!")\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token)\s*:\s*[^\n\r"]+/gi,
+  KNOWN_CREDENTIAL_TOKEN_RE,
+  JWT_RE,
+  /(?<!")\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-refresh-token|x-session-token|x-session-id|x-csrf-token|x-xsrf-token|x-amz-security-token|x-amz-signature|x-amz-credential|x-goog-signature|x-goog-credential)\s*:\s*[^\n\r"]+/gi,
   /\bBearer\s+[a-z0-9._~+/=-]{8,}/gi,
   new RegExp(
     `("${SECRET_KEY_CORE}"\\s*:\\s*)(?:(null|\\{|\\[|"")|"(?:\\\\.|[^"\\\\])*"|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|true|false)|(?<![A-Za-z0-9_-])${SECRET_KEY_CORE}["']?\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"|'[^']*'|[^\\s&,;}"']+)`,
@@ -43,6 +47,9 @@ const OPAQUE_V9_CAP_HEADER_RE = /^(?:Bearer\s+)?cap:cap\d+$/i
 const OPAQUE_V9_CAP_FOLLOWING_RE = /^\s+cap:cap\d+(?![A-Za-z0-9_:=-]|\.[A-Za-z0-9_-])/
 
 const CAPABILITY_TAG_MASK_CHAR = '\uE000'
+
+/** `Basic <base64>` credentials; redacted only when token-shaped so prose such as `Basic authentication` stays readable. */
+const BASIC_AUTH_TOKEN_RE = /\bBasic[ \t]+([A-Za-z0-9+/=._~-]{8,})/gi
 
 /**
  * C12-A: the broker's fixed, public, low-entropy anon header-presence probe sentinel (mirrors
@@ -109,67 +116,6 @@ function replacePatternOnView(
     cursor = end
     if (match[0].length === 0) re.lastIndex += 1
     match = re.exec(view)
-  }
-  parts.push(text.slice(cursor))
-  return parts.join('')
-}
-
-const PEM_BEGIN_PREFIX = '-----BEGIN '
-const PEM_END_PREFIX = '-----END '
-const PEM_SUFFIX = 'PRIVATE KEY-----'
-const PEM_SUFFIX_LABEL = 'PRIVATE KEY'
-
-/**
- * Strictly linear O(n) `indexOf`-based scanner for `-----BEGIN ... PRIVATE KEY-----` ...
- * `-----END ... PRIVATE KEY-----` blocks (R2-H-27). Never backtracks on unclosed BEGIN markers.
- */
-function findPemMarker(text: string, prefix: string, fromIndex: number): { start: number; end: number } | null {
-  let pos = fromIndex
-  while (pos < text.length) {
-    const idx = text.indexOf(prefix, pos)
-    if (idx === -1) return null
-    let cursor = idx + prefix.length
-    while (cursor < text.length) {
-      const ch = text.charCodeAt(cursor)
-      if (ch === 45 /* '-' */ || ch === 10 /* '\n' */) break
-      cursor += 1
-    }
-    if (
-      cursor < text.length &&
-      text.charCodeAt(cursor) === 45 &&
-      cursor - (idx + prefix.length) >= PEM_SUFFIX_LABEL.length &&
-      text.startsWith(PEM_SUFFIX, cursor - PEM_SUFFIX_LABEL.length)
-    ) {
-      return { start: idx, end: cursor + 5 }
-    }
-    pos = cursor > idx + prefix.length ? cursor : idx + prefix.length
-  }
-  return null
-}
-
-function findPemPrivateKeySpans(text: string, maxSpans = Infinity): Array<{ start: number; end: number }> {
-  if (!text.includes(PEM_BEGIN_PREFIX) || !text.includes(PEM_END_PREFIX)) return []
-  const spans: Array<{ start: number; end: number }> = []
-  let pos = 0
-  while (spans.length < maxSpans && pos < text.length) {
-    const begin = findPemMarker(text, PEM_BEGIN_PREFIX, pos)
-    if (!begin) break
-    const end = findPemMarker(text, PEM_END_PREFIX, begin.end)
-    if (!end) break
-    spans.push({ start: begin.start, end: end.end })
-    pos = end.end
-  }
-  return spans
-}
-
-function redactPemPrivateKeys(text: string): string {
-  const spans = findPemPrivateKeySpans(text)
-  if (spans.length === 0) return text
-  const parts: string[] = []
-  let cursor = 0
-  for (const span of spans) {
-    parts.push(text.slice(cursor, span.start), '[redacted]')
-    cursor = span.end
   }
   parts.push(text.slice(cursor))
   return parts.join('')
@@ -786,6 +732,7 @@ function applyHeuristicRedaction(text: string): string {
         })
   }
   out = out.replace(credentialPatterns[3]!, (m: string, index: number, orig: string) => (isSyntheticProbeSentinelMatch(orig, m, index) ? m : '[redacted]'))
+  out = out.replace(BASIC_AUTH_TOKEN_RE, (m: string, value: string) => (isTokenShaped(value) ? '[redacted]' : m))
   if (out.includes(':') || out.includes('=')) {
     const view = maskStructuredCapabilityTags(out)
     out = view === out
@@ -817,6 +764,21 @@ function applyHeuristicRedaction(text: string): string {
   return out
 }
 
+/**
+ * Export-only scrub of signed-URL / secret query parameters (`X-Amz-Signature`, `X-Goog-Credential`, `sig`, `key`, …)
+ * to `name=[redacted]`, keeping redaction placeholders, opaque v9 capability handles and the anon probe sentinel.
+ *
+ * Deliberately NOT part of write-time `redact()`: `recordExchange()` persists `broker_exchanges.response_body` through
+ * `redact()`, and the `signed_url_mint` confirmation oracle must read the minted signature there to prove a real
+ * cryptographic grant. Every user-facing / external surface goes through `redactForExport*` instead.
+ */
+export function redactSignedUrlQueryParams(text: string): string {
+  if (!text || !text.includes('=')) return text
+  return text.replace(SECRET_QUERY_PARAM_RE, (m: string, lead: string, name: string, value: string) => (
+    value.startsWith('[') || OPAQUE_V9_CAP_HANDLE_RE.test(value) || value.startsWith('cap:hop_') || isSyntheticProbeSentinelValue(value) ? m : `${lead}${name}=[redacted]`
+  ))
+}
+
 export function redactWithMatcher(text: string, matcher?: SecretMatcher): string {
   if (!text) return text
   const bounded = text.length > MAX_REDACT_INPUT_BYTES ? `${text.slice(0, MAX_REDACT_INPUT_BYTES)}…[truncated]` : text
@@ -828,6 +790,14 @@ export function redact(text: string, secrets: readonly NamedSecret[] = []): stri
   if (!text) return text
   const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
   return redactWithMatcher(text, matcher)
+}
+
+/**
+ * User-facing / external redaction (SARIF, v9 narratives & corroborated copy, proof display text): everything `redact()`
+ * scrubs plus signed-URL query parameters. Never use on write-time evidence an oracle re-reads (see `redactSignedUrlQueryParams`).
+ */
+export function redactForExport(text: string, secrets: readonly NamedSecret[] = []): string {
+  return redactSignedUrlQueryParams(redact(text, secrets))
 }
 
 export const secretMatchKinds = [
@@ -1241,9 +1211,12 @@ const sensitiveCredentialKeyPattern = new RegExp(
   'i',
 )
 
-function redactJsonNode<T>(value: T, matcher?: SecretMatcher): T {
-  if (typeof value === 'string') return redactWithMatcher(value, matcher) as unknown as T
-  if (Array.isArray(value)) return value.map(item => redactJsonNode(item, matcher)) as unknown as T
+function redactJsonNode<T>(value: T, matcher?: SecretMatcher, forExport = false): T {
+  if (typeof value === 'string') {
+    const out = redactWithMatcher(value, matcher)
+    return (forExport ? redactSignedUrlQueryParams(out) : out) as unknown as T
+  }
+  if (Array.isArray(value)) return value.map(item => redactJsonNode(item, matcher, forExport)) as unknown as T
   if (value && typeof value === 'object') {
     const src = value as Record<string, unknown>
     const out = createSafeRedactedObject<Record<string, unknown>>(src)
@@ -1251,7 +1224,7 @@ function redactJsonNode<T>(value: T, matcher?: SecretMatcher): T {
       defineSafeOwnProperty(
         out,
         k,
-        sensitiveCredentialKeyPattern.test(k) ? scrubSensitiveSubtree(v) : redactJsonNode(v, matcher),
+        sensitiveCredentialKeyPattern.test(k) || SENSITIVE_HTTP_HEADER_RE.test(k) ? scrubSensitiveSubtree(v) : redactJsonNode(v, matcher, forExport),
       )
     }
     return out as T
@@ -1262,6 +1235,38 @@ function redactJsonNode<T>(value: T, matcher?: SecretMatcher): T {
 export function redactJsonValue<T>(value: T, secrets: readonly NamedSecret[] = []): T {
   const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
   return redactJsonNode(value, matcher)
+}
+
+/** `redactJsonValue` for user-facing / external JSON (adds the export-only signed-URL query-param scrub to every string). */
+export function redactJsonValueForExport<T>(value: T, secrets: readonly NamedSecret[] = []): T {
+  const matcher = secrets.length > 0 ? compileSecretMatcher(secrets, { minLength: 4 }) : undefined
+  return redactJsonNode(value, matcher, true)
+}
+
+/**
+ * Value-shape redaction of the display-only free text on a persisted agent-script proof row
+ * (`receipt.verification.{reason,observed,expected}`, `receipt.receipt.claimedDelta`). Replay-critical fields
+ * (targets, exchange ids, proof patterns, the compiled Verify Fix predicate) are intentionally never rewritten:
+ * they carry persona placeholders, not raw secrets, and re-verification replays them verbatim.
+ */
+export function redactProofReceiptDisplayText<T extends { receipt?: unknown } | null | undefined>(proof: T): T {
+  const row = proof?.receipt
+  if (!row || typeof row !== 'object') return proof
+  const { verification, receipt } = row as { verification?: Record<string, unknown>; receipt?: Record<string, unknown> }
+  const scrub = (rec: Record<string, unknown> | undefined, keys: readonly string[]): Record<string, unknown> | undefined => {
+    if (!rec || typeof rec !== 'object') return rec
+    const out = { ...rec }
+    for (const k of keys) if (typeof out[k] === 'string') out[k] = redactForExport(out[k] as string)
+    return out
+  }
+  return {
+    ...proof,
+    receipt: {
+      ...(row as Record<string, unknown>),
+      ...(verification ? { verification: scrub(verification, ['reason', 'observed', 'expected']) } : {}),
+      ...(receipt ? { receipt: scrub(receipt, ['claimedDelta']) } : {}),
+    },
+  } as T
 }
 
 // ============================================================================
@@ -1370,7 +1375,7 @@ function redactZdrJsonNode<T>(value: T, options: PiiRedactionOptions, matcher?: 
     const src = value as Record<string, unknown>
     const out = createSafeRedactedObject<Record<string, unknown>>(src)
     for (const [k, v] of Object.entries(src)) {
-      if (sensitiveCredentialKeyPattern.test(k)) {
+      if (sensitiveCredentialKeyPattern.test(k) || SENSITIVE_HTTP_HEADER_RE.test(k)) {
         defineSafeOwnProperty(out, k, scrubSensitiveSubtree(v))
       } else if (sensitivePiiKeyPattern.test(k)) {
         defineSafeOwnProperty(

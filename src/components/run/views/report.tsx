@@ -8,6 +8,7 @@ import { Fragment, Suspense, useCallback, useEffect, useMemo, useState } from 'r
 import type { ReactNode } from 'react'
 import { downloadReportMarkdown, exportSarifAction, generatePatchAction } from '../../../actions.ts'
 import type { CapabilityTier, Finding as ReportFinding } from '../../../domain.ts'
+import { redactCredentialText } from '../../../secret-redaction.ts'
 import { indexFindingFixStates, projectTriagedFindings } from '../../../findings-view.ts'
 import type { FindingsViewInputRow, TriageBucketCounts } from '../../../findings-view.ts'
 import {
@@ -363,7 +364,8 @@ export function ReportDoc({ rep, versions, setVersion }: { rep: Rep; versions: n
       '', 'Coverage gaps', ...b.gaps,
     ]
     const filename = reportExportFilename(detail.run.id, rep.version, 'txt')
-    download(lines.join('\n'), filename, 'text/plain; charset=utf-8')
+    // Titles, reasons, remediation and coverage gaps bypass `t`; scrub the whole export with the canonical redactor.
+    download(redactCredentialText(lines.join('\n')), filename, 'text/plain; charset=utf-8')
     toast.show('Exported plain text', { icon: 'download', sub: filename })
   }
   const patch = async (f: ReportFinding) => {
