@@ -33,30 +33,74 @@ export function isSensitiveName(name) {
 }
 
 // Header `Name: value` anywhere in text (line start or after a delimiter); the value runs to end of line or a closing delimiter.
-const HEADER_LINE_RE = /((?:^|[\s(\[{"',;])(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-refresh-token|x-csrf-token|x-xsrf-token|x-amz-security-token|x-session-token)\s*:\s*)[^\r\n"'<>)\]}]+/gim
+const HEADER_LINE_RE = /((?:^|[\s(\[{"',;])(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|apikey|x-auth-token|x-access-token|x-refresh-token|x-csrf-token|x-xsrf-token|x-amz-security-token|x-amz-signature|x-amz-credential|x-goog-signature|x-goog-credential|x-session-token|x-session-id)\s*:\s*)[^\r\n"'<>)\]}]+/gim
 const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token|Digest)\s+[A-Za-z0-9._~+/=-]{6,}/gi
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g
 // `name=value` pairs in URLs and free text (after `?`, `&`, `;`, whitespace, or an opening delimiter).
 const QUERY_PARAM_RE = /(^|[?&;\s(\[{,])([^=&#\s"'<>()[\]{},;]{1,64})=([^&#\s"'<>)\]}]*)/gm
 const JSON_SECRET_RE = /("([A-Za-z0-9_.-]{1,64})"\s*:\s*")((?:[^"\\]|\\.)*)"/g
+// Mirrors `KNOWN_CREDENTIAL_TOKEN_RE` in `src/secret-redaction.ts` (this package ships standalone with zero deps;
+// `tests/redaction-parity.test.ts` pins both to the same adversarial vector).
 const KNOWN_TOKEN_RES = [
-  /\bAKIA[0-9A-Z]{16}\b/g, // AWS access key id
-  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, // GitHub tokens
-  /\bsk-[A-Za-z0-9_-]{20,}\b/g, // provider API keys
-  /\bxox[abpr]-[A-Za-z0-9-]{10,}\b/g, // Slack tokens
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, // AWS access key id
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g, // GitHub fine-grained PAT
+  /\bgh[pousr]_[A-Za-z0-9_]{20,}/g, // GitHub tokens
+  /\bglpat-[0-9A-Za-z_-]{16,}/g, // GitLab PAT
+  /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}/g, // Stripe secret / restricted keys
+  /\bwhsec_[0-9A-Za-z]{16,}/g, // Stripe webhook signing secret
+  /\bsk-[A-Za-z0-9_-]{20,}/g, // OpenAI / Anthropic / OpenRouter API keys
+  /\bAIza[0-9A-Za-z_-]{35}/g, // Google API key
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}/g, // Slack tokens
+  /\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}/g, // SendGrid
+  /\b(?:npm_[0-9A-Za-z]{20,}|pypi-[0-9A-Za-z_-]{20,}|hf_[0-9A-Za-z]{20,})/g, // npm / PyPI / Hugging Face
 ]
+
+const PEM_BEGIN = '-----BEGIN '
+const PEM_END = '-----END '
+const PEM_SUFFIX = 'PRIVATE KEY-----'
+
+/** Linear `indexOf` scan for `-----BEGIN|END … PRIVATE KEY-----` (no regex backtracking on unclosed markers). */
+function pemMarker(text, prefix, from) {
+  let pos = from
+  for (;;) {
+    const idx = text.indexOf(prefix, pos)
+    if (idx === -1) return null
+    let cursor = idx + prefix.length
+    while (cursor < text.length && text[cursor] !== '-' && text[cursor] !== '\n') cursor += 1
+    if (text[cursor] === '-' && cursor - (idx + prefix.length) >= PEM_SUFFIX.length - 5 && text.startsWith(PEM_SUFFIX, cursor - (PEM_SUFFIX.length - 5))) {
+      return { start: idx, end: cursor + 5 }
+    }
+    pos = Math.max(cursor, idx + prefix.length)
+  }
+}
+
+/** Replace every complete PEM private-key block with `[redacted]` (public certificates are kept). */
+export function redactPemBlocks(text) {
+  if (!text.includes(PEM_BEGIN) || !text.includes(PEM_END)) return text
+  let out = ''
+  let pos = 0
+  for (;;) {
+    const begin = pemMarker(text, PEM_BEGIN, pos)
+    const end = begin ? pemMarker(text, PEM_END, begin.end) : null
+    if (!begin || !end) break
+    out += text.slice(pos, begin.start) + REDACTED
+    pos = end.end
+  }
+  return out + text.slice(pos)
+}
 
 /** Redact credentials from free text: header lines, auth schemes, JWTs, secret query params / JSON keys, known token shapes. */
 export function redactText(value, { max = MAX_TEXT } = {}) {
   if (value === undefined || value === null) return ''
   let text = redactSecrets(String(value))
-    .replace(HEADER_LINE_RE, `$1${REDACTED}`)
+    // Values that already start with a placeholder (`[redacted]`, `[persona:…]`) are kept so a second pass is a no-op.
+    .replace(HEADER_LINE_RE, (all, prefix) => (all.slice(prefix.length).startsWith('[') ? all : `${prefix}${REDACTED}`))
     .replace(AUTH_SCHEME_RE, `$1 ${REDACTED}`)
     .replace(JWT_RE, REDACTED)
-    .replace(QUERY_PARAM_RE, (all, sep, name, val) => (isSensitiveName(name) && val ? `${sep}${name}=${REDACTED}` : all))
+    .replace(QUERY_PARAM_RE, (all, sep, name, val) => (isSensitiveName(name) && val && !val.startsWith('[') ? `${sep}${name}=${REDACTED}` : all))
     .replace(JSON_SECRET_RE, (all, prefix, name, val) => (isSensitiveName(name) && val ? `${prefix}${REDACTED}"` : all))
   for (const re of KNOWN_TOKEN_RES) text = text.replace(re, REDACTED)
+  text = redactPemBlocks(text)
   return text.length > max ? `${text.slice(0, max)}… [truncated]` : text
 }
 
@@ -151,11 +195,11 @@ export function findingEndpoint(finding, spec, runData) {
   const step = steps.find(s => s.role === 'probe') ?? steps[0]
   const target = step?.request ?? spec?.proofReceipt?.receipt?.target
   if (target?.method && target?.pathAndQuery) {
-    return `${String(target.method).toUpperCase()} ${target.origin ?? finding?.origin ?? ''}${stripQuery(target.pathAndQuery)}`
+    return redactUrl(`${String(target.method).toUpperCase()} ${target.origin ?? finding?.origin ?? ''}${stripQuery(target.pathAndQuery)}`)
   }
   const exchanges = Array.isArray(runData?.exchangesSummary) ? runData.exchangesSummary : []
   const ex = exchanges.find(e => (finding?.exchangeIds ?? []).includes(e?.id))
-  if (ex?.method && ex?.pathAndQuery) return `${String(ex.method).toUpperCase()} ${ex.origin ?? finding?.origin ?? ''}${stripQuery(ex.pathAndQuery)}`
+  if (ex?.method && ex?.pathAndQuery) return redactUrl(`${String(ex.method).toUpperCase()} ${ex.origin ?? finding?.origin ?? ''}${stripQuery(ex.pathAndQuery)}`)
   return null
 }
 
@@ -194,7 +238,8 @@ function pickKnown(obj) {
 
 function hopTarget(target) {
   if (!target || typeof target !== 'object') return typeof target === 'string' ? redactUrl(stripQuery(target)) : null
-  return [target.method, `${target.origin ?? ''}${stripQuery(target.pathAndQuery ?? target.path ?? '')}`].filter(Boolean).join(' ') || null
+  const label = [target.method, `${target.origin ?? ''}${stripQuery(target.pathAndQuery ?? target.path ?? '')}`].filter(Boolean).join(' ')
+  return label ? redactUrl(label) : null
 }
 
 /** Compact composite (multi-hop) chain summary from the finding evidence or the proof receipt. */
@@ -330,7 +375,7 @@ export function summarizeFinding(finding, runData, runId) {
     status: finding.status,
     category: finding.category ?? null,
     cwe: finding.cwe ?? null,
-    origin: finding.origin ?? null,
+    origin: finding.origin ? redactUrl(finding.origin) : null,
     endpoint: findingEndpoint(finding, spec, runData),
     triageStatus: finding.operatorTriage?.status ?? 'open',
     verificationTier: finding.verificationTier ?? null,
@@ -480,5 +525,6 @@ export function formatFixPrompt(detail) {
     ? `## Verify the fix\n\nDeploy the fix to the scanned environment, then call the \`kovo_verify_fix\` tool with ${code(verifyArgs)}. Kovo re-runs its recorded replay spec server-side and reports \`fixed: true\` when the issue no longer reproduces. If it is fixed, mark it with \`kovo_triage_finding\` (\`status: "fixed"\`).`
     : `## Verify the fix\n\nThis finding has no declarative replay spec, so one-click \`kovo_verify_fix\` is unavailable. Re-scan the origin (\`kovo scan --origin ${detail.origin ?? '<origin>'}\`) after deploying the fix, then mark it with \`kovo_triage_finding\` (\`status: "fixed"\`).`)
 
-  return `${sections.join('\n\n')}\n`
+  // Final defense-in-depth pass: every interpolated field (endpoint, origin, proof lines, cURL) is scrubbed again.
+  return `${redactText(sections.join('\n\n'), { max: Number.POSITIVE_INFINITY })}\n`
 }

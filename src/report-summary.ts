@@ -27,6 +27,7 @@ import {
 } from './findings-view.ts'
 import type { FindingsScopeContext, FindingsViewInputRow, HeaderPostureSummary } from './findings-view.ts'
 import { OWASP_CATEGORY_LABELS } from './vuln-taxonomy.ts'
+import { redactCredentialText } from './secret-redaction.ts'
 
 export {
   HEADER_HYGIENE_CHECK_IDS,
@@ -262,11 +263,12 @@ export function reportHighlights(body: ReportBody, scopeCtx?: Omit<FindingsScope
     return highest
   }, undefined)
   const count = first ? priorityPool.filter(item => item.severity === first.severity).length : 0
+  // The headline label is user-visible copy (UI callout, plain-text export): scrub credential shapes from titles.
   const priority = first && (count === 1
-    ? { label: first.title, finding: first }
+    ? { label: redactCredentialText(first.title), finding: first }
     : {
-        label: count + (first.severity === 'informational' ? ' informational' : ' ' + first.severity + '-severity') +
-          ' findings share top priority. Start with ' + first.title + '.',
+        label: redactCredentialText(count + (first.severity === 'informational' ? ' informational' : ' ' + first.severity + '-severity') +
+          ' findings share top priority. Start with ' + first.title + '.'),
         finding: first,
       })
   const openProofGapsCount = body.openProofGaps?.length ??
