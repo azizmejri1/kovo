@@ -20,6 +20,10 @@ on:
         required: false
         default: true
         type: boolean
+    secrets:
+      KOVO_POSTHOG_KEY:
+        description: 'Opt-in telemetry project key, baked ONLY into official kovo-sh/kovo images (never PRs/forks)'
+        required: false
     outputs:
       worker_digest:
         description: 'Published multi-arch manifest digest for kovo-worker'
@@ -374,6 +378,9 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             KOVO_WORKER_IMAGE=${{ steps.prep.outputs.worker_image }}
+            KOVO_VERSION=${{ steps.prep.outputs.oci_version }}
+            KOVO_POSTHOG_KEY=${{ (github.repository == 'kovo-sh/kovo' && github.event_name != 'pull_request') && secrets.KOVO_POSTHOG_KEY || '' }}
+            KOVO_POSTHOG_HOST=${{ vars.KOVO_POSTHOG_HOST || 'https://us.i.posthog.com' }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.prep.outputs.owner }}/kovo,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=kovo-${{ matrix.arch }}

@@ -47,6 +47,12 @@ RUN set -eux; \
 FROM node:24-bookworm-slim AS runtime
 
 ARG KOVO_WORKER_IMAGE=ghcr.io/kovo-sh/kovo-worker:latest
+# Opt-in anonymous telemetry (src/server/telemetry.ts). The key is injected ONLY by official
+# kovo-sh/kovo image builds from a GitHub Secret; it is empty for forks, PRs, and local builds, which
+# keeps telemetry inert. Even with a key, nothing is sent until the operator explicitly opts in.
+ARG KOVO_POSTHOG_KEY=""
+ARG KOVO_POSTHOG_HOST="https://us.i.posthog.com"
+ARG KOVO_VERSION="dev"
 
 LABEL org.opencontainers.image.source="https://github.com/kovo-sh/kovo" \
       org.opencontainers.image.title="kovo" \
@@ -58,6 +64,9 @@ ENV NODE_ENV=production \
     KOVO_DATA_DIR=/data \
     KOVO_APP_ROOT=/app \
     KOVO_WORKER_IMAGE=${KOVO_WORKER_IMAGE} \
+    KOVO_POSTHOG_KEY=${KOVO_POSTHOG_KEY} \
+    KOVO_POSTHOG_HOST=${KOVO_POSTHOG_HOST} \
+    KOVO_VERSION=${KOVO_VERSION} \
     KOVO_REQUIRE_HARDENED_NODE=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     TRIVY_CACHE_DIR=/tmp/trivy-cache \

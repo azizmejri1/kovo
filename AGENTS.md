@@ -8,6 +8,17 @@
 - **Legacy fixture key path** (host dir outside the repo; may be absent): `~/.config/guardian-fixtures/openrouter.key`. Prefer the Kovo model credential above when it exists.
 - **Dependency install safety (host):** `~/.npmrc` enforces `ignore-scripts=true` and `min-release-age=7`, and `~/.config/uv/uv.toml` enforces `exclude-newer = "7 days"` (configs & `sandbox-dev` wrapper live in `~/dev-aux/dev-safety/`). Run routine installs via `sandbox-dev npm ci` / `sandbox-dev uv sync --frozen`; opt in only for vetted native deps (`npm rebuild <pkg>`) or urgent patches (`--min-release-age-exclude <pkg>`).
 
+## Telemetry privacy invariant
+
+Kovo's product telemetry (`src/server/orchestration/telemetry/telemetry.ts`, hooks in `telemetry-hooks.ts` beside it) is anonymous, server-side only, and **strictly opt-in**. Any change touching it must keep every rule below and stay green under `tests/telemetry-privacy.test.ts`.
+
+1. **Default OFF, zero outbound requests until the user explicitly enables it.** Persisted consent starts `unset`; only `enabled` sends. `KOVO_TELEMETRY=0|false`, `DO_NOT_TRACK=1`, and `NODE_ENV=test` are hard kill-switches that win over consent. The single gate is `isTelemetryActive()` — never add a second send path.
+2. **NEVER bake a PostHog project key into git.** `KOVO_POSTHOG_KEY` is injected only by official `kovo-sh/kovo` non-PR image builds from the `KOVO_POSTHOG_KEY` GitHub Secret (`Dockerfile` `ARG KOVO_POSTHOG_KEY=""` → `ENV`). Forks, PRs, local builds, and dev checkouts have an empty key and stay inert (`configured: false`).
+3. **NEVER send sensitive data** in any event: no source code, no repo names or URLs, no target domains/URLs/paths, no vulnerability findings/titles/CWEs/endpoints/proofs, no custom LLM endpoint URLs (provider normalizes to `"custom"`; model IDs only for public providers), no API keys/tokens/cookies, no GitHub usernames/emails, no error messages or stack traces, and no IP addresses (`$ip: null`, `$geoip_disable: true`, `$process_person_profile: false`).
+4. **Allowlist only.** Only the onboarding milestones (`github_connected`, `repos_connected`, `model_configured`, `first_run_started`), `kovo_telemetry_opted_in`, and `kovo_run_completed` (outcome, mode, duration bucket, aggregate run count and severity counts) may be emitted. The runtime sanitizer drops unknown keys and any value that looks like a URL, path, email, IP, or secret. Adding a property requires updating `EVENT_SCHEMAS`, the adversarial leak test, and this section in the same change.
+5. **Anonymous, resettable ID.** `distinct_id` is a random `crypto.randomUUID()` created lazily on opt-in (never derived from hostname, MAC, username, IP, or project data), rotated by `resetTelemetryInstallId`, and deleted when the user opts out.
+6. **Never break a user flow.** No third-party SDK; one plain `fetch` with a 3s abort, fire-and-forget; failures are swallowed.
+
 ## Hill-climb consultation & push cadence
 
 1. **Consult after every major threshold AND at least hourly.** Thresholds: a recall move of ≥5 percentage points on any suite, a class milestone flip, a capability/release gate status change, or a merged stream that changes the funnel, precision, or worker reliability. While a batch is in flight, also check in at least once an hour even without a threshold. Load the `hillclimb-consult` skill and use its helper (`scripts/consult.sh`); the operator's review pane is `0:2.1` when it is running `agy`, otherwise discover the `agy` pane.

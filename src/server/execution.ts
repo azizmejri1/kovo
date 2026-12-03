@@ -32,6 +32,7 @@ import { hasCuratedAdvisory, queryCves } from './cve-broker.ts'
 import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
 import { runAllRunDisposers, settleOrReport, settleOrReportAsync } from './run-disposers.ts'
+import { recordRunCompletedTelemetry } from './orchestration/telemetry/telemetry-hooks.ts'
 import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
 import { RunWallClockBudgets, settleTerminalBoardMembers } from './orchestration/run-wallclock-helper.ts'
 import { AssignmentClaimRegistry, claimAssignment, purgeActiveJobsForRun, reapOrphanedRunningAssignments, type ClaimHandle } from './assignment-claim.ts'
@@ -632,9 +633,7 @@ export class Execution {
   private cleanupRunState(runId: string, actor?: RunActor): void {
     purgeActiveJobsForRun(this.active, runId, this.claimRegistry)
     this.reconPlanner.clearRunState(runId)
-    this.runState.disposeRun(runId, {
-      onDetLeadConsumedIds: ids => { for (const factId of ids) this.detLeadConsumed.delete(factId) },
-    })
+    this.runState.disposeRun(runId, { onDetLeadConsumedIds: ids => { for (const factId of ids) this.detLeadConsumed.delete(factId) } })
     this.budgetTracker.deleteRun(runId)
     this.board.cleanupRun(runId)
     this.broker.disposeRun(runId)
@@ -649,6 +648,7 @@ export class Execution {
 
   private scheduleRunDisposal(runId: string, terminalState: TerminalRunActorState, reason: string): Promise<RunDrainReport | null> {
     this.shadowRuns.terminate(runId, terminalState, reason)
+    recordRunCompletedTelemetry(this.storage, runId)
     const p = this.disposeRun(runId, { terminalState, reason })
     this.trackMaintenance(p)
     return p
