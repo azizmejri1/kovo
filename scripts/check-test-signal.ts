@@ -227,8 +227,8 @@ function parseArgs(argv: readonly string[]): { only: string[]; concurrency?: num
   return { only, ...(concurrency !== undefined ? { concurrency } : {}) }
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2))
+export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  const args = parseArgs(argv)
   const unknown = args.only.filter(id => !BUG_MUSEUM_FAULTS.some(f => f.id === id))
   if (unknown.length > 0) throw new Error(`check-test-signal: unknown exhibit id(s): ${unknown.join(', ')}`)
   const faults = args.only.length > 0 ? BUG_MUSEUM_FAULTS.filter(f => args.only.includes(f.id)) : BUG_MUSEUM_FAULTS
@@ -238,12 +238,12 @@ async function main(): Promise<void> {
     if (!summary.baseline.ok) console.error(`check-test-signal: FAIL — un-faulted ledger baseline is not green (${summary.baseline.failedRows.join(', ') || summary.baseline.error || 'unknown'})`)
     for (const f of summary.faults.filter(x => x.verdict !== 'caught')) console.error(`check-test-signal: FAIL [${f.verdict}] ${f.id} (${f.file}; anchorMatches=${f.anchorMatches})${f.error ? ` — ${f.error}` : ''}`)
   }
-  process.exit(summary.ok ? 0 : 1)
+  return summary.ok ? 0 : 1
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  main().catch(err => {
+  main().then(code => { process.exitCode = code }, err => {
     console.error(`check-test-signal: FAIL — ${(err as Error).message}`)
-    process.exit(1)
+    process.exitCode = 1
   })
 }
