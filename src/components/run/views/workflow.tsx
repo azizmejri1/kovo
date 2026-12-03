@@ -5,7 +5,7 @@
 // stalled workers), "Active now" capped at 6 rows, then grouped worker rows (each
 // worker listed once). Inspectors: worker, stack, queued steps, step, graph digest.
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { ComponentProps, ReactNode } from 'react'
 import { isTerminalRunStatus } from '../../../shared/run-status.ts'
 import { Dropdown, FilterBox, Tabs } from '../controls.tsx'
 import { useRun, useRunModel } from '../data.tsx'
@@ -23,22 +23,28 @@ import { usePaletteCommands } from '../palette.tsx'
 import type { InspectorMap, InspectorProps } from '../pane.tsx'
 import { cn, runBtn, runDdItem, RW } from '../tw.ts'
 import { fmtTurns } from '../turn-format.ts'
+import { loadGraph, loadInspectors, ssrChunks } from './workflow-chunks.ts'
 import { isLive, QUEUE_ID, setExpanded, useWorkflowLayout } from './workflow-layout.ts'
 
-// The graph canvas is an opt-in mode (~45 KB); load it on demand so the run route chunk stays inside its budget.
-const WorkflowGraph = lazy(() => import('./workflow-graph.tsx').then(m => ({ default: m.WorkflowGraph })))
-// Inspectors (worker trace + timeline rail, stack, steps, digest) load on first selection, one shared chunk.
-let inspectorsModule: ReturnType<typeof importInspectors> | null = null
-function importInspectors() { return import('./workflow-inspector.tsx') }
-const loadInspectors = () => (inspectorsModule ??= importInspectors())
-// Start fetching on the client as soon as the workflow view is evaluated, so hydrating a
+// The graph canvas (~45 KB) and inspectors (worker trace + timeline rail, stack, steps, digest) are
+// split chunks loaded on demand so the run route chunk stays inside its budget (see workflow-chunks.ts).
+// Start fetching inspectors on the client as soon as the workflow view is evaluated, so hydrating a
 // server-rendered inspector (deep link with `sel=worker:…`) never waits on a cold chunk.
 if (typeof window !== 'undefined') void loadInspectors()
+// The client always renders `lazy()` (hydration matches DOM, not component identity), so a late
+// chunk never remounts the view; only the server swaps in the chunk its route loader preloaded.
+const LazyGraph = lazy(() => loadGraph().then(m => ({ default: m.WorkflowGraph })))
+function WorkflowGraph(props: ComponentProps<typeof LazyGraph>) {
+  const Graph = (import.meta.env.SSR && ssrChunks.graph?.WorkflowGraph) || LazyGraph
+  return <Graph {...props} />
+}
 type InspectorName = 'WorkerInspector' | 'StackInspector' | 'StepsInspector' | 'StepInspector' | 'DigestInspector'
+type InspectorComponent = (props: InspectorProps) => ReactNode
 function lazyInspector(name: InspectorName) {
-  const Lazy = lazy(() => loadInspectors().then(m => ({ default: m[name] as (props: InspectorProps) => ReactNode })))
+  const Lazy = lazy(() => loadInspectors().then(m => ({ default: m[name] as InspectorComponent })))
   return function LazyInspector(props: InspectorProps) {
-    return <Suspense fallback={<div className="min-h-0 flex-1" aria-busy="true" aria-label="Loading inspector" />}><Lazy {...props} /></Suspense>
+    const Inner = (import.meta.env.SSR && (ssrChunks.inspectors?.[name] as InspectorComponent | undefined)) || Lazy
+    return <Suspense fallback={<div className="min-h-0 flex-1" aria-busy="true" aria-label="Loading inspector" />}><Inner {...props} /></Suspense>
   }
 }
 
