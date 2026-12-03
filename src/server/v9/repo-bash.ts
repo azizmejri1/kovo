@@ -9,13 +9,14 @@
  * tenant filters with `rg` / `grep` / `find` / `jq` / `awk` / `sed` pipelines, but it cannot write to the repo, reach
  * the network, or spawn interpreters.
  *
- * The session is shared by all app shards and investigators of a run (open calls are coalesced), the worker session
- * serializes its own NDJSON requests, and the seam owner MUST call `close()` when the run ends (see
- * `maybeRunV9Option7Engine`).
+ * Sessions form a bounded per-run pool (`KOVO_REPO_BASH_POOL_SIZE`, default 4, max 8) shared by all app shards and
+ * investigators, so parallel shards no longer serialize on one session lock; each worker session still serializes its
+ * own NDJSON requests, and the seam owner MUST call `close()` when the run ends (see `maybeRunV9Option7Engine`).
  */
 import { join } from 'node:path'
 import { listMountedRepos, projectReposDir } from '../remediation/github-connector.ts'
 import { LinuxWorkerBackend, type WorkerBackend, type WorkerSession } from '../runtime/sandbox/worker-backend.ts'
+import { REPO_BASH_POOL_HARD_CEILINGS, resolveRepoBashPoolSize } from '../run-safety-budgets.ts'
 import type { Store } from '../store.ts'
 import type { Option7BrowserLaunch } from './option7-coordinator.ts'
 
@@ -51,6 +52,8 @@ export interface WorkerRepoBashOptions {
   readonly signal?: AbortSignal
   /** Diagnostic sink for session open/exec/close failures (the failure is also returned to the caller). */
   readonly onError?: (message: string) => void
+  /** Max concurrent read-only worker sessions (default 1; live runs use `resolveRepoBashPoolSize`, default 4, max 8). */
+  readonly poolSize?: number
 }
 
 const failure = (exitCode: number, error: string): RepoBashResult =>
@@ -110,49 +113,98 @@ export function capRepoBashOutput(stdout: string, stderr: string, maxBytes = REP
 }
 
 /**
- * One lazily opened, run-shared `repo_bash` worker session. Concurrent first calls coalesce onto one `openSession`; a
- * session that fails mid-command is dropped so the next call reopens; `close()` is idempotent and never throws.
+ * Read-only command allowlist advertised to the model (and enforced for `ast-grep` / `sg`, whose rewrite flags are
+ * refused). `ast-grep` / `sg` give structural (AST) queries for decorators, resolvers, ORM calls, and tenant filters.
+ */
+export const REPO_BASH_READONLY_COMMANDS: readonly string[] = [
+  'rg', 'grep', 'find', 'jq', 'awk', 'sed', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tree', 'ls', 'cat', 'ast-grep', 'sg',
+]
+const AST_GREP_COMMANDS: readonly string[] = ['ast-grep', 'sg']
+const AST_GREP_WRITE_FLAGS: readonly string[] = ['-U', '--update-all', '-i', '--interactive', '-r', '--rewrite', '--fix']
+
+/** Refuse `ast-grep` / `sg` rewrite / interactive flags (the overlay is read-only anyway; this fails fast and explains why). */
+export function repoBashReadOnlyViolation(command: string): string | undefined {
+  // Command position = first word of each pipeline / list segment (`a | sg ...`, `x; ast-grep ...`, `$(sg ...)`).
+  for (const segment of command.split(/\|\||&&|[|;&\n]|\$\(|`/)) {
+    const words = segment.trim().split(/\s+/).filter(Boolean)
+    const head = words.findIndex(w => !w.includes('=') && w !== '(' && w !== '{')
+    if (head < 0 || !AST_GREP_COMMANDS.includes(words[head]!)) continue
+    for (const w of words.slice(head + 1)) {
+      const flag = w.includes('=') ? w.slice(0, w.indexOf('=')) : w
+      if (AST_GREP_WRITE_FLAGS.includes(flag)) return `readonly_violation: ${words[head]} ${flag} rewrites source; use ast-grep run --pattern / scan --json for read-only matches`
+    }
+  }
+  return undefined
+}
+
+/**
+ * Bounded pool of lazily opened, run-shared `repo_bash` worker sessions (`poolSize`, default 1 for direct callers; the
+ * live seam passes {@link resolveRepoBashPoolSize}, default 4). A call takes an idle session, opens a new one while the
+ * pool has room (concurrent first calls on a 1-slot pool coalesce onto one `openSession`), or waits for a release. A
+ * session that fails mid-command is dropped so the next call reopens; an open failure fails every waiter (no retry
+ * storm); `close()` is idempotent, never throws, and tears down late-opening sessions.
  */
 export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBashHandle {
   const sessionSignal = opts.signal ?? new AbortController().signal
-  let session: WorkerSession | null = null
-  let opening: Promise<WorkerSession> | null = null
+  const poolSize = Math.max(1, Math.min(REPO_BASH_POOL_HARD_CEILINGS.poolSize, Math.floor(opts.poolSize ?? 1)))
+  const live = new Set<WorkerSession>(), idle: WorkerSession[] = [], openings = new Set<Promise<WorkerSession>>()
+  let waiters: Array<{ resolve: () => void; reject: (err: unknown) => void }> = []
   let closed = false
   let closing: Promise<void> | null = null
   const report = (message: string): void => { try { opts.onError?.(message) } catch { /* diagnostics must never break the tool call */ } }
+  const closedError = (): Error => new Error('repo_bash handle is closed')
+  const wakeOne = (): void => { waiters.shift()?.resolve() }
 
-  const open = (): Promise<WorkerSession> => {
-    if (session) return Promise.resolve(session)
-    if (opening) return opening
+  const openOne = (): Promise<WorkerSession> => {
     const pending: Promise<WorkerSession> = opts.backend.openSession(REPO_BASH_ASSIGNMENT_ID, sessionSignal, { reposDir: opts.reposDir, runId: opts.runId })
       .then(async opened => {
-        if (opening === pending) opening = null
+        openings.delete(pending)
         if (closed) {
           // `close()` won the race: tear the late session down here so no worker container leaks.
           await opened.close().catch(err => report(`repo_bash late session close failed: ${errorText(err)}`))
-          throw new Error('repo_bash handle is closed')
+          throw closedError()
         }
-        session = opened
+        live.add(opened)
+        wakeOne()
         return opened
       }, (err: unknown) => {
-        if (opening === pending) opening = null
+        openings.delete(pending)
+        if (live.size === 0 && openings.size === 0) { const failed = waiters; waiters = []; for (const w of failed) w.reject(err) } else wakeOne()
         throw err
       })
-    opening = pending
+    openings.add(pending)
     return pending
+  }
+
+  const acquire = async (): Promise<WorkerSession> => {
+    for (;;) {
+      if (closed) throw closedError()
+      const ready = idle.pop()
+      if (ready) return ready
+      if (live.size + openings.size < poolSize) return openOne()
+      await new Promise<void>((resolve, reject) => { waiters.push({ resolve, reject }) })
+    }
+  }
+  const release = (s: WorkerSession): void => { if (live.has(s) && !closed) { idle.push(s); wakeOne() } }
+  const drop = async (s: WorkerSession): Promise<void> => {
+    if (!live.delete(s)) return
+    await s.close().catch(closeErr => report(`repo_bash session close after failure failed: ${errorText(closeErr)}`))
+    wakeOne()
   }
 
   const exec: RepoBashExecutor = async req => {
     if (closed) return failure(1, 'repo_bash_closed')
     const command = typeof req?.command === 'string' ? req.command : ''
     if (command.trim().length === 0 || command.length > REPO_BASH_MAX_COMMAND_CHARS) return failure(2, 'invalid_command')
+    const readOnly = repoBashReadOnlyViolation(command)
+    if (readOnly) return failure(2, readOnly)
     const cwdPath = resolveRepoBashCwd(req.cwd ?? opts.defaultCwd)
     if (cwdPath === null) return failure(2, INVALID_CWD_ERROR)
     if (opts.signal?.aborted) return failure(130, 'aborted')
     const timeoutMs = clampRepoBashTimeoutMs(req.timeoutMs)
     let active: WorkerSession
     try {
-      active = await open()
+      active = await acquire()
     } catch (err) {
       if (closed) return failure(1, 'repo_bash_closed')
       const message = `session_open_failed: ${errorText(err)}`
@@ -161,15 +213,13 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
     }
     try {
       const res = await active.exec(buildRepoBashScript(cwdPath, command), [], sessionSignal, timeoutMs)
+      release(active)
       const timedOut = res.timedOut === true
       const capped = capRepoBashOutput(res.stdout, res.stderr)
       return { ok: res.exitCode === 0 && !timedOut, exitCode: res.exitCode, ...capped, timedOut, ...(timedOut ? { error: `timed_out after ${timeoutMs}ms` } : {}) }
     } catch (err) {
       // The worker session closes itself on host-side timeouts, aborts, and crashes: forget it so the next call reopens.
-      if (session === active) {
-        session = null
-        await active.close().catch(closeErr => report(`repo_bash session close after failure failed: ${errorText(closeErr)}`))
-      }
+      await drop(active)
       if (opts.signal?.aborted) return failure(130, 'aborted')
       const message = `session_error: ${errorText(err)}`
       report(`repo_bash ${message}`)
@@ -181,11 +231,12 @@ export function createWorkerRepoBashHandle(opts: WorkerRepoBashOptions): RepoBas
     if (closing) return closing
     closed = true
     closing = (async () => {
-      const pending = opening
-      if (pending) await pending.then(() => undefined, () => undefined) // the open callback closes a late session itself
-      const current = session
-      session = null
-      if (current) await current.close().catch(err => report(`repo_bash session close failed: ${errorText(err)}`))
+      const woken = waiters; waiters = []
+      for (const w of woken) w.resolve() // they observe `closed` and return `repo_bash_closed`
+      await Promise.all([...openings].map(p => p.then(() => undefined, () => undefined))) // late sessions close themselves
+      const sessions = [...live]
+      live.clear(); idle.length = 0
+      await Promise.all(sessions.map(s => s.close().catch(err => report(`repo_bash session close failed: ${errorText(err)}`))))
     })()
     return closing
   }
@@ -226,8 +277,9 @@ export async function executeRepoBashTool(executor: RepoBashExecutor | null | un
 export function repoBashPromptRule(defaultCwd?: string): string {
   return [
     `- "${REPO_BASH_TOOL_NAME}" ({ "command": "...", "cwd": "rel/dir" }) runs read-only bash in /repos${defaultCwd ? ` (default cwd: ${defaultCwd})` : ''}`,
-    'with rg, grep, find, jq, awk, sed, head, tail, wc, sort, uniq, cut, tree, pipes, and loops (no network, no repo writes, no python/node; 16 KiB output, 30s max).',
-    'Use it to map decorators, controllers, routers, middleware, GraphQL resolvers, auth guards, and tenant filters instead of guessing file paths.',
+    `with ${REPO_BASH_READONLY_COMMANDS.join(', ')}, pipes, and loops (no network, no repo writes, no python/node; 16 KiB output, 30s max).`,
+    'Use it to map decorators, controllers, routers, middleware, GraphQL resolvers, auth guards, and tenant filters instead of guessing file paths;',
+    'prefer read-only structural queries (`ast-grep run --pattern \'$M.findUnique($$$)\' --json=compact`) for ORM calls and decorators.',
   ].join(' ')
 }
 
@@ -274,7 +326,7 @@ export function buildV9LiveRepoBashAndBrowserSeam(input: {
   const out: { repoBash?: RepoBashExecutor; closeRepoBash?: () => Promise<void>; browser?: Option7BrowserLaunch } = browser ? { browser } : {}
   if (!input.repoDir || !input.backend || !isRepoBashSupportedBackend(input.backend)) return out
   const handle = createWorkerRepoBashHandle({
-    backend: input.backend, reposDir: input.repoDir, runId: input.runId,
+    backend: input.backend, reposDir: input.repoDir, runId: input.runId, poolSize: resolveRepoBashPoolSize({ env: input.env ?? process.env }),
     ...(input.signal ? { signal: input.signal } : {}), ...(input.onError ? { onError: input.onError } : {}),
   })
   return { ...out, repoBash: handle.exec, closeRepoBash: handle.close }

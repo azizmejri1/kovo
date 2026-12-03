@@ -621,6 +621,84 @@ export function resolveWhiteBoxHypothesisCap(input: {
 }
 
 /**
+ * v10 obligation-scaled white-box hypothesis cap: unsatisfied data-access obligations are code-audit work the
+ * repo-scaled 10..30 cap would otherwise starve, so the cap grows with them (`base + obligations`) up to a default
+ * ceiling of 80 (`KOVO_WB_MAX_OBLIGATION_HYPOTHESES`, hard OOM ceiling 150), bounded by `budgetUsd * 6` when a run
+ * budget is known. An explicit caller cap or `KOVO_WB_MAX_HYPOTHESES` always wins (operator intent). `truncated`
+ * is structured truncation telemetry: obligations existed beyond the resolved cap.
+ */
+export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, perUsd: 6, ceiling: 80 } as const
+export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS = { maxHypotheses: 150 } as const
+export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS = { ceiling: 'KOVO_WB_MAX_OBLIGATION_HYPOTHESES' } as const
+
+export interface ObligationScaledHypothesisCap { readonly cap: number; readonly requested: number; readonly truncated: boolean; readonly source: 'base' | 'obligation_scaled' }
+
+export function resolveObligationScaledHypothesisCap(input: {
+  readonly baseCap: number; readonly obligationCount: number; readonly budgetUsd?: number; readonly explicit?: number
+  readonly env?: Readonly<Record<string, string | undefined>>
+}): ObligationScaledHypothesisCap {
+  const env = input.env ?? process.env, d = WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS
+  const base = Math.max(1, Math.floor(finiteNonNegative(input.baseCap)))
+  const obligations = Math.floor(finiteNonNegative(input.obligationCount))
+  const requested = base + obligations * d.perObligation
+  const operatorCap = input.explicit !== undefined || parseBoundedBudgetEnv(WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS.maxHypotheses, env) !== undefined
+  if (obligations === 0 || operatorCap) return { cap: base, requested, truncated: obligations > 0 && requested > base, source: 'base' }
+  const ceiling = resolveBoundedBudgetCap(undefined, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS.ceiling, d.ceiling, WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS.maxHypotheses, env)
+  const usd = finiteNonNegative(input.budgetUsd)
+  const budgetBound = usd > 0 ? Math.max(base, Math.floor(usd * d.perUsd)) : Number.POSITIVE_INFINITY
+  const cap = Math.max(base, Math.min(requested, ceiling, budgetBound))
+  return { cap, requested, truncated: requested > cap, source: 'obligation_scaled' }
+}
+
+// ---------------------------------------------------------------------------
+// v10: Polyglot data-access obligation scan ceilings (repo-root walk; OOM / wall-clock bounded)
+// ---------------------------------------------------------------------------
+
+export const DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS = {
+  maxFiles: 4_000, maxFileBytes: 256 * 1024, maxTotalBytes: 32 * 1024 * 1024, maxDepth: 14, maxObligations: 600, maxSitesPerFile: 200,
+} as const
+export const DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS = {
+  maxFiles: 20_000, maxFileBytes: 1024 * 1024, maxTotalBytes: 128 * 1024 * 1024, maxDepth: 24, maxObligations: 4_000, maxSitesPerFile: 1_000,
+} as const
+export const DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS = {
+  maxFiles: 'KOVO_DAO_MAX_FILES', maxTotalBytes: 'KOVO_DAO_MAX_TOTAL_BYTES', maxObligations: 'KOVO_DAO_MAX_OBLIGATIONS',
+} as const
+
+export interface DataAccessObligationScanBudgets {
+  readonly maxFiles: number; readonly maxFileBytes: number; readonly maxTotalBytes: number; readonly maxDepth: number
+  readonly maxObligations: number; readonly maxSitesPerFile: number
+}
+
+/** Resolve the obligation scan ceilings: explicit > `KOVO_DAO_*` env > default, each clamped to its hard ceiling. */
+export function resolveDataAccessObligationScanBudgets(input: {
+  readonly overrides?: Partial<DataAccessObligationScanBudgets>; readonly env?: Readonly<Record<string, string | undefined>>
+} = {}): DataAccessObligationScanBudgets {
+  const env = input.env ?? process.env, o = input.overrides ?? {}, d = DATA_ACCESS_OBLIGATION_SCAN_DEFAULTS, h = DATA_ACCESS_OBLIGATION_SCAN_HARD_CEILINGS
+  const k = DATA_ACCESS_OBLIGATION_SCAN_ENV_KEYS
+  return {
+    maxFiles: resolveBoundedBudgetCap(o.maxFiles, k.maxFiles, d.maxFiles, h.maxFiles, env),
+    maxFileBytes: clampBoundedInt(o.maxFileBytes ?? d.maxFileBytes, h.maxFileBytes),
+    maxTotalBytes: resolveBoundedBudgetCap(o.maxTotalBytes, k.maxTotalBytes, d.maxTotalBytes, h.maxTotalBytes, env),
+    maxDepth: clampBoundedInt(o.maxDepth ?? d.maxDepth, h.maxDepth),
+    maxObligations: resolveBoundedBudgetCap(o.maxObligations, k.maxObligations, d.maxObligations, h.maxObligations, env),
+    maxSitesPerFile: clampBoundedInt(o.maxSitesPerFile ?? d.maxSitesPerFile, h.maxSitesPerFile),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v10: Bounded `repo_bash` read-only worker session pool (shards no longer serialize on one session)
+// ---------------------------------------------------------------------------
+
+export const REPO_BASH_POOL_DEFAULTS = { poolSize: 4 } as const
+export const REPO_BASH_POOL_HARD_CEILINGS = { poolSize: 8 } as const
+export const REPO_BASH_POOL_ENV_KEYS = { poolSize: 'KOVO_REPO_BASH_POOL_SIZE' } as const
+
+/** Concurrent read-only `repo_bash` worker sessions per run: explicit > `KOVO_REPO_BASH_POOL_SIZE` > 4, clamped to `[1, 8]`. */
+export function resolveRepoBashPoolSize(input: { readonly explicit?: number; readonly env?: Readonly<Record<string, string | undefined>> } = {}): number {
+  return resolveBoundedBudgetCap(input.explicit, REPO_BASH_POOL_ENV_KEYS.poolSize, REPO_BASH_POOL_DEFAULTS.poolSize, REPO_BASH_POOL_HARD_CEILINGS.poolSize, input.env ?? process.env)
+}
+
+/**
  * Cap-bounded fair-share selection over priority-sorted items: first deal one item per distinct
  * key (each key's best-ranked item, in global rank order) so no represented key is starved while
  * `keyCount <= cap`; with `maxKeyShare`, then fill by rank while no key exceeds

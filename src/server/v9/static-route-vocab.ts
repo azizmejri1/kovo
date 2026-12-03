@@ -67,9 +67,21 @@ const AUTH_NOUN_TOKENS: readonly string[] = [
   'auth', 'user', 'session', 'token', 'jwt', 'admin', 'role', 'permission', 'apikey', 'gateway', 'owner', 'member', 'access', 'login', 'loggedin',
   'scope', 'tenant', 'signedin', 'principal', 'identity', 'staff', 'superuser', 'bearer', 'internal', 'service',
 ]
+/**
+ * Validator calls. Primary-key fetchers (`findUnique`, `findFirst`, `findOne`, `findById`, `findByPk`, ...) are NOT
+ * validators: an unscoped PK lookup is the #1 tenant-isolation risk (v10 `unscoped_entity_lookup`), not an auth check.
+ * They validate only against a credential store ({@link CREDENTIAL_STORE_MODELS}: `db.session.findUnique(...)`).
+ */
 const VALIDATOR_EXACT: ReadonlySet<string> = new Set([
   'verify', 'jwtverify', 'timingsafeequal', 'createhmac', 'compare', 'comparesync', 'introspect', 'getsession', 'getserversession', 'getuser',
-  'currentuser', 'auth', 'getclaims', 'findunique', 'findfirst', 'findone', 'findbyid', 'findbypk', 'constructevent', 'constructeventasync',
+  'currentuser', 'auth', 'getclaims', 'constructevent', 'constructeventasync',
+])
+const PK_FETCHERS: ReadonlySet<string> = new Set([
+  'findunique', 'finduniqueorthrow', 'findfirst', 'findfirstorthrow', 'findone', 'findoneby', 'findbyid', 'findbypk',
+])
+const CREDENTIAL_STORE_MODELS: ReadonlySet<string> = new Set([
+  'session', 'sessions', 'apikey', 'apikeys', 'token', 'tokens', 'accesstoken', 'accesstokens', 'personalaccesstoken', 'refreshtoken',
+  'verificationtoken', 'authtoken', 'credential', 'credentials',
 ])
 export const PUBLIC_MARKERS: ReadonlySet<string> = new Set(['public', 'allowanonymous', 'skipauth', 'ispublic', 'noauth', 'publicroute', 'anonymous'])
 export const SERVER_FRAMEWORK_MODULES = ['express', 'hono', 'fastify', 'koa', '@koa/router', 'koa-router', '@nestjs/', 'elysia', 'polka', 'restify', 'itty-router', '@hono/']
@@ -129,6 +141,7 @@ export function callRole(chain: readonly string[], moduleOfRoot: string | undefi
 export function isValidatorCall(chain: readonly string[], moduleOfRoot: string | undefined): boolean {
   const lower = (chain[chain.length - 1] ?? '').toLowerCase()
   if (lower.includes('decode')) return false
+  if (PK_FETCHERS.has(lower)) return chain.slice(0, -1).some(seg => CREDENTIAL_STORE_MODELS.has(seg.toLowerCase().split('_').join('')))
   return VALIDATOR_EXACT.has(lower) || lower.startsWith('verify') || lower.startsWith('validate') || lower.endsWith('verify')
     || (moduleMatches(moduleOfRoot, MODULE_JWT) && lower !== 'sign')
 }

@@ -14,7 +14,7 @@ import type { ContextMessage } from './context-fork.ts'
 import { backfillScaLeadMetadata, correlateRepoOrigins, detectRepoLayout, discriminatingOrigin, matchAppToOrigins, sharedNameTokens, type RepoLayout, type RepoOriginBinding } from './multirepo-layout.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { AUDITOR_FOLLOWUP_TOOL_NAMES, buildFollowUpRule, buildRepoBashAuditorRule, extractFollowUpRequests, followUpTurnGuidance, fulfillFollowUps, fulfillRepoBashFollowUps, READ_APP_FILES_TOOL_NAME, sparseRouteHint } from './whitebox-auditor-followups.ts'
+import { AUDITOR_FOLLOWUP_TOOL_NAMES, buildFollowUpRule, buildRepoBashAuditorRule, extractFollowUpRequests, followUpTurnGuidance, fulfillFollowUps, fulfillRepoBashFollowUps, mustTraceBeforeFinalize, READ_APP_FILES_TOOL_NAME, sparseRouteHint, type PendingTraceWork } from './whitebox-auditor-followups.ts'
 import { REPO_BASH_TOOL_NAME, type RepoBashExecutor } from './repo-bash.ts'
 import { buildChunkRepairMessages, extractHypothesesFromActions, PLANNER_TOOL_NAME, salvageHypothesisItems, type WhiteBoxPlanExtractSource } from './whitebox-plan-json.ts'
 import { normWorkspaceRel, rerootRelatedFiles, resolveShardFilePath, type ShardPathContext } from './whitebox-shard-paths.ts'
@@ -25,7 +25,7 @@ import { applyBasePath, applyBasePathToRouteToken, normalizeBasePath } from './p
 import { deduplicateAndSelectDossiers, driveTurnWithRetry, resolveShardedHypothesisCap, XFF_RATE_LIMIT_ANOMALY_KIND, xffRateLimitVerificationHint } from './whitebox-hypothesis-selection.ts'
 
 export { READ_APP_FILES_TOOL_NAME }
-export type HypothesisEvidenceSource = 'static_matrix' | 'sibling_diff' | 'sca_config' | 'llm_audit'
+export type HypothesisEvidenceSource = 'static_matrix' | 'sibling_diff' | 'sca_config' | 'llm_audit' | 'data_access_obligation'
 export type CodeGuidedAuthState = 'anon' | 'self_register' | 'user' | 'cross_tenant' | 'admin'
 export type AppShardAuditStatus = 'ok' | 'recovered_truncated' | 'parse_error' | 'driver_error' | 'aborted' | 'empty'
 /** Defensive QA verification guidance attached to a code-guided dossier (zero exploit payloads). */
@@ -45,6 +45,16 @@ export interface AppAuditUnit {
   readonly origins?: readonly string[]; readonly entryFiles?: readonly string[]
   /** Hostnames / `basePath`s declared by the app's own deploy config (WB-1 origin hints), used for origin binding. */
   readonly hostHints?: readonly string[]; readonly basePaths?: readonly string[]; /** Example-env (`.env.template`) origins: weak, never outrank a repo binding. */ readonly envOrigins?: readonly string[]
+  /** v10: shared workspace packages this app imports (readable from its shard); `closure_library` units are such packages audited as their own shard. */
+  readonly closureRoots?: readonly string[]; readonly unitKind?: 'app' | 'closure_library'
+  /** Logical router kinds (tRPC / GraphQL / server actions / Django / Rails / Spring) the static matrix did not map. */
+  readonly unmappedRouters?: readonly string[]
+}
+/** v10 unsatisfied data-access obligation forwarded to the auditor (see `discovery/audit/data-access-obligations.ts`). */
+export interface ObligationLeadSummary {
+  readonly id: string; readonly appId?: string; readonly kind: string; readonly language: string; readonly model: string
+  readonly file: string; readonly line: number; readonly enclosingSymbol: string; readonly missingPredicates: readonly string[]
+  readonly secondaryFkFields: readonly string[]; readonly severity: 'high' | 'medium' | 'low'; readonly summary: string; readonly siblingScoped?: string
 }
 /** Optional static route matrix entry (e.g. from Stream WB-1 `static-route-matrix`). */
 export interface StaticRouteSummary {
@@ -86,7 +96,7 @@ export interface ShardedAppAuditInput {
   readonly serviceOriginMap?: Readonly<Record<string, readonly string[]>>; readonly liveRoutes?: ReadonlyArray<{ readonly origin: string; readonly pathTemplate: string }>
   readonly turnDriver: Option7TurnDriver; readonly signal?: AbortSignal; /** Sandboxed read-only `repo_bash` over `/repos` (follow-up turns only). */ readonly repoBash?: RepoBashExecutor
   readonly appUnits?: readonly AppAuditUnit[]; readonly staticRoutes?: readonly StaticRouteSummary[]
-  readonly guardAnomalies?: readonly GuardAnomalySummary[]; readonly scaLeads?: readonly ScaLeadSummary[]
+  readonly guardAnomalies?: readonly GuardAnomalySummary[]; readonly scaLeads?: readonly ScaLeadSummary[]; readonly obligations?: readonly ObligationLeadSummary[]
   readonly maxParallelShards?: number; readonly maxFollowUpTurns?: number; readonly maxFilesPerApp?: number; readonly maxCharsPerApp?: number
   readonly maxAppShards?: number; readonly maxHypotheses?: number; readonly budgetUsd?: number; readonly env?: Readonly<Record<string, string | undefined>>
 }
@@ -98,6 +108,8 @@ export interface ShardedAppAuditResult {
   readonly reposDetected?: number; readonly reposPacked?: number; readonly repoOriginBindings?: number
   readonly hypothesisCap: number; readonly candidateHypotheses: number; readonly hypothesesPerApp: Readonly<Record<string, number>>; readonly appsWithHypotheses: number; readonly error?: string
   readonly droppedItems?: number // C11-A: malformed items dropped across all shards (count only)
+  /** v10: obligation dossiers promoted / dropped by the (obligation-scaled) hypothesis cap (truncation telemetry). */
+  readonly obligationsPromoted?: number; readonly obligationsDropped?: number
 }
 export interface ResolvedShardedBudgets {
   readonly maxFilesPerApp: number; readonly maxCharsPerApp: number; readonly orgMaxFiles: number; readonly orgMaxChars: number
@@ -119,7 +131,8 @@ const MAX_UNREAD_INDEX_FILES = 40, MAX_LINE_CHARS = 240, MAX_STATIC_CONTEXT_CHAR
 
 const APP_CONTAINER_DIRS: readonly string[] = ['apps', 'services']
 const APP_MANIFEST_FILES: readonly string[] = ['package.json', 'go.mod', 'pyproject.toml', 'requirements.txt', 'Cargo.toml', 'Gemfile', 'composer.json', 'deno.json']
-const VALID_EVIDENCE_SOURCES: ReadonlySet<HypothesisEvidenceSource> = new Set(['static_matrix', 'sibling_diff', 'sca_config', 'llm_audit'])
+const VALID_EVIDENCE_SOURCES: ReadonlySet<HypothesisEvidenceSource> = new Set(['static_matrix', 'sibling_diff', 'sca_config', 'llm_audit', 'data_access_obligation'])
+const OBLIGATION_PRIORITY: Readonly<Record<ObligationLeadSummary['severity'], number>> = { high: 94, medium: 88, low: 80 }
 const VALID_AUTH_STATES: ReadonlySet<CodeGuidedAuthState> = new Set(['anon', 'self_register', 'user', 'cross_tenant', 'admin'])
 const HTTP_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT', 'PATCH', 'DELETE'])
 const INVARIANT_TO_SINK: Readonly<Record<string, string>> = {
@@ -315,7 +328,7 @@ function belongsToApp(itemAppId: string | undefined, itemFile: string, unit: App
 }
 
 function buildAppLeadPriority(
-  unit: AppAuditUnit, routes: readonly StaticRouteSummary[], anomalies: readonly GuardAnomalySummary[], scaLeads: readonly ScaLeadSummary[],
+  unit: AppAuditUnit, routes: readonly StaticRouteSummary[], anomalies: readonly GuardAnomalySummary[], scaLeads: readonly ScaLeadSummary[], obligations: readonly ObligationLeadSummary[] = [],
 ): Map<string, LeadFilePriority> {
   const scores = new Map<string, number>(), lines = new Map<string, Set<number>>()
   const add = (rawFile: string, weight: number, line?: number): void => {
@@ -329,6 +342,7 @@ function buildAppLeadPriority(
   for (const entry of unit.entryFiles ?? []) add(entry, 100)
   for (const a of anomalies) { add(a.file, a.severity === 'high' ? 260 : a.severity === 'medium' ? 180 : 100, a.line); for (const rel of a.relatedFiles ?? []) add(rel, 90) }
   for (const s of scaLeads) { add(s.file, s.matchKind === 'confirmed_config_match' ? 260 : s.matchKind === 'config_heuristic' ? 140 : 80, s.line); for (const rel of s.relatedFiles ?? []) add(rel, 90) }
+  for (const o of obligations) add(o.file, o.severity === 'high' ? 220 : o.severity === 'medium' ? 150 : 90, o.line)
   for (const r of routes) {
     const isWrite = r.method.toUpperCase() !== 'GET' && r.method.toUpperCase() !== 'HEAD' && r.method.toUpperCase() !== 'OPTIONS'
     add(r.file, r.isServerAction ? 130 : (isWrite && (r.guards?.length ?? 0) === 0 ? 120 : isWrite ? 80 : 50), r.line)
@@ -428,7 +442,7 @@ function inferAnomalyAuthState(anomaly: GuardAnomalySummary): CodeGuidedAuthStat
 /** Deterministically promote high-confidence `sibling_diff` and `confirmed_config_match` SCA leads. */
 export function promoteDeterministicHypotheses(input: {
   readonly units: readonly AppAuditUnit[]; readonly guardAnomalies?: readonly GuardAnomalySummary[]
-  readonly scaLeads?: readonly ScaLeadSummary[]; readonly allowedOrigins: readonly string[]
+  readonly scaLeads?: readonly ScaLeadSummary[]; readonly obligations?: readonly ObligationLeadSummary[]; readonly allowedOrigins: readonly string[]
 }): CodeGuidedHypothesis[] {
   const normOrigins = normalizeOrigins(input.allowedOrigins), unitRoots = input.units.map(u => u.relRoot)
   const unitFor = (appId: string | undefined, file: string) => input.units.find(u => belongsToApp(appId, file, u, unitRoots))
@@ -473,25 +487,41 @@ export function promoteDeterministicHypotheses(input: {
       assetKey: 'identity_access', category: 'identity_access', priority: s.severity === 'critical' ? 98 : s.severity === 'high' ? 94 : 88, evidenceSource: 'sca_config', leadSignal: 'confirmed_config_match', ...(s.authState ? { authState: s.authState } : {}), verificationHint, summary, detail, packageName: s.packageName, ...(s.advisoryId ? { advisoryId: s.advisoryId } : {}),
     })
   }
+  for (const o of input.obligations ?? []) {
+    const unit = unitFor(o.appId, o.file), origin = discriminatingOrigin(unit?.origins, normOrigins), missing = o.missingPredicates.join(', ') || o.secondaryFkFields.join(', ') || 'tenant scope'
+    const verificationHint: VerificationHint = {
+      controlVsVariant: `Map ${o.enclosingSymbol} (${normRel(o.file)}:${o.line}) to its live entrypoint, then run a cross-tenant differential: tenant A's own ${o.model} (control) vs tenant B's ${o.model} id${o.secondaryFkFields.length ? ` / ${o.secondaryFkFields.join(', ')}` : ''} under tenant A's session (variant).`,
+      inspectSignal: `Variant returns or mutates tenant B's ${o.model} (2xx + foreign tenant data / persisted cross-tenant binding) where a ${missing} check should deny.`,
+    }
+    out.push({
+      id: `wb_det_dao_${out.length + 1}`, ...(unit ? { appId: unit.appId } : o.appId ? { appId: o.appId } : {}), ...(origin ? { origin } : {}),
+      file: normRel(o.file), line: o.line, sinkKind: 'db_query_or_orm', ownershipCheck: `missing:${missing}`, assetKey: 'tenant_isolation', category: 'tenant_isolation',
+      priority: OBLIGATION_PRIORITY[o.severity], evidenceSource: 'data_access_obligation', anomalyKind: o.kind, authState: 'cross_tenant', verificationHint,
+      summary: `${o.kind}: ${o.summary}`.slice(0, 200), detail: [o.summary, `[${o.language} ${o.model} in ${o.enclosingSymbol}]`, o.siblingScoped ?? '', verificationHint.controlVsVariant ?? ''].filter(Boolean).join(' — ').slice(0, 600),
+    })
+  }
   return out
 }
 
 function buildStaticContextBlock(
   unit: AppAuditUnit, routes: readonly StaticRouteSummary[], anomalies: readonly GuardAnomalySummary[], scaLeads: readonly ScaLeadSummary[], authXRay?: AuthXRayReport | null,
+  obligations: readonly ObligationLeadSummary[] = [],
 ): string {
   const sections: string[] = []
+  if (obligations.length > 0) sections.push(`## Unsatisfied Data-Access Obligations (trace each to its entrypoint before finalizing; ${obligations.length} total)\n` + obligations.slice(0, 20).map(o => `- [${o.severity}/${o.kind}] ${o.model} @ ${o.file}:${o.line} in ${o.enclosingSymbol} — ${o.missingPredicates.length ? `missing ${o.missingPredicates.join('/')}` : ''}${o.secondaryFkFields.length ? ` bindable ${o.secondaryFkFields.join('/')}` : ''}${o.siblingScoped ? `; ${o.siblingScoped}` : ''}`).join('\n'))
   if (anomalies.length > 0) sections.push('## Sibling Guard Anomalies (High Priority)\n' + anomalies.slice(0, 16).map(a => `- [${a.severity}${a.confidence ? `/${a.confidence}` : ''}] ${a.method} ${a.path} @ ${a.file}${a.line ? `:${a.line}` : ''} — kind=${a.kind}; missingGuards=${a.missingGuards.join(',') || 'none'}${a.peerRoutes?.length ? `; peers=${a.peerRoutes.slice(0, 3).join(', ')}` : ''}`).join('\n'))
   if (scaLeads.length > 0) sections.push('## SCA x Config Correlated Leads (High Priority)\n' + scaLeads.slice(0, 12).map(s => `- [${s.severity}/${s.matchKind}] ${s.packageName}${s.version ? `@${s.version}` : ''}${s.advisoryId ? ` (${s.advisoryId})` : ''} @ ${s.file}${s.line ? `:${s.line}` : ''} — ${s.summary.slice(0, 180)}`).join('\n'))
   if (routes.length > 0) sections.push('## Static Route Matrix\n' + routes.slice(0, 30).map(r => `- ${r.method} ${r.path} @ ${r.file}${r.line ? `:${r.line}` : ''} [guards=${r.guards?.join(',') || 'none'}${r.isServerAction ? '; server_action' : ''}${r.actionId ? `; Next-Action=${r.actionId}` : ''}${r.pagePath ? `; page=${r.pagePath}` : ''}${r.authStrength ? `; strength=${r.authStrength}` : ''}${r.authState ? `; authState=${r.authState}` : ''}]`).join('\n'))
   if (authXRay) { const brief = renderAuthXRayBrief(authXRay).slice(0, 1_800); if (brief.length > 0) sections.push(`## Auth X-Ray Static Summary (${unit.appId})\n${brief}`) }
-  return sections.join('\n\n').slice(0, MAX_STATIC_CONTEXT_CHARS)
+  return sections.join('\n\n').slice(0, MAX_STATIC_CONTEXT_CHARS + (obligations.length > 0 ? 3_000 : 0))
 }
 
 function buildShardPrompts(input: {
   readonly unit: AppAuditUnit; readonly allowedOrigins: readonly string[]; readonly allowedPersonas: readonly string[]
   readonly packed: PackedAppSource; readonly staticContext: string; readonly maxFollowUpTurns: number; readonly staticRouteCount: number; readonly hasRepoBash?: boolean
+  readonly pending?: PendingTraceWork
 }): { systemPrompt: string; userPrompt: string } {
-  const followUpRule = buildFollowUpRule(input.maxFollowUpTurns), routeHint = sparseRouteHint(input.staticRouteCount, input.maxFollowUpTurns)
+  const followUpRule = buildFollowUpRule(input.maxFollowUpTurns, input.pending), routeHint = sparseRouteHint(input.staticRouteCount, input.maxFollowUpTurns, input.unit.unmappedRouters)
   const systemPrompt = [
     '# White-Box Per-App Verification Auditor (Defensive Security QA)',
     'You are an authorized defensive security QA auditor reviewing one application unit for an authorized target.',
@@ -507,6 +537,7 @@ function buildShardPrompts(input: {
     `## App Audit Unit: ${input.unit.appId}${input.unit.relRoot ? ` (root: ${input.unit.relRoot})` : ''}${input.unit.framework ? ` [framework: ${input.unit.framework}]` : ''}${input.unit.basePaths?.length ? ` [basePath: ${input.unit.basePaths.join(', ')}]` : ''}`,
     `Bound Live Origins: ${(input.unit.origins && input.unit.origins.length > 0 ? input.unit.origins : input.allowedOrigins).join(', ') || '(none)'}${input.unit.basePaths?.length ? ` (keep basePath ${input.unit.basePaths[0]} on all HTTP routes; never strip or double-prefix)` : ''}`,
     `Allowed Personas: ${input.allowedPersonas.join(', ') || '(none)'}`,
+    ...(input.unit.closureRoots?.length ? [`Workspace dependency closure (shared packages readable via read_source / grep_source): ${input.unit.closureRoots.join(', ')}`] : []),
     ...(input.staticContext ? [input.staticContext] : []), ...(routeHint ? [routeHint] : []),
     ...(unreadSection ? [unreadSection] : []),
     `## Packed Application Source (${input.packed.relPaths.length} file(s), ${input.packed.sourceChars} chars)\n${input.packed.packedSource}`,
@@ -559,11 +590,13 @@ async function runOneAppShard(params: {
   readonly turnDriver: Option7TurnDriver; readonly plannerAsset: CrownJewelAsset
   readonly maxFollowUpTurns: number; readonly deterministicCount: number; readonly staticRouteCount: number; readonly signal?: AbortSignal
   readonly knownRoots?: readonly string[]; readonly scaLeads?: readonly ScaLeadSummary[]; readonly repoBash?: RepoBashExecutor
+  readonly workspaceUnitRoots?: readonly string[]; readonly pending?: PendingTraceWork
 }): Promise<{ hypotheses: CodeGuidedHypothesis[]; result: AppShardAuditResult }> {
   const startedAt = Date.now(), origins = params.unit.origins && params.unit.origins.length > 0 ? params.unit.origins : params.allowedOrigins
   const { systemPrompt, userPrompt } = buildShardPrompts({
     unit: params.unit, allowedOrigins: params.allowedOrigins, allowedPersonas: params.allowedPersonas,
     packed: params.packed, staticContext: params.staticContext, maxFollowUpTurns: params.maxFollowUpTurns, staticRouteCount: params.staticRouteCount, hasRepoBash: Boolean(params.repoBash),
+    ...(params.pending ? { pending: params.pending } : {}),
   })
   const makeResult = (patch: Partial<AppShardAuditResult> & { status: AppShardAuditStatus }): AppShardAuditResult => ({
     shardIndex: params.shardIndex, appId: params.unit.appId, relRoot: params.unit.relRoot, origins,
@@ -580,22 +613,32 @@ async function runOneAppShard(params: {
   let followUpTurns = 0, followUpGreps = 0, followUpBash = 0, repairAttempted = false, driverRetries = 0
   const followUpToolNames = params.repoBash ? [PLANNER_TOOL_NAME, ...AUDITOR_FOLLOWUP_TOOL_NAMES, REPO_BASH_TOOL_NAME] : [PLANNER_TOOL_NAME, ...AUDITOR_FOLLOWUP_TOOL_NAMES]
   const onRetry = (): void => { driverRetries += 1 }
+  // v10: unsatisfied obligations / unmapped routers withhold the planner tool on turn 1 (trace first).
+  const mustTrace = mustTraceBeforeFinalize(params.maxFollowUpTurns, params.pending)
+  // Stable branch id across follow-up turns: the provider session / prompt-cache key never changes mid-shard.
+  const branchId = `wb_audit_${params.unit.appId}`
+  let earlyFallback: ReturnType<typeof extractHypothesesFromActions> | undefined
   try {
     let extracted: ReturnType<typeof extractHypothesesFromActions> = { items: [], source: 'empty', parseFailure: 'no turn executed' }
     for (let step = 0; step <= params.maxFollowUpTurns; step += 1) {
       if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
       const allowFollowUp = step < params.maxFollowUpTurns
-      const toolNames = allowFollowUp ? followUpToolNames : [PLANNER_TOOL_NAME]
-      const branchId = step === 0 ? `wb_audit_${params.unit.appId}` : `wb_audit_${params.unit.appId}_f${step}`
+      const toolNames = !allowFollowUp ? [PLANNER_TOOL_NAME] : step === 0 && mustTrace ? followUpToolNames.filter(t => t !== PLANNER_TOOL_NAME) : followUpToolNames
       const actions = await driveTurnWithRetry(params.turnDriver, { asset: params.plannerAsset, branchId, turn: params.shardIndex + step, messages, toolNames }, params.signal, onRetry)
       if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
-      const maybeHypotheses = extractHypothesesFromActions(actions)
-      if (maybeHypotheses.source === 'tool_call' || maybeHypotheses.source === 'json_text' || maybeHypotheses.source === 'recovered_truncated_json') { extracted = maybeHypotheses; break }
+      const maybeHypotheses = extractHypothesesFromActions(actions), reqs = extractFollowUpRequests(actions), bashes = params.repoBash ? reqs.bashes ?? [] : []
+      const submitted = maybeHypotheses.source === 'tool_call' || maybeHypotheses.source === 'json_text' || maybeHypotheses.source === 'recovered_truncated_json'
+      if (submitted && step === 0 && mustTrace && allowFollowUp && reqs.reads.length === 0 && reqs.greps.length === 0 && bashes.length === 0) {
+        // Premature turn-1 dossier: keep it as a fallback, then require tracing (no orphaned tool call: it arrived as text).
+        earlyFallback = maybeHypotheses
+        messages.push({ role: 'user', content: `Untraced work remains (${params.pending!.obligations} data-access obligation(s)${params.pending!.unmappedRouters.length ? `, unmapped ${params.pending!.unmappedRouters.join('/')} routers` : ''}): trace entrypoint -> guard -> data-access site with grep_source / read_source first, then call "${PLANNER_TOOL_NAME}".` })
+        continue
+      }
+      if (submitted) { extracted = maybeHypotheses; break }
       if (allowFollowUp) {
-        const reqs = extractFollowUpRequests(actions), bashes = params.repoBash ? reqs.bashes ?? [] : []
         if (reqs.reads.length > 0 || reqs.greps.length > 0 || bashes.length > 0) {
           followUpTurns += 1
-          const fulfilled = fulfillFollowUps(appAbsRoot, params.unit.relRoot, reqs, `wb${params.shardIndex}_f${followUpTurns}`)
+          const fulfilled = fulfillFollowUps(appAbsRoot, params.unit.relRoot, reqs, `wb${params.shardIndex}_f${followUpTurns}`, { workspaceUnitRoots: params.workspaceUnitRoots ?? [], closureRoots: params.unit.closureRoots ?? [] })
           const bashed = params.repoBash && bashes.length > 0 ? await fulfillRepoBashFollowUps(params.repoBash, params.unit.relRoot, bashes, `wb${params.shardIndex}_f${followUpTurns}`) : { messages: [], calls: 0 }
           followUpFilesRead.push(...fulfilled.filesRead); followUpDeniedPaths.push(...fulfilled.deniedPaths); followUpGreps += fulfilled.grepQueries; followUpBash += bashed.calls
           if (params.signal?.aborted) return { hypotheses: [], result: makeResult({ status: 'aborted', followUpTurns, followUpFilesRead, followUpDeniedPaths, error: 'aborted' }) }
@@ -604,6 +647,7 @@ async function runOneAppShard(params: {
         }
       }
       extracted = maybeHypotheses
+      if ((extracted.source === 'parse_error' || extracted.source === 'empty') && earlyFallback) { extracted = earlyFallback; break }
       if (extracted.source === 'parse_error' || extracted.source === 'empty') {
         repairAttempted = true
         const repaired = extractHypothesesFromActions(await params.turnDriver({
@@ -655,7 +699,12 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   }
   const rankedUnits = [...allUnits].sort((a, b) => unitSignalScore(b) - unitSignalScore(a) || (a.appId < b.appId ? -1 : a.appId > b.appId ? 1 : 0))
   const selectedUnits = rankedUnits.slice(0, budgets.maxAppShards), droppedAppIds = rankedUnits.slice(budgets.maxAppShards).map(u => u.appId)
-  const deterministicHypotheses = promoteDeterministicHypotheses({ units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, allowedOrigins: normOrigins })
+  const deterministicHypotheses = promoteDeterministicHypotheses({ units: allUnits, guardAnomalies: input.guardAnomalies, scaLeads: input.scaLeads, obligations: input.obligations, allowedOrigins: normOrigins })
+  // v10 repo-root jail: other units / repos are readable only through a shard's workspace dependency closure.
+  const workspaceUnitRoots = [...new Set([
+    ...allUnits.map(u => u.relRoot), ...listWorkspaceSubApps(repoRoot, '').map(x => x.relRoot),
+    ...layout.repos.flatMap(r => [r.relRoot, ...listWorkspaceSubApps(join(repoRoot, r.relRoot), r.relRoot).map(x => x.relRoot)]),
+  ])].filter(r => r.length > 0)
   const detCountByApp = new Map<string, number>()
   for (const h of deterministicHypotheses) if (h.appId) detCountByApp.set(h.appId, (detCountByApp.get(h.appId) ?? 0) + 1)
 
@@ -668,8 +717,9 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     const routes = (input.staticRoutes ?? []).filter(r => belongsToApp(r.appId, r.file, unit, allRoots))
     const anomalies = (input.guardAnomalies ?? []).filter(a => belongsToApp(a.appId, a.file, unit, allRoots))
     const scaLeads = (input.scaLeads ?? []).filter(s => belongsToApp(s.appId, s.file, unit, allRoots))
+    const obligations = (input.obligations ?? []).filter(o => belongsToApp(o.appId, o.file, unit, allRoots))
     const walk = collectAppUnitSourceFiles(repoRoot, unit.relRoot, {
-      authXRay: input.authXRay, priority: buildAppLeadPriority(unit, routes, anomalies, scaLeads),
+      authXRay: input.authXRay, priority: buildAppLeadPriority(unit, routes, anomalies, scaLeads, obligations),
       skipAppRoots: allRoots.filter(r => r !== unit.relRoot), maxFiles: Math.max(budgets.maxFilesPerApp * 4, 96),
     })
     const remainingApps = Math.max(1, selectedUnits.length - idx)
@@ -683,7 +733,8 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     filesPackedPerApp[unit.appId] = packed.relPaths.length; charsPackedPerApp[unit.appId] = packed.sourceChars
     walkTruncated ||= packed.walkTruncated; if (packed.packTruncated) appBudgetsTruncated += 1
     if (walk.files.length > packed.relPaths.length && (orgFilesUsed >= budgets.orgMaxFiles || orgCharsUsed >= budgets.orgMaxChars)) orgBudgetTruncated = true
-    return { shardIndex: idx + 1, unit, packed, scaLeads, staticRouteCount: routes.length, staticContext: buildStaticContextBlock(unit, routes, anomalies, scaLeads, input.authXRay), deterministicCount: detCountByApp.get(unit.appId) ?? 0 }
+    const pending: PendingTraceWork = { obligations: obligations.length, unmappedRouters: unit.unmappedRouters ?? [] }
+    return { shardIndex: idx + 1, unit, packed, scaLeads, pending, staticRouteCount: routes.length, staticContext: buildStaticContextBlock(unit, routes, anomalies, scaLeads, input.authXRay, obligations), deterministicCount: detCountByApp.get(unit.appId) ?? 0 }
   })
 
   const plannerAsset: CrownJewelAsset = {
@@ -693,7 +744,7 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   }
   const settled = await runBoundedParallel(preparedShards, budgets.concurrency, shard => runOneAppShard({
     ...shard, repoRoot, allowedOrigins: normOrigins, allowedPersonas: input.allowedPersonas, turnDriver: input.turnDriver,
-    plannerAsset, maxFollowUpTurns: budgets.maxFollowUpTurns, signal: input.signal, ...(input.repoBash ? { repoBash: input.repoBash } : {}),
+    plannerAsset, maxFollowUpTurns: budgets.maxFollowUpTurns, signal: input.signal, ...(input.repoBash ? { repoBash: input.repoBash } : {}), workspaceUnitRoots,
     knownRoots: [...new Set([...allRoots, ...layout.repos.map(r => r.relRoot)])].filter(r => r.length > 0),
   }), input.signal ? { signal: input.signal } : {})
   const outcomes = settled.map((s, idx) => s.ok ? s.value : {
@@ -713,8 +764,10 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const parseFailures = shardResults.filter(r => r.status === 'parse_error').length
   const failed = shardResults.filter(r => r.status === 'parse_error' || r.status === 'driver_error' || r.status === 'aborted')
   const error = failed.length > 0 ? `${failed.length}/${shardResults.length} app shard(s) failed: ${failed.map(r => `${r.appId} (${r.status}${r.error ? `: ${r.error}` : ''})`).join('; ')}`.slice(0, 400) : undefined
-  const hypothesisCap = resolveShardedHypothesisCap({ appCount: allUnits.length, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env })
+  const obligationDossiers = deterministicHypotheses.filter(h => h.evidenceSource === 'data_access_obligation').length
+  const hypothesisCap = resolveShardedHypothesisCap({ appCount: allUnits.length, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env, obligationCount: obligationDossiers })
   const merged = deduplicateAndSelectDossiers([...deterministicHypotheses, ...outcomes.flatMap(o => o.hypotheses)], hypothesisCap, allUnits.length > 1, deterministicHypotheses.length)
+  const obligationsPromoted = merged.hypotheses.filter(h => h.evidenceSource === 'data_access_obligation').length
   const budgetTelemetry: ShardedAuditBudgetTelemetry = {
     maxFilesPerApp: budgets.maxFilesPerApp, maxCharsPerApp: budgets.maxCharsPerApp, orgMaxFiles: budgets.orgMaxFiles,
     orgMaxChars: budgets.orgMaxChars, maxAppShards: budgets.maxAppShards, orgBudgetTruncated, appBudgetsTruncated,
@@ -730,5 +783,6 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
     hypothesisCap, candidateHypotheses: merged.candidateCount, hypothesesPerApp: merged.perApp, appsWithHypotheses: Object.keys(merged.perApp).length,
     ...(error ? { error } : {}),
     ...(shardResults.some(r => (r.droppedItems ?? 0) > 0) ? { droppedItems: shardResults.reduce((acc, r) => acc + (r.droppedItems ?? 0), 0) } : {}),
+    ...(obligationDossiers > 0 ? { obligationsPromoted, obligationsDropped: Math.max(0, obligationDossiers - obligationsPromoted) } : {}),
   }
 }

@@ -1,0 +1,519 @@
+/**
+ * v10 Polyglot Data-Access Obligation Graph.
+ *
+ * A language-neutral defensive-QA pass over the WHOLE repo root (monorepo packages included) that turns ORM / data-access
+ * code into typed, unsatisfied verification obligations the white-box auditor must trace before it may finalize:
+ *
+ *   1. `unscoped_entity_lookup`            PK read / update / delete on a tenant-scoped model with no tenant predicate in
+ *                                          the query filter (and no post-fetch tenant comparison in the enclosing symbol);
+ *   2. `unverified_secondary_fk_binding`   a write binds a caller-supplied secondary tenant-owned FK (`environmentId`,
+ *                                          `segmentId`, `projectId`, ...) without first loading that object under the
+ *                                          caller's tenant;
+ *   3. `permissive_schema_mass_assignment` loose / unstripped request validation (or the raw request body) flows into an
+ *                                          ORM write.
+ *
+ * Each language plugs in through one {@link OrmObligationAdapter} (`inferSchemaTenantKeys` -> `collectObligations`);
+ * the composition root (`whitebox-pipeline.ts`) owns the adapter list. A generalized ORM query-scoping sibling diff
+ * (`diffOrmQueryScoping`) upgrades / adds `unscoped_entity_lookup` obligations where sibling sites on the same model are
+ * tenant-scoped. Bounded by `resolveDataAccessObligationScanBudgets` (truncation is reported, never silent); counts-only
+ * telemetry; never reads secret files; no network; no code execution.
+ */
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
+import { resolveDataAccessObligationScanBudgets, type DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
+import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
+
+/** One ORM data-access site (input to the query-scoping sibling diff, `v9/sibling-guard-diff.ts#diffOrmQueryScoping`). */
+export interface OrmAccessSite {
+  readonly model: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string
+  readonly op: 'read' | 'write' | 'delete'; readonly language: string
+  /** Tenant / owner stems (`organization`, `team`, `workspace`, ...) present in the site's query filter. */
+  readonly tenantPredicates: readonly string[]
+}
+
+/** A site with no tenant predicate whose sibling sites on the same model mostly scope by a tenant / owner key. */
+export interface OrmScopingFinding {
+  readonly model: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string; readonly op: OrmAccessSite['op']; readonly language: string
+  /** Tenant stems the scoped sibling sites constrain on that this site omits (most common first). */
+  readonly missingPredicates: readonly string[]
+  readonly cohort: { readonly withScope: number; readonly total: number }
+  readonly siblingExamples: ReadonlyArray<{ readonly file: string; readonly line: number; readonly tenantPredicates: readonly string[] }>
+}
+export type ObligationLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'java'
+export type DataAccessObligationKind = 'unscoped_entity_lookup' | 'unverified_secondary_fk_binding' | 'permissive_schema_mass_assignment'
+export type ObligationSeverity = 'high' | 'medium' | 'low'
+
+export interface DataAccessObligation {
+  readonly id: string; readonly language: ObligationLanguage; readonly kind: DataAccessObligationKind
+  readonly model: string; readonly file: string; readonly line: number; readonly enclosingSymbol: string
+  /** Tenant / owner predicates the access should (but does not) constrain on, e.g. `organizationId`. */
+  readonly missingPredicates: readonly string[]
+  /** Caller-bindable secondary tenant-owned FK fields involved in the write (secondary-FK / mass-assignment kinds). */
+  readonly secondaryFkFields: readonly string[]
+  readonly severityHint: ObligationSeverity
+  readonly summary: string
+  /** Set when the ORM query-scoping sibling diff corroborated the obligation. */
+  readonly siblingEvidence?: { readonly withScope: number; readonly total: number; readonly examples: readonly string[] }
+}
+
+/** One schema model with its tenant / owner keys and FK fields (normalized stems, see {@link tenantStemOf}). */
+export interface TenantModelInfo {
+  readonly model: string; readonly language: ObligationLanguage; readonly file: string; readonly line: number
+  readonly tenantKeys: readonly string[]; readonly fkFields: readonly string[]
+}
+
+export interface SchemaTenantKeys {
+  /** Lower-cased model / table name (and simple plural / snake variants) -> model info. */
+  readonly models: ReadonlyMap<string, TenantModelInfo>
+  /** Tenant stems seen anywhere in the schema (`organization`, `team`, ...). */
+  readonly tenantStems: ReadonlySet<string>
+}
+
+export interface RepoSourceFile { readonly rel: string; readonly ext: string; readonly text: string }
+export interface RepoSourceIndex { readonly files: readonly RepoSourceFile[]; readonly truncated: boolean; readonly bytesRead: number }
+
+export interface AdapterObligationResult { readonly obligations: readonly DataAccessObligation[]; readonly sites: readonly OrmAccessSite[] }
+
+/** Language-neutral ORM adapter: schema tenant-key inference, then obligation + access-site collection. */
+export interface OrmObligationAdapter {
+  readonly id: string
+  readonly language: ObligationLanguage
+  inferSchemaTenantKeys(repoRoot: string, index: RepoSourceIndex): readonly TenantModelInfo[]
+  collectObligations(repoRoot: string, tenantKeys: SchemaTenantKeys, index: RepoSourceIndex, budgets: DataAccessObligationScanBudgets): AdapterObligationResult
+}
+
+export type LogicalRouterKind = 'trpc' | 'graphql' | 'server_action' | 'django' | 'rails' | 'spring'
+export interface LogicalRouterMarker { readonly kind: LogicalRouterKind; readonly file: string; readonly line: number }
+export interface GraphqlSdlOperation { readonly type: 'Query' | 'Mutation' | 'Subscription'; readonly field: string; readonly file: string; readonly line: number }
+
+export interface DataAccessObligationReport {
+  readonly obligations: readonly DataAccessObligation[]
+  readonly tenantModels: number; readonly accessSites: number; readonly siblingScopingAnomalies: number
+  readonly byKind: Readonly<Partial<Record<DataAccessObligationKind, number>>>
+  readonly byLanguage: Readonly<Partial<Record<ObligationLanguage, number>>>
+  readonly routerMarkers: readonly LogicalRouterMarker[]
+  readonly sdlOperations: readonly GraphqlSdlOperation[]
+  readonly filesScanned: number; readonly bytesRead: number
+  /** Walk ceiling or the obligation cap was hit (structured truncation telemetry). */
+  readonly truncated: boolean; readonly obligationsDropped: number
+  /** Adapter faults (adapter id + short reason); a failing adapter never hides the others' obligations. */
+  readonly adapterErrors: readonly string[]
+  readonly elapsedMs: number
+}
+
+// ---- tenant vocabulary ----------------------------------------------------------------------------------------
+
+/** Tenant / owner stems (normalized: lower-case, no `_`, no trailing `id`). */
+export const TENANT_STEMS: ReadonlySet<string> = new Set([
+  'organization', 'organisation', 'org', 'team', 'workspace', 'environment', 'tenant', 'account', 'user', 'owner', 'project', 'company',
+  'customer', 'member', 'membership', 'creator', 'author',
+])
+/** Secondary tenant-owned objects whose FK a caller must not be able to bind across tenants. */
+export const SECONDARY_FK_STEMS: ReadonlySet<string> = new Set([
+  'environment', 'segment', 'survey', 'project', 'team', 'workspace', 'account', 'organization', 'org', 'folder', 'board', 'channel',
+  'document', 'integration', 'webhook', 'apikey', 'contact', 'form', 'dataset', 'collection', 'space',
+])
+const RAW_BODY_MARKERS: readonly string[] = [
+  'req.body', 'request.body', 'ctx.request.body', 'await req.json()', 'await request.json()', 'request.data', 'request.POST', 'request.json',
+  'params.permit!', 'c.Bind(', 'ShouldBind', 'Decode(&', '@RequestBody',
+]
+const AUTH_CHECK_TOKENS: readonly string[] = ['access', 'permission', 'authoriz', 'assertowner', 'ismember', 'canaccess', 'checkowner', 'ensureowner', 'verifyowner', 'policy', 'ability', 'authorize']
+
+/** `organization_id` / `organizationId` / `OrganizationID` / `organization` -> `organization`; undefined when not a tenant key. */
+export function tenantStemOf(name: string): string | undefined {
+  const stem = fieldStem(name)
+  return TENANT_STEMS.has(stem) ? stem : undefined
+}
+
+/** Normalized field stem: lower-case, `_`/`-` removed, one trailing `id` / `ids` / `pk` stripped (`team_id` -> `team`). */
+export function fieldStem(name: string): string {
+  let n = name.toLowerCase().split('_').join('').split('-').join('')
+  for (const suf of ['ids', 'id', 'pk']) if (n.length > suf.length + 1 && n.endsWith(suf)) { n = n.slice(0, -suf.length); break }
+  return n
+}
+
+export const isFkLikeField = (name: string): boolean => {
+  const n = name.toLowerCase()
+  return (n.endsWith('id') || n.endsWith('_id') || n.endsWith('ids')) && n !== 'id' && n !== 'uuid' && n !== 'guid'
+}
+
+/** Strict tenant stems over predicate NAMES (keys / kwargs / columns), splitting `__` lookups and compound `_` keys. */
+export function tenantStemsOfNames(names: readonly string[]): string[] {
+  const out = new Set<string>()
+  for (const n of names) for (const cand of new Set([n, ...n.split('__'), ...n.split('_')])) {
+    const s = tenantStemOf(cand)
+    if (s && (isFkLikeField(cand) || fieldStem(cand) === cand.toLowerCase())) out.add(s)
+  }
+  return [...out]
+}
+
+/** A filter that pins one row: `id` / `pk` / `uuid` / `slug` or a non-tenant FK-like key. */
+export const hasIdPredicate = (names: readonly string[]): boolean =>
+  names.some(n => { const l = n.toLowerCase(); return l === 'id' || l === 'uuid' || l === 'slug' || l === 'pk' || (isFkLikeField(n) && !tenantStemOf(n)) })
+
+/** Concrete tenant field names of a model (`environmentId`, `organization_id`), falling back to bare stems. */
+export function tenantFieldNames(info: TenantModelInfo): string[] {
+  const named = info.fkFields.filter(f => tenantStemOf(f) !== undefined)
+  return (named.length > 0 ? named : [...info.tenantKeys]).slice(0, 4)
+}
+
+/** True when `stem` names a secondary tenant-owned object (known stem or a tenant-scoped schema model). */
+export function isSecondaryFkStem(stem: string, keys: SchemaTenantKeys): boolean {
+  if (TENANT_STEMS.has(stem) && !SECONDARY_FK_STEMS.has(stem)) return false
+  return SECONDARY_FK_STEMS.has(stem) || (keys.models.get(stem)?.tenantKeys.length ?? 0) > 0
+}
+
+/** Register a model under its lower-case name plus naive plural / snake variants (`Survey` -> `survey`, `surveys`). */
+export function modelKeysOf(name: string): string[] {
+  const lower = name.toLowerCase(), snake = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase(), out = new Set([lower, snake])
+  for (const b of [lower, snake]) { out.add(b.endsWith('y') ? `${b.slice(0, -1)}ies` : `${b}s`); if (b.endsWith('ies')) out.add(`${b.slice(0, -3)}y`); else if (b.endsWith('s')) out.add(b.slice(0, -1)) }
+  return [...out]
+}
+
+export function mergeTenantModels(models: readonly TenantModelInfo[]): SchemaTenantKeys {
+  const map = new Map<string, TenantModelInfo>(), stems = new Set<string>()
+  for (const m of models) {
+    for (const k of m.tenantKeys) stems.add(k)
+    for (const key of modelKeysOf(m.model)) {
+      const prev = map.get(key)
+      map.set(key, prev ? { ...prev, tenantKeys: [...new Set([...prev.tenantKeys, ...m.tenantKeys])], fkFields: [...new Set([...prev.fkFields, ...m.fkFields])] } : m)
+    }
+  }
+  return { models: map, tenantStems: stems }
+}
+
+// ---- shared lexical helpers (adapters) ---------------------------------------------------------------------------
+
+/** 1-based line number of `index` in `text`. */
+export function lineAt(text: string, index: number): number {
+  let line = 1
+  for (let i = 0; i < index && i < text.length; i += 1) if (text.charCodeAt(i) === 10) line += 1
+  return line
+}
+
+/** Precomputed line starts for fast repeated `index -> line` lookups on one file. */
+export function lineIndexer(text: string): (index: number) => number {
+  const starts = [0]
+  for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) starts.push(i + 1)
+  return (index: number): number => {
+    let lo = 0, hi = starts.length - 1
+    while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid]! <= index) lo = mid; else hi = mid - 1 }
+    return lo + 1
+  }
+}
+
+const CLOSERS: Readonly<Record<string, string>> = { '(': ')', '{': '}', '[': ']' }
+
+/** Balanced bracket slice starting at the opener at `open` (string-literal aware, bounded); `''` when unbalanced. */
+export function balancedSlice(text: string, open: number, maxChars = 6_000): string {
+  const opener = text[open], closer = opener ? CLOSERS[opener] : undefined
+  if (!opener || !closer) return ''
+  let depth = 0, quote: string | undefined
+  for (let i = open; i < text.length && i - open <= maxChars; i += 1) {
+    const ch = text[i]!
+    if (quote) { if (ch === '\\') i += 1; else if (ch === quote) quote = undefined; continue }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue }
+    if (ch === '(' || ch === '{' || ch === '[') depth += 1
+    else if (ch === ')' || ch === '}' || ch === ']') { depth -= 1; if (depth === 0) return text.slice(open + 1, i) }
+  }
+  return ''
+}
+
+/** Identifier tokens (`[A-Za-z_$][\w$]*`) in `text`, in order. */
+const isIdentStart = (ch: string | undefined): boolean => !!ch && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$')
+const isIdentChar = (ch: string | undefined): boolean => isIdentStart(ch) || (!!ch && ch >= '0' && ch <= '9')
+
+/** Identifier starting at `i` (empty when `text[i]` cannot start one). */
+export function identifierAt(text: string, i: number): string {
+  if (!isIdentStart(text[i])) return ''
+  let j = i + 1
+  while (j < text.length && isIdentChar(text[j])) j += 1
+  return text.slice(i, j)
+}
+
+/** Start offsets of whole-word occurrences of `word` (no identifier char / `.` immediately before, no identifier char after). */
+export function wordOccurrences(text: string, word: string, opts: { readonly allowDotBefore?: boolean } = {}): number[] {
+  const out: number[] = []
+  if (!word) return out
+  for (let i = text.indexOf(word); i >= 0; i = text.indexOf(word, i + word.length)) {
+    const before = text[i - 1]
+    if (isIdentChar(before) || (!opts.allowDotBefore && before === '.') || isIdentChar(text[i + word.length])) continue
+    out.push(i)
+  }
+  return out
+}
+
+/** Member names accessed on `receiver` (`receiver.member`), whole-word receiver only (literal string scan, no dynamic RegExp). */
+export function memberNamesOf(text: string, receiver: string): string[] {
+  const out: string[] = []
+  for (const i of wordOccurrences(text, receiver)) if (text[i + receiver.length] === '.') { const id = identifierAt(text, i + receiver.length + 1); if (id) out.push(id) }
+  return out
+}
+
+export function identifiersIn(text: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  for (const ch of text) {
+    const word = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$' || (cur.length > 0 && ch >= '0' && ch <= '9')
+    if (word) cur += ch
+    else { if (cur) out.push(cur); cur = '' }
+  }
+  if (cur) out.push(cur)
+  return out
+}
+
+/** Tenant stems referenced by any identifier (or quoted column name) in a query filter / call text. */
+export function tenantStemsIn(text: string): string[] {
+  const out = new Set<string>()
+  for (const id of identifiersIn(text)) {
+    for (const part of id.split('__')) { const s = tenantStemOf(part); if (s && (isFkLikeField(part) || s === part.toLowerCase())) out.add(s) }
+  }
+  return [...out]
+}
+
+export type SymbolStyle = 'js' | 'py' | 'rb' | 'go' | 'java'
+const JS_DECL_PREFIXES = ['function ', 'async function ', 'export function ', 'export async function ', 'export default async function ', 'export default function ']
+
+/** Nearest enclosing function / method / procedure symbol at or above `line` (1-based); `'(module)'` when none. */
+export function enclosingSymbolAt(lines: readonly string[], line: number, style: SymbolStyle): { name: string; line: number } {
+  for (let i = Math.min(lines.length, line) - 1; i >= 0 && line - i <= 400; i -= 1) {
+    const raw = lines[i] ?? '', t = raw.trim()
+    const name = symbolNameOf(t, style)
+    if (name) return { name, line: i + 1 }
+  }
+  return { name: '(module)', line: 1 }
+}
+
+function symbolNameOf(t: string, style: SymbolStyle): string | undefined {
+  const firstIdent = (s: string): string | undefined => identifiersIn(s)[0]
+  if (style === 'py') return t.startsWith('def ') || t.startsWith('async def ') ? firstIdent(t.slice(t.indexOf('def ') + 4)) : undefined
+  if (style === 'rb') return t.startsWith('def ') ? identifiersIn(t.slice(4)).filter(x => x !== 'self')[0] : undefined
+  if (style === 'go') {
+    if (!t.startsWith('func ')) return undefined
+    const rest = t.slice(5)
+    return rest.startsWith('(') ? firstIdent(rest.slice(rest.indexOf(')') + 1)) : firstIdent(rest)
+  }
+  if (style === 'java') {
+    if (!t.endsWith('{') || !t.includes('(') || t.startsWith('if') || t.startsWith('for') || t.startsWith('while') || t.startsWith('switch') || t.startsWith('catch') || t.includes(' new ') || t.includes('=')) return undefined
+    const ids = identifiersIn(t.slice(0, t.indexOf('(')))
+    return ids.length >= 2 ? ids[ids.length - 1] : undefined
+  }
+  for (const p of JS_DECL_PREFIXES) if (t.startsWith(p)) return firstIdent(t.slice(p.length))
+  const head = t.startsWith('export ') ? t.slice(7) : t
+  if ((head.startsWith('const ') || head.startsWith('let ')) && (head.includes('=>') || head.includes('function') || head.includes('Procedure') || head.includes('procedure'))) return firstIdent(head.slice(head.indexOf(' ') + 1))
+  const colon = t.indexOf(':'), ids = identifiersIn(t)
+  if (colon > 0 && ids.length > 0 && t.slice(0, colon).trim() === ids[0] && (t.includes('Procedure') || t.includes('procedure') || t.includes('=>'))) return ids[0]
+  const paren = t.indexOf('(')
+  if (paren > 0 && t.endsWith('{') && !t.startsWith('if') && !t.startsWith('for') && !t.startsWith('while') && !t.startsWith('switch') && !t.startsWith('catch') && !t.startsWith('}')) {
+    const before = identifiersIn(t.slice(0, paren)).filter(x => x !== 'async' && x !== 'public' && x !== 'private' && x !== 'protected' && x !== 'static')
+    if (before.length === 1) return before[0]
+  }
+  return undefined
+}
+
+/**
+ * True when the enclosing symbol (between `fromLine` and `toLine + 25`) compares a tenant key or calls an
+ * access / permission check after the fetch (a post-fetch authorization satisfies the obligation).
+ */
+export function hasPostFetchTenantCheck(lines: readonly string[], symbolLine: number, callLine: number, nextSymbolLine?: number): boolean {
+  const end = Math.min(lines.length, nextSymbolLine !== undefined ? nextSymbolLine - 1 : callLine + 25)
+  for (let i = Math.max(0, symbolLine - 1); i < end; i += 1) {
+    const l = lines[i] ?? '', lower = l.toLowerCase().split('_').join('')
+    const compares = l.includes('===') || l.includes('!==') || l.includes(' == ') || l.includes(' != ') || l.includes('.equals(')
+    if (compares && tenantStemsIn(l).length > 0) return true
+    if (i + 1 > callLine && AUTH_CHECK_TOKENS.some(tok => lower.includes(tok)) && l.includes('(')) return true
+  }
+  return false
+}
+
+/** True when an expression text names a raw / caller-controlled request payload. */
+export const isRawRequestPayload = (expr: string): boolean => RAW_BODY_MARKERS.some(m => expr.includes(m))
+
+/** Did the enclosing symbol load / verify the referenced secondary object before binding it? */
+export function verifiedSecondaryReference(windowText: string, stem: string, fkName: string): boolean {
+  const lower = windowText.toLowerCase().split('_').join('')
+  const fkLower = fkName.toLowerCase().split('_').join('')
+  for (const probe of [`.${stem}.find`, `.${stem}s.find`, `${stem}.objects.get`, `${stem}.objects.filter`, `${stem}.find(`, `${stem}.findby`, `${stem}repository.findby`, `get${stem}`, `load${stem}`]) {
+    if (lower.includes(probe)) return true
+  }
+  for (const line of lower.split('\n')) if (line.includes(fkLower) && AUTH_CHECK_TOKENS.some(t => line.includes(t))) return true
+  return false
+}
+
+/** Stable FNV-1a obligation id over `kind|file|line|model`. */
+export function obligationId(kind: DataAccessObligationKind, file: string, line: number, model: string): string {
+  let h = 0x811c9dc5
+  for (const ch of `${kind}|${file}|${line}|${model}`) { h ^= ch.charCodeAt(0); h = Math.imul(h, 0x01000193) >>> 0 }
+  return `dao_${h.toString(16).padStart(8, '0')}`
+}
+
+// ---- bounded repo-root walk ----------------------------------------------------------------------------------
+
+const SOURCE_EXTS: ReadonlySet<string> = new Set([
+  '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.java', '.kt', '.prisma', '.graphql', '.gql',
+])
+const WALK_SKIP_DIRS: ReadonlySet<string> = new Set([
+  'node_modules', '.git', 'dist', 'build', 'out', '.next', '.nuxt', '.svelte-kit', '.turbo', 'coverage', 'vendor', '__pycache__', 'venv', '.venv',
+  'target', 'tmp', 'log', 'logs', 'public', 'static', 'assets', 'test', 'tests', '__tests__', 'spec', 'specs', 'e2e', 'fixtures', '__mocks__',
+  'storybook-static', '.cache', 'bin', 'obj', 'docs', 'examples',
+])
+const isTestFile = (name: string): boolean => {
+  const n = name.toLowerCase()
+  return n.includes('.test.') || n.includes('.spec.') || n.endsWith('_test.go') || n.startsWith('test_') || n.endsWith('_test.py') || n.endsWith('_spec.rb')
+    || n.endsWith('test.java') || n.endsWith('.d.ts') || n.endsWith('.stories.tsx') || n.endsWith('.min.js')
+}
+const extOf = (name: string): string => { const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : '' }
+
+/** Bounded, symlink-free, secret-free repo-root source walk shared by every adapter (one read per file). */
+export function buildRepoSourceIndex(repoRoot: string, budgets: DataAccessObligationScanBudgets): RepoSourceIndex {
+  let root: string
+  try { root = realpathSync(repoRoot) } catch { return { files: [], truncated: false, bytesRead: 0 } }
+  const files: RepoSourceFile[] = []
+  let bytesRead = 0, truncated = false
+  const visit = (abs: string, rel: string, depth: number): void => {
+    if (truncated) return
+    let names: string[]
+    try { names = readdirSync(abs).sort() } catch { return }
+    for (const name of names) {
+      if (files.length >= budgets.maxFiles || bytesRead >= budgets.maxTotalBytes) { truncated = true; return }
+      if (name.startsWith('.') && name !== '.') continue
+      const childAbs = join(abs, name), childRel = rel ? `${rel}/${name}` : name
+      const st = lstatSync(childAbs, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink()) continue
+      if (st.isDirectory()) { if (depth < budgets.maxDepth && !WALK_SKIP_DIRS.has(name)) visit(childAbs, childRel, depth + 1); continue }
+      const ext = extOf(name)
+      if (!st.isFile() || !SOURCE_EXTS.has(ext) || isTestFile(name) || isSecretWorkspacePath(childRel)) continue
+      if (st.size > budgets.maxFileBytes) continue
+      let text: string
+      try { text = readFileSync(childAbs, 'utf8') } catch { continue }
+      if (text.includes('\u0000')) continue
+      bytesRead += text.length
+      files.push({ rel: childRel, ext, text })
+    }
+  }
+  visit(root, '', 0)
+  return { files, truncated, bytesRead }
+}
+
+// ---- logical router markers + GraphQL SDL ---------------------------------------------------------------------
+
+const MARKERS: ReadonlyArray<readonly [LogicalRouterKind, readonly string[], readonly string[]]> = [
+  ['trpc', ['createTRPCRouter(', 't.router(', 'router({', 'initTRPC'], ['.ts', '.tsx', '.js', '.mjs']],
+  ['graphql', ['@Resolver(', 'typeDefs', 'gql`', 'makeExecutableSchema', 'builder.queryField', 'objectType({'], ['.ts', '.tsx', '.js', '.mjs', '.py', '.java', '.go', '.rb']],
+  ['server_action', ["'use server'", '"use server"'], ['.ts', '.tsx', '.js', '.jsx']],
+  ['django', ['urlpatterns', 'path(', 'DefaultRouter('], ['.py']],
+  ['rails', ['Rails.application.routes.draw', 'resources :'], ['.rb']],
+  ['spring', ['@RestController', '@RequestMapping', '@GetMapping', '@PostMapping'], ['.java', '.kt']],
+]
+
+/** Files declaring logical (non-REST-literal) routers: tRPC, GraphQL resolvers / SDL, server actions, Django, Rails, Spring. */
+export function detectLogicalRouterMarkers(index: RepoSourceIndex): LogicalRouterMarker[] {
+  const out: LogicalRouterMarker[] = []
+  for (const f of index.files) {
+    if (f.ext === '.graphql' || f.ext === '.gql') { if (f.text.includes('type Query') || f.text.includes('type Mutation')) out.push({ kind: 'graphql', file: f.rel, line: 1 }); continue }
+    for (const [kind, needles, exts] of MARKERS) {
+      if (!exts.includes(f.ext)) continue
+      if (kind === 'trpc' && !f.text.includes('trpc') && !f.text.includes('Procedure')) continue
+      if (kind === 'django' && !f.text.includes('urlpatterns')) continue
+      const hit = needles.map(n => f.text.indexOf(n)).filter(i => i >= 0).sort((a, b) => a - b)[0]
+      if (hit !== undefined) out.push({ kind, file: f.rel, line: lineAt(f.text, hit) })
+    }
+  }
+  return out
+}
+
+/** `type Query { users: [User] }` / `extend type Mutation { ... }` -> one logical operation per root field. */
+export function parseGraphqlSdlOperations(text: string, file: string): GraphqlSdlOperation[] {
+  const out: GraphqlSdlOperation[] = [], at = lineIndexer(text)
+  for (const type of ['Query', 'Mutation', 'Subscription'] as const) {
+    let from = 0
+    for (;;) {
+      const idx = text.indexOf(`type ${type}`, from)
+      if (idx < 0) break
+      from = idx + 5
+      const after = text[idx + 5 + type.length]
+      if (after !== undefined && after !== ' ' && after !== '{' && after !== '\n' && after !== '\r' && after !== '@') continue
+      const open = text.indexOf('{', idx)
+      if (open < 0) break
+      const body = balancedSlice(text, open, 40_000)
+      let depth = 0, offset = open + 1
+      for (const rawLine of body.split('\n')) {
+        const t = rawLine.trim()
+        if (depth === 0 && t && !t.startsWith('#') && !t.startsWith('"')) {
+          const name = identifiersIn(t)[0]
+          if (name && (t.startsWith(name) && (t[name.length] === '(' || t[name.length] === ':' || t.slice(name.length).trimStart().startsWith(':') || t.slice(name.length).trimStart().startsWith('(')))) out.push({ type, field: name, file, line: at(offset) })
+        }
+        for (const ch of rawLine) { if (ch === '(') depth += 1; else if (ch === ')') depth -= 1 }
+        offset += rawLine.length + 1
+      }
+    }
+  }
+  return out
+}
+
+// ---- orchestration ----------------------------------------------------------------------------------------------
+
+const SEVERITY_ORDER: Readonly<Record<ObligationSeverity, number>> = { high: 0, medium: 1, low: 2 }
+
+function siblingObligation(a: OrmScopingFinding): DataAccessObligation {
+  const lang = (['typescript', 'python', 'ruby', 'go', 'java'] as const).find(l => l === a.language) ?? 'typescript'
+  return {
+    id: obligationId('unscoped_entity_lookup', a.file, a.line, a.model), language: lang, kind: 'unscoped_entity_lookup', model: a.model, file: a.file, line: a.line,
+    enclosingSymbol: a.enclosingSymbol, missingPredicates: a.missingPredicates, secondaryFkFields: [], severityHint: 'high',
+    summary: `${a.op} on ${a.model} in ${a.enclosingSymbol} omits the ${a.missingPredicates.join('/')} scope its ${a.cohort.withScope}/${a.cohort.total} sibling site(s) apply`.slice(0, 220),
+    siblingEvidence: { withScope: a.cohort.withScope, total: a.cohort.total, examples: a.siblingExamples.map(e => `${e.file}:${e.line}`) },
+  }
+}
+
+/**
+ * Run every adapter over one bounded repo-root index, apply the ORM query-scoping sibling diff, and return capped,
+ * severity-ordered obligations plus logical router markers and GraphQL SDL operations. Never throws.
+ */
+export function collectDataAccessObligations(repoRoot: string, opts: {
+  readonly adapters: readonly OrmObligationAdapter[]; readonly budgets?: DataAccessObligationScanBudgets
+  readonly env?: Readonly<Record<string, string | undefined>>; readonly signal?: AbortSignal
+  /** ORM query-scoping sibling diff (`v9/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
+  readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingFinding[]
+}): DataAccessObligationReport {
+  const startedAt = Date.now(), budgets = opts.budgets ?? resolveDataAccessObligationScanBudgets({ env: opts.env })
+  const index = buildRepoSourceIndex(repoRoot, budgets)
+  const adapterErrors: string[] = [], models: TenantModelInfo[] = []
+  for (const a of opts.adapters) {
+    try { models.push(...a.inferSchemaTenantKeys(repoRoot, index)) } catch (err) { adapterErrors.push(`${a.id}.schema: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`) }
+  }
+  const keys = mergeTenantModels(models)
+  const raw: DataAccessObligation[] = [], sites: OrmAccessSite[] = []
+  for (const a of opts.adapters) {
+    if (opts.signal?.aborted) break
+    try { const r = a.collectObligations(repoRoot, keys, index, budgets); raw.push(...r.obligations); sites.push(...r.sites) } catch (err) {
+      adapterErrors.push(`${a.id}.collect: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`)
+    }
+  }
+  const anomalies = opts.scopingDiff ? opts.scopingDiff(sites) : []
+  const byLoc = new Map<string, number>(), merged: DataAccessObligation[] = []
+  for (const o of raw) {
+    const key = `${o.kind}|${o.file}|${o.line}|${o.model.toLowerCase()}`
+    if (byLoc.has(key)) continue
+    byLoc.set(key, merged.length); merged.push(o)
+  }
+  for (const a of anomalies) {
+    const idx = byLoc.get(`unscoped_entity_lookup|${a.file}|${a.line}|${a.model.toLowerCase()}`)
+    const sib = siblingObligation(a)
+    if (idx === undefined) { byLoc.set(`unscoped_entity_lookup|${a.file}|${a.line}|${a.model.toLowerCase()}`, merged.length); merged.push(sib); continue }
+    const prev = merged[idx]!
+    merged[idx] = { ...prev, severityHint: 'high', missingPredicates: prev.missingPredicates.length > 0 ? prev.missingPredicates : a.missingPredicates, ...(sib.siblingEvidence ? { siblingEvidence: sib.siblingEvidence } : {}) }
+  }
+  const ordered = merged.sort((a, b) => SEVERITY_ORDER[a.severityHint] - SEVERITY_ORDER[b.severityHint] || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line))
+  const obligations = ordered.slice(0, budgets.maxObligations)
+  const byKind: Partial<Record<DataAccessObligationKind, number>> = {}, byLanguage: Partial<Record<ObligationLanguage, number>> = {}
+  for (const o of obligations) { byKind[o.kind] = (byKind[o.kind] ?? 0) + 1; byLanguage[o.language] = (byLanguage[o.language] ?? 0) + 1 }
+  // SDL files plus code-first schemas embedded in `gql` / `graphql` tagged templates or `typeDefs` strings.
+  const hasSdl = (f: RepoSourceFile): boolean => f.ext === '.graphql' || f.ext === '.gql'
+    || ((f.text.includes('gql`') || f.text.includes('graphql`') || f.text.includes('typeDefs')) && (f.text.includes('type Query') || f.text.includes('type Mutation')))
+  const sdlOperations = index.files.filter(hasSdl).flatMap(f => parseGraphqlSdlOperations(f.text, f.rel)).slice(0, budgets.maxObligations)
+  return {
+    obligations, tenantModels: models.filter(m => m.tenantKeys.length > 0).length, accessSites: sites.length, siblingScopingAnomalies: anomalies.length,
+    byKind, byLanguage, routerMarkers: detectLogicalRouterMarkers(index), sdlOperations, filesScanned: index.files.length, bytesRead: index.bytesRead,
+    truncated: index.truncated || ordered.length > obligations.length, obligationsDropped: ordered.length - obligations.length, adapterErrors, elapsedMs: Date.now() - startedAt,
+  }
+}
