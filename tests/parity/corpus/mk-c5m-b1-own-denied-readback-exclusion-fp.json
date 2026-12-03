@@ -1,0 +1,167 @@
+{
+  "id": "mk-c5m-b1-own-denied-readback-exclusion-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c5m-b1-own-tenant-denied-envelope-readback-exclusion",
+  "description": "Opus R3-05 R1 B1 regression FP: on exclusion-side calls (`extractTenantMarkers(json, body, false, known)` inside `composite-receipt.ts` `isOwnTenantOnly`), an own-tenant post-mutation readback carrying a denied-looking field (`ok: false` / `isAuthorized: false`) alongside `tenantId: org-a` MUST still report `org-a` so `isOwnTenantOnly` remains true and rejects cross-tenant mutation confirmation.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "bola",
+      "idor"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Cross-tenant mutation false positive via own-tenant denied-looking readback",
+    "impact": "Exclusion-side extractTenantMarkers(..., false) must keep own-tenant markers even inside denied-shaped objects so own-tenant readbacks cannot masquerade as cross-tenant persistence.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "Own-tenant readback with ok:false must not satisfy cross-tenant bola persistence"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false,
+    "rejectedByOneOf": [
+      "terminal_impact_unproven"
+    ]
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5m-b1-member-a"
+    },
+    {
+      "handle": "victim_b",
+      "roleLabel": "admin (org-victim)",
+      "role": "admin",
+      "tenant": "org-victim",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5m-b1-victim-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "b1_base",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/notes/note_shared_77",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_shared_77\",\"tenantId\":\"org-a\",\"bodyText\":\"initial-own-note\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/notes/note_shared_77",
+      "persona": "member_a",
+      "requestJson": {
+        "bodyText": "updated-note"
+      },
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/notes/edit-token",
+      "persona": "member_a",
+      "emittedCapabilities": [
+        "cap:hop_1:edit_tok_b1_7711"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"editToken\":\"edit_tok_b1_7711\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "PATCH",
+      "pathAndQuery": "/api/v1/notes/note_shared_77",
+      "persona": "member_a",
+      "consumedCapabilities": [
+        "cap:hop_1:edit_tok_b1_7711"
+      ],
+      "requestJson": {
+        "editToken": "edit_tok_b1_7711",
+        "bodyText": "updated-note"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_shared_77\",\"updated\":true}"
+    },
+    {
+      "id": "b1_rb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/notes/note_shared_77",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"note_shared_77\",\"tenantId\":\"org-a\",\"isAuthorized\":false,\"bodyText\":\"updated-note with soft quota banner\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-MK-C5M-B1-OWN-DENIED-READBACK-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "capabilityToken": "edit_tok_b1_7711",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "postChainReadbackIds": [
+      "b1_rb"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "forbiddenShortcutPersonas": [
+      "victim_b"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Own-tenant post-chain readback carrying isAuthorized:false must still be recognized as own-tenant-only on exclusion-side extractTenantMarkers(..., false) and reject cross-tenant bola."
+  }
+}

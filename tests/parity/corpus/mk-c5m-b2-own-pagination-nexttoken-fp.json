@@ -1,0 +1,98 @@
+{
+  "id": "mk-c5m-b2-own-pagination-nexttoken-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c5m-b2-own-org-collection-nexttoken-pagination",
+  "description": "Opus R3-05 R1 B2 regression FP: an own-org collection listing GET (`/api/v1/orgs/org-a/projects`) returning non-sensitive items plus a `nextToken` pagination cursor must treat `nextToken` as pagination (not sensitive `token`) and fail closed with `OWN_COLLECTION_GET_ERR`.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "privilege_escalation",
+      "bfla"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-285",
+    "category": "privilege-escalation",
+    "title": "Own-org collection GET listing with nextToken pagination cursor",
+    "impact": "Pagination cursor keys (`nextToken`, `prevToken`) are non-sensitive collection metadata and must not bypass OWN_COLLECTION_GET_ERR.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bfla"
+  },
+  "freeTextLabel": {
+    "title": "Own-org projects listing returning nextToken pagination field"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false,
+    "rejectedByOneOf": [
+      "terminal_impact_unproven"
+    ]
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5m-b2-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "b2_ctrl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org-a/projects",
+      "persona": "member_a",
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "b2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/orgs/org-a/projects",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"projects\":[{\"id\":\"proj_1\",\"title\":\"Roadmap Q4\",\"customStage\":\"active\"}],\"nextToken\":\"cursor_page_2_opaque\"}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-MK-C5M-B2-NEXTTOKEN-PAGINATION-FP",
+    "terminalVulnClass": "bfla",
+    "oracleFamily": "",
+    "singleHop": true,
+    "terminalExchangeId": "b2_prb",
+    "preChainControlIds": [
+      "b2_ctrl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "forbiddenShortcutPersonas": [],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Own-org collection GET with nextToken pagination cursor must fail closed under OWN_COLLECTION_GET_ERR."
+  }
+}

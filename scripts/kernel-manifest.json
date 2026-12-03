@@ -191,7 +191,6 @@
         "src/server/kernel/receipts/composite-host.ts::resolveAgentProofPersistenceGate",
         "src/server/oracle-invariants.ts::assessBoundary",
         "src/server/oracle-invariants.ts::assessMfaBypass",
-        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily",
         "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
@@ -583,7 +582,6 @@
         "src/server/kernel/floor/recipe-verdicts.ts::assessHttpChainProofStrength",
         "src/server/kernel/floor/recipe-verdicts.ts::settleFloorRecipeVerdict",
         "src/server/kernel/receipts/composite-script.ts::evaluateCompositeScriptVerdict",
-        "src/server/v8-oracle-families.ts::evaluateV8OracleFamily",
         "src/server/verify-claims.ts::evaluateClaims"
       ]
     },
