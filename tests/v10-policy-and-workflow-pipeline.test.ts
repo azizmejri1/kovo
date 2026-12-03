@@ -40,8 +40,16 @@ const run = (repoDir: string, env: NodeJS.ProcessEnv): Promise<WhiteBoxPipelineR
 })
 const ON = { [POLICY_LEADS_ENV]: '1' }
 const rbacOf = (r: WhiteBoxPipelineResult) => r.hypotheses.filter(h => h.rolePremise !== undefined)
-/** Result shape minus wall-clock timing, for exact flag-OFF comparisons. */
-const stable = (r: WhiteBoxPipelineResult) => ({ ...r, matrixStats: { ...r.matrixStats, elapsedMs: 0 }, planStats: { ...r.planStats, elapsedMs: 0 } })
+/**
+ * Result shape with every wall-clock `elapsedMs` (top-level stats AND nested e.g. `planStats.chunkResults[*]`) zeroed,
+ * for exact flag-OFF comparisons. Keys are kept, never dropped, so the "no new keys" comparison stays strict.
+ */
+const zeroElapsedMs = (v: unknown): unknown => {
+  if (Array.isArray(v)) return v.map(zeroElapsedMs)
+  if (v === null || typeof v !== 'object') return v
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'elapsedMs' && typeof x === 'number' ? 0 : zeroElapsedMs(x)]))
+}
+const stable = (r: WhiteBoxPipelineResult) => zeroElapsedMs(r)
 
 // ---- polyglot mechanism-kit twins ------------------------------------------------------------------------------
 
