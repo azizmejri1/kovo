@@ -12,6 +12,11 @@
  * cancellation `signal`. `disposeRunScope(runId)` is the single teardown entry point: it aborts
  * `scope.signal`, disposes run-scoped resources in strict LIFO order, then drains the
  * module-level `registerRunDisposer` registry as the base of the stack (its first-in, last-out).
+ *
+ * fx-4: there is ONE teardown engine. The orchestration `RunScope` (`orchestration/scope/run-scope.ts`)
+ * is a keyed adapter over the same native `core/fx` scope, and live per-run pools (the run's
+ * `ScopedBrowser` contexts, `repo_bash` worker sessions) join this run's scope through
+ * `liveRunScope` / `deferRunCleanup`, so they are LIFO-disposed when the run completes, aborts, or throws.
  */
 import { RunScope } from './core/fx/run-scope.ts'
 
@@ -95,6 +100,49 @@ export function getOrCreateRunScope(runId: string, parentSignal?: AbortSignal): 
     runScopes.set(id, scope)
   }
   return scope
+}
+
+/**
+ * The run's scope for adopting a live resource, or `undefined` once its teardown has started (the
+ * caller then owns cleanup itself, e.g. via its own `close()`), so a late adopter never throws
+ * `scope_disposed` into a live code path.
+ */
+export function liveRunScope(runId: string, parentSignal?: AbortSignal): RunScope | undefined {
+  const id = normalizeRunId(runId)
+  if (!id || runScopeDisposals.has(id)) return undefined
+  const scope = getOrCreateRunScope(id, parentSignal)
+  return scope.disposed ? undefined : scope
+}
+
+const keyedCleanups = new WeakMap<RunScope, Set<string>>()
+
+/**
+ * Register `cleanup` (once per `key`) on the run's scope for LIFO teardown. If the run's teardown has
+ * already started, the late cleanup runs right after that disposal settles (never dropped, never
+ * thrown into the caller); failures are reported like any other scope disposal error.
+ * Returns `true` when adopted by a live scope, `false` when it was scheduled as a late cleanup.
+ */
+export function deferRunCleanup(
+  runId: string,
+  key: string,
+  cleanup: () => void | Promise<void>,
+  options: { readonly parentSignal?: AbortSignal; readonly report?: SettlementErrorReporter } = {},
+): boolean {
+  const id = normalizeRunId(runId)
+  if (!id) throw new Error('deferRunCleanup requires a non-empty runId.')
+  const scope = liveRunScope(id, options.parentSignal)
+  if (scope) {
+    const keys = keyedCleanups.get(scope) ?? new Set<string>()
+    keyedCleanups.set(scope, keys)
+    if (!keys.has(key)) { keys.add(key); scope.defer(cleanup) }
+    return true
+  }
+  const inflight: Promise<unknown> = runScopeDisposals.get(id) ?? runScopes.get(id)?.dispose() ?? Promise.resolve()
+  // The in-flight disposal's own errors belong to its caller; the late cleanup runs either way.
+  void inflight.then(() => cleanup(), () => cleanup()).catch((err: unknown) => {
+    handleSettlementFailure(id, `run_scope.late_cleanup:${key}`, err, options.report)
+  })
+  return false
 }
 
 function flattenDisposalError(err: unknown, out: string[]): void {

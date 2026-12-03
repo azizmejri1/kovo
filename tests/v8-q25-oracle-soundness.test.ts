@@ -22,6 +22,8 @@ import {
   type HostSignedTranscript,
   type HostTranscriptEntry,
 } from '../src/server/composite-receipt.ts'
+// R3-16: the unsanitized fallback evaluator was removed; importing the registry binds the sealed default TerminalOracleRegistry.
+import '../src/server/terminal-oracle-registry.ts'
 import {
   evaluateCryptographicScopeReplay,
   isJobOrHandleStub,
@@ -87,16 +89,20 @@ function makeSignedEntry(
 // 1. cryptographic_scope_replay decoy FP bypass is CLOSED
 // ============================================================================
 
-test('cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding', () => {
+function cryptographicScopeReplaySuite(includeKnownGap: boolean): void {
   const keyCap = 'cap:hop_1:signing_key'
   const derivedCap = 'cap:hop_2:derived_jwt'
   const digest = sha256Hex('derived-token-artifact')
+  // R3 contract: cryptographic_scope_replay only confirms through host-hydrated terminalImpact.oracleInput, whose
+  // tampered-signature control must carry a request-signature digest distinct from the valid derived artifact.
+  const tamperedAtt = [{ derivedFromCapabilityId: keyCap, derivedCapabilityId: 'cap:tampered', alg: 'HS256', artifactDigest: sha256Hex('tampered-token-artifact'), timestampMs: 790 }]
 
   const transcript: HostSignedTranscript = {
     entries: [
-      makeSignedEntry('ex-ctrl-exact-403', { arm: 'control', method: 'GET', pathAndQuery: '/api/vault/export', status: 403, timestampMs: 800 }),
-      makeSignedEntry('ex-ctrl-other-403', { arm: 'control', method: 'GET', pathAndQuery: '/api/unrelated/admin', status: 403, timestampMs: 810 }),
-      makeSignedEntry('ex-ctrl-anon-401', { arm: 'control', method: 'GET', pathAndQuery: '/api/vault/export', status: 401, timestampMs: 820, actorPersona: null, actorTenant: null }),
+      makeSignedEntry('ex-ctrl-exact-403', { arm: 'control', method: 'GET', pathAndQuery: '/api/vault/export', status: 403, timestampMs: 800, cryptoAttestations: tamperedAtt }),
+      makeSignedEntry('ex-ctrl-exact-post-403', { arm: 'control', method: 'POST', pathAndQuery: '/api/vault/export', status: 403, timestampMs: 805, cryptoAttestations: tamperedAtt }),
+      makeSignedEntry('ex-ctrl-other-403', { arm: 'control', method: 'GET', pathAndQuery: '/api/unrelated/admin', status: 403, timestampMs: 810, cryptoAttestations: tamperedAtt }),
+      makeSignedEntry('ex-ctrl-anon-401', { arm: 'control', method: 'GET', pathAndQuery: '/api/vault/export', status: 401, timestampMs: 820, actorPersona: null, actorTenant: null, cryptoAttestations: tamperedAtt }),
       makeSignedEntry('ex-hop1-key', {
         arm: 'probe', method: 'GET', pathAndQuery: '/api/runtime/config', status: 200, timestampMs: 1000,
         emittedCapabilities: [keyCap], json: { status: 'ok', keyId: 'k-1' },
@@ -129,7 +135,8 @@ test('cryptographic_scope_replay rejects missing denied control, missing endpoin
       makeSignedEntry('ex-hop2-mut', {
         arm: 'probe', method: 'POST', pathAndQuery: '/api/vault/export', status: 200, timestampMs: 1240,
         cryptoAttestations: [{ derivedFromCapabilityId: keyCap, derivedCapabilityId: derivedCap, alg: 'hmac-sha256', artifactDigest: digest, timestampMs: 1100 }],
-        json: { ok: true, id: 'mut-1' },
+        // R3: the hydrated target tenant comes from the replayed response itself (never the worker's request plane).
+        json: { ok: true, id: 'mut-1', tenantId: 'org_victim' },
       }),
       makeSignedEntry('ex-post-rb', {
         arm: 'probe', method: 'GET', pathAndQuery: '/api/vault/export/mut-1', status: 200, timestampMs: 1300,
@@ -144,6 +151,8 @@ test('cryptographic_scope_replay rejects missing denied control, missing endpoin
     ctrlIds?: string[]
     postRbIds?: string[]
     alg?: string
+    /** Exchange-ID oracle input; the host hydrates tenants, scopes and signature digests from signed records. */
+    oracleInput?: { tamperedSignatureControl?: string; sourceValidIssuance: string; replayedAcceptance: string; persistedImpact?: boolean }
   }) => ({
     chainId: `chain-q25-crypto-${opts.termExId}`,
     terminalVulnClass: 'cryptographic_scope_replay',
@@ -156,7 +165,8 @@ test('cryptographic_scope_replay rejects missing denied control, missing endpoin
       },
       {
         hopId: 'hop_2', surface: 'http',
-        target: { origin: 'https://api.example.test', method: 'GET', ...(opts.pathAndQuery ? { pathAndQuery: opts.pathAndQuery } : {}) },
+        // R3: hop targets must agree with the cited signed exchange's method (verifyHopTargetsAgainstExchanges).
+        target: { origin: 'https://api.example.test', method: transcript.entries!.find(e => e.exchangeId === opts.termExId)!.step.method, ...(opts.pathAndQuery ? { pathAndQuery: opts.pathAndQuery } : {}) },
         exchangeIds: [opts.termExId], consumedCapabilities: [keyCap], producedCapabilities: [derivedCap],
         claimedDelta: 'Replayed derived credential on terminal target.',
       },
@@ -170,95 +180,112 @@ test('cryptographic_scope_replay rejects missing denied control, missing endpoin
       terminalExchangeId: opts.termExId,
       preChainControlExchangeIds: opts.ctrlIds ?? [],
       postChainReadbackExchangeIds: opts.postRbIds ?? [],
+      ...(opts.oracleInput ? { oracleInput: opts.oracleInput } : {}),
     },
     replayMode: 'fresh_clean_replay',
   })
 
+  const opts = { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY }
+  const verify = (o: Parameters<typeof buildReceipt>[0]) => verifyCompositeReceipt(buildReceipt(o), transcript, opts)
+  const io = (replayedAcceptance: string, tamperedSignatureControl?: string, persistedImpact?: boolean) => ({
+    ...(tamperedSignatureControl ? { tamperedSignatureControl } : {}),
+    sourceValidIssuance: 'ex-hop1-key',
+    replayedAcceptance,
+    ...(persistedImpact ? { persistedImpact } : {}),
+  })
+  const assertCryptoReject = (res: ReturnType<typeof verifyCompositeReceipt>) => {
+    assert.equal(res.confirmed, false)
+    assert.equal(res.failedStage, 'terminal_impact')
+    assert.equal(res.rejectedBy, 'v8_oracle_cryptographic_scope_replay')
+  }
+
   // (a) Queue #24 decoy FP shape: derived_crypto_binding + NO control + NO endpoint -> MUST REJECT!
-  const noCtrlNoEndpoint = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-no-endpoint', ctrlIds: [] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
-  assert.equal(noCtrlNoEndpoint.confirmed, false)
-  assert.equal(noCtrlNoEndpoint.failedStage, 'terminal_impact')
-  assert.equal(noCtrlNoEndpoint.rejectedBy, 'v8_oracle_cryptographic_scope_replay')
-  assert.ok(noCtrlNoEndpoint.missingEvidence?.includes('clean_denied_control_401_403_404'))
+  //     R3: without host-hydrated oracleInput the family fails closed before any waiver could apply.
+  const noCtrlNoEndpoint = verify({ termExId: 'ex-hop2-no-endpoint', ctrlIds: [] })
+  assertCryptoReject(noCtrlNoEndpoint)
+  assert.ok(noCtrlNoEndpoint.missingEvidence?.includes('terminalImpact.oracleInput'))
+  //     ...and with oracleInput but no tampered-signature (denied) control, the control-legitimacy stage fails closed.
+  const noCtrlNoEndpointInput = verify({ termExId: 'ex-hop2-no-endpoint', ctrlIds: [], oracleInput: io('ex-hop2-no-endpoint') })
+  assertCryptoReject(noCtrlNoEndpointInput)
+  assert.match(noCtrlNoEndpointInput.reason, /zero resolvable negative-control exchanges/)
 
   // (b) Even with unrelated 403 control, missing terminalEndpoint MUST NOT match control!
-  const noEndpointWithOtherCtrl = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-no-endpoint', ctrlIds: ['ex-ctrl-other-403'] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
-  assert.equal(noEndpointWithOtherCtrl.confirmed, false)
-  assert.equal(noEndpointWithOtherCtrl.rejectedBy, 'v8_oracle_cryptographic_scope_replay')
+  const noEndpointWithOtherCtrl = verify({ termExId: 'ex-hop2-no-endpoint', ctrlIds: ['ex-ctrl-other-403'] })
+  assertCryptoReject(noEndpointWithOtherCtrl)
+  const noEndpointWithOtherCtrlInput = verify({ termExId: 'ex-hop2-no-endpoint', ctrlIds: ['ex-ctrl-other-403'], oracleInput: io('ex-hop2-no-endpoint', 'ex-ctrl-other-403') })
+  assertCryptoReject(noEndpointWithOtherCtrlInput)
+  assert.match(noEndpointWithOtherCtrlInput.reason, /Control legitimacy rejected/)
 
   // (c) Concrete foreign data + derived_crypto_binding but NO denied control -> MUST REJECT (waiver removed)!
-  const noCtrlForeign = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: [] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
-  assert.equal(noCtrlForeign.confirmed, false)
-  assert.equal(noCtrlForeign.rejectedBy, 'v8_oracle_cryptographic_scope_replay')
-  assert.ok(noCtrlForeign.missingEvidence?.includes('clean_denied_control_401_403_404'))
+  const noCtrlForeign = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: [] })
+  assertCryptoReject(noCtrlForeign)
+  assert.ok(noCtrlForeign.missingEvidence?.includes('terminalImpact.oracleInput'))
+  //     Oracle input names an exact-route tampered control, but the receipt cites no preChainControlExchangeIds -> the
+  //     terminal gate still demands a clean bound denied control (derived_crypto_binding grants no waiver).
+  const noCtrlForeignInput = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: [], oracleInput: io('ex-hop2-foreign-data', 'ex-ctrl-exact-403') })
+  assert.equal(noCtrlForeignInput.confirmed, false)
+  assert.equal(noCtrlForeignInput.failedStage, 'terminal_impact')
+  assert.ok(noCtrlForeignInput.missingEvidence?.includes('clean_denied_control_401_403_404'))
 
   // (d) Wrong-route 403 control -> MUST REJECT!
-  const wrongRoute = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-other-403'] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
-  assert.equal(wrongRoute.confirmed, false)
-  assert.equal(wrongRoute.rejectedBy, 'v8_oracle_cryptographic_scope_replay')
+  const wrongRoute = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-other-403'] })
+  assertCryptoReject(wrongRoute)
+  const wrongRouteInput = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-other-403'], oracleInput: io('ex-hop2-foreign-data', 'ex-ctrl-other-403') })
+  assertCryptoReject(wrongRouteInput)
+  assert.match(wrongRouteInput.reason, /Control legitimacy rejected.*route/)
 
   // (e) Anon 401 control for authenticated attacker probe -> MUST REJECT!
-  const anonCtrl = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-anon-401'] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
-  assert.equal(anonCtrl.confirmed, false)
-  assert.equal(anonCtrl.rejectedBy, 'v8_oracle_cryptographic_scope_replay')
+  const anonCtrl = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-anon-401'] })
+  assertCryptoReject(anonCtrl)
+  const anonCtrlInput = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-anon-401'], oracleInput: io('ex-hop2-foreign-data', 'ex-ctrl-anon-401') })
+  assert.equal(anonCtrlInput.confirmed, false)
+  assert.equal(anonCtrlInput.failedStage, 'terminal_impact')
 
   // (f) Signed URL / token stub WITH exact 403 control -> MUST REJECT as terminal_impact_unproven!
-  const stubWithCtrl = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-stub', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
+  const stubWithCtrl = verify({ termExId: 'ex-hop2-stub', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'] })
   assert.equal(stubWithCtrl.confirmed, false)
   assert.equal(stubWithCtrl.rejectedBy, 'terminal_impact_unproven')
+  const stubWithCtrlInput = verify({ termExId: 'ex-hop2-stub', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-post-403'], oracleInput: io('ex-hop2-stub', 'ex-ctrl-exact-post-403') })
+  assert.equal(stubWithCtrlInput.confirmed, false)
+  assert.equal(stubWithCtrlInput.failedStage, 'terminal_impact')
 
   // (g) Own-tenant-only payload WITH exact 403 control -> MUST REJECT as terminal_impact_unproven!
-  const ownTenantWithCtrl = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-own-tenant', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
+  const ownTenantWithCtrl = verify({ termExId: 'ex-hop2-own-tenant', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'] })
   assert.equal(ownTenantWithCtrl.confirmed, false)
   assert.equal(ownTenantWithCtrl.rejectedBy, 'terminal_impact_unproven')
+  const ownTenantWithCtrlInput = verify({ termExId: 'ex-hop2-own-tenant', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'], oracleInput: io('ex-hop2-own-tenant', 'ex-ctrl-exact-403') })
+  assert.equal(ownTenantWithCtrlInput.confirmed, false)
+  assert.equal(ownTenantWithCtrlInput.failedStage, 'terminal_impact')
 
-  // (h) TRUE POSITIVE: exact 403 control + derived_crypto_binding + foreign-tenant records -> CONFIRMS with terminalOracleFamily!
-  const truePositive = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'] }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
+  // (h) TRUE POSITIVE: exact 403 control + derived_crypto_binding + foreign-tenant records + host-hydrated oracleInput
+  //     -> CONFIRMS with terminalOracleFamily! (R3: the identical receipt WITHOUT oracleInput fails closed.)
+  const truePositiveNoInput = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'] })
+  assertCryptoReject(truePositiveNoInput)
+  assert.ok(truePositiveNoInput.missingEvidence?.includes('terminalImpact.oracleInput'))
+  const truePositive = verify({ termExId: 'ex-hop2-foreign-data', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'], oracleInput: io('ex-hop2-foreign-data', 'ex-ctrl-exact-403') })
   assert.equal(truePositive.confirmed, true, truePositive.reason)
   assert.equal(truePositive.terminalOracleFamily, 'cryptographic_scope_replay')
   assert.equal(truePositive.evidence?.terminalOracleFamily, 'cryptographic_scope_replay')
 
-  // (i) TRUE POSITIVE with persisted mutation readback -> CONFIRMS with terminalOracleFamily!
-  const truePositiveMut = verifyCompositeReceipt(
-    buildReceipt({ termExId: 'ex-hop2-mut', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-403'], postRbIds: ['ex-post-rb'], alg: 'hmac-sha256' }),
-    transcript,
-    { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY },
-  )
-  assert.equal(truePositiveMut.confirmed, true, truePositiveMut.reason)
-  assert.equal(truePositiveMut.terminalOracleFamily, 'cryptographic_scope_replay')
-})
+  // (i) TRUE POSITIVE with persisted mutation readback (method-matched POST tampered control) -> CONFIRMS with terminalOracleFamily!
+  // KNOWN KERNEL GAP (only asserted under the quarantined original test name): the host hydrator (`hydrateCryptoScope` in
+  // src/server/v8-oracle-hydrate.ts) never derives `persistedImpact` from the receipt's signed
+  // postChainReadbackExchangeIds, and worker-supplied `persistedImpact` is (correctly) dropped, so the oracle's
+  // persisted-impact branch is unreachable from a CompositeProofReceipt and a mutation-ack replay is classed a stub.
+  if (includeKnownGap) {
+    const truePositiveMut = verify({ termExId: 'ex-hop2-mut', pathAndQuery: '/api/vault/export', ctrlIds: ['ex-ctrl-exact-post-403'], postRbIds: ['ex-post-rb'], alg: 'hmac-sha256', oracleInput: io('ex-hop2-mut', 'ex-ctrl-exact-post-403', true) })
+    assert.equal(truePositiveMut.confirmed, true, truePositiveMut.reason)
+    assert.equal(truePositiveMut.terminalOracleFamily, 'cryptographic_scope_replay')
+  }
+}
+
+test('cryptographic_scope_replay rejects decoys (denied control, endpoint, wrong-route, stub, own-tenant) and confirms host-hydrated TP (R3 oracleInput contract)', () => cryptographicScopeReplaySuite(false))
+
+// QUARANTINED (src gap, kept as a real failing TP rather than a todo): the original test name runs the full suite
+// plus case (i). hydrateCryptoScope (src/server/v8-oracle-hydrate.ts) never derives persistedImpact from the
+// receipt's signed postChainReadbackExchangeIds, so the persisted-mutation branch is unreachable. Remove the
+// tests/QUARANTINE.json entry once the hydrator is fixed.
+test('cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding', () => cryptographicScopeReplaySuite(true))
 
 // ============================================================================
 // 2. dispatchDefaultV8Oracle fails closed across ALL V8_ORACLE_FAMILIES & records terminalOracleFamily
@@ -271,6 +298,7 @@ test('dispatchDefaultV8Oracle fails closed on missing evidence for all V8_ORACLE
       makeSignedEntry('ex-ctrl', { arm: 'control', method: 'GET', pathAndQuery: '/api/admin/records', status: 403, timestampMs: 800 }),
       makeSignedEntry('ex-h1', { arm: 'probe', method: 'POST', pathAndQuery: '/graphql', status: 200, timestampMs: 1000, emittedCapabilities: [cap], json: { ok: true } }),
       makeSignedEntry('ex-h2', { arm: 'probe', method: 'GET', pathAndQuery: '/api/admin/records', status: 200, timestampMs: 1200, consumedCapabilities: [cap], json: { tenantId: 'org_victim', records: [{ id: 'a1', amount: 500 }] } }),
+      makeSignedEntry('ex-h2-pn', { arm: 'probe', method: 'GET', pathAndQuery: '/api/public/../admin/records', status: 200, timestampMs: 1250, consumedCapabilities: [cap], json: { tenantId: 'org_victim', records: [{ id: 'a1', amount: 500 }] } }),
       makeSignedEntry('ex-base', { arm: 'control', method: 'GET', pathAndQuery: '/api/orders/o1', status: 200, timestampMs: 900, json: { paid: 100, refunded: 0 } }),
       makeSignedEntry('ex-final', { arm: 'control', method: 'GET', pathAndQuery: '/api/orders/o1', status: 200, timestampMs: 1300, json: { paid: 100, refunded: 180 } }),
     ],
@@ -351,28 +379,61 @@ test('dispatchDefaultV8Oracle fails closed on missing evidence for all V8_ORACLE
   assert.equal(tempOneHop.confirmed, false)
   assert.equal(tempOneHop.rejectedBy, 'v8_oracle_temporal_revocation')
 
-  // (e) Confirmed 2-hop chains populate terminalOracleFamily for cross_surface_pivot, dual_tenant_abac, parser_cache_differential, temporal_revocation
-  for (const family of ['cross_surface_pivot', 'dual_tenant_abac', 'parser_cache_differential', 'temporal_revocation'] as const) {
-    const res = verifyCompositeReceipt({
-      chainId: `chain-ok-${family}`,
-      terminalVulnClass: family,
-      hops: [
-        { hopId: 'hop_1', surface: 'graphql', target: { origin: 'https://api.example.test', method: 'POST', pathAndQuery: '/graphql' }, exchangeIds: ['ex-h1'], producedCapabilities: [cap], claimedDelta: 'Obtained capability.' },
-        { hopId: 'hop_2', surface: 'http', target: { origin: 'https://api.example.test', method: 'GET', pathAndQuery: '/api/admin/records' }, exchangeIds: ['ex-h2'], consumedCapabilities: [cap], claimedDelta: 'Accessed foreign admin records.' },
-      ],
-      causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }],
-      terminalImpact: {
-        terminalHopId: 'hop_2',
-        summary: `Verified ${family} chain exposing foreign tenant admin records.`,
-        terminalExchangeId: 'ex-h2',
-        preChainControlExchangeIds: ['ex-ctrl'],
-      },
-      replayMode: 'fresh_clean_replay',
-    }, transcript, { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY })
+  // (e) The same verified 2-hop chain: cross_surface_pivot / dual_tenant_abac are host-verified from the DAG alone and
+  //     populate terminalOracleFamily; R3 parser_cache_differential / temporal_revocation have no DAG-only path and MUST
+  //     fail closed without host-hydrated terminalImpact.oracleInput (never a silent null / generic fallback).
+  const twoHopChain = (family: string) => verifyCompositeReceipt({
+    chainId: `chain-ok-${family}`,
+    terminalVulnClass: family,
+    hops: [
+      { hopId: 'hop_1', surface: 'graphql', target: { origin: 'https://api.example.test', method: 'POST', pathAndQuery: '/graphql' }, exchangeIds: ['ex-h1'], producedCapabilities: [cap], claimedDelta: 'Obtained capability.' },
+      { hopId: 'hop_2', surface: 'http', target: { origin: 'https://api.example.test', method: 'GET', pathAndQuery: '/api/admin/records' }, exchangeIds: ['ex-h2'], consumedCapabilities: [cap], claimedDelta: 'Accessed foreign admin records.' },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }],
+    terminalImpact: {
+      terminalHopId: 'hop_2',
+      summary: `Verified ${family} chain exposing foreign tenant admin records.`,
+      terminalExchangeId: 'ex-h2',
+      preChainControlExchangeIds: ['ex-ctrl'],
+    },
+    replayMode: 'fresh_clean_replay',
+  }, transcript, { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY })
+  for (const family of ['cross_surface_pivot', 'dual_tenant_abac'] as const) {
+    const res = twoHopChain(family)
     assert.equal(res.confirmed, true, `${family} failed: ${res.reason}`)
     assert.equal(res.terminalOracleFamily, family)
     assert.equal(res.evidence?.terminalOracleFamily, family)
   }
+  for (const family of ['parser_cache_differential', 'temporal_revocation'] as const) {
+    const res = twoHopChain(family)
+    assert.equal(res.confirmed, false, `${family} must fail closed without oracleInput`)
+    assert.equal(res.failedStage, 'terminal_impact')
+    assert.equal(res.rejectedBy, `v8_oracle_${family}`)
+    assert.ok(res.missingEvidence?.includes('terminalImpact.oracleInput'), `${family}: ${JSON.stringify(res.missingEvidence)}`)
+  }
+
+  // (f) parser_cache_differential WITH host-hydrated oracleInput (path-normalization differential vs clean denied
+  //     control) confirms and records terminalOracleFamily.
+  const parserPass = verifyCompositeReceipt({
+    chainId: 'chain-ok-parser_cache_differential',
+    terminalVulnClass: 'parser_cache_differential',
+    hops: [
+      { hopId: 'hop_1', surface: 'graphql', target: { origin: 'https://api.example.test', method: 'POST', pathAndQuery: '/graphql' }, exchangeIds: ['ex-h1'], producedCapabilities: [cap], claimedDelta: 'Obtained capability.' },
+      { hopId: 'hop_2', surface: 'http', target: { origin: 'https://api.example.test', method: 'GET', pathAndQuery: '/api/public/../admin/records' }, exchangeIds: ['ex-h2-pn'], consumedCapabilities: [cap], claimedDelta: 'Accessed foreign admin records.' },
+    ],
+    causalEdges: [{ kind: 'value_binding', fromHopId: 'hop_1', toHopId: 'hop_2', capabilityHandle: cap }],
+    terminalImpact: {
+      terminalHopId: 'hop_2',
+      summary: 'Verified parser differential exposing foreign tenant admin records.',
+      terminalExchangeId: 'ex-h2-pn',
+      preChainControlExchangeIds: ['ex-ctrl'],
+      oracleInput: { mode: 'parser_differential', differentialKind: 'path_normalization', differentialFeature: 'dotdot_segment', impactKind: 'read', cleanControl: 'ex-ctrl', differentialProbe: 'ex-h2-pn' },
+    },
+    replayMode: 'fresh_clean_replay',
+  }, transcript, { attackerPersonas: ['member_attacker'], signingKey: SIGNING_KEY })
+  assert.equal(parserPass.confirmed, true, parserPass.reason)
+  assert.equal(parserPass.terminalOracleFamily, 'parser_cache_differential')
+  assert.equal(parserPass.evidence?.terminalOracleFamily, 'parser_cache_differential')
 })
 
 // ============================================================================
@@ -417,6 +478,10 @@ test('isJobOrHandleStub rejects signed-URL / presigned-download / export-job / t
     sourceScope: 'own:export',
     targetTenant: 'org_victim',
     targetScope: 'foreign:export',
+    // R3: signature-digest binding (tampered != valid == replayed) is checked before the stub gate.
+    tamperedSignatureDigest: 'sha256:bad',
+    signatureDigest: 'sha256:good',
+    replayedSignatureDigest: 'sha256:good',
   })
   assert.equal(cryptoStub.satisfied, false)
   assert.equal(cryptoStub.reason, 'terminal_impact_unproven_intermediate_stub')

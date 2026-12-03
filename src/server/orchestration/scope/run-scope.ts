@@ -2,6 +2,12 @@
  * W3-A1 — `RunScope`: per-run resource owner with LIFO disposal, idempotent drain and
  * 1-wave tombstone telemetry.
  *
+ * fx-4: this is a thin keyed adapter over the ONE authoritative teardown engine, the Effect-Lite
+ * `RunScope` in `core/fx/run-scope.ts` (native `AsyncDisposableStack` + `AbortController`). It adds
+ * only what orchestration callers need on top: string keys, a per-key `RunDrainReport`, and the
+ * late-write tombstone policy. `scope.native` exposes the backing scope so `AsyncDisposable`
+ * resources and child scopes join the same LIFO stack.
+ *
  *  - `own()` / `registerDisposer()` register resources while the scope is alive.
  *  - `dispose(reason)` aborts `signal` first, then runs every disposer exactly once in strict
  *    reverse (LIFO) registration order, awaiting each one in turn. Disposer failures (sync throws
@@ -13,6 +19,7 @@
  *
  * `RunScopeRegistry` is instance-owned: this module holds no module-level mutable state.
  */
+import { RunScope as NativeRunScope } from '../../core/fx/run-scope.ts'
 
 export type TombstoneMode = 'warn' | 'throw'
 
@@ -63,16 +70,13 @@ export interface RunScope {
   readonly disposed: boolean
   /** Number of late `own()` / `registerDisposer()` / `assertAlive()` calls after disposal. */
   readonly lateWriteAfterDisposeCount: number
+  /** The backing Effect-Lite scope: `use()` / `acquire()` / `child()` join this run's LIFO teardown. */
+  readonly native: NativeRunScope
   own<T>(key: string, create: () => T, dispose: (v: T) => void | Promise<void>): T
   registerDisposer(key: string, dispose: () => void | Promise<void>): void
   /** `true` while alive. After disposal: `false` in `'warn'` mode, throws in `'throw'` mode. */
   assertAlive(operation: string): boolean
   dispose(reason: string): Promise<RunDrainReport>
-}
-
-interface DisposerEntry {
-  readonly key: string
-  readonly dispose: () => void | Promise<void>
 }
 
 function describeError(err: unknown): string {
@@ -91,11 +95,11 @@ function scheduleBestEffortDispose(dispose: () => void | Promise<void>): void {
 
 class DefaultRunScope implements RunScope {
   readonly runId: string
-  private readonly controller = new AbortController()
-  private readonly entries: DisposerEntry[] = []
+  readonly native: NativeRunScope
   private readonly tombstoneMode: TombstoneMode
   private readonly onLateWrite: ((event: LateWriteAfterDisposeEvent) => void) | undefined
-  private detachParent: (() => void) | null = null
+  private readonly disposedKeys: string[] = []
+  private readonly errors: { key: string; error: string }[] = []
   private disposeReason = ''
   private drainPromise: Promise<RunDrainReport> | null = null
   private lateWrites = 0
@@ -104,24 +108,15 @@ class DefaultRunScope implements RunScope {
     this.runId = runId
     this.tombstoneMode = options.tombstoneMode ?? 'warn'
     this.onLateWrite = options.onLateWriteAfterDispose
-    const parent = options.parentSignal
-    if (parent) {
-      if (parent.aborted) {
-        this.controller.abort(parent.reason)
-      } else {
-        const onAbort = (): void => this.controller.abort(parent.reason)
-        parent.addEventListener('abort', onAbort, { once: true })
-        this.detachParent = () => parent.removeEventListener('abort', onAbort)
-      }
-    }
+    this.native = new NativeRunScope(options.parentSignal)
   }
 
   get signal(): AbortSignal {
-    return this.controller.signal
+    return this.native.signal
   }
 
   get disposed(): boolean {
-    return this.drainPromise !== null
+    return this.drainPromise !== null || this.native.disposed
   }
 
   get lateWriteAfterDisposeCount(): number {
@@ -136,7 +131,7 @@ class DefaultRunScope implements RunScope {
       return lateValue
     }
     const value = create()
-    this.entries.push({ key, dispose: () => dispose(value) })
+    this.deferKeyed(key, () => dispose(value))
     return value
   }
 
@@ -146,7 +141,7 @@ class DefaultRunScope implements RunScope {
       scheduleBestEffortDispose(dispose)
       return
     }
-    this.entries.push({ key, dispose })
+    this.deferKeyed(key, dispose)
   }
 
   assertAlive(operation: string): boolean {
@@ -162,6 +157,18 @@ class DefaultRunScope implements RunScope {
     this.disposeReason = reason
     this.drainPromise = this.drain(reason)
     return this.drainPromise
+  }
+
+  /** Keyed LIFO entry on the native stack; failures are isolated into the drain report, never thrown. */
+  private deferKeyed(key: string, dispose: () => void | Promise<void>): void {
+    this.native.defer(async () => {
+      try {
+        await dispose()
+        this.disposedKeys.push(key)
+      } catch (err) {
+        this.errors.push({ key, error: describeError(err) })
+      }
+    })
   }
 
   /** Counts + reports a late write; throws `RunTombstonedError` in `'throw'` mode. */
@@ -188,29 +195,18 @@ class DefaultRunScope implements RunScope {
 
   private async drain(reason: string): Promise<RunDrainReport> {
     const startedAt = Date.now()
-    if (!this.controller.signal.aborted) {
-      this.controller.abort(new RunTombstonedError(this.runId, 'scope.signal', reason))
-    }
-    this.detachParent?.()
-    this.detachParent = null
-    const disposedKeys: string[] = []
-    const errors: { key: string; error: string }[] = []
-    // Splice so the entry list is released even if a disposer holds a reference to the scope.
-    const entries = this.entries.splice(0, this.entries.length)
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      const entry = entries[i]!
-      try {
-        await entry.dispose()
-        disposedKeys.push(entry.key)
-      } catch (err) {
-        errors.push({ key: entry.key, error: describeError(err) })
-      }
+    try {
+      // Aborts `signal` with a tombstone reason first, then runs the native LIFO stack.
+      await this.native.dispose(new RunTombstonedError(this.runId, 'scope.signal', reason))
+    } catch (err) {
+      // Only raw `native.use()`/`acquire()`/`child()` resources can throw here; keyed entries never do.
+      this.errors.push({ key: 'native', error: describeError(err) })
     }
     return Object.freeze({
       runId: this.runId,
       reason,
-      disposedKeys: Object.freeze(disposedKeys),
-      errors: Object.freeze(errors),
+      disposedKeys: Object.freeze([...this.disposedKeys]),
+      errors: Object.freeze([...this.errors]),
       durationMs: Math.max(0, Date.now() - startedAt),
       alreadyDisposed: false,
     })

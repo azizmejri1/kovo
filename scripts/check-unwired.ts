@@ -25,6 +25,13 @@
  *        ledger-recorded move never shows up as a new unwired export, stale baseline, or new cycle.
  *      - Ledger-recorded pure re-export shims (`isPureReexportShim`) never contribute unwired exports,
  *        and are collapsed onto their canonical target when cycles are compared against the baseline.
+ *   2d. Active-engine reachability (T2, Test-Suite v2 Move 4):
+ *      - Every value-bearing, non-test module under `ACTIVE_ENGINE_ZONES` (`src/server/v9/`, `src/server/execution.ts`,
+ *        `src/server/protocol/`, `src/server/discovery/audit/`) must be reachable from a PRODUCT entrypoint over runtime
+ *        static + dynamic imports WITHOUT transiting a `LEGACY_ENGINE_MODULES` file (`phase0-recon.ts`); imports from
+ *        tests or benchmark scripts never make a module live.
+ *      - Fails on any NEW unreachable active-zone module not in the shrink-only `ACTIVE_ENGINE_UNREACHABLE_BASELINE`;
+ *        baseline entries that became reachable (or were deleted) print a prune NOTE.
  *   3. `ARCHITECTURE.md` stale-symbol gate:
  *      - Fails if `ARCHITECTURE.md` cites a `src/server/**` value export as live when it has
  *        zero external non-test callers (unless the citing paragraph/node explicitly documents
@@ -134,6 +141,8 @@ export interface UnwiredCheckResult {
   staleDocCitations: StaleDocCitation[]
   /** Production-entrypoint value-reference reachability walk summary (R3-09; warn-only during rollout). */
   reachability: ReachabilitySummary
+  /** T2 active-engine module reachability (new unreachable active-zone modules fail; stale baseline entries NOTE). */
+  activeEngine: ActiveEngineReachabilitySummary
   durationMs: number
 }
 
@@ -265,6 +274,8 @@ interface ParsedFileInfo {
   moduleInitRefs: Set<string>
   /** Namespace re-exports (`export * as ns from './x'`): exportedNsName -> targetFile. */
   namespaceReexports: Map<string, string>
+  /** Local modules loaded via string-literal dynamic `import('./x')` (lazy RPC / worker entries; not cycle edges). */
+  dynamicImportDeps: Set<string>
 }
 
 /** Exact-path production entrypoint files (resolved through move-ledger aliases). */
@@ -273,6 +284,24 @@ export const PRODUCTION_ENTRYPOINT_FILES: readonly string[] = ['src/server.ts', 
 export const REACHABILITY_ENTRYPOINT_FILES: readonly string[] = ['src/router.tsx', 'src/client.tsx']
 /** Hard-coded reachability root symbols (`<file>::<symbol>`), resolved through move-ledger aliases. */
 export const REACHABILITY_ROOT_SYMBOLS: readonly string[] = ['src/server/execution.ts::Execution']
+/**
+ * T2 active-engine reachability (Test-Suite v2 Move 4): every non-test, value-bearing module under these zones must be
+ * reachable from a PRODUCT entrypoint without transiting a {@link LEGACY_ENGINE_MODULES} file. Directory zones end in `/`.
+ */
+export const ACTIVE_ENGINE_ZONES: readonly string[] = ['src/server/v9/', 'src/server/execution.ts', 'src/server/protocol/', 'src/server/discovery/audit/']
+/** Legacy modules that do NOT confer active-engine reachability: the walk reaches them but never follows their imports. */
+export const LEGACY_ENGINE_MODULES: readonly string[] = ['src/server/discovery/providers/phase0-recon.ts']
+/**
+ * Product entrypoints seeding the active-engine walk: the exact-path server / client roots plus `src/routes/**` and
+ * `worker/**`, and only these product CLI scripts (benchmark / gate scripts under `scripts/` never make a module live).
+ */
+export const ACTIVE_ENGINE_PRODUCT_SCRIPTS: readonly string[] = ['scripts/cli.ts', 'scripts/serve.ts']
+/**
+ * Shrink-only ratchet: active-zone modules that are unreachable from product entrypoints today (reached only through a
+ * legacy module, tests, or scripts). A NEW unreachable active-zone module fails the check; once one of these is wired
+ * (or deleted) the check prints a prune NOTE — remove it here in the same change.
+ */
+export const ACTIVE_ENGINE_UNREACHABLE_BASELINE: readonly string[] = []
 /** Proof-kernel files that must never share a runtime import cycle (resolved through ledger aliases). */
 export const PROOF_KERNEL_CYCLE_PIN: readonly [string, string] = [
   'src/server/composite-receipt.ts',
@@ -364,6 +393,7 @@ function parseFileInfo(rootDir: string, relPath: string, entryFiles: ReadonlySet
     symbolInternalRefs: new Map(),
     moduleInitRefs: new Set(),
     namespaceReexports: new Map(),
+    dynamicImportDeps: new Set(),
   }
 
   for (const stmt of sf.statements) {
@@ -597,6 +627,20 @@ function parseFileInfo(rootDir: string, relPath: string, entryFiles: ReadonlySet
     ) {
       for (const ref of stmtRefs) info.moduleInitRefs.add(ref)
     }
+  }
+
+  if (text.includes('import(')) {
+    const visitDynamicImports = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        const arg = node.arguments[0]
+        if (arg && (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))) {
+          const target = resolveLocalSpecifier(rootDir, relPath, arg.text)
+          if (target) info.dynamicImportDeps.add(target)
+        }
+      }
+      ts.forEachChild(node, visitDynamicImports)
+    }
+    visitDynamicImports(sf)
   }
 
   return info
@@ -1007,6 +1051,122 @@ export function analyzeProductionReachability(
   }
 }
 
+export type ActiveEngineUnreachableReason = 'legacy_only' | 'test_only' | 'scripts_only' | 'orphan'
+export interface ActiveEngineUnreachableModule { file: string; reason: ActiveEngineUnreachableReason; importers: string[] }
+export interface ActiveEngineReachabilitySummary {
+  zones: string[]
+  legacyModules: string[]
+  /** Product entrypoint files that seeded the walk. */
+  entrypoints: number
+  /** Value-bearing, non-test active-zone modules considered. */
+  activeModules: number
+  reachable: number
+  unreachable: ActiveEngineUnreachableModule[]
+  /** Unreachable modules NOT in the ratchet baseline (fail). */
+  newUnreachable: ActiveEngineUnreachableModule[]
+  /** Baseline entries now reachable or deleted (prune NOTE; shrink-only ratchet). */
+  staleBaseline: string[]
+}
+
+const inActiveZone = (relPath: string, zones: readonly string[]): boolean =>
+  zones.some(z => (z.endsWith('/') ? relPath.startsWith(z) : relPath === z))
+
+/**
+ * T2 active-engine reachability: file-level walk over runtime value imports, re-exports, side-effect imports, and
+ * string-literal dynamic imports from PRODUCT entrypoints, never following edges out of a legacy module or a test.
+ * Every value-bearing active-zone module the walk misses is classified (`legacy_only` when only a legacy transit
+ * reaches it, else by its importers: tests / scripts / none) and compared against the shrink-only baseline.
+ */
+export function analyzeActiveEngineReachability(
+  files: Map<string, ParsedFileInfo>,
+  opts: {
+    ledger?: PathMoveLedger
+    zones?: readonly string[]
+    legacyModules?: readonly string[]
+    baseline?: readonly string[]
+  } = {},
+): ActiveEngineReachabilitySummary {
+  const ledger = opts.ledger ?? EMPTY_MOVE_LEDGER
+  const zones = [...(opts.zones ?? ACTIVE_ENGINE_ZONES)]
+  const legacy = aliasSetOf(opts.legacyModules ?? LEGACY_ENGINE_MODULES, ledger)
+  const entryFiles = aliasSetOf(PRODUCTION_ENTRYPOINT_FILES, ledger)
+  const extraEntryFiles = aliasSetOf(REACHABILITY_ENTRYPOINT_FILES, ledger)
+  const productScripts = aliasSetOf(ACTIVE_ENGINE_PRODUCT_SCRIPTS, ledger)
+  const isProductRoot = (rel: string): boolean => {
+    if (TEST_FILE_RE.test(rel)) return false
+    return entryFiles.has(rel) || extraEntryFiles.has(rel) || productScripts.has(rel) || rel.startsWith('src/routes/') || rel.startsWith('worker/')
+  }
+  const edgesOf = (info: ParsedFileInfo): Iterable<string> => [...info.runtimeDeps, ...info.dynamicImportDeps]
+
+  const walk = (followLegacy: boolean, roots: readonly string[]): Set<string> => {
+    const seen = new Set<string>()
+    const queue = [...roots]
+    while (queue.length > 0) {
+      const file = queue.pop()!
+      if (seen.has(file)) continue
+      const info = files.get(file)
+      if (!info || info.isTest) continue
+      seen.add(file)
+      if (!followLegacy && legacy.has(file)) continue
+      for (const dep of edgesOf(info)) if (!seen.has(dep)) queue.push(dep)
+    }
+    return seen
+  }
+
+  const roots = [...files.keys()].filter(isProductRoot).sort()
+  const active = walk(false, roots)
+  const withLegacy = walk(true, roots)
+
+  const importersOf = new Map<string, Set<string>>()
+  for (const info of files.values()) {
+    for (const dep of edgesOf(info)) {
+      if (!inActiveZone(dep, zones)) continue
+      let set = importersOf.get(dep)
+      if (!set) importersOf.set(dep, set = new Set())
+      set.add(info.relPath)
+    }
+  }
+
+  const candidates = [...files.values()]
+    .filter(f => !f.isTest && inActiveZone(f.relPath, zones))
+    // Type-only modules carry no runtime value; nothing to wire.
+    .filter(f => f.declaredValueExports.size > 0 || f.reexports.size > 0 || f.starReexports.size > 0 || f.sideEffectImports.size > 0 || f.moduleInitRefs.size > 0)
+    .map(f => f.relPath)
+    .sort()
+  const unreachable: ActiveEngineUnreachableModule[] = []
+  for (const file of candidates) {
+    if (active.has(file)) continue
+    const importers = [...(importersOf.get(file) ?? [])].sort()
+    const reason: ActiveEngineUnreachableReason = withLegacy.has(file)
+      ? 'legacy_only'
+      : importers.some(i => TEST_FILE_RE.test(i))
+        ? 'test_only'
+        : importers.some(i => i.startsWith('scripts/'))
+          ? 'scripts_only'
+          : 'orphan'
+    unreachable.push({ file, reason, importers: importers.slice(0, 5) })
+  }
+
+  const baselineSet = new Set<string>()
+  for (const b of opts.baseline ?? ACTIVE_ENGINE_UNREACHABLE_BASELINE) for (const a of expandPathAliases(b, ledger)) baselineSet.add(a)
+  const unreachableSet = new Set(unreachable.map(u => u.file))
+  const newUnreachable = unreachable.filter(u => !baselineSet.has(u.file))
+  const staleBaseline = (opts.baseline ?? ACTIVE_ENGINE_UNREACHABLE_BASELINE)
+    .filter(b => !expandPathAliases(b, ledger).some(a => unreachableSet.has(a)))
+    .sort()
+
+  return {
+    zones,
+    legacyModules: [...legacy].sort(),
+    entrypoints: roots.length,
+    activeModules: candidates.length,
+    reachable: candidates.length - unreachable.length,
+    unreachable,
+    newUnreachable,
+    staleBaseline,
+  }
+}
+
 const PENDING_DOC_QUALIFIER_RE =
   /\b(?:pending\b[^.\n]*\bwiring|not\s+yet\s+(?:wired|invoked)|unwired|unit-tested\s+only|being\s+retired|retiring)\b/i
 
@@ -1114,6 +1274,8 @@ export function runUnwiredCheck(options: {
   moveLedger?: PathMoveLedger
   /** Fail when a proof-kernel cycle-pin file has no ledger alias in the tree (default: owning repo only). */
   requireCyclePins?: boolean
+  /** Active-engine unreachable ratchet baseline override (default: {@link ACTIVE_ENGINE_UNREACHABLE_BASELINE}). */
+  activeEngineBaseline?: readonly string[]
 } = {}): UnwiredCheckResult {
   const started = Date.now()
   const rootDir = resolve(options.rootDir ?? join(dirname(fileURLToPath(import.meta.url)), '..'))
@@ -1167,6 +1329,12 @@ export function runUnwiredCheck(options: {
 
   // 2b. Production-entrypoint reachability walk (R3-09; warn-only during rollout batch)
   const reachability = analyzeProductionReachability(parsedFiles, testImportersByKey, ledger)
+
+  // 2d. T2 active-engine reachability (legacy / test / script importers never make an active-zone module live)
+  const activeEngine = analyzeActiveEngineReachability(parsedFiles, {
+    ledger,
+    ...(options.activeEngineBaseline ? { baseline: options.activeEngineBaseline } : {}),
+  })
 
   const invalidKeepUnwired: string[] = []
   const staleKeepUnwired: StaleKeepUnwiredEntry[] = []
@@ -1223,6 +1391,7 @@ export function runUnwiredCheck(options: {
     && staleKeepUnwired.length === 0
     && invalidTicketedAdditions.length === 0
     && staleDocCitations.length === 0
+    && activeEngine.newUnreachable.length === 0
 
   return {
     ok,
@@ -1245,6 +1414,7 @@ export function runUnwiredCheck(options: {
     invalidTicketedAdditions,
     staleDocCitations,
     reachability,
+    activeEngine,
     durationMs: Date.now() - started,
   }
 }
@@ -1496,7 +1666,9 @@ function main(argv: string[] = process.argv.slice(2)): void {
     + `newUnwired=${res.newUnwiredExports.length}, resolvedBaseline=${res.resolvedBaselineExports.length}, `
     + `staleKeep=${res.staleKeepUnwired.length}, staleDocCitations=${res.staleDocCitations.length}, `
     + `reachability=[entrypoints=${res.reachability.entrypoints}, reachable=${res.reachability.reachable}, `
-    + `testOnly=${res.reachability.testOnly}, unreachable=${res.reachability.unreachable}], ${res.durationMs}ms)`,
+    + `testOnly=${res.reachability.testOnly}, unreachable=${res.reachability.unreachable}], `
+    + `activeEngine=[modules=${res.activeEngine.activeModules}, reachable=${res.activeEngine.reachable}, `
+    + `unreachable=${res.activeEngine.unreachable.length}, new=${res.activeEngine.newUnreachable.length}], ${res.durationMs}ms)`,
   )
 
   if (res.proofKernelCyclePresent) {
@@ -1534,8 +1706,17 @@ function main(argv: string[] = process.argv.slice(2)): void {
   for (const cite of res.staleDocCitations) {
     console.error(`FAIL [stale-architecture-doc]: ${cite.file}:${cite.line} cites unwired symbol "${cite.symbol}" (${cite.declaringFiles.join(', ')})`)
   }
+  for (const u of res.activeEngine.newUnreachable) {
+    console.error(
+      `FAIL [active-engine-unreachable]: ${u.file} (${u.reason}; importers=[${u.importers.join(', ')}]) — wire it from a product path `
+      + '(not phase0-recon.ts / tests / scripts) or delete it',
+    )
+  }
   if (res.fixedCycles.length > 0) {
     console.log(`NOTE: ${res.fixedCycles.length} baselined cycle(s) resolved and can be removed from scripts/unwired-baseline.json.`)
+  }
+  for (const stale of res.activeEngine.staleBaseline) {
+    console.log(`NOTE: ${stale} is now active-engine reachable (or deleted) — prune it from ACTIVE_ENGINE_UNREACHABLE_BASELINE in scripts/check-unwired.ts.`)
   }
   process.exit(res.ok ? 0 : 1)
 }

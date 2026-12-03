@@ -15,6 +15,8 @@ import { getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from '..
 import { personaSecrets, resolveRunPersonas, type ResolvedPersona } from '../boundary/custody/vault.ts'
 import { BrokerDenied, type BrokerExchangeResult, type BrokerHttpRequest, type BrokerWebsocketRequest, type BrokerWebsocketResult, type Grant, type RequestBroker } from '../boundary/transport/broker.ts'
 import type { CanaryBroker } from '../boundary/transport/canary-broker.ts'
+import { evaluateRequestBudget, unwrapOrThrow } from '../core/fx/index.ts'
+import { liveRunScope } from '../run-disposers.ts'
 import { classifyPersonaMetadata, type PersonaMetadataInput } from '../persona-privilege.ts'
 import { redact, type NamedSecret } from '../redact.ts'
 import { resolveAppAsset } from '../runtime/app-paths.ts'
@@ -497,7 +499,7 @@ const createV9BrokerTransport = (e: V9EgressCtx): Option7HttpTransport => async 
 const createV9BrokerRaceTransport = (e: V9EgressCtx): Option7RaceTransport => async req => {
   assertRunLimit(e.host, e.run.id, e.metrics, e.deadlineMs)
   const fresh = e.host.storage.run(e.run.id)
-  if (fresh.budgetRequests > 0 && fresh.spentRequests + req.count > fresh.budgetRequests) throw new BrokerDenied(`race_burst of ${req.count} request(s) would exceed the run request budget (${fresh.spentRequests}/${fresh.budgetRequests}).`)
+  unwrapOrThrow(evaluateRequestBudget({ label: 'race_burst', count: req.count, spentRequests: fresh.spentRequests, budgetRequests: fresh.budgetRequests }), rejection => new BrokerDenied(rejection.message))
   const raws: Array<RawResponseCapture | null> = Array.from({ length: req.count }, () => null)
   const built = raws.map((_, i) => toBrokerRequest(e, req, r => { raws[i] = r }, req.timeoutMs ?? e.breaker.requestTimeoutMs))
   const { results } = await viaHostBreaker(e, req.origin, () => e.host.broker.executeRaceBurst(built.map(b => b.brokerReq), e.grant, e.host.signal))
@@ -782,8 +784,8 @@ export function buildV9LiveSeam(host: V9LiveSeamHost, run: Run): V9Option7Execut
     // Late-bound white-box (Trivy + catalog) SCA results: `maybeRunV9Option7Engine` injects them after `runWhiteBoxPipeline`.
     v9SetPrecomputedScaResults: v9CorroboratedVerifier.setPrecomputedScaResults,
     maxTurnsPerBranch: computeV9MaxTurnsPerBranch(run), principals, principalScopePolicy: scopePolicy, signal: host.signal,
-    // Read-only `repo_bash` worker session (closed by `maybeRunV9Option7Engine`) + opt-in browser discovery.
-    ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
+    // Read-only `repo_bash` worker pool (closed by `maybeRunV9Option7Engine` AND adopted by the run's fx `RunScope` for LIFO teardown) + opt-in browser discovery.
+    ...buildV9LiveRepoBashAndBrowserSeam({ backend: host.backend, repoDir: v9RepoDir, runId: run.id, signal: host.signal, scope: liveRunScope(run.id, host.signal), allowedOrigins: approvedOrigins, ...(host.browserDiscovery !== undefined ? { browserDiscovery: host.browserDiscovery } : {}),
       onError: message => { try { host.storage.event(run.id, 'v9.repo_bash.error', message, { assignmentId: assignment.id }) } catch { /* ignore if closed */ } } }),
     deadlineMs, ...(edgeProtectedOrigins.length > 0 ? { edgeProtectedOrigins } : {}),
     shouldStop: () => checkRunLimit(host, run.id, metrics, deadlineMs), onFact, getMetrics: () => ({ ...metrics, elapsedMs: Date.now() - startedAt }),

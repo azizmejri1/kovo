@@ -95,6 +95,19 @@ static_checks_declare() {
   static_check "fast static AST boundary check (WS-20 RegExp/egress)" node scripts/check-boundaries-fast.ts
   static_check "v9 no prose-regex & RegExp ratchet" node scripts/check-no-prose-regex.ts
   static_check "extension footprint schema check" node scripts/check-extension-footprint.ts --self-check
+  # Bug-museum test-signal canary (~2s): injects each escaped-class fault into a scratch tree and
+  # requires the finding ledger to flag its expected row (kill rate must stay N/N; baseline green).
+  # Exports main() (in-process runner); it spawns ledger children itself. Registered only when the tree
+  # ships the ledger runner (synthetic fixture mini-repos copy worker-gate.sh without tests/scenarios/).
+  if [[ -f scripts/check-test-signal.ts && -f tests/scenarios/run-ledger.ts ]]; then
+    static_check "bug-museum test-signal canary (finding ledger kill rate)" node scripts/check-test-signal.ts
+  fi
+  # Benchmarks v2 contamination guard (<1s, hermetic): cross-suite dev/frozen_heldout split leaks, kovo-bench
+  # front-door law (no src/server imports), and per-suite polyglot share. Exports main() (in-process runner).
+  # Registered only when the tree ships the Tier 3 suites (synthetic fixture mini-repos omit benchmarks/).
+  if [[ -f scripts/check-bench-contamination.ts && -d benchmarks/advisory-replay ]]; then
+    static_check "benchmark contamination guard (split leak, front door, polyglot)" node scripts/check-bench-contamination.ts
+  fi
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').

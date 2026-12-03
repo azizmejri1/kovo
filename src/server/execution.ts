@@ -28,7 +28,7 @@ import { CanaryBroker, scanSecondOrderMarkers, type SecondOrderStore } from './b
 import { hasCuratedAdvisory, queryCves } from './cve-broker.ts'
 import { resetRunCustodyBudgets, type DerivedCapabilityVault } from './boundary/custody/derived.ts'
 import { disposePrincipalCustodyStore, getOrCreatePrincipalCustodyStore, mergeRunSecretsWithCustody } from './boundary/custody/principal.ts'
-import { disposeRunScope, getOrCreateRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
+import { deferRunCleanup, disposeRunScope, settleOrReport, settleOrReportAsync, type RunScopeDisposeResult } from './run-disposers.ts'
 import { recordRunCompletedTelemetry } from './orchestration/telemetry/telemetry-hooks.ts'
 import { clearRunLivenessState, emitRunLivenessViolations } from './lifecycle.ts'
 import { RunWallClockBudgets, settleTerminalBoardMembers, type ExecutionWallClockOptions } from './orchestration/run-wallclock-helper.ts'
@@ -628,7 +628,7 @@ export class Execution {
     this.budgetTracker.deleteRun(runId)
     this.board.cleanupRun(runId)
     this.broker.disposeRun(runId)
-    void releaseScopedBrowserForRun(this.browser, runId) // per-run contexts only; the shared pool stays warm
+    deferRunCleanup(runId, 'scoped-browser:release', () => releaseScopedBrowserForRun(this.browser, runId)) // fx-4: awaited in the LIFO scope drain below (no-op if adopted at actor start); per-run contexts only, the shared pool stays warm
     resetRunCustodyBudgets(runId)
     clearRunLivenessState(this.livenessEmittedByRun, runId)
     this.wallClock.dispose(runId)
@@ -704,7 +704,7 @@ export class Execution {
       ? existingCtx
       : this.runtime.createRunContext(runId, { tenantId })
     const actor = new RunActor({ context, initialState })
-    getOrCreateRunScope(runId, actor.signal) // fx-2: actor abort (stop/cancel) aborts the run scope's signal; 'run-state:cleanup' disposes it LIFO
+    deferRunCleanup(runId, 'scoped-browser:release', () => releaseScopedBrowserForRun(this.browser, runId), { parentSignal: actor.signal }) // fx-2/fx-4: actor abort aborts the run scope's signal; ScopedBrowser contexts sit at the base of its LIFO stack
     actor.registerResource('staging:teardown', () => teardownRunStaging({
       runId,
       storage: this.storage,
