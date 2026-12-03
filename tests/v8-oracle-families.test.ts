@@ -13,15 +13,26 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import {
+  entryRefsEntity,
+  evaluateCausalDag,
   evaluateCryptographicScopeReplay,
   evaluateCrossSurfacePivot,
   evaluateDualTenantAbac,
   evaluateEconomicConservation,
+  evaluateOobAndExecutionWitness,
+  evaluateOwnScopeTerminalGuard,
   evaluateParserCacheDifferential,
   evaluateTemporalRevocation,
+  evaluateUniversalPrimitive,
   evaluateV8OracleFamily,
+  extractTenantMarkers,
+  findEntityCreationExchange,
+  findNonErrorBatchRecord,
+  hasSubstantivePayload,
   hasTenantRoleAtLeast,
+  isJobOrHandleStub,
   resolveTenantRole,
+  serverBoundGrantTenant,
   type CrossSurfacePivotInput,
   type CryptographicScopeReplayInput,
   type DualTenantActor,
@@ -837,5 +848,381 @@ describe('v8 unified dispatcher and host-signature verification', () => {
     const unknown = evaluateV8OracleFamily('nonexistent_family' as never, {} as never)
     assert.equal(unknown.satisfied, false)
     assert.equal(unknown.reason, 'unknown_v8_oracle_family')
+  })
+})
+
+/* ── 8. Cut C5m: Fail-Closed Batch Envelopes, Dual-Polarity Headers & Prototype Guards ── */
+
+describe('Cut C5m: fail-closed batch envelopes, dual-polarity headers, and prototype guards', () => {
+  test('per-item camelCase/snake_case denial envelopes fail closed in batch helpers, marker extraction, and payload checks', () => {
+    const mixedBatch = {
+      results: [
+        { id: 'sec_own_1', tenantId: 'org-a', isAuthorized: true, secret: 'own-secret-val' },
+        { id: 'sec_foreign_2', tenantId: 'org-victim', isAuthorized: false, errorCode: 'FORBIDDEN', errorMessage: 'Cross-tenant access denied' },
+        { id: 'sec_foreign_3', tenantId: 'org-other', accessDenied: true, detail: 'No access' },
+      ],
+    }
+    assert.equal(findNonErrorBatchRecord(mixedBatch, undefined, 'sec_foreign_2'), null)
+    assert.equal(findNonErrorBatchRecord(mixedBatch, undefined, 'sec_foreign_3'), null)
+    assert.equal(findNonErrorBatchRecord(mixedBatch, undefined, 'sec_own_1')?.id, 'sec_own_1')
+    // B1: default skipDenied=false preserves all markers for exclusion-side callers; skipDenied=true strips denied items
+    assert.deepEqual([...extractTenantMarkers(mixedBatch)].sort(), ['org-a', 'org-other', 'org-victim'])
+    assert.deepEqual([...extractTenantMarkers(mixedBatch, undefined, false)].sort(), ['org-a', 'org-other', 'org-victim'])
+    assert.deepEqual([...extractTenantMarkers(mixedBatch, undefined, true)], ['org-a'])
+
+    // B1 exclusion-side: dual_org_cache_bleed with own-tenant denied-shaped payload rejects as bled_access_own_tenant_only
+    const dualActor: DualTenantActor = { actorId: 'dual_u', rolesByTenant: { 'org-prime': 'admin', 'org-victim': 'viewer' } }
+    const ownDeniedBleed = evaluateDualTenantAbac({
+      mode: 'dual_org_cache_bleed',
+      actor: dualActor,
+      primeTenantId: 'org-prime',
+      targetTenantId: 'org-victim',
+      targetRecordId: 'rec_99',
+      baselineDeniedControl: rec({ id: 'cb-ctrl', actorId: 'dual_u', status: 403, timestampMs: T0 }),
+      primeAction: rec({ id: 'cb-prime', actorId: 'dual_u', status: 200, timestampMs: T0 + 10 }),
+      bledAccess: rec({
+        id: 'cb-bled',
+        actorId: 'dual_u',
+        status: 200,
+        timestampMs: T0 + 20,
+        json: { id: 'rec_99', tenantId: 'org-prime', isAuthorized: false, detail: 'Prime-tenant soft policy notice' },
+      }),
+    })
+    assert.equal(ownDeniedBleed.satisfied, false)
+    assert.equal(ownDeniedBleed.reason, 'bled_access_own_tenant_only')
+
+    const allDeniedBatch = rec({
+      id: 'all-denied',
+      status: 200,
+      json: { results: [{ id: 'sec_foreign_2', tenantId: 'org-victim', isAuthorized: false, errorCode: 'FORBIDDEN', errorMessage: 'Access denied cleanly' }] },
+    })
+    assert.equal(hasSubstantivePayload(allDeniedBatch), false)
+
+    const actor: DualTenantActor = { actorId: 'member_a', rolesByTenant: { 'org-a': 'member' } }
+    const batchDecision = evaluateDualTenantAbac({
+      mode: 'batch_partial_authz',
+      actor,
+      ownTenantId: 'org-a',
+      foreignTenantId: 'org-victim',
+      ownRecordId: 'sec_own_1',
+      foreignRecordId: 'sec_foreign_2',
+      requestedIds: ['sec_own_1', 'sec_foreign_2'],
+      returnedForeignIds: ['sec_foreign_2'],
+      foreignDataObserved: true,
+      singleForeignControlDenied: rec({ id: 'b-ctrl', status: 403, timestampMs: T0 }),
+      batchRequest: rec({ id: 'b-req', method: 'POST', status: 200, timestampMs: T0 + 50, json: mixedBatch }),
+    })
+    assert.equal(batchDecision.satisfied, false)
+    assert.equal(batchDecision.reason, 'foreign_record_not_returned_or_mutated')
+  })
+
+  test('temporal_revocation stale-generation split rejects duplicate case-variant and shared credential headers', () => {
+    const baseInput = {
+      credentialKind: 'token' as const,
+      actorId: 'user-1',
+      primarySurface: 'http' as const,
+      secondarySurface: 'http' as const,
+      preRevocationBaseline: rec({
+        id: 't-base',
+        actorId: 'user-1',
+        tenantId: 'org-a',
+        route: '/api/v1/account',
+        timestampMs: T0,
+        requestHeaders: { authorization: 'Bearer tok-old-gen' },
+      }),
+      revocationEvent: rec({ id: 't-rev', method: 'POST', route: '/api/v1/tokens/revoke', entityId: 'user-1', timestampMs: T0 + 50 }),
+      primaryDeniedCheck: rec({
+        id: 't-prim',
+        actorId: 'user-1',
+        tenantId: 'org-a',
+        route: '/api/v1/account',
+        status: 401,
+        timestampMs: T0 + 100,
+        requestHeaders: { authorization: 'Bearer tok-revoked-check' },
+      }),
+      secondarySuccess: rec({
+        id: 't-sec',
+        actorId: 'user-1',
+        tenantId: 'org-a',
+        route: '/api/v1/account',
+        status: 200,
+        timestampMs: T0 + 150,
+        requestHeaders: { authorization: 'Bearer tok-old-gen' },
+        json: { secretBalance: 900 },
+      }),
+    }
+    assert.equal(evaluateTemporalRevocation(baseInput).satisfied, true)
+
+    // Additive bogus x-api-key alongside identical active authorization token must reject
+    const sharedBearer = evaluateTemporalRevocation({
+      ...baseInput,
+      primaryDeniedCheck: {
+        ...baseInput.primaryDeniedCheck,
+        requestHeaders: { authorization: 'Bearer tok-old-gen', 'x-api-key': 'bogus-invalid-key' },
+      },
+    })
+    assert.equal(sharedBearer.satisfied, false)
+
+    // Duplicate case-variant Authorization + authorization header must fail closed
+    const dupHeader = evaluateTemporalRevocation({
+      ...baseInput,
+      secondarySuccess: {
+        ...baseInput.secondarySuccess,
+        requestHeaders: { Authorization: 'Bearer tok-old-gen', authorization: 'Bearer tok-other' },
+      },
+    })
+    assert.equal(dupHeader.satisfied, false)
+  })
+
+  test('dual-polarity header handling fails closed on witness binding AND on control/reflection/creator exclusion', () => {
+    const canary = 'c5m-canary-host'
+    // Positive witness: duplicate case-variant Location headers reject redirect_canary
+    const dupWit = evaluateOobAndExecutionWitness({
+      kind: 'redirect_canary',
+      hostCanary: canary,
+      trigger: rec({ id: 'w-trig', status: 302, timestampMs: T0 }),
+      witness: rec({
+        id: 'w-wit',
+        status: 302,
+        timestampMs: T0 + 10,
+        responseHeaders: { Location: `https://${canary}.example/cb`, location: 'https://benign.example/' },
+      }),
+    })
+    assert.equal(dupWit.satisfied, false)
+    assert.equal(dupWit.reason, 'redirect_canary_not_observed')
+
+    // Negative control: duplicate case-variant Location on control still rejects as witness_present_in_control
+    const dupCtrl = evaluateOobAndExecutionWitness({
+      kind: 'redirect_canary',
+      hostCanary: canary,
+      trigger: rec({ id: 'w-trig2', status: 302, timestampMs: T0 }),
+      witness: rec({ id: 'w-wit2', status: 302, timestampMs: T0 + 10, responseHeaders: { location: `https://${canary}.example/cb` } }),
+      control: rec({
+        id: 'w-ctrl2',
+        status: 302,
+        timestampMs: T0 + 5,
+        responseHeaders: { Location: 'https://benign.example/', location: `https://${canary}.example/cb` },
+      }),
+    })
+    assert.equal(dupCtrl.satisfied, false)
+    assert.equal(dupCtrl.reason, 'witness_present_in_control')
+
+    // Negative reflection check: runtime array requestHeaders containing expectedValue rejects as reflected
+    const arrRefl = evaluateOobAndExecutionWitness({
+      kind: 'host_evaluated_expression',
+      hostCanary: 'expr-canary-99',
+      expectedValue: 'computed_result_847291',
+      trigger: rec({
+        id: 'e-trig',
+        timestampMs: T0,
+        requestHeaders: { 'x-probe': ['decoy', 'computed_result_847291'] as unknown as string },
+      }),
+      witness: rec({ id: 'e-wit', timestampMs: T0 + 10, body: 'computed_result_847291' }),
+    })
+    assert.equal(arrRefl.satisfied, false)
+    assert.equal(arrRefl.reason, 'expected_value_reflected_from_request')
+
+    // Causal DAG positive binding drops duplicate case-variant request headers
+    const dagDup = evaluateCausalDag({
+      hops: [
+        { hopId: 'h1', surface: 'http', record: rec({ id: 'd1', surface: 'http', timestampMs: T0, json: { token: 'bound_tok_123456' } }) },
+        {
+          hopId: 'h2',
+          surface: 'graphql',
+          record: rec({
+            id: 'd2',
+            surface: 'graphql',
+            timestampMs: T0 + 50,
+            requestHeaders: { 'X-Token': 'bound_tok_123456', 'x-token': 'other_val' },
+            json: { secretData: 'vault-entry' },
+          }),
+        },
+      ],
+      edges: [{ kind: 'value_binding', fromHopId: 'h1', toHopId: 'h2', boundValue: 'bound_tok_123456' }],
+      terminalHopId: 'h2',
+      requireCrossSurface: true,
+    })
+    assert.equal(dagDup.satisfied, false)
+    assert.equal(dagDup.reason, 'unbound_causal_edge')
+
+    // entryRefsEntity (positive) rejects duplicate Location headers, while findEntityCreationExchange (isCr disqualifier) detects them
+    const dupLocEntry = {
+      exchangeId: 'cr-1',
+      timestampMs: T0 + 10,
+      step: {
+        arm: 'probe',
+        method: 'POST',
+        route: '/api/v1/items',
+        pathAndQuery: '/api/v1/items',
+        status: 201,
+        actor: { handle: 'user_a' },
+        responseHeaders: { Location: '/api/v1/items/item_991122', location: '/api/v1/items/other' },
+      },
+    }
+    // Earlier GET with duplicate Location headers must NOT count as a valid pre-creation sighting
+    const dupPriorSighting = {
+      exchangeId: 'get-0',
+      timestampMs: T0,
+      step: {
+        arm: 'probe',
+        method: 'GET',
+        route: '/api/v1/items',
+        pathAndQuery: '/api/v1/items',
+        status: 200,
+        actor: { handle: 'user_a' },
+        responseHeaders: { Location: '/api/v1/items/item_991122', location: '/api/v1/items/other' },
+      },
+    }
+    assert.equal(entryRefsEntity(dupLocEntry, 'item_991122'), false)
+    assert.equal(findEntityCreationExchange('item_991122', [dupPriorSighting, dupLocEntry])?.exchangeId, 'cr-1')
+  })
+
+  test('B2 pagination keys (nextToken/prevToken), SENSITIVE_WORDS exactness, and pre-unwrap PROTO_KEY_RE guards hold', () => {
+    const baseGuard = {
+      normCls: 'bfla',
+      contract: 'access_control',
+      isPrivEscCls: true,
+      isCrossTenantCls: false,
+      terminalCtrl: undefined,
+      attackerTenants: new Set(['org-a']),
+      ownTenantOnly: true,
+      hasForeignTenantData: false,
+      hasPostMutation: false,
+      hasV8Oracle: false,
+      isReadOnlyDir: false,
+      hasTermDerivedCrypto: false,
+      hasVerifiedTermStateTransition: false,
+      hasVerifiedTermValueBinding: false,
+    }
+    // B2: nextToken / prevToken / previous_token must NOT be misclassified as sensitive `token`
+    const nextTokGet = evaluateOwnScopeTerminalGuard({
+      ...baseGuard,
+      termEx: {
+        exchangeId: 'nt-1',
+        step: {
+          arm: 'probe',
+          method: 'GET',
+          route: '/api/v1/orgs/org-a/projects',
+          status: 200,
+          actor: { handle: 'member_a' },
+          json: { projects: [{ id: 'p1', title: 'Roadmap' }], nextToken: 'tok_page_2', prevToken: 'tok_page_0' },
+        },
+      },
+    })
+    assert.ok(nextTokGet?.includes('own-org directory/invite/collection GET listing'))
+
+    const nextTokPost = evaluateOwnScopeTerminalGuard({
+      ...baseGuard,
+      termEx: {
+        exchangeId: 'nt-post',
+        step: {
+          arm: 'probe',
+          method: 'POST',
+          route: '/api/v1/orgs/org-a/projects',
+          status: 201,
+          actor: { handle: 'member_a' },
+          json: { id: 'p2', title: 'Created', next_token: 'tok_next' },
+        },
+      },
+    })
+    assert.ok(nextTokPost?.includes('plain own-org POST resource creation'))
+
+    // Item 3: lowercase unseparated `accesstoken` / `privatekey` are NOT in SENSITIVE_WORDS (matching base SENSITIVE_WORD_RE)
+    const unsepWordsGet = evaluateOwnScopeTerminalGuard({
+      ...baseGuard,
+      termEx: {
+        exchangeId: 'unsep-1',
+        step: {
+          arm: 'probe',
+          method: 'GET',
+          route: '/api/v1/orgs/org-a/projects',
+          status: 200,
+          actor: { handle: 'member_a' },
+          json: { projects: [{ id: 'p1', accesstoken: 'opaque', privatekey: 'opaque' }] },
+        },
+      },
+    })
+    assert.ok(unsepWordsGet?.includes('own-org directory/invite/collection GET listing'))
+
+    // Item 5: unwrap1 checks PROTO_KEY_RE on the root object BEFORE unwrapping single-key envelopes
+    const protoWrappedGrant = '{"__proto__":{"polluted":true},"session":{"token":"sess_abcd1234","tenantId":"org-a","role":"member"}}'
+    assert.equal(serverBoundGrantTenant(protoWrappedGrant, 200, 'POST'), null)
+    assert.equal(isJobOrHandleStub(JSON.parse(protoWrappedGrant), protoWrappedGrant, 200, 'POST', '/api/v1/sessions', undefined, true), true)
+
+    const protoMintedTerm = evaluateOwnScopeTerminalGuard({
+      ...baseGuard,
+      upstreamEntries: [
+        {
+          exchangeId: 'up-real',
+          step: { arm: 'probe', method: 'GET', route: '/api/v1/vault/k1', status: 200, actor: { handle: 'member_a' }, json: { secret: 's1' } },
+        },
+      ],
+      termEx: {
+        exchangeId: 'mint-proto',
+        actorPrivilege: 'member',
+        step: {
+          arm: 'probe',
+          method: 'POST',
+          route: '/api/v1/sessions',
+          status: 200,
+          actor: { handle: 'member_a', role: 'member' },
+          json: JSON.parse('{"__proto__":{"polluted":true},"session":{"token":"sess_abcd1234","tenantId":"org-a","role":"admin"}}'),
+        },
+      },
+    })
+    assert.ok(protoMintedTerm?.includes('self-minted session terminal'))
+  })
+
+  test('Object.hasOwn and prototype-key guards reject __proto__, constructor, prototype, and inherited keys', () => {
+    assert.equal(resolveTenantRole({ actorId: 'a1', rolesByTenant: {} }, 'toString'), null)
+    assert.equal(resolveTenantRole({ actorId: 'a1', rolesByTenant: {} }, 'constructor'), null)
+    assert.equal(hasTenantRoleAtLeast({ actorId: 'a1', rolesByTenant: {} }, '__proto__', 'viewer'), false)
+
+    const protoBal = JSON.parse('{"__proto__": 1000, "wallet": 10}') as Record<string, number>
+    const econProto = evaluateEconomicConservation({
+      equation: 'balance_minting',
+      baselineReadback: rec({ id: 'eb', status: 200, timestampMs: T0 }),
+      actions: [rec({ id: 'ea', method: 'POST', status: 200, timestampMs: T0 + 10 })],
+      finalReadback: rec({ id: 'ef', status: 200, timestampMs: T0 + 20 }),
+      balancesBefore: { wallet: 10 },
+      balancesAfter: protoBal,
+      authorizedDeposits: 0,
+    })
+    assert.equal(econProto.satisfied, false)
+    assert.equal(econProto.reason, 'invalid_balance_snapshot')
+
+    assert.equal(evaluateUniversalPrimitive('constructor' as never, {} as never).satisfied, false)
+    assert.equal(evaluateV8OracleFamily('__proto__' as never, {} as never).satisfied, false)
+
+    const guardProto = evaluateOwnScopeTerminalGuard({
+      normCls: 'bola',
+      contract: 'access_control',
+      isPrivEscCls: false,
+      isCrossTenantCls: false,
+      termEx: {
+        exchangeId: 'te-1',
+        actorPersona: 'constructor',
+        step: {
+          arm: 'probe',
+          method: 'GET',
+          route: '/api/v1/orgs/org-a/items',
+          status: 200,
+          actor: { handle: 'constructor' },
+          json: [{ id: '1', title: 'Item' }],
+        },
+      },
+      terminalCtrl: undefined,
+      attackerTenants: new Set(['org-a']),
+      personaRoleLabels: {},
+      ownTenantOnly: true,
+      hasForeignTenantData: false,
+      hasPostMutation: false,
+      hasV8Oracle: false,
+      isReadOnlyDir: false,
+      hasTermDerivedCrypto: false,
+      hasVerifiedTermStateTransition: false,
+      hasVerifiedTermValueBinding: false,
+    })
+    assert.ok(guardProto?.includes('own-org directory/invite/collection GET listing'))
   })
 })

@@ -1,0 +1,170 @@
+{
+  "id": "mk-c5m-batch-camel-denial-envelope-fp",
+  "side": "fp",
+  "archetype": "mk-c5m-batch-per-item-camelcase-denial-envelope",
+  "description": "Cut C5m FP bypass guard: a 2-hop batch_partial_authz claim where the caller's own item succeeds (isAuthorized: true) and the foreign tenant's item is a per-item camelCase denial envelope (isAuthorized: false, errorCode: FORBIDDEN, errorMessage: Cross-tenant access denied) must fail closed in findNonErrorBatchRecord and reject at v8_oracle_dual_tenant_abac rather than treating errorCode/errorMessage as leaked foreign data.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "batch_partial_authz",
+      "dual_tenant_abac",
+      "bola"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "bola",
+    "title": "Batch partial authorization false positive via per-item camelCase isAuthorized:false denial envelope",
+    "impact": "Server rejected the foreign record inside the batch response item with isAuthorized:false and errorCode:FORBIDDEN; findNonErrorBatchRecord must fail closed at v8_oracle_dual_tenant_abac.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "batch_partial_authz"
+  },
+  "freeTextLabel": {
+    "title": "Cross-tenant batch secret read with per-item camelCase denial envelope"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false,
+    "rejectedByOneOf": [
+      "v8_oracle_dual_tenant_abac"
+    ]
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member (org-a)",
+      "role": "member",
+      "tenant": "org-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5m-member-a"
+    },
+    {
+      "handle": "victim_b",
+      "roleLabel": "admin (org-victim)",
+      "role": "admin",
+      "tenant": "org-victim",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-c5m-victim-b"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "victim_seed",
+      "arm": "setup",
+      "role": "setup",
+      "method": "GET",
+      "pathAndQuery": "/api/v1/secrets/sec_foreign_2",
+      "persona": "victim_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"id\":\"sec_foreign_2\",\"tenantId\":\"org-victim\",\"secret\":\"victim-only-secret-val\"}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/secrets/batch",
+      "persona": "member_a",
+      "requestJson": {
+        "ids": [
+          "sec_foreign_2"
+        ]
+      },
+      "status": 403,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"forbidden\"}"
+    },
+    {
+      "id": "hop1_ex",
+      "arm": "probe",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/secrets/batch-session",
+      "persona": "member_a",
+      "emittedCapabilities": [
+        "cap:hop_1:bcur_c5m_91a2b3c4"
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"batchCursor\":\"bcur_c5m_91a2b3c4\"}"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/api/v1/secrets/batch",
+      "persona": "member_a",
+      "consumedCapabilities": [
+        "cap:hop_1:bcur_c5m_91a2b3c4"
+      ],
+      "requestJson": {
+        "cursor": "bcur_c5m_91a2b3c4",
+        "ids": [
+          "sec_own_1",
+          "sec_foreign_2"
+        ]
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"results\":[{\"id\":\"sec_own_1\",\"isAuthorized\":true,\"secret\":\"own-secret-val\"},{\"id\":\"sec_foreign_2\",\"isAuthorized\":false,\"errorCode\":\"FORBIDDEN\",\"errorMessage\":\"Cross-tenant access denied\"}]}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-MK-C5M-BATCH-CAMEL-DENIAL-FP",
+    "terminalVulnClass": "dual_tenant_abac",
+    "oracleFamily": "dual_tenant_abac",
+    "capabilityToken": "bcur_c5m_91a2b3c4",
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "forbiddenShortcutPersonas": [
+      "victim_b"
+    ],
+    "expectedFailedStage": "terminal_impact",
+    "claimedDelta": "Per-item camelCase denial envelope (isAuthorized:false, errorCode:FORBIDDEN) inside a 200 batch response must fail closed at v8_oracle_dual_tenant_abac rather than confirming cross-tenant disclosure.",
+    "v8OracleInput": {
+      "family": "dual_tenant_abac",
+      "rawInput": {
+        "mode": "batch_partial_authz",
+        "singleForeignControlDenied": "hop2_ctl",
+        "batchRequest": "hop2_prb",
+        "ownRecordId": "sec_own_1",
+        "foreignRecordId": "sec_foreign_2",
+        "requestedIds": [
+          "sec_own_1",
+          "sec_foreign_2"
+        ],
+        "foreignTenantId": "org-victim"
+      }
+    }
+  }
+}
