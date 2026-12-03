@@ -35,6 +35,8 @@ import {
 } from '../src/server/v9/index.ts'
 import { buildBrowserDiscoverySessionOptions, filterScopedBrowserCookies } from '../src/server/v9/browser-proxy-bridge.ts'
 import { personasFromGridPrincipals } from '../src/server/v9/matrix-sweep.ts'
+import { materializeMultiParamPath } from '../src/server/v9/matrix-sweep-protocol-slots.ts'
+import { runOption7MatrixSweepPipeline, seedAuthenticatedBaselines } from '../src/server/v9/matrix-sweep-confirm.ts'
 import { buildLiveOption7BrowserLaunch, buildV9LiveRepoBashAndBrowserSeam } from '../src/server/v9/repo-bash.ts'
 import type { GridPrincipal, GridRoute } from '../src/server/v9/proxy-grid.ts'
 import { executeLeadMarketSweep } from '../src/server/v9/specialist-auditors.ts'
@@ -840,4 +842,266 @@ test('authenticated browser discovery stamps personaLabel=victimOwner.id, scopes
   assert.ok((res.matrixSweep?.slotsPlanned ?? 0) > 0, `browser-hydrated ID must yield slotsPlanned > 0, got ${res.matrixSweep?.slotsPlanned}`)
   assert.ok((res.matrixSweep?.slotsExecuted ?? 0) > 0, `browser-hydrated ID must yield slotsExecuted > 0, got ${res.matrixSweep?.slotsExecuted}`)
   assert.ok((res.matrixSweep?.anomaliesFound ?? 0) >= 1, 'matrix sweep must detect cross-tenant anomaly on browser-discovered survey ID')
+})
+
+test('Wave 4 GraphQL SDL slot planning + GraphQL list baseline seeding (incl. Relay connection retry & /metadata)', async t => {
+  const sdlOperations: GraphqlSdlOperation[] = [
+    { type: 'Query', field: 'currentUser', file: 'src/graphql/user.graphql', line: 2 },
+    { type: 'Query', field: 'companies', file: 'src/graphql/company.graphql', line: 4 },
+    { type: 'Query', field: 'company', file: 'src/graphql/company.graphql', line: 5 },
+    { type: 'Query', field: 'findOneObject', file: 'src/metadata/object.graphql', line: 8 },
+    { type: 'Mutation', field: 'deleteWorkspaceMember', file: 'src/graphql/member.graphql', line: 12 },
+    { type: 'Mutation', field: 'updateWorkspaceSettings', file: 'src/graphql/settings.graphql', line: 18 },
+  ]
+
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const seenGqlOps: Array<{ path: string; actor: string; opName?: string; vars?: Record<string, unknown> }> = []
+    const server = createServer((req, res) => {
+      void (async () => {
+        const url = (req.url ?? '/').split('?')[0] ?? '/'
+        const method = (req.method ?? 'GET').toUpperCase()
+        const actor = actorOf(req)
+        const raw = method === 'GET' ? '' : await readBody(req)
+        let body: Record<string, unknown> = {}
+        try { if (raw) body = JSON.parse(raw) as Record<string, unknown> } catch { /* ignore */ }
+
+        if (url === '/rest/companies' && method === 'GET') {
+          if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+          return sendJson(res, 200, { companies: [{ id: `cmp_rest_${actor.tenant}_202`, name: 'Acme' }] })
+        }
+
+        if ((url === '/graphql' || url === '/metadata') && method === 'POST') {
+          const query = typeof body.query === 'string' ? body.query : ''
+          const opName = typeof body.operationName === 'string' ? body.operationName : undefined
+          const vars = (body.variables && typeof body.variables === 'object' ? body.variables : {}) as Record<string, unknown>
+          seenGqlOps.push({ path: url, actor: actor?.id ?? 'anon', ...(opName ? { opName } : {}), vars })
+          if (!actor) return sendJson(res, 200, { data: null, errors: [{ message: 'Unauthenticated', extensions: { code: 'UNAUTHENTICATED' } }] })
+
+          if (query.includes('currentUser')) {
+            return sendJson(res, 200, { data: { currentUser: { id: `usr_${actor.tenant}_101` } } })
+          }
+          if (query.includes('companies')) {
+            // Simulate Relay connection schema: flat `{ companies { id } }` errors, retry `{ edges { node { id } } }` succeeds.
+            if (!query.includes('edges')) {
+              return sendJson(res, 200, { errors: [{ message: 'Cannot query field "id" on type "CompanyConnection".' }] })
+            }
+            return sendJson(res, 200, { data: { companies: { edges: [{ node: { id: `cmp_${actor.tenant}_101` } }] } } })
+          }
+          if (query.includes('company(')) {
+            const id = String(vars.id ?? '')
+            if (mode === 'clean' && !id.includes(actor.tenant)) {
+              return sendJson(res, 200, { data: { company: null }, errors: [{ message: 'Forbidden', extensions: { code: 'FORBIDDEN' }, path: ['company'] }] })
+            }
+            return sendJson(res, 200, { data: { company: { id, secret: 'victim-company-secret' } } })
+          }
+          if (url === '/metadata' && query.includes('findOneObject')) {
+            const id = String(vars.id ?? '')
+            if (mode === 'clean' && !id.includes(actor.tenant)) {
+              return sendJson(res, 200, { data: { findOneObject: null }, errors: [{ message: 'Forbidden', extensions: { code: 'FORBIDDEN' }, path: ['findOneObject'] }] })
+            }
+            return sendJson(res, 200, { data: { findOneObject: { id, name: 'CustomObj' } } })
+          }
+          if (query.includes('deleteWorkspaceMember') || query.includes('updateWorkspaceSettings')) {
+            if (mode === 'clean' && actor.role !== 'owner') {
+              return sendJson(res, 200, { data: null, errors: [{ message: 'Owner role required', extensions: { code: 'FORBIDDEN' } }] })
+            }
+            const field = query.includes('deleteWorkspaceMember') ? 'deleteWorkspaceMember' : 'updateWorkspaceSettings'
+            return sendJson(res, 200, { data: { [field]: { id: String(vars.id ?? 'ws_1'), ok: true } } })
+          }
+          return sendJson(res, 200, { data: null, errors: [{ message: 'Unknown operation' }] })
+        }
+        return sendJson(res, 404, { error: 'not_found' })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} POST /graphql`, origin, method: 'POST', pathTemplate: '/graphql', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /metadata`, origin, method: 'POST', pathTemplate: '/metadata', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /rest/companies`, origin, method: 'GET', pathTemplate: '/rest/companies', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    ]
+    const catalog = new WireTemplateCatalog()
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+
+    const { result } = await runOption7MatrixSweepPipeline({
+      allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(),
+      wireCatalog: catalog, personaLedger: ledger, sdlOperations,
+    })
+
+    assert.ok(ledger.list().some(e => e.resourceId === 'cmp_org-a_101'), `${mode}: GraphQL connection retry must seed victim company ID`)
+    assert.ok(ledger.list().some(e => e.resourceId === 'cmp_rest_org-a_202'), `${mode}: /rest/ prefix must seed REST baseline ID`)
+    assert.ok(result.slotsPlanned >= 4, `${mode}: SDL queries + mutations must plan >= 4 slots, got ${result.slotsPlanned}`)
+    assert.ok(seenGqlOps.some(op => op.path === '/metadata' && op.opName === 'MatrixRead_findOneObject'), `${mode}: metadata SDL op must hit /metadata`)
+    if (mode === 'vulnerable') {
+      assert.ok(result.anomaliesFound >= 3, `vulnerable GraphQL SDL twin must detect >= 3 anomalies (reads + privileged mutations), got ${result.anomaliesFound}`)
+    } else {
+      assert.equal(result.anomaliesFound, 0, `clean GraphQL SDL twin must produce 0 anomalies, got ${JSON.stringify(result.leadsProduced)}`)
+    }
+  }
+})
+
+test('Wave 4 tRPC /api/trpc/ baseline seeding (?input={"json":{}}), slot planning without :id, and superjson wire encoding', async t => {
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const wireLog: Array<{ method: string; url: string; body: string; actor: string }> = []
+    const server = createServer((req, res) => {
+      void (async () => {
+        const rawUrl = req.url ?? '/'
+        const [pathOnly, queryStr = ''] = rawUrl.split('?')
+        const method = (req.method ?? 'GET').toUpperCase()
+        const actor = actorOf(req)
+        const bodyStr = method === 'GET' ? '' : await readBody(req)
+        wireLog.push({ method, url: rawUrl, body: bodyStr, actor: actor?.id ?? 'anon' })
+
+        if (!actor) return sendJson(res, 401, { error: { json: { message: 'UNAUTHORIZED', code: -32001, data: { code: 'UNAUTHORIZED', httpStatus: 401 } } } })
+
+        if (pathOnly === '/api/trpc/document.list' && method === 'GET') {
+          const inputRaw = new URLSearchParams(queryStr).get('input')
+          if (!inputRaw) return sendJson(res, 400, { error: { json: { message: 'Missing superjson input query' } } })
+          const parsed = JSON.parse(inputRaw) as { json?: Record<string, unknown> }
+          if (!parsed.json) return sendJson(res, 400, { error: { json: { message: 'Expected superjson wrapper' } } })
+          return sendJson(res, 200, { result: { data: { json: [{ id: `doc_${actor.tenant}_42`, title: 'MSA' }] } } })
+        }
+
+        if (pathOnly === '/api/trpc/document.getDocumentById' && method === 'GET') {
+          const inputRaw = new URLSearchParams(queryStr).get('input')
+          const parsed = inputRaw ? JSON.parse(inputRaw) as { json?: { id?: string } } : {}
+          const id = parsed.json?.id ?? ''
+          if (!id) return sendJson(res, 400, { error: { json: { message: 'Missing id' } } })
+          if (mode === 'clean' && !id.includes(actor.tenant)) {
+            return sendJson(res, 200, { error: { json: { message: 'FORBIDDEN', code: -32003, data: { code: 'FORBIDDEN', httpStatus: 403 } } } })
+          }
+          return sendJson(res, 200, { result: { data: { json: { id, secret: 'signed-contract-data' } } } })
+        }
+
+        if (pathOnly === '/api/trpc/team.deleteTeamMember' && method === 'POST') {
+          const parsed = bodyStr ? JSON.parse(bodyStr) as { json?: { id?: string } } : {}
+          if (!parsed.json) return sendJson(res, 400, { error: { json: { message: 'Expected superjson POST body' } } })
+          if (mode === 'clean' && actor.role !== 'owner') {
+            return sendJson(res, 200, { error: { json: { message: 'FORBIDDEN', code: -32003, data: { code: 'FORBIDDEN', httpStatus: 403 } } } })
+          }
+          return sendJson(res, 200, { result: { data: { json: { deleted: true, id: parsed.json.id ?? 'tm_1' } } } })
+        }
+        return sendJson(res, 404, { error: { json: { message: 'NOT_FOUND' } } })
+      })()
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /api/trpc/document.list`, origin, method: 'GET', pathTemplate: '/api/trpc/document.list', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /api/trpc/document.getDocumentById`, origin, method: 'GET', pathTemplate: '/api/trpc/document.getDocumentById', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} POST /api/trpc/team.deleteTeamMember`, origin, method: 'POST', pathTemplate: '/api/trpc/team.deleteTeamMember', authSchemes: ['bearer'], isMutation: true, isAuthInfra: false, authoritative: true },
+    ]
+    const catalog = new WireTemplateCatalog()
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+
+    const seeded = await seedAuthenticatedBaselines({
+      transport: makeLoopbackTransport(), routes, principals: PRINCIPALS, allowedOrigins: [origin],
+      wireCatalog: catalog, personaLedger: ledger,
+    })
+    assert.ok(seeded.succeeded >= 1, `${mode}: tRPC /api/trpc/ baseline list query must succeed`)
+    assert.ok(wireLog.some(w => w.url === '/api/trpc/document.list?input=%7B%22json%22%3A%7B%7D%7D'), 'tRPC GET baseline must encode ?input={"json":{}}')
+    assert.ok(ledger.list().some(e => e.resourceId === 'doc_org-a_42'), 'tRPC baseline must populate victim document ID')
+
+    const sweep = await executeMatrixSweep({
+      enabled: true, allowedOrigins: [origin], routes, principals: PRINCIPALS,
+      transport: makeLoopbackTransport(), wireCatalog: catalog, personaLedger: ledger,
+    })
+    assert.ok(sweep.slotsPlanned >= 2, `${mode}: tRPC planner must emit read + privileged mutation slots, got ${sweep.slotsPlanned}`)
+    assert.ok(
+      wireLog.some(w => w.method === 'GET' && w.url.startsWith('/api/trpc/document.getDocumentById?input=') && decodeURIComponent(w.url).includes('"id":"doc_org-a_42"')),
+      'tRPC GET slot must superjson-encode victim ID in ?input={"json":{"id":...}}',
+    )
+    assert.ok(
+      wireLog.some(w => w.method === 'POST' && w.url === '/api/trpc/team.deleteTeamMember' && w.body.startsWith('{"json":')),
+      'tRPC POST slot must superjson-encode {"json":{...}} body without an exemplar',
+    )
+    if (mode === 'vulnerable') {
+      assert.equal(sweep.anomaliesFound, 2, `vulnerable tRPC twin must detect read + privileged mutation anomalies, got ${sweep.anomaliesFound}`)
+    } else {
+      assert.equal(sweep.anomaliesFound, 0, `clean tRPC twin must yield 0 anomalies, got ${JSON.stringify(sweep.leadsProduced)}`)
+    }
+  }
+})
+
+test('Wave 4 multi-param Next.js App Router materialization (zero literal [...] leaks) + 2-pass nested collection seeding', async t => {
+  const sampleEntries = [
+    { resourceId: 'env_org_a_1', entityKind: 'environment', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create' as const },
+    { resourceId: 'srv_org_a_9', entityKind: 'survey', ownerPersona: 'org-a:owner', tenant: 'org-a', role: 'owner', fieldName: 'id', mintSource: 'live_create' as const },
+  ]
+  assert.equal(
+    materializeMultiParamPath('/api/v1/environments/[environmentId]/surveys/[surveyId]', 'srv_org_a_9', sampleEntries),
+    '/api/v1/environments/env_org_a_1/surveys/srv_org_a_9',
+  )
+  assert.equal(
+    materializeMultiParamPath('/api/v1/environments/[environmentId]/surveys/[surveyId]', 'srv_org_a_9', [sampleEntries[1]!]),
+    null,
+    'missing intermediate param environmentId must return null rather than leaking literal [environmentId]',
+  )
+  assert.equal(
+    materializeMultiParamPath('/api/v1/environments/[environmentId]/surveys', null, [sampleEntries[0]!]),
+    '/api/v1/environments/env_org_a_1/surveys',
+  )
+
+  for (const mode of ['vulnerable', 'clean'] as const) {
+    const requestedPaths: string[] = []
+    const server = createServer((req, res) => {
+      const pathOnly = (req.url ?? '/').split('?')[0] ?? '/'
+      const method = (req.method ?? 'GET').toUpperCase()
+      const actor = actorOf(req)
+      requestedPaths.push(`${actor?.id ?? 'anon'} ${method} ${pathOnly}`)
+      if (!actor) return sendJson(res, 401, { error: 'unauthenticated' })
+
+      if (pathOnly === '/api/v1/environments' && method === 'GET') {
+        return sendJson(res, 200, { environments: [{ id: `env_${actor.tenant}_101`, type: 'production' }] })
+      }
+      if (pathOnly === '/api/v1/environments/env_org-a_101/surveys' && method === 'GET') {
+        if (mode === 'clean' && actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
+        return sendJson(res, 200, { surveys: [{ id: 'srv_org-a_909', environmentId: 'env_org-a_101', name: 'NPS' }] })
+      }
+      if (pathOnly === '/api/v1/environments/env_org-a_101/surveys/srv_org-a_909' && method === 'GET') {
+        if (mode === 'clean' && actor.tenant !== 'org-a') return sendJson(res, 403, { error: 'forbidden' })
+        return sendJson(res, 200, { id: 'srv_org-a_909', environmentId: 'env_org-a_101', secret: 'victim-survey-config' })
+      }
+      return sendJson(res, 404, { error: 'not_found' })
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(async () => {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    })
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+    const routes: GridRoute[] = [
+      { routeKey: `${origin} GET /api/v1/environments`, origin, method: 'GET', pathTemplate: '/api/v1/environments', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /api/v1/environments/[environmentId]/surveys/[surveyId]`, origin, method: 'GET', pathTemplate: '/api/v1/environments/[environmentId]/surveys/[surveyId]', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+      { routeKey: `${origin} GET /api/v1/organizations/[organizationId]/teams/[teamId]`, origin, method: 'GET', pathTemplate: '/api/v1/organizations/[organizationId]/teams/[teamId]', authSchemes: ['bearer'], isMutation: false, isAuthInfra: false, authoritative: true },
+    ]
+    const catalog = new WireTemplateCatalog()
+    const ledger = new PersonaObjectLedger({ principals: PRINCIPALS })
+
+    const { result } = await runOption7MatrixSweepPipeline({
+      allowedOrigins: [origin], routes, principals: PRINCIPALS, transport: makeLoopbackTransport(),
+      wireCatalog: catalog, personaLedger: ledger,
+    })
+
+    assert.ok(requestedPaths.every(p => !p.includes('[') && !p.includes(']')), `zero literal [...] params may ever be sent on wire, got ${JSON.stringify(requestedPaths)}`)
+    assert.ok(requestedPaths.includes('org-a:owner GET /api/v1/environments/env_org-a_101/surveys'), `${mode}: pass-2 seeder must fetch nested parent collection`)
+    assert.ok(ledger.list().some(e => e.resourceId === 'srv_org-a_909'), `${mode}: pass-2 seeder must populate nested survey ID`)
+    assert.ok(requestedPaths.includes('org-b:owner GET /api/v1/environments/env_org-a_101/surveys/srv_org-a_909'), `${mode}: sweep must probe fully materialized multi-param path`)
+    if (mode === 'vulnerable') {
+      assert.ok(result.anomaliesFound >= 1, `vulnerable nested Next.js twin must detect cross-tenant survey read, got ${result.anomaliesFound}`)
+    } else {
+      assert.equal(result.anomaliesFound, 0, `clean nested Next.js twin must yield 0 anomalies, got ${JSON.stringify(result.leadsProduced)}`)
+    }
+  }
 })
