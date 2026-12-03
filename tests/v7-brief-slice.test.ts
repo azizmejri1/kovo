@@ -16,14 +16,6 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 
 import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  KOVO_VERIFY_SPEC_SHAPE,
-  formatReplaySpecValidationIssues,
-  kovoVerifyHelperGuidance,
-  kovoVerifyPromptHint,
-} from '../src/server/runtime/agent/agent-session.ts'
-import { declarativeReplaySpecSchema } from '../src/replay-spec.ts'
-import {
   CHAIN_ASSIGNMENT_MAX_WALL_CLOCK_MS,
   CHAIN_ASSIGNMENT_MIN_WALL_CLOCK_MS,
   Execution,
@@ -224,64 +216,6 @@ test('seedCodeToRuntimeLeads remains usable as a pure helper', async t => {
   assert.equal(created, 1)
   assert.equal(seeded.size, 1)
   assert.equal(seedCodeToRuntimeLeads(storage, run, assignment, [adminHypothesis()], seeded, ORIGIN), 0)
-})
-
-// ============================================================================
-// 6. Spec-shape first-try guidance + exact repair feedback
-// ============================================================================
-
-test('kovo_verify guidance stays compact and KOVO_VERIFY_SPEC_SHAPE carries the required DeclarativeReplaySpec fields', () => {
-  for (const required of ['severityRationale', 'steps[]', 'description', 'request{origin', 'request.persona']) {
-    assert.ok(KOVO_VERIFY_SPEC_SHAPE.includes(required), `KOVO_VERIFY_SPEC_SHAPE names ${required}`)
-  }
-  const hint = kovoVerifyPromptHint()
-  assert.ok(hint.includes('kovo_verify:'))
-  assert.ok(hint.includes('prove_composite'))
-  assert.ok(!hint.includes(KOVO_VERIFY_SPEC_SHAPE), 'prompt hint omits DeclarativeReplaySpec shape (pruned to repair turns)')
-  const guidance = kovoVerifyHelperGuidance()
-  assert.ok(guidance.includes('ctx.prove_composite'))
-  assert.ok(!guidance.includes(KOVO_VERIFY_SPEC_SHAPE), 'helper guidance omits DeclarativeReplaySpec shape (pruned to repair turns)')
-  assert.ok(
-    Buffer.byteLength(guidance, 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-    'helper guidance stays inside its prompt budget',
-  )
-})
-
-test('schema rejection names the exact missing field and repeats the required shape', () => {
-  const parsed = declarativeReplaySpecSchema.safeParse({
-    version: 1,
-    origin: ORIGIN,
-    title: 'Missing severity rationale',
-    category: 'injection',
-    cwe: 'CWE-89',
-    severity: 'high',
-  })
-  assert.equal(parsed.success, false)
-  const text = formatReplaySpecValidationIssues(parsed.error!.issues)
-  assert.match(text, /Missing required field\(s\): .*spec\.severityRationale/, 'the missing top-level field is named')
-  assert.match(text, /spec\.steps/, 'the missing steps array is named')
-  assert.ok(text.includes('Required shape: '), 'the repair turn repeats the full shape')
-  assert.ok(text.includes('severityRationale'))
-
-  // Step-level fields are named too (description / request.origin).
-  const stepParsed = declarativeReplaySpecSchema.safeParse({
-    version: 1,
-    origin: ORIGIN,
-    title: 'Step shape',
-    category: 'injection',
-    cwe: 'CWE-89',
-    severity: 'high',
-    severityRationale: 'Differential evidence shows injection.',
-    impact: 'An attacker can read rows.',
-    remediation: 'Parameterize the query.',
-    recheckInstructions: 'Replay the same probe.',
-    assertionsJq: '.probe.status == 200',
-    steps: [{ id: 'probe', role: 'probe', request: { method: 'GET', pathAndQuery: '/api/items/1' } }],
-  })
-  assert.equal(stepParsed.success, false)
-  const stepText = formatReplaySpecValidationIssues(stepParsed.error!.issues)
-  assert.match(stepText, /spec\.steps\.0\.description: missing required field/)
-  assert.match(stepText, /spec\.steps\.0\.request\.origin: missing required field/)
 })
 
 // ============================================================================

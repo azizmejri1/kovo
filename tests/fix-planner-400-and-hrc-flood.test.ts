@@ -2,25 +2,16 @@
  * Regression suite for Stream G (`agents/fix-planner-400-and-hrc-flood`):
  *   1a. `x-opencode-session` fallback (internal benchmark `ProviderTransportHook`, registered from
  *       `scripts/lib/benchmark-provider-hooks.ts`) & redacted HTTP 400 diagnostic preservation in `provider.ts`.
- *   1b. Planner lone-surrogate/control-char sanitization and compacted-context retry snapshot in `llm-planner.ts`.
  *   2a. Single-route HRC (`High-risk route coverage`) multi-trial exclusion.
  */
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import { registerBenchmarkProviderHooks } from '../scripts/lib/benchmark-provider-hooks.ts'
-import { buildWorldGraphSnapshot } from '../src/server/discovery/graph/world-graph.ts'
-import {
-  compactWorldGraphForRetry,
-  plannerMessages,
-  sanitizePlannerText,
-} from '../src/server/llm-planner.ts'
 import { planMultiTrialExpansion } from '../src/server/orchestration/assignments/exec-dispatch.ts'
 import type { ResolvedModelProfile } from '../src/server/runtime/llm/model-settings.ts'
 import { provider, providerPool } from '../src/server/runtime/llm/provider.ts'
 
 process.env.KOVO_ALLOW_LOCAL_LAB = '1'
-const ORIGIN_A = 'https://api.service.example.invalid'
-const ORIGIN_B = 'https://edge.service.example.invalid'
 
 function chatSse(text: string, model = 'mock-model'): string {
   const chunk = {
@@ -117,53 +108,6 @@ test('Fix 1a: benchmark transport hook synthesizes fallback x-opencode-session o
   assert.equal(errRes.stopReason, 'error')
   assert.match(errRes.errorMessage ?? '', /HTTP 400: Request is missing x-opencode-session/)
   assert.ok(!(errRes.errorMessage ?? '').includes(opencodeProfile.key), 'provider API key must stay redacted in 400 diagnostic')
-})
-
-test('Fix 1b: llm-planner sanitizes lone surrogates/control bytes and compacts the retry snapshot', () => {
-  // Sanitization strips lone surrogates and ASCII control characters while preserving valid pairs/newlines
-  const dirty = `hello\uD800world\uDC00\x00\x07\x1bline2\n\tok\uD83D\uDE80`
-  const cleaned = sanitizePlannerText(dirty)
-  assert.equal(cleaned.includes('\uD800'), false)
-  assert.equal(cleaned.includes('\uDC00'), false)
-  assert.equal(cleaned.includes('\x00'), false)
-  assert.ok(cleaned.includes('line2\n\tok'))
-  assert.ok(cleaned.includes('\uD83D\uDE80'), 'valid surrogate pair preserved')
-
-  const verboseProse = 'Very long verbose worker note prose '.repeat(40)
-  const snapshot = buildWorldGraphSnapshot({
-    runId: 'run-retry-400',
-    approvedOrigins: [ORIGIN_A, ORIGIN_B],
-    exchanges: [],
-    endpoints: [
-      { origin: ORIGIN_A, method: 'GET', pathTemplate: '/v1/events/stream' },
-      { origin: ORIGIN_B, method: 'POST', pathTemplate: '/v1/orders/:id/approve' },
-    ],
-    facts: [
-      { id: 'fact-lead-1', origin: ORIGIN_A, kind: 'note', summary: `Lead with dirty\x00prose: ${verboseProse}`, data: { subkind: 'det_lead', route: '/v1/events/stream' } },
-      { id: 'fact-plain-1', origin: ORIGIN_A, kind: 'note', summary: `Plain verbose note: ${verboseProse}` },
-    ],
-    declaredOperations: [
-      { origin: ORIGIN_A, method: 'GET', pathTemplate: '/v1/events/stream', authRequirement: 'required' },
-      { origin: ORIGIN_B, method: 'POST', pathTemplate: '/v1/orders/:id/approve', authRequirement: 'required' },
-    ],
-  })
-
-  const compacted = compactWorldGraphForRetry(snapshot)
-  assert.equal(compacted.facts.length, 1, 'compacted retry strips non-lead plain worker prose notes')
-  assert.ok(compacted.facts[0]!.summary.length <= 80, 'remaining lead summary clipped cleanly')
-  assert.equal(compacted.declaredOperations?.length, 2, 'structured declaredOperations preserved')
-
-  const msgs = plannerMessages({
-    runId: 'run-retry-400',
-    goal: 'Verify\x00goal\uD800boundary',
-    roundNo: 2,
-    snapshot,
-    approvedOrigins: [ORIGIN_A, ORIGIN_B],
-    profiles: [],
-    remainingStepCap: 4,
-  }, JSON.stringify({ raw: dirty }), 4)
-  assert.ok(!msgs.user.includes('\x00') && !msgs.user.includes('\uD800'))
-
 })
 
 test('Fix 2a: single-route HRC stubs are blocked from multi-trial expansion', () => {

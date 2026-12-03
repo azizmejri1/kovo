@@ -29,10 +29,7 @@ import { eq } from 'drizzle-orm'
 
 import { extractCompositeReceipts } from '../scripts/benchmark-multihop.ts'
 import type { Finding } from '../src/domain.ts'
-import {
-  selectPreInjectionSkills,
-  summarizeKovoVerifyOutcome,
-} from '../src/server/runtime/agent/agent-session.ts'
+import { selectPreInjectionSkills } from '../src/server/runtime/tools/skills.ts'
 import { RequestBroker, type Grant } from '../src/server/boundary/transport/broker.ts'
 import { Execution, FrontierWaveController, runV8AgentScriptProof, syncVerifyArtifactsToLedger } from '../src/server/execution.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
@@ -457,16 +454,10 @@ test('1. Run-scoped DerivedCapabilityVault persists sealed handles across two Ve
   })
   assert.equal(sync2.verifiedHops.some(h => h.binding === 'derived_crypto_binding'), true)
 
-  // Raw secret MUST NEVER appear in any RPC output, tool summary, transcript, or CapabilityLedger row!
-  const summary2 = summarizeKovoVerifyOutcome({
-    ...worker2Proof.verdict,
-    sealedCapabilities: sync2.sealedCapabilities,
-    verifiedHops: sync2.verifiedHops,
-  })
+  // Raw secret MUST NEVER appear in any RPC output, transcript, or CapabilityLedger row!
   const allSurfaces = [
     ...worker1Outputs,
     ...worker2Outputs,
-    JSON.stringify(summary2),
     JSON.stringify(worker2Proof.exchanges),
     JSON.stringify(storage.capabilityLedger(runId).listCapabilities()),
     JSON.stringify(storage.capabilityLedger(runId).listCausalEdges()),

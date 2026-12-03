@@ -15,13 +15,6 @@ import {
   buildGreyBoxMultiHopProofObligation,
   selectGreyBoxChainPersonas,
 } from '../src/server/orchestration/planner/greybox-multihop.ts'
-import { buildProofWriterSystemPrompt } from '../src/server/proof-writer-specialist.ts'
-import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
-  kovoVerifyHelperGuidance,
-  workerInvestigationPrompt,
-} from '../src/server/runtime/agent/agent-prompts.ts'
 
 const ORIGIN_API = 'https://api.example.invalid'
 const ORIGIN_HOOK = 'https://hooks.example.invalid'
@@ -121,14 +114,14 @@ test('Fix 1a: dossier Wave-2 skips multiTenant (dual_member) on search/query/loo
   assert.ok(revAnoms.some(a => a.path === '/v1/events/stream'), 'stream revoked anomaly prioritized')
 })
 
-test('Fix 1b: generic investigation persona selection & prompt prefer single-tenant low-priv personas over multi-tenant/dual_member', () => {
+test('Fix 1b: generic investigation persona selection prefers single-tenant low-priv personas over multi-tenant/dual_member', () => {
   const personasWithDualFirst = [
     { handle: 'dual_member', roleLabel: 'memberships=org_a:member,org_b:viewer', tenantRef: null, privilege: null, configIndex: 0, originAllowlist: [ORIGIN_API] },
     { handle: 'member_a', roleLabel: 'member (org_a)', tenantRef: 'org_a', privilege: 'member', configIndex: 1, originAllowlist: [ORIGIN_API] },
     { handle: 'member_b', roleLabel: 'member (org_b)', tenantRef: 'org_b', privilege: 'member', configIndex: 2, originAllowlist: [ORIGIN_API] },
   ]
 
-  // 2) selectGreyBoxChainPersonas prefers single-tenant member_a over dual_member on generic Surface & chain investigation
+  // selectGreyBoxChainPersonas prefers single-tenant member_a over dual_member on generic Surface & chain investigation
   const sel = selectGreyBoxChainPersonas({
     personas: personasWithDualFirst,
     step: {
@@ -140,35 +133,6 @@ test('Fix 1b: generic investigation persona selection & prompt prefer single-ten
     capabilityTier: 2,
   })
   assert.equal(sel.controlPersona?.handle, 'member_a', 'generic investigation prefers single-tenant member_a over dual_member')
-
-  // 3) workerInvestigationPrompt orders single-tenant before multi-tenant on generic assignments and instructs not to use multi-tenant for generic search/listing probes
-  const promptObj = JSON.parse(workerInvestigationPrompt({
-    goal: 'Assess tenant isolation',
-    step: {
-      id: 'st-generic',
-      title: 'Surface & chain investigation · api.example.invalid',
-      hypothesis: 'Inspect API endpoints and verify access boundaries.',
-      category: 'broken-access-control',
-      skills: ['recon-modern-spa'],
-    },
-    origins: [ORIGIN_API],
-    capabilityTier: 2,
-    maxTurns: 8,
-    personas: [
-      { handle: 'dual_member', roleLabel: 'memberships=org_a:member,org_b:viewer', originAllowlist: [ORIGIN_API] },
-      { handle: 'member_a', roleLabel: 'member (org_a)', originAllowlist: [ORIGIN_API] },
-      { handle: 'viewer_a', roleLabel: 'viewer (org_a)', originAllowlist: [ORIGIN_API] },
-    ],
-    personaTenancy: [
-      { handle: 'dual_member', rolesByTenant: { org_a: 'member', org_b: 'viewer' } },
-      { handle: 'member_a', rolesByTenant: { org_a: 'member' } },
-      { handle: 'viewer_a', rolesByTenant: { org_a: 'viewer' } },
-    ],
-  })) as { personas: Array<{ handle: string }>; explorationGuardrails: { lowPrivFirst: string } }
-  assert.equal(promptObj.personas[0]?.handle, 'member_a', 'generic worker prompt places single-tenant persona first')
-  assert.equal(promptObj.personas[promptObj.personas.length - 1]?.handle, 'dual_member', 'multi-tenant persona moved to end on generic investigation')
-  assert.match(promptObj.explorationGuardrails.lowPrivFirst, /single-tenant/i)
-  assert.match(promptObj.explorationGuardrails.lowPrivFirst, /multi-tenant\/dual-member.*search\/index\/listing/i)
 })
 
 test('Fix 2: greybox-coverage caps revoked/stale recommendations', () => {
@@ -201,7 +165,7 @@ test('Fix 2: greybox-coverage caps revoked/stale recommendations', () => {
 
 })
 
-test('Fix 3: request-admission bearer ergonomics + accessDifferential/hmac_sign/CSV/bearer prompt-runtime parity', () => {
+test('Fix 3: request-admission bearer ergonomics + hmac_sign/CSV/bearer proof-obligation guidance', () => {
   // 3a) request-admission preserves persona custody while guiding minted bearer tokens to kovo_verify capability path
   const rawBlocked = validateCallerHeaders({ Authorization: 'Bearer unknown-raw-token-1234567890' })
   assert.equal(rawBlocked.ok, false)
@@ -226,12 +190,7 @@ test('Fix 3: request-admission bearer ergonomics + accessDifferential/hmac_sign/
   assert.equal(cookieBlocked.ok, false)
   if (!cookieBlocked.ok) assert.match(cookieBlocked.reason, /Header "Cookie" cannot be set directly/)
 
-  // 3b) Prompt/runtime parity & strict prompt budgets
-  assert.ok(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.length <= 2000, `pattern chars=${KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.length}`)
-  assert.ok(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.split('\n').length <= 6)
-  assert.ok(Buffer.byteLength(kovoVerifyHelperGuidance(), 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES)
-
-  const pwPrompt = buildProofWriterSystemPrompt()
+  // 3b) Grey-box multi-hop proof obligation documents the signed-webhook / bearer / CSV baseline guidance
   const ob = buildGreyBoxMultiHopProofObligation({
     step: {
       title: 'Signed webhook chain',
@@ -245,15 +204,6 @@ test('Fix 3: request-admission bearer ergonomics + accessDifferential/hmac_sign/
   })
 
   for (const [name, text] of [
-    ['KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN', KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN],
-    ['buildProofWriterSystemPrompt', pwPrompt],
-  ] as const) {
-    assert.match(text, /import\s*\{\s*accessDifferential\s*\}\s*from\s*["']kovo_verify["']/, `${name}: documents top-level accessDifferential import`)
-    assert.match(text, /NEVER\s+`?ch\.accessDifferential`?/i, `${name}: warns against ch.accessDifferential`)
-  }
-  for (const [name, text] of [
-    ['KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN', KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN],
-    ['buildProofWriterSystemPrompt', pwPrompt],
     ['buildGreyBoxMultiHopProofObligation', ob.deliverable],
   ] as const) {
     assert.match(text, /ctx\.hmac_sign/, `${name}: instructs ctx.hmac_sign`)

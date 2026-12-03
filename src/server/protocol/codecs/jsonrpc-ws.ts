@@ -1,7 +1,7 @@
 /**
  * V10-P1 JSON-RPC 2.0 + WebSocket JSON-frame codec — gives Python / Go / Rust / Ruby JSON-RPC and WS
  * backends first-class operation keys: `POST /rpc#jsonrpc:<method>` (batches as
- * `jsonrpc:batch:<sorted methods>`) and `WS /ws#msg:<type|event|action|op>`.
+ * `jsonrpc:batch:<ordered methods>`) and `WS /ws#msg:<type|event|action|op>`.
  *
  * Response classification: JSON-RPC `error` objects map by structured code / message (`-32600`,
  * `-32602`, `-32700`, `-32601` -> `invalid`, server-defined auth codes -> `denied`); WS error frames
@@ -14,6 +14,7 @@ import { classifyErrorObject, classifyErrorText, headerCI, isRecord, isSubstanti
 const MAX_BATCH = 32
 const METHOD_RE = /^[A-Za-z_][\w.:/-]{0,127}$/
 const READ_VERB_RE = /^(?:get|list|read|fetch|find|search|query|describe|count|lookup|show|view)(?:[A-Z_.]|$)/
+const COMPOUND_MUTATING_RE = /(?:(?:And|Or)[A-Z]|(?:_and_|_or_)|(?:Create|Update|Delete|Remove|Modify|Lock|Purge|Set|Write|Grant|Revoke|Transfer|Approve|Execute|Upsert|Insert|Drop|Clear|Reset|Mutate|Patch|Put|Post|Save|Publish|Share|Cancel|Close|Disable|Enable|Ban|Mint|Sign|Pay|Charge|Refund|Withdraw|Deposit)(?:[A-Z_]|$)|_(?:create|update|delete|remove|modify|lock|purge|set|write|grant|revoke|transfer|approve|execute|upsert|insert|drop|clear|reset|mutate|patch|put|post|save|publish|share|cancel|close|disable|enable|ban|mint|sign|pay|charge|refund|withdraw|deposit)(?:_|$))/
 const INVALID_RPC_CODES: ReadonlySet<number> = new Set([-32600, -32601, -32602, -32700])
 const WS_TYPE_KEYS = ['type', 'event', 'action', 'op'] as const
 const WS_ERROR_TYPE_RE = /(?:^|[._:-])(?:error|err|fail(?:ed|ure)?|denied|unauthori[sz]ed|forbidden|reject(?:ed)?)$/i
@@ -26,9 +27,10 @@ function asRpcCall(v: unknown): RpcCall | null {
   return { method: v.method, params: v.params }
 }
 
-/** True when a JSON-RPC method name reads like a side-effect-free accessor (`getUser`, `users.list`, `eth_getBalance`). */
+/** True when a JSON-RPC method name reads like a side-effect-free accessor (`getUser`, `users.list`, `eth_getBalance`), excluding compound/mutating verbs (`getOrCreate*`, `findAndModify`, `fetchAndLock`, `list_and_purge`). */
 function isReadMethod(method: string): boolean {
   const last = method.split(/[./:]/).pop() ?? method
+  if (COMPOUND_MUTATING_RE.test(last)) return false
   const tail = last.includes('_') ? last.slice(last.indexOf('_') + 1) : last
   return READ_VERB_RE.test(last) || READ_VERB_RE.test(tail)
 }
@@ -53,7 +55,8 @@ export function decodeJsonRpcRequest(req: ProtocolRequestView): CodecRequestMatc
   const methods = (calls as RpcCall[]).map(c => c.method)
   const subOperations = methods.map(m => `jsonrpc:${m}`)
   return {
-    opId: isBatch ? `jsonrpc:batch:${[...new Set(methods)].sort().join(',')}` : subOperations[0]!, isReadOperation: methods.every(isReadMethod),
+    // Position-preserving batch opId so slot swaps never collide on operationKey.
+    opId: isBatch ? `jsonrpc:batch:${methods.join(',')}` : subOperations[0]!, isReadOperation: methods.every(isReadMethod),
     ...(isBatch ? { isBatch: true, subOperations } : {}), args, argSlots,
   }
 }

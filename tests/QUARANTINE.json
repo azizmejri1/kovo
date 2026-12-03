@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "maxQuarantinedCases": 118,
+  "maxQuarantinedCases": 109,
   "maxKernelVerdictQuarantinedCases": 8,
   "entries": [
     {
@@ -134,7 +134,7 @@
     {
       "file": "tests/v4-m2-broker-browser-probes.test.ts",
       "testName": "M2.1 session jar isolation: regex BVA, LRU caps, origin/path/secure scoping, setup->probe vs control isolation, vault precedence, and scope purge",
-      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:216:1",
+      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:215:1",
       "ownerStream": "v4-v5-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -142,32 +142,8 @@
     {
       "file": "tests/v4-m2-broker-browser-probes.test.ts",
       "testName": "M2.7 & M2.8 universal encodings + expanded sqli_boolean + sql_time_diff (#14) non-overlap and public gate",
-      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:763:1",
+      "assertionLocation": "tests/v4-m2-broker-browser-probes.test.ts:762:1",
       "ownerStream": "v4-v5-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-agentic-tools.test.ts",
-      "testName": "the N-2 nudge is injected on turn N-2 and the 85% banner follows",
-      "assertionLocation": "tests/v5-agentic-tools.test.ts:375:1",
-      "ownerStream": "cq-6-agent-contract",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-agentic-tools.test.ts",
-      "testName": "trace is off by default and a throwing trace never breaks the run",
-      "assertionLocation": "tests/v5-agentic-tools.test.ts:241:1",
-      "ownerStream": "cq-6-agent-contract",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v5-agentic-tools.test.ts",
-      "testName": "trace records a turn and a redacted tool_result with verifier feedback and ids",
-      "assertionLocation": "tests/v5-agentic-tools.test.ts:287:1",
-      "ownerStream": "cq-6-agent-contract",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
     },
@@ -220,25 +196,9 @@
       "expires": "2026-12-26"
     },
     {
-      "file": "tests/v6-fluid.test.ts",
-      "testName": "network calls stay sequential within one round",
-      "assertionLocation": "tests/v6-fluid.test.ts:255:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v6-fluid.test.ts",
-      "testName": "read-only calls in one round run concurrently",
-      "assertionLocation": "tests/v6-fluid.test.ts:213:1",
-      "ownerStream": "v6-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
       "file": "tests/v6-graph.test.ts",
       "testName": "github connector: preserved history and diff mining > clones with bounded depth, keeps sanitized .git, and mines security-relevant commits",
-      "assertionLocation": "tests/v6-graph.test.ts:432:3",
+      "assertionLocation": "tests/v6-graph.test.ts:429:3",
       "ownerStream": "v6-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -568,25 +528,9 @@
     },
     {
       "file": "tests/v7-tier1-throughput.test.ts",
-      "testName": "all 7 specialist focusPrompts steer to kovo_verify and avoid retired legacy VM kinds",
-      "assertionLocation": "tests/v7-tier1-throughput.test.ts:112:1",
-      "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v7-tier1-throughput.test.ts",
       "testName": "resumed --resume-snapshot conversion counts preserved floor findings from snapshot DB without weakening drop gate",
-      "assertionLocation": "tests/v7-tier1-throughput.test.ts:200:1",
+      "assertionLocation": "tests/v7-tier1-throughput.test.ts:101:1",
       "ownerStream": "v7-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-codeaudit-settle.test.ts",
-      "testName": "codeAuditPrompt and code-auditor instructions require incremental record_fact",
-      "assertionLocation": "tests/v8-codeaudit-settle.test.ts:77:1",
-      "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
     },
@@ -665,7 +609,7 @@
     {
       "file": "tests/v8-q25-oracle-soundness.test.ts",
       "testName": "cryptographic_scope_replay rejects missing denied control, missing endpoint, wrong-route control, stub, and own-tenant-only even with derived_crypto_binding",
-      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:304:1",
+      "assertionLocation": "tests/v8-q25-oracle-soundness.test.ts:288:1",
       "ownerStream": "triage-kernel-v8-q25-oracle-soundness",
       "reason": "src gap (t2-p1 triage): hydrateCryptoScope (src/server/v8-oracle-hydrate.ts) never derives persistedImpact from signed postChainReadbackExchangeIds, so the persisted-mutation TP (i) cannot confirm; all other invariants run un-quarantined under a separate test name",
       "expires": "2026-12-09",
@@ -706,7 +650,7 @@
     {
       "file": "tests/v8-q27-fix-sdk-ergo.test.ts",
       "testName": "TS SDK hmac_sign, jwt_sign, and await_async support options objects, positional args, flat calls, and result aliases",
-      "assertionLocation": "tests/v8-q27-fix-sdk-ergo.test.ts:147:1",
+      "assertionLocation": "tests/v8-q27-fix-sdk-ergo.test.ts:141:1",
       "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -747,14 +691,6 @@
       "file": "tests/v8-q30-workflow-push.test.ts",
       "testName": "Q30.1: prompts, tool guidance, and multihop-chains.md enforce single-script 3-5 stage workflows and clean-control ordering within strict budgets",
       "assertionLocation": "tests/v8-q30-workflow-push.test.ts:53:1",
-      "ownerStream": "cq-6-agent-contract",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-q31-multihop-detect.test.ts",
-      "testName": "Q31.4: multiHopDirectives unmistakably mandates ctx.seal_capability + ctx.prove_composite and includes compact signature reminder",
-      "assertionLocation": "tests/v8-q31-multihop-detect.test.ts:301:1",
       "ownerStream": "cq-6-agent-contract",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -890,7 +826,7 @@
     {
       "file": "tests/v8-sdk-strict-camel.test.ts",
       "testName": "canonical strict camelCase options work end-to-end and legacy snake_case options fail closed",
-      "assertionLocation": "tests/v8-sdk-strict-camel.test.ts:118:1",
+      "assertionLocation": "tests/v8-sdk-strict-camel.test.ts:113:1",
       "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"
@@ -898,15 +834,7 @@
     {
       "file": "tests/v8-sdk-strict-camel.test.ts",
       "testName": "kovo_verify.ts drops dead v6/v7 shims and all redundant snake_case option aliases",
-      "assertionLocation": "tests/v8-sdk-strict-camel.test.ts:70:1",
-      "ownerStream": "v8-triage",
-      "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
-      "expires": "2026-12-26"
-    },
-    {
-      "file": "tests/v8-sdk-strict-camel.test.ts",
-      "testName": "multihop-chains.md and agent-prompts.ts align with canonical surface, budgets, and zero contamination",
-      "assertionLocation": "tests/v8-sdk-strict-camel.test.ts:240:1",
+      "assertionLocation": "tests/v8-sdk-strict-camel.test.ts:65:1",
       "ownerStream": "v8-triage",
       "reason": "Pre-existing failure on main (testCodeFailure) — converted from v1 whole-file quarantine",
       "expires": "2026-12-26"

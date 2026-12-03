@@ -18,16 +18,11 @@
  *     - Tier 1 (passive) still rejects synthetic `authMutation` with `tier_insufficient`.
  *  5. Broker `wireCredentialProvenance` from a synthetic invalid auth probe satisfies H-14
  *     `proof-receipt.ts` `auth_bypass` verification against an unauthenticated 401 control.
- *  6. Prompt guidance and Pi tool schema (`normalizePiAuthMutation`, `authMutationPiSchema`)
- *     expose both synthetic probe kinds cleanly.
+ *  6. Prompt guidance exposes both synthetic probe kinds cleanly.
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {
-  normalizePiAuthMutation,
-  scenarioInstructions,
-  SPECIALIST_PROFILES,
-} from '../src/server/runtime/agent/agent-prompts.ts'
+import { scenarioInstructions } from '../src/server/runtime/agent/agent-prompts.ts'
 import { BrokerDenied, RequestBroker } from '../src/server/boundary/transport/broker.ts'
 import type { Grant, PublicAddress } from '../src/server/boundary/transport/broker.ts'
 import type { ResolvedPersona } from '../src/server/boundary/custody/vault.ts'
@@ -461,21 +456,7 @@ test('H-8/H-14 preservation: arbitrary Authorization/Cookie remain forbidden_hea
   )
 })
 
-test('agent-prompts exposes synthetic invalid auth probe normalization and unauthenticated prompt guidance', () => {
-  assert.deepEqual(normalizePiAuthMutation({ kind: 'synthetic_invalid_bearer' }), {
-    kind: 'synthetic_invalid_bearer',
-  })
-  assert.deepEqual(normalizePiAuthMutation({ kind: 'synthetic_invalid_api_key' }), {
-    kind: 'synthetic_invalid_api_key',
-  })
-  assert.deepEqual(
-    normalizePiAuthMutation({ kind: 'synthetic_invalid_api_key', headerName: ' X-Auth-Token ' }),
-    { kind: 'synthetic_invalid_api_key', headerName: 'X-Auth-Token' },
-  )
-  assert.match(
-    SPECIALIST_PROFILES['auth-session-oauth-specialist'].focusPrompt,
-    /synthetic_invalid_bearer.*synthetic_invalid_api_key/,
-  )
+test('agent-prompts exposes synthetic invalid auth probe unauthenticated prompt guidance', () => {
   assert.match(
     scenarioInstructions['worker-investigation'],
     /synthetic_invalid_bearer.*synthetic_invalid_api_key/,

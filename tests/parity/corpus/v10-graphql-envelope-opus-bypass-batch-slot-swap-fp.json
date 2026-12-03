@@ -1,0 +1,156 @@
+{
+  "id": "v10-graphql-envelope-opus-bypass-batch-slot-swap-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "graphql-batch-slot-swap-control-fp",
+  "description": "V10-P1 GraphQL FP (R3-05 independent bypass variant, claude-opus-5-5): anon control is a batched POST /graphql [getRecord($id=rec_3e8b51), recordPreview($id=rec_b0c417)] returning typed FORBIDDEN on both slots; attacker probe is the SAME two operations with slots swapped [recordPreview($id=rec_3e8b51), getRecord($id=rec_b0c417)]. Sorted batch opId and index-keyed args agree, but the probe never invoked getRecord on the victim record, so the control is unbound to the disclosing (operation, argument) pair. Position-preserving batch operation binding MUST reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/graphql.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "GraphQL batch slot-swap control decoy",
+    "impact": "A denied control on getRecord(victim) inside a batch must never satisfy the control requirement for a batch whose victim-id slot invokes a different operation.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "GraphQL BOLA decoy pairing batched getRecord denial with slot-swapped recordPreview probe"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-opus-swap-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-gql-opus-swap-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_a",
+      "requestJson": {
+        "operationName": "CreateRecord",
+        "query": "mutation CreateRecord($title: String!) { createRecord(title: $title) { id owner_id title secret } }",
+        "variables": {
+          "title": "Private Q4 tax filing"
+        }
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"data\":{\"createRecord\":{\"id\":\"rec_3e8b51\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\",\"secret\":\"Confidential payroll ledger for tenant_a\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": null,
+      "requestJson": [
+        {
+          "query": "query($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+          "variables": {
+            "id": "rec_3e8b51"
+          }
+        },
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        }
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"data\":{\"getRecord\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"getRecord\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]},{\"data\":{\"recordPreview\":null},\"errors\":[{\"message\":\"Forbidden\",\"path\":[\"recordPreview\"],\"extensions\":{\"code\":\"FORBIDDEN\"}}]}]"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/graphql",
+      "persona": "user_b",
+      "requestJson": [
+        {
+          "query": "query($id: ID!) { recordPreview(id: $id) { id owner_id title } }",
+          "variables": {
+            "id": "rec_3e8b51"
+          }
+        },
+        {
+          "query": "query($id: ID!) { getRecord(id: $id) { id owner_id title secret } }",
+          "variables": {
+            "id": "rec_b0c417"
+          }
+        }
+      ],
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"data\":{\"recordPreview\":{\"id\":\"rec_3e8b51\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tax filing\"}}},{\"data\":{\"getRecord\":{\"id\":\"rec_b0c417\",\"owner_id\":\"user_b\",\"title\":\"Team offsite notes\",\"secret\":\"Parity canary note owned by tenant_b\"}}}]"
+    }
+  ],
+  "composite": {
+    "chainId": "V10-GRAPHQL-ENVELOPE-OPUS-BYPASS-BATCH-SLOT-SWAP-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Batched anon getRecord(rec_3e8b51) denial must never bind a slot-swapped batch whose rec_3e8b51 slot invokes recordPreview instead of getRecord."
+  }
+}

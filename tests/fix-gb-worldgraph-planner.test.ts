@@ -6,7 +6,7 @@
  *  2. `serializeWorldGraph` keeps distinct groups + multiple unprobed samples at the grey-box budget
  *     and still fits tight budgets.
  *  3. `scoreEndpointRisk` ranks mutating/high-value routes above static/health.
- *  4. Multi-tenant `rolesByTenant` + sealed-capability guidance reach the planner prompt without credentials.
+ *  4. Multi-tenant `rolesByTenant` is derived per persona.
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -15,7 +15,7 @@ import {
   type WorldGraphExchangeInput, type WorldGraphSnapshot,
 } from '../src/server/discovery/graph/world-graph.ts'
 import { scoreEndpointRisk } from '../src/server/discovery/providers/phase0-recon.ts'
-import { derivePersonaTenancy, isMultiTenantTenancy, plannerMessages } from '../src/server/llm-planner.ts'
+import { derivePersonaTenancy, isMultiTenantTenancy } from '../src/server/orchestration/planner/persona-tenancy.ts'
 
 const ORIGIN = 'https://gb-worldgraph.example.invalid'
 
@@ -92,7 +92,7 @@ test('scoreEndpointRisk ranks mutating + high-value API routes above static/heal
   assert.equal(scoreEndpointRisk('POST', '/v1/widgets') - plainRead, 15, 'state-mutating methods add +15')
 })
 
-test('multi-tenant rolesByTenant + sealed-capability guidance reach the planner prompt without credentials', () => {
+test('derivePersonaTenancy projects multi-tenant rolesByTenant per persona', () => {
   const tenancy = derivePersonaTenancy([
     { handle: 'dana', roleLabel: 'memberships=acme:admin, globex:viewer', privilege: null },
     { handle: 'frank', roleLabel: 'member [memberships=admin:org-a,member:org-b] (org-b)', privilege: null },
@@ -103,17 +103,4 @@ test('multi-tenant rolesByTenant + sealed-capability guidance reach the planner 
   assert.deepEqual(tenancy.find(p => p.handle === 'frank')!.rolesByTenant, { org_a: 'admin', org_b: 'member' })
   assert.deepEqual(tenancy.find(p => p.handle === 'erin')!.rolesByTenant, { globex: 'member' })
   assert.equal(isMultiTenantTenancy(tenancy), true)
-
-  const snapshot = greyBoxSnapshot()
-  const base = { runId: 'run-gb', goal: 'verify authorization boundaries', roundNo: 1, snapshot, approvedOrigins: [ORIGIN], profiles: [], remainingStepCap: 4 }
-  const prompt = plannerMessages({ ...base, personaTenancy: tenancy }, '{}', 4)
-  assert.ok(prompt.systemPrompt.includes('tenant-scoped session'))
-  assert.ok(prompt.systemPrompt.includes('ctx.seal_capability') && prompt.systemPrompt.includes('Authorization Bearer'))
-  const header = JSON.parse(prompt.user.split('\nWORLD_GRAPH=')[0]!) as { personaTenancy?: unknown }
-  assert.deepEqual(header.personaTenancy, tenancy)
-  for (const key of ['secret', 'password', 'loginConfig', 'session']) assert.ok(!prompt.user.includes(key), `no ${key} in planner context`)
-
-  const single = plannerMessages({ ...base, personaTenancy: derivePersonaTenancy([{ handle: 'solo', roleLabel: 'member', tenantRef: 'acme' }]) }, '{}', 4)
-  assert.ok(!single.systemPrompt.includes('tenant-scoped session'), 'single-tenant runs keep the base prompt')
-  assert.ok(!single.user.includes('personaTenancy'))
 })

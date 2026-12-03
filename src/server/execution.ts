@@ -3,7 +3,6 @@ import { resolve } from 'node:path'
 import { and, eq } from 'drizzle-orm'
 import { getAppRuntime, type AppRuntime, type KillSwitchState } from './app-runtime.ts'
 import {
-  assetOriginForEnvironment,
   defaultWorkerConcurrency,
   maxInlineVerifyRetries,
   maxWorkerConcurrency,
@@ -15,9 +14,7 @@ import {
   isLocalLabAutoApprovalOrigin,
   StateChangeApprovalLedger,
 } from './boundary/transport/approval-judge.ts'
-import {
-  WarmSpecialistController,
-} from './runtime/agent/agent-session.ts'
+import { WarmSpecialistController } from './board-tools.ts'
 import { getRunTokenTelemetrySummary, hasRunTokenTelemetry, type RunTokenTelemetrySummary } from './runtime/llm/token-telemetry.ts'
 import { RunSupervisorRegistry } from './orchestration/index.ts'
 import {
@@ -545,12 +542,7 @@ export class Execution {
       resetBoardHops: run => this.board.resetBoardHops(run),
       spawnRunTask: (runId, label, fn, opts) => this.spawnRunTask(runId, label, fn, opts),
     })
-    this.workerRunner = new ExecWorkerRunner({
-      ...core, reconPlanner: this.reconPlanner, workerSessionClones: this.workerSessionClones, approvedOriginsSet,
-      check: job => this.check(job),
-      parseOriginForRun: (run, raw) => this.parseOriginForRun(run, raw),
-      safeEvent: (runId, kind, msg, detail) => this.safeEvent(runId, kind, msg, detail),
-    })
+    this.workerRunner = new ExecWorkerRunner({ ...core, workerSessionClones: this.workerSessionClones })
     this.tier3Approvals = new RunTier3ApprovalCoordinator({
       storage: this.storage,
       broker: this.broker,
@@ -596,12 +588,6 @@ export class Execution {
 
   private safeEvent(runId: string, kind: string, message: string, detail?: Record<string, unknown>): void {
     try { this.storage.event(runId, kind, message, detail) } catch { /* telemetry is best-effort */ }
-  }
-
-
-  private parseOriginForRun(run: Run, raw: string): string {
-    const project = this.storage.project(run.projectId)
-    return assetOriginForEnvironment(project.environment).parse(raw)
   }
 
   /** Return the active `RunActor` for `runId`, if initialized. */

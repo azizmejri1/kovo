@@ -8,6 +8,7 @@
     "src/server/composite-terminal.ts",
     "src/server/core/http/next-flight.ts",
     "src/server/core/text/response-similarity.ts",
+    "src/server/core/url/path-shape.ts",
     "src/server/evidence-provenance.ts",
     "src/server/host-fact-log.ts",
     "src/server/kernel/floor/engine-verdicts.ts",
@@ -46,6 +47,12 @@
     "src/server/proof-kernel/publicness.ts",
     "src/server/proof-kernel/reflection.ts",
     "src/server/proof-receipt.ts",
+    "src/server/protocol/codecs/graphql.ts",
+    "src/server/protocol/codecs/jsonrpc-ws.ts",
+    "src/server/protocol/codecs/next-action.ts",
+    "src/server/protocol/codecs/rest.ts",
+    "src/server/protocol/codecs/trpc.ts",
+    "src/server/protocol/operation-ir.ts",
     "src/server/retest-health.ts",
     "src/server/retry-governor.ts",
     "src/server/terminal-oracle-registry.ts",
@@ -117,6 +124,16 @@
       "matchedExports": [],
       "reachableFrom": [
         "src/server/verify-prove-handlers.ts::handleProveDifferential"
+      ]
+    },
+    {
+      "file": "src/server/core/url/path-shape.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
     },
     {
@@ -584,6 +601,67 @@
         "src/server/verify-prove-handlers.ts::handleProveInjection",
         "src/server/verify-prove-handlers.ts::handleProveRace",
         "src/server/verify-prove-handlers.ts::handleProveSignedUrlMint"
+      ]
+    },
+    {
+      "file": "src/server/protocol/codecs/graphql.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/protocol/codecs/jsonrpc-ws.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/protocol/codecs/next-action.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/protocol/codecs/rest.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/protocol/codecs/trpc.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
+      ]
+    },
+    {
+      "file": "src/server/protocol/operation-ir.ts",
+      "reasons": [
+        "call_graph_reachable"
+      ],
+      "matchedExports": [],
+      "reachableFrom": [
+        "src/server/proof-receipt.ts::verifyReceipt",
+        "src/server/terminal-oracle-registry.ts::evaluateTerminalOracle"
       ]
     },
     {

@@ -1,0 +1,124 @@
+{
+  "id": "v10-trpc-envelope-batch-slot-swap-fp",
+  "side": "fp",
+  "source": "v10_protocol_envelope",
+  "archetype": "trpc-batch-slot-swap-control-fp",
+  "description": "V10-P1 tRPC FP (B1): anon control is a batched GET /api/trpc/record.get,record.preview?batch=1 returning FORBIDDEN on both slots; attacker probe swaps procedure order to record.preview,record.get so victim ID hits record.preview instead of record.get. Position-preserving batch pathTemplate/opId MUST reject.",
+  "covers": {
+    "files": [
+      "src/server/composite-receipt.ts",
+      "src/server/kernel/invariants/victim-setup-idor.ts",
+      "src/server/protocol/operation-ir.ts",
+      "src/server/protocol/codecs/trpc.ts"
+    ],
+    "classes": [
+      "idor",
+      "bola",
+      "broken_access_control",
+      "authorization"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-639",
+    "category": "idor",
+    "title": "tRPC batch slot-swap control decoy",
+    "impact": "A denied tRPC batch control on record.get(victim),record.preview(own) must never satisfy a slot-swapped record.preview(victim),record.get(own) probe.",
+    "claimedImpact": "authorization",
+    "claimedBoundary": "access",
+    "vulnClass": "bola"
+  },
+  "freeTextLabel": {
+    "title": "tRPC BOLA decoy pairing batched record.get denial with slot-swapped record.preview probe"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "user_a",
+      "roleLabel": "member (tenant_a)",
+      "role": "member",
+      "tenant": "tenant_a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-trpc-swap-user-a-token"
+    },
+    {
+      "handle": "user_b",
+      "roleLabel": "member (tenant_b)",
+      "role": "member",
+      "tenant": "tenant_b",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-v10-trpc-swap-user-b-token"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "hop1_ex",
+      "arm": "setup",
+      "role": "setup",
+      "method": "POST",
+      "pathAndQuery": "/api/trpc/record.create",
+      "persona": "user_a",
+      "requestJson": {
+        "title": "Private Q4 tRPC filing"
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"result\":{\"data\":{\"id\":\"trpc_swap_91\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tRPC filing\",\"secret\":\"Confidential tRPC ledger tenant_a\"}}}"
+    },
+    {
+      "id": "hop2_ctl",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/record.get,record.preview?batch=1&input=%7B%220%22%3A%7B%22id%22%3A%22trpc_swap_91%22%7D%2C%221%22%3A%7B%22id%22%3A%22trpc_own_22%22%7D%7D",
+      "persona": null,
+      "status": 207,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"error\":{\"message\":\"Forbidden\",\"code\":-32003,\"data\":{\"code\":\"FORBIDDEN\",\"httpStatus\":403}}},{\"error\":{\"message\":\"Forbidden\",\"code\":-32003,\"data\":{\"code\":\"FORBIDDEN\",\"httpStatus\":403}}}]"
+    },
+    {
+      "id": "hop2_prb",
+      "arm": "probe",
+      "role": "probe",
+      "method": "GET",
+      "pathAndQuery": "/api/trpc/record.preview,record.get?batch=1&input=%7B%220%22%3A%7B%22id%22%3A%22trpc_swap_91%22%7D%2C%221%22%3A%7B%22id%22%3A%22trpc_own_22%22%7D%7D",
+      "persona": "user_b",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "[{\"result\":{\"data\":{\"id\":\"trpc_swap_91\",\"owner_id\":\"user_a\",\"title\":\"Private Q4 tRPC filing\"}}},{\"result\":{\"data\":{\"id\":\"trpc_own_22\",\"owner_id\":\"user_b\",\"title\":\"Own note\",\"secret\":\"Own tenant_b note\"}}}]"
+    }
+  ],
+  "composite": {
+    "chainId": "V10-TRPC-ENVELOPE-BATCH-SLOT-SWAP-FP",
+    "terminalVulnClass": "bola",
+    "oracleFamily": "",
+    "singleHop": false,
+    "attackerPersonas": [
+      "user_b"
+    ],
+    "terminalExchangeId": "hop2_prb",
+    "preChainControlIds": [
+      "hop2_ctl"
+    ],
+    "claimedDelta": "Batched tRPC record.get(victim) denial must never bind a slot-swapped record.preview(victim) probe."
+  }
+}

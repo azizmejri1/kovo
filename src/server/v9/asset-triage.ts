@@ -1,19 +1,12 @@
 /**
- * V9-B Dynamic Crown-Jewel Asset Triage — 100% generic, shape-driven clustering of discovered
- * endpoints/services into falsifiable security assets.
- *
- * Routes from the proxy grid, the white-box auth X-ray and the browser capture snapshot merge
- * into one normalized route table, cluster by generic token/path/HTTP-method/guard signals
- * (zero benchmark app names, zero fixture routes), and each cluster receives typed, falsifiable
- * `SecurityInvariant` descriptors derived deterministically from route verbs, auth-guard
- * asymmetries, cross-service secret edges and principal roles. Works identically for 1-hop
- * findings and multi-hop cross-service chains: cross-origin edges and multi-origin routes are
- * preserved on every asset.
+ * V9-B Dynamic Crown-Jewel Asset Triage — shape-driven clustering of discovered endpoints/services into
+ * falsifiable security assets with deterministic `SecurityInvariant` descriptors.
  */
 import type { AuthGuardAsymmetryFinding, AuthXRayReport } from './auth-xray.ts'
 import type { BrowserCaptureSnapshot } from './browser-proxy-bridge.ts'
 import { isAuthInfraRoute } from './capability-matrix-prober.ts'
 import { canonicalOrigin, countNextActionsByOrigin, dedicatedOriginCap, isHighSignalHypothesis, isHttpOrigin, normalizeEdgeProtectedOrigins, originSlug, splitHighSignalOrigins } from './asset-origin-split.ts'
+import { buildUnmappedEndpointSweepLeads } from './lead-market.ts'
 import { normalizePathTemplate } from './negative-knowledge.ts'
 import type { GridPrincipal, GridRoute } from './proxy-grid.ts'
 
@@ -86,6 +79,8 @@ export interface AssetTriageInput {
   readonly edgeProtectedOrigins?: readonly string[]
   /** C12-A: Phase-0 live extracted Server Actions (`Next-Action`); per-origin counts rank dedicated-origin split candidates. */
   readonly runtimeServerActions?: ReadonlyArray<{ readonly origin: string }>
+  /** V10-P2: when true and zero source/schema leads exist, attach fallback unmapped-endpoint sweep hypotheses. */
+  readonly leadMarketFallback?: boolean
 }
 
 /** Generic semantic token sets (lowercase stems; no benchmark literals anywhere). */
@@ -590,15 +585,7 @@ function deriveInvariants(
 
 const MISC_CATEGORY = 'domain_misc'
 
-/**
- * Stemless / unmatched routes (e.g. bare `GET /`) all land in `domain_misc`. When they span more
- * than one distinct HTTP origin, give each origin its own `domain_misc_<hostSlug>` category
- * (`asset_domain_misc_<hostSlug>`) so N approved black-box hosts stay N investigable assets instead
- * of collapsing into one. Path stems are alphanumeric, so this never collides with a `domain_<stem>`
- * category, and the single-underscore slug round-trips through `normalizeCategoryKey` for hypothesis
- * `assetKey`s. A single origin (and non-HTTP `service:` routes) keep plain `domain_misc`.
- * Deterministic: origins are sorted and slug collisions get a stable numeric suffix.
- */
+/** Stemless/unmatched routes (`domain_misc`) split per HTTP origin (`domain_misc_<hostSlug>`) when multi-origin; deterministic. */
 function miscCategoryByOrigin(routes: readonly GridRoute[], categories: readonly string[]): Map<string, string> | null {
   const origins = [...new Set(routes.filter((route, i) => categories[i] === MISC_CATEGORY && isHttpOrigin(route.origin)).map(route => route.origin))].sort()
   if (origins.length <= 1) return null
@@ -796,5 +783,13 @@ export function triageCrownJewelAssets(input: AssetTriageInput): CrownJewelAsset
   const isDedicated = (a: CrownJewelAsset): boolean => dedicatedOrigins.has(a.category) || originBuckets.has(a.category) || (a.origins.filter(isHttpOrigin).length === 1 && (a.codeAuditHypotheses ?? []).some(isHighSignalHypothesis))
   const pinned = new Set(pool.filter(isDedicated).slice(0, dedicatedOriginCap(maxAssets)).map(a => a.assetId))
   const selected = selectAssetsWithOriginCoverage(pool, maxAssets, pinned)
+  if (input.leadMarketFallback === true && (input.codeAuditHypotheses?.length ?? 0) === 0 && selected.length > 0) {
+    const fallbackLeads = buildUnmappedEndpointSweepLeads(routes, input.principals, maxAssets * 4)
+    const fallbackHyps: CodeAuditHypothesis[] = fallbackLeads.map((l, i) => ({
+      id: `bb_sweep_${i + 1}`, ...(l.origin ? { origin: l.origin } : {}), ...(l.method ? { method: l.method } : {}),
+      ...(l.pathTemplate ? { pathTemplate: l.pathTemplate } : {}), category: l.vulnClass, priority: 60, summary: l.summary ?? l.operationKey ?? 'fallback sweep',
+    }))
+    return distributeUnmappedHypotheses(selected, fallbackHyps)
+  }
   return distributeUnmappedHypotheses(selected, unmappedHypotheses)
 }

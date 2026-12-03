@@ -1344,35 +1344,3 @@ export function assertAssignmentBriefSize(text: string, maxBytes = ASSIGNMENT_BR
   }
   return bytes
 }
-
-/**
- * One explicit settlement-phase proof line: the target route+method+param and the smallest valid
- * replay spec that would prove it. Appended to the settlement nudge/banner (never the byte-capped
- * assignment packet) so the reserved wrap-up turn has a concrete, copyable obligation.
- *
- * Pure: parameter names only, no values, no bodies, no secrets.
- */
-export function renderSettlementSpecDirective(
-  target: SettlementSpecTarget | undefined,
-  specShape: string,
-  proofGapCodes: readonly string[],
-  options?: { multiHop?: boolean },
-): string {
-  const method = (target?.method || 'GET').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 10) || 'GET'
-  const path = cleanPath(target?.path ?? '/')
-  const params = [...new Set((target?.params ?? []).map(cleanParamName).filter(Boolean))].slice(0, 4)
-  const paramText = params.length ? ` param=${params.join('|')}` : ''
-  const origin = target?.origin ? cleanText(target.origin.split(/[?#]/, 1)[0], 120) : ''
-  const route = `${method} ${path}${paramText}${origin ? ` on ${origin}` : ''}`
-  const codes = proofGapCodes.map(code => cleanText(code, 40)).filter(Boolean).slice(0, 8).join(', ')
-  const scriptGuidance = options?.multiHop
-    ? 'This wrap-up turn is reserved: submit ONE end-to-end kovo_verify multi-hop script calling ctx.chain(...).prove() or ctx.prove_composite(...) (Mode A fresh_clean_replay with pre-chain { arm: "control" } on the terminal route) before complete_intent.'
-    : 'This wrap-up turn is reserved: submit ONE kovo_verify inline script (ctx.prove_*) — or ctx.chain(...).prove() / ctx.prove_composite(...) for multi-hop chains — or replay spec for that route before complete_intent.'
-  return [
-    `[PROOF OBLIGATION — settlement] Your route evidence is ${route}.`,
-    scriptGuidance,
-    `Smallest valid spec: ${specShape}`,
-    `If no valid spec can be built, call record_coverage(status="needs_follow_up", proofGapReason="<code>") with a machine-readable code (${codes}) instead of silently skipping. ${RECORD_COVERAGE_BRIEF_GUIDANCE}`,
-  ].join(' ')
-}
-

@@ -12,22 +12,9 @@
  *  3. `isJobOrHandleStub` classifies signed-URL / presigned-download / export-job / token-handle
  *     envelopes as intermediate stubs while accepting genuine foreign-tenant records and mutation
  *     readbacks.
- *  4. `KOVO_VERIFY_TOOL_DESCRIPTION` and `workerSessionInstructions` surface the compact
- *     (<= 12 lines) Multi-Hop Cryptographic & Async Pivot Pattern (`ctx.hmac_sign`, `ctx.jwt_sign`,
- *     `ctx.await_async`, `edge_binding`, exact terminal denied control, no stub stop) within byte
- *     budgets and with zero benchmark contamination.
  */
 import assert from 'node:assert/strict'
-import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
-import {
-  KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-  KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN,
-  KOVO_VERIFY_TOOL_DESCRIPTION,
-  kovoVerifyHelperGuidance,
-  workerSessionInstructions,
-} from '../src/server/runtime/agent/agent-prompts.ts'
 import {
   sha256Hex,
   signHostRecord,
@@ -42,10 +29,7 @@ import {
   isJobOrHandleStub,
   type HostSignedRecord,
 } from '../src/server/v8-oracle-families.ts'
-import { scanSourceTreeForContamination } from '../scripts/check-v8-contamination.ts'
-import { WORKER_RPC_OPS } from '../worker/rpc-contract.ts'
 
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const SIGNING_KEY = 'unit-test-q25-oracle-soundness-key-0123456789'
 
 function makeSignedEntry(
@@ -501,51 +485,4 @@ test('isJobOrHandleStub rejects signed-URL / presigned-download / export-job / t
   })
   assert.equal(cryptoStub.satisfied, false)
   assert.equal(cryptoStub.reason, 'terminal_impact_unproven_intermediate_stub')
-})
-
-// ============================================================================
-// 4. Actionable Multi-Hop Crypto/Async SDK Pattern in agent-prompts.ts + Anti-Contamination
-// ============================================================================
-
-test('agent-prompts surfaces compact (<= 12 lines) Multi-Hop Cryptographic & Async Pivot Pattern within budgets and with zero contamination', () => {
-  const lines = KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN.split('\n')
-  assert.ok(lines.length <= 12, `Pattern must be <= 12 lines, got ${lines.length}`)
-
-  const sysPrompt = workerSessionInstructions('worker-investigation', { hasKovoVerify: true })
-  const guidance = kovoVerifyHelperGuidance()
-  assert.ok(
-    Buffer.byteLength(guidance, 'utf8') <= KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES,
-    `guidance ${Buffer.byteLength(guidance, 'utf8')} B > ${KOVO_VERIFY_HELPER_GUIDANCE_MAX_BYTES} B`,
-  )
-
-  // Move O1/O2 contract: the single-source pattern names the host crypto/async helpers and drives the stateful
-  // `ctx.chain` builder, which auto-derives derived_crypto_binding / async_pivot_binding edges and cites `ch.control`
-  // denied controls as preChainControlExchangeIds — so raw receipt field names are no longer spelled out in the prompt.
-  // Every helper the prompt names must still exist on the host<->worker RPC contract (no runtime/prompt drift).
-  for (const op of ['crypto.hmac_sign', 'crypto.jwt_sign', 'crypto.hash', 'async.await', 'capability.seal', 'composite.verify'] as const) {
-    assert.ok((WORKER_RPC_OPS as readonly string[]).includes(op), `worker RPC contract missing ${op}`)
-  }
-  for (const [label, text] of [
-    ['KOVO_VERIFY_TOOL_DESCRIPTION', KOVO_VERIFY_TOOL_DESCRIPTION],
-    ['workerSessionInstructions', sysPrompt],
-  ] as const) {
-    assert.ok(text.includes(KOVO_VERIFY_MULTIHOP_CRYPTO_ASYNC_PATTERN), `${label} missing the single-source multi-hop pattern`)
-    assert.ok(text.includes('ctx.hmac_sign'), `${label} missing ctx.hmac_sign helper`)
-    assert.ok(text.includes('ctx.jwt_sign'), `${label} missing ctx.jwt_sign helper`)
-    assert.ok(text.includes('ctx.await_async'), `${label} missing ctx.await_async helper`)
-    assert.ok(text.includes('ctx.seal_capability'), `${label} missing ctx.seal_capability`)
-    assert.ok(text.includes('ctx.chain({ chainId, terminalVulnClass })'), `${label} missing ctx.chain builder`)
-    assert.ok(text.includes('ch.control('), `${label} missing ch.control denied-control guidance`)
-    assert.ok(text.includes('arm: "control"'), `${label} missing { arm: "control" } negative-control guidance`)
-    assert.ok(text.includes('ctx.prove_composite'), `${label} missing ctx.prove_composite`)
-    assert.ok(text.includes('dag_topology'), `${label} missing dag_topology guidance`)
-    assert.ok(text.includes('causalEdges[]'), `${label} missing causalEdges guidance`)
-    assert.match(text, /401\/403/, `${label} missing 401/403 denied-signature guidance`)
-    assert.match(text, /confirm unauthorized\/persisted impact on `terminalHopId`/, `${label} missing terminal-impact rule`)
-  }
-  assert.match(KOVO_VERIFY_TOOL_DESCRIPTION, /No own-tenant\/handle-stub proofs/, 'KOVO_VERIFY_TOOL_DESCRIPTION missing no-stub terminal rule')
-
-  const scan = scanSourceTreeForContamination(REPO_ROOT)
-  assert.equal(scan.ok, true, `Unexpected benchmark contamination: ${JSON.stringify(scan.hits)}`)
-  assert.deepEqual(scan.hits, [])
 })

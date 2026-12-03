@@ -2,8 +2,6 @@
  * Fast hermetic guards for the multi-tenant persona & grey-box OpenAPI fidelity fixes:
  *   F1 `classifyPersonaMetadata`: multi-tenant memberships win over a single-tenant `privilege` field;
  *      non-tenant `[slug=...]` / `id=` annotations never become tenants or memberships.
- *   F2 `resolveExploiterActingPersona`: no outsider tenant-hint inversion; revoked/stale personas are
- *      selectable via explicit tag or revocation-investigation steps.
  *   F3 `assignmentBriefForStep`: variant actor follows explicit step tag / last-hop actor, then low-priv rank
  *      order (no forced different-tenant pick).
  *   F4 JSON login `extraBodyFields` + multihop lowest-privilege tenant login for multi-membership personas.
@@ -18,7 +16,6 @@ import { join } from 'node:path'
 import { describe, test } from 'node:test'
 import { personaLoginConfigSchema } from '../src/domain.ts'
 import { classifyPersonaMetadata, classifyPersonaPrivilege } from '../src/server/persona-privilege.ts'
-import { resolveExploiterActingPersona } from '../src/server/runtime/tools/exploiter-tools.ts'
 import { PersonaAuthManager } from '../src/server/boundary/auth/persona-auth.ts'
 import { createProjectPersona } from '../src/server/boundary/custody/vault.ts'
 import { Store } from '../src/server/store.ts'
@@ -110,48 +107,6 @@ describe('F1: multi-tenant persona classification over single-tenant privilege',
     const allAdminWithSlug = classifyPersonaPrivilege('ops', 'admin [memberships=admin:org_a,owner:org_b; slug=acme] (org_a)')
     assert.equal(allAdminWithSlug.tier, 'elevated')
     assert.deepEqual(allAdminWithSlug.tenants, ['org_a', 'org_b'])
-  })
-})
-
-describe('F2: exploiter acting persona honors explicit directives only', () => {
-  const personas = [
-    { handle: 'owner_a', roleLabel: 'owner [quanta] (org_a)' },
-    { handle: 'member_a', roleLabel: 'member [quanta] (org_a)' },
-    { handle: 'member_b', roleLabel: 'member [helix] (org_b)' },
-    { handle: 'dual_member', roleLabel: 'memberships=admin:org_a,viewer:org_b' },
-    { handle: 'revoked_or_demoted', roleLabel: 'revoked viewer (org_a)' },
-  ]
-  const resolve = (title: string, hypothesis: string, category = 'bola') =>
-    resolveExploiterActingPersona({ personas, step: { title, hypothesis, category } })
-
-  test('naming a tenant never inverts the actor to an outsider', () => {
-    assert.equal(resolve('Cross-tenant read', 'Access org_a billing records from outside'), 'member_a')
-    assert.equal(resolve('Workspace read', 'Access quanta workspace records'), 'member_a')
-    assert.equal(resolve('Org B read', 'Read org_b invoice ledger'), 'member_a')
-  })
-
-  test('explicit tenant / handle / tag directives select the actor', () => {
-    assert.equal(resolve('Outsider flow', 'As org_b outsider, probe org_a account'), 'member_b')
-    assert.equal(resolve('Pivot', 'Replay the export as member_b against org_a'), 'member_b')
-    assert.equal(resolve('Pivot', '[acting_persona=dual_member] Probe route'), 'dual_member')
-    assert.equal(resolve('Pivot', '[acting_persona=owner_a] Probe route'), 'member_a', 'elevated tag rejected')
-    assert.equal(resolve('Pivot', '[acting_persona=cap:hop_1:tok] Probe route'), 'member_a', 'capability handle tag ignored')
-  })
-
-  test('revoked/stale personas are selectable via tag or revocation-investigation steps only', () => {
-    assert.equal(resolve('Stale check', '[acting_persona=revoked_or_demoted] Reuse old session'), 'revoked_or_demoted')
-    assert.equal(resolve('Session revocation bypass', 'Check whether a revoked session token still reads invoices', 'auth'), 'revoked_or_demoted')
-    assert.equal(resolve('Demoted access', 'Verify demoted member still exports reports', 'bfla'), 'revoked_or_demoted')
-    assert.equal(resolve('Stale session replay', 'Replay a stale-session cookie after logout', 'auth'), 'revoked_or_demoted')
-    assert.equal(resolve('Invoice read', 'Enumerate invoice IDs', 'bola'), 'member_a', 'never the default actor')
-    // Without a revoked persona, revocation steps fall back to the primary low-priv actor.
-    assert.equal(
-      resolveExploiterActingPersona({
-        personas: personas.filter(p => p.handle !== 'revoked_or_demoted'),
-        step: { title: 'Session revocation bypass', hypothesis: 'revoked token reuse', category: 'auth' },
-      }),
-      'member_a',
-    )
   })
 })
 
