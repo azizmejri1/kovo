@@ -12,10 +12,10 @@
  *      `401 || 403` denied-status checks across the manifest may not exceed the baselined totals.
  *
  * Usage:
- *   npx tsx scripts/check-kernel-guards.ts                    # enforce (exit 0 PASS / exit 1 FAIL)
- *   npx tsx scripts/check-kernel-guards.ts --json             # machine-readable result
- *   npx tsx scripts/check-kernel-guards.ts --write-baseline   # tighten-only rewrite of the baseline
- *   npx tsx scripts/check-kernel-guards.ts --write-baseline --allow-loosen   # deliberate, reviewed loosening
+ *   node scripts/check-kernel-guards.ts                    # enforce (exit 0 PASS / exit 1 FAIL)
+ *   node scripts/check-kernel-guards.ts --json             # machine-readable result
+ *   node scripts/check-kernel-guards.ts --write-baseline   # tighten-only rewrite of the baseline
+ *   node scripts/check-kernel-guards.ts --write-baseline --allow-loosen   # deliberate, reviewed loosening
  *
  * `runKernelGuards(opts)` is exported so `scripts/worker-gate.sh` / static-check runners can call it in-process.
  */
@@ -235,7 +235,8 @@ export function loosenedRatchets(current: KernelGuardsBaseline, candidate: Kerne
   return out
 }
 
-export function main(argv: readonly string[] = process.argv.slice(2)): number {
+/** CLI + in-process entry (`scripts/run-static-checks.ts`): returns the exit code, never calls `process.exit()`. */
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const json = argv.includes('--json')
   const repoRoot = DEFAULT_REPO_ROOT
   const baselinePath = resolve(repoRoot, DEFAULT_BASELINE_REL)
@@ -270,5 +271,5 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   return res.ok ? 0 : 1
 }
 
-const isMain = process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false
-if (isMain) process.exitCode = main()
+const isDirectMain = process.argv[1] ? import.meta.url === pathToFileURL(resolve(process.argv[1])).href : false
+if (isDirectMain) process.exitCode = await main()

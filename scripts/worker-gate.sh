@@ -108,6 +108,14 @@ static_checks_declare() {
   if [[ -f scripts/check-bench-contamination.ts && -d benchmarks/advisory-replay ]]; then
     static_check "benchmark contamination guard (split leak, front door, polyglot)" node scripts/check-bench-contamination.ts
   fi
+  # Confirmation-kernel structural ratchet (<1s, hermetic): line length, file bytes, and duplicated
+  # is2xx / denied-status helper counts over scripts/kernel-manifest.json never exceed
+  # scripts/kernel-guards-baseline.json.
+  # Exports main() (in-process runner). Registered only when the tree ships the baseline (synthetic fixture
+  # mini-repos copy worker-gate.sh without it).
+  if [[ -f scripts/check-kernel-guards.ts && -f scripts/kernel-guards-baseline.json ]]; then
+    static_check "kernel structural guards ratchet (line length, bytes, helper dedup)" node scripts/check-kernel-guards.ts
+  fi
   # Every static bare-package import reachable at runtime (scripts/serve.ts closure + src/server/**, plus
   # bundler externals in build/server/** whenever it exists, e.g. on merge-stream's merged tree) must
   # survive `npm ci --omit=dev` (v0.0.3 container boot crash: ERR_MODULE_NOT_FOUND 'typescript').

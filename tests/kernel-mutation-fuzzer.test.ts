@@ -7,7 +7,7 @@
  * isolation, severed causality) MUST fail closed; order/noise invariance mutations MUST keep the TP confirmed.
  * Zero network, zero LLM, fixed seed. Survivors that exist today are listed in `KNOWN_SURVIVORS` — a strictly
  * shrinking, prune-fail ratchet (each entry names its invariant); any NEW survivor fails. Never weakens an FP guard.
- * The harness mirrors `tests/mk-c0-parity-pin.test.ts` (self-contained so `--test-isolation=none` batches stay clean).
+ * The harness mirrors `tests/kernel-parity-pin.test.ts` (self-contained so `--test-isolation=none` batches stay clean).
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
