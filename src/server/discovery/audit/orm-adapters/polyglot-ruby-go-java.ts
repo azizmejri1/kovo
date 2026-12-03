@@ -10,10 +10,10 @@
  */
 import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
-  balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isSecondaryFkStem, lineIndexer,
-  obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames,
-  type AdapterObligationResult, type DataAccessObligation, type ObligationLanguage, type OrmAccessSite, type OrmObligationAdapter,
-  type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys, type SymbolStyle, type TenantModelInfo,
+  balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, identifierAt, isFkLikeField,
+  isSecondaryFkStem, lineIndexer, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames, type AdapterObligationResult,
+  type DataAccessObligation, type ObligationLanguage, type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile,
+  type RepoSourceIndex, type SchemaTenantKeys, type SymbolStyle, type TenantModelInfo
 } from '../data-access-obligations.ts'
 
 type Op = OrmAccessSite['op']
@@ -149,13 +149,26 @@ function scanGo(ctx: ScanCtx): void {
     const model = vars.get(m[1]!)
     if (!model || !ctx.keys.models.has(model.toLowerCase())) continue
     const rest = text.slice(m.index ?? 0, (m.index ?? 0) + 4_000)
-    if (!new RegExp(`\\.(?:Save|Create|Updates)\\(\\s*&?${m[1]}\\b`).test(rest)) continue
+    if (!persistsVar(rest, m[1]!)) continue
     const fks = (ctx.keys.models.get(model.toLowerCase())?.fkFields ?? []).filter(fk => isSecondaryFkStem(fieldStem(fk), ctx.keys))
     emit(ctx, 'permissive_schema_mass_assignment', model, m.index ?? 0, 'high', fks, 'request body bound directly into a persisted GORM model')
   }
 }
 
 // ---- Java / JPA -------------------------------------------------------------------------------------------------------
+
+/** `.Save(&v)` / `.Create(v)` / `.Updates(&v)` persisting variable `v` (literal scan, no dynamic RegExp). */
+function persistsVar(text: string, v: string): boolean {
+  for (const call of ['.Save(', '.Create(', '.Updates(']) {
+    for (let i = text.indexOf(call); i >= 0; i = text.indexOf(call, i + call.length)) {
+      let j = i + call.length
+      while (text[j] === ' ' || text[j] === '\t') j += 1
+      if (text[j] === '&') j += 1
+      if (identifierAt(text, j) === v) return true
+    }
+  }
+  return false
+}
 
 const JAVA_STATEMENT_WORDS: ReadonlySet<string> = new Set(['return', 'throw', 'else', 'case', 'new', 'yield', 'assert', 'import', 'package'])
 

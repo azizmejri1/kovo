@@ -103,7 +103,7 @@ const TS_MONOREPO: Readonly<Record<string, string>> = {
 
 test('TS/Prisma: unscoped findUnique, secondary-FK connect binding, and loose-schema mass assignment become obligations', () => {
   withRepo(TS_MONOREPO, root => {
-    const report = collectDataAccessObligations(root, { adapters: [tsPrismaTypeormAdapter], env: {} })
+    const report = collectDataAccessObligations(root, { adapters: [tsPrismaTypeormAdapter], scopingDiff: diffOrmQueryScoping, env: {} })
     const obs = report.obligations
     assert.deepEqual(report.adapterErrors, [])
     const unscoped = find(obs, 'unscoped_entity_lookup', 'getSurvey')
@@ -214,8 +214,8 @@ test('obligation collection is bounded, deterministic, and surfaces adapter faul
       inferSchemaTenantKeys: () => { throw new Error('schema fault') },
       collectObligations: () => { throw new Error('collect fault') },
     }
-    const a = collectDataAccessObligations(root, { adapters: [...ALL_ADAPTERS, broken], env: {} })
-    const b = collectDataAccessObligations(root, { adapters: [...ALL_ADAPTERS, broken], env: {} })
+    const a = collectDataAccessObligations(root, { adapters: [...ALL_ADAPTERS, broken], scopingDiff: diffOrmQueryScoping, env: {} })
+    const b = collectDataAccessObligations(root, { adapters: [...ALL_ADAPTERS, broken], scopingDiff: diffOrmQueryScoping, env: {} })
     assert.deepEqual(a.obligations.map(o => o.id), b.obligations.map(o => o.id))
     assert.equal(a.adapterErrors.length, 2)
     assert.ok(a.adapterErrors.every(e => e.startsWith('broken.')))

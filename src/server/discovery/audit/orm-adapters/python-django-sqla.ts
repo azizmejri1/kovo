@@ -6,10 +6,11 @@
  */
 import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
-  balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isRawRequestPayload, isSecondaryFkStem,
-  lineIndexer, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames, verifiedSecondaryReference,
-  type AdapterObligationResult, type DataAccessObligation, type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile,
-  type RepoSourceIndex, type SchemaTenantKeys, type TenantModelInfo,
+  balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, identifierAt, isFkLikeField,
+  isRawRequestPayload, isSecondaryFkStem, lineIndexer, memberNamesOf, obligationId, tenantFieldNames, tenantStemOf,
+  tenantStemsOfNames, verifiedSecondaryReference, wordOccurrences, type AdapterObligationResult, type DataAccessObligation,
+  type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys,
+  type TenantModelInfo
 } from '../data-access-obligations.ts'
 
 type Op = OrmAccessSite['op']
@@ -30,8 +31,34 @@ function kwargNames(args: string): string[] {
 }
 
 function kwargValue(args: string, name: string): string | undefined {
-  const m = new RegExp(`(?<![\\w.])${name}\\s*=(?!=)\\s*([^,)\\n]+)`).exec(args)
-  return m?.[1]?.trim()
+  for (const i of wordOccurrences(args, name)) {
+    let j = i + name.length
+    while (args[j] === ' ' || args[j] === '\t') j += 1
+    if (args[j] !== '=' || args[j + 1] === '=') continue
+    j += 1
+    let end = j
+    while (end < args.length && args[end] !== ',' && args[end] !== ')' && args[end] !== '\n') end += 1
+    const v = args.slice(j, end).trim()
+    return v || undefined
+  }
+  return undefined
+}
+
+/** Parameter / attribute names annotated with `typeName` (`payload: SurveyPatch`), literal scan. */
+function annotatedNames(text: string, typeName: string): string[] {
+  const out: string[] = []
+  for (const i of wordOccurrences(text, typeName)) {
+    let j = i - 1
+    while (j >= 0 && (text[j] === ' ' || text[j] === '\t')) j -= 1
+    if (text[j] !== ':') continue
+    j -= 1
+    while (j >= 0 && (text[j] === ' ' || text[j] === '\t')) j -= 1
+    let k = j
+    while (k >= 0 && /[\w]/.test(text[k]!)) k -= 1
+    const id = identifierAt(text, k + 1)
+    if (id && k + 1 + id.length === j + 1) out.push(id)
+  }
+  return out
 }
 
 const pyIndent = (line: string): number => line.length - line.trimStart().length
@@ -122,7 +149,7 @@ function scanSqlAlchemy(ctx: PyCtx): void {
     let end = text.indexOf('\n', start)
     for (let hops = 0; hops < 12 && end > 0 && (text[end - 1] === '\\' || text[end - 1] === '(' || text[end - 1] === ',' || text.slice(end + 1, end + 160).trimStart().startsWith('.')); hops += 1) end = text.indexOf('\n', end + 1)
     const stmt = text.slice(start, end < 0 ? undefined : end)
-    const attrs = [...stmt.matchAll(new RegExp(`${model}\\.([A-Za-z_]\\w*)`, 'g'))].map(x => x[1]!)
+    const attrs = memberNamesOf(stmt, model)
     const names = [...kwargNames(stmt), ...attrs], verb = stmt.slice(0, stmt.indexOf('('))
     const opKind: Op = verb.endsWith('delete') || stmt.includes('.delete(') ? 'delete' : verb.endsWith('update') || stmt.includes('.update(') ? 'write' : 'read'
     if (names.length === 0 && !stmt.includes('.get(')) continue
@@ -176,7 +203,7 @@ function scanPermissive(ctx: PyCtx): void {
     }
   }
   const tainted = new Set<string>()
-  for (const name of loose) for (const m of ctx.f.text.matchAll(new RegExp(`([A-Za-z_]\\w*)\\s*:\\s*${name}\\b`, 'g'))) tainted.add(m[1]!)
+  for (const name of loose) for (const id of annotatedNames(ctx.f.text, name)) tainted.add(id)
   if (tainted.size === 0) return
   for (const m of ctx.f.text.matchAll(/\*\*\s*([A-Za-z_]\w*)\.(?:dict|model_dump)\(\)/g)) {
     if (!tainted.has(m[1]!)) continue

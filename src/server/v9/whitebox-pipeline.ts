@@ -27,7 +27,7 @@ import {
 } from './probing-helpers.ts'
 import { scanAndCorrelateAppSca, type ScaCorrelatedLead, type ScaCorrelationResult } from './sca-config-correlator.ts'
 import { defaultTrivyRunner, serializeTrivyRunner, type TrivyRunner, type TrivyRunOutcome, type TrivyRunReport, type TrivyStatus } from './sca-lockfile-scanner.ts'
-import type { SiblingGuardAnomaly, SuggestedAuthState } from './sibling-guard-diff.ts'
+import { diffOrmQueryScoping, type SiblingGuardAnomaly, type SuggestedAuthState } from './sibling-guard-diff.ts'
 import type { StaticRouteEntry } from './static-route-types.ts'
 import {
   discoverAppAuditUnits, hasWorkspaceMonorepoApps, parseRouteToken, promoteDeterministicHypotheses, runShardedAppAudit,
@@ -410,7 +410,7 @@ export async function runWhiteBoxPipeline(input: WhiteBoxPipelineInput): Promise
   let obligationReport: DataAccessObligationReport | undefined
   if (!input.signal?.aborted) {
     try {
-      obligationReport = collectDataAccessObligations(input.repoDir, { adapters: ORM_OBLIGATION_ADAPTERS, env, ...(input.signal ? { signal: input.signal } : {}) })
+      obligationReport = collectDataAccessObligations(input.repoDir, { adapters: ORM_OBLIGATION_ADAPTERS, scopingDiff: diffOrmQueryScoping, env, ...(input.signal ? { signal: input.signal } : {}) })
       const adapterErr = obligationReport.adapterErrors[0]
       if (adapterErr) error = [error, `obligations: ${obligationReport.adapterErrors.length} adapter error(s), first ${String(adapterErr).slice(0, 160)}`].filter(Boolean).join('; ')
     } catch (err) { error = [error, `obligations: ${errText(err)}`].filter(Boolean).join('; ') }

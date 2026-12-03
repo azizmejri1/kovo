@@ -22,7 +22,7 @@ import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolveDataAccessObligationScanBudgets, type DataAccessObligationScanBudgets } from '../../run-safety-budgets.ts'
 import { isSecretWorkspacePath } from '../../static-workspace-snapshot.ts'
-import { diffOrmQueryScoping, type OrmAccessSite, type OrmScopingAnomaly } from '../../v9/sibling-guard-diff.ts'
+import type { OrmAccessSite, OrmScopingAnomaly } from '../../v9/sibling-guard-diff.ts'
 
 export type { OrmAccessSite } from '../../v9/sibling-guard-diff.ts'
 export type ObligationLanguage = 'typescript' | 'python' | 'ruby' | 'go' | 'java'
@@ -206,6 +206,36 @@ export function balancedSlice(text: string, open: number, maxChars = 6_000): str
 }
 
 /** Identifier tokens (`[A-Za-z_$][\w$]*`) in `text`, in order. */
+const isIdentStart = (ch: string | undefined): boolean => !!ch && ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$')
+const isIdentChar = (ch: string | undefined): boolean => isIdentStart(ch) || (!!ch && ch >= '0' && ch <= '9')
+
+/** Identifier starting at `i` (empty when `text[i]` cannot start one). */
+export function identifierAt(text: string, i: number): string {
+  if (!isIdentStart(text[i])) return ''
+  let j = i + 1
+  while (j < text.length && isIdentChar(text[j])) j += 1
+  return text.slice(i, j)
+}
+
+/** Start offsets of whole-word occurrences of `word` (no identifier char / `.` immediately before, no identifier char after). */
+export function wordOccurrences(text: string, word: string, opts: { readonly allowDotBefore?: boolean } = {}): number[] {
+  const out: number[] = []
+  if (!word) return out
+  for (let i = text.indexOf(word); i >= 0; i = text.indexOf(word, i + word.length)) {
+    const before = text[i - 1]
+    if (isIdentChar(before) || (!opts.allowDotBefore && before === '.') || isIdentChar(text[i + word.length])) continue
+    out.push(i)
+  }
+  return out
+}
+
+/** Member names accessed on `receiver` (`receiver.member`), whole-word receiver only (literal string scan, no dynamic RegExp). */
+export function memberNamesOf(text: string, receiver: string): string[] {
+  const out: string[] = []
+  for (const i of wordOccurrences(text, receiver)) if (text[i + receiver.length] === '.') { const id = identifierAt(text, i + receiver.length + 1); if (id) out.push(id) }
+  return out
+}
+
 export function identifiersIn(text: string): string[] {
   const out: string[] = []
   let cur = ''
@@ -428,6 +458,8 @@ function siblingObligation(a: OrmScopingAnomaly): DataAccessObligation {
 export function collectDataAccessObligations(repoRoot: string, opts: {
   readonly adapters: readonly OrmObligationAdapter[]; readonly budgets?: DataAccessObligationScanBudgets
   readonly env?: Readonly<Record<string, string | undefined>>; readonly signal?: AbortSignal
+  /** ORM query-scoping sibling diff (`v9/sibling-guard-diff.ts#diffOrmQueryScoping`), injected by the composition root. */
+  readonly scopingDiff?: (sites: readonly OrmAccessSite[]) => readonly OrmScopingAnomaly[]
 }): DataAccessObligationReport {
   const startedAt = Date.now(), budgets = opts.budgets ?? resolveDataAccessObligationScanBudgets({ env: opts.env })
   const index = buildRepoSourceIndex(repoRoot, budgets)
@@ -443,7 +475,7 @@ export function collectDataAccessObligations(repoRoot: string, opts: {
       adapterErrors.push(`${a.id}.collect: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`)
     }
   }
-  const anomalies = diffOrmQueryScoping(sites)
+  const anomalies = opts.scopingDiff ? opts.scopingDiff(sites) : []
   const byLoc = new Map<string, number>(), merged: DataAccessObligation[] = []
   for (const o of raw) {
     const key = `${o.kind}|${o.file}|${o.line}|${o.model.toLowerCase()}`

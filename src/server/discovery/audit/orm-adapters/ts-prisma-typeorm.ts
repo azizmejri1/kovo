@@ -6,10 +6,10 @@
  */
 import type { DataAccessObligationScanBudgets } from '../../../run-safety-budgets.ts'
 import {
-  balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isRawRequestPayload, isSecondaryFkStem,
-  lineIndexer, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames, verifiedSecondaryReference,
-  type AdapterObligationResult, type DataAccessObligation, type OrmAccessSite, type OrmObligationAdapter, type RepoSourceFile,
-  type RepoSourceIndex, type SchemaTenantKeys, type TenantModelInfo,
+  balancedSlice, enclosingSymbolAt, fieldStem, hasIdPredicate, hasPostFetchTenantCheck, isFkLikeField, isRawRequestPayload,
+  isSecondaryFkStem, lineIndexer, memberNamesOf, obligationId, tenantFieldNames, tenantStemOf, tenantStemsOfNames,
+  verifiedSecondaryReference, type AdapterObligationResult, type DataAccessObligation, type OrmAccessSite,
+  type OrmObligationAdapter, type RepoSourceFile, type RepoSourceIndex, type SchemaTenantKeys, type TenantModelInfo
 } from '../data-access-obligations.ts'
 
 const JS_EXTS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'])
@@ -275,7 +275,7 @@ function scanDrizzle(ctx: FileCtx): void {
     const m = /(?:\.from|update|delete)\(\s*([A-Za-z_$][\w$]*)\s*\)/.exec(head)
     if (!m || !ctx.keys.models.has(m[1]!.toLowerCase())) continue
     const table = m[1]!, whereText = balancedSlice(text, idx + 6)
-    const cols = [...whereText.matchAll(new RegExp(`${table}\\.([A-Za-z_$][\\w$]*)`, 'g'))].map(x => x[1]!)
+    const cols = memberNamesOf(whereText, table)
     const op: Op = head.includes('delete(') ? 'delete' : head.includes('update(') ? 'write' : 'read'
     const info = ctx.keys.models.get(table.toLowerCase())!, line = ctx.at(idx), sym = enclosingSymbolAt(ctx.lines, line, 'js'), stems = tenantStemsOfNames(cols)
     ctx.sites.push({ model: info.model, file: ctx.f.rel, line, enclosingSymbol: sym.name, op, language: 'typescript', tenantPredicates: stems })
