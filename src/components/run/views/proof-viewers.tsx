@@ -17,45 +17,19 @@ import { Icon } from '../icons.tsx'
 import type { FullExchange } from '../data.tsx'
 import type { Exchange } from '../model.ts'
 import { cn, httpCodeClass, runBtn, RW } from '../tw.ts'
-import { differentialExchangePair, hopStatus, humanActor, NON_DIFFERENTIAL_ORACLES, parseLooseJson, receiptOracleId, statusClass, statusText } from './finding-proof-cards.tsx'
+import { statusClass } from './finding-proof-cards.tsx'
+import {
+  differentialExchangePair, hopStatus, humanActor, isSensitiveHeader, NON_DIFFERENTIAL_ORACLES, parseLooseJson, receiptOracleId, REDACTED, redactHeaders,
+  redactSecretText, statusText,
+} from './finding-proof-model.ts'
 import { CompositeProofDagCard, EDGE_KIND_LABEL, extractCompositeProofSummary } from './findings-inspector.tsx'
 import type { CompositeDagEdgeSummary, CompositeDagSummary } from './findings-inspector.tsx'
 
 // ---------------------------------------------------------------- redaction (pure)
 
-export const REDACTED = '[redacted]'
-
-/** Headers whose values are credentials or session material; redacted unless explicitly revealed. */
-export const SENSITIVE_HEADER_NAMES: ReadonlySet<string> = new Set([
-  'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'x-api-key', 'api-key', 'x-auth-token',
-  'x-access-token', 'x-csrf-token', 'x-xsrf-token', 'x-amz-security-token', 'x-session-token', 'x-refresh-token',
-])
-const SENSITIVE_KEY_RE = /(?:^|[_-])(?:authorization|cookie|password|passwd|secret|token|api[_-]?key|session[_-]?id|credential|private[_-]?key)(?:$|[_-])/i
-const SECRET_VALUE_RE = /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}|\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}/g
-
-export function isSensitiveHeader(name: string): boolean {
-  const k = name.trim().toLowerCase()
-  return SENSITIVE_HEADER_NAMES.has(k) || SENSITIVE_KEY_RE.test(k)
-}
-
-/** Mask credential-shaped substrings (bearer/basic tokens, JWTs) inside free text. */
-export function redactSecretText(text: string): string {
-  return text.replace(SECRET_VALUE_RE, m => {
-    const sp = m.search(/\s/)
-    return sp > 0 ? m.slice(0, sp) + ' ' + REDACTED : REDACTED
-  })
-}
-
-/** Header map with sensitive values replaced (or kept verbatim when `reveal`); never throws on junk. */
-export function redactHeaders(headers: unknown, reveal = false): Record<string, string> {
-  const out: Record<string, string> = {}
-  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return out
-  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
-    const val = v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v) ?? ''
-    out[k] = reveal ? val : isSensitiveHeader(k) ? REDACTED : redactSecretText(val)
-  }
-  return out
-}
+// Shared primitives live in the zero-JSX model so plain `node --test` suites and the fix-prompt
+// builder use the exact same sensitive-header table (one authoritative redaction path).
+export { isSensitiveHeader, REDACTED, redactHeaders, redactSecretText, SENSITIVE_HEADER_NAMES } from './finding-proof-model.ts'
 
 /**
  * Deep copy safe for clipboard export or display: sensitive keys become `[redacted]`, secret-shaped

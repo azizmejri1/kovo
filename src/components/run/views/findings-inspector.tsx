@@ -4,7 +4,7 @@
 // Evidence-first order: (1) the verdict card — status, effective severity, latest Verify Fix
 // outcome, one-line summary, control vs. variant; (2) Proof — structured receipt diff, composite
 // chain rail, cited exchanges (open for confirmed findings); (3) Fix — remediation, code, retests,
-// patches. Triage lives in a header popover (`t`); Verify Fix is the sticky footer's primary action.
+// patches. Triage lives in a header popover (`t`); the sticky footer leads with "Copy fix prompt" (primary) beside Verify Fix.
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
@@ -28,11 +28,15 @@ import { ExchangeLink, PaneBody, PaneFooter, PaneHeader } from '../pane.tsx'
 import type { InspectorProps } from '../pane.tsx'
 import { useToast } from '../toast.tsx'
 import { cn, runBtn, runDdItem, RW } from '../tw.ts'
+import { formatExchangeAsCurl } from '../../curl-parser.ts'
+import { AccessSequenceCard, RateLimitBucketCard, ReproduceBlock, UploadPolicyCard } from './finding-proof-cards.tsx'
 import {
-  AccessSequenceCard, classifyProofFamily, decideControlVariant, extractRateLimitProof, extractUploadPolicyProof, humanizeCategory,
-  presentFinding, RateLimitBucketCard, ReproduceBlock, reproExchangeIdFor, reproTargetOf, UploadPolicyCard,
-} from './finding-proof-cards.tsx'
-import type { FindingPresentation, ProofFamily, ProofPairDecision, RateLimitProof, ReproTarget, UploadPolicyProof } from './finding-proof-cards.tsx'
+  buildFindingFixPrompt, classifyProofFamily, decideControlVariant, extractRateLimitProof, extractUploadPolicyProof, hopStatus, humanizeCategory,
+  KOVO_MCP_CONFIG_SNIPPET, presentFinding, reproExchangeIdFor, reproTargetOf,
+} from './finding-proof-model.ts'
+import type {
+  FindingPresentation, FixPromptStep, ProofFamily, ProofPairDecision, RateLimitProof, ReproTarget, UploadPolicyProof,
+} from './finding-proof-model.ts'
 import { getTriageStatusMeta, getTriageStatusOptions } from './findings.tsx'
 import type { FindingWithTriage } from './findings.tsx'
 import { CodeLocations, extractReplayInfraFailure, FoundBy, OnSurface, redactedCurlFor, ReplayFailureCallout } from './queue-read.tsx'
@@ -637,14 +641,14 @@ export const LazyDagRail = lazy(() => loadProof().then(m => ({ default: m.Compos
 type ReplayRow = Detail['replaySpecs'][number]
 
 /**
- * Verify Fix button: the inspector's single filled primary action. Reads busy (spinner, full opacity,
- * progress cursor) rather than disabled while a retest is in flight and reserves the longest label.
+ * Verify Fix button: the footer's secondary action beside "Copy fix prompt". Reads busy (spinner, full
+ * opacity, progress cursor) rather than disabled while a retest is in flight and reserves the longest label.
  */
 function VerifyFixButton({ busy, disabled, onClick }: { busy: boolean; disabled: boolean; onClick: () => void }) {
   return <button
     type="button"
     data-testid="verify-fix"
-    className={cn(runBtn({ variant: 'primary' }), 'min-w-[118px]', busy && 'disabled:cursor-progress disabled:opacity-100')}
+    className={cn(runBtn(), 'min-w-[118px] flex-none', busy && 'disabled:cursor-progress disabled:opacity-100')}
     disabled={disabled}
     aria-busy={busy || undefined}
     onClick={onClick}
@@ -658,16 +662,36 @@ function VerifyFixButton({ busy, disabled, onClick }: { busy: boolean; disabled:
   </button>
 }
 
-type CopyKind = 'curl' | 'receipt' | 'link' | 'export'
-const COPY_LABEL: Record<CopyKind, string> = { curl: 'Copy as cURL', receipt: 'Copy receipt JSON (redacted)', link: 'Copy finding link', export: 'Export finding (redacted)' }
-const COPY_ICON: Record<CopyKind, IconName> = { curl: 'copy', receipt: 'fact', link: 'ext', export: 'download' }
+type CopyKind = 'prompt' | 'curl' | 'mcp' | 'receipt' | 'link' | 'export'
+const COPY_LABEL: Record<CopyKind, string> = {
+  prompt: 'Copy fix prompt', curl: 'Copy as cURL', mcp: 'Copy MCP config', receipt: 'Copy receipt JSON (redacted)', link: 'Copy finding link', export: 'Export finding (redacted)',
+}
+const COPY_ICON: Record<CopyKind, IconName> = { prompt: 'sparkle', curl: 'copy', mcp: 'sliders', receipt: 'fact', link: 'ext', export: 'download' }
+const COPY_TITLE: Partial<Record<CopyKind, string>> = {
+  prompt: 'Copy a redacted Markdown fix prompt for Claude Code, Cursor, Antigravity or Codex',
+  mcp: 'Copy the MCP server config that connects your coding agent to Kovo',
+}
+
+/** Inspector-derived proof context the "Copy fix prompt" builder needs (all display-only). */
+export interface FixPromptContext {
+  family: ProofFamily
+  view: FindingPresentation
+  upload: UploadPolicyProof | null
+  rateLimit: RateLimitProof | null
+  steps: FixPromptStep[] | null
+  claimedImpact: string | null
+  reproFallback: ReproTarget | null
+}
 
 function findingLink(runId: string, id: string): string {
   return `${window.location.origin}/runs/${encodeURIComponent(runId)}?view=findings&sel=finding:${encodeURIComponent(id)}`
 }
 
-/** Split button: primary copy action + `▾` menu (cURL, redacted receipt JSON, link, redacted export) with in-button check feedback. */
-function FindingCopyMenu({ f, replay, primaryExchangeId, fixLabel }: { f: FindingRow; replay?: ReplayRow; primaryExchangeId?: string; fixLabel: string | null }) {
+/**
+ * Split primary CTA: "Copy fix prompt" (redacted Markdown for a coding agent) + `▾` menu (cURL, MCP
+ * config, redacted receipt JSON, link, redacted export) with in-button copy → check feedback.
+ */
+function FindingCopyMenu({ f, replay, primaryExchangeId, fixLabel, prompt }: { f: FindingRow; replay?: ReplayRow; primaryExchangeId?: string; fixLabel: string | null; prompt: FixPromptContext }) {
   const { detail } = useRun()
   const model = useRunModel()
   const toast = useToast()
@@ -677,8 +701,20 @@ function FindingCopyMenu({ f, replay, primaryExchangeId, fixLabel }: { f: Findin
   const close = useCallback(() => setOpen(false), [])
   const ref = useDismiss(open, close)
   const runId = detail.run.id
+  const curlFor = async (): Promise<string | null> => (primaryExchangeId ? redactedCurlFor(runId, primaryExchangeId, model.exchangeById.get(primaryExchangeId)) : null)
   const produce: Record<CopyKind, () => Promise<string | null>> = {
-    curl: async () => (primaryExchangeId ? redactedCurlFor(runId, primaryExchangeId, model.exchangeById.get(primaryExchangeId)) : null),
+    prompt: async () => {
+      const fb = prompt.reproFallback
+      const curl = await curlFor().catch(() => null)
+        ?? (fb?.origin && fb.method ? formatExchangeAsCurl({ method: fb.method, origin: fb.origin, pathAndQuery: fb.path ?? '/' }) : null)
+      return buildFindingFixPrompt(f, {
+        proofReceipt: replay?.proofReceipt, family: prompt.family, presentation: prompt.view, upload: prompt.upload, rateLimit: prompt.rateLimit,
+        steps: prompt.steps, claimedImpact: prompt.claimedImpact, curl,
+        statusLabel: stLabel(normFStatus(f.status)), severityLabel: SEV_LABEL[f.severity] ?? null, link: findingLink(runId, f.id),
+      })
+    },
+    curl: curlFor,
+    mcp: async () => KOVO_MCP_CONFIG_SNIPPET,
     receipt: async () => {
       const { redactForClipboard } = await loadProof()
       const payload = { findingId: f.id, replaySpecId: replay?.id ?? null, proofVerdict: replay?.proofVerdict ?? null, proofReceipt: replay?.proofReceipt ?? null, lastVerificationDiff: replay?.lastVerificationDiff ?? null }
@@ -711,23 +747,22 @@ function FindingCopyMenu({ f, replay, primaryExchangeId, fixLabel }: { f: Findin
       toast.show(k === 'export' ? 'Kovo could not export this finding.' : 'Could not copy to clipboard', { tone: 'error' })
     }
   }
-  const primary: CopyKind = primaryExchangeId ? 'curl' : 'link'
-  const items: [CopyKind, boolean][] = [['curl', !primaryExchangeId], ['receipt', !replay], ['link', false], ['export', false]]
-  const done = copied ? (last === 'export' ? 'Exported' : 'Copied') : null
-  return <div ref={ref} className="relative ml-auto flex flex-none items-center">
-    <button type="button" data-testid="copy-primary" className={cn(runBtn(), 'rounded-r-none')} title={COPY_LABEL[primary]} onClick={() => void run(primary)}>
+  const items: [CopyKind, boolean][] = [['curl', !primaryExchangeId], ['mcp', false], ['receipt', !replay], ['link', false], ['export', false]]
+  const done = copied ? (last === 'export' ? 'Exported' : 'Copied!') : null
+  return <div ref={ref} data-slot="fix-prompt-split" className="relative flex flex-none items-center">
+    <button type="button" data-testid="copy-primary" className={cn(runBtn({ variant: 'primary' }), 'rounded-r-none')} title={COPY_TITLE.prompt} onClick={() => void run('prompt')}>
       <CopyMorphIcon copied={copied} />
       <span className="grid">
-        <span aria-hidden="true" className="invisible col-start-1 row-start-1">{primary === 'curl' ? 'Copy as cURL' : 'Copy link'}</span>
-        <span className="col-start-1 row-start-1" aria-live="polite">{done ?? (primary === 'curl' ? 'Copy as cURL' : 'Copy link')}</span>
+        <span aria-hidden="true" className="invisible col-start-1 row-start-1">{COPY_LABEL.prompt}</span>
+        <span className="col-start-1 row-start-1" aria-live="polite">{done ?? COPY_LABEL.prompt}</span>
       </span>
     </button>
-    <button type="button" data-testid="copy-menu" className={cn(runBtn(), '-ml-px rounded-l-none px-1.5')} aria-label="More copy and export actions"
-      aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(o => !o)}>
+    <button type="button" data-testid="copy-menu" className={cn(runBtn({ variant: 'primary' }), 'rounded-l-none px-1.5 shadow-[inset_1px_0_0_color-mix(in_oklab,var(--accent-fg)_30%,transparent)]')}
+      aria-label="More copy and export actions" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(o => !o)}>
       <Icon name="chev" />
     </button>
-    {open && <div role="menu" data-slot="copy-menu" className="absolute bottom-[calc(100%+6px)] right-0 z-30 w-[240px] rounded-card bg-raise p-1.5 shadow-[0_0_0_1px_var(--line-2),var(--shadow-pop)]">
-      {items.map(([k, disabled]) => <button key={k} type="button" role="menuitem" className={runDdItem()} disabled={disabled} onClick={() => void run(k)}>
+    {open && <div role="menu" data-slot="copy-menu" className="absolute bottom-[calc(100%+6px)] left-0 z-30 w-[240px] rounded-card bg-raise p-1.5 shadow-[0_0_0_1px_var(--line-2),var(--shadow-pop)]">
+      {items.map(([k, disabled]) => <button key={k} type="button" role="menuitem" className={runDdItem()} disabled={disabled} title={COPY_TITLE[k]} onClick={() => void run(k)}>
         <Icon name={COPY_ICON[k]} className="text-fg-subtle" />{COPY_LABEL[k]}
       </button>)}
     </div>}
@@ -741,13 +776,14 @@ function verifyFixReason(f: FindingRow): string {
   return 'No replay recorded for Verify Fix'
 }
 
-/** Sticky inspector footer: Verify Fix (primary) + copy/export split button; inline failure strip above. */
-function FindingFooter({ f, replay, primaryExchangeId, fix, fixLabel }: {
+/** Sticky inspector footer: "Copy fix prompt" split (primary) + Verify Fix (secondary); inline failure strip above. */
+function FindingFooter({ f, replay, primaryExchangeId, fix, fixLabel, prompt }: {
   f: FindingRow
   replay?: ReplayRow
   primaryExchangeId?: string
   fix: FindingFixInfo
   fixLabel: string | null
+  prompt: FixPromptContext
 }) {
   const { send, pending } = useRun()
   const toast = useToast()
@@ -772,10 +808,10 @@ function FindingFooter({ f, replay, primaryExchangeId, fix, fixLabel }: {
   return <>
     {verifyError && <div className="flex-none border-t border-line bg-panel px-3 pt-2.5"><VerifyFixError reason={verifyError} onRetry={() => void runVerifyFix()} /></div>}
     <PaneFooter>
+      <FindingCopyMenu f={f} replay={replay} primaryExchangeId={primaryExchangeId} fixLabel={fixLabel} prompt={prompt} />
       {canRetest
         ? <VerifyFixButton busy={active || verifying} disabled={active || verifying || pending > 0} onClick={() => void runVerifyFix()} />
         : <span className="min-w-0 flex-1 truncate text-[12px] text-fg-subtle" title={verifyFixReason(f)}>{verifyFixReason(f)}</span>}
-      <FindingCopyMenu f={f} replay={replay} primaryExchangeId={primaryExchangeId} fixLabel={fixLabel} />
     </PaneFooter>
   </>
 }
@@ -1023,10 +1059,17 @@ export function FindingInspector({ sel }: InspectorProps) {
   const cv = decideControlVariant({ family, diff: replay?.lastVerificationDiff, proofReceipt: replay?.proofReceipt, exchangeIds: exIds, statusOf: id => model.exchangeById.get(id)?.status })
   const view = presentFinding(f, family, { upload, rateLimit, steps: compositeDag?.hops.length, claimedImpact: compositeDag?.claimedImpact })
   const reproId = reproExchangeIdFor(family, { upload, rateLimit }, exIds, id => model.exchangeById.has(id))
+  const prompt: FixPromptContext = {
+    family, view, upload, rateLimit, claimedImpact: compositeDag?.claimedImpact ?? null, reproFallback: reproTargetOf(replay?.proofReceipt),
+    steps: compositeDag ? compositeDag.hops.map(h => ({
+      actor: h.actor, method: h.method, origin: h.origin, path: h.pathAndQuery, claim: h.claimedDelta,
+      status: hopStatus(h.exchangeIds, id => model.exchangeById.get(id)?.status),
+    })) : null,
+  }
   const cards: ProofCards = {
     family, upload, rateLimit, cv, reproId,
     mintedAtMs: upload?.signedExchangeId ? model.exchangeById.get(upload.signedExchangeId)?.createdAt ?? null : null,
-    reproFallback: reproTargetOf(replay?.proofReceipt),
+    reproFallback: prompt.reproFallback,
   }
   const oracleRule = replay?.proofReceipt && typeof replay.proofReceipt === 'object'
     ? (replay.proofReceipt as { verification?: { rule?: unknown } }).verification?.rule
@@ -1134,6 +1177,6 @@ export function FindingInspector({ sel }: InspectorProps) {
         </Section>}
       </Disclosure>}
     </div></PaneBody>
-    <FindingFooter f={f} replay={replay} primaryExchangeId={reproId ?? primaryExchangeId} fix={fix} fixLabel={fixLabel} />
+    <FindingFooter f={f} replay={replay} primaryExchangeId={reproId ?? primaryExchangeId} fix={fix} fixLabel={fixLabel} prompt={prompt} />
   </>
 }

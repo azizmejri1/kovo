@@ -163,6 +163,7 @@ EXCLUDE_SPECS=(
 
   # playwright-e2e: Real Playwright Chromium browser E2E suites
   "playwright-e2e|tests/e2e-ui-journeys.test.ts|launches real Playwright Chromium browser UI journeys (~27s)"
+  "playwright-e2e|tests/e2e-findings-ux.test.ts|launches real Playwright Chromium Findings UX proof cards & fix-prompt footer assertions (~25s)"
   "playwright-e2e|tests/ui-bucket-b1-state-settings.test.ts|launches real Playwright Chromium Desktop Bucket B PR B1 StatePanel/Settings assertions (~45s)"
   "playwright-e2e|tests/ui-bucket-b2-telemetry-workers.test.ts|launches real Playwright Chromium Desktop Bucket B PR B2 Telemetry/Hero/Workers assertions (~55s)"
   "playwright-e2e|tests/ui-bucket-b3-findings-proof.test.ts|launches real Playwright Chromium Desktop Bucket B PR B3 Findings/Proof/Exchanges assertions (~60s)"

@@ -22,7 +22,7 @@ import { FIX_STATE_LABEL, FixStatePill, SevCell, SevGlyph, StatusGlyph } from '.
 import { Icon } from '../icons.tsx'
 import { useShortcuts } from '../keyboard.tsx'
 import { SEV_LABEL, SEV_ORDER } from '../meta.ts'
-import { displayTitle, humanizeCategory } from './finding-proof-cards.tsx'
+import { displayTitle, humanizeCategory } from './finding-proof-model.ts'
 import type { FindingRow } from '../model.ts'
 import { useListNav, useNav, useViewState } from '../nav.tsx'
 import type { InspectorMap } from '../pane.tsx'

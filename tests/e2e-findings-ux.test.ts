@@ -1,13 +1,14 @@
 // Stream 5B — Findings UX: oracle-aware proof cards, zero placeholder Control | Variant cells,
 // zero jargon / truncation on legacy rows, inline Reproduce (cURL), and visual / geometry QA.
 //
-// 1. Fast unit tests over the pure parsers in `finding-proof-cards.tsx`: legacy reason-only rows,
-//    double-encoded and 600-char-truncated `verification.observed`, the genuine-pair gate, and the
-//    presentation formatter that rewrites corroborator boilerplate.
-// 2. Playwright (seeded isolated server, 1280×720 + 1440×900, light + dark) over three LEGACY
-//    finding families exactly as historical runs persisted them: `signed_url_upload_policy`,
-//    `xff_ratelimit_bypass` (6 exchanges, baseline-vs-baseline trap), and a 1-hop
-//    `CompositeProofReceipt` BOLA. `KOVO_UI_SHOTS_DIR=<dir>` captures `fux-after-*.png`.
+// Playwright only (registered as `playwright-e2e` in scripts/run-fast-tests.sh). The pure parsers and
+// the fix-prompt builder are unit-tested with plain `node --test` in tests/finding-proof-cards.test.ts.
+//
+// Seeded isolated server, 1280×720 + 1440×900, light + dark, over three LEGACY finding families exactly
+// as historical runs persisted them: `signed_url_upload_policy`, `xff_ratelimit_bypass` (6 exchanges,
+// baseline-vs-baseline trap), and a 1-hop `CompositeProofReceipt` BOLA — plus the footer's
+// "Copy fix prompt" primary CTA (redacted clipboard, ▾ cURL / MCP config) beside Verify Fix.
+// `KOVO_UI_SHOTS_DIR=<dir>` captures `fux-after-*.png` and `fux-footer-*.png`.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
@@ -21,11 +22,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { after, before, describe, it } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Browser, BrowserContext, Page } from '@playwright/test'
-import {
-  classifyProofFamily, decideControlVariant, displayTitle, extractRateLimitProof, extractUploadPolicyProof, fmtTtl,
-  humanActor, humanizeCategory, parseLooseJson, presentFinding,
-} from '../src/components/run/views/finding-proof-cards.tsx'
-import { normalizeReceiptComparison, wordTruncate } from '../src/components/run/views/proof-viewers.tsx'
 import { HARDENED_NODE_FLAGS } from './app.ts'
 import { seedEnabledModelProfile } from './helpers/seed-model-profile.ts'
 
@@ -66,102 +62,7 @@ const XFF_EVIDENCE = {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Unit tests
-// ---------------------------------------------------------------------------
-
-describe('[5B] oracle evidence parsing (legacy + structured payloads)', () => {
-  it('parses objects, JSON strings, double-encoded strings and 600-char-truncated JSON without throwing', () => {
-    const ev = { a: 1, b: 'x', c: [1, 2] }
-    assert.deepEqual(parseLooseJson(ev)?.value, ev)
-    assert.deepEqual(parseLooseJson(JSON.stringify(ev))?.value, ev)
-    assert.deepEqual(parseLooseJson(JSON.stringify(JSON.stringify(ev)))?.value, ev)
-    const full = JSON.stringify(XFF_EVIDENCE)
-    const cut = parseLooseJson(full.slice(0, full.indexOf('"spoofedExchangeId"') + 24))
-    assert.equal(cut?.truncated, true)
-    assert.equal(cut?.value.origin, XF)
-    assert.deepEqual(cut?.value.baselineExchangeIds, EX_XF.slice(0, 3))
-    for (const junk of [null, undefined, 7, '', 'plain text', '[1,2]', '{', '{"a":', [1], true]) assert.doesNotThrow(() => parseLooseJson(junk))
-  })
-
-  it('XFF: the three bucket phases come from evidence, and from the reason when observed JSON was truncated', () => {
-    const receipt = (observed: unknown) => ({ receipt: { exchangeIds: EX_XF, target: { origin: XF, method: 'POST', pathAndQuery: '/v1/auth/login' } }, verification: { rule: 'xff_ratelimit_bypass', observed } })
-    for (const observed of [XFF_EVIDENCE, JSON.stringify(XFF_EVIDENCE), JSON.stringify(XFF_EVIDENCE).slice(0, 600), null]) {
-      const p = extractRateLimitProof({ reason: XFF_REASON, category: 'rate_limit_bypass' }, receipt(observed))
-      assert.deepEqual([p.baseline, p.spoofed, p.control, p.spoofedIp, p.method, p.endpointPath], [[903, 902, 901], [986, 985], 900, '198.51.100.77', 'POST', '/v1/auth/login'])
-    }
-    const bare = extractRateLimitProof({ reason: XFF_REASON }, null)
-    assert.equal(bare.endpointHost, 'api.ratelimit-fux.example', 'legacy reason-only rows still name the endpoint')
-    const none = extractRateLimitProof({ reason: 'unrelated' }, 'junk')
-    assert.deepEqual([none.baseline, none.spoofed, none.control], [[], [], null])
-  })
-
-  it('upload policy: handler, bucket and caller come from evidence or the legacy reason (codeLocations null)', () => {
-    const fromReason = extractUploadPolicyProof({ reason: UPLOAD_REASON }, null)
-    assert.equal(fromReason.handlerFile, 'dyad-sh/dyad-chat-uploader/index.js')
-    assert.equal(fromReason.handlerSymbol, null, '<anonymous> symbols are not shown')
-    assert.deepEqual([fromReason.storageHost, fromReason.bucket, fromReason.scheme, fromReason.unauthenticated], ['storage.googleapis.com', 'dyad-chat-upload', 'gcs_v4', true])
-    const ev = uploadEvidence(1_000)
-    const fromDouble = extractUploadPolicyProof({ reason: '' }, { verification: { rule: 'signed_url_upload_policy', observed: JSON.stringify(JSON.stringify(ev)) }, receipt: { target: { origin: UP, method: 'post', pathAndQuery: '/generate-upload-url?x=1' } } })
-    assert.deepEqual([fromDouble.expiresAtMs, fromDouble.policiesChecked, fromDouble.endpointHost, fromDouble.endpointPath, fromDouble.method], [1_000 + MINT_TTL_MS, 0, 'upload-logs.dyad.sh', '/generate-upload-url', 'POST'])
-    assert.equal(fmtTtl(MINT_TTL_MS), '15 min')
-  })
-
-  it('classifies families and only pairs genuine two-exchange differentials', () => {
-    assert.equal(classifyProofFamily({ category: 'unrestricted_upload' }, null, false), 'upload_policy')
-    assert.equal(classifyProofFamily({ reason: XFF_REASON }, null, false), 'xff_ratelimit')
-    assert.equal(classifyProofFamily({}, { verification: { rule: 'signed_url_upload_policy' } }, false), 'upload_policy')
-    assert.equal(classifyProofFamily({ reason: COMPOSITE_REASON }, null, false), 'access_chain')
-    assert.equal(classifyProofFamily({ category: 'broken-access-control' }, null, true), 'access_chain')
-    assert.equal(classifyProofFamily({ category: 'broken-access-control', reason: 'Variant differed.' }, null, false), 'differential')
-    const statusOf = () => 200
-    const steps = { stepStatuses: [{ role: 'control', status: 200 }, { role: 'probe', status: 200 }] }
-    // XFF: even with step roles and six resolvable exchanges, never a Control | Variant pair.
-    assert.deepEqual(decideControlVariant({ family: 'xff_ratelimit', diff: steps, proofReceipt: null, exchangeIds: EX_XF, statusOf }), { show: false, pair: null })
-    assert.deepEqual(decideControlVariant({ family: 'differential', diff: null, proofReceipt: { receipt: { exchangeIds: EX_XF } }, exchangeIds: [], statusOf }), { show: false, pair: null }, 'a 6-exchange burst is not baseline-vs-baseline paired')
-    assert.deepEqual(decideControlVariant({ family: 'differential', diff: null, proofReceipt: null, exchangeIds: EX_UP, statusOf }).pair, EX_UP)
-    assert.equal(decideControlVariant({ family: 'differential', diff: null, proofReceipt: null, exchangeIds: EX_UP, statusOf: () => undefined }).show, false, 'unresolved exchanges never render placeholder cells')
-    assert.equal(decideControlVariant({ family: 'access_chain', diff: steps, proofReceipt: null, exchangeIds: EX_BO, statusOf }).show, true)
-    assert.equal(decideControlVariant({ family: 'access_chain', diff: null, proofReceipt: null, exchangeIds: EX_UP, statusOf }).show, false)
-    const cmp = normalizeReceiptComparison({ diff: steps, proofReceipt: { verification: { rule: 'xff_ratelimit_bypass' } } })
-    assert.equal(cmp.paired, false, 'policy / multi-phase oracles never pair in the receipt view either')
-    assert.equal(normalizeReceiptComparison({ control: {}, variant: {} }).paired, false, 'two unresolved exchanges are not a pair')
-  })
-
-  it('presentation formatter rewrites legacy boilerplate into plain English (never null/undefined copy)', () => {
-    const up = presentFinding({ title: 'unbounded gcs_v4 upload URL minted by POST /generate-upload-url', impact: 'unbounded gcs_v4 upload URL minted by POST /generate-upload-url', remediation: GENERIC_REMEDIATION, recheck: GENERIC_RECHECK, reason: UPLOAD_REASON }, 'upload_policy', { upload: extractUploadPolicyProof({ reason: UPLOAD_REASON }, null) })
-    assert.ok(up.title.startsWith('Unbounded'))
-    assert.match(up.summary, /^An unauthenticated caller can mint a GCS v4 signed URL for storage\.googleapis\.com\/dyad-chat-upload with no file-size limit/)
-    assert.ok(up.impact && up.impact !== up.title && /file-size limit/.test(up.impact))
-    assert.match(up.remediation ?? '', /content-length-range/)
-    assert.doesNotMatch(up.recheck ?? '', /confirmation-kernel/)
-    const xf = presentFinding({ title: 'x', reason: XFF_REASON }, 'xff_ratelimit', { rateLimit: extractRateLimitProof({ reason: XFF_REASON }, null) })
-    assert.match(xf.summary, /quota 986 instead of 900/)
-    const bo = presentFinding({ title: 'broken object-level authorization', impact: 'broken object-level authorization', reason: COMPOSITE_REASON }, 'access_chain', { steps: 1, claimedImpact: 'User B received User A’s private search results.' })
-    assert.equal(bo.reasonIsMachine, true)
-    assert.doesNotMatch(bo.summary, /CompositeProofReceipt/)
-    const plain = presentFinding({ title: 'Reflected XSS', reason: 'Variant reflected the canary. Control did not.', impact: 'Session theft.' }, 'differential')
-    assert.deepEqual([plain.summary, plain.impact, plain.reasonIsMachine], ['Variant reflected the canary.', 'Session theft.', false])
-    for (const v of [up, xf, bo, plain, presentFinding({}, 'differential')]) {
-      for (const s of Object.values(v)) if (typeof s === 'string') assert.ok(!/\bundefined\b|\bnull\b/.test(s), s)
-    }
-  })
-
-  it('titles, categories and actors are humanized; word-aware truncation never exceeds the budget', () => {
-    assert.equal(displayTitle('broken object-level authorization on /v1'), 'Broken object-level authorization on /v1')
-    assert.equal(displayTitle('Already Capitalized'), 'Already Capitalized')
-    assert.equal(displayTitle(null), '')
-    assert.deepEqual(['unrestricted_upload', 'rate_limit_bypass', 'broken-access-control', 'Transport security', 'some_new_class', null].map(humanizeCategory),
-      ['Unrestricted upload', 'Rate-limit bypass', 'Access control', 'Transport security', 'Some new class', '—'])
-    assert.deepEqual(['anon', 'user_b', 'tenant_a_member', '', null].map(humanActor), ['Unauthenticated', 'User B', 'Tenant A member', null, null])
-    for (const s of ['Variant response carried sibling-tenant invoice line items while the control response was denied', 'z'.repeat(200), 'a b '.repeat(40)]) {
-      const t = wordTruncate(s, 64)
-      assert.ok(t.length <= 64 && t.includes('…'), t)
-    }
-  })
-})
-
-// ---------------------------------------------------------------------------
-// 2. Playwright
+// Playwright
 // ---------------------------------------------------------------------------
 
 const SYSTEM_CHROMIUM = ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable']
@@ -386,6 +287,9 @@ async function geometryOffenders(page: Page): Promise<string[]> {
       'main', 'aside[aria-label="Inspector"]', 'aside[aria-label="Inspector"] .overflow-auto', '[data-slot="verdict-card"]',
       '[data-slot="upload-policy-card"]', '[data-slot="ratelimit-card"]', '[data-slot="access-sequence-card"]', '[data-slot="dag-rail"]',
       '[data-slot="repro-block"]', '[data-slot="repro-curl"]', '[data-slot="receipt-tree"]', '[data-slot="json-tree"]', '[data-slot="proof-internals"]',
+      // The split CTA anchor is not listed: its open `▾` popover is absolutely positioned above it by design;
+      // the menu itself, the footer and the inspector still catch any real overflow.
+      '[data-slot="pane-footer"]', '[data-slot="copy-menu"]',
     ].join(', ')
     for (const el of document.querySelectorAll(sel)) {
       if (visible(el) && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== 'auto') {
@@ -504,6 +408,8 @@ describe('5B findings UX rendered DOM + geometry (Playwright)', () => {
     assert.match(title, /^[A-Z]/, `${label}: title is capitalized (${title})`)
     const verify = await aside.getByTestId('verify-fix').boundingBox()
     assert.ok(verify && verify.y >= 0 && verify.y + verify.height <= combo.height, `${label}: Verify Fix above the fold: ${JSON.stringify(verify)}`)
+    const promptBtn = await aside.getByRole('button', { name: 'Copy fix prompt' }).boundingBox()
+    assert.ok(promptBtn && promptBtn.y >= 0 && promptBtn.y + promptBtn.height <= combo.height && promptBtn.x + promptBtn.width <= combo.width, `${label}: Copy fix prompt above the fold: ${JSON.stringify(promptBtn)}`)
     for (const o of await geometryOffenders(page)) offenders.push(`${label}: ${o}`)
     return offenders
   }
@@ -651,6 +557,115 @@ describe('5B findings UX rendered DOM + geometry (Playwright)', () => {
       assert.ok(!/unrestricted_upload|rate_limit_bypass/.test(main), 'no raw snake_case categories in the list')
       assert.deepEqual(await geometryOffenders(page), [])
     } finally { await ctx.close() }
+  })
+
+  for (const combo of COMBOS) {
+    it(`footer: Copy fix prompt (primary) + Verify Fix (secondary) fit above the fold at ${size(combo)} ${combo.theme}`, { timeout: 60_000 * CI_MULT }, async t => {
+      if (skip || !seeded) { t.skip(skip ?? 'not seeded'); return }
+      const { page, ctx } = await open(combo, findingPath('f-xff'))
+      try {
+        const aside = inspector(page)
+        await aside.locator('[data-slot="ratelimit-card"]').waitFor({ state: 'visible' })
+        const footer = aside.locator('[data-slot="pane-footer"]')
+        const promptBtn = footer.getByRole('button', { name: 'Copy fix prompt' })
+        const verifyBtn = footer.getByTestId('verify-fix')
+        await promptBtn.waitFor({ state: 'visible' })
+        await verifyBtn.waitFor({ state: 'visible' })
+        const geo = await footer.evaluate(el => {
+          const box = (q: string) => { const n = el.querySelector<HTMLElement>(q)!; const r = n.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, sh: n.scrollHeight, ch: n.clientHeight, sw: n.scrollWidth, cw: n.clientWidth, cls: n.className } }
+          return { footer: { sw: el.scrollWidth, cw: el.clientWidth, right: el.getBoundingClientRect().right }, prompt: box('[data-testid="copy-primary"]'), chev: box('[data-testid="copy-menu"]'), verify: box('[data-testid="verify-fix"]') }
+        })
+        assert.ok(geo.footer.sw <= geo.footer.cw, `footer has no horizontal overflow: ${JSON.stringify(geo.footer)}`)
+        for (const k of ['prompt', 'chev', 'verify'] as const) {
+          const b = geo[k]
+          assert.ok(b.sh <= b.ch + 2 && b.sw <= b.cw + 2, `${k} is not clipped: ${JSON.stringify(b)}`)
+          assert.ok(b.y >= 0 && b.y + b.h <= combo.height && b.x + b.w <= geo.footer.right + 0.5, `${k} is above the fold inside the footer: ${JSON.stringify(b)}`)
+        }
+        assert.ok(Math.abs(geo.prompt.y - geo.verify.y) < 1 && geo.verify.x >= geo.chev.x + geo.chev.w, 'Verify Fix sits on the same row, right beside the split CTA')
+        assert.ok(geo.prompt.cls.includes('bg-accent') && geo.chev.cls.includes('bg-accent'), 'Copy fix prompt split is the filled primary action')
+        assert.ok(!geo.verify.cls.includes('bg-accent'), 'Verify Fix is the secondary action')
+        assert.equal((await promptBtn.innerText()).trim(), 'Copy fix prompt')
+        assert.deepEqual(await geometryOffenders(page), [])
+        if (combo.width === 1440 && combo.theme === 'light' || combo.width === 1280 && combo.theme === 'dark') {
+          await aside.getByTestId('copy-menu').click()
+          const menu = aside.locator('[data-slot="copy-menu"]')
+          await menu.waitFor({ state: 'visible' })
+          const [mb, ab] = [await menu.boundingBox(), await aside.boundingBox()]
+          assert.ok(mb && ab && mb.x >= ab.x && mb.x + mb.width <= ab.x + ab.width && mb.y >= 0 && mb.y + mb.height <= combo.height, `open copy menu stays inside the inspector: ${JSON.stringify({ mb, ab })}`)
+          assert.deepEqual(await geometryOffenders(page), [], 'open copy menu introduces no overflow or clipped items')
+          await shot(page, `fux-footer-${combo.theme}-${combo.width}`)
+          await page.keyboard.press('Escape')
+        }
+      } finally { await ctx.close() }
+    })
+  }
+
+  it('footer: Copy fix prompt copies a redacted Markdown prompt; ▾ menu offers Copy as cURL and Copy MCP config', { timeout: 90_000 * CI_MULT }, async t => {
+    if (skip || !seeded) { t.skip(skip ?? 'not seeded'); return }
+    const readClip = (page: Page) => page.evaluate(() => navigator.clipboard.readText())
+    {
+      const { page, ctx } = await open(COMBOS[0]!, findingPath('f-xff'), { clipboard: true })
+      try {
+        const aside = inspector(page)
+        await aside.locator('[data-slot="ratelimit-card"]').waitFor({ state: 'visible' })
+        await page.evaluate(() => navigator.clipboard.writeText(''))
+        const promptBtn = aside.getByTestId('copy-primary')
+        await promptBtn.click()
+        await page.waitForFunction(async () => (await navigator.clipboard.readText()).startsWith('# Fix: '))
+        await aside.locator('[data-testid="copy-primary"] [data-slot="copy-morph"][data-copied]').waitFor({ state: 'attached' })
+        assert.match(await promptBtn.innerText(), /Copied/)
+        const md = await readClip(page)
+        for (const want of [
+          '# Fix: X-Forwarded-For spoofing resets the login rate limit', '| Affected endpoint | `POST /v1/auth/login` |', '| Origin | https://api.ratelimit-fux.example |',
+          '903 → 902 → 901', '986 → 985', '## Reproduction (redacted cURL)', "curl -i -X 'POST' 'https://api.ratelimit-fux.example/v1/auth/login'",
+          '198.51.100.77', '## Required fix', 'trusted proxies', '## Acceptance criteria', 'Verify Fix', 'kovo_verify_fix', '| Category | Rate-limit bypass |',
+        ]) assert.ok(md.includes(want), `fix prompt includes ${JSON.stringify(want)}:\n${md}`)
+        assert.ok(!md.includes('canary-token'), 'authorization bearer token is redacted')
+        assert.match(md, /authorization: \[redacted\]/i)
+        assert.ok(!/\bundefined\b|\bnull\b/.test(md))
+        assert.equal(await page.getByTestId('toast-region').filter({ hasText: /Copied/ }).count(), 0, 'no global copy toast')
+
+        await aside.getByTestId('copy-menu').click()
+        const menu = aside.locator('[data-slot="copy-menu"]')
+        await menu.waitFor({ state: 'visible' })
+        const items = await menu.getByRole('menuitem').allInnerTexts()
+        assert.ok(items.includes('Copy as cURL') && items.includes('Copy MCP config'), `menu items: ${items.join(', ')}`)
+        const mb = await menu.boundingBox()
+        assert.ok(mb && mb.y >= 0 && mb.x >= 0 && mb.x + mb.width <= 1280 && mb.y + mb.height <= 720, `menu inside viewport: ${JSON.stringify(mb)}`)
+        await menu.getByRole('menuitem', { name: 'Copy MCP config' }).click()
+        await page.waitForFunction(async () => (await navigator.clipboard.readText()).includes('mcpServers'))
+        assert.deepEqual(JSON.parse(await readClip(page)), { mcpServers: { kovo: { command: 'npx', args: ['-y', '@kovo-sh/cli', 'mcp'] } } })
+
+        await aside.getByTestId('copy-menu').click()
+        await aside.getByRole('menuitem', { name: 'Copy as cURL' }).click()
+        await page.waitForFunction(async () => (await navigator.clipboard.readText()).startsWith('curl'))
+        assert.ok(!(await readClip(page)).includes('canary-token'), 'cURL clipboard export is redacted')
+      } finally { await ctx.close() }
+    }
+    {
+      const { page, ctx } = await open(COMBOS[2]!, findingPath('f-bola'), { clipboard: true })
+      try {
+        const aside = inspector(page)
+        await aside.locator('[data-slot="access-sequence-card"]').waitFor({ state: 'visible' })
+        await aside.getByTestId('copy-primary').click()
+        await page.waitForFunction(async () => (await navigator.clipboard.readText()).startsWith('# Fix: '))
+        const md = await readClip(page)
+        assert.ok(md.includes('Step 1 · User B: `POST /v1/tools/web-search` → 200 OK'), md)
+        assert.ok(!md.includes('canary-session-cookie-value'), 'session cookie is redacted')
+        assert.ok(!md.includes('CompositeProofReceipt'), 'machine verdict copy stays out of the prompt')
+      } finally { await ctx.close() }
+    }
+    {
+      const { page, ctx } = await open(COMBOS[2]!, findingPath('f-upload'), { clipboard: true })
+      try {
+        const aside = inspector(page)
+        await aside.locator('[data-slot="upload-policy-card"]').waitFor({ state: 'visible' })
+        await aside.getByTestId('copy-primary').click()
+        await page.waitForFunction(async () => (await navigator.clipboard.readText()).startsWith('# Fix: '))
+        const md = await readClip(page)
+        for (const want of ['`dyad-sh/dyad-chat-uploader/index.js`', '`storage.googleapis.com/dyad-chat-upload`', 'content-length-range', 'Unauthenticated']) assert.ok(md.includes(want), `upload prompt includes ${want}`)
+      } finally { await ctx.close() }
+    }
   })
 
   it('no page errors across 5B views', t => {
