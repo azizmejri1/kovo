@@ -105,6 +105,12 @@ npx @kovo-sh/cli scan --origin https://staging.example.com --fail-on high --sari
 
 `kovo login` creates a new sign-in link, `kovo runs list|inspect|export` browses results, and `kovo down` stops the stack without deleting your data. See [packages/cli/README.md](packages/cli/README.md) for details.
 
+To work on findings from a coding agent, register the CLI's MCP server. It provides `kovo_list_findings`, `kovo_get_finding`, `kovo_verify_fix`, and `kovo_triage_finding`, and it redacts secrets from every result. For Cursor, Windsurf, and Antigravity setup, see [Coding agents (MCP)](packages/cli/README.md#coding-agents-mcp).
+
+```sh
+claude mcp add kovo -- npx -y @kovo-sh/cli mcp   # Claude Code; uses the session from `kovo login`
+```
+
 #### Option B — Run from source
 
 Requires **Node.js 24.13.1+** and a local Docker daemon for isolated `--network=none` worker containers:

@@ -9,11 +9,11 @@
 //   - Health: unauthenticated `GET /health` -> 200 `ok`.
 //   - Pairing: authenticated `POST /_kovo/auth/pairing-link` -> `{ url, expiresAt, ttlSeconds }`.
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { isAbsolute, join, resolve } from 'node:path'
 import { httpRequest } from './http.mjs'
 import { CliError, redactSecrets } from './util.mjs'
-import { SERVER_FN_METHODS, decodeNode, encodePayload, serverFnId } from './wire.mjs'
+import { SERVER_FN_METHODS, SERVER_FN_MODULES, decodeNode, encodePayload, serverFnId } from './wire.mjs'
 
 export const DEFAULT_URL = 'http://127.0.0.1:8000'
 export const SESSION_FILE = 'session.json'
@@ -163,14 +163,30 @@ export async function mintPairingLink(ctx, conn) {
   return { url: body.url, expiresAt: body.expiresAt, ttlSeconds: body.ttlSeconds }
 }
 
+/**
+ * Server functions defined outside `src/actions.ts` (TanStack Start hashes the defining module into the id,
+ * so these need their own module path). `triageFindingAction` lives in `src/actions-triage.ts`.
+ */
+export const EXTRA_SERVER_FNS = Object.freeze({
+  triageFindingAction: Object.freeze({ module: 'src/actions-triage.ts', method: 'POST' }),
+})
+
+/** `{ id, method, module }` for a known Kovo server function, or `null`. */
+export function resolveServerFn(name) {
+  if (Object.hasOwn(SERVER_FN_METHODS, name)) return { id: serverFnId(name), method: SERVER_FN_METHODS[name], module: SERVER_FN_MODULES[name] }
+  const extra = Object.hasOwn(EXTRA_SERVER_FNS, name) ? EXTRA_SERVER_FNS[name] : undefined
+  return extra ? { id: serverFnId(name, extra.module), method: extra.method, module: extra.module } : null
+}
+
 /** Call a Kovo server function by name and return its decoded `result`. */
 export async function rpcCall(ctx, conn, name, data) {
   requireToken(conn)
-  const method = SERVER_FN_METHODS[name]
-  if (!method) throw new CliError(`Unknown Kovo RPC method ${name}.`)
+  const fn = resolveServerFn(name)
+  if (!fn) throw new CliError(`Unknown Kovo RPC method ${name}.`)
+  const { method } = fn
   const request = ctx.request ?? httpRequest
   const payload = JSON.stringify(encodePayload({ data }))
-  const base = `${conn.url}/_serverFn/${serverFnId(name)}`
+  const base = `${conn.url}/_serverFn/${fn.id}`
   const headers = {
     ...hostHeaders(conn),
     accept: 'application/json',
@@ -226,4 +242,37 @@ function modelHint(message) {
   return /MODEL_REQUIRED/.test(String(message))
     ? 'Configure an AI model in Kovo Settings first (open the link from `kovo login`).'
     : undefined
+}
+
+// --- Findings Web-RPC helpers (used by `kovo mcp`) ------------------------------------------------
+// Every helper is a thin wrapper over a real production server function; none invents a route.
+
+/** `workspaceData` -> `{ projects, recentRuns }` (projects carry `latestRun`; recentRuns is newest-first). */
+export async function listWorkspace(ctx, conn) {
+  const ws = await rpcCall(ctx, conn, 'workspaceData', undefined)
+  return {
+    projects: Array.isArray(ws?.projects) ? ws.projects : [],
+    recentRuns: Array.isArray(ws?.recentRuns) ? ws.recentRuns : [],
+  }
+}
+
+/** `runData({ runId })` -> bounded run projection (run, findings, replaySpecs, retestRuns, assignments, ...). */
+export function getRunData(ctx, conn, runId) {
+  return rpcCall(ctx, conn, 'runData', { runId })
+}
+
+/** Queue a one-click Verify Fix replay retest: `commandRun({ action: 'retest_finding' })`. */
+export function retestFinding(ctx, conn, { runId, findingId }) {
+  return rpcCall(ctx, conn, 'commandRun', { requestId: randomUUID(), runId, action: 'retest_finding', findingId })
+}
+
+/** Operator triage: `triageFindingAction({ runId, findingId, status?, severityOverride?, notes? })` -> TriagedFinding. */
+export function triageFinding(ctx, conn, { runId, findingId, status, severityOverride, notes }) {
+  return rpcCall(ctx, conn, 'triageFindingAction', {
+    runId,
+    findingId,
+    ...(status !== undefined ? { status } : {}),
+    ...(severityOverride !== undefined ? { severityOverride } : {}),
+    ...(notes !== undefined ? { notes } : {}),
+  })
 }

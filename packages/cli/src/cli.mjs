@@ -2,6 +2,7 @@
 //   0 = success; 1 = error / timeout / auth failure / failed checks; 2 = scan found verified findings >= --fail-on.
 import { parseArgs } from 'node:util'
 import { runDoctor } from './doctor.mjs'
+import { cmdMcp } from './mcp.mjs'
 import { cmdRunsExport, cmdRunsInspect, cmdRunsList, cmdScan } from './runs.mjs'
 import { cmdDown, cmdLogin, cmdLogs, cmdStatus, cmdUp } from './stack.mjs'
 import { CliError, createContext, redactSecrets } from './util.mjs'
@@ -28,6 +29,9 @@ Stack (Docker Compose: kovo + docker-proxy with EXEC=0):
 Scanning (Web-RPC against the running server):
   scan      Create a project + run for --origin URLs and wait for results
   runs      list | inspect <run-id> | export <run-id>
+
+Coding agents:
+  mcp       Serve Kovo findings to Claude Code, Cursor, Windsurf, … as an MCP server (stdio)
 
 Options:
   -h, --help       Show help (also: kovo <command> --help)
@@ -138,6 +142,26 @@ Exit codes: 0 complete with no verified findings >= --fail-on · 2 verified find
   kovo runs export <run-id> [--format sarif|markdown|json] [--out <path>]
 
 Common options: --url <url>, --token <hex>, --dir <path>`,
+  },
+  mcp: {
+    options: { ...DIR, ...CONN },
+    run: cmdMcp,
+    help: `Usage: kovo mcp [--url <url>] [--token <hex>] [--dir <path>]
+
+Run a Model Context Protocol server on stdio (JSON-RPC 2.0, newline-delimited) so coding agents can
+read and act on Kovo findings over the running server's Web-RPC. stdout carries protocol messages
+only; diagnostics go to stderr. Every tool result is secret-redacted (cookies, Authorization, API keys,
+signed-URL signatures).
+
+Tools:
+  kovo_list_findings    List confirmed findings (runId | projectId | latest run; severity, status, limit)
+  kovo_get_finding      Finding detail, code locations, proof, redacted cURL repro, Markdown fix brief
+  kovo_verify_fix       Re-run the finding's replay spec server-side and report fixed / still vulnerable
+  kovo_triage_finding   Set triage status (open|confirmed_by_operator|accepted_risk|false_positive|fixed) + note
+
+Session: --url/--token, KOVO_URL/KOVO_TOKEN, or <home>/session.json from \`kovo login\` (mode 0600).
+
+Example (Claude Code):  claude mcp add kovo -- npx -y @kovo-sh/cli mcp`,
   },
 }
 
