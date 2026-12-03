@@ -623,11 +623,20 @@ export function resolveWhiteBoxHypothesisCap(input: {
 /**
  * v10 obligation-scaled white-box hypothesis cap: unsatisfied data-access obligations are code-audit work the
  * repo-scaled 10..30 cap would otherwise starve, so the cap grows with them (`base + obligations`) up to a default
- * ceiling of 80 (`KOVO_WB_MAX_OBLIGATION_HYPOTHESES`, hard OOM ceiling 150), bounded by `budgetUsd * 6` when a run
- * budget is known. An explicit caller cap or `KOVO_WB_MAX_HYPOTHESES` always wins (operator intent). `truncated`
- * is structured truncation telemetry: obligations existed beyond the resolved cap.
+ * ceiling of 80 (`KOVO_WB_MAX_OBLIGATION_HYPOTHESES`, hard OOM ceiling 150), bounded by `budgetUsd * 16` when a run
+ * budget is known (`$3.50` -> 56, `$5.00` reaches the 80 ceiling; the old `* 6` clamped every large monorepo to 21 at
+ * `$3.50`). An explicit caller cap or `KOVO_WB_MAX_HYPOTHESES` always wins (operator intent). `truncated` is structured
+ * truncation telemetry: obligations existed beyond the resolved cap.
  */
-export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, perUsd: 6, ceiling: 80 } as const
+export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_DEFAULTS = { perObligation: 1, perUsd: 16, ceiling: 80 } as const
+/**
+ * v10 balanced white-box evidence quotas (`deduplicateAndSelectDossiers`): when the candidate pool overflows a cap of at
+ * least `minCap`, reserve up to `siblingRbacShare * cap` slots for `sibling_diff` / role-premise RBAC policy leads and up
+ * to `llmAuditShare * cap` for LLM shard dossiers, so high-volume `data_access_obligation` dossiers can never evict whole
+ * evidence classes. Reservations are bounded by the bucket's size: unused capacity always flows back to the other
+ * buckets, so single-bucket pools (and pools that fit the cap) lose zero slots.
+ */
+export const WHITEBOX_EVIDENCE_QUOTA_DEFAULTS = { minCap: 6, siblingRbacShare: 0.25, llmAuditShare: 0.25 } as const
 export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_HARD_CEILINGS = { maxHypotheses: 150 } as const
 export const WHITEBOX_OBLIGATION_HYPOTHESIS_CAP_ENV_KEYS = { ceiling: 'KOVO_WB_MAX_OBLIGATION_HYPOTHESES' } as const
 

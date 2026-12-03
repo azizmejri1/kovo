@@ -4,7 +4,7 @@
  * org-scaled hypothesis cap, and the bounded model-turn retry. Strictly defensive QA framing; zero `RegExp`.
  */
 import type { InvestigatorAction, Option7TurnDriver } from './option7-coordinator.ts'
-import { resolveObligationScaledHypothesisCap, resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor, WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS } from '../run-safety-budgets.ts'
+import { resolveObligationScaledHypothesisCap, resolveWhiteBoxHypothesisCap, selectWithPerKeyFloor, WHITEBOX_EVIDENCE_QUOTA_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_DEFAULTS, WHITEBOX_HYPOTHESIS_CAP_ENV_KEYS } from '../run-safety-budgets.ts'
 import type { CodeGuidedHypothesis, HypothesisEvidenceSource, VerificationHint } from './whitebox-app-auditor.ts'
 import { dossierLocationKey } from './whitebox-shard-paths.ts'
 
@@ -36,7 +36,7 @@ export function xffRateLimitVerificationHint(method: string, pathTemplate: strin
 
 /** Minimal dossier shape ranked by {@link compareDossiersDeterministicFirst} (CodeAuditHypothesis + optional WB-1 fields). */
 export interface RankableDossier {
-  readonly priority?: number
+  readonly priority?: number; readonly method?: string; readonly pathTemplate?: string
   readonly evidenceSource?: HypothesisEvidenceSource; readonly anomalyKind?: string; readonly authStrength?: string
 }
 
@@ -44,6 +44,16 @@ export interface RankableDossier {
 export function dossierEvidenceTier(h: RankableDossier): number {
   if (h.evidenceSource && h.evidenceSource in EVIDENCE_RANK) return EVIDENCE_RANK[h.evidenceSource]
   return h.anomalyKind ? EVIDENCE_RANK.sibling_diff : 0
+}
+
+/** True when the dossier is bound to a concrete live route (`method` + `pathTemplate`), i.e. directly verifiable. */
+export function isRouteBoundDossier(h: RankableDossier): boolean {
+  return Boolean(h.method && h.pathTemplate)
+}
+
+/** True for `sibling_diff` leads, including v10 P3 role-premise RBAC policy leads (`intra_tenant_rbac_bfla`). */
+export function isSiblingRbacDossier(h: { readonly evidenceSource?: HypothesisEvidenceSource; readonly rolePremise?: unknown }): boolean {
+  return h.evidenceSource === 'sibling_diff' || Boolean(h.rolePremise)
 }
 
 /** True for host-derived deterministic leads (`data_access_obligation` / `sca_config` confirmed config match / `sibling_diff` anomaly). */
@@ -63,7 +73,9 @@ function dossierSeverityRank(h: RankableDossier): number {
  * C9-A: deterministic-first dossier order (shared by selection and per-origin brief rendering):
  * 1. `sca_config` confirmed config matches; 2. `sibling_diff` by severity (critical > high > medium > low) with
  * `missing_gateway_vs_siblings` / `missing_auth_vs_siblings` (or header-presence-only guards) leading their band;
- * 3. `static_matrix` / `llm_audit` by priority. Returns 0 on full ties (callers append their own stable tie-break).
+ * 3. `static_matrix` / `llm_audit` by priority. Within a deterministic evidence + severity band, route-bound dossiers
+ * (`method` + `pathTemplate`) strictly lead unbound ones, so unbound obligations never evict directly verifiable leads.
+ * Returns 0 on full ties (callers append their own stable tie-break).
  */
 export function compareDossiersDeterministicFirst(a: RankableDossier, b: RankableDossier): number {
   const ta = dossierEvidenceTier(a), tb = dossierEvidenceTier(b)
@@ -71,6 +83,8 @@ export function compareDossiersDeterministicFirst(a: RankableDossier, b: Rankabl
   if (ta >= EVIDENCE_RANK.sibling_diff) {
     const sev = dossierSeverityRank(b) - dossierSeverityRank(a)
     if (sev !== 0) return sev
+    const routed = Number(isRouteBoundDossier(b)) - Number(isRouteBoundDossier(a))
+    if (routed !== 0) return routed
     const hopA = MISSING_GUARD_HOP_KINDS.has(a.anomalyKind ?? '') || a.authStrength === 'header_presence_only' ? 1 : 0
     const hopB = MISSING_GUARD_HOP_KINDS.has(b.anomalyKind ?? '') || b.authStrength === 'header_presence_only' ? 1 : 0
     if (hopA !== hopB) return hopB - hopA
@@ -96,6 +110,8 @@ function mergeDossierPair(prev: CodeGuidedHypothesis, next: CodeGuidedHypothesis
  * (sibling-diff anomalies, confirmed SCA x config matches): they are reserved AHEAD of LLM speculation — never starved
  * by LLM priorities or the per-app floor, and kept even when their app's shard stalled, errored, or returned 0. Multi-app runs
  * cap any one app at `maxAppShare` of the total cap while other apps still have leads waiting (relaxed only for leftovers).
+ * v10 balanced quotas ({@link WHITEBOX_EVIDENCE_QUOTA_DEFAULTS}): when the pool overflows a cap >= `minCap`, sibling /
+ * RBAC policy leads and LLM shard dossiers each keep a bounded floor so obligation volume cannot evict whole classes.
  */
 export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[], cap: number, multiApp: boolean, deterministicCount = 0): { hypotheses: CodeGuidedHypothesis[]; candidateCount: number; perApp: Record<string, number> } {
   const list: CodeGuidedHypothesis[] = [], isDet: boolean[] = [], byTitle = new Map<string, number>(), byLocRoute = new Map<string, number>()
@@ -117,11 +133,44 @@ export function deduplicateAndSelectDossiers(all: readonly CodeGuidedHypothesis[
   // Fair per-app share: no app holds > maxAppShare of the TOTAL cap while another app still has a lead waiting (det + LLM).
   const limit = Math.max(0, Math.floor(cap)), appOf = (h: CodeGuidedHypothesis): string | undefined => h.appId, perApp: Record<string, number> = {}
   const fair = { maxKeyShare: WHITEBOX_HYPOTHESIS_CAP_DEFAULTS.maxAppShare, shareBase: limit }
-  const reserved = multiApp ? selectWithPerKeyFloor(det, limit, appOf, fair) : det.slice(0, limit), rest = Math.max(0, limit - reserved.length)
+  const pick = (pool: readonly CodeGuidedHypothesis[], n: number, pre: ReadonlyMap<string, number>): CodeGuidedHypothesis[] =>
+    multiApp ? selectWithPerKeyFloor(pool, n, appOf, { ...fair, preCounts: pre }) : pool.slice(0, Math.max(0, n))
+  const quotas = resolveEvidenceQuotas(det, llm.length - demotedSca.length, limit)
+  const reserved = selectDeterministicWithRbacFloor(det, limit - quotas.llmReserve, quotas.rbacReserve, pick), rest = Math.max(0, limit - reserved.length)
   for (const h of reserved) if (h.appId) perApp[h.appId] = (perApp[h.appId] ?? 0) + 1
-  const selected = [...reserved, ...(multiApp ? selectWithPerKeyFloor(llm, rest, appOf, { ...fair, preCounts: new Map(Object.entries(perApp)) }) : llm.slice(0, rest))]
+  const selected = [...reserved, ...pick(llm, rest, new Map(Object.entries(perApp)))]
   for (const h of selected.slice(reserved.length)) if (h.appId) perApp[h.appId] = (perApp[h.appId] ?? 0) + 1
   return { hypotheses: selected.map((h, i) => ({ ...h, id: `wb_plan_${i + 1}` })), candidateCount: list.length, perApp }
+}
+
+/**
+ * Balanced quota reservations for one selection: 0 when the pool fits the cap, the cap is below `minCap`, or a bucket is
+ * absent. Each reserve is bounded by its bucket size, so unused capacity flows back to the other buckets.
+ */
+function resolveEvidenceQuotas(det: readonly CodeGuidedHypothesis[], llmShardCount: number, limit: number): { readonly rbacReserve: number; readonly llmReserve: number } {
+  const q = WHITEBOX_EVIDENCE_QUOTA_DEFAULTS
+  if (limit < q.minCap || det.length + llmShardCount <= limit) return { rbacReserve: 0, llmReserve: 0 }
+  const rbac = det.filter(isSiblingRbacDossier).length
+  // A deterministic pool made only of sibling leads needs no intra-deterministic floor (it would only reorder them).
+  const rbacReserve = rbac > 0 && rbac < det.length ? Math.min(rbac, Math.floor(limit * q.siblingRbacShare)) : 0
+  return { rbacReserve, llmReserve: Math.min(Math.max(0, llmShardCount), Math.floor(limit * q.llmAuditShare)) }
+}
+
+/**
+ * Select at most `budget` deterministic leads, first reserving `rbacFloor` slots for the best-ranked sibling / RBAC policy
+ * leads, then filling the remainder from the whole deterministic pool. Preserves the deterministic-first rank order.
+ */
+function selectDeterministicWithRbacFloor(
+  det: readonly CodeGuidedHypothesis[], budget: number, rbacFloor: number,
+  pick: (pool: readonly CodeGuidedHypothesis[], n: number, pre: ReadonlyMap<string, number>) => CodeGuidedHypothesis[],
+): CodeGuidedHypothesis[] {
+  const limit = Math.max(0, budget)
+  if (rbacFloor <= 0) return pick(det, limit, new Map())
+  const floorPicks = new Set(pick(det.filter(isSiblingRbacDossier), Math.min(rbacFloor, limit), new Map()))
+  const pre = new Map<string, number>()
+  for (const h of floorPicks) if (h.appId) pre.set(h.appId, (pre.get(h.appId) ?? 0) + 1)
+  const fill = new Set(pick(det.filter(h => !floorPicks.has(h)), limit - floorPicks.size, pre))
+  return det.filter(h => floorPicks.has(h) || fill.has(h))
 }
 
 /**

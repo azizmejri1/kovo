@@ -676,7 +676,9 @@ export async function runShardedAppAudit(input: ShardedAppAuditInput): Promise<S
   const shardError = failed.length > 0 ? `${failed.length}/${shardResults.length} app shard(s) failed: ${failed.map(r => `${r.appId} (${r.status}${r.error ? `: ${r.error}` : ''})`).join('; ')}`.slice(0, 400) : undefined
   const error = [shardError, policy.error ? `policy_model: ${policy.error}` : undefined].filter(Boolean).join('; ') || undefined
   const obligationDossiers = deterministicHypotheses.filter(h => h.evidenceSource === 'data_access_obligation').length
-  const hypothesisCap = resolveShardedHypothesisCap({ appCount: allUnits.length, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env, obligationCount: obligationDossiers })
+  // v10: promoted role-premise RBAC policy leads (`sibling_diff` + `rolePremise`) are host-derived code-audit work too, so they scale the cap.
+  const scaledDeterministicDossiers = deterministicHypotheses.filter(h => h.evidenceSource === 'data_access_obligation' || Boolean(h.rolePremise)).length
+  const hypothesisCap = resolveShardedHypothesisCap({ appCount: allUnits.length, budgetUsd: input.budgetUsd, explicit: input.maxHypotheses, env: input.env, obligationCount: scaledDeterministicDossiers })
   const merged = deduplicateAndSelectDossiers([...deterministicHypotheses, ...outcomes.flatMap(o => o.hypotheses)], hypothesisCap, allUnits.length > 1, deterministicHypotheses.length)
   const obligationsPromoted = merged.hypotheses.filter(h => h.evidenceSource === 'data_access_obligation').length
   const budgetTelemetry: ShardedAuditBudgetTelemetry = {
