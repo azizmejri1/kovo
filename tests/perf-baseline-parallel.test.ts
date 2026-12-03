@@ -1,7 +1,7 @@
 /**
  * Option C — Parallel baseline capture regression tests (`src/server/exec-recon-planner.ts`):
  * 1. `resolveBaselineCaptureConcurrency` defaults to 6 and clamps `KOVO_BASELINE_CAPTURE_CONCURRENCY` to `[1, 12]`.
- * 2. 6 uncached baseline captures (~80ms each) execute concurrently in `< 2.5x` single-host latency (not `6x` serial),
+ * 2. 6 uncached baseline captures (~80ms each) are all in flight at once and finish faster than the serial sum,
  *    while Phase-0 in-memory cached roots AND DB-persisted `GET /` roots issue 0 extra HTTP requests.
  * 3. Deterministic ordering of observations, artifacts, and `broker_exchanges` even when later hosts finish first.
  * 4. Per-host timeout / `AbortSignal` / `BrokerDenied` failures never block sibling baseline captures, and parent
@@ -114,7 +114,7 @@ describe('resolveBaselineCaptureConcurrency', () => {
 })
 
 describe('parallel baseline capture in ExecReconPlanner', () => {
-  test('runs 6 uncached hosts concurrently (< 2.5x single-host latency), issues 0 extra HTTP requests for Phase-0/DB cached hosts, and preserves deterministic order', async t => {
+  test('runs 6 uncached hosts concurrently (all in flight at once, faster than serial), issues 0 extra HTTP requests for Phase-0/DB cached hosts, and preserves deterministic order', async t => {
     const { storage } = makeStore(t)
     const cachedPhase0Origin = 'https://cached-phase0.example.invalid'
     const cachedDbOrigin = 'https://cached-db.example.invalid'
@@ -216,11 +216,15 @@ describe('parallel baseline capture in ExecReconPlanner', () => {
       })
       const elapsedMs = performance.now() - started
 
-      // Concurrency proof: 6 uncached hosts ran concurrently in < 2.5x single-host time (not ~6x serial ~495ms)
+      // Concurrency proof is structural (timer-jitter immune): all 6 uncached hosts were in flight at the same instant.
+      // The wall-clock check only backs it up: the batch must finish faster than the serial sum (~495ms). A tight
+      // `< 2.5x single-host` ceiling flaked at ~252ms under 24-way CPU contention while the run was fully concurrent.
       assert.equal(maxInFlight, 6, `expected all 6 uncached hosts in flight simultaneously, got ${maxInFlight}`)
+      const serialSumMs = [...latencyByOrigin.values()].reduce((a, b) => a + b, 0)
+      assert.ok(maxSingleHostMs < serialSumMs)
       assert.ok(
-        elapsedMs < maxSingleHostMs * 2.5,
-        `expected concurrent baseline capture (< ${maxSingleHostMs * 2.5}ms), took ${elapsedMs.toFixed(1)}ms`,
+        elapsedMs < serialSumMs,
+        `expected concurrent baseline capture (< ${serialSumMs}ms serial sum), took ${elapsedMs.toFixed(1)}ms`,
       )
 
       // Zero extra HTTP requests for cached Phase-0 and DB hosts
@@ -343,10 +347,11 @@ describe('parallel baseline capture in ExecReconPlanner', () => {
       await planner.runThreatModel(freshRun, task)
       const elapsedMs = performance.now() - started
 
+      // Structural concurrency proof (6 in flight at once) + wall-clock backstop: faster than 6 serial captures.
       assert.equal(maxInFlight, 6)
       assert.ok(
-        elapsedMs < singleHostMs * 2.5 + 200,
-        `expected runThreatModel baseline capture to run concurrently, took ${elapsedMs.toFixed(1)}ms`,
+        elapsedMs < singleHostMs * 6,
+        `expected runThreatModel baseline capture to run concurrently (< ${singleHostMs * 6}ms serial sum), took ${elapsedMs.toFixed(1)}ms`,
       )
       assert.equal(requested.length, 6)
       assert.ok(!requested.includes(cachedOrigin))
