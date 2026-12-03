@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto'
 import { and, eq } from 'drizzle-orm'
 import {
   defaultWorkerConcurrency,
-  maxWorkerConcurrency,
   type Candidate,
   type OwaspCategory,
   type ThreatModelSummary,
@@ -22,6 +21,7 @@ import {
   type NegativeEdgeReason as LedgerNegativeEdgeReason,
 } from '../../capability-ledger.ts'
 import { isClosedRootViolationStep, normalizeEndpointTemplate } from '../../core/dedup/index.ts'
+import { resolveTargetLoadPolicy } from '../../target-load-policy.ts'
 import { registerRunDisposer } from '../../run-disposers.ts'; import type { DerivedCapabilityVault } from '../../boundary/custody/derived.ts'
 import { hasDynamicIdSegment, identifierFormsForRoute, intentFamily } from '../../discovery/detectors/deterministic-engine.ts'
 import type { ExecCoordinatorTask } from '../exec-exchange.ts'
@@ -1402,13 +1402,9 @@ export type PhaseBPressureKind =
   | 'container_spawn_error'
   | 'container_pressure'
 
-/** Parse explicit operator env override (`KOVO_PHASE_B_CONCURRENCY` or `KOVO_WORKER_CONCURRENCY`). */
+/** Explicit operator env override (`KOVO_PHASE_B_CONCURRENCY` or `KOVO_WORKER_CONCURRENCY`) via `resolveTargetLoadPolicy().lanes` (DD-05). */
 export function parseEnvPhaseBConcurrencyOverride(env: NodeJS.ProcessEnv = process.env): number | undefined {
-  const raw = env.KOVO_PHASE_B_CONCURRENCY ?? env.KOVO_WORKER_CONCURRENCY
-  if (raw === undefined || raw.trim() === '') return undefined
-  const parsed = Number(raw.trim())
-  if (!Number.isFinite(parsed) || parsed <= 0) return undefined
-  return Math.max(1, Math.min(maxWorkerConcurrency, Math.floor(parsed)))
+  return resolveTargetLoadPolicy({ env }).lanes.phaseBConcurrencyOverride ?? undefined
 }
 
 export interface PhaseBConcurrencyControllerOptions {

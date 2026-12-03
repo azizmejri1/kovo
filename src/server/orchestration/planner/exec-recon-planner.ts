@@ -112,6 +112,7 @@ import type {
 } from '../../discovery/graph/program-graph.ts'
 import type { NamedSecret } from '../../redact.ts'
 import { responseReview } from '../../response-checks.ts'
+import { resolveTargetLoadPolicy, TARGET_LOAD_POLICY_DEFAULTS, TARGET_LOAD_POLICY_HARD_CEILINGS } from '../../target-load-policy.ts'
 import { availableReviewChecks, standardChecks } from '../../review-plan.ts'
 import {
   isTrustedHostControlFact,
@@ -139,21 +140,14 @@ const VALID_REFERRER_POLICIES = [
   'same-origin', 'strict-origin', 'strict-origin-when-cross-origin', 'unsafe-url',
 ] as const
 
-const BASELINE_CAPTURE_CONCURRENCY = 6
+const BASELINE_CAPTURE_CONCURRENCY = TARGET_LOAD_POLICY_DEFAULTS.baselineCaptureConcurrency
 const BASELINE_CAPTURE_MIN_CONCURRENCY = 1
-const BASELINE_CAPTURE_MAX_CONCURRENCY = 12
+const BASELINE_CAPTURE_MAX_CONCURRENCY = TARGET_LOAD_POLICY_HARD_CEILINGS.baselineCaptureConcurrency
 const BASELINE_CAPTURE_TIMEOUT_MS = 8_000
 
-/** Parse and clamp `KOVO_BASELINE_CAPTURE_CONCURRENCY` to `[1, 12]` (default `6`). */
+/** `KOVO_BASELINE_CAPTURE_CONCURRENCY` clamped to `[1, 12]` (default `6`) via `resolveTargetLoadPolicy().lanes` (DD-05). */
 function resolveBaselineCaptureConcurrency(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env.KOVO_BASELINE_CAPTURE_CONCURRENCY
-  if (raw === undefined || raw.trim() === '') return BASELINE_CAPTURE_CONCURRENCY
-  const parsed = Number(raw.trim())
-  if (!Number.isFinite(parsed)) return BASELINE_CAPTURE_CONCURRENCY
-  return Math.max(
-    BASELINE_CAPTURE_MIN_CONCURRENCY,
-    Math.min(BASELINE_CAPTURE_MAX_CONCURRENCY, Math.floor(parsed)),
-  )
+  return resolveTargetLoadPolicy({ env }).lanes.baselineCaptureConcurrency
 }
 
 function buildObservationFromHeaders(

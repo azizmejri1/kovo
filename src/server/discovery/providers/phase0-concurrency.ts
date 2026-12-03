@@ -11,33 +11,14 @@
  *   - `runBoundedPool` is the shared lane runner for inner pools (seed paths, JS chunks, ...).
  *   - `createPhase0Semaphore` bounds a shared scarce resource (browser contexts) across origin lanes.
  *
- * Limits come from `TARGET_LOAD_POLICY_DEFAULTS` / `TARGET_LOAD_POLICY_HARD_CEILINGS` so the
- * policy snapshot (`resolveTargetLoadPolicy().lanes`) and the live Phase-0 pool never drift.
+ * Lane counts come from the single authoritative `resolveTargetLoadPolicy().lanes` (DD-05), so the
+ * policy snapshot and the live Phase-0 pool can never drift.
  */
-import { TARGET_LOAD_POLICY_DEFAULTS, TARGET_LOAD_POLICY_HARD_CEILINGS } from '../../target-load-policy.ts'
+import { resolveTargetLoadPolicy, TARGET_LOAD_POLICY_ENV_KEYS } from '../../target-load-policy.ts'
 
-function parseClampedLaneEnv(envValue: string | undefined, fallback: number, ceiling: number): number {
-  const parsed = Number.parseInt((envValue ?? '').trim(), 10)
-  if (Number.isFinite(parsed) && parsed > 0) return Math.max(1, Math.min(parsed, ceiling))
-  return fallback
-}
-
-/** Phase-0 origin lanes: `KOVO_PHASE0_ORIGIN_CONCURRENCY` (clamped `1..12`), default 6. */
+/** Phase-0 origin lanes: `KOVO_PHASE0_ORIGIN_CONCURRENCY` (clamped `1..12`), default 6 — via `resolveTargetLoadPolicy().lanes`. */
 export function resolvePhase0OriginConcurrency(envValue = process.env.KOVO_PHASE0_ORIGIN_CONCURRENCY): number {
-  return parseClampedLaneEnv(
-    envValue,
-    TARGET_LOAD_POLICY_DEFAULTS.phase0OriginConcurrency,
-    TARGET_LOAD_POLICY_HARD_CEILINGS.phase0OriginConcurrency,
-  )
-}
-
-/** Phase-0 browser lanes shared across origins: `KOVO_PHASE0_BROWSER_CONCURRENCY` (clamped `1..4`), default 3. */
-export function resolvePhase0BrowserConcurrency(envValue = process.env.KOVO_PHASE0_BROWSER_CONCURRENCY): number {
-  return parseClampedLaneEnv(
-    envValue,
-    TARGET_LOAD_POLICY_DEFAULTS.phase0BrowserConcurrency,
-    TARGET_LOAD_POLICY_HARD_CEILINGS.phase0BrowserConcurrency,
-  )
+  return resolveTargetLoadPolicy({ env: { [TARGET_LOAD_POLICY_ENV_KEYS.phase0OriginConcurrency]: envValue } }).lanes.phase0OriginConcurrency
 }
 
 /**
