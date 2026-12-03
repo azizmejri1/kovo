@@ -451,7 +451,8 @@ export function selectScaFixedVersion(fixedVersion: string | null | undefined, i
   return (stable.length > 0 ? ascending(stable)[0] : above.length > 0 ? ascending(above)[0] : ascending(pool).at(-1))!.text
 }
 
-function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): IndexedHostScaLead[] {
+/** Exported for hermetic tests (severity / alias propagation); production callers stay inside this module. */
+export function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): IndexedHostScaLead[] {
   const out: IndexedHostScaLead[] = []
   const seen = new Set<string>()
   for (const res of results) {
@@ -503,6 +504,8 @@ function extractScaLeadsFromResults(results: readonly ScaCorrelationResult[]): I
             expectedRoutePattern: route.path,
             basePath: res.basePath || null,
             expectedMethod,
+            // V10-P1: carry the advisory's true severity so critical/high leads never collapse to the `medium` default.
+            severity: lead.severity,
           },
         })
       }

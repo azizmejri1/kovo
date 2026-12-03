@@ -22,6 +22,7 @@ import {
   evaluateModernSaasCorroboration, normalizeScaAdvisorySeverity,
   type HostRecordedExchange, type HostScaLeadRecord, type ModernSaasCorroboratorHost,
 } from '../src/server/verify/inline/modern-saas-corroborator.ts'
+import { extractScaLeadsFromResults } from '../src/server/v9/corroborated-verify.ts'
 import { rankWave2Candidates, WAVE2_BOOST_WEIGHTS, wave2BoostOf, wave2WhiteboxSignal, type Wave2CandidateInput } from '../src/server/v9/wave2-priority.ts'
 import type { CodeAuditHypothesis, CrownJewelAsset } from '../src/server/v9/asset-triage.ts'
 
@@ -96,6 +97,14 @@ test('positive: production import of the vulnerable subpath -> imported_subpath 
   assert.equal(low.severity, 'low', 'reachable low advisory keeps its low rating')
   assert.equal(low.matchStrength, 'dependency_only', 'low-severity advisories stay inventory-only (no live probe budget)')
   assert.deepEqual(low.candidateRoutes, [])
+
+  // Host lead extraction forwards the advisory's own severity (critical/high never collapse to the `medium` default).
+  for (const severity of ['high', 'critical'] as const) {
+    const res = await scanAndCorrelateAppSca(root, { catalog: [subpathAdvisory(severity)], trivy: 'off' })
+    const hostLeads = extractScaLeadsFromResults([res]).filter(l => l.record.advisoryId === SUBPATH_ADVISORY)
+    assert.ok(hostLeads.length > 0, `${severity}: host lead extracted`)
+    for (const l of hostLeads) assert.equal(l.record.severity, severity, `${severity}: host lead keeps the true advisory severity`)
+  }
 }))
 
 test('generic framework advisories are never bound to unrelated mounted routes (no any-route fallback)', withRepo(async root => {
