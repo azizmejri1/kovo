@@ -1,0 +1,184 @@
+{
+  "id": "mk-c4b-xml-duplicate-tag-smuggle-fp",
+  "side": "fp",
+  "source": "adversarial_regression",
+  "archetype": "mk-c4b-xml-duplicate-tag-header-fallback-smuggle",
+  "description": "Cut C4b fail-closed regression FP (src/server/proof-receipt.ts extractRequestParamValue): an XML boolean-differential carrier with duplicate `<id>` elements and a decoy `id` request header must fail closed rather than taking the first XML tag or falling back to request headers.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "sqli_status",
+      "boolean_differential",
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential over XML carrier with duplicate target tags",
+    "impact": "Ambiguous duplicate XML parameter elements must fail closed during request parameter extraction.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli_status",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "XML parameter boolean differential with duplicate tags"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "xb1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><id>1</id><id>2</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "xt1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "tautology",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><id>1</id><id>9</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "xf1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><id>1</id><id>999</id></req>",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    },
+    {
+      "id": "xb2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><id>1</id><id>2</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "xt2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "tautology",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><id>1</id><id>9</id></req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "xf2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml",
+        "id": "1"
+      },
+      "requestJson": "<req><id>1</id><id>999</id></req>",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "sqli_status",
+    "param": "id",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/xml-items",
+    "claimedDelta": "Duplicate XML parameter tags must fail closed without falling back to request headers."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "injection",
+      "probeExchangeId": "xf1",
+      "controlExchangeIds": [
+        "xb1",
+        "xt1"
+      ]
+    }
+  ]
+}

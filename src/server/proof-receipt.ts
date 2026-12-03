@@ -2733,17 +2733,8 @@ export interface EvaluatedExpressionProbeCheck {
   readonly challenge: HostMintedExpressionChallenge | null
 }
 
-/**
- * R4-C-2: Single authoritative kernel primitive for host-minted expression evaluation verification.
- * Shared by `verifyEvaluatedExpression()` (`proof-receipt.ts`) and `evaluateClaim('host_evaluated_expression')`
- * (`verify-claims.ts`) so both paths enforce:
- *  - non-transferable per-exchange `hostExpressionChallenge` stamp verified in `HostMintedOracle`,
- *  - per-component fail-closed carrier normalization (rejecting malformed percent/unicode escapes),
- *  - presence of host-minted operands in the decoded probe request,
- *  - presence of computed output in 2xx probe body, absence from control bodies,
- *  - deletion-normalized & ordered-digit-subsequence anti-reflection against the probe request.
- */
-export function verifyHostExpressionProbe(input: {
+/** R4-C-2 expression probe verifier. */
+export function verifyHostExpressionProbe(i: {
   probeRequest: RequestCarrierInput
   probeBody: string
   probeStatus: number | null
@@ -2754,81 +2745,32 @@ export function verifyHostExpressionProbe(input: {
   oracle?: HostMintedOracle
   binding?: Partial<Omit<NonceBinding, 'oracleId'>>
 }): EvaluatedExpressionProbeCheck {
-  const oracle = input.oracle ?? defaultHostMintedOracle
-  if (!input.stampedChallenge) {
-    return {
-      ok: false,
-      reason: 'Probe exchange lacks a host-stamped hostExpressionChallenge (worker-sent probes citing transcript challenges are rejected).',
-      challenge: null,
-    }
-  }
-  const verified = oracle.verifyExpressionChallenge(input.stampedChallenge, input.binding)
-  if (!verified) {
-    return {
-      ok: false,
-      reason: 'Probe exchange hostExpressionChallenge failed HostMintedOracle verification.',
-      challenge: null,
-    }
-  }
-  if (input.expectedChallengeId && verified.challengeId !== input.expectedChallengeId) {
-    return {
-      ok: false,
-      reason: `Probe exchange hostExpressionChallenge (${verified.challengeId}) does not match claimed challenge (${input.expectedChallengeId}).`,
-      challenge: null,
-    }
-  }
-  if (input.vulnClass && !expressionClassCompatibleWithFamily(input.vulnClass, verified.family)) {
-    return {
-      ok: false,
-      reason: `Challenge family (${verified.family}) is incompatible with vulnerability class (${input.vulnClass}).`,
-      challenge: null,
-    }
-  }
-  if (!is2xxStatus(input.probeStatus)) {
-    return {
-      ok: false,
-      reason: `Probe returned non-2xx status (${input.probeStatus ?? 'null'}).`,
-      challenge: null,
-    }
-  }
-  const carrier = normalizeRequestCarrier(input.probeRequest)
-  if (carrier.malformedEscape) {
-    return {
-      ok: false,
-      reason: `Probe request carrier contained a malformed escape (${carrier.malformedReason}); anti-reflection fails closed.`,
-      challenge: null,
-    }
-  }
-  if (!probeCarriesExpressionWithOperands(carrier.combinedDecoded, verified)) {
-    return {
-      ok: false,
-      reason: 'Decoded probe request does not carry the host-minted expression operands.',
-      challenge: null,
-    }
-  }
-  const marker = verified.expectedOutput
-  if (!input.probeBody.includes(marker)) {
-    return {
-      ok: false,
-      reason: 'Probe response body does not contain the host-computed expected output.',
-      challenge: null,
-    }
-  }
-  if (input.controlBodies.some(cb => cb.includes(marker))) {
-    return {
-      ok: false,
-      reason: 'Control response body already contains the expected output (control leakage).',
-      challenge: null,
-    }
-  }
-  if (carrierReflectsExpressionOutput(carrier, verified)) {
-    return {
-      ok: false,
-      reason: 'Expected output digits appear in the normalized probe request carrier (anti-reflection fail closed).',
-      challenge: null,
-    }
-  }
-  return { ok: true, reason: 'ok', challenge: verified }
+  const fail = (reason: string): EvaluatedExpressionProbeCheck => ({ ok: false, reason, challenge: null })
+  const o = i.oracle ?? defaultHostMintedOracle
+  if (!i.stampedChallenge)
+    return fail('Probe exchange lacks a host-stamped hostExpressionChallenge (worker-sent probes citing transcript challenges are rejected).')
+  const v = o.verifyExpressionChallenge(i.stampedChallenge, i.binding)
+  if (!v)
+    return fail('Probe exchange hostExpressionChallenge failed HostMintedOracle verification.')
+  if (i.expectedChallengeId && v.challengeId !== i.expectedChallengeId)
+    return fail(`Probe exchange hostExpressionChallenge (${v.challengeId}) does not match claimed challenge (${i.expectedChallengeId}).`)
+  if (i.vulnClass && !expressionClassCompatibleWithFamily(i.vulnClass, v.family))
+    return fail(`Challenge family (${v.family}) is incompatible with vulnerability class (${i.vulnClass}).`)
+  if (!is2xxStatus(i.probeStatus))
+    return fail(`Probe returned non-2xx status (${i.probeStatus ?? 'null'}).`)
+  const c = normalizeRequestCarrier(i.probeRequest)
+  if (c.malformedEscape)
+    return fail(`Probe request carrier contained a malformed escape (${c.malformedReason}); anti-reflection fails closed.`)
+  if (!probeCarriesExpressionWithOperands(c.combinedDecoded, v))
+    return fail('Decoded probe request does not carry the host-minted expression operands.')
+  const m = v.expectedOutput
+  if (!i.probeBody.includes(m))
+    return fail('Probe response body does not contain the host-computed expected output.')
+  if (i.controlBodies.some(cb => cb.includes(m)))
+    return fail('Control response body already contains the expected output (control leakage).')
+  if (carrierReflectsExpressionOutput(c, v))
+    return fail('Expected output digits appear in the normalized probe request carrier (anti-reflection fail closed).')
+  return { ok: true, reason: 'ok', challenge: v }
 }
 
 function requestBodyOfEntry(entry: ReceiptTranscriptEntry): string | null {
@@ -2844,56 +2786,121 @@ function requestBodyOfEntry(entry: ReceiptTranscriptEntry): string | null {
   return null
 }
 
-function extractRequestParamValue(entry: ReceiptTranscriptEntry, param: string): string | null {
-  const pq = entry.step.pathAndQuery ?? ''
-  const qIdx = pq.indexOf('?')
-  if (qIdx >= 0) {
-    const rawQuery = pq.slice(qIdx + 1).split('#')[0] ?? ''
-    const params = new URLSearchParams(rawQuery)
-    if (params.has(param)) return params.get(param)
-  }
-  const rawBody = requestBodyOfEntry(entry)
-  if (rawBody) {
-    const ct = (headerValue(entry.step.requestHeaders, 'content-type') ?? '').toLowerCase()
-    const trimmed = rawBody.trim()
-    if (ct.includes('application/x-www-form-urlencoded') || (!trimmed.startsWith('{') && !trimmed.startsWith('[') && trimmed.includes('='))) {
-      const params = new URLSearchParams(rawBody)
-      if (params.has(param)) return params.get(param)
+function extractXmlParamValue(body: string, param: string): string | null | undefined {
+  const tag = (param.split('.').pop() ?? param).trim().toLowerCase()
+  if (!tag || !/^[a-z_][\w:.-]*$/.test(tag)) return undefined
+  if (body.length > 65536) return null
+  const s = body.trimStart()
+  const lo = s.replace(/[A-Z]/g, c => c.toLowerCase())
+  const open = `<${tag}`
+  const close = `</${tag}>`
+  if (lo.includes('<!')) return null
+  let pos = 0
+  let hit: string | undefined
+  if (lo.startsWith('<?')) {
+    const dc = lo.indexOf('?>', 5)
+    if (!lo.startsWith('<?xml') || !' \t\n\r?'.includes(lo[5] ?? '') || dc < 0 || lo.slice(2, dc).includes('<')) {
+      return null
     }
-    if (ct.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
-      try {
-        const parsed = JSON.parse(rawBody)
-        const found = lookupJsonLeafByKey(parsed, param)
-        if (found !== null) return found
-      } catch { /* ignore */ }
+    pos = dc + 2
+  }
+  if (lo.indexOf('<?', pos) >= 0) return null
+  while (pos < lo.length) {
+    const i = lo.indexOf(open, pos)
+    if (i < 0) break
+    const ch = lo[i + open.length]
+    if (!ch || !'> \t\n\r/'.includes(ch)) {
+      pos = i + open.length
+      continue
     }
+    const gt = lo.indexOf('>', i + open.length)
+    if (gt < 0) return null
+    if (lo[gt - 1] === '/') {
+      if (hit !== undefined) return null
+      hit = ''
+      pos = gt + 1
+      continue
+    }
+    const end = lo.indexOf(close, gt + 1)
+    if (end < 0 || hit !== undefined) return null
+    const rv = s.slice(gt + 1, end)
+    if (rv.includes('<')) return null
+    hit = rv
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;|&#0*39;|&#x0*27;/gi, "'")
+      .replace(/&amp;/gi, '&')
+    pos = end + close.length
   }
-  if (entry.step.requestJson && typeof entry.step.requestJson === 'object') {
-    const found = lookupJsonLeafByKey(entry.step.requestJson, param)
-    if (found !== null) return found
-  }
-  return null
+  return hit
 }
 
-function lookupJsonLeafByKey(value: unknown, key: string, depth = 0): string | null {
-  if (depth > 6 || !value || typeof value !== 'object') return null
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const found = lookupJsonLeafByKey(item, key, depth + 1)
-      if (found !== null) return found
+function extractRequestParamValue(entry: ReceiptTranscriptEntry, p: string): string | null {
+  const st = entry.step, pq = st.pathAndQuery ?? '', qi = pq.indexOf('?'), h = st.requestHeaders
+  const hits: string[] = []
+  const push = (v: string[]): boolean => {
+    if (v.length > 1) return false
+    if (v.length === 1) hits.push(v[0]!)
+    return true
+  }
+  if (qi >= 0) {
+    const q = pq.slice(qi + 1).split('#')[0] ?? ''
+    if (!push(new URLSearchParams(q).getAll(p))) return null
+  }
+  const raw = requestBodyOfEntry(entry)
+  if (raw) {
+    const ct = (headerValue(h, 'content-type') ?? '').toLowerCase()
+    const t = raw.trim()
+    if (ct.includes('xml') || t.startsWith('<')) {
+      const x = extractXmlParamValue(raw, p)
+      if (x === null) return null
+      if (x !== undefined) hits.push(x)
     }
-    return null
+    if (ct.includes('application/x-www-form-urlencoded') || (!'[{<'.includes(t[0] ?? '') && t.includes('='))) {
+      if (!push(new URLSearchParams(raw).getAll(p))) return null
+    }
+    if (ct.includes('json') || t[0] === '{' || t[0] === '[') {
+      try {
+        const jh: string[] = []
+        if (!jsonLeaves(JSON.parse(raw), p, jh) || !push(jh)) return null
+      } catch {
+        return null
+      }
+    }
+  } else if (st.requestJson && typeof st.requestJson === 'object') {
+    const jh: string[] = []
+    if (!jsonLeaves(st.requestJson, p, jh) || !push(jh)) return null
   }
-  const rec = value as Record<string, unknown>
-  if (Object.prototype.hasOwnProperty.call(rec, key)) {
-    const v = rec[key]
-    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return String(v)
+  if (h) {
+    const w = p.toLowerCase()
+    for (const [k, v] of Object.entries(h)) {
+      if (k.toLowerCase() === w && typeof v === 'string') {
+        hits.push(v)
+      }
+    }
   }
-  for (const child of Object.values(rec)) {
-    const found = lookupJsonLeafByKey(child, key, depth + 1)
-    if (found !== null) return found
+  return hits.length === 1 ? hits[0]! : null
+}
+
+function jsonLeaves(v: unknown, key: string, out: string[], d = 0): boolean {
+  if (d > 6) return false
+  if (out.length > 1 || !v || typeof v !== 'object') return true
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      if (!jsonLeaves(x, key, out, d + 1)) return false
+    }
+    return true
   }
-  return null
+  const lf = key.split('.').pop() ?? key
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (k === key || k === lf) {
+      const tx = typeof x
+      if (tx !== 'string' && tx !== 'number' && tx !== 'boolean') return false
+      out.push(String(x))
+    } else if (!jsonLeaves(x, key, out, d + 1)) return false
+  }
+  return true
 }
 
 function verifyStampedBooleanPairRound(input: {
@@ -2915,14 +2922,7 @@ function verifyStampedBooleanPairRound(input: {
   })
 }
 
-/**
- * R2-C-6 / R4-C-2: Fail-closed host-minted evaluated-expression oracle for SSTI / command / SQL
- * expression evaluation (`CWE-1336` / `CWE-78` / `CWE-89`).
- *
- * Requires non-transferable per-exchange `entry.hostExpressionChallenge` stamps verified in
- * `HostMintedOracle` (transcript-wide challenge fallback is deleted) and routes all request
- * anti-reflection checks through `verifyHostExpressionProbe()` + `normalizeRequestCarrier()`.
- */
+/** R2-C-6/R4-C-2 evaluated-expression oracle. */
 function verifyEvaluatedExpression(
   receipt: HostSanitizedReceipt,
   entriesById: ReadonlyMap<string, ReceiptTranscriptEntry>,
@@ -2951,7 +2951,7 @@ function verifyEvaluatedExpression(
   for (const probe of probes) {
     const probeOrigin = probe.origin ? normalizeOrigin(probe.origin) : targetOrigin
     if (probeOrigin !== targetOrigin) continue
-    // R4-C-2: Per-exchange hostExpressionChallenge stamp is strictly mandatory (no transcript fallback).
+    // R4-C-2: mandatory stamp.
     if (!probe.hostExpressionChallenge) continue
     const probeMethod = probe.step.method.toUpperCase()
     const probeRoute = routeOf(probe.step)

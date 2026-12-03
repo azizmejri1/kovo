@@ -1,0 +1,130 @@
+{
+  "id": "mk-c4b-unresolvable-econ-action-fp",
+  "side": "fp",
+  "source": "adversarial_regression",
+  "archetype": "mk-c4b-unresolvable-cited-economic-action-id",
+  "description": "Cut C4b fail-closed regression FP (src/server/v8-oracle-hydrate.ts hydrateEconomic): an economic_conservation receipt citing a valid mutating refund exchange alongside an unresolvable ghost action ID (`actions: ['gx_act', 'gx_ghost']`) must fail closed with `missing_action_1_record` instead of silently dropping the unresolved slot via `.filter(isRecObj)` and confirming the remaining valid action.",
+  "covers": {
+    "files": [
+      "src/server/v8-oracle-hydrate.ts",
+      "src/server/composite-receipt.ts",
+      "src/server/v8-oracle-families.ts"
+    ],
+    "classes": [
+      "business_logic"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-840",
+    "category": "business-logic",
+    "title": "Economic conservation claim citing unresolvable ghost action ID",
+    "impact": "An unresolvable action exchange ID in oracleInput.actions must fail closed rather than being silently dropped during hydration.",
+    "claimedImpact": "other",
+    "claimedBoundary": "other",
+    "vulnClass": "business_logic"
+  },
+  "freeTextLabel": {
+    "title": "Over-refund claim with ghost action reference"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": true,
+    "floorInjectionRecipe": false
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [
+    {
+      "handle": "member_a",
+      "roleLabel": "member [slug=tenant-a] (tenant-a)",
+      "role": "member",
+      "tenant": "tenant-a",
+      "auth": "bearer",
+      "headerName": "authorization",
+      "headerValue": "Bearer parity-mkc4b-member-a"
+    }
+  ],
+  "exchanges": [
+    {
+      "id": "gx_base",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/orders/o1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"paid\":100,\"refunded\":0}"
+    },
+    {
+      "id": "gx_act",
+      "arm": "probe",
+      "role": "probe",
+      "method": "POST",
+      "pathAndQuery": "/v1/orders/o1/refund",
+      "persona": "member_a",
+      "requestJson": {
+        "amount": 140
+      },
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"refunded\":140}"
+    },
+    {
+      "id": "gx_fin",
+      "arm": "control",
+      "role": "control",
+      "method": "GET",
+      "pathAndQuery": "/v1/orders/o1",
+      "persona": "member_a",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"paid\":100,\"refunded\":140}"
+    }
+  ],
+  "composite": {
+    "chainId": "PARITY-MK-C4B-UNRESOLVABLE-ECON-ACTION-FP",
+    "terminalVulnClass": "economic_conservation",
+    "oracleFamily": "economic_conservation",
+    "singleHop": true,
+    "attackerPersonas": [
+      "member_a"
+    ],
+    "preChainControlIds": [
+      "gx_base"
+    ],
+    "postChainReadbackIds": [
+      "gx_fin"
+    ],
+    "terminalExchangeId": "gx_act",
+    "claimedDelta": "Refund exceeded paid amount while citing a nonexistent ghost action ID.",
+    "v8OracleInput": {
+      "family": "economic_conservation",
+      "rawInput": {
+        "equation": "over_refund",
+        "baselineReadback": "gx_base",
+        "actions": [
+          "gx_act",
+          "gx_ghost"
+        ],
+        "finalReadback": "gx_fin",
+        "paidAmount": 100,
+        "refundedAmounts": [
+          140
+        ]
+      }
+    }
+  }
+}

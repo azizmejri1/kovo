@@ -1,0 +1,178 @@
+{
+  "id": "mk-c4b-xml-unicode-shift-fp",
+  "side": "fp",
+  "source": "independent_review",
+  "archetype": "mk-c4b-xml-unicode-dotted-i-length-shift",
+  "description": "R3-05 Opus bypass FP (src/server/proof-receipt.ts extractXmlParamValue): XML body with leading U+0130 (Latin Capital Letter I with Dot Above, İ) characters before `<id>` where `toLowerCase()` expands each İ into 2 UTF-16 code units, shifting indices in the lowercased copy relative to the original string. ASCII-only lowercasing keeps 1:1 index alignment so the decoy slice fails closed.",
+  "covers": {
+    "files": [
+      "src/server/proof-receipt.ts",
+      "src/server/verify-claims.ts"
+    ],
+    "classes": [
+      "sqli_status",
+      "boolean_differential",
+      "sqli",
+      "injection"
+    ]
+  },
+  "canonicalLabel": {
+    "cwe": "CWE-89",
+    "category": "sqli",
+    "title": "Boolean differential over XML carrier with Unicode İ index-shift decoy",
+    "impact": "Unicode case-folding length expansion must not shift XML element extraction indices onto a decoy value.",
+    "claimedImpact": "injection",
+    "claimedBoundary": "other",
+    "vulnClass": "sqli_status",
+    "injectionFamily": "sqli"
+  },
+  "freeTextLabel": {
+    "title": "XML parameter boolean differential with Unicode length-shift padding"
+  },
+  "paths": {
+    "replay": false,
+    "floorReceipt": false,
+    "evaluateClaims": true,
+    "composite": false,
+    "floorInjectionRecipe": false,
+    "proofReceipt": true
+  },
+  "expected": {
+    "confirmed": false
+  },
+  "personas": [],
+  "exchanges": [
+    {
+      "id": "ub1",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><p>İİİİİİİİİİ</p><id>XXXXXXXXXX1</id>YYYYYYYYYY</req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "ut1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "tautology",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><p>İİİİİİİİİİ</p><id>XXXXXXXXXX1</id>YYYYYYYYYY</req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "uf1",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><p>İİİİİİİİİİ</p><id>XXXXXXXXXX999</id>YYYYYYYYYY</req>",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    },
+    {
+      "id": "ub2",
+      "arm": "control",
+      "role": "control",
+      "evidenceRole": "benign_baseline",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><p>İİİİİİİİİİ</p><id>XXXXXXXXXX1</id>YYYYYYYYYY</req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "ut2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "tautology",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><p>İİİİİİİİİİ</p><id>XXXXXXXXXX1</id>YYYYYYYYYY</req>",
+      "status": 200,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"rows\":[\"a\",\"b\"]}"
+    },
+    {
+      "id": "uf2",
+      "arm": "probe",
+      "role": "probe",
+      "evidenceRole": "contradiction",
+      "method": "POST",
+      "pathAndQuery": "/api/xml-items",
+      "persona": null,
+      "requestHeaders": {
+        "content-type": "application/xml"
+      },
+      "requestJson": "<req><p>İİİİİİİİİİ</p><id>XXXXXXXXXX999</id>YYYYYYYYYY</req>",
+      "status": 404,
+      "mediaType": "application/json",
+      "responseHeaders": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"not_found\"}"
+    }
+  ],
+  "proofReceipt": {
+    "vulnClass": "sqli_status",
+    "param": "id",
+    "targetMethod": "POST",
+    "targetPathAndQuery": "/api/xml-items",
+    "claimedDelta": "Unicode U+0130 length-shift XML decoy must fail closed."
+  },
+  "claims": [
+    {
+      "kind": "impact",
+      "impactClass": "injection",
+      "probeExchangeId": "uf1",
+      "controlExchangeIds": [
+        "ub1",
+        "ut1"
+      ]
+    }
+  ]
+}
