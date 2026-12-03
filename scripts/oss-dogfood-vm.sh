@@ -409,17 +409,18 @@ EOF
 # ---------------------------------------------------------------------------------------------
 
 # Host-side defense in depth for the VM's forensic projections: top_rejected_attempts keeps <= 20 entries of
-# allowlisted ([A-Za-z0-9_.:/\- ] only, <= 80 chars; any other character or a token-like value -> null) structural metadata + an integer count;
+# allowlisted ([A-Za-z0-9_.:/\- ] only, <= 80 chars; any other character, a token-like value, or an ALL-CAPS marker word in an identifier/path slot -> null) structural metadata + an integer count;
 # matrix_sweep_details keeps only non-negative integer counters. Anything else is dropped.
 OSS_FORENSICS_JQ='def fmeta: if type == "string" then (ltrimstr(" ") | rtrimstr(" ")) as $t
     | if ($t | length) == 0 or ($t | length) > 80 or ($t | test("[^A-Za-z0-9_.:/ -]")) or ($t | test("kovo[-_](canary|tc)[-_]"; "i"))
         or ([$t | splits("[^A-Za-z0-9]+") | select(length >= 32 or (length >= 16 and test("[0-9]")) or test("^[0-9a-fA-F]{12,}$"))] | length > 0)
       then null else $t end
   else null end;
+def fident: fmeta | if type == "string" and ([splits("[^A-Za-z0-9]+") | select(length >= 4 and test("[A-Z]") and (test("[a-z]") | not))] | length > 0) then null else . end;
 def fcount: if type == "number" and . >= 0 and . < 1e12 then floor else null end;
 .top_rejected_attempts = ((.top_rejected_attempts // []) | if type == "array" then [.[:20][] | select(type == "object")
-    | {tool: (.tool | fmeta), oracle: (.oracle | fmeta), method: (.method | fmeta), pathTemplate: (.pathTemplate | fmeta),
-       opId: (.opId | fmeta), failedStage: (.failedStage | fmeta), reasonCode: (.reasonCode | fmeta), count: ((.count | fcount) // 0)}]
+    | {tool: (.tool | fident), oracle: (.oracle | fident), method: (.method | fmeta), pathTemplate: (.pathTemplate | fident),
+       opId: (.opId | fident), failedStage: (.failedStage | fident), reasonCode: (.reasonCode | fident), count: ((.count | fcount) // 0)}]
   else [] end)
 | .matrix_sweep_details = ((.matrix_sweep_details // null) | if type == "object" then
     {confirmedCount: (.confirmedCount | fcount), seededObjectsCount: (.seededObjectsCount | fcount),
@@ -691,6 +692,9 @@ try {
   const tokenPiece = p => p.length >= 32 || (p.length >= 16 && /[0-9]/.test(p)) || /^[0-9a-f]{12,}$/i.test(p)
   // Kovo canary markers (kovo-canary-*, kovo_tc_*, kovo_canary_*) are refused outright; enum ids such as tenancy_canary stay.
   const tokenLike = s => /kovo[-_](?:canary|tc)[-_]/i.test(s) || s.split(/[^A-Za-z0-9]+/).some(tokenPiece)
+  // Route words, op ids, and oracle ids are lower/camel-case; an ALL-CAPS word piece (>= 4 chars, no lowercase) is
+  // marker/constant-shaped (sentinels, secrets, env names), so identifier and path-segment slots refuse it.
+  const markerLike = s => s.split(/[^A-Za-z0-9]+/).some(p => p.length >= 4 && /[A-Z]/.test(p) && !/[a-z]/.test(p))
   const finalMeta = v => {
     if (v == null) return null
     const t = String(v).trim()
@@ -699,14 +703,14 @@ try {
   const metaId = v => {
     if (typeof v !== 'string') return null
     const t = v.trim()
-    return t.length <= META_MAX && /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(t) && !tokenLike(t) ? t : null
+    return t.length <= META_MAX && /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(t) && !tokenLike(t) && !markerLike(t) ? t : null
   }
   const SEGMENT_RE = /^(?:v[0-9]{1,2}|[A-Za-z_][A-Za-z_.-]{0,39})$/
   const pathTemplateOf = raw => {
     if (typeof raw !== 'string' || !raw || raw.length > 4096) return null
     let pathname
     try { pathname = new URL(raw, 'http://target.invalid').pathname } catch { return null }
-    const tpl = pathname.split('/').map((seg, i) => (i === 0 || seg === '' || (SEGMENT_RE.test(seg) && !/canary/i.test(seg) && !tokenLike(seg)) ? seg : ':id')).join('/')
+    const tpl = pathname.split('/').map((seg, i) => (i === 0 || seg === '' || (SEGMENT_RE.test(seg) && !/canary/i.test(seg) && !tokenLike(seg) && !markerLike(seg)) ? seg : ':id')).join('/')
     return finalMeta(tpl.length > META_MAX ? tpl.slice(0, META_MAX) : tpl)
   }
   const OP_RE = /^[A-Za-z_][A-Za-z0-9_]{0,39}(?:\.[A-Za-z_][A-Za-z0-9_]{0,39}){0,4}$/

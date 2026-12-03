@@ -869,6 +869,9 @@ test('driver emit() forwards forensics and write_scorecard re-sanitizes top_reje
     { ...entry, body: 'SECRETBODY', headers: { cookie: 'SECRETCOOKIE' } },
     { tool: 'verify_chain', oracle: 'alice@example.com', method: 'GET', pathTemplate: '/api/docs?token=SECRETTOKEN',
       opId: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTRUNSRVQifQ', failedStage: SENTINEL_KEY, reasonCode: 'kovo-canary-user-a-1', count: '9' },
+    // ALL-CAPS marker words (sentinels/secrets) pass the character allowlist but are refused in identifier/path slots.
+    { tool: 'verify_chain', oracle: 'SECRETORACLE', method: 'POST', pathTemplate: '/api/SECRETPATH', opId: 'SECRETOP.run',
+      failedStage: 'stage_x', reasonCode: 'code_y', count: 1 },
     ...Array.from({ length: 30 }, () => ({ ...entry, count: 1 })),
   ]
   const outDir = join(home, 'out')
@@ -888,6 +891,9 @@ test('driver emit() forwards forensics and write_scorecard re-sanitizes top_reje
   assert.deepEqual(written.top_rejected_attempts[0], entry)
   assert.deepEqual(written.top_rejected_attempts[1], {
     tool: 'verify_chain', oracle: null, method: 'GET', pathTemplate: null, opId: null, failedStage: null, reasonCode: null, count: 0,
+  })
+  assert.deepEqual(written.top_rejected_attempts[2], {
+    tool: 'verify_chain', oracle: null, method: 'POST', pathTemplate: null, opId: null, failedStage: 'stage_x', reasonCode: 'code_y', count: 1,
   })
   assert.deepEqual(written.matrix_sweep_details, { ...details, slotsPlanned: null, anomaliesFound: null })
 })
